@@ -58,6 +58,10 @@ craft-fonts-build = { workspace = true }
 # its safe `SourceCache`; MIT OR Apache-2.0, already in the build through craft's font catalog.
 fontique = { version = "0.11.1", default-features = false, features = ["std"] }
 
+[target.'cfg(unix)'.dependencies]
+# Opens a Type 1 font without waiting on a FIFO put in its place (`fontdb/type1.rs`).
+rustix = { workspace = true, features = ["std", "fs"] }
+
 [build-dependencies]
 # Embeds the craft-fonts faces (`Embed::write`) and, for the web, writes the served ones (`Embed::serve`).
 craft-fonts-build = { workspace = true }

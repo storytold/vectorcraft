@@ -185,7 +185,9 @@ fn a_scan_during_a_change_of_the_font_folders_reads_no_confined_folder_unconfine
 /// follow anywhere inside the font folders.
 #[test]
 fn the_type1_search_reads_no_font_from_outside_a_confined_folder() {
-    for (swapped, read) in [(Swapped::Nothing, true), (Swapped::Subfolder, false), (Swapped::Folder, false)] {
+    // Other systems than Linux read no Type 1 file in a confined folder.
+    let reads = cfg!(any(target_os = "linux", target_os = "android"));
+    for (swapped, read) in [(Swapped::Nothing, reads), (Swapped::Subfolder, false), (Swapped::Folder, false)] {
         let root = TempDir::new(&format!("type1-{swapped:?}"));
         let (picked, outside) = (root.0.join("picked"), root.0.join("outside"));
         for dir in [&picked, &outside] {
@@ -197,4 +199,39 @@ fn the_type1_search_reads_no_font_from_outside_a_confined_folder() {
         let fonts = super::super::type1::installed_type1_fonts(&user.type1_roots());
         assert_eq!(fonts.iter().any(|f| f.postscript == "ConfinedSwap-Bold"), read, "{swapped:?}");
     }
+}
+
+/// A confined folder that is also one of the platform's font folders (`~/.fonts`), or holds one,
+/// keeps its confinement in the Type 1 search, which lists it twice, also when the platform spells
+/// the path through a link to a folder above it or lists a link to a folder in it: a link put in
+/// the place of the folder or of that folder gives no font from outside.
+#[test]
+fn a_platform_font_folder_in_a_confined_folder_stays_confined_for_the_type1_search() {
+    let reads = cfg!(any(target_os = "linux", target_os = "android"));
+    for platform in ["picked", "picked/sub", "alias/picked/sub", "link"] {
+        for (swapped, read) in [(Swapped::Nothing, reads), (Swapped::Subfolder, false), (Swapped::Folder, false)] {
+            let root = TempDir::new(&format!("type1-platform-{}-{swapped:?}", platform.replace('/', "-")));
+            let (picked, outside) = (root.0.join("picked"), root.0.join("outside"));
+            for dir in [&picked, &outside] {
+                std::fs::create_dir_all(dir.join("sub")).unwrap();
+                std::fs::write(dir.join("sub/Swap.pfb"), super::super::type1::type1_font("ConfinedSwap-Bold", "", "", true)).unwrap();
+            }
+            symlink(&root.0, root.0.join("alias")).unwrap();
+            symlink(root.0.join("picked/sub"), root.0.join("link")).unwrap();
+            let user = UserFontDirs::new(vec![picked], true);
+            swap(&root, swapped);
+            let roots = type1_roots_of(vec![root.0.join(platform)], None, &user);
+            let fonts = super::super::type1::installed_type1_fonts(&roots);
+            assert_eq!(fonts.iter().any(|f| f.postscript == "ConfinedSwap-Bold"), read, "{platform} {swapped:?}");
+        }
+    }
+}
+
+/// The Type 1 search reads VectorCraft's own Fonts folder and the user's folders before the
+/// platform's, so a large platform tree can't use up its limits before them.
+#[test]
+fn the_type1_search_reads_the_app_and_user_folders_first() {
+    let (app, user, platform) = (PathBuf::from("/app/Fonts"), PathBuf::from("/user/fonts"), PathBuf::from("/usr/share/fonts"));
+    let roots = type1_roots_of(vec![platform.clone()], Some(app.clone()), &UserFontDirs::new(vec![user.clone()], false));
+    assert_eq!(roots.into_iter().map(|(path, _)| path).collect::<Vec<_>>(), [app, user, platform]);
 }

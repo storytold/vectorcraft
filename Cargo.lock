@@ -9380,6 +9380,7 @@ dependencies = [
  "icu_segmenter",
  "kurbo 0.13.1",
  "log",
+ "rustix 1.1.6",
  "serde_json",
  "skrifa 0.47.0",
  "subsetter",

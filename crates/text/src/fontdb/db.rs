@@ -97,6 +97,8 @@ impl FontDb {
             host_families_given: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             type1_dirs: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            type1_cache: Mutex::new(None),
         }
     }
 

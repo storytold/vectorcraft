@@ -6,7 +6,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use super::build::{answers_style, is_regular_style};
+use super::build::answers_style;
 use super::names::norm;
 
 /// The names of an installed Type 1 font, from its font dictionary, with the keys
@@ -22,10 +22,22 @@ pub(super) struct Type1Names {
     /// The PostScript name, normalized, as it is and without a trailing `PS`, `MT` or `PSMT`
     /// ([`strip_ps`]; the same twice without one).
     bare: [String; 2],
-    /// The PostScript name split at each of its hyphens: the part before, normalized, and the part
-    /// after as a style name ([`style_name`]), each as it is and without a trailing `PS`, `MT` or
-    /// `PSMT`.
-    splits: Vec<([String; 2], [String; 2])>,
+    /// The PostScript name split at each of its hyphens.
+    splits: Vec<Split>,
+}
+
+/// A PostScript name split at one of its hyphens, each part as it is and without a trailing `PS`,
+/// `MT` or `PSMT` ([`strip_ps`]).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Split {
+    /// The part before.
+    family_raw: [String; 2],
+    /// The part before, normalized.
+    family: [String; 2],
+    /// The part after as a style name ([`style_name`]).
+    style: [String; 2],
+    /// `style` normalized.
+    style_key: [String; 2],
 }
 
 /// The deepest folder read below a font folder.
@@ -61,19 +73,28 @@ pub(super) fn installed_type1_fonts(paths: &[(PathBuf, Option<PathBuf>)]) -> Vec
     let (mut entries, mut fonts) = (0, 0);
     let mut seen = HashSet::new();
     let mut stack: Vec<(PathBuf, usize, Option<&Path>)> = paths.iter().rev().map(|(p, real)| (p.clone(), 0, real.as_deref())).collect();
+    let confined: Vec<&Path> = paths.iter().filter_map(|(_, real)| real.as_deref()).collect();
     while let Some((path, depth, real)) = stack.pop() {
         if vectorcraft_doc::cancel::check().is_err() {
             break;
         }
-        let inside = |real: &Path| std::fs::canonicalize(&path).is_ok_and(|now| if depth == 0 { now == real } else { now.starts_with(real) });
-        if real.is_some_and(|real| !inside(real)) {
-            continue;
-        }
         let meta = if depth == 0 { std::fs::metadata(&path) } else { std::fs::symlink_metadata(&path) };
         let Ok(meta) = meta else { continue };
+        let font = meta.is_file() && is_type1_file(&path) && meta.len() <= MAX_FONT_BYTES;
+        if !meta.is_dir() && !font {
+            continue;
+        }
+        let Ok(canonical) = std::fs::canonicalize(&path) else { continue };
+        match real {
+            Some(real) if !(if depth == 0 { canonical == real } else { canonical.starts_with(real) }) => continue,
+            // A confined folder, or what is in one, reached from a folder that isn't is read from
+            // its own root, with its checks.
+            None if confined.iter().any(|dir| canonical.starts_with(dir)) => continue,
+            _ => {}
+        }
         if meta.is_dir() {
             // A folder named twice, or inside another one named, is read once.
-            if depth > MAX_DEPTH || entries >= MAX_ENTRIES || !seen.insert(std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone())) {
+            if depth > MAX_DEPTH || entries >= MAX_ENTRIES || !seen.insert(canonical) {
                 continue;
             }
             let listed = std::fs::read_dir(&path).into_iter().flatten().flatten().take(MAX_ENTRIES - entries);
@@ -81,7 +102,7 @@ pub(super) fn installed_type1_fonts(paths: &[(PathBuf, Option<PathBuf>)]) -> Vec
                 entries += 1;
                 stack.push((entry.path(), depth + 1, real));
             }
-        } else if meta.is_file() && is_type1_file(&path) && meta.len() <= MAX_FONT_BYTES {
+        } else {
             fonts += 1;
             if fonts > MAX_FONTS {
                 break;
@@ -94,31 +115,37 @@ pub(super) fn installed_type1_fonts(paths: &[(PathBuf, Option<PathBuf>)]) -> Vec
     out
 }
 
-/// The bytes of the file `path`, at most [`MAX_FONT_BYTES`]. With `real`, the real path of the
-/// confined folder it was found in, only when the file opened is inside that folder: on Linux by
-/// the path the system gives the opened file, as the font catalog checks one; elsewhere by the
-/// file's real path after it is opened and, on other Unix systems, by its being the file opened.
+/// The bytes of the regular file `path`, at most [`MAX_FONT_BYTES`]. It is opened without
+/// waiting, so a FIFO put in the place of the file can't hold the search. With `real`, the real
+/// path of the confined folder it was found in, only when the file opened is inside that folder,
+/// by the path the system gives the opened file, as the font catalog checks one; other systems
+/// than Linux can't be asked for it here, so there a confined folder's files aren't read.
 fn read_font(path: &Path, real: Option<&Path>) -> Option<Vec<u8>> {
     use std::io::Read;
+    #[cfg(unix)]
+    let file = {
+        use rustix::fs::{Mode, OFlags};
+        std::fs::File::from(rustix::fs::open(path, OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC, Mode::empty()).ok()?)
+    };
+    #[cfg(not(unix))]
     let file = std::fs::File::open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
     if let Some(real) = real {
-        #[cfg(target_os = "linux")]
-        let opened = {
-            use std::os::fd::AsRawFd;
-            std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).ok()?
-        };
-        #[cfg(not(target_os = "linux"))]
-        let opened = std::fs::canonicalize(path).ok()?;
-        if !opened.starts_with(real) {
-            return None;
-        }
-        #[cfg(all(unix, not(target_os = "linux")))]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         {
-            use std::os::unix::fs::MetadataExt;
-            let (file_meta, named) = (file.metadata().ok()?, std::fs::metadata(&opened).ok()?);
-            if (file_meta.dev(), file_meta.ino()) != (named.dev(), named.ino()) {
+            use std::os::fd::AsRawFd;
+            let opened = std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).ok()?;
+            // A file removed meanwhile is named with ` (deleted)` after its path.
+            if opened.as_os_str().as_encoded_bytes().ends_with(b" (deleted)") || !opened.starts_with(real) {
                 return None;
             }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            let _ = real;
+            return None;
         }
     }
     let mut data = Vec::new();
@@ -137,7 +164,15 @@ fn type1_names(data: &[u8]) -> Option<Type1Names> {
     let splits = postscript
         .char_indices()
         .filter(|(_, c)| *c == '-')
-        .map(|(i, _)| (both(&postscript[..i], norm), both(&postscript[i + 1..], style_name)))
+        .map(|(i, _)| {
+            let style = both(&postscript[i + 1..], style_name);
+            Split {
+                family_raw: both(&postscript[..i], str::to_string),
+                family: both(&postscript[..i], norm),
+                style_key: [norm(&style[0]), norm(&style[1])],
+                style,
+            }
+        })
         .collect();
     Some(Type1Names { family: within(font.family_name()), full: within(font.full_name()), bare: both(&postscript, norm), splits, postscript })
 }
@@ -155,7 +190,7 @@ fn strip_ps(name: &str) -> &str {
 /// names use spelled out, in any case (`BoldIt` and PDF import's `Bold It` are Bold Italic, `Cn`
 /// Condensed), the common all-capital pairs of them (`BDCN`, `BDIT` and a few more) too, and
 /// `Plain` as Regular.
-fn style_name(part: &str) -> String {
+pub(super) fn style_name(part: &str) -> String {
     let mut words = vec![String::new()];
     let mut prev_lower = false;
     for ch in part.chars() {
@@ -202,26 +237,38 @@ fn style_name(part: &str) -> String {
 
 /// The font of `fonts` that type in `family` and `style`, whose font a file named `postscript`,
 /// asks for. In this order: the one of that PostScript name (ignoring ASCII case); else one whose
-/// full name is the family and style, or the family alone for a regular style; else one whose
-/// PostScript name splits at one of its hyphens into the family and a style that answers the
-/// style ([`answers_style`], both spelled out by [`style_name`]), or at its first hyphen when its
-/// family name is the family: `CharterBT-Roman` for Charter BT Regular, `Sans-Serif-Roman` for
-/// Sans Serif Regular, as PDF and EPS import name a font from its PostScript name; or, without a
-/// hyphen, whose PostScript name is the family, for a regular style. Each way tries the exact
-/// style before another name of a regular style. Names are compared without case, spaces and
+/// full name is the family and style, or the family alone for Regular ([`names_regular`]: not
+/// Book, which a Regular face doesn't answer); else one whose PostScript name splits at one of its
+/// hyphens into the family and a style that answers the style ([`answers_style`], both spelled out
+/// by [`style_name`]), or at its first hyphen when its family name is the family, what the part
+/// before adds to the family then counting as style (`FooCondensed-Bold` of Foo is Foo Condensed
+/// Bold): `CharterBT-Roman` for Charter BT Regular, `Sans-Serif-Roman` for Sans Serif Regular, as
+/// PDF and EPS import name a font from its PostScript name; or, without a hyphen, whose PostScript
+/// name is the family, for Regular. Each way tries the exact style before another name of a
+/// regular style. Names are compared without case, spaces and
 /// punctuation. With `name_only`, only the PostScript name counts: for type set in an installed
-/// face of its family and style, whose kept PostScript name is another font's.
-pub(super) fn type1_for<'a>(fonts: &'a [Type1Names], family: &str, style: &str, postscript: Option<&str>, name_only: bool) -> Option<&'a Type1Names> {
+/// face of its family and style, whose kept PostScript name is another font's. With the font,
+/// whether the PostScript name found it.
+pub(super) fn type1_for<'a>(
+    fonts: &'a [Type1Names],
+    family: &str,
+    style: &str,
+    postscript: Option<&str>,
+    name_only: bool,
+) -> Option<(&'a Type1Names, bool)> {
     let by_name = || postscript.and_then(|name| fonts.iter().find(|f| f.postscript.eq_ignore_ascii_case(name)));
+    if let Some(font) = by_name() {
+        return Some((font, true));
+    }
     if name_only {
-        return by_name();
+        return None;
     }
     let family_key = norm(family);
     if family_key.is_empty() {
         return None;
     }
     let asked = style_name(style);
-    let (asked_key, regular) = (norm(&asked), is_regular_style(&asked));
+    let (asked_key, regular) = (norm(&asked), names_regular(&asked));
     // Each way by the exact style over every font first, then by another name of a regular style,
     // so `Foo-Regular` wins over `Foo-Book` for Foo Regular whatever their order.
     let by_full = |exact: bool| {
@@ -233,13 +280,48 @@ pub(super) fn type1_for<'a>(fonts: &'a [Type1Names], family: &str, style: &str, 
             if f.splits.is_empty() {
                 return !exact && regular && f.bare.contains(&family_key);
             }
-            f.splits.iter().enumerate().any(|(i, (ps_family, ps_style))| {
-                (ps_family.contains(&family_key) || (i == 0 && f.family == family_key))
-                    && ps_style.iter().any(|ps_style| if exact { norm(ps_style) == asked_key } else { answers_style(ps_style, &asked) })
+            let answers = |key: &str, style: &str| if exact { key == asked_key } else { answers_style(style, &asked) };
+            f.splits.iter().enumerate().any(|(i, split)| {
+                if split.family.contains(&family_key) {
+                    return (0..2).any(|k| answers(&split.style_key[k], &split.style[k]));
+                }
+                i == 0
+                    && f.family == family_key
+                    && (0..2).any(|k| match after_key(&split.family_raw[k], &family_key) {
+                        // `FooCn-Bold` of Foo is Foo Condensed Bold, `FooCondensed-Roman` Foo Condensed.
+                        Some(extra) => {
+                            let style =
+                                if names_regular(&split.style[k]) { style_name(extra) } else { style_name(&format!("{extra} {}", split.style[k])) };
+                            answers(&norm(&style), &style)
+                        }
+                        None => answers(&split.style_key[k], &split.style[k]),
+                    })
             })
         })
     };
-    by_name().or_else(|| by_full(true)).or_else(|| by_full(false)).or_else(|| by_split(true)).or_else(|| by_split(false))
+    by_full(true).or_else(|| by_full(false)).or_else(|| by_split(true)).or_else(|| by_split(false)).map(|font| (font, false))
+}
+
+/// What `raw` adds after the letters and digits it starts with being `key` ([`norm`]ed, as a
+/// family's): `Cn` of `FooCn` for `foo`. `None` when it doesn't start with them or adds no letter
+/// or digit.
+fn after_key<'a>(raw: &'a str, key: &str) -> Option<&'a str> {
+    let mut want = key.chars().peekable();
+    for (i, c) in raw.char_indices() {
+        if want.peek().is_none() {
+            return Some(&raw[i..]).filter(|rest| rest.chars().any(|c| c.is_ascii_alphanumeric()));
+        }
+        if c.is_ascii_alphanumeric() && want.next() != Some(c.to_ascii_lowercase()) {
+            return None;
+        }
+    }
+    None
+}
+
+/// Whether `style` names Regular itself (none, Regular, Roman, Normal), which a font with no style
+/// of its own in its names answers; not Book, a face apart in some families ([`answers_style`]).
+pub(super) fn names_regular(style: &str) -> bool {
+    matches!(norm(style).as_str(), "" | "regular" | "roman" | "normal")
 }
 
 /// A Type 1 font named `postscript`, `family` and `full`, written here: one empty `.notdef`

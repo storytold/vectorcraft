@@ -221,6 +221,7 @@ pub fn set_user_font_dirs_confined(dirs: Vec<PathBuf>, confined: bool) {
         let db = super::FontDb::global();
         let mut user = USER_FONT_DIRS.write().unwrap_or_else(std::sync::PoisonError::into_inner);
         *user = UserFontDirs::new(dirs, confined);
+        FONT_DIRS_CHANGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // Its next check for installed fonts ([`FontDb::installed_fonts_changed`]) reports the change.
         user.apply(&db.catalog);
     }
@@ -260,11 +261,101 @@ pub(super) fn real_place(path: &Path) -> PathBuf {
 /// or file, with the real path it had when it was set for a folder from [`confined_font_dirs`].
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn type1_roots() -> Vec<(PathBuf, Option<PathBuf>)> {
-    let mut roots: Vec<(PathBuf, Option<PathBuf>)> = font_dirs(&FontEnv::from_process()).into_iter().map(|dir| (dir, None)).collect();
-    roots.extend(app_font_dir().map(|dir| (dir.to_path_buf(), None)));
-    roots.extend(bounded_platform_files(platform_font_files()).into_iter().map(|file| (file, None)));
-    roots.extend(USER_FONT_DIRS.read().unwrap_or_else(std::sync::PoisonError::into_inner).type1_roots());
+    let env = FontEnv::from_process();
+    // The user's own font folders (`~/.fonts`, `~/.local/share/fonts`) before the system's.
+    let (mut platform, system): (Vec<PathBuf>, Vec<PathBuf>) =
+        font_dirs(&env).into_iter().partition(|dir| env.home.as_deref().is_some_and(|home| dir.starts_with(home)));
+    platform.extend(system);
+    platform.extend(bounded_platform_files(platform_font_files()));
+    let user = USER_FONT_DIRS.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+    type1_roots_of(platform, app_font_dir().map(Path::to_path_buf), &user)
+}
+
+/// [`type1_roots`] of the platform's font folders and files `platform`, VectorCraft's own Fonts
+/// folder `app` and the user's folders `user`. VectorCraft's folder and the user's come first, as
+/// all share the search's limits, so a large platform tree (a TeX install) can't use them up
+/// before. A folder or file that is a confined folder of `user`, or is inside one, gets the real
+/// path it had when that folder was set ([`confined_real`]), also when the platform lists it
+/// (`~/.fonts` picked as the Additional Fonts Folder).
+#[cfg(not(target_arch = "wasm32"))]
+fn type1_roots_of(platform: Vec<PathBuf>, app: Option<PathBuf>, user: &UserFontDirs) -> Vec<(PathBuf, Option<PathBuf>)> {
+    let mut roots: Vec<(PathBuf, Option<PathBuf>)> = app.into_iter().map(|dir| (dir, None)).collect();
+    roots.extend(user.type1_roots());
+    roots.extend(platform.into_iter().map(|path| (path, None)));
+    let confined: Vec<(&PathBuf, &PathBuf)> = if user.confined { user.dirs.iter().zip(&user.real).collect() } else { vec![] };
+    for (path, real) in &mut roots {
+        if real.is_none() {
+            *real = confined_real(path, &confined).or_else(|| linked_confined_real(path, &confined));
+        }
+    }
     roots
+}
+
+/// [`confined_real`] of where the link `path` leads, or a link it leads to (at most 8), when that is
+/// a confined folder or inside one: `~/.fonts` made a link to a folder in the Additional Fonts
+/// Folder keeps to it once a link takes that folder's place.
+#[cfg(not(target_arch = "wasm32"))]
+fn linked_confined_real(path: &Path, confined: &[(&PathBuf, &PathBuf)]) -> Option<PathBuf> {
+    if confined.is_empty() {
+        return None;
+    }
+    let mut at = path.to_path_buf();
+    for _ in 0..8 {
+        let target = std::fs::read_link(&at).ok()?;
+        at = at.parent().map_or_else(|| target.clone(), |parent| parent.join(&target));
+        if let Some(real) = confined_real(&at, confined) {
+            return Some(real);
+        }
+    }
+    None
+}
+
+/// The real path `path` had when the confined folders `confined` (each with its real path then)
+/// were set, when it is one of them or is inside one: by its path as written below the folder's,
+/// or by where one of the folders holding it is itself (its name in the real path of the folder
+/// above, which stays when a link takes its place) being the folder's real path then, as the font
+/// catalog finds a confined folder however a path spells it. `..` is taken as leaving the name
+/// before it. `None` without confined folders, without a look at the disk.
+#[cfg(not(target_arch = "wasm32"))]
+fn confined_real(path: &Path, confined: &[(&PathBuf, &PathBuf)]) -> Option<PathBuf> {
+    if confined.is_empty() {
+        return None;
+    }
+    let flat = |p: &Path| {
+        let mut out = PathBuf::new();
+        for part in std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf()).components() {
+            if part == std::path::Component::ParentDir {
+                out.pop();
+            } else {
+                out.push(part);
+            }
+        }
+        out
+    };
+    let written = flat(path);
+    confined.iter().find_map(|(dir, real)| {
+        if let Ok(rest) = written.strip_prefix(flat(dir)) {
+            return Some(real.join(rest));
+        }
+        written.ancestors().find_map(|at| {
+            let (parent, name) = (at.parent()?, at.file_name()?);
+            if real_place(parent).join(name) != **real {
+                return None;
+            }
+            Some(real.join(written.strip_prefix(at).ok()?))
+        })
+    })
+}
+
+/// Counts the changes of the folders VectorCraft adds to the platform's ([`set_user_font_dirs`],
+/// [`set_app_font_dir`]), which a cached Type 1 search is keyed by.
+#[cfg(not(target_arch = "wasm32"))]
+static FONT_DIRS_CHANGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// [`FONT_DIRS_CHANGES`] now.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn font_dirs_changes() -> u64 {
+    FONT_DIRS_CHANGES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The folders [`set_user_font_dirs`] added (none on wasm).
@@ -287,6 +378,7 @@ pub fn set_app_font_dir(dir: PathBuf) {
     // A second call keeps the first folder, as documented.
     #[cfg(not(target_arch = "wasm32"))]
     if APP_FONT_DIR.set(dir).is_ok() {
+        FONT_DIRS_CHANGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // The user's folders keep the confinement they were set with ([`set_user_font_dirs_confined`]).
         let user = USER_FONT_DIRS.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(db) = super::FontDb::global_if_made() {

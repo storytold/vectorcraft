@@ -2,11 +2,15 @@
 //! on them.
 
 use std::collections::{HashMap, HashSet};
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::PathBuf;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::Arc;
 
 use vectorcraft_doc::{Document, Node, NodeKind, TextObject};
 
 #[cfg(not(target_arch = "wasm32"))]
-use super::type1::{installed_type1_fonts, type1_for};
+use super::type1::{Type1Names, installed_type1_fonts, names_regular, style_name, type1_for};
 use super::{FontDb, FontMatch};
 
 /// The start of the note on families that aren't available, before ": " and their names.
@@ -89,9 +93,11 @@ impl FontDb {
     /// and isn't drawn in the fonts the file carries is listed by that name when its family and style
     /// resolve exactly to a face whose PostScript names all differ from it, ignoring ASCII case.
     /// Runs without text and inline graphics name none. Type in any of these lists whose font is an
-    /// installed Type 1 font (by name, see the `type1` module) is also listed apart, with that font,
-    /// unless an installed face that can be read has that font's PostScript name
-    /// ([`Self::find_postscript`]): the Type 1 fonts are looked for only then.
+    /// installed Type 1 font (by name, see the `type1` module) is also listed apart, with that font
+    /// (type in an installed face by its kept PostScript name alone), unless an installed face that
+    /// can be read has that font's PostScript name ([`Self::find_postscript`]), or its family has
+    /// the style spelled out and the kept name didn't find the font: the Type 1 fonts are looked
+    /// for only then, and kept until the font folders or the catalog change.
     pub fn unavailable_fonts(&self, d: &Document) -> UnavailableFonts {
         let mut out = UnavailableFonts::default();
         // The family, style and kept PostScript name of each listed run, once.
@@ -153,21 +159,26 @@ impl FontDb {
         });
         #[cfg(not(target_arch = "wasm32"))]
         if !listed.is_empty() {
-            let roots = match &self.type1_dirs {
-                Some(dirs) => dirs.iter().map(|dir| (dir.clone(), None)).collect(),
-                None => super::dirs::type1_roots(),
-            };
-            let fonts = installed_type1_fonts(&roots);
+            let fonts = self.type1_fonts();
             for (family, style, postscript, name_only) in listed {
                 if out.type1.len() >= MAX_NAMED || vectorcraft_doc::cancel::check().is_err() {
                     break;
                 }
-                let Some(font) = type1_for(&fonts, family, style, postscript, name_only) else { continue };
+                let Some((font, by_name)) = type1_for(&fonts, family, style, postscript, name_only) else { continue };
                 // The font is installed in a format that can be read too.
                 if self.find_postscript(&font.postscript).is_some() {
                     continue;
                 }
-                let name = format!("{} ({})", format!("{family} {style}").trim(), font.postscript);
+                // So is the style, spelled out (`Bold It` is Bold Italic; Regular for Roman or
+                // Normal), under another PostScript name, unless the name the file kept is the
+                // Type 1 font's.
+                let spelled = style_name(style);
+                let installed = |style: &str| matches!(self.resolve(family, style), Some((_, FontMatch::Exact)));
+                if !by_name && (installed(&spelled) || (names_regular(&spelled) && installed("Regular"))) {
+                    continue;
+                }
+                // Type in an installed face is named by its kept name, which is the Type 1 font's.
+                let name = if name_only { font.postscript.clone() } else { format!("{} ({})", format!("{family} {style}").trim(), font.postscript) };
                 if !out.type1.contains(&name) {
                     out.type1.push(name);
                 }
@@ -177,6 +188,45 @@ impl FontDb {
         #[cfg(target_arch = "wasm32")]
         let _ = listed;
         out
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl FontDb {
+    /// The folders and files the Type 1 search reads ([`installed_type1_fonts`]): the database's
+    /// own folders ([`FontDb::with_font_dirs`]), else those of the font scan
+    /// ([`super::dirs::type1_roots`]).
+    fn type1_roots(&self) -> Vec<(PathBuf, Option<PathBuf>)> {
+        match &self.type1_dirs {
+            Some(dirs) => dirs.iter().map(|dir| (dir.clone(), None)).collect(),
+            None => super::dirs::type1_roots(),
+        }
+    }
+
+    /// The Type 1 fonts in the folders the search reads ([`installed_type1_fonts`]), kept until
+    /// the catalog scans again ([`craft::font_catalog::Catalog::completed_scans`]: a change in the
+    /// font folders leads to a scan) or VectorCraft's own folders change
+    /// ([`super::dirs::font_dirs_changes`]), so a file with many placed files that name missing
+    /// fonts reads the folders once, and the folders are listed only then. A search cut short by a
+    /// cancel isn't kept. A Type 1 file written again in place, which changes no folder, is read
+    /// again only after the next scan.
+    pub(super) fn type1_fonts(&self) -> Arc<Vec<Type1Names>> {
+        self.type1_fonts_keyed((self.catalog.completed_scans(), super::dirs::font_dirs_changes()), || self.type1_roots())
+    }
+
+    /// [`Self::type1_fonts`] kept by `key`; `roots` gives the folders and files to read when it
+    /// isn't the key kept.
+    fn type1_fonts_keyed(&self, key: (u64, u64), roots: impl FnOnce() -> Vec<(PathBuf, Option<PathBuf>)>) -> Arc<Vec<Type1Names>> {
+        if let Some((kept, fonts)) = &*self.type1_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            && *kept == key
+        {
+            return fonts.clone();
+        }
+        let fonts = Arc::new(installed_type1_fonts(&roots()));
+        if vectorcraft_doc::cancel::check().is_ok() {
+            *self.type1_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((key, fonts.clone()));
+        }
+        fonts
     }
 }
 
@@ -342,7 +392,9 @@ mod tests {
     /// kept, by its full name, or by its PostScript name split at any of its hyphens into the
     /// family (or its family name) and the style: a Book or Plain face for Regular, short style
     /// names (`It`, `Cn`) spelled out, and the `PS`, `MT` or `PSMT` that PDF import leaves out of
-    /// a name left out too, or kept for a family that keeps it. Type in a font that is nowhere isn't, nor is type in
+    /// a name left out too, or kept for a family that keeps it. Type in a family by its family name
+    /// takes what a PostScript name adds to the family before its hyphen as style. A font named
+    /// for its family alone, or with no hyphen, answers Regular, Roman or Normal but not Book. Type in a font that is nowhere isn't, nor is type in
     /// another style of an installed Type 1 family, nor a regular style of a family whose only
     /// Type 1 font has a PostScript name without a hyphen that isn't the family's.
     #[cfg(not(target_arch = "wasm32"))]
@@ -376,6 +428,9 @@ mod tests {
             ("mt.pfb", "UnavtestMtPS-BoldMT", "", ""),
             ("bare-mt.pfa", "UnavtestBareMT", "", ""),
             ("keep-mt.pfb", "UnavtestKeepMT-Bold", "", ""),
+            ("fc.pfb", "UnavtestFcCondensed-Bold", "Unavtest Fc", ""),
+            ("fc-cn.pfb", "UnavtestFcCn-Black", "Unavtest Fc", ""),
+            ("fc-ex.pfa", "UnavtestFcExpanded-Roman", "Unavtest Fc", ""),
         ];
         for (file, postscript, family, full) in fonts {
             let pfb = file.to_ascii_lowercase().ends_with("pfb");
@@ -408,6 +463,13 @@ mod tests {
             ("Unavtest Mt", "Bold", "PS and MT left out"),
             ("Unavtest Bare", "Regular", "MT left out"),
             ("Unavtest Keep MT", "Bold", "MT kept in the family"),
+            ("Unavtest Wide", "Book", "Book of a font named for its family"),
+            ("Unavtest Nh", "Book", "Book of a hyphenless name"),
+            ("Unavtest Nh", "Roman", "Roman of a hyphenless name"),
+            ("Unavtest Fc", "Bold", "Another width by its family name"),
+            ("Unavtest Fc", "Condensed Bold", "The width by its family name"),
+            ("Unavtest Fc", "Condensed Black", "A short width by its family name"),
+            ("Unavtest Fc", "Expanded", "A width of a regular face by its family name"),
             ("Unavtest Nowhere", "Bold", "Nowhere"),
         ]);
         let NodeKind::Text(t) = &mut Arc::make_mut(&mut d.layers[0]).kind else { panic!("text") };
@@ -445,10 +507,24 @@ mod tests {
             "Unavtest Mt Bold (UnavtestMtPS-BoldMT)",
             "Unavtest Bare Regular (UnavtestBareMT)",
             "Unavtest Keep MT Bold (UnavtestKeepMT-Bold)",
+            "Unavtest Nh Roman (UnavtestNh)",
+            "Unavtest Fc Condensed Bold (UnavtestFcCondensed-Bold)",
+            "Unavtest Fc Condensed Black (UnavtestFcCn-Black)",
+            "Unavtest Fc Expanded (UnavtestFcExpanded-Roman)",
         ] {
             assert!(type1[0].contains(named), "{named} in {notes:?}");
         }
-        for unnamed in ["Unavtest Wide Bold", "Unavtest Nowhere", "Unavtest Cm", "Unavtest Fb", "Unavtest Long", "UnavtestPr-Book"] {
+        for unnamed in [
+            "Unavtest Wide Bold",
+            "Unavtest Nowhere",
+            "Unavtest Cm",
+            "Unavtest Fb",
+            "Unavtest Long",
+            "UnavtestPr-Book",
+            "Unavtest Wide Book",
+            "Unavtest Nh Book",
+            "Unavtest Fc Bold (",
+        ] {
             assert!(!type1[0].contains(unnamed), "{unnamed} in {notes:?}");
         }
         assert!(notes.iter().any(|n| n.starts_with(MISSING_FONTS_NOTE) && n.contains("Unavtest Nowhere")), "{notes:?}");
@@ -504,12 +580,14 @@ mod tests {
         let fonts = db.unavailable_fonts(&d);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(fonts.other_faces.len(), 2, "{fonts:?}");
-        assert_eq!(fonts.type1, ["Unavtest Sans Regular (UnavtestKept-Regular)"], "{fonts:?}");
+        assert_eq!(fonts.type1, ["UnavtestKept-Regular"], "{fonts:?}");
     }
 
     /// Type whose PostScript name an installed OpenType face has is not named in the Type 1 note,
     /// though a Type 1 copy of that font is installed too and the type's own style misses the face:
-    /// the font is installed in a format that can be read.
+    /// the font is installed in a format that can be read. Nor is type whose style, spelled out, an
+    /// installed face of its family has under another PostScript name (Regular for Roman), unless
+    /// the PostScript name the file kept is the Type 1 font's.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_type1_font_also_installed_as_opentype_gets_no_type1_note() {
@@ -519,18 +597,65 @@ mod tests {
         std::fs::write(dir.join("both.pfb"), type1_font("UnavtestBoth-BoldItalic", "Unavtest Both", "", true)).unwrap();
         std::fs::write(dir.join("both.pfa"), type1_font("UnavtestBoth-BoldItalic", "Unavtest Both", "", false)).unwrap();
         std::fs::write(dir.join("only.pfb"), type1_font("UnavtestOnly-BoldItalic", "Unavtest Only", "", true)).unwrap();
+        std::fs::write(dir.join("ot.pfb"), type1_font("UnavtestOt-BoldItalic", "Unavtest Ot", "", true)).unwrap();
+        std::fs::write(dir.join("rm.pfb"), type1_font("UnavtestRm-Roman", "Unavtest Rm", "", true)).unwrap();
         let db = FontDb::with_font_dirs(vec![dir.clone()]);
         let face = crate::test_fonts::named_copy(false, ("Unavtest Both", "Bold Italic", "1.0", "UnavtestBoth-BoldItalic")).unwrap();
         assert_eq!(db.add_font(face), 1);
+        let face = crate::test_fonts::named_copy(false, ("Unavtest Ot", "Bold Italic", "1.0", "UnavtestOtOT-BoldItalic")).unwrap();
+        assert_eq!(db.add_font(face), 1);
+        let face = crate::test_fonts::named_copy(false, ("Unavtest Rm", "Regular", "1.0", "UnavtestRmOT-Regular")).unwrap();
+        assert_eq!(db.add_font(face), 1);
         // As PDF import names the font of `Foo-BoldIt`.
-        let mut d = document(&[("Unavtest Both", "Bold It", "Both formats"), ("Unavtest Only", "Bold It", "Type 1 only")]);
-        for (node, name) in d.layers.iter_mut().zip(["UnavtestBoth-BoldIt", "UnavtestOnly-BoldIt"]) {
+        let mut d = document(&[
+            ("Unavtest Both", "Bold It", "Both formats"),
+            ("Unavtest Only", "Bold It", "Type 1 only"),
+            ("Unavtest Ot", "Bold It", "Style installed under another name"),
+            ("Unavtest Ot", "Bold It", "Type 1 name kept"),
+            ("Unavtest Rm", "Roman", "Regular installed"),
+        ]);
+        let kept = ["UnavtestBoth-BoldIt", "UnavtestOnly-BoldIt", "UnavtestOt-BoldIt", "UnavtestOt-BoldItalic", "UnavtestRm-Rmn"];
+        for (node, name) in d.layers.iter_mut().zip(kept) {
             let NodeKind::Text(t) = &mut Arc::make_mut(node).kind else { panic!("text") };
             t.runs[0].style.font_postscript = Some(name.into());
         }
         let fonts = db.unavailable_fonts(&d);
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(fonts.type1, ["Unavtest Only Bold It (UnavtestOnly-BoldItalic)"], "{fonts:?}");
+        assert_eq!(fonts.type1, ["Unavtest Only Bold It (UnavtestOnly-BoldItalic)", "Unavtest Ot Bold It (UnavtestOt-BoldItalic)"], "{fonts:?}");
+    }
+
+    /// The Type 1 search reads the font folders once: a second check gives the fonts found then,
+    /// until the catalog scans again or VectorCraft's own font folders change, the two parts of its
+    /// key (given here, as other tests change VectorCraft's folders meanwhile).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_type1_search_reads_the_folders_again_only_after_a_scan_or_a_change_of_the_folders() {
+        let dir = std::env::temp_dir().join(format!("vc-unavailable-type1-cache-{}", std::process::id()));
+        let other = dir.with_extension("other");
+        for d in [&dir, &other] {
+            let _ = std::fs::remove_dir_all(d);
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let font = dir.join("cache.pfb");
+        let write = || std::fs::write(&font, type1_font("UnavtestCache-Bold", "Unavtest Cache", "", true)).unwrap();
+        write();
+        let db = FontDb::with_font_dirs(vec![]);
+        let found = |key: (u64, u64)| db.type1_fonts_keyed(key, || vec![(dir.clone(), None), (other.clone(), None)]).len();
+        assert_eq!(found((1, 1)), 1);
+        std::fs::remove_file(&font).unwrap();
+        assert_eq!(found((1, 1)), 1, "the folders aren't read again");
+        assert_eq!(found((2, 1)), 0, "a scan has them read again");
+        write();
+        assert_eq!(found((2, 1)), 0, "the folders aren't read again");
+        let changed = found((2, 2));
+        let scans = db.catalog().completed_scans();
+        db.catalog().rescan();
+        let scanned = db.catalog().completed_scans();
+        for d in [&dir, &other] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+        assert_eq!(changed, 1, "a change of VectorCraft's folders has them read again");
+        assert!(scanned > scans, "each scan moves the key");
     }
 
     #[test]
