@@ -15455,7 +15455,8 @@ lands on:
   it also slides along the other onto the other art. With Shift it slides along the drag's own line until they meet,
   unless it lines up sooner. An Alt copy also lands on the original. With `false` it lines up as described and its art
   does not land. A selection grabbed by an anchor or by its edge lands that point, with this on or off. The contents of
-  an envelope and, while the guides are hidden, guide objects do not count as anchors or edges of the selection. The
+  an envelope and, while the guides are hidden, guide objects do not count as anchors or edges of the selection. A guide
+  object that Lock Guides deselects during the drag stays behind and does not count either. The
   search is limited, so in very dense art the selection may land on the nearest contact found by then, not the nearest
   of all. With View › Snap to Grid on (unless Prioritize Snap Targets Over Grid is on), or with Snap to Pixel on and its
   `moving` option on, its art does not land and the move snaps to the grid (with `forceSnapToGrid` off, only near a
