@@ -706,6 +706,16 @@ impl Session {
         label: &str,
         f: impl FnOnce(&mut Document, &mut Selection, &mut dyn FnMut(NodeId, Affine, vectorcraft_doc::Scaling)) -> Result<T>,
     ) -> Result<T> {
+        self.edit_with_mesh_transforms_validated(label, f, |_| Ok(()))
+    }
+
+    /// Record whole-object transforms and validate the refreshed document.
+    pub(crate) fn edit_with_mesh_transforms_validated<T>(
+        &mut self,
+        label: &str,
+        f: impl FnOnce(&mut Document, &mut Selection, &mut dyn FnMut(NodeId, Affine, vectorcraft_doc::Scaling)) -> Result<T>,
+        validate: impl Fn(EditValidation<'_>) -> Result<()>,
+    ) -> Result<T> {
         let transforms = RefCell::new(BTreeMap::new());
         let track = self.doc()?.global_edit.is_some();
         let transform = |doc: &Document, id| {
@@ -715,13 +725,19 @@ impl Session {
             }
             doc.ancestry(id)?.iter().rev().find_map(|id| transforms.get(id).copied())
         };
-        self.edit_with_mesh_effect(label, MeshEffect::RecordedTransforms(&transform), |d, sel| {
-            f(d, sel, &mut |id, xf, scaling| {
-                if track {
-                    transforms.borrow_mut().insert(id, (xf, scaling));
-                }
-            })
-        })
+        self.edit_reporting_snap_validated(
+            label,
+            MeshEffect::RecordedTransforms(&transform),
+            |d, sel| {
+                f(d, sel, &mut |id, xf, scaling| {
+                    if track {
+                        transforms.borrow_mut().insert(id, (xf, scaling));
+                    }
+                })
+            },
+            validate,
+        )
+        .map(|(value, _)| value)
     }
 
     /// [`Session::edit`], with Global Edit passing the change on from the selection `f` leaves only,
@@ -2277,8 +2293,12 @@ impl Session {
             }
             Some(LastTransform::Matrix(craft_geom::Affine::translate(moved), options))
         } else if preview.0 == "object.transformEach" && changed {
-            // Transform Again repeats it as it stood when OK was pressed.
-            Some(LastTransform::Each(preview.1.clone()))
+            // The preview already noted repeaterExtent if it was enabled by default.
+            let mut params = preview.1.clone();
+            if let Some(params) = params.as_object_mut() {
+                params.insert("repeaterExtent".into(), serde_json::json!(cmd::repeater_extent_option(&preview.1, false)));
+            }
+            Some(LastTransform::Each(params))
         } else {
             None
         };
@@ -3172,7 +3192,8 @@ fn selection_steps_load_paints(steps: &[(String, Value)]) -> bool {
 }
 
 /// Record the resolved preview options, omitting its targets so Transform Again uses the
-/// current selection and omitting Draw Behind so its copies are placed above.
+/// current selection and omitting Draw Behind so its copies are placed above. A given
+/// `repeaterExtent` is recorded as whether it applied.
 pub(crate) fn committed_matrix_transform(params: &Value) -> Option<LastTransform> {
     let matrix = cmd::matrix_param(params, "matrix")?;
     let mut options = params.clone();
@@ -3180,6 +3201,9 @@ pub(crate) fn committed_matrix_transform(params: &Value) -> Option<LastTransform
         for key in ["matrix", "ids", "drawBehind"] {
             options.remove(key);
         }
+    }
+    if options.get("repeaterExtent").is_some() {
+        options["repeaterExtent"] = serde_json::json!(cmd::can_resize_repeater_extent(matrix) && cmd::repeater_extent_option(&options, false));
     }
     Some(LastTransform::Matrix(matrix, options))
 }
