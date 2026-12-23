@@ -460,6 +460,30 @@ const BIG: Rect = Rect::new(-100_000.0, -100_000.0, 100_000.0, 100_000.0);
 /// How deep [`Writer::paint_reach`] looks into members and symbol art.
 const MAX_REACH_DEPTH: u32 = 64;
 
+/// How far an object paints past its visual box ([`Writer::paint_reach`]).
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct PaintReach {
+    /// Raster effects and brush art together.
+    all: f64,
+    /// Without the room for brush art. A symbol instance leaves its own room for the brushes in its
+    /// art, which it can paint, stretch and scale.
+    effects: f64,
+}
+
+impl PaintReach {
+    fn max(self, other: Self) -> Self {
+        Self { all: self.all.max(other.all), effects: self.effects.max(other.effects) }
+    }
+
+    fn plus(self, other: Self) -> Self {
+        Self { all: self.all + other.all, effects: self.effects + other.effects }
+    }
+
+    fn times(self, k: f64) -> Self {
+        Self { all: self.all * k, effects: self.effects * k }
+    }
+}
+
 /// Attributes of every `<mask>`: user-space units, and luminance taken from the sRGB values (as the
 /// canvas and PDF take it) rather than from linearised ones.
 pub(super) const MASK: &str = "maskUnits=\"userSpaceOnUse\" color-interpolation=\"sRGB\"";
@@ -1167,9 +1191,9 @@ impl Writer<'_> {
     /// The box of what `n` paints in the current user space, as [`Self::region_attrs`] measures
     /// it: `Some(None)` when it has no box, `None` when the box can't be told (type, or nesting
     /// deeper than [`MAX_REACH_DEPTH`]).
-    fn paint_box(&self, symbols: &vectorcraft_doc::SymbolBoxes, art_reach: &mut HashMap<String, f64>, n: &Node) -> Option<Option<Rect>> {
+    fn paint_box(&self, symbols: &vectorcraft_doc::SymbolBoxes, art_reach: &mut HashMap<String, PaintReach>, n: &Node) -> Option<Option<Rect>> {
         let Some(v) = n.visual_bounds_with(symbols) else { return Some(None) };
-        let r = self.paint_reach(symbols, art_reach, n, v, 0)?;
+        let r = self.paint_reach(symbols, art_reach, n, v, 0)?.all;
         let g = n.geometric_bounds_with(symbols).unwrap_or(v);
         let stroke = [g.x0 - v.x0, g.y0 - v.y0, v.x1 - g.x1, v.y1 - g.y1].into_iter().fold(0.0, f64::max);
         let scaled = self.xf.transform_rect_bbox(v.inflate(r, r));
@@ -1178,7 +1202,7 @@ impl Writer<'_> {
     }
 
     /// [`Self::region_attrs`] with the document's symbol boxes and the symbols' art reach so far.
-    fn region_of(&self, symbols: &vectorcraft_doc::SymbolBoxes, art_reach: &mut HashMap<String, f64>, nodes: &[&Node]) -> String {
+    fn region_of(&self, symbols: &vectorcraft_doc::SymbolBoxes, art_reach: &mut HashMap<String, PaintReach>, nodes: &[&Node]) -> String {
         let mut painted: Option<Rect> = None;
         let mut measured = true;
         for n in nodes {
@@ -1202,18 +1226,19 @@ impl Writer<'_> {
     /// canvas allows for it), and the most that one of its members or its
     /// symbol's art reaches past its own box, spread by its own effects. `art_reach` keeps each
     /// symbol's art reach by name once measured, so art used many times is measured once. An
-    /// instance that enlarges its art strokes grows that reach by its stroke scale. A live
-    /// object is measured as the art it is written as: expanded on its own, as [`Self::node`]
-    /// expands it, so with the same limits. `None` when `n`, its members or its symbol's art hold
-    /// type, or nest deeper than [`MAX_REACH_DEPTH`].
+    /// instance that enlarges its art strokes grows that reach by its stroke scale, and leaves room
+    /// for the brushed strokes it draws ([`vectorcraft_brush::instance_reach`]), those that only the
+    /// instance paints included. A live object is measured as the art it is written as:
+    /// expanded on its own, as [`Self::node`] expands it, so with the same limits. `None` when `n`,
+    /// its members or its symbol's art hold type, or nest deeper than [`MAX_REACH_DEPTH`].
     fn paint_reach(
         &self,
         symbols: &vectorcraft_doc::SymbolBoxes,
-        art_reach: &mut HashMap<String, f64>,
+        art_reach: &mut HashMap<String, PaintReach>,
         n: &Node,
         b: Rect,
         depth: u32,
-    ) -> Option<f64> {
+    ) -> Option<PaintReach> {
         use vectorcraft_effects::RasterFx;
         // Type draws past its measured box in a reader's own font.
         if matches!(n.kind, NodeKind::Text(_)) {
@@ -1228,8 +1253,8 @@ impl Writer<'_> {
                 .sum()
         };
         let items = n.appearance.items.iter().map(|i| reach(i.effects())).fold(0.0, f64::max);
-        let brush = vectorcraft_brush::reach(symbols, n);
-        let own = reach(&n.appearance.effects) + items + brush;
+        let effects = reach(&n.appearance.effects) + items;
+        let own = PaintReach { all: effects + vectorcraft_brush::reach(symbols, n), effects };
         if vectorcraft_doc::live::is_live(n) {
             if depth >= MAX_REACH_DEPTH {
                 return None;
@@ -1237,7 +1262,8 @@ impl Writer<'_> {
             let g = vectorcraft_effects::expand_live_deep(Some(self.doc), n);
             let Some(gb) = g.visual_bounds_with(symbols) else { return Some(own) };
             let past = [b.x0 - gb.x0, b.y0 - gb.y0, gb.x1 - b.x1, gb.y1 - b.y1].into_iter().fold(0.0, f64::max);
-            return Some(own + past + self.paint_reach(symbols, art_reach, &g, gb, depth + 1)?);
+            let past = PaintReach { all: past, effects: past };
+            return Some(own.plus(past).plus(self.paint_reach(symbols, art_reach, &g, gb, depth + 1)?));
         }
         let symbol = match &n.kind {
             NodeKind::SymbolInstance { symbol, xf } => self.symbol_lookup.symbol(symbol).map(|s| (s, xf)),
@@ -1249,7 +1275,7 @@ impl Writer<'_> {
         if depth >= MAX_REACH_DEPTH {
             return None;
         }
-        let mut inner: f64 = 0.0;
+        let mut inner = PaintReach::default();
         for c in n.children().into_iter().flatten() {
             if let Some(cb) = c.visual_bounds_with(symbols) {
                 inner = inner.max(self.paint_reach(symbols, art_reach, c, cb, depth + 1)?);
@@ -1261,18 +1287,23 @@ impl Writer<'_> {
                 None => {
                     let r = match s.art.visual_bounds_with(symbols) {
                         Some(ab) => self.paint_reach(symbols, art_reach, &s.art, ab, depth + 1)?,
-                        None => 0.0,
+                        None => PaintReach::default(),
                     };
                     art_reach.insert(s.name.clone(), r);
                     r
                 }
             };
-            let art = if vectorcraft_doc::symbol_overrides::scales_art_strokes(n) { art * n.art_stroke_scale().max(1.0) } else { art };
+            let art = if vectorcraft_doc::symbol_overrides::scales_art_strokes(n) { art.times(n.art_stroke_scale().max(1.0)) } else { art };
             // The art's reach, measured in symbol space, as far as the instance can stretch it.
             let [xx, xy, yx, yy, _, _] = xf.as_coeffs();
-            inner = inner.max(art * xx.hypot(xy).max(yx.hypot(yy)).max(1.0));
+            let art = art.times(xx.hypot(xy).max(yx.hypot(yy)).max(1.0));
+            // Brushed strokes that neither the art nor the instance paints draw nothing.
+            let paints =
+                art.all > art.effects || n.extras().symbol_overrides.iter().any(|o| [&o.fill, &o.stroke].into_iter().flatten().any(|p| !p.is_none()));
+            let brush = if paints { vectorcraft_brush::instance_reach(symbols, n, &s.name) } else { 0.0 };
+            inner = inner.max(PaintReach { all: art.all.max(art.effects + brush), effects: art.effects });
         }
-        Some(own + inner)
+        Some(own.plus(inner))
     }
 
     /// Props of a group (or layer): a knockout group is isolated, a hidden one not displayed.
