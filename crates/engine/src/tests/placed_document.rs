@@ -5859,6 +5859,152 @@ fn flattening_a_clipping_layer_keeps_its_art_out_of_the_layer_above() {
     }
 }
 
+/// Art below a flattened clipping layer stays in its own layer when that layer has opacity, or does
+/// not print. The latter also holds when the topmost art flattened with them is ordinary art in a
+/// plain layer above.
+#[test]
+fn flattening_a_clipping_layer_under_other_art_leaves_the_art_below_in_its_layer() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    for (prints, covered) in [(false, true), (false, false), (true, false)] {
+        let case = format!("prints {prints}, covered {covered}");
+        let mut s = session();
+        let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let red = Paint::solid(Color::rgb8(RED[0], RED[1], RED[2]));
+        let mut clip = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(100.0, 100.0, 300.0, 200.0)), Appearance::basic(Paint::None, red, 20.0));
+        clip.appearance.stroke_mut().unwrap().opacity = 0.5;
+        clip.set_clipping_path(true);
+        let page = Rect::new(0.0, 0.0, 400.0, 300.0);
+        let art = Node::path(d.alloc_id(), shapes::rectangle(page), look(RED));
+        let below = Node::path(d.alloc_id(), shapes::rectangle(page), look(BLUE));
+        let mut cover = Node::path(d.alloc_id(), shapes::rectangle(page), look(RED));
+        cover.opacity = 0.5;
+        let mut middle = Node::layer(d.alloc_id(), "Middle", vectorcraft_doc::LayerColor::Preset(1));
+        *middle.children_mut().unwrap() = vec![Arc::new(clip), Arc::new(art)];
+        middle.set_clips(true);
+        let mut upper = Node::layer(d.alloc_id(), "Upper", vectorcraft_doc::LayerColor::Preset(2));
+        *upper.children_mut().unwrap() = if covered { vec![Arc::new(cover)] } else { vec![] };
+        let (below_id, middle_id, upper_id) = (below.id, middle.id, upper.id);
+        let l = Arc::make_mut(&mut d.layers[0]);
+        let lower = l.id;
+        *l.children_mut().unwrap() = vec![Arc::new(below)];
+        if prints {
+            l.opacity = 0.5;
+        }
+        let NodeKind::Layer { printable, .. } = &mut l.kind else { panic!("layer fixture") };
+        *printable = prints;
+        d.layers.extend([Arc::new(middle), Arc::new(upper)]);
+        let before = picture(&s);
+
+        s.execute("object.flattenTransparency", &json!({"ids": [lower.0, middle_id.0, upper_id.0]})).unwrap();
+        let d = &s.doc().unwrap().doc;
+        assert!(!d.node(middle_id).unwrap().clips(), "{case}: the clipping layer was flattened");
+        assert_eq!(d.parent_of(below_id), Some(lower), "{case}: the art below keeps its layer");
+        if prints {
+            let after = picture(&s);
+            for (x, y) in [(200, 95), (200, 150), (20, 20)] {
+                assert!(near(picture_at(&before, x, y), picture_at(&after, x, y)), "{case}: at {x}, {y}");
+            }
+        }
+    }
+}
+
+/// The fill of a clipping layer below a flattened one shows at full strength through the flat art,
+/// behind the art of a sublayer with opacity.
+#[test]
+fn flattening_a_clipping_layer_draws_the_fill_below_behind_a_sublayer_with_opacity() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = session();
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let red = Paint::solid(Color::rgb8(RED[0], RED[1], RED[2]));
+    let page = shapes::rectangle(Rect::new(0.0, 0.0, 400.0, 300.0));
+    let mut filled = Node::path(d.alloc_id(), page.clone(), look(BLUE));
+    filled.set_clipping_path(true);
+    let below = Node::path(d.alloc_id(), page.clone(), look(RED));
+    let below_id = below.id;
+    let mut pale = Node::layer(d.alloc_id(), "Pale", vectorcraft_doc::LayerColor::Preset(1));
+    *pale.children_mut().unwrap() = vec![Arc::new(below)];
+    pale.opacity = 0.5;
+    let pale_id = pale.id;
+    let mut clip = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(100.0, 100.0, 300.0, 200.0)), Appearance::basic(Paint::None, red, 20.0));
+    clip.appearance.stroke_mut().unwrap().opacity = 0.5;
+    clip.set_clipping_path(true);
+    let art = Node::path(d.alloc_id(), page, look(RED));
+    let mut upper = Node::layer(d.alloc_id(), "Upper", vectorcraft_doc::LayerColor::Preset(2));
+    *upper.children_mut().unwrap() = vec![Arc::new(clip), Arc::new(art)];
+    upper.set_clips(true);
+    let upper_id = upper.id;
+    let l = Arc::make_mut(&mut d.layers[0]);
+    let lower = l.id;
+    *l.children_mut().unwrap() = vec![Arc::new(filled), Arc::new(pale)];
+    l.set_clips(true);
+    d.layers.push(Arc::new(upper));
+    let before = picture(&s);
+
+    s.execute("object.flattenTransparency", &json!({"ids": [lower.0, upper_id.0]})).unwrap();
+    let d = &s.doc().unwrap().doc;
+    assert!(!d.node(upper_id).unwrap().clips(), "the clipping layer was flattened");
+    assert_eq!(d.parent_of(below_id), Some(pale_id), "the art below keeps its layer");
+    let after = picture(&s);
+    for (x, y) in [(20, 20), (200, 95), (200, 150)] {
+        let (was, is) = (picture_at(&before, x, y), picture_at(&after, x, y));
+        assert!(near(was, is), "{was:?} became {is:?} at {x}, {y}");
+    }
+}
+
+/// A clipping layer with opacity in another clipping layer keeps its art out of the sublayer above it
+/// when art below the outer layer overlaps them too.
+#[test]
+fn flattening_a_nested_clipping_layer_keeps_its_art_out_of_the_sublayer_above() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = session();
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let red = Paint::solid(Color::rgb8(RED[0], RED[1], RED[2]));
+    let frame = shapes::rectangle(Rect::new(100.0, 100.0, 300.0, 200.0));
+    let page = Rect::new(0.0, 0.0, 400.0, 300.0);
+    let mut clip = Node::path(d.alloc_id(), frame.clone(), Appearance::basic(Paint::None, red, 20.0));
+    clip.appearance.stroke_mut().unwrap().opacity = 0.5;
+    clip.set_clipping_path(true);
+    let art = Node::path(d.alloc_id(), shapes::rectangle(page), look(BLUE));
+    let mut inner = Node::layer(d.alloc_id(), "Inner", vectorcraft_doc::LayerColor::Preset(1));
+    *inner.children_mut().unwrap() = vec![Arc::new(clip), Arc::new(art)];
+    inner.set_clips(true);
+    inner.opacity = 0.5;
+    let mut above = Node::path(d.alloc_id(), shapes::rectangle(page), look(RED));
+    above.opacity = 0.5;
+    let mut plain = Node::layer(d.alloc_id(), "Plain", vectorcraft_doc::LayerColor::Preset(2));
+    // The fill of the outer clipping path keeps the art of the sublayers in the outer layer.
+    let mut outer_clip = Node::path(d.alloc_id(), frame, look(BLUE));
+    outer_clip.set_clipping_path(true);
+    let below = Node::path(d.alloc_id(), shapes::rectangle(page), look(RED));
+    let (inner_id, plain_id, above_id, below_id) = (inner.id, plain.id, above.id, below.id);
+    *plain.children_mut().unwrap() = vec![Arc::new(above)];
+    let mut outer = Node::layer(d.alloc_id(), "Outer", vectorcraft_doc::LayerColor::Preset(3));
+    *outer.children_mut().unwrap() = vec![Arc::new(outer_clip), Arc::new(inner), Arc::new(plain)];
+    outer.set_clips(true);
+    let outer_id = outer.id;
+    let l = Arc::make_mut(&mut d.layers[0]);
+    let lower = l.id;
+    *l.children_mut().unwrap() = vec![Arc::new(below)];
+    d.layers.push(Arc::new(outer));
+    let before = picture(&s);
+
+    s.execute("object.flattenTransparency", &json!({"ids": [lower.0, outer_id.0]})).unwrap();
+    // The fill of the outer clipping path is not drawn at the opacity of the inner layer.
+    let after = picture(&s);
+    for (x, y) in [(200, 150), (20, 20)] {
+        assert!(near(picture_at(&before, x, y), picture_at(&after, x, y)), "at {x}, {y}");
+    }
+    let d = &s.doc().unwrap().doc;
+    assert!(d.node(outer_id).unwrap().clips(), "the outer clipping path is opaque and stays");
+    assert!(!d.node(inner_id).unwrap().clips(), "the inner clipping layer was flattened");
+    assert_eq!(d.node(inner_id).unwrap().opacity, 0.5);
+    assert!(d.node(above_id).is_none(), "the art above was flattened");
+    for id in [inner_id, plain_id] {
+        assert_eq!(d.node(id).unwrap().children().unwrap().len(), 1, "each sublayer keeps flat art of its own");
+    }
+    assert_eq!(d.parent_of(below_id), Some(lower), "the art below keeps its layer");
+}
+
 /// Hidden sublayers, template and non-printing ones too, do not keep a clipping layer from being
 /// flattened with the paint of its clipping path. They stay hidden, clipped and whole, with their
 /// own settings.

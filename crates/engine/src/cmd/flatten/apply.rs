@@ -6,8 +6,8 @@ use vectorcraft_doc::pattern::MaskScope;
 use vectorcraft_render::draws_transparent_bitmap;
 
 use super::analysis::{
-    OutlineOutput, Scratch, effects_source, finite, flatten_groups, has_effects, live_clip_region, masked, outline_text_in_place,
-    outlined_clipping_text, outlined_text_as_drawn, overlapping, painted, reach, shows_transparent_tiles,
+    OutlineOutput, Scratch, effects_source, enclosing_transparency, finite, flatten_groups, has_effects, live_clip_region, masked,
+    outline_text_in_place, outlined_clipping_text, outlined_text_as_drawn, overlapping, painted, reach, shows_transparent_tiles,
 };
 use super::compose::{
     Builder, CLEAR, Composer, Elem, Fill, Kind, OUTLINE_CORNERS, PlacedRamp, Px, WHITE, grown_clip, painted_outline, smooth_region,
@@ -306,13 +306,15 @@ fn plan_keeping(
         };
         // A group that stays inside the clip groups and clipping layers of its topmost object
         // replaces only the objects inside them, over the others, which are flattened on their own.
-        let (g, under) = match inside_and_under(src, roots, &g).or_else(|| in_layer_and_under(src, roots, &g, &o.clip_layer_groups)) {
-            Some((inside, under)) => {
-                queue.push((under.clone(), keep_layer_alpha));
-                (inside, under)
-            }
-            None => (g, vec![]),
-        };
+        // What is left of the group can still hold art that keeps apart, so it is split until it does not.
+        let (mut g, mut under) = (g, vec![]);
+        while let Some((inside, below)) = inside_and_under(src, roots, &g).or_else(|| in_layer_and_under(src, roots, &g, &o.clip_layer_groups)) {
+            under.extend(below);
+            g = inside;
+        }
+        if !under.is_empty() {
+            queue.push((under.clone(), keep_layer_alpha));
+        }
         // Composited over white, the group covers what it is drawn over, so it is composited over
         // the fills of the clipping paths around it and the objects under it in the same kind of
         // layer. Composited over nothing, it keeps its alpha and they show through.
@@ -335,9 +337,20 @@ fn plan_keeping(
             let mut seen = vec![];
             let (mut under, mut out) = (vec![], vec![]);
             for (k, &i) in composited.iter().enumerate() {
+                let own = if k < below { own_layers(src, roots[i], top) } else { vec![] };
+                let groups: Vec<&Node> = own.into_iter().filter(|a| !draws_as_is(a)).collect();
+                // The fills of the clipping paths around such a layer or group are not in it: they go
+                // behind it, in those around it.
+                for (depth, around) in groups.iter().enumerate() {
+                    let before = seen.len();
+                    let nothing = Node::group(around.id, vec![]);
+                    let fills = clipped_by_ancestors(src, around.id, &nothing, Some((&mut seen, extent)));
+                    if seen.len() > before {
+                        under.push((groups[..depth].to_vec(), fills));
+                    }
+                }
                 let n = clipped_by_ancestors(src, roots[i], &nodes[i], backdrop.then_some((&mut seen, extent)));
                 if k < below {
-                    let groups = own_layers(src, roots[i], top).into_iter().filter(|a| !draws_as_is(a)).collect();
                     under.push((groups, n));
                 } else {
                     out.push(n);
@@ -973,16 +986,18 @@ fn inside_and_under(src: &Document, roots: &[NodeId], g: &[usize]) -> Option<(Ve
 /// drawn in its layer, and those under them. The latter start at the first object in a layer that
 /// prints, shows or is a template where that layer differs, or that a layer or group with opacity, a
 /// blend mode, isolation, an opacity mask or effects holds without the topmost object, or the other
-/// way round. Only a clip group of `groups` and the objects under one keep apart. `None` when there
-/// is no such object.
+/// way round. Only a clip group of `groups` and the objects under one keep apart. With ordinary art
+/// on top, those objects do so only where their layers print, show or are templates differently.
+/// `None` when there is no such object.
 fn in_layer_and_under(src: &Document, roots: &[NodeId], g: &[usize], groups: &[NodeId]) -> Option<(Vec<usize>, Vec<usize>)> {
-    let top = g.last().map(|&i| roots[i]).filter(|_| g.iter().any(|&i| groups.contains(&roots[i])))?;
+    let top = roots[*g.last()?];
+    let highest = g.iter().rposition(|&i| groups.contains(&roots[i]))?;
     let state = layer_state(src, top);
     let changes = |a: &&Node| !draws_as_is(a) || masked(a) || has_effects(a);
     let changed = |id: NodeId, other: NodeId| own_layers(src, id, Some(other)).iter().any(changes);
     let apart =
-        |id: NodeId| (groups.contains(&top) || groups.contains(&id)) && (layer_state(src, id) != state || changed(top, id) || changed(id, top));
-    let (under, inside) = g.split_at(g.iter().rposition(|&i| apart(roots[i]))? + 1);
+        |id: NodeId| layer_state(src, id) != state || ((groups.contains(&top) || groups.contains(&id)) && (changed(top, id) || changed(id, top)));
+    let (under, inside) = g.split_at(g[..=highest].iter().rposition(|&i| apart(roots[i]))? + 1);
     Some((inside.to_vec(), under.to_vec()))
 }
 
@@ -2546,11 +2561,7 @@ fn inspected_art_shows_transparency(doc: Document, o: &FlattenOptions) -> bool {
 fn names_see_through_brush(doc: &Document, o: &FlattenOptions) -> bool {
     let (lookup, mut seen, mut found) = (BrushLookup::default(), HashSet::new(), false);
     doc.visit_stored(|n, _| {
-        let type_path = match &n.kind {
-            NodeKind::Text(t) => t.type_path_paint.as_deref(),
-            _ => None,
-        };
-        for item in n.appearance.items.iter().chain(type_path.into_iter().flat_map(|a| &a.items)) {
+        for item in stored_items(n) {
             if !found
                 && let AppearanceItem::Stroke(s) = item
                 && let Some(name) = &s.brush
@@ -2561,6 +2572,15 @@ fn names_see_through_brush(doc: &Document, o: &FlattenOptions) -> bool {
         }
     });
     found
+}
+
+/// The fills and strokes of `n`, and those of the frame or path of type.
+fn stored_items(n: &Node) -> impl Iterator<Item = &AppearanceItem> {
+    let type_path = match &n.kind {
+        NodeKind::Text(t) => t.type_path_paint.as_deref(),
+        _ => None,
+    };
+    n.appearance.items.iter().chain(type_path.into_iter().flat_map(|a| &a.items))
 }
 
 /// Whether `brush` of `doc` can paint art with transparency that `o` flattens. Symbols, patterns and
@@ -2575,7 +2595,7 @@ fn can_paint_see_through(doc: &Document, o: &FlattenOptions, brush: &Brush) -> b
             let mut named = false;
             art.walk(&mut |n| {
                 named |= matches!(n.kind, NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_))
-                    || n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some()))
+                    || stored_items(n).any(|i| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some()))
                     || matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.inline.is_some()))
                     || vectorcraft_doc::swatches::node_paints(n).any(|p| matches!(p, Paint::Pattern { .. }));
             });
@@ -3121,7 +3141,14 @@ pub(super) fn see_through_clip_layers(d: &Document, layers: &[NodeId], o: &Flatt
         // A pattern or brush counted there can still be opaque: the plan of the path alone tells.
         let mut alone = Node::group(id, vec![clip.clone()]);
         alone.set_clips(true);
-        let alone = isolated_doc(d, vec![alone]);
+        let mut alone = isolated_doc(d, vec![alone]);
+        // A failed outline is ignored where the layers around the path hide it, as in the full plan.
+        let (opacity, knockout) = enclosing_transparency(d, clip.id);
+        for l in &mut alone.layers {
+            let l = Arc::make_mut(l);
+            l.opacity = opacity;
+            l.knockout = if knockout { Knockout::On } else { Knockout::Off };
+        }
         if !effects::stroke::without_lobe_fallback(|| plan(&alone, &[id], o, false, None))?.transparent.is_empty() {
             out.push(id);
         }
@@ -3699,6 +3726,26 @@ mod tests {
 
     use super::*;
     use crate::Session;
+
+    /// A brush counts as able to paint see-through art when type in its art has a brush on its frame or
+    /// type path, as when the brush is on the type itself.
+    #[test]
+    fn brush_art_with_a_brush_on_its_type_frame_can_paint_see_through() {
+        let d = Document::new(10.0, 10.0);
+        for (brushed, on_frame) in [(false, true), (true, true), (true, false)] {
+            let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+            look.stroke_mut().unwrap().brush = brushed.then(|| "Pale".into());
+            let mut text = vectorcraft_doc::TextObject::point((0.0, 0.0).into(), "H", Default::default());
+            text.type_path_paint = on_frame.then(|| Box::new(look.clone()));
+            let mut art = Node::new(NodeId(1), NodeKind::Text(Box::new(text)));
+            if !on_frame {
+                art.appearance = look.into();
+            }
+            let kind = BrushKind::Scatter(vectorcraft_brush::Scatter { art, ..Default::default() });
+            let brush = Brush { name: "Outer".into(), kind };
+            assert_eq!(can_paint_see_through(&d, &FlattenOptions::default(), &brush), brushed, "brushed {brushed}, on the frame {on_frame}");
+        }
+    }
 
     #[test]
     fn symbol_transparency_scan_limits_modified_instances() {
