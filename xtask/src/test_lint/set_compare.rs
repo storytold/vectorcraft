@@ -12,7 +12,8 @@
 //!
 //! - A list whose length or count the test also asserts, and the length of a set
 //!   (`….collect::<HashSet<_>>().len()`), which is how a test counts distinct items. The assertion
-//!   has to state the number (`got.len() % 2` does not) of the same local, unchanged in between.
+//!   has to state the number (`got.len() % 2` and `got.len() as u8` do not) of the same local,
+//!   which nothing changes between the two reads, not even an operand of either assertion.
 //! - Items that cannot repeat: map keys, a numbered list, a result of set operations and a local
 //!   that is a set. One such list is enough, on either side: the source does not show which operand
 //!   the code under test gave.
@@ -36,8 +37,8 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
     let mut hits = vec![];
     for t in &file.tests {
         let asserts: Vec<_> = macro_calls(m, t.open, t.close).into_iter().filter(|c| is_assert_macro(&c.name)).collect();
-        // Each assertion, from its name to the end of its arguments, with the values it states.
-        let checks: Vec<(Span, Vec<String>)> = asserts.iter().map(|a| (span(a), stated(m, a))).collect();
+        // Each assertion with the values it states.
+        let checks: Vec<(&MacroCall, Vec<String>)> = asserts.iter().map(|a| (a, stated(m, a))).collect();
         for a in asserts.iter().filter(|a| a.name.ends_with("assert_eq")) {
             let [left, right, ..] = a.args[..] else { continue };
             let found = [(left, right), (right, left)].into_iter().any(|(set, other)| {
@@ -46,7 +47,7 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
                 // Either operand can be the one under test.
                 let sees = |list: &str| {
                     distinct(m, t, list, a.at)
-                        || checks.iter().any(|(check, values)| counts(values, list, &|read| same_state(m, t, read, *check, span(a))))
+                        || checks.iter().any(|(check, values)| counts(values, list, &|read, count| same_state(m, t, read, (check, count), (a, list))))
                 };
                 !sees(&list) && !collected(&other).is_some_and(sees)
             });
@@ -119,11 +120,6 @@ fn keeps_items(steps: &str) -> bool {
         .all(|step| top_level_at(steps, step).is_empty())
 }
 
-/// The assertion `a`, from its name to the end of its arguments.
-fn span(a: &MacroCall) -> Span {
-    (a.at, a.args.last().map_or(a.at, |last| last.1))
-}
-
 /// The values (without whitespace) that the assertion `a` states to be equal to something: the
 /// operands of `assert_eq!`, and the sides of each `==` that `assert!` requires. A bound
 /// (`list.len() > 0`) states no value.
@@ -164,11 +160,17 @@ fn values(e: &str) -> Vec<String> {
     vec![e.to_owned()]
 }
 
+/// Integer types that hold every length. A list has at most `isize::MAX` items.
+const WIDE: &[&str] = &["usize", "isize", "u64", "i64", "u128", "i128"];
+
 /// Whether the stated `value` gives the number `count` (`got.len()`): the number itself, a cast of
-/// it, or a sum, difference or product of it with integers. `got.len() % 2` does not.
+/// it to a type that holds every length, or a sum, difference or product of it with integers.
+/// `got.len() % 2` does not, and neither does `got.len() as u8`.
 fn gives_number(value: &str, count: &str) -> bool {
     let is_count = |part: &str| {
-        part.strip_prefix(count).is_some_and(|rest| rest.is_empty() || rest.strip_prefix("as").is_some_and(|kind| kind.bytes().all(is_ident)))
+        // `as u64` without its spaces. No type in [`WIDE`] has `as` in its name.
+        let mut casts = part.strip_prefix(count).into_iter().flat_map(|rest| rest.split("as"));
+        casts.next() == Some("") && casts.all(|kind| WIDE.contains(&kind))
     };
     let mut parts = vec![];
     let mut start = 0;
@@ -183,10 +185,11 @@ fn gives_number(value: &str, count: &str) -> bool {
 }
 
 /// Whether one of the stated `values` is the number of items `chain` gives. `same` says whether an
-/// expression has the value in that assertion that it has in the comparison.
-fn counts(values: &[String], chain: &str, same: &dyn Fn(&str) -> bool) -> bool {
+/// expression has the value in that assertion, where the number is read, that it has in the
+/// comparison.
+fn counts(values: &[String], chain: &str, same: &dyn Fn(&str, &str) -> bool) -> bool {
     let head = head(chain);
-    let states = |count: &str, read: &str| values.iter().any(|value| gives_number(value, count)) && same(read);
+    let states = |count: &str, read: &str| values.iter().any(|value| gives_number(value, count)) && same(read, count);
     // The length of the list is the number of items only when no step leaves some out or adds some.
     let one_each =
         !["filter", "flat", "take", "skip", "chain", "zip", "step_by", "scan", "map_while"].iter().any(|step| chain.contains(&format!(".{step}")));
@@ -194,49 +197,83 @@ fn counts(values: &[String], chain: &str, same: &dyn Fn(&str) -> bool) -> bool {
         || one_each && (states(&format!("{head}.len()"), head) || states(&format!("{head}.iter().count()"), head))
 }
 
-/// Methods that change how many items a list holds.
+/// Methods of `Vec`, `VecDeque`, `LinkedList` and slices that change how many items a list holds.
 const RESIZES: &[&str] = &[
     "append",
     "clear",
+    "clone_from",
     "dedup",
     "dedup_by",
     "dedup_by_key",
     "drain",
     "extend",
     "extend_from_slice",
+    "extend_from_within",
+    "extract_if",
     "insert",
+    "insert_mut",
     "pop",
     "pop_back",
+    "pop_back_if",
     "pop_front",
+    "pop_front_if",
+    "pop_if",
     "push",
     "push_back",
+    "push_back_mut",
     "push_front",
+    "push_front_mut",
+    "push_mut",
     "remove",
     "resize",
+    "resize_with",
     "retain",
     "retain_mut",
     "splice",
     "split_off",
+    "split_off_first",
+    "split_off_last",
     "swap_remove",
+    "swap_remove_back",
+    "swap_remove_front",
     "truncate",
 ];
 
-/// Whether `text` reads the same locals in the assertions `check` and `compared`, which the test
-/// does not change between them, and the test can run `check`.
-fn same_state(m: &[u8], t: &TestFn, text: &str, check: Span, compared: Span) -> bool {
+/// Whether `list` reads the same locals in the assertion that states `count`, the number of its
+/// items, and in the one that compares the iterator `chain` of it. The test does not change them
+/// between the two reads, and it can run the assertion of the number.
+fn same_state(m: &[u8], t: &TestFn, list: &str, (check, count): (&MacroCall, &str), (compared, chain): (&MacroCall, &str)) -> bool {
     let start = t.open + 1;
     let body = &m[start..t.close];
-    let (first, last) = if check.0 <= compared.0 { (check, compared) } else { (compared, check) };
-    let (from, to) = (first.1 - start, last.0.max(first.1) - start);
-    places(text).into_iter().all(|place| {
+    let (check_first, a, b) = (check.at <= compared.at, (check, count), (compared, chain));
+    let ((first, first_read), (last, last_read)) = if check_first { (a, b) } else { (b, a) };
+    // The message runs only when the assertion fails.
+    let end = |a: &MacroCall, args: usize| a.args.iter().take(args).last().map_or(a.at, |arg| arg.1) - start;
+    let operands = |a: &MacroCall| (a.at - start, end(a, if a.name.ends_with("assert") { 1 } else { 2 }));
+    // An operand can change the list after the first assertion reads it (`{ got.push(1); 2 }`), or
+    // before the last one does.
+    let (from, to) = operands(first);
+    let after_first = (reads(body, first_read, (from, to)).next().unwrap_or(from), to);
+    let between = (end(first, usize::MAX), last.at - start);
+    let (from, to) = operands(last);
+    let before_last = (from, reads(body, last_read, (from, to)).last().unwrap_or(to));
+    places(list).into_iter().all(|place| {
         let name = place.split('.').next().unwrap_or(place);
-        let bound = shadow_binding(body, name, last.0 - start);
-        bound == shadow_binding(body, name, first.0 - start) && !changes(body, place, bound, (from, to))
-    }) && runs_with_assertion_within(m, start, t.close, check.0, &[], true)
+        let bound = shadow_binding(body, name, last.at - start);
+        bound == shadow_binding(body, name, first.at - start)
+            && ![after_first, between, before_last].into_iter().any(|span| changes(body, place, bound, span))
+    }) && runs_with_assertion_within(m, start, t.close, check.at, &[], true)
+}
+
+/// Where `body[from..to]` has the expression `text`, which is without whitespace.
+fn reads<'a>(body: &'a [u8], text: &'a str, (from, to): Span) -> impl Iterator<Item = usize> + 'a {
+    let starts = move |at: usize| !body[at].is_ascii_whitespace() && !body[..at].last().is_some_and(|&c| is_ident(c));
+    (from..to).filter(move |&at| starts(at) && norm(&body[at..to]).starts_with(text))
 }
 
 /// Whether the test can run code in `body[from..to]` that changes the list at `place` (`s.objects`)
-/// of the local bound at `bound`: it lends the list or what holds it as `&mut`, assigns to it, or calls one of [`RESIZES`].
+/// of the local bound at `bound`: it lends the list or what holds it as `&mut`, assigns to it, or
+/// calls one of [`RESIZES`].
 fn changes(body: &[u8], place: &str, bound: Option<usize>, (from, to): Span) -> bool {
     let name = place.split('.').next().unwrap_or(place);
     let holds = |outer: &str, inner: &str| inner.strip_prefix(outer).is_some_and(|rest| rest.is_empty() || rest.starts_with('.'));
@@ -399,6 +436,14 @@ mod tests {
         for (check, hits) in [
             ("assert_eq!(got.len() + 1, 3);", 0),
             ("assert_eq!(got.len() as u64, 2);", 0),
+            ("assert_eq!(2, got.len() as i64 + 1);", 0),
+            ("assert_eq!(got.len() as u64 as usize, 2);", 0),
+            ("assert_eq!(got.iter().count() as u128, 2);", 0),
+            ("assert_eq!(got.len() as u8, 2);", 1),
+            ("assert_eq!(got.len() as u32, 2);", 1),
+            ("assert_eq!(got.len() as f64, 2.0);", 1),
+            ("assert_eq!(got.len() as u8 as usize, 2);", 1),
+            ("assert_eq!(got.iter().count() as i16, 2);", 1),
             ("assert_eq!((got.len(), kind), (2, 1));", 0),
             ("assert_eq!(count(), Some(got.len()));", 0),
             ("assert!(on && got.len() == 2);", 0),
@@ -434,12 +479,44 @@ mod tests {
             ("s.got.extend::<Vec<_>>(more);", 1),
             ("add(&mut s);", 1),
             ("add(&mut s.got);", 1),
+            ("s.got.resize_with(3, || A);", 1),
+            ("s.got.extend_from_within(..1);", 1),
+            ("s.got.pop_if(|n| *n == A);", 1),
+            ("s.got.swap_remove_front(0);", 1),
+            ("s.got.swap_remove_back(0);", 1),
         ] {
             let body = format!("let mut s = first();\nassert_eq!(s.got.len(), 2);\n{between}\n{same}");
             assert_eq!(in_test(&body), hits, "{between}");
         }
         assert_eq!(in_test(&format!("let mut s = first();\n{same}\ns.got.push(3);\nassert_eq!(s.got.len(), 3);")), 1, "a later length");
         assert_eq!(in_test(&format!("let s = first();\n{same}\nfor s in all() {{\n    assert_eq!(s.got.len(), 2);\n}}")), 1, "another list");
+    }
+
+    #[test]
+    fn a_length_does_not_count_when_an_assertion_changes_the_list() {
+        let same = "assert_eq!(got.iter().collect::<HashSet<_>>(), [1, 2].iter().collect());";
+        // The hits with the length before the comparison and after it.
+        for (check, before, after) in [
+            ("assert_eq!(got.len(), { other.push(1); 2 });", 0, 0),
+            ("assert_eq!(got.len(), { got.push(1); 2 });", 1, 0),
+            ("assert_eq!(got.len(), add(&mut got));", 1, 0),
+            ("assert!(got.len() == 2 && got.pop() == Some(2));", 1, 0),
+            ("assert_eq!({ got.push(1); 3 }, got.len());", 0, 1),
+            ("assert!(got.len() == 2 && got.pop() == Some(2) && got[0] == 1);", 1, 0),
+            ("assert!(got[0] == 1 && got.pop() == Some(2) && got.len() == 1);", 0, 1),
+            // The message runs only when the assertion fails.
+            ("assert_eq!(got.len(), 2, \"{got:?}\", got = got);", 0, 0),
+            ("assert!(got.len() == 2, \"{}\", describe(&mut got));", 0, 0),
+        ] {
+            for (body, hits) in [(format!("{check}\n{same}"), before), (format!("{same}\n{check}"), after)] {
+                assert_eq!(in_test(&format!("let mut got = read();\n{body}")), hits, "{body}");
+            }
+        }
+        // The comparison reads the list first.
+        let changed = "assert_eq!(got.iter().copied().collect::<HashSet<_>>(), { got.push(1); [1, 2] }.into());";
+        for (body, hits) in [(format!("assert_eq!(got.len(), 2);\n{changed}"), 0), (format!("{changed}\nassert_eq!(got.len(), 3);"), 1)] {
+            assert_eq!(in_test(&format!("let mut got = read();\n{body}")), hits, "{body}");
+        }
     }
 
     #[test]

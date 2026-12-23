@@ -16,8 +16,8 @@
 //! that `early-return` reports.
 
 use super::{
-    File, Hit, Rule, bare_return_end, calls_at, is_assert_macro, macro_calls, matching, nested, panel_dialog::called_fn, skip_guard, skip_ws,
-    split_args, words,
+    File, Hit, Rule, bare_return_end, calls_at, is_assert_macro, macro_calls, matching, nested, panel_dialog::called_fn, runs_with_assertion_within,
+    skip_guard, skip_ws, split_args, words,
 };
 
 type Span = (usize, usize);
@@ -73,9 +73,14 @@ fn guard_start(m: &[u8], open: usize, block: usize) -> usize {
     open + 1
 }
 
-/// Whether `m[from..to]` prints or asserts something.
-fn says_why(m: &[u8], (from, to): Span) -> bool {
-    macro_calls(m, from, to).iter().any(|c| c.name.ends_with("print") || c.name.ends_with("println") || c.name == "panic" || is_assert_macro(&c.name))
+/// Whether the block opened at `open` prints or asserts something before `to`, in code that can run.
+fn says_why(m: &[u8], (open, to): Span) -> bool {
+    // To the end of the block: an arm before the one that returns can say why.
+    let close = matching(m, open).unwrap_or(to);
+    macro_calls(m, open, to).iter().any(|c| {
+        (c.name.ends_with("print") || c.name.ends_with("println") || c.name == "panic" || is_assert_macro(&c.name))
+            && runs_with_assertion_within(m, open + 1, close, c.at, &[], true)
+    })
 }
 
 /// Whether `m[from..to]` asks the font database for a font itself.
@@ -132,6 +137,7 @@ mod tests {
         for guard in [
             "if !db.has_family(\"Arial\") {\n    eprintln!(\"SKIPPED: needs Arial\");\n    return;\n}",
             "let Some(face) = db.face(\"Arial\", \"Regular\") else {\n    assert!(!required(), \"Arial is required\");\n    return;\n};",
+            "let face = match db.face(\"Arial\", \"Regular\") {\n    Some(face) => face,\n    None if required() => panic!(\"Arial is required\"),\n    None => return, // No such font here.\n};",
             "let face = db.face_covering('x').expect(\"a bundled font has it\");",
             // Other reasons to return.
             "if !in_own_process(\"tests::t\") {\n    return;\n}",
@@ -153,6 +159,16 @@ mod tests {
         let told = src.replace("    let db", "    eprintln!(\"looking for a font\");\n    let db");
         assert_ne!(told, src);
         assert!(hits(&told).is_empty(), "the function prints");
+        let untold = src.replace("    let db", "    let later = || eprintln!(\"no font\");\n    drop(later);\n    let db");
+        assert_ne!(untold, src);
+        assert_eq!(hits(&untold).len(), 1, "the function drops the closure that prints");
+        for around in ["impl Fonts", "trait Fonts"] {
+            assert!(hits(&format!("{around} {{\n{HELPER}}}\n{test}")).is_empty(), "{around}: a name without a type");
+            let with_self = test.replace("= installed", "= self::installed");
+            assert!(hits(&format!("{around} {{\n{HELPER}}}\n{with_self}")).is_empty(), "{around}: a path without a type");
+        }
+        let within = test.replace("fn t() {\n", &format!("fn t() {{\n{HELPER}"));
+        assert_eq!(hits(&within).len(), 1, "a function inside the test");
         assert!(hits(test).is_empty(), "a function of another file");
         assert!(hits(&format!("mod a {{\n{HELPER}}}\n{src}")).is_empty(), "two functions of one name");
         let with_path = |path: &str| src.replace("= installed", &format!("= {path}installed"));

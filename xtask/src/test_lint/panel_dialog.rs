@@ -15,11 +15,11 @@
 //! A test that opens a dialog again through the fixture (`&mut panel.app()` handed to a function, or
 //! `panel.app().run("ui.…")`) is not reported, and neither is one that does anything else with the
 //! app after it opens the dialog, such as closing it. The body of a closure counts only when the
-//! test runs the closure.
+//! test runs the closure, and an opener behind a condition is not reported.
 
 use super::{
-    File, Hit, Rule, TestFn, calls_at, inline_module_blocks, is_ident, item_at, matching, norm, runs_with_assertion_within, skip_ws, split_args,
-    statement_end, statement_start, words,
+    File, Hit, Rule, TestFn, call_name_end, calls_at, closure_bodies, enclosing_block, enclosing_open, inline_module_blocks, is_ident, item_at,
+    matching, norm, runs_with_assertion_within, shadow_binding, skip_ws, split_args, statement_end, statement_start, words,
 };
 
 /// The fixture's constructors.
@@ -75,15 +75,29 @@ fn arguments(m: &[u8], end: usize) -> Vec<String> {
 /// and the code that opens it: that call, or the body of the function it calls.
 fn last_opened(file: &File, t: &TestFn, calls: &[(usize, String, bool)], app: &str, to: usize) -> Option<(usize, (usize, usize))> {
     let m = &file.exec;
-    let used = *words(m, app.as_bytes(), t.open, to).last()?;
+    let start = t.open + 1;
+    let body = &m[start..t.close];
+    let bound = shadow_binding(body, app, to - start);
+    // Code that cannot run, such as the body of a closure the test drops, does nothing with the app,
+    // and neither does code that names another local `app` or binds one.
+    let binds = |used: usize| {
+        let before = m[..used].trim_ascii_end();
+        before.strip_suffix(b"mut").unwrap_or(before).trim_ascii_end().ends_with(b"let")
+    };
+    let used = words(m, app.as_bytes(), start, to).into_iter().rfind(|&used| {
+        !binds(used) && shadow_binding(body, app, used - start) == bound && runs_with_assertion_within(m, start, to, used, &[], true)
+    })?;
     let borrowed = format!("&mut{app}");
     let (at, name, _) = calls.iter().rfind(|(at, name, method)| {
         !method && *at < used && matching(m, skip_ws(m, at + name.len())).is_some_and(|close| used < close && close < to)
     })?;
-    // A call inside a block, or inside a closure that the test does not call before `to`, may not run.
+    // A call inside a block with a condition, such as the body of an `if`, may not run. Neither may
+    // one inside a closure that the test does not call itself: one it keeps in a field, or one that
+    // is an argument (`kind.map(|k| { … })`).
+    let argument = |body: usize| enclosing_open(m, body).is_some_and(|open| m[open] == b'(' && call_name_end(m, start, open).is_some());
     if !arguments(m, at + name.len()).contains(&borrowed)
-        || file.depths[*at] != file.depths[t.open] + 1
-        || !runs_with_assertion_within(m, t.open + 1, to, *at, &[], false)
+        || closure_bodies(m, start, to).iter().any(|(body, sites)| body.contains(at) && (sites.is_none() || argument(*body.start())))
+        || !runs_with_assertion_within(m, start, to, *at, &[], false)
     {
         return None;
     }
@@ -97,8 +111,9 @@ fn is_open(m: &[u8], at: usize, name: &str) -> bool {
 }
 
 /// The one function of the file that the call of `name` at `call` can name, as the offsets of its
-/// `fn` and its braces. A name without a path can come from any module of the file. One with `self::`
-/// or `super::` names a function of that inline module, and any other path is not followed.
+/// `fn` and its braces. A name without a path can come from any module of the file, or from a block
+/// around the call. One with `self::` or `super::` names a function of that inline module, and any
+/// other path is not followed. A function of an `impl` or a `trait` needs its type before the name.
 pub(super) fn called_fn(m: &[u8], call: usize, name: &str) -> Option<(usize, usize, usize)> {
     let path = path(m, call);
     let rest = path.strip_prefix("self::").unwrap_or(&path);
@@ -109,8 +124,13 @@ pub(super) fn called_fn(m: &[u8], call: usize, name: &str) -> Option<(usize, usi
     let mut module = inline_module_blocks(m, call);
     module.truncate(module.len().checked_sub(up)?);
     let mut found = words(m, b"fn", 0, m.len()).into_iter().filter_map(|f| {
-        let (n, _, open, close) = item_at(m, f)?;
-        (n == name.as_bytes() && (path.is_empty() || inline_module_blocks(m, f) == module)).then_some((f, open, close))
+        let (_, _, open, close) = item_at(m, f).filter(|(n, ..)| *n == name.as_bytes())?;
+        let modules = inline_module_blocks(m, f);
+        let block = enclosing_block(m, f).map(|(block, _)| block);
+        let in_module = block == modules.last().map(|(module, _)| *module);
+        let around_call = block.is_some_and(|block| block < call && matching(m, block).is_some_and(|end| call < end));
+        let named = if path.is_empty() { in_module || around_call } else { in_module && modules == module };
+        named.then_some((f, open, close))
     });
     found.next().filter(|_| found.next().is_none())
 }
@@ -129,12 +149,10 @@ fn let_name(statement: &str) -> Option<&str> {
     statement.strip_prefix("letmut").or_else(|| statement.strip_prefix("let"))?.split(['=', ':']).next()
 }
 
-/// The lines before `to` that name the closure whose body holds the call at `at`: one of them runs it.
+/// The lines before `to` that run the closures whose bodies hold the call at `at`.
 fn closure_uses(file: &File, t: &TestFn, at: usize, to: usize) -> Vec<usize> {
-    let m = &file.exec;
-    let statement = norm(&m[statement_start(m, t.open, at)..at]);
-    let name = let_name(&statement).filter(|name| !name.is_empty() && statement.contains('|'));
-    name.map_or_else(Vec::new, |name| words(m, name.as_bytes(), at, to).into_iter().map(|used| file.lines.of(used)).collect())
+    let around = closure_bodies(&file.exec, t.open + 1, to).into_iter().filter(|(body, _)| body.contains(&at));
+    around.filter_map(|(_, sites)| sites).flatten().map(|site| file.lines.of(site)).collect()
 }
 
 /// Whether the test, after it makes the fixture at `at`, hands the fixture's app on to be changed or
@@ -207,6 +225,11 @@ mod tests {
             // Before the panel.
             (format!("let later = || open_from_menu(&mut app);\ndrop(later);\n{panel}\np.click(\"Add\");"), 0),
             (format!("let mut now = || open_from_menu(&mut app);\nnow();\n{panel}\np.click(\"Add\");"), 1),
+            (format!("let mut now = || {{\n    open_from_menu(&mut app);\n}};\nnow();\n{panel}\np.click(\"Add\");"), 1),
+            (format!("let later = || {{\n    open_from_menu(&mut app);\n}};\ndrop(later);\n{panel}\np.click(\"Add\");"), 0),
+            (format!("open_from_menu(&mut app);\nlet later = || open_from_menu(&mut app);\ndrop(later);\n{panel}\np.click(\"Add\");"), 1),
+            (format!("open_from_menu(&mut app);\nlet later = || cancel(&mut app);\ndrop(later);\n{panel}\np.click(\"Add\");"), 1),
+            (format!("open_from_menu(&mut app);\nlet mut now = || cancel(&mut app);\nnow();\n{panel}\np.click(\"Add\");"), 0),
             // In the panel.
             (format!("open_from_menu(&mut app);\n{panel}\nlet _ = || open_from_menu(&mut p.app());\np.click(\"Add\");"), 1),
             (format!("open_from_menu(&mut app);\n{panel}\nlet later = || open_from_menu(&mut p.app());\ndrop(later);\np.click(\"Add\");"), 1),
@@ -219,6 +242,42 @@ mod tests {
         let test = "#[test]\nfn t() {\nlet mut app = app();\nopen_later(&mut app);\nlet mut p = Panel::new(app, dialogs);\np.click(\"Add\");\n}\n";
         for (body, count) in [("crate::menus::invoke(app, &id, p);", 1), ("let later = || crate::menus::invoke(app, &id, p);\ndrop(later);", 0)] {
             assert_eq!(hits(&format!("fn open_later(app: &mut App) {{\n{body}\n}}\n{test}")).len(), count, "{body}");
+        }
+    }
+
+    #[test]
+    fn a_block_counts_when_it_always_runs_and_names_the_same_app() {
+        for (opens, hits) in [
+            ("{\n    open_from_menu(&mut app);\n}", 1),
+            ("if wide {\n    open_from_menu(&mut app);\n}", 0),
+            ("match kind {\n    Kind::Wide => open_from_menu(&mut app),\n    _ => {}\n}", 0),
+            ("kind.map(|k| {\n    open_from_menu(&mut app);\n});", 0),
+            ("kinds.iter().for_each(|k| {\n    open_from_menu(&mut app);\n});", 0),
+            ("repeat(times, || {\n    open_from_menu(&mut app);\n});", 0),
+            ("let hooks = Hooks { on: |k| {\n    open_from_menu(&mut app);\n} };\ndrop(hooks);", 0),
+            ("register!(|k| {\n    open_from_menu(&mut app);\n});", 0),
+            ("(|| {\n    open_from_menu(&mut app);\n})();", 1),
+            ("wait(open_from_menu(&mut app));", 1),
+            ("{\n    let mut app = second();\n    open_from_menu(&mut app);\n}", 0),
+            ("open_from_menu(&mut app);\n{\n    let mut app = second();\n    cancel(&mut app);\n}", 1),
+            ("open_from_menu(&mut app);\nlet mut app = second();", 0),
+        ] {
+            assert_eq!(in_test(&format!("{opens}\nlet mut p = Panel::new(app, dialogs);\np.click(\"Add\");")), hits, "{opens}");
+        }
+    }
+
+    #[test]
+    fn a_function_of_a_type_is_not_the_one_a_path_or_a_name_calls() {
+        let test = |call: &str| {
+            format!("#[test]\nfn t() {{\nlet mut app = app();\n{call}(&mut app);\nlet mut p = Panel::new(app, dialogs);\np.click(\"Add\");\n}}\n")
+        };
+        for call in ["open_from_menu", "self::open_from_menu"] {
+            let test = test(call);
+            assert_eq!(hits(&format!("{HELPER}{test}")).len(), 1, "{call}");
+            assert_eq!(hits(&format!("{HELPER}impl App {{\n{HELPER}}}\n{test}")).len(), 1, "{call}: the function beside it is the one");
+            for around in ["impl App", "trait Menus", "fn other()"] {
+                assert_eq!(hits(&format!("{around} {{\n{HELPER}}}\n{test}")).len(), 0, "{call}: {around}");
+            }
         }
     }
 
@@ -248,6 +307,11 @@ mod tests {
         assert_eq!(run.len(), 1);
         assert!(touches(&run[0], Some(&[9].into())), "the line that runs the closure");
         assert!(!touches(&run[0], Some(&[10].into())), "a line after it");
+        let run =
+            hits(&src.replace("    open_from_menu(&mut app);", "    let mut now = || {\n        open_from_menu(&mut app);\n    };\n    now();"));
+        assert_eq!(run.len(), 1);
+        assert!(touches(&run[0], Some(&[11].into())), "the line that runs the closure with braces");
+        assert!(!touches(&run[0], Some(&[12].into())), "a line after it");
         let failed = finish(&found, 0, 1, "main").unwrap_err();
         assert!(failed.contains("dialog-before-panel") && failed.contains("&mut panel.app()"), "{failed}");
         let allowed = src.replace("    let mut p", "    // test-lint: allow dialog-before-panel it draws in any window\n    let mut p");
