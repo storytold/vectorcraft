@@ -1374,6 +1374,12 @@ fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Re
             let mut enc = Encoded::default();
             let mut renderer = vectorcraft_render::Renderer::new();
             let total = chosen.len() as u64;
+            // `ppi`, else `scale`, asking for more than the limit (`width` and `height` win over both).
+            let over_limit = match (size, o.ppi, o.scale) {
+                (None, Some(ppi), _) if ppi / 72.0 > 64.0 => Some(("ppi", ppi)),
+                (None, None, Some(scale)) if scale > 64.0 => Some(("scale", scale)),
+                _ => None,
+            };
             for (done, b) in chosen.into_iter().enumerate() {
                 vectorcraft_doc::cancel::check()?;
                 vectorcraft_doc::cancel::progress(done as u64, total, &format!("Rendering artboard {} of {total}", done + 1));
@@ -1401,6 +1407,12 @@ fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Re
                             b + 1
                         )]);
                     }
+                }
+                if let Some((key, requested)) = over_limit {
+                    enc.add_setting_notes([format!(
+                        "{key} {requested} needs more than 64 pixels per point: artboard {} was written {width} × {height} px",
+                        b + 1
+                    )]);
                 }
                 enc.maps.extend(imagemap::build(doc, region, scale, map, enc.files.len()));
                 let bytes = renderer.export_region(doc, region, format, &settings).map_err(EngineError::Other)?;

@@ -1163,6 +1163,8 @@ const DIALOGS: &[Dialog] = &[
             "Override Action \"Save\" Commands",
             "Override Action \"Export\" Commands",
             "Stop on Errors",
+            "Log Errors to File",
+            "Error Log:",
         ],
     ),
     dialog("ui.perspectivePlane", &["Location:"]),
