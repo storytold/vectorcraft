@@ -4,8 +4,8 @@ use craft::host::{AppInfo, Host, Wake};
 use craft::layers::ui::filter::ObjectsSearch;
 use craft::platform::clipboard::{Clipboard, ClipboardProbe, EventClipboard};
 use craft::platform::clock::monotonic_ms;
-use craft::theme::{ContrastChoice, variant::Tone};
-use craft::ui::buttons::{ActiveLook, PushButtonLook};
+use craft::theme::{ContrastChoice, MotionChoice, variant::Tone};
+use craft::ui::buttons::PushButtonLook;
 use craft::ui::canvas::RulerStrip;
 use craft::ui::choice::{ChoiceLook, SwatchCorners};
 use craft::ui::contract::{Bind, CaptionInk, GlyphColon, LinkLabelInk, LinkLabelUnderline, MoveBandCursor, QuietHeader, SectionRhythm};
@@ -1073,6 +1073,7 @@ impl VectorcraftApp {
         }
         // The shell's current visibility is available only after its pass, including Tab hiding.
         panels::properties::cancel_hidden_focus(self);
+        crate::addons::options_focus::drop_unmet(self);
         panels::learn::locate::tidy(self, &ctx);
         crate::doc_windows::show(self, ui);
         export_progress::show(self, ui);
@@ -1165,13 +1166,16 @@ pub(crate) fn interface_direction(choice: &str, lang: i18n::Lang) -> craft::i18n
 /// over the display's `native_ppp`), Show Tool Tips, the zoom stops (100% at `print` screen points
 /// to an inch, [`crate::state::print_ppi`]) and which drags scrub a value (Scrub Numeric Fields: the
 /// side label only, or nothing) and the decimals of an ink percent (Show CMYK and Gray Percents as Whole Numbers).
+/// Motion follows the system's reduced motion setting.
 pub(crate) fn root_env(prefs: &vectorcraft_engine::Prefs, native_ppp: f32, print: Option<f64>) -> RootEnv {
     let (theme, mode, accent) = theme::root_theme(prefs);
     let scaling = applied_ui_scaling(prefs.ui_scaling);
-    let contrast = if prefs.ui_contrast == "high" { ContrastChoice::High } else { ContrastChoice::Standard };
+    let contrast = if theme::high_contrast(prefs) { ContrastChoice::High } else { ContrastChoice::Standard };
     let mut root = RootEnv::new().theme(theme).mode(mode).accent(accent).contrast(contrast).scale(Scale::new(scaling)).tooltips(prefs.show_tool_tips);
     // Painted tool cursors grow with UI Scaling only when Scale Cursor Proportional to UI is on.
     root = root.cursor_follows_zoom(prefs.scale_cursor_with_ui);
+    // The interface animates unless the system asks for reduced motion. The reader the host installs tells which.
+    root.motion = MotionChoice::System;
     // The Selection, Direct Selection and Hand pointers, the drawing crosshairs and the tool cursors draw in black and
     // white over the artwork in either interface theme.
     root.values.set(DrawingCursorLook::Monochrome);
@@ -1194,9 +1198,9 @@ pub(crate) fn root_env(prefs: &vectorcraft_engine::Prefs, native_ppp: f32, print
     root.values.set(if prefs.whole_ink_percents { InkDecimals::Whole } else { InkDecimals::Hundredths });
     // Push buttons that ask for no look are filled tiles with no edge at rest, as production's were.
     root.values.set(PushButtonLook::Filled);
-    // Every icon button that is on (the current tool, Snap, Guides, a panel toggle) shows production's highlight: the
-    // pressed fill (`tool_active`) with no accent edge.
-    root.values.set(ActiveLook::Pressed);
+    // Every icon button that is on (the current tool, Snap, Guides, a panel toggle) shows production's highlight, the
+    // pressed fill (`tool_active`) with no accent edge, or the accent's fill and edge with Contrast: High.
+    root.values.set(theme::active_look(prefs));
     // A glyph that stands for a word caption ("X", "W") takes a form's colon as production drew it ("X:"); "#" and
     // the colour channel letters stay bare.
     root.values.set(GlyphColon::Form);
