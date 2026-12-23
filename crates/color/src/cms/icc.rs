@@ -534,7 +534,8 @@ impl IccProfile {
     }
 
     /// [`Self::to_rgb_of`], and whether the conversion went without the black-point compensation
-    /// asked for because this CMYK profile's black can't be measured.
+    /// asked for because this profile's black can't be measured, or because `dest` converts through
+    /// tables and this is a CMYK profile.
     pub(super) fn to_rgb_of_with_status(&self, dest: &IccProfile, v: &[f32], intent: Intent, bpc: bool) -> Option<([f32; 3], bool)> {
         let t = self.direct_xf(dest, intent, bpc && intent != Intent::AbsoluteColorimetric)?;
         let mut src = v.to_vec();
@@ -624,11 +625,7 @@ impl IccProfile {
         // The source black: the darkest colour the profile reproduces, found as lcms does for an
         // output profile (black sent into the profile and read back), made neutral. Without a
         // measurement, colors convert with `intent` all the same, uncompensated.
-        let black = if bpc && self.kind == ProfileKind::Cmyk {
-            self.black_device().and_then(|inks| black_luminance(&inks, &linear, &to_linear))
-        } else {
-            Some(0.0)
-        };
+        let black = if bpc { self.source_black_luminance(&linear, &to_linear) } else { Some(0.0) };
         Some(Direct { to_linear, to_dest: Some(to_dest), black: black.unwrap_or(0.0), bpc_skipped: black.is_none() })
     }
 

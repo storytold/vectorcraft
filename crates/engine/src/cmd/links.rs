@@ -4167,13 +4167,16 @@ fn go_to(s: &mut Session, p: &Value) -> Result<Value> {
 
 const EMBED: &str = "links.embed";
 
-/// The images of a `links.embed` whose pixels it reads from a file or converts, with what reads and
-/// converts them on any thread ahead of the command ([`Session::prepare_embed`]).
+/// The images of a `links.embed` that reads some of them from a file or converts them, with what reads
+/// and converts them on any thread ahead of the command ([`Session::prepare_embed`]).
 pub struct EmbedJob {
     /// Every object the command embeds, in order.
     ids: Vec<NodeId>,
+    /// The linked ones, each with its link.
+    links: Vec<(u64, LinkInfo)>,
     name: String,
-    /// The images the document shows with their own pixels.
+    /// The images the document shows with their own pixels, also those the policies leave as they
+    /// are: they can change before the images are embedded.
     shown: Vec<RasterImage>,
     /// The links of the images that show their preview.
     files: Vec<Group>,
@@ -4186,10 +4189,13 @@ pub struct EmbedJob {
 /// What an [`EmbedJob`] read, for the `links.embed` that follows ([`Session::hand_in_embed`]).
 pub struct EmbedRead {
     policies: fileio::ImagePolicies,
-    files: ImageReads,
+    files: FileReads,
     /// Each image, by its key, and as the policies take it into the document.
     made: BTreeMap<String, (RasterImage, EmbeddedImage)>,
 }
+
+/// The files read for images that show their preview, by the path and the content key of their link.
+type FileReads = BTreeMap<(String, String), FileRead>;
 
 /// An image as Color Settings' policies take it into a document, with what they warn of
 /// ([`fileio::ImagePolicies::embedded`]).
@@ -4201,6 +4207,11 @@ impl EmbedJob {
         ids_json(&self.ids)
     }
 
+    /// The linked objects the command embeds, each with its link ([`Session::still_linked`]).
+    pub fn links(&self) -> &[(u64, LinkInfo)] {
+        &self.links
+    }
+
     /// The name of the image it embeds ("photo.tif"), or how many there are ("3 images").
     pub fn name(&self) -> &str {
         &self.name
@@ -4209,16 +4220,18 @@ impl EmbedJob {
     /// Read the files and convert the images. A file that can't be read is left for the command to
     /// report.
     pub fn read(self) -> Result<EmbedRead> {
-        let mut files = ImageReads::new();
+        let (mut files, mut reads) = (FileReads::new(), ImageReads::new());
         let mut images = self.shown;
         let base = LinkBase::of_files(self.path.as_deref(), self.links_from.as_deref());
-        for g in &self.files {
+        for g in self.files {
             crate::cancel::check()?;
-            if let (Status::Ok | Status::Modified, Some(mut f)) = probe(g, base)
-                && let Ok((_, img)) = read_image(&mut f, &g.link, &mut files)
-                && !img.blob.is_separated()
+            if let (Status::Ok | Status::Modified, Some(mut f)) = probe(&g, base)
+                && let Ok(read) = read_image(&mut f, &g.link, &mut reads)
             {
-                images.push(img);
+                if !read.1.blob.is_separated() {
+                    images.push(read.1.clone());
+                }
+                files.insert((g.link.path, g.key), read);
             }
         }
         EmbedRead::of(images, files, self.policies)
@@ -4226,7 +4239,7 @@ impl EmbedJob {
 }
 
 impl EmbedRead {
-    fn of(images: impl IntoIterator<Item = RasterImage>, files: ImageReads, policies: fileio::ImagePolicies) -> Result<Self> {
+    fn of(images: impl IntoIterator<Item = RasterImage>, files: FileReads, policies: fileio::ImagePolicies) -> Result<Self> {
         let mut made = BTreeMap::new();
         for img in images {
             if !made.contains_key(&img.key) {
@@ -4310,7 +4323,8 @@ fn embed(s: &mut Session, p: &Value) -> Result<Value> {
     // Color Settings' policies apply to the images embedded: the ones they change, by old key.
     let policies = fileio::ImagePolicies::of(&st.doc);
     let mut handed = handed.filter(|read| read.follows(&policies));
-    let mut image_reads = handed.as_mut().map(|read| std::mem::take(&mut read.files)).unwrap_or_default();
+    let mut files = handed.as_mut().map(|read| std::mem::take(&mut read.files)).unwrap_or_default();
+    let mut image_reads = ImageReads::new();
     let take_in = |img: RasterImage| match handed.as_ref().and_then(|read| read.made(&img)) {
         Some(made) => Ok(made),
         None => policies.embedded(img),
@@ -4340,26 +4354,27 @@ fn embed(s: &mut Session, p: &Value) -> Result<Value> {
             done.extend(g.ids);
             continue;
         }
-        match probe(&g, LinkBase::of(st)) {
-            (Status::Ok | Status::Modified, Some(mut f)) => match read_image(&mut f, &g.link, &mut image_reads) {
-                // One showing its preview is a DCS file only its file tells.
-                Ok((_, img)) if img.blob.is_separated() => {
-                    return Err(bad(C, format!("object {}: {}", g.ids.first().map_or(0, |id| id.0), super::place::dcs::LINK_ONLY)));
-                }
-                Ok((link, img)) => {
-                    let (own_key, own) = (img.key.clone(), img.blob.clone());
-                    let (img, note) = take_in(img)?;
-                    warnings.extend(note.filter(|note| !warnings.contains(note)));
-                    if img.key != own_key {
-                        hidden.extend(hides(&g.ids, &own));
-                    }
-                    done.extend(&g.ids);
-                    reads.push((g.ids, (link, img)));
-                }
-                Err(_) => missing.extend(g.ids),
-            },
-            _ => missing.extend(g.ids),
+        // What was read ahead of the command is not read again.
+        let read = files.remove(&(g.link.path.clone(), g.key.clone())).or_else(|| match probe(&g, LinkBase::of(st)) {
+            (Status::Ok | Status::Modified, Some(mut f)) => read_image(&mut f, &g.link, &mut image_reads).ok(),
+            _ => None,
+        });
+        let Some((link, img)) = read else {
+            missing.extend(g.ids);
+            continue;
+        };
+        // One showing its preview is a DCS file only its file tells.
+        if img.blob.is_separated() {
+            return Err(bad(C, format!("object {}: {}", g.ids.first().map_or(0, |id| id.0), super::place::dcs::LINK_ONLY)));
         }
+        let (own_key, own) = (img.key.clone(), img.blob.clone());
+        let (img, note) = take_in(img)?;
+        warnings.extend(note.filter(|note| !warnings.contains(note)));
+        if img.key != own_key {
+            hidden.extend(hides(&g.ids, &own));
+        }
+        done.extend(&g.ids);
+        reads.push((g.ids, (link, img)));
     }
     drop(doc);
     if !done.is_empty() || !documents.is_empty() {
@@ -4793,19 +4808,19 @@ impl Session {
         }
         let doc = with_brush_art(&st.doc);
         let ids = embed_ids(st, &doc, p).ok()?;
+        let images: Vec<Group> = groups(&st.doc, Some(&ids)).into_iter().filter(|g| g.document.is_none()).collect();
+        if !images.iter().any(|g| previewing(&st.doc, &g.key) || st.doc.images.get(&g.key).is_some_and(|blob| policies.rewrites(blob))) {
+            return None;
+        }
         // `names`: the names of the files, by path.
         let (mut shown, mut files, mut names) = (BTreeMap::new(), vec![], BTreeMap::new());
-        for g in groups(&st.doc, Some(&ids)).into_iter().filter(|g| g.document.is_none()) {
+        for g in images {
             let (path, name) = (g.link.path.clone(), g.link.name().to_owned());
             if previewing(&st.doc, &g.key) {
                 files.push(g);
-            } else if let Some(blob) = st.doc.images.get(&g.key)
-                && (shown.contains_key(&g.key) || policies.rewrites(blob))
-                && let Some(img) = shown_image(&st.doc, &doc, &g)
-            {
-                shown.insert(g.key.clone(), img);
             } else {
-                continue;
+                let Some(img) = shown_image(&st.doc, &doc, &g) else { continue };
+                shown.insert(g.key, img);
             }
             names.insert(path, name);
         }
@@ -4814,8 +4829,9 @@ impl Session {
             1 => names.pop_first()?.1,
             n => format!("{n} images"),
         };
+        let links = ids.iter().filter_map(|id| Some((id.0, linked(stored(&doc, *id)?)?.0.clone()))).collect();
         let (path, links_from) = (st.path.clone(), st.links_from.clone());
-        Some(EmbedJob { ids, name, shown: shown.into_values().collect(), files, path, links_from, policies })
+        Some(EmbedJob { ids, links, name, shown: shown.into_values().collect(), files, path, links_from, policies })
     }
 
     /// The objects `links.embed` with `p` embeds in the active document as it is now. `None` when the
@@ -4825,16 +4841,15 @@ impl Session {
         Some(ids_json(&embed_ids(st, &with_brush_art(&st.doc), p).ok()?))
     }
 
-    /// Those of `ids` that are linked images or placed documents of the active document as it is now.
-    pub fn still_linked(&self, ids: &[u64]) -> Vec<u64> {
+    /// The objects of `links` ([`EmbedJob::links`]) that are still linked to the same file in the
+    /// active document as it is now. Update Link gives the link of a file found in another folder the
+    /// path it was found at, so a file of the same name and content counts as the same.
+    pub fn still_linked(&self, links: &[(u64, LinkInfo)]) -> Vec<u64> {
         let Some(st) = self.active() else { return vec![] };
         let doc = with_brush_art(&st.doc);
-        let linked = |id: &u64| match stored(&doc, NodeId(*id)).map(|n| &n.kind) {
-            Some(NodeKind::Image(im)) => im.link.is_some(),
-            Some(NodeKind::PlacedDocument(_)) => true,
-            _ => false,
-        };
-        ids.iter().copied().filter(linked).collect()
+        let same = |old: &LinkInfo, now: &LinkInfo| now.path == old.path || (now.hash.is_some() && now.hash == old.hash && now.name() == old.name());
+        let kept = |(id, old): &&(u64, LinkInfo)| stored(&doc, NodeId(*id)).and_then(linked).is_some_and(|(now, ..)| same(old, now));
+        links.iter().filter(kept).map(|(id, _)| *id).collect()
     }
 
     /// Give the next `links.embed` the images an [`EmbedJob`] read, which it then neither reads nor

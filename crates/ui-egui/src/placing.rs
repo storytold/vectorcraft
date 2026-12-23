@@ -431,19 +431,20 @@ pub(crate) fn embed(app: &mut VectorcraftApp, p: Value, run: impl FnOnce(&mut Ve
         run(app, p);
         return Value::Null;
     };
-    let (name, ids) = (job.name().to_string(), job.ids());
+    let (name, ids, links) = (job.name().to_string(), job.ids(), job.links().to_vec());
     let label = format!("Embedding {name}");
     let read = move || {
         let read = job.read().map_err(|e| e.to_string())?;
-        // While `p` still names the same objects, a recorded action takes the command as it was given.
-        // Otherwise the links that are left are embedded. Nothing runs with none left: they were
-        // deleted, or an embed started earlier took them.
+        // While `p` still names the same objects with the same links, a recorded action takes the
+        // command as it was given. Otherwise the links that are left are embedded. Nothing runs with
+        // none left: the objects were deleted or relinked to other files, or an embed started
+        // earlier took them.
         let run = move |app: &mut VectorcraftApp| {
-            let left = app.session.still_linked(&ids);
+            let left = app.session.still_linked(&links);
             if left.is_empty() {
                 return;
             }
-            let same = app.session.embed_targets(&p).as_ref() == Some(&ids);
+            let same = left.len() == links.len() && app.session.embed_targets(&p).as_ref() == Some(&ids);
             run(app, if same { p } else { json!({ "ids": left }) });
         };
         Ok(Read::Embed(Box::new(read), Box::new(run)))

@@ -3662,17 +3662,21 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   file has it. In a document whose RGB profile is not sRGB, an RGB image that a policy changed is tagged with that
   profile. `convert` leaves an image whose profile is unusable (damaged, or of other colors than the image's) as it is,
   and so does each policy an image that is too large to change; the reply's `warnings` say so. They also say when inks
-  converted without the black point compensation asked for, because a profile's black point can't be measured. The
-  status bar shows those of `links.embed` and `links.replaceEmbedded`; of a batch, it shows the warnings of the first
+  converted without the black point compensation asked for, because a profile's black point can't be measured. RGB
+  pixels take no compensation in a document whose RGB profile converts through lookup tables. The status bar shows
+  the warnings of `links.embed` and `links.replaceEmbedded`; of a batch, it shows the warnings of the first
   step that has any. Images without a profile, gray images and DCS plates stay as they are. The opaque layers of a
   CMYK PSD or PSB file placed with `layers: true` follow the policies too, unless they are merged. Its other layers,
   and a CMYK PSD, PSB or TIFF image with transparency, are stored as RGB without a profile when they are read, their
   inks converted through the color settings and not through the profile the file embeds. An RGB PSD or
   PSB file is read without its profile, and a JPEG 2000 or HEIC file is converted to sRGB through its own when it is
-  read. The policies leave all of these
-  as they are. A bitmap `clipboard.importImage` loaded follows them for the document it is pasted into. A linked image
+  read. A HEIC file without an ICC profile is converted when its `nclx` color description names the Display P3 primaries
+  with the sRGB curve, and its numbers are read as sRGB with any other description. Both are stored without a profile.
+  The policies leave all of these as they are. A bitmap `clipboard.importImage` loaded follows them for the document it
+  is pasted into. A linked image
   keeps its file's pixels: `file.place` warns when a policy would change it, and `links.embed` applies the policy
-  in force, also to the colors its color mask hides. In a CMYK document's normal view, with or
+  in force, also to the colors its color mask hides. The mask's `tolerance` stays, so a pixel that is near a hidden
+  color without being it can show after the conversion. In a CMYK document's normal view, with or
   without transparency, ink composition uses the active CMYK profile, or the proof profile when proofing preserves
   numbers, instead of the image's embedded profile.
   `edit.assignProfile` tags the document only: colors show and convert through the profiles it assigns, and the
@@ -14278,7 +14282,7 @@ bar says that the command needs values. A shortcut still runs `symbol.new`, `ass
 
 `ui.links.embed` embeds the images and placed documents of the rows selected in the Links panel. In the desktop app it
 returns `{background: true, status}` while Color Settings' policies convert an image, and embeds them once that is
-done. `links.embed` embeds before it returns.
+done. An object relinked to another file meanwhile keeps its new link. `links.embed` embeds before it returns.
 
 `ui.links.unembed` accepts an optional `ids` array to unembed those images in order and uses the current selection when omitted.
 The array must name embedded images, each once. In the desktop app the images link to the files written, and a question
@@ -25655,7 +25659,8 @@ lowering the alpha of their own pixels. The work runs in the app, and no service
 - `tolerance` (0 to 100, default 10) is how near a pixel's color must be to a background color to be cleared, as a
   percentage. With `match: "distance"` (the default), it is a percentage of the RGB distance from black to white. With
   `match: "channels"`, it is a percentage of 255 steps on the one of red, green and blue that differs most, so a
-  tolerance of `t / 255 × 100` clears the colors within `t` 8-bit steps on every channel. `softness` (0 to 100,
+  tolerance of `t / 255 × 100` clears the colors within `t` 8-bit steps on every channel. A pixel of a 16-bit image
+  that rounds to one of `colors` at 8 bits is cleared at any tolerance. `softness` (0 to 100,
   default 10) is the band past the tolerance over which pixels fade from cleared to kept. These ranges and defaults
   are VectorCraft's own.
 - A value outside 0 to 100, a `background` other than `edges`, `corners` or `colors`, a `match` other than `distance`

@@ -2676,6 +2676,100 @@ fn images_converted_ahead_embed_as_at_once() {
     }
 }
 
+/// An image that shows its saved preview is embedded with what [`Session::prepare_embed`] read of its
+/// file: the file is gone by then.
+#[test]
+fn a_file_read_ahead_is_not_read_again_when_its_image_is_embedded() {
+    let _g = settings();
+    let dir = fresh_dir("policy-embed-preview");
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let icc = cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap();
+    let (path, document) = (dir.join("green.png"), dir.join("linked.vectorcraft"));
+    // Larger than a preview, so that the document saves one.
+    let png = tagged_png(&image::RgbImage::from_pixel(300, 20, image::Rgb(GREEN)).into(), &icc);
+    std::fs::write(&path, &png).unwrap();
+    let mut s = session();
+    exec(&mut s, "file.place", json!({"path": path.to_str().unwrap()}));
+    exec(&mut s, "file.saveAs", json!({"path": document.to_str().unwrap()}));
+    std::fs::remove_file(&path).unwrap();
+
+    let mut s = session();
+    exec(&mut s, "document.open", json!({"path": document.to_str().unwrap()}));
+    exec(&mut s, "edit.colorSettings", json!({"rgbPolicy": "convert"}));
+    assert!(only_image(&s).0.is_proxy(), "the file is missing");
+    let id = image_nodes(&s)[0].id;
+    std::fs::write(&path, &png).unwrap();
+    let read = s.prepare_embed(&json!({"ids": [id.0]})).unwrap().read().unwrap();
+    std::fs::remove_file(&path).unwrap();
+    s.hand_in_embed(Some(read));
+    let r = exec(&mut s, "links.embed", json!({"ids": [id.0]}));
+    assert_eq!((&r["embedded"], &r["missing"]), (&json!([id.0]), &json!([])));
+    let (_, pixels, kept) = only_image(&s);
+    assert_eq!((pixels.width(), kept), (300, None), "the file's pixels, converted");
+    let own = green_through(&icc, &cms::working());
+    for px in end_pixels(&pixels) {
+        assert!(near_rgb(px, own), "{px:?}, not {own:?}");
+    }
+}
+
+/// An image waiting to be embedded is still linked to its file when the file moved to another folder,
+/// and not when the image was relinked to a file of another name or content.
+#[test]
+fn a_moved_file_is_still_the_link_an_embed_was_given_for() {
+    let _g = settings();
+    let dir = fresh_dir("policy-embed-moved");
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let icc = cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap();
+    let (green, other) = (green_png(&icc), tagged_png(&image::RgbImage::from_pixel(9, 9, image::Rgb([9, 9, 9])).into(), &icc));
+    let write = |folder: &str, name: &str, bytes: &[u8]| {
+        std::fs::create_dir_all(dir.join(folder)).unwrap();
+        std::fs::write(dir.join(folder).join(name), bytes).unwrap();
+        dir.join(folder).join(name).to_str().unwrap().to_owned()
+    };
+    let mut s = session();
+    exec(&mut s, "edit.colorSettings", json!({"rgbPolicy": "convert"}));
+    exec(&mut s, "file.place", json!({"path": write("first", "green.png", &green)}));
+    let id = image_nodes(&s)[0].id;
+    let job = s.prepare_embed(&json!({"ids": [id.0]})).unwrap();
+    assert_eq!(s.still_linked(job.links()), [id.0]);
+    for (path, still) in
+        [(write("moved", "green.png", &green), true), (write("first", "copy.png", &green), false), (write("edited", "green.png", &other), false)]
+    {
+        exec(&mut s, "links.relink", json!({"ids": [id.0], "path": path}));
+        assert_eq!(s.still_linked(job.links()).len(), usize::from(still), "{path}");
+    }
+}
+
+/// An image the policies leave as it is goes with the others [`Session::prepare_embed`] reads, so it
+/// is converted ahead too when its policy changes before the images are embedded.
+#[test]
+fn an_image_whose_policy_changes_later_is_converted_ahead_too() {
+    let _g = settings();
+    let dir = fresh_dir("policy-embed-later");
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let (green, magenta) = (dir.join("green.png"), dir.join("magenta.tif"));
+    std::fs::write(&green, green_png(&cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap())).unwrap();
+    std::fs::write(&magenta, magenta_cmyk_tiff(Some(&cms::icc_bytes(cms::FOGRA52_CMYK).unwrap()))).unwrap();
+    let mut s = session();
+    exec(&mut s, "edit.colorSettings", json!({"rgbPolicy": "convert", "cmykPolicy": "preserveEmbedded"}));
+    for path in [&green, &magenta] {
+        exec(&mut s, "file.place", json!({"path": path.to_str().unwrap()}));
+    }
+    let ids: Vec<u64> = image_nodes(&s).iter().map(|n| n.id.0).collect();
+    let job = s.prepare_embed(&json!({"ids": ids})).unwrap();
+    assert_eq!((job.name(), job.ids()), ("2 images", ids.clone()));
+    let read = job.read().unwrap();
+    exec(&mut s, "edit.colorSettings", json!({"cmykPolicy": "convert"}));
+    let read = read.with_policies(vectorcraft_engine::cmd::fileio::ImagePolicies::of(&s.doc().unwrap().doc)).unwrap();
+    s.hand_in_embed(Some(read));
+    assert_eq!(exec(&mut s, "links.embed", json!({"ids": ids}))["embedded"], json!(ids));
+    let doc = &s.doc().unwrap().doc;
+    for n in image_nodes(&s) {
+        let vectorcraft_doc::NodeKind::Image(im) = &n.kind else { panic!("an image") };
+        assert!(im.link.is_none() && doc.images[&im.key].cmyk_icc_profile().is_none(), "converted: {}", im.key);
+    }
+}
+
 /// An image whose profile can't be used is embedded as its file has it when the policy converts
 /// colors, and the reply says so: a damaged RGB profile, and an RGB profile in a CMYK file. Under Off
 /// it is embedded as its file has it too, also in a document with an RGB profile of its own.
@@ -2731,38 +2825,53 @@ fn an_image_converted_without_black_point_compensation_is_reported() {
 }
 
 /// The colors a color mask hides convert to the very numbers their pixels get, so a mask with
-/// tolerance 0 hides the same pixels.
+/// tolerance 0 hides the same pixels, also in an image of 16 bits a sample.
 #[test]
 fn hidden_colors_convert_to_the_numbers_of_their_pixels() {
     let _g = settings();
-    let dir = fresh_dir("mask-exact-colors");
-    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
-    let icc = cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap();
     let color = |i: u32| [i * 17, 255 - i * 13, i * 7 + 60].map(|v| v as u8);
-    let path = dir.join("bars.png");
     // The bottom row stays visible: a mask that hides every pixel is refused.
     let bars = image::RgbImage::from_fn(16, 17, |x, y| image::Rgb(if y < 16 { color(x) } else { [128, 128, 128] }));
-    std::fs::write(&path, tagged_png(&bars.into(), &icc)).unwrap();
+    let bars = image::DynamicImage::from(bars);
+    for (depth, bars) in [("8-bit", bars.clone()), ("16-bit", bars.to_rgb16().into())] {
+        hidden_colors_follow_their_pixels(&format!("mask-exact-colors-{depth}"), &bars, color);
+    }
+}
+
+/// Columns of the 16 colors `color` gives, hidden at tolerance 0 in `bars`, are hidden after Embed
+/// Image converts them.
+#[allow(clippy::unwrap_used, reason = "a test helper: an image that can't be placed or read fails the test")]
+fn hidden_colors_follow_their_pixels(tag: &str, bars: &image::DynamicImage, color: impl Fn(u32) -> [u8; 3]) {
+    let dir = fresh_dir(tag);
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let icc = cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap();
+    let path = dir.join("bars.png");
+    std::fs::write(&path, tagged_png(bars, &icc)).unwrap();
     let mut s = session();
     exec(&mut s, "edit.colorSettings", json!({"rgbPolicy": "convert"}));
     exec(&mut s, "file.place", json!({"path": path.to_str().unwrap()}));
     let id = image_nodes(&s)[0].id;
-    let colors: Vec<String> = (0..16).map(color).map(|[r, g, b]| format!("#{r:02x}{g:02x}{b:02x}")).collect();
+    let colors: Vec<String> = (0..16).map(&color).map(|[r, g, b]| format!("#{r:02x}{g:02x}{b:02x}")).collect();
     let mask = json!({"background": "colors", "colors": colors, "contiguous": false, "tolerance": 0, "softness": 0, "ids": [id.0]});
     assert_eq!(exec(&mut s, "addon.image.colorMask", mask)["hidden"], 256);
     exec(&mut s, "links.embed", json!({"ids": [id.0]}));
     let doc = &s.doc().unwrap().doc;
     let node = doc.node(id).unwrap();
     let mask = vectorcraft_doc::Document::color_mask_of(node).unwrap();
-    let vectorcraft_doc::NodeKind::Image(image) = &node.kind else { panic!("an image") };
-    let pixels = |key: &str| image::load_from_memory(&doc.images[key].bytes).unwrap().to_rgba8();
-    let (stored, shown) = (pixels(&image.key), pixels(&mask.key));
+    let own = match &node.kind {
+        vectorcraft_doc::NodeKind::Image(image) => Some(&image.key),
+        _ => None,
+    };
+    let read = |key: &str| image::load_from_memory(&doc.images[key].bytes).unwrap();
+    let (stored, shown) = (read(own.unwrap()), read(&mask.key));
+    assert_eq!(stored.color(), bars.color(), "{tag}: the depth is kept");
+    let (stored, shown) = (stored.to_rgba8(), shown.to_rgba8());
     assert_eq!(mask.colors.len(), 16);
-    assert_ne!(mask.colors[1], color(1), "converted");
+    assert_ne!(mask.colors[1], color(1), "{tag}: converted");
     for (x, hidden) in (0..).zip(&mask.colors) {
-        assert_eq!(&stored.get_pixel(x, 0).0[..3], hidden, "column {x}");
+        assert_eq!(&stored.get_pixel(x, 0).0[..3], hidden, "{tag}: column {x}");
     }
-    assert_eq!(shown.pixels().filter(|px| px.0[3] == 0).count(), 256, "the same pixels stay hidden");
+    assert_eq!(shown.pixels().filter(|px| px.0[3] == 0).count(), 256, "{tag}: the same pixels stay hidden");
 }
 
 /// Embed Image converts the colors a color mask hides with the pixels, so the same pixels stay

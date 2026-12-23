@@ -663,6 +663,28 @@ fn images_the_color_policies_change_are_converted_off_the_ui_thread_when_embedde
     assert!(app.placing.pending.is_empty() && state(&app) != before, "automation embeds at once");
 }
 
+/// An image relinked to another file while its colors convert keeps its new link, and the others are
+/// embedded.
+#[test]
+fn an_image_relinked_while_it_converts_keeps_its_new_link() {
+    if !crate::testing::in_own_process("placing::tests::an_image_relinked_while_it_converts_keeps_its_new_link") {
+        return;
+    }
+    let (mut app, id) = converting_app(true);
+    let path = saved("embed-relinked", "second.png", &wide_gamut_png());
+    let second = app.run("file.place", json!({"path": path})).unwrap()["ids"][0].as_u64().unwrap();
+    crate::panels::links::embed_images(&mut app, vec![id, second]);
+    let other = saved("embed-relinked", "other.png", &picture(craft_image_codecs::Format::Png, 30, 30));
+    app.run("links.relink", json!({"ids": [second], "path": other})).unwrap();
+    placed(&mut app);
+    assert!(app.ui.status.starts_with("Embedded 1 image"), "{}", app.ui.status);
+    let link = |id| match &app.session.doc().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().kind {
+        vectorcraft_doc::NodeKind::Image(im) => im.link.as_ref().map(|link| link.name().to_owned()),
+        _ => panic!("an image"),
+    };
+    assert_eq!((link(id), link(second).as_deref()), (None, Some("other.png")));
+}
+
 /// An embed whose document was closed meanwhile says so.
 #[test]
 fn an_embed_whose_document_was_closed_says_so() {
