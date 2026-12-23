@@ -1195,7 +1195,7 @@ pub(crate) fn art_reporting(doc: Option<&Document>, n: &Node, expand: bool, buil
                 if check_only && !crate::renders_image(fx) {
                     continue;
                 }
-                let p = geometry(&path, item.effects().get(..index)?, &ctx.item(original));
+                let p = geometry(&path, original.effects().get(..index)?, &ctx.item(original));
                 // Rendered, this fill's or stroke's surface as an image, under the effects after its
                 // Revolve, with the shadows on the surface in the image; the shadow plane's images go
                 // behind every item's art, as the shaded faces' shadow does.

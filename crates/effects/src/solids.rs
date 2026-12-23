@@ -2993,7 +2993,9 @@ pub(crate) fn solid_art_reporting(doc: Option<&Document>, n: &Node, build: Build
         let mut shadows = vec![];
         for (source, item) in sources.into_iter().zip(&paints) {
             if let Some((index, _)) = solid(item.effects()) {
-                let p = geometry(&path, item.effects().get(..index)?, &ctx.item(source.unwrap_or(item)));
+                // Its effects as the object's Transform effects have not changed them yet.
+                let own = source.unwrap_or(item);
+                let p = geometry(&path, own.effects().get(..index)?, &ctx.item(own));
                 let (shadow, surfaces) = art_for(
                     doc,
                     n,

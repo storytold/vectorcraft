@@ -276,7 +276,7 @@ pub(crate) fn copied_container_art(doc: Option<&Document>, n: &Node, t: usize, p
     let original = piece.clone();
     let mut art = Node::group(n.id, vec![Arc::new(piece)]);
     if let (Some(e), Some(bounds)) = (rest.first(), bounds) {
-        let params = merged_params(&e.id, &e.params);
+        let params = crate::raster::geometry_params(&n.appearance.effects, e, None);
         let (m, copies) = crate::distort::transform_map(bounds, &params, n.id.0);
         let max = Budget::EFFECTS.at_least(art_cost(&art));
         copy_art(&mut art, m, copies, copy_scaling(crate::distort::TransformOptions::of(&params)), max);
@@ -2722,7 +2722,7 @@ fn copied_raster_art(
     let is_type = matches!(n.kind, NodeKind::Text(_));
     let letters = if is_type { letter_bounds(&art, Node::geometric_bounds) } else { None };
     if let (Some(e), Some(bounds)) = (rest.first(), letters.or_else(|| art.geometric_bounds())) {
-        let params = merged_params(&e.id, &e.params);
+        let params = crate::raster::geometry_params(&n.appearance.effects, e, None);
         let (m, copies) = crate::distort::transform_map(bounds, &params, n.id.0);
         let options = crate::distort::TransformOptions::of(&params);
         // The raster effects follow the copies below; Scale Strokes & Effects scales the others.
@@ -3068,7 +3068,7 @@ pub(crate) fn reshape_leaves_as(art: &mut Node, mut drawn: Node, fx: &[&Effect],
     let strict = crate::requires_whole_effects();
     for (i, e) in fx.iter().enumerate() {
         let Some(bounds) = WarpedImages::new().bounds(&drawn).or_else(|| WarpedImages::new().bounds(art)) else { break };
-        let params = merged_params(&e.id, &e.params);
+        let params = crate::raster::geometry_params(owner, e, None);
         let effect = owner.iter().position(|x| std::ptr::eq(x, *e));
         let step = Step { e, params: &params, bounds, seed: art.id.0, effect, apart: false, rows: false, doc, wholes: &wholes, held: false, strict };
         if !step.run(art, max, &mut used, copy_whole, None, false, 0).complete() && strict {
@@ -3535,7 +3535,7 @@ fn reshape_linked_leaves(
         let bounds = letters.or_else(|| warped.bounds(art));
         // Empty outlines (including art emptied by an earlier effect) have nothing left to reshape.
         let Some(bounds) = bounds else { break };
-        let params = merged_params(&e.id, &e.params);
+        let params = crate::raster::geometry_params(owner, e, None);
         // Where a live-effect plug-in sits, which it is listed by when it is deferred.
         let effect = owner.iter().position(|x| std::ptr::eq(x, *e)).or_else(|| listed.iter().position(|x| std::ptr::eq(*x, *e)));
         let strict = complete.is_some();
@@ -4263,10 +4263,11 @@ fn copy_scaling(options: crate::distort::TransformOptions) -> vectorcraft_doc::S
 
 /// [`crate::scale_effect`] for the effects that do not follow a Transform effect as raster effects
 /// do ([`crate::raster::follows`]): Scale Strokes & Effects scales them, and [`follow_art`] moves
-/// the others.
+/// the others, and the raster effects stored on a Transform effect
+/// ([`crate::raster::pin_transforms`]).
 fn scale_unfollowed(e: &mut Effect, s: f64) {
     if !crate::raster::follows(&e.id) {
-        crate::scale_effect(e, s);
+        crate::raster::keeping_stored(e, |e| crate::scale_effect(e, s));
     }
 }
 
@@ -4333,7 +4334,7 @@ fn follow_moved_mask(n: &mut Node, a: Affine, depth: usize) {
 
 /// Does any of `effects` follow a Transform effect as a raster effect ([`crate::raster::follows`])?
 fn contents_raster(effects: &[Effect]) -> bool {
-    effects.iter().any(|e| crate::raster::follows(&e.id))
+    effects.iter().any(|e| crate::raster::follows(&e.id) || crate::raster::has_stored(e))
 }
 
 /// A Transform effect whose Transform Patterns or Scale Strokes & Effects is on (`options`), with
@@ -4697,7 +4698,10 @@ pub(crate) fn dress_piece(one: &mut Node, look: &vectorcraft_plugins::painted::L
         art.appearance.effects = effects;
         *one = art;
     } else {
-        let shape: Vec<Effect> = look.effects.iter().filter(|e| e.visible && is_geometry(&e.id)).cloned().collect();
+        // A Transform effect keeps the room of the raster effects before it, which it is parted from.
+        let mut shape = look.effects.clone();
+        crate::raster::pin_list(&mut shape);
+        shape.retain(|e| e.visible && is_geometry(&e.id));
         // The raster effects before a Transform effect follow it, as an object's do once its
         // geometry effects are applied ([`crate::raster::without_geometry`]); hidden records stay
         // as they are.
@@ -4914,11 +4918,14 @@ fn transform_item_leaf(leaf: &mut Node, max: Budget, used: &mut Budget, doc: Opt
     *used = used.minus(cost);
     let later = |i: usize| (i + 1..transformed.len()).filter(|&j| transformed[j] || j == i + 1 || transformed[j - 1]).count();
     for (i, item) in original.appearance.items.iter().enumerate() {
-        let fx = item.effects();
-        let Some(at) = piece_at(fx).filter(|_| crate::paints(item)) else {
+        let Some(at) = piece_at(item.effects()).filter(|_| crate::paints(item)) else {
             plain.push(item.clone());
             continue;
         };
+        // The stages below run one effect at a time on changing lists: each Transform effect keeps
+        // the room that the raster effects before it add now.
+        let mut fx = item.effects().to_vec();
+        crate::raster::pin_list(&mut fx);
         if !plain.is_empty() {
             pieces.push(Arc::new(piece(std::mem::take(&mut plain))));
             *used = used.plus(cost);

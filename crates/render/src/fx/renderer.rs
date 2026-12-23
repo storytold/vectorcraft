@@ -1116,8 +1116,12 @@ impl Renderer {
         // Vector Halftone samples the object with its colour adjustments: its dots keep their inks.
         let outer = if effects::addons::halftone::has_halftone(a) { None } else { effects::color_map(&a.appearance.effects) };
         let mut art = self.adjusted_art(doc, art, outer.as_ref());
-        // A path's geometry effects still apply when it is drawn.
+        // A path's geometry effects still apply when it is drawn, its Transform effects about the
+        // reference points they have with the raster effects.
         let path = matches!(art.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
+        if path {
+            effects::pin_transforms(&mut art);
+        }
         art.appearance.effects.retain(|e| path && effects::is_geometry(&e.id));
         let mut art = art.with_mask(None);
         art.opacity = 1.0;

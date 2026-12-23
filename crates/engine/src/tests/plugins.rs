@@ -779,8 +779,8 @@ fn outlining_projected_type_refuses_failed_object_plugins() {
 
 /// A fill's Drop Shadow before a painted effect that returns two fills, and a 200% Transform effect
 /// after it: the shadow of each returned fill follows the Transform effect. The square the effect
-/// returns spans 30 to 70 pt once scaled, so both half-opaque shadows, 20 pt to the right, cover
-/// 85 pt as they cover 75 pt.
+/// returns spans 25 to 65 pt once scaled about the center of the square with its shadow, so both
+/// half-opaque shadows, 20 pt to the right, cover 80 pt as they cover 70 pt.
 #[test]
 fn a_shadow_on_each_fill_a_painted_effect_returns_follows_the_transform_after_it() {
     let mut s = session();
@@ -796,7 +796,7 @@ fn a_shadow_on_each_fill_a_painted_effect_returns_follows_the_transform_after_it
         run(&mut s, "effect.apply", json!({"ids": [id.0], "effect": effect, "params": params, "item": fill}));
     }
     let img = drawn(&s);
-    let (near, far) = (img.pixel(75, 50), img.pixel(85, 50));
+    let (near, far) = (img.pixel(70, 50), img.pixel(80, 50));
     assert_ne!(near, WHITE, "the shadows reach past the square");
     assert_eq!(far, near, "both shadows at 20 pt");
 }

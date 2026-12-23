@@ -613,10 +613,10 @@ pub(crate) fn contents_step(owner: &[Effect]) -> Option<Affine> {
 /// `effects` holds back keeps its value through those effects, so it is set to draw as `outer` and
 /// then `a` transform it. `false` when nothing changed.
 pub(crate) fn follow_contents(effects: &mut [Effect], a: Affine, outer: Affine) -> bool {
-    if a == Affine::IDENTITY || !effects.iter().any(|e| follows(&e.id)) {
+    if a == Affine::IDENTITY || !effects.iter().any(|e| follows(&e.id) || has_stored(e)) {
         return false;
     }
-    let mut changed = false;
+    let mut changed = follow_stored(effects, a, outer);
     // The linear part of the Transform effects after the effect at hand, as `followed` reads it;
     // `None` once one of them holds the effect back, which they then leave as it is.
     let mut after = Some(Affine::IDENTITY);
@@ -658,7 +658,7 @@ pub(crate) fn follow_items_of(n: &mut Node, owner: &[Effect]) -> bool {
 
 /// Make the raster effects of the fills and strokes of `n` follow `a` ([`follow_contents`]).
 fn follow_items_by(n: &mut Node, a: Affine) -> bool {
-    if !n.appearance.items.iter().any(|i| i.effects().iter().any(|e| follows(&e.id))) {
+    if !n.appearance.items.iter().any(|i| i.effects().iter().any(|e| follows(&e.id) || has_stored(e))) {
         return false;
     }
     let mut changed = false;
@@ -773,11 +773,12 @@ pub fn staged_effects(effects: &[Effect], at: &[usize]) -> Vec<Effect> {
 
 /// The maps the Transform effects at `at` of `effects` ([`rasterize_stage`]) place the Rasterize
 /// image by, for `staged`, the geometry the effects before them make: each one's map about its
-/// reference point on the bounds of the geometry it takes, as the geometry pass applies it, the
-/// last one outermost. A Transform effect with copies places the image once more for each copy
-/// the geometry pass makes, copy `k` through its map `k` times. The maps come in the order the
-/// images paint, the lowest first: the last copy lowest and the original on top, as copied objects
-/// stack. `None` when `staged` is empty or a map is not a number.
+/// reference point on the bounds of the geometry it takes, with the room the raster effects before
+/// it add ([`geometry_params`]), as the geometry pass applies it, the last one outermost. A
+/// Transform effect with copies places the image once more for each copy the geometry pass makes,
+/// copy `k` through its map `k` times. The maps come in the order the images paint, the lowest
+/// first: the last copy lowest and the original on top, as copied objects stack. `None` when
+/// `staged` is empty or a map is not a number.
 pub fn stage_maps(effects: &[Effect], at: &[usize], staged: &craft_geom::PathData) -> Option<Vec<Affine>> {
     let mut cur = staged.clone();
     let mut b = staged.bounds()?;
@@ -785,7 +786,7 @@ pub fn stage_maps(effects: &[Effect], at: &[usize], staged: &craft_geom::PathDat
     let mut maps = vec![Affine::IDENTITY];
     for &i in at {
         let e = effects.get(i)?;
-        let p = merged_params(&e.id, &e.params);
+        let p = geometry_params(effects, e, None);
         let (m, copies) = crate::distort::transform_map(b, &p, 0);
         if copies == 0 {
             maps.iter_mut().for_each(|x| *x = m * *x);
@@ -813,6 +814,186 @@ pub fn stage_maps(effects: &[Effect], at: &[usize], staged: &craft_geom::PathDat
 /// around the art: the image moves with those Transform effects instead ([`rasterize_stage`]).
 pub(crate) fn follows(id: &str) -> bool {
     crate::is_raster(id) && id != crate::SVG_FILTER && id != RASTERIZE
+}
+
+/// The Transform effect's parameter for the effects listed before it that its reference point
+/// depends on: the raster effects ([`follows`]) and the Transform effects between them. It is
+/// stored on a Transform effect whose list lost those raster effects ([`pin_transforms`]); without
+/// it the effects still listed before the Transform effect are measured.
+const RASTER_BEFORE: &str = "_rasterEffects";
+
+/// Read a stored [`RASTER_BEFORE`]: a list of raster effects and Transform effects, none of which
+/// stores a list of its own.
+fn read_stored(value: &Value) -> Option<Vec<Effect>> {
+    let list: Vec<Effect> = serde_json::from_value(value.clone()).ok()?;
+    let fits = |e: &Effect| (follows(&e.id) || e.id == "distort.transform") && e.params.get(RASTER_BEFORE).is_none();
+    list.iter().all(fits).then_some(list)
+}
+
+/// Is `value` a [`RASTER_BEFORE`] that evaluation reads? Command validation uses the same rule for
+/// saved effect parameters.
+pub fn valid_stored_raster_effects(value: &Value) -> bool {
+    read_stored(value).is_some()
+}
+
+/// The effects stored on `e` ([`RASTER_BEFORE`]).
+fn stored_before(e: &Effect) -> Option<Vec<Effect>> {
+    if e.id == "distort.transform" { e.params.get(RASTER_BEFORE).and_then(read_stored) } else { None }
+}
+
+/// Does `e` store effects that were listed before it ([`RASTER_BEFORE`])?
+pub(crate) fn has_stored(e: &Effect) -> bool {
+    e.id == "distort.transform" && e.params.get(RASTER_BEFORE).is_some()
+}
+
+/// Store `before` on `e` ([`RASTER_BEFORE`]).
+fn store_before(e: &mut Effect, before: &[Effect]) {
+    if !e.params.is_object() {
+        e.params = Value::Object(Map::new());
+    }
+    e.params[RASTER_BEFORE] = json!(before);
+}
+
+/// `e` without the effects it stores ([`RASTER_BEFORE`]).
+fn without_stored(e: &Effect) -> Effect {
+    let mut e = e.clone();
+    if let Value::Object(p) = &mut e.params {
+        p.remove(RASTER_BEFORE);
+    }
+    e
+}
+
+/// The effects of `before`, listed before a Transform effect, that the effect's reference point
+/// depends on: its visible raster effects and Transform effects. `None` when they add no room
+/// ([`room`]).
+fn counted_before(before: &[Effect]) -> Option<Vec<Effect>> {
+    if !before.iter().any(|e| e.visible && follows(&e.id)) || room(before) == Rect::ZERO {
+        return None;
+    }
+    Some(before.iter().filter(|e| e.visible && (follows(&e.id) || e.id == "distort.transform")).map(without_stored).collect())
+}
+
+/// How far the visible raster effects of `before`, the effects listed before a Transform effect in
+/// the same list, paint past the art, as Use Preview Bounds measures them: the box they paint round
+/// a point at the origin. A shadow or glow paints around the ones before it, and a blur or pixel
+/// filter spreads the art alone. Each follows the Transform effects between it and the end of the
+/// list; before one that makes copies, it counts at its own distances ([`followed`]). Only effects
+/// that [`follows`] accepts count, and Radial Blur does not: its reach depends on the size of the
+/// art.
+fn room(before: &[Effect]) -> Rect {
+    let (mut spread, mut around) = (0.0, Rect::ZERO);
+    let mut paint = |o: Vec2, blur: f64| around = around.union((around + o).inflate(blur.max(0.0), blur.max(0.0)));
+    for fx in raster_effects(before) {
+        match fx {
+            RasterFx::DropShadow { dx, dy, blur, opacity, .. } if opacity > 0.0 => paint(Vec2::new(dx, dy), blur),
+            RasterFx::OuterGlow { blur, opacity, .. } if opacity > 0.0 => paint(Vec2::ZERO, blur),
+            RasterFx::GaussianBlur { radius, .. } => spread += radius.max(0.0),
+            RasterFx::Pixel(PixelFx::Svg(_) | PixelFx::RadialBlur { .. }) => {}
+            RasterFx::Pixel(px) => spread += px.outset(Rect::ZERO).max(0.0),
+            _ => {}
+        }
+    }
+    around.union(Rect::ZERO.inflate(spread, spread))
+}
+
+/// `b`, the bounds of the art a Transform effect with params `p` takes, with the [`room`] that the
+/// effects in its [`RASTER_BEFORE`] add: the box its reference point lies on.
+pub(crate) fn reference_box(b: Rect, p: &Value) -> Rect {
+    match p.get(RASTER_BEFORE).and_then(read_stored).map(|before| room(&before)) {
+        Some(r) => Rect::new(b.x0 + r.x0, b.y0 + r.y0, b.x1 + r.x1, b.y1 + r.y1),
+        None => b,
+    }
+}
+
+/// The merged params of geometry effect `e` of `effects`. A Transform effect also gets its
+/// [`RASTER_BEFORE`] from the effects listed before it ([`counted_before`]), unless it stores one
+/// already. For the effects of a fill or stroke, `owner` is what the object's own Transform effects,
+/// applied before them, do to its raster effects ([`contents_step`]): the room follows them as the
+/// raster effects do ([`follow_contents`]).
+pub(crate) fn geometry_params(effects: &[Effect], e: &Effect, owner: Option<Affine>) -> Value {
+    let at = if e.id == "distort.transform" { effects.iter().position(|x| std::ptr::eq(x, e)) } else { None };
+    let mut list = Cow::Borrowed(effects);
+    if at.is_some()
+        && let Some(a) = owner
+    {
+        follow_contents(list.to_mut(), a, Affine::IDENTITY);
+    }
+    let e = at.and_then(|at| list.get(at)).unwrap_or(e);
+    let mut p = merged_params(&e.id, &e.params);
+    if let Some(at) = at
+        && p.get(RASTER_BEFORE).is_none()
+        && let Some(before) = list.get(..at).and_then(counted_before)
+        && let Value::Object(p) = &mut p
+    {
+        p.insert(RASTER_BEFORE.into(), json!(before));
+    }
+    p
+}
+
+/// Store on each Transform effect of `n`, its own and those of its fills and strokes, the raster
+/// effects listed before it ([`RASTER_BEFORE`]), so that it keeps its reference point when they are
+/// then taken out of the list. A Transform effect that stores some already keeps them. Those stored
+/// on a fill's or stroke's Transform effect follow the object's own Transform effects when they
+/// apply, as they would in the list ([`follow_contents`]).
+pub fn pin_transforms(n: &mut Node) {
+    let transforms = |fx: &[Effect]| fx.iter().any(|e| e.id == "distort.transform") && fx.iter().any(|e| e.visible && follows(&e.id));
+    if !transforms(&n.appearance.effects) && !n.appearance.items.iter().any(|i| transforms(i.effects())) {
+        return;
+    }
+    pin_list(&mut n.appearance.effects);
+    for item in &mut n.appearance.items {
+        pin_list(item.effects_mut());
+    }
+}
+
+/// [`pin_transforms`] for one effect list.
+pub(crate) fn pin_list(effects: &mut [Effect]) {
+    for at in 0..effects.len() {
+        let Some((before, [e, ..])) = effects.split_at_mut_checked(at) else { return };
+        if e.id != "distort.transform" || has_stored(e) {
+            continue;
+        }
+        if let Some(before) = counted_before(before) {
+            store_before(e, &before);
+        }
+    }
+}
+
+/// [`follow_contents`] for the raster effects stored on the Transform effects of `effects`
+/// ([`RASTER_BEFORE`]): each list follows as it would if it were still listed there.
+fn follow_stored(effects: &mut [Effect], a: Affine, outer: Affine) -> bool {
+    let mut changed = false;
+    for at in 0..effects.len() {
+        let Some(mut list) = effects.get(at).and_then(stored_before) else { continue };
+        let stored = list.len();
+        list.extend(effects.iter().skip(at).map(without_stored));
+        if follow_contents(&mut list, a, outer)
+            && let Some(e) = effects.get_mut(at)
+        {
+            list.truncate(stored);
+            store_before(e, &list);
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// `f` applied to `e`, whose stored [`RASTER_BEFORE`] keeps its value.
+pub(crate) fn keeping_stored(e: &mut Effect, f: impl FnOnce(&mut Effect)) {
+    let stored = stored_before(e);
+    f(e);
+    if let Some(stored) = stored {
+        store_before(e, &stored);
+    }
+}
+
+/// Scale the effects stored on `e` ([`RASTER_BEFORE`]) by `s`, as [`crate::scale_effect`] scales
+/// those in the list.
+pub(crate) fn scale_stored(e: &mut Effect, s: f64) {
+    if let Some(mut stored) = stored_before(e) {
+        stored.iter_mut().for_each(|e| crate::scale_effect(e, s));
+        store_before(e, &stored);
+    }
 }
 
 thread_local! {

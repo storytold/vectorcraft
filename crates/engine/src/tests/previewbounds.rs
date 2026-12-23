@@ -609,9 +609,10 @@ fn transform_effect_copies_carry_their_own_shadows() {
         json!({"effect": "distort.transform", "params": {"moveH": 200, "reflectX": true, "copies": 1}, "ids": [id.0], "item": null}),
     );
     preview(&mut s, true);
-    // The reflected copy's shadow falls to its left, inside the box.
+    // The copy, reflected about the center of the square with its shadow (100..230), is at 330..430;
+    // its shadow falls to its left, inside the box.
     let v = s.transform_bounds(&[id]).unwrap();
-    assert!(near(v, Rect::new(100.0, 100.0, 400.0, 200.0), 1e-6), "{v:?}");
+    assert!(near(v, Rect::new(100.0, 100.0, 430.0, 200.0), 1e-6), "{v:?}");
 }
 
 #[test]
@@ -634,7 +635,8 @@ fn reflected_group_copies_carry_their_own_shadows() {
     run(&mut s, "effect.apply", json!({"effect": "stylize.dropShadow", "params": shadow(30.0, 0.0, 0.0), "ids": [g.0]}));
     run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": {"moveH": 200, "reflectX": true, "copies": 1}, "ids": [g.0]}));
     preview(&mut s, true);
-    let art = geometric(&s, id).union(geometric(&s, id) + craft_geom::Vec2::new(200.0, 0.0));
+    // Reflected about the center of the art with its 30 pt shadow, the copy is 30 pt further right.
+    let art = geometric(&s, id).union(geometric(&s, id) + craft_geom::Vec2::new(230.0, 0.0));
     assert!(near(s.transform_bounds(&[g]).unwrap(), art, 1e-6));
 }
 

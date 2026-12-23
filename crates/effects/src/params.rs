@@ -340,9 +340,11 @@ pub(crate) fn check_returned_effects() {
 /// the effect doesn't have (Outline Stroke's weight following its stroke) stays absent. A Pathfinder
 /// effect without a `precision` gets the precision it evaluates with, scaled. Values are scaled
 /// as stored, out of range or not, so a scale and its inverse restore them; evaluation applies
-/// each effect's range.
+/// each effect's range. The raster effects stored on a Transform effect scale too
+/// ([`crate::raster::pin_transforms`]).
 pub fn scale_effect(e: &mut Effect, s: f64) {
     let Some(info) = catalog_index().get(e.id.as_str()) else { return };
+    crate::raster::scale_stored(e, s);
     let merged = merged_params(&e.id, &e.params);
     let relative = util::flag(&merged, "relative", false);
     let mut keys: Vec<&str> = info.lengths.keys(relative).collect();

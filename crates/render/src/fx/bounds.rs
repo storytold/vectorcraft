@@ -1272,6 +1272,8 @@ pub(crate) fn three_d_art_bounds(symbols: &SymbolBoxes, art: &Node) -> Option<Re
         }
     }
     let mut art = art.clone();
+    // The Transform effects left keep the reference points they have with the raster effects.
+    effects::pin_transforms(&mut art);
     art.appearance.effects.retain(|e| effects::is_geometry(&e.id));
     let art = effects::evaluate_container(Some(symbols.document()), &art).unwrap_or(art);
     pieces(symbols, &art)

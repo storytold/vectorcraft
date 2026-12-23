@@ -134,9 +134,10 @@ impl Budget {
 
 /// Evaluate the visible geometry effects of `effects` on `path`, in order. `bounds` is the
 /// reference box of the first effect (usually the object's geometric bounds); each later effect
-/// uses the bounds of its input. Raster and unknown effects are skipped, and so is an effect
-/// whose result would pass 2 million anchors or 8 million lines drawn (or the path's own counts,
-/// when they are more).
+/// uses the bounds of its input. The reference point of a Transform effect lies on that box with the
+/// room the raster effects listed before it add ([`crate::raster::geometry_params`]). Raster and
+/// unknown effects are otherwise skipped, and so is an effect whose result would pass 2 million
+/// anchors or 8 million lines drawn (or the path's own counts, when they are more).
 pub fn apply_geometry(effects: &[Effect], path: &PathData, bounds: Rect) -> PathData {
     apply_geometry_with(effects, path, bounds, &GeomContext::default())
 }
@@ -497,6 +498,8 @@ pub(crate) fn chain(
     let style_safe = ctx.rule == FillRule::NonZero && !has_stroke;
     let visible_fx: Vec<&Effect> = effects.iter().filter(|e| e.visible && is_geometry(&e.id)).collect();
     let fx = optimize_geometry_effects(&visible_fx, style_safe);
+    // What the object's own Transform effects do to the raster effects of the fill or stroke.
+    let owner = ctx.item.and(ctx.appearance).and_then(|a| crate::raster::contents_step(&a.effects));
     let mut limit = None;
     let mut cur = path.clone();
     let mut b = bounds;
@@ -509,7 +512,7 @@ pub(crate) fn chain(
         if cur.is_empty() {
             break;
         }
-        let p = merged_params(&e.id, &e.params);
+        let p = crate::raster::geometry_params(effects, e, owner);
         let limit = *limit.get_or_insert_with(|| budget.at_least(Budget::of(path)));
         let next = match (showing.as_mut(), vectorcraft_plugins::effect::plugin_id(&e.id)) {
             (Some((out, _)), Some(plugin)) => {

@@ -17313,6 +17313,14 @@ and form a basis with a finite inverse. Keep this key when reapplying parameters
 {"name":"run_command","arguments":{"command":"effect.apply","params":{"effect":"artistic.roughPastels","params":{"relief":12,"textureImage":{"path":"/tmp/texture.png"}}}}}
 ```
 
+A Transform effect (`distort.transform`) scales, rotates and reflects about the `reference` point of a box: the bounds
+of the art, grown by what the visible raster effects listed before it in the same list paint past the art. Rasterize,
+SVG filters and Radial Blur do not grow it, and after a Transform effect that makes copies the earlier effects count at
+their own distances. A command that takes raster effects out of the list stores them, with the Transform effects between
+them, on the Transform effect as `_rasterEffects: [{id, params, visible}, …]`. The box then takes in what the stored
+effects paint in place of what the raster effects still listed paint. Keep this key when reapplying parameters returned
+by `effect.list`.
+
 ## Linked images
 
 A placed image linked to its file (`file.place {path}`, Link on) records the file's absolute path, its size,

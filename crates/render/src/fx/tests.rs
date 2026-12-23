@@ -1161,8 +1161,8 @@ fn drop_shadow_darkens_outside_the_shape() {
 }
 
 /// A Transform effect listed after a Drop Shadow transforms the shadow with the art: halving a
-/// 40 pt square about its center halves the shadow's 10 pt offset, with Scale Strokes & Effects
-/// off or on, and for a group as for a path.
+/// 40 pt square about the center of the box the square and its shadow fill halves the shadow's
+/// 10 pt offset, with Scale Strokes & Effects off or on, and for a group as for a path.
 #[test]
 fn a_transform_after_a_drop_shadow_scales_the_shadow_with_the_art() {
     let r = Rect::new(20.0, 20.0, 60.0, 60.0);
@@ -1179,13 +1179,13 @@ fn a_transform_after_a_drop_shadow_scales_the_shadow_with_the_art() {
         group.insert(Some(l), 0, g).unwrap();
         for (what, d) in [("path", path), ("group", group)] {
             let img = render(&d);
-            // The square now covers 30..50 and its shadow 35..55.
+            // Halved about (45, 45), the square covers 32.5..52.5 and its shadow 37.5..57.5.
             assert_eq!(img.pixel(40, 40), [255, 0, 0, 255], "{what}, Scale Strokes & Effects {strokes}");
-            assert!(lum(img.pixel(53, 37)) < 100, "{what}, {strokes}: the shadow reaches up to 35: {:?}", img.pixel(53, 37));
-            assert_eq!(lum(img.pixel(57, 57)), WHITE, "{what}, {strokes}: the shadow ends at 55");
-            // The area redrawn for it takes in the 5 pt shadow around the 30..50 square.
+            assert!(lum(img.pixel(56, 39)) < 100, "{what}, {strokes}: the shadow reaches up to 37.5: {:?}", img.pixel(56, 39));
+            assert_eq!(lum(img.pixel(59, 59)), WHITE, "{what}, {strokes}: the shadow ends at 57.5");
+            // The area redrawn for it takes in the 5 pt shadow around the 32.5..52.5 square.
             let b = super::cull_bounds(&d.symbol_boxes(), &d.layers[0].children().unwrap()[0]).unwrap();
-            assert!((b.x0 - 25.0).abs() < 1e-9 && (b.x1 - 55.0).abs() < 1e-9, "{what}, {strokes}: {b:?}");
+            assert!((b.x0 - 27.5).abs() < 1e-9 && (b.x1 - 57.5).abs() < 1e-9, "{what}, {strokes}: {b:?}");
         }
     }
 }

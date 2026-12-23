@@ -258,7 +258,8 @@ fn after_geometry(
     let fx = &n.appearance.effects;
     let drawn = if revolve { fx.iter().position(|e| e.visible && crate::revolve::is_revolve(&e.id)) } else { solid(fx).map(|(i, _)| i) };
     let Some(index) = drawn else { return faces };
-    reshaped_beside(faces, shadow, outlined, fx.get(index + 1..).unwrap_or_default(), &GeomContext { doc, ..GeomContext::of(n) })
+    // The raster effects before the 3D effect stay on the drawn art, so a Transform effect measures them.
+    reshaped_beside(faces, shadow, outlined, &super::past_effect(fx, index), &GeomContext { doc, ..GeomContext::of(n) })
 }
 
 /// One face of a drawn 3D surface: its outline and the width of the stroke the canvas draws around
