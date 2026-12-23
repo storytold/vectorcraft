@@ -52,6 +52,8 @@ struct OutputWork {
     /// Measure type by what its letters and their strokes paint ([`letters_bounds`]) instead of by
     /// its layout box with room for miters.
     letters: std::cell::Cell<bool>,
+    /// How many inline graphics hold the art now measured ([`inline_image_bounds`]).
+    inline_depth: std::cell::Cell<u32>,
 }
 
 impl OutputWork {
@@ -63,6 +65,7 @@ impl OutputWork {
             placed: Default::default(),
             symbols: Default::default(),
             letters: std::cell::Cell::new(false),
+            inline_depth: std::cell::Cell::new(0),
         }
     }
 
@@ -865,20 +868,30 @@ fn sizes_image(n: &Node) -> bool {
     images(&n.appearance.effects) || n.appearance.items.iter().any(|i| i.visible() && images(i.effects()))
 }
 
-/// Does `n`, a symbol's art, hold an object that draws type and [`sizes_image`], in it or in the art
-/// of the symbols its instances show? The canvas sizes that image by the layout box of the type,
-/// which the outlined art of an instance no longer has. Each symbol's art is searched once for
-/// `symbols`.
-fn holds_sized_image(symbols: &SymbolBoxes, n: &Node) -> bool {
-    let mut holds = false;
-    n.walk(&mut |c| {
-        holds |= (sizes_image(c) && draws_type(symbols, c))
-            || matches!(&c.kind, NodeKind::SymbolInstance { symbol, .. } if {
-                let found = || symbols.measure_art(symbol, |art| if holds_sized_image(symbols, art) { 1.0 } else { 0.0 });
-                symbols.measured_width("sized image", symbol, found).is_some_and(|t| t > 0.0)
-            });
-    });
-    holds
+/// Does the art of the symbol named `name` hold an object that draws type and [`sizes_image`], in it
+/// or in the art of the symbols that its instances and inline graphics show? The canvas sizes that
+/// image by the layout box of the type, which the outlines of type that shows the symbol as an
+/// inline graphic do not have. The art of each symbol is searched once.
+fn holds_sized_image<'a>(symbols: &'a SymbolBoxes, name: &'a str) -> bool {
+    let mut seen = std::collections::HashSet::from([name]);
+    let mut names = vec![name];
+    while let Some(art) = names.pop() {
+        let Some(symbol) = symbols.symbol(art) else { continue };
+        let mut holds = false;
+        symbol.art.walk(&mut |c| {
+            holds |= sizes_image(c) && draws_type(symbols, c);
+            let mut show = |name: &'a str| names.extend(seen.insert(name).then_some(name));
+            match &c.kind {
+                NodeKind::SymbolInstance { symbol, .. } => show(symbol),
+                NodeKind::Text(t) => t.runs.iter().filter_map(|r| r.inline.as_ref()).for_each(|i| show(&i.symbol)),
+                _ => {}
+            }
+        });
+        if holds {
+            return true;
+        }
+    }
+    false
 }
 
 /// [`cull_bounds`] with room for the brush art of the members of the groups and layers in `n`, each
@@ -1075,10 +1088,10 @@ fn measured_cull_bounds_in(
         }
         // External art has its own Pathfinder operations. Filter after the instance's geometry
         // runs so Transform keeps the same reference box for painted and unpainted pieces.
-        NodeKind::SymbolInstance { symbol, .. }
+        NodeKind::SymbolInstance { symbol, xf }
             if painted_results
                 && symbols.symbol(symbol).is_some_and(|s| {
-                    (work.letters.get() && draws_type(symbols, n) && !holds_sized_image(symbols, &s.art))
+                    (work.letters.get() && draws_type(symbols, n))
                         || crate::node_checks::holds_pathfinder(&s.art)
                         || crate::node_checks::holds_instance(&s.art)
                         || crate::node_checks::holds_placed_document(&s.art)
@@ -1092,6 +1105,13 @@ fn measured_cull_bounds_in(
             work.remaining.set(left);
             symbols
                 .measure_art(symbol, |source| {
+                    // The canvas outlines the type in the art of an instance with effects, and draws
+                    // the art of other instances as it is, with its type under Rasterize live.
+                    if work.letters.get() && !has_object_fx(n) {
+                        let Some(mut art) = symbols.document().place_symbol_art(symbol, &dynamic_art(source, n), *xf) else { return fallback() };
+                        art.visible = true;
+                        return inner(&art);
+                    }
                     effects::instance_as_art(Some(symbols.document()), n, Some(&dynamic_art(source, n)))
                         .map(|mut art| {
                             crate::bounds::retain_painted_results(symbols.document(), source, &mut art);
@@ -1187,9 +1207,10 @@ fn letters_bounds(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, painted_
     };
     let add = |acc: Option<Rect>, c: &Node| if c.visible { craft_geom::union_opt(acc, piece(c)) } else { acc };
     match &n.kind {
-        NodeKind::Text(_) if n.projection().is_none() => {
+        NodeKind::Text(t) if n.projection().is_none() => {
             let art = effects::outline_art_with_complete_inlines(Some(doc), n, None)?;
-            Some(art.children()?.iter().fold(None, |acc, c| add(acc, c)))
+            let images = inline_image_bounds(symbols, n, t, after_reshape, work);
+            Some(art.children()?.iter().fold(images, |acc, c| add(acc, c)))
         }
         NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) if draws_type(symbols, n) => {
             let art = effects::expand_live_for_drawing(Some(doc), n);
@@ -1197,6 +1218,38 @@ fn letters_bounds(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, painted_
         }
         _ => None,
     }
+}
+
+/// The bounds of the inline graphics of type `n`, `t`, whose art [`holds_sized_image`], placed as the
+/// canvas draws them ([`crate::Renderer`]'s `draw_inlines`), with their type live. `None` when `t`
+/// draws none. Past the limit on expanded art, the layout box of `n` stands in for the rest.
+fn inline_image_bounds(symbols: &SymbolBoxes, n: &Node, t: &vectorcraft_doc::TextObject, after_reshape: bool, work: &OutputWork) -> Option<Rect> {
+    let sized: std::collections::HashSet<&str> =
+        t.runs.iter().filter_map(|r| r.inline.as_ref()).map(|i| i.symbol.as_str()).filter(|name| holds_sized_image(symbols, name)).collect();
+    let depth = work.inline_depth.get();
+    if sized.is_empty() || depth >= vectorcraft_doc::MAX_INLINE_DEPTH {
+        return None;
+    }
+    let doc = symbols.document();
+    let resolved = doc.inline_resolved(t);
+    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &resolved);
+    let mut bounds = None;
+    for placed in &layout.inlines {
+        let Some(name) = resolved.runs.get(placed.run).and_then(|r| r.inline.as_ref()).map(|i| i.symbol.as_str()) else { continue };
+        let Some(symbol) = symbols.symbol(name).filter(|_| sized.contains(name)) else { continue };
+        let Some(left) = work.remaining.get().checked_sub(1) else {
+            return craft_geom::union_opt(bounds, plain_cull_bounds(symbols, n));
+        };
+        work.remaining.set(left);
+        let mut art = Node::clone(&symbol.art);
+        art.visible = true;
+        art.transform(resolved.xf * placed.xf * doc.symbol_natural_xf(name), true);
+        work.inline_depth.set(depth + 1);
+        let b = cull_bounds_in(symbols, &art, after_reshape, false, true, work);
+        work.inline_depth.set(depth);
+        bounds = craft_geom::union_opt(bounds, b);
+    }
+    bounds
 }
 
 /// What clip group or clipping layer `n` shows when its clipping path holds type and `work` asks for

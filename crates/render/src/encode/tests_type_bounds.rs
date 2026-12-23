@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, Point, Rect, shapes};
 use vectorcraft_color::{Color, Paint};
+use vectorcraft_doc::text::{InlineArt, TextRun};
 use vectorcraft_doc::{Appearance, AppearanceItem, CharStyle, Document, Effect, FillLayer, LineJoin, Node, NodeKind, Symbol, TextKind, TextObject};
 
 use super::{Renderer, art_bounds, art_bounds_on};
@@ -135,6 +136,19 @@ fn rasterize_on_other_art_or_a_hidden_fill_leaves_type_measured_by_its_letters()
     d.symbols.push(Symbol { dynamic: false, name: "Sign".into(), art: Arc::new(art) });
     let n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Sign".into(), xf: Affine::IDENTITY });
     ends_with_the_paint(&holding(d, n), "a symbol that holds type and a rasterized square");
+
+    // Small rasterized type is behind the letters, and its image is inside their box.
+    let mut d = page();
+    let mut small = type_at(&mut d, 90.0, "o", CharStyle { size: 8.0, ..letters(None) });
+    if let NodeKind::Text(t) = &mut small.kind {
+        t.xf = Affine::translate((90.0, 135.0));
+    }
+    small.appearance.effects.push(rasterize());
+    let text = type_at(&mut d, 60.0, "HOME", letters(Some(LineJoin::Miter)));
+    let art = Node::group(d.alloc_id(), vec![Arc::new(small), Arc::new(text)]);
+    d.symbols.push(Symbol { dynamic: false, name: "Sign".into(), art: Arc::new(art) });
+    let n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Sign".into(), xf: Affine::IDENTITY });
+    ends_with_the_paint(&holding(d, n), "a symbol that holds type and rasterized type");
 }
 
 #[test]
@@ -196,6 +210,49 @@ fn rasterized_type_keeps_the_box_of_its_image() {
     assert!(ink.height() > plain.height(), "the background reaches past the letters: {ink:?}, {plain:?}");
     // The image is on whole pixels of the document's raster effects resolution.
     assert!(b.inflate(1.0, 1.0).contains_rect(ink), "{b:?} holds the image {ink:?}");
+}
+
+/// The image of rasterized type keeps its layout box where a symbol instance or an inline graphic
+/// shows the type, also in a symbol that the inline graphic's art shows.
+#[test]
+fn rasterized_type_in_a_symbol_or_an_inline_graphic_keeps_the_box_of_its_image() {
+    let _fonts = fonts_steady();
+    let rasterize = Effect { id: "rasterize".into(), params: serde_json::json!({"background": "white"}), visible: true };
+    for (what, inline, nested) in [("an instance", false, false), ("an inline graphic", true, false), ("a nested inline graphic", true, true)] {
+        let build = |rasterized: bool| {
+            let mut d = page();
+            let mut art = type_at(&mut d, 0.0, "HOME", letters(None));
+            if rasterized {
+                art.appearance.effects.push(rasterize.clone());
+            }
+            d.symbols.push(Symbol { dynamic: false, name: "Sign".into(), art: Arc::new(art) });
+            let shown = if nested {
+                let inner = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Sign".into(), xf: Affine::IDENTITY });
+                d.symbols.push(Symbol { dynamic: false, name: "Outer".into(), art: Arc::new(inner) });
+                "Outer"
+            } else {
+                "Sign"
+            };
+            let n = if inline {
+                // The graphic is three times as tall as the letter before it.
+                let mut n = type_at(&mut d, 60.0, "H", CharStyle { size: 20.0, ..letters(None) });
+                if let NodeKind::Text(t) = &mut n.kind {
+                    let style = t.runs[0].style.clone();
+                    t.runs.push(TextRun::inline(InlineArt { scale: 3.0, ..InlineArt::new(shown) }, style));
+                }
+                n
+            } else {
+                Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: shown.into(), xf: Affine::translate((60.0, 0.0)) })
+            };
+            let mut d = holding(d, n);
+            d.resolve_inline_art();
+            d
+        };
+        let (letters_only, d) = (build(false), build(true));
+        let (plain, b, ink) = with_fonts_unchanged(|| (art_bounds(&letters_only).unwrap(), art_bounds(&d).unwrap(), painted(&d)));
+        assert!(ink.height() > plain.height() + 4.0, "{what}: the background reaches past the letters: {ink:?}, {plain:?}");
+        assert!(b.inflate(1.0, 1.0).contains_rect(ink), "{what}: {b:?} holds the image {ink:?}");
+    }
 }
 
 #[test]
