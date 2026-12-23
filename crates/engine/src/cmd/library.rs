@@ -974,9 +974,11 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     ok()
 }
 
-/// `base`, or `base 2`, `base 3`… the first that `taken` doesn't hold.
+/// `base`, or `base 2`, `base 3`… the first that `taken` doesn't hold, with `base` cut so that the
+/// name has at most [`MAX_NAME`] characters.
 fn unique(base: &str, taken: impl Fn(&str) -> bool) -> String {
-    std::iter::once(base.to_string()).chain((2..).map(|n| format!("{base} {n}"))).find(|n| !taken(n)).unwrap_or_else(|| base.to_string())
+    let cut = |suffix: String| base.chars().take(MAX_NAME.saturating_sub(suffix.len())).chain(suffix.chars()).collect::<String>();
+    std::iter::once(String::new()).chain((2..).map(|n| format!(" {n}"))).map(cut).find(|n| !taken(n)).unwrap_or_else(|| base.to_string())
 }
 
 fn add(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1005,10 +1007,10 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         let full = |n: usize| if n >= MAX_ITEMS { Err(bad(C, format!("the library holds {MAX_ITEMS} items of this kind already"))) } else { Ok(()) };
         Ok(match item {
             Item::Graphic(mut g) => {
-                full(lib.graphics.len())?;
                 if let Some(old) = lib.graphics.iter().find(|o| o.data == g.data) {
                     return Ok(json!({ "name": old.name, "id": old.id, "existing": true }));
                 }
+                full(lib.graphics.len())?;
                 let base = given.clone().unwrap_or_else(|| g.name.clone());
                 g.name = unique(&base, |n| lib.graphics.iter().any(|o| o.name == n));
                 // Ids are `graphic`, `graphic-2`…: taken ones are looked for as they are kept.
@@ -1019,20 +1021,20 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
                 placed(lib, &place, ItemRef { kind: item_kind, item: key }, v)?
             }
             Item::Color(NewColor { name, color, spot, tint }) => {
-                full(lib.colors.len())?;
                 // A spot colour is its ink: one of another ink (or a process colour) is another item.
                 if let Some(old) = lib.colors.iter().find(|o| o.color == color && o.spot == spot && o.tint == tint) {
                     return Ok(json!({ "name": old.name, "existing": true }));
                 }
+                full(lib.colors.len())?;
                 let name = unique(&given.clone().unwrap_or(name), |n| lib.colors.iter().any(|o| o.name == n));
                 lib.colors.push(LibraryColor { name: name.clone(), color, spot, tint });
                 placed(lib, &place, ItemRef { kind: item_kind, item: name.clone() }, json!({ "name": name, "existing": false }))?
             }
             Item::Theme(mut t) => {
-                full(lib.color_themes.len())?;
                 if let Some(old) = lib.color_themes.iter().find(|o| same_colors(o, &t)) {
                     return Ok(json!({ "name": old.name, "existing": true }));
                 }
+                full(lib.color_themes.len())?;
                 t.name = unique(&given.clone().unwrap_or(t.name), |n| lib.color_themes.iter().any(|o| o.name == n));
                 let v = json!({ "name": t.name, "existing": false });
                 let key = t.name.clone();
@@ -1040,10 +1042,10 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
                 placed(lib, &place, ItemRef { kind: item_kind, item: key }, v)?
             }
             Item::Gradient(mut g) => {
-                full(lib.gradients.len())?;
                 if let Some(old) = lib.gradients.iter().find(|o| o.gradient == g.gradient) {
                     return Ok(json!({ "name": old.name, "existing": true }));
                 }
+                full(lib.gradients.len())?;
                 g.name = unique(&given.clone().unwrap_or(g.name), |n| lib.gradients.iter().any(|o| o.name == n));
                 let v = json!({ "name": g.name, "existing": false });
                 let key = g.name.clone();
@@ -1051,10 +1053,10 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
                 placed(lib, &place, ItemRef { kind: item_kind, item: key }, v)?
             }
             Item::Pattern(mut pat) => {
-                full(lib.patterns.len())?;
                 if let Some(old) = lib.patterns.iter().find(|o| o.data == pat.data) {
                     return Ok(json!({ "name": old.name, "existing": true }));
                 }
+                full(lib.patterns.len())?;
                 pat.name = unique(&given.clone().unwrap_or(pat.name), |n| lib.patterns.iter().any(|o| o.name == n));
                 let v = json!({ "name": pat.name, "existing": false });
                 let key = pat.name.clone();
@@ -1063,10 +1065,10 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
             }
             Item::Style(para, attrs) => {
                 let list = if para { &mut lib.para_styles } else { &mut lib.char_styles };
-                full(list.len())?;
                 if let Some(old) = list.iter().find(|o| o.attrs == attrs) {
                     return Ok(json!({ "name": old.name, "existing": true }));
                 }
+                full(list.len())?;
                 let base = given.clone().unwrap_or_else(|| style_name(&attrs, para));
                 let name = unique(&base, |n| list.iter().any(|o| o.name == n));
                 list.push(TextStyleDef { name: name.clone(), attrs });
@@ -1404,7 +1406,7 @@ fn use_item(s: &mut Session, p: &Value) -> Result<Value> {
             let attrs = super::textstyles::stored_style_attrs(doc, para, &attrs).unwrap_or(attrs);
             // The document's style of that name when it is the same; else a new one.
             let same = super::textstyles::style_attrs(doc, para, &name).is_some_and(|a| a == attrs);
-            let style = if same { name } else { unique(&name, |n| super::textstyles::style_attrs(doc, para, n).is_some()) };
+            let style = if same { name } else { free_style_name(doc, para, &name) };
             let prefix = if para { "paraStyle" } else { "charStyle" };
             in_one_step(s, |s| {
                 if !same {
@@ -1415,6 +1417,13 @@ fn use_item(s: &mut Session, p: &Value) -> Result<Value> {
             Ok(json!({ "kind": if para { "paraStyle" } else { "charStyle" }, "style": style }))
         }
     }
+}
+
+/// `base`, or `base 2`, `base 3`… the first that no character style (`para`: paragraph style) of
+/// `doc` has. It is not cut: the document's style is looked up by the item's whole name.
+fn free_style_name(doc: &vectorcraft_doc::Document, para: bool, base: &str) -> String {
+    let taken = |n: &str| super::textstyles::style_attrs(doc, para, n).is_some();
+    std::iter::once(base.to_string()).chain((2..).map(|n| format!("{base} {n}"))).find(|n| !taken(n)).unwrap_or_else(|| base.to_string())
 }
 
 /// Paint with library spot colour `ink` (`color` its full-strength colour, `data`'s `tint` its
@@ -1599,7 +1608,7 @@ fn add_to_char_styles(s: &mut Session, p: &Value) -> Result<Value> {
     if super::textstyles::style_attrs(doc, false, &name).is_some_and(|a| a == attrs) {
         return Ok(json!({ "style": name, "existing": true }));
     }
-    let style = unique(&name, |n| super::textstyles::style_attrs(doc, false, n).is_some());
+    let style = free_style_name(doc, false, &name);
     s.execute("charStyle.new", &json!({ "name": style, "attrs": attrs }))?;
     Ok(json!({ "style": style, "existing": false }))
 }

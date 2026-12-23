@@ -10884,9 +10884,9 @@ the pattern links to it. A pattern the document holds with its art linked to the
 reused. `library.get` lists them as `gradients: [{name, gradient}]` and `patterns: [{name, pattern, thumbnail}]`.
 
 A color theme is a color group of one to five colors ([help page](https://helpx.adobe.com/illustrator/using/creative-cloud-libraries-sync-share-assets.html)).
-`library.add {kind: "colorTheme", colorGroup, name?}` adds color group `colorGroup` of the document as one, named after
-the group: Add to Library in the group's context menu and in the Swatches panel menu (with that group alone selected) runs
-it. Each color keeps its swatch's name and its own color model, and a spot swatch or a tint of one keeps its ink and tint,
+`library.add {kind: "colorTheme", colorGroup, name?}` adds color group `colorGroup` of the document as one, named `name`,
+or after the group without it: Add to Library in the group's context menu and in the Swatches panel menu (with that group
+alone selected) runs it. Each color keeps its swatch's name and its own color model, and a spot swatch or a tint of one keeps its ink and tint,
 as a spot color item does. A tint of Registration keeps its link, with `[Registration]` as its `spot`. A group with no
 color or with more than five is an error, and a theme with the same colors, inks and tints in the same order is reported
 as `existing`, whatever its swatches are named. `library.get` lists them as `colorThemes: [{name, colors}]`, each color
