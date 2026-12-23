@@ -94,7 +94,7 @@ fn replace_keyword(text: &str, keyword: &str, new: &str) -> String {
     let is_value = |at: usize| {
         let before = text.get(..at).and_then(|s| s.chars().next_back());
         let after = text.get(at + keyword.len()..).unwrap_or_default();
-        !before.is_some_and(in_name) && !after.starts_with(in_name) && !after.trim_start().starts_with('=')
+        !before.is_some_and(in_name) && !after.starts_with(in_name) && !after.trim_start().starts_with(['=', ':'])
     };
     for (at, _) in text.to_ascii_lowercase().match_indices(keyword).filter(|(at, _)| is_value(*at)) {
         out.push_str(text.get(last..at).unwrap_or_default());

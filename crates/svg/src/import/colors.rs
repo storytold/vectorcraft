@@ -98,10 +98,32 @@ fn read(prop: &str, value: &str) -> Reading {
     }
 }
 
+/// Where the first `c` of `text` outside quotes is.
+fn unquoted(text: &str, c: char) -> Option<usize> {
+    let (mut quote, mut escaped) = (None, false);
+    let mut found = text.char_indices().filter(|(_, x)| match quote {
+        _ if std::mem::take(&mut escaped) => false,
+        _ if *x == '\\' => {
+            escaped = true;
+            false
+        }
+        Some(q) => {
+            quote = quote.filter(|_| *x != q);
+            false
+        }
+        None if matches!(x, '"' | '\'') => {
+            quote = Some(*x);
+            false
+        }
+        None => *x == c,
+    });
+    found.next().map(|(at, _)| at)
+}
+
 /// A paint server and what stands in for it, `v` starting with `url(`. A fallback that can't be
 /// read is left out, so that the paint server stays.
 fn read_url(v: &str) -> Reading {
-    let Some((link, fallback)) = v.find(')').and_then(|end| v.split_at_checked(end + 1)) else { return Reading::Unread };
+    let Some((link, fallback)) = unquoted(v, ')').and_then(|end| v.split_at_checked(end + 1)) else { return Reading::Unread };
     let fallback = fallback.trim();
     if fallback.is_empty() {
         return Reading::Kept;
@@ -118,7 +140,7 @@ fn read_url(v: &str) -> Reading {
 /// when the link is to another file).
 fn lost_fallback(v: &str) -> Option<&str> {
     let v = v.trim();
-    let end = v.get(..4).filter(|s| s.eq_ignore_ascii_case("url(")).and_then(|_| v.find(')'))?;
+    let end = v.get(..4).filter(|s| s.eq_ignore_ascii_case("url(")).and_then(|_| unquoted(v, ')'))?;
     let id = v.get(4..end)?.trim().trim_matches(['"', '\'']).strip_prefix('#').unwrap_or_default();
     let fallback = v.get(end + 1..)?.trim();
     let lost = !fallback.is_empty() && !fallback.eq_ignore_ascii_case("none") && read("color", fallback) == Reading::Unread;
@@ -314,8 +336,10 @@ fn selectors(xml: &roxmltree::Document) -> Option<HashSet<String>> {
     for css in sheets(xml).flat_map(|n| n.children()).filter_map(|t| t.text()).filter(|css| css.contains('[')) {
         for (range, _) in segments(css).into_iter().filter(|(_, end)| *end == Some('{')) {
             let selector = strip_comments(css.get(range).unwrap_or_default());
-            for part in selector.split('[').skip(1) {
-                let part = part.split(']').next().unwrap_or(part);
+            let mut rest = selector.as_str();
+            while let Some(inside) = unquoted(rest, '[').and_then(|at| rest.get(at + 1..)) {
+                let (part, after) = unquoted(inside, ']').and_then(|end| inside.split_at_checked(end)).unwrap_or((inside, ""));
+                rest = after;
                 let name = part.split(['=', '~', '|']).next().unwrap_or(part).trim();
                 if name == "style" || COLORS.contains(&name) {
                     found.insert(format!("*[{part}]"));
@@ -583,6 +607,16 @@ mod tests {
         assert_eq!(fill("url(#g) lab(50% 0 0)").as_deref(), Some("url(#g)"));
         assert_eq!(fill("url(other.svg#g)").as_deref(), Some("url(other.svg#g)"));
         assert_eq!(fill("url(#g"), None);
+        // A `)` in quotes is the id's.
+        assert_eq!(fill("url('#a)b') lab(50% 0 0)").as_deref(), Some("url('#a)b')"));
+        assert_eq!(lost_fallback("url('#a)b') lab(50% 0 0)"), Some("a)b"));
+    }
+
+    #[test]
+    fn a_selector_ends_at_a_bracket_outside_quotes() {
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg"><style>[data-k="]\"["][fill="x]"], [style='[']{stroke:red}</style></svg>"#;
+        let found = selectors(&roxmltree::Document::parse(svg).unwrap()).unwrap();
+        assert_eq!(found, HashSet::from([r#"*[fill="x]"]"#.to_string(), "*[style='[']".to_string()]));
     }
 
     #[test]
