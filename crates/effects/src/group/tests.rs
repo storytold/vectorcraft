@@ -984,6 +984,106 @@ fn a_nested_groups_own_effects_run_before_its_groups() {
     assert!((w - 60.0).abs() < 1e-6, "{w}");
 }
 
+/// A blend with three black 100 pt squares, 300 pt wide in all.
+fn blend_of_squares() -> Node {
+    let key = |id, x| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 100.0, x + 100.0, 200.0)), black()));
+    let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(1), ..Default::default() };
+    Node::new(NodeId(20), NodeKind::Blend { children: vec![key(21, 100.0), key(22, 300.0)], spec: Box::new(spec) })
+}
+
+/// A live member's own Offset Path runs before its group's Transform: a blend 300 pt wide, offset
+/// by 10 pt to 320 pt, then scaled by half, is 160 pt wide. The blend, envelope and repeat each
+/// draw as a plain group of their art with the same effect does.
+#[test]
+fn a_live_members_own_effects_run_before_its_groups() {
+    let w = drawn_width(with_effect(blend_of_squares(), offset_10()), scaled(50.0));
+    assert!((w - 160.0).abs() < 1e-6, "{w}");
+    let envelope = NodeKind::Envelope {
+        content: vec![Arc::new(square_at_100())],
+        kind: Box::new(vectorcraft_doc::EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+        frame: Box::new(craft_geom::Affine::IDENTITY),
+        options: Default::default(),
+        fidelity: 0.0,
+        editing: false,
+    };
+    let repeat = NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(square_at_100())], 10.0, 10.0));
+    let live = [("blend", blend_of_squares()), ("envelope", Node::new(NodeId(20), envelope)), ("repeat", Node::new(NodeId(20), repeat))];
+    for (what, member) in live {
+        let art = crate::expand_live(None, &member).into_iter().map(Arc::new).collect();
+        let expected = drawn_width(with_effect(Node::group(NodeId(20), art), offset_10()), scaled(50.0));
+        let without = drawn_width(member.clone(), scaled(50.0));
+        assert!((expected - without).abs() > 5.0, "{what}: the effect shows, {expected} and {without}");
+        let w = drawn_width(with_effect(member, offset_10()), scaled(50.0));
+        assert!((w - expected).abs() < 1e-6, "{what}: {w}, not {expected}");
+    }
+}
+
+/// A live object inside a live member takes its own effects first as well.
+#[test]
+fn a_live_object_in_a_live_member_takes_its_own_effects_first() {
+    let mut grid = vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(with_effect(blend_of_squares(), offset_10()))], 0.0, 0.0);
+    if let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut grid.kind {
+        (*rows, *cols) = (1, 1);
+    }
+    let w = drawn_width(Node::new(NodeId(30), NodeKind::Repeat(grid)), scaled(50.0));
+    assert!((w - 160.0).abs() < 1e-6, "{w}");
+}
+
+/// A live member keeps its raster effects and transparency on its art, and one with a 3D effect
+/// all its effects in order, as a nested group does.
+#[test]
+fn a_live_member_keeps_its_raster_and_3d_effects() {
+    let ids = |n: &Node| n.appearance.effects.iter().map(|e| e.id.clone()).collect::<Vec<_>>();
+    let shadow = || effect("stylize.dropShadow", serde_json::json!({}));
+    let solid = || effect(crate::solids::EXTRUDE, serde_json::json!({}));
+    let cases = [
+        (vec![shadow()], vec!["stylize.dropShadow"]),
+        (vec![offset_10(), shadow()], vec!["stylize.dropShadow"]),
+        (vec![solid(), scaled(50.0)], vec![crate::solids::EXTRUDE, "distort.transform"]),
+    ];
+    for (own, kept) in cases {
+        let mut member = own.into_iter().fold(blend_of_squares(), with_effect);
+        member.opacity = 0.5;
+        let g = with_effect(Node::group(NodeId(10), vec![Arc::new(member)]), effect("distort.transform", serde_json::json!({"moveH": 50})));
+        let art = evaluate_container(None, &g).unwrap();
+        let member = &art.children().unwrap()[0];
+        assert!(matches!(member.kind, NodeKind::Group { .. }) && member.id == NodeId(20), "{:?} {:?}", member.id, member.kind);
+        assert_eq!(ids(member), kept);
+        assert_eq!(member.opacity, 0.5);
+    }
+}
+
+/// Live art in a member's linked mask, at the root of the mask or in a group, takes its own effects
+/// before the group's effects reshape the mask with the member.
+#[test]
+fn a_live_object_in_a_members_mask_takes_its_own_effects_first() {
+    let own = || with_effect(blend_of_squares(), offset_10());
+    for (what, mask) in [("root", own()), ("in a group", Node::group(NodeId(30), vec![Arc::new(own())]))] {
+        let g = with_effect(Node::group(NodeId(10), vec![Arc::new(masked_by(square_at_100(), mask, true))]), scaled(50.0));
+        let art = evaluate_container(None, &g).unwrap();
+        let member = &art.children().unwrap()[0];
+        let w = member.extras().mask.as_deref().unwrap().art.geometric_bounds().unwrap().width();
+        assert!((w - 160.0).abs() < 1e-6, "{what}: {w}");
+    }
+}
+
+/// A symbol whose art holds a blend with effects of its own that shows the symbol again ends at that
+/// instance: only the blend's other key draws, with the blend's Offset Path.
+#[test]
+fn a_symbol_that_holds_itself_in_a_live_object_with_effects_ends() {
+    let instance = |id| Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: "S".into(), xf: craft_geom::Affine::IDENTITY });
+    let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(0), ..Default::default() };
+    let blend = Node::new(NodeId(20), NodeKind::Blend { children: vec![Arc::new(square_at_100()), Arc::new(instance(21))], spec: Box::new(spec) });
+    let art = Node::group(NodeId(19), vec![Arc::new(with_effect(blend, offset_10()))]);
+    let mut d = Document::new(800.0, 800.0);
+    d.symbols.push(vectorcraft_doc::Symbol { name: "S".into(), dynamic: false, art: Arc::new(art.clone()) });
+    let hook = |n: &Node| matches!(n.kind, NodeKind::SymbolInstance { .. }).then(|| art.clone());
+    let leaves = member_leaves(Some(&d), &instance(5), Some(&hook));
+    assert_eq!(leaves.len(), 1);
+    let w = drawn_bounds(&leaves[0]).unwrap().width();
+    assert!((w - 120.0).abs() < 1e-6, "{w}");
+}
+
 /// A nested group's Pathfinder effect runs before the outer group's geometry effects: the back
 /// square minus the front one is 50 pt wide, and offset by 10 pt it is 70 pt (offsetting the
 /// squares first leaves 50 pt).
@@ -1057,6 +1157,18 @@ fn a_baked_group_applies_its_members_effects_first() {
     let baked = crate::bake_document(&d).unwrap();
     let w = baked.node(NodeId(10)).unwrap().geometric_bounds().unwrap().width();
     assert!((w - 60.0).abs() < 1e-6, "{w}");
+}
+
+/// Export bakes a live member's own effects as the canvas draws them.
+#[test]
+fn a_baked_group_applies_its_live_members_effects_first() {
+    let mut d = Document::new(800.0, 800.0);
+    let layer = d.layers[0].id;
+    let g = with_effect(Node::group(NodeId(10), vec![Arc::new(with_effect(blend_of_squares(), offset_10()))]), scaled(50.0));
+    d.insert(Some(layer), 0, g).unwrap();
+    let baked = crate::bake_document(&d).unwrap();
+    let w = baked.node(NodeId(10)).unwrap().geometric_bounds().unwrap().width();
+    assert!((w - 160.0).abs() < 1e-6, "{w}");
 }
 
 /// A group whose Transform effect only moves and copies keeps its type when baked; a nested

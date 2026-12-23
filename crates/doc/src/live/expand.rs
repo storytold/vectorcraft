@@ -74,6 +74,10 @@ pub struct Hooks<'a> {
     pub mark_repeater_copies: bool,
     /// A placed document's art evaluated in its file's coordinates, then placed.
     pub placed_art: Option<crate::placed_document::FileArtHook<'a>>,
+    /// A visible live object inside the art that [`expand_deep_hooks`] evaluates, as the plain art
+    /// it draws with effects of its own (`None` when it has none). It is not asked for the object
+    /// that call is given, whose effects stay with the caller, nor in a clipping path.
+    pub live_member: Outliner<'a>,
 }
 
 impl Hooks<'_> {
@@ -913,7 +917,8 @@ pub fn expand_deep(n: &Node, outline: Outliner) -> Node {
 /// [`expand_deep`] with [`Hooks`]. The objects live art makes here count against one
 /// [`MAX_GENERATED`] ([`Generating`]): blends of blends kept their inner blends live, and each
 /// copy expanded on its own, so step counts capped one by one multiplied. Past it, live art
-/// expands to nothing.
+/// expands to nothing. The effects of the live objects are left out, except those inside `n` that
+/// [`Hooks::live_member`] gives as the art they draw with them.
 pub fn expand_deep_hooks(n: &Node, hooks: Hooks) -> Node {
     expand_deep_drawing(n, hooks, false)
 }
@@ -961,11 +966,28 @@ fn expand_deep_drawing(n: &Node, hooks: Hooks, keep_mounted: bool) -> Node {
             }
             if subtree_has_drawn_live(c) {
                 let hooks = hooks.member(index == 0 && clips);
-                *c = Arc::new(expand_deep_drawing(c, hooks, keep_mounted));
+                *c = Arc::new(live_member_art(c, hooks).unwrap_or_else(|| expand_deep_drawing(c, hooks, keep_mounted)));
             }
         }
     }
     out
+}
+
+/// The art [`Hooks::live_member`] gives for `n`, a member of the art being evaluated. The objects
+/// that evaluating `n` inside the hook does not charge, such as the copies its effects make, count
+/// against [`MAX_GENERATED`] here. Past it, the art is empty.
+fn live_member_art(n: &Node, hooks: Hooks) -> Option<Node> {
+    if hooks.clipping || !n.visible || !is_live(n) {
+        return None;
+    }
+    let hook = hooks.live_member?;
+    let left = GENERATED_LEFT.get().unwrap_or(0);
+    let art = hook(n)?;
+    let charged = left.saturating_sub(GENERATED_LEFT.get().unwrap_or(0));
+    if !Generating::charge(art.count().saturating_sub(charged)) {
+        return Some(Node::new(n.id, NodeKind::Group { children: vec![], clip: false }));
+    }
+    Some(art)
 }
 
 /// Hidden contours and clipping paths still supply geometry to their containers.
@@ -1274,6 +1296,29 @@ mod tests {
         let color = |_, col, _| (if col == 2 { Color::WHITE } else { Color::BLACK }, 1.0);
         let mesh = GradientMesh::from_grid(&[0.0, 0.5, 1.0], &[0.0, 1.0], &|u, v| Point::new(10.0 * u, 10.0 * v), &color);
         Node::new(NodeId(1), NodeKind::Mesh(mesh))
+    }
+
+    /// The live member hook gets the visible live objects below the evaluated object: not that
+    /// object, a hidden one or a clipping path.
+    #[test]
+    fn the_live_member_hook_gets_the_visible_live_objects_below_the_root() {
+        let mesh = |id| Arc::new(Node { id: NodeId(id), ..mesh_fixture() });
+        let mut hidden = mesh_fixture();
+        (hidden.id, hidden.visible) = (NodeId(7), false);
+        let clipped = Node::new(NodeId(4), NodeKind::Group { children: vec![mesh(5), mesh(6)], clip: true });
+        let root = Node::group(NodeId(2), vec![mesh(3), Arc::new(clipped), Arc::new(hidden)]);
+        let asked = std::cell::RefCell::new(vec![]);
+        let own = |n: &Node| {
+            asked.borrow_mut().push(n.id);
+            (n.id == NodeId(6)).then(|| Node::group(NodeId(60), vec![]))
+        };
+        let hooks = Hooks { live_member: Some(&own), ..Default::default() };
+        let art = expand_deep_hooks(&root, hooks);
+        assert_eq!(asked.take(), [NodeId(3), NodeId(6)]);
+        let member = |n: &Node, i: usize| Arc::clone(&n.children().unwrap()[i]);
+        assert_eq!(*member(&member(&art, 1), 1), Node::group(NodeId(60), vec![]), "the hook's art stands for the object");
+        assert_eq!(*member(&art, 0), expand_deep_hooks(&mesh(3), hooks), "without art from the hook, the object is evaluated");
+        assert!(asked.take().is_empty(), "the evaluated object itself is left to the caller");
     }
 
     #[test]

@@ -1102,7 +1102,7 @@ fn placed_inline(symbols: &SymbolBoxes, id: NodeId, symbol: &vectorcraft_doc::Sy
     let mut graphic = Node::group(id, vec![Arc::new(placed)]);
     let graphic = noting_refusals(true, || {
         let prepass = live_effects_as_drawn(doc, &mut graphic, &member, &nodes, frame, true);
-        (prepass && !nodes.spent()).then(|| resolved(doc, &graphic, &member, &nodes, &[]))
+        (prepass && !nodes.spent()).then(|| resolved(doc, doc, &graphic, &member, &nodes, &[], None))
     });
     // Symbol art past its limit stays a live instance, which the type's effects do not reach. The
     // frame is spent too, so the type's other graphics are not built only to be left out.
@@ -1238,7 +1238,7 @@ fn inline_member_art(symbols: &SymbolBoxes, m: &Node, nodes: &SymbolNodes, shown
                     let (id, name, visible) = (art.id, art.name.clone(), art.visible);
                     let (opacity, blend, isolate) = (art.opacity, art.blend, art.isolate);
                     let wrapped = Node::group(id, vec![Arc::new(art)]);
-                    let mut wrapped = resolved(doc, &wrapped, &member, &own, &inside[1..]);
+                    let mut wrapped = resolved(doc, doc, &wrapped, &member, &own, &inside[1..], None);
                     remove_unresolved_instances(&mut wrapped, &inside, false, m.visible);
                     let child = match &mut wrapped.kind {
                         NodeKind::Group { children, .. } if children.len() == 1 => children.pop(),
@@ -1282,7 +1282,7 @@ fn inline_member_art(symbols: &SymbolBoxes, m: &Node, nodes: &SymbolNodes, shown
                 let mut wrapped = Node::group(art.id, vec![Arc::new(art)]);
                 let inside = shown.borrow().clone();
                 if resolve_nested {
-                    wrapped = resolved(doc, &wrapped, &member, &own, &inside[1..]);
+                    wrapped = resolved(doc, doc, &wrapped, &member, &own, &inside[1..], None);
                 }
                 remove_unresolved_instances(&mut wrapped, &inside, resolve_nested, m.visible);
                 if !resolve_nested
@@ -1315,7 +1315,7 @@ fn inline_member_art(symbols: &SymbolBoxes, m: &Node, nodes: &SymbolNodes, shown
                 *xf = Affine::IDENTITY;
             }
             let mut complete = true;
-            let result = as_art_opts(None, doc, &in_place, Some(&art), &outline_text, nodes, (false, Some(&mut complete)));
+            let result = as_art_opts(None, doc, &in_place, Some(&art), &outline_text, (nodes, &[], None), (false, Some(&mut complete)));
             if complete {
                 return result;
             }
@@ -1440,8 +1440,7 @@ fn visible_live_geometry_effects(n: &Node) -> bool {
 /// Keep live objects with visible 3D effects intact and record incomplete artwork when they also
 /// have visible geometry effects, so the prepass preserves the original effect order.
 /// Record incomplete artwork when a visible live object has a visible live descendant with
-/// geometry effects, whether or not the outer object has effects of its own. The descendant
-/// is evaluated without its own effects.
+/// geometry effects, whether or not the outer object has effects of its own.
 /// When the checked effect pass reports incomplete artwork, record it to prevent Expand
 /// Appearance. Before rebuilding with [`as_art_with`], restore the previous symbol art count
 /// if it was within the limit and restore the previous object count for `frame`. Any limit
@@ -1468,7 +1467,7 @@ fn live_effects_as_drawn(
         let before_expansion = INLINES.get().1;
         let before_nodes = nodes.count();
         let mut complete = true;
-        let art = as_art_opts(doc, doc, n, None, outline, nodes, (false, Some(&mut complete)));
+        let art = as_art_opts(doc, doc, n, None, outline, (nodes, &[], None), (false, Some(&mut complete)));
         let art = if complete {
             art
         } else {
@@ -1499,15 +1498,7 @@ fn live_effects_as_drawn(
             {
                 INLINES_DROPPED.set(true);
             }
-            // Keep the live object's knockout setting, as in expanded art. A blend only needs
-            // Knockout On when its steps show it.
-            art.knockout = n.knockout;
-            if matches!(n.kind, NodeKind::Blend { .. })
-                && art.knockout == vectorcraft_doc::Knockout::On
-                && !vectorcraft_doc::blend::knockout_shows(&art)
-            {
-                art.knockout = vectorcraft_doc::Knockout::Off;
-            }
+            art.knockout = live_knockout(n, &art);
             *n = art;
         }
         return true;
@@ -1738,21 +1729,22 @@ fn set_outline_id(art: &mut Node, id: NodeId) {
 /// through the guides could hold more than [`vectorcraft_doc::MAX_SYMBOL_NODES`] objects. A Repeat counts the Repeats in the art of
 /// `doc`'s symbols that its instances show toward its instance budget.
 pub fn outline_art(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>) -> Option<Node> {
-    outline_art_with(doc, doc, n, symbol_art, &outline_text, &SymbolNodes::default(), false)
+    outline_art_with(doc, doc, n, symbol_art, &outline_text, (&SymbolNodes::default(), &[], None), false)
 }
 
-/// [`outline_art`] with live objects evaluated through `outline` ([`evaluated_with`]); with
+/// [`outline_art`] with live objects evaluated through `outline` inside the art of the symbols
+/// named in `shown` ([`resolved`]); with
 /// `apart`, also a path or compound path whose Transform effect makes copies
 /// ([`has_transform_copies`]), as the one piece the copies are made from. `symbols` is the document
 /// the symbols of the art come from; `paint_doc` is the one the swatches and patterns of painted
-/// pieces are looked up in.
+/// pieces are looked up in. `reserve` is that of [`resolved`]; `None` once it refuses.
 fn outline_art_with(
     symbols: Option<&Document>,
     paint_doc: Option<&Document>,
     n: &Node,
     symbol_art: Option<&Node>,
     outline: OutlineHook,
-    nodes: &SymbolNodes,
+    (nodes, shown, reserve): (&SymbolNodes, &[String], Option<ReserveArtwork<'_>>),
     apart: bool,
 ) -> Option<Node> {
     // Held until the type in the art is outlined, which places the inline graphics of that type.
@@ -1795,9 +1787,12 @@ fn outline_art_with(
         }
         // The object as the one piece the copies of its Transform effect are made from.
         _ if has_transform_art(n) || (apart && has_transform_copies(n)) => one_piece(n),
-        _ if vectorcraft_doc::live::is_live(n) => evaluated_with(symbols, n, outline, nodes),
+        _ if vectorcraft_doc::live::is_live(n) => resolved(symbols, paint_doc, n, outline, nodes, shown, reserve),
         _ => return None,
     };
+    if reserve.is_some_and(|charge| !charge(0)) {
+        return None;
+    }
     outline_nested_text(paint_doc, &mut art, false);
     if matches!(&n.kind, NodeKind::Repeat(r) if r.distorted())
         && let Some(shaped) = crate::group::evaluate_container(paint_doc, &art)
@@ -1827,10 +1822,12 @@ fn outline_art_with(
 }
 
 /// `n` with every live object in it evaluated, type inside them outlined ([`outline_text`]). The
+/// live objects inside `n` are the art they draw with their own effects ([`live_member_art`]);
+/// those of `n` itself are left to the caller. The
 /// Repeats among them count the Repeats in the art of `doc`'s symbols that their instances show
 /// toward their instance budget ([`vectorcraft_doc::RepeatSpec::expand`]).
 pub(crate) fn evaluated(doc: Option<&Document>, n: &Node) -> Node {
-    evaluated_with(doc, n, &outline_text, &SymbolNodes::default())
+    evaluated_with(doc, doc, n, &outline_text, &SymbolNodes::default())
 }
 
 /// Most objects of symbol art that one compound shape or live Pathfinder operation gives its
@@ -1903,33 +1900,117 @@ impl SymbolNodes {
 /// more than [`vectorcraft_doc::depth::MAX_DEPTH`] deep, or whose art would take `nodes` past
 /// [`SYMBOL_ART_MAX_NODES`], which stays as it is. With [`outline_text`], symbol instances stay as
 /// they are. Type in the clipping path of a clip group that an envelope maps is outlined without its
-/// inline graphics, laid out with the room they take, so the group clips to its letters.
-pub(crate) fn evaluated_with(doc: Option<&Document>, n: &Node, outline: OutlineHook, nodes: &SymbolNodes) -> Node {
-    resolved(doc, n, outline, nodes, &[])
+/// inline graphics, laid out with the room they take, so the group clips to its letters. The symbols
+/// of the art come from `doc`, and the swatches and patterns of painted pieces from `paint_doc`.
+pub(crate) fn evaluated_with(doc: Option<&Document>, paint_doc: Option<&Document>, n: &Node, outline: OutlineHook, nodes: &SymbolNodes) -> Node {
+    resolved(doc, paint_doc, n, outline, nodes, &[], None)
 }
 
 /// `art`, the art `outline` gave an instance of the symbol named `symbol`, with the live objects
-/// and symbol instances inside it given as their art as [`evaluated_with`] does.
-pub(crate) fn symbol_art_with(art: &Node, outline: OutlineHook, nodes: &SymbolNodes, symbol: &str) -> Node {
-    resolved(None, art, outline, nodes, &[symbol.to_string()])
+/// and symbol instances inside it given as their art as [`evaluated_with`] does, painted pieces with
+/// the swatches and patterns of `paint_doc`.
+pub(crate) fn symbol_art_with(paint_doc: Option<&Document>, art: &Node, outline: OutlineHook, nodes: &SymbolNodes, symbol: &str) -> Node {
+    resolved(None, paint_doc, art, outline, nodes, &[symbol.to_string()], None)
+}
+
+/// The art that `n`, a live object inside the art being evaluated, draws with the effects of its
+/// own, as [`reshape`] gives it on its own: its geometry effects applied, and its remaining effects
+/// but Pathfinder, which only a group or layer draws, on the group of that art. With a 3D effect,
+/// the group keeps all of them in order, as a group with one does
+/// ([`crate::group::members_as_drawn`]). An Intertwine takes no geometry effects of its own, so they
+/// are left out. The art keeps the Knockout Group of `n` ([`live_knockout`]). `None` when `n` has
+/// no visible effect. With `reserve`, live art is charged while it is generated, and what outlining
+/// type and the effects add to it once `n`'s art is made; a refusal gives an empty group. The other
+/// arguments are those of [`resolved`].
+fn live_member_art(
+    symbols: Option<&Document>,
+    paint_doc: Option<&Document>,
+    n: &Node,
+    outline: OutlineHook,
+    nodes: &SymbolNodes,
+    shown: &[String],
+    reserve: Option<ReserveArtwork<'_>>,
+) -> Option<Node> {
+    if !n.appearance.effects.iter().any(|e| e.visible) {
+        return None;
+    }
+    // What generating the art charges, so that the charge for its growth leaves it out.
+    let charged = Cell::new(0_usize);
+    let counting = |count: usize| {
+        let accepted = reserve.is_none_or(|charge| charge(count));
+        if accepted {
+            charged.set(charged.get().saturating_add(count));
+        }
+        accepted
+    };
+    let within = (nodes, shown, reserve.map(|_| &counting as ReserveArtwork<'_>));
+    let three_d = crate::has_solid(n) || crate::has_revolve(n);
+    let art = if !three_d && needs_outline(n) && !geometry_effects(n).is_empty() {
+        as_art_opts(symbols, paint_doc, n, None, outline, within, (false, None))
+    } else {
+        outline_art_with(symbols, paint_doc, n, None, outline, within, false).map(|art| dressed(art, n))
+    };
+    if let Some(charge) = reserve {
+        let growth = art.as_ref().map_or(0, |art| art.count_with_masks().saturating_sub(n.count_with_masks()).saturating_sub(charged.get()));
+        if !charge(growth) {
+            return Some(Node::group(n.id, vec![]));
+        }
+    }
+    let mut art = art?;
+    if three_d {
+        art.appearance.effects = n.appearance.effects.clone();
+    }
+    art.appearance.effects.retain(|e| !crate::is_pathfinder(&e.id));
+    art.knockout = live_knockout(n, &art);
+    Some(art)
+}
+
+/// The Knockout Group of `art`, the art of live object `n`: that of `n`, except that a blend's
+/// Knockout On is Off when its steps show no knockout.
+fn live_knockout(n: &Node, art: &Node) -> vectorcraft_doc::Knockout {
+    if matches!(n.kind, NodeKind::Blend { .. }) && n.knockout == vectorcraft_doc::Knockout::On && !vectorcraft_doc::blend::knockout_shows(art) {
+        return vectorcraft_doc::Knockout::Off;
+    }
+    n.knockout
 }
 
 /// [`evaluated_with`] inside the art of the symbols named in `shown`, outermost first. A placed
 /// document whose file shows symbol instances or effects gives the art they draw at the file's
 /// size, placed ([`crate::placed::file_art`]), and expansion continues on its remaining live art.
-fn resolved(doc: Option<&Document>, n: &Node, outline: OutlineHook, nodes: &SymbolNodes, shown: &[String]) -> Node {
+/// A visible live object inside `n` with effects of its own becomes the art it draws with them
+/// ([`live_member_art`]), except in a clipping path. The effects of `n` itself are left to the caller.
+/// `reserve` is charged for live art while it is generated. It is given only with an `outline` that
+/// leaves symbol instances in place, and a placed document is then expanded without `file_art`,
+/// which does not charge what it makes.
+fn resolved(
+    doc: Option<&Document>,
+    paint_doc: Option<&Document>,
+    n: &Node,
+    outline: OutlineHook,
+    nodes: &SymbolNodes,
+    shown: &[String],
+    reserve: Option<ReserveArtwork<'_>>,
+) -> Node {
     let inner = |m: &Node, _: usize, clipping: bool| match &m.kind {
         // The letters keep the room their inline graphics take at the current size of the symbols.
         NodeKind::Text(t) if clipping && t.runs.iter().any(|r| r.inline.is_some()) => match doc.map(|d| d.inline_resolved(t)) {
             Some(Cow::Owned(t)) => outline_text(&Node { kind: NodeKind::Text(Box::new(t)), ..m.clone() }),
             _ => outline_text(m),
         },
-        _ => art_of(doc, m, outline, nodes, shown),
+        _ => art_of(doc, paint_doc, m, outline, nodes, shown),
     };
     let placed = |file: &FileArt<'_>| crate::placed::file_art(doc?, file, outline, nodes, shown);
-    let hooks = Hooks { outline_at_depth: Some(DepthOutliner::new(&inner)), symbols: doc, placed_art: Some(&placed), ..Default::default() };
+    let live_member = |m: &Node| live_member_art(doc, paint_doc, m, outline, nodes, shown, reserve);
+    let hooks = Hooks {
+        outline_at_depth: Some(DepthOutliner::new(&inner)),
+        symbols: doc,
+        placed_art: if reserve.is_none() { Some(&placed) } else { None },
+        live_member: Some(&live_member),
+        reserve,
+        ..Default::default()
+    };
     let mut art = vectorcraft_doc::live::expand_deep_hooks(n, hooks);
-    instances_as_art(doc, &mut art, outline, nodes, shown);
+    instances_as_art(doc, paint_doc, &mut art, outline, nodes, shown);
     art
 }
 
@@ -1942,7 +2023,14 @@ fn resolved(doc: Option<&Document>, n: &Node, outline: OutlineHook, nodes: &Symb
 /// graphic ([`note_inline_instance_past_depth`]). When `outline` itself gives nested instances as
 /// their art ([`inline_member_art`]) and stops at that limit, the instances left in its art stay as
 /// they are.
-fn art_of(doc: Option<&Document>, n: &Node, outline: OutlineHook, nodes: &SymbolNodes, shown: &[String]) -> Option<Node> {
+fn art_of(
+    doc: Option<&Document>,
+    paint_doc: Option<&Document>,
+    n: &Node,
+    outline: OutlineHook,
+    nodes: &SymbolNodes,
+    shown: &[String],
+) -> Option<Node> {
     let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return outline(n) };
     if shown.contains(symbol) {
         return None;
@@ -1959,22 +2047,22 @@ fn art_of(doc: Option<&Document>, n: &Node, outline: OutlineHook, nodes: &Symbol
         // An instance the limit left in `art` is nearer the top here than where it was refused.
         inside.resize(vectorcraft_doc::depth::MAX_DEPTH, symbol.clone());
     }
-    Some(resolved(doc, &art, outline, nodes, &inside))
+    Some(resolved(doc, paint_doc, &art, outline, nodes, &inside, None))
 }
 
 /// Replace every symbol instance under `n` for which [`art_of`] gives art by that art. `shown`
 /// names the symbols whose art `n` is in, outermost first.
-fn instances_as_art(doc: Option<&Document>, n: &mut Node, outline: OutlineHook, nodes: &SymbolNodes, shown: &[String]) {
+fn instances_as_art(doc: Option<&Document>, paint_doc: Option<&Document>, n: &mut Node, outline: OutlineHook, nodes: &SymbolNodes, shown: &[String]) {
     let Some(ch) = n.children_mut() else { return };
     for c in ch.iter_mut() {
         if matches!(c.kind, NodeKind::SymbolInstance { .. }) {
-            if let Some(mut o) = art_of(doc, c, outline, nodes, shown) {
+            if let Some(mut o) = art_of(doc, paint_doc, c, outline, nodes, shown) {
                 o.name = c.name.clone();
                 (o.visible, o.opacity, o.blend, o.isolate) = (c.visible, c.opacity, c.blend, c.isolate);
                 *c = Arc::new(o);
             }
         } else if c.children().is_some() {
-            instances_as_art(doc, Arc::make_mut(c), outline, nodes, shown);
+            instances_as_art(doc, paint_doc, Arc::make_mut(c), outline, nodes, shown);
         }
     }
 }
@@ -2383,7 +2471,7 @@ fn checked_type_art(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>)
     }
     let mut complete = true;
     let flags = (false, Some(&mut complete));
-    let art = || as_art_opts(doc, doc, n, symbol_art, &outline_text, &SymbolNodes::default(), flags);
+    let art = || as_art_opts(doc, doc, n, symbol_art, &outline_text, (&SymbolNodes::default(), &[], None), flags);
     crate::try_whole_effects(|| crate::try_live_outlines(art)).ok()?.ok()?
 }
 
@@ -2418,7 +2506,7 @@ fn expanded_art(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>) -> 
     // effect in a group of their own (copies of copies nest), as the reference app expands them
     // (#5612).
     let mut art = if has_transform_art(n) || has_transform_copies(n) {
-        as_art_opts(doc, doc, n, symbol_art, &outline_text, &SymbolNodes::default(), (true, None))?
+        as_art_opts(doc, doc, n, symbol_art, &outline_text, (&SymbolNodes::default(), &[], None), (true, None))?
     } else {
         let own_paint = match n.kind {
             NodeKind::Text(_) => !n.appearance.items.is_empty(),
@@ -2475,10 +2563,11 @@ pub(crate) fn as_art_with(
     outline: OutlineHook,
     nodes: &SymbolNodes,
 ) -> Option<Node> {
-    as_art_opts(symbols, paint_doc, n, symbol_art, outline, nodes, (false, None))
+    as_art_opts(symbols, paint_doc, n, symbol_art, outline, (nodes, &[], None), (false, None))
 }
 
-/// [`as_art_with`]; with `apart`, a path's or compound path's Transform effects make each copy an
+/// [`as_art_with`] inside the art of the symbols named in `shown` ([`resolved`]); with `apart`, a
+/// path's or compound path's Transform effects make each copy an
 /// object of its own ([`copy_leaf`]) rather than one path of every copy. With `complete`,
 /// report incomplete object geometry effects and return `None` when they are incomplete.
 /// Callers supply `complete` only when [`copied_raster_at`] returns `None` for `n`.
@@ -2488,12 +2577,12 @@ fn as_art_opts(
     n: &Node,
     symbol_art: Option<&Node>,
     outline: OutlineHook,
-    nodes: &SymbolNodes,
+    (nodes, shown, reserve): (&SymbolNodes, &[String], Option<ReserveArtwork<'_>>),
     (apart, mut complete): (bool, Option<&mut bool>),
 ) -> Option<Node> {
     let is_type = matches!(n.kind, NodeKind::Text(_));
     if let Some(t) = copied_raster_at(n) {
-        let outlined = |s: &Node| as_art_opts(symbols, paint_doc, s, symbol_art, outline, nodes, (apart, None));
+        let outlined = |s: &Node| as_art_opts(symbols, paint_doc, s, symbol_art, outline, (nodes, shown, reserve), (apart, None));
         return copied_raster_art(paint_doc, n, t, (apart, true), &outlined, None).map(|art| with_attributes(dressed_keeping_effects(art, n), n));
     }
     let fx = geometry_effects(n);
@@ -2575,7 +2664,7 @@ fn as_art_opts(
                 Node::group(n.id, rows(below).into_iter().chain([Arc::new(image)]).chain(rows(above)).collect())
             }
         }
-        _ => outline_art_with(symbols, paint_doc, n, symbol_art, outline, nodes, apart)?,
+        _ => outline_art_with(symbols, paint_doc, n, symbol_art, outline, (nodes, shown, reserve), apart)?,
     };
     reshape_leaves_checked(
         &mut art,
@@ -2928,14 +3017,20 @@ fn project_placed_mask(art: &mut Node, h: &craft_geom::Homography, reserve: Opti
 }
 
 /// `art`, the art of an opacity mask, with type and live objects in it outlined and evaluated
-/// ([`outlined_members`]), and as art that keeps its look ([`as_art`]) when it is type itself.
-/// With `reserve`, live art is charged while it is evaluated and outlined type when it is made.
+/// ([`outlined_members`]), and as art that keeps its look when it is type ([`as_art`]) or a live
+/// object with effects of its own ([`live_member_art`]) itself.
+/// With `reserve`, live art is charged while it is evaluated, also that of live objects with
+/// effects, and outlined type and what effects add when they are made.
 fn outlined_mask_art(doc: Option<&Document>, art: &Node, reserve: Option<ReserveArtwork<'_>>) -> Node {
+    let nodes = SymbolNodes::default();
+    let live_member = |m: &Node, reserve| live_member_art(doc, doc, m, &outline_text, &nodes, &[], reserve);
+    let whole = |reserve| match art.kind {
+        NodeKind::Text(_) => Some(as_art(doc, art, None).unwrap_or_else(|| art.clone())),
+        _ if vectorcraft_doc::live::is_live(art) => live_member(art, reserve),
+        _ => None,
+    };
     let Some(charge) = reserve else {
-        return match art.kind {
-            NodeKind::Text(_) => as_art(doc, art, None).unwrap_or_else(|| art.clone()),
-            _ => outlined_members(doc, art),
-        };
+        return whole(None).unwrap_or_else(|| outlined_members(doc, art));
     };
     let before = art.count_with_masks();
     // What the live-art hooks reserve while they generate it, so the growth charge leaves it out.
@@ -2949,15 +3044,21 @@ fn outlined_mask_art(doc: Option<&Document>, art: &Node, reserve: Option<Reserve
     };
     // Growth that expanding the live art makes beyond what its hooks reserved, and the growth from
     // outlining the type left in the expanded art, measured on its own.
-    let (mut out, growth) = match art.kind {
-        NodeKind::Text(_) => {
-            let out = as_art(doc, art, None).unwrap_or_else(|| art.clone());
-            let growth = out.count_with_masks().saturating_sub(before);
+    let (mut out, growth) = match whole(Some(&hook_charge)) {
+        Some(out) => {
+            let growth = out.count_with_masks().saturating_sub(before).saturating_sub(reserved.get());
             (out, growth)
         }
-        _ => {
+        None => {
+            let live_member = |m: &Node| live_member(m, Some(&hook_charge));
             // As `evaluated` evaluates it: type outlined and symbol instances left in place.
-            let hooks = Hooks { outline: Some(&outline_text), symbols: doc, reserve: Some(&hook_charge), ..Default::default() };
+            let hooks = Hooks {
+                outline: Some(&outline_text),
+                symbols: doc,
+                reserve: Some(&hook_charge),
+                live_member: Some(&live_member),
+                ..Default::default()
+            };
             let mut out = vectorcraft_doc::live::expand_deep_hooks(art, hooks);
             let expanded = out.count_with_masks();
             outline_nested_text(doc, &mut out, false);
@@ -6167,8 +6268,8 @@ fn placed_count(n: &Node) -> usize {
     n.children().into_iter().flatten().map(|c| usize::from(is_placed(c)) + placed_count(c)).sum()
 }
 
-/// `n` with type anywhere inside it outlined and live objects evaluated, so geometry effects on
-/// it reach every member.
+/// `n` with type anywhere inside it outlined and live objects evaluated, those inside it with
+/// their own effects ([`evaluated`]), so geometry effects on it reach every member.
 pub(crate) fn outlined_members(doc: Option<&Document>, n: &Node) -> Node {
     outlined_members_with(doc, doc, n, &outline_text, &SymbolNodes::default())
 }
@@ -6183,7 +6284,7 @@ pub(crate) fn outlined_members_with(
     outline: OutlineHook,
     nodes: &SymbolNodes,
 ) -> Node {
-    let mut art = evaluated_with(symbols, n, outline, nodes);
+    let mut art = evaluated_with(symbols, paint_doc, n, outline, nodes);
     outline_nested_text(paint_doc, &mut art, false);
     art
 }
@@ -6989,7 +7090,7 @@ mod inline_member_tests {
         let (nodes, shown) = (SymbolNodes::default(), RefCell::new(vec![]));
         let frame = InlineFrame::enter().unwrap();
         let member = |m: &Node| inline_member_art(&symbols, m, &nodes, &shown, &frame);
-        let art = art_of(Some(&doc), &holder, &member, &nodes, &[]).unwrap();
+        let art = art_of(Some(&doc), Some(&doc), &holder, &member, &nodes, &[]).unwrap();
         let masks = art.count_with_masks() - art.count();
         assert!(masks >= 4, "the group and its three squares are in the drawn mask, not {masks} objects");
         assert_eq!(nodes.count(), art.count_with_masks() as u64);
