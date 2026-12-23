@@ -948,6 +948,15 @@ impl Panel {
         format!("{:?} {:?}", tree.role_of(key), tree.name_of(key))
     }
 
+    /// The name of the node that has the keyboard focus in the latest frame: its own, or the text of the node that
+    /// labels it.
+    pub(crate) fn focus_name(&self) -> Option<String> {
+        let tree = self.fixture.tree();
+        let key = tree.focused_key();
+        let label = || tree.labelled_by_key(key).into_iter().find_map(|label| tree.name_of(label).or_else(|| tree.value_of(label)));
+        tree.name_of(key).or_else(label).map(str::to_owned)
+    }
+
     /// The toggle state of the control named `name`.
     // PLAN: assumed the facade re-exports the behavior crate's `Mixed` as `craft::behavior::Mixed`.
     pub(crate) fn toggled(&self, name: &str) -> Option<craft::behavior::Mixed<bool>> {

@@ -714,6 +714,94 @@ fn kept_tiles_count_the_images_they_could_not_decode() {
     assert_eq!(rasterized, 1, "the later frames draw from the tile kept");
 }
 
+/// A pattern whose art is an image there is no room to decode: every frame that draws the pattern
+/// names it ([`crate::DecodeFailures`]), from a new tile or from the tile kept.
+#[test]
+fn kept_tiles_name_the_images_there_was_no_room_to_decode() {
+    use vectorcraft_doc::{ImageBlob, ImageObject};
+    let mut png = vec![];
+    image::RgbaImage::from_pixel(10, 10, image::Rgba([151, 22, 93, 255]))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    let blob = ImageBlob::new("image/png", png);
+    let _fonts = crate::tests_fontchange::fonts_steady();
+    let (named, rasterized) = crate::tests_fontchange::with_fonts_unchanged(|| {
+        let mut d = doc_with_pattern(TileType::Grid);
+        d.images.insert("plum".into(), blob.clone());
+        let im =
+            ImageObject { key: "plum".into(), width: 10, height: 10, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+        d.patterns[0].art = vec![Arc::new(Node::new(NodeId(901), NodeKind::Image(Box::new(im))))];
+        let mut r = Renderer::new();
+        let start = tiles_rasterized();
+        let named = crate::with_decode_room(0, || {
+            [0, 1, 2].map(|_| {
+                let before = crate::decode_failures();
+                frame(&mut r, &d, 1.0);
+                crate::DecodeFailures::since(before).no_room_for(&blob)
+            })
+        });
+        (named, tiles_rasterized() - start)
+    });
+    assert_eq!(named, [true; 3]);
+    assert_eq!(rasterized, 1, "the later frames draw from the tile kept");
+}
+
+/// A tile kept without an image there was no room to decode is drawn again when there is more room,
+/// and only then: with the same room, or once it has the image, later frames draw the tile kept.
+#[test]
+fn a_tile_that_left_out_an_image_is_drawn_again_when_there_is_more_room() {
+    use vectorcraft_doc::{ImageBlob, ImageObject};
+    let _fonts = crate::tests_fontchange::fonts_steady();
+    let mut run = 0;
+    let (frames, colors, blue) = crate::tests_fontchange::with_fonts_unchanged(|| {
+        // Each run has an image that nothing has decoded.
+        run += 1;
+        let mut png = vec![];
+        image::RgbaImage::from_pixel(10, 10, image::Rgba([19, 71, run, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let blob = ImageBlob::new("image/png", png);
+        let mut d = doc_with_pattern(TileType::Grid);
+        d.images.insert("pine".into(), blob.clone());
+        let im =
+            ImageObject { key: "pine".into(), width: 10, height: 10, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+        d.patterns[0].art = vec![Arc::new(Node::new(NodeId(901), NodeKind::Image(Box::new(im))))];
+        let mut r = Renderer::new();
+        let mut colors = vec![];
+        // The image takes 400 bytes as RGBA.
+        let frames = [0, 0, 399, 399, 400, 0].map(|room| {
+            crate::with_decode_room(room, || {
+                let (before, drawn) = (crate::decode_failures(), tiles_rasterized());
+                colors.push(frame(&mut r, &d, 1.0).pixel(5, 5));
+                (tiles_rasterized() - drawn, crate::DecodeFailures::since(before).no_room_for(&blob))
+            })
+        });
+        (frames, colors, run)
+    });
+    assert_eq!(frames, [(1, true), (0, true), (1, true), (0, true), (1, false), (0, false)]);
+    let (paper, image) = ([255; 4], [19, 71, blue, 255]);
+    assert_eq!(colors, [paper, paper, paper, paper, image, image]);
+}
+
+/// A tile of a pattern without images, drawn again at each new zoom, doesn't add up the bytes of
+/// the shared store's images.
+#[test]
+fn tiles_without_images_do_not_read_the_image_store() {
+    use crate::images::PINNED_SCANS;
+    let _fonts = crate::tests_fontchange::fonts_steady();
+    let (scans, tiles) = crate::tests_fontchange::with_fonts_unchanged(|| {
+        let d = doc_with_pattern(TileType::Grid);
+        let mut r = Renderer::new();
+        let (scans, tiles) = (PINNED_SCANS.get(), tiles_rasterized());
+        for zoom in [1.0, 2.0, 3.0] {
+            frame(&mut r, &d, zoom);
+        }
+        (PINNED_SCANS.get() - scans, tiles_rasterized() - tiles)
+    });
+    assert!(tiles >= 3, "each zoom draws the tile again");
+    assert_eq!(scans, 0);
+}
+
 /// A tile warmed outside a reporting scope still reports its stroke fallback when reused.
 #[test]
 fn kept_tiles_report_a_stroke_lobe_fallback() {
@@ -1142,6 +1230,128 @@ fn grey_then_kept_frames() -> bool {
     // P4's tile is drawn and kept at the top level.
     r.render(&alone, 200, 200, Affine::IDENTITY, &still);
     is_red(r.render(&d, 200, 200, Affine::IDENTITY, &draft).pixel(5, 5))
+}
+
+/// A document without objects whose 20×20 pattern tiles are P4 (a red 10×10 square), P3 filled with
+/// P4 under `effects`, P2 filled with P3, P1 filled with P2, and apart from those Q2 filled with P3
+/// and Q1 filled with Q2. P4 is nested too deep in P1.
+fn doc_with_nested_patterns(effects: Vec<vectorcraft_doc::Effect>) -> Document {
+    let mut d = Document::new(200.0, 200.0);
+    let square = |id: u64, side: f64, paint: Paint| {
+        Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, side, side)), Appearance::basic(paint, Paint::None, 0.0))
+    };
+    let mut p3 = square(951, 20.0, pattern_paint("P4"));
+    p3.appearance.effects = effects;
+    let tiles = [
+        ("P4", square(950, 10.0, Paint::solid(Color::rgb(1.0, 0.0, 0.0)))),
+        ("P3", p3),
+        ("P2", square(952, 20.0, pattern_paint("P3"))),
+        ("P1", square(953, 20.0, pattern_paint("P2"))),
+        ("Q2", square(954, 20.0, pattern_paint("P3"))),
+        ("Q1", square(955, 20.0, pattern_paint("Q2"))),
+    ];
+    for (name, art) in tiles {
+        let mut def = PatternDef::new(name, vec![Arc::new(art)]);
+        def.tile = Rect::new(0.0, 0.0, 20.0, 20.0);
+        d.patterns.push(def);
+    }
+    d
+}
+
+/// `d`, whose patterns it shares, with one square of 200 filled with pattern `name`.
+fn page_filled_with(d: &Document, name: &str) -> Document {
+    let mut d = d.clone();
+    let n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0)), Appearance::basic(pattern_paint(name), Paint::None, 0.0));
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, n).unwrap();
+    d
+}
+
+/// A tile that holds the gray of a pattern nested too deep is not used where the pattern is nested
+/// less deeply: P3's tile drawn inside P1 and P2 holds the gray of P4, and an object filled with P3
+/// shows P4, in a draft too. A tile drawn around such a kept tile holds the gray as well: Q2's tile
+/// drawn inside Q1.
+#[test]
+fn a_tile_that_holds_the_gray_of_a_pattern_nested_too_deep_is_drawn_again_where_it_is_nested_less() {
+    for three_d_draft in [false, true] {
+        let d = doc_with_nested_patterns(vec![]);
+        let mut r = Renderer::new();
+        let still = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+        let last = RenderOptions { three_d_draft, ..still.clone() };
+        let mut pixels = |name: &str, opts: &RenderOptions| {
+            let img = r.render(&page_filled_with(&d, name), 200, 200, Affine::IDENTITY, opts);
+            [img.pixel(5, 5), img.pixel(15, 15)]
+        };
+        for name in ["P1", "Q1"] {
+            for p in pixels(name, &still) {
+                assert!((100..=160).contains(&p[0]) && p[0] == p[1] && p[1] == p[2], "{name} shows the gray of P4: {p:?}");
+            }
+        }
+        for name in ["P3", "Q2", "P2"] {
+            let [inside, outside] = pixels(name, &last);
+            assert!(is_red(inside), "{name} shows P4's square, draft {three_d_draft}: {inside:?}");
+            assert!(is_white(outside), "{name} shows nothing around P4's square, draft {three_d_draft}: {outside:?}");
+        }
+    }
+}
+
+/// An object filled with a pattern shows it alike whether its tile was drawn at the top level or
+/// inside other patterns first, when the tile's art has an effect made from its pixels: neither an
+/// effect image nor halftone art made around the gray of a pattern nested too deep is used where
+/// that pattern is nested less deeply. Drawn at 200% after 100%, the tiles inside P1 are new, and one
+/// drawn with the halftone art kept from 100% holds the gray too.
+#[test]
+fn effects_around_the_gray_of_a_pattern_nested_too_deep_are_made_again_where_it_is_nested_less() {
+    let effects = [
+        ("rasterize", serde_json::json!({"useDocumentResolution": false, "resolution": 72})),
+        ("stylize.dropShadow", serde_json::json!({"mode": "normal", "opacity": 100, "x": 2, "y": 2, "blur": 1, "color": "#0000ff"})),
+        (vectorcraft_effects::addons::halftone::HALFTONE, serde_json::json!({"frequency": 18, "fromArt": true})),
+    ];
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    for (id, params) in effects {
+        let doc = || doc_with_nested_patterns(vec![vectorcraft_doc::Effect { id: id.into(), params: params.clone(), visible: true }]);
+        let pixels = |d: &Document, name: &str, scale: u32| {
+            let side = 200 * scale;
+            Renderer::new().render(&page_filled_with(d, name), side, side, Affine::scale(f64::from(scale)), &opts).pixels
+        };
+        for (earlier, scale) in [(None, 1), (Some(1), 2)] {
+            let (fresh, d) = (doc(), doc());
+            // First: the two documents' tiles have the same keys, so drawing one drops the other's.
+            let expected = pixels(&fresh, "P3", scale);
+            if let Some(earlier) = earlier {
+                pixels(&d, "P1", earlier);
+            }
+            assert!(pixels(&d, "P1", scale) != expected, "{id} at scale {scale}: P1 shows the gray of P4");
+            assert!(pixels(&d, "P3", scale) == expected, "{id} at scale {scale}: P3 shows P4 after P1 was drawn");
+        }
+    }
+}
+
+/// Tiles that hold the gray of a pattern nested too deep are kept: once every tile of two objects
+/// that nest a pattern to different depths is drawn, later frames draw none.
+#[test]
+fn tiles_that_hold_the_gray_of_a_pattern_nested_too_deep_are_kept_between_frames() {
+    // Another test that installs a plug-in or changes the fonts during the frames drops the kept
+    // tiles: the frames are drawn again, from new art, until neither changed.
+    loop {
+        let inputs = (vectorcraft_text::layout_inputs(), crate::effects::plugin_revision());
+        let d = doc_with_nested_patterns(vec![]);
+        let pages = [page_filled_with(&d, "P1"), page_filled_with(&d, "P3")];
+        let mut r = Renderer::new();
+        let mut frames = || {
+            let start = DRAWN.with(std::cell::Cell::get);
+            for page in &pages {
+                r.render(page, 200, 200, Affine::IDENTITY, &RenderOptions::default());
+            }
+            DRAWN.with(std::cell::Cell::get) - start
+        };
+        let drawn = [frames(), frames()];
+        if (vectorcraft_text::layout_inputs(), crate::effects::plugin_revision()) == inputs {
+            assert_eq!(drawn[0], 5, "P1, P2 and P3 around the gray, then P3 again and P4");
+            assert_eq!(drawn[1], 0, "every tile is kept");
+            return;
+        }
+    }
 }
 
 /// Low-quality 3D can change a tile through a character fill or stroke with a pattern that holds a

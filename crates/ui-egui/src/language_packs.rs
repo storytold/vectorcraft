@@ -32,6 +32,15 @@ pub(crate) use desktop::{bar, tick};
 /// The Preferences page's id (its English title), beside the categories of the engine's preference table.
 pub const PAGE: &str = "Language Packs";
 
+/// The page's controls apart from the languages it lists, in English: Refresh List where the page can install packs.
+pub(crate) fn setting_names() -> &'static [&'static str] {
+    #[cfg(not(target_arch = "wasm32"))]
+    if vectorcraft_engine::packs::backend().is_some() {
+        return &[tl_later!("Refresh List")];
+    }
+    &[]
+}
+
 /// Once a frame: nothing on the web.
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn tick(_app: &mut VectorcraftApp, _ctx: &egui::Context) {}

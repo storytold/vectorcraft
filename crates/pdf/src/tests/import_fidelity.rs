@@ -402,6 +402,25 @@ fn isolate_and_knockout_flags_of_a_group_are_kept() {
     assert!(all(&d).iter().all(|n| !matches!(n.kind, NodeKind::Group { .. })));
 }
 
+/// An element of a knockout group knocks out all of the area it paints, whatever its constant alpha
+/// (ISO 32000-1, 11.6.4.4): the red below half-opaque blue doesn't show through it.
+#[test]
+fn half_opaque_elements_of_a_knockout_group_knock_out_the_whole_area_they_paint() {
+    let x = first_extra(1);
+    // A filled rectangle, one that is stroked too, and one in a triangular clipping path.
+    let form = stream(
+        "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /K true >> /Resources << /ExtGState << /H << /ca 0.5 /CA 0.5 >> >> >>",
+        "1 0 0 rg 0 0 100 100 re f /H gs 0 0 1 rg 0 0 1 RG 0 0 30 100 re f 8 w 40 10 20 80 re B q 70 0 m 100 0 l 85 100 l h W n 70 0 30 100 re f Q",
+    );
+    let d = open(&one_page("/X0 Do", &format!("/XObject << /X0 {x} 0 R >>"), &[&form]));
+    let drawn = vectorcraft_testkit::raster::render_artboard(&d);
+    // The stroke is from x = 36 to 44, half of it over the fill.
+    for at in [15, 38, 42, 50, 85] {
+        vectorcraft_testkit::raster::assert_rgb(&drawn, at, 50, [128, 128, 255], 4);
+    }
+    vectorcraft_testkit::raster::assert_rgb(&drawn, 33, 50, [255, 0, 0], 4);
+}
+
 #[test]
 fn knockout_groups_after_a_group_drawn_straight_keep_their_flag() {
     // Two knockout groups (ISO 32000-1, 11.4.6.3), each of a full-opacity element and a 50% one,
@@ -671,6 +690,30 @@ fn hyphenated_font_names_resolve_to_the_longest_available_family() {
     // A shorter family still takes the name when no longer one is available.
     assert_eq!(f.resolve("Vctest-BoldOblique", None, false), ok("Vctest", "Bold Oblique"));
     assert_eq!(f.resolve("Vctest,Bold", None, false), ok("Vctest", "Bold"));
+}
+
+/// LibHaru can repeat the face style after a comma in the subset's BaseFont name.
+#[test]
+fn repeated_pdf_style_keeps_the_same_family_and_face() {
+    let missing = crate::import_text::Families::of(&[]);
+    let available = crate::import_text::Families::of(&["Vctest Sans"]);
+    for name in ["HPDFAB+VctestSans-Bold,Bold", "VctestSans-Bold,bold", "VctestSans-Bold"] {
+        assert_eq!(missing.resolve(name, None, false), ("Vctest Sans".to_string(), "Bold".to_string(), false), "{name}");
+        assert_eq!(available.resolve(name, None, false), ("Vctest Sans".to_string(), "Bold".to_string(), true), "{name}");
+    }
+}
+
+#[test]
+fn repeated_pdf_style_resolves_the_postscript_face() {
+    // With no fallback families, only the bundled face's PostScript name can match.
+    let f = crate::import_text::Families::of(&[]);
+    assert_eq!(f.resolve("HPDFAB+SourceSans3-Bold,Bold", None, false), ("Source Sans 3".to_string(), "Bold".to_string(), true));
+}
+
+#[test]
+fn repeated_pdf_style_preserves_the_longest_available_family() {
+    let f = crate::import_text::Families::of(&["Vctest Sans", "Vctest Sans Bold"]);
+    assert_eq!(f.resolve("VctestSans-Bold,Bold", None, false), ("Vctest Sans Bold".to_string(), "Bold".to_string(), true));
 }
 
 /// A missing font's name is split only at a comma (`Arial,Bold`) or before the first part that is
