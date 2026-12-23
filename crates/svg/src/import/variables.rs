@@ -12,6 +12,10 @@
 //!
 //! A value usvg can't read once it is replaced has usvg's own default, as one written that way has.
 //!
+//! The style sheets count wherever they are, in `<metadata>`, `<foreignObject>` or `<switch>` too, as
+//! in browsers. Nothing is said of the elements usvg doesn't read, with all they hold: they draw
+//! nothing, unless a `<use>` shows them.
+//!
 //! What a `<use>` shows inherits from the `<use>`. That isn't followed: it has the values of the
 //! place it is written in, and a warning names the properties a `<use>` would change.
 
@@ -20,8 +24,9 @@ use std::rc::Rc;
 
 use craft_svg::tree::usvg::roxmltree;
 
-use super::css::{Styles, XNode, split_decls, strip_comments};
-use super::{Edits, SVG_NS, href};
+use super::css::{self, Styles, XNode, split_decls, strip_comments};
+use super::prepass::without_sheets;
+use super::{Edits, SVG_NS, budget};
 
 /// The most bytes a value may have once its `var()`s are replaced: properties that each hold the
 /// one before twice double in size. Past it a value can't be used, as in browsers, which have
@@ -34,12 +39,18 @@ const MAX_ADDED: usize = 16 << 20;
 /// The most custom properties a warning names.
 const NAMED: usize = 3;
 
-/// The most custom properties around `<use>`s, each counted at each `<use>`, that are looked at for
-/// a warning.
-const MAX_AT_USES: usize = 100_000;
+/// The most elements a `<use>` shows around one reference that are looked at for a warning.
+const MAX_INSIDE: usize = 8;
+
+/// The most bytes the custom properties around `<use>`s take, each counted at each `<use>`, that are
+/// looked at for a warning.
+const MAX_AT_USES: usize = 4 << 20;
+
+/// The most characters of a name in a warning.
+const NAME_LEN: usize = 60;
 
 /// The properties import reads, each with its value when it counts as not set.
-const PROPERTIES: [(&str, &str); 58] = [
+const PROPERTIES: [(&str, &str); 57] = [
     ("baseline-shift", "baseline"),
     ("clip-path", "none"),
     ("clip-rule", "inherit"),
@@ -54,9 +65,7 @@ const PROPERTIES: [(&str, &str); 58] = [
     ("filter", "none"),
     ("flood-color", "black"),
     ("flood-opacity", "1"),
-    ("font", "inherit"),
     ("font-family", "inherit"),
-    ("font-feature-settings", "inherit"),
     ("font-kerning", "inherit"),
     ("font-size", "inherit"),
     ("font-stretch", "inherit"),
@@ -66,13 +75,14 @@ const PROPERTIES: [(&str, &str); 58] = [
     ("font-weight", "inherit"),
     ("image-rendering", "inherit"),
     ("isolation", "auto"),
+    ("kerning", "inherit"),
     ("letter-spacing", "inherit"),
     ("lighting-color", "white"),
-    ("marker", "inherit"),
     ("marker-end", "inherit"),
     ("marker-mid", "inherit"),
     ("marker-start", "inherit"),
     ("mask", "none"),
+    ("mask-type", "luminance"),
     ("mix-blend-mode", "normal"),
     ("opacity", "1"),
     ("overflow", "visible"),
@@ -155,10 +165,10 @@ fn tokens(value: &str) -> Vec<Token<'_>> {
 }
 
 /// Does each `var()` in `value` name a custom property? CSS leaves out a declaration in which one
-/// doesn't.
+/// doesn't. One longer than [`MAX_VALUE`] couldn't be used, so it isn't read either.
 pub(super) fn is_valid(value: &str) -> bool {
-    !has_var(value)
-        || tokens(value).iter().all(|t| !matches!(t, Token::Var(name, _) if !name.starts_with("--") || name.contains(char::is_whitespace)))
+    let names_one = |t: &Token| !matches!(t, Token::Var(name, _) if !name.starts_with("--") || name.contains(char::is_whitespace));
+    !has_var(value) || value.len() <= MAX_VALUE && tokens(value).iter().all(names_one)
 }
 
 /// Does `css` have a `var(`, in any case?
@@ -300,6 +310,8 @@ impl Scope {
         let mut out = String::new();
         // The `(`s inside each `var()` still open, and whether what is in it is used.
         let mut open = vec![(0usize, true)];
+        // The last custom property named.
+        let mut last = "";
         // Next to what a `var()` gave, a name or number is another one: `var(--n)px` isn't a length.
         let mut apart = false;
         for token in tokens(value) {
@@ -307,6 +319,7 @@ impl Scope {
             let Some((depth, used)) = open.last_mut() else { break };
             let text = match token {
                 Token::Var(name, fallback) => {
+                    last = name;
                     let found = if *used { get(self, name) } else { None };
                     let needed = *used && found.is_none();
                     if needed && !fallback {
@@ -342,6 +355,13 @@ impl Scope {
                 }
                 Token::Text(_) => "",
             };
+            // A fallback counts as a value does.
+            if in_var {
+                if text.len() > self.room.min(MAX_VALUE.saturating_sub(out.len())) {
+                    return Err(last);
+                }
+                self.room -= text.len();
+            }
             if !text.is_empty() {
                 if std::mem::take(&mut apart) && text.starts_with(|c| is_name(c) || matches!(c, '.' | '%' | '(')) && out.ends_with(is_name) {
                     out.push(' ');
@@ -401,25 +421,24 @@ struct Uses<'a> {
     /// For each: the custom properties the element refers to and doesn't set, each with a value it
     /// has there, and whether it has others.
     shown: Vec<HashMap<String, (Value, bool)>>,
+    /// Whether the walk has met the element: an id is the first one's that has it.
+    met: Vec<bool>,
     /// The elements around the walk that `<use>`s show, by their place in `shown`.
     inside: Vec<usize>,
     /// What each `<use>` shows, with a custom property set around it and its value there.
     at_use: Vec<(usize, String, Value)>,
-}
-
-/// The id `<use>` `u` shows.
-fn target<'a>(u: XNode<'a, '_>) -> Option<&'a str> {
-    href(u)?.strip_prefix('#')
+    /// The bytes `at_use` takes ([`MAX_AT_USES`]).
+    at_use_bytes: usize,
 }
 
 impl<'a> Uses<'a> {
     fn new(xml: &'a roxmltree::Document) -> Self {
         let mut ids = HashMap::new();
-        for id in xml.descendants().filter(|n| n.tag_name().name() == "use").filter_map(target) {
+        for id in xml.descendants().filter(|n| n.tag_name().name() == "use").filter_map(budget::shown_id) {
             let next = ids.len();
             ids.entry(id).or_insert(next);
         }
-        Uses { shown: vec![HashMap::new(); ids.len()], ids, ..Default::default() }
+        Uses { shown: vec![HashMap::new(); ids.len()], met: vec![false; ids.len()], ids, ..Default::default() }
     }
 
     /// Note that what `<use>`s may show refers to custom property `name`.
@@ -428,7 +447,7 @@ impl<'a> Uses<'a> {
             return;
         }
         let value = scope.get(name);
-        for at in &self.inside {
+        for at in self.inside.iter().rev().take(MAX_INSIDE) {
             let Some(names) = self.shown.get_mut(*at) else { continue };
             match names.get_mut(name) {
                 Some((first, others)) => *others = *others || !same(first, &value),
@@ -453,6 +472,7 @@ impl<'a> Uses<'a> {
 fn listed(names: impl Iterator<Item = String>) -> Option<String> {
     let mut each: Vec<String> = vec![];
     for name in names {
+        let name = name.chars().take(NAME_LEN).collect();
         if !each.contains(&name) {
             each.push(name);
         }
@@ -468,10 +488,15 @@ fn listed(names: impl Iterator<Item = String>) -> Option<String> {
 /// An element the walk is in.
 struct Open<'a, 'i> {
     node: XNode<'a, 'i>,
-    /// The custom properties it sets, each with whether that changes the value it had.
-    names: Vec<(String, bool)>,
+    /// The custom properties it sets, and those of them whose value that changes.
+    names: Vec<String>,
+    changed: Vec<String>,
     /// Does a `<use>` show it?
     shown: bool,
+    /// Does it draw: do usvg or a `<use>` read it?
+    draws: bool,
+    /// Its `paint-order`, which is written where it is inherited: usvg reads no `inherit` for it.
+    paint_order: Rc<str>,
 }
 
 /// The walk through the document.
@@ -488,7 +513,7 @@ impl<'a, 'i> Walk<'a, 'i> {
     /// Leave the last element entered.
     fn leave(&mut self) {
         let Some(left) = self.open.pop() else { return };
-        for (name, _) in left.names {
+        for name in left.names {
             self.scope.values.get_mut(&name).and_then(Vec::pop);
         }
         if left.shown {
@@ -500,23 +525,35 @@ impl<'a, 'i> Walk<'a, 'i> {
     fn enter(&mut self, n: XNode<'a, 'i>, declared: &HashMap<String, String>) {
         let own = self.scope.computed(declared);
         let shown = n.attribute("id").and_then(|id| self.uses.ids.get(id)).copied();
+        let shown = shown.filter(|at| self.uses.met.get_mut(*at).is_some_and(|met| !std::mem::replace(met, true)));
         self.uses.inside.extend(shown);
         // A value that is the parent's too changes nothing for what a `<use>` shows.
-        let names = own.iter().map(|(name, value)| (name.to_string(), !same(&self.scope.get(name), value))).collect();
+        let changed = own.iter().filter(|(name, value)| !same(&self.scope.get(name), value)).map(|(name, _)| name.to_string()).collect();
+        let names = own.keys().map(|name| name.to_string()).collect();
         for (name, value) in own {
             self.scope.values.entry(name.to_string()).or_default().push((value, !self.uses.inside.is_empty()));
         }
-        self.open.push(Open { node: n, names, shown: shown.is_some() });
-        if let Some(at) = target(n).filter(|_| n.tag_name().name() == "use").and_then(|id| self.uses.ids.get(id)).copied() {
-            let changed = self.open.iter().flat_map(|o| &o.names).filter(|(_, changed)| *changed);
-            let room = MAX_AT_USES.saturating_sub(self.uses.at_use.len());
-            self.uses.at_use.extend(changed.take(room).map(|(name, _)| (at, name.clone(), self.scope.get(name))));
+        // Text import reads `<flowRoot>` too.
+        let is_read = budget::svg_name(n).is_some() || n.tag_name().name().starts_with("flow");
+        let draws = shown.is_some() || is_read && self.open.last().is_none_or(|o| o.draws);
+        let paint_order = self.open.last().map_or_else(|| "normal".into(), |o| o.paint_order.clone());
+        self.open.push(Open { node: n, names, changed, shown: shown.is_some(), draws, paint_order });
+        if let Some(at) = budget::shown_id(n).filter(|_| draws && n.tag_name().name() == "use").and_then(|id| self.uses.ids.get(id)).copied() {
+            for name in self.open.iter().flat_map(|o| &o.changed) {
+                self.uses.at_use_bytes = self.uses.at_use_bytes.saturating_add(name.len() + size_of::<(usize, String, Value)>());
+                if self.uses.at_use_bytes > MAX_AT_USES {
+                    break;
+                }
+                self.uses.at_use.push((at, name.clone(), self.scope.get(name)));
+            }
         }
     }
 
-    /// `value` of a property that is `unset` when it counts as not set. `counts`: nothing else sets
+    /// `value` of property `name`, that is `unset` when it counts as not set. `counts`: nothing else sets
     /// the property.
-    fn value(&mut self, value: &str, unset: &str, counts: bool) -> String {
+    fn value(&mut self, name: &str, value: &str, unset: &str, counts: bool) -> String {
+        let font = value.strip_prefix(css::UNSPLIT_FONT);
+        let value = font.unwrap_or(value);
         if !self.uses.inside.is_empty() {
             for token in tokens(value) {
                 if let Token::Var(name, _) = token {
@@ -527,48 +564,79 @@ impl<'a, 'i> Walk<'a, 'i> {
         match self.scope.replaced(value, Scope::get) {
             Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
                 "" | "unset" | "revert" | "revert-layer" => unset.to_string(),
+                "initial" if name == "paint-order" => "normal".into(),
+                "inherit" if name == "paint-order" => unset.to_string(),
                 // usvg doesn't read `initial`, and gives an inherited property its initial value then.
                 "initial" if unset != "inherit" => unset.to_string(),
+                // Text import takes one for the inherited size and weight.
+                "initial" if name == "font-size" => "medium".into(),
+                "initial" if name.starts_with("font-") && name != "font-family" => "normal".into(),
+                "inherit" => "inherit".into(),
+                _ if font.is_some() => {
+                    css::font_longhands(v.trim()).into_iter().find(|(k, _)| *k == name).map_or_else(|| unset.to_string(), |(_, v)| v)
+                }
                 _ => v.trim().to_string(),
             },
             Err(name) => {
+                let counts = counts && self.open.last().is_some_and(|o| o.draws);
                 if counts && self.missing.len() <= NAMED && !self.missing.iter().any(|m| m == name) {
-                    self.missing.push(name.chars().take(60).collect());
+                    self.missing.push(name.to_string());
                 }
                 unset.to_string()
             }
         }
     }
 
+    /// The last element entered has the `paint-order` `value`; none, `inherit` and one too long to be one
+    /// leave its parent's.
+    fn set_paint_order(&mut self, value: Option<&str>) {
+        let value = value.map(str::trim).filter(|v| v.len() <= 64 && !v.eq_ignore_ascii_case("inherit"));
+        if let (Some(value), Some(here)) = (value, self.open.last_mut()) {
+            here.paint_order = value.into();
+        }
+    }
+
     /// Set the properties of element `n` that `declared`, or its attributes, give with a `var()`.
     fn write(&mut self, svg: &str, n: XNode, declared: &HashMap<String, String>, edits: &mut Edits) {
-        // A shorthand goes before the declarations kept, so the longhands beside it still apply.
-        let (mut first, mut style) = (String::new(), vec![]);
+        let mut style = vec![];
+        let paint_order = self.open.iter().rev().nth(1).map(|o| o.paint_order.clone());
         for (name, unset) in PROPERTIES {
-            if let Some(value) = declared.get(name).filter(|v| has_var(v)) {
-                let value = self.value(value, unset, true);
-                if matches!(name, "font" | "marker") {
-                    first.push_str(&format!("{name}:{value};"));
-                } else {
-                    style.push(format!("{name}:{value}"));
-                }
+            let unset = paint_order.as_deref().filter(|_| name == "paint-order").unwrap_or(unset);
+            let own = declared.get(name);
+            let mut set = own.filter(|v| !has_var(v)).cloned();
+            if let Some(value) = own.filter(|v| has_var(v)) {
+                let value = self.value(name, value, unset, true);
+                style.push(format!("{name}:{value}"));
+                set = Some(value);
             }
             // Browsers don't read a `var()` in a `transform` attribute.
             let attribute = n.attributes().find(|a| a.name() == name && a.namespace().is_none() && name != "transform");
             if let Some(a) = attribute.filter(|a| has_var(a.value())) {
                 let value = strip_comments(a.value());
-                let value = if is_valid(&value) { self.value(&value, unset, !declared.contains_key(name)) } else { unset.to_string() };
+                let value = if is_valid(&value) { self.value(name, &value, unset, own.is_none()) } else { unset.to_string() };
                 edits.set_value(a, &crate::xml_escape(&value));
+                set.get_or_insert(value);
+            }
+            if name == "paint-order" {
+                self.set_paint_order(set.as_deref().or(attribute.map(|a| a.value())));
             }
         }
-        let written = n.attribute("style").unwrap_or_default();
+        let written = css::style(n).unwrap_or_default();
         let kept = without_variables(written);
-        if kept.is_some() || !style.is_empty() || !first.is_empty() {
-            let kept = kept.as_deref().unwrap_or(written);
-            let between = if kept.trim().is_empty() || style.is_empty() { "" } else { ";" };
-            edits.set(svg, n, "style", &crate::xml_escape(&format!("{first}{kept}{between}{}", style.join(";"))));
+        if kept.is_some() || !style.is_empty() {
+            let kept = kept.unwrap_or_else(|| strip_comments(written));
+            let kept = split_decls(&kept).into_iter().filter(|d| !d.trim().is_empty());
+            let (whole, partly): (Vec<&str>, Vec<&str>) = kept.chain(style.iter().map(String::as_str)).partition(|d| is_whole(d));
+            edits.set(svg, n, "style", &crate::xml_escape(&[whole, partly].concat().join(";")));
         }
     }
+}
+
+/// Do the style sheets `css` select by an attribute that is written here (`[style]`, `[fill="var(--c)"]`)?
+fn select_written(css: &str) -> bool {
+    let css = strip_comments(css);
+    let mut names = css.split('[').skip(1).map(|rest| rest.trim_start().split(|c| !is_name(c)).next().unwrap_or_default());
+    names.any(|name| name == "style" || PROPERTIES.iter().any(|(p, _)| *p == name))
 }
 
 /// Where the content of element `n` is in `svg`; `None` when it has none.
@@ -579,6 +647,30 @@ fn content(svg: &str, n: XNode) -> Option<std::ops::Range<usize>> {
     let start = from + svg.get(from..)?.find('>')? + 1;
     let end = svg.get(..n.range().end)?.rfind("</")?;
     (start <= end).then_some(start..end)
+}
+
+/// `svg` (its XML `xml`) with `edits` made, which take the variables out of its style sheets, without
+/// those in its `style` attributes, and with what the sheets set in the attributes ([`without_sheets`]).
+/// `None` when it can't be read then or has other elements.
+fn inline(svg: &str, xml: &roxmltree::Document, mut edits: Edits, warnings: &mut Vec<String>) -> Option<String> {
+    for n in xml.descendants().filter(XNode::is_element) {
+        if let Some(css) = css::style(n).and_then(without_variables) {
+            edits.set(svg, n, "style", &crate::xml_escape(&css));
+        }
+    }
+    let plain = edits.apply(svg);
+    let text = without_sheets(&plain, &super::parse(&plain).ok()?, warnings)?;
+    let count = |xml: &roxmltree::Document| xml.descendants().filter(XNode::is_element).count();
+    (count(&super::parse(&text).ok()?) == count(xml)).then_some(text)
+}
+
+/// Does usvg read declaration `decl` whole? It reads nothing after one it doesn't, such as one with a
+/// function in a function.
+fn is_whole(decl: &str) -> bool {
+    let Some((_, value)) = decl.split_once(':') else { return decl.trim().is_empty() };
+    let read = simplecss::DeclarationTokenizer::from(decl).next();
+    let rest = read.and_then(|d| value.trim().strip_prefix(d.value));
+    rest.is_some_and(|rest| matches!(rest.trim_start().chars().next(), None | Some('!')))
 }
 
 /// The warning for an SVG that can't be read with its custom properties worked out: too large then,
@@ -595,40 +687,63 @@ pub(super) struct Resolved {
 /// has none. `markers`: `svg`, or [`Prescan::markers`](super::depth::Prescan::markers) of it.
 pub(super) fn resolve(svg: &str, markers: &str, xml: &roxmltree::Document) -> Option<Resolved> {
     let elements = || xml.descendants().filter(XNode::is_element);
-    let sheet = |n: XNode| -> String { n.children().filter(XNode::is_text).filter_map(|t| t.text()).collect() };
-    let sheets: Vec<(XNode, String)> =
-        elements().filter(|n| n.tag_name().name() == "style").filter_map(|n| Some((n, without_variables(&sheet(n))?))).collect();
-    if sheets.is_empty() && !has_var(markers) && !elements().any(|n| n.attribute("style").is_some_and(|css| css.contains("--"))) {
+    let has_any = |n: XNode| css::style(n).is_some_and(|css| css.contains("--"));
+    let sheets: Vec<(XNode, String)> = elements()
+        .filter(|n| n.tag_name().name() == "style")
+        .map(|n| (n, n.children().filter(XNode::is_text).filter_map(|t| t.text()).collect()))
+        .collect();
+    let plain: Vec<_> = sheets.iter().filter_map(|(n, css)| Some((*n, without_variables(css)?))).collect();
+    if plain.is_empty() && !has_var(markers) && !elements().any(has_any) {
         return None;
     }
+    // A name or a text may only look like one.
+    let is_set = |a: roxmltree::Attribute| has_var(a.value()) && PROPERTIES.iter().any(|(name, _)| *name == a.name());
+    let has_one = |n: XNode| css::style(n).and_then(without_variables).is_some() || n.attributes().any(is_set);
+    if plain.is_empty() && !elements().any(has_one) {
+        return None;
+    }
+    let mut warnings = vec![];
     let mut edits = Edits::default();
-    for (n, css) in sheets {
+    for (n, css) in plain {
         if let Some(range) = content(svg, n) {
             edits.replace(range, crate::xml_escape(&css));
         }
     }
-    let css = Styles::new(xml);
+    // The text to write in, whose elements are those of `xml`.
+    let mut inlined = None;
+    if sheets.iter().any(|(_, css)| select_written(css)) {
+        inlined = inline(svg, xml, edits.clone(), &mut warnings);
+        match inlined {
+            Some(_) => edits = Edits::default(),
+            None => warnings.push("CSS rules that select by an attribute with a variable may not apply".into()),
+        }
+    }
+    let read = inlined.as_deref().map(super::parse).transpose().ok()?;
+    let (into, target) = (inlined.as_deref().unwrap_or(svg), read.as_ref().unwrap_or(xml));
+    let css = Styles::with_unsplit_fonts(xml);
     let mut walk = Walk { scope: Scope { room: MAX_ADDED, ..Default::default() }, uses: Uses::new(xml), open: vec![], missing: vec![] };
-    for n in elements() {
+    for (n, to) in elements().zip(target.descendants().filter(XNode::is_element)) {
         while walk.open.last().is_some_and(|o| Some(o.node) != n.parent_element()) {
             walk.leave();
         }
         let declared = css.declared(n);
         walk.enter(n, &declared);
         if matches!(n.tag_name().namespace(), None | Some(SVG_NS)) {
-            walk.write(svg, n, &declared, &mut edits);
+            walk.write(into, to, &declared, &mut edits);
         }
     }
-    let mut warnings = vec![];
     if let Some(names) = listed(walk.missing.into_iter()) {
         warnings.push(format!("CSS variables without a usable value were left out: {names}"));
     }
     if let Some(names) = listed(walk.uses.changed()) {
         warnings.push(format!("CSS variables set on or around a <use> don't change what it shows: {names}"));
     }
-    match edits.apply(svg) {
+    if edits.conflict() {
+        return Some(Resolved { svg: svg.to_string(), warnings: vec![UNRESOLVED.into()] });
+    }
+    match edits.apply(into) {
         std::borrow::Cow::Owned(svg) => Some(Resolved { svg, warnings }),
-        std::borrow::Cow::Borrowed(_) => None,
+        std::borrow::Cow::Borrowed(_) => inlined.map(|svg| Resolved { svg, warnings }),
     }
 }
 
@@ -669,8 +784,33 @@ mod tests {
         let fill = r#"<path fill="var(--v0, lime)"/>"#;
         assert!(resolved(&format!("{chain}--v{N}:red"), fill).svg.contains(r#"fill="red""#));
         assert!(resolved(&format!("{chain}--v{N}:var(--v0)"), fill).svg.contains(r#"fill="lime""#));
-        let nested = format!("{}red{}", "var(--no,".repeat(N), ")".repeat(N));
+        // As deep as the length of a value allows. Past it, the value isn't read.
+        let nested = |n: usize| format!("{}red{}", "var(--no,".repeat(n), ")".repeat(n));
+        assert!(!is_valid(&nested(MAX_VALUE / 10 + 1)));
+        let nested = nested(MAX_VALUE / 10 - 1);
         assert!(resolved("", &format!(r#"<path fill="{nested}"/>"#)).svg.contains(r#"fill="red""#));
+    }
+
+    /// A long name around many `<use>`s isn't copied for each, nor named whole.
+    #[test]
+    fn long_names_around_uses_are_limited() {
+        let name = format!("--{}", "n".repeat(MAX_VALUE - 100));
+        let uses = r##"<use href="#s"/>"##.repeat(1000);
+        let svg =
+            format!(r##"<svg xmlns="http://www.w3.org/2000/svg"><path id="s" fill="var({name}, red)"/><g style="{name}:blue">{uses}</g></svg>"##);
+        let xml = roxmltree::Document::parse(&svg).unwrap();
+        let css = Styles::new(&xml);
+        let mut walk = Walk { scope: Scope::default(), uses: Uses::new(&xml), open: vec![], missing: vec![] };
+        for n in xml.descendants().filter(XNode::is_element) {
+            while walk.open.last().is_some_and(|o| Some(o.node) != n.parent_element()) {
+                walk.leave();
+            }
+            walk.enter(n, &css.declared(n));
+        }
+        let copied: usize = walk.uses.at_use.iter().map(|(_, name, _)| name.len()).sum();
+        assert!(copied > 0 && copied <= MAX_AT_USES, "{copied}");
+        let warnings = resolve(&svg, &svg, &xml).unwrap().warnings;
+        assert!(warnings.len() == 1 && warnings[0].len() < 200, "{warnings:?}");
     }
 
     #[test]
@@ -683,5 +823,8 @@ mod tests {
     fn an_svg_without_variables_is_left_as_it_is() {
         let svg = r#"<svg xmlns="http://www.w3.org/2000/svg"><!-- a:b --><style>.a--b{fill:red}</style><path class="a--b" style="font-family:'a--b'" d="M0 0h1"/></svg>"#;
         assert!(resolve(svg, svg, &roxmltree::Document::parse(svg).unwrap()).is_none());
+        // Nor when a selector would match what is written.
+        let svg = svg.replace("<path", "<style>path[style]{stroke:red}</style><path");
+        assert!(resolve(&svg, &svg, &roxmltree::Document::parse(&svg).unwrap()).is_none());
     }
 }

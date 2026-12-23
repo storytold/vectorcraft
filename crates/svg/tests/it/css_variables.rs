@@ -112,6 +112,8 @@ fn the_declarations_beside_a_variable_apply() {
     // An element that an entity repeats can't be given a `style`: the file still opens.
     let entity = format!(r#"<!DOCTYPE svg [<!ENTITY r "<path d='M0 0h1v1z'/>">]>{}"#, svg("path{fill:var(--c,red)}", "&r;&r;"));
     assert_eq!(import_with_report(&entity).unwrap().1, ["CSS variables couldn't be worked out"]);
+    let filter = "filter:drop-shadow(0 0 2px rgba(0, 0, 0, .5))";
+    assert_eq!(drawn("", &format!(r#"{RECT} style="fill:var(--c, red);{filter}"/>"#)).0, "red");
     // Text that only looks like either.
     assert_eq!(drawn(".a--b{fill:red}", &format!(r#"{RECT} class="a--b" style="font-family:'var(--x)'"/>"#)), ("red", vec![]));
 }
@@ -139,16 +141,6 @@ fn type_svg_images_and_filters_have_the_variables_too() {
     let solid = |r, g, b| vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb8(r, g, b));
     assert_eq!(runs, [(solid(255, 0, 0), 30.0), (solid(0, 0, 255), 30.0)]);
     assert!(warnings.is_empty(), "{warnings:?}");
-    // The size after a shorthand applies.
-    let (doc, _) = import_with_report(&svg("", r#"<text y="30" style="--f:bold 40px sans-serif;font:var(--f);font-size:20px">H</text>"#)).unwrap();
-    let mut sizes = vec![];
-    doc.walk(|n| {
-        if let vectorcraft_doc::NodeKind::Text(t) = &n.kind {
-            sizes.extend(t.runs.iter().map(|r| r.style.size));
-        }
-    });
-    assert_eq!(sizes, [20.0]);
-
     let image = |rect: &str| {
         let inner = svg(":root{--c:red}", &format!("{RECT} {rect}/>"));
         let url: String = inner.bytes().map(|b| format!("%{b:02x}")).collect();
@@ -182,4 +174,120 @@ fn variables_a_use_would_change_are_named() {
     let other = r##"<rect id="a" width="1" height="1"/><g style="--c:blue"><use href="#a"/></g>"##;
     let body = format!(r##"<defs>{RECT} id="b" fill="var(--c, red)"/></defs>{other}<use href="#b"/>"##);
     assert_eq!(drawn("", &body), ("red", vec![]));
+}
+
+/// What is written for usvg doesn't change what the file's own selectors match.
+#[test]
+fn selectors_match_the_attributes_as_they_are_written() {
+    let var = format!(r#"{RECT} fill="var(--c, blue)"/>"#);
+    assert_eq!(drawn("rect:not([style]){fill:red}", &var).0, "red");
+    assert_eq!(drawn(r#"[fill="var(--c, blue)"]{fill:red}"#, &var).0, "red");
+    assert_eq!(drawn("rect{stroke:var(--c, blue);stroke-width:0;fill:red}rect[style]{fill:blue}", &format!("{RECT}/>")).0, "red");
+    // An element in a style sheet, which goes with the sheet's text, doesn't shift the others.
+    let sheet = "<style>rect[style]{}<g/></style>";
+    let blue = r#"<rect x="50" width="40" height="40" style="--c:blue" fill="var(--c)"/>"#;
+    assert_eq!(drawn("", &format!(r#"{sheet}{RECT} style="--c:red" fill="var(--c)"/>{blue}"#)).0, "red");
+    // The other rules still apply, those usvg alone reads too.
+    let group = format!(r#"<g style="--c:red;opacity:1">{RECT} class="a" stroke="var(--c)" stroke-width="0"/></g>"#);
+    for rule in ["rect:first-child{fill:red}", "rect:not(.b){fill:red}", ":root{fill:red}", ".a{fill:var(--c)}"] {
+        assert_eq!(drawn(&format!("{rule}rect[style]{{fill:blue}}"), &group).0, "red", "{rule}");
+    }
+}
+
+/// Browsers read the style sheets anywhere, and draw nothing of what usvg skips.
+#[test]
+fn style_sheets_count_where_usvg_reads_no_elements() {
+    let rect = format!(r#"{RECT} fill="var(--c, blue)"/>"#);
+    let sheet = "<style>svg{--c:red}</style>";
+    for (open, close) in [("<metadata>", "</metadata>"), ("<foreignObject>", "</foreignObject>"), ("<switch><g/>", "</switch>")] {
+        assert_eq!(drawn("", &format!("{open}{sheet}{close}{rect}")).0, "red", "{open}");
+    }
+    let skipped = format!(r##"<x:g xmlns:x="urn:x">{RECT} fill="var(--no)"/><use href="#s" style="--c:red"/></x:g>"##);
+    let shown = format!(r##"<rect id="s" width="40" height="40" fill="var(--c, blue)"/>{skipped}<use href="#s"/>"##);
+    assert_eq!(drawn("", &shown), ("blue", vec![]));
+    // A `<use>` shows an element in them.
+    let inside = format!(r##"<x:g xmlns:x="urn:x">{RECT} id="s" fill="var(--c, red)"/></x:g><use href="#s"/>"##);
+    assert_eq!(drawn("", &inside).0, "red");
+}
+
+/// The text `text` in an SVG with `sheet`: the size, weight and kerning of its first run.
+fn type_style(sheet: &str, text: &str) -> (f64, String, Option<f64>) {
+    let (doc, _) = import_with_report(&svg(sheet, text)).unwrap();
+    let mut found = None;
+    doc.walk(|n| {
+        if let vectorcraft_doc::NodeKind::Text(t) = &n.kind {
+            found = t.runs.first().map(|r| (r.style.size, r.style.font_style.clone(), r.style.kerning));
+        }
+    });
+    found.unwrap()
+}
+
+/// Each longhand of a shorthand with a variable has the shorthand's place in the cascade.
+#[test]
+fn shorthands_with_a_variable_and_longhands_override_each_other_in_order() {
+    let size = |sheet: &str, attributes: &str| type_style(sheet, &format!(r#"<text y="30" {attributes}>H</text>"#)).0;
+    let sheet = ":root{--f:bold 30px/1.5 sans-serif}";
+    assert_eq!(size(sheet, r#"style="font:var(--f);font-size:20px""#), 20.0);
+    assert_eq!(size(sheet, r#"style="font-size:20px;font:var(--f)""#), 30.0);
+    assert_eq!(size(&format!("{sheet}text{{font:var(--f)}}#big{{font-size:40px}}"), r#"id="big""#), 40.0);
+    assert_eq!(size(&format!("{sheet}text{{font:var(--f)}}"), r#"font-size="10""#), 30.0);
+    assert!(type_style(sheet, r#"<text y="30" style="font:var(--f)">H</text>"#).1.contains("Bold"));
+    assert_eq!(type_style("", r#"<g font-size="40"><text y="30" style="font-size:var(--s, initial)">H</text></g>"#).0, 12.0);
+    // usvg stops at the line height.
+    let group = format!(r#"<g style="fill:red">{RECT}/></g>"#);
+    assert_eq!(drawn(&format!("{sheet}g{{font:var(--f)}}"), &group).0, "red");
+    let marker = |sheet: &str, style: &str| {
+        let defs = format!(r#"<marker id="m" markerUnits="userSpaceOnUse" markerWidth="40" markerHeight="40">{RECT} fill="red"/></marker>"#);
+        drawn(&format!(":root{{--m:url(#m)}}{sheet}"), &format!(r#"{defs}<path d="M0 0h1" fill="none" stroke="red" style="{style}"/>"#)).0
+    };
+    assert_eq!(marker("path{marker:var(--m)}", ""), "red");
+    assert_eq!(marker("path{marker:var(--m)}", "marker:none"), "nothing");
+    assert_eq!(marker("", "marker-start:var(--m);marker:none"), "nothing");
+    assert_eq!(marker("", "marker:none;marker-start:var(--m)"), "red");
+}
+
+#[test]
+fn kerning_mask_type_and_paint_order_read_variables() {
+    assert!(type_style("", r#"<text y="30" style="--k:5;kerning:var(--k)">H</text>"#).2.is_some_and(|k| k > 0.0));
+    let mask = format!(r#"<mask id="m" style="mask-type:var(--t, alpha)">{RECT}/></mask>"#);
+    assert_eq!(drawn("", &format!(r#"{mask}{RECT} fill="red" mask="url(#m)"/>"#)).0, "red");
+    // Half the stroke covers the middle, unless the fill is painted over it.
+    let order = |value: &str| {
+        let rect = format!(r#"{RECT} fill="red" stroke="blue" stroke-width="60" style="paint-order:{value}"/>"#);
+        drawn("", &format!(r#"<g style="paint-order:var(--no, stroke)"><g>{rect}</g></g>"#)).0
+    };
+    assert_eq!(order("var(--no)"), "red");
+    assert_eq!(order("var(--no, inherit)"), "red");
+    assert_eq!(order("var(--no, normal)"), "blue");
+}
+
+#[test]
+fn rules_in_an_xml_comment_are_not_read_and_root_is_in_any_case() {
+    assert_eq!(drawn(":root{fill:red}<!-- :root{fill:blue} -->", &format!("{RECT}/>")).0, "red");
+    assert_eq!(drawn(":ROOT{fill:red}", &format!("{RECT}/>")).0, "red");
+    let twice = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" class="x" width="40" height="40"><style>svg:root:root{{fill:red}}svg.x{{fill:blue}}</style>{RECT}/></svg>"#
+    );
+    let doc = import_with_report(&twice).unwrap().0;
+    assert_eq!(render_artboard(&doc).pixel(20, 20)[..3], [255, 0, 0], "each `:root` counts");
+}
+
+/// What can't be written: a value too large for each copy of an element, and two in one place.
+#[test]
+fn an_svg_whose_variables_cannot_be_written_opens_as_it_is() {
+    const NOTE: &str = "CSS variables couldn't be worked out";
+    let uses = r##"<use href="#r"/>"##.repeat(2048);
+    let sheet = format!(":root{{--f:{}}}", "f".repeat(60 << 10));
+    let body = format!(r#"{RECT} id="r" fill="red" style="font-family:var(--f)"/>{uses}"#);
+    let large = svg(&sheet, &body);
+    assert_eq!(import_with_report(&large).unwrap().1, [NOTE]);
+    // A `font` that isn't worked out sets nothing.
+    let text = r#"<text y="30" style="font-size:20px;font:var(--f)">H</text>"#;
+    assert_eq!(type_style(&sheet, &format!("{body}{text}")).0, 20.0);
+    let url = vectorcraft_svg::base64_encode(large.as_bytes());
+    let image = format!(r#"<image width="40" height="40" href="data:image/svg+xml;base64,{url}"/>"#);
+    assert_eq!(drawn("", &image), ("red", vec![NOTE.to_string()]), "in an SVG image");
+    let entity = svg("", r#"<g style="--c:red">&r;</g><g style="--c:blue">&r;</g>"#);
+    let entity = format!(r#"<!DOCTYPE svg [<!ENTITY r "<path fill='var(--c)' d='M0 0h1v1z'/>">]>{entity}"#);
+    assert_eq!(import_with_report(&entity).unwrap().1, [NOTE]);
 }

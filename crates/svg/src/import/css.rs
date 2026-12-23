@@ -18,7 +18,8 @@ use super::variables;
 pub(super) type XNode<'a, 'i> = roxmltree::Node<'a, 'i>;
 
 /// `name: value` declarations of a block or `style` attribute, with their `!important` flag. The
-/// `font` shorthand becomes its longhands, as usvg reads it for the rest of the drawing (#1557).
+/// `font` and `marker` shorthands become their longhands, as usvg reads them for the rest of the
+/// drawing (#1557).
 pub(super) fn parse_decls(s: &str) -> Vec<(String, String, bool)> {
     let s = strip_comments(s);
     split_decls(&s)
@@ -39,10 +40,18 @@ pub(super) fn parse_decls(s: &str) -> Vec<(String, String, bool)> {
         })
         .filter(|(_, v, _)| variables::is_valid(v))
         .flat_map(|(k, v, important)| match k.as_str() {
-            "font" if !variables::has_var(&v) => font_longhands(&v).into_iter().map(|(k, v)| (k.to_string(), v, important)).collect(),
+            // Its longhands are known once the variable is: each keeps the place of the shorthand.
+            "font" if variables::has_var(&v) => FONT.map(|k| (k.to_string(), format!("{UNSPLIT_FONT}{v}"), important)).to_vec(),
+            "marker" => ["marker-start", "marker-mid", "marker-end"].map(|k| (k.to_string(), v.clone(), important)).to_vec(),
+            "font" => font_longhands(&v).into_iter().map(|(k, v)| (k.to_string(), v, important)).collect(),
             _ => vec![(k, v, important)],
         })
         .collect()
+}
+
+/// The `style` attribute of `n`, not one in another namespace.
+pub(super) fn style<'a>(n: XNode<'a, '_>) -> Option<&'a str> {
+    n.attributes().find(|a| a.name() == "style" && a.namespace().is_none()).map(|a| a.value())
 }
 
 /// Splits on the `;`s that are outside quoted strings and parentheses (`url(data:…;base64,…)`).
@@ -75,9 +84,16 @@ pub(super) fn split_decls(s: &str) -> Vec<&str> {
     parts
 }
 
+/// The properties [`font_longhands`] gives.
+const FONT: [&str; 6] = ["font-style", "font-variant", "font-weight", "font-stretch", "font-size", "font-family"];
+
+/// What the value of each of [`FONT`] starts with when it is a whole `font` shorthand with a `var()`: a
+/// private use character.
+pub(super) const UNSPLIT_FONT: char = '\u{F8FF}';
+
 /// The longhands of a `font` shorthand: those it leaves out back to their initial values. None
 /// when it doesn't parse (it is then ignored, as in CSS).
-fn font_longhands(v: &str) -> Vec<(&'static str, String)> {
+pub(super) fn font_longhands(v: &str) -> Vec<(&'static str, String)> {
     let Ok(f) = svgtypes::FontShorthand::from_str(v) else { return Vec::new() };
     let or = |o: Option<&str>| o.unwrap_or("normal").to_string();
     vec![
@@ -97,8 +113,8 @@ struct Compound {
     id: Option<String>,
     classes: Vec<String>,
     attrs: Vec<(String, Option<String>)>,
-    /// `:root`.
-    root: bool,
+    /// How many `:root`s it has.
+    root: u32,
     /// The compounds of `:not()`s: the element must match none of them.
     nots: Vec<Compound>,
 }
@@ -109,7 +125,7 @@ impl Compound {
             && self.id.as_deref().is_none_or(|id| n.attribute("id") == Some(id))
             && (self.classes.is_empty() || n.attribute("class").is_some_and(|c| self.classes.iter().all(|k| c.split_whitespace().any(|x| x == k))))
             && self.attrs.iter().all(|(a, v)| n.attribute(a.as_str()).is_some_and(|x| v.as_deref().is_none_or(|v| x == v)))
-            && (!self.root || n.parent_element().is_none())
+            && (self.root == 0 || n.parent_element().is_none())
             && !self.nots.iter().any(|c| c.matches(n))
     }
 
@@ -232,7 +248,7 @@ impl Selector {
                     chars.next();
                     let class = ident(&mut chars)?;
                     if class.eq_ignore_ascii_case("root") {
-                        comp.root = true;
+                        comp.root += 1;
                         continue;
                     }
                     if nesting >= MAX_NOT_NESTING || !class.eq_ignore_ascii_case("not") || chars.next() != Some('(') {
@@ -279,7 +295,7 @@ impl Selector {
         let mut specificity = not_specificity;
         for c in &comps {
             specificity.0 += c.id.is_some() as u32;
-            specificity.1 += (c.classes.len() + c.attrs.len()) as u32 + c.root as u32;
+            specificity.1 += (c.classes.len() + c.attrs.len()) as u32 + c.root;
             specificity.2 += c.tag.is_some() as u32;
         }
         // Rightmost first, each with its link to the compound on its left.
@@ -289,7 +305,7 @@ impl Selector {
 
     /// Does it have a `:not()`, or a `:root`, which usvg drops too?
     fn has_not(&self) -> bool {
-        self.parts.iter().any(|(c, _)| !c.nots.is_empty() || c.root)
+        self.parts.iter().any(|(c, _)| !c.nots.is_empty() || c.root > 0)
     }
 
     fn matches(&self, n: XNode) -> bool {
@@ -493,6 +509,9 @@ fn parse_sheet(css: &str, out: &mut Vec<Rule>) {
 pub(super) struct Styles {
     rules: Vec<Rule>,
     index: Index,
+    /// Does [`Self::declared`] give the longhands of a `font` with a `var()` ([`UNSPLIT_FONT`])? When not,
+    /// it leaves that declaration out, as one that can't be read.
+    unsplit_fonts: bool,
     /// Declared properties of each element queried so far.
     cache: RefCell<HashMap<roxmltree::NodeId, Rc<HashMap<String, String>>>>,
 }
@@ -504,11 +523,17 @@ impl Styles {
             if st.attribute("type").is_some_and(|t| !t.trim().is_empty() && t.trim() != "text/css") {
                 continue;
             }
-            let css: String = st.children().filter_map(|c| c.text()).collect();
+            // Not that of XML comments.
+            let css: String = st.children().filter(XNode::is_text).filter_map(|c| c.text()).collect();
             parse_sheet(&css, &mut rules);
         }
         let index = Index::new(&rules);
-        Self { rules, index, cache: RefCell::default() }
+        Self { rules, index, unsplit_fonts: false, cache: RefCell::default() }
+    }
+
+    /// The cascade with [`UNSPLIT_FONT`] values, for [`variables`] to work out.
+    pub(super) fn with_unsplit_fonts(doc: &roxmltree::Document) -> Self {
+        Self { unsplit_fonts: true, ..Self::new(doc) }
     }
 
     /// Do the document's style sheets have any rules?
@@ -525,6 +550,9 @@ impl Styles {
         type Key = (bool, bool, (u32, u32, u32), usize);
         let mut best: HashMap<String, (Key, String)> = HashMap::new();
         let mut put = |name: &str, value: &str, key: Key| {
+            if !self.unsplit_fonts && value.starts_with(UNSPLIT_FONT) {
+                return;
+            }
             if best.get(name).is_none_or(|(k, _)| key >= *k) {
                 best.insert(name.to_string(), (key, value.to_string()));
             }
@@ -536,7 +564,7 @@ impl Styles {
                 put(k, v, (*imp, false, r.selector.specificity, order));
             }
         }
-        if let Some(st) = n.attribute("style") {
+        if let Some(st) = style(n) {
             for (k, v, imp) in parse_decls(st) {
                 order += 1;
                 put(&k, &v, (imp, true, (0, 0, 0), order));

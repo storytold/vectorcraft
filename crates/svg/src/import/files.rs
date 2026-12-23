@@ -794,28 +794,6 @@ impl Files {
         tree
     }
 
-    /// What was spent before SVG image `xml`, nested up to `left` deep, and what usvg would make of
-    /// it ([`budget::check_spending`]). The selector tests made count from here on. `None` when it
-    /// is past a limit: the image is noted as too deep, or the whole SVG as refused.
-    fn measured(&self, xml: &roxmltree::Document, left: usize) -> Option<(budget::Cost, budget::Cost)> {
-        let spent = self.spent();
-        let (result, tests) = budget::check_spending(xml, budget::Cost::limits().less(spent), left);
-        self.set_spent(spent.add(tests));
-        match result {
-            Ok(cost) => Some((spent, cost)),
-            Err(SvgError::TooDeep(_)) => {
-                self.too_deep.store(true, Ordering::Relaxed);
-                None
-            }
-            Err(e) => {
-                if let Ok(mut refused) = self.refused.lock() {
-                    refused.get_or_insert(e);
-                }
-                None
-            }
-        }
-    }
-
     /// [`Files::svg`]'s image once it is counted.
     fn svg_tree(&self, text: &str, file: Option<Arc<SvgFile>>, opts: &usvg::Options) -> Option<ImageKind> {
         // The SVG holding it is refused already: no more images are read.
@@ -834,25 +812,41 @@ impl Files {
         // it and stay counted when it decodes. An image that is too deep is left out. An image
         // past the other limits causes the whole SVG to be refused. Selector tests count whether
         // or not the image is shown.
-        let (spent, cost) = self.measured(&xml, left)?;
+        let spent = self.spent();
+        let (result, tests) = budget::check_spending(&xml, budget::Cost::limits().less(spent), left);
+        self.set_spent(spent.add(tests));
+        let cost = match result {
+            Ok(cost) => cost,
+            Err(SvgError::TooDeep(_)) => return leave_out(&self.too_deep, true),
+            Err(e) => {
+                if let Ok(mut refused) = self.refused.lock() {
+                    refused.get_or_insert(e);
+                }
+                return None;
+            }
+        };
+        // Its text with the custom properties worked out, unless that can't be read or is past a limit.
         let resolved = variables::resolve(text, text, &xml);
-        let read = resolved.as_ref().map(|r| super::parse(&r.svg));
-        if let (Some(resolved), Some(read)) = (&resolved, &read)
+        let read = resolved.as_ref().and_then(|r| {
+            let xml = super::parse(&r.svg).ok()?;
+            let (result, tests) = budget::check_spending(&xml, budget::Cost::limits().less(spent), left);
+            Some((r.svg.as_str(), xml, result.ok()?, tests))
+        });
+        if let Some(resolved) = &resolved
             && let Ok(mut warnings) = self.variables.lock()
         {
             match read {
-                Ok(_) => warnings.extend(resolved.warnings.iter().cloned()),
-                Err(_) => warnings.push(variables::UNRESOLVED.into()),
+                Some(_) => warnings.extend(resolved.warnings.iter().cloned()),
+                None => warnings.push(variables::UNRESOLVED.into()),
             }
         }
-        let (text, xml, spent, cost) = match (&resolved, read) {
-            (Some(resolved), Some(Ok(read))) => {
+        let (text, xml, cost) = match read {
+            Some((text, xml, cost, tests)) => {
                 // The image counts once.
-                self.set_spent(spent);
-                let (spent, cost) = self.measured(&read, left)?;
-                (resolved.svg.as_str(), read, spent, cost)
+                self.set_spent(spent.add(tests));
+                (text, xml, cost)
             }
-            _ => (text, xml, spent, cost),
+            None => (text, xml, cost),
         };
         let Some(height) = depth::height(&xml, left) else { return leave_out(&self.too_deep, true) };
         // usvg's parser would overflow on it, as on the SVG holding it (`import`).

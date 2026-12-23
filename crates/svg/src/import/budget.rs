@@ -165,7 +165,7 @@ const ELEMENTS: [&str; 53] = [
 
 /// The name of element `n` when usvg reads it: in the SVG namespace or none, and one of
 /// [`ELEMENTS`].
-fn svg_name<'a>(n: XNode<'a, '_>) -> Option<&'a str> {
+pub(super) fn svg_name<'a>(n: XNode<'a, '_>) -> Option<&'a str> {
     let name = n.tag_name();
     (n.is_element() && matches!(name.namespace(), None | Some(SVG_NS)) && ELEMENTS.contains(&name.name())).then(|| name.name())
 }
@@ -319,6 +319,15 @@ impl Cost {
     }
 }
 
+/// The id `<use>` `u` refers to, as usvg reads it.
+pub(super) fn shown_id<'a>(u: XNode<'a, '_>) -> Option<&'a str> {
+    let link = u
+        .attributes()
+        .find(|a| a.name() == "href" && a.namespace().is_none())
+        .or_else(|| u.attributes().find(|a| a.name() == "href" && a.namespace() == Some(XLINK_NS)))?;
+    Some(svgtypes::IRI::from_str(link.value()).ok()?.0)
+}
+
 /// What a `<use>` shows: nothing, the element it refers to with all it holds, or only that
 /// element (a `<use>` whose own reference leads back to the `<use>` showing it).
 enum Shows<'a, 'i> {
@@ -392,12 +401,7 @@ impl<'a, 'i> Measure<'a, 'i> {
 
     /// The element `<use>` `u` refers to, as usvg resolves it.
     fn target(&self, u: XNode<'a, 'i>) -> Option<XNode<'a, 'i>> {
-        let link = u
-            .attributes()
-            .find(|a| a.name() == "href" && a.namespace().is_none())
-            .or_else(|| u.attributes().find(|a| a.name() == "href" && a.namespace() == Some(XLINK_NS)))?;
-        let id = svgtypes::IRI::from_str(link.value()).ok()?.0;
-        self.ids.get(id).copied()
+        self.ids.get(shown_id(u)?).copied()
     }
 
     /// What `<use>` `u` shows: see the module docs.
