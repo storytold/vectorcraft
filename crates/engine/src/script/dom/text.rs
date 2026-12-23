@@ -1606,6 +1606,7 @@ fn with_fonts<T>(h: &Host, f: impl FnOnce(&mut Vec<(String, String)>) -> T) -> T
     let mut fonts = h.dom.text.fonts.borrow_mut();
     let list = fonts.get_or_insert_with(|| {
         let db = vectorcraft_text::FontDb::global();
+        let _fonts = crate::cmd::compositefonts::lend_active(&h.session.borrow(), db);
         let mut v = Vec::new();
         for family in db.menu_family_list().iter() {
             for style in db.styles(family) {
@@ -1692,7 +1693,9 @@ fn font_style(h: &Host, a: &[Data]) -> Answer {
 /// installed.
 fn font_name(h: &Host, a: &[Data]) -> Answer {
     let (family, style) = font_of(h, arg(a, 0))?;
-    let face = vectorcraft_text::FontDb::global().face(&family, &style);
+    let db = vectorcraft_text::FontDb::global();
+    let _fonts = crate::cmd::compositefonts::lend_active(&h.session.borrow(), db);
+    let face = db.face(&family, &style);
     Ok(text(face.map_or_else(|| format!("{family}-{style}").replace(' ', ""), |f| f.postscript_name())))
 }
 
