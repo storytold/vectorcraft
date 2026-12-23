@@ -1481,6 +1481,25 @@ fn each_copy_of_a_shaper_group_carries_the_shadow_listed_before_the_transform() 
     assert_eq!(shaper_leftovers(&b, 250), 0, "baked");
 }
 
+/// A group or Shaper group with a linked opacity mask keeps the shadow listed before its copying
+/// Transform effect, and it paints once around all the copies. With the mask unlinked, each copy
+/// carries the shadow.
+#[test]
+fn a_linked_opacity_mask_keeps_one_shadow_around_a_groups_copies() {
+    let effects = || vec![shadow(10.0, 0.0, 4.0), transform(json!({"moveH": 100, "copies": 2}))];
+    for (name, g) in [("group", group(255, vec![square(256, vec![])], effects())), ("Shaper group", shaper(250, effects()))] {
+        for (linked, outer, shadows) in [(true, 2, 1), (false, 1, 3)] {
+            let mut g = g.clone();
+            let mask = vectorcraft_doc::OpacityMask { linked, ..vectorcraft_doc::OpacityMask::new(square(260, vec![]), true) };
+            g.extras_mut().mask = Some(Box::new(mask));
+            assert_eq!(crate::outer_effects(&g).len(), outer, "{name}, linked {linked}");
+            let art = crate::evaluate_container(None, &g).unwrap();
+            assert_eq!(raster_effects(&art.appearance.effects).len(), usize::from(linked), "{name}, linked {linked}: around the copies");
+            assert_eq!(shadows_in(&art).len(), shadows, "{name}, linked {linked}");
+        }
+    }
+}
+
 /// The evaluated art of a Shaper group with no raster effect holds only what is drawn and is no
 /// Shaper group, so its bounds take in every copy, the lowest included, and a fill of the group's
 /// own that lies below its contents. That fill paints the geometry of the original shapes as well
