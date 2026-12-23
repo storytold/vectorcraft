@@ -1485,3 +1485,25 @@ fn a_filled_and_stroked_line_too_long_to_write_as_text_is_drawn_as_outlines() {
     let outlined = ink(&import_as(&pdf(&d, true).bytes, TextAs::Outlines));
     assert!(drawn.width() > outlined.width() * 0.99, "{drawn:?} against {outlined:?}");
 }
+
+/// The see-through fill of a line real text leaves out is drawn as outlines too, not lost: a fill
+/// of the object's own that the characters' text would stand in for.
+#[test]
+fn a_see_through_line_too_long_to_write_as_text_keeps_its_fill() {
+    let mut d = fill_under_stroke(vec![unpainted(&"H".repeat(16_000), 100_000.0)], 100_000.0, 1e-4, 1.0);
+    let id = d.layers[0].children().unwrap()[0].id;
+    if let vectorcraft_doc::AppearanceItem::Fill(f) = &mut d.node_mut(id).unwrap().appearance.items[0] {
+        f.opacity = 0.5;
+    }
+    let filled = |outline_text| {
+        let mut widths = vec![];
+        import_as(&pdf(&d, outline_text).bytes, TextAs::Outlines).walk(|n| {
+            if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && n.appearance.fill().is_some() {
+                widths.extend(n.geometric_bounds().map(|b| b.width()));
+            }
+        });
+        widths.into_iter().fold(0.0, f64::max)
+    };
+    let (drawn, outlined) = (filled(false), filled(true));
+    assert!(outlined > 400.0 && drawn > outlined * 0.99, "{drawn} against {outlined}");
+}
