@@ -153,22 +153,24 @@ fn answer_writing(app: &VectorcraftApp) -> Option<u64> {
     app.closing.as_ref().and_then(|c| c.saving).filter(|uid| app.background.writes_for(*uid))
 }
 
-/// Whether the close in progress, which waits for a save, already closes what `subject` closes.
-fn covered(app: &VectorcraftApp, subject: Subject) -> bool {
+/// Whether the close in progress, which waits for a save of document `doc` or asks about it, already
+/// closes what `subject` closes.
+fn covered(app: &VectorcraftApp, subject: Subject, doc: Option<u64>) -> bool {
     app.closing.as_ref().is_some_and(|c| {
-        c.saving.is_some()
+        doc.is_some()
             && match c.then {
                 Then::Quit | Then::QuitNow => true,
                 Then::CloseAll => subject.0.scope() == CloseScope::Close,
-                Then::Close => subject.1.is_some() && subject.1 == c.saving,
+                Then::Close => subject.1 == doc,
             }
     })
 }
 
 /// Puts the close `subject` off while the files it follows, or the Save answer of a close before it,
 /// are still being written → its reply. A control client waits for the files first, and the close
-/// before it goes on.
+/// before it goes on. When that one then asks about unsaved changes, this one follows the answer.
 fn put_off(app: &mut VectorcraftApp, subject: Subject) -> Option<Value> {
+    let mut asked = None;
     if background::answers_client(app) {
         let answered = answer_writing(app);
         if writing(app, subject) || answered.is_some() {
@@ -176,19 +178,18 @@ fn put_off(app: &mut VectorcraftApp, subject: Subject) -> Option<Value> {
         }
         if let Some(uid) = answered {
             finish_save(app, uid);
-            // The close before it asks about a document again (edited since), or about the next one.
-            if app.closing.as_ref().is_some_and(|closing| closing.saving.is_none()) {
-                return Some(json!({ "pending": KIND }));
-            }
+            // The document was edited since, or Close All or Quit goes on with the next one.
+            asked = app.closing.as_ref().is_some_and(|closing| closing.saving.is_none()).then_some(uid);
         }
-        if !writing(app, subject) {
+        if asked.is_none() && !writing(app, subject) {
             return None;
         }
     }
-    if !writing(app, subject) && (subject.0 == Then::QuitNow || answer_writing(app).is_none()) {
+    if asked.is_none() && !writing(app, subject) && (subject.0 == Then::QuitNow || answer_writing(app).is_none()) {
         return None;
     }
-    let covered = covered(app, subject);
+    let doc = asked.or_else(|| app.closing.as_ref().and_then(|closing| closing.saving));
+    let covered = covered(app, subject, doc);
     let waiting = &mut app.close_waits;
     match subject {
         _ if covered => {}
@@ -203,7 +204,7 @@ fn put_off(app: &mut VectorcraftApp, subject: Subject) -> Option<Value> {
     if let Some(ctx) = &app.ui_ctx {
         ctx.request_repaint();
     }
-    Some(json!({ "pending": SAVING }))
+    Some(json!({ "pending": if asked.is_some() { KIND } else { SAVING } }))
 }
 
 /// Whether the window's close waits for files still being written: Quit goes on once they are.
@@ -574,6 +575,10 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     // Closed from outside: the same as Cancel.
     let (answer, all) = result.ok().map_or((CloseAnswer::Cancel, false), |a| (a.answer, a.apply_to_all));
     let step = if all { closing.guard.answer_all(answer) } else { closing.guard.answer(answer) };
+    if answer == CloseAnswer::Cancel {
+        // A Close All or Quit that follows this answer would ask about the document again.
+        app.close_waits.all = None;
+    }
     advance(app, closing, step);
     ctx.request_repaint();
 }

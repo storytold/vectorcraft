@@ -540,24 +540,81 @@ fn a_save_answer_asks_again_about_a_later_edit() {
     }
 }
 
-/// A control client's close that finds that question replies that it is open, and the question's answer counts.
+/// A control client's close or Quit that finds that question replies that it is open, and follows its answer.
 #[test]
 fn a_control_close_leaves_the_question_about_a_later_edit_open() {
-    let (mut app, held, _) = answered_save("file.close");
+    for command in ["file.close", "app.quit"] {
+        let (mut app, held, _) = answered_save("file.close");
+        rect(&mut app);
+        held.open();
+        app.ui.answering_control = true;
+        let r = app.run(command, json!({})).unwrap();
+        app.ui.answering_control = false;
+        assert_eq!(r, json!({"pending": crate::unsaved::KIND}), "{command}");
+        frame(&mut app);
+        assert!(asks_to_save(&app), "{command}");
+        answer(&mut app, CloseAnswer::DontSave);
+        frame(&mut app);
+        frame(&mut app);
+        assert!(uids(&app).is_empty(), "{command}: {}", app.ui.status);
+        assert_eq!(app.quits(), command == "app.quit");
+    }
+}
+
+/// Cancel in that question also ends the Quit that follows it.
+#[test]
+fn canceling_the_question_ends_the_quit_that_follows_it() {
+    let (mut app, held, saving) = answered_save("file.close");
     rect(&mut app);
     held.open();
     app.ui.answering_control = true;
-    let r = app.run("file.close", json!({})).unwrap();
+    app.run("app.quit", json!({})).unwrap();
     app.ui.answering_control = false;
-    assert_eq!(r, json!({"pending": crate::unsaved::KIND}));
     frame(&mut app);
-    assert!(asks_to_save(&app));
-    answer(&mut app, CloseAnswer::DontSave);
+    answer(&mut app, CloseAnswer::Cancel);
     frame(&mut app);
-    assert!(uids(&app).is_empty(), "{}", app.ui.status);
+    frame(&mut app);
+    assert!(!asks_to_save(&app) && !app.quits(), "{}", app.ui.status);
+    assert_eq!(uids(&app), [saving]);
 }
 
-/// So does an edit that a Shape Builder merge still being computed makes.
+/// A Save asked for after a revert is made, also when the same Save waited since before it.
+#[test]
+fn a_save_after_a_revert_is_not_taken_for_the_one_before_it() {
+    let (mut app, held, files, _) = modified();
+    app.run("file.save", json!({})).unwrap();
+    for queued in 1..3 {
+        rect(&mut app);
+        app.run("file.save", json!({})).unwrap();
+        assert_eq!(app.background.queued_labels().count(), queued);
+        app.session.doc_mut().unwrap().reverts = 1;
+    }
+    release(&mut app, &held);
+    background::wait_all(&mut app);
+    assert_eq!(written(&files), [A, A, A], "the save before the revert is not made: {}", app.ui.status);
+}
+
+/// A save that waited does not write a document that was reverted since to the file it was asked for.
+#[test]
+fn a_queued_save_does_not_write_a_reverted_document() {
+    for command in ["file.save", "file.saveAs"] {
+        let gate = Gate::default();
+        let (mut app, files) = app(gate.clone());
+        start_save(&mut app, A);
+        rect(&mut app);
+        assert_eq!(app.run(command, json!({"path": B})).unwrap()["queued"], true, "{command}");
+        app.session.doc_mut().unwrap().reverts += 1;
+        release(&mut app, &gate);
+        assert_eq!(written(&files), [A], "{command}");
+        assert_eq!(app.ui.status, crate::io::save::REVERTED, "{command}");
+        // The next save starts.
+        app.run(command, json!({"path": B})).unwrap();
+        background::wait_until(&mut app, |_| false);
+        assert_eq!(written(&files), [A, B], "{command}: {}", app.ui.status);
+    }
+}
+
+/// An edit that a Shape Builder merge still being computed makes counts as made after the Save answer.
 #[test]
 fn a_save_answer_asks_again_about_a_merge_still_computed() {
     use vectorcraft_tools::{PointerEvent, PointerKind};

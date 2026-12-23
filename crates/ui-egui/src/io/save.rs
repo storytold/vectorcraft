@@ -1006,8 +1006,10 @@ fn start_flow(app: &mut VectorcraftApp, first: &SavePlan, s: Start<'_>) -> Resul
             let Start { mode, params, ask_options, target, retry, name, retrying, .. } = s;
             let (params, directory) = (params.clone(), document.directory);
             let label = format!("Saving {}", own.as_deref().map_or_else(|| name.clone(), |path| fileio::file_name(&path.to_string_lossy())));
-            let key = format!("{mode:?} {target:?} {params}");
+            let reverts = reverts(app);
+            let key = format!("{mode:?} {target:?} {reverts} {params}");
             return background::queue_once(app, Waits::Document, background::Kind::Save, label, key, move |app| {
+                not_reverted(app, reverts)?;
                 let first = plan(app, mode, &acknowledged(&params))?;
                 start_flow(app, &first, Start { mode, params: &params, ask_options, target, retry, name, directory, retrying })
             });
@@ -2218,17 +2220,24 @@ fn prepare_save(app: &mut VectorcraftApp, plan: SavePlan) -> vectorcraft_engine:
     Ok((job, draft_note))
 }
 
-/// [`write_plan`] from the background queue. The save flow of document `uid` that waits for this
-/// write, if any, ends when the write fails to start.
-fn write_queued(
-    app: &mut VectorcraftApp,
-    uid: u64,
-    plan: SavePlan,
-    again: (&'static str, Value),
-    retry: Option<super::read_only_save::Retry>,
-    automatic: bool,
-) -> Result<Value, String> {
-    let r = write_plan(app, plan, again, retry, automatic);
+/// What the status bar says when a document was reverted while its save waited in the background queue.
+pub(crate) const REVERTED: &str = "The document was reverted before its save started, so the save was canceled";
+
+/// How many times the document in front was reverted.
+fn reverts(app: &VectorcraftApp) -> u64 {
+    app.session.active().map_or(0, |st| st.reverts)
+}
+
+/// Refuses a save asked for when the document in front had been reverted `then` times, if it was reverted since:
+/// the changes the save was asked for are gone.
+fn not_reverted(app: &VectorcraftApp, then: u64) -> Result<(), String> {
+    if reverts(app) == then { Ok(()) } else { Err(REVERTED.into()) }
+}
+
+/// Runs `write` ([`write_plan`]) from the background queue. The save flow of document `uid` that waits for
+/// this write, if any, ends when the write fails to start.
+fn write_queued(app: &mut VectorcraftApp, uid: u64, write: impl FnOnce(&mut VectorcraftApp) -> Result<Value, String>) -> Result<Value, String> {
+    let r = write(app);
     #[cfg(not(target_arch = "wasm32"))]
     if writes(app, uid) && !app.background.has_flow(uid) {
         return settle(app, uid, r);
@@ -2285,8 +2294,13 @@ fn write_plan(
         let label = format!("Saving {}", plan.path.as_deref().map_or_else(|| plan.name.clone(), fileio::file_name));
         #[cfg(not(target_arch = "wasm32"))]
         let flow = writes(app, uid) && !app.background.has_flow(uid);
-        let reply =
-            background::queue(app, Waits::Document, background::Kind::Save, label, move |app| write_queued(app, uid, plan, again, retry, automatic))?;
+        let reverts = reverts(app);
+        let reply = background::queue(app, Waits::Document, background::Kind::Save, label, move |app| {
+            write_queued(app, uid, |app| {
+                not_reverted(app, reverts)?;
+                write_plan(app, plan, again, retry, automatic)
+            })
+        })?;
         #[cfg(not(target_arch = "wasm32"))]
         if flow {
             app.background.queued_flow();
