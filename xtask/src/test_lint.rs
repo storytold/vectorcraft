@@ -143,6 +143,12 @@
 //!   cover those imports and every line of the function that rewrites the file.
 //! - `clock-step`: test code that moves a `SystemTime` by a duration that is not a whole number of
 //!   100 ns steps, which Windows rounds down ([`clock_step`]).
+//! - `deep-stack`: a test that nests its input 200 levels deep or more on the stack its thread
+//!   happens to have ([`deep_stack`]).
+//! - `link-time`: a comparison of two whole documents that each link a file the test has just
+//!   written: a link read within 2 s of the write keeps no file time ([`link_time`]).
+//! - `path-word`: an assertion that looks for a word in a status or an error, when the path of the
+//!   test's temporary folder can hold that word ([`path_word`]).
 //! - `shared-folder`: two tests of a file that use one folder under the system temporary folder,
 //!   when one of them removes it ([`shared_process`]).
 //! - `shared-color`: a unit test that assigns a document color profile or changes Color Settings in
@@ -186,11 +192,15 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 mod clock_step;
+mod deep_stack;
 mod default_swatch;
 mod document_date;
 mod export_date;
 mod font_scan;
+mod link_time;
 mod os_paths;
+mod path_word;
+mod reach;
 mod render_origin;
 mod shared_process;
 mod shared_state;
@@ -264,6 +274,9 @@ pub enum Rule {
     VerbatimPath,
     StampRace,
     ClockStep,
+    DeepStack,
+    LinkTime,
+    PathWord,
     SharedFolder,
     SharedColor,
     DocumentDate,
@@ -274,7 +287,7 @@ pub enum Rule {
 }
 
 impl Rule {
-    pub const ALL: [Rule; 30] = [
+    pub const ALL: [Rule; 33] = [
         Rule::AllUnguarded,
         Rule::OnlyWeak,
         Rule::SelfCompare,
@@ -298,6 +311,9 @@ impl Rule {
         Rule::VerbatimPath,
         Rule::StampRace,
         Rule::ClockStep,
+        Rule::DeepStack,
+        Rule::LinkTime,
+        Rule::PathWord,
         Rule::SharedFolder,
         Rule::SharedColor,
         Rule::DocumentDate,
@@ -332,6 +348,9 @@ impl Rule {
             Rule::VerbatimPath => "verbatim-path",
             Rule::StampRace => "stamp-race",
             Rule::ClockStep => "clock-step",
+            Rule::DeepStack => "deep-stack",
+            Rule::LinkTime => "link-time",
+            Rule::PathWord => "path-word",
             Rule::SharedFolder => "shared-folder",
             Rule::SharedColor => "shared-color",
             Rule::DocumentDate => "document-date",
@@ -377,6 +396,13 @@ impl Rule {
             Rule::ClockStep => {
                 "step a `SystemTime` by a whole multiple of 100 ns (`Duration::from_nanos(100)`): Windows counts it in 100 ns steps and drops the rest"
             }
+            Rule::DeepStack => {
+                "run the walk on a thread with an explicit `stack_size`: the runner sets a test thread's stack, and frames are larger on Windows"
+            }
+            Rule::LinkTime => {
+                "give each file an old modification time (`set_modified`) before the test links it: a link read within 2 s of the write keeps no time"
+            }
+            Rule::PathWord => "compare the whole text, or look for a phrase of the message that the folder's path does not hold",
             Rule::SharedFolder => {
                 "give each test a folder of its own (`vectorcraft_testkit::TempDir`, or another name): `cargo test` runs the tests of a crate side by side"
             }
@@ -2720,6 +2746,9 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(stamp_race_hits(&file, inherited_cfgs));
     hits.extend(os_paths::hits(&file, inherited_cfgs));
     hits.extend(clock_step::hits(&file, inherited_cfgs));
+    hits.extend(deep_stack::hits(&file));
+    hits.extend(link_time::hits(&file));
+    hits.extend(path_word::hits(&file));
     hits.extend(default_swatch::hits(&file));
     hits.extend(shared_process::hits(&file, inherited_cfgs));
     hits.extend(document_date::hits(&file));
@@ -2748,62 +2777,67 @@ fn executed(m: &[u8], tests: &[TestFn]) -> Vec<u8> {
                 blank(&mut out, at, close + 1);
             }
         }
-        // Only a `let` statement, not the pattern of an `if let` or `while let`. Statements are
-        // judged last first, and mentions are looked up in the code kept so far, so a call made
-        // only inside a closure that never runs (`let _ = || run();`) does not keep `run`.
-        let statements: Vec<usize> = words(m, b"let", t.open, t.close)
-            .into_iter()
-            .filter(|&at| m[..at].trim_ascii_end().last().is_some_and(|c| matches!(c, b'{' | b';' | b'}')))
-            .collect();
-        for at in statements.into_iter().rev() {
-            // Non-ASCII letters (`_vérifier`) are part of the name, and Unicode whitespace is not.
-            let (name, name_end) = name_at(m, at + 3);
-            let name_end = name_end.min(t.close);
-            let eq = skip_ws(m, name_end);
-            if name_end == name || m.get(eq) != Some(&b'=') || m.get(eq + 1) == Some(&b'=') {
-                continue;
-            }
-            let wild = &m[name..name_end] == b"_";
-            let mut value = skip_ws(m, eq + 1);
-            let end = statement_end(m, at);
-            // Parentheses around the whole value (`(|| { … })`) do not call it; `(|| { … })()` does.
-            let mut limit = end;
-            // A tuple (`(|| (), { … })`) evaluates each element, so only one grouped expression is
-            // unwrapped.
-            while m.get(value) == Some(&b'(') {
-                match matching(m, value) {
-                    Some(close) if skip_ws(m, close + 1) == limit && !tuple_parts(&m[value + 1..close]) => {
-                        limit = close;
-                        value = skip_ws(m, value + 1);
-                    }
-                    _ => break,
-                }
-            }
-            let is_async = m[value..].starts_with(b"async") && !m.get(value + 5).copied().is_some_and(is_ident);
-            if is_async {
-                value = skip_ws(m, value + 5);
-            }
-            if m[value..].starts_with(b"move") && !m.get(value + 4).copied().is_some_and(is_ident) {
-                value = skip_ws(m, value + 4);
-            }
-            // A closure (`|…| …`, `async |…| …`, `async move |…| …`) runs only when called. An async
-            // block is dropped when it is the whole value; `async { … }.await` runs it.
-            let closure = m.get(value) == Some(&b'|');
-            let unrun =
-                closure || (is_async && m.get(value) == Some(&b'{') && matching(m, value).is_some_and(|close| skip_ws(m, close + 1) == limit));
-            // A value bound to `_` is dropped; one bound to a name the rest of the test never
-            // mentions is never called or awaited.
-            // Calling an async closure only makes a future, so one whose futures are all dropped
-            // never runs either.
-            let dropped = wild
-                || words(&out, &m[name..name_end], end, t.close).is_empty()
-                || (is_async && closure && futures_dropped(&out, &m[name..name_end], end, t.close));
-            if unrun && dropped && end < t.close {
-                blank(&mut out, at, end + 1);
-            }
-        }
+        blank_unrun(m, &mut out, (t.open, t.close));
     }
     out
+}
+
+/// Replaces the statements of the function body `m[open..close]` that bind a closure or an async
+/// block nothing runs by spaces in `out`, a copy of `m` in which more can be blank already.
+fn blank_unrun(m: &[u8], out: &mut [u8], (open, body_close): (usize, usize)) {
+    // Only a `let` statement, not the pattern of an `if let` or `while let`. Statements are
+    // judged last first, and mentions are looked up in the code kept so far, so a call made
+    // only inside a closure that never runs (`let _ = || run();`) does not keep `run`.
+    let statements: Vec<usize> = words(m, b"let", open, body_close)
+        .into_iter()
+        .filter(|&at| m[..at].trim_ascii_end().last().is_some_and(|c| matches!(c, b'{' | b';' | b'}')))
+        .collect();
+    for at in statements.into_iter().rev() {
+        // Non-ASCII letters (`_vérifier`) are part of the name, and Unicode whitespace is not.
+        let (name, name_end) = name_at(m, at + 3);
+        let name_end = name_end.min(body_close);
+        let eq = skip_ws(m, name_end);
+        if name_end == name || m.get(eq) != Some(&b'=') || m.get(eq + 1) == Some(&b'=') {
+            continue;
+        }
+        let wild = &m[name..name_end] == b"_";
+        let mut value = skip_ws(m, eq + 1);
+        let end = statement_end(m, at);
+        // Parentheses around the whole value (`(|| { … })`) do not call it; `(|| { … })()` does.
+        let mut limit = end;
+        // A tuple (`(|| (), { … })`) evaluates each element, so only one grouped expression is
+        // unwrapped.
+        while m.get(value) == Some(&b'(') {
+            match matching(m, value) {
+                Some(close) if skip_ws(m, close + 1) == limit && !tuple_parts(&m[value + 1..close]) => {
+                    limit = close;
+                    value = skip_ws(m, value + 1);
+                }
+                _ => break,
+            }
+        }
+        let is_async = m[value..].starts_with(b"async") && !m.get(value + 5).copied().is_some_and(is_ident);
+        if is_async {
+            value = skip_ws(m, value + 5);
+        }
+        if m[value..].starts_with(b"move") && !m.get(value + 4).copied().is_some_and(is_ident) {
+            value = skip_ws(m, value + 4);
+        }
+        // A closure (`|…| …`, `async |…| …`, `async move |…| …`) runs only when called. An async
+        // block is dropped when it is the whole value; `async { … }.await` runs it.
+        let closure = m.get(value) == Some(&b'|');
+        let unrun = closure || (is_async && m.get(value) == Some(&b'{') && matching(m, value).is_some_and(|close| skip_ws(m, close + 1) == limit));
+        // A value bound to `_` is dropped; one bound to a name the rest of the body never
+        // mentions is never called or awaited.
+        // Calling an async closure only makes a future, so one whose futures are all dropped
+        // never runs either.
+        let dropped = wild
+            || words(out, &m[name..name_end], end, body_close).is_empty()
+            || (is_async && closure && futures_dropped(out, &m[name..name_end], end, body_close));
+        if unrun && dropped && end < body_close {
+            blank(out, at, end + 1);
+        }
+    }
 }
 
 /// Whether every mention of the async closure `name` in `m[from..to]` calls it and drops the
@@ -5957,13 +5991,14 @@ fn top_level_contains(s: &str, pat: &str) -> bool {
     !top_level_at(s, pat).is_empty()
 }
 
-/// The byte offsets where `pat` starts in `s` outside every bracket.
+/// The byte offsets where `pat` starts in `s` outside every bracket, without overlaps (`a &&&b` holds
+/// one `&&`).
 fn top_level_at(s: &str, pat: &str) -> Vec<usize> {
     let (s, pat) = (s.as_bytes(), pat.as_bytes());
     let mut depth = 0i32;
-    let mut found = vec![];
+    let mut found: Vec<usize> = vec![];
     for (i, c) in s.iter().enumerate() {
-        if depth == 0 && s[i..].starts_with(pat) {
+        if depth == 0 && s[i..].starts_with(pat) && found.last().is_none_or(|last| last + pat.len() <= i) {
             found.push(i);
         }
         depth += match c {
