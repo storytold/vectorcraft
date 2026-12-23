@@ -1182,6 +1182,11 @@ impl WarpedType {
         if !matches!(text.kind, NodeKind::Text(_)) || !text.appearance.items.is_empty() || !text.appearance.effects.is_empty() {
             return false;
         }
+        // It can also keep transparency of its own, which the look, drawn apart from it, doesn't have.
+        let transparency = |n: &Node| (n.opacity, n.blend, n.isolate, n.knockout_shape);
+        if transparency(text) != transparency(look) {
+            return false;
+        }
         let (mut plain, mut look) = (text.clone(), look.clone());
         // The type's opacity mask is the live type's too, so neither is drawn with it.
         if plain.extras().mask.is_some() {
@@ -1614,17 +1619,22 @@ mod tests {
         }
     }
 
-    /// The look stays beside plain type where it draws an unbroken stroke, where no check is left
-    /// and where the type's frame is threaded. Only the first is drawn to compare it.
+    /// The look stays beside plain type where it draws an unbroken stroke, where no check is left,
+    /// where the type's frame is threaded and where the type has an opacity that the look doesn't.
+    /// Only the first is drawn to compare it.
     #[test]
     fn type_with_aligned_dashes_keeps_a_look_it_does_not_replace() {
         let dashes = || Some(aligned(vec![6.0, 4.0]));
-        for (drawn, checks, threaded, left) in [(None, 1, false, 0), (dashes(), 0, false, 0), (dashes(), 1, true, 1)] {
+        for (drawn, checks, threaded, opacity, left) in
+            [(None, 1, false, 1.0, 0), (dashes(), 0, false, 1.0, 0), (dashes(), 1, true, 1.0, 1), (dashes(), 1, false, 0.3, 1)]
+        {
             let (mut doc, mut warped) = dashed_type(false, true, drawn);
             warped.dash_checks = checks;
+            let text = doc.layers[0].children().unwrap()[1].id;
+            doc.node_mut(text).unwrap().opacity = opacity;
             let kept: Vec<(NodeId, usize)> = doc.layers[0].children().unwrap().iter().map(|n| (n.id, 0)).collect();
-            assert_eq!(settled(&mut doc, &mut warped, threaded), (0, kept, 0), "{checks} {threaded}");
-            assert_eq!(warped.dash_checks, left, "{checks} {threaded}");
+            assert_eq!(settled(&mut doc, &mut warped, threaded), (0, kept, 0), "{checks} {threaded} {opacity}");
+            assert_eq!(warped.dash_checks, left, "{checks} {threaded} {opacity}");
         }
     }
 
