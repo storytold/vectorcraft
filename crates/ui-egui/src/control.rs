@@ -435,7 +435,8 @@ impl Hiding {
 /// ([`unreadable_path_like`]) or held by a path param, a relative one too, each as a hidden library id
 /// (`loaded/<path>`) with `loaded/<file name>` shown. A param is a path param as the command it is
 /// for reads it ([`ParamsPlace`]: `engine.execute`'s `params`, a `command.batch` step's and a
-/// recorded step's), so a web link or an export's folder grouping is not one. A reply hides them as
+/// recorded step's), and a dialog field's `value` as its `field` names it ([`sent_name`]), so a web
+/// link or an export's folder grouping is not one. A reply hides them as
 /// it hides a hidden library's path, with that file name also for a hidden library shown as
 /// `loaded/<file name> (2)`, so that it reads the same whether or not a library was loaded from one
 /// of them.
@@ -443,10 +444,27 @@ fn sent_paths(v: &Value, out: &mut Vec<(String, String)>) {
     collect_sent_paths(v, ParamsPlace::top(None), false, out);
 }
 
+/// The param key that tells what member `key` of `fields`, an object a request sent, holds: `key`, or
+/// for the `value` of a dialog field (`{field, value}`, `ui.dialog.set`) the name of that field.
+fn sent_name<'a>(fields: &'a serde_json::Map<String, Value>, key: &'a str) -> &'a str {
+    if key == "value" { fields.get("field").and_then(Value::as_str).unwrap_or(key) } else { key }
+}
+
+/// Is `s` a web link: a URL (`<scheme>://…`) other than a `file:` one? One letter before the `:` is a
+/// drive. A path param may hold a link, as the JavaScript Files dialog's `file` does.
+fn web_link(s: &str) -> bool {
+    s.trim_start().split_once("://").is_some_and(|(scheme, _)| {
+        scheme.len() > 1
+            && !scheme.eq_ignore_ascii_case("file")
+            && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            && scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    })
+}
+
 /// [`sent_paths`] on `v`, found at `place`, which a path param holds when `path_param` is set.
 fn collect_sent_paths(v: &Value, place: ParamsPlace, path_param: bool, out: &mut Vec<(String, String)>) {
     fn add(s: &str, path_param: bool, out: &mut Vec<(String, String)>) {
-        if !unreadable_path_like(s) && !(path_param && !readable_value(s)) {
+        if !unreadable_path_like(s) && !(path_param && !web_link(s) && !readable_value(s)) {
             return;
         }
         // A URL that names another host as the path after its scheme (`//host/share/…`).
@@ -476,7 +494,7 @@ fn collect_sent_paths(v: &Value, place: ParamsPlace, path_param: bool, out: &mut
             let carried = ParamsPlace::carried(fields);
             for (key, item) in fields {
                 add(key, false, out);
-                let (below, location) = place.member(key, carried);
+                let (below, location) = place.member(sent_name(fields, key), carried);
                 collect_sent_paths(item, below, location.is_some(), out);
             }
         }
@@ -1441,7 +1459,7 @@ fn written_paths(v: &Value, place: ParamsPlace, path_param: bool, out: &mut Vec<
         Value::Object(fields) => {
             let carried = ParamsPlace::carried(fields);
             for (key, item) in fields {
-                let (below, location) = place.member(key, carried);
+                let (below, location) = place.member(sent_name(fields, key), carried);
                 written_paths(item, below, location.is_some(), out);
             }
         }

@@ -392,6 +392,92 @@ fn recorded_steps_filter_only_unreadable_locations() {
     assert_eq!(filtered, want);
 }
 
+/// Under a read root, a recorded step loses the relative paths outside it that `dxf.xrefPaths` gives by
+/// the names of the external references, also inside a `command.batch` step, and keeps those inside it.
+#[test]
+fn recorded_steps_leave_out_unreadable_xref_paths() {
+    let base = crate::tests_folder::Folder::new("recorded-xrefs");
+    let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[&*base], &[]).unwrap();
+    let inside = base.join("rooms.dxf").to_string_lossy().into_owned();
+    let dxf = json!({"fit": true, "xrefPaths": {"Plan": "private/plan.dxf", "folder": "private/folder.dxf", "Rooms": inside}});
+    let mut place = json!({"path": inside, "dxf": dxf});
+    let mut batch = json!({"commands": [{"command": "document.open", "params": place}]});
+    vectorcraft_engine::file_access::confine(roots.as_ref(), || {
+        super::leave_out_unreadable_step("file.place", place.as_object_mut().unwrap());
+        super::leave_out_unreadable_step("command.batch", batch.as_object_mut().unwrap());
+    });
+    let want = json!({"path": inside, "dxf": {"fit": true, "xrefPaths": {"Rooms": inside}}});
+    assert_eq!(place, want);
+    assert_eq!(batch, json!({"commands": [{"command": "document.open", "params": want}]}));
+}
+
+/// A relative path outside the read root that a request gives in `dxf.xrefPaths` is hidden in its
+/// reply as one under `path` is.
+#[test]
+fn a_reply_hides_the_xref_paths_the_request_sent() {
+    let sent = json!({"command": "document.open", "params": {"dxf": {"xrefPaths": {"Plan": "private/plan.dxf"}}}});
+    let mut reply = json!({"error": "can't read private/plan.dxf"});
+    let base = crate::tests_folder::Folder::new("sent-xrefs");
+    let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[&*base], &[]).unwrap();
+    vectorcraft_engine::file_access::confine(roots.as_ref(), || super::Hiding::default().hide(&mut reply, &sent));
+    assert_eq!(reply["error"], "can't read plan.dxf");
+}
+
+/// The `value` a request gives a dialog's path field counts as that field's param, alone or in a
+/// `fields` list: its relative paths outside the read root are hidden, also as the absolute paths the
+/// dialog keeps, and those inside the write roots count among the paths given. The value of another
+/// field is not a path.
+#[test]
+fn a_dialog_fields_value_is_read_as_the_field_it_sets() {
+    let base = crate::tests_folder::Folder::new("dialog-xrefs");
+    let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[base.as_path()], &[base.as_path()]).unwrap();
+    let inside = base.join("rooms.dxf").to_string_lossy().into_owned();
+    let one = json!({"field": "xrefPaths", "value": {"Plan": "private/plan.dxf", "Rooms": inside}});
+    let list = json!({"fields": [{"field": "layout", "value": "a/b"}, {"field": "file", "value": "private/log.txt"}]});
+    let kept = std::path::absolute("private/plan.dxf").unwrap().to_string_lossy().into_owned();
+    let mut reply = json!({"result": {"dialog": {"fields": {"xrefPaths": {"Plan": kept}}}}});
+    let (mut sent, mut given) = (Vec::new(), Vec::new());
+    vectorcraft_engine::file_access::confine(roots.as_ref(), || {
+        super::sent_paths(&list, &mut sent);
+        super::written_paths(&one, vectorcraft_engine::cmd::ParamsPlace::top(None), false, &mut given);
+        super::Hiding::default().hide(&mut reply, &one);
+    });
+    assert_eq!(sent, [("loaded/private/log.txt".to_string(), "loaded/log.txt".to_string())]);
+    assert_eq!(given, [inside]);
+    assert_eq!(reply["result"]["dialog"]["fields"]["xrefPaths"], json!({"Plan": "plan.dxf"}));
+}
+
+/// A web link under a path param or in a dialog's path field is not a path, so a reply shows it whole;
+/// a `file:` URL and a path that starts with a drive there are paths.
+#[test]
+fn a_web_link_under_a_path_param_is_not_a_sent_path() {
+    let base = crate::tests_folder::Folder::new("sent-links");
+    let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[base.as_path()], &[]).unwrap();
+    let mut sent = Vec::new();
+    vectorcraft_engine::file_access::confine(roots.as_ref(), || {
+        super::sent_paths(&json!({"field": "file", "value": "https://example.com/lib/b.js"}), &mut sent);
+        super::sent_paths(&json!({"command": "svgInteractivity.addFile", "params": {"file": "HTTPS://example.com/lib/b.js"}}), &mut sent);
+        super::sent_paths(&json!({"field": "file", "value": "FILE:///outside/root/a.js"}), &mut sent);
+        super::sent_paths(&json!({"field": "file", "value": "C://outside/c.js"}), &mut sent);
+    });
+    let names: Vec<&str> = sent.iter().map(|(_, shown)| shown.as_str()).collect();
+    assert_eq!(names, ["loaded/a.js", "loaded/c.js"], "{sent:?}");
+}
+
+/// The files `dxf.xrefPaths` gives inside the write roots count among the paths a request gave.
+#[test]
+fn xref_paths_inside_the_write_roots_are_given_paths() {
+    let base = crate::tests_folder::Folder::new("written-xrefs");
+    let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[], &[&*base]).unwrap();
+    let inside = base.join("plan.dxf").to_string_lossy().into_owned();
+    let sent = json!({"command": "document.open", "params": {"dxf": {"xrefPaths": {"Plan": inside, "Rooms": "private/rooms.dxf"}}}});
+    let mut given = Vec::new();
+    vectorcraft_engine::file_access::confine(roots.as_ref(), || {
+        super::written_paths(&sent, vectorcraft_engine::cmd::ParamsPlace::top(None), false, &mut given);
+    });
+    assert_eq!(given, [inside]);
+}
+
 /// A request's relative path outside the read root is hidden in a reply where the command it calls
 /// reads it as a file, and a web link or a key that names part of the document there is not.
 #[test]

@@ -1035,7 +1035,8 @@ the suite) keep the agent to the folders you give it:
   documents still being read; in `ui.recent_files`, the recent files; a library panel's `path` in `ui.library_panels`;
   in a recorded action's steps in `ui.action_sets`, also in a batch step's commands, the `path`, `paths`, `file`,
   `files` and `folder` params, a param whose name ends in `Path`, `Paths`, `File`, `Files` or `Folder` (`diffPath`,
-  `destinationFolder`), the entries of a list under such a param, and under any other param, as a key or in any
+  `destinationFolder`), the entries of a list under such a param, the files `dxf.xrefPaths` gives by the names of the
+  external references, and under any other param, as a key or in any
   list, an absolute path or a `file:` URL outside the roots, also with whitespace around it (any case of `file:`, `%XX` escapes decoded; a URL that
   names another host is always left out), and `~`, a path under `~` or a path that starts with `./` or `../`
   (either separator) that resolves outside the roots from the app's working folder; and the folder
@@ -1075,7 +1076,8 @@ the suite) keep the agent to the folders you give it:
   and `files` entries of a reply's result, a `command.batch` step's result included, that name the file the
   request wrote inside the write roots at the path the request gave: they stay as
   given, as for the save and export replies above. A path param (`path`, `file`,
-  `destinationFolder` and the like) counts with a relative path too. The hidden libraries' ids and paths are
+  `destinationFolder` and the like, each file `dxf.xrefPaths` gives, and the `value` of a dialog field with such a
+  name) counts with a relative path too; a web link there is not a path. The hidden libraries' ids and paths are
   matched before the paths the request sent, so a sent path written over part of a hidden library's path does not
   keep that path in the reply. A relative path is not replaced where it ends a longer path (`/work/data/icon.svg`
   keeps `data/icon.svg`), and the absolute path it reads as from the app's working folder is replaced too. Encoded file data, a base64 string under `dataBase64`,
