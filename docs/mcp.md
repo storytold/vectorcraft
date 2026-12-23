@@ -11329,10 +11329,13 @@ in front and of the groups that object is in, or only those of the groups where 
 own, which an effect gives it as above. Trap also traps the shapes that such a fill paints.
 The opacity and blend mode of a nested group or layer are on every shape it takes part as, its own fills and strokes
 included: each result painted from inside it has its opacity, multiplied by that of the member, and its blend mode when
-that is not Normal. With several groups around a member, the outermost blend mode that is not Normal applies. The blend
-modes inside a nested group with Isolate Blending do not reach the art below the results; when a group further out also
-paints a member there, the member's fills and strokes are in Normal mode, except a fill above an opaque solid fill of
-the member. An opacity mask of the nested group is not on the results.
+that is not Normal. With several groups around a member, the outermost blend mode that is not Normal applies. An
+opacity mask of the nested group is not on the results.
+The blend modes inside a member with Isolate Blending do not reach the art below the results. This applies to those of
+the fills and strokes of a path, compound path or compound shape and of their shadows and glows, and to those inside a
+nested group, type, a symbol instance or a live object. When a group around the isolated object also paints on the same
+path, the object's fills and strokes are in Normal mode, except a fill above an opaque solid fill of the object when
+neither has effects, and their shadows and glows still blend with the art below.
 Crop still cuts to the frontmost member. A nested clipping group is painted in its clipping path, and the art of
 a symbol instance is not painted. An unplaced gradient spans the whole nested group. The area of a compound shape takes
 only the paths of a member group without a Pathfinder effect, not where such a fill paints. The region that a clipping

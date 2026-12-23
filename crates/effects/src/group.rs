@@ -82,7 +82,7 @@ pub const PATHFINDER_OPTIONS_DOC: &str = options_doc!();
 /// What a Pathfinder effect combines, as a literal for `concat!`.
 macro_rules! members_doc {
     () => {
-        " (groups and layers: live Pathfinder over the members, each reshaped first by its own geometry effects and by those all its painted fills and strokes share, and a nested group or compound shape with a Pathfinder effect as the shapes that effect leaves; a nested group's own fills and strokes take part where they paint: on its members' paths before the members' own effects; each result painted from inside it has its opacity, multiplied by the member's, and its blend mode when that is not Normal, and with Isolate Blending on it the blend modes inside it do not reach the art below the results)"
+        " (groups and layers: live Pathfinder over the members, each reshaped first by its own geometry effects and by those all its painted fills and strokes share, and a nested group or compound shape with a Pathfinder effect as the shapes that effect leaves; a nested group's own fills and strokes take part where they paint: on its members' paths before the members' own effects; each result painted from inside it has its opacity, multiplied by the member's, and its blend mode when that is not Normal; the blend modes inside a member with Isolate Blending, those of its fills and strokes included, do not reach the art below the results, except those of its shadows and glows where a group around it also paints on its path)"
     };
 }
 
@@ -521,14 +521,19 @@ fn instance_art(doc: Option<&Document>, art: &Node, hook: OutlineHook, nodes: &S
 }
 
 /// `l`, a path drawn inside `n`: its opacity multiplied by `n`'s, and `n`'s blend mode when it is
-/// not Normal. When `n` isolates its blending, that of `l` and of its fills and strokes does not
-/// reach the art below `n`.
+/// not Normal. When `n` isolates its blending, that of `l`, of its fills and strokes and of their
+/// shadows and glows does not reach the art below `n`.
 fn within(l: &mut Node, n: &Node) {
     if n.isolate {
         l.blend = BlendMode::Normal;
-        l.isolate |= l.blends_through();
+        l.isolate |= l.blends_through() || l.appearance.items.iter().any(shades);
     }
     drawn_in(l, n.opacity, n.blend);
+}
+
+/// Does `item` paint with a shadow or glow in a blend mode other than Normal?
+fn shades(item: &AppearanceItem) -> bool {
+    paints(item) && crate::raster_effects(item.effects()).iter().any(|fx| fx.mode().is_some_and(|m| m != BlendMode::Normal))
 }
 
 /// Give `art`, the art of an object whose opacity and blend mode [`leaves`] puts on each path of it,
@@ -564,7 +569,8 @@ fn item_drawn_in(item: &mut AppearanceItem, opacity: f32, blend: BlendMode) {
 /// strokes `below` and `above` the ones `l` has of its own that paint. The opacity and blend mode of
 /// `l` move onto its own fills and strokes, since the group's are not drawn with them. When `l`
 /// isolates its blending, its own get Normal mode where art below `l` can show through, since one
-/// path cannot isolate them alone: only a fill above an opaque solid fill of `l` keeps its mode.
+/// path cannot isolate them alone: only a fill above an opaque solid fill of `l`, both without
+/// effects, keeps its mode. Their raster effects keep the blend modes of their own.
 fn add_paint(l: &mut Node, below: &[AppearanceItem], above: &[AppearanceItem]) {
     let mut own = std::mem::take(&mut l.appearance.items);
     own.retain(paints);
@@ -1121,7 +1127,8 @@ fn styled(src: &Node, path: PathData, outline: bool) -> Node {
         appearance = Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Default::default() };
     }
     let mut n = Node::path(src.id, path, appearance);
-    (n.opacity, n.blend, n.isolate) = (src.opacity, src.blend, src.isolate);
+    // An outline has no effects of `src` to isolate.
+    (n.opacity, n.blend, n.isolate) = (src.opacity, src.blend, src.isolate && (!outline || n.blends_through()));
     n
 }
 
