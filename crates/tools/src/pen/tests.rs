@@ -271,6 +271,115 @@ fn a_join_takes_the_nearest_end_of_the_objects_under_the_press() {
     assert_eq!(found(&[&near, &far], false), Some((1, 0, true)), "going on takes the path on top");
 }
 
+/// Of two ends at one point in an Intertwine group, a join takes the one drawn on top there: the last
+/// member, or an earlier one where a tier raises it at that point. A tier under the pointer alone does
+/// not count.
+#[test]
+fn a_join_takes_the_end_an_intertwine_tier_raises() {
+    let (end, p) = (Point::new(300.0, 400.0), Point::new(302.0, 400.0));
+    let line = |a: Point, b: Point| craft_geom::PathData::single(craft_geom::SubPath::polyline(&[a, b], false));
+    // The first member's tier covers `x`: nothing, only the end, or only the pointer.
+    for (x, raised) in [(None, false), (Some((290.0, 301.0)), true), (Some((301.0, 310.0)), false)] {
+        let (mut d, id, s) = drawing(craft_geom::SubPath::polyline(&[Point::new(10.0, 300.0), Point::new(60.0, 340.0)], false));
+        let (first, last, group) = (d.alloc_id(), d.alloc_id(), d.alloc_id());
+        let node = |id, to| vectorcraft_doc::Node::path(id, line(end, to), vectorcraft_doc::Appearance::default_art());
+        let mut lower = node(first, Point::new(380.0, 400.0));
+        if let Some((x0, x1)) = x {
+            let area = craft_geom::shapes::rectangle(craft_geom::Rect::new(x0, 390.0, x1, 410.0));
+            lower.extras_mut().intertwine = Some(Box::new(area));
+        }
+        let members = vec![std::sync::Arc::new(lower), std::sync::Arc::new(node(last, Point::new(300.0, 480.0)))];
+        d.insert(Some(d.layers[0].id), 2, Node::new(group, NodeKind::Intertwine { children: members })).unwrap();
+        let paint = paint();
+        let c = cx(&d, &s, &paint);
+        let want = if raised { first } else { last };
+        assert_eq!(open_end_at(&c, p, c.point_tol(), Some((id, 0))), Some((want, 0, true)), "a tier over {x:?}");
+    }
+}
+
+/// The tier of an Intertwine group that is a key of a blend turns with the key: of two selected
+/// members that end at one point, a join takes the one the tier raises where the canvas draws them.
+#[test]
+fn a_join_takes_the_end_a_turned_intertwine_tier_raises() {
+    let (mut d, id, mut s) = drawing(craft_geom::SubPath::polyline(&[Point::new(10.0, 300.0), Point::new(60.0, 340.0)], false));
+    let (first, last, group) = (d.alloc_id(), d.alloc_id(), d.alloc_id());
+    let end = Point::new(130.0, 100.0);
+    let node = |id, points: &[Point]| {
+        let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(points, false));
+        vectorcraft_doc::Node::path(id, path, vectorcraft_doc::Appearance::default_art())
+    };
+    let mut lower = node(first, &[end, Point::new(70.0, 100.0)]);
+    lower.extras_mut().intertwine = Some(Box::new(craft_geom::shapes::rectangle(craft_geom::Rect::new(120.0, 90.0, 140.0, 110.0))));
+    let upper = node(last, &[end, Point::new(100.0, 80.0), Point::new(70.0, 100.0), Point::new(100.0, 120.0)]);
+    let members = vec![std::sync::Arc::new(lower), std::sync::Arc::new(upper)];
+    let m = add_turned_blend_key(&mut d, Node::new(group, NodeKind::Intertwine { children: members }));
+    s.set([id, first, last]);
+    let paint = paint();
+    let c = cx(&d, &s, &paint);
+    assert_eq!(open_end_at(&c, m * end, c.point_tol(), Some((id, 0))), Some((first, 0, true)));
+}
+
+/// In an Intertwine group that is a turned key of a blend, an opaque member on top covers the end of
+/// one below, unless a tier raises that one there. The tier is where the group is stored.
+#[test]
+fn a_turned_intertwine_tier_uncovers_an_end() {
+    for raised in [false, true] {
+        let (mut d, id, s) = drawing(craft_geom::SubPath::polyline(&[Point::new(10.0, 300.0), Point::new(60.0, 340.0)], false));
+        let (line, cover, group) = (d.alloc_id(), d.alloc_id(), d.alloc_id());
+        let end = Point::new(120.0, 100.0);
+        let node = |id, path| vectorcraft_doc::Node::path(id, path, vectorcraft_doc::Appearance::default_art());
+        let mut lower = node(line, craft_geom::PathData::single(craft_geom::SubPath::polyline(&[end, Point::new(80.0, 100.0)], false)));
+        if raised {
+            lower.extras_mut().intertwine = Some(Box::new(craft_geom::shapes::rectangle(craft_geom::Rect::new(110.0, 90.0, 130.0, 110.0))));
+        }
+        let upper = node(cover, craft_geom::shapes::rectangle(craft_geom::Rect::new(70.0, 80.0, 130.0, 120.0)));
+        let members = vec![std::sync::Arc::new(lower), std::sync::Arc::new(upper)];
+        let m = add_turned_blend_key(&mut d, Node::new(group, NodeKind::Intertwine { children: members }));
+        let paint = paint();
+        let c = cx(&d, &s, &paint);
+        assert_eq!(open_end_at(&c, m * end, c.point_tol(), Some((id, 0))), raised.then_some((line, 0, true)), "raised: {raised}");
+    }
+}
+
+/// The clipping path of a group is not joined, selected or not: the join would remove it.
+#[test]
+fn a_join_leaves_a_clipping_path() {
+    let end = Point::new(300.0, 400.0);
+    for clipping in [false, true] {
+        let (mut d, id, mut s) = drawing(craft_geom::SubPath::polyline(&[Point::new(10.0, 300.0), Point::new(60.0, 340.0)], false));
+        let (path, group) = (d.alloc_id(), d.alloc_id());
+        let line = craft_geom::PathData::single(craft_geom::SubPath::polyline(&[end, Point::new(380.0, 400.0)], false));
+        let mut line = vectorcraft_doc::Node::path(path, line, vectorcraft_doc::Appearance::default_art());
+        line.set_clipping_path(clipping);
+        let children = vec![std::sync::Arc::new(line)];
+        d.insert(Some(d.layers[0].id), 2, Node::new(group, NodeKind::Group { children, clip: clipping })).unwrap();
+        s.set([id, path]);
+        let paint = paint();
+        let c = cx(&d, &s, &paint);
+        assert_eq!(open_end_at(&c, end, c.point_tol(), Some((id, 0))), (!clipping).then_some((path, 0, true)), "clipping: {clipping}");
+    }
+}
+
+/// Ends that differ by a rounding error in their distance are equally near, so the selected path's
+/// comes first.
+#[test]
+fn a_join_ignores_a_rounding_error_between_two_ends() {
+    let (mut d, id, mut s) = drawing(craft_geom::SubPath::polyline(&[Point::new(10.0, 300.0), Point::new(60.0, 340.0)], false));
+    let layer = d.layers[0].id;
+    let mut add = |x: f64, y: f64| {
+        let id = d.alloc_id();
+        let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&[Point::new(x, 400.0), Point::new(300.0, y)], false));
+        d.insert(Some(layer), usize::MAX, vectorcraft_doc::Node::path(id, path, vectorcraft_doc::Appearance::default_art())).unwrap();
+        id
+    };
+    let selected = add(300.0, 320.0);
+    add(300.0 + 1e-10, 480.0);
+    s.set([id, selected]);
+    let paint = paint();
+    let c = cx(&d, &s, &paint);
+    assert_eq!(open_end_at(&c, Point::new(302.0, 400.0), c.point_tol(), Some((id, 0))), Some((selected, 0, true)));
+}
+
 /// A join leaves an end that other art hides: a placed page, which a click hits by its box, the fill
 /// of a shape under its own wide stroke, or a clipping mask that cuts the end off. Outline view
 /// shows the end through the page.

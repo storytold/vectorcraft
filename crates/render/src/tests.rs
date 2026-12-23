@@ -22,6 +22,7 @@ mod framebuffer;
 mod freeform;
 mod fxzoom;
 mod guardband;
+mod inksupersample;
 mod isolation;
 mod keptpath;
 mod knockout;
@@ -52,6 +53,27 @@ mod viewraster;
 mod widelayer;
 mod widthzoom;
 mod words;
+
+/// Runs the test `name` (its path in the crate) alone in a child test process, for a test that loads or removes a color
+/// profile. The loaded profiles are the whole process's, and a change to them makes the active color settings again
+/// ([`vectorcraft_color::cms::profiles_generation`]), which effect rasters are kept for: a profile loaded in this
+/// process while another test draws makes that test's renderer draw its rasters again. In the child it returns `true`,
+/// and the test goes on. Here it waits for the child, fails when the child's test fails, and returns `false`.
+fn in_own_process(name: &str) -> bool {
+    const CHILD: &str = "VECTORCRAFT_TEST_OWN_PROCESS";
+    if std::env::var_os(CHILD).is_some_and(|v| v == name) {
+        return true;
+    }
+    let output =
+        std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", name, "--nocapture"]).env(CHILD, name).output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("test result: ok. 1 passed; 0 failed;"),
+        "{name} failed in its own process:\n{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    false
+}
 
 fn rect_node(d: &mut Document, r: Rect, fill: Paint, stroke: Paint, w: f64) -> Node {
     let id = d.alloc_id();
@@ -2466,6 +2488,33 @@ fn supersampled_art_leaves_no_seam_between_shapes_that_meet() {
     assert_eq!(supersample_factor(3000, 3000), Some(2));
     assert_eq!(supersample_factor(5000, 5000), None);
     assert_eq!(supersample_factor(40_000, 10), None);
+}
+
+/// A frame drawn by ink planes is drawn finer to resolve fine images (#10546), never coarser than
+/// other exports, no finer than the cap however fine the images, and within the same pixel budget
+/// at any size.
+#[test]
+fn ink_plane_supersampling_follows_fine_images_within_its_limits() {
+    use crate::options::{MAX_INK_SUPERSAMPLE, MAX_SUPERSAMPLED_PIXELS, ink_supersample_factor};
+    for (w, h) in [(16, 16), (100, 100), (2000, 2000), (3000, 3000), (40_000, 10)] {
+        let base = supersample_factor(w, h);
+        assert_eq!(ink_supersample_factor(w, h, None), base, "{w}×{h}: no image, the usual factor");
+        let mut last = base;
+        for finest in [1.0, 0.5, 0.25, 0.1, 1e-3, 1e-9] {
+            let k = ink_supersample_factor(w, h, Some(finest));
+            assert!(k >= last, "{w}×{h}: finer images, no coarser frame ({finest}: {k:?} after {last:?})");
+            if let Some(k) = k {
+                assert!(k <= MAX_INK_SUPERSAMPLE, "{w}×{h}: capped, got {k}");
+                assert!(u64::from(w * k) * u64::from(h * k) <= MAX_SUPERSAMPLED_PIXELS, "{w}×{h} at {k}: over the pixel budget");
+            }
+            last = k;
+        }
+    }
+    // Within the limits, just fine enough that each image pixel covers a pixel of the frame.
+    for finest in [0.3, 0.2, 0.1, 0.07] {
+        let k = ink_supersample_factor(16, 16, Some(finest)).map_or(0.0, f64::from);
+        assert!(k * finest >= 1.0 && (k - 1.0) * finest < 1.0, "{finest}: got {k}");
+    }
 }
 
 /// A supersampled render draws Outline view's lines one output pixel wide, as an unsupersampled

@@ -12,6 +12,7 @@ use craft_geom::kurbo::{Line, ParamCurve, ParamCurveNearest, PathEl, Shape};
 use craft_geom::{Affine, BezPath, FillRule, PathData, PathSeg, Point, Rect};
 use vectorcraft_color::BlendMode;
 
+use crate::coverage::{mesh_shows_below, paint_shows_below};
 use crate::{Appearance, AppearanceItem, Document, FillLayer, ImageBlob, ImageObject, Node, NodeId, NodeKind, StrokeAlign, StrokeLayer, SymbolBoxes};
 
 mod drawn;
@@ -80,7 +81,8 @@ pub struct HitOptions {
     pub painted_coverage: bool,
     /// For [`hit_test_hiding_art`], with [`Self::fill_only`]: also find type and placed documents by
     /// their boxes, and pass over objects and fill rows that show what lies below them: an opacity
-    /// below 100%, a blend mode other than Normal, or an opacity mask.
+    /// below 100%, a blend mode other than Normal, or an opacity mask. Fills with a gradient and
+    /// gradient meshes that have a stop or a point below 100% opacity are passed over too.
     pub hides_below: bool,
     /// With [`Self::hides_below`], the hit tests set this inside an element that erases what lies
     /// below it in a knockout group: a blend mode there does not show what lies below. Callers leave
@@ -150,7 +152,7 @@ impl HitOptions {
     fn hits_fill(self, appearance: &crate::Appearance) -> bool {
         if self.hides_below {
             let solid = |f: &FillLayer| f.visible && !f.paint.is_none() && self.paints_over(f.opacity, f.blend);
-            return appearance.items.iter().any(|i| matches!(i, AppearanceItem::Fill(f) if solid(f)));
+            return appearance.items.iter().any(|i| matches!(i, AppearanceItem::Fill(f) if solid(f) && !paint_shows_below(&f.paint)));
         }
         if self.painted_coverage { appearance.has_drawn_fill() } else { appearance.has_visible_fill() }
     }
@@ -1158,9 +1160,11 @@ pub fn hit_test_covering_art(doc: &Document, p: Point, opt: HitOptions) -> Optio
 
 /// Topmost visible art at `p` that would hide object `hidden` below it there, passing over the nodes
 /// `skip` names (and their contents): as [`hit_test_covering_art`], and type and placed documents by
-/// their boxes. Locked artwork participates. Art that shows what is below it does not: an object, a
-/// container or a fill with an opacity below 100% or a blend mode other than Normal, an object or a
-/// container with an opacity mask, and an image without pixels to show. The opacity, blend mode and
+/// their boxes. Locked artwork participates. An image counts by its frame, whatever the alpha of its
+/// pixels, but not without pixels to show. A gradient fill with a stop or a point below 100% opacity
+/// does not count anywhere, and neither does a gradient mesh with such a point. Nor does other art that
+/// shows what is below it: an object, a container or a fill with an opacity below 100% or a blend mode
+/// other than Normal, and an object or a container with an opacity mask. The opacity, blend mode and
 /// mask of a container that holds `hidden` too do not count, since the two fade together, nor do
 /// those of an element that knocks `hidden` out of a knockout group. In such an element only opacities
 /// and masks count, not blend modes. An image that its layer dims participates: it is drawn under
@@ -3582,6 +3586,7 @@ fn hit_leaf_at(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Op
         }
         NodeKind::Repeat(_) if opt.outline => hit_live_art(n, &live_art(symbols.document(), n, true), p, opt, symbols),
         NodeKind::Repeat(r) => hit_live_art(n, &r.expand(Some(symbols.document())), p, opt, symbols),
+        NodeKind::Mesh(m) if opt.hides_below && mesh_shows_below(m) => None,
         NodeKind::Mesh(m) => {
             let bp = m.outline().to_bezpath();
             if !opt.fill_only && stroke_contains(&bp, 0.0, opt.tol, p) {
@@ -3746,7 +3751,8 @@ fn painted_hit(painted: &Painted, p: Point, opt: HitOptions) -> Option<HitKind> 
         AppearanceItem::Stroke(s) => (!opt.fill_only && painted_stroke_hit(s, bp, *rule, p, opt.tol)).then_some(HitKind::Stroke),
         AppearanceItem::Fill(f) => {
             let paints = (!opt.painted_coverage || f.opacity > 0.0) && (!opt.hides_below || opt.paints_over(f.opacity, f.blend));
-            (!opt.path_only && paints && fill_contains(bp, *rule, p)).then_some(HitKind::Fill)
+            let shows_below = opt.hides_below && paint_shows_below(&f.paint);
+            (!opt.path_only && paints && !shows_below && fill_contains(bp, *rule, p)).then_some(HitKind::Fill)
         }
     })
 }

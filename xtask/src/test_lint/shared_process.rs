@@ -50,14 +50,14 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
 }
 
 /// The text and the end of the plain string literal at `at`.
-fn literal(file: &File, at: usize) -> Option<(String, usize)> {
+pub(super) fn literal(file: &File, at: usize) -> Option<(String, usize)> {
     let close = find(&file.m, b"\"", at + 1).filter(|_| file.m.get(at) == Some(&b'"'))?;
     Some((unescape(std::str::from_utf8(&file.src[at + 1..close]).ok()?), close + 1))
 }
 
 /// Whether `t` runs only when someone asks for it, on every target: `#[ignore]`, not a
 /// `cfg_attr` that ignores it on some.
-fn ignored(file: &File, t: &TestFn) -> bool {
+pub(super) fn ignored(file: &File, t: &TestFn) -> bool {
     words(&file.m, b"ignore", t.attr, t.fn_at)
         .into_iter()
         .any(|at| file.m[..at].trim_ascii_end().strip_suffix(b"[").is_some_and(|before| before.trim_ascii_end().ends_with(b"#")))
@@ -65,7 +65,7 @@ fn ignored(file: &File, t: &TestFn) -> bool {
 
 /// Whether `t` runs in a process of its own when it comes to `at`: it starts itself again there,
 /// and returns in the process it shares.
-fn isolated(file: &File, t: &TestFn, at: usize) -> bool {
+pub(super) fn isolated(file: &File, t: &TestFn, at: usize) -> bool {
     let m = &file.m;
     let any = |names: &[&str], (from, to): Span| names.iter().any(|name| !words(m, name.as_bytes(), from, to).is_empty());
     // A `return` of the block's own, in a block of the test's own, is on every path to `at`.
@@ -371,24 +371,32 @@ fn locks(file: &File, scope: &OnceCell<Scope>, t: &TestFn, to: usize) -> BTreeSe
         }
         let path = norm(&owner[owner.len() - len..]);
         let name = path.rsplit("::").next()?;
-        (!name.is_empty() && !name.contains(|c: char| c.is_ascii_lowercase())).then(|| one_static(file, scope, &path, at)).flatten()
+        let mutex = !name.is_empty() && !name.contains(|c: char| c.is_ascii_lowercase());
+        mutex.then(|| one_item(file, scope.get_or_init(|| Scope::of(file)), &path, at)).flatten()
     };
     words(m, b"lock", from, to).into_iter().filter_map(name).collect()
 }
 
-/// The path of the mutex that `path` names at `at`, from the crate, or `path` as it is written when
-/// the modules and imports of the file do not lead to one. A bare `TURN` is then `None` in a file
-/// that has two, unless a `*` around it can bring it in.
-fn one_static(file: &File, scope: &OnceCell<Scope>, path: &str, at: usize) -> Option<String> {
+/// The path of the mutex, or of the function of [`Scope::of_functions`], that `path` names at `at`,
+/// from the crate, or `path` as it is written when the modules and imports of the file do not lead to
+/// one. A bare `TURN` is then `None` in a file that has two, unless a `*` around it can bring it in.
+pub(super) fn one_item(file: &File, scope: &Scope, path: &str, at: usize) -> Option<String> {
     let parts: Vec<String> = path.split("::").map(str::to_owned).collect();
     let here = scope_at(&file.m, at);
-    let scope = scope.get_or_init(|| Scope::of(file));
     let named = scope.follow(&here, &parts, true, &mut Seen::default()).unwrap_or_else(|_| {
         let brought_in = scope.imports.iter().any(|i| i.name == "*" && here.starts_with(&i.scope));
         let several = scope.statics.iter().filter(|path| path.ends_with(&parts) && !in_block(&path[..path.len() - 1])).count() > 1;
         if parts.len() == 1 && several && !brought_in { vec![] } else { scope.absolute(&here, &parts) }
     });
     (!named.is_empty()).then(|| named.join("::"))
+}
+
+/// The `impl Kit for Case` or `trait Kit` whose block holds the function at `at` directly, up to its `{`.
+pub(super) fn type_head(m: &[u8], at: usize) -> Option<(usize, usize)> {
+    let open = enclosing_brace(m, at)?;
+    let head = m[..open].iter().rposition(|&c| matches!(c, b';' | b'{' | b'}')).map_or(0, |p| p + 1);
+    let holds = |word: &[u8]| !words(m, word, head, open).is_empty();
+    ((holds(b"impl") || holds(b"trait")) && !holds(b"fn")).then_some((head, open))
 }
 
 /// The inline modules and the blocks around `at`, the outermost first: a module by its name, and a
@@ -464,8 +472,9 @@ struct Seen {
 }
 
 /// The statics and imports of a file, to work out which static a path names.
-struct Scope {
-    /// The path of each `static`, from the top of the file: its scope and its name.
+pub(super) struct Scope {
+    /// The path of each `static`, from the top of the file: its scope and its name. The functions of
+    /// one name in [`Scope::of_functions`].
     statics: BTreeSet<Vec<String>>,
     /// The path of each `mod name;`, from the top of the file. What it holds is in another file.
     files: BTreeSet<Vec<String>>,
@@ -479,7 +488,47 @@ struct Scope {
 }
 
 impl Scope {
-    fn of(file: &File) -> Scope {
+    /// [`Scope::of`] with the functions `name` in place of the statics, to work out which one a call
+    /// runs. A function of an `impl` or a `trait` is left out: a path has to name its type.
+    pub(super) fn of_functions(file: &File, name: &str) -> Scope {
+        let m = &file.m;
+        let functions = words(m, b"fn", 0, m.len()).into_iter().filter(|&at| {
+            let from = skip_ws(m, at + "fn".len());
+            let to = from + m[from..].iter().take_while(|&&c| is_ident(c)).count();
+            &m[from..to] == name.as_bytes() && type_head(m, at).is_none()
+        });
+        let statics = functions.map(|at| [scope_at(m, at), vec![name.to_owned()]].concat()).collect();
+        Scope { statics, ..Scope::of(file) }
+    }
+
+    /// The path from the crate of the function `name` declared at `at`.
+    pub(super) fn declared(&self, file: &File, name: &str, at: usize) -> Vec<String> {
+        self.crate_path(&[scope_at(&file.m, at), vec![name.to_owned()]].concat())
+    }
+
+    /// The path from the crate of the item that `path` names at `at`, when the file leads to one.
+    pub(super) fn leads_to(&self, file: &File, path: &str, at: usize) -> Option<Vec<String>> {
+        let parts: Vec<String> = path.split("::").map(str::to_owned).collect();
+        self.follow(&scope_at(&file.m, at), &parts, true, &mut Seen::default()).ok()
+    }
+
+    /// Whether an import that writes `name` out is in scope at `at`: in its module, or in a block
+    /// around it.
+    pub(super) fn imports(&self, file: &File, name: &str, at: usize) -> bool {
+        let scope = scope_at(&file.m, at);
+        let mut here = &scope[..];
+        loop {
+            if self.imports.iter().any(|i| i.scope == here && i.name == name) {
+                return true;
+            }
+            if !in_block(here) {
+                return false;
+            }
+            here = &here[..here.len() - 1];
+        }
+    }
+
+    pub(super) fn of(file: &File) -> Scope {
         let m = &file.m;
         let statics = words(m, b"static", 0, m.len())
             .into_iter()

@@ -2960,6 +2960,35 @@ fn art_that_shows_what_is_below_it_hides_nothing() {
     d.node_mut(sheet).unwrap().appearance.insert_item(0, solid);
     assert!(hides(&d, sheet, below), "an opaque fill in the same object");
 
+    // A gradient fill whose last stop has `opacity`, and a gradient mesh whose first point has.
+    let with_gradient = |opacity| {
+        let mut gradient = vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient::default());
+        gradient.gradient.stops.last_mut().unwrap().opacity = opacity;
+        let mut d = blank.clone();
+        d.node_mut(sheet).unwrap().appearance.fill_mut().unwrap().paint = Paint::Gradient(Box::new(gradient));
+        d
+    };
+    let with_mesh = |opacity| {
+        let mut mesh = crate::GradientMesh::from_surface(2, 2, &|u, v| Point::new(u * 100.0, v * 100.0), &|_, _| Color::BLACK);
+        mesh.points.first_mut().unwrap().opacity = opacity;
+        let mut d = blank.clone();
+        d.node_mut(sheet).unwrap().kind = NodeKind::Mesh(mesh);
+        d
+    };
+    assert!(hides(&with_gradient(1.0), sheet, below), "an opaque gradient");
+    assert!(!hides(&with_gradient(0.0), sheet, below), "a gradient that fades out");
+    assert!(hides(&with_mesh(1.0), sheet, below), "an opaque gradient mesh");
+    assert!(!hides(&with_mesh(0.0), sheet, below), "a gradient mesh that fades out");
+    // The points of a freeform gradient count, not the stops it was made from.
+    for (stop, point) in [(0.0, 1.0), (1.0, 0.0)] {
+        let mut d = with_gradient(stop);
+        let Paint::Gradient(g) = &mut d.node_mut(sheet).unwrap().appearance.fill_mut().unwrap().paint else { panic!("a gradient") };
+        g.gradient.kind = vectorcraft_color::GradientKind::Freeform;
+        let faded = vectorcraft_color::FreeformPoint { opacity: point, ..vectorcraft_color::FreeformPoint::new(p, Color::BLACK) };
+        g.freeform = Some(vectorcraft_color::Freeform { points: vec![faded], ..Default::default() });
+        assert_eq!(hides(&d, sheet, below), point == 1.0, "a freeform point at {point}");
+    }
+
     let mut d = blank.clone();
     if let NodeKind::Layer { template, .. } = &mut d.node_mut(layer).unwrap().kind {
         *template = true;
@@ -3446,6 +3475,17 @@ fn hit_covering_art_finds_image_effect_fills_beyond_the_frame() {
     d.node_mut(id).unwrap().appearance.fill_mut().unwrap().opacity = 0.0;
     assert_eq!(hit_test_fill(&d, fill, opt).map(|h| h.leaf), Some(id));
     assert_eq!(hit_test_covering_art(&d, fill, opt).map(|h| h.leaf), None, "a transparent image fill does not cover outside the frame");
+
+    // A path below the image: a gradient fill of the image hides it, but not one that fades out.
+    let below = d.alloc_id();
+    d.insert(Some(l), 0, Node::path(below, shapes::rectangle(Rect::new(0.0, 0.0, 150.0, 150.0)), Appearance::default_art())).unwrap();
+    for (opacity, hides) in [(1.0, true), (0.0, false)] {
+        let mut gradient = vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient::default());
+        gradient.gradient.stops.last_mut().unwrap().opacity = opacity;
+        let row = d.node_mut(id).unwrap().appearance.fill_mut().unwrap();
+        (row.opacity, row.paint) = (1.0, Paint::Gradient(Box::new(gradient)));
+        assert_eq!(hit_test_hiding_art(&d, below, fill, opt, &|id| id == below).is_some(), hides, "a last stop at {opacity}");
+    }
 }
 
 /// #6437: in outline mode an image is drawn as its frame and a gradient mesh as its mesh lines,
