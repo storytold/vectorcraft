@@ -3478,7 +3478,7 @@ fn expanding_a_blend_of_placed_documents_places_the_art_of_its_symbols_in_each_s
 fn expand_limits_the_copies_of_placed_documents_in_blends() {
     use std::collections::HashSet;
 
-    use crate::cmd::{expand::expand_placed_under, expand_intertwines};
+    use crate::cmd::{expand::expand_placed_under, expand_intertwines, place::document::Passes};
     let dir = Folder::new("placed-expand-blend-limit");
     let mut s = session();
     let blend = blend_of_placed(&mut s, &dir, false);
@@ -3487,7 +3487,8 @@ fn expand_limits_the_copies_of_placed_documents_in_blends() {
     // The objects that `id` holds once it is expanded, and what is left of `limit`.
     let objects = |doc: &Document, limit: usize, id: NodeId| {
         let (mut d, mut left) = (Document::clone(doc), limit);
-        expand_placed_under(&mut d, &[id], &mut left, &mut HashSet::new()).map(|_| (d.node(id).unwrap().count_with_masks(), left))
+        expand_placed_under(&mut d, &[id], &mut left, &mut HashSet::new(), &mut Passes::default())
+            .map(|_| (d.node(id).unwrap().count_with_masks(), left))
     };
     let (one, left) = objects(doc, 7, alone).unwrap();
     assert!(one > 1 && left == 7, "{one}, {left}");
@@ -3527,7 +3528,7 @@ fn expand_limits_the_copies_of_placed_documents_in_blends() {
     let copies = |limit| {
         let (mut d, mut left) = (Document::clone(&intertwined), limit);
         let mut blends = HashSet::new();
-        expand_placed_under(&mut d, &[group], &mut left, &mut blends)?;
+        expand_placed_under(&mut d, &[group], &mut left, &mut blends, &mut Passes::default())?;
         expand_intertwines(&mut d, &[group], &blends, &mut left)?;
         assert_eq!(d.node(blend).unwrap().count_with_masks(), intertwined_whole);
         assert_eq!(d.node(group).unwrap().children().unwrap().len(), 4, "both raised members are copied");
@@ -3535,6 +3536,55 @@ fn expand_limits_the_copies_of_placed_documents_in_blends() {
     };
     assert_eq!(copies(intertwined_whole * 2).unwrap(), 0, "both copies of the blend include the expanded inner groups");
     assert!(copies(intertwined_whole * 2 - 1).unwrap_err().to_string().contains("the blends would make too many objects"));
+}
+
+/// The definitions for the symbols of a file count toward one limit for a blend that is selected and
+/// one in the art of a selected symbol instance, which Expand reaches later.
+#[test]
+fn expand_limits_the_symbol_definitions_of_all_its_copies_of_a_file() {
+    let dir = Folder::new("placed-expand-definition-limit");
+    let src = dir.file("tiles.vectorcraft");
+    let mut d = Document::new(40.0, 20.0);
+    let stripe = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 10.0)), look(BLUE));
+    let mut stripes = vectorcraft_doc::PatternDef::new("Stripes", vec![stripe.into()]);
+    stripes.tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+    d.patterns.push(stripes);
+    for (i, name) in ["A", "B", "C"].into_iter().enumerate() {
+        let tiles = Paint::Pattern { pattern: "Stripes".into(), xf: craft_geom::Affine::IDENTITY };
+        let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 20.0)), Appearance::basic(tiles, Paint::None, 0.0));
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: name.into(), art: art.into() });
+        let shown = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: name.into(), xf: craft_geom::Affine::IDENTITY });
+        d.insert(Some(d.layers[0].id), i, shown).unwrap();
+    }
+    write(&src, &vectorcraft_format::save_file(&d));
+
+    // Each blend shows the file at 802 places, which takes 2,406 definitions.
+    let mut s = session();
+    let [direct, inside] = [100, 300].map(|y| {
+        let keys = [100, 500].map(|x| s.execute("file.place", &json!({"path": src, "at": [x, y]})).unwrap()["ids"][0].as_u64().unwrap());
+        let blend = s.execute("object.blend.make", &json!({"ids": keys, "steps": 800})).unwrap();
+        NodeId(blend["id"].as_u64().unwrap())
+    });
+    let shown = s
+        .edit("Symbol", |d, _| {
+            let art = d.remove(inside)?;
+            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Blend".into(), art });
+            let shown = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Blend".into(), xf: craft_geom::Affine::IDENTITY });
+            Ok(d.insert(Some(d.layers[0].id), usize::MAX, shown)?)
+        })
+        .unwrap();
+    let options = json!({"fill": false, "stroke": false});
+    s.select(|_, sel| sel.set([direct, shown])).unwrap();
+    let error = s.execute("object.expand", &options).unwrap_err().to_string();
+    assert!(error.contains("a blend with fewer steps"), "{error}");
+    let doc = &s.doc().unwrap().doc;
+    assert_eq!(doc.symbols.len(), 1);
+    assert!(matches!(doc.node(direct).unwrap().kind, NodeKind::Blend { .. }));
+    assert!(matches!(doc.node(shown).unwrap().kind, NodeKind::SymbolInstance { .. }));
+
+    s.select(|_, sel| sel.set([shown])).unwrap();
+    s.execute("object.expand", &options).unwrap();
+    assert_eq!(s.doc().unwrap().doc.symbols.len(), 1 + 3 * 802);
 }
 
 /// The images, paths and placed documents of `doc`.

@@ -17151,9 +17151,11 @@ turns and sizes, or in fewer when their art holds many instances (VectorCraft's 
 included, and copies for which a symbol draws the same share its definition. The strokes in a symbol's art scale with
 each step without another definition. Effect distances and the size of a symbol with 9-slice guides need a definition
 for each scale, and pattern tiles and unlinked opacity masks one for each place, turn or size. The limits
-above are then for all those copies together, with up to 4,096 definitions besides one for each symbol of the file, and
-the turns and sizes counted for each copy. Past a limit, Expand returns an error and leaves the artwork as it was:
-expand fewer copies at once, or a blend with fewer steps.
+above are then for all those copies together, and the turns and sizes are counted for each copy. When the copies
+differ in place, turn or size, or only some of them are in the art of symbol instances that Expand expands, the limit
+is 4,096 definitions besides one for each symbol of the file. Otherwise it stays 1024. A definition that copies in the
+art of those instances and other copies both need counts twice. Past a limit, Expand returns an error and leaves the
+artwork as it was: expand fewer copies at once, or a blend with fewer steps.
 
 `links.info {metadataOnly: true}` returns a placed document's stored `id`, `fileName`, `format`,
 `document: true`, `pageWidth`, `pageHeight`, and optional `page`. It does not read or check the source file,

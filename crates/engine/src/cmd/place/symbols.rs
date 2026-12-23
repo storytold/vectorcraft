@@ -35,7 +35,25 @@ use weight::weight;
 /// 9-slice guides, and the symbols that show it, different copies depending on how its instances
 /// are turned and sized. Art that needs too many distinct fits or too much additional symbol art is an error for `cmd`.
 pub(super) fn fit(src: &mut Document, nodes: &mut [Node], m: Affine, cmd: &str) -> Result<()> {
-    fit_all(src, nodes, &[m], cmd).map(|_| ())
+    fit_all(src, nodes, &[m], &mut Spent::default(), cmd).map(|_| ())
+}
+
+/// What the fitted copies of a file's symbols that one command has made so far take of the limits.
+/// A command that places the file in several passes gives each pass the same `Spent`.
+#[derive(Default)]
+pub(super) struct Spent {
+    /// The number of placements of each pass, added up.
+    placements: usize,
+    /// [`Fitter::copied`].
+    copied: BTreeSet<usize>,
+    /// [`Fitter::copied_again`].
+    copied_again: usize,
+    /// [`Fitter::copied_nodes`].
+    copied_nodes: usize,
+    /// [`Fitter::copied_weight`].
+    copied_weight: usize,
+    /// [`Fitter::work`].
+    work: u64,
 }
 
 /// The symbols that art placed several times shows in each placement ([`fit_all`]).
@@ -73,13 +91,22 @@ impl Fitted {
 /// [`fit`] for placing a copy of the art by each of `placements`. The symbols of the first placement
 /// are the ones `nodes` shows, and [`Fitted::show`] gives a copy those of its placement. Placements
 /// for which a symbol draws the same share its definition. The limits are for all placements
-/// together, except that a symbol is fitted for up to [`MAX_MET`] turns and sizes in each.
-pub(super) fn fit_all(src: &mut Document, nodes: &mut [Node], placements: &[Affine], cmd: &str) -> Result<Fitted> {
+/// together, except that a symbol is fitted for up to [`MAX_MET`] turns and sizes in each. They
+/// include what `spent` has from earlier passes over the same file, and this pass adds to it. A
+/// copy that an earlier pass made too counts again.
+pub(super) fn fit_all(src: &mut Document, nodes: &mut [Node], placements: &[Affine], spent: &mut Spent, cmd: &str) -> Result<Fitted> {
     let mut fitted = Fitted::default();
+    spent.placements += placements.len();
+    let several = spent.placements > 1;
     let placements: Vec<Option<Placement>> = placements.iter().map(|m| Placement::of(*m)).collect();
     let Some(first) = placements.iter().flatten().next().filter(|_| !src.symbols.is_empty()) else { return Ok(fitted) };
     let mut fitter = Fitter::new(src, first);
-    if placements.len() > 1 {
+    fitter.copied.clone_from(&spent.copied);
+    fitter.copied_again = spent.copied_again;
+    fitter.copied_nodes = spent.copied_nodes;
+    fitter.copied_weight = spent.copied_weight;
+    fitter.work = spent.work;
+    if several {
         fitter.copy_limit = MAX_PLACED_COPIES;
     }
     let mut shows = Shows::default();
@@ -98,7 +125,7 @@ pub(super) fn fit_all(src: &mut Document, nodes: &mut [Node], placements: &[Affi
             None => vec![None; symbols.len()],
         });
         if fitter.too_many {
-            let why = if placements.len() > 1 {
+            let why = if several {
                 "the copies of a placed file size or turn its symbols in too many ways to fit them: expand fewer copies at once, or a blend with fewer steps"
             } else {
                 "the art turns or sizes symbols with 9-slice guides in too many ways to fit them: place it at the same scale in both directions"
@@ -106,6 +133,11 @@ pub(super) fn fit_all(src: &mut Document, nodes: &mut [Node], placements: &[Affi
             return Err(bad(cmd, why));
         }
     }
+    spent.copied = fitter.copied;
+    spent.copied_again = fitter.copied_again;
+    spent.copied_nodes = fitter.copied_nodes;
+    spent.copied_weight = fitter.copied_weight;
+    spent.work = fitter.work;
     let copies = fitter.copies;
     if copies.is_empty() {
         return Ok(fitted);
@@ -352,8 +384,10 @@ struct Fitter<'a> {
     /// The copy that each [`Look`] gives.
     same: HashMap<Look, usize>,
     copies: Vec<Copy>,
-    /// The symbols for which a first copy has already been made.
+    /// The symbols for which a first copy has already been made, by an earlier pass too ([`Spent`]).
     copied: BTreeSet<usize>,
+    /// The number of additional copies.
+    copied_again: usize,
     /// The maximum number of additional copies.
     copy_limit: usize,
     /// The total objects in additional copies of symbols.
@@ -398,6 +432,7 @@ impl<'a> Fitter<'a> {
             same: HashMap::new(),
             copies: vec![],
             copied: BTreeSet::new(),
+            copied_again: 0,
             copy_limit: MAX_ORIENTATIONS,
             copied_nodes: 0,
             copy_node_limit: vectorcraft_doc::node::MAX_READ_NODES,
@@ -512,6 +547,7 @@ impl<'a> Fitter<'a> {
     /// Count another copy of symbol `index`, whose art has `nodes` objects; false, with `too_many`
     /// set, when the additional copies go past a limit.
     fn copy_again(&mut self, index: usize, nodes: usize) -> bool {
+        self.copied_again += 1;
         self.copied_nodes = self.copied_nodes.saturating_add(nodes);
         if self.copied_nodes <= self.copy_node_limit {
             let src = self.src;
@@ -631,7 +667,7 @@ impl<'a> Fitter<'a> {
             if let Some(&copy) = self.same.get(&look) {
                 Some(copy)
             } else {
-                if self.copied.contains(&index) && self.copies.len() - self.copied.len() >= self.copy_limit {
+                if self.copied.contains(&index) && self.copied_again >= self.copy_limit {
                     self.too_many = true;
                     return None;
                 }
@@ -1342,7 +1378,7 @@ mod tests {
         let mut nodes = vec![instance(&mut d, "Dot"), instance(&mut d, "Tiled"), instance(&mut d, "Plain")];
         let placements = [Affine::scale(2.0), Affine::translate((5.0, 6.0)) * Affine::scale(2.0), Affine::scale(3.0), Affine::IDENTITY];
 
-        let mut fitted = fit_all(&mut d, &mut nodes, &placements, "object.expand").unwrap();
+        let mut fitted = fit_all(&mut d, &mut nodes, &placements, &mut Spent::default(), "object.expand").unwrap();
         let mut out = Document::new(100.0, 100.0);
         fitted.adopt(&mut out, &d, &mut nodes, "object.expand").unwrap();
 
@@ -1371,12 +1407,50 @@ mod tests {
         }
         let mut nodes = vec![instance(&mut d, "Tiled"), instance(&mut d, "Other")];
         let placements: Vec<Affine> = (1..=MAX_PLACED_COPIES / 2 + 2).map(|i| Affine::translate((i as f64, 0.0))).collect();
-        let Err(e) = fit_all(&mut d, &mut nodes, &placements, "object.expand") else { panic!("the copies need too many definitions") };
+        let fit = |d: &mut Document, nodes: &mut [Node], placements: &[Affine]| fit_all(d, nodes, placements, &mut Spent::default(), "object.expand");
+        let Err(e) = fit(&mut d, &mut nodes, &placements) else { panic!("the copies need too many definitions") };
         assert!(e.to_string().contains("a blend with fewer steps"), "{e}");
         assert_eq!((names(&d), shows(&nodes[0]), shows(&nodes[1])), (vec!["Tiled", "Other"], "Tiled", "Other"));
 
-        fit_all(&mut d, &mut nodes[..1], &placements[..1000], "object.expand").unwrap();
+        fit(&mut d, &mut nodes[..1], &placements[..1000]).unwrap();
         assert_eq!(d.symbols.iter().filter(|s| s.name.starts_with("Tiled")).count(), 1000);
+    }
+
+    /// The copies of a file that several passes of one command make count toward each limit together.
+    #[test]
+    fn passes_of_one_command_share_the_limits() {
+        let pass = |places: &[f64], spent: &mut Spent| {
+            let mut d = Document::new(100.0, 100.0);
+            for name in ["Tiled", "Other"] {
+                let tiled = square(&mut d, pattern_paint("Tile"));
+                symbol(&mut d, name, tiled);
+            }
+            let mut nodes = vec![instance(&mut d, "Tiled"), instance(&mut d, "Other")];
+            let placements: Vec<Affine> = places.iter().map(|x| Affine::translate((*x, 0.0))).collect();
+            fit_all(&mut d, &mut nodes, &placements, spent, "object.expand").map(|_| ())
+        };
+        let mut spent = Spent::default();
+        pass(&[1.0, 2.0], &mut spent).unwrap();
+        assert_eq!((spent.copied_again, spent.copied_nodes), (2, 2), "one definition of each symbol is not counted");
+        let weight = spent.copied_weight;
+        assert!(weight > 0);
+        pass(&[3.0], &mut spent).unwrap();
+        assert_eq!((spent.copied_again, spent.copied_nodes, spent.copied_weight), (4, 4, weight * 2));
+
+        // Room for the two definitions of one more place.
+        spent.copied_again = MAX_PLACED_COPIES - 2;
+        pass(&[4.0], &mut spent).unwrap();
+        let symbols = || BTreeSet::from([0, 1]);
+        let full = [
+            ("definitions", spent),
+            ("objects", Spent { copied: symbols(), copied_nodes: vectorcraft_doc::node::MAX_READ_NODES, placements: 1, ..Default::default() }),
+            ("anchors", Spent { copied: symbols(), copied_weight: MAX_READ_ANCHORS, placements: 1, ..Default::default() }),
+            ("work", Spent { copied: symbols(), work: vectorcraft_doc::node::MAX_READ_NODES as u64 + 1, placements: 1, ..Default::default() }),
+        ];
+        for (what, mut spent) in full {
+            let e = pass(&[5.0], &mut spent).unwrap_err().to_string();
+            assert!(e.contains("a blend with fewer steps"), "{what}: {e}");
+        }
     }
 
     /// Effects on the path of type in symbol art scale with the placement.

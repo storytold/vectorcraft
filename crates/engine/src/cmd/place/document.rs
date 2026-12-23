@@ -940,26 +940,37 @@ fn verified_placed_file(
 /// The copy replaces the placed document where it is stored, including in opacity-mask art and
 /// in the art of a symbol, graph design or pattern.
 pub(crate) fn expand(d: &mut Document, id: NodeId, cmd: &str) -> Result<()> {
-    expand_all(d, &[id], cmd, |_, _| Ok(()))
+    expand_all(d, &[id], &mut Passes::default(), cmd, |_, _| Ok(()))
 }
 
+/// What the [`expand_all`] calls of one command have taken of the limits on fitting the symbols of
+/// each file, by the file's [`file_id`].
+#[derive(Default)]
+pub(crate) struct Passes(BTreeMap<(String, String), super::symbols::Spent>);
+
 /// [`expand`] for each of `ids`. A file they show is read once, its symbols are fitted to all of
-/// its copies together ([`super::symbols::fit_all`]), and its resources join `d` once. Before the
+/// its copies together ([`super::symbols::fit_all`]), and its resources join `d` once. The limits
+/// on fitting the symbols of a file include what the earlier calls with `passes` fitted. Before the
 /// symbols of a file are fitted and its copies are made, `charge` gets each object that shows the
 /// file and the number of objects its copy adds, and an error it returns ends the command.
-pub(crate) fn expand_all(d: &mut Document, ids: &[NodeId], cmd: &str, mut charge: impl FnMut(NodeId, usize) -> Result<()>) -> Result<()> {
-    // The objects that show each file, by its key and path, in the order of the first of them.
+pub(crate) fn expand_all(
+    d: &mut Document,
+    ids: &[NodeId],
+    passes: &mut Passes,
+    cmd: &str,
+    mut charge: impl FnMut(NodeId, usize) -> Result<()>,
+) -> Result<()> {
+    // The objects that show each file, in the order of the first of them.
     let mut files: Vec<Vec<NodeId>> = vec![];
     let mut known = BTreeMap::new();
     for &id in ids {
-        let p = placed_document(d, id, cmd)?;
-        let file = *known.entry((p.key.clone(), p.link.path.clone())).or_insert(files.len());
+        let file = *known.entry(file_id(placed_document(d, id, cmd)?)).or_insert(files.len());
         if file == files.len() {
             files.push(vec![]);
         }
         files[file].push(id);
     }
-    files.iter().try_for_each(|copies| expand_copies(d, copies, cmd, &mut charge))
+    files.iter().try_for_each(|copies| expand_copies(d, copies, passes, cmd, &mut charge))
 }
 
 fn placed_document<'d>(d: &'d Document, id: NodeId, cmd: &str) -> Result<&'d PlacedDocument> {
@@ -969,8 +980,19 @@ fn placed_document<'d>(d: &'d Document, id: NodeId, cmd: &str) -> Result<&'d Pla
     }
 }
 
+/// What tells the file that `p` shows, and the part of it, from others: its key and path.
+fn file_id(p: &PlacedDocument) -> (String, String) {
+    (p.key.clone(), p.link.path.clone())
+}
+
 /// [`expand_all`] for `ids` that show one file.
-fn expand_copies(d: &mut Document, ids: &[NodeId], cmd: &str, charge: &mut impl FnMut(NodeId, usize) -> Result<()>) -> Result<()> {
+fn expand_copies(
+    d: &mut Document,
+    ids: &[NodeId],
+    passes: &mut Passes,
+    cmd: &str,
+    charge: &mut impl FnMut(NodeId, usize) -> Result<()>,
+) -> Result<()> {
     vectorcraft_doc::cancel::check()?;
     let Some(&first) = ids.first() else { return Ok(()) };
     let p = placed_document(d, first, cmd)?;
@@ -980,6 +1002,7 @@ fn expand_copies(d: &mut Document, ids: &[NodeId], cmd: &str, charge: &mut impl 
     let DocumentArt { doc: mut src, mut nodes, clip, frame, .. } =
         document_art(p.link.name(), &bytes, Some(&p.link.path), p.page(), p.bounding, p.page_box, cmd)?;
     drop(bytes);
+    let spent = passes.0.entry(file_id(p)).or_default();
     // The transforms the copies are placed by, and the one of each copy.
     let mut placements: Vec<Affine> = vec![];
     let mut known = BTreeMap::new();
@@ -996,7 +1019,7 @@ fn expand_copies(d: &mut Document, ids: &[NodeId], cmd: &str, charge: &mut impl 
         charge(id, objects + usize::from(clip.is_some()))?;
         copies.push((id, at, clip));
     }
-    let mut fitted = super::symbols::fit_all(&mut src, &mut nodes, &placements, cmd)?;
+    let mut fitted = super::symbols::fit_all(&mut src, &mut nodes, &placements, spent, cmd)?;
     fitted.adopt(d, &src, &mut nodes, cmd)?;
     let mut dimensions = false;
     for node in &nodes {
