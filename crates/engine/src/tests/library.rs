@@ -541,6 +541,25 @@ fn a_renamed_pattern_item_comes_in_under_its_new_name() {
     assert_eq!(pattern_names(&s), ["Checks", "Spots"]);
 }
 
+/// A pattern item whose name is over 256 characters, as an imported file's second pattern of a
+/// 256-character name is, comes into the document under its whole name.
+#[test]
+fn a_library_pattern_with_a_long_name_keeps_it_in_the_document() {
+    let mut s = session();
+    let long = "n".repeat(256);
+    let id = renamed_dots(&mut s, &long);
+    let mut lib = s.libraries.get(&id).unwrap().clone();
+    lib.patterns.push(lib.patterns[0].clone());
+    let id = run(&mut s, "library.import", json!({"data": serde_json::to_string(&lib).unwrap()}))["id"].clone();
+    let second = format!("{long} 2");
+    run(&mut s, "file.new", json!({"width": 300, "height": 300}));
+    for time in ["first", "second"] {
+        let r = run(&mut s, "library.use", json!({"library": id, "kind": "fillPattern", "item": second}));
+        assert_eq!(r["pattern"], second, "{time}");
+        assert_eq!(pattern_names(&s), ["Checks", &second], "{time}");
+    }
+}
+
 /// A renamed pattern item without a thumbnail, or with one of the same size whose other bytes
 /// differ, as a library file can hold, is found when its pattern is added back.
 #[test]
