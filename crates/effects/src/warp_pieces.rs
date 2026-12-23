@@ -11,8 +11,8 @@
 use std::sync::Arc;
 
 use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, Shape, SubPath, Vec2, shapes};
-use vectorcraft_doc::color::Paint;
-use vectorcraft_doc::{Appearance, AppearanceItem, Node, NodeKind};
+use vectorcraft_doc::color::{BlendMode, Paint};
+use vectorcraft_doc::{Appearance, AppearanceItem, ImageObject, Node, NodeKind, OpacityMask};
 
 use crate::clip::{clip_outline_for_output, convex_intersection, signed_area};
 
@@ -30,8 +30,18 @@ pub fn widened_warp_piece(n: &Node, reach: f64) -> Option<Node> {
 /// edge pixels go on past its frame and that [`warp_pieces_outline`] cuts together afterwards: each
 /// piece that meets a pixel on the image's outer edge fills that pixel, and the outline alone gives
 /// the edge its coverage. It stops at the sides of the frame that `within` names
-/// ([`warp_pieces_edge_over`]).
+/// ([`warp_pieces_edge_over`]). A piece whose image is placed too small to widen comes back as it is,
+/// so it is drawn with the others.
 pub fn spread_warp_piece(n: &Node, reach: f64, within: Sides) -> Option<Node> {
+    let NodeKind::Image(im) = &n.warp_piece_image()?.kind else { return None };
+    if too_small_to_widen(im.xf) {
+        // Wound as the wider pieces are.
+        let mut t = stored_triangle(n)?;
+        if (signed_area(&t) > 0.0) != (signed_area(&around(&t, reach)) > 0.0) {
+            t.reverse();
+        }
+        return with_shape(n, &t);
+    }
     let t = piece_triangle(n)?;
     let wide = around(&t, reach);
     if within == Sides::default() {
@@ -103,7 +113,7 @@ impl Pixels {
 pub fn warp_pieces_outline<'a>(pieces: impl IntoIterator<Item = (&'a Node, bool)>) -> BezPath {
     let (mut edge, mut inner) = (vec![], vec![]);
     for (n, whole) in pieces {
-        if collapsed_warp_piece(n) {
+        if collapsed_image(n) {
             continue;
         }
         let Some((t, p)) = piece_triangle(n).and_then(|t| Some((t, Pixels::new(n, &t)?))) else {
@@ -120,11 +130,20 @@ pub fn warp_pieces_outline<'a>(pieces: impl IntoIterator<Item = (&'a Node, bool)
             if p.on_sides().iter().all(Vec::is_empty) { inner.push(shape) } else { edge.push((shape, FillRule::NonZero)) }
         }
     }
+    // The union drops slivers thinner than its precision, so an image smaller than a point is united
+    // enlarged.
+    let area = edge.iter().filter_map(|(p, _)| p.control_bounds()).reduce(|a, b| a.union(b)).unwrap_or_default();
+    let size = area.width().max(area.height());
+    let enlarge = if size > 0.0 && size < 1.0 { Affine::scale(100.0 / size) * Affine::translate(-area.origin().to_vec2()) } else { Affine::IDENTITY };
+    for (p, _) in &mut edge {
+        p.transform(enlarge);
+    }
     let paths: Vec<_> = edge.iter().map(|(p, rule)| (p, *rule)).collect();
     let mut out = match craft_pathops::try_unite_all_with(&paths, 1e-3) {
         Ok(united) => united.to_bezpath(),
         Err(_) => PathData::new(edge.into_iter().flat_map(|(p, _)| p.subpaths).collect()).to_bezpath(),
     };
+    out.apply_affine(enlarge.inverse());
     if out.area() < 0.0 {
         out = out.reverse_subpaths();
     }
@@ -132,90 +151,199 @@ pub fn warp_pieces_outline<'a>(pieces: impl IntoIterator<Item = (&'a Node, bool)
     out
 }
 
-/// For each of `pieces` of mesh-warped images, the sides of its image that it holds a part of where
-/// they lie over or under another part of the image, as where a bend folds it, or another image. A
-/// piece drawn past such a side would cover that other part.
-pub fn warp_pieces_edge_over(pieces: &[Arc<Node>]) -> Vec<Sides> {
+/// The bounds of points `p`.
+fn bounds(p: &[Point]) -> Rect {
+    p.iter().skip(1).fold(p.first().map_or(Rect::ZERO, |p| Rect::from_points(*p, *p)), |r, p| r.union_pt(*p))
+}
+
+/// The mesh-warped image that each of `pieces` is cut from, counted from 0. `None` for a piece whose
+/// image the warp squeezed to a line or a point. A piece whose image was replaced with other art
+/// counts with the piece before it. A piece from the same place in the same pixels as
+/// the first piece of an image starts another copy of it.
+pub fn warp_piece_images(pieces: &[Arc<Node>]) -> Vec<Option<usize>> {
+    /// An image's pixels: its key, width and height.
+    type Source<'a> = (&'a str, u32, u32);
+    // The images met so far, and the middle of each one's first piece in image pixels.
+    let mut images: Vec<(Source, Option<Point>)> = vec![];
+    // The middle and the size of a piece in image pixels.
+    let place = |n: &Node| {
+        let t = Pixels::new(n, &piece_triangle(n)?)?.t;
+        let size = bounds(&t);
+        Some((t[0].lerp(t[1].midpoint(t[2]), 2.0 / 3.0), size.width().max(size.height())))
+    };
+    // The image of the piece before.
+    let mut before = None;
+    pieces
+        .iter()
+        .map(|n| {
+            if collapsed_image(n) {
+                return None;
+            }
+            let Some(NodeKind::Image(im)) = n.warp_piece_image().map(|i| &i.kind) else { return before };
+            let source = (im.key.as_str(), im.width, im.height);
+            let at = place(n);
+            let last = images.iter().rposition(|(s, _)| *s == source);
+            let copy = |first: Option<Point>| first.zip(at).is_some_and(|(first, (middle, size))| first.distance(middle) <= 1e-2 * size);
+            let image = last.filter(|i| !copy(images[*i].1)).unwrap_or(images.len());
+            let middle = at.map(|(middle, _)| middle);
+            match images.get_mut(image) {
+                Some((_, first)) => *first = first.or(middle),
+                None => images.push((source, middle)),
+            }
+            before = Some(image);
+            before
+        })
+        .collect()
+}
+
+/// For each of `pieces` of mesh-warped images (`images`, [`warp_piece_images`]), the sides of its
+/// image that it stops at when it is drawn `reach` past its triangle ([`spread_warp_piece`]). It
+/// stops at a side where it would cover another part of the same image, as where a bend folds the
+/// image or brings two of its edges together, and at a side that a piece beside it holds and it does
+/// not: that piece fills the pixels there. The outline of its own image keeps a piece out of other
+/// images.
+pub fn warp_pieces_edge_over(pieces: &[Arc<Node>], images: &[Option<usize>], reach: f64) -> Vec<Sides> {
     struct Shown {
-        /// The first piece of the image this one is cut from.
-        first: usize,
+        /// The image this piece is cut from.
+        image: usize,
+        triangle: [Point; 3],
         at: Pixels,
+        /// Whether it holds a corner on the left, right, top and bottom side of the image.
+        on: [bool; 4],
         bounds: Rect,
         /// What it shows on the page, and its bounds.
         page: Vec<Point>,
         page_bounds: Rect,
     }
-    let bounds = |p: &[Point]| p.iter().skip(1).fold(p.first().map_or(Rect::ZERO, |p| Rect::from_points(*p, *p)), |r, p| r.union_pt(*p));
-    let middle = |t: &[Point; 3]| Point::new((t[0].x + t[1].x + t[2].x) / 3.0, (t[0].y + t[1].y + t[2].y) / 3.0);
-    // The images met so far: their pixels, and where in them their first piece is. A piece from the
-    // same place starts another copy of the image.
-    let mut images: Vec<((&str, u32, u32), Point, usize)> = vec![];
     let all: Vec<Option<Shown>> = pieces
         .iter()
-        .enumerate()
-        .map(|(i, n)| {
-            let t = piece_triangle(n)?;
-            let NodeKind::Image(im) = &n.warp_piece_image()?.kind else { return None };
-            let at = Pixels::new(n, &t)?;
-            let page = in_frame(n, &t)?;
-            let (from, m, bounds_px) = ((im.key.as_str(), im.width, im.height), middle(&at.t), bounds(&at.t));
-            let known = images.iter().rev().find(|(k, ..)| *k == from);
-            let first = match known {
-                Some((_, start, first)) if start.distance(m) > 1e-2 * bounds_px.width().max(bounds_px.height()) => *first,
-                _ => {
-                    images.push((from, m, i));
-                    i
-                }
-            };
-            Some(Shown { first, bounds: bounds_px, page_bounds: bounds(&page), page, at })
+        .zip(images)
+        .map(|(n, image)| {
+            let triangle = piece_triangle(n)?;
+            let at = Pixels::new(n, &triangle)?;
+            let page = in_frame(n, &triangle)?;
+            let on = at.on_sides().map(|corners| !corners.is_empty());
+            Some(Shown { image: (*image)?, triangle, on, bounds: bounds(&at.t), page_bounds: bounds(&page), page, at })
         })
         .collect();
-    // Pieces of one image that share a corner: their cells are at most one apart.
-    let near = |a: &Shown, b: &Shown| {
-        let d = a.bounds.center() - b.bounds.center();
-        a.first == b.first && d.x.abs() <= 1.5 * a.bounds.width().max(b.bounds.width()) && d.y.abs() <= 1.5 * a.bounds.height().max(b.bounds.height())
-    };
+    // How far `reach` goes in the pixels of each image, on average over the area it shows, so a part
+    // that the warp squeezed thin does not count for more than it shows: the sums of the pixels along
+    // both axes and of the areas.
+    let mut reaches = vec![(Vec2::ZERO, 0.0); images.iter().flatten().max().map_or(0, |last| last + 1)];
+    for s in all.iter().flatten() {
+        let [a, b, c, d, ..] = s.at.xf.inverse().as_coeffs();
+        let area = signed_area(&s.page).abs();
+        if let Some((sum, whole)) = reaches.get_mut(s.image) {
+            *sum += Vec2::new(a.abs() + c.abs(), b.abs() + d.abs()) * reach * area;
+            *whole += area;
+        }
+    }
     let over = |s: &Shown| {
         let Pixels { xf, w, h, .. } = s.at;
-        let (dx, dy) = (s.bounds.width() * 0.02, s.bounds.height() * 0.02);
-        // Whether something else lies just past the image's edge along the corners `on` of it.
-        let covered = |on: &[Point], past: &dyn Fn(Point) -> Point| {
-            let middle = match on {
-                [a, b] => Some(a.midpoint(*b)),
-                _ => None,
-            };
-            on.iter().copied().chain(middle).any(|p| {
-                let p = xf * past(Point::new(p.x.clamp(0.0, w), p.y.clamp(0.0, h)));
-                all.iter().flatten().any(|o| o.page_bounds.contains(p) && !near(s, o) && polygon_contains(&o.page, p))
-            })
+        let wide = around(&s.triangle, reach);
+        let to_pixels = xf.inverse();
+        let all_px = bounds(&wide.iter().map(|p| to_pixels * *p).collect::<Vec<_>>());
+        // Whether piece `o` is no further away than the cell beside this one, and `along` as much
+        // further.
+        let near = |o: &Shown, along: Vec2| {
+            let v = s.bounds.center() - o.bounds.center();
+            v.x.abs() <= 1.5 * s.bounds.width().max(o.bounds.width()) + along.x
+                && v.y.abs() <= 1.5 * s.bounds.height().max(o.bounds.height()) + along.y
         };
-        let [left, right, top, bottom] = s.at.on_sides();
+        let twice = reaches.get(s.image).filter(|(_, whole)| *whole > 0.0).map_or(Vec2::ZERO, |(sum, whole)| *sum * 2.0 / *whole);
+        // Whether the piece stops at side `side` of the image (as in `on`): `past` is what it reaches
+        // of the image's plane past that side.
+        let stops = |side: usize, past: Rect| {
+            if past.width() <= 0.0 || past.height() <= 0.0 {
+                return false;
+            }
+            // Pieces within twice the image's reach are one stretch of it with this piece, as where
+            // the edge curves inward. A piece turned over lies across a fold from this one, and
+            // counts so along the side only.
+            let along = if side < 2 { Vec2::new(0.0, twice.y) } else { Vec2::new(twice.x, 0.0) };
+            if !s.on[side] {
+                let across = if side < 2 { Vec2::new(f64::INFINITY, 0.0) } else { Vec2::new(0.0, f64::INFINITY) };
+                return all.iter().flatten().any(|o| o.image == s.image && o.on[side] && near(o, across));
+            }
+            let part = convex_intersection(&wide, &frame_corners(xf, past));
+            let part_bounds = bounds(&part);
+            let touching = (1e-6 * reach * reach).max(1e-9);
+            part.len() > 2
+                && all.iter().flatten().any(|o| {
+                    o.image == s.image
+                        && o.page_bounds.overlaps(part_bounds)
+                        && !near(o, if (o.at.xf.determinant() > 0.0) == (xf.determinant() > 0.0) { twice } else { along })
+                        && signed_area(&convex_intersection(&part, &o.page)).abs() > touching
+                })
+        };
         Sides {
-            left: covered(&left, &|p| Point::new(-dx, p.y)),
-            right: covered(&right, &|p| Point::new(w + dx, p.y)),
-            top: covered(&top, &|p| Point::new(p.x, -dy)),
-            bottom: covered(&bottom, &|p| Point::new(p.x, h + dy)),
+            left: stops(0, Rect { x1: 0.0, ..all_px }),
+            right: stops(1, Rect { x0: w, ..all_px }),
+            top: stops(2, Rect { y1: 0.0, ..all_px }),
+            bottom: stops(3, Rect { y0: h, ..all_px }),
         }
     };
     all.iter().map(|s| s.as_ref().map(over).unwrap_or_default()).collect()
 }
 
-/// Is `p` inside convex polygon `poly`, wound either way?
-fn polygon_contains(poly: &[Point], p: Point) -> bool {
-    let sides = || poly.iter().zip(poly.iter().cycle().skip(1)).map(|(a, b)| (*b - *a).cross(p - *a));
-    poly.len() > 2 && (sides().all(|c| c > 0.0) || sides().all(|c| c < 0.0))
-}
-
-/// Is `n` a piece of a mesh-warped image whose image the warp squeezed to a line or a point? It
-/// shows nothing.
+/// Is `n` a piece of a mesh-warped image that shows nothing: the warp squeezed its image to a line
+/// or a point, and its clipping path has no paint of its own?
 pub fn collapsed_warp_piece(n: &Node) -> bool {
-    n.warp_piece_image().filter(|i| !i.is_distorted_image()).is_some_and(|i| matches!(&i.kind, NodeKind::Image(im) if collapsed(im.xf)))
+    collapsed_image(n)
+        && n.children().and_then(|c| c.first()).is_none_or(|clip| {
+            let paint = clip.clip_paint();
+            paint.background.is_none() && paint.fill.is_none() && paint.stroke.is_none()
+        })
 }
 
-/// Does `xf` map the plane to a line or a point?
-fn collapsed(xf: Affine) -> bool {
-    let det = xf.determinant();
-    !(det.is_finite() && det.abs() > 1e-12)
+/// Did the warp squeeze the image of piece `n` to a line or a point?
+fn collapsed_image(n: &Node) -> bool {
+    n.warp_piece_image().filter(|i| !i.is_distorted_image()).is_some_and(|i| matches!(&i.kind, NodeKind::Image(im) if collapsed(im)))
+}
+
+/// Does `im`'s placement squeeze it to a line or a point? How thick the image is across is compared
+/// with its length and with where it lies, which bound how exactly its corners are known. An image
+/// that is only small is not squeezed: it shows when the view is enlarged enough.
+fn collapsed(im: &ImageObject) -> bool {
+    let [a, b, c, d, e, f] = im.xf.as_coeffs();
+    let size = f64::from(im.width.max(im.height));
+    let length = a.hypot(b).max(c.hypot(d));
+    let det = im.xf.determinant();
+    !(det.is_finite() && det.abs() * size > 1e-12 * length * (length * size + e.abs() + f.abs()))
+}
+
+/// Does a piece of a mesh-warped image keep its stored triangle because `xf` places its image too
+/// small to widen it?
+fn too_small_to_widen(xf: Affine) -> bool {
+    xf.determinant().abs() <= 1e-12
+}
+
+/// Does the opacity mask that cuts piece `n` of a mesh-warped image show the image less than whole
+/// inside its art?
+pub(crate) fn mask_dims(n: &Node) -> bool {
+    n.extras().mask.as_deref().is_some_and(|m| !m.disabled && !opaque_white(m))
+}
+
+/// Does opacity mask `m` show the art whole inside its own art and hide it outside: one opaque white
+/// fill, with Clip on and Invert off?
+fn opaque_white(m: &OpacityMask) -> bool {
+    let a = &m.art;
+    let shows = |p: &Paint| !matches!(p, Paint::None);
+    let white = |p: &Paint| matches!(p, Paint::Solid { color, .. } if color.to_rgb_uncalibrated().iter().all(|c| *c > 0.999));
+    let mut fills = 0;
+    for i in &a.appearance.items {
+        match i {
+            AppearanceItem::Fill(f) if f.visible && shows(&f.paint) => {
+                if !(white(&f.paint) && f.opacity >= 1.0 && f.blend == BlendMode::Normal && f.effects.is_empty()) {
+                    return false;
+                }
+                fills += 1;
+            }
+            AppearanceItem::Stroke(s) if s.visible && shows(&s.paint) => return false,
+            _ => {}
+        }
+    }
+    m.clip && !m.invert && fills > 0 && a.visible && a.has_default_transparency() && a.appearance.effects.is_empty()
 }
 
 /// The part of piece `n`'s triangle `t` inside its image's own frame.
@@ -228,9 +356,12 @@ fn in_frame(n: &Node, t: &[Point; 3]) -> Option<Vec<Point>> {
 /// a mesh-warped image, or its image or the triangle has been changed.
 fn piece_triangle(n: &Node) -> Option<[Point; 3]> {
     let NodeKind::Image(im) = &n.warp_piece_image().filter(|i| !i.is_distorted_image())?.kind else { return None };
-    if collapsed(im.xf) {
-        return None;
-    }
+    if collapsed(im) || too_small_to_widen(im.xf) { None } else { stored_triangle(n) }
+}
+
+/// [`piece_triangle`] whatever the size of the piece.
+fn stored_triangle(n: &Node) -> Option<[Point; 3]> {
+    n.warp_piece_image().filter(|i| !i.is_distorted_image())?;
     let masked = n.extras().mask.is_some();
     // A piece with another mask than the triangle that cuts its image is drawn as it is.
     if masked && !matches!(n.kind, NodeKind::Image(_)) {
@@ -308,8 +439,10 @@ fn triangle(n: &Node) -> Option<[Point; 3]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::warp_pieces_translucent;
+    use vectorcraft_doc::color::Color;
     use vectorcraft_doc::live::mesh_warp_image;
-    use vectorcraft_doc::{ImageObject, NodeId};
+    use vectorcraft_doc::{Document, NodeId};
 
     /// The pieces of a 40 × 40 pt image at (0, 0) cut into 4 × 4 cells.
     fn pieces(masked: bool) -> Vec<Arc<Node>> {
@@ -396,18 +529,35 @@ mod tests {
             pieces = mesh_warp_image(&n, &im, &fold, 4, false, masked).children().unwrap().to_vec();
             let outline = warp_pieces_outline(pieces.iter().map(|p| (&**p, false)));
             // The image's left edge lies along its right edge, not over another part of it.
-            assert!(warp_pieces_edge_over(&pieces).iter().all(|over| *over == Sides::default()), "masked {masked}");
-            // The edges of a copy of the image, moved by half a cell, lie over the first one.
+            assert!(edges(&pieces, 0.5).iter().all(|over| *over == Sides::default()), "masked {masked}");
+            // The edges of a copy of the image, moved by half a cell, lie over the first one, which
+            // is another image.
             let moved = |p: Point| Point::new(p.x + 5.0, p.y + 5.0);
             let mut copies: Vec<Arc<Node>> = mesh_warp_image(&n, &im, &|p| p, 4, false, masked).children().unwrap().to_vec();
             copies.extend(mesh_warp_image(&n, &im, &moved, 4, false, masked).children().unwrap().iter().cloned());
-            let over = warp_pieces_edge_over(&copies);
-            assert!(over[..32].iter().any(|o| o.right) && over[..32].iter().all(|o| !o.left && !o.top), "masked {masked}: {over:?}");
-            assert!(over[32..].iter().any(|o| o.left) && over[32..].iter().all(|o| !o.right && !o.bottom), "masked {masked}: {over:?}");
+            let images = warp_piece_images(&copies);
+            assert!(images[..32].iter().all(|i| *i == Some(0)) && images[32..].iter().all(|i| *i == Some(1)), "masked {masked}: {images:?}");
+            assert!(edges(&copies, 0.5).iter().all(|over| *over == Sides::default()), "masked {masked}");
+            // The order the pieces are drawn in does not split an image.
+            copies.reverse();
+            let images = warp_piece_images(&copies);
+            assert!(images[..32].iter().all(|i| *i == Some(0)) && images[32..].iter().all(|i| *i == Some(1)), "masked {masked}: {images:?}");
+            // The triangle of an image's first piece was reshaped, and the image of another replaced.
+            copies.reverse();
+            for copy in 0..2 {
+                let quad = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (4.0, 6.0)].map(|(x, y)| Point::new(x, y));
+                copies[32 * copy] = Arc::new(with_shape(&copies[32 * copy], &quad).unwrap());
+            }
+            if !masked {
+                let art = Node::path(NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), Appearance::default());
+                Arc::make_mut(&mut copies[9]).children_mut().unwrap()[1] = Arc::new(art);
+            }
+            let images = warp_piece_images(&copies);
+            assert!(images[..32].iter().all(|i| *i == Some(0)) && images[33..].iter().all(|i| *i == Some(1)), "masked {masked}: {images:?}");
             // Folded at 28 pt, the left edge lies over the image at 56 pt less its right part.
             let fold = |p: Point| Point::new(if p.x < 28.0 { 28.0 - (28.0 - p.x) * 0.3 } else { 28.0 - (p.x - 28.0) }, p.y);
             let folded = mesh_warp_image(&n, &im, &fold, 4, false, masked).children().unwrap().to_vec();
-            let over = warp_pieces_edge_over(&folded);
+            let over = edges(&folded, 0.1);
             for (p, over) in folded.iter().zip(over) {
                 let NodeKind::Image(im) = &p.warp_piece_image().unwrap().kind else { panic!("an image") };
                 let t = triangle(p.knockout_outline().unwrap()).unwrap().map(|q| im.xf.inverse() * q);
@@ -422,6 +572,116 @@ mod tests {
                     assert!(outline.winding(q) != 0, "masked {masked}: {q:?}");
                 }
             }
+        }
+    }
+
+    /// The sides that `pieces` stop at drawn `reach` past their triangles.
+    fn edges(pieces: &[Arc<Node>], reach: f64) -> Vec<Sides> {
+        warp_pieces_edge_over(pieces, &warp_piece_images(pieces), reach)
+    }
+
+    /// The image of [`pieces`] pushed through `f`, as 4 × 4 cells.
+    fn bent(f: &dyn Fn(Point) -> Point, xf: Affine, masked: bool) -> Vec<Arc<Node>> {
+        let im = ImageObject { key: "k".into(), width: 8, height: 8, xf, link: None, placement: Default::default(), pixels: None };
+        let n = Node::new(NodeId(1), NodeKind::Image(Box::new(im.clone())));
+        mesh_warp_image(&n, &im, f, 4, false, masked).children().unwrap().to_vec()
+    }
+
+    #[test]
+    fn a_piece_stops_where_its_reach_meets_another_part_of_the_image() {
+        // The image bent into a ring whose ends are about 4 pt apart.
+        let ring = |p: Point| {
+            let (angle, r) = (p.x / 40.0 * 0.98 * std::f64::consts::TAU, 40.0 - p.y / 4.0);
+            Point::new(r * angle.cos(), r * angle.sin())
+        };
+        for masked in [false, true] {
+            let ring = bent(&ring, Affine::scale(5.0), masked);
+            assert!(edges(&ring, 0.5).iter().all(|over| *over == Sides::default()), "masked {masked}");
+            let over = edges(&ring, 6.0);
+            assert!(over.iter().any(|o| o.left) && over.iter().any(|o| o.right), "masked {masked}: {over:?}");
+        }
+        // The first column is squeezed to a tenth of a point and its left edge folded over the third,
+        // which is within twice the longer reach.
+        let fold = |p: Point| {
+            let x = match p.x {
+                x if x < 10.0 => 25.0 + (10.0 - x) * 0.01,
+                x if x < 20.0 => 25.0 - (x - 10.0) * 0.5,
+                x => x,
+            };
+            Point::new(x, p.y)
+        };
+        for masked in [false, true] {
+            let folded = bent(&fold, Affine::scale(5.0), masked);
+            for reach in [0.5, 6.0] {
+                let mut first = 0;
+                for (p, over) in folded.iter().zip(edges(&folded, reach)) {
+                    let at = Pixels::new(p, &piece_triangle(p).unwrap()).unwrap();
+                    if !at.on_sides()[0].is_empty() {
+                        first += 1;
+                        assert!(over.left, "masked {masked}, reach {reach}: {:?}", at.t);
+                    }
+                }
+                assert_eq!(first, 8, "masked {masked}");
+            }
+        }
+        // The first column is squeezed to a line, so the second one is the edge that shows.
+        let pinch = |p: Point| Point::new(p.x.max(10.0), p.y);
+        for masked in [false, true] {
+            assert!(edges(&bent(&pinch, Affine::scale(5.0), masked), 12.0).iter().all(|o| !o.left), "masked {masked}");
+            let whole = edges(&bent(&|p| p, Affine::scale(5.0), masked), 12.0);
+            assert!(whole.iter().any(|o| o.left), "masked {masked}");
+        }
+    }
+
+    #[test]
+    fn only_an_image_squeezed_to_a_line_shows_nothing() {
+        for masked in [false, true] {
+            // 8 pixels over 4 millionths of a point: its area in points is below the limit for
+            // widening, and it shows in an enlarged view.
+            for p in bent(&|p| p, Affine::scale(5e-7), masked) {
+                assert!(!collapsed_warp_piece(&p), "masked {masked}");
+                assert!(widened_warp_piece(&p, 1.0).is_none(), "masked {masked}");
+                // It is drawn with the other pieces, its triangle as it is.
+                let drawn = spread_warp_piece(&p, 1.0, Sides::default()).unwrap();
+                assert_eq!(triangle(drawn.knockout_outline().unwrap()), triangle(p.knockout_outline().unwrap()), "masked {masked}");
+            }
+            let small = bent(&|p| p, Affine::scale(5e-6), masked);
+            let b = warp_pieces_outline(small.iter().map(|p| (&**p, false))).bounding_box();
+            assert!((b.width() - 4e-5).abs() < 1e-7 && (b.height() - 4e-5).abs() < 1e-7, "masked {masked}: {b:?}");
+            assert!(bent(&|p| Point::new(p.x, 3.0), Affine::scale(5.0), masked).iter().all(|p| collapsed_warp_piece(p)), "masked {masked}");
+            // Far from the origin the corners of a slanted line are rounded off it.
+            let line = |p: Point| Point::new(1e4 + 0.37 * (p.x + p.y), 1e4 + 0.21 * (p.x + p.y));
+            assert!(bent(&line, Affine::scale(5.0), masked).iter().all(|p| collapsed_warp_piece(p)), "masked {masked}");
+        }
+        // A clipping path that was given a paint shows it over a squeezed image too.
+        let mut painted = (*bent(&|p| Point::new(p.x, 3.0), Affine::scale(5.0), false)[0]).clone();
+        let paint = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        Arc::make_mut(&mut painted.children_mut().unwrap()[0]).appearance = paint.into();
+        assert!(!collapsed_warp_piece(&painted));
+    }
+
+    #[test]
+    fn a_piece_whose_mask_is_not_opaque_white_is_translucent() {
+        let doc = Document::new(100.0, 100.0);
+        let piece = pieces(true).swap_remove(9);
+        // The image has no pixels in the document, so only the masks can say that a piece is.
+        assert!(!warp_pieces_translucent(&doc, &[&piece]));
+        type Change = fn(&mut Node);
+        let changes: [Change; 3] = [
+            |art| art.opacity = 0.5,
+            |art| art.appearance = Appearance::basic(Paint::solid(Color::rgb(0.5, 0.5, 0.5)), Paint::None, 0.0).into(),
+            |art| {
+                if let AppearanceItem::Fill(f) = &mut art.appearance.items[0] {
+                    f.opacity = 0.5;
+                }
+            },
+        ];
+        for (i, change) in changes.into_iter().enumerate() {
+            let mut dim = (*piece).clone();
+            change(Arc::make_mut(&mut dim.extras_mut().mask.as_deref_mut().unwrap().art));
+            assert!(warp_pieces_translucent(&doc, &[&piece, &dim]), "change {i}");
+            // A knockout group shows one piece at a pixel, so a renderer still widens it.
+            assert!(widened_warp_piece(&dim, 1.0).is_some(), "change {i}");
         }
     }
 
