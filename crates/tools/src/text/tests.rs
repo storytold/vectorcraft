@@ -2218,7 +2218,8 @@ fn a_drag_from_a_port_after_a_click_in_the_text_there_selects() {
     assert!(held.editing.is_none() && shows_loaded(&held, &c));
 }
 
-/// A character of one frame comes before the port of another selected frame that touches it.
+/// A character of one frame comes before the port of another selected frame that touches it, whether
+/// or not that text is being edited.
 #[test]
 fn a_press_on_a_character_beside_the_port_of_another_frame_edits_the_text() {
     let (mut d, ids) = area_frames(&["HHH", ""]);
@@ -2230,11 +2231,15 @@ fn a_press_on_a_character_beside_the_port_of_another_frame_edits_the_text() {
     let c = cx(&d, &sel, &p);
     let at = Point::new(90.0, 50.0 + PORT_RISE_PX);
     assert_eq!(port_at(&c, at), Some((ids[1], Port::In)));
-    let mut tool = TypeTool::new("type");
-    tool.start_editing(ids[0], 0);
-    click(&mut tool, &c, at.x, at.y);
-    assert_eq!(tool.editing, Some(ids[0]));
-    assert!(tool.loaded.is_none() && tool.caret > 0);
+    for editing in [false, true] {
+        let mut tool = TypeTool::new("type");
+        if editing {
+            tool.start_editing(ids[0], 0);
+        }
+        click(&mut tool, &c, at.x, at.y);
+        assert_eq!(tool.editing, Some(ids[0]), "editing {editing}");
+        assert!(tool.loaded.is_none() && tool.caret > 0, "editing {editing}");
+    }
 }
 
 /// The out port of type on a closed path lies on the path below the first characters: a press on
