@@ -388,7 +388,7 @@ mod tests {
         app.run("swatch.new", json!({"name": "Ink", "color": "#cc0066", "spot": true})).unwrap();
         let ramp = json!({"stops": [{"offset": 0, "color": "#ffcc00"}, {"offset": 1, "color": "#cc3300"}]});
         for (name, fill) in
-            [("Sunset", json!({"gradient": ramp})), ("Spots", json!({"swatch": "Dots"})), ("Pale", json!({"swatch": "Ink", "tint": 40}))]
+            [("Dusk", json!({"gradient": ramp})), ("Spots", json!({"swatch": "Dots"})), ("Pale", json!({"swatch": "Ink", "tint": 40}))]
         {
             app.run("paint.setFill", fill).unwrap();
             let fields = [

@@ -530,7 +530,7 @@ fn a_new_swatch_is_added_to_a_library_under_its_name() {
     run(&mut s, "swatch.new", json!({"name": "Base", "color": "#000000", "global": true}));
     run(&mut s, "swatch.new", json!({"paint": {"swatch": "Base", "tint": 50}, "addToLibrary": brand}));
     let ramp = json!({"stops": [{"offset": 0, "color": "#ffcc00"}, {"offset": 1, "color": "#cc3300"}], "start": [0, 0], "end": [40, 20]});
-    run(&mut s, "swatch.new", json!({"name": "Sunset", "gradient": ramp, "addToLibrary": brand}));
+    run(&mut s, "swatch.new", json!({"name": "Dusk", "gradient": ramp, "addToLibrary": brand}));
     let dot = run(&mut s, "shape.ellipse", json!({"x": 0, "y": 0, "width": 10, "height": 10}))["id"].clone();
     make_pattern(&mut s, &dot, "Dots");
     run(&mut s, "swatch.new", json!({"name": "Spots", "pattern": "Dots", "addToLibrary": brand}));
@@ -544,7 +544,7 @@ fn a_new_swatch_is_added_to_a_library_under_its_name() {
     let shown = s.doc().unwrap().doc.swatch("Base 50%").unwrap().paint.color().unwrap();
     assert_eq!(got["colors"][3]["hex"], json!(shown.to_hex()));
     let lib = s.libraries.get(brand.as_str().unwrap()).unwrap();
-    assert_eq!((lib.gradients.len(), lib.gradients[0].name.as_str(), lib.gradients[0].gradient.geom), (1, "Sunset", None));
+    assert_eq!((lib.gradients.len(), lib.gradients[0].name.as_str(), lib.gradients[0].gradient.geom), (1, "Dusk", None));
     assert_eq!((lib.patterns.len(), lib.patterns[0].name.as_str(), lib.patterns[0].pattern.as_str()), (1, "Spots", "Dots"));
     assert_eq!(run(&mut s, "library.get", json!({"library": "Client"}))["colors"], json!([]));
 }
