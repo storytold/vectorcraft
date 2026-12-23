@@ -3033,7 +3033,8 @@ fn light_type_from_a_colorized_image_takes_a_tint_of_its_paint() {
         assert_eq!(opaque.len(), 4, "T, y, p and e");
         for fill in opaque {
             let Paint::Solid { color, swatch: linked, tint } = fill else { panic!("a solid fill") };
-            assert!(color.to_rgb().iter().all(|c| *c >= 0.95), "{color:?}");
+            let [r, g, b] = color.to_rgb();
+            assert!(r.min(g).min(b) >= 0.95, "{color:?}");
             assert_eq!(linked, swatch);
             assert!(if swatch.is_some() { tint < 0.05 } else { tint == 1.0 }, "{tint}");
         }
