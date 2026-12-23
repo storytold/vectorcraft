@@ -890,6 +890,47 @@ fn a_renderer_keeps_brush_art_bounds_for_the_next_artboard() {
     assert!(renderer.pass_brushes.is_empty(), "the brush art bounds go with the pass");
 }
 
+/// A renderer measures brush art again once a plug-in that only the brush's art uses is installed:
+/// that of an object, and that of the objects a layer's Pathfinder and Transform effects draw.
+#[test]
+fn a_renderer_measures_brush_art_again_when_a_plugin_in_the_brush_is_installed() {
+    use craft_geom::{PathData, SubPath};
+    use vectorcraft_plugins::wat as tpl;
+
+    let board = Rect::new(0.0, 0.0, 200.0, 100.0);
+    let triangle = PathData::single(SubPath::polyline(&[Point::new(5.0, 5.0), Point::new(180.0, 5.0), Point::new(5.0, 95.0)], true));
+    let output = serde_json::json!({"objects": [{"path": triangle}]}).to_string();
+    for (what, id, layer_effects) in [
+        ("an object", "test.render.pass-brush-art", &[][..]),
+        ("a layer's evaluated art", "test.render.pass-brush-pieces", &["pathfinder.add", "distort.transform"][..]),
+    ] {
+        let effect = |id: &str, params| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+        let mut d = with_brush_kind(nib_doc(), |kind| {
+            let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+            let mut art = Node::path(vectorcraft_doc::NodeId(0), shapes::rectangle(Rect::new(-4.0, -4.0, 4.0, 4.0)), look);
+            art.appearance.effects.push(effect(&format!("plugin.{id}"), serde_json::json!({})));
+            *kind = vectorcraft_brush::BrushKind::Scatter(vectorcraft_brush::Scatter { art, ..Default::default() });
+        });
+        let mut look = Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 1.0);
+        look.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+        let rect = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(60.0, 40.0, 80.0, 60.0)), look);
+        let mut d = holding(d, rect);
+        let layer = Arc::make_mut(&mut d.layers[0]);
+        layer.appearance.effects.extend(layer_effects.iter().map(|id| effect(id, serde_json::json!({"moveH": 5}))));
+
+        let mut renderer = Renderer::new();
+        let before = renderer.art_bounds_on(&d, board);
+        assert_eq!(before, art_bounds_on(&d, board), "{what} before the plug-in is installed");
+        let module = wat::parse_str(tpl::returning(&tpl::manifest(id, "effect", "{}"), &output)).unwrap();
+        vectorcraft_plugins::registry::install_bytes(&module).unwrap();
+        let after = renderer.art_bounds_on(&d, board);
+        let fresh = art_bounds_on(&d, board);
+        assert!(vectorcraft_plugins::registry::remove(id), "the plug-in was installed");
+        assert_ne!(fresh, before, "the plug-in changes the brush art of {what}");
+        assert_eq!(after, fresh, "{what} once the plug-in is installed");
+    }
+}
+
 /// Brush art that is not drawn takes no part in Fit to Artwork Bounds: a member of a clipping group,
 /// a transparent object, and an object that a layer's Pathfinder effect takes. The pieces that the
 /// effect makes count with theirs.
