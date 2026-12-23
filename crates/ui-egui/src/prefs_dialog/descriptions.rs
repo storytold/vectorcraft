@@ -548,6 +548,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     ("exportAsRasterOptions", "Shows raster format settings in Export As before you choose a destination."),
     (
+        "showPrintAndCut",
+        "Show Export Print and Cut PDFs under Object > Cutting to save separate artwork and contour files with shared registration marks.",
+    ),
+    (
         "exportForScreensExtended",
         "Export for Screens also shows Export Preset with Save and Delete buttons, Folders in place of Create Sub-folders, Insert for filename tokens, Start at, an example file name and a Preset list for the format rows; off, it shows the standard controls only.",
     ),
