@@ -7086,9 +7086,11 @@ fn a_view_keeps_the_content_that_glass_after_it_shifts_in() {
     assert!(past > 0.0, "a shadow paints past the content");
     let both = window(&[glass, shadow].concat(), 0.0);
     assert_eq!(both, view.inflate(60.0 + past, 60.0 + past));
-    // Half of a 1 pt line and half of a 1 pt square, and a pixel of a coarse raster more.
+    // Half of a 1 pt line and half of a 1 pt square, a pixel of a coarse raster more, and the
+    // coverage up to 2.5 pixels each way from there.
     let edges = fx("stylize.glowingEdges", json!({"edgeWidth": 1, "smoothness": 1}));
-    assert_eq!(window(&edges, 3.0), view.inflate(4.0, 4.0));
+    let far = 4.0 + 7.5 * std::f64::consts::SQRT_2;
+    assert!((window(&edges, 3.0).x1 - view.x1 - far).abs() < 1e-9, "{:?}", window(&edges, 3.0));
 }
 
 /// Glowing Edges draws an edge as bright as the change across it, so a zoomed-in frame draws a

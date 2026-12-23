@@ -237,6 +237,7 @@ fn glowing_edges_draw_no_line_at_the_bounds_of_translucent_art() {
 #[test]
 fn diffuse_glow_without_a_glow_reads_nothing_around_a_pixel() {
     assert_eq!(parsed("distort.diffuseGlow", json!({"glowAmount": 0})).reach(1.0), Some(0.0));
+    assert_eq!(parsed("distort.diffuseGlow", json!({"glowAmount": 0})).reach_in(1.0, 30.0), Some(0.0));
     assert!(parsed("distort.diffuseGlow", json!({"glowAmount": 1})).reach(1.0) > Some(0.0));
 }
 
@@ -266,6 +267,42 @@ fn glowing_edges_reach_holds_the_pixel_a_thin_line_reads_in_a_coarse_raster() {
     assert!(row[w / 2 - 1][0] > 0 && row[w / 2 - 2][0] == 0, "one pixel beside the edge glows: {row:?}");
     let reach = fx.reach_in(1.0, coarse.px).unwrap();
     assert!(reach >= coarse.px, "a color {} pt away decides the pixel, past a reach of {reach} pt", coarse.px);
+}
+
+/// Whether anything is painted two pixels past the corner pixel of an object decides that pixel's
+/// tone on the paper, and with it the pixels around it that the filter reads the tone for.
+/// [`PixelFx::reach_in`] counts both steps.
+#[test]
+fn the_coverage_that_decides_a_tone_counts_towards_the_reach() {
+    let side = 12usize;
+    // The farthest changed pixel: the corner itself, and the one beside it that a thin line reaches.
+    for (id, p, px, far) in [
+        ("distort.diffuseGlow", json!({"graininess": 0}), 30.0, 2),
+        ("stylize.glowingEdges", json!({"edgeWidth": 1, "smoothness": 1, "edgeBrightness": 20}), 3.0, 3),
+    ] {
+        let fx = parsed(id, p);
+        // A black square of 6 pixels a side, half covered at its last corner.
+        let run = |speck: bool| {
+            let mut d = image(side, side, |x, y| match (x, y) {
+                (8, 8) => [0, 0, 0, 128],
+                (10, 10) if speck => [0, 0, 0, 255],
+                _ if (3..9).contains(&x) && (3..9).contains(&y) => [0, 0, 0, 255],
+                _ => [0; 4],
+            });
+            let size = 6.0 * px;
+            let coarse =
+                PixelSpace { to_doc: Affine::scale(px), px, center: Point::new(size, size), size: Vec2::new(size, size), ..space(side, side) };
+            fx.apply(&mut d, side, side, &coarse);
+            d
+        };
+        let (without, with) = (run(false), run(true));
+        let changed = without.as_chunks::<4>().0.iter().zip(with.as_chunks::<4>().0).enumerate().filter(|(_, (a, b))| a != b);
+        let from_speck = |i: usize| (i % side).abs_diff(10).max((i / side).abs_diff(10));
+        let farthest = changed.map(|(i, _)| from_speck(i)).max();
+        assert_eq!(farthest, Some(far), "{id}: pixels between the speck and the farthest one it changes");
+        let reach = fx.reach_in(1.0, px).unwrap();
+        assert!(reach >= far as f64 * px, "{id}: coverage {} pt away decides a pixel, past a reach of {reach} pt", far as f64 * px);
+    }
 }
 
 /// The pixels a view of part of the object draws match the whole object's: [`PixelFx::reach_in`] is

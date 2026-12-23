@@ -779,10 +779,13 @@ impl PixelFx {
     /// the two pixels: Glowing Edges' lines read a further pixel in part, and Glass and Ocean Ripple
     /// take the pixel that holds a point, whose center lies up to half a pixel farther each way.
     /// Glowing Edges reads at least a point farther, for a raster drawn with fewer pixels than asked.
+    /// Glowing Edges and Diffuse Glow work on tones that the coverage a few pixels away decides
+    /// ([`paper::tone_reach`]).
     pub fn reach_in(&self, line: f64, px: f64) -> Option<f64> {
         let reach = self.reach(line)?;
         Some(match self {
-            PixelFx::GlowingEdges { .. } => reach + px.max(1.0),
+            PixelFx::GlowingEdges { .. } => reach + px.max(1.0) + paper::tone_reach(px),
+            PixelFx::DiffuseGlow { .. } if reach > 0.0 => reach + paper::tone_reach(px),
             PixelFx::Glass { .. } | PixelFx::OceanRipple { .. } if reach > 0.0 => reach + std::f64::consts::FRAC_1_SQRT_2 * px,
             _ => reach,
         })

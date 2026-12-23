@@ -11,20 +11,32 @@ use craft_geom::Point;
 /// nor any of the object.
 pub(super) type Tone = Option<[u8; 3]>;
 
+/// A pixel whose center lies less than this many pixels from the object's bounds may be cut by them.
+const CUT: f64 = 0.75;
+/// How many pixels inside and outside the bounds the coverage next to such a pixel is read.
+const PAST: f64 = 1.25;
+
+/// How far (document units) from a pixel `px` across the coverage lies that decides its tone. The
+/// point read is up to [`CUT`] + [`PAST`] pixels away along each axis of the object, in a pixel
+/// whose center is up to half a pixel farther each way.
+pub(super) fn tone_reach(px: f64) -> f64 {
+    (CUT + PAST + 0.5) * std::f64::consts::SQRT_2 * px
+}
+
 /// The tones of `px`, `w` pixels a row.
 pub(super) fn tones(px: &[[u8; 4]], w: usize, space: &PixelSpace, place: &Place) -> Vec<Tone> {
     let half = 0.5 * space.size;
     // Where the object ends at its bounds, they may cut through the pixels this close to them. Those
     // cover the paper as much as the pixels just inside do: their own coverage would let white show
     // through and draw a line along the border of a picture.
-    let cut = 0.75 * place.px;
+    let cut = CUT * place.px;
     // The coverage of the pixel at `q` moved to `past` the bounds, on the sides it is close to.
     let coverage = |q: Point, past: f64| {
         let to = |v: f64, half: f64| if v.abs() > half - cut { (half + past).max(0.0).copysign(v) } else { v };
         let i = place.index(Point::new(to(q.x, half.x), to(q.y, half.y)))?;
         px.get(i).map(|p| f32::from(p[3]) / 255.0)
     };
-    let (inside, outside) = (-1.25 * place.px, 1.25 * place.px);
+    let (inside, outside) = (-PAST * place.px, PAST * place.px);
     px.iter()
         .enumerate()
         .map(|(i, p)| {

@@ -1830,10 +1830,13 @@ mod tests {
         let source = effects_source(&n, page, page, effects::PixelGrid { px: 0.0, line: 1.0 });
         // Its pixels are too small to add a hundredth of a point.
         assert!((60.0..60.01).contains(&-source.x0) && (70.0..70.01).contains(&source.y1), "{source:?}");
-        // A thin line in pixels 3 pt across reads the whole pixel beside it, which art may cover in part.
+        // A thin line in pixels 3 pt across reads the whole pixel beside it, which art may cover in
+        // part, and the coverage up to 2.5 pixels each way from there.
         n.appearance.effects =
             vec![Effect { id: "stylize.glowingEdges".into(), params: serde_json::json!({"edgeWidth": 1, "smoothness": 1}), visible: true }];
-        assert_eq!(effects_source(&n, page, page, effects::PixelGrid { px: 3.0, line: 1.0 }), page.inflate(7.0, 7.0));
+        let source = effects_source(&n, page, page, effects::PixelGrid { px: 3.0, line: 1.0 });
+        let far = 7.0 + 7.5 * std::f64::consts::SQRT_2;
+        assert!((source.x0 + far).abs() < 1e-9 && (source.y1 - 10.0 - far).abs() < 1e-9, "{source:?}");
     }
 
     #[test]

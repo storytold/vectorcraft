@@ -1505,13 +1505,13 @@ mod tests {
         assert_eq!(grown(vec![], vec![glass(&far), glass(&near)], fine), 900.0, "two effects of the group");
         assert_eq!(grown(vec![glass(&near)], vec![glass(&far)], fine), 600.0, "an effect of its fill leaves the gradient alone");
         // Half of the line and of the square, the pixel beside the line and the one the art's edge
-        // covers in part.
+        // covers in part (7 pt), and the coverage up to 2.5 pixels each way from there (10.6 pt).
         let edges = effect("stylize.glowingEdges", edges);
         let coarse = effects::PixelGrid { px: 3.0, line: 1.0 };
-        assert_eq!(grown(vec![], vec![edges.clone()], coarse), 70.0);
+        assert_eq!(grown(vec![], vec![edges.clone()], coarse), 176.0);
         // Before a Rasterize it runs on the image's pixels, which take in one more at their end.
         let rasterize = effect("rasterize", serde_json::json!({"useDocumentResolution": false, "resolution": 24}));
-        assert_eq!(grown(vec![], vec![edges.clone(), rasterize.clone()], fine), 100.0);
+        assert_eq!(grown(vec![], vec![edges.clone(), rasterize.clone()], fine), 206.0);
         // After it, on those the art is drawn in: 1 pt and the least of a point that the line reads.
         assert_eq!(grown(vec![], vec![rasterize.clone(), edges.clone()], fine), 50.0);
         // One inside the art that the Rasterize draws runs on the image's too.
@@ -1520,7 +1520,7 @@ mod tests {
         let mut outer = Node::group(NodeId(3), vec![Arc::new(inner)]);
         outer.appearance.effects = vec![rasterize];
         let warned = gradient_paths(&outer, fine)[0].bounds().unwrap();
-        assert!((warned.x0 + 10.0).abs() < 1e-3, "{warned:?}");
+        assert!((warned.x0 + 10.0 + 7.5 * std::f64::consts::SQRT_2).abs() < 1e-3, "{warned:?}");
         // Glass without distortion takes no colors from elsewhere.
         assert_eq!(grown(vec![], vec![effect("distort.glass", serde_json::json!({"distortion": 0}))], coarse), 0.0);
     }
