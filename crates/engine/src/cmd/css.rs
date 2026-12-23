@@ -27,7 +27,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Export CSS",
             [],
             None,
-            "{path?: string, scope?: selection|all (default selection when left out; ids? picks the objects), …options as css.selection, id?: object id (default: the selection)} a path or scope given as anything but a string, null included, is an error, and so is a malformed ids or id with scope all, which does not use them; write the CSS (css.selection, or css.generate for all; rasterized art that draws nothing gets no rule, and is an error when nothing else has one) to path and, with rasterize, each picture its rules refer to next to it (PNG of what the object draws, with the clips, masks and effects of the groups and layers that hold it, 1 px per point) → {path, bytes, rules: n, images: [path…], warnings}; no path → {data: the CSS, name: <document>.css, rules, images: [{name, dataBase64}], warnings}; warnings are css.selection's and the pictures' as document.export gives them (an image that couldn't be decoded, type in the fallback font or that doesn't fit its frame), each once",
+            "{path?: string, scope?: selection|all (default selection when left out; ids? picks the objects), …options as css.selection, id?: object id (default: the selection)} a path or scope given as anything but a string, null included, is an error, and so is a malformed ids or id with scope all, which does not use them; write the CSS (css.selection, or css.generate for all; with rasterize, an object that holds no art gets no rule, and is an error when nothing else has one; a path without a fill or stroke, also as a clipping path, keeps its rule) to path and, with rasterize, each picture its rules refer to next to it (PNG of what the object draws, with the clips, masks and effects of the groups and layers that hold it, 1 px per point) → {path, bytes, rules: n, images: [path…], warnings}; no path → {data: the CSS, name: <document>.css, rules, images: [{name, dataBase64}], warnings}; warnings are css.selection's and the pictures' as document.export gives them (an image that couldn't be decoded, type in the fallback font or that doesn't fit its frame), each once",
             has_doc,
             export
         ),
@@ -109,8 +109,8 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let mut sheet = sheet(s, p, ids, C)?;
     let doc = &s.doc()?.doc;
-    // The picture of each rule that refers to one. An object with nothing to draw in it gets no rule,
-    // and is an error when no other object has one.
+    // The picture of each rule that refers to one. An object that holds no art gets no rule, and is an
+    // error when no other object has one. A path that paints nothing has a box, so it keeps its rule.
     let mut pictures = Vec::new();
     let mut paints_nothing = None;
     let mut rules = Vec::with_capacity(sheet.rules.len());

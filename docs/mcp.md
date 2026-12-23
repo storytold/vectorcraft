@@ -19279,9 +19279,10 @@ says when CSS can't describe the art exactly (`unsupported`: other shapes, image
 written as its box, or with `rasterize: true` as `background-image: url(<class>.png)`. `units` is `px` (1 px per
 point, as in SVG export), `pt`, `mm`, `cm` or `in`; `unnamed: false` leaves out unnamed objects (counted in
 `skipped`). `css.generate` does the same for the whole document, and `css.export {path?, scope?: selection|all}`
-writes the `.css` file with the PNGs of rasterized art next to it (no path: `data` and `images` as base64). Rasterized art
-that draws nothing, such as an instance of a symbol with only template art, gets no rule, and is an error when no other
-object has one. A left-out
+writes the `.css` file with the PNGs of rasterized art next to it (no path: `data` and `images` as base64). With
+`rasterize`, an object that holds no art, such as an instance of a symbol with only template art, gets no rule, and is
+an error when no other object has one. A path without a fill or stroke, also as a clipping path, has a box and keeps its
+rule. A left-out
 `scope` exports the selection; a `path` or `scope` given as anything but a string, `null` included, is an error, and
 nothing is written. `css.generate` and `css.export {scope: "all"}` do not use `ids` or `id`, but a malformed one is still
 an error. Its `warnings` add the PNGs' notes to the CSS's, each once (an image that couldn't be decoded,
