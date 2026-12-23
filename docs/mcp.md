@@ -23069,8 +23069,11 @@ defines differently is not copied, and a color linked to it keeps its color with
 embedded image's plate is the exception: the plate and the colors linked to that swatch use a swatch with a numbered
 name, which is added when the document has no matching one. Both commands fail and change nothing when these resources
 can't join the document, when placed documents in the envelope contain each other or are placed in one another more than
-8 files deep (`object.expand` counts from the files inside the placed one), or when more than 256 nested placed
-documents need to be read.
+8 files deep, or when more than 256 nested placed documents need to be read. `object.expand` replaces the placed
+documents directly in the envelope first, and when it also expands symbol instances, then those that are in the
+envelope after that. It counts only the files inside the ones it replaced. Transform effects that stay live on the art
+have the move of the placed art in their `moveH` and `moveV`. A move over 10,000,000 pt on either axis is shortened to
+that limit in the same direction, and with `random` on the effect takes new random shares of these values.
 Type inside an envelope distorts as its glyph outlines, run by run in each run's paint, on the canvas and in every
 export (SVG, PDF, EPS, EMF/WMF, DXF).
 An envelope maps type from the bounds of its glyph outlines, underlines and strikethroughs instead of its laid-out

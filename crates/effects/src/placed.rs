@@ -465,6 +465,73 @@ fn follow_look(look: &mut Appearance, a: Affine, up: Later) -> Later {
     below
 }
 
+/// Gives the Transform effects in `n`, art of a placed document that joins a document, only the
+/// parameters that the effect's dialog and commands show ([`plain_transform`]), in its opacity masks
+/// too.
+pub fn plain_transforms(n: &mut Node) {
+    if !holds_placed_transform(n) {
+        return;
+    }
+    let plain = |look: &mut Appearance| {
+        look.effects.iter_mut().for_each(plain_transform);
+        look.items.iter_mut().flat_map(|item| item.effects_mut()).for_each(plain_transform);
+    };
+    if look_holds(&n.appearance, is_placed_transform) {
+        plain(&mut n.appearance);
+    }
+    if let NodeKind::Text(t) = &mut n.kind
+        && let Some(path) = t.type_path_paint.as_deref_mut()
+    {
+        plain(path);
+    }
+    if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
+        plain_transforms(Arc::make_mut(&mut mask.art));
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        plain_transforms(Arc::make_mut(c));
+    }
+}
+
+/// Puts the [`crate::distort::MOVE_MAP`] of Transform effect `e` into its move and drops
+/// [`crate::distort::SCALE_SHARES_SWAPPED`]. A move over the longest one the effect takes becomes
+/// that long in its own direction. With Random on, the move and scales then take shares of the
+/// values they show.
+fn plain_transform(e: &mut Effect) {
+    if !is_placed_transform(e) {
+        return;
+    }
+    if let Some(map) = crate::distort::move_map(&e.params) {
+        let most = crate::distort::MAX_MOVE;
+        let to = crate::distort::mapped_move(map, crate::distort::move_values(&e.params));
+        let fit = most / to.x.abs().max(to.y.abs()).max(most);
+        set_params(e, [("moveH", (to.x * fit).clamp(-most, most)), ("moveV", (to.y * fit).clamp(-most, most))]);
+    }
+    if let Some(p) = e.params.as_object_mut() {
+        p.remove(crate::distort::MOVE_MAP);
+        p.remove(crate::distort::SCALE_SHARES_SWAPPED);
+    }
+}
+
+/// Whether `e` is a Transform effect with parameters that [`follow_transform_effect`] adds.
+fn is_placed_transform(e: &Effect) -> bool {
+    e.id == TRANSFORM && [crate::distort::MOVE_MAP, crate::distort::SCALE_SHARES_SWAPPED].iter().any(|key| e.params.get(*key).is_some())
+}
+
+/// Whether an effect of `look`, on the object or on a fill or stroke, is one that `is` finds.
+fn look_holds(look: &Appearance, is: impl Fn(&Effect) -> bool) -> bool {
+    look.effects.iter().chain(look.items.iter().flat_map(|item| item.effects())).any(is)
+}
+
+/// Whether `n`, its opacity masks included, holds an effect that [`plain_transform`] changes.
+fn holds_placed_transform(n: &Node) -> bool {
+    let mut found = false;
+    walk_with_masks(n, &mut |n| {
+        found |= look_holds(&n.appearance, is_placed_transform)
+            || matches!(&n.kind, NodeKind::Text(t) if t.type_path_paint.as_deref().is_some_and(|path| look_holds(path, is_placed_transform)));
+    });
+    found
+}
+
 /// Whether the placement does more than move the file's art.
 fn resized(file: &FileArt<'_>) -> bool {
     file.xf.with_translation(Vec2::ZERO) != Affine::IDENTITY
