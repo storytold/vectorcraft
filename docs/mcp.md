@@ -23053,12 +23053,14 @@ image under its own affine map; SVG shares the pixels between the pieces), symbo
 and with Distort Appearance the strokes of paths (as their filled outlines) and the geometry effects of paths,
 groups, type, symbol instances, blends, envelopes, repeats, Intertwine objects and placed documents, and a group's own
 fills and strokes. Without Distort Appearance these effects, fills and strokes apply to the bent art, and so do the
-effects of images and gradient meshes with it on. File exports, printing and Flatten Transparency differ from the
-canvas here: with the option on or off, they apply the geometry effects of the contents first and then fit the
-envelope to the result. There a Transform effect that moves all the contents of an envelope made with a mesh or a top
-object does not move them, because the mesh or the top object's path stays where it is. A warp envelope moves with its
-contents, by the full distance. With Distort Appearance, Distort Linear Gradients bends linear gradients and Distort
-Pattern Fills the pattern tiles.
+effects of images and gradient meshes with it on. PNG, JPEG, WebP, GIF, TIFF, BMP, TGA and PSD exports, web exports
+and EPS previews draw the envelope as the canvas does. Legacy version 7 `.ai` files also bend these effects with the
+art when Distort Appearance is on. The art of PDF, `.ai`, SVG, EPS, EMF, WMF, PICT, CMX, DXF, DWG and HP-GL files,
+printing and Flatten Transparency differ from the canvas here: with the option on or off, they apply the geometry
+effects of the contents first and then fit the envelope to the result. There a Transform effect that moves all the
+contents of an envelope made with a mesh or a top object does not move them, because the mesh or the top object's path
+stays where it is. A warp envelope moves with its contents, by the full distance. With Distort Appearance, Distort
+Linear Gradients bends linear gradients and Distort Pattern Fills the pattern tiles.
 Type's strokes (its characters' and those on its own appearance) don't bend, with Distort Appearance or without:
 they paint along the bent glyph outlines at their own weight, as `.ai` files draw type in an envelope, so a squeezed
 or stretched envelope keeps them as wide as they are, also in an envelope inside an envelope (#6644). Their
