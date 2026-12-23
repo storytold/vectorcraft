@@ -214,6 +214,37 @@ fn position_and_size_change_the_path_alone() {
     boxed(&s, id, Rect::new(0.0, 300.0, 100.0, 300.0));
 }
 
+/// Reading `p.top` between two changes writes the points, so the frame is not a rectangle in
+/// between. Its new height still turns Auto Size off, and a new width does not.
+#[test]
+fn auto_size_ends_with_a_height_set_one_point_at_a_time() {
+    let mut s = new_doc();
+    let id = area_type(&mut s);
+    change(&mut s, id, |n| {
+        if let NodeKind::Text(t) = &mut n.kind {
+            t.area.fit = AreaFit::AutoHeight;
+        }
+    });
+    let points = "var q = p.pathPoints; p.top;";
+    run(&mut s, &format!("{PATH} {points} q[1].anchor = [230, q[1].anchor[1]]; p.top; q[2].anchor = [230, q[2].anchor[1]];")).unwrap();
+    assert_eq!(type_of(&s, id).area.fit, AreaFit::AutoHeight);
+    run(&mut s, &format!("{PATH} {points} q[2].anchor = [230, p.top - 200]; q[3].anchor = [10, p.top - 200];")).unwrap();
+    assert_eq!(type_of(&s, id).area.fit, AreaFit::None);
+    boxed(&s, id, Rect::new(10.0, 10.0, 230.0, 210.0));
+}
+
+/// A gradient fitted to the frame stays fitted when the frame is flattened to a line and opened again.
+#[test]
+fn flattening_a_frame_keeps_its_gradient() {
+    let mut s = new_doc();
+    let id = area_type(&mut s);
+    s.execute("paint.setFill", &json!({"ids": [id.0], "typePaths": true, "gradient": {"kind": "linear"}})).unwrap();
+    let paint = type_of(&s, id).type_path_paint;
+    run(&mut s, &format!("{PATH} p.closed; p.setEntirePath([[10, 390], [130, 390], [130, 390], [10, 390]]);")).unwrap();
+    boxed(&s, id, Rect::new(10.0, 10.0, 130.0, 10.0));
+    assert_eq!(type_of(&s, id).type_path_paint, paint);
+}
+
 /// The start and end of a gradient placed on the type path move and scale with the path.
 #[test]
 fn a_placed_gradient_goes_with_the_path() {

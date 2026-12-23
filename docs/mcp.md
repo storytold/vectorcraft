@@ -5835,8 +5835,9 @@ through `$`:
   with fewer throws, and so does writing the points of a path left with fewer, which keeps the points it had. Opening a
   closed path removes an end bracket at or before the start. A `TextPath` stops working (`Stale page item`) when its
   frame is deleted or becomes point type. A hidden or locked frame can be read, and a change to its path throws
-  `Cannot edit`. `blendingMode`, `clipping`, `evenodd`, `guides`, `note`, `opacity`, `polarity`, `resolution` and `selectedPathPoints` throw an error that says they are not available yet, and so
-  does `selected` of a point of a type path.
+  `Cannot edit`. `blendingMode`, `clipping`, `evenodd`, `guides`, `note`, `opacity`,
+  `polarity`, `resolution` and `selectedPathPoints` throw an error that says they are not available yet, and so does
+  `selected` of a point of a type path.
 
   A `TextRange`
   (https://ai-scripting.docsforadobe.dev/jsobjref/TextRange/) has

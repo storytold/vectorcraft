@@ -6,7 +6,7 @@ use std::sync::Arc;
 use craft_geom::{Affine, Anchor, AnchorKind, Anchors, PathData, Point, SubPath, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::hit::{drawn_transform, drawn_transforms};
-use vectorcraft_doc::{AnchorRef, Document, Node, NodeId, NodeKind, Scaling, SegmentRef, Selection, TextKind};
+use vectorcraft_doc::{AnchorRef, AreaFit, Document, Node, NodeId, NodeKind, Scaling, SegmentRef, Selection, TextKind, TextObject};
 use vectorcraft_tools::addons::box3d::CustomShape;
 
 use super::create::anchor_from_json;
@@ -1253,7 +1253,21 @@ fn set_type_anchors(s: &mut Session, id: NodeId, data: &PathData) -> Result<Valu
     s.edit_with_trimmed_selection("Reshape", &[id], |d, sel| {
         let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind) else { return Err(EngineError::NoNode(id)) };
         let placed = if matches!(t.kind, TextKind::Area { .. }) {
-            super::typecmd::reshape_area_with(t, |t| t.set_type_path_outline(data))
+            super::typecmd::reshape_area_with(t, |t| {
+                let height = |t: &TextObject| match &t.kind {
+                    TextKind::Area { frame } => frame.bounds().map(|b| b.height()),
+                    _ => None,
+                };
+                let was = height(t);
+                if !t.set_type_path_outline(data) {
+                    return false;
+                }
+                // A frame that is not a rectangle keeps Auto Size waiting, so any new height ends it.
+                if t.area.fit == AreaFit::AutoHeight && was.zip(height(t)).is_some_and(|(a, b)| (a - b).abs() > 1e-6) {
+                    t.area.fit = AreaFit::None;
+                }
+                true
+            })
         } else {
             super::typecmd::replace_on_path(t, data)
         };

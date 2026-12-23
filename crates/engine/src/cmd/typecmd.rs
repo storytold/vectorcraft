@@ -1750,7 +1750,7 @@ pub(crate) fn reshape_area_with(t: &mut TextObject, f: impl FnOnce(&mut TextObje
         return false;
     }
     if let (vectorcraft_doc::TextKind::Area { frame: old }, vectorcraft_doc::TextKind::Area { frame: new }) = (&before, &t.kind)
-        && let Some(a) = area_frame_affine(old, new)
+        && let Some(a) = area_frame_affine(old, new).filter(|a| a.determinant().abs() > 1e-12)
     {
         let changed = std::mem::replace(&mut t.kind, before.clone());
         t.transform_type_path_paint(t.xf * a * t.xf.inverse(), &vectorcraft_doc::Scaling::default());
