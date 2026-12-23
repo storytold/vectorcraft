@@ -1774,7 +1774,7 @@ fn a_linked_picture_takes_no_page_picture_out_of_a_masked_group() {
         let mask = Arc::make_mut(&mut art[0]).extras_mut().mask.take();
         if let Some(NodeKind::Image(im)) = mask.as_deref().map(|m| &m.art.kind) {
             let mut white = vec![];
-            image::GrayImage::from_pixel(side, side, image::Luma([255]))
+            image::GrayImage::from_pixel(10, 10, image::Luma([255]))
                 .write_to(&mut std::io::Cursor::new(&mut white), image::ImageFormat::Png)
                 .unwrap();
             page.images.insert(im.key.clone(), vectorcraft_doc::ImageBlob::new("image/png", white));
@@ -1798,7 +1798,12 @@ fn a_linked_picture_takes_no_page_picture_out_of_a_masked_group() {
 fn a_page_pictures_mask_is_read_with_its_alpha() {
     let own_mask = |page: &Document| {
         let mut art = None;
-        page.walk(|n| art = art.take().or_else(|| n.extras().mask.as_deref().map(|m| (*m.art).clone())));
+        page.walk(|n| {
+            let extras = n.extras();
+            if let (None, Some(mask)) = (&art, extras.mask.as_deref()) {
+                art = Some((*mask.art).clone());
+            }
+        });
         art.map(|art| Box::new(vectorcraft_doc::OpacityMask::new(art, true)))
     };
     for (nested, opacity, taken) in [(false, 1.0, true), (true, 1.0, false), (false, 0.5, false)] {
