@@ -19,19 +19,23 @@ use vectorcraft_doc::live::{GradientMesh, H_DOWN, H_LEFT, H_RIGHT, H_UP, MeshPoi
 
 use super::obj::V;
 
-/// The most patches read from one mesh (files users sent have up to 97 × 72).
-const MAX_PATCHES: usize = 16_384;
-/// The most points kept from one mesh: a patch with anchors on its edges is cut into cells, up to
-/// 34 × 34 points, so the patch cap alone doesn't bound them.
-const MAX_POINTS: usize = MAX_PATCHES * 16;
-
 /// The largest grid `/Size` read as one mesh, a side.
-pub(crate) const MAX_SIDE: usize = 128;
+pub(crate) const MAX_SIDE: usize = 256;
+/// The most patches read from one mesh: the largest grid's (files users sent have up to 97 × 72).
+const MAX_PATCHES: usize = MAX_SIDE * MAX_SIDE;
+/// The most patches of a mesh that don't make one grid ([`MeshReader::one_mesh`]) that come in as
+/// separate meshes.
+pub(super) const MAX_SEPARATE: usize = 16_384;
+/// The most points kept from one mesh, four for each patch of the largest grid: a patch with
+/// anchors on its edges is cut into cells, up to 34 × 34 points, so the patch cap alone doesn't
+/// bound them.
+const MAX_POINTS: usize = MAX_PATCHES * 4;
+
 /// The most inks of an `/NChannel` colour space read.
 const MAX_INKS: usize = 32;
 /// The most rows or columns a mesh stitched from its patches may have once the lines through the
 /// anchors on its patches' edges are added.
-const MAX_LINES: usize = 256;
+const MAX_LINES: usize = MAX_SIDE;
 
 /// A patch as read: its place in the grid (`/P`), its corners and the anchors on its edges.
 #[derive(Debug, Clone)]
@@ -274,15 +278,15 @@ impl MeshReader {
                 let corners = std::mem::take(&mut self.corners);
                 let anchors = std::mem::take(&mut self.anchors);
                 let at = self.at.take();
-                if let Some(c) = self.read_corners(&corners, to_doc)
-                    && self.cells.len() < MAX_PATCHES
-                {
-                    self.cells.push(Cell { at, corners: c, anchors: anchors.clone() });
-                }
                 match self.patch(&corners, &anchors, to_doc) {
                     Some(m) if self.patches.len() < MAX_PATCHES && self.points + m.points.len() <= MAX_POINTS => {
                         self.points += m.points.len();
                         self.patches.push(m);
+                        // A patch past the caps leaves no cell: its anchors would take memory for a
+                        // mesh that isn't read.
+                        if let Some(corners) = self.read_corners(&corners, to_doc) {
+                            self.cells.push(Cell { at, corners, anchors });
+                        }
                     }
                     _ => self.unread = true,
                 }
@@ -800,10 +804,10 @@ mod tests {
             patch(&mut reader, &[0.5, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0]);
         }
         assert!(reader.unread && reader.patches.len() == MAX_PATCHES);
-        // Patches cut into cells count by their points.
+        // Patches cut into cells count by their points, and one past the cap is not kept.
         let mut reader = MeshReader { points: MAX_POINTS - 3, ..MeshReader::default() };
         patch(&mut reader, &[0.5, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0]);
-        assert!(reader.unread && reader.patches.is_empty());
+        assert!(reader.unread && reader.patches.is_empty() && reader.cells.is_empty());
         // NaN passes `clamp`: a non-finite opacity or colour leaves the patch unread.
         for bad in [[0.5, f64::NAN], [f64::INFINITY, 1.0]] {
             let mut reader = MeshReader::default();
@@ -880,6 +884,14 @@ mod tests {
             let at: Vec<(usize, usize)> = (0..n).map(|i| (0, i)).collect();
             assert_eq!(stitch(&r.cells, &at, 1, n).is_some(), kept, "{n} columns");
         }
+    }
+
+    /// A mesh of the largest `/Size` comes in as one mesh; a larger one as separate patches.
+    #[test]
+    fn a_mesh_of_the_largest_size_is_one_mesh() {
+        let mesh = Grid::new(256, 1).read([256.0, 1.0]).one_mesh().unwrap();
+        assert_eq!((mesh.rows, mesh.cols), (1, 256));
+        assert_eq!(Grid::new(257, 1).read([257.0, 1.0]).one_mesh(), Err(NotOne::Unplaced));
     }
 
     /// A 2 × 2 mesh comes in as one mesh of 9 shared points, each where the patches put it, with

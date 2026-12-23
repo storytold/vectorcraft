@@ -242,11 +242,13 @@ private editing data. VectorCraft:
   objects, brushed strokes), blends whose art would pass the most objects VectorCraft's reader reads, and every blend
   on a large canvas. Gradient meshes are written as meshes: each mesh point's place, color, opacity and handles, patch by
   patch; a reflected mesh is written with its columns in reverse order, and opens with each row's points in reverse
-  order. Meshes with a point in a Lab color, with
-  more than 128 rows or columns, folded meshes (patches whose corners turn different ways), meshes VectorCraft's reader
-  wouldn't open as they are drawn, meshes in pattern tiles and in art cut to a clipping object, and every mesh on a
-  large canvas are written as their drawn look with a warning. In a symbol's art, an envelope's contents are written in
-  the canvas's space with y down.
+  order. Mesh points are written without their links to swatches, and a point in a Lab color in RGB, as a Lab fill is.
+  Where the colors between the points of a mesh with a Lab point would then show more than three 8-bit steps off, the
+  mesh is written as its drawn look. A folded mesh (patches whose corners turn different ways) keeps its rows and
+  columns in order, so the same part of it lies on top. Meshes with a point in a Lab spot color or in a Lab
+  swatch's color that RGB can't show, with more than 256 rows or columns, folded meshes that are mostly turned over,
+  meshes VectorCraft's reader wouldn't open as they are drawn, meshes in pattern tiles and in art cut to a clipping
+  object, and every mesh on a large canvas are written as their drawn look with a warning. In a symbol's art, an envelope's contents are written in the canvas's space with y down.
   Point type, area type (with its rows, columns,
   gutters and first baseline, threaded frames included) and type on a path are written as text: a text object for
   each, naming its story in the text document, with the characters, fonts, sizes, leading, tracking, baseline shift, character rotation,
