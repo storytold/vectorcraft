@@ -1481,25 +1481,31 @@ pub(super) fn show_members(n: &mut Node) {
 /// group until another `Xw`: a group whose members are all hidden has them hidden by it, and in one
 /// with a member that shows, the members have states of their own, which stay. Members in `own`
 /// ([`Reader::own_states`]) get the state there, and what they hold stays as it is; those in
-/// `joined` ([`Reader::joined_hidden`]) count as hidden. The groups and envelopes in `look` are
-/// looked into while all beside them are hidden too, to the depth the reader nests them.
+/// `joined` ([`Reader::joined_hidden`]) count as hidden. The groups, envelopes and blends in `look`
+/// are looked into while all beside them are hidden too, to the depth the reader nests them. A live
+/// blend shows its key objects whether they are hidden or not: what each holds is looked into.
 pub(super) fn show_look_members(look: &mut Node, own: &HashMap<NodeId, bool>, joined: &HashSet<NodeId>) {
     let hidden = |n: &Node| !n.visible || joined.contains(&n.id);
     if !hidden(look) || own.contains_key(&look.id) {
         return;
     }
+    let keys = matches!(look.kind, NodeKind::Blend { .. });
     // Clipping paths made one are a compound path; those of the file hold shown subpaths.
-    let (NodeKind::Group { children, .. } | NodeKind::Compound { children, .. } | NodeKind::Envelope { content: children, .. }) = &mut look.kind
+    let (NodeKind::Group { children, .. }
+    | NodeKind::Compound { children, .. }
+    | NodeKind::Envelope { content: children, .. }
+    | NodeKind::Blend { children, .. }) = &mut look.kind
     else {
         return;
     };
-    if !children.iter().all(|c| hidden(c)) {
+    if !keys && !children.iter().all(|c| hidden(c)) {
         return;
     }
     for c in children {
         let c = Arc::make_mut(c);
+        c.visible &= !keys;
         show_look_members(c, own, joined);
-        c.visible = own.get(&c.id).copied().unwrap_or(true);
+        c.visible = keys || own.get(&c.id).copied().unwrap_or(true);
     }
 }
 
@@ -2055,7 +2061,7 @@ fn strip(n: &mut Node, hidden: &HashSet<NodeId>, kept_type: &HashSet<NodeId>) {
 /// `n`, read from `%_` lines, came in in place of its drawn look: what it holds is art of its own
 /// now, so it leaves `hidden`. Its text slots stay there and go into `kept_type`
 /// ([`Reader::kept_type`]).
-fn keep_contents(n: &Node, hidden: &mut HashSet<NodeId>, kept_type: &mut HashSet<NodeId>) {
+pub(super) fn keep_contents(n: &Node, hidden: &mut HashSet<NodeId>, kept_type: &mut HashSet<NodeId>) {
     for c in n.children().into_iter().flatten() {
         if slot_of(c.name.as_deref()).is_none() {
             hidden.remove(&c.id);

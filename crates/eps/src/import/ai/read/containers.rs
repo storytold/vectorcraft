@@ -1,6 +1,6 @@
 use super::document::{BindingRef, slot_of};
 use super::legacy_object::{LEGACY_TEXT, holds_art, is_legacy_text, last_kept, only_kept};
-use super::ops::{paints_apart, path_rule, show_look_members, take_attributes};
+use super::ops::{keep_contents, paints_apart, path_rule, show_look_members, take_attributes};
 use super::types::{Frame, GState, Kind, MAX_DEPTH, MAX_NODES, MAX_TAGS, PendingEnvelope, SetFor};
 use super::{
     AppearanceItem, Arc, BezPath, BlendMode, FillRule, HashMap, HashSet, LayerColor, Node, NodeId, NodeKind, Obj, Paint, PathData, PathEl, Rc,
@@ -1237,6 +1237,11 @@ impl<'a> Reader<'a> {
                     (steps.opacity, steps.blend, steps.isolate, steps.knockout, steps.knockout_shape);
                 // Its note, URL and data (object tags) too.
                 blend.extras_mut().attrs = steps.extras_mut().attrs.take();
+                // The keys are the blend's own now, not a copy on `%_` lines, unless the steps are on
+                // them too: the look of an object around the blend keeps them.
+                if !self.hidden_ids.contains(&steps.id) {
+                    keep_contents(&blend, &mut self.hidden_ids, &mut self.kept_type);
+                }
                 f.children.push(blend);
             }
             None => {

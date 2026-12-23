@@ -13150,6 +13150,34 @@ fn a_blends_transparency_follows_its_record() {
     assert_eq!((a[0].opacity, a[0].blend), (1.0, BlendMode::Normal), "the blend's own state");
 }
 
+/// A live blend in the drawn look an object keeps still has its key objects, and in a hidden
+/// object's look, what the keys that are groups hold shows with the look.
+#[test]
+fn a_blend_in_a_kept_look_keeps_its_keys() {
+    // GUARDS: the look lost the keys, which are on `%_` lines, and `1 Xw` hid what the keys hold.
+    let (from, to) = ([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+    let grouped = |x: f64, rgb: [f64; 3]| format!("u\n{}U\n", square(x, 40.0, 20.0, rgb, false));
+    let mut blend = String::from("%_0 Ae\n%_u\n");
+    blend += &format!("{}{}", commented(&grouped(0.0, from)), blend_part("K", Some("A")));
+    blend += &format!("{}{}", commented(&grouped(100.0, to)), blend_part("K", Some("B")));
+    blend += &format!("%_10 50 m\n%_110 50 L\n%_N\n{}%_U\n%_9 () XW\nu\n", blend_part("S", None));
+    for i in 0..5 {
+        let t = f64::from(i) / 4.0;
+        blend += &grouped(t * 100.0, [1.0 - t, 0.0, t]);
+    }
+    blend += &format!("U\n9 () XW\n0 Ae\n{}", blend_record(&['A', 'B']));
+    let own = commented(&format!("{}f\n", rect_path(0.0, 40.0, 120.0, 60.0)));
+    let object = format!("0 Ae\nu\n{blend}U\n9 () XW\n{own}1 (Unlisted) XW\n");
+    for (hidden, body) in [(false, object.clone()), (true, format!("1 Xw\n{object}0 Xw\n"))] {
+        let r = read_ok(&layer(&body));
+        let look = &art(&r.doc)[0];
+        assert_eq!(look.visible, !hidden, "{look:#?}");
+        let [b] = look.children().unwrap().as_slice() else { panic!("{hidden}: {look:#?}") };
+        assert!(matches!(b.kind, NodeKind::Blend { .. }), "{hidden}: {b:#?}");
+        assert_eq!(fills_when_shown(look), [Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 1.0)], "{hidden}: {b:#?}");
+    }
+}
+
 /// The blend is live: moving a key moves the steps between it and the other key with it.
 #[test]
 fn moving_a_blends_key_moves_its_steps() {
@@ -14720,11 +14748,11 @@ fn hidden_styled_text_look_wrapper_group_showing_reveals_inner_text() {
     }
 }
 
-/// The fill colors that `n` draws once it is shown: those of its shown paths, in shown groups and
-/// envelopes.
+/// The fill colors that `n` draws once it is shown: those of its shown paths, in shown groups,
+/// envelopes and blends' key objects.
 fn fills_when_shown(n: &Node) -> Vec<Color> {
     match (&n.kind, n.children()) {
-        (NodeKind::Group { .. } | NodeKind::Envelope { .. }, Some(children)) => {
+        (NodeKind::Group { .. } | NodeKind::Envelope { .. } | NodeKind::Blend { .. }, Some(children)) => {
             children.iter().filter(|c| c.visible).flat_map(|c| fills_when_shown(c)).collect()
         }
         _ => fill(n).color().into_iter().collect(),
@@ -14761,14 +14789,19 @@ fn a_hidden_objects_drawn_look_shows_what_it_draws_when_it_is_shown() {
         assert!(matches!(look.kind, NodeKind::Group { .. }) && !look.visible, "{what}: {look:#?}");
         assert_eq!(fills_when_shown(look), expected, "{what}: {look:#?}");
     }
-    // The contents of an envelope that opens live show with it.
-    let envelope = |content: &str| envelope_of(&straight_mesh(1, 1, (120.0, 60.0)), ENVELOPE_KEYS, content, 2, &envelope_content());
-    let r = read_ok(&layer(&format!("1 Xw\n{}0 Xw\n", kept(&envelope(&envelope_content()), &own))));
-    let look = &art(&r.doc)[0];
-    assert!(look.children().is_some_and(|c| matches!(c.as_slice(), [e] if matches!(e.kind, NodeKind::Envelope { .. }))), "{look:#?}");
-    assert_eq!(fills_when_shown(look), [red], "{look:#?}");
+    // An envelope shows, whether its contents are being edited or not. In Edit Contents it opens live,
+    // with contents that `1 Xw` hid.
+    let mesh = straight_mesh(1, 1, (120.0, 60.0));
+    for editing in [false, true] {
+        let envelope = mesh_envelope(&mesh, editing, &envelope_content(), &envelope_content());
+        let r = read_ok(&layer(&format!("1 Xw\n{}0 Xw\n", kept(&envelope, &own))));
+        let look = &art(&r.doc)[0];
+        let [e] = look.children().unwrap().as_slice() else { panic!("{editing}: {look:#?}") };
+        assert!(!editing || matches!(e.kind, NodeKind::Envelope { editing: true, .. }), "{look:#?}");
+        assert_eq!(fills_when_shown(look), [red], "{editing}: {look:#?}");
+    }
     // An envelope's source type stays hidden beside the envelope's drawn art.
-    let envelope = envelope(&slot_object(3));
+    let envelope = envelope_of(&mesh, ENVELOPE_KEYS, &slot_object(3), 2, &envelope_content());
     let r = read_ok(&layer(&format!("1 Xw\n{}0 Xw\n", kept(&envelope, &own))));
     let look = &art(&r.doc)[0];
     assert_eq!(fills_when_shown(look), [red], "{look:#?}");
