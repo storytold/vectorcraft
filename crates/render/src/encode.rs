@@ -722,9 +722,9 @@ fn drawn_bounds_as(
                         None => return members,
                     },
                 };
-                crate::bounds::container_result_pieces(n, &items).filter(|c| crate::bounds::result_piece_paints(c)).fold(members, |acc, c| {
-                    craft_geom::union_opt(acc, piece(&crate::bounds::painted_result_art(symbols.document(), c)))
-                })
+                crate::bounds::container_result_pieces(n, &items)
+                    .filter(|c| crate::bounds::result_piece_paints(c))
+                    .fold(members, |acc, c| craft_geom::union_opt(acc, piece(&crate::bounds::painted_result_art(symbols.document(), c))))
             } else {
                 members
             }
