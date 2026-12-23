@@ -170,6 +170,22 @@ pub(super) fn svg_name<'a>(n: XNode<'a, '_>) -> Option<&'a str> {
     (n.is_element() && matches!(name.namespace(), None | Some(SVG_NS)) && ELEMENTS.contains(&name.name())).then(|| name.name())
 }
 
+/// Does usvg take `n` for a part of the element it stands in? It skips the elements it doesn't
+/// read with all they hold, and a `<style>` is part of the whole document.
+pub(super) fn is_part(n: &XNode) -> bool {
+    svg_name(*n).is_some_and(|name| name != "style")
+}
+
+/// The element `<use>` `u` refers to, as usvg resolves it: `ids` holds the first element of each id.
+pub(super) fn link_target<'a, 'i>(u: XNode<'a, 'i>, ids: &HashMap<&'a str, XNode<'a, 'i>>) -> Option<XNode<'a, 'i>> {
+    let link = u
+        .attributes()
+        .find(|a| a.name() == "href" && a.namespace().is_none())
+        .or_else(|| u.attributes().find(|a| a.name() == "href" && a.namespace() == Some(XLINK_NS)))?;
+    let id = svgtypes::IRI::from_str(link.value()).ok()?.0;
+    ids.get(id).copied()
+}
+
 #[cfg(test)]
 thread_local! {
     /// The selector tests the last measurement on this thread made as usvg matches the style
@@ -391,13 +407,8 @@ impl<'a, 'i> Measure<'a, 'i> {
     }
 
     /// The element `<use>` `u` refers to, as usvg resolves it.
-    fn target(&self, u: XNode<'a, 'i>) -> Option<XNode<'a, 'i>> {
-        let link = u
-            .attributes()
-            .find(|a| a.name() == "href" && a.namespace().is_none())
-            .or_else(|| u.attributes().find(|a| a.name() == "href" && a.namespace() == Some(XLINK_NS)))?;
-        let id = svgtypes::IRI::from_str(link.value()).ok()?.0;
-        self.ids.get(id).copied()
+    pub(super) fn target(&self, u: XNode<'a, 'i>) -> Option<XNode<'a, 'i>> {
+        link_target(u, &self.ids)
     }
 
     /// What `<use>` `u` shows: see the module docs.
@@ -604,7 +615,7 @@ fn walk<'a, 'i>(m: &mut Measure<'a, 'i>, xml: &'a roxmltree::Document<'i>, left:
                         Shows::Bare(link) => (vec![], Some(link)),
                         Shows::Nothing => (vec![], None),
                     },
-                    _ => (n.children().filter(|c| svg_name(*c).is_some_and(|name| name != "style")).collect(), None),
+                    _ => (n.children().filter(is_part).collect(), None),
                 };
                 stack.push(Step::Leave(n, parts.clone(), bare));
                 stack.extend(parts.into_iter().map(Step::Enter));

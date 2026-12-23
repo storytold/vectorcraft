@@ -207,7 +207,12 @@ fn unused_symbols_are_reported() {
     let hidden = format!(r#"<g display="none">{sprite}</g>"#);
     // The second symbol of an id can't be used.
     let twice = format!(r##"<use href="#a"/><symbol id="a"><rect width="5" height="5"/></symbol>{}"##, sprite.replace("\"b\"", "\"a\""));
-    for (body, left_out) in [(sprite, 2), (one.as_str(), 1), (&nested, 2), (&hidden, 2), (&twice, 2)] {
+    // usvg doesn't read the wrapper, so nothing in it uses `a`.
+    let wrapped = format!(r##"<x:wrapper xmlns:x="urn:x"><use href="#a"/></x:wrapper>{sprite}"##);
+    // A symbol whose art is what its `<use>` shows, and one that also uses itself.
+    let shown = r##"<defs><g id="g"><rect width="5" height="5"/></g></defs><symbol id="s"><use href="#g"/></symbol>"##;
+    let looped = r##"<symbol id="a"><use href="#a"/><rect width="5" height="5"/></symbol>"##;
+    for (body, left_out) in [(sprite, 2), (one.as_str(), 1), (&nested, 2), (&hidden, 2), (&twice, 2), (&wrapped, 2), (shown, 1), (looped, 1)] {
         let (_, w) = open(body);
         assert!(matches!(w.as_slice(), [w] if w.contains("unused symbol") && w.starts_with(&left_out.to_string())), "{body}: {w:?}");
     }
@@ -223,6 +228,11 @@ fn used_and_empty_symbols_are_not_reported() {
         format!(
             r##"{dot}<pattern id="p" width="10" height="10" patternUnits="userSpaceOnUse"><use href="#dot"/></pattern><rect width="50" height="50" fill="url(#p)"/>"##
         ),
+        // The link without a prefix wins, wherever it stands.
+        format!(r##"{dot}<use xlink:href="#missing" href="#dot"/>"##),
+        r##"<symbol id="missing"><use href="#gone"/></symbol><symbol id="empty"><use href="#none"/></symbol><g id="none"/>"##.into(),
+        r##"<symbol id="a"><use href="#a"/></symbol>"##.into(),
+        r#"<symbol id="s"><x:wrapper xmlns:x="urn:x"><rect width="5" height="5"/></x:wrapper></symbol>"#.into(),
         r#"<symbol id="none"/><symbol id="defs"><title>Colors</title><defs><clipPath id="c"><rect width="5" height="5"/></clipPath></defs></symbol>"#
             .into(),
     ] {

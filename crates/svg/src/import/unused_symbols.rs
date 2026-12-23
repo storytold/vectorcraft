@@ -5,12 +5,11 @@ use std::collections::{HashMap, HashSet};
 
 use craft_svg::tree::usvg::roxmltree;
 
-use super::budget::svg_name;
-use super::convert::href;
+use super::budget::{is_part, link_target, svg_name};
 use super::css::XNode;
 
 /// The elements that draw.
-const DRAWN: &[&str] = &["path", "rect", "circle", "ellipse", "line", "polyline", "polygon", "image", "text", "use"];
+const SHAPES: &[&str] = &["path", "rect", "circle", "ellipse", "line", "polyline", "polygon", "image", "text"];
 
 /// The elements whose content isn't drawn where it stands.
 const ELSEWHERE: &[&str] = &["defs", "symbol", "clipPath", "mask", "pattern", "marker", "filter"];
@@ -26,7 +25,6 @@ pub(super) fn note(xml: &roxmltree::Document) -> Option<String> {
     if symbols.is_empty() {
         return None;
     }
-    // The first element of an id, as usvg resolves references.
     let mut ids: HashMap<&str, XNode> = HashMap::new();
     for n in xml.descendants() {
         if let Some(id) = n.attribute("id") {
@@ -40,26 +38,43 @@ pub(super) fn note(xml: &roxmltree::Document) -> Option<String> {
             continue;
         }
         if svg_name(n) == Some("use") {
-            todo.extend(href(n).and_then(|h| h.trim().strip_prefix('#')).and_then(|id| ids.get(id)));
+            todo.extend(link_target(n, &ids));
         }
-        todo.extend(n.children().filter(|c| c.is_element() && !is_symbol(c)));
+        todo.extend(n.children().filter(|c| is_part(c) && !is_symbol(c)));
     }
-    match symbols.into_iter().filter(|s| !seen.contains(&s.id()) && has_art(*s)).count() {
+    let drawn = with_art(xml, &ids);
+    match symbols.into_iter().filter(|s| !seen.contains(&s.id()) && drawn.contains(&s.id())).count() {
         0 => None,
         1 => Some("1 unused symbol was left out".into()),
         n => Some(format!("{n} unused symbols were left out")),
     }
 }
 
-/// Does symbol `s` hold anything that draws, its nested symbols aside?
-fn has_art(s: XNode) -> bool {
-    let mut todo: Vec<XNode> = s.children().collect();
-    while let Some(n) = todo.pop() {
+/// The elements of `xml` that hold anything that draws. Found from the shapes up, through the
+/// elements around each and the `<use>`s that show it, so each is looked at once and loops end.
+fn with_art<'a, 'i>(xml: &'a roxmltree::Document<'i>, ids: &HashMap<&'a str, XNode<'a, 'i>>) -> HashSet<roxmltree::NodeId> {
+    let mut shown_by: HashMap<roxmltree::NodeId, Vec<XNode>> = HashMap::new();
+    let mut todo = vec![];
+    for n in xml.descendants() {
         match svg_name(n) {
-            Some(name) if DRAWN.contains(&name) => return true,
-            Some(name) if ELSEWHERE.contains(&name) => {}
-            _ => todo.extend(n.children()),
+            Some("use") => {
+                if let Some(target) = link_target(n, ids) {
+                    shown_by.entry(target.id()).or_default().push(n);
+                }
+            }
+            Some(name) if SHAPES.contains(&name) => todo.push(n),
+            _ => {}
         }
     }
-    false
+    let mut found = HashSet::new();
+    while let Some(n) = todo.pop() {
+        if !found.insert(n.id()) {
+            continue;
+        }
+        todo.extend(shown_by.remove(&n.id()).unwrap_or_default());
+        if svg_name(n).is_some_and(|name| !ELSEWHERE.contains(&name)) {
+            todo.extend(n.parent_element().filter(is_part));
+        }
+    }
+    found
 }
