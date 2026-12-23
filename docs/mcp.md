@@ -11324,9 +11324,15 @@ member's shape or with that fill, so a stroke alone adds no area to the operatio
 part only when the nested group has a fill. When that fill has a geometry effect, it takes part where the effect draws
 it, and a stroke without the same effect is not with it. In a nested group with fills or strokes of its own, the shapes
 without a fill are behind those with one, so that a stroke does not replace the fill of a member. Hard Mix and Soft Mix
-take the color of the nested group's fill, not its opacity and blend mode: a face has those of the object in front,
-and is opaque in Normal mode where that fill is in front on a shape of its own, which an effect gives it as above.
-Trap also traps the shapes that such a fill paints.
+take the color of the nested group's fill, not the opacity and blend mode of that fill: a face has those of the object
+in front and of the groups that object is in, or only those of the groups where that fill is in front on a shape of its
+own, which an effect gives it as above. Trap also traps the shapes that such a fill paints.
+The opacity and blend mode of a nested group or layer are on every shape it takes part as, its own fills and strokes
+included: each result painted from inside it has its opacity, multiplied by that of the member, and its blend mode when
+that is not Normal. With several groups around a member, the outermost blend mode that is not Normal applies. The blend
+modes inside a nested group with Isolate Blending do not reach the art below the results; when a group further out also
+paints a member there, the member's fills and strokes are in Normal mode, except a fill above an opaque solid fill of
+the member. An opacity mask of the nested group is not on the results.
 Crop still cuts to the frontmost member. A nested clipping group is painted in its clipping path, and the art of
 a symbol instance is not painted. An unplaced gradient spans the whole nested group. The area of a compound shape takes
 only the paths of a member group without a Pathfinder effect, not where such a fill paints. The region that a clipping
