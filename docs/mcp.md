@@ -18706,7 +18706,9 @@ layer or group. A layer whose blending meets nothing below it (the bottom layer,
 A layer also stays one pixel layer when PSD layers can't hold the blending in it: a blend mode on a fill or stroke or in
 a symbol's art; one inside a clipping mask, opacity mask, knockout group, Shaper group or object with effects; one inside
 an object with a blend mode of its own; or more blending objects, counting the groups that hold them, than are left of
-the 2000 that one file splits out of its layers. When that art overlaps the layers below it, `warnings` names the layer:
+the 2000 that one file splits out of its layers. An inline graphic that its type doesn't draw, such as one past the end
+of an area type frame, doesn't count (in a symbol, one in type with Shrink Text or Dynamic Text does, because a larger
+instance may draw it). When that art overlaps the layers below it, `warnings` names the layer:
 a reader that shows the layers no longer blends the art with them, while the merged image is right. The art doesn't
 blend with the `background` color, so layers with blend modes over a `Background` layer are in one group in normal
 blending, `Artwork`. In `gray`, a reader blends the layers as grays, so overlapping colors can differ from the merged

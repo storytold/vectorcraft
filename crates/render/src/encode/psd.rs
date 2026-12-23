@@ -4,6 +4,7 @@
 //! merged image, which readers that skip layers show. RGB, CMYK (stored as 255 − ink, as the
 //! format keeps inks) or grayscale.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -11,7 +12,8 @@ use craft_geom::{Point, Rect};
 use vectorcraft_color::{BlendMode, cms};
 use vectorcraft_doc::text::TypeAntiAlias;
 use vectorcraft_doc::{
-    AppearanceItem, Document, Effect, Knockout, LayerColor, Node, NodeId, NodeKind, SliceKind, SliceOptions, SliceSource, SymbolBoxes,
+    AppearanceItem, Document, Effect, Knockout, LayerColor, Node, NodeId, NodeKind, SliceKind, SliceOptions, SliceSource, SymbolBoxes, TextObject,
+    TextRun,
 };
 
 use super::jpeg::{self, ColorModel};
@@ -434,7 +436,22 @@ pub(crate) fn export(r: &mut Renderer, doc: &Document, region: Rect, opts: &Rast
         base.layers.clear();
         let ro = RenderOptions { background: None, ..ro };
         let symbols = blending_symbols(doc);
-        let mut parts = Parts { r, base, region, scale, width, height, ro, o, records: vec![], below: vec![], apart: 0, symbols, lost: vec![] };
+        let mut parts = Parts {
+            r,
+            base,
+            region,
+            scale,
+            width,
+            height,
+            ro,
+            o,
+            records: vec![],
+            below: vec![],
+            apart: 0,
+            symbols,
+            placed: RefCell::default(),
+            lost: vec![],
+        };
         if let Some(bg) = opts.background {
             parts.background(bg);
         }
@@ -624,6 +641,8 @@ struct Parts<'a> {
     apart: usize,
     /// The symbols whose instances blend with the art below ([`blending_symbols`]).
     symbols: HashSet<String>,
+    /// The type laid out for its inline graphics.
+    placed: RefCell<PlacedInlines>,
     /// Objects written as pixels that no longer blend with the art below.
     lost: Vec<LostBlend>,
 }
@@ -765,7 +784,7 @@ impl Parts<'_> {
     }
 
     fn blending(&self) -> Blending<'_> {
-        Blending { doc: &self.base, symbols: &self.symbols }
+        Blending { doc: &self.base, symbols: &self.symbols, placed: &self.placed, in_symbol: false }
     }
 
     /// Does child `c` of a group that is split blend, itself or something inside it, with a layer
@@ -909,7 +928,15 @@ struct Blending<'a> {
     doc: &'a Document,
     /// Its [`blending_symbols`].
     symbols: &'a HashSet<String>,
+    /// The type in it laid out so far.
+    placed: &'a RefCell<PlacedInlines>,
+    /// The art is a symbol's, which its instances can scale.
+    in_symbol: bool,
 }
+
+/// The runs whose inline graphics the layout places, by the address of their type in the exported
+/// document, which stays as it is during the export ([`inline_blends`]).
+type PlacedInlines = HashMap<*const TextObject, Vec<usize>>;
 
 /// What blends inside `n` with what is below `n`. `over` tells whether an object paints over a layer
 /// already written.
@@ -987,7 +1014,7 @@ fn item_blends(n: &Node, i: &AppearanceItem) -> bool {
 ///
 /// An instance blends when its symbol does or when it gives an object of its art a blend mode. One
 /// that takes its symbol's blend modes away still counts. Type blends when the symbol of an inline
-/// graphic does.
+/// graphic that it draws does ([`inline_blends`]).
 fn blends_through(n: &Node, by: Blending) -> bool {
     let items = || n.appearance.items.iter().filter(|i| item_blends(n, i));
     let inside = |c: &Node| c.blend != BlendMode::Normal || !c.isolate && blends_through(c, by);
@@ -996,7 +1023,7 @@ fn blends_through(n: &Node, by: Blending) -> bool {
         NodeKind::Text(t) => {
             items().next().is_some()
                 || n.type_path_shape().is_some_and(|path| path.appearance.items.iter().any(|i| item_blends(&path, i)))
-                || t.runs.iter().filter_map(|r| r.inline.as_ref()).any(|art| by.symbols.contains(&art.symbol))
+                || inline_blends(t, by)
         }
         NodeKind::Image(_) => items().any(|i| effects::gives_image_shape(i.effects())),
         NodeKind::SymbolInstance { symbol, .. } => {
@@ -1015,13 +1042,36 @@ fn blends_through(n: &Node, by: Blending) -> bool {
     }
 }
 
+/// Does an inline graphic of type `t` blend? Only the ones the layout places are drawn: one past
+/// the end of the frame or path isn't. Type is laid out only when the symbol of one of them blends.
+fn inline_blends(t: &TextObject, by: Blending) -> bool {
+    let blends = |r: &TextRun| r.inline.as_ref().is_some_and(|art| by.symbols.contains(&art.symbol));
+    if !t.runs.iter().any(blends) {
+        return false;
+    }
+    // Shrink Text and Dynamic Text fit the type in document points, so a scaled instance of the
+    // symbol that holds it can place graphics that the symbol's own art doesn't.
+    let refits = t.area.fit.min_scale().is_some() || t.dynamic_text;
+    if by.in_symbol && refits {
+        return true;
+    }
+    let mut placed = by.placed.borrow_mut();
+    let runs = placed.entry(std::ptr::from_ref(t)).or_insert_with(|| {
+        let t = by.doc.inline_resolved(t);
+        vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).inlines.iter().map(|g| g.run).collect()
+    });
+    runs.iter().any(|run| t.runs.get(*run).is_some_and(blends))
+}
+
 /// The symbols of `doc` whose art blends with what is below an instance of them, directly or
 /// through the symbols in it.
 fn blending_symbols(doc: &Document) -> HashSet<String> {
     let mut found = HashSet::new();
+    let placed = RefCell::default();
     // Until a round finds no more: symbols nest, and a damaged file may nest them in a circle.
     loop {
-        let blends = |art: &Node| art.blend != BlendMode::Normal || !art.isolate && blends_through(art, Blending { doc, symbols: &found });
+        let by = Blending { doc, symbols: &found, placed: &placed, in_symbol: true };
+        let blends = |art: &Node| art.blend != BlendMode::Normal || !art.isolate && blends_through(art, by);
         let more: Vec<String> = doc.symbols.iter().filter(|s| !found.contains(&s.name) && blends(&s.art)).map(|s| s.name.clone()).collect();
         if more.is_empty() {
             return found;

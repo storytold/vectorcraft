@@ -1090,6 +1090,59 @@ fn a_fill_that_an_object_does_not_paint_blends_nothing() {
     assert_eq!(lost(&image, &outlined), ["Shading"], "an image with Outline Object on its fill");
 }
 
+/// An inline graphic in Multiply past the end of its type's frame isn't drawn: no blending is
+/// lost, and point type in its layer stays editable. The same type in a taller frame draws it.
+#[test]
+fn an_inline_graphic_past_the_frame_blends_nothing() {
+    use vectorcraft_doc::text::{InlineArt, TextRun};
+    use vectorcraft_doc::{AreaFit, NodeKind, Symbol, TextKind};
+    // Two lines of 12 pt type, the graphic on the second, in a frame of `height`: on the layer
+    // itself or in the art of a symbol shown there.
+    let build = |height: f64, fit: AreaFit, in_symbol: bool| {
+        let mut doc = shaded(|b| {
+            let square = grey(b, "Shade");
+            let art = Arc::new(Node::group(b.alloc(), vec![Arc::new(multiply(square))]));
+            b.doc.symbols.push(Symbol { name: "Mark".into(), art, dynamic: false });
+            let mut area = type_node(b, (0.0, 0.0), "A\n", |t| {
+                let frame = craft_geom::shapes::rectangle(Rect::new(10.0, 5.0, 45.0, 5.0 + height));
+                t.kind = TextKind::Area { frame };
+                t.area.fit = fit;
+                let style = t.runs[0].style.clone();
+                t.runs.push(TextRun::inline(InlineArt::new("Mark"), style));
+            });
+            if in_symbol {
+                let art = Arc::new(Node::group(b.alloc(), vec![Arc::new(area)]));
+                b.doc.symbols.push(Symbol { name: "Card".into(), art, dynamic: false });
+                let kind = NodeKind::SymbolInstance { symbol: "Card".into(), xf: craft_geom::Affine::IDENTITY };
+                area = Node::new(b.alloc(), kind);
+            }
+            b.add(area);
+            let typed = type_node(b, (10.0, 55.0), "Type", |_| {});
+            b.add(typed);
+        });
+        doc.resolve_inline_art_with(&mut |t| {
+            t.cached_bounds = Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).bounds);
+        });
+        doc
+    };
+    for in_symbol in [false, true] {
+        for (height, want, type_layers) in [(20.0, &[][..], 1), (45.0, &["Shading"][..], 0)] {
+            let doc = build(height, AreaFit::None, in_symbol);
+            let what = format!("a frame of {height} pt, in a symbol: {in_symbol}");
+            assert_eq!(export_lost(&doc, PsdOptions::default()).1, want, "{what}");
+            let (file, lost) = export_lost(&doc, PsdOptions { preserve_text: true, ..PsdOptions::default() });
+            assert_eq!(lost, want, "{what}, with Preserve Text");
+            let records = parse(&file).records;
+            assert_eq!(records.iter().filter(|r| r.type_tool.is_some()).count(), type_layers, "{what}: type layers");
+        }
+    }
+    // Shrink Text still has no room for the second line at half size. It fits the type in document
+    // points, so in a symbol, whose instances can be larger, the graphic counts.
+    let shrink = AreaFit::ShrinkText { min_percent: 50.0 };
+    assert!(export_lost(&build(10.0, shrink, false), PsdOptions::default()).1.is_empty(), "Shrink Text on the layer");
+    assert_eq!(export_lost(&build(10.0, shrink, true), PsdOptions::default()).1, ["Shading"], "Shrink Text in a symbol");
+}
+
 /// Maximum Editability names the object that can't blend, and a layer with a blend mode of its own
 /// (a group that blends only what is in it).
 #[test]
