@@ -87,15 +87,28 @@ pub(super) struct TileRun {
 /// side from the box's center. Art hidden inside a symbol is not counted.
 fn written_box(n: &vectorcraft_doc::Node, symbols: &SymbolBoxes) -> Rect {
     let mut b = n.visual_bounds_with(symbols);
-    vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
-        let mask = n.extras().mask.as_deref().filter(|m| !m.disabled).map(|m| &m.art);
-        let members = n.children().into_iter().flatten().filter(|_| n.clips());
-        for hidden in members.chain(mask) {
-            b = craft_geom::union_opt(b, hidden.visual_bounds_with(symbols));
-        }
-    });
+    add_hidden_boxes(n, symbols, &mut b);
     let b = b.unwrap_or_default();
     b.inflate(2.0 * b.width(), 2.0 * b.height())
+}
+
+/// Add to `b` the boxes of the opacity mask art and clipped members that are written with object
+/// `n`. Turned-off masks, hidden members, and what the members of a compound path carry are not
+/// written.
+fn add_hidden_boxes(n: &vectorcraft_doc::Node, symbols: &SymbolBoxes, b: &mut Option<Rect>) {
+    if let Some(mask) = n.extras().mask.as_deref().filter(|m| !m.disabled) {
+        *b = craft_geom::union_opt(*b, mask.art.visual_bounds_with(symbols));
+        add_hidden_boxes(&mask.art, symbols, b);
+    }
+    if matches!(n.kind, vectorcraft_doc::NodeKind::Compound { .. }) {
+        return;
+    }
+    for member in n.children().into_iter().flatten().filter(|member| member.visible) {
+        if n.clips() {
+            *b = craft_geom::union_opt(*b, member.visual_bounds_with(symbols));
+        }
+        add_hidden_boxes(member, symbols, b);
+    }
 }
 
 /// Object `n` of a tile's art moved so that `origin` ([`tile_origin`]) lies at 0.
@@ -1086,6 +1099,47 @@ mod tests {
             let n = Node::path(NodeId(0), craft_geom::shapes::rectangle(r), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
             let doc = vectorcraft_doc::Document::new(10.0, 10.0);
             assert_eq!(tile_origin(r, &n, &doc.symbol_boxes()), Vec2::from(origin), "{width} x {height} pt");
+        }
+    }
+
+    /// The box an object of a tile is written with takes in the art of its opacity mask and the
+    /// members it clips, and nothing that is not written: a turned-off mask with a clipped member in
+    /// its art, a hidden member's mask, and the mask of a compound path's member.
+    #[test]
+    fn the_written_box_takes_in_only_the_hidden_art_that_is_written() {
+        use std::sync::Arc;
+        use vectorcraft_doc::{Appearance, Node, NodeId, NodeKind, OpacityMask};
+        let square = |side: f64| {
+            let r = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, side, side));
+            Node::path(NodeId(0), r, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0))
+        };
+        let masked = |art: Node, disabled: bool| {
+            let mut n = square(20.0);
+            n.extras_mut().mask = Some(Box::new(OpacityMask { disabled, ..OpacityMask::new(art, true) }));
+            n
+        };
+        let clipped = || Node::new(NodeId(0), NodeKind::Group { children: vec![Arc::new(square(20.0)), Arc::new(square(1e6))], clip: true });
+        let with_member = |visible: bool| {
+            let mut member = masked(square(1e6), false);
+            member.visible = visible;
+            Node::group(NodeId(0), vec![Arc::new(square(20.0)), Arc::new(member)])
+        };
+        let mut compound = with_member(true);
+        if let NodeKind::Group { children, .. } = &mut compound.kind {
+            let children = std::mem::take(children);
+            compound = Node::new(NodeId(0), NodeKind::Compound { children, rule: craft_geom::FillRule::NonZero });
+        }
+        let doc = vectorcraft_doc::Document::new(10.0, 10.0);
+        for (name, n, far) in [
+            ("mask", masked(square(1e6), false), true),
+            ("clipped member", clipped(), true),
+            ("clipped member in a mask", masked(clipped(), false), true),
+            ("mask of a member", with_member(true), true),
+            ("turned-off mask", masked(clipped(), true), false),
+            ("mask of a hidden member", with_member(false), false),
+            ("mask of a compound path's member", compound, false),
+        ] {
+            assert_eq!(written_box(&n, &doc.symbol_boxes()).x1 > 1e6, far, "{name}");
         }
     }
 
