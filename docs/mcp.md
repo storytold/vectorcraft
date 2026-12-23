@@ -18182,8 +18182,13 @@ Batch exports (#1935):
 - **What:** `layers: [id…]` (each layer's art alone) or `selection: "one" | "each"` instead of artboards
   (`assets`, `fullDocument` as before). A selected object, a layer's object or an asset's object stays in the layers
   and groups that hold it, so their clipping paths, opacity masks, effects, opacity and blend modes apply to it as on
-  the canvas, and the file is cropped to the bounds the renderer measures for that art (a clip group by its clip); an
-  object of a blend, envelope, repeat or intertwine is drawn on its own. Those layers are drawn even when they are
+  the canvas, and the file is cropped to the bounds the renderer measures for that art. An object in a clip group or
+  clipping layer counts by the part of its bounds that the outline of the clip shows, and not at all when the outline
+  shows none of it. The whole clip counts when the clipping path has a fill or stroke or is one of the objects, or when
+  the group or layer has effects, fills or strokes of its own. `selection: "each"` writes no file for an object that
+  its clips hide, and any other export whose objects are all hidden that way fails; a text export still writes the type.
+  Export Selection to DXF and DWG, which write clipped objects whole, measures them whole.
+  An object of a blend, envelope, repeat or intertwine is drawn on its own. Those layers are drawn even when they are
   hidden, template or non-printing layers, and a PSD of the file names its layers after them.
   `document.exportSelection` and the pictures of `css.export {rasterize: true}` draw the selected objects the same way.
 - **Names:** `name` is a pattern for every file: `<filename>` (the document's file name without its extension, or
@@ -19408,7 +19413,8 @@ fill as `background-color` or a `linear-gradient()`/`radial-gradient()`, its str
 (font, spacing, opacity, blend mode, colours, gradient stops) read exactly as in its style sheets. Each rule in `rules`
 says when CSS can't describe the art exactly (`unsupported`: other shapes, images, patterns, live effects…); it is then
 written as its box, or with `rasterize: true` as `background-image: url(<class>.png)`. For rasterized art the rule's
-position and size are those of the picture, effects and brush art included. `units` is `px` (1 px per
+position and size are those of the picture, effects and brush art included. Art that paints nothing, or that its clips
+hide, is written as its box without a picture, and `warnings` says so. `units` is `px` (1 px per
 point, as in SVG export), `pt`, `mm`, `cm` or `in`; `unnamed: false` leaves out unnamed objects (counted in
 `skipped`). `css.generate` does the same for the whole document, and `css.export {path?, scope?: selection|all}`
 writes the `.css` file with the PNGs of rasterized art next to it (no path: `data` and `images` as base64). A left-out

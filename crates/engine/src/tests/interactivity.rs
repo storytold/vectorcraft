@@ -385,6 +385,8 @@ fn confined_native_output_refuses_a_linked_javascript_file_outside_the_read_root
         refused(&mut s, "document.export", json!({"format": format}));
         refused(&mut s, "document.export", json!({"format": format, "selectedOnly": true}));
         refused(&mut s, "document.exportSelection", json!({"format": format}));
+        // A selection has its own artboard, so the file carries the native document with this too.
+        refused(&mut s, "document.exportSelection", json!({"format": format, "useArtboards": false}));
     }
     // Every artboard picked, and Preserve Editing asked for.
     refused(&mut s, "document.serialize", json!({"format": "pdf", "range": "1", "preserveEditing": true}));

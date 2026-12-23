@@ -511,8 +511,8 @@ mod text_geom;
 mod threads;
 
 pub use bounds::{
-    drawn_bounds, drawn_bounds_with, drawn_outline, drawn_outlines, effect_bounds, output_bounds, painted_bounds, painted_bounds_with,
-    rasterize_stage,
+    drawn_bounds, drawn_bounds_with, drawn_outline, drawn_outlines, effect_bounds, output_bounds, output_bounds_each, painted_bounds,
+    painted_bounds_with, rasterize_stage,
 };
 pub use frame::FrameStats;
 use frame::{

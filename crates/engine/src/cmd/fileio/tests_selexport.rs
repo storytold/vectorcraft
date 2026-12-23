@@ -5,6 +5,7 @@
 
 use craft_geom::Rect;
 use serde_json::{Value, json};
+use vectorcraft_doc::NodeId;
 
 use super::*;
 
@@ -214,11 +215,207 @@ fn export_selection_across_clip_groups_and_of_whole_ones() {
     // The clip groups themselves.
     run(&mut s, "select.set", json!({"ids": [ga, gb]}));
     selection_png_matches_canvas(&mut s, Rect::new(150.0, 150.0, 470.0, 470.0), "two clip groups");
-    // Nested clip groups: the inner group's member is clipped by both, cropped to the outer clip.
+    // Nested clip groups: the inner group's member is clipped by both, and cropped to where the
+    // outer clip shows the inner clip's art.
     let strip = id(&run(&mut s, "shape.rectangle", json!({"x": 0, "y": 200, "width": 500, "height": 100})));
     run(&mut s, "object.clippingMask.make", json!({"ids": [strip, ga]}));
     run(&mut s, "select.set", json!({"ids": [a]}));
-    selection_png_matches_canvas(&mut s, Rect::new(0.0, 200.0, 500.0, 300.0), "a member of nested clip groups");
+    selection_png_matches_canvas(&mut s, Rect::new(150.0, 200.0, 350.0, 300.0), "a member of nested clip groups");
+}
+
+/// A 10 pt square whose top-left corner is at `at`, without a stroke.
+fn dot(s: &mut Session, at: (f64, f64)) -> u64 {
+    let dot = id(&run(s, "shape.rectangle", json!({"x": at.0, "y": at.1, "width": 10, "height": 10})));
+    run(s, "paint.setFill", json!({"color": "#ff0000"}));
+    run(s, "paint.setStroke", json!({"none": true}));
+    dot
+}
+
+/// The crop of an Export Selection of `ids`.
+fn crop(s: &mut Session, ids: &[u64]) -> Rect {
+    run(s, "select.set", json!({"ids": ids}));
+    rect_of(&run(s, "document.exportSelection", json!({"format": "png", "scale": 1}))["bounds"])
+}
+
+#[track_caller]
+fn assert_crop(got: Rect, want: Rect) {
+    let off = [got.x0 - want.x0, got.y0 - want.y0, got.x1 - want.x1, got.y1 - want.y1];
+    assert!(off.iter().all(|d| d.abs() < 1.1), "crop {got:?}, want {want:?}");
+}
+
+#[test]
+fn members_of_a_clip_group_are_cropped_to_what_its_outline_shows_of_them() {
+    let mut s = session();
+    let shown = dot(&mut s, (90.0, 90.0));
+    // In the circle's bounding box, but outside the circle.
+    let hidden = dot(&mut s, (2.0, 2.0));
+    // The circle shows the end of this bar, from x 56.4.
+    let bar = id(&run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 10})));
+    let circle = id(&run(&mut s, "shape.ellipse", json!({"x": 0, "y": 0, "width": 200, "height": 200})));
+    run(&mut s, "object.clippingMask.make", json!({"ids": [circle, bar, hidden, shown]}));
+
+    let of_shown = Rect::new(90.0, 90.0, 100.0, 100.0);
+    assert_crop(crop(&mut s, &[shown]), of_shown);
+    assert_crop(crop(&mut s, &[hidden, shown]), of_shown);
+    assert_crop(crop(&mut s, &[bar]), Rect::new(56.4, 0.0, 100.0, 10.0));
+
+    // Export for Screens writes no file for the hidden object.
+    run(&mut s, "select.set", json!({"ids": [hidden, shown]}));
+    let r = run(&mut s, "document.exportForScreens", json!({"selection": "each", "formats": [{"format": "png"}]}));
+    assert_eq!(r["files"].as_array().map(Vec::len), Some(1), "{r}");
+    run(&mut s, "select.set", json!({"ids": [hidden]}));
+    let e = s.execute("document.exportSelection", &json!({"format": "png"})).unwrap_err().to_string();
+    assert!(e.contains("select something to export"), "{e}");
+
+    // The boxes of CSS rules are the crops of their objects.
+    let doc = &s.doc().unwrap().doc;
+    let drawn = doc.without_template_sublayers();
+    let crops = ObjectCrops::new(doc, &drawn);
+    for id in [shown, hidden, bar] {
+        assert_eq!(crops.get(NodeId(id)), export_crop(doc, &[NodeId(id)]), "{id}");
+    }
+    assert_eq!(crops.get(NodeId(hidden)), None);
+}
+
+#[test]
+fn members_of_nested_clip_groups_are_cropped_by_every_outline() {
+    // A square clip inside a circle.
+    let mut s = session();
+    let shown = dot(&mut s, (60.0, 60.0));
+    let hidden = dot(&mut s, (2.0, 2.0));
+    let square = id(&run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 100})));
+    let inner = id(&run(&mut s, "object.clippingMask.make", json!({"ids": [square, hidden, shown]})));
+    let circle = id(&run(&mut s, "shape.ellipse", json!({"x": 0, "y": 0, "width": 200, "height": 200})));
+    run(&mut s, "object.clippingMask.make", json!({"ids": [circle, inner]}));
+    assert_crop(crop(&mut s, &[hidden, shown]), Rect::new(60.0, 60.0, 70.0, 70.0));
+
+    // Two circles 100 pt apart overlap in a lens 173.2 pt high.
+    let mut s = session();
+    let art = id(&run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 400, "height": 400})));
+    let mut group = art;
+    for x in [0, 100] {
+        let circle = id(&run(&mut s, "shape.ellipse", json!({"x": x, "y": 0, "width": 200, "height": 200})));
+        group = id(&run(&mut s, "object.clippingMask.make", json!({"ids": [circle, group]})));
+    }
+    assert_crop(crop(&mut s, &[art]), Rect::new(100.0, 13.4, 200.0, 186.6));
+}
+
+/// A path of a compound clipping path keeps the clip it is part of.
+#[test]
+fn a_path_of_a_compound_clipping_path_keeps_the_whole_clip() {
+    let mut s = session();
+    let member = dot(&mut s, (20.0, 20.0));
+    let mut square = |x: f64| id(&run(&mut s, "shape.rectangle", json!({"x": x, "y": 0, "width": 50, "height": 50})));
+    let (left, right) = (square(0.0), square(100.0));
+    run(&mut s, "select.set", json!({"ids": [left, right]}));
+    let clip = id(&run(&mut s, "object.compoundPath.make", json!({})));
+    run(&mut s, "object.clippingMask.make", json!({"ids": [clip, member]}));
+    let doc = &s.doc().unwrap().doc;
+    assert_crop(export_crop(doc, &[NodeId(member)]).unwrap(), Rect::new(20.0, 20.0, 30.0, 30.0));
+    assert!(export_crop(doc, &[NodeId(left)]).is_some(), "the path clips, so it is an export of its clip");
+}
+
+/// `useArtboards` does not change a selection's page, and is refused when it is not true or false.
+#[test]
+fn export_selection_refuses_a_use_artboards_that_is_not_a_switch() {
+    let mut s = session();
+    let square = dot(&mut s, (90.0, 90.0));
+    run(&mut s, "select.set", json!({"ids": [square]}));
+    for p in [json!({"format": "png", "useArtboards": "yes"}), json!({"format": "svg", "svg": {"useArtboards": "yes"}})] {
+        let e = s.execute("document.exportSelection", &p).unwrap_err().to_string();
+        assert!(e.contains("useArtboards must be true or false"), "{p}: {e}");
+    }
+}
+
+/// Every format's page is the crop, also when the options ask for artboards or the art's bounds.
+#[test]
+fn the_page_of_a_clipped_member_is_its_crop_in_every_format() {
+    let mut s = session();
+    let member = dot(&mut s, (90.0, 90.0));
+    let circle = id(&run(&mut s, "shape.ellipse", json!({"x": 0, "y": 0, "width": 200, "height": 200})));
+    run(&mut s, "object.clippingMask.make", json!({"ids": [circle, member]}));
+    run(&mut s, "select.set", json!({"ids": [member]}));
+    for asked in [Value::Null, json!(false), json!(true)] {
+        let mut export = |format: &str| {
+            let p = json!({"format": format, "scale": 1, "useArtboards": asked, "svg": {"useArtboards": asked}});
+            b64(&run(&mut s, "document.exportSelection", p))
+        };
+        let eps = export("eps");
+        let ps = String::from_utf8(vectorcraft_eps::sections(&eps).unwrap().0.to_vec()).unwrap();
+        assert!(ps.contains("%%BoundingBox: 0 0 10 10"), "eps, useArtboards {asked}");
+        let svg = String::from_utf8(export("svg")).unwrap();
+        assert!(svg.contains(r#"viewBox="0 0 10 10""#), "svg, useArtboards {asked}: {svg}");
+        let png = craft_image_codecs::decode(&export("png")).unwrap();
+        assert_eq!(png.dimensions(), (10, 10), "png, useArtboards {asked}");
+    }
+}
+
+/// DXF writes clipped art whole, so its drawing is measured without the clips; HP-GL cuts it.
+#[test]
+fn drawing_exports_measure_clipped_members_whole() {
+    let mut s = session();
+    let (across, hidden) = (dot(&mut s, (195.0, 95.0)), dot(&mut s, (300.0, 300.0)));
+    let circle = id(&run(&mut s, "shape.ellipse", json!({"x": 0, "y": 0, "width": 200, "height": 200})));
+    run(&mut s, "object.clippingMask.make", json!({"ids": [circle, across, hidden]}));
+    let page = |s: &mut Session, ids: Value, format: &str| {
+        run(s, "select.set", json!({"ids": ids}));
+        crate::cmd::fileio::selection_doc(s.doc().unwrap(), "document.exportSelection", format).map(|(_, r)| r)
+    };
+    assert_crop(page(&mut s, json!([across, hidden]), "dxf").unwrap(), Rect::new(195.0, 95.0, 310.0, 310.0));
+    let plot = page(&mut s, json!([across, hidden]), "hpgl").unwrap();
+    assert!(plot.x1 < 201.0, "the clip cuts the plot: {plot:?}");
+    assert!(page(&mut s, json!([hidden]), "hpgl").is_err());
+    assert_crop(page(&mut s, json!([hidden]), "dxf").unwrap(), Rect::new(300.0, 300.0, 310.0, 310.0));
+}
+
+/// A rasterized CSS rule of an object that its clip hides is its box without a picture, and the
+/// other objects keep their pictures.
+#[test]
+fn css_rules_of_objects_their_clip_hides_have_no_picture() {
+    let mut s = session();
+    let mut star = |x: f64| id(&run(&mut s, "shape.star", json!({"cx": x, "cy": 100, "radius1": 10, "radius2": 5, "points": 5})));
+    let (shown, hidden) = (star(100.0), star(400.0));
+    let circle = id(&run(&mut s, "shape.ellipse", json!({"x": 0, "y": 0, "width": 200, "height": 200})));
+    run(&mut s, "object.clippingMask.make", json!({"ids": [circle, shown, hidden]}));
+    let r = run(&mut s, "css.export", json!({"ids": [shown, hidden], "rasterize": true, "unnamed": true}));
+    assert_eq!(r["rules"], json!(2), "{r}");
+    assert_eq!(r["images"].as_array().map(Vec::len), Some(1), "{r}");
+    let css = r["data"].as_str().unwrap();
+    assert_eq!(css.matches("background-image").count(), 1, "{css}");
+    let warnings = r["warnings"].as_array().unwrap();
+    assert!(warnings.iter().any(|w| w.as_str().is_some_and(|w| w.contains("without a picture"))), "{r}");
+}
+
+#[test]
+fn a_clipping_path_that_paints_or_is_selected_keeps_the_whole_clip() {
+    let mut s = session();
+    let member = dot(&mut s, (90.0, 90.0));
+    let circle = id(&run(&mut s, "shape.ellipse", json!({"x": 0, "y": 0, "width": 200, "height": 200})));
+    run(&mut s, "object.clippingMask.make", json!({"ids": [circle, member]}));
+    let whole = Rect::new(0.0, 0.0, 200.0, 200.0);
+    assert_crop(crop(&mut s, &[member]), Rect::new(90.0, 90.0, 100.0, 100.0));
+    let doc = &s.doc().unwrap().doc;
+    assert_crop(export_crop(doc, &[NodeId(circle), NodeId(member)]).unwrap(), whole);
+
+    run(&mut s, "select.set", json!({"ids": [circle]}));
+    run(&mut s, "paint.setFill", json!({"color": "#0000ff"}));
+    assert_crop(crop(&mut s, &[member]), whole);
+}
+
+#[test]
+fn a_text_export_writes_selected_type_that_its_clip_hides() {
+    let mut s = session();
+    let hidden = id(&run(&mut s, "text.create", json!({"x": 300, "y": 300, "text": "Hidden"})));
+    let circle = id(&run(&mut s, "shape.ellipse", json!({"x": 0, "y": 0, "width": 200, "height": 200})));
+    run(&mut s, "object.clippingMask.make", json!({"ids": [circle, hidden]}));
+    run(&mut s, "select.set", json!({"ids": [hidden]}));
+    for (cmd, params) in
+        [("document.exportSelection", json!({"format": "txt"})), ("document.export", json!({"format": "txt", "selectionOnly": true}))]
+    {
+        let txt = b64(&run(&mut s, cmd, params));
+        assert_eq!(String::from_utf8(txt).unwrap(), "Hidden\n", "{cmd}");
+    }
+    assert!(s.execute("document.exportSelection", &json!({"format": "png"})).is_err(), "a picture of it would be empty");
 }
 
 #[test]
@@ -498,7 +695,8 @@ fn deep_clip_groups_symbols_and_large_selections_keep_their_clips() {
         group = id(&run(&mut s, "object.clippingMask.make", json!({"ids": [clip, group]})));
     }
     run(&mut s, "select.set", json!({"ids": [square]}));
-    selection_png_matches_canvas(&mut s, Rect::new(190.0, 190.0, 310.0, 590.0), "a member of five nested clip groups");
+    // The rectangles are taller than the circle in them, so the circle ends the crop at the bottom.
+    selection_png_matches_canvas(&mut s, Rect::new(190.0, 190.0, 310.0, 350.0), "a member of five nested clip groups");
 
     // A symbol instance in a clip group.
     let mut s = session();

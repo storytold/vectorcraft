@@ -383,7 +383,8 @@ pub struct CssRule {
     pub unsupported: Option<&'static str>,
     /// With [`CssOptions::rasterize`], the file name of the PNG `background-image` refers to for
     /// unsupported art: the writer of the CSS file writes the object's picture under it at
-    /// 1 px per point. `left`/`top`/`width`/`height` describe the picture's bounds.
+    /// 1 px per point. `left`/`top`/`width`/`height` describe the picture's bounds. `None` for
+    /// art that draws nothing.
     pub image: Option<String>,
 }
 
@@ -430,6 +431,7 @@ pub fn css_rules(doc: &Document, ids: &[NodeId], opts: &CssOptions) -> CssSheet 
 }
 
 /// As [`css_rules`], using `picture` for the bounds of the pictures the caller writes for rasterized art.
+/// Art for which it gives `None` has no picture: its rule is its box, and a warning says so.
 pub fn css_rules_with(doc: &Document, ids: &[NodeId], opts: &CssOptions, picture: &dyn Fn(&Node) -> Option<Rect>) -> CssSheet {
     let mut w = Rules { doc, opts, picture, sheet: CssSheet::default(), seen: HashSet::new(), names: HashSet::new(), next_suffix: HashMap::new() };
     for n in ids.iter().filter_map(|id| doc.node(*id)) {
@@ -521,11 +523,17 @@ impl Rules<'_> {
         };
         let class = self.class_name(&name);
         let art = self.art(n);
-        let image = art.unsupported.filter(|_| self.opts.rasterize).map(|_| format!("{class}.png"));
+        let rasterized = self.opts.rasterize && art.unsupported.is_some();
+        let picture = if rasterized { (self.picture)(n) } else { None };
+        let image = picture.map(|_| format!("{class}.png"));
         // The rule's box matches the bounds of the picture the caller writes.
-        let bounds = if image.is_some() { (self.picture)(n).or_else(|| n.visual_bounds()) } else { n.geometric_bounds() };
+        let bounds = if rasterized { picture.or_else(|| n.visual_bounds()) } else { n.geometric_bounds() };
         let mut props = self.box_props(bounds);
         match &image {
+            None if rasterized => {
+                props.extend(transparency(n));
+                self.warn("art that paints nothing, or that its clips hide, is written as its box without a picture");
+            }
             Some(file) => {
                 props.push(("background-image", format!("url({file})")));
                 // The picture has the object's opacity; its blend mode stays a property.

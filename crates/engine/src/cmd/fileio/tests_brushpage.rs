@@ -115,6 +115,22 @@ fn export_selection_crops_to_the_brush_art() {
     assert!(near(b, nib, 0.5), "{b:?}");
 }
 
+/// The crop of a brushed member of a larger clip group holds its brush art, and an export that
+/// measures paths crops to the stroke.
+#[test]
+fn a_clipped_member_is_cropped_to_its_brush_art() {
+    let (mut s, id, at) = nib_session();
+    let clip = json!({"x": at.x + 5.0, "y": at.y + 5.0, "width": 90, "height": 90});
+    let clip = s.execute("shape.rectangle", &clip).unwrap()["id"].as_u64().unwrap();
+    s.execute("object.clippingMask.make", &json!({"ids": [clip, id]})).unwrap();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    let st = s.doc().unwrap();
+    for (format, want) in [("png", NIB), ("dxf", Rect::new(49.5, 40.0, 50.5, 60.0))] {
+        let (_, b) = selection_doc(st, "document.exportSelection", format).unwrap();
+        assert!(near(b, want + at.to_vec2(), 1.0), "{format}: {b:?}");
+    }
+}
+
 /// [`ObjectCrops`] gives objects in plain, clipping and transformed groups, a clipping path, objects
 /// in a hidden layer, layers and groups the crop [`export_crop`] gives them.
 #[test]

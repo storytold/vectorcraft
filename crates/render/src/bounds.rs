@@ -32,7 +32,13 @@ pub fn effect_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
 /// objects, symbol instances and placed documents in it: what an export crops to so that it holds
 /// all of `n`.
 pub fn output_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
-    craft_geom::union_opt(effect_bounds(symbols, n), fx::brush_art_bounds(symbols, n))
+    output_bounds_each(symbols, |measure| measure(n))
+}
+
+/// What `f` returns, given the measure of [`output_bounds`]. Objects measured one by one share what the
+/// measure reads and its limits, as the members of one group do.
+pub fn output_bounds_each<R>(symbols: &SymbolBoxes, f: impl FnOnce(&dyn Fn(&Node) -> Option<Rect>) -> R) -> R {
+    fx::brush_art_bounds_each(symbols, |brush_art| f(&|n| craft_geom::union_opt(effect_bounds(symbols, n), brush_art(n))))
 }
 
 impl crate::Renderer {

@@ -31,8 +31,15 @@ const PLACEMENTS: usize = 4096;
 /// evaluation fails or the budget runs out. An object with a 3D effect gives the bounds of the
 /// effect's art. `None` when no brush art is drawn.
 pub(crate) fn brush_art_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    brush_art_bounds_each(symbols, |measure| measure(n))
+}
+
+/// What `f` returns, given the measure of [`brush_art_bounds`]. The objects it measures count as one
+/// measurement: they share the brushes read, the placement budget and the cached source bounds.
+pub(crate) fn brush_art_bounds_each<R>(symbols: &SymbolBoxes, f: impl FnOnce(&dyn Fn(&Node) -> Option<Rect>) -> R) -> R {
     let left = Cell::new(PLACEMENTS);
-    Measure {
+    let file_brushes = RefCell::new(HashMap::new());
+    let measure = Measure {
         symbols,
         brushes: Default::default(),
         left: &left,
@@ -40,9 +47,9 @@ pub(crate) fn brush_art_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> 
         depth: 0,
         inline_depth: Cell::new(0),
         symbol_brushes: Default::default(),
-        file_brushes: &RefCell::new(HashMap::new()),
-    }
-    .object(n)
+        file_brushes: &file_brushes,
+    };
+    f(&|n| measure.object(n))
 }
 
 struct SymbolBrushBounds {
