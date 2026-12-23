@@ -95,7 +95,7 @@ fn a_gray_tiff_can_be_wider_than_one_render() {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 1000, "height": 4})).unwrap();
     s.execute("paint.setStroke", &json!({"none": true})).unwrap();
-    s.execute("paint.setFill", &json!({"color": {"r": 0, "g": 0, "b": 0}})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
     s.execute("shape.rectangle", &json!({"x": 990, "y": 0, "width": 5, "height": 4})).unwrap();
     // 40 pixels a point.
     let options = |model: &str| json!({"format": "tiff", "ppi": 2880, "colorModel": model});
