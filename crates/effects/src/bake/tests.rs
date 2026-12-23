@@ -1925,6 +1925,42 @@ fn distorted_repeaters_under_an_effect_share_the_allowance() {
     }
 }
 
+/// A group, layer or compound shape whose distorted Repeater does not fit still has its own fill
+/// written, as art under its members, and the Repeater stays live.
+#[test]
+fn a_refused_repeater_leaves_the_fill_of_the_group_around_it() {
+    let color = Color::rgb(0.2, 0.4, 0.6);
+    let [group, layer, pathfinder, _] = holders().map(|(what, wrap)| (what, wrap(900)));
+    let mut shape = Node::group(NodeId(900), vec![Arc::new(distorted_repeater(901))]);
+    shape.extras_mut().compound_shape = true;
+    for (what, mut n) in [group, layer, pathfinder, ("a compound shape", shape)] {
+        n.appearance.set_fill(Paint::solid(color));
+        let out = with_repeater_allowance(0, || bake(&doc_with(n), None)).unwrap();
+        let n = out.node(NodeId(900)).unwrap();
+        assert!(holds_live(n) && n.appearance.effects.is_empty() && !n.is_compound_shape(), "{what}: {n:?}");
+        assert!(path_fills(&out).contains(&color), "{what}: {n:?}");
+        assert!(found(&out, n), "{what}: a writer finds the Repeater");
+    }
+}
+
+/// The effects of the objects beside a distorted Repeater that does not fit are still baked, in a
+/// group and in a live object with an effect of their own, and those two keep their effect.
+#[test]
+fn a_refused_repeater_leaves_the_effects_of_the_objects_beside_it() {
+    let members = |id| {
+        let mut square = Node::path(NodeId(950), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        square.appearance.effects.push(fx("path.offsetPath", json!({"offset": 1.0})));
+        Node::group(NodeId(id), vec![Arc::new(distorted_repeater(901)), Arc::new(square)])
+    };
+    for (what, mut n) in [("a group", members(900)), ("a Grid Repeat", Node { id: NodeId(900), ..grid(members(940)) })] {
+        n.appearance.effects.push(fx("distort.transform", json!({"moveV": 5})));
+        let out = with_repeater_allowance(0, || bake(&doc_with(n), None)).unwrap();
+        let n = out.node(NodeId(900)).unwrap();
+        assert!(holds_live(n) && n.appearance.effects.len() == 1, "{what}: {n:?}");
+        assert!(find(n, 950).unwrap().appearance.effects.is_empty(), "{what}: {n:?}");
+    }
+}
+
 /// A Repeater takes as much of the allowance in a group with an effect as it takes on its own, so an
 /// export that has room for it writes it either way.
 #[test]
@@ -1951,7 +1987,7 @@ fn a_group_whose_repeaters_do_not_fit_leaves_room_for_the_next() {
     let budget = RepeaterBudget::enter();
     REPEATER_LEFT.with(|c| c.set(Some(2 * cost - 1)));
     let node = d.node(NodeId(900)).unwrap().clone();
-    let kept = bake_object(&mut d.clone(), &node).unwrap_or(node);
+    let kept = bake_object(&mut d.clone(), &node).unwrap();
     let live = kept.children().unwrap().iter().map(|c| is_distorted_repeater(c)).collect::<Vec<_>>();
     assert_eq!(live, [true, true]);
     assert_eq!(REPEATER_LEFT.with(std::cell::Cell::get), Some(cost - 1), "only the Repeater that was expanded is charged");

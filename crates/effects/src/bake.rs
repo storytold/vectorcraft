@@ -198,7 +198,8 @@ fn is_distorted_repeater(n: &Node) -> bool {
 /// Export warning when a writer expands a distorted Repeater that baking left live
 /// ([`holds_distorted_repeater`]).
 pub const REPEATER_UNDISTORTED: &str = "a distorted Repeater was written without its boundary's distortion and any geometry effects or color \
-     adjustments of its own; geometry and Pathfinder effects of the groups, layers and live objects around it can be missing too";
+     adjustments of its own; geometry and Pathfinder effects of the groups, layers and live objects around it can be missing too, and a \
+     compound shape around it can be written as a group of its objects";
 
 /// The parts of evaluated art that a writer writes besides its shown objects
 /// ([`holds_distorted_repeater`]). By default it writes all but hidden objects.
@@ -546,9 +547,10 @@ fn charged_to_repeaters(bake: impl FnOnce() -> Option<Node>) -> Option<Node> {
 }
 
 /// `evaluate`, which gives the art of `n` with live objects in it expanded, run with the distorted
-/// Repeaters it expands charged to [`REPEATER_LEFT`]. `Err` when they do not fit there; `n` then
-/// stays as it is, and a writer finds the Repeater in it ([`holds_distorted_repeater`]). Nothing is
-/// charged for an `n` in which a writer finds none, or when `evaluate` gives no art.
+/// Repeaters it expands charged to [`REPEATER_LEFT`]. `Err` when they do not fit there; `n` is then
+/// for [`bake_around_repeaters`], and a writer finds the Repeater in it
+/// ([`holds_distorted_repeater`]). Nothing is charged for an `n` in which a writer finds none, or
+/// when `evaluate` gives no art.
 fn with_repeaters_charged(d: &Document, n: &Node, evaluate: impl FnOnce() -> Option<Node>) -> Result<Option<Node>, RepeaterRefused> {
     let shown = WrittenArt { hidden: false, clear: false, masks: false, nested: true };
     if IN_REPEATER.with(|c| c.get()) || UNWRITTEN.with(|c| c.get()) || !holds_distorted_repeater(d, n, shown) {
@@ -567,8 +569,8 @@ fn with_repeaters_charged(d: &Document, n: &Node, evaluate: impl FnOnce() -> Opt
 /// The distorted Repeaters in an object do not fit in [`REPEATER_LEFT`].
 struct RepeaterRefused;
 
-/// Leaves nothing in [`REPEATER_LEFT`] until it is dropped, so that the distorted Repeaters in an
-/// object that stays as it is ([`RepeaterRefused`]) stay live too.
+/// Leaves nothing in [`REPEATER_LEFT`] until it is dropped, so that every distorted Repeater in an
+/// object with one that does not fit ([`RepeaterRefused`]) stays live.
 struct NoRepeaters(Option<usize>);
 
 impl NoRepeaters {
@@ -876,7 +878,12 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
             }
             NESTED_NODES.with(|c| c.set(spent));
         }
-        let Ok(Some(m)) = with_repeaters_charged(d, n, || reshape(Some(d), n, symbol.as_ref())) else {
+        let reshaped = with_repeaters_charged(d, n, || reshape(Some(d), n, symbol.as_ref()));
+        // Only a live object is refused: no Repeater is looked for in the art of an instance.
+        if !instance && matches!(reshaped, Err(RepeaterRefused)) {
+            return Some(bake_around_repeaters(d, n));
+        }
+        let Ok(Some(m)) = reshaped else {
             if nested {
                 NESTED_NODES.with(|c| c.set(before));
             }
@@ -932,13 +939,12 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
     }
     // Groups and layers: Pathfinder, geometry effects and their own fills and strokes (type that
     // Transform effects only move stays type). The new pieces (results, outlines, copies, the
-    // fills' and strokes' art) get ids of their own. A group or layer whose distorted Repeaters
-    // do not fit in what the export may generate keeps its effects, and those Repeaters stay live.
-    let _kept_live = match evaluated_container(d, n) {
+    // fills' and strokes' art) get ids of their own.
+    match evaluated_container(d, n) {
         Ok(Some(m)) => return Some(bake_pieces(d, m)),
-        Ok(None) => None,
-        Err(RepeaterRefused) => Some(NoRepeaters::enter()),
-    };
+        Ok(None) => {}
+        Err(RepeaterRefused) => return Some(bake_around_repeaters(d, n)),
+    }
     if let Some(m) = bake_distorted_repeater(d, n) {
         return Some(m);
     }
@@ -987,7 +993,8 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
 /// Group or layer `n` as plain art, with the type that its Transform effects only move kept as type
 /// ([`container_keeping_type`], [`evaluate_container`]). Its geometry and Pathfinder effects take the
 /// distorted Repeaters in it into that art, so these are charged ([`with_repeaters_charged`]). Fills
-/// and strokes of its own alone leave them live.
+/// and strokes of its own alone leave them live: the copies made to measure what those paint
+/// ([`crate::group::member_shapes`]) are not charged.
 fn evaluated_container(d: &Document, n: &Node) -> Result<Option<Node>, RepeaterRefused> {
     let keeping_type = || {
         let (art, incomplete) = crate::trial_effects(|| container_keeping_type(d, n));
@@ -1004,6 +1011,30 @@ fn evaluated_container(d: &Document, n: &Node) -> Result<Option<Node>, RepeaterR
         return Ok(Some(art));
     }
     with_repeaters_charged(d, n, || evaluate_container(Some(d), n))
+}
+
+/// Group, layer or live object `n`, whose distorted Repeaters do not fit in what the export may
+/// generate ([`RepeaterRefused`]), with everything but its own geometry and Pathfinder effects
+/// baked. Those Repeaters stay live. A group's or layer's own fills and strokes become art that
+/// paints its members as they are, a compound shape's members too, as when a Pathfinder effect has
+/// too much art. An object with no such paint keeps its effects, or stays a compound shape: writers
+/// write its members without them, and the canvas draws it with them.
+fn bake_around_repeaters(d: &mut Document, n: &Node) -> Node {
+    let compound_shape = n.is_compound_shape();
+    let mut m = n.clone();
+    m.appearance.effects.retain(|e| !crate::is_geometry(&e.id) && !is_pathfinder(&e.id));
+    if compound_shape {
+        m.extras_mut().compound_shape = false;
+    }
+    let _live = NoRepeaters::enter();
+    let mut m = bake_object(d, &m).unwrap_or(m);
+    if !has_own_paint(n) {
+        m.appearance.effects.clone_from(&n.appearance.effects);
+        if compound_shape {
+            m.extras_mut().compound_shape = true;
+        }
+    }
+    m
 }
 
 /// Clip group or clipping layer `n` whose clipping path is type with geometry effects (its own, its
