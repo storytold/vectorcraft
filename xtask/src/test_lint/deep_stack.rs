@@ -47,14 +47,16 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
     // The place that decides the levels, and the levels.
     let mut found: Vec<(usize, i128)> = vec![];
     for call in &source.functions.calls {
-        let count = if call.name == "repeat" && call.method {
-            literal_before(file, call.at).filter(|text| depth(text) > 0 && source.closed(file, call.at)).and(call.args.first())
+        // How many levels one repetition adds.
+        let each = if call.name == "repeat" && call.method {
+            literal_before(file, call.at).map_or(0, depth)
         } else {
             let named = call.name.split('_').any(|word| ["nested", "deep", "deeply"].contains(&word));
-            call.args.first().filter(|_| named && !call.method && call.args.len() == 1)
+            i32::from(named && !call.method && call.args.len() == 1)
         };
-        if let Some(&count) = count.filter(|_| in_regions(&file.regions, call.at)) {
-            found.extend(source.counts(count, call.at, FUEL));
+        let Some(&count) = call.args.first().filter(|_| each > 0 && in_regions(&file.regions, call.at)) else { continue };
+        if !call.method || source.closed(file, call.at) {
+            found.extend(source.counts(count, call.at, FUEL).into_iter().map(|(at, n)| (at, n.saturating_mul(each.into()))));
         }
     }
     let mut hits: Vec<Hit> = vec![];
@@ -270,7 +272,8 @@ mod tests {
         for deep in [
             "read(\"[\".repeat(200) + &\"]\".repeat(200));",
             "read(\"<g class='a'>\".repeat(300) + &\"</g>\".repeat(300));",
-            "read(r#\"{\"a\":[\"#.repeat(300) + &\"]}\".repeat(300));",
+            // Two levels each time.
+            "read(r#\"{\"a\":[\"#.repeat(100) + &\"]}\".repeat(100));",
             "read(\"(\".repeat(1 << 10) + &\")\".repeat(1 << 10));",
             "const N: usize = 50 * 10;\nread(\"[\".repeat(N) + &\"]\".repeat(N));",
             "let n = 2 * (100 + 50);\nread(\"[\".repeat(n) + &\"]\".repeat(n));",
@@ -284,6 +287,7 @@ mod tests {
         }
         for fine in [
             "read(\"[\".repeat(199) + &\"]\".repeat(199));",
+            "read(\"[(\".repeat(99) + &\")]\".repeat(99));",
             // A recursive walk of these fails on every stack.
             "read(\"[\".repeat(20_000) + &\"]\".repeat(20_000));",
             // Nothing closes these.
