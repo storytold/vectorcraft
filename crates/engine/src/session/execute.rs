@@ -901,7 +901,7 @@ impl Session {
         // Properties): take back the previous intermediate entry (restoring anything it evicted)
         // before recording the latest value, so a drag leaves one entry and never pushes out old ones.
         let coalesce_slot = self.active().and_then(|st| {
-            if !is_coalescible_in_scope(rec_id) {
+            if !Self::is_coalescible_in_scope(rec_id) {
                 return None;
             }
             let g = st.undo_group.as_ref()?;
@@ -911,7 +911,7 @@ impl Session {
                 return None;
             }
             let (prev_cmd, prev_params) = self.journal.get(prev_slot)?;
-            if prev_cmd != rec_id || !same_object_keys(prev_params, &recorded_params) {
+            if prev_cmd != rec_id || !Self::same_object_keys(prev_params, &recorded_params) {
                 return None;
             }
             if rec_id == "effect.setParams"
