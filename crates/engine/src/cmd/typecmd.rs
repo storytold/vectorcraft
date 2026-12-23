@@ -1750,10 +1750,14 @@ pub(crate) fn reshape_area_with(t: &mut TextObject, f: impl FnOnce(&mut TextObje
         return false;
     }
     if let (vectorcraft_doc::TextKind::Area { frame: old }, vectorcraft_doc::TextKind::Area { frame: new }) = (&before, &t.kind)
-        && let Some(a) = area_frame_affine(old, new).filter(|a| a.determinant().abs() > 1e-12)
+        // A map along the type's own axes, or else, for turned type, one along the page's.
+        && let Some(a) = area_frame_affine(old, new)
+            .map(|a| t.xf * a * t.xf.inverse())
+            .or_else(|| area_frame_affine(&old.transformed(t.xf), &new.transformed(t.xf)))
+            .filter(|a| a.determinant().abs() > 1e-12)
     {
         let changed = std::mem::replace(&mut t.kind, before.clone());
-        t.transform_type_path_paint(t.xf * a * t.xf.inverse(), &vectorcraft_doc::Scaling::default());
+        t.transform_type_path_paint(a, &vectorcraft_doc::Scaling::default());
         t.kind = changed;
     }
     // Setting the height by hand turns Auto Size off (as in Illustrator); a new width keeps it.

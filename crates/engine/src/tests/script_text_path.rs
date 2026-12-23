@@ -265,6 +265,35 @@ fn a_placed_gradient_goes_with_the_path() {
     }
 }
 
+/// The frame of turned area type scales along the page's axes, and its placed gradient with it.
+#[test]
+fn a_placed_gradient_goes_with_a_turned_frame() {
+    let mut s = new_doc();
+    let area = json!({"x": 200, "y": 100, "text": "Area", "size": 12, "rotation": 30, "area": {"width": 120, "height": 90}});
+    let id = made(&s.execute("text.create", &area).unwrap());
+    let from = outline(&s, id).bounds().unwrap();
+    s.execute("select.typePath", &json!({"ids": [id.0]})).unwrap();
+    s.execute("paint.setFill", &json!({"gradient": {"kind": "linear"}})).unwrap();
+    s.execute("paint.setGradientGeom", &json!({"stroke": false, "start": [from.x0, from.y0], "end": [from.x1, from.y0]})).unwrap();
+    run(&mut s, &format!("{PATH} p.width = p.width * 2;")).unwrap();
+    boxed(&s, id, Rect::new(from.x0, from.y0, from.x0 + 2.0 * from.width(), from.y1));
+    let t = type_of(&s, id);
+    let Paint::Gradient(g) = t.type_path_paint.as_deref().unwrap().fill_paint() else { panic!("a gradient fill") };
+    let g = g.geom.unwrap();
+    let end = Point::new(from.x0 + 2.0 * from.width(), from.y0);
+    assert!(g.start.distance(from.origin()) < 1e-6 && g.end.distance(end) < 1e-6, "{g:?} {from:?}");
+}
+
+/// The pixel grid does not snap a type path, so its points wait to be written together there too.
+#[test]
+fn a_path_in_a_pixel_aligned_object_is_rebuilt_point_by_point() {
+    let mut s = new_doc();
+    let id = path_type(&mut s);
+    change(&mut s, id, |n| n.extras_mut().pixel_aligned = true);
+    one_step(&mut s, &format!("{PATH} p.pathPoints.removeAll(); p.pathPoints.add(); p.pathPoints.add().anchor = [90.25, 0];"));
+    boxed(&s, id, Rect::new(0.0, 400.0, 90.25, 400.0));
+}
+
 /// Text that runs across the start of a closed path keeps its start bracket when the path opens,
 /// and loses the end bracket, which would leave it no room.
 #[test]

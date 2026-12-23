@@ -332,9 +332,11 @@ fn edit_points_keeping<T>(
     flush(h)?;
     let mut subs = read_path(h, item, |_, _, pd| pd.subpaths.clone())?;
     let r = f(&mut subs);
-    let (same, refused, aligned) = read_path(h, item, |st, _, pd| {
+    let (same, refused, aligned) = read_path(h, item, |st, n, pd| {
         let d = &st.doc;
-        let aligned = d.ancestry(item.id).is_some_and(|a| a.iter().chain([&item.id]).any(|i| d.node(*i).is_some_and(|n| n.extras().pixel_aligned)));
+        // The grid does not snap the path of type.
+        let aligned = !matches!(n.kind, NodeKind::Text(_))
+            && d.ancestry(item.id).is_some_and(|a| a.iter().chain([&item.id]).any(|i| d.node(*i).is_some_and(|n| n.extras().pixel_aligned)));
         let same = pd.subpaths == subs;
         (same, if same { None } else { protected(h, st, item.id) }, aligned)
     })?;
