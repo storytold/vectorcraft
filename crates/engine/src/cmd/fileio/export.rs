@@ -247,9 +247,12 @@ pub(super) fn raster_art_over_any<'a>(doc: &'a Document, regions: &[craft_geom::
 
 /// Which hidden objects the exported artwork can contain.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum HiddenArtwork {
+pub(crate) enum HiddenArtwork {
+    /// Hidden objects are left out.
     Omitted,
+    /// PDF writes hidden layers and leaves out other hidden objects.
     PdfLayers,
+    /// Every hidden object is written.
     Included,
 }
 
