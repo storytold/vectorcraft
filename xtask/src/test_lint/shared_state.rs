@@ -16,7 +16,8 @@
 //!   to give a `…Guard`, or lock and give a type of its own, and one of another file must not be
 //!   named after a folder or a file, or read one of the settings. The local has to hold the guard
 //!   itself: `let old = *LOCK.lock().unwrap();` keeps a copy and unlocks. For a change in a `Drop`,
-//!   the guard is declared before the value that is dropped, so that it goes away after it.
+//!   the guard is declared before the value that is dropped, so that it goes away after it, and for
+//!   one in a closure that a local holds, it is there where the test uses the closure.
 //! - A test that runs in a process of its own (`in_own_process`), as `shared-color` reads it, an
 //!   ignored one, and the only test of a file in the `tests` folder itself.
 //! - A call that sets the value in use again, such as
@@ -57,9 +58,10 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
         return vec![];
     }
     let unit = file.path.contains("/src/");
-    // A file in the `tests` folder itself is a program of its own, unless it has modules.
+    // A file in the `tests` folder itself is a program of its own, unless it has modules in other files.
+    let inline = |at: usize| file.m[at..].iter().find(|c| matches!(c, b'{' | b';')) == Some(&b'{');
     let program = file.path.split_once("/tests/").is_some_and(|(_, name)| !name.contains('/'))
-        && words(&file.m, b"mod", 0, file.m.len()).into_iter().all(|at| file.m[statement_end(&file.m, at) - 1] == b'}');
+        && words(&file.m, b"mod", 0, file.m.len()).into_iter().all(inline);
     if !unit && program && file.tests.len() < 2 {
         return vec![];
     }
@@ -68,7 +70,7 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
         let changes = SETTERS.iter().flat_map(|&(setter, reader)| changes(file, t, setter, reader));
         let languages = changes_of_language(file, t).into_iter().filter(|_| !unit);
         let changes = changes.chain(languages).chain(preferences(file, t));
-        let alone = |&place: &Span| !isolated(file, t, place.0) && !guarded(file, t, place);
+        let alone = |&place: &Span| !isolated(file, t, place.0) && !guarded(file, t, t.open, place);
         let changes = changes.filter(|&at| !isolated(file, t, at) && runs(file, t, at, false, FUEL).iter().any(alone));
         let Some(at) = changes.min() else { continue };
         let note = "changes a setting of the whole process that the tests beside it read".to_owned();
@@ -159,13 +161,24 @@ fn runs(file: &File, t: &TestFn, at: usize, kept: bool, fuel: usize) -> Vec<Span
     let (m, exec) = (&file.m, &file.exec);
     if exec[at] == m[at] {
         let (start, end) = (skip_ws(exec, statement_start(exec, t.open + 1, at)), statement_end(exec, at));
-        // A closure (`let make = || Clear;`) makes the value where the test calls it.
-        if let Some(name) = kept_in(exec, start).filter(|name| kept && !name.is_empty() && name != "_") {
-            let value = exec[start..at].iter().position(|&c| c == b'=').map_or(&[][..], |equals| exec[start + equals + 1..at].trim_ascii_start());
-            if value.strip_prefix(b"move").map_or(value, <[u8]>::trim_ascii_start).starts_with(b"|") {
-                let Some(fuel) = fuel.checked_sub(1) else { return vec![] };
-                let block = dropped_at(exec, &name, end, t.close);
-                return words(exec, name.as_bytes(), end, block).into_iter().flat_map(|at| runs(file, t, at, true, fuel)).collect();
+        // A closure (`let make = || Clear;`) makes the value, or the change, where the test calls it.
+        if let Some((name, let_at, value)) = closure_around(exec, t.open + 1, at).filter(|&(_, let_at, _)| !kept || let_at == start) {
+            // It can take a lock of its own.
+            if !kept && guarded(file, t, value, (at, at)) {
+                return vec![];
+            }
+            let Some(fuel) = fuel.checked_sub(1) else { return vec![] };
+            let end = statement_end(exec, let_at);
+            let uses = words(exec, name.as_bytes(), end, dropped_at(exec, &name, end, t.close));
+            // `s.set()`, `other::set()` and the field in `Frame { set: 1 }` are not the closure `set`.
+            let named = |at: usize| {
+                !matches!(exec[at - 1], b'.' | b':')
+                    && exec.get(skip_ws(exec, at + name.len())) != Some(&b':')
+                    && !in_stringify(exec, end, t.close, at)
+            };
+            let mut uses = uses.into_iter().filter(|&at| named(at)).peekable();
+            if kept || uses.peek().is_some() {
+                return uses.flat_map(|at| runs(file, t, at, kept, fuel)).collect();
             }
         }
         // A guard can be a part of the value: its `drop` runs before that part goes away.
@@ -218,6 +231,76 @@ fn declares(m: &[u8], from: usize, at: usize) -> bool {
         [&b"struct"[..], b"enum"].iter().any(|word| !words(m, word, start, open).is_empty())
     });
     head(at) || fields
+}
+
+/// The local that holds the innermost closure with `at` in it, after `from`, with where its `let` and
+/// its value start. A closure given to a call is not one: `let done = run(|| …);`.
+fn closure_around(m: &[u8], from: usize, at: usize) -> Option<(String, usize, usize)> {
+    let mut inner = at;
+    loop {
+        let start = skip_ws(m, statement_start(m, from, inner));
+        if let Some(name) = kept_in(m, start).filter(|name| !name.is_empty() && name != "_")
+            && let Some(equals) = m[start..inner].iter().position(|&c| c == b'=')
+        {
+            let value = skip_ws(m, start + equals + 1);
+            let given = &m[value..inner.max(value)];
+            if given.strip_prefix(b"move").map_or(given, <[u8]>::trim_ascii_start).starts_with(b"|") {
+                return Some((name, start, value));
+            }
+        }
+        inner = enclosing_open(m, inner).filter(|&open| open >= from)?;
+    }
+}
+
+/// The `{` of the innermost braces around `at`.
+fn enclosing_brace(m: &[u8], at: usize) -> Option<usize> {
+    let mut open = enclosing_open(m, at)?;
+    while m[open] != b'{' {
+        open = enclosing_open(m, open)?;
+    }
+    Some(open)
+}
+
+/// The statement after `from` with `at` in it. The statement with a struct literal is the one of its
+/// fields too (`let _reset = Reset { _lock: LOCK.lock().unwrap() };`), and an `if`, `for`, `while` or
+/// `match` ends with its last block.
+fn statement(m: &[u8], from: usize, at: usize) -> Span {
+    let mut inner = at;
+    let start = loop {
+        let start = skip_ws(m, statement_start(m, from, inner));
+        // A field in front of `inner`: a name with one `:`.
+        let text = m[start..inner].trim_ascii_start();
+        let text = text.strip_prefix(b",").map_or(text, <[u8]>::trim_ascii_start);
+        let name = text.iter().take_while(|&&c| is_ident(c)).count();
+        let after = text[name..].trim_ascii_start();
+        let field = name > 0 && after.starts_with(b":") && !after.starts_with(b"::");
+        match enclosing_brace(m, inner).filter(|&open| field && open >= from) {
+            Some(open) => inner = open,
+            None => break start,
+        }
+    };
+    let block = enclosing_brace(m, start).and_then(|open| matching(m, open)).unwrap_or(m.len());
+    let mut end = statement_end(m, start).min(block);
+    let word = &m[start..start + m[start..].iter().take_while(|&&c| is_ident(c)).count()];
+    if [&b"if"[..], b"for", b"while", b"match"].contains(&word) {
+        let mut at = start;
+        while at < end {
+            let Some(close) = matching(m, at) else {
+                at += 1;
+                continue;
+            };
+            let next = m[close + 1..end.max(close + 1)].trim_ascii_start();
+            // `if let Fake { lock } = …` has braces in its pattern, and `if unsafe { … } && … {` in its
+            // condition.
+            let goes_on = [&b"else"[..], b"in ", b"&&"].iter().any(|word| next.starts_with(word))
+                || next.first().is_some_and(|c| matches!(c, b'=' | b'|' | b'.' | b'{'));
+            if m[at] == b'{' && !goes_on {
+                end = close + 1;
+            }
+            at = close + 1;
+        }
+    }
+    (start, end)
 }
 
 /// The local that the statement at `from` declares.
@@ -277,39 +360,57 @@ fn whole(m: &[u8], at: usize, (from, end): Span) -> bool {
     !copied(before) && !lent
 }
 
-/// Whether `t` can hold back the tests beside it from `from` to `to`: it holds what something that
-/// locks gives it, or what a function gives it in a local that starts with `_`.
-fn guarded(file: &File, t: &TestFn, (from, to): Span) -> bool {
+/// Whether `t` can hold back the tests beside it from `from` to `to`: after `since`, it holds what
+/// something that locks gives it, or what a function gives it in a local that starts with `_`.
+fn guarded(file: &File, t: &TestFn, since: usize, (from, to): Span) -> bool {
     let m = &file.exec;
+    let named = |name: &str, parts: &[&str]| name.to_ascii_lowercase().trim_end_matches('!').split('_').any(|part| parts.contains(&part));
     let locking = |from: usize, to: usize| {
-        calls_at(m, from, to).into_iter().filter_map(|(at, name, _)| {
-            let name = name.to_ascii_lowercase();
-            name.trim_end_matches('!').split('_').any(|part| ["lock", "locked", "steady", "serial", "turn"].contains(&part)).then_some(at)
-        })
+        calls_at(m, from, to).into_iter().filter(|(_, name, _)| named(name, &["lock", "locked", "steady", "serial", "turn"]))
     };
-    // Whether the statement with `at` in it holds until `to` what the call at `at` gives: `to` is a
-    // part of it (`locked(|| …)`), or it keeps it in a local that is still there.
-    let held = |at: usize| {
-        let (start, end) = (skip_ws(m, statement_start(m, t.open + 1, at)), statement_end(m, at));
+    // Whether the statement with `at` in it is still there at `to`, such as the call in
+    // `locked(|| …)`.
+    let around = |at: usize| {
+        let (start, end) = statement(m, t.open + 1, at);
         (start..end).contains(&to)
-            || kept_in(m, start).is_some_and(|name| name != "_" && dropped_at(m, &name, end, t.close) >= to && whole(m, at, (start, end)))
     };
-    // A function of the file has to give a guard, or a type that can hold the lock it takes. One of
-    // another file can.
-    let guards = |name: &str| {
-        let mut own = words(m, b"fn", 0, m.len()).into_iter().filter_map(|at| item_at(m, at)).filter(|(own, ..)| *own == name.as_bytes()).peekable();
-        match own.peek() {
-            Some(_) => own.any(|(_, _, open, close)| {
-                let head = norm(&m[statement_start(m, 0, open)..open]);
-                let given = head.rsplit_once("->").map_or("", |(_, given)| given);
-                let holds = given.starts_with("impl") || given.starts_with(|c: char| c.is_ascii_uppercase()) && given != "String";
-                given.contains("Guard") || holds && locking(open, close).next().is_some()
-            }),
-            None => !["dir", "folder", "temp", "file"].iter().any(|part| name.contains(part)),
-        }
+    // Whether that statement keeps what the call at `at` gives in a local until `to`.
+    let kept = |at: usize| {
+        let (start, end) = statement(m, t.open + 1, at);
+        // `Reset { _lock: LOCK.lock().unwrap() }.old` leaves the guard to the statement.
+        let literal = enclosing_brace(m, at).filter(|&open| open > start).and_then(|open| matching(m, open));
+        let used_up = literal.is_some_and(|close| m.get(skip_ws(m, close + 1)) == Some(&b'.'));
+        kept_in(m, start).filter(|name| name != "_" && !used_up && dropped_at(m, name, end, t.close) >= to && whole(m, at, (start, end)))
     };
-    locking(t.open, from).any(held)
-        || words(m, b"let", t.open, from).into_iter().any(|at| {
+    let head = |open: usize| norm(&m[statement_start(m, 0, open)..open]);
+    let takes_self = |name: &str, open: usize| {
+        let head = head(open);
+        let params = head.split_once(&format!("fn{name}")).and_then(|(_, rest)| rest.split_once('('));
+        params.and_then(|(_, params)| params.split([',', ')', ':']).next()).is_some_and(|first| first.ends_with("self"))
+    };
+    // Whether a function (or `method`) of the file with this name gives a guard, or a type that can
+    // hold a lock. When its name does not say so, it has to take the lock too.
+    let own = |name: &str, method: bool, says_so: bool| {
+        let own = words(m, b"fn", 0, m.len()).into_iter().filter_map(|at| item_at(m, at));
+        let mut own = own.filter(|&(own, _, open, _)| own == name.as_bytes() && takes_self(name, open) == method).peekable();
+        own.peek()?;
+        Some(own.any(|(_, _, open, close)| {
+            let head = head(open);
+            let given = head.rsplit_once("->").map_or("", |(_, given)| given).trim_start_matches('(');
+            let last = given.split('<').next().and_then(|path| path.rsplit("::").next()).unwrap_or_default();
+            let holds = given.starts_with("impl") || last.starts_with(|c: char| c.is_ascii_uppercase()) && last != "String";
+            given.contains("Guard") || holds && (says_so || locking(open, close).next().is_some())
+        }))
+    };
+    // One of another file can.
+    let guards = |name: &str| own(name, false, false).unwrap_or_else(|| !["dir", "folder", "temp", "file"].iter().any(|part| name.contains(part)));
+    // `let was = s.guides_locked();` keeps a value, not a guard.
+    let gives = |name: &str, method: bool, local: &str| {
+        let guard = || !method || local.starts_with('_') || !named(name, &["locked"]);
+        method && name == "lock" || own(name, method, true).unwrap_or_else(guard)
+    };
+    locking(since, from).any(|(at, name, method)| around(at) || kept(at).is_some_and(|local| gives(&name, method, &local)))
+        || words(m, b"let", since, from).into_iter().any(|at| {
             let start = skip_ws(m, at + "let".len());
             let start = if m[start..].starts_with(b"mut ") { skip_ws(m, start + "mut ".len()) } else { start };
             let name = start + m[start..].iter().take_while(|&&c| is_ident(c)).count();
@@ -332,7 +433,7 @@ fn guarded(file: &File, t: &TestFn, (from, to): Span) -> bool {
                 && !read
                 && !callee.contains("Dir::")
                 && guards(name)
-                && held(open - name.len())
+                && kept(open - name.len()).is_some()
         })
 }
 
@@ -394,6 +495,12 @@ mod tests {
             // The value that a function of the test makes goes away after the guard.
             (format!("{MAKE}let serial = LOCK.lock().unwrap();\nlet _clear = make();\ndrop(serial);"), 6),
             (format!("{MAKE}let serial = LOCK.lock().unwrap();\nlet mut resets = vec![];\nresets.push(Clear);\ndrop(serial);"), 6),
+            ("let was = s.guides_locked();\nproof::set_view(cmyk());".to_owned(), 4),
+            ("let old = Reset { old: 1, _lock: LOCK.lock().unwrap() }.old;\nproof::set_view(cmyk());".to_owned(), 4),
+            // The guard goes away with the block of the `if`.
+            ("if let Ok(mut seen) = SEEN.lock() {\nseen.push(1);\n}\nproof::set_view(cmyk());".to_owned(), 6),
+            // The closure runs after the guard is gone.
+            ("let serial = LOCK.lock().unwrap();\nlet set = || proof::set_view(cmyk());\ndrop(serial);\nset();".to_owned(), 4),
             ("impl Plugin for Fake {\nfn run(&self) {\nproof::set_view(cmyk());\n}\n}\ns.add(Fake);".to_owned(), 5),
         ] {
             assert_eq!(unit(&body), [line], "{body}");
@@ -404,11 +511,19 @@ mod tests {
         assert_eq!(found("crates/x/tests/menu.rs", language), [], "the only test of its process");
         assert_eq!(found("crates/x/tests/it/menu.rs", language), [(3, "a".to_owned())], "a module of a program with other tests");
         assert_eq!(found("crates/x/tests/menu.rs", &format!("mod other;\n{language}")), [(4, "a".to_owned())], "a program with modules");
+        let helpers = format!("mod helpers {{\npub fn one() {{}}\n}}\n{language}");
+        assert_eq!(found("crates/x/tests/menu.rs", &helpers), [], "the only test of a file with a module in it");
         let file = |guard: &str| format!("{guard}#[test]\nfn t() {{\nlet _turn = one();\nproof::set_view(cmyk());\n}}\n");
         let own = "fn one() -> RwLockWriteGuard<'static, ()> {\nFONTS.write().unwrap()\n}\n";
         assert_eq!(found("crates/x/src/tests.rs", &file(own)), [], "a function that locks");
         let value = file("fn one() -> u8 {\n*LOCK.lock().unwrap()\n}\n");
         assert_eq!(found("crates/x/src/tests.rs", &value), [(7, "t".to_owned())], "one that keeps no lock");
+        let named =
+            |given: &str| format!("fn turn() -> {given} {{\none()\n}}\n#[test]\nfn t() {{\nlet one = turn();\nproof::set_view(cmyk());\n}}\n");
+        assert_eq!(found("crates/x/src/tests.rs", &named("f64")), [(7, "t".to_owned())], "a number with the name of a guard");
+        assert_eq!(found("crates/x/src/tests.rs", &named("crate::testing::Turn")), [], "a type that can hold a lock");
+        let method = format!("impl History {{\nfn turn(&self) -> u64 {{\n1\n}}\n}}\n{}", named("(Turn, FontDb)"));
+        assert_eq!(found("crates/x/src/tests.rs", &method), [], "a method is another function");
         assert_eq!(found("crates/x/src/tests.rs", &format!("{language}{other}")), [], "a unit test has a language of its own");
     }
 
@@ -425,6 +540,13 @@ mod tests {
             "let one = &mut *LOCK.lock().unwrap();\nproof::set_view(cmyk());".to_owned(),
             "let one = LOCK.lock().unwrap_or_else(PoisonError::into_inner);\nproof::set_view(cmyk());".to_owned(),
             "let _one = serial!();\nproof::set_view(cmyk());".to_owned(),
+            "if let Ok(_one) = LOCK.lock() {\nproof::set_view(cmyk());\n}".to_owned(),
+            "let _reset = Reset { old: 1, _lock: LOCK.lock().unwrap() };\nproof::set_view(cmyk());".to_owned(),
+            "for Case { view, name } in CASES.lock().unwrap().iter() {\nproof::set_view(view);\n}".to_owned(),
+            "let turn = GATE.turn();\nproof::set_view(cmyk());\ndrop(turn);".to_owned(),
+            "let serial = serial();\nlet view = || proof::set_view(cmyk());\nview();\ndrop(serial);\nassert_eq!(frame, Frame { view: 1 });".to_owned(),
+            "let set = || proof::set_view(cmyk());\nlet _serial = serial();\nset();".to_owned(),
+            "let set = || {\nlet _one = serial();\nproof::set_view(cmyk());\n};\nset();".to_owned(),
             CLEAR.replace("let _clear = Clear;", "let _clear = Clear(LOCK.lock().unwrap());"),
             format!("{MAKE}let serial = LOCK.lock().unwrap();\nlet clear = make();\ndrop(clear);\ndrop(serial);"),
             CLEAR.replace("let _clear = Clear;", "let make = || Clear;\nlet _serial = LOCK.lock().unwrap();\nlet _clear = make();"),
