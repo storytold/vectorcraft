@@ -1049,26 +1049,31 @@ fn symbol_instance_crops_leave_template_sublayers_out_of_symbol_art() {
 }
 
 /// The crop of an exported instance that has an effect leaves the template sublayer of its symbol out,
-/// as the file does, also when an instance without one, which isn't exported, shows the symbol.
+/// as the file does, also when an instance without one, which isn't exported, shows the symbol, on its
+/// own or in a repeat that its box places.
 #[test]
 fn a_symbol_instance_crop_leaves_out_template_art_that_another_instance_keeps() {
-    let crop = |sublayer, beside: bool| {
+    let crop = |sublayer, beside: &str| {
         let (mut doc, id, _) = dressed_instance("fill", sublayer);
         // Nothing in the symbol's art reads its template sublayer.
         std::sync::Arc::make_mut(&mut doc.symbols[0].art).appearance = Default::default();
         let effect = vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"moveH": 5}), visible: true };
         doc.node_mut(id).unwrap().appearance.effects.push(effect);
-        if beside {
-            let other = vectorcraft_doc::Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "S".into(), xf: Default::default() });
+        if beside != "nothing" {
+            let mut other = vectorcraft_doc::Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "S".into(), xf: Default::default() });
+            if beside == "a repeat" {
+                let spec = vectorcraft_doc::RepeatSpec::radial(vec![std::sync::Arc::new(other)], 3, Some(40.0));
+                other = vectorcraft_doc::Node::new(doc.alloc_id(), NodeKind::Repeat(spec));
+            }
             let layer = doc.layers[0].id;
             doc.insert(Some(layer), 0, other).unwrap();
         }
         super::export::export_crop(&doc, &[id]).unwrap()
     };
-    let empty = crop(Sublayer::EmptyTemplate, false);
-    assert_ne!(crop(Sublayer::Art, false), empty, "an ordinary sublayer counts");
-    for beside in [false, true] {
-        assert_eq!(crop(Sublayer::Template, beside), empty, "another instance beside it: {beside}");
+    let empty = crop(Sublayer::EmptyTemplate, "nothing");
+    assert_ne!(crop(Sublayer::Art, "nothing"), empty, "an ordinary sublayer counts");
+    for beside in ["nothing", "an instance", "a repeat"] {
+        assert_eq!(crop(Sublayer::Template, beside), empty, "beside it: {beside}");
     }
 }
 

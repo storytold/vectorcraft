@@ -139,8 +139,8 @@ impl Document {
     /// ([`Self::appearance_symbols`]). In the art of a symbol with 9-slice guides, which cut the box of
     /// all of it, they are hidden only if they were before, and hold a guide path round the art they
     /// held, which counts as all of that art where the guides' box is measured
-    /// ([`crate::NodeExtras::slicing_box`]). A symbol without guides that other instances show too, whose
-    /// art no appearance reads, keeps its template layers for them
+    /// ([`crate::NodeExtras::slicing_box`]). A symbol without guides keeps its template layers for the
+    /// instances that no appearance reads when the box of one of them places other art
     /// ([`Self::with_read_symbols_apart`]). The emptied layers stay in their places. Borrowed when there
     /// are none; other template layers stay as they are.
     pub fn without_template_sublayers(&self) -> std::borrow::Cow<'_, Document> {
@@ -158,10 +158,10 @@ impl Document {
     }
 
     /// The document with a copy of each symbol that is shown both by instances whose art an appearance
-    /// reads and by others, when [`Self::without_template_sublayers`] empties template layers in the art
-    /// that is read: the instances that are read show the copy. The box of the symbol, which can place
-    /// the copies of a repeat, the steps of a blend and the art of an envelope, then stays as it is for
-    /// the other instances. The copies come after the document's symbols, and template layers keep their
+    /// reads and by others whose boxes place the copies of a repeat, the steps of a blend or the art of
+    /// an envelope, when [`Self::without_template_sublayers`] empties template layers in the art that is
+    /// read: the instances that are read show the copy, and the box of the symbol stays as it is for the
+    /// other instances. The copies come after the document's symbols, and template layers keep their
     /// art. Borrowed when there is no such symbol. The symbols with 9-slice guides, and those in their
     /// art, keep their boxes without a copy.
     pub fn with_read_symbols_apart(&self) -> std::borrow::Cow<'_, Document> {
@@ -171,13 +171,22 @@ impl Document {
         }
         let first = self.layers.len();
         let symbol_of = |i: usize| i.checked_sub(first).and_then(|i| self.symbols.get(i)).map(|s| s.name.as_str());
-        let mut unread = vec![];
+        // The symbols that instances show unread, and those whose boxes place art there.
+        let arts = self.arts_by_name();
+        let mut found = vec![];
         for (i, root) in self.art_roots().enumerate() {
-            if !symbol_of(i).is_some_and(|name| read.contains(name)) {
-                symbols_unread_in(root, &mut unread);
+            if symbol_of(i).is_none() {
+                symbols_unread_in(root, false, &mut found);
             }
         }
-        let unread = with_symbols_inside(&self.arts_by_name(), unread, symbols_unread_in);
+        let (mut unread, mut placing) = (HashSet::new(), HashSet::new());
+        while let Some((name, places)) = found.pop() {
+            let new = if places { placing.insert(name) } else { !placing.contains(name) && !unread.contains(name) };
+            unread.insert(name);
+            if new && let Some(art) = arts.get(name) {
+                symbols_unread_in(art, places, &mut found);
+            }
+        }
         // An instance shows the first symbol of its name.
         let mut seen = HashSet::new();
         let shared: Vec<&Symbol> = self
@@ -188,7 +197,8 @@ impl Document {
                 seen.insert(name) && read.contains(name) && unread.contains(name) && !sliced.contains(name)
             })
             .collect();
-        let mut apart: HashSet<&str> = shared.iter().filter(|s| emptied_when_read(&s.art)).map(|s| s.name.as_str()).collect();
+        let mut apart: HashSet<&str> =
+            shared.iter().filter(|s| placing.contains(s.name.as_str()) && emptied_when_read(&s.art)).map(|s| s.name.as_str()).collect();
         if apart.is_empty() {
             return std::borrow::Cow::Borrowed(self);
         }
@@ -608,6 +618,8 @@ struct Reads {
     paint: bool,
     effect: bool,
     compound_shape: bool,
+    /// A blend, envelope or repeat, which places art by the boxes of its objects ([`places_by_boxes`]).
+    placed: bool,
 }
 
 impl Reads {
@@ -621,15 +633,21 @@ impl Reads {
     /// For the objects in `n`, with `self` for the objects that hold `n`.
     fn inside(self, n: &Node) -> Self {
         let (paint, effect) = visible_appearance(n);
-        Self { paint: self.paint || paint, effect: self.effect || effect, compound_shape: self.compound_shape || n.is_compound_shape() }
+        Self {
+            paint: self.paint || paint,
+            effect: self.effect || effect,
+            compound_shape: self.compound_shape || n.is_compound_shape(),
+            placed: self.placed || places_by_boxes(n),
+        }
     }
 }
 
-/// Call `f` with the symbol of every instance in `n` and whether an appearance reads its art, with
-/// `around` for the objects that hold `n`. An object's appearance does not read its opacity mask.
-fn each_instance<'a>(n: &'a Node, around: Reads, f: &mut dyn FnMut(&'a str, bool)) {
+/// Call `f` with the symbol of every instance in `n`, whether an appearance reads its art and whether
+/// its box places other art ([`Reads::placed`]), with `around` for the objects that hold `n`. An
+/// object's appearance does not read its opacity mask.
+fn each_instance<'a>(n: &'a Node, around: Reads, f: &mut dyn FnMut(&'a str, bool, bool)) {
     if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
-        f(symbol, around.instance(n));
+        f(symbol, around.instance(n), around.placed);
     }
     if let Some(mask) = n.extras().mask.as_deref() {
         each_instance(&mask.art, Reads::default(), f);
@@ -643,18 +661,20 @@ fn each_instance<'a>(n: &'a Node, around: Reads, f: &mut dyn FnMut(&'a str, bool
 /// Add to `found` the symbols of the instances in `n` whose art an appearance reads
 /// ([`each_instance`]).
 fn symbols_read_in<'a>(n: &'a Node, around: Reads, found: &mut Vec<&'a str>) {
-    each_instance(n, around, &mut |symbol, read| {
+    each_instance(n, around, &mut |symbol, read, _| {
         if read {
             found.push(symbol);
         }
     });
 }
 
-/// Add to `found` the symbols of the instances in `n` whose art no appearance in `n` reads.
-fn symbols_unread_in<'a>(n: &'a Node, found: &mut Vec<&'a str>) {
-    each_instance(n, Reads::default(), &mut |symbol, read| {
+/// Add to `found` the symbols of the instances in `n` whose art no appearance in `n` reads, each with
+/// whether the box of the instance places other art: `n` is placed by boxes itself (`places`), or a
+/// blend, envelope or repeat in it holds the instance.
+fn symbols_unread_in<'a>(n: &'a Node, places: bool, found: &mut Vec<(&'a str, bool)>) {
+    each_instance(n, Reads { placed: places, ..Reads::default() }, &mut |symbol, read, placed| {
         if !read {
-            found.push(symbol);
+            found.push((symbol, placed));
         }
     });
 }

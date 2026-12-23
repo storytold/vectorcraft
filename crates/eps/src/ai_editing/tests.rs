@@ -2105,8 +2105,9 @@ fn a_template_sublayer_of_a_9_slice_symbol_keeps_its_art() {
     assert_eq!(held(&baked(&doc).unwrap()), [(false, square)], "the editing data");
 }
 
-/// A symbol that an effect on one instance reads and another instance does not has a copy for the first
-/// in the editing data, as on the pages, and both keep the art of their template sublayers.
+/// A symbol that an effect on one instance reads and a repeat places has a copy for that instance in the
+/// editing data, as on the pages, and both keep the art of their template sublayers. An instance on its
+/// own that no effect reads makes no copy.
 #[test]
 fn a_symbol_read_by_one_instance_has_a_copy_that_keeps_its_template_art() {
     let mut doc = Document::new(100.0, 80.0);
@@ -2120,6 +2121,11 @@ fn a_symbol_read_by_one_instance_has_a_copy_that_keeps_its_template_art() {
         instance.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: reads });
         doc.insert(Some(doc.layers[0].id), 0, instance).unwrap();
     }
+    assert!(matches!(doc.with_read_symbols_apart(), Cow::Borrowed(_)), "no repeat places the symbol");
+    let source = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::IDENTITY });
+    let spec = vectorcraft_doc::RepeatSpec::radial(vec![Arc::new(source)], 3, Some(40.0));
+    let repeat = Node::new(doc.alloc_id(), NodeKind::Repeat(spec));
+    doc.insert(Some(doc.layers[0].id), 0, repeat).unwrap();
     let doc = doc.with_read_symbols_apart();
     let held = |doc: &Document| -> Vec<_> {
         let held = |art: &Node| art.children().unwrap().iter().find(|n| n.id == notes).unwrap().children().unwrap().len();
