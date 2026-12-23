@@ -787,18 +787,41 @@ fn type_on_a_path_off_the_artboard_is_plotted_where_its_glyphs_reach_it() {
 }
 
 /// Area type past the plotter's range whose frame is right of the region asked for, and whose
-/// characters hang onto that region, is cut off with a warning.
+/// characters hang onto that region, is cut off with a warning. Type that stays in its frame, and
+/// type below the region that hangs past its frame beside it, gives no warning. No case warns that
+/// type is drawn as outlines, as none is drawn.
 #[test]
 fn area_type_that_hangs_onto_the_region_past_the_plotter_range_warns() {
     for holder in ["type", "group", "symbol"] {
-        for (indent, warned) in [(-60.0, true), (0.0, false)] {
-            let frame = shapes::rectangle(Rect::new(700_010.0, 10.0, 700_100.0, 60.0));
+        for (top, indent, warned) in [(10.0, -60.0, true), (10.0, 0.0, false), (120.0, -60.0, false)] {
+            let frame = shapes::rectangle(Rect::new(700_010.0, top, 700_100.0, top + 50.0));
             let d = type_in(holder, vectorcraft_doc::TextKind::Area { frame }, indent);
             let out = plot(&d, &HpglOptions { region: Rect::new(0.0, 0.0, 700_000.0, 100.0), ..HpglOptions::default() });
-            assert_eq!(out.warnings.iter().any(|w| w == OUT_OF_RANGE), warned, "{holder}, indent {indent}: {:?}", out.warnings);
-            assert_eq!(text(&out), "IN;PU;SP0;", "{holder}, indent {indent}");
+            let case = format!("{holder}, top {top}, indent {indent}: {:?}", out.warnings);
+            assert_eq!(out.warnings.iter().any(|w| w == OUT_OF_RANGE), warned, "{case}");
+            assert!(!out.warnings.iter().any(|w| w == TEXT_OUTLINES), "{case}");
+            assert_eq!(text(&out), "IN;PU;SP0;", "{case}");
         }
     }
+}
+
+/// Walking art that is not plotted, to see whether it crosses the region past the plotter's range,
+/// spends none of the objects that plotted symbol art may hold.
+#[test]
+fn art_walked_for_the_range_warning_leaves_the_plots_limits_alone() {
+    let frame = shapes::rectangle(Rect::new(700_010.0, 120.0, 700_100.0, 170.0));
+    let mut d = type_in("symbol", vectorcraft_doc::TextKind::Area { frame }, -60.0);
+    let art = stroked(&mut d, rect(10.0, 10.0, 60.0, 40.0), Color::BLACK);
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "plotted".into(), art: Arc::new(art) });
+    let layer = d.layers[0].id;
+    let id = d.alloc_id();
+    d.insert(Some(layer), usize::MAX, Node::new(id, NodeKind::SymbolInstance { symbol: "plotted".into(), xf: Affine::IDENTITY })).unwrap();
+    // Room for the one object of the plotted symbol.
+    crate::expansion_test::with_used(vectorcraft_doc::MAX_SYMBOL_NODES - 1, || {
+        let out = plot(&d, &HpglOptions { region: Rect::new(0.0, 0.0, 700_000.0, 100.0), ..HpglOptions::default() });
+        assert!(text(&out).contains("PD"), "{}", text(&out));
+        assert!(!out.warnings.iter().any(|w| w == SYMBOLS_LEFT_OUT || w == OUT_OF_RANGE), "{:?}", out.warnings);
+    });
 }
 
 #[test]

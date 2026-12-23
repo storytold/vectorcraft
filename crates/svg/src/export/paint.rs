@@ -1204,10 +1204,21 @@ fn box_with_type(symbols: &SymbolBoxes, n: &Node, left: &mut usize) -> Option<Re
     }
     let doc = Some(symbols.document());
     let outlined = || match &n.kind {
-        NodeKind::SymbolInstance { symbol, .. } => symbols
+        NodeKind::SymbolInstance { symbol, xf } => symbols
             .measure_art(symbol, |art| {
-                // Charged before the art is copied.
-                reserve_placement_work(|| art.count_with_masks()).then(|| outline_art(doc, n, Some(&dynamic_art(art, n)))).flatten()
+                // Charged before the art is copied, and before 9-slice guides copy it into their cells.
+                let source = art.count_with_masks();
+                if !reserve_placement_work(|| source) {
+                    return None;
+                }
+                let art = dynamic_art(art, n);
+                if let Some(map) = symbols.document().symbol_slice_map(symbol, *xf) {
+                    let most = usize::try_from(map.most_placed(&art, symbols.document())).unwrap_or(usize::MAX);
+                    if !reserve_placement_work(|| most.saturating_sub(source)) {
+                        return None;
+                    }
+                }
+                outline_art(doc, n, Some(&art))
             })
             .flatten(),
         _ => outline_art(doc, n, None),
@@ -1279,6 +1290,41 @@ mod box_with_type_tests {
             // The spikes reach past the visual box, but not as far as the reach allows for.
             assert!(measured.x1 > visual.x1, "{what}: {measured:?} in {visual:?}");
             assert_eq!(measured != grown, fits, "{what}: {measured:?}, {grown:?}");
+        }
+    }
+
+    /// Symbol art that 9-slice guides copy into their cells is charged the most copies they can
+    /// make, before they make them. At a quarter of its size the instance has no middle column or
+    /// row, so each square is counted in nine cells and drawn in four.
+    #[test]
+    fn sliced_symbol_art_is_charged_before_it_is_placed() {
+        const LIMIT: usize = 500;
+        for (squares, fits) in [(2, true), (20, false)] {
+            let style = CharStyle { stroke: Paint::solid(Color::BLACK), stroke_width: 8.0, stroke_miter_limit: 10.0, ..Default::default() };
+            let t = vectorcraft_text::test_fonts::wedge_type(Point::new(20.0, 120.0), style).unwrap();
+            let gradient = Paint::Gradient(Box::new(GradientPaint::new(Default::default())));
+            let square = |i| {
+                let appearance = vectorcraft_doc::Appearance::basic(gradient.clone(), Paint::None, 0.0);
+                Arc::new(Node::path(NodeId(i), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 256.0, 256.0)), appearance))
+            };
+            let mut art: Vec<Arc<Node>> = (0..squares).map(|i| square(10 + i)).collect();
+            art.push(Arc::new(Node::new(NodeId(1), NodeKind::Text(Box::new(t)))));
+            let mut d = Document::new(300.0, 300.0);
+            d.symbols.push(Symbol { dynamic: false, name: "Sliced".into(), art: Arc::new(Node::group(NodeId(2), art)) });
+            d.set_symbol_nine_slice("Sliced", Some(Default::default()));
+            let xf = Affine::scale(0.25);
+            let most = d.symbol_slice_map("Sliced", xf).unwrap().most_placed(&d.symbols[0].art, &d) as usize;
+            assert_eq!(most <= LIMIT, fits, "{squares} squares: {most}");
+
+            let n = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "Sliced".into(), xf });
+            let symbols = d.symbol_boxes();
+            let reach = vectorcraft_effects::type_reach_within(&symbols, &n);
+            assert!(reach > 0.0, "{squares} squares");
+            let grown = n.visual_bounds_with(&symbols).unwrap().inflate(reach, reach);
+            let mut left = LIMIT;
+            let measured = box_with_type(&symbols, &n, &mut left).unwrap();
+            assert!(if fits { (1..=LIMIT - most).contains(&left) } else { left == 0 }, "{squares} squares, at most {most}: {left} left");
+            assert_eq!(measured != grown, fits, "{squares} squares: {measured:?}, {grown:?}");
         }
     }
 }

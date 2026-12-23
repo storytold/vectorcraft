@@ -568,11 +568,24 @@ struct Walk<'a> {
     generated: u64,
     /// Objects left to look at for the raster effects warning.
     look_left: usize,
+    /// What the walks of [`Walk::art_past_range`] have spent of limits of their own; the plot's while
+    /// one runs.
+    range_walks: Spent,
+    range_walking: bool,
     /// A copy of the document without its layers, to bake symbol art in ([`Walk::baked`]).
     scratch: Option<Document>,
     /// The symbols whose art holds geometry effects ([`Walk::baked`]), or instances of such
     /// symbols.
     effect_symbols: HashSet<String>,
+}
+
+/// What a walk has spent of its limits, under the names [`Walk`] has for them.
+struct Spent {
+    points: usize,
+    clip_tests: u64,
+    symbol_nodes: u64,
+    generated: u64,
+    look_left: usize,
 }
 
 impl<'a> Walk<'a> {
@@ -600,6 +613,8 @@ impl<'a> Walk<'a> {
             #[cfg(not(test))]
             symbol_nodes: 0,
             generated: 0,
+            range_walks: Spent { points: 0, clip_tests: 0, symbol_nodes: 0, generated: 0, look_left: vectorcraft_effects::MAX_LOOKED_AT },
+            range_walking: false,
             scratch: None,
             effect_symbols: effect_symbols(doc),
         }
@@ -654,7 +669,10 @@ impl<'a> Walk<'a> {
             match n.reach_bounds_with(&self.symbols) {
                 Some(b) if !overlaps(b, self.region) && !self.type_reaches(n, b, self.region) => {
                     // Art over the asked-for region but past the plotter's range is cut off.
-                    if self.range.is_some_and(|(_, whole)| overlaps(b, whole) || self.type_reaches(n, b, whole)) {
+                    if let Some((_, whole)) = self.range
+                        && !self.warnings.iter().any(|w| w == OUT_OF_RANGE)
+                        && (overlaps(b, whole) || (self.type_reaches(n, b, whole) && self.art_past_range(n)))
+                    {
                         self.warn(OUT_OF_RANGE);
                     }
                     return;
@@ -674,6 +692,44 @@ impl<'a> Walk<'a> {
         {
             self.warn(RASTER_FX);
         }
+        self.art(n);
+    }
+
+    /// Does the art of `n`, which lies off the plotted region, cross the region asked for past the
+    /// plotter's range? [`Walk::type_reaches`] measures an object that holds type by a box that can be
+    /// larger than its glyphs, so the glyphs themselves are walked. The plot draws none of this art:
+    /// the walk keeps no lines and no warnings, and spends limits of its own. Art that a limit keeps
+    /// it from walking counts as crossing.
+    fn art_past_range(&mut self, n: &Node) -> bool {
+        if self.range_walking {
+            // Inside such a walk, the art gives its warnings to that walk.
+            self.art(n);
+            return false;
+        }
+        self.range_walking = true;
+        self.swap_spent();
+        let kept = std::mem::take(&mut self.warnings);
+        let drawn = self.runs.len();
+        self.art(n);
+        self.runs.truncate(drawn);
+        let walked = std::mem::replace(&mut self.warnings, kept);
+        self.swap_spent();
+        self.range_walking = false;
+        walked.iter().any(|w| [OUT_OF_RANGE, TOO_MANY_POINTS, TOO_DEEP, LIVE_LEFT_OUT, SYMBOLS_LEFT_OUT].contains(&w.as_str()))
+    }
+
+    /// Exchange what the plot has spent of its limits with [`Walk::range_walks`].
+    fn swap_spent(&mut self) {
+        let other = &mut self.range_walks;
+        std::mem::swap(&mut self.points, &mut other.points);
+        std::mem::swap(&mut self.clip_tests, &mut other.clip_tests);
+        std::mem::swap(&mut self.symbol_nodes, &mut other.symbol_nodes);
+        std::mem::swap(&mut self.generated, &mut other.generated);
+        std::mem::swap(&mut self.look_left, &mut other.look_left);
+    }
+
+    /// The runs of `n`'s own art and of the objects in it.
+    fn art(&mut self, n: &Node) {
         match &n.kind {
             // Non-printing layers aren't plotted.
             NodeKind::Layer { children, printable, clip, .. } => {

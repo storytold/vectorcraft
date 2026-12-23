@@ -2775,8 +2775,8 @@ way. `document.exportPdf {useArtboards: false}` writes that one page as well, an
 (unless `includeNonPrinting` or `createLayers` keeps them; a `.ai` file keeps layers by default). An HP-GL plot of the
 art's bounds is measured without what the plot leaves out: non-printing layers, objects at 0% opacity, placed images,
 gradient meshes whose every point is at 0% opacity, and paths and type without effects whose fills and strokes paint nothing.
-A gradient whose every stop, or every point of its own in a freeform gradient, is at 0% opacity paints nothing, except on
-a stroke with a scatter, art or pattern brush. A layer or group whose own fill or stroke paints is measured with the paths
+A gradient whose every stop is at 0% opacity paints nothing, except on a stroke with a scatter, art or pattern brush. A
+freeform gradient with points of its own goes by the opacity of those points instead of its stops. A layer or group whose own fill or stroke paints is measured with the paths
 and type in it that paint nothing, because that fill or stroke draws along them. One with a geometry, Pathfinder, 3D, Crop
 Marks or Vector Halftone effect is measured with all it holds except non-printing sublayers and sublayers at 0% opacity,
 so the page can be larger than the plot. A Pathfinder, 3D or Vector Halftone effect, and a compound shape that paints,
@@ -18349,8 +18349,8 @@ instructions is refused with "not an HP-GL file".
 a filled shape is its closed outline, also when a stroke gives its color, and a stroked path is its center line, so
 fills, stroke widths, dashes, brushes and arrowheads are not painted. Type is drawn as its glyph outlines, also where
 its frame or path lies off the artboard and its glyphs reach the artboard, and a gradient mesh as its outline, also
-inside a blend (a mesh whose every point is at 0% opacity draws nothing). A
-symbol instance is drawn as its symbol's art with the art's effects, in the colors of the instance's stain.
+inside a blend (a mesh whose every point is at 0% opacity draws nothing). An envelope off the artboard that enlarges the
+type in it can be left out even where that type reaches the artboard. A symbol instance is drawn as its symbol's art with the art's effects, in the colors of the instance's stain.
 Clipping masks cut the art they clip, and the art is cut at the artboard's edges. Hidden and non-printing layers,
 hidden objects, objects at 0% opacity, template layers and guides are left out, and so are placed images, with a
 warning. Coordinates are plotter units (1016 to the inch, y up) from the artboard's bottom-left corner, or its
