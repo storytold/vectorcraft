@@ -270,6 +270,11 @@ fn t_values_go_round_a_closed_path() {
     assert!(near(read[0], 1.0) && near(read[1], 0.5), "{read:?}");
     one_step(&mut s, &format!("{FRAME} t.endTValue = 1;"));
     assert_eq!(places(&s, id).1, None);
+    // A start kept at the path's end is the path's start.
+    s.execute("type.pathOptions", &json!({"ids": [id.0], "start": 1})).unwrap();
+    assert_eq!(places(&s, id), (1.0, None));
+    assert_eq!(numbers(&mut s, &both), [0.0, 4.0]);
+    no_step(&mut s, &format!("{FRAME} t.startTValue = 0; t.startTValue = 4; t.endTValue = 0; t.endTValue = 4;"));
 }
 
 #[test]
@@ -307,6 +312,58 @@ fn path_text_takes_its_start_and_end() {
     assert_eq!(numbers(&mut s, source), [1.0, 2.0]);
 }
 
+/// Area type, and a path of 100 pt across and then 200 pt down.
+fn base_and_path() -> (Session, NodeId) {
+    let mut s = new_doc();
+    let base = area_type(&mut s, 300.0);
+    let path = json!({"anchors": [{"x": 50, "y": 50}, {"x": 150, "y": 50}, {"x": 150, "y": 250}], "closed": false});
+    s.execute("path.create", &path).unwrap();
+    (s, base)
+}
+
+/// `pathText` with T values and a base frame sets the ends and threads the type in one undo step.
+#[test]
+fn path_text_with_a_base_frame_takes_its_start_and_end() {
+    for (post, place) in [("", 0), (", false", 1)] {
+        let (mut s, base) = base_and_path();
+        let before = undo_steps(&s);
+        let source = format!(
+            "var d = app.activeDocument, t = d.textFrames.pathText(d.pathItems[0], 0.5, 1.5, undefined, d.textFrames[0]{post});\
+             vc.log([t.startTValue, t.endTValue, t.story.textFrames.length]);"
+        );
+        let read = numbers(&mut s, &source);
+        assert_eq!(read.len(), 3, "{read:?}");
+        assert!(near(read[0], 0.5) && near(read[1], 1.5) && near(read[2], 2.0), "{read:?}");
+        assert_eq!(undo_steps(&s), before + 1);
+        let threads = &s.active().unwrap().doc.text_threads;
+        assert_eq!(threads.len(), 1, "{threads:?}");
+        assert_eq!(threads[0].iter().position(|id| *id == base), Some(place), "{threads:?}");
+    }
+}
+
+/// A new frame that cannot be threaded to its base frame is not made: the path is as it was.
+#[test]
+fn path_text_that_cannot_be_threaded_leaves_the_path() {
+    for ends in ["undefined, undefined", "0.5, 1.5"] {
+        let (mut s, _) = base_and_path();
+        let other = area_type(&mut s, 450.0);
+        // A thread that lists the id the new type gets, so the type is in a thread once it is made.
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        doc.text_threads = vec![vec![other, NodeId(doc.peek_next_id())]];
+        let (before, doc) = (undo_steps(&s), s.active().unwrap().doc.clone());
+        let source = format!(
+            "var d = app.activeDocument, p = d.pathItems[0], m = '';\
+             try {{ d.textFrames.pathText(p, {ends}, undefined, d.textFrames[1]); }} catch (e) {{ m = e.message; }}\
+             vc.log(m); vc.log([p.typename, d.pathItems.length, d.textFrames.length]);"
+        );
+        let out = log(&mut s, &source);
+        assert!(out[0].as_str().is_some_and(|m| m.contains("already threaded")), "{ends}: {out:?}");
+        assert_eq!(out[1], json!(["PathItem", 1, 2]), "{ends}");
+        assert_eq!(undo_steps(&s), before, "{ends}");
+        assert_eq!(s.active().unwrap().doc, doc, "{ends}");
+    }
+}
+
 #[test]
 fn anchor_moves_point_type_in_both_coordinate_systems() {
     let mut s = new_doc();
@@ -328,6 +385,17 @@ fn anchor_moves_point_type_in_both_coordinate_systems() {
     assert!(near(now[4], 30.0) && near(now[5], 40.0), "{now:?}");
     refused(&mut s, &format!("{FRAME} t.anchor = [1];"), "anchor must be an array of two numbers");
     refused(&mut s, &format!("{FRAME} t.locked = true; t.anchor = [1, 2];"), "Cannot edit TextFrame");
+}
+
+/// Type outside the group being edited alone does not move.
+#[test]
+fn anchor_does_not_move_type_outside_the_isolated_group() {
+    let mut s = new_doc();
+    point_type(&mut s, 0.0);
+    let ids = [200, 300].map(|x| made(&s.execute("shape.rectangle", &json!({"x": x, "y": 10, "width": 50, "height": 50})).unwrap()).0);
+    let group = made(&s.execute("object.group", &json!({"ids": ids})).unwrap());
+    s.execute("object.isolate", &json!({"id": group.0})).unwrap();
+    refused(&mut s, &format!("{FRAME} t.anchor = [1, 2];"), "Cannot select TextFrame");
 }
 
 #[test]

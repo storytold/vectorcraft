@@ -241,7 +241,8 @@ impl Segments {
 /// Where type on a path starts and ends.
 struct Brackets {
     path: PathData,
-    /// The start as the type keeps it: below 0 when the type starts before an open path's start.
+    /// The start as a fraction of the path's length: below 0 when the type starts before an open
+    /// path's start, and 0 at the end of a closed one.
     start: f64,
     /// The end as a fraction of the path's length, `None` when the type has no end bracket.
     end: Option<f64>,
@@ -260,7 +261,13 @@ fn brackets(t: &TextObject, name: &str) -> Result<Brackets, HostError> {
         _ if span_end > 1.0 + SAME_PLACE => span_end - 1.0,
         _ => span_end,
     };
-    Ok(Brackets { path: path.clone(), start: if start.is_finite() { start.min(1.0) } else { 0.0 }, end: *end, shown_end })
+    let start = match *start {
+        s if !s.is_finite() => 0.0,
+        // The end of a closed path is its start, and type on one does not start before it.
+        s if path.is_closed() && (s <= 0.0 || s >= 1.0 - SAME_PLACE) => 0.0,
+        s => s.min(1.0),
+    };
+    Ok(Brackets { path: path.clone(), start, end: *end, shown_end })
 }
 
 fn start_t(h: &Host, a: &[Data]) -> Answer {

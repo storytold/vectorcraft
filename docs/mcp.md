@@ -5828,8 +5828,8 @@ through `$`:
   a frame links the last frame of one story to the first frame of another, whose text flows on after the first story's
   text, and `null` breaks that link, no text moving across it. `areaText(path, orientation?, baseFrame?,
   postFix?)` and `pathText(path, startTValue?, endTValue?, orientation?, baseFrame?, postFix?)` thread the new frame
-  after `baseFrame`, or before it when `postFix` is false, with `text.thread.add`; `startTValue` and `endTValue` are
-  not available yet. `Document.stories` lists the stories with `length`, `[i]` and `index(key)`. A `Story` has
+  after `baseFrame`, or before it when `postFix` is false, with `text.thread.add`.
+  `Document.stories` lists the stories with `length`, `[i]` and `index(key)`. A `Story` has
   `parent` (its document), `length`, `textFrames` (an array of its frames in thread order), `textRange`, `characters`,
   `words` and `paragraphs`; `lines`, `insertionPoints`, `textRanges` and `textSelection` are not available yet.
   VectorCraft's own rules: point type, a frame of another document, the frame itself, a frame inside a story, a link
