@@ -16882,12 +16882,13 @@ fn area_wrap(doc: &Document) -> Vec<vectorcraft_doc::WrapShape> {
 }
 
 /// `got` and `want` are the same wrap shapes: the same options, offsets within `1e-6`, and the
-/// same subpaths with anchors within `1e-3`.
+/// same subpaths, in the same members, with anchors within `1e-3`.
 fn same_shapes(got: &[vectorcraft_doc::WrapShape], want: &[vectorcraft_doc::WrapShape], case: &str) {
     let same = got.len() == want.len()
         && got.iter().zip(want).all(|(g, w)| {
             g.wrap.invert == w.wrap.invert
                 && (g.wrap.offset - w.wrap.offset).abs() < 1e-6
+                && g.member_ends == w.member_ends
                 && g.path.subpaths.len() == w.path.subpaths.len()
                 && g.path.subpaths.iter().zip(&w.path.subpaths).all(|(a, b)| {
                     a.closed == b.closed
@@ -16901,8 +16902,9 @@ fn same_shapes(got: &[vectorcraft_doc::WrapShape], want: &[vectorcraft_doc::Wrap
 /// A clipping object that isn't written as an object of its own (a group, an image, a symbol
 /// instance, a path or compound path without paint in art cut to a clipping object) or is written
 /// as its outlines or cut (type, a path the outer clipping object cuts) keeps its text wrap options on one unpainted object
-/// of its wrap outline: area type below it wraps alike after a round trip, and the object stays
-/// locked or hidden as it was. A clipping object without options gets no such object.
+/// of its wrap outline (a group of a path for each member when it has several): area type below it
+/// wraps alike after a round trip, and the object stays locked or hidden as it was. A clipping
+/// object without options gets no such object.
 #[test]
 fn a_clipping_object_not_written_whole_keeps_its_text_wrap() {
     use vectorcraft_doc::{TextKind, TextObject, TextRun};
@@ -16981,7 +16983,69 @@ fn a_clipping_object_not_written_whole_keeps_its_text_wrap() {
     }
 }
 
-/// With too little room for the unpainted object that carries a clipping object's text wrap
+/// The members of a wrapped clipping object that overlap stay apart in the editing data, so no hole
+/// opens for type where they overlap, while a member's own hole stays open: a group of two
+/// squares, a group nested in a group beside a ring, and a clip group clipped by a group. The
+/// group they are read back in has the clipping object's name, lock and transparency, and its
+/// paths are unlocked and opaque.
+#[test]
+fn overlapping_members_of_a_wrapped_clipping_object_stay_apart() {
+    use vectorcraft_doc::{TextKind, TextObject};
+    for (case, ends) in [("group", vec![1]), ("nested", vec![2, 3]), ("clip group", vec![1])] {
+        let mut doc = Document::new(400.0, 200.0);
+        let layer = doc.layers[0].id;
+        let mut area = TextObject::point(craft_geom::Point::ZERO, "One two three four five six", style(10.0, Color::BLACK));
+        area.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 400.0, 200.0)) };
+        area.xf = Affine::IDENTITY;
+        let area = text_node(&mut doc, area);
+        doc.insert(Some(layer), usize::MAX, area).unwrap();
+        let pair = vec![
+            square(&mut doc, Rect::new(20.0, 20.0, 60.0, 60.0), Color::gray(0.5)),
+            square(&mut doc, Rect::new(40.0, 20.0, 80.0, 60.0), Color::gray(0.5)),
+        ];
+        let pair = group(&mut doc, pair, false);
+        let cutter = match case {
+            "nested" => {
+                let outer = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(70.0, 20.0, 170.0, 120.0)), Appearance::default());
+                let inner = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(100.0, 50.0, 140.0, 90.0)), Appearance::default());
+                let ring = NodeKind::Compound { children: vec![Arc::new(outer), Arc::new(inner)], rule: FillRule::EvenOdd };
+                let ring = Node::new(doc.alloc_id(), ring);
+                group(&mut doc, vec![ring, pair], false)
+            }
+            "clip group" => {
+                let shown = square(&mut doc, Rect::new(0.0, 0.0, 200.0, 200.0), Color::gray(0.5));
+                group(&mut doc, vec![pair, shown], true)
+            }
+            _ => pair,
+        };
+        let mut cutter = see_through(named(wrapped(cutter, 3.0, false), "Cutter"), 0.5, BlendMode::Multiply);
+        cutter.locked = true;
+        let member = square(&mut doc, Rect::new(30.0, 30.0, 70.0, 50.0), Color::rgb(1.0, 0.0, 0.0));
+        let top = group(&mut doc, vec![cutter, member], true);
+        doc.insert(Some(layer), usize::MAX, top).unwrap();
+
+        let want = area_wrap(&doc);
+        assert_eq!(want.iter().map(|w| w.member_ends.clone()).collect::<Vec<_>>(), [ends], "{case}");
+        let back = read_back(&doc);
+        same_shapes(&area_wrap(&back), &want, case);
+        let mut carriers = vec![];
+        back.layers[0].walk(&mut |n| {
+            if n.extras().wrap.is_some() {
+                let plain = n.children().unwrap().iter().all(|c| c.appearance.items.is_empty() && !c.locked && c.opacity == 1.0);
+                carriers.push((n.name.clone(), n.locked, n.opacity, n.blend, plain));
+            }
+        });
+        assert_eq!(carriers, [(Some("Cutter".into()), true, 0.5, BlendMode::Multiply, true)], "{case}");
+    }
+}
+
+/// Is `n` a group of two unpainted paths, as a wrapped clipping object of two members is written?
+fn unpainted_pair(n: &Node) -> bool {
+    matches!(&n.kind, NodeKind::Group { children, clip: false } if children.len() == 2
+        && children.iter().all(|c| matches!(c.kind, NodeKind::Path { .. }) && c.appearance.items.is_empty()))
+}
+
+/// With too little room for the unpainted objects that carry a clipping object's text wrap
 /// options, the options are left out, never written on another object, and the data stays readable.
 #[test]
 fn a_clipping_objects_text_wrap_is_left_out_without_room() {
@@ -17000,14 +17064,14 @@ fn a_clipping_objects_text_wrap_is_left_out_without_room() {
         let out = export_within(&doc, &opts(), room).unwrap();
         assert!(crate::import::objects_read(&out.program).unwrap() <= room);
         let text = String::from_utf8_lossy(&out.program).replace("\r\n", "\n");
-        // The group, then the compound path of the two squares (three objects): with room for all four
-        // the options are written, on that compound path.
+        // The group, then a group of the two squares (three objects): with room for all four the
+        // options are written, on that second group.
         assert_eq!(text.matches("(AI11TextWrapOffset)").count(), usize::from(room >= 4), "{room}\n{text}");
         let (back, _) = crate::ai_alone(&out.program).unwrap();
         let mut carriers = vec![];
         back.layers[0].walk(&mut |n| {
             if n.extras().wrap.is_some() {
-                carriers.push(matches!(n.kind, NodeKind::Compound { .. }) && n.appearance.items.is_empty());
+                carriers.push(unpainted_pair(n));
             }
         });
         assert_eq!(carriers, if room >= 4 { vec![true] } else { vec![] }, "{room}\n{text}");
@@ -17146,8 +17210,7 @@ fn a_cut_clipping_objects_dictionary_is_left_out_without_room() {
         back.layers[0].walk(&mut |n| {
             let x = n.extras();
             if !matches!(n.kind, NodeKind::Layer { .. }) && (n.name.is_some() || x.wrap.is_some() || x.mask.is_some()) {
-                let carrier = matches!(n.kind, NodeKind::Compound { .. }) && n.appearance.items.is_empty();
-                found.push((n.name.clone(), carrier, x.wrap.is_some(), x.mask.is_some(), n.locked));
+                found.push((n.name.clone(), unpainted_pair(n), x.wrap.is_some(), x.mask.is_some(), n.locked));
             }
         });
         let before = (Some("Before".to_string()), false, false, false, false);
