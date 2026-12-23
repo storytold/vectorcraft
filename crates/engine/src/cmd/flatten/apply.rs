@@ -270,7 +270,8 @@ fn plan_keeping(
     // Each object as its clip groups and clipping layers show it, and whether one of those has a
     // clipping path that makes too many objects to know its region.
     let mut clip_outlines = ClipOutlines::new();
-    let (clipped, clip_refused) = clipped_roots(src, roots, &plain, &mut clip_outlines, &mut sc.symbol_nodes_left);
+    let budgets = (&mut sc.symbol_nodes_left, &mut sc.unshown_nodes_left);
+    let (clipped, clip_refused) = clipped_roots(src, roots, &plain, regions, &mut clip_outlines, budgets);
     let reaches: Vec<Option<Rect>> = plain.iter().zip(&clipped).map(|(n, c)| reach(n).zip(reach(c)).map(|(a, b)| a.intersect(b))).collect();
     for (i, error) in outline_errors.iter_mut().enumerate().filter(|(i, _)| clip_refused[*i]) {
         let shows = |r: Rect| r.area() > 0.0 && regions.is_none_or(|rs| rs.iter().any(|page| r.intersect(*page).area() > 0.0));
@@ -924,13 +925,27 @@ fn clipped_by_ancestors(
 }
 
 /// [`clipped_by_ancestors`] for each of `roots`, whose plain art is `plain`. The clipping paths
-/// around art at 0% opacity that knocks nothing out are evaluated last, so they take nothing from
-/// the budget that the others need. Art that shows nothing needs no region and stays as it is.
-fn clipped_roots(src: &Document, roots: &[NodeId], plain: &[Node], outlines: &mut ClipOutlines, left: &mut u64) -> (Vec<Node>, Vec<bool>) {
-    let mut order: Vec<_> = plain.iter().zip(roots).enumerate().collect();
-    order.sort_by_cached_key(|(_, (_, id))| fully_transparent(src, **id));
-    let mut clip = |n: &Node, id| if reach(n).is_some() { clipped_by_ancestors(src, id, n, None, outlines, left) } else { (n.clone(), false) };
-    let mut clipped: Vec<_> = order.into_iter().map(|(i, (n, id))| (i, clip(n, *id))).collect();
+/// around art that can show in `regions` come first and take from `left`. Those only around art at
+/// 0% opacity that knocks nothing out or outside `regions` take from `unshown_left`. Art that shows
+/// nothing needs no region and stays as it is.
+fn clipped_roots(
+    src: &Document,
+    roots: &[NodeId],
+    plain: &[Node],
+    regions: Option<&[Rect]>,
+    outlines: &mut ClipOutlines,
+    (left, unshown_left): (&mut u64, &mut u64),
+) -> (Vec<Node>, Vec<bool>) {
+    let unshown = |n: &Node, id| fully_transparent(src, id) || regions.is_some_and(|rs| !OutlineOutput::new(rs, src, id).reaches(|| reach(n)));
+    let mut order: Vec<_> = plain.iter().zip(roots).enumerate().map(|(i, (n, &id))| (unshown(n, id), i, n, id)).collect();
+    order.sort_by_key(|(unshown, i, ..)| (*unshown, *i));
+    let mut clipped: Vec<_> = order
+        .into_iter()
+        .map(|(unshown, i, n, id)| {
+            let left = if unshown { &mut *unshown_left } else { &mut *left };
+            (i, if reach(n).is_some() { clipped_by_ancestors(src, id, n, None, outlines, left) } else { (n.clone(), false) })
+        })
+        .collect();
     clipped.sort_by_key(|(i, _)| *i);
     clipped.into_iter().map(|(_, clipped)| clipped).unzip()
 }
@@ -1635,9 +1650,10 @@ fn expand_see_through(doc: &Document, scratch: &mut Option<Scratch>, n: &mut Nod
 
 /// [`expand_see_through`], with `clipping` set for art in the clipping path of a clip group or
 /// clipping layer, whose type becomes the region it clips to. Type that is itself the clipping path
-/// paints apart from that region, as [`Scratch::plain`] separates it.
+/// paints apart from that region, as [`Scratch::plain`] separates it. [`opaque`] leaves art at 0%
+/// opacity as it is, so nothing in it is expanded.
 fn expand_coverage(doc: &Document, scratch: &mut Option<Scratch>, n: &mut Node, (preserve_strokes, clipping): (bool, bool)) {
-    if !n.visible {
+    if !n.visible || (n.opacity <= 0.0 && !clipping) {
         return;
     }
     if clipping && holds_live_type(n) {
@@ -1671,7 +1687,9 @@ fn expand_coverage(doc: &Document, scratch: &mut Option<Scratch>, n: &mut Node, 
         _ => {
             let preserve_strokes = preserve_strokes || vectorcraft_doc::live::is_drawn_live(n);
             let clips = n.clips();
-            for (i, c) in n.children_mut().into_iter().flatten().enumerate() {
+            // Only the first child of a clip group in a clipping path gives its region.
+            let members = if clipping && matches!(n.kind, NodeKind::Group { clip: true, .. }) { 1 } else { usize::MAX };
+            for (i, c) in n.children_mut().into_iter().flatten().enumerate().take(members) {
                 let clip = clips && i == 0;
                 expand_coverage(doc, scratch, Arc::make_mut(c), (preserve_strokes || clip, clipping || clip));
             }
@@ -5064,8 +5082,8 @@ mod tests {
         with_generation_budget(1, || plan(&d, &[id], &o, false, None).map(|_| ())).unwrap();
     }
 
-    /// The live clipping path around art at 0% opacity does not take the budget that the clipping
-    /// path of painted art needs, whichever comes first.
+    /// The live clipping paths around art at 0% opacity and around art off the page do not take the
+    /// budget that the clipping path of painted art needs, whichever comes first.
     #[test]
     fn unpainted_art_leaves_the_clip_budget_to_painted_art() {
         let mut d = Document::new(40.0, 40.0);
@@ -5073,10 +5091,10 @@ mod tests {
         let square = |d: &mut Document, r: Rect| {
             Node::path(d.alloc_id(), shapes::rectangle(r), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0))
         };
-        let roots = [0.0, 0.5].map(|opacity| {
-            let keys = [0.0, 20.0].map(|x| Arc::new(square(&mut d, Rect::new(x, 0.0, x + 20.0, 40.0))));
+        let roots = [(0.0, 0.0), (0.5, 100.0), (0.5, 0.0)].map(|(opacity, left)| {
+            let keys = [left, left + 20.0].map(|x| Arc::new(square(&mut d, Rect::new(x, 0.0, x + 20.0, 40.0))));
             let clip = Node::new(d.alloc_id(), NodeKind::Blend { children: keys.to_vec(), spec: Default::default() });
-            let mut art = square(&mut d, Rect::new(5.0, 5.0, 35.0, 35.0));
+            let mut art = square(&mut d, Rect::new(left + 5.0, 5.0, left + 35.0, 35.0));
             art.opacity = opacity;
             let id = art.id;
             let group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(art)], clip: true });
@@ -5086,21 +5104,69 @@ mod tests {
         let plain = roots.map(|id| d.node(id).unwrap().clone());
 
         let mut left = vectorcraft_doc::MAX_SYMBOL_NODES;
-        let (clipped, refused) = clipped_by_ancestors(&d, roots[1], &plain[1], None, &mut ClipOutlines::new(), &mut left);
+        let (clipped, refused) = clipped_by_ancestors(&d, roots[2], &plain[2], None, &mut ClipOutlines::new(), &mut left);
         assert!(!refused);
         let one = vectorcraft_doc::MAX_SYMBOL_NODES - left;
         assert!(one > 0, "a live clipping path spends the budget");
 
-        let mut left = one;
-        let (all, refused) = clipped_roots(&d, &roots, &plain, &mut ClipOutlines::new(), &mut left);
-        assert_eq!(refused, [true, false], "the budget for one clipping path goes to the painted art");
-        assert_eq!(all[1], clipped);
-        assert_eq!(all[0], plain[0], "the results keep the order of the roots");
+        let page = [Rect::new(0.0, 0.0, 40.0, 40.0)];
+        let (mut left, mut unshown_left) = (one, 0);
+        let (all, refused) = clipped_roots(&d, &roots, &plain, Some(&page), &mut ClipOutlines::new(), (&mut left, &mut unshown_left));
+        assert_eq!(refused, [true, true, false], "the budget for one clipping path goes to the painted art");
+        assert_eq!(all[2], clipped);
+        assert_eq!(all[..2], plain[..2], "the results keep the order of the roots");
 
-        let hidden = Node { visible: false, ..plain[1].clone() };
-        let mut left = one;
-        let (_, refused) = clipped_roots(&d, &roots[1..], &[hidden], &mut ClipOutlines::new(), &mut left);
-        assert_eq!((refused, left), (vec![false], one), "a hidden object needs no region");
+        let (mut left, mut unshown_left) = (one, vectorcraft_doc::MAX_SYMBOL_NODES);
+        let (_, refused) = clipped_roots(&d, &roots, &plain, Some(&page), &mut ClipOutlines::new(), (&mut left, &mut unshown_left));
+        assert_eq!(refused, [false; 3], "the others have a budget of their own");
+
+        // An effect around the art can bring it onto the page.
+        let mut moved = d.clone();
+        let group = moved.parent_of(roots[1]).unwrap();
+        let effect = vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"moveH": -100}), visible: true };
+        moved.node_mut(group).unwrap().appearance.effects.push(effect);
+        let (mut left, mut unshown_left) = (vectorcraft_doc::MAX_SYMBOL_NODES, 0);
+        let budgets = (&mut left, &mut unshown_left);
+        let (_, refused) = clipped_roots(&moved, &roots[1..2], &plain[1..2], Some(&page), &mut ClipOutlines::new(), budgets);
+        assert_eq!(refused, [false], "it takes from the budget of the art that shows");
+
+        let hidden = Node { visible: false, ..plain[2].clone() };
+        let (mut left, mut unshown_left) = (one, one);
+        let budgets = (&mut left, &mut unshown_left);
+        let (_, refused) = clipped_roots(&d, &roots[2..], &[hidden], None, &mut ClipOutlines::new(), budgets);
+        assert_eq!((refused, left, unshown_left), (vec![false], one, one), "a hidden object needs no region");
+    }
+
+    /// The scan for opaque art expands nothing in art at 0% opacity, nor the art that a clip group
+    /// in a clipping path clips.
+    #[test]
+    fn flatten_coverage_leaves_the_object_limit_to_the_art_it_needs() {
+        use vectorcraft_doc::{CharStyle, TextObject};
+
+        let mut d = Document::new(40.0, 40.0);
+        let square = |d: &mut Document, r: Rect| {
+            Node::path(d.alloc_id(), shapes::rectangle(r), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0))
+        };
+        let text = TextObject::point(craft_geom::Point::new(2.0, 15.0), "A", CharStyle::default());
+        let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+        let key = square(&mut d, Rect::new(20.0, 20.0, 24.0, 24.0));
+        let live = Node::new(d.alloc_id(), NodeKind::Blend { children: vec![Arc::new(text), Arc::new(key)], spec: Default::default() });
+        let shown = square(&mut d, Rect::new(0.0, 0.0, 40.0, 40.0));
+        let clip_group = |d: &mut Document, clip: &Node, art: &Node| {
+            Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip.clone()), Arc::new(art.clone())], clip: true })
+        };
+        let needed = clip_group(&mut d, &live, &shown);
+        let transparent = Node { opacity: 0.0, ..needed.clone() };
+        let nested = clip_group(&mut d, &shown, &live);
+        let nested = clip_group(&mut d, &nested, &shown);
+
+        for (art, spends) in [(needed, true), (transparent, false), (nested, false)] {
+            let mut scratch = Some(Scratch::new(d.clone(), FlattenOptions::default()));
+            let mut covered = art.clone();
+            expand_see_through(&d, &mut scratch, &mut covered);
+            let left = scratch.unwrap().symbol_nodes_left;
+            assert_eq!((left < vectorcraft_doc::MAX_SYMBOL_NODES, covered != art), (spends, spends));
+        }
     }
 
     #[test]
