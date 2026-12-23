@@ -4006,6 +4006,79 @@ fn the_black_before_any_color_joins_the_same_black_the_data_sets() {
     }
 }
 
+/// Without a header that gives the color mode, a black set before any color joins the same black the
+/// data sets too, in the mode most of its colors are in, and no other black.
+#[test]
+fn the_black_before_any_color_joins_the_same_black_without_a_header() {
+    let (cmyk, rgb) = ("0 0 0 1 k\n", "0 0 0 1 0 0 0 Xa\n");
+    let black = Paint::solid(Color::BLACK);
+    for (set, want) in [
+        (cmyk.to_string(), vec![("HiYo", black_ink())]),
+        (rgb.to_string(), vec![("HiYo", black.clone())]),
+        // RGB black in a CMYK document.
+        (format!("{cmyk}{cmyk}{rgb}"), vec![("Hi", black_ink()), ("Yo", black)]),
+    ] {
+        let type_ = format!("0 To\n1 0 0 1 10 50 0 Tp\nTP\n0 Tr\n/_Helvetica 12 Tf\n(Hi) Tx\n{set}(Yo) Tx\nTO\n");
+        let doc = read(type_stream7(&type_).as_bytes()).unwrap().doc;
+        let texts = art_texts(&doc);
+        let runs: Vec<(&str, Paint)> = texts.iter().flat_map(|t| &t.runs).map(|r| (r.text.as_str(), r.style.fill.clone())).collect();
+        assert_eq!(runs, want, "{set}");
+    }
+}
+
+/// Without a header that gives the color mode, a graph whose first mark is painted before any color,
+/// and the others of its series in the same black the data sets, is live, with that black as the
+/// fill of the series.
+#[test]
+fn a_graph_with_marks_before_any_color_is_live_without_a_header() {
+    let marks = format!("{}f\n0 0 0 1 k\n{}f\n", rect_path(110.0, 100.0, 118.0, 150.0), rect_path(118.0, 100.0, 130.0, 150.0));
+    let graph = live_graph().replacen(&series_mark(), &marks, 1);
+    assert!(graph.contains(&marks));
+    let rgb = graph.replace("0 0 0 1 k", "0 0 0 1 0 0 0 Xa").replace("0 0 0 1 K", "0 0 0 1 0 0 0 XA");
+    for (graph, want) in [(graph, black_ink()), (rgb, Paint::solid(Color::BLACK))] {
+        let r = read(stream7(&layer7("Graph", &graph)).as_bytes()).unwrap();
+        let (graphs, _) = live_graphs(&r.doc);
+        assert_eq!(graphs.len(), 1, "{want:?}: {:?}", r.warnings);
+        let paints = &graphs[0].extras().graph.as_ref().unwrap().series_paints;
+        assert_eq!(paints.iter().map(|p| p.fill.clone()).collect::<Vec<_>>(), [Some(want.clone()), Some(want)]);
+    }
+}
+
+/// Without a header that gives the color mode, clipping paths of one compound path, the first
+/// stroked before any color and the second in the same black the data sets, share that stroke: on a
+/// layer, in a symbol, and in a symbol read without the layers.
+#[test]
+fn clipping_paths_stroked_before_any_color_share_their_stroke_without_a_header() {
+    let (under, over) = (rect_path(0.0, 0.0, 30.0, 30.0), rect_path(5.0, 5.0, 25.0, 25.0));
+    let (a, b) = (rect_path(0.0, 0.0, 10.0, 10.0), rect_path(5.0, 0.0, 20.0, 10.0));
+    let strokes = |n: &Node| {
+        let mut out = vec![];
+        n.walk(&mut |n| {
+            if matches!(n.kind, NodeKind::Compound { .. }) {
+                out.push(n.appearance.stroke().map(|s| s.paint.clone()));
+            }
+        });
+        out
+    };
+    for (mode, red, blue, black, want) in [
+        (ColorMode::Cmyk, "0 1 1 0 k\n", "1 1 0 0 k\n", "0 0 0 1 K\n", black_ink()),
+        (ColorMode::Rgb, RED, "0 0 0 0 0 0 1 Xa\n", "0 0 0 1 0 0 0 XA\n", Paint::solid(Color::BLACK)),
+    ] {
+        let look = format!("0 Ae\nu\n{red}{under}f\n{blue}{over}f\nU\n9 () XW\n");
+        let clips = format!("0 Ae\n*u\n{look}{a}W\nS\n{black}{b}W\nS\n*U\n");
+        let doc = read_ok(&layer(&clips)).doc;
+        assert_eq!(doc.color_mode, mode);
+        assert_eq!(strokes(&art(&doc)[0]), [Some(want.clone())], "{mode:?}: on a layer");
+        let mark = symbols(&symbol("Mark", &clips, 5));
+        let doc = read_ok(&format!("{mark}{}", layer(&format!("{red}{under}f\n")))).doc;
+        assert_eq!(strokes(&doc.symbols[0].art), [Some(want.clone())], "{mode:?}: in a symbol");
+        let mut into = Document::new(1.0, 1.0);
+        into.color_mode = mode;
+        let library = super::symbols(stream(&mark).as_bytes(), &into, &mut Names::default()).unwrap();
+        assert_eq!(strokes(&library.symbols[0].0.art), [Some(want)], "{mode:?}: in a symbol read alone");
+    }
+}
+
 /// Definitions read without the layers, from data with no color mode header, take the black of the
 /// document they go to for art without a color, whatever color the data's other art has.
 #[test]

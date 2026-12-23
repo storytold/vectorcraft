@@ -292,6 +292,9 @@ pub struct Structure {
     /// ink (their stops are unlinked), or a placed file that shows only its preview, which may lack
     /// mixed inks. Only the notes of the file's own page report them.
     pub mixed_inks: bool,
+    /// Some paint waited for the black of the color mode until everything was read
+    /// ([`with_known_black`]).
+    pub unset_black: bool,
     pub warnings: Vec<String>,
 }
 
@@ -341,21 +344,41 @@ pub(crate) fn read_over_page(data: &[u8], large_canvas: bool, names: NameEncodin
 /// format: one of versions 3 and 4 that has a template box but no art size has a US Letter
 /// artboard ([`Reader::sized_board`]).
 pub(crate) fn read_program(data: &[u8], large_canvas: bool, page_art: bool, names: NameEncoding) -> Result<Box<Structure>, String> {
-    let mut r = Reader::boxed(data, names);
-    r.legacy_ai = true;
-    r.read_as(large_canvas, page_art)
+    with_known_black(|mode| {
+        let mut r = Reader::boxed(data, names, mode);
+        r.legacy_ai = true;
+        r.read_as(large_canvas, page_art)
+    })
 }
 
 fn read_with(data: &[u8], large_canvas: bool, page_art: bool, names: NameEncoding) -> Result<Box<Structure>, String> {
-    Reader::boxed(data, names).read_as(large_canvas, page_art)
+    with_known_black(|mode| Reader::boxed(data, names, mode).read_as(large_canvas, page_art))
+}
+
+/// What `read` reads, given the color mode to take for a header that doesn't give one. Without
+/// either, the mode is known only once all the colors are read, and the reader has by then compared
+/// paints that wait for its black with those the data sets (the marks of a graph's series, the
+/// strokes of clipping paths, runs of legacy type). Data with such paints is read again in the mode
+/// found, so that they compare as they end up.
+fn with_known_black(read: impl Fn(Option<ColorMode>) -> Result<Box<Structure>, String>) -> Result<Box<Structure>, String> {
+    let structure = read(None)?;
+    if !structure.unset_black {
+        return Ok(structure);
+    }
+    let mode = structure.doc.color_mode;
+    drop(structure);
+    read(Some(mode))
 }
 
 impl<'a> Reader<'a> {
-    /// [`Self::with_names`] on the heap. An included EPS file is read while the reader of the file
-    /// around it waits, one inside another, so a reader isn't kept on the stack.
+    /// [`Self::with_names`] on the heap, taking `mode` as the color mode when it is given
+    /// ([`with_known_black`]). An included EPS file is read while the reader of the file around it
+    /// waits, one inside another, so a reader isn't kept on the stack.
     #[inline(never)]
-    fn boxed(data: &'a [u8], encoding: NameEncoding) -> Box<Self> {
-        Box::new(Self::with_names(data, encoding))
+    fn boxed(data: &'a [u8], encoding: NameEncoding, mode: Option<ColorMode>) -> Box<Self> {
+        let mut r = Box::new(Self::with_names(data, encoding));
+        r.set_color_model(mode.map(|m| m == ColorMode::Cmyk));
+        r
     }
 
     /// The structure read, the declared large canvas scale applied when `large_canvas`, the page's
@@ -387,17 +410,19 @@ pub(crate) fn objects_read(data: &[u8]) -> Result<usize, String> {
 /// doesn't. `page_art`: as [`read_over_page`] reads a file. `names`: the encoding of names that
 /// aren't UTF-8.
 pub fn read_beside(data: &[u8], large_canvas: bool, ps: &[u8], page_art: bool, names: NameEncoding) -> Result<Box<Structure>, String> {
-    let header = Reader::header_of(ps, names);
-    let mut r = Reader::boxed(data, names);
-    r.large_canvas = large_canvas.then_some(1.0);
-    r.page_art = page_art;
-    // The program's custom colors have swatches of their names, which no gradient or pattern takes.
-    for n in &header.custom_colors {
-        r.global_names.reserve(&n.name);
-    }
-    r.run()?;
-    r.program_header(header);
-    r.finish_boxed()
+    with_known_black(|mode| {
+        let header = Reader::header_of(ps, names);
+        let mut r = Reader::boxed(data, names, mode);
+        r.large_canvas = large_canvas.then_some(1.0);
+        r.page_art = page_art;
+        // The program's custom colors have swatches of their names, which no gradient or pattern takes.
+        for n in &header.custom_colors {
+            r.global_names.reserve(&n.name);
+        }
+        r.run()?;
+        r.program_header(header);
+        r.finish_boxed()
+    })
 }
 
 /// The names the gradients and patterns of the editing data `data` get in the document
@@ -748,6 +773,9 @@ struct Reader<'a> {
     mesh: Option<(super::mesh::MeshReader, bool)>,
     /// [`Structure::mixed_inks`].
     mixed_inks: bool,
+    /// A paint that waited for the black of the color mode ([`types::UNSET_BLACK`]) was left out of
+    /// the art read because it differed from another ([`Self::clip_union`]).
+    unset_black_dropped: bool,
     /// The art styles (`%AI9_BeginArtStyles`), by name.
     styles: HashMap<String, super::style::ArtStyle>,
     /// The style list (`%AI9_BeginArtStyleList`): the Graphic Styles panel's names, in its order.
@@ -1067,6 +1095,7 @@ impl<'a> Reader<'a> {
             unread_elsewhere: vec![],
             mesh: None,
             mixed_inks: false,
+            unset_black_dropped: false,
             cmyk_cache: HashMap::new(),
             done: false,
             obj_hidden: false,

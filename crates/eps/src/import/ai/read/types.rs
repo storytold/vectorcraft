@@ -69,11 +69,14 @@ pub(super) const URL_TAG: &str = "AdobeURL";
 /// image mask its `N` leaves uncolorized. Whether it is RGB or CMYK black depends on the document's
 /// color mode, which can take every color of the data to tell ([`Reader::color_mode`]), so
 /// [`settle_black`] replaces it once that is known: before the art when the header gives the mode
-/// ([`Reader::set_color_model`]), so that it equals the same black set by the data. It draws as
-/// [`Color::BLACK`] and equals no color the data gives, which are all from 0 to 1.
+/// ([`Reader::set_color_model`]), so that it equals the same black set by the data. Data without
+/// that header is read again in the mode found when any of its art has this black
+/// ([`with_known_black`]). It draws as [`Color::BLACK`] and equals no color the data gives, which
+/// are all from 0 to 1.
 ///
 /// [`Reader::color_mode`]: super::Reader::color_mode
 /// [`Reader::set_color_model`]: super::Reader::set_color_model
+/// [`with_known_black`]: super::with_known_black
 pub(super) const UNSET_BLACK: Color = Color::Rgb { r: -f32::MIN_POSITIVE, g: -f32::MIN_POSITIVE, b: -f32::MIN_POSITIVE };
 
 /// The black a document of color mode `mode` paints with when nothing gives a color: black ink

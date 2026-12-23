@@ -345,6 +345,19 @@ fn repoint(n: &mut Node, renamed: &std::collections::BTreeMap<String, String>) {
     }
 }
 
+/// A reader of the definitions of the editing data `data`, for a file whose layers aren't read. Data
+/// without `%AI9_ColorModel` is in `mode`, the color mode of the document they go to, from the
+/// start, so that the paints the reader compares are the ones they end up with. Names that aren't
+/// UTF-8 are read in `encoding`.
+fn definitions_reader(data: &[u8], mode: ColorMode, encoding: NameEncoding) -> Reader<'_> {
+    let mut r = Reader::with_names(data, encoding);
+    r.defs_only = true;
+    if crate::import::ai::find(data, b"AI9_ColorModel:").is_none() {
+        r.set_color_model(Some(mode == ColorMode::Cmyk));
+    }
+    r
+}
+
 /// The swatches and color groups of the palette of the editing data `data`, for a file whose
 /// layers aren't read: the swatches its PDF part has are the defaults (#4036). They come as
 /// [`read`] makes them, with pattern swatches only for the patterns in `patterns` and those the
@@ -353,8 +366,7 @@ fn repoint(n: &mut Node, renamed: &std::collections::BTreeMap<String, String>) {
 /// color mode the header gives, or else in `mode`, the document's. `names` reads their names and
 /// keeps the notes on those the swatches take.
 pub fn palette(data: &[u8], patterns: &[PatternDef], mode: ColorMode, names: &mut obj::Names) -> Option<PaletteSwatches> {
-    let mut r = Reader::with_names(data, names.encoding);
-    r.defs_only = true;
+    let mut r = definitions_reader(data, mode, names.encoding);
     // The palette, the gradients and the patterns it names come before the art, so an error in the
     // art leaves them read.
     let _ = r.run();
@@ -415,8 +427,7 @@ pub struct Brushes {
 pub fn brushes(data: &[u8], patterns: &[PatternDef], mode: ColorMode, names: &mut obj::Names) -> Option<Brushes> {
     // Brush objects are plug-in objects: data without one isn't read again.
     memchr::memmem::find(data, b"BeginPluginObject")?;
-    let mut r = Reader::with_names(data, names.encoding);
-    r.defs_only = true;
+    let mut r = definitions_reader(data, mode, names.encoding);
     // The brushes come before the art, so an error in the art leaves them read.
     let _ = r.run();
     let (mut lib, unread) = r.brush_library()?;
@@ -492,8 +503,7 @@ pub fn graphic_styles(
     if crate::import::ai::find(data, b"BeginArtStyleList").is_none() {
         return GraphicStyles { canvas_scale: 1.0, ..Default::default() };
     }
-    let mut r = Reader::with_names(data, names.encoding);
-    r.defs_only = true;
+    let mut r = definitions_reader(data, mode, names.encoding);
     r.large_canvas = large_canvas.then_some(1.0);
     // The styles come before the art, so an error in the art leaves them read.
     let _ = r.run();
@@ -636,8 +646,7 @@ pub struct Symbols {
 /// `visible`. `names` reads their names and keeps the notes on those it brings in.
 pub fn symbols(data: &[u8], visible: &Document, names: &mut obj::Names) -> Option<Symbols> {
     crate::import::ai::find(data, b"BeginSymbol")?;
-    let mut r = Reader::with_names(data, names.encoding);
-    r.defs_only = true;
+    let mut r = definitions_reader(data, visible.color_mode, names.encoding);
     // The symbols come before the art, so an error in the art leaves them read.
     let _ = r.run();
     r.check_symbols();
@@ -1489,7 +1498,8 @@ impl<'a> Reader<'a> {
     }
 
     /// Take `model` as the color model the header gives (`Some(true)`: CMYK), and its black as the
-    /// color of the art that comes before any color. A reader of a definition takes its file's.
+    /// color of the art that comes before any color. A reader of a definition takes its file's, and
+    /// one whose data has no such header the document's where that is known before it reads.
     pub(super) fn set_color_model(&mut self, model: Option<bool>) {
         self.color_model = model;
         if model.is_some() {
@@ -1681,9 +1691,9 @@ impl<'a> Reader<'a> {
         }
         // Before the styles, which objects are linked to by the colors they end up with.
         let black = default_black(doc.color_mode);
-        doc.map_paints(&mut |p| settle_black(p, black));
+        let mut unset = doc.map_paints(&mut |p| settle_black(p, black));
         for n in self.art_apart(brushes.as_mut().map(|(lib, _)| lib)) {
-            vectorcraft_doc::swatches::map_node_paints(n, &mut |p| settle_black(p, black));
+            unset += vectorcraft_doc::swatches::map_node_paints(n, &mut |p| settle_black(p, black));
         }
         // The file's graphic styles in place of the defaults, and the objects linked to them.
         let (styles, ids, warning) = self.graphic_styles(to_doc);
@@ -1795,6 +1805,7 @@ impl<'a> Reader<'a> {
             bindings,
             bindings_skipped,
             mixed_inks: self.mixed_inks,
+            unset_black: unset > 0 || self.unset_black_dropped,
             warnings,
         })
     }

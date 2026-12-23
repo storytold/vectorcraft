@@ -500,6 +500,7 @@ pub(super) fn build_weighing(
         bindings_skipped,
         warped_type,
         mixed_inks,
+        unset_black: _,
         mut warnings,
     } = *structure;
     *page_inks |= mixed_inks;
