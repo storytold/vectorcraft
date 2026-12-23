@@ -38,34 +38,27 @@ use vectorcraft_doc::{
 
 mod names;
 
-/// The unique names of paragraph sheets. Names have a per-sheet byte bound; `MAX_SHEETS` also
-/// bounds the total retained name bytes. The first sheet is always the stable built-in Normal.
-fn paragraph_style_names(sheets: &[Val]) -> Vec<Option<String>> {
+/// Unique sheet names. The first sheet is the built-in Normal.
+fn style_names(sheets: &[Val], normal: &str) -> Vec<Option<String>> {
     let names: Vec<Option<String>> = sheets
         .iter()
         .enumerate()
         .map(|(index, sheet)| {
             if index == 0 {
-                Some(NORMAL_PARA_STYLE.to_string())
+                Some(normal.to_string())
             } else {
-                sheet.get("0").and_then(Val::str).filter(|name| !name.is_empty() && name.len() <= MAX_PARA_STYLE_NAME_BYTES).map(str::to_string)
+                sheet.get("0").and_then(Val::str).filter(|name| !name.is_empty() && name.len() <= MAX_STYLE_NAME_BYTES).map(str::to_string)
             }
         })
         .collect();
     let mut counts = HashMap::<String, usize>::new();
-    for name in names.iter().skip(1).flatten().filter(|name| name.as_str() != NORMAL_PARA_STYLE) {
+    for name in names.iter().skip(1).flatten().filter(|name| name.as_str() != normal) {
         *counts.entry(name.clone()).or_default() += 1;
     }
     names
         .into_iter()
         .enumerate()
-        .map(|(index, name)| {
-            if index == 0 {
-                Some(NORMAL_PARA_STYLE.to_string())
-            } else {
-                name.filter(|name| name != NORMAL_PARA_STYLE && counts.get(name) == Some(&1))
-            }
-        })
+        .map(|(index, name)| if index == 0 { Some(normal.to_string()) } else { name.filter(|name| name != normal && counts.get(name) == Some(&1)) })
         .collect()
 }
 
@@ -317,9 +310,10 @@ fn read(bytes: &[u8]) -> Option<Val> {
 /// through to the ones they are based on.
 const MAX_SHEETS: usize = 4096;
 const MAX_SHEETS_BASED_ON: usize = 16;
-const MAX_PARA_STYLE_NAME_BYTES: usize = 256;
+const MAX_STYLE_NAME_BYTES: usize = 256;
 /// The catalog stores tabs as JSON objects, unlike the story's compact tab vectors.
 const MAX_PARA_STYLE_TABS: usize = 1 << 16;
+const NORMAL_CHAR_STYLE: &str = "[Normal Character Style]";
 const NORMAL_PARA_STYLE: &str = "[Normal Paragraph Style]";
 
 /// Most runs of manual kerning read of one story; the characters past them keep their style's
@@ -691,6 +685,7 @@ fn spend_tabs(tabs: &mut Vec<TabStop>, budget: &mut usize) -> bool {
 
 #[derive(Clone, Debug)]
 struct Style {
+    style_name: Option<String>,
     /// The font its record names, as the fonts the app has set it ([`DocFont::font`]).
     font: Option<Font>,
     size: f64,
@@ -883,6 +878,7 @@ pub(super) struct Texts {
     /// The document's character styles (`[Normal Character Style]` first), each a name, the
     /// character style it is based on (key 5, an index into these) and its attributes (key 6).
     char_sheets: Vec<Val>,
+    char_style_names: Vec<Option<String>>,
     /// The document's paragraph styles (`[Normal Paragraph Style]` first), each a name, its
     /// attributes (key 5) and the paragraph style it is based on (key 6, an index into these).
     para_sheets: Vec<Val>,
@@ -982,6 +978,51 @@ impl Texts {
         self
     }
 
+    /// The named character sheets with core formatting and inherited values.
+    /// Other attributes remain on the effective runs.
+    pub(super) fn character_style_defs(&self, scale: f64, own_scales: &HashMap<String, f64>) -> Vec<TextStyleDef> {
+        self.char_sheets
+            .iter()
+            .zip(&self.char_style_names)
+            .filter_map(|(sheet, name)| {
+                let name = name.as_ref()?;
+                let c = char_style(
+                    &self.character_style(Some(sheet), MAX_SHEETS_BASED_ON),
+                    scale * own_scales.get(name).copied().unwrap_or(1.0),
+                    Affine::IDENTITY,
+                );
+                let values = serde_json::to_value(&c).ok()?;
+                let mut attrs = serde_json::Map::new();
+                let mut at = Some(sheet);
+                for _ in 0..MAX_SHEETS_BASED_ON {
+                    let Some(entry) = at else { break };
+                    if let Some(features) = entry.get("6") {
+                        for (keys, fields) in CHAR_STYLE_ATTRS {
+                            if keys.iter().any(|key| features.get(key).is_some()) {
+                                for field in *fields {
+                                    // A run places the source pattern in its own text frame.
+                                    // A reusable style has no source frame of its own.
+                                    if matches!(*field, "fill" if matches!(c.fill, Paint::Pattern { .. }))
+                                        || matches!(*field, "stroke" if matches!(c.stroke, Paint::Pattern { .. }))
+                                    {
+                                        continue;
+                                    }
+                                    let value = values
+                                        .get(field)
+                                        .cloned()
+                                        .unwrap_or_else(|| if *field == "fontAxes" { serde_json::json!({}) } else { serde_json::Value::Null });
+                                    attrs.insert((*field).into(), value);
+                                }
+                            }
+                        }
+                    }
+                    at = sheet_index(entry.get("5"), &self.char_sheets).and_then(|i| self.char_sheets.get(i));
+                }
+                (!attrs.is_empty() || name != NORMAL_CHAR_STYLE).then(|| TextStyleDef { name: name.clone(), attrs })
+            })
+            .collect()
+    }
+
     /// The unique named paragraph styles, with inherited attributes flattened at the same scale
     /// used for the text's effective paragraph styles: `scale` (the document's art scale) times the
     /// own scale `own_scales` gives the style's name ([`linked_own_scales`]), 1 for a name it
@@ -1064,8 +1105,9 @@ impl Texts {
             list.iter().take(MAX_SHEETS).map(|s| s.get("0").cloned().unwrap_or(Val::Dict(BTreeMap::new()))).collect()
         };
         let char_sheets = sheets("5");
+        let char_style_names = style_names(&char_sheets, NORMAL_CHAR_STYLE);
         let para_sheets = sheets("6");
-        let para_style_names = paragraph_style_names(&para_sheets);
+        let para_style_names = style_names(&para_sheets, NORMAL_PARA_STYLE);
         let kinsoku_sets = kinsoku_sets(&doc);
         let mojikumi_sets = mojikumi_sets(&doc);
         // Every path is there (looked up above), so the stories, defaults and frames move out of the
@@ -1079,6 +1121,7 @@ impl Texts {
             defaults: main.take("2")?,
             para_defaults: main.take("3").unwrap_or(Val::Dict(BTreeMap::new())),
             char_sheets,
+            char_style_names,
             para_sheets,
             para_style_names,
             frames: doc.take("0")?.take("8")?.take("0")?.into_list(),
@@ -1362,13 +1405,17 @@ impl Texts {
     /// on, key 5): its own keys, else those of its character style and the ones that is based on,
     /// else those of `[Normal Character Style]`, else the document's.
     fn style(&self, run: Option<&Val>) -> Style {
-        // The run's attributes, then its character style's, then the styles each is based on.
+        self.character_style(run, MAX_SHEETS_BASED_ON + 1)
+    }
+
+    fn character_style(&self, entry: Option<&Val>, max_entries: usize) -> Style {
+        // The entry's attributes, then the sheets it is based on.
         let mut chain = vec![];
-        let mut at = run;
-        for _ in 0..=MAX_SHEETS_BASED_ON {
+        let mut at = entry;
+        for _ in 0..max_entries {
             let Some(style) = at else { break };
             chain.extend(style.get("6"));
-            at = style.get("5").and_then(Val::num).filter(|i| i.is_finite() && *i >= 0.0).and_then(|i| self.char_sheets.get(i as usize));
+            at = sheet_index(style.get("5"), &self.char_sheets).and_then(|i| self.char_sheets.get(i));
         }
         chain.extend(self.char_sheets.first().and_then(|s| s.get("6")));
         let pick = |k: &str| chain.iter().find_map(|s| s.get(k)).or_else(|| self.defaults.get(k));
@@ -1380,7 +1427,14 @@ impl Texts {
             chain.iter().copied().chain([&self.defaults]).find_map(|style| style.get("38").and_then(Val::num).and_then(dictionary_language));
         // Key 5 of a paint names the art style that paints it ([`Self::with_paints`]).
         let styled = |k: &str| pick(k).and_then(|p| p.get("5")).and_then(Val::str).and_then(|name| self.paints.get(name)).cloned();
+        let style_name = entry
+            .and_then(|r| sheet_index(r.get("5"), &self.char_sheets))
+            .and_then(|i| self.char_style_names.get(i))
+            .and_then(Option::as_ref)
+            .filter(|name| name.as_str() != NORMAL_CHAR_STYLE)
+            .cloned();
         Style {
+            style_name,
             font: font.map(|f| f.font().clone()),
             size,
             leading: if on("4") { None } else { num("5").filter(|v| *v > 0.0 && *v < 1e5) },
@@ -2155,16 +2209,32 @@ fn stair_step_fit(xs: &[f64], ys: &[f64], ends: &[f64]) -> (f64, f64) {
 }
 
 impl Story {
+    /// A story of `text` with no frame or style, for tests that only look at its characters.
+    #[cfg(test)]
+    pub(super) fn of_characters(text: &str) -> Self {
+        Story {
+            text: text.to_string(),
+            anchor: (0.0, 0.0),
+            lines: vec![],
+            frames: vec![],
+            paras: vec![],
+            runs: vec![],
+            kerns: vec![],
+            path_spacing: None,
+            vertical: false,
+            tabs_left_out: false.into(),
+        }
+    }
+
     /// Is frame `frame` of the story point type with nothing but spaces and line ends (its last
     /// `\r` left out), which [`Self::node`] doesn't make: it draws nothing.
     pub(super) fn blank_point(&self, frame: usize) -> bool {
         frame == 0 && matches!(self.frames.first(), Some(FrameKind::Point(_))) && self.is_blank()
     }
 
-    /// A lone insertion point with no characters or only ordinary spaces. A layout frame,
-    /// thread, tab, non-breaking space or second paragraph may carry information of its own.
-    pub(super) fn plain_blank_point(&self, frame: usize) -> bool {
-        self.frames.len() == 1 && self.blank_point(frame) && self.text.strip_suffix('\r').unwrap_or(&self.text).bytes().all(|b| b == b' ')
+    /// The story's characters, in all its frames, with `\r` ending paragraphs and `\x03` ending lines.
+    pub(super) fn characters(&self) -> &str {
+        &self.text
     }
 
     /// The first frame's matrix, which carries its layout onto the canvas, else the identity.
@@ -2650,6 +2720,7 @@ fn char_style(s: &Style, scale: f64, to_text: Affine) -> CharStyle {
     let (stroke_cap, stroke_join, stroke_miter_limit) =
         if s.stroke.is_some() { (s.stroke_cap, s.stroke_join, s.stroke_miter_limit) } else { (LineCap::Butt, LineJoin::Miter, 10.0) };
     CharStyle {
+        style_name: s.style_name.clone(),
         font_family: family,
         font_style: style,
         font_version: version,
@@ -2694,17 +2765,38 @@ pub(super) fn art_scale(to_doc: Affine) -> f64 {
     (a * a + b * b).sqrt().max(1e-9)
 }
 
-/// The own scale ([`Story::own_scale`]) each named paragraph style is flattened at, for the text
-/// objects the document keeps, each given with the own scale it was made at. A text object's
-/// paragraphs take its own scale, so a style whose linked type all shares one scale is defined at
-/// that scale, and its paragraphs match it. Where the linked type has several scales, the one the
+/// Character keys already interpreted by `Texts::style`, and their reusable style attributes.
+const CHAR_STYLE_ATTRS: &[(&[&str], &[&str])] = &[
+    (&["0"], &["font_family", "font_style", "font_version", "font_postscript", "fontAxes"]),
+    (&["1"], &["size"]),
+    (&["6"], &["h_scale"]),
+    (&["7"], &["v_scale"]),
+    (&["8"], &["tracking"]),
+    (&["9"], &["baseline_shift"]),
+    (&["53", "56"], &["fill"]),
+    (&["54", "57"], &["stroke", "stroke_width"]),
+    (&["63"], &["stroke_width"]),
+];
+
+fn sheet_index(value: Option<&Val>, sheets: &[Val]) -> Option<usize> {
+    let n = value?.num()?;
+    (n >= 0.0 && n < sheets.len() as f64 && n.fract() == 0.0).then_some(n as usize)
+}
+
+/// The own scale ([`Story::own_scale`]) each named text style is flattened at, for the text
+/// objects the document keeps, each given with the own scale it was made at. A style whose linked
+/// type shares one scale is defined at that scale so its text matches it. Where the linked type has several scales, the one the
 /// most text objects have wins; a tie goes to the scale nearest 1. A style no text object links is
 /// left out (it is defined at scale 1).
-pub(super) fn linked_own_scales<'a>(objects: impl IntoIterator<Item = (f64, &'a TextObject)>) -> HashMap<String, f64> {
+pub(super) fn linked_own_scales<'a>(objects: impl IntoIterator<Item = (f64, &'a TextObject)>, character: bool) -> HashMap<String, f64> {
     let same = |a: f64, b: f64| (a - b).abs() <= 1e-9 * a.max(b);
     let mut tally: HashMap<&'a str, Vec<(f64, usize)>> = HashMap::new();
     for (scale, t) in objects {
-        let mut names: Vec<&'a str> = t.para_styles().filter_map(|p| p.style_name.as_deref()).collect();
+        let mut names: Vec<&'a str> = if character {
+            t.runs.iter().map(|r| r.style.style_name.as_deref().unwrap_or(NORMAL_CHAR_STYLE)).collect()
+        } else {
+            t.para_styles().filter_map(|p| p.style_name.as_deref()).collect()
+        };
         names.sort_unstable();
         names.dedup();
         for name in names {
@@ -2727,6 +2819,12 @@ pub(super) fn linked_own_scales<'a>(objects: impl IntoIterator<Item = (f64, &'a 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normal_character_style_uses_the_scale_of_implicitly_linked_text() {
+        let text = TextObject::point(Point::ZERO, "Body", CharStyle { size: 20.0, ..CharStyle::default() });
+        assert_eq!(linked_own_scales([(2.0, &text)], true).get(NORMAL_CHAR_STYLE), Some(&2.0));
+    }
 
     /// The records of a text document's font list that name one font share the widths the file's
     /// page gives it and the face they resolve to, however many there are: 20,000 records of a font
@@ -2770,6 +2868,7 @@ mod tests {
             defaults: Val::Dict(BTreeMap::new()),
             para_defaults: read(b"/33 1").unwrap(),
             char_sheets: vec![],
+            char_style_names: vec![],
             para_sheets: vec![],
             para_style_names: vec![],
             frames: vec![],
@@ -2798,6 +2897,7 @@ mod tests {
             defaults: Val::Dict(BTreeMap::new()),
             para_defaults: read(b"/7 1.2").unwrap(),
             char_sheets: vec![],
+            char_style_names: vec![],
             para_sheets: vec![],
             para_style_names: vec![],
             frames: vec![],
@@ -2825,6 +2925,7 @@ mod tests {
             defaults: Val::Dict(BTreeMap::new()),
             para_defaults: read(b"/10 6 /11 2 /12 2 /13 0 /14 36.0 /15 true").unwrap(),
             char_sheets: vec![],
+            char_style_names: vec![],
             para_sheets: vec![],
             para_style_names: vec![],
             frames: vec![],
@@ -2847,6 +2948,7 @@ mod tests {
             defaults: Val::Dict(BTreeMap::new()),
             para_defaults: Val::Dict(BTreeMap::new()),
             char_sheets: vec![],
+            char_style_names: vec![],
             para_sheets: vec![],
             para_style_names: vec![],
             frames: vec![],
@@ -2917,6 +3019,7 @@ mod tests {
             // The document's default is the second set, as a user's file has it.
             para_defaults: read(b"/28 1").unwrap(),
             char_sheets: vec![],
+            char_style_names: vec![],
             // The second paragraph style has YakumonoZenkaku.
             para_sheets: vec![read(b"/5 << >>").unwrap(), read(b"/5 << /28 2 >>").unwrap()],
             para_style_names: vec![],
@@ -2976,6 +3079,7 @@ mod tests {
             defaults: Val::Dict(BTreeMap::new()),
             para_defaults: read(b"/27 0 /25 2 /24 0 /23 false").unwrap(),
             char_sheets: vec![],
+            char_style_names: vec![],
             // [Normal Paragraph Style] has the Soft set; the second style has Force burasagari.
             para_sheets: vec![read(b"/5 << /27 1 >>").unwrap(), read(b"/5 << /24 2 /23 true >>").unwrap()],
             para_style_names: vec![],
@@ -3039,6 +3143,7 @@ mod tests {
             defaults: Val::Dict(BTreeMap::new()),
             para_defaults: Val::Dict(BTreeMap::new()),
             char_sheets: vec![],
+            char_style_names: vec![],
             para_sheets: vec![],
             para_style_names: vec![],
             frames: vec![],
@@ -3093,8 +3198,9 @@ mod tests {
             defaults: Val::Dict(BTreeMap::new()),
             para_defaults: Val::Dict(BTreeMap::new()),
             char_sheets: vec![],
+            char_style_names: vec![],
             para_sheets: para_sheets.clone(),
-            para_style_names: paragraph_style_names(&para_sheets),
+            para_style_names: style_names(&para_sheets, NORMAL_PARA_STYLE),
             frames: vec![],
             paints: HashMap::new(),
             kinsoku_sets: vec![],
@@ -3132,9 +3238,9 @@ mod tests {
             read(b"/0 (Shared) /5 << /2 4 >>").unwrap(),
             read(b"/0 (Shared) /5 << /2 9 >>").unwrap(),
             read(b"/0 ([Normal Paragraph Style])").unwrap(),
-            read(format!("/0 ({})", "x".repeat(MAX_PARA_STYLE_NAME_BYTES + 1)).as_bytes()).unwrap(),
+            read(format!("/0 ({})", "x".repeat(MAX_STYLE_NAME_BYTES + 1)).as_bytes()).unwrap(),
         ];
-        let names = paragraph_style_names(&sheets);
+        let names = style_names(&sheets, NORMAL_PARA_STYLE);
         assert_eq!(names[0].as_deref(), Some(NORMAL_PARA_STYLE));
         assert!(names[1..].iter().all(Option::is_none));
     }
@@ -3170,6 +3276,7 @@ mod tests {
             defaults: Val::Dict(BTreeMap::new()),
             para_defaults: Val::Dict(BTreeMap::new()),
             char_sheets: vec![],
+            char_style_names: vec![],
             para_sheets: vec![],
             para_style_names: vec![],
             frames: vec![],
@@ -3246,6 +3353,7 @@ mod tests {
             defaults: Val::Dict(BTreeMap::new()),
             para_defaults: Val::Dict(BTreeMap::new()),
             char_sheets: vec![],
+            char_style_names: vec![],
             para_sheets: vec![],
             para_style_names: vec![],
             frames: cases.iter().map(|c| frame(c)).collect(),
@@ -3268,6 +3376,7 @@ mod tests {
             defaults: read(b"/35 1").unwrap(),
             para_defaults: Val::Dict(BTreeMap::new()),
             char_sheets: vec![read(b"/0 ([Normal Character Style]) /6 << >>").unwrap(), read(b"/0 (Block) /6 << /35 3 >>").unwrap()],
+            char_style_names: vec![],
             para_sheets: vec![],
             para_style_names: vec![],
             frames: vec![],
@@ -3296,6 +3405,7 @@ mod tests {
             defaults: read(defaults).unwrap(),
             para_defaults: Val::Dict(BTreeMap::new()),
             char_sheets: vec![read(b"/0 ([Normal Character Style]) /6 << >>").unwrap(), read(b"/0 (Rotated) /6 << /35 2 >>").unwrap()],
+            char_style_names: vec![],
             para_sheets: vec![],
             para_style_names: vec![],
             frames: vec![],
@@ -3359,6 +3469,7 @@ mod tests {
                 read(b"/0 (Base) /6 << /49 125.0 >>").unwrap(),
                 read(b"/0 (Spaced) /5 1 /6 << /50 500.0 >>").unwrap(),
             ],
+            char_style_names: vec![],
             para_sheets: vec![],
             para_style_names: vec![],
             frames: vec![],
@@ -3400,6 +3511,7 @@ mod tests {
             defaults: read(b"/57 true /54 << /0 << /0 0 /1 [ 1.0 1.0 ] >> >> /64 4.0").unwrap(),
             para_defaults: Val::Dict(BTreeMap::new()),
             char_sheets: vec![read(b"/0 ([Normal Character Style]) /6 << >>").unwrap(), read(b"/0 (Rounded) /6 << /61 1 /62 1 >>").unwrap()],
+            char_style_names: vec![],
             para_sheets: vec![],
             para_style_names: vec![],
             frames: vec![],
@@ -3480,6 +3592,7 @@ mod tests {
             defaults: Val::Dict(BTreeMap::new()),
             para_defaults: Val::Dict(BTreeMap::new()),
             char_sheets: vec![],
+            char_style_names: vec![],
             para_sheets: vec![],
             para_style_names: vec![],
             frames: vec![],
@@ -3586,6 +3699,7 @@ mod tests {
             defaults: Val::Dict(BTreeMap::new()),
             para_defaults: Val::Dict(BTreeMap::new()),
             char_sheets: vec![],
+            char_style_names: vec![],
             para_sheets: vec![],
             para_style_names: vec![],
             frames: vec![read(b"/0 << /0 [ 0 0 ] /2 << /0 0 >> >>").unwrap()],
@@ -3647,6 +3761,7 @@ mod tests {
                 read(b"/0 (Base) /6 << /11 0 >>").unwrap(),
                 read(b"/0 (Based) /5 1 /6 << >>").unwrap(),
             ],
+            char_style_names: vec![],
             para_sheets: vec![],
             para_style_names: vec![],
             frames: vec![],
@@ -3689,6 +3804,7 @@ mod tests {
                 defaults: Val::Dict(BTreeMap::new()),
                 para_defaults: Val::Dict(BTreeMap::new()),
                 char_sheets: vec![],
+                char_style_names: vec![],
                 para_sheets: vec![],
                 para_style_names: vec![],
                 frames: vec![read(b"/0 << /0 [ 0 0 ] /2 << /0 0 >> >>").unwrap()],
@@ -3761,6 +3877,7 @@ mod tests {
             defaults: Val::Dict(BTreeMap::new()),
             para_defaults: read(b"/33 1").unwrap(),
             char_sheets: vec![],
+            char_style_names: vec![],
             para_sheets: vec![],
             para_style_names: vec![],
             frames: vec![],
@@ -3819,6 +3936,7 @@ mod tests {
             defaults: Val::Dict(BTreeMap::new()),
             para_defaults: Val::Dict(BTreeMap::new()),
             char_sheets: vec![],
+            char_style_names: vec![],
             para_sheets: vec![],
             para_style_names: vec![],
             frames: vec![read(doc.as_bytes()).unwrap()],
@@ -4462,6 +4580,7 @@ mod tests {
                 defaults: Val::Dict(BTreeMap::new()),
                 para_defaults: Val::Dict(BTreeMap::new()),
                 char_sheets: vec![],
+                char_style_names: vec![],
                 para_sheets: vec![],
                 para_style_names: vec![],
                 frames: vec![read(doc.as_bytes()).unwrap()],
@@ -4532,6 +4651,7 @@ mod tests {
             runs: vec![(
                 text.chars().count(),
                 Style {
+                    style_name: None,
                     font: None,
                     size,
                     leading: None,
@@ -4674,6 +4794,7 @@ mod tests {
                 defaults: Val::Dict(BTreeMap::new()),
                 para_defaults: Val::Dict(BTreeMap::new()),
                 char_sheets: vec![],
+                char_style_names: vec![],
                 para_sheets: vec![],
                 para_style_names: vec![],
                 frames: vec![read(format!("/0 << /0 [ {point} ] /2 << /0 0 >> >>").as_bytes()).unwrap()],
@@ -5133,6 +5254,7 @@ mod tests {
             defaults: Val::Dict(BTreeMap::new()),
             para_defaults: Val::Dict(BTreeMap::new()),
             char_sheets: vec![],
+            char_style_names: vec![],
             para_sheets: vec![],
             para_style_names: vec![],
             frames: vec![read(doc.as_bytes()).unwrap()],

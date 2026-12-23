@@ -2150,6 +2150,60 @@ fn other_art_under_a_group_effect_costs_nothing() {
     }
 }
 
+/// The export writes a hidden Repeater in a group, or one in a hidden sublayer, when it writes hidden
+/// objects or layers. The Repeater then counts, and the group's or layer's effect stays with it when
+/// it does not fit. Left out of the file, it does not count and the effect is applied.
+#[test]
+fn a_hidden_repeater_that_the_export_writes_is_charged_under_an_effect() {
+    let hidden = |n: Node| Node { visible: false, ..n };
+    let moved = |n: Node| with_effects(n, &[("distort.transform", json!({"moveV": 5}))]);
+    let layer = |id, member: Node| {
+        let mut n = Node::layer(NodeId(id), "Copies", vectorcraft_doc::LayerColor::Preset(0));
+        n.children_mut().unwrap().push(Arc::new(member));
+        n
+    };
+    let left_out = WrittenLayers::default();
+    let objects = WrittenLayers { hidden_objects: true, ..left_out };
+    let layers = WrittenLayers { hidden: true, ..left_out };
+    let object = moved(Node::group(NodeId(900), vec![Arc::new(hidden(distorted_repeater(901)))]));
+    let sublayer = moved(layer(900, hidden(layer(905, distorted_repeater(901)))));
+    for (what, n, written) in [("a hidden object", object, objects), ("in a hidden sublayer", sublayer, layers)] {
+        let d = doc_with(n);
+        for (written, limit, live) in [(left_out, 0, false), (written, 0, true), (written, vectorcraft_doc::live::MAX_GENERATED, false)] {
+            let out = with_repeater_allowance(limit, || bake(&d, Some((true, u64::MAX, written)))).unwrap();
+            let n = out.node(NodeId(900)).unwrap();
+            assert_eq!(holds_live(n), live, "{what}, {written:?}, room for {limit}");
+            assert_eq!(!n.appearance.effects.is_empty(), live, "{what}, {written:?}, room for {limit}: the effect stays");
+        }
+    }
+}
+
+/// A distorted Repeater in the opacity mask of an object takes nothing from the allowance, so a group
+/// whose own Repeater fits keeps its effect. The group's effect moves a linked mask with the object,
+/// and an envelope bends it.
+#[test]
+fn a_repeater_in_a_mask_leaves_the_allowance_to_the_group() {
+    let square = |linked| {
+        let mut n = Node::path(NodeId(950), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art());
+        let mut mask = vectorcraft_doc::OpacityMask::new(distorted_repeater(960), true);
+        mask.linked = linked;
+        n.extras_mut().mask = Some(Box::new(mask));
+        n
+    };
+    let (_, wrap) = holders()[0];
+    let cost = repeater_cost(&Document::new(400.0, 400.0), &wrap(900));
+    assert!(cost > 0);
+    for linked in [false, true] {
+        for (what, masked) in [("in the group", square(linked)), ("in an envelope", envelope(square(linked), false))] {
+            let mut group = wrap(900);
+            group.children_mut().unwrap().insert(0, Arc::new(masked));
+            let out = with_repeater_allowance(cost, || bake(&doc_with(group), None)).unwrap();
+            let n = out.node(NodeId(900)).unwrap();
+            assert!(n.appearance.effects.is_empty() && !holds_live(n), "{what}, linked: {linked}; the group's effect is applied");
+        }
+    }
+}
+
 /// A blend from `key` to a square, whose one step copies the square when `key` is of another kind.
 fn blend(key: Node) -> Node {
     let square = Node::path(NodeId(815), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
@@ -2437,16 +2491,48 @@ fn the_mask_of_an_instance_whose_repeater_does_not_fit_is_baked() {
 }
 
 /// The instances that a Pathfinder operation takes in: those in a blend also when they are hidden or
-/// at 0% opacity, since the blend's steps can show them.
+/// at 0% opacity, since the blend's steps can show them, and other hidden ones when the export writes
+/// hidden objects.
 #[test]
 fn the_instances_an_object_shows_include_the_hidden_keys_of_a_blend() {
     let hidden = |name| Arc::new(Node { visible: false, ..shows(name) });
     let clear = |name| Arc::new(Node { opacity: 0.0, ..shows(name) });
     let blend = Node::new(NodeId(810), NodeKind::Blend { children: vec![hidden("Key"), clear("Clear key")], spec: Default::default() });
     let group = Node::group(NodeId(820), vec![Arc::new(blend), Arc::new(shows("Member")), hidden("Hidden"), clear("Clear")]);
-    let mut names = vec![];
-    shown_instances(&group, false, &mut |name| names.push(name.to_owned()));
-    assert_eq!(names, ["Key", "Clear key", "Member"]);
+    for (hidden_objects, shown) in [(false, &["Key", "Clear key", "Member"][..]), (true, &["Key", "Clear key", "Member", "Hidden"][..])] {
+        let mut names = vec![];
+        shown_instances(&group, false, WrittenLayers { hidden_objects, ..Default::default() }, &mut |name| names.push(name.to_owned()));
+        assert_eq!(names, shown, "hidden objects written: {hidden_objects}");
+    }
+}
+
+/// A distorted Repeater that is hidden in the art of a symbol, or in a hidden instance, counts when
+/// the export writes hidden objects: the effect that takes it in stays with the live Repeater when it
+/// does not fit. Left out of the file, it does not count and the effect is applied.
+#[test]
+fn a_hidden_repeater_in_symbol_art_that_the_export_writes_is_charged() {
+    let moved = |n: Node| with_effects(n, &[("distort.transform", json!({"moveV": 5}))]);
+    let square = || Arc::new(Node::path(NodeId(950), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art()));
+    let add = |member| with_effects(Node::group(NodeId(900), vec![square(), Arc::new(member)]), &[("pathfinder.add", json!({}))]);
+    let hidden_instance = moved(Node::group(NodeId(880), vec![Arc::new(Node { visible: false, ..shows("Copies") })]));
+    let left_out = WrittenLayers::default();
+    let written = WrittenLayers { hidden_objects: true, ..left_out };
+    for (what, n) in [
+        ("an instance with an effect", offset_instance(900, "Hides")),
+        ("a Pathfinder group over an instance", add(shows("Hides"))),
+        ("a Pathfinder group over a hidden instance", add(hidden_instance)),
+    ] {
+        let mut d = doc_with(n);
+        d.symbols = doc_with_copies().symbols;
+        let hidden = Node { visible: false, ..distorted_repeater(701) };
+        d.symbols.push(symbol("Hides", moved(Node::group(NodeId(700), vec![Arc::new(hidden)]))));
+        for (layers, limit, live) in [(left_out, 0, false), (written, 0, true), (written, vectorcraft_doc::live::MAX_GENERATED, false)] {
+            let out = with_repeater_allowance(limit, || bake(&d, Some((true, u64::MAX, layers)))).unwrap();
+            let n = out.node(NodeId(900)).unwrap();
+            assert_eq!(holds_live(n), live, "{what}, {layers:?}, room for {limit}");
+            assert_eq!(!n.appearance.effects.is_empty(), live, "{what}, {layers:?}, room for {limit}: the effect stays");
+        }
+    }
 }
 
 /// An instance's effect leaves a distorted Repeater that is placed right in its symbol's art live

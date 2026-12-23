@@ -701,13 +701,15 @@ fn with_repeaters_charged(
     symbol_art: Option<&Node>,
     evaluate: impl FnOnce() -> Option<Node>,
 ) -> Result<Option<Node>, RepeaterRefused> {
+    // Which hidden objects count is for `undrawn` to tell.
+    let written = charged_art(writes_hidden());
     let place = PLACE.with(std::cell::Cell::get);
     let omitted = !AtPlace::in_blend() && (UNWRITTEN.with(|c| c.get()) || place == Place::Undrawn);
     // A hidden `n` that is not left out is a key. A shown one in an envelope that is a key is not,
     // and the blend's steps do not show the hidden objects in it.
     let in_blend = symbol_art.is_none() && (place == Place::InBlend || (place == Place::InKey && (!n.visible || n.opacity <= 0.0)));
     let art = symbol_art.unwrap_or(n);
-    if IN_REPEATER.with(|c| c.get()) || omitted || !(holds_repeater(d, art, in_blend, SHOWN_ART) || shows_repeater_symbol(art, in_blend)) {
+    if IN_REPEATER.with(|c| c.get()) || omitted || !(holds_repeater(d, art, in_blend, written) || shows_repeater_symbol(art, in_blend)) {
         return Ok(evaluate());
     }
     let _budget = RepeaterBudget::enter();
@@ -720,8 +722,12 @@ fn with_repeaters_charged(
     art.ok_or(RepeaterRefused)
 }
 
-/// The art that every writer writes: no hidden objects, objects at 0% opacity or opacity masks.
-const SHOWN_ART: WrittenArt = WrittenArt { hidden: false, clear: false, masks: false, nested: true };
+/// The art in which a distorted Repeater is looked for, to be charged to [`REPEATER_LEFT`]: no
+/// objects at 0% opacity or opacity masks, and hidden objects when the export writes some (`hidden`,
+/// [`writes_hidden`]).
+fn charged_art(hidden: bool) -> WrittenArt {
+    WrittenArt { hidden, clear: false, masks: false, nested: true }
+}
 
 /// While [`bake_document_placing_symbols`] bakes: does `n` show an instance of a symbol whose art
 /// shows a distorted Repeater ([`Placing::repeaters`])? A Pathfinder operation takes that art in.
@@ -732,7 +738,7 @@ fn shows_repeater_symbol(n: &Node, in_blend: bool) -> bool {
         p.borrow().as_ref().is_some_and(|p| {
             let mut shows = false;
             if !p.repeaters.is_empty() {
-                shown_instances(n, in_blend, &mut |symbol| shows |= p.repeaters.contains(symbol));
+                shown_instances(n, in_blend, p.layers, &mut |symbol| shows |= p.repeaters.contains(symbol));
             }
             shows
         })
@@ -740,10 +746,10 @@ fn shows_repeater_symbol(n: &Node, in_blend: bool) -> bool {
 }
 
 /// Calls `found` with the symbol of `n`, when it is an instance, and of each instance in it that is
-/// shown ([`SHOWN_ART`]) and that the export writes. The instances in the art of those symbols are
-/// left out. `in_blend`: `n` is in a blend, whose steps can show members that are hidden or at 0%
-/// opacity.
-fn shown_instances(n: &Node, in_blend: bool, found: &mut dyn FnMut(&str)) {
+/// not at 0% opacity and that an export of `layers` writes, a hidden one included. The instances in
+/// the art of those symbols are left out. `in_blend`: `n` is in a blend, whose steps can show members
+/// that are hidden or at 0% opacity.
+fn shown_instances(n: &Node, in_blend: bool, layers: WrittenLayers, found: &mut dyn FnMut(&str)) {
     if n.opacity <= 0.0 && !in_blend {
         return;
     }
@@ -753,8 +759,8 @@ fn shown_instances(n: &Node, in_blend: bool, found: &mut dyn FnMut(&str)) {
         NodeKind::Repeat(r) => r.repeated(),
         _ => n.children().map_or(&[][..], Vec::as_slice),
     };
-    for c in members.iter().filter(|c| blend || (c.visible && !unwritten(c))) {
-        shown_instances(c, blend, found);
+    for c in members.iter().filter(|c| blend || !layers.leave_out(c)) {
+        shown_instances(c, blend, layers, found);
     }
 }
 
@@ -822,16 +828,33 @@ pub struct WrittenLayers {
     pub hidden_objects: bool,
 }
 
-/// Does the export leave `n` and everything in it out, while [`bake_document_placing_symbols`]
-/// bakes? A template layer, and a hidden object other than a layer, a hidden layer or a layer
-/// that does not print when the export leaves those out ([`WrittenLayers`]).
+impl WrittenLayers {
+    /// Does an export of these leave `n` and everything in it out? A template layer, and a hidden
+    /// object other than a layer, a hidden layer or a layer that does not print when they do not
+    /// include it.
+    fn leave_out(self, n: &Node) -> bool {
+        match n.kind {
+            NodeKind::Layer { template, printable, .. } => template || !(printable || self.non_printing) || !(n.visible || self.hidden),
+            _ => !(n.visible || self.hidden_objects),
+        }
+    }
+
+    /// Are some hidden layers or other hidden objects among them?
+    fn with_hidden(self) -> bool {
+        self.hidden || self.hidden_objects
+    }
+}
+
+/// Does the export leave `n` and everything in it out ([`WrittenLayers::leave_out`]), while
+/// [`bake_document_placing_symbols`] bakes?
 fn unwritten(n: &Node) -> bool {
-    PLACING.with(|p| {
-        p.borrow().as_ref().is_some_and(|p| match n.kind {
-            NodeKind::Layer { template, printable, .. } => template || !(printable || p.layers.non_printing) || !(n.visible || p.layers.hidden),
-            _ => !(n.visible || p.layers.hidden_objects),
-        })
-    })
+    PLACING.with(|p| p.borrow().as_ref().is_some_and(|p| p.layers.leave_out(n)))
+}
+
+/// Does the export write some hidden layers or other hidden objects ([`WrittenLayers`])? False in a bake
+/// that places no symbols.
+fn writes_hidden() -> bool {
+    PLACING.with(|p| p.borrow().as_ref().is_some_and(|p| p.layers.with_hidden()))
 }
 
 /// Does `n` draw nothing outside a blend, so that a bake leaves it and everything in it out of what
@@ -878,12 +901,12 @@ fn drawn_symbols(d: &Document) -> HashSet<String> {
 
 /// The names of the symbols of `d` whose art shows a distorted Repeater
 /// ([`holds_distorted_repeater`]), and of those whose art shows an instance of one of them at any
-/// depth.
-fn repeater_symbols(d: &Document) -> HashSet<String> {
+/// depth. Hidden ones count when an export of `layers` writes them.
+fn repeater_symbols(d: &Document, layers: WrittenLayers) -> HashSet<String> {
     symbols_drawing(
         d,
-        |art| holds_distorted_repeater(d, art, SHOWN_ART),
-        |art, names| shown_instances(art, false, &mut |symbol| names.push(symbol.to_owned())),
+        |art| holds_distorted_repeater(d, art, charged_art(layers.with_hidden())),
+        |art, names| shown_instances(art, false, layers, &mut |symbol| names.push(symbol.to_owned())),
     )
 }
 
@@ -2152,7 +2175,7 @@ fn bake(doc: &Document, placing: Option<(bool, u64, WrittenLayers)>) -> Option<D
         // Only placed art is measured.
         let heights = if symbols.is_empty() { Default::default() } else { vectorcraft_doc::depth::DrawnHeights::of(&placed) };
         // Also those that show one in a placed document only, which are not among the symbols above.
-        let repeaters = repeater_symbols(&placed);
+        let repeaters = repeater_symbols(&placed, layers);
         let mut symbol_ids = HashSet::new();
         for s in &placed.symbols {
             s.art.walk(&mut |n| {
