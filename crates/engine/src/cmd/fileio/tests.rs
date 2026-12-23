@@ -1177,11 +1177,16 @@ fn an_instance_of_template_art_alone_has_no_crop() {
             let what = format!("{sublayer:?}, with a fill: {dressed}, in a clipping group: {clipped}");
             assert_eq!(super::isolated(&doc, &[id], "Part").is_some(), exported, "{what}");
 
-            // The CSS of the whole document has a rule for the instance or its group only when it draws.
+            // CSS has a rule for the instance only when it draws. Alone and without one, it is an error.
             let mut s = session_of(&doc);
-            s.execute("shape.rectangle", &json!({"x": 5, "y": 5, "width": 10, "height": 10})).unwrap();
-            let css = s.execute("css.export", &json!({"scope": "all", "rasterize": true, "unnamed": true})).unwrap();
-            assert_eq!(css["rules"], 1 + usize::from(exported), "{what}: css.export");
+            let square = s.execute("shape.rectangle", &json!({"x": 5, "y": 5, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+            let picked = json!({"ids": [id.0, square], "rasterize": true, "unnamed": true});
+            for p in [json!({"scope": "all", "rasterize": true, "unnamed": true}), picked] {
+                let css = s.execute("css.export", &p).unwrap();
+                assert_eq!(css["rules"], 1 + usize::from(exported), "{what}: css.export {p}");
+            }
+            let alone = s.execute("css.export", &json!({"ids": [id.0], "rasterize": true, "unnamed": true}));
+            assert_eq!(alone.is_ok(), exported, "{what}: css.export of the instance alone");
         }
     }
 }
