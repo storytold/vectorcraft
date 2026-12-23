@@ -11532,8 +11532,9 @@ A compound shape with a visible Pathfinder effect of its own takes part as the s
 each painted with the compound shape's fills and strokes: one with Crop, which has nothing below its area to crop, takes
 part without area, and one with Outline as the outlines of its area. When the compound shape has a fill, those outlines
 take part filled, a hole in the area included, as on the canvas. A hidden Pathfinder
-effect, or a Trap effect, does not change how the group, layer or compound shape takes part: a compound shape with only
-those takes part as its area, whose holes stay open.
+effect, or a Trap effect, does not change how the group, layer or compound shape takes part, except that a clipping layer
+with a Trap effect takes part without its clip (below): a compound shape with only those takes part as its area, whose
+holes stay open.
 The own fills and strokes of a nested group or layer take part on the shapes they paint on the canvas, below or above
 the members as the group's Contents row says. With `removeUnpainted`, Divide and Outline therefore keep the pieces that
 such a fill paints. They paint each member's own path. When a geometry effect of the member or of its fills and strokes,
@@ -11550,8 +11551,8 @@ shape of its own, which an effect gives it as above, the face has only those of 
 shapes that such a fill paints.
 Crop still cuts to the frontmost member that has a shape: it skips one that its effects or its clip leave nothing of. A
 nested clipping group or clipping layer takes part, in these effects and in a compound shape, as what its clipping path
-shows of its members, and takes part without area when the path shows nothing of them. A fill of the clipping path takes
-part behind the members, a stroke of it adds no area, and a clipping path without a fill is no shape of its own. A
+shows of its members, and takes part without area when the path shows nothing of them and has no fill. A fill of the
+clipping path takes part behind the members, a stroke of it adds no area, and a clipping path without a fill is no shape of its own. A
 clipping layer with a Pathfinder effect of its own takes part without its clip: as all the shapes that the effect leaves,
 or with Trap as all its members. Making a compound shape takes the paint of the frontmost shape that such a group shows.
 The own paint of a nested clipping group is in its clipping path only. The art of a symbol instance is not painted,
