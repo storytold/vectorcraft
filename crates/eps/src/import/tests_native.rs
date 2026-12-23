@@ -9442,6 +9442,31 @@ fn an_envelope_of_type_that_draws_apart_from_its_drawn_art_keeps_it() {
     assert_eq!(super::tests::program_warnings(&r.warnings), [crate::import::ai::ENVELOPE_TYPE_DRAWN], "{:?}", r.warnings);
 }
 
+/// An envelope of type in the drawn look that an object keeps, shown or hidden, opens live where it
+/// draws as its drawn art, and keeps that art and its type, hidden, where it doesn't.
+#[test]
+fn an_envelope_of_type_in_a_kept_look_opens_live_or_keeps_its_type() {
+    // GUARDS: the look lost the type, which is on `%_` lines, so the envelope never opened live.
+    let family = installed_family();
+    let doc = type_envelope_text(&family, None);
+    let text = made_envelope_type(&doc);
+    let own: String = square(10, 10).lines().map(|l| format!("%_{l}\n")).collect();
+    for (bend, live) in [(30.0, true), (-30.0, false)] {
+        let (drawn, page) = drawn_envelope(&arc_envelope(&text, bend));
+        let look = format!("0 Ae\nu\n{}U\n9 () XW\n{own}1 (Unlisted) XW\n", type_envelope(&arc_keys(0.3), &drawn));
+        for (object, page) in [(look.clone(), page.as_str()), (format!("1 Xw\n{look}0 Xw\n"), "")] {
+            let what = format!("live {live}, page {}", !page.is_empty());
+            let art = native_with_text(&layer("Art", true, &format!("{}\n{object}", square(10, 10))), &doc);
+            let r = import(&eps(&format!("{}\n{page}", page_square(10, 10)), &art)).unwrap();
+            assert_eq!(names(&r.document), ["Art"], "{what}: {:?}", r.warnings);
+            let (envelopes, loose) = envelopes_and_type(&r.document);
+            let (expected, kept) = if live { (vec![vec!["FLUX".to_string()]], vec![]) } else { (vec![], vec![("FLUX".to_string(), false)]) };
+            assert_eq!(envelopes, expected, "{what}: {:?}", r.warnings);
+            assert_eq!(loose, kept, "{what}: {:?}", r.warnings);
+        }
+    }
+}
+
 /// White type in an envelope that draws apart from its drawn art keeps the drawn art too: the
 /// envelope and its drawn art are each drawn on their own, where white shows only on black.
 #[test]

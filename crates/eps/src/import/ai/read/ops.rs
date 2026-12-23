@@ -1484,7 +1484,8 @@ pub(super) fn show_members(n: &mut Node) {
 /// they hold stays as it is; those in `joined` ([`Reader::joined_hidden`]) count as hidden. The
 /// groups and blends in `look` are looked into while all beside them are hidden too, to the depth
 /// the reader nests them; a live envelope's contents show already. A live blend shows its key objects
-/// whether they are hidden or not: what each holds is looked into.
+/// whether they are hidden or not, so what each key of a hidden blend holds is looked into as if the
+/// key were hidden.
 pub(super) fn show_look_members(look: &mut Node, own: &HashMap<NodeId, bool>, joined: &HashSet<NodeId>) {
     let hidden = |n: &Node| !n.visible || joined.contains(&n.id);
     if !hidden(look) || own.contains_key(&look.id) {

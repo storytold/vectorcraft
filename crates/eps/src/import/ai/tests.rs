@@ -14798,19 +14798,41 @@ fn a_hidden_objects_drawn_look_shows_what_it_draws_when_it_is_shown() {
         assert!(matches!(look.kind, NodeKind::Group { .. }) && !look.visible, "{what}: {look:#?}");
         assert_eq!(fills_when_shown(look), expected, "{what}: {look:#?}");
     }
-    // An envelope's source type stays hidden beside the envelope's drawn art.
+}
+
+/// The look an object keeps, shown or hidden, holds an envelope's source type, hidden beside the
+/// envelope's drawn art. An envelope all on `%_` lines is a copy, and the look holds none of it.
+#[test]
+fn a_kept_look_holds_an_envelopes_source_type() {
+    // GUARDS: the look lost the type, which is on `%_` lines, and the words were gone.
+    let red = Color::rgb(1.0, 0.0, 0.0);
     let mesh = straight_mesh(1, 1, (120.0, 60.0));
-    let envelope = envelope_of(&mesh, ENVELOPE_KEYS, &slot_object(3), 2, &envelope_content());
-    let r = read_ok(&layer(&format!("1 Xw\n{}0 Xw\n", kept(&envelope, &own))));
-    let look = &art(&r.doc)[0];
-    assert_eq!(fills_when_shown(look), [red], "{look:#?}");
-    let mut types = vec![];
-    look.walk(&mut |n| {
-        if let Some(Some(story)) = slot_of(n.name.as_deref()) {
-            types.push((story, n.visible));
+    let own = commented(&format!("{}f\n", rect_path(40.0, 20.0, 160.0, 80.0)));
+    // Type whose style is read replaces its look, and isn't a copy on `%_` lines any more.
+    let styled = format!("0 Ae\nu\n{}U\n9 () XW\n{}1 (Blue) XW\n", envelope_content(), slot_object(4));
+    for editing in [false, true] {
+        let envelope = mesh_envelope(&mesh, editing, &slot_object(3), &envelope_content());
+        let two = mesh_envelope(&mesh, editing, &format!("{}{styled}", slot_object(3)), &envelope_content());
+        let copy = format!("{}{}", envelope_content(), hidden_once(&envelope));
+        for (held, held_type) in [(&envelope, vec![(3, false)]), (&two, vec![(3, false), (4, false)]), (&copy, vec![])] {
+            for hidden in [false, true] {
+                let what = format!("editing {editing}, hidden {hidden}, {held_type:?}");
+                let object = format!("0 Ae\nu\n{held}U\n9 () XW\n{own}1 (Unlisted) XW\n");
+                let object = layer(&if hidden { format!("1 Xw\n{object}0 Xw\n") } else { object });
+                let r = read_ok(&format!("{ART_STYLES}{object}"));
+                let look = &art(&r.doc)[0];
+                assert_eq!(look.visible, !hidden, "{what}: {look:#?}");
+                assert_eq!(fills_when_shown(look), [red], "{what}: {look:#?}");
+                let mut types = vec![];
+                look.walk(&mut |n| {
+                    if let Some(Some(story)) = slot_of(n.name.as_deref()) {
+                        types.push((story, n.visible));
+                    }
+                });
+                assert_eq!(types, held_type, "{what}: {look:#?}");
+            }
         }
-    });
-    assert_eq!(types, [(3, false)], "{look:#?}");
+    }
 }
 
 /// A hidden envelope, on its own or in the look a hidden object keeps, opens live where it draws as

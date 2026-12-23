@@ -1750,10 +1750,11 @@ fn closer_first<T>(
 /// page's art in its bounds, when that makes the two look alike → the document and its notes: the
 /// comparison's, and how many objects were replaced on each layer (by name, in the layers' order).
 /// `None` when only edges or type differ, a difference lies outside every object, more than half
-/// of the objects (or more than [`MAX_DIFFERING`]) hold one, one of them holds type or a wrap
-/// object, the page's art can't replace one of them ([`replace_unread`]), the page's type of a text
-/// object that stays is copied into a replacement, or the two still differ. `shown` is the page's
-/// type drawn by the layers' shown text objects and symbol instances. `reflow` as in [`PageView::difference`].
+/// of the objects (or more than [`MAX_DIFFERING`]) hold one, one of them holds a wrap object, or
+/// type other than what the page leaves out of a group (which stays in it, [`undrawn_in`]), the
+/// page's art can't replace one of them ([`replace_unread`]), the page's type of a text object that
+/// stays is copied into a replacement, or the two still differ. `shown` is the page's type drawn by
+/// the layers' shown text objects and symbol instances. `reflow` as in [`PageView::difference`].
 fn keep_differing(
     doc: &Document,
     frame: &Frame<'_>,
@@ -1810,16 +1811,23 @@ fn keep_differing(
     }
     // A replaced wrap object keeps its wrap options, and the area type is wrapped around the page's
     // art that replaces it. An object inside a replaced group can't keep them, so such a group isn't
-    // replaced. Neither is an object that holds type: the page's art that replaces it would hold
-    // type the page draws for other text objects too.
-    let mut wraps = vec![];
+    // replaced.
+    let (mut wraps, mut type_held) = (vec![], BTreeSet::new());
     for id in &targets {
         let node = doc.node(*id)?;
-        let mut held = matches!(node.kind, NodeKind::Text(_));
-        for child in node.children().into_iter().flatten() {
-            child.walk(&mut |n| held |= n.extras().wrap.is_some() || matches!(n.kind, NodeKind::Text(_)));
+        if matches!(node.kind, NodeKind::Text(_)) {
+            return None;
         }
-        if held {
+        let mut wraps_inside = false;
+        for child in node.children().into_iter().flatten() {
+            child.walk(&mut |n| {
+                wraps_inside |= n.extras().wrap.is_some();
+                if matches!(n.kind, NodeKind::Text(_)) {
+                    type_held.insert(n.id);
+                }
+            });
+        }
+        if wraps_inside {
             return None;
         }
         if let Some(wrap) = node.extras().wrap {
@@ -1830,6 +1838,17 @@ fn keep_differing(
     let replace: Vec<(NodeId, Vec<String>)> = targets.iter().map(|id| (*id, vec![])).collect();
     let mut copied = BTreeSet::new();
     replace_unread(&mut kept, frame, &replace, &[], threaded_frames, &mut copied).ok()?;
+    // An object whose type would go isn't replaced: the page's art that replaces it would hold type
+    // the page draws for other text objects too. Type the page leaves out of a group, as an
+    // envelope's hidden source type, stays in the group.
+    if !type_held.is_empty() {
+        kept.walk(|n| {
+            type_held.remove(&n.id);
+        });
+        if !type_held.is_empty() {
+            return None;
+        }
+    }
     // Text objects and symbol instances that stay draw their page type, so copying it would draw it twice.
     if shown.iter().flatten().any(|n| copied.contains(&n.id)) {
         return None;
@@ -4461,11 +4480,10 @@ mod candidate_tests {
         let layer = doc.layers[0].id;
         let square = filled_rect(&mut doc, other, vectorcraft_color::Color::BLACK);
         doc.insert(Some(layer), 0, square).unwrap();
-        // The stand-in holds type, hidden; its drawn art is the two rectangles.
+        // The stand-in holds shown type with no words, which draws nothing; its drawn art is the two
+        // rectangles.
         let style = vectorcraft_doc::CharStyle::default();
-        let mut text =
-            Node::new(doc.alloc_id(), NodeKind::Text(Box::new(vectorcraft_doc::TextObject::point(kurbo::Point::new(12.0, 18.0), "A", style))));
-        text.visible = false;
+        let text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(vectorcraft_doc::TextObject::point(kurbo::Point::new(12.0, 18.0), "", style))));
         let parts = vec![
             Arc::new(filled_rect(&mut doc, a, vectorcraft_color::Color::BLACK)),
             Arc::new(filled_rect(&mut doc, b, vectorcraft_color::Color::BLACK)),
@@ -4531,6 +4549,34 @@ mod candidate_tests {
         };
         assert!(notes.iter().any(|n| n.starts_with(DREW_DIFFERENTLY) && !n.contains("Over")), "{notes:?}");
         assert_eq!(kept.node(unseen), doc.node(unseen), "the object that draws nothing stays as it was");
+    }
+
+    /// A group that holds type is replaced by the page's art where the type is hidden, as an
+    /// envelope's source type is, and the type stays in it. It isn't where the type shows.
+    #[test]
+    fn a_group_with_hidden_type_comes_in_as_the_page_art_and_keeps_the_type() {
+        for shown in [false, true] {
+            let (page, mut doc, over, _) = page_with_a_dot_under_a_square();
+            doc.node_mut(over).unwrap().visible = false;
+            let group = doc.layers[0].children().unwrap().iter().find(|c| matches!(c.kind, NodeKind::Group { .. })).unwrap().id;
+            // Shown type with no words draws nothing.
+            let words = if shown { "" } else { "A" };
+            let style = vectorcraft_doc::CharStyle::default();
+            let text = vectorcraft_doc::TextObject::point(kurbo::Point::new(12.0, 18.0), words, style);
+            let mut text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
+            text.visible = shown;
+            doc.insert(Some(group), 0, text.clone()).unwrap();
+            let frame = frame_of(&page, false);
+            let mut view = PageView::new(&frame);
+            let found = keep_differing(&doc, &frame, &mut view, &BTreeSet::new(), &[], false);
+            if shown {
+                assert!(found.is_none(), "a group with shown type isn't replaced");
+                continue;
+            }
+            let Some((kept, notes)) = found else { panic!("the group comes in as the page's art") };
+            assert!(notes.iter().any(|n| n.starts_with(DREW_DIFFERENTLY)), "{notes:?}");
+            assert_eq!(kept.node(text.id), Some(&text), "the hidden type stays");
+        }
     }
 
     /// The same for an object the page leaves out for another reason: hidden, at 0% opacity itself,

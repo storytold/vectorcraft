@@ -744,7 +744,8 @@ struct Reader<'a> {
     /// How many more slots the [`TypeLeftPlain::beside`] lists of `type_left_plain` may hold in all.
     type_beside: usize,
     /// The text slots in [`Self::hidden_ids`] that came in with an object that replaced or joined its
-    /// drawn look (see [`Self::style_marker`]): the look of an object around them keeps them. They
+    /// drawn look (see [`Self::style_marker`]), in a live blend's keys, or as the source type of an
+    /// envelope with drawn art: the look of an object around them keeps them. They
     /// stay in `hidden_ids`, by which a story also written plainly loses its copy on `%_` lines.
     kept_type: HashSet<NodeId>,
     /// Objects followed by samples of the pen (`(…) Xt n XD`), which aren't read: such an object

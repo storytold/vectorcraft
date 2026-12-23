@@ -1270,6 +1270,9 @@ impl<'a> Reader<'a> {
             return;
         }
         let Some(p) = self.envelopes.pop() else { return };
+        if p.typed {
+            self.keep_envelope_type(p.siblings);
+        }
         let scale = self.space_scale();
         let pages = self.pages_in_doc();
         let drawn = self.frames.last_mut().and_then(|f| {
@@ -1356,6 +1359,24 @@ impl<'a> Reader<'a> {
 }
 
 impl Reader<'_> {
+    /// The source type of the envelope whose drawn art was just read, the slots before that art
+    /// (at `at` in this container), is the envelope's own and not a copy on `%_` lines, unless the
+    /// art is on them too: the look of an object around the envelope keeps it
+    /// ([`Reader::kept_type`]).
+    fn keep_envelope_type(&mut self, at: usize) {
+        let Some(f) = self.frames.last() else { return };
+        if f.children.get(at).is_some_and(|drawn| self.hidden_ids.contains(&drawn.id)) {
+            return;
+        }
+        let before = f.children.get(..at).unwrap_or_default();
+        for slot in before.iter().rev().take_while(|n| is_type_slot(n) && self.own_states.get(&n.id) == Some(&false)) {
+            // The slots before one kept already are kept too.
+            if !self.kept_type.insert(slot.id) {
+                break;
+            }
+        }
+    }
+
     /// An envelope of type `p` whose drawn art was just read (the object at `at` in this container):
     /// it waits for its type to be laid out ([`crate::import::ai::envelope::TypedEnvelope`]), unless
     /// objects the reader couldn't read are in it, or too many already wait. Then it keeps its
