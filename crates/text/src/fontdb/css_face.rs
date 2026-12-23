@@ -262,7 +262,7 @@ impl FontDb {
                         // Remember empty ranges until the next family lookup.
                         file_axes
                             .entry((path.clone(), f.index))
-                            .or_insert_with(|| self.cataloged_axes(path, f.index, f.file_bytes.unwrap_or(0).min(256 << 20)))
+                            .or_insert_with(|| self.cataloged_axes(&f, f.file_bytes.unwrap_or(0).min(256 << 20)))
                             .clone()
                     })
                 } else {
@@ -274,8 +274,10 @@ impl FontDb {
         members
     }
 
-    /// Read axis ranges without loading the font into the database.
-    fn cataloged_axes(&self, path: &std::path::Path, index: u32, max_len: u64) -> Vec<VariationAxis> {
+    /// Read the axis ranges of `face`, a cataloged face, without loading the font into the database.
+    pub(super) fn cataloged_axes(&self, face: &FaceInfo, max_len: u64) -> Vec<VariationAxis> {
+        let Some(path) = &face.path else { return Vec::new() };
+        let index = face.index;
         let mut cache = self.file_axes.lock().unwrap_or_else(|e| e.into_inner());
         let generation = self.catalog.generation();
         if cache.generation != generation {
@@ -283,7 +285,7 @@ impl FontDb {
             cache.generation = generation;
         }
         let cache = &mut cache.ranges;
-        let key = (path.to_path_buf(), index);
+        let key = (path.clone(), index);
         if let Some(ranges) = cache.get(&key) {
             return ranges.clone();
         }
@@ -292,23 +294,18 @@ impl FontDb {
         }
         #[cfg(test)]
         AXIS_FILE_READS.with(|c| c.set(c.get() + 1));
-        let file = self.read_unloaded_file(path, max_len);
-        let ranges = file.faces.iter().find(|face| face.index == index).map_or_else(Vec::new, |face| face.axes());
+        let file = self.read_file_axes(face, max_len);
+        let ranges = file.iter().find(|(i, _)| *i == index).map_or_else(Vec::new, |(_, ranges)| ranges.clone());
         // Retry reads that yield no ranges.
         if !ranges.is_empty() {
             cache.insert(key, ranges.clone());
         }
-        for face in &file.faces {
+        for (i, ranges) in file {
             if cache.len() >= FILE_AXES_MAX {
                 break;
             }
-            if face.index != index
-                && let std::collections::hash_map::Entry::Vacant(entry) = cache.entry((path.to_path_buf(), face.index))
-            {
-                let ranges = face.axes();
-                if !ranges.is_empty() {
-                    entry.insert(ranges);
-                }
+            if i != index && !ranges.is_empty() {
+                cache.entry((path.clone(), i)).or_insert(ranges);
             }
         }
         ranges
@@ -467,12 +464,12 @@ mod tests {
         let path = dir.join("Variable.ttf");
         std::fs::write(&path, &bytes).unwrap();
         let db = FontDb::with_font_dirs(vec![dir.clone()]);
-        let index = db.catalog().styles(VARIABLE_FAMILY).into_iter().find(|face| face.variable).unwrap().index;
+        let face = db.catalog().styles(VARIABLE_FAMILY).into_iter().find(|face| face.variable).unwrap();
         let axes = BTreeMap::from([("wght".to_string(), 650.0)]);
         let reads = || AXIS_FILE_READS.with(std::cell::Cell::get);
         let before = reads();
-        assert!(db.cataloged_axes(&path, index, 1).is_empty());
-        assert!(!db.cataloged_axes(&path, index, bytes.len() as u64).is_empty());
+        assert!(db.cataloged_axes(&face, 1).is_empty());
+        assert!(!db.cataloged_axes(&face, bytes.len() as u64).is_empty());
         assert_eq!(reads(), before + 2);
         let members = db.family_members(VARIABLE_FAMILY, &axes);
         assert!(members.iter().any(|m| matches!(m, Member::Cataloged(_, ranges) if !ranges.is_empty())));

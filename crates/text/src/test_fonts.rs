@@ -264,7 +264,7 @@ fn variable_font_with(family: &str, axis_tag: [u8; 4]) -> Option<Vec<u8>> {
 
 /// [`variable_font`] as family `family`, its default instance's PostScript name `postscript` and
 /// its version `version`.
-fn variable_font_named(family: &str, postscript: &str, version: &str) -> Option<Vec<u8>> {
+pub(crate) fn variable_font_named(family: &str, postscript: &str, version: &str) -> Option<Vec<u8>> {
     variable_font_built(family, postscript, version, *b"wght")
 }
 
