@@ -1252,7 +1252,7 @@ mod shared_outline_tests {
     #[test]
     fn shared_outlines_match_original_pen_for_variable_instances() {
         let db = FontDb::with_font_dirs(vec![]);
-        let Some(bytes) = crate::test_fonts::variable_font() else { return };
+        let bytes = crate::test_fonts::variable_font().expect("the test font is built from a bundled one");
         assert!(db.add_font(bytes) > 0);
         let face = db.face(crate::test_fonts::VARIABLE_FAMILY, "Bold").expect("named instance is registered");
         let f = face.skrifa().expect("font parses");
