@@ -111,6 +111,44 @@ pub fn fit_source_lines(db: &FontDb, t: &mut TextObject, lines: usize) -> bool {
     false
 }
 
+/// Area type that keeps the lines its file laid it out in ([`vectorcraft_doc::SourceLines`]) and is
+/// set in the Every-line Composer: takes the Single-line Composer when that finds more of those
+/// breaks, at least half of them, so that the lines an edit doesn't reach stay where they are.
+/// Whether it did. Its wrap objects and fonts must be settled.
+pub fn take_source_composer(db: &FontDb, t: &mut TextObject) -> bool {
+    use vectorcraft_doc::Composer;
+    let Some(lines) = t.source_lines_in_use() else { return false };
+    if t.para_styles().any(|p| p.composer != Composer::EveryLine) {
+        return false;
+    }
+    let text = t.plain_text();
+    // A line's end without the spaces it wraps at.
+    let ink = |end: usize| text.get(..end).map_or(0, |line| line.trim_end().len());
+    let forced = |end: usize| matches!(text.get(end..).and_then(|rest| rest.chars().next()), None | Some('\n' | '\u{2028}'));
+    let mut wraps: Vec<usize> = lines.ends.iter().map(|&end| ink(end)).filter(|&end| !forced(end)).collect();
+    wraps.dedup();
+    if wraps.is_empty() {
+        return false;
+    }
+    // The room a kept line may run past, since the fonts are as much wider here ([`super::flow`]).
+    let mut probe = t.clone();
+    let TextKind::Area { frame } = &probe.kind else { return false };
+    let slack = frame.bounds().map_or(0.0, |b| b.width()) / probe.area.columns.max(1) as f64 * super::flow::SOURCE_LINE_OVERRUN / 2.0;
+    probe.edit_paras(None, |p| p.right_indent -= slack);
+    let found = |composer| {
+        let laid = layout_with(db, &probe, &LayoutOptions { composer: Some(composer), ..object_options(&probe, false) });
+        laid.lines.iter().filter(|l| wraps.binary_search(&ink(l.end)).is_ok()).count()
+    };
+    let single = found(Composer::SingleLine);
+    if single * 2 < wraps.len() || single <= found(Composer::EveryLine) {
+        return false;
+    }
+    let (ends, hyphens) = (lines.ends.clone(), lines.hyphens.clone());
+    t.edit_paras(None, |p| p.composer = Composer::SingleLine);
+    t.keep_source_lines(ends, hyphens);
+    true
+}
+
 /// The underline and strikethrough bars of `t` laid out as `layout` (#847): per run and line, a
 /// bar from the stretch's first glyph to its last one's advance, placed and sized by the font's
 /// own underline and strikeout metrics through the glyph's transform (so the size, baseline shift
@@ -248,6 +286,15 @@ fn layout_with_measurement(db: &FontDb, t: &TextObject, opts: &LayoutOptions) ->
     // The sizes the fits step and limit are the ones the Character panel shows (`shown`), whatever
     // em size a font height reference sets them at.
     let shown = t;
+    // The lines the type's file laid it out in are its lines at its own size and composer, while
+    // nothing that decides them was edited (`flow` checks that they fit).
+    let current;
+    let t = if t.source_lines.is_some() && (opts.composer.is_some() || opts.fit.min_scale().is_some() || t.source_lines_in_use().is_none()) {
+        current = TextObject { source_lines: None, ..t.clone() };
+        &current
+    } else {
+        t
+    };
     // Keep the verified faces alive throughout fitting and resolve their height references too.
     let file = in_file_fonts(db, t);
     let t = file.as_ref().map_or(t, |(text, _)| text);

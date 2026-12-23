@@ -184,6 +184,78 @@ fn compose_para(
     tolerances.iter().find_map(|&tolerance| compose(sg, &width, &start_credit, &end_credit, &cands, (flex, custom), &params(tolerance)))
 }
 
+/// How far past its room, as a share of the room, a line a file laid out may run and still be kept:
+/// a font a file carries has no kerning, so a line the file filled comes out a little wider here.
+pub(super) const SOURCE_LINE_OVERRUN: f64 = 0.01;
+
+/// How much of its room a line a file laid out may leave after its next word and still be kept: the
+/// rag zone of the every-line composer ([`compose_para`]).
+const SOURCE_LINE_RAG: f64 = 1.0 / 6.0;
+
+/// The breaks of left-to-right paragraph `pr` (glyphs `sg`, the first `marker` its list marker's)
+/// as its file laid it out in `lines`: the glyph each line ends before and whether a hyphen ends
+/// it, as [`compose_para`] gives them. None, so that the paragraph is composed, when the file has no
+/// break in it, a break falls inside a glyph, or the lines don't suit the room there is here: one
+/// runs past it (the type shows in a wider substitute font), or leaves so much of it that its next
+/// word would have fit (an object it wraps round in the file is hidden or was moved).
+fn source_breaks(
+    lines: &vectorcraft_doc::SourceLines,
+    pr: &Range<usize>,
+    marker: usize,
+    sg: &[SGlyph],
+    line_end: &[f64],
+    para: &ParaStyle,
+    pen: &Pen<'_>,
+) -> Option<Vec<(usize, bool)>> {
+    pen.regions?;
+    let kinsoku = KinsokuRules::of(para);
+    let mut out: Vec<(usize, bool)> = vec![];
+    let mut sim = pen.clone();
+    let mut placed = true;
+    for (byte, hyphenated) in lines.within(pr.start, pr.end)? {
+        let from = out.last().map_or(0, |&(end, _)| end);
+        let end = marker + sg.get(marker..)?.partition_point(|g| g.byte < byte);
+        if end <= from || sg.get(end).map_or(pr.end, |g| g.byte) != byte {
+            return None;
+        }
+        out.push((end, hyphenated));
+        // Lines below the frame's bottom have no room to compare with.
+        if !placed {
+            continue;
+        }
+        let m = Metrics::max(sg.get(from..end)?)?;
+        let (ind_l, ind_r) = line_indents(para, from == 0, false);
+        let word = word_width(sg, from, line_end, kinsoku, para.burasagari);
+        let Some((baseline, x0, x1, _)) = sim.place(m, ind_l, ind_r, word) else {
+            placed = false;
+            continue;
+        };
+        sim.settled(baseline, m);
+        sim.pending = 0.0;
+        let room = x1 - x0 - ind_l - ind_r;
+        let mut trimmed = end;
+        while trimmed > from && sg.get(trimmed - 1).is_some_and(|g| g.is_space() || g.ch == '\u{2028}') {
+            trimmed -= 1;
+        }
+        let drawn: Vec<usize> = (from..trimmed).collect();
+        let trim = trimmed.checked_sub(1).filter(|_| !hyphenated).map(|k| (k, line_end.get(k).copied().unwrap_or(0.0)));
+        let width = drawn_width(sg, &drawn, &para.tabs, para.tab_interval(), ind_l, trim);
+        let hyphen = if hyphenated { sg.get(end - 1).map_or(0.0, |g| hyphen_glyph(g).adv) } else { 0.0 };
+        if width + hyphen > room * (1.0 + SOURCE_LINE_OVERRUN) + EPS {
+            return None;
+        }
+        let forced = sg.get(end - 1).is_some_and(|g| g.ch == '\u{2028}');
+        if end < sg.len() && !forced {
+            let spaces: f64 = sg.get(trimmed..end)?.iter().map(|g| g.adv).sum();
+            let next = word_width(sg, end, line_end, kinsoku, para.burasagari);
+            if width + spaces + next < room * (1.0 - SOURCE_LINE_RAG) {
+                return None;
+            }
+        }
+    }
+    Some(out)
+}
+
 /// The list marker of each of the paragraphs `paras` of `t` (None for none): bullets, and numbers
 /// counted per level through consecutive list paragraphs from [`TextObject::list_counts`], as
 /// [`vectorcraft_doc::text::ParaList::next_marker`] counts them.
@@ -406,7 +478,12 @@ fn prepare_paragraph<'a, 'text>(
     } else {
         vec![]
     };
-    let composed = compose_para(cx, &sg, &flex, custom_pairs.as_deref(), &line_end, para, pen, rtl, continued);
+    let kept = if rtl || continued || cx.vertical || custom_pairs.is_some() || bidi.as_ref().is_some_and(|b| b.has_rtl()) {
+        None
+    } else {
+        t.source_lines.as_ref().and_then(|lines| source_breaks(lines, &pr, marker, &sg, &line_end, para, pen))
+    };
+    let composed = kept.or_else(|| compose_para(cx, &sg, &flex, custom_pairs.as_deref(), &line_end, para, pen, rtl, continued));
     // Hyphenation options: the Hyphenation Zone applies with the Single-line Composer, and the
     // Hyphen Limit counts the lines in a row that end with a hyphen.
     let zone = if cx.opts.composer.unwrap_or(para.composer).is_single_line() { para.hyphenation.zone } else { 0.0 };

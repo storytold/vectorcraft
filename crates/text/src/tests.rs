@@ -749,6 +749,109 @@ fn area_alignment_and_justify() {
     assert!((l.lines[0].x1 - frame.x1).abs() < 1e-6);
 }
 
+/// Area type in a frame `width` wide that keeps the lines `ends` and `hyphens` of its file.
+fn from_file(width: f64, ends: Vec<usize>, hyphens: Vec<usize>) -> TextObject {
+    let mut t = area(LOREM, style(12.0), Rect::new(0.0, 0.0, width, 400.0), Justify::Left);
+    t.keep_source_lines(ends, hyphens);
+    t
+}
+
+fn line_ends(t: &TextObject) -> Vec<usize> {
+    layout(db(), t).lines.iter().map(|l| l.end).collect()
+}
+
+/// Type breaks its lines where its file did until what decides them is edited. The breaks here are
+/// those of a frame a little narrower, which this frame's own aren't.
+#[test]
+fn area_type_keeps_its_files_lines_until_they_are_edited() {
+    let source = line_ends(&from_file(200.0, vec![], vec![]));
+    let own = line_ends(&from_file(212.0, vec![], vec![]));
+    assert_ne!(source, own, "the frames compose the text alike: the test needs other widths");
+    let t = from_file(212.0, source.clone(), vec![]);
+    assert_eq!(line_ends(&t), source);
+    // The document's copy of it does too.
+    let saved: TextObject = serde_json::from_str(&serde_json::to_string(&t).unwrap()).unwrap();
+    assert_eq!(line_ends(&saved), source);
+    // Its colour, its place and a deeper frame leave its lines alone, and its scale takes them along.
+    let mut painted = t.clone();
+    let tail = painted.runs[0].text.split_off(20);
+    let mut red = painted.runs[0].clone();
+    red.text = tail;
+    red.style.fill = vectorcraft_doc::color::Paint::None;
+    red.style.underline = true;
+    painted.runs.push(red);
+    painted.kind = TextKind::Area { frame: PathData::from_bezpath(&Rect::new(30.0, 40.0, 242.0, 700.0).to_path(0.1)) };
+    assert_eq!(line_ends(&painted), source);
+    let mut scaled = t.clone();
+    scaled.xf = Affine::scale(3.0);
+    assert!(scaled.scale_text_attributes());
+    assert_eq!(line_ends(&scaled), source);
+    // Its text, its tracking and its frame's width don't.
+    let mut typed = t.clone();
+    typed.runs[0].text.push('!');
+    assert!(typed.source_lines_in_use().is_none());
+    let mut tracked = t.clone();
+    tracked.runs[0].style.tracking = 5.0;
+    assert!(tracked.source_lines_in_use().is_none());
+    let mut wider = t.clone();
+    wider.kind = TextKind::Area { frame: PathData::from_bezpath(&Rect::new(0.0, 0.0, 216.0, 400.0).to_path(0.1)) };
+    assert_eq!(line_ends(&wider), line_ends(&from_file(216.0, vec![], vec![])));
+}
+
+/// A word the file splits is split there, with a hyphen, wherever our own hyphenation would.
+#[test]
+fn a_word_a_file_hyphenates_is_split_where_the_file_splits_it() {
+    let own = line_ends(&from_file(200.0, vec![], vec![]));
+    // Two letters of the second line's first word go up to the first line.
+    let word = LOREM[own[0]..].len() - LOREM[own[0]..].trim_start().len();
+    let split = own[0] + word + 2;
+    let mut ends = own;
+    ends[0] = split;
+    let first_line = |hyphens| {
+        let mut t = from_file(218.0, vec![], vec![]);
+        t.para.hyphenate = false;
+        t.keep_source_lines(ends.clone(), hyphens);
+        let line = &layout(db(), &t).lines[0];
+        (line.end, line.x1)
+    };
+    let ((end, with_hyphen), (plain_end, plain)) = (first_line(vec![split]), first_line(vec![]));
+    assert_eq!((end, plain_end), (split, split));
+    assert!(with_hyphen > plain, "a hyphen is drawn after it");
+}
+
+/// Lines that don't suit the room there is aren't kept: too wide for it (a wider font stands in), or
+/// so short that the next word fits (the object they wrapped round is gone), or not the text's.
+#[test]
+fn a_files_lines_that_do_not_suit_the_frame_are_composed_again() {
+    let own = |width| line_ends(&from_file(width, vec![], vec![]));
+    for (width, of) in [(120.0, 200.0), (300.0, 150.0)] {
+        assert_eq!(line_ends(&from_file(width, own(of), vec![])), own(width), "{width}");
+    }
+    for bad in [vec![0, 0, 5], vec![40, 20], vec![usize::MAX], vec![9999, 3]] {
+        assert_eq!(line_ends(&from_file(200.0, bad.clone(), bad)).last(), Some(&LOREM.len()));
+    }
+}
+
+/// Type whose file broke it line by line takes the Single-line Composer and keeps the file's lines;
+/// type the Every-line Composer breaks as the file did stays as it is.
+#[test]
+fn type_from_a_file_takes_the_composer_that_finds_its_lines() {
+    let with = |width: f64, composer| {
+        let mut t = from_file(width, vec![], vec![]);
+        t.para.composer = composer;
+        line_ends(&t)
+    };
+    let (width, single) = (150..260)
+        .map(|w| (f64::from(w), with(f64::from(w), Composer::SingleLine)))
+        .find(|(w, single)| *single != with(*w, Composer::EveryLine))
+        .expect("a width the composers differ at");
+    let mut t = from_file(width, single.clone(), vec![]);
+    assert!(take_source_composer(db(), &mut t));
+    assert_eq!((t.para.composer, line_ends(&t)), (Composer::SingleLine, single));
+    let mut t = from_file(width, with(width, Composer::EveryLine), vec![]);
+    assert!(!take_source_composer(db(), &mut t) && t.para.composer == Composer::EveryLine);
+}
+
 /// A source that sets a last line whose descent passes its frame's bottom: the frame grows from its
 /// bottom by its lines' deepest descent plus 0.05 pt, so that line shows, and only as many lines as
 /// the source has.
