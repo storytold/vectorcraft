@@ -420,12 +420,7 @@ pub(crate) fn may_switch(app: &mut VectorcraftApp) -> bool {
     {
         return false;
     }
-    !edit_in_progress(app)
-}
-
-fn edit_in_progress(app: &VectorcraftApp) -> bool {
-    let s = &app.session;
-    s.in_interaction() || (s.tool_busy() && s.pointer_held())
+    !crate::canvas::edit_in_progress(app)
 }
 
 /// Replays queued activations in order and returns whether the active document may still change.
@@ -583,11 +578,6 @@ pub(crate) fn shown(app: &mut VectorcraftApp) -> Option<Shown> {
     // These questions hold pending reads in `may_switch`. Give them the dialog slot even
     // while another read is pending, or progress and the question wait for each other.
     if !app.queued_profile_opens.is_empty() || !app.ui.text_opens.is_empty() || crate::dialogs::missing_fonts::waiting(app) {
-        return None;
-    }
-    // The pending job waits for the edit to finish. The modal progress window would block the
-    // input that finishes the edit.
-    if edit_in_progress(app) {
         return None;
     }
     let pending = app.opening.pending.iter().filter(|p| !p.hidden).map(|p| (&p.label, p.started, p.pages.counts()));

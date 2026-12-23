@@ -562,11 +562,6 @@ fn read_on_lane(
     done
 }
 
-fn edit_in_progress(app: &VectorcraftApp) -> bool {
-    let session = &app.session;
-    session.in_interaction() || (session.tool_busy() && session.pointer_held())
-}
-
 /// Place the files that are ready (each frame), in the order they were started: a file read
 /// sooner than one started before it waits for that one. Not while a dialog is open, an
 /// interaction is open, or a tool is busy with a drag of its own (the place cursor's) while the
@@ -601,7 +596,7 @@ pub fn poll(app: &mut VectorcraftApp) {
                 Err(TryRecvError::Disconnected) => Some(Err("the file stopped being read (please report this bug)".to_string())),
             };
         }
-        if app.asking_dialog_open() || edit_in_progress(app) {
+        if app.asking_dialog_open() || crate::canvas::edit_in_progress(app) {
             let paste = app.placing.pending.first().filter(|p| p.paste && p.ready.as_ref().is_some_and(pastes)).map(|p| format!("{}…", p.label));
             if paste.is_some_and(|label| app.ui.status == label) {
                 app.status(WAITING);
@@ -1290,10 +1285,6 @@ pub fn any_shown(app: &VectorcraftApp) -> bool {
 
 /// The progress window's entry for the first file being read for Place; it can only be cancelled.
 pub(crate) fn shown(app: &VectorcraftApp) -> Option<Shown> {
-    // A ready placement waits for the edit. Its modal would block the input that ends the edit.
-    if edit_in_progress(app) {
-        return None;
-    }
     let waiting: Vec<&Pending> = app.placing.pending.iter().filter(|p| !p.paste && !p.hidden).collect();
     let first = *waiting.first()?;
     let more = waiting.len() - 1;
