@@ -2754,7 +2754,7 @@ filters are listed in `warnings`. Undisplayed objects (`display:none`) come back
 and reflected or repeated gradients (`spreadMethod`) import as gradients that repeat or reflect (see Spread under Examples). `<image>` files (relative links are
 found in the SVG's folder; only files on this computer or the SVG's network share are read, and pasted SVG reads only
 absolute paths) stay linked images (see Linked images); SVG files and `data:` SVGs become art; a file that
-can't be read becomes a placeholder in its box, named in `warnings` and `missingLinks`.
+can't be read becomes a placeholder in its box, named in `warnings` and, in `document.open`'s reply, in `missingLinks`.
 
 Native files: `run_command document.save {compress: true}` writes a gzip-compressed `.vectorcraft` (the
 `useCompression` preference makes that the default for saves; compressed files open like any other, told apart by
