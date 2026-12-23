@@ -1408,16 +1408,27 @@ fn use_pattern(s: &mut Session, data: &Value, stroke: bool, only: bool) -> Resul
     let current = s.doc()?.doc.clone();
     let mut found = super::patternlib::probe_import(&current, &doc, &name, &clip, &Default::default())?;
     // A pattern the document does not hold under its stored name is used under the name the document
-    // has it by, such as one the item had before, else it comes in under the item's name. A step
-    // recorded before items were named has no name.
+    // has it by, such as one the item had before, else it comes in under the item's name. One with
+    // the item's colors goes before one linked to the document's own. A step recorded before items
+    // were named has no name.
     let item = data.get("name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty());
+    let stored = current.pattern(&super::patternlib::imported_name(&found.2, &name)).is_some();
     if let Some(item) = item
-        && current.pattern(&super::patternlib::imported_name(&found.2, &name)).is_none()
+        && (!stored || found.2.merged > 0)
     {
-        let held = current.patterns.iter().find(|p| super::patternlib::holds_pattern_as(&current, &doc, &name, &p.name));
+        let held: Vec<(&str, usize)> = current
+            .patterns
+            .iter()
+            .filter_map(|p| super::patternlib::reuse_as(&current, &doc, &name, &p.name).map(|i| (p.name.as_str(), i.merged)))
+            .collect();
+        let own = held.iter().find(|(_, merged)| *merged == 0);
         // Of the item's document's swatches only those it brings count: it has the default ones too.
         let taken = |n: &str| n != name && (doc.pattern(n).is_some() || clip.swatches.iter().any(|w| w.name == n));
-        let new = held.map_or_else(|| unique(item, taken), |p| p.name.clone());
+        let new = match own.or_else(|| held.first()) {
+            Some((held, _)) if own.is_some() || !stored => held.to_string(),
+            _ if stored => name.clone(),
+            _ => unique(item, taken),
+        };
         if new != name {
             super::patternlib::rename_pattern(&mut doc, &name, &new);
             name = new;

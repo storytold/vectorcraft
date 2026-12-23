@@ -702,6 +702,71 @@ fn a_pattern_item_keeps_its_global_color_when_the_document_has_that_name_in_anot
     assert_eq!(names(&s, "Ink"), ["Ink"]);
 }
 
+/// Library with the pattern "Dots", whose tile is filled with the global blue "Ink", renamed
+/// "Spots"; a rectangle painted with the pattern is on the clipboard → the library's id.
+fn renamed_ink_dots(s: &mut Session) -> String {
+    let lib = run(s, "library.create", json!({}))["id"].as_str().unwrap().to_string();
+    run(s, "swatch.new", json!({"name": "Ink", "color": "#0000ff", "global": true}));
+    let dot = run(s, "shape.ellipse", json!({"x": 0, "y": 0, "width": 10, "height": 10}))["id"].clone();
+    run(s, "paint.setFill", json!({"swatch": "Ink", "ids": [dot]}));
+    make_pattern(s, &dot, "Dots");
+    let a = run(s, "shape.rectangle", json!({"x": 50, "y": 50, "width": 40, "height": 40}))["id"].clone();
+    run(s, "paint.setFill", json!({"swatch": "Dots", "ids": [a]}));
+    run(s, "select.set", json!({"ids": [a]}));
+    run(s, "library.add", json!({"library": lib, "kind": "fillPattern"}));
+    run(s, "library.renameItem", json!({"library": lib, "kind": "fillPattern", "item": "Dots", "name": "Spots"}));
+    run(s, "edit.copy", json!({}));
+    lib
+}
+
+/// A document holding a renamed item's pattern twice, with the item's color and, as Merge pastes
+/// it, with the document's, paints with the one that has the item's color.
+#[test]
+fn a_renamed_pattern_item_uses_the_pattern_with_its_own_color_first() {
+    let mut s = session();
+    let lib = renamed_ink_dots(&mut s);
+    let item = json!({"library": lib, "kind": "fillPattern", "item": "Spots"});
+    run(&mut s, "file.new", json!({"width": 300, "height": 300}));
+    run(&mut s, "swatch.new", json!({"name": "Ink", "color": "#ff0000", "global": true}));
+    assert_eq!(run(&mut s, "library.use", item.clone())["pattern"], "Spots");
+    run(&mut s, "edit.paste", json!({"swatchConflict": "merge"}));
+    assert_eq!(pattern_names(&s), ["Dots", "Spots"]);
+    assert_eq!(run(&mut s, "library.use", item)["pattern"], "Spots");
+    assert_eq!(pattern_names(&s), ["Dots", "Spots"]);
+}
+
+/// A pattern whose global color was changed in the document is still used by its item after the
+/// item is renamed again.
+#[test]
+fn a_pattern_item_renamed_again_uses_its_pattern_with_an_edited_color() {
+    let mut s = session();
+    let lib = renamed_ink_dots(&mut s);
+    run(&mut s, "file.new", json!({"width": 300, "height": 300}));
+    run(&mut s, "library.use", json!({"library": lib, "kind": "fillPattern", "item": "Spots"}));
+    run(&mut s, "swatch.edit", json!({"name": "Ink", "color": "#ff0000"}));
+    run(&mut s, "library.renameItem", json!({"library": lib, "kind": "fillPattern", "item": "Spots", "name": "Blobs"}));
+    let r = run(&mut s, "library.use", json!({"library": lib, "kind": "fillPattern", "item": "Blobs"}));
+    assert_eq!(r["pattern"], "Spots");
+    assert_eq!(pattern_names(&s), ["Spots"]);
+    let inks = s.doc().unwrap().doc.swatches_iter().filter(|w| w.name.starts_with("Ink")).count();
+    assert_eq!(inks, 1, "no second color is added");
+}
+
+/// Two patterns with the same art and look on different spot inks are two library items.
+#[test]
+fn patterns_on_different_spot_inks_are_different_items() {
+    let mut s = session();
+    let lib = run(&mut s, "library.create", json!({}))["id"].as_str().unwrap().to_string();
+    for (ink, name) in [("Varnish", "Dots A"), ("Varnish 2", "Dots B")] {
+        run(&mut s, "swatch.new", json!({"name": ink, "color": "#0000ff", "spot": true}));
+        let dot = run(&mut s, "shape.ellipse", json!({"x": 0, "y": 0, "width": 10, "height": 10}))["id"].clone();
+        run(&mut s, "paint.setFill", json!({"swatch": ink, "ids": [dot]}));
+        make_pattern(&mut s, &dot, name);
+        let r = run(&mut s, "library.add", json!({"library": lib, "kind": "fillPattern", "swatch": name}));
+        assert_eq!((r["name"].as_str(), r["existing"].as_bool()), (Some(name), Some(false)));
+    }
+}
+
 /// A pattern pasted with Merge whose art uses a tint of a global color is reused by its pattern
 /// item after the tint swatch is deleted: the tint swatch comes back and no copy of the pattern is
 /// added.

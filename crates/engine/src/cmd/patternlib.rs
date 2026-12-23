@@ -203,20 +203,27 @@ pub(crate) fn rename_pattern(d: &mut Document, old: &str, new: &str) {
     super::patterncmds::rename_pattern_uses(d, old, new);
 }
 
-/// Whether pattern `held` of `d` is pattern `name` of `lib`, whatever ids the objects of each have:
-/// importing it into `d` under the name `held` uses that pattern, adds nothing and merges no color.
-pub(crate) fn holds_pattern_as(d: &Document, lib: &Document, name: &str, held: &str) -> bool {
-    let (Some(ours), Some(def)) = (d.pattern(held), lib.pattern(name)) else { return false };
+/// What importing pattern `name` of `lib` into `d` under the name `held` does, when it uses pattern
+/// `held` of `d`.
+pub(crate) fn reuse_as(d: &Document, lib: &Document, name: &str, held: &str) -> Option<Imported> {
+    let (ours, def) = (d.pattern(held)?, lib.pattern(name)?);
     let bare = |p: &PatternDef| PatternDef { name: String::new(), art: vec![], ..p.clone() };
     if ours.art.len() != def.art.len() || bare(ours) != bare(def) || (held != name && lib.pattern(held).is_some()) {
-        return false;
+        return None;
     }
     let mut lib = lib.clone();
     if held != name {
         rename_pattern(&mut lib, name, held);
     }
-    probe_import(d, &lib, held, &gather(&lib, held), &Reserved::default())
-        .is_ok_and(|(_, _, imported)| imported.added == 0 && imported.merged == 0 && imported_name(&imported, held) == held)
+    let (_, _, imported) = probe_import(d, &lib, held, &gather(&lib, held), &Reserved::default()).ok()?;
+    (imported_name(&imported, held) == held).then_some(imported)
+}
+
+/// Whether pattern `held` of `d` is pattern `name` of `lib` but for its name and the ids of its
+/// objects: importing it uses that pattern, adds nothing, merges no color and links nothing under
+/// another name (a spot swatch of another name is another ink).
+pub(crate) fn holds_pattern_as(d: &Document, lib: &Document, name: &str, held: &str) -> bool {
+    reuse_as(d, lib, name, held).is_some_and(|i| i.added == 0 && i.merged == 0 && i.renamed.is_empty())
 }
 
 /// Whether `d` has a pattern that importing pattern `name` of `lib` can reuse: one under that name
