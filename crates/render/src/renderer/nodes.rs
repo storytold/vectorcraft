@@ -274,8 +274,8 @@ impl Renderer {
                     }
                 }
                 // A group with a Pathfinder effect also takes in the effect's result, which can draw past
-                // its members: Add takes the art a clip hides, Outline strokes the edges of filled paths,
-                // and a placed document's file art can reach past its box.
+                // its members: Outline strokes the edges of filled paths, and a placed document's file art
+                // can reach past its box.
                 if effects::has_pathfinder(a) {
                     if patch.is_some_and(|f| {
                         children.iter().any(|child| child.visible && subtree_needs_three_d_bounds(symbols, child)) && f.reject_patch()

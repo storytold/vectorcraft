@@ -184,10 +184,10 @@ fn a_pathfinder_outline_reaches_past_a_fill_only_rectangle_on_every_side() {
 }
 
 #[test]
-fn a_view_of_only_the_art_a_clip_hides_draws_a_pathfinder_result_made_from_it() {
+fn a_pathfinder_result_leaves_out_the_art_a_nested_clip_group_hides() {
     // A group whose Add effect unites a clip group: the clipping path covers x 0 to 50 and the art
-    // it clips x 0 to 100. Add takes every member, the hidden art included, so the result covers
-    // x 0 to 100. The view shows x 60 to 100, only the art the clip hides.
+    // it clips x 0 to 100. Add takes what the clip shows, so the result covers x 0 to 50. The view
+    // shows x 60 to 100, only the art the clip hides.
     let shadow = vectorcraft_doc::Effect {
         id: "stylize.dropShadow".into(),
         params: serde_json::json!({"x": 0, "y": 6, "blur": 0, "opacity": 100}),
@@ -213,25 +213,37 @@ fn a_view_of_only_the_art_a_clip_hides_draws_a_pathfinder_result_made_from_it() 
         d.insert(Some(l), 0, top).unwrap();
         let what = if outer.is_some() { "in a group with a Drop Shadow" } else { "on its own" };
         let whole = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &RenderOptions::default());
-        assert_eq!(whole.pixel(80, 50), BLACK, "the whole canvas draws the result over the hidden art ({what})");
+        assert_eq!(whole.pixel(25, 50), BLACK, "the result covers what the clip shows ({what})");
+        assert_eq!(whole.pixel(80, 50), CLEAR, "the result leaves out the hidden art ({what})");
         let r = Renderer::new().render(&d, 40, 100, Affine::translate((-60.0, 0.0)), &RenderOptions::default());
-        assert_eq!(r.pixel(20, 50), BLACK, "x 80, where only the result over the hidden art shows ({what})");
+        assert_eq!(r.pixel(20, 50), CLEAR, "x 80, in a view of only the hidden art ({what})");
         let top = d.layers[0].children().unwrap()[0].clone();
         let symbols = d.symbol_boxes();
-        let reaches = |b: Option<Rect>| b.is_some_and(|b| b.x1 >= 100.0);
-        assert!(reaches(painted_bounds(&d, &top)), "the painted bounds take in the result ({what}): {:?}", painted_bounds(&d, &top));
-        assert!(reaches(effect_bounds(&symbols, &top)), "the effect bounds take in the result ({what}): {:?}", effect_bounds(&symbols, &top));
+        let holds = |b: Option<Rect>| b.is_some_and(|b| b.x0 < 1.0 && b.x1 > 49.0 && b.x1 < 80.0);
+        assert!(holds(painted_bounds(&d, &top)), "the painted bounds hold the result ({what}): {:?}", painted_bounds(&d, &top));
+        assert!(holds(effect_bounds(&symbols, &top)), "the effect bounds hold the result ({what}): {:?}", effect_bounds(&symbols, &top));
         let layer = d.layers[0].clone();
-        assert!(reaches(Renderer::new().effect_bounds(&symbols, &layer)), "a renderer's effect bounds take in the result ({what})");
+        assert!(holds(Renderer::new().effect_bounds(&symbols, &layer)), "a renderer's effect bounds hold the result ({what})");
     }
 }
 
-/// A group whose Add effect unites a clip group: the clipping path covers x 0 to 50 and the black
-/// art it clips x 0 to `width`, so the result covers x 0 to `width`.
-fn add_over_clip(d: &mut Document, width: f64) -> Node {
+/// A clipping layer of `members` whose clipping path covers x 0 to 50, with a Divide effect of its
+/// own. The canvas draws the pieces that the effect makes without the clip, so an operation around
+/// the layer takes them past the clip too.
+fn divided_clipping_layer(d: &mut Document, members: Vec<Arc<Node>>) -> Node {
     let clip = Node::path(d.alloc_id(), rect(Rect::new(0.0, 0.0, 50.0, 100.0)), Appearance::basic(Paint::None, Paint::None, 0.0));
+    let mut layer = Node::layer(d.alloc_id(), "Clipped", vectorcraft_doc::LayerColor::Preset(1));
+    *layer.children_mut().unwrap() = std::iter::once(Arc::new(clip)).chain(members).collect();
+    layer.set_clips(true);
+    layer.appearance.effects.push(vectorcraft_doc::Effect { id: "pathfinder.divide".into(), params: serde_json::json!({}), visible: true });
+    layer
+}
+
+/// A group whose Add effect unites a [`divided_clipping_layer`] of black art that covers x 0 to
+/// `width`, so the result covers x 0 to `width`.
+fn add_over_clip(d: &mut Document, width: f64) -> Node {
     let art = Node::path(d.alloc_id(), rect(Rect::new(0.0, 0.0, width, 100.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
-    let clipped = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(art)], clip: true });
+    let clipped = divided_clipping_layer(d, vec![Arc::new(art)]);
     let mut united = Node::group(d.alloc_id(), vec![Arc::new(clipped)]);
     united.appearance.effects.push(vectorcraft_doc::Effect { id: "pathfinder.add".into(), params: serde_json::json!({}), visible: true });
     united
@@ -275,13 +287,13 @@ fn rasterize_and_export_bounds_take_in_a_pathfinder_result_past_a_clip() {
     let top = d.layers[0].children().unwrap()[0].clone();
     let symbols = d.symbol_boxes();
     let drawn = crate::bounds::drawn_bounds(&d, &top);
-    assert!(reaches(drawn), "Rasterize's bounds take in the result over the hidden art: {drawn:?}");
+    assert!(reaches(drawn), "Rasterize's bounds take in the result past the clip: {drawn:?}");
     let exported = crate::encode::drawn_bounds(&symbols, &top);
     assert!(reaches(exported), "an export's bounds of the group take in the result: {exported:?}");
     let art = crate::encode::art_bounds(&d);
     assert!(reaches(art), "an export's art bounds take in the result: {art:?}");
 
-    // The same Add effect on a layer that holds the clip group.
+    // The same Add effect on a layer that holds the clipping layer.
     let mut d = Document::new(100.0, 100.0);
     let NodeKind::Group { children, .. } = add_over_clip(&mut d, 100.0).kind else { panic!("a group") };
     let l = d.layers[0].id;
@@ -292,7 +304,7 @@ fn rasterize_and_export_bounds_take_in_a_pathfinder_result_past_a_clip() {
         visible: true,
     });
     let whole = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &RenderOptions::default());
-    assert_eq!(whole.pixel(80, 50), BLACK, "the layer's result draws over the hidden art");
+    assert_eq!(whole.pixel(80, 50), BLACK, "the layer's result draws past the clip");
     let art = crate::encode::art_bounds(&d);
     assert!(reaches(art), "an export's art bounds take in the layer's result: {art:?}");
     let on = Renderer::new().art_bounds_on(&d, Rect::new(0.0, 0.0, 100.0, 100.0));
@@ -306,8 +318,7 @@ fn rasterize_and_export_bounds_take_in_a_pathfinder_result_past_a_symbols_clip()
     let right = art.geometric_bounds().unwrap().x1;
     d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Wide".into(), art: Arc::new(art) });
     let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Wide".into(), xf: Affine::IDENTITY });
-    let clip = Node::path(d.alloc_id(), rect(Rect::new(0.0, 0.0, 50.0, 100.0)), Appearance::basic(Paint::None, Paint::None, 0.0));
-    let clipped = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(instance)], clip: true });
+    let clipped = divided_clipping_layer(&mut d, vec![Arc::new(instance)]);
     let mut united = Node::group(d.alloc_id(), vec![Arc::new(clipped)]);
     united.appearance.effects.push(vectorcraft_doc::Effect { id: "pathfinder.add".into(), params: serde_json::json!({}), visible: true });
     let l = d.layers[0].id;

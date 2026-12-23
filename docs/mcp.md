@@ -11327,7 +11327,12 @@ without a fill are behind those with one, so that a stroke does not replace the 
 take the color of the nested group's fill, not its opacity and blend mode: a face has those of the object in front,
 and is opaque in Normal mode where that fill is in front on a shape of its own, which an effect gives it as above.
 Trap also traps the shapes that such a fill paints.
-Crop still cuts to the frontmost member. A nested clipping group is painted in its clipping path, and the art of
+Crop still cuts to the frontmost member. A nested clipping group or clipping layer takes part, in these effects and in
+a compound shape, as what its clipping path shows of its members, and takes part without area when the path shows
+nothing of them. A fill of the clipping path takes part behind the members, a stroke of it adds no area, and a clipping
+path without a fill is no shape of its own. A clipping layer with a Pathfinder effect of its own takes part without its
+clip: as all the shapes that the effect leaves, or with Trap as all its members. Making a compound shape takes the paint
+of the frontmost shape that such a group shows. A nested clipping group is painted in its clipping path, and the art of
 a symbol instance is not painted. An unplaced gradient spans the whole nested group. The area of a compound shape takes
 only the paths of a member group without a Pathfinder effect, not where such a fill paints. The region that a clipping
 path with a Pathfinder effect clips to takes only the members' shapes too, so with `removeUnpainted` it leaves out the

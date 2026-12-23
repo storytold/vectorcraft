@@ -2849,6 +2849,250 @@ fn a_nested_clipping_groups_own_fill_takes_part_in_its_clipping_path() {
     }
 }
 
+/// A clip group of `members` behind the clipping path `clip`.
+fn clip_group(id: u64, clip: Arc<Node>, members: Vec<Arc<Node>>) -> Node {
+    let children = std::iter::once(clip).chain(members).collect();
+    Node::new(NodeId(id), NodeKind::Group { children, clip: true })
+}
+
+/// A clip group whose unpainted clipping path, 0 to 10, shows the part from 5 to 10 of a black square
+/// from 5 to 15.
+fn half_shown() -> Node {
+    clip_group(11, bare_sq(4, 0.0), vec![sq(5, 5.0, Color::BLACK)])
+}
+
+/// A nested clip group or clipping layer takes part in a Pathfinder effect as the part of its
+/// members that its clipping path shows, at any depth of plain groups. Its clipping path is no shape
+/// of its own.
+#[test]
+fn a_nested_clip_group_takes_part_as_what_its_clip_shows() {
+    let mut layer = Node::layer(NodeId(11), "Clipped", vectorcraft_doc::LayerColor::Preset(1));
+    layer.children_mut().unwrap().clone_from(half_shown().children().unwrap());
+    layer.set_clips(true);
+    let members = [half_shown(), layer, Node::group(NodeId(12), vec![Arc::new(half_shown())])];
+    // The black square from 8 to 18 shares the part from 8 to 10 with what the clip shows.
+    for (op, want) in [("pathfinder.add", 130.0), ("pathfinder.subtract", 80.0), ("pathfinder.intersect", 20.0), ("pathfinder.exclude", 110.0)] {
+        for member in &members {
+            let (got, bounds) = combined(vec![sq(1, 8.0, Color::BLACK), Arc::new(member.clone())], op);
+            assert!((got - want).abs() < 0.01, "{op}: {got}, not {want}");
+            assert!(bounds.is_some_and(|b| b.x0 > 4.99 && b.x1 < 18.01), "{op}: {bounds:?}");
+        }
+    }
+}
+
+/// A clip group in a nested clip group shows what both clipping paths show.
+#[test]
+fn a_clip_group_in_a_nested_clip_group_takes_part_as_what_both_clips_show() {
+    // The inner clipping path covers 5 to 15 and the outer one 0 to 10. The square covers 8 to 18.
+    let inner = clip_group(12, bare_sq(6, 5.0), vec![sq(5, 8.0, Color::BLACK)]);
+    let (got, bounds) = combined(vec![Arc::new(clip_group(11, bare_sq(4, 0.0), vec![Arc::new(inner)]))], "pathfinder.add");
+    assert!((got - 20.0).abs() < 0.01, "{got}");
+    let b = bounds.unwrap();
+    assert!((b.x0 - 8.0).abs() < 0.01 && (b.x1 - 10.0).abs() < 0.01, "{b:?}");
+}
+
+/// A nested clip group whose clipping path shows nothing of its members takes part as a shape without
+/// area.
+#[test]
+fn a_nested_clip_group_that_shows_nothing_takes_part_without_area() {
+    let hidden = || Arc::new(clip_group(11, bare_sq(4, 0.0), vec![sq(5, 30.0, Color::BLACK)]));
+    let square = || sq(1, 0.0, Color::BLACK);
+    for (members, op, want) in [
+        (vec![square(), hidden()], "pathfinder.add", 100.0),
+        (vec![square(), hidden()], "pathfinder.subtract", 100.0),
+        (vec![hidden(), square()], "pathfinder.subtract", 0.0),
+        (vec![square(), hidden()], "pathfinder.intersect", 0.0),
+        (vec![square(), hidden()], "pathfinder.divide", 100.0),
+    ] {
+        let (got, _) = combined(members, op);
+        assert!((got - want).abs() < 0.01, "{op}: {got}, not {want}");
+    }
+}
+
+/// The result takes its paint from the frontmost member that a nested clip group shows, not from one
+/// that it hides.
+#[test]
+fn the_art_a_nested_clip_group_hides_gives_a_pathfinder_result_no_paint() {
+    let green = Color::rgb(0.0, 1.0, 0.0);
+    let clipped = clip_group(11, bare_sq(4, 0.0), vec![sq(5, 5.0, green), sq(6, 30.0, Color::rgb(1.0, 0.0, 0.0))]);
+    let g = with_effect(Node::group(NodeId(10), vec![Arc::new(clipped)]), effect("pathfinder.add", serde_json::json!({})));
+    let out = pathfinder_children(None, &g, None).unwrap();
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert_eq!(out[0].appearance.fill_paint().color(), Some(green));
+    assert!((area(&out[0]) - 50.0).abs() < 0.01, "{out:?}");
+}
+
+/// The fill of a nested clip group's clipping path takes part behind the members, as the canvas
+/// draws it. A stroke of the clipping path adds no area.
+#[test]
+fn the_fill_of_a_nested_clip_groups_clipping_path_takes_part_behind_its_members() {
+    let (green, red) = (Color::rgb(0.0, 1.0, 0.0), Color::rgb(1.0, 0.0, 0.0));
+    let stroked = Arc::new(with_black_stroke((*bare_sq(4, 0.0)).clone()));
+    for (clip, behind) in [(sq(4, 0.0, green), 50.0), (stroked, 0.0), (bare_sq(4, 0.0), 0.0)] {
+        let got = painted_pieces(clip_group(11, clip, vec![sq(5, 5.0, red)]));
+        let of = |color: Color| -> f64 { got.iter().filter(|(c, _)| *c == color).map(|(_, a)| a).sum() };
+        assert!((of(green) - behind).abs() < 0.01, "{got:?}");
+        assert!((of(red) - 50.0).abs() < 0.01, "{got:?}");
+        let total: f64 = got.iter().map(|(_, a)| a).sum();
+        assert!((total - behind - 50.0).abs() < 0.01, "{got:?}");
+    }
+}
+
+/// The area of a compound shape takes a clip group among its members as what its clip shows.
+#[test]
+fn a_compound_shape_takes_a_clip_group_as_what_its_clip_shows() {
+    for (mode, want) in [(ShapeMode::Add, 130.0), (ShapeMode::Subtract, 80.0), (ShapeMode::Intersect, 20.0), (ShapeMode::Exclude, 110.0)] {
+        let mut clipped = half_shown();
+        clipped.extras_mut().shape_mode = mode;
+        let mut g = Node::group(NodeId(10), vec![sq(1, 8.0, Color::BLACK), Arc::new(clipped)]);
+        g.extras_mut().compound_shape = true;
+        let got = po::area(&compound_shape_area(None, &g, None).unwrap(), FillRule::NonZero).abs();
+        assert!((got - want).abs() < 0.01, "{mode:?}: {got}, not {want}");
+    }
+}
+
+/// Divide cuts along the parts of an open contour that a nested clip group shows. The other
+/// operations take the part that is shown of the area the contour fills.
+#[test]
+fn an_open_contour_in_a_nested_clip_group_is_cut_to_the_parts_its_clip_shows() {
+    // Two lines across the clipping path, 0 to 10, joined to the right of it.
+    let line = [(-5.0, 2.0), (15.0, 2.0), (15.0, 8.0), (-5.0, 8.0)].map(|(x, y)| Point::new(x, y));
+    let line =
+        Node::path(NodeId(5), PathData::single(SubPath::polyline(&line, false)), Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0));
+    let clipped = clip_group(11, bare_sq(4, 0.0), vec![Arc::new(line)]);
+    let shown = |lines: bool| {
+        let mut out = vec![];
+        leaves(None, &clipped, None, &SymbolNodes::default(), Some(&OwnPaint { lines, ..Default::default() }), &mut out);
+        assert_eq!(out.len(), 1, "{out:?}");
+        out.remove(0)
+    };
+    let cut = shown(true);
+    let parts = &cut.path_data().unwrap().subpaths;
+    assert_eq!(parts.len(), 2, "{parts:?}");
+    for (part, y) in parts.iter().zip([2.0, 8.0]) {
+        assert!(!part.closed, "{part:?}");
+        let b = PathData::single(part.clone()).bounds().unwrap();
+        assert!(b.x0.abs() < 0.01 && (b.x1 - 10.0).abs() < 0.01 && (b.y0 - y).abs() < 0.01 && (b.y1 - y).abs() < 0.01, "{b:?}");
+    }
+    assert!((area(&shown(false)) - 60.0).abs() < 0.01);
+}
+
+/// A straight line in a nested clip group is cut to the part its clip shows in every operation, as it
+/// has no area: Outline outlines that part, and Add takes the line's paint as in a plain group. So is
+/// a line that is closed back to its start.
+#[test]
+fn a_straight_line_in_a_nested_clip_group_is_cut_as_a_line() {
+    for closed in [false, true] {
+        let line = PathData::single(SubPath::polyline(&[Point::new(-5.0, 5.0), Point::new(15.0, 5.0)], closed));
+        let line = Node::path(NodeId(6), line, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0));
+        let clipped = clip_group(11, bare_sq(4, 0.0), vec![sq(5, 5.0, Color::rgb(1.0, 0.0, 0.0)), Arc::new(line)]);
+        let shown = operands(&clipped, None);
+        assert_eq!(shown.len(), 2, "closed {closed}: {shown:?}");
+        let b = shown[1].geometric_bounds().unwrap();
+        assert!(b.x0.abs() < 0.01 && (b.x1 - 10.0).abs() < 0.01 && b.height() < 0.01, "closed {closed}: {b:?}");
+        let around = with_effect(Node::group(NodeId(10), vec![Arc::new(clipped)]), effect("pathfinder.add", serde_json::json!({})));
+        let united = pathfinder_children(None, &around, None).unwrap();
+        assert_eq!(united.len(), 1, "closed {closed}: {united:?}");
+        assert_eq!(united[0].id, NodeId(6), "closed {closed}: {united:?}");
+    }
+}
+
+/// A nested operation on a clip group of an image alone takes no part, as its clipping path is no
+/// shape without a fill. With a fill, the operation leaves that shape.
+#[test]
+fn a_nested_operation_on_a_clipped_image_takes_part_only_with_a_filled_clipping_path() {
+    let image = vectorcraft_doc::ImageObject {
+        key: "k".into(),
+        width: 10,
+        height: 10,
+        xf: craft_geom::Affine::IDENTITY,
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let image = Arc::new(Node::new(NodeId(5), NodeKind::Image(Box::new(image))));
+    // The clipping path covers 5 to 15 and shares the half from 5 to 10 with the square.
+    for (clip, want) in [(bare_sq(4, 5.0), 100.0), (sq(4, 5.0, Color::BLACK), 50.0)] {
+        let clipped = clip_group(11, clip, vec![image.clone()]);
+        let nested = with_effect(Node::group(NodeId(12), vec![Arc::new(clipped)]), effect("pathfinder.add", serde_json::json!({})));
+        let (got, _) = combined(vec![sq(1, 0.0, Color::BLACK), Arc::new(nested)], "pathfinder.intersect");
+        assert!((got - want).abs() < 0.01, "{got}, not {want}");
+    }
+}
+
+/// A gradient fitted to a member of a nested clip group stays where the member has it when the clip
+/// shows a part of the member.
+#[test]
+fn a_nested_clip_group_keeps_a_fitted_gradient_where_its_member_has_it() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+    let stops = vec![GradientStop::new(0.0, Color::rgb(1.0, 0.0, 0.0)), GradientStop::new(1.0, Color::rgb(0.0, 0.0, 1.0))];
+    let mut member = (*sq(5, 5.0, Color::BLACK)).clone();
+    member.appearance.set_fill(Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops)))));
+    let mut placed = member.clone();
+    placed.pin_gradients();
+    let shown = operands(&clip_group(11, bare_sq(4, 0.0), vec![Arc::new(member)]), None);
+    assert_eq!(shown.len(), 1, "{shown:?}");
+    assert!((area(&shown[0]) - 50.0).abs() < 0.01, "{shown:?}");
+    assert_eq!(shown[0].appearance.fill_paint(), placed.appearance.fill_paint());
+}
+
+/// The effects that the painted fills of a member share reshape the member before a nested clip group
+/// cuts it, as on the canvas.
+#[test]
+fn a_nested_clip_group_cuts_a_member_as_its_fills_effect_draws_it() {
+    let moved = sq_with_fill_effect(5, -20.0, effect("distort.transform", serde_json::json!({"moveH": 25})));
+    let (got, bounds) = combined(vec![Arc::new(clip_group(11, bare_sq(4, 0.0), vec![moved]))], "pathfinder.add");
+    assert!((got - 50.0).abs() < 0.01, "{got}");
+    let b = bounds.unwrap();
+    assert!((b.x0 - 5.0).abs() < 0.01 && (b.x1 - 10.0).abs() < 0.01, "{b:?}");
+}
+
+/// A nested clipping layer with a Pathfinder effect of its own takes part as all the shapes that
+/// effect leaves, which the canvas draws without the layer's clip, and with Trap as all its members.
+#[test]
+fn a_nested_clipping_layers_own_pathfinder_result_takes_part_whole() {
+    let mut layer = Node::layer(NodeId(11), "Clipped", vectorcraft_doc::LayerColor::Preset(1));
+    layer.children_mut().unwrap().clone_from(half_shown().children().unwrap());
+    layer.set_clips(true);
+    for op in ["pathfinder.add", "pathfinder.divide", crate::trap::TRAP] {
+        let (got, _) = combined(vec![Arc::new(with_effect(layer.clone(), effect(op, serde_json::json!({}))))], "pathfinder.add");
+        assert!((got - 150.0).abs() < 0.01, "{op}: {got}");
+    }
+}
+
+/// A member that no part of a clipping path's outline is near takes part whole inside the path and
+/// without area outside it, and its segments do not count in the operation's budget. The clipping
+/// path here has a notch at its upper right, which is outside it but within its bounds.
+#[test]
+fn a_member_clear_of_a_nested_clips_outline_is_not_cut() {
+    let clip = Node::path(
+        NodeId(4),
+        PathData::from_bezpath(&craft_geom::BezPath::from_svg("M0 0 H50 V50 H100 V100 H0 Z").unwrap()),
+        Appearance { items: vec![], ..Default::default() },
+    );
+    for (x, y, shown) in [(10.0, 10.0, 100.0), (70.0, 10.0, 0.0), (45.0, 10.0, 50.0)] {
+        let member = Node::path(NodeId(5), shapes::rectangle(Rect::new(x, y, x + 10.0, y + 10.0)), Appearance::default());
+        let nodes = SymbolNodes::default();
+        let before = nodes.left();
+        let mut out = vec![];
+        leaves(None, &clip_group(11, Arc::new(clip.clone()), vec![Arc::new(member)]), None, &nodes, Some(&OwnPaint::default()), &mut out);
+        let got: f64 = out.iter().filter(|l| !has_no_points(l)).map(area).sum();
+        assert!((got - shown).abs() < 0.01, "{x}: {got}");
+        assert_eq!(nodes.left() < before, shown == 50.0, "{x}: only the member that the outline crosses counts");
+    }
+}
+
+/// Past the budget of an operation, the members of a nested clip group stay whole.
+#[test]
+fn a_nested_clip_group_past_the_budget_keeps_its_members_whole() {
+    let nodes = SymbolNodes::default();
+    nodes.spend();
+    let mut out = vec![];
+    leaves(None, &half_shown(), None, &nodes, Some(&OwnPaint::default()), &mut out);
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert!((area(&out[0]) - 100.0).abs() < 0.01, "{out:?}");
+}
+
 /// `n` with one 2 pt stroke of its own, in black.
 fn with_black_stroke(mut n: Node) -> Node {
     n.appearance.items = vec![AppearanceItem::Stroke(vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::BLACK), 2.0))];

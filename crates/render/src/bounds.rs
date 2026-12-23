@@ -62,8 +62,8 @@ pub(crate) fn effect_bounds_with(
                 .skip(usize::from(n.extras().shaper.is_some()))
                 .fold(None, |acc, c| craft_geom::union_opt(acc, effect_bounds_with(symbols, c, Some(c), renderer.as_deref_mut())));
             // A group with a Pathfinder effect also takes in the effect's result, which can draw past
-            // its members: Add takes the art a clip hides, Outline strokes the edges of filled paths,
-            // and a placed document's file art can reach past its box.
+            // its members: Outline strokes the edges of filled paths, and a placed document's file art
+            // can reach past its box.
             if crate::effects::has_pathfinder(n) {
                 let items = match (renderer.as_deref_mut(), held) {
                     (Some(r), Some(a)) => r.live_expanded(symbols, a, true),

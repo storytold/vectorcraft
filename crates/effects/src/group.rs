@@ -7,7 +7,8 @@
 //! strokes share reshape it first, and a nested group or compound shape with a Pathfinder effect
 //! takes part as the shapes that effect leaves. The fills and strokes of a nested group or layer
 //! take part on the shapes that they paint on the canvas, below or above the members as its contents
-//! slot says. The result replaces the children at render time; each
+//! slot says. A nested clip group takes part as what its clipping path shows of its members, with the
+//! fill of a painted clipping path behind them. The result replaces the children at render time; each
 //! result keeps the appearance of the object whose paint it takes. Trap ([`crate::trap`]) keeps the
 //! children and adds its traps above them.
 //!
@@ -24,7 +25,8 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use craft_geom::{FillRule, PathData, Rect, SubPath};
+use craft_geom::{FillRule, ParamCurve, PathData, Rect, Shape, SubPath};
+use craft_pathops::addons::pathtools;
 use craft_pathops::{self as po, PathfinderOp};
 use serde_json::Value;
 use vectorcraft_doc::color::{BlendMode, Color, Paint};
@@ -82,7 +84,7 @@ pub const PATHFINDER_OPTIONS_DOC: &str = options_doc!();
 /// What a Pathfinder effect combines, as a literal for `concat!`.
 macro_rules! members_doc {
     () => {
-        " (groups and layers: live Pathfinder over the members, each reshaped first by its own geometry effects and by those all its painted fills and strokes share, and a nested group or compound shape with a Pathfinder effect as the shapes that effect leaves; a nested group's own fills and strokes take part where they paint: on its members' paths before the members' own effects)"
+        " (groups and layers: live Pathfinder over the members, each reshaped first by its own geometry effects and by those all its painted fills and strokes share, and a nested group or compound shape with a Pathfinder effect as the shapes that effect leaves; a nested group's own fills and strokes take part where they paint: on its members' paths before the members' own effects; a nested clip group takes part as what its clipping path shows of its members, with the fill of a painted clipping path behind them)"
     };
 }
 
@@ -164,10 +166,11 @@ pub type OutlineHook<'a> = &'a dyn Fn(&Node) -> Option<Node>;
 /// back to front: a compound shape as its area, a blend, an envelope or an object with a warp as
 /// the art it draws, a group, layer or compound shape with a Pathfinder effect as the shapes the
 /// operation leaves, and type and symbol instances as their art through `hook`. The fills and strokes
-/// of a group or layer take part only inside a nested Pathfinder effect. Past
+/// of a group or layer take part only inside a nested Pathfinder effect. The members of a clip group
+/// or clipping layer inside `n`, or of `n` itself, are cut to what its clipping path shows. Past
 /// [`SYMBOL_ART_MAX_NODES`](crate::SYMBOL_ART_MAX_NODES) objects of symbol art, further
-/// instances add nothing. The swatches and patterns that live-effect plug-ins painting their
-/// pieces name are looked up in `doc` ([`shape_art`]).
+/// instances add nothing and further clipped members stay whole. The swatches and patterns that
+/// live-effect plug-ins painting their pieces name are looked up in `doc` ([`shape_art`]).
 pub fn member_leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>) -> Vec<Node> {
     let mut out = vec![];
     leaves(doc, n, hook, &SymbolNodes::default(), None, &mut out);
@@ -239,8 +242,20 @@ fn leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &S
             Some(art) => out.push(art),
             None => {
                 let first = out.len();
-                for c in children {
-                    leaves(doc, c, hook, nodes, paint, out);
+                // The canvas draws a clipping layer with a Pathfinder effect, Trap included, without its
+                // clip.
+                if n.clips() && !has_pathfinder(n) {
+                    clipped_leaves(doc, n, hook, nodes, paint, out);
+                } else {
+                    // The parts of a clipping type drawn beside its clip group add only their fills.
+                    let clip = crate::reshape::painted_clip_inner(n).and_then(|inner| inner.children()?.first()).map(|clip| clip.id);
+                    for c in children {
+                        if clip == Some(c.id) {
+                            filled_leaves(doc, c, hook, nodes, out);
+                        } else {
+                            leaves(doc, c, hook, nodes, paint, out);
+                        }
+                    }
                 }
                 if let Some(paint) = paint
                     && has_own_paint(n)
@@ -285,6 +300,200 @@ fn leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &S
     }
 }
 
+/// The [`leaves`] of `n`, a clip group or clipping layer: those of its members cut to the region that
+/// its clipping path clips to ([`crate::clip::clip_outline`]), above the ones of a clipping path that
+/// paints a fill. The clipping path is no shape of its own otherwise, as a stroke adds no area. When
+/// the clip shows nothing of the members, they take part as one [`empty_operand`].
+fn clipped_leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes, paint: Option<&OwnPaint>, out: &mut Vec<Node>) {
+    let Some((clip, rest)) = n.children().and_then(|ch| ch.split_first()) else { return };
+    let first = out.len();
+    if fills(clip) {
+        filled_leaves(doc, clip, hook, nodes, out);
+    }
+    let members = out.len();
+    for c in rest {
+        leaves(doc, c, hook, nodes, paint, out);
+    }
+    let takes_part = |l: &Node| !has_no_points(l) || is_empty_operand(l);
+    if !out.iter().skip(members).any(takes_part) {
+        return;
+    }
+    let region = ClipRegion::of(clip);
+    for l in out.iter_mut().skip(members) {
+        cut_to_clip(doc, l, &region, nodes, paint);
+    }
+    if out.iter().skip(first).all(has_no_points) {
+        out.truncate(first);
+        if let Some(paint) = paint {
+            paint.order.set(paint.take_order(first));
+        }
+        out.push(empty_operand(n));
+    }
+}
+
+/// Add the [`leaves`] of `n`, a clipping path or a part of one, that a fill paints.
+fn filled_leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes, out: &mut Vec<Node>) {
+    let mut lv = vec![];
+    leaves(doc, n, hook, nodes, None, &mut lv);
+    out.extend(lv.into_iter().filter(|l| top_painting_fill(&l.appearance).is_some()));
+}
+
+/// The region a clipping path clips to, for [`cut_to_clip`].
+struct ClipRegion {
+    path: PathData,
+    rule: FillRule,
+    /// Its bounds, `None` when it clips by nothing.
+    bounds: Option<Rect>,
+    /// Is it an upright rectangle, which shows a path inside its bounds whole?
+    upright: bool,
+    /// The bounds of each segment of `path`.
+    segments: Vec<Rect>,
+    /// `path`, for the tests of a point in it.
+    outline: craft_geom::BezPath,
+    /// Are all its coordinates finite?
+    finite: bool,
+}
+
+/// Is every coordinate of `p` finite?
+fn is_finite(p: &PathData) -> bool {
+    p.subpaths.iter().flat_map(|sp| &sp.anchors).all(|a| [a.p, a.h_in, a.h_out].iter().all(|q| q.is_finite()))
+}
+
+impl ClipRegion {
+    fn of(clip: &Node) -> Self {
+        let (mut path, rule) = crate::clip::clip_outline(clip).map(|(bp, rule)| (PathData::from_bezpath(&bp), rule)).unwrap_or_default();
+        path.subpaths.iter_mut().for_each(close_outline);
+        let bounds = path.bounds();
+        let upright = matches!(path.subpaths.as_slice(), [sp] if sp.segment_count() == 4 && (0..4).all(|i| sp.segment_is_line(i)))
+            && bounds.is_some_and(|b| (path.subpaths[0].area().abs() - b.area()).abs() <= 1e-9 * b.area());
+        let segments = path.subpaths.iter().flat_map(|sp| (0..sp.segment_count()).map(|i| sp.segment(i).bounding_box())).collect();
+        let (outline, finite) = (path.to_bezpath(), is_finite(&path));
+        ClipRegion { path, rule, bounds, upright, segments, outline, finite }
+    }
+
+    /// What one pass over the outline counts for in the budget of an operation: far less than cutting
+    /// a path to it.
+    fn pass(&self) -> usize {
+        self.segments.len() / 16
+    }
+}
+
+/// How closely the paths that [`cut_to_clip`] gives follow the ones it cuts, in points: the finest
+/// precision of a Pathfinder effect.
+const CLIP_PRECISION: f64 = *PATHFINDER_EFFECT_PRECISION.start();
+
+/// Cut `l`, one of [`leaves`], to what `region` shows of it, or leave it without points when that is
+/// nothing. With `paint`, the effects that its fills and strokes share reshape it first
+/// ([`shaped_leaf`]), and a gradient fitted to `l` stays where it is. A contour is cut as a line when it
+/// encloses no area, as a straight line does, or when it is open and [`OwnPaint::lines`] is set, and as
+/// the area it fills otherwise. The segments of `l` and of the region count in `nodes` when they can
+/// cross, and so does each pass over the region's outline. `l` stays whole past that budget or that of
+/// the effects, which stops the operation, and when a coordinate is not finite.
+fn cut_to_clip(doc: Option<&Document>, l: &mut Node, region: &ClipRegion, nodes: &SymbolNodes, paint: Option<&OwnPaint>) {
+    if let Some(paint) = paint
+        && reshapes(&l.appearance.items)
+    {
+        let mut count = paint.segments.get();
+        *l = shaped_leaf(doc, l.clone(), &mut count);
+        paint.segments.set(count);
+        // Past that budget the effects are still on `l`.
+        if count > PATHFINDER_MAX_SEGMENTS {
+            return nodes.spend();
+        }
+    }
+    let Some((path, rule)) = geometry(l) else { return };
+    let Some(bounds) = path.bounds().filter(|_| region.finite && is_finite(&path)) else { return };
+    let within = region.bounds.filter(|b| b.overlaps(bounds));
+    if region.upright && within.is_some_and(|b| b.contains_rect(bounds)) {
+        return;
+    }
+    if within.is_some() && !nodes.charge_count(region.pass() as u64) {
+        return;
+    }
+    // Where no segment of the region's outline is within its bounds, `l` is inside or outside as a whole.
+    let near = if within.is_some() { region.segments.iter().filter(|b| b.overlaps(bounds)).count() } else { 0 };
+    if within.is_some() && near == 0 && craft_geom::hit::fill_contains(&region.outline, region.rule, bounds.center()) {
+        return;
+    }
+    let mut shown = vec![];
+    if near > 0 {
+        let segments: usize = path.subpaths.iter().map(SubPath::segment_count).sum();
+        if !nodes.charge_count((segments + near) as u64) {
+            return;
+        }
+        let lines = paint.is_some_and(|paint| paint.lines);
+        // An area that can't be measured counts as an area.
+        let flat = |sp: &SubPath| {
+            if sp.closed && sp.area().abs() > CLIP_PRECISION * CLIP_PRECISION {
+                return false;
+            }
+            let mut sp = sp.clone();
+            sp.closed = true;
+            po::try_area(&PathData::single(sp), rule).is_ok_and(|a| a <= 0.0)
+        };
+        let (drawn, areas): (Vec<SubPath>, Vec<SubPath>) = path.subpaths.into_iter().partition(|sp| (lines && !sp.closed) || flat(sp));
+        if !areas.is_empty() {
+            match po::try_boolean(&PathData::new(areas), rule, &region.path, region.rule, po::BoolOp::Intersect, CLIP_PRECISION) {
+                Ok(area) => shown = area.subpaths,
+                Err(_) => return nodes.spend(),
+            }
+        }
+        for mut sp in drawn {
+            if !nodes.charge_count(region.pass() as u64) {
+                return;
+            }
+            // A closed line is cut with the segment that closes it.
+            if std::mem::take(&mut sp.closed)
+                && let Some(&start) = sp.anchors.first()
+            {
+                sp.anchors.push(start);
+            }
+            match line_inside(sp, region) {
+                Some(parts) => shown.extend(parts),
+                None => return nodes.spend(),
+            }
+        }
+    }
+    let shown = PathData::new(shown);
+    let kept = |b: Rect| [b.x0 - bounds.x0, b.y0 - bounds.y0, b.x1 - bounds.x1, b.y1 - bounds.y1].iter().all(|d| d.abs() <= CLIP_PRECISION);
+    if paint.is_some() && !shown.bounds().is_some_and(kept) {
+        l.pin_gradients();
+    }
+    l.kind = NodeKind::Path { path: shown, rule: FillRule::NonZero, live: None, clipping: false, guide: false };
+}
+
+/// The children of `n` that can take part in an operation around it: all but the clipping path of a
+/// clip group or clipping layer when it has no fill ([`clipped_leaves`]).
+fn taking_part(n: &Node) -> impl Iterator<Item = &Arc<Node>> {
+    let children = n.children().map(Vec::as_slice).unwrap_or_default();
+    let unfilled = n.clips() && !has_pathfinder(n) && children.first().is_some_and(|clip| !fills(clip));
+    children.iter().skip(usize::from(unfilled))
+}
+
+/// Does `clip`, the clipping path of a clip group, paint a fill?
+fn fills(clip: &Node) -> bool {
+    let paint = clip.clip_paint();
+    paint.fill.is_some() || paint.background.is_some()
+}
+
+/// The parts of the open contour `sp` inside `region`. `None` when they cross too often to tell.
+fn line_inside(sp: SubPath, region: &ClipRegion) -> Option<Vec<SubPath>> {
+    let line = PathData::single(sp);
+    let places: Vec<(usize, f64)> = pathtools::crossings_on(&line, &[&region.path])?.into_iter().map(|(_, segment, t)| (segment, t)).collect();
+    let (sp, cuts) = pathtools::insert_at(line.subpaths.first()?, &places);
+    // Every part between two crossings is inside or outside as a whole.
+    let inside = |part: &SubPath| {
+        let segments = part.segment_count();
+        segments > 0 && craft_geom::hit::fill_contains(&region.outline, region.rule, part.segment(segments / 2).eval(0.5))
+    };
+    let parts: Vec<bool> = sp.cut_at(&cuts).iter().map(inside).collect();
+    // Cut only where the contour enters or leaves the region.
+    let end = sp.anchors.len().saturating_sub(1);
+    let turns = cuts.into_iter().filter(|&i| i > 0 && i < end).zip(parts.windows(2)).filter(|(_, w)| w[0] != w[1]).map(|(i, _)| i).collect();
+    let starts_inside = *parts.first()?;
+    Some(sp.cut_at(&turns).into_iter().enumerate().filter(|(i, _)| (i % 2 == 0) == starts_inside).map(|(_, part)| part).collect())
+}
+
 /// Has a fill or stroke of `items` a visible geometry effect?
 fn reshapes(items: &[AppearanceItem]) -> bool {
     items.iter().any(|i| i.effects().iter().any(|e| e.visible && crate::is_geometry(&e.id)))
@@ -305,6 +514,8 @@ struct OwnPaint {
     /// the objects, whatever paints them: larger is further to the front, and 0 is a path that
     /// `add_own_paint` added.
     order: Cell<Vec<usize>>,
+    /// Does the operation cut along open contours, as Divide does, instead of the areas they fill?
+    lines: bool,
 }
 
 impl OwnPaint {
@@ -599,9 +810,9 @@ fn has_visible_geometry(doc: Option<&Document>, n: &Node, hook: Option<OutlineHo
             // One that a limit leaves as it is has no paths.
             !matches!(art.kind, NodeKind::Mesh(_) | NodeKind::PlacedDocument(_)) && has_visible_geometry(doc, &art, None, nodes, true)
         }
-        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
+        NodeKind::Group { .. } | NodeKind::Layer { .. } => {
             let outlined = outlined || (!operates(n) && crate::has_geometry(&n.appearance.effects));
-            children.iter().any(|c| has_visible_geometry(doc, c, hook, nodes, outlined))
+            taking_part(n).any(|c| has_visible_geometry(doc, c, hook, nodes, outlined))
         }
         NodeKind::Blend { children, .. } | NodeKind::Envelope { content: children, .. } => {
             children.iter().any(|c| has_visible_geometry(doc, c, hook, nodes, true))
@@ -620,7 +831,7 @@ fn holds_operation(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, 
     (operates(n) && has_visible_geometry(doc, n, hook, nodes, false))
         || match &n.kind {
             NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) => {
-                n.children().is_some_and(|ch| ch.iter().any(|c| holds_operation(doc, c, hook, nodes)))
+                taking_part(n).any(|c| holds_operation(doc, c, hook, nodes))
             }
             _ => false,
         }
@@ -652,6 +863,10 @@ fn operated(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: 
     };
     m.appearance.effects.retain(|e| !is_pathfinder(&e.id));
     *m.children_mut()? = pieces;
+    // The canvas draws the shapes of a clipping layer without its clip, and none is a clipping path.
+    if let NodeKind::Layer { clip, .. } = &mut m.kind {
+        *clip = false;
+    }
     // The area is art now: taken again, it is no compound shape of its own.
     if n.is_compound_shape() {
         m.extras_mut().compound_shape = false;
@@ -1321,7 +1536,7 @@ fn pathfinder_pieces(
             matches!(op, PathfinderOp::Unite | PathfinderOp::MinusFront | PathfinderOp::Intersect | PathfinderOp::Exclude | PathfinderOp::MinusBack);
         let own = SymbolNodes::default();
         let nodes = shared.unwrap_or(&own);
-        let (mut segments, paint) = (0, OwnPaint::default());
+        let (mut segments, paint) = (0, OwnPaint { lines: op == PathfinderOp::Divide, ..Default::default() });
         // The leaves of each member, and their places in the order of the objects.
         let (mut all, mut orders): (Vec<Vec<Node>>, Vec<Vec<usize>>) = (vec![], vec![]);
         for c in &stack {

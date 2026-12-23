@@ -207,9 +207,8 @@ fn a_group_is_culled_by_its_members_brush_art() {
     }
 }
 
-/// Add takes the part of a brushed path a clip hides. Its result is culled with room for the full
-/// path's brush art, while effect bounds reach the full path without that room, also through a
-/// renderer.
+/// Add takes the part of a brushed path that a nested clip group shows. Its result is culled with
+/// room for brush art, while effect bounds reach that part without the room, also through a renderer.
 #[test]
 fn a_pathfinder_result_is_culled_by_its_brush_art_and_its_effect_bounds_leave_none() {
     let mut d = document();
@@ -223,19 +222,20 @@ fn a_pathfinder_result_is_culled_by_its_brush_art_and_its_effect_bounds_leave_no
     if let NodeKind::Path { clipping, .. } = &mut clip.kind {
         *clipping = true;
     }
-    let clipped = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(member.clone())], clip: true });
+    let clipped = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(member)], clip: true });
     let mut g = Node::group(d.alloc_id(), vec![Arc::new(clipped)]);
     g.appearance.effects = vec![Effect { id: "pathfinder.add".into(), params: json!({}), visible: true }];
     let d = with(d, g);
     let g = d.layers[0].children().unwrap()[0].clone();
     let symbols = d.symbol_boxes();
-    let own = crate::brush_fx::cull_bounds(&symbols, &member).unwrap();
+    // The room for the brush art of a 1 pt stroke is `16 × 1 + 8` pt.
+    let shown = craft_geom::Rect::new(0.0, 40.0, 10.0, 60.0);
+    let own = shown.inflate(24.0, 24.0);
     let painted = crate::painted_bounds(&d, &g);
     assert!(painted.is_some_and(|b| b.union(own) == b), "{painted:?} holds {own:?}");
     let effect = crate::effect_bounds(&symbols, &g);
     assert!(effect.is_some_and(|b| b.x0 > -1.0 && b.x1 < 21.0), "{effect:?}");
-    let geometry = member.geometric_bounds().unwrap();
-    assert!(effect.is_some_and(|b| b.union(geometry) == b), "{effect:?} holds the full path: {geometry:?}");
+    assert!(effect.is_some_and(|b| b.union(shown) == b), "{effect:?} holds the part that the clip shows: {shown:?}");
     assert_eq!(Renderer::new().effect_bounds(&symbols, &g), effect);
 }
 

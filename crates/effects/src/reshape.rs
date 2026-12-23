@@ -1465,11 +1465,18 @@ impl SymbolNodes {
         self.charge_count(art.count_with_masks() as u64)
     }
 
-    fn charge_count(&self, count: u64) -> bool {
+    /// [`Self::charge`] for `count` objects, or as many segments that the clip groups of an operation
+    /// compare.
+    pub(crate) fn charge_count(&self, count: u64) -> bool {
         let total = self.0.get().saturating_add(count);
         let fits = total <= SYMBOL_ART_MAX_NODES;
         self.0.set(if fits { total } else { u64::MAX });
         fits
+    }
+
+    /// Refuse all further art, as when a count passes [`SYMBOL_ART_MAX_NODES`].
+    pub(crate) fn spend(&self) {
+        self.0.set(u64::MAX);
     }
 
     /// Has some symbol art been left out for passing [`SYMBOL_ART_MAX_NODES`]?
