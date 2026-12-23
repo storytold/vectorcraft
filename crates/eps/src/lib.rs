@@ -73,8 +73,29 @@ use vectorcraft_doc::Document;
 
 #[cfg(any(test, feature = "work-count"))]
 std::thread_local! {
+    static AI_LIMITS: std::cell::Cell<Option<(u64, u64)>> = const { std::cell::Cell::new(None) };
+    static AI_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Included EPS files parsed by open checks on this thread.
     pub(crate) static INCLUDED_EPS_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Run an import with small decoded-byte allowances so tests need no multi-GiB allocation.
+#[cfg(any(test, feature = "work-count"))]
+pub fn with_ai_decode_limits<T>(ordinary: u64, ceiling: u64, run: impl FnOnce() -> T) -> T {
+    struct Restore(Option<(u64, u64)>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            AI_LIMITS.set(self.0);
+        }
+    }
+    let _restore = Restore(AI_LIMITS.replace(Some((ordinary, ceiling))));
+    run()
+}
+
+/// Attempts to decode an editing copy on this thread, including failed attempts.
+#[cfg(any(test, feature = "work-count"))]
+pub fn ai_decodes() -> usize {
+    AI_DECODES.get()
 }
 
 /// Included EPS files parsed by open checks on this thread, for tests that count work instead of timing it.
