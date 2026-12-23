@@ -415,6 +415,7 @@ fn refresh_after_edit(
     // and its art as snapped before anything measures them.
     cmd::refresh_symbol_variants(before, doc);
     let current = Arc::make_mut(doc);
+    cmd::drop_unused_variants(current);
     // Pixel-aligned objects the edit changed go back on the pixel grid.
     let mut snapped = cmd::refresh_pixel_aligned(before, current);
     // Color masks of images whose own pixels the edit replaced are made for the new ones.

@@ -1,14 +1,14 @@
 //! Replace Symbol on a symbol instance nested in a dynamic symbol's art, for one instance of the
 //! dynamic symbol: that instance draws a variant of the symbol ([`vectorcraft_doc::SymbolVariant`]).
 //! This module makes the variants and keeps their art as the base symbol has it with the replacements
-//! in it. Replace, Reset, Break Link, Clear and Cut drop the variants no instance draws.
+//! in it, and every edit drops the variants nothing draws.
 
 use std::collections::BTreeSet;
 use std::hash::{Hash as _, Hasher as _};
 
 use vectorcraft_doc::{SymbolSwap, SymbolVariant, symbol_overrides};
 
-use super::symbols::{art_symbols, selected_instances};
+use super::symbols::{art_symbols, rename_graphics, selected_instances};
 use super::{
     Affine, Arc, Document, EngineError, Node, NodeId, NodeKind, Result, Session, Symbol, SymbolRegistration, Value, bad, brush, dynamic, given,
     ids_json, json, named_ids, set_natural_size,
@@ -86,11 +86,7 @@ pub(super) fn replace_nested(s: &mut Session, p: &Value, ids: &[NodeId], path: O
             let to = if swaps.is_empty() { base.clone() } else { variant_for(d, base, swaps)? };
             show_symbol(d, *id, &to);
         }
-        let changed = plan.iter().any(|(id, ..)| before.node(*id) != d.node(*id));
-        if changed {
-            drop_unused_variants(d);
-        }
-        Ok(((), changed))
+        Ok(((), plan.iter().any(|(id, ..)| before.node(*id) != d.node(*id))))
     })?;
     Ok(json!({ "ids": ids_json(ids) }))
 }
@@ -200,46 +196,74 @@ pub(crate) fn derive_variants(d: &mut Document) {
             plain.push((name, v.of));
         }
     }
-    if plain.is_empty() {
-        return;
+    if !plain.is_empty() {
+        show_everywhere(d, &plain);
+        drop_unused_variants(d);
     }
-    // In the layers, the art of symbols, graph designs, patterns and brushes, and opacity masks.
+}
+
+/// Name the variants again after symbol `renamed` took that name ([`variant_name`]), those of it and
+/// those with it as a replacement, with their instances following.
+pub(super) fn rename_variants(d: &mut Document, renamed: &str) {
+    let mut names = vec![];
+    for (old, v) in d.symbol_variants() {
+        let name = variant_name(&v.of, &v.swaps);
+        if name == old || (v.of != renamed && v.swaps.iter().all(|swap| swap.symbol != renamed)) {
+            continue;
+        }
+        let new = d.unique_symbol_name(&name);
+        SymbolOptions::of(d, &old).give(d, &new);
+        if let Some(sym) = d.symbols.iter_mut().find(|s| s.name == old) {
+            sym.name.clone_from(&new);
+        }
+        forget_symbol(d, &old);
+        d.set_symbol_variant(&new, Some(&v));
+        names.push((old, new));
+    }
+    if !names.is_empty() {
+        show_everywhere(d, &names);
+    }
+}
+
+/// Make every instance of the first symbol of a pair of `names`, and every graphic on a 3D object that
+/// draws it, draw the second: in the layers, the art of symbols, graph designs, patterns and brushes,
+/// and opacity masks.
+fn show_everywhere(d: &mut Document, names: &[(String, String)]) {
+    names.iter().for_each(|(from, to)| rename_graphics(d, from, to));
     let patterns = d.patterns.iter_mut().chain(d.pattern_edit.iter_mut().filter_map(|pe| pe.original.as_mut()));
     let trees = d.layers.iter_mut().chain(d.symbols.iter_mut().map(|s| &mut s.art)).chain(d.graph_designs.iter_mut().map(|g| &mut g.art));
-    for art in trees.chain(patterns.flat_map(|p| &mut p.art)).filter(|art| shows_any(art, &plain)) {
-        show_bases(Arc::make_mut(art), &plain);
+    for art in trees.chain(patterns.flat_map(|p| &mut p.art)).filter(|art| shows_any(art, names)) {
+        show_others(Arc::make_mut(art), names);
     }
     let mut lib = brush::library(d);
-    if lib.iter().flat_map(|b| b.art()).any(|art| shows_any(art, &plain)) {
-        lib.iter_mut().flat_map(|b| b.art_mut()).for_each(|art| show_bases(art, &plain));
+    if lib.iter().flat_map(|b| b.art()).any(|art| shows_any(art, names)) {
+        lib.iter_mut().flat_map(|b| b.art_mut()).for_each(|art| show_others(art, names));
         brush::store(d, &lib);
     }
-    drop_unused_variants(d);
 }
 
-/// Does art `n` (opacity masks included) hold an instance of a variant of `plain`, pairs of a
-/// variant's name and its base symbol's?
-fn shows_any(n: &Node, plain: &[(String, String)]) -> bool {
-    let mut names = vec![];
-    art_symbols(n, &mut names);
-    names.iter().any(|name| plain.iter().any(|(variant, _)| variant == name))
+/// Does art `n` (opacity masks included) hold an instance of the first symbol of a pair of `names`?
+fn shows_any(n: &Node, names: &[(String, String)]) -> bool {
+    let mut drawn = vec![];
+    art_symbols(n, &mut drawn);
+    drawn.iter().any(|name| names.iter().any(|(from, _)| from == name))
 }
 
-/// Make each instance in art `n` (opacity masks included) that draws a variant of `plain` draw its
-/// base symbol, copying only the shared nodes on the way to one.
-fn show_bases(n: &mut Node, plain: &[(String, String)]) {
+/// Make each instance in art `n` (opacity masks included) of the first symbol of a pair of `names`
+/// draw the second, copying only the shared nodes on the way to one.
+fn show_others(n: &mut Node, names: &[(String, String)]) {
     if let NodeKind::SymbolInstance { symbol, .. } = &mut n.kind
-        && let Some((_, of)) = plain.iter().find(|(variant, _)| variant == symbol)
+        && let Some((_, to)) = names.iter().find(|(from, _)| from == symbol)
     {
-        symbol.clone_from(of);
+        symbol.clone_from(to);
     }
     if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_deref_mut())
-        && shows_any(&mask.art, plain)
+        && shows_any(&mask.art, names)
     {
-        show_bases(Arc::make_mut(&mut mask.art), plain);
+        show_others(Arc::make_mut(&mut mask.art), names);
     }
-    for c in n.children_mut().into_iter().flatten().filter(|c| shows_any(c, plain)) {
-        show_bases(Arc::make_mut(c), plain);
+    for c in n.children_mut().into_iter().flatten().filter(|c| shows_any(c, names)) {
+        show_others(Arc::make_mut(c), names);
     }
 }
 
@@ -269,7 +293,13 @@ pub(super) fn placed_symbols(d: &Document, also: Vec<String>) -> BTreeSet<String
 /// Delete the variants that neither the art nor a symbol of the Symbols panel draws.
 pub(crate) fn drop_unused_variants(d: &mut Document) {
     let variants = d.symbol_variants();
-    if variants.is_empty() {
+    let mut drawn = vec![];
+    if !variants.is_empty() {
+        d.layers.iter().for_each(|l| art_symbols(l, &mut drawn));
+    }
+    let drawn: BTreeSet<String> = drawn.into_iter().collect();
+    // The layers draw every variant, or there are none.
+    if variants.iter().all(|(name, _)| drawn.contains(name)) {
         return;
     }
     let listed = d.listed_symbols().map(|s| s.name.clone()).collect();
@@ -303,7 +333,6 @@ pub(super) fn reset(d: &mut Document, ids: &[NodeId]) {
             n.extras_mut().symbol_overrides.clear();
         }
     }
-    drop_unused_variants(d);
 }
 
 /// Does instance `n` differ from its symbol as Reset Symbol Instance undoes: appearance changes of

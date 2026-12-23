@@ -14,9 +14,9 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 use crate::symbol_overrides::{part_mut, short_path};
-use crate::{Document, Node, NodeKind, Symbol};
+use crate::{Document, Node, NodeId, NodeKind, Symbol};
 
-/// Document unknown key: `{ variantName: {of, swaps: [{path, symbol}]} }`.
+/// Document unknown key: `{ variantName: {of, swaps: [{path, symbol, scale}]} }`.
 pub const SYMBOL_VARIANTS: &str = "symbolVariants";
 
 /// One nested instance replaced in a variant.
@@ -80,6 +80,24 @@ impl Document {
     /// Symbol `name` and its variants.
     pub fn symbol_family(&self, name: &str) -> Vec<String> {
         std::iter::once(name.to_string()).chain(self.symbol_variants().into_iter().filter(|(_, v)| v.of == name).map(|(n, _)| n)).collect()
+    }
+
+    /// The object of a base symbol's art that object `id` of one of its variants' art is a copy of;
+    /// `None` when `id` is in no variant's art.
+    pub fn variant_source(&self, id: NodeId) -> Option<NodeId> {
+        fn find(copy: &Node, own: &Node, id: NodeId) -> Option<NodeId> {
+            if copy.id == id {
+                return Some(own.id);
+            }
+            if let (Some(copy), Some(own)) = (&copy.extras().mask, &own.extras().mask)
+                && let Some(found) = find(&copy.art, &own.art, id)
+            {
+                return Some(found);
+            }
+            copy.children()?.iter().zip(own.children()?).find_map(|(copy, own)| find(copy, own, id))
+        }
+        let art = |name: &str| self.symbols.iter().find(|s| s.name == name).map(|s| &s.art);
+        self.symbol_variants().iter().find_map(|(name, v)| find(art(name)?, art(&v.of)?, id))
     }
 
     /// Make symbol `name` the variant `v`, or an ordinary symbol with `None`. The map goes when it is
@@ -156,7 +174,6 @@ impl Document {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::NodeId;
 
     fn instance(id: u64, symbol: &str) -> Arc<Node> {
         Arc::new(Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::scale(2.0) }))

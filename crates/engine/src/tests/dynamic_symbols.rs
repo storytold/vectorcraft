@@ -1825,6 +1825,11 @@ fn listed(s: &mut Session) -> (Vec<String>, Value) {
     (list.iter().map(|y| y["name"].as_str().unwrap().to_string()).collect(), card)
 }
 
+/// The names of the document's symbols, the variants that the Symbols panel leaves out included.
+fn symbols(s: &Session) -> Vec<String> {
+    s.doc().unwrap().doc.symbols.iter().map(|y| y.name.clone()).collect()
+}
+
 /// Replace Symbol with a path replaces the symbol nested in one instance's art, at the new symbol's
 /// own size in the same place: the other instance, the symbol and the Symbols panel's list stay as
 /// they are, the SVG export and the bounds follow, and Reset and Undo bring the nested symbol back.
@@ -1950,6 +1955,7 @@ fn an_instance_with_a_replaced_nested_symbol_follows_its_symbols() {
     s.execute("symbol.options", &json!({"name": "Card", "newName": "Badge"})).unwrap();
     assert_eq!(pixel(&s, 30, 30), RED);
     assert_eq!(listed(&mut s), (["Sun", "Dot", "Badge"].map(String::from).to_vec(), json!(2)));
+    assert_eq!(symbols(&s), ["Sun", "Dot", "Badge", "Badge [0: Sun]"], "the variant is named after both");
     paint(&mut s, "Sun", Color::rgb(0.0, 1.0, 0.0));
     assert_eq!(pixel(&s, 30, 30), GREEN, "the replacement's own edit");
     s.execute("symbol.options", &json!({"name": "Badge", "type": "static"})).unwrap();
@@ -2006,6 +2012,99 @@ fn a_cut_instance_with_a_replaced_nested_symbol_is_pasted_linked() {
     s.execute("symbol.instance.reset", &json!({})).unwrap();
     assert_eq!(pixel(&s, 30, 30), BLUE);
     assert_eq!(s.doc().unwrap().doc.symbols.len(), 3);
+}
+
+/// A graphic on a 3D object that draws a variant follows the variant's name when a symbol of it is
+/// renamed.
+#[test]
+fn a_mapped_graphic_follows_a_renamed_variant() {
+    let mut s = session();
+    let (inst, _) = card(&mut s);
+    s.execute("symbol.replace", &json!({"name": "Star", "ids": [inst.0], "path": [0]})).unwrap();
+    let solid = square(&mut s, 150.0);
+    s.execute("select.set", &json!({"ids": [solid.0]})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "threeD.extrude", "item": null})).unwrap();
+    s.execute("threeD.mapGraphic", &json!({"symbol": "Card [0: Star]", "ids": [solid.0]})).unwrap();
+    s.execute("symbol.options", &json!({"name": "Star", "newName": "Sun"})).unwrap();
+    assert_eq!(symbols(&s), ["Sun", "Dot", "Card", "Card [0: Sun]"]);
+    assert_eq!(node(&s, solid).appearance.effects[0].params["graphics"][0]["symbol"], "Card [0: Sun]");
+}
+
+/// The variant goes with its last instance, whichever command removes that, and Undo brings both back.
+#[test]
+fn a_variant_nothing_draws_is_deleted() {
+    let mut s = session();
+    let (inst, _) = card(&mut s);
+    let layer = id(&s.execute("layer.new", &json!({})).unwrap());
+    let own = id(&s.execute("symbol.place", &json!({"name": "Card", "x": 145, "y": 30})).unwrap());
+    for (instance, command, target) in [(inst, "object.expand", inst), (own, "layer.delete", layer)] {
+        s.execute("symbol.replace", &json!({"name": "Star", "ids": [instance.0], "path": [0]})).unwrap();
+        assert_eq!(symbols(&s), ["Star", "Dot", "Card", "Card [0: Star]"], "{command}");
+        // Expand takes the selection.
+        s.execute("select.set", &json!({"ids": [instance.0]})).unwrap();
+        s.execute(command, &json!({"ids": [target.0]})).unwrap();
+        assert_eq!(symbols(&s), ["Star", "Dot", "Card"], "{command}");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(symbols(&s).len(), 4, "{command}: undone");
+        s.execute("edit.redo", &json!({})).unwrap();
+    }
+}
+
+/// The image linked in a dynamic symbol's art is one row of the Links panel, the symbol's, when an
+/// instance has a replaced nested symbol: Relink, Preflight and Embed act on that image, and the
+/// instance draws it as they leave it.
+#[test]
+fn a_linked_image_in_a_changed_instances_symbol_is_one_link() {
+    use crate::tests_links::{Folder, png, write};
+    use vectorcraft_doc::StoredRoot;
+
+    let dir = Folder::new("symbol-variant");
+    let (photo, other) = (dir.file("photo.png"), dir.file("other.png"));
+    write(&photo, &png(40, 40, [230, 20, 20]));
+    write(&other, &png(40, 40, [20, 230, 20]));
+    let mut s = session();
+    let star = square(&mut s, 10.0);
+    s.execute("symbol.new", &json!({"name": "Star", "ids": [star.0]})).unwrap();
+    let dot = square(&mut s, 60.0);
+    let dot = id(&s.execute("symbol.new", &json!({"name": "Dot", "ids": [dot.0]})).unwrap());
+    let image = s.execute("file.place", &json!({"path": photo, "at": [130, 30]})).unwrap()["ids"][0].clone();
+    let inst = id(&s.execute("symbol.new", &json!({"name": "Card", "ids": [dot.0, image], "type": "dynamic"})).unwrap());
+    s.execute("symbol.replace", &json!({"name": "Star", "ids": [inst.0], "path": [0]})).unwrap();
+    // The images the document stores: where, and the file each links to.
+    let images = |s: &Session| {
+        let mut found = vec![];
+        s.doc().unwrap().doc.visit_stored(|n, place| {
+            if let NodeKind::Image(im) = &n.kind {
+                found.push((place.root, im.link.as_ref().map(|l| l.path.clone())));
+            }
+        });
+        found
+    };
+    let both = |link: Option<&str>| [2, 3].map(|i| (StoredRoot::Symbol(i), link.map(String::from)));
+    assert_eq!(images(&s), both(Some(&photo)), "the symbol's image and the variant's");
+
+    let list = s.execute("links.list", &json!({})).unwrap();
+    assert_eq!(list["links"].as_array().unwrap().len(), 1, "{list}");
+    assert_eq!(list["links"][0]["owner"], json!({"kind": "symbol", "name": "Card"}));
+    let row = list["links"][0]["id"].clone();
+    let check = s.execute("links.check", &json!({})).unwrap();
+    assert_eq!(check["links"][0]["ids"], json!([row]), "{check}");
+
+    let r = s.execute("links.relink", &json!({"ids": [row], "path": other, "scope": "all"})).unwrap();
+    assert_eq!(r["relinked"], json!([row]), "{r}");
+    assert_eq!(images(&s), both(Some(&other)));
+
+    std::fs::remove_file(&other).unwrap();
+    let report = s.execute("document.preflight", &json!({})).unwrap();
+    let found: Vec<&Value> = report["findings"].as_array().unwrap().iter().filter(|f| f["kind"] == "links").collect();
+    assert_eq!(found.len(), 1, "{report}");
+    assert_eq!((&found[0]["code"], &found[0]["ids"], &found[0]["sourceId"]), (&json!("missingLink"), &json!([inst.0]), &row));
+
+    let r = s.execute("links.embed", &json!({"ids": [row]})).unwrap();
+    assert_eq!(r["embedded"], json!([row]), "{r}");
+    assert_eq!(images(&s), both(None));
+    let list = s.execute("links.list", &json!({"show": "embedded"})).unwrap();
+    assert_eq!(list["links"].as_array().unwrap().len(), 1, "{list}");
 }
 
 /// Redefining the replaced nested symbol at another size leaves the replacement as it is, and so does

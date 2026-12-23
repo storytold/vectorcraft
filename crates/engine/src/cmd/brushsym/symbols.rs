@@ -29,6 +29,37 @@ pub(crate) fn set_natural_size(d: &mut Document, name: &str, size: Option<(f64, 
     }
 }
 
+/// Make the graphics mapped onto 3D objects that draw symbol `from` draw symbol `to`: in the layers,
+/// the art of symbols, patterns, graph designs and brushes, their opacity masks, and graphic styles.
+pub(super) fn rename_graphics(d: &mut Document, from: &str, to: &str) {
+    let patterns = d.patterns.iter_mut().chain(d.pattern_edit.iter_mut().filter_map(|pe| pe.original.as_mut()));
+    let trees = d
+        .layers
+        .iter_mut()
+        .chain(d.symbols.iter_mut().map(|sym| &mut sym.art))
+        .chain(d.graph_designs.iter_mut().map(|g| &mut g.art))
+        .chain(patterns.flat_map(|p| p.art.iter_mut()));
+    for art in trees.filter(|art| vectorcraft_render::effects::names_graphic_symbol(art, from)) {
+        vectorcraft_render::effects::rename_graphic_symbol_in(Arc::make_mut(art), from, to);
+    }
+    let styled =
+        |g: &vectorcraft_doc::GraphicStyle| vectorcraft_render::effects::appearance_graphic_symbols(&g.appearance).iter().any(|name| name == from);
+    if d.graphic_styles.iter().any(styled) {
+        for style in d.graphic_styles.iter_mut() {
+            vectorcraft_render::effects::rename_appearance_graphic_symbol(&mut style.appearance, from, to);
+        }
+    }
+    // The brush library is stored again only when a brush's art changed.
+    let mut lib = brush::library(d);
+    let mut brushes = false;
+    for art in lib.iter_mut().flat_map(|b| b.art_mut()) {
+        brushes |= vectorcraft_render::effects::rename_graphic_symbol_in(art, from, to);
+    }
+    if brushes {
+        brush::store(d, &lib);
+    }
+}
+
 /// Instance transform for a symbol of natural size `(w, h)` whose registration point is at `at`.
 pub(crate) fn place_xf(at: Point, (w, h): (f64, f64), reg: SymbolRegistration) -> Affine {
     let c = at - reg.offset_from_center(w, h);
@@ -443,39 +474,14 @@ pub(super) fn symbol_options(s: &mut Session, p: &Value) -> Result<Value> {
                     *symbol = n.clone();
                 }
             }
-            // The graphics mapped onto 3D objects follow the new name: in the layers, the art of
-            // symbols, patterns, graph designs and brushes, their opacity masks, and graphic styles.
-            let patterns = d.patterns.iter_mut().chain(d.pattern_edit.iter_mut().filter_map(|pe| pe.original.as_mut()));
-            let trees = d
-                .layers
-                .iter_mut()
-                .chain(d.symbols.iter_mut().map(|sym| &mut sym.art))
-                .chain(d.graph_designs.iter_mut().map(|g| &mut g.art))
-                .chain(patterns.flat_map(|p| p.art.iter_mut()));
-            for art in trees.filter(|art| vectorcraft_render::effects::names_graphic_symbol(art, &name)) {
-                vectorcraft_render::effects::rename_graphic_symbol_in(Arc::make_mut(art), &name, n);
-            }
-            let styled = |g: &vectorcraft_doc::GraphicStyle| vectorcraft_render::effects::appearance_graphic_symbols(&g.appearance).contains(&name);
-            if d.graphic_styles.iter().any(styled) {
-                for style in d.graphic_styles.iter_mut() {
-                    vectorcraft_render::effects::rename_appearance_graphic_symbol(&mut style.appearance, &name, n);
-                }
-            }
-            // The brush library is stored again only when a brush's art changed.
-            let mut lib = brush::library(d);
-            let mut brushes = false;
-            for art in lib.iter_mut().flat_map(|b| b.art_mut()) {
-                brushes |= vectorcraft_render::effects::rename_graphic_symbol_in(art, &name, n);
-            }
-            if brushes {
-                brush::store(d, &lib);
-            }
+            rename_graphics(d, &name, n);
             rename_natural_size(d, &name, n);
             d.rename_symbol_registration(&name, n);
             d.rename_symbol_export_type(&name, n);
             d.rename_symbol_nine_slice(&name, n);
             d.rename_symbol_pixel_aligned(&name, n);
             d.rename_in_symbol_variants(&name, n);
+            super::variants::rename_variants(d, n);
             if d.unknown.get(CURRENT_SYMBOL).and_then(Value::as_str) == Some(name.as_str()) {
                 d.unknown.insert(CURRENT_SYMBOL.into(), json!(n));
             }
@@ -751,7 +757,6 @@ pub(super) fn symbol_break_link(s: &mut Session, p: &Value) -> Result<Value> {
     let out = s.edit("Break Link to Symbol", |d, sel| {
         let fresh = d.new_art.get();
         let made = break_links(d, &ids)?;
-        super::variants::drop_unused_variants(d);
         // Art that is hidden or locked, or in a hidden or locked group or layer, is left out of the
         // selection, as is art on a locked artboard unless the instance it replaces was new art.
         let locks = d.locked_artboards();
@@ -994,11 +999,7 @@ pub(super) fn symbol_replace(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         fit_overrides(d, &ids);
-        let changed = ids.iter().any(|id| before.node(*id) != d.node(*id));
-        if changed {
-            super::variants::drop_unused_variants(d);
-        }
-        Ok(((), changed))
+        Ok(((), ids.iter().any(|id| before.node(*id) != d.node(*id))))
     })?;
     Ok(json!({ "ids": ids_json(&ids) }))
 }

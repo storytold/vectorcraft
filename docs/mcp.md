@@ -8319,9 +8319,10 @@ already walks Image Trace. Short agent entry points:
   art again. `path` reaches the instances in the symbol's art and its groups, not those in the symbols they show. It is
   refused, and nothing changes, for a static symbol, for a `path` that names no symbol instance, and for a symbol that
   is the dynamic symbol or holds an instance of it. `symbol.list` and the Symbols panel list the dynamic symbol alone,
-  counting such instances as its own. An instance pasted into another document, a symbol library whose
-  symbols hold such an instance, and an `.ai` file opened in another app show the replacement through an ordinary symbol
-  of its own.
+  counting such instances as its own. The Links panel and `links.list`, Find Font and Document Info count the links and
+  the type of the symbol's art once, and a change of one reaches those instances. An instance pasted
+  into another document, a symbol library whose symbols hold such an instance, and an `.ai` file opened in another app
+  show the replacement through an ordinary symbol of its own.
   `symbol.instance.reset {ids?}` drops the selected instances' changes and brings their nested symbols back (the
   Properties panel's Reset). Redefining the symbol (`symbol.update`) reshapes every instance and keeps each change whose path the
   new art still has, less a fill or stroke the object now at that path does not draw (a change left empty is dropped);
