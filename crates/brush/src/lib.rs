@@ -1476,13 +1476,12 @@ pub fn stroke_pieces_within(doc: &Document, brush: &Brush, bp: &BezPath, stroke:
     stroke_pieces_at(doc, brush, bp, stroke, None, (craft_geom::Vec2::ZERO, None), (&mut budget, left)).0
 }
 
-/// Whether what `brush` draws along `bp` for `stroke` stays within `most` anchors, worked out before
-/// any of it is drawn: the flattened path is counted no further than that. The count can come out
-/// higher than what is drawn, never lower for a Calligraphic brush. For a brush with art of its own
-/// ([`Brush::has_art`]) it is one copy of the art with each anchor repeated at every point of the
-/// flattened path and of the stroke's width profile; [`stroke_pieces_within`] limits the number of
-/// copies.
-pub fn draws_within(brush: &Brush, bp: &BezPath, stroke: &StrokeLayer, most: usize) -> bool {
+/// At least as many objects and points as drawing `brush` along `bp` for `stroke` works out, counted
+/// before any of it is drawn, and at least as many anchors as it then has. `None` when it is more than
+/// `most`, past which nothing is counted, and for a brush this doesn't count: one other than a
+/// Calligraphic or an Art brush, or an Art brush whose art has strokes, opacity masks or objects other
+/// than paths, compound paths and groups.
+pub fn draw_count(brush: &Brush, bp: &BezPath, stroke: &StrokeLayer, most: usize) -> Option<usize> {
     use kurbo::PathEl;
     let brush = with_stroke_settings(brush, stroke);
     // What each flattened point adds, what each end of a segment and each subpath add besides, and
@@ -1494,11 +1493,10 @@ pub fn draws_within(brush: &Brush, bp: &BezPath, stroke: &StrokeLayer, most: usi
             // anchor on both sides; the caps have 15 each.
             (2, 2 * 19, 2 * samples + 32, tolerance(0.0))
         }
-        _ => {
-            let anchors = brush.art().into_iter().fold(1usize, |sum, n| sum.saturating_add(warp::anchors_of(n)));
-            let marks = stroke.profile.as_ref().map_or(0, |p| p.points.len());
-            (anchors, 0, anchors.saturating_mul(marks), warp::TRACK_TOL)
-        }
+        // The path itself, with the points of a width profile and their copies a turn either way on
+        // each subpath. The art along it is counted below.
+        BrushKind::Art(_) => (1, 0, 3 * stroke.profile.as_ref().map_or(0, |p| p.points.len()), warp::TRACK_TOL),
+        _ => return None,
     };
     let mut count = 0usize;
     let mut from = craft_geom::Point::ZERO;
@@ -1512,7 +1510,7 @@ pub fn draws_within(brush: &Brush, bp: &BezPath, stroke: &StrokeLayer, most: usi
         }
         count = count.saturating_add(points.saturating_mul(each)).saturating_add(extra);
         if count > most {
-            return false;
+            return None;
         }
         from = match el {
             PathEl::MoveTo(p) => {
@@ -1523,7 +1521,10 @@ pub fn draws_within(brush: &Brush, bp: &BezPath, stroke: &StrokeLayer, most: usi
             PathEl::ClosePath => start,
         };
     }
-    true
+    match &brush.kind {
+        BrushKind::Art(a) => Some(count + warp::art_count(a, bp, stroke_weight(stroke), stroke, most - count)?),
+        _ => Some(count),
+    }
 }
 
 /// Whether any track can draw a pattern brush's start or end tile.

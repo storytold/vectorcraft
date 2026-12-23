@@ -13320,6 +13320,46 @@ fn paths_with_settings_a_check_cant_confirm_are_written_as_art() {
     let long = Rect::new(0.0, 0.0, 14_000.0, 200.0);
     assert_eq!(written(long, &nib, &serde_json::json!({"size": 1.0, "variation": [0.0, 0.0, 0.0]})), (false, true));
     assert_eq!(written(long, &nib, &serde_json::json!({"size": 40.0})), (true, false));
+    // Four lines apart, each of them too thin, and the same with a hidden block behind them.
+    let line = |i: u32| {
+        let y = 20.0 * f64::from(i);
+        let id = vectorcraft_doc::NodeId(u64::from(i) + 2);
+        let r = shapes::rectangle(Rect::new(0.0, y, 40.0, y + 0.2));
+        Arc::new(Node::path(id, r, Appearance::basic(solid(Color::BLACK), Paint::None, 0.0)))
+    };
+    let mut block = Node::clone(&line(9));
+    block.kind = Node::path(block.id, shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 60.0)), Appearance::default()).kind;
+    block.visible = false;
+    let lines: Vec<_> = (0..4).map(line).collect();
+    let behind = [vec![Arc::new(block)], lines.clone()].concat();
+    let own = serde_json::json!({"width": 200.0});
+    let thin = |art: Vec<Arc<Node>>| {
+        let art = vectorcraft_brush::ArtBrush { art: Node::group(vectorcraft_doc::NodeId(1), art), ..Default::default() };
+        vectorcraft_brush::Brush { name: "Lines".into(), kind: BrushKind::Art(art) }
+    };
+    let lines = thin(lines);
+    assert_eq!(written(Rect::new(0.0, 0.0, 300.0, 200.0), &lines, &own), (true, false));
+    assert_eq!(written(Rect::new(0.0, 0.0, 5000.0, 200.0), &lines, &own), (false, true));
+    assert_eq!(written(Rect::new(0.0, 0.0, 5000.0, 200.0), &thin(behind), &own), (false, true));
+}
+
+/// A path with settings of its own is written with its brush when the brush's art is a compound path,
+/// whose fill is on the compound path and not on its members.
+#[test]
+fn a_path_with_its_own_settings_of_a_brush_with_compound_art_comes_back_with_them() {
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization};
+    let part = |id: u64, r: Rect| Arc::new(Node::path(vectorcraft_doc::NodeId(id), shapes::rectangle(r), Appearance::default()));
+    let children = vec![part(2, Rect::new(0.0, 0.0, 40.0, 12.0)), part(3, Rect::new(10.0, 4.0, 30.0, 8.0))];
+    let mut frame = Node::new(vectorcraft_doc::NodeId(1), NodeKind::Compound { children, rule: FillRule::EvenOdd });
+    frame.appearance = Appearance::basic(solid(Color::BLACK), Paint::None, 0.0).into();
+    let art = ArtBrush { art: frame, colorization: Colorization::None, ..ArtBrush::default() };
+    let frame = Brush { name: "Frame".into(), kind: BrushKind::Art(art) };
+    let own = serde_json::json!({"width": 200.0});
+    let (n, warned) = own_settings_line(Rect::new(0.0, 0.0, 300.0, 200.0), &frame, &own, &|_, _| {});
+    assert!(!warned && matches!(n.kind, NodeKind::Path { .. }), "{n:#?}");
+    let stroke = n.appearance.stroke().unwrap();
+    assert_eq!(stroke.brush.as_deref(), Some("Frame"));
+    assert_eq!(serde_json::Value::Object(stroke.brush_options.clone()), own);
 }
 
 /// A save writes no more paths with brush settings of their own than an import checks against their
@@ -13352,7 +13392,7 @@ fn paths_with_their_own_brush_settings_past_the_readers_checks_are_written_as_ar
 
 /// Paths with settings of their own for a brush of much art past the work an import may do drawing
 /// them ([`crate::import::BrushesRead::style_reads`]) are written as the brush's art: as many come
-/// back with the brush for twice the paths, and every path written with it comes back with it.
+/// back with the brush for more paths, and every path written with it comes back with it.
 #[test]
 fn paths_with_their_own_settings_of_a_large_brush_past_the_readers_work_are_written_as_art() {
     use vectorcraft_brush::{BrushKind, Colorization};
@@ -13381,11 +13421,33 @@ fn paths_with_their_own_settings_of_a_large_brush_past_the_readers_work_are_writ
         assert_eq!(live.len(), n);
         live
     };
-    let (few, many) = (saved(120), saved(240));
+    let (few, many) = (saved(235), saved(250));
     let first = few.iter().take_while(|l| **l).count();
-    assert!((1..120).contains(&first), "{few:?}");
-    assert_eq!(few, [vec![true; first], vec![false; 120 - first]].concat());
-    assert_eq!(many, [vec![true; first], vec![false; 240 - first]].concat());
+    assert!((1..235).contains(&first), "{few:?}");
+    assert_eq!(few, [vec![true; first], vec![false; 235 - first]].concat());
+    assert_eq!(many, [vec![true; first], vec![false; 250 - first]].concat());
+}
+
+/// A path whose brush's art the reader wouldn't bend along it to check it, as that takes too many
+/// points for so long a path, is written as the brush's art, with a warning.
+#[test]
+fn a_long_path_with_its_own_settings_the_reader_wouldnt_draw_is_written_as_art() {
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization};
+    let stripe = |i: u32| {
+        let r = Rect::new(0.0, 10.0 * f64::from(i), 40.0, 10.0 * f64::from(i) + 10.0);
+        let id = vectorcraft_doc::NodeId(u64::from(i) + 2);
+        Arc::new(Node::path(id, shapes::rectangle(r), Appearance::basic(solid(Color::BLACK), Paint::None, 0.0)))
+    };
+    let art = Node::group(vectorcraft_doc::NodeId(1), (0..20).map(stripe).collect());
+    let kind = BrushKind::Art(ArtBrush { art, colorization: Colorization::None, ..ArtBrush::default() });
+    let stripes = Brush { name: "Stripes".into(), kind };
+    let written = |length: f64| {
+        let board = Rect::new(0.0, 0.0, length, 1000.0);
+        let (n, warned) = own_settings_line(board, &stripes, &serde_json::json!({"width": 200.0}), &|_, _| {});
+        (matches!(n.kind, NodeKind::Path { .. }), warned)
+    };
+    assert_eq!(written(2000.0), (true, false));
+    assert_eq!(written(6500.0), (false, true));
 }
 
 /// A compound path with the Calligraphic brush comes back as that compound path with the brush on its

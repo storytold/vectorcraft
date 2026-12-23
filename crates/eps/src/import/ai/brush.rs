@@ -76,8 +76,6 @@ use vectorcraft_brush::{ArtBrush, ArtScale, Bristle, Brush, BrushKind, Calligrap
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, Node, NodeId, NodeKind, Scaling, StrokeLayer};
 
-use crate::import::native::compare::compare_scale;
-
 use super::lex::{Lexer, Tok};
 use super::obj::Names;
 
@@ -112,8 +110,7 @@ pub(super) const MAX_LOOK_COLORS: usize = 256;
 /// or in a brush's art ([`BrushArt::paints`], once per art section); each color of the art compared
 /// with those found before it; each of a brush's colors for a path ([`drawn_paints`]); and each of a
 /// look's colors compared with each of those. A comparison counts for more with a long swatch name
-/// ([`paint_work`]). As much may go into drawing paths to compare them with their looks
-/// ([`ChecksLeft::work`]).
+/// ([`paint_work`]).
 #[cfg(not(test))]
 pub(super) const MAX_LOOK_COMPARISONS: usize = 1 << 26;
 /// The same for tests, which reach it with a small file.
@@ -634,9 +631,22 @@ pub(super) struct ChecksLeft {
 
 impl ChecksLeft {
     /// A whole import's.
-    pub(super) const ALL: Self = Self { paths: MAX_BRUSH_CHECKS, work: MAX_LOOK_COMPARISONS };
+    pub(super) const ALL: Self = Self { paths: MAX_BRUSH_CHECKS, work: MAX_DRAWN_WORK };
     pub(super) const NONE: Self = Self { paths: 0, work: 0 };
 }
+
+/// The most work one import does drawing paths to compare them with their looks ([`as_drawn`]):
+/// paths past it keep their drawn looks. It is less than [`MAX_LOOK_COMPARISONS`], as a point bent
+/// along a path takes far longer than two colors compared.
+#[cfg(not(test))]
+pub(super) const MAX_DRAWN_WORK: usize = 1 << 23;
+/// The same for tests, which reach it with a small file, but not with [`MAX_BRUSH_CHECKS`] lines whose
+/// nib follows the pen.
+#[cfg(test)]
+pub(super) const MAX_DRAWN_WORK: usize = 5 << 17;
+/// How much of it a writer counts on for the paths of one file ([`BrushesRead`]): less than all, as
+/// the numbers are written rounded, so what the reader draws can take a little more.
+const WRITTEN_DRAWN_WORK: usize = MAX_DRAWN_WORK - MAX_DRAWN_WORK / 16;
 
 /// The most of that work one path takes: what is drawn for it is in memory all at once. A path that
 /// needs more keeps its drawn look.
@@ -646,34 +656,17 @@ pub(super) const MAX_PATH_WORK: usize = 1 << 21;
 #[cfg(test)]
 pub(super) const MAX_PATH_WORK: usize = 1 << 17;
 
-/// Would a check see `drawn`, what [`as_drawn`] gives for a path along `outline`? The check draws a
-/// path at [`compare_scale`], where a long thin one can leave no pixel inked, and then it doesn't
-/// hold. The art must cover a tenth of a pixel across the path, on average.
-fn shows(drawn: &Node, outline: &kurbo::BezPath) -> bool {
-    use kurbo::Shape as _;
-    let Some(bounds) = drawn.visual_bounds() else { return false };
-    let mut area = 0.0;
-    drawn.walk(&mut |n| {
-        if n.appearance.fill().is_some_and(|f| !f.paint.is_none())
-            && let Some(p) = n.path_data()
-        {
-            area += p.to_bezpath().area().abs();
-        }
-    });
-    area * compare_scale(bounds.inflate(2.0, 2.0)) >= 0.1 * outline.perimeter(0.1)
-}
-
 /// Path or compound path `object` as it draws with `appearance`: a group of the pieces the brush of
 /// each brushed stroke draws, and a copy of the object for each other fill and stroke, in their
 /// order, without the object's opacity mask. `brush` gives a brush by its name, `sections` has the
 /// brushes' art and `art` is what [`note_art`] worked out about it. Each node in the group has an id
 /// of its own, from `first` on.
 ///
-/// The work comes off `left` (from [`ChecksLeft::work`], [`MAX_PATH_WORK`] at most) as
-/// [`art_weight`]: the object for each fill and stroke, the brush's art and the pieces. `None` when
-/// `left` isn't enough, which is found out before a brush draws more than that
-/// ([`vectorcraft_brush::draws_within`]), for another object, or for a stroke whose brush `brush`
-/// doesn't give.
+/// The work comes off `left` (from [`ChecksLeft::work`], [`MAX_PATH_WORK`] at most): the
+/// [`art_weight`] of the object for each fill and stroke and of the brush's art, and what the brush
+/// can work out to draw the stroke, counted before it draws ([`vectorcraft_brush::draw_count`]), of
+/// which a Calligraphic brush takes only what it drew, but at least an eighth. `None` when `left`
+/// isn't enough, for another object, or for a stroke whose brush `brush` doesn't give.
 pub(super) fn as_drawn<'a>(
     object: &Node,
     appearance: &Appearance,
@@ -706,17 +699,17 @@ pub(super) fn as_drawn<'a>(
                 return None;
             }
             let brush = finished(draft.clone(), sections)?;
-            if !vectorcraft_brush::draws_within(&brush, &outline, stroke, *left) {
+            let Some(work) = vectorcraft_brush::draw_count(&brush, &outline, stroke, *left) else {
+                // Counting that far is work too, though far less of it than drawing.
+                *left -= *left / 32;
                 return None;
-            }
-            let pieces = vectorcraft_brush::stroke_pieces_within(&doc, &brush, &outline, stroke, &mut { *left });
-            let made = pieces.iter().fold(0usize, |sum, p| sum.saturating_add(art_weight(p)));
-            // With all of it taken, pieces may be missing.
-            if made >= *left {
-                *left = 0;
-                return None;
-            }
-            *left -= made;
+            };
+            let pieces = vectorcraft_brush::stroke_pieces(&doc, &brush, &outline, stroke);
+            *left -= match &draft.kind {
+                // The count allows for a sharp corner at every point of the path; few have one.
+                DraftKind::Calligraphic(..) => pieces.iter().fold(0usize, |sum, p| sum.saturating_add(art_weight(p))).clamp(work / 8, work),
+                _ => work,
+            };
             children.extend(pieces.into_iter().map(Arc::new));
         } else {
             let mut copy = plain(object.clone());
@@ -1320,6 +1313,9 @@ pub(crate) struct BrushesRead {
     /// How much more work may go into drawing paths to see what their checks take ([`as_drawn`]),
     /// counting the paths that turn out to take too much.
     drawing: usize,
+    /// How many more of those paths may be drawn in pixels to see whether their checks can hold
+    /// ([`super::envelope::compares`]).
+    compared: usize,
 }
 
 impl BrushesRead {
@@ -1349,10 +1345,9 @@ impl BrushesRead {
             sections,
             art,
             look_comparisons: WRITTEN_LOOK_COMPARISONS,
-            // Less than all of the work: the numbers are written rounded, so what the reader draws can
-            // take a little more.
-            checks: ChecksLeft { work: WRITTEN_LOOK_COMPARISONS, ..ChecksLeft::ALL },
-            drawing: 4 * MAX_LOOK_COMPARISONS,
+            checks: ChecksLeft { work: WRITTEN_DRAWN_WORK, ..ChecksLeft::ALL },
+            drawing: 4 * MAX_DRAWN_WORK,
+            compared: 4 * MAX_BRUSH_CHECKS,
         }
     }
 
@@ -1364,7 +1359,7 @@ impl BrushesRead {
     /// checks ([`drawn_apart`]), in a style with effects. Nor does it read one in Tints and Shades once
     /// the paths asked about before it have spent the reader's comparisons ([`shades_compare`]), nor
     /// one it checks once they have spent its checks ([`ChecksLeft`]), or with random settings, or too
-    /// thin for a check to see ([`shows`]). Asked once for each path written.
+    /// thin for a check to see ([`super::envelope::compares`]). Asked once for each path written.
     pub(crate) fn style_reads(&mut self, parsed: &crate::import::ParsedStyle, parts: usize, object: &Node) -> Option<Vec<Map<String, Value>>> {
         use super::style::StyleItem;
         let st = &parsed.style;
@@ -1398,10 +1393,12 @@ impl BrushesRead {
             checks.paths = checks.paths.checked_sub(1)?;
             let room = checks.work.min(self.drawing).min(MAX_PATH_WORK - MAX_PATH_WORK / 16);
             let mut rest = room;
-            let drawn = as_drawn(object, &object.appearance, |name| self.draft(name), (&self.sections, &self.art), NodeId(1), &mut rest);
+            let drawn = as_drawn(object, &object.appearance, |name| self.draft(name), (&self.sections, &self.art), NodeId(2), &mut rest);
             self.drawing -= room - rest;
             checks.work -= room - rest;
-            if !shows(&drawn?, &vectorcraft_brush::node_bezpath(object)?) {
+            let drawn = drawn?;
+            self.compared = self.compared.checked_sub(1)?;
+            if !super::envelope::compares(&drawn, NodeId(1)) {
                 return None;
             }
         }

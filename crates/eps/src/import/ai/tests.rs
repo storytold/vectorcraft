@@ -14779,7 +14779,7 @@ fn paths_with_their_own_brush_settings_past_the_checks_keep_the_look() {
 }
 
 /// Drawing brushed paths to check them is limited in one import (to
-/// [`brush::MAX_LOOK_COMPARISONS`]): with a brush of 500 blocks, that ends well before the checks do.
+/// [`brush::MAX_DRAWN_WORK`]): with a brush of 500 blocks, that ends well before the checks do.
 /// The paths after it keep their looks.
 #[test]
 fn paths_with_their_own_settings_of_a_large_brush_past_the_work_keep_the_look() {
@@ -14789,7 +14789,7 @@ fn paths_with_their_own_settings_of_a_large_brush_past_the_work_keep_the_look() 
     let (_, style) = ribbon_with(&[(1, "2")]);
     let path = brushed_path_as(&drawn_with(&def, "Ribbon", &serde_json::json!({"width": 200.0}), None));
     // Each path takes at least the art's 501 objects and 2,000 corners twice: as the art and as drawn.
-    let n = brush::MAX_LOOK_COMPARISONS / 5000 + 2;
+    let n = brush::MAX_DRAWN_WORK / 5000 + 2;
     assert!(n < MAX_BRUSH_CHECKS, "{n}");
     let live = paths_among(&read_ok(&format!("{def}{style}{}", layer(&path.repeat(n)))).doc);
     let first = live.iter().take_while(|l| **l).count();
@@ -14821,6 +14821,28 @@ fn a_path_whose_brush_could_draw_too_much_keeps_the_look() {
         a[0].appearance.stroke().is_some_and(|s| s.brush.is_some())
     };
     assert_eq!([live(10), live(100)], [true, false]);
+}
+
+/// A path keeps its look when bending the brush's art along it would take more points than one check
+/// may ([`brush::MAX_PATH_WORK`]), however few anchors the path, the art and the look have: a line of
+/// two anchors opens with the brush at 2,000 pt and not at 6,000 pt.
+#[test]
+fn a_long_path_whose_brush_art_takes_too_many_points_keeps_the_look() {
+    let (def, style) = ribbon_with(&[(1, "2")]);
+    let stripes: String = (0..20).map(|i| format!("{}f\n", rect_path(0.0, 10.0 * f64::from(i), 40.0, 10.0 * f64::from(i) + 10.0))).collect();
+    let section = format!("%AI8_BeginBrushPattern\n(Ribbon art)\n0 A\n0 g\n{stripes}%AI8_EndBrushPattern\n");
+    let def = def.replace(&lopsided_art("Ribbon art"), &section);
+    let live = |length: f64| {
+        let end = 20.0 + length;
+        let line = kurbo::BezPath::from_vec(vec![kurbo::PathEl::MoveTo(Point::new(20.0, 80.0)), kurbo::PathEl::LineTo(Point::new(end, 80.0))]);
+        let look = drawn_along(&line, &def, "Ribbon", &serde_json::json!({"width": 200.0}), None);
+        let object = format!("0 Ae\nu\n{look}U\n0 0 Xd\n6 () XW\n%_20 20 m\n%_{end} 20 L\n%_n\n1 (Inked) XW\n");
+        brush::BRUSH_CHECKS_MADE.set(0);
+        let r = read_ok(&format!("{def}{style}{}", layer(&object)));
+        assert_eq!(brush::BRUSH_CHECKS_MADE.get(), 1);
+        paths_among(&r.doc)
+    };
+    assert_eq!([live(2000.0), live(6000.0)], [[true], [false]]);
 }
 
 /// An Art brushed path keeps its drawn look when the brush wouldn't draw it the way the file does:
