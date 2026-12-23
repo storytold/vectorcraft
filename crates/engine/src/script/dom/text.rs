@@ -1693,7 +1693,9 @@ fn font_style(h: &Host, a: &[Data]) -> Answer {
 /// installed.
 fn font_name(h: &Host, a: &[Data]) -> Answer {
     let (family, style) = font_of(h, arg(a, 0))?;
-    let face = vectorcraft_text::FontDb::global().face(&family, &style);
+    let db = vectorcraft_text::FontDb::global();
+    let _fonts = crate::cmd::compositefonts::lend_active(&h.session.borrow(), db);
+    let face = db.face(&family, &style);
     Ok(text(face.map_or_else(|| format!("{family}-{style}").replace(' ', ""), |f| f.postscript_name())))
 }
 

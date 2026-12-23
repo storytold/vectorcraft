@@ -1130,6 +1130,41 @@ fn font_lists_leave_out_the_composite_fonts_of_other_sessions() {
     let similar = s.execute("text.similarFonts", &json!({"family": "Inter"})).unwrap()["families"].clone();
     let similar: Vec<&str> = similar.as_array().unwrap().iter().map(|f| f.as_str().unwrap()).collect();
     assert!(similar.contains(&OWN) && !similar.contains(&OTHER));
+    assert!(s.execute("text.glyphCategories", &json!({"family": OTHER})).is_err());
+    assert_eq!(s.execute("text.glyphCategories", &json!({"family": HIDING})).unwrap()["family"], HIDING, "the installed font");
+    {
+        // Fonts that tests running alongside add wait, so the count and the list are of the same fonts.
+        let _steady = vectorcraft_text::test_fonts::steady_fonts(db);
+        let count = s.execute("text.rescanFonts", &json!({})).unwrap()["families"].clone();
+        let list = s.execute("text.fontList", &json!({})).unwrap()["families"].clone();
+        assert_eq!(count, json!(list.as_array().unwrap().len()));
+    }
+    // A script lists the installed font, under its own PostScript name, without `getByName` adding it.
+    let source = format!(
+        "var f = app.textFonts, n = f.length, k = f.getByName('{HIDING} Regular');\
+         vc.log([k.family, k.style, k.name, f.length === n]);"
+    );
+    let ran = s.execute("script.run", &json!({"source": source, "name": "t.js"})).unwrap();
+    assert_eq!(ran["log"], json!([[HIDING, "Regular", HIDING.replace(' ', ""), true]]));
+    // Create Font Sheet refuses the other session's font, and lists, checks and lays out the installed one.
+    let start = steps(&s);
+    assert!(s.execute("addon.type.fontSheet", &json!({"families": [OTHER]})).is_err());
+    assert_eq!(steps(&s), start);
+    let sheet = s.execute("addon.type.fontSheet", &json!({"families": [HIDING], "allStyles": true, "labels": false, "text": "Ab12"})).unwrap();
+    assert_eq!((&sheet["count"], &sheet["skipped"]), (&json!(1), &json!([])), "{sheet}");
+    let entry = {
+        let group = s.doc().unwrap().doc.node(NodeId(sheet["id"].as_u64().unwrap())).unwrap();
+        group.children().unwrap()[0].clone()
+    };
+    assert_eq!(entry.name.as_deref(), Some(format!("{HIDING} Regular").as_str()));
+    let sample = text(&s, entry.id.0);
+    let elsewhere = vectorcraft_text::layout(db, &sample).bounds;
+    let installed = {
+        let _fonts = db.lend_document_composite_fonts(&[]);
+        vectorcraft_text::layout(db, &sample).bounds
+    };
+    assert!((elsewhere.width() - installed.width()).abs() > 1e-6, "CONTROL: the other session's font sets it otherwise");
+    assert_eq!(sample.cached_bounds, Some(installed));
     // Without a document, no composite font is listed.
     let list = Session::new().execute("text.fontList", &json!({})).unwrap()["families"].clone();
     let families: Vec<&str> = list.as_array().unwrap().iter().map(|f| f.as_str().unwrap()).collect();
