@@ -466,15 +466,25 @@ fn blending_of_symbol_art_kept_in_a_translucent_group_leaves_the_page_group_isol
     assert!(t.contains("/CS/DeviceCMYK") && !t.contains("/S/Alpha"), "the page's group is not isolated: {t}");
 }
 
+/// The page at `artboard` of `d`, exported alone.
+fn page_file(d: &Document, artboard: usize) -> Vec<u8> {
+    export(d, &PdfOptions { artboards: Some(vec![artboard]), ..PdfOptions::uncompressed() }).unwrap()
+}
+
+/// A written file as text with spaces removed.
+fn spaceless(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).replace(' ', "")
+}
+
 /// The group the page at `artboard` of `d` is written in, exported alone: "none", "isolated" or
-/// "open" (non-isolated).
+/// "open" (non-isolated). Groups that art or color glyphs open of their own count as the page's.
 fn page_group(d: &Document, artboard: usize) -> &'static str {
-    group_in(&export(d, &PdfOptions { artboards: Some(vec![artboard]), ..PdfOptions::uncompressed() }).unwrap())
+    group_in(&page_file(d, artboard))
 }
 
 /// [`page_group`] of a written file.
 fn group_in(bytes: &[u8]) -> &'static str {
-    let t = String::from_utf8_lossy(bytes).replace(' ', "");
+    let t = spaceless(bytes);
     match (t.contains("/CS/DeviceCMYK"), t.contains("/S/Alpha")) {
         (false, _) => "none",
         (true, false) => "isolated",
@@ -1167,6 +1177,83 @@ fn text_appearance_patterns_count_only_on_pages_with_letters() {
         }
         add(&mut d, n);
         assert_eq!([page_group(&d, 0), page_group(&d, 1)], ["open", "none"], "object blend: {object_blend}");
+    }
+}
+
+/// Two artboards that type in the font `family` runs across: only its last letter, the color glyph
+/// `E`, is on the second.
+fn color_glyph_doc(family: &str) -> Document {
+    let mut d = magenta(ColorMode::Cmyk);
+    let mut artboard = d.artboards[0].clone();
+    artboard.id += 1;
+    artboard.rect = Rect::new(100.0, 0.0, 200.0, 100.0);
+    d.artboards.push(artboard);
+    let fill = Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0));
+    let style = CharStyle { font_family: family.into(), size: 20.0, fill, ..Default::default() };
+    let t = TextObject::point(Point::new(20.0, 60.0), "WWWWWWWE", style);
+    // The second page has the glyph's art, and the first has letters alone.
+    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
+    let (glyph, letters) = layout.glyphs.split_last().unwrap();
+    assert!(glyph.image.is_some() || glyph.colour.is_some(), "{family}: a color glyph");
+    assert!((t.xf * glyph.xf).translation().x > 101.0, "{family}: on the second page");
+    assert!(letters.iter().all(|g| g.image.is_none() && g.colour.is_none()), "{family}: plain letters");
+    add(&mut d, Node::new(NodeId(0), NodeKind::Text(Box::new(t))));
+    d
+}
+
+/// The groups of the two pages of [`color_glyph_doc`].
+fn color_glyph_page_groups(family: &str) -> [&'static str; 2] {
+    let d = color_glyph_doc(family);
+    [page_group(&d, 0), page_group(&d, 1)]
+}
+
+#[test]
+fn see_through_color_layers_of_glyphs_put_a_cmyk_page_in_a_group() {
+    use vectorcraft_text::test_fonts::{colr_alpha_font, colr_family, colr_font};
+    let fonts = vectorcraft_text::FontDb::global();
+    for (family, alpha, group) in [("Pdfgroup Clear Layer", 0.5, "isolated"), ("Pdfgroup Solid Layer", 1.0, "none")] {
+        fonts.add_font(colr_alpha_font(family, alpha).unwrap());
+        assert_eq!(color_glyph_page_groups(family), ["none", group], "a layer at {alpha}");
+    }
+    // Blending between the layers of a glyph stays in the glyph. The font in both files holds the
+    // groups of the glyph's layers, and the second page adds its own.
+    fonts.add_font(colr_font(true).unwrap());
+    let d = color_glyph_doc(colr_family(true));
+    let files = [0, 1].map(|artboard| spaceless(&page_file(&d, artboard)));
+    let [first, second] = files.each_ref().map(|t| t.matches("/CS/DeviceCMYK").count());
+    assert!(first > 0, "the glyph's layers are written in groups");
+    assert_eq!(second, first + 1, "the page's group");
+    assert!(files.iter().all(|t| !t.contains("/S/Alpha")), "the page's group is isolated");
+}
+
+#[test]
+fn see_through_bitmap_glyphs_put_a_cmyk_page_in_a_group() {
+    use vectorcraft_text::test_fonts::{COLOUR_PPEM, colour_bitmap_font_as, solid_png};
+    for sbix in [true, false] {
+        for (alpha, group) in [(128, "isolated"), (255, "none")] {
+            let family = format!("Pdfgroup Bitmap {sbix} {alpha}");
+            let png = solid_png(COLOUR_PPEM.into(), [255, 0, 0, alpha]);
+            vectorcraft_text::FontDb::global().add_font(colour_bitmap_font_as(&family, sbix, &png).unwrap());
+            assert_eq!(color_glyph_page_groups(&family), ["none", group], "sbix {sbix}, alpha {alpha}");
+        }
+    }
+}
+
+/// The square of [`FILLS`] whose index an SVG glyph's `document` holds, for [`super::read_svg_glyphs`].
+pub(super) fn glyph_fill(document: &[u8]) -> Option<Node> {
+    let (opacity, blend, _) = *FILLS.get(std::str::from_utf8(document).ok()?.parse::<usize>().ok()?)?;
+    Some(filled(opacity, blend))
+}
+
+#[test]
+fn svg_glyph_art_counts_for_the_cmyk_page_group() {
+    use vectorcraft_text::test_fonts::{SVG_CHAR, source_sans_gid, svg_font};
+    super::read_svg_glyphs();
+    let gid = source_sans_gid(SVG_CHAR).unwrap();
+    for (index, (opacity, blend, group)) in FILLS.into_iter().enumerate() {
+        let family = format!("Pdfgroup Vector {index}");
+        vectorcraft_text::FontDb::global().add_font(svg_font(&family, &[(gid, gid, &index.to_string())]).unwrap());
+        assert_eq!(color_glyph_page_groups(&family), ["none", group], "{blend:?} at {opacity}");
     }
 }
 

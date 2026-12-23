@@ -30,6 +30,7 @@ use crate::output::ColorOut;
 use crate::surface::Surface;
 use crate::{Compatibility, ExportReport, PdfError, PdfOptions, Standard};
 
+mod clip;
 mod entry;
 mod exporter;
 mod images;
@@ -115,6 +116,9 @@ pub(crate) struct Exporter<'a> {
     /// Whether each image looked at for [`Self::shows_transparency`] has see-through pixels, by the
     /// address of its bytes, which the kept image holds, and whether it is written at 16 bits.
     see_through: HashMap<(usize, bool), (vectorcraft_doc::ImageBlob, bool)>,
+    /// Whether each image looked at for [`Self::clipped_in_parts`] is opaque, by the address of its
+    /// bytes, which the kept image holds.
+    opaque_images: HashMap<usize, (vectorcraft_doc::ImageBlob, bool)>,
     /// How colours are written (the Output settings; print writes them as they are).
     pub out: Arc<ColorOut>,
     /// Colours are converted to the destination (printer's marks aren't).
@@ -136,6 +140,10 @@ pub(crate) struct Exporter<'a> {
     /// The paper of the page being drawn, in its drawing space: the box of each layer's form
     /// covers it ([`crate::forms::layer_form`]).
     paper: Rect,
+    /// The size in points of a unit of the page being drawn ([`writer::Sheet::unit`]).
+    page_unit: f64,
+    /// The height of the page being drawn, in its units.
+    page_height: f64,
     /// Overprinting fills and strokes are drawn as forms marked to overprint.
     pub overprint: bool,
     /// Overprinting characters' fills and strokes are drawn with Darken, as a separation's plate
