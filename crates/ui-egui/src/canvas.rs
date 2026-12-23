@@ -602,11 +602,14 @@ fn show_body(
         if !task_bar_visible {
             crate::panels::retain_task_bar_paint_popover(app, ui, false, false);
         }
-        ui.data_mut(|data| data.insert_temp(bar_visibility, task_bar_visible));
-        // Only the loaded Place cursor needs the old bar's hit area cleared in this frame. An extra pass during
-        // selection gestures can interrupt the held-back presses that complete a double-click.
-        if was_visible && !task_bar_visible && app.session.tool_id() == "place" {
-            ui.ctx().request_discard("canvas task bar hidden");
+        // A measuring run never shows the bar, so what the last run on screen kept stands.
+        if !craft::ui::runtime::measure::active(ui.ctx()) {
+            ui.data_mut(|data| data.insert_temp(bar_visibility, task_bar_visible));
+            // Only the loaded Place cursor needs the old bar's hit area cleared in this frame. An extra pass during
+            // selection gestures can interrupt the held-back presses that complete a double-click.
+            if was_visible && !task_bar_visible && app.session.tool_id() == "place" {
+                ui.ctx().request_discard("canvas task bar hidden");
+            }
         }
         let view = app.view_info();
         let edited = app.session.tool_ime_target(view);
