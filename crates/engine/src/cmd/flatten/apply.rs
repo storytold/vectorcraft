@@ -266,8 +266,7 @@ fn plan_keeping(
     // Each object as its clip groups and clipping layers show it, and whether one of those has a
     // clipping path that makes too many objects to know its region.
     let mut clip_outlines = ClipOutlines::new();
-    let (clipped, clip_refused): (Vec<Node>, Vec<bool>) =
-        plain.iter().zip(roots).map(|(n, id)| clipped_by_ancestors(src, *id, n, None, &mut clip_outlines, &mut sc.symbol_nodes_left)).unzip();
+    let (clipped, clip_refused) = clipped_roots(src, roots, &plain, &mut clip_outlines, &mut sc.symbol_nodes_left);
     let reaches: Vec<Option<Rect>> = plain.iter().zip(&clipped).map(|(n, c)| reach(n).zip(reach(c)).map(|(a, b)| a.intersect(b))).collect();
     for (i, error) in outline_errors.iter_mut().enumerate().filter(|(i, _)| clip_refused[*i]) {
         let shows = |r: Rect| r.area() > 0.0 && regions.is_none_or(|rs| rs.iter().any(|page| r.intersect(*page).area() > 0.0));
@@ -917,6 +916,17 @@ fn clipped_by_ancestors(
         out = g;
     }
     (out, refused)
+}
+
+/// [`clipped_by_ancestors`] for each of `roots`, whose plain art is `plain`. The clipping paths
+/// around art at 0% opacity that knocks nothing out are evaluated last, so they take nothing from
+/// the budget that the others need.
+fn clipped_roots(src: &Document, roots: &[NodeId], plain: &[Node], outlines: &mut ClipOutlines, left: &mut u64) -> (Vec<Node>, Vec<bool>) {
+    let mut order: Vec<_> = plain.iter().zip(roots).enumerate().collect();
+    order.sort_by_cached_key(|(_, (_, id))| fully_transparent(src, **id));
+    let mut clipped: Vec<_> = order.into_iter().map(|(i, (n, id))| (i, clipped_by_ancestors(src, *id, n, None, outlines, left))).collect();
+    clipped.sort_by_key(|(i, _)| *i);
+    clipped.into_iter().map(|(_, clipped)| clipped).unzip()
 }
 
 /// Whether layer or group `n` draws what it holds as it is: opaque, in Normal mode, not isolated.
@@ -5028,6 +5038,40 @@ mod tests {
         let outer = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(outer_clip), group], clip: true });
         d.insert(Some(layer), 0, outer).unwrap();
         with_generation_budget(1, || plan(&d, &[id], &o, false, None).map(|_| ())).unwrap();
+    }
+
+    /// The live clipping path around art at 0% opacity does not take the budget that the clipping
+    /// path of painted art needs, whichever comes first.
+    #[test]
+    fn unpainted_art_leaves_the_clip_budget_to_painted_art() {
+        let mut d = Document::new(40.0, 40.0);
+        let layer = d.layers[0].id;
+        let square = |d: &mut Document, r: Rect| {
+            Node::path(d.alloc_id(), shapes::rectangle(r), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0))
+        };
+        let roots = [0.0, 0.5].map(|opacity| {
+            let keys = [0.0, 20.0].map(|x| Arc::new(square(&mut d, Rect::new(x, 0.0, x + 20.0, 40.0))));
+            let clip = Node::new(d.alloc_id(), NodeKind::Blend { children: keys.to_vec(), spec: Default::default() });
+            let mut art = square(&mut d, Rect::new(5.0, 5.0, 35.0, 35.0));
+            art.opacity = opacity;
+            let id = art.id;
+            let group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(art)], clip: true });
+            d.insert(Some(layer), 0, group).unwrap();
+            id
+        });
+        let plain = roots.map(|id| d.node(id).unwrap().clone());
+
+        let mut left = vectorcraft_doc::MAX_SYMBOL_NODES;
+        let (clipped, refused) = clipped_by_ancestors(&d, roots[1], &plain[1], None, &mut ClipOutlines::new(), &mut left);
+        assert!(!refused);
+        let one = vectorcraft_doc::MAX_SYMBOL_NODES - left;
+        assert!(one > 0, "a live clipping path spends the budget");
+
+        let mut left = one;
+        let (all, refused) = clipped_roots(&d, &roots, &plain, &mut ClipOutlines::new(), &mut left);
+        assert_eq!(refused, [true, false], "the budget for one clipping path goes to the painted art");
+        assert_eq!(all[1], clipped);
+        assert_eq!(all[0], plain[0], "the results keep the order of the roots");
     }
 
     #[test]

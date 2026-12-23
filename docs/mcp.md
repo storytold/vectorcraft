@@ -11050,20 +11050,29 @@ stroke that effect takes its settings from (the topmost painted stroke). If the 
 leaves no stroke to outline, the flattened art uses
 the remaining rows and the kept object retains its original rows. If outlining still fails, the command fails
 without changes for art it flattens or visible art it keeps. A hidden object it keeps stays with its strokes.
-The command also fails without changes when a blend, envelope or repeat that shows makes too many objects to flatten,
-one in a clipping path included. A hidden one it keeps stays live, with its type. With `strokesToOutlines` off,
-so does one in the clipping path of a group or layer that the next rule leaves out for its 0% opacity.
+The command also fails without changes when a blend, envelope or repeat makes too many objects to flatten and either
+shows or clips visible art that the command flattens. A hidden clipping path still clips, so a hidden one that clips such
+art makes the command fail too. Any other hidden one stays live, with its type. With `strokesToOutlines` off, so does
+one in the clipping path of a group or layer that the next rule leaves out for its 0% opacity.
 With `strokesToOutlines` off, compositing ignores an outline failure when the object has 0% opacity and its
 parent is not a knockout group, or when an enclosing group or layer has 0% opacity and its own parent is not
 a knockout group. Failures inside a group or layer at 0% opacity directly inside a knockout group are
-reported. The rule is the same when only an object inside a group is selected.
+reported, but not those in the opacity mask of an object that is at 0% opacity itself. The rule is the same when only
+an object inside a group is selected.
 Blends, envelopes, repeats and symbol instances share one limit on the objects they make. When a blend, envelope or
-repeat that shows does not fit in it, the command fails without changes: "Flatten Transparency: the blends, envelopes
-and repeats make too many objects". The symbol art in the opacity masks of a placed file counts too. In EPS, PDF and
-print output that flattens transparency, only the masks of objects in the exported area count. Where the placed file
-or a group around it has an effect that does more than change colors or move the art, such as a Drop Shadow or a
-Transform with copies, and the file reaches that area, the masks of all its objects count. The same goes for the
-objects in a blend, envelope or repeat or under such an effect inside the file.
+repeat that shows, or that clips visible art the command flattens, does not fit in it, the command fails without
+changes: "Flatten Transparency: the blends, envelopes and repeats make too many objects". The art that symbol
+instances make in the opacity masks of a placed file counts too,
+and so does that of the blends, envelopes and repeats there that hold symbols or geometry effects. The mask of an
+object at 0% opacity does not count, unless that object is in a blend, envelope or repeat or in a group with effects
+(for the clipping path of a clip group, an effect that changes shapes). In EPS, PDF and print output that flattens
+transparency, only the masks of objects in the exported area count. Where the placed file or a group around it has an
+effect that does more than change colors or move the art, such as a Drop Shadow or a Transform with copies, and the
+file reaches that area, the masks of all its objects count. The same goes for the objects in a blend, envelope or
+repeat or under such an effect inside the file. An envelope bends the linked masks of its objects with the art before
+that check, so their art counts wherever the objects are. When the art of the masks does not fit, the command fails
+without changes: "Flatten Transparency: the opacity masks in a placed file make too many objects", or with the first
+message for a mask on art in a blend, envelope or repeat.
 The Repeats that `textToOutlines` replaces with placed copies have their own limit
 of 4,000,000 objects in all. Past it, the command fails without changes: "Expand Repeat: generated artwork exceeds the
 expansion limit".
@@ -23063,7 +23072,18 @@ VectorCraft's own rule, and envelopes of type in saved files redraw by it.
 Everything inside bends with the envelope: images as a raster mesh warp (cut into pieces by Fidelity, each a clipped
 image under its own affine map; SVG shares the pixels between the pieces), symbol instances as their symbol's art,
 and with Distort Appearance the strokes of paths (as their filled outlines) and geometry effects; with it, Distort
-Linear Gradients bends linear gradients and Distort Pattern Fills the pattern tiles. Type's strokes (its characters'
+Linear Gradients bends linear gradients and Distort Pattern Fills the pattern tiles. The strokes and pattern
+fills of a clipping path bend the same way: the path clips to its bent shape, its fill paints behind the clipped art
+and its strokes paint over it. With Distort Appearance, Expand gives a stroked clipping path as a group of the clip
+group and the outlined strokes. A clipping path whose only stroke has a brush stays one path with that stroke, unless
+Distort Pattern Fills bends a pattern fill of the path: Expand then gives the brushed stroke, still a stroke with its
+brush, as a path of its own over the clip group. An Outline Stroke effect on a clipping path or on its fill outlines
+the path's own stroke, here and in Expand Appearance, unless the effect has a `width` of its own.
+There is one exception to Distort Pattern Fills, in clipping paths and in other art. A composite print that flattens
+transparency with `advanced.overprints` set to `simulate` keeps the tiles straight in the envelopes inside a symbol's
+art, for an instance that has geometry or raster effects on its fill or stroke and shows type with overprinting
+characters. An envelope around the instance bends its tiles in that print too.
+Type's strokes (its characters'
 and those on its own appearance) don't bend, with Distort Appearance or without: they paint along the bent glyph
 outlines at their own weight, as `.ai` files draw type in an envelope, so a squeezed or stretched envelope keeps them
 as wide as they are, also in an envelope inside an envelope (#6644). Their geometry effects and an opacity mask on
