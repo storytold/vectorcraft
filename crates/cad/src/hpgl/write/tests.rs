@@ -843,6 +843,33 @@ fn art_that_paints_nothing_past_the_plotter_range_gives_no_warning() {
     }
 }
 
+/// An image on the region asked for past the plotter's range is left out with the warning that any
+/// image gives, alone, in a group and in a symbol. One off that region gives none.
+#[test]
+fn an_image_past_the_plotter_range_is_left_out_with_its_warning() {
+    let image = |x: f64| {
+        let image = vectorcraft_doc::ImageObject {
+            key: "raster-1".into(),
+            width: 4,
+            height: 2,
+            xf: Affine::translate((x, 20.0)) * Affine::scale(5.0),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        Node::new(vectorcraft_doc::NodeId(900), NodeKind::Image(Box::new(image)))
+    };
+    for (x, warnings) in [(690_000.0, &[IMAGES][..]), (700_100.0, &[])] {
+        let alone = doc_with(|_| vec![image(x)]);
+        let group = doc_with(|d| vec![Node::group(d.alloc_id(), vec![Arc::new(image(x))])]);
+        for (holder, d) in [("image", alone), ("group", group), ("symbol", symbol_doc(image(x), |_| {}))] {
+            let out = plot(&d, &HpglOptions { region: Rect::new(0.0, 0.0, 700_000.0, 100.0), ..HpglOptions::default() });
+            assert_eq!(out.warnings, warnings, "{holder} at {x}");
+            assert_eq!(text(&out), "IN;PU;SP0;", "{holder} at {x}");
+        }
+    }
+}
+
 /// Walking art that is not plotted, to see whether it crosses the region past the plotter's range,
 /// spends none of the objects that plotted symbol art may hold.
 #[test]

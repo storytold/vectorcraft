@@ -700,8 +700,9 @@ impl<'a> Walk<'a> {
     /// the plotter's range? The box of `n` can touch that region where nothing is drawn: fills and
     /// strokes can paint nothing, and [`Walk::type_reaches`] measures an object that holds type by a
     /// box that can be larger than its glyphs. So the art itself is walked, and [`Walk::add`] warns of
-    /// a line that crosses. The plot draws none of this art: the walk keeps no lines and no warnings,
-    /// and spends limits of its own. Art that a limit keeps it from walking counts as crossing.
+    /// a line that crosses. The plot draws none of this art: the walk keeps no lines, and of its
+    /// warnings only those of images and inline graphics, which a plot leaves out anywhere. It spends
+    /// limits of its own. Art that a limit keeps it from walking counts as crossing.
     fn art_past_range(&mut self, n: &Node) -> bool {
         if self.range_walking {
             // Inside such a walk, the art gives its warnings to that walk.
@@ -717,6 +718,11 @@ impl<'a> Walk<'a> {
         let walked = std::mem::replace(&mut self.warnings, kept);
         self.swap_spent();
         self.range_walking = false;
+        for w in [IMAGES, INLINE_GRAPHICS] {
+            if walked.iter().any(|walked| walked == w) {
+                self.warn(w);
+            }
+        }
         walked.iter().any(|w| [OUT_OF_RANGE, TOO_MANY_POINTS, TOO_DEEP, LIVE_LEFT_OUT, SYMBOLS_LEFT_OUT].contains(&w.as_str()))
     }
 
