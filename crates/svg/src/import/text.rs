@@ -1548,7 +1548,14 @@ impl Ctx {
         warnings.extend(bidi_notes.into_iter().map(|note| format!("{label}: {note}")));
         let under = stroke_under(&mut cells, label, warnings);
         // How far each character's alphabetic baseline is below its place.
-        let drops: Vec<Option<f64>> = cs.chars.iter().map(|(_, el)| self.elem(*el).drop).collect();
+        let mut drops: Vec<Option<f64>> = cs.chars.iter().map(|(_, el)| self.elem(*el).drop).collect();
+        // White space that asks for no baseline, as between two `<tspan>`s that do, goes with the
+        // character before it.
+        for i in 1..n {
+            if drops[i].is_none() && cs.chars[i].0.is_whitespace() {
+                drops[i] = drops[i - 1];
+            }
+        }
         let drop: Vec<f64> = drops.iter().map(|d| d.unwrap_or(0.0)).collect();
 
         let path = cs.path.and_then(|tp| match self.text_path(xml, tp) {

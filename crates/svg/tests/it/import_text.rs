@@ -1308,6 +1308,12 @@ fn lines_keep_to_their_own_baselines() {
     assert!(t.runs.iter().all(|r| r.style.baseline_shift == 0.0), "{:?}", t.runs);
     let got = drawn_at(t);
     assert!(close(got[0].y, 100.0 + at("hanging", 40.0), 1e-6) && close(got[1].y, 150.0 + at("hanging", 20.0), 1e-6), "{got:?}");
+    // The space between two lines that name their baseline themselves isn't raised off the first.
+    let spaced = r#"<text font-size="40"><tspan x="10" y="100" alignment-baseline="middle">One</tspan> <tspan x="10" y="150" alignment-baseline="middle">Two</tspan></text>"#;
+    let d = open(spaced);
+    let t = only_text(&d);
+    assert_eq!(t.plain_text(), "One \nTwo");
+    assert!(t.runs.iter().all(|r| r.style.baseline_shift == 0.0), "{:?}", t.runs);
     // Smaller type beside larger type hanging from the same y: the next small line is still a line,
     // though its baseline is only a little below the large type's.
     let beside = r#"<text dominant-baseline="hanging"><tspan x="0" y="100" font-size="40">72</tspan><tspan x="60" y="100" font-size="12">beats</tspan><tspan x="60" y="126" font-size="12">per minute</tspan></text>"#;
