@@ -195,17 +195,21 @@ private editing data. VectorCraft:
   when the copy leaves out an earlier part, such as an empty path, a change applies to a different part or to none. When an instance's
   changes together take more than 1 MiB, none of them is written, without a warning. Paths, compound paths and groups with live effects keep them as art styles: the drawn look, the object
   itself and the style it names, for a fill and a stroke at most in solid colors or the object's gradient (a stroke
-  with its variable-width profile), filled by the non-zero rule, with Drop Shadow, Inner Glow, Outer Glow, Feather,
-  Round Corners, Scribble, Convert to Shape, Offset Path, Outline Object or Outline Stroke, and groups with Pathfinder ›
-  Add. Groups keep them when their members are paths, compound paths or such groups, without effects of their own; when the
+  with its variable-width profile), filled by the non-zero or the even-odd rule, with Drop Shadow, Inner Glow, Outer Glow, Feather,
+  Round Corners, Scribble, Convert to Shape, Offset Path, Outline Object or Outline Stroke, and groups with a
+  [Pathfinder effect](https://helpx.adobe.com/illustrator/desktop/manage-objects/reshape-transform-objects/combine-objects-using-pathfinder-effects.html)
+  other than Trap that has the default Pathfinder Options, Soft Mix with its Mixing Rate; a group whose Pathfinder effect has
+  other options is written with the operation applied, and so is one whose Divide or Outline has a shown member with a
+  stroke and no fill, whose Trim, Merge or Crop has a shown member with a stroke, or where one of these five follows an
+  Outline. Groups keep them when their members are paths, compound paths or such groups, without effects of their own; when the
   group's effects change its members' outlines, a member's strokes are plain lines, and its fills are not pattern
   fills written as tiles or gradients that fit their object. The look holds the object's vector art, without the shadow, glow or feather.
   This holds for objects on the layers and in opacity masks' art, the masks' art in a symbol's art and in a pattern's tile
   included; a symbol's or a pattern's other objects are written as described next. Other objects with
   live effects are written as their vector art with their geometry effects applied, and their other effects, such as
   Drop Shadow, the glows and Feather, are left out with a warning. A path, compound path or group linked to a graphic style names it when it has the style's
-  appearance and the style is written; other links to graphic styles, those on a styled group's members included, are
-  left out with a warning. The Graphic Styles panel's styles are written in its order, with their fills, strokes, transparency and effects (Warp,
+  appearance and the style is written; other links to graphic styles, those on a styled group's members and those of
+  paths filled by the even-odd rule included, are left out with a warning. The Graphic Styles panel's styles are written in its order, with their fills, strokes, transparency and effects (Warp,
   Transform, Free Distort, Pucker & Bloat, Twist, Zig Zag and Gaussian Blur too). Styles with gradient or pattern fills,
   with fills, strokes or effects the reader doesn't read back, with a name another style has, with names over 1,024
   bytes and past 4,096 styles are left out with a warning. A panel with no style written opens with a new document's
@@ -228,7 +232,8 @@ private editing data. VectorCraft:
   Path); a replaced spine is written with an anchor where each key object sits, so it opens with those anchors and
   lays out the same steps. Blends with easing, a color shift, start points, or Fill to Stroke as Rings,
   with effects, an appearance or an opacity mask of their own, of objects other than paths, compound paths and
-  groups, of clipping groups, of more than 62 key objects, with a hidden key object, holding another blend, of key
+  groups, of clipping groups whose clipping object is hidden or isn't a path or compound path, of more than 62 key
+  objects, with a hidden key object, holding another blend, of key
   objects with geometry or Pathfinder effects or a group's own fills and strokes, of key objects the editing copy
   would change (empty paths or subpaths, paths and compound path members of several subpaths, several fills or
   strokes, strokes a plain line can't draw, dashes of
@@ -250,12 +255,14 @@ private editing data. VectorCraft:
   Point type, area type (with its rows, columns,
   gutters and first baseline, threaded frames included) and type on a path are written as text: a text object for
   each, naming its story in the text document, with the characters, fonts, sizes, leading, tracking, baseline shift, character rotation,
-  kerning turned off (0) or optical, scales, solid fills and strokes, capitals and paragraph alignment, indents, spacing and direction, and
+  kerning turned off (0) or optical, scales, solid and pattern fills and strokes, capitals and paragraph alignment, indents, spacing and direction, and
   type on a path with its effect, Align to Path and spacing (as a whole number, so it may move by up to a quarter of a
   point; only in horizontal Rainbow type spaced above 0 at Baseline or below 0 at Ascender alignment, where its path
   bends one way and the number is at most 1000, and on a large canvas, where one of the number is ten points, only
   where it moves the spacing no further than that quarter: other spacing is left out with a warning); other character
-  and paragraph attributes are left out with a warning. A font of the text document's font set that is a variable font
+  and paragraph attributes are left out with a warning. A pattern fill or stroke of type is written as black in the
+  text document and names an art style of one paint, which holds the pattern and its place on the page, in the form the
+  reader above reads. A font of the text document's font set that is a variable font
   also names where in its design space the type is set (each `fvar` axis in the font's order, as 16.16 fixed: the named
   instance's setting, or the run's own Variable Font setting) and its version string, so the type doesn't open at the
   font's default instance (#6388); two settings of one font are two fonts of the set. A static font names no design space, and names its version when its PostScript name alone would give the reader another installed copy (another version, or a copy of that name in another family), so the type opens in its own copy again; two such copies are two fonts of the set. When an installed variable font has a named instance of a static font's PostScript name and the type doesn't choose the static font's version, the static font names that instance's setting and the variable font's version (#6756). VectorCraft reopens such type in the variable font, so the save reports it as losing attributes. A version longer than the reader takes (256 bytes) can't pick a copy: type in a copy its name alone doesn't give back is then reported as losing attributes. Each run's baseline direction is written in the form the reader
@@ -266,7 +273,8 @@ private editing data. VectorCraft:
   clipping object, mirrored type, turned or unevenly scaled area type and type on a path, area type in an open frame,
   type on an open path whose ends meet, area type whose wrap cannot be reconstructed from plain saved paths, compound paths or groups, type of only white space, threads of
   type on a path, threads whose frames differ in orientation, type and stories past the sizes VectorCraft's reader reads, and
-  type with inline graphics, ruby, gradient or pattern paint or an appearance or opacity mask of its own, other patterns, other clipping objects and other live
+  type with inline graphics, ruby or gradient paint or an appearance or opacity mask of its own, pattern-painted type in a
+  symbol's definition or an envelope's contents or with a pattern that isn't written as a pattern, other patterns, other clipping objects and other live
   objects (placed documents included) are written as plain filled and stroked paths, and freeform gradients, gradients along
   or across a stroke and gradients without stops, with more than 256 stops or without extent as their average
   color, each with a warning. Gradients that dither are written without dither's noise, Perceptual gradients and
@@ -396,7 +404,8 @@ private editing data. VectorCraft:
   An image whose color space `XC` sets to one ink (`n [… (name) /Separation] XC`) comes in as a grayscale image of
   the ink (black at 100 %) colorized by the ink (its spot swatch, or a process plate's CMYK color), its alpha channel
   as its opacity mask (#6350). Its samples are read as the ink's tints (255 at 100 %), or as gray levels (0 at 100 %)
-  when the number in ImageMask's place is 2.
+  when the number in ImageMask's place is 2. An image on `%_` lines, as in an opacity mask's art or a pattern's tile,
+  keeps its ink and its color space the same way (#13935).
   The editing data VectorCraft saves holds a black-and-white image colorized with a process or global color as such
   an image mask (`ImageMask` 1, which the published format specification, version 7.0, section 8.1,
   names transparent and colorized), so it stays see-through and colorized (#13934). Clear pixels count
@@ -459,7 +468,7 @@ Gradient meshes in the editing data keep each point's own color where a patch's 
 | Text `.txt` | place, export | open as a new letter-size document, place (Text Import Options for both) | yes | place reads Unicode and ANSI, and Shift JIS, GB2312, Chinese Big 5, Cyrillic, GB18030, Greek, Turkish, Baltic and Central European through the WHATWG Encoding Standard's decoders (VectorCraft's own mapping); `tests/textimport.rs`, `place/text.rs`; fuzzed (`text_import_fuzz.rs`) |
 | RTF `.rtf` | place | open as a new letter-size document, place (area type with fonts, size, bold, italic, underline, strikethrough, caps, superscript and subscript, color, alignment, indents and paragraph spacing) | no | `tests/textimport.rs`, `place/rtf.rs`; fuzzed (`text_import_fuzz.rs`); `\'hh` bytes read as Windows-1252 or Mac Roman only; open refuses a file that ends inside a group, and place takes the text read before the end |
 | Word `.docx` | place | open as a new letter-size document, place (area type with the document's styles and its fonts, size, bold, italic, underline, strikethrough, caps, superscript and subscript, color, alignment, indents and paragraph spacing) | no | `tests/textimport.rs`, `place/docx.rs`; fuzzed (`text_import_fuzz.rs`); list numbers, pictures and text boxes are left out |
-| Word `.doc` | place | open as a new letter-size document, place (area type with the same formatting as `.docx`, from the style sheet's styles and direct formatting; Word 97 and later) | no | `tests/textimport.rs`, `place/doc.rs`; fuzzed (`text_import_fuzz.rs`); pictures, headers, footers, notes, comments and text boxes are left out with a warning; encrypted and fast-saved documents are refused |
+| Word `.doc` | place | open as a new letter-size document, place (area type with the same formatting as `.docx`, from the style sheet's styles, direct formatting and the piece table; Word 97 and later, fast-saved documents included) | no | `tests/textimport.rs`, `place/doc.rs`; fuzzed (`text_import_fuzz.rs`); pictures, headers, footers, notes, comments and text boxes are left out with a warning; encrypted documents are refused |
 | CSS | export (CSS Properties) | — | yes | |
 | OBJ / USDA / glTF | 3D export | — | yes, also USDZ (a 3D asset of Asset Export: `assets.add3D`, `assets.export3D`) | each solid of an object with Extrude & Bevel, Revolve, Inflate or Rotate is a triangle mesh of its faces before projection, at the object's 3D rotation, y up, with a two-sided material in its paint's color; glTF 2.0 is one `.gltf` with its buffer embedded, in meters; USDA and OBJ are in points (USDA says its `metersPerUnit`), OBJ with an `.mtl`; USDZ stores the USDA uncompressed on a 64-byte boundary; tests in `crates/three-d/src/mesh/tests.rs`, `crates/engine/src/cmd/fileio/mesh3d/tests.rs` and `crates/engine/src/tests/assets_3d.rs` |
 | Affinity `.af`, `.afdesign`, `.afpub` | no | yes (beyond Illustrator) | no (#665) | 51 pinned files, [affinity-validation.md](affinity-validation.md) |
@@ -492,7 +501,7 @@ Stop opacity on translated artboards remains outside this regression coverage.
 - [x] Authored ordering is protected per stretch; ordinary stretches still reconstruct visual-order text. Outlines mode is unchanged.
 - [ ] Exact redistribution of one replacement over several lines/styles, and general mixed-direction paragraph layout. Replacement uses the first placed glyph's line/style. Tags deeper than 128 and replacements over 64 KiB encoded (at most 192 KiB decoded) fall back to glyph mappings with a warning; an outer accepted owner survives deeper tags.
 
-- [x] Stroked type (text rendering modes 1, 2, 5 and 6, with or without `ActualText`) keeps the line cap, line join and miter limit of the graphics state it is stroked with, as paths do; glyphs stroked with another cap, join or miter limit are a run of their own, also a glyph filled and then stroked otherwise than the run its fill joined (#7741, `imported_stroked_type_keeps_the_files_cap_join_and_miter_limit` in `crates/pdf/src/tests/textstroke.rs`). The dash array is not carried to the characters yet.
+- [x] Stroked type (text rendering modes 1, 2, 5 and 6, with or without `ActualText`) keeps the line cap, line join, miter limit and dash pattern (array and phase) of the graphics state it is stroked with, as paths do; glyphs stroked with another cap, join, miter limit or dash pattern are a run of their own, also a glyph filled and then stroked otherwise than the run its fill joined (#7741, `imported_stroked_type_keeps_the_files_cap_join_and_miter_limit` and `imported_stroked_type_keeps_the_files_dash_pattern` in `crates/pdf/src/tests/textstroke.rs`). Text imported as outlines keeps glyphs stroked differently as separate paths (`text_imported_as_outlines_keeps_each_dash_pattern` there).
 - [x] Type filled and stroked by one text-showing operator (text rendering modes 2 and 6: the reader fills all of a `Tj` or `TJ`, every string of the array, before it strokes the same glyphs) comes in as one type object, filled and stroked, as it does glyph by glyph; a stroke over no filled glyph (modes 1 and 5, or stroked type of its own) stays stroke only (#8015, `a_word_filled_then_stroked_imports_as_one_filled_and_stroked_type` in `crates/pdf/src/tests/textstroke.rs`, `a_vertical_column_filled_then_stroked_is_one_filled_and_stroked_type` in `crates/pdf/src/tests/text_placement.rs`). Translucent type filled and stroked stays a filled object and a stroked one, as the file composites them apiece (`translucent_fill_and_stroke_text_stays_two_objects`). A glyph filled only right after one filled and stroked (`2 Tr (B) Tj 0 Tr (C) Tj`) joins the same type object filled only, not stroked (#8300, `a_glyph_filled_only_after_one_filled_and_stroked_is_not_stroked`). A `TJ` whose kerning starts a new line part way through (`[(AB) -3500 (CD)] TJ`) comes in as a type object filled and stroked for each part, also when it jumps back or starts two new lines, and when it draws a glyph again where it drew one (`[(A) -3500 (B) 4834 (A)] TJ`: each copy is stroked where it was filled), up to 65 lines in one operator (the 64 its fill pass finished, kept back, and the open one): past them each part stays a filled object and a stroked one, the fills first, as the file draws them (`a_tj_over_more_lines_than_are_kept_comes_in_as_fill_and_stroke_apart`), also when its last part draws its first glyph again where it began (`a_tj_over_more_lines_than_are_kept_that_ends_where_it_began_stays_fill_and_stroke_apart`), and type filled and stroked after it still comes in filled and stroked (`type_after_a_tj_over_more_lines_than_are_kept_is_filled_and_stroked`), as does type filled and stroked after a page of type filled only, more than 64 lines, with or without a path between (`type_filled_and_stroked_after_a_dense_page_of_filled_type_is_filled_and_stroked`), and after a path where a glyph filled only on such a line stood (`type_filled_and_stroked_over_a_finished_glyph_after_a_path_is_filled_and_stroked`); in an `ActualText` span it stays one replacement type object, filled and stroked, on the first glyph's line and in its style, also when it draws a glyph again; stroked only (modes 1 and 5) it stays stroke only, and translucent it stays a filled object and a stroked one for each part (#8543, `a_tj_whose_kerning_starts_a_new_line_is_filled_and_stroked`, `a_tj_that_draws_a_glyph_again_where_it_drew_one_strokes_each_copy`, `a_tj_that_draws_a_glyph_again_in_an_actual_text_span_strokes_the_replacement`, `a_stroked_tj_whose_kerning_starts_a_new_line_stays_stroke_only`, `a_translucent_tj_whose_kerning_starts_a_new_line_stays_fill_and_stroke_apart`). A stroke pass past the 4,096 strokes held at once still strokes its own operator's glyphs, also when an operator before it filled the same glyphs at the same places (`a_long_stroke_pass_strokes_its_own_glyphs_not_one_filled_before`, `a_long_stroke_pass_does_not_take_the_same_glyphs_filled_by_an_operator_before`). A stroke after stroked type of its own, in another `ActualText` span, or after a span starts or ends, goes over no glyph filled before it, the glyph drawn last included: it stays type of its own, drawn in order, and each span keeps its replacement text (`a_stroke_after_stroked_type_of_its_own_does_not_join_a_glyph_filled_before`, `a_stroke_in_an_actual_text_span_does_not_take_an_earlier_spans_glyph`, `a_stroke_after_an_actual_text_span_does_not_take_a_glyph_filled_before_it`).
 - [ ] PDF type filled and stroked at less than full opacity as one type object: it still comes in as a filled object and a stroked one (#8015).
 

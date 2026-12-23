@@ -97,6 +97,10 @@ impl<'a> Reader<'a> {
                 self.pattern_raster_canvas = true;
                 return Ok(());
             }
+            if bytes == crate::ai_editing::TEMPLATE_LAYERS_FLAGGED.as_bytes() {
+                self.template_layers_flagged = true;
+                return Ok(());
+            }
             if bytes == b"%EndComments" {
                 self.header_done = true;
             }
@@ -204,11 +208,13 @@ impl<'a> Reader<'a> {
             self.image_link = None;
             let raster = self.raster.take();
             self.images_incomplete |= raster.as_ref().is_some_and(|r| r.operands.is_none() && !r.header_read);
-            if let Some(Raster { operands: Some(vals), mut samples, half, max, ink, .. }) = raster {
+            if let Some(Raster { operands: Some(vals), mut samples, half, max, space, ink, .. }) = raster {
                 end_hex(&mut samples, half, max);
-                // The image's ink (`XC`) stays for `image_from` to read.
-                self.raster = Some(Raster { ink, ..Raster::default() });
+                // The image's color space (`XN`) and ink (`XC`) stay for `image_from` to read.
+                self.raster = Some(Raster { space, ink, ..Raster::default() });
+                self.image_hidden = hidden;
                 let read = self.image_from(vals, &samples, true);
+                self.image_hidden = false;
                 self.raster = None;
                 return read;
             }
@@ -920,6 +926,7 @@ impl<'a> Reader<'a> {
         sub.set_color_model(self.color_model);
         // In a space of its own (y down), with no head to take.
         sub.pattern = Some(PatternHead { taken: true, ..PatternHead::default() });
+        sub.in_brush_art = true;
         sub.subreader_depth = self.subreader_depth + 1;
         // The gradients, art styles and patterns defined so far, and which patterns are in the
         // version 7 form, lent.
