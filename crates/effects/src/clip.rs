@@ -689,7 +689,7 @@ fn convex_corners(outline: &Node) -> Option<Vec<craft_geom::Point>> {
 }
 
 /// Twice the signed area of polygon `poly`.
-fn signed_area(poly: &[craft_geom::Point]) -> f64 {
+pub(crate) fn signed_area(poly: &[craft_geom::Point]) -> f64 {
     poly.iter().zip(poly.iter().cycle().skip(1)).map(|(a, b)| a.to_vec2().cross(b.to_vec2())).sum()
 }
 

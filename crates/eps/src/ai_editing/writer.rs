@@ -281,6 +281,9 @@ pub(super) struct Writer<'a> {
     /// The objects bound to variables so far, in the order they are written: each one's id, its XML
     /// id and the variables it is bound to ([`Self::bound_variables`]).
     bound: Vec<(vectorcraft_doc::NodeId, String, Vec<String>)>,
+    /// The changed copies of the widened piece being written ([`Self::member`]: the piece and its
+    /// clipping path), each with the object it is written in place of.
+    widened: Vec<(*const Node, *const Node)>,
     /// The text document: the stories of the type written as text.
     pub(super) texts: texts::TextDoc,
     /// The area type with wrap shapes that may be written as type ([`texts::wraps_held`]).
@@ -435,6 +438,7 @@ impl<'a> Writer<'a> {
             styled_copy: false,
             typed: false,
             bound: vec![],
+            widened: vec![],
             asset_ids: assets::art_ids(doc),
             asset_written: HashSet::new(),
             asset_order: vec![],
@@ -824,10 +828,17 @@ impl<'a> Writer<'a> {
     }
 
     /// Member `c` of a group, a piece of an opaque mesh-warped image ([`opaque_warp_pieces`])
-    /// reaching [`PIECE_REACH`] past its triangle.
+    /// reaching [`PIECE_REACH`] past its triangle, with the variables `c` and its clipping path are
+    /// bound to.
     fn member(&mut self, c: &Node, opaque_piece: bool) {
         let wide = if opaque_piece { vectorcraft_effects::widened_warp_piece(c, PIECE_REACH) } else { None };
-        self.node(wide.as_ref().unwrap_or(c));
+        let Some(wide) = wide else { return self.node(c) };
+        let parts = |n: &Node| n.children().into_iter().flatten().map(Arc::as_ptr).collect::<Vec<_>>();
+        let mut copies = vec![(std::ptr::from_ref(&wide), std::ptr::from_ref(c))];
+        copies.extend(parts(&wide).into_iter().zip(parts(c)));
+        let outer = std::mem::replace(&mut self.widened, copies);
+        self.node(&wide);
+        self.widened = outer;
     }
 
     /// One object: its state before it, its transparency, and its name and opacity mask after it.
