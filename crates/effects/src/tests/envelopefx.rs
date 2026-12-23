@@ -46,12 +46,13 @@ fn bending() -> EnvelopeOptions {
     EnvelopeOptions { distort_appearance: true, distort_pattern_fills: true, ..Default::default() }
 }
 
-/// The painted fills and strokes in `art`, each with the bounds of its path and whether it is a stroke.
+/// The painted fills and strokes in `art`, each with the bounds of its path or compound path and
+/// whether it is a stroke.
 fn painted(art: &Node) -> Vec<(Rect, bool)> {
     let mut rows = vec![];
     art.walk(&mut |n| {
         for item in n.appearance.items.iter().filter(|item| crate::paints(item)) {
-            let bounds = n.path_data().and_then(|path| path.bounds()).expect("a path");
+            let bounds = n.geometric_bounds().expect("a shape");
             rows.push((bounds, matches!(item, AppearanceItem::Stroke(_))));
         }
     });
