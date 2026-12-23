@@ -8269,6 +8269,31 @@ fn masked_type_keeps_its_transparency() {
     assert!(got.extras().mask.is_some(), "{program}");
 }
 
+/// Type with an opacity mask on a large canvas, written at 1/10, stays type, and its mask comes back
+/// at its own size and place whether it is linked to the type or not.
+#[test]
+fn masked_type_on_a_large_canvas_keeps_its_mask_in_place() {
+    let bounds = Rect::new(12.0, 16.0, 40.0, 66.0);
+    for linked in [true, false] {
+        let mut doc = on_large_canvas(Document::new(200.0, 100.0));
+        let mut n = label(&mut doc, 10.0, 60.0, "Masked");
+        let mask = rect_mask(doc.alloc_id().0, bounds, solid(Color::WHITE), true, false, linked);
+        n.extras_mut().mask = Some(Box::new(mask));
+        put(&mut doc, n);
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(!out.warnings.iter().any(|w| w == writer::TYPE), "{:?}", out.warnings);
+        let back = read_back(&doc);
+        let [got] = back.layers[0].children().unwrap().as_slice() else { panic!("{:?}", back.layers[0]) };
+        assert!(matches!(got.kind, NodeKind::Text(_)), "{got:?}");
+        let mask = got.extras().mask.as_deref().unwrap();
+        assert_eq!(mask.linked, linked);
+        assert!(!mask.art.extras().compact_unlinked_mask);
+        let b = mask.art.geometric_bounds().unwrap();
+        let moved = [b.x0 - bounds.x0, b.y0 - bounds.y0, b.x1 - bounds.x1, b.y1 - bounds.y1];
+        assert!(moved.into_iter().all(|d| d.abs() < 1e-3), "linked {linked}: {b:?}");
+    }
+}
+
 /// Type with an opacity mask in a symbol's art stays type with its mask there.
 #[test]
 fn masked_type_in_a_symbols_art_stays_type() {
@@ -10730,8 +10755,40 @@ fn a_styled_objects_mask_is_written_as_it_draws() {
     }
 }
 
-/// Masks nested in a styled object's mask have their art's geometry effects applied at each level,
-/// when the masked art of the outer mask has an effect no art style holds of its own.
+/// The opacity masks of a group written with an art style, of the group in it and of the path in
+/// that one each have a geometry effect that no art style holds (Roughen) applied to their art, and
+/// the group comes back with its effect and all three masks.
+#[test]
+fn the_masks_in_a_styled_group_are_written_as_they_draw() {
+    let rough = fx("distort.roughen", serde_json::json!({"size": 6.0, "relative": false, "points": "corner"}));
+    let (got, warnings, program) = read_one(|doc| {
+        let mut art = |w: f64| styled_rect(doc, "Rough", Rect::new(0.0, 0.0, w, 90.0), solid(Color::BLACK), Paint::None, vec![rough.clone()]);
+        let (on_group, on_inner, on_path) = (art(80.0), art(70.0), art(60.0));
+        let path = square(doc, Rect::new(10.0, 20.0, 90.0, 80.0), Color::BLACK);
+        let beside = square(doc, Rect::new(20.0, 30.0, 95.0, 85.0), Color::BLACK);
+        let inner = group(doc, vec![with_mask(path, on_path), beside], false);
+        let mut styled = group(doc, vec![with_mask(inner, on_inner)], false);
+        styled.appearance.effects = vec![drop_shadow()];
+        with_mask(styled, on_group)
+    });
+    assert!(matches!(got.kind, NodeKind::Group { .. }), "{program}");
+    assert_eq!(got.appearance.effects.len(), 1, "{program}");
+    assert!(!warnings.iter().any(|w| w == writer::EFFECTS), "{warnings:?}");
+    let mut anchors = vec![];
+    vectorcraft_doc::swatches::walk_with_masks(&got, &mut |n| {
+        if let Some(m) = n.extras().mask.as_ref() {
+            let NodeKind::Path { path, .. } = &m.art.kind else { panic!("{:?}: {program}", m.art) };
+            anchors.push(path.subpaths.iter().map(|sp| sp.anchors.len()).sum::<usize>());
+        }
+    });
+    assert_eq!(anchors.len(), 3, "{program}");
+    for count in anchors {
+        assert!(count > 4, "a rectangle without its effect: {program}");
+    }
+}
+
+/// The art of a styled object's mask has Roughen, which no art style holds, and an opacity mask of
+/// its own whose art has Roughen too: both are written with the effect applied.
 #[test]
 fn the_nested_mask_of_a_styled_object_is_written_as_it_draws() {
     let rough = fx("distort.roughen", serde_json::json!({"size": 6.0, "relative": false, "points": "corner"}));
