@@ -390,7 +390,8 @@ private editing data. VectorCraft:
   An image whose color space `XC` sets to one ink (`n [… (name) /Separation] XC`) comes in as a grayscale image of
   the ink (black at 100 %) colorized by the ink (its spot swatch, or a process plate's CMYK color), its alpha channel
   as its opacity mask (#6350). Its samples are read as the ink's tints (255 at 100 %), or as gray levels (0 at 100 %)
-  when the number in ImageMask's place is 2.
+  when the number in ImageMask's place is 2. An image on `%_` lines, as in an opacity mask's art or a pattern's tile,
+  keeps its ink and its color space the same way (#13935).
   The editing data VectorCraft saves holds a black-and-white image colorized with a process or global color as such
   an image mask (`ImageMask` 1, which the published format specification, version 7.0, section 8.1,
   names transparent and colorized), so it stays see-through and colorized (#13934). Clear pixels count

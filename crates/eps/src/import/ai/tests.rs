@@ -3987,6 +3987,81 @@ fn a_separation_image_with_hex_comment_lines_keeps_its_ink() {
     assert_eq!((0..3).map(|x| img.get_pixel(x, 0).0[0]).collect::<Vec<_>>(), [255, 127, 0]);
 }
 
+/// An image in an opacity mask's art, whose markers are on `%_` lines with the rest of it, keeps
+/// what the operators between them say: the ink of `XC`, by which its samples are tints, and the
+/// color space of `XN`, whatever the type number after it says.
+#[test]
+fn an_image_on_hidden_lines_keeps_its_ink_and_color_space() {
+    // GUARDS: `%_%AI5_BeginRaster` started no image, so the ink and the color space were dropped.
+    let square = format!("{RED}{}f\n", rect_path(0.0, 0.0, 10.0, 10.0));
+    let masked = |raster: &str| {
+        let mask = on_hidden_lines(&format!("/ArtDictionary :\n/Mask :\n0 /Bool (Disabled) ,\nX=\n{raster}N\nX+\n (Art) ,\n; (AI9_Mask) ,\n;\n"));
+        let r = read_ok(&layer(&format!("{square}{mask}")));
+        let a = art(&r.doc);
+        let mut images = vec![];
+        a[0].extras().mask.as_ref().expect("the opacity mask").art.walk(&mut |n| {
+            if let NodeKind::Image(im) = &n.kind {
+                images.push((r.doc.images[&im.key].clone(), n.extras().colorize.as_deref().cloned()));
+            }
+        });
+        let [image] = images.as_slice() else { panic!("{images:?}: {:?}", r.warnings) };
+        image.clone()
+    };
+    let m = "[ 1 0 0 1 0 100 ]";
+    let ink = "() 1 XG\n1 [0 0 0 1 /DeviceCMYK (Black Ink) /Separation] XC\n";
+    let (image, colorize) = masked(&raster7(ink, m, (3, 1), "XI", "%0080FF\n").replace(" 8 3 0 0 0 0 XI", " 8 1 0 0 0 3 XI"));
+    assert!(matches!(&colorize, Some(Paint::Solid { swatch: Some(s), .. }) if s == "Black Ink"), "{colorize:?}");
+    let levels: Vec<u8> = image.rgba().unwrap().2.chunks(4).map(|p| p[0]).collect();
+    assert_eq!(levels, [255, 127, 0], "no ink, half, 100 % ink");
+    let cmyk = raster7("() 1 XG\n/DeviceCMYK XN\n", m, (1, 1), "XI", "%FF008000\n");
+    let (image, colorize) = masked(&cmyk);
+    assert_eq!((image.cmyk().map(|i| i.data), colorize), (Some(vec![255, 0, 128, 0]), None));
+    // So does one on plain lines.
+    let r = read_ok(&layer(&format!("{cmyk}N\n")));
+    let NodeKind::Image(im) = &art(&r.doc)[0].kind else { panic!("{:?}", r.warnings) };
+    assert_eq!(r.doc.images[&im.key].cmyk().map(|i| i.data), Some(vec![255, 0, 128, 0]));
+}
+
+/// An image with hex samples on `%_` lines is the copy of a styled object, as one with binary
+/// samples there is: with a style the file doesn't define, the object's drawn look stands for it
+/// alone. So it does for an image past the hard limits, which gets no box beside the look.
+#[test]
+fn an_image_with_hex_samples_on_hidden_lines_does_not_come_in_beside_its_look() {
+    // GUARDS: the image, or its box, came in as a second, visible object.
+    let look = format!("0 Ae\nu\n{RED}{}f\nU\n", rect_path(0.0, 0.0, 10.0, 10.0));
+    let styled = |size| {
+        let copy = raster7("() 1 XG\n/DeviceRGB XN\n", "[ 1 0 0 1 20 20 ]", size, "XI", "%FF0000\n");
+        stream(&layer(&format!("{look}{}1 (Gone style) XW\n", on_hidden_lines(&format!("{copy}N\n")))))
+    };
+    let r = read(styled((1, 1)).as_bytes()).unwrap();
+    let a = art(&r.doc);
+    assert_eq!(a.len(), 1, "{a:#?}");
+    assert!(matches!(a[0].kind, NodeKind::Group { .. }), "the drawn look: {:?}", a[0].kind);
+
+    let data = styled((4, 4));
+    let r = with_image_limits(20, 15, 512 << 20, || read_over_page(data.as_bytes(), false, NameEncoding::default()).unwrap());
+    let a = art(&r.doc);
+    assert_eq!(a.len(), 1, "{a:#?}");
+    assert!(matches!(a[0].kind, NodeKind::Group { .. }), "the drawn look: {:?}", a[0].kind);
+    assert!(r.unread.is_empty() && r.hidden_unread.contains("very large images"), "{:?} {:?}", r.unread, r.hidden_unread);
+}
+
+/// A group with a style that is read takes its drawn look's place, so an image past the hard limits
+/// in it leaves the group unread: the page's art stands for the group, the image with it.
+#[test]
+fn a_styled_group_with_an_image_past_the_limits_is_left_to_the_page() {
+    let square = format!("{RED}{}f\n", rect_path(0.0, 0.0, 10.0, 10.0));
+    let raster = raster7("() 1 XG\n/DeviceRGB XN\n", "[ 1 0 0 1 20 20 ]", (4, 4), "XI", "%FF0000\n");
+    let own = on_hidden_lines(&format!("u\n{square}{raster}N\nU\n"));
+    let styles = styles_and_list(&[shadow_style("Shadow")], &["Shadow"]);
+    let data = stream(&format!("{styles}{}", layer(&format!("0 Ae\nu\n{square}U\n{own}1 (Shadow) XW\n"))));
+    let r = with_image_limits(20, 15, 512 << 20, || read_over_page(data.as_bytes(), false, NameEncoding::default()).unwrap());
+    let a = art(&r.doc);
+    let [group] = a.as_slice() else { panic!("{a:#?}") };
+    assert_eq!(group.appearance.effects.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["stylize.dropShadow"]);
+    assert_eq!(r.unread, [(group.id, vec!["very large images".to_string()])]);
+}
+
 /// A Separation image reduced to fit the limits keeps its ink, and its alpha channel becomes its
 /// opacity mask, as at its full size.
 #[test]

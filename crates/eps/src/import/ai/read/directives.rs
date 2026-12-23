@@ -204,11 +204,13 @@ impl<'a> Reader<'a> {
             self.image_link = None;
             let raster = self.raster.take();
             self.images_incomplete |= raster.as_ref().is_some_and(|r| r.operands.is_none() && !r.header_read);
-            if let Some(Raster { operands: Some(vals), mut samples, half, max, ink, .. }) = raster {
+            if let Some(Raster { operands: Some(vals), mut samples, half, max, space, ink, .. }) = raster {
                 end_hex(&mut samples, half, max);
-                // The image's ink (`XC`) stays for `image_from` to read.
-                self.raster = Some(Raster { ink, ..Raster::default() });
+                // The image's color space (`XN`) and ink (`XC`) stay for `image_from` to read.
+                self.raster = Some(Raster { space, ink, ..Raster::default() });
+                self.image_hidden = hidden;
                 let read = self.image_from(vals, &samples, true);
+                self.image_hidden = false;
                 self.raster = None;
                 return read;
             }
