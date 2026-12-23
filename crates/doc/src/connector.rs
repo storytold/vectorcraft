@@ -126,7 +126,10 @@ impl PortFrame {
             (NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. }, _) => path_port_frame(node, symbols)?,
             _ => return None,
         };
-        Some(Self { geometry, xf, drawn_center: live.and_then(LiveShape::center), projection: node.projection() })
+        // A figure's Center port is its outline's, as on the plain path a save makes of it: with an
+        // odd number of teeth, a gear's box centre is off its outline's.
+        let drawn_center = live.filter(|l| !matches!(l, LiveShape::Figure { .. })).and_then(LiveShape::center);
+        Some(Self { geometry, xf, drawn_center, projection: node.projection() })
     }
 
     fn resolve(self, port: Port) -> Option<(Point, Vec2)> {
@@ -398,12 +401,16 @@ mod tests {
         }
         let id = doc.insert(Some(doc.layers[0].id), 0, n).unwrap();
         let ports = |doc: &Document| {
-            [Port::Top, Port::Right, Port::Bottom, Port::Left].map(|port| Binding { object: id, port }.resolve(doc, &doc.symbol_boxes()).unwrap().0)
+            [Port::Top, Port::Right, Port::Bottom, Port::Left, Port::Center]
+                .map(|port| Binding { object: id, port }.resolve(doc, &doc.symbol_boxes()).unwrap().0)
         };
         let live_ports = ports(&doc);
         // The three-tooth gear's bottom root lies above the box's bottom edge.
         let bottom_edge = xf * Point::new(40.0, 80.0);
         assert!(live_ports[2].distance(bottom_edge) > 1.0, "the bottom port {:?} on the outline", live_ports[2]);
+        // With three teeth the outline's centre is off the box's.
+        let box_center = xf * Point::new(40.0, 40.0);
+        assert!(live_ports[4].distance(box_center) > 1.0, "the center port {:?} at the outline's centre", live_ports[4]);
         doc.live_figures_to_paths();
         assert!(doc.node(id).unwrap().live_shape().is_none());
         for (live, plain) in live_ports.iter().zip(ports(&doc)) {
