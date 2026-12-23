@@ -922,8 +922,8 @@ fn kinsoku_row(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
 }
 
-/// Maps the toolkit's different English names to the translations already in the app catalogs.
-fn localized_control_words() -> WordRows {
+/// The app catalog translations that replace the toolkit's Paragraph control words.
+pub(crate) fn control_word_overrides(lang: crate::i18n::Lang) -> impl Iterator<Item = (&'static str, &'static str)> {
     [
         ("paragraph.left", ALIGNMENTS[0].2),
         ("paragraph.center", ALIGNMENTS[1].2),
@@ -936,14 +936,17 @@ fn localized_control_words() -> WordRows {
         ("paragraph.spaceAfter", "Space After Paragraph"),
     ]
     .into_iter()
-    .filter_map(|(id, source)| {
-        let translated = tl!(source);
-        if translated == source {
-            return None;
-        }
-        ParagraphWords::word(id).map(|word| (word, translated))
+    .filter_map(move |(id, source)| {
+        let translated = crate::i18n::tr(lang, source);
+        (translated != source).then_some((id, translated))
     })
-    .fold(WordRows::new(), |rows, (word, translated)| rows.row(word, translated))
+}
+
+/// Builds the Paragraph panel's word overlay from the app catalog.
+fn localized_control_words() -> WordRows {
+    control_word_overrides(crate::i18n::current())
+        .filter_map(|(id, translated)| ParagraphWords::word(id).map(|word| (word, translated)))
+        .fold(WordRows::new(), |rows, (word, translated)| rows.row(word, translated))
 }
 
 /// Whether [`show`] draws only the empty state: no type is selected.

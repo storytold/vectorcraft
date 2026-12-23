@@ -6344,6 +6344,35 @@ fn a_symbol_a_loaded_look_or_text_style_brings_draws_its_graph_with_the_document
     }
 }
 
+/// A pattern whose tile holds a graph drawn with another design of the same name is another
+/// library item, also when the item the library has holds no thumbnail to tell them apart.
+#[test]
+fn a_pattern_with_a_graph_of_another_design_is_another_library_item() {
+    let charts = |save: &dyn Fn(&mut Session)| {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+        save(&mut s);
+        let id = graph(&mut s, "column");
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        s.execute("graph.column", &json!({"design": "Coin"})).unwrap();
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        let instance = s.execute("symbol.new", &json!({"name": "Chart"})).unwrap()["id"].clone();
+        s.execute("object.pattern.make", &json!({"name": "Charts", "edit": false, "ids": [instance]})).unwrap();
+        s
+    };
+    let mut coin = charts(&save_coin_design);
+    let add = json!({"kind": "fillPattern", "swatch": "Charts"});
+    assert_eq!(coin.execute("library.add", &add).unwrap()["existing"], false);
+    let mut lib = coin.libraries.all()[0].1.clone();
+    lib.patterns[0].thumbnail.clear();
+    let lib = json!({"data": serde_json::to_string(&lib).unwrap()});
+    coin.execute("library.import", &lib).unwrap();
+    assert_eq!(coin.execute("library.add", &add).unwrap()["existing"], true, "the same design");
+    let mut other = charts(&|s| save_design(s, "Coin"));
+    other.execute("library.import", &lib).unwrap();
+    assert_eq!(other.execute("library.add", &add).unwrap()["existing"], false, "another design");
+}
+
 #[test]
 fn a_design_brought_in_from_a_library_redraws_the_graphs_in_symbols_that_name_it() {
     let mut s = Session::new();
@@ -8857,48 +8886,118 @@ fn graph_design_patterns_follow_redrawn_art() {
     }
 }
 
+/// Every opacity mask in `n` lies on its object, as in the design of [`masked_design_graph`], and is
+/// unlinked. There is at least one.
+fn masks_lie_on_their_objects(n: &vectorcraft_doc::Node, when: &str) {
+    let mut masks = 0;
+    vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
+        let Some(mask) = &n.extras().mask else { return };
+        masks += 1;
+        assert!(!mask.linked, "{when}: the mask stays unlinked");
+        let (object, art) = (n.geometric_bounds().unwrap(), mask.art.geometric_bounds().unwrap());
+        let off = (object.x0 - art.x0).abs() + (object.y0 - art.y0).abs() + (object.x1 - art.x1).abs() + (object.y1 - art.y1).abs();
+        assert!(off < 1e-6, "{when}: the object is at {object:?} and its mask at {art:?}");
+    });
+    assert!(masks > 0, "{when}: the copies keep their masks");
+}
+
+/// A graph of type `kind`, "column" or "line", that draws its columns or markers with a design that
+/// has an unlinked opacity mask, whose art has one too.
+fn masked_design_graph(kind: &str) -> (Session, NodeId) {
+    use vectorcraft_doc::{Node, OpacityMask};
+
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let mark = NodeId(s.execute("shape.rectangle", &json!({"x": 600, "y": 600, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap());
+    s.edit("Masked design", |d, _| {
+        let shape = craft_geom::shapes::rectangle(craft_geom::Rect::new(600.0, 600.0, 610.0, 610.0));
+        let unlinked = |art: Node| {
+            let mut mask = OpacityMask::new(art, true);
+            mask.linked = false;
+            Some(Box::new(mask))
+        };
+        let inner = Node::path(d.alloc_id(), shape.clone(), vectorcraft_doc::Appearance::default_art());
+        let mut outer = Node::path(d.alloc_id(), shape, vectorcraft_doc::Appearance::default_art());
+        outer.extras_mut().mask = unlinked(inner);
+        d.node_mut(mark).unwrap().extras_mut().mask = unlinked(outer);
+        Ok(())
+    })
+    .unwrap();
+    s.execute("select.set", &json!({"ids": [mark.0]})).unwrap();
+    s.execute("graph.design", &json!({"new": "Masked"})).unwrap();
+    let id = graph(&mut s, kind);
+    let command = if kind == "column" { "graph.column" } else { "graph.marker" };
+    s.execute(command, &json!({"id": id.0, "design": "Masked"})).unwrap();
+    (s, id)
+}
+
+/// Free Distort, geometry effects and an envelope on a graph reshape the unlinked opacity masks of
+/// its design copies, and the masks inside their art, with the copies. Free Distort of the ungrouped
+/// graph leaves them in place.
+#[test]
+fn unlinked_masks_of_graph_designs_are_reshaped_with_their_copies() {
+    use vectorcraft_doc::Effect;
+    use vectorcraft_render::effects;
+
+    let corners = json!({"corners": [[100, 100], [380, 140], [400, 300], [90, 310]]});
+    let masks = |s: &Session, id: NodeId| {
+        let mut found = vec![];
+        vectorcraft_doc::swatches::walk_with_masks(s.doc().unwrap().doc.node(id).unwrap(), &mut |n| {
+            found.extend(n.extras().mask.as_ref().map(|m| m.art.path_data().cloned()));
+        });
+        found
+    };
+    for kind in ["column", "line"] {
+        let (mut s, id) = masked_design_graph(kind);
+        let node = s.doc().unwrap().doc.node(id).unwrap().clone();
+        for (effect, params) in [
+            ("distort.transform", json!({"moveH": 30, "rotate": 20})),
+            ("distort.transform", json!({"moveH": 30, "copies": 2})),
+            ("distort.freeDistort", json!({"corners": [[0.2, 0.0], [1.0, 0.0], [1.2, 1.0], [0.0, 1.0]]})),
+            ("warp.arc", json!({})),
+        ] {
+            let mut n = node.clone();
+            n.appearance.effects.push(Effect { id: effect.into(), params, visible: true });
+            let art = effects::evaluate_container(Some(&s.doc().unwrap().doc), &n).unwrap();
+            masks_lie_on_their_objects(&art, &format!("{kind}, {effect}"));
+        }
+
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        let before = masks(&s, id);
+        s.execute("object.distort", &corners).unwrap();
+        assert_ne!(masks(&s, id), before, "{kind}: the masks are warped");
+        masks_lie_on_their_objects(s.doc().unwrap().doc.node(id).unwrap(), &format!("{kind}, distorted"));
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(masks(&s, id), before);
+
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        let made = s.execute("object.envelope.makeWithWarp", &json!({"style": "arch", "bend": 60})).unwrap();
+        s.execute("object.envelope.options", &json!({"distortAppearance": false})).unwrap();
+        let doc = &s.doc().unwrap().doc;
+        let envelope = doc.node(NodeId(made["id"].as_u64().unwrap())).unwrap();
+        let art = effects::expand_live(Some(doc), envelope).into_iter().map(std::sync::Arc::new).collect();
+        masks_lie_on_their_objects(&vectorcraft_doc::Node::group(NodeId(u64::MAX), art), &format!("{kind}, in an envelope"));
+
+        let (mut s, id) = masked_design_graph(kind);
+        let before = masks(&s, id);
+        s.edit("Plain group", |d, _| {
+            d.node_mut(id).unwrap().extras_mut().graph = None;
+            Ok(())
+        })
+        .unwrap();
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        s.execute("object.distort", &corners).unwrap();
+        assert_eq!(masks(&s, id), before, "{kind}: masks outside a graph stay");
+    }
+}
+
 /// The unlinked opacity masks of a graph's design copies, and the masks inside their art, lie on
 /// their objects when the design is fitted, the graph is transformed, and it is drawn again.
 #[test]
 fn unlinked_masks_of_graph_designs_follow_their_copies() {
-    use vectorcraft_doc::{Node, OpacityMask};
-
-    // Every mask lies on its object, as in the design, and stays unlinked.
-    let check = |n: &Node, when: &str| {
-        let mut masks = 0;
-        vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
-            let Some(mask) = &n.extras().mask else { return };
-            masks += 1;
-            assert!(!mask.linked, "{when}: the mask stays unlinked");
-            let (object, art) = (n.geometric_bounds().unwrap(), mask.art.geometric_bounds().unwrap());
-            let off = (object.x0 - art.x0).abs() + (object.y0 - art.y0).abs() + (object.x1 - art.x1).abs() + (object.y1 - art.y1).abs();
-            assert!(off < 1e-6, "{when}: the object is at {object:?} and its mask at {art:?}");
-        });
-        assert!(masks > 0, "{when}: the copies keep their masks");
-    };
+    let check = masks_lie_on_their_objects;
     for kind in ["column", "line"] {
-        let mut s = Session::new();
-        s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
-        let mark = NodeId(s.execute("shape.rectangle", &json!({"x": 600, "y": 600, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap());
-        s.edit("Masked design", |d, _| {
-            let shape = craft_geom::shapes::rectangle(craft_geom::Rect::new(600.0, 600.0, 610.0, 610.0));
-            let unlinked = |art: Node| {
-                let mut mask = OpacityMask::new(art, true);
-                mask.linked = false;
-                Some(Box::new(mask))
-            };
-            let inner = Node::path(d.alloc_id(), shape.clone(), vectorcraft_doc::Appearance::default_art());
-            let mut outer = Node::path(d.alloc_id(), shape, vectorcraft_doc::Appearance::default_art());
-            outer.extras_mut().mask = unlinked(inner);
-            d.node_mut(mark).unwrap().extras_mut().mask = unlinked(outer);
-            Ok(())
-        })
-        .unwrap();
-        s.execute("select.set", &json!({"ids": [mark.0]})).unwrap();
-        s.execute("graph.design", &json!({"new": "Masked"})).unwrap();
-        let id = graph(&mut s, kind);
-        let command = if kind == "column" { "graph.column" } else { "graph.marker" };
-        s.execute(command, &json!({"id": id.0, "design": "Masked"})).unwrap();
+        let (mut s, id) = masked_design_graph(kind);
         check(s.doc().unwrap().doc.node(id).unwrap(), &format!("{kind}, fitted"));
         for (step, params) in
             [("object.move", json!({"dx": 25, "dy": -15})), ("object.scale", json!({"sx": 150, "sy": 80})), ("object.rotate", json!({"angle": 30}))]
@@ -8913,6 +9012,82 @@ fn unlinked_masks_of_graph_designs_follow_their_copies() {
         check(&detached, &format!("{kind}, drawn again outside the layers"));
         s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,3,2\nQ2,5,4\nQ3,-1,6"})).unwrap();
         check(s.doc().unwrap().doc.node(id).unwrap(), &format!("{kind}, drawn again"));
+    }
+}
+
+/// Rotate and Reset Bounding Box on a graph turn and square the boxes of its design copies' unlinked
+/// masks, and of the masks inside their art, with the copies, and a redraw keeps them there. A copy
+/// selected on its own, and copies outside a graph, leave them.
+#[test]
+fn the_boxes_of_unlinked_masks_of_graph_designs_turn_with_their_copies() {
+    // The box angle of each masked object with that of its mask, and of every object in the graph.
+    let angles = |n: &vectorcraft_doc::Node| {
+        let (mut masked, mut all) = (vec![], vec![]);
+        vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
+            all.push(n.bbox_angle);
+            masked.extend(n.extras().mask.as_ref().map(|m| (n.bbox_angle, m.art.bbox_angle)));
+        });
+        assert!(!masked.is_empty(), "the copies keep their masks");
+        (masked, all)
+    };
+    let stand_at = |n: &vectorcraft_doc::Node, angle: f64, when: &str| {
+        let (masked, all) = angles(n);
+        assert!(masked.iter().all(|(o, m)| (o - angle).abs() < 1e-6 && (m - angle).abs() < 1e-6), "{when}: {masked:?}, not {angle}");
+        all
+    };
+    let turned = |all: &[f64]| all.iter().filter(|a| **a != 0.0).count();
+    let node = |s: &Session, id: NodeId| s.doc().unwrap().doc.node(id).unwrap().clone();
+    for kind in ["column", "line"] {
+        let (mut s, id) = masked_design_graph(kind);
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        s.execute("object.rotate", &json!({"angle": 30})).unwrap();
+        stand_at(&node(&s, id), 30.0, &format!("{kind}, rotated"));
+
+        let out = s.execute("object.rotateBoundingBox", &json!({"angle": 20})).unwrap();
+        let all = stand_at(&node(&s, id), 50.0, &format!("{kind}, box turned"));
+        assert_eq!(out["changed"], json!(all.len()), "{kind}: every object's box turned");
+        let mut d = (*s.doc().unwrap().doc).clone();
+        let mut detached = node(&s, id);
+        super::edit::regenerate_detached(&mut d, &mut detached);
+        stand_at(&detached, 50.0, &format!("{kind}, box turned and drawn again"));
+
+        let out = s.execute("object.resetBoundingBox", &json!({})).unwrap();
+        stand_at(&node(&s, id), 0.0, &format!("{kind}, reset"));
+        assert_eq!(out["changed"], json!(turned(&all)), "{kind}: every turned box is squared");
+        let mut detached = node(&s, id);
+        super::edit::regenerate_detached(&mut d, &mut detached);
+        stand_at(&detached, 0.0, &format!("{kind}, reset and drawn again"));
+
+        // A masked path of a copy, selected on its own.
+        let mut copy = None;
+        vectorcraft_doc::swatches::walk_with_masks(&node(&s, id), &mut |n| {
+            if copy.is_none() && n.extras().mask.is_some() {
+                copy = Some(n.id);
+            }
+        });
+        let copy = copy.unwrap();
+        s.execute("select.set", &json!({"ids": [copy.0]})).unwrap();
+        assert_eq!(s.execute("object.rotateBoundingBox", &json!({"angle": 10})).unwrap()["changed"], 1);
+        assert_eq!(angles(&node(&s, copy)).0[0], (10.0, 0.0), "{kind}: a copy on its own");
+        assert_eq!(s.execute("object.resetBoundingBox", &json!({})).unwrap()["changed"], 1);
+
+        s.edit("Plain group", |d, _| {
+            d.node_mut(id).unwrap().extras_mut().graph = None;
+            Ok(())
+        })
+        .unwrap();
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        s.execute("object.rotateBoundingBox", &json!({"angle": 15})).unwrap();
+        let (masked, _) = angles(&node(&s, id));
+        assert!(masked.iter().all(|(_, m)| *m == 0.0), "{kind}: masks outside a graph stay, {masked:?}");
+
+        // Reset Bounding Box also squares the boxes that Free Distort of the graph turned.
+        let (mut s, id) = masked_design_graph(kind);
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        s.execute("object.distort", &json!({"corners": [[100, 100], [380, 140], [400, 300], [90, 310]]})).unwrap();
+        assert!(angles(&node(&s, id)).0.iter().any(|(_, m)| *m != 0.0), "{kind}: the warp turns the masks' boxes");
+        s.execute("object.resetBoundingBox", &json!({})).unwrap();
+        stand_at(&node(&s, id), 0.0, &format!("{kind}, distorted and reset"));
     }
 }
 

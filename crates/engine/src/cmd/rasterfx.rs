@@ -16,6 +16,7 @@
 //! when source colors or gradients cannot be represented by an RGB component-transfer filter.
 //! SVG export prepares these images with [`flatten_pixel_effects`].
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use craft_geom::{Affine, FillRule, PathData, Rect};
@@ -23,9 +24,11 @@ use craft_image_codecs::PngCompression;
 use serde_json::{Map, Value, json};
 use vectorcraft_color::{BlendMode, Paint};
 use vectorcraft_doc::rastersettings::MAX_ADD_AROUND;
+use vectorcraft_doc::symbol_overrides::root_shown;
 use vectorcraft_doc::{
     Appearance, AppearanceItem, ColorMode, Document, Effect, ImageBlob, ImageObject, Node, NodeId, NodeKind, RasterColorModel, StrokeLayer,
 };
+use vectorcraft_render::addons::halftone::{UNCUT_STROKES_WARNING, uncut_strokes};
 use vectorcraft_render::effects::{self, RasterFx};
 use vectorcraft_render::{AntiAlias, RenderOptions};
 
@@ -160,7 +163,15 @@ pub(crate) fn clip_group(d: &mut Document, path: PathData, rule: FillRule, art: 
 /// Render `nodes` alone over transparency: (premultiplied pixels, width, height). With
 /// `shadows_only`, only the shadows and outer glows below their art
 /// ([`RenderOptions::shadows_only`]).
-fn render(doc: &mut Document, nodes: Vec<Node>, region: Rect, scale: f64, anti_alias: AntiAlias, shadows_only: bool) -> vectorcraft_render::Rendered {
+fn render(
+    doc: &mut Document,
+    nodes: Vec<Node>,
+    region: Rect,
+    scale: f64,
+    anti_alias: AntiAlias,
+    shadows_only: bool,
+    fine_images: bool,
+) -> vectorcraft_render::Rendered {
     struct RestoreLayers<'a> {
         doc: &'a mut Document,
         original: Vec<Arc<Node>>,
@@ -183,7 +194,8 @@ fn render(doc: &mut Document, nodes: Vec<Node>, region: Rect, scale: f64, anti_a
     let mut r = vectorcraft_render::Renderer::new();
     r.threads = 0;
     // Art Optimized is supersampled, as in exports: shapes meeting edge to edge leave no seam.
-    let opts = RenderOptions { skip_templates: true, anti_alias, supersample: true, shadows_only, rasterize_bands: true, ..Default::default() };
+    let opts =
+        RenderOptions { skip_templates: true, anti_alias, supersample: true, fine_images, shadows_only, rasterize_bands: true, ..Default::default() };
     r.render_region_with(scoped.doc, region, scale, &opts)
 }
 
@@ -194,6 +206,11 @@ pub const UNDECODED: &str = "an image couldn't be decoded and is missing from th
 /// an image among them couldn't be decoded and so drew nothing; `None` otherwise.
 pub(crate) fn undecoded_warning(failed: u64) -> Option<&'static str> {
     (vectorcraft_render::decode_failures() > failed).then_some(UNDECODED)
+}
+
+/// Reports white strokes left in halftone dots since the count was `before`.
+pub(crate) fn uncut_strokes_warning(before: u64) -> Option<&'static str> {
+    (uncut_strokes() != before).then_some(UNCUT_STROKES_WARNING)
 }
 
 /// The note for an eligible Rasterize image drawn at the surrounding drawing's resolution.
@@ -208,12 +225,14 @@ pub(crate) fn rasterize_band_warning(before: u64) -> Option<&'static str> {
 
 /// What `draw` returns, with the notes a raster export gives for the pixels it draws on this thread,
 /// in a PNG export's order: an image that couldn't be decoded ([`undecoded_warning`]), then a
-/// Rasterize image made at the resolution of the drawing around it ([`rasterize_band_warning`]).
+/// Rasterize image made at the surrounding drawing's resolution, then white strokes left in halftone dots.
 pub fn with_render_warnings<R>(draw: impl FnOnce() -> R) -> (R, Vec<&'static str>) {
     let failed = vectorcraft_render::decode_failures();
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
+    let uncut_before = uncut_strokes();
     let drawn = draw();
-    (drawn, undecoded_warning(failed).into_iter().chain(rasterize_band_warning(band_fallbacks)).collect())
+    let warnings = undecoded_warning(failed).into_iter().chain(rasterize_band_warning(band_fallbacks)).chain(uncut_strokes_warning(uncut_before));
+    (drawn, warnings.collect())
 }
 
 /// What a PNG export of `s`'s document on `background` renders with when it is given no other
@@ -257,7 +276,7 @@ pub fn with_png_export_warnings<R>(doc: &Document, artboard: usize, draw: impl F
         warnings.push(STROKE_OUTLINE_LOBES.into());
     }
     warnings.extend(notes.into_iter().map(str::to_owned));
-    warnings.extend(super::fonts::substitution_warning(&full));
+    warnings.extend(super::fonts::substitution_warning(shown, &shown.layers, Some(&regions), super::fileio::HiddenArtwork::Omitted));
     warnings.extend(linked);
     (drawn, warnings)
 }
@@ -349,9 +368,9 @@ fn effect_image_with_cache(
     if matches!(holds, Holds::Shadows) {
         SHADOW_RENDER_PASSES.with(|count| count.set(count.get() + 1));
     }
-    let mut img = render(out, vec![whole.clone()], region, scale, anti_alias, matches!(holds, Holds::Shadows));
+    let mut img = render(out, vec![whole.clone()], region, scale, anti_alias, matches!(holds, Holds::Shadows), false);
     if let Holds::Around(bare) = holds {
-        let obj = render(out, vec![bare.clone()], region, scale, anti_alias, false);
+        let obj = render(out, vec![bare.clone()], region, scale, anti_alias, false, false);
         for (px, o) in img.pixels.as_chunks_mut::<4>().0.iter_mut().zip(obj.pixels.as_chunks::<4>().0) {
             let keep = 1.0 - o[3] as f32 / 255.0;
             for c in px.iter_mut() {
@@ -376,7 +395,10 @@ fn effect_image_with_cache(
 /// with; `None` when it keeps none, or an image can't be made.
 fn effect_images_in_spots(out: &mut Document, whole: &Node, region: Rect, scale: f64, anti_alias: AntiAlias) -> Option<Node> {
     let found = spots::Spots::of(out, whole)?;
-    let raster = |(mut doc, art): (Document, Node)| render(&mut doc, vec![art], region, scale, anti_alias, false);
+    // The plates are drawn in RGB: in a CMYK document they are drawn as finely as the process
+    // colors are, so each plate and the process image sample the same art.
+    let fine = out.color_mode == ColorMode::Cmyk;
+    let raster = |(mut doc, art): (Document, Node)| render(&mut doc, vec![art], region, scale, anti_alias, false, fine);
     let mut plates = vec![];
     for ink in found.inks() {
         // A cancelled export drops the result.
@@ -680,7 +702,7 @@ fn rasterize_effect_image(d: &mut Document, n: &Node, report: Option<&mut Flatte
     // image's transparency would need one too; upgrade when CMYK images carry alpha.
     let mut image = match rasterize_in_spots(d, &whole, &p) {
         Some(image) => image,
-        None => super::menucmds::rasterize_art(d, vec![whole.clone()], &p, "object.rasterize", false).ok()?.into_node(d),
+        None => super::menucmds::rasterize_art(d, vec![whole.clone()], &p, "object.rasterize", false, false).ok()?.into_node(d),
     };
     let image = match maps.as_deref() {
         None => image,
@@ -714,7 +736,9 @@ fn rasterize_in_spots(d: &mut Document, whole: &Node, p: &Value) -> Option<Node>
         return None;
     }
     let found = spots::Spots::of(d, whole)?;
-    let raster = |(doc, art): (Document, Node), p: &Value| super::menucmds::rasterize_art(&doc, vec![art], p, "object.rasterize", false).ok();
+    // As in `effect_images_in_spots`: the plates sample the art as the process image does.
+    let fine = d.color_mode == ColorMode::Cmyk;
+    let raster = |(doc, art): (Document, Node), p: &Value| super::menucmds::rasterize_art(&doc, vec![art], p, "object.rasterize", false, fine).ok();
     // The paper white of a white background goes in the process image.
     let mut clear = p.clone();
     clear["background"] = json!("transparent");
@@ -974,16 +998,34 @@ fn simple_rgb_shadow_source(n: &Node, fx: &[RasterFx]) -> bool {
 /// its opacity mask's or (groups and layers) its members'? Hidden objects, template layers and
 /// disabled opacity masks aren't drawn.
 fn needs(n: &Node, which: Which) -> bool {
-    n.visible
-        && !matches!(n.kind, NodeKind::Layer { template: true, .. })
+    n.visible && needs_shown(n, which)
+}
+
+/// [`needs`] of the root of a symbol's art, which instances draw whatever its own visibility
+/// ([`root_shown`]).
+fn needs_shown(n: &Node, which: Which) -> bool {
+    !matches!(n.kind, NodeKind::Layer { template: true, .. })
         && (imaged(n, which)
             || n.type_path_shape().is_some_and(|shape| needs(&shape, which))
             || n.extras().mask.as_ref().is_some_and(|m| !m.disabled && needs(&m.art, which))
             || (is_container(n) && n.children().is_some_and(|ch| ch.iter().any(|c| needs(c, which)))))
 }
 
-pub(super) fn has_raster_symbols(doc: &Document) -> bool {
-    doc.symbols.iter().any(|s| needs(&s.art, Which::All))
+pub(crate) fn has_raster_symbols(doc: &Document) -> bool {
+    doc.symbols.iter().any(|s| needs_shown(&s.art, Which::All))
+}
+
+/// `doc` with each symbol's art as its instances draw it ([`root_shown`]); `doc` itself when no
+/// art has a hidden root.
+fn symbol_roots_shown(doc: &Document) -> Cow<'_, Document> {
+    if doc.symbols.iter().all(|s| s.art.visible) {
+        return Cow::Borrowed(doc);
+    }
+    let mut out = doc.clone();
+    for s in &mut out.symbols {
+        s.art = root_shown(&s.art);
+    }
+    Cow::Owned(out)
 }
 
 /// For pre-rasterization culling, measure ordinary paths with the same pixel rectangle used
@@ -1331,9 +1373,11 @@ fn flatten(doc: &Document, report: &mut FlattenReport) -> Option<Document> {
     }
     let which = report.which;
     let any = |nodes: &[Arc<Node>]| nodes.iter().any(|n| needs(n, which));
-    if !any(&doc.layers) && !doc.symbols.iter().any(|s| needs(&s.art, which)) && !doc.patterns.iter().any(|p| any(&p.art)) {
+    if !any(&doc.layers) && !doc.symbols.iter().any(|s| needs_shown(&s.art, which)) && !doc.patterns.iter().any(|p| any(&p.art)) {
         return None;
     }
+    let shown = symbol_roots_shown(doc);
+    let doc = &*shown;
     // Rasterize images that Transform effects after them move, before those effects are baked.
     let pre = staged_document(doc, report);
     let doc = pre.as_ref().unwrap_or(doc);

@@ -33,6 +33,7 @@ pub mod flare;
 pub mod generated;
 pub mod graph;
 mod halftone_radii;
+pub mod handles;
 pub mod hit;
 mod id_index;
 pub mod image_quad;
@@ -103,7 +104,7 @@ mod symbols;
 pub use symbols::SymbolBoxes;
 #[cfg(any(test, feature = "symbol-read-count"))]
 #[doc(hidden)]
-pub use symbols::symbols_read;
+pub use symbols::{art_boxes_measured, symbols_read};
 pub mod text;
 pub mod trace;
 pub mod twist;
@@ -451,6 +452,12 @@ pub struct Document {
     /// kept them in `unknown`, see [`Document::migrate_color_profiles`]).
     #[serde(default, skip_serializing_if = "ColorProfiles::is_empty")]
     pub color_profiles: ColorProfiles,
+    /// The profiles in [`Document::color_profiles`] that the file the document was read from
+    /// carried ([`vectorcraft_color::cms::register_document_icc`]): their bytes stay available
+    /// while the document or a copy of it lives. Runtime state, never saved as such (a native save
+    /// embeds the bytes of the profiles the document is tagged with).
+    #[serde(skip)]
+    pub profile_owners: vectorcraft_color::cms::ProfileOwners,
     /// File → Export for Screens: the settings it last exported with (`document.exportForScreens`
     /// params), so the dialog reopens on them.
     #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
@@ -537,6 +544,10 @@ pub struct Document {
     /// Where each node is in the tree, for lookups by id ([`id_index`]): a cache, never saved.
     #[serde(skip)]
     index: id_index::IdIndex,
+    /// The Template Repeaters whose sources the current edit checked
+    /// ([`Document::recheck_template_sources`]): never saved.
+    #[serde(skip)]
+    checked_templates: document::CheckedTemplates,
     /// The ruler guides as [`Document::ruler_guides`] lists them: a cache, never saved.
     #[serde(skip)]
     guide_cache: document_guides::GuideCache,
@@ -553,6 +564,10 @@ pub struct Document {
     /// Verified placed art kept alive by an output document and its copies, never saved.
     #[serde(skip)]
     prepared_placed: Arc<BTreeMap<String, Arc<placed_document::ReadDocument>>>,
+    /// For the document of a placed file's read that leaves out template sublayers: the document
+    /// and art with them ([`Document::keep_editable_read`]), never saved.
+    #[serde(skip)]
+    editable_read: Option<placed_document::EditableRead>,
     /// Image keys of placements replaced by their saved previews for output, never saved.
     #[serde(skip)]
     placed_preview_keys: BTreeSet<String>,

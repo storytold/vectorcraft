@@ -1221,9 +1221,9 @@ fn new_from_template_resets_new_art_and_opening_a_file_keeps_it() {
 }
 
 /// The look belongs to the app: going back to an older document neither brings back the look it was
-/// left with nor a pattern taken out of it.
+/// left with nor a pattern taken out of it. The default look takes that document's color mode.
 #[test]
-fn a_new_document_resets_a_pattern_fill_and_going_back_keeps_the_new_look() {
+fn a_new_document_resets_a_pattern_fill_and_going_back_does_not_bring_it_back() {
     use vectorcraft_color::{Color, Paint};
     let mut s = new_doc(json!({"colorMode": "rgb"}));
     let white = Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 0.0));
@@ -1231,9 +1231,8 @@ fn a_new_document_resets_a_pattern_fill_and_going_back_keeps_the_new_look() {
     assert!(matches!(&s.paint.fill, Paint::Pattern { pattern, .. } if pattern == "Polka Dots"));
     s.execute("file.new", &json!({"colorMode": "cmyk"})).unwrap();
     assert_eq!(s.paint.fill, white, "not the paint kept behind the pattern");
-    let starting = s.paint.clone();
     assert!(s.set_active(0));
-    assert_eq!(s.paint, starting);
+    assert_eq!(s.paint, vectorcraft_tools::PaintDefaults::default());
 }
 
 #[test]
@@ -1860,6 +1859,28 @@ fn profile_names_are_checked_and_editing_needs_the_folder() {
     assert!(r["folder"].is_null() && r["profiles"][0].get("path").is_none(), "{r}");
     let r = s.execute("file.new", &json!({"preset": "A4"})).unwrap();
     assert!(r.get("profile").is_none() && r.get("profileError").is_none(), "{r}");
+}
+
+#[test]
+fn a_new_document_keeps_the_cmyk_profile_its_profile_document_carried() {
+    // Opening it registers a profile, which changes the generation other tests read.
+    if !super::in_own_process("tests::newdoc::a_new_document_keeps_the_cmyk_profile_its_profile_document_carried") {
+        return;
+    }
+    // GUARDS: a New Document profile tagged with a profile its file carried passes the profile's
+    // bytes on to the new document, not only its name.
+    use vectorcraft_color::cms;
+    let icc = vectorcraft_testkit::pdf::made_up_cmyk_profile("Profile CMY");
+    let (info, owner) = cms::register_document_icc(&icc, "Profile CMY").unwrap();
+    let settings = crate::cmd::newdoc::DocSettings::default();
+    let mut profile = settings.document();
+    profile.color_profiles.cmyk = Some(info.name.clone());
+    profile.profile_owners.extend(owner);
+    let d = settings.document_from_profile(profile);
+    assert_eq!(d.color_profiles.cmyk.as_deref(), Some(info.name.as_str()));
+    assert_eq!(cms::icc_bytes(&info.name).unwrap().as_ref(), icc.as_slice(), "the new document keeps the profile");
+    drop(d);
+    assert!(cms::profile(&info.name).is_none(), "nothing else keeps it");
 }
 
 #[test]

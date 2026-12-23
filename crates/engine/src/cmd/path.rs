@@ -63,7 +63,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Direction Handle",
             [],
             None,
-            "{id (a path, or type on a path), subpath?, anchor, which: \"in\"|\"out\", x, y, independent?: bool, symmetric?: bool, link?: bool, at?: [x,y], drawn?: bool (true: as in path.moveAnchor)} move a direction handle; independent moves only that side and makes the anchor a corner; symmetric mirrors the other handle about the anchor without changing its kind (not at an open end, where no segment leaves the anchor on that side); link makes the anchor smooth with the other handle in line at its own length (a retracted one is pulled out to the moved handle's length where a segment leaves the anchor on its side); independent and symmetric cannot both be true, and link cannot go with either; all default false; with link false, at moves the anchor and both handles before placing the chosen handle",
+            "{id (a path, or type on a path), subpath?, anchor, which: \"in\"|\"out\", x, y, independent?: bool, symmetric?: bool, link?: bool, proportional?: bool, at?: [x,y], drawn?: bool (true: as in path.moveAnchor)} move a direction handle; independent moves only that side and makes the anchor a corner; symmetric mirrors the other handle about the anchor without changing its kind (not at an open end, where no segment leaves the anchor on that side); link makes the anchor smooth with the other handle in line at its own length (a retracted one is pulled out to the moved handle's length where a segment leaves the anchor on its side); proportional keeps the handle on its line, at the point nearest (x, y), and scales the other handle along its own line by the same factor, without changing the anchor's kind (past the anchor both retract; a retracted other handle stays so; a handle with no length is refused); independent and symmetric cannot both be true, link cannot go with either, and proportional cannot go with any of the three; all default false; with link false, at moves the anchor and both handles before placing the chosen handle",
             has_doc,
             |s, p| on_canvas(s, p, "path.setHandle", set_handle)
         ),
@@ -596,17 +596,25 @@ pub(crate) fn transform_anchors(
         whole.iter().any(|id| ancestors.contains(id)).then(|| (by(), sc))
     };
     let mesh_effect = super::globaledit::MeshEffect::Transform(&transform_mesh);
+    let extent_check = super::object::RepeaterExtentCheck::default();
     let edit = |doc: &mut Document, live: &mut Selection| {
+        let before_extent = sc.repeater_extent.then(|| Document::clone(doc));
         let mut snapped = false;
         for (by, part) in &parts {
             let motion = SelectionTransform { stored: *by, canvas: xf, frames: &frames };
             snapped |= transform_selected_in_frame(doc, part, live, &BTreeSet::new(), motion, sc, interpolate)?;
         }
+        if let Some(before) = before_extent {
+            let mut extent_targets = super::edit::outermost(&before, sel.objects.clone());
+            extent_targets.retain(|id| !sel.anchors.contains_key(id));
+            extent_check.record(before, extent_targets);
+        }
         let guides = if is_translation { vec![] } else { doc.transform_ruler_guides(live, xf, angled) };
         Ok((guides, snapped))
     };
     let held = if drawn { sel.objects.clone() } else { vec![] };
-    let ((guides, snapped), refreshed) = holding(s, held, |s| s.edit_reporting_snap(label, mesh_effect, edit))?;
+    let ((guides, snapped), refreshed) =
+        holding(s, held, |s| s.edit_reporting_snap_validated(label, mesh_effect, edit, |stage| extent_check.validate(stage, label)))?;
     Ok((guides, snapped || refreshed))
 }
 
@@ -833,12 +841,83 @@ fn line_up_handles(a: &mut Anchor, out: bool, inn: bool) -> bool {
     true
 }
 
+/// The `at` param of `path.setHandle`: where the anchor goes, its handles with it, first.
+fn handle_at_param(p: &Value) -> Result<Option<Point>> {
+    match p.get("at").filter(|v| !v.is_null()) {
+        None => Ok(None),
+        Some(v) => finite_numbers(v).map(|[x, y]| Some(Point::new(x, y))).ok_or_else(|| bad("path.setHandle", "`at` must be [x, y]")),
+    }
+}
+
+/// The `proportional` param of a command that places a direction handle: scale both handles by one
+/// factor ([`vectorcraft_doc::handles::scale_handles`]) that takes one of them toward `pos`. An error
+/// with another param that says where the other handle goes, and for a `pos` as far off as `link`
+/// refuses: one far across the handle's line would otherwise count as in place.
+pub(crate) fn is_proportional(p: &Value, pos: Point, cmd: &str) -> Result<bool> {
+    if !switch_or(p, "proportional", false, cmd)? {
+        return Ok(false);
+    }
+    for key in ["independent", "symmetric", "link"] {
+        if switch_or(p, key, false, cmd)? {
+            return Err(bad(cmd, format!("`{key}` and `proportional` cannot both be true")));
+        }
+    }
+    if !(pos.x.abs() < 1e9 && pos.y.abs() < 1e9) {
+        return Err(bad(cmd, "x and y must be finite"));
+    }
+    Ok(true)
+}
+
+/// The error for a handle that `proportional` cannot scale.
+pub(crate) fn no_handle_to_scale(cmd: &str) -> EngineError {
+    bad(cmd, "`proportional` scales a handle that has a length")
+}
+
+/// The error for a scaled handle that takes its path past the canvas.
+pub(crate) fn out_of_range(cmd: &str) -> EngineError {
+    bad(cmd, format!("coordinate out of range (limit ±{} pt)", crate::coord_limit()))
+}
+
+/// `path.setHandle` with `proportional`: both handles of the anchor, moved with it to `at` when
+/// given, take the factor that the dragged one takes along its line. Handles already there record
+/// no undo step.
+fn scale_handle_pair(s: &mut Session, p: &Value, id: NodeId, si: usize, ai: usize, out: bool, pos: Point) -> Result<Value> {
+    const C: &str = "path.setHandle";
+    let at = handle_at_param(p)?;
+    let scaled = |mut a: Anchor| {
+        if let Some(to) = at {
+            a.translate(to - a.p);
+        }
+        vectorcraft_doc::handles::scale_handles(a, out, pos).ok_or_else(|| no_handle_to_scale(C))
+    };
+    if let Some(a) = anchor_of(s, id, si, ai)?
+        && scaled(a)? == a
+    {
+        return ok();
+    }
+    s.edit("Reshape", |d, _| {
+        super::draw2::with_anchor_path(d, id, |path| {
+            let a = path.anchor_mut(si, ai).ok_or_else(|| EngineError::Other("no such anchor".into()))?;
+            *a = scaled(*a)?;
+            Ok(())
+        })?;
+        // A path that is not selected is not checked after the edit, and the other handle can go
+        // much farther than the point given.
+        if crate::sanity::objects_in_range(d, &[id]) { Ok(()) } else { Err(out_of_range(C)) }
+    })?;
+    ok()
+}
+
 fn set_handle(s: &mut Session, p: &Value) -> Result<Value> {
     let id = object_param(p, "id", "path.setHandle")?.ok_or_else(|| bad("path.setHandle", "missing id"))?;
     let si = usize_opt(p, "subpath", "path.setHandle")?.unwrap_or(0);
     let ai = index_opt(p, "anchor", "path.setHandle")?.ok_or_else(|| bad("path.setHandle", "missing anchor"))?;
-    let out = str_param(p, "which") != Some("in");
     let pos = Point::new(f64_req(p, "x", "path.setHandle")?, f64_req(p, "y", "path.setHandle")?);
+    if is_proportional(p, pos, "path.setHandle")? {
+        let out = super::object::choice(p, "path.setHandle", "which", &["in", "out"])? != Some("in");
+        return scale_handle_pair(s, p, id, si, ai, out, pos);
+    }
+    let out = str_param(p, "which") != Some("in");
     if switch_or(p, "link", false, "path.setHandle")? {
         return link_handle(s, p, id, si, ai, out, pos);
     }
@@ -850,10 +929,7 @@ fn set_handle(s: &mut Session, p: &Value) -> Result<Value> {
     // The other handle is mirrored only where a segment leaves the anchor on its side: at an open
     // end the handle moves as it would without `symmetric`.
     let symmetric = symmetric && has_segment(s, id, si, ai, !out)?;
-    let at = match p.get("at").filter(|v| !v.is_null()) {
-        None => None,
-        Some(v) => Some(finite_numbers(v).map(|[x, y]| Point::new(x, y)).ok_or_else(|| bad("path.setHandle", "`at` must be [x, y]"))?),
-    };
+    let at = handle_at_param(p)?;
     // A handle already there, on an anchor already of the kind it would get, changes nothing and
     // records no undo step. The handle is compared directly: `set_handle` would recompute the
     // other handle of a smooth anchor, which need not give back the same value.
@@ -1990,7 +2066,7 @@ fn join_edit(s: &mut Session, ids: &[NodeId], f: impl FnOnce(&mut Document, &mut
 /// The undo step `label` of a join of the paths `ids`. `f` sees them all as the first one is stored,
 /// so their ends meet where the canvas shows them when a blend turns some of them. A path left over
 /// goes back to where it is stored, and the turned keys keep their placement ([`holding`]).
-fn join_step(s: &mut Session, label: &str, ids: &[NodeId], f: impl FnOnce(&mut Document, &mut Selection) -> Result<()>) -> Result<()> {
+pub(super) fn join_step(s: &mut Session, label: &str, ids: &[NodeId], f: impl FnOnce(&mut Document, &mut Selection) -> Result<()>) -> Result<()> {
     let doc = &s.doc()?.doc;
     let mut seen = BTreeSet::new();
     let turned: Vec<(NodeId, Affine)> = match ids.split_first() {
@@ -2065,7 +2141,13 @@ fn join_two(d: &mut Document, a: NodeId, b: NodeId, (sa, sb): (usize, usize), (r
 
 /// Join subpath `sa` of path `a` and subpath `sb` of path `b` oriented as [`join_two`] takes them
 /// (one subpath: close it). Returns what to select: the joined path, or its compound path.
-fn join_pair(d: &mut Document, (a, sa): (NodeId, usize), (b, sb): (NodeId, usize), r: (bool, bool), join_kind: Option<bool>) -> Result<NodeId> {
+pub(super) fn join_pair(
+    d: &mut Document,
+    (a, sa): (NodeId, usize),
+    (b, sb): (NodeId, usize),
+    r: (bool, bool),
+    join_kind: Option<bool>,
+) -> Result<NodeId> {
     if a == b {
         join_subpaths_in_node(d, a, (sa, sb), r, join_kind)?;
     } else {
