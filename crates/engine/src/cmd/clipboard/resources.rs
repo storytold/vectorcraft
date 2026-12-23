@@ -517,8 +517,9 @@ pub struct ArtResources {
 }
 
 /// The resources `art` uses in `doc`, through the definitions they lead to as Copy follows them
-/// ([`Used`]): images, symbols, patterns (tile type, overlap and spacing too), swatches (linked
-/// colours, tints, gradient swatches; colour groups' included), character and paragraph styles,
+/// ([`Used`]): images, symbols (their 9-slice guides and natural size too), patterns (tile type,
+/// overlap and spacing too), swatches (linked colours, tints, gradient swatches; colour groups'
+/// included), character and paragraph styles,
 /// brushes, graph designs and graphic styles, and the document's Spot Colors option. Art and image bytes count
 /// by identity, the other definitions by their saved form: working the key out walks `art` and
 /// the definitions it leads to, and reads separated image directories for their spot swatch dependencies.
@@ -541,6 +542,7 @@ pub fn art_resources<'a>(doc: &'a Document, art: impl IntoIterator<Item = &'a No
         (Arc::as_ptr(a) as usize).hash(h);
         kept.push(Arc::downgrade(a));
     }
+    let ix = &defs.index;
     for (res, names) in &used.names {
         for name in names {
             (*res as u8, name).hash(&mut h);
@@ -554,17 +556,22 @@ pub fn art_resources<'a>(doc: &'a Document, art: impl IntoIterator<Item = &'a No
                         }
                     }
                 }
-                Res::Symbol => doc.symbols.iter().filter(|s| s.name == *name).for_each(|s| node(&mut h, &mut kept.0, &s.art)),
+                Res::Symbol => {
+                    named(&ix.symbols, defs.symbols, |s| &s.name, name).for_each(|s| node(&mut h, &mut kept.0, &s.art));
+                    // The document keeps these beside the symbol, so its art stays as it is when they change.
+                    doc.symbol_nine_slice(name).map(|g| [g.left, g.top, g.right, g.bottom].map(f64::to_bits)).hash(&mut h);
+                    doc.symbol_natural_xf(name).as_coeffs().map(f64::to_bits).hash(&mut h);
+                }
                 Res::Pattern => {
-                    for p in doc.patterns.iter().filter(|p| p.name == *name) {
+                    for p in named(&ix.patterns, defs.patterns, |p| &p.name, name) {
                         saved(&mut h, &PatternDef { art: vec![], ..p.clone() });
                         p.art.iter().for_each(|a| node(&mut h, &mut kept.0, a));
                     }
                 }
-                Res::CharStyle => doc.char_styles.iter().filter(|s| s.name == *name).for_each(|s| saved(&mut h, s)),
-                Res::ParaStyle => doc.para_styles.iter().filter(|s| s.name == *name).for_each(|s| saved(&mut h, s)),
-                Res::Brush => defs.brushes.get().iter().filter(|b| b.name == *name).for_each(|b| saved(&mut h, b)),
-                Res::GraphDesign => doc.graph_designs.iter().filter(|g| g.name == *name).for_each(|g| node(&mut h, &mut kept.0, &g.art)),
+                Res::CharStyle => named(&ix.char_styles, defs.char_styles, |s| &s.name, name).for_each(|s| saved(&mut h, s)),
+                Res::ParaStyle => named(&ix.para_styles, defs.para_styles, |s| &s.name, name).for_each(|s| saved(&mut h, s)),
+                Res::Brush => named(&ix.brushes, defs.brushes.get(), |b| &b.name, name).for_each(|b| saved(&mut h, b)),
+                Res::GraphDesign => named(&ix.graph_designs, defs.graph_designs, |g| &g.name, name).for_each(|g| node(&mut h, &mut kept.0, &g.art)),
                 // Swatches below (tints count too); graphic styles go by id.
                 Res::Swatch | Res::GraphicStyle => {}
             }

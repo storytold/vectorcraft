@@ -757,9 +757,11 @@ fn swatch_now(h: &Host, r: &Res, kind: Kind) -> std::result::Result<Swatch, Host
 
 /// Renames the resource `this` names with the command of its kind.
 fn res_set_name(h: &Host, kind: Kind, a: &[Data]) -> Answer {
-    let new = name_arg(arg(a, 1), "name")?.trim().to_string();
+    let given = name_arg(arg(a, 1), "name")?;
+    let new = given.trim().to_string();
     let r = this_res(h, a, kind)?;
-    if new == r.name {
+    // A style from a library can have spaces around its name; its own name given back keeps them.
+    if new == r.name || (kind == Kind::Style && given == r.name) {
         return Ok(Data::Undefined);
     }
     let (id, params, key) = match kind {
