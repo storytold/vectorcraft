@@ -10,7 +10,7 @@ mod mask;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use mask::{hides_its_colors, recolored as recolored_color_mask, refresh as refresh_color_masks};
+pub(crate) use mask::{MaskPixels, hides_its_colors, recolored as recolored_color_mask, refresh as refresh_color_masks};
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};
@@ -260,14 +260,15 @@ fn cmyk_refusal(cmd: &str) -> crate::EngineError {
     if masks(cmd) { bad(cmd, "a CMYK image can't take a color mask") } else { bad(cmd, "a CMYK image has no transparency to set") }
 }
 
-/// An image with its background cleared: its PNG, its size in pixels, and how many of its pixels
-/// were made fully clear.
+/// An image with its background cleared: its PNG, its size in pixels, how many of its pixels were
+/// made fully clear, and whether any that is not fully clear is left.
 #[derive(Clone, Debug)]
 pub(crate) struct Cleared {
     pub blob: ImageBlob,
     pub width: u32,
     pub height: u32,
     pub cleared: u64,
+    pub left: bool,
 }
 
 /// An image's pixels as straight RGBA, at 8 or 16 bits a sample.
@@ -402,11 +403,20 @@ pub(crate) fn clear(blob: &ImageBlob, settings: &Settings, mut kept: Option<&mut
     let px = Arc::try_unwrap(source).unwrap_or_else(|kept| Pixels::clone(&kept));
     let (w, h) = px.dimensions();
     let levels = levels(w as usize, h as usize, &|i| px.rgba16(i), settings);
-    leveled(blob, px, gray, icc, &levels, cmd)
+    let out = leveled(blob, px, gray, icc, &levels, cmd)?;
+    if out.as_ref().is_some_and(|out| !out.left) {
+        return Err(if masks(cmd) {
+            bad(cmd, "the mask would hide every pixel")
+        } else {
+            bad(cmd, "every pixel matches the background: no image would be left")
+        });
+    }
+    Ok(out)
 }
 
 /// `blob`, decoded as `px`, `gray` and `icc` ([`decode`]), with each pixel's alpha scaled by its
-/// level: the image [`clear`] gives, with its errors, or `None` when no pixel changes.
+/// level, as a PNG with the source's ICC profile and resolution, or `None` when no pixel changes.
+/// The result can have no pixel left ([`Cleared::left`]).
 fn leveled(blob: &ImageBlob, mut px: Pixels, gray: bool, icc: Option<Vec<u8>>, levels: &[u8], cmd: &str) -> Result<Option<Cleared>> {
     let (w, h) = px.dimensions();
     let Some(cleared) = apply(&mut px, levels) else { return Ok(None) };
@@ -414,13 +424,6 @@ fn leveled(blob: &ImageBlob, mut px: Pixels, gray: bool, icc: Option<Vec<u8>>, l
         Pixels::Eight(img) => img.pixels().any(|p| p.0[3] > 0),
         Pixels::Sixteen(img) => img.pixels().any(|p| p.0[3] > 0),
     };
-    if !left {
-        return Err(if masks(cmd) {
-            bad(cmd, "the mask would hide every pixel")
-        } else {
-            bad(cmd, "every pixel matches the background: no image would be left")
-        });
-    }
     let raw = match (px, gray) {
         (Pixels::Eight(img), false) => {
             craft_image_codecs::Image::from_raw(w, h, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, img.into_raw())
@@ -455,7 +458,7 @@ fn leveled(blob: &ImageBlob, mut px: Pixels, gray: bool, icc: Option<Vec<u8>>, l
     if let Some(r) = ppi::resolution(&blob.bytes) {
         png = ppi::with_png_resolution(&png, r);
     }
-    Ok(Some(Cleared { blob: ImageBlob::png(png), width: w, height: h, cleared }))
+    Ok(Some(Cleared { blob: ImageBlob::png(png), width: w, height: h, cleared, left }))
 }
 
 /// The image's size and the bytes a pixel of it takes to change, read from its header: its
@@ -583,44 +586,39 @@ pub(crate) fn levels(w: usize, h: usize, px: &dyn Fn(usize) -> [u16; 4], setting
         })
         .collect();
     if settings.contiguous {
-        keep_unreached(w, h, px, &mut out);
-    }
-    out
-}
-
-/// Sets the levels `out` of the pixels that no edge of the image reaches to 255 (kept): the search
-/// goes out from the edges through clear pixels and pixels that lose some alpha. `w`, `h` and `px`
-/// are as in [`levels`].
-fn keep_unreached(w: usize, h: usize, px: &dyn Fn(usize) -> [u16; 4], out: &mut [u8]) {
-    let reaches = |out: &[u8], i: usize| out.get(i).is_some_and(|l| *l < 255) || px(i)[3] == 0;
-    let mut seen = vec![false; out.len()];
-    let mut stack: Vec<u32> = vec![];
-    for i in border(w, h).filter(|&i| reaches(out, i)) {
-        if let (Some(s), Ok(at)) = (seen.get_mut(i), u32::try_from(i)) {
-            *s = true;
-            stack.push(at);
-        }
-    }
-    while let Some(at) = stack.pop() {
-        let i = at as usize;
-        let (x, y) = (i % w, i / w);
-        let next = [(x > 0).then(|| i - 1), (x + 1 < w).then(|| i + 1), (y > 0).then(|| i - w), (y + 1 < h).then(|| i + w)];
-        for j in next.into_iter().flatten() {
-            if let Some(s) = seen.get_mut(j)
-                && !*s
-                && reaches(out, j)
-                && let Ok(at) = u32::try_from(j)
-            {
+        // Out from the edges, through clear pixels and pixels that lose some alpha; the pixels it
+        // doesn't reach are kept.
+        let reaches = |out: &[u8], i: usize| out.get(i).is_some_and(|l| *l < 255) || px(i)[3] == 0;
+        let mut seen = vec![false; n];
+        let mut stack: Vec<u32> = vec![];
+        for i in border(w, h).filter(|&i| reaches(&out, i)) {
+            if let (Some(s), Ok(at)) = (seen.get_mut(i), u32::try_from(i)) {
                 *s = true;
                 stack.push(at);
             }
         }
-    }
-    for (l, s) in out.iter_mut().zip(&seen) {
-        if !*s {
-            *l = 255;
+        while let Some(at) = stack.pop() {
+            let i = at as usize;
+            let (x, y) = (i % w, i / w);
+            let next = [(x > 0).then(|| i - 1), (x + 1 < w).then(|| i + 1), (y > 0).then(|| i - w), (y + 1 < h).then(|| i + w)];
+            for j in next.into_iter().flatten() {
+                if let Some(s) = seen.get_mut(j)
+                    && !*s
+                    && reaches(&out, j)
+                    && let Ok(at) = u32::try_from(j)
+                {
+                    *s = true;
+                    stack.push(at);
+                }
+            }
+        }
+        for (l, s) in out.iter_mut().zip(&seen) {
+            if !*s {
+                *l = 255;
+            }
         }
     }
+    out
 }
 
 /// The level of a pixel of color `c`: 0 within the tolerance of the nearest of `refs`, 255 from

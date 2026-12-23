@@ -288,13 +288,17 @@ fn copy_and_paste_carry_the_mask() {
 fn new_pixels_take_the_mask_again() {
     let (mut s, id) = open(&framed());
     s.execute(COLOR_MASK, &hide_white()).unwrap();
-    // Crop Image replaces the image's own pixels: the mask is made for the cropped ones.
+    // Crop Image cuts the image's own pixels, and the masked ones with them.
     let r = s.execute("object.cropImage", &json!({"rect": [0, 0, 6, 5]})).unwrap();
     let id = NodeId(r["id"].as_u64().unwrap_or(id.0));
     let d = doc(&s);
     let (im, m) = (image_of(d, id), mask_of(d, id).unwrap());
-    assert_eq!(m.from, im.key, "made for the cropped pixels");
+    assert_eq!(m.from, im.key, "the mask is the cropped pixels'");
     assert_eq!((drawn(d, id, 0, 0)[3], drawn(d, id, 4, 4)), (0, RED));
+    // The command with the same settings hides the same of the cropped image: nothing changes.
+    let steps = undo_len(&s);
+    assert_eq!(s.execute(COLOR_MASK, &hide_white()).unwrap()["changed"], json!(0));
+    assert_eq!(undo_len(&s), steps);
     // Pixels put in place by any edit (a link read again) take it too.
     let blue = png(DynamicImage::ImageRgba8(image::RgbaImage::from_fn(6, 5, |x, _| image::Rgba(if x < 3 { WHITE } else { [0, 0, 200, 255] }))));
     s.edit("Swap", |d, _| {
@@ -332,7 +336,7 @@ fn own_pixel(d: &Document, id: NodeId, x: usize, y: usize) -> [u8; 4] {
 }
 
 /// Recolors change a masked image's colors: the pixels the mask hid stay hidden and the others stay
-/// shown, also when the mask is made again for cropped pixels later. Undo gives the mask back.
+/// shown, also when the image is cropped later. Undo gives the mask back.
 #[test]
 fn a_recolor_keeps_the_hidden_pixels_hidden() {
     for (command, params) in [
@@ -383,60 +387,6 @@ fn convert_to_indexed_color_keeps_the_mask_soft() {
     assert_eq!(shown.as_chunks::<4>().0[4 * w as usize + 4], own_pixel(d, id, 4, 4), "the image's new color");
 }
 
-/// The hidden pixels' new color is added when the key color, only close to them, no longer matches:
-/// after a recolor of either color alone, the mask made again for cropped pixels hides them.
-#[test]
-fn the_key_colors_match_the_pixels_they_hid() {
-    for map in [json!({"#05fa05": "#0000ff"}), json!({"#00ff00": "#0000ff", "#c80000": "#ffff00"})] {
-        let (mut s, id) = open(&png(on_color([5, 250, 5])));
-        s.execute(COLOR_MASK, &hide_green()).unwrap();
-        s.execute("recolor.apply", &json!({"map": map})).unwrap();
-        assert_eq!(drawn(doc(&s), id, 1, 1)[3], 0, "{map}");
-        let r = s.execute("object.cropImage", &json!({"rect": [0, 0, 6, 5]})).unwrap();
-        let cropped = NodeId(r["id"].as_u64().unwrap_or(id.0));
-        assert_eq!((drawn(doc(&s), cropped, 1, 1)[3], drawn(doc(&s), cropped, 4, 4)[3]), (0, 255), "{map}: cropped");
-    }
-}
-
-/// When a recolor moves one of two colors a key color hid, the key color follows its own new color
-/// and the other color is added, so the mask still matches both.
-#[test]
-fn a_key_color_whose_pixels_part_becomes_two() {
-    let mut img = on_color([0, 255, 0]).into_rgba8();
-    for x in 3..9 {
-        img.put_pixel(x, 0, image::Rgba([0, 245, 0, 255]));
-    }
-    let (mut s, id) = open(&png(DynamicImage::ImageRgba8(img)));
-    s.execute(COLOR_MASK, &hide_green()).unwrap();
-    s.execute("recolor.apply", &json!({"map": {"#00ff00": "#0000ff"}})).unwrap();
-    let d = doc(&s);
-    assert_eq!([(1, 1), (4, 0), (4, 4)].map(|(x, y)| drawn(d, id, x, y)[3]), [0, 0, 255]);
-    assert_eq!(mask_of(d, id).unwrap().colors, [[0, 0, 255], [0, 245, 0]]);
-}
-
-/// The mask's colors do not take in what it shows: a color that would hide the block is left out,
-/// and the block's color is not added for the one hidden pixel that takes it.
-#[test]
-fn a_recolor_leaves_the_shown_colors_out_of_the_mask() {
-    let mut few = on_color([0, 255, 0]).into_rgba8();
-    few.put_pixel(0, 0, image::Rgba([0, 245, 0, 255]));
-    let mut near = on_color([5, 250, 5]).into_rgba8();
-    near.put_pixel(11, 9, image::Rgba([0, 245, 0, 255]));
-    let cases = [
-        (on_color([5, 250, 5]), json!({"#05fa05": "#0000ff", "#c80000": "#00ff00"}), [0, 0, 255]),
-        (DynamicImage::ImageRgba8(near), json!({"#05fa05": "#0000ff", "#c80000": "#00ff00"}), [0, 0, 255]),
-        (DynamicImage::ImageRgba8(few), json!({"#00f500": "#c80000"}), [0, 255, 0]),
-    ];
-    for (img, map, want) in cases {
-        let (mut s, id) = open(&png(img));
-        s.execute(COLOR_MASK, &hide_green()).unwrap();
-        s.execute("recolor.apply", &json!({"map": map})).unwrap();
-        let d = doc(&s);
-        assert_eq!((drawn(d, id, 0, 0)[3], drawn(d, id, 4, 4)[3]), (0, 255), "{map}");
-        assert_eq!(mask_of(d, id).unwrap().colors, [want], "{map}");
-    }
-}
-
 /// `img` masked with `mask` and then recolored with each of `maps` in turn: its document and image.
 fn masked_then_recolored(img: image::RgbaImage, mask: &Value, maps: &[Value]) -> (Session, NodeId) {
     let (mut s, id) = open(&png(DynamicImage::ImageRgba8(img)));
@@ -447,166 +397,157 @@ fn masked_then_recolored(img: image::RgbaImage, mask: &Value, maps: &[Value]) ->
     (s, id)
 }
 
-/// Art recolored into one of the mask's colors does not take that color out of the mask while a
-/// ring around the art keeps Contiguous from reaching it, however large the art is.
-#[test]
-fn a_recolor_keeps_a_key_color_that_enclosed_art_takes() {
-    let img = image::RgbaImage::from_fn(20, 20, |x, y| {
-        image::Rgba(match [x, y, 19 - x, 19 - y].into_iter().min().unwrap() {
-            0 if x < 10 => WHITE,
-            0 => [0, 255, 0, 255],
-            1 => [0, 0, 0, 255],
-            _ => RED,
-        })
-    });
-    let mask = json!({"background": "colors", "colors": "#ffffff, #00ff00", "tolerance": 15, "softness": 0});
-    let (s, id) = masked_then_recolored(img, &mask, &[json!({"#c80000": "#00ff00"})]);
-    let d = doc(&s);
-    assert_eq!([(0, 0), (19, 0), (9, 9)].map(|(x, y)| drawn(d, id, x, y)[3]), [0, 0, 255]);
-    assert_eq!(mask_of(d, id).unwrap().colors, [[255, 255, 255], [0, 255, 0]]);
+/// The straight RGBA of the pixels that image `id` shows through its mask, row by row, with their
+/// width.
+fn shown_pixels(d: &Document, id: NodeId) -> (usize, Vec<[u8; 4]>) {
+    let (w, _, px) = d.images[&mask_of(d, id).unwrap().key].rgba().unwrap();
+    (w as usize, px.as_chunks::<4>().0.to_vec())
 }
 
-/// A mask color that also matches the art after a recolor gives way to one that does not: a listed
-/// color that matches the whole background, or a new color that only the background has.
-#[test]
-fn a_recolor_prefers_a_color_that_leaves_the_art_shown() {
-    let mut half = on_color([0, 0, 200]).into_rgba8();
-    for (_, y, p) in half.enumerate_pixels_mut().filter(|(_, _, p)| p.0 != RED) {
-        p.0[2] = if y < 5 { 200 } else { 100 };
-    }
-    let blues = json!({"background": "colors", "colors": "#0000c8, #000096, #000064", "tolerance": 15, "softness": 0});
-    let cases = [
-        (half, blues, json!({"#c80000": "#370096"}), vec![[0, 0, 200], [0, 0, 100]]),
-        (on_color([0, 200, 0]).into_rgba8(), hide_green(), json!({"#c80000": "#3cff00"}), vec![[0, 200, 0]]),
-    ];
-    for (img, mask, map, want) in cases {
-        let (mut s, id) = masked_then_recolored(img, &mask, std::slice::from_ref(&map));
-        assert_eq!(mask_of(doc(&s), id).unwrap().colors, want, "{map}");
-        let r = s.execute("object.cropImage", &json!({"rect": [0, 0, 6, 5]})).unwrap();
-        let cropped = NodeId(r["id"].as_u64().unwrap_or(id.0));
-        assert_eq!((drawn(doc(&s), cropped, 1, 1)[3], drawn(doc(&s), cropped, 4, 4)[3]), (0, 255), "{map}: cropped");
-    }
-}
-
-/// The same for new colors: when the middle one of the hidden pixels' colors also matches the art,
-/// one farther from the art that matches them all is used.
-#[test]
-fn a_recolor_finds_a_new_color_that_leaves_the_art_shown() {
-    let mut img = on_color([0, 250, 0]).into_rgba8();
-    for (_, y, p) in img.enumerate_pixels_mut().filter(|(_, _, p)| p.0 != RED) {
-        p.0[1] = if y < 8 { 250 } else { 240 };
-    }
-    let map = json!({"#00fa00": "#0000c8", "#00f000": "#0000e6", "#c80000": "#00008c"});
-    let (s, id) = masked_then_recolored(img, &hide_green(), &[map]);
-    let colors = mask_of(doc(&s), id).unwrap().colors;
-    assert_eq!(colors, [[0, 255, 0], [0, 0, 230]]);
-}
-
-/// A color that hides pixels only through Softness stays in the mask, though the art encloses
-/// pixels of the same color. A new color that would fade the art to match one pixel is not added.
-#[test]
-fn a_recolor_weighs_the_pixels_that_softness_hides() {
-    let soft = |colors: &str| json!({"background": "colors", "colors": colors, "tolerance": 5, "softness": 40});
-    // White and green halves around a red ring around an island of the same green.
-    let halves = image::RgbaImage::from_fn(20, 20, |x, y| {
-        let edge = [x, y, 19 - x, 19 - y].into_iter().min().unwrap();
-        image::Rgba(match edge {
-            0..2 if x < 10 => WHITE,
-            2..4 => RED,
-            _ => [0, 200, 0, 255],
-        })
-    });
-    let (s, id) = masked_then_recolored(halves, &soft("#ffffff, #00ff00"), &[json!({"#c80000": "#ffff00"})]);
-    let level = drawn(doc(&s), id, 19, 0)[3];
-    assert!((1..128).contains(&level), "the green half is mostly hidden: {level}");
-    assert_eq!(mask_of(doc(&s), id).unwrap().colors, [[255, 255, 255], [0, 255, 0]]);
-
-    let mut one = on_color([0, 255, 0]).into_rgba8();
-    one.put_pixel(0, 0, image::Rgba([0, 250, 0, 255]));
-    // 28% of the largest distance from red (200, 0, 0), and farther from green.
-    let (s, id) = masked_then_recolored(one, &soft("#00ff00"), &[json!({"#00fa00": "#c8007c"})]);
-    assert_eq!([(0, 0), (4, 4)].map(|(x, y)| drawn(doc(&s), id, x, y)[3]), [0, 255]);
-    assert_eq!(mask_of(doc(&s), id).unwrap().colors, [[0, 255, 0]]);
-}
-
-/// Bands of the hidden color inside each other, each reached only through the one outside it, all
-/// get their new colors, though the inner ones are larger.
-#[test]
-fn a_recolor_adds_the_color_of_each_nested_band() {
-    let img = image::RgbaImage::from_fn(40, 40, |x, y| {
-        image::Rgba(match [x, y, 39 - x, 39 - y].into_iter().min().unwrap() {
-            0 => [0, 255, 0, 255],
-            1..3 => [0, 245, 0, 255],
-            3..7 => [0, 235, 0, 255],
-            _ => RED,
-        })
-    });
-    let map = json!({"#00ff00": "#0000ff", "#00f500": "#ffff00", "#00eb00": "#ff00ff"});
-    let (s, id) = masked_then_recolored(img, &hide_green(), &[map]);
-    let colors = mask_of(doc(&s), id).unwrap().colors;
-    assert_eq!(colors, [[0, 0, 255], [255, 0, 255], [255, 255, 0]]);
-}
-
-/// No color is added for one hidden pixel when it would hide the block: neither when the color
-/// also matches the background, nor when an earlier recolor gave the block the old key color.
-#[test]
-fn a_recolor_does_not_hide_art_to_match_one_pixel() {
-    let one = |back, corner: [u8; 3]| {
-        let mut img = on_color(back).into_rgba8();
-        img.put_pixel(0, 0, image::Rgba([corner[0], corner[1], corner[2], 255]));
-        img
-    };
-    let mut near = one([0, 250, 0], [0, 240, 0]);
-    for p in near.pixels_mut().filter(|p| p.0 == RED) {
-        *p = image::Rgba([0, 140, 0, 255]);
-    }
-    let cases = [
-        (near, vec![json!({"#00f000": "#00bc00"})], [0, 255, 0]),
-        (one([0, 255, 0], [0, 240, 0]), vec![json!({"#c80000": "#00f500"}), json!({"#00ff00": "#0000ff"})], [0, 0, 255]),
-    ];
-    for (img, maps, want) in cases {
-        let (s, id) = masked_then_recolored(img, &hide_green(), &maps);
-        let d = doc(&s);
-        assert_eq!([(0, 0), (1, 1), (4, 4)].map(|(x, y)| drawn(d, id, x, y)[3]), [0, 0, 255], "{maps:?}");
-        assert_eq!(mask_of(d, id).unwrap().colors, [want], "{maps:?}");
-    }
-}
-
-/// Hidden pixels of several near colors get one from the middle of them, which matches them all.
-/// The listed colors stay, though they match no pixel any more.
-#[test]
-fn a_recolor_adds_one_color_for_near_ones() {
-    let mut img = on_color([0, 250, 0]).into_rgba8();
-    for (x, _, p) in img.enumerate_pixels_mut().filter(|(_, _, p)| p.0 != RED) {
-        p.0[1] = [246, 250, 254][x as usize % 3];
-    }
-    let mask = json!({"background": "colors", "colors": "#00ff00, #ffffff", "tolerance": 3, "softness": 0});
-    let (s, id) = masked_then_recolored(img, &mask, &[json!({"#00f600": "#0000f0", "#00fa00": "#0000f7", "#00fe00": "#0000fe"})]);
-    let d = doc(&s);
-    assert_eq!([(0, 0), (1, 0), (2, 0), (4, 4)].map(|(x, y)| drawn(d, id, x, y)[3]), [0, 0, 0, 255]);
-    assert_eq!(mask_of(d, id).unwrap().colors, [[0, 255, 0], [255, 255, 255], [0, 0, 247]]);
-}
-
-/// Pixels inside the art in the hidden color, which Contiguous shows, do not keep the background's
-/// new color out of the mask, however many they are.
-#[test]
-fn a_recolor_adds_the_background_color_of_a_mask_with_an_island() {
-    // A one-pixel background around a red ring around an island of the background's color.
-    let img = image::RgbaImage::from_fn(20, 20, |x, y| {
+/// A one-pixel green background around a red ring around an island of the same green, 20 × 20.
+fn island() -> image::RgbaImage {
+    image::RgbaImage::from_fn(20, 20, |x, y| {
         let edge = [x, y, 19 - x, 19 - y].into_iter().min().unwrap();
         image::Rgba(if edge == 1 { RED } else { [5, 250, 5, 255] })
-    });
-    let (mut s, id) = open(&png(DynamicImage::ImageRgba8(img)));
-    s.execute(COLOR_MASK, &hide_green()).unwrap();
-    s.execute("recolor.apply", &json!({"map": {"#05fa05": "#0000ff"}})).unwrap();
+    })
+}
+
+/// Crop Image cuts the masked pixels as they are: after a recolor, what it leaves of the image shows
+/// exactly what it showed before, though the art took the hidden color, the hidden pixels' color
+/// moved away from the key color, the crop opens an island that Contiguous keeps, or an edge is
+/// soft. The crop is one undo step.
+#[test]
+fn a_crop_after_a_recolor_shows_the_same_pixels() {
+    let mut soft_edge = on_color([0, 255, 0]).into_rgba8();
+    soft_edge.put_pixel(2, 4, image::Rgba([90, 255, 0, 255]));
+    let soft = json!({"background": "colors", "colors": "#00ff00", "tolerance": 15, "softness": 20});
+    let cases = [
+        (on_color([0, 255, 0]).into_rgba8(), hide_green(), json!({"#c80000": "#00ff00"}), [0, 0, 6, 5]),
+        (on_color([5, 250, 5]).into_rgba8(), hide_green(), json!({"#05fa05": "#0000ff"}), [0, 0, 6, 5]),
+        (island(), hide_green(), json!({"#c80000": "#0000ff"}), [0, 0, 10, 10]),
+        (soft_edge, soft, json!({"#c80000": "#00ff00"}), [1, 1, 5, 6]),
+    ];
+    for (img, mask, map, rect) in cases {
+        let (mut s, id) = masked_then_recolored(img, &mask, std::slice::from_ref(&map));
+        let (before, steps) = (doc(&s).clone(), undo_len(&s));
+        let (w, px) = shown_pixels(&before, id);
+        let [x0, y0, cw, ch] = rect;
+        let want: Vec<[u8; 4]> = (y0..y0 + ch).flat_map(|y| (x0..x0 + cw).map(move |x| y * w + x)).map(|i| px[i]).collect();
+        assert!(want.iter().any(|p| p[3] == 0) && want.iter().any(|p| p[3] == 255), "{map}: part hidden, part shown");
+
+        s.execute("object.cropImage", &json!({"rect": rect})).unwrap();
+        assert_eq!(undo_len(&s), steps + 1, "{map}");
+        let d = doc(&s);
+        assert_eq!(shown_pixels(d, id), (cw, want), "{map}");
+        let (m, old) = (mask_of(d, id).unwrap(), mask_of(&before, id).unwrap());
+        assert_eq!(m.from, image_of(d, id).key, "{map}: the mask is the cut pixels'");
+        assert_eq!(ColorMask { key: old.key.clone(), from: old.from.clone(), ..m }, old, "{map}: with the same settings");
+
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(doc(&s).layers, before.layers, "{map}: undone");
+    }
+}
+
+/// Crop Image that resamples or draws the image (a new resolution, between pixels, turned) treats
+/// the masked pixels as the image's own: the hidden ones stay hidden, though the art has their color.
+#[test]
+fn a_resampled_or_drawn_crop_keeps_the_hidden_pixels_hidden() {
+    for (case, turn, params) in [
+        ("resampled", 0, json!({"rect": [0, 0, 6, 6], "ppi": 36})),
+        ("between pixels", 0, json!({"rect": [0.5, 0.5, 5, 5]})),
+        ("between pixels, resampled", 0, json!({"rect": [0.5, 0.5, 5, 5], "ppi": 36})),
+        ("turned", 90, json!({"rect": [2, 0, 4, 5]})),
+    ] {
+        let (mut s, id) = masked_then_recolored(on_color([0, 255, 0]).into_rgba8(), &hide_green(), &[json!({"#c80000": "#00ff00"})]);
+        if turn != 0 {
+            s.execute("object.rotate", &json!({"angle": turn})).unwrap();
+        }
+        s.execute("object.cropImage", &params).unwrap();
+        let d = doc(&s);
+        let (_, shown) = shown_pixels(d, id);
+        let (first, last) = (shown[0], shown[shown.len() - 1]);
+        // Resampling can leave a trace of the art beside its edge.
+        assert!(first[3] < 16, "{case}: the background's corner is hidden: {first:?}");
+        assert!(last[3] > 239 && last[1] > 239, "{case}: the block's corner shows in its color: {last:?}");
+        assert_eq!(own_pixel(d, id, 0, 0)[3], 255, "{case}: the image keeps the hidden pixels");
+        s.execute(REMOVE_COLOR_MASK, &json!({})).unwrap();
+        assert_eq!(mask_of(doc(&s), id), None, "{case}");
+    }
+}
+
+/// Crop Image's trim cuts the image's own clear pixels away, and the masked pixels to the same box.
+#[test]
+fn trimming_keeps_the_hidden_pixels_hidden() {
+    let mut img = on_color([0, 255, 0]).into_rgba8();
+    for (x, y, p) in img.enumerate_pixels_mut() {
+        if x == 0 || y == 0 {
+            p.0[3] = 0;
+        }
+    }
+    let (mut s, id) = masked_then_recolored(img, &hide_green(), &[json!({"#c80000": "#00ff00"})]);
+    let r = s.execute("object.cropImage", &json!({"trim": true})).unwrap();
+    assert_eq!((&r["trimmed"], &r["width"], &r["height"]), (&json!(true), &json!(11), &json!(9)));
+    let (w, shown) = shown_pixels(doc(&s), id);
+    assert_eq!(w, 11);
+    assert_eq!([(0, 0), (1, 2), (2, 2), (7, 5), (8, 5)].map(|(x, y): (usize, usize)| shown[y * w + x][3]), [0, 0, 255, 255, 0]);
+}
+
+/// A crop to pixels that are all hidden shows none of them, also after another recolor. A crop to
+/// pixels that all show leaves a mask that hides nothing.
+#[test]
+fn a_crop_to_hidden_or_shown_pixels_alone() {
+    let (mut s, id) = masked_then_recolored(island(), &hide_green(), &[json!({"#05fa05": "#0000ff"})]);
+    s.execute("object.cropImage", &json!({"rect": [0, 0, 20, 1]})).unwrap();
+    let all_hidden = |s: &Session| shown_pixels(doc(s), id).1.iter().all(|p| p[3] == 0);
+    assert!(all_hidden(&s), "cropped");
+    s.execute("edit.colors.invert", &json!({})).unwrap();
+    assert_eq!(own_pixel(doc(&s), id, 0, 0), [255, 255, 0, 255], "recolored");
+    assert!(all_hidden(&s), "recolored");
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("object.cropImage", &json!({"rect": [2, 2, 10, 10]})).unwrap();
     let d = doc(&s);
-    assert_eq!((drawn(d, id, 0, 0)[3], drawn(d, id, 9, 9)), (0, [0, 0, 255, 255]));
+    assert_eq!(mask_of(d, id).unwrap().key, image_of(d, id).key, "the island: nothing of it is hidden");
+    assert_eq!(drawn(d, id, 0, 0), [0, 0, 255, 255]);
+}
+
+/// A recolor recolors each of the mask's colors on its own, as the image's pixels in that color are,
+/// and adds none for hidden pixels whose color parts from them.
+#[test]
+fn each_key_color_is_recolored_on_its_own() {
+    let mask = json!({"background": "colors", "colors": "#00ff00, #ffffff", "tolerance": 15, "softness": 0});
+    let map = json!({"#00fa00": "#ff00ff", "#ffffff": "#0000ff"});
+    let (s, id) = masked_then_recolored(on_color([0, 250, 0]).into_rgba8(), &mask, &[map]);
+    let d = doc(&s);
+    assert_eq!([(1, 1), (4, 4)].map(|(x, y)| drawn(d, id, x, y)[3]), [0, 255]);
     assert_eq!(mask_of(d, id).unwrap().colors, [[0, 255, 0], [0, 0, 255]]);
+}
+
+/// Masked pixels that can't be read can't be cut: the mask is made for the cut pixels from its
+/// colors, whether the crop copies the pixels or draws them.
+#[test]
+fn a_crop_makes_masked_pixels_it_cannot_read_again() {
+    for rect in [json!([0, 0, 6, 5]), json!([0.5, 0.5, 5, 4])] {
+        let (mut s, id) = open(&png(on_color([0, 255, 0])));
+        s.execute(COLOR_MASK, &hide_green()).unwrap();
+        let masked = mask_of(doc(&s), id).unwrap().key;
+        s.edit("Damage", |d, _| {
+            let blob = d.images.get_mut(&masked).unwrap();
+            let end = blob.bytes.windows(4).position(|w| w == b"IDAT").unwrap() + 4;
+            *blob = ImageBlob::png(blob.bytes[..end].to_vec());
+            Ok(())
+        })
+        .unwrap();
+        s.execute("object.cropImage", &json!({"rect": rect})).unwrap();
+        let (_, shown) = shown_pixels(doc(&s), id);
+        assert_eq!((shown[0][3], shown[shown.len() - 1][3]), (0, 255), "{rect}");
+    }
 }
 
 /// An image whose file has an EXIF orientation is drawn as stored, so its mask hides the pixels as
 /// they are stored, before and after a recolor. Masked pixels made when the orientation still
-/// turned them are made again by a recolor.
+/// turned them are made again by a recolor and by Crop Image.
 #[test]
 fn an_exif_orientation_does_not_turn_the_mask() {
     let half = image::RgbImage::from_fn(32, 16, |x, _| image::Rgb(if x < 16 { [200, 0, 0] } else { [0, 255, 0] }));
@@ -649,6 +590,13 @@ fn an_exif_orientation_does_not_turn_the_mask() {
     assert_eq!(shown(&s), [0, 255], "turned");
     s.execute("edit.colors.invert", &json!({})).unwrap();
     assert_eq!(shown(&s), [255, 0], "made again");
+
+    for rect in [json!([0, 0, 24, 16]), json!([0.5, 0.5, 23, 15])] {
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(shown(&s), [0, 255], "turned");
+        s.execute("object.cropImage", &json!({"rect": rect})).unwrap();
+        assert_eq!([4, 20].map(|x| drawn(doc(&s), id, x, 4)[3]), [255, 0], "cropped to {rect}");
+    }
 }
 
 /// A mask that finds its colors in the image, and one whose list of colors a file made longer than
@@ -739,8 +687,8 @@ fn a_recolor_maps_the_key_color_through_the_image_profile() {
     assert_eq!((drawn(d, id, 1, 1)[3], drawn(d, id, 4, 4)[3]), (0, 255));
 }
 
-/// The mask of a CMYK image hides nothing. Once a recolor makes the image RGB, it hides its colors
-/// again.
+/// The mask of a CMYK image hides nothing. Once a recolor or Crop Image makes the image RGB, it
+/// hides its colors again.
 #[test]
 fn a_mask_returns_when_a_cmyk_image_becomes_rgb() {
     let (mut s, id) = open(&framed());
@@ -756,10 +704,13 @@ fn a_mask_returns_when_a_cmyk_image_becomes_rgb() {
         Ok(())
     })
     .unwrap();
-    assert_eq!(drawn(doc(&s), id, 1, 1)[3], 255, "a CMYK image shows all its pixels");
-    s.execute("edit.colors.toRGB", &json!({})).unwrap();
-    let d = doc(&s);
-    assert_eq!((drawn(d, id, 1, 1)[3], drawn(d, id, 5, 1)[3]), (0, 255));
+    for (command, params) in [("edit.colors.toRGB", json!({})), ("object.cropImage", json!({"rect": [0, 0, 8, 5]}))] {
+        assert_eq!(drawn(doc(&s), id, 1, 1)[3], 255, "a CMYK image shows all its pixels");
+        s.execute(command, &params).unwrap();
+        let d = doc(&s);
+        assert_eq!((drawn(d, id, 1, 1)[3], drawn(d, id, 5, 1)[3]), (0, 255), "{command}");
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
 }
 
 /// A mask whose masked pixels the document lost is made from the recolored pixels with its key
