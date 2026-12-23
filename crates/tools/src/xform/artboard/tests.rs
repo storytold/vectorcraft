@@ -141,6 +141,89 @@ fn moving_snaps_to_other_artboards_with_smart_guides() {
     assert_eq!(drag_board2(&c, &mut t, -97.0, 0.0)["dx"], -97.0);
 }
 
+/// An artboard moved, copied or resized lines up with a user slice with Snap to Slices on.
+#[test]
+fn moving_snaps_to_slices_with_snap_to_slices_on() {
+    let mut d = two_boards();
+    let id = d.alloc_id();
+    d.slices.push(vectorcraft_doc::Slice { id, rect: Rect::new(520.0, 300.0, 560.0, 340.0), options: Default::default() });
+    let (s, p) = (Selection::default(), paint());
+    for (on, dx) in [(false, -37.0), (true, -40.0)] {
+        let c = ToolContext { snap_to_slices: on, ..cx(&d, &s, &p) };
+        // The left edge, dragged to 563, is 3 pt right of the slice's right edge.
+        let mut t = ArtboardTool::default();
+        assert_eq!(drag_board2(&c, &mut t, -37.0, 0.0)["dx"], dx);
+        let copy = ev(PointerKind::Drag, 663.0, 100.0).with_mods(Mods { alt: true, ..Default::default() });
+        assert_eq!(preview_params(&t.pointer(&c, &copy))["dx"], dx, "copied");
+        // The left handle, dragged as far.
+        let mut t = ArtboardTool { active: 1, ..Default::default() };
+        t.pointer(&c, &ev(PointerKind::Down, 600.0, 100.0));
+        assert_eq!(preview_params(&t.pointer(&c, &ev(PointerKind::Drag, 563.0, 100.0)))["x"], 600.0 + dx, "resized");
+    }
+}
+
+/// The Snapping Scope preferences do not limit a moved, copied or resized artboard: it lines up with
+/// a slice that touches no artboard and lies outside the isolated layer.
+#[test]
+fn the_snapping_scope_leaves_a_dragged_artboard_its_slices() {
+    use crate::guides::SnapScope;
+    let mut d = two_boards();
+    let id = d.alloc_id();
+    d.slices.push(vectorcraft_doc::Slice { id, rect: Rect::new(520.0, 300.0, 560.0, 340.0), options: Default::default() });
+    let layer = d.layers[0].id;
+    let (s, p) = (Selection::default(), paint());
+    for scope in [SnapScope { artboard: Some(1), isolated: None }, SnapScope { artboard: None, isolated: Some(layer) }] {
+        let c = ToolContext { snap_to_slices: true, snap_scope: scope, ..cx(&d, &s, &p) };
+        // The left edge, dragged to 563, is 3 pt right of the slice's right edge.
+        let mut t = ArtboardTool::default();
+        assert_eq!(drag_board2(&c, &mut t, -37.0, 0.0)["dx"], -40.0, "moved: {scope:?}");
+        let copy = ev(PointerKind::Drag, 663.0, 100.0).with_mods(Mods { alt: true, ..Default::default() });
+        assert_eq!(preview_params(&t.pointer(&c, &copy))["dx"], -40.0, "copied: {scope:?}");
+        let mut t = ArtboardTool { active: 1, ..Default::default() };
+        t.pointer(&c, &ev(PointerKind::Down, 600.0, 100.0));
+        assert_eq!(preview_params(&t.pointer(&c, &ev(PointerKind::Drag, 563.0, 100.0)))["x"], 560.0, "resized: {scope:?}");
+    }
+}
+
+/// With Snap to Grid on, an artboard resized in proportion goes to the grid and not to a slice, also
+/// with snap targets taking priority over the grid.
+#[test]
+fn a_proportional_resize_on_the_grid_leaves_the_slices_alone() {
+    let mut d = two_boards();
+    let id = d.alloc_id();
+    d.slices.push(vectorcraft_doc::Slice { id, rect: Rect::new(760.0, 300.0, 822.0, 340.0), options: Default::default() });
+    let (s, p) = (Selection::default(), paint());
+    let shift = Mods { shift: true, ..Default::default() };
+    // The width after the bottom right corner is dragged to x 820, 2 pt left of the slice's right edge.
+    let width = |snap_to_grid: bool, snap_to_slices: bool| {
+        let c = ToolContext { snap_to_grid, snap_to_slices, prefer_snap_targets_over_grid: true, ..cx(&d, &s, &p) };
+        let mut t = ArtboardTool { active: 1, ..Default::default() };
+        t.pointer(&c, &ev(PointerKind::Down, 800.0, 200.0));
+        preview_params(&t.pointer(&c, &ev(PointerKind::Drag, 820.0, 220.0).with_mods(shift)))["width"].as_f64().unwrap()
+    };
+    assert!((width(false, true) - 222.0).abs() < 1e-9, "without the grid, the slice is in reach");
+    let grid = width(true, false);
+    assert!((grid - 222.0).abs() > 1.0, "{grid}");
+    assert_eq!(width(true, true), grid, "the grid");
+}
+
+/// A slice clipped at the dragged artboard's own edge does not hold the artboard there: the
+/// artboard lines up with the whole slice, while a copy of it lines up with the slice as drawn.
+#[test]
+fn a_slice_past_the_artboard_does_not_hold_it_in_place() {
+    let mut d = two_boards();
+    let id = d.alloc_id();
+    // Drawn at x 710–800, with its center at 755; the whole slice's center is at 820.
+    d.slices.push(vectorcraft_doc::Slice { id, rect: Rect::new(710.0, 20.0, 930.0, 60.0), options: Default::default() });
+    let (s, p) = (Selection::default(), paint());
+    let c = ToolContext { snap_to_slices: true, ..cx(&d, &s, &p) };
+    let mut t = ArtboardTool::default();
+    assert_eq!(drag_board2(&c, &mut t, 3.0, 0.0)["dx"], 3.0);
+    assert_eq!(drag_board2(&c, &mut t, 127.0, 0.0)["dx"], 130.0, "the whole slice's right edge");
+    let copy = ev(PointerKind::Drag, 752.0, 100.0).with_mods(Mods { alt: true, ..Default::default() });
+    assert_eq!(preview_params(&t.pointer(&c, &copy))["dx"], 55.0, "the drawn slice's center");
+}
+
 /// An artboard moved, copied or resized lines up with a guide object only while the guides show,
 /// also when they are hidden and shown again during the drag.
 #[test]
