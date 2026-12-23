@@ -116,7 +116,8 @@ fn background_work_waits_for_a_waiting_press() {
     assert!(crate::opening::may_switch(&mut panel.app()));
 }
 
-/// A key pressed before the button is let go runs no command, so the click still reaches the Eyedropper.
+/// Until the button is let go the Eyedropper counts as busy, so no key but the zoom keys runs a command and the click
+/// still reaches the tool.
 #[test]
 fn a_waiting_press_keeps_the_keys() {
     let (mut panel, red) = canvas();
