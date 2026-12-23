@@ -10712,8 +10712,8 @@ fn type_that_lost_its_look_is_noted_unless_other_type_beside_the_copy_comes_in()
         assert_eq!(noted, expected, "{other} {notes:?}");
     }
     // Warped type beside the copy that comes in as its drawn look still draws there: not noted.
-    let styles = rim_style("Made Up Effect").replace("%AI9_EndArtStyles\n", "")
-        + &warped_style(40.0, WarpOn::Object).replace("%AI9_BeginArtStyles\n", "");
+    let styles =
+        rim_style("Made Up Effect").replace("%AI9_EndArtStyles\n", "") + &warped_style(40.0, WarpOn::Object).replace("%AI9_BeginArtStyles\n", "");
     let drawing = "0 1 1 0 1 0 0 Xa\n54 56 m\n100 56 L\n100 80 L\n54 80 L\nf";
     let other = format!("u\n{drawing}\nU\n9 () XW\n{}1 (Warped) XW\n", on_comment_lines(&text_object(1)));
     let body = format!("u\n{}{other}U\n0 0 Xd\n6 () XW\n{}1 (Rim) XW\n", look_copy(1), on_comment_lines(&text_object(0)));
