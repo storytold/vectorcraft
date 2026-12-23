@@ -3215,7 +3215,8 @@ fn conversions_keep_a_right_to_left_list_with_indents_in_place() {
     let id = text(&mut s, "שלום\nעולם");
     let format = json!({"ids": [id.0], "list": "bullet", "leftIndent": 40, "firstLineIndent": -20, "rightIndent": 10});
     s.execute("text.setFormat", &format).unwrap();
-    assert!(laid(&obj(&s, id)).lines.iter().all(|l| l.rtl), "the paragraphs run right to left");
+    let directions: Vec<bool> = laid(&obj(&s, id)).lines.iter().map(|l| l.rtl).collect();
+    assert_eq!(directions, [true, true], "both paragraphs run right to left");
     assert_conversions_keep_lines(&mut s, id, "right-to-left list");
 }
 
