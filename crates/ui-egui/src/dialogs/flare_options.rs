@@ -251,12 +251,21 @@ fn command(app: &VectorcraftApp, open: &Open, fields: &Map<String, Value>) -> Op
     for key in ["raysOn", "ringsOn"] {
         tool.set_option(key, &json!(on(fields, key)));
     }
-    let mut params = flare_params(&tool.options(), at);
-    // Preferences › Selection & Anchor Display › Select Newly Drawn Objects off: the flare is drawn unselected.
-    if !app.session.prefs.select_newly_drawn_objects {
-        params["select"] = json!(false);
-    }
-    Some(vectorcraft_engine::perspective_click(&app.session, "shape.flare", &params, at).unwrap_or_else(|| ("shape.flare".into(), params)))
+    let options = tool.options();
+    let prefs = &app.session.prefs;
+    let draw = |constrain: f64| {
+        let mut params = flare_params(&options, at, constrain);
+        // Preferences › Selection & Anchor Display › Select Newly Drawn Objects off: the flare is drawn unselected.
+        if !prefs.select_newly_drawn_objects {
+            params["select"] = json!(false);
+        }
+        params
+    };
+    // On the active plane while the perspective grid shows; else turned by General › Constrain Angle.
+    Some(
+        vectorcraft_engine::perspective_click(&app.session, "shape.flare", &draw(0.0), at)
+            .unwrap_or_else(|| ("shape.flare".into(), draw(prefs.constrain_angle))),
+    )
 }
 
 /// The tool options `fields` hold: each option the dialog has, and the two check boxes.
@@ -487,6 +496,31 @@ mod tests {
         press_ok(&mut app);
         let parts = flare_parts(&app);
         assert_eq!(parts.iter().filter(|p| *p == "Ring").count(), 3, "{parts:?}");
+    }
+
+    /// With General › Constrain Angle at 90°, the flare a click's dialog previews and draws has its
+    /// rays, its rings' direction and its bounding box turned a quarter turn counter-clockwise; the
+    /// tool's options keep no turn.
+    #[test]
+    fn a_click_flare_follows_the_constrain_angle() {
+        let mut app = app();
+        app.run("prefs.set", json!({"key": "constrainAngle", "value": 90})).unwrap();
+        app.run("tool.setOption", json!({"tool": "flare", "values": {"direction": 0, "pathLength": 100}})).unwrap();
+        open(&mut app, Some(Point::new(300.0, 300.0)));
+        pump(&mut app);
+        let turned = |app: &VectorcraftApp| {
+            let doc = &app.session.doc().unwrap().doc;
+            let n = doc.layers[0].children().unwrap().last().unwrap();
+            let spec = vectorcraft_engine::flare_settings(doc, n.id).unwrap();
+            assert_eq!(spec.params["rotation"].as_f64(), Some(-90.0));
+            assert!(spec.end().unwrap().distance(Point::new(300.0, 200.0)) < 1e-9, "{:?}", spec.end());
+            assert_eq!(n.bbox_angle, 90.0);
+        };
+        turned(&app);
+        press_ok(&mut app);
+        turned(&app);
+        assert_eq!(app.session.tool_options_of("flare")["direction"].as_f64(), Some(0.0));
+        assert!(app.session.tool_options_of("flare").get("rotation").is_none());
     }
 
     /// With Select Newly Drawn Objects off, the flare a click's dialog draws is left unselected and
