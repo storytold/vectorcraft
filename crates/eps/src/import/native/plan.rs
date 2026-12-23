@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 
 use super::layers::closed_where_ends_meet;
 use super::slots::{
@@ -286,6 +287,7 @@ fn words_with_unmade_marks(
     shown: &[Vec<Arc<Node>>],
     content: &[Content],
     stories: &[Option<Arc<Story>>],
+    shown_in_frames: &std::collections::HashMap<usize, String>,
     kept: &BTreeMap<usize, Vec<bool>>,
 ) -> (Vec<(usize, usize)>, bool) {
     let mut pieces = vec![];
@@ -311,7 +313,8 @@ fn words_with_unmade_marks(
         }
         counts
     };
-    // Only made type that shows counts, with its story's text (a later frame of a thread holds none
+    // Only made type that shows counts: a frame of a flowed story with the text it shows
+    // (`shown_in_frames`), other type with its story's text (a later frame of a thread holds none
     // itself), once a story however many of its frames the piece is on.
     let made: Vec<MadeText> = content
         .iter()
@@ -319,10 +322,12 @@ fn words_with_unmade_marks(
         .filter_map(|(k, c)| {
             let Content::Made(node, Some(region), _) = c else { return None };
             let drawn = region.inflate(OUTLINE_REACH, OUTLINE_REACH);
-            let story = stories.get(k).and_then(Option::as_ref);
-            let text = match story {
-                Some(story) => std::borrow::Cow::Borrowed(story.characters()),
-                None => plain_text(node).into(),
+            let in_frame = shown_in_frames.get(&k);
+            let story = stories.get(k).and_then(Option::as_ref).filter(|_| in_frame.is_none());
+            let text = match (in_frame, story) {
+                (Some(shown), _) => std::borrow::Cow::Borrowed(shown.as_str()),
+                (None, Some(story)) => story.characters().into(),
+                (None, None) => plain_text(node).into(),
             };
             Some(MadeText { drawn, story: story.map(Arc::as_ptr), spelled: spelling(&text), marks: marks(&text), words: Default::default(), text })
         })
@@ -372,62 +377,35 @@ fn words_with_unmade_marks(
             }
             Some(false)
         };
-        // The marks of the words that only made texts joined may spell, and how many of its marks each
-        // made text has in the piece's other words: a made mark is one of the page's, not two.
-        let mut joined: BTreeMap<char, usize> = BTreeMap::new();
-        let mut used: BTreeMap<(char, usize), usize> = BTreeMap::new();
-        // The marks that stand apart from the letters and digits: the "-" of "- 2014".
-        let mut apart = std::collections::BTreeSet::new();
+        // The marks no made text has by a word: those that stand apart from the letters and digits (the
+        // "-" of "- 2014"), and those of the words that only made texts joined may spell.
+        let mut needed = std::collections::BTreeSet::new();
         for word in word_pieces(&text).filter(|w| w.chars().any(|c| !c.is_alphanumeric())) {
             let spelled = spelling(word);
-            if spelled.is_empty() {
-                apart.extend(word.chars());
-                continue;
-            }
-            let Some(whole) = in_one(&spelled, &mut budget) else { return (found, true) };
-            for (c, mut left) in marks(word) {
-                if !whole {
-                    *joined.entry(c).or_default() += left;
+            if !spelled.is_empty() {
+                let Some(whole) = in_one(&spelled, &mut budget) else { return (found, true) };
+                if whole {
                     continue;
                 }
-                for (t, m) in near.iter().enumerate() {
-                    if left == 0 {
-                        break;
-                    }
-                    let Some(rest) = budget.checked_sub(m.spelled.len().saturating_add(spelled.len()).max(1)) else { return (found, true) };
-                    budget = rest;
-                    if !m.spelled.contains(&spelled) {
-                        continue;
-                    }
-                    let used = used.entry((c, t)).or_default();
-                    let takes = left.min(m.marks.get(&c).copied().unwrap_or(0).saturating_sub(*used));
-                    *used += takes;
-                    left -= takes;
+            }
+            needed.extend(word.chars().filter(|&c| is_mark(c)));
+        }
+        if needed.is_empty() {
+            continue;
+        }
+        // They are counted with the same marks elsewhere in the piece: a made mark is one of the page's,
+        // not two. The made type may spell them another way: one made text has all the piece's letters
+        // and digits, or each has a made mark to stand for it ([`marks_have_makers`]).
+        let counts = marks(&text).into_iter().filter(|(c, _)| needed.contains(c)).collect();
+        let Some(missing) = too_few(counts, &mut budget) else { return (found, true) };
+        if missing {
+            let Some(whole) = in_one(&spelling(&text), &mut budget) else { return (found, true) };
+            if !whole {
+                let Some(made) = marks_have_makers(&text, &needed, &near, &mut budget) else { return (found, true) };
+                if !made {
+                    found.push((j, k));
                 }
             }
-        }
-        for (&(c, _), n) in &used {
-            if let Some(joined) = joined.get_mut(&c) {
-                *joined += n;
-            }
-        }
-        let Some(mut unmade) = too_few(joined, &mut budget) else { return (found, true) };
-        // Those have no word to be looked for by: they are counted with the same marks elsewhere in
-        // the piece. The made type may spell them another way: one made text has all the piece's
-        // letters and digits, or each has a made mark to stand for it ([`marks_have_makers`]).
-        if !unmade && !apart.is_empty() {
-            let counts = marks(&text).into_iter().filter(|(c, _)| apart.contains(c)).collect();
-            let Some(missing) = too_few(counts, &mut budget) else { return (found, true) };
-            if missing {
-                let Some(whole) = in_one(&spelling(&text), &mut budget) else { return (found, true) };
-                if !whole {
-                    let Some(made) = marks_have_makers(&text, &apart, &near, &mut budget) else { return (found, true) };
-                    unmade = !made;
-                }
-            }
-        }
-        if unmade {
-            found.push((j, k));
         }
     }
     (found, false)
@@ -437,7 +415,8 @@ fn words_with_unmade_marks(
 struct MadeText<'a> {
     /// Where it draws, with the room strokes round it take.
     drawn: Rect,
-    /// The story it is a frame of, to tell the frames of one story: each has all of its text.
+    /// The story it has all the text of, to tell the frames of one story: not set for a frame that has
+    /// only the text it shows.
     story: Option<*const Story>,
     text: std::borrow::Cow<'a, str>,
     /// Its text as [`spelling`] has it.
@@ -474,7 +453,7 @@ enum Maker {
     Any,
 }
 
-/// Can every sign or mark of the page's `text` that is one of `apart` be given a mark of the made
+/// Can every sign or mark of the page's `text` that is one of `needed` be given a mark of the made
 /// texts in `near`, each made mark given once? A mark takes the same mark of any made text, or another
 /// mark of a made text that has the word the mark stands with: the one it is part of, or the nearest
 /// on either side of it. A made text that spells that word within others counts when no made text has
@@ -482,7 +461,7 @@ enum Maker {
 /// its "- 55 55" can be the made "+5555", also beside a made "55". The page's "- 5555 USD" is the made
 /// "+ 5555" and "USD"; its "- 5555 77 %" isn't the made "++5555" and "77", as nothing made with "77"
 /// stands for the "%". `None` past the budget.
-fn marks_have_makers(text: &str, apart: &std::collections::BTreeSet<char>, near: &[&MadeText], budget: &mut usize) -> Option<bool> {
+fn marks_have_makers(text: &str, needed: &std::collections::BTreeSet<char>, near: &[&MadeText], budget: &mut usize) -> Option<bool> {
     let words: Vec<(&str, String)> = word_pieces(text).map(|w| (w, spelling(w))).collect();
     // The nearest word with letters or digits before each word, and after it.
     let nearest = |words: &mut dyn Iterator<Item = usize>, spelled: &[(&str, String)]| {
@@ -498,53 +477,79 @@ fn marks_have_makers(text: &str, apart: &std::collections::BTreeSet<char>, near:
     };
     let before = nearest(&mut (0..words.len()), &words);
     let after = nearest(&mut (0..words.len()).rev(), &words);
-    // Does the page draw the made word `whole` in parts, one of them `part`: do words next to each other
-    // spell it? `None` past the budget.
-    let in_parts = |whole: &str, part: &str, budget: &mut usize| {
-        for first in 0..words.len() {
-            let (mut rest, mut has_part) = (whole, false);
+    // Does the page draw the made word `whole` in parts, one of them its word at `part`: do words next to
+    // each other, that one among them, spell it? `None` past the budget.
+    let in_parts = |whole: &str, part: usize, budget: &mut usize| {
+        // From that word backwards, as long as the words up to it are no longer than `whole`: then the
+        // words that spell `whole` don't end before it.
+        let mut length = 0;
+        for first in (0..=part).rev() {
+            *budget = budget.checked_sub(1)?;
+            length += words[first].1.len();
+            if length > whole.len() {
+                break;
+            }
+            if words[first].1.is_empty() {
+                continue;
+            }
+            let mut rest = whole;
             for (_, spelled) in &words[first..] {
                 *budget = budget.checked_sub(1)?;
                 let Some(after) = rest.strip_prefix(spelled.as_str()) else { break };
                 rest = after;
-                has_part |= spelled == part;
                 if rest.is_empty() {
-                    break;
+                    return Some(true);
                 }
-            }
-            if rest.is_empty() && has_part {
-                return Some(true);
             }
         }
         Some(false)
     };
-    // The made texts that have each word a mark of `apart` stands with.
-    let mut makers: BTreeMap<&str, Vec<bool>> = BTreeMap::new();
-    // The page's marks: which, the made ones each can take, and the words it stands with.
-    let mut signs: Vec<(char, Maker, [Option<&str>; 2])> = vec![];
+    // By spelling: the made texts that have a word, and the longer words of the others that have it
+    // within them, to be looked for on the page.
+    type Having<'a> = (Vec<bool>, Vec<(usize, &'a str)>);
+    let mut spellings: BTreeMap<&str, Having> = BTreeMap::new();
+    // The made texts that have a word a mark of `needed` stands with, by the word's place, where that
+    // place tells: for the others `spellings` has them.
+    let mut makers: BTreeMap<usize, Vec<bool>> = BTreeMap::new();
+    // The page's marks: which, the made ones each can take, and the places of the words it stands with.
+    let mut signs: Vec<(char, Maker, [Option<usize>; 2])> = vec![];
     for (w, (word, spelled)) in words.iter().enumerate() {
-        let with = if spelled.is_empty() { [before[w], after[w]].map(|n| n.map(|n| words[n].1.as_str())) } else { [Some(spelled.as_str()), None] };
+        let with = if spelled.is_empty() { [before[w], after[w]] } else { [Some(w), None] };
         for c in word.chars().filter(|&c| is_mark(c)) {
-            let needed = apart.contains(&c);
+            let needed = needed.contains(&c);
             for beside in with.into_iter().flatten().filter(|_| needed) {
-                if makers.contains_key(beside) {
+                if makers.contains_key(&beside) {
                     continue;
                 }
-                *budget = budget.checked_sub(near.len())?;
-                let mut has: Vec<bool> = near.iter().map(|m| m.words().contains(beside)).collect();
-                let by_itself = has.contains(&true);
-                for (has, m) in has.iter_mut().zip(near).filter(|(has, _)| !**has) {
-                    *budget = budget.checked_sub(m.spelled.len().saturating_add(beside.len()).max(1))?;
-                    *has = m.spelled.contains(beside);
-                    if *has && by_itself {
-                        *has = false;
-                        for whole in m.words().iter().filter(|w| w.contains(beside)) {
-                            if in_parts(whole, beside, budget)? {
-                                *has = true;
-                                break;
+                let part = words[beside].1.as_str();
+                let (has, longer) = match spellings.entry(part) {
+                    Entry::Occupied(known) => known.into_mut(),
+                    Entry::Vacant(new) => {
+                        *budget = budget.checked_sub(near.len())?;
+                        let mut has: Vec<bool> = near.iter().map(|m| m.words().contains(part)).collect();
+                        let by_itself = has.contains(&true);
+                        let mut longer = vec![];
+                        for (t, m) in near.iter().enumerate() {
+                            if has[t] {
+                                continue;
+                            }
+                            *budget = budget.checked_sub(m.spelled.len().saturating_add(part.len()).max(1))?;
+                            if by_itself {
+                                longer.extend(m.words().iter().filter(|w| w.contains(part)).map(|w| (t, w.as_str())));
+                            } else {
+                                has[t] = m.spelled.contains(part);
                             }
                         }
+                        new.insert((has, longer))
                     }
+                };
+                if longer.is_empty() {
+                    continue;
+                }
+                *budget = budget.checked_sub(near.len().saturating_add(longer.len()))?;
+                let mut has = has.clone();
+                for &(t, whole) in longer.iter() {
+                    has[t] = has[t] || in_parts(whole, beside, budget)?;
                 }
                 makers.insert(beside, has);
             }
@@ -563,8 +568,9 @@ fn marks_have_makers(text: &str, apart: &std::collections::BTreeSet<char>, near:
         supply.extend(m.marks.iter().map(|(&c, &n)| (t, c, n)));
     }
     signs.sort_by_key(|(_, maker, _)| *maker);
-    let fits = |(c, maker, with): &(char, Maker, [Option<&str>; 2]), (t, made, _): &(usize, char, usize)| {
-        let has = || with.iter().flatten().any(|w| makers.get(w).is_some_and(|has| has[*t]));
+    let fits = |(c, maker, with): &(char, Maker, [Option<usize>; 2]), (t, made, _): &(usize, char, usize)| {
+        let of = |w: &usize| makers.get(w).or_else(|| spellings.get(words[*w].1.as_str()).map(|(has, _)| has));
+        let has = || with.iter().flatten().any(|w| of(w).is_some_and(|has| has[*t]));
         match maker {
             Maker::Own => c == made && has(),
             Maker::Spare => c == made,
@@ -757,7 +763,7 @@ pub(super) fn made_only(
                 }
             }
         }
-        let (marked, unfinished) = words_with_unmade_marks(untaken, &content, stories, &left);
+        let (marked, unfinished) = words_with_unmade_marks(untaken, &content, stories, &comparison.shown_in_frames, &left);
         for (j, k) in marked {
             left.entry(j).or_insert_with(|| vec![false; untaken[j].len()])[k] = true;
         }
@@ -1242,11 +1248,13 @@ struct PageComparison {
     left: Vec<(usize, Vec<usize>)>,
     unchecked: bool,
     flowed_paths: Vec<(usize, FlowedRegion)>,
+    /// The text each frame of a flowed story shows, by slot ([`ThreadedShares`]).
+    shown_in_frames: std::collections::HashMap<usize, String>,
 }
 
 fn see_page_type(content: &mut [Content], boxes: &[Option<[Rect; 2]>], shown: &[Vec<Arc<Node>>], count: Option<&[SlotInfo]>) -> PageComparison {
     if shown.is_empty() {
-        return PageComparison { left_out: 0, left: vec![], unchecked: false, flowed_paths: vec![] };
+        return PageComparison { left_out: 0, left: vec![], unchecked: false, flowed_paths: vec![], shown_in_frames: Default::default() };
     }
     let mut boxes = boxes.to_vec();
     let mut measured = std::collections::HashMap::new();
@@ -1258,7 +1266,7 @@ fn see_page_type(content: &mut [Content], boxes: &[Option<[Rect; 2]>], shown: &[
     let retry = count.and_then(|_| compare_page_type_measured(content, &mut boxes, shown, None, &mut measured));
     match retry {
         Some(result) => PageComparison { unchecked: true, ..result },
-        None => PageComparison { left_out: 0, left: vec![], unchecked: true, flowed_paths: vec![] },
+        None => PageComparison { left_out: 0, left: vec![], unchecked: true, flowed_paths: vec![], shown_in_frames: Default::default() },
     }
 }
 
@@ -1563,7 +1571,8 @@ fn compare_page_type_measured(
             (j, missing.into_iter().enumerate().filter_map(|(piece, left)| left.then_some(piece)).collect())
         })
         .collect();
-    Some(PageComparison { left_out: left.len(), left, unchecked: allocation_unchecked || !shares.unknown.is_empty(), flowed_paths })
+    let unchecked = allocation_unchecked || !shares.unknown.is_empty();
+    Some(PageComparison { left_out: left.len(), left, unchecked, flowed_paths, shown_in_frames: shares.known })
 }
 
 /// Made type the line pass looks at: its slot, where it draws, its words as it shows them, how many
@@ -3713,7 +3722,8 @@ mod tests {
         let everywhere = Rect::new(-1e4, -1e4, 1e4, 1e4);
         let content: Vec<Content> = made.iter().zip(1..).map(|((s, _), id)| Content::Made(Box::new(text(id, s)), Some(everywhere), false)).collect();
         let stories: Vec<_> = made.iter().map(|(_, story)| story.clone()).collect();
-        let (found, unfinished) = words_with_unmade_marks(&[vec![Arc::new(text(1000, page))]], &content, &stories, &BTreeMap::new());
+        let (found, unfinished) =
+            words_with_unmade_marks(&[vec![Arc::new(text(1000, page))]], &content, &stories, &Default::default(), &BTreeMap::new());
         assert!(!unfinished, "{page:?}");
         !found.is_empty()
     }
@@ -3728,10 +3738,59 @@ mod tests {
             (&["-20", "14", "-56", "78"], "-2014 -5678", false),
             (&["-20", "14", "56"], "-20 -1456", true),
             (&["-20", "-14", "56"], "-20 -1456", false),
+            // "-2014" has the letters and digits of the page's "-20" too, and comes first.
+            (&["-2014", "-20", "55", "66"], "-20 -2014 -5566", true),
+            (&["-2014", "-20", "-55", "66"], "-20 -2014 -5566", false),
+            // The made "+" stands for the sign of the page's "-20".
+            (&["+20", "-55", "66"], "-20 -5566", false),
+            (&["20", "-55", "66"], "-20 -5566", true),
         ] {
             let made: Vec<_> = made.iter().map(|s| (*s, None)).collect();
             assert_eq!(keeps_marks(&made, page), kept, "{page:?}");
         }
+    }
+
+    /// A long piece of type whose words one made text object has is checked to its end: its marks are
+    /// counted without looking for each word a second time, which would be past `MAX_PAIRS`.
+    #[test]
+    fn a_long_piece_with_a_mark_in_every_word_is_checked_to_its_end() {
+        // Each word is looked for in as many letters as there are words.
+        let words = 1500;
+        assert!(words * (words + 1) < MAX_PAIRS && 2 * words * (words + 1) > MAX_PAIRS);
+        let long = "A- ".repeat(words);
+        // `keeps_marks` fails when the check is left unfinished.
+        assert!(!keeps_marks(&[(&long, None)], &long));
+    }
+
+    /// A sign of a threaded story that no frame shows, or that only a frame elsewhere shows, isn't one
+    /// the page draws in a frame: the page's "-2014" over a frame's "20" and another text object's "14"
+    /// goes to the blank text object, and a "2014" doesn't.
+    #[test]
+    fn a_threaded_story_s_overflow_has_no_sign_for_the_page_s_type() {
+        let frame = |id: u64, s: &str, r: Rect| {
+            let mut t = TextObject::point(Point::ZERO, s, CharStyle { size: 12.0, ..CharStyle::default() });
+            t.xf = Affine::IDENTITY;
+            t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(r) };
+            Some((Box::new(Node::new(NodeId(id), NodeKind::Text(Box::new(t)))), Some(r)))
+        };
+        // Each frame has room for one line, so the thread's frames show "20" and "TWO".
+        let (first, second) = (Rect::new(0.0, 0.0, 250.0, 20.0), Rect::new(0.0, 200.0, 250.0, 220.0));
+        let beside = Rect::new(100.0, 0.0, 350.0, 20.0);
+        let infos = [slot_info(Some(0), 0), slot_info(Some(0), 1), slot_info(Some(1), 0), slot_info(Some(2), 0)];
+        let [thread, other, blank] = ["20\rTWO\r-\r", "14\r", " \r"].map(Story::of_characters).map(Arc::new).map(Some);
+        let stories = [thread.clone(), thread, other, blank];
+        let taken = |drawn: &str| {
+            let mut piece = text(10, drawn);
+            let NodeKind::Text(t) = &mut piece.kind else { panic!("type") };
+            t.xf = Affine::translate((150.0, 14.0));
+            let made = vec![frame(1, "20\nTWO\n-", first), frame(2, "", second), frame(3, "14", beside), None];
+            let mut warn = vec![];
+            let content = made_only(&infos, &stories, made, [&[vec![Arc::new(piece)]], &[]], &mut warn);
+            assert!(!warn.iter().any(|w| w == PAGE_TYPE_UNCHECKED), "{drawn}: {warn:?}");
+            matches!(&content[3], Content::Page(parts) if parts.iter().any(|n| plain_text(n) == drawn))
+        };
+        assert!(!taken("2014"));
+        assert!(taken("-2014"));
     }
 
     /// The frames of a threaded story hold its signs once between them, however many of them the
@@ -3749,6 +3808,8 @@ mod tests {
     #[test]
     fn a_page_sign_beside_part_of_a_made_word_is_that_word_s() {
         assert!(!keeps_marks(&[("+5555", None), ("55", None), ("77", None)], "- 55 55 55 77"));
+        // The sign is beside another "55" than the two that spell "5555".
+        assert!(keeps_marks(&[("+5555", None), ("55", None), ("77", None)], "55 55 77 - 55"));
         // The page has the longer word too: the sign beside the "55" isn't that word's.
         assert!(keeps_marks(&[("5555+", None), ("55$", None)], "5555 55 $ %"));
         // Nor is it that of a longer word that the page's words don't spell.
