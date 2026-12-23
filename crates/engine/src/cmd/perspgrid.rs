@@ -605,14 +605,14 @@ impl Session {
                 let place = WidgetPlace { screen: view.screen.as_ref(), corner: w.position };
                 let hit = g.widget_hit_at(&st.doc, 1.0 / view.zoom.max(1e-9), place, ev.pos)?;
                 // The tool sees neither this press nor its release.
-                let ended = self.end_unseen_drag(view);
+                let released = self.release_lost_press(view);
                 self.pointer_held = true;
                 self.plane_widget_press = true;
                 let r = match hit {
                     WidgetHit::Plane(plane) => self.execute("perspective.plane.set", &json!({ "plane": plane.id() })),
                     WidgetHit::HideGrid => self.execute("perspective.grid.show", &json!({ "visible": false })),
                 };
-                Some(r.and(ended))
+                Some(r.and(released))
             }
             PointerKind::Drag if self.plane_widget_press => Some(Ok(vec![])),
             PointerKind::Up if std::mem::take(&mut self.plane_widget_press) => Some(Ok(vec![])),

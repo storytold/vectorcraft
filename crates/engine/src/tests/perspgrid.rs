@@ -883,12 +883,11 @@ fn the_plane_widget_stays_on_screen_and_takes_clicks_with_any_tool() {
     assert!(s.execute("perspective.widget.options", &json!({"show": "yes"})).is_err());
 }
 
-/// A press on the widget, which the tool does not see, ends a drag whose release never came: a
-/// move is kept as one undo step, a shape being drawn goes back. The press picks its plane, and a
-/// tool Cmd lent the drag from is back.
+/// A press on the widget, which the tool does not see, ends a drag whose release never came, and
+/// keeps it as one undo step. The press picks its plane, and a tool Cmd lent the drag from is back.
 #[test]
 fn a_press_on_the_plane_widget_ends_a_drag_whose_release_never_came() {
-    for (tool, cmd, kept) in [("selection", false, true), ("pen", true, true), ("ellipse", false, false)] {
+    for (tool, cmd) in [("selection", false), ("pen", true), ("ellipse", false)] {
         let mut s = session();
         run(&mut s, "perspective.grid.preset", json!({"kind": 2}));
         run(&mut s, "shape.rectangle", json!({"x": 300, "y": 200, "width": 60, "height": 60}));
@@ -897,16 +896,17 @@ fn a_press_on_the_plane_widget_ends_a_drag_whose_release_never_came() {
         s.select_tool(tool, view).unwrap();
         let (before, steps) = (s.doc().unwrap().doc.layers.clone(), undo_len(&s));
         for (kind, x) in [(PointerKind::Down, 320.0), (PointerKind::Drag, 340.0), (PointerKind::Drag, 360.0)] {
-            s.pointer(&PointerEvent::new(kind, x, 220.0).with_mods(Mods { cmd, ..Mods::default() }), view).unwrap();
+            s.pointer(&PointerEvent::new(kind, x, x - 100.0).with_mods(Mods { cmd, ..Mods::default() }), view).unwrap();
         }
         assert!(s.in_interaction(), "{tool}: the drag is open");
-        let dragged = s.doc().unwrap().doc.layers.clone();
         let p = face(&s, view, WidgetCorner::TopLeft, Plane::Right);
         click(&mut s, p, view);
         assert_eq!(grid(&s).plane, Plane::Right, "{tool}");
         assert!(!s.in_interaction() && !s.tool_busy(), "{tool}: the drag is over");
-        let (after, steps) = if kept { (dragged, steps + 1) } else { (before, steps) };
-        assert_eq!((s.doc().unwrap().doc.layers.clone(), undo_len(&s), s.tool_id()), (after, steps, tool), "{tool}");
+        assert_eq!((undo_len(&s), s.tool_id()), (steps + 1, tool), "{tool}");
+        assert_ne!(s.doc().unwrap().doc.layers, before, "{tool}: the drag is kept");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc().unwrap().doc.layers, before, "{tool}: one Undo takes it back");
     }
 }
 

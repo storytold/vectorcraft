@@ -137,6 +137,13 @@ fn a_drag_whose_release_never_came_goes_back_with_another_tool() {
     }
 }
 
+/// Click on nothing, with Cmd when `cmd`.
+fn click_away(s: &mut Session, cmd: bool) {
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(kind, 500.0, 400.0).with_mods(Mods { cmd, ..Mods::default() }), ViewInfo::default()).unwrap();
+    }
+}
+
 /// A second press after a lost release, a click on nothing, leaves the drag before it as one undo
 /// step, and the tool Cmd lent the drag from is back. So does a double-click in place of the press.
 #[test]
@@ -146,26 +153,53 @@ fn a_press_after_a_lost_release_keeps_the_drag_as_one_step() {
         let (before, mut steps) = (drawing(&s), labels(&s));
         drag_square(&mut s, cmd);
         let dragged = drawing(&s);
-        send(&mut s, PointerKind::Down, 500.0, 400.0);
-        send(&mut s, PointerKind::Up, 500.0, 400.0);
+        click_away(&mut s, cmd);
         steps.push("Move".into());
-        assert!(!s.in_interaction(), "{tool}: the release ends the drag");
+        assert!(!s.in_interaction(), "{tool}: the click ends the drag");
         assert_eq!((drawing(&s), labels(&s), s.tool_id()), (dragged, steps, tool), "{tool}");
         s.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(drawing(&s), before, "{tool}: one Undo takes the drag back");
     }
-    for (tool, cmd) in [("selection", false), ("pen", true)] {
-        let mut s = with_square(tool);
-        let mut steps = labels(&s);
-        drag_square(&mut s, cmd);
-        let dragged = drawing(&s);
-        send(&mut s, PointerKind::Move, 300.0, 300.0);
-        send(&mut s, PointerKind::DoubleClick, 500.0, 400.0);
-        send(&mut s, PointerKind::Up, 500.0, 400.0);
-        steps.push("Move".into());
-        assert!(!s.in_interaction(), "{tool}: the double-click ends the drag");
-        assert_eq!((drawing(&s), labels(&s), s.tool_id()), (dragged, steps, tool), "{tool}");
-    }
+    let mut s = with_square("selection");
+    let mut steps = labels(&s);
+    drag_square(&mut s, false);
+    let dragged = drawing(&s);
+    send(&mut s, PointerKind::Move, 300.0, 300.0);
+    send(&mut s, PointerKind::DoubleClick, 500.0, 400.0);
+    steps.push("Move".into());
+    assert!(!s.in_interaction(), "the double-click ends the drag");
+    assert_eq!((drawing(&s), labels(&s)), (dragged, steps));
+}
+
+/// The Pen that lent the Selection tool for a drag takes the next press without Cmd, as after a
+/// release: it sets the first anchor of a path.
+#[test]
+fn a_press_after_a_lost_release_goes_to_the_lender() {
+    let mut s = with_square("pen");
+    let steps = labels(&s).len();
+    drag_square(&mut s, true);
+    assert_eq!(s.tool_id(), "selection");
+    send(&mut s, PointerKind::Down, 500.0, 400.0);
+    assert_eq!(s.tool_id(), "pen");
+    assert_eq!(labels(&s)[steps..], ["Move"]);
+    send(&mut s, PointerKind::Up, 500.0, 400.0);
+    assert_eq!(labels(&s).len(), steps + 2, "the path is begun");
+}
+
+/// A second press whose release is lost too: the release the tool gets before a Cmd-click is at that
+/// press, not at the end of the drag before it.
+#[test]
+fn a_cmd_click_after_two_lost_releases_ends_the_second_press() {
+    let mut s = session();
+    s.select_tool("rectangle", ViewInfo::default()).unwrap();
+    hold(&mut s);
+    send(&mut s, PointerKind::Down, 300.0, 300.0);
+    send(&mut s, PointerKind::Drag, 340.0, 350.0);
+    send(&mut s, PointerKind::Move, 500.0, 400.0);
+    click_away(&mut s, true);
+    assert!(!s.in_interaction() && !s.tool_busy());
+    let art = drawing(&s).iter().find_map(|l| l.geometric_bounds()).unwrap();
+    assert!((art.x0 - 300.0).abs() < 5.0 && (art.x1 - 340.0).abs() < 5.0, "{art:?}");
 }
 
 /// With Real-time Drawing off, a drag moves its art only when it is kept: the click after a lost
@@ -178,8 +212,7 @@ fn a_press_after_a_lost_release_keeps_a_drag_not_drawn_yet() {
         let (before, mut steps) = (drawing(&s), labels(&s));
         drag_square(&mut s, cmd);
         assert_eq!(drawing(&s), before, "{tool}: the drag is not drawn yet");
-        send(&mut s, PointerKind::Down, 500.0, 400.0);
-        send(&mut s, PointerKind::Up, 500.0, 400.0);
+        click_away(&mut s, cmd);
         steps.push("Move".into());
         assert_ne!(drawing(&s), before, "{tool}: the square moved");
         assert_eq!(labels(&s), steps, "{tool}");
@@ -220,14 +253,11 @@ fn a_drag_of_another_object_after_a_lost_release_is_its_own_step() {
 /// any other press does.
 #[test]
 fn a_cmd_click_after_a_lost_release_keeps_a_move() {
-    let v = ViewInfo::default();
     let mut s = with_square("selection");
     let mut steps = labels(&s);
     drag_square(&mut s, false);
     let dragged = drawing(&s);
-    for kind in [PointerKind::Down, PointerKind::Up] {
-        s.pointer(&PointerEvent::new(kind, 500.0, 400.0).with_mods(Mods { cmd: true, ..Mods::default() }), v).unwrap();
-    }
+    click_away(&mut s, true);
     steps.push("Move".into());
     assert!(!s.in_interaction() && !s.tool_busy(), "the drag is over");
     assert_eq!((drawing(&s), labels(&s), s.tool_id()), (dragged, steps, "selection"));
@@ -283,25 +313,35 @@ fn a_flare_goes_on_after_a_lost_release() {
     assert_eq!(labels(&s).len(), steps + 1);
 }
 
-/// A Cmd-click lends a selection tool, so the tool in hand never sees it: its own drag whose
-/// release never came goes back at the press, and its next drag begins anew.
+/// A Cmd-click lends a selection tool, so the tool in hand never sees it: the tool first gets the
+/// release that never came of its own drag. A rectangle is drawn where the pointer was, and its next
+/// drag begins anew; a flare waits for its rings, which a later click places.
 #[test]
-fn a_cmd_click_after_a_lost_release_leaves_the_tool_ready() {
+fn a_cmd_click_after_a_lost_release_finishes_the_tools_drag() {
     let v = ViewInfo::default();
-    for tool in ["flare", "rectangle"] {
-        let mut s = session();
-        s.select_tool(tool, v).unwrap();
-        let (before, steps) = (drawing(&s), labels(&s));
-        hold(&mut s);
-        send(&mut s, PointerKind::Move, 500.0, 400.0);
-        for kind in [PointerKind::Down, PointerKind::Up] {
-            s.pointer(&PointerEvent::new(kind, 500.0, 400.0).with_mods(Mods { cmd: true, ..Mods::default() }), v).unwrap();
-        }
-        assert!(!s.in_interaction() && !s.tool_busy(), "{tool}: the drag is over");
-        assert_eq!((drawing(&s), labels(&s), s.tool_id()), (before, steps, tool), "{tool}");
-        hold(&mut s);
-        assert!(s.in_interaction(), "{tool}: the next drag previews its own shape");
-    }
+    let mut s = session();
+    s.select_tool("rectangle", v).unwrap();
+    hold(&mut s);
+    let drawn = labels(&s).len() + 1;
+    send(&mut s, PointerKind::Move, 500.0, 400.0);
+    click_away(&mut s, true);
+    assert!(!s.in_interaction() && !s.tool_busy(), "the rectangle is drawn");
+    assert_eq!((labels(&s).len(), s.tool_id()), (drawn, "rectangle"));
+    let art = drawing(&s).iter().find_map(|l| l.geometric_bounds()).unwrap();
+    assert!((art.x1 - 200.0).abs() < 5.0 && (art.y1 - 180.0).abs() < 5.0, "where the pointer was held last: {art:?}");
+    hold(&mut s);
+    assert!(s.in_interaction(), "the next drag previews its own shape");
+
+    let mut s = session();
+    s.select_tool("flare", v).unwrap();
+    hold(&mut s);
+    let drawn = labels(&s).len() + 1;
+    click_away(&mut s, true);
+    assert!(s.in_interaction() && s.tool_busy(), "the rings are still to place");
+    send(&mut s, PointerKind::Down, 600.0, 300.0);
+    send(&mut s, PointerKind::Up, 600.0, 300.0);
+    assert!(!s.in_interaction() && !s.tool_busy());
+    assert_eq!(labels(&s).len(), drawn);
 }
 
 /// The options the arrow keys changed during a drag whose release never came go back with it, also
@@ -322,18 +362,62 @@ fn a_press_after_a_lost_release_puts_the_first_options_back() {
     assert_eq!(s.tool_options(), before);
 }
 
-/// Another tool chosen while a second press after a lost release is held takes the drag back, and a
-/// move after that press does not change that.
+/// Another tool chosen while a second press after a lost release is held takes the shape being drawn
+/// back, and a move after that press does not change that.
 #[test]
-fn a_press_after_a_lost_release_goes_back_with_another_tool() {
-    let mut s = with_square("pen");
+fn a_shape_goes_back_with_another_tool_after_a_second_press() {
+    let mut s = with_square("ellipse");
     let (before, steps) = (drawing(&s), labels(&s));
-    drag_square(&mut s, true);
+    hold(&mut s);
     send(&mut s, PointerKind::Down, 500.0, 400.0);
     send(&mut s, PointerKind::Move, 510.0, 400.0);
-    s.select_tool("ellipse", ViewInfo::default()).unwrap();
+    s.select_tool("selection", ViewInfo::default()).unwrap();
     assert!(!s.in_interaction());
     assert_eq!((drawing(&s), labels(&s)), (before, steps));
+}
+
+/// A drag of a corner handle of the bounding box after a lost release scales the art from where the
+/// move left it, as a step of its own.
+#[test]
+fn a_scale_after_a_lost_release_follows_the_move() {
+    for real_time in [true, false] {
+        let mut s = with_square("selection");
+        s.prefs.real_time_drawing = real_time;
+        let steps = labels(&s).len();
+        let art = |s: &Session| drawing(s).iter().find_map(|l| l.geometric_bounds()).unwrap();
+        for (kind, x) in [(PointerKind::Down, 100.0), (PointerKind::Drag, 200.0), (PointerKind::Drag, 300.0)] {
+            send(&mut s, kind, x, 100.0);
+        }
+        send(&mut s, PointerKind::Down, 340.0, 140.0);
+        let moved = art(&s);
+        assert!(moved.x0 > 200.0, "real time {real_time}: the press keeps the move");
+        for (kind, d) in [(PointerKind::Drag, 30.0), (PointerKind::Drag, 60.0), (PointerKind::Up, 60.0)] {
+            send(&mut s, kind, 340.0 + d, 140.0 + d);
+        }
+        assert_eq!(labels(&s).len(), steps + 2, "real time {real_time}: a move and a scale");
+        let scaled = art(&s);
+        assert!((scaled.x0 - moved.x0).abs() < 1e-6 && scaled.width() > moved.width() + 30.0, "real time {real_time}: {moved:?} {scaled:?}");
+    }
+}
+
+/// A double-click on type asks for the Type tool. After a lost release the drag before it is kept
+/// first, so the switch does not take it back.
+#[test]
+fn a_double_click_on_type_after_a_lost_release_keeps_the_drag() {
+    let v = ViewInfo::default();
+    let mut s = session();
+    s.execute("text.create", &json!({"x": 400, "y": 400, "text": "Type", "size": 40})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 80, "y": 80, "width": 60, "height": 60})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    s.select_tool("selection", v).unwrap();
+    let mut steps = labels(&s);
+    drag_square(&mut s, false);
+    let dragged = drawing(&s);
+    let asked = s.pointer(&PointerEvent::new(PointerKind::DoubleClick, 410.0, 390.0), v).unwrap();
+    assert!(asked.contains(&UiRequest::SwitchTool("type".into())), "{asked:?}");
+    s.select_tool("type", v).unwrap();
+    steps.push("Move".into());
+    assert_eq!((drawing(&s), labels(&s)), (dragged, steps));
 }
 
 /// Typing begun after a press in the type whose release never came goes on through the next press
