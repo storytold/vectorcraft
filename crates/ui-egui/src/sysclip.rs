@@ -15,7 +15,7 @@ use std::sync::{Mutex, OnceLock};
 use craft::platform::clipboard::{CRAFT_OBJECTS, ClipCopy, ClipFormat, Clipboard, ClipboardError, ClipboardLimits, CopyPart, Flavor, RGBA8, Written};
 use craft::ui::runtime::overlay::OpenFilter;
 use serde_json::{Value, json};
-use vectorcraft_color::cms::{self, Cms};
+use vectorcraft_color::cms::{self, Cms, Intent, ProfileKind};
 use vectorcraft_engine::cmd::clipboard::Clipboard as InternalClipboard;
 use vectorcraft_engine::cmd::clipboard::objects::{Requirement, requirement};
 use vectorcraft_engine::cmd::clipboard::{
@@ -127,10 +127,45 @@ fn hash_of(data: &[u8]) -> u64 {
 }
 
 /// What a paste read from the system clipboard: a copy decoded from VectorCraft's private flavour
-/// or the Craft apps' objects ([`COPIES`]) with what the paste drops, or another flavour to import.
+/// or the Craft apps' objects ([`COPIES`]), or another flavour to import.
 pub(crate) enum SystemPaste {
-    Copy(Box<InternalClipboard>, Report),
+    Copy(DecodedCopy),
     Flavour(Flavour),
+}
+
+/// A copy of one of [`COPIES`], decoded.
+pub(crate) struct DecodedCopy {
+    pub(crate) clip: Box<InternalClipboard>,
+    /// What the paste drops.
+    pub(crate) report: Report,
+    /// What the colors were converted from, for a copy whose colors are converted as it is decoded.
+    pub(crate) source: Option<CopySource>,
+}
+
+/// The Craft apps' objects ([`OBJECTS`]) as the clipboard held them, and the color spaces their
+/// colors were converted into when they were decoded.
+pub(crate) struct CopySource {
+    objects: Flavor,
+    destination: Arc<Cms>,
+}
+
+impl CopySource {
+    /// Whether decoding the objects into `now` gives the colors they already have.
+    pub(crate) fn converted_for(&self, now: &Arc<Cms>) -> bool {
+        fn conversion(cms: &Cms) -> (&str, &str, Intent, bool) {
+            let settings = cms.settings();
+            (&settings.rgb, &settings.cmyk, settings.intent, settings.bpc)
+        }
+        let then = &self.destination;
+        Arc::ptr_eq(then, now)
+            || (conversion(then) == conversion(now) && [ProfileKind::Rgb, ProfileKind::Cmyk].iter().all(|kind| then.same_source_profile(now, *kind)))
+    }
+
+    /// The copy decoded again from the clipboard's own bytes, on any thread: each color is converted
+    /// once, from the profile it was copied with into `now`.
+    pub(crate) fn decode(self, now: &Arc<Cms>) -> Result<DecodedCopy, String> {
+        decoded_copy(self.objects, now).ok_or_else(|| UNREADABLE.to_string())
+    }
 }
 
 #[cfg(test)]
@@ -146,7 +181,7 @@ impl SystemPaste {
 
 /// What [`read_first`] read.
 enum Got {
-    Copy(Box<InternalClipboard>, Report),
+    Copy(DecodedCopy),
     Other(Option<Flavor>),
     /// A copy that doesn't decode, and none of the types after it.
     Undecodable,
@@ -154,27 +189,29 @@ enum Got {
 
 /// The copy `f` holds when it is one of [`COPIES`] and decodes; `None` otherwise (a copy that
 /// doesn't decode is logged).
-fn decoded_copy(f: &Flavor, destination: &Cms) -> Option<(Box<InternalClipboard>, Report)> {
+fn decoded_copy(f: Flavor, destination: &Arc<Cms>) -> Option<DecodedCopy> {
     let mime = COPIES.iter().find(|m| **m == f.mime)?;
-    InternalClipboard::from_copy_in(mime, &f.data, destination)
+    let (clip, report) = InternalClipboard::from_copy_in(mime, &f.data, destination)
         .inspect_err(|e| log::warn!("the clipboard's {mime} can't be pasted: {e}"))
-        .ok()
-        .map(|(clip, report)| (Box::new(clip), report))
+        .ok()?;
+    let source = (*mime == OBJECTS).then(|| CopySource { objects: f, destination: Arc::clone(destination) });
+    Some(DecodedCopy { clip: Box::new(clip), report, source })
 }
 
 /// The first of `order` that `read` gives, a copy ([`COPIES`]) decoded: one that doesn't decode
 /// gives way to the types after it.
-fn read_first<E>(order: &[&str], read: &mut impl FnMut(&[&str]) -> Result<Option<Flavor>, E>, destination: &Cms) -> Result<Got, E> {
+fn read_first<E>(order: &[&str], read: &mut impl FnMut(&[&str]) -> Result<Option<Flavor>, E>, destination: &Arc<Cms>) -> Result<Got, E> {
     let mut rest = order;
     let mut undecodable = false;
     loop {
         match read(rest)? {
             Some(f) if COPIES.contains(&&*f.mime) => {
-                if let Some((clip, report)) = decoded_copy(&f, destination) {
-                    return Ok(Got::Copy(clip, report));
+                let after = rest.iter().position(|m| *m == f.mime).and_then(|i| rest.get(i + 1..)).unwrap_or_default();
+                if let Some(copy) = decoded_copy(f, destination) {
+                    return Ok(Got::Copy(copy));
                 }
                 undecodable = true;
-                rest = rest.iter().position(|m| *m == f.mime).and_then(|i| rest.get(i + 1..)).unwrap_or_default();
+                rest = after;
             }
             None if undecodable => return Ok(Got::Undecodable),
             other => return Ok(Got::Other(other)),
@@ -631,7 +668,7 @@ fn defer_system_flavour(mut read: DeferredClipboardRead, held: Option<Held>, des
             let mut undecodable = false;
             let at_once = non_bitmap_paste_order();
             match read_first(&at_once, &mut read, &destination) {
-                Ok(Got::Copy(clip, report)) => return Ok(Some(SystemPaste::Copy(clip, report))),
+                Ok(Got::Copy(copy)) => return Ok(Some(SystemPaste::Copy(copy))),
                 Ok(Got::Undecodable) => undecodable = true,
                 Ok(Got::Other(Some(f))) if check_recovered_text(&f) => matched_saved_text = true,
                 Ok(Got::Other(first)) => {
@@ -739,8 +776,8 @@ mod deferred_tests {
     fn deferred_native_copy_survives_public_preparation_error() {
         let mut app = prepared_copy(&[source_copy()], Some(ClipboardError::Other("incorrect public format type".into())));
         let make = app.read_copy_later().expect("native copy remains available").expect("deferred native copy");
-        let (Ok(Some(SystemPaste::Copy(clip, _))), forget) = make() else { panic!("the native copy must paste") };
-        assert!(clip.has_art());
+        let (Ok(Some(SystemPaste::Copy(copy))), forget) = make() else { panic!("the native copy must paste") };
+        assert!(copy.clip.has_art());
         assert!(!forget);
     }
 
@@ -1635,8 +1672,8 @@ impl VectorcraftApp {
                     self.read_system_flavour().map_err(|e| format!("Couldn't paste from the clipboard: {e}"))?
                 };
                 match read {
-                    Some(SystemPaste::Copy(clip, report)) => {
-                        self.adopt_copy(*clip, &report);
+                    Some(SystemPaste::Copy(copy)) => {
+                        self.adopt_copy(*copy.clip, &copy.report);
                         return Ok(None);
                     }
                     Some(SystemPaste::Flavour(f)) => import_command(&f, center),
@@ -1675,6 +1712,11 @@ impl VectorcraftApp {
     /// bar, the first feature and how many, all of them in its hover.
     pub(crate) fn adopt_copy(&mut self, clip: InternalClipboard, report: &Report) {
         self.session.adopt_copy(clip);
+        self.show_paste_losses(report);
+    }
+
+    /// Shows what a paste drops (`report`) in the status bar, when it drops anything.
+    pub(crate) fn show_paste_losses(&mut self, report: &Report) {
         let notes: Vec<String> = report.dropped().iter().map(feature_label).collect();
         if let Some(first) = notes.first() {
             let status = pasted_with_losses(notes.len(), first);
@@ -1712,8 +1754,8 @@ impl VectorcraftApp {
             for read in copies {
                 match read() {
                     Ok(Some(f)) => {
-                        if let Some((clip, report)) = decoded_copy(&f, &destination) {
-                            return (Ok(Some(SystemPaste::Copy(clip, report))), false);
+                        if let Some(copy) = decoded_copy(f, &destination) {
+                            return (Ok(Some(SystemPaste::Copy(copy))), false);
                         }
                     }
                     Ok(None) => {}
@@ -1739,7 +1781,7 @@ impl VectorcraftApp {
         let destination = self.clipboard_destination();
         let first = read_first(&PASTE_ORDER, &mut |mimes: &[&str]| self.clipboard.read(mimes), &destination).map_err(read_failed)?;
         let f = match first {
-            Got::Copy(clip, report) => return Ok(Some(SystemPaste::Copy(clip, report))),
+            Got::Copy(copy) => return Ok(Some(SystemPaste::Copy(copy))),
             Got::Undecodable => return Err(unreadable("no copy on offer decodes")),
             Got::Other(None) => return Ok(None),
             Got::Other(Some(f)) => f,

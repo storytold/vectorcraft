@@ -224,7 +224,7 @@ fn has_overrides(app: &VectorcraftApp, kind: Kind, attrs: &Map<String, Value>) -
     // The shared readers still visit the selection. An empty definition has nothing to compare,
     // and one differing style is enough for the override indicator.
     let same = match kind {
-        Kind::Char => shared(app, |s| found.get() || (!attrs.is_empty() && differs(textstyles::char_attrs(s)))),
+        Kind::Char => shared(app, |s| found.get() || (!attrs.is_empty() && differs(textstyles::char_run_attrs(s)))),
         Kind::Para => shared_para(app, |p| found.get() || (!attrs.is_empty() && differs(textstyles::para_attrs(p)))),
     };
     same != Some(false)

@@ -661,7 +661,13 @@ fn accent_color_shows_each_accents_swatch() {
 #[test]
 fn labels_are_title_case_and_name_the_platforms_modifier_key() {
     const SMALL: [&str; 14] = ["a", "an", "and", "as", "at", "by", "for", "in", "of", "on", "or", "the", "to", "with"];
-    let keys = ["ctrlClickSelectsBehind", "keepDrawingToolDuringSelectionHold", "ctrlWheelScrollsSideways", "cmdRulerDragArtboardGuides"];
+    let keys = [
+        "ctrlClickSelectsBehind",
+        "keepDrawingToolDuringSelectionHold",
+        "ctrlWheelScrollsSideways",
+        "cmdDragScalesHandles",
+        "cmdRulerDragArtboardGuides",
+    ];
     let mut labels: Vec<&str> = PREF_SPECS.iter().map(|s| s.label).chain(UI_FIELDS.iter().map(|f| f.2)).collect();
     labels.push(controls::AUTO_THREADS_LABEL);
     for mac in [true, false] {
@@ -1452,6 +1458,50 @@ fn regular_width_tab_titles_row_requires_the_condensed_face() {
     }
 }
 
+/// A window without inversion support lets users turn Invert Colors Under Selected Text off.
+#[test]
+fn the_inverted_text_selection_row_needs_a_window_that_can_invert() {
+    let mut a = app();
+    let key = "invertTextSelection";
+    open(&mut a, Some("Type"));
+    let enabled = |a: &mut VectorcraftApp| row_state(a, key).map(|(enabled, _)| enabled);
+    assert_eq!(enabled(&mut a), Some(false));
+    for value in [json!(true), json!("true")] {
+        let reply = crate::testing::control_reply(&mut a, "ui.dialog.set", json!({"field": key, "value": value, "action": "confirm"}));
+        assert_eq!(reply["ok"], false, "{reply}");
+        assert_eq!(reply["error"], "This window cannot invert the colors under selected text.");
+        assert_eq!(field(&a, key), json!(false));
+        assert!(!a.session.prefs.invert_text_selection);
+    }
+    cancel(&mut a);
+
+    a.run("prefs.set", json!({"key": key, "value": true})).unwrap();
+    open(&mut a, Some("Type"));
+    confirm(&mut a).unwrap();
+    assert!(a.session.prefs.invert_text_selection);
+
+    open(&mut a, Some("Type"));
+    assert_eq!(field(&a, key), json!(true));
+    assert_eq!(enabled(&mut a), Some(true));
+    let help = row_state(&mut a, key).and_then(|(_, help)| help).unwrap_or_default();
+    assert!(help.starts_with("This window cannot invert the colors under selected text.\n"), "{help}");
+    set_field(&mut a, key, json!("false")).unwrap();
+    assert_eq!(enabled(&mut a), Some(false));
+    confirm(&mut a).unwrap();
+    assert!(!a.session.prefs.invert_text_selection);
+
+    open(&mut a, Some("Type"));
+    a.services.invert_triangles = Some(std::sync::Arc::new(|_, _| egui::Shape::Noop));
+    assert_eq!(enabled(&mut a), Some(true));
+    set_field(&mut a, key, json!(true)).unwrap();
+    assert_eq!(field(&a, key), json!(true));
+
+    let services = Services { invert_triangles: Some(std::sync::Arc::new(|_, _| egui::Shape::Noop)), ..Services::default() };
+    let mut a = VectorcraftApp::new(Session::new(), services);
+    let reply = a.session.execute("prefs.set", &json!({"key": key, "value": true})).unwrap();
+    assert!(reply["warnings"].is_null(), "{reply}");
+}
+
 #[test]
 fn workspace_picas_enable_the_bare_points_preference() {
     let mut a = app();
@@ -1543,8 +1593,8 @@ fn every_category_renders_fields() {
 }
 
 /// Another page opens at the top: after General is scrolled down, a click on Selection & Anchor Display shows that page
-/// unscrolled, and so does General when `ui.dialog.set` sets the page back to it. A search for "grid" typed while
-/// General is scrolled down shows the Guides & Grid page unscrolled, and clearing the search after that page was
+/// unscrolled, and so does General when `ui.dialog.set` sets the page back to it. A search for "guides & grid"
+/// typed while General is scrolled down shows that page unscrolled, and clearing the search after that page was
 /// scrolled shows General unscrolled. Each check compares a reference row's position with where that row sits before
 /// anything is scrolled.
 #[test]
@@ -1580,7 +1630,7 @@ fn another_page_opens_scrolled_to_the_top() {
     let increment_top = panel.rect("Keyboard Increment").top();
     panel.click("Selection & Anchor Display");
     let tolerance_top = panel.rect("Tolerance").top();
-    search(&mut panel, "grid");
+    search(&mut panel, "guides & grid");
     assert!(panel.in_view("Snap to Grid"), "the search opens Guides & Grid");
     let snap_top = panel.rect("Snap to Grid").top();
     set_field(&mut panel.app(), "__search", json!("")).unwrap();
@@ -1607,8 +1657,8 @@ fn another_page_opens_scrolled_to_the_top() {
 
     // A search that matches the title of Guides & Grid shows that page unscrolled.
     scroll_down(&mut panel, "Keyboard Increment");
-    search(&mut panel, "grid");
-    assert_eq!(field(&panel.app(), "__search"), json!("grid"));
+    search(&mut panel, "guides & grid");
+    assert_eq!(field(&panel.app(), "__search"), json!("guides & grid"));
     assert!(panel.in_view("Snap to Grid"), "the search shows Guides & Grid");
     assert!(at_top(&panel, "Snap to Grid", snap_top), "the search shows Guides & Grid with no scroll");
 

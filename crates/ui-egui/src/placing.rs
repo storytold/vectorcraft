@@ -23,14 +23,27 @@ use vectorcraft_engine::file_access::ScopeHandle;
 use crate::VectorcraftApp;
 use crate::background::Lane;
 use crate::export_progress::Shown;
+use crate::sysclip::{CopySource, DecodedCopy};
 
 /// What was read: one file to place (and where new art went when it was placed), the files to load
-/// the place cursor with (and whether they ask for their import options when placed), or a bitmap
-/// to paste.
+/// the place cursor with (and whether they ask for their import options when placed), a bitmap
+/// to paste, or a paste whose question was answered.
 enum Read {
     Place(Box<PlaceRead>, Insertion),
     Queue(QueueRead, bool),
     Paste(Box<Paste>),
+    Answered(Box<AnsweredPaste>),
+}
+
+/// A paste whose question was answered after the color spaces of its document changed, with its copy
+/// decoded again for them ([`decode_answered`]).
+struct AnsweredPaste {
+    waiting: PendingSwatch,
+    /// What the paste drops.
+    report: vectorcraft_engine::cmd::clipboard::Report,
+    question: Question,
+    /// The value of [`Taken::Answered`].
+    answer: Value,
 }
 
 /// A paste whose bitmap was decoded off the UI thread ([`adopt_for_paste`]).
@@ -152,9 +165,8 @@ enum Pasted {
     Image(&'static str, Result<ImageRead, String>),
     /// Another flavour: the text that names the picture, when the picture couldn't be made.
     Flavour(Flavour),
-    /// A copy decoded from VectorCraft's private flavour or the Craft apps' objects, with what the
-    /// paste drops.
-    Copy(Box<vectorcraft_engine::cmd::clipboard::Clipboard>, vectorcraft_engine::cmd::clipboard::Report),
+    /// A copy decoded from VectorCraft's private flavour or the Craft apps' objects.
+    Copy(DecodedCopy),
 }
 
 /// Files being read for Place.
@@ -339,6 +351,11 @@ pub(crate) fn wait(app: &mut VectorcraftApp) {
 
 struct PendingSwatch {
     clipboard: Clipboard,
+    /// What `clipboard` was decoded from, when its colors were converted for the document.
+    source: Option<CopySource>,
+    /// What `clipboard` was when its question was asked, once it is decoded again ([`decode_again`]):
+    /// while the internal clipboard is still that copy, `clipboard` replaces it when the paste runs.
+    replaced: Option<Clipboard>,
     insertion: Insertion,
     selection: Vec<vectorcraft_doc::NodeId>,
     doc: u64,
@@ -439,7 +456,7 @@ pub fn adopt_for_paste(app: &mut VectorcraftApp, id: &str, p: &Value) -> Result<
         let (flavour, forget_unwritten) = make.map_or((Ok(None), false), |make| make());
         let pasted = flavour.map(|flavour| {
             flavour.map(|f| match f {
-                crate::sysclip::SystemPaste::Copy(clip, report) => Pasted::Copy(clip, report),
+                crate::sysclip::SystemPaste::Copy(copy) => Pasted::Copy(copy),
                 crate::sysclip::SystemPaste::Flavour(f) if crate::sysclip::imports_as_image(f.mime) => {
                     let (mime, read) = crate::sysclip::read_bitmap(f);
                     Pasted::Image(mime, read)
@@ -482,28 +499,10 @@ fn spawn_labeled(
     read: impl FnOnce() -> Result<Read, String> + Send + 'static,
 ) -> Result<Value, String> {
     let (doc, reverts) = app.session.doc().map(|st| (st.uid, st.reverts)).map_err(|e| e.to_string())?;
-    let (tx, done) = channel();
     // The automation roots in force here are in force there.
     let scope = ScopeHandle::capture();
-    let completion = scope.clone();
-    #[cfg(test)]
-    let reading = app.placing.reading.clone();
     let token = CancelToken::new();
-    let raised = token.clone();
-    let job = Box::new(move |lane: &Lane| {
-        #[cfg(test)]
-        reading.started();
-        let r = scope
-            .run(|| vectorcraft_engine::guard::catch_panic(|| cancel::scope(&raised, None, read)))
-            .unwrap_or_else(|msg| Err(format!("internal error: {msg} (please report this bug)")));
-        #[cfg(test)]
-        reading.ended();
-        // The app may have quit meanwhile: nothing to hand it to.
-        let _ = tx.send(r);
-        lane.notify();
-    });
-    let jobs = app.jobs();
-    app.placing.lane.push(&*jobs, "vectorcraft-place", job);
+    let done = read_on_lane(app, false, scope.clone(), token.clone(), read);
     let started = crate::export_progress::now(app);
     let keep = app.placing.keep_next.take();
     let select_on_failure = app.placing.select_on_failure.take();
@@ -517,7 +516,7 @@ fn spawn_labeled(
         chain,
         done,
         ready: None,
-        scope: completion,
+        scope,
         token,
         hidden: false,
         started,
@@ -527,6 +526,40 @@ fn spawn_labeled(
     let status = format!("{label}…");
     app.status(status.clone());
     Ok(json!({ "background": true, "status": status }))
+}
+
+/// Runs `read` on the place lane, after the reads that wait there or, with `first`, before them, within
+/// the automation roots of `scope` and until `token` is canceled → where its result arrives.
+fn read_on_lane(
+    app: &VectorcraftApp,
+    first: bool,
+    scope: ScopeHandle,
+    token: CancelToken,
+    read: impl FnOnce() -> Result<Read, String> + Send + 'static,
+) -> Receiver<Result<Read, String>> {
+    let (tx, done) = channel();
+    #[cfg(test)]
+    let reading = app.placing.reading.clone();
+    let job = Box::new(move |lane: &Lane| {
+        #[cfg(test)]
+        reading.started();
+        let r = scope
+            .run(|| vectorcraft_engine::guard::catch_panic(|| cancel::scope(&token, None, read)))
+            .unwrap_or_else(|msg| Err(format!("internal error: {msg} (please report this bug)")));
+        #[cfg(test)]
+        reading.ended();
+        // The app may have quit meanwhile: nothing to hand it to.
+        let _ = tx.send(r);
+        lane.notify();
+    });
+    let jobs = app.jobs();
+    let lane = &app.placing.lane;
+    if first {
+        lane.push_first(&*jobs, "vectorcraft-place", job);
+    } else {
+        lane.push(&*jobs, "vectorcraft-place", job);
+    }
+    done
 }
 
 fn edit_in_progress(app: &VectorcraftApp) -> bool {
@@ -575,20 +608,75 @@ pub fn poll(app: &mut VectorcraftApp) {
             }
             return;
         }
+        if decode_again(app) {
+            continue;
+        }
         let mut p = app.placing.pending.remove(0);
         let r = p.ready.take().unwrap_or_else(|| Err("the file stopped being read (please report this bug)".to_string()));
         // The status bar no longer says it is placing.
         clear_status(app, &p);
         // A file placed into the document the Home screen covers shows the document again.
         let covered = crate::menus::covered_document(app);
+        // An answered paste leaves its chain itself when it runs ([`confirm_swatch_paste`]).
+        let answered = matches!(r, Ok(Read::Answered(_))) && app.session.documents().iter().any(|st| st.uid == p.doc && st.reverts == p.reverts);
         p.scope.clone().run(|| finish(app, &p, r));
         crate::menus::reveal_changed(app, covered);
-        if let Some(chain) = p.chain
+        if let Some(chain) = p.chain.filter(|_| !answered)
             && !app.placing.swatch_paste.as_ref().is_some_and(|waiting| waiting.chain == chain)
         {
             finish_chain(app, chain);
         }
     }
+}
+
+/// When the color spaces of the first paste's document have changed since its copy was decoded, decodes
+/// the copy again for them off the UI thread → whether it does. The paste keeps its place: what was
+/// started after it is placed after it. The copy is decoded on the thread that reads placed files, before
+/// the reads that wait there.
+fn decode_again(app: &mut VectorcraftApp) -> bool {
+    let Some(p) = app.placing.pending.first_mut() else { return false };
+    let Some(st) = app.session.documents().iter().find(|st| st.uid == p.doc && st.reverts == p.reverts) else { return false };
+    let source = match &mut p.ready {
+        Some(Ok(Read::Paste(paste))) => match &mut paste.pasted {
+            Ok(Some(Pasted::Copy(copy))) => &mut copy.source,
+            _ => return false,
+        },
+        Some(Ok(Read::Answered(paste))) => &mut paste.waiting.source,
+        _ => return false,
+    };
+    let now = vectorcraft_engine::cmd::colormgmt::doc_cms(&st.doc);
+    let Some(source) = source.take_if(|source| !source.converted_for(&now)) else { return false };
+    let Some(r) = p.ready.take() else { return false };
+    let (scope, token) = (p.scope.clone(), p.token.clone());
+    let done = read_on_lane(app, true, scope, token, move || {
+        let mut read = r?;
+        if cancel::is_cancelled() {
+            return Ok(read);
+        }
+        match &mut read {
+            Read::Paste(paste) => {
+                // The earlier copy is dropped before the new one is made: both can hold large images.
+                paste.pasted = Ok(None);
+                paste.pasted = source.decode(&now).map(|copy| Some(Pasted::Copy(copy)));
+            }
+            Read::Answered(paste) => {
+                // The copy its question was asked about is kept: it shares its images with the internal
+                // clipboard. A later one is dropped before the new one is made.
+                let earlier = std::mem::take(&mut paste.waiting.clipboard);
+                paste.waiting.replaced.get_or_insert(earlier);
+                let copy = source.decode(&now)?;
+                paste.waiting.clipboard = *copy.clip;
+                paste.waiting.source = copy.source;
+                paste.report = copy.report;
+            }
+            Read::Place(..) | Read::Queue(..) => {}
+        }
+        Ok(read)
+    });
+    if let Some(p) = app.placing.pending.first_mut() {
+        p.done = done;
+    }
+    true
 }
 
 /// What the status bar shows while a paste whose bitmap is ready waits for a dialog to close or for
@@ -597,7 +685,13 @@ pub(crate) const WAITING: &str = "Pasting when the dialog closes or the drag end
 
 /// Whether the paste read completed without a clipboard or bitmap error.
 fn pastes(r: &Result<Read, String>) -> bool {
-    matches!(r, Ok(Read::Paste(paste)) if matches!(paste.pasted, Ok(None | Some(Pasted::Image(_, Ok(_)) | Pasted::Flavour(_) | Pasted::Copy(..)))))
+    match r {
+        Ok(Read::Paste(paste)) => {
+            matches!(paste.pasted, Ok(None | Some(Pasted::Image(_, Ok(_)) | Pasted::Flavour(_) | Pasted::Copy(_))))
+        }
+        Ok(Read::Answered(_)) => true,
+        _ => false,
+    }
 }
 
 /// Clears the status bar when it still shows that `p` is being read, or that its paste waits.
@@ -692,6 +786,11 @@ fn finish(app: &mut VectorcraftApp, p: &Pending, r: Result<Read, String>) {
             })
             .map_err(|e| e.to_string()),
         Ok(Read::Paste(paste)) => return finish_paste(app, *paste),
+        Ok(Read::Answered(paste)) => {
+            app.show_paste_losses(&paste.report);
+            app.placing.swatch_paste = Some(paste.waiting);
+            return run_answer(app, paste.question, paste.answer);
+        }
         Err(e) => Err(e),
     };
     if r.is_err()
@@ -809,13 +908,15 @@ pub(crate) fn reselect(app: &mut VectorcraftApp, back: &Reselect) {
 /// made since the paste started keeps the internal clipboard it made.
 fn finish_paste(app: &mut VectorcraftApp, paste: Paste) {
     let kept = (app.clipboard_publishing.latest() != paste.copied).then(|| app.session.clipboard.clone());
+    let mut source = None;
     // What another app copied replaces the internal clipboard; the formats of the app's last copy then
     // belong to a Copy or Cut made since the paste started, when there is one.
     let adopted = match paste.pasted {
         Ok(Some(Pasted::Image(mime, read))) => app.adopt_image_read(mime, paste.center, read),
         Ok(Some(Pasted::Flavour(f))) => app.adopt_flavour(&f, paste.center),
-        Ok(Some(Pasted::Copy(clip, report))) => {
-            app.adopt_copy(*clip, &report);
+        Ok(Some(Pasted::Copy(copy))) => {
+            app.adopt_copy(*copy.clip, &copy.report);
+            source = copy.source;
             Ok(())
         }
         Ok(None) => {
@@ -855,7 +956,7 @@ fn finish_paste(app: &mut VectorcraftApp, paste: Paste) {
             let _ = app.run(&paste.id, paste.params);
             // Also when the paste did not reach the clipboard (the Type tool took it).
             app.placing.adopted = false;
-            deferred = defer_question(app, chain, &insertion, requested_selection);
+            deferred = defer_question(app, chain, &insertion, requested_selection, source);
             if let Some(current) = current {
                 current.restore_changed(&insertion, app);
             }
@@ -923,8 +1024,15 @@ fn take_question(app: &mut VectorcraftApp, id: DialogId) -> (Question, Taken) {
 }
 
 /// Marks the question the paste just asked as the one chain `chain` waits on, and keeps the
-/// paste's context for its answer → whether a question is open.
-fn defer_question(app: &mut VectorcraftApp, chain: u64, insertion: &Insertion, selection: Vec<vectorcraft_doc::NodeId>) -> bool {
+/// paste's context for its answer, with what the internal clipboard was decoded from (`source`) →
+/// whether a question is open.
+fn defer_question(
+    app: &mut VectorcraftApp,
+    chain: u64,
+    insertion: &Insertion,
+    selection: Vec<vectorcraft_doc::NodeId>,
+    source: Option<CopySource>,
+) -> bool {
     let Ok((doc, reverts)) = app.session.doc().map(|st| (st.uid, st.reverts)) else { return false };
     let asked = if let Some(id) = crate::dialogs::swatch_conflict::id(app) {
         crate::dialogs::swatch_conflict::defer(app, chain);
@@ -935,8 +1043,9 @@ fn defer_question(app: &mut VectorcraftApp, chain: u64, insertion: &Insertion, s
     } else {
         return false;
     };
+    let clipboard = app.session.clipboard.clone();
     app.placing.swatch_paste =
-        Some(PendingSwatch { clipboard: app.session.clipboard.clone(), insertion: insertion.clone(), selection, doc, reverts, chain, asked });
+        Some(PendingSwatch { clipboard, source, replaced: None, insertion: insertion.clone(), selection, doc, reverts, chain, asked });
     true
 }
 
@@ -965,6 +1074,13 @@ pub(crate) fn settle_swatch_paste(app: &mut VectorcraftApp) {
         Taken::Cancelled => return cancel_swatch_paste(app),
         Taken::Answered(answer) => answer,
     };
+    run_answer(app, question, answer);
+}
+
+/// Runs the paste that `answer` answered `question` for ([`Taken::Answered`]), once its copy is decoded
+/// again when the color spaces of its document have changed since it was decoded ([`decode_answered`]).
+fn run_answer(app: &mut VectorcraftApp, question: Question, answer: Value) {
+    let Some(answer) = decode_answered(app, question, answer) else { return };
     let command = answer["command"].as_str().unwrap_or_default().to_string();
     let seen = answer["asked"].clone();
     let changed = |app: &mut VectorcraftApp, command: &str, params: &Value| match question {
@@ -981,6 +1097,45 @@ pub(crate) fn settle_swatch_paste(app: &mut VectorcraftApp) {
     if let Err(e) = confirm_swatch_paste(app, &command, answer["params"].clone(), answer["deferred"].as_u64(), Some(&recheck)) {
         app.status(e);
     }
+}
+
+/// When the color spaces of the answered paste's document have changed since its copy was decoded, puts
+/// the paste before everything being read for Place, for [`poll`] to have its copy decoded again
+/// ([`decode_again`]) and then run it with `answer`, which is checked against the new colors → `None`.
+/// Any other paste takes its answer at once → `answer`.
+fn decode_answered(app: &mut VectorcraftApp, question: Question, answer: Value) -> Option<Value> {
+    let documents = app.session.documents();
+    let stale = |waiting: &mut PendingSwatch| {
+        answer["deferred"].as_u64() == Some(waiting.chain)
+            && documents.iter().find(|st| st.uid == waiting.doc && st.reverts == waiting.reverts).is_some_and(|st| {
+                let now = vectorcraft_engine::cmd::colormgmt::doc_cms(&st.doc);
+                waiting.source.as_ref().is_some_and(|source| !source.converted_for(&now))
+            })
+    };
+    let Some(waiting) = app.placing.swatch_paste.take_if(stale) else { return Some(answer) };
+    let (doc, reverts, chain) = (waiting.doc, waiting.reverts, waiting.chain);
+    let label = "Pasting".to_string();
+    let started = crate::export_progress::now(app);
+    app.status(format!("{label}…"));
+    let pending = Pending {
+        name: "clipboard".into(),
+        label,
+        doc,
+        reverts,
+        dropped: false,
+        paste: true,
+        chain: Some(chain),
+        done: channel().1,
+        ready: Some(Ok(Read::Answered(Box::new(AnsweredPaste { waiting, report: Default::default(), question, answer })))),
+        scope: ScopeHandle::capture(),
+        token: CancelToken::new(),
+        hidden: false,
+        started,
+        _keep: None,
+        select_on_failure: None,
+    };
+    app.placing.pending.insert(0, pending);
+    None
 }
 
 /// Does the paste command `id` paste inside the object Draw Inside draws into? Paste in Front and
@@ -1040,6 +1195,9 @@ pub(crate) fn confirm_swatch_paste(
     app.session.set_active(index);
     app.sync_views();
     let current = std::mem::replace(&mut app.session.clipboard, waiting.clipboard);
+    // The internal clipboard gets back what it holds now, unless that is the copy this paste put there
+    // and has decoded again: the new one then stays, as it does for a paste that asks nothing.
+    let kept = (waiting.replaced.as_ref() != Some(&current)).then_some(current);
     let changed = Insertion::of(app);
     let now = app.session.doc().map(|st| st.selection.objects.clone()).unwrap_or_default();
     let selected: Vec<u64> =
@@ -1056,17 +1214,21 @@ pub(crate) fn confirm_swatch_paste(
     app.placing.adopted = false;
     // The paste asked again (Swatch Conflict after Paste Profile Mismatch, or the same question
     // about what changed): it stays deferred, in the context it was given in.
-    if defer_question(app, waiting.chain, &insertion, waiting.selection.clone()) {
+    if defer_question(app, waiting.chain, &insertion, waiting.selection.clone(), waiting.source) {
         if let Some(changed) = changed {
             changed.restore_changed(&insertion, app);
         }
-        app.session.clipboard = current;
+        if let Some(kept) = kept {
+            app.session.clipboard = kept;
+        }
         return result;
     }
     if let Some(changed) = changed {
         changed.restore_changed(&insertion, app);
     }
-    app.session.clipboard = current;
+    if let Some(kept) = kept {
+        app.session.clipboard = kept;
+    }
     let left = if result.is_ok() { app.session.doc().ok().map(|st| st.selection.objects.clone()) } else { Some(waiting.selection) };
     let context = app.session.doc().ok().map(|st| st.selection.objects.clone()).zip(Insertion::of(app));
     if let Some(ch) = app.placing.chains.get_mut(&waiting.chain) {

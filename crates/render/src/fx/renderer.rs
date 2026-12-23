@@ -1,4 +1,8 @@
+use std::hash::{DefaultHasher, Hash, Hasher};
+
+use crate::addons::halftone::{add_uncut_strokes, uncut_strokes};
 use crate::effects::stroke::{note_lobe_fallback, with_lobe_fallback};
+use crate::frame::FxArtWarnings;
 
 use super::bounds::{cull_bounds, dotted, drawn_bounds, drawn_box, effected_path_carrying, node_bezpath, rasterize_stage};
 use super::entries::{Content, Drawn, FX_RASTER_BUDGET, FxGeom, Inputs, Kept, Made, Reads, Shadow, ShadowEntry};
@@ -23,6 +27,25 @@ thread_local! {
 /// The cache slots of placement `k` of a path's Rasterize image ([`Renderer::draw_staged`]) start
 /// at `k << PLACEMENT_SLOT_SHIFT`, past those of its effects and of its fills and strokes.
 const PLACEMENT_SLOT_SHIFT: u32 = 20;
+
+impl FxArtWarnings {
+    fn capture<T>(make: impl FnOnce() -> T) -> (T, Self) {
+        let before = uncut_strokes();
+        let (art, lobes) = with_lobe_fallback(make);
+        (art, Self { lobes, uncut: uncut_strokes().wrapping_sub(before) })
+    }
+
+    fn replay(self) {
+        if self.lobes {
+            note_lobe_fallback();
+        }
+        add_uncut_strokes(self.uncut);
+    }
+
+    fn combine(self, other: Self) -> Self {
+        Self { lobes: self.lobes || other.lobes, uncut: self.uncut.wrapping_add(other.uncut) }
+    }
+}
 
 #[cfg(test)]
 thread_local! {
@@ -130,6 +153,7 @@ impl Renderer {
                 && e.short == short
                 && (interacting || !e.moved)
                 && e.view.is_none_or(|v| v.serves(f.view, screen, f.exact_pans))
+                && !e.failed.has_more_room()
         };
         if interacting && !self.shadows.get(&key).is_some_and(exact) {
             self.move_shadow(f, content, key, fx, reach + Vec2::new(dx, dy), owner, (&inputs, &short), paint);
@@ -141,7 +165,7 @@ impl Renderer {
                 e.stamp = stamp;
                 self.stats.moved += usize::from(e.moved);
                 self.stats.contour_fallbacks += e.contour_fallbacks;
-                crate::paint::add_decode_failures(e.failed);
+                e.failed.count_again();
                 if e.lobe_fallback {
                     note_lobe_fallback();
                 }
@@ -150,7 +174,7 @@ impl Renderer {
                     self.image_left_out = self.image_left_out.map(|_| true);
                 }
                 let p = f.view * e.anchor;
-                let (charge, cropped) = (e.charge, e.view.map(|v| v.served(f.view)));
+                let (charge, cropped) = (e.charge.clone(), e.view.map(|v| v.served(f.view)));
                 let hit = (e.image.clone(), (p.x + e.rel.0).round(), (p.y + e.rel.1).round(), e.scale, e.moved, cropped, false, false);
                 self.repeat_raster_work(content, &charge);
                 left_out_at = charge.left_out_at();
@@ -223,7 +247,7 @@ impl Renderer {
                 let crop = Frame { mt: false, exact_pans: true, view, visible, ink, ..*f };
                 let before = self.stats.moved;
                 let fallbacks = self.stats.contour_fallbacks;
-                let decoded = crate::paint::decode_failures();
+                let (decoded, raster_room) = (crate::paint::decode_failures(), crate::images::RasterRoom::start());
                 let band_fallbacks = rasterize_band_fallbacks();
                 let outer_image_left_out = self.image_left_out.replace(false);
                 let pattern_images_left_out = crate::pattern::images_left_out();
@@ -238,7 +262,7 @@ impl Renderer {
                 // A draft silhouette around a pattern tile kept at stored quality, or grey, is not
                 // what later drafts draw: its shadow is not kept for later frames.
                 let showed_still = crate::pattern::stills_in_draft() != stills;
-                let failed = crate::paint::decode_failures() - decoded;
+                let failed = crate::paint::DecodeFailures::since(decoded);
                 let image_left_out = self.image_left_out.unwrap_or(false) || crate::pattern::images_left_out() > pattern_images_left_out;
                 self.image_left_out = outer_image_left_out.map(|outer| outer || image_left_out);
                 // A silhouette drawn over moved rasters makes a moved shadow.
@@ -246,6 +270,8 @@ impl Renderer {
                 off.flush();
                 let mut pm = vello_cpu::Pixmap::new(w, h);
                 off.render(&mut pm, &mut self.resources);
+                drop(off);
+                let failed = failed.in_raster(raster_room);
                 // What the raster is made from, for its object once it moves (`move_shadow`).
                 let made =
                     Made { pixels: silhouette(&pm, darkness.is_some()), fx: vec![fx.clone()], size: reach.size(), channels: None, outline: None };
@@ -441,23 +467,27 @@ impl Renderer {
             _ => f.ink,
         };
         let crop = Frame { mt: false, exact_pans: true, view, visible, ink, ..*f };
-        let fallbacks = self.stats.contour_fallbacks;
+        let (fallbacks, decoded, raster_room) = (self.stats.contour_fallbacks, crate::paint::DecodeMark::now(), crate::images::RasterRoom::start());
         let work = self.start_raster_work(content);
         self.inside_layer(|r| paint(r, &mut off, &shifted(&crop, dx, dy)));
-        // The frame charges the silhouette once: when it draws the moved raster, or draws the silhouette.
+        // The frame charges the silhouette, and counts the images that failed to decode in it,
+        // once: when it draws the moved raster, or draws the silhouette.
         let charge = self.end_raster_work(content, work);
         self.undo_raster_work(content, &charge);
+        let failed = decoded.take();
         let contour_fallbacks = self.stats.contour_fallbacks - fallbacks;
         self.stats.contour_fallbacks = fallbacks;
         off.flush();
         let mut pm = vello_cpu::Pixmap::new(w, h);
         off.render(&mut pm, &mut self.resources);
+        drop(off);
+        let failed = failed.in_raster(raster_room);
         if self.shadows.get(&old).is_none_or(|e| silhouette(&pm, colored) != e.made.pixels) {
             return;
         }
         if let Some(mut e) = self.shadows.remove(&old) {
             (e.node, e.anchor, e.moved) = (Drawn::of(n, owner), anchor, true);
-            (e.contour_fallbacks, e.charge, e.short) = (contour_fallbacks, charge, short.to_vec());
+            (e.contour_fallbacks, e.charge, e.short, e.failed) = (contour_fallbacks, charge, short.to_vec(), failed);
             self.shadows.insert(key, e);
         }
     }
@@ -703,16 +733,9 @@ impl Renderer {
         let (opacity, blend) = self.object_composite(f, a);
         if !f.opts.outline && (opacity < 1.0 || blend != vectorcraft_doc::color::BlendMode::Normal || a.isolate) {
             let blends = self.blends_through(a);
-            let bounds = if blends { self.frame_bounds_of(f, a) } else { None };
-            let comp = crate::group::Composite {
-                blend,
-                editor_marks: f.editor_probe.is_some() && crate::proof::raster_can_hold_editor_marks(f, a),
-                opacity,
-                isolated: a.isolate,
-                blends,
-                bounds,
-                ..Default::default()
-            };
+            let editor_marks = f.editor_probe.is_some() && !f.neutral_editor_marks && crate::proof::raster_can_hold_editor_marks(f, a);
+            let bounds = if blends || editor_marks { self.offscreen_bounds_of(f, a) } else { None };
+            let comp = crate::group::Composite { blend, editor_marks, opacity, isolated: a.isolate, blends, bounds, ..Default::default() };
             self.group(ctx, f, comp, &mut |r, c, fr| r.draw_object_fx_art(c, fr, a, cache));
         } else if f.opts.outline {
             // In Outline view, the glyph outlines that effects make of the live type in `a` draw
@@ -776,7 +799,7 @@ impl Renderer {
             let source = f.unseparated.and_then(|symbols| {
                 matches!(a.kind, NodeKind::SymbolInstance { .. }).then(|| f.unseparated_node(a.id).map(|source| (symbols, source))).flatten()
             });
-            let (made, fallback) = with_lobe_fallback(|| match source {
+            let (made, warnings) = FxArtWarnings::capture(|| match source {
                 Some((symbols, source)) => {
                     let original = self.make_fx_art(symbols, &Arc::new(source.clone()));
                     crate::proof::generated_colors(symbols.document(), f.opts, &original)
@@ -789,10 +812,11 @@ impl Renderer {
                     self.three_d_bounds.insert(Arc::as_ptr(&made) as usize, (Arc::downgrade(&made), bounds));
                 }
                 if cache
-                    && let Some((node, _, found, original_fallback)) =
+                    && let Some((node, _, found, original_warnings)) =
                         self.fx_arts.get(&key, self.stamp).filter(|entry| Arc::ptr_eq(&entry.0, a) && Arc::ptr_eq(&entry.1, &art)).cloned()
                 {
-                    self.fx_arts.insert(key, (node, made.clone(), found, original_fallback || fallback), crate::lru::node_bytes(&made), self.stamp);
+                    let entry = (node, made.clone(), found, original_warnings.combine(warnings));
+                    self.fx_arts.insert(key, entry, crate::lru::node_bytes(&made), self.stamp);
                 }
                 art = made;
             }
@@ -919,31 +943,27 @@ impl Renderer {
     /// without the object's transparency and effects (a path keeps its geometry effects). Art that
     /// is made from live objects it evaluated ([`evaluates_live`]), or from type, symbol art or
     /// colors shaded through the color settings ([`reads_outside`]), is kept only while what it
-    /// reads from outside `a` stays the same ([`Self::live_found`]).
+    /// reads from outside `a` stays the same ([`Self::fx_art_found`]).
     pub(super) fn fx_art(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>, cache: bool) -> Arc<Node> {
         let key = Arc::as_ptr(a) as usize;
         let mut kept = None;
         if cache
-            && let Some((node, art, found, fallback)) = self.fx_arts.get(&key, self.stamp)
+            && let Some((node, art, found, warnings)) = self.fx_arts.get(&key, self.stamp)
             && Arc::ptr_eq(node, a)
         {
             match found {
                 None => {
-                    if *fallback {
-                        note_lobe_fallback();
-                    }
+                    warnings.replay();
                     return art.clone();
                 }
-                Some(was) => kept = Some((art.clone(), was.0, *fallback)),
+                Some(was) => kept = Some((art.clone(), was.0, *warnings)),
             }
         }
-        let found = (kept.is_some() || (cache && (evaluates_live(a) || reads_outside(a)))).then(|| self.live_found(symbols, a));
-        if let Some((art, was, fallback)) = kept
+        let found = (kept.is_some() || (cache && (evaluates_live(a) || reads_outside(a)))).then(|| self.fx_art_found(symbols, a));
+        if let Some((art, was, warnings)) = kept
             && found.as_ref().is_some_and(|f| f.0 == was)
         {
-            if fallback {
-                note_lobe_fallback();
-            }
+            warnings.replay();
             return art;
         }
         // Made to measure it ([`Self::measured_fx_art`]): taken out, and kept in `fx_arts` from now
@@ -953,28 +973,26 @@ impl Renderer {
             (m.1, m.2, m.3)
         });
         let stills = crate::pattern::stills_in_draft();
-        let (art, fallback) = match measured {
-            Some((art, was, fallback)) => {
+        let (art, warnings) = match measured {
+            Some((art, was, warnings)) => {
                 let now = match &found {
                     Some(f) => Some(f.0),
                     None => self.outside_key(symbols, a),
                 };
                 if was == now {
-                    if fallback {
-                        note_lobe_fallback();
-                    }
-                    (art, fallback)
+                    warnings.replay();
+                    (art, warnings)
                 } else {
-                    with_lobe_fallback(|| self.make_fx_art(symbols, a))
+                    FxArtWarnings::capture(|| self.make_fx_art(symbols, a))
                 }
             }
-            None => with_lobe_fallback(|| self.make_fx_art(symbols, a)),
+            None => FxArtWarnings::capture(|| self.make_fx_art(symbols, a)),
         };
         // Art made around a pattern tile kept at stored quality, or grey, in a draft (Vector
         // Halftone's dots) is not what later drafts make: it is not kept.
         if cache && crate::pattern::stills_in_draft() == stills {
             let bytes = crate::lru::node_bytes(&art);
-            self.fx_arts.insert(key, (a.clone(), art.clone(), found, fallback), bytes, self.stamp);
+            self.fx_arts.insert(key, (a.clone(), art.clone(), found, warnings), bytes, self.stamp);
         }
         art
     }
@@ -985,30 +1003,26 @@ impl Renderer {
     /// place of what is drawn.
     pub(crate) fn measured_fx_art(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>) -> Arc<Node> {
         let key = Arc::as_ptr(a) as usize;
-        if let Some((node, art, found, fallback)) = self.fx_arts.get(&key, self.stamp)
+        if let Some((node, art, found, warnings)) = self.fx_arts.get(&key, self.stamp)
             && Arc::ptr_eq(node, a)
         {
             let (art, was) = (art.clone(), found.as_ref().map(|f| f.0));
-            let fallback = *fallback;
-            if was.is_none_or(|was| self.live_found(symbols, a).0 == was) {
-                if fallback {
-                    note_lobe_fallback();
-                }
+            let warnings = *warnings;
+            if was.is_none_or(|was| self.fx_art_found(symbols, a).0 == was) {
+                warnings.replay();
                 return art;
             }
         }
         let now = self.outside_key(symbols, a);
-        if let Some((node, art, was, fallback)) = self.measured.get(&key)
+        if let Some((node, art, was, warnings)) = self.measured.get(&key)
             && Arc::ptr_eq(node, a)
             && *was == now
         {
-            if *fallback {
-                note_lobe_fallback();
-            }
+            warnings.replay();
             return art.clone();
         }
         let stills = crate::pattern::stills_in_draft();
-        let (art, fallback) = with_lobe_fallback(|| self.make_fx_art(symbols, a));
+        let (art, warnings) = FxArtWarnings::capture(|| self.make_fx_art(symbols, a));
         // Art held for an object before (made from what it read then) gives way.
         if let Some(old) = self.measured.remove(&key) {
             self.measured_bytes = self.measured_bytes.saturating_sub(crate::lru::node_bytes(&old.1));
@@ -1018,7 +1032,7 @@ impl Renderer {
         // pattern tile kept at stored quality in a draft is made again too ([`Self::fx_art`]).
         if self.measured_bytes + bytes <= self.measured_budget && crate::pattern::stills_in_draft() == stills {
             self.measured_bytes += bytes;
-            self.measured.insert(key, (a.clone(), art.clone(), now, fallback));
+            self.measured.insert(key, (a.clone(), art.clone(), now, warnings));
         }
         art
     }
@@ -1040,10 +1054,22 @@ impl Renderer {
         Some(b)
     }
 
-    /// The key of what `a`'s art reads from outside it ([`Self::live_found`]), `None` when it reads
+    /// The inputs to effect art, including the brush libraries sampled by Vector Halftone.
+    fn fx_art_found(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>) -> crate::live::Found {
+        let mut found = self.live_found(symbols, a);
+        if effects::addons::halftone::has_halftone(a) {
+            let brushes = self.brushes.library_key(symbols.document(), self.stamp);
+            let mut hash = DefaultHasher::new();
+            (found.0, brushes).hash(&mut hash);
+            found.0 = hash.finish();
+        }
+        found
+    }
+
+    /// The key of what `a`'s art reads from outside it ([`Self::fx_art_found`]), `None` when it reads
     /// nothing.
     fn outside_key(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>) -> Option<u64> {
-        (evaluates_live(a) || reads_outside(a)).then(|| self.live_found(symbols, a).0)
+        (evaluates_live(a) || reads_outside(a)).then(|| self.fx_art_found(symbols, a).0)
     }
 
     /// The art [`Self::fx_art`] draws for `a`, made now.

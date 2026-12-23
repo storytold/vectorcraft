@@ -4,6 +4,7 @@
 
 mod basic_shapes;
 mod blend_export;
+mod brush_symbols;
 mod clip_text;
 mod colorized_images;
 mod colour_glyphs;
@@ -35,6 +36,7 @@ mod options;
 mod prop_svg;
 mod raster_paints;
 mod roundtrip;
+mod shared_images;
 mod spread;
 mod stroke_export;
 mod svg_glyphs;

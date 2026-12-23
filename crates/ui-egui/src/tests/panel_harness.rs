@@ -18,7 +18,7 @@ use craft::ui::testing::pointer::part_rect_of_node;
 use craft::ui::testing::{Fixture, Target};
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect, Ui, Vec2, pos2, vec2};
 use serde_json::json;
-use vectorcraft_color::Color;
+use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint, Swatch};
 
 use crate::VectorcraftApp;
 
@@ -33,6 +33,33 @@ pub(crate) fn previews_of(panel: &mut Panel, color: Color) -> usize {
         _ => false,
     };
     shapes.iter().filter(shows).count()
+}
+
+/// The orange that [`duotone`]'s gradient starts from. Its channels are whole 8-bit values, which a preview's mesh keeps.
+const WARM: Color = Color::Rgb { r: 1.0, g: 0.2, b: 0.0 };
+
+/// Two spot inks, the orange "Warm" and the black "Ink", and the gradient swatch `name` from the first to the second.
+pub(crate) fn duotone(name: &str) -> [Swatch; 3] {
+    let ink = |name: &str, color| Swatch { name: name.into(), paint: Paint::solid(color), global: true, spot: true };
+    let stop = |at, name: &str, color| GradientStop { swatch: Some(name.into()), ..GradientStop::new(at, color) };
+    let gradient = Gradient::new(GradientKind::Linear, vec![stop(0.0, "Warm", WARM), stop(1.0, "Ink", Color::BLACK)]);
+    let paint = Paint::Gradient(Box::new(GradientPaint::new(gradient)));
+    [ink("Warm", WARM), ink("Ink", Color::BLACK), Swatch { name: name.into(), paint, global: false, spot: false }]
+}
+
+/// Whether each [`duotone`] gradient the panel draws shows its two inks printed over each other. Neither end nor an even
+/// mix of them has any blue; where half of each ink covers the page, a quarter of the blue light is left.
+pub(crate) fn duotones_overprint(panel: &mut Panel) -> Vec<bool> {
+    let [r, g, b, _] = WARM.to_rgba8(1.0);
+    let warm = egui::Color32::from_rgb(r, g, b);
+    let (shapes, _) = panel.paint_at(1.0);
+    // A mesh in the orange alone, as a color swatch could draw, is no gradient.
+    let gradient = |mesh: &egui::Mesh| mesh.vertices.iter().any(|v| v.color == warm) && mesh.vertices.iter().any(|v| v.color != warm);
+    let overprints = |shape: &egui::Shape| match shape {
+        egui::Shape::Mesh(mesh) if gradient(mesh) => Some(mesh.vertices.iter().any(|v| v.color.b() >= 32)),
+        _ => None,
+    };
+    shapes.iter().filter_map(overprints).collect()
 }
 
 /// Opens an sRGB drawing in front of the one drawing of `app`, whose RGB profile is another one. Gives what `stored`, a
@@ -278,10 +305,14 @@ impl Panel {
         self.after();
     }
 
-    /// Clicks the item named `name` of the open menu, where a control of the panel may have the same name.
+    /// Clicks the item named `name` of the open menu, where a control of the panel may have the same name. A
+    /// picker's list (`ComboBox`, `Select`) shows its rows as list box options, so those are taken as menu items too.
     pub(crate) fn click_menu_item(&mut self, name: &str) {
         let tree = self.fixture.tree();
-        let item = self.fixture.by_role(craft::ui::contract::Role::MENU_ITEM).into_iter().find(|t| tree.name_of(t.node) == Some(name));
+        let item = [Role::MENU_ITEM, Role::LIST_BOX_OPTION]
+            .into_iter()
+            .flat_map(|role| self.fixture.by_role(role))
+            .find(|t| tree.name_of(t.node) == Some(name));
         let item = item.unwrap_or_else(|| panic!("no menu item {name:?} in {:?}", self.names()));
         let item = self.aim(name, item);
         self.fixture.click(&item);
@@ -919,6 +950,15 @@ impl Panel {
         let tree = self.fixture.tree();
         let key = tree.focused_key();
         format!("{:?} {:?}", tree.role_of(key), tree.name_of(key))
+    }
+
+    /// The name of the node that has the keyboard focus in the latest frame: its own, or the text of the node that
+    /// labels it.
+    pub(crate) fn focus_name(&self) -> Option<String> {
+        let tree = self.fixture.tree();
+        let key = tree.focused_key();
+        let label = || tree.labelled_by_key(key).into_iter().find_map(|label| tree.name_of(label).or_else(|| tree.value_of(label)));
+        tree.name_of(key).or_else(label).map(str::to_owned)
     }
 
     /// The toggle state of the control named `name`.

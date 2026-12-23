@@ -29,12 +29,15 @@
 
 use std::sync::Arc;
 
-use craft_geom::{Affine, Anchor, CubicBez, FillRule, ParamCurve, PathData, Point, Rect, SubPath, shapes};
+use craft_geom::{Affine, Anchor, CubicBez, FillRule, ParamCurve, PathData, Point, Rect, SubPath, Vec2, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 
 use crate::pattern::MaskScope;
 use crate::{Appearance, Document, MAX_SYMBOL_NODES, Node, NodeId, NodeKind, SymbolBoxes};
+
+mod instances;
+pub use instances::InstancePieces;
 
 /// Document unknown key: `{ symbolName: [left, top, right, bottom] }`.
 pub const SYMBOL_NINE_SLICE: &str = "symbolNineSlice";
@@ -397,6 +400,27 @@ impl NineSliceMap {
         cells.fold(0.0, f64::max)
     }
 
+    /// The linear maps from symbol space to document space that the nine cells use, each one once.
+    /// A cell squeezed to nothing is left out, as nothing in it has an area to draw. So is one squeezed
+    /// to next to nothing (at most a billionth of its size), whose art is too thin to show.
+    pub fn cell_scales(&self) -> Vec<Affine> {
+        // The cells of one axis with their own scale.
+        let distinct = |axis: &AxisMap| {
+            // A narrow middle cell can stretch without limit, so it does not decide what is nothing.
+            let least = SCALE_EPS * (0..3).map(|i| axis.linear(i).0).fold(0.0, f64::max).min(1.0);
+            let mut cells: Vec<(usize, f64)> = Vec::with_capacity(3);
+            for i in 0..3 {
+                let k = axis.linear(i).0;
+                if k > least && !cells.iter().any(|(_, other)| (k - other).abs() <= SCALE_EPS * k.max(*other)) {
+                    cells.push((i, k));
+                }
+            }
+            cells
+        };
+        let (cols, rows) = (distinct(&self.x), distinct(&self.y));
+        rows.iter().flat_map(|(j, _)| cols.iter().map(move |(i, _)| self.cell_xf(*i, *j).with_translation(Vec2::ZERO))).collect()
+    }
+
     /// The guides in symbol space: the two x values and the two y values.
     fn cuts(&self) -> ([f64; 2], [f64; 2]) {
         let inv = self.natural.inverse();
@@ -519,7 +543,7 @@ impl NineSliceMap {
 
     /// [`Self::one_cell`] with the instances in `n` measured by `boxes`.
     pub(crate) fn one_cell_with(&self, n: &Node, boxes: &SymbolBoxes) -> Option<Affine> {
-        let Some(b) = n.geometric(Some(boxes)).map(|b| self.natural.transform_rect_bbox(b)).filter(|b| finite(*b)) else {
+        let Some(b) = boxes.slicing_box(n).map(|b| self.natural.transform_rect_bbox(b)).filter(|b| finite(*b)) else {
             return Some(self.cell_at(Point::ZERO));
         };
         let (cols, rows) = (self.x.cells(b.x0, b.x1), self.y.cells(b.y0, b.y1));
@@ -540,7 +564,7 @@ impl NineSliceMap {
     /// [`Self::place_at`].
     fn most_at(&self, n: &Node, outer: MaskScope, boxes: &SymbolBoxes, depth: u32) -> u64 {
         let whole = n.count_with_masks() as u64;
-        let Some(b) = n.geometric(Some(boxes)).map(|b| self.natural.transform_rect_bbox(b)).filter(|b| finite(*b)) else {
+        let Some(b) = boxes.slicing_box(n).map(|b| self.natural.transform_rect_bbox(b)).filter(|b| finite(*b)) else {
             return whole;
         };
         let (cols, rows) = (self.x.cells(b.x0, b.x1), self.y.cells(b.y0, b.y1));
@@ -598,7 +622,7 @@ impl NineSliceMap {
 
     /// `n`, whose masks move as `outer` says, placed through the map at nesting depth `depth`.
     fn place_at(&self, n: &Node, outer: MaskScope, boxes: &SymbolBoxes, depth: u32, groups: Option<&mut ClipGroupPaths>) -> Node {
-        let Some(b) = n.geometric(Some(boxes)).map(|b| self.natural.transform_rect_bbox(b)).filter(|b| finite(*b)) else {
+        let Some(b) = boxes.slicing_box(n).map(|b| self.natural.transform_rect_bbox(b)).filter(|b| finite(*b)) else {
             return transformed_in(outer, n, self.cell_at(Point::ZERO));
         };
         let (cols, rows) = (self.x.cells(b.x0, b.x1), self.y.cells(b.y0, b.y1));

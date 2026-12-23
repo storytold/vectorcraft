@@ -66,7 +66,8 @@
 //!   none).
 //! * `<mask>` imports as a luminance opacity mask; a mask we exported keeps its options and art
 //!   (its `data-vectorcraft-mask="noclip invert"` lists the options that differ from clipping and
-//!   not inverted). Nested clip paths (`<clipPath clip-path>`) are clip groups in clip groups.
+//!   not inverted). A mask's filter that only makes its art white (how cairo writes a group's opacity)
+//!   becomes white art. Nested clip paths (`<clipPath clip-path>`) are clip groups in clip groups.
 //! * Filters that are a Gaussian blur, a drop shadow (`feDropShadow` or the usual chains of offset,
 //!   blur, flood or colour matrix, composite and merge), a glow or a feather (as we export them)
 //!   become those live effects; other filters are ignored (reported as warnings).
@@ -75,7 +76,7 @@
 //! * `<symbol>` with `<use>` becomes a symbol and its instances. A `<use>` that shows the symbol
 //!   differently (inherited paint, a viewport that cuts it) or that the canvas would paint
 //!   differently (see the export's symbol rules) becomes plain art, as do `<use>`s of other
-//!   elements.
+//!   elements. Symbols nothing uses are left out (those with art are reported in a warning).
 //! * A `<g id>` layer (top-level, or inside one) that isn't displayed (`display: none`) comes back
 //!   as a hidden layer; other undisplayed objects as hidden objects, unless a `<use>` refers to
 //!   them.
@@ -83,6 +84,8 @@
 //!   running once along the vector.
 //! * `<image>` files are read through [`ImportOptions`]: rasters stay linked, SVG files (and SVG
 //!   `data:` URLs) become art (without their text), missing ones a placeholder keeping the link.
+//! * `<foreignObject>` content (HTML) is left out, with a warning when a browser would show it and
+//!   the file has no other art for it.
 //! * Text lines after the first start at the first line's x; absolute positions inside type on a
 //!   path are ignored; vertical text sets every glyph sideways.
 //! * A `<text>` in a `<clipPath>`, or a `<use>` there that shows one, clips by its glyph outlines.
@@ -323,7 +326,9 @@ pub struct ExportOptions {
     pub profile: Profile,
     /// Embed the fonts type uses as `@font-face` rules, each subset to the characters used where
     /// its licence allows (whole where it forbids subsetting, left out where it forbids
-    /// embedding). Not with outlined text or the Tiny profile.
+    /// embedding). Not with outlined text or the Tiny profile. Type in a font only the document
+    /// carries is written as outlines, with a warning, unless the font is embedded here with every
+    /// glyph the type uses.
     pub embed_fonts: bool,
     /// Include Variable Data: write the document's text variables, its data sets and the object
     /// each text variable is bound to as a `variableSets` element, in the layout Load Variable
@@ -660,7 +665,7 @@ pub fn import_with(svg: &str, opts: &ImportOptions) -> Result<(Document, Vec<Str
 pub fn import_within(svg: &str, opts: &ImportOptions, max_nodes: usize) -> Result<(Document, Vec<String>), SvgError> {
     // usvg converts the tree by recursion, in large stack frames: the nesting it is given is
     // capped (`import::depth`), and it gets room for that cap whatever thread asks.
-    vectorcraft_doc::depth::with_deep_stack(|| import::import(svg, opts, max_nodes))
+    vectorcraft_text::with_deep_stack(|| import::import(svg, opts, max_nodes))
 }
 
 /// [`import_with`], also returning the object made of each element whose id `ids` lists (the
@@ -686,7 +691,7 @@ pub fn import_finding_with_sizing(
     ids: &std::collections::HashSet<String>,
     sizing: ImportSizing,
 ) -> Result<(Document, Vec<String>, Found), SvgError> {
-    vectorcraft_doc::depth::with_deep_stack(|| import::import_finding(svg, opts, MAX_NODES, ids, sizing))
+    vectorcraft_text::with_deep_stack(|| import::import_finding(svg, opts, MAX_NODES, ids, sizing))
 }
 
 /// The object made of each element [`import_finding`] looked for, by element id.

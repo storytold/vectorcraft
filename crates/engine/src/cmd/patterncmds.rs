@@ -12,7 +12,8 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use craft_geom::{Point, Rect};
+use craft_geom::{Affine, Point, Rect};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::pattern::{self, Overlap, PATTERN_EDIT_LAYER, PatternDef, PatternEdit, RepeatKind, RepeatSpec, TileType, pattern_paint};
@@ -20,7 +21,8 @@ use vectorcraft_doc::swatches::{PaintFn, graph_paints, node_paints, override_pai
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, Selection};
 
 use super::brushsym::frame_marker;
-use super::edit::{outermost, selected_roots};
+use super::edit::{outermost, outermost_once, selected_roots};
+use super::object::transform_character_tiles;
 use super::pathops::Beside;
 use super::{
     CommandSpec, EngineError, Result, Session, bad, check_numbers, check_switches, cmd, f64_or, finite_numbers, has_doc, has_selection, ids_param,
@@ -117,7 +119,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Transform Patterns",
             [],
             None,
-            "{ids?|id?, matrix: [a,b,c,d,e,f]} transform only the pattern placement of the objects' pattern paints (Transform Patterns)",
+            "{ids?|id?, matrix: [a,b,c,d,e,f]} transform only the pattern placement of the objects' pattern paints, those of type's characters and of the art of the opacity masks that move with the objects included, by the matrix in document coordinates (Transform Patterns); generated art drawn again keeps it; one undo step, none when nothing changes (the identity matrix, or no pattern paint and no generated art in the objects, inside them or in that mask art); an error, and no change, when a placement would hold a number too large to store → {count: objects with a pattern paint, those inside the objects and in that mask art included, also when nothing moves}",
             has_selection_or_ids,
             pattern_transform
         ),
@@ -293,6 +295,84 @@ fn next_pattern_name(d: &Document) -> String {
 pub(crate) fn add_pattern(d: &mut Document, def: PatternDef) {
     d.swatches.push(vectorcraft_color::Swatch { name: def.name.clone(), paint: pattern_paint(&def.name), global: false, spot: false });
     d.patterns.push(def);
+}
+
+/// The options of a pattern that a caller gives with its art (`document.patch`), as the document
+/// has them: each one not given stays as it is.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PatternOptions {
+    tile_type: Option<TileType>,
+    overlap: Option<OverlapOptions>,
+    h_spacing: Option<f64>,
+    v_spacing: Option<f64>,
+    size_tile_to_art: Option<bool>,
+}
+
+/// The sides of an overlap a caller gives: each one not given stays as it is.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OverlapOptions {
+    right_in_front: Option<bool>,
+    bottom_in_front: Option<bool>,
+}
+
+/// Pattern `name` with `art`, `tile` and `options`, for callers that keep their own copy of the
+/// patterns (`document.patch`): a new one with its swatch, the tile the art's bounds unless given;
+/// an existing one with what's given replaced, its other options kept. A tile given is the
+/// caller's, so Size Tile to Art turns off; without one, a tile sized to the art refits.
+pub(crate) fn set_pattern(
+    d: &mut Document,
+    name: &str,
+    tile: Option<Rect>,
+    art: Option<&[Node]>,
+    options: &PatternOptions,
+) -> std::result::Result<(), String> {
+    if d.pattern_edit.as_ref().is_some_and(|e| e.pattern == name) {
+        return Err(format!("pattern `{name}` is being edited"));
+    }
+    if [options.h_spacing, options.v_spacing].into_iter().flatten().any(|v| !v.is_finite()) {
+        return Err("spacings must be finite".into());
+    }
+    let art: Option<Vec<Arc<Node>>> = art.map(|art| art.iter().map(|n| Arc::new(d.reid(n))).collect());
+    let set = |def: &mut PatternDef| {
+        def.tile_type = options.tile_type.unwrap_or(def.tile_type);
+        if let Some(overlap) = &options.overlap {
+            def.overlap.right_in_front = overlap.right_in_front.unwrap_or(def.overlap.right_in_front);
+            def.overlap.bottom_in_front = overlap.bottom_in_front.unwrap_or(def.overlap.bottom_in_front);
+        }
+        def.h_spacing = options.h_spacing.unwrap_or(def.h_spacing);
+        def.v_spacing = options.v_spacing.unwrap_or(def.v_spacing);
+        def.size_tile_to_art = options.size_tile_to_art.unwrap_or(def.size_tile_to_art);
+        match tile {
+            Some(tile) => {
+                def.tile = tile;
+                def.size_tile_to_art = false;
+            }
+            None if def.size_tile_to_art => def.fit_tile_to_art(),
+            None => {}
+        }
+    };
+    match d.pattern_mut(name) {
+        Some(def) => {
+            if let Some(art) = art {
+                def.art = art;
+            }
+            set(def);
+        }
+        None => {
+            if name.trim().is_empty() {
+                return Err("a pattern needs a name".into());
+            }
+            if d.swatch_name_taken(name) {
+                return Err(format!("a swatch is named `{name}` already"));
+            }
+            let mut def = PatternDef::new(name, art.ok_or_else(|| format!("new pattern `{name}` needs its art"))?);
+            set(&mut def);
+            add_pattern(d, def);
+        }
+    }
+    Ok(())
 }
 
 /// Fresh-id deep copies of `nodes`.
@@ -903,7 +983,7 @@ fn swatch_name_clash(d: &Document, old: &str, new: &str) -> bool {
 
 /// Rename a pattern in swatches, paints and the edit record. Of the swatches named `old`, only the
 /// pattern's own take the new name. The paints are renamed wherever [`forget_pattern`] clears them.
-fn rename_pattern_uses(d: &mut Document, old: &str, new: &str) {
+pub(crate) fn rename_pattern_uses(d: &mut Document, old: &str, new: &str) {
     for sw in d.swatches_iter_mut() {
         if sw.name == old && pattern_name(&sw.paint).is_some_and(|p| p == old) {
             sw.name = new.to_string();
@@ -969,23 +1049,25 @@ fn pattern_transform(s: &mut Session, p: &Value) -> Result<Value> {
     if ids.is_empty() {
         return Err(bad(C, "nothing selected"));
     }
-    let n = s.edit("Transform Patterns", |d, _| {
-        let mut all = vec![];
-        for id in &ids {
-            if let Some(n) = d.node(*id) {
-                n.walk(&mut |c| {
-                    if pattern::uses_pattern(c, None) {
-                        all.push(c.id);
-                    }
-                });
+    // When every object comes out as it was, the document and its undo history stay as they are.
+    let n = super::colorcmds::edit_if_changed(s, "Transform Patterns", |before, d| {
+        // An object given twice, or with a group that holds it, moves its tiles once.
+        let moves: Vec<(NodeId, Affine)> = outermost_once(d, ids).into_iter().map(|id| (id, m)).collect();
+        let paths = d.index_paths(moves.iter().map(|(id, _)| *id));
+        let count: usize = paths.values().filter_map(|p| before.node_at(p)).map(pattern::count_patterned_with_linked_masks).sum();
+        // On type with a transform of its own, the identity would still move tiles by a rounding error.
+        if m == Affine::IDENTITY {
+            return Ok((count, false));
+        }
+        for path in paths.values() {
+            if let Some(n) = d.node_mut_at(path) {
+                pattern::transform_patterns_only(n, m);
             }
         }
-        for id in &all {
-            if let Some(n) = d.node_mut(*id) {
-                pattern::transform_pattern_paints(n, m);
-            }
-        }
-        Ok(all.len())
+        transform_character_tiles(d, &moves);
+        // Generated art without a pattern keeps the transform for the art it draws next.
+        let changed = paths.values().any(|p| before.node_at(p) != d.node_at(p));
+        Ok((count, changed))
     })?;
     Ok(json!({ "count": n }))
 }
@@ -1089,6 +1171,8 @@ fn selects_shapes_only(s: &mut Session, p: &Value) -> Result<bool> {
 fn repeat_release(s: &mut Session, p: &Value) -> Result<Value> {
     let shapes_only = selects_shapes_only(s, p)?;
     let reps = repeat_targets(s, p, "object.repeat.release")?;
+    // The last Repeater released, with its settings as they are before the edit takes it apart.
+    let remembered = super::repeater::last::of(s, &reps);
     let ids = s.edit("Release Repeat", |d, sel| {
         let mut out = vec![];
         let mut selected = vec![];
@@ -1109,6 +1193,7 @@ fn repeat_release(s: &mut Session, p: &Value) -> Result<Value> {
         sel.set(selected);
         Ok(out)
     })?;
+    super::repeater::last::remember(s, remembered);
     Ok(ids_json(&ids))
 }
 

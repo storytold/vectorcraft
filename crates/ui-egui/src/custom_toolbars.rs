@@ -33,7 +33,7 @@ use craft::behavior::dock::{Action, DockEdge, DockPlacement, Target};
 use craft::behavior::overlay::Side;
 use craft::ui::buttons::{Arrangement, Button, IconButton};
 use craft::ui::contract::overlay::Anchor;
-use craft::ui::contract::{Bind, Gap, PopupKind, Props as _, Show as _, ShowContainer as _, TooltipSpec, Trigger};
+use craft::ui::contract::{Bind, Gap, PopupKind, Props as _, Show as _, ShowContainer as _, Sizing, TooltipSpec, Trigger};
 use craft::ui::dialog::DialogResult;
 use craft::ui::display::{Divider, Shade, Text};
 use craft::ui::layout_components::Row;
@@ -291,7 +291,8 @@ pub(crate) fn delete(app: &mut VectorcraftApp, name: &str) -> Result<(), String>
 
 /// Keep named toolbars, each name once whatever its case and at most [`MAX_NAME`] characters, of
 /// known tools, each once in its toolbar, each group's tool chosen last only when the group holds it,
-/// at most [`MAX_COMMANDS`] command buttons, each command once and none for a tool, and each with an
+/// at most [`MAX_COMMANDS`] command buttons, each command once and none for a tool or a command
+/// toolbars hold no more ([`items::retired`]), and each with an
 /// id of its own: one saved without an id or repeating an earlier toolbar's gets the lowest id nobody
 /// holds (a hand-edited preferences file or workspace). A command that is not known now stays: it may
 /// be an uninstalled plug-in's. A button's own label loses the spaces at its ends, and stays only while
@@ -307,7 +308,7 @@ pub(crate) fn sanitize(bars: &mut Vec<CustomToolbar>) {
         b.name = b.name.trim().to_string();
         let mut seen = BTreeSet::new();
         for s in &mut b.slots {
-            s.retain(|id| tool_info(id).is_some() && seen.insert(id.clone()));
+            s.retain(|id| vectorcraft_tools::plugin_tool::kept_in_toolbars(id) && seen.insert(id.clone()));
         }
         b.slots.retain(|s| !s.is_empty());
         let labels = std::mem::take(&mut b.labels);
@@ -315,7 +316,7 @@ pub(crate) fn sanitize(bars: &mut Vec<CustomToolbar>) {
         let mut commands = BTreeSet::new();
         b.commands.retain_mut(|id| {
             let now = items::saved_id(id);
-            if now.trim().is_empty() || now.starts_with("tool:") {
+            if now.trim().is_empty() || now.starts_with("tool:") || items::retired(&now) {
                 return false;
             }
             if let Some(label) = label(id) {
@@ -337,10 +338,15 @@ pub(crate) fn sanitize(bars: &mut Vec<CustomToolbar>) {
             }
         }
         let old = std::mem::take(&mut b.last_used);
-        for (first, slot) in b.slots.iter().filter_map(|s| Some((s.first()?, s))) {
-            let at = crate::toolbar::slot_id(first);
-            if let Some(tool) = old.get(at).filter(|t| slot.contains(t)) {
-                b.last_used.set(at, tool.clone());
+        for slot in &b.slots {
+            // The tools of plug-ins at the start of a group lead it only while they are installed, so each of them
+            // and the first built-in tool may be the one the group's memory is kept under.
+            let built_in = slot.iter().position(|id| vectorcraft_tools::plugin_tool::plugin_id(id).is_none());
+            for first in slot.iter().take(built_in.map_or(slot.len(), |at| at + 1)) {
+                let at = crate::toolbar::slot_id(first);
+                if let Some(tool) = old.get(at).filter(|t| slot.contains(t)) {
+                    b.last_used.set(at, tool.clone());
+                }
             }
         }
         !b.name.is_empty() && b.name.chars().count() <= MAX_NAME && names.insert(key(&b.name))
@@ -807,7 +813,7 @@ pub(crate) fn command(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<R
                             "name": b.name,
                             "shown": panel_docking::visible(app, &panel),
                             "double": double,
-                            "slots": b.slots,
+                            "slots": crate::edit_toolbar::known_slots(&b.slots),
                             "commands": b.commands,
                             "labels": b.labels,
                             "floating": docked.is_none(),
@@ -959,7 +965,8 @@ fn command_button(app: &VectorcraftApp, ui: &mut egui::Ui, bar: &str, look: &Com
     let mut response = None;
     // A menu owned by a dimmed button takes no clicks, so the row around the button owns the menu and a right
     // click on the button opens it: Rename Button… and the rest work while the command is dimmed.
-    let row = Row::new()
+    let row = if look.icon.is_none() { Row::new().fill_width() } else { Row::new() };
+    let row = row
         .show(ui, |ui, _| {
             let command = look.text.as_ref().filter(|_| !look.unbuilt()).map(|t| t.command.clone());
             // A Show or Hide command reports no checked state, so its button reads the state its label follows.
@@ -988,7 +995,7 @@ fn command_button(app: &VectorcraftApp, ui: &mut egui::Ui, bar: &str, look: &Com
                     Some(on) => button.selected(on),
                     None => button,
                 };
-                response = Some(button.tooltip(tip.clone()).show(ui).response);
+                response = Some(crate::toolbar::with_rail_size(ui, |ui| button.tooltip(tip.clone()).show(ui).response));
                 return;
             }
             let button = match command {
@@ -1001,6 +1008,8 @@ fn command_button(app: &VectorcraftApp, ui: &mut egui::Ui, bar: &str, look: &Com
             };
             // The face paints the label; the accessible name stays `said`.
             let button = if look.own.is_some() { button.painted(look.label().to_string()) } else { button };
+            // A text button occupies its assigned rail line, so the face elides the label within the line.
+            let button = button.sizing(Sizing::FillWidth);
             response = Some(button.tooltip(tip.clone()).show(ui).response);
         })
         .output;
@@ -1090,7 +1099,8 @@ pub(crate) fn add_menu(app: &mut VectorcraftApp, ui: &mut egui::Ui, id: u32, col
     let measuring = measured || craft::ui::runtime::measure::active(ui.ctx());
     let looks = command_looks(app, ui, id);
     command_buttons(app, ui, &name, &looks, columns, measuring);
-    let plus = IconButton::new(IconId::new("plus")).label(tl!("Add Tool…")).popup(PopupKind::Menu).show(ui).response;
+    let plus = IconButton::new(IconId::new("plus")).label(tl!("Add Tool…")).popup(PopupKind::Menu);
+    let plus = crate::toolbar::with_rail_size(ui, |ui| plus.show(ui).response);
     // The rail measures its footer too: the menu opens from the button the rail shows.
     if measuring {
         return;
@@ -1756,6 +1766,21 @@ mod tests {
         sanitize(&mut many);
         assert_eq!(many.len(), MAX);
         assert_eq!(many.iter().map(|b| b.id).collect::<BTreeSet<_>>().len(), MAX, "every toolbar has an id of its own");
+    }
+
+    /// A group that starts with the tools of plug-ins that aren't installed shows its first built-in
+    /// tool, whose memory loads with it, as does the memory of each of those tools.
+    #[test]
+    fn a_group_led_by_an_absent_plugin_tool_keeps_its_last_tool() {
+        let (gone, slot) = ("plugin.test.ui.toolbar.gone", crate::toolbar::slot_id);
+        let mut bars = vec![CustomToolbar { slots: vec![[gone, "pen", "curvature"].map(String::from).to_vec()], ..blank(1, "A".into()) }];
+        for (at, tool) in [("pen", "curvature"), (gone, gone), ("curvature", "pen")] {
+            bars[0].last_used.set(slot(at), tool.into());
+        }
+        sanitize(&mut bars);
+        let kept = |at: &str| bars[0].last_used.get(slot(at)).map(String::as_str);
+        assert_eq!((kept("pen"), kept(gone)), (Some("curvature"), Some(gone)));
+        assert_eq!(kept("curvature"), None, "a built-in tool after the first never leads the group");
     }
 
     /// A saved button for a command that a click can't run without values becomes the button of the
