@@ -9861,7 +9861,8 @@ set with `effect.apply` or `effect.setParams` in one undo step. A key left out t
 material draws the surface as it was drawn before materials existed; in shaded rendering (`shade` true, not
 Wireframe) any other material shades it with glTF 2.0's metallic-roughness BRDF and screens the reflected light
 over each face. Export 3D Object writes the two values as glTF's `roughnessFactor` and `metallicFactor` and USD's
-`inputs:roughness`, and writes USD's `inputs:metallic` only when Metallic is not 0 (USD reads a missing value as 0). A `material` that
+`inputs:roughness`, and writes USD's `inputs:metallic` only when Metallic is not 0 (USD reads a missing value as 0). For
+an object with a library material it writes `inputs:metallic` at 0 too, and the MTL file of an OBJ has `Pr` and `Pm`. A `material` that
 is not an object or that contains invalid surface parameters is refused before the document changes. The three
 Classic effects have their own surface settings. See [three-d.md](three-d.md#material-properties).
 
@@ -18952,11 +18953,16 @@ profile, its length), on a mesh of the side's triangles; its end caps and cut si
 texture is cut at the back, where the canvas cuts the graphics. In a group, the graphics go on the side of the member
 with the longest profile. The layouts follow glTF 2.0, UsdPreviewSurface (<https://openusd.org/release/spec_usdpreviewsurface.html>)
 and OBJ/MTL (<https://www.loc.gov/preservation/digital/formats/fdd/fdd000508.shtml>).
-Library surfaces preserve their supported PBR maps and UV transforms in glTF. If both normal and height maps
-are present, glTF keeps the normal map and omits the height map, with a warning in the export result. Retain
-an original texture package to keep both maps. Exporting an asset with a library surface as USDA, USDZ or OBJ
-reports an error. `material.export` separately exports the current library entry by name. An edited entry
-can differ from an earlier applied copy, and a deleted entry cannot be exported by name.
+Library surfaces keep their supported PBR maps and UV transforms in all four formats, the pictures embedded, stored or
+beside the file as above ([three-d.md](three-d.md#material-library) lists what each format holds). In an OBJ with a
+library surface every picture has a number of its own, `<name>-texture-2.png` and so on, the `map_d` pictures too. If both normal and
+height maps are present, the export keeps the normal map and omits the height map. Retain an original texture package to
+keep both maps. OBJ has no place for an ambient occlusion map or for the edge pixels a clamped texture extends past its
+picture, and leaves them out. The reply's `warnings` lists what an export changed or left out. The pictures of one
+asset with a library surface take at most 128 MiB, and so does a whole `.gltf` file, which holds them as base64. In OBJ,
+USDA and USDZ they also hold at most 536,870,912 pixels. Past these limits the export is refused.
+`material.export` separately exports the current library entry by name. An edited entry can differ from an earlier
+applied copy, and a deleted entry cannot be exported by name.
 With `zip`, the files go into one ZIP named after the document with `-3D` added (`Untitled-1-3D.zip`), or
 `3D Assets.zip` when the document's title gives no file name.
 An object whose face has a hole that crosses the face's outline or another hole is refused, by `assets.add3D` and

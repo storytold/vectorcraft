@@ -17,6 +17,9 @@
 //! texture coordinates and a material of its own. glTF embeds each PNG as a data URI, USDZ stores it
 //! after the layer, and OBJ and USDA name PNG files written beside them (`<name>-texture-1.png`…).
 //!
+//! An object with library materials ([`LibrarySurfaces`]) is written with their maps instead, its
+//! pictures embedded, stored or beside the file in the same way.
+//!
 //! Formats: glTF 2.0 <https://registry.khronos.org/glTF/specs/2.0/glTF-2.0.html>, USD
 //! <https://openusd.org/release/index.html> (USDZ: <https://openusd.org/release/spec_usdz.html>;
 //! textures: <https://openusd.org/release/spec_usdpreviewsurface.html>), OBJ and MTL
@@ -32,6 +35,7 @@ use vectorcraft_doc::{Appearance, Document, Node, NodeId};
 use vectorcraft_render::effects::{MappedGraphic, MeshGraphics, SolidMesh, SymbolArt};
 
 mod library_materials;
+pub(crate) use library_materials::LibrarySurfaces;
 
 /// The formats a 3D asset exports to, as `assets.set3DFormat` names them: USDA first, the default.
 pub const FORMATS_3D: [&str; 4] = ["usda", "usdz", "gltf", "obj"];
@@ -167,33 +171,32 @@ pub(crate) fn mesh_files(stem: &str, format: &str, parts: &[SolidMesh], textures
         }
         "gltf" => vec![gltf(stem, &scene).into_bytes()],
         "usda" => std::iter::once(usda(stem, &scene).into_bytes()).chain(pngs()).collect(),
-        _ => {
-            let mut members = vec![(format!("{stem}.usda"), usda(stem, &scene).into_bytes())];
-            members.extend(pngs().enumerate().map(|(k, png)| (texture_name(stem, k), png)));
-            vec![super::zip::store_aligned(&members, 64)?]
-        }
+        _ => vec![usdz(stem, usda(stem, &scene), pngs())?],
     };
     Ok(names.into_iter().zip(bytes).collect())
 }
 
-/// Export an asset with the document resources needed by its library material. glTF preserves
-/// its PBR maps, original mesh coordinates and material UV transform. Other mesh formats
-/// report that their material representation cannot carry this surface.
+/// The USDZ file of the object named `stem`: its USDA layer, then its pictures, each on a 64-byte
+/// boundary.
+fn usdz(stem: &str, layer: String, pictures: impl IntoIterator<Item = Vec<u8>>) -> Result<Vec<u8>, String> {
+    let mut members = vec![(format!("{stem}.usda"), layer.into_bytes())];
+    members.extend(pictures.into_iter().enumerate().map(|(k, png)| (texture_name(stem, k), png)));
+    super::zip::store_aligned(&members, 64)
+}
+
+/// The files of a 3D object as [`mesh_files`] writes them, and what the export changed or left out.
+/// `library` is what [`LibrarySurfaces::new`] made of the same parts, textures and format.
 pub(crate) fn mesh_files_in(
-    doc: &Document,
     stem: &str,
     format: &str,
     parts: &[SolidMesh],
     textures: &[Option<Texture>],
+    library: Option<LibrarySurfaces>,
 ) -> Result<(MeshFiles, Vec<String>), String> {
-    if parts.iter().any(|part| part.surface.is_some()) {
-        if format != "gltf" {
-            return Err("Export a 3D asset with a library material as glTF, or export its material separately from Materials.".into());
-        }
-        let (bytes, warnings) = library_materials::export(doc, stem, parts, textures)?;
-        return Ok((vec![(format!("{stem}.gltf"), bytes)], warnings));
+    match library {
+        Some(library) => library.files(stem, format, parts),
+        None => Ok((mesh_files(stem, format, parts, textures)?, vec![])),
     }
-    Ok((mesh_files(stem, format, parts, textures)?, vec![]))
 }
 
 /// The parts of an object with their pictures: `image` is each part's index among `pictures`, and
@@ -273,9 +276,12 @@ fn num(v: f64) -> String {
     format!("{v}")
 }
 
-fn obj(stem: &str, scene: &Scene) -> (String, String) {
-    let parts = scene.parts;
-    let (materials, material) = materials(scene, false);
+/// The texture coordinates of each part's corners, down from the picture's top.
+type Coords<'a> = dyn Fn(usize) -> Option<&'a [[f64; 2]]> + 'a;
+
+/// The OBJ file of the object named `stem`: `material` is each part's material (from 0) in the MTL
+/// file, and `coords` its texture coordinates.
+fn obj_meshes(stem: &str, parts: &[SolidMesh], material: &[usize], coords: &Coords) -> String {
     let mut o = String::new();
     let _ = writeln!(o, "mtllib {stem}.mtl");
     let _ = writeln!(o, "o {stem}");
@@ -286,7 +292,7 @@ fn obj(stem: &str, scene: &Scene) -> (String, String) {
     }
     // OBJ's texture coordinates run up from the picture's bottom.
     for k in 0..parts.len() {
-        for uv in scene.coords(k).unwrap_or_default() {
+        for uv in coords(k).unwrap_or_default() {
             let _ = writeln!(o, "vt {} {}", num(uv[0]), num(1.0 - uv[1]));
         }
     }
@@ -299,9 +305,9 @@ fn obj(stem: &str, scene: &Scene) -> (String, String) {
     for (k, p) in parts.iter().enumerate() {
         let _ = writeln!(o, "g Solid_{}", k + 1);
         let _ = writeln!(o, "usemtl Material_{}", material.get(k).copied().unwrap_or(0) + 1);
-        let coords = scene.coords(k).is_some();
+        let uv = coords(k);
         for t in &p.mesh.triangles {
-            if coords {
+            if uv.is_some() {
                 let [a, b, c] = t.map(|i| i as usize);
                 let corner = |i: usize| format!("{}/{}/{}", i + base, i + uv_base, i + base);
                 let _ = writeln!(o, "f {} {} {}", corner(a), corner(b), corner(c));
@@ -311,8 +317,14 @@ fn obj(stem: &str, scene: &Scene) -> (String, String) {
             }
         }
         base += p.mesh.positions.len();
-        uv_base += scene.coords(k).map_or(0, <[_]>::len);
+        uv_base += uv.map_or(0, <[_]>::len);
     }
+    o
+}
+
+fn obj(stem: &str, scene: &Scene) -> (String, String) {
+    let (materials, material) = materials(scene, false);
+    let o = obj_meshes(stem, scene.parts, &material, &|k| scene.coords(k));
     let mut m = String::new();
     for (k, mat) in materials.iter().enumerate() {
         let c = mat.color;
@@ -436,10 +448,13 @@ fn prim_name(name: &str) -> String {
     out
 }
 
-fn usda(stem: &str, scene: &Scene) -> String {
-    let parts = scene.parts;
-    let (materials, material) = materials(scene, true);
-    let root = prim_name(stem);
+/// What closes a USDA layer after the materials [`usda_meshes`] leaves open.
+const USDA_END: &str = "    }\n}\n";
+
+/// A USDA layer up to its materials: its header, the root prim `root` and a mesh for each part.
+/// `material` is each part's material (from 0), `coords` its texture coordinates and `display` its
+/// linear color and opacity in a viewer that shows no materials.
+fn usda_meshes(root: &str, parts: &[SolidMesh], material: &[usize], coords: &Coords, display: &dyn Fn(usize) -> [f32; 4]) -> String {
     let triple = |v: [f64; 3]| format!("({}, {}, {})", num(v[0]), num(v[1]), num(v[2]));
     let list = |items: Vec<String>| items.join(", ");
     let mut u = String::new();
@@ -461,23 +476,32 @@ fn usda(stem: &str, scene: &Scene) -> String {
             list(p.mesh.normals.iter().map(|n| triple(*n)).collect())
         );
         let _ = writeln!(u, "        point3f[] points = [{}]", list(p.mesh.positions.iter().map(|v| triple(*v)).collect()));
-        let c = p.color;
+        let c = display(k);
         let _ = writeln!(
             u,
             "        color3f[] primvars:displayColor = [({}, {}, {})] (\n            interpolation = \"constant\"\n        )",
-            linear(c[0]),
-            linear(c[1]),
-            linear(c[2])
+            c[0], c[1], c[2]
         );
         let _ = writeln!(u, "        float[] primvars:displayOpacity = [{}] (\n            interpolation = \"constant\"\n        )", c[3]);
         // USD's texture coordinates run up from the picture's bottom.
-        if let Some(uv) = scene.coords(k) {
+        if let Some(uv) = coords(k) {
             let st = list(uv.iter().map(|t| format!("({}, {})", num(t[0]), num(1.0 - t[1]))).collect());
             let _ = writeln!(u, "        texCoord2f[] primvars:st = [{st}] (\n            interpolation = \"vertex\"\n        )");
         }
         let _ = writeln!(u, "        uniform token subdivisionScheme = \"none\"\n    }}\n");
     }
     let _ = writeln!(u, "    def Scope \"Materials\"\n    {{");
+    u
+}
+
+fn usda(stem: &str, scene: &Scene) -> String {
+    let (materials, material) = materials(scene, true);
+    let root = prim_name(stem);
+    let display = |k: usize| {
+        let c = scene.parts[k].color;
+        [linear(c[0]), linear(c[1]), linear(c[2]), c[3]]
+    };
+    let mut u = usda_meshes(&root, scene.parts, &material, &|k| scene.coords(k), &display);
     for (k, mat) in materials.iter().enumerate() {
         let (m, c) = (k + 1, mat.color);
         let at = format!("/{root}/Materials/Material_{m}");
@@ -526,7 +550,7 @@ fn usda(stem: &str, scene: &Scene) -> String {
         }
         let _ = writeln!(u, "        }}");
     }
-    let _ = writeln!(u, "    }}\n}}");
+    u.push_str(USDA_END);
     u
 }
 
@@ -598,12 +622,15 @@ pub(crate) fn textures<'a>(
     Ok(out)
 }
 
-/// Does [`textures`] draw a picture for one of `parts`: a part with graphics whose corners span an
-/// area and whose graphics draw something? Nothing is rendered, and the parts read their symbols as
-/// [`textures`] reads them.
+/// Does a USDA export of `parts` have a picture: does one of them carry a library material with a map
+/// the format reads, or graphics whose corners span an area and that draw something
+/// ([`textures`])? Nothing is rendered, and the parts read their symbols as [`textures`] reads them.
 pub fn draws_textures(doc: &Document, parts: &[SolidMesh]) -> bool {
     let mut reads = TextureReads::default();
     parts.iter().any(|p| {
+        if let Some(surface) = &p.surface {
+            return surface.maps.keys().any(|role| library_materials::reads_map(surface, *role));
+        }
         p.graphics.as_ref().is_some_and(|g| {
             texture_frame(g).is_some() && matches!(vectorcraft_render::effects::mesh_graphics_art(reads.reader(doc, g), NodeId(0), g), Ok(Some(_)))
         })

@@ -897,6 +897,28 @@ fn a_3d_asset_takes_its_format_from_the_row_and_exports_as_a_mesh() {
     assert!(log[1].0.starts_with("Flat"), "{}", log[1].0);
 }
 
+/// The web downloads the mesh file of an object with a library material and the material's pictures
+/// as one zip.
+#[test]
+fn a_library_materials_pictures_download_with_the_mesh_as_one_zip() {
+    let (mut app, log, [a, _]) = app(true);
+    let mut png = std::io::Cursor::new(vec![]);
+    image::RgbaImage::from_pixel(2, 2, image::Rgba([200, 40, 40, 255])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    app.run("material.new", json!({"name": "Brick"})).unwrap();
+    app.run("material.setMap", json!({"name": "Brick", "role": "baseColor", "dataBase64": vectorcraft_format::base64_encode(&png.into_inner())}))
+        .unwrap();
+    app.run("material.apply", json!({"name": "Brick", "ids": [a]})).unwrap();
+    app.run("layer.setProps", json!({"id": a, "name": "Box"})).unwrap();
+    app.run("assets.add3D", json!({"ids": [a], "format": "usda"})).unwrap();
+    let ids = asset_ids(&mut app);
+    super::asset_export::export(&mut app, ids);
+    let log = log.borrow();
+    let [(name, zip)] = log.as_slice() else { panic!("{:?} {}", log.iter().map(|f| &f.0).collect::<Vec<_>>(), app.ui.status) };
+    assert!(name.ends_with(".zip"), "{name}");
+    let has_name = |n: &str| zip.windows(n.len()).any(|w| w == n.as_bytes());
+    assert!(has_name("Box.usda") && has_name("Box-texture-1.png"));
+}
+
 /// When the 3D assets fail to export, Export leaves the picture assets unexported and the status
 /// bar keeps the 3D error.
 #[test]

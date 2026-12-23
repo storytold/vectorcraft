@@ -661,7 +661,9 @@ These rules are VectorCraft's own:
   face's brightness changes by at most 0.0226 and the screened highlight is at most 0.0119; at Metallic 0.01 they are
   0.0284 and 0.0118.
 - Export 3D Object writes the material's roughness and metallic factors into glTF (`roughnessFactor`,
-  `metallicFactor`) and USD (`inputs:roughness`, and `inputs:metallic` when it is not 0). OBJ has no such factors.
+  `metallicFactor`) and USD (`inputs:roughness`, and `inputs:metallic` when it is not 0). When the object uses a library
+  material, USD has `inputs:metallic` at 0 too, and the MTL file of an OBJ has the factors as `Pr` and `Pm`
+  ([Material library](#material-library)).
 - Without Shading (`shade` false) the scalar material has no effect. Library textures remain visible without lighting. In Wireframe mode the material does not change the
   drawn edges, and Export 3D Object still writes its factors.
 
@@ -689,9 +691,27 @@ MaterialX document combines any base-color image transparency with the opacity m
 maps in the package. The standalone glTF material contains the common metallic-roughness texture channels, with height converted to a normal
 map where necessary. Import and export report unsupported source constructs and representation changes.
 The renderer's existing rendered-mode restrictions on mapped graphics, masks and non-solid painted surfaces
-also apply. Export 3D Object defaults to glTF for a newly collected object using a library surface. The embedded
-textures and the solid's UV coordinates preserve the applied material, including its repeat, rotation and offset.
-Choose glTF when exporting these objects; OBJ and USD export of library surfaces is currently unavailable.
+also apply. Export 3D Object defaults to glTF for a newly collected object using a library surface. In every format
+the textures and the solid's UV coordinates preserve the applied material, including its repeat, rotation and offset:
+glTF embeds the textures, USDZ stores them after the layer, and USDA and OBJ write them beside the file as
+`<name>-texture-1.png`, `-texture-2.png` and so on.
+
+- USDA and USDZ write each material as a `UsdPreviewSurface` with a `UsdUVTexture` for each map
+  (<https://openusd.org/release/spec_usdpreviewsurface.html>). The normal map's strength is drawn into its picture, and
+  an unlit material becomes emitted light, which the export result reports. A see-through material has
+  `opacityMode` `presence`, so its opacity fades its highlights and emitted light too, as glTF's alpha does.
+- OBJ writes `Kd`, `d` and `illum` with `map_Kd` and `map_d` (<http://paulbourke.net/dataformats/mtl/>), and `Pr`, `Pm`
+  and `Ke` with `map_Pr`, `map_Pm`, `map_Ke` and `norm` from the format's PBR extension
+  (<https://ben3d.ca/blog/extended-wavefront-obj-mtl-for-pbr>). `Kd` and `Ke` are in sRGB like the pictures, and the
+  sRGB curve continues past 1 for a brighter light. Factors, the alpha cutoff and the normal map's
+  strength are drawn into the pictures. A mirrored texture is drawn with its mirror image beside it, at most 4096 pixels
+  along a side; a larger one is scaled down with a warning. An opacity map is a picture with a number of its own. The
+  ambient occlusion map, and the edge pixels a clamped texture extends past its picture, are left out with a warning.
+  These are VectorCraft's own rules.
+- The pictures of one asset take at most 128 MiB, and so does a whole `.gltf` file, which holds them as base64.
+  In OBJ, USDA and USDZ they also hold at most 536,870,912 pixels; an OBJ has a base color picture for each color of the
+  art. An asset past these limits, which are VectorCraft's own, is refused.
+
 Wireframe retains the editable effect and shows its edges.
 
 ## AmbientCG material source

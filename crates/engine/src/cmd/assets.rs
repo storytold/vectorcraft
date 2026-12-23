@@ -11,9 +11,9 @@ use vectorcraft_doc::{ExportAsset, NodeId};
 
 use super::edit::{refuse_symbol_part, roots_of, selected_roots};
 use super::fileio::{
-    DEFAULT_FORMAT_3D, FORMATS_3D, SCREEN_SETTINGS_KEYS, TEXTURE_SIZE, TEXTURE_SIZES, TextureReads, check_screen_settings, create_dir, export_crop,
-    export_screens, image_maps, mesh_file_names, mesh_files_in, replaced, replaces_reply, safe_file_name, screen_file_names_of,
-    store_screen_settings, textures, with_screen_export_preset,
+    DEFAULT_FORMAT_3D, FORMATS_3D, LibrarySurfaces, SCREEN_SETTINGS_KEYS, TEXTURE_SIZE, TEXTURE_SIZES, TextureReads, check_screen_settings,
+    create_dir, export_crop, export_screens, image_maps, mesh_file_names, mesh_files_in, replaced, replaces_reply, safe_file_name,
+    screen_file_names_of, store_screen_settings, textures, with_screen_export_preset,
 };
 use super::{CommandSpec, EngineError, Result, Session, bad, bool_or, checked_ids_param, cmd, has_doc, ok, str_param, switch_or, text_param};
 
@@ -82,7 +82,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Export 3D Assets",
             [],
             None,
-            "{assets?: [asset id…] (default every 3D asset), folder?, zip?, textureSize?: 128…4096 (default 1024: the pixels along the longer side of each face's texture)} each 3D asset's object as a mesh file in its format (assets.set3DFormat), named after the asset: USDA or USDZ, glTF 2.0 (one .gltf, its buffer embedded) or OBJ with its .mtl (whitespace and # in an OBJ's name become _). Every solid of the object (the fill's, each stroke's, a group's members') is a mesh with a material in the color it is painted; faces turned away from the viewer are included, at the object's 3D rotation, y up, about the point it turns about, in points (glTF: meters). The graphics mapped onto a plane or onto Extrude & Bevel's front or back cap (threeD.mapGraphic) are a PNG texture of that face: its color with the graphics drawn over it, flat and unlit, on a mesh of the face's own with texture coordinates; glTF embeds it, USDZ stores it after the layer, and OBJ and USDA write it beside them as <name>-texture-1.png… (whitespace, # and @ become _); a face that is not opaque keeps its opacity in the texture's alpha, and an OBJ also gets <name>-texture-1-opacity.png…, the alpha as gray levels for its map_d. Graphics on Revolve's side (in a group, the side of the member with the longest profile) are a texture of the side unrolled as the canvas lays it out, on a mesh of the side's triangles; its end caps and cut sides stay plain. Library surfaces preserve their PBR maps and UV transforms in glTF; exporting an asset with a library surface as USDA, USDZ or OBJ is refused. Files that would share a name get -2, -3…; an object with a hole that crosses its face's outline or another hole, or with more than 2,000,000 triangles, or textures of more than 67,108,864 pixels in one export, is refused → {files: [path…]} (no folder: {files: [{name, dataBase64}]}, or with zip one zip as {name, dataBase64, files})",
+            "{assets?: [asset id…] (default every 3D asset), folder?, zip?, textureSize?: 128…4096 (default 1024: the pixels along the longer side of each face's texture)} each 3D asset's object as a mesh file in its format (assets.set3DFormat), named after the asset: USDA or USDZ, glTF 2.0 (one .gltf, its buffer embedded) or OBJ with its .mtl (whitespace and # in an OBJ's name become _). Every solid of the object (the fill's, each stroke's, a group's members') is a mesh with a material in the color it is painted; faces turned away from the viewer are included, at the object's 3D rotation, y up, about the point it turns about, in points (glTF: meters). The graphics mapped onto a plane or onto Extrude & Bevel's front or back cap (threeD.mapGraphic) are a PNG texture of that face: its color with the graphics drawn over it, flat and unlit, on a mesh of the face's own with texture coordinates; glTF embeds it, USDZ stores it after the layer, and OBJ and USDA write it beside them as <name>-texture-1.png… (whitespace, # and @ become _); a face that is not opaque keeps its opacity in the texture's alpha, and an OBJ also gets <name>-texture-1-opacity.png…, the alpha as gray levels for its map_d. Graphics on Revolve's side (in a group, the side of the member with the longest profile) are a texture of the side unrolled as the canvas lays it out, on a mesh of the side's triangles; its end caps and cut sides stay plain. Library surfaces keep their PBR maps and UV transforms in every format, the pictures embedded, stored or beside the file as above, each with a -texture-N number of its own (an OBJ's opacity pictures too), at most 128 MiB and outside glTF 536,870,912 pixels for one asset; what a format has no place for is drawn into a picture or left out, and warnings lists what changed. Files that would share a name get -2, -3…; an object with a hole that crosses its face's outline or another hole, or with more than 2,000,000 triangles, or textures of more than 67,108,864 pixels in one export, is refused → {files: [path…], warnings?: [text…]} (no folder: {files: [{name, dataBase64}]}, or with zip one zip as {name, dataBase64, files})",
             has_doc,
             export_3d
         ),
@@ -349,7 +349,8 @@ fn export_3d(s: &mut Session, p: &Value) -> Result<Value> {
         let parts =
             vectorcraft_render::effects::three_d_meshes_of_in(Some(d), nodes).map_err(|e| bad(C, format!("{what} can't be exported in 3D: {e}")))?;
         let pictures = textures(d, &parts, size, &mut pixels, &mut reads).map_err(|e| bad(C, format!("{what} can't be exported in 3D: {e}")))?;
-        let images = image_maps(&pictures);
+        let library = LibrarySurfaces::new(d, format, &parts, &pictures).map_err(|e| bad(C, format!("{what} can't be exported in 3D: {e}")))?;
+        let images = library.as_ref().map_or_else(|| image_maps(&pictures), LibrarySurfaces::image_maps);
         let base = Some(safe_file_name(&a.name)).filter(|b| !b.is_empty()).unwrap_or_else(|| "Asset".into());
         let mut stem = base.clone();
         let mut k = 1;
@@ -361,7 +362,7 @@ fn export_3d(s: &mut Session, p: &Value) -> Result<Value> {
             k += 1;
             stem = format!("{base}-{k}");
         }
-        let (made, warnings) = mesh_files_in(d, &stem, format, &parts, &pictures).map_err(|e| bad(C, e))?;
+        let (made, warnings) = mesh_files_in(&stem, format, &parts, &pictures, library).map_err(|e| bad(C, e))?;
         material_warnings.extend(warnings);
         taken.extend(made.iter().map(|(n, _)| n.to_lowercase()));
         files.extend(made);

@@ -22,6 +22,8 @@ fn wrap(mode: MaterialWrap) -> Wrap {
 struct Export<'a> {
     doc: &'a Document,
     preset: &'a MaterialPreset,
+    /// The material format the warnings name.
+    format: &'static str,
     scene: Scene,
     bytes: usize,
     warnings: Vec<String>,
@@ -114,7 +116,8 @@ impl Export<'_> {
     fn normal(&mut self) -> ReadResult<Option<TextureRef>> {
         if let Some(image) = self.load(Role::Normal)? {
             if self.preset.surface.maps.contains_key(&Role::Height) {
-                self.warnings.push("The glTF material carries its normal map; keep the texture-set package for the separate height map.".into());
+                self.warnings
+                    .push(format!("The {} material carries its normal map; keep the texture-set package for the separate height map.", self.format));
             }
             return Ok(Some(self.texture("Normal", image)?));
         }
@@ -145,7 +148,7 @@ impl Export<'_> {
         let image = RgbaImage::from_fn(w, h, |x, y| {
             image::Rgba(normal.get(i64::from(x), i64::from(y), false).map(|p| (p.clamp(0.0, 1.0) * 255.0).round() as u8))
         });
-        self.warnings.push("The height map was converted to a tangent-space normal map for glTF.".into());
+        self.warnings.push(format!("The height map was converted to a tangent-space normal map for {}.", self.format));
         Ok(Some(self.texture("Normal", image)?))
     }
 }
@@ -158,7 +161,9 @@ fn dimensions(images: &[Option<&RgbaImage>]) -> (u32, u32) {
     ((f64::from(w) * scale).round().max(1.0) as u32, (f64::from(h) * scale).round().max(1.0) as u32)
 }
 
-fn resize(image: Option<RgbaImage>, w: u32, h: u32, default: [u8; 4], surface: &SurfaceMaterial, role: Role) -> ReadResult<RgbaImage> {
+/// `image` filtered to `w` × `h` pixels, at most 4096 along a side; `default` everywhere without one.
+/// Color maps are in sRGB.
+pub(crate) fn resize(image: Option<RgbaImage>, w: u32, h: u32, default: [u8; 4], surface: &SurfaceMaterial, role: Role) -> ReadResult<RgbaImage> {
     let Some(image) = image else { return Ok(RgbaImage::from_pixel(w, h, image::Rgba(default))) };
     if image.dimensions() == (w, h) {
         return Ok(image);
@@ -177,10 +182,15 @@ fn resize(image: Option<RgbaImage>, w: u32, h: u32, default: [u8; 4], surface: &
     }))
 }
 
-/// A material with its glTF texture images, reused by material and 3D-object export.
-pub(crate) fn surface_material(doc: &Document, preset: &MaterialPreset) -> ReadResult<(craft_mesh::Material, Vec<craft_mesh::Image>, Vec<String>)> {
+/// A material with its glTF texture images, reused by material and 3D-object export. The warnings
+/// name `format`, the format the material is written in. Each image belongs to one texture.
+pub(crate) fn surface_material(
+    doc: &Document,
+    preset: &MaterialPreset,
+    format: &'static str,
+) -> ReadResult<(craft_mesh::Material, Vec<craft_mesh::Image>, Vec<String>)> {
     let s = &preset.surface;
-    let mut export = Export { doc, preset, scene: Scene::default(), bytes: 0, warnings: vec![] };
+    let mut export = Export { doc, preset, format, scene: Scene::default(), bytes: 0, warnings: vec![] };
     let (base_color_texture, transparent) = export.base()?;
     let base_color = s.base_color.unwrap_or([1.0; 4]);
     let alpha_mode = match s.alpha {
@@ -212,7 +222,7 @@ pub(crate) fn surface_material(doc: &Document, preset: &MaterialPreset) -> ReadR
 }
 
 pub(super) fn export(doc: &Document, preset: &MaterialPreset, json_file: bool) -> ReadResult<Exported> {
-    let (material, images, warnings) = surface_material(doc, preset)?;
+    let (material, images, warnings) = surface_material(doc, preset, "glTF")?;
     let scene = Scene { materials: vec![material], images, ..Default::default() };
     Ok(Exported { bytes: encode_scene(&scene, json_file)?, warnings })
 }

@@ -4,7 +4,7 @@ use vectorcraft_render::effects::{Mesh, MeshPart, SolidMesh};
 use super::*;
 
 /// A 10 × 10 square facing the viewer: two triangles, each with corners of its own.
-fn square(color: [f32; 4]) -> SolidMesh {
+pub(super) fn square(color: [f32; 4]) -> SolidMesh {
     let [a, b, c, d] = [[-5.0, -5.0, 0.0], [5.0, -5.0, 0.0], [5.0, 5.0, 0.0], [-5.0, 5.0, 0.0]];
     let mesh = Mesh {
         positions: vec![a, b, c, a, c, d],
@@ -19,7 +19,7 @@ fn square(color: [f32; 4]) -> SolidMesh {
 const RED: [f32; 4] = [1.0, 0.0, 0.0, 1.0];
 const BLUE: [f32; 4] = [0.0, 0.0, 1.0, 0.5];
 
-fn text(files: &[(String, Vec<u8>)], name: &str) -> String {
+pub(super) fn text(files: &[(String, Vec<u8>)], name: &str) -> String {
     let (_, bytes) = files.iter().find(|(n, _)| n == name).unwrap_or_else(|| panic!("no {name}"));
     String::from_utf8(bytes.clone()).unwrap()
 }

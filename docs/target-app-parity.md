@@ -1019,8 +1019,6 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 - Render Settings › Rendered falls back to shaded faces for gradients, patterns, mapped graphics and group masks;
 
-- objects with a library material export only as glTF (OBJ, USDA and USDZ are refused);
-
 - paint in 3D export: gradient stops are averaged, pattern paint is replaced with gray, and graphics mapped onto the sides of Extrude & Bevel objects and Map Art on the Classic effects are left out of Export 3D Object;
 
 - concave or crossing solids can overlap wrongly in the shaded view
