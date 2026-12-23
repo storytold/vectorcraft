@@ -329,6 +329,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &Context) {
         let dialog = host.get_mut_by_id::<CompareFontsDialog>(dialog_id(CMD))?;
         if !Arc::ptr_eq(&dialog.library, library) {
             dialog.library = Arc::clone(library);
+            library.keep_known_sets(&mut dialog.filters.sets);
             ctx.request_repaint();
         }
         dialog.font_change()

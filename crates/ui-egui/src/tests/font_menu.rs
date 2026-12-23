@@ -527,7 +527,7 @@ fn an_empty_collection_of_the_font_library_gives_its_own_reason() {
 }
 
 /// The font lists of Compare Fonts and of the Dimension Tool Options offer the library's filters too, also those of a
-/// library that was read after the dialog opened.
+/// library that was read after the dialog opened. The filter of a collection the library no longer has is turned off.
 #[test]
 fn the_font_lists_of_the_dialogs_offer_the_font_library() {
     use super::panel_harness::Panel;
@@ -545,13 +545,22 @@ fn the_font_lists_of_the_dialogs_offer_the_font_library() {
         panel.frame();
         panel.click_role(field, Role::COMBO_BOX);
         assert!(!panel.shows("Font Library"), "{command}: no library");
-        let library = crate::font_library::library_of(None, &[("Headings", &["Source Serif 4"])], &[]);
-        panel.app().font_library.set_fonts(library);
+        let library = || crate::font_library::library_of(None, &[("Headings", &["Source Serif 4"])], &[]);
+        panel.app().font_library.set_fonts(library());
         panel.frame();
         panel.click("Font Library");
         panel.click("Headings");
         let listed = ["Inter", "Source Serif 4"].map(|family| panel.shows(&format!("Favorite {family}")));
         assert_eq!(listed, [false, true], "{command}");
+        let chosen = |panel: &Panel| panel.value_role("Font Library", Role::COMBO_BOX);
+        assert_eq!(chosen(&panel).as_deref(), Some("Headings"), "{command}");
+        // The collection is deleted, and one with its key comes later: the filter does not come back with it.
+        for fonts in [crate::font_library::library_of(None, &[], &[("Client", &["Inter"])]), library()] {
+            panel.app().font_library.set_fonts(fonts);
+            panel.frame();
+            panel.frame();
+            assert_ne!(chosen(&panel).as_deref(), Some("Headings"), "{command}: the filter is off");
+        }
     }
 }
 

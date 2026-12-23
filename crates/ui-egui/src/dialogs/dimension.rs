@@ -399,6 +399,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
             }
             if !Arc::ptr_eq(&dialog.library, library) {
                 dialog.library = Arc::clone(library);
+                library.keep_known_sets(&mut dialog.filters.sets);
                 ctx.request_repaint();
             }
             let document = dialog.document;

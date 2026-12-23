@@ -207,6 +207,7 @@ impl Runtime {
             return;
         }
         let State::Idle(mut reader) = std::mem::replace(&mut self.reading.state, State::Off) else { return };
+        let place = reader.place.clone();
         self.reading.looked_at = Some(now);
         let (tx, done) = channel();
         let (ctx, catalog) = (ctx.clone(), Arc::clone(catalog));
@@ -220,10 +221,11 @@ impl Runtime {
                 ctx.request_repaint();
             }
         });
-        // Without a thread the library stays as last read.
-        if thread.is_ok() {
-            self.reading.state = State::Looking(done);
-        }
+        self.reading.state = match thread {
+            Ok(_) => State::Looking(done),
+            // Without a thread the library stays as last read, and the next look tries again with a new reader.
+            Err(_) => State::Idle(Box::new(Reader::new(place))),
+        };
     }
 
     /// Takes in what a look left. An equal library keeps the one shown, so nothing that follows it draws again.
