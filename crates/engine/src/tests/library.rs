@@ -797,6 +797,109 @@ fn a_library_that_cannot_be_saved_makes_no_swatch() {
     assert_eq!(names, ["Gray"]);
 }
 
+/// A library file that is in place is saved, also when its folder can't be flushed afterwards: the
+/// swatch is made, and the session's libraries are those the files hold.
+#[cfg(unix)]
+#[test]
+fn a_library_whose_folder_cannot_be_flushed_is_saved() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = vectorcraft_testkit::TempDir::new("library-unflushed");
+    let mut s = session();
+    s.libraries.set_dir(Some(dir.to_string_lossy().to_string()));
+    let lib = run(&mut s, "library.create", json!({"name": "Kept"}))["id"].clone();
+    let mode = |mode| std::fs::set_permissions(&*dir, std::fs::Permissions::from_mode(mode)).unwrap();
+    // Files can be written in the folder, but only an account that may read anything (root) can
+    // open it to flush it.
+    mode(0o300);
+    let added = s.execute("swatch.new", &json!({"name": "Sky", "color": "#336699", "addToLibrary": lib}));
+    let made = s.execute("swatch.new", &json!({"name": "Sea", "color": "#003366", "newLibrary": "Client"}));
+    mode(0o700);
+    assert_eq!(added.unwrap()["library"]["items"][0]["name"], "Sky");
+    assert_eq!(made.unwrap()["library"]["items"][0]["name"], "Sea");
+    for name in ["Sky", "Sea"] {
+        assert!(s.doc().unwrap().doc.swatch(name).is_some(), "{name}");
+    }
+    let mut later = Session::new();
+    later.libraries.set_dir(Some(dir.to_string_lossy().to_string()));
+    let held: Vec<(&str, &str)> = later.libraries.all().iter().map(|(_, l)| (l.name.as_str(), l.colors[0].name.as_str())).collect();
+    assert_eq!(held, [("Client", "Sea"), ("Kept", "Sky")]);
+    assert_eq!(later.libraries.all(), s.libraries.all());
+}
+
+/// Puts copies of `other` before `items`, up to as many as a library may hold.
+fn fill_up<T: Clone>(items: &mut Vec<T>, other: T) {
+    let mut all = vec![other; 10_000 - items.len()];
+    all.append(items);
+    *items = all;
+}
+
+/// A library that holds as many items of a kind as it may still finds one it has, for `swatch.new`
+/// and `library.add`. It refuses a new one, and no swatch is made for it.
+#[test]
+fn a_full_library_finds_the_items_it_has_and_refuses_new_ones() {
+    let mut s = session();
+    let dot = run(&mut s, "shape.ellipse", json!({"x": 0, "y": 0, "width": 10, "height": 10}))["id"].clone();
+    make_pattern(&mut s, &dot, "Dots");
+    let square = run(&mut s, "shape.rectangle", json!({"x": 20, "y": 20, "width": 30, "height": 30}))["id"].clone();
+    let t = run(&mut s, "text.create", json!({"x": 10, "y": 50, "text": "Heading", "size": 31}))["id"].clone();
+    run(&mut s, "select.set", json!({"ids": [t]}));
+    let ramp = json!({"stops": [{"offset": 0, "color": "#ffcc00"}, {"offset": 1, "color": "#cc3300"}]});
+    let steps = [
+        ("swatch.new", "addToLibrary", json!({"name": "Sky", "color": "#336699"})),
+        ("swatch.new", "addToLibrary", json!({"name": "Dusk", "gradient": ramp})),
+        ("swatch.new", "addToLibrary", json!({"name": "Spots", "pattern": "Dots"})),
+        ("library.add", "library", json!({"kind": "graphic", "ids": [square]})),
+        ("library.add", "library", json!({"kind": "charStyle"})),
+        ("library.add", "library", json!({"kind": "paraStyle"})),
+    ];
+    // Whether the library had the item already.
+    let add_to = |s: &mut Session, lib: &Value, (id, key, p): &(&str, &str, Value)| {
+        let mut p = p.clone();
+        p[*key] = lib.clone();
+        s.execute(id, &p).map(|r| if *id == "swatch.new" { r["library"]["items"][0]["existing"].clone() } else { r["existing"].clone() })
+    };
+    let id = run(&mut s, "library.create", json!({"name": "Full"}))["id"].clone();
+    for step in &steps {
+        assert_eq!(add_to(&mut s, &id, step).unwrap(), false, "{step:?}");
+    }
+
+    let has = s.libraries.get(id.as_str().unwrap()).unwrap().clone();
+    let mut full = has.clone();
+    let mut color = has.colors[0].clone();
+    (color.name, color.color) = ("Other".into(), vectorcraft_color::Color::BLACK);
+    fill_up(&mut full.colors, color);
+    let mut gradient = has.gradients[0].clone();
+    (gradient.name, gradient.gradient.angle) = ("Other".into(), 90.0);
+    fill_up(&mut full.gradients, gradient);
+    let mut pattern = has.patterns[0].clone();
+    (pattern.name, pattern.data, pattern.thumbnail) = ("Other".into(), String::new(), String::new());
+    fill_up(&mut full.patterns, pattern);
+    let mut graphic = has.graphics[0].clone();
+    (graphic.name, graphic.id, graphic.data, graphic.thumbnail) = ("Other".into(), "other".into(), String::new(), String::new());
+    fill_up(&mut full.graphics, graphic);
+    let style = vectorcraft_doc::TextStyleDef { name: "Other".into(), attrs: Default::default() };
+    fill_up(&mut full.char_styles, style.clone());
+    fill_up(&mut full.para_styles, style);
+    // The same with another item in place of the one it had.
+    let mut others = full.clone();
+    others.colors[9_999] = others.colors[0].clone();
+    others.gradients[9_999] = others.gradients[0].clone();
+    others.patterns[9_999] = others.patterns[0].clone();
+    others.graphics[9_999] = others.graphics[0].clone();
+    others.char_styles[9_999] = others.char_styles[0].clone();
+    others.para_styles[9_999] = others.para_styles[0].clone();
+    let [full, others] =
+        [full, others].map(|lib| run(&mut s, "library.import", json!({"data": serde_json::to_string(&lib).unwrap()}))["id"].clone());
+
+    for step in &steps {
+        assert_eq!(add_to(&mut s, &full, step).unwrap(), true, "{step:?}");
+        let swatches = s.doc().unwrap().doc.swatches.len();
+        let e = add_to(&mut s, &others, step).unwrap_err().to_string();
+        assert!(e.contains("the library holds 10000 items of this kind already"), "{step:?}: {e}");
+        assert_eq!(s.doc().unwrap().doc.swatches.len(), swatches, "{step:?}");
+    }
+}
+
 /// Saved steps make the swatch without the library: an action records neither param, also in a
 /// batch, and a journal entry that has one plays where the library is missing and adds to none.
 #[test]

@@ -289,7 +289,8 @@ impl Libraries {
     }
 
     /// Write library `id` to its file (nothing to do without a folder). The folder is the app's
-    /// own and ids are safe file names: automation roots don't apply ([`crate::file_access`]).
+    /// own and ids are safe file names: automation roots don't apply ([`crate::file_access`]). An
+    /// error means the file does not hold the library as it is now.
     fn save(&self, id: &str) -> Result<()> {
         let (Some(path), Some(lib)) = (self.path(id), self.get(id)) else { return Ok(()) };
         let bytes = serde_json::to_vec(lib).map_err(|e| EngineError::Other(e.to_string()))?;
@@ -297,7 +298,7 @@ impl Libraries {
             if let Some(dir) = self.dir.as_deref() {
                 super::fileio::create_dir(dir)?;
             }
-            super::fileio::write_file(&path, &bytes)
+            super::fileio::write_placed_file(&path, &bytes)
         })
     }
 
@@ -966,17 +967,17 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// `item` added to `lib` where `place` says, called `given` (else its own name), made unique →
 /// `{name, id?, existing, group?}`. An item with the same contents is kept as it is and reported
-/// as `existing`.
+/// as `existing`, also in a library that holds [`MAX_ITEMS`] of its kind; a new one is refused there.
 fn put_item(lib: &mut Library, item: Item, given: Option<&str>, place: &Placement, cmd: &str) -> Result<Value> {
     let kind = item.kind();
     let full = |n: usize| if n >= MAX_ITEMS { Err(bad(cmd, format!("the library holds {MAX_ITEMS} items of this kind already"))) } else { Ok(()) };
     let named = |own: String| given.map_or(own, str::to_string);
     let (key, mut v) = match item {
         Item::Graphic(mut g) => {
-            full(lib.graphics.len())?;
             if let Some(old) = lib.graphics.iter().find(|o| o.data == g.data) {
                 return Ok(json!({ "name": old.name, "id": old.id, "existing": true }));
             }
+            full(lib.graphics.len())?;
             g.name = unique(&named(g.name), |n| lib.graphics.iter().any(|o| o.name == n));
             // Ids are `graphic`, `graphic-2`…: taken ones are looked for as they are kept.
             g.id = unique("graphic", |n| lib.graphics.iter().any(|o| o.id == n.replace(' ', "-"))).replace(' ', "-");
@@ -985,31 +986,31 @@ fn put_item(lib: &mut Library, item: Item, given: Option<&str>, place: &Placemen
             (key, v)
         }
         Item::Color(NewColor { name, color, spot, tint }) => {
-            full(lib.colors.len())?;
             // A spot colour is its ink: one of another ink (or a process colour) is another item.
             if let Some(old) = lib.colors.iter().find(|o| o.color == color && o.spot == spot && o.tint == tint) {
                 return Ok(json!({ "name": old.name, "existing": true }));
             }
+            full(lib.colors.len())?;
             let name = unique(&named(name), |n| lib.colors.iter().any(|o| o.name == n));
             lib.colors.push(LibraryColor { name: name.clone(), color, spot, tint });
             let v = json!({ "name": name, "existing": false });
             (name, v)
         }
         Item::Gradient(mut g) => {
-            full(lib.gradients.len())?;
             if let Some(old) = lib.gradients.iter().find(|o| o.gradient == g.gradient) {
                 return Ok(json!({ "name": old.name, "existing": true }));
             }
+            full(lib.gradients.len())?;
             g.name = unique(&named(g.name), |n| lib.gradients.iter().any(|o| o.name == n));
             let (key, v) = (g.name.clone(), json!({ "name": g.name, "existing": false }));
             lib.gradients.push(g);
             (key, v)
         }
         Item::Pattern(mut pat, doc) => {
-            full(lib.patterns.len())?;
             if let Some(old) = lib.patterns.iter().find(|o| same_pattern(o, &pat, &doc)) {
                 return Ok(json!({ "name": old.name, "existing": true }));
             }
+            full(lib.patterns.len())?;
             pat.name = unique(&named(pat.name), |n| lib.patterns.iter().any(|o| o.name == n));
             let (key, v) = (pat.name.clone(), json!({ "name": pat.name, "existing": false }));
             lib.patterns.push(pat);
@@ -1017,10 +1018,10 @@ fn put_item(lib: &mut Library, item: Item, given: Option<&str>, place: &Placemen
         }
         Item::Style(para, attrs) => {
             let list = if para { &mut lib.para_styles } else { &mut lib.char_styles };
-            full(list.len())?;
             if let Some(old) = list.iter().find(|o| o.attrs == attrs) {
                 return Ok(json!({ "name": old.name, "existing": true }));
             }
+            full(list.len())?;
             let name = unique(&named(style_name(&attrs, para)), |n| list.iter().any(|o| o.name == n));
             list.push(TextStyleDef { name: name.clone(), attrs });
             let v = json!({ "name": name, "existing": false });
@@ -1129,7 +1130,7 @@ impl Item {
             Self::Graphic(_) => ItemKind::Graphic,
             Self::Color(_) => ItemKind::Color,
             Self::Gradient(_) => ItemKind::Gradient,
-            Self::Pattern(_) => ItemKind::Pattern,
+            Self::Pattern(..) => ItemKind::Pattern,
             Self::Style(true, _) => ItemKind::ParaStyle,
             Self::Style(false, _) => ItemKind::CharStyle,
         }
