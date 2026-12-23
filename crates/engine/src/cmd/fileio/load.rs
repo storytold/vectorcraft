@@ -1672,14 +1672,20 @@ pub fn open_read(s: &mut Session, mut file: ReadFile) -> Result<Value> {
     Ok(r)
 }
 
-/// Load fonts next to the file when enabled and measure its type in the available fonts. A
-/// cancellation during the font search leaves `loaded` unchanged.
+/// Load fonts next to the file when enabled and measure its type in the available fonts, leaving out
+/// the composite fonts it can't use. A cancellation during the font search leaves the type and the
+/// warnings of `loaded` unchanged.
 fn finish_type(loaded: &mut Loaded, path: Option<&str>, use_fonts: bool) -> Result<Option<crate::cmd::documentfonts::Loaded>> {
+    let db = FontDb::global();
+    // The composite fonts the document opens with, not those of the document still in front, which can
+    // be named like this one's fonts.
+    crate::cmd::compositefonts::filter_loaded(&mut loaded.doc);
+    let _composites = db.lend_document_composite_fonts(&loaded.doc.composite_fonts);
     let fonts = use_fonts.then(|| crate::cmd::documentfonts::load(&loaded.doc, path)).flatten();
     vectorcraft_doc::cancel::check()?;
     let fonts_loaded = fonts.as_ref().is_some_and(|(held, _, _)| held.is_some());
     if fonts_loaded {
-        vectorcraft_text::FontDb::global().refresh_unavailable_notes(&mut loaded.warnings, &loaded.doc);
+        db.refresh_unavailable_notes(&mut loaded.warnings, &loaded.doc);
     }
     for note in Session::refresh_text_bounds_after_font_load(&mut loaded.doc, fonts_loaded) {
         if !loaded.warnings.contains(&note) {
@@ -2533,6 +2539,36 @@ mod document_font_tests {
         file.finish_read().unwrap();
         assert!(!file.read_left());
         assert!(file.document_fonts.as_ref().is_some_and(|(held, _, _)| held.is_some()), "the fonts were looked for again");
+    }
+
+    /// Once the fonts next to a file load, the note on its missing fonts still names one that only the
+    /// document in front has, as a composite font.
+    #[test]
+    fn a_composite_font_of_the_document_in_front_is_still_missing_in_the_file_read() {
+        use vectorcraft_text::MISSING_FONTS_NOTE;
+
+        let dir = vectorcraft_testkit::TempDir::new("beside-composite-note");
+        std::fs::create_dir(dir.join("Fonts")).unwrap();
+        let (beside, composite) = ("Beside Noted Sans", "Beside Noted Composite");
+        let font = vectorcraft_text::test_fonts::named_copy(true, (beside, "Regular", "Version 1.000", "BesideNotedSans-Regular")).unwrap();
+        std::fs::write(dir.join("Fonts").join("Noted.ttf"), font).unwrap();
+        let mut front = Session::new();
+        front.execute("file.new", &json!({})).unwrap();
+        let fonts = json!([{"name": composite, "parts": {"kanji": {"font": "Source Sans 3"}}}]);
+        front.execute("type.compositeFonts.set", &json!({"fonts": fonts})).unwrap();
+        assert!(FontDb::global().composite_font(composite).is_some(), "CONTROL: the composite font is in use");
+
+        let text = |y, family| format!(r#"<text x="10" y="{y}" font-family="{family}">Type</text>"#);
+        let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300">{}{}</svg>"#, text(50, beside), text(90, composite));
+        let path = dir.join("art.svg").to_string_lossy().into_owned();
+        let mut file = read_for_open("art.svg", svg.as_bytes(), Some(path), &json!({"loadDocumentFonts": false}), true, false).unwrap();
+        // An importer's note, from before the fonts next to the file load.
+        file.loaded.warnings = vec![format!("{MISSING_FONTS_NOTE}: {beside}, {composite}")];
+        file.opts.load_document_fonts = true;
+        file.type_left = true;
+        file.finish_read().unwrap();
+        assert!(file.document_fonts.as_ref().is_some_and(|(held, _, _)| held.is_some()), "the font next to the file loaded");
+        assert_eq!(file.loaded.warnings, [format!("{MISSING_FONTS_NOTE}: {composite}")]);
     }
 
     #[test]

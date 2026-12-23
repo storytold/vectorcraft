@@ -265,6 +265,8 @@ impl Search {
     /// Search `folder` for the fonts `d` lacks, using this computer's rules when `rules` is `None`.
     fn new(d: &Document, folder: PathBuf, rules: Option<Rules>) -> Self {
         let db = FontDb::global();
+        // The document in front can have a composite font named like one of these fonts.
+        let _composites = db.lend_document_composite_fonts(&d.composite_fonts);
         let mut used: BTreeMap<(String, String), BTreeSet<Option<String>>> = BTreeMap::new();
         for (family, style, version) in used_fonts(d) {
             if fontfiles::is_listed(&family, &style) {
@@ -563,6 +565,8 @@ pub(crate) fn snapshot_every_font(st: &DocState) -> Option<Arc<DocumentFonts>> {
 /// set, a face of the same family and style suffices unless the type names the drawn version.
 fn drawn_document_faces(st: &DocState, prefer_own: bool, eligible: impl Fn(u32) -> bool) -> HashSet<u32> {
     let db = FontDb::global();
+    // A document in the back is drawn in its own composite fonts, not in those of the one in front.
+    let _composites = db.lend_document_composite_fonts(&st.doc.composite_fonts);
     let own = st.document_fonts.as_ref().map(|held| db.document_faces_of(held.user)).unwrap_or_default();
     let has_own = |face: &FontFace| own.iter().any(|f| f.family.eq_ignore_ascii_case(&face.family) && f.style.eq_ignore_ascii_case(&face.style));
     used_fonts(&st.doc)
@@ -663,6 +667,41 @@ mod tests {
         assert!(FontDb::global().has_family(family), "the snapshot still uses the font");
         drop(snapshot);
         assert!(!FontDb::global().has_family(family), "the snapshot released the font");
+    }
+
+    /// The document in front can have a composite font named like the font next to another document:
+    /// that document still finds its font, lists it as its own, and keeps it when the document it
+    /// came with closes.
+    #[test]
+    fn a_composite_font_of_the_document_in_front_leaves_the_others_their_fonts() {
+        let dir = vectorcraft_testkit::TempDir::new("document-font-composite-name");
+        std::fs::create_dir(dir.join("Fonts")).unwrap();
+        let family = "Beside Composite Name Sans";
+        let names = (family, "Regular", "Version 1.000", "BesideCompositeName-Regular");
+        std::fs::write(dir.join("Fonts").join("Name.ttf"), vectorcraft_text::test_fonts::named_copy(false, names).unwrap()).unwrap();
+        let path = dir.join("doc.vectorcraft");
+        let mut s = Session::new();
+        for _ in 0..2 {
+            s.execute("file.new", &json!({})).unwrap();
+            s.execute("text.create", &json!({"x": 10, "y": 40, "text": "Type", "font": family})).unwrap();
+        }
+        s.execute("file.new", &json!({})).unwrap();
+        let composite = json!({"name": family, "parts": {"kanji": {"font": "Source Sans 3"}}});
+        s.execute("type.compositeFonts.set", &json!({"fonts": [composite]})).unwrap();
+        assert!(FontDb::global().composite_font(family).is_some(), "CONTROL: the composite font is in use");
+
+        let (held, _, notes) = load(&s.docs[0].doc, path.to_str()).unwrap();
+        assert_eq!(notes, Vec::<String>::new());
+        let listed = |held: Option<&Arc<DocumentFonts>>| -> Vec<_> {
+            fonts_of(held).into_iter().map(|f| (f.family, f.file.file_name().map(|n| n.to_os_string()), f.drawn_from)).collect()
+        };
+        let own = [(family.to_string(), Some("Name.ttf".into()), None)];
+        assert_eq!(listed(held.as_ref()), own, "found next to the document and drawn from there");
+        s.docs[0].document_fonts = held;
+
+        assert!(s.docs[1].document_fonts.is_none());
+        assert!(s.close_document(0));
+        assert_eq!(listed(s.docs[0].document_fonts.as_ref()), own, "kept by the document in the back that is drawn in it");
     }
 
     #[test]

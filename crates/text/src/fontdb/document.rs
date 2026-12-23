@@ -259,8 +259,9 @@ impl FontDb {
         let mut out: Vec<DocumentFont> = own
             .iter()
             .map(|(f, file)| {
-                // Another version of the font that is the document's own too is no other document's.
-                let drawn = self.face(&f.family, &f.style).filter(|d| own.iter().all(|(o, _)| o.id != d.id));
+                // Another version of the font that is the document's own too is no other document's. A
+                // composite font of the name is not a file the font is drawn from.
+                let drawn = self.installed_face(&f.family, &f.style).filter(|d| own.iter().all(|(o, _)| o.id != d.id));
                 DocumentFont {
                     family: f.family.clone(),
                     style: f.style.clone(),

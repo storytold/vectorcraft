@@ -397,7 +397,7 @@ impl FontDb {
     /// [`Self::face`] of a loaded or installed font, also when a composite font has its name. A
     /// composite font's base is looked up here once, so one named like [`FALLBACK_FAMILY`], which
     /// a part set in a composite font stands for, can't lead back to itself.
-    fn installed_face(&self, family: &str, style: &str) -> Option<Arc<FontFace>> {
+    pub(super) fn installed_face(&self, family: &str, style: &str) -> Option<Arc<FontFace>> {
         let (family, style) = self.canonical(family, style);
         let (family, style) = (family.as_str(), style.as_str());
         let found = self.named_face(family, style);
