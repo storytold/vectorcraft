@@ -1582,6 +1582,9 @@ pub(crate) fn floating_size(panel: &str) -> egui::Vec2 {
         // Tall enough to show the CMYK sliders and the room of a full list of Recent Colors.
         "color" => egui::vec2(260.0, 440.0),
         crate::addons::packaging::preview::ID => egui::vec2(520.0, 440.0),
+        // Tall enough to show its asset list and, in the lower half it gives them, the export settings of a 3D asset
+        // above the Export button. A shorter dock area caps the window at its height.
+        crate::panels::asset_export::ID => egui::vec2(320.0, 600.0),
         _ => egui::vec2(260.0, 360.0),
     }
 }
