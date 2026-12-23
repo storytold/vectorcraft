@@ -33,6 +33,7 @@
 
 use craft_geom::{Anchor, BezPath, Point, Vec2};
 use serde_json::json;
+use vectorcraft_doc::hit::{HitKind, HitOptions, ancestor_clips_contain, hit_test, leaves_at};
 use vectorcraft_doc::{AnchorRef, NodeId, NodeKind, Selection};
 
 use crate::direct::hit_handle_over;
@@ -135,8 +136,16 @@ pub(crate) fn active_path(cx: &ToolContext) -> Option<(NodeId, usize, Point, Poi
     Some((path_node.id, si, first, last.p, last.h_out))
 }
 
-/// Checks if an editable endpoint on path `id` lies within `tol` of point `p`, returning the endpoint info and distance.
-fn endpoint_on(cx: &ToolContext, id: NodeId, p: Point, tol: f64, except: Option<(NodeId, usize)>) -> Option<((NodeId, usize, bool), f64)> {
+/// Checks if an editable endpoint on path `id` that `skip` does not pass over lies within `tol` of point `p`,
+/// returning the endpoint info and distance.
+fn endpoint_on(
+    cx: &ToolContext,
+    id: NodeId,
+    p: Point,
+    tol: f64,
+    except: Option<(NodeId, usize)>,
+    skip: &dyn Fn(Point) -> bool,
+) -> Option<((NodeId, usize, bool), f64)> {
     if !cx.doc.is_editable(id) || cx.doc.node(id).is_some_and(|n| matches!(&n.kind, NodeKind::Path { guide: true, .. })) {
         return None;
     }
@@ -148,12 +157,17 @@ fn endpoint_on(cx: &ToolContext, id: NodeId, p: Point, tol: f64, except: Option<
         }
         let first = sp.anchors.first().map(|a| a.p);
         let Some(last) = sp.anchors.last().map(|a| a.p) else { continue };
-        if let Some(end) = pick_endpoint(first, last, p, tol, Endpoint::Last) {
-            let pt = match end {
-                Endpoint::First => first.unwrap_or(last),
-                Endpoint::Last => last,
-            };
-            let dist = p.distance(pt);
+        let at = |end: Endpoint| match end {
+            Endpoint::First => first.unwrap_or(last),
+            Endpoint::Last => last,
+        };
+        // The nearer end, or the other one where the nearer is skipped.
+        let ends = pick_endpoint(first, last, p, tol, Endpoint::Last).map(|end| match end {
+            Endpoint::First => [Endpoint::First, Endpoint::Last],
+            Endpoint::Last => [Endpoint::Last, Endpoint::First],
+        });
+        if let Some(end) = ends.into_iter().flatten().find(|end| p.distance(at(*end)) <= tol && !skip(at(*end))) {
+            let dist = p.distance(at(end));
             if best.as_ref().is_none_or(|(_, d)| dist < *d) {
                 best = Some(((id, si, end == Endpoint::First), dist));
             }
@@ -173,7 +187,7 @@ pub(crate) fn open_end_at(cx: &ToolContext, p: Point, tol: f64, except: Option<(
     let siblings = around.and_then(|n| n.children()).into_iter().flatten().map(|c| c.id);
     let siblings = siblings.filter(|id| crate::in_isolation(cx.doc, cx.isolation, *id));
     for id in shown_paths(cx).into_iter().chain(siblings) {
-        if let Some(cand) = endpoint_on(cx, id, p, tol, except)
+        if let Some(cand) = endpoint_on(cx, id, p, tol, except, &|_| false)
             && best.as_ref().is_none_or(|(_, d)| cand.1 < *d)
         {
             best = Some(cand);
@@ -183,32 +197,76 @@ pub(crate) fn open_end_at(cx: &ToolContext, p: Point, tol: f64, except: Option<(
     if best.is_some() && except.is_none() {
         return best.map(|(res, _)| res);
     }
-    // 2. Hit-tested object (clicked directly on an unselected path, group, or compound path), below
+    // 2. Hit-tested objects (clicked directly on an unselected path, group, or compound path), below
     // the path being drawn, whose fill can cover the other path's end. Step 1 has looked at that path
-    // and at its compound path.
-    let skip = |id: NodeId| Some(id) == drawn || around.is_some_and(|n| n.id == id);
-    if let Some(hit) = vectorcraft_doc::hit::hit_test_below(cx.doc, p, cx.hit_options(), &skip) {
-        let leaf = hit.leaf;
-        if cx.doc.is_editable(leaf) {
-            if let Some(cand) = endpoint_on(cx, leaf, p, tol, except)
-                && best.as_ref().is_none_or(|(_, d)| cand.1 < *d)
-            {
+    // and at its compound path. To go on from a path, only the topmost object counts. To join, the
+    // nearest end of all the objects under `p` does, except one that is hidden.
+    let passed = |id: NodeId| Some(id) == drawn || around.is_some_and(|n| n.id == id);
+    let under: Vec<NodeId> = if except.is_none() {
+        hit_test(cx.doc, p, cx.hit_options()).map(|h| h.leaf).into_iter().collect()
+    } else if may_have_end_near(cx, p, tol, except) {
+        leaves_at(cx.doc, p, cx.hit_options()).into_iter().map(|h| h.leaf).filter(|id| !passed(*id)).collect()
+    } else {
+        // The usual hover, with no other end near, needs no hit test of the stack.
+        vec![]
+    };
+    for leaf in under {
+        let members = match cx.doc.node(leaf).map(|n| &n.kind) {
+            Some(NodeKind::Compound { children, .. }) => children.as_slice(),
+            _ => &[],
+        };
+        for id in std::iter::once(leaf).chain(members.iter().map(|c| c.id)) {
+            let nearest = best.map(|(_, d)| d);
+            // An end no nearer than the one found needs no look at what covers it.
+            let skip = |end: Point| nearest.is_some_and(|d| p.distance(end) >= d) || except.is_some() && end_hidden(cx, id, leaf, end, &passed);
+            if let Some(cand) = endpoint_on(cx, id, p, tol, except, &skip) {
                 best = Some(cand);
-            }
-            if let Some(n) = cx.doc.node(leaf)
-                && let NodeKind::Compound { children, .. } = &n.kind
-            {
-                for c in children {
-                    if let Some(cand) = endpoint_on(cx, c.id, p, tol, except)
-                        && best.as_ref().is_none_or(|(_, d)| cand.1 < *d)
-                    {
-                        best = Some(cand);
-                    }
-                }
             }
         }
     }
     best.map(|(res, _)| res)
+}
+
+/// Whether an open subpath other than `except` may have an end within `tol` of `p`, by the paths as
+/// stored. A blend can draw its keys elsewhere, so a document with one always may.
+fn may_have_end_near(cx: &ToolContext, p: Point, tol: f64, except: Option<(NodeId, usize)>) -> bool {
+    let mut near = false;
+    cx.doc.walk(|n| match &n.kind {
+        _ if near => {}
+        NodeKind::Blend { .. } => near = true,
+        NodeKind::Path { path, guide: false, .. } => {
+            near = path.subpaths.iter().enumerate().any(|(si, sp)| {
+                let mut ends = sp.anchors.first().into_iter().chain(sp.anchors.last());
+                !sp.closed && Some((n.id, si)) != except && ends.any(|a| p.distance(a.p) <= tol)
+            });
+        }
+        _ => {}
+    });
+    near
+}
+
+/// Whether the end at `end` of path `id`, which a click hits as `leaf`, is hidden: a clipping mask
+/// that holds the path cuts it off, or an object above the path that `passed` does not name covers
+/// it. A path covers by its fill, and an object hit by its box (type, an image, a symbol, a placed
+/// file) by that box. A stroke does not count: an end often lies on a line that crosses it. Outline
+/// view hides nothing.
+fn end_hidden(cx: &ToolContext, id: NodeId, leaf: NodeId, end: Point, passed: &dyn Fn(NodeId) -> bool) -> bool {
+    if cx.outline {
+        return false;
+    }
+    let opt = HitOptions { path_only: false, type_path_only: false, ..cx.hit_options() };
+    if !ancestor_clips_contain(cx.doc, id, end, opt) {
+        return true;
+    }
+    let mut above = leaves_at(cx.doc, end, opt);
+    let Some(i) = above.iter().position(|h| h.leaf == leaf) else { return false };
+    above.truncate(i);
+    above.retain(|h| !passed(h.leaf));
+    if above.is_empty() {
+        return false;
+    }
+    let fills = leaves_at(cx.doc, end, HitOptions { fill_only: true, painted_coverage: true, ..opt });
+    above.iter().any(|h| h.kind == HitKind::Bounds || fills.iter().any(|f| f.leaf == h.leaf))
 }
 
 /// The last anchor of `id`'s subpath: (subpath, anchor).

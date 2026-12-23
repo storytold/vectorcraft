@@ -221,6 +221,98 @@ fn an_end_of_another_member_of_the_compound_path_is_found() {
     assert_eq!(open_end_at(&c, end, c.point_tol(), Some((drawn, 0))), Some((other, 0, true)));
 }
 
+/// Where the ends of two unselected paths are within reach, a join takes the nearer one, whichever
+/// path is on top and with a line crossing above them. An end that a fill above it covers is not
+/// joined, also where the press is on the edge of that fill. With no path being drawn, the Pen goes
+/// on from the path on top.
+#[test]
+fn a_join_takes_the_nearest_end_of_the_objects_under_the_press() {
+    let (at, p) = (Point::new(300.0, 400.0), Point::new(300.0, 402.0));
+    let line = |points: &[Point]| craft_geom::PathData::single(craft_geom::SubPath::polyline(points, false));
+    let rect = |x0, y0, x1, y1| craft_geom::shapes::rectangle(craft_geom::Rect::new(x0, y0, x1, y1));
+    // The first end of `far` is 2 pt from the press, the one of `near` 1 pt.
+    let far = line(&[at, Point::new(380.0, 400.0)]);
+    let near = line(&[Point::new(300.0, 403.0), Point::new(300.0, 480.0)]);
+    let crossing = line(&[Point::new(250.0, 352.0), Point::new(350.0, 452.0)]);
+    // An open path from the end of `far` whose fill covers the end of `near`.
+    let filled = line(&[at, Point::new(250.0, 480.0), Point::new(350.0, 480.0)]);
+
+    // Its last end is where `far` starts, and its first end where `near` does.
+    let hook = line(&[Point::new(300.0, 403.0), Point::new(300.0, 480.0), Point::new(250.0, 480.0), Point::new(250.0, 400.0), at]);
+
+    // Which path of `stack` (bottom to top) has the end found at `p`: its index, subpath and end.
+    let look = |stack: &[&craft_geom::PathData], joining: bool, path_only: bool| {
+        let (mut d, id, s) = drawing(craft_geom::SubPath::polyline(&[Point::new(10.0, 300.0), Point::new(60.0, 340.0)], false));
+        let mut ids = vec![];
+        for path in stack {
+            let (node, index) = (d.alloc_id(), d.layers[0].children().unwrap().len());
+            let art = vectorcraft_doc::Appearance::default_art();
+            d.insert(Some(d.layers[0].id), index, vectorcraft_doc::Node::path(node, (*path).clone(), art)).unwrap();
+            ids.push(node);
+        }
+        let paint = paint();
+        let c = ToolContext { path_only, ..cx(&d, &s, &paint) };
+        let (end, si, first) = open_end_at(&c, p, c.point_tol(), joining.then_some((id, 0)))?;
+        Some((ids.iter().position(|i| *i == end).unwrap(), si, first))
+    };
+    let found = |stack: &[&craft_geom::PathData], joining: bool| look(stack, joining, false);
+    assert_eq!(found(&[&near, &far], true), Some((0, 0, true)), "the nearer end is below");
+    assert_eq!(found(&[&far, &near], true), Some((1, 0, true)), "the nearer end is on top");
+    assert_eq!(found(&[&near, &far, &crossing], true), Some((0, 0, true)), "a line crosses above");
+    assert_eq!(found(&[&near, &far, &rect(250.0, 350.0, 350.0, 450.0)], true), None, "a fill covers both");
+    assert_eq!(found(&[&near, &far, &rect(298.0, 350.0, 390.0, 450.0)], true), None, "a fill whose edge is near the press covers both");
+    assert_eq!(found(&[&near, &far, &rect(250.0, 350.0, 350.0, 402.5)], true), Some((0, 0, true)), "a fill covers the farther end only");
+    assert_eq!(found(&[&near, &filled], true), Some((1, 0, true)), "the fill of the path on top covers the nearer end");
+    assert_eq!(found(&[&filled, &near], true), Some((1, 0, true)), "the nearer end is above that fill");
+    let below_first_end = rect(200.0, 402.4, 400.0, 450.0);
+    assert_eq!(found(&[&hook, &below_first_end], true), Some((0, 0, false)), "a fill covers the nearer end of one path");
+    let sheet = rect(200.0, 300.0, 400.0, 500.0);
+    assert_eq!(look(&[&near, &sheet, &far], true, true), Some((2, 0, true)), "a fill covers with Object Selection by Path Only on too");
+    assert_eq!(found(&[&near, &far], false), Some((1, 0, true)), "going on takes the path on top");
+}
+
+/// A join leaves an end that other art hides: a placed page, which a click hits by its box, the fill
+/// of a shape under its own wide stroke, or a clipping mask that cuts the end off. Outline view
+/// shows the end through the page.
+#[test]
+fn a_join_leaves_a_hidden_end() {
+    let end = Point::new(300.0, 400.0);
+    let line = |a: Point, b: Point| craft_geom::SubPath::polyline(&[a, b], false);
+    let node = |id, sp| vectorcraft_doc::Node::path(id, craft_geom::PathData::single(sp), vectorcraft_doc::Appearance::default_art());
+    let (blank, id, s) = drawing(line(Point::new(10.0, 300.0), Point::new(60.0, 340.0)));
+    let layer = blank.layers[0].id;
+    let mut plain = blank.clone();
+    let other = plain.alloc_id();
+    plain.insert(Some(layer), 2, node(other, line(end, Point::new(380.0, 400.0)))).unwrap();
+    let paint = paint();
+    let found = |d: &vectorcraft_doc::Document, outline: bool| {
+        let c = ToolContext { outline, ..cx(d, &s, &paint) };
+        open_end_at(&c, end + Vec2::new(2.0, 0.0), c.point_tol(), Some((id, 0)))
+    };
+    let shown = Some((other, 0, true));
+    assert_eq!(found(&plain, false), shown, "nothing hides the end");
+
+    let mut page = plain.clone();
+    add_linked_page(&mut page, craft_geom::Rect::new(250.0, 350.0, 350.0, 450.0), "page.pdf");
+    assert_eq!(found(&page, false), None, "a page covers the end");
+    assert_eq!(found(&page, true), shown, "outline view");
+
+    let mut stroked = plain.clone();
+    let shape = stroked.alloc_id();
+    let mut art = vectorcraft_doc::Appearance::default_art();
+    art.stroke_mut().unwrap().width = 20.0;
+    let rect = craft_geom::shapes::rectangle(craft_geom::Rect::new(295.0, 350.0, 395.0, 450.0));
+    stroked.insert(Some(layer), 3, vectorcraft_doc::Node::path(shape, rect, art)).unwrap();
+    assert_eq!(found(&stroked, false), None, "a fill under its own stroke covers the end");
+
+    for (left, want) in [(290.0, shown), (301.0, None)] {
+        let mut masked = blank.clone();
+        assert_eq!(masked.alloc_id(), other);
+        add_masked_layer(&mut masked, craft_geom::Rect::new(left, 350.0, 395.0, 450.0), node(other, line(end, Point::new(380.0, 400.0))));
+        assert_eq!(found(&masked, false), want, "a mask from x = {left}");
+    }
+}
+
 /// A press too far from an open path to pick it, but within the snapping tolerance of its end, lands
 /// on the end: with nothing drawn yet the Pen goes on from it, and a path being drawn joins the
 /// other there. With Smart Guides and Snap to Point off, the press places an anchor where it is.
