@@ -160,7 +160,7 @@ pub(crate) fn import_finding(
     let Some(height) = depth::height(&xml, depth::MAX_ELEMENT_DEPTH) else {
         return Err(too_deep());
     };
-    let (svg, found) = prepass(svg, &scan.markers, &xml, opts)?;
+    let (svg, found) = prepass(svg, &scan.markers, &xml, opts, intact)?;
     let rewritten = matches!(svg, Cow::Owned(_));
     // The prepass's edits are in the text: the XML is read again only when it made any.
     let xml = match &svg {
@@ -232,7 +232,8 @@ pub(crate) fn import_finding(
         sublayer_groups: HashSet::new(),
         guide_layers: HashSet::new(),
         filter_clips: HashSet::new(),
-        knocked_out: HashSet::new(),
+        knockouts: found.knockouts,
+        knockout_wrappers: found.knockout_wrappers,
         ellipses: found.ellipses,
         screen: k,
         converted_nodes: 1,
@@ -271,8 +272,10 @@ pub(crate) fn import_finding(
     // Top-level `<g id>` elements become layers (as in the reference app), named from their
     // labels (`data-name`…) else their ids; otherwise all art goes into "Layer 1". A clip path on
     // one (as on an Inkscape layer, or our clipping layers) makes it a clipping layer. Top-level
-    // text joins the layer below it (the first layer if none is).
-    let is_layer = |im: &Importer, c: &usvg::Node| matches!(c, usvg::Node::Group(g) if !g.id().is_empty() && !made_up(g.id()) && !im.links.contains_key(g.id()) && !im.uses.contains_key(g.id()) && only_clips(g) && im.text_slot(g).is_none());
+    // text joins the layer below it (the first layer if none is). An image our export shares is
+    // drawn by a `<use>`, which usvg makes a group too, but it is an object as an `<image>` is.
+    let shared_images = found.shared_images;
+    let is_layer = |im: &Importer, c: &usvg::Node| matches!(c, usvg::Node::Group(g) if !g.id().is_empty() && !made_up(g.id()) && !im.links.contains_key(g.id()) && !im.uses.contains_key(g.id()) && !shared_images.contains(g.id()) && only_clips(g) && im.text_slot(g).is_none());
     let is_text = |im: &Importer, c: &usvg::Node| matches!(c, usvg::Node::Group(g) if im.text_slot(g).is_some());
     let layer_mode = |im: &Importer, top: &usvg::Group| {
         top.children().iter().any(|c| is_layer(im, c)) && top.children().iter().all(|c| is_layer(im, c) || is_text(im, c))
@@ -468,9 +471,10 @@ struct Importer {
     guide_layers: HashSet<String>,
     /// Groups whose live filter adds an unmarked clip wrapper, by address in the usvg tree.
     filter_clips: HashSet<usize>,
-    /// Groups whose mask stands for the knockout of the group around them
-    /// ([`Importer::knocks_out`]), by address in the usvg tree.
-    knocked_out: HashSet<usize>,
+    /// Ids of the `<g>` elements marked as knockout groups ([`prepass`]).
+    knockouts: HashSet<String>,
+    /// Ids of the isolated groups export wrote around elements of those.
+    knockout_wrappers: HashSet<String>,
     /// Ids of the `<circle>` and `<ellipse>` elements ([`prepass`]).
     ellipses: HashSet<String>,
     /// Points per screen pixel (the root's user unit before its `viewBox`): what a non-scaling

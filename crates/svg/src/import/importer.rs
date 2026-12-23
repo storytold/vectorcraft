@@ -44,18 +44,17 @@ impl Importer {
     }
 
     /// The child of `g` when it's all `g` holds and only wraps art: an id-less group that leaves
-    /// it as it is (but for a transform) and isn't a text or a knockout group.
+    /// it as it is (but for a transform) and isn't a text.
     pub(super) fn wrapper<'g>(&self, g: &'g usvg::Group) -> Option<&'g usvg::Group> {
         match g.children() {
-            [usvg::Node::Group(w)] if w.id().is_empty() && is_plain(w) && self.text_slot(w).is_none() && !self.knocks_out(w) => Some(w),
+            [usvg::Node::Group(w)] if w.id().is_empty() && is_plain(w) && self.text_slot(w).is_none() => Some(w),
             _ => None,
         }
     }
 
-    /// Whether `g` is a knockout group our export wrote: it has elements drawn through masks
-    /// marked `knockout` ([`crate::export::MASK_FLAGS`]).
+    /// Whether `g` is a knockout group our export marked ([`crate::export::KNOCKOUT`]).
     fn knocks_out(&self, g: &usvg::Group) -> bool {
-        g.children().iter().any(|c| self.knockout_masked(c).is_some())
+        self.knockouts.contains(g.id())
     }
 
     /// The knockout setting of the container that holds what [`Self::children`] makes of `g`.
@@ -63,32 +62,41 @@ impl Importer {
         if self.knocks_out(g) { Knockout::On } else { Knockout::Neutral }
     }
 
-    /// The group `n` when its mask is marked `knockout`.
-    fn knockout_masked<'g>(&self, n: &'g usvg::Node) -> Option<&'g usvg::Group> {
-        let usvg::Node::Group(g) = n else { return None };
-        self.has_knockout_mask(g).then_some(&**g)
+    /// Whether export wrote `g` only to draw the elements in it as a knockout group does: through a
+    /// mask marked `knockout` ([`crate::export::MASK_FLAGS`]), or isolated from those below.
+    fn wraps_elements(&self, g: &usvg::Group) -> bool {
+        self.knockout_wrappers.contains(g.id()) || g.mask().and_then(|m| self.mask_flags.get(m.id())).is_some_and(|f| f.knockout)
     }
 
-    /// Whether the mask of `g` is marked `knockout`.
-    fn has_knockout_mask(&self, g: &usvg::Group) -> bool {
-        g.mask().and_then(|m| self.mask_flags.get(m.id())).is_some_and(|f| f.knockout)
+    /// The children of `g`, in order. In a knockout group ([`Self::knocks_out`]), those of the
+    /// groups around its elements ([`Self::wraps_elements`]) take their place.
+    fn members<'g>(&self, g: &'g usvg::Group) -> Vec<&'g usvg::Node> {
+        if !self.knocks_out(g) {
+            return g.children().iter().collect();
+        }
+        let mut out = vec![];
+        let mut open: Vec<&usvg::Node> = g.children().iter().rev().collect();
+        while let Some(n) = open.pop() {
+            match n {
+                usvg::Node::Group(w) if self.wraps_elements(w) => open.extend(w.children().iter().rev()),
+                _ => out.push(n),
+            }
+        }
+        out
     }
 
-    /// The objects the children of `g` make. When `g` is a knockout group
-    /// ([`Self::knocks_out`]), they leave out its masks, and the caller gives the container it
-    /// puts them in the group's setting ([`Self::knockout_of`]).
+    /// The objects the children of `g` make ([`Self::members`]). When `g` is a knockout group
+    /// ([`Self::knocks_out`]), the caller gives the container it puts them in the group's setting
+    /// ([`Self::knockout_of`]).
     pub(super) fn children(&mut self, g: &usvg::Group, acc: Affine) -> Vec<Arc<Node>> {
         if self.error.is_some() {
             return vec![];
         }
         let knockout = self.knocks_out(g);
         let mut out = Vec::new();
-        for c in g.children() {
+        for c in self.members(g) {
             if self.error.is_some() {
                 break;
-            }
-            if knockout && let Some(masked) = self.knockout_masked(c) {
-                self.knocked_out.insert(masked as *const usvg::Group as usize);
             }
             if let Some(mut node) = self.node(c, acc) {
                 // A neutral group would knock out too, and a plain one pass its members through as
@@ -195,7 +203,7 @@ impl Importer {
         }
         if !(g.id().is_empty() || made_up(g.id()))
             || g.clip_path().is_some()
-            || g.mask().is_some() && !self.has_knockout_mask(g)
+            || g.mask().is_some()
             || self.text_slot(g).is_some()
             || self.data.contains_key(g.id())
             || self.events.contains_key(g.id())
@@ -204,7 +212,7 @@ impl Importer {
         }
         // Conversion removes empty branches before testing for a single child. Only
         // reserved destinations and pending guide names can keep empty marked groups.
-        let mut children = g.children().iter().filter(|c| !self.discarded_guide_sibling(c, names));
+        let mut children = self.members(g).into_iter().filter(|c| !self.discarded_guide_sibling(c, names));
         let Some(usvg::Node::Group(child)) = children.next() else { return None };
         if children.next().is_some() {
             return None;
@@ -239,7 +247,7 @@ impl Importer {
         if depth >= max_depth {
             return;
         }
-        for child in parent.children() {
+        for child in self.members(parent) {
             let usvg::Node::Group(g) = child else { continue };
             let Some((g, _)) = self.exposed_sublayer(g, names) else { continue };
             // A container at the depth cap is replaced by its children when nonempty.
@@ -372,13 +380,7 @@ impl Importer {
         let art = match kids.len() {
             0 => return None,
             1 => Arc::unwrap_or_clone(kids.pop()?),
-            _ => {
-                let mut art = self.named("", NodeKind::Group { children: kids, clip: false })?;
-                if self.knocks_out(inner) {
-                    (art.knockout, art.isolate) = (Knockout::On, inner.isolate());
-                }
-                art
-            }
+            _ => self.named("", NodeKind::Group { children: kids, clip: false })?,
         };
         // usvg clips a `<use>` of a symbol to its viewport: that only counts when it cuts the art.
         let whole = g.clip_path().is_none_or(|cp| uncut(cp, ts, &art, xf, &|p, m| self.clip_text(p, m)));
@@ -497,8 +499,7 @@ impl Importer {
             (None, "") => "a group".to_string(),
             (None, id) => format!("'{id}'"),
         };
-        let knocked_out = self.knocked_out.contains(&(g as *const usvg::Group as usize));
-        let mask = g.mask().filter(|_| !knocked_out).and_then(|m| self.opacity_mask(m, ts, &label));
+        let mask = g.mask().and_then(|m| self.opacity_mask(m, ts, &label));
         // Blurs, shadows and glows become live effects (see [`fx`]); other filters, and blurs that
         // differ by direction in the document, become Effect › SVG Filters effects that keep their XML.
         let effects = match g.filters() {
@@ -1046,6 +1047,7 @@ impl Importer {
             std::mem::take(&mut self.ellipses),
             std::mem::take(&mut self.filter_sources),
             std::mem::take(&mut self.mask_flags),
+            std::mem::take(&mut self.knockouts),
         );
         let art = self.group_node(tree.root(), acc);
         (
@@ -1059,6 +1061,7 @@ impl Importer {
             self.ellipses,
             self.filter_sources,
             self.mask_flags,
+            self.knockouts,
         ) = outer;
         art
     }
@@ -1102,7 +1105,8 @@ mod tests {
             sublayer_groups: HashSet::new(),
             guide_layers: HashSet::new(),
             filter_clips: HashSet::new(),
-            knocked_out: HashSet::new(),
+            knockouts: HashSet::new(),
+            knockout_wrappers: HashSet::new(),
             ellipses: HashSet::new(),
             screen: 1.0,
             converted_nodes: 0,

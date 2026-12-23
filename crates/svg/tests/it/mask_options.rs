@@ -4,10 +4,14 @@
 
 use std::sync::Arc;
 
-use craft_geom::{Affine, Rect, shapes};
+use craft_geom::{Affine, Point, Rect, shapes};
 use craft_svg::tree::draw::resvg;
-use vectorcraft_color::{Color, Gradient, GradientPaint, Paint};
-use vectorcraft_doc::{Appearance, Document, Guide, ImageBlob, ImageObject, Knockout, LayerColor, Node, NodeKind, OpacityMask, StrokeAlign, Symbol};
+use craft_svg::tree::usvg::roxmltree;
+use vectorcraft_color::{BlendMode, Color, Gradient, GradientPaint, Paint};
+use vectorcraft_doc::{
+    Appearance, CharStyle, Document, Guide, ImageBlob, ImageObject, Knockout, LayerColor, Node, NodeId, NodeKind, OpacityMask, StrokeAlign, Symbol,
+    TextKind, TextObject,
+};
 use vectorcraft_svg::{ExportOptions, ObjectIds, Styling, editing, export, export_full, import_with_report};
 use vectorcraft_testkit::raster::{Image, render_artboard};
 
@@ -55,6 +59,107 @@ fn an_inverted_unclipped_mask_round_trips() {
         let again = export(&back, &ExportOptions::default());
         let mask_def = |s: &str| s.lines().skip_while(|l| !l.contains("<mask id=")).take_while(|l| !l.contains("</mask>")).count();
         assert_eq!(mask_def(&again), mask_def(&s), "{again}\n{s}");
+    }
+}
+
+/// A clip group whose clipping path `clip` has a mask, whose art is a clip group like it, and so
+/// on for `levels` clipping paths. The art of the innermost mask is a white rectangle.
+fn nested_clip_masks(d: &mut Document, clip: &Node, levels: usize) -> Node {
+    let white = |d: &mut Document| {
+        let fill = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0);
+        Node::path(d.alloc_id(), shapes::rectangle(Rect::new(20.0, 20.0, 50.0, 80.0)), fill)
+    };
+    let mut art = white(d);
+    for _ in 0..levels {
+        let mut masked = clip.clone().with_mask(Some(Box::new(OpacityMask::new(art, true))));
+        masked.id = d.alloc_id();
+        let content = white(d);
+        art = Node::group(d.alloc_id(), vec![masked.into(), content.into()]);
+        art.set_clips(true);
+    }
+    art
+}
+
+/// The painted parts of a clipping path (its fill and its stroke, and the frame of area type) use
+/// one `<mask>`, so masks nested through painted clipping paths are written once each.
+#[test]
+fn masks_nested_through_painted_clipping_paths_are_written_once_each() {
+    let square = shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0));
+    let fill_and_stroke = Appearance::basic(Paint::solid(Color::WHITE), Paint::solid(Color::BLACK), 10.0);
+    let path = Node::path(NodeId(0), square.clone(), fill_and_stroke.clone());
+    let mut type_ = TextObject::point(Point::ZERO, "HI", CharStyle::default());
+    type_.kind = TextKind::Area { frame: square };
+    type_.type_path_paint = Some(Box::new(fill_and_stroke));
+    for run in &mut type_.runs {
+        run.style.fill = Paint::solid(Color::WHITE);
+        run.style.stroke = Paint::solid(Color::BLACK);
+        run.style.stroke_width = 1.0;
+    }
+    let type_ = Node::new(NodeId(0), NodeKind::Text(Box::new(type_)));
+    for (what, clip, parts) in [("path", path, 2), ("type", type_, 3)] {
+        for levels in 1..=4 {
+            let mut d = Document::new(100.0, 100.0);
+            let art = nested_clip_masks(&mut d, &clip, levels);
+            let l = d.layers[0].id;
+            d.insert(Some(l), 0, art).unwrap();
+            let s = export(&d, &ExportOptions::default());
+            assert_eq!(s.matches("<mask ").count(), levels, "{what}, {levels} levels: {s}");
+            assert_eq!(s.matches("mask=\"url(").count(), parts * levels, "{what}, {levels} levels: {s}");
+        }
+    }
+}
+
+/// The region of the mask that the parts of a clipping path use covers every part: the stroke
+/// paints 5 past the path, and the region is at least 2 larger than that on each side.
+#[test]
+fn the_mask_of_a_clipping_path_covers_its_fill_and_its_stroke() {
+    let mut d = Document::new(100.0, 100.0);
+    let fill_and_stroke = Appearance::basic(Paint::solid(Color::WHITE), Paint::solid(Color::BLACK), 10.0);
+    let clip = Node::path(NodeId(0), shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), fill_and_stroke);
+    let art = nested_clip_masks(&mut d, &clip, 1);
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, art).unwrap();
+    let s = export(&d, &ExportOptions::default());
+    let [x, y, w, h] = mask_region(&s);
+    assert!(x <= 13.0 && y <= 13.0 && x + w >= 87.0 && y + h >= 87.0, "{:?}: {s}", [x, y, w, h]);
+}
+
+/// The `x`, `y`, `width` and `height` of the one `<mask>` in `svg`.
+fn mask_region(svg: &str) -> [f64; 4] {
+    let xml = roxmltree::Document::parse_with_options(svg, roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() }).unwrap();
+    let regions: Vec<[f64; 4]> = xml
+        .descendants()
+        .filter(|n| n.has_tag_name("mask"))
+        .map(|n| ["x", "y", "width", "height"].map(|a| n.attribute(a).and_then(|v| v.parse().ok()).unwrap_or(f64::NAN)))
+        .collect();
+    let [region] = regions[..] else { panic!("one mask: {svg}") };
+    region
+}
+
+/// The region of the mask that area type and its painted frame use is a large one, since a reader
+/// can set the type wider than it measures. It also covers the frame and the type past the edge of
+/// that region: the frame's stroke paints 10 past the type's box.
+#[test]
+fn the_mask_of_area_type_covers_a_frame_far_from_the_origin() {
+    let fill = |color| Appearance::basic(Paint::solid(color), Paint::None, 0.0);
+    let bounds = Rect::new(150_000.0, 20.0, 150_060.0, 80.0);
+    for (painted_frame, right) in [(true, bounds.x1 + 10.0), (false, bounds.x1)] {
+        let mut d = Document::new(200_000.0, 100.0);
+        let mut type_ = TextObject::point(Point::ZERO, "HI", CharStyle::default());
+        type_.kind = TextKind::Area { frame: shapes::rectangle(bounds) };
+        type_.type_path_paint = painted_frame.then(|| Box::new(Appearance::basic(Paint::solid(Color::WHITE), Paint::solid(Color::BLACK), 20.0)));
+        let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(20.0, 20.0, 50.0, 80.0)), fill(Color::WHITE));
+        let clip = Node::new(d.alloc_id(), NodeKind::Text(Box::new(type_))).with_mask(Some(Box::new(OpacityMask::new(art, true))));
+        let content = Node::path(d.alloc_id(), shapes::rectangle(bounds), fill(Color::WHITE));
+        let mut group = Node::group(d.alloc_id(), vec![clip.into(), content.into()]);
+        group.set_clips(true);
+        let l = d.layers[0].id;
+        d.insert(Some(l), 0, group).unwrap();
+        let s = export(&d, &ExportOptions::default());
+        let [x, y, w, h] = mask_region(&s);
+        let what = format!("painted frame {painted_frame}: {:?}: {s}", [x, y, w, h]);
+        assert!(x <= -100_000.0 && y <= -100_000.0 && y + h >= 100_000.0, "{what}");
+        assert!(x + w >= right, "{what}");
     }
 }
 
@@ -184,20 +289,104 @@ fn nested_knockout_groups_come_back_without_masks() {
     }
 }
 
-/// A group among the elements of a knockout group is one element: its members, written without
-/// masks of each other, don't knock out when it comes back.
+/// A group among the elements of a knockout group is one element: its members don't knock out when
+/// it comes back, unless they did because it took the setting of the group around it.
 #[test]
 fn a_group_in_a_knockout_group_comes_back_as_one_element() {
+    for (knockout, want) in [(Knockout::Off, "Neutral[o On[o Off[o o]]]"), (Knockout::Neutral, "Neutral[o On[o On[o o]]]")] {
+        let mut d = Document::new(100.0, 100.0);
+        let below = glass(&mut d, 0.0, [255, 0, 0]);
+        let mut members = [glass(&mut d, 5.0, [0, 200, 0]), glass(&mut d, 15.0, [0, 0, 255])];
+        members.iter_mut().for_each(|m| m.opacity = 1.0);
+        let mut pair = Node::group(d.alloc_id(), members.into_iter().map(Into::into).collect());
+        pair.opacity = 0.5;
+        pair.knockout = knockout;
+        let group = knockout_group(&mut d, vec![below, pair]);
+        let d = page(d, group);
+        let (svg, back) = round_trip(&d);
+        assert_eq!(outline(&back.layers[0]), want, "{svg}");
+        assert_same_picture(&d, &back, &svg);
+    }
+}
+
+/// A knockout group whose elements all paint as their knockout shapes is written without masks,
+/// and comes back as one. On the page, layers that aren't in masks come back as layers instead.
+#[test]
+fn a_knockout_group_without_masks_comes_back() {
     let mut d = Document::new(100.0, 100.0);
-    let below = glass(&mut d, 0.0, [255, 0, 0]);
-    let mut members = [glass(&mut d, 5.0, [0, 200, 0]), glass(&mut d, 15.0, [0, 0, 255])];
-    members.iter_mut().for_each(|m| m.opacity = 1.0);
-    let mut pair = Node::group(d.alloc_id(), members.into_iter().map(Into::into).collect());
-    pair.opacity = 0.5;
-    let group = knockout_group(&mut d, vec![below, pair]);
+    let mut children = vec![glass(&mut d, 0.0, [255, 0, 0]), glass(&mut d, 15.0, [0, 0, 255])];
+    children[1].opacity = 1.0;
+    let group = knockout_group(&mut d, children);
     let d = page(d, group);
     let (svg, back) = round_trip(&d);
-    assert_eq!(outline(&back.layers[0]), "Neutral[o On[o Off[o o]]]", "{svg}");
+    assert!(!svg.contains("<mask"), "{svg}");
+    assert_eq!(outline(&back.layers[0]), "Neutral[o On[o o]]", "{svg}");
+    assert_same_picture(&d, &back, &svg);
+
+    let mut d = Document::new(100.0, 100.0);
+    d.page_knockout = true;
+    let above = Node::layer(d.alloc_id(), "Above", LayerColor::Preset(1));
+    d.insert(None, usize::MAX, above).unwrap();
+    for (i, rgb) in [(0, [255, 0, 0]), (1, [0, 0, 255])] {
+        let mut n = glass(&mut d, 15.0 * i as f64, rgb);
+        n.opacity = 1.0;
+        let l = d.layers[i].id;
+        d.insert(Some(l), 0, n).unwrap();
+        Arc::make_mut(&mut d.layers[i]).knockout = Knockout::Off;
+    }
+    let (svg, back) = round_trip(&d);
+    assert_eq!(back.layers.iter().map(|l| l.name.as_deref()).collect::<Vec<_>>(), [Some("Layer 1"), Some("Above")], "{svg}");
+    assert_same_picture(&d, &back, &svg);
+}
+
+/// A mask around several lower elements at once leaves no group and no opacity mask behind.
+/// Hidden members among them come back hidden, in their place.
+#[test]
+fn elements_that_share_a_mask_come_back_in_one_knockout_group() {
+    for hidden in [false, true] {
+        let mut d = Document::new(100.0, 100.0);
+        let mut children = vec![glass(&mut d, 0.0, [255, 0, 0]), glass(&mut d, 10.0, [0, 200, 0]), glass(&mut d, 20.0, [0, 0, 255])];
+        // Partly transparent shapes drawn at two opacities: the top one gets a mask of its own
+        // around both of the others.
+        for (n, opacity) in children.iter_mut().skip(1).zip([0.6, 0.4]) {
+            n.opacity = opacity;
+            n.appearance.fill_mut().unwrap().opacity = 0.5;
+        }
+        if hidden {
+            for at in [2, 1] {
+                let mut n = glass(&mut d, 5.0, [0, 0, 0]);
+                n.visible = false;
+                children.insert(at, n);
+            }
+        }
+        let shown: Vec<bool> = children.iter().map(|n| n.visible).collect();
+        let group = knockout_group(&mut d, children);
+        let d = page(d, group);
+        let svg = export(&d, &ExportOptions { hidden_layers: true, ..Default::default() });
+        let (back, _) = import_with_report(&svg).unwrap();
+        let xml = roxmltree::Document::parse(&svg).unwrap();
+        let shared = xml.descendants().filter(|n| n.has_attribute("mask")).any(|n| n.children().filter(|c| c.is_element()).count() > 1);
+        assert!(shared, "{svg}");
+        let group = back.layers[0].children().and_then(|c| c.last()).unwrap();
+        assert_eq!((group.knockout, masks(&back).len()), (Knockout::On, 0), "{svg}");
+        assert_eq!(group.children().unwrap().iter().map(|n| n.visible).collect::<Vec<_>>(), shown, "{svg}");
+        assert_same_picture(&d, &back, &svg);
+    }
+}
+
+/// An element that blends is written in an isolated group, which is gone when it comes back.
+#[test]
+fn a_blending_element_of_a_knockout_group_comes_back_as_itself() {
+    let mut d = Document::new(100.0, 100.0);
+    let mut children = vec![glass(&mut d, 0.0, [255, 0, 0]), glass(&mut d, 15.0, [0, 200, 200])];
+    children[1].opacity = 1.0;
+    children[1].blend = BlendMode::Multiply;
+    let group = knockout_group(&mut d, children);
+    let d = page(d, group);
+    let (svg, back) = round_trip(&d);
+    assert_eq!(outline(&back.layers[0]), "Neutral[o On[o o]]", "{svg}");
+    let above = back.layers[0].children().and_then(|c| c.last()?.children()?.last()).unwrap();
+    assert_eq!((above.blend, above.isolate), (BlendMode::Multiply, false), "{svg}");
     assert_same_picture(&d, &back, &svg);
 }
 
@@ -298,6 +487,7 @@ fn knockout_masks_stay_where_the_elements_are_not_enough() {
     let marked = "data-vectorcraft-mask=\"knockout\"";
     for (what, count) in [
         ("knockout shape", 1),
+        ("knockout shape on top", 0),
         ("invisible element", 1),
         ("nearly invisible element", 1),
         ("opacity mask", 2),
@@ -311,7 +501,8 @@ fn knockout_masks_stay_where_the_elements_are_not_enough() {
         let mut d = Document::new(100.0, 100.0);
         let mut children = vec![glass(&mut d, 0.0, [255, 0, 0]), glass(&mut d, 15.0, [0, 0, 255])];
         match what {
-            "knockout shape" => children[1].knockout_shape = true,
+            "knockout shape" => children[0].knockout_shape = true,
+            "knockout shape on top" => children[1].knockout_shape = true,
             "invisible element" => children[1].opacity = 0.0,
             "nearly invisible element" => children[1].opacity = 0.0001,
             "opacity mask" => {
@@ -329,6 +520,7 @@ fn knockout_masks_stay_where_the_elements_are_not_enough() {
                 }
                 let mut group = Node::group(d.alloc_id(), members);
                 group.isolate = true;
+                group.opacity = 0.5;
                 children.push(group);
             }
             "SVG image" => {
@@ -352,7 +544,6 @@ fn knockout_masks_stay_where_the_elements_are_not_enough() {
                 let fill = children[1].appearance.fill_mut().unwrap();
                 fill.paint = Paint::Gradient(Box::new(GradientPaint::new(gradient)));
                 fill.opacity = 0.5;
-                children[1].opacity = 1.0;
             }
             "outside stroke" => {
                 // Import keeps the lower element's knockout mask and the upper element's stroke mask.
@@ -369,7 +560,7 @@ fn knockout_masks_stay_where_the_elements_are_not_enough() {
         let mut group = knockout_group(&mut d, children);
         group.set_clips(clips);
         let (svg, back) = round_trip(&page(d, group));
-        assert!(!svg.contains(marked), "{what}: {svg}");
+        assert!(!svg.contains(marked) && !svg.contains("data-vc-knockout"), "{what}: {svg}");
         assert_eq!((on(&back), masks(&back).len()), (0, count), "{what}: {svg}");
     }
 

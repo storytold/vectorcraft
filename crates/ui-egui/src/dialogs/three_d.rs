@@ -19,6 +19,7 @@ use super::preview::LivePreview;
 use super::revolve::{self, BevelChoice, Place};
 use crate::VectorcraftApp;
 use crate::caches::MapSurfacesKey;
+use crate::i18n::{Lang, in_language};
 
 /// The page whose rows are Map Art's.
 const MAP_ART_PAGE: &str = "mapArt";
@@ -94,6 +95,14 @@ pub(crate) fn data(app: &VectorcraftApp, effect: Option<&str>, params: &Map<Stri
         selected: st.is_some_and(|s| !s.selection.objects.is_empty()),
         surfaces: None,
     }
+}
+
+/// The labels of the settings `place` shows for 3D effect `effect`, in English and in `lang`, for the effect's default
+/// values ([`revolve::setting_labels`]).
+pub(crate) fn setting_names(app: &VectorcraftApp, lang: Lang, effect: &str, place: Place) -> Vec<(String, String)> {
+    let Some(Value::Object(defaults)) = vectorcraft_effects::default_params(effect) else { return Vec::new() };
+    let labels = |lang| in_language(lang, || revolve::setting_labels(&data(app, Some(effect), &defaults), &defaults, place));
+    labels(Lang::EN).into_iter().zip(labels(lang)).collect()
 }
 
 fn dialog_width_share(ctx: &egui::Context) -> f32 {

@@ -17,6 +17,9 @@ pub(super) struct Found {
     pub(super) hidden: HashSet<String>,
     /// The `<symbol>` id each `<use>` of a symbol shows, by the `<use>`'s id.
     pub(super) uses: HashMap<String, String>,
+    /// Ids of the `<use>`s of an `<image>` our export put in the `<defs>` for several of them
+    /// ([`SHARED_IMAGE`](crate::export::SHARED_IMAGE)).
+    pub(super) shared_images: HashSet<String>,
     /// The files `<image>` elements link to.
     pub(super) files: files::Files,
     /// Ids of the shapes whose strokes don't scale ([`vector_effect`]).
@@ -31,6 +34,12 @@ pub(super) struct Found {
     pub(super) scripts: Vec<String>,
     /// Ids of the `<g>` elements marked as layers ([`marked_layer`]).
     pub(super) sublayers: HashSet<String>,
+    /// Ids of the `<g>` elements marked as knockout groups ([`KNOCKOUT`](crate::export::KNOCKOUT))
+    /// in a file that is as our export wrote it.
+    pub(super) knockouts: HashSet<String>,
+    /// Ids of the isolated `<g>` elements around elements of those, in such a file
+    /// ([`KNOCKOUT_ELEMENT`](crate::export::KNOCKOUT_ELEMENT)).
+    pub(super) knockout_wrappers: HashSet<String>,
     /// Ids of the `<circle>` and `<ellipse>` elements, which come back as the ellipse VectorCraft
     /// draws ([`drawn_ellipse`](super::convert::drawn_ellipse)).
     pub(super) ellipses: HashSet<String>,
@@ -181,6 +190,9 @@ fn named_made_up_ids(xml: &roxmltree::Document) -> HashSet<usize> {
 /// * objects with event attributes get an id when they have none, recorded with them
 ///   ([`user_events`]), and the `<script>` links are recorded ([`linked_scripts`]);
 /// * so do objects with attributes in other applications' namespaces ([`foreign`]);
+/// * so do the groups our export marked as knockout groups and the isolated ones around their
+///   elements, recorded when the file is as export wrote it (`intact`,
+///   [`crate::export::knockouts_intact`]);
 /// * so do `<circle>` and `<ellipse>` elements, recorded: usvg makes their arcs into a varying
 ///   number of curves, and they come back as the ellipse VectorCraft draws (not in a file whose
 ///   style sheet has an attribute selector);
@@ -197,6 +209,7 @@ pub(super) fn prepass<'s>(
     markers: &str,
     xml: &roxmltree::Document,
     opts: &ImportOptions,
+    intact: bool,
 ) -> Result<(Cow<'s, str>, Found), crate::SvgError> {
     let mut found = Found::default();
     // (`:` for prefixed elements such as `<svg:image>`.)
@@ -264,11 +277,28 @@ pub(super) fn prepass<'s>(
         found.scripts = linked_scripts(xml, &mut found.warnings);
     }
     found.sublayers = elements().filter(|g| marked_layer(*g)).filter_map(|g| g.attribute("id")).map(str::to_string).collect();
+    if intact {
+        for g in elements().filter(|n| n.tag_name().name() == "g") {
+            match g.attribute(crate::export::KNOCKOUT) {
+                Some(crate::export::KNOCKOUT_ELEMENT) => _ = found.knockout_wrappers.insert(edits.id(svg, g)),
+                Some(_) => _ = found.knockouts.insert(edits.id(svg, g)),
+                None => {}
+            }
+        }
+    }
     let symbols: HashSet<&str> = elements().filter(|n| n.tag_name().name() == "symbol").filter_map(|n| n.attribute("id")).collect();
     for u in elements().filter(|n| n.tag_name().name() == "use") {
         if let Some(sym) = href(u).and_then(|h| h.strip_prefix('#')).filter(|s| symbols.contains(s)) {
             found.uses.insert(edits.id(svg, u), sym.to_string());
         }
+    }
+    if markers.contains(crate::export::SHARED_IMAGE) {
+        let images: HashSet<&str> = elements()
+            .filter(|n| n.tag_name().name() == "image" && n.has_attribute(crate::export::SHARED_IMAGE))
+            .filter_map(|n| n.attribute("id"))
+            .collect();
+        let shared = |u: &XNode| u.tag_name().name() == "use" && href(*u).and_then(|h| h.strip_prefix('#')).is_some_and(|h| images.contains(h));
+        found.shared_images = elements().filter(shared).filter_map(|u| u.attribute("id")).map(str::to_string).collect();
     }
     let (display, non_scaling) = (markers.contains("display"), markers.contains(vector_effect::NON_SCALING));
     if display || non_scaling || not {

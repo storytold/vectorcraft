@@ -73,7 +73,7 @@ pub(super) fn gradient_stops(g: &usvg::BaseGradient, marks: Option<&[Option<f32>
 pub(super) struct MaskFlags {
     pub(super) clip: bool,
     pub(super) invert: bool,
-    /// The mask hides an element of a knockout group below the elements above it.
+    /// The mask hides one or more elements of a knockout group below the elements above them.
     pub(super) knockout: bool,
 }
 
