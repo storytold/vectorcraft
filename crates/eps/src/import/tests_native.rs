@@ -1742,6 +1742,37 @@ fn a_masked_linked_picture_takes_no_page_picture_with_a_mask() {
     }
 }
 
+/// A linked picture no mask covers doesn't take a page's picture that is in a masked group, whose
+/// pixels alone don't look as the page does. One under a mask of the layers does.
+#[test]
+fn a_linked_picture_takes_no_page_picture_out_of_a_masked_group() {
+    let mask = "%_/ArtDictionary :\n%_/Mask :\n%_X=\n%_1 g\n%_30 30 m\n%_30 70 L\n%_70 70 L\n%_70 30 L\n%_f\n%_X+\n%_(Art) ,\n\
+         %_1 /Bool (Clipping) ,\n%_; (AI9_Mask) ,\n%_;\n";
+    for (layers_mask, group_mask, taken) in [("", true, false), ("", false, true), (mask, true, true)] {
+        let mut page = page_with_pictures(LIGHT_BLUE, &[(30.0, 30.0)], group_mask);
+        let id = page.alloc_id();
+        let mut art = std::mem::take(Arc::make_mut(&mut page.layers[0]).children_mut().unwrap());
+        // The picture's mask covers a group of it instead, and lets all of it show.
+        let mask = Arc::make_mut(&mut art[0]).extras_mut().mask.take();
+        if let Some(NodeKind::Image(im)) = mask.as_deref().map(|m| &m.art.kind) {
+            let mut white = vec![];
+            image::GrayImage::from_pixel(10, 10, image::Luma([255]))
+                .write_to(&mut std::io::Cursor::new(&mut white), image::ImageFormat::Png)
+                .unwrap();
+            page.images.insert(im.key.clone(), vectorcraft_doc::ImageBlob::new("image/png", white));
+        }
+        let mut group = Node::new(id, NodeKind::Group { children: art, clip: false });
+        if mask.is_some() {
+            group.extras_mut().mask = mask;
+        }
+        Arc::make_mut(&mut page.layers[0]).children_mut().unwrap().push(Arc::new(group));
+        let (d, warnings, read) = crate::layered_ai(&private(&linked_picture(layers_mask)), page, vec![], false, false, 1.0).unwrap();
+        assert!(read, "{warnings:?}");
+        assert_eq!(warnings.iter().any(|w| w == crate::LINKED_PAGE_PICTURES), taken, "{layers_mask:?} {group_mask}: {warnings:?}");
+        assert_eq!(pictures(&d)[0].1, if taken { 20 } else { 2 }, "{warnings:?}");
+    }
+}
+
 /// Layers that need nothing but the pictures of their linked files from the page open alone, their
 /// images linked, when they don't draw as the page.
 #[test]

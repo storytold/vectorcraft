@@ -43,15 +43,19 @@ pub fn is_page_picture(key: &str) -> bool {
     key.ends_with(PAGE_PICTURE)
 }
 
+/// Does an opacity mask of `n`'s own cover it?
+fn has_mask(n: &Node) -> bool {
+    n.extras().mask.as_deref().is_some_and(|m| !m.disabled)
+}
+
 /// Every image under `nodes` that shows and prints, opacity-mask art left out, and whether an
-/// opacity mask (its own, or one of a group it is in) covers it; `masked` says so of `nodes`.
+/// opacity mask of a group it is in covers it; `masked` says so of `nodes`.
 fn shown_images<'a>(nodes: &'a [Arc<Node>], masked: bool, out: &mut Vec<(&'a Node, &'a ImageObject, bool)>) {
     for n in nodes.iter().filter(|n| n.visible) {
-        let masked = masked || n.extras().mask.as_deref().is_some_and(|m| !m.disabled);
         match &n.kind {
             NodeKind::Layer { printable: false, .. } => {}
             NodeKind::Image(im) => out.push((&**n, &**im, masked)),
-            _ => shown_images(n.children().map_or(&[], Vec::as_slice), masked, out),
+            _ => shown_images(n.children().map_or(&[], Vec::as_slice), masked || has_mask(n), out),
         }
     }
 }
@@ -64,8 +68,9 @@ type Taken = (String, (u32, u32));
 /// place, or at the other place its data gives (`placed`: a move in the preview's pixels, kept
 /// right for the new ones), when there is one such picture with more pixels and no other image of
 /// the layers is there. Those in `skip` keep their preview, as do images whose picture is in ink
-/// amounts, which a preview can't hold, and masked ones whose picture is masked too: it may be the
-/// same mask, which would then cover them twice. `notes` then says which pictures the linked
+/// amounts, which a preview can't hold, masked ones whose picture has a soft mask: it may be the
+/// same mask, which would then cover them twice, and ones no mask covers whose picture is in a
+/// masked group: its pixels alone don't look as they do on the page. `notes` then says which pictures the linked
 /// images show.
 pub(super) fn take_page_pictures(
     doc: &mut Document,
@@ -99,27 +104,29 @@ pub(super) fn take_page_pictures(
             return;
         }
         let at = |place: &(Corners, Option<Corners>), c: &Corners| same_place(&place.0, c) || place.1.as_ref().is_some_and(|p| same_place(p, c));
-        // Each picture with its place and whether just one image of the layers is there.
-        let pictures: Vec<(&Node, &ImageObject, Corners, bool)> = pictures
+        // Each picture with whether a group's mask covers it, its place and whether just one image of
+        // the layers is there.
+        let pictures: Vec<(&Node, &ImageObject, bool, Corners, bool)> = pictures
             .into_iter()
-            .filter_map(|(n, im, _)| {
+            .filter_map(|(n, im, group_masked)| {
                 let (_, to_doc) = frame.pages.get(page_for(n.visual_bounds()?, &areas))?;
                 let c = corners(im, *to_doc);
                 let alone = places.iter().filter(|p| at(p, &c)).count() == 1;
-                Some((n, im, c, alone))
+                Some((n, im, group_masked, c, alone))
             })
             .collect();
         // The key of each picture (by its own key and its mask's) taken for a file, by its path.
         let mut keys: BTreeMap<(&str, Option<&str>, &str), Option<String>> = BTreeMap::new();
-        for ((n, im, masked), place) in layers.iter().zip(&places).filter(|((n, im, _), _)| previews(n, im)) {
-            let mut here = pictures.iter().filter(|(_, _, c, _)| at(place, c));
-            let (Some((picture, shown, _, true)), None) = (here.next(), here.next()) else { continue };
+        for ((n, im, group_masked), place) in layers.iter().zip(&places).filter(|((n, im, _), _)| previews(n, im)) {
+            let mut here = pictures.iter().filter(|(_, _, _, c, _)| at(place, c));
+            let (Some((picture, shown, page_masked, _, true)), None) = (here.next(), here.next()) else { continue };
             let Some(old) = doc.images.get(&im.key).and_then(|b| vectorcraft_doc::header_size(&b.bytes)) else { continue };
             if u64::from(shown.width) * u64::from(shown.height) <= u64::from(old.0) * u64::from(old.1) {
                 continue;
             }
             let Some((alpha, link)) = picture_alpha(picture, shown).zip(im.link.as_ref()) else { continue };
-            if *masked && alpha.is_some() {
+            let masked = *group_masked || has_mask(n);
+            if (masked && alpha.is_some()) || (!masked && *page_masked) {
                 continue;
             }
             let key = keys.entry((&shown.key, alpha, &link.path)).or_insert_with(|| {
