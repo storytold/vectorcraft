@@ -13488,8 +13488,9 @@ fn a_brushs_art_places_a_version_7_patterns_tiles_with_its_operands() {
     assert!(!vectorcraft_brush::library(&r.doc).iter().any(|b| b.name == "Spray"), "{:?}", r.warnings);
 }
 
-/// A Scatter brush whose 15 numbers start with 1 colors its art with Tints of the stroke, and one
-/// whose 15 numbers start with 0 keeps the art's colors. The field before the art's name doesn't
+/// A Scatter brush whose 15 numbers start with 1 colors its art with Tints of the stroke, one whose
+/// 15 numbers start with 2 with Tints and Shades, and one whose 15 numbers start with 0, or with a
+/// code that isn't read, keeps the art's colors. The field before the art's name doesn't
 /// count: a brush whose first field is 1 is read by its 15 numbers, and one with 8 numbers, as older
 /// files write their brushes, isn't read as a Scatter brush.
 #[test]
@@ -13499,9 +13500,14 @@ fn a_scatter_brush_in_tints_comes_in_tinted() {
         let r = read_ok(&format!("{}{}{}", brush_art("Dot art", 4.0), plugin_object(SCATTER, "Spray", params), layer("")));
         vectorcraft_brush::library(&r.doc).into_iter().find(|b| b.name == "Spray")
     };
-    for (field, first, colorization) in
-        [("2", "1", Colorization::Tints), ("2", "0", Colorization::None), ("1", "1", Colorization::Tints), ("1", "0", Colorization::None)]
-    {
+    for (field, first, colorization) in [
+        ("2", "1", Colorization::Tints),
+        ("2", "0", Colorization::None),
+        ("2", "2", Colorization::TintsAndShades),
+        ("2", "3", Colorization::None),
+        ("1", "1", Colorization::Tints),
+        ("1", "0", Colorization::None),
+    ] {
         let params = format!("{field} /Dot art/ 5 0 0 0 / {first} 1 1 0 1 1 0 0 0 0 0 0 0 0 0");
         let Some(b) = read(&params) else { panic!("{params}: not read") };
         let BrushKind::Scatter(s) = b.kind else { panic!("scatter") };
@@ -14152,6 +14158,139 @@ fn an_art_brush_with_options_comes_in_brushed_with_them() {
     assert!(filled(&along, 50.0, -2.0) && filled(&along, 90.0, 2.0) && !filled(&along, 10.0, 2.0), "along: the narrow block at the end");
 }
 
+/// Blocks side by side, each 2 wide and 4 high, filled with `colors` (red, green and blue, 0 to 1).
+fn blocks(colors: &[[f64; 3]]) -> String {
+    let block = |(i, [r, g, b]): (usize, &[f64; 3])| {
+        let x = 2.0 * i as f64;
+        format!("{} {} {} 0 {r} {g} {b} Xa\n{}f\n", 1.0 - r, 1.0 - g, 1.0 - b, rect_path(x, 0.0, x + 2.0, 4.0))
+    };
+    colors.iter().enumerate().map(block).collect()
+}
+
+/// A file with the Art brush `Ribbon` in Tints and Shades, its art blocks in `grays`, and a path
+/// stroked red with it whose drawn look is `look`. `fill` is the color of the path's fill and
+/// whether it paints, as the style writes them.
+fn shaded_ribbon(grays: &[f64], look: &str, fill: &str) -> String {
+    let (def, style) = ribbon_with(&[(0, "2")]);
+    let gray_blocks = blocks(&grays.iter().map(|v| [*v; 3]).collect::<Vec<_>>());
+    let section = format!("%AI8_BeginBrushPattern\n(Ribbon art)\n0 A\n{gray_blocks}%AI8_EndBrushPattern\n");
+    let def = def.replace(&lopsided_art("Ribbon art"), &section);
+    let style = style.replace("0 0 0 0 k\n0 0 Xd", fill);
+    let line = "%_20 20 m\n%_100 60 L\n";
+    format!("{def}{style}{}", layer(&format!("0 Ae\nu\n{look}U\n0 0 Xd\n6 () XW\n{line}%_n\n1 (Inked) XW\n")))
+}
+
+/// Gray `v` in tints and shades of red: black and white stay, and what lies between runs from black
+/// to white through red.
+fn shade_of_red(v: f64) -> [f64; 3] {
+    if v < 0.5 { [2.0 * v, 0.0, 0.0] } else { [1.0, 2.0 * v - 1.0, 2.0 * v - 1.0] }
+}
+
+/// A path whose Art brush is in Tints and Shades comes in brushed where its drawn look has the colors
+/// the brush gives its art, and only those and the path's own fill: a look in the brush's Tints, one
+/// without a color the brush gives, one with a color it doesn't, or one in a swatch's color keeps
+/// the drawn look. A copy in the look on `%_` lines, which isn't drawn, counts neither way. The brush
+/// comes into the panel in Tints and Shades for every look.
+#[test]
+fn an_art_brush_in_tints_and_shades_comes_in_brushed_where_its_look_has_its_colors() {
+    use vectorcraft_brush::{BrushKind, Colorization};
+    let grays = [0.0, 0.25, 0.75, 1.0];
+    let shades = grays.map(shade_of_red);
+    let no_fill = "0 0 0 0 k\n0 0 Xd";
+    let filled = "0 0 1 0 k\n0 1 Xd";
+    let yellow = format!("0 0 1 0 k\n{}f\n", rect_path(20.0, 18.0, 100.0, 62.0));
+    let pink = "0 0.5 0.5 0 1 0.5 0.5 Xa\n";
+    let copy = |art: &str| art.lines().map(|l| format!("%_{l}\n")).collect::<String>();
+    let look = blocks(&shades);
+    assert!(look.contains(pink), "{look}");
+    let linked = look.replace(pink, "0 0.5 0.5 0 1 0.5 0.5 (Brand pink) 0 1 Xk\n");
+    let cases = [
+        ("the brush's colors", look.clone(), no_fill, true),
+        ("the brush's colors over the path's fill", format!("{yellow}{look}"), filled, true),
+        ("a fill the path doesn't have", format!("{yellow}{look}"), no_fill, false),
+        ("tints", blocks(&grays.map(|v| [1.0, v, v])), no_fill, false),
+        ("a color missing", blocks(&shades[..3]), no_fill, false),
+        ("a copy in another color", format!("{look}{}", copy(&yellow)), no_fill, true),
+        ("a color only a copy has", format!("{}{}", blocks(&shades[..3]), copy(&blocks(&shades[3..]))), no_fill, false),
+        ("a swatch's color", linked, no_fill, false),
+    ];
+    for (why, look, fill, live) in cases {
+        let r = read_ok(&shaded_ribbon(&grays, &look, fill));
+        let a = art(&r.doc);
+        assert_eq!(matches!(a[0].kind, NodeKind::Path { .. }), live, "{why}: {a:#?}");
+        assert_eq!(r.warnings.iter().any(|w| w.contains("drawn look")), !live, "{why}: {:?}", r.warnings);
+        let lib = vectorcraft_brush::library(&r.doc);
+        let BrushKind::Art(brush) = brush_named(&lib, "Ribbon") else { panic!("{why}: art") };
+        assert_eq!(brush.colorization, Colorization::TintsAndShades, "{why}");
+        if live {
+            assert_eq!(a[0].appearance.stroke().and_then(|s| s.brush.as_deref()), Some("Ribbon"), "{why}");
+        }
+    }
+}
+
+/// A path in Tints and Shades, filled too, opens brushed with up to [`brush::MAX_LOOK_COLORS`]
+/// colors in its brush's art, and keeps its drawn look with more.
+#[test]
+fn an_art_brush_in_tints_and_shades_is_checked_up_to_a_number_of_colors() {
+    let live = |n: usize| {
+        let grays: Vec<f64> = (0..n).map(|i| i as f64 / 1024.0).collect();
+        let look = blocks(&grays.iter().map(|v| shade_of_red(*v)).collect::<Vec<_>>());
+        let look = format!("0 0 1 0 k\n{}f\n{look}", rect_path(20.0, 18.0, 100.0, 62.0));
+        let r = read_ok(&shaded_ribbon(&grays, &look, "0 0 1 0 k\n0 1 Xd"));
+        matches!(art(&r.doc)[0].kind, NodeKind::Path { .. })
+    };
+    assert!(live(brush::MAX_LOOK_COLORS));
+    assert!(!live(brush::MAX_LOOK_COLORS + 1));
+}
+
+/// One import compares so many colors with drawn looks ([`brush::MAX_LOOK_COMPARISONS`]): the paths
+/// before that is spent come in brushed, and the ones after keep their drawn looks.
+#[test]
+fn an_import_compares_the_colors_of_so_many_brushed_paths() {
+    let n = brush::MAX_LOOK_COLORS;
+    let grays: Vec<f64> = (0..n).map(|i| i as f64 / 1024.0).collect();
+    let look = blocks(&grays.iter().map(|v| shade_of_red(*v)).collect::<Vec<_>>());
+    // Each look is a group of `n` paths, each path's color compared with the brush's `n`.
+    let each = n + 1 + n * (1 + n);
+    let live = brush::MAX_LOOK_COMPARISONS / each;
+    assert!(live > 0);
+    let one = shaded_ribbon(&grays, &look, "0 0 0 0 k\n0 0 Xd");
+    let (start, end) = (one.find("0 Ae\nu\n").unwrap(), one.rfind("\nLB\n").unwrap());
+    let path = one[start..end].to_owned();
+    let r = read_ok(&format!("{}{}", &one[..start], vec![path; live + 2].join("\n") + &one[end..]));
+    let brushed: Vec<bool> = art(&r.doc).iter().map(|a| matches!(a.kind, NodeKind::Path { .. })).collect();
+    let mut want = vec![true; live];
+    want.extend([false, false]);
+    assert_eq!(brushed, want);
+}
+
+/// A hidden object in the art of a brush in Tints and Shades is in no look: a path whose look has the
+/// colors of the rest comes in brushed, and one whose look lacks a shown object's color doesn't.
+#[test]
+fn hidden_art_of_a_brush_in_tints_and_shades_is_not_looked_for() {
+    let grays = [0.0, 0.75];
+    let file = shaded_ribbon(&grays, &blocks(&grays.map(shade_of_red)), "0 0 0 0 k\n0 0 Xd");
+    let brushed = |hidden: u8| {
+        let end = "%AI8_EndBrushPattern\n";
+        let r = read_ok(&file.replace(end, &format!("{hidden} Xw\n{}0 Xw\n{end}", blocks(&[[0.25; 3]]))));
+        matches!(art(&r.doc)[0].kind, NodeKind::Path { .. })
+    };
+    assert!(brushed(1), "the third color is hidden");
+    assert!(!brushed(0), "the third color is shown");
+}
+
+/// A path of no length, on which the brush draws nothing, comes in brushed in Tints and Shades with
+/// its empty look.
+#[test]
+fn a_path_of_no_length_in_tints_and_shades_comes_in_brushed() {
+    let file = shaded_ribbon(&[0.0, 0.25], "", "0 0 0 0 k\n0 0 Xd");
+    assert!(matches!(art(&read_ok(&file).doc)[0].kind, NodeKind::Group { .. }), "a path with a length keeps the look");
+    let r = read_ok(&file.replace("%_100 60 L\n", "%_20 20 L\n"));
+    let a = art(&r.doc);
+    assert!(matches!(a[0].kind, NodeKind::Path { .. }), "{a:#?}");
+    assert_eq!(a[0].appearance.stroke().and_then(|s| s.brush.as_deref()), Some("Ribbon"));
+}
+
 /// A path whose Art brush tints its art with a stroke color linked to a swatch (Tints, a spot
 /// color) comes in brushed: the brush draws the art in tints of that swatch, linked to it, so the
 /// spot ink stays on its plate.
@@ -14270,7 +14409,7 @@ fn an_art_brushed_path_the_brush_cant_draw_keeps_its_drawn_look() {
     ];
     // The brush's own settings, which the path shares, but VectorCraft doesn't draw as the file does.
     let own = [
-        ("both brush and path: tints and shades", &[(0, "2")][..]),
+        ("both brush and path: tints and shades, the look in other colors", &[(0, "2")][..]),
         ("both: hue shift", &[(0, "3")]),
         ("both: spacing", &[(2, "1")]),
         ("both: another adjustment", &[(3, "2")]),

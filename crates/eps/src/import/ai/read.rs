@@ -533,8 +533,8 @@ struct BrushesKept {
     read: (usize, usize),
     /// Which of [`Reader::brush_drafts`] are kept as brushes.
     kept: Vec<bool>,
-    /// The art an Art brush draws as the file does, with its length.
-    bending: HashMap<String, f64>,
+    /// The art an Art brush draws as the file does.
+    bending: HashMap<String, super::brush::BendingArt>,
 }
 
 /// What the pages the art may be compared with are worked out from: the move into the document,
@@ -690,6 +690,9 @@ struct Reader<'a> {
     /// How many more strokes with dashes aligned to corners this import may draw to check
     /// ([`super::MAX_DASH_CHECKS`]).
     dash_checks: usize,
+    /// How much more work this import may do comparing colors with drawn looks
+    /// ([`super::brush::MAX_LOOK_COMPARISONS`]).
+    look_comparisons: usize,
     /// Whether this reader reads only what comes before the first layer (swatches, brushes, styles,
     /// symbols) for a file whose layers another reader reads: it makes no more checks once it
     /// reaches the layers, so it spends none of theirs.
@@ -1015,6 +1018,7 @@ impl<'a> Reader<'a> {
             envelope_spent: super::envelope::Spent::default(),
             page_cache: None,
             dash_checks: super::MAX_DASH_CHECKS,
+            look_comparisons: super::brush::MAX_LOOK_COMPARISONS,
             defs_only: false,
             warped_type: Vec::new(),
             typed_envelopes: Vec::new(),

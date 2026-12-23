@@ -904,23 +904,22 @@ impl<'a> Reader<'a> {
             })
         };
         let appearance = self.styles.get(&style).filter(|st| !(sampled && follows_pen(st))).and_then(|st| {
-            styled(
-                object,
-                look,
-                st,
-                &StylePaints {
-                    gradients: &self.gradients,
-                    patterns: &self.pattern_tiles,
-                    names: &self.global_names,
-                    v7_patterns: &self.v7_patterns,
-                    brushes: &self.brush_drafts,
-                    kept: &self.brushes_kept.kept,
-                    bending: &self.brushes_kept.bending,
-                    arrowheads: &self.arrowheads,
-                    space,
-                },
-            )
-            .map(|mut appearance| {
+            let paints = StylePaints {
+                gradients: &self.gradients,
+                patterns: &self.pattern_tiles,
+                names: &self.global_names,
+                v7_patterns: &self.v7_patterns,
+                brushes: &self.brush_drafts,
+                kept: &self.brushes_kept.kept,
+                bending: &self.brushes_kept.bending,
+                arrowheads: &self.arrowheads,
+                space,
+            };
+            // Inside a copy on `%_` lines everything is, so nothing tells the look's own copies apart.
+            let copies = (!hidden).then_some(&self.hidden_ids);
+            let appearance =
+                styled(object, look, st, &paints).filter(|_| shaded_as_look(object, look, st, &paints, copies, &mut self.look_comparisons));
+            appearance.map(|mut appearance| {
                 // Strokes and effects at the document's scale, as the art (a Large Canvas copy's is scaled up).
                 let k = space.determinant().abs().sqrt();
                 if k.is_finite() && k > 0.0 && (k - 1.0).abs() > 1e-9 {
@@ -1214,11 +1213,108 @@ struct StylePaints<'a> {
     brushes: &'a [super::super::brush::BrushDraft],
     /// Which of [`Self::brushes`] are kept as brushes ([`super::super::brush::kept`]).
     kept: &'a [bool],
-    /// The art an Art brush draws as the file does, with its length ([`super::super::brush::bending_art`]).
-    bending: &'a HashMap<String, f64>,
+    /// The art an Art brush draws as the file does ([`super::super::brush::bending_art`]).
+    bending: &'a HashMap<String, super::super::brush::BendingArt>,
     /// The heads of the arrowhead symbols strokes name ([`Reader::arrowheads`]).
     arrowheads: &'a HashMap<String, Option<Arc<CustomArrowhead>>>,
     space: Affine,
+}
+
+impl StylePaints<'_> {
+    /// The brush the Brushes panel keeps under `name`.
+    fn brush(&self, name: &str) -> Option<&super::super::brush::BrushDraft> {
+        self.brushes.iter().zip(self.kept).find(|(d, kept)| **kept && d.name == name).map(|(d, _)| d)
+    }
+}
+
+/// Does `look` have the colors the path `object` is painted with in style `st`, where an Art brush in
+/// Tints and Shades is among its strokes (without one, yes)? The look must have every color such a
+/// brush gives its art, unless the path has no length and the brush draws nothing, and no solid
+/// color that none of the style's fills and strokes paints: each as it displays (within 1/50 per
+/// channel) and linked to the same swatch or none. It has a gradient or a pattern only where the
+/// style does. What the look doesn't draw is left out: hidden members (unless the look is hidden
+/// itself) and the copies on `%_` lines, `copies`. No, once the import has spent `left`
+/// ([`super::super::brush::MAX_LOOK_COMPARISONS`]). [`styled`] takes a style with such a stroke only
+/// where it is the style's one stroke, so the colors are those of one brush and a fill.
+fn shaded_as_look(
+    object: &Node,
+    look: &Node,
+    st: &crate::import::ai::style::ArtStyle,
+    paints: &StylePaints,
+    copies: Option<&HashSet<NodeId>>,
+    left: &mut usize,
+) -> bool {
+    use crate::import::ai::brush::{PathBrush, drawn_paints, shades, walk_painted};
+    use crate::import::ai::style::StyleItem;
+    use std::ops::ControlFlow;
+    let shaded = |i: &StyleItem| matches!(i, StyleItem::Stroke { brush: Some((_, PathBrush::Art(s))), .. } if shades(s));
+    if !st.items.iter().any(shaded) {
+        return true;
+    }
+    if *left == 0 {
+        return false;
+    }
+    // Take `n` off what is left: with less than that left, nothing is.
+    let mut spend = |n: usize| {
+        let rest = left.checked_sub(n);
+        *left = rest.unwrap_or(0);
+        rest.is_some()
+    };
+    let solid = |p: &Paint| match p {
+        Paint::Solid { color, swatch, .. } => Some((color.to_rgb(), swatch.clone())),
+        _ => None,
+    };
+    // Each color to look for, and whether the look must have it.
+    let mut painted = vec![];
+    for item in &st.items {
+        let own = match item {
+            StyleItem::Stroke { paint, brush: Some((name, PathBrush::Art(s))), .. } if !paint.is_none() => {
+                let Some(own) = paints.brush(name).and_then(|d| drawn_paints(d, s, paint, paints.bending)) else { return false };
+                own
+            }
+            StyleItem::Fill(paint) | StyleItem::Stroke { paint, .. } => vec![paint.clone()],
+            StyleItem::Gradient { .. } | StyleItem::Pattern { .. } => vec![],
+        };
+        painted.extend(own.iter().filter_map(solid).map(|c| (c, shaded(item))));
+    }
+    let has_length = object.geometric_bounds().is_some_and(|b| b.width().max(b.height()) > 1e-9);
+    let swatched = st.items.iter().any(|i| matches!(i, StyleItem::Gradient { .. } | StyleItem::Pattern { .. }));
+    let mut found = vec![false; painted.len()];
+    let undrawn = |n: &Node| (look.visible && !n.visible) || copies.is_some_and(|c| c.contains(&n.id));
+    let painted_len = painted.len();
+    if !spend(painted_len) {
+        return false;
+    }
+    let known = walk_painted(look, &mut |n| {
+        if !spend(1) {
+            return ControlFlow::Break(());
+        }
+        if undrawn(n) {
+            return ControlFlow::Continue(false);
+        }
+        for p in vectorcraft_doc::swatches::node_paints(n).filter(|p| !p.is_none()) {
+            let Some((rgb, swatch)) = solid(p) else {
+                if swatched {
+                    continue;
+                }
+                return ControlFlow::Break(());
+            };
+            if !spend(painted_len) {
+                return ControlFlow::Break(());
+            }
+            let mut any = false;
+            for (((want, linked), _), found) in painted.iter().zip(&mut found) {
+                if swatch == *linked && rgb.iter().zip(want).all(|(a, b)| (a - b).abs() <= 0.02) {
+                    (*found, any) = (true, true);
+                }
+            }
+            if !any {
+                return ControlFlow::Break(());
+            }
+        }
+        ControlFlow::Continue(true)
+    });
+    known.is_continue() && painted.iter().zip(found).all(|((_, required), found)| found || !(*required && has_length))
 }
 
 /// A placed file's `` ` `` operands → its matrix, its box and its path: an array of six numbers, four
@@ -1552,7 +1648,7 @@ fn styled(object: &Node, look: &Node, st: &crate::import::ai::style::ArtStyle, p
                 // image draws no stroke). An Art brush is read on a path or a compound path with
                 // no effects.
                 if let Some((name, settings)) = brush {
-                    let (draft, _) = paints.brushes.iter().zip(paints.kept).find(|(d, kept)| **kept && &d.name == name)?;
+                    let draft = paints.brush(name)?;
                     if !super::super::brush::draws_as(draft, settings, paints.bending) {
                         return None;
                     }

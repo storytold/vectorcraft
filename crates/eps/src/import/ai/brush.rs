@@ -36,15 +36,18 @@
 //!   only its first 3 numbers (its scale is the third).
 //!   - Scatter: the size (2, 3), spacing (5, 6) and scatter (8, 9) as (low, high) factors of the
 //!     art, the rotation in degrees (11, 12), how each varies (4, 7, 10, 13) and whether the
-//!     rotation follows the path (14), and 1 Tints (1).
+//!     rotation follows the path (14), and the colorization (1).
 //!   - Art: numbers 2 to 15 are the settings a path's art style holds as entries ([`ArtSettings`]):
-//!     the colorization (2: 0 None, 1 Tints; other codes color the art otherwise), the width as a factor
+//!     the colorization (2), the width as a factor
 //!     (3), `Spacing` (4), `Adjustment` (5), flipped along (6) and across (7), Scale Proportionately
 //!     (8), the lowest and highest width when the width follows the pen (9, 10, not drawn otherwise),
 //!     how the width varies (11, 0 Fixed), Stretch Between Guides (12) and the lengths of the art
 //!     before its first guide and after its second (13, 14, in the art's units, measured before
 //!     the art is flipped along the path), and `FoldAdjustment` (15).
 //!   - Pattern: its scale as a factor (3).
+//!   - The colorization codes: 0 None, 1 Tints and 2 Tints and Shades, 2 by the order of the Brush
+//!     Options menu, so a path in it is read only when its drawn look has the colors the brush gives
+//!     ([`drawn_paints`]). Other codes aren't read: a Hue Shift's key color isn't known.
 //! - A Bristle brush's parameters start with 8 numbers: two codes, then the stiffness, bristle
 //!   thickness, density, paint opacity and bristle length as fractions and the size in
 //!   millimeters.
@@ -54,16 +57,17 @@
 //!
 //! What isn't read keeps its default: an Art brush's settings that VectorCraft doesn't draw as the
 //! file does ([`art_options`]) apart from its colorization, the pattern brush's tiles
-//! (which slot is which tile isn't known) and the colorization of the other brushes, which is left
+//! (which slot is which tile isn't known) and a colorization whose code isn't read, which is left
 //! at None so the art keeps its own colors.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use kurbo::Affine;
 use vectorcraft_brush::{ArtBrush, ArtScale, Bristle, Brush, BrushKind, Calligraphic, Colorization, Scatter, Variation};
 use vectorcraft_color::Paint;
-use vectorcraft_doc::{AppearanceItem, Node, NodeKind, Scaling};
+use vectorcraft_doc::{Appearance, AppearanceItem, FillLayer, Node, NodeId, NodeKind, Scaling};
 
 use super::lex::{Lexer, Tok};
 use super::obj::Names;
@@ -89,6 +93,19 @@ pub(super) const MAX_BRUSH_ART: usize = 5 * MAX_BRUSHES;
 pub(super) const MAX_BRUSH_ART_COLORS: usize = 20_000;
 /// Most [`art_weight`] copied into the brushes of one file, each brush counting its own copy.
 const MAX_BRUSH_ART_NODES: usize = 250_000;
+
+/// Most colors of an Art brush's art compared with a path's drawn look ([`drawn_paints`]): a path
+/// whose brush has more and is in Tints and Shades keeps its drawn look.
+pub(super) const MAX_LOOK_COLORS: usize = 256;
+
+/// Most work one import does comparing the colors of brushes in Tints and Shades with drawn looks
+/// (each of a look's colors with each of a brush's, and each object visited): past it, such paths
+/// keep their drawn looks.
+#[cfg(not(test))]
+pub(super) const MAX_LOOK_COMPARISONS: usize = 1 << 26;
+/// The same for tests, which reach it with a small file.
+#[cfg(test)]
+pub(super) const MAX_LOOK_COMPARISONS: usize = 1 << 18;
 
 /// Most bytes of a plug-in object's parameters read (the brush manager's order of [`MAX_BRUSHES`]
 /// brushes with long names fits): the rest is left out.
@@ -265,9 +282,76 @@ pub(super) fn art_bends(art: &Node) -> bool {
     bends
 }
 
-/// The art sections of `drafts`' Art brushes that an Art brush draws as the file does, with the
-/// length of each (its width, the art running left to right).
-pub(super) fn bending_art(drafts: &[BrushDraft], art: &HashMap<String, Node>) -> HashMap<String, f64> {
+/// Art that an Art brush draws as the file does ([`art_bends`]).
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct BendingArt {
+    /// Its width: the art runs left to right.
+    length: f64,
+    /// The solid paints it draws with, each once: `None` past [`MAX_LOOK_COLORS`].
+    paints: Option<Vec<Paint>>,
+}
+
+/// Visit `n` and the objects in it that paint until `f` breaks: `f` tells whether to visit what the
+/// object it is given holds. A compound path paints with its own paints and not with its members'.
+pub(super) fn walk_painted<'a>(n: &'a Node, f: &mut impl FnMut(&'a Node) -> ControlFlow<(), bool>) -> ControlFlow<()> {
+    if f(n)? && !matches!(n.kind, NodeKind::Compound { .. }) {
+        for c in n.children().into_iter().flatten() {
+            walk_painted(c, f)?;
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+impl BendingArt {
+    fn of(art: &Node) -> Option<Self> {
+        if !art_bends(art) {
+            return None;
+        }
+        let length = art.geometric_bounds()?.width();
+        // Hidden objects and points alone leave nothing in a look.
+        let undrawn = |n: &Node| {
+            let size = |b: craft_geom::Rect| b.width().max(b.height());
+            !n.visible || (!matches!(n.kind, NodeKind::Group { .. }) && n.geometric_bounds().is_none_or(|b| size(b) <= 1e-9))
+        };
+        let mut paints: Vec<Paint> = vec![];
+        let all = walk_painted(art, &mut |n| {
+            if undrawn(n) {
+                return ControlFlow::Continue(false);
+            }
+            for p in vectorcraft_doc::swatches::node_paints(n) {
+                if !p.is_none() && !paints.contains(p) {
+                    if paints.len() == MAX_LOOK_COLORS {
+                        return ControlFlow::Break(());
+                    }
+                    paints.push(p.clone());
+                }
+            }
+            ControlFlow::Continue(true)
+        });
+        Some(Self { length, paints: all.is_continue().then_some(paints) })
+    }
+}
+
+/// Do Art brush settings `s` color the art in Tints and Shades?
+pub(super) fn shades(s: &ArtSettings) -> bool {
+    colorization(s[0]) == Some(Colorization::TintsAndShades)
+}
+
+/// What the Art brush `draft` with settings `s` paints its art with on a path stroked in `stroke`:
+/// the art's paints as [`vectorcraft_brush::colorize`] colors them. `None` when `s` gives a
+/// colorization that isn't read, or for art that doesn't bend or that has more than
+/// [`MAX_LOOK_COLORS`].
+pub(super) fn drawn_paints(draft: &BrushDraft, s: &ArtSettings, stroke: &Paint, bending: &HashMap<String, BendingArt>) -> Option<Vec<Paint>> {
+    let DraftKind::Art { art, .. } = &draft.kind else { return None };
+    let paints = bending.get(art)?.paints.as_ref()?;
+    let items = paints.iter().map(|p| AppearanceItem::Fill(FillLayer::new(p.clone()))).collect();
+    let mut n = Node::path(NodeId(0), craft_geom::PathData::new(vec![]), Appearance { items, ..Appearance::default() });
+    vectorcraft_brush::colorize(&mut n, colorization(s[0])?, stroke);
+    Some(vectorcraft_doc::swatches::node_paints(&n).cloned().collect())
+}
+
+/// The art sections of `drafts`' Art brushes that an Art brush draws as the file does.
+pub(super) fn bending_art(drafts: &[BrushDraft], art: &HashMap<String, Node>) -> HashMap<String, BendingArt> {
     let names: HashSet<&String> = drafts
         .iter()
         .filter_map(|d| match &d.kind {
@@ -275,15 +359,16 @@ pub(super) fn bending_art(drafts: &[BrushDraft], art: &HashMap<String, Node>) ->
             _ => None,
         })
         .collect();
-    names.into_iter().filter_map(|n| art.get(n).filter(|a| art_bends(a)).and_then(|a| a.geometric_bounds()).map(|b| (n.clone(), b.width()))).collect()
+    names.into_iter().filter_map(|n| art.get(n).and_then(BendingArt::of).map(|a| (n.clone(), a))).collect()
 }
 
 /// Does the brush `draft` draw as `settings`, the settings a path's art style gives it? A path whose
 /// settings differ (Options of Selected Object) keeps its drawn look: a stroke names a brush, and
 /// has no settings of its own. An Art brush's settings that don't draw ([`drawn`]) may differ, and
 /// the path's own settings must be ones the brush would open with ([`art_options`], [`opens_live`]).
-/// `bending`: [`bending_art`].
-pub(super) fn draws_as(draft: &BrushDraft, settings: &PathBrush, bending: &HashMap<String, f64>) -> bool {
+/// `bending`: [`bending_art`]. In Tints and Shades, the path's drawn look must have the brush's colors
+/// too ([`drawn_paints`]), which `read::ops`' `shaded_as_look` checks.
+pub(super) fn draws_as(draft: &BrushDraft, settings: &PathBrush, bending: &HashMap<String, BendingArt>) -> bool {
     let close = |a: f64, b: f64| (a - b).abs() <= 1e-3 * a.abs().max(b.abs()).max(1.0);
     match (&draft.kind, settings) {
         (DraftKind::Calligraphic(d), PathBrush::Calligraphic(c)) => {
@@ -296,13 +381,13 @@ pub(super) fn draws_as(draft: &BrushDraft, settings: &PathBrush, bending: &HashM
         (DraftKind::Art { settings: Some(d), art: name, .. }, PathBrush::Art(s)) => {
             let (dd, ds) = (drawn(d), drawn(s));
             art_options(s).is_some()
-                && bending.get(name).is_some_and(|length| {
+                && bending.get(name).is_some_and(|art| {
                     // The guides match as lengths and as fractions of the art's length, so they differ
                     // neither on short art nor near the ends of long art.
                     dd.iter().zip(ds).all(|(a, b)| close(*a, b))
-                        && [11, 12].iter().all(|&i| close(dd[i] / length, ds[i] / length))
-                        && opens_live(d, *length)
-                        && opens_live(s, *length)
+                        && [11, 12].iter().all(|&i| close(dd[i] / art.length, ds[i] / art.length))
+                        && opens_live(d, art)
+                        && opens_live(s, art)
                 })
         }
         _ => false,
@@ -322,23 +407,29 @@ fn drawn(s: &ArtSettings) -> ArtSettings {
     out
 }
 
+/// The colorization a brush's code gives: `None` for codes that aren't read.
+fn colorization(code: f64) -> Option<Colorization> {
+    match code {
+        0.0 => Some(Colorization::None),
+        1.0 => Some(Colorization::Tints),
+        2.0 => Some(Colorization::TintsAndShades),
+        _ => None,
+    }
+}
+
 /// What an Art brush's settings give VectorCraft's Art brush, its guides apart ([`guides`]): `None`
-/// when VectorCraft doesn't draw them as the file does: a colorization other than None or Tints, a
+/// when VectorCraft doesn't draw them as the file does: a [`colorization`] that isn't read, a
 /// width outside [`ArtBrush::WIDTH_RANGE`] or one that varies, both Scale Proportionately and Stretch
 /// Between Guides, a flip or scale that isn't 0 or 1, or a `Spacing`, `Adjustment` or
 /// `FoldAdjustment` other than 0, 1 and 1 (what other values change isn't known).
 fn art_options(s: &ArtSettings) -> Option<ArtBrush> {
-    let [colorization, scaling, spacing, adjustment, along, across, proportional, _, _, varies, segmented, _, _, fold] = *s;
+    let [color, scaling, spacing, adjustment, along, across, proportional, _, _, varies, segmented, _, _, fold] = *s;
     let switch = |v: f64| match v {
         0.0 => Some(false),
         1.0 => Some(true),
         _ => None,
     };
-    let colorization = match colorization {
-        0.0 => Colorization::None,
-        1.0 => Colorization::Tints,
-        _ => return None,
-    };
+    let colorization = colorization(color)?;
     let width = scaling * 100.0;
     let (low, high) = ArtBrush::WIDTH_RANGE;
     if !(low..=high).contains(&width) || varies != 0.0 || spacing != 0.0 || adjustment != 1.0 || fold != 1.0 {
@@ -371,12 +462,13 @@ fn guides_fit(s: &ArtSettings, length: f64) -> bool {
     s[10] == 0.0 || guides(s, length).is_some()
 }
 
-/// Does a path with Art brush settings `s`, its art of length `length`, open with the brush on its
-/// stroke? Its guides must fit ([`guides_fit`]). Scale Proportionately keeps the drawn look:
+/// Does a path with Art brush settings `s` and the art `art` open with the brush on its stroke? Its
+/// guides must fit ([`guides_fit`]), and in Tints and Shades the art's colors must be few enough to
+/// compare with its drawn look ([`MAX_LOOK_COLORS`]). Scale Proportionately keeps the drawn look:
 /// VectorCraft's Art brush sizes proportional art by the path's length and not by the stroke's
 /// weight.
-fn opens_live(s: &ArtSettings, length: f64) -> bool {
-    s[6] == 0.0 && guides_fit(s, length)
+fn opens_live(s: &ArtSettings, art: &BendingArt) -> bool {
+    s[6] == 0.0 && guides_fit(s, art.length) && (!shades(s) || art.paints.is_some())
 }
 
 /// The brush named `name` of kind `kind` from its parameters `params`.
@@ -424,8 +516,7 @@ pub(super) fn parse_tool_object(kind: Tool, name: &str, params: &str) -> Result<
                         scatter,
                         rotation,
                         rotation_relative_to_path: *p14 == 1.0,
-                        // The first of the 15 numbers: 1 is Tints.
-                        colorization: if n.first() == Some(&1.0) { Colorization::Tints } else { Colorization::None },
+                        colorization: n.first().and_then(|c| colorization(*c)).unwrap_or(Colorization::None),
                         modes: Some(modes),
                         ..Scatter::default()
                     };
@@ -440,7 +531,7 @@ pub(super) fn parse_tool_object(kind: Tool, name: &str, params: &str) -> Result<
                         match art_options(settings).filter(|_| first == 1.0) {
                             Some(brush) => (brush, Some(*settings)),
                             None => {
-                                let colorization = if settings[0] == 1.0 { Colorization::Tints } else { Colorization::None };
+                                let colorization = colorization(settings[0]).unwrap_or(Colorization::None);
                                 (ArtBrush { colorization, ..ArtBrush::default() }, None)
                             }
                         }
@@ -792,7 +883,7 @@ pub(crate) fn read_brush_object(plugin: &str, name: &str, params: &str, art: Opt
         && match &drafts[0].kind {
             DraftKind::Calligraphic(_) => true,
             DraftKind::Art { settings: Some(s), art: section, .. } => {
-                bending_art(&drafts, &sections).get(section).is_some_and(|length| opens_live(s, *length))
+                bending_art(&drafts, &sections).get(section).is_some_and(|art| opens_live(s, art))
             }
             _ => false,
         };
@@ -832,8 +923,8 @@ pub(crate) struct BrushesRead {
     /// The brush a stroke that names a brush is drawn with, by name: the first one kept
     /// ([`kept`]), as an index in [`Self::drafts`].
     by_name: HashMap<String, usize>,
-    /// The art an Art brush draws as the file does, with its length ([`bending_art`]).
-    bending: HashMap<String, f64>,
+    /// The art an Art brush draws as the file does ([`bending_art`]).
+    bending: HashMap<String, BendingArt>,
 }
 
 impl BrushesRead {

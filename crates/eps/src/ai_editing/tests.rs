@@ -12633,6 +12633,37 @@ fn art_brushes_with_options_are_read_back_with_them() {
     }
 }
 
+/// Art and Scatter brushes in Tints and Shades are written in it, and a path with the Art brush, its art
+/// in black, grays and white, comes back as the path with the brush on its stroke.
+#[test]
+fn brushes_in_tints_and_shades_are_read_back_in_them() {
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization, Scatter};
+    let colorization = Colorization::TintsAndShades;
+    let block = |(i, v): (usize, f32)| {
+        let r = Rect::new(10.0 * i as f64, 0.0, 10.0 * i as f64 + 10.0, 8.0);
+        let id = vectorcraft_doc::NodeId(i as u64 + 2);
+        Arc::new(Node::path(id, shapes::rectangle(r), Appearance::basic(solid(Color::rgb(v, v, v)), Paint::None, 0.0)))
+    };
+    let grays = Node::group(vectorcraft_doc::NodeId(1), [0.0, 0.25, 0.75, 1.0].into_iter().enumerate().map(block).collect());
+    let lib = [
+        Brush { name: "Shaded".into(), kind: BrushKind::Art(ArtBrush { art: grays, colorization, ..ArtBrush::default() }) },
+        Brush { name: "Spray".into(), kind: BrushKind::Scatter(Scatter { art: brush_art_node(), colorization, ..Scatter::default() }) },
+    ];
+    let mut doc = Document::new(300.0, 200.0);
+    vectorcraft_brush::store(&mut doc, &lib);
+    brushed(&mut doc, "Shaded", (20.0, 50.0), (280.0, 60.0), 1.0);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(!out.warnings.iter().any(|w| w == writer::BRUSHES || w == writer::STROKES), "{:?}", out.warnings);
+    let back = read_back(&doc);
+    let got = vectorcraft_brush::library(&back);
+    assert_eq!(got.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["Shaded", "Spray"]);
+    let (BrushKind::Art(a), BrushKind::Scatter(s)) = (&got[0].kind, &got[1].kind) else { panic!("{got:?}") };
+    assert_eq!((a.colorization, s.colorization), (colorization, colorization));
+    let n = &back.layers[0].children().unwrap()[0];
+    assert!(matches!(n.kind, NodeKind::Path { .. }), "the path, not its look: {n:#?}");
+    assert_eq!(n.appearance.stroke().and_then(|s| s.brush.as_deref()), Some("Shaded"));
+}
+
 /// A compound path with the Calligraphic brush comes back as that compound path with the brush on its
 /// stroke; a filled ellipse with it comes back with its fill and the brush.
 #[test]
@@ -13145,7 +13176,7 @@ fn brushes_write_the_same_bytes_again() {
 /// that leaves it out: an Art brush whose art is a group with a fill of its own, a Scatter brush whose
 /// art is a path without points, an Art brush whose art is a group without members, Pattern and Bristle
 /// brushes, Art brushes overlapping, with a width that varies, in another direction or with guides
-/// that leave no art between them, Art and Scatter brushes in Tints and Shades or Hue Shift, a
+/// that leave no art between them, Art and Scatter brushes in Hue Shift, a
 /// brush whose name holds a slash and a second brush of a name. A brush left out doesn't take its
 /// name from a later one.
 #[test]
@@ -13173,12 +13204,7 @@ fn brushes_the_reader_cant_read_are_left_out() {
         ("width varies", art_with(&|a| a.width_mode = Some(Variation::Pressure))),
         ("direction", art_with(&|a| a.direction = Direction::RightToLeft)),
         ("guides with no art between them", art_with(&|a| a.scale = ArtScale::BetweenGuides { start: 0.5, end: 0.5 })),
-        ("art tints and shades", art_with(&|a| a.colorization = Colorization::TintsAndShades)),
         ("art hue shift", art_with(&|a| a.colorization = hue)),
-        (
-            "scatter tints and shades",
-            BrushKind::Scatter(vectorcraft_brush::Scatter { colorization: Colorization::TintsAndShades, ..scatter.clone() }),
-        ),
         ("scatter hue shift", BrushKind::Scatter(vectorcraft_brush::Scatter { colorization: hue, ..scatter.clone() })),
     ];
     let left_out = |extra: Vec<Brush>, why: &str| {

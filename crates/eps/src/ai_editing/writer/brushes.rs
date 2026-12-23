@@ -23,7 +23,7 @@ use super::{Writer, Xy};
 use crate::ai_ops;
 use crate::ps;
 
-pub(in crate::ai_editing) const BRUSHES: &str = "Pattern and Bristle brushes, Art brushes that don't run their art from left to right, that overlap or whose width follows the pen, Scatter and Art brushes in Tints and Shades or Hue Shift, brushes whose art or its opacity masks' art holds an empty path or group or more than paths, compound paths and groups with one solid fill and one plain stroke each, or opacity masks on a compound path's members or more than seven deep in one another's art, brushes whose names hold a slash or repeat an earlier brush's name, brushes that would open with other settings, brushes past the number or the amount of art one file's brushes can hold, and every brush on a large canvas are left out of the Brushes panel in the editing data for other apps";
+pub(in crate::ai_editing) const BRUSHES: &str = "Pattern and Bristle brushes, Art brushes that don't run their art from left to right, that overlap or whose width follows the pen, Scatter and Art brushes in Hue Shift, brushes whose art or its opacity masks' art holds an empty path or group or more than paths, compound paths and groups with one solid fill and one plain stroke each, or opacity masks on a compound path's members or more than seven deep in one another's art, brushes whose names hold a slash or repeat an earlier brush's name, brushes that would open with other settings, brushes past the number or the amount of art one file's brushes can hold, and every brush on a large canvas are left out of the Brushes panel in the editing data for other apps";
 
 /// Most brushes written (the reader's limit).
 const MAX_BRUSHES: usize = 4096;
@@ -108,7 +108,8 @@ fn colorization_code(c: Colorization) -> Option<f64> {
     match c {
         Colorization::None => Some(0.0),
         Colorization::Tints => Some(1.0),
-        Colorization::TintsAndShades | Colorization::HueShift { .. } => None,
+        Colorization::TintsAndShades => Some(2.0),
+        Colorization::HueShift { .. } => None,
     }
 }
 
@@ -148,9 +149,9 @@ fn scatter_params(s: &Scatter, art: &str) -> Option<String> {
 
 /// An Art brush's settings as its parameters' numbers 2 to 15 give them and a brushed stroke's filter
 /// holds them ([`ART_SETTINGS`]): `None` for options the reader doesn't read (it reads an Art brush
-/// that runs its art from left to right without overlap, at a fixed width, in Tints or keeping its
-/// colors). The guides of Stretch Between Guides are the lengths of the art before the first and
-/// after the second, measured before the art is flipped along the path.
+/// that runs its art from left to right without overlap, at a fixed width, in Tints, in Tints and
+/// Shades or keeping its colors). The guides of Stretch Between Guides are the lengths of the art
+/// before the first and after the second, measured before the art is flipped along the path.
 fn art_settings(a: &ArtBrush) -> Option<[f64; 14]> {
     if a.direction != Direction::LeftToRight || a.width_mode.is_some() || a.overlap {
         return None;
