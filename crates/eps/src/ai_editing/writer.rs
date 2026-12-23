@@ -192,6 +192,8 @@ struct EnvelopeContents {
 }
 
 pub(super) struct Writer<'a> {
+    /// Template layers are written with their own Print and Dim Images settings, as in an EPS's data.
+    pub(super) template_settings: bool,
     doc: &'a Document,
     /// The document → art space.
     to_art: Affine,
@@ -432,6 +434,7 @@ impl<'a> Writer<'a> {
     /// A writer of `doc`'s art through `to_art`; `origin` is art space's origin on the canvas.
     pub(super) fn new(doc: &'a Document, to_art: Affine, origin: (f64, f64)) -> Self {
         Self {
+            template_settings: false,
             doc,
             to_art,
             mask_canvas_scale: 1.0,
@@ -729,15 +732,17 @@ impl<'a> Writer<'a> {
         // clipping path or compound path, outside any art cut to a clipping object, is written as
         // one ([`Self::clip_group`] writes the others).
         let clips = *clip && after.is_empty() && self.clip.is_none() && children.first().is_some_and(|c| clip_path(c).is_some());
-        // A template layer doesn't print and shows dimmed, and has a flag of its own.
+        // A template layer doesn't print and shows dimmed, and has a flag of its own. An EPS's data
+        // has the layer's own Print and Dim Images settings beside the flag.
+        let dimmed_template = *template && !self.template_settings;
         let _ = writeln!(
             self.body,
             "%AI5_BeginLayer\n{} {} {} {} {} 0 1 {index} {r} {g} {b} {} {dim} {} Lb\n{} Ln",
             flag(n.visible),
             flag(*preview),
             flag(!n.locked),
-            flag(*printable && !*template),
-            flag(dim_images.is_some() || *template),
+            flag(*printable && !dimmed_template),
+            flag(dim_images.is_some() || dimmed_template),
             flag(*template),
             flag(clips),
             ps::bytes(name.as_bytes()),
@@ -1363,8 +1368,10 @@ impl<'a> Writer<'a> {
 
     /// A clipping group: `q`, its members, its clipping path or compound path last (the top object:
     /// a mask shows the objects beneath it, §5.6.2) with `W`, `Q`, then the group's transparency.
-    /// `Q` sets back the state at `q`. A clipping object of another kind cuts the members instead,
-    /// in a group ([`Self::clip_contents`]). A clipping group without members is an empty group.
+    /// `Q` sets back the locked and hidden state at `q`, but not the transparency: the last `Xy` in
+    /// the group stays in force after it, as the reader reads it. A clipping object of another kind
+    /// cuts the members instead, in a group ([`Self::clip_contents`]). A clipping group without
+    /// members is an empty group.
     fn clip_group(&mut self, children: &[Arc<Node>], xy: Xy) {
         if self.clip.is_some() || children.first().is_none_or(|c| clip_path(c).is_none()) {
             self.warn_cut(children.first());
@@ -1378,12 +1385,12 @@ impl<'a> Writer<'a> {
             }
             return;
         }
-        let at_q = (self.state, self.gs);
+        let at_q = self.state;
         if !self.open_group("q") {
             return;
         }
         self.clipped(children);
-        (self.state, self.gs) = at_q;
+        self.state = at_q;
         self.end_group("Q", xy);
     }
 
@@ -1513,29 +1520,42 @@ impl<'a> Writer<'a> {
     /// The dictionary of clipping object `first` ([`Self::dictionary`]: its name, visibility
     /// variables, text wrap options and opacity mask), when it has one, on an unpainted path (a
     /// compound path for several subpaths), uncut, locked and hidden as `first` is. The path is the
-    /// outline area type wraps around when `first` has text wrap options
-    /// ([`vectorcraft_doc::text::wrap_outline`]); else, and without the options when that outline is
-    /// empty, `first`'s clipping outline, or the rectangle of its bounds when it has none. Nothing
-    /// is written without such a path, or without room for the path ([`Self::take_objects`]), or
-    /// when the dictionary would be empty (an opacity mask left out with nothing else in it).
+    /// outline area type wraps around when `first` has text wrap options, or a group of a path for
+    /// each member of that outline when it has several ([`vectorcraft_doc::text::wrap_members`]), so
+    /// where two members overlap no hole is left for type; else, and without the options when that
+    /// outline is empty, `first`'s clipping outline, or the rectangle of its bounds when it has
+    /// none. Nothing is written without such a path, or without room for the path or the whole group
+    /// ([`Self::take_objects`]), or when the dictionary would be empty (an opacity mask left out with
+    /// nothing else in it).
     fn object_carrier(&mut self, first: &Node) {
         let points = |p: &PathData| p.subpaths.iter().any(|sp| !sp.anchors.is_empty());
         let wrap = first.extras().wrap.filter(|_| self.drawn == 0 && !self.in_look);
-        let wrap_outline = wrap.map(|_| vectorcraft_doc::text::wrap_outline(first)).filter(points);
+        let mut members = wrap.map(|_| vectorcraft_doc::text::wrap_members(first)).unwrap_or_default();
+        members.retain(points);
+        let wrapped = !members.is_empty();
         let named = first.name.as_deref().is_some_and(|s| !s.is_empty());
         let bound = !self.bound_variables(first, false, false).is_empty();
-        if wrap_outline.is_none() && !named && !bound && first.extras().mask.is_none() {
+        if !wrapped && !named && !bound && first.extras().mask.is_none() {
             return;
         }
-        let wrapped = wrap_outline.is_some();
-        let outline = wrap_outline
-            .or_else(|| vectorcraft_effects::clip_outline(first).map(|(o, _)| PathData::from_bezpath(&o)).filter(points))
-            .or_else(|| finite_bounds(first).map(shapes::rectangle));
-        let Some(outline) = outline else { return };
+        if !wrapped {
+            let outline = vectorcraft_effects::clip_outline(first)
+                .map(|(o, _)| PathData::from_bezpath(&o))
+                .filter(points)
+                .or_else(|| finite_bounds(first).map(shapes::rectangle));
+            members.extend(outline);
+        }
         let (start, state, gs, objects, painted) = (self.body.len(), self.state, self.gs, self.objects, self.painted);
-        self.state(first.locked, !first.visible);
-        self.plain_object(&outline, FillRule::NonZero, None, None, Xy::of(first).object());
-        // The path carries the dictionary and is not one of the object's copies.
+        self.block_end = usize::MAX;
+        match members.as_slice() {
+            [] => return,
+            [outline] => {
+                self.state(first.locked, !first.visible);
+                self.plain_object(outline, FillRule::NonZero, None, None, Xy::of(first).object());
+            }
+            members => self.carrier_group(first, members),
+        }
+        // The path or group carries the dictionary and is not one of the object's copies.
         self.painted = painted;
         if self.objects == objects {
             // Without the path, its lock and hidden lines are taken out too, and no dictionary follows.
@@ -1543,6 +1563,8 @@ impl<'a> Writer<'a> {
             self.state = state;
             return;
         }
+        // A group's dictionary goes between its end and its state block.
+        let block = (self.block_end == self.body.len()).then(|| self.body.split_off(self.block_start));
         self.block_end = usize::MAX;
         let path_end = self.body.len();
         // Text wrap options go only on the outline area type wraps around.
@@ -1551,7 +1573,31 @@ impl<'a> Writer<'a> {
         if self.body.len() == path_end {
             self.body.truncate(start);
             (self.state, self.gs, self.objects) = (state, gs, objects);
+        } else if let Some(b) = block {
+            self.body.push_str(&b);
         }
+    }
+
+    /// A group of an unpainted path for each of `members`, with clipping object `first`'s lock and
+    /// hidden state and transparency ([`Self::object_carrier`]). Nothing without room for all of it
+    /// ([`Self::take_objects`]): with a member left out, type would run where that member is.
+    fn carrier_group(&mut self, first: &Node, members: &[PathData]) {
+        let objects = self.objects;
+        let count = |p: &PathData| object_count(p.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).count());
+        if !self.take_objects(members.iter().map(count).fold(1, usize::saturating_add)) {
+            return;
+        }
+        // The group and its paths count themselves, in the room there is for them.
+        self.objects = objects;
+        self.state(first.locked, !first.visible);
+        if !self.open_group("u") {
+            return;
+        }
+        self.state(false, false);
+        for member in members {
+            self.plain_object(member, FillRule::NonZero, None, None, Xy::PLAIN.object());
+        }
+        self.end_group("U", Xy::of(first));
     }
 
     /// `path` (filled by `rule`) cut to the region the art is cut to, as a non-zero path.
