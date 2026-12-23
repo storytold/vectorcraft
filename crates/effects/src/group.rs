@@ -141,7 +141,7 @@ pub fn has_pathfinder(n: &Node) -> bool {
 
 /// Does a Pathfinder operation replace the members of `n`: is it a compound shape, or a group or layer
 /// with a visible Pathfinder effect other than Trap, which only adds traps over its members?
-pub(crate) fn cuts_members(n: &Node) -> bool {
+pub fn cuts_members(n: &Node) -> bool {
     n.is_compound_shape() || (has_pathfinder(n) && n.appearance.effects.iter().any(|e| e.visible && op_of(&e.id).is_some()))
 }
 

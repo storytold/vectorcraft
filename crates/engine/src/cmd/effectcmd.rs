@@ -2465,7 +2465,9 @@ fn clip_holds_plugin_effect(d: &Document, clip: &Node, seen: &mut HashSet<String
 /// effects of a path's or compound path's fills and strokes shape the region, shown or hidden; with
 /// `items` unset (the paths of a compound path) they do not, nor do those of type. The effects in a
 /// live object's contributing sources count when its own or an enclosing geometry effect bakes
-/// its region (`bakes_region` records an enclosing effect).
+/// its region (`bakes_region` records an enclosing effect). Everything that a Pathfinder operation
+/// takes counts too ([`baked_art_holds_plugin_effect`]), as the shapes it leaves have the effects
+/// baked in.
 fn clip_region_holds_plugin_effect(
     d: &Document,
     clip: &Node,
@@ -2474,20 +2476,49 @@ fn clip_region_holds_plugin_effect(
     seen: &mut HashSet<String>,
     keep: &HashSet<NodeId>,
 ) -> bool {
-    let plugin = |e: &Effect| e.visible && vectorcraft_plugins::effect::plugin_id(&e.id).is_some();
     let compound = matches!(clip.kind, NodeKind::Compound { .. });
-    let own = |n: &Node, items: bool| {
-        n.appearance.effects.iter().any(plugin)
-            || (items
-                && matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
-                && n.appearance.items.iter().any(|i| i.effects().iter().any(plugin)))
-    };
     let geometry = effects::has_geometry(&clip.appearance.effects);
     let bakes_region = bakes_region || geometry;
-    own(clip, items)
-        || (vectorcraft_doc::live::is_live(clip) && bakes_region && clip.live_clip_source_has(&|c| own(c, true)))
+    let cut = effects::cuts_members(clip);
+    // A Shaper group's first member holds its original shapes, which the operation leaves out.
+    let shaper = usize::from(is_container(clip) && clip.extras().shaper.is_some());
+    region_takes_plugin_effect(clip, items, false)
+        || ((cut || (bakes_region && vectorcraft_doc::live::is_live(clip)))
+            && clip.children().into_iter().flatten().skip(shaper).any(|c| baked_art_holds_plugin_effect(c, true, cut, !cut)))
         || (is_container(clip) && geometry && !clip.clips_by_overlap() && holds_plugin_effect(d, clip, true, seen, keep))
         || effects::clip_members(clip).any(|(_, c)| clip_region_holds_plugin_effect(d, c, items && !compound, bakes_region, seen, keep))
+}
+
+/// Does `n` have a visible plug-in effect of its own, or with `items` one on a fill or stroke, shown
+/// or hidden, that shapes a clipping region? The fills and strokes of a path or compound path do; an
+/// operand of a Pathfinder operation passes on those of type and of a compound shape as well.
+fn region_takes_plugin_effect(n: &Node, items: bool, operand: bool) -> bool {
+    let plugin = |e: &Effect| e.visible && vectorcraft_plugins::effect::plugin_id(&e.id).is_some();
+    let shapes = match n.kind {
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => true,
+        NodeKind::Text(_) => operand,
+        _ => operand && n.is_compound_shape(),
+    };
+    n.appearance.effects.iter().any(plugin) || (items && shapes && n.appearance.items.iter().any(|i| i.effects().iter().any(plugin)))
+}
+
+/// Does `n`, art that is baked into a clipping region, or anything in it that adds to the region
+/// have a plug-in effect ([`region_takes_plugin_effect`])? A clip group adds its clipping path, and
+/// as an `operand` of a Pathfinder operation the art it clips too. Hidden art counts only with
+/// `hidden`: the steps of a blend can show a hidden key, and a geometry effect on a group measures
+/// its hidden members.
+fn baked_art_holds_plugin_effect(n: &Node, items: bool, operand: bool, hidden: bool) -> bool {
+    if !(hidden || n.visible) || matches!(n.kind, NodeKind::Path { guide: true, .. }) {
+        return false;
+    }
+    let hidden = hidden || vectorcraft_doc::live::is_live(n) || (is_container(n) && effects::has_geometry(&n.appearance.effects));
+    let takes_all = operand || effects::cuts_members(n);
+    let members = match &n.kind {
+        NodeKind::Group { children, clip: true } if !takes_all => children.get(..1).unwrap_or_default(),
+        _ => n.children().map_or(&[][..], Vec::as_slice),
+    };
+    let items_of_members = items && !matches!(n.kind, NodeKind::Compound { .. });
+    region_takes_plugin_effect(n, items, operand) || members.iter().any(|c| baked_art_holds_plugin_effect(c, items_of_members, takes_all, hidden))
 }
 
 /// Does `n` or its drawable type path have a visible plug-in effect of its own, or on a visible fill or stroke?

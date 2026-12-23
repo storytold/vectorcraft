@@ -6857,7 +6857,8 @@ mod row_effect_transfer_tests {
         let symbols = doc.symbol_boxes().quick();
         let transfer = InstanceEffectTransfer::new(&symbols);
         // Unite takes the art behind the clipping path too, so that art stays under it.
-        let mut united = Node::group(NodeId(13), vec![Arc::new(Node::new(NodeId(11), NodeKind::Group { children: vec![key(4, 0.0), key(12, 5.0)], clip: true }))]);
+        let clipped = Node::new(NodeId(11), NodeKind::Group { children: vec![key(4, 0.0), key(12, 5.0)], clip: true });
+        let mut united = Node::group(NodeId(13), vec![Arc::new(clipped)]);
         united.appearance.effects.push(Effect { id: "pathfinder.add".into(), params: serde_json::json!({}), visible: true });
         let members = [(nested.clone(), 10.0), (single_copy(6, nested), 10.0), (united.clone(), 15.0), (single_copy(6, united), 15.0)];
         for (member, width) in members {

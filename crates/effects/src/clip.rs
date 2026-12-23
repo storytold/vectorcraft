@@ -12,11 +12,12 @@ use vectorcraft_doc::{Appearance, Document, InlineBounds, Node, NodeKind};
 /// reshape the region, as they reshape what it paints, and so do the geometry effects of a path's
 /// fills and strokes: the region is then the union of the paths they give, as an export bakes them.
 /// So do the geometry effects in a live object: an envelope with Distort Appearance bends its paths
-/// with their effects applied, and the other effects apply to the evaluated art. A compound shape, or a group or layer with a Pathfinder effect, clips by the shapes the operation
-/// leaves. The effects that draw other art in place of an object or beside it (Crop Marks, Vector
-/// Halftone, the 3D effects and Trap) leave the region as it is ([`clip_draws_art`]).
-/// A group made a clipping path by Make Clipping Mask clips by where its visible members overlap
-/// ([`Node::clip_parts`]). `None` when there is nothing to clip by (the clipped art is then hidden).
+/// with their effects applied, and the other effects apply to the evaluated art. A compound shape,
+/// or a group or layer with a Pathfinder effect, clips by the shapes the operation leaves. The
+/// effects that draw other art in place of an object or beside it (Crop Marks, Vector Halftone, the
+/// 3D effects and Trap) leave the region as it is ([`clip_draws_art`]). A group made a clipping path
+/// by Make Clipping Mask clips by where its visible members overlap ([`Node::clip_parts`]). `None`
+/// when there is nothing to clip by (the clipped art is then hidden).
 pub fn clip_outline(clip: &Node) -> Option<(BezPath, FillRule)> {
     clip_outline_reserving(clip, None)
 }
@@ -72,7 +73,7 @@ pub fn reshaped_clip_outline(clip: &Node) -> Option<Option<(BezPath, FillRule)>>
 /// [`reshaped_clip_outline`] with the live art it generates charged to `reserve`: no region after a
 /// refusal.
 fn reshaped_clip_outline_reserving(clip: &Node, reserve: Option<&dyn Fn(usize) -> bool>) -> Option<Option<(BezPath, FillRule)>> {
-    let applied = clip_effects_applied(clip, true, || true, false, false,reserve);
+    let applied = clip_effects_applied(clip, true, || true, false, false, reserve);
     if reserve.is_some_and(|charge| !charge(0)) {
         return Some(None);
     }
@@ -87,7 +88,7 @@ fn reshaped_clip_outline_reserving(clip: &Node, reserve: Option<&dyn Fn(usize) -
 /// `n`, in the art of a live object, with its geometry effects applied
 /// ([`ClipHooks::live_effects`]).
 fn live_effects_applied(n: &Node, reserve: Option<&dyn Fn(usize) -> bool>) -> Option<Node> {
-    clip_effects_applied(n, true, || true, true, false,reserve)
+    clip_effects_applied(n, true, || true, true, false, reserve)
 }
 
 /// Does `found` hold for a live object that `clip` clips by, itself or a member of its groups at
@@ -181,7 +182,7 @@ pub(crate) fn with_clip_effects_applied(n: &Node) -> Option<Node> {
 /// that are not visited go into that geometry as they are, and their own effects are not applied. A
 /// Pathfinder operation is applied only when every member it takes is visited.
 pub(crate) fn with_clip_effects_applied_while(n: &Node, take: fn() -> bool) -> Option<Node> {
-    let mut m = clip_effects_applied(n, true, take, false, false,None)?;
+    let mut m = clip_effects_applied(n, true, take, false, false, None)?;
     if matches!(n.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. }) && matches!(m.kind, NodeKind::Group { clip: false, .. }) {
         m.extras_mut().clip_pieces = true;
     }
@@ -477,7 +478,8 @@ fn charge_expansion(n: &Node, reserve: &dyn Fn(usize) -> bool) -> bool {
 /// effects, fills or strokes of its own, whose bounds take them in. `false` after a refusal.
 fn charge_operands(n: &Node, reserve: &dyn Fn(usize) -> bool) -> bool {
     n.children().into_iter().flatten().filter(|c| c.visible).all(|c| {
-        let plain = matches!(c.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && c.appearance.effects.is_empty() && c.appearance.items.is_empty();
+        let container = matches!(c.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
+        let plain = container && c.appearance.effects.is_empty() && c.appearance.items.is_empty();
         if plain { charge_operands(c, reserve) } else { charge_expansion(c, reserve) }
     }) && reserve(0)
 }
