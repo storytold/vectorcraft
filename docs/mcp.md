@@ -23055,8 +23055,10 @@ groups, type, symbol instances, blends, envelopes, repeats, Intertwine objects a
 fills and strokes. Without Distort Appearance these effects, fills and strokes apply to the bent art, and so do the
 effects of images and gradient meshes with it on. File exports, printing and Flatten Transparency differ from the
 canvas here: with the option on or off, they apply the geometry effects of the contents first and then fit the
-envelope to the result, so a Transform effect that moves the contents does not move them there. With Distort
-Appearance, Distort Linear Gradients bends linear gradients and Distort Pattern Fills the pattern tiles.
+envelope to the result. There a Transform effect that moves all the contents of an envelope made with a mesh or a top
+object does not move them, because the mesh or the top object's path stays where it is. A warp envelope moves with its
+contents, by the full distance. With Distort Appearance, Distort Linear Gradients bends linear gradients and Distort
+Pattern Fills the pattern tiles.
 Type's strokes (its characters' and those on its own appearance) don't bend, with Distort Appearance or without:
 they paint along the bent glyph outlines at their own weight, as `.ai` files draw type in an envelope, so a squeezed
 or stretched envelope keeps them as wide as they are, also in an envelope inside an envelope (#6644). Their

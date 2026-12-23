@@ -335,8 +335,8 @@ impl Scratch {
 
     /// Live object `placed` evaluated into a group as the canvas draws it: an envelope bends the art of
     /// the symbol instances in it, and with its options the strokes, effects and pattern tiles.
-    /// Return the fresh ids of paths and compounds that could not be baked before bending,
-    /// so the caller can keep their strokes and report the failure. In a clipping path only the
+    /// Return the fresh ids of paths, compounds, groups and layers that could not be baked before
+    /// bending, so the caller can keep their strokes and report the failure. In a clipping path only the
     /// shapes count: strokes and symbol instances do not clip. The work counts toward the budget
     /// that symbol instances share. `None` past it.
     fn live_art(&mut self, placed: &Node, output: Option<OutlineOutput<'_>>) -> Option<(Node, BTreeSet<NodeId>)> {
