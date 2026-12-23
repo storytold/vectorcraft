@@ -226,6 +226,11 @@ fn a_linked_gradient_takes_the_transform_over() {
         r##"<style>linearGradient[gradientTransform]{{color:red}} rect{{fill:url(#gradientTransform)}}</style><linearGradient id="a" {DOWN} {LINE}>{STOPS}</linearGradient><linearGradient id="gradientTransform" href="#a"/><rect width="200" height="200"/>"##
     ));
     assert_eq!(word, moved);
+    // A file that has an attribute of the name the selectors get opens too.
+    let taken = first_fill(&format!(
+        r##"<style>linearGradient[gradientTransform]{{color:red}}</style><linearGradient id="a" {DOWN} vectorcraft-gradientTransform="keep" {LINE}>{STOPS}</linearGradient><linearGradient id="b" href="#a"/><rect width="200" height="200" fill="url(#b)"/>"##
+    ));
+    assert_eq!(taken, moved);
     // The value a rule asks for is the one in the file.
     let rule = r#"<style>linearGradient[gradientTransform="translate(0 100)"] stop{stop-color:red}</style>"#;
     assert_ne!(linked(DOWN, &format!(r##"{rule}<linearGradient id="b" href="#a"/>"##)), moved);

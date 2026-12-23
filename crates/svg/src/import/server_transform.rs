@@ -148,7 +148,7 @@ pub(super) fn write_inherited(svg: &str, xml: &roxmltree::Document, edits: &mut 
             names.insert(name);
             match n.attributes().find(|a| a.name() == name && a.namespace().is_none()) {
                 Some(a) if quote(svg, a).is_none() => {}
-                Some(a) => edits.replace(a.range_value(), value.clone()),
+                Some(a) => edits.set_value(a, &value),
                 None => edits.insert(tag_name_end(svg, n), format!(" {name}={q}{value}{q}")),
             }
         }
@@ -161,6 +161,7 @@ pub(super) fn write_inherited(svg: &str, xml: &roxmltree::Document, edits: &mut 
 /// Where a style sheet of `xml` (the text `svg`) names attribute `name`, make it name [`MARK`] and
 /// `name`, and give each element that has the attribute in the file a copy of it under that name.
 fn rename_in_sheets(svg: &str, xml: &roxmltree::Document, name: &str, edits: &mut Edits) {
+    let marked = format!("{MARK}{name}");
     // Each place once: an entity used twice gives two elements in one place.
     let mut places = HashSet::new();
     for sheet in sheets(xml) {
@@ -174,12 +175,12 @@ fn rename_in_sheets(svg: &str, xml: &roxmltree::Document, name: &str, edits: &mu
         return;
     }
     for n in xml.descendants() {
-        // By the local name, as selectors are matched.
-        let Some(a) = n.attribute_node(name) else { continue };
+        // By the local name, as selectors are matched. A second attribute of one name ends the XML.
+        let Some(a) = n.attribute_node(name).filter(|_| !n.has_attribute(marked.as_str())) else { continue };
         if let (Some(value), Some(q)) = (svg.get(a.range_value()), quote(svg, a))
             && places.insert(n.range().start)
         {
-            edits.insert(tag_name_end(svg, n), format!(" {MARK}{name}={q}{value}{q}"));
+            edits.insert(tag_name_end(svg, n), format!(" {marked}={q}{value}{q}"));
         }
     }
 }

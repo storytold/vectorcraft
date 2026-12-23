@@ -78,11 +78,6 @@ impl Edits {
         self.list.push((at..at, text));
     }
 
-    /// Put `text` in place of `range`.
-    pub(super) fn replace(&mut self, range: std::ops::Range<usize>, text: String) {
-        self.list.push((range, text));
-    }
-
     /// The id of element `n` (in `svg`), made up and written in when it has none. A made-up id is
     /// one the file does not name ([`named_made_up_ids`]).
     pub(super) fn id(&mut self, svg: &str, n: XNode) -> String {
