@@ -673,7 +673,8 @@ fn loaded(app: &mut VectorcraftApp, name: &str, actions: &[Action], at: usize, a
 /// An action set another app saved as text (`.aia`, read with `actionSet.read`) comes in with its
 /// actions and the steps that stand for a VectorCraft command ([`aia_step`]); a step that is off in
 /// the file is excluded from playback. A set with no name is called after the file, else `Actions`.
-/// The other steps are left out and listed ([`step_name`]), and the status bar says how many → `{set, name, actions, skipped: [{action, step}] (at most 1,000), leftOut: n}`.
+/// The other steps are left out and listed ([`step_name`]), and the status bar says how many →
+/// `{set, name, actions, skipped: [{action, step}] (at most 1,000), leftOut: n}`.
 /// Such a file that `actionSet.read` marks `truncated` is refused, and so is one whose set Save
 /// Actions… would write larger than 8 MiB; then no set is added.
 pub fn load_set(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {

@@ -211,10 +211,15 @@ fn a_recorded_step_with_other_values_is_left_out() {
 
 /// A value out of its range, in another unit, or that no published source explains leaves its step
 /// out, and so does a step with an unknown internal name, a Move step recorded with rulers in the first
-/// quadrant or a step that opens its dialog during playback (but not Change Case, which has none). The values at the edge of each range come in.
+/// quadrant or a step that opens its dialog during playback (but not Change Case, which has none). The
+/// values at the edge of each range come in.
 #[test]
 fn recorded_values_are_bounded() {
     let stroke = |values: Vec<String>| ("ai_plugin_setStroke", "Out", values);
+    // The arrowheads' scales on a stroke whose ends both have no arrowhead.
+    let arrow_scales = |start: &str, end: &str| {
+        vec![measure("wdth", "1", POINTS), text("ahd1", "[None]"), text("ahd2", "[None]"), real("asc1", start), real("asc2", end)]
+    };
     let out: Vec<Step> = vec![
         ("adobe_move", "Out", move_values("4000000.5", "0", 0)),
         ("adobe_move", "Out", move_values("0", "-4000001", 0)),
@@ -253,6 +258,10 @@ fn recorded_values_are_bounded() {
         stroke(vec![measure("wdth", "1", POINTS), text("ahd1", "Arrow 1")]),
         stroke(vec![text("ahd1", "[None]"), text("ahd2", "[None]")]),
         stroke(vec![measure("wdth", "1", POINTS), text("ahd1", "[None]"), real("asc1", "100")]),
+        stroke(arrow_scales("0.5", "100")),
+        stroke(arrow_scales("1000.5", "100")),
+        stroke(arrow_scales("100", "0.5")),
+        stroke(arrow_scales("100", "1000.5")),
         stroke(vec![choice("ahal", 2)]),
     ];
     let (loaded, left_out) = load(&out);
@@ -265,6 +274,8 @@ fn recorded_values_are_bounded() {
         ("ai_plugin_liveblend", "In", blend_values(5, 1, 0)),
         ("ai_plugin_setStroke", "In", vec![measure("wdth", "1000", POINTS), real("mter", "500")]),
         ("ai_plugin_setStroke", "In", vec![real("mter", "1")]),
+        ("ai_plugin_setStroke", "In", arrow_scales("1", "1000")),
+        ("ai_plugin_setStroke", "In", arrow_scales("1000", "1")),
     ];
     assert_eq!(load(&edges).0.len(), edges.len());
 
@@ -281,11 +292,27 @@ fn recorded_values_are_bounded() {
     }
 }
 
+/// A step whose values run past the 100,000 that are kept of a set is left out whole: it does not come
+/// in with the values that were kept. The same step with its last value the 100,000th comes in.
+#[test]
+fn a_recorded_step_cut_by_the_value_cap_is_left_out() {
+    let stroke: Step = ("ai_plugin_setStroke", "Set Stroke", vec![measure("wdth", "2", POINTS), choice("cap.", 2)]);
+    let filler = |n: usize| -> Step<'static> { ("sample_step", "Filler", vec!["/key 1 /value 0".to_string(); n]) };
+
+    let (loaded, left_out) = load(&[filler(99_998), stroke.clone()]);
+    assert_eq!(loaded, [ActionStep::new("stroke.set", json!({"weight": 2.0, "cap": "square"}))]);
+    assert_eq!(left_out, ["Filler"]);
+
+    let (loaded, left_out) = load(&[filler(99_999), stroke]);
+    assert_eq!(loaded, []);
+    assert_eq!(left_out, ["Filler", "Set Stroke"]);
+}
+
 /// A recorded menu item comes in as the command that its menu command string names, whatever its
 /// label's language, else as the command that its label stands for. One for a file command, a
 /// clipboard paste, an artboard command that needs its artboard or a menu item VectorCraft doesn't
 /// know is left out and listed by the item's label, or by the step's label when that is blank or
-/// longer than 1,024 bytes.
+/// longer than 1,024 bytes. One whose menu command string is longer than that is left out too.
 #[test]
 fn recorded_menu_items_come_in_as_menu_commands() {
     let item = |item: &str, label: &str| ("adobe_commandManager", "Select Menu Item", menu_values(item, label));
@@ -309,13 +336,14 @@ fn recorded_menu_items_come_in_as_menu_commands() {
         item("sample item", "Sample Thing"),
         item("sample item", " "),
         item("sample item", &long),
+        item(&long, "Ungroup"),
     ]);
     let (loaded, left_out) = load(&steps);
     let mut expected: Vec<&str> = commands.iter().map(|(_, id)| *id).collect();
     expected.push("object.ungroup");
     assert_eq!(loaded, expected.into_iter().map(|id| ActionStep::new(id, json!({}))).collect::<Vec<_>>());
     assert!(long.len() > 1024);
-    assert_eq!(left_out, ["Close", "Paste", "Fit to Artwork Bounds", "Sample Thing", "Select Menu Item", "Select Menu Item"]);
+    assert_eq!(left_out, ["Close", "Paste", "Fit to Artwork Bounds", "Sample Thing", "Select Menu Item", "Select Menu Item", "Ungroup"]);
 }
 
 /// Playing a loaded action moves the selected object by the recorded distances, right and up, and

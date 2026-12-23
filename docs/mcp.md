@@ -23854,11 +23854,12 @@ other than 0, and `showDialog: true` when it sets `/showDialog` (the step asks f
 `values` lists the step's recorded values in order, each as `{key, type, value, bytes?, unit?}`:
 the block's `/key` and `/type` (null when it has none), and its `/value` when that is a whole number that fits 64 bits, a
 finite real number of at most 64 bytes, or text in parentheses or hexadecimal text that is UTF-8, with `bytes` giving the
-text's length in bytes; any other value, and text that is not UTF-8, is null. `unit` is the block's `/unit`. Only the first 100,000 recorded values in the set are listed, so a step's `values` can be
-shorter than its `params`. `unread` lists the tokens the reader skipped, with their lines. The reader stops at 8 MiB, 16 open
-blocks, 1,000 actions, 10,000 steps in an action and 100,000 steps in the set, and cuts names at 1,024 bytes. It sets
-`truncated` when it reaches one of these limits, when the text ends inside a block or a value or after a field's name,
-when `/actionCount`, `/eventCount` or a step's `/parameterCount` differs from the actions, steps or recorded values read
+text's length in bytes; any other value, and text that is not UTF-8, is null. `unit` is the block's `/unit`. Only the
+first 100,000 recorded values in the set are listed, so a step's `values` can be shorter than its `params`. `unread` lists
+the tokens the reader skipped, with their lines. The reader stops at 8 MiB, 16 open blocks, 1,000 actions,
+10,000 steps in an action and 100,000 steps in the set, and cuts names at 1,024 bytes. It sets `truncated` when
+it reaches one of these limits, when the text ends inside a block or a value or after a field's name, when
+`/actionCount`, `/eventCount` or a step's `/parameterCount` differs from the actions, steps or recorded values read
 (a negative count, one too large for a number and one that is not a number always differ), or when a hexadecimal name,
 label or recorded `/value` is not as many bytes as its count says. Text that does not start with `/version` and a
 number is an error.
@@ -23887,7 +23888,8 @@ A step recorded with values is found by its `/internalName`, whatever its label,
 characters read as a number). It comes in only when it has exactly the values listed, each once, with its type, its unit
 and a value in the range given. Otherwise it is left out, and no value is filled in. A step recorded with values that
 opens its dialog during playback (`/showDialog 1`), a Set Selection step too, is left out, because its command would run
-without asking. Change Case has no dialog, so it comes in either way.
+without asking. Change Case has no dialog, so it comes in either way. A Scale step does not record `symbolArtStrokes` or
+`repeaterExtent`, so it plays with both off, whatever the General preferences say.
 
 | Step | Recorded values | Comes in as |
 |---|---|---|
@@ -23903,8 +23905,8 @@ without asking. Change Case has no dialog, so it comes in either way.
 | Clip (opacity mask) | `clip` on or off | `transparency.setOpacityMask {clip}` |
 | Clear Appearance | `menu` 6 | `appearance.clear` |
 | Release Compound Shape | `rlse` 0 | `object.compoundShape.release` |
-| Set Stroke | any of `wdth` (0 to 1000 pt), `cap.`, `join`, `mter` (1 to 500), `algn`, `dlen` 0 (no dashes) with `dadj`, `ahd1` and `ahd2` named `[None]` or `[なし]` (with `wdth`) with `asc1` and `asc2`, `ahal` | `stroke.set {weight, cap, join, miterLimit, align, dash: null, startArrow: null, endArrow: null, arrowAlign}`, each only when recorded |
-| A menu item | `itnm` (its menu command string), `lcnm` (its label), `cmid` | the command `app.executeMenuCommand` runs for the string (not Fit Artboard to artwork bounds), else the command a step with that label and no values comes in as |
+| Set Stroke | any of `wdth` (0 to 1000 pt), `cap.` 0 (butt), 1 (round) or 2 (square), `join` 0 (miter), 1 (round) or 2 (bevel), `mter` (1 to 500), `algn` 0 (center), 1 (inside) or 2 (outside), `dlen` 0 (no dashes), `dadj` 0 or 1 (only with `dlen`), `ahd1` and `ahd2` named `[None]` or `[なし]` (only with `wdth`), `asc1` and `asc2` (1 to 1000 percent, only when `ahd1` and `ahd2` are both there), `ahal` 0 (tip) or 1 (extend) | `stroke.set {weight, cap, join, miterLimit, align, dash: null, startArrow: null, endArrow: null, arrowAlign}`, each only when recorded |
+| A menu item | `itnm` (its menu command string) and `lcnm` (its label), at most 1,024 bytes each, `cmid` | the command `app.executeMenuCommand` runs for the string (not Fit Artboard to artwork bounds), else the command a step with that label and no values comes in as |
 
 ```json
 {"name":"run_command","arguments":{"command":"actionSet.read","params":{"path":"/Users/me/Prep.aia"}}}
