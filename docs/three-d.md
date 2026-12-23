@@ -725,9 +725,10 @@ front and back.
 - **Delete Graphic**, below the thumbnails and in a thumbnail's context menu, deletes the graphic's symbol from the
   document (`symbol.delete`) after a question, in one undo step. The public page lists one control that adds and
   deletes graphics. A click selects the graphic the button deletes, and maps it when a 3D object is selected; a right
-  click or an arrow key selects it without mapping it. The Delete key in the thumbnails does the same as the button. When the symbol has instances on the artboard, the question
-  offers to expand or delete them. An object the graphic is mapped onto keeps its entry in the list below, no longer
-  drawn, until **Remove Graphic** takes it off, and Undo brings the graphic back.
+  click or an arrow key selects it without mapping it. The Delete key in the thumbnails does the same as the button.
+  When the symbol has instances on the artboard, the question offers to expand or delete them. An object the graphic
+  is mapped onto keeps its entry in the list below, no longer drawn, until **Remove Graphic** takes it off, and Undo
+  brings the graphic back.
 - Below the thumbnails the tab lists the graphics mapped onto the first selected object. The selected one shows
   its Face (Front, Back or Side, on Inflate Front or Back for its puffed front or back; Plane and Revolve show no
   Face, as a plane has only a front and Revolve's graphics go on its side), X and Y (the offset of its center from
