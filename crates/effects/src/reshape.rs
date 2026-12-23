@@ -1969,8 +1969,8 @@ fn resolved(doc: Option<&Document>, n: &Node, outline: OutlineHook, nodes: &Symb
     let inner = |m: &Node, _: usize, clipping: bool| match &m.kind {
         // The letters keep the room their inline graphics take at the current size of the symbols.
         NodeKind::Text(t) if clipping => match doc.filter(|_| t.runs.iter().any(|r| r.inline.is_some())).map(|d| d.inline_resolved(t)) {
-            Some(Cow::Owned(t)) => clipping_text_runs(&Node { kind: NodeKind::Text(Box::new(t)), ..m.clone() }),
-            _ => clipping_text_runs(m),
+            Some(Cow::Owned(t)) => clipping_text_region(&Node { kind: NodeKind::Text(Box::new(t)), ..m.clone() }),
+            _ => clipping_text_region(m),
         },
         _ => art_of(doc, m, outline, nodes, shown),
     };
@@ -2076,6 +2076,23 @@ pub fn clipping_text_runs(n: &Node) -> Option<Node> {
     let mut glyphs = n.clone();
     clear_clipping_text_paint(&mut glyphs);
     outline_text_with_frame(&glyphs, false)
+}
+
+/// [`clipping_text_runs`] for the clipping path of evaluated art. When the type has an Outline
+/// Stroke effect, the paths keep its strokes as hidden strokes: the effect takes their widths
+/// ([`GeomContext::stroke`]), and a command that changes the strokes of the art leaves the region.
+pub(crate) fn clipping_text_region(n: &Node) -> Option<Node> {
+    let mut runs = clipping_text_runs(n)?;
+    if outlines_stroke(&n.appearance.effects) {
+        for_each_leaf(&mut runs, &mut |path| {
+            for item in &mut path.appearance.items {
+                if let AppearanceItem::Stroke(stroke) = item {
+                    stroke.visible = false;
+                }
+            }
+        });
+    }
+    Some(runs)
 }
 
 /// The outlines clipping type `n` clips by, projected, laid out with the room its inline symbols
@@ -2256,11 +2273,18 @@ fn separate_clip_with<E>(
 }
 
 /// Clip group or clipping layer `n`, whose clipping path reveals nothing, as the art it still draws:
-/// that path's `background` and `stroke`, which paint outside the clip, and the ruler guides.
+/// that path's `background` and `stroke`, which paint outside the clip, and the ruler guides. The
+/// fills and strokes of `n` itself paint inside the clip, so they go with the art it hides. Its
+/// Knockout Group is set as [`knockout_inside`] sets that of the group around a clip group.
 fn without_clip_region(mut n: Node, background: Option<Arc<Node>>, stroke: Option<Arc<Node>>) -> Node {
     if let Some(children) = n.children_mut() {
         let guides = children.split_off(Node::guide_run_start(children));
         *children = background.into_iter().chain(stroke).chain(guides).collect();
+    }
+    n.appearance.items.clear();
+    n.appearance.contents_index = None;
+    if n.knockout != vectorcraft_doc::Knockout::Neutral {
+        n.knockout = vectorcraft_doc::Knockout::Off;
     }
     n.set_clips(false);
     n
@@ -2278,9 +2302,39 @@ pub(crate) fn clear_clipping_text_paint(n: &mut Node) {
     }
 }
 
-/// Separate clipping type's paint, leaving the type and its effects live. With `paints` unset, for
-/// a clip group that is, or is in, a clipping path itself, the paint is dropped, as it is not drawn.
-/// The paint of hidden type is dropped too.
+/// Clipping type `clip`, whose paint is taken apart, as the clipping path of the region it gives,
+/// with its effects live. Type with an Outline Stroke effect keeps the strokes whose widths the
+/// effect takes ([`GeomContext::stroke`]), in a group: a group that is a clipping path paints
+/// nothing ([`Node::clip_paint`]), and [`clipping_text_region`] hides the strokes when it outlines
+/// the type. The strokes of type placed unevenly are dropped, as [`clipping_text_runs`] drops them.
+fn clipping_type_region(mut clip: Node) -> Node {
+    let keeps_strokes = matches!(&clip.kind, NodeKind::Text(t) if is_similarity(t.xf)) && outlines_stroke(&clip.appearance.effects);
+    if !keeps_strokes {
+        clear_clipping_text_paint(&mut clip);
+        return clip;
+    }
+    if let NodeKind::Text(t) = &mut clip.kind {
+        t.type_path_paint = None;
+        for r in &mut t.runs {
+            r.style.fill = vectorcraft_doc::color::Paint::None;
+        }
+    }
+    for item in &mut clip.appearance.items {
+        // The effects of a fill or stroke reshape what it paints, not the region.
+        item.effects_mut().clear();
+        if item.is_fill() {
+            *item.paint_mut() = vectorcraft_doc::color::Paint::None;
+        }
+    }
+    let (id, name, visible) = (clip.id, clip.name.take(), std::mem::replace(&mut clip.visible, true));
+    let mut region = Node::group(id, vec![Arc::new(clip)]);
+    (region.name, region.visible) = (name, visible);
+    region
+}
+
+/// Separate clipping type's paint, leaving the type and its effects live ([`clipping_type_region`]).
+/// With `paints` unset, for a clip group that is, or is in, a clipping path itself, the paint is
+/// dropped, as it is not drawn. The paint of hidden type is dropped too.
 pub fn separate_clipping_text_paint(n: &Node, paints: bool) -> Option<Node> {
     let mut members = n.children().filter(|_| n.clips())?.to_vec();
     let first = Arc::make_mut(members.first_mut()?);
@@ -2291,10 +2345,10 @@ pub fn separate_clipping_text_paint(n: &Node, paints: bool) -> Option<Node> {
     if paint.background.is_none() && paint.fill.is_none() && paint.stroke.is_none() {
         return None;
     }
-    clear_clipping_text_paint(first);
     if !paints || !first.visible {
         paint = Default::default();
     }
+    *first = clipping_type_region(first.clone());
     for part in paint.fill.iter_mut().chain(paint.stroke.iter_mut()) {
         part.set_clipping_path(false);
     }
@@ -2439,11 +2493,7 @@ pub(crate) fn paint_type_clip(doc: Option<&Document>, n: &mut Node) {
     keep_stroke_link(&mut paint.stroke, paint.fill.is_some());
     let background = paint.background.map(|p| Arc::new(own_effects_art(doc, &p).unwrap_or(p)));
     let Some(clip) = clip_region_path(first) else {
-        if let Some(children) = n.children_mut() {
-            let guides = children.split_off(Node::guide_run_start(children));
-            *children = background.into_iter().chain(guides).collect();
-        }
-        n.set_clips(false);
+        *n = without_clip_region(n.clone(), background, None);
         return;
     };
     let art = |part: Option<Node>| part.and_then(|p| as_art(doc, &p, None)).map(Arc::new);
@@ -3104,7 +3154,7 @@ fn outlined_painted_art(doc: Option<&Document>, art: &Node, reserve: Option<Rese
             // As `evaluated` evaluates it: type outlined and symbol instances left in place.
             let hooks = Hooks {
                 outline: Some(&outline_text),
-                outline_clip: Some(&clipping_text_runs),
+                outline_clip: Some(&clipping_text_region),
                 separate_clip: Some(&separate_type_paint),
                 symbols: doc,
                 reserve: Some(&hook_charge),
