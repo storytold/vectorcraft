@@ -17,14 +17,16 @@ use crate::{FontDb, FontFace, GlyphAlternate, OtFeatures, edit, layout};
 /// The most characters on each side of the selected one that are shaped with it: the word it is in.
 const MAX_WORD: usize = 256;
 
-/// The most alternates tried against the text.
+/// The most alternates the font lists for the default glyph that are tried: the text is set once for
+/// each.
 const MAX_CANDIDATES: usize = 512;
 
 /// The most characters on each side of the selected one that a ligature or contextual substitution
 /// is looked for in: the text is set once for each trial.
 const MAX_NEAR: usize = 32;
 
-/// The most times the text is set to find ligature and contextual substitutions.
+/// The most trials that find ligature and contextual substitutions, on top of [`MAX_CANDIDATES`]:
+/// the text is set once for each.
 const MAX_TRIALS: usize = 256;
 
 /// The most characters after the selected one that are tried one by one for a ligature with it.
@@ -181,7 +183,8 @@ fn drawn_with(db: &FontDb, text: &TextObject, bytes: Range<usize>, tags: &[&str]
 /// them. A ligature that neither `-liga` nor `-dlig` takes apart is tried with both. For `aalt`,
 /// `salt`, the stylistic sets and `swsh`: the form each value of the feature gives the character in
 /// place of its other alternate features, then the longest ligature, with the characters' other
-/// alternate features and else without them. The text is set at most [`MAX_TRIALS`] times.
+/// alternate features and else without them. The text is set once for the glyph the character has
+/// now and then for at most [`MAX_TRIALS`] trials.
 fn found_in_text(db: &FontDb, face: &FontFace, text: &TextObject, (start, end): (usize, usize), default: Drawn) -> Vec<ContextAlternate> {
     let plain = text.plain_text();
     // Where a mark's glyph comes before the letter's (a vowel sign drawn first), the letter's own
@@ -302,7 +305,10 @@ fn ligature(
 /// ([`ContextAlternate::change`]): a ligature is offered on its first character, and the glyph
 /// without it on each of its characters. `None` when `byte` is not a character of the text or the
 /// layout holds no glyph for it. Only the word is shaped (up to 256 characters each side, and up to
-/// 32 to find ligatures and contextual forms), so the cost does not grow with the text.
+/// 32 to find ligatures and contextual forms), so the cost does not grow with the text. It is set at
+/// most 512 times for the values of the alternates the font lists and 256 times to find ligatures
+/// and contextual forms. The glyph drawn now, the default glyph and [`ContextAlternates::reset`] take
+/// up to six more, and one for each alternate feature on the character.
 pub fn alternates_in_context(db: &FontDb, text: &TextObject, byte: usize) -> Option<ContextAlternates> {
     let plain = text.plain_text();
     let ch = plain.get(byte..)?.chars().next()?;
@@ -332,18 +338,21 @@ pub fn alternates_in_context(db: &FontDb, text: &TextObject, byte: usize) -> Opt
     let subs = if drawn.len == ch.len_utf8() { face.substitutions(default) } else { vec![] };
     let mut alternates: Vec<ContextAlternate> = vec![];
     let mut tried: Vec<(String, u32)> = vec![];
+    // Counts the trials that leave no glyph too: a font's substitution can take the glyph away.
+    let mut left = MAX_CANDIDATES;
     for sub in &subs {
         let name = String::from_utf8_lossy(&sub.feature).to_string();
         let values = if sub.glyphs.is_empty() { 0 } else { u16::try_from(sub.glyphs.len()).unwrap_or(u16::MAX) };
         for value in 1..=values {
             let tag = if value == 1 { name.clone() } else { format!("{name}={value}") };
-            if !is_alternate_feature(&tag) || !OtFeatures::known_tag(&tag) || tried.len() >= MAX_CANDIDATES || tried.iter().any(|(t, _)| *t == tag) {
+            if !is_alternate_feature(&tag) || !OtFeatures::known_tag(&tag) || left == 0 || tried.iter().any(|(t, _)| *t == tag) {
                 continue;
             }
             // A single substitution gives its glyph at any value: only the plain tag is tried.
             if sub.kind == crate::SubstitutionKind::Single && value > 1 {
                 continue;
             }
+            left -= 1;
             if let Some(glyph) = own(&probe, Some(&tag))
                 && glyph.font == default_font
             {

@@ -559,16 +559,76 @@ fn the_probe_finds_the_character_in_its_word_across_a_long_word_and_breaks() {
 
 /// A word of alternates longer than the candidates tried (512) leaves the features after it
 /// untried: `aalt`'s 512 values use them all, so `salt`'s glyph is listed but no feature is applied
-/// for it.
+/// for it. Values that leave no glyph at all count too.
 #[test]
 fn the_candidates_tried_are_capped() {
     use crate::test_fonts::{CAPPED_CANDIDATES_FAMILY, capped_candidates_font};
+    let listed = |emptied, text, byte| {
+        let db = FontDb::with_font_dirs(vec![]);
+        db.add_font(capped_candidates_font(emptied).expect("the test font builds"));
+        let text = TextObject::point(Point::ZERO, text, style(CAPPED_CANDIDATES_FAMILY, &[]));
+        let found = alternates_in_context(&db, &text, byte).expect("the a");
+        found.alternates.into_iter().map(|a| (a.gid, a.apply)).collect::<Vec<_>>()
+    };
+    assert_eq!(listed(false, "xay", 1), [(g('b'), Some("aalt".to_string())), (g('c'), None)]);
+    let emptied = listed(true, "a", 0);
+    assert!(emptied.contains(&(g('c'), None)), "{emptied:?}");
+}
+
+/// The trials for ligatures and contextual forms end at 256: of 20 stylistic sets that each give
+/// the `a` 16 glyphs, the first 16 use them all, and the swash after the sets is not found. A
+/// character the sets give nothing is offered it.
+#[test]
+fn the_trials_for_contextual_forms_are_capped() {
+    use crate::test_fonts::{LIMITED_SEARCH_FAMILY, LIMITED_SEARCH_FIRST, layouts_on_this_thread, limited_search_font};
     let db = FontDb::with_font_dirs(vec![]);
-    db.add_font(capped_candidates_font().expect("the test font builds"));
-    let face = db.face(CAPPED_CANDIDATES_FAMILY, "Regular").expect("the test face");
-    let found = alternates_in_context(&db, &TextObject::point(Point::ZERO, "xay", style(CAPPED_CANDIDATES_FAMILY, &[])), 1).expect("the a");
-    let listed: Vec<(u32, Option<String>)> = found.alternates.iter().map(|a| (a.gid, a.apply.clone())).collect();
-    assert_eq!(listed, [(face.glyph_for('b'), Some("aalt".to_string())), (face.glyph_for('c'), None)]);
+    db.add_font(limited_search_font().expect("the test font builds"));
+    let text = |s: &str| TextObject::point(Point::ZERO, s, style(LIMITED_SEARCH_FAMILY, &[]));
+    let before = layouts_on_this_thread();
+    let found = alternates_in_context(&db, &text("xa"), 1).expect("the a");
+    let layouts = layouts_on_this_thread() - before;
+    // The trials, and up to six settings for the glyph drawn now, the default one and the reset.
+    assert!((256..=262).contains(&layouts), "{layouts}");
+    let first = u32::from(LIMITED_SEARCH_FIRST);
+    let listed: Vec<u32> = found.alternates.iter().map(|a| a.gid).collect();
+    assert_eq!(listed, (first..first + 256).collect::<Vec<_>>());
+    assert_eq!(found.alternates.last().and_then(|a| a.apply.as_deref()), Some("ss16=16"));
+    assert_eq!(offered_in_text(&db, &text("xc"), 1), (g('c'), vec![(g('W'), "swsh".to_string(), 1, vec!["swsh".to_string()])]));
+}
+
+/// A contextual form is looked for among the 32 characters on each side of the selected one: a form
+/// that needs the 32nd is offered, and one that needs the 33rd is not, though the feature draws it.
+#[test]
+fn a_contextual_form_is_looked_for_in_the_characters_near_the_selected_one() {
+    use crate::test_fonts::{LIMITED_SEARCH_FAMILY, limited_search_font};
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(limited_search_font().expect("the test font builds"));
+    for between in [31, 32] {
+        let o = "o".repeat(between);
+        for (word, byte) in [(format!("e{o}x"), 0), (format!("x{o}e"), 1 + between)] {
+            let mut text = TextObject::point(Point::ZERO, word.as_str(), style(LIMITED_SEARCH_FAMILY, &[]));
+            let near = if between == 31 { vec![(g('D'), "swsh".to_string(), 1, vec!["swsh".to_string()])] } else { vec![] };
+            assert_eq!(offered_in_text(&db, &text, byte), (g('e'), near), "{word}");
+            edit::style_range(&mut text.runs, byte, byte + 1, |st| st.features = vec!["swsh".to_string()]);
+            let drawn: Vec<u32> = layout(&db, &text).glyphs.iter().filter(|glyph| glyph.byte == byte).map(|glyph| glyph.gid).collect();
+            assert_eq!(drawn, [g('D')], "the font draws it in {word}");
+        }
+    }
+}
+
+/// Where a vowel sign is drawn before its consonant, the first glyph of the two is the sign's: what
+/// ligatures make of that glyph is not offered for the consonant.
+#[test]
+fn a_consonant_drawn_after_its_vowel_sign_is_not_offered_the_signs_ligature() {
+    use crate::test_fonts::{MATRA_FAMILY, matra_font};
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(matra_font().expect("the test font builds"));
+    let ki = |features: &[&str]| TextObject::point(Point::ZERO, "\u{0915}\u{093F}", style(MATRA_FAMILY, features));
+    let drawn = |text: &TextObject| layout(&db, text).glyphs.iter().map(|glyph| glyph.gid).collect::<Vec<_>>();
+    assert_eq!(drawn(&ki(&[])), [g('i'), g('a')], "the sign, then the consonant");
+    assert_eq!(drawn(&ki(&["ss01"])), [g('U')], "the font joins them");
+    let found = alternates_in_context(&db, &ki(&[]), 0).expect("the consonant");
+    assert_eq!((found.default, found.alternates), (g('i'), vec![]));
 }
 
 /// A feature on a one-byte character (Latin) reaches that character: the range of a feature is

@@ -21728,18 +21728,21 @@ word with each of these features the font has such a lookup for. A ligature is l
 separate glyph is listed on every character of a ligature that is drawn, and the plain form on a character drawn with a
 contextual one. The characters keep their stylistic sets, `salt`, `aalt` and `swsh` when `liga`, `dlig` or `calt` is
 turned on or off, unless the glyph is drawn only without them. A ligature of a feature the style has no tag for (`rlig`,
-`hlig`, `ccmp`) is not listed, nor is a form that is drawn only when the characters after it have the feature too. Up to
-32 characters on each side of the character are read, up to 16 values of a feature are tried, and the text is set up to
-256 times. These rules are VectorCraft's own.
+`hlig`, `ccmp`) is not listed, and neither is one of the style's other features (`frac`, `ordn`, `titl`, `smcp`, the
+figure features and so on). A form that is drawn only when the characters after it have the feature too is not listed.
+The search reads up to 32 characters on each side of the character, tries up to 16 values of a feature and sets the word
+for up to 256 trials. The character's other alternates take up to 512 trials of their own. These rules are VectorCraft's
+own.
 
 `text.setGlyphAlternate` sets one character's glyph, so it refuses a ligature, and the separate glyph of a character in a
 ligature leaves the ligature: use the `inContext` entry for both.
 
 `inContext` of `text.glyphAlternates` gives each with the `text.setRangeStyle` parameters that draw it as one undo step:
 `start` and `end` (every character of a ligature it makes) and `featureChanges`. When an alternate feature draws the
-character with another glyph, its first entry is the default glyph, with the features that draw it off on every character that
-glyph stands for, and `feature` is the first of them. Add `glyphAlternate: null` to each so that a glyph choice does not keep its own glyph. The glyph ids
-are those of the character's own font, so a character drawn in a fallback font has none there.
+character with another glyph, its first entry is the default glyph, with the features that draw it off on every character
+that glyph stands for, and `feature` is the first of them. Add `glyphAlternate: null` to each so that a glyph choice does
+not keep its own glyph. The glyph ids are those of the character's own font, so a character drawn in a fallback font has
+none there.
 
 ```json
 {"name":"run_command","arguments":{"command":"text.setRangeStyle","params":{"id":7,"start":0,"end":2,"featureChanges":["dlig"],"glyphAlternate":null}}}
