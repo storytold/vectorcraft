@@ -715,6 +715,7 @@ fn encode_carrying_at(
     vectorcraft_pdf::check_page_sizes(doc, &opts).map_err(|e| pdf_error(cmd, e))?;
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
     let effects_left_out = vectorcraft_render::effects::group_effects_left_out();
+    let uncut_before = vectorcraft_render::addons::halftone::uncut_strokes();
     if opts.settings.thumbnails {
         opts.thumbnails = thumbnails(doc, &opts).map_err(|e| pdf_error(cmd, e))?;
     }
@@ -729,6 +730,8 @@ fn encode_carrying_at(
     if neighbours {
         notes.push(Note::loss(NEIGHBOURING_BLEED));
     }
+    // The editing copy holds all of the art, whatever the pages show.
+    let before_copy = vectorcraft_render::addons::halftone::uncut_strokes();
     if opts.settings.preserve_editing {
         if opts.artboards.as_ref().is_none_or(|v| v.iter().copied().eq(0..doc.artboards.len())) {
             vectorcraft_doc::cancel::check()?;
@@ -742,6 +745,7 @@ fn encode_carrying_at(
             notes.push(Note::setting(EDITING_NEEDS_EVERY_ARTBOARD));
         }
     }
+    let uncut_in_copy = vectorcraft_render::addons::halftone::uncut_strokes() != before_copy;
     let set = &opts.settings;
     if set.pdf13() {
         vectorcraft_doc::cancel::progress(0, 0, "Flattening transparency");
@@ -818,6 +822,14 @@ fn encode_carrying_at(
     notes.extend(drawn.or(band).map(Note::loss));
     let lost = super::super::rasterfx::group_effects_warning(effects_left_out, notes.iter().map(|n| n.text.as_str()));
     notes.extend(lost.map(Note::loss));
+    let uncut = if uncut_in_copy {
+        super::super::rasterfx::uncut_strokes_warning(uncut_before)
+    } else {
+        super::export::uncut_strokes_warning_over(&art, &regions, set.create_layers, uncut_before)
+    };
+    if let Some(w) = uncut {
+        super::encode::add_note(&mut notes, Note::loss(w));
+    }
     notes.extend(r.setting_notes.into_iter().map(Note::setting));
     notes.extend(crate::cmd::fonts::substitution_warning(doc).map(Note::loss));
     Ok((r.bytes, notes))
