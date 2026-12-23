@@ -1835,6 +1835,37 @@ fn the_corner_tool_clicks_drags_and_removes_in_one_step_each() {
     assert_eq!((steps(&s), drawn(&s, id, 0), drawn(&s, id, 3)), (n + 4, 40.0, 40.0));
 }
 
+/// With Corner Tool Uses Last Corner Radius on, a kept drag's radius is the tool's and is stored with
+/// its settings. With Real-Time Drawing off the edit runs only at the release: one refused then
+/// leaves the radius the tool had.
+#[test]
+fn a_corner_tool_drag_leaves_its_radius_only_when_the_edit_is_kept() {
+    let mut s = session();
+    let id = square(&mut s);
+    let view = ViewInfo { smart_guides: false, ..ViewInfo::default() };
+    s.prefs.corner_tool_uses_last_radius = true;
+    s.prefs.real_time_drawing = false;
+    s.select_tool("cornerTool", view).unwrap();
+    let press = |s: &mut Session, k, x, y| s.pointer(&PointerEvent::new(k, x, y), view).unwrap();
+    press(&mut s, PointerKind::Down, 300.0, 300.0);
+    press(&mut s, PointerKind::Drag, 270.0, 270.0);
+    press(&mut s, PointerKind::Up, 270.0, 270.0);
+    assert_eq!(drawn(&s, id, 2), 30.0);
+    assert_eq!(s.tool_options_of("cornerTool")["radius"], json!(30.0));
+    assert_eq!(s.prefs.tool_settings["cornerTool"]["radius"], json!(30.0), "stored");
+
+    let n = steps(&s);
+    press(&mut s, PointerKind::Down, 300.0, 100.0);
+    press(&mut s, PointerKind::Drag, 260.0, 140.0);
+    // Locked under the drag: the command finds no corner it can edit.
+    let interaction = s.doc_mut().unwrap().interaction.as_mut().unwrap();
+    std::sync::Arc::make_mut(&mut interaction.doc).node_mut(id).unwrap().locked = true;
+    press(&mut s, PointerKind::Up, 260.0, 140.0);
+    assert_eq!((steps(&s), drawn(&s, id, 1)), (n, 0.0), "refused");
+    assert_eq!(s.tool_options_of("cornerTool")["radius"], json!(30.0));
+    assert_eq!(s.prefs.tool_settings["cornerTool"]["radius"], json!(30.0));
+}
+
 // ---------- Slide Anchor Along Path ----------
 
 #[test]

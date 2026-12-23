@@ -101,7 +101,7 @@ use vectorcraft_tools::addons::corner_tool;
 
 use crate::VectorcraftApp;
 use crate::canvas::rulers::general_lengths;
-use crate::edits::{EditPath, apply_event};
+use crate::edits::{EditPath, apply_event, settle_other_preview};
 use crate::paint_preview::well_paint;
 use crate::panel_drag::PanelDrag;
 
@@ -315,75 +315,70 @@ pub(crate) fn corner_radius_field(app: &mut VectorcraftApp, ui: &mut Ui, n: &Nod
     }
 }
 
-/// Applies one event of a corner field in an undo scope: `set` sets a value on the field's corners
-/// and returns whether it did. Returns the value the edit ended with, or None while the edit runs,
-/// after a cancel, when `set` failed, or when another edit had settled the gesture.
-pub(crate) fn apply_corner_event<V: Clone>(
+/// Applies one event of a polygon's corner kind select in an undo scope ([`apply_corner_edit`]):
+/// `set` sets a kind on its corners and returns whether it did.
+pub(crate) fn apply_corner_kind(
     app: &mut VectorcraftApp,
-    event: &EditEvent<V>,
-    mut set: impl FnMut(&mut VectorcraftApp, &V) -> bool,
-) -> Option<V> {
-    let mut last = None;
-    apply_event(app, event, &EditPath::Scope, &mut |app, v: &V, _| last = set(app, v).then(|| v.clone()));
-    last.filter(|_| matches!(event, EditEvent::Commit { .. } | EditEvent::Set { .. }))
+    event: &EditEvent<CornerKind>,
+    mut set: impl FnMut(&mut VectorcraftApp, CornerKind) -> bool,
+) {
+    apply_corner_edit(app, event, "kind", |app, kind| set(app, *kind).then(|| json!(kind)));
 }
 
-/// Applies one event of a corner radius field in an undo scope: `set` sets a radius on the field's
-/// corners and returns whether it did. A blank field sets nothing, and a negative radius typed in is
-/// 0, as the command takes 0 or more. The Corner Tool can take over the radius the edit leaves on
-/// the corners ([`keep_corner_radius`]), which a cancel takes back unless the document's values
-/// changed under the edit.
+/// Applies one event of a corner radius field in an undo scope ([`apply_corner_edit`]): `set` sets a
+/// radius on the field's corners and returns whether it did. A blank field sets nothing, and a
+/// negative radius typed in is 0, as the command takes 0 or more.
 fn apply_corner_radius(app: &mut VectorcraftApp, event: &EditEvent<Option<f64>>, mut set: impl FnMut(&mut VectorcraftApp, f64) -> bool) {
+    apply_corner_edit(app, event, "radius", |app, v| v.map(|r| r.max(0.0)).filter(|r| set(app, *r)).map(|r| json!(r)));
+}
+
+/// Applies one event of a corner field in an undo scope: `set` sets a value on the field's corners
+/// and returns what it set, for the Corner Tool's option `key`. The tool can take over the value the
+/// edit leaves on the corners when it ends ([`keep_for_corner_tool`]).
+fn apply_corner_edit<V: Clone>(
+    app: &mut VectorcraftApp,
+    event: &EditEvent<V>,
+    key: &'static str,
+    mut set: impl FnMut(&mut VectorcraftApp, &V) -> Option<Value>,
+) {
     let mut applied = None;
-    apply_event(app, event, &EditPath::Scope, &mut |app, v: &Option<f64>, _| applied = v.map(|r| r.max(0.0)).filter(|r| set(app, *r)));
+    apply_event(app, event, &EditPath::Scope, &mut |app, v: &V, _| applied = set(app, v));
     match event {
         EditEvent::Update { id, .. } => {
-            let last = take_corner_radius_edit(app, *id);
-            app.corner_radius_edit = match (applied, app.session.active()) {
-                (Some(radius), Some(st)) => {
-                    let offered = last.and_then(|edit| edit.offered);
-                    Some(CornerRadiusEdit { id: *id, radius, document: restores(st), blank: false, offered })
-                }
-                _ => last.map(|edit| CornerRadiusEdit { blank: true, ..edit }),
+            let last = take_corner_edit(app, *id);
+            app.corner_edit = match (applied, app.session.active()) {
+                (Some(value), Some(st)) => Some(CornerEdit { id: *id, key, value, document: restores(st), blank: false }),
+                _ => last.map(|edit| CornerEdit { blank: true, ..edit }),
             };
         }
         EditEvent::Set { .. } => {
-            if let Some(radius) = applied {
-                keep_corner_radius(app, radius);
+            if let Some(value) = applied {
+                keep_for_corner_tool(app, key, value);
             }
         }
-        // A commit that set nothing leaves the radius of the edit's last update. One the tool has
-        // already is not set again over what a press loaded since ([`keep_open_corner_radius`]).
+        // A commit that set nothing leaves the value of the edit's last update.
         EditEvent::Commit { id, .. } => {
-            let updated = take_corner_radius_edit(app, *id);
-            let offered = updated.as_ref().and_then(|edit| edit.offered).map(|(radius, _)| radius);
-            if let Some(radius) = applied.or(updated.map(|edit| edit.radius)).filter(|r| Some(*r) != offered) {
-                keep_corner_radius(app, radius);
+            let updated = take_corner_edit(app, *id);
+            if let Some(value) = applied.or(updated.map(|edit| edit.value)) {
+                keep_for_corner_tool(app, key, value);
             }
         }
-        EditEvent::Cancel { id, reason: CancelReason::HostChanged, .. } => keep_settled_corner_radius(app, *id),
-        // The corners get their radii back, and the tool its own, unless a press has loaded another.
-        EditEvent::Cancel { id, .. } => {
-            if let Some((offered, before)) = take_corner_radius_edit(app, *id).and_then(|edit| edit.offered)
-                && corner_tool_radius(app) == Some(offered)
-            {
-                set_corner_tool(app, "radius", json!(before));
-            }
-        }
+        EditEvent::Cancel { id, reason: CancelReason::HostChanged, .. } => keep_settled_corner_edit(app, *id),
+        EditEvent::Cancel { id, .. } => drop(take_corner_edit(app, *id)),
         _ => {}
     }
 }
 
-/// What a corner radius field's gesture in progress has set on its corners.
-pub(crate) struct CornerRadiusEdit {
+/// What a corner field's gesture in progress has set on its corners.
+pub(crate) struct CornerEdit {
     id: GestureId,
-    radius: f64,
-    /// The document and its restore counts ([`restores`]) when the radius was set.
+    /// The Corner Tool's option that `value` is for.
+    key: &'static str,
+    value: Value,
+    /// The document and its restore counts ([`restores`]) when the value was set.
     document: (u64, u64, u64, u64),
     /// Whether the field is blank now, so a commit can still cancel the edit.
     blank: bool,
-    /// The radius the Corner Tool took over while the edit was in progress, and the one it had.
-    offered: Option<(f64, f64)>,
 }
 
 /// A document's identity and the counts that advance when an older state of it comes back.
@@ -391,56 +386,33 @@ fn restores(st: &vectorcraft_engine::DocState) -> (u64, u64, u64, u64) {
     (st.uid, st.reverts, st.history_restores, st.rollbacks)
 }
 
-/// Takes the edit of gesture `id`, if it is the latest one of a corner radius field.
-fn take_corner_radius_edit(app: &mut VectorcraftApp, id: GestureId) -> Option<CornerRadiusEdit> {
-    app.corner_radius_edit.take_if(|edit| edit.id == id)
+/// Takes the edit of gesture `id`, if it is the latest one of a corner field.
+fn take_corner_edit(app: &mut VectorcraftApp, id: GestureId) -> Option<CornerEdit> {
+    app.corner_edit.take_if(|edit| edit.id == id)
 }
 
 /// Gesture `id` ended without a commit and its edits stay, as when another field's edit settles it
-/// or its field goes away: the radius it set, if it is a corner radius field's, is one the Corner
-/// Tool can take over.
-pub(crate) fn keep_settled_corner_radius(app: &mut VectorcraftApp, id: GestureId) {
-    if let Some(edit) = take_corner_radius_edit(app, id)
-        && edit.offered.is_none_or(|(radius, _)| radius != edit.radius)
-        && edit.on_corners(app)
+/// or its field goes away: the value it set, if it is a corner field's, is one the Corner Tool can
+/// take over, unless an undo or a revert has taken it off the corners.
+pub(crate) fn keep_settled_corner_edit(app: &mut VectorcraftApp, id: GestureId) {
+    if let Some(edit) = take_corner_edit(app, id)
+        && app.session.documents().iter().any(|st| restores(st) == edit.document)
     {
-        keep_corner_radius(app, edit.radius);
+        keep_for_corner_tool(app, edit.key, edit.value);
     }
 }
 
-/// Before a press on the canvas, gives the Corner Tool the radius of the gesture in progress of a
-/// corner radius field: the typed field commits only after the press, which can load a corner's own
-/// radius into the tool or lend a selection tool. A cancel after the press takes it back
-/// ([`apply_corner_radius`]).
-pub(crate) fn keep_open_corner_radius(app: &mut VectorcraftApp) {
-    let Some(mut edit) = app.corner_radius_edit.take() else { return };
-    if !edit.blank && edit.offered.is_none_or(|(radius, _)| radius != edit.radius) && edit.on_corners(app) {
-        let before = corner_tool_radius(app);
-        keep_corner_radius(app, edit.radius);
-        if corner_tool_radius(app) == Some(edit.radius) {
-            edit.offered = before.map(|before| (edit.radius, edit.offered.map_or(before, |(_, first)| first)));
-        }
+/// Before a press on the canvas that the Corner Tool takes, settles the corner field's gesture in
+/// progress ([`settle_other_preview`]): a typed field commits only after the press, which already
+/// cuts with the tool's values and can load a cut corner's. A blank field leaves the tool nothing.
+pub(crate) fn settle_corner_edit_before_press(app: &mut VectorcraftApp) {
+    if !corner_tool_takes_over(app) {
+        return;
     }
-    app.corner_radius_edit = Some(edit);
-}
-
-impl CornerRadiusEdit {
-    /// Whether the radius is still on the corners: no undo or revert has taken it off.
-    fn on_corners(&self, app: &VectorcraftApp) -> bool {
-        app.session.documents().iter().any(|st| restores(st) == self.document)
-    }
-}
-
-/// The Corner Tool's radius.
-fn corner_tool_radius(app: &VectorcraftApp) -> Option<f64> {
-    app.session.tool_options_of(corner_tool::ID)["radius"].as_f64()
-}
-
-/// Makes `radius`, set on corners in a panel or bar, the Corner Tool's ([`keep_for_corner_tool`]).
-/// The tool cuts nothing visible with 0, so it keeps its radius then, as it does past its range.
-fn keep_corner_radius(app: &mut VectorcraftApp, radius: f64) {
-    if radius > 0.0 && radius <= corner_tool::MAX_RADIUS {
-        keep_for_corner_tool(app, "radius", json!(radius));
+    match &app.corner_edit {
+        Some(edit) if edit.blank => app.corner_edit = None,
+        Some(_) => settle_other_preview(app, None),
+        None => {}
     }
 }
 
@@ -449,18 +421,21 @@ pub(crate) fn keep_corner_kind(app: &mut VectorcraftApp, kind: CornerKind) {
     keep_for_corner_tool(app, "kind", json!(kind));
 }
 
-/// With General › Corner Tool Uses Last Corner Radius on and the Corner Tool active, sets its
-/// option `key` to `value`, so its next click cuts with it. The document and its undo steps stay as
-/// they are.
-fn keep_for_corner_tool(app: &mut VectorcraftApp, key: &'static str, value: Value) {
-    if app.session.prefs.corner_tool_uses_last_radius && app.session.tool_id() == corner_tool::ID {
-        set_corner_tool(app, key, value);
-    }
+/// Whether the Corner Tool takes over corner values set in the panels and bars: it is active with
+/// General › Corner Tool Uses Last Corner Radius on.
+fn corner_tool_takes_over(app: &VectorcraftApp) -> bool {
+    app.session.prefs.corner_tool_uses_last_radius && app.session.tool_id() == corner_tool::ID
 }
 
-/// Sets the Corner Tool's option `key`, also while a press lends a selection tool in its place.
-fn set_corner_tool(app: &mut VectorcraftApp, key: &'static str, value: Value) {
-    app.run("tool.setOption", json!({"tool": corner_tool::ID, "key": key, "value": value})).ok();
+/// Sets the Corner Tool's option `key` to `value`, set on corners in a panel or bar, when it takes
+/// such values over ([`corner_tool_takes_over`]), so its next click cuts with it. The document and
+/// its undo steps stay as they are. The tool cuts nothing visible with a radius of 0, so it keeps
+/// its radius then, as it does past its range.
+fn keep_for_corner_tool(app: &mut VectorcraftApp, key: &'static str, value: Value) {
+    let cuts = key != "radius" || value.as_f64().is_some_and(|r| r > 0.0 && r <= corner_tool::MAX_RADIUS);
+    if cuts && corner_tool_takes_over(app) {
+        app.run("tool.setOption", json!({"tool": corner_tool::ID, "key": key, "value": value})).ok();
+    }
 }
 
 /// The icon the command catalog gives command `id`: the Align panel's distribute and Align To

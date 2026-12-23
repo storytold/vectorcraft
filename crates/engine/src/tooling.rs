@@ -1428,10 +1428,17 @@ impl Session {
         }
         let r = self.take_tool_panic().and_then(|()| {
             // A gesture may change options (Alt-drag sizes a Liquify brush): keep them.
-            if keep && ev.kind == PointerKind::Up {
+            let released = keep && ev.kind == PointerKind::Up;
+            if released {
                 self.keep_tool_settings();
             }
-            self.apply_actions(acts).map(|ui| with_status(ui, settled))
+            // So may the tool once it hears that its edit has run (the radius a Corner Tool drag left).
+            let notified = released && acts.iter().any(|a| matches!(a, Action::Notify(_)));
+            let ui = self.apply_actions(acts)?;
+            if notified {
+                self.keep_tool_settings();
+            }
+            Ok(with_status(ui, settled))
         });
         // The tool's own edits do not move the history for it. A selection tool that Cmd lends
         // edits for the lender, which hears of the edit at its next event.

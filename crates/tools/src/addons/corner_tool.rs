@@ -30,6 +30,8 @@ pub const MAX_RADIUS: f64 = 1e6;
 const LABEL: &str = "Corner Radius";
 const SET: &str = "addon.pathtools.cornerSet";
 const REMOVE: &str = "addon.pathtools.cornerRemove";
+/// The notification after a drag's commit, for the corner in [`CornerTool::dragged`].
+const SIZED: &str = "cornerSized";
 /// How far (px) the pointer travels before a press is a drag.
 const DRAG_PX: f64 = 3.0;
 /// Most markers drawn at once.
@@ -120,11 +122,12 @@ fn corners_inside(cx: &ToolContext, r: Rect) -> BTreeMap<NodeId, Vec<usize>> {
     out
 }
 
-/// The largest radius `spot` draws with the corners around it as they are.
+/// The largest radius `spot` draws with the corners around it as they are, up to [`MAX_RADIUS`],
+/// the most `cornerSet` takes.
 fn max_radius(doc: &Document, spot: &Spot) -> f64 {
     let Some(lc) = doc.node(spot.id).and_then(LiveCorners::of) else { return 0.0 };
     let radii: Vec<f64> = (0..lc.base.anchor_count()).map(|k| lc.drawn_radius(k)).collect();
-    spot.corner.max_shared_radius(&lc.corners, &radii, |k| k == spot.corner.index)
+    spot.corner.max_shared_radius(&lc.corners, &radii, |k| k == spot.corner.index).min(MAX_RADIUS)
 }
 
 /// `select.anchors` params selecting `corners` of path `id`.
@@ -163,13 +166,15 @@ pub struct CornerTool {
     kind: CornerKind,
     state: State,
     hover: Option<Spot>,
+    /// The path and corner of a finished drag whose radius the tool takes once the edit has run.
+    dragged: Option<(NodeId, usize)>,
     /// The cut corners of the document as it was at a revision, for hovering and the markers.
     cache: Cell<Option<Marks>>,
 }
 
 impl Default for CornerTool {
     fn default() -> Self {
-        Self { radius: RADIUS, kind: CornerKind::Round, state: State::Idle, hover: None, cache: Cell::new(None) }
+        Self { radius: RADIUS, kind: CornerKind::Round, state: State::Idle, hover: None, dragged: None, cache: Cell::new(None) }
     }
 }
 
@@ -305,12 +310,12 @@ impl Tool for CornerTool {
                         if spot.drawn <= 0.0 && radius <= 0.0 {
                             return vec![Action::Cancel];
                         }
-                        // A corner dragged away leaves no radius to cut the next one with.
-                        if cx.corner_tool_last_radius && radius > 0.0 {
-                            self.radius = radius;
-                        }
+                        self.dragged = cx.corner_tool_last_radius.then_some((spot.id, spot.corner.index));
                     }
                     out.push(Action::Commit);
+                    if self.dragged.is_some() {
+                        out.push(Action::Notify(SIZED.into()));
+                    }
                     out
                 }
                 State::Corner { spot, .. } => self.click_corner(cx, &spot, ev.mods),
@@ -338,6 +343,19 @@ impl Tool for CornerTool {
 
     fn claims_key(&self, _cx: &ToolContext, key: ToolKey) -> bool {
         self.busy() && key == ToolKey::Escape
+    }
+
+    /// After a drag's edit was kept or refused: the radius its corner now has is the tool's. A
+    /// corner dragged away, and one whose drag was refused while it was sharp, has none.
+    fn notify(&mut self, cx: &ToolContext, what: &str) {
+        if what != SIZED {
+            return;
+        }
+        let Some((id, index)) = self.dragged.take() else { return };
+        let radius = cx.doc.node(id).and_then(LiveCorners::of).map_or(0.0, |lc| lc.drawn_radius(index));
+        if radius > 0.0 && radius <= MAX_RADIUS {
+            self.radius = radius;
+        }
     }
 
     fn hover_ended(&mut self, _cx: &ToolContext) {

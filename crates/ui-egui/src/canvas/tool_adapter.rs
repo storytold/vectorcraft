@@ -1289,7 +1289,7 @@ pub fn dispatch(app: &mut VectorcraftApp, ev: &PointerEvent, view: ViewInfo) {
         return;
     }
     if ev.kind == PointerKind::Down {
-        crate::panels::keep_open_corner_radius(app);
+        crate::panels::settle_corner_edit_before_press(app);
     }
     // A press lent to a selection tool (Cmd/Ctrl held) does not use the tool of a held key.
     if ev.kind == PointerKind::Down && !app.session.press_lends_tool(ev, view) {

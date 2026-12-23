@@ -320,47 +320,83 @@ fn the_corner_tool_takes_over_a_radius_another_edit_settles() {
     assert_eq!(radius(&app), 13.0, "an older state came back under the edit");
 }
 
-/// A press on the canvas comes before the commit of the field it takes the focus from: the press
-/// already uses the typed radius, and a cut corner's radius that it loads outlasts the commit.
+/// A press on the canvas comes before the end of the field it takes the focus from, so it settles
+/// that field's edit: the press already uses the typed radius, a cut corner's radius that it loads
+/// outlasts the field's end, and the edit stays one undo step. A field cleared before the press
+/// leaves the tool nothing, and a canceled edit without a press leaves the tool's radius alone.
 #[test]
-fn a_canvas_press_comes_after_the_radius_still_being_typed() {
+fn a_canvas_press_settles_the_radius_still_being_typed() {
     use craft::behavior::{EditEvent, GestureId, Mixed};
     use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
     let radius = |app: &VectorcraftApp| app.session.tool_options_of("cornerTool")["radius"].as_f64().unwrap();
-    // The square's top-left corner is cut to 8 first; the typed radius goes to its other corners.
-    for (press, cmd, expected) in [("the cut corner", false, 8.0), ("empty canvas with Cmd held", true, 24.0)] {
+    let typed = GestureId::new(1);
+    let send = |app: &mut VectorcraftApp, event: EditEvent<Option<f64>>| {
+        crate::panels::apply_corner_radius(app, &event, |app, r| app.run("object.setLiveShape", json!({"corners": [2], "radius": r})).is_ok());
+    };
+    // The rectangle's top-left corner is cut to 8, and `values` are typed for another corner.
+    let typing = |values: &[Option<f64>]| {
         let mut app = new_app();
         app.run("shape.rectangle", json!({"x": 50, "y": 50, "width": 120, "height": 80})).unwrap();
         app.run("object.setLiveShape", json!({"corners": [0], "radius": 8})).unwrap();
         set_pref(&mut app, "cornerToolUsesLastRadius", true);
         app.select_tool("cornerTool");
-        let typed = GestureId::new(1);
-        let send = |app: &mut VectorcraftApp, event: EditEvent<Option<f64>>| {
-            crate::panels::apply_corner_radius(app, &event, |app, r| app.run("object.setLiveShape", json!({"corners": [2], "radius": r})).is_ok());
-        };
         send(&mut app, EditEvent::begin(typed, Mixed::Same(Some(0.0)), "Radius".into(), None));
-        send(&mut app, EditEvent::update(typed, Some(24.0)));
-        let (x, y) = if cmd { (400.0, 400.0) } else { (58.0, 58.0) };
-        let mut down = PointerEvent::new(PointerKind::Down, x, y);
+        for value in values {
+            send(&mut app, EditEvent::update(typed, *value));
+        }
+        app
+    };
+    let own = radius(&typing(&[]));
+    assert!(own != 8.0 && own != 24.0);
+    let commit = |after| EditEvent::commit(typed, Mixed::Same(Some(0.0)), after);
+    let cancel = || EditEvent::cancel(typed, CancelReason::Escape, None);
+    let steps = |app: &VectorcraftApp| app.session.doc().unwrap().history.undo.len();
+    for (case, values, at, cmd, end, expected) in [
+        ("the cut corner", vec![Some(24.0)], 58.0, false, commit(Some(24.0)), 8.0),
+        ("the cut corner, then a cancel", vec![Some(24.0)], 58.0, false, cancel(), 8.0),
+        ("empty canvas with Cmd held", vec![Some(24.0)], 400.0, true, commit(Some(24.0)), 24.0),
+        ("empty canvas, then a cancel", vec![Some(24.0)], 400.0, false, cancel(), 24.0),
+        ("the cut corner after a cleared field", vec![Some(24.0), None], 58.0, false, commit(None), 8.0),
+        ("empty canvas after a cleared field", vec![Some(24.0), None], 400.0, false, commit(None), own),
+    ] {
+        let mut app = typing(&values);
+        let before = steps(&app);
+        let mut down = PointerEvent::new(PointerKind::Down, at, at);
         down.mods = Mods { cmd, ..Mods::default() };
         crate::canvas::dispatch(&mut app, &down, Default::default());
-        send(&mut app, EditEvent::commit(typed, Mixed::Same(Some(0.0)), Some(24.0)));
-        assert_eq!(radius(&app), expected, "{press}");
+        send(&mut app, end);
+        assert_eq!((radius(&app), steps(&app)), (expected, before), "{case}");
+    }
 
-        // An edit that ends canceled after the press gives the tool its radius back.
-        let typed = GestureId::new(2);
-        send(&mut app, EditEvent::begin(typed, Mixed::Same(Some(24.0)), "Radius".into(), None));
-        send(&mut app, EditEvent::update(typed, Some(31.0)));
-        crate::panels::keep_open_corner_radius(&mut app);
-        assert_eq!(radius(&app), if cmd { expected } else { 31.0 }, "a lent tool is active after {press}");
-        send(&mut app, EditEvent::cancel(typed, CancelReason::Blur, None));
-        assert_eq!(radius(&app), expected, "canceled after {press}");
-        let typed = GestureId::new(3);
-        send(&mut app, EditEvent::begin(typed, Mixed::Same(Some(24.0)), "Radius".into(), None));
-        send(&mut app, EditEvent::update(typed, Some(33.0)));
-        send(&mut app, EditEvent::update(typed, None));
-        crate::panels::keep_open_corner_radius(&mut app);
-        assert_eq!(radius(&app), expected, "a field cleared before the press, after {press}");
+    let mut app = typing(&[Some(24.0)]);
+    send(&mut app, cancel());
+    assert_eq!(radius(&app), own, "canceled without a press");
+}
+
+/// A run of the wheel over a corner kind select is still open at the press, so the tool already
+/// cuts with the kind it left. With the preference off the press leaves the run open.
+#[test]
+fn a_canvas_press_settles_the_corner_kind_still_being_picked() {
+    use craft::behavior::{EditEvent, GestureId, Mixed};
+    use craft_geom::shapes::CornerKind;
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+    let picked = GestureId::new(1);
+    for on in [true, false] {
+        let mut app = new_app();
+        app.run("shape.rectangle", json!({"x": 50, "y": 50, "width": 120, "height": 80})).unwrap();
+        app.run("object.setLiveShape", json!({"radius": 8})).unwrap();
+        set_pref(&mut app, "cornerToolUsesLastRadius", on);
+        app.select_tool("cornerTool");
+        let own = app.session.tool_options_of("cornerTool")["kind"].clone();
+        assert_ne!(own, json!(CornerKind::Chamfer));
+        for event in [EditEvent::begin(picked, Mixed::Same(CornerKind::Round), "Corner".into(), None), EditEvent::update(picked, CornerKind::Chamfer)]
+        {
+            crate::panels::apply_corner_kind(&mut app, &event, |app, kind| app.run("object.setLiveShape", json!({"kind": kind})).is_ok());
+        }
+        crate::canvas::dispatch(&mut app, &PointerEvent::new(PointerKind::Down, 400.0, 400.0), Default::default());
+        let expected = if on { json!(CornerKind::Chamfer) } else { own };
+        assert_eq!(app.session.tool_options_of("cornerTool")["kind"], expected, "preference {on}");
+        assert_eq!(app.edit_scopes.contains_key(&picked), !on, "preference {on}");
     }
 }
 

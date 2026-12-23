@@ -14958,7 +14958,8 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
 - `cornerToolUsesLastRadius` (General › Corner Tool Uses Last Corner Radius, off by default): on, while the Corner Tool
   is active, a corner radius or kind committed in the Control bar, the Properties or Transform panel, the Contextual
   Task Bar or the Corners pop-up also becomes the tool's `radius` or `kind`, so its next click cuts with it, and a drag
-  that sizes a corner leaves its final radius in the tool. A radius of 0, a canceled edit and an edit the command
+  that sizes a corner leaves its final radius in the tool. A press on the canvas commits a value still being typed or
+  picked first, so that press already cuts with it. A radius of 0, a canceled edit and an edit the command
   refuses leave the tool's values alone, and so do the Corners and Set Corners dialogs and
   `object.setLiveShape` run as a command. Setting the tool's values adds no undo step. Off, the tool's values change only
   through `tool.setOption`, the Anchor Inspector panel's Corners section, or a press on a cut corner's marker.
@@ -24157,8 +24158,9 @@ Tools:
   toggles), and a click away deselects. The panel section sets `radius` and `kind`, counts the selected corners and has
   Apply to Selected Anchors. Canceling a Radius edit or Corner menu choice restores its opening tool value;
   accepting keeps the new setting without editing the document or adding Undo. With the `cornerToolUsesLastRadius`
-  preference on, the tool also takes over a corner radius or kind set elsewhere in the window while it is active, and
-  the radius a drag leaves. A double-click on the tool (`tool.options {tool: "cornerTool"}`) shows the Anchor Inspector panel.
+  preference on, the tool also takes over a corner radius or kind set in the bars, panels and pop-up that the
+  preference lists while it is active, and the radius above 0 that a drag leaves on its corner. A double-click on the
+  tool (`tool.options {tool: "cornerTool"}`) shows the Anchor Inspector panel.
 - **Slide Anchor Along Path** (`slideAnchor`): a drag on an anchor runs `addon.pathtools.slideAnchor`, previewed while
   dragging: the anchor runs along the curve it sits on, as far as just short of its neighbours, and the two segments
   beside it are refitted. Shift snaps to where the path's tangent is at a multiple of 45° from the Constrain Angle. Ends

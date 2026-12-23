@@ -19,7 +19,7 @@ use vectorcraft_doc::{LiveShape, Node, NodeKind};
 use crate::VectorcraftApp;
 use crate::canvas::rulers::general_lengths;
 use crate::edits::{EditPath, apply_edits};
-use crate::panels::{apply_corner_event, corner_entries, corner_radius_field, corner_radius_row, corner_style, keep_corner_kind};
+use crate::panels::{apply_corner_kind, corner_entries, corner_radius_field, corner_radius_row, corner_style};
 
 /// What a number row counts, which sets its unit, decimals and range.
 #[derive(Clone, Copy)]
@@ -301,7 +301,7 @@ fn star_rows(app: &mut VectorcraftApp, ui: &mut Ui, live: &LiveShape, target: Id
 }
 
 /// The polygon's Corner type select, blank while `kind` is `None` (the corners differ), as wide as its widest kind so
-/// each kind's name shows whole. The Corner Tool can take over the kind picked ([`keep_corner_kind`]).
+/// each kind's name shows whole. The Corner Tool can take over the kind picked ([`apply_corner_kind`]).
 fn corner_kind_row(app: &mut VectorcraftApp, ui: &mut Ui, kind: Option<CornerKind>) {
     let entries = corner_entries();
     let mut edit = None;
@@ -310,9 +310,7 @@ fn corner_kind_row(app: &mut VectorcraftApp, ui: &mut Ui, kind: Option<CornerKin
     });
     if let Some(edit) = edit {
         for event in &edit.events {
-            if let Some(kind) = apply_corner_event(app, event, |app, k| set_live_shape(app, json!({ "kind": k }))) {
-                keep_corner_kind(app, kind);
-            }
+            apply_corner_kind(app, event, |app, k| set_live_shape(app, json!({ "kind": k })));
         }
     }
 }
