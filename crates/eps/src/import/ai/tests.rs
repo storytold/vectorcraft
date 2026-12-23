@@ -756,41 +756,79 @@ fn an_art_styles_ink_defined_in_rgb_takes_its_cmyk_values_in_a_cmyk_document() {
     }
 }
 
+/// The ink of [`RGB_INK`] as an image or a mesh gives it: only its RGB values.
+const RGB_FORM: &str = "0.733333 0 0.078431 /DeviceRGB (Ink Red)";
+
+/// A gradient mesh of one patch in the color space `space`, each corner at `tints`.
+fn mesh_in(space: &str, tints: &str) -> String {
+    let corner =
+        |x: i32, y: i32, next: (i32, i32), prev: (i32, i32)| format!("%_[{tints} 1 {x} {y} {} {} 1 {} {} 1] /N X#\n", next.0, next.1, prev.0, prev.1);
+    format!(
+        "/Mesh X!\n%_{space} /CS X#\n%_[0 0] /P X#\n{}{}{}{}%_0 /E X#\n/End X!\n",
+        corner(0, 0, (0, 10), (10, 0)),
+        corner(0, 40, (10, 40), (0, 30)),
+        corner(40, 40, (40, 30), (30, 40)),
+        corner(40, 0, (30, 0), (40, 10)),
+    )
+}
+
+/// A file with an image in the ink `form` on its first layer, read: `model` ends its header comments,
+/// `setup` comes before the layer and `after` follows it.
+fn read_image_in(form: &str, model: &str, setup: &str, after: &str) -> Structure {
+    let mut data = ink_image(&format!("1 [{form} /Separation]"), 8, 0, 3, 2, &[0, 255]);
+    let mut insert = |before: &[u8], text: &str| {
+        let at = data.windows(before.len()).position(|w| w == before).unwrap();
+        data.splice(at..at, text.bytes());
+    };
+    insert(b"%AI5_BeginLayer\n", setup);
+    insert(b"%%EndComments\n", model);
+    insert(b"%%PageTrailer\n", after);
+    read(&data).unwrap()
+}
+
+/// The ink that the first object of `r`, an image, is in.
+fn image_ink(r: &Structure) -> Option<Color> {
+    art(&r.doc)[0].extras().colorize.as_deref().and_then(Paint::color)
+}
+
+/// The last color model a file gives is the document's, also for the inks of the art before it: an
+/// image and a mesh match the art and the swatch.
+#[test]
+fn a_color_model_after_the_art_sets_the_inks_of_images_and_meshes() {
+    let rgb_model = "%AI9_ColorModel: 1\n";
+    let used = format!("{RGB_INK} 0 1 Xx\n{}f\n", rect_path(0.0, 0.0, 10.0, 10.0));
+    let body = layer(&(mesh_in(&format!("[{RGB_FORM} /Spot]"), "1") + &used));
+    for (model, last, mode, ink) in [
+        ("", CMYK_MODEL, ColorMode::Cmyk, INK_CMYK),
+        (rgb_model, CMYK_MODEL, ColorMode::Cmyk, INK_CMYK),
+        (CMYK_MODEL, rgb_model, ColorMode::Rgb, INK_RGB),
+    ] {
+        let r = read_image_in(RGB_FORM, model, "", &format!("{body}{last}"));
+        assert_eq!(r.doc.color_mode, mode, "{model}{last}");
+        assert_eq!(image_ink(&r), Some(ink), "{model}{last}: the image");
+        let after = r.doc.layers[1].children().unwrap();
+        let NodeKind::Mesh(m) = &after[0].kind else { panic!("{:?}", after[0].kind) };
+        assert!(m.points.iter().all(|p| p.color == ink), "{model}{last}: {:?}", m.points);
+        assert_eq!(fill(&after[1]).color(), Some(ink), "{model}{last}: the art");
+        assert_eq!(r.doc.swatch("Ink Red").unwrap().paint.color(), Some(ink), "{model}{last}: the swatch");
+    }
+    // Only a brush's art, before the color model, gives the CMYK values.
+    let art_ = brush_art("Dot art", 4.0).replace("0 g\n", &format!("{RGB_INK} 0 1 Xx\n"));
+    let r = read_image_in(RGB_FORM, "", &format!("{art_}{}{CMYK_MODEL}", plugin_object(SCATTER, "Spray", SPRAY)), "");
+    assert_eq!(image_ink(&r), Some(INK_CMYK), "a brush's art");
+}
+
 /// Images and gradient meshes in an ink given in RGB take its CMYK color in a CMYK document,
 /// even when the CMYK values come later. An ink without CMYK values keeps its RGB ones.
 #[test]
 fn images_and_meshes_in_an_ink_defined_in_rgb_match_its_swatch_in_a_cmyk_document() {
-    let form = "0.733333 0 0.078431 /DeviceRGB (Ink Red)";
-    let mesh = |space: &str, tints: &str| {
-        let corner = |x: i32, y: i32, next: (i32, i32), prev: (i32, i32)| {
-            format!("%_[{tints} 1 {x} {y} {} {} 1 {} {} 1] /N X#\n", next.0, next.1, prev.0, prev.1)
-        };
-        format!(
-            "/Mesh X!\n%_{space} /CS X#\n%_[0 0] /P X#\n{}{}{}{}%_0 /E X#\n/End X!\n",
-            corner(0, 0, (0, 10), (10, 0)),
-            corner(0, 40, (10, 40), (0, 30)),
-            corner(40, 40, (40, 30), (30, 40)),
-            corner(40, 0, (30, 0), (40, 10)),
-        )
-    };
+    let form = RGB_FORM;
     // The inks' tints are listed last ink first: no black, the ink in full.
-    let two = mesh(&format!("[[{form} /Separation] [0 0 0 1 /DeviceCMYK (Black) /Separation] 2 /NChannel]"), "0 1");
-    let meshes = mesh(&format!("[{form} /Spot]"), "1") + &two;
+    let two = mesh_in(&format!("[[{form} /Separation] [0 0 0 1 /DeviceCMYK (Black) /Separation] 2 /NChannel]"), "0 1");
+    let meshes = mesh_in(&format!("[{form} /Spot]"), "1") + &two;
     let used = format!("{RGB_INK} 0 1 Xx\n{}f\n", rect_path(0.0, 0.0, 10.0, 10.0));
-    let read_image = |form: &str, model: &str, setup: &str, after: &str| {
-        let mut data = ink_image(&format!("1 [{form} /Separation]"), 8, 0, 3, 2, &[0, 255]);
-        let mut insert = |before: &[u8], text: &str| {
-            let at = data.windows(before.len()).position(|w| w == before).unwrap();
-            data.splice(at..at, text.bytes());
-        };
-        insert(b"%AI5_BeginLayer\n", setup);
-        insert(b"%%EndComments\n", model);
-        insert(b"%%PageTrailer\n", after);
-        read(&data).unwrap()
-    };
-    let read_all = |model: &str, setup: &str, after: &str| read_image(form, model, setup, after);
+    let read_all = |model: &str, setup: &str, after: &str| read_image_in(form, model, setup, after);
     let read_with = |model: &str, after: &str| read_all(model, "", after);
-    let image_ink = |r: &Structure| art(&r.doc)[0].extras().colorize.as_deref().and_then(Paint::color);
     let r = read_with(CMYK_MODEL, &layer(&(meshes + &used)));
     assert!(r.unread.is_empty() && r.warnings.is_empty(), "{:?} {:?}", r.unread, r.warnings);
     assert_eq!(image_ink(&r), Some(INK_CMYK));
@@ -803,7 +841,7 @@ fn images_and_meshes_in_an_ink_defined_in_rgb_match_its_swatch_in_a_cmyk_documen
     }
     assert_eq!(fill(&after[2]).color(), Some(INK_CMYK));
     // Only the image gives the ink's CMYK values.
-    let r = read_image("0.18 1 1 0.1 /DeviceCMYK (Ink Red)", CMYK_MODEL, "", &layer(&mesh(&format!("[{form} /Spot]"), "1")));
+    let r = read_image_in("0.18 1 1 0.1 /DeviceCMYK (Ink Red)", CMYK_MODEL, "", &layer(&mesh_in(&format!("[{form} /Spot]"), "1")));
     assert!(r.unread.is_empty() && r.warnings.is_empty(), "{:?} {:?}", r.unread, r.warnings);
     assert_eq!(image_ink(&r), Some(INK_CMYK));
     assert_eq!(r.doc.swatch("Ink Red").unwrap().paint.color(), Some(INK_CMYK));

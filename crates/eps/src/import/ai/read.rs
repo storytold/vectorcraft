@@ -498,6 +498,14 @@ impl InkScan {
 /// document's color model and, in a CMYK document, the colors of its named colors, those only
 /// symbols' art has too ([`Reader::with_names`] adds the header and style colors).
 fn swatch_names(data: &[u8], encoding: NameEncoding) -> (ShownNames, Option<&[u8]>, obj::Names) {
+    let (found, complete) = scan_swatch_names(data, encoding, None);
+    if complete { found } else { scan_swatch_names(data, encoding, Some(true)).0 }
+}
+
+/// [`swatch_names`] in one pass, and whether it is complete: not when the last color model the data
+/// gives is CMYK but comes after content already passed over in another one. `cmyk` is the
+/// document's color model when it is known, whatever the data gives.
+fn scan_swatch_names(data: &[u8], encoding: NameEncoding, cmyk: Option<bool>) -> ((ShownNames, Option<&[u8]>, obj::Names), bool) {
     /// The sections the reader reads on their own whose definitions and colors it keeps.
     const READ_APART: &[&str] = &["BeginPattern", "BeginBrushPattern", "BeginPluginObject", "BeginArtStyles", "BeginArtStyleList"];
     let mut names = ShownNames::default();
@@ -506,6 +514,13 @@ fn swatch_names(data: &[u8], encoding: NameEncoding) -> (ShownNames, Option<&[u8
     let mut decoder = obj::Names::new(encoding);
     let mut colors = paint::ColorNames::new(encoding);
     let mut inks = InkScan { colors: paint::ColorNames::inks(encoding), nested: None, plugin_at: None };
+    if let Some(cmyk) = cmyk {
+        decoder.cmyk = cmyk;
+        colors.set_cmyk(cmyk);
+        inks.colors.set_cmyk(cmyk);
+    }
+    // Content was passed over while the color model wasn't CMYK: its inks aren't in `inks`.
+    let mut without_inks = false;
     let mut lex = Lexer::new(data);
     // What the reader skips wherever it is (the marker of one of its kind nested in it, its end
     // marker, how many are open inside it, and where reading goes on when it doesn't end), the
@@ -575,10 +590,12 @@ fn swatch_names(data: &[u8], encoding: NameEncoding) -> (ShownNames, Option<&[u8
                     if m == "BeginArtStyles" && styles.is_none() {
                         styles_at = Some(lex.offset());
                     }
-                } else if let Some(cmyk) = cmyk_model(&line) {
-                    decoder.cmyk = cmyk;
-                    colors.set_cmyk(cmyk);
-                    inks.colors.set_cmyk(cmyk);
+                } else if let Some(model) = cmyk_model(&line) {
+                    if cmyk.is_none() {
+                        decoder.cmyk = model;
+                        colors.set_cmyk(model);
+                        inks.colors.set_cmyk(model);
+                    }
                 } else if matches!(m, "%PageTrailer" | "%Trailer") {
                     break;
                 }
@@ -596,6 +613,8 @@ fn swatch_names(data: &[u8], encoding: NameEncoding) -> (ShownNames, Option<&[u8
         }
         if decoder.cmyk {
             inks.token(&t.tok, section.map(|s| s.0));
+        } else {
+            without_inks = true;
         }
         if section.is_none_or(|s| s.3) {
             colors.token(t.tok);
@@ -615,7 +634,8 @@ fn swatch_names(data: &[u8], encoding: NameEncoding) -> (ShownNames, Option<&[u8
     }
     palette.own_names().for_each(|n| names.reserve(n));
     colors.names.iter().for_each(|n| names.reserve(n));
-    (names, styles, inks.colors.into_names(&palette))
+    let complete = !(decoder.cmyk && without_inks);
+    ((names, styles, inks.colors.into_names(&palette)), complete)
 }
 
 /// What the brushes and brush art read so far give a brushed stroke.
