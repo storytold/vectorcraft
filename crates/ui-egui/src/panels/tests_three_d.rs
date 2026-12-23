@@ -1003,14 +1003,20 @@ fn delete_graphic_deletes_the_selected_graphic_in_one_undo_step() {
 #[test]
 fn the_delete_key_deletes_the_selected_graphic() {
     let mut app = app();
-    app.run("threeD.addGraphic", json!({"name": "Logo"})).unwrap();
+    for name in ["Logo", "Badge"] {
+        app.run("threeD.addGraphic", json!({"name": name})).unwrap();
+    }
     let mut panel = crate::tests::panel_harness::Panel::new(app, show);
     panel.room(egui::vec2(400.0, 2400.0));
     panel.frame();
     panel.click("Logo");
     panel.key(egui::Key::Delete, egui::Modifiers::NONE);
     answer_yes(&mut panel);
-    assert_eq!(symbols(&panel.app()), Vec::<String>::new());
+    assert_eq!(symbols(&panel.app()), ["Badge"]);
+    // Nothing is selected now, so the key asks about no other graphic.
+    panel.key(egui::Key::Delete, egui::Modifiers::NONE);
+    let host = panel.app().dialogs().expect("a window");
+    assert!(host.with(|h| h.open_dialogs()).is_empty());
     panel.app().run("threeD.addGraphic", json!({"name": "Logo"})).unwrap();
     panel.frame();
     assert!(!panel.enabled("Delete Graphic"));

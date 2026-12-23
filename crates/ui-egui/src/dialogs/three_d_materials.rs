@@ -273,7 +273,10 @@ fn library(ui: &mut Ui, data: &Data, apply: bool, picked: &mut Option<String>) -
         for event in events {
             match event {
                 CollectionEvent::Activate(graphic) if apply => action = Some(Action::Map(graphic.name)),
-                CollectionEvent::Delete(graphics) => action = graphics.into_iter().next().map(|graphic| Action::Delete(graphic.name)),
+                // With nothing selected the grid sends the thumbnail the keys are on, which the button does not delete.
+                CollectionEvent::Delete(graphics) if graphics.first().is_some_and(|graphic| picked.as_ref() == Some(&graphic.name)) => {
+                    action = picked.clone().map(Action::Delete);
+                }
                 _ => {}
             }
         }
