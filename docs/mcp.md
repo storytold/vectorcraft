@@ -17948,8 +17948,9 @@ or in `options` (`file.formatOptions {format}` lists them with their values):
   that start with `placed:`. Later saves of the opened file keep them, in every version. The objects of the art keep
   the ids of their file, except those whose id another object has: these get new ids, and the document's own objects,
   its ruler guides included, keep theirs. A connector or dimension in the art that is linked to an object of its file
-  outside the art is unlinked. Opening a file in which objects have the same id, or no id, does the same: all but the
-  first of them get new ids, and such art saved by an earlier version is unlinked from objects outside it.
+  outside the art is unlinked. Opening a file in which objects have the same id, or no id, does the same: one object
+  keeps the id, the document's own before one in placed art, and the others and those without an id get new ones. Such
+  art saved by an earlier version is unlinked from objects outside it.
 - `embedProfiles` (default true) carries the ICC profiles the document is tagged with that were loaded from files;
   opening the file installs them where they are missing (a warning names one that can't be used).
 - `pdfCompatible`: native files (default true) also carry a PDF of every artboard (`pdf` in the file). This makes saves
