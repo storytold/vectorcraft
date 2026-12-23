@@ -32,6 +32,7 @@ mod kept;
 mod layout;
 pub mod letter_shapes;
 pub mod retype;
+mod sfnt;
 mod shape;
 #[cfg(not(target_arch = "wasm32"))]
 mod suitcase;
@@ -43,7 +44,7 @@ pub mod thread;
 pub use bitmap::GlyphImage;
 pub use by_run::ByRun;
 pub use context_alternates::{ContextAlternate, ContextAlternates, alternate_changes, alternates_in_context, is_alternate_feature};
-pub use craft_fonts::{CRAFT_FONTS, EmbeddedFace, INTERFACE_FACES, WEB_FONTS, WebFont};
+pub use craft_fonts::{CRAFT_FONTS, EmbeddedFace, INTERFACE_FACES, LANGUAGE_NAME_FACES, WEB_FONTS, WebFont};
 #[cfg(target_arch = "wasm32")]
 pub use craft_fonts::{SERVED_FONTS, ServedFace};
 /// The shared craft-fonts manifest reader, also used by the web font loader.
@@ -1184,6 +1185,9 @@ pub fn line_metrics(data: &[u8], index: u32) -> Option<(f32, f32, f32, f32)> {
     Some((f32::from(m.units_per_em.max(1)), m.ascent, m.descent, m.leading))
 }
 
+#[cfg(test)]
+#[path = "../build/language_names.rs"]
+mod language_names_build;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

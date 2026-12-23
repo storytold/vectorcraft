@@ -521,7 +521,7 @@ fn web_chinese_waits_for_the_chinese_face_beside_a_japanese_one() {
     assert_eq!([resolved("zh-hans"), resolved("zh-hant")], [hans, hant]);
 }
 
-/// A failed face is retried through the names of the languages that need it: a failed Korean face
+/// A failed face is retried through a text of each language that needs it: a failed Korean face
 /// does not ask for the Chinese one, nor the other way round. While the Korean face fails, Korean
 /// counts as drawn once the Chinese face, which has Hangul, has loaded in this context.
 #[test]
@@ -539,8 +539,8 @@ fn a_failed_korean_or_chinese_face_is_retried_alone() {
     assert!(!loaded_face_draws(ko, &served), "nothing has loaded yet");
 
     note_served_face(KORE, false);
-    let names = retry_language_names(&served);
-    assert!(names.contains(&ko.name()) && !names.contains(&hans.name()), "{names:?}");
+    let texts = retry_language_texts(&served);
+    assert!(texts.contains(&retry_text(ko)) && !texts.contains(&retry_text(hans)), "{texts:?}");
     assert!(!loaded_face_draws(ko, &served), "the Chinese face has not been fetched");
 
     note_served_face(HANS, true);
@@ -549,14 +549,14 @@ fn a_failed_korean_or_chinese_face_is_retried_alone() {
     new_face_context();
     assert_ne!(face_context(), context);
     assert!(!loaded_face_draws(ko, &served), "a new context has no files yet");
-    assert!(retry_language_names(&served).contains(&ko.name()), "the failure stays known");
+    assert!(retry_language_texts(&served).contains(&retry_text(ko)), "the failure stays known");
 
     note_served_face(KORE, true);
     note_served_face(HANS, false);
-    let names = retry_language_names(&served);
-    assert!(names.contains(&hans.name()) && names.contains(&hant.name()) && !names.contains(&ko.name()), "{names:?}");
+    let texts = retry_language_texts(&served);
+    assert!(texts.contains(&retry_text(hans)) && texts.contains(&retry_text(hant)) && !texts.contains(&retry_text(ko)), "{texts:?}");
     note_served_face(HANS, true);
-    assert!(retry_language_names(&served).is_empty());
+    assert!(retry_language_texts(&served).is_empty());
 }
 
 /// The web build serves Noto Sans Arabic before the first frame (a `startup` line of

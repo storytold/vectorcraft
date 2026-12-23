@@ -42,6 +42,12 @@ pub static INTERFACE_FACES: LazyLock<Vec<EmbeddedFace>> = LazyLock::new(|| {
 #[cfg(target_arch = "wasm32")]
 pub static SERVED_FONTS: &[ServedFace] = include!(concat!(env!("OUT_DIR"), "/craft_fonts_served.rs"));
 
+/// A small face with the characters of 简体中文 and 한국어 that BIZ UDPGothic Regular lacks, cut from
+/// Noto Sans CJK SC by `build.rs`. The web build's interface font stack adds it after
+/// `SERVED_FONTS`, so that listing the languages does not fetch the whole Chinese or Korean face.
+/// Empty unless built with a `CRAFT_FONTS_DIR` that has the Chinese face.
+pub static LANGUAGE_NAME_FACES: &[EmbeddedFace] = include!(concat!(env!("OUT_DIR"), "/language_name_faces.rs"));
+
 /// A craft-fonts face the web (wasm32) build fetches from beside the wasm instead of embedding,
 /// listed in `crates/text/web-fonts.txt` (empty unless built with `CRAFT_FONTS_DIR`). Fetched into
 /// the document font database by `apps/vectorcraft-web/src/fonts.rs`; copied into the site by
@@ -185,6 +191,51 @@ mod tests {
         assert!(!has_tab_title_face_in(&[]), "no faces");
         assert!(!has_tab_title_face_in(&[latin, named_alike]), "a condensed face without the tab role");
         assert!(has_tab_title_face_in(&[latin, tab]), "the tab-role face");
+    }
+
+    /// A font cut to a few characters keeps their outlines and widths and its license record, and
+    /// maps nothing else. A character the font lacks, or a file that is no font, is an error.
+    #[test]
+    fn a_cut_face_draws_its_characters_alone() {
+        use skrifa::MetadataProvider;
+        use skrifa::instance::{LocationRef, Size};
+        use skrifa::string::StringId;
+        let font = include_bytes!("../../../assets/fonts/SourceSans3-Regular.ttf");
+        let cut = crate::language_names_build::cut(font, 0, "gAA").unwrap();
+        assert!(cut.len() * 20 < font.len(), "{} of {} bytes", cut.len(), font.len());
+        assert!(crate::language_names_build::cut(font, 0, "A简").is_err());
+        assert!(crate::language_names_build::cut(b"not a font", 0, "A").is_err());
+        let (whole, cut) = (skrifa::FontRef::new(font).unwrap(), skrifa::FontRef::new(&cut).unwrap());
+        assert_eq!(cut.charmap().mappings().map(|(c, _)| c).collect::<Vec<_>>(), [u32::from('A'), u32::from('g')]);
+        for c in ['A', 'g'] {
+            let measure = |font: &skrifa::FontRef<'_>| {
+                let glyph = font.charmap().map(c).unwrap();
+                let metrics = font.glyph_metrics(Size::unscaled(), LocationRef::default());
+                assert!(font.outline_glyphs().get(glyph).is_some(), "{c} has an outline");
+                (metrics.advance_width(glyph), metrics.bounds(glyph))
+            };
+            assert_eq!(measure(&cut), measure(&whole), "{c}");
+        }
+        let license = |font: &skrifa::FontRef<'_>| font.localized_strings(StringId::LICENSE_DESCRIPTION).english_or_first().map(|s| s.to_string());
+        assert!(license(&whole).is_some_and(|text| text.contains("Open Font License")));
+        assert_eq!(license(&cut), license(&whole));
+    }
+
+    /// The build's face for the language names has its characters and costs the web build little.
+    #[test]
+    fn the_language_name_face_is_small_and_has_its_characters() {
+        use skrifa::MetadataProvider;
+        if !CRAFT_FONTS.iter().any(|f| f.family == crate::language_names_build::SOURCE.0) {
+            eprintln!("skipping: built without craft-fonts, or one without a Simplified Chinese face");
+            return;
+        }
+        let [face] = LANGUAGE_NAME_FACES else { panic!("{} faces", LANGUAGE_NAME_FACES.len()) };
+        assert!(face.bytes.len() < 32 << 10, "{} bytes", face.bytes.len());
+        let charmap = skrifa::FontRef::new(face.bytes).unwrap().charmap();
+        for c in crate::language_names_build::CHARS.chars() {
+            assert!(charmap.map(c).is_some(), "{c}");
+        }
+        assert!(document_fonts().iter().all(|f| f.family != face.family), "documents do not list it");
     }
 
     #[test]

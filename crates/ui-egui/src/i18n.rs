@@ -229,10 +229,22 @@ fn loaded_face_draws(lang: Lang, served: &[craft::ui::fonts::ServedFace]) -> boo
     served.iter().any(|face| loaded.contains(&face.url) && lang.name().chars().all(|c| face.covers(c)))
 }
 
-/// Names whose glyphs to request without painting, keeping the loader active even when
-/// English is displayed and Preferences is closed: those of the languages that a failed face draws
-/// and no other `served` face does. The loader still owns retry timing and deduplication.
-pub(crate) fn retry_language_names(served: &[craft::ui::fonts::ServedFace]) -> Vec<&'static str> {
+/// Text of `lang` that only a face for its script draws: its name, or for Korean and Chinese a
+/// character outside their names, which the web draws without those faces
+/// ([`vectorcraft_text::LANGUAGE_NAME_FACES`]).
+pub(crate) fn retry_text(lang: Lang) -> &'static str {
+    match lang.code() {
+        "ko" => "가",
+        code if chinese_tags(code).is_some() => "们",
+        _ => lang.name(),
+    }
+}
+
+/// Text whose glyphs to request without painting, keeping the loader active even when
+/// English is displayed and Preferences is closed: the [`retry_text`] of the languages that a
+/// failed face draws and no other `served` face does. The loader still owns retry timing and
+/// deduplication.
+pub(crate) fn retry_language_texts(served: &[craft::ui::fonts::ServedFace]) -> Vec<&'static str> {
     let failed = fetched_faces(false);
     if failed.is_empty() {
         return Vec::new();
@@ -244,7 +256,7 @@ pub(crate) fn retry_language_names(served: &[craft::ui::fonts::ServedFace]) -> V
             let failed_face_draws = |script: &str| served.iter().any(|face| failed.contains(&face.url) && face_draws(code, face.scripts, script));
             craft::i18n::scripts(code).iter().any(|script| failed_face_draws(script.code())) && !has_face_for(code, &rest)
         })
-        .map(Lang::name)
+        .map(retry_text)
         .collect()
 }
 
