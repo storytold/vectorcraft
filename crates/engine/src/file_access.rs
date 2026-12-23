@@ -916,16 +916,19 @@ pub(crate) fn note_contents(path: &str, bytes: &[u8]) {
 }
 
 /// Whether the last noted write to `path` is of `bytes`, with no later change to that file by the
-/// engine or a script. This says nothing about the file's current contents.
+/// engine or a script, and the file there has the identity of the one written ([`file_identity`]). A
+/// file that another program put in its place is noticed only when that differs. This says nothing
+/// about the file's current contents.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn wrote_contents(path: &str, bytes: &[u8]) -> bool {
     use sha2::Digest as _;
 
     WRITTEN_CONTENTS.with(|w| {
         let contents = w.borrow();
-        let Some(write) = contents.as_ref().and_then(|contents| contents.get(&contents_key(Path::new(path)))) else { return false };
+        let path = Path::new(path);
+        let Some(write) = contents.as_ref().and_then(|contents| contents.get(&contents_key(path))) else { return false };
         let digest: [u8; 32] = sha2::Sha256::digest(bytes).into();
-        write.digest == digest
+        write.digest == digest && write.file == file_identity(path)
     })
 }
 
@@ -2239,8 +2242,9 @@ mod tests {
         assert_eq!(gate.check_real(elsewhere, Access::Read), Err(format!("Script file access denied: {}", elsewhere.display())));
     }
 
-    /// Noted contents record the last noted write until another engine write to the path or the
-    /// end of the outermost [`with_written_contents`]. The write-again flag is scoped to each call.
+    /// Noted contents record the last noted write until another engine write to the path, another
+    /// file in its place or the end of the outermost [`with_written_contents`]. The write-again flag is
+    /// scoped to each call.
     #[test]
     fn noted_contents_are_known_until_the_file_is_written_again() {
         let (base, _) = folders("contents");
@@ -2261,6 +2265,11 @@ mod tests {
             write(&a, b"two");
             assert!(!wrote_contents(&a, b"one") && !wrote_contents(&a, b"two"), "a file writer wrote it again");
             assert!(wrote_contents(&b, b"one"));
+            // Another program puts a file of its own with the same length at the path.
+            let theirs = base.join("out/theirs.png");
+            std::fs::write(&theirs, b"1st").unwrap();
+            std::fs::rename(&theirs, &b).unwrap();
+            assert!(!wrote_contents(&b, b"one"), "the file there is not the one written");
             note_contents(&a, b"two");
             assert!(!is_writing_again());
             writing_again(wrote_contents(&a, b"two"), || {
