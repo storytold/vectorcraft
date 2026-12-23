@@ -1814,8 +1814,8 @@ impl Writer<'_> {
                     self.stroke_instance_xf = stroke_xf;
                     self.stroke_space = if inline { StrokeSpace::Inline } else { StrokeSpace::Placed };
                     if moved.determinant().abs() > 1e-12 {
-                        // By `stroke_xf`: in a pattern's tile, `moved` also counts the instance
-                        // around the pattern's paint, which leaves the tile's art as it is.
+                        // `stroke_xf` and `moved` are the same here: both start again in symbol defs
+                        // and in pattern tiles.
                         if placed_first(&art, stroke_xf) {
                             art.transform(stroke_xf, inline);
                             self.xf = saved.0 * saved.2.inverse();
