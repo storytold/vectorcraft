@@ -113,6 +113,71 @@ pub fn with_imports(manifest: &str, imports: &str, first: &str, output: &str) ->
     module(manifest, &run, &extra, (OUTPUT_AT + output.len()).div_ceil(0x1_0000) as u32 + 1)
 }
 
+/// A tool plug-in ([`crate::tool`]) that answers an event of each type named in `answers` with the
+/// output beside it. An event with an empty output, or of a type not listed, makes it stop with an
+/// error.
+pub fn tool(manifest: &str, answers: &[(&str, &str)]) -> String {
+    let mut at = OUTPUT_AT;
+    let mut data = String::new();
+    let mut run = String::new();
+    for (event, output) in answers {
+        let sought = format!(r#""type":"{event}""#);
+        let (seek, out) = (at, at + sought.len());
+        at = out + output.len();
+        data.push_str(&format!(r#"(data (i32.const {seek}) "{}{}")"#, string(&sought), string(output)));
+        let answer = match output.len() {
+            0 => "(unreachable)".to_string(),
+            len => format!("(return (i64.or (i64.shl (i64.const {len}) (i64.const 32)) (i64.const {out})))"),
+        };
+        run.push_str(&format!(
+            "(if (call $has (local.get $in) (local.get $il) (i32.const {seek}) (i32.const {})) (then {answer}))\n    ",
+            sought.len()
+        ));
+    }
+    run.push_str("(unreachable)");
+    let extra = format!(
+        r#"{data}
+  (func $has (param $in i32) (param $il i32) (param $s i32) (param $sl i32) (result i32) (local $i i32) (local $j i32)
+    (block $none (loop $next
+      (br_if $none (i32.gt_u (i32.add (local.get $i) (local.get $sl)) (local.get $il)))
+      (local.set $j (i32.const 0))
+      (block $differs (loop $same
+        (br_if $differs (i32.ne (i32.load8_u (i32.add (local.get $in) (i32.add (local.get $i) (local.get $j))))
+          (i32.load8_u (i32.add (local.get $s) (local.get $j)))))
+        (local.set $j (i32.add (local.get $j) (i32.const 1)))
+        (br_if $same (i32.lt_u (local.get $j) (local.get $sl)))
+        (return (i32.const 1))))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br $next)))
+    (i32.const 0))"#
+    );
+    module(manifest, &run, &extra, at.div_ceil(0x1_0000) as u32 + 1)
+}
+
+/// A tool plug-in that keeps its whole input as its state and returns nothing else, so the state
+/// holds the last event with the state before it inside.
+pub fn tool_keeping_input(manifest: &str) -> String {
+    let (open, close) = (r#"{"state":"#, "}");
+    let run = format!(
+        r#"(local $o i32)
+    (local.set $o (call $alloc (i32.add (local.get $il) (i32.const {}))))
+    (memory.copy (local.get $o) (i32.const {OUTPUT_AT}) (i32.const {open}))
+    (memory.copy (i32.add (local.get $o) (i32.const {open})) (local.get $in) (local.get $il))
+    (i32.store8 (i32.add (local.get $o) (i32.add (local.get $il) (i32.const {open}))) (i32.const 125))
+    (i64.or (i64.shl (i64.extend_i32_u (i32.add (local.get $il) (i32.const {}))) (i64.const 32)) (i64.extend_i32_u (local.get $o)))"#,
+        open.len() + close.len(),
+        open.len() + close.len(),
+        open = open.len(),
+    );
+    let extra = format!(
+        r#"(data (i32.const {OUTPUT_AT}) "{}")
+  (func $alloc (param $n i32) (result i32)
+    (i32.mul (memory.grow (i32.shr_u (i32.add (local.get $n) (i32.const 65535)) (i32.const 16))) (i32.const 65536)))"#,
+        string(open)
+    );
+    module(manifest, &run, &extra, 2)
+}
+
 /// The host imports of plug-in API level 2 ([`crate::host::IMPORTS`]), as `$vc_progress`,
 /// `$vc_cancelled` and `$vc_log`.
 pub const HOST_IMPORTS: &str = r#"(import "env" "vc_progress" (func $vc_progress (param i64 i64)))

@@ -175,6 +175,7 @@ mod placed_document;
 mod plugin_archives;
 mod plugin_events;
 mod plugin_files;
+mod plugin_tools;
 mod plugins;
 mod prefs;
 mod prefs_file;

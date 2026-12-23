@@ -139,13 +139,10 @@ mod own {
         PickError::Unverified(e.to_string())
     }
 
-    /// The real path of `file`, opened as `path`: the one the system gives for the open file, else
-    /// the one `path` leads to now. Either must still name that very file.
+    /// The real path of `file`, opened as `path`, as [`registry::opened_path`] gives it. It must still
+    /// name that very file.
     fn real_path(file: &File, path: &Path) -> Result<PathBuf, PickError> {
-        let real = match registry::opened_path(file) {
-            Ok(Some(real)) => real,
-            Ok(None) | Err(_) => std::fs::canonicalize(path).map_err(unverified)?,
-        };
+        let real = registry::opened_path(file, path).map_err(unverified)?;
         if recovery::FolderStore::still_named(file, &real) { Ok(real) } else { Err(unverified("the file was moved or replaced")) }
     }
 

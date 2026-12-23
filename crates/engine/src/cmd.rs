@@ -95,6 +95,7 @@ pub mod plugin;
 pub(crate) mod plugin_call;
 pub mod plugin_files;
 pub mod plugin_generated;
+mod plugin_tooledit;
 mod preflight;
 pub mod prefscmds;
 pub mod print;
@@ -497,6 +498,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(printtiling::specs());
         v.extend(plugin::specs());
         v.extend(plugin_generated::specs());
+        v.extend(plugin_tooledit::specs());
         v.extend(scripts::specs());
         v.extend(cut::specs());
         v.extend(cutjob::specs());

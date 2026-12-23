@@ -80,6 +80,7 @@ impl Session {
             unit_overrides: crate::units::UnitOverrides::default(),
             caps_lock: false,
             caps_lock_set: false,
+            can_invert_text_selection: false,
             artboard_deletion_guard: None,
             paint: PaintDefaults::default(),
             fill_active: true,
