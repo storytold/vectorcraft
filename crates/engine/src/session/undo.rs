@@ -203,7 +203,8 @@ impl Session {
     /// is open, it does nothing and edits record as usual. Returns whether it opened the group.
     pub fn extend_newest_undo_step(&mut self) -> bool {
         let (paint, gradient_marks) = (self.paint.clone(), self.gradient_marks());
-        let Some(st) = self.active_mut().filter(|st| st.undo_group.is_none()) else {
+        let new_type = self.active().map(|st| NewTypeStart::of(st, self.held_interaction.as_ref()));
+        let (Some(new_type), Some(st)) = (new_type, self.active_mut().filter(|st| st.undo_group.is_none())) else {
             return false;
         };
         let transform_again = RepeatBaseline::capture(st);
@@ -231,6 +232,7 @@ impl Session {
             isolation: st.isolation,
             isolation_changes: st.isolation_changes,
             transform_again,
+            new_type,
         });
         true
     }
