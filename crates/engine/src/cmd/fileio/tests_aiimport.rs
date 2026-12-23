@@ -142,14 +142,15 @@ fn an_ai_file_with_a_missing_link_keeps_its_bleed_and_profile_when_its_pdf_part_
         media: [0.0, 0.0, 220.0, 120.0],
         bleed: Some([0.0, 0.0, 220.0, 120.0]),
         trim: Some([10.0, 10.0, 210.0, 110.0]),
-        resources: format!("{} /ColorSpace << /CS0 [/ICCBased {extra} 0 R] >>", p.resources),
+        resources: format!("{} /ColorSpace << /CS0 [/ICCBased {extra} 0 R] >> /XObject << /Fm0 {} 0 R >>", p.resources, extra + 1),
         ..p
     };
-    // The import refuses a file with a stream it can't decode, here one the page doesn't use.
+    // The import refuses a page that draws a form whose content is damaged; the file still opens.
     let profile = vectorcraft_testkit::pdf::cmyk_profile_object(&icc);
-    let refused = format!("<< /Length 1 {REFUSED_CONTENT} >>\nstream\nq\nendstream");
-    let file = |objects: &[&str]| half_outlined_ai_with(Some("first draft"), 0, "/CS0 cs 0 1 1 0 scn 120 20 40 40 re f", &head, page, objects);
-    for (file, unread) in [(file(&[&profile]), false), (file(&[&profile, &refused]), true)] {
+    for (content, unread) in [("20>", false), ("ZZ>", true)] {
+        let form = format!("<< /Type /XObject /Subtype /Form /BBox [0 0 1 1] /Filter /ASCIIHexDecode /Length 3 >>\nstream\n{content}\nendstream");
+        let file = half_outlined_ai_with(Some("first draft"), 0, "/CS0 cs 0 1 1 0 scn 120 20 40 40 re f /Fm0 Do", &head, page, &[&profile, &form]);
+        assert!(vectorcraft_pdf::open_pdf(&file, None).is_ok());
         let loaded = load_with("photo.ai", &file, &LoadOptions::default()).unwrap();
         let warnings = &loaded.warnings;
         assert_eq!(warnings.iter().any(|w| w.starts_with("the PDF part couldn't be read (")), unread, "{warnings:?}");
