@@ -39,6 +39,7 @@ mod importer;
 mod layers;
 mod prepass;
 
+pub(crate) use colors::{is_color, text_range};
 pub(crate) use convert::MADE_UP_ID;
 pub(super) use convert::href;
 use convert::{aff, made_up, mask_flags, midpoint_stops, only_clips};
@@ -121,7 +122,7 @@ pub(crate) fn root_size_in_points(root: roxmltree::Node<'_, '_>) -> bool {
     RootUnits::of(root, ImportSizing::Legacy).unit == Unit::Points
 }
 
-const SVG_NS: &str = "http://www.w3.org/2000/svg";
+pub(crate) const SVG_NS: &str = "http://www.w3.org/2000/svg";
 
 /// Refuse the one `feConvolveMatrix` usvg cannot handle: an `order` whose two sides overflow the
 /// `order_x * order_y` u32 multiply its parser makes (`usvg-0.48.1/src/parser/filter.rs:673`, and

@@ -25,6 +25,11 @@ use super::{Edits, SVG_NS};
 /// The properties that hold a color.
 const COLORS: [&str; 6] = ["fill", "stroke", "color", "stop-color", "flood-color", "lighting-color"];
 
+/// Does property `prop` hold a color?
+pub(crate) fn is_color(prop: &str) -> bool {
+    COLORS.contains(&prop)
+}
+
 /// The elements whose `fill` says what an animation leaves behind.
 const ANIMATIONS: [&str; 5] = ["animate", "animateColor", "animateMotion", "animateTransform", "set"];
 
@@ -292,8 +297,14 @@ fn readable_css(css: &str, mut blocks: Option<&mut usize>, reading: impl Fn(&str
                 continue;
             }
         };
-        // The `;` of a declaration removed goes with it.
-        let past = if new.is_empty() && end == Some(';') { range.end + 1 } else { range.end };
+        // The `;`s of a declaration removed go with it: usvg drops a block that starts with one.
+        let mut past = range.end;
+        while new.is_empty()
+            && let Some(rest) = css.get(past..)
+            && let Some(more) = rest.trim_start().strip_prefix(';')
+        {
+            past += rest.len() - more.len();
+        }
         let lead = text.len() - text.trim_start().len();
         if !new.is_empty() {
             later.insert(prop);
@@ -323,6 +334,18 @@ fn is_colored(n: &XNode) -> bool {
 /// The `<style>` elements of `xml`.
 fn sheets<'a, 'i>(xml: &'a roxmltree::Document<'i>) -> impl Iterator<Item = XNode<'a, 'i>> {
     xml.descendants().filter(|n| n.is_element() && n.tag_name().name() == "style")
+}
+
+/// Where `text`, a text node in element `n` of `svg`, is written: up to the next node, as character
+/// data in several pieces is one node with the range of the first. `None` for text that starts in
+/// an entity's declaration.
+pub(crate) fn text_range(svg: &str, n: XNode, text: XNode) -> Option<Range<usize>> {
+    let start = text.range().start;
+    let end = match text.next_sibling() {
+        Some(next) => next.range().start,
+        None => svg.get(..n.range().end)?.rfind("</")?,
+    };
+    (n.range().start < start && start <= end && end <= n.range().end).then_some(start..end)
 }
 
 /// Attribute `.0` of an element, with its value (`None` without the attribute), for the
@@ -366,9 +389,12 @@ fn selectors(xml: &roxmltree::Document) -> Option<HashSet<String>> {
             while let Some(inside) = unquoted(rest, '[').and_then(|at| rest.get(at + 1..)) {
                 let (part, after) = unquoted(inside, ']').and_then(|end| inside.split_at_checked(end)).unwrap_or((inside, ""));
                 rest = after;
-                let name = part.split(['=', '~', '|']).next().unwrap_or(part).trim();
-                if name == "style" || COLORS.contains(&name) {
-                    found.insert(format!("*[{part}]"));
+                // `Styles` allows spaces around the `=`, `simplecss` doesn't.
+                let (name, value) = part.split_once('=').map_or((part, String::new()), |(name, v)| (name, format!("={}", v.trim())));
+                let name = name.trim();
+                let property = name.trim_end_matches(['~', '|']);
+                if property == "style" || COLORS.contains(&property) {
+                    found.insert(format!("*[{name}{value}]"));
                 }
                 if found.len() > MAX_SELECTORS {
                     return None;
@@ -419,15 +445,8 @@ impl Pass<'_> {
         let mut blocks = 0;
         for text in n.children().filter(XNode::is_text) {
             let Some(css) = text.text().and_then(|css| readable_css(css, Some(&mut blocks), |prop, v| self.read(prop, v))) else { continue };
-            // The text up to the next node: character data in several pieces is one node, with
-            // the range of the first.
-            let start = text.range().start;
-            let end = match text.next_sibling() {
-                Some(next) => Some(next.range().start),
-                None => self.svg.get(..n.range().end).and_then(|s| s.rfind("</")),
-            };
-            if let Some(end) = end.filter(|end| n.range().start < start && start <= *end && *end <= n.range().end) {
-                self.edits.replace(start..end, crate::xml_escape(&css));
+            if let Some(range) = text_range(self.svg, n, text) {
+                self.edits.replace(range, crate::xml_escape(&css));
                 self.inherits_color |= css.contains("color:inherit");
                 self.changed = true;
             }
@@ -668,6 +687,9 @@ mod tests {
         assert_eq!(css("fill:#f00;fill:color(display-p3 1 0 0);opacity:.5").as_deref(), Some("fill:#f00;opacity:.5"));
         assert_eq!(css("fill:red; FILL : lab(1 2 3) !important").as_deref(), Some("fill:red; "));
         assert_eq!(css("stroke:rgba(0,0,0,50%)!important").as_deref(), Some("stroke:#00000080!important"));
+        // No `;` is left at the start.
+        assert_eq!(css("fill:lab(1 2 3); ;;stroke:red").as_deref(), Some("stroke:red"));
+        assert_eq!(css("fill:lab(1 2 3);;fill:oklch(1 2 3) ;; ").as_deref(), Some(" "));
         // An `inherit` a later declaration of the block overrides goes too.
         assert_eq!(css("fill:unset;stroke:unset;fill:#00f").as_deref(), Some("stroke:inherit;fill:#00f"));
         assert_eq!(css("fill:unset!important;fill:#00f").as_deref(), Some("fill:inherit!important;fill:#00f"));
@@ -718,6 +740,7 @@ mod tests {
         assert_eq!(read("path[data-fill][d], [fill='red']"), all);
         assert_eq!(read("/* [rgb/p3] */ path"), all, "a comment selects nothing");
         assert_eq!(read("path[fill='NONE']"), ["NONE", "-", "fill:red;"]);
+        assert_eq!(read("path[ fill = 'NONE' ]"), ["NONE", "-", "fill:red;"], "spaces around the parts");
         assert_eq!(read("path[style]"), all, "there is still a style");
         assert_eq!(read("path[stroke]"), ["none", "inherit", "fill:red;"], "there is still a stroke");
         assert_eq!(read("path[style='fill:red;fill:lab(1 2 3)']"), ["none", "-", "fill:red;fill:lab(1 2 3)"]);

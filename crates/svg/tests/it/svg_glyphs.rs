@@ -69,7 +69,7 @@ fn current_color_and_context_colours_are_the_texts() {
         let (art, coloured) = glyph_art(doc.as_bytes(), 1, 1000.0, BLUE, None).unwrap();
         assert!(coloured && fills(&art).contains(&Paint::solid(BLUE)), "{keyword}: {:?}", fills(&art));
     }
-    // Nor an element's name.
+    // Nor is an element's name.
     for element in [
         "<CONTEXT-FILL/>",
         "<context-fill></context-fill>",
@@ -80,6 +80,28 @@ fn current_color_and_context_colours_are_the_texts() {
         let doc = plain.replace("fill=\"#f00\"", "style=\"fill:context-fill\"").replace("</g>", &format!("{element}</g>"));
         let art = glyph_art(doc.as_bytes(), 1, 1000.0, BLUE, None).map(|(art, _)| fills(&art));
         assert!(art.as_ref().is_some_and(|f| f.contains(&Paint::solid(BLUE))), "{element}: {art:?}");
+    }
+    // Nor is a class or an id, which a style sheet selects.
+    for name in ["context-fill", "Context-Fill"] {
+        for (selector, attribute) in [
+            (format!(".{name}"), "class"),
+            (format!("#{name}"), "id"),
+            (format!("[class='{name}']"), "class"),
+            (format!("[stroke=\"{name}\"]"), "stroke"),
+        ] {
+            let doc = plain
+                .replace("fill=\"#f00\"", &format!(r#"{attribute}="{name}""#))
+                .replace("<g id", &format!("<style>{selector}{{fill:{name}}}</style><g id"));
+            let art = glyph_art(doc.as_bytes(), 1, 1000.0, BLUE, None).map(|(art, _)| fills(&art));
+            assert!(art.as_ref().is_some_and(|f| f.contains(&Paint::solid(BLUE))), "{doc}: {art:?}");
+        }
+    }
+    // An entity's text and an attribute with a prefix are values too.
+    for (fill, sheet) in [("class=\"a\"", "<style>.a{fill:&c;}</style>"), ("fill=\"&c;\"", ""), ("s:fill=\"context-fill\"", "")] {
+        let doc = plain.replace("fill=\"#f00\"", fill).replace("<g id", &format!("{sheet}<g id"));
+        let doc = doc.replace("<svg ", r#"<!DOCTYPE svg [<!ENTITY c "context-fill">]><svg xmlns:s="http://www.w3.org/2000/svg" "#);
+        let art = glyph_art(doc.as_bytes(), 1, 1000.0, BLUE, None).map(|(art, _)| fills(&art));
+        assert!(art.as_ref().is_some_and(|f| f.contains(&Paint::solid(BLUE))), "{doc}: {art:?}");
     }
 }
 

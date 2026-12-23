@@ -52,8 +52,8 @@ fn glyph_art_with(document: &[u8], gid: u32, upem: f64, fill: Color, stroke: Opt
     let lower = svg.to_ascii_lowercase();
     let coloured = ["currentcolor", "context-fill", "context-stroke"].iter().any(|k| lower.contains(k));
     // usvg resolves `context-fill` and `context-stroke` only for markers.
-    let svg = replace_keyword(&svg, "context-fill", &hex(fill));
-    let svg = replace_keyword(&svg, "context-stroke", &stroke.map_or_else(|| "none".into(), hex));
+    let paints = [("context-fill", hex(fill)), ("context-stroke", stroke.map_or_else(|| "none".into(), hex))];
+    let svg = if paints.iter().any(|(k, _)| lower.contains(k)) { with_paints(&svg, &paints)? } else { svg };
     let (doc, _) = crate::import::import(&svg, &ImportOptions::default(), crate::MAX_NODES).ok()?;
     // A layer's art, its ruler guides left out.
     let art_of = |l: &Node| l.children().into_iter().flatten().filter(|c| !c.is_ruler_guide()).cloned().collect::<Vec<_>>();
@@ -85,21 +85,53 @@ fn glyph_art_with(document: &[u8], gid: u32, upem: f64, fill: Color, stroke: Opt
     Some((own_art(&art, &doc)?, coloured))
 }
 
-/// SVG `text` with `new` in place of the value `keyword` (in lowercase), in any case: not in a longer
-/// name (`data-context-fill`), nor the name of an attribute or an element (`<x:context-fill/>`).
+/// `svg` with what each keyword of `paints` (in lowercase) stands for in its place, where it is a
+/// value ([`replace_keyword`]): in the attributes that hold a color, `style` and the style sheets.
+/// `None` when it doesn't read.
+fn with_paints(svg: &str, paints: &[(&str, String)]) -> Option<String> {
+    let xml = roxmltree::Document::parse_with_options(svg, roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() }).ok()?;
+    let painted = |v: &str| paints.iter().fold(v.to_string(), |v, (keyword, new)| replace_keyword(&v, keyword, new));
+    let mut edits: Vec<(Range<usize>, String)> = vec![];
+    for n in xml.descendants().filter(|n| n.is_element()) {
+        let own = |a: &roxmltree::Attribute| a.namespace().is_none_or(|ns| ns == crate::import::SVG_NS);
+        for a in n.attributes().filter(|a| own(a) && (a.name() == "style" || crate::import::is_color(a.name()))) {
+            let new = painted(a.value());
+            if new != a.value() {
+                edits.push((a.range_value(), crate::xml_escape(&new)));
+            }
+        }
+        if n.tag_name().name() != "style" {
+            continue;
+        }
+        for text in n.children().filter(|c| c.is_text()) {
+            let css = text.text().unwrap_or_default();
+            let new = painted(css);
+            if let Some(range) = crate::import::text_range(svg, n, text).filter(|_| new != css) {
+                edits.push((range, crate::xml_escape(&new)));
+            }
+        }
+    }
+    edits.sort_by_key(|(r, _)| (r.start, r.end));
+    edited(svg, 0..svg.len(), &edits)
+}
+
+/// `text` (a color, or CSS) with `new` in place of the value `keyword` (in lowercase), in any case:
+/// not in a longer name (`x-context-fill`), nor as a class, an id or the name of a property. In an
+/// attribute selector (`[fill="context-fill"]`), only where the attribute holds a color.
 fn replace_keyword(text: &str, keyword: &str, new: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut last = 0;
-    let in_name = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_' | '.');
+    let in_name = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '#');
     let is_value = |at: usize| {
         let before = text.get(..at).unwrap_or_default();
         let after = text.get(at + keyword.len()..).unwrap_or_default();
         if before.ends_with(in_name) || after.starts_with(in_name) || after.trim_start().starts_with(['=', ':']) {
             return false;
         }
-        // The start of a tag, with or without a namespace prefix.
-        let tag = before.strip_suffix(':').map_or(before, |s| s.trim_end_matches(in_name));
-        !tag.ends_with('<') && !tag.ends_with("</")
+        let Some(selected) = before.trim_end_matches(['"', '\'']).trim_end().strip_suffix('=') else { return true };
+        let selected = selected.trim_end_matches(['~', '|']).trim_end();
+        let name = selected.get(selected.trim_end_matches(in_name).len()..).unwrap_or_default();
+        crate::import::is_color(name)
     };
     for (at, _) in text.to_ascii_lowercase().match_indices(keyword).filter(|(at, _)| is_value(*at)) {
         out.push_str(text.get(last..at).unwrap_or_default());
