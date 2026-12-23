@@ -763,7 +763,17 @@ fn swatch_names(dst: &Document, src: &Document, used: &Used, plates: &mut PlateA
         }
         stuck = waiting.len() == before;
     }
-    Ok(swatches)
+    // Of swatches that link to each other, one is compared before the names of the others are
+    // known. A swatch that is not what its copy would be with every name known isn't shared.
+    loop {
+        let unlike = used.swatches.iter().rev().find(|name| {
+            let (Some(source), Some((Some(shared), false))) = (src.swatch(name), swatches.get(*name)) else { return false };
+            dst.swatch(shared).is_some_and(|held| held != source && relinked_paint(source, shared, &swatches) != held.paint)
+        });
+        let Some(name) = unlike else { return Ok(swatches) };
+        let entry = if plates.inks.contains(name) { (Some(plates.add(dst, name, |_| false, cmd)?), true) } else { (None, false) };
+        swatches.insert(name.clone(), entry);
+    }
 }
 
 /// Group by plate count and ordered equivalents. Treat both representations of zero alike.
@@ -1486,6 +1496,27 @@ mod separated_image_tests {
             let mut target = Document::new(10.0, 10.0);
             target.swatches.extend(["Aa", "Bb"].map(|name| spot(name, Color::BLACK, None)));
             assert_eq!(place_raster(&mut target, &source, &node), want);
+        }
+    }
+
+    /// Of two inks that are tints of each other, neither uses a swatch of the document that has no
+    /// link: each joins with a link to the new name of the other. An ink whose link is dropped uses it.
+    #[test]
+    fn raster_inks_that_are_tints_of_each_other_use_only_a_swatch_like_their_copy() {
+        let red = Color::cmyk(0.0, 1.0, 1.0, 0.0);
+        for (inks, like, want, links) in [
+            (&["Aa", "Bb"][..], "Aa", &["Aa 2", "Bb 2"][..], [Some("Bb 2"), Some("Aa 2")]),
+            (&["Aa", "Bb"], "Bb", &["Aa 2", "Bb 2"], [Some("Bb 2"), Some("Aa 2")]),
+            (&["Aa"], "Aa", &["Aa"], [None, None]),
+        ] {
+            let (source, node) = raster_with_tints(&[("Aa", Some("Bb")), ("Bb", Some("Aa"))], inks);
+            let mut target = Document::new(10.0, 10.0);
+            target.swatches.extend(["Aa", "Bb"].map(|name| spot(name, if name == like { red } else { Color::BLACK }, None)));
+            assert_eq!(place_raster(&mut target, &source, &node), want, "{inks:?}, {like}");
+            for (name, link) in want.iter().zip(links) {
+                let Paint::Solid { swatch, .. } = &target.swatch(name).unwrap().paint else { panic!("a solid color") };
+                assert_eq!(swatch.as_deref(), link, "{inks:?}, {like}: {name}");
+            }
         }
     }
 
