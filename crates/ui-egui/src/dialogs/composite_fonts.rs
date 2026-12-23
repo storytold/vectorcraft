@@ -291,6 +291,8 @@ impl FontPickerStore for PickerStore {
 pub struct CompositeFontsDialog {
     /// The document whose fonts the draft edits.
     document: (u64, u64),
+    /// The document's composite fonts when the dialog opened: their names stay allowed when an installed font has them.
+    defined: Vec<CompositeFont>,
     fonts: Vec<CompositeFont>,
     /// The index of the font picked.
     selected: usize,
@@ -410,8 +412,12 @@ pub(super) fn name_refusal(error: &PresetError, words: &PresetWords) -> String {
     }
 }
 
-/// Why a composite font can't be named `name` when an installed font has the name: the reason OK's command gives.
-fn installed_refusal(name: &str) -> Option<String> {
+/// Why a composite font can't be named `name` when an installed font has the name and none of `defined`, the
+/// document's composite fonts, does: the reason OK's command gives.
+fn installed_refusal(name: &str, defined: &[CompositeFont]) -> Option<String> {
+    if CompositeFont::named(defined, name.trim()).is_some() {
+        return None;
+    }
     let reason = match check_not_installed(name, COMMAND).err()? {
         EngineError::BadParams { msg, .. } => msg,
         e => e.to_string(),
@@ -450,6 +456,7 @@ impl CompositeFontsDialog {
         sample::defaults(&mut sample);
         CompositeFontsDialog {
             document,
+            defined: fonts.clone(),
             fonts,
             selected: 0,
             units: CompositeUnits::default(),
@@ -511,10 +518,12 @@ impl CompositeFontsDialog {
         self.select(self.selected);
     }
 
-    /// Rename the font named `key` to `text`.
+    /// Rename the font named `key` to `text`. The name prompt can still name a font that the open list has renamed or
+    /// deleted, and then the rename is refused.
     fn rename_font(&mut self, key: &str, text: String) {
-        if let Some(f) = self.fonts.iter_mut().find(|f| f.name == key) {
-            f.name = text;
+        match self.fonts.iter_mut().find(|f| f.name == key) {
+            Some(f) => f.name = text,
+            None => self.refusal = Some("no such composite font".into()),
         }
     }
 
@@ -576,7 +585,7 @@ impl CompositeFontsDialog {
         match event {
             PresetEvent::Rename { key, text, .. } => {
                 let others = self.fonts.iter().map(|f| f.name.as_str()).filter(|name| *name != key);
-                self.refusal = name_error(others, &text).map(|error| name_refusal(&error, words)).or_else(|| installed_refusal(&text));
+                self.refusal = name_error(others, &text).map(|error| name_refusal(&error, words)).or_else(|| installed_refusal(&text, &self.defined));
                 if self.refusal.is_none() {
                     self.rename_font(&key, text);
                 }
@@ -586,11 +595,12 @@ impl CompositeFontsDialog {
         }
     }
 
-    /// Rename the custom set named `key` of the font picked to `text`.
-    fn rename_set(&mut self, key: &str, text: String) {
-        if let Some(s) = self.fonts.get_mut(self.selected).and_then(|f| f.custom.iter_mut().find(|s| s.name == key)) {
-            s.name = text;
-        }
+    /// Rename the custom set named `key` of the font picked to `text`. The name prompt can still name a set that the
+    /// open list has renamed or deleted, and then the rename is refused.
+    fn rename_set(&mut self, key: &str, text: String) -> Result<(), String> {
+        let set = self.fonts.get_mut(self.selected).and_then(|f| f.custom.iter_mut().find(|s| s.name == key));
+        set.ok_or("no such character set")?.name = text;
+        Ok(())
     }
 
     /// Apply what the open list of the Character Set row reported: Rename and Delete on one of its rows.
@@ -600,7 +610,7 @@ impl CompositeFontsDialog {
                 let others = self.font().into_iter().flat_map(|f| &f.custom).map(|s| s.name.as_str()).filter(|name| *name != key);
                 self.refusal = name_error(others, &text).map(|error| name_refusal(&error, words));
                 if self.refusal.is_none() {
-                    self.rename_set(&key, text);
+                    self.refusal = self.rename_set(&key, text).err();
                 }
             }
             PresetEvent::Delete(key) => self.set_event(NamedPresetEvent::Delete(key)),
@@ -619,10 +629,7 @@ impl CompositeFontsDialog {
                 Ok(())
             }
             NamedPresetEvent::Create { name, .. } => self.edit_sets(SetAction::New(name)),
-            NamedPresetEvent::Rename { key, text, .. } => {
-                self.rename_set(&key, text);
-                Ok(())
-            }
+            NamedPresetEvent::Rename { key, text, .. } => self.rename_set(&key, text),
             NamedPresetEvent::Delete(key) => {
                 let picked = self.set_index();
                 match at(self, &key) {
@@ -736,6 +743,8 @@ impl CompositeFontsDialog {
     /// Files OK's answer for the shared held-dialog path, unless one waits.
     fn file_ok(&mut self) {
         if !self.held.is_waiting() {
+            // The notice shows why OK was refused, not an earlier action.
+            self.refusal = None;
             self.held.file(self.fonts.clone());
         }
     }
@@ -745,7 +754,7 @@ impl CompositeFontsDialog {
     fn body(&mut self, ui: &mut Ui) {
         self.font_row(ui);
         if self.font().is_none() {
-            self.notice(ui);
+            self.notices(ui);
             return;
         }
         let units = [Entry::new(CompositeUnits::Percent, "%"), Entry::new(CompositeUnits::Q, "Q")];
@@ -768,15 +777,16 @@ impl CompositeFontsDialog {
         if self.custom {
             self.custom_sets(ui);
         }
-        self.notice(ui);
+        self.notices(ui);
     }
 
-    /// Why a name, the last action or OK was refused.
-    fn notice(&self, ui: &mut Ui) {
-        let refusal = self.installed.as_ref().or(self.refusal.as_ref());
-        let reason = refusal.cloned().map(Label::from).or_else(|| self.held.refusal().map(|(reason, _)| reason.clone()));
-        if let Some(reason) = reason {
-            Notice::new(Tone::Bad, reason).layout(NoticeLayout::Inline).announce(Politeness::Assertive).show(ui);
+    /// Why the name in the Composite Font row's prompt is refused, then why the last action or OK was.
+    fn notices(&self, ui: &mut Ui) {
+        let action = self.refusal.clone().map(Label::from).or_else(|| self.held.refusal().map(|(reason, _)| reason.clone()));
+        for (part, reason) in [("prompt", self.installed.clone().map(Label::from)), ("action", action)] {
+            if let Some(reason) = reason {
+                Notice::new(Tone::Bad, reason).id_salt(part).layout(NoticeLayout::Inline).announce(Politeness::Assertive).show(ui);
+            }
         }
     }
 
@@ -792,7 +802,7 @@ impl CompositeFontsDialog {
             // The prompt has no words for an installed font's name, so the dialog's notice names the font.
             let refuses = |typed: &str| {
                 let error = name_error(fonts.iter().map(|f| f.name.as_str()), typed);
-                let clash = if error.is_none() { installed_refusal(typed) } else { None };
+                let clash = if error.is_none() { installed_refusal(typed, &self.defined) } else { None };
                 let error = error.or(clash.is_some().then_some(PresetError::InvalidName));
                 installed.replace(clash);
                 error

@@ -20910,7 +20910,8 @@ font based on the one picked, Delete takes it out, Load… adds the fonts of a f
 place of the dialog's and Save… writes the one picked. Custom shows the font's custom character sets: Character Set picks
 one, New adds a set based on the one picked, Delete takes it out, and Rename renames it. In the open Composite Font and
 Character Set lists, the row menu of a font or set renames or deletes it; the one picked stays picked when another one is deleted. New
-and Rename refuse the name of an installed font (in any case) for a composite font, and a notice names that font. Character › Direct Entry adds the characters typed, and Character ›
+and Rename refuse the name of an installed font (in any case) for a composite font, and a notice names that font; a name
+that one of the document's composite fonts had when the dialog opened stays allowed. Character › Direct Entry adds the characters typed, and Character ›
 Unicode adds the characters of hexadecimal codes (`3042`, `U+3042`, several separated by spaces or commas); Add skips
 characters the set already lists. Delete takes the character picked out of the set. Show Sample (Hide Sample when it
 shows) draws the font picked in a line of sample text, with the first character of each custom set added, and a button

@@ -780,6 +780,69 @@ fn an_installed_fonts_name_is_refused_for_a_new_and_a_renamed_font() {
     assert_eq!(names(&p.app()), ["Alpha"], "OK takes the fonts left");
 }
 
+/// A name the document's own composite font has stays allowed when an installed font has it too: the font can be renamed
+/// and take the name back, in another case, and OK sets it.
+#[test]
+fn a_documents_own_font_can_take_back_an_installed_fonts_name() {
+    const LIST: &str = "Composite Font";
+    const OWN: &str = "CF Dialog Own Name";
+    let mut app = app();
+    app.run(COMMAND, json!({"fonts": [{"name": OWN, "parts": {"kanji": {"font": "JetBrains Mono"}}}]})).unwrap();
+    // Installed after the document has the composite font, as in a file from a computer without the installed font.
+    FontDb::global().add_font(vectorcraft_text::test_fonts::named_copy(true, (OWN, "Regular", "1.0", "CFDialogOwnName")).unwrap());
+    assert!(FontDb::global().has_installed_family(OWN));
+    let mut p = crate::tests::panel_harness::Panel::new(app, crate::tests::picks::dialogs);
+    p.room(egui::vec2(1280.0, 1100.0));
+    open(&mut p.app()).unwrap();
+    let shown = |p: &crate::tests::panel_harness::Panel| dialog(&mut p.app(), |d| (d.font().unwrap().name.clone(), d.refusal.clone()));
+    p.rename_preset_row(LIST, OWN, "Proofs");
+    assert_eq!(shown(&p), ("Proofs".into(), None));
+    p.rename_preset_row(LIST, "Proofs", "cf dialog own name");
+    assert_eq!(shown(&p), ("cf dialog own name".into(), None), "the document has the name");
+    ok(&mut p.app()).unwrap();
+    assert_eq!(names(&p.app()), ["cf dialog own name"]);
+}
+
+/// A rename of a font or set that the open list has renamed or deleted since the prompt opened is refused with a reason,
+/// and OK takes that reason away, so the notice shows why OK itself was refused.
+#[test]
+fn a_rename_of_a_missing_font_or_set_is_refused_and_ok_clears_the_reason() {
+    let mut app = app();
+    open(&mut app).unwrap();
+    dialog(&mut app, |d| {
+        d.new_font("Alpha".into());
+        d.new_font("Beta".into());
+        assert_eq!(d.rename_set("Gone", "Marks".into()), Err("no such character set".into()));
+        d.rename_font("Gone", "Proofs".into());
+        assert_eq!(d.refusal.as_deref(), Some("no such composite font"));
+        d.fonts[0].parts.kanji.font = "Beta".into();
+    });
+    let refused = ok(&mut app).unwrap_err();
+    assert!(refused.contains("is set in `Beta`, a composite font"), "{refused}");
+    assert_eq!(dialog(&mut app, |d| d.refusal.clone()), None, "the notice shows why OK was refused");
+}
+
+/// While New… holds an installed font's name, a notice of its own shows why OK was refused.
+#[test]
+fn a_refused_ok_shows_its_reason_beside_the_name_in_the_prompt() {
+    const CLASH: &str = "`iNTER` is the name of an installed font";
+    let mut p = crate::tests::panel_harness::Panel::new(app(), crate::tests::picks::dialogs);
+    p.room(egui::vec2(1280.0, 1100.0));
+    open(&mut p.app()).unwrap();
+    dialog(&mut p.app(), |d| {
+        d.new_font("Alpha".into());
+        d.new_font("Beta".into());
+        d.fonts[0].parts.kanji.font = "Beta".into();
+    });
+    p.click("New…");
+    p.type_into("Name", "iNTER");
+    assert!(p.shows_assertive_alert(CLASH));
+    let refused = ok(&mut p.app()).unwrap_err();
+    p.frame();
+    assert!(p.shows_assertive_alert(&refused), "the notice shows `{refused}`");
+    assert!(p.shows_assertive_alert(CLASH), "the prompt still holds the name");
+}
+
 /// The menu of a set in the open Character Set list renames and deletes that custom set. The set picked stays picked,
 /// and a name another set of the font has is refused with its reason.
 #[test]
