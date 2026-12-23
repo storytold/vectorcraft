@@ -1134,3 +1134,12 @@ fn ruby_prints_as_outlines_where_the_canvas_draws_it() {
         vectorcraft_testkit::raster::assert_similar(&outlined, &shown, 24.0, 0.002);
     }
 }
+
+/// An image's ASCII85 data whose end, `~>`, is split over two lines is sent as its own raw bytes,
+/// and what the page draws before the next image stays (#13948).
+#[test]
+fn binary_data_keeps_the_art_after_an_end_split_over_two_lines() {
+    let image = |end: &str| format!("{ASCII_SOURCE}image\n{SOURCE_END}!!*-'{end}\n");
+    let split = to_binary(&format!("{}1 0 0 rg\n{}", image("~\n>"), image("~>")));
+    assert_eq!(split, to_binary(&format!("{}1 0 0 rg\n{}", image("~>"), image("~>"))));
+}
