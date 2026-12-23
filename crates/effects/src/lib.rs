@@ -86,7 +86,7 @@ pub use clip::{
     geometric_clip_outline, knockout_silhouette, outline_clip_glyphs, reshaped_clip_outline, warp_pieces_translucent, warp_pieces_translucent_under,
 };
 pub use distort::{
-    RANDOM_SETTLED, forget_reference_maps, has_reference_maps, keep_reference_maps, pick_reference, transform_move, valid_placement_map,
+    edit_settled, forget_reference_maps, has_reference_maps, keep_reference_maps, pick_reference, transform_move, valid_placement_map,
 };
 pub use drawn::{BrushArt, MAX_LOOKED_AT, art_draws};
 pub use group::{

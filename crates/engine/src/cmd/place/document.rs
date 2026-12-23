@@ -992,7 +992,7 @@ pub(crate) fn expand(d: &mut Document, id: NodeId, settle: bool, cmd: &str) -> R
     let m = p.art_xf(a.frame).ok_or_else(|| bad(cmd, format!("object {} has no size", id.0)))?;
     let mut nodes = a.nodes;
     if settle {
-        super::live_art::settle_symbols(&mut a.doc);
+        super::live_art::settle_resources(&mut a.doc);
         nodes.iter_mut().for_each(vectorcraft_render::effects::settle_random);
     }
     super::symbols::fit(&mut a.doc, &mut nodes, m, cmd)?;

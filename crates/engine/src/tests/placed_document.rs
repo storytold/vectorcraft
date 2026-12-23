@@ -3591,8 +3591,9 @@ fn expanding_an_envelope_brings_in_the_resources_of_a_placed_document() {
 }
 
 /// Expand Envelope and Expand leave the art of a placed file in an envelope where Transform effects
-/// with Random on put it on the canvas, on an object of the file and in the art of a symbol: the
-/// shares come from the ids in the file, also when an object beside the placed one has the same id.
+/// with Random on put it on the canvas, on an object of the file, in the art of a symbol and in a
+/// pattern tile: the shares come from the ids in the file, also when an object beside the placed one
+/// has the same id.
 #[test]
 fn expanding_a_placed_document_keeps_the_results_of_random_effects() {
     let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -3601,18 +3602,22 @@ fn expanding_a_placed_document_keeps_the_results_of_random_effects() {
         let shown = picture(s);
         (0..400).find(|x| near(picture_at(&shown, *x, 150), RED)).unwrap()
     };
-    for in_symbol in [false, true] {
+    for holder in ["path", "symbol", "pattern"] {
         let mut art = rect(502, 0.0, 10.0, look(RED));
         let params = json!({"moveH": 80, "random": true});
         art.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
         let mut d = Document::new(100.0, 50.0);
-        if in_symbol {
+        if holder == "symbol" {
             d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Bar".into(), art: Arc::new(art) });
             art = Node::new(NodeId(503), NodeKind::SymbolInstance { symbol: "Bar".into(), xf: craft_geom::Affine::IDENTITY });
+        } else if holder == "pattern" {
+            let tile = Rect::new(0.0, 0.0, 100.0, 50.0);
+            d.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new("Bar", vec![Arc::new(art)]) });
+            art = rect(503, 0.0, 100.0, Appearance::basic(vectorcraft_doc::pattern::pattern_paint("Bar"), Paint::None, 0.0));
         }
         d.insert(Some(d.layers[0].id), 0, art).unwrap();
         d.raise_next_id(1000);
-        let src = dir.file(if in_symbol { "symbol.vectorcraft" } else { "path.vectorcraft" });
+        let src = dir.file(&format!("{holder}.vectorcraft"));
         write(&src, &vectorcraft_format::save_file(&d));
         for (command, distort) in ["object.envelope.expand", "object.expand"].into_iter().flat_map(|command| [(command, false), (command, true)]) {
             let mut s = session();
@@ -3628,13 +3633,14 @@ fn expanding_a_placed_document_keeps_the_results_of_random_effects() {
             s.execute(command, &json!({})).unwrap();
             assert!(!s.doc().unwrap().doc.has_placed());
             let after = left(&s);
-            assert!(before.abs_diff(after) <= 1, "{command}, in a symbol {in_symbol}, distort {distort}: from {before} to {after}");
+            assert!(before.abs_diff(after) <= 1, "{command}, {holder}, distort {distort}: from {before} to {after}");
         }
     }
 }
 
-/// New values for a Transform effect whose random results an expansion kept make it a plain one, and
-/// hiding it does not.
+/// New values for a Transform effect whose random results an expansion kept make it a plain one, also
+/// when the values it had, `randomSettled` included, are given with them. Hiding it, or giving it the
+/// values it has, does not.
 #[test]
 fn an_edited_transform_effect_no_longer_keeps_random_results() {
     let mut s = session();
@@ -3644,13 +3650,33 @@ fn an_edited_transform_effect_no_longer_keeps_random_results() {
     let host = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
     host.raise_next_id(1000);
     host.insert(Some(host.layers[0].id), usize::MAX, art).unwrap();
-    for (edit, kept) in [(json!({"visible": false}), true), (json!({"params": {"rotate": 90}}), false)] {
+    for (edit, kept) in [
+        (json!({"visible": false}), true),
+        (json!({"params": {"moveH": 25.0, "scaleH": 100, "random": false, "randomSettled": true}}), true),
+        (json!({"params": {"moveH": 25, "rotate": 90, "randomSettled": true}}), false),
+    ] {
         let mut p = json!({"ids": [502], "index": 0, "item": null});
         p.as_object_mut().unwrap().extend(edit.as_object().unwrap().clone());
         s.execute("effect.setParams", &p).unwrap();
         let effect = &s.doc().unwrap().doc.node(NodeId(502)).unwrap().appearance.effects[0];
         assert_eq!((effect.params["moveH"].as_f64(), effect.params.get("randomSettled").is_some()), (Some(25.0), kept), "{edit}");
     }
+}
+
+/// An effect of another kind keeps a stored `randomSettled` parameter when other values change: only
+/// a Transform effect gives it a meaning.
+#[test]
+fn an_edited_effect_of_another_kind_keeps_a_stored_random_settled() {
+    let mut s = session();
+    let mut art = rect(502, 0.0, 10.0, look(RED));
+    let params = json!({"size": 5, "randomSettled": true});
+    art.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.roughen".into(), params, visible: true });
+    let host = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    host.raise_next_id(1000);
+    host.insert(Some(host.layers[0].id), usize::MAX, art).unwrap();
+    s.execute("effect.setParams", &json!({"ids": [502], "index": 0, "item": null, "params": {"size": 8}})).unwrap();
+    let effect = &s.doc().unwrap().doc.node(NodeId(502)).unwrap().appearance.effects[0];
+    assert_eq!((effect.params["size"].as_f64(), effect.params.get("randomSettled")), (Some(8.0), Some(&json!(true))));
 }
 
 /// A rectangle from `x0` to `x1`, 50 pt high.

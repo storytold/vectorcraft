@@ -66,8 +66,9 @@ pub(crate) fn with_placed_art(d: &Document, n: &Node, own: &HashSet<NodeId>, cmd
         if let Some(file) = file {
             let mut art = [(*file.art).clone()];
             let mut source = previews_by_content(&file.doc, &mut art[0]);
-            if file.doc.symbols.iter().any(|s| has_random(&s.art)) {
-                settle_symbols(source.get_or_insert_with(|| Document::clone(&file.doc)));
+            let tiles = file.doc.patterns.iter().flat_map(|p| &p.art);
+            if file.doc.symbols.iter().map(|s| &s.art).chain(tiles).any(|art| has_random(art)) {
+                settle_resources(source.get_or_insert_with(|| Document::clone(&file.doc)));
             }
             settle_random(&mut art[0]);
             let beside: Vec<&Node> = shown.values().filter_map(|entry| Some(&entry.art.as_ref()?.1)).collect();
@@ -150,12 +151,12 @@ fn detach(d: &mut Document, art: &mut Node, own: &HashSet<NodeId>) {
     });
 }
 
-/// Fixes the random effects in the art of the symbols of `d`, the document of a placed file, at the
-/// results that the ids of the file give them ([`settle_random`]). Pattern tiles draw their art
-/// without ids, so theirs stay.
-pub(super) fn settle_symbols(d: &mut Document) {
-    for symbol in d.symbols.iter_mut().filter(|s| has_random(&s.art)) {
-        settle_random(Arc::make_mut(&mut symbol.art));
+/// Fixes the random effects in the art of the symbols and pattern tiles of `d`, the document of a
+/// placed file, at the results that the ids of the file give them ([`settle_random`]).
+pub(super) fn settle_resources(d: &mut Document) {
+    let symbols = d.symbols.iter_mut().map(|s| &mut s.art);
+    for art in symbols.chain(d.patterns.iter_mut().flat_map(|p| &mut p.art)).filter(|art| has_random(art)) {
+        settle_random(Arc::make_mut(art));
     }
 }
 

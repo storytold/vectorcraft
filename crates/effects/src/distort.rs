@@ -319,8 +319,25 @@ pub(crate) const SCALE_SHARES_SWAPPED: &str = "scaleSharesSwapped";
 
 /// The parameter of a Transform effect whose values are the ones that Random took
 /// ([`settle_random`]). Raster effects and placements treat it as one with Random on
-/// ([`is_random`]), so that the art looks as it did, until the effect is edited.
-pub const RANDOM_SETTLED: &str = "randomSettled";
+/// ([`is_random`]), so that the art looks as it did, until the effect is edited
+/// ([`edit_settled`]).
+pub(crate) const RANDOM_SETTLED: &str = "randomSettled";
+
+/// Prepares the stored params `cur` of effect `id` for the values `new`: a Transform effect that
+/// gets another value has values of its own, no longer the ones Random took, so
+/// [`RANDOM_SETTLED`] goes, also from `new`. It stays with the values that the effect has already,
+/// the defaults that `cur` leaves out included.
+pub fn edit_settled(id: &str, cur: &mut Map<String, Value>, new: &mut Map<String, Value>) {
+    if id != "distort.transform" {
+        return;
+    }
+    let was = crate::merged_params(id, &Value::Object(cur.clone()));
+    let same = |a: &Value, b: &Value| a == b || a.as_f64().is_some_and(|a| b.as_f64() == Some(a));
+    if new.iter().any(|(key, v)| key != RANDOM_SETTLED && !was.get(key).is_some_and(|was| same(was, v))) {
+        cur.remove(RANDOM_SETTLED);
+        new.remove(RANDOM_SETTLED);
+    }
+}
 
 /// Whether the Transform effect with params `p` moves at random, or did when its values were
 /// settled ([`RANDOM_SETTLED`]).

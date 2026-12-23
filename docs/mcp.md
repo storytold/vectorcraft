@@ -17525,8 +17525,8 @@ turns one into the editable copy placing without link gives, its symbols, patter
 the document; so does `object.expand`. The objects get new ids, so Transform effects with Random on give other
 results after `links.embed`. `object.expand` turns Random off and keeps the results the canvas showed. Effects in
 blends, repeats and Intertwine groups and on a fill or stroke of a symbol instance keep Random on and can give other
-results. Effects in pattern tiles keep Random on and their results with both commands.
-A tint or gradient swatch linked to a swatch that the document defines
+results. The `randomSettled` that `object.expand` stores in the effects makes raster effects draw as with Random on;
+`effect.setParams` drops it when a value changes. A tint or gradient swatch linked to a swatch that the document defines
 differently joins without that link. Another editable copy of the file uses the swatches, patterns and brushes that the
 first one brought. The strokes, effects, pattern tiles and opacity masks in the art of its symbols
 take the size and place of the placed art. When the placement scales width and height by different amounts, stroke
@@ -23548,7 +23548,6 @@ document placed directly in the envelope can be read, both commands fail and cha
 for one placed in that document, and `object.envelope.expand` leaves the art of that one out.
 Transform effects with Random on in that art keep the results the canvas showed, with Random off. Effects in blends,
 repeats and Intertwine groups and on a fill or stroke of a symbol instance keep Random on and can give other results.
-Effects in pattern tiles keep Random on and their results.
 The images, symbols, patterns, swatches, brushes, graph designs and composite fonts that the art uses join the document.
 Where the document has a different image, symbol, pattern, brush, graph design or composite font of the same name, the
 new one gets a free name (`Star 2`), as does a design whose name a graph in the document gives for a design that the
