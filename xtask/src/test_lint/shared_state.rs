@@ -232,7 +232,7 @@ fn dropped_at(m: &[u8], name: &str, end: usize, to: usize) -> usize {
     let block = enclosing_open(m, end).and_then(|open| matching(m, open)).unwrap_or(to);
     let drops = words(m, b"drop", end, block).into_iter().filter(|&at| {
         let open = skip_ws(m, at + "drop".len());
-        matching(m, open).is_some_and(|close| norm(&m[open + 1..close]) == name)
+        matching(m, open).is_some_and(|close| norm(&m[open + 1..close]) == name) && !in_stringify(m, end, block, at)
     });
     drops.min().unwrap_or(block)
 }
@@ -375,6 +375,7 @@ mod tests {
             ("{\nlet _one = serial();\n}\nproof::set_view(cmyk());".to_owned(), 6),
             ("{\nlet _one = serial();\nproof::set_view(cmyk());\n}\nproof::set_view(rgb());".to_owned(), 7),
             (format!("let one = LOCK.lock().unwrap();\n{CLEAR}drop(one);"), 7),
+            (format!("let one = LOCK.lock().unwrap();\n{CLEAR}let _text = stringify!(drop(_clear));\ndrop(one);"), 7),
             // The guard, declared after the value that is dropped, goes away before it.
             (format!("{CLEAR}let fonts = steady_fonts(db);"), 6),
             (format!("{CLEAR}let _serial = LOCK.lock().unwrap();"), 6),

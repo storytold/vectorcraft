@@ -72,8 +72,11 @@ fn given(source: &Source, name: &str, code: Code) -> Vec<Drawn> {
     let m = source.m;
     let passes = |caller: Code, index: usize| {
         words(m, name.as_bytes(), caller.body.0, caller.body.1).into_iter().any(|at| {
-            let open = skip_ws(m, at + name.len());
-            let call = matching(m, open).filter(|_| m[open] == b'(' && !m[..at].trim_ascii_end().ends_with(b"fn"));
+            let (open, front) = (skip_ws(m, at + name.len()), m[..at].trim_ascii_end());
+            // `other::check(…)`, `object.check(…)` and a local with the name call something else.
+            let other = [&b"fn"[..], b"::", b"."].iter().any(|end| front.ends_with(end))
+                || source.callee(caller, name, at).is_none_or(|called| called.body != code.body);
+            let call = matching(m, open).filter(|_| m[open] == b'(' && !other);
             let Some((from, to)) = call.and_then(|close| split_args(m, open + 1, close).get(index).copied()) else { return false };
             let passed = norm(&m[from..to]);
             let Some(local) = passed.strip_prefix('&').and_then(|local| source.local(caller, local, at)) else { return false };
@@ -321,6 +324,10 @@ mod tests {
         assert_eq!(found(&given("whole: &Rendered", EACH, moved)).len(), 0, "a parameter drawn from the part's origin");
         let evened = given("whole: &Rendered", EACH, "view").replace("check(&mut r, &all)", "let all = evened(all);\ncheck(&mut r, &all)");
         assert_eq!(found(&evened).len(), 0, "another local with the name of the whole view");
+        for call in ["other::check(&mut r, &all)", "sheet.check(&mut r, &all)", "let check = |r, all| ();\ncheck(&mut r, &all)"] {
+            let src = given("whole: &Rendered", EACH, "view").replace("check(&mut r, &all)", call);
+            assert_eq!(found(&src).len(), 0, "a call of something else: {call}");
+        }
         let production = format!("fn check(r: &mut Renderer) {{\n{DRAWN}{EACH}\n}}\n");
         assert!(lint_file("crates/x/src/lib.rs", &production, &Ctx::default()).iter().all(|h| h.rule.id() != "render-origin"));
     }
