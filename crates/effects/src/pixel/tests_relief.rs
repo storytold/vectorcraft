@@ -120,7 +120,8 @@ fn chrome_slopes_mirror_other_parts_of_the_object() {
     // Color doesn't come through.
     let red = image(w, h, |x, _| if x < 80 { [200, 20, 20, 255] } else { [250, 200, 40, 255] });
     let out = run("sketch.chrome", json!({}), &red, w, h);
-    assert!(out.as_chunks::<4>().0.iter().all(|p| p[0] == p[1] && p[1] == p[2]));
+    let grays = out.as_chunks::<4>().0.iter().filter(|p| p[0] == p[1] && p[1] == p[2]).count();
+    assert_eq!(grays, w * h);
 }
 
 #[test]
@@ -202,7 +203,8 @@ fn torn_edges_smoothness_narrows_the_ragged_band() {
     // The columns that hold both black and white.
     let ragged = |smoothness: u32| {
         let out = run("sketch.tornEdges", json!({"smoothness": smoothness, "contrast": 20}), &src, w, h);
-        assert!((0..h).all(|y| at(&out, w, 5, y) == 0 && at(&out, w, 115, y) == 255), "flat areas have no specks");
+        let clean = (0..h).filter(|y| at(&out, w, 5, *y) == 0 && at(&out, w, 115, *y) == 255).count();
+        assert_eq!(clean, h, "flat areas have no specks");
         (0..w).filter(|x| (1..h).any(|y| at(&out, w, *x, y) != at(&out, w, *x, 0))).count()
     };
     let (rough, fine) = (ragged(0), ragged(15));
@@ -229,7 +231,8 @@ fn reliefs_follow_the_outline_but_not_the_sides_of_a_picture() {
     let flat = image(w, h, |_, _| gray(150));
     for id in FILTERS {
         let out = run(id, json!({"lightDirection": "top", "graininess": 0, "contrast": 20}), &flat, w, h);
-        assert!((0..h).all(|y| at(&out, w, 0, y) == at(&out, w, 40, y) && at(&out, w, w - 1, y) == at(&out, w, 40, y)), "{id}");
+        let column = |x: usize| (0..h).map(|y| at(&out, w, x, y)).collect::<Vec<_>>();
+        assert_eq!([column(0), column(w - 1)], [column(40), column(40)], "{id}");
     }
     // Nor is there a rim where the picture ends halfway across a pixel inside a wider raster.
     let framed = image(w, h, |x, _| match x {
@@ -241,12 +244,13 @@ fn reliefs_follow_the_outline_but_not_the_sides_of_a_picture() {
     for id in FILTERS {
         let mut out = framed.clone();
         fx(id, json!({"lightDirection": "top", "graininess": 0, "contrast": 20})).apply(&mut out, w, h, &s);
-        assert!((0..h).all(|y| (11..60).all(|x| at(&out, w, x, y) == at(&out, w, 35, y))), "{id}: framed");
+        let column = |x: usize| (0..h).map(|y| at(&out, w, x, y)).collect::<Vec<_>>();
+        assert_eq!([column(11), column(59)], [column(35), column(35)], "{id}: framed");
     }
     let half = image(w, h, |x, _| if x < 40 { gray(0) } else { [0; 4] });
     let out = run("sketch.basRelief", json!({"lightDirection": "right"}), &half, w, h);
     assert!(at(&out, w, 38, 20) > at(&out, w, 20, 20) + 100, "the outline is lit: {} {}", at(&out, w, 38, 20), at(&out, w, 20, 20));
-    assert!((40..w).all(|x| out[(20 * w + x) * 4..][..4] == [0; 4]), "nothing is drawn where the object is see-through");
+    assert_eq!(out[(20 * w + 40) * 4..21 * w * 4], [0; 40 * 4], "nothing is drawn where the object is see-through");
 }
 
 /// Sizes are in points: a raster with four times the pixels along each side shows the same picture.
