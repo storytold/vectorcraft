@@ -1766,9 +1766,14 @@ fn breaks(g: &Gradient, t0: f64, t1: f64, max_gap: f64) -> Vec<(f64, (Color, f32
     let mut v = vec![at(t0)];
     // A Perceptual gradient, or one mixed around the hue wheel, curves between its stops: the mesh
     // takes a column at each of the stops its expansion adds, so the linear mix between columns
-    // follows that curve.
-    if !g.method.is_classic() {
-        v.extend(g.expanded().map(|(o, ..)| f64::from(o)).filter(|o| *o > t0 && *o < t1).map(at));
+    // follows that curve. The gradient's own stops are added below, and its midpoints are among
+    // the curve's stops.
+    let classic = g.method.is_classic();
+    if !classic {
+        let mut own: Vec<f32> = g.stops.iter().map(|s| s.offset).collect();
+        own.sort_by(f32::total_cmp);
+        let between = |o: &f32| own.binary_search_by(|s| s.total_cmp(o)).is_err();
+        v.extend(g.expanded().map(|(o, ..)| o).filter(between).map(f64::from).filter(|o| *o > t0 && *o < t1).map(at));
     }
     for (i, s) in g.stops.iter().enumerate() {
         let o = s.offset as f64;
@@ -1776,9 +1781,10 @@ fn breaks(g: &Gradient, t0: f64, t1: f64, max_gap: f64) -> Vec<(f64, (Color, f32
             v.push((o, (s.color, s.opacity)));
         }
         if let Some(n) = g.stops.get(i + 1)
+            && classic
             && (s.midpoint - 0.5).abs() > 1e-3
         {
-            let m = (s.offset + (n.offset - s.offset) * s.midpoint) as f64;
+            let m = f64::from(s.half_mix_offset(n));
             if m > t0 && m < t1 {
                 v.push(at(m));
             }
