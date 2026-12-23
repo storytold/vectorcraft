@@ -352,12 +352,14 @@ pub(in super::super) const ENVELOPE_EFFECT_INCOMPLETE: &str = "Expand Envelope: 
 /// transparency, opacity mask, object effects and object attributes ([`keep_own_look`]); the
 /// generated pieces get ids of their own. An error, with the envelope unchanged, when Distort
 /// Appearance needs the outline of a stroke too complex to outline completely, or when a geometry
-/// effect that the distorted content replaces could not be applied in full.
+/// effect that the distorted content replaces could not be applied in full. In a clipping path, the
+/// art of each placed document is clipped to its bent frame, so the path clips to the same region.
 fn expand_envelope(d: &mut Document, id: NodeId) -> Result<()> {
-    use vectorcraft_render::effects::{expanded_live_group, try_live_outlines, try_whole_effects};
+    use vectorcraft_render::effects::{expanded_framed_live_group, expanded_live_group, try_live_outlines, try_whole_effects};
     let n = d.node(id).cloned().ok_or(EngineError::NoNode(id))?;
     let doc = &*d;
-    let mut g = try_live_outlines(|| try_whole_effects(|| expanded_live_group(Some(doc), &n)))
+    let expanded = if doc.stored_in_clipping_path(id) { expanded_framed_live_group } else { expanded_live_group };
+    let mut g = try_live_outlines(|| try_whole_effects(|| expanded(Some(doc), &n)))
         .map_err(|_| EngineError::Other(ENVELOPE_STROKE_TOO_COMPLEX.into()))?
         .map_err(|_| EngineError::Other(ENVELOPE_EFFECT_INCOMPLETE.into()))?;
     keep_own_look(&n, &mut g);

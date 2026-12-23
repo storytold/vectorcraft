@@ -23379,6 +23379,8 @@ opacity mask and object attributes (text wrap included). `object.envelope.expand
 the group, and `object.expand` expands them, except those that Expand Appearance cannot expand, which stay live on the
 group. Both fail and change nothing when an envelope with `distortAppearance` on needs the outline of a stroke
 that is too complex to outline, or when a geometry effect that the distorted content replaces can't be applied in full.
+In a clipping path, `object.envelope.expand` clips the art of placed documents in the envelope to their distorted frames,
+by which the path keeps clipping.
 Type inside an envelope distorts as its glyph outlines, run by run in each run's paint, on the canvas and in every
 export (SVG, PDF, EPS, EMF/WMF, DXF).
 An envelope maps type from the bounds of its glyph outlines, underlines and strikethroughs instead of its laid-out

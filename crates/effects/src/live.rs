@@ -128,6 +128,12 @@ pub fn expanded_live_group(doc: Option<&Document>, n: &Node) -> Node {
     with_hooks(doc, Vec2::ZERO, |h| live::expanded_group_hooks(n, h))
 }
 
+/// [`expanded_live_group`] of an envelope in a clipping path, where a placed document clips by its
+/// frame: the art of each placed document in the envelope is clipped to its bent frame.
+pub fn expanded_framed_live_group(doc: Option<&Document>, n: &Node) -> Node {
+    with_hooks(doc, Vec2::ZERO, |h| live::expanded_group_hooks(n, Hooks { frame_placed: true, ..h }))
+}
+
 /// Expand for placement, charging generated copies and image pieces before allocating them.
 pub fn expanded_live_group_bounded(doc: Option<&Document>, n: &Node, limit: usize) -> Option<(Node, usize)> {
     with_hooks(doc, Vec2::ZERO, |h| live::expanded_group_bounded(n, h, limit))
