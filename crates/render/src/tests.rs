@@ -53,6 +53,27 @@ mod widelayer;
 mod widthzoom;
 mod words;
 
+/// Runs the test `name` (its path in the crate) alone in a child test process, for a test that loads or removes a color
+/// profile. The loaded profiles are the whole process's, and a change to them makes the active color settings again
+/// ([`vectorcraft_color::cms::profiles_generation`]), which effect rasters are kept for: a profile loaded in this
+/// process while another test draws makes that test's renderer draw its rasters again. In the child it returns `true`,
+/// and the test goes on. Here it waits for the child, fails when the child's test fails, and returns `false`.
+fn in_own_process(name: &str) -> bool {
+    const CHILD: &str = "VECTORCRAFT_TEST_OWN_PROCESS";
+    if std::env::var_os(CHILD).is_some_and(|v| v == name) {
+        return true;
+    }
+    let output =
+        std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", name, "--nocapture"]).env(CHILD, name).output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("test result: ok. 1 passed; 0 failed;"),
+        "{name} failed in its own process:\n{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    false
+}
+
 fn rect_node(d: &mut Document, r: Rect, fill: Paint, stroke: Paint, w: f64) -> Node {
     let id = d.alloc_id();
     Node::path(id, shapes::rectangle(r), Appearance::basic(fill, stroke, w))
