@@ -216,53 +216,69 @@ fn image_names<'a>(key: &str, embedded: bool, images: &'a Renames, rasters: &'a 
     if embedded && rasters.contains_key(key) { rasters } else { images }
 }
 
-/// Names in `dst` for the `used` definitions of `src` (`def`): the same name when `dst` has none
-/// (copied) or one that is the `same` (shared), else a free variant (`taken`, copied).
-fn names<T>(
-    used: &[String],
-    def: impl Fn(&str) -> Option<T>,
-    existing: impl Fn(&str) -> Option<T>,
+/// Names in `dst` for the `used` definitions of `src`: the same name when `dst` has none
+/// (copied) or one that is the `same` (shared), else a free variant (copied).
+fn names<'a, T>(
+    used: impl Iterator<Item = &'a String> + Clone,
+    src: &Definitions<'_, T>,
+    dst: &Definitions<'_, T>,
     same: impl Fn(&T, &T) -> bool,
-    taken: impl Fn(&str) -> bool,
 ) -> Renames {
     let mut out = Renames::new();
-    let mut claimed: BTreeSet<String> = used.iter().cloned().collect();
+    let mut claimed: BTreeSet<String> = used.clone().cloned().collect();
     for name in used {
-        let Some(d) = def(name) else { continue };
-        let entry = match existing(name) {
+        let Some(d) = src.get(name) else { continue };
+        let entry = match dst.get(name) {
             None => (Some(name.clone()), true),
-            Some(e) if same(&e, &d) => (Some(name.clone()), false),
-            Some(_) => (Some(free_name(name, &mut claimed, &taken)), true),
+            Some(e) if same(e, d) => (Some(name.clone()), false),
+            Some(_) => (Some(free_name(name, &mut claimed, dst)), true),
         };
         out.insert(name.clone(), entry);
     }
     out
 }
 
-/// The first free variant of `name` that is neither `taken` nor `claimed`, which it joins.
-fn free_name(name: &str, claimed: &mut BTreeSet<String>, taken: impl Fn(&str) -> bool) -> String {
-    let free = unique_name(name, |c| {
-        count_name();
-        taken(c) || claimed.contains(c)
-    });
+/// The first variant of `name` that neither `dst` holds nor `claimed` has, which it joins.
+fn free_name<T>(name: &str, claimed: &mut BTreeSet<String>, dst: &Definitions<'_, T>) -> String {
+    let free = unique_name(name, |c| dst.get(c).is_some() || claimed.contains(c));
     claimed.insert(free.clone());
     free
 }
 
-/// The first of `definitions` with each name, as the document name lookups find it.
-fn by_name<'a, T>(definitions: &'a [T], name: impl Fn(&'a T) -> &'a str) -> BTreeMap<&'a str, &'a T> {
-    let mut first = BTreeMap::new();
-    for definition in definitions {
-        count_name();
-        first.entry(name(definition)).or_insert(definition);
+/// The first definition with each name in a document, as the document name lookups find it.
+struct Definitions<'a, T>(BTreeMap<&'a str, &'a T>);
+
+impl<'a, T> Definitions<'a, T> {
+    fn new(definitions: impl IntoIterator<Item = (&'a str, &'a T)>) -> Self {
+        let mut first = BTreeMap::new();
+        for (name, definition) in definitions {
+            count_name();
+            first.entry(name).or_insert(definition);
+        }
+        Self(first)
     }
-    first
+
+    fn get(&self, name: &str) -> Option<&'a T> {
+        count_name();
+        self.0.get(name).copied()
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&'a str, &'a T)> {
+        self.0.iter().map(|(&name, &definition)| {
+            count_name();
+            (name, definition)
+        })
+    }
+}
+
+/// The names in a list of [`Used`], each counted when it is read.
+fn listed(names: &[String]) -> impl Iterator<Item = &String> + Clone {
+    names.iter().inspect(|_| count_name())
 }
 
 #[cfg(test)]
 std::thread_local! {
-    /// The names read on this thread to index definitions and to find free names, for tests that
-    /// count work.
+    /// The names that [`Definitions`] and [`listed`] read on this thread, for tests that count work.
     static NAMES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -333,13 +349,13 @@ fn uses_moved(a: &Node, m: ResourceNames<'_>) -> bool {
 
 /// Copy each of `shared` in `map` under a free name, as [`names`] does for a definition `dst`
 /// holds differently.
-fn unshare(map: &mut Renames, shared: &[String], used: &[String], taken: impl Fn(&str) -> bool) {
+fn unshare<'a, T>(map: &mut Renames, shared: &[String], used: impl Iterator<Item = &'a String>, dst: &Definitions<'_, T>) {
     if shared.is_empty() {
         return;
     }
-    let mut claimed: BTreeSet<String> = used.iter().chain(map.values().filter_map(|(n, _)| n.as_ref())).cloned().collect();
+    let mut claimed: BTreeSet<String> = used.cloned().chain(map.values().filter_map(|(n, _)| n.clone())).collect();
     for name in shared {
-        let free = free_name(name, &mut claimed, &taken);
+        let free = free_name(name, &mut claimed, dst);
         map.insert(name.clone(), (Some(free), true));
     }
 }
@@ -430,18 +446,17 @@ fn pending_dependencies(key: &ResourceKey, src: &Document, brushes: &[Brush], pe
 
 /// The definitions that a document holds, for [`matching_name`].
 struct Held<'a, T> {
-    first: BTreeMap<&'a str, &'a T>,
+    definitions: &'a Definitions<'a, T>,
     /// By base name, the canonical numbered variants from `unique_name` that no incoming resource
     /// uses as its name.
     numbered: BTreeMap<&'a str, BTreeMap<u64, (&'a str, &'a T)>>,
 }
 
 impl<'a, T> Held<'a, T> {
-    fn new(definitions: &'a [T], used: &[String], name: impl Fn(&'a T) -> &'a str) -> Self {
-        let first = by_name(definitions, name);
-        let used: BTreeSet<&str> = used.iter().map(String::as_str).collect();
+    fn new<'u>(definitions: &'a Definitions<'a, T>, used: impl Iterator<Item = &'u String>) -> Self {
+        let used: BTreeSet<&str> = used.map(String::as_str).collect();
         let mut numbered: BTreeMap<_, BTreeMap<_, _>> = BTreeMap::new();
-        for (&candidate, &definition) in &first {
+        for (candidate, definition) in definitions.iter() {
             let Some((base, suffix)) = candidate.rsplit_once(' ') else { continue };
             if suffix.starts_with('0') || !suffix.bytes().all(|byte| byte.is_ascii_digit()) {
                 continue;
@@ -451,14 +466,14 @@ impl<'a, T> Held<'a, T> {
                 numbered.entry(base).or_default().insert(number, (candidate, definition));
             }
         }
-        Self { first, numbered }
+        Self { definitions, numbered }
     }
 }
 
 /// Prefer the original name, then only canonical numbered variants from `unique_name`.
 /// A free original name keeps its planned copy; another incoming name is never stolen.
 fn matching_name<T>(base: &str, held: &Held<'_, T>, same: impl Fn(&T) -> bool) -> Option<String> {
-    let original = held.first.get(base)?;
+    let original = held.definitions.get(base)?;
     if same(original) {
         return Some(base.to_string());
     }
@@ -527,7 +542,7 @@ fn reuse_remapped_resources(
     dst: &Document,
     src: &Document,
     src_brushes: &[Brush],
-    dst_brushes: &[Brush],
+    (dst_symbols, dst_patterns, dst_brushes): (&Definitions<'_, Symbol>, &Definitions<'_, PatternDef>, &Definitions<'_, Brush>),
     used: &Used,
     fixed: [&Renames; 3],
     changing: [&mut Renames; 3],
@@ -551,9 +566,9 @@ fn reuse_remapped_resources(
         }
     }
     let held = HeldResources {
-        symbols: Held::new(&dst.symbols, &used.symbols, |symbol| &symbol.name),
-        patterns: Held::new(&dst.patterns, &used.patterns, |pattern| &pattern.name),
-        brushes: Held::new(dst_brushes, &used.brushes, |brush| &brush.name),
+        symbols: Held::new(dst_symbols, listed(&used.symbols)),
+        patterns: Held::new(dst_patterns, listed(&used.patterns)),
+        brushes: Held::new(dst_brushes, listed(&used.brushes)),
     };
     while let Some(key) = ready.pop_first() {
         let maps = [fixed[0], &*symbols, &*patterns, &*brushes, fixed[1], fixed[2]];
@@ -955,7 +970,8 @@ pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd:
     // All representability/validation errors precede incoming or destination mutation.
     let plan = if fonts.is_empty() && !undefined_clash { None } else { Some(plan_import(fonts, families, dimension_families, dst, cmd)?) };
     let RasterInks { aliases, images: renamed_images } = placed_raster_inks(dst, src, &used, cmd)?;
-    let mut images = names(&used.images, |key| src.images.get(key), |key| dst.images.get(key), |a, b| a == b, |key| dst.images.contains_key(key));
+    let [src_images, dst_images] = [src, &*dst].map(|d| Definitions::new(d.images.iter().map(|(key, blob)| (key.as_str(), blob))));
+    let mut images = names(listed(&used.images), &src_images, &dst_images, |a, b| a == b);
     images.retain(|key, _| used.original_images.contains(key) || !renamed_images.contains_key(key.as_str()));
     let rasters = map_renamed_raster_keys(dst, src, &renamed_images, &images, cmd)?;
 
@@ -970,22 +986,12 @@ pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd:
 
     // Symbol and pattern art copied in takes ids of `dst`, so their art is compared by what it
     // draws: placing the same file again shares what the first placement brought.
-    let (src_symbols, dst_symbols) = (by_name(&src.symbols, |s| &s.name), by_name(&dst.symbols, |s| &s.name));
-    let mut symbols = names(
-        &used.symbols,
-        |n| src_symbols.get(n).copied(),
-        |n| dst_symbols.get(n).copied(),
-        |a, b| same_symbol(dst, a, b) && SymbolOptions::of(dst, &a.name) == SymbolOptions::of(src, &b.name),
-        |c| dst_symbols.contains_key(c),
-    );
-    let (src_patterns, dst_patterns) = (by_name(&src.patterns, |p| &p.name), by_name(&dst.patterns, |p| &p.name));
-    let mut patterns = names(
-        &used.patterns,
-        |n| src_patterns.get(n).copied(),
-        |n| dst_patterns.get(n).copied(),
-        |a, b| same_pattern(dst, a, b),
-        |c| dst_patterns.contains_key(c),
-    );
+    let [src_symbols, dst_symbols] = [src, &*dst].map(|d| Definitions::new(d.symbols.iter().map(|s| (s.name.as_str(), s))));
+    let mut symbols = names(listed(&used.symbols), &src_symbols, &dst_symbols, |a, b| {
+        same_symbol(dst, a, b) && SymbolOptions::of(dst, &a.name) == SymbolOptions::of(src, &b.name)
+    });
+    let [src_patterns, dst_patterns] = [src, &*dst].map(|d| Definitions::new(d.patterns.iter().map(|p| (p.name.as_str(), p))));
+    let mut patterns = names(listed(&used.patterns), &src_patterns, &dst_patterns, |a, b| same_pattern(dst, a, b));
     // An incoming raster plate can carry a swatch under an alias. Other conflicting swatches
     // leave their linked colors as unlinked colors.
     let swatches: Renames = used
@@ -1021,14 +1027,8 @@ pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd:
         any
     };
     let mut dst_brushes = vectorcraft_brush::library(dst);
-    let (src_brush_names, dst_brush_names) = (by_name(&src_brushes, |b| &b.name), by_name(&dst_brushes, |b| &b.name));
-    let mut brushes = names(
-        &used.brushes,
-        |n| src_brush_names.get(n).map(|b| (*b, moves_art(b))),
-        |n| dst_brush_names.get(n).map(|b| (*b, false)),
-        |a, b| a == b,
-        |c| dst_brush_names.contains_key(c),
-    );
+    let [src_named_brushes, dst_named_brushes] = [&src_brushes, &dst_brushes].map(|list| Definitions::new(list.iter().map(|b| (b.name.as_str(), b))));
+    let mut brushes = names(listed(&used.brushes), &src_named_brushes, &dst_named_brushes, |a, b| a == b && !moves_art(b));
     // Likewise a symbol, pattern or brush whose art uses a resource that moves isn't the
     // document's of that name: it is copied under a free name, which can move what uses it in turn.
     loop {
@@ -1045,9 +1045,9 @@ pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd:
         if sym.is_empty() && pat.is_empty() && bru.is_empty() {
             break;
         }
-        unshare(&mut symbols, &sym, &used.symbols, |c| dst_symbols.contains_key(c));
-        unshare(&mut patterns, &pat, &used.patterns, |c| dst_patterns.contains_key(c));
-        unshare(&mut brushes, &bru, &used.brushes, |c| dst_brush_names.contains_key(c));
+        unshare(&mut symbols, &sym, listed(&used.symbols), &dst_symbols);
+        unshare(&mut patterns, &pat, listed(&used.patterns), &dst_patterns);
+        unshare(&mut brushes, &bru, listed(&used.brushes), &dst_named_brushes);
     }
 
     if aliased || !rasters.is_empty() || symbols.values().any(|(_, copy)| *copy) {
@@ -1055,7 +1055,7 @@ pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd:
             dst,
             src,
             &src_brushes,
-            &dst_brushes,
+            (&dst_symbols, &dst_patterns, &dst_named_brushes),
             &used,
             [&images, &swatches, &rasters],
             [&mut symbols, &mut patterns, &mut brushes],
@@ -1683,8 +1683,8 @@ mod naming_tests {
             [("Star", 0), ("Star 10", 1), ("Star 3", 1), ("Star 3", 2), ("Star 2", 3), ("Star 04", 4), ("Star x", 4), ("Star 1", 4), ("Star 3 2", 5)];
         let used = ["Star".to_string(), "Star 2".to_string(), "Star 3".to_string()];
         let find = |used: &[String], base: &str, look: i32| {
-            let held = Held::new(&definitions, used, |(name, _)| name);
-            matching_name(base, &held, |(_, other)| *other == look)
+            let definitions = Definitions::new(definitions.iter().map(|(name, other)| (*name, other)));
+            matching_name(base, &Held::new(&definitions, used.iter()), |other| *other == look)
         };
         assert_eq!(find(&used, "Star", 0).as_deref(), Some("Star"));
         assert_eq!(find(&used, "Star", 1).as_deref(), Some("Star 10"));
