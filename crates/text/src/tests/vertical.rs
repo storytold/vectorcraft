@@ -357,6 +357,7 @@ fn on_a_downward_vertical_path_glyphs_sit_where_vertical_point_type_sets_them() 
             run("L", CharStyle { h_scale: 150.0, ..plain.clone() }),
             run("L", CharStyle { baseline_shift: 3.0, ..plain.clone() }),
             run("q\u{301}x", CharStyle { standard_vertical_roman: true, ..plain.clone() }),
+            run("§§", CharStyle { v_scale: 60.0, tracking: 100.0, aki_left: 50.0, ..plain.clone() }),
             run("§", plain),
         ]
     };
@@ -667,8 +668,190 @@ fn tracking_spaces_upright_marks_without_moving_them_off_the_centre_line() {
     assert!((step - 24.0).abs() < 1e-6, "one em plus 200/1000 em of tracking: {step}");
 }
 
-/// Vertical type keeps its tracking in thousandths of the em itself at any Horizontal Scale
-/// (`spacing_scale`): its advances down the column don't all take the scale.
+/// The distance from each upright letter of "HHHH" in style `st` to the next, down the column.
+fn upright_steps(db: &FontDb, st: CharStyle) -> [f64; 3] {
+    let l = layout(db, &vertical_styled("HHHH", CharStyle { standard_vertical_roman: true, ..st }));
+    [0, 1, 2].map(|i| ink(&l, i + 1).center().y - ink(&l, i).center().y)
+}
+
+/// Letters standing upright in vertical type follow each other by their height: an em at the
+/// Vertical Scale and the tracking in that same em, at any Horizontal Scale. Tracking closer than
+/// the letters are wide leaves them their cells.
+#[test]
+fn upright_letters_are_spaced_by_their_vertical_scale() {
+    for (h_scale, v_scale, tracking, want) in [
+        (100.0, 100.0, 0.0, 100.0),
+        (50.0, 100.0, 0.0, 100.0),
+        (200.0, 100.0, 0.0, 100.0),
+        (100.0, 50.0, 0.0, 50.0),
+        (100.0, 250.0, 0.0, 250.0),
+        (50.0, 100.0, -50.0, 95.0),
+        (100.0, 50.0, -50.0, 47.5),
+        (100.0, 50.0, 200.0, 60.0),
+        (100.0, 100.0, -800.0, 20.0),
+        (100.0, 50.0, -800.0, 10.0),
+    ] {
+        let steps = upright_steps(FontDb::global(), CharStyle { size: 100.0, h_scale, v_scale, tracking, ..CharStyle::default() });
+        for step in steps {
+            assert!((step - want).abs() < 1e-6, "{h_scale}% wide, {v_scale}% high, tracking {tracking}: {steps:?}, not {want}");
+        }
+    }
+}
+
+/// A scaled upright letter is drawn as the plain one is, scaled about its place: across the column
+/// from the column's center line by the Horizontal Scale, and down it from its cell's top by the
+/// Vertical Scale. A superscript stays in its own shorter cell the same way.
+#[test]
+fn a_scaled_upright_letter_keeps_its_place_in_its_cell() {
+    use vectorcraft_doc::{CharPosition, ScriptMetrics};
+    let text = "Hx§Å";
+    let lay = |st: CharStyle| layout(FontDb::global(), &vertical_styled(text, CharStyle { size: 20.0, standard_vertical_roman: true, ..st }));
+    let plain = lay(CharStyle::default());
+    assert_eq!(plain.glyphs.len(), 4);
+    assert_own_cells(&plain, text, 0.5);
+    let below = |l: &TextLayout, i: usize| (ink(l, i).y0 - l.glyphs[i].origin.y, ink(l, i).y1 - l.glyphs[i].origin.y);
+    for (h_scale, v_scale) in [(50.0, 100.0), (250.0, 100.0), (100.0, 50.0), (100.0, 250.0), (60.0, 150.0)] {
+        let scaled = lay(CharStyle { h_scale, v_scale, ..CharStyle::default() });
+        let (h, v) = (h_scale / 100.0, v_scale / 100.0);
+        for i in 0..plain.glyphs.len() {
+            let (p, s) = (ink(&plain, i), ink(&scaled, i));
+            assert!((s.x0 - p.x0 * h).abs() < 1e-6 && (s.x1 - p.x1 * h).abs() < 1e-6, "{h_scale}×{v_scale}, glyph {i} across: {p:?} {s:?}");
+            let (p, s) = (below(&plain, i), below(&scaled, i));
+            assert!((s.0 - p.0 * v).abs() < 1e-6 && (s.1 - p.1 * v).abs() < 1e-6, "{h_scale}×{v_scale}, glyph {i} down: {p:?} {s:?}");
+        }
+    }
+    let metrics = ScriptMetrics { size: 50.0, ..ScriptMetrics::DEFAULT };
+    let small = lay(CharStyle { position: CharPosition::Superscript(metrics), ..CharStyle::default() });
+    for i in 0..plain.glyphs.len() {
+        let (p, s) = (below(&plain, i), below(&small, i));
+        assert!((s.0 - p.0 * 0.5).abs() < 1e-6 && (s.1 - p.1 * 0.5).abs() < 1e-6, "superscript glyph {i} down: {p:?} {s:?}");
+    }
+}
+
+/// Every space an upright letter takes along the column is in the em at its Vertical Scale: manual
+/// kerning, the space before the column's first character and Insert Aki on both sides of it. A
+/// letter lying on its side keeps its spacing in the unscaled em.
+#[test]
+fn an_upright_letters_kerning_and_aki_take_its_vertical_scale() {
+    let base = CharStyle { size: 100.0, v_scale: 50.0, ..CharStyle::default() };
+    let spaced = CharStyle { tracking: 20.0, kerning: Some(200.0), kerning_before: 300.0, aki_left: 100.0, aki_right: 40.0, ..base.clone() };
+    let unkerned = CharStyle { kerning: Some(0.0), ..base };
+    for (upright, em) in [(true, 50.0), (false, 100.0)] {
+        let lay = |st: &CharStyle| layout(FontDb::global(), &vertical_styled("HH", CharStyle { standard_vertical_roman: upright, ..st.clone() }));
+        let (plain, l) = (lay(&unkerned), lay(&spaced));
+        assert_eq!(plain.glyphs.iter().map(|g| g.upright).collect::<Vec<_>>(), [upright; 2]);
+        let more = l.glyphs[0].advance - plain.glyphs[0].advance;
+        assert!((more - 0.66 * em).abs() < 1e-6, "upright {upright}: {more}");
+        let moved = ink(&l, 0).y0 - ink(&plain, 0).y0;
+        assert!((moved - 0.4 * em).abs() < 1e-6, "upright {upright}: the space before the letter: {moved}");
+    }
+}
+
+/// The font's own pair kerning between upright letters follows their Vertical Scale too, and not
+/// their Horizontal Scale.
+#[test]
+fn upright_pair_kerning_takes_the_vertical_scale() {
+    use crate::test_fonts::{PAIR_KERNING_FAMILY, pair_kerning_font};
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(pair_kerning_font().unwrap());
+    let pair = |h_scale: f64, v_scale: f64| {
+        let st = CharStyle {
+            font_family: PAIR_KERNING_FAMILY.into(),
+            size: 100.0,
+            h_scale,
+            v_scale,
+            standard_vertical_roman: true,
+            ..CharStyle::default()
+        };
+        let advance = |st: CharStyle| layout(&db, &vertical_styled("AV", st)).glyphs[0].advance;
+        advance(st.clone()) - advance(CharStyle { kerning: Some(0.0), ..st })
+    };
+    let plain = pair(100.0, 100.0);
+    assert!(plain < -1.0, "the font closes A-V up: {plain}");
+    for (h_scale, v_scale) in [(50.0, 100.0), (100.0, 50.0), (200.0, 150.0)] {
+        let scaled = pair(h_scale, v_scale);
+        assert!((scaled - plain * v_scale / 100.0).abs() < 1e-3, "{h_scale}% wide, {v_scale}% high: {scaled}, {plain} unscaled");
+    }
+}
+
+/// An upright character marked Tate-chu-yoko takes the block's one em of the column at any scale,
+/// not a cell of its own on top of it.
+#[test]
+fn an_upright_character_in_a_tate_chu_yoko_block_takes_the_blocks_em() {
+    for (h_scale, v_scale) in [(100.0, 100.0), (50.0, 100.0), (100.0, 50.0)] {
+        let st = CharStyle { size: 20.0, h_scale, v_scale, tate_chu_yoko: true, ..CharStyle::default() };
+        let l = layout(FontDb::global(), &vertical_styled("§", st));
+        assert!((l.glyphs[0].advance - 20.0).abs() < 1e-6 && !l.glyphs[0].upright, "{h_scale}×{v_scale}: {}", l.glyphs[0].advance);
+        assert!(ink(&l, 0).center().x.abs() < 1.5, "centered on the column: {:?}", ink(&l, 0));
+    }
+}
+
+/// In a font with vertical metrics, whose cells took the Vertical Scale already, the tracking takes
+/// it as well.
+#[test]
+fn tracking_takes_the_vertical_scale_with_the_fonts_vertical_metrics() {
+    use crate::test_fonts::{VERTICAL_FAMILY, vertical_font};
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(vertical_font(true).unwrap());
+    let st = CharStyle { size: 100.0, v_scale: 50.0, tracking: 100.0, font_family: VERTICAL_FAMILY.into(), ..CharStyle::default() };
+    let steps = upright_steps(&db, st);
+    for step in steps {
+        assert!((step - 55.0).abs() < 0.01, "one em and 100/1000 of it at 50%: {steps:?}");
+    }
+}
+
+/// A hyphen drawn at a break between upright letters stands in a cell of its own like them, at the
+/// Vertical Scale and on the column's center line.
+#[test]
+fn a_hyphen_between_upright_letters_stands_in_its_own_cell() {
+    let st = CharStyle { size: 20.0, v_scale: 50.0, standard_vertical_roman: true, ..CharStyle::default() };
+    let mut t = vertical_styled("HH\u{AD}HH", st);
+    // Three 10 pt cells fit in the 35 pt column, and four don't.
+    t.kind = TextKind::Area { frame: PathData::from_bezpath(&Rect::new(0.0, 0.0, 200.0, 35.0).to_path(0.1)) };
+    let l = layout(FontDb::global(), &t);
+    assert_eq!(l.lines.len(), 2, "{:?}", l.lines);
+    let hyphen = l.glyphs.iter().position(|g| g.len == 0).expect("a hyphen at the break");
+    assert!((l.glyphs[hyphen].advance - 10.0).abs() < 1e-6 && l.glyphs[hyphen].upright, "{:?}", l.glyphs[hyphen].advance);
+    let (h, mark) = (ink(&l, 1), ink(&l, hyphen));
+    assert!((h.center().x - mark.center().x).abs() < 0.5, "on the center line: {h:?} {mark:?}");
+    assert!(mark.width() > mark.height() && mark.y0 > h.y1, "upright, below the H: {h:?} {mark:?}");
+}
+
+/// A character set as two upright letters (ß in All Caps) takes its length down the column from the
+/// Vertical Scale alone, both letters included.
+#[test]
+fn an_upright_character_of_two_letters_is_as_long_as_its_vertical_scale_makes_it() {
+    let length = |h_scale: f64, v_scale: f64| {
+        let st = CharStyle { size: 20.0, h_scale, v_scale, all_caps: true, standard_vertical_roman: true, ..CharStyle::default() };
+        let l = layout(FontDb::global(), &vertical_styled("ß", st));
+        assert_eq!(l.glyphs.len(), 2, "ß is set as SS");
+        l.glyphs.iter().map(|g| g.advance).sum::<f64>()
+    };
+    let plain = length(100.0, 100.0);
+    assert!(plain > 20.0, "a 20 pt cell and the second letter: {plain}");
+    assert!((length(50.0, 100.0) - plain).abs() < 1e-6, "{plain}");
+    assert!((length(100.0, 50.0) - plain * 0.5).abs() < 1e-6, "{plain}");
+}
+
+/// A combining mark shares its letter's cell, tracked or not: only the letter has one of its own.
+#[test]
+fn a_tracked_combining_mark_has_no_cell_of_its_own() {
+    let path = TextKind::OnPath { path: PathData::from_bezpath(&kurbo::Line::new((0.0, 0.0), (0.0, 500.0)).to_path(0.1)), start: 0.0, end: None };
+    for kind in [TextKind::Point, path] {
+        let st = CharStyle { size: 20.0, v_scale: 50.0, tracking: 200.0, standard_vertical_roman: true, ..CharStyle::default() };
+        let mut t = vertical_styled("q\u{301}x", st);
+        t.kind = kind;
+        let l = layout(FontDb::global(), &t);
+        assert_eq!(l.glyphs.iter().map(|g| g.upright).collect::<Vec<_>>(), [true, false, true]);
+        assert!(l.glyphs[1].width.abs() < 1e-6, "the mark's own width: {}", l.glyphs[1].width);
+        // The 10 pt cell and 200/1000 of its em.
+        let cluster = l.glyphs[0].advance + l.glyphs[1].advance;
+        assert!((cluster - 12.0).abs() < 1e-6, "{cluster}");
+    }
+}
+
+/// Upright characters keep their tracking at any Horizontal Scale, which draws them across the
+/// column: it is in the em at their Vertical Scale (`upright_spacing_scale`), 100% here.
 #[test]
 fn vertical_tracking_keeps_the_em_at_any_horizontal_scale() {
     let step = |h_scale: f64, tracking: f64| {
@@ -1061,6 +1244,15 @@ fn an_upright_cff2_glyph_takes_its_origin_from_its_top_at_the_instance() {
     }
 }
 
+/// Whether no font draws full-width Japanese, from the advance of such a character in 20-point type.
+/// The test's log says so. The Japanese faces of craft-fonts are full width.
+pub(super) fn no_full_width_japanese_fonts(advance: f64) -> bool {
+    let missing = (advance - 20.0).abs() > 2.0;
+    // Without the faces of craft-fonts, `japanese_fonts` prints the reason.
+    assert!(!missing || !super::japanese_fonts(), "a Japanese character of the craft-fonts faces is {advance} wide in 20-point type");
+    missing
+}
+
 /// Mojikumi (JLREQ 3.1): with Line-end Punctuation Half Width, a closing mark ending a line is set
 /// half width, a closing mark followed by punctuation loses the space after it, and an opening
 /// bracket after another loses the space before it; vertical type the same way down the column.
@@ -1076,8 +1268,8 @@ fn mojikumi_halves_line_end_and_consecutive_punctuation() {
         layout(FontDb::global(), &t)
     };
     let solid = lay("一。", Mojikumi::None, false);
-    if (solid.glyphs[1].advance - 20.0).abs() > 2.0 {
-        return; // no font with full-width punctuation here
+    if no_full_width_japanese_fonts(solid.glyphs[1].advance) {
+        return;
     }
     for vertical_type in [false, true] {
         let adv = |text: &str, m| lay(text, m, vertical_type).glyphs.iter().map(|g| g.advance).collect::<Vec<_>>();
@@ -1116,8 +1308,8 @@ fn mojikumi_spaces_japanese_from_latin_by_a_quarter_em() {
         t.para.mojikumi = m;
         layout(FontDb::global(), &t)
     };
-    if (lay("雅", Mojikumi::None, false).glyphs[0].advance - 20.0).abs() > 2.0 {
-        return; // no font with full-width Japanese here
+    if no_full_width_japanese_fonts(lay("雅", Mojikumi::None, false).glyphs[0].advance) {
+        return;
     }
     for vertical_type in [false, true] {
         let extra = |text: &str| -> Vec<f64> {
@@ -1256,8 +1448,8 @@ fn mojikumi_sets_an_opening_bracket_flush_at_the_start_of_a_wrapped_line() {
         t.kind = TextKind::Area { frame: PathData::from_bezpath(&frame.to_path(0.1)) };
         layout(FontDb::global(), &t)
     };
-    if (lay("一「", Mojikumi::None, false).glyphs[1].advance - 20.0).abs() > 2.0 {
-        return; // no font with full-width punctuation here
+    if no_full_width_japanese_fonts(lay("一「", Mojikumi::None, false).glyphs[1].advance) {
+        return;
     }
     for vertical_type in [false, true] {
         let along = |r: Rect| if vertical_type { r.y0 } else { r.x0 };
@@ -1717,8 +1909,8 @@ fn burasagari_hangs_a_comma_or_full_stop_outside_the_line() {
         t.kind = TextKind::Area { frame: PathData::from_bezpath(&frame.to_path(0.1)) };
         layout(FontDb::global(), &t)
     };
-    if (lay("一、二", Burasagari::None, false).glyphs[1].advance - 20.0).abs() > 2.0 {
-        return; // no font with full-width punctuation here
+    if no_full_width_japanese_fonts(lay("一、二", Burasagari::None, false).glyphs[1].advance) {
+        return;
     }
     let advances = |l: &TextLayout, n: usize| l.glyphs.iter().take(n).map(|g| (g.advance * 100.0).round() / 100.0).collect::<Vec<_>>();
     for vertical_type in [false, true] {
@@ -1774,8 +1966,8 @@ fn kinsoku_set_decides_whether_a_small_kana_may_start_a_line() {
         t.kind = TextKind::Area { frame: PathData::from_bezpath(&frame.to_path(0.1)) };
         layout(FontDb::global(), &t)
     };
-    if (lay("雅", Kinsoku::Hard, false).glyphs[0].advance - 20.0).abs() > 2.0 {
-        return; // no font with full-width Japanese here
+    if no_full_width_japanese_fonts(lay("雅", Kinsoku::Hard, false).glyphs[0].advance) {
+        return;
     }
     for vertical_type in [false, true] {
         let lines = |k| lay("あカッ", k, vertical_type).glyphs.iter().map(|g| g.line).collect::<Vec<_>>();
@@ -1807,8 +1999,8 @@ fn kinsoku_shori_type_pushes_a_closing_bracket_in_or_out() {
         t.kind = TextKind::Area { frame: PathData::from_bezpath(&frame.to_path(0.1)) };
         layout(FontDb::global(), &t)
     };
-    if (lay(KinsokuShoriType::PushOutOnly, Justify::Left, false).glyphs[0].advance - 20.0).abs() > 2.0 {
-        return; // no font with full-width Japanese here
+    if no_full_width_japanese_fonts(lay(KinsokuShoriType::PushOutOnly, Justify::Left, false).glyphs[0].advance) {
+        return;
     }
     for vertical_type in [false, true] {
         let lines = |ty| lay(ty, Justify::Left, vertical_type).glyphs.iter().map(|g| g.line).collect::<Vec<_>>();
