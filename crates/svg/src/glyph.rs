@@ -85,11 +85,18 @@ fn glyph_art_with(document: &[u8], gid: u32, upem: f64, fill: Color, stroke: Opt
     Some((own_art(&art, &doc)?, coloured))
 }
 
-/// `text` with `new` in place of `keyword` (in lowercase), in any case.
+/// SVG `text` with `new` in place of the value `keyword` (in lowercase), in any case: not in a longer
+/// name (`data-context-fill`), nor the name of an attribute.
 fn replace_keyword(text: &str, keyword: &str, new: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut last = 0;
-    for (at, _) in text.to_ascii_lowercase().match_indices(keyword) {
+    let in_name = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_');
+    let is_value = |at: usize| {
+        let before = text.get(..at).and_then(|s| s.chars().next_back());
+        let after = text.get(at + keyword.len()..).unwrap_or_default();
+        !before.is_some_and(in_name) && !after.starts_with(in_name) && !after.trim_start().starts_with('=')
+    };
+    for (at, _) in text.to_ascii_lowercase().match_indices(keyword).filter(|(at, _)| is_value(*at)) {
         out.push_str(text.get(last..at).unwrap_or_default());
         out.push_str(new);
         last = at + keyword.len();

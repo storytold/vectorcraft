@@ -168,6 +168,21 @@ fn an_unreadable_current_color_is_named_only_where_it_paints() {
     let lone = |fill: &str| open(&body(fill).replace("color:#f00;", "")).1;
     assert_eq!(lone("currentColor"), ["colors that can't be read were left out: lab(1 2 3)"]);
     assert!(lone("#00f").is_empty());
+    // Also through a rule, a `color` that passes its parent's on, and a shadow that names no color.
+    for inside in [
+        r##"<style>path:first-child{fill:currentColor}</style><g><path d="M0 0h9v9z"/></g>"##,
+        r##"<path d="M0 0h9v9z" color="currentColor" fill="currentColor"/>"##,
+        r##"<path d="M0 0h9v9z" fill="#00f" style="filter:drop-shadow(2px 2px 2px)"/>"##,
+    ] {
+        let (_, warnings) = open(&format!(r##"<g color="lab(1 2 3)">{inside}</g>"##));
+        assert!(warnings.iter().any(|w| w.contains("lab(1 2 3)")), "{inside}: {warnings:?}");
+    }
+}
+
+#[test]
+fn an_unset_color_leaves_a_later_one_of_the_element_in_place() {
+    let (doc, _) = open(r##"<g style="fill:#f00!important"><path id="p" d="M0 0h9v9z" style="fill:unset;fill:#00f"/></g>"##);
+    assert_eq!(fill(&doc, "p"), rgb(0, 0, 255));
 }
 
 #[test]

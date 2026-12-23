@@ -212,30 +212,52 @@ fn segments(css: &str) -> Vec<(Range<usize>, Option<char>)> {
     out
 }
 
+/// The declaration of a color in `text`: its property ([`COLORS`]), value and importance.
+fn declaration(text: &str) -> Option<(String, String, bool)> {
+    let name = |s: &str| s.split_once(':').is_some_and(|(k, _)| COLORS.iter().any(|c| c.eq_ignore_ascii_case(k.trim())));
+    let is_color = if text.contains("/*") { name(&strip_comments(text)) } else { name(text) };
+    parse_decls(text).into_iter().next().filter(|_| is_color)
+}
+
 /// `css` (a style sheet, or a `style` attribute) without the declarations of colors that `reading`
 /// says can't be read, and with the others written as it says. `None` when it has nothing to
 /// change.
 fn readable_css(css: &str, reading: impl Fn(&str, &str) -> Reading) -> Option<String> {
-    let mut out = String::new();
-    let mut from = 0;
-    for (range, end) in segments(css) {
-        let Some(text) = css.get(range.clone()).filter(|_| end != Some('{')) else { continue };
-        let name = |s: &str| s.split_once(':').is_some_and(|(k, _)| COLORS.iter().any(|c| c.eq_ignore_ascii_case(k.trim())));
-        if !(if text.contains("/*") { name(&strip_comments(text)) } else { name(text) }) {
-            continue;
+    // What replaces each declaration, from the last back.
+    let mut edits: Vec<(Range<usize>, String)> = vec![];
+    // The properties a later declaration of the block sets.
+    let mut later = HashSet::new();
+    for (range, end) in segments(css).into_iter().rev() {
+        if end != Some(';') {
+            later.clear();
         }
-        let Some((prop, value, important)) = parse_decls(text).into_iter().next() else { continue };
+        let Some(text) = css.get(range.clone()).filter(|_| end != Some('{')) else { continue };
+        let Some((prop, value, important)) = declaration(text) else { continue };
         let new = match reading(&prop, &value) {
-            Reading::Kept => continue,
-            Reading::As(v) => format!("{prop}:{v}{}", if important { "!important" } else { "" }),
             Reading::Unread => String::new(),
+            // One overridden goes too: usvg would take the importance of the parent's color with
+            // `inherit`, over the later one.
+            Reading::As(v) if v == "inherit" && !important && later.contains(&prop) => String::new(),
+            Reading::As(v) => format!("{prop}:{v}{}", if important { "!important" } else { "" }),
+            Reading::Kept => {
+                later.insert(prop);
+                continue;
+            }
         };
         // The `;` of a declaration removed goes with it.
         let past = if new.is_empty() && end == Some(';') { range.end + 1 } else { range.end };
         let lead = text.len() - text.trim_start().len();
-        out.push_str(css.get(from..range.start + lead)?);
+        if !new.is_empty() {
+            later.insert(prop);
+        }
+        edits.push((range.start + lead..past, new));
+    }
+    let mut out = String::new();
+    let mut from = 0;
+    for (range, new) in edits.into_iter().rev() {
+        out.push_str(css.get(from..range.start)?);
         out.push_str(&new);
-        from = past;
+        from = range.end;
     }
     if from == 0 {
         return None;
@@ -482,8 +504,9 @@ impl Unread {
     /// element has no other color in `after`, what [`readable`] made of `before`.
     pub(super) fn find(&mut self, before: &roxmltree::Document, after: &roxmltree::Document) {
         let (was, now) = (Styles::new(before), Styles::new(after));
-        // `color` only paints where something is `currentColor`.
-        let current = after.input_text().contains("currentColor");
+        // `color` paints where something is `currentColor`, and a `drop-shadow()` that names none. Which
+        // elements those are isn't asked: a rule usvg matches and `Styles` doesn't may say so.
+        let current = ["currentcolor", "drop-shadow"].iter().any(|k| after.input_text().to_ascii_lowercase().contains(k));
         let servers = servers(before);
         // A sheet that is all removed leaves no text: only the elements of the two pair up.
         let elements = before.descendants().filter(XNode::is_element).zip(after.descendants().filter(XNode::is_element));
@@ -568,6 +591,11 @@ mod tests {
         assert_eq!(css("fill:#f00;fill:color(display-p3 1 0 0);opacity:.5").as_deref(), Some("fill:#f00;opacity:.5"));
         assert_eq!(css("fill:red; FILL : lab(1 2 3) !important").as_deref(), Some("fill:red; "));
         assert_eq!(css("stroke:rgba(0,0,0,50%)!important").as_deref(), Some("stroke:#00000080!important"));
+        // An `inherit` a later declaration of the block overrides goes too.
+        assert_eq!(css("fill:unset;stroke:unset;fill:#00f").as_deref(), Some("stroke:inherit;fill:#00f"));
+        assert_eq!(css("fill:unset!important;fill:#00f").as_deref(), Some("fill:inherit!important;fill:#00f"));
+        assert_eq!(css("fill:unset;fill:lab(1 2 3)").as_deref(), Some("fill:inherit;"));
+        assert_eq!(css(".a{fill:unset}.b{fill:#00f}").as_deref(), Some(".a{fill:inherit}.b{fill:#00f}"));
         // Comments, strings, parentheses and selectors are no declarations.
         assert_eq!(css("/* ; */fill/**/:/*}*/lab(1 2 3);x:y").as_deref(), Some("x:y"));
         assert_eq!(css("fill:url(\"a;fill:lab()\");font-family:';fill:lab()'"), None);

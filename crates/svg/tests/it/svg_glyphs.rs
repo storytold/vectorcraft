@@ -61,7 +61,9 @@ fn current_color_and_context_colours_are_the_texts() {
     let plain = r##"<svg xmlns="http://www.w3.org/2000/svg"><g id="glyph1"><path fill="#f00" d="M0 0h5v-5z"/></g></svg>"##;
     assert!(!glyph_art(plain.as_bytes(), 1, 1000.0, BLUE, None).unwrap().1, "a document in its own colours");
     for keyword in ["CURRENTCOLOR", "Context-Fill"] {
-        let (art, coloured) = glyph_art(plain.replace("#f00", keyword).as_bytes(), 1, 1000.0, BLUE, None).unwrap();
+        // Only a value is the keyword, not an attribute's name.
+        let doc = plain.replace("fill=\"#f00\"", &format!(r#"data-CONTEXT-FILL="x" Context-Fill = "y" fill="{keyword}""#));
+        let (art, coloured) = glyph_art(doc.as_bytes(), 1, 1000.0, BLUE, None).unwrap();
         assert!(coloured && fills(&art).contains(&Paint::solid(BLUE)), "{keyword}: {:?}", fills(&art));
     }
 }
