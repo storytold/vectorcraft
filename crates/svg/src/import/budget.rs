@@ -103,7 +103,7 @@ const RESET_VALUE: u64 = 6;
 /// The longhands a `font` shorthand sets from its own text.
 const FONT_PARTS: u64 = 6;
 
-const XLINK_NS: &str = "http://www.w3.org/1999/xlink";
+pub(super) const XLINK_NS: &str = "http://www.w3.org/1999/xlink";
 
 /// The elements usvg reads (`EId` in usvg's `parser/svgtree/names.rs`); it skips the others with
 /// everything inside them.

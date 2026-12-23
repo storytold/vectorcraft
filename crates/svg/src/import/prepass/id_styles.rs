@@ -66,11 +66,14 @@ pub(in crate::import) fn root_geometry_style(xml: &roxmltree::Document) -> Resul
     Ok(out)
 }
 
-pub(super) fn preserve_matches(svg: &str, xml: &roxmltree::Document, edits: &mut Edits, warnings: &mut Vec<String>) -> Result<(), SvgError> {
-    preserve_with_limit(svg, xml, edits, warnings, usize::try_from(crate::MAX_SVGZ).unwrap_or(usize::MAX))
-}
+/// The warning when [`preserve_matches`] leaves the style sheet as it is.
+pub(in crate::import) const SHEET_TOO_LARGE: &str =
+    "the style sheet is too large to match against every element: attribute selectors may not apply to linked objects";
 
-fn preserve_with_limit(
+/// Write what the style sheets of `xml` (the text `svg`) set on each element into its `style`, and
+/// take the sheets out, so that attributes written by `edits` don't change what their selectors
+/// match. The styles written take at most `remaining` bytes.
+pub(in crate::import) fn preserve_matches(
     svg: &str,
     xml: &roxmltree::Document,
     edits: &mut Edits,
@@ -86,7 +89,7 @@ fn preserve_with_limit(
     let element_count = xml.descendants().filter(XNode::is_element).count();
     // Too much matching: the file opens without this pass (nothing is edited yet), as it did before it.
     if element_count.checked_mul(sheet.rules.len()).is_none_or(|work| work > 1_000_000) {
-        warnings.push("the style sheet is too large to match against every element: attribute selectors may not apply to linked objects".into());
+        warnings.push(SHEET_TOO_LARGE.into());
         return Ok(());
     }
     for node in xml.descendants().filter(XNode::is_element) {
@@ -125,8 +128,8 @@ mod tests {
     fn expanded_styles_are_bounded() {
         let svg = r#"<svg xmlns="http://www.w3.org/2000/svg"><style>circle {fill:red}</style><circle/><circle/></svg>"#;
         let xml = roxmltree::Document::parse(svg).unwrap();
-        assert!(matches!(preserve_with_limit(svg, &xml, &mut Edits::default(), &mut vec![], 1), Err(SvgError::TooBig(_))));
-        assert!(preserve_with_limit(svg, &xml, &mut Edits::default(), &mut vec![], 64).is_ok());
+        assert!(matches!(preserve_matches(svg, &xml, &mut Edits::default(), &mut vec![], 1), Err(SvgError::TooBig(_))));
+        assert!(preserve_matches(svg, &xml, &mut Edits::default(), &mut vec![], 64).is_ok());
     }
 
     #[test]
@@ -136,7 +139,7 @@ mod tests {
         let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg"><style>{rules}</style>{elements}</svg>"#);
         let xml = roxmltree::Document::parse(&svg).unwrap();
         let (mut edits, mut warnings) = (Edits::default(), vec![]);
-        assert!(preserve_matches(&svg, &xml, &mut edits, &mut warnings).is_ok(), "the file still opens");
+        assert!(preserve_matches(&svg, &xml, &mut edits, &mut warnings, usize::MAX).is_ok(), "the file still opens");
         assert!(edits.list.is_empty() && edits.styles.is_empty(), "nothing is edited");
         assert_eq!(warnings.len(), 1, "{warnings:?}");
     }
@@ -146,7 +149,7 @@ mod tests {
         let svg = r#"<svg xmlns="http://www.w3.org/2000/svg"><style>circle[id]{fill:red}<!-- -->text{font-size:30px}</style><text>x</text></svg>"#;
         let xml = roxmltree::Document::parse(svg).unwrap();
         let mut edits = Edits::default();
-        preserve_matches(svg, &xml, &mut edits, &mut vec![]).unwrap();
+        preserve_matches(svg, &xml, &mut edits, &mut vec![], usize::MAX).unwrap();
         let output = edits.apply(svg);
         let xml = roxmltree::Document::parse(&output).unwrap();
         let text = xml.descendants().find(|n| n.has_tag_name("text")).unwrap();

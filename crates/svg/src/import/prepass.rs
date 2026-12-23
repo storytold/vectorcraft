@@ -6,7 +6,7 @@ use super::{
 };
 
 mod id_styles;
-pub(super) use id_styles::root_geometry_style;
+pub(super) use id_styles::{SHEET_TOO_LARGE, preserve_matches, root_geometry_style};
 
 /// What usvg would lose, found in the XML before it runs ([`prepass`]).
 #[derive(Default)]
@@ -303,18 +303,16 @@ pub(super) fn prepass<'s>(
     if !symbols.is_empty() && markers.contains('%') {
         edits.list.extend(symbol_units::rewrites(xml));
     }
-    if server_transforms {
-        server_transform::write_inherited(svg, xml, &mut edits);
-    }
+    let transform_named = server_transforms && server_transform::write_inherited(svg, xml, &mut edits);
     if css_transform {
         edits.list.extend(css_transform::rewrites(svg, xml));
     }
-    if attribute_selectors && !edits.ids.is_empty() {
+    if transform_named || (attribute_selectors && !edits.ids.is_empty()) {
         if elements().any(|n| matches!(n.tag_name().name(), "text" | "flowRoot")) {
             let text_edits = Edits { list: edits.list.clone(), styles: edits.styles.clone(), ..Default::default() };
             found.text_source = Some(text_edits.apply(svg).into_owned());
         }
-        id_styles::preserve_matches(svg, xml, &mut edits, &mut found.warnings)?;
+        preserve_matches(svg, xml, &mut edits, &mut found.warnings, usize::try_from(crate::MAX_SVGZ).unwrap_or(usize::MAX))?;
     }
     Ok((edits.apply(svg), found))
 }
