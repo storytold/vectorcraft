@@ -2976,6 +2976,29 @@ fn the_active_artboard_is_the_one_crop_area_active_names() {
     }
 }
 
+/// Editing data kept apart from its program takes the version that makes its crop areas artboards
+/// from the program's header, unless it has a creator line of its own.
+#[test]
+fn crop_areas_beside_a_program_go_by_its_version() {
+    let crops = "%_/Document :\n%_/Dictionary :\n%_/Array :\n%_(0 0 0 0 0 1 0 100 100 0) /String ,\n\
+                 %_(0 0 0 0 0 1 150 80 200 0) /String ,\n%_; (CropAreaArray) ,\n%_1 /Int (CropAreaActive) ,\n%_; /Recorded ,\n%_;\n";
+    let data = stream(&format!("{crops}{}", layer(&format!("{RED}{}f\n", rect_path(0.0, 0.0, 10.0, 10.0)))));
+    let boards = |own: &str, program: &str| {
+        let ps = format!("%!PS-Adobe-3.0\n{program}%%EndComments\n");
+        let data = data.replacen("%%Creator: test\n", own, 1);
+        let doc = super::read_beside(data.as_bytes(), true, ps.as_bytes(), false, NameEncoding::default()).unwrap().doc;
+        (doc.artboards.len(), doc.opened_artboard.and_then(|id| doc.artboards.iter().position(|a| a.id == id)))
+    };
+    let (v13, v14) = ("%%Creator: Some App 13.0\n", "%%Creator: Some App 14.0\n");
+    assert_eq!(boards("", v14), (2, Some(1)));
+    assert_eq!(boards("", v13), (1, None));
+    assert_eq!(boards("", ""), (1, None));
+    // The editing data's own creator line comes first, one that names no version too.
+    assert_eq!(boards(v14, v13), (2, Some(1)));
+    assert_eq!(boards(v13, v14), (1, None));
+    assert_eq!(boards("%%Creator: test\n", v14), (1, None));
+}
+
 /// The document data of artboards side by side, 100 points wide, each with the entries `extra`.
 fn boards_with(extra: &[&str]) -> String {
     let boards: String = extra

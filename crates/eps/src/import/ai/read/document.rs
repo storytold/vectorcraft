@@ -199,7 +199,7 @@ pub(crate) const LOOK_SLOT: &str = "\u{0}text:look";
 /// reads their names and keeps the notes on them.
 pub fn artboards(data: &[u8], names: &mut obj::Names) -> (Vec<(String, Rect)>, Option<usize>) {
     let mut from_start = obj::Names::new(names.encoding);
-    let found = artboards_read(data, &mut from_start);
+    let found = artboards_read(data, false, &mut from_start);
     if !found.0.is_empty() && found.1.is_some() {
         names.absorb(from_start);
         return found;
@@ -244,7 +244,9 @@ fn artboard_array_read(data: &[u8], names: &mut obj::Names) -> Option<ArtboardsR
         alone.extend_from_slice(active);
     }
     alone.extend_from_slice(b"\n%_; /NotRecorded ,\n%_;\n");
-    Some(artboards_read(&alone, names))
+    // The entry has no creator line: [`artboards_end`] gives crop areas only after checking the
+    // file's.
+    Some(artboards_read(&alone, true, names))
 }
 
 /// The key that ends the `ArtboardArray` entry of the editing data.
@@ -769,8 +771,11 @@ fn reader_aside(data: &[u8]) -> Reader<'_> {
 
 /// [`artboards`] as far as reading `data` from its start gets: those read before an error, and
 /// those of a `/Document` still open when it stopped (its art can be what stopped it).
-fn artboards_read(data: &[u8], names: &mut obj::Names) -> (Vec<(String, Rect)>, Option<usize>) {
+/// `crops_are_artboards`: whether crop areas count as artboards ([`crops_are_artboards`]) while no
+/// creator line in `data` says.
+fn artboards_read(data: &[u8], crops_are_artboards: bool, names: &mut obj::Names) -> ArtboardsRead {
     let mut r = reader_aside(data);
+    r.crops_are_artboards = crops_are_artboards;
     r.names = obj::Names::new(names.encoding);
     let _ = r.run();
     let open: Vec<Obj> = r.frames.iter().filter_map(|f| if let Kind::Obj(o) = &f.kind { Some((**o).clone()) } else { None }).collect();
@@ -2445,16 +2450,22 @@ mod tests {
         assert!(!crops_are_artboards(b"Some App 13.0.2"));
         assert!(crops_are_artboards(b"Some App 14.0.2"));
         // Read from the array alone, the creator is found after a long comment too.
-        let data = |version: &str| {
+        let data = |version: &str, before: &str| {
             format!(
-                "%!PS\n%%Title: {}\n%%Creator: Some App {version}\n%%EndComments\n%_/Document :\n%_/Dictionary :\n%_/Array :\n\
+                "%!PS\n%%Title: {}\n%%Creator: Some App {version}\n%%EndComments\n%_/Document :\n%_/Dictionary :\n{before}%_/Array :\n\
                  %_(0 0 0 0 0 1 0 100 100 0) /String ,\n%_; (CropAreaArray) ,\n%_0 /Int (CropAreaActive) ,\n%_; /Recorded ,\n%_;\n",
                 "x".repeat(10_000)
             )
         };
-        assert_eq!(active_artboard(data("13.0").as_bytes()), None);
-        assert_eq!(active_artboard(data("without a version").as_bytes()), None);
-        assert_eq!(active_artboard(data("14.0").as_bytes()), Some(0));
+        assert_eq!(active_artboard(data("13.0", "").as_bytes()), None);
+        assert_eq!(active_artboard(data("without a version", "").as_bytes()), None);
+        assert_eq!(active_artboard(data("14.0", "").as_bytes()), Some(0));
+        // Also when art in the document's own data stops the reading before the crop areas.
+        for before in ["", "%_/Array :\n%_/Dictionary :\nLB\n"] {
+            let boards = |version: &str| artboards(data(version, before).as_bytes(), &mut obj::Names::default());
+            assert_eq!(boards("13.0"), (vec![], None), "{before}");
+            assert_eq!(boards("14.0"), (vec![("Artboard 1".to_string(), Rect::new(0.0, 0.0, 100.0, 100.0))], Some(0)), "{before}");
+        }
     }
 
     /// An XML node holding `child` (when given) and nothing else: no value, no type.

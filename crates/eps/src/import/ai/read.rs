@@ -381,13 +381,16 @@ pub(crate) fn objects_read(data: &[u8]) -> Result<usize, String> {
 
 /// [`read`] for editing data kept apart from the program `ps` it came with (an EPS's private
 /// data): the program's header gives the author and the custom colors the editing data's header
-/// doesn't. `page_art`: as [`read_over_page`] reads a file. `names`: the encoding of names that
-/// aren't UTF-8.
+/// doesn't, and the version that decides whether crop areas are artboards when the editing data has
+/// no creator line. `page_art`: as [`read_over_page`] reads a file. `names`: the encoding of names
+/// that aren't UTF-8.
 pub fn read_beside(data: &[u8], large_canvas: bool, ps: &[u8], page_art: bool, names: NameEncoding) -> Result<Box<Structure>, String> {
     let header = Reader::header_of(ps, names);
     let mut r = Reader::boxed(data, names);
     r.large_canvas = large_canvas.then_some(1.0);
     r.page_art = page_art;
+    // A creator line of the editing data's own replaces this as it is read.
+    r.crops_are_artboards = header.crops_are_artboards;
     // The program's custom colors have swatches of their names, which no gradient or pattern takes.
     for n in &header.custom_colors {
         r.global_names.reserve(&n.name);
