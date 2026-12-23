@@ -1767,7 +1767,7 @@ fn safe_mode_preflight_checks_live_sources_in_an_overlap_mask() {
     assert!(holds(&blend));
 
     // The steps from a guide are paths with its effects. A guide in a repeat stays a guide.
-    let mut guide = source;
+    let mut guide = source.clone();
     let NodeKind::Path { guide: is_guide, .. } = &mut guide.kind else { panic!("expected a path") };
     *is_guide = true;
     let steps = |key: Node| {
@@ -1783,8 +1783,47 @@ fn safe_mode_preflight_checks_live_sources_in_an_overlap_mask() {
     let repeat = NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(guide)], 60.0, 60.0));
     let mut repeat = Node::new(NodeId(114), repeat);
     assert!(!holds(&steps(repeat.clone())), "a guide in a repeat in a blend");
-    repeat.appearance.effects.push(geometry);
+    repeat.appearance.effects.push(geometry.clone());
     assert!(!holds(&repeat), "a guide in a repeat");
+
+    // The shapes that a Shaper group keeps are not in the region. The art made from them is.
+    let shaper = |kept: &Node, made: &Node| {
+        let kept = Node::group(NodeId(116), vec![Arc::new(kept.clone())]);
+        let mut n = Node::group(NodeId(117), vec![Arc::new(kept), Arc::new(made.clone())]);
+        n.extras_mut().shaper = Some(Box::default());
+        n
+    };
+    let plain = Node::path(NodeId(107), shape(), Appearance::default_art());
+    let nested = |n: Node| Node::group(NodeId(118), vec![Arc::new(n)]);
+    assert!(!holds(&steps(shaper(&source, &plain))), "shapes that a Shaper group in a blend keeps");
+    assert!(!holds(&steps(nested(shaper(&source, &plain)))), "shapes that a Shaper group in a key keeps");
+    assert!(holds(&steps(shaper(&plain, &source))), "the art of a Shaper group in a blend");
+    // The fill of a group that a geometry effect reshapes covers the kept shapes as well.
+    let mut filled = nested(shaper(&source, &plain));
+    filled.appearance = Appearance::default_art().into();
+    assert!(!holds(&steps(filled.clone())), "kept shapes in a group with a fill");
+    filled.appearance.effects.push(geometry.clone());
+    assert!(holds(&steps(filled)), "kept shapes under the fill of a group with Offset Path");
+    // The hidden source image of an Image Trace object is not in the region either.
+    let image = vectorcraft_doc::ImageObject {
+        key: "source".into(),
+        width: 2,
+        height: 2,
+        xf: craft_geom::Affine::IDENTITY,
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let mut image = Node::new(NodeId(119), NodeKind::Image(Box::new(image)));
+    image.visible = false;
+    image.appearance.effects.clone_from(&source.appearance.effects);
+    let traced = |image: Node, made: &Node| {
+        let mut n = Node::group(NodeId(120), vec![Arc::new(image), Arc::new(made.clone())]);
+        n.extras_mut().trace = Some(Box::new(json!({})));
+        n
+    };
+    assert!(!holds(&steps(traced(image.clone(), &plain))), "the source image of an Image Trace object in a blend");
+    assert!(holds(&steps(traced(image, &source))), "the art of an Image Trace object in a blend");
 }
 
 /// A partial expansion must not change a random frame effect's seed when its image is over budget.

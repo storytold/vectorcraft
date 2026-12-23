@@ -714,7 +714,8 @@ fn geometry_effects_in_a_blend_or_a_distorted_repeater_reshape_the_region_it_cli
         let mut spec = RepeatSpec::repeater(vec![Arc::new(square(2, 10.0))], Arc::new(square(3, 100.0)));
         let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
         grid.distorted = distorted;
-        grid.boundary_distortion = Some(Box::new(BoundaryDistortion { outline: None, effects: vec![moved(20.0)] }));
+        // Without Distorted, stored distortion has an outline, which the copies fill.
+        grid.boundary_distortion = distorted.then(|| Box::new(BoundaryDistortion { outline: None, effects: vec![moved(20.0)] }));
         Node::new(NodeId(1), NodeKind::Repeat(spec))
     };
     let (plain, b) = (bounds(&repeater(false)), bounds(&repeater(true)));

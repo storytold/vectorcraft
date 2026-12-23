@@ -2486,7 +2486,7 @@ fn clip_region_holds_plugin_effect(
     let blended = matches!(clip.kind, NodeKind::Blend { .. });
     region_takes_plugin_effect(clip, items, false)
         || ((cut || (bakes_region && vectorcraft_doc::live::is_live(clip)))
-            && clip.children().into_iter().flatten().skip(shaper).any(|c| baked_art_holds_plugin_effect(c, true, cut, !cut, blended)))
+            && clip.children().into_iter().flatten().skip(shaper).any(|c| baked_art_holds_plugin_effect(c, true, cut, !cut, blended, false)))
         || (is_container(clip) && geometry && !clip.clips_by_overlap() && holds_plugin_effect(d, clip, true, seen, keep))
         || effects::clip_members(clip).any(|(_, c)| clip_region_holds_plugin_effect(d, c, items && !compound, bakes_region, seen, keep))
 }
@@ -2508,10 +2508,13 @@ fn region_takes_plugin_effect(n: &Node, items: bool, operand: bool) -> bool {
 /// have a plug-in effect ([`region_takes_plugin_effect`])? A clip group adds its clipping path, and
 /// as an `operand` of a Pathfinder operation the art it clips too. Hidden art counts only with
 /// `hidden`: the steps of a blend can show a hidden key, and a geometry effect on a group measures
-/// its hidden members. A guide counts only in the key of a blend (`blended`), whose steps can be
-/// paths with the effects of the guide. The keys are not paired here, so a guide that stays one in
-/// the steps counts too.
-fn baked_art_holds_plugin_effect(n: &Node, items: bool, operand: bool, hidden: bool, blended: bool) -> bool {
+/// its hidden members. The original shapes that a Shaper group keeps, and the source image of an
+/// Image Trace object that shows its result, are not in the region. They count only in an `operand`,
+/// whose operation takes every visible member, and with `originals`: under a group or layer with a
+/// geometry effect whose own fills or strokes paint all its visible members. A guide counts only in
+/// the key of a blend (`blended`), whose steps can be paths with the effects of the guide. The keys
+/// are not paired here, so a guide that stays one in the steps counts too.
+fn baked_art_holds_plugin_effect(n: &Node, items: bool, operand: bool, hidden: bool, blended: bool, originals: bool) -> bool {
     if !(hidden || n.visible) || (matches!(n.kind, NodeKind::Path { guide: true, .. }) && !blended) {
         return false;
     }
@@ -2520,15 +2523,18 @@ fn baked_art_holds_plugin_effect(n: &Node, items: bool, operand: bool, hidden: b
         NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::Compound { .. } => blended,
         _ => false,
     };
-    let hidden = hidden || vectorcraft_doc::live::is_live(n) || (is_container(n) && effects::has_geometry(&n.appearance.effects));
+    let reshapes = is_container(n) && effects::has_geometry(&n.appearance.effects);
+    let hidden = hidden || vectorcraft_doc::live::is_live(n) || reshapes;
+    let originals = originals || operand || (reshapes && !n.appearance.items.is_empty());
     let takes_all = operand || effects::cuts_members(n);
     let members = match &n.kind {
         NodeKind::Group { children, clip: true } if !takes_all => children.get(..1).unwrap_or_default(),
+        NodeKind::Group { clip: false, .. } | NodeKind::Layer { .. } if !originals => n.editing_children(),
         _ => n.children().map_or(&[][..], Vec::as_slice),
     };
     let items_of_members = items && !matches!(n.kind, NodeKind::Compound { .. });
     region_takes_plugin_effect(n, items, operand)
-        || members.iter().any(|c| baked_art_holds_plugin_effect(c, items_of_members, takes_all, hidden, blended))
+        || members.iter().any(|c| baked_art_holds_plugin_effect(c, items_of_members, takes_all, hidden, blended, originals))
 }
 
 /// Does `n` or its drawable type path have a visible plug-in effect of its own, or on a visible fill or stroke?
