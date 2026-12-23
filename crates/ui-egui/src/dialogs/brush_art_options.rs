@@ -39,7 +39,7 @@ use craft::ui::list::ThumbAspect;
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamKind};
 use craft::ui::pickers::Select;
 use craft::ui::popover::Popover;
-use craft::ui::primitives::IconSpec;
+use craft::ui::primitives::{IconSpec, Revision};
 use craft::ui::runtime::env::UnitKind;
 use craft::ui::runtime::requests::EyedropperRequest;
 use craft::ui::text::NumberField;
@@ -49,9 +49,12 @@ use serde_json::{Map, Value, json};
 use vectorcraft_brush::{ArtBrush, ArtScale, Brush, BrushKind, Colorization, CornerSource, Direction, PatternBrush, PatternFit, Scatter, Variation};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, PatternDef};
+use vectorcraft_engine::DocState;
 
 use super::brush_options::{clamped, mode_key};
+use super::color_context::OwnerProfiles;
 use crate::VectorcraftApp;
+use crate::panels::color_key;
 
 /// Scatter values: (field, suffix), in [`Scatter::RANGES`] order.
 const SCATTER: [(&str, UnitKind); 4] =
@@ -163,6 +166,12 @@ const MAX_COLORS: usize = 16;
 /// The color of the stroke the Colorization Tips samples are painted on.
 pub(super) const TIP_STROKE: Color = Color::Rgb { r: 0.18, g: 0.44, b: 0.86 };
 
+/// The size of the picture of a Pattern brush's tile, in pixels.
+pub(super) const TILE_SIZE: [usize; 2] = [152, 88];
+
+/// The size of the picture of a Colorization Tips sample, in pixels.
+pub(super) const TIP_SIZE: [usize; 2] = [240, 88];
+
 pub(super) fn heading(ty: &str) -> &'static str {
     match ty {
         "scatter" => tl!("Scatter Brush Options"),
@@ -264,7 +273,7 @@ fn art_hash(art: &Value) -> u64 {
     h.finish()
 }
 
-/// The Key Color: a colour set from the art's swatches (JSON), or one the eyedropper sampled.
+/// The Key Color: the art's own color (JSON), from its swatches or the eyedropper, or RGB values set in the field.
 fn key_color(f: &DialogFields) -> Color {
     match f.get("keyColor") {
         Some(FieldValue::Json(v)) => serde_json::from_value(v.clone()).unwrap_or(Color::BLACK),
@@ -484,15 +493,37 @@ pub(super) fn edited_def(f: &DialogFields) -> Value {
 
 /// The rows of Brush Options for brush type `ty` (`scatter`, `art` or `pattern`): the brush's own
 /// values, then Colorization. `object` is Options of Selected Object, which has no tiles and no
-/// scale or direction of the art.
-pub(super) fn rows(ty: &str, object: bool) -> Vec<Param> {
+/// scale or direction of the art. The rows' pictures draw the art with the resources of `source`, and
+/// the rows show the brush's colors through `profiles`.
+pub(super) fn rows(ty: &str, object: bool, source: &ArtSource, profiles: &OwnerProfiles) -> Vec<Param> {
     let mut rows = match ty {
         "scatter" => scatter_rows(),
         "art" => art_rows(object),
-        _ => pattern_rows(object),
+        _ => pattern_rows(object, source, profiles),
     };
-    rows.extend(colorization_rows());
+    rows.extend(colorization_rows(source, profiles));
     rows
+}
+
+/// The document whose patterns, symbols, swatches and color mode the dialog's pictures draw the brush's art with, as
+/// it was when the dialog opened.
+#[derive(Clone)]
+pub(super) struct ArtSource {
+    pub(super) doc: Arc<Document>,
+    /// The uid and the revision of the document.
+    version: (u64, u64),
+}
+
+impl ArtSource {
+    pub(super) fn of(st: &DocState) -> Self {
+        Self { doc: st.doc.clone(), version: (st.uid, st.revision) }
+    }
+
+    /// What the pictures of art depend on besides the art: the document version, the stroke trimming and the color
+    /// settings they are drawn with.
+    fn picture_revision(&self) -> Revision {
+        Revision::of(&(self.version, vectorcraft_render::effects::stroke::trim_key(), color_key()))
+    }
 }
 
 /// A whole-number field bound to `f[key]`, kept within `range`, named `label`.
@@ -615,7 +646,7 @@ fn direction_row() -> Param {
     })
 }
 
-fn pattern_rows(object: bool) -> Vec<Param> {
+fn pattern_rows(object: bool, source: &ArtSource, profiles: &OwnerProfiles) -> Vec<Param> {
     // Scale, then the second scale (only when the scale follows the pen) and how it varies.
     let mut rows = vec![pen_size_row(PenSize {
         key: "scale",
@@ -631,7 +662,7 @@ fn pattern_rows(object: bool) -> Vec<Param> {
     rows.push(Param::number("spacing", tl!("Spacing"), 0.0, 1.0, 0).bounds(Some(lo), Some(hi)).unit(UnitKind::Percent));
     // The tiles belong to the brush; a path sets its own scale, spacing, flips, fit and colorization.
     if !object {
-        rows.push(tiles_row());
+        rows.push(tiles_row(source.clone(), profiles.clone()));
     }
     rows.extend([check("flipAlong", tl!("Flip Along")), check("flipAcross", tl!("Flip Across"))]);
     let fits = vec![
@@ -668,68 +699,88 @@ pub(super) fn tile_choices(f: &DialogFields, corner: bool) -> Vec<(String, Strin
 /// The pattern's five tiles, each with its art (or None when the brush has no such tile). A menu
 /// below each preview selects retained art, no art, or a document pattern; corners also offer
 /// generated choices. The row's own key is the outer corner's; the other four are companions.
-fn tiles_row() -> Param {
+fn tiles_row(source: ArtSource, profiles: OwnerProfiles) -> Param {
     let names = [tl!("Outer Corner Tile"), tl!("Side Tile"), tl!("Inner Corner Tile"), tl!("Start Tile"), tl!("End Tile")];
     let keys = TILES.map(|(field, _)| tile_key(field));
     let (own, companions) = (keys[0].clone(), keys[1..].to_vec());
-    Param::custom(own, tl!("Tiles"), move |ui, f, _| {
-        let preview_def = edited_def(f);
-        Row::new()
-            .show(ui, |ui, _| {
-                for (((field, _slot), name), key) in TILES.into_iter().zip(names).zip(&keys) {
-                    let corner = CORNER_TILES.iter().any(|(_, art, _, _)| *art == field);
-                    // The art the tile draws with: its own, or a corner's that falls back on the other's.
-                    let drawn = if corner { corner_art_field(Some(&preview_def), field) } else { Some(field) };
-                    let choice = tile_choice(f, key);
-                    let original_enabled = original_available(f, field);
-                    let choices = tile_choices(f, corner);
-                    let entries: Vec<Entry<String>> = choices
-                        .iter()
-                        .map(|(id, label)| Entry::new(id.clone(), label.clone()).enabled(id != "original" || original_enabled))
-                        .collect();
-                    // A tile that shows no art says what it is instead.
-                    let shown = (choice != "original" && pattern_choice(f, &choice).is_none()).then_some(choice.as_str());
-                    let art = drawn
-                        .and_then(|d| preview_def.get(d))
-                        .filter(|_| shown.is_none())
-                        .and_then(|v| serde_json::from_value::<Node>(v.clone()).ok());
-                    let label = shown.and_then(|c| choices.iter().find(|(id, _)| id == c)).map_or(tl!("None"), |(_, l)| l.as_str()).to_string();
-                    let key_hash = drawn.and_then(|d| preview_def.get(d)).map_or(0, art_hash);
-                    Stack::new().show(ui, |ui, _| {
-                        match &art {
-                            Some(art) => {
-                                let image = || blank_if_none([152, 88], |w, h| tile_doc(art, w, h));
-                                Picture::new(name, key_hash, &image).aspect(ThumbAspect::new(76, 44)).show(ui);
-                            }
-                            None => {
-                                Text::new(label.clone()).show(ui);
-                            }
-                        }
-                        Text::new(name).show(ui);
-                        id_select(ui, f, key, name, &entries, choice.clone());
-                    });
-                }
-            })
-            .output
-    })
-    .opens_with("")
-    .companions(companions)
-    .full_width()
+    Param::custom(own, tl!("Tiles"), move |ui, f, _| profiles.scoped(|| tiles_cells(ui, f, &source, names, &keys)))
+        .opens_with("")
+        .companions(companions)
+        .full_width()
 }
 
-/// A tile preview's pixels: the document `build` makes at `size`, white where it makes none.
-fn blank_if_none(size: [usize; 2], build: impl FnOnce(f64, f64) -> Option<Document>) -> ColorImage {
-    crate::graphics::doc_image(size, build).unwrap_or_else(|| ColorImage::filled(size, Color32::WHITE))
+/// The cells of [`tiles_row`], a tile per name and key.
+fn tiles_cells(ui: &mut Ui, f: &mut DialogFields, source: &ArtSource, names: [&'static str; 5], keys: &[String; 5]) -> Response {
+    let revision = source.picture_revision();
+    let preview_def = edited_def(f);
+    Row::new()
+        .show(ui, |ui, _| {
+            for (((field, _slot), name), key) in TILES.into_iter().zip(names).zip(keys) {
+                let corner = CORNER_TILES.iter().any(|(_, art, _, _)| *art == field);
+                // The art the tile draws with: its own, or a corner's that falls back on the other's.
+                let drawn = if corner { corner_art_field(Some(&preview_def), field) } else { Some(field) };
+                let choice = tile_choice(f, key);
+                let original_enabled = original_available(f, field);
+                let choices = tile_choices(f, corner);
+                let entries: Vec<Entry<String>> =
+                    choices.iter().map(|(id, label)| Entry::new(id.clone(), label.clone()).enabled(id != "original" || original_enabled)).collect();
+                // A tile that shows no art says what it is instead.
+                let shown = (choice != "original" && pattern_choice(f, &choice).is_none()).then_some(choice.as_str());
+                let art =
+                    drawn.and_then(|d| preview_def.get(d)).filter(|_| shown.is_none()).and_then(|v| serde_json::from_value::<Node>(v.clone()).ok());
+                let label = shown.and_then(|c| choices.iter().find(|(id, _)| id == c)).map_or(tl!("None"), |(_, l)| l.as_str()).to_string();
+                let key_hash = drawn.and_then(|d| preview_def.get(d)).map_or(0, art_hash);
+                Stack::new().show(ui, |ui, _| {
+                    match &art {
+                        Some(art) => {
+                            let image = || art_image(&source.doc, art, TILE_SIZE);
+                            Picture::new(name, key_hash, image).revision(revision).aspect(ThumbAspect::new(76, 44)).show(ui);
+                        }
+                        None => {
+                            Text::new(label.clone()).show(ui);
+                        }
+                    }
+                    Text::new(name).show(ui);
+                    id_select(ui, f, key, name, &entries, choice.clone());
+                });
+            }
+        })
+        .output
+}
+
+/// `art`, with the room its brushes and effects can paint in, scaled to fit a picture of `size` pixels, centered and
+/// transparent where nothing paints, drawn with the resources of `doc`. White when `art` has no size to fit, or lies too
+/// far out to place a region of its size.
+fn art_image(doc: &Document, art: &Node, size: [usize; 2]) -> ColorImage {
+    let draw = || {
+        let symbols = doc.symbol_boxes();
+        let painted = vectorcraft_render::painted_bounds_with(&symbols, art).filter(|b| b.is_finite());
+        let b = painted.or_else(|| art.visual_bounds_with(&symbols)).or_else(|| art.geometric_bounds_with(&symbols))?;
+        let [w, h] = size.map(|side| side as f64);
+        let k = ((w - 8.0) / b.width().max(1e-6)).min((h - 8.0) / b.height().max(1e-6));
+        if !k.is_finite() || k <= 0.0 {
+            return None;
+        }
+        let region = craft_geom::Rect::from_center_size(b.center(), (w / k, h / k));
+        let (width, height) = vectorcraft_render::region_pixels(region, k);
+        if [width as usize, height as usize] != size {
+            return None;
+        }
+        Some(crate::graphics::art_region(&crate::panels::brushes::art_page(doc, art)?, region, k))
+    };
+    draw().unwrap_or_else(|| ColorImage::filled(size, Color32::WHITE))
 }
 
 // ---------- colorization ----------
 
-fn colorization_rows() -> Vec<Param> {
+fn colorization_rows(source: &ArtSource, profiles: &OwnerProfiles) -> Vec<Param> {
     let methods = [tl!("None"), tl!("Tints"), tl!("Tints and Shades"), tl!("Hue Shift")];
+    let (source, shown_through) = (source.clone(), profiles.clone());
     let method = Param::custom("colorization", tl!("Method"), move |ui, f, _| {
         let entries: Vec<Entry<String>> = Colorization::IDS.iter().zip(methods).map(|(id, label)| Entry::new((*id).to_string(), label)).collect();
         let current = text(f, "colorization");
-        let (def, ty, key) = (edited_def(f), text(f, "__type"), key_color(f));
+        let ty = text(f, "__type");
+        let (def, key) = shown_through.scoped(|| (edited_def(f), key_color(f)));
         let mut open = f.bool("tips").unwrap_or(false);
         let was_open = open;
         let shown = Row::new()
@@ -742,7 +793,7 @@ fn colorization_rows() -> Vec<Param> {
                 }
                 Popover::new(tl!("Colorization Tips"), Bind::bound(&mut open))
                     .opened_by(button.response())
-                    .show(ui, |ui, _| tips(ui, &def, &ty, key));
+                    .show(ui, |ui, _| shown_through.scoped(|| tips(ui, &source, &def, &ty, key)));
             })
             .output;
         if open != was_open {
@@ -761,9 +812,10 @@ fn colorization_rows() -> Vec<Param> {
         Ok(())
     });
     // Hue Shift's key colour: the art colour that becomes the stroke colour.
-    let key_color_row = Param::custom("keyColors", tl!("Key Color"), |ui, f, cx| {
+    let profiles = profiles.clone();
+    let key_color_row = Param::custom("keyColors", tl!("Key Color"), move |ui, f, cx| {
         let colors: Vec<Color> = json_field(f, "__colors").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
-        let key = key_color(f);
+        let key = profiles.scoped(|| key_color(f));
         let mut pick = f.bool("keyColorPick").unwrap_or(false);
         // The dialog claims Escape while the row samples, and says so once it ends the pick.
         if cx.sampling_ended() {
@@ -772,8 +824,8 @@ fn colorization_rows() -> Vec<Param> {
         let shown = Row::new()
             .show(ui, |ui, _| {
                 for &c in &colors {
-                    let [r, g, b] = c.to_rgb();
-                    let well = Swatch::new(c.to_hex(), Srgba::new(r, g, b, 1.0)).marks(CellMarks::default().edge(c == key)).show(ui);
+                    let (name, [r, g, b]) = profiles.scoped(|| (c.to_hex(), c.to_rgb()));
+                    let well = Swatch::new(name, Srgba::new(r, g, b, 1.0)).marks(CellMarks::default().edge(c == key)).show(ui);
                     if well.clicked {
                         f.set("keyColor", FieldValue::Json(serde_json::to_value(c).unwrap_or_default()));
                     }
@@ -804,7 +856,7 @@ fn colorization_rows() -> Vec<Param> {
 /// Colorization Tips: for each method, a sample of the brush as OK would make it, painted with
 /// that method on a [`TIP_STROKE`] stroke (Hue Shift with the dialog's Key Color), beside the
 /// method's name and what it does.
-fn tips(ui: &mut Ui, def: &Value, ty: &str, key: Color) {
+fn tips(ui: &mut Ui, source: &ArtSource, def: &Value, ty: &str, key: Color) {
     Text::new(tl!("The samples show this brush on a blue stroke.")).show(ui);
     let names = [tl!("None"), tl!("Tints"), tl!("Tints and Shades"), tl!("Hue Shift")];
     let about = [
@@ -813,11 +865,15 @@ fn tips(ui: &mut Ui, def: &Value, ty: &str, key: Color) {
         tl!("Black and white stay as they are. Dark colors become shades of the stroke color and light colors become tints of it."),
         tl!("The key color becomes the stroke color. The other colors shift their hue by the same amount and keep their saturation and brightness."),
     ];
+    let revision = source.picture_revision();
     for ((id, name), about) in Colorization::IDS.into_iter().zip(names).zip(about) {
         let Some(method) = Colorization::parse(id, key) else { continue };
         Row::new().show(ui, |ui, _| {
-            let image = || blank_if_none([240, 88], |w, h| tip_doc(def, ty, method, w, h));
-            Picture::new(name, art_hash(&json!([def, method])), &image).aspect(ThumbAspect::new(120, 44)).show(ui);
+            let image = || match tip_art(&source.doc, def, ty, method) {
+                Some(art) => art_image(&source.doc, &art, TIP_SIZE),
+                None => ColorImage::filled(TIP_SIZE, Color32::WHITE),
+            };
+            Picture::new(name, art_hash(&json!([def, method])), image).revision(revision).aspect(ThumbAspect::new(120, 44)).show(ui);
             Stack::new().show(ui, |ui, _| {
                 Text::new(name).show(ui);
                 Text::new(about).show(ui);
@@ -826,10 +882,10 @@ fn tips(ui: &mut Ui, def: &Value, ty: &str, key: Color) {
     }
 }
 
-/// A document of `w` × `h` showing brush definition `def` (of type `ty`) with colorization
-/// `method`, drawn by [`vectorcraft_brush::stroke_pieces`] along a gentle S-curve stroked
-/// [`TIP_STROKE`] 1 pt wide, and scaled to fit, centered.
-pub(super) fn tip_doc(def: &Value, ty: &str, method: Colorization, w: f64, h: f64) -> Option<Document> {
+/// The art of a Colorization Tips sample: what brush definition `def` (of type `ty`) with
+/// colorization `method` paints along a gentle S-curve stroked [`TIP_STROKE`] 1 pt wide, with the
+/// resources of `doc`.
+pub(super) fn tip_art(doc: &Document, def: &Value, ty: &str, method: Colorization) -> Option<Node> {
     let mut def = match def {
         Value::Object(o) => o.clone(),
         _ => Map::new(),
@@ -842,24 +898,7 @@ pub(super) fn tip_doc(def: &Value, ty: &str, method: Colorization, w: f64, h: f6
     let mut bp = craft_geom::BezPath::new();
     bp.move_to((0.0, 20.0));
     bp.curve_to((35.0, 6.0), (65.0, 34.0), (100.0, 20.0));
-    let pieces = vectorcraft_brush::stroke_pieces(&Document::new(w, h), &brush, &bp, ap.stroke()?);
-    tile_doc(&Node::group(NodeId(0), pieces.into_iter().map(Arc::new).collect()), w, h)
-}
-
-/// A document of `w` × `h` showing `art` scaled to fit, centred.
-fn tile_doc(art: &Node, w: f64, h: f64) -> Option<Document> {
-    let b = art.visual_bounds().or_else(|| art.geometric_bounds())?;
-    let k = ((w - 8.0) / b.width().max(1e-6)).min((h - 8.0) / b.height().max(1e-6));
-    if !k.is_finite() || k <= 0.0 {
-        return None;
-    }
-    let mut doc = Document::new(w, h);
-    let mut n = doc.reid(art);
-    let xf = craft_geom::Affine::translate((w / 2.0, h / 2.0)) * craft_geom::Affine::scale(k) * craft_geom::Affine::translate(-b.center().to_vec2());
-    n.transform(xf, true);
-    let l = doc.layers.first()?.id;
-    doc.insert(Some(l), 0, n).ok()?;
-    Some(doc)
+    Some(crate::panels::brushes::brushed_art(doc, &brush, &bp, ap.stroke()?))
 }
 
 // ---------- the Key Color pick ----------
@@ -906,7 +945,9 @@ pub(super) fn key_color_pick(app: &mut VectorcraftApp, dialog: &mut HostedParamD
     if !asked || app.ui.brush_key_color_pick.is_some() {
         return;
     }
-    let Some(doc) = app.session.active().map(|doc| doc.uid) else {
+    let active = app.session.active().map(|doc| doc.uid);
+    let Some(doc) = app.color_dialogs.bound_to(id).filter(|&owner| Some(owner) == active) else {
+        app.status(tl!("Return to the original drawing to edit its brush"));
         dialog.clear_field("keyColorPick");
         return;
     };
@@ -940,12 +981,12 @@ pub(super) fn apply_key_color_sample(app: &mut VectorcraftApp, color: &Value) {
     let valid = key_color_owner_valid(app);
     end_key_color_pick(app, false);
     let Some(c) = vectorcraft_engine::cmd::color_value(color).filter(|_| valid) else { return };
-    let [r, g, b] = c.to_rgb();
     let Some(dialogs) = app.dialogs() else { return };
     dialogs.with(|host| {
         let Some(dialog) = host.get_mut_by_id::<HostedParamDialog>(id) else { return };
         if dialog.fields().text("colorization") == Some("hueShift") {
-            dialog.answer_eyedropper("keyColor", Srgba::new(r, g, b, 1.0));
+            // As the art holds it: display RGB would clip a color outside sRGB.
+            dialog.set_field("keyColor", FieldValue::Json(json!(c)));
         }
         dialog.clear_field("keyColorPick");
     });

@@ -581,15 +581,55 @@ pub(super) fn on_path(cx: &mut Ctx<'_>, paras: &[Range<usize>], t: &TextObject, 
             _ => lo,
         }
     };
-    // The glyphs `sg` arranged on the path: their steps, where the first starts, and the hangs.
-    let arrange = |sg: &[SGlyph]| {
+    // The tracking after the line's last character, along the path, which its alignment leaves
+    // out of the length it aligns, as point and area type leave it out of their width (#6610): the
+    // page of users' `.ai` files centres tracked type on a path so. The tracking stays in the last
+    // glyph's step, and what fits is judged with the line placed with it counted, so the same text
+    // fits as before. A line that ends in a space or whose last character hangs, and vertical and
+    // right-to-left lines, keep it.
+    let vertical = cx.vertical;
+    let trailing = |sg: &[SGlyph], steps: &[f64], (_, _, hung_r): (f64, f64, usize)| match (sg.last(), steps.last()) {
+        (Some(g), Some(&step)) if !rtl && !vertical && hung_r == 0 && !g.level.is_rtl() && !g.ch.is_whitespace() && g.tracking.is_finite() => {
+            // Spacing scales the step a glyph with an advance takes, its tracking with it.
+            if g.adv > 1e-9 { g.tracking * step / g.adv } else { g.tracking }
+        }
+        _ => 0.0,
+    };
+    // Where a line of glyphs `sg` that take `steps` starts with the tracking counted, where it
+    // starts without it, and how far before and past the first it may start. A glyph is set where
+    // the middle of its step falls, so on an open path the line moves no further than keeps the
+    // middle of every step on the path: the farthest one at the end (not always the last's when a
+    // step goes back), even where the last character's tracking is wider than its glyph, and the
+    // nearest one at the start, where negative tracking moves the line back (unless the text
+    // starts before the path: the glyphs before it are hidden).
+    // `shifted`: whether the tracking is left out; if not, the line starts where it would with it.
+    let place = |sg: &[SGlyph], steps: &[f64], hung: (f64, f64, usize), shifted: bool| {
+        let total: f64 = steps.iter().sum();
+        let before = align(total, hung);
+        let (back, on) = if ap.is_closed() {
+            (f64::NEG_INFINITY, f64::INFINITY)
+        } else {
+            let mut x = 0.0;
+            let (nearest, farthest) = steps.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &step| {
+                x += step;
+                let middle = x - step * 0.5;
+                (lo.min(middle), hi.max(middle))
+            });
+            let back = if lead { f64::NEG_INFINITY } else { (-before - nearest).min(0.0) };
+            (back, (ap.len() - before - farthest).max(0.0))
+        };
+        let tracking = if shifted { trailing(sg, steps, hung) } else { 0.0 };
+        (before, before + (align(total - tracking, hung) - before).max(back).min(on), (back, on))
+    };
+    // The glyphs `sg` arranged on the path: their steps, where the first starts, the hangs, and how
+    // far the tracking after the last character moves that start along the path (0 unless
+    // `shifted`).
+    let arrange = |sg: &[SGlyph], shifted: bool| {
         #[cfg(test)]
         ARRANGEMENTS.set(ARRANGEMENTS.get() + 1);
         let mut steps = path_steps(&ap, sg, s_start, spacing);
-        // Where the line starts when its glyphs take `steps`.
-        let place = |steps: &[f64], hung| align(steps.iter().sum(), hung);
         let mut hung = hangs(sg, &steps);
-        let mut s0 = place(&steps, hung);
+        let mut s0 = place(sg, &steps, hung, shifted).1;
         if spacing != 0.0 && s0 != s_start {
             // Spaced from where the alignment puts them, the curve under them is another. That
             // changes the glyphs' steps, so what the line takes and what hangs, and the line is
@@ -597,7 +637,7 @@ pub(super) fn on_path(cx: &mut Ctx<'_>, paras: &[Range<usize>], t: &TextObject, 
             steps = path_steps(&ap, sg, s0, spacing);
             for _ in 0..8 {
                 hung = hangs(sg, &steps);
-                let moved = place(&steps, hung);
+                let moved = place(sg, &steps, hung, shifted).1;
                 if (moved - s0).abs() < 1e-9 {
                     break;
                 }
@@ -605,7 +645,11 @@ pub(super) fn on_path(cx: &mut Ctx<'_>, paras: &[Range<usize>], t: &TextObject, 
                 steps = path_steps(&ap, sg, s0, spacing);
             }
         }
-        (steps, s0, hung)
+        // If the loop never settled, the last steps were measured from `s0`: it keeps the limits
+        // for them.
+        let (before, _, (back, on)) = place(sg, &steps, hung, shifted);
+        let s0 = before + (s0 - before).max(back).min(on);
+        (steps, s0, hung, s0 - before)
     };
     // How many of the arranged glyphs fit before one runs past the end bracket (with the hang).
     let fitting = |steps: &[f64], s0: f64, (hang_l, hang_r, hung_r): (f64, f64, usize)| {
@@ -622,19 +666,35 @@ pub(super) fn on_path(cx: &mut Ctx<'_>, paras: &[Range<usize>], t: &TextObject, 
             })
             .count()
     };
-    let (mut steps, mut s0, mut hung) = arrange(&sg);
+    // The glyphs `sg`, arranged as `a`, placed with the tracking after the last character counted,
+    // where what fits is judged: without Spacing their steps are the same wherever they start, so
+    // `a`'s start less the shift; with it, arranged again from there.
+    let judged = |sg: &[SGlyph], a: &(Vec<f64>, f64, (f64, f64, usize), f64)| {
+        let (steps, s0, hung, back) = a;
+        if *back != 0.0 && spacing != 0.0 {
+            let (steps, s0, hung, _) = arrange(sg, false);
+            (steps, s0, hung)
+        } else {
+            (steps.clone(), s0 - back, *hung)
+        }
+    };
+    let mut arranged = arrange(&sg, true);
     // What the whole text takes along the path and what the span holds: Dynamic Text's first guess.
-    cx.out.path_fill = Some((steps.iter().sum(), avail + hung.0 + hung.1));
+    cx.out.path_fill = Some((arranged.0.iter().sum(), avail + arranged.2.0 + arranged.2.1));
     // Where the text that fits ends: before the first glyph that doesn't, which threaded text
     // flows on from, as from the last line of area type.
     let mut fits = text_len;
     // Right-to-left text that overflows keeps the start of its text, not what comes first in visual
     // order: the longest start, in reading order, whose glyphs fit in visual order is laid out.
-    if shaped.iter().any(|(_, bidi, _)| bidi.is_some()) && fitting(&steps, s0, hung) < sg.len() {
-        // Whether the text before byte `cut` fits, arranged as it would be laid out.
+    if shaped.iter().any(|(_, bidi, _)| bidi.is_some()) && {
+        let (steps, s0, hung) = judged(&sg, &arranged);
+        fitting(&steps, s0, hung) < sg.len()
+    } {
+        // Whether the text before byte `cut` fits, arranged as it would be laid out (with the
+        // tracking after its last character counted).
         let fits_before = |cut: usize| {
             let sg = visual(cut);
-            let (steps, s0, hung) = arrange(&sg);
+            let (steps, s0, hung, _) = arrange(&sg, false);
             fitting(&steps, s0, hung) == sg.len()
         };
         // The byte at which each start of the text ends, in reading order.
@@ -673,19 +733,28 @@ pub(super) fn on_path(cx: &mut Ctx<'_>, paras: &[Range<usize>], t: &TextObject, 
         };
         cx.out.overflow = true;
         sg = visual(fits);
-        (steps, s0, hung) = arrange(&sg);
+        // The part that fits is placed with the tracking after its last character counted, as
+        // text that overflows is.
+        arranged = arrange(&sg, false);
     }
-    let fit = fitting(&steps, s0, hung);
-    if fit < sg.len() {
+    let (judged_steps, judged_s0, judged_hung) = judged(&sg, &arranged);
+    let fit = fitting(&judged_steps, judged_s0, judged_hung);
+    let (steps, s0) = if fit < sg.len() {
         cx.out.overflow = true;
         fits = sg.get(fit..).and_then(|rest| rest.iter().map(|g| g.byte).min()).unwrap_or(text_len);
-    }
+        // The glyphs that fit are placed where what fits was judged, as before: the tracking left
+        // out belongs to a glyph that isn't drawn.
+        (judged_steps, judged_s0)
+    } else {
+        (arranged.0, arranged.1)
+    };
+    // Where the line starts along the path, which SVG export anchors aligned type from.
+    cx.out.path_start = Some(s0);
     // Align to Path: how far down (glyph space) a glyph moves to run the top of its em box, half the
     // height of the top of its H or the bottom of its font's bounding box along the path instead of its
     // baseline, each glyph by its own face, size and vertical scale. In vertical type the glyph
     // moves half its em (with its horizontal scale) for Ascender and Descender, and stays for Center.
     // An inline graphic moves as a character of its run would, by its run's vertical scale in both.
-    let vertical = cx.vertical;
     let rise_of = |g: &SGlyph| {
         let em = g.face.units_per_em() * if vertical { g.sx } else { g.sy };
         let h = if vertical { PathAlignHeights { top: 0.5, bottom: -0.5, center: 0.0 } } else { g.face.path_align_heights() };

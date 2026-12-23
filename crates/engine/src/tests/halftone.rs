@@ -1,6 +1,7 @@
 //! Object → Vector Halftone.
 
 use serde_json::json;
+use vectorcraft_doc::{AppearanceItem, Node};
 
 use crate::tests_adjust::{fill_hex, node, red_rect, session};
 use crate::tests_menucmds::{place_undecodable_png, warns_undecoded};
@@ -63,6 +64,240 @@ fn halftone_options() {
         let mut s = session();
         red_rect(&mut s);
         assert!(s.execute("object.vectorHalftone", &bad).is_err(), "{bad}");
+    }
+}
+
+/// The hex colors of the strokes in `n`, bottom to top.
+fn stroke_colors(n: &Node) -> Vec<String> {
+    let own = n.appearance.items.iter().filter_map(|i| match i {
+        AppearanceItem::Stroke(s) => s.paint.color().map(|c| c.to_hex()),
+        AppearanceItem::Fill(_) => None,
+    });
+    own.chain(n.children().into_iter().flatten().flat_map(|c| stroke_colors(c))).collect()
+}
+
+fn ids_in(n: &Node, ids: &mut Vec<u64>) {
+    ids.push(n.id.0);
+    n.children().into_iter().flatten().for_each(|c| ids_in(c, ids));
+}
+
+#[test]
+fn halftone_keeps_a_white_stroke_as_a_stroke() {
+    let mut s = session();
+    let a = red_rect(&mut s);
+    s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    s.execute("paint.setStroke", &json!({"color": "#ffffff"})).unwrap();
+    // A second rectangle covers a part of the stroke, which leaves the rest in a clip group.
+    let b = NodeId(s.execute("shape.rectangle", &json!({"x": 50, "y": 10, "width": 60, "height": 30})).unwrap()["id"].as_u64().unwrap());
+    s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    let r = s.execute("object.vectorHalftone", &json!({"frequency": 18})).unwrap();
+    let g = node(&s, NodeId(r["id"].as_u64().unwrap()));
+    let ch = g.children().unwrap();
+    assert_eq!(ch.len(), 2, "the dots and the stroke above them");
+    assert!(stroke_colors(&ch[0]).is_empty());
+    assert_eq!(stroke_colors(&ch[1]), ["#ffffff"]);
+    let mut ids = vec![];
+    ids_in(&g, &mut ids);
+    let count = ids.len();
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(ids.len(), count, "every object has an id of its own");
+
+    // Nothing but a white stroke, or one around a white fill: the stroke, and no dots.
+    for fill in [json!({"none": true}), json!({"color": "#ffffff"})] {
+        let mut s = session();
+        red_rect(&mut s);
+        s.execute("paint.setFill", &fill).unwrap();
+        s.execute("paint.setStroke", &json!({"color": "#ffffff"})).unwrap();
+        let r = s.execute("object.vectorHalftone", &json!({"frequency": 18})).unwrap();
+        assert_eq!(r["dots"], 0, "{fill}");
+        assert_eq!(stroke_colors(&node(&s, NodeId(r["id"].as_u64().unwrap()))), ["#ffffff"], "{fill}");
+    }
+
+    // A black stroke is halftoned: no stroke is left.
+    let mut s = session();
+    red_rect(&mut s);
+    s.execute("paint.setStroke", &json!({"color": "#000000"})).unwrap();
+    let r = s.execute("object.vectorHalftone", &json!({"frequency": 18})).unwrap();
+    assert!(stroke_colors(&node(&s, NodeId(r["id"].as_u64().unwrap()))).is_empty());
+}
+
+#[test]
+fn a_live_halftones_white_stroke_is_exported_and_expanded() {
+    let mut s = session();
+    red_rect(&mut s);
+    s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    s.execute("paint.setStroke", &json!({"color": "#ffffff"})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "addon.color.halftone", "params": {"frequency": 18}})).unwrap();
+    let svg = s.execute("document.serialize", &json!({"format": "svg"})).unwrap()["text"].as_str().unwrap().to_lowercase();
+    assert!(svg.contains("stroke=\"#fff"), "{svg}");
+    s.execute("effect.expandAppearance", &json!({})).unwrap();
+    let art = s.doc().unwrap().doc.layers.iter().flat_map(|l| stroke_colors(l)).collect::<Vec<_>>();
+    assert_eq!(art, ["#ffffff"]);
+}
+
+#[test]
+fn expanding_halftoned_symbol_instances_gives_each_stroke_its_own_id() {
+    let mut s = session();
+    red_rect(&mut s);
+    s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    s.execute("paint.setStroke", &json!({"color": "#ffffff"})).unwrap();
+    let first = s.execute("symbol.new", &json!({"name": "Outlined square"})).unwrap()["id"].as_u64().unwrap();
+    let second = s.execute("symbol.place", &json!({"name": "Outlined square", "x": 140, "y": 100})).unwrap()["id"].as_u64().unwrap();
+    let groups = [first, second].map(|id| {
+        s.execute("select.set", &json!({"ids": [id]})).unwrap();
+        s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap()
+    });
+    s.execute("select.set", &json!({"ids": groups})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "addon.color.halftone", "params": {"frequency": 18}})).unwrap();
+    s.execute("effect.expandAppearance", &json!({})).unwrap();
+
+    let doc = &s.doc().unwrap().doc;
+    for id in groups {
+        let group = doc.node(NodeId(id)).unwrap();
+        assert!(group.appearance.effects.is_empty());
+        assert_eq!(stroke_colors(group), ["#ffffff"]);
+    }
+    let mut ids = std::collections::HashSet::new();
+    let mut unique = |n: &Node| assert!(ids.insert(n.id), "duplicate ID {}", n.id.0);
+    doc.walk(&mut unique);
+    for symbol in &doc.symbols {
+        symbol.art.walk(&mut unique);
+    }
+}
+
+fn halftone_over_the_stroke_cut_limit() -> Session {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{FillLayer, StrokeLayer};
+
+    let mut s = session();
+    let id = s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 8, "height": 8})).unwrap()["id"].as_u64().unwrap();
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let items = &mut doc.node_mut(NodeId(id)).unwrap().appearance.items;
+    let fill = AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK)));
+    let stroke = AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::WHITE), 1.0));
+    *items = vec![fill.clone(), stroke];
+    items.extend(std::iter::repeat_n(fill, 4097));
+
+    s.execute("effect.apply", &json!({"effect": "addon.color.halftone", "params": {"frequency": 18, "clip": false}})).unwrap();
+    s
+}
+
+#[test]
+fn expanding_a_halftone_warns_when_white_strokes_stay_in_the_dots() {
+    use vectorcraft_render::addons::halftone::UNCUT_STROKES_WARNING;
+
+    let mut s = halftone_over_the_stroke_cut_limit();
+    let result = s.execute("effect.expandAppearance", &json!({})).unwrap();
+    assert_eq!(result["warning"], json!(UNCUT_STROKES_WARNING));
+    assert_eq!(result["warningDetails"], json!([UNCUT_STROKES_WARNING]));
+}
+
+#[test]
+fn exporting_a_halftone_to_svg_warns_when_white_strokes_stay_in_the_dots() {
+    use vectorcraft_render::addons::halftone::UNCUT_STROKES_WARNING;
+
+    let result = halftone_over_the_stroke_cut_limit().execute("document.export", &json!({"format": "svg"})).unwrap();
+    assert!(result["warnings"].as_array().unwrap().contains(&json!(UNCUT_STROKES_WARNING)));
+}
+
+#[test]
+fn exports_warn_about_white_strokes_in_the_dots_only_for_the_art_they_show() {
+    use vectorcraft_render::addons::halftone::UNCUT_STROKES_WARNING;
+
+    let mut s = halftone_over_the_stroke_cut_limit();
+    s.execute("artboard.new", &json!({"x": 1000, "y": 0, "width": 200, "height": 200})).unwrap();
+    // A halftone whose white stroke is separated.
+    s.execute("shape.rectangle", &json!({"x": 1020, "y": 20, "width": 40, "height": 40})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    s.execute("paint.setStroke", &json!({"color": "#ffffff", "width": 4})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "addon.color.halftone", "params": {"frequency": 18}})).unwrap();
+    // A brush whose art has no halftone.
+    s.execute("shape.rectangle", &json!({"x": 1100, "y": 100, "width": 40, "height": 40})).unwrap();
+    s.execute("brush.apply", &json!({"name": "Charcoal"})).unwrap();
+    for format in ["pdf", "eps", "emf", "svg"] {
+        for (artboard, warns) in [(0, true), (1, false)] {
+            let result = s.execute("document.export", &json!({"format": format, "artboard": artboard})).unwrap();
+            let warned = result["warnings"].as_array().is_some_and(|w| w.contains(&json!(UNCUT_STROKES_WARNING)));
+            assert_eq!(warned, warns, "{format}, artboard {artboard}: {}", result["warnings"]);
+        }
+    }
+}
+
+/// PDF 1.4 has no layers, so createLayers doesn't write a hidden layer there, except in a PDF/A file
+/// that a long page raises to PDF 1.6.
+#[test]
+fn a_pdf_warns_about_white_strokes_on_a_hidden_layer_only_when_it_writes_the_layer() {
+    use vectorcraft_render::addons::halftone::UNCUT_STROKES_WARNING;
+
+    let mut s = halftone_over_the_stroke_cut_limit();
+    let layer = s.doc().unwrap().doc.layers[0].id.0;
+    s.execute("layer.setProps", &json!({"id": layer, "visible": false})).unwrap();
+    let mut check = |width: f64, standard: &str, compatibility: &str, warns: bool| {
+        std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).artboards[0].rect = craft_geom::Rect::new(0.0, 0.0, width, 600.0);
+        let p = json!({"format": "pdf", "createLayers": true, "preserveEditing": false, "standard": standard, "compatibility": compatibility});
+        let result = s.execute("document.export", &p).unwrap();
+        let warned = result["warnings"].as_array().is_some_and(|w| w.contains(&json!(UNCUT_STROKES_WARNING)));
+        assert_eq!(warned, warns, "{standard}, PDF {compatibility}, {width} pt wide: {}", result["warnings"]);
+    };
+    check(800.0, "none", "1.7", true);
+    check(800.0, "none", "1.4", false);
+    check(800.0, "pdfA2b", "1.4", false);
+    check(17_000.0, "pdfA2b", "1.4", true);
+}
+
+#[test]
+fn a_web_export_warns_about_white_strokes_in_the_dots_only_for_its_slices() {
+    use vectorcraft_render::addons::halftone::UNCUT_STROKES_WARNING;
+
+    let mut s = halftone_over_the_stroke_cut_limit();
+    let mut slice = |at: f64| s.execute("object.slice.create", &json!({"x": at, "y": at, "width": 60, "height": 60})).unwrap()["id"].clone();
+    let (over, away) = (slice(0.0), slice(100.0));
+    for (id, warns) in [(over.clone(), true), (away, false)] {
+        s.execute("object.slice.select", &json!({"slices": [id.clone()]})).unwrap();
+        let layout = s.execute("slice.list", &json!({})).unwrap()["slices"].as_array().unwrap().clone();
+        let number = layout.iter().find(|a| a["id"] == id).unwrap()["number"].clone();
+        for (command, params) in [
+            ("document.exportForWeb", json!({"slices": "selected"})),
+            ("document.exportForWeb.preview", json!({"slice": number})),
+            ("webExport.optimizeToFileSize", json!({"desiredK": 100, "use": "currentSlice"})),
+        ] {
+            let result = s.execute(command, &params).unwrap();
+            assert_eq!(result["warnings"].as_array().unwrap().contains(&json!(UNCUT_STROKES_WARNING)), warns, "{command}");
+        }
+    }
+    let warned = |s: &mut Session, slices: &str| {
+        let result = s.execute("document.exportForWeb", &json!({"slices": slices, "output": "html"})).unwrap();
+        result["warnings"].as_array().unwrap().contains(&json!(UNCUT_STROKES_WARNING))
+    };
+    // A slice without an image does not show the dots.
+    s.execute("object.slice.select", &json!({"slices": [over]})).unwrap();
+    s.execute("object.slice.options", &json!({"kind": "noImage"})).unwrap();
+    for slices in ["all", "selected"] {
+        assert!(!warned(&mut s, slices), "{slices}");
+    }
+    // Without slices the image shows them.
+    assert!(warned(&mut s, "none"));
+}
+
+#[test]
+fn a_web_export_gives_no_warning_about_white_strokes_on_a_template_layer() {
+    use vectorcraft_render::addons::halftone::UNCUT_STROKES_WARNING;
+
+    let mut s = halftone_over_the_stroke_cut_limit();
+    let halftone = s.doc().unwrap().doc.layers[0].children().unwrap()[0].appearance.clone();
+    let layer = s.execute("layer.new", &json!({"name": "Trace"})).unwrap()["id"].clone();
+    let copy = s.execute("shape.rectangle", &json!({"x": 120, "y": 120, "width": 8, "height": 8})).unwrap()["id"].as_u64().unwrap();
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    doc.node_mut(NodeId(copy)).unwrap().appearance = halftone;
+    let slice = s.execute("object.slice.create", &json!({"x": 100, "y": 100, "width": 60, "height": 60})).unwrap()["id"].clone();
+    for template in [false, true] {
+        s.execute("layer.setProps", &json!({"id": layer, "template": template})).unwrap();
+        s.execute("object.slice.select", &json!({"slices": [slice]})).unwrap();
+        let result = s.execute("document.exportForWeb", &json!({"slices": "selected"})).unwrap();
+        assert_eq!(result["warnings"].as_array().unwrap().contains(&json!(UNCUT_STROKES_WARNING)), !template);
     }
 }
 
@@ -350,4 +585,225 @@ fn halftone_keeps_a_compound_hole_inside_one_cell() {
             }
         }
     }
+}
+
+/// Euclidean and Elliptical cells just below half tone with corners past it (where a 45% gray meets
+/// a 60% one, on a screen turned 45°) become paths with no overlapping parts, through Object ›
+/// Vector Halftone and through Expand Appearance of the live effect: no two parts of a path cover
+/// each other, no two holes do, and each path's parts less its holes add up to the area it fills.
+#[test]
+fn halftone_paths_to_edit_have_no_overlapping_parts() {
+    use craft_geom::{FillRule, PathData, Rect, Shape, shapes};
+    use craft_pathops::BoolOp;
+    let no_overlaps = |g: &vectorcraft_doc::Node, what: &str| {
+        let paths: Vec<_> = g.children().unwrap().iter().filter_map(|n| n.path_data().cloned()).collect();
+        assert!(!paths.is_empty(), "{what}");
+        for path in paths {
+            // A hole runs the other way round from the parts around it. The parts that run one
+            // way must not cover each other, nor must the holes. The path then fills the parts
+            // less the holes plus twice any hole area outside the parts, so the parts less the
+            // holes add up to the area the path fills only when every hole lies inside ink.
+            let page = shapes::rectangle(Rect::new(-100.0, -100.0, 300.0, 300.0));
+            let filled = |path: &PathData| {
+                craft_pathops::boolean(path, FillRule::NonZero, &page, FillRule::NonZero, BoolOp::Intersect).to_bezpath().area().abs()
+            };
+            let largest = path.subpaths.iter().map(|s| s.area()).fold(0.0_f64, |a, b| if b.abs() > a.abs() { b } else { a });
+            let (outer, holes): (Vec<_>, Vec<_>) = path.subpaths.iter().cloned().partition(|s| s.area().signum() == largest.signum());
+            for (kind, subpaths) in [("parts", outer), ("holes", holes)] {
+                let sum: f64 = subpaths.iter().map(|s| s.area().abs()).sum();
+                let covered = if subpaths.is_empty() { 0.0 } else { filled(&PathData::new(subpaths)) };
+                assert!((sum - covered).abs() < 1e-3 * sum.max(1.0), "{what}: {kind} of {sum} cover {covered}");
+            }
+            let parts = largest.signum() * path.subpaths.iter().map(|s| s.area()).sum::<f64>();
+            let fill = filled(&path);
+            assert!(fill > 0.0 && (parts - fill).abs() < 1e-3 * fill, "{what}: parts less holes {parts} for a fill of {fill}");
+        }
+    };
+    for shape in ["euclidean", "elliptical"] {
+        for live in [false, true] {
+            let mut s = session();
+            let mut ids = vec![];
+            for (x, gray) in [(20, "#8c8c8c"), (60, "#666666")] {
+                let r = s.execute("shape.rectangle", &json!({"x": x, "y": 20, "width": 40, "height": 60})).unwrap();
+                ids.push(r["id"].as_u64().unwrap());
+                s.execute("paint.setFill", &json!({"color": gray})).unwrap();
+                s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+            }
+            let g = NodeId(s.execute("object.group", &json!({"ids": ids})).unwrap()["id"].as_u64().unwrap());
+            let params = json!({"shape": shape, "frequency": 18, "angle": 45, "clip": false});
+            let dots = if live {
+                s.execute("effect.apply", &json!({"effect": "addon.color.halftone", "params": params})).unwrap();
+                s.execute("effect.expandAppearance", &json!({})).unwrap();
+                node(&s, g)
+            } else {
+                let r = s.execute("object.vectorHalftone", &params).unwrap();
+                node(&s, NodeId(r["id"].as_u64().unwrap()))
+            };
+            no_overlaps(&dots, &format!("{shape}, live {live}"));
+        }
+    }
+}
+
+/// The ink screens of red art in CMYK (magenta and yellow) with `params` over 18 lpi square dots,
+/// as their fill colors and paths.
+fn cmyk_inks_of(params: serde_json::Value) -> Vec<(String, craft_geom::PathData)> {
+    let mut s = session();
+    red_rect(&mut s);
+    let mut p = json!({"frequency": 18, "mode": "cmyk", "shape": "square"});
+    if let (Some(p), Some(given)) = (p.as_object_mut(), params.as_object()) {
+        p.extend(given.clone());
+    }
+    let r = s.execute("object.vectorHalftone", &p).unwrap();
+    let g = node(&s, NodeId(r["id"].as_u64().unwrap()));
+    g.children().unwrap().iter().map(|c| (fill_hex(c), c.path_data().unwrap().clone())).collect()
+}
+
+#[test]
+fn halftone_cmyk_inks_take_their_own_angles_and_can_be_hidden() {
+    let classic = cmyk_inks_of(json!({}));
+    assert_eq!(classic.len(), 2, "red art has magenta and yellow screens");
+    let given = json!({"cyanAngle": -30, "magentaAngle": 30, "yellowAngle": -45, "blackAngle": 0, "cyanVisible": true, "blackVisible": true});
+    assert_eq!(cmyk_inks_of(given), classic, "the default ink angles are the classic ones");
+    // Magenta turned level: its dots move, yellow's stay.
+    let level = cmyk_inks_of(json!({"magentaAngle": -45}));
+    assert_eq!(level.len(), 2);
+    assert_eq!(level[0], classic[0], "yellow keeps its screen");
+    assert_ne!(level[1].1, classic[1].1, "magenta's screen turned");
+    // The ink angle counts from the screen angle.
+    assert_eq!(cmyk_inks_of(json!({"angle": 0, "magentaAngle": 75}))[1], classic[1]);
+    // A hidden ink draws no dots.
+    assert_eq!(cmyk_inks_of(json!({"yellowVisible": false})), vec![classic[1].clone()], "only magenta is left");
+    // With the inks the art has hidden, the refusal names the inks rather than the tone.
+    let mut s = session();
+    red_rect(&mut s);
+    let err = s.execute("object.vectorHalftone", &json!({"mode": "cmyk", "magentaVisible": false, "yellowVisible": false})).unwrap_err();
+    assert!(err.to_string().contains("the shown inks have no dots"), "{err}");
+    // A white stroke that would be left alone does not hide that.
+    s.execute("paint.setStroke", &json!({"color": "#ffffff"})).unwrap();
+    let err = s.execute("object.vectorHalftone", &json!({"mode": "cmyk", "magentaVisible": false, "yellowVisible": false})).unwrap_err();
+    assert!(err.to_string().contains("the shown inks have no dots"), "{err}");
+    // Art with no ink on any screen is too light, whichever inks are hidden.
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ffffff"})).unwrap();
+    let err = s.execute("object.vectorHalftone", &json!({"mode": "cmyk", "magentaVisible": false})).unwrap_err();
+    assert!(err.to_string().contains("too light for any dots"), "{err}");
+}
+
+/// `effect.setParams` with the values a live halftone already has, its ink defaults included, is no
+/// edit and records no undo step; a changed ink is one.
+#[test]
+fn halftone_unchanged_ink_settings_record_no_undo_step() {
+    let mut s = session();
+    red_rect(&mut s);
+    s.execute("effect.apply", &json!({"effect": "addon.color.halftone", "params": {"mode": "cmyk", "magentaAngle": 15}})).unwrap();
+    let applied = s.doc().unwrap().doc.clone();
+    let undo = s.doc().unwrap().history.undo.len();
+    for same in [json!({"blackVisible": true}), json!({"magentaAngle": 15.0, "cyanAngle": -30}), json!({"frequency": 20, "mode": "cmyk"})] {
+        let r = s.execute("effect.setParams", &json!({"index": 0, "params": same})).unwrap();
+        assert_eq!(r["ids"], json!([]), "{same}");
+        assert_eq!(s.doc().unwrap().doc, applied, "{same} changed the effect");
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo, "{same} recorded an undo step");
+    }
+    // The visibility the effect already has is no change either.
+    s.execute("effect.setParams", &json!({"index": 0, "visible": true, "params": {"blackVisible": true}})).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo, "repeating the effect's visibility recorded an undo step");
+    s.execute("effect.setParams", &json!({"index": 0, "params": {"blackVisible": false}})).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+}
+
+#[test]
+fn halftone_inks_refuse_bad_values_and_all_four_hidden() {
+    let mut hidden = json!({"mode": "cmyk", "cyanVisible": false, "magentaVisible": false, "yellowVisible": false, "blackVisible": false});
+    for bad in
+        [hidden.clone(), json!({"cyanAngle": "10"}), json!({"magentaVisible": 1}), json!({"blackAngle": null}), json!({"yellowVisible": "false"})]
+    {
+        let mut s = session();
+        red_rect(&mut s);
+        let before = s.doc().unwrap().doc.clone();
+        assert!(matches!(s.execute("object.vectorHalftone", &bad), Err(EngineError::BadParams { .. })), "{bad}");
+        assert!(s.execute("effect.apply", &json!({"effect": "addon.color.halftone", "params": bad})).is_err(), "{bad}");
+        assert_eq!(s.doc().unwrap().doc, before, "{bad} changed the document");
+    }
+    // A CMYK edit cannot hide the last visible ink.
+    let mut s = session();
+    let id = red_rect(&mut s);
+    let three = json!({"mode": "CmYk", "cyanVisible": false, "magentaVisible": false, "yellowVisible": false});
+    s.execute("effect.apply", &json!({"effect": "addon.color.halftone", "params": three})).unwrap();
+    let applied = s.doc().unwrap().doc.clone();
+    let undo = s.doc().unwrap().history.undo.len();
+    let err = s.execute("effect.setParams", &json!({"index": 0, "params": {"blackVisible": false}})).unwrap_err();
+    assert!(matches!(err, EngineError::BadParams { .. }), "{err}");
+    assert_eq!(s.doc().unwrap().doc, applied, "the refused edit changed the effect");
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo, "the refused edit recorded an undo step");
+    // An edit with an ink value of the wrong type is refused too.
+    for bad in [json!({"cyanAngle": "10"}), json!({"magentaVisible": 1})] {
+        let err = s.execute("effect.setParams", &json!({"index": 0, "params": bad})).unwrap_err();
+        assert!(matches!(err, EngineError::BadParams { .. }), "{bad}: {err}");
+        assert_eq!(s.doc().unwrap().doc, applied, "{bad} changed the effect");
+    }
+    // Showing another ink in the same edit lets black be hidden.
+    s.execute("effect.setParams", &json!({"index": 0, "params": {"blackVisible": false, "magentaVisible": true}})).unwrap();
+    let inks = vectorcraft_render::effects::addons::halftone::Halftone::of(&node(&s, id)).unwrap().inks;
+    assert_eq!(inks.map(|i| i.visible), [false, true, false, false]);
+
+    // Mono screens read no inks, so all four may be hidden; switching such an effect to CMYK is refused.
+    hidden["mode"] = json!("mono");
+    let mut mono = session();
+    red_rect(&mut mono);
+    mono.execute("object.vectorHalftone", &hidden).unwrap();
+    red_rect(&mut mono);
+    mono.execute("effect.apply", &json!({"effect": "addon.color.halftone", "params": hidden})).unwrap();
+
+    s.execute("effect.setParams", &json!({"index": 0, "params": hidden})).unwrap();
+    let mono_effect = vectorcraft_render::effects::addons::halftone::Halftone::of(&node(&s, id)).unwrap();
+    assert!(mono_effect.mono && mono_effect.inks.iter().all(|ink| !ink.visible));
+    let before = s.doc().unwrap().doc.clone();
+    let undo = s.doc().unwrap().history.undo.len();
+    let err = s.execute("effect.setParams", &json!({"index": 0, "params": {"mode": "CmYk"}})).unwrap_err();
+    assert!(matches!(err, EngineError::BadParams { .. }), "{err}");
+    assert!(err.to_string().contains("at least one of cyanVisible"), "{err}");
+    assert_eq!(s.doc().unwrap().doc, before, "the refused mode change changed the effect");
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo, "the refused mode change recorded an undo step");
+}
+
+/// A stored CMYK halftone with every ink hidden, which the commands refuse and the effect draws
+/// with all four inks, takes edits: the inks an edit leaves out are stored as shown.
+#[test]
+fn halftone_edits_of_stored_cmyk_with_every_ink_hidden_show_the_inks_left_out() {
+    use vectorcraft_render::effects::addons::halftone::Halftone;
+    let hidden = json!({"mode": "cmyk", "cyanVisible": false, "magentaVisible": false, "yellowVisible": false, "blackVisible": false});
+    for (edit, want) in [
+        (json!({"frequency": 30}), [true, true, true, true]),
+        (json!({"cyanVisible": false}), [false, true, true, true]),
+        (json!({"magentaVisible": true, "blackVisible": false}), [true, true, true, false]),
+    ] {
+        let mut s = session();
+        let id = red_rect(&mut s);
+        s.execute("effect.apply", &json!({"effect": "addon.color.halftone", "params": {"mode": "cmyk"}})).unwrap();
+        std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap().appearance.effects[0].params = hidden.clone();
+        s.execute("effect.setParams", &json!({"index": 0, "params": edit})).unwrap_or_else(|e| panic!("{edit}: {e}"));
+        let inks = Halftone::of(&node(&s, id)).unwrap().inks;
+        assert_eq!(inks.map(|i| i.visible), want, "{edit}");
+    }
+}
+
+/// `effect.setParams` with `params: {}` and a `visible` across several effects keeps the stored inks
+/// of an effect whose visibility it leaves as it was, while it shows another one.
+#[test]
+fn halftone_visibility_edit_of_several_effects_keeps_inks_of_an_effect_it_leaves_as_it_was() {
+    let hidden = json!({"mode": "cmyk", "cyanVisible": false, "magentaVisible": false, "yellowVisible": false, "blackVisible": false});
+    let mut s = session();
+    let shown = red_rect(&mut s);
+    s.execute("effect.apply", &json!({"effect": "addon.color.halftone", "params": {"mode": "cmyk"}})).unwrap();
+    let off = red_rect(&mut s);
+    s.execute("effect.apply", &json!({"effect": "addon.color.halftone", "params": {"mode": "cmyk"}})).unwrap();
+    {
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        doc.node_mut(shown).unwrap().appearance.effects[0].params = hidden.clone();
+        doc.node_mut(off).unwrap().appearance.effects[0].visible = false;
+    }
+    s.execute("select.set", &json!({"ids": [shown.0, off.0]})).unwrap();
+    s.execute("effect.setParams", &json!({"index": 0, "visible": true, "params": {}})).unwrap();
+    assert!(node(&s, off).appearance.effects[0].visible, "the hidden effect is shown");
+    assert_eq!(node(&s, shown).appearance.effects[0].params, hidden, "the stored inks of the effect already shown changed");
 }

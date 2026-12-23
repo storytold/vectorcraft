@@ -905,12 +905,21 @@ fn emf_and_wmf_write_the_masked_pixels() {
 
 #[test]
 fn legacy_ai_writes_the_masked_pixels() {
-    written_with_the_mask(|d| written(d, "ai", json!({"aiVersion": 7})));
+    // Each export can fall in a different minute. Compare every byte except the generated date.
+    written_with_the_mask(|d| {
+        written(d, "ai", json!({"aiVersion": 7}))
+            .into_iter()
+            .map(|bytes| {
+                let lines = bytes.split_inclusive(|byte| *byte == b'\n');
+                lines.filter(|line| !line.starts_with(b"%%CreationDate:")).flatten().copied().collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+    });
 }
 
 #[test]
 fn ai_editing_data_writes_the_masked_pixels() {
-    let o = vectorcraft_eps::AiEditingOptions { title: "art".into(), created: Some(0) };
+    let o = vectorcraft_eps::AiEditingOptions { title: "art".into(), created: Some(0), ..Default::default() };
     written_with_the_mask(|d| vectorcraft_eps::export_ai_editing(d, &o).unwrap().program);
 }
 

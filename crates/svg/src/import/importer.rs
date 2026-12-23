@@ -1,6 +1,6 @@
 use super::convert::{aff, bezpath, blend, clip_shapes, drawn_ellipse, gradient_stops, is_plain, made_up, rule, uncut, unique_name, without_ids};
 use super::layers::filter_names;
-use super::prepass::link;
+use super::prepass::{Label, link};
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BlendMode, Color, Dash, FillLayer, FillRule, Gradient, GradientGeom, GradientKind, GradientPaint,
     GradientStop, ImageBlob, ImageObject, Importer, LineCap, LineJoin, Node, NodeId, NodeKind, Paint, PathData, PatternDef, Point, Rect, Reuse,
@@ -34,6 +34,20 @@ pub(super) struct SymbolMade {
 /// pixels have keys of their own, and reading one file's pixels in changes that file's images only.
 fn linked_key(bytes: &[u8], path: &str) -> String {
     format!("img-{:016x}-{}", fnv1a(bytes), vectorcraft_doc::links::hash_bytes(path.as_bytes()))
+}
+
+/// Does making the paints of `n` white ([`vectorcraft_doc::node::whiten`]) make all it draws white?
+/// Images, patterns, symbols, type (it may have color glyphs) and effects keep their colors, and
+/// some blend modes make white art dark.
+fn can_whiten(n: &Node) -> bool {
+    let kind = match &n.kind {
+        NodeKind::Group { children, .. } => children.iter().all(|c| can_whiten(c)),
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => true,
+        _ => false,
+    };
+    kind && n.blend == BlendMode::Normal
+        && n.appearance.effects.is_empty()
+        && n.appearance.items.iter().all(|i| !matches!(i.paint(), Paint::Pattern { .. }))
 }
 
 impl Importer {
@@ -126,7 +140,28 @@ impl Importer {
 
     /// The object name for an element id: its label (see [`labels`]), else the id itself.
     pub(super) fn name_of<'a>(&'a self, id: &'a str) -> &'a str {
-        self.labels.get(id).map_or(id, String::as_str)
+        self.labels.get(id).map_or(id, |label| label.name.as_str())
+    }
+
+    /// Store custom IDs independently of the Layers name. IDs generated from that name
+    /// should continue to follow renames.
+    pub(super) fn keep_imported_id(id: &str, label: Option<&Label>, node: &mut Node) {
+        let Some(label) = label.filter(|label| label.explicit_id || label.from_data_name) else { return };
+        if made_up(id) || !crate::source::valid_id(id) {
+            return;
+        }
+        let base = crate::export::sanitize_id(&label.name);
+        // Unique export IDs prepend `u`, ten lowercase hex digits and a hyphen.
+        let matches_name = |candidate: &str| {
+            candidate == base
+                || candidate.strip_prefix('u').and_then(|rest| rest.split_once('-')).is_some_and(|(hex, name)| {
+                    name == base && hex.len() == 10 && hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                })
+        };
+        let generated = matches_name(id) || (label.has_unsuffixed_id && id.rsplit_once('-').is_some_and(|(stem, _)| matches_name(stem)));
+        if label.explicit_id || !generated {
+            node.edit_attrs(|attrs| attrs.svg_id = Some(id.to_owned()));
+        }
     }
 
     /// A marked group exposed by folding unnamed single-child wrappers. Track the resulting
@@ -267,6 +302,7 @@ impl Importer {
         let mut n = Node::new(nid, kind);
         if !id.is_empty() && !made_up(id) {
             n.name = Some(self.name_of(id).to_string());
+            Self::keep_imported_id(id, self.labels.get(id), &mut n);
             if self.wanted.contains(id) {
                 self.found.entry(id.to_string()).or_insert(nid);
             }
@@ -312,7 +348,7 @@ impl Importer {
             xf *= aff(s.transform());
             inner = s;
         }
-        let mut kids = self.children(inner, Affine::IDENTITY);
+        let mut kids = self.shared_children(inner, Affine::IDENTITY);
         let art = match kids.len() {
             0 => return None,
             1 => Arc::unwrap_or_clone(kids.pop()?),
@@ -436,10 +472,18 @@ impl Importer {
             (None, id) => format!("'{id}'"),
         };
         let mask = g.mask().and_then(|m| self.opacity_mask(m, ts, &label));
+        // In a mask, a filter that only makes its art white is left out, the art white instead: the
+        // filter would run each time the mask is drawn (#14052). Not in the art of a symbol or a
+        // pattern the mask shows ([`Self::shared_children`]).
+        let (white, ready) = match g.filters() {
+            [f] if self.in_mask && !is_text && fx::whitens(f) => self.white_children(g, f, ts).map(|(white, children)| (white, Some(children)))?,
+            _ => (false, None),
+        };
         // Blurs, shadows and glows become live effects (see [`fx`]); other filters, and blurs that
         // differ by direction in the document, become Effect › SVG Filters effects that keep their XML.
         let effects = match g.filters() {
             [] => vec![],
+            _ if white => vec![],
             filters => fx::imported(filters, ts, &self.blends, &self.filter_sources).map(|(fx, _)| fx).unwrap_or_else(|| {
                 // usvg wraps a filtered element in a group of its own: name the element then.
                 let on = match g.children() {
@@ -457,8 +501,8 @@ impl Importer {
                 vec![]
             }),
         };
-        let mut children = match text {
-            Some(t) => t,
+        let mut children = match text.or(ready) {
+            Some(c) => c,
             None => self.children(g, ts),
         };
         let mut n = if let Some(cp) = g.clip_path() {
@@ -494,7 +538,10 @@ impl Importer {
                 if mask.is_some() {
                     c.extras_mut().mask = mask;
                 }
-                c.appearance.effects.extend(effects);
+                // Even adding nothing would end the sharing of a compound path's appearance.
+                if !effects.is_empty() {
+                    c.appearance.effects.extend(effects);
+                }
                 return Some(c);
             }
             let mut n = self.named(id, NodeKind::Group { children, clip: false })?;
@@ -509,6 +556,31 @@ impl Importer {
             self.sublayer_groups.insert(n.id);
         }
         Some(n)
+    }
+
+    /// The children of group `g`, whose filter `f` only makes art white. True with them white and cut
+    /// to the filter's region; false with them as they are, when their colors aren't all in their
+    /// paints ([`can_whiten`]).
+    fn white_children(&mut self, g: &usvg::Group, f: &usvg::filter::Filter, ts: Affine) -> Option<(bool, Vec<Arc<Node>>)> {
+        let mut children = self.children(g, ts);
+        if children.is_empty() || !children.iter().all(|c| can_whiten(c)) {
+            return Some((false, children));
+        }
+        children.iter_mut().for_each(|c| vectorcraft_doc::node::whiten(Arc::make_mut(c)));
+        let art = match children.len() {
+            1 => Arc::unwrap_or_clone(children.pop()?),
+            _ => self.named("", NodeKind::Group { children, clip: false })?,
+        };
+        Some((true, vec![Arc::new(self.region_clipped(art, f.rect(), ts)?)]))
+    }
+
+    /// The children of `g` as the art of a symbol or a pattern: art outside the mask may show it
+    /// too, so it isn't made for the mask.
+    fn shared_children(&mut self, g: &usvg::Group, acc: Affine) -> Vec<Arc<Node>> {
+        let in_mask = std::mem::take(&mut self.in_mask);
+        let children = self.children(g, acc);
+        self.in_mask = in_mask;
+        children
     }
 
     /// `n`, made of group `g` (whose user space `ts` maps to the document), clipped to the regions
@@ -589,7 +661,9 @@ impl Importer {
         {
             nodes = rest;
         }
+        let outer = std::mem::replace(&mut self.in_mask, true);
         let mut children: Vec<Arc<Node>> = nodes.iter().filter_map(|c| self.node(c, ts)).map(Arc::new).collect();
+        self.in_mask = outer;
         if m.kind() == usvg::MaskType::Alpha {
             children.iter_mut().for_each(|c| vectorcraft_doc::node::whiten(Arc::make_mut(c)));
             let mut image = false;
@@ -783,7 +857,7 @@ impl Importer {
             usvg::SpreadMethod::Reflect => GradientSpread::Reflect,
             usvg::SpreadMethod::Repeat => GradientSpread::Repeat,
         };
-        Paint::Gradient(Box::new(GradientPaint { gradient, geom: Some(geom), angle: geom.angle_deg(), swatch: None, freeform: None }))
+        Paint::Gradient(Box::new(GradientPaint { geom: Some(geom), angle: geom.angle_deg(), ..GradientPaint::new(gradient) }))
     }
 
     /// `<pattern>` → a pattern swatch painted with the pattern's tile placement. The swatch art is
@@ -796,7 +870,7 @@ impl Importer {
             return Paint::Pattern { pattern: name.clone(), xf };
         }
         let tile = Rect::new(0.0, 0.0, r.width() as f64, r.height() as f64);
-        let content = self.children(pt.root(), aff(pt.root().transform()));
+        let content = self.shared_children(pt.root(), aff(pt.root().transform()));
         if content.is_empty() {
             return Paint::None;
         }
@@ -927,7 +1001,10 @@ impl Importer {
             NodeKind::Image(Box::new(ImageObject { key, width: pw, height: ph, xf, link, placement: Default::default(), pixels: None })),
         )?;
 
-        if i.rendering_mode() == usvg::ImageRendering::Pixelated {
+        // `pixelated` is the Pixelated setting, and so are `crisp-edges` and `optimizeSpeed`, which
+        // SVG export writes for a 1-bit image mask and the SVG renderer draws with nearest
+        // sampling too.
+        if matches!(i.rendering_mode(), usvg::ImageRendering::Pixelated | usvg::ImageRendering::CrispEdges | usvg::ImageRendering::OptimizeSpeed) {
             node.extras_mut().pixelated = true;
         }
 
@@ -1029,6 +1106,7 @@ mod tests {
             max_nodes: 1000,
             error: None,
             nested_svg_images: crate::MAX_NESTED_SVG_IMAGES,
+            in_mask: false,
             wanted: HashSet::new(),
             found: HashMap::new(),
         };

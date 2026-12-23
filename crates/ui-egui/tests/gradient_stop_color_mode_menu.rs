@@ -2,10 +2,11 @@
 // Integration tests may unwrap and panic (AGENTS.md, Robustness).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use craft::behavior::OwnerClass;
 use craft::color_ui::ui::ColorPanelMode as Mode;
+use craft::theme::{AppSizes, SizeValue};
 use craft::ui::dialog::dialog_id;
 use craft::ui::runtime::env::WindowKey;
 use craft::ui::runtime::frame::take_output;
@@ -56,6 +57,7 @@ struct Scene {
     time: f64,
     freeform: bool,
     nodes: Vec<Node>,
+    sizes: Option<Arc<AppSizes>>,
 }
 
 impl Scene {
@@ -87,7 +89,7 @@ impl Scene {
         embed::install(&ctx, craft::ui::testing::install_spec(), &vectorcraft_ui_egui::ui_fonts()).unwrap();
         app.adopt_context(&ctx);
         ctx.enable_accesskit();
-        Self { app, ctx, size, time: 0.0, freeform, nodes: vec![] }
+        Self { app, ctx, size, time: 0.0, freeform, nodes: vec![], sizes: None }
     }
 
     fn frame(&mut self, events: Vec<Event>) {
@@ -102,7 +104,13 @@ impl Scene {
             ..Default::default()
         };
         self.app.raw_input(&self.ctx, &mut raw);
-        embed::before_input(&self.ctx, |out| self.app.frame_input(out));
+        embed::before_input(&self.ctx, |out| {
+            let mut input = self.app.frame_input(out);
+            if let Some(sizes) = &self.sizes {
+                input.root.sizes = Arc::clone(sizes);
+            }
+            input
+        });
         let mut output = self.ctx.run_ui(raw, |ui| {
             self.app.tick(ui.ctx());
             self.app.ui(ui);
@@ -391,11 +399,18 @@ fn gradient_stop_mode_converts_only_selected_stop_and_unlinks_tint_with_one_undo
             scene.app.run("ui.colorPanel", json!({"popup": true, "options": false})).unwrap();
             scene.idle(3);
             assert!(scene.popover().height() < full.y, "the pop-ups' Hide Options makes it compact");
+            // Force the child to extend past its editor through the native menu's size token.
+            // Default menu rows can all fit inside the editor depending on the theme's spacing.
+            let mut sizes = (*vectorcraft_ui_egui::theme::app_sizes()).clone();
+            sizes.compact.insert("size.row.menu".into(), SizeValue::Number(44.0));
+            sizes.comfortable.insert("size.row.menu".into(), SizeValue::Number(44.0));
+            scene.sizes = Some(Arc::new(sizes));
+            scene.idle(3);
             scene.open_mode("RGB Sliders");
             scene.assert_modes(Some("RGB Sliders"));
             let row = scene.mode_rows().into_iter().find(|(label, _, _)| label == "Web Color Sliders").unwrap().2;
             let parent = scene.popover();
-            // Pick the exposed part even when retained width leaves less than a point outside the editor.
+            // Click the exposed part of the real child, outside its editor.
             let outside = [
                 pos2((row.right() + parent.right()) / 2.0, row.center().y),
                 pos2(row.center().x, (row.bottom() + parent.bottom()) / 2.0),

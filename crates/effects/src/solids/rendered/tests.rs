@@ -335,7 +335,7 @@ fn self_shadow_darkening(n: &Node) -> f32 {
     let projection = meshes[0].projection.unwrap();
     let (rect, z) = extent(&meshes, &[], projection).unwrap();
     let measured = Measured { projection, rect, z, clip: clip(projection, rect, z).unwrap(), cols: 160, rows: 160, samples: 1, low: false };
-    let mut shadowed = scene(&meshes, &lighting, Layer::All, &measured).unwrap();
+    let mut shadowed = scene(&meshes, &lighting, Layer::All, &measured, &Textures::default()).unwrap();
     let mut unshadowed = shadowed.clone();
     for material in &mut unshadowed.materials {
         material.casts_shadows = false;
@@ -459,15 +459,15 @@ fn color_model_maps_straight_color_before_rounding_coverage() {
         assert_eq!(color_model_pixel([0.0; 4], model, white), [0; 4]);
         for rgb in [[127, 127, 127], [128, 128, 128], [255, 0, 0], [0, 255, 0], [0, 0, 255]] {
             let mut expected = [rgb[0], rgb[1], rgb[2], 255];
-            vectorcraft_doc::RasterEffectsSettings { color_model: model, ..Default::default() }.finish_pixels(&mut expected);
+            model.convert_pixels(&mut expected, white);
             let p = [f32::from(rgb[0]) / 255.0, f32::from(rgb[1]) / 255.0, f32::from(rgb[2]) / 255.0, 1.0];
             assert_eq!(color_model_pixel(p, model, white), expected, "{model:?}, white {white}: {rgb:?}");
         }
     }
 }
 
-/// Bitmap on a transparent background makes a black and transparent image: a dark pixel at least
-/// half covered is opaque black, and a light pixel or one less than half covered is transparent.
+/// Bitmap on a transparent background turns a dark pixel with at least 50% alpha opaque black
+/// and clears every other pixel.
 #[test]
 fn bitmap_on_a_transparent_background_is_black_and_transparent() {
     let bitmap = |p| color_model_pixel(p, RasterColorModel::Bitmap, false);
@@ -475,10 +475,10 @@ fn bitmap_on_a_transparent_background_is_black_and_transparent() {
     assert_eq!(bitmap([0.0, 0.0, 0.0, 1.0]), [0, 0, 0, 255]);
     assert_eq!(bitmap([1.0, 0.0, 0.0, 1.0]), [0, 0, 0, 255], "red is dark");
     assert_eq!(bitmap([0.0, 1.0, 0.0, 1.0]), [0; 4], "green is light");
-    assert_eq!(bitmap([0.0, 0.0, 0.0, 0.5]), [0, 0, 0, 255], "a half-covered black pixel is opaque black");
+    assert_eq!(bitmap([0.0, 0.0, 0.0, 0.5]), [0, 0, 0, 255], "black at 50% alpha is opaque black");
     let dark = 127.0 / 255.0;
-    assert_eq!(bitmap([dark * 0.25, dark * 0.25, dark * 0.25, 0.25]), [0; 4], "a dark pixel a quarter covered is transparent");
-    assert_eq!(bitmap([0.5, 0.5, 0.5, 0.5]), [0; 4], "a half-covered white pixel is transparent");
+    assert_eq!(bitmap([dark * 0.25, dark * 0.25, dark * 0.25, 0.25]), [0; 4], "a dark pixel at 25% alpha is transparent");
+    assert_eq!(bitmap([0.5, 0.5, 0.5, 0.5]), [0; 4], "white at 50% alpha is transparent");
     assert_eq!(bitmap([0.0; 4]), [0; 4]);
     // A pale solid's light pixels are transparent and its dark ones black.
     let pale = solid_square(super::super::EXTRUDE, Color::rgb(0.9, 0.9, 0.7), json!({}));
@@ -760,7 +760,7 @@ fn solids_in_one_ink_share_a_shadow_plane_image() {
     );
     let measured = measure(&meshes, &lighting, MEDIUM, 72.0, false, &Limits::default()).unwrap();
     for (layer, casts) in [(Layer::Plane(0, 1), [true, false]), (Layer::Plane(1, 2), [false, true])] {
-        let plane = scene(&meshes, &lighting, layer, &measured).unwrap();
+        let plane = scene(&meshes, &lighting, layer, &measured, &Textures::default()).unwrap();
         assert_eq!(plane.materials[..meshes.len()].iter().map(|m| m.casts_shadows).collect::<Vec<_>>(), casts, "{layer:?}");
     }
     // The stroke reaches 4 pt past the fill, so its shadow covers pixels outside the fill's shadow.
@@ -1083,7 +1083,7 @@ fn check_only_reports_rasterizer_limits_after_measure_succeeds() {
         }
         assert!(measure(&meshes, &lighting, settings, 72.0, false, &limits).is_ok(), "{limit}: image fits");
         let before = RASTERIZATIONS.with(|count| count.get());
-        let checked = check(&meshes, &lighting, Layer::All, settings, 72.0, &limits);
+        let checked = check(&meshes, &lighting, Layer::All, settings, 72.0, &limits, &Textures::default());
         assert_eq!(checked.as_ref().map_err(String::as_str), Err(TOO_LARGE), "{limit}");
         assert_eq!(RASTERIZATIONS.with(|count| count.get()), before, "{limit}: check rasterizes");
         assert_eq!(render(&meshes, &lighting, settings, 72.0, false, &limits).map(|_| ()), checked, "{limit}");
@@ -1107,16 +1107,16 @@ fn check_only_counts_shadow_work_and_lights() {
             limits.max_work = 30_000;
             let mut unlit = lighting.clone();
             unlit.shade = false;
-            assert!(check(&meshes, &unlit, Layer::All, settings, 72.0, &limits).is_ok());
+            assert!(check(&meshes, &unlit, Layer::All, settings, 72.0, &limits, &Textures::default()).is_ok());
             assert!(render(&meshes, &unlit, settings, 72.0, false, &limits).is_ok());
             // With Shadows off, no shadow map is made, so the same limit fits.
             let mut unshadowed = lighting.clone();
             unshadowed.shadows = false;
-            assert!(check(&meshes, &unshadowed, Layer::All, settings, 72.0, &limits).is_ok());
+            assert!(check(&meshes, &unshadowed, Layer::All, settings, 72.0, &limits, &Textures::default()).is_ok());
             assert!(render(&meshes, &unshadowed, settings, 72.0, false, &limits).is_ok());
         }
         assert!(measure(&meshes, &lighting, settings, 72.0, false, &limits).is_ok());
-        assert_eq!(check(&meshes, &lighting, Layer::All, settings, 72.0, &limits), Err(TOO_LARGE.into()), "{limit}");
+        assert_eq!(check(&meshes, &lighting, Layer::All, settings, 72.0, &limits, &Textures::default()), Err(TOO_LARGE.into()), "{limit}");
         assert_eq!(render(&meshes, &lighting, settings, 72.0, false, &limits), Err(TOO_LARGE.into()), "{limit}");
     }
 }
@@ -1137,7 +1137,7 @@ fn check_counts_raster_work_only_for_drawn_triangles() {
         limits.max_work = max_work;
         limits
     };
-    let fits = |max_work| check(&meshes[..1], &lighting, Layer::Solid(0), settings, 72.0, &limits(max_work)).is_ok();
+    let fits = |max_work| check(&meshes[..1], &lighting, Layer::Solid(0), settings, 72.0, &limits(max_work), &Textures::default()).is_ok();
     let (mut lo, mut hi) = (0, Limits::default().max_work);
     assert!(fits(hi));
     while lo + 1 < hi {
@@ -1149,13 +1149,18 @@ fn check_counts_raster_work_only_for_drawn_triangles() {
         }
     }
     let one = hi;
-    assert!(check(&two, &lighting, Layer::Solid(0), settings, 72.0, &limits(one)).is_ok(), "the unseen duplicate adds no raster work");
     assert!(
-        check(&two, &lighting, Layer::All, settings, 72.0, &limits(one)).is_err(),
+        check(&two, &lighting, Layer::Solid(0), settings, 72.0, &limits(one), &Textures::default()).is_ok(),
+        "the unseen duplicate adds no raster work"
+    );
+    assert!(
+        check(&two, &lighting, Layer::All, settings, 72.0, &limits(one), &Textures::default()).is_err(),
         "drawing both solids takes more raster work than the solid's own image"
     );
     assert!(
-        render_layer(&two, &lighting, Layer::Solid(0), settings, 72.0, false, &limits(one)).is_ok(),
+        measure(&two, &lighting, settings, 72.0, false, &limits(one))
+            .and_then(|measured| render_layer(&two, &lighting, Layer::Solid(0), settings, measured, &limits(one), &Textures::default()))
+            .is_ok(),
         "the image draws within the limit check accepts"
     );
 }
@@ -1704,7 +1709,7 @@ fn a_lit_face_matches_the_shading_formula() {
         let (meshes, lighting) = scene_of(&n);
         let settings = RenderSettings { quality: 0, ..MEDIUM };
         let m = measure(&meshes, &lighting, settings, 72.0, false, &Limits::default()).unwrap();
-        let scene = scene(&meshes, &lighting, Layer::All, &m).unwrap();
+        let scene = scene(&meshes, &lighting, Layer::All, &m, &Textures::default()).unwrap();
         assert_eq!(scene.lights.len(), 1);
         let light = &scene.lights[0];
         let target = craft_raster3d::try_render(&scene, &Limits::default()).unwrap();
@@ -1915,8 +1920,8 @@ fn invisible_meshes_need_a_casting_light() {
             _ => {}
         }
         let measured = measure(&meshes, &lighting, MEDIUM, 72.0, false, &Limits::default()).unwrap();
-        let solid = scene(&meshes, &lighting, Layer::Solid(0), &measured).unwrap();
-        let plane = scene(&meshes, &lighting, Layer::Plane(0, meshes.len()), &measured).unwrap();
+        let solid = scene(&meshes, &lighting, Layer::Solid(0), &measured, &Textures::default()).unwrap();
+        let plane = scene(&meshes, &lighting, Layer::Plane(0, meshes.len()), &measured, &Textures::default()).unwrap();
         let count = if mode == 3 { meshes.iter().map(|m| m.mesh.positions.len()).sum() } else { meshes[0].mesh.positions.len() };
         assert_eq!(solid.vertices.len(), count);
         if mode < 3 {

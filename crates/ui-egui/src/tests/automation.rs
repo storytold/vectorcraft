@@ -204,7 +204,7 @@ fn a_preferences_set_with_an_action_hides_the_folders_outside_the_read_root() {
 /// In one session with a library loaded from outside the read root: the library keeps its file-name
 /// id, a reply that names its path shows the file name, a save without a path leaves out the
 /// document's file, and a save or export to a path the client gave in the write root keeps that path
-/// in `path` and `files`, also in a `command.batch` step's result. A refused path outside the write root is still shown by its file name.
+/// in `path` and `files`, also in a `command.batch` step's result, as a batch's error log does in `errorLogPath`. A refused path outside the write root is still shown by its file name.
 #[test]
 fn control_saves_keep_the_given_path_beside_a_hidden_library() {
     let (mut app, tx, base) = confined("save-and-library");
@@ -226,6 +226,11 @@ fn control_saves_keep_the_given_path_beside_a_hidden_library() {
     let steps = json!({"commands": [{"command": "document.save", "params": {"path": batched}}]});
     let r = request(&mut app, &tx, "engine.execute", json!({"command": "command.batch", "params": steps}));
     assert_eq!(r["result"]["results"][0]["path"], json!(batched), "{r}");
+    let log = s(base.join("out/errors.txt"));
+    let steps = json!([{"command": "object.unlockAll", "params": {}}]);
+    let params = json!({"source": "folder", "folder": s(base.join("in")), "commands": steps, "errorLogPath": log});
+    let r = request(&mut app, &tx, "engine.execute", json!({"command": "action.batch", "params": params}));
+    assert_eq!(r["result"]["errorLogPath"], json!(log), "{r}");
     let svg = s(base.join("out/a.svg"));
     let r = request(&mut app, &tx, "app.export", json!({"path": svg, "wait": true}));
     assert_eq!(r["result"]["path"], json!(svg), "{r}");
@@ -261,6 +266,24 @@ fn control_saves_with_wait_reply_with_the_write_roots_refusal() {
     crate::background::wait_all(&mut app);
     assert!(app.ui.status.contains("outside the write root"), "{}", app.ui.status);
     assert_eq!(std::fs::read_dir(base.join("outside")).unwrap().count(), 1, "nothing written outside");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// A confined background save lists its write-only destination in recent files without caching its resolved path.
+#[test]
+fn a_confined_background_save_records_a_recent_file_without_a_resolved_key() {
+    let shared: SharedWriteFn = std::sync::Arc::new(|p: &str, b: &[u8]| vectorcraft_format::write_atomic(Path::new(p), b).map_err(|e| e.to_string()));
+    let (mut app, tx, base) = confined_with("background-recent", Some(shared));
+    app.run("file.new", json!({"width": 100, "height": 50})).unwrap();
+    let path = s(base.join("out/a.vectorcraft"));
+    let r = request(&mut app, &tx, "app.save", json!({"path": path}));
+    assert_eq!(r["result"]["background"], true, "{r}");
+
+    // Apply the save's result after the control request has left its file-access scope.
+    crate::background::wait_all(&mut app);
+    assert!(Path::new(&path).is_file());
+    assert_eq!(app.ui.recent_files.first(), Some(&path));
+    assert!(!app.ui.recent_keys.contains_key(&path));
     let _ = std::fs::remove_dir_all(base);
 }
 
@@ -686,6 +709,23 @@ fn drop_is_confined(method: &str, params: Value, pointer: bool) {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// The menu listing names the rectangle in both the Undo and Redo labels after a move.
+#[test]
+fn menu_list_names_the_object_in_undo_and_redo_labels() {
+    let (mut app, tx) = controlled();
+    let rect = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    app.run("select.set", json!({"ids": [rect["id"]]})).unwrap();
+    app.run("object.move", json!({"dx": 5, "dy": 0})).unwrap();
+    let label = |app: &mut VectorcraftApp, id: &str| {
+        let r = request(app, &tx, "ui.menu.list", json!({}));
+        let row = r["result"].as_array().unwrap().iter().find(|row| row["command"] == id).unwrap();
+        row["label"].as_str().unwrap().to_string()
+    };
+    assert_eq!(label(&mut app, "edit.undo"), "Undo Move Rectangle");
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(label(&mut app, "edit.redo"), "Redo Move Rectangle");
+}
+
 /// Every File › Open Recent Files row `ui.menu.list` returns, disabled ones included: (id, label),
 /// the label of a disabled row starting "(disabled) ".
 fn recent_rows(entries: &Value) -> Vec<(String, String)> {
@@ -742,6 +782,229 @@ fn recent_files_outside_the_read_root_are_not_listed_or_opened() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+#[test]
+fn note_recent_records_the_spelling_without_a_key_when_read_is_refused() {
+    let (mut app, _, base) = confined("recent-key");
+    let outside = s(base.join("outside/b.svg"));
+    crate::io::note_recent(&mut app, &outside);
+    assert!(app.ui.recent_keys.contains_key(&outside));
+
+    let roots = app.automation_roots.clone();
+    vectorcraft_engine::file_access::confine(roots.as_ref(), || {
+        assert!(vectorcraft_engine::file_access::check_read(&outside).is_err());
+        crate::io::note_recent(&mut app, &outside);
+    });
+    assert!(!app.ui.recent_keys.contains_key(&outside));
+    assert_eq!(app.ui.recent_files, [outside]);
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// An Open Recent entry saved with no resolved path that a confined client may not read is left
+/// for a later lookup that may read it, and that lookup still drops it as another spelling.
+#[test]
+fn note_recent_looks_up_an_entry_refused_to_a_confined_client_later() {
+    let (mut app, _, base) = confined("recent-legacy");
+    let (inside, outside) = (s(base.join("in/a.svg")), s(base.join("outside/a.svg")));
+    std::fs::copy(&inside, &outside).unwrap();
+    let alias = s(base.join("in").join("..").join("outside").join("a.svg"));
+    app.ui.recent_files = vec![alias.clone()];
+
+    let roots = app.automation_roots.clone();
+    vectorcraft_engine::file_access::confine(roots.as_ref(), || crate::io::note_recent(&mut app, &inside));
+    crate::background::wait_lookups(&mut app);
+    assert_eq!(app.ui.recent_files, [inside.clone(), alias]);
+    assert!(app.ui.recent_keys.contains_key(&inside), "{:?}", app.ui.recent_keys);
+    assert_eq!(app.ui.recent_keys.len(), 1, "{:?}", app.ui.recent_keys);
+
+    crate::io::note_recent(&mut app, &outside);
+    crate::background::wait_lookups(&mut app);
+    assert_eq!(app.ui.recent_files, [outside, inside]);
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// A host that keeps each job for the test to run.
+#[derive(Default)]
+struct HeldJobs(std::sync::Mutex<Vec<Box<dyn FnOnce() + Send>>>);
+
+impl craft::host::Jobs for HeldJobs {
+    fn spawn(&self, _name: &str, job: Box<dyn FnOnce() + Send>) {
+        self.0.lock().unwrap().push(job);
+    }
+}
+
+/// An open that may read an Open Recent entry looks it up even while a confined client's lookup of
+/// it, which the client may not read, has not ended.
+#[test]
+fn note_recent_looks_up_an_entry_again_while_a_confined_lookup_of_it_runs() {
+    let (mut app, _, base) = confined("recent-legacy-race");
+    let held = std::sync::Arc::new(HeldJobs::default());
+    crate::tests::background::with_jobs(&mut app, held.clone());
+    let (inside, outside) = (s(base.join("in/a.svg")), s(base.join("outside/a.svg")));
+    std::fs::copy(&inside, &outside).unwrap();
+    let alias = s(base.join("in").join("..").join("outside").join("a.svg"));
+    app.ui.recent_files = vec![alias];
+
+    let roots = app.automation_roots.clone();
+    vectorcraft_engine::file_access::confine(roots.as_ref(), || crate::io::note_recent(&mut app, &inside));
+    crate::io::note_recent(&mut app, &outside);
+    let jobs = std::mem::take(&mut *held.0.lock().unwrap());
+    assert_eq!(jobs.len(), 2, "each open looks the entry up");
+    jobs.into_iter().for_each(|job| job());
+    crate::background::poll(&mut app);
+    assert_eq!(app.ui.recent_files, [outside, inside]);
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// An open under one read root looks an Open Recent entry up even while a lookup of it under another
+/// read root, which may not read it, has not ended.
+#[test]
+fn note_recent_looks_up_an_entry_again_while_a_lookup_under_another_read_root_runs() {
+    let (mut app, _, base) = confined("recent-legacy-two-roots");
+    let held = std::sync::Arc::new(HeldJobs::default());
+    crate::tests::background::with_jobs(&mut app, held.clone());
+    std::fs::create_dir_all(base.join("outside/x")).unwrap();
+    let (inside, outside) = (s(base.join("in/a.svg")), s(base.join("outside/a.svg")));
+    std::fs::copy(&inside, &outside).unwrap();
+    let alias = s(base.join("outside").join("x").join("..").join("a.svg"));
+    app.ui.recent_files = vec![alias];
+
+    let roots = app.automation_roots.clone();
+    vectorcraft_engine::file_access::confine(roots.as_ref(), || crate::io::note_recent(&mut app, &inside));
+    let others = AutomationRoots::new(&[&base.join("outside")], &[]).unwrap();
+    vectorcraft_engine::file_access::confine(others.as_ref(), || crate::io::note_recent(&mut app, &outside));
+    let jobs = std::mem::take(&mut *held.0.lock().unwrap());
+    assert_eq!(jobs.len(), 2, "each open looks the entry up under its own roots");
+    jobs.into_iter().for_each(|job| job());
+    crate::background::poll(&mut app);
+    assert_eq!(app.ui.recent_files, [outside, inside]);
+    assert!(app.ui.recent_pending.is_empty(), "{:?}", app.ui.recent_pending);
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// A lookup started before Clear Recent Files does not remove an entry noted after it: a lookup of
+/// its own checks that entry.
+#[test]
+fn note_recent_after_a_clear_is_not_undone_by_a_lookup_from_before_it() {
+    let (mut app, _, base) = confined("recent-legacy-clear");
+    let held = std::sync::Arc::new(HeldJobs::default());
+    crate::tests::background::with_jobs(&mut app, held.clone());
+    std::fs::create_dir_all(base.join("outside/x")).unwrap();
+    let outside = s(base.join("outside/b.svg"));
+    let alias = s(base.join("outside").join("x").join("..").join("b.svg"));
+    app.ui.recent_files = vec![alias.clone()];
+    crate::io::note_recent(&mut app, &outside);
+    app.run("file.clearRecent", json!({})).unwrap();
+
+    // Noted where it may not be read, the entry has no resolved path.
+    let roots = app.automation_roots.clone();
+    vectorcraft_engine::file_access::confine(roots.as_ref(), || crate::io::note_recent(&mut app, &alias));
+    crate::io::note_recent(&mut app, &outside);
+    let mut jobs = std::mem::take(&mut *held.0.lock().unwrap());
+    assert_eq!(jobs.len(), 2, "the entry noted after the clear has a lookup of its own");
+    jobs.remove(0)();
+    crate::background::poll(&mut app);
+    assert_eq!(app.ui.recent_files, [outside.clone(), alias], "the lookup from before the clear changes nothing");
+    jobs.into_iter().for_each(|job| job());
+    crate::background::poll(&mut app);
+    assert_eq!(app.ui.recent_files, [outside]);
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// An entry that had a resolved path and lost it when it was noted again where it may not be read is
+/// looked up by a later open that may read it.
+#[test]
+fn note_recent_looks_up_an_entry_whose_resolved_path_a_refusal_dropped() {
+    let (mut app, _, base) = confined("recent-legacy-refused");
+    std::fs::create_dir_all(base.join("outside/x")).unwrap();
+    let outside = s(base.join("outside/b.svg"));
+    let alias = s(base.join("outside").join("x").join("..").join("b.svg"));
+    crate::io::note_recent(&mut app, &alias);
+    assert!(app.ui.recent_keys.contains_key(&alias), "{:?}", app.ui.recent_keys);
+    let roots = app.automation_roots.clone();
+    vectorcraft_engine::file_access::confine(roots.as_ref(), || crate::io::note_recent(&mut app, &alias));
+    assert!(app.ui.recent_keys.is_empty(), "{:?}", app.ui.recent_keys);
+
+    crate::io::note_recent(&mut app, &outside);
+    crate::background::wait_lookups(&mut app);
+    assert_eq!(app.ui.recent_files, [outside]);
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// Two overlapping opens by a confined client: the second one's file is checked by a new lookup
+/// under the same read roots once the first lookup ends, and the other spelling of it is dropped.
+#[test]
+fn note_recent_checks_a_confined_clients_later_open_under_its_roots() {
+    let (mut app, _, base) = confined("recent-legacy-confined");
+    let held = std::sync::Arc::new(HeldJobs::default());
+    crate::tests::background::with_jobs(&mut app, held.clone());
+    for d in ["in/x", "in/other"] {
+        std::fs::create_dir_all(base.join(d)).unwrap();
+    }
+    let (inside, other) = (s(base.join("in/a.svg")), s(base.join("in/other/a.svg")));
+    std::fs::copy(&inside, &other).unwrap();
+    let alias = s(base.join("in").join("x").join("..").join("a.svg"));
+    // Neither spelling is the resolved path, so only the resolved paths match.
+    let opened = s(base.join("in").join("other").join("..").join("a.svg"));
+    app.ui.recent_files = vec![alias];
+
+    let roots = app.automation_roots.clone();
+    vectorcraft_engine::file_access::confine(roots.as_ref(), || {
+        assert!(vectorcraft_engine::file_access::check_read(&inside).is_ok());
+        crate::io::note_recent(&mut app, &other);
+        crate::io::note_recent(&mut app, &opened);
+    });
+    let mut ran = 0;
+    loop {
+        let jobs = std::mem::take(&mut *held.0.lock().unwrap());
+        if jobs.is_empty() {
+            break;
+        }
+        ran += jobs.len();
+        jobs.into_iter().for_each(|job| job());
+        crate::background::poll(&mut app);
+    }
+    assert_eq!(ran, 2, "the first lookup, then one for the later open");
+    assert_eq!(app.ui.recent_files, [opened, other]);
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// An open by the person at the keyboard that ends before a confined client's lookup of the same
+/// entry still has a new lookup check a match noted after it started.
+#[test]
+fn note_recent_checks_again_while_only_a_confined_lookup_runs() {
+    let (mut app, _, base) = confined("recent-legacy-mixed");
+    let held = std::sync::Arc::new(HeldJobs::default());
+    crate::tests::background::with_jobs(&mut app, held.clone());
+    for d in ["outside/x", "outside/other"] {
+        std::fs::create_dir_all(base.join(d)).unwrap();
+    }
+    let inside = s(base.join("in/a.svg"));
+    let (target, other) = (s(base.join("outside/a.svg")), s(base.join("outside/other/a.svg")));
+    std::fs::copy(&inside, &target).unwrap();
+    std::fs::copy(&inside, &other).unwrap();
+    let alias = s(base.join("in").join("..").join("outside").join("a.svg"));
+    let opened = s(base.join("outside").join("x").join("..").join("a.svg"));
+    app.ui.recent_files = vec![alias];
+
+    let roots = app.automation_roots.clone();
+    vectorcraft_engine::file_access::confine(roots.as_ref(), || crate::io::note_recent(&mut app, &inside));
+    crate::io::note_recent(&mut app, &other);
+    crate::io::note_recent(&mut app, &opened);
+    let mut jobs = std::mem::take(&mut *held.0.lock().unwrap());
+    assert_eq!(jobs.len(), 2, "a confined lookup and one without roots");
+    // The lookup without roots ends first.
+    jobs.remove(1)();
+    crate::background::poll(&mut app);
+    jobs.into_iter().for_each(|job| job());
+    crate::background::poll(&mut app);
+    let jobs = std::mem::take(&mut *held.0.lock().unwrap());
+    assert_eq!(jobs.len(), 1, "a new lookup checks the later open");
+    jobs.into_iter().for_each(|job| job());
+    crate::background::poll(&mut app);
+    assert_eq!(app.ui.recent_files, [opened, other, inside]);
+    let _ = std::fs::remove_dir_all(base);
+}
+
 /// `ui.inspect` leaves out the paths outside the read root that the person's work put in it: files
 /// still opening, recent files, a library panel's file and folder preferences, saved and in the
 /// Preferences dialog.
@@ -755,6 +1018,8 @@ fn ui_inspect_leaves_out_paths_outside_the_read_root() {
         assert_eq!(crate::opening::start(&mut app, path, svg.clone())["background"], true, "{path} opens off the UI thread");
     }
     app.ui.recent_files = vec![a.clone(), b.clone(), c.clone()];
+    // Include a pair with both paths inside the root and a pair for each way one path can be outside.
+    app.ui.recent_keys = [(a.clone(), a.clone()), (c.clone(), b.clone()), (b.clone(), a.clone())].into();
     let panel = |id: &str, path: &str| -> crate::panels::library_panel::LibraryPanel {
         serde_json::from_value(json!({"kind": "swatches", "id": id, "path": path})).unwrap()
     };
@@ -765,6 +1030,8 @@ fn ui_inspect_leaves_out_paths_outside_the_read_root() {
     app.ui.engine_prefs = json!({
         "fontsFolder": inside, "templatesFolder": outside, "recoveryFolder": outside, "scratchPrimary": "Startup",
         "scratchSecondary": "../private", "pluginsFolder": "",
+        // The record of who chose a folder, which the no-path check at the end covers.
+        "fontsFolderConfined": {"folder": outside, "real": outside},
     });
     crate::prefs_dialog::open(&mut app, None);
     // The person types the folders: their request is not confined.
@@ -788,6 +1055,8 @@ fn ui_inspect_leaves_out_paths_outside_the_read_root() {
     let ui = &r["result"]["ui"];
     assert_eq!(r["result"]["opening"], json!([a, c]), "{r}");
     assert_eq!(ui["recent_files"], json!([a, c]));
+    assert_eq!(ui["recent_keys"], serde_json::Value::Object([(a.clone(), json!(a))].into_iter().collect()), "{r}");
+    assert_eq!(crate::control::inspect(&app, &ctx)["ui"]["recent_keys"].as_object().map(|k| k.len()), Some(3), "the person sees all pairs");
     assert_eq!(ui["library_panels"][0]["path"], a);
     assert_eq!((ui["library_panels"][1]["id"].as_str(), ui["library_panels"][1].get("path")), (Some("loaded/b.svg"), None), "the panel stays");
     assert_eq!(ui["open_panel"], "library:swatches:loaded/b.svg");
@@ -1036,7 +1305,7 @@ fn ui_inspect_leaves_out_recorded_paths_outside_the_read_root() {
             ["file.open", {"path": b}],
             ["file.place", {"paths": [a, b]}],
             ["batch.run", {"folder": s(base.join("outside"))}],
-            ["action.batch", {"destinationFolder": s(base.join("outside"))}],
+            ["action.batch", {"destinationFolder": s(base.join("outside")), "errorLogPath": s(base.join("outside/errors.txt"))}],
             ["command.batch", {"commands": [{"command": "file.open", "params": {"path": b}}]}],
         ]}],
     }]));
@@ -2294,6 +2563,72 @@ fn injected_keys_and_pointer_input_cannot_approve_a_plugin_install() {
     assert!(open_dialogs(h.state()).is_empty(), "{:?}", h.state().ui.status);
     assert_eq!(vectorcraft_plugins::registry::granted(id).map(|g| g.hash), Some(vectorcraft_plugins::permissions::sha256_hex(&bytes)));
     h.state_mut().run("plugin.remove", json!({"id": id})).unwrap();
+}
+
+/// Automation neither chooses files for a plug-in nor runs it with the ones a person chose: a click
+/// it injects on Choose File… opens no file dialog, a value it sets names no file, and its confirm
+/// and its click on OK are refused, which leaves the dialog and the files to the person. The
+/// person's own OK runs the filter with them.
+#[test]
+fn automation_neither_chooses_a_plugins_files_nor_runs_it_with_them() {
+    use super::plugins::{at, window};
+    use egui_kittest::kittest::Queryable;
+    let refusal = "Only the person at the keyboard";
+    let output = r#"{"objects":[{"path":{"subpaths":[{"anchors":[{"p":[0,0]},{"p":[30,0]},{"p":[15,20]}]}]}}]}"#;
+    let file = std::env::temp_dir().join(format!("vc-ui-automation-files-{}.json", std::process::id()));
+    std::fs::write(&file, output).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut app = VectorcraftApp::new(Session::new(), Default::default()).with_control(rx);
+    app.session.allow_plugin_grants_from_requests();
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let id = "test.ui.files.automation";
+    let grant = json!(["doc.read", "doc.write", "files.read"]);
+    let manifest = format!(
+        r#"{{"id":"{id}","name":"Reader","kind":"filter","api":8,"permissions":{grant},"params":{{"art":{{"type":"file","label":"Art"}}}}}}"#
+    );
+    let wasm = wat::parse_str(vectorcraft_plugins::wat::returning_file(&manifest, "", 4096, r#"{"objects":[]}"#)).unwrap();
+    app.run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "grant": grant})).unwrap();
+    let mut h = window(app);
+    let picker = super::picks::scripted(h.state_mut());
+    h.state_mut().run("plugin.dialog", json!({"id": id})).unwrap();
+    // A whole frame of the window: the app's pass, then the pump of the dialogs' answers.
+    let frame = |h: &mut super::plugins::Window| {
+        let time = h.input_mut().time.unwrap_or(0.0) + 1.0;
+        at(h, time);
+        let ctx = h.ctx.clone();
+        crate::dialogs::host::pump(h.state_mut(), &ctx);
+    };
+    frame(&mut h);
+    frame(&mut h);
+
+    let choose = h.get_by_label("Choose File…").rect().center();
+    request_drawn(&mut h, &tx, "ui.click", json!({"x": choose.x, "y": choose.y}));
+    assert!(picker.requests().is_empty(), "no file dialog opens for an injected click");
+    assert!(h.state().ui.status.contains(refusal), "{:?}", h.state().ui.status);
+    let r = request_drawn(&mut h, &tx, "ui.dialog.set", json!({"field": "art", "value": [s(file.clone())]}));
+    assert_eq!(r["ok"], false, "{r}");
+
+    h.get_by_label("Choose File…").click();
+    frame(&mut h);
+    frame(&mut h);
+    assert_eq!(picker.requests().len(), 1, "the person's own click");
+    picker.answer(&[&s(file.clone())]);
+    crate::file_asks::poll(h.state_mut());
+    frame(&mut h);
+    assert_eq!(dialog_fields(h.state()).unwrap()["art"], json!([file.file_name().unwrap().to_string_lossy()]));
+
+    request_drawn(&mut h, &tx, "ui.dialog.confirm", json!({}));
+    assert_eq!((objects(h.state()), open_dialogs(h.state()).len()), (0, 1), "a confirm runs nothing");
+    let ok = h.get_by_label("OK").rect().center();
+    request_drawn(&mut h, &tx, "ui.click", json!({"x": ok.x, "y": ok.y}));
+    assert_eq!((objects(h.state()), open_dialogs(h.state()).len()), (0, 1), "an injected click on OK runs nothing");
+
+    h.get_by_label("OK").click();
+    frame(&mut h);
+    frame(&mut h);
+    assert_eq!((objects(h.state()), open_dialogs(h.state()).len()), (1, 0), "{:?}", h.state().ui.status);
+    h.state_mut().run("plugin.remove", json!({"id": id})).unwrap();
+    let _ = std::fs::remove_file(&file);
 }
 
 /// Edit Original and the Attributes panel's Browser button hand a file or URL to another app: a

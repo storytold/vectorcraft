@@ -25,6 +25,44 @@ fn is_open<D: StackDialog>(app: &VectorcraftApp) -> bool {
     host(app, |h| h.is_open::<D>())
 }
 
+#[test]
+fn a_mismatching_ai_open_asks_which_artwork_to_use_or_cancels() {
+    use vectorcraft_testkit::ai;
+
+    // Two non-overlapping rectangles authored for this test, one in each part of the file.
+    let art = format!("0 0 0 1 k\n{}f\n", ai::rect(8.0, 8.0, 95.0, 92.0));
+    let data = ai::editing_data(200.0, 100.0, &ai::layer("Editable artwork", &art));
+    let bytes = ai::ai(data.as_bytes(), "1 0 0 rg 105 8 87 84 re f");
+    let mut app = app();
+    let initial = app.session.documents().len();
+    let id = dialog_id(EDITING_DATA_KIND);
+    let ask = |app: &mut VectorcraftApp, name: &str| {
+        let result = crate::io::open_document(app, name, &bytes, None, &json!({})).unwrap();
+        assert_eq!(result["dialog"], EDITING_DATA_KIND);
+        result
+    };
+    let before = vectorcraft_pdf::imports_of(&bytes);
+    ask(&mut app, "first.ai");
+    assert_eq!(ask(&mut app, "keep-pdf.ai")["queued"], true);
+    assert_eq!(ask(&mut app, "cancel.ai")["queued"], true);
+    assert_eq!(top_id(&app), id);
+    assert_eq!(fields(&app, id)["source"], "pdf");
+    assert_eq!(vectorcraft_pdf::imports_of(&bytes) - before, 3, "one import per open while choices are pending");
+
+    answer_cancel(&mut app, id);
+    assert!(answer_ok(&mut app, id));
+    answer_cancel(&mut app, id);
+    assert_eq!(app.session.documents().len(), initial + 1);
+    assert_eq!(app.session.doc().unwrap().doc.title, "keep-pdf.ai");
+    assert_eq!(vectorcraft_pdf::imports_of(&bytes) - before, 3, "keeping PDF and canceling do not import again");
+
+    ask(&mut app, "editable.ai");
+    set_field(&app, id, "source", json!("editable")).unwrap();
+    assert!(answer_ok(&mut app, id));
+    let document = &app.session.doc().unwrap().doc;
+    assert!(document.layers.iter().any(|layer| layer.name.as_deref() == Some("Editable artwork")));
+}
+
 /// The id of the open dialog of type `D`.
 fn open_id<D: StackDialog>(app: &VectorcraftApp) -> DialogId {
     host(app, |h| h.get::<D>().map(|d| d.id())).expect("the dialog is open")
@@ -563,6 +601,42 @@ fn a_drop_approval_does_not_copy_restored_source_art() {
     assert_eq!(after.history.undo.len(), undo + 1);
 }
 
+/// Undo can free a source node ID for different artwork without changing the document or profile.
+fn a_drop_approval_does_not_copy_source_art_replaced_after_undo() {
+    let mut app = app();
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    app.run("edit.assignProfile", json!({"rgb": cms::DISPLAY_P3})).unwrap();
+    let first = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    let id = first["id"].as_u64().unwrap();
+    let source = app.session.active().unwrap();
+    let (uid, restores) = (source.uid, source.history_restores);
+    let original = source.doc.node(vectorcraft_doc::NodeId(id)).unwrap().clone();
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let drop = json!({"sourceDocument": uid, "ids": [id], "grab": [0, 0], "at": [50, 50]});
+    assert_eq!(app.run(DROP, drop.clone()).unwrap(), json!({"dialog": PASTE_KIND}));
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    app.run("edit.undo", json!({})).unwrap();
+    let replacement = app.run("shape.rectangle", json!({"x": 35, "y": 35, "width": 12, "height": 14})).unwrap();
+    assert_eq!(replacement["id"], json!(id), "Undo frees the old node ID");
+    let source = app.session.active().unwrap();
+    assert_eq!(source.uid, uid);
+    assert_eq!(source.history_restores, restores + 1);
+    assert_ne!(source.doc.node(vectorcraft_doc::NodeId(id)), Some(&original));
+    assert_eq!(rgb_profile(&app).as_deref(), Some(cms::DISPLAY_P3));
+    app.run("document.activate", json!({"index": 1})).unwrap();
+    let before = app.session.active().unwrap().doc.clone();
+    let undo = app.session.active().unwrap().history.undo.len();
+    answer_ok(&mut app, paste_id_open());
+    assert!(app.session.active().unwrap().doc == before, "stale approval leaves the destination intact");
+    assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
+    assert!(app.pending_paste.is_none());
+    assert_eq!(app.run(DROP, drop).unwrap(), json!({"dialog": PASTE_KIND}));
+    answer_ok(&mut app, paste_id_open());
+    let after = app.session.active().unwrap();
+    assert_eq!(after.doc.layers[0].children().unwrap().len(), 1, "fresh approval still drops the replacement");
+    assert_eq!(after.history.undo.len(), undo + 1);
+}
+
 /// A paste question about both models has a choice for each, starting on its model's policy, and
 /// setting one model's choice in the dialog leaves the other's as it was.
 #[test]
@@ -709,6 +783,7 @@ fn opening_and_pasting_ask_about_profiles() {
     paste_asked_before_another_document_is_active(&mut app);
     paste_asked_before_its_drawing_is_reverted(&mut app);
     a_drop_approval_does_not_copy_restored_source_art();
+    a_drop_approval_does_not_copy_source_art_replaced_after_undo();
     drop_asks_as_paste_does(&mut app, count);
     let before = count(&app);
     app.run("edit.colorSettings", json!({"askMismatchPaste": false})).unwrap();

@@ -19,6 +19,7 @@ use vectorcraft_ui_egui::graphics::GraphicsLoss;
 use vectorcraft_ui_egui::i18n;
 use vectorcraft_ui_egui::place::{DropTarget, PlaceArrival, PlaceInbox};
 use vectorcraft_ui_egui::print::{PrintJob, PrintService, Printer};
+use vectorcraft_ui_egui::sysclip::PasteOrigin;
 use vectorcraft_ui_egui::{Services, VectorcraftApp};
 use wasm_bindgen::JsCast as _;
 
@@ -47,7 +48,8 @@ type DragPos = Rc<Cell<Option<DragPosition>>>;
 /// held at the paste, and the context to wake for it (the current runner's).
 #[derive(Default)]
 struct Pasted {
-    flavour: Option<(Flavour, egui::Modifiers)>,
+    /// The pasted file, the modifiers held and where the paste went when it came.
+    flavour: Option<(Flavour, egui::Modifiers, PasteOrigin)>,
     /// Rejections from completed paste batches waiting for a visible frame ([`crate::read_budget`]).
     unread: UnreadFiles,
     ctx: Option<egui::Context>,
@@ -161,11 +163,16 @@ async fn run(host: Host, canvas: web_sys::HtmlCanvasElement, moving: Option<Movi
                 // PLAN: assumed `SharedPointers::pen(&self) -> PenSource` (shell-w13's `pencil.rs`), in place of `stylus()`.
                 let pen = host.pointers.borrow().pen();
                 let mut services = services(host.inbox.clone(), host.place_inbox.clone(), host.locks.clone(), ctx.clone());
+                services.host_bridge = host.bridge.is_some();
+                if let Some(rs) = &cc.wgpu_render_state {
+                    services.invert_triangles = vectorcraft_overlay_gpu::invert_triangles(rs).map(|invert| Arc::new(invert) as _);
+                }
                 let spec =
                     vectorcraft_ui_egui::stylus::share_pen(InstallSpec::new(ShellInfo::current(), Arc::new(SystemWindows)), &mut services, Some(pen));
                 // The interface faces the page serves are fetched by the stack as text needs them.
                 let language = taken.borrow().as_ref().map_or_else(i18n::system_lang, VectorcraftApp::ui_language);
                 let fonts = vectorcraft_ui_egui::configure_ui_fonts(ctx, language, Some(Arc::new(crate::fonts::BrowserFetcher)));
+                vectorcraft_ui_egui::panels::properties::install_tool_draft_input(ctx);
                 embed::install(ctx, spec, &fonts).map_err(|e| e.to_string())?;
                 egui_extras::install_image_loaders(ctx);
                 let files = {
@@ -187,6 +194,7 @@ async fn run(host: Host, canvas: web_sys::HtmlCanvasElement, moving: Option<Movi
                     Some(mut app) => {
                         // The old services asked the old context for frames.
                         app.services = services;
+                        app.session.can_invert_text_selection = app.services.invert_triangles.is_some();
                         app.status("The graphics were lost and have been restarted");
                         crate::api::connect(None, host.inbox.page.clone(), ctx.clone());
                         app
@@ -305,7 +313,7 @@ fn track_paste(pasted: &Rc<RefCell<Pasted>>, reads: &ReadBudget) {
             return;
         }
         e.prevent_default();
-        let held = pasted.borrow().ctx.as_ref().map(|c| c.input(|i| i.modifiers)).unwrap_or_default();
+        let (held, origin) = pasted.borrow().ctx.as_ref().map(|c| (c.input(|i| i.modifiers), VectorcraftApp::paste_origin(c))).unwrap_or_default();
         let files: Vec<web_sys::File> = (0..files.length()).filter_map(|i| files.get(i)).collect();
         let (pasted, reads) = (pasted.clone(), reads.clone());
         wasm_bindgen_futures::spawn_local(async move {
@@ -328,7 +336,7 @@ fn track_paste(pasted: &Rc<RefCell<Pasted>>, reads: &ReadBudget) {
                 drop(reserved);
                 if let Some(mime) = file_flavour(&file.name(), bytes.get(..FILE_HEAD).unwrap_or(&bytes), &PASTE_ORDER) {
                     let mut p = pasted.borrow_mut();
-                    p.flavour = Some((Flavour { mime, data: bytes }, held));
+                    p.flavour = Some((Flavour { mime, data: bytes }, held, origin));
                     break;
                 }
             }
@@ -498,8 +506,8 @@ impl eframe::App for WebShell {
                 let mut p = self.host.pasted.borrow_mut();
                 (p.flavour.take(), std::mem::take(&mut p.unread))
             };
-            if let Some((f, held)) = pasted {
-                app.paste_from_host(&ctx, f, held);
+            if let Some((f, held, origin)) = pasted {
+                app.paste_from_host(&ctx, f, held, origin);
             }
             if let Some(DropBatch { files, pos, shift }) = self.dropped.take(&ctx, &self.host.drag) {
                 for f in files {

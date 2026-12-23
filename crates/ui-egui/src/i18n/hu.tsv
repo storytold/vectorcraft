@@ -588,6 +588,7 @@ arrowhead	Target	Céltábla
 	Changes made since it was last saved will be lost.	A legutóbbi mentés óta végzett módosítások elvesznek.
 	Changing these settings changes how raster effects look when exported, flattened or expanded.	Ezek a beállítások azt határozzák meg, hogyan néznek ki a raszteres effektusok exportáláskor, lapításkor és kibontáskor.
 	Channel	Csatorna
+	Channels	Csatornák
 	Channel 1	1. csatorna
 	Channel 2	2. csatorna
 	Channel 3	3. csatorna
@@ -7321,6 +7322,9 @@ axis	Y Axis	Y tengely
 @plural	Packaged {n} file in {folder}|Packaged {n} files in {folder}	Becsomagolt fájlok: {n}, mappa: {folder}|Becsomagolt fájlok: {n}, mappa: {folder}
 @plural	Packaged {n} file {note}|Packaged {n} files {note}	Becsomagolt fájlok: {n} {note}|Becsomagolt fájlok: {n} {note}
 @plural	{n} file in {folder}. Show the package folder?|{n} files in {folder}. Show the package folder?	Fájlok: {n}, mappa: {folder}. Megnyitod a csomag mappáját?|Fájlok: {n}, mappa: {folder}. Megnyitod a csomag mappáját?
+	Reading	Olvasat
+	Overhang	Túlnyúlás
+	applied	Alkalmazva
 	Clockwise	Óramutató járásával megegyező
 	Dither	Árnyalatkeverés
 	Fine noise hides banding in the gradient fill	A finom zaj elrejti a sávokat a színátmenetes kitöltésben

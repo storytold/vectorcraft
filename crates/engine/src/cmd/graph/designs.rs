@@ -181,10 +181,20 @@ pub(crate) fn redraw_detached(d: &mut Document, n: &mut Node, names: &BTreeSet<S
     }
 }
 
-/// Whether `n`'s subtree, the art of opacity masks included, holds a graph that draws a series
-/// with one of the designs `names`.
-pub(crate) fn holds_designs(n: &Node, names: &BTreeSet<String>) -> bool {
-    holds(n, names)
+/// The designs that the graphs of `n`'s subtree, the art of opacity masks included, draw a series
+/// with.
+pub(crate) fn drawn_designs(n: &Node) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    vectorcraft_doc::swatches::walk_with_masks(n, &mut |m| {
+        if let Some(g) = m.extras().graph.as_deref() {
+            let drawn = series_drawn_designs(g);
+            for i in 0..g.series_markers.len().max(g.series_columns.len()) {
+                let (marker, column) = drawn(i);
+                names.extend(marker.into_iter().chain(column).map(str::to_string));
+            }
+        }
+    });
+    names
 }
 
 /// Draw the graphs in the subtrees of `ids` again that draw a series with one of the designs
@@ -335,7 +345,7 @@ pub(super) fn design(s: &mut Session, p: &Value) -> Result<Value> {
         if s.doc()?.doc.graph_designs.len() >= GraphDesign::MAX {
             return Err(bad(C, format!("a document keeps at most {} graph designs", GraphDesign::MAX)));
         }
-        let art = crate::cmd::brushsym::selection_art(s, p)?.ok_or_else(|| bad(C, "select the art for the design"))?;
+        let art = crate::cmd::brushsym::selection_art(s, p, C)?.ok_or_else(|| bad(C, "select the art for the design"))?;
         if art.count_with_masks() > GraphDesign::MAX_NODES {
             return Err(bad(C, format!("a design holds at most {} objects", GraphDesign::MAX_NODES)));
         }

@@ -237,7 +237,7 @@ impl RetypeIndex {
     }
 
     /// Index the outline glyphs of `face`, a face read for one search and not loaded
-    /// ([`FontDb::read_unloaded_file`]), as [`Self::build_near`] indexes a loaded face's: those
+    /// ([`FontDb::read_unloaded_faces`]), as [`Self::build_near`] indexes a loaded face's: those
     /// whose [`shape_key`] is in `keys`, and for near matching those that could near match a shape
     /// with one of the [`near_key`]s in `near`. The face's keys are not kept for a later search, so
     /// the keys of loaded faces stay kept. Each of its encoded glyphs ([`encoded_glyphs`]) is drawn
@@ -1272,6 +1272,11 @@ fn is_shape_symbol(c: char) -> bool {
 pub fn is_combining_mark(c: char) -> bool {
     use unicode_general_category::{GeneralCategory, get_general_category};
     matches!(get_general_category(c), GeneralCategory::NonspacingMark | GeneralCategory::SpacingMark | GeneralCategory::EnclosingMark)
+}
+
+pub fn is_nonspacing_mark(c: char) -> bool {
+    use unicode_general_category::{GeneralCategory, get_general_category};
+    matches!(get_general_category(c), GeneralCategory::NonspacingMark | GeneralCategory::EnclosingMark)
 }
 
 /// Complex multiply: `z` (a scaled turn) applied to `p`.

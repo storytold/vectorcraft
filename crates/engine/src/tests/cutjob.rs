@@ -49,6 +49,23 @@ fn preview_gives_the_cut_in_document_space_and_changes_nothing() {
 }
 
 #[test]
+fn cut_preview_and_output_agree_when_rounding_moves_a_path_past_the_media() {
+    let mut s = session();
+    let r = id_of(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": pt(10.06), "height": pt(5.0)})).unwrap());
+    // The rectangle fits the raw 10.06 mm width, but GP-GL's 0.1 mm steps put its right edge at 10.10 mm.
+    let mut params = json!({"ids": [r], "language": "gpgl", "mediaWidth": 10.06, "mediaLength": 10.0});
+    for cmd in ["cut.preview", "cut.dryRun", "cut.export"] {
+        let error = s.execute(cmd, &params).unwrap_err().to_string();
+        assert!(error.contains("past the media's width"), "{cmd}: {error}");
+    }
+
+    params["mediaWidth"] = json!(10.1);
+    for cmd in ["cut.preview", "cut.dryRun", "cut.export"] {
+        assert_eq!(s.execute(cmd, &params).unwrap()["pathCount"], 1, "{cmd}");
+    }
+}
+
+#[test]
 fn preview_cuts_repeated_ids_once() {
     let mut s = session();
     let l = line(&mut s, &[(0.0, 0.0), (72.0, 0.0)]);

@@ -55,7 +55,9 @@ vectorcraft-brush = { workspace = true }
 vectorcraft-render = { workspace = true }
 vectorcraft-text = { workspace = true }
 vectorcraft-tools = { workspace = true }
-vectorcraft-engine = { workspace = true }
+# `craft-objects`: the system clipboard reads and writes the other Craft apps' copies (sysclip.rs).
+# `material-archives`: the Materials panel reads and writes texture-set ZIPs, including in the browser.
+vectorcraft-engine = { workspace = true, features = ["craft-objects", "material-archives"] }
 vectorcraft-svg = { workspace = true }
 vectorcraft-effects = { workspace = true }
 vectorcraft-three-d = { workspace = true }
@@ -84,12 +86,19 @@ brotli-decompressor = { version = "6", default-features = false, features = ["st
 # the file watcher takes. Already in Cargo.lock.
 sha2 = { version = "0.10", default-features = false }
 
+[target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
+# Expire failures in the DWG conversion cache with the page clock.
+vectorcraft-cad = { workspace = true, features = ["web-clock"] }
+
 # Floating panels open in OS windows of their own on the desktop; on the web they stay in the page.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# Private disk staging for export batches (MIT OR Apache-2.0; already in Cargo.lock).
+tempfile = "3"
 # The folder picker and the updater are native only (`craft/Cargo.toml`: rfd and getrandom have no wasm build).
 # Agents in the open window (`src/agents.rs`): the ArtCraft Launcher's switch, the link host with its control
 # server and the Agents page of Preferences (`automation-agents`), and the default agent folder (`control-agents`).
-craft = { workspace = true, features = ["dialogs", "update", "automation-agents", "control-agents"] }
+# The Craft apps' shared font store with its built-in font list (`src/font_downloads.rs`).
+craft = { workspace = true, features = ["dialogs", "update", "automation-agents", "control-agents", "font-store-bundled-index"] }
 # The local date and time the status bar's Date and Time readout shows (`chrono::Local`). Already in
 # Cargo.lock with the time-zone crates `clock` uses.
 chrono = { workspace = true, features = ["clock"] }
@@ -100,6 +109,8 @@ vectorcraft-cut = { workspace = true, features = ["device"] }
 # The status bar's Date and Time readout reads the page's clock with this crate in the web build. It
 # is MIT OR Apache-2.0 and already in the build through eframe.
 web-time = "1"
+# Browser embedders of the panels use the same random source as the web app.
+getrandom = { version = "0.4", features = ["wasm_js"] }
 
 # The current user's id (`geteuid`): Preview in Browser uses its temporary folder only when that
 # user owns it (src/dialogs/save_for_web.rs). Already in Cargo.lock (tempfile), so this adds no
@@ -107,19 +118,26 @@ web-time = "1"
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, features = ["std", "process"] }
 
+[target.'cfg(any(target_os = "windows", target_os = "linux"))'.dependencies]
+# Scoped jobs for the persistent monitor-profile pool. Already in Cargo.lock.
+rayon-core = "1.13"
+
 [dev-dependencies]
 # DWG files for the DXF Import Options tests, written from DXF by craft-dwg.
 craft-dwg = { workspace = true }
 # The path operation errors the untranslated-message report lists.
 craft-pathops = { workspace = true }
+# Plug-in archives for the Install Plug-in from Archive tests.
+craft-zip = { workspace = true }
 # `Fixture` and the stories sit behind craft-ui's `testing` feature, and the updater's
 # `settle_for_tests` behind `screen-testing`.
 craft = { workspace = true, features = ["ui-testing", "screen-testing"] }
 egui_kittest = { workspace = true, features = ["wgpu", "snapshot"] }
 egui_extras = { workspace = true }
 vectorcraft-apischema = { workspace = true }
+vectorcraft-pdf = { workspace = true, features = ["read-count"] }
 vectorcraft-testkit = { workspace = true }
-vectorcraft-doc = { workspace = true, features = ["swatch-scans"] }
+vectorcraft-doc = { workspace = true, features = ["swatch-scans", "visual-box-count"] }
 vectorcraft-tools = { workspace = true, features = ["testing"] }
 # A variable font built in code (no font file is committed).
 vectorcraft-text = { workspace = true, features = ["test-fonts"] }
@@ -128,17 +146,22 @@ wat = { workspace = true }
 # Compresses bad catalogs for the i18n unpacking tests.
 brotli = { version = "9", default-features = false, features = ["std"] }
 
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+toml = "1"
+
 [build-dependencies]
 serde_json = { workspace = true }
 toml = "1"
 # Compresses the interface language catalogs (src/i18n/*.tsv); already in Cargo.lock through craft-i18n.
 brotli = { version = "9", default-features = false, features = ["std"] }
 
-# The files of other crates that this crate's tests read, for CI's test selection.
+# The files outside this crate that it embeds or its tests read, for CI's test selection.
 [package.metadata.craft]
 reads = [
     "crates/engine/src/cmd/addons/cutting/banner.rs",
     "crates/plugins/tests/fixtures/desaturate.wasm",
+    "docs/brand/artcraft-mark-black.png",
+    "docs/brand/artcraft-mark.png",
     "docs/control-protocol.md",
     "docs/mcp.md",
     "packaging/macos/nightly-lib.sh",

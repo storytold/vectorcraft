@@ -4,6 +4,29 @@ use serde_json::json;
 use super::CMYK_EXPORTS;
 use crate::Session;
 
+#[test]
+fn print_preflight_rechecks_prepared_art_when_plate_results_change() {
+    use std::sync::Arc;
+
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+    let id = s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap();
+    let mut cache = super::super::print::PreviewArtCache::default();
+    let mut checks = super::PlateChecks::default();
+    let p = json!({"output": "print"});
+    let mut prepare = |checks: &super::PlateChecks| {
+        super::check_with_plates(&mut s, &p, Some(checks.clone()), Some(&mut cache)).unwrap();
+        cache.prepared_art().unwrap()
+    };
+    let before = prepare(&checks);
+    checks.changed.insert(vectorcraft_doc::NodeId(id));
+    let changed = prepare(&checks);
+    assert!(!Arc::ptr_eq(&before, &changed), "a changed fingerprint invalidates art even when file metadata is unchanged");
+    assert!(Arc::ptr_eq(&changed, &prepare(&checks)), "the same worker result can reuse prepared art");
+    checks.changed.clear();
+    assert!(!Arc::ptr_eq(&changed, &prepare(&checks)), "a restored fingerprint also invalidates art");
+}
+
 /// PDF preflight exports a CMYK document once for each revision and set of artboards, however
 /// often the panel checks again, and does not export an RGB document or for Screen output.
 #[test]
@@ -129,6 +152,66 @@ fn a_timestamp_less_link_is_rechecked_after_an_unchanged_settled_probe() {
     std::fs::remove_file(&path).unwrap();
     let check = s.execute("links.check", &json!({})).unwrap();
     assert_eq!(check["links"][0]["status"], "missing", "{check}");
+}
+
+/// A blend step that shows a hidden linked image of a key reports the image's missing file, on the
+/// blend and with the image's own id as the source; a step that copies the other key does not.
+#[test]
+fn a_blend_step_reports_the_missing_link_of_a_hidden_key() {
+    for (steps, copied) in [(1, false), (2, true)] {
+        let dir = vectorcraft_testkit::TempDir::new("preflight-blend-link");
+        let path = dir.join("photo.png");
+        std::fs::write(&path, png([200, 50, 10])).unwrap();
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+        s.execute("file.place", &json!({"path": path, "link": true, "x": 5, "y": 5})).unwrap();
+        let image = s.doc().unwrap().doc.layers[0].children().unwrap()[0].id;
+        let shown = s.execute("shape.rectangle", &json!({"x": 130, "y": 5, "width": 20, "height": 10})).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.set", &json!({"ids": [image.0, shown]})).unwrap();
+        s.execute("object.blend.make", &json!({"steps": steps})).unwrap();
+        s.edit("Hide", |d, _| {
+            d.node_mut(image).unwrap().visible = false;
+            Ok(())
+        })
+        .unwrap();
+        std::fs::remove_file(&path).unwrap();
+        s.execute("links.check", &json!({})).unwrap();
+        let report = s.execute("document.preflight", &json!({})).unwrap();
+        let sources: Vec<_> =
+            report["findings"].as_array().unwrap().iter().filter(|f| f["code"] == "missingLink").map(|f| f["sourceId"].as_u64()).collect();
+        assert_eq!(sources, if copied { vec![Some(image.0)] } else { vec![] }, "{steps} steps: {report}");
+    }
+}
+
+/// Between two copies of a linked image, a blend step reports the missing file of the copy it is
+/// made from: the hidden one has a finding only when a step nearer it draws it.
+#[test]
+fn a_blend_step_reports_the_missing_link_of_the_copy_it_draws() {
+    for (steps, hidden_drawn) in [(1, false), (2, true)] {
+        let dir = vectorcraft_testkit::TempDir::new("preflight-blend-copies");
+        let path = dir.join("photo.png");
+        std::fs::write(&path, png([200, 50, 10])).unwrap();
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+        s.execute("file.place", &json!({"path": path, "link": true, "x": 5, "y": 5})).unwrap();
+        s.execute("edit.duplicate", &json!({"dx": 100})).unwrap();
+        let ids: Vec<_> = s.doc().unwrap().doc.layers[0].children().unwrap().iter().map(|n| n.id).collect();
+        let [hidden, shown] = ids[..] else { panic!("two images: {ids:?}") };
+        s.execute("select.set", &json!({"ids": [hidden.0, shown.0]})).unwrap();
+        s.execute("object.blend.make", &json!({"steps": steps})).unwrap();
+        s.edit("Hide", |d, _| {
+            d.node_mut(hidden).unwrap().visible = false;
+            Ok(())
+        })
+        .unwrap();
+        std::fs::remove_file(&path).unwrap();
+        s.execute("links.check", &json!({})).unwrap();
+        let report = s.execute("document.preflight", &json!({})).unwrap();
+        let sources: std::collections::BTreeSet<_> =
+            report["findings"].as_array().unwrap().iter().filter(|f| f["code"] == "missingLink").filter_map(|f| f["sourceId"].as_u64()).collect();
+        let drawn = if hidden_drawn { vec![hidden.0, shown.0] } else { vec![shown.0] };
+        assert_eq!(sources, drawn.into_iter().collect(), "{steps} steps: {report}");
+    }
 }
 
 #[test]

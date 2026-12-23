@@ -1,5 +1,5 @@
 use super::kind::NodeKind;
-use super::{BezPath, FillRule, Node, Outliner, Rect, shapes};
+use super::{Arc, BezPath, FillRule, Node, Outliner, Rect, shapes};
 
 /// Unites filled regions (each under its own fill rule) into one path filled non-zero. Booleans
 /// live above this crate (`craft-pathops`), so callers supply it.
@@ -93,6 +93,89 @@ impl Node {
         }
     }
 
+    /// The box of the region this object clips to as the clipping path of a clip group: the union of
+    /// the boxes `measure` gives the objects that supply its shapes ([`Self::clip_shapes`]). `None`
+    /// when nothing does, as for a clipping path of symbol instances alone.
+    pub(crate) fn clip_shapes_box(&self, measure: &dyn Fn(&Node) -> Option<Rect>) -> Option<Rect> {
+        match self.clip_sources() {
+            Some(sources) => sources.into_iter().fold(None, |acc, n| craft_geom::union_opt(acc, measure(n))),
+            None if self.has_clip_shapes() => measure(self),
+            None => None,
+        }
+    }
+
+    /// The objects in this group or layer that supply the shapes it clips to
+    /// ([`Self::clip_shapes`]), at any depth of the groups and layers in it. `None` for any other
+    /// object, which supplies its own.
+    pub(crate) fn clip_sources(&self) -> Option<Vec<&Arc<Node>>> {
+        fn push<'a>(holder: &'a Node, out: &mut Vec<&'a Arc<Node>>) {
+            for c in holder.clip_members() {
+                if matches!(c.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
+                    push(c, out);
+                } else if c.has_clip_shapes() {
+                    out.push(c);
+                }
+            }
+        }
+        matches!(self.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }).then(|| {
+            let mut out = vec![];
+            push(self, &mut out);
+            out
+        })
+    }
+
+    /// The objects that a walk over art measures in place of this object when it is the clipping path
+    /// of a clip group: the members of a group or layer that supply its shapes
+    /// ([`Self::clip_shapes`]), at any depth, or this object itself. A nested clip group is given
+    /// whole, to be measured by its own clipping path. None when nothing clips: the clipped art is
+    /// then hidden. For a group that clips by its members' overlap ([`Self::clips_by_overlap`]) these
+    /// are the objects of every member, not their overlap.
+    pub fn clip_objects(self: &Arc<Self>) -> Vec<&Arc<Node>> {
+        if matches!(self.kind, NodeKind::Group { clip: true, .. }) {
+            return vec![self];
+        }
+        match self.clip_sources() {
+            Some(sources) => sources,
+            None if !self.has_clip_shapes() => vec![],
+            None => vec![self],
+        }
+    }
+
+    /// The members of this group or layer that shape the region it clips to: the visible ones after
+    /// a Shaper group's source art, or a clip group's clipping path, shown or hidden. None for other
+    /// objects.
+    fn clip_members(&self) -> impl Iterator<Item = &Arc<Node>> {
+        let members: &[Arc<Node>] = match &self.kind {
+            NodeKind::Group { children, clip: true } => children.get(..1).unwrap_or_default(),
+            NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
+                children.get(usize::from(self.extras().shaper.is_some())..).unwrap_or_default()
+            }
+            _ => &[],
+        };
+        let nested = matches!(self.kind, NodeKind::Group { clip: true, .. });
+        members.iter().filter(move |c| nested || c.visible)
+    }
+
+    /// Whether this object supplies a shape to the region it clips to ([`Self::clip_shapes`]).
+    /// Guides, symbol instances and the hidden objects in a live object supply none. Live objects
+    /// can also supply generated shapes.
+    pub fn has_clip_shapes(&self) -> bool {
+        let any = |nodes: &[Arc<Node>]| nodes.iter().any(|c| c.visible && c.has_clip_shapes());
+        match &self.kind {
+            NodeKind::Path { guide: true, .. } | NodeKind::RulerGuide { .. } | NodeKind::SymbolInstance { .. } => false,
+            NodeKind::Group { .. } | NodeKind::Layer { .. } => self.clip_members().any(|c| c.has_clip_shapes()),
+            // Blend steps can generate ordinary paths from guides and show hidden members.
+            NodeKind::Blend { children, .. } => children.len() > 1 || any(children),
+            NodeKind::Envelope { content, .. } => any(content),
+            NodeKind::Intertwine { children } => {
+                any(children) || children.iter().any(|c| c.visible && crate::intertwine::tier_areas(c).next().is_some())
+            }
+            // A clipped Repeater clips to its boundary.
+            NodeKind::Repeat(r) => any(r.repeated()) || matches!(&r.kind, crate::RepeatKind::Repeater(g) if g.clipped),
+            _ => true,
+        }
+    }
+
     /// The region this object clips to as one path and fill rule ([`Self::clip_shapes`]), shared
     /// by the renderer and the SVG and PDF writers so every output clips alike. One shape keeps its
     /// own rule; several are united by `unite` (filled non-zero). A group that clips by its
@@ -120,7 +203,8 @@ impl Node {
     /// What this object paints as the clipping path of a clip group, shared by the renderer and
     /// the SVG and PDF writers: its fills, painted behind the clipped art, and its strokes, painted
     /// over it (unclipped). Each part is this object keeping only those appearance items (type:
-    /// also only its characters' fills or strokes); `None` where it paints nothing, as right after
+    /// also only its characters' fills or strokes). A type path is returned separately as background
+    /// artwork, outside the glyph clip. `None` where it paints nothing, as right after
     /// Make Clipping Mask. Only paths, compound paths and type paint as clipping paths, and so does
     /// a group of the pieces a clipping path's fills and strokes draw ([`crate::NodeExtras::clip_pieces`]),
     /// even after effects around it split or copy those pieces into groups: each part is then that
@@ -138,7 +222,7 @@ impl Node {
                 n.extras_mut().clip_pieces = false;
                 paints.then_some(n)
             };
-            return ClipPaint { fill: part(true), stroke: part(false) };
+            return ClipPaint { background: None, fill: part(true), stroke: part(false) };
         }
         let runs = match &self.kind {
             NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => None,
@@ -159,6 +243,7 @@ impl Node {
                     }
                 }
                 if let NodeKind::Text(t) = &mut n.kind {
+                    t.type_path_paint = None;
                     for r in &mut t.runs {
                         *(if fill { &mut r.style.stroke } else { &mut r.style.fill }) = vectorcraft_color::Paint::None;
                     }
@@ -166,7 +251,29 @@ impl Node {
                 n
             })
         };
-        ClipPaint { fill: part(true), stroke: part(false) }
+        let (fill, stroke) = (part(true), part(false));
+        let background =
+            self.type_path_shape().filter(|frame| self.visible && frame.appearance.items.iter().any(|i| item(i.is_fill(), i))).map(|mut frame| {
+                if !self.appearance.effects.is_empty() {
+                    let mut outer = Node::group(self.id, vec![std::sync::Arc::new(frame)]);
+                    outer.appearance.effects = self.appearance.effects.clone();
+                    frame = outer;
+                }
+                frame.visible = self.visible;
+                frame.opacity = self.opacity;
+                frame.blend = self.blend;
+                frame.isolate = self.isolate;
+                frame.locked = self.locked;
+                frame.extras_mut().mask = self.extras().mask.clone();
+                // With no character artwork, this is the only surviving owner of the
+                // source identity, including after geometry baking gives pieces fresh ids.
+                if fill.is_none() && stroke.is_none() {
+                    frame.name = self.name.clone();
+                    frame.extras_mut().attrs = self.extras().attrs.clone();
+                }
+                frame
+            });
+        ClipPaint { background, fill, stroke }
     }
 }
 
@@ -197,6 +304,8 @@ fn pieces_of(n: &Node, fill: bool, paints_item: &dyn Fn(&crate::appearance::Appe
 /// What a clipping path paints ([`Node::clip_paint`]).
 #[derive(Clone, Debug, Default)]
 pub struct ClipPaint {
+    /// A text frame or type path, painted once behind the glyph clip without clipping to it.
+    pub background: Option<Node>,
     /// The clipping path with only its fills: painted behind the clipped art (inside the clip).
     pub fill: Option<Node>,
     /// The clipping path with only its strokes: painted over the clipped art, not clipped.

@@ -22,7 +22,8 @@
 //! system to move or resize. A window the system stops redrawing while it is hidden can still look
 //! like a stall after a frame with input; the report's stage says so. A system file dialog shown in
 //! line (on Windows and Linux) and an open menu of the macOS menu bar wait for the user and are not
-//! timed.
+//! timed. On macOS the time the system takes to open a file dialog is timed, and the open dialog is
+//! not.
 
 use std::fs::File;
 use std::io::{Read as _, Write as _};
@@ -286,7 +287,12 @@ fn abandoned(locked: Result<(), std::fs::TryLockError>) -> bool {
 /// The report file at `path`, opened and locked, with its length, when it was abandoned
 /// ([`abandoned`]) and is not empty (an empty one may be being written).
 fn open_abandoned(path: &Path) -> Option<(Held, u64)> {
-    let file = File::options().read(true).write(true).open(path).ok()?;
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .open(path)
+        .inspect_err(|e| log::debug!("hang reports: opening a report file failed: {:?}", e.kind()))
+        .ok()?;
     if !abandoned(file.try_lock()) {
         return None;
     }
@@ -304,6 +310,7 @@ fn open_abandoned(path: &Path) -> Option<(Held, u64)> {
 /// again: the caller writes the reports to the log. Each file is opened once.
 pub fn take_previous(dir: &Path) -> Option<String> {
     let mut found: Vec<(SystemTime, PathBuf)> = std::fs::read_dir(dir)
+        .inspect_err(|e| log::debug!("hang reports: listing the folder failed: {:?}", e.kind()))
         .ok()?
         .take(MAX_SCANNED_ENTRIES)
         .filter_map(Result::ok)

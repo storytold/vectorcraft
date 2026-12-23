@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use super::char_style::CharStyle;
 use super::kinsoku_set::KinsokuSet;
+use super::mojikumi_set::MojikumiSet;
 use super::tabs_lists::{ParaList, TabStop};
 use super::{Deserialize, Serialize};
 
@@ -21,12 +22,12 @@ pub enum Justify {
 }
 
 /// Paragraph composer (Paragraph panel menu): how lines are broken, and whether complex scripts
-/// (Indic, Arabic, Hebrew) are shaped. `SingleLine` and `EveryLine` are the Middle Eastern & South
-/// Asian composers: they shape complex scripts with the font's layout tables, as all type is set
-/// here, and are what documents saved before the four composers existed use. The `Standard`
-/// composers break lines the same way but set a complex script glyph by glyph as the font maps its
-/// characters, with no conjuncts, marks placed or joining forms: what fonts that keep a script's
-/// glyphs on Latin character codes (legacy ANSI Indic fonts) need.
+/// (Indic, Arabic, Hebrew) are shaped. `SingleLine`, `EveryLine` and `Balanced` are the Middle
+/// Eastern & South Asian composers: they shape complex scripts with the font's layout tables, as
+/// all type is set here, and are what documents saved before the other composers existed use. The
+/// `Standard` composers break lines the same way but set a complex script glyph by glyph as the
+/// font maps its characters, with no conjuncts, marks placed or joining forms: what fonts that
+/// keep a script's glyphs on Latin character codes (legacy ANSI Indic fonts) need.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Composer {
@@ -40,6 +41,11 @@ pub enum Composer {
     StandardSingleLine,
     /// Standard Every-line Composer: [`Composer::EveryLine`]'s breaks, complex scripts not shaped.
     StandardEveryLine,
+    /// Middle Eastern & South Asian Balanced Composer: [`Composer::EveryLine`]'s total fit, with
+    /// the lines of ragged text, the last one too, as close to the same length as they can be.
+    Balanced,
+    /// Standard Balanced Composer: [`Composer::Balanced`]'s breaks, complex scripts not shaped.
+    StandardBalanced,
 }
 
 impl Composer {
@@ -52,9 +58,15 @@ impl Composer {
         matches!(self, Self::SingleLine | Self::StandardSingleLine)
     }
 
-    /// Does this composer shape complex scripts ([`Composer::SingleLine`], [`Composer::EveryLine`])?
+    /// Does this composer shape complex scripts ([`Composer::SingleLine`], [`Composer::EveryLine`],
+    /// [`Composer::Balanced`])?
     pub fn shapes_complex_scripts(self) -> bool {
-        matches!(self, Self::SingleLine | Self::EveryLine)
+        matches!(self, Self::SingleLine | Self::EveryLine | Self::Balanced)
+    }
+
+    /// Does this composer balance the lengths of ragged lines?
+    pub fn is_balanced(self) -> bool {
+        matches!(self, Self::Balanced | Self::StandardBalanced)
     }
 
     /// The same shaping with the other line breaking (`single_line`: one line at a time).
@@ -254,6 +266,9 @@ pub struct ParaStyle {
     /// with the Type tools and `text.create` takes [`Mojikumi::LineEndHalf`]; documents from before
     /// it and imported text (already set) keep [`Mojikumi::None`].
     pub mojikumi: Mojikumi,
+    /// A copy of the named custom set, carried with the paragraph and its styles.
+    /// The built-in `mojikumi` value is the fallback for older applications.
+    pub mojikumi_set: Option<Arc<MojikumiSet>>,
     /// Spacing between Japanese and Latin text in thousandths of a Japanese em.
     /// Each unset side uses the selected Mojikumi set.
     pub mojikumi_before_roman: Option<u16>,
@@ -351,6 +366,7 @@ impl ParaStyle {
             ("default_tab_interval", serde_json::json!(self.default_tab_interval)),
             ("list", serde_json::json!(self.list)),
             ("mojikumi", serde_json::json!(self.mojikumi)),
+            ("mojikumi_set", serde_json::json!(self.mojikumi_set)),
             ("mojikumi_before_roman", serde_json::json!(self.mojikumi_before_roman)),
             ("mojikumi_after_roman", serde_json::json!(self.mojikumi_after_roman)),
             ("direction", serde_json::json!(self.direction)),
@@ -448,6 +464,8 @@ struct ParaStyleFile {
     #[serde(default, skip_serializing_if = "Mojikumi::is_none")]
     mojikumi: Mojikumi,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    mojikumi_set: Option<Arc<MojikumiSet>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     mojikumi_before_roman: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mojikumi_after_roman: Option<u16>,
@@ -500,6 +518,7 @@ impl From<ParaStyle> for ParaStyleFile {
             list,
             style_name,
             mojikumi,
+            mojikumi_set,
             mojikumi_before_roman,
             mojikumi_after_roman,
             direction,
@@ -531,7 +550,8 @@ impl From<ParaStyle> for ParaStyleFile {
             default_tab_interval,
             list,
             style_name,
-            mojikumi,
+            mojikumi: mojikumi_set.as_ref().map_or(mojikumi, |set| set.base),
+            mojikumi_set,
             mojikumi_before_roman,
             mojikumi_after_roman,
             direction,
@@ -568,6 +588,7 @@ impl From<ParaStyleFile> for ParaStyle {
             list,
             style_name,
             mojikumi,
+            mojikumi_set,
             mojikumi_before_roman,
             mojikumi_after_roman,
             direction,
@@ -603,7 +624,8 @@ impl From<ParaStyleFile> for ParaStyle {
             default_tab_interval,
             list,
             style_name,
-            mojikumi,
+            mojikumi: mojikumi_set.as_ref().map_or(mojikumi, |set| set.base),
+            mojikumi_set,
             mojikumi_before_roman,
             mojikumi_after_roman,
             direction,

@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use vectorcraft_color::{BlendMode, Color, GradientGeom, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::{AppearanceItem, CharStyle, Document, Justify, LineCap, LiveShape, Node, NodeId, NodeKind, StrokeAlign, StrokeLayer, TextKind};
 use vectorcraft_effects::RasterFx;
+use vectorcraft_text::CssFaceGap;
 
 use crate::export::sanitize_id;
 use crate::fmt_num;
@@ -50,6 +51,30 @@ pub(crate) fn blend_css(b: BlendMode) -> &'static str {
     }
 }
 
+/// `image-rendering` for an image whose pixels stay hard at any scale, each value for the viewers
+/// that know it, the last one a viewer supports winning: `optimizeSpeed` (SVG 1.1's own value,
+/// which resvg draws with nearest sampling), `pixelated` (CSS Images 3, which Chromium had before
+/// `crisp-edges`), then `crisp-edges`. `crisp-edges` last: at a scale that isn't a whole number, a
+/// viewer may smooth a `pixelated` image after scaling it up by a whole number, which adds partly
+/// covered pixels. The CSS values go in a style ([`hard_pixels_in_style`]). SVG Tiny 1.2 has
+/// `optimizeSpeed` alone.
+pub(crate) fn hard_pixels(tiny: bool) -> Props {
+    let mut p = vec![("image-rendering", "optimizeSpeed".to_string())];
+    if !tiny {
+        p.push(("image-rendering", "pixelated".to_string()));
+        p.push(("image-rendering", "crisp-edges".to_string()));
+    }
+    p
+}
+
+/// Whether `(k, v)` of `props` is one of [`hard_pixels`]' CSS values, which viewers ignore as an
+/// attribute: `crisp-edges`, and `pixelated` before it. A `pixelated` alone (the node's Pixelated
+/// setting) stays an attribute.
+pub(crate) fn hard_pixels_in_style(props: &[(&'static str, String)], (k, v): &(&'static str, String)) -> bool {
+    let hard = props.iter().any(|(k, v)| *k == "image-rendering" && v == "crisp-edges");
+    *k == "image-rendering" && (v == "crisp-edges" || (hard && v == "pixelated"))
+}
+
 /// An object's opacity, blend mode and isolation, and `display: none` when it is hidden (written
 /// only when hidden objects are kept).
 pub(crate) fn transparency(n: &Node) -> Props {
@@ -69,14 +94,57 @@ pub(crate) fn transparency(n: &Node) -> Props {
     p
 }
 
-/// The weight and italic of the face style `st` asks for: what embedded fonts' `@font-face`
-/// rules and the characters using them say, so each face is told apart (Semibold from Bold). A
-/// Variable Font `wght` setting is the weight.
-pub(crate) fn font_descriptor(st: &CharStyle) -> (u16, bool) {
-    let fs = st.font_style.to_ascii_lowercase();
-    let weight =
-        st.font_axes.get("wght").copied().filter(|w| w.is_finite()).unwrap_or_else(|| f64::from(vectorcraft_text::style_weight(&st.font_style)));
-    (weight.round().clamp(1.0, 1000.0) as u16, fs.contains("italic") || fs.contains("oblique"))
+/// How a character style's face is named: what embedded fonts' `@font-face` rules and the
+/// characters using them say, so each face is told apart (Semibold from Bold).
+pub(crate) struct FaceNames {
+    /// The weight of its style name, or its Variable Font `wght` setting.
+    pub(crate) weight: u16,
+    pub(crate) italic: bool,
+    /// The families to list, the first one first: the face's own names when the weight, slant and
+    /// width don't lead to it in its family ([`vectorcraft_text::FontDb::css_face`]), then the family.
+    pub(crate) families: Vec<String>,
+    /// The warning for a face that viewers can take another face of the family for.
+    pub(crate) warning: Option<String>,
+    /// Whether SVG records the family and style beside the families ([`crate::import::FACE`]). It
+    /// does when a face's own name is listed, which says neither once the face isn't installed, and
+    /// when only the family is listed and import would read another of its styles.
+    pub(crate) recorded: bool,
+}
+
+impl FaceNames {
+    /// The names of the face style `st` asks for.
+    pub(crate) fn of(st: &CharStyle) -> Self {
+        let style = st.font_style.to_ascii_lowercase();
+        let weight =
+            st.font_axes.get("wght").copied().filter(|w| w.is_finite()).unwrap_or_else(|| f64::from(vectorcraft_text::style_weight(&st.font_style)));
+        let weight = weight.round().clamp(1.0, 1000.0) as u16;
+        let face = vectorcraft_text::FontDb::global().css_face(st, weight, style.contains("italic") || style.contains("oblique"));
+        let mut families = face.names;
+        if !families.iter().any(|n| n.eq_ignore_ascii_case(&st.font_family)) {
+            families.push(st.font_family.clone());
+        }
+        let name = format!("{} {}", st.font_family, st.font_style);
+        let warning = face.gap.map(|gap| match gap {
+            CssFaceGap::Shared => {
+                format!("the font {name} has no name that tells it from another style of its family: viewers can draw its type in that style")
+            }
+            CssFaceGap::PostscriptOnly => {
+                format!("the font {name} is told from another style of its family only by its PostScript name: viewers that don't use that name can draw its type in that style")
+            }
+            CssFaceGap::NotInstalled => {
+                format!(
+                    "the font {name} isn't installed, so only its family, weight and slant are written: viewers can draw its type in another style"
+                )
+            }
+        });
+        let recorded = families.len() > 1 || face.style_unsaid;
+        Self { weight, italic: face.italic, families, warning, recorded }
+    }
+
+    /// The first family listed: the name an embedded copy of the face goes by.
+    pub(crate) fn first(&self) -> &str {
+        self.families.first().map_or("", String::as_str)
+    }
 }
 
 /// The width character style `st` asks for, in percent of the normal width: its Variable Font
@@ -87,13 +155,15 @@ pub(crate) fn font_stretch(st: &CharStyle) -> Option<f64> {
 
 /// The generic family to list after `family`, with its leading comma, so a viewer without the font draws
 /// the kind of face it was (the font's class, as the font menu's filters know it) rather than its default
-/// serif. Nothing when `family` is a generic family itself.
-fn generic_fallback(family: &str) -> &'static str {
+/// serif. Nothing when `family` is a generic family itself. `own` is the installed font's name when
+/// `family` is another spelling of it, which a composite font of that name does not change.
+fn generic_fallback(family: &str, own: Option<&str>) -> &'static str {
     const GENERIC: [&str; 5] = ["serif", "sans-serif", "monospace", "cursive", "fantasy"];
     if GENERIC.iter().any(|g| family.trim().eq_ignore_ascii_case(g)) {
         return "";
     }
-    match vectorcraft_text::FontDb::global().family_traits(family).class {
+    let db = vectorcraft_text::FontDb::global();
+    match own.map_or_else(|| db.family_traits(family), |own| db.installed_family_traits(own)).class {
         vectorcraft_text::FontClass::Serif => ", serif",
         vectorcraft_text::FontClass::Monospaced => ", monospace",
         vectorcraft_text::FontClass::Script => ", cursive",
@@ -101,27 +171,43 @@ fn generic_fallback(family: &str) -> &'static str {
     }
 }
 
-/// The font of character style `st`: family, size (the vertical scale; writers stretch the
-/// horizontal one), weight and style, and its Variable Font settings, lengths written by `len`.
-/// The weight is the style's number (600 for Semibold, 300 for Light) or the `wght` setting,
-/// `bold` for 700 and left out for 400. The settings are `font-variation-settings` (`"wght" 650`),
-/// and the `wdth` setting is `font-stretch` too ([`font_stretch`]).
-pub(crate) fn font_props(st: &CharStyle, len: &dyn Fn(f64) -> String) -> Props {
+/// A family name in a `font-family` list. Only a plain identifier (no leading digit) can be written
+/// bare; anything else is quoted, with `\`, `'` and line breaks, which would otherwise end the
+/// string early, escaped. A name that CSS gives a meaning of its own (`initial`) is quoted too: bare,
+/// it would make the list invalid. So is a generic family's (`serif`) unless type asks for that
+/// generic family (`generic`), as a face's own name can read the same.
+fn family_css(family: &str, generic: bool) -> String {
+    const CSS_WIDE: [&str; 7] = ["inherit", "initial", "unset", "revert", "revert-layer", "revert-rule", "default"];
+    let reserved = CSS_WIDE.iter().any(|word| family.eq_ignore_ascii_case(word)) || (!generic && vectorcraft_text::is_generic_family(family));
+    let bare = !reserved
+        && family.chars().next().is_some_and(|c| !c.is_ascii_digit() && c != '-')
+        && family.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'));
+    if bare { family.to_string() } else { craft_svg::simple_css::quote_css_string(family, '\'') }
+}
+
+/// The font of character style `st`, whose face `face` names: families, size (the vertical scale;
+/// writers stretch the horizontal one), weight and style, and its Variable Font settings, lengths
+/// written by `len`. The weight is the style's number (600 for Semibold, 300 for Light) or the
+/// `wght` setting, `bold` for 700 and left out for 400. The settings are `font-variation-settings`
+/// (`"wght" 650`), and the `wdth` setting is `font-stretch` too ([`font_stretch`]).
+pub(crate) fn font_props(st: &CharStyle, face: &FaceNames, len: &dyn Fn(f64) -> String) -> Props {
     let mut p = Props::new();
-    // A quoted family escapes `\`, `'` and line breaks, which would otherwise end the string early.
-    // Only a plain identifier (no leading digit) can be written bare; anything else is quoted.
-    let bare = st.font_family.chars().next().is_some_and(|c| !c.is_ascii_digit() && c != '-')
-        && st.font_family.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'));
-    let fam = if !bare { craft_svg::simple_css::quote_css_string(&st.font_family, '\'') } else { st.font_family.clone() };
-    p.push(("font-family", format!("{fam}{}", generic_fallback(&st.font_family))));
+    let generic = vectorcraft_text::is_generic_family(&st.font_family);
+    let mut families: Vec<String> = face.families.iter().map(|f| family_css(f, generic)).collect();
+    // A viewer compares a family's name as written: another spelling of an installed font's name is
+    // followed by the font's own.
+    let own = vectorcraft_text::FontDb::global().respelled_family(&st.font_family);
+    if let Some(own) = own.as_deref().filter(|own| !face.families.iter().any(|f| f.eq_ignore_ascii_case(own))) {
+        families.push(family_css(own, generic));
+    }
+    p.push(("font-family", format!("{}{}", families.join(", "), generic_fallback(&st.font_family, own.as_deref()))));
     p.push(("font-size", len(st.size * st.v_scale / 100.0)));
-    let (weight, italic) = font_descriptor(st);
-    match weight {
+    match face.weight {
         400 => {}
         700 => p.push(("font-weight", "bold".into())),
         w => p.push(("font-weight", w.to_string())),
     }
-    if italic {
+    if face.italic {
         p.push(("font-style", "italic".into()));
     }
     if let Some(w) = font_stretch(st) {
@@ -526,7 +612,7 @@ impl Rules<'_> {
                 Paint::Solid { color, .. } => art.props.push(("background-color", color_css(color, f.opacity))),
                 Paint::Gradient(g) => match self.gradient(g, bounds, f.opacity) {
                     Some(css) => art.props.push(("background-image", css)),
-                    None => art.unsupported("a freeform gradient"),
+                    None => art.unsupported(if g.gradient.kind == GradientKind::Contour { "a contour gradient" } else { "a freeform gradient" }),
                 },
                 Paint::Pattern { .. } => art.unsupported("a pattern"),
                 Paint::None => {}
@@ -564,7 +650,7 @@ impl Rules<'_> {
                     art.props.push(("border", format!("{width} {style}")));
                     art.props.push(("border-image", format!("{css} 1")));
                 }
-                None => art.unsupported("a freeform gradient"),
+                None => art.unsupported(if g.gradient.kind == GradientKind::Contour { "a contour gradient" } else { "a freeform gradient" }),
             },
             Paint::Pattern { .. } => art.unsupported("a pattern"),
             Paint::None => {}
@@ -572,7 +658,7 @@ impl Rules<'_> {
     }
 
     /// A linear, radial, conic or diamond gradient over `b` at `opacity`, with the stops SVG export
-    /// writes (midpoints as stops of their own). `None` for freeform gradients.
+    /// writes (midpoints as stops of their own). `None` for freeform and contour gradients.
     fn gradient(&mut self, g: &GradientPaint, b: Rect, opacity: f32) -> Option<String> {
         let geom = g.resolve(b);
         // A linear, radial or diamond gradient that repeats or reflects: a repeating gradient of
@@ -678,7 +764,7 @@ impl Rules<'_> {
                 let at = format!("at {} {}", self.len(geom.start.x - b.x0), self.len(geom.start.y - b.y0));
                 Some(format!("conic-gradient(from {}deg {at}, {})", fmt_num(from, 2), stops.join(", ")))
             }
-            GradientKind::Freeform => None,
+            GradientKind::Freeform | GradientKind::Contour => None,
         }
     }
 
@@ -701,8 +787,12 @@ impl Rules<'_> {
         if t.runs.iter().any(|r| r.style != st) {
             self.warn("type with several character styles is written in its first one");
         }
+        let face = FaceNames::of(&st);
+        if let Some(warning) = &face.warning {
+            self.warn(warning);
+        }
         let len = |v: f64| self.len(v);
-        art.props.extend(font_props(&st, &len));
+        art.props.extend(font_props(&st, &face, &len));
         match &st.fill {
             Paint::Solid { color, .. } => art.props.push(("color", color.to_hex())),
             Paint::None => art.props.push(("color", "transparent".into())),
@@ -774,7 +864,7 @@ enum Corners {
 }
 
 /// The corners of a path that is an upright rectangle (a live one keeps its radii) or a whole,
-/// upright live ellipse; `None` for other shapes.
+/// upright live ellipse of 4 anchors or more; `None` for other shapes.
 fn corners(path: &PathData, live: Option<&LiveShape>) -> Option<Corners> {
     let upright = |xf: &Affine| {
         let [_, b, c, _, _, _] = xf.as_coeffs();
@@ -800,7 +890,8 @@ fn corners(path: &PathData, live: Option<&LiveShape>) -> Option<Corners> {
                 Some(Corners::Round(radii.to_vec()))
             }
         }
-        Some(LiveShape::Ellipse { pie, xf, .. }) if upright(xf) => {
+        // The curves of 2 or 3 anchors stray visibly from the ellipse a border radius draws.
+        Some(LiveShape::Ellipse { pie, xf, anchors: 4.., .. }) if upright(xf) => {
             let sweep = (pie.1 - pie.0).abs();
             (sweep < 1e-6 || (sweep - 360.0).abs() < 1e-6).then_some(Corners::Ellipse)
         }
@@ -841,7 +932,7 @@ mod tests {
 
     fn family(name: &str) -> String {
         let st = CharStyle { font_family: name.into(), ..CharStyle::default() };
-        let p = font_props(&st, &|v| format!("{v}px"));
+        let p = font_props(&st, &FaceNames::of(&st), &|v| format!("{v}px"));
         p.into_iter().find(|(k, _)| *k == "font-family").unwrap().1
     }
 
@@ -852,6 +943,31 @@ mod tests {
         assert!(family("a\"b").starts_with("'a\"b'"));
         assert!(family("a(b").starts_with("'a(b'"));
         assert!(family("Arial").starts_with("Arial,"));
+    }
+
+    /// A word CSS gives a meaning of its own is quoted as a font's name; type that asks for a
+    /// generic family names it bare.
+    #[test]
+    fn font_names_that_are_css_words_are_quoted() {
+        assert_eq!(family_css("serif", false), "'serif'");
+        assert_eq!(family_css("Revert-Layer", false), "'Revert-Layer'");
+        assert_eq!(family("monospace"), "monospace");
+        assert!(family("Initial").starts_with("'Initial',"), "{}", family("Initial"));
+    }
+
+    /// A viewer does not know an installed font by another spelling of its name: the font's own
+    /// name follows it, and the generic family is that font's, also when a composite font has the
+    /// name. A name that is the font's own, or no installed font's, is written alone.
+    #[test]
+    fn another_spelling_of_a_font_is_followed_by_its_own_name() {
+        assert_eq!(family("SourceSans3"), "SourceSans3, 'Source Sans 3', sans-serif");
+        assert_eq!(family("Inter-"), "Inter-, Inter, sans-serif");
+        let hides = vectorcraft_doc::CompositeFont::new("JetBrains Mono", "Inter", "Regular");
+        let lent = vectorcraft_text::FontDb::global().lend_composite_fonts(std::slice::from_ref(&hides));
+        assert_eq!(family("JetBrainsMono"), "JetBrainsMono, 'JetBrains Mono', monospace");
+        drop(lent);
+        assert_eq!(family("Source Sans 3"), "'Source Sans 3', sans-serif");
+        assert_eq!(family("NoSuchFamilyCss"), "NoSuchFamilyCss, sans-serif");
     }
 
     #[test]
@@ -894,6 +1010,28 @@ mod tests {
             let tag = std::str::from_utf8(form.feature().unwrap()).unwrap();
             assert_eq!(prop(form, "font-feature-settings"), Some(format!("\"{tag}\" 1")), "{form:?}");
             assert_eq!(prop(form, "font-kerning").as_deref(), Some("none"), "{form:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn css_contour_fills_and_borders_report_their_own_unsupported_reason() {
+    use vectorcraft_color::{Gradient, GradientPaint, GradientStop};
+    use vectorcraft_doc::Appearance;
+
+    for (kind, expected) in
+        [(GradientKind::Contour, Some("a contour gradient")), (GradientKind::Freeform, Some("a freeform gradient")), (GradientKind::Linear, None)]
+    {
+        for stroke in [false, true] {
+            let mut d = Document::new(100.0, 100.0);
+            let gradient = Gradient::new(kind, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)]);
+            let paint = Paint::Gradient(Box::new(GradientPaint::new(gradient)));
+            let appearance = if stroke { Appearance::basic(Paint::None, paint, 4.0) } else { Appearance::basic(paint, Paint::None, 0.0) };
+            let id = d.alloc_id();
+            let art = Node::path(id, craft_geom::shapes::rectangle(Rect::new(10.0, 10.0, 40.0, 40.0)), appearance);
+            d.insert(d.default_layer(), 0, art).unwrap();
+            assert_eq!(css_rules(&d, &[id], &CssOptions::default()).rules[0].unsupported, expected);
         }
     }
 }

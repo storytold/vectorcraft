@@ -121,6 +121,82 @@ fn changed(a: &Rendered, b: &Rendered) -> f64 {
     n as f64 / (a.pixels.len() / 4) as f64
 }
 
+/// Our synthetic clipping type has a painted frame larger than its glyph and transparent art.
+fn painted_type_clip(layer: bool) -> (Session, NodeId) {
+    let mut s = session();
+    let id =
+        run(&mut s, "text.create", json!({"x": 20, "y": 20, "size": 48, "area": {"width": 160, "height": 120}, "text": "H"}))["id"].as_u64().unwrap();
+    let root = s
+        .edit("Clipping fixture", |d, _| {
+            let mut text = d.node(NodeId(id)).unwrap().clone();
+            let NodeKind::Text(t) = &mut text.kind else { panic!("text fixture") };
+            for run in &mut t.runs {
+                run.style.stroke = Paint::solid(Color::BLACK);
+                run.style.stroke_width = 1.0;
+            }
+            t.type_path_paint = Some(Box::new(vectorcraft_doc::Appearance::basic(
+                Paint::solid(Color::from_hex("#ff0000").unwrap()),
+                Paint::solid(Color::from_hex("#00ff00").unwrap()),
+                4.0,
+            )));
+            let mut art = Node::path(
+                d.alloc_id(),
+                craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0)),
+                vectorcraft_doc::Appearance::basic(Paint::solid(Color::from_hex("#0000ff").unwrap()), Paint::None, 0.0),
+            );
+            art.opacity = 0.5;
+            let mut clip = if layer {
+                Node::layer(d.alloc_id(), "Clipping type", vectorcraft_doc::LayerColor::Preset(0))
+            } else {
+                Node::group(d.alloc_id(), vec![])
+            };
+            *clip.children_mut().unwrap() = vec![Arc::new(text), Arc::new(art)];
+            clip.set_clips(true);
+            // Keep the clipping layer inside an object so the same traversal sees both kinds.
+            let root = Node::group(d.alloc_id(), vec![Arc::new(clip)]);
+            let id = root.id;
+            *Arc::make_mut(&mut d.layers[0]).children_mut().unwrap() = vec![Arc::new(root)];
+            Ok(id)
+        })
+        .unwrap();
+    (s, root)
+}
+
+fn assert_painted_type_clip(before: &Rendered, after: &Rendered) {
+    let outside = before.pixel(140, 100);
+    assert!(outside[0] > outside[2], "the frame paints outside the glyph without the clipped blue artwork");
+    assert_eq!(after.pixel(140, 100), before.pixel(140, 100), "frame paint must not enlarge the glyph clip");
+    let stroke = before.pixel(20, 100);
+    assert!(stroke[1] > stroke[0] && stroke[1] > stroke[2], "the frame stroke paints outside the glyph");
+    assert_eq!(after.pixel(20, 100), stroke, "retain the painted frame stroke");
+    assert!(changed(before, after) < 0.02, "retain the glyph artwork and frame paint order");
+}
+
+#[test]
+fn flatten_painted_type_clip_preserves_glyph_region() {
+    let _settings = settings_lock();
+    for layer in [false, true] {
+        let (mut s, root) = painted_type_clip(layer);
+        let before = picture(&s);
+        let (_, vector, rasterized) = flatten(&mut s, json!({"ids": [root.0], "preset": "high"}));
+        assert!(vector > 0 && rasterized == 0, "solid artwork stays vector");
+        assert_painted_type_clip(&before, &picture(&s));
+    }
+}
+
+#[test]
+fn flatten_painted_type_clip_preserves_glyph_region_for_export() {
+    let _settings = settings_lock();
+    for layer in [false, true] {
+        let (s, _) = painted_type_clip(layer);
+        let before = picture(&s);
+        let options = crate::cmd::FlattenOptions { no_transparency: Some(Default::default()), ..Default::default() };
+        let doc = crate::cmd::flatten::flatten_document(&s.doc().unwrap().doc, &options).unwrap().unwrap();
+        let after = Renderer::new().render_region(&doc, Rect::new(0.0, 0.0, 200.0, 200.0), 1.0, true);
+        assert_painted_type_clip(&before, &after);
+    }
+}
+
 #[test]
 fn two_half_transparent_rects_give_three_regions_with_their_pixels() {
     let _settings = settings_lock();
@@ -802,6 +878,36 @@ fn outlined_type_keeps_its_underline() {
     assert!(b.y1 > 151.0, "{b:?}");
 }
 
+/// Where two flattened areas meet inside a pixel, no paper shows through: an area painted first, a
+/// flat color or the image of a conic gradient, reaches under the one painted over it. The art's
+/// outer edges stay where they are.
+#[test]
+fn flattened_areas_that_meet_inside_a_pixel_show_no_paper() {
+    let _settings = settings_lock();
+    for (kind, clip) in [("solid", true), ("conic", true), ("conic", false)] {
+        let what = format!("{kind}, clip {clip}");
+        let mut s = session();
+        let left = rect(&mut s, 20.0, 20.0, 80.5, 160.0, "#0000ff");
+        if kind == "conic" {
+            red_to_blue(&mut s, left, "conic");
+        }
+        let right = rect(&mut s, 100.5, 20.0, 79.5, 160.0, "#ff0000");
+        run(&mut s, "transparency.set", json!({"ids": [left, right], "opacity": 50}));
+        let (ids, vector, rasterized) = flatten(&mut s, json!({"ids": [left, right], "preset": "high", "clipComplexRegions": clip}));
+        assert_eq!((ids.len() as u64, vector + rasterized, rasterized), (1, 2, u64::from(kind == "conic")), "{what}");
+        let after = picture(&s);
+        // Red, blue and every mix of them have half of the paper's green at half opacity. Paper
+        // showing in the shared pixels would add to it.
+        for y in 30..170 {
+            let [_, green, _] = pixel(&after, Point::new(100.5, f64::from(y) + 0.5));
+            assert!(green.abs_diff(128) <= 4, "{what}: green {green} on the shared edge at row {y}");
+        }
+        for (x, y) in [(18.5, 100.5), (181.5, 100.5), (100.5, 18.5), (100.5, 181.5)] {
+            assert_eq!(pixel(&after, Point::new(x, y)), [255, 255, 255], "{what}: outside at {x}, {y}");
+        }
+    }
+}
+
 /// Flattening transparent type that runs over several lines gives a group per line, each holding
 /// that line's regions (#5252).
 #[test]
@@ -1274,6 +1380,121 @@ fn flattened_clipping_paint_keeps_the_rendered_gradient_colors() {
                     assert!(rasterized > 0, "painted clips retain the raster fallback");
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn a_distorted_repeater_with_effects_of_its_own_keeps_its_boundary_effects() {
+    let _settings = settings_lock();
+    for own in [("distort.transform", json!({"moveV": 90})), ("stylize.dropShadow", json!({}))] {
+        for clipped in [false, true] {
+            let what = format!("{}, clipped {clipped}", own.0);
+            let mut s = session();
+            let boundary = rect(&mut s, 0.0, 0.0, 100.0, 100.0, "#ffffff");
+            let art = rect(&mut s, 0.0, 0.0, 10.0, 10.0, "#ff0000");
+            run(&mut s, "effect.apply", json!({"ids": [boundary], "effect": "distort.transform", "params": {"moveH": 90}}));
+            let id = run(&mut s, "object.repeater.make", json!({"ids": [boundary, art], "boundary": boundary}))["id"].as_u64().unwrap();
+            run(&mut s, "object.repeater.options", json!({"ids": [id], "distorted": true, "clipped": clipped}));
+            // The same effect on the group Expand makes of the Repeater, which carries the boundary's.
+            run(&mut s, "object.repeat.expand", json!({"ids": [id]}));
+            run(&mut s, "effect.apply", json!({"ids": [id], "effect": own.0, "params": own.1}));
+            let expanded = picture(&s);
+            run(&mut s, "edit.undo", json!({}));
+            run(&mut s, "edit.undo", json!({}));
+            run(&mut s, "effect.apply", json!({"ids": [id], "effect": own.0, "params": own.1}));
+            assert!(matches!(node(&s, id).kind, NodeKind::Repeat(_)), "{what}: the Repeater is live again");
+            let live = picture(&s);
+            assert!(changed(&live, &expanded) < 0.005, "{what}: the canvas leaves out the boundary's effect ({})", changed(&live, &expanded));
+            let past_boundary =
+                (0..200u32).flat_map(|y| (120..200u32).map(move |x| (x, y))).filter(|&(x, y)| live.pixel(x, y)[..3] != [255, 255, 255]).count();
+            assert!(past_boundary > 0, "{what}: the boundary's effect moves the copies on the canvas");
+            let doc = s.doc().unwrap().doc.clone();
+            let baked = vectorcraft_render::effects::bake_document(&doc).unwrap();
+            let baked = Renderer::new().render_region(&baked, Rect::new(0.0, 0.0, 200.0, 200.0), 1.0, true);
+            assert!(changed(&live, &baked) < 0.005, "{what}: the baked copies moved ({})", changed(&live, &baked));
+        }
+    }
+}
+
+/// Flattening for EPS draws a distorted Repeater that did not fit in the export's allowance with
+/// its distortion, so the file needs no warning about it.
+#[test]
+fn flattening_for_eps_keeps_the_distortion_of_a_repeater_that_stays_live() {
+    let _settings = settings_lock();
+    let mut s = session();
+    let boundary = rect(&mut s, 0.0, 0.0, 100.0, 100.0, "#ffffff");
+    let art = rect(&mut s, 0.0, 0.0, 10.0, 10.0, "#ff0000");
+    run(&mut s, "effect.apply", json!({"ids": [boundary], "effect": "distort.transform", "params": {"moveH": 90}}));
+    run(&mut s, "object.repeater.make", json!({"ids": [boundary, art], "boundary": boundary, "distorted": true}));
+    let doc = s.doc().unwrap().doc.clone();
+    let page = Rect::new(0.0, 0.0, 200.0, 200.0);
+    let o = crate::cmd::flatten::FlattenOptions { preserve_alpha: false, ..Default::default() };
+    let flat = || crate::cmd::flatten::flatten_expanded_noting_in(&doc, &o, &[page]).unwrap().0;
+    let flat = vectorcraft_render::effects::with_repeater_allowance(0, flat).unwrap_or_else(|| panic!("the Repeater is flattened"));
+    let live = |l| vectorcraft_render::effects::holds_distorted_repeater(&flat, l, Default::default());
+    assert!(!flat.layers.iter().any(|l| live(l)), "no Repeater stays live");
+    let drawn = Renderer::new().render_region(&flat, page, 1.0, true);
+    let live = picture(&s);
+    let past_boundary = (0..200u32).flat_map(|y| (110..200u32).map(move |x| (x, y))).any(|(x, y)| live.pixel(x, y)[..3] != [255, 255, 255]);
+    assert!(past_boundary, "the distortion moves the copies past the boundary");
+    // The copies become an image, whose edges are sampled again here.
+    assert!(changed(&live, &drawn) < 0.05, "the flattened copies moved ({})", changed(&live, &drawn));
+}
+
+#[test]
+fn a_distorted_repeater_flattens_and_exports_where_its_boundary_effects_draw_the_copies() {
+    let _settings = settings_lock();
+    let render = |d: &vectorcraft_doc::Document| Renderer::new().render_region(d, Rect::new(0.0, 0.0, 200.0, 200.0), 1.0, true);
+    for transform in [json!({"moveH": 80}), json!({"moveH": 80, "scaleH": 50, "scaleV": 50})] {
+        for clipped in [false, true] {
+            let what = format!("{transform}, clipped {clipped}");
+            let mut s = session();
+            let boundary = rect(&mut s, 0.0, 0.0, 100.0, 100.0, "#ffffff");
+            let art = rect(&mut s, 0.0, 0.0, 10.0, 10.0, "#ff0000");
+            s.edit("Move Boundary Appearance", |doc, _| {
+                doc.node_mut(NodeId(boundary)).unwrap().appearance.effects.push(vectorcraft_doc::Effect {
+                    id: "distort.transform".into(),
+                    params: transform.clone(),
+                    visible: true,
+                });
+                Ok(())
+            })
+            .unwrap();
+            let id = run(&mut s, "object.repeater.make", json!({"ids": [boundary, art], "boundary": boundary}))["id"].as_u64().unwrap();
+            run(&mut s, "object.repeater.options", json!({"ids": [id], "distorted": true, "clipped": clipped}));
+            run(&mut s, "transparency.set", json!({"ids": [id], "opacity": 50}));
+            run(&mut s, "attributes.set", json!({"ids": [id], "url": "https://example.com/r"}));
+            s.edit("Knockout Group", |doc, _| {
+                doc.node_mut(NodeId(id)).unwrap().knockout = vectorcraft_doc::Knockout::On;
+                Ok(())
+            })
+            .unwrap();
+            let before = picture(&s);
+            let past_boundary =
+                (0..200u32).flat_map(|y| (110..200u32).map(move |x| (x, y))).filter(|&(x, y)| before.pixel(x, y)[..3] != [255, 255, 255]).count();
+            assert!(past_boundary > 0, "{what}: the moved copies draw past the boundary");
+            let doc = s.doc().unwrap().doc.clone();
+            let baked = vectorcraft_render::effects::bake_document(&doc).unwrap();
+            let copies = baked.node(NodeId(id)).unwrap();
+            assert!(!matches!(copies.kind, NodeKind::Repeat(_)), "{what}: baking expands the Repeater");
+            assert_eq!(copies.knockout, vectorcraft_doc::Knockout::Off, "{what}: the copies do not knock each other out");
+            // The Repeater draws the distortion it stored, also once the boundary has no effects.
+            let mut stored = vectorcraft_doc::Document::clone(&doc);
+            stored.node_mut(NodeId(boundary)).unwrap().appearance.effects.clear();
+            let baked = vectorcraft_render::effects::bake_document(&stored).unwrap();
+            assert!(changed(&before, &render(&baked)) < 0.005, "{what}: the stored distortion is baked");
+            let svg = vectorcraft_svg::export(&doc, &Default::default());
+            assert!(svg.contains("xlink:href=\"https://example.com/r\""), "{what}: the SVG keeps the Repeater's link");
+            let pdf = vectorcraft_pdf::export(&doc, &Default::default()).unwrap();
+            for (format, out) in [("SVG", vectorcraft_svg::import(&svg).unwrap()), ("PDF", vectorcraft_pdf::import(&pdf).unwrap())] {
+                let exported = render(&out);
+                assert!(changed(&before, &exported) < 0.01, "{what}, {format}: the exported copies moved ({})", changed(&before, &exported));
+            }
+            let (_, _, rasterized) = flatten(&mut s, json!({"ids": [id]}));
+            assert_eq!(rasterized, 0, "{what}: the moved copies flatten to vector regions");
+            let after = picture(&s);
+            assert!(changed(&before, &after) < 0.005, "{what}: the flattened copies moved ({})", changed(&before, &after));
         }
     }
 }

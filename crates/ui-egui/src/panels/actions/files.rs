@@ -1,6 +1,6 @@
 //! Action set files: the Actions panel menu's Save Actions…, Load Actions… and Replace Actions….
 //!
-//! An action set file (`.vcactions`) is JSON: `{"format": "vcactions", "version": 1 to 7, "name",
+//! An action set file (`.vcactions`) is JSON: `{"format": "vcactions", "version": 1 to 10, "name",
 //! "actions": [{"name", "steps": [{"command", "params", "excluded"?}], "key"?, "color"?, "automaticAlignTo"?}]}`. Each step is a
 //! command id and its params, as `command.batch` takes them, or a stop: the command `action.stop`
 //! with `{"message", "allowContinue"}`. A Select Object step is the command `select.byNote` with
@@ -13,13 +13,17 @@
 //! stop, sets with Select Object steps use version 4, sets with Select Path steps use version 5 and
 //! sets with View menu steps ([`crate::menus::plays_in_app`]), whose params are an object, use
 //! version 6 so older builds refuse them rather than fail at that step. Other sets use version 1, and
-//! earlier version 1 to 6 files still work. Automatic Align playback, whether the action enables it or
+//! earlier files still work. Automatic Align playback, whether the action enables it or
 //! a stored step explicitly uses `object.align` with `to: "auto"`, requires version 7, including in
 //! excluded steps, recorded batches and recorded Batch runs, so older builds cannot silently lose that choice.
+//! An `edit.clear` step with `meshPoints`, including in those same steps and batches, uses version
+//! 9. A step with nonempty `points` uses version 8 and only removes top object envelope anchors.
+//! An `object.repeater.make` step with non-null `data` uses version 10, also in excluded steps
+//! and recorded batches.
 //! Load Actions… also reads the action sets another app saves as text (`.aia`, through
 //! `actionSet.read`), a Set Selection step as a Select Object step.
 
-use craft::automation::actions::{Action, ActionColor, ActionStep, ActionsFile};
+use craft::automation::actions::{Action, ActionColor, ActionList, ActionStep, ActionsFile};
 use craft::host::{PickKind, PickRequest, Picked}; // PLAN: assumed path of the host's picker types in the app's `craft` facade
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -217,17 +221,23 @@ fn folder_pref_in(command: &str, params: &Value) -> Option<String> {
     }
 }
 
-/// Whether the raw step stores automatic Align semantics, including in excluded recorded batches and
-/// in the steps of a recorded Batch run (`action.batch`).
-fn automatic_align_in(command: &str, params: &Value) -> bool {
+/// The version a step requires, including steps in recorded batches and recorded Batch runs (`action.batch`).
+fn step_version(command: &str, params: &Value) -> u32 {
     match command {
-        "object.align" => params.get("to").and_then(Value::as_str) == Some("auto"),
-        "command.batch" | "action.batch" => params.get("commands").and_then(Value::as_array).is_some_and(|steps| {
-            steps.iter().any(|step| {
-                automatic_align_in(step.get("command").and_then(Value::as_str).unwrap_or_default(), step.get("params").unwrap_or(&Value::Null))
-            })
-        }),
-        _ => false,
+        "object.align" if params.get("to").and_then(Value::as_str) == Some("auto") => 7,
+        "object.repeater.make" if params.get("data").is_some_and(|data| !data.is_null()) => 10,
+        "edit.clear" if params.get("meshPoints").is_some() => 9,
+        "edit.clear" if params.get("points").and_then(Value::as_array).is_some_and(|points| !points.is_empty()) => 8,
+        "command.batch" | "action.batch" => params
+            .get("commands")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .chain(params.get("preview"))
+            .map(|step| step_version(step.get("command").and_then(Value::as_str).unwrap_or_default(), step.get("params").unwrap_or(&Value::Null)))
+            .max()
+            .unwrap_or(1),
+        _ => 1,
     }
 }
 
@@ -253,10 +263,12 @@ pub fn write_set(name: &str, actions: &[Action]) -> String {
     let has_select_path = steps().any(|s| !select_paths_in(&s.command, &s.params).is_empty());
     let has_stop = steps().any(|s| !stops_in(&s.command, &s.params).is_empty());
     let has_ui_step = steps().any(|s| !ui_steps_in(&s.command, &s.params).is_empty());
-    let has_automatic_align =
-        actions.iter().any(|a| model::automatic_align_to(a) || a.steps.iter().any(|s| automatic_align_in(&s.command, &s.params)));
+    let step_version = steps().map(|s| step_version(&s.command, &s.params)).max().unwrap_or(1);
     let version = match (has_select_path, has_select_object, has_stop, actions.iter().any(|a| !a.disabled.is_empty())) {
-        _ if has_automatic_align => 7,
+        _ if step_version == 10 => 10,
+        _ if step_version == 9 => 9,
+        _ if step_version == 8 => 8,
+        _ if step_version == 7 || actions.iter().any(model::automatic_align_to) => 7,
         _ if has_ui_step => 6,
         (true, ..) => 5,
         (false, true, ..) => 4,
@@ -278,7 +290,7 @@ pub fn read_set(text: &str, name: &str) -> Result<(String, Vec<Action>), String>
     if f.format != ACTIONS_EXT {
         return Err("not an action set file".into());
     }
-    if !matches!(f.version, 1..=7) {
+    if !matches!(f.version, 1..=10) {
         return Err("the action set file needs a later version of VectorCraft".into());
     }
     if f.actions.len() > MAX_SET_ACTIONS {
@@ -482,8 +494,8 @@ pub(super) fn step_command(label: &str) -> Option<&'static str> {
 struct AiaLoad {
     name: String,
     actions: Vec<Action>,
-    /// The first [`MAX_SKIPPED`] steps left out: `[{action, step}]`.
-    skipped: Vec<Value>,
+    /// The first [`MAX_SKIPPED`] steps left out: the index of the action in `actions`, and the step.
+    skipped: Vec<(usize, String)>,
     /// How many steps were left out.
     left_out: usize,
 }
@@ -516,7 +528,7 @@ fn aia_set(read: &Value, name: &str) -> AiaLoad {
                 let Some(step) = step else {
                     left_out += 1;
                     if skipped.len() < MAX_SKIPPED {
-                        skipped.push(json!({ "action": action, "step": name }));
+                        skipped.push((i, name));
                     }
                     continue;
                 };
@@ -532,9 +544,9 @@ fn aia_set(read: &Value, name: &str) -> AiaLoad {
     AiaLoad { name: if set.trim().is_empty() { name.to_string() } else { set }, actions, skipped, left_out }
 }
 
-/// The steps left out of an action set another app saved as text: the first [`MAX_SKIPPED`] as
-/// `[{action, step}]`, and how many there are. None for an action set file.
-type LeftOut = Option<(Vec<Value>, usize)>;
+/// The steps left out of an action set another app saved as text: the first [`MAX_SKIPPED`], each
+/// with the index of its action, and how many there are. None for an action set file.
+type LeftOut = Option<(Vec<(usize, String)>, usize)>;
 
 /// A set a file holds, with its left-out steps.
 struct FileRead {
@@ -654,6 +666,9 @@ fn loaded(app: &mut VectorcraftApp, name: &str, actions: &[Action], at: usize, a
                 &[("name", name)],
             ));
         }
+        // Listed here, after the actions got the names they are stored under.
+        let action = |i: usize| actions.get(i).map(|action| action.name.as_str());
+        let skipped: Vec<Value> = skipped.iter().map(|(i, step)| json!({ "action": action(*i), "step": step })).collect();
         return json!({ "set": at, "name": name, "actions": count, "skipped": skipped, "leftOut": left_out });
     }
     let (unknown, unknown_count, first) = unknown_commands(actions);
@@ -699,9 +714,10 @@ fn loaded(app: &mut VectorcraftApp, name: &str, actions: &[Action], at: usize, a
 /// Such a file that `actionSet.read` marks `truncated` is refused, and so is one whose set Save
 /// Actions… would write larger than 8 MiB; then no set is added.
 pub fn load_set(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
-    read_file(app, p, |app, read| {
+    read_file(app, p, |app, mut read| {
         let name = model::free_set_name(&app.ui.actions, &read.name);
-        // A number added to the name can make a file at the limit larger than it, and the set of an
+        model::give_free_action_names(&app.ui.actions, &mut read.actions);
+        // A number added to a name can make a file at the limit larger than it, and the set of an
         // `.aia` file can save larger than the file read.
         model::edit_keeps_set_loadable(app, &name, &[], &read.actions)?;
         let answer = loaded(app, &name, &read.actions, app.ui.actions.sets().len(), read.aia);
@@ -740,7 +756,8 @@ pub fn replace_set(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String>
     if app.ui.action_playing.is_some() {
         return Err("an action is already playing".into());
     }
-    read_file(app, p, |app, read| {
+    read_file(app, p, |app, mut read| {
+        model::give_free_action_names(&ActionList::new(), &mut read.actions);
         model::edit_keeps_set_loadable(app, &read.name, &[], &read.actions)?;
         let mut answer = loaded(app, &read.name, &read.actions, 0, read.aia);
         let before = (app.ui.actions.actions().to_vec(), app.ui.actions.sets().into_iter().map(str::to_string).collect::<Vec<_>>());

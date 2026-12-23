@@ -1104,7 +1104,7 @@ fn transform_each_absolute_takes_each_object_to_the_size_given() {
     }
 }
 
-/// Absolute measures each object's own box, rotated with it, as the Transform panel shows it: a
+/// Absolute measures each object's own box, rotated with it: a
 /// square turned 45° keeps its size when the size it shows is applied, and a width applied is the
 /// square's own width, not its bounding box's.
 #[test]
@@ -1548,6 +1548,7 @@ fn rasterize_says_when_an_image_could_not_be_decoded() {
     sel(&mut s, &[a, cut]);
     let r = s.execute("object.rasterize", &json!({"ppi": 72})).unwrap();
     assert!(warns_undecoded(&r), "{r}");
+    assert_eq!(r["warningDetails"], json!([r["warning"]]), "Rasterize returns each warning as a separate string");
     // The image still replaces the selection.
     assert!(matches!(node(&s, id_of(&r)).kind, NodeKind::Image(_)));
     assert!(s.doc().unwrap().doc.node(a).is_none() && s.doc().unwrap().doc.node(cut).is_none());
@@ -4135,6 +4136,100 @@ fn change_case_variants() {
     assert!(s.execute("type.changeCase", &json!({"case": "weird"})).is_err());
 }
 
+/// #8521: with a range (the characters the Type tool has selected) Change Case changes those
+/// characters only, and title and sentence case still read the words and sentences around them.
+#[test]
+fn change_case_changes_only_the_selected_characters() {
+    let mut s = session();
+    let t = text(&mut s, "hello wORLD. again here");
+    // "wORL": bytes 6 to 10.
+    let done = s.execute("type.changeCase", &json!({"case": "upper", "id": t.0, "start": 0, "end": 3})).unwrap();
+    assert_eq!(plain(&s, t), "HELlo wORLD. again here");
+    assert_eq!(done["end"], json!(3), "where the changed characters end");
+    s.execute("type.changeCase", &json!({"case": "lower", "id": t.0, "start": 6, "end": 10})).unwrap();
+    assert_eq!(plain(&s, t), "HELlo worlD. again here");
+    s.execute("type.changeCase", &json!({"case": "title", "id": t.0, "start": 7, "end": 18})).unwrap();
+    assert_eq!(plain(&s, t), "HELlo world. Again here", "a word's first letter outside the range stays");
+    s.execute("type.changeCase", &json!({"case": "sentence", "id": t.0, "start": 0, "end": 23})).unwrap();
+    assert_eq!(plain(&s, t), "Hello world. Again here");
+    // A range takes one text object.
+    let u = text(&mut s, "other");
+    sel(&mut s, &[t, u]);
+    assert!(s.execute("type.changeCase", &json!({"case": "upper", "start": 0, "end": 2})).is_err());
+    assert_eq!(plain(&s, u), "other");
+}
+
+/// A `start` or `end` inside a character is refused, and the text and its undo history stay as they
+/// are: `ſ` takes two bytes, and upper case would replace all of it with `S`.
+#[test]
+fn change_case_refuses_a_range_that_splits_a_character() {
+    let mut s = session();
+    let t = text(&mut s, "ſtop");
+    let undo = history(&s);
+    for (start, end) in [(0, 1), (1, 3), (1, 1)] {
+        let err = s.execute("type.changeCase", &json!({"case": "upper", "id": t.0, "start": start, "end": end})).unwrap_err().to_string();
+        assert!(err.contains("inside a character"), "{start}..{end}: {err}");
+        assert_eq!((plain(&s, t), history(&s)), ("ſtop".to_string(), undo), "{start}..{end}");
+    }
+    let done = s.execute("type.changeCase", &json!({"case": "upper", "id": t.0, "start": 0, "end": 2})).unwrap();
+    assert_eq!(plain(&s, t), "Stop");
+    assert_eq!(done["end"], json!(1), "where the changed characters end");
+}
+
+/// #8521: the frames of a threaded story, given in thread order, change case as one text: sentence
+/// case leaves the first word of a frame that starts mid-sentence in lower case.
+#[test]
+fn change_case_reads_the_frames_of_a_threaded_story_as_one_text() {
+    let mut s = session();
+    let story = "the quick brown fox jumps over the lazy dog and keeps running far beyond the first frame ".repeat(4);
+    let area = json!({"x": 10, "y": 10, "text": story, "size": 12, "area": {"width": 150, "height": 60}});
+    let a = id_of(&s.execute("text.create", &area).unwrap());
+    let b = rect(&mut s, 200.0, 10.0, 150.0, 200.0);
+    sel(&mut s, &[a, b]);
+    s.execute("text.thread.create", &json!({})).unwrap();
+    assert!(!plain(&s, b).trim().is_empty(), "the story runs on into the second frame");
+    s.execute("type.changeCase", &json!({"case": "sentence", "ids": [a.0, b.0]})).unwrap();
+    let mut expected = story.clone();
+    expected[..1].make_ascii_uppercase();
+    assert_eq!(plain(&s, a) + &plain(&s, b), expected);
+    s.execute("type.changeCase", &json!({"case": "title", "ids": [a.0, b.0]})).unwrap();
+    let words: Vec<String> = story.split(' ').map(|w| w.chars().take(1).flat_map(char::to_uppercase).chain(w.chars().skip(1)).collect()).collect();
+    assert_eq!(plain(&s, a) + &plain(&s, b), words.join(" "));
+    // Characters selected in the second frame read the frame before them: the sentence began there,
+    // so sentence case leaves the second frame's first word in lower case.
+    s.execute("type.changeCase", &json!({"case": "lower", "ids": [a.0, b.0]})).unwrap();
+    let second = plain(&s, b);
+    let first = second.len() - second.trim_start().len();
+    let word = first + second[first..].find(' ').unwrap_or(second.len() - first);
+    s.execute("type.changeCase", &json!({"case": "sentence", "id": b.0, "start": first, "end": word})).unwrap();
+    assert_eq!(plain(&s, b), second, "the sentence started in the first frame");
+}
+
+/// Change Case over every frame of a threaded story looks up which frame follows which once for the
+/// command, not once for each frame.
+#[test]
+fn change_case_goes_through_the_threads_once_for_many_frames() {
+    let mut s = session();
+    let story = "the quick brown fox jumps over the lazy dog and keeps running far beyond the first frame ".repeat(6);
+    let area = json!({"x": 10, "y": 10, "text": story, "size": 12, "area": {"width": 150, "height": 60}});
+    let a = id_of(&s.execute("text.create", &area).unwrap());
+    let mut frames = vec![a];
+    for k in 0..5 {
+        frames.push(rect(&mut s, 200.0 + 160.0 * f64::from(k), 10.0, 150.0, 60.0));
+    }
+    sel(&mut s, &frames);
+    s.execute("text.thread.create", &json!({})).unwrap();
+    assert!(!plain(&s, frames[3]).trim().is_empty(), "the story runs on into the fourth frame");
+    let ids: Vec<u64> = frames.iter().map(|f| f.0).collect();
+    let scans = crate::cmd::threads::thread_scans();
+    s.execute("type.changeCase", &json!({"case": "sentence", "ids": ids})).unwrap();
+    assert_eq!(crate::cmd::threads::thread_scans() - scans, 1, "the threads are gone through once");
+    let mut expected = story.clone();
+    expected[..1].make_ascii_uppercase();
+    let read: String = frames.iter().map(|f| plain(&s, *f)).collect();
+    assert_eq!(read, expected[..read.len()], "the frames read as one text");
+}
+
 /// Georgian has no word capitals: title and sentence case leave Mkhedruli lower case (and bring
 /// Mtavruli back to it) instead of capitalizing it; upper case still gives Mtavruli.
 #[test]
@@ -4356,6 +4451,41 @@ fn convert_point_area_roundtrip() {
     assert_eq!(tt.plain_text(), "Some words");
 }
 
+/// Convert To Point Type keeps each line of area type where it was when the frame had room for
+/// only some of the spaces typed at its end: point type counts them all, so the type moves by what
+/// the frame left out, or, when its lines differ, each paragraph's right indent takes it. A line
+/// with no typed spaces stays where it was too.
+#[test]
+fn area_type_whose_frame_cut_its_typed_spaces_short_converts_to_point_type_in_place() {
+    // Where each line's first glyph is, by line.
+    let starts = |s: &Session, id: NodeId| {
+        let NodeKind::Text(t) = &node(s, id).kind else { panic!("type") };
+        let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+        lay.lines.iter().map(|l| (t.xf * lay.glyphs[l.glyph_start].origin).x).collect::<Vec<_>>()
+    };
+    let spaced = format!("Zorbin{}", " ".repeat(20));
+    for words in [spaced.clone(), format!("{spaced}\nNext"), format!("Next\n{spaced}"), format!("Next\u{2028}Wave\n{spaced}")] {
+        for justify in ["center", "right"] {
+            let case = format!("{words:?} {justify}");
+            let mut s = session();
+            let t = id_of(&s.execute("text.create", &json!({"x": 0, "y": 100, "text": words, "area": {"width": 80, "height": 80}})).unwrap());
+            s.execute("text.setStyle", &json!({"ids": [t.0], "justify": justify})).unwrap();
+            let before = starts(&s, t);
+            let cut = words.split(['\n', '\u{2028}']).position(|p| p.ends_with(' ')).unwrap();
+            assert!(before[cut].abs() < 0.05, "{case}: the spaces take their line to the frame's left edge, at {}", before[cut]);
+            sel(&mut s, &[t]);
+            s.execute("type.convertToPointType", &json!({})).unwrap();
+            let NodeKind::Text(tt) = &node(&s, t).kind else { panic!("type") };
+            assert!(matches!(tt.kind, TextKind::Point), "{case}");
+            let after = starts(&s, t);
+            assert_eq!(after.len(), before.len(), "{case}");
+            for (k, (a, b)) in after.iter().zip(&before).enumerate() {
+                assert!((a - b).abs() < 1e-3, "{case}: line {k} moved from {b} to {a}");
+            }
+        }
+    }
+}
+
 #[test]
 fn type_conversion_availability_requires_its_source_kind() {
     let mut s = session();
@@ -4570,11 +4700,10 @@ fn inserted_characters_take_the_given_font() {
     assert_eq!(runs(&s, b), [run("n", VARIABLE_FAMILY, "Regular")]);
 }
 
-/// With Performance › Real-time Drawing and Editing off, the typing waits for its session to end: a
-/// character inserted while typing applies it first, as a step of its own, and goes in at the
-/// caret after it.
+/// A character inserted while typing keeps the typing first, as a step of its own, and goes in at
+/// the caret after it, with Performance › Real-time Drawing and Editing off too.
 #[test]
-fn inserting_a_character_while_deferred_typing_keeps_the_typing() {
+fn inserting_a_character_while_typing_keeps_the_typing() {
     use vectorcraft_tools::{PointerEvent, PointerKind};
     let mut s = session();
     s.prefs.real_time_drawing = false;
@@ -5391,8 +5520,8 @@ fn lock_guides_deselects_the_guides_of_every_open_document() {
     assert_eq!((selected(&s), selected_guides(&s)), (vec![], vec![]));
 }
 
-/// A failed batch and a canceled undo group bring back the selection from before them, without
-/// the guide paths that Lock Guides locked inside them.
+/// A failed batch, a batch whose step panics and a canceled undo group bring back the selection from
+/// before them, without the guide paths that Lock Guides locked inside them.
 #[test]
 fn a_failed_batch_and_a_canceled_undo_group_leave_locked_guides_deselected() {
     let mut s = session();
@@ -5402,6 +5531,13 @@ fn a_failed_batch_and_a_canceled_undo_group_leave_locked_guides_deselected() {
     assert!(s.execute("command.batch", &json!({"commands": steps})).is_err());
     assert!(s.guides_locked());
     assert!(selected(&s).is_empty(), "after the failed batch");
+    s.execute("view.guides.lock", &json!({"locked": false})).unwrap();
+    sel(&mut s, &[g]);
+    let steps = json!([{"command": "view.guides.lock", "params": {"locked": true}}, {"command": "view.capsLock", "params": {"on": true}}]);
+    crate::cmd::PANIC_IN.set(Some("view.capsLock"));
+    assert!(matches!(s.execute("command.batch", &json!({"commands": steps})), Err(EngineError::Internal { .. })));
+    assert!(s.guides_locked());
+    assert!(selected(&s).is_empty(), "after the panic");
     s.execute("view.guides.lock", &json!({"locked": false})).unwrap();
     sel(&mut s, &[g]);
     s.execute("edit.undoGroup.begin", &json!({})).unwrap();

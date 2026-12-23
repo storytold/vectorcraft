@@ -247,10 +247,11 @@ fn recorded_raster_exports_keep_the_black_output_used_to_write_them() {
         ("file.exportAs", "Art.bmp", "bmp"),
         ("document.exportSelection", "Selection.png", "png"),
         ("document.exportForOffice", "Office.png", "png"),
+        ("file.saveForWeb", "Web.png", "png24"),
     ] {
         let path = dir.join(name);
         let mut params = json!({"path": path, "ppi": 72});
-        if matches!(id, "file.exportAs" | "document.exportSelection") {
+        if matches!(id, "file.exportAs" | "document.exportSelection" | "file.saveForWeb") {
             params["format"] = json!(format);
         }
         for (before, after, rich) in [("rich", "accurate", true), ("accurate", "rich", false)] {
@@ -270,7 +271,9 @@ fn recorded_raster_exports_keep_the_black_output_used_to_write_them() {
         }
     }
     let path = dir.join("Explicit.png");
-    assert!(app.run("file.export.png", json!({"path": path, "richBlack": "false"})).is_err());
+    for id in ["file.export.png", "file.saveForWeb"] {
+        assert!(app.run(id, json!({"path": path, "richBlack": "false"})).is_err(), "{id}");
+    }
     app.run("file.export.png", json!({"path": path, "ppi": 72, "richBlack": false})).unwrap();
     assert_ne!(pixel(&path)[..3], [0, 0, 0]);
     let _ = std::fs::remove_dir_all(&dir);
@@ -1194,7 +1197,7 @@ fn web_asset_export_downloads_are_not_recorded() {
     check_multi_file_export_download(|app| {
         let assets = app.run("assets.list", json!({})).unwrap();
         let id = assets["assets"][0]["id"].as_u64().unwrap();
-        crate::panels::asset_export::export(app, vec![id], 1);
+        crate::panels::asset_export::export(app, vec![id]);
     });
 }
 

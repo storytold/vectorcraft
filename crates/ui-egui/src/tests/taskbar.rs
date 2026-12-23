@@ -20,11 +20,33 @@ use crate::canvas::task_bar::{Offer, chip_paints, images_with_other_art, offered
 use crate::dialogs::simplify_slider::StripKind;
 use crate::{VectorcraftApp, canvas};
 
+mod replay;
+
 /// The bar's access name, as the framework's `TaskBar` gives it.
 pub(crate) const BAR: &str = "Contextual Task Bar";
 
 /// The room of a canvas fixture.
 const CANVAS_ROOM: Vec2 = vec2(1000.0, 700.0);
+
+#[test]
+fn task_bar_connect_follows_join_availability() {
+    let mut app = app();
+    let closed = id(app.run("path.create", json!({"d": "M100 100 L200 100 L200 180 L100 180 Z"})).unwrap());
+    app.run("tool.select", json!({"tool": "directSelection"})).unwrap();
+    app.run("select.anchors", json!({"id": closed, "anchors": [[0, 0]]})).unwrap();
+
+    driven(&mut app, CANVAS_ROOM, canvas::show, |rig| {
+        let connect = rig.target("Connect").unwrap();
+        assert!(rig.fx.tree().is_disabled_key(connect.node), "a closed path with one picked anchor cannot join");
+
+        let open = id(rig.app().run("path.create", json!({"d": "M100 100 L200 100 L200 180"})).unwrap());
+        rig.app().run("select.anchors", json!({"id": open, "anchors": [[0, 0]]})).unwrap();
+        let connect = rig.target("Connect").unwrap();
+        assert!(!rig.fx.tree().is_disabled_key(connect.node), "an open path with one picked end can close");
+        rig.click("Connect");
+        assert!(rig.app().session.active().unwrap().doc.node(NodeId(open)).unwrap().path_data().unwrap().is_closed());
+    });
+}
 
 /// An app shown in a framework fixture. The fixture's closure owns what it shows, so the app lives in
 /// an `Rc<RefCell<..>>` that [`driven`] moves it into and back out of.
@@ -61,8 +83,13 @@ impl Rig {
 
     /// Clicks the node named `name`.
     pub(crate) fn click(&mut self, name: &str) {
+        self.click_with(name, Modifiers::NONE);
+    }
+
+    /// Clicks the node named `name` with `mods` held.
+    pub(crate) fn click_with(&mut self, name: &str, mods: Modifiers) {
         let target = self.target(name).unwrap_or_else(|| panic!("no node named {name:?}"));
-        self.fx.click(&target);
+        self.fx.hold(mods).click(&target).hold(Modifiers::NONE);
         self.settle();
     }
 
@@ -164,6 +191,7 @@ pub(crate) fn on_canvas<R>(app: &mut VectorcraftApp, f: impl FnOnce(&mut Rig) ->
         app,
         CANVAS_ROOM,
         |app, ui| {
+            crate::addons::select::link_status::refresh(app, ui.input(|input| input.time));
             canvas::show(app, ui);
         },
         f,
@@ -451,6 +479,43 @@ fn sizes(app: &VectorcraftApp, t: u64) -> Vec<(String, f64)> {
         NodeKind::Text(t) => t.runs.iter().map(|r| (r.text.clone(), r.style.size)).collect(),
         k => panic!("{k:?}"),
     }
+}
+
+/// Type selected with the Selection tool, so the bar shows its Font Size beside the font controls; its id.
+fn type_with_a_size_list(app: &mut VectorcraftApp) -> u64 {
+    app.run("tool.select", json!({"tool": "selection"})).unwrap();
+    let t = id(app.run("text.create", json!({"x": 60, "y": 80, "text": "Hello", "size": 20})).unwrap());
+    select(app, &[t]);
+    t
+}
+
+/// Opens the bar's Font Size presets with Alt+Down in the size field.
+fn open_the_size_list(rig: &mut Rig) {
+    let field = rig.painted("20 pt").into_iter().next().expect("the bar shows the size field").center();
+    rig.fx.click_at(field);
+    rig.fx.key(Key::ArrowDown, Modifiers::ALT);
+    rig.settle();
+    assert!(rig.has_text("24"), "the size presets are open");
+}
+
+/// A hovered Font Size preset resizes the type, and the bar and the list it opened stay where they were, so the row
+/// stays under the pointer: before, the bar followed the type and a different row came under the pointer, which previewed
+/// again (#12650).
+#[test]
+fn the_task_bar_holds_its_place_while_a_font_size_previews_under_the_pointer() {
+    let mut app = app();
+    let t = type_with_a_size_list(&mut app);
+    on_canvas(&mut app, |rig| {
+        open_the_size_list(rig);
+        let before = offered(&mut rig.app()).expect("the bar hangs under the selected type").anchor;
+        let row = rig.painted("24").last().expect("a 24 row").center();
+        rig.fx.frame(vec![egui::Event::PointerMoved(row)]);
+        rig.settle();
+        assert_eq!(sizes(&rig.app(), t), [("Hello".to_string(), 24.0)], "the row under the pointer previews");
+        assert_eq!(offered(&mut rig.app()).unwrap().anchor, before, "the bar stays under where the type was");
+        let under = rig.painted("24").iter().any(|r| r.contains(row));
+        assert!(under, "the same row is still under the pointer");
+    });
 }
 
 #[test]
@@ -870,6 +935,33 @@ fn tools_offer_their_bar_or_none() {
         &["fill", "stroke", "recolor", "lock", "duplicate", "editPath", "offsetPath", "simplify", "smooth"],
     ));
     rows.push(row("the Smooth tool with a path and a line", smooth(|p, l, _| vec![p, l]), &["fidelity"], &[]));
+    // The Free Transform and Dimension tools' bars show the tool's own options for any selection. The Objects on Path
+    // tool shows none for art that is not an Objects on Path group.
+    const OPTION_BARS: [(&str, &[&str]); 3] =
+        [("freeTransform", &["constrain", "transformMode"]), ("dimension", &["dimensionType", "dimensionToolOptions"]), ("objectsOnPath", &[])];
+    for (tool, options) in OPTION_BARS {
+        for (what, pick) in picks {
+            let case = format!("the {tool} tool with {what}");
+            let setup = move |app: &mut VectorcraftApp| {
+                let s = scene(app);
+                app.run("tool.select", json!({ "tool": tool })).unwrap();
+                select(app, &pick(&s));
+            };
+            if what == "nothing" || options.is_empty() {
+                rows.push(without(case, setup));
+            } else {
+                rows.push(
+                    row(
+                        case,
+                        setup,
+                        options,
+                        &["fill", "stroke", "recolor", "lock", "duplicate", "editPath", "group", "detachFromPath", "expandObjectsOnPath"],
+                    )
+                    .fonts(false),
+                );
+            }
+        }
+    }
     // A blank canvas offers Draw and Place Image under a selection tool; ruler guides are not artwork.
     for tool in ["selection", "directSelection", "groupSelection"] {
         rows.push(row(
@@ -1721,6 +1813,151 @@ fn the_smooth_tool_shows_fidelity_and_tool_options_for_a_path() {
     });
 }
 
+/// Two squares on a line's path: their Objects on Path group, which is selected, and the squares.
+fn objects_on_path(app: &mut VectorcraftApp) -> (u64, [u64; 2]) {
+    let line = id(app.run("shape.line", json!({"x1": 40, "y1": 120, "x2": 300, "y2": 120})).unwrap());
+    let square = |app: &mut VectorcraftApp, x: u32| id(app.run("shape.rectangle", json!({"x": x, "y": 40, "width": 20, "height": 20})).unwrap());
+    let members = [square(app, 60), square(app, 120)];
+    select(app, &members);
+    (id(app.run("object.objectsOnPath.attach", json!({"path": line})).unwrap()), members)
+}
+
+/// The control named `name` in the bar, apart from one of that name elsewhere on the canvas.
+fn in_bar(rig: &mut Rig, name: &str) -> Option<Target> {
+    let bar = rig.target(BAR)?.rect;
+    let tree = rig.fx.tree();
+    let keys: Vec<_> = tree.keys().into_iter().filter(|key| tree.name_of(*key) == Some(name)).collect();
+    keys.into_iter().filter_map(|key| rig.fx.target(key)).find(|t| bar.contains(t.rect.center()))
+}
+
+/// Clicks the control named `name` in the bar.
+fn click_in_bar(rig: &mut Rig, name: &str) {
+    let target = in_bar(rig, name).unwrap_or_else(|| panic!("no {name:?} in the bar"));
+    rig.fx.click(&target);
+    rig.settle();
+}
+
+/// Whether the dialog of `kind` is open.
+fn dialog_open(rig: &mut Rig, kind: &str) -> bool {
+    let open = rig.app().dialogs().map(|d| d.with(|host| host.open_dialogs())).unwrap_or_default();
+    open.iter().any(|d| d.key.as_deref() == Some(kind))
+}
+
+/// The Free Transform tool's Constrain and mode buttons in the bar set the tool's options without an undo step.
+/// Constrain is dimmed in Perspective Distort, which it does not change.
+#[test]
+fn the_free_transform_bar_sets_constrain_and_the_mode() {
+    let mut app = app();
+    let r = id(app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 80, "height": 60})).unwrap());
+    select(&mut app, &[r]);
+    app.run("tool.select", json!({"tool": "freeTransform"})).unwrap();
+    app.run("tool.setOption", json!({"tool": "freeTransform", "values": {"mode": "free", "constrain": false}})).unwrap();
+    let undo = app.session.active().unwrap().history.undo.len();
+    on_canvas(&mut app, |rig| {
+        let options = |rig: &mut Rig| {
+            let o = rig.app().session.tool_options();
+            (o["mode"].as_str().map(str::to_owned), o["constrain"].as_bool())
+        };
+        click_in_bar(rig, "Constrain");
+        assert_eq!(options(rig), (Some("free".into()), Some(true)));
+        click_in_bar(rig, "Free Distort");
+        assert_eq!(options(rig), (Some("distort".into()), Some(true)));
+        click_in_bar(rig, "Perspective Distort");
+        assert_eq!(options(rig), (Some("perspective".into()), Some(true)));
+        let constrain = in_bar(rig, "Constrain").expect("Constrain stays in the bar");
+        assert!(rig.fx.tree().is_disabled_key(constrain.node), "Constrain is dimmed in Perspective Distort");
+        // The mode that is on stays on when clicked.
+        click_in_bar(rig, "Perspective Distort");
+        assert_eq!(options(rig).0.as_deref(), Some("perspective"));
+        click_in_bar(rig, "Free Transform");
+        assert_eq!(options(rig).0.as_deref(), Some("free"));
+        click_in_bar(rig, "Constrain");
+        assert_eq!(options(rig).1, Some(false));
+    });
+    assert_eq!(app.session.tool_id(), "freeTransform");
+    let st = app.session.active().unwrap();
+    assert_eq!((st.selection.objects.as_slice(), st.history.undo.len()), ([NodeId(r)].as_slice(), undo), "the selection and the history stay");
+}
+
+/// The Dimension tool's bar switches the kind of dimension, keeping the tool and the selection, and its Tool Options…
+/// opens the tool's options.
+#[test]
+fn the_dimension_bar_switches_the_kind_and_opens_tool_options() {
+    let mut app = app();
+    let r = id(app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 80, "height": 60})).unwrap());
+    select(&mut app, &[r]);
+    app.run("tool.select", json!({"tool": "dimension"})).unwrap();
+    app.run("tool.setOption", json!({"tool": "dimension", "values": {"mode": "linear"}})).unwrap();
+    on_canvas(&mut app, |rig| {
+        for (name, mode) in [("Radial", "radial"), ("Angular", "angular"), ("Linear", "linear")] {
+            click_in_bar(rig, name);
+            assert_eq!(rig.app().session.tool_options()["mode"].as_str(), Some(mode), "{name}");
+        }
+        assert_eq!(rig.app().session.tool_id(), "dimension");
+        assert_eq!(rig.app().session.active().unwrap().selection.objects, [NodeId(r)], "the selection is kept");
+        click_in_bar(rig, "Tool Options…");
+        assert!(dialog_open(rig, crate::dialogs::dimension::KIND), "the Dimension tool's options");
+    });
+}
+
+/// Between the clicks that place a dimension the Dimension tool shows no bar. Choosing the tool again drops the
+/// clicks, and the bar is back.
+#[test]
+fn the_dimension_tool_has_no_bar_between_its_clicks() {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+    let mut app = app();
+    let r = id(app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 80, "height": 60})).unwrap());
+    select(&mut app, &[r]);
+    app.run("tool.select", json!({"tool": "dimension"})).unwrap();
+    assert!(offer(&mut app).is_some(), "the bar shows before the first click");
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        canvas::dispatch(&mut app, &PointerEvent::new(kind, 20.0, 20.0), vectorcraft_engine::ViewInfo::default());
+    }
+    assert!(app.session.tool_busy(), "the first point waits for the second");
+    assert!(!app.session.active().unwrap().selection.is_empty(), "the rectangle stays selected");
+    assert!(offer(&mut app).is_none(), "no bar between the clicks");
+    app.run("tool.select", json!({"tool": "selection"})).unwrap();
+    app.run("tool.select", json!({"tool": "dimension"})).unwrap();
+    assert!(offer(&mut app).is_some(), "the bar is back");
+}
+
+/// The Objects on Path tool's bar offers Expand for a selected Objects on Path group, and Detach once an object of the
+/// group is chosen. Detach takes that object off the path, Expand ends the group's link to its path, and Tool
+/// Options… opens the tool's options.
+#[test]
+fn the_objects_on_path_bar_detaches_expands_and_opens_tool_options() {
+    let mut app = app();
+    let (group, members) = objects_on_path(&mut app);
+    app.run("tool.select", json!({"tool": "objectsOnPath"})).unwrap();
+    select(&mut app, &[group]);
+    let o = offer(&mut app).expect("the bar shows");
+    assert!(shows(&o, "Expand") && !shows(&o, "Detach"), "no object is chosen: {:?}", names_of(&o));
+    on_canvas(&mut app, |rig| {
+        click_in_bar(rig, "Tool Options…");
+        assert!(dialog_open(rig, crate::dialogs::objects_on_path_options::KIND), "the Objects on Path tool's options");
+    });
+    let on_path = |app: &VectorcraftApp| {
+        let st = app.session.active().unwrap();
+        st.doc.node(NodeId(group)).and_then(|g| g.extras().objects_on_path.as_deref().map(|r| r.members.iter().map(|m| m.id.0).collect::<Vec<_>>()))
+    };
+    assert_eq!(on_path(&app), Some(members.to_vec()));
+
+    let mut app = self::app();
+    let (group, members) = objects_on_path(&mut app);
+    app.run("object.objectsOnPath.selectMember", json!({"member": members[0]})).unwrap();
+    app.run("tool.select", json!({"tool": "objectsOnPath"})).unwrap();
+    on_canvas(&mut app, |rig| click_in_bar(rig, "Detach"));
+    let st = app.session.active().unwrap();
+    let left = st.doc.node(NodeId(group)).unwrap().extras().objects_on_path.as_deref().map(|r| r.members.iter().map(|m| m.id.0).collect::<Vec<_>>());
+    assert_eq!(left, Some(vec![members[1]]), "the chosen square is off the path");
+    assert_eq!(st.selection.objects, [NodeId(members[0])], "the detached square is selected");
+
+    select(&mut app, &[group]);
+    on_canvas(&mut app, |rig| click_in_bar(rig, "Expand"));
+    let linked = app.session.active().unwrap().doc.node(NodeId(group)).is_some_and(|g| g.extras().objects_on_path.is_some());
+    assert!(!linked, "the group no longer follows its path");
+}
+
 /// The Smooth tool's Fidelity field sets the tool's Fidelity only once a typed value is committed: while it is typed
 /// and after Escape the tool keeps its Fidelity, and Enter sets it without an undo step.
 #[test]
@@ -1871,6 +2108,205 @@ fn the_task_bar_shows_a_stroke_chip_beside_fill() {
         assert_eq!(app.session.fill_active, fill_active, "the {chip} proxy is in front");
         assert!(crate::panel_docking::showing(&app.ui, "swatches"), "{chip} shows Swatches");
     }
+}
+
+/// An opted-in Task Bar opens the floating palette for the chosen proxy and leaves a closed Swatches panel closed.
+#[test]
+fn the_task_bar_paint_palette_opens_at_its_chip_when_enabled() {
+    let mut app = app();
+    let r = id(app.run("shape.rectangle", json!({"x": 180, "y": 130, "width": 40, "height": 40})).unwrap());
+    app.run("paint.setFill", json!({"ids": [r], "color": "#334455"})).unwrap();
+    app.run("paint.setStroke", json!({"ids": [r], "color": "#2244cc"})).unwrap();
+    app.select_tool("selection");
+    select(&mut app, &[r]);
+    app.run("window.panel.close", json!({"panel": "swatches"})).unwrap();
+    let old: vectorcraft_engine::Prefs = serde_json::from_value(json!({})).unwrap();
+    assert_eq!(serde_json::to_value(old).unwrap()["taskBarPaintPopover"], json!(false));
+    let old_file = json!({"format": "vectorcraft-preferences", "version": 1, "prefs": {"keyboardIncrement": 2}}).to_string();
+    app.run("prefs.import", json!({"data": old_file})).unwrap();
+    assert_eq!(app.run("prefs.get", json!({"key": "keyboardIncrement"})).unwrap(), json!(2.0));
+    assert_eq!(app.run("prefs.get", json!({"key": "taskBarPaintPopover"})).unwrap(), json!(false));
+    let saved = app.run("prefs.export", json!({})).unwrap()["data"].clone();
+    app.run("prefs.set", json!({"key": "taskBarPaintPopover", "value": true})).unwrap();
+    app.run("prefs.import", json!({"data": saved})).unwrap();
+    assert_eq!(app.run("prefs.get", json!({"key": "taskBarPaintPopover"})).unwrap(), json!(false));
+    app.run("prefs.set", json!({"key": "taskBarPaintPopover", "value": true})).unwrap();
+    let restored: vectorcraft_engine::Prefs = serde_json::from_value(serde_json::to_value(&app.session.prefs).unwrap()).unwrap();
+    assert_eq!(serde_json::to_value(restored).unwrap()["taskBarPaintPopover"], json!(true));
+    on_canvas(&mut app, |rig| {
+        rig.click("Stroke");
+        assert!(!rig.app().session.fill_active);
+        assert!(rig.app().ui.paint_popover.is_some());
+        assert!(!crate::panel_docking::showing(&rig.app().ui, "swatches"));
+        rig.click("Stroke");
+        assert!(rig.app().ui.paint_popover.is_none(), "a second click closes the same palette");
+        rig.click("Fill");
+        assert!(rig.app().session.fill_active);
+        assert!(rig.app().ui.paint_popover.is_some());
+        rig.click("Red, #ed1c24");
+        let (fill, stroke) = crate::panels::current_paints(&rig.app());
+        assert_eq!(fill.color().unwrap().to_hex(), "#ed1c24", "the palette recolors the Fill");
+        assert_eq!(stroke.color().unwrap().to_hex(), "#2244cc", "the other proxy is unchanged");
+    });
+}
+
+/// Gradient and Shift-click use the same views as the other Fill and Stroke chips.
+#[test]
+fn the_task_bar_paint_palette_follows_gradient_and_mixer_choices() {
+    let mut app = app();
+    let r = id(app.run("shape.rectangle", json!({"x": 180, "y": 130, "width": 40, "height": 40})).unwrap());
+    let gradient = json!({"kind": "linear", "stops": [{"offset": 0, "color": "#ffffff"}, {"offset": 1, "color": "#000000"}]});
+    app.run("paint.setFill", json!({"ids": [r], "gradient": gradient})).unwrap();
+    app.select_tool("selection");
+    select(&mut app, &[r]);
+    app.run("prefs.set", json!({"key": "taskBarPaintPopover", "value": true})).unwrap();
+    on_canvas(&mut app, |rig| {
+        rig.click("Fill");
+        assert!(rig.target("Color stop 1 of 2").is_some(), "the gradient's stop editor opens");
+        rig.click_with("Fill", Modifiers::SHIFT);
+        assert!(rig.app().ui.paint_popover.is_some(), "the palette stays open in the mixer");
+        assert!(rig.target("Color stop 1 of 2").is_none(), "the mixer replaces the stop editor");
+        let mixer = rig.target("Color Mixer (Shift-click the chip)").expect("the mixer toggle is shown");
+        assert_eq!(rig.fx.tree().toggled_of(mixer.node), Some(craft::behavior::Mixed::Same(true)), "the Color Mixer is selected");
+        rig.click("Fill");
+        assert!(rig.target("Color stop 1 of 2").is_some(), "a plain click returns to the gradient");
+    });
+}
+
+/// The floating palette changes the selected characters, keeping both the Type edit and the other characters' color.
+#[test]
+fn the_task_bar_paint_palette_recolors_only_the_edited_characters() {
+    let mut app = app();
+    let t = edited_type(&mut app, "type");
+    app.session.set_tool_option("select", &json!({"start": 2, "end": 5}));
+    let NodeKind::Text(before) = kind(&app, t) else { panic!("text expected") };
+    let before = before.runs[0].style.fill.clone();
+    app.run("prefs.set", json!({"key": "taskBarPaintPopover", "value": true})).unwrap();
+    on_canvas(&mut app, |rig| {
+        rig.click("Fill");
+        rig.click("Red, #ed1c24");
+    });
+    assert_eq!(crate::panels::character::text_editing(&app), Some((NodeId(t), 2, 5)));
+    let NodeKind::Text(after) = kind(&app, t) else { panic!("text expected") };
+    assert_eq!(after.runs.len(), 2);
+    assert_eq!(after.runs[0].text, "He");
+    assert_eq!(after.runs[0].style.fill, before);
+    assert_eq!(after.runs[1].text, "llo");
+    assert_eq!(after.runs[1].style.fill.color().unwrap().to_hex(), "#ed1c24");
+}
+
+/// Hiding the bar or turning its palette preference off dismisses an open palette instead of reopening it later.
+#[test]
+fn the_task_bar_paint_palette_closes_when_its_host_goes_away() {
+    let mut app = app();
+    let r = id(app.run("shape.rectangle", json!({"x": 180, "y": 130, "width": 40, "height": 40})).unwrap());
+    app.select_tool("selection");
+    select(&mut app, &[r]);
+    app.run("prefs.set", json!({"key": "taskBarPaintPopover", "value": true})).unwrap();
+    on_canvas(&mut app, |rig| {
+        rig.click("Fill");
+        assert!(rig.app().ui.paint_popover.is_some());
+        rig.app().run("window.taskBar", json!({})).unwrap();
+        rig.settle();
+        assert!(rig.app().ui.paint_popover.is_none());
+        rig.app().run("window.taskBar", json!({})).unwrap();
+        rig.settle();
+        assert!(rig.app().ui.paint_popover.is_none(), "showing the bar does not reopen its palette");
+        rig.click("Fill");
+        assert!(rig.app().ui.paint_popover.is_some());
+        rig.app().run("app.home", json!({})).unwrap();
+        rig.settle();
+        assert!(rig.app().ui.paint_popover.is_none(), "Home dismisses the palette");
+        rig.app().ui.home = None;
+        rig.settle();
+        assert!(rig.app().ui.paint_popover.is_none(), "returning to the document does not reopen its palette");
+        rig.click("Stroke");
+        assert!(rig.app().ui.paint_popover.is_some());
+        rig.app().run("window.taskBar.actions", json!({"action": "stroke", "visible": false})).unwrap();
+        rig.settle();
+        assert!(rig.app().ui.paint_popover.is_none(), "hiding a chip dismisses its own palette");
+        rig.app().run("window.taskBar.actions", json!({"action": "stroke", "visible": true})).unwrap();
+        rig.settle();
+        assert!(rig.app().ui.paint_popover.is_none());
+        rig.click("Stroke");
+        assert!(rig.app().ui.paint_popover.is_some());
+        rig.app().run("prefs.set", json!({"key": "taskBarPaintPopover", "value": false})).unwrap();
+        rig.settle();
+        assert!(rig.app().ui.paint_popover.is_none());
+        rig.app().run("window.panel.close", json!({"panel": "swatches"})).unwrap();
+        rig.click("Stroke");
+        assert!(crate::panel_docking::showing(&rig.app().ui, "swatches"), "the normal docked route returns");
+    });
+}
+
+/// Another document with a visible bar has no palette carried over from the previous document.
+#[test]
+fn the_task_bar_paint_palette_does_not_follow_other_documents() {
+    let mut app = app();
+    for index in 0..2 {
+        if index != 0 {
+            app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+        }
+        let r = id(app.run("shape.rectangle", json!({"x": 180, "y": 130, "width": 40, "height": 40})).unwrap());
+        app.select_tool("selection");
+        select(&mut app, &[r]);
+    }
+    app.run("prefs.set", json!({"key": "taskBarPaintPopover", "value": true})).unwrap();
+    on_canvas(&mut app, |rig| {
+        rig.click("Fill");
+        assert!(rig.app().ui.paint_popover.is_some());
+        rig.app().run("document.activate", json!({"index": 0})).unwrap();
+        assert!(rig.target("Fill").is_some(), "the other document has a visible bar");
+        assert!(rig.app().ui.paint_popover.is_none());
+        rig.app().run("document.activate", json!({"index": 1})).unwrap();
+        assert!(rig.target("Fill").is_some(), "the original bar returns");
+        assert!(rig.app().ui.paint_popover.is_none());
+    });
+}
+
+/// A second view of the same document has its own bar. Its chip must not inherit the first view's open palette.
+#[test]
+fn the_task_bar_paint_palette_stays_with_its_originating_view() {
+    let mut app = app();
+    let r = id(app.run("shape.rectangle", json!({"x": 180, "y": 130, "width": 40, "height": 40})).unwrap());
+    app.select_tool("selection");
+    select(&mut app, &[r]);
+    app.run("prefs.set", json!({"key": "taskBarPaintPopover", "value": true})).unwrap();
+    on_canvas(&mut app, |rig| {
+        rig.click("Fill");
+        assert!(rig.app().ui.paint_popover.is_some());
+        let first = crate::doc_windows::current(&rig.app()).unwrap();
+        rig.app().run("window.newWindow", json!({})).unwrap();
+        assert!(rig.target("Fill").is_some(), "the second view has a bar");
+        assert!(rig.app().ui.paint_popover.is_none());
+        crate::doc_windows::show_window(&mut rig.app(), first);
+        assert!(rig.target("Fill").is_some(), "the first view's bar returns");
+        assert!(rig.app().ui.paint_popover.is_none(), "its old palette stays closed");
+    });
+}
+
+/// A command that changes the active proxy dismisses a palette hanging from the previous proxy.
+#[test]
+fn the_task_bar_paint_palette_dismisses_when_the_active_proxy_changes() {
+    let mut app = app();
+    let r = id(app.run("shape.rectangle", json!({"x": 180, "y": 130, "width": 40, "height": 40})).unwrap());
+    app.run("paint.setFill", json!({"ids": [r], "color": "#334455"})).unwrap();
+    app.run("paint.setStroke", json!({"ids": [r], "color": "#2244cc"})).unwrap();
+    app.select_tool("selection");
+    select(&mut app, &[r]);
+    app.run("prefs.set", json!({"key": "taskBarPaintPopover", "value": true})).unwrap();
+    on_canvas(&mut app, |rig| {
+        rig.click("Fill");
+        assert!(rig.app().ui.paint_popover.is_some());
+        rig.app().run("paint.toggleActive", json!({"fill": false})).unwrap();
+        rig.settle();
+        assert!(rig.app().ui.paint_popover.is_none(), "a Fill palette must not edit Stroke");
+        rig.click("Stroke");
+        rig.click("Red, #ed1c24");
+        let (fill, stroke) = crate::panels::current_paints(&rig.app());
+        assert_eq!(fill.color().unwrap().to_hex(), "#334455");
+        assert_eq!(stroke.color().unwrap().to_hex(), "#ed1c24");
+    });
 }
 
 /// The Fill and Stroke chips show the paints the proxies show: a group's painted art, and "?" where
@@ -2310,6 +2746,31 @@ fn every_action_the_bar_offers_can_be_turned_off() {
             &["fidelity", "smoothToolOptions"],
         ),
         (
+            "the Free Transform tool",
+            Box::new(|app| {
+                two_shapes(app);
+                app.run("tool.select", json!({"tool": "freeTransform"})).unwrap();
+            }),
+            &["constrain", "transformMode"],
+        ),
+        (
+            "the Dimension tool",
+            Box::new(|app| {
+                two_shapes(app);
+                app.run("tool.select", json!({"tool": "dimension"})).unwrap();
+            }),
+            &["dimensionType", "dimensionToolOptions"],
+        ),
+        (
+            "the Objects on Path tool",
+            Box::new(|app| {
+                let (_, members) = objects_on_path(app);
+                app.run("object.objectsOnPath.selectMember", json!({"member": members[0]})).unwrap();
+                app.run("tool.select", json!({"tool": "objectsOnPath"})).unwrap();
+            }),
+            &["objectsOnPathToolOptions", "detachFromPath", "expandObjectsOnPath"],
+        ),
+        (
             "the Artboard tool",
             Box::new(|app| {
                 app.run("artboard.new", json!({"x": 420, "y": 0, "width": 200, "height": 200})).unwrap();
@@ -2452,6 +2913,10 @@ fn floating_controls_return_after_the_canvas_has_no_usable_area() {
         let mut app = app();
         app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 80, "height": 60})).unwrap();
         app.select_tool(tool);
+        // With nothing selected these controls are the widget's and the strip's own, not the Contextual Task Bar's.
+        if matches!(tool, "freeTransform" | "dimension") {
+            select(&mut app, &[]);
+        }
         on_canvas(&mut app, |rig| {
             assert!(rig.target(control).is_some(), "{tool}: the control initially shows");
             rig.fx.room(vec2(8.0, 8.0));

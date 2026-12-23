@@ -502,6 +502,7 @@ font-technology	Variable	Biến thiên
 	Changes made since it was last saved will be lost.	Các thay đổi kể từ lần lưu cuối sẽ bị mất.
 	Changing these settings changes how raster effects look when exported, flattened or expanded.	Thay đổi các cài đặt này sẽ ảnh hưởng đến diện mạo hiệu ứng raster khi xuất, làm phẳng hoặc mở rộng.
 	Channel	Kênh
+	Channels	Kênh
 	Channel 1	Kênh 1
 	Channel 2	Kênh 2
 	Channel 3	Kênh 3
@@ -6983,6 +6984,9 @@ axis	Y Axis	Trục Y
 @plural	Packaged {n} file in {folder}|Packaged {n} files in {folder}	Đã đóng gói {n} tệp trong {folder}
 @plural	Packaged {n} file {note}|Packaged {n} files {note}	Đã đóng gói {n} tệp {note}
 @plural	{n} file in {folder}. Show the package folder?|{n} files in {folder}. Show the package folder?	{n} tệp trong {folder}. Hiện thư mục gói?
+	Reading	Cách đọc
+	Overhang	Độ nhô
+	applied	Đã áp dụng
 	Clockwise	Theo chiều kim đồng hồ
 	Dither	Dither
 	Fine noise hides banding in the gradient fill	Nhiễu mịn che dải màu trong vùng tô chuyển sắc

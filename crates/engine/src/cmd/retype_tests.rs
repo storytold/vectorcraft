@@ -2760,6 +2760,35 @@ fn image_letters_need_a_tolerance_and_a_threshold_that_finds_ink() {
 }
 
 #[test]
+fn matching_fonts_ranks_a_readable_raster_selection_without_changing_it() {
+    let mut s = session();
+    s.execute("text.create", &json!({"x": 40, "y": 220, "text": "Live", "font": "Source Sans 3", "style": "Bold", "size": 36})).unwrap();
+    let (img, _) = lettering(&mut s, json!({"x": 40, "y": 100, "text": "Type", "size": 36, "font": "Source Sans 3", "style": "Bold"}), 3.0);
+    let before = s.doc().unwrap().doc.clone();
+    let selected = s.doc().unwrap().selection.clone();
+    let enabled = crate::cmd::find_command("type.retypeFonts").unwrap().enabled;
+    assert!(enabled(&s).is_ok(), "a readable selected image is searchable");
+
+    // The normal panel route traces on the search thread, preserving the installed search's
+    // outline-only scope. The command consumes the traced letters without changing the image.
+    let p = json!({"count": 96});
+    let run = super::RetypeRun::prepare(&s, "type.retypeFonts", &p).unwrap().unwrap();
+    assert!(run.traces_images());
+    let found = run.search().run().unwrap();
+    assert_eq!(found.json(), json!({"read": 0, "skipped": 0}));
+    found.hand_in(&mut s);
+    let result = s.execute("type.retypeFonts", &p).unwrap();
+    assert_eq!(result["shapes"], json!(4), "{result}");
+    assert!(
+        result["fonts"].as_array().unwrap().iter().any(|f| { f["family"] == "Source Sans 3" && f["style"] == "Bold" && f["matched"] == 4 }),
+        "{result}"
+    );
+    assert_eq!(s.doc().unwrap().doc, before);
+    assert_eq!(s.doc().unwrap().selection, selected);
+    assert!(s.doc().unwrap().doc.node(NodeId(img)).is_some());
+}
+
+#[test]
 fn outlines_and_an_image_selected_together_both_retype() {
     let mut s = session();
     let (img, _) = lettering(&mut s, json!({"x": 40, "y": 100, "text": "Type", "size": 36, "font": "Source Sans 3", "style": "Regular"}), 3.0);
@@ -3129,6 +3158,167 @@ fn an_image_holding_its_own_pixels_is_read_from_them() {
     .unwrap();
     let r = s.execute("type.retype", &json!({})).unwrap();
     assert_eq!(r["texts"], json!(["Type"]), "{r}");
+}
+
+/// The family of [`mirrored_letter_font`].
+const MIRRORED_LETTER_FAMILY: &str = "Retype Mirrored Crowd";
+
+/// A face of `count` glyphs, each `letter` (in document space, y down) turned by another angle and
+/// mirrored, mapped to the Yi syllables from U+A000 on (private-use characters are not matched). A
+/// mirror image is no turn of the letter, so these glyphs are close in proportion but do not fit.
+fn mirrored_letter_font(letter: &kurbo::BezPath, count: usize) -> Vec<u8> {
+    use kurbo::{Affine, Shape};
+    let bb = letter.bounding_box();
+    // Written y down where the font is y up: each glyph is the letter mirrored top to bottom.
+    let at = Affine::translate((350.0, 350.0)) * Affine::scale(600.0 / bb.height()) * Affine::translate(-bb.center().to_vec2());
+    let glyphs: Vec<vectorcraft_text::FileGlyph> = (0..count)
+        .map(|i| vectorcraft_text::FileGlyph {
+            ch: char::from_u32(0xA000 + i as u32).unwrap(),
+            outline: Affine::rotate_about(std::f64::consts::TAU * i as f64 / count as f64, kurbo::Point::new(350.0, 350.0)) * at * letter.clone(),
+            advance: 700.0,
+        })
+        .collect();
+    let info = vectorcraft_text::FileFontInfo {
+        family: MIRRORED_LETTER_FAMILY.into(),
+        style: "Regular".into(),
+        postscript: "RetypeMirroredCrowd-Regular".into(),
+        ascent: 900.0,
+        descent: -200.0,
+        fs_type: None,
+    };
+    vectorcraft_text::build_file_font(&info, &glyphs).unwrap()
+}
+
+#[test]
+fn a_traced_letter_whose_closest_outlines_are_all_other_faces_glyphs_is_matched_in_its_neighbors_face() {
+    use kurbo::Shape;
+    let mut s = session();
+    let (img, _) = lettering(&mut s, json!({"x": 40, "y": 100, "text": "Type", "size": 36, "font": "Source Sans 3", "style": "Regular"}), 3.0);
+    let threshold = super::image::threshold_param("type.retype", &json!({})).unwrap();
+    let (mut letters, ..) = super::retype_pieces(&s.doc().unwrap().doc, &[NodeId(img)], Some(threshold)).unwrap();
+    letters.sort_by(|a, b| a.path.bounding_box().x0.total_cmp(&b.path.bounding_box().x0));
+    assert_eq!(letters.len(), 4, "T, y, p and e");
+    let y = letters[1].path.clone();
+    let db = vectorcraft_text::FontDb::global();
+    // The crowd has more outlines close to the y than near matching can compare.
+    db.add_font(mirrored_letter_font(&y, 320));
+    let (crowd, source) = (db.face(MIRRORED_LETTER_FAMILY, "Regular").unwrap(), db.face("Source Sans 3", "Regular").unwrap());
+    let tolerance = super::image::DEFAULT_TOLERANCE;
+    let (keys, near) = super::lookup_keys(letters.iter().map(|pc| (&pc.path, &[][..])), tolerance);
+    let build = |faces| vectorcraft_text::retype::RetypeIndex::build_near(db, faces, &keys, &near);
+    let index = build(vec![source.clone(), crowd]);
+    let groups = vec![vec![]; letters.len()];
+    let mut found = super::match_pieces(&letters, &groups, &[&index], 0.0, tolerance);
+    assert!(found[1].is_empty(), "the y matches nothing in the first index");
+    let build_shared = |faces, near: &[vectorcraft_text::retype::NearKey]| {
+        vectorcraft_text::retype::RetypeIndex::build_near(db, faces, &std::collections::BTreeSet::new(), near)
+    };
+    let mut no_votes = vec![vec![]; letters.len()];
+    assert!(super::matched_in_shared_faces(&letters, &mut no_votes, |_, _| panic!("no faces to index"), 0.0, tolerance).is_empty());
+    let mut empty_index = found.clone();
+    assert!(super::matched_in_shared_faces(&letters, &mut empty_index, |_, _| Default::default(), 0.0, tolerance).is_empty());
+    assert!(empty_index[1].is_empty(), "a failed retry leaves the shape unmatched");
+    let rescued = super::matched_in_shared_faces(&letters, &mut found, build_shared, 0.0, tolerance);
+    assert!(
+        rescued.contains(&1) && found[1].iter().flatten().any(|m| m.face.id() == source.id() && m.ch == 'y'),
+        "shared-face matching finds the Source Sans 3 y"
+    );
+    // The T, p and e are glyphs of Source Sans 3, so the y is looked for among its glyphs too. Both
+    // families are named, so both are among the faces compared first, whatever else is loaded.
+    let r = s.execute("type.retype", &json!({"installed": false, "fonts": ["Source Sans 3", MIRRORED_LETTER_FAMILY]})).unwrap();
+    assert_eq!(r["texts"], json!(["Type"]), "{r}");
+    assert_eq!((r["unmatched"].clone(), r["imageLettersUnmatched"].clone()), (json!([]), json!(0)), "{r}");
+
+    letters[2].path = kurbo::BezPath::new();
+    letters[2].image = None;
+    for i in 0..9 {
+        let x = f64::from(i) * 10.0;
+        letters[2].path.extend(kurbo::Rect::new(x, 0.0, x + 5.0, 5.0).to_path(0.1).iter());
+    }
+    found[2].clear();
+    let rescued = super::matched_in_shared_faces(&letters[1..3], &mut found[1..3], |_, _| panic!("unexpected index build"), tolerance, tolerance);
+    assert!(rescued.is_empty());
+}
+
+#[test]
+fn shared_face_retry_only_indexes_the_highest_ranked_faces() {
+    use vectorcraft_text::{FontDb, FontFace, retype::RetypeIndex};
+
+    let mut s = session();
+    let g = outlined(&mut s, json!({"x": 40, "y": 100, "text": "Typ", "size": 36}));
+    let (pieces, ..) = super::retype_pieces(&s.doc().unwrap().doc, &[NodeId(g)], None).unwrap();
+    let db = FontDb::global();
+    let faces = [
+        ("Source Sans 3", "Regular"),
+        ("Source Sans 3", "Bold"),
+        ("Source Sans 3", "Semibold"),
+        ("Source Sans 3", "Italic"),
+        ("Source Serif 4", "Regular"),
+    ]
+    .map(|(family, style)| db.face(family, style).unwrap());
+    let tolerance = super::image::DEFAULT_TOLERANCE;
+    let (keys, near) = super::lookup_keys(pieces.iter().map(|pc| (&pc.path, &[][..])), tolerance);
+    let index = RetypeIndex::build_near(db, [faces[0].clone()], &keys, &near);
+    let t = index.all_matches(&pieces[0].path).into_iter().find(|m| m.ch == 'T').unwrap();
+    // All five faces match one part. The last one also matches a second part. Two matches of the
+    // bold face on the same part count as one vote, using that part's closest match.
+    let candidate = |face: usize, residual: f64| {
+        let mut m = t.clone();
+        m.face = faces[face].clone();
+        m.residual = residual;
+        m.exact = false;
+        m
+    };
+    let mut found = vec![
+        vec![vec![candidate(0, 0.01), candidate(1, 0.04), candidate(1, 0.02), candidate(2, 0.03), candidate(3, 0.02), candidate(4, 0.04)]],
+        vec![vec![candidate(4, 0.04)]],
+        vec![],
+    ];
+    let build_calls = std::cell::Cell::new(0);
+    let build = |ranked: Vec<std::sync::Arc<FontFace>>, near: &[vectorcraft_text::retype::NearKey]| {
+        build_calls.set(build_calls.get() + 1);
+        assert_eq!(ranked.iter().map(|f| f.id()).collect::<Vec<_>>(), [4, 0, 1, 3].map(|i| faces[i].id()));
+        assert_eq!(near, &[vectorcraft_text::retype::near_key(&pieces[2].path).unwrap()]);
+        RetypeIndex::default()
+    };
+    assert!(super::matched_in_shared_faces(&pieces, &mut found, build, tolerance, 0.0).is_empty());
+    assert_eq!(build_calls.get(), 1);
+    assert!(found[2].is_empty());
+}
+
+#[test]
+fn shared_face_retry_skips_new_keys_after_the_limit_and_keeps_known_keys() {
+    use kurbo::Shape;
+    let limit = vectorcraft_text::retype::MAX_NEAR_KEYS;
+    let piece = |i: usize| super::Piece {
+        id: NodeId(i as u64),
+        parent: None,
+        after_barrier: false,
+        path: kurbo::Rect::new(0.0, 0.0, 1.0, (i + 1) as f64).to_path(0.1),
+        nonzero: true,
+        filled: true,
+        appearance: vectorcraft_doc::Appearance::default(),
+        opacity: 1.0,
+        blend: vectorcraft_color::BlendMode::Normal,
+        keeps_outline: false,
+        image: None,
+    };
+    let tolerance = super::image::DEFAULT_TOLERANCE;
+    let mut pieces: Vec<_> = (0..=limit).map(piece).collect();
+    pieces.push(piece(0));
+    let mut kept = piece(0);
+    kept.keeps_outline = true;
+    pieces.push(kept);
+    let mut image = piece(0);
+    image.image = Some(NodeId(1));
+    pieces.push(image);
+    let found = vec![vec![]; pieces.len()];
+
+    let (misses, keys) = super::shared_face_misses(&pieces, &found, tolerance, 0.0);
+    assert_eq!(misses.len(), limit + 1, "one shape per distinct key and one repeat");
+    assert_eq!(misses[limit - 1], (limit - 1, tolerance), "the last new key that fits");
+    assert_eq!(misses[limit], (limit + 1, tolerance), "the late repeat still gets a retry");
+    assert_eq!(keys.len(), limit);
 }
 
 #[test]
@@ -3826,6 +4016,71 @@ fn image_fill_samples_only_opaque_retained_ink_and_honors_cancel() {
 }
 
 #[test]
+fn image_retained_ink_preserves_display_rgb_in_working_space() {
+    use kurbo::{Rect, Shape};
+    use vectorcraft_color::{Color, cms};
+    let mut ring = Rect::new(0.0, 0.0, 10.0, 10.0).to_path(0.1);
+    ring.extend(Rect::new(2.0, 2.0, 8.0, 8.0).to_path(0.1).iter());
+    let raster = vectorcraft_trace::Raster::from_fn(10, 10, |x, y| {
+        if (2..8).contains(&x) && (2..8).contains(&y) {
+            [0, 0, 0, 255]
+        } else if x == 0 {
+            [0, 0, 0, 127]
+        } else {
+            [200, 60, 40, 255]
+        }
+    });
+    let want = [200u8, 60, 40].map(|v| f32::from(v) / 255.0);
+    for profile in [cms::SRGB, cms::PROPHOTO_RGB] {
+        let settings = cms::ColorSettings { rgb: profile.into(), ..Default::default() };
+        cms::with_active(std::sync::Arc::new(cms::Cms::new(&settings).unwrap()), || {
+            if profile == cms::PROPHOTO_RGB {
+                let misread = Color::rgb8(200, 60, 40).to_rgb();
+                assert!(misread.iter().zip(want).any(|(a, b)| (a - b).abs() > 5.0 / 255.0), "{misread:?}");
+            }
+            let ink = super::image::ink_color(&raster, 128, std::slice::from_ref(&ring)).unwrap();
+            assert!(matches!(ink, Color::Rgb { .. }));
+            let shown = ink.to_rgb();
+            assert!(shown.iter().zip(want).all(|(a, b)| (a - b).abs() <= 2.0 / 255.0), "{profile}: {shown:?} vs {want:?}");
+            let empty = super::image::ink_color(&raster, 0, std::slice::from_ref(&ring)).unwrap().to_rgb();
+            assert!(empty.iter().all(|v| v.abs() <= 1.0 / 255.0), "{profile}: empty ink {empty:?}");
+        });
+    }
+}
+
+#[test]
+fn fitted_image_ink_averages_converted_source_pixels() {
+    use kurbo::{Rect, Shape};
+    use vectorcraft_color::{Color, cms};
+    use vectorcraft_doc::source_icc::{SampleProfile, Scratch};
+    use vectorcraft_trace::Raster;
+
+    let cms = std::sync::Arc::new(cms::Cms::default());
+    cms::with_active(cms, || {
+        let source = cms::icc::builtin_rgb(cms::PROPHOTO_RGB).unwrap().bytes().unwrap();
+        let profile = SampleProfile::resolve(Some(&source), true);
+        assert!(profile.needs_conversion());
+        let raw = Raster::from_fn(5, 3, |x, y| {
+            if x == 1 && y == 0 {
+                [255, 255, 255, 0]
+            } else if x.is_multiple_of(2) {
+                [100, 0, 10, 255]
+            } else {
+                [0, 70, 40, 255]
+            }
+        });
+        let fitted = Raster::fitted(&raw, 4);
+        let mut converted = raw;
+        profile.convert_rgba(converted.rgba.as_chunks_mut::<4>().0, &mut Scratch::default());
+        let expected = Raster::fitted(&converted, 4);
+        let [r, g, b, _] = expected.pixel(0, 0);
+        let path = Rect::new(0.0, 0.0, 1.0, 1.0).to_path(0.1);
+        let ink = super::image::profiled_ink_color(&fitted, 128, &[path], &profile, Some(&converted)).unwrap();
+        assert_eq!(ink, Color::rgb8(r, g, b), "conversion precedes the alpha-weighted source average");
+    });
+}
+
+#[test]
 fn image_cutoff_stacked_fallback_keeps_a_dot_with_its_stems() {
     use kurbo::{Rect, Shape};
     let earlier = Rect::new(0.0, -100.0, 10.0, -75.0).to_path(0.1);
@@ -3864,6 +4119,95 @@ fn image_letter_room_excludes_omitted_ink_from_the_fill() {
             assert_eq!(first.appearance.fill_paint(), Paint::solid(Color::rgb8(gray, gray, gray)));
         }
     }
+}
+
+#[test]
+fn image_letters_preserve_tagged_working_rgb() {
+    image_letters_tagged_rgb(vectorcraft_color::cms::PROPHOTO_RGB);
+}
+
+#[test]
+fn image_letters_use_displayed_colors_of_other_rgb_profiles() {
+    image_letters_tagged_rgb(vectorcraft_color::cms::SRGB);
+    image_letters_tagged_rgb(vectorcraft_color::cms::DISPLAY_P3);
+}
+
+#[test]
+fn image_letters_average_displayed_ink_without_changing_raw_recognition() {
+    use crate::tests::prophoto_png;
+    use vectorcraft_color::{Paint, cms};
+
+    let png = prophoto_png(100, 60, |x, y| {
+        if (10..50).contains(&y) && (10..30).contains(&x) {
+            if x % 2 == 0 { [80, 20, 20, 255] } else { [20, 80, 20, 255] }
+        } else {
+            [255, 255, 255, 255]
+        }
+    });
+    let src = cms::icc::builtin_rgb(cms::PROPHOTO_RGB).unwrap().bytes().unwrap();
+    let raw = image::load_from_memory(&png).unwrap();
+    let shown = vectorcraft_doc::source_icc::in_srgb(raw, Some(&src)).into_rgba8();
+    let [r, g, b, _] = shown.get_pixel(10, 20).0;
+    let [r2, g2, b2, _] = shown.get_pixel(11, 20).0;
+    let expected =
+        [r, g, b].map(f32::from).into_iter().zip([r2, g2, b2].map(f32::from)).map(|(a, b)| ((a + b) * 0.5).round() / 255.0).collect::<Vec<_>>();
+    let settings = cms::ColorSettings { rgb: cms::SRGB.into(), ..Default::default() };
+    cms::with_active(std::sync::Arc::new(cms::Cms::new(&settings).unwrap()), || {
+        let mut s = session();
+        s.execute("edit.assignProfile", &json!({"rgb": cms::SRGB})).unwrap();
+        let (id, _) = placed_image(&mut s, &png);
+        let d = &s.doc().unwrap().doc;
+        let n = d.node(NodeId(id)).unwrap();
+        let NodeKind::Image(img) = &n.kind else { panic!("image") };
+        let (mut next, mut cut) = (d.peek_next_id(), false);
+        let pieces = super::image::letters(d, n, img, 128, 1, &mut next, &mut cut).unwrap();
+        assert_eq!(pieces.len(), 1, "raw ink remains a single recognized contour");
+        assert!(!cut);
+        let Paint::Solid { color, .. } = pieces[0].appearance.fill_paint() else { panic!("a solid letter fill") };
+        let rgb = color.to_rgb();
+        assert_eq!(rgb.len(), expected.len());
+        for (actual, wanted) in rgb.into_iter().zip(&expected) {
+            assert!((actual - *wanted).abs() <= 2.0 / 255.0, "{rgb:?} vs {expected:?}");
+        }
+    });
+}
+
+fn image_letters_tagged_rgb(working: &str) {
+    use crate::tests::{TAGGED_INK, assert_tagged_ink, prophoto_png, tagged_working_display};
+    use vectorcraft_color::{Paint, cms};
+
+    if !crate::tests::in_own_process("cmd::retype::tests::image_letters_preserve_tagged_working_rgb") {
+        return;
+    }
+    let [r, g, b] = TAGGED_INK;
+    let png = prophoto_png(100, 60, |x, y| {
+        if (10..50).contains(&y) && (10..30).contains(&x) {
+            [r, g, b, 255]
+        } else if (10..50).contains(&y) && (60..80).contains(&x) {
+            [0, 0, 0, 255]
+        } else {
+            [255, 255, 255, 255]
+        }
+    });
+    let settings = cms::ColorSettings { rgb: working.into(), ..Default::default() };
+    cms::with_active(std::sync::Arc::new(cms::Cms::new(&settings).unwrap()), || {
+        let mut s = session();
+        s.execute("edit.assignProfile", &json!({"rgb": working})).unwrap();
+        let (id, _) = placed_image(&mut s, &png);
+        let d = &s.doc().unwrap().doc;
+        let n = d.node(NodeId(id)).unwrap();
+        let NodeKind::Image(img) = &n.kind else { panic!("image") };
+        let expected = tagged_working_display(&d.images[&img.key]);
+        let (mut next, mut cut) = (d.peek_next_id(), false);
+        let pieces = super::image::letters(d, n, img, 128, 1, &mut next, &mut cut).unwrap();
+        assert_eq!(pieces.len(), 1);
+        assert!(cut, "the second letter was omitted");
+        let first = &pieces[0];
+        assert_eq!(first.image, Some(n.id));
+        assert_eq!(first.opacity, n.opacity);
+        let Paint::Solid { color, .. } = first.appearance.fill_paint() else { panic!("expected a solid letter fill") };
+        assert_tagged_ink(color, expected);
+    });
 }
 
 #[test]

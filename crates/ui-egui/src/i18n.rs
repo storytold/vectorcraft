@@ -31,6 +31,7 @@
 // PLAN: crates/ui-egui/Cargo.toml needs `craft-i18n = { workspace = true }`; the manifest is not in
 // this set's Files table.
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::io::Read as _;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -122,7 +123,7 @@ fn tags_cover(tags: &[&str], script: &str) -> bool {
 /// `crates/text/web-fonts.txt`) and fetches when its text needs one of their scripts, except those
 /// whose file failed to load ([`note_served_face`]).
 fn interface_face_scripts() -> Vec<&'static [&'static str]> {
-    configured_face_scripts(true, vectorcraft_text::CRAFT_FONTS, served_faces())
+    configured_face_scripts(true, &vectorcraft_text::CRAFT_FONTS, served_faces())
 }
 
 /// Catalog membership uses the declared faces, so a failure before the first lookup cannot
@@ -223,7 +224,7 @@ fn drawable_now() -> impl Fn(Lang) -> bool {
 /// lookup in its language.
 fn shared_cell() -> &'static Arc<I18n> {
     static SHARED: OnceLock<Arc<I18n>> = OnceLock::new();
-    SHARED.get_or_init(|| Arc::new(build_catalogs(cfg!(target_arch = "wasm32"), vectorcraft_text::CRAFT_FONTS, served_faces())))
+    SHARED.get_or_init(|| Arc::new(build_catalogs(cfg!(target_arch = "wasm32"), &vectorcraft_text::CRAFT_FONTS, served_faces())))
 }
 
 fn build_catalogs(web: bool, embedded: &[craft::ui::fonts::EmbeddedFace], served: &[craft::ui::fonts::ServedFace]) -> I18n {
@@ -380,9 +381,28 @@ pub fn set_current(lang: Lang) {
     current_index().store(i, Ordering::Relaxed);
 }
 
-/// The language the UI is drawn in.
+/// The language the UI is drawn in, or [`in_language`]'s inside it.
 pub fn current() -> Lang {
-    offered().get(current_index().load(Ordering::Relaxed)).copied().unwrap_or(Lang::EN)
+    IN_LANGUAGE.get().unwrap_or_else(|| offered().get(current_index().load(Ordering::Relaxed)).copied().unwrap_or(Lang::EN))
+}
+
+thread_local! {
+    /// The language of the [`in_language`] call running on this thread.
+    static IN_LANGUAGE: Cell<Option<Lang>> = const { Cell::new(None) };
+}
+
+/// Runs `f` with `lang` as the current language on this thread, for text whose code translates into the current
+/// language, such as the rows of a dialog. Other threads keep the UI's language.
+pub(crate) fn in_language<T>(lang: Lang, f: impl FnOnce() -> T) -> T {
+    /// Puts the outer language back when `f` ends, by a panic too.
+    struct Restore(Option<Lang>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            IN_LANGUAGE.set(self.0);
+        }
+    }
+    let _restore = Restore(IN_LANGUAGE.replace(Some(lang)));
+    f()
 }
 
 /// Does `lang` have a catalog entry for this plain string? (English never does: it is the source.)
@@ -521,6 +541,10 @@ pub fn numbered_label(lang: Lang, s: &str) -> Cow<'_, str> {
 /// `[x, y] (two numbers)`, or when it fits a template that starts with `[` and an index of digits,
 /// such as an effect's refusal ``[0] `id`: {why}``.
 pub fn message(lang: Lang, s: &str) -> String {
+    message_in(i18n(), lang, s)
+}
+
+fn message_in(catalog: &I18n, lang: Lang, s: &str) -> String {
     if let Some(shown) = script_file_message(lang, s) {
         return shown;
     }
@@ -529,8 +553,9 @@ pub fn message(lang: Lang, s: &str) -> String {
         return i18n().message_exact(lang, s).unwrap_or_else(|| tr(lang, s).to_string());
     }
     // The hook sees only values that are not between quotes; a quoted value stays as written.
-    i18n().message_with(lang, s, &|m, key, value| match key {
+    catalog.message_with(lang, s, &|m, key, value| match key {
         "kinds" => left_out_kinds(lang, s, m.captures),
+        "first" if crate::sysclip::PASTED_WITH_LOSSES.contains(&m.english) => Some(note_in(catalog, lang, value)),
         "_1" if matches!(
             m.english,
             "Saved to User Defined: {_1}"
@@ -572,6 +597,23 @@ pub fn message(lang: Lang, s: &str) -> String {
         "to" => Some(i18n().message_exact(lang, value).unwrap_or_else(|| value.to_string())),
         _ => None,
     })
+}
+
+/// A note the status bar lists: a [`message`], or a UI label on its own, such as a feature a paste
+/// dropped. A label shows by its exact message row, else by its plain row. The name in
+/// [`crate::sysclip::UNKNOWN_FEATURE`] stays as it is, even when it reads like a message.
+pub(crate) fn note(lang: Lang, s: &str) -> String {
+    note_in(i18n(), lang, s)
+}
+
+fn note_in(catalog: &I18n, lang: Lang, s: &str) -> String {
+    if let Some(before) = crate::sysclip::UNKNOWN_FEATURE.strip_suffix("{name}")
+        && let Some(name) = s.strip_prefix(before)
+    {
+        return catalog.message_keeping(lang, before, name, "");
+    }
+    let exact = catalog.message_exact(lang, s).or_else(|| catalog.get(lang, "", s).map(str::to_string));
+    exact.unwrap_or_else(|| message_in(catalog, lang, s))
 }
 
 /// File access errors from scripts put the app's reason before the literal path.
@@ -704,26 +746,43 @@ fn liquify_skip_values(lang: Lang, s: &str, caps: &[(&str, &str)]) -> Option<(St
     Some((catalog.get(lang, "liquify-tool", tool).unwrap_or(tool).to_string(), list))
 }
 
-/// The last answer of [`msg`] or [`msg_keeping`] for `key` in the current language: the status bar
-/// asks for the same message every frame. The memo holds every input the answer reads.
-fn remembered(key: &[&str], make: impl FnOnce(Lang) -> String) -> String {
-    static LAST: Mutex<Option<(Lang, Vec<String>, String)>> = Mutex::new(None);
+type LastMessage = Mutex<Option<(Lang, Vec<String>, String)>>;
+
+/// The last answer for `key` in the current language. The status bar asks for the same message every frame.
+fn remembered_in(cache: &LastMessage, key: &[impl AsRef<str>], make: impl FnOnce(Lang) -> String) -> String {
     let lang = current();
-    let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut last = cache.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some((l, k, out)) = last.as_ref()
         && *l == lang
-        && k.iter().map(String::as_str).eq(key.iter().copied())
+        && k.iter().map(String::as_str).eq(key.iter().map(AsRef::as_ref))
     {
         return out.clone();
     }
     let out = make(lang);
-    *last = Some((lang, key.iter().map(|part| (*part).to_string()).collect(), out.clone()));
+    *last = Some((lang, key.iter().map(|part| part.as_ref().to_owned()).collect(), out.clone()));
     out
+}
+
+fn remembered(key: &[&str], make: impl FnOnce(Lang) -> String) -> String {
+    static LAST: LastMessage = Mutex::new(None);
+    remembered_in(&LAST, key, make)
 }
 
 /// [`message`] in the current language, remembering the last answer.
 pub fn msg(s: &str) -> String {
     remembered(&[s], |lang| message(lang, s))
+}
+
+/// Translate each command warning before joining them for display.
+pub(crate) fn msg_list(warnings: &[String]) -> String {
+    static LAST: LastMessage = Mutex::new(None);
+    remembered_in(&LAST, warnings, |lang| warnings.iter().map(|warning| message(lang, warning)).collect::<Vec<_>>().join("; "))
+}
+
+/// Translate a print receipt and each warning it shows before joining them for display.
+pub(crate) fn msg_print_parts(parts: &[String]) -> String {
+    static LAST: LastMessage = Mutex::new(None);
+    remembered_in(&LAST, parts, |lang| parts.iter().map(|part| message(lang, part)).collect::<Vec<_>>().join(" — "))
 }
 
 /// Translate an export status and its file-manager error with one status-bar cache entry.
@@ -791,7 +850,7 @@ pub fn msg_n(n: u64, one: &str, other: &str, args: &[(&str, &str)]) -> String {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// `name` lowercased with the Latin accents that occur in language names folded away, so a
 /// byte-wise sort reads alphabetically. Other scripts are left as they are.

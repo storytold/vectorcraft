@@ -1,0 +1,1 @@
+Object › Rasterize with the Bitmap color model and a transparent background makes black and clear pixels. A live Rasterize effect with those options, and Expand Appearance of it, draw light art as transparent. `docs/mcp.md` lists when large images keep the alpha of dark art, and which colors the cutoff reads in CMYK documents.

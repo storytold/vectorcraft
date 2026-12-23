@@ -1,8 +1,8 @@
 use super::{
     Appearance, AppearanceItem, Arc, Beside, Document, EDGE_NAME, EngineError, FACE_NAME, GapOptions, GapSize, LIVE_PAINT_NAME, Node, NodeId,
     PathData, Point, Rect, Result, SOURCES_NAME, Selection, Session, SubPath, Value, b, bad, build_children, edge_near, face_at, finite,
-    fit_to_old_edge, ids_json, is_live_paint, json, number_or, object_param, paint_from, po, point_param, repaint_from, replace_roots, root_ids,
-    source_nodes, source_shapes, switch_or,
+    fit_to_old_edge, ids_json, is_live_paint, json, lp_too_many, number_or, object_param, paint_from, po, point_param, repaint_from, replace_roots,
+    root_ids, source_nodes, source_shapes, switch_or,
 };
 
 /// `options` as stored on a Live Paint group: none for the defaults.
@@ -48,7 +48,7 @@ fn make_live(d: &mut Document, sel: &mut Selection, roots: &[NodeId]) -> Result<
     let gid = d.alloc_id();
     let mut g = Node::group(gid, children);
     g.name = Some(LIVE_PAINT_NAME.into());
-    replace_roots(d, roots, vec![g])?;
+    d.keep_template_sources(roots, |d| replace_roots(d, roots, vec![g]))?;
     sel.set([gid]);
     Ok((gid, nf, ne))
 }
@@ -258,14 +258,16 @@ fn merge_live(d: &mut Document, sel: &mut Selection, roots: &[NodeId], keep_empt
             }
         }
     }
-    let mut merged = Beside::replacing(d, roots);
-    for r in roots.iter().filter(|r| **r != target) {
-        if d.node(*r).is_some() {
-            merged.put(d, *r, vec![])?;
+    d.keep_template_sources(roots, |d| {
+        let mut merged = Beside::replacing(d, roots);
+        for r in roots.iter().filter(|r| **r != target) {
+            if d.node(*r).is_some() {
+                merged.put(d, *r, vec![])?;
+            }
         }
-    }
-    merged.put(d, target, vec![g])?;
-    merged.finish(d)?;
+        merged.put(d, target, vec![g])?;
+        merged.finish(d)
+    })?;
     sel.set([target]);
     Ok((target, nf, ne))
 }
@@ -606,15 +608,31 @@ fn gap_options_json(o: GapOptions) -> Value {
     json!({ "detect": o.detect, "size": size, "points": o.size.points(), "color": format!("#{r:02x}{g:02x}{b:02x}") })
 }
 
-/// The gaps up to `options`' size wide among a Live Paint group's sources.
-fn open_gaps(group: &Node, options: GapOptions) -> Vec<[Point; 2]> {
-    po::find_gaps(&source_shapes(&source_nodes(group)).0, options.size.points())
+/// The gaps up to `options`' size wide among a Live Paint group's sources, or the work-limit
+/// status when the gap search passes its work limit.
+fn open_gaps(group: &Node, options: GapOptions) -> Result<Vec<[Point; 2]>> {
+    po::try_find_gaps(&source_shapes(&source_nodes(group)).0, options.size.points()).map_err(lp_too_many)
+}
+
+/// The gaps `livePaint.info` and `livePaint.gapOptions` list for a Live Paint group with `options`,
+/// and whether the gap search passes its work limit ([`open_gaps`]). Past the limit, the list holds
+/// only the gaps of the search that stays within its own limit ([`po::find_gaps`]): the gaps from
+/// loose ends when the search between closed paths passes its limit, the gaps between closed paths
+/// when the search from loose ends passes its limit, and none when both pass theirs.
+fn listed_gaps(group: &Node, options: GapOptions) -> (Vec<[Point; 2]>, bool) {
+    let shapes = source_shapes(&source_nodes(group)).0;
+    let report = po::find_gaps_with_report(&shapes, options.size.points());
+    let limited = report.is_limited();
+    (report.gaps, limited)
 }
 
 /// The gaps View › Show Live Paint Gaps shows on `group`: those up to its Gap Options' size wide,
-/// as `livePaint.info` lists them. None when `group` is not a Live Paint group.
+/// as `livePaint.info` lists them ([`listed_gaps`]). None when `group` is not a Live Paint group.
+/// When the gap search passes its work limit, the view shows the gaps `livePaint.info` lists with
+/// `gapsLimited`, and Gap Options stops with the status when it closes gaps or builds the faces
+/// with Gap Detection on.
 pub fn live_paint_gaps(group: &Node) -> Vec<[Point; 2]> {
-    if is_live_paint(group) { open_gaps(group, group.gap_options()) } else { vec![] }
+    if is_live_paint(group) { po::find_gaps(&source_shapes(&source_nodes(group)).0, group.gap_options().size.points()) } else { vec![] }
 }
 
 pub(super) fn lp_gap_options(s: &mut Session, p: &Value) -> Result<Value> {
@@ -646,7 +664,7 @@ pub(super) fn lp_gap_options(s: &mut Session, p: &Value) -> Result<Value> {
     // nothing changes: no undo step, and the reply is the same.
     let unchanged = {
         let d = &s.doc()?.doc;
-        let (mut faces, mut gaps, mut same) = (0, vec![], true);
+        let (mut faces, mut gaps, mut limited, mut same) = (0, vec![], false, true);
         for g in &targets {
             let old = d.node(*g).ok_or(EngineError::NoNode(*g))?;
             let options = old.gap_options();
@@ -654,22 +672,24 @@ pub(super) fn lp_gap_options(s: &mut Session, p: &Value) -> Result<Value> {
                 same = false;
                 break;
             }
-            let open = open_gaps(old, options);
+            // Close Gaps With Paths needs every gap, so past the work limit it stops with the status.
+            let (open, past) = if close { (open_gaps(old, options)?, false) } else { listed_gaps(old, options) };
             if close && !open.is_empty() {
                 same = false;
                 break;
             }
             faces += b::faces(old).len();
             gaps.extend(open);
+            limited |= past;
         }
-        same.then_some((faces, gaps))
+        same.then_some((faces, gaps, limited))
     };
-    if let Some((faces, gaps)) = unchanged {
+    if let Some((faces, gaps, limited)) = unchanged {
         select_only(s, &targets)?;
-        return Ok(json!({ "ids": ids_json(&targets), "faces": faces, "gaps": gaps_json(&gaps), "closed": 0 }));
+        return Ok(json!({ "ids": ids_json(&targets), "faces": faces, "gaps": gaps_json(&gaps), "gapsLimited": limited, "closed": 0 }));
     }
-    let (faces, gaps, closed) = s.edit("Gap Options", |d, sel| {
-        let (mut faces, mut gaps, mut closed) = (0, vec![], 0);
+    let (faces, gaps, limited, closed) = s.edit("Gap Options", |d, sel| {
+        let (mut faces, mut gaps, mut limited, mut closed) = (0, vec![], false, 0);
         let mut changed = Beside::replacing(d, &targets);
         for g in &targets {
             let old = d.node(*g).cloned().ok_or(EngineError::NoNode(*g))?;
@@ -678,7 +698,7 @@ pub(super) fn lp_gap_options(s: &mut Session, p: &Value) -> Result<Value> {
             let mut added = 0;
             if close {
                 // Close Gaps With Paths adds an unpainted line across each gap to the group's paths.
-                for gap in po::find_gaps(&source_shapes(&sources).0, options.size.points()) {
+                for gap in po::try_find_gaps(&source_shapes(&sources).0, options.size.points()).map_err(lp_too_many)? {
                     let line = PathData::single(SubPath::polyline(&gap, false));
                     sources.push(Arc::new(Node::path(d.alloc_id(), line, Appearance::default())));
                     added += 1;
@@ -694,14 +714,19 @@ pub(super) fn lp_gap_options(s: &mut Session, p: &Value) -> Result<Value> {
             }
             n.extras_mut().live_paint_gaps = stored_gap_options(options);
             faces += b::faces(&n).len();
-            gaps.extend(open_gaps(&n, options));
+            // The reply lists the gaps Info lists, with gapsLimited past the work limit. The lines
+            // Close Gaps With Paths adds are searched too, so past the limit it stops with the status
+            // and adds no path.
+            let (open, past) = if close { (open_gaps(&n, options)?, false) } else { listed_gaps(&n, options) };
+            gaps.extend(open);
+            limited |= past;
             changed.put(d, *g, vec![n])?;
         }
         changed.finish(d)?;
         sel.set(targets.iter().copied());
-        Ok((faces, gaps, closed))
+        Ok((faces, gaps, limited, closed))
     })?;
-    Ok(json!({ "ids": ids_json(&targets), "faces": faces, "gaps": gaps_json(&gaps), "closed": closed }))
+    Ok(json!({ "ids": ids_json(&targets), "faces": faces, "gaps": gaps_json(&gaps), "gapsLimited": limited, "closed": closed }))
 }
 
 /// Which parts a Live Paint Bucket click paints besides the one under the pointer.
@@ -1116,11 +1141,15 @@ pub(super) fn lp_info(s: &mut Session, p: &Value) -> Result<Value> {
         .collect();
     let sources = b::sources(n).and_then(|g| g.children()).map(|c| c.len()).unwrap_or(0);
     let options = n.gap_options();
+    // Gap Options opens from this query, so past the gap search's work limit it still answers, with
+    // gapsLimited.
+    let (gaps, limited) = listed_gaps(n, options);
     Ok(json!({
         "faces": faces,
         "edges": edges,
         "sources": sources,
         "gapOptions": gap_options_json(options),
-        "gaps": gaps_json(&open_gaps(n, options)),
+        "gaps": gaps_json(&gaps),
+        "gapsLimited": limited,
     }))
 }

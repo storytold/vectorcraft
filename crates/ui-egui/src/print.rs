@@ -3,7 +3,8 @@
 //! `file.print` with settings sends the engine's print-ready PDF (`file.print` in the engine) to
 //! it, or saves the PDF when asked to (`toFile`, `path`) or when there is no print service; a
 //! PostScript file (`format: "postscript"`, or a `.ps` path) is always saved. `print.printers`
-//! lists the printers.
+//! lists the printers, `print.printerOptions` a printer's driver options (the paper tray, the
+//! media type…), which the print settings keep (`printerOptions`) and the job carries.
 //!
 //! A script run started in the app gets the printers of a service that lets scripts print
 //! ([`PrintService::scripts_may_print`], the desktop's), as names only. The jobs a script prepares
@@ -11,12 +12,14 @@
 //! ([`crate::dialogs::script_run::PRINT_KIND`], [`send_script_prints`]).
 
 use serde_json::{Value, json};
-use vectorcraft_engine::cmd::fileio;
+use vectorcraft_engine::cmd::print::{PreviewArtwork, to_postscript};
 use vectorcraft_engine::script::printing::{PreparedPrint, Printers};
 use vectorcraft_pdf::Media;
+use vectorcraft_render::effects::stroke::STROKE_OUTLINE_LOBES;
 
 use crate::{VectorcraftApp, io};
 
+pub use craft::print::PrinterOption;
 pub use craft::print::ui::Printer;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -36,6 +39,12 @@ pub struct PpdStamp {
     digest: Option<u64>,
 }
 
+impl PpdStamp {
+    pub(crate) fn was_read(&self) -> bool {
+        self.digest.is_some()
+    }
+}
+
 /// Retry failures and check content at most once a second when metadata is unchanged.
 pub(crate) const PPD_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
 
@@ -51,6 +60,16 @@ pub(crate) struct PpdWatch {
 }
 
 impl PpdWatch {
+    #[cfg(test)]
+    pub(crate) fn hold_digest(&mut self, path: &str) -> Option<PpdStamp> {
+        let digest = self.stamp.take()?.digest;
+        let mut stamp = self.stamp(path)?;
+        stamp.digest = digest;
+        self.stamp = Some(stamp.clone());
+        self.checked = Some(PpdInstant::now() + std::time::Duration::from_secs(86_400));
+        Some(stamp)
+    }
+
     pub(crate) fn stamp(&mut self, path: &str) -> Option<PpdStamp> {
         if path.is_empty() {
             self.stamp = None;
@@ -117,6 +136,9 @@ pub struct PrintJob<'a> {
     /// Send the PDF to the printer's own PDF interpreter over its RAW TCP port instead of
     /// spooling it through the platform driver (Windows).
     pub direct_pdf: bool,
+    /// The printer driver's job options (keyword, choice), such as `InputSlot` → `Tray2`: only
+    /// options the printer offers, each with one of its choices ([`checked_options`]).
+    pub options: &'a [(String, String)],
 }
 
 /// Submission callable from the desktop background worker.
@@ -124,6 +146,9 @@ pub type SharedPrintFn = std::sync::Arc<dyn Fn(&PrintJob<'_>) -> Result<String, 
 
 /// Printer discovery callable from a background job.
 pub type SharedPrintersFn = std::sync::Arc<dyn Fn() -> Vec<Printer> + Send + Sync>;
+
+/// Driver-option discovery callable from a background job.
+pub type SharedPrinterOptionsFn = std::sync::Arc<dyn Fn(&str) -> Vec<PrinterOption> + Send + Sync>;
 
 /// The platform's printing ([`crate::Services::print`]).
 pub trait PrintService {
@@ -150,6 +175,18 @@ pub trait PrintService {
     /// `forPrinter`); Windows and the browser's print dialog turn them themselves.
     fn turns_landscape(&self) -> bool {
         true
+    }
+    /// The driver's job options of `printer` (the paper tray, the media type…), each with its
+    /// choices and the printer's current one; none where the platform has no such list (Windows,
+    /// the browser). Reads the system, so call it when the printer changes, not every frame.
+    fn printer_options(&mut self, _printer: &str) -> Vec<PrinterOption> {
+        Vec::new()
+    }
+    fn shared_printer_options(&self) -> Option<SharedPrinterOptionsFn> {
+        None
+    }
+    fn poll_printer_options(&mut self, printer: &str, _fresh: bool) -> PrinterLookup<Vec<PrinterOption>> {
+        PrinterLookup::Ready(self.printer_options(printer))
     }
     /// Whether the print queue makes a job's copies ([`PrintJob::copies`]). Without it, every copy
     /// is in the PDF.
@@ -179,9 +216,12 @@ pub trait PrintService {
 }
 
 /// A driver's paper sizes, or a lookup still running on a worker.
-pub enum Papers {
-    /// The lookup finished; an empty list uses the dialog's sizes.
-    Ready(Vec<Paper>),
+pub type Papers = PrinterLookup<Vec<Paper>>;
+
+/// The result of reading the driver's catalog without waiting on the UI thread.
+pub enum PrinterLookup<T> {
+    /// The lookup finished.
+    Ready(T),
     /// Poll again on a later frame.
     Pending,
 }
@@ -447,6 +487,66 @@ pub fn printers(app: &mut VectorcraftApp) -> Value {
     json!({ "printers": printers, "service": app.services.print.is_some(), "setup": setup })
 }
 
+/// `print.printerOptions`: the driver options of `printer` (default: the system's default printer).
+pub fn printer_options(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
+    let service = app.services.print.as_mut().ok_or("printing isn't available here")?;
+    let name = p.get("printer").and_then(Value::as_str).filter(|n| !n.is_empty()).map(str::to_string);
+    let Some(name) = name.or_else(|| default_printer(service.as_mut())) else {
+        return Ok(json!({ "printer": null, "options": [] }));
+    };
+    let options: Vec<Value> = service.printer_options(&name).iter().map(option_json).collect();
+    Ok(json!({ "printer": name, "options": options }))
+}
+
+/// The system's default printer's name, if the print service names one.
+fn default_printer(service: &mut dyn PrintService) -> Option<String> {
+    marked_default(service.printers())
+}
+
+fn marked_default(list: Vec<Printer>) -> Option<String> {
+    list.into_iter().find(|p| p.default && !p.name.is_empty()).map(|p| p.name)
+}
+
+/// A driver option as automation and the Print dialog read it.
+pub(crate) fn option_json(o: &PrinterOption) -> Value {
+    let choices: Vec<Value> = o.choices.iter().map(|(k, l)| json!({ "choice": k, "label": l })).collect();
+    json!({ "key": o.key, "label": o.label, "group": o.group, "choices": choices, "default": o.default })
+}
+
+/// The driver options a job sends ([`checked_options`]).
+#[derive(Default)]
+pub struct CheckedOptions {
+    /// Each option the printer offers, with its choice (keyword, choice).
+    pub send: Vec<(String, String)>,
+    /// The keywords the printer doesn't offer, left out of the job.
+    pub ignored: Vec<String>,
+}
+
+/// The driver options `chosen` (keyword → choice) that go to a printer offering `offered`: each
+/// option it offers with its choice, and the keywords it doesn't offer, which stay out of the job
+/// (a preset made for another printer). A choice the printer's option doesn't have is refused,
+/// naming the choices it has; an empty choice leaves the option to the printer.
+pub fn checked_options(printer: &str, offered: &[PrinterOption], chosen: &serde_json::Map<String, Value>) -> Result<CheckedOptions, String> {
+    let (mut send, mut ignored) = (Vec::new(), Vec::new());
+    for (key, value) in chosen {
+        let value = value.as_str().ok_or_else(|| format!("printerOptions.{key}: a choice's keyword is text"))?;
+        // An empty choice leaves the option to the printer, whether it offers the option or not.
+        if value.is_empty() {
+            continue;
+        }
+        let Some(option) = offered.iter().find(|o| o.key == *key) else {
+            ignored.push(key.clone());
+            continue;
+        };
+        if !option.choices.iter().any(|(c, _)| c == value) {
+            let choices: Vec<&str> = option.choices.iter().map(|(c, _)| c.as_str()).filter(|c| !c.is_empty()).collect();
+            return Err(format!("{printer} has no choice `{value}` for {key} ({}): {}", option.label, choices.join(", ")));
+        }
+        send.push((key.clone(), value.to_string()));
+    }
+    Ok(CheckedOptions { send, ignored })
+}
+
 /// The printers a script run may print to: the print service's, by name, when it lets scripts
 /// print; `None` otherwise.
 pub fn script_printers(app: &mut VectorcraftApp) -> Option<Printers> {
@@ -620,7 +720,16 @@ fn send_each(submit: &mut dyn FnMut(&PrintJob<'_>) -> Result<String, String>, jo
     let mut notes = Vec::new();
     for (sent, job) in jobs.iter().enumerate() {
         let &PreparedPrint { copies, collate, .. } = job;
-        match submit(&PrintJob { printer: Some(&job.printer), title: &job.title, pdf: &job.pdf, copies, collate, paper: None, direct_pdf: false }) {
+        match submit(&PrintJob {
+            printer: Some(&job.printer),
+            title: &job.title,
+            pdf: &job.pdf,
+            copies,
+            collate,
+            paper: None,
+            direct_pdf: false,
+            options: &[],
+        }) {
             Ok(note) => notes.push(note),
             Err(e) if sent == 0 => return Err(e),
             Err(e) => return Err(format!("{e} ({sent} of {} print jobs were sent)", jobs.len())),
@@ -647,13 +756,17 @@ pub fn is_paper_keyword(k: &str) -> bool {
 /// `file.print` with settings: print the active document with `settings` (over the document's, or
 /// over those of the print preset `preset` names) on `printer` (default: the system's default), or
 /// save the job as a PDF at `path` (else a picked file, the web downloads it) with `toFile`, a
-/// `path` or no print service. A PostScript file
-/// (`format: "postscript"` or a `.ps` path, at `level` with `dataFormat`, flattened with `flattenerPreset`) is saved
-/// the same way.
+/// `path` or no print service. PostScript is saved the same way, with `level`, `dataFormat`, and `flattenerPreset`.
+/// An explicit `format` takes precedence over the path suffix.
 pub fn run(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
+    run_with_preview(app, p, None)
+}
+
+pub(crate) fn run_with_preview(app: &mut VectorcraftApp, p: &Value, preview: Option<&PreviewArtwork>) -> Result<Value, String> {
     let s = |k: &str| p.get(k).and_then(Value::as_str).map(str::to_string);
-    let postscript = s("format").as_deref() == Some("postscript") || s("path").is_some_and(|path| fileio::extension(&path) == "ps");
-    let to_file = p.get("toFile").and_then(Value::as_bool).unwrap_or(false) || s("path").is_some() || postscript;
+    let path = p.get("path").and_then(Value::as_str);
+    let postscript = to_postscript("file.print", p.get("format"), path).map_err(|err| err.to_string())?;
+    let to_file = p.get("toFile").and_then(Value::as_bool).unwrap_or(false) || path.is_some() || postscript;
     let paper = paper_param(p)?;
     let direct_pdf = p.get("directPdf").and_then(Value::as_bool).unwrap_or(false);
     if paper.is_some() && (to_file || direct_pdf || !app.services.print.as_ref().is_some_and(|s| s.applies_paper())) {
@@ -666,23 +779,50 @@ pub fn run(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
             q[k] = v.clone();
         }
     }
+    // `printerOptions` beside the settings: over the settings' own, for this job.
+    match p.get("printerOptions") {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(over)) => {
+            // Only a missing settings or printerOptions is made: any other value is refused, not replaced.
+            match q.get("settings") {
+                None => q["settings"] = json!({}),
+                Some(Value::Object(_)) => {}
+                Some(_) => return Err("settings must be an object".into()),
+            }
+            match q["settings"].get("printerOptions") {
+                None | Some(Value::Null) => q["settings"]["printerOptions"] = json!({}),
+                Some(Value::Object(_)) => {}
+                Some(_) => return Err("settings.printerOptions must be an object: {InputSlot: \"Tray2\", …}".into()),
+            }
+            for (k, v) in over {
+                q["settings"]["printerOptions"][k] = v.clone();
+            }
+        }
+        Some(_) => return Err("printerOptions must be an object: {InputSlot: \"Tray2\", …}".into()),
+    }
     if postscript {
         // The path is taken off before the engine runs: it can't tell the format from it.
         q["format"] = json!("postscript");
     }
     if to_file || app.services.print.is_none() {
-        if let Some(path) = s("path") {
-            q["path"] = json!(path);
-        }
-        return io::run_to_file(app, "file.print", if postscript { "ps" } else { "pdf" }, q, move |app, path, mut v| {
-            io::report_saved(app, &path, &v);
-            if !to_file {
-                app.ui.status.push_str(" (printing isn't available here: the job was saved as a PDF)");
-            }
-            v["path"] = json!(path);
-            v["printed"] = json!(false);
-            Ok(v)
-        });
+        return io::export::write_output(
+            app,
+            "file.print",
+            if postscript { "ps" } else { "pdf" },
+            q,
+            path.map(str::to_owned),
+            preview,
+            move |app, path, mut v| {
+                let mut status = io::save::saved_status(&path, &v);
+                if !to_file {
+                    status.push_str(" (printing isn't available here: the job was saved as a PDF)");
+                }
+                io::show_with_notes(app, status, io::notes_of(&v));
+                v["path"] = json!(path);
+                v["printed"] = json!(false);
+                Ok(v)
+            },
+        );
     }
     if app.services.print.as_ref().is_some_and(|s| !s.turns_landscape()) {
         q["forPrinter"] = json!(true);
@@ -691,7 +831,11 @@ pub fn run(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     if !direct_pdf && app.services.print.as_ref().is_some_and(|s| s.makes_copies()) {
         q["spoolerCopies"] = json!(true);
     }
-    let mut v = app.session.execute("file.print", &q).map_err(|e| e.to_string())?;
+    let mut v = match preview {
+        Some(preview) => app.session.execute_print_preview(&q, preview),
+        None => app.session.execute("file.print", &q),
+    }
+    .map_err(|e| e.to_string())?;
     // A job past `maxPages` is not composed: the reply is `{pages, format}` and nothing is sent.
     if q.get("maxPages").is_some() && v.get("dataBase64").is_none() {
         return Ok(v);
@@ -701,8 +845,28 @@ pub fn run(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     let copies = v.get("copies").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).unwrap_or(1);
     let collate = v.get("collate").and_then(Value::as_bool).unwrap_or(true);
     let title = app.session.active().map(|d| d.title()).unwrap_or_default();
-    let printer = s("printer").filter(|n| !n.is_empty());
+    let mut printer = s("printer").filter(|n| !n.is_empty());
+    let warnings = io::notes_of(&v);
     let service = app.services.print.as_mut().ok_or("no print service")?;
+    // The driver options go to the queue as the printer offers them.
+    let mut chosen = v.as_object_mut().and_then(|o| o.remove("printerOptions")).and_then(|o| o.as_object().cloned()).unwrap_or_default();
+    chosen.retain(|_, value| value.as_str() != Some(""));
+    let shared_options = service.shared_printer_options();
+    let shared_printers = service.shared_printers();
+    let checked = if chosen.is_empty() || shared_options.is_some() {
+        Default::default()
+    } else {
+        // The job goes to the printer the options were checked for, even if the default changes before it's sent.
+        // A service that names no printers (the browser) has no options to check them against: it prints without them.
+        let listed = if printer.is_none() { service.printers() } else { Vec::new() };
+        let unnamed = printer.is_none() && listed.is_empty();
+        printer = printer.or_else(|| marked_default(listed));
+        match printer.as_deref() {
+            Some(name) => checked_options(name, &service.printer_options(name), &chosen)?,
+            None if unnamed => checked_options("", &[], &chosen)?,
+            None => return Err("Choose a printer before applying driver options.".into()),
+        }
+    };
     if let Some(submit) = service.shared_print() {
         let pending_printer = printer.clone();
         let label = format!("Printing {title}");
@@ -713,15 +877,38 @@ pub fn run(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
             label,
             None,
             move |_| {
-                submit(&PrintJob { printer: printer.as_deref(), title: &title, pdf: &pdf, copies, collate, paper: paper.as_deref(), direct_pdf })
-                    .map(|note| json!({ "note": note, "printer": printer }))
+                let (printer, checked) = match shared_options.filter(|_| !chosen.is_empty()) {
+                    Some(list) => {
+                        let name = printer
+                            .or_else(|| shared_printers.and_then(|list| marked_default(list())))
+                            .ok_or("Choose a printer before applying driver options.")?;
+                        let checked = checked_options(&name, &list(&name), &chosen)?;
+                        (Some(name), checked)
+                    }
+                    None => (printer, checked),
+                };
+                let note = submit(&PrintJob {
+                    printer: printer.as_deref(),
+                    title: &title,
+                    pdf: &pdf,
+                    copies,
+                    collate,
+                    paper: paper.as_deref(),
+                    direct_pdf,
+                    options: &checked.send,
+                })?;
+                let mut receipt = json!({"note": note, "printer": printer, "printed": true});
+                record_options(&mut receipt, &checked);
+                Ok(receipt)
             },
             move |app, result| {
-                let receipt = result.inspect_err(|e| {
+                let mut receipt = result.inspect_err(|e| {
                     crate::background::show_print_failure(app, |app| show_failure(app, format!("{failed}: {e}")));
                 })?;
-                app.status(receipt.get("note").and_then(Value::as_str).unwrap_or_default());
-                Ok(json!({ "printer": receipt["printer"], "printed": true }))
+                let note = receipt.as_object_mut().and_then(|fields| fields.remove("note"));
+                let ignored = receipt["ignoredPrinterOptions"].as_array().into_iter().flatten().filter_map(Value::as_str);
+                show_printed(app, option_status(note.as_ref().and_then(Value::as_str).unwrap_or_default(), ignored), warnings);
+                Ok(receipt)
             },
         )?;
         if pending.get("background").and_then(Value::as_bool) == Some(true) {
@@ -737,12 +924,84 @@ pub fn run(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
         }
         return Ok(v);
     }
-    let done =
-        service.print(&PrintJob { printer: printer.as_deref(), title: &title, pdf: &pdf, copies, collate, paper: paper.as_deref(), direct_pdf })?;
-    app.status(done);
+    let done = service.print(&PrintJob {
+        printer: printer.as_deref(),
+        title: &title,
+        pdf: &pdf,
+        copies,
+        collate,
+        paper: paper.as_deref(),
+        direct_pdf,
+        options: &checked.send,
+    })?;
+    show_printed(app, option_status(&done, checked.ignored.iter().map(String::as_str)), warnings);
+    record_options(&mut v, &checked);
     v["printer"] = json!(printer);
     v["printed"] = json!(true);
     Ok(v)
+}
+
+fn record_options(receipt: &mut Value, checked: &CheckedOptions) {
+    if !checked.send.is_empty() {
+        receipt["printerOptions"] = Value::Object(checked.send.iter().map(|(key, choice)| (key.clone(), json!(choice))).collect());
+    }
+    if !checked.ignored.is_empty() {
+        receipt["ignoredPrinterOptions"] = json!(checked.ignored);
+    }
+}
+
+/// The status line for a sent job: its `note`, or the driver options the printer doesn't offer, which it printed without.
+fn option_status<'a>(note: &str, ignored: impl Iterator<Item = &'a str>) -> String {
+    let names = ignored.collect::<Vec<_>>().join(", ");
+    if names.is_empty() { note.to_string() } else { format!("Printed without the printer options it doesn't offer: {names}") }
+}
+
+pub(crate) fn show_printed(app: &mut VectorcraftApp, mut status: String, mut warnings: Vec<String>) {
+    let Some(first) = warnings.first() else {
+        app.status(status);
+        return;
+    };
+    let receipt = warnings.iter().any(|warning| warning == STROKE_OUTLINE_LOBES).then(|| status.clone());
+    let mut parts = vec![status.clone(), first.clone()];
+    status.push_str(" — ");
+    status.push_str(first);
+    if let Some(receipt) = receipt {
+        if first != STROKE_OUTLINE_LOBES {
+            status.push_str(" — ");
+            status.push_str(STROKE_OUTLINE_LOBES);
+            parts.push(STROKE_OUTLINE_LOBES.into());
+        }
+        warnings.insert(0, receipt);
+    }
+    let tracked = std::mem::take(&mut app.ui.script_print_failure_notes)
+        .into_iter()
+        .filter_map(|(failure, index)| {
+            let note = app.ui.status_notes.as_ref()?.1.get(index)?.clone();
+            let index = warnings.len();
+            warnings.push(note);
+            Some((failure, index))
+        })
+        .collect();
+    io::show_with_notes(app, status, warnings);
+    app.ui.status_print_parts = Some((app.ui.status.clone(), parts));
+    app.ui.script_print_failure_notes = tracked;
+}
+
+#[cfg(test)]
+#[test]
+fn print_receipt_shows_the_final_outline_warning() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    let receipt = "Sent to Office Laser";
+    let other = "Art is larger than the imageable area";
+    show_printed(&mut app, receipt.into(), vec![]);
+    assert_eq!(app.ui.status, receipt);
+    assert!(app.ui.status_notes.is_none());
+
+    show_printed(&mut app, receipt.into(), vec![other.into(), STROKE_OUTLINE_LOBES.into()]);
+    assert!(app.ui.status.starts_with(receipt));
+    assert!(app.ui.status.contains(STROKE_OUTLINE_LOBES));
+    let (_, notes) = app.ui.status_notes.unwrap();
+    assert_eq!(notes, [receipt, other, STROKE_OUTLINE_LOBES]);
 }
 
 /// Shows `failure` in the status bar and keeps the current hover notes or previously tracked script failures.
@@ -772,6 +1031,18 @@ fn show_with_kept_notes(app: &mut VectorcraftApp, status: String, notes: Vec<Str
 #[cfg(test)]
 mod ppd_watch_tests {
     use super::*;
+
+    #[test]
+    fn print_warnings_keep_pending_script_failures() {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        let failure = format!("{SCRIPT_PRINT_FAILED}: printer busy");
+        io::show_with_notes(&mut app, failure.clone(), vec![failure.clone()]);
+        app.ui.script_print_failure_notes.push((4, 0));
+        let warning = "One linked image printed from its preview".to_string();
+        show_printed(&mut app, "Printed".into(), vec![warning.clone()]);
+        assert_eq!(app.ui.status_notes.unwrap().1, vec![warning, failure]);
+        assert_eq!(app.ui.script_print_failure_notes, vec![(4, 1)]);
+    }
 
     #[test]
     fn ppd_retries_only_after_the_interval() {

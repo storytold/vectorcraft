@@ -1,5 +1,5 @@
 use super::error::{EngineError, Result};
-use super::history::{History, HistoryEntry};
+use super::history::{History, HistoryEntry, Holds, TransformAgain};
 use super::interaction::{Interaction, LastTransform, UndoGroup};
 use super::{Arc, Document, NodeId, NodeKind, Paint, Selection, Value, cmd, file_access};
 
@@ -12,6 +12,23 @@ pub(crate) struct IsolationChanges {
     choice: Option<NodeId>,
     /// The explicit choice in force when an edit most recently ended isolation.
     edit_choice: u64,
+}
+
+/// A repeatable Select command and the selection it used as its reference.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LastSelectionCommand {
+    pub command: String,
+    pub params: Value,
+    pub objects: Vec<NodeId>,
+    pub target: Option<NodeId>,
+    /// Undo or Redo can restore this layer target.
+    pub(crate) undone_target: Option<NodeId>,
+    pub type_paths: bool,
+    /// The object a Select Same command took its reference from, when it had one.
+    pub reference: Option<NodeId>,
+    /// The active Appearance row's index, the object whose stack it indexes, and that whole stack (a
+    /// selected type path's own stack while type paths are selected).
+    pub appearance_item: Option<(usize, NodeId, Vec<vectorcraft_doc::AppearanceItem>)>,
 }
 
 /// A document's window as the desktop app shows it ([`crate::Session::window_views`]).
@@ -30,15 +47,23 @@ pub struct WindowView {
     /// View › Screen Mode: 0 Normal, 1 Full Screen Mode with Menu Bar, 2 Full Screen Mode, 3
     /// Presentation Mode (`view.screenMode`).
     pub screen_mode: u8,
+    /// The document's canvas, whose kind sets the zoom range ([`Self::camera_range`]).
+    pub canvas: vectorcraft_doc::CanvasKind,
 }
 
 impl WindowView {
-    /// The physical camera scale stays within these limits.
-    pub const ZOOM_RANGE: (f64, f64) = (0.0313, 640.0);
+    /// The physical camera scale of a standard canvas stays within these limits.
+    pub const ZOOM_RANGE: (f64, f64) = vectorcraft_doc::canvas::ZOOM_STANDARD;
+
+    /// The physical camera scale's limits for this window's canvas: [`Self::ZOOM_RANGE`] for a
+    /// standard canvas, wider for an infinite one.
+    pub fn camera_range(&self) -> (f64, f64) {
+        self.canvas.zoom_range()
+    }
 
     /// `zoom_range` returns this window's allowed displayed zoom ratios.
     pub fn zoom_range(&self) -> (f64, f64) {
-        let (min, max) = Self::ZOOM_RANGE;
+        let (min, max) = self.camera_range();
         (min / self.zoom_baseline, max / self.zoom_baseline)
     }
 
@@ -108,8 +133,6 @@ pub struct DocState {
     /// The forms Start Global Edit compared the selected object with
     /// ([`cmd::globaledit::FormCache`]). Not saved, not undoable.
     pub(crate) global_edit_forms: cmd::globaledit::FormCache,
-    /// What leaving symbol editing mode goes back to ([`cmd::symboledit`]).
-    pub(crate) symbol_edit_return: cmd::symboledit::Return,
     pub interaction: Option<Interaction>,
     /// Edits made while this is open are one undo step (a scrubbed numeric field).
     pub undo_group: Option<UndoGroup>,
@@ -121,12 +144,19 @@ pub struct DocState {
     /// `corners` when it scales; a drag keeps the params of its last preview with the values that
     /// preview noted ([`Session::note_journal`]).
     pub last_transform: Option<LastTransform>,
-    /// What Select → Reselect repeats: the last selection command, its params and the objects
-    /// selected when it ran (a Same command's reference objects).
-    pub last_selection_cmd: Option<(String, Value, Vec<NodeId>)>,
+    /// The current history state's repeat value, saved when a history move preserves the live
+    /// value or when a transform updates the live value without a history edit. `None` uses the
+    /// live value ([`crate::history::TransformAgain::at`]).
+    pub(crate) history_transform_again: Option<TransformAgain>,
+    /// The last captured live repeat, shared by consecutive history entries.
+    cached_transform_again: TransformAgain,
+    /// What Select → Reselect repeats, including the selection modes used by the reference.
+    pub last_selection_cmd: Option<LastSelectionCommand>,
     /// The saved selection last recalled (`select.recall`), which Select → Update Selection
     /// changes. It is not saved with the file, and a recall is not an undo step.
     pub recalled_selection: RecalledSelection,
+    /// Marked dimensions for resize snapping in this open document.
+    pub(crate) snap_size_reference: Option<[f64; 2]>,
     /// Process-unique id of this open document (tab indices shift when tabs close).
     pub uid: u64,
     /// When the document last became the current one: a larger value is more recent
@@ -137,17 +167,22 @@ pub struct DocState {
     /// pasted bitmap) is dropped when this has changed by the time it finishes; edits do not
     /// change it, and a batch that fails puts it back with the document.
     pub reverts: u64,
+    /// Ordering of prepared and successfully remembered screen exports, scoped to this document.
+    pub(crate) exports_started: u64,
+    pub(crate) exports_remembered: u64,
     /// Advances when Undo, Redo or a canceled undo group restores an older document snapshot. The same node ID can name different objects
     /// across that boundary.
     pub history_restores: u64,
+    /// Identity stamps for recorded SVG Source targets, kept through ordinary deletion for Undo.
+    pub(crate) svg_source_targets: std::collections::BTreeMap<NodeId, u64>,
     /// `Weak`s to the selection snapshots of canceled interactions ([`crate::Session::cancel_interaction`]) that
     /// something else held a `Weak` to, also when their previews changed only the tool's paints and left the document
     /// in place, each with the new-art fill and stroke the interaction began with. [`DocState::was_canceled`] tells
     /// whether an interaction is among them. A commit adds nothing. It is not saved.
     canceled_interactions: Vec<(std::sync::Weak<Selection>, Paint, Paint)>,
     /// Advances when a canceled interaction, Exit Symbol Editing Mode taking
-    /// back the entering step, Discard Empty Type taking back the step that made the text, or a command
-    /// that panicked puts back an older document snapshot. A canceled plug-in run advances it
+    /// back the entering step, Discard Empty Type taking back the step that made the text, a failed
+    /// `command.batch`, or a command that panicked puts back an older document snapshot. A canceled plug-in run advances it
     /// when its calls changed the document. A preview advances it when it discards an earlier preview
     /// that allocated node IDs, or fails after discarding an earlier preview's document change.
     /// A command run during a tool interaction advances it when it sets aside a preview that allocated
@@ -260,6 +295,11 @@ pub struct DocState {
     /// The last move of the selected objects that changed nothing else they show ([`Moved`]).
     /// Not saved.
     pub moved: Option<Moved>,
+    /// The object Draw Inside drew into when another document became current, with
+    /// [`crate::Session::draw_mode_picks`] at that moment: Draw Inside comes back on it when this
+    /// document is current again and no drawing mode was picked meanwhile
+    /// ([`crate::Session::resume_draw_inside`]). Not saved.
+    pub(crate) draw_inside_left: Option<(NodeId, u64)>,
 }
 
 /// Objects that hold no face or edge of a Live Paint group that counts with its group
@@ -302,7 +342,7 @@ pub(crate) struct SelectionRecord {
 }
 
 /// Whether `sel` holds selected objects and nothing else: no anchors, segments, key, target,
-/// slices, ruler guides, object of a symbol instance's art or object on a path.
+/// slices, ruler guides, object of a symbol instance's art, object on a path, or type paths.
 pub(crate) fn objects_only(sel: &Selection) -> bool {
     sel.anchors.is_empty()
         && sel.segments.is_empty()
@@ -314,6 +354,7 @@ pub(crate) fn objects_only(sel: &Selection) -> bool {
         && sel.key_anchor.is_none()
         && sel.symbol_part.is_none()
         && sel.on_path_member.is_none()
+        && sel.type_paths.is_empty()
 }
 
 /// How `after` starts with objects of `before` kept in their order: → how many objects of `after`
@@ -374,6 +415,7 @@ struct ArtToFit {
     doc: std::sync::Weak<Document>,
     indices: Vec<usize>,
     outside: (u64, u64, u64),
+    trim: u64,
     any: bool,
 }
 
@@ -552,6 +594,25 @@ impl SameContent {
 }
 
 impl DocState {
+    /// The document on the current history row, before any interaction preview.
+    pub fn history_document(&self) -> &Arc<Document> {
+        self.interaction.as_ref().map_or(&self.doc, |it| &it.doc)
+    }
+
+    pub(crate) fn note_history_restore(&mut self, previous_next_id: u64) {
+        self.history_restores += 1;
+        self.take_freed_svg_source_targets(previous_next_id);
+    }
+
+    /// Take stamps for ordinary IDs freed by restoring an earlier document.
+    pub(crate) fn take_freed_svg_source_targets(&mut self, previous_next_id: u64) -> Vec<(NodeId, u64)> {
+        let next_id = self.doc.peek_next_id();
+        if next_id >= previous_next_id {
+            return Vec::new();
+        }
+        self.svg_source_targets.extract_if(NodeId(next_id)..NodeId(previous_next_id), |_, _| true).collect()
+    }
+
     /// Cached missing links still present and visible in the current art. Geometry-only edits
     /// keep their markers moving with the objects; relinking or embedding drops them immediately.
     pub fn marked_missing_links(&self) -> Vec<NodeId> {
@@ -610,17 +671,22 @@ impl DocState {
             similar_outlines: Default::default(),
             global_edit_support: Default::default(),
             global_edit_forms: Default::default(),
-            symbol_edit_return: Default::default(),
             interaction: None,
             undo_group: None,
             effect_step: None,
             last_transform: None,
+            history_transform_again: None,
+            cached_transform_again: TransformAgain::default(),
             last_selection_cmd: None,
             recalled_selection: RecalledSelection::default(),
+            snap_size_reference: None,
             uid: NEXT_DOC_UID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             activated: 0,
             reverts: 0,
+            exports_started: 0,
+            exports_remembered: 0,
             history_restores: 0,
+            svg_source_targets: Default::default(),
             canceled_interactions: Vec::new(),
             rollbacks: 0,
             opened_as_tab: true,
@@ -658,6 +724,7 @@ impl DocState {
             selection_record: None,
             outside_live_paint: Default::default(),
             moved: None,
+            draw_inside_left: None,
         }
     }
     /// The [`SelectionRecord`] of the selection now: `None` when the document or the selected
@@ -770,9 +837,8 @@ impl DocState {
     /// menu asks on every frame it is open, and measuring builds the solids of 3D effects, so the
     /// answer is kept for this version of the document and those artboards, and a change of the
     /// selection or the view keeps it. It is measured again when what the measure reads outside the
-    /// document changes: the installed plug-ins, whose effects draw art; the installed fonts and the
-    /// hyphenation exceptions, which set the bounds of all type; and the placed files read or let
-    /// go, whose art a Pathfinder effect draws.
+    /// document changes. Those inputs include the installed plug-ins, the fonts and hyphenation
+    /// exceptions, the placed files read or let go, and stroke trimming.
     pub fn any_art_to_fit(&self, indices: &[usize]) -> bool {
         self.any_art_to_fit_with(
             indices,
@@ -783,26 +849,32 @@ impl DocState {
     /// ([`vectorcraft_text::layout_inputs`]) and the placed files' reads
     /// ([`vectorcraft_doc::placed_document::reads_revision`]).
     pub(crate) fn any_art_to_fit_with(&self, indices: &[usize], outside: (u64, u64, u64)) -> bool {
+        let trim = vectorcraft_render::effects::stroke::trim_key();
         // Measuring runs renderer and plug-in code; should it ever ask again while measuring, it
         // is measured without being kept rather than borrowed twice.
         let Ok(mut last) = self.art_to_fit.try_borrow_mut() else {
-            let mut r = vectorcraft_render::Renderer::new();
-            return indices.iter().filter_map(|i| self.doc.artboards.get(*i)).any(|a| !a.locked && r.art_bounds_on(&self.doc, a.rect).is_some());
+            return self.measure_art_to_fit(indices);
         };
         if let Some(k) = last.as_ref()
             && std::ptr::eq(k.doc.as_ptr(), Arc::as_ptr(&self.doc))
             && k.indices == indices
             && k.outside == outside
+            && k.trim == trim
         {
             return k.any;
         }
         #[cfg(test)]
         ART_TO_FIT_MEASURES.with(|c| c.set(c.get() + 1));
+        let any = self.measure_art_to_fit(indices);
+        *last = Some(ArtToFit { doc: Arc::downgrade(&self.doc), indices: indices.to_vec(), outside, trim, any });
+        any
+    }
+    /// [`Self::any_art_to_fit`], measured now, without template sublayers as the fit measures it.
+    fn measure_art_to_fit(&self, indices: &[usize]) -> bool {
         // One renderer measures every artboard: each object once.
         let mut r = vectorcraft_render::Renderer::new();
-        let any = indices.iter().filter_map(|i| self.doc.artboards.get(*i)).any(|a| !a.locked && r.art_bounds_on(&self.doc, a.rect).is_some());
-        *last = Some(ArtToFit { doc: Arc::downgrade(&self.doc), indices: indices.to_vec(), outside, any });
-        any
+        let art = self.doc.without_template_sublayers();
+        indices.iter().filter_map(|i| art.artboards.get(*i)).any(|a| !a.locked && r.art_bounds_on(&art, a.rect).is_some())
     }
     /// Unsaved changes: the document differs from the saved one (selection changes and changes that
     /// are not edits to save don't count, [`DocState::same_content`]).
@@ -854,6 +926,7 @@ impl DocState {
         {
             it.doc = self.doc.clone();
         }
+        self.history.rebind_bookmarks(before.as_ptr(), &self.doc);
         self.unsaved_changes.replaced(before, &self.doc);
     }
     /// The document an undo step brings back for `start`, a document from before: the saved one
@@ -867,12 +940,12 @@ impl DocState {
             let rows = |d: &Document, id| d.node_uncached(id).map(|n| n.appearance.items.len());
             let changed = it.appearance_rows_changed || it.selection.subjects().first().is_some_and(|id| rows(&it.doc, *id) != rows(&self.doc, *id));
             let selection = match self.history.undo.last() {
-                Some(l) if l.selection == it.selection => l.selection.clone(),
+                Some(l) if l.selection == it.selection && l.selection.pen_endpoint.0 == it.selection.pen_endpoint.0 => l.selection.clone(),
                 _ => it.selection,
             };
             let effect = std::mem::replace(&mut self.effect_step, it.effect);
             let baseline = Arc::as_ptr(&it.doc);
-            self.push_undo(it.label, it.doc, selection, Some(it.gradient_marks));
+            self.push_undo(it.label, it.doc, selection, Some(it.gradient_marks), it.suppress_subject);
             if let Some(e) = self.history.undo.last_mut()
                 && Arc::as_ptr(&e.doc) == baseline
                 && e.appearance_item.is_none()
@@ -896,7 +969,7 @@ impl DocState {
                     slot => *slot = Some(paints),
                 }
                 e.recost_paints();
-                self.history.trim();
+                self.trim_history();
             }
             self.revision += 1;
         }
@@ -910,41 +983,114 @@ impl DocState {
             e.recost_paints();
         }
     }
+
+    /// What Transform Again repeats now (`last_transform` and `last_perspective`), as a snapshot
+    /// that undo steps share while it stays the same.
+    pub(crate) fn live_transform_again(&mut self) -> TransformAgain {
+        self.cached_transform_again = self.cached_transform_again.capture(&self.last_transform, &self.last_perspective);
+        self.cached_transform_again.clone()
+    }
+
+    /// Keep `repeat`, which `last_transform` and `last_perspective` now hold, as the snapshot
+    /// [`DocState::live_transform_again`] shares.
+    pub(crate) fn cache_transform_again(&mut self, repeat: TransformAgain) {
+        self.cached_transform_again = repeat;
+    }
+
     /// Record an undo step: `doc` and `selection` as they were before an edit (the document now is
     /// the one after it). In an undo group only the group's first edit records one: the edits
     /// after it extend that step. A new step named after the effect in [`DocState::effect_step`]
-    /// keeps that effect ([`HistoryEntry::effect`]); a step an undo group names keeps none. The step keeps
+    /// keeps that effect ([`HistoryEntry::effect`]); a step an undo group names keeps none. A new
+    /// step with the edit's label and no effect keeps the objects it acted on ([`HistoryEntry::subject`])
+    /// while each later edit of its undo group acts on the same objects. `suppress_subject` skips
+    /// subject inference and clears any subject already kept by the group. The step keeps
     /// `gradient_marks`, the selected gradient stop, midpoint and freeform point from before the edit,
-    /// with default-paint marks taken from the start of the undo group when one is open.
+    /// with default-paint marks taken from the start of the undo group when one is open. It also keeps
+    /// what Transform Again repeats before the edit ([`HistoryEntry::transform_again`]). When it enters
+    /// symbol editing, its original serial identifies the return to the saved redo steps.
     pub(crate) fn push_undo(
         &mut self,
-        mut label: String,
+        label: String,
         doc: Arc<Document>,
         selection: Arc<Selection>,
         mut gradient_marks: Option<crate::cmd::gradient::GradientMarks>,
+        suppress_subject: bool,
     ) {
+        let suppress_subject = suppress_subject || self.effect_step.is_some();
         let mut effect = self.effect_step;
+        let mut group_label = None;
         if let Some(g) = &mut self.undo_group {
             let recorded = |first: &Arc<Document>| self.history.undo.last().is_some_and(|l| Arc::ptr_eq(&l.doc, first));
             if g.first.as_ref().is_some_and(recorded) {
+                // The step names its objects while each edit has the same step name and changes the same objects.
+                if let Some(l) = self.history.undo.last()
+                    && let Some((kept_step, kept, acted)) = &l.subject
+                {
+                    let same = !suppress_subject
+                        && *acted == crate::history::Acted::Changed
+                        && l.selection.objects == selection.objects
+                        && crate::history::step_subject(&label, &doc, &selection, &self.doc, &self.selection)
+                            .is_some_and(|(step, subject, acted)| step == *kept_step && acted == crate::history::Acted::Changed && subject == *kept);
+                    if !same && let Some(l) = self.history.undo.last_mut() {
+                        l.subject = None;
+                    }
+                }
                 self.history.recost_last(&self.doc);
-                self.history.trim();
+                self.trim_history();
                 return;
             }
             g.first = Some(doc.clone());
             let edit_marks = gradient_marks.unwrap_or(crate::cmd::gradient::GradientMarks::new(None, None, None));
             gradient_marks = Some(edit_marks.with_group_defaults(g.gradient_marks));
             if let Some(l) = &g.label {
-                label = l.clone();
+                group_label = Some(l.clone());
                 effect = None;
             }
         }
-        let mut e = HistoryEntry::kept(label, doc, selection, &self.doc);
+        let subject = if !suppress_subject && group_label.as_ref().is_none_or(|name| name == &label) {
+            crate::history::step_subject(&label, &doc, &selection, &self.doc, &self.selection)
+        } else {
+            None
+        };
+        let mut e = HistoryEntry::kept(group_label.unwrap_or(label), doc, selection, &self.doc);
+        let back = &mut self.history.symbol_edit_return;
+        if back.entry.is_none() && self.doc.symbol_edit.is_some() && back.before.as_ref().is_some_and(|before| Arc::ptr_eq(before, &e.doc)) {
+            back.entry = Some(e.serial());
+        }
         e.effect = effect.filter(|id| crate::history::effect_step_label(id) == Some(e.label.as_str()));
+        // A step named after an effect (Distort & Transform › Transform) keeps the effect's name.
+        e.subject = subject.filter(|_| e.effect.is_none());
         e.gradient_marks = gradient_marks;
-        self.history.undo.push(e);
-        self.history.clear_redo();
-        self.history.trim();
+        e.transform_again = TransformAgain::at(self);
+        self.history.push_undo(e);
+        self.clear_redo();
+        self.trim_history();
+    }
+
+    /// Clears the redo steps and the Reselect target they could restore, which an open undo group keeps for a
+    /// cancel.
+    pub(crate) fn clear_redo(&mut self) {
+        let group_redo = self.undo_group.as_mut().map(|group| {
+            group.redo.retain(|e| !e.group_redo);
+            group.earlier_redo.append(&mut group.redo);
+            &mut group.redo
+        });
+        self.history.clear_redo(group_redo);
+        if let Some(last) = &mut self.last_selection_cmd
+            && let Some(target) = last.undone_target.take()
+            && let Some(group) = &mut self.undo_group
+        {
+            group.undone_target = Some(target);
+        }
+    }
+    /// Lets steps go while the history is over its step limit or memory budget, and the bookmarks
+    /// on states that nothing keeps within reach ([`crate::history::Holds`]).
+    pub fn trim_history(&mut self) {
+        self.history.trim(Holds::new(&self.doc, self.interaction.as_ref(), self.undo_group.as_ref()));
+    }
+    /// Removes the bookmarks on states that nothing keeps within reach ([`crate::history::Holds`]).
+    pub(crate) fn prune_bookmarks(&mut self) {
+        self.history.prune_bookmarks(Holds::new(&self.doc, self.interaction.as_ref(), self.undo_group.as_ref()));
     }
     /// Whether the interaction whose selection snapshot `selection` points to was canceled. Only an interaction
     /// whose snapshot something held a `Weak` to when a later interaction was canceled is still known.
@@ -978,8 +1124,12 @@ impl DocState {
             if !Arc::ptr_eq(&self.doc, &it.doc) {
                 self.rollbacks += 1;
             }
+            let previous_next_id = self.doc.peek_next_id();
             self.doc = it.doc;
+            self.take_freed_svg_source_targets(previous_next_id);
             self.selection = Arc::unwrap_or_clone(it.selection);
+            // A patch beneath the interaction may have removed objects it had selected.
+            self.selection.prune(&self.doc);
             self.sync_new_art();
             cmd::globaledit::follow_history(self);
             self.active_layer = it.active_layer;
@@ -987,6 +1137,7 @@ impl DocState {
             self.variables_highlight = it.variables_highlight;
             self.isolation = it.isolation;
             self.isolation_changes = it.isolation_changes;
+            self.leave_isolation_if_gone();
             self.revision += 1;
         }
     }
@@ -1092,34 +1243,42 @@ impl DocState {
     /// on. The selection and the document get the new art; the document's changes in place, so a
     /// selection change doesn't replace the document.
     pub(crate) fn protect_locked_artboards(&mut self, was: &[NodeId], old: &std::collections::HashSet<NodeId>, before: Option<&Document>) {
-        let new_art: std::collections::HashSet<NodeId> = {
-            let (doc, locks) = (&self.doc, self.doc.locked_artboards());
-            if locks.is_empty() {
-                Default::default()
-            } else {
-                // `was` and `old` name the objects of the document they were selected in.
-                let then = before.unwrap_or(doc);
-                let was: std::collections::HashSet<NodeId> =
-                    was.iter().filter_map(|o| then.layer_object(*o)).map(|n| n.id).filter(|o| old.contains(o)).collect();
-                let selected: Vec<(NodeId, &vectorcraft_doc::Node)> =
-                    self.selection.objects.iter().filter_map(|o| doc.layer_object(*o).map(|n| (*o, n))).collect();
-                // One walk of the document before the edit finds where the selected objects were;
-                // the objects the edit made aren't in it.
-                let paths = before.filter(|_| !selected.is_empty()).map(|b| b.index_paths(selected.iter().flat_map(|(o, n)| [*o, n.id])));
-                let new = |o: NodeId, object: NodeId| {
-                    was.contains(&object)
-                        || before.zip(paths.as_ref()).is_some_and(|(b, p)| {
-                            !p.contains_key(&object) || p.get(&o).and_then(|p| b.layer_object_at(p)).is_some_and(|n| was.contains(&n.id))
-                        })
-                };
-                selected.into_iter().filter(|(o, n)| new(*o, n.id) && locks.overlaps(n)).map(|(_, n)| n.id).collect()
-            }
-        };
+        let new_art = self.new_art_on_locked_artboards(&self.doc.locked_artboards(), &self.selection.objects, was, old, before);
         if new_art != *self.selection.new_art {
             self.selection.new_art = Arc::new(new_art);
         }
         self.sync_new_art();
         self.selection.deselect_on_locked_artboards(&self.doc);
+    }
+
+    /// The layer objects that stay editable as new art in `selected`, without changing the
+    /// selection or the document. The caller can reuse `locks` to filter the other objects.
+    pub(crate) fn new_art_on_locked_artboards(
+        &self,
+        locks: &vectorcraft_doc::LockedArtboards<'_>,
+        selected: &[NodeId],
+        was: &[NodeId],
+        old: &std::collections::HashSet<NodeId>,
+        before: Option<&Document>,
+    ) -> std::collections::HashSet<NodeId> {
+        if locks.is_empty() || (before.is_none() && old.is_empty()) {
+            return Default::default();
+        }
+        // `was` and `old` name the objects of the document they were selected in.
+        let then = before.unwrap_or(&self.doc);
+        let was: std::collections::HashSet<NodeId> =
+            was.iter().filter_map(|o| then.layer_object(*o)).map(|n| n.id).filter(|o| old.contains(o)).collect();
+        let selected: Vec<(NodeId, &vectorcraft_doc::Node)> = selected.iter().filter_map(|o| self.doc.layer_object(*o).map(|n| (*o, n))).collect();
+        // One walk of the document before the edit finds where the selected objects were;
+        // the objects the edit made aren't in it.
+        let paths = before.filter(|_| !selected.is_empty()).map(|b| b.index_paths(selected.iter().flat_map(|(o, n)| [*o, n.id])));
+        let new = |o: NodeId, object: NodeId| {
+            was.contains(&object)
+                || before.zip(paths.as_ref()).is_some_and(|(b, p)| {
+                    !p.contains_key(&object) || p.get(&o).and_then(|p| b.layer_object_at(p)).is_some_and(|n| was.contains(&n.id))
+                })
+        };
+        selected.into_iter().filter(|(o, n)| new(*o, n.id) && locks.overlaps(n)).map(|(_, n)| n.id).collect()
     }
     /// Give the document the selection's new art ([`Selection::new_art`]), less the objects the
     /// selection no longer holds: after Undo, Redo or a failed batch brings back a document and
@@ -1137,6 +1296,28 @@ impl DocState {
             self.doc.new_art.set(self.selection.new_art.clone());
         }
     }
+
+    /// A saved selection can hold new art on a locked artboard. Apply that exemption before
+    /// checking editability. A layer target survives the loss of its selected art.
+    pub(crate) fn filter_restored_selection(&mut self) {
+        self.sync_new_art();
+        let target = self.selection.target.filter(|&id| self.doc.is_editable(id));
+        self.selection.deselect_uneditable(&self.doc);
+        self.selection.target = target.filter(|&id| self.selection.target == Some(id) || self.doc.node(id).is_some_and(|n| n.is_layer()));
+        self.sync_new_art();
+    }
+
+    /// A change in object picks makes the last object's layer current.
+    pub(crate) fn follow_selection_layer(&mut self, before: &[NodeId]) {
+        if self.selection.objects != before
+            && let Some(layer) = self.selection.objects.last().and_then(|id| self.doc.layer_containing(*id)).filter(|l| self.doc.is_editable(*l))
+            && self.active_layer != Some(layer)
+        {
+            self.active_layer = Some(layer);
+            self.layer_rows.clear();
+        }
+    }
+
     pub fn title(&self) -> String {
         let name = self
             .path

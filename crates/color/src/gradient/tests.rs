@@ -1,4 +1,5 @@
 use super::*;
+use crate::tests::in_prophoto;
 
 #[test]
 fn sample_endpoints_and_mid() {
@@ -7,6 +8,312 @@ fn sample_endpoints_and_mid() {
     assert_eq!(g.sample(1.0).0.to_hex(), "#000000");
     let mid = g.sample(0.5).0.to_rgb()[0];
     assert!((mid - 0.5).abs() < 1e-5);
+}
+
+/// A linear gradient from `a` to `b`, linked to the swatches "First" and "Second".
+fn two_swatches(a: Color, b: Color) -> Gradient {
+    let stop = |c, name: &str, at| GradientStop { swatch: Some(name.into()), ..GradientStop::new(at, c) };
+    Gradient::new(GradientKind::Linear, vec![stop(a, "First", 0.0), stop(b, "Second", 1.0)])
+}
+
+/// The largest difference between two colors' channels.
+fn apart<const N: usize>(a: [f32; N], b: [f32; N]) -> f32 {
+    a.into_iter().zip(b).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max)
+}
+
+#[test]
+fn two_spot_inks_multiply_what_they_let_through() {
+    let orange = [1.0, 0.3, 0.0];
+    let g = two_swatches(Color::rgb(orange[0], orange[1], orange[2]), Color::BLACK);
+    let mixed = g.with_spot_mixes(|_| Some(Color::BLACK), SpotMix::Color).unwrap();
+    for v in [0.0, 0.1, 0.25, 0.5, 0.8, 1.0] {
+        // Orange at tint 1 - v, under black at tint v.
+        let want = orange.map(|c| (1.0 - (1.0 - c) * (1.0 - v)) * (1.0 - v));
+        let got = mixed.sample(v).0.to_rgb();
+        assert!(apart(got, want) < 1.0 / 255.0, "at {v}: {got:?} against {want:?}");
+    }
+    assert!(mixed.stops.len() <= 2 + 63, "{} stops", mixed.stops.len());
+    assert_eq!((&mixed.stops[0].swatch, &mixed.stops[mixed.stops.len() - 1]), (&g.stops[0].swatch, &g.stops[1]), "the ends stay linked");
+    assert_eq!(mixed.with_spot_mixes(|_| Some(Color::BLACK), SpotMix::Color), None, "a mixed gradient has no two inks side by side");
+}
+
+#[test]
+fn spot_mixes_follow_the_clamped_midpoint() {
+    let mut g = two_swatches(Color::rgb(1.0, 0.3, 0.0), Color::BLACK);
+    let half = g.with_spot_mixes(|_| Some(Color::BLACK), SpotMix::Color).unwrap().sample(0.5).0.to_rgb();
+    for midpoint in [0.0, 1.0, -0.5] {
+        g.stops[0].midpoint = midpoint;
+        let mixed = g.with_spot_mixes(|_| Some(Color::BLACK), SpotMix::Color).unwrap();
+        assert!(mixed.stops.len() > 2, "midpoint {midpoint}: no stops were added");
+        assert!(mixed.stops.windows(2).all(|w| w[0].offset < w[1].offset), "midpoint {midpoint}: stops are out of order");
+        let got = mixed.sample(midpoint.clamp(0.01, 0.99)).0.to_rgb();
+        assert!(apart(got, half) < 0.01, "midpoint {midpoint}: {got:?} against {half:?}");
+    }
+}
+
+/// CMYK stops overlap ink by ink, their process plates mix evenly beside the spot inks, and the
+/// opacity mixes evenly through the midpoint.
+#[test]
+fn two_spot_inks_overlap_in_cmyk_beside_their_process_plates() {
+    let mut g = two_swatches(Color::cmyk(0.0, 1.0, 0.0, 0.4), Color::cmyk(0.0, 0.5, 1.0, 0.6));
+    g.stops[0].plates = Some([0.0, 0.0, 0.0, 0.4]);
+    g.stops[1].plates = Some([0.0, 0.0, 0.0, 0.6]);
+    (g.stops[0].midpoint, g.stops[1].opacity) = (0.25, 0.0);
+    let (color, opacity) = g.with_spot_mixes(|_| Some(Color::BLACK), SpotMix::Color).unwrap().sample_keep_model(0.25);
+    let want = [0.0, 1.0 - 0.5 * 0.75, 0.5, 0.5];
+    assert!(apart(color.to_cmyk(), want) < 1.0 / 255.0, "{color:?} against {want:?}");
+    assert!((opacity - 0.5).abs() < 0.01, "{opacity}");
+}
+
+/// A full process plate hides the spot ink over it at the stop; between the stops, where the plate
+/// fades, the ink shows at its tint.
+#[test]
+fn a_spot_ink_under_a_full_process_plate_shows_as_the_plate_fades() {
+    // Half a tint of 80% magenta, printed with the whole magenta plate, to a yellow ink.
+    let mut g = two_swatches(Color::cmyk(0.0, 1.0, 0.0, 0.0), Color::cmyk(0.0, 0.0, 1.0, 0.0));
+    g.stops[0].plates = Some([0.0, 1.0, 0.0, 0.0]);
+    g.stops[0].tint = 0.5;
+    let ink = |name: &str| Some(if name == "First" { Color::cmyk(0.0, 0.8, 0.0, 0.0) } else { Color::cmyk(0.0, 0.0, 1.0, 0.0) });
+    let middle = g.with_spot_mixes(ink, SpotMix::Color).unwrap().sample_keep_model(0.5).0;
+    let want = [0.0, 1.0 - 0.5 * (1.0 - 0.4 * 0.5), 0.5, 0.0];
+    assert!(apart(middle.to_cmyk(), want) < 1.0 / 255.0, "{middle:?} against {want:?}");
+}
+
+/// The proof applies the process plates and paper to the overlapping spot inks once.
+#[test]
+fn two_spot_inks_overlap_on_a_proofs_plates_and_paper() {
+    // Paper lets 90% of the light through and full black 50%.
+    let proof = |[_, _, _, k]: [f32; 4]| [0.9 - 0.4 * k; 3];
+    let middle = |plates| {
+        let mut g = two_swatches(Color::rgb(0.9, 0.45, 0.0), Color::rgb(0.45, 0.45, 0.45));
+        if plates {
+            // The same inks over all of the black.
+            g = two_swatches(Color::rgb(0.5, 0.25, 0.0), Color::rgb(0.25, 0.25, 0.25));
+            g.stops.iter_mut().for_each(|s| s.plates = Some([0.0, 0.0, 0.0, 1.0]));
+        }
+        g.with_spot_mixes(|_| Some(Color::BLACK), SpotMix::Proof(&proof)).unwrap().sample(0.5).0.to_rgb()
+    };
+    // Half of (1, 0.5, 0) under half of (0.5, 0.5, 0.5).
+    let ink = [0.75, 0.75 * 0.75, 0.5 * 0.75];
+    for (plates, under) in [(false, 0.9), (true, 0.5)] {
+        let (got, want) = (middle(plates), ink.map(|c| c * under));
+        assert!(apart(got, want) < 1.0 / 255.0, "plates {plates}: {got:?} against {want:?}");
+    }
+}
+
+#[test]
+fn proof_converts_process_plates_after_mixing_their_amounts() {
+    let proof = |[_, _, _, k]: [f32; 4]| [0.9 - 0.4 * k * k; 3];
+    let mut g = two_swatches(Color::rgb(0.9, 0.45, 0.0), Color::rgb(0.25, 0.25, 0.25));
+    g.stops[1].plates = Some([0.0, 0.0, 0.0, 1.0]);
+
+    let got = g.with_spot_mixes(|_| Some(Color::BLACK), SpotMix::Proof(&proof)).unwrap().sample(0.5).0.to_rgb();
+    let [under, ..] = proof([0.0, 0.0, 0.0, 0.5]);
+    // Half of (1, 0.5, 0) under half of (0.5, 0.5, 0.5) over the proof of half black.
+    let want = [0.75, 0.75 * 0.75, 0.5 * 0.75].map(|c| c * under);
+    assert!(apart(got, want) < 1.0 / 255.0, "{got:?} against {want:?}");
+}
+
+#[test]
+fn proof_reveals_a_hidden_spot_ink_at_its_display_rgb_tint() {
+    let ink = Color::cmyk(1.0, 1.0, 1.0, 1.0);
+    let tint = ink.to_rgb().map(|s| 1.0 - 0.5 * (1.0 - s));
+    let tolerance = 1.0 / 255.0;
+    assert!(apart(tint, ink.tinted(0.5).to_rgb()) > tolerance);
+
+    let proof = |[_, _, _, k]: [f32; 4]| [1.0 - k; 3];
+    let mut g = two_swatches(Color::BLACK, Color::WHITE);
+    g.stops[0].plates = Some([0.0, 0.0, 0.0, 1.0]);
+    g.stops[0].tint = 0.5;
+    let inks = |name: &str| Some(if name == "First" { ink } else { Color::WHITE });
+    let got = g.with_spot_mixes(inks, SpotMix::Proof(&proof)).unwrap().sample(0.5).0.to_rgb();
+    // Half of the tinted spot ink prints over the proof of half black.
+    let want = tint.map(|s| 0.5 * (1.0 - 0.5 * (1.0 - s)));
+    assert!(apart(got, want) < tolerance, "{got:?} against {want:?}");
+}
+
+/// A piece cut for ink planes starts and ends with the amounts of ink the gradient has there.
+#[test]
+fn a_span_in_inks_keeps_the_inks_at_its_ends() {
+    let stop = |at, m, k| GradientStop::new(at, Color::cmyk(0.0, m, 0.0, k));
+    let mut g = Gradient::new(GradientKind::Linear, vec![stop(0.0, 1.0, 0.0), stop(1.0, 0.0, 1.0)]);
+    let ends = |s: Gradient| (s.stops[0].color, s.stops[s.stops.len() - 1].color);
+    let (from, to) = ends(g.span_in_inks(0.75, 0.25));
+    assert_eq!((from, to), (Color::cmyk(0.0, 0.25, 0.0, 0.75), Color::cmyk(0.0, 0.75, 0.0, 0.25)));
+    g.method = GradientMethod::Perceptual;
+    assert_eq!(g.span_in_inks(0.25, 0.75), g.span(0.25, 0.75), "a Perceptual gradient mixes in display colors");
+}
+
+/// An off-center midpoint keeps the amounts of ink too, whether the piece starts there, ends there
+/// or runs past it.
+#[test]
+fn a_span_in_inks_keeps_the_inks_at_a_midpoint() {
+    let cmyk = |m, k| Color::cmyk(0.0, m, 0.0, k);
+    for [a, half, b] in [[cmyk(1.0, 0.0), cmyk(0.5, 0.5), cmyk(0.0, 1.0)], [0.0, 0.5, 1.0].map(Color::gray)] {
+        let mut g = Gradient::new(GradientKind::Linear, vec![GradientStop::new(0.0, a), GradientStop::new(1.0, b)]);
+        g.stops[0].midpoint = 0.25;
+        let colors = |s: Gradient| s.stops.iter().map(|s| s.color).collect::<Vec<_>>();
+        assert_eq!(colors(g.span_in_inks(0.25, 1.0)), [half, b], "from the midpoint");
+        assert_eq!(colors(g.span_in_inks(1.0, 0.25)), [b, half], "back to the midpoint");
+        assert_eq!(colors(g.span_in_inks(0.0, 0.25)), [a, half], "up to the midpoint");
+        assert_eq!(colors(g.span_in_inks(0.0, 1.0)), [a, half, b], "past the midpoint");
+        assert_eq!(colors(g.span(0.25, 1.0))[0], Color::lerp(&a, &b, 0.5), "a piece in display colors mixes in them");
+    }
+}
+
+/// `SpotMix::Inks` separates the stops of a document drawn in CMYK, whatever model they are in.
+#[test]
+fn two_spot_inks_overlap_in_the_given_inks() {
+    let g = two_swatches(Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
+    let red = [0.0, 1.0, 1.0, 0.0];
+    let blue = [1.0, 0.8, 0.0, 0.0];
+    let inks = |c: &Color| match *c {
+        Color::Cmyk { c, m, y, k } => [c, m, y, k],
+        Color::Rgb { r, .. } if r > 0.5 => red,
+        _ => blue,
+    };
+    let mixed = g.with_spot_mixes(|_| Some(Color::BLACK), SpotMix::Inks(&inks)).unwrap();
+    let overlap = |v: f32| std::array::from_fn(|i| 1.0 - (1.0 - red[i] * (1.0 - v)) * (1.0 - blue[i] * v));
+    let middle = mixed.sample_keep_model(0.5).0;
+    let want = overlap(0.5);
+    assert!(matches!(middle, Color::Cmyk { .. }) && apart(middle.to_cmyk(), want) < 1.0 / 255.0, "{middle:?} against {want:?}");
+    let (stops, i) = insert_stop(&g, 0.01, Some(&mixed), true);
+    let added = stops[i].color;
+    let want = overlap(0.01);
+    assert!(matches!(added, Color::Cmyk { .. }) && apart(added.to_cmyk(), want) < 1.0 / 255.0, "{added:?} against {want:?}");
+}
+
+#[test]
+fn only_two_spot_inks_side_by_side_in_a_classic_gradient_are_mixed() {
+    let g = two_swatches(Color::rgb(1.0, 0.3, 0.0), Color::BLACK);
+    let white = two_swatches(Color::rgb(1.0, 0.3, 0.0), Color::WHITE);
+    assert_eq!(g.with_spot_mixes(|name| (name == "First").then_some(Color::BLACK), SpotMix::Color), None, "a spot ink and a process swatch");
+    assert_eq!(white.with_spot_mixes(|_| Some(Color::BLACK), SpotMix::Color), None, "a mix that is a straight line");
+    let with = |change: fn(&mut Gradient)| {
+        let mut g = g.clone();
+        change(&mut g);
+        g
+    };
+    for (what, plain) in [
+        ("an unlinked stop", with(|g| g.stops[1].swatch = None)),
+        ("two tints of one ink", with(|g| g.stops[1].swatch = Some("First".into()))),
+        ("a sharp step", with(|g| g.stops[1].offset = 0.0)),
+        ("a Freeform gradient", with(|g| g.kind = GradientKind::Freeform)),
+        ("a Perceptual gradient", with(|g| g.method = GradientMethod::Perceptual)),
+        ("a gradient around the hue wheel", with(|g| g.method = GradientMethod::HueClockwise)),
+    ] {
+        assert!(!plain.links_two_inks(), "{what}");
+        assert_eq!(plain.with_spot_mixes(|_| panic!("{what}: no swatch is looked up"), SpotMix::Color), None, "{what}");
+    }
+}
+
+/// A stop between two others is in two segments, and stops share swatches: each name is looked up
+/// once, since a lookup can search the whole document.
+#[test]
+fn spot_mixes_look_each_swatch_up_once() {
+    let mut g = two_swatches(Color::rgb(1.0, 0.3, 0.0), Color::BLACK);
+    let ends = g.stops.clone();
+    g.stops = (0..8).map(|i| GradientStop { offset: i as f32 / 8.0, ..ends[i % 2].clone() }).collect();
+    g.stops.push(GradientStop { offset: 1.0, swatch: Some("Process".into()), ..ends[0].clone() });
+    let asked = std::cell::RefCell::new(Vec::new());
+    let ink = |name: &str| {
+        asked.borrow_mut().push(name.to_string());
+        (name != "Process").then_some(Color::BLACK)
+    };
+    let mixed = g.with_spot_mixes(ink, SpotMix::Color).unwrap();
+    assert!(mixed.stops.len() >= 9 + 7, "every segment between the two inks is mixed: {} stops", mixed.stops.len());
+    assert_eq!(asked.into_inner(), ["First", "Second", "Process"]);
+}
+
+/// Between two stops a few float steps apart, an added stop whose offset rounds to one of theirs is
+/// left out, so each of the two stops keeps its color at its own offset.
+#[test]
+fn added_stops_leave_close_stops_their_offsets() {
+    let (orange, black) = (Color::rgb(1.0, 0.3, 0.0), Color::BLACK);
+    let steps = |n: u32| f32::from_bits(0.5f32.to_bits() + n);
+    let close = |mut g: Gradient, n| {
+        (g.stops[0].offset, g.stops[1].offset) = (0.5, steps(n));
+        g
+    };
+    // Whether `offsets` are the two stops' own and others strictly between them.
+    let clear = |offsets: &[f32], n| {
+        let between = &offsets[1..offsets.len() - 1];
+        assert!(offsets[0] == 0.5 && offsets[offsets.len() - 1] == steps(n), "{n} steps: {offsets:?}");
+        assert!(between.iter().all(|t| 0.5 < *t && *t < steps(n)), "{n} steps: {offsets:?}");
+        assert_eq!(between.is_empty(), n == 1, "{n} steps: {offsets:?}");
+        assert!(offsets.is_sorted_by(|a, b| a < b), "{n} steps: one stop at each offset, {offsets:?}");
+    };
+
+    let spots = |n| close(two_swatches(orange, black), n);
+    assert_eq!(spots(1).with_spot_mixes(|_| Some(Color::BLACK), SpotMix::Color), None, "no offset between the stops");
+    for n in [2, 8] {
+        let mixed = spots(n).with_spot_mixes(|_| Some(Color::BLACK), SpotMix::Color).unwrap();
+        clear(&mixed.stops.iter().map(|s| s.offset).collect::<Vec<_>>(), n);
+        assert!(apart(mixed.sample(steps(n)).0.to_rgb(), [0.0; 3]) < 1e-6, "{n} steps: black at its own stop");
+    }
+
+    for method in [GradientMethod::Perceptual, GradientMethod::HueClockwise] {
+        for n in [1, 2, 8] {
+            let g = close(two_stops(orange, Color::rgb(0.0, 0.0, 1.0), method), n);
+            clear(&g.expanded().map(|s| s.0).collect::<Vec<_>>(), n);
+            let Some(mixes) = g.ink_mixes() else {
+                assert_eq!(method, GradientMethod::HueClockwise);
+                continue;
+            };
+            clear(&mixes.iter().map(|m| m.0).collect::<Vec<_>>(), n);
+        }
+    }
+}
+
+/// Between close stops, where many mix positions round to one offset, the added stops show the mix
+/// at every offset: at their own and between them.
+#[test]
+fn added_stops_between_close_stops_show_the_mix_at_every_offset() {
+    let orange = Color::rgb(1.0, 0.3, 0.0);
+    // The position in the mix, 0..1, of a stop `k` of `n` float steps past the first stop.
+    let position = |k: u32, n: u32, m: f32| {
+        let (u, m) = (k as f32 / n as f32, m.clamp(0.01, 0.99));
+        if u < m { 0.5 * u / m } else { 0.5 + 0.5 * (u - m) / (1.0 - m) }
+    };
+    for (n, midpoint) in [(2, 0.5), (3, 0.5), (8, 0.5), (109, 0.5), (2, 0.3), (8, 0.3), (16, 0.3), (800, 1.0)] {
+        let close = |mut g: Gradient| {
+            (g.stops[0].offset, g.stops[1].offset) = (0.5, f32::from_bits(0.5f32.to_bits() + n));
+            (g.stops[0].midpoint, g.stops[1].opacity) = (midpoint, 0.0);
+            g
+        };
+        let at = |t: f32| position(t.to_bits() - 0.5f32.to_bits(), n, midpoint);
+        // Every offset from the first stop to the second.
+        let offsets = (0..=n).map(|k| f32::from_bits(0.5f32.to_bits() + k));
+
+        let mixed = close(two_swatches(orange, Color::BLACK)).with_spot_mixes(|_| Some(Color::BLACK), SpotMix::Color).unwrap();
+        for t in offsets.clone() {
+            let v = at(t);
+            // Orange at tint 1 - v, under black at tint v.
+            let want = [1.0, 0.3, 0.0].map(|c| (1.0 - (1.0 - c) * (1.0 - v)) * (1.0 - v));
+            let (color, opacity) = mixed.sample(t);
+            assert!(apart(color.to_rgb(), want) < 0.01, "spot inks, {n} steps, midpoint {midpoint}, at {v}: {color:?} against {want:?}");
+            assert!((opacity - (1.0 - v)).abs() < 0.01, "spot inks, {n} steps, midpoint {midpoint}, at {v}: opacity {opacity}");
+        }
+
+        let (red, yellow, blue) = (Color::rgb(1.0, 0.0, 0.0), Color::rgb(1.0, 1.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
+        for (a, b, method) in [(orange, blue, GradientMethod::Perceptual), (red, yellow, GradientMethod::HueClockwise)] {
+            let g = close(two_stops(a, b, method));
+            let ramp = Ramp::new(&g, &Color::to_rgb);
+            for t in offsets.clone() {
+                let ([r, gr, bl, opacity], (want, _)) = (ramp.at(t), g.sample(t));
+                assert!(
+                    apart([r, gr, bl], want.to_rgb()) < 0.02,
+                    "{method:?}, {n} steps, midpoint {midpoint}, at {t}: {r} {gr} {bl} against {want:?}"
+                );
+                assert!((opacity - (1.0 - at(t))).abs() < 0.01, "{method:?}, {n} steps, midpoint {midpoint}, at {t}: opacity {opacity}");
+            }
+            assert_eq!(g.expanded().filter(|s| s.3.is_some()).count(), usize::from(midpoint != 0.5), "{method:?}, {n} steps: one midpoint stop");
+            let mut straight = close(two_stops(a, a, method));
+            assert!(midpoint != 0.5 || straight.expanded().count() == 3, "{method:?}, {n} steps: one stop added to an even fade");
+            straight.stops[1].opacity = 1.0;
+            assert_eq!(straight.expanded().count(), 3, "{method:?}, {n} steps, midpoint {midpoint}: one stop added to one color");
+        }
+    }
 }
 
 /// Stops that already mix as inks stay as they are; others become their curve's stops, separated
@@ -301,6 +608,82 @@ fn expanded_with_repeated_offsets_samples_midpoints() {
     assert_eq!(many.expanded().count(), 2 * 200_000 - 1);
 }
 
+/// Midpoints a file can store outside the range sampling holds them to.
+const FAR_MIDPOINTS: [f32; 4] = [0.0, 1.0, -0.5, 2.0];
+
+/// A stored midpoint outside 0.01..=0.99 still gives stops in order between its two stops, the one
+/// that stands for it where [`Gradient::sample`] mixes the two half and half.
+#[test]
+fn expanded_stops_stay_in_order_for_a_midpoint_out_of_range() {
+    let (red, blue) = (Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
+    for method in [GradientMethod::Classic, GradientMethod::Perceptual, GradientMethod::HueClockwise, GradientMethod::HueCounterclockwise] {
+        for midpoint in FAR_MIDPOINTS {
+            let mut g = two_stops(red, blue, method);
+            (g.stops[0].midpoint, g.stops[1].opacity) = (midpoint, 0.0);
+            let stops: Vec<_> = g.expanded().collect();
+            assert!(stops.len() > 2, "{method:?}, midpoint {midpoint}: {stops:?}");
+            assert!(stops.windows(2).all(|w| w[0].0 < w[1].0), "{method:?}, midpoint {midpoint}: out of order: {stops:?}");
+            let half = stops.iter().find(|s| s.3.is_some()).expect("a stop for the midpoint");
+            assert_eq!(half.0, midpoint.clamp(0.01, 0.99), "{method:?}, midpoint {midpoint}");
+            assert_eq!((half.1, half.2), (method.mix(&red, &blue, 0.5), 0.5), "{method:?}, midpoint {midpoint}");
+            assert_eq!(midpoint_pos(&g.stops, 0), Some(half.0), "{method:?}, midpoint {midpoint}: the diamond");
+        }
+    }
+}
+
+/// A stored midpoint that is not a number draws as a centered one, in samples and in stops.
+#[test]
+fn a_midpoint_that_is_not_a_number_is_centered() {
+    let (red, blue) = (Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
+    for method in [GradientMethod::Classic, GradientMethod::Perceptual, GradientMethod::HueClockwise, GradientMethod::HueCounterclockwise] {
+        let mut centered = two_stops(red, blue, method);
+        centered.stops[1].opacity = 0.0;
+        let mut g = centered.clone();
+        g.stops[0].midpoint = f32::NAN;
+        for t in [0.25, 0.5, 0.75] {
+            assert_eq!(g.sample(t), centered.sample(t), "{method:?} at {t}");
+        }
+        assert_eq!(g.expanded().collect::<Vec<_>>(), centered.expanded().collect::<Vec<_>>(), "{method:?}");
+        assert_eq!(midpoint_pos(&g.stops, 0), Some(0.5), "{method:?}: the diamond");
+    }
+}
+
+/// The curves in inks keep their stops in order too.
+#[test]
+fn ink_curves_stay_in_order_for_a_midpoint_out_of_range() {
+    let ink = Color::cmyk(0.0, 1.0, 0.0, 0.0);
+    for midpoint in FAR_MIDPOINTS {
+        let mut classic = two_stops(ink, ink.tinted(0.0), GradientMethod::Classic);
+        classic.stops[0].midpoint = midpoint;
+        let tints = classic.ink_tints(&ink, &[]).expect("tints of the ink");
+        assert_eq!(tints.iter().map(|t| t.0).collect::<Vec<_>>(), [0.0, midpoint.clamp(0.01, 0.99), 1.0], "Classic, midpoint {midpoint}");
+
+        let mut g = two_stops(ink, ink.tinted(0.0), GradientMethod::Perceptual);
+        g.stops[0].midpoint = midpoint;
+        let tints = g.ink_tints(&ink, &[]).expect("tints of the ink");
+        let mixes = g.ink_mixes().expect("mixes of the stops' inks");
+        assert!(tints.len() > 1 && mixes.len() > 1, "midpoint {midpoint}: {tints:?}, {mixes:?}");
+        assert!(tints.windows(2).all(|w| w[0].0 < w[1].0), "midpoint {midpoint}: {tints:?}");
+        assert!(mixes.windows(2).all(|w| w[0].0 < w[1].0), "midpoint {midpoint}: {mixes:?}");
+    }
+}
+
+/// A Classic gradient's inks reach half and half at the midpoint sampling uses, so the spans on
+/// both sides of it mix as [`Gradient::sample_keep_model`] mixes them.
+#[test]
+fn ink_ramps_mix_on_both_sides_of_a_midpoint_out_of_range() {
+    for midpoint in FAR_MIDPOINTS {
+        let mut g = two_stops(Color::cmyk(1.0, 0.0, 0.0, 0.0), Color::cmyk(0.0, 0.0, 0.0, 1.0), GradientMethod::Classic);
+        g.stops[0].midpoint = midpoint;
+        let ramp = g.ink_ramp().expect("CMYK stops");
+        for t in [0.005, 0.5, 0.995] {
+            let [c, m, y, k, _] = ramp.at(t);
+            let want = g.sample_keep_model(t).0.to_cmyk();
+            assert!(apart([c, m, y, k], want) < 1e-3, "midpoint {midpoint} at {t}: {:?}, not {want:?}", [c, m, y, k]);
+        }
+    }
+}
+
 #[test]
 fn midpoint_shifts() {
     let mut g = Gradient::default();
@@ -364,6 +747,64 @@ fn linear(start: (f64, f64), end: (f64, f64)) -> GradientGeom {
 }
 
 #[test]
+fn refit_moves_a_placement_as_the_fit_moves() {
+    let (from, to) = (Rect::new(0.0, 0.0, 100.0, 100.0), Rect::new(200.0, 0.0, 500.0, 50.0));
+    for kind in [GradientKind::Linear, GradientKind::Radial, GradientKind::Diamond] {
+        let mut g = GradientGeom::fit(kind, from, 45.0);
+        g.refit(kind, from, to);
+        let fitted = GradientGeom::fit(kind, to, 45.0);
+        assert!(g.start.distance(fitted.start) < 1e-6 && g.end.distance(fitted.end) < 1e-6, "{kind:?}: {g:?} {fitted:?}");
+    }
+    // A box without size has no length to compare with: the vector keeps its own.
+    let mut g = linear((0.0, 0.0), (10.0, 0.0));
+    g.refit(GradientKind::Linear, Rect::new(5.0, 0.0, 5.0, 0.0), Rect::new(20.0, 20.0, 30.0, 30.0));
+    assert!(close(g.start, Point::new(20.0, 25.0)) && close(g.end, Point::new(30.0, 25.0)), "{g:?}");
+}
+
+#[test]
+fn placements_interpolate_by_middle_angle_and_length() {
+    // A vector without length takes the other's direction.
+    let g = linear((50.0, 0.0), (50.0, 0.0)).lerp(&linear((100.0, 0.0), (100.0, 40.0)), GradientKind::Linear, 0.5);
+    assert!(close(g.start, Point::new(75.0, 0.0)) && close(g.end, Point::new(75.0, 20.0)), "{g:?}");
+    // A focal point keeps its place in the extent while the vector turns.
+    let focal = GradientGeom { focal: Some(Point::new(5.0, 0.0)), ..linear((0.0, 0.0), (10.0, 0.0)) };
+    let turned = GradientGeom { focal: Some(Point::new(0.0, 5.0)), ..linear((0.0, 0.0), (0.0, 10.0)) };
+    let g = focal.lerp(&turned, GradientKind::Radial, 0.5);
+    assert!(g.focal.is_some_and(|f| f.distance(g.start.midpoint(g.end)) < 1e-6), "{g:?}");
+    // Between a conic and its mirror image the sweep turns over without going flat.
+    for magnitude in [1.0_f64, 0.0] {
+        let original = GradientGeom { aspect: magnitude, ..linear((0.0, 0.0), (10.0, 0.0)) };
+        let mirrored = GradientGeom { aspect: -magnitude, ..original };
+        for (from, to) in [(original, mirrored), (mirrored, original)] {
+            let aspect = |t: f64| from.lerp(&to, GradientKind::Conic, t).aspect;
+            assert_eq!(aspect(0.4).to_bits(), from.aspect.to_bits());
+            assert_eq!(aspect(0.5).to_bits(), to.aspect.to_bits());
+            assert_eq!(aspect(0.6).to_bits(), to.aspect.to_bits());
+        }
+    }
+    let from = GradientGeom { aspect: -0.0, ..linear((0.0, 0.0), (10.0, 0.0)) };
+    let to = GradientGeom { aspect: -0.0, ..linear((0.0, 0.0), (0.0, 10.0)) };
+    assert_eq!(from.lerp(&to, GradientKind::Conic, 0.5).aspect.to_bits(), (-0.0_f64).to_bits());
+}
+
+#[test]
+fn colors_at_reads_the_gradient_where_each_point_is() {
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+    let bounds = Rect::new(0.0, 0.0, 100.0, 100.0);
+    let points = [Point::new(75.0, 10.0), Point::new(25.0, 90.0)];
+    let mut paint = GradientPaint::new(Gradient::new(GradientKind::Linear, stops));
+    let reds = |p: &GradientPaint| p.colors_at(bounds, &points).map(|c| c.iter().map(|(c, _)| c.to_rgb()[0]).collect::<Vec<_>>());
+    assert!(reds(&paint).is_some_and(|r| (r[0] - 0.75).abs() < 1e-4 && (r[1] - 0.25).abs() < 1e-4));
+    // Repeated twice, both points are halfway through a run.
+    (paint.gradient.spread, paint.gradient.repeats) = (GradientSpread::Repeat, 2);
+    assert!(reds(&paint).is_some_and(|r| r.iter().all(|r| (r - 0.5).abs() < 1e-4)));
+    paint.gradient.kind = GradientKind::Contour;
+    assert_eq!(reds(&paint), None);
+    paint.gradient = Gradient::new(GradientKind::Linear, vec![]);
+    assert_eq!(reds(&paint), None);
+}
+
+#[test]
 fn rotate_90_gives_vertical_vector() {
     let mut g = linear((0.0, 0.0), (100.0, 0.0));
     g.transform(Affine::rotate(std::f64::consts::FRAC_PI_2), GradientKind::Linear);
@@ -390,6 +831,188 @@ fn non_uniform_scale_turns_a_circle_into_an_ellipse() {
     let mut v = GradientGeom { start: Point::ZERO, end: Point::new(0.0, -10.0), aspect: 1.0, focal: None };
     v.transform(Affine::scale_non_uniform(2.0, 1.0), GradientKind::Radial);
     assert!(close(v.end, Point::new(0.0, -10.0)) && (v.aspect - 2.0).abs() < 1e-9, "{v:?}");
+}
+
+/// A radial far thinner across its vector than along it, or far wider, keeps both of its radii. A
+/// transform onto a line leaves none across.
+#[test]
+fn thin_radials_keep_both_radii_when_scaled() {
+    for aspect in [1e-9, 1e9] {
+        for (turn, sx, sy) in [(0.0, 2.0, 2.0), (0.0, 0.72, 0.72), (0.4, 2.0, 2.0), (0.0, 3.0, 0.5)] {
+            let before = GradientGeom { start: Point::new(2.0, -8.0), end: Point::new(30.0, -8.0), aspect, focal: None };
+            let mut g = before;
+            let a = Affine::rotate(turn) * Affine::scale_non_uniform(sx, sy);
+            g.transform(a, GradientKind::Radial);
+            assert!(close(g.start, a * before.start) && close(g.end, a * before.end), "{aspect} at {turn}, {sx} x {sy}: {g:?}");
+            assert!((g.aspect / (aspect * sy / sx) - 1.0).abs() < 1e-9, "{aspect} at {turn}, {sx} x {sy}: {g:?}");
+        }
+    }
+    let mut g = linear((0.0, 0.0), (20.0, 10.1));
+    g.transform(Affine::new([1.0, 3.0, 2.0, 6.0, 0.0, 0.0]), GradientKind::Radial);
+    assert_eq!(g.aspect, 0.0, "{g:?}");
+}
+
+#[test]
+fn a_very_narrow_radial_keeps_its_aspect() {
+    let narrow = GradientGeom { start: Point::ZERO, end: Point::new(100.0, 0.0), aspect: 1e-10, focal: None };
+    for a in [Affine::translate((10.0, -5.0)), Affine::scale(2.5), Affine::rotate(0.7), Affine::FLIP_X] {
+        let mut g = narrow;
+        g.transform(a, GradientKind::Radial);
+        assert!((g.aspect / 1e-10 - 1.0).abs() < 1e-9, "{a:?}: {g:?}");
+        assert!(close(g.start, a * narrow.start) && close(g.end, a * narrow.end), "{a:?}: {g:?}");
+    }
+    // A nearly flat map with the determinant -2^-54, whose product 1 - 2^-54 rounds to 1. The mapped
+    // radii multiply to 5000 * 2^-54, and their squares add up to 25000.
+    let e = 2f64.powi(-27);
+    let mut g = GradientGeom { aspect: 0.5, ..narrow };
+    g.transform(Affine::new([1.0 + e, 1.0, 1.0, 1.0 - e, 0.0, 0.0]), GradientKind::Radial);
+    assert!((g.aspect / (2f64.powi(-54) / 5.0) - 1.0).abs() < 1e-6, "{g:?}");
+    // An ellipse with no height stays flat.
+    let mut flat = GradientGeom { aspect: 0.0, ..narrow };
+    flat.transform(Affine::scale(2.0), GradientKind::Radial);
+    assert_eq!((flat.end, flat.aspect), (Point::new(200.0, 0.0), 0.0));
+}
+
+/// The determinant of the scale is 1e-340, which an `f64` rounds to 0. The mapped radii are 1 and 0.5.
+#[test]
+fn a_radial_scaled_from_a_huge_length_keeps_its_aspect() {
+    let mut g = GradientGeom { start: Point::ZERO, end: Point::new(1e170, 0.0), aspect: 0.5, focal: None };
+    g.transform(Affine::scale(1e-170), GradientKind::Radial);
+    assert!(close(g.end, Point::new(1.0, 0.0)) && (g.aspect - 0.5).abs() < 1e-9, "{g:?}");
+    assert!((g.param_at(GradientKind::Radial, Point::new(0.0, 0.25)) - 0.5).abs() < 1e-9, "{g:?}");
+    // Scales whose coefficients times the length are past the largest `f64`, or whose coefficients
+    // are too far apart for one `f64` to hold their ratio. Both mapped radii are ordinary numbers.
+    for (length, sx, sy, want) in [(1e160, 1e150, 2e-160, 5e9), (1e150, 1e180, 1e-150, 1e30)] {
+        let mut g = GradientGeom { start: Point::ZERO, end: Point::new(0.0, length), aspect: 1e-300, focal: None };
+        g.transform(Affine::scale_non_uniform(sx, sy), GradientKind::Radial);
+        assert!(close(g.end, Point::new(0.0, length * sy)) && (g.aspect / want - 1.0).abs() < 1e-9, "{g:?}");
+    }
+}
+
+/// A vector whose squared length, or whose length itself, is past the largest `f64`, and an aspect
+/// near the smallest one.
+#[test]
+fn a_radial_near_the_limits_of_a_number_keeps_its_aspect() {
+    let same = |got: f64, want: f64| (got / want - 1.0).abs() < 1e-9;
+    let mut diagonal = GradientGeom { start: Point::ZERO, end: Point::new(1.3e308, 1.3e308), aspect: 0.5, focal: None };
+    diagonal.transform(Affine::scale(1e-308), GradientKind::Radial);
+    assert!(close(diagonal.end, Point::new(1.3, 1.3)) && same(diagonal.aspect, 0.5), "{diagonal:?}");
+    for length in [1e50, 1e78, 1e100, 1e300] {
+        let mut g = GradientGeom { start: Point::ZERO, end: Point::new(length, 0.0), aspect: 0.5, focal: None };
+        g.transform(Affine::IDENTITY, GradientKind::Radial);
+        assert!(same(g.end.x, length) && same(g.aspect, 0.5), "{length}: {g:?}");
+    }
+    let mut thin = GradientGeom { start: Point::ZERO, end: Point::new(1e-8, 0.0), aspect: 1e-310, focal: None };
+    thin.transform(Affine::IDENTITY, GradientKind::Radial);
+    assert!(same(thin.end.x, 1e-8) && same(thin.aspect, 1e-310), "{thin:?}");
+    // The mapped radii are 1 and 1e-10.
+    thin.transform(Affine::scale_non_uniform(1e8, 1e308), GradientKind::Radial);
+    assert!(close(thin.end, Point::new(1.0, 0.0)) && same(thin.aspect, 1e-10), "{thin:?}");
+}
+
+/// An extent across the vector that is past the largest `f64`, while the vector and the aspect are not.
+#[test]
+fn an_extent_past_the_largest_number_keeps_the_placement() {
+    let same = |got: f64, want: f64| (got / want - 1.0).abs() < 1e-9;
+    for (aspect, a, end, want) in [
+        (1e10, Affine::IDENTITY, 1e300, 1e10),
+        (1e10, Affine::scale(1e-10), 1e290, 1e10),
+        (1e300, Affine::scale_non_uniform(1.0, 1e-299), 1e300, 10.0),
+    ] {
+        let mut g = GradientGeom { start: Point::ZERO, end: Point::new(1e300, 0.0), aspect, focal: None };
+        g.transform(a, GradientKind::Radial);
+        assert!(same(g.end.x, end) && (g.end.y / end).abs() < 1e-9 && same(g.aspect, want), "{aspect} by {a:?}: {g:?}");
+    }
+    // A flat ellipse's axis across the vector is 0 long, however large the scale along it.
+    let mut flat = GradientGeom { start: Point::ZERO, end: Point::new(1e270, 0.0), aspect: 0.0, focal: None };
+    flat.transform(Affine::scale_non_uniform(1e-270, 1e270), GradientKind::Radial);
+    assert!(close(flat.end, Point::new(1.0, 0.0)) && flat.aspect == 0.0, "{flat:?}");
+    // A linear gradient's isolines are mapped the same way, and this scale leaves its vector as it is.
+    let mut g = GradientGeom { start: Point::ZERO, end: Point::new(1e300, 0.0), aspect: 1.0, focal: None };
+    g.transform(Affine::scale_non_uniform(1.0, 1e10), GradientKind::Linear);
+    assert!(same(g.end.x, 1e300) && g.end.y == 0.0, "{g:?}");
+}
+
+/// The other kinds keep a vector whose squared length is past the largest `f64` too.
+#[test]
+fn huge_vectors_keep_their_placement_in_every_kind() {
+    for kind in [GradientKind::Linear, GradientKind::Conic, GradientKind::Diamond] {
+        let mut g = GradientGeom { start: Point::ZERO, end: Point::new(1e160, 0.0), aspect: 0.5, focal: None };
+        g.transform(Affine::IDENTITY, kind);
+        assert!((g.end.x / 1e160 - 1.0).abs() < 1e-9 && g.end.y == 0.0, "{kind:?}: {g:?}");
+        assert_eq!(g.aspect, 0.5, "{kind:?}: {g:?}");
+    }
+    // A shear so strong that the extent across the vector leans 1e308 along it, by a mirrored map.
+    for (kind, want) in [(GradientKind::Conic, -2.0), (GradientKind::Diamond, 2.0)] {
+        let mut g = GradientGeom { start: Point::ZERO, end: Point::new(1.0, 0.0), aspect: 1.0, focal: None };
+        g.transform(Affine::new([0.25, 0.0, 1e308, -0.5, 0.0, 0.0]), kind);
+        assert_eq!((g.end, g.aspect), (Point::new(0.25, 0.0), want), "{kind:?}");
+    }
+    // The determinant of this mirror is -1e-340, which an `f64` rounds to 0.
+    let mut flat = GradientGeom { start: Point::ZERO, end: Point::new(1e170, 0.0), aspect: 0.0, focal: None };
+    flat.transform(Affine::scale_non_uniform(-1e-170, 1e-170), GradientKind::Conic);
+    assert!(flat.is_mirrored() && close(flat.end, Point::new(-1.0, 0.0)), "{flat:?}");
+}
+
+/// A map whose products are past the largest `f64` and cancel, so that every mapped point is an ordinary one.
+#[test]
+fn products_past_the_largest_number_that_cancel_keep_the_placement() {
+    let map = Affine::new([1e200, 1e-200, -1e200, 1e-200, 0.0, 0.0]);
+    let (start, end) = (Point::new(1e200, 1e200), Point::new(2e200, 2e200));
+    for kind in [GradientKind::Linear, GradientKind::Radial, GradientKind::Conic, GradientKind::Diamond] {
+        let mut g = GradientGeom { start, end, aspect: 1e-250, focal: Some(end) };
+        g.transform(map, kind);
+        assert!(close(g.start, Point::new(0.0, 2.0)) && close(g.end, Point::new(0.0, 4.0)), "{kind:?}: {g:?}");
+        assert!(g.focal.is_some_and(|f| close(f, Point::new(0.0, 4.0))), "{kind:?}: {g:?}");
+        // The extent across the vector is mapped to 2e150, by a determinant of 2.
+        let want = if kind == GradientKind::Linear { 1e-250 } else { 1e150 };
+        assert!((g.aspect / want - 1.0).abs() < 1e-9, "{kind:?}: {g:?}");
+    }
+    // Coordinates too far apart for one power of two to hold both keep each their own.
+    let (start, end) = (Point::new(1e200, 1e-200), Point::new(2e200, 1e-200));
+    for kind in [GradientKind::Linear, GradientKind::Radial, GradientKind::Conic, GradientKind::Diamond] {
+        let mut g = GradientGeom { start, end, aspect: 1.0, focal: None };
+        g.transform(Affine::IDENTITY, kind);
+        assert_eq!(g.start, start, "{kind:?}: {g:?}");
+    }
+}
+
+/// An aspect that one factor of the map alone would take past the largest or below the smallest `f64`.
+#[test]
+fn an_aspect_near_the_limits_of_a_number_is_scaled_once() {
+    // The mapped aspect is 0.96 times the smallest `f64`, which rounds to that number.
+    let smallest = f64::from_bits(1);
+    for kind in [GradientKind::Radial, GradientKind::Conic, GradientKind::Diamond] {
+        let mut g = GradientGeom { start: Point::ZERO, end: Point::new(1.0, 1.0), aspect: smallest, focal: None };
+        g.transform(Affine::scale_non_uniform(2.0, 1.5), kind);
+        assert!(close(g.end, Point::new(2.0, 1.5)) && g.aspect == smallest, "{kind:?}: {g:?}");
+    }
+    // A flat map that shortens the vector 2^52 times. The extent across the mapped vector is 0.
+    let short = 2f64.powi(-26);
+    for kind in [GradientKind::Conic, GradientKind::Diamond] {
+        let mut g = GradientGeom { start: Point::ZERO, end: Point::new(1e8, -1e8 + short), aspect: 1e280, focal: None };
+        g.transform(Affine::new([1.0, 1.0, 1.0, 1.0, 0.0, 0.0]), kind);
+        assert_eq!((g.end, g.aspect), (Point::new(short, short), 0.0), "{kind:?}");
+    }
+}
+
+#[test]
+fn a_radial_squashed_to_a_sliver_keeps_its_levels_and_scales_back() {
+    let circle = GradientGeom { start: Point::ZERO, end: Point::new(100.0, 0.0), aspect: 1.0, focal: None };
+    let level = |g: &GradientGeom, p: Point| g.param_at(GradientKind::Radial, p);
+    // Across the vector the aspect gets small. Along it the vector gets short and the aspect large.
+    for (sx, sy) in [(1.0, 1e-9), (1e-9, 1.0)] {
+        let (squash, back) = (Affine::scale_non_uniform(sx, sy), Affine::scale_non_uniform(1.0 / sx, 1.0 / sy));
+        let mut sliver = circle;
+        sliver.transform(squash, GradientKind::Radial);
+        let mut restored = sliver;
+        restored.transform(back, GradientKind::Radial);
+        for p in [Point::new(50.0, 30.0), Point::new(0.0, -80.0), Point::new(-20.0, 10.0)] {
+            let (want, thin, round) = (level(&circle, p), level(&sliver, squash * p), level(&restored, p));
+            assert!((thin - want).abs() < 1e-5, "{sx} x {sy} at {p:?}: {want} vs {thin} in {sliver:?}");
+            assert!((round - want).abs() < 1e-5, "{sx} x {sy} at {p:?}: {want} vs {round} in {restored:?}");
+        }
+    }
 }
 
 #[test]
@@ -426,14 +1049,33 @@ fn g3() -> Gradient {
 #[test]
 fn insert_samples_color_and_sorts() {
     let g = Gradient::default();
-    let (stops, i) = insert_stop(&g, 0.25);
+    let (stops, i) = insert_stop(&g, 0.25, None, false);
     assert_eq!(stops.len(), 3);
     assert_eq!(i, 1);
     let r = stops[1].color.to_rgb()[0];
     assert!((r - 0.75).abs() < 1e-4, "sampled {r}");
-    let (stops, i) = insert_stop(&g, 2.0);
+    let (stops, i) = insert_stop(&g, 2.0, None, false);
     assert_eq!(i, 2);
     assert_eq!(stops[2].offset, 1.0);
+}
+
+#[test]
+fn insert_samples_the_shown_gradient_and_keeps_the_stored_stops() {
+    let g = Gradient::default();
+    let mut shown = Gradient::new(
+        GradientKind::Linear,
+        vec![GradientStop::new(0.0, Color::cmyk(1.0, 0.0, 0.0, 0.0)), GradientStop::new(1.0, Color::cmyk(0.0, 1.0, 0.0, 0.0))],
+    );
+    shown.stops[0].opacity = 0.2;
+    shown.stops[1].opacity = 0.8;
+    let at = 0.25;
+    let (color, opacity) = shown.sample_keep_model(at);
+    assert_ne!((color, opacity), g.sample(at));
+
+    let (stops, i) = insert_stop(&g, at, Some(&shown), true);
+
+    assert_eq!(i, 1);
+    assert_eq!(stops, vec![g.stops[0].clone(), GradientStop { opacity, ..GradientStop::new(at, color) }, g.stops[1].clone()]);
 }
 
 #[test]
@@ -765,6 +1407,82 @@ fn hue_methods_turn_one_way_around_the_wheel() {
     assert_eq!(hue_mix(&red, &blue, f32::NAN, true).to_hex(), "#ff0000");
 }
 
+/// Every channel of two display colors within half a color level.
+fn same_display(a: [f32; 3], b: [f32; 3]) -> bool {
+    a.iter().zip(b).all(|(a, b)| (a - b).abs() < 0.5 / 255.0)
+}
+
+/// Under a working RGB space other than sRGB, a gradient shows the mix of its stops' display
+/// colors: what the same two display colors give with sRGB as the working space. The stops on its
+/// curve follow that mix without many more of them, and the span meets its end stop's own color.
+#[test]
+fn gradients_show_the_display_mix_under_a_wide_working_space() {
+    let (a, b) = (Color::rgb(0.6, 0.3, 0.2), Color::rgb(0.3, 0.4, 0.7));
+    let shown = in_prophoto(|| [a, b].map(|c| c.to_rgb()));
+    assert!(!same_display(shown[0], a.to_rgb()), "the working space changes how the stops show");
+    let [p, q] = shown.map(|[r, g, b]| Color::rgb(r, g, b));
+    for method in [GradientMethod::Classic, GradientMethod::Perceptual, GradientMethod::HueClockwise, GradientMethod::HueCounterclockwise] {
+        let (mut g, mut srgb) = (two_stops(a, b, method), two_stops(p, q, method));
+        // Off center, so a Classic curve has a mixed stop too.
+        (g.stops[0].midpoint, srgb.stops[0].midpoint) = (0.3, 0.3);
+        for t in [0.2, 0.5, 0.8] {
+            let want = srgb.sample(t).0.to_rgb();
+            let [scan, prepared, kept] = in_prophoto(|| [g.sample(t), g.sampler()(t), g.sample_keep_model(t)].map(|(color, _)| color.to_rgb()));
+            assert!(
+                [scan, prepared, kept].iter().all(|got| same_display(*got, want)),
+                "{method:?} at {t}: {scan:?} {prepared:?} {kept:?}, not {want:?}"
+            );
+        }
+        let end = in_prophoto(|| g.sample(1.0).0.to_rgb());
+        assert!(same_display(end, shown[1]), "{method:?} ends at {end:?}, not {:?}", shown[1]);
+        // Renderers mix linearly between the curve's stops.
+        let (count, ramp) = in_prophoto(|| (g.expanded_stops().len(), Ramp::new(&g, &Color::to_rgb)));
+        assert!(count <= 2 * srgb.expanded_stops().len(), "{method:?}: {count} stops");
+        for t in [0.1, 0.35, 0.65, 0.9] {
+            let ([r, g, b, _], want) = (ramp.at(t), srgb.sample(t).0.to_rgb());
+            let off = [r, g, b].iter().zip(want).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+            assert!(off < 1.0 / 255.0, "{method:?}: the curve strays {off} at {t}");
+        }
+    }
+}
+
+/// A Perceptual gradient between two CMYK stops mixes their inks at the same weights whatever the
+/// working RGB space is.
+#[test]
+fn ink_mixes_do_not_depend_on_the_working_rgb_space() {
+    use crate::cms::{self, Cms, ColorSettings, DEVICE_CMYK, with_active};
+
+    let g = two_stops(Color::cmyk(0.1, 0.8, 0.7, 0.1), Color::cmyk(0.1, 0.0, 0.3, 0.0), GradientMethod::Perceptual);
+    let (srgb, wide) = (g.ink_mixes().unwrap(), in_prophoto(|| g.ink_mixes()).unwrap());
+    // The curve is halved at the same offsets, though rounding can add or leave out one.
+    let pairs: Vec<_> = wide.iter().filter_map(|w| Some((w, srgb.iter().find(|s| s.0 == w.0)?))).collect();
+    assert!(pairs.iter().filter(|(w, _)| w.2 > 0.0).count() >= 3, "{wide:?} and {srgb:?}");
+    for (w, s) in pairs {
+        assert!((w.2 - s.2).abs() < 0.01, "at {}: {} of the second stop's inks, not {}", w.0, w.2, s.2);
+    }
+
+    // Device CMYK gives saturated green shades outside the narrow RGB gamut.
+    let g = two_stops(Color::cmyk(1.0, 0.0, 1.0, 0.7), Color::cmyk(1.0, 0.0, 1.0, 0.0), GradientMethod::Perceptual);
+    let settings = ColorSettings { cmyk: DEVICE_CMYK.into(), ..Default::default() };
+    let srgb = with_active(std::sync::Arc::new(Cms::new(&settings).unwrap()), || g.ink_mixes()).unwrap();
+    let narrow = cms::register_icc(&crate::tests::narrow_rgb_icc(), Some("Ink Mix Narrow RGB".into())).unwrap().name;
+    let settings = ColorSettings { rgb: narrow.clone(), ..settings };
+    let mixed = with_active(std::sync::Arc::new(Cms::new(&settings).unwrap()), || g.ink_mixes()).unwrap();
+    assert!(cms::unregister_icc(&narrow));
+    // The midpoint is present even when the curve is halved at different offsets.
+    let midpoint = |mixes: &[(f32, usize, f32, f32)]| mixes.iter().find(|m| m.0 == 0.5).unwrap().2;
+    assert!((midpoint(&mixed) - midpoint(&srgb)).abs() < 1e-4, "{mixed:?} and {srgb:?}");
+}
+
+/// Stops of different models mix to a color that shows as the mix of what they show.
+#[test]
+fn stops_of_different_models_show_the_display_mix_under_a_wide_working_space() {
+    let g = two_stops(Color::cmyk(0.1, 0.7, 0.2, 0.1), Color::rgb(0.3, 0.6, 0.4), GradientMethod::Classic);
+    let (from, to, half) = in_prophoto(|| (g.stops[0].color.to_rgb(), g.stops[1].color.to_rgb(), g.sample_keep_model(0.5).0.to_rgb()));
+    let want = std::array::from_fn(|k| (from[k] + to[k]) / 2.0);
+    assert!(same_display(half, want), "{half:?}, not {want:?}");
+}
+
 /// A color without a hue does not turn the wheel: a gray takes the hue of the stop it mixes
 /// with, black its saturation too, two grays mix as grays, and two stops of one hue keep that
 /// hue, whichever way the method turns.
@@ -854,7 +1572,7 @@ fn hue_methods_take_hues_within_half_a_color_level_as_one() {
         for (a, b) in ramps {
             let g = two_stops(a, b, method);
             for at in [0.21, 0.5, 0.83] {
-                let (stops, i) = insert_stop(&g, at);
+                let (stops, i) = insert_stop(&g, at, None, false);
                 assert_eq!((stops.len(), i), (3, 1));
                 let with = Gradient { stops, ..g.clone() };
                 for k in 0..=200 {
@@ -1036,6 +1754,30 @@ fn ink_tints_follow_the_perceptual_curve() {
     g.stops = (0..n).map(|i| GradientStop::new(i as f32 / (n - 1) as f32, if i % 2 == 0 { ink } else { Color::WHITE })).collect();
     assert_eq!(g.ink_tints(&ink, &[]), None);
     assert!(!g.fits_ink_tints());
+}
+
+/// The tint at a Perceptual midpoint is independent of clipping by the working RGB space.
+#[test]
+fn ink_tints_do_not_depend_on_the_working_rgb_space() {
+    use crate::cms::{self, Cms, ColorSettings, DEVICE_CMYK, with_active};
+
+    let ink = Color::cmyk(1.0, 0.0, 1.0, 0.0);
+    let g = two_stops(ink, ink.tinted(0.0), GradientMethod::Perceptual);
+    let settings = ColorSettings { cmyk: DEVICE_CMYK.into(), ..Default::default() };
+    let srgb = with_active(std::sync::Arc::new(Cms::new(&settings).unwrap()), || g.ink_tints(&ink, &[])).unwrap();
+    let narrow = cms::register_icc(&crate::tests::narrow_rgb_icc(), Some("Ink Tint Narrow RGB".into())).unwrap().name;
+    let settings = ColorSettings { rgb: narrow.clone(), ..settings };
+    let mixed = with_active(std::sync::Arc::new(Cms::new(&settings).unwrap()), || g.ink_tints(&ink, &[])).unwrap();
+    assert!(cms::unregister_icc(&narrow));
+    let midpoint = |tints: &[(f32, f32, f32)]| tints.iter().find(|t| t.0 == 0.5).unwrap().1;
+    assert!((midpoint(&mixed) - midpoint(&srgb)).abs() < 1e-4, "{mixed:?} and {srgb:?}");
+    // Mixed linearly between its stops, the ramp has the same tints at every stop of the other.
+    for &(t, want, _) in &srgb {
+        let k = mixed.partition_point(|m| m.0 < t).clamp(1, mixed.len() - 1);
+        let ((t0, a, _), (t1, b, _)) = (mixed[k - 1], mixed[k]);
+        let got = a + (b - a) * (t - t0) / (t1 - t0);
+        assert!((got - want).abs() < 0.5 / 255.0, "at {t}: tint {got}, not {want}");
+    }
 }
 
 /// A Perceptual gradient's curve as mixes of its stops' inks: the stops on the curve at their

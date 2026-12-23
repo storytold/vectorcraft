@@ -1,7 +1,7 @@
 use super::*;
 use crate::testutil::*;
 use craft_geom::{ParamCurve, PathData, PathSeg};
-use vectorcraft_doc::Selection;
+use vectorcraft_doc::{MAX_COORD, Selection};
 
 fn pt(x: f64, y: f64) -> Point {
     Point::new(x, y)
@@ -13,6 +13,33 @@ fn start(p: Point) -> SubPath {
 
 fn piece(x: f64, y: f64, stroke: Stroke) -> Piece {
     Piece { to: pt(x, y), stroke, turn: DEFAULT_TURN, flip: false }
+}
+
+#[test]
+fn length_handle_hit_uses_the_nearest_handle_and_keeps_the_first_tie() {
+    let (mut doc, id) = doc_with_rect();
+    let NodeKind::Path { path, .. } = &mut doc.node_mut(id).unwrap().kind else { panic!("path fixture") };
+    let line = |y| SubPath::new(vec![Anchor::corner(pt(100.0, y)), Anchor::corner(pt(200.0, y))], false);
+    *path = PathData { subpaths: vec![line(100.0), line(104.0)] };
+    let mut selection = Selection::default();
+    selection.set([id]);
+    let paint = paint();
+    let cx = cx(&doc, &selection, &paint);
+    let mut tool = QuickPenTool::default();
+    let x = 200.0 + cx.tol(LENGTH_HANDLE_PX);
+    let nearest = tool.length_handle_at(&cx, pt(x, 104.0)).unwrap();
+    assert_eq!((nearest.si, nearest.at_start), (1, false));
+    let tie = tool.length_handle_at(&cx, pt(x, 102.0)).unwrap();
+    assert_eq!((tie.si, tie.at_start), (0, false));
+    assert!(tool.length_handle_at(&cx, pt(500.0, 500.0)).is_none());
+    tool.hover = Some(pt(x, 102.0));
+    let mut overlays = Vec::new();
+    assert!(tool.length_overlays(&cx, &mut overlays));
+    assert_eq!(overlays.len(), 8);
+    tool.hover = Some(pt(500.0, 500.0));
+    overlays.clear();
+    assert!(!tool.length_overlays(&cx, &mut overlays));
+    assert_eq!(overlays.len(), 8);
 }
 
 /// Every sampled point of the segments from anchor `from` on lies `r` from `center`.
@@ -465,4 +492,300 @@ fn the_canvas_check_measures_the_curve_not_its_control_points() {
     let mut far = start(pt(m + 1.0, 0.0));
     far.anchors.push(Anchor::corner(pt(0.0, 0.0)));
     assert!(!on_canvas(&far));
+}
+
+/// A pressed piece, with the document holding its current geometry.
+fn pressed_piece(y: f64, stroke: Stroke, turn: f64) -> (Document, NodeId, QuickPenTool) {
+    let (mut d, id) = doc_with_rect();
+    let base = start(pt(100.0, y));
+    let pc = Piece { turn, ..piece(500.0, y, stroke) };
+    let node = d.node_mut(id).unwrap();
+    let NodeKind::Path { path, .. } = &mut node.kind else { panic!("path fixture") };
+    *path = PathData::single(build(&base, &[pc], false));
+    let seen = shared_node(&d, id).unwrap().clone();
+    let mut before = seen.as_ref().clone();
+    let NodeKind::Path { path, .. } = &mut before.kind else { panic!("path fixture") };
+    *path = PathData::single(base);
+    let t = QuickPenTool {
+        action: stroke,
+        turn,
+        drawing: Some(Drawing {
+            id: Some(id),
+            pieces: vec![pc],
+            kept: vec![1],
+            seen: Some(Seen { node: seen, place: Affine::IDENTITY }),
+            before_press: Some(Seen { node: Arc::new(before), place: Affine::IDENTITY }),
+            ..Default::default()
+        }),
+        press: Some(Press { at: pc.to, dragged: false, begun: true, end: None, join: None }),
+        ..Default::default()
+    };
+    (d, id, t)
+}
+
+/// The tool drawing the line from `a` to `b`, its document and the line's id.
+fn drawing_line(a: Point, b: Point) -> (Document, NodeId, QuickPenTool) {
+    let (mut d, id) = doc_with_rect();
+    let NodeKind::Path { path, .. } = &mut d.node_mut(id).unwrap().kind else { panic!("path fixture") };
+    *path = PathData::single(SubPath::polyline(&[a, b], false));
+    let seen = Seen::of(&d, id);
+    let t = QuickPenTool { drawing: Some(Drawing { id: Some(id), seen, ..Default::default() }), ..Default::default() };
+    (d, id, t)
+}
+
+/// The actions of a click at `at`. Its press must do nothing yet, and leave the tool waiting.
+fn click_on_end(t: &mut QuickPenTool, cx: &ToolContext, at: Point) -> Vec<Action> {
+    assert!(t.pointer(cx, &PointerEvent::new(PointerKind::Down, at.x, at.y)).is_empty(), "the press waits");
+    assert!(t.busy());
+    t.pointer(cx, &PointerEvent::new(PointerKind::Up, at.x, at.y))
+}
+
+/// A click too far from an open path to pick it, but which Smart Guides put on its end, joins the
+/// two there, and the cursor and the preview show it. With Smart Guides and Snap to Point off, the
+/// press adds a point where it is.
+#[test]
+fn a_press_smart_guides_land_on_another_paths_end_joins_it() {
+    let (from, end) = (pt(60.0, 340.0), pt(300.0, 400.0));
+    let (mut d, id, mut t) = drawing_line(pt(10.0, 300.0), from);
+    let other = d.alloc_id();
+    let line = PathData::single(SubPath::polyline(&[end, pt(380.0, 340.0)], false));
+    d.insert(Some(d.layers[0].id), 1, Node::path(other, line, vectorcraft_doc::Appearance::default_art())).unwrap();
+    let mut sel = Selection::default();
+    sel.set([id]);
+    let paint = paint();
+    let on = cx(&d, &sel, &paint);
+    // 1 pt along the path from its end and 3.75 pt to the side of it.
+    let raw = end + Vec2::new(0.8, -0.6) + Vec2::new(-0.6, -0.8) * 3.75;
+    assert!(open_end_at(&on, raw, point_tol(&on), Some((id, 0))).is_none(), "the press itself picks no path");
+
+    t.pointer(&on, &PointerEvent::new(PointerKind::Move, raw.x, raw.y));
+    assert_eq!(t.cursor(&on, raw, Mods::default()), Cursor::PenJoin);
+    let sp = t.active(&on).unwrap().1;
+    assert_eq!(t.hover_end(&on, &sp), Some(end));
+    let want = json!({
+        "id": id.0, "subpath": 0, "keep": 2,
+        "pieces": [{"x": end.x, "y": end.y, "action": "line"}],
+        "connect": {"id": other.0, "subpath": 0, "end": "start"},
+    });
+    assert_eq!(click_on_end(&mut t, &on, raw), vec![Action::Exec(COMMAND.into(), want)]);
+    assert!(t.drawing.is_none() && !t.busy());
+
+    let off = ToolContext { smart_guides: false, snap_to_point: false, ..on };
+    let (_, _, mut t) = drawing_line(pt(10.0, 300.0), from);
+    t.drawing.as_mut().unwrap().seen = Seen::of(&d, id);
+    let pressed = t.pointer(&off, &PointerEvent::new(PointerKind::Down, raw.x, raw.y));
+    assert!(matches!(pressed.as_slice(), [Action::Begin(_), Action::Preview(..), Action::Notify(_)]), "{pressed:?}");
+    assert_eq!(t.drawing.unwrap().pieces.last().unwrap().to, raw);
+}
+
+/// A joining or closing arc that reaches past the canvas is refused, and the drawing goes on.
+#[test]
+fn a_join_past_the_canvas_keeps_the_drawing() {
+    let (first, last) = (pt(100_100.0, 0.0), pt(0.0, 0.0));
+    let (d, id, mut t) = drawing_line(first, last);
+    (t.action, t.turn) = (Stroke::SharpArc, MAX_TURN);
+    assert!(!on_canvas(&build(&start(last), &[t.piece_to(first)], false)), "the arc leaves the canvas");
+    let mut sel = Selection::default();
+    sel.set([id]);
+    let paint = paint();
+    let cx = cx(&d, &sel, &paint);
+    let before = t.drawing.clone();
+    assert!(click_on_end(&mut t, &cx, first).is_empty());
+    assert_eq!(t.drawing, before);
+    t.turn = DEFAULT_TURN;
+    assert!(matches!(click_on_end(&mut t, &cx, first).as_slice(), [Action::Exec(..)]), "an arc on the canvas closes the path");
+}
+
+/// A click whose path end moved or was locked while the button was down adds nothing, and the
+/// drawing goes on.
+#[test]
+fn a_click_whose_end_changed_during_the_press_joins_nothing() {
+    let end = pt(300.0, 400.0);
+    let (mut d, id, t) = drawing_line(pt(10.0, 300.0), pt(60.0, 340.0));
+    let other = d.alloc_id();
+    let line = |a: Point| PathData::single(SubPath::polyline(&[a, pt(380.0, 340.0)], false));
+    d.insert(Some(d.layers[0].id), 1, Node::path(other, line(end), vectorcraft_doc::Appearance::default_art())).unwrap();
+    let mut sel = Selection::default();
+    sel.set([id]);
+    let paint = paint();
+    let mut locked = d.clone();
+    locked.node_mut(other).unwrap().locked = true;
+    let mut moved = d.clone();
+    let NodeKind::Path { path, .. } = &mut moved.node_mut(other).unwrap().kind else { panic!("path fixture") };
+    *path = line(end + Vec2::new(0.5, 0.0));
+    for (after, joins) in [(&d, true), (&locked, false), (&moved, false)] {
+        let mut t = QuickPenTool { drawing: t.drawing.clone(), ..Default::default() };
+        assert!(t.pointer(&cx(&d, &sel, &paint), &PointerEvent::new(PointerKind::Down, end.x, end.y)).is_empty());
+        let out = t.pointer(&cx(after, &sel, &paint), &PointerEvent::new(PointerKind::Up, end.x, end.y));
+        assert_eq!(matches!(out.as_slice(), [Action::Exec(..)]), joins, "{out:?}");
+        assert_eq!((out.is_empty(), t.drawing.is_some()), (!joins, !joins));
+    }
+}
+
+/// A click that the snap puts on the first point of the path being drawn closes the path, as a
+/// click on that point does.
+#[test]
+fn a_press_the_grid_puts_on_the_first_point_closes_the_path() {
+    let first = pt(100.0, 300.0);
+    let (mut d, id, mut t) = drawing_line(first, pt(200.0, 400.0));
+    d.grid.spacing = 100.0;
+    d.grid.subdivisions = 1;
+    let mut sel = Selection::default();
+    sel.set([id]);
+    let paint = paint();
+    let cx = ToolContext { smart_guides: false, snap_to_point: false, snap_to_grid: true, ..cx(&d, &sel, &paint) };
+    // The press still waits after a move past the drag distance that the grid keeps on the point.
+    let drawing = t.drawing.clone();
+    for (kind, x) in [(PointerKind::Down, 63.0), (PointerKind::Drag, 73.0)] {
+        assert!(t.pointer(&cx, &PointerEvent::new(kind, x, 303.0)).is_empty(), "{kind:?}");
+        assert!(t.waiting_end().is_some_and(|end| end.at == first), "{kind:?}");
+    }
+    assert_eq!(t.drawing, drawing);
+    let clicked = t.pointer(&cx, &PointerEvent::new(PointerKind::Up, 73.0, 303.0));
+    let want = json!({"id": id.0, "subpath": 0, "keep": 2, "closed": true, "pieces": [{"x": first.x, "y": first.y, "action": "line"}]});
+    assert_eq!(clicked, vec![Action::Exec(COMMAND.into(), want)]);
+    assert!(t.drawing.is_none());
+
+    // The grid point beside a first point that is off the grid is a new point, not the first one.
+    let (mut d, id, mut t) = drawing_line(pt(97.0, 300.0), pt(200.0, 400.0));
+    d.grid.spacing = 100.0;
+    d.grid.subdivisions = 1;
+    let mut sel = Selection::default();
+    sel.set([id]);
+    let cx = ToolContext { doc: &d, selection: &sel, ..cx };
+    t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 63.0, 303.0));
+    assert_eq!(t.drawing.unwrap().pieces.last().unwrap().to, pt(100.0, 300.0));
+}
+
+/// Where an end of another path and an end of the path being drawn both lie within reach of the
+/// pointer, a press takes the nearest: it joins the other path, closes the path, or adds nothing on
+/// its last point.
+#[test]
+fn a_press_takes_the_nearest_of_the_ends_within_reach() {
+    let (first, last) = (pt(100.0, 300.0), pt(200.0, 400.0));
+    for (own, near) in [(first, pt(97.0, 300.0)), (last, pt(203.0, 400.0))] {
+        let (mut d, id, mut t) = drawing_line(first, last);
+        let other = d.alloc_id();
+        let line = PathData::single(SubPath::polyline(&[near, near + Vec2::new(0.0, 80.0)], false));
+        d.insert(Some(d.layers[0].id), 0, Node::path(other, line, vectorcraft_doc::Appearance::default_art())).unwrap();
+        let mut sel = Selection::default();
+        sel.set([id]);
+        let paint = paint();
+        let cx = ToolContext { smart_guides: false, snap_to_point: false, ..cx(&d, &sel, &paint) };
+        let sp = t.active(&cx).unwrap().1.into_owned();
+        let tol = point_tol(&cx);
+        let joins = Some(JoinEnd { at: near, other: Some((other, 0, true)) });
+        assert_eq!(t.join_end_at(&cx, &sp, near, tol), joins);
+        let closes = (own == first).then_some(JoinEnd { at: first, other: None });
+        assert_eq!(t.join_end_at(&cx, &sp, own, tol), closes);
+        let clicked = click_on_end(&mut t, &cx, near);
+        assert!(matches!(clicked.as_slice(), [Action::Exec(_, p)] if p["connect"]["id"] == json!(other.0)), "{clicked:?}");
+    }
+}
+
+/// Size and action changes reject geometry before changing the piece or options.
+#[test]
+fn rejected_arc_size_and_action_changes_preserve_state() {
+    for (resize, held) in [(false, true), (true, true), (true, false)] {
+        let (d, id, mut t) =
+            if resize { pressed_piece(-3_999_750.0, Stroke::SharpArc, 195.0) } else { pressed_piece(-3_999_900.0, Stroke::Line, 180.0) };
+        if !held {
+            t.press = None;
+            t.drawing.as_mut().unwrap().before_press = None;
+        }
+        let mut sel = Selection::default();
+        sel.set([id]);
+        let paint = paint();
+        let cx = cx(&d, &sel, &paint);
+        let before = t.options();
+        let piece = *t.drawing.as_ref().unwrap().pieces.last().unwrap();
+        let k = if resize { ToolKey::BracketRight } else { ToolKey::AltTap };
+        assert!(t.key(&cx, k, Mods::default()).is_empty(), "an out-of-range candidate is not submitted");
+        assert_eq!(t.options(), before);
+        assert_eq!(*t.drawing.as_ref().unwrap().pieces.last().unwrap(), piece);
+        if resize {
+            assert!(!t.key(&cx, ToolKey::BracketLeft, Mods::default()).is_empty(), "a size that fits is accepted");
+        } else {
+            assert!(!t.drag_to(&cx, pt(500.0, -3_999_500.0)).is_empty());
+            assert!(!t.key(&cx, ToolKey::AltTap, Mods::default()).is_empty(), "an action whose arc fits is accepted");
+        }
+    }
+}
+
+/// A rejected endpoint drag leaves the accepted piece available for subsequent edits.
+#[test]
+fn rejected_arc_endpoint_drag_keeps_the_last_valid_piece() {
+    for (y, invalid) in [(300.0, pt(4_000_100.0, 300.0)), (-3_999_750.0, pt(700.0, -3_999_750.0))] {
+        let (d, id, mut t) = pressed_piece(y, Stroke::SharpArc, 180.0);
+        let mut sel = Selection::default();
+        sel.set([id]);
+        let paint = paint();
+        let cx = cx(&d, &sel, &paint);
+        let piece = *t.drawing.as_ref().unwrap().pieces.last().unwrap();
+        let end = t.press.unwrap().end;
+        assert!(t.drag_to(&cx, invalid).is_empty(), "invalid geometry is not submitted");
+        assert_eq!(*t.drawing.as_ref().unwrap().pieces.last().unwrap(), piece);
+        assert_eq!(t.press.unwrap().end, end, "a later action must not reuse a rejected endpoint");
+        let flip = t.key(&cx, ToolKey::Letter('c'), Mods::default());
+        assert!(
+            matches!(&flip[0], Action::Preview(_, p) if p["pieces"][0]["x"] == piece.to.x && p["pieces"][0]["y"] == piece.to.y),
+            "C still edits the accepted endpoint"
+        );
+        assert!(!t.key(&cx, ToolKey::AltTap, Mods::default()).is_empty(), "an action change retains the accepted endpoint");
+        assert_eq!(t.drawing.as_ref().unwrap().pieces.last().unwrap().to, piece.to);
+        assert!(!t.drag_to(&cx, pt(540.0, y)).is_empty(), "a valid drag recovers");
+    }
+}
+
+/// Held side changes persist through action cycling and release; placed edits stay local.
+#[test]
+fn held_arc_side_changes_persist_without_changing_placed_defaults() {
+    for stroke in [Stroke::SharpArc, Stroke::ContinuousArc] {
+        for key in [ToolKey::Down, ToolKey::Letter('c')] {
+            for held in [false, true] {
+                let (d, id, mut t) = pressed_piece(300.0, stroke, DEFAULT_TURN);
+                if !held {
+                    t.press = None;
+                    t.drawing.as_mut().unwrap().before_press = None;
+                }
+                let mut sel = Selection::default();
+                sel.set([id]);
+                let paint = paint();
+                let cx = cx(&d, &sel, &paint);
+                // Up and Down target only an aimed or held arc, so use C after placement.
+                let key = if held { key } else { ToolKey::Letter('c') };
+                assert!(!t.key(&cx, key, Mods::default()).is_empty());
+                assert!(t.drawing.as_ref().unwrap().pieces.last().unwrap().flip);
+                assert_eq!(t.piece_to(pt(700.0, 300.0)).flip, held, "only held edits set upcoming arcs");
+                if held {
+                    assert!(t.key(&cx, ToolKey::Down, Mods::default()).is_empty(), "the chosen side is idempotent");
+                    for _ in 0..3 {
+                        assert!(!t.key(&cx, ToolKey::AltTap, Mods::default()).is_empty());
+                    }
+                    assert!(t.drawing.as_ref().unwrap().pieces.last().unwrap().flip, "action cycling keeps the chosen side");
+                    assert!(!t.key(&cx, ToolKey::Up, Mods::default()).is_empty());
+                    assert!(!t.piece_to(pt(700.0, 300.0)).flip, "Up replaces the upcoming side too");
+                    assert!(!t.key(&cx, ToolKey::Down, Mods::default()).is_empty());
+                    t.press = None;
+                    assert!(t.piece_to(pt(700.0, 300.0)).flip, "release keeps upcoming arcs on that side");
+                }
+            }
+        }
+    }
+}
+
+/// Rejected held side changes must not change the side used by a later piece.
+#[test]
+fn rejected_held_side_changes_preserve_upcoming_arcs() {
+    let (d, id, mut t) = pressed_piece(3_999_900.0, Stroke::SharpArc, DEFAULT_TURN);
+    let mut sel = Selection::default();
+    sel.set([id]);
+    let paint = paint();
+    let cx = cx(&d, &sel, &paint);
+    let before = t.drawing.clone();
+    for key in [ToolKey::Down, ToolKey::Letter('c')] {
+        assert!(t.key(&cx, key, Mods::default()).is_empty());
+        assert_eq!(t.drawing, before);
+        assert!(!t.piece_to(pt(700.0, 300.0)).flip);
+    }
 }

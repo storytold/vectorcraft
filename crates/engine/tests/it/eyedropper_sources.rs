@@ -79,6 +79,32 @@ fn isolation_allows_reading_surrounding_art_without_leaving_the_group() {
     }
 }
 
+/// #1234: a click on an empty part of an artboard gives the selection the artboard's color in one
+/// undo step, and on the transparency grid it does nothing.
+#[test]
+fn an_empty_part_of_an_artboard_gives_its_color_unless_the_transparency_grid_covers_it() {
+    let (mut s, _, target, layer) = fixture();
+    s.execute("artboard.setProps", &json!({"index": 0, "color": "#336699"})).unwrap();
+    s.execute("layer.setProps", &json!({"id": layer, "visible": false})).unwrap();
+    s.execute("select.set", &json!({"ids": [target]})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let history = s.doc().unwrap().history.undo.len();
+    s.execute("view.transparencyGrid", &json!({"on": true})).unwrap();
+    click(&mut s, Mods::default());
+    assert_eq!(json!(s.doc().unwrap().doc), json!(before), "the transparency grid has no paper color");
+    assert_eq!(s.doc().unwrap().history.undo.len(), history);
+    s.execute("view.transparencyGrid", &json!({"on": false})).unwrap();
+    click(&mut s, Mods::default());
+    let st = s.doc().unwrap();
+    let vectorcraft_color::Paint::Solid { color, .. } = st.doc.node(target).unwrap().appearance.fill_paint() else {
+        panic!("the selection takes the artboard's color");
+    };
+    assert_eq!(color.to_hex(), "#336699");
+    assert_eq!(st.history.undo.len(), history + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(json!(s.doc().unwrap().doc), json!(before));
+}
+
 #[test]
 fn alt_reverse_still_respects_locks_and_isolation_and_hidden_sources_are_skipped() {
     for restriction in ["object", "layer", "isolation", "hidden"] {

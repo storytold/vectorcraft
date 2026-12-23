@@ -5,7 +5,7 @@
 //! vectorcraft-cli mcp [--headless] [--when-closed launch|headless|error] [--automation-read-root DIR]... [--automation-write-root DIR]...
 //! vectorcraft-cli run [--in FILE] [--cmd id [--params '{json}'] | --commands FILE|-]... [--export out.svg]... [--scale 2] [--ppi 300] [--width 1920] [--height 1080] [--background transparent]
 //! vectorcraft-cli commands
-//! vectorcraft-cli convert IN OUT [--scale 2] [--ppi 300] [--width 1920] [--height 1080] [--background transparent] [--artboard 0 | --range 1-3,5] [--outline-text] [--decimals N] [--replace-lossy] [--editing-data] [--legacy-name-encoding ENC] [--preserve-editing] [--ai-version 7|pdf] [--hidden-objects layer|omit|visible] [--transparent-images flatten|omit]
+//! vectorcraft-cli convert IN OUT [--scale 2] [--ppi 300] [--width 1920] [--height 1080] [--background transparent] [--artboard 0 | --range 1-3,5] [--outline-text] [--decimals N] [--replace-lossy] [--editing-data] [--legacy-name-encoding ENC] [--preserve-editing] [--ai-version 14|7|pdf] [--hidden-objects layer|omit|visible] [--transparent-images flatten|omit]
 //! vectorcraft-cli info FILE
 //! vectorcraft-cli thumbnail [--size 256] IN OUT
 //! vectorcraft-cli bench FILE [--size 2880x1800] [--iters 5]
@@ -135,7 +135,7 @@ USAGE:
   vectorcraft-cli commands
       Print the command catalogue as JSON.
 
-  vectorcraft-cli convert IN OUT [--scale N] [--ppi N] [--width N] [--height N] [--background V] [--artboard I | --range R] [--outline-text] [--decimals N] [--replace-lossy] [--editing-data] [--legacy-name-encoding ENC] [--preserve-editing] [--compress] [--ai-version 7|pdf] [--hidden-objects layer|omit|visible] [--transparent-images flatten|omit]
+  vectorcraft-cli convert IN OUT [--scale N] [--ppi N] [--width N] [--height N] [--background V] [--artboard I | --range R] [--outline-text] [--decimals N] [--replace-lossy] [--editing-data] [--legacy-name-encoding ENC] [--preserve-editing] [--compress] [--ai-version 14|7|pdf] [--hidden-objects layer|omit|visible] [--transparent-images flatten|omit]
       Open IN (any readable format) and export OUT in the format its extension picks (see Writable
       formats). Raster size: --width, else --height (pixels, the other side in proportion, within
       0.01 to 64 pixels per point), else --ppi, else 72 times --scale, else the document's raster
@@ -165,7 +165,8 @@ USAGE:
       per artboard, OUT-<artboard>.ai when there are several; default pdf, PDF-compatible), with
       --hidden-objects (default layer: a hidden layer above each layer's hidden objects; omit;
       visible), --transparent-images (default flatten, with the art under them; omit) and
-      --outline-text (type as outlines instead of text).
+      --outline-text (type as outlines instead of text). --ai-version 14 writes a PDF-compatible
+      .ai whose editing copy for other apps is in the older form of version 14.
 
   vectorcraft-cli info FILE
       Print a JSON summary: the import warnings (what didn't come in as it was, such as an EPS
@@ -223,6 +224,13 @@ fn help_requested(args: &[String], valued: &[&str]) -> bool {
     false
 }
 
+/// The arguments as text, or the error for the first one that is not valid Unicode, named by its
+/// position (1 for the first argument after the program name). Its value is not shown: it may be a
+/// script parameter or document text. `std::env::args` panics on such an argument.
+fn text_args(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Vec<String>, String> {
+    args.into_iter().enumerate().map(|(i, a)| a.into_string().map_err(|_| format!("argument {} is not valid Unicode", i + 1))).collect()
+}
+
 /// Prints the usage, for `help`, `--help` and `-h`.
 fn help() -> Result<(), String> {
     out!("{}", usage());
@@ -248,14 +256,21 @@ fn main() -> ExitCode {
     // The Language packs installed in the shared font store; `proof.installPack` returns once
     // installed.
     prefs_dir::use_language_packs();
-    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args = match text_args(std::env::args_os().skip(1)) {
+        Ok(args) => args,
+        Err(e) => {
+            let _ = writeln!(std::io::stderr(), "vectorcraft-cli: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
     // Before any subcommand attaches the plug-in folder.
     let safe_mode = args.first().is_some_and(|a| a == "--safe-mode");
     if safe_mode {
         args.remove(0);
         vectorcraft_engine::cmd::plugin::start_in_safe_mode();
     }
-    let r = match args.first().map(String::as_str) {
+    let subcommand = args.first().map(String::as_str);
+    let r = match subcommand {
         // `commands` and `info` take no options, so `--help` or `-h` anywhere after them prints the
         // usage. The other subcommands check for it themselves.
         Some("commands" | "info") if help_requested(&args[1..], &[]) => help(),
@@ -274,6 +289,11 @@ fn main() -> ExitCode {
         }
         Some(other) => Err(format!("unknown subcommand `{other}`\n\n{}", usage())),
     };
+    if subcommand != Some("mcp") {
+        for warning in vectorcraft_text::font_folder_warnings() {
+            let _ = writeln!(std::io::stderr(), "vectorcraft-cli: warning: {warning}");
+        }
+    }
     match r {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -486,7 +506,7 @@ fn convert(args: &[String]) -> Result<(), String> {
             "--legacy-name-encoding" => {
                 legacy_names = Some(it.next().cloned().ok_or("--legacy-name-encoding needs an encoding such as windows-949")?);
             }
-            "--ai-version" => legacy.push(("aiVersion", it.next().cloned().ok_or("--ai-version needs 7 or pdf")?)),
+            "--ai-version" => legacy.push(("aiVersion", it.next().cloned().ok_or("--ai-version needs 14, 7 or pdf")?)),
             "--hidden-objects" => legacy.push(("hiddenObjects", it.next().cloned().ok_or("--hidden-objects needs layer, omit or visible")?)),
             "--transparent-images" => legacy.push(("transparentImages", it.next().cloned().ok_or("--transparent-images needs flatten or omit")?)),
             f => files.push(f.to_string()),
@@ -1041,6 +1061,39 @@ mod live_config_tests {
         cfg.allowed = |connect_agents| craft::automation::agents::agents_allowed(false, false, connect_agents);
         let e = LiveBackend::new(cfg).call("document.inspect", json!({})).unwrap_err();
         assert!(e.contains("isn't running"), "{e}");
+    }
+}
+
+#[cfg(all(test, any(unix, windows)))]
+mod text_args_tests {
+    use std::ffi::OsString;
+
+    use super::text_args;
+
+    /// `a` + a byte (Unix) or an unpaired surrogate (Windows) that is not valid Unicode + `.svg`.
+    fn not_unicode() -> OsString {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt as _;
+            OsString::from_vec(b"a\xff.svg".to_vec())
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStringExt as _;
+            OsString::from_wide(&[u16::from(b'a'), 0xD800, u16::from(b'.'), u16::from(b's'), u16::from(b'v'), u16::from(b'g')])
+        }
+    }
+
+    #[test]
+    fn an_argument_that_is_not_unicode_is_an_error_not_a_panic() {
+        let e = text_args([OsString::from("convert"), not_unicode(), OsString::from("out.png")]).unwrap_err();
+        assert_eq!(e, "argument 2 is not valid Unicode");
+    }
+
+    #[test]
+    fn unicode_arguments_pass_unchanged() {
+        let args = text_args(["info", "画像 é.svg"].map(OsString::from)).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(args, ["info", "画像 é.svg"]);
     }
 }
 

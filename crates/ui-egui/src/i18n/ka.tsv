@@ -6749,6 +6749,7 @@ font-technology	Variable	ცვლადი
 	Couldn't copy to the system clipboard: {e}	სისტემის გაცვლის ბუფერში კოპირება ვერ მოხერხდა: {e}
 	Couldn't paste from the clipboard: {e}	გაცვლის ბუფერიდან ჩასმა ვერ მოხერხდა: {e}
 	Channel	არხი
+	Channels	არხები
 	Circle	წრე
 	Circle Tool	წრის ხელსაწყო
 	Curvature Circle Tool	სიმრუდის წრის ხელსაწყო
@@ -9470,6 +9471,9 @@ axis	Y Axis	Y ღერძი
 @msg	this kind of brush has no options dialog yet	ამ ტიპის ფუნჯს პარამეტრების დიალოგი ჯერ არ აქვს
 	Drag art, colors and text styles here to reuse them across documents. Libraries are stored on this machine — no account required.	გადმოათრიეთ აქ გრაფიკა, ფერები და ტექსტის სტილები, რომ სხვა დოკუმენტებშიც გამოიყენოთ. ბიბლიოთეკები ამ კომპიუტერზე ინახება — ანგარიში არ არის საჭირო.
 	Choose a filter	ფილტრის არჩევა
+	Reading	კითხვა
+	Overhang	გადაკიდება
+	applied	გამოყენებულია
 	Clockwise	საათის ისრის მიმართულებით
 	Dither	დიზერინგი
 	Fine noise hides banding in the gradient fill	წვრილი ხმაური მალავს ზოლებს გრადიენტულ შევსებაში

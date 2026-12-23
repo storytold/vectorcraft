@@ -117,9 +117,11 @@ impl Parts {
                 _ => {}
             }
         }
+        // A stroke with a width profile is part of the head: the sample is the plain line.
         if top
             && !filled
             && let [line] = strokes.as_slice()
+            && line.profile.is_none()
             && let Some(sample) = sample_line(path)
         {
             // The sample is 1 pt, the weight of a head at one unit; another weight (art stored
@@ -134,7 +136,8 @@ impl Parts {
             self.shapes.push((path.clone(), rule));
         }
         for s in strokes {
-            let outline = vectorcraft_effects::stroke::outline_region(path, rule, s);
+            // The file's own art: Trim Inner Stroke Lobes on Tight Curves does not apply.
+            let outline = vectorcraft_effects::stroke::outline_region_untrimmed(path, rule, s);
             self.room(outline.anchor_count())?;
             if !outline.subpaths.is_empty() {
                 self.shapes.push((outline, FillRule::NonZero));

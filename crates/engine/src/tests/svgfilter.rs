@@ -147,7 +147,8 @@ fn import_adds_the_files_filters_it_does_not_have() {
     assert!(err(&mut s, "svgFilter.import", json!({"svg": "<svg"})).contains("isn't valid SVG"));
     // Read with SVG import's limits: elements nested past them are refused before parsing.
     let deep = format!("<svg xmlns=\"http://www.w3.org/2000/svg\">{}{BLUR}{}</svg>", "<g>".repeat(5000), "</g>".repeat(5000));
-    assert!(err(&mut s, "svgFilter.import", json!({"svg": deep})).contains("isn't valid SVG"));
+    let e = vectorcraft_testkit::with_stack(1 << 20, || err(&mut session(), "svgFilter.import", json!({"svg": deep})));
+    assert!(e.contains("isn't valid SVG"), "{e}");
     assert!(err(&mut s, "svgFilter.import", json!({})).contains("give `path`"));
     let svg_text = format!("<svg xmlns=\"http://www.w3.org/2000/svg\">{BLUR}</svg>");
     assert!(err(&mut s, "svgFilter.import", json!({"path": 3, "svg": svg_text})).contains("`path` must be a string"));
@@ -711,6 +712,24 @@ fn the_canvas_and_pdf_draw_the_filter() {
     let again = vectorcraft_render::Renderer::new().render_region(&back, craft_geom::Rect::new(0.0, 0.0, 200.0, 200.0), 1.0, true);
     let px = again.pixel(100, 100);
     assert!(px[0] > 240 && px[1] < 15 && px[2] < 15, "{px:?}");
+}
+
+/// An SVG glow from the art's own colors (its blur merged under it), on art a fraction of a point
+/// wide, stays an SVG filter on import, and drawn at 30 pixels a point the art keeps its own
+/// pixels although the filter runs at the document's 72 ppi raster effects resolution.
+#[test]
+fn imported_glow_keeps_the_art_sharp_when_zoomed_in() {
+    let src = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><filter id="glow" x="-20%" y="-40%" width="140%" height="180%"><feGaussianBlur stdDeviation="0.18" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter><g filter="url(#glow)"><rect x="5.25" y="5" width="0.5" height="4" fill="#ffdca6"/></g></svg>"##;
+    let (doc, warnings) = vectorcraft_svg::import_with_report(src).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let mut kept = 0;
+    doc.walk(|n| kept += n.appearance.effects.iter().filter(|e| e.id == "svg.filter").count());
+    assert_eq!((kept, doc.raster_effects_ppi), (1, 72.0));
+    let r = vectorcraft_render::Renderer::new().render_region(&doc, craft_geom::Rect::new(0.0, 0.0, 20.0, 20.0), 30.0, true);
+    assert_eq!(&r.pixel(165, 210)[..3], &[0xff, 0xdc, 0xa6], "the bar's own color at 5.5 pt");
+    // The filter's region ends at 5.85 pt.
+    let glow = r.pixel(174, 210);
+    assert!(glow[..3] != [0xff, 0xdc, 0xa6] && glow[..3] != [255, 255, 255], "the glow beside the bar at 5.8 pt: {glow:?}");
 }
 
 fn session_without_art() -> Session {
