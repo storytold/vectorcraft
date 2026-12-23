@@ -429,7 +429,8 @@ impl Writer<'_> {
     }
 
     /// A fill's basic filter: a color, or a gradient placed on the object's outline (`on`: the
-    /// object's own outline and rule), filling by the non-zero rule. `None` for other paint.
+    /// object's own outline and rule), filling by the object's rule (`UseEvenOdd`), by the non-zero
+    /// rule without an object. `None` for other paint.
     fn fill_filter(&mut self, s: &mut String, f: &FillLayer, visible: bool, on: Option<(&BezPath, FillRule)>) -> Option<()> {
         if f.overprint {
             return None;
@@ -445,9 +446,10 @@ impl Writer<'_> {
             Paint::Pattern { .. } | Paint::None => return None,
         };
         basic(s, "Fill Style Filter", false, visible);
+        let even_odd = u8::from(matches!(on, Some((_, FillRule::EvenOdd))));
         let _ = write!(
             s,
-            "/Dictionary : /NotRecorded ,\n0 /Bool (UseEvenOdd) ,\n/FillStyle : 0 O\n{color}0 1 0 0 0 Xy\n{NO_LINE}0 XR\n0 1 Xd\n{gradient}"
+            "/Dictionary : /NotRecorded ,\n{even_odd} /Bool (UseEvenOdd) ,\n/FillStyle : 0 O\n{color}0 1 0 0 0 Xy\n{NO_LINE}0 XR\n0 1 Xd\n{gradient}"
         );
         s.push_str("/Def ; \n (FillStyle) ,\n");
         s.push_str(END_BASIC);
@@ -664,8 +666,9 @@ impl Writer<'_> {
         })
     }
 
-    /// Convert to Shape's, a Path effect's or Pathfinder › Add's entries ([`Self::effect_filter`])
-    /// and its filter's name.
+    /// Convert to Shape's, a Path effect's or a Pathfinder effect's entries ([`Self::effect_filter`])
+    /// and its filter's name. A Pathfinder effect is written with its `Command` number, the settings
+    /// the reader takes as the default Pathfinder Options, and Soft Mix's Mixing Rate as `Mix`.
     fn path_entries(id: &str, p: &Value, d: &mut Entries) -> Option<&'static str> {
         Some(match id {
             "convertToShape.rectangle" | "convertToShape.roundedRectangle" | "convertToShape.ellipse" => {
@@ -700,11 +703,11 @@ impl Writer<'_> {
             }
             "path.outlineObject" => "Adobe Outline Type",   // brand-ok: the filter's name in the files
             "path.outlineStroke" => "Adobe Outline Stroke", // brand-ok: the filter's name in the files
-            "pathfinder.add" => {
-                d.int("Command", 0);
+            id if vectorcraft_effects::takes_pathfinder_options(id) => {
+                d.int("Command", crate::import::pathfinder_command(id)?);
                 d.bool("ConvertCustom", true);
                 d.bool("ExtractUnpainted", true);
-                d.real("Mix", 0.5);
+                d.real("Mix", if id == "pathfinder.softMix" { num(p, "mixingRate")? / 100.0 } else { 0.5 });
                 d.real("Precision", 10.0);
                 d.bool("RemovePoints", false);
                 d.real("TrapAspect", 1.0);
@@ -851,7 +854,8 @@ impl Writer<'_> {
     }
 
     /// The style object `orig` (`n` before baking) is written with: the graphic style it is linked
-    /// to when it has that style's appearance and transparency and the panel's style is written,
+    /// to when it has that style's appearance and transparency, the panel's style is written and
+    /// the object isn't filled by the even-odd rule (a panel's style fills by the non-zero rule),
     /// else a style of its own; `None` when the reader wouldn't read the object as it is with
     /// either. A gradient fill is placed on `n`'s outline, as the object draws it. A style of its own
     /// that isn't written leaves no gradient definition or warning behind.
@@ -870,6 +874,7 @@ impl Writer<'_> {
             && let Some(g) = doc.graphic_style_by_id(id)
             && g.transparency_matches(orig)
             && g.appearance_on(orig).approx_eq(&orig.appearance)
+            && !filled_even_odd(orig)
             && object_reads(orig, text, &mut self.styles.parsed)
         {
             return Some(name.clone());
@@ -1102,6 +1107,11 @@ fn object_rule(n: &Node) -> FillRule {
     }
 }
 
+/// Does path or compound path `n` have a fill that paints by the even-odd rule?
+fn filled_even_odd(n: &Node) -> bool {
+    object_rule(n) == FillRule::EvenOdd && n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Fill(_)) && !i.paint().is_none())
+}
+
 /// Can appearance `ap` be written as a style of an object's own: fills and strokes that paint without
 /// effects of their own, and no Warp, Distort & Transform or Blur effect? Those
 /// are written only in the Graphic Styles panel's styles, apart from a Warp on an image
@@ -1123,12 +1133,39 @@ fn panel_reads(g: &GraphicStyle, text: &str, parsed: &mut Parsed) -> bool {
         && same_appearance(&read.appearance, &g.appearance)
 }
 
+/// Does `n`, or a shown object in it, have a stroke that paints, and with `alone` no fill that does?
+/// A hidden member takes no part in a Pathfinder effect.
+fn holds_stroked_art(n: &Node, alone: bool) -> bool {
+    if let NodeKind::Group { children, .. } = &n.kind {
+        return children.iter().any(|c| c.visible && holds_stroked_art(c, alone));
+    }
+    let paints = |fill: bool| n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Fill(_)) == fill && vectorcraft_effects::paints(i));
+    paints(false) && !(alone && paints(true))
+}
+
+/// Does a visible Pathfinder effect on group `n` take in strokes ([`holds_stroked_art`]) that an app
+/// may leave out when it draws the effect again: Divide or Outline art drawn by its strokes alone,
+/// or Trim, Merge or Crop any stroke? The edges that an Outline before one of them leaves are
+/// drawn by their strokes alone.
+fn may_lose_strokes(n: &Node) -> bool {
+    let cuts = |e: &Effect| matches!(e.id.as_str(), "pathfinder.divide" | "pathfinder.outline");
+    let drops = |e: &Effect| matches!(e.id.as_str(), "pathfinder.trim" | "pathfinder.merge" | "pathfinder.crop");
+    let visible = || n.appearance.effects.iter().filter(|e| e.visible);
+    visible().skip_while(|e| e.id != "pathfinder.outline").skip(1).any(|e| cuts(e) || drops(e))
+        || (visible().any(cuts) && holds_stroked_art(n, true))
+        || (visible().any(drops) && holds_stroked_art(n, false))
+}
+
 /// Does the reader read object `n` written with style text `text` as it is: a path or compound
-/// path with a style it reads on any object or a paint stack ([`paint_stack`]), filled by the non-zero rule when the style fills it,
-/// or a group with no fills or strokes of its own, with effects that move the outline only where the
-/// reader reads them ([`crate::import::parsed_moves_with`]), or an image ([`warped_image`]) with a
-/// style of one Warp? The reader takes such an image's Warp where it draws as its drawn look.
-/// `parsed` holds the texts already parsed.
+/// path with a style it reads on any object or a paint stack ([`paint_stack`]), or a group with no
+/// fills or strokes of its own, with effects that move the outline only where the reader reads them
+/// ([`crate::import::parsed_moves_with`]), or an image ([`warped_image`]) with a style of one Warp?
+/// The reader takes such an image's Warp where it draws as its drawn look. A path or compound path
+/// keeps its own fill rule, which the reader takes from the object and not from the style. A group
+/// gives its Pathfinder effects no strokes that an app may leave out when it draws them again
+/// ([`may_lose_strokes`]): Trim, Merge and Crop remove strokes, and Divide and Outline can leave out
+/// the pieces of art with no fill, as the filter's `ExtractUnpainted` is on, the value the reader
+/// reads. `parsed` holds the texts already parsed.
 fn object_reads(n: &Node, text: &str, parsed: &mut Parsed) -> bool {
     let Some(st) = parsed.get(text) else { return false };
     // The object is painted with its gradient fill, wherever in the stack it is ([`Writer::styled_outline`]).
@@ -1140,15 +1177,12 @@ fn object_reads(n: &Node, text: &str, parsed: &mut Parsed) -> bool {
         || (!image && !(read.simple || read.stacked && paint_stack(n)))
         || (group && !read.appearance.items.is_empty())
         || (!group && read.pathfinder)
+        || (group && may_lose_strokes(n))
         || !crate::import::parsed_moves_with(st, n)
     {
         return false;
     }
     if !group {
-        let filled = n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Fill(_)) && !i.paint().is_none());
-        if filled && object_rule(n) == FillRule::EvenOdd {
-            return false;
-        }
         // A path's contents are nothing: the reader keeps the object's own.
         read.appearance.contents_index = n.appearance.contents_index;
     }
@@ -1263,9 +1297,19 @@ pub(in crate::ai_editing) fn same_appearance(a: &Appearance, b: &Appearance) -> 
 /// Effect `e`'s settings with its defaults filled in, its blending mode in lower case and its color as
 /// `#rrggbb`. A Warp's map `version` is left out: the file holds the warp's settings, and the reader
 /// gives every warp it reads the newest map, so a warp saved before the version existed is written
-/// with its settings as before.
+/// with its settings as before. A Pathfinder effect's Pathfinder Options are the ones it draws with,
+/// the defaults where it holds none, and its precision is text of 9 decimals, which [`near`] compares
+/// exactly: precisions a few thousandths of a point apart are different settings, and one scaled and
+/// scaled back is the same.
 fn normalized_params(e: &Effect) -> Value {
     let mut p = vectorcraft_effects::merged_params(&e.id, &e.params);
+    if vectorcraft_effects::takes_pathfinder_options(&e.id) {
+        let options = vectorcraft_effects::PathfinderEffectOptions::from_params(&p);
+        if let (Value::Object(m), Value::Object(options)) = (&mut p, options.to_params()) {
+            m.extend(options);
+        }
+        p["precision"] = Value::String(format!("{:.9}", options.precision));
+    }
     if e.id.starts_with("warp.")
         && let Value::Object(m) = &mut p
     {
