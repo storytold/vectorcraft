@@ -1644,11 +1644,9 @@ fn a_ppi_or_scale_over_the_limit_reports_the_written_size() {
     s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 8, "height": 4})).unwrap();
     s.execute("select.all", &json!({})).unwrap();
     for command in ["document.export", "document.serialize", "document.exportSelection"] {
-        for (extra, key, requested) in [
-            (json!({"ppi": 10000}), "ppi", 10000),
-            (json!({"scale": 100}), "scale", 100),
-            (json!({"ppi": 10000, "scale": 1}), "ppi", 10000),
-        ] {
+        for (extra, key, requested) in
+            [(json!({"ppi": 10000}), "ppi", 10000), (json!({"scale": 100}), "scale", 100), (json!({"ppi": 10000, "scale": 1}), "ppi", 10000)]
+        {
             let mut p = json!({"format": "png"});
             p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
             let r = s.execute(command, &p).unwrap();
