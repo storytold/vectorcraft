@@ -55,7 +55,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Scale Text Attributes",
             ["Type"],
             None,
-            "{ids?|id?} bake each selected type object's transform scale into its character sizes (leading, baseline shift and horizontal scale included), leaving rotation and position in the affine. A bake that cannot preserve a character contour is refused for that object → {ids, changed, skipped?: [{id, reason}], warning?}",
+            "{ids?|id?} bake each selected type object's transform scale into its character sizes (leading, baseline shift and horizontal scale included), leaving rotation and position in the affine. The strokes, pattern tiles and placed gradients of characters keep the size they are drawn at; under an uneven scale a stroke takes the mean of the two scales, and a placed conic, diamond or freeform gradient takes the nearest placement, as object.scale gives an object's own. Under an uneven scale a gradient fitted to the type gets a placement of its own where it is drawn if fitting it again would reshape it, and later text edits do not refit it; on type that draws nothing, such as empty type, it stays fitted. A bake that cannot preserve a character contour is refused for that object → {ids, changed, skipped?: [{id, reason}], warning?}",
             scale_text_attributes_enabled,
             scale_text_attributes
         ),
@@ -712,6 +712,12 @@ fn scale_text_attributes(s: &mut Session, p: &Value) -> Result<Value> {
         let mut skipped = Vec::new();
         for id in &ids {
             let Some(NodeKind::Text(t)) = d.node_mut(*id).map(|node| &mut node.kind) else { continue };
+            // The box that fitted character gradients are measured on, and whether anything draws in it.
+            if t.ink().is_none() {
+                let (lay, ink) = vectorcraft_text::layout_and_ink(vectorcraft_text::FontDb::global(), t);
+                t.cached_bounds = Some(lay.bounds);
+                t.cached_ink = Some((lay.bounds, ink));
+            }
             match t.try_scale_text_attributes() {
                 Ok(true) => {
                     refresh_bounds(t);
@@ -1465,6 +1471,26 @@ pub(crate) fn style_chars(t: &mut TextObject, range: Option<TextRange>, mut f: i
     }
 }
 
+/// Set `st` in `font` and `style`, those given. With a family alone the style stays when the family
+/// has it, else the closest one it has (#4128). A new font has none of the old one's versions or
+/// Variable Font settings.
+pub(super) fn change_font(st: &mut vectorcraft_doc::CharStyle, font: Option<&str>, style: Option<&str>) {
+    if let Some(f) = font {
+        st.font_family = f.to_string();
+        if style.is_none() {
+            super::textedit::fit_font_style(st);
+        }
+    }
+    if let Some(f) = style {
+        st.font_style = f.to_string();
+    }
+    if font.is_some() || style.is_some() {
+        st.font_version = None;
+        st.font_postscript = None;
+        st.font_axes.clear();
+    }
+}
+
 fn set_text(s: &mut Session, p: &Value) -> Result<Value> {
     let text = text_param(p, "text", "text.setText")?.ok_or_else(|| bad("text.setText", "missing `text`"))?.to_string();
     let ids = text_targets(s, p, "text.setText")?;
@@ -1499,7 +1525,7 @@ pub(crate) fn justify_param(v: &str) -> Option<Justify> {
     })
 }
 
-fn set_style(s: &mut Session, p: &Value) -> Result<Value> {
+pub(super) fn set_style(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "text.setStyle";
     let font = text_param(p, "font", C)?.map(str::to_string);
     let style = text_param(p, "style", C)?.map(str::to_string);
@@ -1563,24 +1589,9 @@ fn set_style(s: &mut Session, p: &Value) -> Result<Value> {
             let leading = leading.map(|v| v.map(|v| local_type_value(t, v, (0.1, 5000.0), false, C)).transpose()).transpose()?;
             // The stroke weight is in document points, as stroke.set gives it; the character stroke is drawn in text space.
             let k = vectorcraft_doc::Scaling::factor(t.xf).filter(|k| k.is_finite() && *k > 1e-12).unwrap_or(1.0);
-            let before = protect.then(|| t.runs.clone());
+            let before = protect.then(|| t.as_ref().clone());
             style_chars(t, range, |st| {
-                if let Some(f) = &font {
-                    st.font_family = f.clone();
-                    // Keep the style when the new family has it, else its closest match (#4128).
-                    if style.is_none() {
-                        super::textedit::fit_font_style(st);
-                    }
-                }
-                if let Some(f) = &style {
-                    st.font_style = f.clone();
-                }
-                // Another font: none of the old one's versions or Variable Font settings.
-                if font.is_some() || style.is_some() {
-                    st.font_version = None;
-                    st.font_postscript = None;
-                    st.font_axes.clear();
-                }
+                change_font(st, font.as_deref(), style.as_deref());
                 if let Some(v) = size {
                     st.size = v;
                 }
@@ -1610,7 +1621,7 @@ fn set_style(s: &mut Session, p: &Value) -> Result<Value> {
                     st.features = super::textedit::change_features(&st.features, c);
                 }
             });
-            let kept = before.map(|before| super::textedit::protect_missing_glyphs(&before, &mut t.runs)).unwrap_or_default();
+            let kept = before.map(|before| super::textedit::protect_missing_glyphs(&before, t)).unwrap_or_default();
             if font.is_some() || style.is_some() {
                 // All the text: every run, the one run of empty text included. Characters that kept their font aren't the
                 // command's.
@@ -1656,21 +1667,7 @@ fn set_style(s: &mut Session, p: &Value) -> Result<Value> {
                 || features.is_some()
                 || feature_changes.as_ref().is_some_and(|c| !c.is_empty());
             let change = |st: &mut vectorcraft_doc::CharStyle| {
-                if let Some(f) = &font {
-                    st.font_family = f.clone();
-                    st.font_version = None;
-                    st.font_postscript = None;
-                    st.font_axes.clear();
-                    if style.is_none() {
-                        super::textedit::fit_font_style(st);
-                    }
-                }
-                if let Some(f) = &style {
-                    st.font_style = f.clone();
-                    st.font_version = None;
-                    st.font_postscript = None;
-                    st.font_axes.clear();
-                }
+                change_font(st, font.as_deref(), style.as_deref());
                 if let Some(v) = size {
                     st.size = v.clamp(0.1, 1296.0);
                 }

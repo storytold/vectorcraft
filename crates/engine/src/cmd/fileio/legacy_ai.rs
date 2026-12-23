@@ -31,8 +31,10 @@
 //! The format can't hide objects, only layers (`hiddenObjects`): with `layer` (the default) each
 //! layer's hidden objects go to a hidden layer of their own just above it, with `omit` they are
 //! left out, with `visible` they show where they are. Type is written as text the format's reader
-//! lays out again, in the fonts it names; `outlineText` writes its outlines instead (as type that
-//! 8-bit text can't hold and type with rotated characters always are).
+//! lays out again, in the fonts it names; `outlineText` writes its outlines instead. Type that
+//! text strings can't hold (characters outside Windows-1252 and the Japanese encoding, Japanese
+//! characters in a font without kana or without their glyphs, vertical type, ruby, inline graphics,
+//! gradient or pattern fills) and type with rotated characters are always outlines.
 
 use std::sync::Arc;
 

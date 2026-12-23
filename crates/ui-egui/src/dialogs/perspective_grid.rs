@@ -487,7 +487,7 @@ impl Pass<'_> {
                 draft.scale_row = ScaleRow::AtAnyRatio;
             }
             Row::new().id_salt("custom-scale").show(ui, |ui, _| {
-                for (i, label) in [word("Artboard:"), word("Real World:")].into_iter().enumerate() {
+                for (i, label) in [word("Artboard:"), word(tl_later!("Real World:"))].into_iter().enumerate() {
                     let value = ScalePart { number: Some(scale[i]), write: draft.writes[i] };
                     let codec = NumberCodec::new(Env::of(ui).units().reader(None), scale_decimals(scale[i]));
                     let field = NumberField::named(label, Bind::given(value)).codec(codec).range(SCALE_RANGE);
@@ -586,9 +586,11 @@ fn length(ui: &mut egui::Ui, name: &str, salt: &str, value: &mut f64, lengths: L
 /// The three planes' gridline colours, and the opacity.
 fn colors(ui: &mut egui::Ui, draft: &mut GridDraft) {
     let d = &mut draft.def;
-    for (name, salt, rgb) in
-        [("Left Grid:", "left", &mut d.left_color), ("Right Grid:", "right", &mut d.right_color), ("Horizontal Grid:", "ground", &mut d.ground_color)]
-    {
+    for (name, salt, rgb) in [
+        (tl_later!("Left Grid:"), "left", &mut d.left_color),
+        (tl_later!("Right Grid:"), "right", &mut d.right_color),
+        (tl_later!("Horizontal Grid:"), "ground", &mut d.ground_color),
+    ] {
         let label = word(name);
         let shown = Rgba::rgb(rgb.0[0], rgb.0[1], rgb.0[2]);
         row(ui, &label, salt, |ui| {

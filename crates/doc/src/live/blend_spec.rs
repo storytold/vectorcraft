@@ -117,6 +117,13 @@ pub struct BlendSpec {
     /// key centers. Replace Spine gives it one.
     #[serde(default, rename = "noSpine", skip_serializing_if = "is_false", deserialize_with = "lenient_bool")]
     pub no_spine: bool,
+    /// Fill to Stroke as Rings: between a closed key with only a fill and a closed key with only a
+    /// stroke, each step draws no fill and an inside stroke whose weight goes from filling the
+    /// step to the part of the stroke key's stroke inside its path
+    /// ([`crate::blend::Lerp::with_rings`]). Off: the steps keep the fill and grow or hide the
+    /// stroke.
+    #[serde(default, rename = "rings", skip_serializing_if = "is_false", deserialize_with = "lenient_bool")]
+    pub rings: bool,
     /// Per pair of neighboring keys, how their closed contours were matched when the blend was
     /// made ([`crate::blend::blend_matches`]). A match is used while the pair keeps its contour
     /// layout and member order, and the match keeps its drawn winding, normalization, and fold.
@@ -384,6 +391,9 @@ pub struct BlendDefaults {
     /// Create Spine (`object.blend.createSpine`).
     #[serde(default, rename = "createSpine", skip_serializing_if = "is_auto", deserialize_with = "spine_mode")]
     pub create_spine: BlendSpineMode,
+    /// Fill to Stroke as Rings ([`BlendSpec::rings`]) for new blends.
+    #[serde(default, rename = "rings", skip_serializing_if = "is_false", deserialize_with = "lenient_bool")]
+    pub rings: bool,
 }
 
 fn is_false(v: &bool) -> bool {

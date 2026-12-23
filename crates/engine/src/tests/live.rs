@@ -747,6 +747,46 @@ fn blend_replace_spine_follows_path() {
     assert!(first.distance(Point::new(100.0, 300.0)) < 1.0, "{first:?}");
 }
 
+/// Replace Spine refuses a path with no length for a spine, one of a single anchor or one whose
+/// first subpath is, also with a longer path selected after it: the document, the selection and the
+/// history stay as they are.
+#[test]
+fn blend_replace_spine_refuses_a_path_with_no_length() {
+    for d in ["M100 300", "M100 300 L100 300", "M100 300 M200 300 L300 300"] {
+        let mut s = session();
+        let (_, _, g) = blend(&mut s, json!({"steps": 5}));
+        let path = id_of(&s.execute("path.create", &json!({"d": d})).unwrap());
+        let line = id_of(&s.execute("path.create", &json!({"d": "M100 400 L300 400"})).unwrap());
+        sel(&mut s, &[g, path, line]);
+        let (doc, selection, undo) = (s.doc().unwrap().doc.clone(), s.doc().unwrap().selection.clone(), undo_len(&s));
+        match s.execute("object.blend.replaceSpine", &json!({})) {
+            Err(EngineError::Disabled(_, why)) => assert_eq!(why, "Replace Spine: the selected path has no length", "{d}"),
+            other => panic!("{d}: {other:?}"),
+        }
+        let st = s.doc().unwrap();
+        assert!(st.doc == doc, "{d}: the document is unchanged, the path included");
+        assert!(st.selection == selection, "{d}: the selection is unchanged");
+        assert_eq!(undo_len(&s), undo, "{d}: no undo step");
+    }
+}
+
+/// Replace Spine takes a closed curve whose anchors all sit on one point: the curve between them
+/// has a length, and the steps follow it.
+#[test]
+fn blend_replace_spine_takes_a_loop_whose_anchors_share_a_point() {
+    let mut s = session();
+    let (_, _, g) = blend(&mut s, json!({"steps": 5}));
+    let ring = id_of(&s.execute("path.create", &json!({"d": "M100 300 C200 100 0 100 100 300 Z"})).unwrap());
+    sel(&mut s, &[g, ring]);
+    s.execute("object.blend.replaceSpine", &json!({})).unwrap();
+    assert!(s.doc().unwrap().doc.node(ring).is_none(), "the path is consumed");
+    let centers: Vec<Point> = steps_of(&s, g).iter().map(|n| n.geometric_bounds().unwrap().center()).collect();
+    let start = Point::new(100.0, 300.0);
+    let [first, .., last] = centers[..] else { panic!("{centers:?}") };
+    assert!(first.distance(start) < 1.0 && last.distance(start) < 1.0, "both keys are on the shared point: {centers:?}");
+    assert!(centers[centers.len() / 2].y < 200.0, "the middle step is at the far side of the loop: {centers:?}");
+}
+
 /// #6809: after Replace Spine, moving a key object moves the drawn key and its end of the spine,
 /// not only the key's selection outline.
 #[test]
@@ -4744,6 +4784,20 @@ fn mesh_create_warns_when_the_cmyk_image_uses_a_different_profile() {
     let result = s.execute("object.mesh.create", &params).unwrap();
     assert!(result["warning"].as_str().is_some_and(|warning| warning.contains("CMYK profile")), "{result:?}");
     assert_eq!(mesh_of(&s, id).points[0].color, Color::cmyk(0.8, 0.0, 0.0, 0.0), "keep the source ink numbers");
+
+    // The document's press in a file with another creator signature: the inks look the same.
+    let mut same_press = cms::icc_bytes(cms::FOGRA51_CMYK).unwrap().to_vec();
+    same_press[80] ^= 1;
+    let blob = vectorcraft_doc::ImageBlob::cmyk_tiff_with_icc(&ink, Some(&same_press)).unwrap();
+    let id = embed_image(&mut s, blob, 1, 1);
+    s.edit("Use Embedded Profile", |d, _| {
+        d.node_mut(id).unwrap().extras_mut().embedded_profile = true;
+        Ok(())
+    })
+    .unwrap();
+    let result = s.execute("object.mesh.create", &params).unwrap();
+    assert!(result.get("warning").is_none(), "{result:?}");
+    assert_eq!(mesh_of(&s, id).points[0].color, Color::cmyk(0.8, 0.0, 0.0, 0.0));
 }
 
 /// A CMYK document with the #3232 rectangle filled C0 M40 Y60 K10, made a 4×4 mesh with `create`.
