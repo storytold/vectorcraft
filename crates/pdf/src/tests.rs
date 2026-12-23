@@ -399,7 +399,9 @@ fn a_path_whose_brush_art_reaches_the_page_is_written() {
 /// right, where the brush art stops short of the page, no red is written.
 #[test]
 fn area_type_whose_brush_art_along_hanging_glyphs_reaches_the_page_is_written() {
-    for (left, brushed, written) in [(255.0, true, true), (255.0, false, false), (268.0, true, false)] {
+    // The stroke's miter limit gives it a reach of 5 pt, so without its brush the type can paint as
+    // far as 55 pt left of the frame. The first letter's stem starts 48.2 pt left of the frame.
+    for (left, brushed, written) in [(257.0, true, true), (257.0, false, false), (270.0, true, false)] {
         for what in ["type", "group", "symbol"] {
             let mut d = doc_with_wide_nib();
             let mut t = TextObject::point(Point::ZERO, "Plan A", CharStyle { size: 20.0, ..Default::default() });

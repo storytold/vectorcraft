@@ -82,6 +82,47 @@ fn the_reach_of_type_holds_its_miter_spikes_in_every_object() {
     }
 }
 
+/// Type that hangs 20 pt past the left of its area and has a 1 pt stroke of its own reaches as far
+/// past the box of a symbol instance that only moves it, and of a nested one, as past its own: the
+/// instance's box holds the stroke's reach already. An instance that turns the art leaves more room.
+#[test]
+fn an_instance_that_only_moves_type_leaves_the_room_the_type_needs() {
+    let mut d = Document::new(200.0, 200.0);
+    let mut text = (*wedge(Point::new(40.0, 100.0), false)).clone();
+    let NodeKind::Text(t) = &mut text.kind else { panic!("expected type") };
+    let glyphs = t.cached_bounds.unwrap();
+    t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(glyphs.x0 + 20.0, glyphs.y0, glyphs.x1 + 20.0, glyphs.y1)) };
+    text.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0).into();
+    let instance = |symbol: &str, xf| Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: symbol.into(), xf });
+    d.symbols.push(Symbol { dynamic: false, name: "Type".into(), art: Arc::new(text.clone()) });
+    d.symbols.push(Symbol { dynamic: false, name: "Outer".into(), art: Arc::new(instance("Type", Affine::translate((5.0, 0.0)))) });
+    let symbols = d.symbol_boxes();
+    let alone = type_reach_within(&symbols, &text);
+    assert!((alone - 20.0).abs() < 1e-6, "{alone}");
+    for name in ["Type", "Outer"] {
+        let moved = type_reach_within(&symbols, &instance(name, Affine::translate((30.0, 0.0))));
+        assert!((moved - alone).abs() < 1e-6, "{name}: {moved}");
+        let turned = type_reach_within(&symbols, &instance(name, Affine::rotate(0.5)));
+        assert!(turned > alone, "{name}, turned: {turned}");
+    }
+}
+
+/// An instance that keeps its art's size and scales its strokes to a tenth counts the spike of the
+/// character stroke, which the type's own stroke holds only at its full weight.
+#[test]
+fn an_instance_that_scales_its_arts_strokes_counts_the_spikes_they_held() {
+    let mut d = Document::new(200.0, 200.0);
+    let mut text = (*wedge(Point::new(40.0, 100.0), true)).clone();
+    text.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 100.0).into();
+    d.symbols.push(Symbol { dynamic: false, name: "Wedge".into(), art: Arc::new(text) });
+    let mut instance = Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: "Wedge".into(), xf: Affine::IDENTITY });
+    assert_eq!(type_reach_within(&d.symbol_boxes(), &instance), 0.0, "the type's own stroke holds the spike");
+    instance.extras_mut().art_stroke_scale = Some(0.1);
+    // The spike's point is 28 pt past the tip.
+    let reach = type_reach_within(&d.symbol_boxes(), &instance);
+    assert!(reach >= 28.0, "{reach}");
+}
+
 /// A Repeater counts character strokes that fit the source's visual bounds because its copies
 /// scale the strokes while its visual bounds keep the source margin.
 #[test]

@@ -141,15 +141,32 @@ fn placed_type_reach_inner(symbols: &SymbolBoxes, n: &Node, projected: Projected
     }
 }
 
+/// Does symbol instance `n` draw its symbol's art moved and otherwise unchanged: without scaling or
+/// turning it or scaling its strokes, 9-slice guides, overrides or a perspective of its own?
+fn only_moves_art(symbols: &SymbolBoxes, n: &Node) -> bool {
+    let NodeKind::SymbolInstance { symbol, xf } = &n.kind else { return false };
+    let [a, b, c, d, _, _] = xf.as_coeffs();
+    (a, b, c, d) == (1.0, 0.0, 0.0, 1.0)
+        && n.art_stroke_scale() == 1.0
+        && n.extras().symbol_overrides.is_empty()
+        && n.projection().is_none()
+        && symbols.slice_map(symbol, *xf).is_none()
+}
+
 /// How far type in `n` can paint past the visual bounds of `n`, for an exporter that leaves out
 /// what does not reach its page: that of type itself ([`type_reach_past`]), of type in symbol art
 /// and live objects as `n` places it ([`placed_type_reach`]), and the largest of the members of
-/// other objects. Of a group or layer with a clipping path only the clipping path counts, as the
-/// clip keeps its members' type inside it.
+/// other objects. An instance that only moves its symbol's art has the visual box of the art
+/// ([`only_moves_art`]), so its type counts as in the art itself. Of a group or layer with a
+/// clipping path only the clipping path counts, as the clip keeps its members' type inside it.
 pub fn type_reach_within(symbols: &SymbolBoxes, n: &Node) -> f64 {
     let projected: ProjectedBounds = |symbols, n| crate::reshape(Some(symbols.document()), n, None)?.visual_bounds_with(symbols);
     let members = match &n.kind {
         NodeKind::Text(_) => return type_reach_past(symbols, n, projected),
+        NodeKind::SymbolInstance { symbol, .. } if only_moves_art(symbols, n) => {
+            let measure = || symbols.measure_art(symbol, |art| type_reach_within(symbols, art));
+            return symbols.measured_width("type reach within", symbol, measure).unwrap_or(0.0);
+        }
         NodeKind::SymbolInstance { .. } => return placed_type_reach(symbols, n, projected),
         _ if live::is_live(n) => return placed_type_reach(symbols, n, projected),
         NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => children.get(..1).unwrap_or_default(),
