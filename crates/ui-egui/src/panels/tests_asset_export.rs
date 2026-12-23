@@ -938,6 +938,50 @@ fn a_gradients_picture_downloads_with_the_mesh_as_one_zip() {
     assert!(has_name("Box.usda") && has_name("Box-texture-1.png"));
 }
 
+/// Exported with picture assets, 3D assets keep their warnings: the web's status bar names them
+/// after both downloads, and a joint export into a folder lists them before the pictures' own.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_3d_assets_warnings_stay_when_pictures_are_exported_with_it() {
+    let dir = vectorcraft_testkit::TempDir::new("joint-mesh-warnings");
+    let folder = dir.to_string_lossy().replace('\\', "/");
+    let mut png = std::io::Cursor::new(vec![]);
+    image::RgbaImage::from_pixel(2, 2, image::Rgba([90, 90, 90, 255])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let map = vectorcraft_format::base64_encode(&png.into_inner());
+    for web in [true, false] {
+        let (mut app, log, [a, b]) = app(web);
+        app.run("material.new", json!({"name": "Brick"})).unwrap();
+        // An OBJ has no place for this map, which the export warns of.
+        app.run("material.setMap", json!({"name": "Brick", "role": "ambientOcclusion", "dataBase64": map})).unwrap();
+        app.run("material.apply", json!({"name": "Brick", "ids": [a]})).unwrap();
+        app.run("layer.setProps", json!({"id": a, "name": "Box"})).unwrap();
+        app.run("assets.add3D", json!({"ids": [a], "format": "obj"})).unwrap();
+        app.run("assets.add", json!({"ids": [b], "name": "Flat"})).unwrap();
+        let ids = asset_ids(&mut app);
+        if web {
+            super::asset_export::export(&mut app, ids);
+            assert_eq!(log.borrow().len(), 2, "{}", app.ui.status);
+        } else {
+            let [mesh, picture] = ids[..] else { panic!("{ids:?}") };
+            let staged = crate::io::export::stage_joint_assets(
+                &mut app,
+                json!({"folder": folder, "assets": [mesh]}),
+                json!({"folder": folder, "assets": [picture], "formats": [{"format": "png", "quality": 50}]}),
+            )
+            .unwrap();
+            let asking = crate::io::save::ReplaceAsk::new(&mut app, "");
+            staged.write(&mut app, asking).unwrap();
+            crate::background::wait_all(&mut app);
+            assert!(dir.join("Box.obj").exists() && dir.join("Flat.png").exists(), "{}", app.ui.status);
+        }
+        let (status, notes) = app.ui.status_notes.clone().unwrap_or_default();
+        assert_eq!(status, app.ui.status, "web: {web}");
+        assert!(notes.first().is_some_and(|n| n.contains("ambient occlusion")), "web: {web}, {notes:?}, {status}");
+        let own: Vec<bool> = notes[1..].iter().map(|n| n.contains("quality")).collect();
+        assert_eq!(own, if web { vec![] } else { vec![true] }, "web: {web}, {notes:?}");
+    }
+}
+
 /// When the 3D assets fail to export, Export leaves the picture assets unexported and the status
 /// bar keeps the 3D error.
 #[test]

@@ -1158,12 +1158,33 @@ fn report_exported(app: &mut VectorcraftApp, r: Value, folder: &str, hidden: Opt
     Ok(r)
 }
 
+/// Puts `notes` before the warnings of the reply `r`.
+fn prepend_notes(r: &mut Value, mut notes: Vec<String>) {
+    if !notes.is_empty() {
+        notes.extend(notes_of(r));
+        r["warnings"] = json!(notes);
+    }
+}
+
+/// Shows the warnings `notes` of the meshes downloaded before the pictures of the reply `r`, and
+/// the pictures' own after them, in the status bar.
+pub(crate) fn report_after_meshes(app: &mut VectorcraftApp, mut r: Value, notes: Vec<String>) {
+    if notes.is_empty() {
+        return;
+    }
+    prepend_notes(&mut r, notes);
+    let name = r["name"].as_str().or_else(|| r["files"][0]["name"].as_str()).unwrap_or("Export.zip");
+    report_saved(app, name.rsplit('/').next().unwrap_or(name), &r);
+}
+
 /// A prepared joint export; its pictures are encoded on the export lane before either half writes.
 pub(crate) struct JointAssets {
     files: StagedFiles,
     export: Option<ScreenExport>,
     meshes: Value,
     pictures: Value,
+    /// The warnings of the mesh export, reported before those of the pictures.
+    mesh_notes: Vec<String>,
     reply: Value,
     folder: String,
     written: usize,
@@ -1237,6 +1258,7 @@ impl JointAssets {
                         batch.reply = export
                             .write(&mut |p, b| batch.files.push(p, b).map_err(vectorcraft_engine::EngineError::Other))
                             .map_err(|e| e.to_string())?;
+                        prepend_notes(&mut batch.reply, std::mem::take(&mut batch.mesh_notes));
                     }
                     // Encoding and a pending question can outlive directory identities.
                     let mut destinations = std::collections::HashSet::new();
@@ -1342,6 +1364,7 @@ pub(crate) fn stage_joint_assets(app: &mut VectorcraftApp, mut meshes: Value, pi
         export: Some(export),
         meshes: original,
         pictures,
+        mesh_notes: notes_of(&r),
         reply: Value::Null,
         folder,
         written: 0,

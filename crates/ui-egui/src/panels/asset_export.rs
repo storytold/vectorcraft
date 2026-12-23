@@ -387,14 +387,27 @@ fn write_both(app: &mut VectorcraftApp, meshes: Option<Value>, pictures: Option<
             app,
             EXPORT_3D,
             meshes,
-            Some(Box::new(move |app| write_both(app, None, pictures, &allowed).map(|()| Value::Null))),
+            Some(Box::new(move |app| {
+                if let Some(pictures) = pictures {
+                    // The report of the pictures replaces the one of the meshes, whose warnings it keeps.
+                    let notes = app.ui.status_notes.take().filter(|(status, _)| *status == app.ui.status).map(|(_, notes)| notes);
+                    let reply = write_pictures(app, pictures, &allowed)?;
+                    io::export::report_after_meshes(app, reply, notes.unwrap_or_default());
+                }
+                Ok(Value::Null)
+            })),
             retry,
         )?;
     } else if let Some(pictures) = pictures {
-        io::save::allow_replacing(app, allowed);
-        io::export_files(app, EXPORT, pictures)?;
+        write_pictures(app, pictures, allowed)?;
     }
     Ok(())
+}
+
+/// Writes the `pictures`, which may replace the files in `allowed`.
+fn write_pictures(app: &mut VectorcraftApp, pictures: Value, allowed: &[String]) -> Result<Value, String> {
+    io::save::allow_replacing(app, allowed);
+    io::export_files(app, EXPORT, pictures)
 }
 
 /// Create Sub-folders for the remembered settings `saved`, as Export for Screens opens on it: off
