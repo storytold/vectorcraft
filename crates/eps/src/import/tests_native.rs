@@ -4425,6 +4425,93 @@ fn editing_data_keeps_named_paragraph_styles_and_local_overrides() {
 }
 
 #[test]
+fn editing_data_keeps_named_character_styles_and_local_overrides() {
+    let stories = [("Styled\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0), ("Plain\r", 0, (8200.0, 8160.0), (0.0, 0.0), 0.0)];
+    let doc = text_document(&stories)
+        .replacen(
+            "/0 << /1 ",
+            "/0 << /5 << /0 [ << /0 << /0 (Normal) /6 << /8 21 >> >> >> \
+             << /0 << /0 (Title) /5 0 /6 << /0 0 /1 18 >> >> >> ] >> /1 ",
+            1,
+        )
+        .replacen("/0 () /5 0 /6 << /0 0 /1 14.0", "/0 () /5 1 /6 << /0 0 /1 14.0", 1);
+    let layers = layer("Back", true, &square(10, 10)) + &layer("Spare", false, &(text_object(0) + &text_object(1)));
+    let result = import(&eps(&page_square(10, 10), &native_with_text(&layers, &doc))).unwrap();
+    let catalog = &result.document.char_styles;
+    assert_eq!(catalog.iter().map(|style| style.name.as_str()).collect::<Vec<_>>(), ["[Normal Character Style]", "Title"]);
+    assert_eq!(catalog[1].attrs["size"], serde_json::json!(18.0));
+    assert_eq!(catalog[1].attrs["tracking"], serde_json::json!(21.0));
+    assert_eq!(catalog[1].attrs["fontAxes"], serde_json::json!({}));
+    let text = text_of(&result.document.layers[1]);
+    assert_eq!(text.len(), 2);
+    assert_eq!(text[0].runs[0].style.style_name.as_deref(), Some("Title"));
+    assert_eq!(text[0].runs[0].style.size, 14.0);
+    assert_eq!(text[0].runs[0].style.tracking, 21.0);
+    for (key, expected) in [
+        ("font_version", serde_json::json!(text[0].runs[0].style.font_version)),
+        ("font_postscript", serde_json::json!(text[0].runs[0].style.font_postscript)),
+    ] {
+        assert_eq!(catalog[1].attrs.get(key), Some(&expected));
+    }
+    assert!(text[1].runs[0].style.style_name.is_none());
+}
+
+#[test]
+fn editing_data_rejects_fractional_character_style_references() {
+    let stories = [("Child\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0), ("Invalid\r", 0, (8200.0, 8160.0), (0.0, 0.0), 0.0)];
+    let doc = text_document(&stories).replacen(
+        "/0 << /1 ",
+        "/0 << /5 << /0 [ << /0 << /0 (Normal) /6 << /8 21 >> >> >> \
+             << /0 << /0 (Parent) /5 0 /6 << /8 78 >> >> >> \
+             << /0 << /0 (Child) /5 1.5 /6 << /9 4 >> >> >> ] >> /1 ",
+        1,
+    );
+    let run = "/0 () /5 0 /6 << /0 0 /1 14.0";
+    let doc = doc.replacen(run, "/0 () /5 2 /6 << /0 0 /1 14.0", 1).replacen(run, "/0 () /5 1.5 /6 << /0 0 /1 14.0", 1);
+    let layers = layer("Back", true, &square(10, 10)) + &layer("Spare", false, &(text_object(0) + &text_object(1)));
+    let result = import(&eps(&page_square(10, 10), &native_with_text(&layers, &doc))).unwrap();
+    let catalog = &result.document.char_styles;
+    let child = catalog.iter().find(|style| style.name == "Child").expect("the named child still imports");
+    assert_eq!(child.attrs["baseline_shift"], serde_json::json!(4.0));
+    assert!(!child.attrs.contains_key("tracking"), "the rejected parent adds no catalog attributes");
+    let text = text_of(&result.document.layers[1]);
+    assert_eq!(text.len(), 2);
+    let child_run = &text[0].runs[0].style;
+    assert_eq!(child_run.style_name.as_deref(), Some("Child"));
+    assert_eq!((child_run.baseline_shift, child_run.tracking), (4.0, 21.0));
+    let invalid_run = &text[1].runs[0].style;
+    assert!(invalid_run.style_name.is_none());
+    assert_eq!(invalid_run.tracking, 21.0);
+}
+
+#[test]
+fn character_style_catalog_and_runs_share_the_ancestry_depth_limit() {
+    let mut sheets = String::from("<< /0 << /0 (Normal) /6 << /8 21 >> >> >> ");
+    for index in 1..=17 {
+        let features = match index {
+            1 => "/56 false",
+            17 => "/53 << /99 /CAITextPaint /0 << /0 2 /1 [ 1.0 0.0 1.0 0.0 0.0 ] >> >>",
+            _ => "",
+        };
+        sheets.push_str(&format!("<< /0 << /0 (Style {index}) /5 {} /6 << {features} >> >> >> ", index - 1));
+    }
+    let stories = [("Deep\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0)];
+    let doc = text_document(&stories).replacen("/0 << /1 ", &format!("/0 << /5 << /0 [ {sheets} ] >> /1 "), 1).replacen(
+        "/0 () /5 0 /6 << /0 0 /1 14.0",
+        "/0 () /5 17 /6 << /0 0 /1 14.0",
+        1,
+    );
+    let layers = layer("Back", true, &square(10, 10)) + &layer("Spare", false, &text_object(0));
+    let result = import(&eps(&page_square(10, 10), &native_with_text(&layers, &doc))).unwrap();
+    let style = result.document.char_styles.iter().find(|style| style.name == "Style 17").unwrap();
+    let text = text_of(&result.document.layers[1]);
+    let run = &text[0].runs[0].style;
+    assert_eq!(run.style_name.as_deref(), Some("Style 17"));
+    assert!(!run.fill.is_none());
+    assert_eq!(style.attrs["fill"], serde_json::json!(run.fill));
+}
+
+#[test]
 fn editing_data_resolves_direct_paragraph_sheet_references() {
     let stories = [("Heading\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0), ("Invalid\r", 0, (8200.0, 8160.0), (0.0, 0.0), 0.0)];
     let mut doc = text_document(&stories)
@@ -8029,8 +8116,9 @@ fn glyphs_only_story(text: &str, frame: usize) -> String {
 /// of it. The side is the one the glyphs stand on once laid out, on the path the object ends up
 /// with: a path that runs the other way, the same path flipped, or a copy whose own art path runs
 /// the other way puts them on the other side. A layout with its glyphs but not their positions is
-/// read the same way; one with positions keeps the spacing fitted from them. Other alignments and
-/// effects, and vertical type, keep no spacing. A frame whose matrix scales its layout up scales
+/// read the same way; one with positions keeps the spacing fitted from them. Type aligned by its
+/// ascender takes a number below 0 the other way round: a fifth of it inside the curve, half of it
+/// outside. Other alignments and effects, and vertical type, keep no spacing. A frame whose matrix scales its layout up scales
 /// the number with it, as it does the type and a fitted spacing.
 #[test]
 fn type_on_a_path_without_glyph_positions_is_spaced_by_its_frames_number() {
@@ -8079,6 +8167,9 @@ fn type_on_a_path_without_glyph_positions_is_spaced_by_its_frames_number() {
         frame_in(&clockwise, &format!("/2 [ 2 0 0 2 0 0 ] {options}"), 2.0),
         frame(&clockwise, "/11 << /18 20.0 /6 false >>"),
         frame(&clockwise, "/11 << /4 5000 /6 false >>"),
+        frame(&clockwise, "/11 << /2 0 /4 -20 /18 -20.0 /6 false >>"),
+        frame(&other_way, "/11 << /2 0 /4 -20 /18 -20.0 /6 false >>"),
+        frame(&clockwise, "/11 << /2 2 /4 20 /18 20.0 /6 false >>"),
     ];
     let mut stories: Vec<String> = (0..6usize).map(|i| story("ABC\\r", &[i], "/0 0", "/1 8.0")).collect();
     stories.push(glyphs_only_story("ABC", 6));
@@ -8087,7 +8178,7 @@ fn type_on_a_path_without_glyph_positions_is_spaced_by_its_frames_number() {
     stories.push(story("ABC\\r", &[8], "/0 0", "/1 8.0"));
     stories.push(story("ABC\\r", &[9], "/0 0", "/1 8.0"));
     stories.push(story("ABC\\r", &[10], "/0 0", "/1 8.0"));
-    stories.push(story("ABC\\r", &[11], "/0 0", "/1 8.0"));
+    stories.extend((11..15usize).map(|i| story("ABC\\r", &[i], "/0 0", "/1 8.0")));
     let doc = document_of(&frames, &stories);
     // The last object is a copy whose own art path is the circle drawn the other way round from
     // its frame's.
@@ -8102,11 +8193,11 @@ fn type_on_a_path_without_glyph_positions_is_spaced_by_its_frames_number() {
     let copy = format!(
         "/AI11Text :\n0 /FreeUndo ,\n0 /FrameIndex ,\n8 /StoryIndex ,\n/Art :\nX=\n{art_circle}N\n;\n/ConfiningPath ,\n2 /TextAntialiasing ,\n;\n"
     );
-    let objects: String = (0..8).map(text_object).collect::<String>() + &copy + &text_object(9) + &text_object(10) + &text_object(11);
+    let objects: String = (0..8).map(text_object).collect::<String>() + &copy + &(9..15).map(text_object).collect::<String>();
     let art = native_with_text(&(layer("Back", true, &square(10, 10)) + &layer("Spare", false, &objects)), &doc);
     let r = import(&eps(&page_square(10, 10), &art)).unwrap();
     let texts = text_of(&r.document.layers[1]);
-    assert_eq!(texts.len(), 12, "{:?}", r.warnings);
+    assert_eq!(texts.len(), 15, "{:?}", r.warnings);
     // How far the middle of the laid-out glyphs' outlines stands from the circle's centre.
     let reach = |t: &vectorcraft_doc::TextObject| {
         let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
@@ -8131,8 +8222,15 @@ fn type_on_a_path_without_glyph_positions_is_spaced_by_its_frames_number() {
     assert!((spacings[0] - spacings[1]).abs() > 1.0, "{spacings:?}");
     assert!((spacings[1] - spacings[2]).abs() < 1e-9, "{spacings:?}");
     assert!((spacings[0] - spacings[8]).abs() > 1.0, "{spacings:?}");
-    // Aligned by the ascender, under Skew, and vertical, the number isn't taken.
-    assert_eq!((spacings[3], spacings[4], spacings[5]), (0.0, 0.0, 0.0));
+    // Aligned by the ascender, a number below 0 closes the glyphs up where the path turns towards
+    // their tops, at a fifth of it, and opens them up at half of it on the other side.
+    for (below, above) in [(12, 0), (13, 1)] {
+        let expected = if spacings[above] < 5.0 { -10.0 } else { -4.0 };
+        assert!((spacings[below] - expected).abs() < 1e-9, "object {below}: {spacings:?}");
+    }
+    // Above 0 aligned by the ascender, under Skew, vertical, and aligned by the center, the number
+    // isn't taken.
+    assert_eq!((spacings[3], spacings[4], spacings[5], spacings[14]), (0.0, 0.0, 0.0, 0.0));
     // A layout without positions is read as none; one with positions keeps its fit.
     assert!((spacings[6] - spacings[0]).abs() < 1e-9, "{spacings:?}");
     assert!((spacings[7] - 8.0).abs() < 0.05, "{spacings:?}");
