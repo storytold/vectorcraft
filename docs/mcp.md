@@ -11748,7 +11748,8 @@ reads as Add.
 The Eyedropper: `appearance.copyFrom {source}` copies what the Eyedropper Options pick up and apply from `source` to the
 selection (`ids`); `reverse: true` copies the selection's attributes onto `source` (Alt-click), or with nothing selected
 what the last copy without `reverse` picked up (a copy made then, kept for the session), and `append: true` adds
-the source's fills and strokes on top of each target's stack (Shift+Alt-click). `defaultsOnly: true` copies the enabled
+the source's fills, strokes and effects on top of each target's stack (Shift+Alt-click); from type to type, the rows
+below the source's Characters row go right below the target's Characters row. `defaultsOnly: true` copies the enabled
 fill, stroke and weight into paint defaults without changing selected art; it cannot be combined with `ids`, `reverse`
 or `append`. The Live Paint Bucket uses this for Alt-click sampling on vector art. On an image, it uses
 `paint.sampleColor {color, stroke: false, ids: [], clearStroke: true}` to set a solid fill default from the sampled
@@ -11769,8 +11770,11 @@ sets them; a tree names flags under `appearance` (`transparency`, `fill` `{color
 branch sets all of it. With every fill and stroke attribute picked up and applied, a copy without `append` replaces
 the whole appearance stack of each path, compound path and type object it reaches, whichever Appearance panel row is
 active. A copy onto the selection makes an exception for type with an active object paint row: even a whole copy
-writes its focal rows and keeps its characters' paint of the kinds its stack holds. Type with rows of its own
-otherwise gets the picked rows below its Characters row, and its characters keep no fill or stroke.
+writes its focal rows and keeps its characters' paint of the kinds its stack holds. Any other whole copy from type to
+type, except onto a graph label, gives the characters the fill and stroke of the source's first characters and replaces
+the target's rows and effects with the source's own, its Characters row in the same place, so a stroke behind the
+source's characters stays behind the target's. From an object that isn't type, type with rows of its own gets the picked
+rows below its Characters row, and its characters keep no fill or stroke.
 An explicit `ids` whole copy follows that replacement rule and clears the active row on a replaced stack;
 Undo and Redo restore the row with its stack and bring that row's fill or stroke proxy forward. A copy of some
 fill or stroke attributes without `append` onto the selection writes the focal fill and stroke of each selected path, compound path
@@ -11781,8 +11785,8 @@ a partial copy without `append` writes the topmost rows, which the graph keeps; 
 and `append` adds rows. For a copy to focal rows, type whose own stack has a fill row takes the picked fill attributes
 on its focal fill row and keeps its characters' fill, and the same holds for a stroke row. Without `append`, a graph
 label takes the paints on its characters, which the graph keeps for its kind of label, and leaves its own rows as
-they are; `append` adds rows and leaves its characters as they were. Type with rows of its own, as `source`, gives those rows, with its
-characters' painted fill or stroke for a kind it has no row of. Which row a copy writes is VectorCraft's own rule.
+they are; `append` adds rows and leaves its characters as they were. Outside the type to type copy above, type with rows
+of its own, as `source`, gives those rows, with its characters' painted fill or stroke for a kind it has no row of. Which row a copy writes is VectorCraft's own rule.
 `paint.sampleColor {color}` puts a sampled color into the active proxy, the fill or the stroke
 ([copying a sampled color](https://helpx.adobe.com/illustrator/desktop/special-effects-styles/apply-graphic-styles/copy-appearance-attributes-between-objects.html)
 goes to whichever of the two is active), and into the active Appearance row of that kind when there is one, so type

@@ -4123,6 +4123,8 @@ Colored Inflate's composited facets that are simple polygons are each one filled
 
 `appearance.copyFrom` reads the source's effective character dimensions and converts them into each target's local text space, preserving target placement, rotation, shear and reflection (#6404). Point and area text, grouped text, highlighted ranges, reverse and remembered sampling, attribute opt-outs, Undo/Redo and native-file round trips are regression-tested. Picks with unrepresentable dimensions or text that would extend beyond the canvas leave the document, paint defaults and remembered sample intact. Paint-only copying remains available. Tests: `crates/engine/src/tests/eyedropper.rs` (`scaled_type_pick_*`). Scores and estimates unchanged.
 
+A whole `appearance.copyFrom` from type to type (the Eyedropper, or the Appearance panel's thumbnail dropped on the canvas) copies every row and effect and keeps each row on its side of the Characters row; Shift+Alt-click adds the rows on those sides (#14345). Tests: `crates/engine/src/tests/eyedropper.rs` (`type_gives_other_type_*`, `an_appended_type_row_keeps_its_side_of_the_characters`).
+
 ## Highlighted-text Eyedropper (2026-10-21)
 
 Type/Eyedropper switches preserve highlighted characters; sampling changes only their enabled

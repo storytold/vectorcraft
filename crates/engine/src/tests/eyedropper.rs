@@ -1725,6 +1725,208 @@ fn type_with_a_fill_row_gives_its_characters_stroke_as_a_source() {
     assert_eq!(n.appearance.stroke().unwrap().paint.color().unwrap().to_hex(), "#00ff00");
 }
 
+/// Point type at (`x`, 300) with characters of color `fill`, `below` rows under its characters and `above` rows over
+/// them, each row a fill or, with a width, a stroke.
+fn type_with_rows(s: &mut Session, x: f64, fill: &str, below: &[(&str, Option<f64>)], above: &[(&str, Option<f64>)]) -> NodeId {
+    use vectorcraft_doc::{AppearanceItem, FillLayer, StrokeLayer};
+
+    let id = id_of(s.execute("text.create", &json!({"x": x, "y": 300, "text": "Type"})).unwrap());
+    s.execute("paint.setFill", &json!({"color": fill})).unwrap();
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    let row = |&(hex, width): &(&str, Option<f64>)| {
+        let paint = Paint::solid(Color::from_hex(hex).unwrap());
+        match width {
+            Some(w) => AppearanceItem::Stroke(StrokeLayer::new(paint, w)),
+            None => AppearanceItem::Fill(FillLayer::new(paint)),
+        }
+    };
+    let rows: Vec<AppearanceItem> = below.iter().chain(above).map(row).collect();
+    s.edit("Rows", |d, _| {
+        let n = d.node_mut(id).unwrap();
+        n.appearance.items = rows;
+        n.appearance.set_contents_at(below.len());
+        Ok(())
+    })
+    .unwrap();
+    id
+}
+
+/// The colors of the rows below and above the characters of type, from the bottom up.
+fn rows_around(n: &Node) -> (Vec<String>, Vec<String>) {
+    let (below, above) = n.appearance.split_contents();
+    let hex = |rows: &[vectorcraft_doc::AppearanceItem]| rows.iter().map(|it| it.paint().color().unwrap().to_hex()).collect();
+    (hex(below), hex(above))
+}
+
+/// A copy from type with a white stroke behind red characters keeps the stroke behind them, on plain type and on type
+/// with rows, given by `ids` (a drop of the Appearance panel's thumbnail) or selected (#14345).
+#[test]
+fn type_gives_other_type_its_stroke_behind_the_characters() {
+    for (rows, by_ids) in [(false, true), (false, false), (true, true), (true, false)] {
+        let mut s = session();
+        let src = type_with_rows(&mut s, 300.0, "#ff0000", &[("#ffffff", Some(5.0))], &[]);
+        let own: &[(&str, Option<f64>)] = if rows { &[("#0000ff", None)] } else { &[] };
+        let dst = type_with_rows(&mut s, 10.0, "#000000", &[], own);
+        let (before, undo) = (node(&s, dst), undo_len(&s));
+        let pick = if by_ids { json!({"source": src.0, "ids": [dst.0]}) } else { json!({"source": src.0}) };
+        s.execute("appearance.copyFrom", &pick).unwrap();
+        let n = node(&s, dst);
+        assert_eq!(rows_around(&n), (vec!["#ffffff".into()], vec![]), "rows: {rows}, by ids: {by_ids}");
+        assert_eq!(n.appearance.stroke_width(), 5.0);
+        assert_eq!(character_fill(&n), "#ff0000");
+        let NodeKind::Text(t) = &n.kind else { panic!("not type") };
+        assert!(t.runs[0].style.stroke.is_none(), "the row's stroke stays off the characters");
+        assert_eq!(undo_len(&s), undo + 1, "one undo step");
+        s.execute("appearance.copyFrom", &pick).unwrap();
+        assert_eq!(undo_len(&s), undo + 1, "the same copy again changes nothing");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(node(&s, dst), before);
+    }
+}
+
+/// Every row of type goes to other type on its side of the characters, with the object's effects.
+#[test]
+fn type_gives_other_type_every_row_and_effect() {
+    let mut s = session();
+    let src = type_with_rows(&mut s, 300.0, "#ff0000", &[("#ffffff", Some(9.0)), ("#00ff00", Some(5.0))], &[("#0000ff", None)]);
+    s.execute("effect.apply", &json!({"effect": "distort.roughen", "ids": [src.0]})).unwrap();
+    let dst = type_with_rows(&mut s, 10.0, "#000000", &[], &[]);
+    s.execute("appearance.copyFrom", &json!({"source": src.0, "ids": [dst.0]})).unwrap();
+    let (from, to) = (node(&s, src), node(&s, dst));
+    assert_eq!(rows_around(&to), (vec!["#ffffff".into(), "#00ff00".into()], vec!["#0000ff".into()]));
+    assert_eq!(to.appearance.effects.len(), 1);
+    assert_eq!(to.appearance, from.appearance);
+    assert_eq!(character_fill(&to), "#ff0000");
+}
+
+/// Undo of a copy that gave plain type its first row leaves no active row behind for the next copy to write.
+#[test]
+fn undo_of_a_copied_type_row_clears_the_active_row() {
+    let mut s = session();
+    let src = type_with_rows(&mut s, 300.0, "#ff0000", &[("#ffffff", Some(5.0))], &[]);
+    let dst = type_with_rows(&mut s, 10.0, "#000000", &[], &[]);
+    s.execute("appearance.copyFrom", &json!({"source": src.0})).unwrap();
+    s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(node(&s, dst).appearance.items.is_empty());
+    assert!(s.active_appearance_item.is_none());
+}
+
+/// Plain type clears the rows and effects of the type it is copied to, whose characters take its paints.
+#[test]
+fn plain_type_clears_the_rows_of_other_type() {
+    let mut s = session();
+    let src = type_with_rows(&mut s, 300.0, "#ff0000", &[], &[]);
+    let dst = type_with_rows(&mut s, 10.0, "#000000", &[("#ffffff", Some(5.0))], &[("#0000ff", None)]);
+    s.execute("effect.apply", &json!({"effect": "distort.roughen", "ids": [dst.0]})).unwrap();
+    s.execute("appearance.copyFrom", &json!({"source": src.0, "ids": [dst.0]})).unwrap();
+    let n = node(&s, dst);
+    assert_eq!(rows_around(&n), (vec![], vec![]));
+    assert!(n.appearance.effects.is_empty());
+    assert_eq!(character_fill(&n), "#ff0000");
+}
+
+/// Alt-click gives the clicked type the rows of the selected type, or with nothing selected those of the type picked up
+/// last, on their side of the characters.
+#[test]
+fn a_reverse_copy_and_the_remembered_type_keep_the_stroke_behind_the_characters() {
+    let mut s = session();
+    let src = type_with_rows(&mut s, 300.0, "#ff0000", &[("#ffffff", Some(5.0))], &[]);
+    let [first, second] = [10.0, 150.0].map(|x| type_with_rows(&mut s, x, "#000000", &[], &[]));
+    s.execute("select.set", &json!({"ids": [src.0]})).unwrap();
+    s.execute("appearance.copyFrom", &json!({"source": first.0, "reverse": true})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    s.execute("appearance.copyFrom", &json!({"source": src.0})).unwrap();
+    s.execute("appearance.copyFrom", &json!({"source": second.0, "reverse": true})).unwrap();
+    for id in [first, second] {
+        let n = node(&s, id);
+        assert_eq!(rows_around(&n), (vec!["#ffffff".into()], vec![]));
+        assert_eq!(character_fill(&n), "#ff0000");
+    }
+}
+
+/// Shift+Alt-click adds each row of type on its side of the other type's characters, the characters' fill on top of
+/// them, and the active row stays the same row.
+#[test]
+fn an_appended_type_row_keeps_its_side_of_the_characters() {
+    let mut s = session();
+    let src = type_with_rows(&mut s, 300.0, "#ff0000", &[("#ffffff", Some(5.0))], &[("#00ff00", Some(1.0))]);
+    let dst = type_with_rows(&mut s, 10.0, "#000000", &[("#777777", Some(9.0))], &[("#0000ff", None)]);
+    s.execute("appearance.setActiveItem", &json!({"index": 1})).unwrap();
+    s.execute("appearance.copyFrom", &json!({"source": src.0, "append": true})).unwrap();
+    let n = node(&s, dst);
+    let (below, above) = rows_around(&n);
+    assert_eq!(below, ["#777777", "#ffffff"]);
+    assert_eq!(above, ["#0000ff", "#ff0000", "#00ff00"]);
+    assert_eq!(character_fill(&n), "#000000", "the characters keep their fill");
+    assert_eq!(s.appearance_item(), Some(2), "the blue fill moved up over the added stroke");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.appearance_item(), Some(1));
+    // A row below the characters stays where it is.
+    s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+    s.execute("appearance.copyFrom", &json!({"source": src.0, "append": true})).unwrap();
+    assert_eq!(s.appearance_item(), Some(0));
+}
+
+/// An append with only stroke color picked up leaves out the characters' fill and keeps the strokes' sides, and brings
+/// the effect of type without rows.
+#[test]
+fn an_append_from_type_adds_only_the_picked_kinds_and_its_effects() {
+    let mut s = session();
+    let src = type_with_rows(&mut s, 300.0, "#ff0000", &[("#ffffff", Some(5.0))], &[]);
+    let plain = type_with_rows(&mut s, 400.0, "#ff0000", &[], &[]);
+    s.execute("effect.apply", &json!({"effect": "distort.roughen", "ids": [plain.0]})).unwrap();
+    let dst = type_with_rows(&mut s, 10.0, "#000000", &[], &[]);
+    let strokes = json!({"appearance": {"fill": false}});
+    s.execute("appearance.copyFrom", &json!({"source": src.0, "append": true, "pickUp": strokes})).unwrap();
+    assert_eq!(rows_around(&node(&s, dst)), (vec!["#ffffff".into()], vec![]));
+    s.execute("appearance.copyFrom", &json!({"source": plain.0, "append": true, "pickUp": strokes})).unwrap();
+    assert_eq!(node(&s, dst).appearance.effects.len(), 1);
+}
+
+/// A pick of some attributes from type, and a pick onto a path, take the rows as before: no Characters row goes to a path.
+#[test]
+fn a_path_takes_the_rows_of_type_without_a_characters_row() {
+    let mut s = session();
+    let src = type_with_rows(&mut s, 300.0, "#ff0000", &[("#ffffff", Some(5.0))], &[]);
+    let dst = rect(&mut s, 10.0);
+    s.execute("appearance.copyFrom", &json!({"source": src.0, "ids": [dst.0]})).unwrap();
+    let n = node(&s, dst);
+    assert_eq!((fill_hex(&n, None), n.appearance.stroke_width()), ("#ff0000".into(), 5.0));
+    assert_eq!(n.appearance.contents_index, None);
+    // A group's Contents row does not go to a path either.
+    let a = rect(&mut s, 400.0);
+    let b = rect(&mut s, 470.0);
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    let group = id_of(s.execute("object.group", &json!({})).unwrap());
+    let stack = node(&s, src).appearance.clone();
+    s.edit("Rows", |d, _| {
+        d.node_mut(group).unwrap().appearance = stack;
+        Ok(())
+    })
+    .unwrap();
+    s.execute("appearance.copyFrom", &json!({"source": group.0, "ids": [dst.0]})).unwrap();
+    let n = node(&s, dst);
+    assert_eq!((n.appearance.items.len(), n.appearance.contents_index), (1, None));
+}
+
+/// Placed gradients of type land at the same place relative to the type they are copied to.
+#[test]
+fn a_copied_type_row_places_its_gradient_on_the_new_type() {
+    let mut s = session();
+    let src = type_with_rows(&mut s, 300.0, "#ff0000", &[("#ffffff", None)], &[]);
+    let dst = type_with_rows(&mut s, 10.0, "#000000", &[], &[]);
+    let start = |n: &Node| match &n.appearance.fill_at(Some(0)).unwrap().paint {
+        Paint::Gradient(g) => g.geom.as_ref().unwrap().start - n.geometric_bounds().unwrap().origin(),
+        _ => panic!("not a gradient"),
+    };
+    s.execute("paint.setFill", &json!({"ids": [src.0], "item": 0, "gradient": {"kind": "linear"}})).unwrap();
+    s.execute("paint.setGradientGeom", &json!({"ids": [src.0], "item": 0, "start": [305, 295], "end": [320, 295]})).unwrap();
+    s.execute("appearance.copyFrom", &json!({"source": src.0, "ids": [dst.0]})).unwrap();
+    let (from, to) = (start(&node(&s, src)), start(&node(&s, dst)));
+    assert!((from - to).hypot() < 1e-6, "{from:?} and {to:?}");
+}
+
 /// A pick onto `ids` writes the topmost rows, whichever row is active, and an `item` param does not change that.
 #[test]
 fn a_pick_onto_ids_writes_the_top_fill_whichever_row_is_active() {
