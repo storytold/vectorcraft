@@ -1,6 +1,8 @@
 //! `XMPMeta.iterator` and the `XMPIterator` objects it makes, each of which holds a [`Walk`].
 
-use super::{arg, flags, ids, meta_of, method, namespace, only, property, registry, spend, spend_tree, target, this_meta, wrong_object, xmp_error};
+use super::{
+    arg, flags, ids, meta_of, method, namespace, only, property, registry, spend, spend_tree, spend_work, target, this_meta, wrong_object, xmp_error,
+};
 use crate::heap::{Class, OBJECT_BYTES, ObjId, Object};
 use crate::interp::{Abrupt, ErrorType, Interp, JsResult};
 use crate::value::Value;
@@ -80,7 +82,7 @@ fn next(i: &mut Interp, this: Value, _: &[Value], _: bool) -> JsResult<Value> {
         let work = walk_of(i, &this, what)?.work();
         spend_tree(i, work)?;
         let cost = walk_of(i, &this, what)?.cost();
-        spend(i, cost.lookups)?;
+        spend_work(i, cost.lookups)?;
         i.reserve_heap(cost.room.saturating_add(work.saturating_mul(2)))?;
         let walked = {
             let Some(o) = this.as_object() else { return Err(wrong_object(i, what, "XMPIterator")) };

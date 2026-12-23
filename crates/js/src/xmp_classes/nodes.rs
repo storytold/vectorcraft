@@ -4,7 +4,7 @@
 
 use super::{
     Target, arg, change_counted, flags, meta_of, namespace, not_alt_text, not_array, not_handled, not_simple, only, out_of_range, property, registry,
-    set_lang, spend, spend_tree, target, text, this_meta, xml_text, xmp_error,
+    set_lang, spend, spend_tree, spend_work, target, text, this_meta, xml_text, xmp_error,
 };
 use crate::heap::ObjId;
 use crate::interp::{Abrupt, ErrorType, HeldBytes, Interp, JsResult};
@@ -64,7 +64,7 @@ fn read_tree(i: &mut Interp, o: ObjId, at: usize) -> JsResult<Result<Tree, XmpEr
         Ok(cost) => cost,
         Err(e) => return Ok(Err(e)),
     };
-    spend(i, cost.lookups)?;
+    spend_work(i, cost.lookups)?;
     i.reserve_heap(cost.room)?;
     Ok(Tree::from_value(&prop_at(i, o, at)?.value))
 }
@@ -124,8 +124,11 @@ fn edit_within(
         (None, None) => Tree::fresh(t.steps.first()).map_err(|fault| faulted(i, what, &t.path, fault))?,
     };
     let room = room(&tree);
-    spend(i, room)?;
-    i.reserve_heap(room)?;
+    if room != 0 {
+        spend(i, room)?;
+        // The change is made beside the tree.
+        i.reserve_heap(room.saturating_add(tree.heap_bytes()))?;
+    }
     // The steps an alias leads through come first.
     let alias = t.form.step().filter(|_| make);
     let fresh = match &alias {

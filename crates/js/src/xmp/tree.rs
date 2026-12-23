@@ -106,7 +106,7 @@ pub(crate) struct Cost {
     /// The most bytes the parsed XML, the tree and one more copy of its text hold together.
     pub(crate) room: usize,
     /// The bytes compared to find the namespaces of the names.
-    pub(crate) lookups: usize,
+    pub(crate) lookups: u64,
 }
 
 /// How many of each part an XML fragment has.
@@ -131,8 +131,9 @@ impl Parts {
     }
 }
 
-/// The most bytes reading the packet `text` takes besides copies of its text and the metadata it
-/// gives. The parts are counted without following comments and quotes, which can only add to them.
+/// The most bytes reading the packet `text` takes besides the metadata it gives: the parsed XML, and
+/// `text` itself with the copies of its texts in the XML and in the value being read. The parts are
+/// counted without following comments and quotes, which can only add to them.
 pub(crate) fn packet_room(text: &str) -> usize {
     let bytes = text.as_bytes();
     let mut found = Parts::default();
@@ -148,7 +149,7 @@ pub(crate) fn packet_room(text: &str) -> usize {
             _ => {}
         }
     }
-    found.room()
+    found.room().saturating_add(text.len().saturating_mul(4))
 }
 
 /// The parts of `xml`, as a [`Value::Other`] holds it: without comments, CDATA sections and
@@ -604,7 +605,7 @@ impl Tree {
                     return Err(XmpError::TooLarge);
                 }
                 // An element's name is looked up up to six times, among all the declarations in scope.
-                let lookups = (6 * parts.elements + parts.attributes).saturating_mul(BINDING_BYTES * (decls + 1));
+                let lookups = ((6 * parts.elements + parts.attributes) as u64).saturating_mul(BINDING_BYTES * (*decls as u64 + 1));
                 Ok(Cost { room: parts.room() + 4 * xml.len(), lookups })
             }
         }

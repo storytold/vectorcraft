@@ -27,7 +27,7 @@
 //! only spaces, tabs, carriage returns and line feeds count as indentation.
 //! [`find_packet`] finds only a UTF-8 packet. A realm registers at most [`MAX_NAMESPACES`] namespaces holding at most
 //! [`MAX_REGISTRY_BYTES`] bytes, each URI at most [`MAX_URI_BYTES`] bytes and each prefix at most
-//! [`MAX_PREFIX_BYTES`] bytes.
+//! [`MAX_PREFIX_BYTES`] bytes. A packet that declares a longer prefix is refused.
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -83,9 +83,9 @@ pub(crate) const MAX_REGISTRY_BYTES: usize = 1 << 20;
 /// The bytes counted for each namespace besides its URI and prefix.
 const ENTRY_BYTES: usize = 96;
 /// The bytes counted for comparing a prefix with one namespace binding.
-pub(crate) const BINDING_BYTES: usize = 32;
+pub(crate) const BINDING_BYTES: u64 = 32;
 /// The bytes counted for making a prefix and looking it up.
-const TRY_BYTES: usize = 1024;
+const TRY_BYTES: u64 = 1024;
 /// The `id` of a packet wrapper (XMP Specification Part 1, 7.3.2).
 const WRAPPER_ID: &str = "W5M0MpCehiHzreSzNTczkc9d";
 /// The most bytes [`find_packet`] reads of a packet header, from its `<?xpacket begin=` to its
@@ -309,9 +309,9 @@ pub(crate) struct Registry {
     /// The bytes the namespaces hold, as [`entry_bytes`] counts them.
     bytes: usize,
     /// The bytes compared since [`Registry::take_work`] was last called.
-    work: usize,
+    work: u64,
     /// The bytes of work after which a packet is no longer read ([`Registry::limit_work`]).
-    most_work: usize,
+    most_work: u64,
 }
 
 /// The bytes counted for the namespace `uri` with the prefix `prefix`: both strings are kept twice.
@@ -330,21 +330,23 @@ impl Default for Registry {
             uris: STANDARD.iter().map(|(p, u)| ((*p).to_string(), (*u).to_string())).collect(),
             bytes: STANDARD.iter().map(|(p, u)| entry_bytes(u, p)).sum(),
             work: 0,
-            most_work: usize::MAX,
+            most_work: u64::MAX,
         }
     }
 }
 
 impl Registry {
     /// The bytes compared since the last call to find free prefixes and, in the packets read, the
-    /// namespaces of names. A registration or a packet that was refused counts too.
-    pub(crate) fn take_work(&mut self) -> usize {
+    /// namespaces of names. A registration or a packet that was refused counts too. Ends the limit
+    /// [`Registry::limit_work`] set.
+    pub(crate) fn take_work(&mut self) -> u64 {
+        self.most_work = u64::MAX;
         std::mem::take(&mut self.work)
     }
 
     /// Lets the next packet be read until the namespaces of its names take more than `bytes` of
     /// work. What a read past that gives has no meaning: [`Registry::take_work`] is over `bytes`.
-    pub(crate) fn limit_work(&mut self, bytes: usize) {
+    pub(crate) fn limit_work(&mut self, bytes: u64) {
         self.most_work = bytes;
     }
 
@@ -384,7 +386,8 @@ impl Registry {
     }
 
     /// The prefix and retained bytes a registration would add, without adding the namespace. The
-    /// prefixes it tries are counted for [`Registry::take_work`].
+    /// prefixes it tries are counted for [`Registry::take_work`], and it stops with an error when
+    /// they take more than [`Registry::limit_work`] allows.
     pub(crate) fn registration(&mut self, uri: &str, suggested: &str) -> Result<(String, usize), XmpError> {
         if let Some(p) = self.prefix_of(uri) {
             return Ok((p.to_string(), 0));
@@ -401,12 +404,18 @@ impl Registry {
             return Err(XmpError::Namespaces);
         }
         let mut prefix = suggested.to_string();
-        let mut n = 1usize;
-        while self.uri_of(&prefix).is_some() {
-            prefix = format!("{suggested}_{n}_");
+        let mut n = 0usize;
+        loop {
+            self.work = self.work.saturating_add(TRY_BYTES);
+            if self.work > self.most_work {
+                return Err(XmpError::Namespaces);
+            }
+            if self.uri_of(&prefix).is_none() {
+                break;
+            }
             n += 1;
+            prefix = format!("{suggested}_{n}_");
         }
-        self.work = self.work.saturating_add(n.saturating_mul(TRY_BYTES));
         if prefix.len() > MAX_PREFIX_BYTES {
             return Err(XmpError::TooLarge);
         }
@@ -483,19 +492,19 @@ pub(crate) fn text_of_bytes(bytes: &[u8]) -> Result<String, XmpError> {
 struct Scope {
     bindings: Vec<(String, String)>,
     /// The bindings [`lookup`] went through and the prefixes [`collect_prefixes`] did.
-    compared: Cell<usize>,
+    compared: Cell<u64>,
     /// How many of them there may be; no name has a namespace after that.
-    most: usize,
+    most: u64,
 }
 
 impl Scope {
     fn new() -> Scope {
-        Scope { bindings: Vec::new(), compared: Cell::new(0), most: usize::MAX }
+        Scope { bindings: Vec::new(), compared: Cell::new(0), most: u64::MAX }
     }
 
     /// Counts `n` more comparisons. → whether they are within the most there may be.
     fn compare(&self, n: usize) -> bool {
-        self.compared.set(self.compared.get().saturating_add(n));
+        self.compared.set(self.compared.get().saturating_add(n as u64));
         self.compared.get() <= self.most
     }
 
@@ -527,6 +536,12 @@ fn valid_packet_names(element: &El) -> bool {
     valid_qualified_name(&element.name)
         && element.attrs.iter().all(|(name, _)| valid_qualified_name(name))
         && element.elements().all(valid_packet_names)
+}
+
+/// Is each prefix that `el` and the elements inside it declare at most [`MAX_PREFIX_BYTES`] long?
+/// [`BINDING_BYTES`] pays for comparing a prefix of that length.
+fn short_prefixes(el: &El) -> bool {
+    el.ns_decls().all(|(prefix, _)| prefix.len() <= MAX_PREFIX_BYTES) && el.elements().all(short_prefixes)
 }
 
 /// The namespace and local name of the qualified name `name`: an unprefixed element is in the
@@ -696,6 +711,9 @@ fn parse_into(text: &str, registry: &mut Registry, scope: &mut Scope, budget: us
     let root = opts.parse(text.as_bytes()).map_err(|e| if e.is_limit() { XmpError::TooLarge } else { XmpError::Malformed })?;
     if !valid_packet_names(&root) {
         return Err(XmpError::Malformed);
+    }
+    if !short_prefixes(&root) {
+        return Err(XmpError::TooLarge);
     }
     let (rdf, language) = find_rdf(&root, scope, None).ok_or(XmpError::Malformed)?;
     let mut explicit_subject = None;
@@ -1026,7 +1044,10 @@ fn write_fragment(p: &El, scope: &Scope, mark: usize, out: &mut Fragment) -> Res
     let mut used: Vec<String> = Vec::new();
     collect_prefixes(p, scope, &mut used);
     let own: Vec<&str> = p.ns_decls().map(|(prefix, _)| prefix).collect();
-    scope.compare(used.len().saturating_mul(own.len() + outer.len()));
+    // Past the most comparisons, `used` can lack a prefix.
+    if !scope.compare(used.len().saturating_mul(own.len() + outer.len())) {
+        return Err(XmpError::TooLarge);
+    }
     out.push("<")?;
     out.push(&p.name)?;
     let mut added = 0;
@@ -1562,5 +1583,56 @@ mod fragment_budget_tests {
         let _ = parse_within(&packet, &mut registry, usize::MAX);
         let work = registry.take_work();
         assert!(work > most && work < whole, "{work} of {whole}, at most {most}");
+    }
+
+    /// The prefixes tried for one namespace stop as soon as they have taken the work allowed, and the
+    /// limit ends when the work is taken.
+    #[test]
+    fn the_prefixes_tried_stop_at_the_work_allowed() {
+        let mut registry = Registry::default();
+        for n in 0..50 {
+            registry.register(&format!("urn:taken:{n}"), "p").unwrap();
+        }
+        registry.take_work();
+        registry.limit_work(10 * TRY_BYTES);
+        assert_eq!(registry.registration("urn:new", "p"), Err(XmpError::Namespaces));
+        assert_eq!(registry.take_work(), 11 * TRY_BYTES);
+        assert_eq!(registry.register("urn:new", "p"), Ok("p_50_".to_string()));
+        assert_eq!(registry.take_work(), 51 * TRY_BYTES);
+    }
+
+    /// A value whose prefixes were not all looked up is refused, not kept without a declaration.
+    #[test]
+    fn a_value_read_past_its_work_is_refused() {
+        let packet = format!(
+            "<rdf:RDF xmlns:rdf=\"{RDF}\" xmlns:dc=\"{DC}\"><rdf:Description><dc:v rdf:parseType=\"Resource\"><dc:a>1</dc:a></dc:v></rdf:Description></rdf:RDF>"
+        );
+        let read = |most: u64| {
+            let mut registry = Registry::default();
+            registry.limit_work(most);
+            let read = parse_within(&packet, &mut registry, usize::MAX);
+            (read, registry.take_work())
+        };
+        let (whole, work) = read(u64::MAX);
+        assert_eq!(whole.map(|meta| meta.props.len()), Ok(1));
+        // The namespaces are registered, so all the work is comparisons.
+        for most in (0..work).step_by(32) {
+            let (read, taken) = read(most);
+            assert!(read.is_err() && taken > most, "{most} of {work}: {read:?}, {taken}");
+        }
+        assert!(read(work).0.is_ok());
+    }
+
+    /// Each lookup compares the prefixes in scope, so a packet may not declare a prefix longer than one
+    /// that is registered, also for a namespace that has a prefix.
+    #[test]
+    fn a_packet_with_a_long_prefix_is_refused() {
+        for (length, read) in [(MAX_PREFIX_BYTES, Ok(1)), (MAX_PREFIX_BYTES + 1, Err(XmpError::TooLarge))] {
+            let prefix = "q".repeat(length);
+            let packet = format!(
+                "<rdf:RDF xmlns:rdf=\"{RDF}\"><rdf:Description><{prefix}:format xmlns:{prefix}=\"{DC}\">v</{prefix}:format></rdf:Description></rdf:RDF>"
+            );
+            assert_eq!(parse(&packet, &mut Registry::default()).map(|meta| meta.props.len()), read, "{length}");
+        }
     }
 }

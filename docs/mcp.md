@@ -6837,8 +6837,8 @@ rules for these objects:
   uses is not registered. At most 4,096 namespaces, holding at most 1 MiB together, are registered. A namespace URI
   over 1,024 bytes, a prefix over 128 bytes, and a namespace past either limit throw `… the XMP data is too large`,
   both from `registerNamespace` and from a packet that uses the namespace. The prefix limit applies to a namespace
-  being registered, with any `_n_` suffix added to its prefix; a namespace already registered keeps its prefix, and
-  `registerNamespace` returns that prefix whatever prefix it is given. An `rdf:Alt` item with `xml:lang=""` has no
+  being registered, with any `_n_` suffix added to its prefix, and to every prefix a packet declares; a namespace
+  already registered keeps its prefix, and `registerNamespace` returns that prefix whatever prefix it is given. An `rdf:Alt` item with `xml:lang=""` has no
   language, so its array is not a language alternative for `getLocalizedText` and `setLocalizedText`.
 - `getStructField`, `setStructField`, `deleteStructField`, `doesStructFieldExist` and the four `…Qualifier` members read and
   change one part of a value. Reading a part that is not there gives `undefined`, and deleting one does nothing. A set

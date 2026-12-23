@@ -4,7 +4,7 @@
 use super::{realm, run, string, thrown, truth};
 use crate::xmp::alias::{Alias, AliasForm, Aliases, Refused};
 use crate::xmp::tree::Tree;
-use crate::xmp::{Form, Value, XmpError};
+use crate::xmp::{self, Form, Registry, Value, XmpError};
 use crate::{JsValue, LimitKind, Limits, RunErrorKind};
 
 /// `m` is empty metadata, and `NS` a registered namespace with the prefix `ex`.
@@ -309,6 +309,33 @@ fn a_text_copied_into_many_languages_takes_fuel_and_room_first() {
     }
 }
 
+/// The items a text is copied into are made beside the tree they come from, and both count before the
+/// text is copied.
+#[test]
+fn a_text_copied_into_many_languages_counts_beside_its_tree() {
+    let items: String = (0..2000).map(|n| format!("<rdf:li xml:lang='x-{n}'>a</rdf:li>")).collect();
+    let packet = format!(
+        "<rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'><rdf:Description xmlns:ex='http://example.com/ns/'>\
+         <ex:thing rdf:parseType='Resource'><ex:t><rdf:Alt><rdf:li xml:lang='x-default'>a</rdf:li>{items}</rdf:Alt></ex:t></ex:thing>\
+         </rdf:Description></rdf:RDF>"
+    );
+    let meta = xmp::parse(&packet, &mut Registry::default()).unwrap();
+    let tree = Tree::from_value(&meta.props[0].value).unwrap().heap_bytes();
+    let mut realm = realm();
+    let src = format!("new ExternalObject('lib:AdobeXMPScript'); {SETUP} m = new XMPMeta({packet:?}); var long = new Array(4001).join('x'); 0");
+    realm.run(&src).unwrap();
+    realm.interp().collect_for_room();
+    let baseline = realm.interp().settled_heap_bytes();
+    // The copies fit beside one of the two trees and not beside both.
+    let copies = 2001 * (64 + 4000 + "x-default".len());
+    realm.set_limits(Limits { heap_bytes: baseline + copies + tree + tree / 2, ..Limits::default() });
+    let made = || crate::xmp_classes::TEXT_COPIES.with(std::cell::Cell::get);
+    let before = made();
+    let result = realm.run("m.setLocalizedText(NS, 'thing/ex:t', null, 'x-default', long); 0");
+    assert!(matches!(result, Err(ref error) if error.kind == RunErrorKind::Limit(LimitKind::Heap)), "{result:?}");
+    assert_eq!(made() - before, 0, "the text was copied");
+}
+
 /// The strings a member has converted count toward the heap limit while the arguments after them run
 /// script code.
 #[test]
@@ -397,6 +424,25 @@ fn reading_a_packet_checks_the_heap_first() {
     realm.interp().collect_for_room();
     let baseline = realm.interp().settled_heap_bytes();
     realm.set_limits(Limits { heap_bytes: baseline + (8 << 20), ..Limits::default() });
+    let result = realm.run("new XMPMeta(packet); 0");
+    assert!(matches!(result, Err(ref error) if error.kind == RunErrorKind::Limit(LimitKind::Heap)), "{result:?}");
+}
+
+/// The copies of a packet's text count toward the heap limit before the packet is read, also when it
+/// has few elements.
+#[test]
+fn the_text_of_a_packet_counts_before_it_is_read() {
+    let mut realm = realm();
+    let src = format!(
+        "new ExternalObject('lib:AdobeXMPScript'); {SETUP} var packet = \"<rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'>\
+         <rdf:Description xmlns:ex='http://example.com/ns/'><ex:p>\" + new Array((2 << 20) + 1).join('x') + \"</ex:p></rdf:Description></rdf:RDF>\";
+         packet.length > 0 && new XMPMeta(packet).getProperty(NS, 'p').value.length"
+    );
+    assert_eq!(realm.run(&src).unwrap(), JsValue::Number(f64::from(2 << 20)));
+    realm.interp().collect_for_room();
+    let baseline = realm.interp().settled_heap_bytes();
+    // The metadata takes 2 MiB, and the copies made to read it 8 MiB.
+    realm.set_limits(Limits { heap_bytes: baseline + (7 << 20), ..Limits::default() });
     let result = realm.run("new XMPMeta(packet); 0");
     assert!(matches!(result, Err(ref error) if error.kind == RunErrorKind::Limit(LimitKind::Heap)), "{result:?}");
 }

@@ -245,18 +245,23 @@ fn only(i: &mut Interp, value: u32, allowed: u32, what: &str) -> JsResult<()> {
 
 /// Takes fuel for reading or writing `bytes` bytes of XMP.
 fn spend(i: &mut Interp, bytes: usize) -> JsResult<()> {
-    crate::regexp_vm::use_fuel_n(i, 1 + bytes as u64 / 256)
+    spend_work(i, bytes as u64)
 }
 
-/// The bytes the fuel left does not pay for: [`spend`] of that many throws.
-fn fuel_bytes(i: &Interp) -> usize {
-    usize::try_from(i.fuel).unwrap_or(usize::MAX).saturating_mul(256)
+/// [`spend`] for `bytes` that are compared and not held, which can be more than a `usize` counts.
+fn spend_work(i: &mut Interp, bytes: u64) -> JsResult<()> {
+    crate::regexp_vm::use_fuel_n(i, 1 + bytes / 256)
+}
+
+/// The bytes the fuel left does not pay for: [`spend_work`] of that many throws.
+fn fuel_bytes(i: &Interp) -> u64 {
+    i.fuel.saturating_mul(256)
 }
 
 /// Takes fuel for turning a value of `bytes` bytes into a tree or a tree into the value, which a
 /// script can ask for again with each call.
 fn spend_tree(i: &mut Interp, bytes: usize) -> JsResult<()> {
-    spend(i, bytes.saturating_mul(64))
+    spend_work(i, (bytes as u64).saturating_mul(64))
 }
 
 fn slot(i: &Interp, o: ObjId, name: &str) -> JsResult<Value> {
@@ -429,12 +434,13 @@ fn parse_packet(i: &mut Interp, what: &str, text: &str) -> JsResult<Meta> {
     let copied = staged.bytes();
     spend(i, text.len().saturating_add(2 * copied))?;
     i.collect_garbage();
-    let room = xmp::tree::packet_room(text);
+    // Reading takes two copies of the namespaces.
+    let room = xmp::tree::packet_room(text).saturating_add(2 * copied);
     i.reserve_heap(room)?;
     let budget = i.limits.heap_bytes.saturating_sub(i.heap.bytes).saturating_sub(room).saturating_sub(OBJECT_BYTES);
     staged.limit_work(fuel_bytes(i));
     let read = xmp::parse_within(text, &mut staged, budget);
-    spend(i, staged.take_work())?;
+    spend_work(i, staged.take_work())?;
     let meta = read.map_err(|e| xmp_error(i, what, e, ""))?;
     let growth = staged.bytes().saturating_sub(copied);
     i.reserve_heap(OBJECT_BYTES.saturating_add(meta.heap_bytes()).saturating_add(growth))?;
@@ -1204,7 +1210,7 @@ fn register_namespace(i: &mut Interp, _: Value, args: &[Value], _: bool) -> JsRe
     let suggested = text(i, &arg(args, 1))?;
     let found = registry(i)?.registration(&uri, &suggested);
     let work = registry(i)?.take_work();
-    spend(i, work)?;
+    spend_work(i, work)?;
     let (prefix, growth) = found.map_err(|e| xmp_error(i, what, e, &suggested))?;
     i.reserve_heap(growth.saturating_add(string_bytes(prefix.len() + 1)))?;
     registry(i)?.add(&uri, &prefix, growth);
@@ -1397,12 +1403,13 @@ fn packet_arg(i: &mut Interp, v: &Value, what: &str) -> JsResult<String> {
     // A packet is checked by reading it into a copy of the realm's namespaces, so checking it
     // registers nothing.
     let mut scratch = registry(i)?.clone();
-    spend(i, s.len().saturating_add(2 * scratch.bytes()))?;
-    let room = xmp::tree::packet_room(&s);
+    let copied = scratch.bytes();
+    spend(i, s.len().saturating_add(2 * copied))?;
+    let room = xmp::tree::packet_room(&s).saturating_add(2 * copied);
     i.reserve_heap(room)?;
     scratch.limit_work(fuel_bytes(i));
     let checked = xmp::validate_within(&s, &mut scratch, i.limits.heap_bytes.saturating_sub(i.heap.bytes).saturating_sub(room));
-    spend(i, scratch.take_work())?;
+    spend_work(i, scratch.take_work())?;
     checked.map_err(|e| xmp_error(i, what, e, ""))?;
     Ok(s)
 }
@@ -1953,9 +1960,11 @@ mod namespace_heap_tests {
                 let argument = string(interp, &packet)?;
                 interp.rooted(std::slice::from_ref(&argument), |interp| {
                     interp.collect_garbage();
-                    interp.limits.heap_bytes = interp.heap.bytes + string_bytes(packet.encode_utf16().count()) + 512;
+                    let before = interp.heap.bytes;
                     let result = put_xmp(interp, this.clone(), std::slice::from_ref(&argument), false);
-                    assert!(result.is_ok(), "a single pending packet charge fits: {result:?}");
+                    assert!(result.is_ok(), "{result:?}");
+                    let (added, once) = (interp.heap.bytes - before, string_bytes(packet.encode_utf16().count()));
+                    assert!((once..=once + 512).contains(&added), "the pending packet added {added} bytes, and its string takes {once}");
                     Ok(())
                 })
             })
