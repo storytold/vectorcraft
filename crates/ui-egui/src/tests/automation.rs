@@ -269,7 +269,7 @@ fn a_preferences_set_with_an_action_hides_the_folders_outside_the_read_root() {
 /// In one session with a library loaded from outside the read root: the library keeps its file-name
 /// id, a reply that names its path shows the file name, a save without a path leaves out the
 /// document's file, and a save or export to a path the client gave in the write root keeps that path
-/// in `path` and `files`, also in a `command.batch` step's result. A refused path outside the write root is still shown by its file name.
+/// in `path` and `files`, also in a `command.batch` step's result, as a batch's error log does in `errorLogPath`. A refused path outside the write root is still shown by its file name.
 #[test]
 fn control_saves_keep_the_given_path_beside_a_hidden_library() {
     let (mut app, tx, base) = confined("save-and-library");
@@ -291,6 +291,11 @@ fn control_saves_keep_the_given_path_beside_a_hidden_library() {
     let steps = json!({"commands": [{"command": "document.save", "params": {"path": batched}}]});
     let r = request(&mut app, &tx, "engine.execute", json!({"command": "command.batch", "params": steps}));
     assert_eq!(r["result"]["results"][0]["path"], json!(batched), "{r}");
+    let log = s(base.join("out/errors.txt"));
+    let steps = json!([{"command": "object.unlockAll", "params": {}}]);
+    let params = json!({"source": "folder", "folder": s(base.join("in")), "commands": steps, "errorLogPath": log});
+    let r = request(&mut app, &tx, "engine.execute", json!({"command": "action.batch", "params": params}));
+    assert_eq!(r["result"]["errorLogPath"], json!(log), "{r}");
     let svg = s(base.join("out/a.svg"));
     let r = request(&mut app, &tx, "app.export", json!({"path": svg, "wait": true}));
     assert_eq!(r["result"]["path"], json!(svg), "{r}");
@@ -1365,7 +1370,7 @@ fn ui_inspect_leaves_out_recorded_paths_outside_the_read_root() {
             ["file.open", {"path": b}],
             ["file.place", {"paths": [a, b]}],
             ["batch.run", {"folder": s(base.join("outside"))}],
-            ["action.batch", {"destinationFolder": s(base.join("outside"))}],
+            ["action.batch", {"destinationFolder": s(base.join("outside")), "errorLogPath": s(base.join("outside/errors.txt"))}],
             ["command.batch", {"commands": [{"command": "file.open", "params": {"path": b}}]}],
         ]}],
     }]));
