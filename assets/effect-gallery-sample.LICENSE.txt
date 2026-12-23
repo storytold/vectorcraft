@@ -1,0 +1,9 @@
+Effect Gallery picture (effect-gallery-sample.webp).
+
+Original artwork drawn for VectorCraft (no third-party material). Licensed like the rest of
+VectorCraft, under either of
+
+  * Apache License, Version 2.0 (https://www.apache.org/licenses/LICENSE-2.0)
+  * MIT license (https://opensource.org/licenses/MIT)
+
+at your option.
