@@ -55,6 +55,9 @@ pub(crate) struct LiveCache {
     walks: FrameCache<usize, Walk>,
     /// A distorted image's art by node and scale step ([`Renderer::distorted_art`]).
     distorted: FrameCache<(usize, usize), (Arc<Node>, Arc<Node>)>,
+    /// A piece of a mesh-warped image as it is drawn, by node and scale step
+    /// ([`Renderer::widened_piece`]).
+    pub(crate) widened: FrameCache<(usize, usize), (Arc<Node>, Arc<Node>)>,
     /// How many live objects [`Renderer::live_expanded`] evaluated and how many meshes
     /// [`Renderer::mesh_quads`] tessellated.
     #[cfg(test)]
@@ -71,6 +74,7 @@ impl Default for LiveCache {
             meshes: FrameCache::new(lru::MESH_BUDGET, 256),
             walks: FrameCache::new(lru::WALK_BUDGET, 256),
             distorted: FrameCache::new(lru::LIVE_BUDGET, 256),
+            widened: FrameCache::new(lru::LIVE_BUDGET, 256),
             #[cfg(test)]
             evaluated: 0,
             #[cfg(test)]
@@ -86,6 +90,7 @@ impl LiveCache {
         self.meshes.clear();
         self.walks.clear();
         self.distorted.clear();
+        self.widened.clear();
     }
 
     /// End of frame `stamp` (see [`FrameCache::sweep`]).
@@ -94,6 +99,7 @@ impl LiveCache {
         self.meshes.sweep(stamp);
         self.walks.sweep(stamp);
         self.distorted.sweep(stamp);
+        self.widened.sweep(stamp);
     }
 
     /// A cache whose evaluations take at most `budget` bytes.
@@ -580,6 +586,30 @@ impl Renderer {
             self.live.distorted.insert(key, (a.clone(), art.clone()), lru::node_bytes(&art), self.stamp);
         }
         Some(art)
+    }
+
+    /// Piece `c` of a mesh-warped image as it is drawn in frame `f`
+    /// ([`crate::effects::widened_warp_piece`] by at least a device pixel: the view's smallest
+    /// stretch is rounded down to a quarter of an octave), kept while the node stays the same.
+    /// `None` for an object drawn as it is.
+    pub(crate) fn widened_piece(&mut self, f: &Frame, c: &Arc<Node>) -> Option<Arc<Node>> {
+        if f.opts.outline || !c.extras().warp_piece {
+            return None;
+        }
+        let scale = f.view.determinant().abs() / vectorcraft_doc::image_quad::max_stretch(f.view);
+        if !(scale.is_finite() && scale > 0.0) {
+            return None;
+        }
+        let step = (scale.log2() * 4.0).floor().clamp(-256.0, 256.0);
+        let key = (Arc::as_ptr(c) as usize, (step + 256.0) as usize);
+        if let Some(e) = self.live.widened.get(&key, self.stamp)
+            && Arc::ptr_eq(&e.0, c)
+        {
+            return Some(e.1.clone());
+        }
+        let piece = Arc::new(crate::effects::widened_warp_piece(c, (-step / 4.0).exp2())?);
+        self.live.widened.insert(key, (c.clone(), piece.clone()), lru::node_bytes(&piece), self.stamp);
+        Some(piece)
     }
 
     /// The quads of mesh `a` (`m`) at subdivision `level`, kept while the node and the color
