@@ -2849,6 +2849,13 @@ impl<'a> SymbolScan<'a> {
         self.draws_transparent_symbol_at(n, false)
     }
 
+    /// [`Self::draws_transparent_symbol`] for what clipping path `clip` paints ([`Node::clip_paint`]).
+    /// A clip group, a symbol instance or a live object paints nothing as a clipping path.
+    fn clip_draws_transparent_symbol(&mut self, clip: &Node) -> bool {
+        let paint = clip.clip_paint();
+        [paint.background, paint.fill, paint.stroke].iter().flatten().any(|part| self.draws_transparent_symbol_at(part, true))
+    }
+
     fn draws_transparent_symbol_at(&mut self, n: &Node, painted_clip: bool) -> bool {
         if !n.visible || matches!(n.kind, NodeKind::Layer { template: true, .. } | NodeKind::Path { guide: true, .. }) {
             return false;
@@ -2887,7 +2894,10 @@ impl<'a> SymbolScan<'a> {
             return r.repeated().iter().any(|c| self.draws_transparent_symbol(c));
         }
         let NodeKind::SymbolInstance { symbol: name, xf } = &n.kind else {
-            return n.children().into_iter().flatten().enumerate().any(|(i, c)| self.draws_transparent_symbol_at(c, i == 0 && n.clips()));
+            // The pieces of a clipping path are painted like the path.
+            return n.children().into_iter().flatten().enumerate().any(|(i, c)| {
+                if i == 0 && n.clips() { self.clip_draws_transparent_symbol(c) } else { self.draws_transparent_symbol_at(c, painted_clip) }
+            });
         };
         let Some(s) = self.symbols.symbol(name) else { return false };
         self.mark_prepared_pattern();
@@ -2983,6 +2993,8 @@ fn flatten_expanded_with(
     regions: Option<&[Rect]>,
     note_regions: Option<&[Rect]>,
 ) -> Result<Option<Document>> {
+    // Template layers are not written, but regions made from one and the objects around it would be.
+    let doc = &*doc.without_template_layers();
     let outlining = o.text_to_outlines || o.strokes_to_outlines || !o.preserve_overprints;
     let needs_flatten = outlining
         || doc.layers.iter().any(|l| {

@@ -5621,6 +5621,84 @@ fn symbol_detection_leaves_out_the_pattern_on_the_boundary_of_a_repeater() {
     }
 }
 
+/// The see-through symbol in the brush art of a clip group's clipping path counts in a document with
+/// a pattern, but not when that clip group is a clipping path itself, which paints nothing. A symbol
+/// instance used as a clipping path paints nothing either.
+#[test]
+fn symbol_detection_leaves_out_clipping_paths_that_paint_nothing() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    for (kind, counts) in [("clip group", true), ("nested clip group", false), ("symbol instance", false)] {
+        let mut s = session();
+        let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let mut dot = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), look(RED));
+        d.patterns.push(vectorcraft_doc::PatternDef::new("Unused", vec![Arc::new(dot.clone())]));
+        dot.opacity = 0.5;
+        d.symbols.push(vectorcraft_doc::Symbol { name: "Dot".into(), art: Arc::new(dot), dynamic: false });
+        let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: Default::default() });
+        let blue = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 400.0, 300.0)), look(BLUE));
+        let clip = if kind == "symbol instance" {
+            instance
+        } else {
+            let mut clip = pale_brushed(d, 1.0, shapes::rectangle(Rect::new(100.0, 100.0, 300.0, 200.0)));
+            let scatter = vectorcraft_brush::Scatter { art: instance, ..Default::default() };
+            vectorcraft_brush::store(d, &[vectorcraft_brush::Brush { name: "Pale".into(), kind: vectorcraft_brush::BrushKind::Scatter(scatter) }]);
+            clip.set_clipping_path(true);
+            clip
+        };
+        let children = vec![Arc::new(clip), Arc::new(d.reid(&blue))];
+        let mut group = Node::new(d.alloc_id(), NodeKind::Group { children, clip: true });
+        if kind == "nested clip group" {
+            group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(group), Arc::new(blue)], clip: true });
+        }
+        d.insert(Some(d.layers[0].id), 0, group).unwrap();
+        assert_eq!(cmd::flatten::symbol_art_shows_transparency(d, &Default::default()), counts, "{kind}");
+        let v = s.execute("file.print", &json!({"format": "postscript"})).unwrap();
+        assert_eq!(warns_flattened(&v), counts, "{kind}: {:?}", v["warnings"]);
+    }
+}
+
+/// Files leave template layers and sublayers out, so see-through art and see-through brushes on one
+/// are not painted by the flattened art, and do not give the EPS warning when the flattening changes
+/// other art: the outlined stroke here.
+#[test]
+fn flattening_for_files_leaves_out_template_layers() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let cases = [true, false].into_iter().flat_map(|b| [true, false].map(|s| (b, s))).flat_map(|(b, s)| [true, false].map(|t| (b, s, t)));
+    for (brushed, sublayer, template) in cases {
+        let case = format!("brush {brushed}, sublayer {sublayer}, template {template}");
+        let mut s = session();
+        let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let line = shapes::line((100.0, 140.0).into(), (300.0, 160.0).into());
+        let pale = if brushed {
+            pale_brushed(d, 0.5, line.clone())
+        } else {
+            let mut pale = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(100.0, 130.0, 300.0, 170.0)), look(RED));
+            pale.opacity = 0.5;
+            pale
+        };
+        let mut notes = Node::layer(d.alloc_id(), "Notes", vectorcraft_doc::LayerColor::Preset(0));
+        let NodeKind::Layer { template: is_template, .. } = &mut notes.kind else { panic!("layer fixture") };
+        *is_template = template;
+        notes.children_mut().unwrap().push(Arc::new(pale));
+        let stroke = Node::path(d.alloc_id(), line, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0));
+        d.insert(Some(d.layers[0].id), 0, stroke).unwrap();
+        if sublayer {
+            Arc::make_mut(&mut d.layers[0]).children_mut().unwrap().push(Arc::new(notes));
+        } else {
+            d.layers.push(Arc::new(notes));
+        }
+        let flattener = json!({"strokesToOutlines": true});
+        let v = s.execute("document.exportEps", &json!({"previewFormat": "none", "thumbnails": false, "flattener": flattener})).unwrap();
+        assert_eq!(warns_flattened(&v), !template, "{case}: {:?}", v["warnings"]);
+        let v = s.execute("document.exportPdf", &json!({"compatibility": "1.3", "preserveEditing": false, "flattener": flattener})).unwrap();
+        let (page, _) = cmd::fileio::page_document(&decode(&v), 0, &Default::default()).unwrap();
+        // Clear of the outlined stroke, in the art of the layer.
+        let pixel = vectorcraft_render::Renderer::new().render_region(&page, Rect::new(0.0, 0.0, 400.0, 300.0), 1.0, true).pixel(200, 140);
+        let expected = if template { [255; 3] } else { RED.map(|c| c.midpoint(255)) };
+        assert!(near([pixel[0], pixel[1], pixel[2]], expected), "{case}: {pixel:?}");
+    }
+}
+
 /// Opaque frame paint must not hide source transparency from export and print detection.
 #[test]
 fn flattening_regression_decorated_placed_transparency_detection() {
