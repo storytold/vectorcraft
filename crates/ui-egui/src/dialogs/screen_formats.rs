@@ -786,8 +786,11 @@ mod tests {
         let mut panel = export_panel();
         for format in ["png", "jpg", "tiff"] {
             show_settings(&mut panel, format, &[]);
-            assert!(panel.shows_role("Anti-aliasing:", Role::COMBO_BOX), "{format}: its raster options show");
-            assert!(!panel.shows_role("Resolution:", Role::COMBO_BOX), "{format}");
+            // The form names a choice row without its label's colon. A custom row's control keeps the colon.
+            assert!(panel.shows_role("Anti-aliasing", Role::COMBO_BOX), "{format}: its raster options show");
+            for name in ["Resolution:", "Resolution"] {
+                assert!(!panel.shows_role(name, Role::COMBO_BOX), "{format}: {name}");
+            }
         }
     }
 
