@@ -419,6 +419,13 @@ pub(crate) fn sync(s: &mut Session) -> Vec<String> {
     changed
 }
 
+/// Make the active document's composite fonts the only ones of `db` in use on this thread until the
+/// guard drops, for a command that lists fonts: the process-wide database also holds those that
+/// other sessions of the process registered.
+pub(crate) fn lend_active<'a>(s: &Session, db: &'a FontDb) -> vectorcraft_text::LentCompositeFonts<'a> {
+    db.lend_document_composite_fonts(s.active().map_or(&[][..], |d| &d.doc.composite_fonts[..]))
+}
+
 /// The lowercased names of the composite fonts the open documents define, the font database holds
 /// and the session has registered before: the names type may have been laid out in.
 pub(crate) fn names_in_use(s: &Session) -> std::collections::HashSet<String> {
