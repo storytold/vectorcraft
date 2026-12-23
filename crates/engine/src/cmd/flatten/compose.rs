@@ -643,11 +643,11 @@ fn clockwise(mut path: PathData) -> PathData {
     path
 }
 
-/// The clip grown by `by`, offsetting contours separately when the whole path cannot be offset.
-/// Keeps contours whose offsets fail, drops holes that close, and returns the clip if nothing remains.
-/// A canceled operation leaves contours out.
-pub(super) fn grown_clip(clip: PathData, by: f64) -> PathData {
-    if let Ok(grown) = po::try_offset_path(&clip, by, po::Join::Miter, 4.0)
+/// The clip grown by `by` with `join` at its corners, offsetting contours separately when the whole
+/// path cannot be offset. Keeps contours whose offsets fail, drops holes that close, and returns the
+/// clip if nothing remains. A canceled operation leaves contours out.
+pub(super) fn grown_clip(clip: PathData, by: f64, join: po::Join) -> PathData {
+    if let Ok(grown) = po::try_offset_path(&clip, by, join, 4.0)
         && !grown.is_empty()
     {
         return grown;
@@ -662,7 +662,7 @@ pub(super) fn grown_clip(clip: PathData, by: f64) -> PathData {
         if hole {
             one.reverse();
         }
-        let mut grown = match po::try_offset_path(&one, if hole { -by } else { by }, po::Join::Miter, 4.0) {
+        let mut grown = match po::try_offset_path(&one, if hole { -by } else { by }, join, 4.0) {
             Ok(p) if hole || !p.is_empty() => clockwise(p),
             _ => one,
         };
@@ -1369,7 +1369,7 @@ mod tests {
         let mask = shapes::rectangle(Rect::new(-10.0, -10.0, 15.0, 40.0));
         let clipped = clip_by_contours(&ring, &mask, FillRule::NonZero).unwrap();
         assert!(clipped.exact);
-        let grown = grown_clip(clipped.path, 0.5).to_bezpath();
+        let grown = grown_clip(clipped.path, 0.5, po::Join::Miter).to_bezpath();
         for (x, y, painted, what) in [
             (5.0, 15.0, true, "the ring"),
             (13.0, 5.0, true, "the ring above its hole"),
@@ -1415,7 +1415,7 @@ mod tests {
         path.subpaths.extend(hole.subpaths);
         let path = clockwise(path);
         assert!(matches!(po::try_offset_path(&path, 0.5, po::Join::Miter, 4.0), Err(po::PathOpsError::TooComplex)));
-        let grown = grown_clip(path, 0.5).to_bezpath();
+        let grown = grown_clip(path, 0.5, po::Join::Miter).to_bezpath();
         assert_ne!(grown.winding(Point::new(-0.25, 0.25)), 0);
         assert_eq!(grown.winding(Point::new(1.75, 1.75)), 0);
         assert_ne!(grown.winding(Point::new(3405.25, 10.0)), 0);

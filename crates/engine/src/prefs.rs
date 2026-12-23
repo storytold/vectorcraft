@@ -325,6 +325,10 @@ pub struct Prefs {
     /// Type › Highlight Substituted Fonts: on screen, text drawn in a substitute for a missing
     /// font is highlighted, in every document (on by default).
     pub highlight_substituted_fonts: bool,
+    /// Type › Invert Colors Under Selected Text: text selected with a Type tool is highlighted by
+    /// inverting the colors under it instead of a tint, where the window's renderer can (off by
+    /// default).
+    pub invert_text_selection: bool,
     pub placeholder_text: bool,
     /// Type › Start Lists From Typed Markers: a list marker and a space typed at the start of a
     /// paragraph start a list (on by default). Off, they stay as typed text.
@@ -1058,6 +1062,7 @@ impl Default for Prefs {
             highlight_alternate_glyphs: false,
             show_character_alternates: true,
             highlight_substituted_fonts: true,
+            invert_text_selection: false,
             placeholder_text: true,
             typed_lists: true,
             units_general: s("points"),

@@ -1458,6 +1458,50 @@ fn regular_width_tab_titles_row_requires_the_condensed_face() {
     }
 }
 
+/// A window without inversion support lets users turn Invert Colors Under Selected Text off.
+#[test]
+fn the_inverted_text_selection_row_needs_a_window_that_can_invert() {
+    let mut a = app();
+    let key = "invertTextSelection";
+    open(&mut a, Some("Type"));
+    let enabled = |a: &mut VectorcraftApp| row_state(a, key).map(|(enabled, _)| enabled);
+    assert_eq!(enabled(&mut a), Some(false));
+    for value in [json!(true), json!("true")] {
+        let reply = crate::testing::control_reply(&mut a, "ui.dialog.set", json!({"field": key, "value": value, "action": "confirm"}));
+        assert_eq!(reply["ok"], false, "{reply}");
+        assert_eq!(reply["error"], "This window cannot invert the colors under selected text.");
+        assert_eq!(field(&a, key), json!(false));
+        assert!(!a.session.prefs.invert_text_selection);
+    }
+    cancel(&mut a);
+
+    a.run("prefs.set", json!({"key": key, "value": true})).unwrap();
+    open(&mut a, Some("Type"));
+    confirm(&mut a).unwrap();
+    assert!(a.session.prefs.invert_text_selection);
+
+    open(&mut a, Some("Type"));
+    assert_eq!(field(&a, key), json!(true));
+    assert_eq!(enabled(&mut a), Some(true));
+    let help = row_state(&mut a, key).and_then(|(_, help)| help).unwrap_or_default();
+    assert!(help.starts_with("This window cannot invert the colors under selected text.\n"), "{help}");
+    set_field(&mut a, key, json!("false")).unwrap();
+    assert_eq!(enabled(&mut a), Some(false));
+    confirm(&mut a).unwrap();
+    assert!(!a.session.prefs.invert_text_selection);
+
+    open(&mut a, Some("Type"));
+    a.services.invert_triangles = Some(std::sync::Arc::new(|_, _| egui::Shape::Noop));
+    assert_eq!(enabled(&mut a), Some(true));
+    set_field(&mut a, key, json!(true)).unwrap();
+    assert_eq!(field(&a, key), json!(true));
+
+    let services = Services { invert_triangles: Some(std::sync::Arc::new(|_, _| egui::Shape::Noop)), ..Services::default() };
+    let mut a = VectorcraftApp::new(Session::new(), services);
+    let reply = a.session.execute("prefs.set", &json!({"key": key, "value": true})).unwrap();
+    assert!(reply["warnings"].is_null(), "{reply}");
+}
+
 #[test]
 fn workspace_picas_enable_the_bare_points_preference() {
     let mut a = app();
