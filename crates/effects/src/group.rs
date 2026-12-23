@@ -1039,13 +1039,7 @@ fn prepare_container(doc: Option<&Document>, n: &Node) -> Option<PreparedContain
         guides = ch.split_off(Node::guide_run_start(ch));
     }
     if pathfinder {
-        let hook = |c: &Node| crate::outline_object(doc, c);
-        let result = pathfinder_children(doc, &m, Some(&hook)).unwrap_or_default();
-        if let Some(ch) = m.children_mut() {
-            *ch = result;
-        }
-        // The area is art now: drawn again, it is no compound shape of its own.
-        m.extras_mut().compound_shape = false;
+        combine_members(doc, &mut m);
     }
     if !fx.is_empty() {
         m = crate::reshape::outlined_members(doc, &m);
@@ -1115,13 +1109,34 @@ pub fn evaluate_container(doc: Option<&Document>, n: &Node) -> Option<Node> {
     Some(m)
 }
 
-/// The exact pre-copy source shared by rendering and stored gradient placement.
+/// Replace the members of `m`, a compound shape or a group or layer with a Pathfinder effect, by
+/// what its Pathfinder effects make of them ([`pathfinder_children`]). The area of a compound shape
+/// is art then: drawn again, `m` is no compound shape of its own.
+fn combine_members(doc: Option<&Document>, m: &mut Node) {
+    let hook = |c: &Node| crate::outline_object(doc, c);
+    let result = pathfinder_children(doc, m, Some(&hook)).unwrap_or_default();
+    if let Some(ch) = m.children_mut() {
+        *ch = result;
+    }
+    m.extras_mut().compound_shape = false;
+}
+
+/// The exact pre-copy source shared by rendering and stored gradient placement. The compound
+/// shape's operation and every Pathfinder effect of `n`, those listed after `t` too, have combined
+/// its members, as they do before the other effects of a group or layer without copies.
 fn copied_container_source(doc: Option<&Document>, n: &Node, t: usize) -> (Node, Vec<Arc<Node>>, Node) {
     let mut m = n.clone();
     let mut guides = vec![];
     take_sublayer_guides(&mut m, &mut guides, &Node::is_ruler_guide);
+    if has_pathfinder(&m) {
+        combine_members(doc, &mut m);
+    }
     let mut source = m.clone();
     source.appearance.effects = n.appearance.effects.get(..t).unwrap_or_default().to_vec();
+    // Hidden rather than removed: a deferred plug-in effect is listed by its place among `n`'s effects.
+    for e in source.appearance.effects.iter_mut().filter(|e| is_pathfinder(&e.id)) {
+        e.visible = false;
+    }
     // With no geometry effect before the Transform effect, `evaluate_container` leaves the members'
     // own effects live (it only paints the group's own fills and strokes): the members are drawn
     // first, so their effects apply before the copies are made.
@@ -1135,10 +1150,11 @@ fn copied_container_source(doc: Option<&Document>, n: &Node, t: usize) -> (Node,
 }
 
 /// `n`, a group or layer whose own effects split at `t` ([`crate::reshape::copied_container_raster_at`]),
-/// as plain art: the effects before the Transform effect at `t` evaluated on its members as one
-/// piece ([`evaluate_container`]), with the raster effects among them, and that piece copied by the
-/// Transform effect, each copy a group of its own carrying those raster effects moved, turned,
-/// reflected and scaled with it ([`crate::reshape::copied_container_art`]). The art keeps the kind,
+/// as plain art: its Pathfinder effects evaluated, the effects before the Transform effect at `t`
+/// evaluated on what they make as one piece ([`evaluate_container`]), with the raster effects
+/// among them, and that piece copied by the Transform effect, each copy a group of its own carrying
+/// those raster effects moved, turned, reflected and scaled with it
+/// ([`crate::reshape::copied_container_art`]). The art keeps the kind,
 /// transparency and opacity mask of `n` and the raster effects from `t` on, which paint once around
 /// all the copies; a clip group's or clipping layer's copies each clip, and the art itself does not.
 /// Its ruler guides, those in its sublayers and groups included, go once above the copies, hidden
@@ -1150,6 +1166,7 @@ fn copied_container(doc: Option<&Document>, n: &Node, t: usize) -> Node {
         p.appearance.effects = crate::raster::without_geometry(&p.appearance.effects);
         p
     });
+    piece.appearance.effects.retain(|e| !is_pathfinder(&e.id));
     // The piece is one copy: the transparency, opacity mask and guides stay on the art.
     piece.name = None;
     piece.visible = true;
@@ -1172,6 +1189,7 @@ fn copied_container(doc: Option<&Document>, n: &Node, t: usize) -> Node {
     m.appearance.items.clear();
     m.appearance.contents_index = None;
     m.appearance.effects = effects;
+    m.appearance.effects.retain(|e| !is_pathfinder(&e.id));
     if let Some(ch) = m.children_mut() {
         ch.extend(guides);
     }

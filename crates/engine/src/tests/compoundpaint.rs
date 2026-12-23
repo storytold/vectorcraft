@@ -852,6 +852,75 @@ fn expanding_a_transformed_compound_uses_the_area_its_brush_drew() {
     }
 }
 
+/// Expand Brush Strokes on a compound shape whose copies each carry the shadow listed before its
+/// Transform effect: one group per copy, each with its shadow, its fill and its brush art, that
+/// draws as the shape did.
+#[test]
+fn expanding_a_compound_whose_copies_carry_a_shadow_keeps_each_copys_shadow() {
+    let (mut s, shape, _, loose) = compound_with_unused_paint("object.compoundShape.make");
+    run(&mut s, "edit.clear", json!({"ids": [loose.0]}));
+    run(&mut s, "brush.apply", json!({"name": "3 pt. Round", "ids": [shape.0]}));
+    let shadow = json!({"x": 5, "y": 40, "blur": 0, "opacity": 100, "mode": "normal", "color": "#00ff00"});
+    run(&mut s, "effect.apply", json!({"effect": "stylize.dropShadow", "params": shadow, "ids": [shape.0], "item": null}));
+    let copies = json!({"moveH": 90, "copies": 1});
+    run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": copies, "ids": [shape.0], "item": null}));
+    let render = |s: &Session| {
+        let opts = vectorcraft_render::RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+        vectorcraft_render::Renderer::new().render(&s.doc().unwrap().doc, 200, 100, craft_geom::Affine::IDENTITY, &opts)
+    };
+    let before = render(&s);
+    assert_eq!(before.pixel(120, 70), [0, 255, 0, 255], "the copy's shadow");
+    let out = run(&mut s, "object.expandBrush", json!({"ids": [shape.0]}));
+    let group = s.doc().unwrap().doc.node(NodeId(out["ids"][0].as_u64().unwrap())).unwrap();
+    assert!(group.appearance.effects.is_empty(), "nothing is left to apply to all the copies");
+    let copies = group.children().unwrap();
+    assert_eq!(copies.len(), 2);
+    for copy in copies {
+        assert_eq!(copy.appearance.effects.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["stylize.dropShadow"]);
+        let mut brushed = 0;
+        copy.walk(&mut |n| brushed += usize::from(vectorcraft_brush::has_brush(n)));
+        assert_eq!(brushed, 0, "the brush strokes are art now");
+        assert_eq!(copy.children().unwrap().len(), 2, "the fill and the brush art");
+    }
+    let after = render(&s);
+    let far = before.pixels.iter().zip(after.pixels.iter()).filter(|(a, b)| a.abs_diff(**b) > 64).count();
+    assert_eq!(far, 0, "the expanded copies draw as the shape did");
+}
+
+/// Expand Brush Strokes on such a shape whose brushed stroke draws nothing, for want of a paint or a
+/// width, keeps the shape editable with its shadow and its Transform effect.
+#[test]
+fn expanding_a_silent_brush_keeps_the_effects_that_a_compounds_copies_carry() {
+    for unpainted in [false, true] {
+        let (mut s, shape, _, _) = compound_with_unused_paint("object.compoundShape.make");
+        run(&mut s, "brush.apply", json!({"name": "3 pt. Round", "ids": [shape.0]}));
+        for (effect, params) in
+            [("stylize.dropShadow", json!({"x": 5, "y": 40, "blur": 0})), ("distort.transform", json!({"moveH": 90, "copies": 1}))]
+        {
+            run(&mut s, "effect.apply", json!({"effect": effect, "params": params, "ids": [shape.0], "item": null}));
+        }
+        let effects = s
+            .edit("Silent brush", |d, _| {
+                let n = d.node_mut(shape).unwrap();
+                let st = n.appearance.stroke_mut().unwrap();
+                if unpainted {
+                    st.paint = Paint::None;
+                } else {
+                    st.width = 0.0;
+                }
+                Ok(n.appearance.effects.clone())
+            })
+            .unwrap();
+        assert_eq!(effects.len(), 2);
+        let out = run(&mut s, "object.expandBrush", json!({"ids": [shape.0]}));
+        let group = s.doc().unwrap().doc.node(NodeId(out["ids"][0].as_u64().unwrap())).unwrap();
+        assert!(group.appearance.effects.is_empty(), "unpainted {unpainted}: the effects apply once");
+        let [kept] = group.children().unwrap().as_slice() else { panic!("the group holds the shape alone") };
+        assert!(kept.is_compound_shape() && !vectorcraft_brush::has_brush(kept), "unpainted {unpainted}");
+        assert_eq!(kept.appearance.effects, effects, "unpainted {unpainted}");
+    }
+}
+
 /// The outermost compound shape draws everything in it, so a path in a compound path or a group in the
 /// compound shape, and that group, take and show the compound shape's paints.
 #[test]

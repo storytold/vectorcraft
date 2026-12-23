@@ -1022,6 +1022,26 @@ fn compound_brush_below_paint(n: &Node) -> Result<bool> {
     Ok(first_brushed && changes == 1)
 }
 
+/// `n`, a compound shape's evaluated art, whose paths each paint one fill or stroke, with each
+/// brushed path in it, at any depth, replaced by its brush art. Paths that paint nothing are left out.
+fn expand_brushes_within(d: &Document, n: &Node) -> Node {
+    if brush::has_brush(n)
+        && let Some(g) = brush::expand(d, n)
+    {
+        return g;
+    }
+    let mut out = n.clone();
+    if let NodeKind::Group { children, .. } = &mut out.kind {
+        children.retain(|c| {
+            !matches!(c.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) || c.appearance.items.iter().any(vectorcraft_render::effects::paints)
+        });
+        for c in children {
+            *c = Arc::new(expand_brushes_within(d, c));
+        }
+    }
+    out
+}
+
 fn expand_compound_brush(d: &Document, n: &Node) -> Result<Option<Node>> {
     use vectorcraft_render::effects;
 
@@ -1065,17 +1085,32 @@ fn expand_compound_brush(d: &Document, n: &Node) -> Result<Option<Node>> {
     // outline from the evaluated stroke paths and leave the shape's own fill and geometry editable.
     let evaluated = effects::evaluate_container(Some(d), n).ok_or_else(|| EngineError::Other("the compound shape could not be evaluated".into()))?;
     let paths = evaluated.children().into_iter().flatten();
-    for path in paths.clone() {
-        let mut nested_brush = false;
-        for member in path.children().into_iter().flatten() {
-            member.walk(&mut |leaf| nested_brush |= brush::has_brush(leaf));
-        }
-        if nested_brush {
-            return Err(EngineError::Other("turn off the effect that groups the compound shape's brush art before expanding it".into()));
-        }
+    // Does each copy of the shape's Transform effect carry the raster effects listed before it?
+    let carried = effects::outer_effects(n).len() < n.appearance.effects.len();
+    let mut nested_brush = false;
+    for member in paths.clone().flat_map(|path| path.children().into_iter().flatten()) {
+        member.walk(&mut |leaf| nested_brush |= brush::has_brush(leaf));
+    }
+    if nested_brush && !carried {
+        return Err(EngineError::Other("turn off the effect that groups the compound shape's brush art before expanding it".into()));
+    }
+    // Such copies cannot share one editable base: each stays a group with its effects, holding its
+    // paths and their brush art.
+    if nested_brush {
+        let mut group = Node::group(NodeId(0), paths.map(|c| Arc::new(expand_brushes_within(d, c))).collect());
+        group.visible = n.visible;
+        group.name = n.name.clone();
+        group.appearance.effects = evaluated.appearance.effects.clone();
+        super::super::object::copy_transparency(&mut group, n);
+        group.extras_mut().graph_design_art = n.extras().graph_design_art;
+        return Ok(Some(group));
     }
     // Keep the omitted rows in the library lookup so a recognized silent brush can still be removed.
     let Some(mut group) = brush::expand_along(d, n, paths.map(AsRef::as_ref).chain(std::iter::once(&area))) else { return Ok(None) };
+    // The brush drew nothing: the editable base keeps every effect, so its copies still carry theirs.
+    if carried {
+        return Ok(Some(composite(group)));
+    }
     if let Some(base) = group.children_mut().and_then(|children| children.first_mut()).filter(|base| base.is_compound_shape()) {
         Arc::make_mut(base).appearance.effects.retain(|effect| effects::is_geometry(&effect.id) || effects::is_pathfinder(&effect.id));
     }

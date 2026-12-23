@@ -8410,7 +8410,10 @@ already walks Image Trace. Short agent entry points:
   returned group IDs for later commands. The Brushes panel and Brush Options read the compound's brush for it.
   Expanding a brushed compound shape makes the brush art around the area its members make, and the group that replaces
   the shape keeps it, still editable, when it has a painted fill or a painted stroke without a brush, even when
-  that row is hidden. Hidden rows stay hidden. A shape too complex to evaluate
+  that row is hidden. Hidden rows stay hidden. When a raster effect such as Drop Shadow is listed before a
+  Transform effect of the shape that makes copies, each copy carries that effect and the shape is not kept:
+  the replacement holds one group per copy, with its effects, its painted paths and its brush art. A shape too
+  complex to evaluate
   is refused with "the compound shape is too complex to expand". A visible, painted brushed stroke of a compound
   shape with any visible Appearance row effect is refused before any artwork, selection or undo history changes;
   turn off those effects or use Expand Appearance first. Hidden effects, hidden or unpainted stroke rows, effects

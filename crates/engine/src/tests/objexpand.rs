@@ -348,6 +348,50 @@ fn each_copys_shadow_on_a_group_expands_as_the_canvas_draws_it() {
     }
 }
 
+/// Expand Appearance of a compound shape, and of a group with a Pathfinder effect, keeps the shadow
+/// that each copy of its Transform effect carries: red squares 20..40 and 30..50 across intersect in
+/// 30..40, and the copy scaled 200 % and moved 80 pt down (25..45 across, 90..130 down) has its own
+/// shadow 40 pt to its right. No effects are left, and each object has an id of its own.
+#[test]
+fn each_copys_shadow_on_an_intersection_expands_as_the_canvas_draws_it() {
+    for compound in [false, true] {
+        let mut s = session();
+        let mut ids = vec![];
+        for x in [20, 30] {
+            ids.push(run(&mut s, "shape.rectangle", json!({"x": x, "y": 20, "width": 20, "height": 20}))["id"].as_u64().unwrap());
+            run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
+            run(&mut s, "paint.setStroke", json!({"none": true}));
+        }
+        run(&mut s, "select.set", json!({"ids": ids}));
+        if compound {
+            run(&mut s, "object.compoundShape.make", json!({"mode": "intersect"}));
+        } else {
+            run(&mut s, "object.group", json!({}));
+            run(&mut s, "effect.apply", json!({"effect": "pathfinder.intersect"}));
+        }
+        let shadow = json!({"x": 20, "y": 0, "blur": 0, "opacity": 100, "mode": "normal", "color": "#00ff00"});
+        run(&mut s, "effect.apply", json!({"effect": "stylize.dropShadow", "params": shadow, "item": null}));
+        let copies = json!({"scaleH": 200, "scaleV": 200, "moveV": 80, "copies": 1});
+        run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": copies, "item": null}));
+        let before = render(&s);
+        assert_eq!(before.pixel(35, 110), [255, 0, 0, 255], "compound {compound}: the copy");
+        assert_eq!(before.pixel(75, 110), [0, 255, 0, 255], "compound {compound}: the copy's shadow");
+        run(&mut s, "effect.expandAppearance", json!({}));
+        let diff = differing(&before, &render(&s), 64);
+        assert_eq!(diff, 0, "compound {compound}: {diff} pixels differ");
+        let (mut seen, mut count, mut effects) = (std::collections::HashSet::new(), 0, 0);
+        for l in &s.doc().unwrap().doc.layers {
+            l.walk(&mut |n| {
+                seen.insert(n.id);
+                count += 1;
+                effects += n.appearance.effects.len();
+            });
+        }
+        assert_eq!(seen.len(), count, "compound {compound}: each object has an id of its own");
+        assert_eq!(effects, 0, "compound {compound}: no effects are left");
+    }
+}
+
 /// A member's random Transform effect takes its seed from the member's id, and the canvas draws
 /// every copy of the group with that id: Expand Appearance of a group with a stroke of its own, a
 /// shadow and a copying Transform effect gives each copy's symbol instance the same random move, so

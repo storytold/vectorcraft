@@ -660,7 +660,9 @@ pub(crate) fn painted_reach(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     }
     let ran = ran(symbols.document(), n);
     let b = drawn_bounds_ran(symbols, n, Some(&ran))?;
-    Some(spread(symbols, &ran.appearance.effects, b))
+    // The copies of a group or layer that carry its raster effects are measured with them in `b`.
+    let own = if is_container(n) { effects::outer_effects(n) } else { &ran.appearance.effects };
+    Some(spread(symbols, own, b))
 }
 
 /// The outline the renderer clips `n`'s Feather, Inner Glow and Rasterize with Create Clipping

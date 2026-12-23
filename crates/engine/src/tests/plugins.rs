@@ -1815,6 +1815,35 @@ fn deferred_stages_are_listed_at_their_effects_places() {
     assert_eq!(places, [(a.0, None, 1), (a.0, None, 2), (b.0, Some(0), 1), (b.0, Some(0), 2)]);
 }
 
+/// A plug-in effect listed after a group's Pathfinder effect keeps its place in the deferred list
+/// when each copy of the group's Transform effect carries the shadow listed before it.
+#[test]
+fn a_deferred_stage_after_a_pathfinder_effect_keeps_its_place_when_copies_carry_a_shadow() {
+    let mut s = session();
+    let ids = [rect(&mut s, 10.0, "#ff0000").0, rect(&mut s, 15.0, "#ff0000").0];
+    run(&mut s, "select.set", json!({"ids": ids}));
+    let g = run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap();
+    let out = json!({"objects": [{"path": square_at(110.0)}]}).to_string();
+    install_wat(&mut s, &tpl::returning(&tpl::manifest("test.engine.deferred.combined", "effect", "{}"), &out));
+    for (effect, params) in [
+        ("pathfinder.add", json!({})),
+        ("plugin.test.engine.deferred.combined", json!({})),
+        ("stylize.dropShadow", json!({})),
+        ("distort.transform", json!({"moveV": 60, "copies": 1})),
+    ] {
+        run(&mut s, "effect.apply", json!({"ids": [g], "effect": effect, "params": params, "item": null}));
+    }
+    // No run has time to give a result.
+    let step = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(3_000));
+    let fx = vectorcraft_plugins::deferred::Deferrals::with_clock(stepping_clock(&step));
+    s.doc_mut().unwrap().plugin_effects = fx.clone();
+    fx.view(|| drawn(&s));
+    let status = run(&mut s, "effect.deferredStatus", json!({}));
+    let listed = status["effects"].as_array().unwrap();
+    assert_eq!(listed.len(), 1, "{status}");
+    assert_eq!((listed[0]["objectId"].as_u64(), listed[0]["effectIndex"].as_u64()), (Some(g), Some(1)), "{status}");
+}
+
 #[test]
 fn sampling_a_plate_preserves_normal_preview_deferrals() {
     let mut s = session();
