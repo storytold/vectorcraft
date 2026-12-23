@@ -264,18 +264,13 @@ pub(crate) fn collect_and_show(app: &mut VectorcraftApp, p: &Value) -> Result<Va
     Ok(answer)
 }
 
-/// Does the export of 3D asset `asset` write pictures, for the graphics mapped onto its faces or its
-/// library material's maps ([`vectorcraft_engine::cmd::fileio::draws_textures`])? Only objects whose
-/// 3D effects have graphics or maps are built to find out.
+/// Does the USDA export of 3D asset `asset` write pictures, for its gradients and patterns, the
+/// graphics mapped onto its faces or its library material's maps
+/// ([`vectorcraft_engine::cmd::fileio::draws_textures`])? The object is built to find out.
 fn writes_textures(doc: &vectorcraft_doc::Document, asset: &ExportAsset) -> bool {
-    let maps = |e: &vectorcraft_doc::Effect| {
-        let material = || e.params["material"]["maps"].as_object().is_some_and(|maps| !maps.is_empty());
-        e.visible && (material() || !vectorcraft_render::effects::mapped_graphics(&e.params).is_empty())
-    };
-    let nodes: Vec<&Node> = asset.nodes.iter().filter_map(|id| doc.node(*id)).collect();
-    nodes.iter().any(|n| n.appearance.effects.iter().chain(n.appearance.items.iter().flat_map(|i| i.effects())).any(maps))
-        && vectorcraft_render::effects::three_d_meshes_of_in(Some(doc), nodes.iter().copied())
-            .is_ok_and(|parts| vectorcraft_engine::cmd::fileio::draws_textures(doc, &parts))
+    let nodes = asset.nodes.iter().filter_map(|id| doc.node(*id));
+    vectorcraft_render::effects::three_d_meshes_of_in(Some(doc), nodes)
+        .is_ok_and(|parts| vectorcraft_engine::cmd::fileio::draws_textures(doc, &parts))
 }
 
 /// Export assets `ids` into a picked folder (without a folder picker: the last folder Export for
@@ -300,13 +295,13 @@ fn export_now(app: &mut VectorcraftApp, ids: Vec<u64>, folder: Option<String>) {
     let Some(st) = app.session.active() else { return };
     let format = |id: &u64| st.doc.asset(*id).and_then(|a| a.format_3d.clone());
     let (three_d, ids): (Vec<u64>, Vec<u64>) = ids.into_iter().partition(|id| format(id).is_some());
-    // An OBJ is two files, and an OBJ or a USDA with graphics or material maps writes pictures
-    // beside them. Only the web, which zips several files, needs the count.
+    // An OBJ is at least two files, and a USDA with gradients, patterns, graphics or material maps
+    // writes pictures beside it. Only the web, which zips several files, needs to know.
     let mesh_files: usize = three_d
         .iter()
         .map(|id| {
             let format = format(id);
-            let textures = web && matches!(format.as_deref(), Some("obj" | "usda")) && st.doc.asset(*id).is_some_and(|a| writes_textures(&st.doc, a));
+            let textures = web && format.as_deref() == Some("usda") && st.doc.asset(*id).is_some_and(|a| writes_textures(&st.doc, a));
             usize::from(format.as_deref() == Some("obj")) + 1 + usize::from(textures)
         })
         .sum();

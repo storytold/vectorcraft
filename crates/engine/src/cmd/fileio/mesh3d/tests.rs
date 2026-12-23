@@ -333,7 +333,7 @@ fn the_faces_of_one_effect_share_one_symbol_work_limit() {
         n.appearance.effects.push(vectorcraft_render::effects::new_effect("threeD.extrude", &params).unwrap());
         let parts = vectorcraft_render::effects::three_d_meshes_in(Some(&doc), &n).unwrap();
         let faces: Vec<_> = parts.iter().filter_map(|p| p.graphics.as_ref().map(|g| g.face)).collect();
-        let pictures = textures(&doc, &parts, 64, &mut 0, &mut TextureReads::default()).unwrap();
+        let pictures = textures(&doc, &parts, 64, &mut TextureBudget::default(), &mut TextureReads::default()).unwrap();
         let drawn: Vec<_> = parts.iter().zip(&pictures).filter_map(|(p, t)| t.as_ref().and(p.graphics.as_ref()).map(|g| g.face)).collect();
         (faces, drawn)
     };

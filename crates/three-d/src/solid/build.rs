@@ -790,6 +790,10 @@ impl Turn {
         let (x, y) = ((p.x - self.centre.x) * self.scale, (p.y - self.centre.y) * self.scale);
         Point::new(self.centre.x + x * self.cos - y * self.sin, self.centre.y + x * self.sin + y * self.cos)
     }
+    /// The point [`Turn::apply`] takes to the one at `(x, y)` from the centre.
+    pub(super) fn undo(&self, x: f64, y: f64) -> Point {
+        Point::new(self.centre.x + (x * self.cos + y * self.sin) / self.scale, self.centre.y + (y * self.cos - x * self.sin) / self.scale)
+    }
 }
 
 /// One step of an extrusion's outline: how far it is inset (negative: outset) and its depth

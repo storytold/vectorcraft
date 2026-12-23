@@ -18924,8 +18924,8 @@ asset's `format3D` (null for a picture asset).
 `assets.export3D {assets?, folder?, zip?, textureSize?}` writes each 3D asset (default: all of them) as a mesh file named after it:
 `.usda`, `.usdz`, `.gltf` (glTF 2.0, its buffer embedded) or `.obj` with its `.mtl` (whitespace and `#` in an OBJ's
 name become `_`). Every solid of the object (the
-fill's, each stroke's, a group's members') is its own mesh, with a two-sided material in the color it is painted
-(a gradient's stops averaged, a pattern gray); a solid with mapped graphics is split into a textured mesh for each face
+fill's, each stroke's, a group's members') is its own mesh, with a two-sided material in the color it is painted,
+or a PNG texture of its gradient or pattern, as described below; a solid with mapped graphics is split into a textured mesh for each face
 that carries them and a plain mesh for the rest, as described below. The mesh holds the solid's faces before they are projected onto the
 page, those turned away from the viewer included, at the object's 3D rotation, y up, about the point the object turns
 about: in points (USD's layer gives `metersPerUnit`), in meters in glTF. Each corner's normal is its face's, except
@@ -18935,8 +18935,17 @@ puff without facets ([three-d.md](three-d.md#3d-meshes)). Every corner also has 
 (`vt`, `TEXCOORD_0`, `primvars:st`), laid out for each kind of face as three-d.md describes. A mesh whose lists do not
 match, or that holds a value that is not a number, stops the export with "The 3D object's mesh is incomplete or holds a
 value that is not a number", and nothing is written. Files that would share a name get `-2`, `-3` and so on.
+A solid painted with a gradient or a pattern gets a PNG texture of that paint as it lies on the art before the 3D
+effect, flat and unlit. Every face shows the point of the art it is made from: a wall or bevel the point in front of it,
+with the twist and taper undone, a Revolve's surface the point of the profile that sweeps through it, and a Revolve's
+end cap the paint of its rim. Transparent stops and a pattern's gaps are clear in the texture. This placement is
+VectorCraft's own rule. A gradient fitted to type fits its layout, and art inside a clipping path keeps the part of the
+gradient that the clipping path shows. A contour gradient, a gradient along or across a stroke, a gradient on art that a
+Transform, Free Distort or Warp effect changes before the 3D effect, a pattern on art that a Transform effect with
+Transform Patterns changes before it, and the paint of a Revolve's side that carries graphics are exported in one color,
+the average of the gradient's stops, or gray for a pattern. So is a pattern that the document does not have.
 Graphics mapped onto a plane or onto Extrude & Bevel's front or back cap (`threeD.mapGraphic`) are exported as a PNG
-texture of that face: the face's color with its graphics drawn over it, flat and unlit, on a mesh of the face's own
+texture of that face: the face's paint with its graphics drawn over it, flat and unlit, on a mesh of the face's own
 triangles with texture coordinates and a material that shows the texture. A face that is not opaque keeps its opacity
 in the texture's alpha: as on the canvas, the graphics take the opacity of the face's fill or stroke, and the object's
 opacity applies to the face and its graphics together. glTF embeds the PNG as a data URI
@@ -18945,9 +18954,12 @@ opacity applies to the face and its graphics together. glTF embeds the PNG as a 
 and an MTL `map_Kd`; OBJ and USDA write the PNG beside them as `<name>-texture-1.png`, `-texture-2.png` and so on
 (whitespace, `#` and `@` become `_`). USD reads a face's opacity from the texture's alpha (`outputs:a`), and an OBJ
 whose face is not opaque also gets `<name>-texture-1-opacity.png`, the alpha as gray levels, for the MTL's `map_d`.
-Faces with the same color, graphics and bounds share one texture. `textureSize` (128 to
-4096, default 1024, VectorCraft's own values) is the number of pixels along the longer side of each texture; one export
-draws at most 67,108,864 texture pixels in all, and past that it is refused. Graphics on Revolve's side are a texture
+Faces with the same paint, graphics and bounds share one texture. `textureSize` (128 to
+4096, default 1024, VectorCraft's own values) is the number of pixels along the longer side of each texture. The
+textures of one export hold at most 67,108,864 pixels and 128 MiB of encoded PNG files, opacity pictures included, and
+graphics past either limit are refused. Gradients and patterns without graphics take at most half of each limit; past
+that, or when the graphics or library materials would otherwise be refused, they are exported in one color and `warnings`
+says so. Graphics on Revolve's side are a texture
 of the side unrolled as the canvas lays it out (around the axis, the angle times the distance from the axis; along the
 profile, its length), on a mesh of the side's triangles; its end caps and cut sides stay plain, and a full turn's
 texture is cut at the back, where the canvas cuts the graphics. In a group, the graphics go on the side of the member

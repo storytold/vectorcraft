@@ -1,7 +1,7 @@
 use craft_geom::{Affine, shapes};
 use serde_json::json;
-use vectorcraft_doc::color::Color;
-use vectorcraft_doc::{AppearanceItem, BlendSpacing, BlendSpec, Document, FillLayer, ImageObject, NodeId, StrokeLayer, Symbol};
+use vectorcraft_doc::color::{Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop};
+use vectorcraft_doc::{AppearanceItem, BlendSpacing, BlendSpec, Document, FillLayer, ImageObject, NodeId, StrokeGradientMode, StrokeLayer, Symbol};
 
 use super::*;
 
@@ -48,6 +48,87 @@ fn clipping_path(id: u64, clip: Rect) -> Node {
         *clipping = true;
     }
     path
+}
+
+fn red_to_blue() -> Paint {
+    let stops = vec![GradientStop::new(0.0, Color::rgb(1.0, 0.0, 0.0)), GradientStop::new(1.0, Color::rgb(0.0, 0.0, 1.0))];
+    Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))))
+}
+
+/// Where a gradient fitted to `bounds` is placed.
+fn fitted(bounds: Rect) -> Option<GradientGeom> {
+    let Paint::Gradient(mut g) = red_to_blue() else { return None };
+    g.pin(bounds);
+    g.geom
+}
+
+/// Where the gradient of the first mesh of `n` is placed; `None` for a mesh in one color.
+fn mesh_gradient(n: &Node) -> Option<GradientGeom> {
+    match three_d_meshes(n).unwrap().into_iter().next().unwrap().paint?.paint {
+        Paint::Gradient(g) => g.geom,
+        _ => None,
+    }
+}
+
+#[test]
+fn a_mesh_takes_the_gradient_as_the_art_shows_it_without_the_effect() {
+    let square = |fill: Paint, stroke: Paint| {
+        let mut n = rect(12, 100.0, 100.0, 200.0, 200.0, 0.0);
+        n.appearance = Appearance::basic(fill, stroke, 4.0).into();
+        n
+    };
+    // Art in a clipping group shows the part of the gradient that the clipping path keeps.
+    let clip = Rect::new(100.0, 100.0, 150.0, 200.0);
+    let clipped = |art: Node| with(clip_group(10, clip, art), EXTRUDE, json!({}));
+    let whole = fitted(Rect::new(100.0, 100.0, 200.0, 200.0));
+    assert!(whole.is_some() && whole != fitted(clip));
+    assert_eq!(mesh_gradient(&clipped(square(red_to_blue(), Paint::None))), whole);
+    let stroked = square(Paint::None, red_to_blue());
+    assert_eq!(mesh_gradient(&clipped(stroked.clone())), fitted(Rect::new(98.0, 98.0, 202.0, 202.0)));
+    // A gradient along the stroke does not become the fill of what the clip keeps of the stroke.
+    let mut along = stroked;
+    for item in &mut along.appearance.items {
+        if let AppearanceItem::Stroke(s) = item {
+            s.gradient_mode = StrokeGradientMode::Along;
+        }
+    }
+    let made = three_d_meshes(&clipped(along)).unwrap();
+    assert!(made[0].paint.is_none());
+    assert_eq!(made[0].color, [0.5, 0.0, 0.5, 1.0]);
+    // An effect that moves the gradient with the art before the 3D effect leaves one color: on the
+    // object, on a member of a group and on a member of a clipping group.
+    let moved = || with(square(red_to_blue(), Paint::None), "distort.transform", json!({"rotate": 90.0}));
+    let group = with(Node::group(NodeId(20), vec![Arc::new(moved())]), EXTRUDE, json!({}));
+    for n in [with(moved(), EXTRUDE, json!({})), group, clipped(moved())] {
+        assert_eq!(three_d_meshes(&n).unwrap()[0].color, [0.5, 0.0, 0.5, 1.0]);
+        assert_eq!(mesh_gradient(&n), None);
+    }
+    // So does one that turns the tiles of a pattern, and only then.
+    for (patterns, shown) in [(true, false), (false, true)] {
+        let tiled = square(Paint::Pattern { pattern: "x".into(), xf: Affine::IDENTITY }, Paint::None);
+        let n = with(tiled, "distort.transform", json!({"rotate": 90.0, "patterns": patterns}));
+        let made = three_d_meshes(&with(n, EXTRUDE, json!({}))).unwrap();
+        assert_eq!((made[0].paint.is_some(), made[0].color), (shown, [0.5, 0.5, 0.5, 1.0]), "{patterns}");
+    }
+    // The clear parts of a gradient left as one color do not thin the graphics on its faces.
+    let mut clear = square(red_to_blue(), Paint::None);
+    for item in &mut clear.appearance.items {
+        if let Paint::Gradient(g) = item.paint_mut() {
+            g.gradient.stops[1].opacity = 0.0;
+        }
+    }
+    let n = with(clear, "distort.transform", json!({"rotate": 90.0}));
+    let n = with(n, EXTRUDE, json!({"graphics": [{"face": "front", "symbol": "s"}]}));
+    let made = three_d_meshes(&n).unwrap();
+    let front = made.iter().find_map(|m| m.graphics.as_ref().map(|g| (g.opacity, m.color[3])));
+    assert_eq!(front, Some((1.0, 0.5)));
+    // Type: the gradient of the object fits the layout, not the outlines of the characters.
+    let style = vectorcraft_doc::CharStyle { size: 24.0, fill: Paint::None, ..Default::default() };
+    let text = vectorcraft_doc::TextObject::point(craft_geom::Point::new(20.0, 60.0), "x", style);
+    let layout = text.xf.transform_rect_bbox(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &text).bounds);
+    let mut n = Node::new(NodeId(30), NodeKind::Text(Box::new(text)));
+    n.appearance = Appearance::basic(red_to_blue(), Paint::None, 0.0).into();
+    assert_eq!(mesh_gradient(&with(n, EXTRUDE, json!({}))), fitted(layout));
 }
 
 /// A clipping group: `art` inside a rectangular clipping path covering `clip`.

@@ -919,6 +919,25 @@ fn a_library_materials_pictures_download_with_the_mesh_as_one_zip() {
     assert!(has_name("Box.usda") && has_name("Box-texture-1.png"));
 }
 
+/// The web downloads the USDA of an object painted with a gradient and the gradient's picture as one
+/// zip.
+#[test]
+fn a_gradients_picture_downloads_with_the_mesh_as_one_zip() {
+    let (mut app, log, [a, _]) = app(true);
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    app.run("paint.setFill", json!({"gradient": {"stops": [{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]}})).unwrap();
+    app.run("effect.apply", json!({"effect": "threeD.extrude", "params": {"depth": 20}})).unwrap();
+    app.run("layer.setProps", json!({"id": a, "name": "Box"})).unwrap();
+    app.run("assets.add3D", json!({"ids": [a], "format": "usda"})).unwrap();
+    let ids = asset_ids(&mut app);
+    super::asset_export::export(&mut app, ids);
+    let log = log.borrow();
+    let [(name, zip)] = log.as_slice() else { panic!("{:?} {}", log.iter().map(|f| &f.0).collect::<Vec<_>>(), app.ui.status) };
+    assert!(name.ends_with(".zip"), "{name}");
+    let has_name = |n: &str| zip.windows(n.len()).any(|w| w == n.as_bytes());
+    assert!(has_name("Box.usda") && has_name("Box-texture-1.png"));
+}
+
 /// When the 3D assets fail to export, Export leaves the picture assets unexported and the status
 /// bar keeps the 3D error.
 #[test]

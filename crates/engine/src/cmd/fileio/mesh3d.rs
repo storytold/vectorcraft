@@ -12,9 +12,10 @@
 //! texture coordinates (`vt`, `TEXCOORD_0`, `primvars:st`); a mesh whose lists do not match, or
 //! that holds a value that is not a number, is refused before anything is written.
 //!
-//! The graphics mapped onto a face of a solid ([`textures`]) are a PNG picture of that face: its
-//! color with the graphics drawn over it, flat and unshaded, which the face's own mesh shows through
-//! texture coordinates and a material of its own. glTF embeds each PNG as a data URI, USDZ stores it
+//! A gradient or pattern of a solid ([`textures`]) is a PNG picture of the art the solid is built
+//! from, flat and unshaded, which its mesh shows through texture coordinates and a material of its
+//! own. The graphics mapped onto a face are a picture of that face: its paint with the graphics
+//! drawn over it, on the face's own mesh. glTF embeds each PNG as a data URI, USDZ stores it
 //! after the layer, and OBJ and USDA name PNG files written beside them (`<name>-texture-1.png`…).
 //!
 //! An object with library materials ([`LibrarySurfaces`]) is written with their maps instead, its
@@ -32,7 +33,7 @@ use craft_geom::{Affine, Rect};
 use serde_json::{Value, json};
 use vectorcraft_doc::color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Node, NodeId};
-use vectorcraft_render::effects::{MappedGraphic, MeshGraphics, SolidMesh, SymbolArt};
+use vectorcraft_render::effects::{MappedGraphic, MeshGraphics, MeshPaint, SolidMesh, SymbolArt};
 
 mod library_materials;
 pub(crate) use library_materials::LibrarySurfaces;
@@ -223,6 +224,11 @@ impl Scene<'_> {
         let own = self.parts.get(k).map(|p| p.mesh.uvs.as_slice());
         self.texture(k).map(|(uv, _)| uv).into_iter().chain(own).find(|uv| uv.len() == count && count > 0)
     }
+
+    /// Is some of `material` not opaque: its color, or a part of its picture?
+    fn see_through(&self, material: &Material) -> bool {
+        material.color[3] < 1.0 || material.image.is_some_and(|i| self.maps.get(i).copied().unwrap_or(false))
+    }
 }
 
 /// An error when a part's mesh cannot be written as it is: its lists do not match, or a
@@ -408,7 +414,7 @@ fn gltf(stem: &str, scene: &Scene) -> String {
                 m["pbrMetallicRoughness"]["baseColorFactor"] = json!([1.0, 1.0, 1.0, 1.0]);
                 m["pbrMetallicRoughness"]["baseColorTexture"] = json!({ "index": i });
             }
-            if c[3] < 1.0 {
+            if scene.see_through(mat) {
                 m["alphaMode"] = json!("BLEND");
             }
             m
@@ -513,7 +519,7 @@ fn usda(stem: &str, scene: &Scene) -> String {
             // The picture holds the color, and the opacity when the face is not opaque.
             Some(_) => {
                 let _ = writeln!(u, "                color3f inputs:diffuseColor.connect = <{at}/Texture.outputs:rgb>");
-                if c[3] < 1.0 {
+                if scene.see_through(mat) {
                     let _ = writeln!(u, "                float inputs:opacity.connect = <{at}/Texture.outputs:a>");
                 } else {
                     let _ = writeln!(u, "                float inputs:opacity = 1");
@@ -539,7 +545,7 @@ fn usda(stem: &str, scene: &Scene) -> String {
             let _ = writeln!(u, "                token inputs:wrapS = \"clamp\"");
             let _ = writeln!(u, "                token inputs:wrapT = \"clamp\"");
             let _ = writeln!(u, "                float3 outputs:rgb");
-            if c[3] < 1.0 {
+            if scene.see_through(mat) {
                 let _ = writeln!(u, "                float outputs:a");
             }
             let _ = writeln!(u, "            }}");
@@ -554,31 +560,35 @@ fn usda(stem: &str, scene: &Scene) -> String {
     u
 }
 
-/// The pictures of the graphics on `parts` ([`SolidMesh::graphics`]), one for each part in order
-/// (`None` for a part without graphics, or whose graphics draw nothing): the part's color with its
-/// graphics drawn over it, flat and unshaded ([`vectorcraft_render::effects::mesh_graphics_art`]),
-/// over the bounds of the art points of its corners, `size` pixels along the longer side. Parts with
-/// the same color, opacities, bounds and graphics on their face, whose symbols were read alike,
-/// share one picture. `pixels` counts the pixels drawn so far, and every call of one export shares
-/// it: an error when it passes [`MAX_TEXTURE_PIXELS`].
+/// The pictures of the gradients and patterns of `parts` ([`SolidMesh::paint`]) and of the graphics
+/// on them ([`SolidMesh::graphics`]), one for each part in order (`None` for a part of one color
+/// whose graphics, if it has any, draw nothing): the part's paint with its graphics drawn over it,
+/// flat and unshaded ([`vectorcraft_render::effects::mesh_graphics_art`]), over the bounds of the
+/// art points of its corners, `size` pixels along the longer side. Parts with the same paint,
+/// opacities, bounds and graphics on their face, whose symbols were read alike, share one picture.
+/// `budget` counts what the pictures take, and every call of one export shares it
+/// ([`TextureBudget`]): an error when the graphics pass it, while a part with a gradient or pattern
+/// alone goes without a picture, and is written in its one color ([`SolidMesh::color`]).
 /// The pictures read their symbols through `reads`, which every call of one export shares too
 /// ([`TextureReads`]).
 pub(crate) fn textures<'a>(
     doc: &'a Document,
     parts: &[SolidMesh],
     size: u32,
-    pixels: &mut u64,
+    budget: &mut TextureBudget,
     reads: &mut TextureReads<'a>,
 ) -> Result<Vec<Option<Texture>>, String> {
     let mut renderer: Option<vectorcraft_render::Renderer> = None;
     let mut drawn: Vec<Drawn> = vec![];
     let mut out = vec![];
     for part in parts {
-        let Some(g) = &part.graphics else {
-            out.push(None);
-            continue;
+        let (g, paint) = (part.graphics.as_ref(), part.paint.as_ref().filter(|p| shows(doc, &p.paint)));
+        let frame = match (g, paint) {
+            (Some(g), _) => texture_frame(g),
+            (None, Some(p)) => paint_frame(p),
+            (None, None) => None,
         };
-        let Some(frame) = texture_frame(g) else {
+        let Some(frame) = frame else {
             out.push(None);
             continue;
         };
@@ -587,53 +597,148 @@ pub(crate) fn textures<'a>(
         let (w, h) = (fit(frame.width()), fit(frame.height()));
         // Every face reads its symbols through its effect's reader, a face whose picture was drawn
         // already included, so the effect's faces stay within one work limit.
-        let read = vectorcraft_render::effects::mesh_graphics_read(reads.reader(doc, g), g);
-        let on_face: Vec<&MappedGraphic> = g.graphics.iter().filter(|m| m.face == g.face).collect();
-        let colors = (part.color, g.opacity, g.object);
+        let read = g.map_or_else(Vec::new, |g| vectorcraft_render::effects::mesh_graphics_read(reads.reader(doc, g), g));
+        let on_face: Vec<&MappedGraphic> = g.into_iter().flat_map(|g| g.graphics.iter().filter(|m| m.face == g.face)).collect();
+        let (opacity, object) = g.map(|g| (g.opacity, g.object)).or(paint.map(|p| (p.opacity, p.object))).unwrap_or((1.0, 1.0));
+        let colors = (part.color, opacity, object);
+        let center = g.map_or(craft_geom::Point::ZERO, |g| g.center);
+        let paint = paint.map(|p| &p.paint);
         let same = |d: &&Drawn| {
-            d.colors == colors && d.frame == frame && d.center == g.center && d.read == read && d.graphics.iter().eq(on_face.iter().copied())
+            d.colors == colors
+                && d.frame == frame
+                && d.center == center
+                && d.read == read
+                && d.graphics.iter().eq(on_face.iter().copied())
+                && d.paint.as_ref() == paint
         };
         let png = match drawn.iter().find(same) {
             Some(d) => d.picture.clone(),
             None => {
-                let picture = match vectorcraft_render::effects::mesh_graphics_art(reads.reader(doc, g), NodeId(0), g)? {
+                let art = match g {
+                    Some(g) => vectorcraft_render::effects::mesh_graphics_art(reads.reader(doc, g), NodeId(0), g)?,
                     None => None,
-                    Some(art) => {
-                        *pixels = pixels.saturating_add(u64::from(w) * u64::from(h));
-                        if *pixels > MAX_TEXTURE_PIXELS {
+                };
+                let graphics = art.is_some();
+                let mut made = None;
+                if graphics || paint.is_some() {
+                    if budget.draw(u64::from(w) * u64::from(h), graphics) {
+                        let renderer = renderer.get_or_insert_with(vectorcraft_render::Renderer::new);
+                        let (png, opacity) = picture(doc, renderer, (colors, paint), art, (frame, scale), (w, h))?;
+                        let bytes = png.len().saturating_add(opacity.as_ref().map_or(0, |o| o.len()));
+                        if budget.keep(bytes, graphics) {
+                            made = Some((png, opacity));
+                        } else if graphics {
                             return Err(format!(
-                                "the graphics need more than {MAX_TEXTURE_PIXELS} pixels of textures: lower textureSize (now {size})"
+                                "the graphics' textures take more than {} MiB: lower textureSize (now {size})",
+                                library_materials::MAX_IMAGE_BYTES >> 20
                             ));
                         }
-                        let renderer = renderer.get_or_insert_with(vectorcraft_render::Renderer::new);
-                        Some(picture(doc, renderer, colors, art, (frame, scale), (w, h))?)
+                    } else if graphics {
+                        return Err(format!("the graphics need more than {MAX_TEXTURE_PIXELS} pixels of textures: lower textureSize (now {size})"));
                     }
-                };
+                }
                 let graphics = on_face.into_iter().cloned().collect();
-                drawn.push(Drawn { colors, frame, center: g.center, graphics, read, picture: picture.clone() });
-                picture
+                drawn.push(Drawn { colors, paint: paint.cloned(), frame, center, graphics, read, picture: made.clone() });
+                made
             }
         };
-        out.push(png.map(|(png, opacity)| {
-            let uv = g.art.iter().map(|p| [(p.x - frame.x0) * scale / f64::from(w), (p.y - frame.y0) * scale / f64::from(h)]).collect();
+        let art = g.map(|g| &g.art).or(part.paint.as_ref().map(|p| &p.art));
+        out.push(png.zip(art).map(|((png, opacity), art)| {
+            let uv = art.iter().map(|p| [(p.x - frame.x0) * scale / f64::from(w), (p.y - frame.y0) * scale / f64::from(h)]).collect();
             Texture { png, opacity, uv }
         }));
     }
     Ok(out)
 }
 
+/// What the pictures of one export take so far ([`textures`]): the pixels drawn, and the bytes of
+/// the PNG files kept, opacity maps included in every format. The pictures of gradients and patterns
+/// without graphics take at most half of each limit, and an export whose graphics or library
+/// materials then pass a limit is made again without them ([`TextureBudget::export`]).
+#[derive(Debug, Default)]
+pub(crate) struct TextureBudget {
+    /// The pixels drawn for every picture.
+    pub pixels: u64,
+    /// The bytes of every PNG kept.
+    pub bytes: usize,
+    /// The pixels and bytes of the pictures without graphics.
+    pub painted: (u64, usize),
+    /// A gradient or pattern went without a picture past the limits.
+    pub plain: bool,
+    /// No gradient or pattern without graphics gets a picture.
+    pub colors_only: bool,
+}
+
+impl TextureBudget {
+    /// An export made by `make` with a budget of its own, and that budget as the export leaves it.
+    /// The pictures of gradients and patterns never keep an export from being made: when it fails
+    /// after drawing some, it is made again with those solids in one color.
+    pub fn export<T, E>(mut make: impl FnMut(&mut Self) -> Result<T, E>) -> Result<(T, Self), E> {
+        let mut budget = Self::default();
+        let mut made = make(&mut budget);
+        if made.is_err() && budget.painted.0 > 0 {
+            budget = Self { colors_only: true, ..Self::default() };
+            made = make(&mut budget);
+        }
+        made.map(|made| (made, budget))
+    }
+
+    /// Take `pixels` for a picture, with `graphics` or without; false, taking none, past the limit.
+    fn draw(&mut self, pixels: u64, graphics: bool) -> bool {
+        let (all, painted) = (self.pixels.saturating_add(pixels), self.painted.0.saturating_add(pixels));
+        if all > MAX_TEXTURE_PIXELS || !graphics && (self.colors_only || painted > MAX_TEXTURE_PIXELS / 2) {
+            self.plain |= !graphics;
+            return false;
+        }
+        self.pixels = all;
+        if !graphics {
+            self.painted.0 = painted;
+        }
+        true
+    }
+
+    /// Take `bytes` for the PNG files of a picture, as [`TextureBudget::draw`] takes its pixels.
+    fn keep(&mut self, bytes: usize, graphics: bool) -> bool {
+        let limit = library_materials::MAX_IMAGE_BYTES;
+        let (all, painted) = (self.bytes.saturating_add(bytes), self.painted.1.saturating_add(bytes));
+        if all > limit || !graphics && painted > limit / 2 {
+            self.plain |= !graphics;
+            return false;
+        }
+        self.bytes = all;
+        if !graphics {
+            self.painted.1 = painted;
+        }
+        true
+    }
+}
+
+/// Does `paint` draw in `doc`? A pattern the document does not have, or one without art, does not.
+fn shows(doc: &Document, paint: &Paint) -> bool {
+    match paint {
+        Paint::Pattern { pattern, .. } => doc.pattern(pattern).is_some_and(|p| !p.art.is_empty()),
+        _ => true,
+    }
+}
+
 /// Does a USDA export of `parts` have a picture: does one of them carry a library material with a map
-/// the format reads, or graphics whose corners span an area and that draw something
-/// ([`textures`])? Nothing is rendered, and the parts read their symbols as [`textures`] reads them.
+/// the format reads, a gradient or a pattern, or graphics whose corners span an area and that draw
+/// something ([`textures`])? Nothing is rendered, and the parts read their symbols as [`textures`]
+/// reads them.
 pub fn draws_textures(doc: &Document, parts: &[SolidMesh]) -> bool {
     let mut reads = TextureReads::default();
     parts.iter().any(|p| {
         if let Some(surface) = &p.surface {
             return surface.maps.keys().any(|role| library_materials::reads_map(surface, *role));
         }
-        p.graphics.as_ref().is_some_and(|g| {
-            texture_frame(g).is_some() && matches!(vectorcraft_render::effects::mesh_graphics_art(reads.reader(doc, g), NodeId(0), g), Ok(Some(_)))
-        })
+        let paint = p.paint.as_ref().filter(|p| shows(doc, &p.paint));
+        match &p.graphics {
+            Some(g) => {
+                texture_frame(g).is_some()
+                    && (paint.is_some() || matches!(vectorcraft_render::effects::mesh_graphics_art(reads.reader(doc, g), NodeId(0), g), Ok(Some(_))))
+            }
+            None => paint.and_then(paint_frame).is_some(),
+        }
     })
 }
 
@@ -677,10 +782,21 @@ fn texture_frame(g: &MeshGraphics) -> Option<Rect> {
     g.art_bounds().filter(|r| r.width() > 1e-9 && r.height() > 1e-9 && r.width().is_finite() && r.height().is_finite())
 }
 
+/// The part of the art's plane a picture of gradient or pattern `p` covers: the bounds of its
+/// corners' art points, which may lie on one level or upright line (a straight line revolved).
+fn paint_frame(p: &MeshPaint) -> Option<Rect> {
+    p.art_bounds().filter(|r| {
+        let side = r.width().max(r.height());
+        side > 1e-9 && r.width().is_finite() && r.height().is_finite()
+    })
+}
+
 /// A picture [`textures`] drew, and what it was drawn from.
 struct Drawn {
     /// The part's color, the opacity of its face and the opacity of its object.
     colors: ([f32; 4], f32, f32),
+    /// The gradient or pattern drawn in place of the color.
+    paint: Option<Paint>,
     /// The part of the art's plane the picture covers.
     frame: Rect,
     /// The center the graphics are placed about ([`MeshGraphics::center`]).
@@ -689,33 +805,43 @@ struct Drawn {
     graphics: Vec<MappedGraphic>,
     /// Whether the symbol of each of `graphics` was read ([`vectorcraft_render::effects::mesh_graphics_read`]).
     read: Vec<bool>,
-    /// The PNG with its opacity map; `None` when the graphics draw nothing.
+    /// The PNG with its opacity map; `None` when nothing is drawn, or past the export's limits.
     picture: Option<Picture>,
 }
 
-/// `art` drawn over `color` as a PNG of `w` × `h` pixels whose top left is `frame`'s top left, at
-/// `scale` pixels a point, with a grayscale PNG of its alpha when some of it is not opaque. As on
-/// the canvas, the art is drawn at `face` (the opacity of the face's fill or stroke), the color at
-/// its own opacity without `object`'s, and `object` (the object's opacity) applies to the whole
-/// picture.
+/// `art` drawn over `paint`, or over `color` without one, as a PNG of `w` × `h` pixels whose top left
+/// is `frame`'s top left, at `scale` pixels a point, with a grayscale PNG of its alpha when some of
+/// it is not opaque. As on the canvas, the art and the paint are drawn at `face` (the opacity of the
+/// face's fill or stroke), the color at its own opacity without `object`'s, and `object` (the
+/// object's opacity) applies to the whole picture.
 fn picture(
     doc: &Document,
     renderer: &mut vectorcraft_render::Renderer,
-    (color, face, object): ([f32; 4], f32, f32),
-    mut art: Node,
+    ((color, face, object), paint): (([f32; 4], f32, f32), Option<&Paint>),
+    art: Option<Node>,
     (frame, scale): (Rect, f64),
     (w, h): (u32, u32),
 ) -> Result<Picture, String> {
     // The color reaches two pixels past the frame, so the picture's edge pixels are covered.
     let reach = 2.0 / scale;
     let back = Rect::new(frame.x0 - reach, frame.y0 - reach, frame.x0 + f64::from(w) / scale + reach, frame.y0 + f64::from(h) / scale + reach);
-    let fill = Paint::solid(Color::rgb(color[0], color[1], color[2]));
+    let fill = paint.cloned().unwrap_or_else(|| Paint::solid(Color::rgb(color[0], color[1], color[2])));
     let mut ground = Node::path(NodeId(0), craft_geom::shapes::rectangle(back), Appearance::basic(fill, Paint::None, 0.0));
     let unit = |v: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
     let object = unit(object);
-    ground.opacity = if object > 0.0 { unit(color[3] / object) } else { 0.0 };
-    art.opacity *= unit(face);
-    let mut group = Node::group(NodeId(0), vec![Arc::new(ground), Arc::new(art)]);
+    // The color's opacity has the face's and the object's in it; a gradient draws its stops' own.
+    ground.opacity = if paint.is_some() {
+        unit(face)
+    } else if object > 0.0 {
+        unit(color[3] / object)
+    } else {
+        0.0
+    };
+    let art = art.map(|mut art| {
+        art.opacity *= unit(face);
+        Arc::new(art)
+    });
+    let mut group = Node::group(NodeId(0), std::iter::once(Arc::new(ground)).chain(art).collect());
     group.opacity = object;
     let group = Arc::new(group);
     let (pw, ph) = (u16::try_from(w).map_err(|_| "texture too large")?, u16::try_from(h).map_err(|_| "texture too large")?);

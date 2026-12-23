@@ -212,7 +212,10 @@ normals and triangles, a mesh carries:
 
 The exported files write the normals and the texture coordinates of every corner: OBJ's `vt` (up from the bottom),
 glTF's `TEXCOORD_0` and USD's `primvars:st` (up from the bottom). A face with mapped graphics writes the coordinates
-of its texture instead, laid out as the graphics are ([Graphics](#graphics)). The files do not write the parts. A
+of its texture instead, laid out as the graphics are ([Graphics](#graphics)). So does a solid painted with a gradient or
+a pattern: its texture is that paint as it lies on the art before the 3D effect, and each corner's coordinates are the
+point of the art it is made from ([3D assets in mcp.md](mcp.md#3d-assets)). On the canvas, a gradient that was not placed
+by hand is fitted to each face instead. The files do not write the parts. A
 mesh whose lists do not match, or that holds a value that is not a number, stops the export with an error before any
 file is written.
 

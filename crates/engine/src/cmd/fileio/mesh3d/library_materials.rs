@@ -19,8 +19,9 @@ mod pictures;
 mod tests;
 mod usd;
 
-/// The most bytes the PNG pictures of one 3D object take, and the maps prepared for them.
-const MAX_IMAGE_BYTES: usize = 128 << 20;
+/// The most bytes the PNG pictures of one 3D object take, and the maps prepared for them; also the
+/// most the pictures [`super::textures`] draws for one export take.
+pub(super) const MAX_IMAGE_BYTES: usize = 128 << 20;
 
 const TOO_LARGE: &str = "The 3D asset's material images exceed the export size limit";
 
