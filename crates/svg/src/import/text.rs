@@ -41,7 +41,7 @@ use craft_geom::{Affine, BezPath, PathData, Point, Rect};
 use craft_svg::tree::usvg::roxmltree;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{CharStyle, Dash, Justify, LineCap, LineJoin, ParaDirection, ParaStyle, StrokeLayer, TextKind, TextObject, TextRun};
-use vectorcraft_text::{FontDb, PositionedGlyph, TextLayout, spacing_scale};
+use vectorcraft_text::{FontDb, PositionedGlyph, TextLayout, css_style_name, spacing_scale};
 
 use super::css::{Styles, XNode};
 use super::{DEFAULT_FONT_SIZE, PT_PER_IN, href, vector_effect};
@@ -61,15 +61,162 @@ fn list(v: &str) -> impl Iterator<Item = &str> {
     v.split(|c: char| c.is_whitespace() || c == ',').filter(|t| !t.is_empty())
 }
 
-/// Style name for a CSS weight (rounded to the nearest hundred) and slant.
-fn style_name(weight: u16, italic: bool) -> String {
-    const NAMES: [&str; 9] = ["Thin", "ExtraLight", "Light", "Regular", "Medium", "SemiBold", "Bold", "ExtraBold", "Black"];
-    let name = NAMES.get((weight.clamp(100, 900) as usize + 50) / 100 - 1).copied().unwrap_or("Regular");
-    match (name, italic) {
-        ("Regular", true) => "Italic".into(),
-        (n, true) => format!("{n} Italic"),
-        (n, false) => n.into(),
+/// A quoted family name and the rest of the list, with CSS string escapes decoded.
+fn quoted_family(v: &str) -> Option<(String, &str)> {
+    let mut chars = v.char_indices().peekable();
+    let (_, quote) = chars.next().filter(|(_, c)| matches!(c, '\'' | '"'))?;
+    let mut name = String::new();
+    while let Some((i, c)) = chars.next() {
+        if c == quote {
+            return Some((name, &v[i + c.len_utf8()..]));
+        }
+        if c != '\\' {
+            name.push(c);
+            continue;
+        }
+        let (_, escaped) = chars.next()?;
+        if let Some(mut value) = escaped.to_digit(16) {
+            for _ in 1..6 {
+                let Some(digit) = chars.peek().and_then(|(_, c)| c.to_digit(16)) else { break };
+                chars.next();
+                value = value * 16 + digit;
+            }
+            if matches!(chars.next_if(|(_, c)| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0c')), Some((_, '\r'))) {
+                chars.next_if(|(_, c)| *c == '\n');
+            }
+            name.push(char::from_u32(value).filter(|c| *c != '\0').unwrap_or('\u{fffd}'));
+        } else if matches!(escaped, '\n' | '\r' | '\x0c') {
+            if escaped == '\r' {
+                chars.next_if(|(_, c)| *c == '\n');
+            }
+        } else {
+            name.push(escaped);
+        }
     }
+    None
+}
+
+/// Attribute our export writes on type whose `font-family` lists a face's own names before its
+/// family, or only the family of a face that the weight and slant don't lead back to: the first
+/// name, family and style as three CSS strings, then the declared weight and slant.
+pub(crate) const FACE: &str = "data-vc-face";
+
+/// The face and the list, weight and slant it was written for.
+struct ExportedFace {
+    /// The first name of the list it was written for.
+    first: String,
+    family: String,
+    style: String,
+    weight: u16,
+    italic: bool,
+}
+
+/// Longest [`FACE`] attribute read, in bytes: every element that inherits its list reads it again.
+const MAX_FACE_LEN: usize = 4096;
+
+/// Reads a [`FACE`] attribute with three nonempty strings, a valid weight and a slant. `None` for
+/// one longer than [`MAX_FACE_LEN`].
+fn exported_face(v: &str) -> Option<ExportedFace> {
+    if v.len() > MAX_FACE_LEN {
+        return None;
+    }
+    let (first, rest) = quoted_family(v.trim_start())?;
+    let (family, rest) = quoted_family(rest.trim_start().strip_prefix(',')?.trim_start())?;
+    let (style, rest) = quoted_family(rest.trim_start().strip_prefix(',')?.trim_start())?;
+    let mut values = rest.trim_start().strip_prefix(',')?.split_ascii_whitespace();
+    let weight = values.next()?.parse::<u16>().ok().filter(|w| (1..=1000).contains(w))?;
+    let italic = match values.next()? {
+        "normal" => false,
+        "italic" => true,
+        _ => return None,
+    };
+    if values.next().is_some() {
+        return None;
+    }
+    let face = ExportedFace { first, family, style, weight, italic };
+    [&face.first, &face.family, &face.style].iter().all(|s| !s.is_empty()).then_some(face)
+}
+
+/// The letters and digits of `name` in lowercase, each with the byte offset it is read at.
+fn letters(name: &str) -> impl Iterator<Item = (usize, char)> {
+    let read = name.char_indices().inspect(|_| {
+        #[cfg(test)]
+        LETTERS_READ.set(LETTERS_READ.get() + 1);
+    });
+    read.filter(|(_, c)| c.is_alphanumeric()).flat_map(|(i, c)| c.to_lowercase().map(move |l| (i, l)))
+}
+
+/// Whether `name` starts with `start`, their letters and digits compared ([`letters`]).
+fn starts_like(name: &str, start: &str) -> bool {
+    let mut name = letters(name);
+    letters(start).all(|(_, c)| name.next().is_some_and(|(_, n)| n == c))
+}
+
+/// The style in PostScript name `postscript`: what follows the first hyphen after a start that
+/// reads as `family`. `None` when it starts otherwise or nothing follows. The name is read once.
+fn postscript_style<'a>(postscript: &'a str, family: &str) -> Option<&'a str> {
+    let mut own = letters(postscript);
+    let mut last = None;
+    for (_, c) in letters(family) {
+        last = Some(own.next().filter(|(_, n)| *n == c)?.0);
+    }
+    let after = postscript.get(last?..)?;
+    let rest = after.get(after.chars().next()?.len_utf8()..)?;
+    let (between, style) = rest.split_once('-')?;
+    (!style.is_empty() && !between.contains(char::is_alphanumeric)).then_some(style)
+}
+
+/// The family a `font-family` list gives type: its first, installed or not. The list can hold a
+/// face's own names before its family, as export writes them (`Mathlete Skinny, Mathlete-Skinny,
+/// Mathlete`). If `face`, what export says the names are of, was written for this list, the family
+/// and style are its, unless the first name is one of another installed family. A PostScript name
+/// that only reads as another family's name without the spaces and hyphens isn't. Without it, when
+/// the first name isn't installed and the family is, they are the family and the style its
+/// PostScript name gives. `None` when the first is empty.
+fn listed_family(v: &str, face: Option<ExportedFace>) -> Option<(String, Option<String>)> {
+    let mut families = Vec::new();
+    let mut rest = v;
+    for _ in 0..3 {
+        if let Some((name, tail)) = quoted_family(rest.trim_start()) {
+            let tail = tail.trim_start();
+            if tail.is_empty() || tail.starts_with(',') {
+                families.push(name);
+                let Some(next) = tail.strip_prefix(',') else { break };
+                rest = next;
+                continue;
+            }
+        }
+        let (name, next) = rest.split_once(',').map_or((rest, None), |(name, next)| (name, Some(next)));
+        families.push(name.trim().trim_matches(['\'', '"']).to_string());
+        let Some(next) = next else { break };
+        rest = next;
+    }
+    let first = families.first().filter(|f| !f.is_empty())?;
+    let db = FontDb::global();
+    let missing = !db.has_family(first);
+    // Another face of the family can share the first name: it is no sign that this face is installed.
+    if let Some(face) = face
+        && face.first == *first
+        && families.iter().any(|f| f.eq_ignore_ascii_case(&face.family))
+        && (missing
+            || db.canonical(first, "").0.eq_ignore_ascii_case(&db.canonical(&face.family, "").0)
+            || (db.respelled_family(first).is_some() && db.exact_postscript(first).is_none()))
+    {
+        return Some((face.family, Some(face.style)));
+    }
+    if missing {
+        for (postscript, family) in families.iter().zip(families.iter().skip(1)) {
+            if postscript.contains(char::is_whitespace) {
+                continue;
+            }
+            if let Some(style) =
+                postscript_style(postscript, family).filter(|_| starts_like(first, family) && starts_like(postscript, first) && db.has_family(family))
+            {
+                return Some((family.clone(), Some(style.to_string())));
+            }
+        }
+    }
+    Some((first.to_string(), None))
 }
 
 /// The axis settings of a `font-variation-settings` value (`"wght" 650, "wdth" 87.5`), by tag:
@@ -778,7 +925,14 @@ struct Ctx {
     /// ([`Self::element`]). It is built when the first `<textPath>` names an element, and the
     /// styles of a `<use>` instance share it.
     ids: Rc<OnceCell<HashMap<Box<str>, roxmltree::NodeId>>>,
+    /// The family and style of the face each name asked for so far is one of
+    /// ([`Self::named_face`]). The styles of a `<use>` instance share it.
+    named_faces: Rc<RefCell<NamedFaces>>,
 }
+
+/// Font names with the weight, slant and Variable Font settings asked of each, their values as bits,
+/// and the family and style of the face each is one of.
+type NamedFaces = HashMap<(String, u16, bool, Vec<(String, u64)>), Option<(String, String)>>;
 
 /// The path a `<textPath>` follows ([`Ctx::text_path`]).
 struct FollowedPath {
@@ -792,6 +946,10 @@ struct FollowedPath {
 thread_local! {
     /// How many times [`Ctx::read_text_path`] has read a `<textPath>`'s path on this thread.
     static TEXT_PATH_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// How many characters of font names [`letters`] has read on this thread.
+    static LETTERS_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// How many font names [`Ctx::named_face`] has looked up on this thread.
+    static NAMED_FACE_LOOKUPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// How many times [`Ctx::element`] has walked a document's elements on this thread.
     static ID_WALKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// When set, [`Ctx::element`] walks the document for each id instead of using the map, so
@@ -812,6 +970,7 @@ impl Ctx {
             strong: RefCell::default(),
             paths: Rc::default(),
             ids: Rc::default(),
+            named_faces: Rc::default(),
         };
         let root = xml.root_element();
         let dim = |a: &str| root.attribute(a).and_then(|v| cx.length(v, DEFAULT_FONT_SIZE, 0.0)).filter(|v| *v > 0.0);
@@ -835,7 +994,21 @@ impl Ctx {
             strong: RefCell::default(),
             paths: self.paths.clone(),
             ids: self.ids.clone(),
+            named_faces: self.named_faces.clone(),
         }
+    }
+
+    /// The family and style of the face that `st`'s family is another name of
+    /// ([`FontDb::css_named_face`]), looked up once for each name, weight, slant and settings.
+    fn named_face(&self, st: &CharStyle, weight: u16, italic: bool) -> Option<(String, String)> {
+        let axes = st.font_axes.iter().map(|(tag, v)| (tag.clone(), v.to_bits())).collect();
+        let mut faces = self.named_faces.borrow_mut();
+        let face = faces.entry((st.font_family.clone(), weight, italic, axes)).or_insert_with(|| {
+            #[cfg(test)]
+            NAMED_FACE_LOOKUPS.set(NAMED_FACE_LOOKUPS.get() + 1);
+            FontDb::global().css_named_face(&st.font_family, weight, italic, &st.font_axes)
+        });
+        face.clone()
     }
 
     /// The element `n` inherits from: its parent, or the `<use>` for the element it shows.
@@ -952,20 +1125,31 @@ impl Ctx {
         }
         let css = &self.css;
         let mut st = CharStyle::default();
-        if let Some(f) = self.prop(n, "font-family") {
-            let fam = f.split(',').next().unwrap_or("").trim().trim_matches(|c| c == '\'' || c == '"').to_string();
-            if !fam.is_empty() {
-                st.font_family = fam;
-            }
+        let mut listed_style = None;
+        let italic = self.prop(n, "font-style").is_some_and(|s| s == "italic" || s == "oblique");
+        let weight = self.weight(n);
+        // The element that gives the list is the one whose attribute says what it names.
+        let listed = self.lineage(n).find_map(|a| {
+            let families = css.own(a, "font-family").filter(|v| v != "inherit")?;
+            let face = a.attribute(FACE).and_then(exported_face).filter(|f| f.weight == weight && f.italic == italic);
+            Some((families, face))
+        });
+        if let Some((family, style)) = listed.and_then(|(families, face)| listed_family(&families, face)) {
+            (st.font_family, listed_style) = (family, style);
         }
         let size = self.font_size(n);
         st.size = size;
-        let italic = self.prop(n, "font-style").is_some_and(|s| s == "italic" || s == "oblique");
-        st.font_style = style_name(self.weight(n), italic);
+        let style_known = listed_style.is_some();
+        st.font_style = listed_style.unwrap_or_else(|| css_style_name(weight, italic));
         // Inherited: `inherit`, `unset`, `revert` and a value CSS ignores leave the one inherited.
         let inherits = |v: &String| ["inherit", "unset", "revert", "revert-layer"].iter().any(|k| v.trim().eq_ignore_ascii_case(k));
         let own = |a: XNode| css.own(a, "font-variation-settings").filter(|v| !inherits(v)).and_then(|v| variation_settings(&v));
         st.font_axes = self.lineage(n).find_map(own).unwrap_or_default();
+        // A name of one face (its PostScript name or legacy family name), as export writes for a
+        // style the weight and slant don't lead to: that face's own family and style.
+        if !style_known && let Some((family, style)) = self.named_face(&st, weight, italic) {
+            (st.font_family, st.font_style) = (family, style);
+        }
         let (fill, mut fill_url) = self.paint(n, "fill");
         st.fill = fill;
         let (stroke, mut stroke_url) = self.paint(n, "stroke");
