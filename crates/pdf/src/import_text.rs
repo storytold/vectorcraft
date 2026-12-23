@@ -1206,9 +1206,15 @@ pub(crate) fn in_reading_order(t: &TextObject, mut s: Spacing) -> Option<TextObj
         run.text.clear();
     }
     let mut slots = Vec::with_capacity(s.slots.len());
-    let mut bytes = 0;
+    // The bytes read so far, and how many fewer the text takes than it did as drawn.
+    let (mut bytes, mut fewer) = (0, 0);
+    let mut gaps = s.gaps.iter_mut().map(|(at, _)| at).peekable();
     for (i, slot) in read.order.into_iter().zip(&s.slots) {
+        while let Some(at) = gaps.next_if(|at| **at < bytes) {
+            *at = at.saturating_sub(fewer);
+        }
         let c = *chars.get(i)?;
+        bytes += c.len_utf8();
         let text = &mut s.runs.get_mut(*runs.get(i)?)?.text;
         // The two parts of a vowel sign are written as the one character for it.
         if slot.is_none()
@@ -1217,14 +1223,14 @@ pub(crate) fn in_reading_order(t: &TextObject, mut s: Spacing) -> Option<TextObj
         {
             text.pop();
             text.push(whole);
-            for (at, _) in s.gaps.iter_mut().filter(|(at, _)| *at >= bytes) {
-                *at = at.saturating_sub(c.len_utf8());
-            }
+            fewer += left.len_utf8() + c.len_utf8() - whole.len_utf8();
             continue;
         }
         text.push(c);
-        bytes += c.len_utf8();
         slots.push(*slot);
+    }
+    for at in gaps {
+        *at = at.saturating_sub(fewer);
     }
     s.slots = slots;
     s.syllables = true;
@@ -2096,22 +2102,50 @@ mod tests {
         assert!(slots[2].is_none());
     }
 
-    /// The left and right parts of the Bengali vowel sign O, drawn on both sides of Ka, are read as
-    /// the one character for it (U+09CB), before the second Ka.
-    #[test]
-    fn a_vowel_drawn_in_two_parts_is_read_as_one_character() {
-        let t = TextObject::point(Point::ORIGIN, "\u{09C7}\u{0995}\u{09BE}\u{0995}", CharStyle::default());
-        let spacing = Spacing {
+    /// The spacing of `t`, drawn with a glyph for each character, on a line of no known length.
+    fn drawn(t: &TextObject) -> Spacing {
+        Spacing {
             runs: t.runs.clone(),
-            slots: (0..4).map(|glyph| Some(Slot { glyph, advance: None, characters: 1 })).collect(),
+            slots: (0..t.plain_text().chars().count()).map(|glyph| Some(Slot { glyph, advance: None, characters: 1 })).collect(),
             along: None,
             slant: 0.0,
             size: 12.0,
             length: f64::NAN,
             gaps: vec![],
             syllables: false,
-        };
-        let read = in_reading_order(&t, spacing).expect("the signs belong to the first Ka");
+        }
+    }
+
+    /// The left and right parts of the Bengali vowel sign O, drawn on both sides of Ka, are read as
+    /// the one character for it (U+09CB), before the second Ka.
+    #[test]
+    fn a_vowel_drawn_in_two_parts_is_read_as_one_character() {
+        let t = TextObject::point(Point::ORIGIN, "\u{09C7}\u{0995}\u{09BE}\u{0995}", CharStyle::default());
+        let read = in_reading_order(&t, drawn(&t)).expect("the signs belong to the first Ka");
         assert_eq!(read.plain_text(), "\u{0995}\u{09CB}\u{0995}");
+    }
+
+    /// The spaces after vowels drawn in two parts keep the spacing of their own: each is a run apart,
+    /// at its place in the shorter text.
+    #[test]
+    fn spaces_after_vowels_drawn_in_two_parts_keep_their_spacing() {
+        let t = TextObject::point(Point::ORIGIN, "\u{09C7}\u{0995}\u{09BE} \u{09C7}\u{0995}\u{09BE} \u{0995}", CharStyle::default());
+        let spacing = Spacing { length: 1000.0, gaps: vec![(9, 30.0), (19, 30.0)], ..drawn(&t) };
+        let read = in_reading_order(&t, spacing).expect("the signs belong to the Ka between them");
+        let runs: Vec<&str> = read.runs.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(runs, ["\u{0995}\u{09CB}", " ", "\u{0995}\u{09CB}", " ", "\u{0995}"]);
+    }
+
+    /// A vowel sign in one color and its consonant in another make no syllable of one look, so the
+    /// line has no reading order that keeps both. In one color they have.
+    #[test]
+    fn a_syllable_drawn_in_two_colors_has_no_reading_order() {
+        let mut t = TextObject::point(Point::ORIGIN, "\u{093F}\u{0915}", CharStyle::default());
+        let read = in_reading_order(&t, drawn(&t)).expect("the sign belongs to the Ka");
+        assert_eq!(read.plain_text(), "\u{0915}\u{093F}");
+        let run = |text: &str, fill| TextRun { text: text.into(), style: CharStyle { fill, ..CharStyle::default() }, inline: None };
+        let red = Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0));
+        t.runs = vec![run("\u{093F}", CharStyle::default().fill), run("\u{0915}", red)];
+        assert_eq!(in_reading_order(&t, drawn(&t)), None);
     }
 }

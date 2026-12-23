@@ -181,6 +181,19 @@ fn a_line_whose_order_is_not_certain_keeps_the_files_glyphs() {
     }
 }
 
+/// A line whose reading order is certain keeps the file's glyphs, with the note, when type in that
+/// order would draw them in other places: here the file sets the Ka after its vowel sign more than
+/// 10 pt further on than the font does, and the type of one syllable keeps the two together.
+#[test]
+fn a_syllable_its_type_would_draw_elsewhere_keeps_the_files_glyphs() {
+    let report = open(&page(&[KA, SIGN_I, KA], Some(600.0)));
+    let sign = TestFont::matra().glyph(SIGN_I).1;
+    assert!((600.0 - sign) * 0.04 > 10.0, "the font's own advance is {sign}");
+    assert_eq!(texts(&report.document), [""; 0], "no type that draws something else");
+    assert_eq!(outlines(&report.document), 1);
+    assert!(report.warnings.iter().any(|w| w == RESHAPED_TEXT_NOTE), "{:?}", report.warnings);
+}
+
 /// Letters the file draws in reading order make type that draws the same: they stay type.
 #[test]
 fn letters_drawn_in_reading_order_stay_type() {
