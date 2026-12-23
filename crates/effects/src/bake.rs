@@ -24,7 +24,7 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, FillRule, PathData, Rect, Vec2};
 use vectorcraft_doc::color::Paint;
-use vectorcraft_doc::live::MAX_HOOK_DEPTH;
+use vectorcraft_doc::live::{MAX_HOOK_DEPTH, shows_hidden_members};
 use vectorcraft_doc::pattern::MaskScope;
 use vectorcraft_doc::symbol_overrides;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, FillLayer, Knockout, Node, NodeId, NodeKind, PlacedDocument, StrokeLayer};
@@ -170,7 +170,7 @@ thread_local! {
 enum Place {
     /// The object is not in a blend.
     Outside,
-    /// The object is a key of a blend that draws, or in a group that is one.
+    /// The object is a key of a blend that draws, one of two or more, or in a group that is one.
     InBlend,
     /// The object is in another object that a blend's steps can show, such as an envelope that is a
     /// key. The steps show it when it is itself neither hidden nor at 0% opacity.
@@ -190,12 +190,12 @@ impl AtPlace {
     /// The place of the members of object `n`.
     fn enter(n: &Node) -> Self {
         let around = PLACE.with(std::cell::Cell::get);
-        Self::at(match (around, &n.kind) {
-            (Place::Undrawn, _) => Place::Undrawn,
-            (Place::InBlend, NodeKind::Blend { .. } | NodeKind::Group { .. }) => Place::InBlend,
-            (Place::InBlend, _) => Place::InKey,
+        Self::at(match around {
+            Place::Undrawn => Place::Undrawn,
+            Place::InBlend if shows_hidden_members(n, true) => Place::InBlend,
+            Place::InBlend => Place::InKey,
             _ if undrawn(n) => Place::Undrawn,
-            (_, NodeKind::Blend { .. }) => Place::InBlend,
+            _ if shows_hidden_members(n, false) => Place::InBlend,
             _ => around,
         })
     }
@@ -256,7 +256,7 @@ impl Showing {
         let around = SHOWS.with(std::cell::Cell::get);
         let now = match around {
             Shows::Visible if !n.visible => Shows::Hidden,
-            Shows::Visible if matches!(n.kind, NodeKind::Blend { .. }) => Shows::InBlend,
+            Shows::Visible if shows_hidden_members(n, false) => Shows::InBlend,
             _ => around,
         };
         SHOWS.with(|c| c.set(now));
@@ -365,8 +365,8 @@ impl Default for WrittenArt {
 /// out within its own limits, and looks through the live objects in it then.
 ///
 /// Members that are hidden or at 0% opacity count when the writer writes them (`written`), and in a
-/// blend, whose steps can show them. Of another Repeater's boundary only the opacity mask counts, when
-/// the boundary clips the copies.
+/// blend whose steps can show them ([`shows_hidden_members`]). Of another Repeater's boundary only the
+/// opacity mask counts, when the boundary clips the copies.
 pub fn holds_distorted_repeater(doc: &Document, n: &Node, written: WrittenArt) -> bool {
     holds_repeater(doc, n, false, written)
 }
@@ -544,7 +544,7 @@ fn holds_repeater(doc: &Document, n: &Node, in_blend: bool, written: WrittenArt)
                 NodeKind::SymbolInstance { symbol, xf } => self.symbol(symbol, n, self.placed(bent, *xf), within),
                 _ => distorted,
             };
-            let blend = matches!(n.kind, NodeKind::Blend { .. }) || (shown && matches!(n.kind, NodeKind::Group { .. }));
+            let blend = shows_hidden_members(n, shown);
             let hidden = blend || self.written.hidden;
             let inner = match &n.kind {
                 NodeKind::Envelope { options, .. } => bent.in_envelope(options.patterns()).settled(),
@@ -747,7 +747,7 @@ fn shown_instances(n: &Node, in_blend: bool, found: &mut dyn FnMut(&str)) {
     if n.opacity <= 0.0 && !in_blend {
         return;
     }
-    let blend = matches!(n.kind, NodeKind::Blend { .. }) || (in_blend && matches!(n.kind, NodeKind::Group { .. }));
+    let blend = shows_hidden_members(n, in_blend);
     let members = match &n.kind {
         NodeKind::SymbolInstance { symbol, .. } => return found(symbol),
         NodeKind::Repeat(r) => r.repeated(),
@@ -969,6 +969,37 @@ fn placed_symbol_art(d: &Document, n: &Node) -> Option<(Node, u64)> {
     Some((group_of_placed(n, placed), most))
 }
 
+/// Symbol instances whose art draws live effects, when the caller asks for them: the art placed
+/// ([`placed_symbol_art`]), then baked. When the baked art passes the export's budget, or would draw
+/// too deep where the instance is, it is dropped with the art placed for the instances inside it, and
+/// the instance stays as it is (`None`). While the art bakes, its objects before baking are held in
+/// the budget, so the instances inside it are placed only within what is left; art baked and then
+/// dropped still counts against the budget for the instances after it. `place`: the place of `n`.
+fn bake_placed_symbol_art(d: &mut Document, n: &Node, place: Place) -> Option<Node> {
+    let (mut m, most) = placed_symbol_art(d, n)?;
+    let spent = PLACED_NODES.with(|c| c.get());
+    PLACED_NODES.with(|c| c.set(spent.saturating_add(most)));
+    INSTANCE_DEPTH.with(|c| c.set(c.get() + 1));
+    // Art at 0% opacity would bake as art that draws nothing ([`undrawn`]), but a blend's steps can
+    // show it when the instance is a key.
+    if place == Place::InBlend {
+        m.opacity = 1.0;
+    }
+    let baked = bake_node(d, &m);
+    INSTANCE_DEPTH.with(|c| c.set(c.get() - 1));
+    let mut baked = baked.unwrap_or(m);
+    if place == Place::InBlend {
+        baked.opacity = n.opacity;
+    }
+    if let Some(now) = placed_fits(&baked, spent, DROPPED_NODES.with(|c| c.get())) {
+        PLACED_NODES.with(|c| c.set(now));
+        return Some(baked);
+    }
+    PLACED_NODES.with(|c| c.set(spent));
+    DROPPED_NODES.with(|c| c.set(c.get().saturating_add(baked.count_with_masks() as u64)));
+    None
+}
+
 /// `placed`, the art symbol instance `n` places, in a group with `n`'s id, name, visibility,
 /// transparency, opacity mask, raster effects and attributes.
 fn group_of_placed(n: &Node, placed: Node) -> Node {
@@ -1186,25 +1217,8 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
         }
         return Some(baked);
     }
-    // Symbol instances whose art draws live effects, when the caller asks for them: the art
-    // placed, then baked. When the baked art passes the export's budget, or would draw too deep
-    // where the instance is, it is dropped with the art placed for the instances inside it, and
-    // the instance stays as it is. While the art bakes, its objects before baking are held in
-    // the budget, so the instances inside it are placed only within what is left; art baked and
-    // then dropped still counts against the budget for the instances after it.
-    if let Some((m, most)) = placed_symbol_art(d, n) {
-        let spent = PLACED_NODES.with(|c| c.get());
-        PLACED_NODES.with(|c| c.set(spent.saturating_add(most)));
-        INSTANCE_DEPTH.with(|c| c.set(c.get() + 1));
-        let baked = bake_node(d, &m);
-        INSTANCE_DEPTH.with(|c| c.set(c.get() - 1));
-        let baked = baked.unwrap_or(m);
-        if let Some(now) = placed_fits(&baked, spent, DROPPED_NODES.with(|c| c.get())) {
-            PLACED_NODES.with(|c| c.set(now));
-            return Some(baked);
-        }
-        PLACED_NODES.with(|c| c.set(spent));
-        DROPPED_NODES.with(|c| c.set(c.get().saturating_add(baked.count_with_masks() as u64)));
+    if let Some(m) = bake_placed_symbol_art(d, n, place.0) {
+        return Some(m);
     }
     // A path whose Transform effect copies it with a gradient, or scales its strokes or moves its
     // patterns: each copy an object of its own, so its gradient fits it rather than spanning

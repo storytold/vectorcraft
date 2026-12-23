@@ -1163,6 +1163,17 @@ impl RepeaterWork {
     }
 }
 
+/// Whether the steps of a blend can show the members of `n` that are hidden or at 0% opacity: those of
+/// a blend with two or more keys, whatever its number of steps, and those of a group or blend that is
+/// itself in such a blend (`in_blend`). A blend with one key makes no steps and draws the key as it is.
+pub fn shows_hidden_members(n: &Node, in_blend: bool) -> bool {
+    match &n.kind {
+        NodeKind::Blend { children, .. } => in_blend || children.len() > 1,
+        NodeKind::Group { .. } => in_blend,
+        _ => false,
+    }
+}
+
 /// What the running [`with_distorted_repeater_work`] charges for `n` and the objects in it, until it
 /// is dropped: holds what was charged around `n`.
 struct RepeaterCharging(Option<Around>);
@@ -1179,8 +1190,7 @@ impl RepeaterCharging {
         } else {
             around.charging
         };
-        let in_blend = charging != Charging::Nothing
-            && (matches!(n.kind, NodeKind::Blend { .. }) || (around.in_blend && matches!(n.kind, NodeKind::Group { .. })));
+        let in_blend = charging != Charging::Nothing && shows_hidden_members(n, around.in_blend);
         REPEATER_WORK.set(Some(RepeaterWork { around: Around { charging, in_blend, object: n }, ..work }));
         Self(Some(around))
     }
@@ -1649,8 +1659,14 @@ mod tests {
             let art = with_distorted_repeater_work(&mut left, |n| !n.visible, false, || expand_live(&n));
             assert!(art.is_some_and(|art| art == expand_live(&n)), "{what}: left out, so expanded without a charge");
         }
-        // The steps of a blend can show a hidden key, also in a group that is a key.
-        let blend = |n: Node| Node::new(NodeId(8), NodeKind::Blend { children: vec![Arc::new(n)], spec: Default::default() });
+        // The steps of a blend can show a hidden key, also in a group that is a key. A blend with one
+        // key has no steps.
+        let lone = |n: Node| Node::new(NodeId(8), NodeKind::Blend { children: vec![Arc::new(n)], spec: Default::default() });
+        // Its one step copies the second key, so the first is charged once.
+        let blend = |n: Node| {
+            let spec = crate::live::BlendSpec { spacing: crate::live::BlendSpacing::Steps(1), ..Default::default() };
+            Node::new(NodeId(8), NodeKind::Blend { children: vec![Arc::new(n), square(11, 10.0)], spec: Box::new(spec) })
+        };
         let nested = Node::group(NodeId(9), vec![Arc::new(hidden(repeater.clone()))]);
         for (what, n, charged) in [
             ("a hidden key", blend(hidden(repeater.clone())), true),
@@ -1658,6 +1674,8 @@ mod tests {
             ("in a group that is a key", blend(nested), true),
             ("in an envelope that is a key", blend(envelope(hidden(repeater.clone()))), false),
             ("a key of a hidden blend", hidden(blend(hidden(repeater.clone()))), false),
+            ("the one key of a blend", lone(hidden(repeater.clone())), false),
+            ("a shown one key of a blend", lone(repeater.clone()), true),
         ] {
             assert_eq!(cost(&|| drop(expand_deep(&n, None))), if charged { alone } else { 0 }, "{what}");
         }
