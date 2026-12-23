@@ -1224,7 +1224,8 @@ pub(in crate::ai_editing) struct TextMark {
     at: (usize, usize, usize, usize, usize, usize),
     values: usize,
     lost: bool,
-    planned: usize,
+    /// How many frames of threads had a story ([`TextDoc::threaded`]).
+    threaded: usize,
     options: (usize, usize),
     options_dropped: bool,
 }
@@ -1238,7 +1239,8 @@ pub(in crate::ai_editing) struct TextDoc {
     stories: Vec<V>,
     /// The story and frame each text object of a thread is written as.
     threaded: HashMap<NodeId, (usize, usize)>,
-    /// The threads (by their first frame) already planned.
+    /// The threads (by their first frame) already planned, those that can't be written as one story
+    /// among them: every frame of such a thread is written as its outlines.
     planned: HashSet<NodeId>,
     /// A thread written since the last [`Self::take_lost`] has attributes the text document leaves
     /// out ([`loses`], in any of its frames), or a story its tab stops ([`MAX_DOC_TABS`]) or its
@@ -1920,16 +1922,16 @@ impl TextDoc {
             at: self.mark(),
             values: self.doc_values,
             lost: self.lost,
-            planned: self.planned.len(),
+            threaded: self.threaded.len(),
             options: self.options,
             options_dropped: self.options_dropped,
         }
     }
 
     /// Take the frames, stories and fonts added since `m` out again, with what they counted. Where
-    /// a thread was planned since, its frames name its story, so nothing is taken out.
+    /// a thread was written since, its frames name its story, so nothing is taken out.
     pub(in crate::ai_editing) fn take_back(&mut self, m: TextMark) {
-        if self.planned.len() != m.planned {
+        if self.threaded.len() != m.threaded {
             return;
         }
         let (frames, stories, bytes, text, fonts, tab_stops) = m.at;
@@ -2429,6 +2431,42 @@ mod tests {
                 assert_eq!((w.doc_bytes, w.doc_values - before, w.tab_stops), (own.doc_bytes, own.doc_values, own.tab_stops));
             }
         }
+    }
+
+    /// Type is taken back past a thread that can't be written as a story, so the story before it has
+    /// its options and tab stops again. Past a thread that is written, whose frames name its story,
+    /// nothing is taken back.
+    #[test]
+    fn type_is_taken_back_past_a_thread_that_is_not_written() {
+        let tabs = vec![TabStop { position: 30.0, align: TabAlign::Right, leader: String::new(), align_on: '.' }];
+        let kerned = CharStyle { kerning: Some(-40.0), ..CharStyle::default() };
+        let first = area(0.0, vec![TextRun::new("AV\tb", kerned)], ParaStyle { tabs, ..ParaStyle::default() });
+        let mut plain = TextObject::point(Point::ZERO, "", CharStyle::default());
+        plain.runs = (0..20).map(|i| TextRun::new("d", CharStyle { size: 10.0 + f64::from(i), ..CharStyle::default() })).collect();
+        let frames = |texts: [&str; 2]| {
+            let frame = |x: f64, text: &str| area(x, vec![TextRun::new(text, CharStyle::default())], ParaStyle::default());
+            threaded(vec![frame(0.0, texts[0]), frame(100.0, texts[1])])
+        };
+        // `first` and `plain` don't fit together with the options of `first`.
+        let mut both = TextDoc::default();
+        assert_eq!((both.add(&first, Affine::IDENTITY), both.add(&plain, Affine::IDENTITY)), (Some(0), Some(1)));
+        let doc_values = crate::import::MAX_TEXT_VALUES - RESERVE_VALUES - both.doc_values + 1;
+        let mut w = TextDoc { doc_values, ..TextDoc::default() };
+        assert_eq!(w.add(&first, Affine::IDENTITY), Some(0));
+        let (mark, own, counted) = (w.written(), story_text(&w, 0), (w.doc_bytes, w.doc_values, w.tab_stops));
+        assert_eq!((w.add(&plain, Affine::IDENTITY), w.options_dropped(), w.tab_stops), (Some(1), true, 0));
+        let (doc, blank) = frames([" ", "\n"]);
+        assert_eq!(w.thread(&doc, &blank, blank[0], Affine::IDENTITY, &|_| true, &HashSet::new()), None);
+        w.take_back(mark);
+        assert_eq!((w.options_dropped(), w.stories.len(), story_text(&w, 0)), (false, 1, own));
+        assert_eq!((w.doc_bytes, w.doc_values, w.tab_stops), counted);
+
+        let (doc, ids) = frames(["One ", "two"]);
+        let mut w = TextDoc::default();
+        let mark = w.written();
+        write_thread(&mut w, &doc, &ids);
+        w.take_back(mark);
+        assert_eq!((w.stories.len(), w.frames.len()), (1, 2));
     }
 
     /// Area type with Dynamic Text (Block) on that the text document has no room for with its
