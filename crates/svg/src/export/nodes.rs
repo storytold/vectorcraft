@@ -1096,7 +1096,7 @@ impl Writer<'_> {
                     true
                 }) {
                     let art = if appearance == Some(SymbolAppearance::Base) {
-                        s.art.clone()
+                        vectorcraft_doc::symbol_overrides::root_shown(&s.art)
                     } else {
                         std::sync::Arc::new(vectorcraft_brush::instance_art(&s.art, n))
                     };
@@ -1889,7 +1889,8 @@ impl Writer<'_> {
         let painted = painted.or_else(modified_art);
         let enclosing_filter = std::mem::replace(&mut self.filter_context, FilterContext { active, symbol_depends_on_filter: Some(false) });
         let masks = std::mem::take(&mut self.masks);
-        let art = self.detached(3, |w| w.node(painted.as_ref().unwrap_or(&sym.art)));
+        let base = vectorcraft_doc::symbol_overrides::root_shown(&sym.art);
+        let art = self.detached(3, |w| w.node(painted.as_ref().unwrap_or(&base)));
         self.masks = masks;
         let filter_dependent = self.filter_context.symbol_depends_on_filter == Some(true);
         self.filter_context = enclosing_filter;

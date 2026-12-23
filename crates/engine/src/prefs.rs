@@ -100,6 +100,13 @@ pub struct Prefs {
     /// General › Repeat › Preview in Radial and Mirror Repeat Options (off by default).
     /// Adds the Preview checkbox to Radial and Mirror Repeat Options.
     pub repeat_preview_radial_mirror: bool,
+    /// General › Repeat › Resize Repeater Grids by Changing the Copy Count (off by default). On,
+    /// stretching a Repeater with Grid geometry and no template (with its bounding box, turned or
+    /// not, the Scale tool or the Transform panel's W and H) resizes only its boundary: the cells
+    /// keep their size and spacing, so more or fewer copies fit, and Fixed Tile Count fits the steps
+    /// to the new boundary ([`vectorcraft_doc::Scaling::repeater_extent`]). Off, the whole Repeater
+    /// scales, copies included.
+    pub repeater_resize_changes_count: bool,
     pub use_precise_cursors: bool,
     pub show_tool_tips: bool,
     /// General › Show Tool Cards: with tool tips on, a tool button's tool tip is a card with what the
@@ -347,6 +354,8 @@ pub struct Prefs {
     pub allow_snapping: bool,
     /// Snap selection resizes to a size marked in the current document.
     pub snap_to_size_reference: bool,
+    /// With Smart Guides on, snap to the edges and centers of the shown user slices.
+    pub snap_to_slices: bool,
     pub smart_guide_color: String,
     pub alignment_guides: bool,
     pub object_highlighting: bool,
@@ -953,6 +962,7 @@ impl Default for Prefs {
             repeat_options_on_make: false,
             repeater_last_settings: false,
             repeat_preview_radial_mirror: false,
+            repeater_resize_changes_count: false,
             use_precise_cursors: false,
             show_tool_tips: true,
             show_tool_cards: false,
@@ -1084,6 +1094,7 @@ impl Default for Prefs {
             snap_keyboard_nudges_to_grid: false,
             allow_snapping: true,
             snap_to_size_reference: false,
+            snap_to_slices: false,
             force_snap_to_grid: true,
             prefer_snap_targets_over_grid: false,
             snapping_tolerance: 4.0,

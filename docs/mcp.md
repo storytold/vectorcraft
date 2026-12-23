@@ -1649,6 +1649,9 @@ Color Picker… with no default key; a key assigned there opens the picker for t
 document open, `ui.colorPicker` returns `no document open` and opens nothing.
 In a CMYK drawing, the picker previews out-of-gamut RGB and Lab swatch tiles through the opening drawing's CMYK profile.
 Selecting a tile uses the swatch's display RGB value before CMYK preview adjustments.
+An open picker keeps to the drawing it was opened for, also behind another drawing. When `edit.assignProfile` gives that
+drawing another profile, the picker's RGB and CMYK fields, gamut warning and swatch tiles follow it, and the color it
+holds stays. In an RGB drawing, the CMYK fields of a picker opened on an RGB color use the built-in coated CMYK instead.
 Opened without `color`, OK with the color left as it opened keeps a solid fill or stroke with its swatch link, tint and
 color model. When every target already has that paint, OK adds no undo step. When the command targets differ,
 they all take that paint. A text target without a matching active Appearance row takes it on every run, as does a selected
@@ -2945,7 +2948,12 @@ with `flattenerPreset` (empty: High Resolution; `high`, `medium`, `low` or a sav
 and `flattener` options over it (the preset fields of `object.flattenTransparency`). Export trimming follows the
 General preference. Images with see-through pixels count as
 transparency and rasterized areas are clipped to their regions, with no alpha (`clipComplexRegions` and `preserveAlpha`
-given in `flattener` are not used). Layers the file leaves out (non-printing ones, unless
+given in `flattener` are not used). In every PDF, an opaque image alone in a clipping path whose outline is longer than
+125,000 pt where the page shows it is written once for each of several shorter parts of the path, which overlap; the file holds the image once.
+When that path holds one more clipping path around the image, as when the image is also clipped to the pixels its art
+paints, each part is in both paths, so the gaps stay open. The path stays whole when it has a fill, when the inner path has a fill or a stroke, when the image or the group of the inner path
+has opacity, a blend mode, an effect or an opacity mask, when that group is isolated or a knockout group, when the image has a color or a distortion, when it needs more than 128 parts or its detail is too dense to divide, and when a part is more than
+32,767 of the page's units along or up it in a PDF 1.3, PDF 1.4 or PDF/A file (a unit is a point, or the page's `UserUnit` where it has one). Layers the file leaves out (non-printing ones, unless
 `includeNonPrinting` or `createLayers` is set) are left out of the flattening. A file that would still have transparency fails the
 export. PDF/X-1a and PDF/X-3 files are PDF 1.3 files too. Linear and radial gradients that transparency reaches stay smooth
 shadings where the flattener keeps them as gradients. Colors are checked at sample points along each span, and stops
@@ -11022,6 +11030,16 @@ With `strokesToOutlines` off, compositing ignores an outline failure when the ob
 parent is not a knockout group, or when an enclosing group or layer has 0% opacity and its own parent is not
 a knockout group. Failures inside a group or layer at 0% opacity directly inside a knockout group are
 reported. The rule is the same when only an object inside a group is selected.
+Blends, envelopes, repeats and symbol instances share one limit on the objects they make. When a blend, envelope or
+repeat that shows does not fit in it, the command fails without changes: "Flatten Transparency: the blends, envelopes
+and repeats make too many objects". The symbol art in the opacity masks of a placed file counts too. In EPS, PDF and
+print output that flattens transparency, only the masks of objects in the exported area count. Where the placed file
+or a group around it has an effect that does more than change colors or move the art, such as a Drop Shadow or a
+Transform with copies, and the file reaches that area, the masks of all its objects count. The same goes for the
+objects in a blend, envelope or repeat or under such an effect inside the file.
+The Repeats that `textToOutlines` replaces with placed copies have their own limit
+of 4,000,000 objects in all. Past it, the command fails without changes: "Expand Repeat: generated artwork exceeds the
+expansion limit".
 The result reports `{ids, vector, rasterized, options}`. When an image in the art
 can't be decoded, the image that replaces the art does not show it, and the result also carries `warning`: "an image
 couldn't be decoded and is missing from the picture", the note raster exports give. The result also warns when a
@@ -11176,6 +11194,32 @@ the pointer's move along the grid axis it moved further along (across in a tie),
 at its own shortest step. With Real-time Drawing on, pressing or releasing Shift updates the live preview while the
 pointer stays still. With Real-time Drawing off, the queued change applies when you release the button. These are
 VectorCraft's own rules.
+Scaling a Repeater scales its shapes, boundary, cells and spacing together, so its copies stretch and their count stays.
+With `repeaterExtent: true` on `object.transform`, `object.scale`, `object.setBounds`, `object.transformEach` or
+`object.transformAgain`, a stretch of a Repeater with Grid geometry and no template resizes only its boundary; with
+`repeaterExtent: false` it scales the whole Repeater. Without the param, a new transform follows the preference
+`repeaterResizeChangesCount` (General › Repeat › Resize Repeater Grids by Changing the Copy Count), and Transform Again
+follows the choice recorded with the transform it repeats. A
+stretch scales along two perpendicular axes, the page's or a turned bounding box's, by positive factors, without a
+turn, skew or reflection. The cells keep their size, spacing and angle, so more or fewer copies fit. The repeated
+shapes keep their size and move as far as the center of the boundary's bounds moves, and the Repeater's own strokes
+and effects keep their size. Fixed Tile Count fits the steps to the new boundary. A stretch is refused and changes
+nothing if it would take a valid layout past the work limit or leave its boundary without usable area. Resizing a
+Repeater inside another Repeater is also refused if it would leave the outer one no source to repeat or take its
+layout past the work limit. Turns, skews and reflections transform the whole Repeater, as does any transform of another
+geometry or of a Template Repeater. Transforming a graph also scales the Repeaters in its art and masks whole, and so do
+`artboard.setProps {scaleArt}`, `object.setLength` and the arrange commands that resize art.
+An `object.setBounds` request also scales the whole Repeater if it reduces a nonzero side to 0 after proportional sizing is resolved.
+With `objects: false` no boundary resizes,
+so `repeaterExtent` does not apply. The journal and Transform Again keep
+`repeaterExtent: true` when it applied; a replayed step without it scales the whole Repeater. With Clipped Content
+off, the drawn size changes as whole copies come and go. When a smaller boundary still draws the same oversized
+box, `object.setBounds` doubles the boundary scale up to the original size. It keeps a larger sample only if
+both it and the next sample draw the same width and height. If the original size matches, it keeps that size.
+A proportional resize checks the larger boundary against the layout work limit once, and another resize checks each
+axis in turn. A larger boundary past the limit is not used, and the fit found before that check stays. Transform
+Each's Absolute sizes apply one resize ratio per axis per object and can leave a drawn size that differs from the
+one asked for.
 `object.repeater.make` and `object.repeater.options` refuse objects that are locked, hidden or on a locked artboard,
 including ones named in `ids`, and then change nothing. New art on a locked artboard, such as art an edit just made,
 is accepted while it stays selected.
@@ -11297,7 +11341,15 @@ or `preset` for preferences. Saved geometry keeps its settings and samples the t
 Paste and Apply record the resolved geometry as `data`, so replay uses the same settings without the
 clipboard or the named style or preset. Apply accepts `data` in place of a name. Paste, Apply,
 `object.repeater.options` and `object.repeater.editSources` refuse a change that leaves a Template Repeater around
-the changed one without a source to place.
+the changed one without a source to place. `object.repeater.make`, `object.repeat.grid`,
+`object.repeat.radial`, `object.repeat.mirror`, `object.group`, and commands such as `transparency.makeOpacityMask`,
+`object.envelope.makeWithTopObject`, `object.maskImage`, `object.arrange.sendToCurrentLayer`, `layer.collectInNew`,
+`layer.move`, `layer.merge`, `layer.releaseToLayers`, `node.move` and `addon.arrange.match` with `stacking` are refused
+when they take the last source of a Template Repeater around the objects into another object or layer. So is drawing or
+pasting inside that source. The last original shape of a Shaper Group that is the source counts too, also for
+`shaper.releaseSource`; `object.transform` with `releaseOutside` then moves that shape, leaves it in the group and
+gives the reason in the reply's `warning`. A source has the name of one of the Repeater's areas, and positive width and height measured along the Repeater's own axes. A Repeater that keeps a source
+for any of its areas, or had none before the command, does not refuse it.
 While a script or a plug-in that calls commands is running, `object.repeater.geometry.copy` from outside the run is
 refused, as the `clipboard.import*` commands are. When a `command.batch` fails, the copied geometry, the styles and
 the presets go back to what they were before the batch.
@@ -14885,7 +14937,8 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   `object.repeater.make` without `data` starts from the settings of the Repeater made, changed or released last in the
   session, in any open document. When those settings have the Template geometry and the call gives no `geometry` or
   `templateId`, the make falls back to Grid with the other settings if no shape with positive width and height has a
-  name that matches a template area. The settings are those Copy Repeater Geometry copies. A Repeater counts as
+  name that matches a template area. The width and height are measured along the Repeater's own axes, at the call's
+  `angle` when it gives one. The settings are those Copy Repeater Geometry copies. A Repeater counts as
   made or changed when `object.repeater.make`, `object.repeater.options`, `object.repeater.geometry.paste` or
   `object.repeater.geometry.apply` makes or changes it, and as released when `object.repeat.release` takes it apart.
   A command that runs as a preview, or inside a preview or drag that is open, counts once the preview or drag is
@@ -14918,6 +14971,12 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   closes the dialog without a change and Cancel keeps a standalone make in the opening document and explains why in
   the status bar. After Undo or Redo, Preview stops and OK keeps the dialog open and asks to reopen it. Document edits
   made outside the dialog while Preview is on have their own undo steps and survive Cancel.
+- `repeaterResizeChangesCount` (General › Repeat › Resize Repeater Grids by Changing the Copy Count, off by default):
+  the default of the `repeaterExtent` param of new transforms. On, a stretch of a Repeater with Grid geometry and no
+  template, along the page's axes or a turned bounding box's, resizes only its boundary, so its copies and its own
+  strokes and effects keep their size and more or fewer copies fit (see `object.repeater.make`). Off, the whole
+  Repeater scales, copies included. A `repeaterExtent` given to a command takes precedence either way, and Transform
+  Again defaults to the recorded choice.
 - `repeaterReleaseSelectsShapes` (General › Repeat › Select Only the Shapes When Releasing a Repeater, off by default):
   the default of the `selectShapesOnly` param of `object.repeat.release` (Object › Repeat › Release, and Release in the
   Repeater panel). On, Release selects each released Repeater's shapes and leaves its boundary unselected, also when the
@@ -15251,6 +15310,15 @@ Guides change where a snapped point lands:
   that flips the selection skips it too, and Free Transform skips a dimension in which strokes or effects make the
   visual box differ from the geometric one, except in a proportional resize in which they scale with the box. Strokes
   in a symbol's art scale only with both Scale Strokes & Effects and Scale Strokes in Symbol Instances on.
+- `snapToSlices` (off by default): with Smart Guides on, points, moves, resizes, artboards and ruler guides also snap to
+  the edges and centers of the user slices as drawn (clipped with Clip to Artboard on; a moved or resized artboard
+  snaps to the whole slice). A slice resized with the Slice Selection tool snaps to the other slices; a moved slice does
+  not snap. The reference point of the Rotate, Reflect, Scale and Shear tools snaps to slices, as to artboards, when it
+  is dragged and not when it is clicked. An object slice adds no target of its own, since its object is one already.
+  Hidden slices (`view.slices.hide`) are left out; locked ones are not. With `snapActiveArtboardOnly` on, only slices
+  drawn touching the active artboard count, and with `snapIsolatedGroupOnly` on, none does in isolation mode; a dragged
+  artboard is not limited by either. Change the setting between drags: a drag under way can keep the targets it began
+  with.
 - `smartGuideColor` (`#ff3dfc` by default): the colour of the smart guides' lines and labels.
 - `alignmentGuides` (on by default): off, no line is drawn along the edge or centre the art lines up with; the art
   still snaps into line.
@@ -17427,7 +17495,8 @@ and the panel shows a warning mark on them. VectorCraft's rule for it: the image
 an opacity below 100%, a blend mode other than Normal, an opacity mask or an effect, or its bounds overlap the
 bounds of another visible object that has one of those or a gradient with a transparent stop (in a fill, a stroke or
 a character's fill or stroke); a DCS image with transparency of its own counts as such an object. Bounds are cut to the
-bounds of the clipping paths of the clip groups and clipping layers holding an object. The check looks at
+bounds of the objects that clip in the clipping paths of the clip groups and clipping layers holding an object, and an
+object whose clipping path holds nothing that clips, such as symbol instances alone, is hidden and does not count. The check looks at
 every object in the layers each time the list is read. A `dcsTransparency` that is not true or false is an error.
 `links.goTo {id}` selects an image (`onCanvas: true`); for an object outside the layer tree it clears the selection and
 returns `{id, onCanvas: false, owner}`, and the panel says the link has no place on the canvas. `links.embed {ids?}` keeps linked files' pixels in the document (an image whose
@@ -19570,6 +19639,8 @@ already are) adds no undo step and keeps redo.
 
 `text_wrap` and `object.textWrap.make` wrap area type around the union of a group's visible member shapes.
 Overlapping shapes remain excluded from the text and genuine uncovered holes stay available to the text.
+A clip group is wrapped by the union of the objects in its clipping path that clip: symbol instances, guides and hidden
+members there keep no text away.
 For unusually complex groups, the layout can leave less room for text to stay within its geometry work limit.
 
 ### Vertical alignment
@@ -21434,7 +21505,8 @@ it was. Each row shows the font's family and style over a sample of the font. Wh
 click on a row sets that font on it, as the font menus do; live type inside a selected group counts too. The list
 stays when the selection changes.
 
-`retype.list {}` → `{searched, fonts: [{family, style, matched}], shapes, more, truncated, size, text}`. `searched` is
+`retype.list {}` → `{searched, fonts: [{family, style, matched}], shapes, more, truncated, size, text, similar}`. `similar`
+is described under [Similar fonts to download](#similar-fonts-to-download). `searched` is
 false until a search runs and after a reset. `truncated` is true when the last search left out shapes past the limits
 of `type.retype` (2,048 shapes, 16 nested groups); the panel then says that some shapes were not compared.
 `size` is `small`, `medium` or `large`, and `text` is the samples' text (empty for a generic sample). The panel menu's Small, Medium and Large items and the sample field run
@@ -21444,6 +21516,60 @@ and text; a search Find Matching Fonts started in the background stops and does 
 
 ```json
 {"name":"run_command","arguments":{"command":"type.retypeFonts","params":{"count":5}}}
+```
+
+## Similar fonts to download
+
+`type.retypeSimilar {count?}` lists font families that are not here and whose letters look like the selected outlined
+text, or like the lettering in selected readable placed images → `{fonts: [{family, style, source, likeness}], truncated}`, the
+closest first, ten unless `count` (1 to 50) says otherwise. The desktop app has a table of the shapes of the Latin letters and
+digits of about 1,500 families from Google Fonts and Noto, measured in Regular, Bold, Italic and Bold Italic where a family
+has them. The command compares the selection with that table. It requests and downloads nothing, and does not change the
+document.
+
+- Each selected shape is compared with every letter of a face, at any size, upright and unturned. A compound path of
+  several letters is split within the path limits, and an outlined dot or accent goes with the outlined letter under
+  or over it. Letters traced from images are already grouped. Plain shapes, such as a rectangle or a triangle, and
+  marks far smaller than the letters are left out.
+- A family ranks by the average difference of its closest face. `likeness` is 1 when the letters look the same and 0 at
+  the largest difference listed. Families past that difference are not listed.
+- `truncated` is true when the search leaves out shapes past Retype's collection limits, the first 4,096 parts scanned,
+  the first 512 letter parts, or the first 64 different shapes compared. It is also true when splitting or measuring
+  a path hits a limit. A compound path past the edge limit is left out.
+- At least three different letters are needed. With fewer, and when no family looks alike, `fonts` is empty. A selection
+  with no closed path, compound path or readable placed image is an error.
+- A family whose letters look the same as those of another one is not in the table: the family made for Latin text,
+  then the one with the shorter name, stands for both.
+- Letters of other scripts are not in the table. Small lettering in a picture, about 20 pixels tall, seldom lists a font.
+
+These are similar fonts, not identified ones: the lettering may be in another font. This search is VectorCraft's own.
+
+After Find Matching Fonts, when no font here matches every shape, the Retype panel runs this search in the background
+and lists up to ten of these fonts under Similar fonts you can download, with their source, license and size. Download
+gets a font and installs it for every Craft app, with the same consent as in the Missing Fonts dialog, and Apply then
+sets it on the live text selected. The search makes no request. A download starts when the person presses Download or,
+once the person has turned font downloads on, when automation runs `retype.downloadFont`. `retype.list` returns the list as
+`similar`: `{searching, truncated, fonts: [{family, style, likeness, source, license, size, state, error}], downloadAccess,
+downloading, downloadProgress, error}`. `searching` stays true until the search finishes and its results have been
+looked up in the font list. The panel announces the search and how many fonts it found, and reports when shapes went
+uncompared (`similar.truncated`). `state` is `offered`, `installed` or `failed`, and `error` in a row is why its last
+download failed. `downloadAccess` is `on`, `notChosen` or `off` after a search in which no font here matched every
+shape. It is empty before the first search, after a reset, when a font here matches every shape, and where fonts can't
+be downloaded, so an empty value alone doesn't mean that downloads are unavailable. In the last two cases no search for
+similar fonts runs. `downloadProgress` is `{done, total}` in bytes or null, and the outer `error` is why the search
+failed, why the last download did not start or why the font list can't be read. An error that `retype.downloadFont`
+itself returns, such as while downloads are off, is not repeated there.
+
+`retype.downloadFont {family, style}` downloads a font listed under `similar`, and `retype.stopDownload {}` stops that
+download. Both return what `retype.list` returns while the download goes on in the background. The download starts in a
+later frame. When a listed font is already installed as the command runs, the command succeeds without a download, and the
+font's `state` is `installed`. A font not listed is an error, and so is a download while another one runs, while downloads
+are off or not chosen yet (only the person can turn them on), or when automation is limited to its roots. `retype.reset`
+clears the list and leaves a running download alone.
+In the web build `type.retypeSimilar` and both commands are errors, and `similar` is empty.
+
+```json
+{"name":"run_command","arguments":{"command":"type.retypeSimilar","params":{"count":5}}}
 ```
 
 ## Alternate glyphs
@@ -23746,6 +23872,13 @@ envelopes, graphs, symbols), are left out.
 | `needlessGroups` | Groups of one member or none, with no paint, effects or transparency of their own | Leaves the member |
 | `emptyArtboards` | Artboards with no art (document scope only; one artboard always stays) | Deletes them |
 
+`offArtboard` and `needlessClipGroups` measure an object by its own box and by the box of what its live effects draw. A
+clip group in it counts by the region it shows, with the effects on its clipping path, and type clips by its glyphs.
+Both leave an object alone when it holds a clip group whose clipping path has type, a blend or effects in it, inside a
+symbol, a blend, envelope, repeat or intertwine, or a group with paint or effects. `needlessClipGroups` and
+`needlessGroups` leave clipping paths and the objects in them alone, and `needlessCompounds` leaves empty compound
+paths there.
+
 `addon.cleanup.deepUngroup {includeClipGroups?, ids?}` takes apart every level of grouping in the selection. Clipping
 groups stay whole unless `includeClipGroups` is true; their clipping paths then become plain paths. Objects keep the
 opacity of the groups they were in. From the selection, locked and hidden groups stay whole. With `ids`, it also takes
@@ -24297,8 +24430,9 @@ Commands:
   selected objects, strokes and effects left out (Object › Plug-ins › Path Precision Tools › Add Bounding Rectangle…,
   #6966). `addon.pathtools.boundingCircle {each?, offset?}` draws the smallest live circle that holds the outlines of
   the selected objects (Add Bounding Circle…). The circle reads paths and compound paths by their curves, clip groups
-  and sublayers that clip their contents by their clipping paths, other sublayers by their shown objects, images by
-  their corners, and type and other objects by the corners of their bounding box. It splits each curve into pieces
+  and sublayers that clip their contents by the objects in their clipping paths that clip (or by the corners of the
+  bounding box of the overlap, when a clipping path clips to where its members overlap), other sublayers by their
+  shown objects, images by their corners, and type and other objects by the corners of their bounding box. It splits each curve into pieces
   until every piece's control points lie within 0.01 pt of its chord, fits the circle to the ends of the pieces, and
   makes the radius 0.01 pt larger, so the circle holds the curves themselves. A curve is split into 1,024 pieces at
   most. One command makes at most 1,048,576 splits at any depth, and with `each` every shape gets an equal share. A
