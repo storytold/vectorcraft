@@ -292,9 +292,8 @@ fn expand_around_templates(
 /// clipping regions. A template whose place is gone (the art around it becomes an image or copies)
 /// goes into the innermost remaining layer or group, next to the expanded art. It goes above that
 /// art when no other art is above the template in `held`, and below it otherwise; the stroke of an
-/// expanded clipping path stays above both. It retains the visibility and locking of its missing
-/// containers, stays undrawn when one of them has no opacity, and keeps the clipping regions of
-/// containers that no longer clip it.
+/// expanded clipping path stays above both. It retains the visibility, locking, opacity and
+/// blending mode of its missing containers and the clipping regions of containers that no longer clip it.
 fn put_back_templates(d: &mut Document, held: &Document, templates: &[NodeId]) {
     let mut places = HashSet::new();
     let mut released = HashSet::new();
@@ -362,7 +361,7 @@ fn put_back_templates(d: &mut Document, held: &Document, templates: &[NodeId]) {
         // In each container whose members became one with the art around the template.
         let on_top = around.iter().zip(up.iter().skip(1)).skip(at + usize::from(rest.is_some())).all(|(container, inside)| {
             let members = held.node(*container).and_then(Node::children).into_iter().flatten();
-            members.skip_while(|c| c.id != *inside).skip(1).all(|c| c.is_template() || c.is_guide())
+            members.skip_while(|c| c.id != *inside).skip(1).all(|c| holds_only_templates(c))
         });
         // Expanding a clipping path that paints a stroke leaves the clipped art in one clipping group
         // below that stroke.
@@ -384,9 +383,11 @@ fn put_back_templates(d: &mut Document, held: &Document, templates: &[NodeId]) {
             if i > at {
                 art.visible &= n.visible;
                 art.locked |= n.locked;
-                // Hidden art can be written (`hiddenObjects`), art without opacity never is.
-                if n.opacity.is_nan() || n.opacity <= 0.0 {
-                    art.opacity = 0.0;
+                // Images are checked for the transparency of the containers around them, and art without
+                // opacity is not written, unlike hidden art (`hiddenObjects`).
+                art.opacity *= n.opacity;
+                if art.blend == BlendMode::Normal {
+                    art.blend = n.blend;
                 }
             }
             if i > at || (i == at && !clips) || released.contains(container) {
@@ -396,6 +397,13 @@ fn put_back_templates(d: &mut Document, held: &Document, templates: &[NodeId]) {
         put.insert(art.id);
         let _ = d.insert(Some(around[at]), index, art);
     }
+}
+
+/// Whether `n` adds nothing to the expanded art around it: a template layer, a guide, or a layer or
+/// group of those.
+fn holds_only_templates(n: &Node) -> bool {
+    let container = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
+    n.is_template() || n.is_guide() || (container && n.children().is_some_and(|ch| ch.iter().all(|c| holds_only_templates(c))))
 }
 
 /// A clipping group that expanding a clipping path with a stroke or a background makes in the

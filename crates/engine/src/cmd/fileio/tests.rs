@@ -1383,11 +1383,18 @@ fn a_legacy_file_keeps_template_sublayers_under_the_art_above_them() {
         let children = art.children_mut().unwrap();
         *inner.children_mut().unwrap() = vec![children.pop().unwrap()];
         children.insert(if above { 0 } else { children.len() }, std::sync::Arc::new(inner));
+        if !above {
+            // A group that holds only a template is no art above the first one.
+            let template = doc.node(doc.parent_of(blue).unwrap()).unwrap().clone();
+            let more = doc.reid(&template);
+            let group = Node::group(doc.alloc_id(), vec![std::sync::Arc::new(more)]);
+            doc.node_mut(layer).unwrap().children_mut().unwrap().push(std::sync::Arc::new(group));
+        }
         super::legacy_ai::expand_appearances(&mut doc);
         let members = doc.node(layer).unwrap().children().unwrap();
         let notes = doc.ancestry(blue).unwrap()[1];
         let at = members.iter().position(|c| c.id == notes).unwrap();
-        assert_eq!((members.len(), at), (2, usize::from(!above)), "art above: {above}");
+        assert_eq!((members.len(), at), if above { (2, 0) } else { (3, 1) }, "art above: {above}");
     }
 }
 
@@ -1438,14 +1445,16 @@ fn a_legacy_file_keeps_template_sublayers_under_the_stroke_of_an_expanded_clip()
     }
 }
 
-/// A template sublayer of a group without opacity stays out of the file when an effect of the layer
-/// around the group makes an image of it, also with hidden objects written as visible.
+/// A template sublayer keeps the opacity of a group around it when an effect of the layer around
+/// the group makes an image of it. One without opacity stays out of the file, also with hidden
+/// objects written as visible.
 #[test]
-fn a_legacy_file_leaves_out_template_sublayers_of_a_group_without_opacity() {
+fn a_legacy_file_keeps_the_opacity_of_a_group_around_template_sublayers() {
     use vectorcraft_doc::{Effect, Node};
 
-    for opacity in [0.0, 1.0] {
-        let (mut doc, layer, _) = dressed_layer("fill", Sublayer::Template);
+    for opacity in [0.0, 0.5, 1.0] {
+        let (mut doc, layer, blue) = dressed_layer("fill", Sublayer::Template);
+        let template = doc.parent_of(blue).unwrap();
         let mut group = Node::group(doc.alloc_id(), vec![]);
         group.opacity = opacity;
         let art = doc.node_mut(layer).unwrap();
@@ -1456,6 +1465,8 @@ fn a_legacy_file_leaves_out_template_sublayers_of_a_group_without_opacity() {
         children.push(std::sync::Arc::new(group));
         let file = super::encode::encode(&doc, "ai", &json!({"aiVersion": "7", "hiddenObjects": "visible"})).unwrap();
         assert_eq!(file_paths(&file).0.iter().any(is_blue), opacity > 0.0, "opacity {opacity}");
+        super::legacy_ai::expand_appearances(&mut doc);
+        assert_eq!(doc.node(template).unwrap().opacity, opacity);
     }
 }
 
