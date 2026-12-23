@@ -758,9 +758,11 @@ fn encode_carrying_at(
         .map(|(_, a)| craft_geom::Rect::new(a.rect.x0 - left, a.rect.y0 - top, a.rect.x1 + right, a.rect.y1 + bottom))
         .collect();
     let art = pdf_art(doc, set);
-    // The writer writes hidden layers only as PDF layers, which a page knockout group rules out.
-    let hidden =
-        if set.writes_layers() && !doc.page_knockout { super::export::HiddenArtwork::PdfLayers } else { super::export::HiddenArtwork::Omitted };
+    let hidden = if vectorcraft_pdf::writes_hidden_layers(doc, &opts).map_err(|e| pdf_error(cmd, e))? {
+        super::export::HiddenArtwork::PdfLayers
+    } else {
+        super::export::HiddenArtwork::Omitted
+    };
     // Count the type the pages draw, leaving out hidden type the file doesn't write.
     let substituted = crate::cmd::fonts::substitution_warning(&art, &art.layers, Some(&regions), hidden);
     // The flattener and the pages prepare the raster effects of more art than the pages show (the
