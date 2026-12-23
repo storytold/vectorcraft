@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use vectorcraft_doc::appearance::AppearanceItem;
 use vectorcraft_doc::overprint::{DiscardWhite, image_overprints_whole};
+use vectorcraft_render::effects::stroke::trims_inner_lobes;
 
 use super::super::pathops::with_trim_param;
 use super::super::rasterfx;
@@ -17,6 +18,7 @@ use super::{
     BTreeSet, Color, Deserialize, Document, EngineError, Node, NodeId, NodeKind, Paint, Rect, Result, Serialize, Session, Value, bad, effects, json,
     str_param,
 };
+use crate::cmd::switch_or;
 
 /// Object → Flatten Transparency settings: a preset's, adjusted by the command's params.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -320,9 +322,17 @@ impl FlattenOptions {
     }
 }
 
+const SELECT_OBJECTS: &str = "Flatten Transparency: select objects to flatten";
+
 pub(super) fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.flattenTransparency";
     let o = s.flatten_options(p).map_err(|m| bad(C, m))?;
+    // A call that fails on its params leaves the typing in progress.
+    switch_or(p, "trimInnerStrokeLobes", trims_inner_lobes(), C)?;
+    let targets = target_roots(s, p)?;
+    if targets.roots.is_empty() && targets.clip_layers.is_empty() {
+        return Err(EngineError::Other(SELECT_OBJECTS.into()));
+    }
     // The plan is made of the document with the typed text, which the edit applies it to.
     settle_typing(s)?;
     let targets = target_roots(s, p)?;
@@ -349,7 +359,7 @@ fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targe
         o.clip_layer_groups = groups.into_iter().map(|(group, _)| group).collect();
     }
     if roots.is_empty() {
-        return Err(EngineError::Other("Flatten Transparency: select objects to flatten".into()));
+        return Err(EngineError::Other(SELECT_OBJECTS.into()));
     }
     let failed = vectorcraft_render::decode_failures();
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();

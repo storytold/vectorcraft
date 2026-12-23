@@ -972,12 +972,13 @@ fn inside_and_under(src: &Document, roots: &[NodeId], g: &[usize]) -> Option<(Ve
 /// `groups`, the clip groups that hold the art of clipping layers: the objects from the topmost one
 /// down that can be drawn in its layer, and those under them. The latter start at the first object
 /// in a layer that prints, shows or is a template where that layer differs, or outside a layer or
-/// group around the topmost object with opacity, a blend mode or isolation. `None` when there is no
-/// such object.
+/// group around the topmost object with opacity, a blend mode, isolation, an opacity mask or
+/// effects. `None` when there is no such object.
 fn in_layer_and_under(src: &Document, roots: &[NodeId], g: &[usize], groups: &[NodeId]) -> Option<(Vec<usize>, Vec<usize>)> {
     let top = g.last().map(|&i| roots[i]).filter(|top| groups.contains(top))?;
     let state = layer_state(src, top);
-    let apart = |id: NodeId| layer_state(src, id) != state || own_layers(src, top, Some(id)).iter().any(|a| !draws_as_is(a));
+    let changes = |a: &&Node| !draws_as_is(a) || masked(a) || has_effects(a);
+    let apart = |id: NodeId| layer_state(src, id) != state || own_layers(src, top, Some(id)).iter().any(changes);
     let (under, inside) = g.split_at(g.iter().rposition(|&i| apart(roots[i]))? + 1);
     Some((inside.to_vec(), under.to_vec()))
 }

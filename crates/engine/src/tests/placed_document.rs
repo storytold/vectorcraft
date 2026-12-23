@@ -5675,6 +5675,10 @@ fn flattening_ends_the_typing_first() {
     }
     s.tool_text("!", v).unwrap();
     assert!(s.typing_in_progress());
+    for bad in [json!({"ids": "all"}), json!({"ids": [id], "trimInnerStrokeLobes": "yes"})] {
+        assert!(s.execute("object.flattenTransparency", &bad).is_err(), "{bad}");
+        assert!(s.typing_in_progress(), "a call that fails on its params leaves the typing in progress: {bad}");
+    }
     let steps = s.active().unwrap().history.undo.len();
     let r = s.execute("object.flattenTransparency", &json!({"ids": [id]})).unwrap();
     assert_eq!((r["vector"].as_u64(), r["rasterized"].as_u64()), (Some(0), Some(0)), "opaque type stays: {r}");
@@ -5763,12 +5767,13 @@ fn previewing_the_document_counts_a_clipping_layer_with_sublayers() {
     }
 }
 
-/// Art in a layer below a clipping layer that does not print, or that has opacity, stays in its own
-/// layer when both flatten with the paint of the clipping path.
+/// Art in a layer below a clipping layer that does not print, or that has opacity or an opacity mask,
+/// stays in its own layer when both flatten with the paint of the clipping path.
 #[test]
 fn flattening_a_clipping_layer_leaves_the_art_below_in_its_layer() {
     let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
-    for prints in [true, false] {
+    for case in ["not printing", "opacity", "mask"] {
+        let prints = case != "not printing";
         let mut s = session();
         let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
         let red = Paint::solid(Color::rgb8(RED[0], RED[1], RED[2]));
@@ -5783,8 +5788,14 @@ fn flattening_a_clipping_layer_leaves_the_art_below_in_its_layer() {
         upper.set_clips(true);
         let NodeKind::Layer { printable, .. } = &mut upper.kind else { panic!("layer fixture") };
         *printable = prints;
-        if prints {
-            upper.opacity = 0.5;
+        match case {
+            "opacity" => upper.opacity = 0.5,
+            "mask" => {
+                // The mask shows the left half of the layer.
+                let shown = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 300.0)), look([255; 3]));
+                upper.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(shown, true)));
+            }
+            _ => {}
         }
         let (below_id, upper_id) = (below.id, upper.id);
         let l = Arc::make_mut(&mut d.layers[0]);
@@ -5795,12 +5806,12 @@ fn flattening_a_clipping_layer_leaves_the_art_below_in_its_layer() {
 
         s.execute("object.flattenTransparency", &json!({"ids": [lower.0, upper_id.0]})).unwrap();
         let d = &s.doc().unwrap().doc;
-        assert!(!d.node(upper_id).unwrap().clips(), "prints {prints}: the clipping layer was flattened");
-        assert_eq!(d.parent_of(below_id), Some(lower), "prints {prints}: the art below keeps its layer");
+        assert!(!d.node(upper_id).unwrap().clips(), "{case}: the clipping layer was flattened");
+        assert_eq!(d.parent_of(below_id), Some(lower), "{case}: the art below keeps its layer");
         if prints {
             let after = picture(&s);
-            for (x, y) in [(200, 95), (200, 150), (20, 20)] {
-                assert!(near(picture_at(&before, x, y), picture_at(&after, x, y)), "at {x}, {y}");
+            for (x, y) in [(150, 95), (250, 95), (150, 150), (250, 150), (20, 20)] {
+                assert!(near(picture_at(&before, x, y), picture_at(&after, x, y)), "{case}: at {x}, {y}");
             }
         }
     }
