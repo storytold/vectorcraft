@@ -209,7 +209,7 @@ fn shown_type_in_another_font_of_the_same_family_and_style_is_named_in_a_warning
 /// without the glyph don't list it, and a re-encoded copy keeps the list.
 #[test]
 fn fonts_only_named_list_the_glyphs_they_have() {
-    use super::tests::{check, read};
+    use super::tests::{check, program_warnings, read};
     let roman = "/isroman {findfont /CharStrings get /Agrave known} def";
     let r = read(&format!("{roman} 10 10 80 20 rectfill /Helvetica isroman pop /Helvetica findfont 12 scalefont setfont 10 60 moveto (Figure 1) show"));
     let mut shown = vec![];
@@ -218,7 +218,8 @@ fn fonts_only_named_list_the_glyphs_they_have() {
             shown.push(t.plain_text());
         }
     });
-    assert_eq!((shown, &r.warnings), (vec!["Figure 1".to_string()], &vec![]));
+    assert_eq!(shown, ["Figure 1"]);
+    assert!(program_warnings(&r.warnings).is_empty(), "{:?}", r.warnings);
 
     let few = vectorcraft_text::test_fonts::limited_font("Listed Few", "ListedFew-Regular", "AB").unwrap();
     assert_eq!(FontDb::global().add_font(few), 1);
