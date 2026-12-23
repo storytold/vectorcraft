@@ -366,7 +366,7 @@ pub trait Tool: Send {
     }
     /// Does a press at `p` with Cmd/Ctrl and `mods` held stay with the tool, instead of going to
     /// the selection tool the session lends for Cmd/Ctrl? Direct Selection keeps a press on a shown
-    /// direction handle, where Cmd/Ctrl mirrors the opposite handle.
+    /// direction handle, where Cmd/Ctrl mirrors or scales the opposite handle.
     fn keeps_cmd_press(&self, _cx: &ToolContext, _p: Point, _mods: Mods) -> bool {
         false
     }
@@ -1005,6 +1005,7 @@ pub(crate) mod testutil {
             highlight_nearest_scissors_cut: false,
             snap_tolerance: 2.0,
             handles_multiple: true,
+            cmd_drag_scales_handles: false,
             corner_widget_max_angle: 177.0,
             move_locked_with_artboard: false,
             pen_rubber_band: true,
@@ -1024,6 +1025,7 @@ pub(crate) mod testutil {
             rotation_angle_ticks: false,
             rotation_level_guides: false,
             snap_to_last_location: false,
+            snap_moved_nearest: true,
             snap_scope: Default::default(),
             snapping_tolerance: 4.0,
             construction_angles: guides::construction_angles(guides::DEFAULT_CONSTRUCTION_ANGLES),

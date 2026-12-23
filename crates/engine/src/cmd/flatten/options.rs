@@ -419,6 +419,7 @@ fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targe
             warnings.push(warning.to_owned());
         }
     }
+    warnings.extend(crate::cmd::bristle_strokes::warning(&src).map(str::to_owned));
     if !warnings.is_empty() {
         out["warning"] = json!(warnings.join("; "));
         out["warningDetails"] = json!(warnings);
