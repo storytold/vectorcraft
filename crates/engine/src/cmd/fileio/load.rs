@@ -18,6 +18,7 @@ use crate::{EngineError, Prefs};
 
 /// A file read into a document, with its format and non-fatal import notes.
 pub struct Loaded {
+    pub(crate) visual_mismatch: bool,
     pub doc: Document,
     pub format: &'static Format,
     pub warnings: Vec<String>,
@@ -313,17 +314,17 @@ fn through_editing_data(
     doc: Document,
     warnings: Vec<String>,
     unit: f64,
-) -> Result<(Document, Vec<String>, bool)> {
-    let Some(layers) = layers else { return Ok((doc, warnings, false)) };
+) -> Result<(Document, Vec<String>, bool, bool)> {
+    let Some(layers) = layers else { return Ok((doc, warnings, false, false)) };
     let layers = if opts.explicit_crop_box { layers.with_pdf_crop_box() } else { layers };
     let outlined = opts.text_as == vectorcraft_pdf::TextAs::Outlines;
     let cmyk = PdfCmyk::of(&doc, &warnings);
-    let (mut doc, mut warnings, read) =
-        vectorcraft_eps::layered_ai_from(layers, doc, warnings, outlined, opts.trust_editing_data, unit, opts.legacy_names)
+    let (mut doc, mut warnings, read, visual_mismatch) =
+        vectorcraft_eps::layered_ai_with_mismatch(layers, doc, warnings, outlined, opts.trust_editing_data, unit, opts.legacy_names)
             .map_err(|_| EngineError::Cancelled)?;
     // The layers weren't read (or couldn't be): the notes of reading the PDF part still hold.
     if !read {
-        return Ok((doc, warnings, false));
+        return Ok((doc, warnings, false, visual_mismatch));
     }
     cmyk.give(&mut doc, &mut warnings);
     // The layers' text objects hold type and the stroked paths around it, which can include stroked
@@ -335,7 +336,7 @@ fn through_editing_data(
     // The layers hold the art that the PDF part leaves out or, in a PDF, that the import clipped
     // to the page.
     warnings.retain(|w| w != vectorcraft_pdf::OFF_ARTBOARD_NOTE && w != vectorcraft_pdf::PAST_PAGE_NOTE);
-    Ok((doc, warnings, true))
+    Ok((doc, warnings, true, false))
 }
 
 /// A `.ai` saved without PDF compatibility (its PDF part is a placeholder page), `opened`, from the
@@ -846,6 +847,7 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
     let mut converted = false;
     let mut preview_only = false;
     let mut editing_data = false;
+    let mut visual_mismatch = false;
     let mut editor_copy = false;
     let mut text_as = opts.text_as;
     let mut native_pdf_compatible = None;
@@ -1022,10 +1024,10 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                             .and_then(|read| read.ok())
                             .map(|(doc, warnings)| outlined_if_asked(doc, warnings, opts));
                         vectorcraft_doc::cancel::check()?;
-                        let (doc, warnings, read) = match alone {
+                        let (doc, warnings, read, mismatch) = match alone {
                             Some((mut doc, mut warnings)) => {
                                 PdfCmyk::of(&r.document, &r.warnings).give(&mut doc, &mut warnings);
-                                (doc, warnings, true)
+                                (doc, warnings, true, false)
                             }
                             None => {
                                 let layers = layers
@@ -1037,6 +1039,7 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                                 through_editing_data(layers, opts, r.document, r.warnings, r.user_unit)?
                             }
                         };
+                        visual_mismatch = mismatch;
                         editing_data = read;
                         Ok((doc, warnings))
                     }
@@ -1236,6 +1239,7 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
     warnings.extend(crate::cmd::compositefonts::installed_names_note(&doc));
     let native_editable_eps = format.id == "eps" && restored && vectorcraft_eps::has_editable_eps_data(bytes);
     Ok(Loaded {
+        visual_mismatch,
         doc,
         format,
         warnings,
@@ -1320,6 +1324,7 @@ pub fn open_bytes_with(s: &mut Session, name: &str, bytes: &[u8], path: Option<S
 /// A file read for `document.open` but not opened yet ([`read_for_open`], [`open_read`]).
 pub struct ReadFile {
     loaded: Loaded,
+    editable_alternative: Option<EditingSnapshot>,
     opts: LoadOptions,
     /// Where the file was read from.
     path: Option<String>,
@@ -1342,6 +1347,12 @@ pub struct ReadFile {
     /// Update Links and the low-resolution EPS proxy setting, while the linked files and the type
     /// are left to do after the answer ([`ReadFile::finish_read`]).
     links_left: Option<(bool, bool)>,
+}
+
+/// The captured input for a second read if the user chooses editable layers.
+struct EditingSnapshot {
+    name: String,
+    bytes: Vec<u8>,
 }
 
 /// The part of [`read_for_open`] a file waiting for a profile answer has left to do.
@@ -1405,6 +1416,7 @@ pub fn read_for_open(name: &str, bytes: &[u8], path: Option<String>, p: &Value, 
 fn text_or_load(name: &str, bytes: &[u8], p: &Value, opts: &LoadOptions) -> Result<Loaded> {
     let Some((doc, format, warnings)) = crate::cmd::place::text_document(name, bytes, p)? else { return load_with(name, bytes, opts) };
     Ok(Loaded {
+        visual_mismatch: false,
         doc,
         format,
         warnings,
@@ -1452,8 +1464,18 @@ pub fn read_for_open_asking(
             None => (text_or_load(name, bytes, p, &LoadOptions { color_mode: None, ..opts.clone() })?, opts.color_mode),
         }
     };
+    let editable_alternative = if ask
+        && std::path::Path::new(name).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("ai"))
+        && loaded.visual_mismatch
+        && p.get("editingData").is_none_or(Value::is_null)
+    {
+        Some(EditingSnapshot { name: name.to_owned(), bytes: bytes.to_vec() })
+    } else {
+        None
+    };
     let mut file = ReadFile {
         loaded,
+        editable_alternative,
         opts,
         path,
         links: Resolved::default(),
@@ -1464,7 +1486,7 @@ pub fn read_for_open_asking(
         asked: None,
         links_left: None,
     };
-    if ask && file.choice.is_none() && file.ask().is_some() {
+    if file.has_editable_alternative() || (ask && file.choice.is_none() && file.ask().is_some()) {
         return Ok(file);
     }
     file.finish_read()?;
@@ -1472,6 +1494,27 @@ pub fn read_for_open_asking(
 }
 
 impl ReadFile {
+    /// Whether this open can offer editable layers alongside its PDF fallback.
+    pub fn has_editable_alternative(&self) -> bool {
+        self.editable_alternative.is_some()
+    }
+
+    /// Select the source before asking about its color profile or finishing the read. A confirmed
+    /// editable import reads the captured bytes under the caller's open scope.
+    pub fn choose_editable_layers(&mut self, editable: bool) -> Result<()> {
+        if let Some(snapshot) = self.editable_alternative.take()
+            && editable
+        {
+            let opts = LoadOptions { trust_editing_data: true, color_mode: None, ..self.opts.clone() };
+            let alternative = load_with(&snapshot.name, &snapshot.bytes, &opts)?;
+            if !alternative.editing_data {
+                return Err(err("couldn't open the file from its editable layers"));
+            }
+            self.loaded = alternative;
+        }
+        Ok(())
+    }
+
     /// The file's name, for a prompt.
     pub fn name(&self) -> String {
         self.path.as_deref().map(file_name).unwrap_or_else(|| self.loaded.doc.title.clone())
@@ -1482,6 +1525,9 @@ impl ReadFile {
     /// ([`read_for_open_asking`]); none once it is answered or read through.
     pub fn question(&self) -> Option<crate::cmd::colormgmt::ProfileQuestion> {
         self.rest.as_ref()?;
+        if self.choice.is_some() {
+            return None;
+        }
         let st = vectorcraft_color::cms::working_settings();
         crate::cmd::colormgmt::ProfileQuestion::of(&self.loaded.doc, &st).filter(|q| q.asked(&st))
     }
@@ -1628,6 +1674,7 @@ fn linked_pages(name: &str, bytes: &[u8], path: Option<&str>, opts: &LoadOptions
     doc.title = file_name(name);
     let format = detect(name, bytes).ok_or_else(|| err(format!("can't open `{}`: not a PDF", file_name(name))))?;
     Ok(Loaded {
+        visual_mismatch: false,
         doc,
         format,
         warnings,
