@@ -1359,7 +1359,12 @@ pub(super) fn effects_source(n: &Node, shown: Rect, bounds: Rect) -> Rect {
         effects::raster_effects(fx).iter().rev().fold(shown, |shown, fx| {
             shown.union(match fx {
                 effects::RasterFx::DropShadow { dx, dy, blur, .. } => (shown - craft_geom::Vec2::new(*dx, *dy)).inflate(1.5 * blur, 1.5 * blur),
-                fx => shown.inflate(fx.outset(bounds), fx.outset(bounds)),
+                fx => {
+                    // An effect may take colors from farther away than it paints.
+                    let read = if let effects::RasterFx::Pixel(p) = fx { p.reach(1.0).unwrap_or(0.0) } else { 0.0 };
+                    let from = fx.outset(bounds).max(read);
+                    shown.inflate(from, from)
+                }
             })
         })
     };
@@ -1762,6 +1767,14 @@ pub(super) fn flatten_groups(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_source_of_glass_reaches_as_far_as_it_shifts() {
+        let page = Rect::new(0.0, 0.0, 10.0, 10.0);
+        let mut n = Node::group(vectorcraft_doc::NodeId(1), vec![]);
+        n.appearance.effects = vec![Effect { id: "distort.glass".into(), params: serde_json::json!({"distortion": 20}), visible: true }];
+        assert_eq!(effects_source(&n, page, page), page.inflate(60.0, 60.0));
+    }
 
     #[test]
     fn translated_outline_bounds_keep_the_outer_copies_at_the_region_budget() {

@@ -17012,6 +17012,10 @@ Color Halftone (`pixelate.colorHalftone`) screens cyan, magenta and yellow ink i
 mode. Dot area follows each cell's mean ink coverage. A full-strength dot has a finite radius that fills the cell,
 including its corners.
 
+Glass (`distort.glass`), Ocean Ripple (`distort.oceanRipple`), Diffuse Glow (`distort.diffuseGlow`) and Glowing Edges
+(`stylize.glowingEdges`) keep the object's shape. Glowing Edges draws a rectangle of a single color black, because it
+has no edge inside.
+
 ## Glass textures
 
 Glass (`distort.glass`) takes an image file as its surface in `params.textureImage`, as `{path}` or

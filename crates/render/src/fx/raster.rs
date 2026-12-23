@@ -557,12 +557,17 @@ pub(super) fn hard_edged(chain: &[&RasterFx], px: f64) -> bool {
     matches!(chain.first(), Some(RasterFx::Rasterize(r)) if !r.anti_alias && r.cell(72.0) >= px)
 }
 
-/// The destination ink plane or black coverage when `chain` holds a transparent Bitmap Rasterize.
-/// The effects run in screen colors using a source that may be blended in both ink planes.
-/// The finished raster is converted into the destination plane.
+/// The destination ink plane or black coverage when `chain` holds a transparent Bitmap Rasterize or
+/// Glowing Edges. The effects run in screen colors using a source that may be blended in both ink
+/// planes. The finished raster is converted into the destination plane.
 pub(super) fn bitmap_plane(ink: super::Ink, chain: &[&RasterFx]) -> Option<super::Ink> {
-    let clears = |fx: &&RasterFx| matches!(fx, RasterFx::Rasterize(r) if transparent_bitmap(r));
-    ((ink.is_plane() || ink.base() == super::Ink::BlackCoverage) && chain.iter().any(clears)).then_some(ink)
+    let whole_color = |fx: &&RasterFx| match fx {
+        RasterFx::Rasterize(r) => transparent_bitmap(r),
+        // Its black ground in the plane without an edge would hide the line in the other.
+        RasterFx::Pixel(p) => matches!(p, crate::effects::PixelFx::GlowingEdges { .. }),
+        _ => false,
+    };
+    ((ink.is_plane() || ink.base() == super::Ink::BlackCoverage) && chain.iter().any(whole_color)).then_some(ink)
 }
 
 /// Whether a Rasterize to a Bitmap on a transparent background is among the visible Rasterize
@@ -604,6 +609,15 @@ pub(super) fn looks_around(fx: &RasterFx, line: f64) -> Option<f64> {
         RasterFx::Rasterize(r) => Some(r.reach()),
         _ => Some(0.0),
     }
+}
+
+/// The part of the content (document units) that the effects `after` it need to draw `visible`: an
+/// effect paints past the content, and may take colors from farther away than it paints.
+pub(super) fn read_window(visible: Rect, after: &[RasterFx], line: f64) -> Rect {
+    after.iter().fold(visible, |w, fx| {
+        let o = fx.outset(w).max(looks_around(fx, line).unwrap_or(0.0));
+        w.inflate(o, o)
+    })
 }
 
 /// The content of an object with Photoshop-style effects as filtered pixels, drawn at

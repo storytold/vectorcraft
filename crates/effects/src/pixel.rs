@@ -22,6 +22,7 @@ mod distort;
 mod edges;
 mod loaded;
 mod paint;
+mod paper;
 mod pixelate;
 mod sharpen;
 mod sketch;
@@ -197,15 +198,16 @@ pub enum PixelFx {
     /// Brush Strokes › Sumi-e: wet black brush strokes `width` (3..15) across on rice paper, as
     /// loaded as `pressure` (0..15) says, with `contrast` (0..40).
     SumiE { width: f64, pressure: f64, contrast: f64 },
-    /// Distort › Diffuse Glow: the highlights glow white as strongly as `glow` (0..20), from the
-    /// brightness `clear` (0..20) leaves clear, under white grain as dense as `graininess` (0..10).
+    /// Distort › Diffuse Glow: a wide glow turns the light areas white, from a brightness that
+    /// `glow` (0..20) lowers and `clear` (0..20) raises, roughened by grain as strong as
+    /// `graininess` (0..10).
     DiffuseGlow { graininess: f64, glow: f64, clear: f64 },
     /// Distort › Glass: the object seen through a `texture` surface (a built-in one, or an image
     /// the user loaded) scaled by `scaling` (0.5..2), bent by `distortion` (0..20), smoothed by
-    /// `smoothness` (1..15), its heights turned over when `invert`.
+    /// `smoothness` (1..15), its heights turned over when `invert`. The object keeps its outline.
     Glass { distortion: f64, smoothness: f64, texture: GlassTexture, scaling: f64, invert: bool },
-    /// Distort › Ocean Ripple: the object under ripples of `size` (1..15) shifting it as much as
-    /// `magnitude` (0..20) says.
+    /// Distort › Ocean Ripple: patches of the object under ripples of `size` (1..15) take their
+    /// colors from as far away as `magnitude` (0..20) says. The object keeps its outline.
     OceanRipple { size: f64, magnitude: f64 },
     /// Sharpen › Unsharp Mask: colours pushed away from a Gaussian blur of σ = `radius` by `amount`
     /// (1 = 100 %), where they differ from it by at least `threshold` levels.
@@ -255,7 +257,9 @@ pub enum PixelFx {
     /// fibers and daubs, `brightness` and `contrast` (0..100) adjust the wash. Ranges and defaults
     /// are unverified VectorCraft choices (helpx documents the controls only).
     WaterPaper { fiber_length: f64, brightness: f64, contrast: f64 },
-    /// Stylize › Glowing Edges: bright coloured Sobel outlines on black.
+    /// Stylize › Glowing Edges: lines `width` (1..14) wide where a color channel changes, as bright
+    /// as the change times `brightness` / 2, on black, with details smaller than `smoothness`
+    /// smoothed away first.
     GlowingEdges { width: f64, brightness: f64, smoothness: f64 },
     /// Pixelate › Color Halftone: each colour channel screened at its angle (`angles`° of channels
     /// 1 to 4) into dots of up to `max_radius` pixels of the Document Raster Effects resolution
@@ -648,10 +652,8 @@ impl PixelFx {
             PixelFx::SprayedStrokes { length, radius, .. } => brushstrokes::stroke_reach(length) + brushstrokes::spray_shift(radius),
             // Sumi-e keeps the object's shape.
             PixelFx::SumiE { .. } => 0.0,
-            PixelFx::DiffuseGlow { .. } => 0.0,
-            // Content shifted outwards reaches past the bounds by as much as the shift.
-            PixelFx::Glass { distortion, .. } => distort::glass_shift(distortion),
-            PixelFx::OceanRipple { size, magnitude } => distort::ripple_shift(size, magnitude),
+            // These four keep the object's coverage.
+            PixelFx::DiffuseGlow { .. } | PixelFx::Glass { .. } | PixelFx::OceanRipple { .. } | PixelFx::GlowingEdges { .. } => 0.0,
             PixelFx::UnsharpMask { .. }
             | PixelFx::ChalkCharcoal { .. }
             | PixelFx::Chrome { .. }
@@ -663,7 +665,6 @@ impl PixelFx {
             | PixelFx::TornEdges { .. } => 0.0,
             PixelFx::BasRelief { .. } | PixelFx::Charcoal { .. } | PixelFx::Photocopy { .. } | PixelFx::Stamp { .. } => 0.0,
             PixelFx::WaterPaper { fiber_length, .. } => sketch::water_paper_shift(fiber_length),
-            PixelFx::GlowingEdges { width, smoothness, .. } => width.max(smoothness * 3.0),
             PixelFx::PaintDaubs { size, .. } => artistic::paint_daub_radius(size),
             // These three keep the object's coverage.
             PixelFx::SmudgeStick { .. } | PixelFx::Sponge { .. } | PixelFx::Watercolor { .. } => 0.0,
@@ -720,7 +721,8 @@ impl PixelFx {
             PixelFx::SumiE { width, .. } => Some(brushstrokes::sumi_reach(width)),
             PixelFx::DiffuseGlow { .. } => Some(3.0 * distort::GLOW_SPREAD),
             PixelFx::Glass { distortion, .. } => Some(distort::glass_shift(distortion)),
-            PixelFx::OceanRipple { size, magnitude } => Some(distort::ripple_shift(size, magnitude)),
+            // As far as the ripples shift each way at once.
+            PixelFx::OceanRipple { size, magnitude } => Some(std::f64::consts::SQRT_2 * distort::ripple_shift(size, magnitude)),
             PixelFx::UnsharpMask { radius, .. } => Some(3.0 * radius),
             PixelFx::BasRelief { detail, smoothness, .. } => Some(sketch_ink::relief_reach(detail, smoothness)),
             PixelFx::Charcoal { thickness, detail, .. } => Some(sketch_ink::charcoal_reach(thickness, detail)),
@@ -748,9 +750,9 @@ impl PixelFx {
             PixelFx::WaterPaper { fiber_length, .. } => {
                 Some(sketch::water_paper_shift(fiber_length) + 3.0 * (0.06 * fiber_length.clamp(3.0, 50.0)).max(0.35))
             }
-            // Cutout's palette and the peak-normalized edges of Torn Edges and Glowing Edges come
-            // from the whole object.
-            PixelFx::Cutout { .. } | PixelFx::TornEdges { .. } | PixelFx::GlowingEdges { .. } => None,
+            // Cutout's palette and the peak-normalized edges of Torn Edges come from the whole object.
+            PixelFx::Cutout { .. } | PixelFx::TornEdges { .. } => None,
+            PixelFx::GlowingEdges { width, smoothness, .. } => Some(edges::glow_reach(width, smoothness)),
             // The softened tones around the pixel.
             PixelFx::NeonGlow { size, .. } => Some(3.0 * artistic::glow_spread(size)),
             PixelFx::PlasticWrap { smoothness, .. } => Some(artistic::plastic_reach(smoothness)),
@@ -846,7 +848,7 @@ impl PixelFx {
             PixelFx::Reticulation { density, foreground, background } => sketch::reticulation(px, w, h, space, density, foreground, background),
             PixelFx::TornEdges { image_balance, smoothness, contrast } => sketch::torn_edges(px, w, h, space, image_balance, smoothness, contrast),
             PixelFx::WaterPaper { fiber_length, brightness, contrast } => sketch::water_paper(px, w, h, space, fiber_length, brightness, contrast),
-            PixelFx::GlowingEdges { width, brightness, smoothness } => edges::glow(px, w, h, to_px(width), brightness, to_px(smoothness)),
+            PixelFx::GlowingEdges { width, brightness, smoothness } => edges::glow(px, w, h, space, width, brightness, smoothness),
             PixelFx::ColorHalftone { max_radius, angles } => pixelate::color_halftone(px, w, h, space, max_radius, angles),
             PixelFx::Crystallize { cell } => pixelate::crystallize(px, w, h, space, cell),
             PixelFx::Mezzotint { kind } => pixelate::mezzotint(px, w, h, space, kind),
@@ -1345,6 +1347,8 @@ pub fn gaussian_rgba_linear(data: &mut [u8], w: usize, h: usize, sigma: f64) {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_distort;
 #[cfg(test)]
 mod tests_paint;
 #[cfg(test)]
