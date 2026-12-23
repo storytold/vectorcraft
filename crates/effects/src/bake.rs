@@ -1593,11 +1593,46 @@ pub fn bake_container_appearance(doc: Option<&Document>, n: &Node) -> Option<Nod
     // Without geometry effects of `n`, gradient meshes and distorted images stay as they are and
     // the envelope bends them itself.
     let mut expands = false;
-    n.walk(&mut |c| {
-        expands |= matches!(c.kind, NodeKind::Envelope { .. }) || (reshaped && vectorcraft_doc::live::is_live(c) && !c.appearance.effects.is_empty());
-    });
-    let drawn = expands.then(|| crate::live::expand_live_deep_with_effects_for_drawing(doc, n, !reshaped));
+    n.walk(&mut |c| expands |= matches!(c.kind, NodeKind::Envelope { .. }) || (reshaped && is_live_with_effects(c)));
+    let mut drawn = expands.then(|| crate::live::expand_live_deep_with_effects_for_drawing(doc, n, !reshaped));
+    // The geometry effects of `n` move the linked opacity masks with their objects.
+    if reshaped && moves_live_masks(drawn.as_ref().unwrap_or(n)) {
+        expand_linked_masks(doc, drawn.get_or_insert_with(|| n.clone()));
+    }
     evaluate_container(doc, drawn.as_ref().unwrap_or(n)).filter(|_| reserve_placement_work(|| 0))
+}
+
+/// Whether `n` is a live object with effects of its own.
+fn is_live_with_effects(n: &Node) -> bool {
+    vectorcraft_doc::live::is_live(n) && !n.appearance.effects.is_empty()
+}
+
+/// Whether the art of a linked opacity mask in `n`, its own included, holds an envelope or a live
+/// object with effects of its own.
+fn moves_live_masks(n: &Node) -> bool {
+    let live = |art: &Node| {
+        let mut found = false;
+        vectorcraft_doc::swatches::walk_with_masks(art, &mut |c| found |= matches!(c.kind, NodeKind::Envelope { .. }) || is_live_with_effects(c));
+        found
+    };
+    n.extras().mask.as_ref().is_some_and(|m| m.linked && live(&m.art)) || n.children().into_iter().flatten().any(|c| moves_live_masks(c))
+}
+
+/// Make the live objects in the linked opacity masks of `n` groups of the art they draw that carry
+/// their own effects, as [`bake_container_appearance`] makes those among the members.
+fn expand_linked_masks(doc: Option<&Document>, n: &mut Node) {
+    if n.extras().mask.as_ref().is_some_and(|m| m.linked)
+        && let Some(mask) = &mut n.extras_mut().mask
+    {
+        let mut art = crate::live::expand_live_deep_with_effects_for_drawing(doc, &mask.art, false);
+        expand_linked_masks(doc, &mut art);
+        mask.art = Arc::new(art);
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        if moves_live_masks(c) {
+            expand_linked_masks(doc, Arc::make_mut(c));
+        }
+    }
 }
 
 type OutlineStroke = fn(&PathData, FillRule, &StrokeLayer) -> Result<PathData, TooComplex>;

@@ -52,6 +52,18 @@ fn two_overlapping_cmyk_squares() -> Node {
     )
 }
 
+/// The copies of the members that a group's own fills paint count toward the work limit before they
+/// are made: ten fills on ten squares make ten groups of ten.
+#[test]
+fn a_groups_own_fills_count_toward_the_work_limit() {
+    let mut g = Node::group(NodeId(20), (1..=10).map(|i| sq(i, 12.0 * i as f64, Color::BLACK)).collect());
+    g.appearance.items = (0..10).map(|_| AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK)))).collect();
+    let bake = |mut left: usize| vectorcraft_doc::live::with_placement_work(&mut left, || (crate::bake_container_appearance(None, &g), 0));
+    assert!(bake(109).is_none(), "one object too few");
+    let (art, _) = bake(110).expect("the fills fit");
+    assert_eq!(art.map(|a| a.count()), Some(1 + 10 + 110));
+}
+
 /// Effect › Pathfinder › Trap keeps the members and adds an overprinting strip of the lighter
 /// colour inside the darker one along the edge where they meet.
 #[test]

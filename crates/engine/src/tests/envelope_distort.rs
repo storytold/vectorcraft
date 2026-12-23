@@ -910,6 +910,35 @@ fn grouped_squeezed_rect(s: &mut Session, stroked: bool) -> NodeId {
     group_of(s, e)
 }
 
+/// An effect on a group keeps the Distort Appearance of an envelope in the linked opacity mask of a
+/// member: the stroke in the mask bends with that envelope and then with the one around the group.
+#[test]
+fn an_effect_on_a_group_keeps_the_strokes_an_envelope_in_a_mask_bends() {
+    fn masked(s: &mut Session, stroked: bool) -> NodeId {
+        let a = rect(s);
+        let mask = grouped_squeezed_rect(s, stroked);
+        s.edit("mask", |d, _| {
+            let art = Arc::unwrap_or_clone(d.remove(mask)?);
+            d.node_mut(a).unwrap().extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
+            Ok(())
+        })
+        .unwrap();
+        group_of(s, a)
+    }
+    let width = |make: fn(&mut Session) -> NodeId| {
+        let (mut s, e, _) = squeezed(make, Stroked::No);
+        edit_content(&mut s, e, |n| n.appearance.effects.push(effect("distort.transform", json!({"moveH": 40}))));
+        let mut widths = vec![];
+        for n in evaluated(&s, e) {
+            n.walk(&mut |c| widths.extend(c.extras().mask.as_ref().and_then(|m| m.art.geometric_bounds()).map(|b| b.width())));
+        }
+        let [width] = widths[..] else { panic!("one mask: {widths:?}") };
+        width
+    };
+    let past = width(|s| masked(s, true)) - width(|s| masked(s, false));
+    assert!((past - SQUEEZED_WEIGHT / 4.0).abs() < 0.5, "the stroke reaches {past} pt past the squeezed rectangle, both sides together");
+}
+
 /// An effect on a group keeps the Distort Appearance of an envelope in it: a path's stroke bends
 /// with that envelope and then with the one around the group, so each squeezes it to half.
 #[test]
