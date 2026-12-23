@@ -14934,8 +14934,8 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   VectorCraft's own setting): on, a plain click on an unlocked artboard's row in the Artboards panel makes that artboard
   active and chooses the Artboard tool on it. Off, the click makes the artboard active and keeps the tool in use. A
   click on a locked artboard's row, a click on a row's lock or options icon, a right-click, a drag of a row, the
-  arrow keys and a screen reader's click keep the tool either way. Shift-click and Cmd/Ctrl-click choose the Artboard
-  tool whether it is on or off.
+  arrow keys and a screen reader's click keep the tool either way. A Shift-click that selects
+  several artboards and a Cmd/Ctrl-click choose the Artboard tool whether it is on or off.
 - `penRubberBand`, `curvatureRubberBand` (on by default): off, the Pen and Curvature tools draw no preview segment to
   the pointer. With either off, the Pen, the Smart Pen (`penRubberBand`) and the Curvature tool (`curvatureRubberBand`)
   still show the D / Angle / dX / dY readout at the pointer while `measurementLabels` is on.

@@ -28,7 +28,7 @@ use craft::ui::layout_components::Row;
 use craft::ui::list::TrailingPart;
 use craft::ui::menu::{Menu, PanelRow};
 use craft::ui::runtime::commands::{CommandState, CommandStates};
-use craft::ui::runtime::pointer;
+use craft::ui::runtime::{keys, pointer};
 use craft::ui::text::TextField;
 use craft_geom::Rect;
 use egui::Ui;
@@ -628,18 +628,21 @@ fn clicked_row(app: &mut VectorcraftApp, ctx: &egui::Context, list: egui::Id, ui
     let up = frame.release == Some(PointerButton::Primary);
     let held = pointer::held_press_in(ctx, list).is_some();
     let menu = events.iter().any(|event| matches!(event, PageListEvent::ContextMenu(_)));
-    // Escape or the window losing focus ends the press without a click, also in the frame that brings its release.
-    let canceled = ctx.input(|i| {
-        let cancels =
-            |event: &egui::Event| matches!(event, egui::Event::WindowFocused(false) | egui::Event::Key { key: egui::Key::Escape, pressed: true, .. });
-        i.raw.events.iter().any(cancels)
+    // Escape or the window losing focus ends the press without a click, also in the frame that brings its release. The
+    // key stage takes an Escape out of egui's events, so it is read from there.
+    let canceled = !keys::escape_places(ctx).is_empty() || ctx.input(|i| i.raw.events.contains(&egui::Event::WindowFocused(false)));
+    // Where the pointer went while the button was down, and where the button came up: a pointer that moves away and back
+    // drags the row, and it may move on after the release.
+    let mut path: Vec<egui::Pos2> = ctx.input(|i| {
+        let ends = |event: &egui::Event| matches!(event, egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. });
+        let moved = |event: &egui::Event| if let egui::Event::PointerMoved(at) = event { Some(*at) } else { None };
+        i.raw.events.iter().take_while(|event| !ends(event)).filter_map(moved).collect()
     });
-    // Where the button came up, or the pointer while it is down: the pointer may move on after the release.
-    let at = if up { frame.pick_pos } else { frame.pos };
+    path.extend(if up { frame.pick_pos } else { frame.pos });
     let open = app.ui.artboards_ui.pressed.take().filter(|press| {
         // The list starts dragging a row held this long, moved or not.
         let brief = frame.time - press.time <= MAX_CLICK_TIME;
-        let still = at.is_none_or(|at| at.distance(press.origin) <= frame.slop);
+        let still = path.iter().all(|at| at.distance(press.origin) <= frame.slop);
         press.uid == uid && brief && still && !menu && !canceled
     });
     if starts {

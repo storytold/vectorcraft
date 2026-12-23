@@ -359,16 +359,24 @@ fn a_row_click_chooses_the_artboard_tool_only_with_the_preference_on() {
     assert_eq!(tool_and_row(&panel), ("artboard", 2));
 }
 
-/// With the preference on, the pointer may leave the row in the frame that brings the release: the click counts by where
-/// the button came up.
+/// With the preference on, the pointer may leave the row in the frame that brings the release: the click counts when the
+/// pointer moves on after the button came up, and not when it moved away and back before.
 #[test]
-fn a_row_click_counts_when_the_pointer_moves_on_after_the_release() {
+fn a_row_click_counts_by_where_the_pointer_went_before_the_release() {
+    let moved_to = |at: egui::Pos2| egui::Event::PointerMoved(at + egui::vec2(0.0, 200.0));
+    let up = |pos| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE };
+
     let mut panel = click_panel(2, true);
     let at = panel.rect("Artboard 2").center();
     panel.press("Artboard 2");
-    let up = egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE };
-    panel.frame_with(vec![up, egui::Event::PointerMoved(at + egui::vec2(0.0, 200.0))]);
-    assert_eq!(tool_and_row(&panel), ("artboard", 1));
+    panel.frame_with(vec![up(at), moved_to(at)]);
+    assert_eq!(tool_and_row(&panel), ("artboard", 1), "the pointer moved on after the release");
+
+    let mut panel = click_panel(2, true);
+    panel.press("Artboard 2");
+    panel.frame_with(vec![moved_to(at), egui::Event::PointerMoved(at), up(at)]);
+    panel.frame();
+    assert_eq!(tool_and_row(&panel), ("selection", 1), "the pointer moved away and back before the release");
 }
 
 /// With the preference on, what is not a plain click on an unlocked artboard's row keeps the tool: a locked artboard's
