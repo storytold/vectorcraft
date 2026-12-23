@@ -272,7 +272,7 @@ fn checked(cmd: &str, f: &str) -> Result<&'static Format> {
 pub fn save_plan(s: &Session, mode: SaveMode, p: &Value) -> Result<SavePlan> {
     let cmd = mode.command();
     let st = s.doc()?;
-    let source = save_source(st);
+    let source = st.confirmed_doc();
     let path = str_param(p, "path").map(str::to_string);
     let format = match (mode, str_param(p, "format"), path.as_deref().and_then(format_for_name)) {
         // `.ait` when the format or else the path's extension names it; else a native template.
@@ -1015,11 +1015,6 @@ fn encode_ai_pages(cmd: &str, f: &Format, doc: &Document, p: &Value, editing: bo
     Ok(enc)
 }
 
-/// The confirmed document a save writes. A dialog preview can stay on show while it is saved.
-fn save_source(st: &DocState) -> &Arc<Document> {
-    st.interaction.as_ref().filter(|it| it.dialog_preview).map_or(&st.doc, |it| &it.doc)
-}
-
 /// Snapshot the active document's confirmed drawing for `plan` (stamping File Info's dates on the
 /// snapshot when the file becomes the document's own; the live document gets them in [`SaveJob::finish`]).
 /// Bad options fail here, before anything is encoded.
@@ -1029,13 +1024,13 @@ pub fn save_job(s: &mut Session, plan: SavePlan) -> Result<SaveJob> {
     // The web build, without a clock, leaves the dates unless given one.
     let at = if plan.path.is_some() && plan.retargets() { clock_date(s, "modified", plan.modified) } else { None };
     let st = s.doc()?;
-    job_for_stamped(s, st, save_source(st), plan, at)
+    job_for_stamped(s, st, st.confirmed_doc(), plan, at)
 }
 
-/// Snapshot `st` (any open document of `s`) for `plan`, without stamping dates (Data Recovery
-/// snapshots documents that aren't active).
+/// Snapshot the confirmed drawing of `st` (any open document of `s`) for `plan`, without stamping
+/// dates (Data Recovery snapshots documents that aren't active).
 pub(crate) fn job_for(s: &Session, st: &DocState, plan: SavePlan) -> Result<SaveJob> {
-    job_for_stamped(s, st, &st.doc, plan, None)
+    job_for_stamped(s, st, st.confirmed_doc(), plan, None)
 }
 
 fn job_for_stamped(s: &Session, st: &DocState, source: &Arc<Document>, plan: SavePlan, stamped: Option<i64>) -> Result<SaveJob> {
@@ -1146,7 +1141,7 @@ impl SavePlan {
     /// During a dialog preview, check the confirmed document.
     pub fn validate(&self, s: &Session) -> Result<()> {
         let st = s.doc()?;
-        job_for_stamped(s, st, save_source(st), self.clone(), None).map(drop)
+        job_for_stamped(s, st, st.confirmed_doc(), self.clone(), None).map(drop)
     }
 }
 
@@ -1507,8 +1502,9 @@ impl SaveJob {
         }
         if saved {
             // A background save may have written an older snapshot. Keep the recovery copy
-            // while newer edits are still unsaved, including if the next save fails.
-            if s.document_mut(uid).is_none_or(|st| !st.is_dirty()) {
+            // while newer edits are still unsaved, including if the next save fails. A dialog's
+            // live preview is not such an edit.
+            if s.document_mut(uid).is_none_or(|st| !st.has_unsaved_work()) {
                 crate::cmd::recovery::forget(s, uid);
             }
             // Also when the document closed while its file was being written.
