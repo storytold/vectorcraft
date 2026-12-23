@@ -1544,7 +1544,8 @@ pub(super) fn save_current_in(app: &mut VectorcraftApp, p: &Value, _folder: Opti
 }
 
 /// File → Save, Save As…, Save a Copy…, Save as Template… and the options dialogs' OK. `p` is the
-/// engine command's `{path?, format?, options?, svg?}`.
+/// engine command's `{path?, format?, options?, svg?}`. Save in a document opened from a library
+/// graphic puts the art back into the library ([`fileio::saves_library_graphic`]).
 ///
 /// When no path is known, desktop asks with a save panel (one file type per save format, or one
 /// per template format for Save as Template) and the web opens the Save As dialog (file name and
@@ -1560,6 +1561,15 @@ pub fn save(app: &mut VectorcraftApp, mode: SaveMode, p: &Value, ask_options: bo
     save_suggesting(app, mode, p, ask_options, None)
 }
 
+/// Puts the active document's art back into the library graphic it was opened from, without a file
+/// or a dialog.
+fn save_library_graphic(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
+    let r = app.run("document.save", p.clone())?;
+    let name = r["name"].as_str().unwrap_or_default();
+    report_saved(app, &format!("{name} to its library"), &r);
+    Ok(r)
+}
+
 /// Reuse Save As with a captured name and folder (`suggestion`), without changing the document
 /// before writing.
 pub(super) fn save_suggesting(
@@ -1570,6 +1580,9 @@ pub(super) fn save_suggesting(
     suggestion: Option<(&str, Option<PathBuf>)>,
 ) -> Result<Value, String> {
     remember_view(app);
+    if suggestion.is_none() && fileio::saves_library_graphic(&app.session, mode, p) {
+        return save_library_graphic(app, p);
+    }
     // Writing over the file the document was read from is asked about here, not refused.
     let first = plan(app, mode, &acknowledged(p))?;
     let ask = ask_options && !has_options(p);

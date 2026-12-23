@@ -107,6 +107,7 @@ pub(super) fn opens_or_activates(id: &str) -> bool {
             | "file.newFromTemplate"
             | "edit.newDocumentFromState"
             | "file.newProfiles.edit"
+            | "library.editGraphic"
             | "stroke.arrowheads.edit"
             | "threeD.bevels.edit"
             | "addon.document.batchTraceFolder"
@@ -939,6 +940,12 @@ fn roll_back(s: &mut Session, start: Vec<DocState>, stash: &[DocState]) {
     s.docs = start;
     for st in &mut s.docs {
         let (mut newest, mut rollbacks, mut replaced) = (st.revision, st.rollbacks, false);
+        // The library keeps what a step saved to it, and stays without a graphic a step deleted, so
+        // the restored document of that graphic holds art that is saved nowhere.
+        let saved = |st: &DocState| open.iter().chain(stash).any(|d| d.uid == st.uid && !Arc::ptr_eq(&d.saved_doc, &st.saved_doc));
+        if s.libraries.opened(st) && (s.libraries.edited_in(st).is_none() || saved(st)) {
+            st.mark_unsaved();
+        }
         for reached in open.iter().chain(stash).filter(|d| d.uid == st.uid) {
             newest = newest.max(reached.revision);
             rollbacks = rollbacks.max(reached.rollbacks);

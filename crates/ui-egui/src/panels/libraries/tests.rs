@@ -970,6 +970,93 @@ fn gradient_chips_show_the_stored_geometry() {
     }
 }
 
+/// The panel on a library whose one graphic, Logo, is on the first document too.
+fn with_logo() -> Harness {
+    let mut app = app();
+    app.run("library.create", json!({"name": "Brand"})).unwrap();
+    art(&mut app, 0.0, Some("Logo"));
+    let mut panel = Harness::new(app, show);
+    panel.frame();
+    panel
+}
+
+/// The title of the front document and how many objects its first layer holds.
+fn front(panel: &Harness) -> (String, usize) {
+    let app = panel.app();
+    let st = app.session.active().unwrap();
+    (st.title(), st.doc.layers[0].children().map_or(0, |c| c.len()))
+}
+
+/// The stored art of the library's graphic.
+fn logo_data(panel: &Harness) -> String {
+    panel.app().session.libraries.get("Brand").unwrap().graphics[0].data.clone()
+}
+
+#[test]
+fn a_double_click_edits_a_graphic_and_save_puts_it_back() {
+    let mut panel = with_logo();
+    let before = logo_data(&panel);
+    panel.double_click("Logo");
+    assert_eq!(panel.app().session.documents().len(), 2);
+    assert_eq!(front(&panel), ("Logo".to_string(), 1), "the graphic's own document is in front");
+    let first = panel.app().session.documents()[0].doc.clone();
+    assert_eq!(first.layers[0].children().unwrap().len(), 1, "nothing is placed in the other document");
+    panel.app().run("shape.rectangle", json!({"x": 50, "y": 0, "width": 9, "height": 9})).unwrap();
+    // File › Save writes the library: no file is asked for.
+    let picker = scripted(&mut panel.app());
+    let r = panel.app().run("file.save", json!({})).unwrap();
+    assert_eq!(r["kind"], "graphic", "{r}");
+    assert!(picker.requests().is_empty(), "no save panel");
+    assert_ne!(logo_data(&panel), before);
+    assert_eq!(panel.app().ui.status, "Saved Logo to its library");
+    assert!(!panel.app().session.active().unwrap().is_dirty());
+}
+
+#[test]
+fn a_graphics_menu_edits_or_places_it() {
+    let mut panel = with_logo();
+    panel.secondary_click("Logo");
+    panel.click("Place");
+    assert_eq!(panel.app().session.documents().len(), 1, "Place opens no document");
+    assert_eq!(front(&panel).1, 2, "Place adds a copy to the document");
+    panel.frame();
+    panel.secondary_click("Logo");
+    panel.click("Edit");
+    assert_eq!(panel.app().session.documents().len(), 2);
+    assert_eq!(front(&panel), ("Logo".to_string(), 1));
+}
+
+/// The fonts a graphic opens without are asked about, once: not when its document is only brought
+/// to the front.
+#[test]
+fn a_graphic_opened_without_its_fonts_asks_about_them() {
+    let mut app = app();
+    app.run("library.create", json!({"name": "Brand"})).unwrap();
+    let id = app.run("text.create", json!({"x": 10, "y": 40, "text": "Gone", "font": "Zz Missing Family"})).unwrap()["id"].clone();
+    app.run("library.add", json!({"kind": "graphic", "ids": [id], "name": "Logo"})).unwrap();
+    let edit = |app: &mut VectorcraftApp| apply(app, "brand", Act::Run(EDIT_GRAPHIC, json!({"item": "Logo"})));
+    edit(&mut app);
+    let uid = app.session.active().unwrap().uid;
+    assert_eq!(app.session.documents().len(), 2, "{}", app.ui.status);
+    assert_eq!(app.ui.pending_fonts, [uid]);
+    app.ui.pending_fonts.clear();
+    edit(&mut app);
+    assert_eq!(app.session.documents().len(), 2);
+    assert!(app.ui.pending_fonts.is_empty());
+}
+
+/// A thumbnail that changes without changing its length is drawn again: the end of a PNG holds the
+/// checksums of its pixels.
+#[test]
+fn a_changed_thumbnail_of_the_same_length_has_another_revision() {
+    let png = |crc: u8| vectorcraft_format::base64_encode(&[&[7; 60][..], &[crc; 4], &[0, 0, 0, 0], b"IEND\xaeB`\x82"].concat());
+    let (a, b) = (png(1), png(2));
+    assert_eq!(a.len(), b.len());
+    assert_ne!(thumbnail_revision(&a), thumbnail_revision(&b));
+    assert_eq!(thumbnail_revision(&a), thumbnail_revision(&png(1)));
+    assert_ne!(thumbnail_revision(""), thumbnail_revision(&a));
+}
+
 #[test]
 fn group_membership_keeps_identical_keys_of_different_kinds_distinct() {
     use vectorcraft_engine::cmd::library::ItemRef;

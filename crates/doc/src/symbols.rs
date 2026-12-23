@@ -1939,7 +1939,7 @@ fn pruned_drawn_art(n: &Node) -> Option<Node> {
 /// clipping path, whose own clipping paths add to the region it clips to ([`Node::clip_shapes`]).
 /// The sources of a repeat stay whole, since its layout spaces the copies by them. `None` when
 /// nothing changes.
-pub(crate) fn without_hidden_members(n: &Node, painted: bool) -> Option<Node> {
+pub fn without_hidden_members(n: &Node, painted: bool) -> Option<Node> {
     if !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::Intertwine { .. }) {
         return None;
     }

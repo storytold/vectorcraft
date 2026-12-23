@@ -3,8 +3,9 @@
 //! dragged off the canvas and swatches dragged in are added where they are dropped; Add Content
 //! adds the selection's graphic, colors, pattern, gradient or text styles. A click on a color,
 //! gradient or pattern paints the selection through the active Fill/Stroke proxy, a style click
-//! applies it to the selected type, and a graphic is dragged onto the canvas (or double-clicked)
-//! to place a copy. Libraries are kept on this machine.
+//! applies it to the selected type, a graphic is dragged onto the canvas to place a copy, and a
+//! double click opens a graphic as a document whose Save puts the art back into the library.
+//! Libraries are kept on this machine.
 //!
 //! The search field filters the items by name; items move into user-named groups, shown as
 //! sections after the ungrouped items that drag to reorder; and the panel menu exports the library
@@ -58,6 +59,9 @@ const NEW_GROUP: &str = "ui.libraries.newGroup";
 const IMPORT: &str = "ui.libraries.import";
 const EXPORT: &str = "ui.libraries.export";
 
+/// Opens a graphic as a document whose Save puts its art back into the library.
+const EDIT_GRAPHIC: &str = "library.editGraphic";
+
 /// The kinds of item in the order their collections show, each under its heading.
 const KINDS: [ItemKind; 6] = [ItemKind::Color, ItemKind::Gradient, ItemKind::Pattern, ItemKind::CharStyle, ItemKind::ParaStyle, ItemKind::Graphic];
 
@@ -94,6 +98,14 @@ fn report<T>(app: &mut VectorcraftApp, r: Result<T, String>) {
 // PLAN: renamed from `run`: the panel menu's `run` (ap.AS3, conflicts A15) takes that name in this module.
 fn run_and_report(app: &mut VectorcraftApp, cmd: &str, p: Value) {
     let r = app.run(cmd, p);
+    // Missing links and fonts are asked about as for a document opened with File › Open. The reply
+    // lists the links only when the graphic wasn't open already.
+    if cmd == EDIT_GRAPHIC
+        && let Ok(opened) = &r
+        && !opened["missingLinks"].is_null()
+    {
+        crate::io::opened(app, opened);
+    }
     report(app, r);
 }
 
@@ -523,7 +535,7 @@ impl<'a> View<'a> {
             DropPlace::Between,
             move |drag: &PanelDrag, _: &DropAt<String>| matches!(self.membership.grabbed(drag), Some(Grab::Item(k, _) | Grab::New(k, _)) if k == kind),
         );
-        // A graphic is placed by a double click; every other item is used by a click.
+        // A graphic opens for editing on a double click; every other item is used by a click.
         let activate = if kind == ItemKind::Graphic { ActivateOn::DoubleClick } else { ActivateOn::Click };
         let label = heading(kind);
         let salt = ("library-items", kind_param(kind), group);
@@ -563,8 +575,8 @@ impl<'a> View<'a> {
     }
 
     /// What the collection of `kind` in `group` (showing `keys`, in order) reported: a move within
-    /// it, a drop from elsewhere, a click or double click that uses an item, and a request for an
-    /// item's menu, which the menu shown after the collection reads.
+    /// it, a drop from elsewhere, a click that uses an item, a double click that opens a graphic for
+    /// editing, and a request for an item's menu, which the menu shown after the collection reads.
     fn handle<E>(
         &self,
         cx: &mut BodyCx<'_>,
@@ -583,6 +595,7 @@ impl<'a> View<'a> {
                 CollectionEvent::Dropped { at: DropAt::Gap { insert, .. }, payload, .. } => {
                     payload.get::<PanelDrag>().and_then(|drag| self.dropped(drag, kind, beside(keys, insert), group))
                 }
+                CollectionEvent::Activate(key) if kind == ItemKind::Graphic => Some(Act::Run(EDIT_GRAPHIC, json!({ "item": key }))),
                 CollectionEvent::Activate(key) => Some(Act::Run("library.use", self.use_params(kind, &key))),
                 CollectionEvent::ContextMenu(request) => {
                     cx.memory::<ItemMenu>().0 = Some((kind, request.key));
@@ -624,7 +637,7 @@ impl<'a> View<'a> {
     }
 
     /// The `library.use` params of item `key` of `kind`: a paint goes through the active
-    /// Fill/Stroke proxy, a style onto the selected type, a graphic to the view's centre.
+    /// Fill/Stroke proxy, a style onto the selected type.
     fn use_params(&self, kind: ItemKind, key: &str) -> Value {
         match kind {
             ItemKind::Color | ItemKind::Gradient | ItemKind::Pattern => {
@@ -718,7 +731,7 @@ impl<'a> View<'a> {
         }
     }
 
-    /// The context menu of `item`, hanging from its collection: Place for a graphic; Apply
+    /// The context menu of `item`, hanging from its collection: Edit and Place for a graphic; Apply
     /// Character Style (with type selected) and Add to Character Styles (the document's, not
     /// applied) for a character style; Move to Group (No Group, the library's groups, New Group…);
     /// Rename… for a character style; and Delete.
@@ -727,8 +740,13 @@ impl<'a> View<'a> {
         let this = json!({ "kind": kind_param(kind), "item": key });
         let shown = Menu::context(item.name.to_string(), opener).show(ui, |ui, _| {
             let mut act = None;
-            if kind == ItemKind::Graphic && MenuItem::new(tl!("Place")).show(ui).ran {
-                act = Some(Act::Run("library.use", this.clone()));
+            if kind == ItemKind::Graphic {
+                if MenuItem::new(tl!("Edit")).show(ui).ran {
+                    act = Some(Act::Run(EDIT_GRAPHIC, json!({ "item": key })));
+                }
+                if MenuItem::new(tl!("Place")).show(ui).ran {
+                    act = Some(Act::Run("library.use", this.clone()));
+                }
             }
             if kind == ItemKind::CharStyle {
                 if MenuItem::new(tl!("Apply Character Style")).enabled(self.can_apply).show(ui).ran {
@@ -966,10 +984,16 @@ struct GraphicPicture<'a> {
     png: &'a str,
 }
 
+/// The revision of the PNG thumbnail `png` (base64): its length and its end, which holds the
+/// checksums of the pixels. A panel frame asks for every shown item, so the whole is not read.
+fn thumbnail_revision(png: &str) -> Revision {
+    let bytes = png.as_bytes();
+    Revision::of(&(bytes.len(), bytes.last_chunk::<32>()))
+}
+
 impl ThumbSource<GraphicThumb> for GraphicPicture<'_> {
-    /// A changed item has another thumbnail length.
     fn revision(&self, _: &GraphicThumb, _: &ThumbRequest) -> Revision {
-        Revision::of(&self.png.len())
+        thumbnail_revision(self.png)
     }
 
     /// Decoded on the UI thread, which the store limits to a few decodes a pass.

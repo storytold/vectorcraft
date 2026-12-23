@@ -10857,7 +10857,25 @@ drawing is not added). An item the library already has is reported as
 center?, to?}` uses one: a graphic is placed centred on `center` (pasted with its resources; a swatch name the document
 gives another colour merges into the document's), a colour paints the selection's fill or stroke, and a style is added
 to the document under its name without the white space around it (numbered when that name is taken by other
-attributes) and applied to the selected text, each as one undo step. `library.removeItem {library?, kind, item}` removes
+attributes) and applied to the selected text, each as one undo step. `library.editGraphic {library?, item}` opens a
+graphic as a document named after it, without a file, or brings the document it is open in already to the front
+(→ `{library, item, index, title, warnings, missingLinks?, modifiedLinks?}`, the links as `document.open` lists them and
+only when it opens the document). `document.save` there without a path, format or option puts the
+document's art back into the library: the graphic gets the new art, size and thumbnail and keeps its id, name, group and
+place (→ `{library, kind: "graphic", item, name, warnings}`). A document without unsaved changes writes nothing, and one
+without art is an error that leaves the graphic as it was. The graphic keeps the document's color mode. Layers come back
+as their contents; a hidden or clipping layer, or one with opacity, a mask or an appearance of its own, comes back as an
+unlocked group, and template layers and ruler guides are left out. Hidden art and paths made into guides are
+kept but do not count in the size, and a save with nothing else is an error. Of the rest of the document, the graphic
+keeps the swatches, styles, symbols and other resources its art uses. `warnings` names a template layer left out, a
+layer that does not print, whose art prints in the graphic, and Page Isolated Blending or Page Knockout Group, which the graphic does not keep. Copies placed
+before stay as they are. Once the document is saved to a file of its own, or the graphic or its library is deleted (the
+document then counts as not saved), Save works as in any other document; scripts and plug-ins can't run the command, and
+a script's `document.save` never writes to a library. A `command.batch` that fails puts the document back, not the
+library: what a step saved there stays, and the document counts as not saved. A double click on a graphic in the panel,
+or Edit in its context menu, runs it; dragging the graphic to the canvas or Place places a copy
+([help page](https://helpx.adobe.com/illustrator/using/creative-cloud-libraries-sync-share-assets.html)).
+`library.removeItem {library?, kind, item}` removes
 one. `library.addToCharacterStyles {library?, item}` adds a character style to the document's character styles without
 applying it, so no text needs to be selected: a document style of that name with the same attributes is reused
 (`existing: true`, no undo step), and a name taken by other attributes gets a number, as `library.use` names it; a new
