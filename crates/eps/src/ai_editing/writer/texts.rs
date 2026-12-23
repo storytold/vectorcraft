@@ -31,7 +31,7 @@ use vectorcraft_doc::{
 use crate::{ai_ops, ps};
 
 /// What the text document holds of type, and what it leaves out.
-pub(in crate::ai_editing) const TYPE_ATTRIBUTES: &str = "attributes of type other than its font, size, leading, tracking, baseline shift, character rotation, horizontal and vertical scale, solid fill, solid stroke and its weight, cap, join and miter limit, capitals, small capitals at the document's size, superscript and subscript at the document's proportions, Tate-chu-yoko, Standard Vertical Roman Alignment, Insert Aki, paragraph alignment, indents, space before and after, hyphenation on or off, right-to-left direction, Kinsoku set, Kinsoku Shori Type, Burasagari and Bunri-Kinshi (for example underline, kerning, OpenType features, swatch links of its colors other than to spot colors, global process colors and Registration, character and paragraph styles, tabs, lists, optical margin alignment, area type's inset spacing, vertical alignment and flow, a minimum first baseline with the Ascent first baseline, the fill and stroke of a type path, and type on a path's effect, alignment and spacing and an end bracket at the very end of an open path) are left out of the editing data for other apps";
+pub(in crate::ai_editing) const TYPE_ATTRIBUTES: &str = "attributes of type other than its font, size, leading, tracking, baseline shift, character rotation, kerning turned off (0) or optical, horizontal and vertical scale, solid fill, solid stroke and its weight, cap, join and miter limit, capitals, small capitals at the document's size, superscript and subscript at the document's proportions, Tate-chu-yoko, Standard Vertical Roman Alignment, Insert Aki, paragraph alignment, indents, space before and after, hyphenation on or off, right-to-left direction, Kinsoku set, Kinsoku Shori Type, Burasagari and Bunri-Kinshi (for example underline, other kerning values, OpenType features, swatch links of its colors other than to spot colors, global process colors and Registration, character and paragraph styles, tabs, lists, optical margin alignment, area type's inset spacing, vertical alignment and flow, a minimum first baseline with the Ascent first baseline, the fill and stroke of a type path, and type on a path's effect, alignment and spacing and an end bracket at the very end of an open path) are left out of the editing data for other apps";
 
 /// The version of the text document's form (`/98 << /0 n >>`), as the newest files users sent have it.
 const STREAM_VERSION: u32 = 14;
@@ -499,6 +499,10 @@ fn loses(t: &TextObject, fonts: &mut ResolvedFonts, links: &HashMap<LinkKey, Opt
             tracking: s.tracking.round(),
             baseline_shift: s.baseline_shift,
             rotation: held_turn(s.rotation),
+            // Manual kerning is left out, except 0, which key 11 holds as no automatic kerning, in
+            // place of the optical kerning.
+            kerning: s.kerning.filter(|k| *k == 0.0),
+            optical_kerning: s.optical_kerning && s.kerning.is_none(),
             h_scale: s.h_scale,
             v_scale: s.v_scale,
             fill: unlinked(&s.fill),
@@ -1056,6 +1060,13 @@ impl TextDoc {
         let turn = held_turn(st.rotation);
         if turn != 0.0 {
             d.push((10, real(turn)));
+        }
+        // The automatic kerning, as the reader reads key 11: 0 none, 2 optical. No key is the
+        // font's own: neither the stories' character attributes nor `[Normal Character Style]` set one.
+        match st.kerning {
+            Some(0.0) => d.push((11, V::Int(0))),
+            None if st.optical_kerning => d.push((11, V::Int(2))),
+            _ => {}
         }
         let caps = if st.all_caps {
             2
