@@ -72,6 +72,7 @@ mod psdcomps;
 mod psdlayers;
 pub mod psdread;
 mod psdslices;
+mod psdvector;
 mod pxrread;
 mod save;
 mod screens;
