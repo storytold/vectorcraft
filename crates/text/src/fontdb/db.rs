@@ -69,6 +69,7 @@ impl FontDb {
             catalog: Arc::new(catalog),
             file_faces: RwLock::new(super::FileFaces::default()),
             canonical_cache: Mutex::new(CanonicalNames::new()),
+            file_axes: Mutex::new(Default::default()),
             #[cfg(not(target_arch = "wasm32"))]
             version_scanned: RwLock::new(std::collections::HashSet::new()),
             family_cache: Mutex::new(None),
@@ -188,6 +189,7 @@ impl FontDb {
     pub(super) fn changed(&self) {
         *self.family_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.canonical_cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        *self.file_axes.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
         self.generation.fetch_add(1, Ordering::Relaxed);
     }
 

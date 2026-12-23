@@ -18,7 +18,8 @@
 //!   `%AI5_ArtFlags`, `%AI5_TargetResolution`, `%AI5_NumLayers`, `%AI5_OpenViewLayers` (a digit for
 //!   each layer, 7 shown and 6 hidden), `%AI7_GridSettings` (§2.1.1), and the version comment
 //!   `%%AI8_CreatorVersion` ([`CREATOR_VERSION`]); with patterns, `%%VectorCraftPatternRasterSpace:
-//!   CanvasOrigin` ([`PATTERN_RASTER_CANVAS`]).
+//!   CanvasOrigin` ([`PATTERN_RASTER_CANVAS`]); in an EPS, `%%VectorCraftTemplateLayers: Flagged`
+//!   ([`TEMPLATE_LAYERS_FLAGGED`]).
 //! - Setup: the gradients the art uses as `n Bn` and a definition of each (§3.5: `%AI5_BeginGradient:
 //!   (name)`, `(name) type stops Bd`, `[`, each stop on a `%_` line as `color style opacity 6 midpoint
 //!   rampPoint Bs`, `BD`, `%AI5_EndGradient`), those only the swatches use in a non-printing block
@@ -53,8 +54,9 @@
 //! - Layers: `%AI5_BeginLayer`, `visible preview unlocked printing dimmed 0 1 colorIndex r g b
 //!   template dimPercent clipping Lb` (14 operands; a color that isn't one of the preset layer colors
 //!   has the index -1; `template` is 1 for a template layer, which is written as not printing and
-//!   dimmed; `clipping` is 1 for a clipping layer), `(name) Ln`, the layer's name as an XML id in an
-//!   `/ArtDictionary`, its art and sublayers, `LB`, `%AI5_EndLayer--`.
+//!   dimmed, or in an EPS with its own Print and Dim Images settings; `clipping` is 1 for a clipping
+//!   layer), `(name) Ln`, the layer's name as an XML id in an `/ArtDictionary`, its art and
+//!   sublayers, `LB`, `%AI5_EndLayer--`.
 //! - Colors: `g` gray, `k` CMYK, `c m y k r g b Xa` RGB (Lab is written as RGB); a spot color
 //!   `c m y k (name) tint x` (CMYK) or `c m y k r g b|L a b (name) tint 1|2 Xx` (RGB or Lab); a
 //!   global process color `… (name) tint model Xk`; Registration `1 1 1 1 ([Registration]) tint
@@ -121,7 +123,9 @@
 //!   for area type and type on a path with its frame's path (`/Art :` … `; /ConfiningPath ,`), and
 //!   the text document after the document data (`%AI11_BeginTextDocument`, see
 //!   `writer::texts`), in the form the reader's `ate.rs` reads: the characters, the fonts, sizes,
-//!   leading, tracking, baseline shift, scales, solid fills and strokes and capitals of each run,
+//!   leading, tracking, baseline shift, scales, solid and pattern fills and strokes and capitals of
+//!   each run (a pattern as black that names an art style of one paint, `/SimpleStyle :`, which
+//!   holds the pattern and its place in the document),
 //!   the alignment, indents, spacing, hyphenation and direction of each paragraph, and the frame:
 //!   point type's point and matrix, area type's frame, rows, columns, gutters and first baseline,
 //!   type on a path's path and span, vertical type, and the frames a threaded story flows through.
@@ -154,9 +158,12 @@
 //!   (`%AI9_BeginArtStyles`, each `/KnownStyle :` with its name and a filter tree: a chain of the
 //!   stack of fills and strokes with the contents among them, the effects and the blend filter), the
 //!   Graphic Styles panel's first; the panel's order follows the palette (`%AI9_BeginArtStyleList`).
-//!   A fill filter fills by the non-zero rule (`0 /Bool (UseEvenOdd)`), so a filled object that
-//!   fills by the even-odd rule is written as its drawn look. A style is written only when the
-//!   reader reads it back as the object's appearance (or the graphic style's).
+//!   A fill filter fills by its object's rule (`UseEvenOdd`), which the object's own `XR` holds
+//!   too; the panel's styles fill by the non-zero rule, so an object filled by the even-odd rule
+//!   is written with a style of its own, without its link to a graphic style. A Pathfinder effect
+//!   on a group is its operation's `Command` number with the default Pathfinder Options; with other
+//!   options, the group is written as its drawn look. A style is written only when the reader reads
+//!   it back as the object's appearance (or the graphic style's).
 //! - Brushes, as the reader reads them (`brush.rs`, `style.rs`): the Brushes panel's brushes as
 //!   plug-in objects in a non-printing block after the symbols (`%AI8_BeginPluginObject`, the
 //!   plug-in's name, the brush's name, its parameters in strings that `-` continues and `.` ends),
@@ -193,7 +200,8 @@
 //! `%AI3_TemplateBox` holds the canvas's center in art space. What the form above can't hold is written as plain filled and stroked paths, each such
 //! loss a warning: type the text document can't hold (in opacity masks, pattern tiles, symbols and
 //! art cut to a clipping object, mirrored, turned or unevenly scaled area type and type on a path, inline graphics, ruby,
-//! gradient or pattern paint, an appearance of its own) as its outlines and its inline graphics'
+//! gradient paint, pattern paint in a symbol's definition or an envelope's contents or of a pattern that
+//! can't be written as a pattern, an appearance of its own) as its outlines and its inline graphics'
 //! art, the character and paragraph attributes the text document doesn't hold, freeform gradients, gradients
 //! along or across a stroke and gradients without stops, with more than 256 stops or without extent
 //! as their average color
@@ -291,6 +299,11 @@ pub(crate) const CREATOR_TEXT: &str = "VectorCraft, editing data for Illustrator
 /// Illustrator writes them. Data VectorCraft wrote without it has them in the tile's own space.
 pub(crate) const PATTERN_RASTER_CANVAS: &str = "%VectorCraftPatternRasterSpace: CanvasOrigin";
 
+/// The header comment (after the `%` the reader's lexer takes off) that marks an EPS's data whose
+/// template layers have the template flag. Data VectorCraft wrote without it can have them as dimmed
+/// layers that don't print.
+pub(crate) const TEMPLATE_LAYERS_FLAGGED: &str = "%VectorCraftTemplateLayers: Flagged";
+
 /// The first line of a PostScript file (the DSC version comment).
 const PS_HEADER: &str = "%!PS-Adobe-3.0"; // brand-ok: the PostScript header comment
 
@@ -361,7 +374,8 @@ fn export_held_inner(
     let scale = canvas_scale(doc);
     // The objects that may keep their effects in an art style, as they are before baking (not on
     // a large canvas, whose scale the styles' strokes and effects would need; there only the styles
-    // that link type's colors to their swatches are written, which hold no lengths).
+    // of type's paints are written: swatch links, which hold no lengths, and patterns, whose
+    // matrices come from the document at the canvas's scale).
     let styled = writer::styled_objects(doc);
     let (symbol_styled, pattern_styled) = writer::styled_definitions(doc);
     let own_styles = doc.graphic_styles != Document::new(1.0, 1.0).graphic_styles;
@@ -403,6 +417,7 @@ fn export_held_inner(
     let to_art = Affine::new([1.0, 0.0, 0.0, -1.0, -board.x0, board.y0]);
     let origin = ruler_origin(doc, to_art);
     let mut w = Writer::new(doc, to_art, origin);
+    w.template_settings = eps_page.is_some();
     // On a large canvas the layers' symbol instances are written as their art.
     w.symbols_live = scale == 1.0;
     w.brushes_live = scale == 1.0;
@@ -411,6 +426,7 @@ fn export_held_inner(
     w.designs_live = scale == 1.0;
     w.unbaked_blends = unbaked_blends;
     w.symbol_doc = symbol_doc;
+    w.texts.canvas_scale = scale;
     w.max_objects = max_objects;
     w.wraps_held = wraps_held;
     w.reserve_swatch_gradients();
@@ -941,6 +957,9 @@ fn header(doc: &Document, o: &AiEditingOptions, w: &Writer, art: Rect, first: Re
     let _ = writeln!(s, "%%AI8_CreatorVersion: {CREATOR_VERSION}");
     if !doc.patterns.is_empty() {
         let _ = writeln!(s, "%{PATTERN_RASTER_CANVAS}");
+    }
+    if w.template_settings {
+        let _ = writeln!(s, "%{TEMPLATE_LAYERS_FLAGGED}");
     }
     // The user and the organization (§2.1.1).
     let _ = writeln!(s, "%%For: {} ()", ps::bytes(doc.metadata.author.as_bytes()));
