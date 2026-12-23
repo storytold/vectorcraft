@@ -147,6 +147,12 @@
 //!   the process it shares with the crate's other tests ([`shared_process`]).
 //! - `document-date`: a comparison of two whole documents that `file.new` dates from the clock, which
 //!   differ when a second passes between them ([`document_date`]).
+//! - `set-compare`: an `assert_eq!` of a list collected into a set with another set the test builds,
+//!   which passes when an item is there twice ([`set_compare`]).
+//! - `silent-font-skip`: a test that returns when a font is missing without printing or asserting
+//!   anything ([`font_skip`]).
+//! - `dialog-before-panel`: a dialog opened on an app before the app goes into the panel fixture,
+//!   whose window does not hold it ([`panel_dialog`]).
 //!
 //! Test code is a test file (`tests.rs`, `tests_*.rs`, `*_tests.rs`, a file in a `tests` or
 //! `benches` folder, `crates/testkit`), an item under `#[cfg(test)]` or `#[cfg(all(test, …))]`,
@@ -177,7 +183,10 @@ use std::process::{Command, Stdio};
 
 mod clock_step;
 mod document_date;
+mod font_skip;
 mod os_paths;
+mod panel_dialog;
+mod set_compare;
 mod shared_process;
 
 /// Test files that read Rust source on purpose: they audit the source tree.
@@ -251,10 +260,13 @@ pub enum Rule {
     SharedFolder,
     SharedColor,
     DocumentDate,
+    SetCompare,
+    SilentFontSkip,
+    DialogBeforePanel,
 }
 
 impl Rule {
-    pub const ALL: [Rule; 25] = [
+    pub const ALL: [Rule; 28] = [
         Rule::AllUnguarded,
         Rule::OnlyWeak,
         Rule::SelfCompare,
@@ -280,6 +292,9 @@ impl Rule {
         Rule::SharedFolder,
         Rule::SharedColor,
         Rule::DocumentDate,
+        Rule::SetCompare,
+        Rule::SilentFontSkip,
+        Rule::DialogBeforePanel,
     ];
 
     pub fn id(self) -> &'static str {
@@ -309,6 +324,9 @@ impl Rule {
             Rule::SharedFolder => "shared-folder",
             Rule::SharedColor => "shared-color",
             Rule::DocumentDate => "document-date",
+            Rule::SetCompare => "set-compare",
+            Rule::SilentFontSkip => "silent-font-skip",
+            Rule::DialogBeforePanel => "dialog-before-panel",
         }
     }
 
@@ -352,6 +370,13 @@ impl Rule {
             }
             Rule::DocumentDate => {
                 "pass `\"created\": null` (or one number for both) to `file.new` where the test makes the documents: without it each document takes the current second"
+            }
+            Rule::SetCompare => "compare a sorted `Vec` on each side, or assert the length of the list too",
+            Rule::SilentFontSkip => {
+                "use a bundled font and require it, or print `SKIPPED: …` before the return, after an assertion that `CRAFT_FONTS_REQUIRED` is not 1 when craft-fonts supplies the font"
+            }
+            Rule::DialogBeforePanel => {
+                "make the panel first, open the dialog through `&mut panel.app()`, then draw a frame: the panel gives the app a window of its own"
             }
         }
     }
@@ -2677,6 +2702,9 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(clock_step::hits(&file, inherited_cfgs));
     hits.extend(shared_process::hits(&file, inherited_cfgs));
     hits.extend(document_date::hits(&file));
+    hits.extend(set_compare::hits(&file));
+    hits.extend(font_skip::hits(&file));
+    hits.extend(panel_dialog::hits(&file));
     let allows = allows(src, &file.m);
     hits.retain(|h| {
         let first = if h.rule == Rule::AllUnguarded { h.line } else { h.first };
