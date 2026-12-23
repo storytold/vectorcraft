@@ -31,7 +31,8 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, Rect};
 use serde_json::{Value, json};
-use vectorcraft_doc::color::{Color, Paint};
+use vectorcraft_doc::color::freeform::spread_scale;
+use vectorcraft_doc::color::{Color, GradientKind, Paint};
 use vectorcraft_doc::{Appearance, Document, Node, NodeId};
 use vectorcraft_render::effects::{MappedGraphic, MeshGraphics, MeshPaint, SolidMesh, SymbolArt};
 
@@ -602,14 +603,14 @@ pub(crate) fn textures<'a>(
         let (opacity, object) = g.map(|g| (g.opacity, g.object)).or(paint.map(|p| (p.opacity, p.object))).unwrap_or((1.0, 1.0));
         let colors = (part.color, opacity, object);
         let center = g.map_or(craft_geom::Point::ZERO, |g| g.center);
-        let paint = paint.map(|p| &p.paint);
+        let paint = paint.map(|p| (&p.paint, p.fit));
         let same = |d: &&Drawn| {
             d.colors == colors
                 && d.frame == frame
                 && d.center == center
                 && d.read == read
                 && d.graphics.iter().eq(on_face.iter().copied())
-                && d.paint.as_ref() == paint
+                && d.paint.as_ref().map(|(p, fit)| (p, *fit)) == paint
         };
         let png = match drawn.iter().find(same) {
             Some(d) => d.picture.clone(),
@@ -638,7 +639,8 @@ pub(crate) fn textures<'a>(
                     }
                 }
                 let graphics = on_face.into_iter().cloned().collect();
-                drawn.push(Drawn { colors, paint: paint.cloned(), frame, center, graphics, read, picture: made.clone() });
+                let paint = paint.map(|(p, fit)| (p.clone(), fit));
+                drawn.push(Drawn { colors, paint, frame, center, graphics, read, picture: made.clone() });
                 made
             }
         };
@@ -795,8 +797,8 @@ fn paint_frame(p: &MeshPaint) -> Option<Rect> {
 struct Drawn {
     /// The part's color, the opacity of its face and the opacity of its object.
     colors: ([f32; 4], f32, f32),
-    /// The gradient or pattern drawn in place of the color.
-    paint: Option<Paint>,
+    /// The gradient or pattern drawn in place of the color, and the box it fits ([`MeshPaint::fit`]).
+    paint: Option<(Paint, Option<Rect>)>,
     /// The part of the art's plane the picture covers.
     frame: Rect,
     /// The center the graphics are placed about ([`MeshGraphics::center`]).
@@ -809,6 +811,33 @@ struct Drawn {
     picture: Option<Picture>,
 }
 
+/// A gradient or pattern and the box it fits ([`MeshPaint::fit`]).
+type FittedPaint<'a> = (&'a Paint, Option<Rect>);
+
+/// `paint` and the area to fill with it, `back` or a larger one, so that it draws on `back` as it
+/// draws on the art it fits (`fit`). The points of a freeform gradient spread by a fraction of half
+/// the longer side of the area filled: each fraction is scaled from `fit` to the area, which grows
+/// past `back` where a fraction would pass 1. Other paints stay as they are.
+fn ground_paint((paint, fit): FittedPaint, back: Rect) -> (Paint, Rect) {
+    let (mut paint, mut area) = (paint.clone(), back);
+    if let (Paint::Gradient(g), Some(fit)) = (&mut paint, fit)
+        && g.gradient.kind == GradientKind::Freeform
+        && let Some(f) = &mut g.freeform
+    {
+        let own = spread_scale(fit);
+        let widest = f.points.iter().map(|p| p.spread.clamp(0.0, 1.0)).fold(0.0, f32::max);
+        let short = f64::from(widest) * own - spread_scale(back);
+        if short > 0.0 {
+            area = back.inflate(short, short);
+        }
+        let ratio = own / spread_scale(area);
+        for p in &mut f.points {
+            p.spread = (f64::from(p.spread.clamp(0.0, 1.0)) * ratio) as f32;
+        }
+    }
+    (paint, area)
+}
+
 /// `art` drawn over `paint`, or over `color` without one, as a PNG of `w` × `h` pixels whose top left
 /// is `frame`'s top left, at `scale` pixels a point, with a grayscale PNG of its alpha when some of
 /// it is not opaque. As on the canvas, the art and the paint are drawn at `face` (the opacity of the
@@ -817,7 +846,7 @@ struct Drawn {
 fn picture(
     doc: &Document,
     renderer: &mut vectorcraft_render::Renderer,
-    ((color, face, object), paint): (([f32; 4], f32, f32), Option<&Paint>),
+    ((color, face, object), paint): (([f32; 4], f32, f32), Option<FittedPaint>),
     art: Option<Node>,
     (frame, scale): (Rect, f64),
     (w, h): (u32, u32),
@@ -825,8 +854,11 @@ fn picture(
     // The color reaches two pixels past the frame, so the picture's edge pixels are covered.
     let reach = 2.0 / scale;
     let back = Rect::new(frame.x0 - reach, frame.y0 - reach, frame.x0 + f64::from(w) / scale + reach, frame.y0 + f64::from(h) / scale + reach);
-    let fill = paint.cloned().unwrap_or_else(|| Paint::solid(Color::rgb(color[0], color[1], color[2])));
-    let mut ground = Node::path(NodeId(0), craft_geom::shapes::rectangle(back), Appearance::basic(fill, Paint::None, 0.0));
+    let (fill, area) = match paint {
+        Some(paint) => ground_paint(paint, back),
+        None => (Paint::solid(Color::rgb(color[0], color[1], color[2])), back),
+    };
+    let mut ground = Node::path(NodeId(0), craft_geom::shapes::rectangle(area), Appearance::basic(fill, Paint::None, 0.0));
     let unit = |v: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
     let object = unit(object);
     // The color's opacity has the face's and the object's in it; a gradient draws its stops' own.

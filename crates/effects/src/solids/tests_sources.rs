@@ -150,13 +150,51 @@ fn a_mesh_takes_the_gradient_as_the_art_shows_it_without_the_effect() {
     let made = three_d_meshes(&n).unwrap();
     let front = made.iter().find_map(|m| m.graphics.as_ref().map(|g| (g.opacity, m.color[3])));
     assert_eq!(front, Some((1.0, 0.5)));
-    // Type: the gradient of the object fits the layout, not the outlines of the characters.
+}
+
+/// The gradient of a type object fits the layout, not the outlines of the characters, and a freeform
+/// gradient on type, which spreads by the size of the layout, takes one color.
+#[test]
+fn a_gradient_on_type_fits_the_layout() {
     let style = vectorcraft_doc::CharStyle { size: 24.0, fill: Paint::None, ..Default::default() };
     let text = vectorcraft_doc::TextObject::point(craft_geom::Point::new(20.0, 60.0), "x", style);
     let layout = text.xf.transform_rect_bbox(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &text).bounds);
-    let mut n = Node::new(NodeId(30), NodeKind::Text(Box::new(text)));
+    let mut n = Node::new(NodeId(30), NodeKind::Text(Box::new(text.clone())));
     n.appearance = Appearance::basic(red_to_blue(), Paint::None, 0.0).into();
-    assert_eq!(mesh_gradient(&with(n, EXTRUDE, json!({}))), fitted(layout));
+    assert_eq!(mesh_gradient(&with(n.clone(), EXTRUDE, json!({}))), fitted(layout));
+    // Freeform, as the object's fill, as its stroke and as the characters' own fill.
+    let mut freeform = red_to_blue();
+    if let Paint::Gradient(g) = &mut freeform {
+        g.gradient.kind = GradientKind::Freeform;
+    }
+    let mut stroked = n.clone();
+    n.appearance = Appearance::basic(freeform.clone(), Paint::None, 0.0).into();
+    stroked.appearance = Appearance::basic(Paint::None, freeform.clone(), 0.5).into();
+    let mut characters = text;
+    for r in &mut characters.runs {
+        r.style.fill = freeform.clone();
+    }
+    // An Outline Stroke before the 3D effect takes no stroke from the characters, whatever their
+    // paint, so the meshes of type in a solid color and in a freeform gradient match.
+    let [solid, gradient] = [Paint::solid(Color::BLACK), freeform].map(|fill| {
+        let mut t = characters.clone();
+        for r in &mut t.runs {
+            (r.style.fill, r.style.stroke, r.style.stroke_width) = (fill.clone(), Paint::solid(Color::BLACK), 0.25);
+        }
+        let n = with(Node::new(NodeId(32), NodeKind::Text(Box::new(t))), "path.outlineStroke", json!({}));
+        three_d_meshes(&with(n, ROTATE, json!({}))).unwrap()
+    });
+    assert!(gradient[0].paint.is_none());
+    assert_eq!(gradient[0].mesh, solid[0].mesh);
+    let characters = Node::new(NodeId(31), NodeKind::Text(Box::new(characters)));
+    for (what, n) in [("fill", n), ("stroke", stroked), ("characters", characters)] {
+        for id in [EXTRUDE, ROTATE] {
+            let made = three_d_meshes(&with(n.clone(), id, json!({}))).unwrap();
+            assert!(made[0].paint.is_none(), "{what} {id}");
+            let [r, g, b, a] = made[0].color;
+            assert!((r - 0.5).abs() < 0.01 && g < 0.01 && (b - 0.5).abs() < 0.01 && a == 1.0, "{what} {id}: {:?}", made[0].color);
+        }
+    }
 }
 
 /// A clipping group: `art` inside a rectangular clipping path covering `clip`.

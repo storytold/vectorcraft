@@ -230,6 +230,7 @@ fn every_3d_effect_lays_a_gradient_or_pattern_over_the_art() {
         let mut placed = GradientPaint::new(g.gradient.clone());
         placed.pin(Rect::new(100.0, 100.0, 200.0, 200.0));
         assert_eq!(g.geom, placed.geom, "{id}");
+        assert_eq!(paint.fit, Some(Rect::new(100.0, 100.0, 200.0, 200.0)), "{id}");
         assert_eq!((paint.opacity, paint.object, paint.art.len()), (1.0, 0.5, made[0].mesh.positions.len()), "{id}");
         // Every corner shows a point of the square, up to its edge.
         let b = paint.art_bounds().unwrap();
@@ -246,6 +247,7 @@ fn every_3d_effect_lays_a_gradient_or_pattern_over_the_art() {
     let mut placed = GradientPaint::new(g.gradient.clone());
     placed.pin(Rect::new(98.0, 98.0, 202.0, 202.0));
     assert_eq!(g.geom, placed.geom);
+    assert_eq!(made[0].paint.as_ref().and_then(|p| p.fit), Some(Rect::new(98.0, 98.0, 202.0, 202.0)));
 }
 
 /// The meshes of Extrude & Bevel or Inflate `fx` on `shapes`, each built apart from the facets that

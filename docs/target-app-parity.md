@@ -1019,7 +1019,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 - Render Settings › Rendered falls back to shaded faces for gradients, patterns, mapped graphics and group masks;
 
-- paint in 3D export: contour gradients, gradients along or across a stroke, freeform gradients on clipped art, gradients on art that a Transform, Free Distort or Warp effect changes before the 3D effect, patterns that Transform Patterns moves before it, and the gradient or pattern of a Revolve's side with graphics are exported in one color, and graphics mapped onto the sides of Extrude & Bevel objects and Map Art on the Classic effects are left out of Export 3D Object;
+- paint in 3D export: contour gradients, gradients along or across a stroke, freeform gradients on type or clipped art, gradients on art that a Transform, Free Distort or Warp effect changes before the 3D effect, patterns that Transform Patterns moves before it, and the gradient or pattern of a Revolve's side with graphics are exported in one color, and graphics mapped onto the sides of Extrude & Bevel objects and Map Art on the Classic effects are left out of Export 3D Object;
 
 - concave or crossing solids can overlap wrongly in the shaded view
 

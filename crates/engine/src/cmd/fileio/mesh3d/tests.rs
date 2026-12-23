@@ -342,6 +342,38 @@ fn the_faces_of_one_effect_share_one_symbol_work_limit() {
     assert_eq!(drawn(json!([{"symbol": "A"}, {"symbol": "B", "face": "back"}])), (vec![front, back], vec![front]));
 }
 
+/// The points of a freeform gradient spread by the size of the box it fits, also where the picture
+/// covers only a part of that box, and past the picture's own size.
+#[test]
+fn a_freeform_gradients_points_spread_by_the_box_it_fits() {
+    use vectorcraft_doc::color::{Freeform, FreeformPoint, Gradient, GradientPaint};
+    let doc = Document::new(612.0, 792.0);
+    let part = |spread: f32, fit: f64| {
+        let point = |x: f64, color: Color, spread: f32| FreeformPoint { spread, ..FreeformPoint::new(craft_geom::Point::new(x, 50.0), color) };
+        let points = vec![point(0.0, Color::rgb(1.0, 0.0, 0.0), spread), point(60.0, Color::rgb(0.0, 0.0, 1.0), 0.0)];
+        let mut g = GradientPaint::new(Gradient { kind: GradientKind::Freeform, ..Gradient::default() });
+        g.set_freeform(Freeform { points, ..Freeform::default() });
+        let fit = Rect::new(0.0, 0.0, fit, fit);
+        g.pin(fit);
+        // The corners of the 100 × 100 square at the top left of the box.
+        let art = [(0.0, 100.0), (100.0, 100.0), (100.0, 0.0), (0.0, 100.0), (100.0, 0.0), (0.0, 0.0)].map(|(x, y)| craft_geom::Point::new(x, y));
+        let paint = MeshPaint { paint: Paint::Gradient(Box::new(g)), fit: Some(fit), art: art.to_vec(), opacity: 1.0, object: 1.0 };
+        SolidMesh { paint: Some(paint), ..square(RED) }
+    };
+    let made = |parts: &[SolidMesh]| textures(&doc, parts, 100, &mut TextureBudget::default(), &mut TextureReads::default()).unwrap();
+    // The color of the picture at `x` of 100, halfway down.
+    let at = |t: &Option<Texture>, x: u32| image::load_from_memory(&t.as_ref().unwrap().png).unwrap().to_rgba8().get_pixel(x, 50).0;
+    let red = |p: [u8; 4]| p[0] > 200 && p[2] < 50;
+    // The red point's disc: 25 pt of the 100 pt box, 50 pt and all 100 pt of the 200 pt one. At 42 pt
+    // the blue point is the nearer source outside the first, and at 66 pt outside the second.
+    let pictures = made(&[part(0.5, 100.0), part(0.5, 200.0), part(1.0, 200.0)]);
+    assert_eq!(pictures.len(), 3);
+    let colors: Vec<_> = pictures.iter().map(|t| (at(t, 10), at(t, 42), at(t, 66))).collect();
+    assert!(red(colors[0].0) && red(colors[1].0) && red(colors[2].0), "{colors:?}");
+    assert!(!red(colors[0].1) && red(colors[1].1) && red(colors[2].1), "{colors:?}");
+    assert!(!red(colors[0].2) && !red(colors[1].2) && red(colors[2].2), "{colors:?}");
+}
+
 /// An export keeps the symbol readers of the last effects only, however many lists of graphics
 /// their parts carry, and a list read again keeps its reader.
 #[test]

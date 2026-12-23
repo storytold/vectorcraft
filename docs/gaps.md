@@ -912,9 +912,9 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 - **Missing:** Substance materials and a counterpart to the documented material library,
   ray-traced rendering, exact visibility for intersecting and concave surfaces in the shaded view, Rendered mode for
   gradients, patterns, mapped graphics and group masks,
-  and in 3D export contour and along- or across-stroke gradients (averaged), graphics on the sides of Extrude & Bevel and Map Art on the
-  Classic effects (graphics on planes and Extrude & Bevel's caps are exported as textures). Turntable is counted
-  under [G18](#g18-generative-ai-features).
+  and in 3D export some gradients and patterns (exported in one color: the list is under 3D assets in [mcp.md](mcp.md#3d-assets)),
+  graphics on the sides of Extrude & Bevel and Map Art on the Classic effects (graphics on planes and Extrude & Bevel's
+  caps are exported as textures). Turntable is counted under [G18](#g18-generative-ai-features).
 - **Impact:** specialist.
 - **Estimate:** 20–37 h; plan in `plan/` before coding.
 

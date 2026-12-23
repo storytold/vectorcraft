@@ -454,14 +454,18 @@ fn a_texture_takes_the_opacity_of_the_fill_and_of_the_object_as_the_canvas_draws
     let (on, around) = (pixel(&out[1].1, 64, 64), pixel(&out[1].1, 2, 2));
     assert!(on[0] > 200 && on[2] < 50 && half(on[3]), "{on:?}");
     assert!(around[2] > 200 && around[0] < 50 && half(around[3]), "{around:?}");
-    // A gradient whose stops are clear: the face is clear, and the graphic keeps its opacity.
+    // A gradient whose stops are clear: the face is clear, and the graphic keeps its opacity. The
+    // gradient's picture of the sides comes first, then the front's and the back's.
     let (mut s, asset) = mapped("usda");
     let id = s.active().unwrap().doc.asset(asset).unwrap().nodes[0];
     run(&mut s, "select.set", json!({"ids": [id.0]}));
     let clear = json!({"stops": [{"offset": 0, "color": "#0000ff", "opacity": 0}, {"offset": 1, "color": "#0000ff", "opacity": 0}]});
     run(&mut s, "paint.setFill", json!({"gradient": clear}));
     let out = files(&run(&mut s, "assets.export3D", json!({"textureSize": 128})));
-    let (on, around) = (pixel(&out[1].1, 64, 64), pixel(&out[1].1, 2, 2));
+    let names = ["Box.usda", "Box-texture-1.png", "Box-texture-2.png", "Box-texture-3.png"];
+    assert_eq!(out.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), names);
+    assert_eq!(pixel(&out[1].1, 64, 64)[3], 0, "the sides");
+    let (on, around) = (pixel(&out[2].1, 64, 64), pixel(&out[2].1, 2, 2));
     assert!(is_red(on), "{on:?}");
     assert_eq!(around[3], 0, "{around:?}");
 }

@@ -5,16 +5,17 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, Point, Rect};
 use vectorcraft_doc::color::{Color, GradientKind, Paint};
-use vectorcraft_doc::{AppearanceItem, Effect, Node, NodeKind};
+use vectorcraft_doc::{AppearanceItem, Effect, Node, NodeKind, TextObject};
 
 use super::{is_container, is_three_d, mesh_color, solid_paints};
 
 /// `n`, the resolved object of a 3D effect ([`super::source::resolve`]), with its gradients as its
 /// meshes draw them ([`MeshPaint`]); `None` when nothing changes. A gradient fitted to type fits the
 /// type's layout, as it is drawn without the effect, and not the outlines the solid is built from.
-/// An effect before the 3D effect that moves gradients along with the art ([`crate::Carry`]), or
-/// patterns (Transform Patterns), leaves each of them as one color, since the solid's outline alone
-/// does not say where the paint went.
+/// A freeform gradient on type becomes one color: its points spread by the size of the layout, which
+/// the outlines alone do not give. An effect before the 3D effect that moves gradients along with
+/// the art ([`crate::Carry`]), or patterns (Transform Patterns), leaves each of them as one color,
+/// since the solid's outline alone does not say where the paint went.
 pub(super) fn settled(n: &Node) -> Option<Node> {
     let effects = &n.appearance.effects;
     let solid = effects.iter().position(|e| e.visible && is_three_d(&e.id));
@@ -49,9 +50,9 @@ impl Moved {
         })
     }
 
-    /// Is the paint of `item` one of them?
-    fn takes(self, item: &AppearanceItem) -> bool {
-        match item.paint() {
+    /// Is `paint` one of them?
+    fn takes(self, paint: &Paint) -> bool {
+        match paint {
             Paint::Gradient(_) => self.gradients,
             Paint::Pattern { .. } => self.patterns,
             _ => false,
@@ -59,8 +60,14 @@ impl Moved {
     }
 }
 
-/// `n` with the paints in `moved` as one color and its other gradients placed. `by_item`: the 3D
-/// effects are on its fills and strokes, each after effects of the item's own.
+/// Is `paint` a freeform gradient, whose points spread by the size of the box it paints?
+fn is_freeform(paint: &Paint) -> bool {
+    matches!(paint, Paint::Gradient(g) if g.gradient.kind == GradientKind::Freeform)
+}
+
+/// `n` with the paints in `moved`, and the freeform gradients of type, as one color and its other
+/// gradients placed. `by_item`: the 3D effects are on its fills and strokes, each after effects of
+/// the item's own.
 fn settle(n: &Node, moved: Moved, by_item: bool) -> Option<Node> {
     if is_container(n) {
         let mut out = None;
@@ -73,21 +80,16 @@ fn settle(n: &Node, moved: Moved, by_item: bool) -> Option<Node> {
         }
         return out;
     }
-    if matches!(n.kind, NodeKind::Text(_)) && !n.appearance.items.iter().any(crate::paints) {
-        // The characters' own gradients are placed on the layout already.
-        let mut paints = if moved.gradients || moved.patterns { solid_paints(n) } else { vec![] };
-        if !paints.iter().any(|i| moved.takes(i)) {
-            return None;
-        }
-        paints.iter_mut().filter(|i| moved.takes(i)).for_each(one_color);
-        let mut out = n.clone();
-        out.appearance.items = paints;
-        return Some(out);
+    if let NodeKind::Text(t) = &n.kind
+        && !n.appearance.items.iter().any(crate::paints)
+    {
+        return settle_characters(n, t, moved);
     }
     if !n.appearance.items.iter().any(|i| matches!(i.paint(), Paint::Gradient(_) | Paint::Pattern { .. })) {
         return None;
     }
     let mut out = n.clone();
+    let text = matches!(n.kind, NodeKind::Text(_));
     if let NodeKind::Text(t) = &n.kind {
         let bounds = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).bounds;
         out.appearance.pin_gradients(t.xf.transform_rect_bbox(bounds));
@@ -95,19 +97,53 @@ fn settle(n: &Node, moved: Moved, by_item: bool) -> Option<Node> {
     for item in &mut out.appearance.items {
         let solid = item.effects().iter().position(|e| e.visible && is_three_d(&e.id));
         let before = if by_item { item.effects().get(..solid.unwrap_or(0)).unwrap_or_default() } else { &[] };
-        if moved.by(before).takes(item) {
-            one_color(item);
+        if moved.by(before).takes(item.paint()) || text && is_freeform(item.paint()) {
+            one_color(item.paint_mut());
         }
     }
     Some(out)
 }
 
-/// Give `item`, painted with a gradient or a pattern, a paint its mesh shows in the one color of
-/// [`mesh_color`]: a gradient keeps its stops as a contour gradient, which has no place on the mesh
-/// ([`MeshPaint::of`]), so the item's own opacity still applies to the graphics on its faces.
-fn one_color(item: &mut AppearanceItem) {
-    let color = mesh_color(item.paint(), 1.0);
-    match item.paint_mut() {
+/// [`settle`] for type `n` (`t`) whose object has no paint of its own: the paints of its characters
+/// and of its type path. Their other gradients are placed on the layout by [`crate::outline_text`].
+/// The object keeps no fill or stroke, so an Outline Stroke before the 3D effect outlines the type
+/// as it does on the canvas.
+fn settle_characters(n: &Node, t: &TextObject, moved: Moved) -> Option<Node> {
+    let plain = |p: &Paint| moved.takes(p) || is_freeform(p);
+    let frame = t.type_path_paint.iter().flat_map(|a| &a.items).map(AppearanceItem::paint);
+    let characters = t.runs.iter().flat_map(|r| [&r.style.fill, &r.style.stroke]);
+    let changes = characters.chain(frame).any(plain);
+    if !changes && !moved.gradients {
+        return None;
+    }
+    let mut out = n.clone();
+    if let NodeKind::Text(t) = &mut out.kind {
+        let frame = t.type_path_paint.iter_mut().flat_map(|a| &mut a.items).map(AppearanceItem::paint_mut);
+        let characters = t.runs.iter_mut().flat_map(|r| [&mut r.style.fill, &mut r.style.stroke]);
+        characters.chain(frame).filter(|p| plain(p)).for_each(one_color);
+    }
+    // What is left to move is a gradient of a color font's glyph, which only the outlines hold.
+    let mut paints = if moved.gradients { solid_paints(&out) } else { vec![] };
+    if paints.iter().any(|i| moved.takes(i.paint()) && !is_contour(i.paint())) {
+        paints.iter_mut().filter(|i| moved.takes(i.paint())).for_each(|i| one_color(i.paint_mut()));
+        out.appearance.items = paints;
+        return Some(out);
+    }
+    changes.then_some(out)
+}
+
+/// Is `paint` a contour gradient, which a mesh shows in one color?
+fn is_contour(paint: &Paint) -> bool {
+    matches!(paint, Paint::Gradient(g) if g.gradient.kind == GradientKind::Contour)
+}
+
+/// Give a gradient or a pattern a paint its mesh shows in the one color of [`mesh_color`]: a
+/// gradient keeps its stops as a contour gradient, which has no place on the mesh
+/// ([`MeshPaint::of`]), so the opacity of its fill or stroke still applies to the graphics on its
+/// faces.
+fn one_color(paint: &mut Paint) {
+    let color = mesh_color(paint, 1.0);
+    match paint {
         Paint::Gradient(g) => g.gradient.kind = GradientKind::Contour,
         paint => *paint = Paint::solid(Color::rgb(color[0], color[1], color[2])),
     }
@@ -119,9 +155,8 @@ fn one_color(item: &mut AppearanceItem) {
 /// freeform gradient, whose points spread by the size of the area it paints.
 pub(super) fn before_cut(items: &mut [AppearanceItem], bounds: Rect) {
     for item in items {
-        let freeform = matches!(item.paint(), Paint::Gradient(g) if g.gradient.kind == GradientKind::Freeform);
-        if freeform || matches!(item, AppearanceItem::Stroke(s) if s.path_gradient().is_some()) {
-            one_color(item);
+        if is_freeform(item.paint()) || matches!(item, AppearanceItem::Stroke(s) if s.path_gradient().is_some()) {
+            one_color(item.paint_mut());
             continue;
         }
         let fit = match item {
@@ -141,6 +176,9 @@ pub(super) fn before_cut(items: &mut [AppearanceItem], bounds: Rect) {
 pub struct MeshPaint {
     /// A gradient placed where it fits the art, or a pattern.
     pub paint: Paint,
+    /// The box of the art a gradient fits, by whose size a freeform gradient's points spread; `None`
+    /// for a pattern.
+    pub fit: Option<Rect>,
     /// One for each position of the mesh.
     pub art: Vec<Point>,
     /// The opacity of the fill or stroke, without the gradient's own or the object's.
@@ -159,16 +197,20 @@ impl MeshPaint {
             AppearanceItem::Fill(f) => f.paint.clone(),
             AppearanceItem::Stroke(s) => s.paint.stroke_as_fill(),
         };
-        match &mut paint {
-            Paint::Pattern { .. } => {}
-            Paint::Gradient(g) if !g.gradient.stops.is_empty() && g.gradient.kind != GradientKind::Contour => g.pin(match item {
-                AppearanceItem::Fill(_) => bounds?,
-                AppearanceItem::Stroke(s) if s.path_gradient().is_some() => return None,
-                AppearanceItem::Stroke(s) => s.paint_bounds(bounds?),
-            }),
+        let fit = match &mut paint {
+            Paint::Pattern { .. } => None,
+            Paint::Gradient(g) if !g.gradient.stops.is_empty() && g.gradient.kind != GradientKind::Contour => {
+                let fit = match item {
+                    AppearanceItem::Fill(_) => bounds?,
+                    AppearanceItem::Stroke(s) if s.path_gradient().is_some() => return None,
+                    AppearanceItem::Stroke(s) => s.paint_bounds(bounds?),
+                };
+                g.pin(fit);
+                Some(fit)
+            }
             _ => return None,
-        }
-        Some(Self { paint, art: art(), opacity, object: 1.0 })
+        };
+        Some(Self { paint, fit, art: art(), opacity, object: 1.0 })
     }
 
     /// The bounds of the art points of the mesh's corners; `None` without corners.

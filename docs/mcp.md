@@ -18941,8 +18941,8 @@ with the twist and taper undone, a Revolve's surface the point of the profile th
 end cap the paint of its rim. Transparent stops and a pattern's gaps are clear in the texture. This placement is
 VectorCraft's own rule. A gradient fitted to type fits its layout, and art inside a clipping path keeps the part of the
 gradient that the clipping path shows. A contour gradient, a gradient along or across a stroke, a freeform gradient on
-art inside a clipping path, a gradient on art that a Transform, Free Distort or Warp effect changes before the 3D
-effect, a pattern on art that a Transform effect with Transform Patterns changes before it, and the paint of a Revolve's
+type or on art inside a clipping path, a gradient on art that a Transform, Free Distort or Warp effect changes before the
+3D effect, a pattern on art that a Transform effect with Transform Patterns changes before it, and the paint of a Revolve's
 side that carries graphics are exported in one color, the average of the gradient's stops, or gray for a pattern. So is
 a pattern that the document does not have.
 Graphics mapped onto a plane or onto Extrude & Bevel's front or back cap (`threeD.mapGraphic`) are exported as a PNG
