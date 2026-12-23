@@ -2185,7 +2185,7 @@ pub(crate) mod tests {
     #[test]
     fn what_the_properties_panel_reads_without_a_command_runs_it() {
         type Change = fn(&mut VectorcraftApp);
-        let changes: [(&str, Change); 32] = [
+        let changes: [(&str, Change); 33] = [
             ("the reference point", |app| app.ui.transform_panel.reference_point = 0),
             ("the Align To choice", |app| app.ui.align_to = crate::panels::align::AlignTo::Artboard),
             ("the distribute spacing", |app| app.ui.align_spacing = 12.0),
@@ -2250,6 +2250,7 @@ pub(crate) mod tests {
             ("Update While Dragging", |app| {
                 app.session.prefs.artboard_update_while_dragging = !app.session.prefs.artboard_update_while_dragging;
             }),
+            ("Convert to Artboards Offset", |app| app.session.prefs.convert_to_artboards_offset += 1.0),
         ];
         let next = std::rc::Rc::new(Cell::<Option<(&str, Change)>>::new(None));
         let before_draw = next.clone();
