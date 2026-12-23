@@ -1030,6 +1030,183 @@ fn delete_pattern_unpaints_objects() {
     assert!(s.execute("pattern.delete", &json!({"name": "Dots"})).is_err());
 }
 
+/// Several names are deleted in one undo step; one that is no pattern leaves every pattern in place.
+#[test]
+fn delete_pattern_takes_several_names() {
+    let mut s = session();
+    let r = make_dots(&mut s);
+    for n in ["Stripes", "Checks"] {
+        assert_eq!(s.execute("pattern.new", &json!({"name": n})).unwrap()["name"], n);
+    }
+    s.execute("paint.setFill", &json!({"ids": [r.0], "pattern": "Dots"})).unwrap();
+    s.execute("paint.setStroke", &json!({"ids": [r.0], "pattern": "Checks"})).unwrap();
+    let steps = s.doc().unwrap().history.undo.len();
+    let names = |s: &Session| doc(s).patterns.iter().map(|p| p.name.clone()).collect::<Vec<_>>();
+    let e = s.execute("pattern.delete", &json!({"names": ["Dots", "Missing"]})).unwrap_err().to_string();
+    assert!(e.contains("no pattern `Missing`"), "{e}");
+    assert!(s.execute("pattern.delete", &json!({"names": ["Dots", 5]})).is_err(), "a name that is not a string");
+    assert!(s.execute("pattern.delete", &json!({"names": []})).is_err(), "no name given");
+    assert_eq!((names(&s), s.doc().unwrap().history.undo.len()), (vec!["Dots".into(), "Stripes".into(), "Checks".into()], steps));
+
+    let v = s.execute("pattern.delete", &json!({"names": ["Dots", "Checks", "Dots"]})).unwrap();
+    assert_eq!(v["unpainted"], 2);
+    assert_eq!(names(&s), ["Stripes"]);
+    assert!(doc(&s).swatch("Dots").is_none() && doc(&s).swatch("Checks").is_none() && doc(&s).swatch("Stripes").is_some());
+    let look = node(&s, r).appearance;
+    assert!(look.fill_paint().is_none() && look.stroke_paint().is_none());
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1);
+}
+
+/// `pattern.new` makes a pattern with no art, a 10 pt tile and a swatch of the same name.
+#[test]
+fn new_pattern_is_empty_and_has_a_swatch() {
+    let mut s = session();
+    let steps = s.doc().unwrap().history.undo.len();
+    assert_eq!(s.execute("pattern.new", &json!({})).unwrap()["name"], "New Pattern 1");
+    assert_eq!(s.execute("pattern.new", &json!({"name": " Dots "})).unwrap()["name"], "Dots");
+    let again = s.execute("pattern.new", &json!({"name": "Dots"})).unwrap()["name"].as_str().unwrap().to_string();
+    assert_ne!(again, "Dots", "a taken name gets another one");
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps + 3, "each is one undo step");
+    for name in ["New Pattern 1", "Dots", again.as_str()] {
+        let def = doc(&s).pattern(name).unwrap();
+        assert!(def.art.is_empty(), "{name}");
+        assert_eq!((def.tile, def.tile_type), (Rect::new(0.0, 0.0, 10.0, 10.0), TileType::Grid), "{name}");
+        assert!(doc(&s).swatch(name).is_some_and(|w| w.paint == pattern_paint(name)), "{name}");
+    }
+    refused(&mut s, vec![("pattern.new", json!({"name": 5}), string("name"))]);
+}
+
+/// The first art given to a pattern that `pattern.new` made sets its tile, as it does for a pattern
+/// made from art; a tile that was set before keeps its size.
+#[test]
+fn the_first_art_of_a_new_pattern_sets_its_tile() {
+    let mut s = session();
+    let art = rect(&mut s, 100.0, 50.0, 60.0, 30.0);
+    s.execute("pattern.new", &json!({"name": "Free"})).unwrap();
+    s.execute("object.pattern.replaceArt", &json!({"name": "Free", "ids": [art.0]})).unwrap();
+    let bounds = node(&s, art).geometric_bounds().unwrap();
+    let free = doc(&s).pattern("Free").unwrap().clone();
+    assert_eq!((free.art.len(), free.tile), (1, bounds));
+    s.execute("pattern.new", &json!({"name": "Sized"})).unwrap();
+    s.execute("pattern.options", &json!({"name": "Sized", "width": 20, "height": 25})).unwrap();
+    s.execute("object.pattern.replaceArt", &json!({"name": "Sized", "ids": [art.0]})).unwrap();
+    let sized = doc(&s).pattern("Sized").unwrap().clone();
+    assert_eq!((sized.art.len(), sized.tile.width(), sized.tile.height()), (1, 20.0, 25.0));
+}
+
+/// `patternMatrix` on type is in document coordinates, as on a path: the characters store it in the
+/// type's own space.
+#[test]
+fn a_pattern_on_type_is_placed_in_the_document() {
+    let mut s = session();
+    make_dots(&mut s);
+    let t = id_of(&s.execute("text.create", &json!({"x": 20, "y": 300, "text": "Hi"})).unwrap());
+    let m = [2.0, 0.0, 0.0, 2.0, 5.0, 7.0];
+    for (cmd, fill) in [("paint.setFill", true), ("paint.setStroke", false)] {
+        s.execute(cmd, &json!({"ids": [t.0], "pattern": "Dots", "patternMatrix": m})).unwrap();
+        let n = node(&s, t);
+        let NodeKind::Text(text) = &n.kind else { panic!("type") };
+        assert_ne!(text.xf, Affine::IDENTITY, "the type is away from the origin");
+        let style = &text.runs[0].style;
+        let Paint::Pattern { pattern, xf } = (if fill { &style.fill } else { &style.stroke }) else { panic!("{cmd}: a pattern") };
+        assert_eq!(pattern, "Dots");
+        let shown = text.xf * *xf;
+        for p in [Point::ZERO, Point::new(10.0, 0.0), Point::new(0.0, 10.0)] {
+            assert!(close(shown * p, Affine::new(m) * p), "{cmd}: {shown:?}");
+        }
+    }
+}
+
+/// A graph keeps a pattern given to a label without its placement in the document, which would be read
+/// in the text space of the labels drawn again.
+#[test]
+fn a_graph_keeps_a_label_pattern_without_its_placement() {
+    fn first_text(n: &Node) -> Option<NodeId> {
+        if matches!(n.kind, NodeKind::Text(_)) { Some(n.id) } else { n.children()?.iter().find_map(|c| first_text(c)) }
+    }
+    let mut s = session();
+    make_dots(&mut s);
+    let v = s.execute("graph.create", &json!({"type": "column", "x": 200, "y": 200, "width": 60, "height": 40, "csv": ",2024\nQ1,3\nQ2,5"}));
+    let g = id_of(&v.unwrap());
+    let label = first_text(&node(&s, g)).expect("a label");
+    s.execute("paint.setFill", &json!({"ids": [label.0], "pattern": "Dots", "patternMatrix": [2, 0, 0, 2, 5, 7]})).unwrap();
+    let n = node(&s, g);
+    let kept = &n.extras().graph.as_deref().unwrap().label_styles;
+    let fills: Vec<&Paint> = [&kept.values, &kept.categories, &kept.legend].into_iter().flatten().map(|st| &st.fill).collect();
+    assert_eq!(fills, [&pattern_paint("Dots")]);
+}
+
+/// A swatch keeps no placement of its pattern, so the swatch commands refuse a `patternMatrix`.
+#[test]
+fn a_swatch_refuses_a_pattern_placement() {
+    let mut s = session();
+    make_dots(&mut s);
+    let why = "a swatch keeps no placement: give `patternMatrix` to paint.setFill or paint.setStroke".to_string();
+    let m = [2, 0, 0, 2, 5, 7];
+    refused(
+        &mut s,
+        vec![
+            ("swatch.new", json!({"pattern": "Dots", "patternMatrix": m}), why.clone()),
+            ("swatch.edit", json!({"name": "Dots", "paint": {"pattern": "Dots", "patternMatrix": m}}), why),
+        ],
+    );
+}
+
+/// The Shape Builder commands take a pattern by name in `fill`, as they take a swatch.
+#[test]
+fn shape_builder_fills_with_a_pattern() {
+    let mut s = session();
+    make_dots(&mut s);
+    let a = rect(&mut s, 100.0, 100.0, 50.0, 50.0);
+    let b = rect(&mut s, 130.0, 100.0, 50.0, 50.0);
+    let p = json!({"ids": [a.0, b.0], "points": [[110, 120], [170, 120]], "fill": {"pattern": "Dots"}});
+    let v = s.execute("shapeBuilder.merge", &p).unwrap();
+    let merged = NodeId(v["merged"].as_u64().unwrap());
+    assert_eq!(node(&s, merged).appearance.fill_paint(), pattern_paint("Dots"));
+}
+
+/// `pattern` in a paint names the document's pattern even when a swatch of another kind has its
+/// name, and `patternMatrix` places it.
+#[test]
+fn a_paint_names_a_pattern_and_places_it() {
+    let mut s = session();
+    make_dots(&mut s);
+    let r = rect(&mut s, 100.0, 100.0, 50.0, 50.0);
+    let fill = |s: &Session| node(s, r).appearance.fill_paint();
+    let m = [0.0, 2.0, -2.0, 0.0, 5.0, 7.0];
+    let placed = Paint::Pattern { pattern: "Dots".into(), xf: Affine::new(m) };
+    s.execute("paint.setFill", &json!({"ids": [r.0], "pattern": "Dots", "patternMatrix": m})).unwrap();
+    assert_eq!(fill(&s), placed);
+    // The swatch keeps the placement; the pattern without a matrix goes back to the identity.
+    s.execute("paint.setFill", &json!({"ids": [r.0], "swatch": "Dots"})).unwrap();
+    assert_eq!(fill(&s), placed);
+    s.execute("paint.setFill", &json!({"ids": [r.0], "pattern": "Dots"})).unwrap();
+    assert_eq!(fill(&s), pattern_paint("Dots"));
+    let matrix = "`patternMatrix` must be [a, b, c, d, e, f], the numbers of a transformation that can be undone";
+    let paint = |p: Value| {
+        let mut p = p;
+        p["ids"] = json!([r.0]);
+        ("paint.setFill", p)
+    };
+    let cases = [
+        (json!({"pattern": 5}), "`pattern` must be a string"),
+        (json!({"pattern": "Missing"}), "no pattern `Missing`"),
+        (json!({"pattern": "Dots", "swatch": "Dots"}), "give `swatch` or `pattern`, not both"),
+        (json!({"patternMatrix": m, "color": "#ff0000"}), "`patternMatrix` goes with a `pattern`"),
+        (json!({"pattern": "Dots", "patternMatrix": [1, 0, 0, 1, 0]}), matrix),
+        (json!({"pattern": "Dots", "patternMatrix": [1, 1, 1, 1, 0, 0]}), matrix),
+        (json!({"pattern": "Dots", "patternMatrix": "identity"}), matrix),
+        (json!({"pattern": "Dots", "patternMatrix": null}), matrix),
+    ];
+    let before = node(&s, r).appearance;
+    for (p, part) in cases {
+        let (id, p) = paint(p);
+        let e = s.execute(id, &p).unwrap_err().to_string();
+        assert!(e.contains(part), "{p}: {e}");
+    }
+    assert!(node(&s, r).appearance == before, "a refused paint changes nothing");
+}
+
 /// Puts paints of pattern `name` where the layers do not reach: a symbol definition, another
 /// pattern's tile, a graphic style, a character style, a type run, a color group's swatch and the
 /// fill new art takes.

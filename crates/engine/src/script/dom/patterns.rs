@@ -1,0 +1,124 @@
+//! The pattern colors of the script object model, as the help pages
+//! <https://ai-scripting.docsforadobe.dev/jsobjref/Patterns/>,
+//! <https://ai-scripting.docsforadobe.dev/jsobjref/Pattern/> and
+//! <https://ai-scripting.docsforadobe.dev/jsobjref/PatternColor/> describe them. The `resources`
+//! module lists, adds, renames and removes the patterns themselves.
+//!
+//! VectorCraft's own rules, which the help pages do not state:
+//! - A `Pattern` is a pattern of the document, listed in the order the document holds them, with or
+//!   without a swatch. `patterns.add()` makes one with no art and a swatch of the same name. Renaming
+//!   a `Pattern` renames its swatches of that name, and renaming a swatch does not rename its pattern.
+//!   Removing a `Pattern` removes its swatches, and what it paints is left with no paint. A pattern
+//!   that is being edited cannot be removed.
+//! - The `matrix` of a `PatternColor` holds the whole placement of the pattern: the transformation
+//!   from where its art was drawn to where the paint draws it, in script coordinates with Y up and
+//!   the script's document origin, whatever `app.coordinateSystem` is. Left out, it is the identity.
+//!   A matrix that cannot be undone throws.
+//! - `reflect`, `reflectAngle`, `rotation`, `scaleFactor`, `shearAngle`, `shearAxis`, `shiftAngle`
+//!   and `shiftDistance` always read as `false`, 0 and `[100, 100]`. Any other value given to one
+//!   throws an error that says to use `matrix`.
+//! - The `pattern` of a `PatternColor` read from a path or a swatch is null when the document does
+//!   not have the pattern; one read from text or from the default colors of a document is always
+//!   null, and has no `matrix`. Assigning a `PatternColor` whose `pattern` is null or was never given
+//!   throws.
+//! - A swatch holds its pattern without a placement, so `Swatch.color` keeps the `pattern` of the
+//!   color and not its `matrix`.
+
+use craft_geom::{Affine, Point};
+use serde_json::{Value, json};
+use vectorcraft_color::Paint;
+use vectorcraft_js::{Data, HostError};
+
+use super::matrix::{self, IDENTITY, Matrix};
+use super::transform::on_page;
+use super::{Coords, Doc, Host, colors, frame, num, text, with_doc};
+
+/// The result of a function that can throw.
+type Outcome<T> = std::result::Result<T, HostError>;
+
+/// The members of a `PatternColor` that place the pattern next to its `matrix`, each with the only
+/// value it has.
+fn fixed_members() -> [(&'static str, Data); 8] {
+    [
+        ("reflect", Data::Bool(false)),
+        ("reflectAngle", num(0.0)),
+        ("rotation", num(0.0)),
+        ("scaleFactor", Data::Array(vec![num(100.0), num(100.0)])),
+        ("shearAngle", num(0.0)),
+        ("shearAxis", num(0.0)),
+        ("shiftAngle", num(0.0)),
+        ("shiftDistance", num(0.0)),
+    ]
+}
+
+/// A `PatternColor` of `pattern`, left out when it is `None`, placed by `m`.
+fn pattern_color(pattern: Option<Data>, m: Matrix) -> Outcome<Data> {
+    let mut items = vec![("typename".to_string(), text("PatternColor"))];
+    items.extend(pattern.map(|p| ("pattern".to_string(), p)));
+    items.push(("matrix".into(), matrix::record(m)?));
+    items.extend(fixed_members().map(|(k, v)| (k.to_string(), v)));
+    Ok(Data::Object(items))
+}
+
+/// `new PatternColor()`: a color with no pattern yet.
+pub(super) fn new_color() -> Outcome<Data> {
+    pattern_color(None, IDENTITY)
+}
+
+/// The script's document origin, the bottom-left corner of the first artboard, on the page of `doc`.
+fn origin(h: &Host, doc: Doc) -> Outcome<Point> {
+    with_doc(h, doc, |_, st| frame(st).map(|f| f.to_document(Coords::Document, [0.0, 0.0])))
+}
+
+/// The transformation `xf` of the page (Y down) as a matrix (Y up) about `o`, which [`on_page`]
+/// turns back.
+fn in_script(xf: Affine, o: Point) -> Matrix {
+    let [a, b, c, d, e, f] = xf.as_coeffs();
+    if [a, b, c, d] == [1.0, 0.0, 0.0, 1.0] {
+        return [1.0, 0.0, 0.0, 1.0, e, 0.0 - f];
+    }
+    let at = xf * o;
+    [a, 0.0 - b, 0.0 - c, d, at.x - o.x, o.y - at.y]
+}
+
+/// The `PatternColor` that reading a paint of `pattern` (a `Pattern`, or null) placed by `xf` in
+/// `doc` gives.
+pub(super) fn read_color(h: &Host, doc: Doc, pattern: Data, xf: Affine) -> Outcome<Data> {
+    pattern_color(Some(pattern), in_script(xf, origin(h, doc)?))
+}
+
+/// The `pattern` and the `matrix` of `d` when it is a `PatternColor`, else `None`. Another placement
+/// member with a value of its own throws, and so does a matrix that cannot be undone.
+pub(super) fn parts(d: &Data) -> Outcome<Option<(&Data, Matrix)>> {
+    let Some(o) = colors::color_of(d, "PatternColor") else { return Ok(None) };
+    for (key, only) in fixed_members() {
+        let given = colors::property(o, key);
+        if !matches!(given, Data::Undefined) && *given != only {
+            return Err(HostError::Error(format!("PatternColor.{key} is not available yet; place the pattern with PatternColor.matrix")));
+        }
+    }
+    let m = match colors::property(o, "matrix") {
+        Data::Undefined => IDENTITY,
+        d => matrix::matrix(d, "PatternColor.matrix")?,
+    };
+    if !on_page(m, Point::ORIGIN).determinant().is_normal() {
+        return Err(HostError::Error("PatternColor.matrix cannot be undone: its determinant is 0 or out of range".into()));
+    }
+    Ok(Some((colors::property(o, "pattern"), m)))
+}
+
+/// The params `paint.setFill` and `paint.setStroke` take to paint with the pattern `name` of `doc`
+/// placed by `m`, or `None` when the paint `now` is that already.
+pub(super) fn paint_params(h: &Host, doc: Doc, name: &str, m: Matrix, now: &Paint) -> Outcome<Option<Value>> {
+    let o = origin(h, doc)?;
+    let to = on_page(m, o);
+    if matches!(now, Paint::Pattern { pattern, xf } if pattern == name && (*xf == to || in_script(*xf, o) == m)) {
+        return Ok(None);
+    }
+    Ok(Some(placed(name, to)))
+}
+
+/// The pattern `name` placed by `xf`, as `paint.setFill` and `paint.setStroke` take it.
+pub(super) fn placed(name: &str, xf: Affine) -> Value {
+    json!({"pattern": name, "patternMatrix": xf.as_coeffs()})
+}

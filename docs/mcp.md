@@ -1590,7 +1590,15 @@ that is not a list, and changes nothing; it does not act on the other entries. T
 the entry's index (from 0) and its value: "`ids` entry 1 is true, not a non-negative integer object id".
 
 Paint values (`fill`, `stroke`) accept `"#rrggbb"`, `"none"`, `[r,g,b]` (0..1), `{"c","m","y","k"}`, `{"gray"}`,
-or a full `paint.setFill` params object (`{"gradient": …}`, `{"swatch": "name"}`).
+or a full `paint.setFill` params object (`{"gradient": …}`, `{"swatch": "name"}`, `{"pattern": "name"}`).
+In `paint.setFill` and `paint.setStroke`, `pattern` names a pattern of the document, also one without a swatch, and
+`patternMatrix` places it: the six numbers `[a, b, c, d, e, f]` that take the pattern's own coordinates to document
+coordinates, the identity when it is left out. For an object selected in a symbol instance, the matrix goes to the
+symbol's own coordinates, and a graph that draws its labels again places the pattern from each label's own origin; both
+are VectorCraft's own rules. A `pattern` that the document does not have, one next to a `swatch`, a
+`patternMatrix` without a `pattern`, and a matrix that is not six finite numbers or that cannot be undone are errors,
+and nothing changes. `swatch.new` and `swatch.edit` refuse `patternMatrix`, since a swatch holds a pattern without a
+placement. A pattern `swatch` keeps the placement of a pattern paint it replaces.
 A color read this way (a fill or stroke color, a swatch's, an artboard's or new type's color, and the other colors
 commands read in these forms) that is given as a hex color with an alpha part (`#rrggbbaa` or `#rgba`, with or without
 the `#`) is an error and changes nothing, as VectorCraft's own rule. So is a color with a component too large to store
@@ -5615,10 +5623,18 @@ through `$`:
   color was never given one. The `gradient` of a `GradientColor` read from a path names the gradient swatch the path was painted with,
   and is null when the document does not have it; a gradient on text and in a document's default colors always reads with a null `gradient`.
   Assigning a color whose `gradient` is null throws an error. The angle, origin, length and matrix of a `GradientColor`
-  are not read or written, and a path that draws the gradient already keeps it at the angle and place it has. Assigning a `PatternColor` throws an error that says it is not available yet. `filled = true` on a path without a fill gives it the fill new
+  are not read or written, and a path that draws the gradient already keeps it at the angle and place it has. Assigning a `PatternColor`
+  (https://ai-scripting.docsforadobe.dev/jsobjref/PatternColor/) paints the fill or stroke with its `pattern`, a `Pattern` of the path's
+  document, placed by its `matrix`, a `Matrix` such as `app.getScaleMatrix` makes. VectorCraft's own rules: the `matrix` holds the whole
+  placement, from where the pattern's art was drawn to where the paint draws it, with Y up from the bottom-left corner of the first
+  artboard whatever `app.coordinateSystem` is, and is the identity when it is left out. A `matrix` that cannot be undone throws, and
+  so does a `pattern` that is null or was never given. `reflect`, `reflectAngle`, `rotation`, `scaleFactor`, `shearAngle`, `shearAxis`, `shiftAngle` and
+  `shiftDistance` read as `false`, 0 and `[100, 100]`, and any other value given to one throws an error that says to use `matrix`.
+  The `pattern` of a color read from a path is null when the document does not have the pattern; a pattern on text and in a document's
+  default colors always reads with a null `pattern` and no `matrix`. `filled = true` on a path without a fill gives it the fill new
   art gets (a color, gradient or pattern), or black when new art has none, and `stroked = true` does the same with the
   stroke. A copied solid new-art color keeps its color model. A new-art gradient goes on the bounds of the path, or of the compound path or compound shape whose paint
-  it shows, and a new-art pattern with a placement of its own, or one missing from the document, throws an error.
+  it shows, a new-art pattern goes where new art places it, and one missing from the document throws an error.
   `fillOverprint` and `strokeOverprint` read and change the top fill or stroke only. Sizes and
   radii are finite and not negative, `sides` is a whole number from 3 to 1000, `points` one from 2 to 1000,
   `strokeWidth` 0 to 1000 points (a `changeLineWidths` that would scale it past 1000 throws), `strokeDashes` at most
@@ -5653,19 +5669,21 @@ through `$`:
   a default throws an error, since new art then takes that object's appearance. `scaleFactor`
   (https://www.indesignjs.de/indesignapi/illustrator/illustrator.d.ts lists it as read-only) is always 1, since
   VectorCraft draws every document at its own size; after an assignment it still reads 1.
-- A `Document` also has `swatches`, `spots`, `gradients`, `swatchGroups`, `symbols`, `symbolItems`, `graphicStyles` and `brushes`
+- A `Document` also has `swatches`, `spots`, `gradients`, `patterns`, `swatchGroups`, `symbols`, `symbolItems`, `graphicStyles` and `brushes`
   (https://ai-scripting.docsforadobe.dev/jsobjref/Swatches/, https://ai-scripting.docsforadobe.dev/jsobjref/Spots/,
-  https://ai-scripting.docsforadobe.dev/jsobjref/Gradients/,
+  https://ai-scripting.docsforadobe.dev/jsobjref/Gradients/, https://ai-scripting.docsforadobe.dev/jsobjref/Patterns/,
   https://ai-scripting.docsforadobe.dev/jsobjref/SwatchGroups/, https://ai-scripting.docsforadobe.dev/jsobjref/Symbols/,
   https://ai-scripting.docsforadobe.dev/jsobjref/SymbolItems/, https://ai-scripting.docsforadobe.dev/jsobjref/GraphicStyles/
   and https://ai-scripting.docsforadobe.dev/jsobjref/Brushes/). Each has `length`, `parent`, `[i]`, `index(key)` and
   `getByName(name)`; all but `brushes` have `removeAll()`. `swatches.add()`, `spots.add()` and `gradients.add()` run `swatch.new`,
-  `swatchGroups.add()` runs `swatch.newGroup`, `symbols.add(sourceArt, registrationPoint?)` runs `symbol.new` with
+  `patterns.add()` runs `pattern.new`, `swatchGroups.add()` runs `swatch.newGroup`, `symbols.add(sourceArt, registrationPoint?)` runs `symbol.new` with
   `keepArt: true` (the default point is `SymbolRegistrationPoint.SYMBOLCENTERPOINT`), and `symbolItems.add(symbol)`
   runs `symbol.place`. `swatches.getSelected()` throws that it is not available yet. A `Swatch` (https://ai-scripting.docsforadobe.dev/jsobjref/Swatch/)
   has `name` and `color` (`swatch.edit`) and `remove()` (`swatch.delete`); the `color` of a spot swatch or of Registration reads as a
   `SpotColor` with its `spot` and a `tint` of 100, and a tint of a spot as that `spot` at its `tint`;
-  the `color` of a gradient swatch reads as a `GradientColor` with its `gradient`. `Swatch.color` also takes a `SpotColor` and a `GradientColor`.
+  the `color` of a gradient swatch reads as a `GradientColor` with its `gradient`, and that of a pattern swatch as a
+  `PatternColor` with its `pattern`. `Swatch.color` also takes a `SpotColor`, a `GradientColor` and a `PatternColor`. A
+  `Pattern` (https://ai-scripting.docsforadobe.dev/jsobjref/Pattern/) has `name` (`pattern.options`) and `remove()` (`pattern.delete`).
   A `Gradient` (https://ai-scripting.docsforadobe.dev/jsobjref/Gradient/) has `name`, `type` (`GradientType.LINEAR` or `GradientType.RADIAL`),
   `gradientStops` and `remove()`. `gradientStops` (https://ai-scripting.docsforadobe.dev/jsobjref/GradientStops/) is a collection like the others,
   with `add()`, and a `GradientStop` (https://ai-scripting.docsforadobe.dev/jsobjref/GradientStop/) has `color`, `rampPoint` (0 to 100),
@@ -5700,7 +5718,13 @@ through `$`:
   tint swatch linked to that spot, also at a `tint` of 100, and a spot swatch refuses a tint of itself. A
   `GradientColor` gives the swatch a copy of its gradient, and a swatch in a color group refuses one. Any color
   assigned to a swatch that holds a tint, a gradient or a pattern replaces it, and art linked to a spot or global
-  swatch that takes another kind of color keeps its color, unlinked. `Spot.color` takes neither of the two.
+  swatch that takes another kind of color keeps its color, unlinked. A `PatternColor` gives the swatch its `pattern`; a
+  swatch holds a pattern without a placement, so the `matrix` is not kept, and a swatch in a color group refuses one.
+  `Spot.color` takes none of the three. `patterns` lists the document's patterns, with or without a swatch.
+  `patterns.add()` makes a pattern with no art and a 10 × 10 pt tile, and a swatch of the same name; `object.pattern.replaceArt`
+  gives it art. Renaming a `Pattern` renames its swatch of that name, and renaming a `Swatch` does not rename its
+  pattern. `Pattern.remove()` and `patterns.removeAll()` delete the patterns with their swatches and leave what they
+  painted with no paint, and throw with nothing changed when one of the patterns is being edited.
   A `Gradient` is a gradient swatch and shares its name with the `Swatch`; a new one is linear, from white to black.
   Changing a `Gradient` changes its swatch, and art painted with it keeps the gradient it was given until it is
   assigned again. `type` reads `undefined` for a conic, diamond, freeform or contour gradient, and assigning it keeps
@@ -5721,11 +5745,10 @@ through `$`:
   A name is 1 to 1,024 bytes, not blank, with no control characters, and a name a
   swatch, spot or color group already has throws for any of the three. Renaming a resource through these objects keeps
   the object. After it is removed, renamed or deleted with `vc.run`, removed by `app.undo()` or `app.redo()`, or its
-  document is reverted, every member throws `Stale Swatch` (`Stale Spot`, `Stale Gradient`, `Stale SwatchGroup`, `Stale Symbol`,
+  document is reverted, every member throws `Stale Swatch` (`Stale Spot`, `Stale Gradient`, `Stale SwatchGroup`, `Stale Pattern`, `Stale Symbol`,
   `Stale GraphicStyle`, `Stale Brush`), also when a later resource takes its name. A run holds at most 100,000 of
   these objects, and a call that would make one more throws with nothing changed. An object of
-  another document throws `Cross-document placement is not available`. `Document.patterns` and assigning a
-  `PatternColor` are not available yet.
+  another document throws `Cross-document placement is not available`.
 - `Document.textFrames` (https://ai-scripting.docsforadobe.dev/jsobjref/TextFrameItems/) lists the document's type
   objects topmost first, as `pageItems` lists them, those inside groups included, with `length`, `[i]`, `index(key)`, `getByName(name)` and
   `removeAll()`. `add()` makes empty point type at the origin and `pointText(anchor, orientation?)` at `anchor`, both
@@ -11119,12 +11142,15 @@ In pattern editing mode the tile edge (`pattern.options {showTileEdge}`) and the
 `patternTileEdgeColor`. There `object.exitIsolation` (the Exit Isolation Mode item of the canvas context menu and of the
 Layers panel menu) saves the tile art into the pattern and leaves the mode, as `object.pattern.done` does.
 
-`object.pattern.make {name?}`, `object.pattern.saveCopy {name?}` and `pattern.options {newName?}` trim the white space
-around the name they are given. The first two number a name that a pattern, a swatch or a color group has ("Dots 2"),
+`pattern.new {name?}` makes a pattern with no art, a 10 × 10 pt grid tile and a swatch, as one undo step, and returns its
+`name`. It draws nothing until `object.pattern.replaceArt` or `object.pattern.edit` gives it art.
+
+`object.pattern.make {name?}`, `object.pattern.saveCopy {name?}`, `pattern.new {name?}` and `pattern.options {newName?}` trim the white space
+around the name they are given. The first three number a name that a pattern, a swatch or a color group has ("Dots 2"),
 and `pattern.options` refuses a name that another pattern, a swatch or a color group has. It takes a name that only the
 pattern's own swatches have (a name Swatch Options gave the pattern's swatch, for example) when none of them still has
 the old name. A rename gives the new name to the pattern's swatches that had the old one; any other swatch that has the
-old name keeps it. A blank name gives "New Pattern N" in `object.pattern.make` and "`<pattern>` copy" in
+old name keeps it. A blank name gives "New Pattern N" in `object.pattern.make` and `pattern.new` and "`<pattern>` copy" in
 `object.pattern.saveCopy`, and `pattern.options` keeps the name.
 
 `object.pattern.cancel {}` leaves pattern editing mode and discards the changes. For a pattern that `object.pattern.make`
@@ -11135,10 +11161,10 @@ styles and brush art, and in the fill, stroke and appearance new art takes. A pa
 For an existing pattern, Cancel puts the definition back as it was when editing started; when `pattern.options` renamed
 it during the edit, the old name comes back with its swatches and paints, unless another pattern, swatch or color group
 has taken that name. `pattern.delete {name}` clears the paints of the pattern in the same places and returns
-`{unpainted}`, the number of document paints it cleared. A `pattern.options` rename renames the paints in the same
+`{unpainted}`, the number of document paints it cleared; `names: [..]` deletes several patterns in one undo step. A `pattern.options` rename renames the paints in the same
 places. Undo and Redo restore the fill, stroke and appearance new art takes with the document.
 
-The pattern commands (`object.pattern.make`, `object.pattern.edit`, `object.pattern.saveCopy`, `pattern.options`,
+The pattern commands (`object.pattern.make`, `object.pattern.edit`, `object.pattern.saveCopy`, `pattern.new`, `pattern.options`,
 `pattern.delete`) and the Repeat commands (`object.repeat.radial`, `object.repeat.grid`, `object.repeat.mirror`,
 `object.repeat.options`) reject a param of the wrong type, such as `"instances": "8"`, `"edit": "false"` or
 `"tileType": 2`, and change nothing. `pattern.options` also rejects an `overlap` that is not an object, and an
@@ -11155,7 +11181,7 @@ Pattern Options panel passes its Constrain Width and Height Proportions link), a
 proportion and a `height` given alone changes the width; with both given, the width wins, as in `object.setBounds`.
 Without a `name`, `object.pattern.edit` edits the pattern that fills or strokes a selected object, and
 `pattern.options` changes the pattern being edited; each returns an error when there is no such pattern.
-`pattern.delete` requires `name`.
+`pattern.delete` requires `name` or `names`, and deletes nothing when one of them is no pattern or is being edited.
 `object.pattern.make`, `object.pattern.replaceArt`, `object.repeat.radial`, `object.repeat.grid` and
 `object.repeat.mirror` return the error "no such object id N", and change nothing, when an `ids` entry names no object,
 even when the other entries name objects.
@@ -11449,7 +11475,8 @@ art of pattern `name`, as one undo step, and returns `{name}`. The pattern keeps
 place, and its options. When the backmost object of the art is a rectangle with no fill and no stroke (or the backmost
 member of one selected group, as `pattern.placeArt` places it), that rectangle becomes the tile and is left out of the
 tile art, and the group's members become the art. Otherwise the tile keeps its size and moves by as much as the top-left
-corner of the art's bounds moved from the old tile art's, so art drawn anywhere on the canvas stays in its tile. With
+corner of the art's bounds moved from the old tile art's, so art drawn anywhere on the canvas stays in its tile. A pattern that
+has no art and still has the tile `pattern.new` gives takes the bounds of the art as its tile. With
 `sizeTileToArt` on, the tile is sized to the new art plus `hSpacing` and `vSpacing`. Fills and strokes name the pattern,
 so every object painted with it draws the new tile. The art stays on the canvas, selected as it was. Art and a tile that
 match the pattern's already record no undo step. A rectangle alone leaves no art and is refused. The command is off while a

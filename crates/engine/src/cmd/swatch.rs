@@ -276,6 +276,9 @@ fn swatch_paint(s: &Session, p: &Value, source: &Value, now: Option<&Paint>, cmd
     let tint = super::paint::tint_param(source, cmd)?;
     if let Some(v) = source.get("pattern").filter(|v| !v.is_null()) {
         let name = v.as_str().ok_or_else(|| bad(cmd, "`pattern` must be a string"))?;
+        if super::given(source, "patternMatrix").is_some() {
+            return Err(bad(cmd, "a swatch keeps no placement: give `patternMatrix` to paint.setFill or paint.setStroke"));
+        }
         return match s.doc()?.doc.pattern(name) {
             Some(_) if tint.is_some() => Err(bad(cmd, "`tint` needs a global or spot colour")),
             Some(_) => Ok(Some(pattern_paint(name))),

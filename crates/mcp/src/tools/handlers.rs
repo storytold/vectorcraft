@@ -35,7 +35,7 @@ fn paint_params(v: &Value) -> Result<Value, String> {
         Value::Null => json!({"none": true}),
         Value::String(s) if s.eq_ignore_ascii_case("none") => json!({"none": true}),
         Value::String(_) | Value::Array(_) => json!({"color": v}),
-        Value::Object(o) if ["color", "none", "swatch", "gradient"].iter().any(|k| o.contains_key(*k)) => v.clone(),
+        Value::Object(o) if ["color", "none", "swatch", "pattern", "gradient"].iter().any(|k| o.contains_key(*k)) => v.clone(),
         Value::Object(_) => json!({"color": v}),
         other => return Err(format!("unsupported paint value {other}")),
     })

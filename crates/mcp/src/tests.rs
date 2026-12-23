@@ -750,6 +750,21 @@ fn inspect_document_reports_the_paint_of_type() {
     assert_eq!((t["fill"].as_str(), t["stroke"].as_str(), t["strokeWidth"].as_f64()), (Some("#0000ff"), Some("#00ff00"), Some(3.0)), "{t}");
 }
 
+/// A paint object that names a `pattern` goes to paint.setFill as it is, and is not read as a color.
+#[test]
+fn set_paint_takes_a_pattern() {
+    let mut s = server();
+    let r = call(&mut s, 2, "run_command", json!({"command": "pattern.new", "params": {"name": "Dots"}}));
+    assert_eq!(r["isError"], false, "{r}");
+    let r = call(&mut s, 3, "draw_shape", json!({"shape": "rectangle", "x": 0, "y": 0, "width": 10, "height": 10}));
+    let id = serde_json::from_str::<Value>(&text_of(&r)).unwrap()["id"].clone();
+    let r = call(&mut s, 4, "set_paint", json!({"fill": {"pattern": "Dots"}, "ids": [id]}));
+    assert_eq!(r["isError"], false, "{r}");
+    let r = call(&mut s, 5, "set_paint", json!({"fill": {"pattern": "Missing"}, "ids": [id]}));
+    assert_eq!(r["isError"], true, "{r}");
+    assert!(text_of(&r).contains("no pattern `Missing`"), "{r}");
+}
+
 /// set_paint says how many objects it painted, and says so when it only set the paint for new art.
 #[test]
 fn set_paint_reports_how_many_objects_it_painted() {
