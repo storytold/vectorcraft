@@ -973,23 +973,28 @@ impl Writer<'_> {
                 // Its box in the filter's user space: in a turned or skewed one, the box of the
                 // object's geometry turned into it, grown by what its strokes and other paint add
                 // around it in the document: a square that far to each side, as it measures in
-                // user space along each axis (a miter corner reaches that far along both).
+                // user space along each axis (a miter corner reaches that far along both). What type
+                // paints past its box is measured where it is, in user space.
                 let symbols = self.symbol_lookup.unmeasured();
                 let mut left = MAX_BOX_OBJECTS;
-                let visual = if sf.measured() { box_with_type(&symbols, &input, &mut left) } else { input.visual_bounds_with(&symbols) };
-                let visual = visual.unwrap_or_default();
                 let user_box = if sf.moves_only() {
-                    visual - sf.origin()
+                    let visual = if sf.measured() { box_with_type(&symbols, &input, None, &mut left) } else { input.visual_bounds_with(&symbols) };
+                    visual.unwrap_or_default() - sf.origin()
                 } else {
+                    let visual = input.visual_bounds_with(&symbols).unwrap_or_default();
                     let geometric = input.geometric_bounds_with(&symbols).unwrap_or(visual);
                     let margin = [geometric.x0 - visual.x0, geometric.y0 - visual.y0, visual.x1 - geometric.x1, visual.y1 - geometric.y1]
                         .into_iter()
                         .fold(0.0, f64::max);
                     let to_user = sf.to_doc().inverse();
+                    let type_box = (sf.measured() && vectorcraft_effects::type_reach_within(&symbols, &input) > 0.0)
+                        .then(|| box_with_type(&symbols, &input, Some((to_user, false)), &mut left))
+                        .flatten();
                     input.transform(to_user, false);
                     let [a, b, c, d, _, _] = to_user.as_coeffs();
                     let turned = input.geometric_bounds_with(&symbols).unwrap_or_default();
-                    turned.inflate(margin * (a.abs() + c.abs()), margin * (b.abs() + d.abs()))
+                    let painted = turned.inflate(margin * (a.abs() + c.abs()), margin * (b.abs() + d.abs()));
+                    type_box.map_or(painted, |b| painted.union(b))
                 };
                 let def = sf.written_xml(user_box).and_then(|xml| vectorcraft_effects::svg_filter::with_id(&xml, &fid));
                 if let Some(def) = &def {
@@ -1186,23 +1191,32 @@ const MAX_BOX_OBJECTS: usize = 65_536;
 /// clipping path counts. `left` is how many more objects symbol instances and live objects, those
 /// nested in them included, may expand to. The boxes of the first one that needs more and of all
 /// after it grow by the conservative reach instead. Type itself uses none of them.
-fn box_with_type(symbols: &SymbolBoxes, n: &Node, left: &mut usize) -> Option<Rect> {
+///
+/// With `to`, the box in the space its map takes the document to, and only of the objects that hold
+/// type painting past its box. The flag in `to` says that `n` is the outlines of such an object,
+/// which count whole.
+fn box_with_type(symbols: &SymbolBoxes, n: &Node, to: Option<(Affine, bool)>, left: &mut usize) -> Option<Rect> {
     use vectorcraft_doc::live::{is_live, with_placement_work};
     let visual = n.visual_bounds_with(symbols);
     let reach = vectorcraft_effects::type_reach_within(symbols, n);
     if reach == 0.0 {
-        return visual;
+        return match to {
+            None => visual,
+            Some((_, false)) => None,
+            Some((to, true)) => painted_box_in(symbols, n, to),
+        };
     }
+    let base = if to.is_some() { None } else { visual };
     let members = match &n.kind {
         NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => children.iter().take(1).collect(),
         NodeKind::Group { .. } | NodeKind::Layer { .. } => n.drawn_children().collect(),
         _ => vec![],
     };
     if !members.is_empty() {
-        return members.into_iter().fold(visual, |b, c| craft_geom::union_opt(b, box_with_type(symbols, c, left)));
+        return members.into_iter().fold(base, |b, c| craft_geom::union_opt(b, box_with_type(symbols, c, to, left)));
     }
     let drawn = if matches!(&n.kind, NodeKind::SymbolInstance { .. }) || is_live(n) {
-        let grown = visual.map(|b| b.inflate(reach, reach));
+        let grown = visual.map(|b| b.inflate(reach, reach)).map(|b| to.map_or(b, |(to, _)| to.transform_rect_bbox(b)));
         if *left == 0 {
             return grown;
         }
@@ -1221,7 +1235,26 @@ fn box_with_type(symbols: &SymbolBoxes, n: &Node, left: &mut usize) -> Option<Re
         outlined(symbols, n)
     };
     // The outlines keep the symbol instances nested in the art, which can hold type as well.
-    craft_geom::union_opt(visual, drawn.and_then(|d| box_with_type(symbols, &d, left)))
+    craft_geom::union_opt(base, drawn.and_then(|d| box_with_type(symbols, &d, to.map(|(to, _)| (to, true)), left)))
+}
+
+/// The visual box of `n` in the space `to` maps the document to: of each path in `n`, the part of its
+/// visual box in the document that its paint can reach from its geometry in that space.
+fn painted_box_in(symbols: &SymbolBoxes, n: &Node, to: Affine) -> Option<Rect> {
+    match &n.kind {
+        NodeKind::Group { clip: false, .. } | NodeKind::Layer { clip: false, .. } => {
+            n.drawn_children().fold(None, |b, c| craft_geom::union_opt(b, painted_box_in(symbols, c, to)))
+        }
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => {
+            let painted = to.transform_rect_bbox(n.visual_bounds_with(symbols)?);
+            let mut placed = n.clone();
+            placed.transform(to, false);
+            let ([a, b, c, d, _, _], o) = (to.as_coeffs(), n.appearance.outset());
+            let near = placed.geometric_bounds_with(symbols)?.inflate(o * a.hypot(c), o * b.hypot(d));
+            Some(painted.intersect(near))
+        }
+        _ => n.visual_bounds_with(symbols).map(|b| to.transform_rect_bbox(b)),
+    }
 }
 
 /// `n` as its outlines ([`vectorcraft_effects::outline_art`]). In bounded placement
@@ -1309,7 +1342,7 @@ mod box_with_type_tests {
             let reach = vectorcraft_effects::type_reach_within(&symbols, n);
             let grown = visual.inflate(reach, reach);
             let mut left = LIMIT;
-            let measured = box_with_type(&symbols, n, &mut left).unwrap();
+            let measured = box_with_type(&symbols, n, None, &mut left).unwrap();
             assert!(if fits { (1..LIMIT).contains(&left) } else { left == 0 }, "{what}: {left} left");
             // The spikes reach past the visual box, but not as far as the reach allows for.
             assert!(measured.x1 > visual.x1, "{what}: {measured:?} in {visual:?}");

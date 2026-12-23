@@ -65,6 +65,18 @@ fn blend_type_reach(n: &Node) -> f64 {
     if stroked { (weight * factor + contour) * stretch * std::f64::consts::SQRT_2 } else { 0.0 }
 }
 
+/// `reach`, how far type can paint past the flat box of symbol instance `n`, as the perspective of
+/// `n` draws it: how far the grown box, drawn in perspective, passes the box itself, and at least
+/// `reach`, as strokes keep their weight in perspective. `reach` for an instance that is not in
+/// perspective, and when the perspective sends a corner of either box to infinity.
+fn reach_in_perspective(symbols: &SymbolBoxes, n: &Node, reach: f64) -> f64 {
+    let Some(h) = n.projection().filter(|_| reach > 0.0) else { return reach };
+    let mut flat = n.clone();
+    flat.extras_mut().perspective = None;
+    let drawn = flat.geometric_bounds_with(symbols).and_then(|b| Some((h.map_rect_bbox(b.inflate(reach, reach))?, h.map_rect_bbox(b)?)));
+    drawn.map_or(reach, |(grown, own)| past_box(Some(grown), Some(own)).max(reach))
+}
+
 /// How far type in `n` can paint past its own geometric bounds when it, or its characters without
 /// its own or its type path's fills and strokes, paint past its visual bounds ([`type_reach_past`]),
 /// else 0. The reach of type in symbol art is cached per symbol, enlarged to include type changed
@@ -126,7 +138,8 @@ fn placed_type_reach_inner(symbols: &SymbolBoxes, n: &Node, projected: Projected
             };
             let [a, b, c, d, _, _] = xf.as_coeffs();
             let keeps_axes = (b == 0.0 && c == 0.0) || (a == 0.0 && d == 0.0);
-            reach * symbols.placed_stretch(symbol, *xf) * if keeps_axes { 1.0 } else { std::f64::consts::SQRT_2 }
+            let reach = reach * symbols.placed_stretch(symbol, *xf) * if keeps_axes { 1.0 } else { std::f64::consts::SQRT_2 };
+            reach_in_perspective(symbols, n, reach)
         }
         NodeKind::Repeat(r) => {
             let count_paint = count_paint || matches!(&r.kind, RepeatKind::Repeater(_));
