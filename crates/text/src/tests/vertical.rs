@@ -2176,9 +2176,9 @@ fn vertical_optical_to_auto_keeps_the_fonts_pair() {
     assert_eq!(positions(&mixed), expected, "vertical Optical keeps the A-V font pair across the style boundary");
 }
 
-/// #14335: Scale Text Attributes keeps the look of vertical type. An uneven stretch, which is along
-/// the letters on their side and across the upright marks, stays on the object: it used to go into
-/// the Horizontal Scale, which stretched the letters the other way.
+/// #14335: Scale Text Attributes keeps the look of vertical type. An uneven stretch, which changes the
+/// height of the letters on their side and the width of the upright marks, stays on the object: it
+/// used to go into the Horizontal Scale, which stretched the letters the other way.
 #[test]
 fn scale_text_attributes_keeps_a_stretch_on_vertical_type() {
     let on_page = |t: &TextObject| {
