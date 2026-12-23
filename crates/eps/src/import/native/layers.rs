@@ -681,10 +681,11 @@ impl AiLayers {
     /// The layers without the PDF part, and the notes on them, when they waited on it only for their
     /// envelopes of type or the pictures of their linked files ([`ai_layers_alone`]): what they open
     /// as when it can't be imported. The envelopes keep their drawn art and the images their previews.
-    pub fn open_alone(self) -> Option<(Document, Vec<String>)> {
+    /// Type in fonts that aren't available is set in those `fonts` keeps for it.
+    pub fn open_alone(self, fonts: Option<&PageFonts>) -> Option<(Document, Vec<String>)> {
         let Self { data, structure, alone, mut text, .. } = self;
         let (data, structure, pages) = (data.ok()?, structure?.ok()?, alone?);
-        build_without_page(structure, &data, &pages.pages, pages.unit, &mut text, None).ok()?.ok()
+        build_without_page(structure, &data, &pages.pages, pages.unit, &mut text, fonts).ok()?.ok()
     }
 
     /// Keep the original PDF frame available when the output is cropped to painted bounds.

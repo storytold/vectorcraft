@@ -2222,9 +2222,14 @@ fn ai_area_type_fits_its_original_frame_in_the_embedded_font() {
         .join(" ");
     let frame = format!("<< /0 << /0 [ 0 0 ] /1 << /0 [ {segments} ] >> /2 << /0 1 >> >> >>");
     let private = typed_document_in_frame("Zyxwvu-Serif", &frame);
-    let file = built_carried_font_ai(CARRIED_FONT_TEXT, Some([0.0, 0.0, 100.0, 100.0]), &private, &['H', 'i']);
-    let height = |options: LoadOptions| {
-        let opened = load_with("short.ai", &file, &options).unwrap();
+    // The same with a missing linked file off the artboard, whose layers wait on the PDF part.
+    let place = "%AI5_BeginPlace\n%%FileType: 1\n[0.1 0 0 -0.1 -509.15 904.15] 8091.5 8241.5 8691.5 8541.5 4 4 0\n(/no/such/folder/photo.png)`\n\
+         %AI26_BeginPlacedObjectPreview\n2 1 8 32 17 \x7f\x10\x10\x60\x7f\x10\x10\x60\n%AI26_EndPlacedObjectPreview\n~\n%AI5_EndPlace\n";
+    let layers = "%AI5_NumLayers: 1\n";
+    let linked = private.replace(layers, &format!("{layers}{}", ai::layer("Photo", place)));
+    let file = |private: &str| built_carried_font_ai(CARRIED_FONT_TEXT, Some([0.0, 0.0, 100.0, 100.0]), private, &['H', 'i']);
+    let height_in = |file: &[u8], options: LoadOptions| {
+        let opened = load_with("short.ai", file, &options).unwrap();
         assert!(opened.editing_data);
         let mut height = None;
         opened.doc.walk(|n| {
@@ -2239,6 +2244,9 @@ fn ai_area_type_fits_its_original_frame_in_the_embedded_font() {
         });
         height.unwrap()
     };
+    assert!((height_in(&file(&linked), LoadOptions::default()) - 8.0).abs() < 1e-6, "so it does beside a missing linked file");
+    let file = file(&private);
+    let height = |options| height_in(&file, options);
     assert!(height(LoadOptions { embedded_fonts: false, ..Default::default() }) > 8.0, "the substitute needs a taller frame");
     assert!((height(LoadOptions::default()) - 8.0).abs() < 1e-6, "the embedded font fits the original frame");
     let media = LoadOptions { crop: vectorcraft_pdf::CropTo::Media, ..Default::default() };

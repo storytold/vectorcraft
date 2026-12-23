@@ -2486,7 +2486,7 @@ fn a_missing_link_of_an_imported_file_shows_the_pdf_parts_copy_until_it_is_found
         assert!(r["missingLinks"].as_array().unwrap().is_empty() && !noted(&r), "{r}");
         let (im, bounds, blob) = shown(&s);
         assert!(im.width == 600 && !blob.is_proxy(), "the file's pixels: {im:?}");
-        assert!((bounds.origin() - place.origin()).hypot() < 1e-6 && (bounds.width() - place.width()).abs() < 1e-6, "{bounds:?} {place:?}");
+        assert!((bounds.origin() - place.origin()).hypot() < 1e-6 && (bounds.size() - place.size()).to_vec2().hypot() < 1e-6, "{bounds:?} {place:?}");
         let (w, h) = vectorcraft_doc::header_size(blob.proxy.as_ref().unwrap()).unwrap();
         assert!(w.max(h) <= vectorcraft_doc::links::PROXY_SIZE, "{w} × {h}");
     }
@@ -2536,9 +2536,14 @@ fn a_link_that_shows_the_pdf_parts_copy_is_output_from_its_file_once_that_is_bac
         assert!(warnings.is_empty(), "{at}: {warnings:?}");
         assert!(!full.images[key].is_proxy() && full.images[key].separated().is_some(), "the file's plates");
         let (mut found, mut clips) = (vec![], 0);
-        full.visit_images(|_, im| found.push((im.width, im.height, im.link.as_ref().is_some_and(|l| l.hash.is_some() && l.size.is_some()))));
+        full.visit_images(|_, im| {
+            let link = im.link.as_ref().unwrap();
+            found.push((im.width, im.height, link.size, link.hash.clone()));
+        });
         full.walk(|n| clips += usize::from(matches!(n.kind, NodeKind::Group { clip: true, .. })));
-        assert_eq!(found, [(2, 2, true)], "the file's pixels and link details");
+        let photo = &files.iter().find(|(name, _)| *name == "photo.eps").unwrap().1;
+        let hash = vectorcraft_doc::links::hash_bytes(photo);
+        assert_eq!(found, [(2, 2, Some(photo.len() as u64), Some(hash))], "the file's pixels and link details");
         assert_eq!(clips, usize::from(clipped), "the file's clipping path");
         assert_eq!(full.swatches.iter().any(|w| w.name == "PANTONE 185 C"), spot);
         assert!(doc.images[key].is_proxy(), "the document keeps the copy until links are updated");

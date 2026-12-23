@@ -305,7 +305,7 @@ fn picture_alpha<'a>(n: &'a Node, im: &ImageObject) -> Option<Option<&'a str>> {
 fn picture_blob(page: &Document, key: &str, alpha: Option<&str>) -> Option<ImageBlob> {
     use craft_image_codecs::Format;
     let blob = page.images.get(key)?;
-    if !matches!(craft_image_codecs::detect(&blob.bytes), Some(Format::Png | Format::Jpeg)) || blob.cmyk().is_some() {
+    if !matches!(craft_image_codecs::detect(&blob.bytes), Some(Format::Png | Format::Jpeg)) || blob.is_cmyk() {
         return None;
     }
     let (mime, bytes) = match alpha {

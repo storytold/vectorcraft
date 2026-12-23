@@ -1714,6 +1714,27 @@ fn a_missing_linked_picture_keeps_its_preview_without_one_picture_of_its_own_on_
     }
 }
 
+/// A page's JPEG in ink amounts isn't taken for a linked picture, also when its inks can't be read:
+/// its header alone says so, and nothing of it is decoded.
+#[test]
+fn a_missing_linked_picture_takes_no_page_picture_in_inks() {
+    // The headers of a 20 × 20 JPEG of three or four components, without pixels.
+    let jpeg = |parts: u8| {
+        let mut bytes = vec![0xFF, 0xD8, 0xFF, 0xC0, 0, 8 + 3 * parts, 8, 0, 20, 0, 20, parts];
+        bytes.extend((1..=parts).flat_map(|id| [id, 0x11, 0]));
+        bytes.extend([0xFF, 0xD9]);
+        vectorcraft_doc::ImageBlob::new("image/jpeg", bytes)
+    };
+    for (parts, taken) in [(3, true), (4, false)] {
+        let mut page = page_with_pictures(LIGHT_BLUE, &[(30.0, 30.0)], false);
+        let mut photo = None;
+        page.visit_images(|_, im| photo = photo.take().or_else(|| (im.width == 20).then(|| im.key.clone())));
+        page.images.insert(photo.unwrap(), jpeg(parts));
+        let (_, warnings, _) = crate::layered_ai(&private(&linked_picture("")), page, vec![], false, false, 1.0).unwrap();
+        assert_eq!(warnings.iter().any(|w| w == crate::LINKED_PAGE_PICTURES), taken, "{parts}: {warnings:?}");
+    }
+}
+
 /// Each image of a linked file is matched with the page on its own: one without a picture of its own
 /// there keeps the preview, and doesn't take the picture, or the soft mask, of another.
 #[test]
@@ -1909,7 +1930,7 @@ fn layers_with_only_a_placed_page_dont_wait_on_the_page() {
             }
             Err(layers) => {
                 assert!(waits, "the placed page waited on the PDF part");
-                let (d, notes) = layers.open_alone().expect("the layers alone, when the PDF part can't be imported");
+                let (d, notes) = layers.open_alone(None).expect("the layers alone, when the PDF part can't be imported");
                 assert!(matches!(&pictures(&d)[..], [(Some(_), 2, _)]), "{notes:?}");
             }
         }

@@ -1008,7 +1008,7 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                 if let Err(e) = &page
                     && !matches!(e, EngineError::Cancelled)
                     && let Ok(o) = &opened
-                    && let Some((mut doc, mut warnings)) = layers.take().and_then(vectorcraft_eps::AiLayers::open_alone)
+                    && let Some((mut doc, mut warnings)) = layers.take().and_then(|l| l.open_alone(None))
                 {
                     with_page_setup(&mut doc, &mut warnings, o, o.trim_pages().bleed);
                     if !is_placeholder(e) {
@@ -1026,7 +1026,7 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                         // they would have without it, in the fonts it carries.
                         if (r.only_text || empty)
                             && let Ok(o) = &opened
-                            && let Some(mut read) = layers.take_if(|l| l.opens_alone()).and_then(vectorcraft_eps::AiLayers::open_alone)
+                            && let Some(mut read) = layers.take_if(|l| l.opens_alone()).and_then(|l| l.open_alone(None))
                         {
                             let pages = o.trim_pages();
                             if opts.embedded_fonts
@@ -1041,7 +1041,7 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                                         widths(),
                                         Some(fonts),
                                     )
-                                    .or_else(|layers| layers.open_alone().ok_or(()))
+                                    .or_else(|layers| layers.open_alone(Some(fonts)).ok_or(()))
                                     .ok()
                                 })
                             {
