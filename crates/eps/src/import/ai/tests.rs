@@ -1134,7 +1134,7 @@ fn a_four_color_image_over_a_tall_tiles_upper_half_keeps_its_place_and_rows() {
     let (about_canvas, in_tile) = ("[ 10 0 0 -10 -7941 7901 ]", "[ 10 0 0 10 0 40 ]");
     // The samples, rows from the top: `zAA` `AzA` / `AAz` `zzA`.
     let (red, green, blue, yellow) = ([122, 65, 65, 255], [65, 122, 65, 255], [65, 65, 122, 255], [122, 122, 65, 255]);
-    let opts = crate::ai_editing::AiEditingOptions { title: "Tall".into(), created: Some(0) };
+    let opts = crate::ai_editing::AiEditingOptions { title: "Tall".into(), created: Some(0), ..Default::default() };
     for (creator, marker, m) in [("Adobe Illustrator(R) 24.0", "", about_canvas), (own, marker.as_str(), about_canvas), (own, "", in_tile)] {
         let who = format!("{creator} {marker:?}");
         let pattern = format!(
@@ -1276,7 +1276,7 @@ fn a_definitions_art_past_its_tile_is_not_drawn_over_the_next_tile() {
     let black = "%_0 0 0 1 k\n%_40 0 m\n%_80 0 L\n%_80 40 L\n%_40 40 L\n%_f\n";
     let black_7 = "(0 O 0 R 0 0 0 1 k 0 0 0 1 K) @\n(\r20 0 m\r40 0 L\r40 20 L\r20 20 L\rf\r) &\n";
     let forms = [("operators", operators(""), operators(black), (60, 80)), ("version 7", version_7(""), version_7(black_7), (30, 90))];
-    let opts = crate::ai_editing::AiEditingOptions { title: "Dots".into(), created: Some(0) };
+    let opts = crate::ai_editing::AiEditingOptions { title: "Dots".into(), created: Some(0), ..Default::default() };
     for (form, plain, past, (x, y)) in forms {
         let plain_art = &plain.pattern("Dots").unwrap().art;
         assert!(plain_art.iter().all(|n| matches!(n.kind, NodeKind::Path { .. })), "{form}: {plain_art:#?}");
@@ -3101,6 +3101,29 @@ fn the_active_artboard_is_the_one_crop_area_active_names() {
     {
         assert_eq!(opened(entry), None, "{entry}");
     }
+}
+
+/// Editing data kept apart from its program takes the version that makes its crop areas artboards
+/// from the program's header, unless it has a creator line of its own.
+#[test]
+fn crop_areas_beside_a_program_go_by_its_version() {
+    let crops = "%_/Document :\n%_/Dictionary :\n%_/Array :\n%_(0 0 0 0 0 1 0 100 100 0) /String ,\n\
+                 %_(0 0 0 0 0 1 150 80 200 0) /String ,\n%_; (CropAreaArray) ,\n%_1 /Int (CropAreaActive) ,\n%_; /Recorded ,\n%_;\n";
+    let data = stream(&format!("{crops}{}", layer(&format!("{RED}{}f\n", rect_path(0.0, 0.0, 10.0, 10.0)))));
+    let boards = |own: &str, program: &str| {
+        let ps = format!("%!PS-Adobe-3.0\n{program}%%EndComments\n");
+        let data = data.replacen("%%Creator: test\n", own, 1);
+        let doc = super::read_beside(data.as_bytes(), true, ps.as_bytes(), false, NameEncoding::default()).unwrap().doc;
+        (doc.artboards.len(), doc.opened_artboard.and_then(|id| doc.artboards.iter().position(|a| a.id == id)))
+    };
+    let (v13, v14) = ("%%Creator: Some App 13.0\n", "%%Creator: Some App 14.0\n");
+    assert_eq!(boards("", v14), (2, Some(1)));
+    assert_eq!(boards("", v13), (1, None));
+    assert_eq!(boards("", ""), (1, None));
+    // The editing data's own creator line comes first, one that names no version too.
+    assert_eq!(boards(v14, v13), (2, Some(1)));
+    assert_eq!(boards(v13, v14), (1, None));
+    assert_eq!(boards("%%Creator: test\n", v14), (1, None));
 }
 
 /// The document data of artboards side by side, 100 points wide, each with the entries `extra`.
@@ -9119,6 +9142,30 @@ fn a_strokes_arrowhead_symbols_are_its_arrowheads() {
     assert!(matches!(&style.end_arrow, Some(Arrowhead::Custom(h)) if h == head), "{:?}", style.end_arrow);
 }
 
+/// A level stroke with a width profile in an arrowhead symbol's art is part of the head, whatever
+/// its weight: the sample of the line is the plain one.
+#[test]
+fn a_tapered_stroke_in_an_arrowhead_symbol_is_part_of_the_head() {
+    // GUARDS: it was taken for a second sample of the line, or one not 1 pt wide, and no head was read.
+    use craft_geom::PathData;
+    use vectorcraft_doc::{Appearance, StrokeLayer, WidthProfile};
+    let line = |id: u64, end: Point, stroke: StrokeLayer| {
+        let path = kurbo::BezPath::from_vec(vec![kurbo::PathEl::MoveTo(Point::new(-9.0, end.y)), kurbo::PathEl::LineTo(end)]);
+        let appearance = Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Appearance::default() };
+        Arc::new(Node::path(vectorcraft_doc::NodeId(id), PathData::from_bezpath(&path), appearance))
+    };
+    for width in [1.0, 3.0] {
+        let sample = StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
+        let mut tapered = StrokeLayer::new(Paint::solid(Color::BLACK), width);
+        tapered.profile = Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 0.2, 0.2)] });
+        let art = Node::group(vectorcraft_doc::NodeId(3), vec![line(1, Point::new(4.0, 0.0), sample), line(2, Point::new(8.0, 2.0), tapered)]);
+        let head = arrowhead::head("Wedge", &art).unwrap_or_else(|| panic!("{width}: a head"));
+        // 17 long, as the tapered stroke is.
+        let b = head.path.bounds().expect("an outline");
+        assert!((b.width() - 17.0).abs() < 1e-3, "{width}: {b:?}");
+    }
+}
+
 #[test]
 fn a_strokes_start_arrowhead_points_back_and_keeps_its_side() {
     use vectorcraft_doc::Arrowhead;
@@ -9995,7 +10042,25 @@ fn a_variable_width_stroke_comes_in_as_its_drawn_outline() {
     assert!(!r.warnings.iter().any(|w| w.contains("drawn look")), "{:?}", r.warnings);
 }
 
-/// Only a Stroke Style filter's widths written as one centered array come in as the drawn look.
+/// A stroke whose widths are one centered array stays its drawn look in a brush's art, an outline
+/// the brush can bend, though the same path on the page comes in live.
+#[test]
+fn centered_widths_in_a_brushs_art_stay_the_drawn_outline() {
+    // GUARDS: a live stroke in an Art brush's art leaves the brush unable to bend it.
+    let line = "0 5 m\n40 5 L\n".replace('\n', "\n%_");
+    let tapered = format!("0 A\nu\n0 0 0 0 0 0 1 Xa\n{}f\nU\n%_{line}S\n1 (Tapered) XW\n", rect_path(0.0, 3.0, 40.0, 7.0));
+    let brush = format!("%AI8_BeginBrushPattern\n(Ribbon art)\n{tapered}%AI8_EndBrushPattern\n{}", plugin_object(ART_BRUSH, "Ribbon", RIBBON));
+    let r = read_ok(&format!("{}{brush}{}", width_profile_style(&[(0.0, 1.0), (1.0, 0.99)]), layer(&tapered)));
+    let a = art(&r.doc);
+    let [object] = a.as_slice() else { panic!("{a:#?}") };
+    assert!(object.appearance.stroke().is_some_and(|s| s.profile.is_some()), "{object:#?}");
+    let lib = vectorcraft_brush::library(&r.doc);
+    let vectorcraft_brush::BrushKind::Art(ribbon) = brush_named(&lib, "Ribbon") else { panic!("art") };
+    assert!(brush::art_bends(&ribbon.art), "{:#?}", ribbon.art);
+}
+
+/// Only a Stroke Style filter's widths written as one centered array are held to the drawn look, and
+/// come in as it where it draws something else.
 /// A Stroke Offset stroke and widths written for each side, as VectorCraft saves them, stay live.
 #[test]
 fn only_centered_widths_on_a_plain_stroke_come_in_as_the_drawn_outline() {
