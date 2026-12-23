@@ -262,6 +262,8 @@ mod tests {
         let mut want = l.to_path();
         want.transform(a);
         assert!(!l.transform(a), "no corners to cut again");
+        assert!(want.anchors().count() > 0);
+        assert_eq!(l.to_path().anchors().count(), want.anchors().count());
         assert!(l.to_path().anchors().zip(want.anchors()).all(|((_, _, x), (_, _, y))| x.p.distance(y.p) < 1e-9));
         assert_eq!(l.figure(), Some(Figure::arrow()));
     }
@@ -288,7 +290,9 @@ mod tests {
             *radii = vec![2.0; 48];
         }
         assert!(all.set_figure(Figure::Gear { teeth: 15, depth: 0.2 }));
-        assert!(matches!(&all, LiveShape::Figure { radii, .. } if radii.len() == 60 && radii.iter().all(|r| *r == 2.0)));
+        let LiveShape::Figure { radii, .. } = &all else { panic!("a live gear") };
+        assert_eq!(radii.len(), 60);
+        assert!(radii.iter().all(|r| *r == 2.0));
         // Other live shapes have no figure.
         let mut line = LiveShape::Line { a: Point::ZERO, b: Point::new(1.0, 1.0) };
         assert!(line.figure().is_none() && !line.set_figure(Figure::Heart));
