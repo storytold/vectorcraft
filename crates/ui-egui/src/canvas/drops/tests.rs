@@ -8,6 +8,7 @@ use serde_json::json;
 use vectorcraft_color::{Color, GradientGeom, GradientPaint, Paint};
 use vectorcraft_doc::{NodeId, NodeKind};
 use vectorcraft_engine::Session;
+use vectorcraft_engine::cmd::library::ItemKind;
 
 use super::{CarriedArt, Dropped, Payload, apply_drop};
 use crate::panel_drag::{PanelDrag, SwatchRows};
@@ -74,6 +75,27 @@ fn a_foreign_graphic_style_drop_does_not_apply_a_style_with_the_same_name() {
         assert_eq!(fill(&app), before);
         assert_eq!(undo_len(&app), history, "neither kind of foreign drop makes an edit");
     }
+}
+
+/// A Libraries panel text item dropped on the canvas is placed centered there, in one undo step;
+/// another item dropped there makes no edit.
+#[test]
+fn a_library_text_item_dropped_on_the_canvas_is_placed_there() {
+    let (mut app, _ctx) = app_with_canvas();
+    let text = app.run("text.create", json!({"x": 20, "y": 60, "text": "Sale"})).unwrap()["id"].as_u64().unwrap();
+    let library = app.run("library.create", json!({"name": "Brand"})).unwrap()["id"].as_str().unwrap().to_string();
+    app.run("library.add", json!({"kind": "text", "ids": [text]})).unwrap();
+    let n = undo_len(&app);
+    let item = |kind| Payload::Panel(PanelDrag::LibraryItem { library: library.clone(), kind, item: "Sale".into() });
+    drop_at(&mut app, item(ItemKind::ParaStyle), Point::new(250.0, 200.0), DropOperation::Move).unwrap();
+    assert_eq!(undo_len(&app), n);
+    drop_at(&mut app, item(ItemKind::Text), Point::new(250.0, 200.0), DropOperation::Move).unwrap();
+    assert_eq!(undo_len(&app), n + 1);
+    let st = app.session.active().unwrap();
+    let placed = st.selection.objects[0];
+    assert_ne!(placed, NodeId(text));
+    let center = st.doc.node(placed).unwrap().visual_bounds().unwrap().center();
+    assert!((center.x - 250.0).abs() < 0.01 && (center.y - 200.0).abs() < 0.01, "{center:?}");
 }
 
 fn drop_dithered_rgb_gradient(app: &mut VectorcraftApp, fill: bool) -> NodeId {
