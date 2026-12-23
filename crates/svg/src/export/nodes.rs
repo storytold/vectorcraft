@@ -255,6 +255,7 @@ fn scan_nested_strokes(n: &Node, is_inline: Option<bool>, stretched: bool, enque
 impl Reuse {
     const NONE: Self = Self { moves: false, turns: false, reflects: false, scales: false };
     const RIGID: Self = Self { moves: true, turns: true, reflects: true, scales: false };
+    const MOVES: Self = Self { moves: true, ..Self::NONE };
 
     /// What a def of symbol art `art` stands for, in `doc`. `find` finds the symbol of each
     /// instance in it by name.
@@ -287,6 +288,10 @@ impl Reuse {
             return;
         }
         let effects = |fx: &[vectorcraft_doc::Effect]| fx.iter().any(|e| e.visible);
+        if inline && brushed(n) {
+            // Its strokes scale with the placement, but the brush follows the placed path.
+            (self.turns, self.scales) = (false, false);
+        }
         for ap in node_appearances(n).filter(|_| !inline) {
             if effects(&ap.effects) || ap.items.iter().any(|i| effects(i.effects())) {
                 (self.turns, self.scales) = (false, false);
@@ -411,6 +416,23 @@ fn contour_art(n: &Node) -> bool {
             || matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| contour(&r.style.fill) || contour(&r.style.stroke)));
     });
     used
+}
+
+/// Whether `n` itself paints a stroke with a brush.
+fn brushed(n: &Node) -> bool {
+    node_appearances(n).any(|ap| ap.painted_strokes().any(|s| s.width > 0.0 && s.brush.is_some()))
+}
+
+/// Whether symbol art `art`, which the instances around it place by `xf`, must be placed before it
+/// is written, as the canvas places all symbol art: a brush then follows the placed path at its
+/// own size, and a contour gradient's image keeps its falloff.
+fn placed_first(art: &Node, xf: Affine) -> bool {
+    let holds_brush = || {
+        let mut found = false;
+        vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| found = found || brushed(n));
+        found
+    };
+    (!Reuse::RIGID.allows(xf) && contour_art(art)) || (!Reuse::MOVES.allows(xf) && holds_brush())
 }
 
 /// The editable path marker for the first element that `allowed` lets carry it.
@@ -1303,6 +1325,7 @@ impl Writer<'_> {
     /// same look for Normal blending). The masks share one copy of each element's knockout shape,
     /// and the elements stay siblings however many there are. A group whose masks would hold more
     /// than [`MAX_KNOCKOUT_MASK_SHAPES`] shapes is written as a plain group, with a warning.
+    /// Hidden members that the options keep are written in their place and knock out nothing.
     pub(super) fn children(&mut self, children: &[std::sync::Arc<Node>]) {
         if self.knockout && self.tiny() {
             self.warn(TINY_MASKS);
@@ -1314,31 +1337,23 @@ impl Writer<'_> {
             return;
         }
         let elements = Node::knockout_elements(children);
+        let mut hidden = self.kept_hidden(children);
         if !elements.is_empty() && elements.iter().all(|c| c.knockout_outline().is_some()) {
             let pieces: Vec<&Node> = elements.iter().map(|c| &***c).collect();
             if vectorcraft_effects::warp_pieces_translucent(self.doc, &pieces) {
-                return self.warp_pieces(&elements);
+                return self.warp_pieces(&elements, hidden);
             }
-            for c in elements {
-                self.node(c);
-            }
-            return;
+            return self.plain_elements(&elements, hidden);
         }
         // Where every element over another covers it fully, drawing them in order knocks out as
         // much: the masks would only add seams along the shapes' antialiased edges.
         if elements.iter().skip(1).all(|c| paints_opaque(c)) {
-            for c in elements {
-                self.node(c);
-            }
-            return;
+            return self.plain_elements(&elements, hidden);
         }
         let all: Vec<&Node> = elements.iter().map(|c| &***c).collect();
         let Some(above) = self.knockout_masks(&all) else {
             self.warn(KNOCKOUT_SIZE);
-            for c in elements {
-                self.node(c);
-            }
-            return;
+            return self.plain_elements(&elements, hidden);
         };
         // The elements are written first, in paint order, so that each shape copies an element
         // with the symbol art count the element itself was written with
@@ -1370,7 +1385,8 @@ impl Writer<'_> {
             };
             above.iter().map(mask).collect()
         });
-        for ((c, mid), (_, body, _)) in elements.iter().zip(&masks.ids).zip(written) {
+        for (i, ((c, mid), (_, body, _))) in elements.iter().zip(&masks.ids).zip(written).enumerate() {
+            self.hidden_up_to(&mut hidden, i);
             let Some(mid) = mid else {
                 self.body.push_str(&body);
                 continue;
@@ -1384,6 +1400,43 @@ impl Writer<'_> {
             self.body.push_str(&body);
             self.line("</g>");
         }
+        self.hidden_up_to(&mut hidden, elements.len());
+    }
+
+    /// The hidden members of a knockout group made of `children` that the options keep, bottom
+    /// first, each with the number of the group's elements ([`Node::knockout_elements`]) below it.
+    fn kept_hidden<'n>(&self, children: &'n [std::sync::Arc<Node>]) -> VecDeque<(usize, &'n Node)> {
+        fn push<'n>(children: &'n [std::sync::Arc<Node>], elements: &mut usize, out: &mut VecDeque<(usize, &'n Node)>) {
+            for c in children.iter().filter(|c| !c.is_ruler_guide()) {
+                match c.children() {
+                    _ if !c.visible => out.push_back((*elements, c)),
+                    Some(ch) if c.passes_knockout_through() => push(ch, elements, out),
+                    _ => *elements += 1,
+                }
+            }
+        }
+        let mut out = VecDeque::new();
+        if self.opts.hidden_layers {
+            push(children, &mut 0, &mut out);
+        }
+        out
+    }
+
+    /// Writes the members from `hidden` ([`Self::kept_hidden`]) that have at most `elements`
+    /// elements below them, and takes them out of it.
+    fn hidden_up_to(&mut self, hidden: &mut VecDeque<(usize, &Node)>, elements: usize) {
+        while let Some((_, n)) = hidden.pop_front_if(|(below, _)| *below <= elements) {
+            self.node(n);
+        }
+    }
+
+    /// The `elements` of a knockout group and its `hidden` members, in order and without masks.
+    fn plain_elements(&mut self, elements: &[&std::sync::Arc<Node>], mut hidden: VecDeque<(usize, &Node)>) {
+        for (i, c) in elements.iter().enumerate() {
+            self.hidden_up_to(&mut hidden, i);
+            self.node(c);
+        }
+        self.hidden_up_to(&mut hidden, elements.len());
     }
 
     /// For each element of a knockout group, the indices of the elements above it whose painted
@@ -1479,8 +1532,9 @@ impl Writer<'_> {
     /// (their triangles, [`vectorcraft_effects::knockout_silhouette`], black over white):
     /// only neighbors overlap, so each mask holds a few triangles and no mask nests in another.
     /// A piece above that overlaps it only over opaque pixels ([`vectorcraft_effects::WarpSeams`])
-    /// is left out of its mask.
-    fn warp_pieces(&mut self, elements: &[&std::sync::Arc<Node>]) {
+    /// is left out of its mask. The `hidden` pieces ([`Self::kept_hidden`]) are written in their
+    /// place.
+    fn warp_pieces(&mut self, elements: &[&std::sync::Arc<Node>], mut hidden: VecDeque<(usize, &Node)>) {
         // Each piece's triangle and its box: a piece paints inside its triangle only.
         let silhouette = |c: &Node| {
             let b = c.knockout_outline()?.geometric_bounds()?;
@@ -1490,6 +1544,7 @@ impl Writer<'_> {
         let pieces: Vec<&Node> = elements.iter().map(|c| &***c).collect();
         let seams = vectorcraft_effects::WarpSeams::new(self.doc, &pieces);
         for (i, c) in elements.iter().enumerate() {
+            self.hidden_up_to(&mut hidden, i);
             let Some((own, reach)) = &silhouettes[i] else { continue };
             let reach = reach.inflate(1.0, 1.0);
             let overlaps = |b: &Rect| b.x0 <= reach.x1 && reach.x0 <= b.x1 && b.y0 <= reach.y1 && reach.y0 <= b.y1;
@@ -1521,6 +1576,7 @@ impl Writer<'_> {
             self.depth -= 1;
             self.line("</g>");
         }
+        self.hidden_up_to(&mut hidden, elements.len());
     }
 
     /// An object, inside `<a>` when it links to a URL (Attributes panel).
@@ -1758,13 +1814,12 @@ impl Writer<'_> {
                     self.stroke_instance_xf = stroke_xf;
                     self.stroke_space = if inline { StrokeSpace::Inline } else { StrokeSpace::Placed };
                     if moved.determinant().abs() > 1e-12 {
-                        if !Reuse::RIGID.allows(moved) && contour_art(&art) {
-                            // Work in placed coordinates, as on the canvas. Scaling an image
-                            // baked in the definition's coordinates would also scale its falloff.
-                            art.transform(moved, inline);
-                            self.xf *= moved.inverse();
-                            self.instance_xf = Affine::IDENTITY;
-                            self.stroke_instance_xf = stroke_xf * moved.inverse();
+                        // `stroke_xf` and `moved` are the same here: both start again in symbol defs
+                        // and in pattern tiles.
+                        if placed_first(&art, stroke_xf) {
+                            art.transform(stroke_xf, inline);
+                            self.xf = saved.0 * saved.2.inverse();
+                            (self.instance_xf, self.stroke_instance_xf) = (Affine::IDENTITY, Affine::IDENTITY);
                         } else {
                             pin_to_page(&mut art, moved.inverse(), Default::default());
                         }
