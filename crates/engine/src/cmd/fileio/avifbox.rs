@@ -3,8 +3,6 @@
 //! are read as craft-image-codecs's decoder reads them, so both find the same items.
 
 use std::collections::BTreeMap;
-#[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
-use std::collections::BTreeSet;
 
 use super::jp2read::boxes;
 
@@ -113,6 +111,12 @@ impl<'a> Container<'a> {
     /// The `auxC` types of an alpha image: the AV1 and the older HEVC spelling.
     const ALPHA: [&'static [u8]; 2] = [b"urn:mpeg:mpegB:cicp:systems:auxiliary:alpha", b"urn:mpeg:hevc:2015:auxid:1"];
 
+    /// The most bytes of [`Self::tables`] the decoder may go through to look up the items that the
+    /// image is made of. It reads the tables from the start for each tile a grid lists, however
+    /// often it lists it, and for each auxiliary image. A color and an alpha grid of 4,096 tiles
+    /// each, all of them items of their own with a few properties, take about 0.7 of this.
+    const MAX_LOOKUP_BYTES: u64 = 1 << 32;
+
     fn children_of(&self, kind: &'static [u8; 4]) -> impl Iterator<Item = &'a [u8]> {
         self.children.iter().filter(move |(t, _)| *t == kind).map(|(_, d)| *d)
     }
@@ -157,17 +161,22 @@ impl<'a> Container<'a> {
         auxc.get(4..).is_some_and(|name| Self::ALPHA.iter().any(|alpha| name.strip_prefix(*alpha).is_some_and(ends)))
     }
 
-    /// What the primary image is made of. `None` when the items can't be read, or when an item
-    /// refers to the primary one in several `auxl` boxes: an item's references of one type are in
-    /// one box (ISO/IEC 14496-12 §8.11.12), and the decoder checks all the item's properties for
-    /// each.
+    /// The bytes of the tables that say what the items are, where their data is and which properties
+    /// they have.
+    fn tables(&self) -> usize {
+        let ipma = self.children_of(b"iprp").flat_map(boxes).filter(|(t, _)| *t == b"ipma").map(|(_, d)| d);
+        self.children_of(b"iinf").chain(self.children_of(b"iloc")).chain(ipma).map(<[u8]>::len).sum()
+    }
+
+    /// What the primary image is made of. `None` when the items can't be read, or when looking them
+    /// up would take the decoder too long ([`Self::MAX_LOOKUP_BYTES`]).
     pub(super) fn parts(&self) -> Option<Parts> {
         let types = self.types()?;
         let is_alpha =
             |item: u32| types.get(&item).is_some_and(|t| *t == b"av01" || *t == b"grid") && self.properties(item, b"auxC").any(Self::names_alpha);
         let auxiliary: Vec<_> = self.references(b"auxl")?.into_iter().filter(|r| r.to.contains(&self.primary)).map(|r| r.from).collect();
-        let mut seen = BTreeSet::new();
-        if !auxiliary.iter().all(|item| seen.insert(*item)) {
+        let too_many = |lookups: usize| (lookups as u64).saturating_mul(self.tables() as u64) > Self::MAX_LOOKUP_BYTES;
+        if too_many(auxiliary.len()) {
             return None;
         }
         // The first alpha image counts.
@@ -179,23 +188,17 @@ impl<'a> Container<'a> {
         };
         let color = tiles(self.primary);
         let tile = color.as_ref().and_then(|tiles| tiles.first().copied());
-        Some(Parts {
-            images: std::iter::once(self.primary).chain(alpha).collect(),
-            grids: color.into_iter().chain(alpha.and_then(tiles)).collect(),
-            tile,
-        })
+        let grids: Vec<_> = color.into_iter().chain(alpha.and_then(tiles)).collect();
+        if too_many(grids.iter().map(Vec::len).sum()) {
+            return None;
+        }
+        Some(Parts { images: std::iter::once(self.primary).chain(alpha).collect(), grids, tile })
     }
 
     /// Whether `item` is one of several layers in its AV1 data: it selects a layer (`lsel`) or an
     /// operating point (`a1op`), or says where the layers end (`a1lx`).
     pub(super) fn layered(&self, item: u32) -> bool {
         [b"lsel", b"a1op", b"a1lx"].into_iter().any(|kind| self.properties(item, kind).next().is_some())
-    }
-
-    /// Whether `item`'s AV1 configuration (`av1C`) says that its samples have more than 8 bits: the
-    /// `high_bitdepth` flag, in the third byte.
-    pub(super) fn deep(&self, item: u32) -> bool {
-        self.properties(item, b"av1C").next().and_then(|d| d.get(2)).is_some_and(|b| b & 0x40 != 0)
     }
 
     /// The transfer characteristics (ITU-T H.273) that `item`'s first `nclx` box names.

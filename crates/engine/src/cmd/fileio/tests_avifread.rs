@@ -327,9 +327,10 @@ fn grids(g: &Grids) -> Vec<u8> {
 #[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
 #[test]
 fn the_tiles_of_every_grid_count_against_the_allowance() {
-    // 256 tiles of 32 × 32 in the larger grid, at 32 bytes a pixel without an `nclx` box.
-    let allowance = 256 * 32 * 32 * 32;
-    for (color, alpha) in [(16, 0), (0, 16), (16, 16), (1, 16)] {
+    // 256 tiles of 32 × 32 in the larger grid, at 30 bytes a pixel without an `nclx` box, or 40
+    // with an alpha image.
+    for (color, alpha, bytes) in [(16, 0, 30), (0, 16, 40), (16, 16, 40), (1, 16, 40)] {
+        let allowance = 256 * 32 * 32 * bytes;
         let file = grids(&Grids { color, alpha, tile: 32, tile_alpha: false });
         let (image, _) = super::avifread::decode(&file, allowance).unwrap_or_else(|e| panic!("{color} and {alpha} rows: {e}"));
         assert_eq!(image.dimensions(), (32, 32));
@@ -354,32 +355,68 @@ fn a_grid_whose_tile_declares_another_size_than_it_has_is_refused() {
 #[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
 #[test]
 fn the_allowance_counts_the_copies_of_an_image() {
-    for (nclx, bytes) in [(Some((1, 13)), 8), (Some((9, 16)), 32), (Some((9, 18)), 32), (None, 32)] {
-        let file = tones(&Parts { nclx, ..Parts::default() });
+    let tones = |nclx| tones(&Parts { nclx, ..Parts::default() });
+    let files = [
+        ("8-bit sRGB", tones(Some((1, 13))), 12),
+        ("10-bit sRGB", TEN_BIT.to_vec(), 12),
+        ("PQ", tones(Some((9, 16))), 30),
+        ("HLG", tones(Some((9, 18))), 30),
+        ("no nclx box", tones(None), 30),
+    ];
+    for (what, file, bytes) in files {
         let allowance = 32 * 32 * bytes;
-        assert!(super::avifread::decode(&file, allowance).is_ok(), "nclx {nclx:?}");
-        let refused = super::avifread::decode(&file, allowance - 1).unwrap_err();
-        assert!(refused.contains("too large to draw"), "nclx {nclx:?}: {refused}");
+        assert!(super::avifread::decode(&file, allowance).is_ok(), "{what}");
+        // The size is counted before the image is decoded: the later message gives the pixels.
+        assert_eq!(super::avifread::decode(&file, allowance - 1).unwrap_err(), "an image is too large to draw", "{what}");
     }
-    // A 10-bit picture's 16-bit samples are held beside its RGBA pixels. That is counted before it
-    // is decoded, which this message stands for: the other one gives the decoded size.
-    let allowance = 32 * 32 * (8 + 4);
-    assert!(super::avifread::decode(TEN_BIT, allowance).is_ok());
-    assert_eq!(super::avifread::decode(TEN_BIT, allowance - 1).unwrap_err(), "an image is too large to draw");
-    // One that declares 8 bits is refused once its samples are there, 6 bytes a pixel without alpha.
-    let mut shallow = TEN_BIT.to_vec();
-    let av1c = shallow.windows(4).position(|w| w == b"av1C").unwrap();
-    shallow[av1c + 6] &= !0x40;
-    let allowance = 32 * 32 * (6 + 4);
-    assert!(super::avifread::decode(&shallow, allowance).is_ok());
-    let refused = super::avifread::decode(&shallow, allowance - 1).unwrap_err();
-    assert!(refused.contains("32 × 32 pixels is too large to draw"), "{refused}");
 }
 
-/// The alpha image is found by its `auxC` name, and an item says what it belongs to once.
+/// The decoder goes through the tables of items and properties again for each tile a grid lists
+/// and for each auxiliary image.
 #[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
 #[test]
-fn the_alpha_image_is_named_by_auxc_and_referred_to_once() {
+fn items_that_take_too_long_to_look_up_are_refused() {
+    let reads = |file: &[u8]| super::avifbox::Container::read(file).unwrap().parts().is_some();
+    // One tile listed 65,535 times, with 255 properties in each of its entries.
+    let listed = vec![2u16; usize::from(u16::MAX)];
+    let grid = |entries: usize| {
+        let tile: Item = (2, b"av01", &[], &[1; 255]);
+        let mut items = vec![tile; entries];
+        items.push((1, b"grid", &[], &[1]));
+        container(&items, &[ispe(32, 32)], &[(b"dimg", 1, &listed)])
+    };
+    assert!(reads(&grid(1)));
+    assert!(!reads(&grid(400)));
+    assert!(super::avifread::decode(&grid(400), MAX_RASTER_ALLOC).unwrap_err().contains("the AVIF file can't be read"));
+    // A color and an alpha grid of 4,096 tiles each, every one an item of its own.
+    let (color, alpha): (Vec<u16>, Vec<u16>) = ((3..4099).collect(), (4099..8195).collect());
+    let mut items: Vec<Item> = vec![(1, b"grid", &[], &[1]), (2, b"grid", &[], &[1, 2])];
+    items.extend(color.iter().chain(&alpha).map(|id| -> Item { (*id, b"av01", &[], &[1, 3, 4]) }));
+    let properties = [
+        ispe(32, 32),
+        bx(b"auxC", &[&FULL, b"urn:mpeg:mpegB:cicp:systems:auxiliary:alpha\0"]),
+        bx(b"av1C", &[&[0x81, 0x20, 0, 0]]),
+        bx(b"pixi", &[&FULL, &[1, 8]]),
+    ];
+    assert!(reads(&container(&items, &properties, &[(b"dimg", 1, &color), (b"dimg", 2, &alpha), (b"auxl", 2, &[1])])));
+    // Auxiliary images that are not alpha images.
+    let auxiliary = |count: u16| {
+        let mut items: Vec<Item> = vec![(1, b"av01", &[], &[1])];
+        let mut references: Vec<(&[u8; 4], u16, &[u16])> = vec![];
+        for id in 2..=count {
+            items.push((id, b"av01", &[], &[1]));
+            references.push((b"auxl", id, &[1]));
+        }
+        container(&items, &[ispe(32, 32)], &references)
+    };
+    assert!(reads(&auxiliary(100)));
+    assert!(!reads(&auxiliary(20_000)));
+}
+
+/// The alpha image is found by its `auxC` name, up to a zero byte or the end of the box.
+#[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
+#[test]
+fn the_alpha_image_is_named_by_auxc() {
     use super::avifbox::Container;
     const ALPHA_NAME: &[u8] = b"urn:mpeg:mpegB:cicp:systems:auxiliary:alpha";
     let file = |name: &[u8], references: &[(&[u8; 4], u16, &[u16])]| {
@@ -391,9 +428,6 @@ fn the_alpha_image_is_named_by_auxc_and_referred_to_once() {
         assert_eq!(images(&file(&[ALPHA_NAME, end].concat(), &[(b"auxl", 2, &[1])])), Some(want), "{end:?}");
     }
     assert_eq!(images(&file(b"urn:mpeg:mpegB:cicp:systems:auxiliary:depth\0", &[(b"auxl", 2, &[1])])), Some(vec![1]));
-    let twice = file(ALPHA_NAME, &[(b"auxl", 2, &[1]), (b"auxl", 2, &[1])]);
-    assert_eq!(images(&twice), None);
-    assert!(super::avifread::decode(&twice, MAX_RASTER_ALLOC).unwrap_err().contains("the AVIF file can't be read"));
 }
 
 /// An RGB ICC profile (version 2.1, XYZ connection space) with one lookup table of two grid points,

@@ -155,16 +155,17 @@ mod decoder {
         if items.into_iter().any(|item| container.layered(*item)) {
             return Err(UNSUPPORTED.into());
         }
-        // Several copies of the image are held at once: 16-bit RGBA samples, the 8-bit RGBA pixels
-        // beside them when the file has more than 8 bits, and for PQ and HLG images two in 32-bit
-        // floating point as well. Without an `nclx` box only the AV1 data says whether an image is
-        // one of them, so it counts as one. The AV1 decoder keeps to a memory budget of its own,
-        // which holds a dozen pictures.
-        let bytes_per_pixel = match container.transfer(container.primary) {
-            Some(16 | 18) | None => 32,
-            Some(_) if container.deep(parts.tile.unwrap_or(container.primary)) => 12,
-            Some(_) => 8,
+        // Several copies of the image are held at once: two of 16-bit samples whatever the file's
+        // bit depth, and for PQ and HLG images one of them with two in 32-bit floating point. The
+        // 8-bit RGBA pixels made here take less than what the decoder has let go by then. Without
+        // an `nclx` box only the AV1 data says whether an image is PQ or HLG, so it counts as one.
+        // The AV1 decoder keeps to a memory budget of its own, which holds a dozen pictures.
+        let bytes_per_sample = match container.transfer(container.primary) {
+            Some(16 | 18) | None => 2 + 4 + 4,
+            Some(_) => 2 + 2,
         };
+        // An image without an alpha image has three channels.
+        let bytes_per_pixel = bytes_per_sample * if parts.images.len() > 1 { 4 } else { 3 };
         let limits = Limits { max_pixels: max_alloc / bytes_per_pixel, ..Limits::default() };
         check_grids(&container, &parts.grids, &limits)?;
         let image = picture(bytes, &limits, false).map_err(|e| message(&e))?;
@@ -212,11 +213,6 @@ mod decoder {
             let intent = [Intent::RelativeColorimetric, Intent::Perceptual].into_iter().find(converts)?;
             Some((profile, intent))
         });
-        // The decoded samples are still held while the RGBA pixels are made. This refuses a file that
-        // declares fewer bits than it has.
-        if rgba_size.saturating_add(image.data().len() as u64) > max_alloc {
-            return Err(too_large());
-        }
         let read = |s: &[u8]| -> f32 {
             match sample {
                 SampleType::U8 => f32::from(s.first().copied().unwrap_or(0)) / 255.0,
