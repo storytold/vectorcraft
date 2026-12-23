@@ -10323,7 +10323,10 @@ A CMYK embedded image is recolored from its inks, and it stays a CMYK image (8 b
 profile) when every new color is CMYK, as with `edit.colors.invert`, `edit.colors.saturate` and
 `edit.colors.adjustBalance` without `convert`. `edit.colors.toCMYK` stores an opaque RGB image as a CMYK image, and
 leaves a CMYK image unchanged. An RGB image with transparent pixels stays RGB, and so does one whose Color Mask
-hides pixels, because a CMYK image can't be masked.
+hides pixels, because a CMYK image can't be masked. `edit.colors.toCMYK`, and `edit.colors.adjustBalance` with
+`mode: "cmyk"`, `convert: true` and no ink moved, leave the pixels of such an image as they are and don't count it in
+`changed`. `warning`, which the app shows in the status bar, then gives the number of images left as they are, and
+`warningDetails` lists each warning on its own. A pass that also changes the colors, such as `recolor.apply`, shows the new inks in the image's RGB pixels.
 `edit.colors.toRGB`, and any other pass that gives RGB colors, stores a CMYK image as an RGB image.
 A recolored image, and one `edit.colors.toIndexed` converts, declares the resolution its original declares (a
 PNG rounds it to whole pixels per meter), so `file.place` with `replace: true` sizes the new art by that resolution, as

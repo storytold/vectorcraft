@@ -48,6 +48,10 @@ pub type PixelPick<'a> = (Option<[f64; 4]>, usize, &'a dyn Fn(f64, f64) -> bool)
 /// every pixel is opaque ([`ImageBlob::darkness_and_alpha`]).
 pub type DarknessAndAlpha = (u32, u32, Vec<u8>, Option<Vec<u8>>);
 
+/// The image can't be stored as a CMYK image ([`ImageBlob::convert_to_cmyk`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NotCmyk;
+
 /// Raw samples with the embedded ICC and decoded pixel model.
 pub type ProfiledSamples<T> = (T, Option<Vec<u8>>, ProfileKind);
 
@@ -167,19 +171,45 @@ impl ImageBlob {
     /// nothing changed: a CMYK image whose inks all stay, or an RGB image that stays RGB with the
     /// same pixels.
     pub fn map_colors(&self, use_embedded_profile: bool, mut f: impl FnMut(Color) -> Color) -> Option<ImageBlob> {
-        let (inks, alpha) = match extra_samples_tiff_inks(&self.bytes).ok()? {
-            Some((inks, alpha)) => (Some(inks), Some(alpha)),
-            None => (self.cmyk(), None),
-        };
-        if let Some(inks) = inks {
-            let profile = self.cmyk_icc_profile();
-            let own = profile.as_deref().filter(|_| use_embedded_profile).and_then(|icc| cms::active().with_cmyk_icc(icc).ok());
-            let recolor = || self.map_inks(&inks, alpha.as_deref(), profile.as_deref(), f);
-            return match own {
-                Some(own) => cms::with_active(Arc::new(own), recolor),
-                None => recolor(),
-            };
+        match self.map_own_inks(use_embedded_profile, &mut f) {
+            Some(new) => new,
+            None => self.map_rgb_colors(false, f),
         }
+    }
+
+    /// [`Self::map_colors`] for an `f` that only converts colors to CMYK. [`NotCmyk`] for an RGB
+    /// image that can't be stored as a CMYK image (one with transparent pixels, with more pixels
+    /// than [`Inks`] holds, or that can't be decoded): its pixels would show the new inks in RGB,
+    /// and the next conversion would move them again.
+    pub fn convert_to_cmyk(&self, use_embedded_profile: bool, mut f: impl FnMut(Color) -> Color) -> Result<Option<ImageBlob>, NotCmyk> {
+        match self.map_own_inks(use_embedded_profile, &mut f) {
+            Some(new) => Ok(new),
+            None if self.is_cmyk() => Ok(None),
+            None => self.map_rgb_colors(true, f).map(Some).ok_or(NotCmyk),
+        }
+    }
+
+    /// [`Self::map_colors`] of a CMYK image, from its inks. `None` for an image without inks to
+    /// read.
+    fn map_own_inks(&self, use_embedded_profile: bool, f: impl FnMut(Color) -> Color) -> Option<Option<ImageBlob>> {
+        let (inks, alpha) = match extra_samples_tiff_inks(&self.bytes) {
+            Ok(Some((inks, alpha))) => (inks, Some(alpha)),
+            Ok(None) => (self.cmyk()?, None),
+            // CMYK samples that can't be read.
+            Err(_) => return Some(None),
+        };
+        let profile = self.cmyk_icc_profile();
+        let own = profile.as_deref().filter(|_| use_embedded_profile).and_then(|icc| cms::active().with_cmyk_icc(icc).ok());
+        let recolor = || self.map_inks(&inks, alpha.as_deref(), profile.as_deref(), f);
+        Some(match own {
+            Some(own) => cms::with_active(Arc::new(own), recolor),
+            None => recolor(),
+        })
+    }
+
+    /// [`Self::map_colors`] of an image read as RGB. With `only_cmyk`, `None` also when the new
+    /// image would not be a CMYK image.
+    fn map_rgb_colors(&self, only_cmyk: bool, mut f: impl FnMut(Color) -> Color) -> Option<ImageBlob> {
         // The new image carries no profile, so the colors are read as they are drawn. `f` gets
         // each one in the working RGB space, where `Color::Rgb` values live. `None`: `f` gave the
         // color back as it got it, and the pixel keeps its bytes.
@@ -202,6 +232,9 @@ impl ImageBlob {
             if let Some(inks) = all_ink_bytes(colors).and_then(|data| Inks::new(width, height, data)) {
                 return Self::cmyk_tiff_at(&inks, crate::ppi::resolution(&self.bytes));
             }
+        }
+        if only_cmyk {
+            return None;
         }
         let mut changed = false;
         for px in img.pixels_mut().filter(|p| p.0[3] > 0) {
@@ -946,6 +979,18 @@ mod tests {
         assert!(!out.is_cmyk(), "an image with transparency keeps its alpha as RGB");
         assert_eq!(pixels(&out)[1], [0, 0, 0, 0], "the transparent pixel is left alone");
         assert!(opaque.map_colors(false, |c| c).is_none(), "RGB results with the same pixels change nothing");
+    }
+
+    /// A conversion to CMYK stores an opaque image's inks, leaves a CMYK image as it is, and tells
+    /// an image with a transparent pixel or one that can't be decoded apart from it.
+    #[test]
+    fn convert_to_cmyk_gives_only_cmyk_images() {
+        let to_cmyk = |b: &ImageBlob| b.convert_to_cmyk(false, |c| c.in_model(cms::Model::Cmyk));
+        let inked = to_cmyk(&blob(&[[0, 255, 0, 255], [0, 0, 0, 255]], 2, 1)).unwrap().unwrap();
+        assert_eq!(inked.cmyk().map(|i| i.data), Some(vec![255, 0, 255, 0, 0, 0, 0, 255]));
+        assert!(to_cmyk(&inked).is_ok_and(|new| new.is_none()), "the inks stay");
+        assert_eq!(to_cmyk(&blob(&[[0, 255, 0, 255], [0, 0, 0, 0]], 2, 1)).err(), Some(NotCmyk), "a clear pixel");
+        assert_eq!(to_cmyk(&ImageBlob::png(vec![1, 2, 3])).err(), Some(NotCmyk), "undecodable");
     }
 
     /// A CMYK image gives the map its inks; CMYK results keep it CMYK with its profile, RGB ones
