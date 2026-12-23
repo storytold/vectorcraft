@@ -19361,7 +19361,8 @@ CMYK, indexed and spot colours (a Separation ink becomes a spot swatch, painted 
 `clipsave`/`cliprestore`), `gsave`/`grestore`, `save`/`restore`, transforms, procedures with `bind def`, loops,
 dictionaries (the standard ones are values in `systemdict`; `dictstack`, `internaldict`), arrays and strings whose
 intervals share storage, resources (categories made from `Generic`, `resourceforall`), executable filters (`cvx exec`
-runs their data; `flushfile` skips it), axial and radial shadings and shading patterns (gradients), images and image
+runs their data; `flushfile` skips it), axial and radial shadings and shading patterns (gradients; one in several inks gets
+more stops where its tint transform doesn't mix the colors of two stops linearly), images and image
 masks (data in the file through ASCII85, hex, run-length, Flate, LZW or DCT filters, or from procedures), and type as
 point type in the font the file names (embedded Type 1 and Type 42 fonts' characters and widths come from the font program they carry, and the show operators' spacing along the baseline is kept as tracking, while spacing that moves characters off it (`yshow`, `xyshow`) makes a text object per character; CID-keyed fonts draw the glyphs of the Type 0 and Type 2 CIDFonts the file carries, CIDFonts in a FontSet's Compact Font Format data included; a CID-keyed font whose CIDFont the file only names, over a predefined CMap such as `UniJIS-UCS2-H`, `90ms-RKSJ-H` or `GBK-EUC-H`, sets the characters its codes stand for as type in the font of the CIDFont's name, as vertical type over a `-V` CMap, and type in a predefined CMap that can't be read is left out with a warning). In a file in Illustrator's own format
 (Illustrator 3–8 `.ai` and their EPS, written with the prolog that defines its operators) the groups it writes (`u` …

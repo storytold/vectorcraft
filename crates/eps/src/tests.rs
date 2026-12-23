@@ -813,14 +813,12 @@ fn spot_gradient_doc_of(gradient: Gradient) -> Document {
     d
 }
 
-/// The solid fill colors of the objects of `d`, down through groups.
-fn fill_colors(d: &Document) -> Vec<Color> {
-    fn walk(n: &Node, out: &mut Vec<Color>) {
+/// The fills of the objects of `d`, down through groups.
+fn fill_paints(d: &Document) -> Vec<Paint> {
+    fn walk(n: &Node, out: &mut Vec<Paint>) {
         for i in &n.appearance.items {
-            if let AppearanceItem::Fill(f) = i
-                && let Some(c) = f.paint.color()
-            {
-                out.push(c);
+            if let AppearanceItem::Fill(f) = i {
+                out.push(f.paint.clone());
             }
         }
         for c in n.children().into_iter().flatten() {
@@ -832,6 +830,11 @@ fn fill_colors(d: &Document) -> Vec<Color> {
         walk(l, &mut out);
     }
     out
+}
+
+/// The solid fill colors of the objects of `d`, down through groups.
+fn fill_colors(d: &Document) -> Vec<Color> {
+    fill_paints(d).iter().filter_map(Paint::color).collect()
 }
 
 /// Whether one of `colors` is CMYK `want`, to within rounding.
@@ -1170,6 +1173,54 @@ fn a_device_n_space_has_an_rgb_alternate_only_when_every_ink_has_one() {
         assert!(ps.contains(&format!("/VCdn0 [/DeviceN [{colorants}] /DeviceCMYK {{2 array astore")), "{ps}");
         checked_page(&ps);
     }
+}
+
+/// The tint transform of two spot inks with an RGB alternate multiplies the light each leaves, so
+/// the colors between two stops are not the mix of the stops' colors. The reader keeps them.
+#[test]
+fn a_gradient_between_two_spot_inks_defined_in_rgb_opens_with_its_colors_between_the_stops() {
+    let (navy, moss) = (Color::rgb(0.0, 0.0, 0.3), Color::rgb(0.0, 0.3, 0.0));
+    let read = |gradient: Gradient| {
+        let mut d = spot_gradient_doc_of(gradient);
+        d.swatches.extend([spot_swatch("Navy Ink", navy), spot_swatch("Moss Ink", moss)]);
+        let out = export(&d, &opts(&d), None, None).unwrap();
+        let ps = text(&out);
+        assert!(ps.contains("/DeviceN [") && checked_page(&ps).contains("shfill"), "{ps}");
+        let mut gradients: Vec<Gradient> = fill_paints(&import(&out.bytes).unwrap().document)
+            .into_iter()
+            .filter_map(|p| if let Paint::Gradient(g) = p { Some(g.gradient) } else { None })
+            .collect();
+        assert_eq!(gradients.len(), 1, "{gradients:?}");
+        gradients.remove(0)
+    };
+    let near = |g: &Gradient, t: f32, want: [f32; 3]| {
+        let (color, _) = g.sample(t);
+        assert!(is_rgb(color, want), "{:?} at {t}: {color:?}, not {want:?}", g.kind);
+    };
+    for kind in [GradientKind::Linear, GradientKind::Radial] {
+        // Halfway, half of each ink leaves 0.5 × 0.5, 0.5 × 0.65 and 0.65 × 0.5 of the light.
+        let g = read(Gradient::new(kind, vec![spot_stop(0.0, "Navy Ink", navy, 1.0), spot_stop(1.0, "Moss Ink", moss, 1.0)]));
+        near(&g, 0.0, [0.0, 0.0, 0.3]);
+        near(&g, 0.5, [0.25, 0.325, 0.325]);
+        near(&g, 1.0, [0.0, 0.3, 0.0]);
+    }
+    // A stretch in one ink stays two stops, the hard change after it stays hard, and a short
+    // stretch keeps its colors away from its middle too.
+    let stops = vec![
+        spot_stop(0.0, "Navy Ink", navy, 1.0),
+        spot_stop(0.5, "Navy Ink", navy, 0.5),
+        spot_stop(0.5, "Navy Ink", navy, 1.0),
+        spot_stop(0.5625, "Moss Ink", moss, 1.0),
+    ];
+    let g = read(Gradient::new(GradientKind::Linear, stops));
+    let offsets: Vec<f32> = g.stops.iter().map(|s| s.offset).collect();
+    assert!(offsets.starts_with(&[0.0, 0.5, 0.5]) && offsets[3] > 0.5, "{offsets:?}");
+    assert!(is_rgb(g.stops[1].color, [0.5, 0.5, 0.65]) && is_rgb(g.stops[2].color, [0.0, 0.0, 0.3]), "{:?}", g.stops);
+    // A quarter of the way, 0.75 of Navy Ink and 0.25 of Moss Ink.
+    near(&g, 0.515625, [0.25 * 0.75, 0.25 * 0.825, 0.475 * 0.75]);
+    // With CMYK alternates the inks add up, so the colors are the mix of the stops' colors.
+    let g = read(Gradient::new(GradientKind::Linear, vec![spot_stop(0.0, "Gold Ink", GOLD, 1.0), spot_stop(1.0, "Leaf Ink", LEAF, 0.5)]));
+    assert_eq!(g.stops.len(), 2, "{:?}", g.stops);
 }
 
 #[test]

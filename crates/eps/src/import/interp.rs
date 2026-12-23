@@ -161,6 +161,14 @@ pub(crate) type Type42Cache = Vec<(Shared<Obj>, Option<Rc<super::type42::Font>>)
 /// Most procedure names a [`Fault`] keeps.
 const FAULT_PROCS: usize = 3;
 
+/// What is left of a budget apart from the program's (see [`Interp::on_spare`]): operations, and
+/// bytes asked for.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Spare {
+    pub ops: u64,
+    pub memory: usize,
+}
+
 /// Where a `save` was made: the graphics states saved and the journal's length then.
 #[derive(Clone, Copy, Debug)]
 struct SaveMark {
@@ -474,6 +482,24 @@ impl<'a> Interp<'a> {
             return Err(PsError::Limit("the program runs too long"));
         }
         Ok(())
+    }
+
+    /// What `f` gives on the budget `spare`, which goes down by what `f` takes; `None` when `f`
+    /// fails or needs more, which isn't an error of the program. It leaves the program's own budget
+    /// as it was, and nothing `f` pushed on the stacks.
+    pub(super) fn on_spare<R>(&mut self, spare: &mut Spare, f: impl FnOnce(&mut Self) -> Res<R>) -> Option<R> {
+        let (depth, stack, dicts, fault) = (self.depth, self.stack.len(), self.dicts.len(), self.fault.clone());
+        let ops = std::mem::replace(&mut self.ops, 0);
+        let max_ops = std::mem::replace(&mut self.max_ops, spare.ops);
+        let allocated = std::mem::replace(&mut self.allocated, MAX_MEMORY.saturating_sub(spare.memory));
+        let r = f(self).ok();
+        spare.ops = self.ops_left();
+        spare.memory = MAX_MEMORY.saturating_sub(self.allocated);
+        (self.ops, self.max_ops, self.allocated) = (ops, max_ops, allocated);
+        self.stack.truncate(stack);
+        self.dicts.truncate(dicts);
+        (self.depth, self.fault) = (depth, fault);
+        r
     }
 
     /// An object as read or met in a procedure body: executable names and operators run, the

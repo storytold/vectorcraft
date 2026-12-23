@@ -1057,6 +1057,24 @@ fn gradients_stitched_from_linear_pieces_keep_or_sample_their_stops() {
     assert_eq!(stitch_stops(&stitched(1025)).len(), 33);
 }
 
+/// The colors between the stops of a gradient in two inks have a budget of their own. A tint
+/// transform that runs longer between the stops than the whole program may costs the gradient
+/// those colors, and the rest of the page is still read.
+#[test]
+fn a_tint_transform_that_runs_too_long_between_the_stops_of_a_gradient_keeps_the_rest_of_the_page() {
+    let r = read(
+        "<< /ShadingType 2 /ColorSpace [/DeviceN [(Navy Ink) cvn (Moss Ink) cvn] /DeviceRGB \
+         { pop dup 0.4 gt 1 index 0.6 lt and { 1000000000 { 0 pop } repeat } if 0 0 }] /Coords [0 0 100 0] \
+         /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0] /C1 [0 1] /N 1 >> >> shfill 0 0 10 10 rectfill",
+    );
+    assert!(r.warnings.iter().any(|w| w == super::graphics::CURVES_CUT), "{:?}", r.warnings);
+    let o = objects(&r.document);
+    let [gradient, _] = o.as_slice() else { panic!("the gradient and the rectangle: {o:?}") };
+    let Some(Paint::Gradient(g)) = fill(gradient) else { panic!("{gradient:?}") };
+    let colors: Vec<Color> = g.gradient.stops.iter().map(|s| s.color).collect();
+    assert_eq!(colors, [Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 0.0)]);
+}
+
 /// A malformed stitching function with a single piece but thousands of bounds is sampled, not
 /// turned into thousands of stops. This is the one case the stop-count `.filter` catches on its
 /// own: the one piece is under the Functions-length guard, so only the bound count is out of range.
