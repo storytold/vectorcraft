@@ -164,8 +164,13 @@ pub const STEP_LABEL: &str = "Run Script";
 
 /// `id`, as `vc.run` is given it, is one a script may not run: a command that would leave the run's
 /// transaction, change something outside the documents that a rollback could not put back, or clear
-/// the undo steps from before the run, which the run keeps.
+/// the undo steps from before the run, which the run keeps. Of the `plugin.*` commands a script may
+/// run only `plugin.run`, an installed filter's run on the documents; the commands plug-ins add
+/// (`plugin.<id>.<command>`) are refused with the ones that install, approve and remove plug-ins.
+/// What a filter writes to its own settings and cache, with the permissions a person granted it, is
+/// the one change of `plugin.run` that a rollback leaves in place, as an undo does.
 pub fn refused_to_scripts(id: &str) -> bool {
+    const ALLOWED: &[&str] = &["script.check", "stroke.widthProfile.setStart", "plugin.run"];
     const PREFIXES: &[&str] = &[
         "script.",
         "plugin.",
@@ -200,7 +205,7 @@ pub fn refused_to_scripts(id: &str) -> bool {
         "edit.clearHistory",
     ];
     let saved_preset = (id.contains("resets.") || id.contains(".preset.")) && !id.ends_with(".list") && !id.ends_with(".apply");
-    id != "script.check" && id != "stroke.widthProfile.setStart" && (saved_preset || PREFIXES.iter().any(|p| id.starts_with(p)) || IDS.contains(&id))
+    !ALLOWED.contains(&id) && (saved_preset || PREFIXES.iter().any(|p| id.starts_with(p)) || IDS.contains(&id))
 }
 
 /// The error for a script's command that [`refused_to_scripts`] names.
@@ -517,8 +522,8 @@ struct World {
 
 /// The choices outside the documents that a script's commands can change: the preferences, the
 /// global edit options, the Select Similar Objects attribute, the recent URLs, the chosen gradient stop, freeform point and appearance
-/// item, the Eyedropper's sample, the envelope defaults, the Caps Lock state, whether `view.capsLock` set it, and
-/// whether Overprint Preview turns on when the run ends.
+/// item, the Eyedropper's sample, the envelope defaults, the Repeater new Repeaters take their settings from, the Caps
+/// Lock state, whether `view.capsLock` set it, and whether Overprint Preview turns on when the run ends.
 #[derive(Clone)]
 struct Choices {
     prefs: crate::Prefs,
@@ -534,6 +539,7 @@ struct Choices {
     freeform_point: Option<(usize, cmd::gradient::StopOwner)>,
     active_appearance_item: Option<cmd::appearance::ActiveItem>,
     envelope_defaults: Option<(vectorcraft_doc::live::EnvelopeOptions, f64)>,
+    repeater_last: Option<cmd::repeater::last::LastRepeater>,
 }
 
 impl Choices {
@@ -552,6 +558,7 @@ impl Choices {
             freeform_point: s.freeform_point,
             active_appearance_item: s.active_appearance_item.clone(),
             envelope_defaults: s.envelope_defaults,
+            repeater_last: s.repeater_last.clone(),
         }
     }
 
@@ -572,6 +579,7 @@ impl Choices {
         s.freeform_point = self.freeform_point;
         s.active_appearance_item = self.active_appearance_item;
         s.envelope_defaults = self.envelope_defaults;
+        s.repeater_last = self.repeater_last;
     }
 
     fn swap(&mut self, s: &mut Session) {
@@ -589,6 +597,7 @@ impl Choices {
         swap(&mut self.freeform_point, &mut s.freeform_point);
         swap(&mut self.active_appearance_item, &mut s.active_appearance_item);
         swap(&mut self.envelope_defaults, &mut s.envelope_defaults);
+        swap(&mut self.repeater_last, &mut s.repeater_last);
     }
 }
 

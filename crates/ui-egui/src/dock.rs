@@ -2282,6 +2282,48 @@ pub(crate) mod tests {
         assert_eq!(runs_in(&mut panel, 5), 0, "the frames after replay it");
     }
 
+    /// Hide Snap Options in the Properties Panel takes the Snap Options section out of the replayed panel and leaves its
+    /// neighbors and the snapping itself as they were. Turned off, it brings the section back. Hide Snapping Controls in
+    /// the Status Bar leaves the panel alone.
+    #[test]
+    fn hiding_snap_options_removes_only_that_section_from_properties() {
+        let mut app = properties_app();
+        app.run("select.none", json!({})).unwrap();
+        let mut panel = Panel::showing(app, |app, ui| super::panel_body(app, ui, "properties"));
+        panel.room(egui::vec2(400.0, 1400.0));
+        runs_in(&mut panel, 12);
+        let names = |panel: &Panel| panel.texts().into_iter().map(|(text, _)| text).collect::<Vec<_>>();
+        let snaps = |panel: &Panel| {
+            let app = panel.app();
+            (app.ui.view.snap_to_point, app.ui.view.snap_to_grid)
+        };
+        let (shown, before) = (names(&panel), snaps(&panel));
+        let section = ["Snap Options", "Snap to Point", "Snap to Grid"];
+        for name in section {
+            assert!(shown.iter().any(|text| text == name), "the panel shows {name} by default: {shown:?}");
+        }
+        let set = |panel: &mut Panel, key: &str, value: bool| {
+            panel.app().run("prefs.set", json!({"key": key, "value": value})).unwrap();
+            runs_in(panel, 3)
+        };
+        let measures = || crate::panels::properties::SECTION_MEASURES.with(Cell::get);
+        set(&mut panel, "hideStatusBarSnapping", true);
+        assert_eq!(names(&panel), shown, "the status bar's setting leaves the panel alone");
+
+        assert_eq!(runs_in(&mut panel, 3), 0, "idle frames replay the panel");
+        let measured = measures();
+        assert!(set(&mut panel, "hidePropertiesSnapOptions", true) > 0, "the setting runs the replayed panel");
+        assert!(measures() > measured, "the sections left are measured before they are placed");
+        let rest: Vec<String> = shown.iter().filter(|text| !section.contains(&text.as_str())).cloned().collect();
+        assert_eq!(names(&panel), rest, "only the Snap Options section leaves the panel");
+        assert_eq!(snaps(&panel), before, "hiding the section changes no snapping");
+
+        let measured = measures();
+        set(&mut panel, "hidePropertiesSnapOptions", false);
+        assert!(measures() > measured, "the section is measured before it comes back");
+        assert_eq!(names(&panel), shown, "the section comes back");
+    }
+
     /// A saved artboard preset added without a command, with the active artboard's size, names the artboard's size in
     /// the Artboard tool's Preset menu button in the frames after without input.
     #[test]

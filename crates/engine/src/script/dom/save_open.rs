@@ -10,7 +10,8 @@
 //! <https://ai-scripting.docsforadobe.dev/jsobjref/ExportOptionsJPEG/>,
 //! <https://ai-scripting.docsforadobe.dev/jsobjref/ExportOptionsSVG/>,
 //! <https://ai-scripting.docsforadobe.dev/jsobjref/ExportOptionsAutoCAD/> and
-//! <https://ai-scripting.docsforadobe.dev/jsobjref/PDFFileOptions/> describe.
+//! <https://ai-scripting.docsforadobe.dev/jsobjref/PDFFileOptions/> and
+//! <https://ai-scripting.docsforadobe.dev/jsobjref/OpenOptionsAutoCAD/> describe.
 //!
 //! Each method runs a command (`file.saveAs`, `document.export`, `document.open`) inside the run's
 //! transaction and writes command warnings to the run's console.
@@ -66,6 +67,9 @@
 //!   an object with `pageToOpen` and `pDFCropToBox`, used for that call only. Any other property
 //!   but `typename` and `parent` throws the same error, unless it is `undefined`.
 //!   Page and crop options require PDF content, including PDF-compatible `.ai` and `.ait` files.
+//!   An `OpenOptionsAutoCAD` object selects the built-in DXF or DWG reader and maps the drawing
+//!   through the same import options as the desktop dialog. Its unit ratio is drawing units per
+//!   chosen unit, and ScaleByValue applies its percentage after that unit mapping.
 //!   Built-in file reads by script commands reject files over 8 MiB and cap the read at 8 MiB plus one byte.
 //! - Optional arguments use defaults when omitted or `undefined`; explicit `null` throws a type error.
 //! - Each method sends command warnings to the Script Console with its name as the prefix.
@@ -109,6 +113,7 @@ pub(super) const ENUMS: &[(&str, &[&str])] = &[
     ),
     ("AutoCADExportFileFormat", &["DXF", "DWG"]),
     ("AutoCADExportOption", &["PreserveAppearance", "MaximizeEditability"]),
+    ("AutoCADGlobalScaleOption", &["OriginalSize", "ScaleByValue", "FitArtboard"]),
     ("AutoCADRasterFormat", &["PNG", "JPEG"]),
     ("AutoCADUnit", &["Points", "Picas", "Inches", "Millimeters", "Centimeters", "Pixels"]),
     (
@@ -701,6 +706,17 @@ fn members_of(name: &str) -> &'static [&'static str] {
     ENUMS.iter().find(|(n, _)| *n == name).map_or(&[][..], |(_, m)| *m)
 }
 
+fn autocad_unit(d: &Data, what: &str) -> std::result::Result<Unit, HostError> {
+    Ok(match member(d, "AutoCADUnit", members_of("AutoCADUnit"), what)? {
+        "Points" => Unit::Points,
+        "Picas" => Unit::Picas,
+        "Inches" => Unit::Inches,
+        "Millimeters" => Unit::Millimeters,
+        "Centimeters" => Unit::Centimeters,
+        _ => Unit::Pixels,
+    })
+}
+
 fn autocad_map(name: &str, d: &Data, p: &mut Map<String, Value>) -> std::result::Result<bool, HostError> {
     let what = format!("ExportOptionsAutoCAD.{name}");
     let pick = |enumeration: &str| member(d, enumeration, members_of(enumeration), &what);
@@ -737,14 +753,7 @@ fn autocad_map(name: &str, d: &Data, p: &mut Map<String, Value>) -> std::result:
             p.insert("scaleLineweights".into(), json!(boolean(d, &what)?));
         }
         "unit" => {
-            let unit = match pick("AutoCADUnit")? {
-                "Points" => Unit::Points,
-                "Picas" => Unit::Picas,
-                "Inches" => Unit::Inches,
-                "Millimeters" => Unit::Millimeters,
-                "Centimeters" => Unit::Centimeters,
-                _ => Unit::Pixels,
-            };
+            let unit = autocad_unit(d, &what)?;
             p.insert("unit".into(), json!(unit.key()));
         }
         "unitScaleRatio" => {
@@ -827,6 +836,69 @@ fn export_kind(d: &Data) -> std::result::Result<ExportKind, HostError> {
         "TIFF" => raster("tiff", &["tif", "tiff"]),
         other => return Err(HostError::Error(format!("ExportType.{other} is not available yet"))),
     })
+}
+
+fn autocad_open_starts() -> Vec<(&'static str, Data)> {
+    vec![
+        ("centerArtwork", Data::Bool(true)),
+        ("globalScaleOption", text("AutoCADGlobalScaleOption.FitArtboard")),
+        ("globalScalePercent", num(100.0)),
+        ("mergeLayers", Data::Bool(false)),
+        ("scaleLineweights", Data::Bool(false)),
+        ("selectedLayoutName", text("")),
+        ("unit", text("AutoCADUnit.Millimeters")),
+        ("unitScaleRatio", num(1.0)),
+    ]
+}
+
+fn autocad_open_map(name: &str, d: &Data, p: &mut Map<String, Value>) -> std::result::Result<bool, HostError> {
+    let what = format!("OpenOptionsAutoCAD.{name}");
+    let (key, value) = match name {
+        "centerArtwork" => ("center", json!(boolean(d, &what)?)),
+        "mergeLayers" | "scaleLineweights" => (name, json!(boolean(d, &what)?)),
+        "globalScaleOption" => ("mode", json!(member(d, "AutoCADGlobalScaleOption", members_of("AutoCADGlobalScaleOption"), &what)?)),
+        "globalScalePercent" | "unitScaleRatio" => {
+            let Data::Number(n) = d else { return Err(HostError::Type(format!("{what} must be a number"))) };
+            if name == "globalScalePercent" && !(0.0..=100.0).contains(n) {
+                return Err(HostError::Range(format!("{what} must be from 0 to 100")));
+            }
+            if name == "unitScaleRatio" && !n.is_finite() {
+                return Err(HostError::Range(format!("{what} must be finite")));
+            }
+            (name, json!(n))
+        }
+        "selectedLayoutName" => {
+            let Data::String(layout) = d else { return Err(HostError::Type(format!("{what} must be a string"))) };
+            if layout.len() > MAX_TEXT_BYTES {
+                return Err(HostError::Range(format!("{what} is too long")));
+            }
+            ("layout", json!(layout))
+        }
+        "unit" => ("unit", json!(autocad_unit(d, &what)?.key())),
+        "parent" => return Ok(true),
+        _ => return Ok(false),
+    };
+    p.insert(key.into(), value);
+    Ok(true)
+}
+
+const AUTOCAD_OPEN: OptionClass = OptionClass { name: "OpenOptionsAutoCAD", map: autocad_open_map, kept: &[], starts: autocad_open_starts };
+
+fn autocad_open_params(options: &Data) -> std::result::Result<Value, HostError> {
+    let mut p = options_params(&AUTOCAD_OPEN, &with_starts(&AUTOCAD_OPEN, options))?;
+    let mode = p.remove("mode");
+    let percent = p.remove("globalScalePercent").and_then(|v| v.as_f64()).unwrap_or(100.0);
+    let ratio = p.remove("unitScaleRatio").and_then(|v| v.as_f64()).unwrap_or(1.0);
+    let fit = mode.as_ref().and_then(Value::as_str) == Some("FitArtboard");
+    p.insert("fit".into(), json!(fit));
+    if !fit {
+        let scale = if mode.as_ref().and_then(Value::as_str) == Some("ScaleByValue") { ratio / (percent / 100.0) } else { ratio };
+        if !vectorcraft_cad::SCALE_RANGE.contains(&scale) {
+            return Err(HostError::Range("OpenOptionsAutoCAD requests a drawing scale outside the CAD reader's positive range".into()));
+        }
+        p.insert("scale".into(), json!(scale));
+    }
+    Ok(Value::Object(p))
 }
 
 /// The command's params for the options object `d` of `class`, read as the module's rules say.
@@ -1098,10 +1170,14 @@ fn app_open(h: &Host, a: &[Data]) -> Answer {
         let mode = if member(d, "DocumentColorSpace", &["CMYK", "RGB"], "documentColorSpace")? == "RGB" { "rgb" } else { "cmyk" };
         p.insert("colorMode".into(), json!(mode));
     }
-    if let Some(o) = given(arg(a, 3)) {
-        let Data::Object(items) = o else { return Err(HostError::Type("open's options must be a PDFFileOptions record".into())) };
+    if let Some(o) = given(arg(a, 3)).filter(|o| typename(o) == Some(AUTOCAD_OPEN.name)) {
+        p.insert("dxf".into(), autocad_open_params(o)?);
+    } else if let Some(o) = given(arg(a, 3)) {
+        let Data::Object(items) = o else {
+            return Err(HostError::Type("open's options must be a PDFFileOptions record or OpenOptionsAutoCAD object".into()));
+        };
         if typename(o).is_some_and(|t| t != "PDFFileOptions") {
-            return Err(HostError::Type("open's options must be a PDFFileOptions record".into()));
+            return Err(HostError::Type("open's options must be a PDFFileOptions record or OpenOptionsAutoCAD object".into()));
         }
         for (k, v) in items {
             if matches!(v, Data::Undefined) {
@@ -1362,7 +1438,7 @@ pub(super) fn document_members(l: &Link) -> Vec<Described> {
 /// The option classes: each `new Name()` gives a record with its `typename` and the defaults its
 /// help page gives for the options mapped here.
 pub(super) fn classes(link: &Link) -> Vec<HostClass> {
-    let all = SAVE_CLASSES.iter().map(|(c, _)| c).chain([&PNG24, &JPEG, &SVG, &AUTOCAD]);
+    let all = SAVE_CLASSES.iter().map(|(c, _)| c).chain([&PNG24, &JPEG, &SVG, &AUTOCAD, &AUTOCAD_OPEN]);
     all.map(|c| {
         let l = link.clone();
         let f: HostFunction = Rc::new(move |_: Vec<Data>| {
