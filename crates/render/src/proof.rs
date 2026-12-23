@@ -441,6 +441,30 @@ impl PlateLut {
             (px.r, px.g, px.b) = (r, g, b);
         }
     }
+
+    /// Show art drawn in its ink planes `cmy` and `k` ([`crate::ink::Ink::planes`]) in `cmy`: each
+    /// pixel's own inks, as a placed CMYK image shows its own.
+    pub(crate) fn show_ink_planes(&self, cmy: &mut Pixmap, k: &Pixmap) {
+        let t = self.ink_table();
+        for (p, q) in cmy.data_mut().iter_mut().zip(k.data()).filter(|(p, _)| p.a > 0) {
+            let a = f32::from(p.a);
+            // A plane holds the complement of its inks.
+            let ink = |v: u8, a: u8| if a == 0 { 0.0 } else { 1.0 - (f32::from(v) / f32::from(a)).min(1.0) };
+            let [x, y, z, _] = t.apply([ink(p.r, p.a), ink(p.g, p.a), ink(p.b, p.a), ink(q.r, q.a)]);
+            let [r, g, b] = lab::xyz_to_srgb([x, y, z]).map(|v| (v.clamp(0.0, 1.0) * a).round() as u8);
+            (p.r, p.g, p.b) = (r, g, b);
+        }
+    }
+
+    /// The table of what process inks show as, in XYZ.
+    fn ink_table(&self) -> &CmykLut {
+        self.cmyk.get_or_init(|| {
+            CmykLut::build(|inks| {
+                let [x, y, z] = lab::srgb_to_xyz(self.shown(inks));
+                [x, y, z, 0.0]
+            })
+        })
+    }
 }
 
 /// The tables [`plate_lut`] handed out last, the newest last: a few, so renderers drawing with
@@ -518,12 +542,7 @@ pub(crate) fn plate_image(lut: &PlateLut, key: &ImageKey, pm: &Pixmap, blob: Opt
     let mut out = pm.clone();
     match raw {
         Some(inks) => {
-            let t = lut.cmyk.get_or_init(|| {
-                CmykLut::build(|inks| {
-                    let [x, y, z] = lab::srgb_to_xyz(lut.shown(inks));
-                    [x, y, z, 0.0]
-                })
-            });
+            let t = lut.ink_table();
             for (o, p) in out.data_mut().iter_mut().zip(inks.data.as_chunks::<4>().0) {
                 let [x, y, z, _] = t.apply(p.map(|v| f32::from(v) / 255.0));
                 let a = o.a;
@@ -573,12 +592,7 @@ fn plates_shown(lut: &PlateLut, s: &vectorcraft_doc::separated::Separated, pm: &
             (p.data.as_slice(), inks)
         })
         .collect();
-    let t = lut.cmyk.get_or_init(|| {
-        CmykLut::build(|inks| {
-            let [x, y, z] = lab::srgb_to_xyz(lut.shown(inks));
-            [x, y, z, 0.0]
-        })
-    });
+    let t = lut.ink_table();
     let mut out = pm.clone();
     for (at, o) in out.data_mut().iter_mut().enumerate() {
         let ink = |data: &[u8]| fit.ink(data, at);

@@ -680,11 +680,22 @@ impl Renderer {
         let opts = plate_source_options(f);
         let source = Frame { mt: false, ..plate_source(f, &opts) };
         let mut off = f.offscreen_context(ctx.width(), ctx.height());
-        self.inside_layer(|r| r.paint_content(&mut off, &source, plate_source_ink(&source), paint));
-        off.flush();
-        let mut pm = Pixmap::new(ctx.width(), ctx.height());
-        off.render(&mut pm, &mut self.resources);
-        plates.show_rgb_pixels(&mut pm);
+        let pm = match plate_source_ink(&source).filter(|_| !self.bitmap_ink_pass) {
+            // The planes keep the art's own inks: black ink prints on the black plate alone.
+            Some(ink) => {
+                let [mut cmy, k] = self.inside_layer(|r| r.ink_planes(&mut off, &source, ink, paint));
+                plates.show_ink_planes(&mut cmy, &k);
+                cmy
+            }
+            None => {
+                self.inside_layer(|r| paint(r, &mut off, &source));
+                off.flush();
+                let mut pm = Pixmap::new(ctx.width(), ctx.height());
+                off.render(&mut pm, &mut self.resources);
+                plates.show_rgb_pixels(&mut pm);
+                pm
+            }
+        };
         draw_placed(ctx, Arc::new(pm), Affine::IDENTITY);
     }
 
@@ -709,13 +720,30 @@ impl Renderer {
 
     /// Paint content into `ctx` in both planes of `ink` and draw the two composed into screen
     /// colors, without a soft proof, so an effect that reads whole colors ([`reads_whole_color`])
-    /// reads the content blended in inks. Both passes start with the same symbol, image-stack,
-    /// offscreen, and band pixel allowances. A pattern tile charged earlier is free in a pass only
-    /// when an earlier such effect charged it in both planes. Both passes charge the band pixels they plan to the frame. In a banded frame, both charge
-    /// their stack work to it too. Within a band, the CMY pass charges extra band work and the K
-    /// pass charges the band. Nested effects of this kind, including earlier ones in the same
-    /// appearance stack, paint once in screen colors.
+    /// reads the content blended in inks ([`Self::ink_planes`]).
     fn paint_in_inks(&mut self, ctx: &mut RenderContext, frame: &Frame, ink: Ink, paint: &mut dyn FnMut(&mut Self, &mut RenderContext, &Frame)) {
+        let [mut cmy, k] = self.ink_planes(ctx, frame, ink, paint);
+        // These are offscreen artwork planes, with no display background painted beneath them.
+        let opts = crate::RenderOptions { proof: None, background: None, ..frame.opts.clone() };
+        let (pixels, _) = crate::ink::compose(cmy.data_as_u8_slice(), k.data_as_u8_slice(), &[], &opts, self.threads);
+        cmy.data_as_u8_slice_mut().copy_from_slice(&pixels);
+        draw_placed(ctx, Arc::new(cmy), Affine::IDENTITY);
+    }
+
+    /// Content painted with `paint` in the CMY and K planes of `ink`, drawn through `ctx`, which is
+    /// left empty. Both passes start with the same symbol, image-stack, offscreen, and band pixel
+    /// allowances. A pattern tile charged earlier is free in a pass only when an earlier such effect
+    /// charged it in both planes. Both passes charge the band pixels they plan to the frame. In a
+    /// banded frame, both charge their stack work to it too. Within a band, the CMY pass charges
+    /// extra band work and the K pass charges the band. Nested effects that read whole colors,
+    /// including earlier ones in the same appearance stack, paint once in screen colors.
+    fn ink_planes(
+        &mut self,
+        ctx: &mut RenderContext,
+        frame: &Frame,
+        ink: Ink,
+        paint: &mut dyn FnMut(&mut Self, &mut RenderContext, &Frame),
+    ) -> [Pixmap; 2] {
         let bitmap_ink_pass = std::mem::replace(&mut self.bitmap_ink_pass, true);
         let [cmy_ink, k_ink] = ink.planes();
         let (w, h) = (ctx.width(), ctx.height());
@@ -749,11 +777,7 @@ impl Renderer {
         ctx.render(&mut k, &mut self.resources);
         ctx.reset();
         self.bitmap_ink_pass = bitmap_ink_pass;
-        // These are offscreen artwork planes, with no display background painted beneath them.
-        let opts = crate::RenderOptions { proof: None, background: None, ..frame.opts.clone() };
-        let (pixels, _) = crate::ink::compose(cmy.data_as_u8_slice(), k.data_as_u8_slice(), &[], &opts, self.threads);
-        cmy.data_as_u8_slice_mut().copy_from_slice(&pixels);
-        draw_placed(ctx, Arc::new(cmy), Affine::IDENTITY);
+        [cmy, k]
     }
 
     /// Draw or reuse the Rasterize image on its own grid for this draw's placements.
