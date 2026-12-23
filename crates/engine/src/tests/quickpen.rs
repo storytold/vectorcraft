@@ -2527,6 +2527,13 @@ fn art_hides_what_is_below_it_as_the_canvas_draws_it() {
         let mut d = above(faded.clone());
         own_fill(d.node_mut(layer).unwrap(), opacity);
         check(&format!("a layer's own fill at {opacity}"), &d, hides);
+        let mut art = Node::group(NodeId(0), vec![Arc::new(faded.clone())]);
+        own_fill(&mut art, opacity);
+        let instance = Node::new(sheet, NodeKind::SymbolInstance { symbol: "Sheet".into(), xf: craft_geom::Affine::IDENTITY });
+        let mut d = above(instance);
+        let art = Arc::new(d.reid(&art));
+        d.symbols.push(vectorcraft_doc::Symbol { name: "Sheet".into(), art, dynamic: false });
+        check(&format!("the own fill of a group in a symbol, at {opacity}"), &d, hides);
     }
     // The fill of a group that holds the object paints the object's shape too, so it covers no end of it,
     // and neither does that of a group with a member that is passed over.
@@ -2560,6 +2567,19 @@ fn art_hides_what_is_below_it_as_the_canvas_draws_it() {
     let member = knockout(&|art, held| (art.blend, held.opacity) = (BlendMode::Multiply, 0.5));
     check("a member that multiplies in a faded element", &member, true);
     check("a faded member of an element", &knockout(&|art, _| art.opacity = 0.5), false);
+    // The own fill of an element that a geometry effect moves, over two members without a fill.
+    for (opacity, hides) in [(1.0, true), (0.5, false)] {
+        let moved = knockout(&|art, held| {
+            art.appearance = Appearance::basic(Paint::None, Paint::None, 1.0).into();
+            if let NodeKind::Group { children, .. } = &mut held.kind {
+                children.push(Arc::new(Node { id: mask, ..art.clone() }));
+            }
+            own_fill(held, opacity);
+            let params = json!({"moveH": 2});
+            held.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+        });
+        check(&format!("an element's own fill with a geometry effect, at {opacity}"), &moved, hides);
+    }
     let shaped = |defines| {
         knockout(&|_, held| {
             *held = masked(held.clone(), mask);

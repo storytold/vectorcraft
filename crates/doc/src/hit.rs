@@ -3158,7 +3158,7 @@ fn hit_children(
         chain.pop();
     }
     if let Some(kind) = own_fill_hit(parent, p, opt, symbols)
-        && own_fill_counts(parent, skip)
+        && own_fill_counts(parent, opt, skip)
     {
         return Some(Hit { leaf: parent.id, ancestry: chain.clone(), kind, contents_of: None, layers: 1 });
     }
@@ -3179,10 +3179,15 @@ fn own_fill_hit(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> O
     hit_painted(n, p, opt, symbols)
 }
 
-/// Can the own fills of group or layer `n` hide the object looked at ([`AroundHidden`])? Not when `n`
-/// holds that object, or one that `skip` passes over, whose shape they paint too.
-fn own_fill_counts(n: &Node, skip: &dyn Fn(NodeId) -> bool) -> bool {
-    !AroundHidden::holds(n.id) && n.try_walk(&mut |c| if skip(c.id) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }).is_continue()
+/// Can art with the id of group or layer `n`, its own fills or the area it draws its members as, hide
+/// the object looked at ([`AroundHidden`])? Not when `n` holds that object, or one that `skip` passes
+/// over, whose shape it paints too, nor when `n` has own fills and each shows what is below it: art
+/// drawn with geometry effects keeps the opacity of a fill on a group with the id of `n`, whose
+/// opacity does not count where `n` erases that object.
+fn own_fill_counts(n: &Node, opt: HitOptions, skip: &dyn Fn(NodeId) -> bool) -> bool {
+    let shown = !n.appearance.has_visible_fill() || opt.hits_fill(&n.appearance);
+    let passes_over = || n.try_walk(&mut |c| if skip(c.id) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }).is_break();
+    shown && !AroundHidden::holds(n.id) && !passes_over()
 }
 
 /// Tests whether `p` lies on or inside the evaluated compound area. With Path Only the whole area,
@@ -3256,16 +3261,11 @@ fn drawn_hit(
 fn member_chain(parent: &Node, id: NodeId, opt: HitOptions, skip: &dyn Fn(NodeId) -> bool, editable_only: bool) -> Option<Vec<NodeId>> {
     // A layer's own fills and strokes are not an object to select, but its fills hide what is below.
     if id == parent.id {
-        let counts = if opt.hides_below { own_fill_counts(parent, skip) } else { !skip(id) && !parent.is_layer() };
+        let counts = if opt.hides_below { own_fill_counts(parent, opt, skip) } else { !skip(id) && !parent.is_layer() };
         return counts.then(Vec::new);
     }
     let mut steps = vec![];
     if !path_to(parent, id, &mut steps) {
-        return None;
-    }
-    // The own fills of a group or layer in it.
-    let container = steps.last().map(|(_, _, c)| *c).filter(|c| matches!(c.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }));
-    if opt.hides_below && container.is_some_and(|c| !own_fill_counts(c, skip)) {
         return None;
     }
     // Each step with the options of the containers around it, as [`art_hit`] goes down.
@@ -3275,6 +3275,11 @@ fn member_chain(parent: &Node, id: NodeId, opt: HitOptions, skip: &dyn Fn(NodeId
         opt = opt.inside(c);
         reaches
     });
+    // The own fills of a group or layer in it.
+    let container = steps.last().map(|(_, _, c)| *c).filter(|c| matches!(c.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }));
+    if opt.hides_below && container.is_some_and(|c| !own_fill_counts(c, opt, skip)) {
+        return None;
+    }
     reachable.then(|| steps.iter().map(|(_, _, c)| c.id).collect())
 }
 
@@ -4216,7 +4221,10 @@ impl FindPart<'_> {
             }
             path.pop();
         }
-        None
+        if !opt.hides_below || outline || !opt.hits_fill(&n.appearance) {
+            return None;
+        }
+        own_fill_hit(&self.art.place(n, whole)?, self.p, opt, self.symbols)
     }
 }
 
