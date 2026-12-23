@@ -1733,10 +1733,12 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
             let mut held_set = None;
             let reply = dialogs.with(|host| {
                 // A Color Picker refuses OK when its Recolor Artwork row, Effect Gallery layer or 3D color row changed while
-                // it was open. Missing Fonts refuses a download that can't start.
+                // it was open. Missing Fonts refuses a download that can't start, and Save for Web a background the
+                // request may not see.
                 if method == "ui.dialog.confirm"
                     && let Err(reason) = crate::dialogs::color_picker::check_confirm(app, host, &params)
                         .and_then(|()| crate::dialogs::missing_fonts::check_confirm(app, host, &params))
+                        .and_then(|()| crate::dialogs::save_for_web::check_confirm(app, host, &params))
                 {
                     return Some(err(reason));
                 }
@@ -1784,6 +1786,7 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
                     (Some(Ok(_)), Some(answer)) => {
                         if answer == "ui.dialog.confirm"
                             && let Err(reason) = crate::dialogs::missing_fonts::check_confirm(app, host, &params)
+                                .and_then(|()| crate::dialogs::save_for_web::check_confirm(app, host, &params))
                         {
                             return Some(err(reason));
                         }

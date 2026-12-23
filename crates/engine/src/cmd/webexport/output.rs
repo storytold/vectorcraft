@@ -242,6 +242,17 @@ impl OutputSettings {
         Ok(())
     }
 
+    /// Refuse an HTML export to `path` (`None`: not chosen yet) whose background file the request being served may not
+    /// see, as `document.exportForWeb` does.
+    pub fn check_page_background(&self, path: Option<&str>) -> Result<(), String> {
+        self.check_reference(path.map(fileio::folder_of))
+    }
+
+    /// Whether the page refers to its background image by a path from the page's own folder.
+    pub fn background_beside_page(&self) -> bool {
+        self.copied_background().is_none() && self.background().is_some_and(|image| matches!(place(image), Place::Beside(_)))
+    }
+
     /// The background file an export copies, read: its file name and its bytes.
     pub(super) fn read_background(&self) -> crate::Result<Option<(String, Vec<u8>)>> {
         let Some(path) = self.copied_background() else { return Ok(None) };

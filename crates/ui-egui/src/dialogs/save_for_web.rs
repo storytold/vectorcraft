@@ -16,13 +16,14 @@ use serde_json::{Value, json};
 use vectorcraft_doc::Document;
 use vectorcraft_engine::cmd::fileio;
 use vectorcraft_engine::cmd::webexport::{self, Optimized, WebOutput, WebRender, WebSettings};
+use vectorcraft_engine::file_access::{ScopeHandle, check_write};
 use vectorcraft_render::effects::stroke::{trim_key, with_trim_inner_lobes};
 use vectorcraft_render::encode::quantize::Reduction;
 
 use craft::behavior::PixelSize;
 use craft::host::PickRequest;
 use craft::theme::Srgba;
-use craft::ui::dialog::{DialogId, DialogResult, StackDialog};
+use craft::ui::dialog::{DialogHost, DialogId, DialogResult, HeldOk, StackDialog, dialog_id};
 use craft::ui::patterns::form_dialogs::{
     BrowserPreview, ColorTable, ColorTableEdit, ColorTableEvent, HostedSaveForWeb, OptimizeAnswer, OptimizeRequest, OptimizeScope, OptimizeStart,
     PALETTE_COLOR_KEY, SaveForWebOptions, SaveForWebResult, WantedVariant, WebDocument, WebFormat, WebPreset, WebPresetEvent, WebSlice, WebSlices,
@@ -40,6 +41,8 @@ pub(super) mod color_table;
 pub(crate) mod output_settings;
 
 pub const KIND: &str = "saveForWeb";
+/// The warning of a browser preview, whose page is in a temporary folder.
+const BACKGROUND_BESIDE_PAGE: &str = "the preview does not show the background image: its path starts at the saved page's folder";
 const WRONG_DOCUMENT: &str = "Save for Web belongs to the document that opened the dialog.";
 
 /// What the open dialog's pump keeps between frames: data keyed by its inputs, never UI state.
@@ -49,6 +52,13 @@ pub(crate) struct WebExport {
     opening: Arc<()>,
     /// The exact destination whose replacement the native save panel approved.
     approved: Option<PathBuf>,
+    /// The file access scope of what asked for the save in progress: the dialog closes at a later pass, which may have
+    /// another one.
+    scope: Option<ScopeHandle>,
+    /// Whether the dialog was given its path, which closes it at the next pass.
+    answered: bool,
+    /// The file access scope of an automation confirm of Output Settings, whose OK runs at a later pass.
+    output_scope: Option<ScopeHandle>,
     /// The rendering of the art before optimisation, by [`render_key`].
     render: Option<(String, Result<Arc<WebRender>, String>)>,
     /// The preferences last used to refresh the dialog's panes.
@@ -200,6 +210,34 @@ fn export_of(app: &VectorcraftApp, options: &SaveForWebOptions, table: &Value) -
         o.insert("outputSettings".into(), json!(app.session.last_web_settings().output_settings));
     }
     v
+}
+
+/// Refuses an automation confirm that saves to a path the request may not write, or a page with a background image it may
+/// not see. The app answers Save for Web and Output Settings at a later pass, within the request's file access scope,
+/// which this keeps ([`WebExport::scope`]).
+pub(crate) fn check_confirm(app: &mut VectorcraftApp, host: &mut DialogHost, params: &Value) -> Result<(), String> {
+    let Ok(id) = craft::automation::dialogs::dialog_id(host, params) else { return Ok(()) };
+    if id == dialog_id(output_settings::KIND) && host.held_state(id) != Some(HeldOk::Waiting) {
+        app.web_export.output_scope = Some(ScopeHandle::capture());
+    }
+    let Some(dialog) = host.get_mut_by_id::<HostedSaveForWeb>(id) else { return Ok(()) };
+    // The framework refuses a second OK while the first waits, whose scope stays.
+    if dialog.held_state() == Some(HeldOk::Waiting) {
+        return Ok(());
+    }
+    let fields = dialog.json_fields().unwrap_or_default();
+    let choice = params.get("choice").unwrap_or(&fields["choice"]);
+    if choice != "done" {
+        let path = fields["path"].as_str().map(|path| path.replace('\\', "/"));
+        if let Some(path) = &path {
+            check_write(path)?;
+        }
+        if dialog.current().html {
+            app.session.last_web_settings().output_settings.check_page_background(path.as_deref())?;
+        }
+    }
+    app.web_export.scope = Some(ScopeHandle::capture());
+    Ok(())
 }
 
 /// Open on the document's active artboard, keeping the other remembered settings.
@@ -390,7 +428,11 @@ pub(crate) fn browser_preview(app: &mut VectorcraftApp, p: &Value) -> Result<Val
         o.insert("path".into(), json!(path));
         o.insert("output".into(), json!("html"));
     }
-    let r = app.run("document.exportForWeb", q).inspect_err(|_| preview_folders::remove_preview_folder(&dir))?;
+    let beside_page = app.session.web_settings(&q).is_ok_and(|s| s.output_settings.background_beside_page());
+    let mut r = app.run("document.exportForWeb", q).inspect_err(|_| preview_folders::remove_preview_folder(&dir))?;
+    if beside_page && let Some(warnings) = r["warnings"].as_array_mut() {
+        warnings.push(json!(BACKGROUND_BESIDE_PAGE));
+    }
     app.open_url(&io::file_url(&path));
     if has_warnings(&r) {
         io::report_saved(app, &path, &r);
@@ -546,6 +588,10 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         _ => {}
     }
     let Some(asked) = on_dialog(&host, Asked::take) else { return };
+    // The save was canceled or refused: the next one has its own scope.
+    if !app.web_export.answered && on_dialog(&host, |d| !matches!(d.held_state(), Some(HeldOk::Waiting | HeldOk::Accepted))) == Some(true) {
+        app.web_export.scope = None;
+    }
     output_settings::pump(app);
     // The output settings are remembered for every document, so a switched document does not refuse them.
     if asked.output_settings {
@@ -814,6 +860,8 @@ fn run_optimize(app: &mut VectorcraftApp, req: &OptimizeRequest) -> Result<Optim
 /// Answers Save…'s request for a path. Bad settings never open a save panel; the web downloads, so
 /// the suggested name stands in for the path.
 fn ask_path(app: &mut VectorcraftApp, host: &craft::ui::shell::WindowDialogs, id: DialogId, req: PathRequest, options: &SaveForWebOptions) {
+    // An automation confirm that asks for the path has set its own.
+    app.web_export.scope.get_or_insert_with(ScopeHandle::capture);
     let settings = match app.session.web_settings(&settings_of(options, &app.web_export.table, None)) {
         Ok(s) => s,
         Err(e) => {
@@ -864,13 +912,21 @@ fn answer_path(app: &mut VectorcraftApp, id: DialogId, key: &str, path: PathBuf)
     app.web_export.approved =
         (!io::is_web(app) && app.services.exists.as_ref().is_some_and(|exists| exists(&path.to_string_lossy()))).then(|| path.clone());
     if let Some(host) = app.dialogs() {
-        host.with(|h| h.get_mut_by_id::<HostedSaveForWeb>(id).map(|d| d.answer_path(key, path)));
+        app.web_export.answered = host.with(|h| h.get_mut_by_id::<HostedSaveForWeb>(id).map(|d| d.answer_path(key, path))).is_some();
     }
 }
 
-/// The dialog closed with Save… or Done: the settings are remembered, and with a path the files are
-/// written. Failures show in the status line; the dialog has closed.
+/// The dialog closed with Save… or Done: [`finish_in_scope`] in the file access scope of what asked for it.
 fn finish(app: &mut VectorcraftApp, result: SaveForWebResult) {
+    match app.web_export.scope.take() {
+        Some(scope) => scope.run(|| finish_in_scope(app, result)),
+        None => finish_in_scope(app, result),
+    }
+}
+
+/// The settings are remembered, and with a path the files are written. Failures show in the status line; the dialog has
+/// closed.
+fn finish_in_scope(app: &mut VectorcraftApp, result: SaveForWebResult) {
     let problem = document_problem(app).filter(|_| result.path.is_some());
     let table = std::mem::take(&mut app.web_export.table);
     let approved = app.web_export.approved.take();
@@ -878,12 +934,12 @@ fn finish(app: &mut VectorcraftApp, result: SaveForWebResult) {
     if let Some(reason) = problem {
         return app.status(reason);
     }
-    let params = export_of(app, &result.options, &table);
-    if let Err(e) = app.run("webExport.settings", params.clone()) {
+    // The remembered output settings stay as they are: a request may not see their background image.
+    if let Err(e) = app.run("webExport.settings", settings_of(&result.options, &table, None)) {
         return app.status(e);
     }
     let Some(path) = result.path else { return };
-    let mut p = params;
+    let mut p = export_of(app, &result.options, &table);
     // The web downloads, so the name the panel stood in for is no path.
     if !io::is_web(app) {
         p["path"] = json!(path.to_string_lossy().replace('\\', "/"));

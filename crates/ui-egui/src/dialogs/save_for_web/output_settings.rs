@@ -6,7 +6,7 @@
 
 use craft::host::PickRequest;
 use craft::ui::contract::Bind;
-use craft::ui::dialog::{DialogId, dialog_id};
+use craft::ui::dialog::{DialogId, HeldOk, dialog_id};
 use craft::ui::patterns::form_dialogs::{HostedParamDialog, Param, ParamDialog, ParamKind, ParamTab};
 use craft::ui::runtime::requests::PathKind;
 use serde_json::{Value, json};
@@ -38,6 +38,8 @@ pub(super) fn open(app: &mut VectorcraftApp, parent: DialogId) {
         app,
         dialog,
         move |app, answer| {
+            // An automation confirm is answered at a later pass, within the request's scope.
+            let scope = app.web_export.output_scope.take();
             let mut settings = form::json_of(&rows, &answer.fields);
             if web {
                 // The page refers to an image given by path: there is no file to copy.
@@ -47,7 +49,11 @@ pub(super) fn open(app: &mut VectorcraftApp, parent: DialogId) {
             if settings.get("backgroundImage") == json!(app.session.last_web_settings().output_settings).get("backgroundImage") {
                 settings.remove("backgroundImage");
             }
-            app.run("webExport.settings", json!({ "outputSettings": settings })).map(|_: Value| ())
+            let mut keep = || app.run("webExport.settings", json!({ "outputSettings": settings })).map(|_: Value| ());
+            match scope {
+                Some(scope) => scope.run(keep),
+                None => keep(),
+            }
         },
         host::HeldOptions { parent: Some(parent), cancel: None },
     );
@@ -120,10 +126,13 @@ pub(crate) fn show_background(dialogs: &mut Value) {
     }
 }
 
-/// Answers the background image row's Browse.
+/// Answers the background image row's Browse, and forgets the scope of an automation confirm that filed no OK.
 pub(super) fn pump(app: &mut VectorcraftApp) {
     let Some(dialogs) = app.dialogs() else { return };
     let id = dialog_id(KIND);
+    if dialogs.with(|h| h.held_state(id)) != Some(HeldOk::Waiting) {
+        app.web_export.output_scope = None;
+    }
     let Some(request) = dialogs.with(|h| h.get_mut_by_id::<HostedParamDialog>(id).and_then(HostedParamDialog::pick_path)) else { return };
     let pick = PickRequest::open("webBackground").filter(tl!("Images"), &BACKGROUND_TYPES);
     file_asks::browse(app, id, request, pick, file_asks::answer_path);
