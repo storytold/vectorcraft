@@ -110,6 +110,47 @@ pub fn expanded_live_group(doc: Option<&Document>, n: &Node) -> Node {
     with_hooks(doc, Vec2::ZERO, |h| live::expanded_group_hooks(n, h))
 }
 
+/// [`expanded_live_group`] of an envelope that supplies a clipping region, where symbol instances add
+/// nothing ([`Node::clip_shapes`]): they stay instances, undistorted, and no effect turns their art
+/// into art of its own. The graphics that effects map onto other objects are drawn as elsewhere.
+/// Linked opacity masks do not supply the region, so their art bends as in any other envelope.
+pub fn expanded_clipping_live_group(doc: &Document, n: &Node) -> Node {
+    /// Starts the name an instance has while a 3D effect around it is baked. No symbol has that
+    /// name, so an effect that would build from the instance gives no art.
+    const KEPT: &str = "\0kept instance: ";
+    fn rename_instances(n: &mut Node, rename: &impl Fn(&mut String)) {
+        if let NodeKind::SymbolInstance { symbol, .. } = &mut n.kind {
+            rename(symbol);
+        }
+        for c in n.children_mut().into_iter().flatten() {
+            rename_instances(Arc::make_mut(c), rename);
+        }
+    }
+    let appearance = |n: &Node| {
+        let mut instances = false;
+        // Only 3D effects draw the art of the instances in their object.
+        if crate::has_solid(n) || crate::has_revolve(n) {
+            n.walk(&mut |c| instances |= matches!(c.kind, NodeKind::SymbolInstance { .. }));
+        }
+        if !instances {
+            return bake_appearance(Some(doc), n);
+        }
+        let mut kept = n.clone();
+        rename_instances(&mut kept, &|symbol| symbol.insert_str(0, KEPT));
+        let mut art = bake_appearance(Some(doc), &kept)?;
+        rename_instances(&mut art, &|symbol| {
+            if let Some(name) = symbol.strip_prefix(KEPT) {
+                *symbol = name.to_owned();
+            }
+        });
+        Some(art)
+    };
+    with_hooks(Some(doc), Vec2::ZERO, |h| {
+        let painted_hooks = Some((h.appearance, h.pattern));
+        live::expanded_group_hooks(n, Hooks { clipping: true, appearance: Some(&appearance), painted_hooks, ..h })
+    })
+}
+
 /// Expand for placement, charging generated copies and image pieces before allocating them.
 pub fn expanded_live_group_bounded(doc: Option<&Document>, n: &Node, limit: usize) -> Option<(Node, usize)> {
     with_hooks(doc, Vec2::ZERO, |h| live::expanded_group_bounded(n, h, limit))
@@ -221,6 +262,62 @@ mod tests {
             let art = expand_live_deep(Some(doc), &off);
             assert_eq!(drawn(&art), drawn(&expand_live_deep(Some(doc), &alone)), "{art:?}");
         }
+    }
+
+    /// In an envelope that supplies a clipping region, a 3D effect on a group keeps the graphic it
+    /// maps beside a hidden instance, and a linked opacity mask bends as elsewhere, an instance with
+    /// a 3D effect in it included. A visible instance stays an instance.
+    #[test]
+    fn a_clipping_envelope_keeps_mapped_graphics_and_mask_art() {
+        let square = |id: u64, x: f64, size: f64| {
+            let fill = vectorcraft_doc::color::Paint::solid(vectorcraft_doc::color::Color::BLACK);
+            let look = Appearance::basic(fill, vectorcraft_doc::color::Paint::None, 0.0);
+            Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + size, size)), look)
+        };
+        let mut doc = Document::new(400.0, 400.0);
+        doc.symbols.push(Symbol { name: "S".into(), dynamic: false, art: Arc::new(square(1, 0.0, 10.0)) });
+        let instance = || Node::new(NodeId(2), NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::IDENTITY });
+        let extrude = |graphics: serde_json::Value| {
+            let params = serde_json::json!({"rotationX": 0.0, "rotationY": 0.0, "rotationZ": 0.0, "shade": false, "graphics": graphics});
+            crate::new_effect(crate::EXTRUDE, &params).unwrap()
+        };
+        let warp = |content: Node| {
+            let kind = NodeKind::Envelope {
+                content: vec![Arc::new(content)],
+                kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+                frame: Box::new(Affine::IDENTITY),
+                options: EnvelopeOptions { distort_appearance: true, ..Default::default() },
+                fidelity: 0.0,
+                editing: false,
+            };
+            Node::new(NodeId(3), kind)
+        };
+        let group = |visible: bool, graphics: serde_json::Value| {
+            let mut member = instance();
+            member.visible = visible;
+            let mut group = Node::group(NodeId(4), vec![Arc::new(square(5, 0.0, 100.0)), Arc::new(member)]);
+            group.appearance.effects.push(extrude(graphics));
+            warp(group)
+        };
+        let mark = || serde_json::json!([{"symbol": "S"}]);
+        let mapped = expanded_clipping_live_group(&doc, &group(false, mark()));
+        assert!(mapped.count() > expanded_clipping_live_group(&doc, &group(false, serde_json::json!([]))).count(), "{mapped:?}");
+        assert_eq!(mapped, expanded_live_group(Some(&doc), &group(false, mark())));
+
+        let mut kept = vec![];
+        expanded_clipping_live_group(&doc, &group(true, mark())).walk(&mut |n| {
+            if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
+                kept.push(symbol.clone());
+            }
+        });
+        assert_eq!(kept, ["S"]);
+
+        let mut solid = instance();
+        solid.appearance.effects.push(extrude(serde_json::json!([])));
+        let mut masked = square(6, 0.0, 100.0);
+        masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(solid, true)));
+        let masked = warp(masked);
+        assert_eq!(expanded_clipping_live_group(&doc, &masked), expanded_live_group(Some(&doc), &masked));
     }
 
     #[test]

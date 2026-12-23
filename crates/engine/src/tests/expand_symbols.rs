@@ -273,6 +273,48 @@ fn an_instance_in_an_envelope_in_a_clipping_path_stays_an_instance() {
     }
 }
 
+/// Expand Envelope with Distort Appearance in a clipping path keeps the symbol art that a 3D effect
+/// maps onto a path as a graphic. An instance of the same symbol there stays an instance, also with
+/// a 3D effect of its own.
+#[test]
+fn a_mapped_graphic_in_an_envelope_in_a_clipping_path_keeps_its_art() {
+    let expanded = |mapped: bool| {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        stroked_square(&mut s);
+        let ring = NodeId(s.execute("symbol.new", &json!({"name": "Ring"})).unwrap()["id"].as_u64().unwrap());
+        let turned = rect(&mut s, 100.0, 50.0, 100.0, 100.0);
+        let front = json!({"rotationX": 0.0, "rotationY": 0.0, "rotationZ": 0.0});
+        for id in [ring, turned] {
+            s.select(|_, sel| sel.set([id])).unwrap();
+            s.execute("effect.apply", &json!({"effect": "threeD.extrude", "item": null, "params": front})).unwrap();
+        }
+        if mapped {
+            s.execute("threeD.mapGraphic", &json!({"symbol": "Ring", "ids": [turned.0]})).unwrap();
+        }
+        s.select(|_, sel| sel.set([ring, turned])).unwrap();
+        let envelope = NodeId(s.execute("object.envelope.makeWithWarp", &json!({})).unwrap()["id"].as_u64().unwrap());
+        s.execute("object.envelope.options", &json!({"distortAppearance": true})).unwrap();
+        s.edit("Clip", |d, sel| {
+            let layer = d.layers[0].id;
+            let clipping = d.remove(envelope)?;
+            let art = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Default::default());
+            let mut group = Node::group(d.alloc_id(), vec![clipping, art.into()]);
+            group.set_clips(true);
+            d.insert(Some(layer), 0, group)?;
+            sel.set([envelope]);
+            Ok(())
+        })
+        .unwrap();
+        s.execute("object.envelope.expand", &json!({})).unwrap();
+        s.doc().unwrap().doc.node(envelope).unwrap().clone()
+    };
+    let (plain, mapped) = (expanded(false), expanded(true));
+    assert_eq!((instances_under(&plain), instances_under(&mapped)), (1, 1), "the instance stays");
+    let paths = (path_boxes(&plain).len(), path_boxes(&mapped).len());
+    assert!(paths.0 > 0 && paths.1 > paths.0, "the graphic's art stays: {paths:?}");
+}
+
 /// An envelope that is not in a clipping path draws the art of an instance that is the clipping path
 /// of a clip group in it, so Expand gives that art and its Stroke option counts the strokes in it.
 #[test]

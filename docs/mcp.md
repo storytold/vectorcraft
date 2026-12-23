@@ -23106,7 +23106,8 @@ the group, and `object.expand` expands them, except those that Expand Appearance
 group. Both fail and change nothing when an envelope with `distortAppearance` on needs the outline of a stroke
 that is too complex to outline, or when a geometry effect that the distorted content replaces can't be applied in full.
 Both turn the symbol instances in an envelope into their distorted art, except in an envelope that is a clipping path or
-in one: an instance there adds nothing to the region, and stays an undistorted instance.
+in one: an instance there adds nothing to the region, and stays an undistorted instance. The outermost envelope decides:
+expanding an envelope in a clipping path inside another envelope that is not in a clipping path gives the distorted art.
 Type inside an envelope distorts as its glyph outlines, run by run in each run's paint, on the canvas and in every
 export (SVG, PDF, EPS, EMF/WMF, DXF).
 An envelope maps type from the bounds of its glyph outlines, underlines and strikethroughs instead of its laid-out

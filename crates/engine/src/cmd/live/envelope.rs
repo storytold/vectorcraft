@@ -356,16 +356,11 @@ pub(in super::super) const ENVELOPE_EFFECT_INCOMPLETE: &str = "Expand Envelope: 
 /// clipping path or in one, the symbol instances add nothing to the region: they stay instances,
 /// undistorted.
 fn expand_envelope(d: &mut Document, id: NodeId) -> Result<()> {
-    use vectorcraft_render::effects::{expanded_live_group, try_live_outlines, try_whole_effects};
+    use vectorcraft_render::effects::{expanded_clipping_live_group, expanded_live_group, try_live_outlines, try_whole_effects};
     let n = d.node(id).cloned().ok_or(EngineError::NoNode(id))?;
-    // Without the symbols' art, evaluation keeps the instances.
-    let without_symbols = crate::cmd::brushsym::InstanceClip::of(d, id).child(&n, 0).adds_nothing.then(|| {
-        let mut doc = d.clone();
-        doc.symbols.clear();
-        doc
-    });
-    let doc = without_symbols.as_ref().unwrap_or(d);
-    let mut g = try_live_outlines(|| try_whole_effects(|| expanded_live_group(Some(doc), &n)))
+    let clips = crate::cmd::brushsym::InstanceClip::of(d, id).child(&n, 0).adds_nothing;
+    let expanded = |doc: &Document| if clips { expanded_clipping_live_group(doc, &n) } else { expanded_live_group(Some(doc), &n) };
+    let mut g = try_live_outlines(|| try_whole_effects(|| expanded(d)))
         .map_err(|_| EngineError::Other(ENVELOPE_STROKE_TOO_COMPLEX.into()))?
         .map_err(|_| EngineError::Other(ENVELOPE_EFFECT_INCOMPLETE.into()))?;
     keep_own_look(&n, &mut g);
