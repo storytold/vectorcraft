@@ -1757,7 +1757,15 @@ fn pattern_only_transforms_of_selected_anchors_follow_the_turned_box() {
     for (cmd, p, m) in [("object.scale", json!({"sx": 200, "sy": 100}), scale), ("object.reflect", json!({"axis": "vertical"}), flip)] {
         for objects in [false, true] {
             let mut s = session();
+            let tile = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+            s.execute("object.pattern.make", &json!({"ids": [tile.0], "name": "Tile", "edit": false})).unwrap();
             let a = turned_rect(&mut s);
+            s.execute("paint.setFill", &json!({"ids": [a.0], "swatch": "Tile"})).unwrap();
+            let tiles = |s: &Session| match s.doc().unwrap().doc.node(a).unwrap().appearance.fill_paint() {
+                vectorcraft_color::Paint::Pattern { xf, .. } => xf,
+                other => panic!("expected a pattern fill: {other:?}"),
+            };
+            let (before, was) = (anchors(&s, a), tiles(&s));
             s.execute("select.anchors", &json!({"id": a.0, "anchors": [[0, 0]], "mode": "set"})).unwrap();
             let mut p = p.clone();
             p["origin"] = json!([c.x, c.y]);
@@ -1766,6 +1774,10 @@ fn pattern_only_transforms_of_selected_anchors_follow_the_turned_box() {
             s.execute(cmd, &p).unwrap();
             let want = if objects { about(m) } else { about(frame.conjugate(m)) };
             assert!(same_matrix(last(&s), want), "{cmd} objects {objects}: {:?}", last(&s));
+            if !objects {
+                assert_eq!(anchors(&s, a), before, "{cmd}: the art stays");
+                assert!(same_matrix(tiles(&s), want * was), "{cmd}: the tiles {:?}", tiles(&s));
+            }
         }
     }
 }

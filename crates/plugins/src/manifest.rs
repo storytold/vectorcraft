@@ -7,9 +7,10 @@ use serde_json::{Map, Value, json};
 use crate::dialog::ParamUi;
 use crate::events::{EVENTS_API, Event};
 use crate::permissions::{
-    self, API_LEVEL, APPEARANCE_API, CONTEXT_API, DELETE_INPUTS_API, INPUTS_API, OUTPUT_KINDS_API, PROGRESS_API, Permission, SCOPE_API, TOOL_API,
-    WRITES_API,
+    self, API_LEVEL, APPEARANCE_API, CONTEXT_API, DELETE_INPUTS_API, FILES_API, INPUTS_API, OUTPUT_KINDS_API, PROGRESS_API, Permission, SCOPE_API,
+    TOOL_API, WRITES_API,
 };
+use crate::picked::MAX_FILES;
 use crate::translations::Translations;
 use crate::{Error, Result};
 
@@ -539,6 +540,20 @@ pub enum ParamSpec {
         #[serde(default)]
         default: Value,
     },
+    /// Files a person picks for the run in its dialog, which the plug-in reads with the host import
+    /// `vc_file_read` ([`crate::picked`]). The plug-in is given a list of `{"handle", "name", "size"}`,
+    /// empty when no file was picked. A file is never given as a parameter: any value but an empty
+    /// list is an error. Only a filter's parameters and a command's may be files, at `api`
+    /// [`FILES_API`] with the permission `files.read`.
+    #[serde(rename_all = "camelCase")]
+    File {
+        /// The file extensions the dialog offers, lower case and without the dot; none: any file.
+        #[serde(default)]
+        extensions: Vec<String>,
+        /// Most files it holds, 1 to [`crate::picked::MAX_FILES`] (1 when left out).
+        #[serde(default = "one_file")]
+        max_files: usize,
+    },
 }
 
 /// A color parameter's value: a color object, or a hex string (display sRGB, converted into the
@@ -570,6 +585,22 @@ fn text_max() -> usize {
 }
 fn list_max() -> usize {
     16
+}
+fn one_file() -> usize {
+    1
+}
+
+/// Checks a list of file extensions: each 1 to 16 lower-case letters and digits, and none twice.
+fn check_extensions(exts: &[String]) -> std::result::Result<(), String> {
+    for (i, e) in exts.iter().enumerate() {
+        if !(1..=16).contains(&e.len()) || !e.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()) {
+            return Err(format!("extension {e:?}: use 1-16 lower-case letters and digits, without the dot"));
+        }
+        if exts.get(..i).is_some_and(|before| before.contains(e)) {
+            return Err(format!("extension {e:?} is listed twice"));
+        }
+    }
+    Ok(())
 }
 fn first_api() -> u32 {
     1
@@ -686,6 +717,15 @@ impl ParamSpec {
             ParamSpec::Text { default, max_length } => json!(default.chars().take(*max_length).collect::<String>()),
             ParamSpec::NumberList { min, max, default, .. } => json!(default.iter().map(|x| x.clamp(*min, *max)).collect::<Vec<f64>>()),
             ParamSpec::Color { default } => serde_json::to_value(color_value(default).unwrap_or_default()).unwrap_or_default(),
+            ParamSpec::File { .. } => json!([]),
+        }
+    }
+
+    /// Most files the parameter holds: 0 unless it is a [`ParamSpec::File`].
+    fn max_files(&self) -> usize {
+        match self {
+            ParamSpec::File { max_files, .. } => *max_files,
+            _ => 0,
         }
     }
 
@@ -719,6 +759,15 @@ impl ParamSpec {
                     return bad(&format!("`minItems` and `maxItems` must be 0-{MAX_LIST}, `maxItems` at least 1, and the default that many"));
                 }
                 Ok(())
+            }
+            ParamSpec::File { extensions, max_files } => {
+                if !(1..=MAX_FILES).contains(max_files) {
+                    return bad(&format!("`maxFiles` must be 1-{MAX_FILES}"));
+                }
+                if extensions.len() > MAX_EXTENSIONS {
+                    return bad(&format!("at most {MAX_EXTENSIONS} `extensions`"));
+                }
+                check_extensions(extensions).or_else(|e| bad(&e))
             }
             _ => Ok(()),
         }
@@ -1035,6 +1084,7 @@ impl Manifest {
         }
         self.validate_params()?;
         self.validate_commands()?;
+        self.validate_files()?;
         self.validate_allowlist()?;
         self.validate_events()?;
         self.validate_translations()?;
@@ -1114,7 +1164,8 @@ impl Manifest {
     }
 
     /// A JavaScript plug-in (`"runtime": "js"`) is an object filter, and of the host's permissions
-    /// it lists only `progress`: its realm has no settings, cache, command calls or `vc_event`.
+    /// it lists only `progress`: its realm has no settings, cache, command calls, picked files or
+    /// `vc_event`.
     fn validate_runtime(&self) -> Result<()> {
         if self.runtime == Runtime::Wasm {
             return Ok(());
@@ -1124,7 +1175,7 @@ impl Manifest {
             return Err(Error::Manifest(format!("`runtime` \"js\" is for an object filter (`kind` \"filter\"), not `kind` \"{kind}\"")));
         }
         let listed = self.permissions.as_deref().unwrap_or_default();
-        for p in [Permission::Settings, Permission::Cache, Permission::Commands, Permission::Events] {
+        for p in [Permission::Settings, Permission::Cache, Permission::Commands, Permission::Events, Permission::FilesRead] {
             if listed.iter().any(|n| n == p.name()) {
                 let name = p.name();
                 return Err(Error::Manifest(format!(
@@ -1410,15 +1461,37 @@ impl Manifest {
             _ if exts.is_empty() => return Ok(()),
             _ => return Err(Error::Manifest("only an exporter or an importer declares `extensions`".into())),
         }
-        for (i, e) in exts.iter().enumerate() {
-            if !(1..=16).contains(&e.len()) || !e.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()) {
-                return Err(Error::Manifest(format!("extension {e:?}: use 1-16 lower-case letters and digits, without the dot")));
-            }
-            if exts.get(..i).is_some_and(|before| before.contains(e)) {
-                return Err(Error::Manifest(format!("extension {e:?} is listed twice")));
-            }
+        check_extensions(exts).map_err(Error::Manifest)
+    }
+
+    /// Only a filter's own parameters and a command's may be files ([`ParamSpec::File`]), at `api`
+    /// [`FILES_API`] or later with the permission `files.read`, which needs one: a person picks the
+    /// files in the dialog of a run they start. One run has at most [`MAX_FILES`] files.
+    fn validate_files(&self) -> Result<()> {
+        let files = |params: &[(String, Param)]| params.iter().fold(0usize, |sum, (_, p)| sum.saturating_add(p.spec.max_files()));
+        let own = files(&self.params);
+        if own > 0 && self.kind != Kind::Filter {
+            return Err(Error::Manifest("only a filter's parameters or a command's may be of type `file`".into()));
+        }
+        let most = self.commands.iter().map(|c| files(&c.params)).fold(own, usize::max);
+        if most > MAX_FILES {
+            return Err(Error::Manifest(format!("the `maxFiles` of one dialog's `file` parameters come to {most}: use at most {MAX_FILES}")));
+        }
+        let listed = self.permissions.as_ref().is_some_and(|names| names.iter().any(|n| n == Permission::FilesRead.name()));
+        if (most > 0) != listed {
+            return Err(Error::Manifest(
+                "a parameter of type `file` needs the permission `files.read`, and `files.read` needs a parameter of type `file`".into(),
+            ));
+        }
+        if listed && self.api < FILES_API {
+            return Err(Error::Manifest(format!("`files.read` needs plug-in API level {FILES_API}: give `api` {FILES_API}")));
         }
         Ok(())
+    }
+
+    /// The names of its parameters that are files ([`ParamSpec::File`]).
+    pub fn file_params(&self) -> impl Iterator<Item = &str> {
+        self.params.iter().filter(|(_, p)| matches!(p.spec, ParamSpec::File { .. })).map(|(k, _)| k.as_str())
     }
 
     /// The parameters documented the way command and effect parameters are
@@ -1440,6 +1513,7 @@ impl Manifest {
                     format!("{k}: {min_items} to {max_items} numbers {min}..{max} ({})", p.spec.default_value())
                 }
                 ParamSpec::Color { default } => format!("{k}: color object or hex ({})", color_value(default).unwrap_or_default().to_hex()),
+                ParamSpec::File { max_files, .. } => format!("{k}: [] (up to {max_files} files a person picks in the plug-in's dialog)"),
             })
             .collect();
         format!("{{{}}}", parts.join(", "))
@@ -1520,6 +1594,10 @@ impl Manifest {
                 ParamSpec::Color { .. } => {
                     let c = color_value(v).ok_or_else(|| wrong("a color object or a hex string such as \"#3a7bd5\""))?;
                     serde_json::to_value(c).map_err(|e| Error::Params(format!("`{k}`: {e}")))?
+                }
+                ParamSpec::File { .. } if v.as_array().is_some_and(Vec::is_empty) => spec.default_value(),
+                ParamSpec::File { .. } => {
+                    return Err(Error::Params(format!("`{k}`: a person picks its files in the plug-in's dialog; give no value or []")));
                 }
             };
             out.insert(k.clone(), resolved);
@@ -2157,6 +2235,76 @@ mod tests {
             (r#"{"id":"a","name":"x","kind":"filter","api":10}"#, "`api` is 10; this host implements plug-in API levels 1 to 9"),
             (r#"{"id":"a","name":"x","kind":"filter","api":0}"#, "`api` is 0"),
             (r#"{"id":"a","name":"x","kind":"filter","api":-1}"#, "manifest"),
+        ] {
+            let e = Manifest::parse(bad.as_bytes()).unwrap_err().to_string();
+            assert!(e.contains(says), "{bad}: {e}");
+        }
+    }
+
+    /// A file parameter starts empty and takes no value: only the host fills it, from what a person
+    /// picked.
+    #[test]
+    fn a_file_parameter_takes_no_value() {
+        let m = Manifest::parse(
+            br#"{"id":"a","name":"x","kind":"filter","api":8,"permissions":["files.read"],
+                "params":{"art":{"type":"file","extensions":["svg","png"],"maxFiles":3},"n":{"type":"int"},"any":{"type":"file"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(m.file_params().collect::<Vec<_>>(), ["art", "any"]);
+        assert_eq!(m.params[0].1.spec, ParamSpec::File { extensions: vec!["svg".into(), "png".into()], max_files: 3 });
+        assert_eq!(m.params[2].1.spec, ParamSpec::File { extensions: vec![], max_files: 1 });
+        assert_eq!(Manifest::parse(&serde_json::to_vec(&m).unwrap()).unwrap(), m, "the manifest is written as it is read");
+        for none in [json!({}), json!({"art": null}), json!({"art": []})] {
+            assert_eq!(m.resolve_params(&none).unwrap()["art"], json!([]), "{none}");
+        }
+        for given in [json!("/etc/hosts"), json!(["art.svg"]), json!([{"handle": 1, "name": "art.svg", "size": 4}]), json!(1), json!({})] {
+            let e = m.resolve_params(&json!({"art": given})).unwrap_err().to_string();
+            assert!(e.contains("`art`: a person picks its files in the plug-in's dialog"), "{given}: {e}");
+        }
+        assert!(m.params_doc().starts_with("{art: [] (up to 3 files a person picks in the plug-in's dialog)"), "{}", m.params_doc());
+    }
+
+    /// Files are picked in the dialog of a run a person starts, so only a filter's parameters and a
+    /// command's are files, with their permission and API level, and one dialog holds a limited number.
+    #[test]
+    fn file_parameters_need_a_dialog_a_permission_and_level_8() {
+        let filter = |rest: &str| format!(r#"{{"id":"a","name":"x","kind":"filter",{rest}}}"#);
+        let file = |spec: &str| filter(&format!(r#""api":8,"permissions":["files.read"],"params":{{"f":{{"type":"file"{spec}}}}}"#));
+        let effect = |rest: &str| {
+            format!(
+                r#"{{"id":"a","name":"x","kind":"effect","api":8,"permissions":["doc.read","effect.render","files.read"],
+                    "commands":[{{"id":"load","label":"Load","params":{{"f":{{"type":"file"}}}}}}]{rest}}}"#
+            )
+        };
+        let command = Manifest::parse(effect("").as_bytes()).unwrap();
+        assert_eq!(command.for_command(&command.commands[0]).file_params().collect::<Vec<_>>(), ["f"]);
+        assert_eq!(command.file_params().count(), 0);
+        let both = "`files.read` needs a parameter of type `file`";
+        for (bad, says) in [
+            (effect(r#","params":{"g":{"type":"file"}}"#), "only a filter's parameters or a command's may be of type `file`"),
+            (r#"{"id":"a","name":"x","kind":"generator","api":8,"params":{"f":{"type":"file"}}}"#.to_string(), "only a filter's parameters"),
+            (
+                r#"{"id":"a","name":"x","kind":"tool","api":8,"permissions":["ui.tool"],"toolGroup":"rectangle","params":{"f":{"type":"file"}}}"#
+                    .to_string(),
+                "only a filter's parameters",
+            ),
+            (filter(r#""api":8,"params":{"f":{"type":"file"}}"#), both),
+            (filter(r#""api":8,"permissions":["doc.read"],"params":{"f":{"type":"file"}}"#), both),
+            (filter(r#""api":8,"permissions":["files.read"]"#), both),
+            (filter(r#""api":7,"permissions":["files.read"],"params":{"f":{"type":"file"}}"#), "`files.read` needs plug-in API level 8"),
+            (file(r#","maxFiles":0"#), "parameter `f`: `maxFiles` must be 1-32"),
+            (file(r#","maxFiles":33"#), "parameter `f`: `maxFiles` must be 1-32"),
+            (file(r#","extensions":["SVG"]"#), "parameter `f`: extension \"SVG\": use 1-16 lower-case letters and digits"),
+            (file(r#","extensions":["svg","svg"]"#), "extension \"svg\" is listed twice"),
+            (file(r#","extensions":["a","b","c","d","e","f","g","h","i"]"#), "at most 8 `extensions`"),
+            (
+                filter(r#""api":8,"permissions":["files.read"],"params":{"f":{"type":"file","maxFiles":32},"g":{"type":"file"}}"#),
+                "come to 33: use at most 32",
+            ),
+            (
+                filter(r#""runtime":"js","script":"a.js","api":8,"permissions":["files.read"],"params":{"f":{"type":"file"}}"#),
+                "a JavaScript plug-in can't list the permission `files.read`",
+            ),
         ] {
             let e = Manifest::parse(bad.as_bytes()).unwrap_err().to_string();
             assert!(e.contains(says), "{bad}: {e}");

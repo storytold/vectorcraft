@@ -2133,7 +2133,8 @@ fn prepare_save(app: &mut VectorcraftApp, plan: SavePlan) -> vectorcraft_engine:
 /// Write a planned save through the services and report it in the status bar.
 /// With Background Save on, the file is encoded and written from a snapshot off the UI thread
 /// ([`background`]): this returns `{path, background: true, status, format, warnings}` at once
-/// (`warnings`: any omitted SVG Source draft, what the format loses, and notes on the save's params),
+/// (`warnings`: any omitted SVG Source draft, what the format loses, the document's many bristle
+/// brush strokes, and notes on the save's params),
 /// and the document takes the file (and counts as saved, as of the snapshot) once it is written.
 /// Validate against the confirmed document before canceling a dialog preview.
 /// A file it writes beside the one at its path that is there already, and that the document's last

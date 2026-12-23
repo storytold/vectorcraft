@@ -12,8 +12,8 @@ use vectorcraft_doc::placed_document::ReadDocument;
 use vectorcraft_doc::{Document, SymbolOverride, symbol_overrides::dynamic_art};
 
 use super::bounds::{
-    apply, each_brushed_piece, effect_cull_bounds, effected_path, item_effects, item_raster, node_bezpath, painted_art, paints, ran, rasterize_stage,
-    spread, staged_reach, with_own_raster_reach, with_raster_reach,
+    apply, effect_cull_bounds, effected_path, item_effects, item_raster, node_bezpath, painted_art, paints, ran, rasterize_stage, spread,
+    staged_reach, with_own_raster_reach, with_raster_reach,
 };
 use super::predicates::has_object_fx;
 use super::{Affine, AppearanceItem, GeomContext, Node, NodeKind, Rect, Shape, SymbolBoxes, effects};
@@ -163,9 +163,7 @@ impl Measure<'_, '_> {
             return self.members(art.as_ref().unwrap_or(n)).map(|b| with_own_raster_reach(self.symbols, n, b));
         }
         if let Some(art) = painted_art(self.symbols, n) {
-            let mut b = None;
-            each_brushed_piece(&art, &mut |piece| b = union_opt(b, node_bezpath(piece).and_then(|path| self.strokes(piece, piece, &path))));
-            return b.map(|b| with_raster_reach(self.symbols, n, b));
+            return self.pieces(&art).map(|b| with_raster_reach(self.symbols, n, b));
         }
         if has_object_fx(n)
             && !matches!(n.kind, NodeKind::SymbolInstance { .. })
@@ -362,6 +360,19 @@ impl Measure<'_, '_> {
         match &art.kind {
             NodeKind::Group { .. } | NodeKind::Layer { .. } => self.members(art).map(|b| with_own_raster_reach(self.symbols, art, b)),
             _ => self.object(art),
+        }
+    }
+
+    /// The brush art of the pieces in `art`, the art [`painted_art`] makes. A plug-in can return a
+    /// piece at 0% opacity, which draws none.
+    fn pieces(&self, art: &Node) -> Option<Rect> {
+        if !art.visible || art.opacity <= 0.0 {
+            return None;
+        }
+        match &art.kind {
+            NodeKind::Group { children, .. } => children.iter().fold(None, |acc, c| union_opt(acc, self.pieces(c))),
+            _ if vectorcraft_brush::has_brush(art) => self.strokes(art, art, &node_bezpath(art)?),
+            _ => None,
         }
     }
 
