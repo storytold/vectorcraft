@@ -296,7 +296,8 @@ impl AreaPreview {
     fn set_tip(&mut self, j: usize, [angle, roundness, size]: Tip) {
         self.radius[j] = size.max(MIN_BRUSH_SIZE) / 2.0;
         if self.key.shaped {
-            let round = eraser_tip(angle, roundness).inverse();
+            let tip = if self.key.blob { blob_tip(angle, roundness) } else { eraser_tip(angle, roundness) };
+            let round = tip.inverse();
             match self.to_round.get_mut(j) {
                 Some(m) => *m = round,
                 None => self.to_round.push(round),

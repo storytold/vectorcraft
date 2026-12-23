@@ -159,10 +159,7 @@ pub struct GestureTool {
     pub fidelity: f64,
     /// Brush / eraser diameter in points (the Eraser's across its tip's long axis).
     pub size: f64,
-    /// Blob Brush and Eraser Tool Options' Size mode: Fixed, Pressure or Stylus Wheel for the Blob
-    /// Brush (with Pressure the tip is `size` − `size_variation` wide at the lightest pen pressure
-    /// and `size` + `size_variation` at the heaviest, and with Stylus Wheel from one end of an
-    /// airbrush pen's finger wheel travel to the other), and any [`Variation`] for the Eraser.
+    /// Blob Brush and Eraser Tool Options' Size mode.
     pub size_mode: Variation,
     /// Blob Brush and Eraser Tool Options' Size Variation, in points.
     pub size_variation: f64,
@@ -170,10 +167,10 @@ pub struct GestureTool {
     pub angle: f64,
     /// The Blob Brush or Eraser tip's short axis in percent of its long one (100: round).
     pub roundness: f64,
-    /// Eraser Tool Options' Angle mode and its Variation in degrees (0 to 180).
+    /// Blob Brush and Eraser Tool Options' Angle mode and its Variation in degrees (0 to 180).
     pub angle_mode: Variation,
     pub angle_variation: f64,
-    /// Eraser Tool Options' Roundness mode and its Variation in percent (0 to 100).
+    /// Blob Brush and Eraser Tool Options' Roundness mode and its Variation in percent (0 to 100).
     pub roundness_mode: Variation,
     pub roundness_variation: f64,
     /// Fill new pencil/brush strokes.
@@ -1149,7 +1146,7 @@ impl GestureTool {
     }
 
     fn pointer_tip(&mut self, cx: &ToolContext, ev: &PointerEvent) {
-        if self.varies_size() {
+        if self.has_tip_modes() {
             self.tip_at = (!ev.mods.cmd && !self.blob_alt_smooths(ev.mods)).then_some(ev.pos);
         } else if self.id == "paintbrush" {
             self.tip_alt = ev.mods.alt;
@@ -1310,8 +1307,8 @@ impl GestureTool {
         outline.filter(|o| !o.elements().is_empty())
     }
 
-    /// Does the tool's Size take a variation mode (the Blob Brush and the Eraser)?
-    fn varies_size(&self) -> bool {
+    /// Do the tool's Angle, Roundness and Size take a variation mode (the Blob Brush and the Eraser)?
+    fn has_tip_modes(&self) -> bool {
         matches!(self.id, "blobBrush" | "eraser")
     }
 
@@ -1356,11 +1353,11 @@ impl GestureTool {
         self.poses.len() == self.points.len()
     }
 
-    /// The tip halfway along the step from point `j` to point `j + 1`, as `path.eraseRegion` reads
-    /// the pen there: the pressure and tilt halfway between those at the two points, and the
-    /// bearing and rotation halfway between them the shorter way round. A tip whose angle follows
-    /// the pressure from 0 at one point to 1 at the next lies level there, not turned as at
-    /// either end.
+    /// The tip halfway along the step from point `j` to point `j + 1`, as `path.blob` and
+    /// `path.eraseRegion` read the pen there: the pressure and tilt halfway between those at the two
+    /// points, and the bearing and rotation halfway between them the shorter way round. A tip whose
+    /// angle follows the pressure from 0 at one point to 1 at the next lies level there, not turned
+    /// as at either end.
     fn tip_between(&self, j: usize) -> [f64; 3] {
         let (a, b) = (self.controls_of_point(j), self.controls_of_point(j + 1));
         // Bearing and rotation read ½ plus the angle over 360° ([`super::pen_controls`]).
@@ -1372,7 +1369,7 @@ impl GestureTool {
     }
 
     /// What each of the variation modes Pressure, Tilt, Bearing and Rotation reads at point `i` of
-    /// the stroke, as `path.eraseRegion` reads the pen there ([`super::pen_controls`]): the
+    /// the stroke, as `path.blob` and `path.eraseRegion` read the pen there ([`super::pen_controls`]): the
     /// pressure once the pen has pressed less than fully, the tilt and rotation of the point, and
     /// the bearing of the last point up to it that the pen leaned 1° or more at, or before the
     /// first such point the bearing of that first one. What the release does not read
@@ -1387,43 +1384,41 @@ impl GestureTool {
         super::pen_controls(pressure, pose, bearing)
     }
 
-    /// How the tip's angle, roundness and size vary: the Eraser's three modes, the Blob Brush's
-    /// Size mode (its angle and roundness stay fixed), and Fixed for the other tools. A mode whose
-    /// Variation is 0 is Fixed.
+    /// How the tip's angle, roundness and size vary: the Blob Brush's and the Eraser's three modes,
+    /// and Fixed for the other tools. A mode whose Variation is 0 is Fixed.
     fn tip_modes(&self) -> [Variation; 3] {
-        let fixed_at_zero = |mode: Variation, v: f64| if v > 0.0 { mode } else { Variation::Fixed };
-        match self.id {
-            "eraser" => [
-                fixed_at_zero(self.angle_mode, self.angle_variation),
-                fixed_at_zero(self.roundness_mode, self.roundness_variation),
-                fixed_at_zero(self.size_mode, self.size_variation),
-            ],
-            "blobBrush" => [Variation::Fixed, Variation::Fixed, fixed_at_zero(self.size_mode, self.size_variation)],
-            _ => [Variation::Fixed; 3],
+        if !self.has_tip_modes() {
+            return [Variation::Fixed; 3];
         }
+        let fixed_at_zero = |mode: Variation, v: f64| if v > 0.0 { mode } else { Variation::Fixed };
+        [
+            fixed_at_zero(self.angle_mode, self.angle_variation),
+            fixed_at_zero(self.roundness_mode, self.roundness_variation),
+            fixed_at_zero(self.size_mode, self.size_variation),
+        ]
     }
 
-    /// The Eraser's angle, roundness and size where its tip outline shows: while it erases, each
-    /// value on a mode that follows the pen goes from the value less its Variation to the value
-    /// plus it as the pen reads now (the pressure once the pen has pressed less than fully, the
-    /// tilt, rotation and wheel of the last point, and the bearing of the last point the pen leaned 1° or
-    /// more at), as `path.eraseRegion` reads the stroke; before a press, and for Random, Fixed, a
-    /// pen that gives no reading and a reading the release does not send (a mode set during the
-    /// drag), the values themselves. The Blob Brush's size follows the pen the
-    /// same way while it paints, as `path.blob` reads the stroke, and its angle and roundness are
-    /// its own values (a roundness of 0 included).
+    /// The flattest a tip gets, in percent: 0 for the Blob Brush, whose tip is then drawn as 0.1 %
+    /// ([`super::blob_tip`]), and 1 for the Eraser.
+    fn least_roundness(&self) -> f64 {
+        if self.id == "blobBrush" { 0.0 } else { 1.0 }
+    }
+
+    /// The Blob Brush's or the Eraser's angle, roundness and size where its tip outline shows: while
+    /// it paints or erases, each value on a mode that follows the pen goes from the value less its
+    /// Variation to the value plus it as the pen reads now (the pressure once the pen has pressed
+    /// less than fully, the tilt, rotation and wheel of the last point, and the bearing of the last
+    /// point the pen leaned 1° or more at), as `path.blob` and `path.eraseRegion` read the stroke;
+    /// before a press, and for Random, Fixed, a pen that gives no reading and a reading the release
+    /// does not send (a mode set during the drag), the values themselves.
     fn tip_now(&self) -> [f64; 3] {
-        if !matches!(self.id, "eraser" | "blobBrush") || !self.active {
+        if !self.has_tip_modes() || !self.active {
             return [self.angle, self.roundness, self.size];
         }
         // What the release does not read ([`Self::reads_pressures`], [`Self::reads_poses`]) reads ½.
         let pressure = if self.reads_pressures() { self.pressures.last().map_or(0.5, |p| f64::from(*p)) } else { 0.5 };
         let (pose, bearing) = if self.reads_poses() { (self.poses.last().copied().flatten(), self.bearing) } else { (None, None) };
-        let tip = self.tip_for(pressure, pose, bearing);
-        if self.id == "blobBrush" {
-            return [self.angle, self.roundness, tip[2]];
-        }
-        tip
+        self.tip_for(pressure, pose, bearing)
     }
 
     /// The tip's angle, roundness and size for a pen at `pressure` held as `pose`, leaning toward
@@ -1453,7 +1448,7 @@ impl GestureTool {
             *v = if i == 2 { super::pressure_size(*v, variations[i], c) } else { Calligraphic::moved(i, *v, variations[i] * (2.0 * c - 1.0)) };
         }
         let [angle, roundness, size] = out;
-        [angle, roundness.clamp(1.0, 100.0), size.max(super::MIN_BRUSH_SIZE)]
+        [angle, roundness.clamp(self.least_roundness(), 100.0), size.max(super::MIN_BRUSH_SIZE)]
     }
 
     /// The stroke's points: `[x, y, pressure, tiltX, tiltY, rotation, wheel]` when a pen read its
@@ -1804,7 +1799,11 @@ impl GestureTool {
                     "sizeVariation": self.size_variation,
                     "fidelity": self.fidelity,
                     "angle": self.angle,
+                    "angleMode": self.angle_mode.id(),
+                    "angleVariation": self.angle_variation,
                     "roundness": self.roundness,
+                    "roundnessMode": self.roundness_mode.id(),
+                    "roundnessVariation": self.roundness_variation,
                     "keepSelected": self.keep_selected,
                     "mergeOnlySelection": self.merge_only_selection
                 }),
@@ -2273,7 +2272,11 @@ impl Tool for GestureTool {
                     "sizeMode": self.size_mode.id(),
                     "sizeVariation": self.size_variation,
                     "angle": self.angle,
+                    "angleMode": self.angle_mode.id(),
+                    "angleVariation": self.angle_variation,
                     "roundness": self.roundness,
+                    "roundnessMode": self.roundness_mode.id(),
+                    "roundnessVariation": self.roundness_variation,
                     "keepSelected": self.keep_selected,
                     "mergeOnlySelection": self.merge_only_selection
                 })
@@ -2296,21 +2299,16 @@ impl Tool for GestureTool {
         match key {
             "fidelity" => self.fidelity = v.as_f64().unwrap_or(self.fidelity).clamp(super::min_fidelity(self.id), 100.0),
             "size" => self.size = v.as_f64().unwrap_or(self.size).clamp(0.1, 1000.0),
-            // The Blob Brush's Size is Fixed, Pressure or Stylus Wheel; the Eraser's Angle,
-            // Roundness and Size take any mode.
-            "sizeMode" if self.varies_size() => match v.as_str().and_then(Variation::parse) {
-                Some(m) if self.id == "eraser" || super::BLOB_SIZE_MODES.contains(&m) => self.size_mode = m,
-                _ => {}
-            },
-            "angleMode" if self.id == "eraser" => self.angle_mode = v.as_str().and_then(Variation::parse).unwrap_or(self.angle_mode),
-            "roundnessMode" if self.id == "eraser" => self.roundness_mode = v.as_str().and_then(Variation::parse).unwrap_or(self.roundness_mode),
-            "sizeVariation" if self.varies_size() => self.size_variation = v.as_f64().unwrap_or(self.size_variation).clamp(0.0, 1000.0),
-            "angleVariation" if self.id == "eraser" => self.angle_variation = v.as_f64().unwrap_or(self.angle_variation).clamp(0.0, 180.0),
-            "roundnessVariation" if self.id == "eraser" => {
+            "sizeMode" if self.has_tip_modes() => self.size_mode = v.as_str().and_then(Variation::parse).unwrap_or(self.size_mode),
+            "angleMode" if self.has_tip_modes() => self.angle_mode = v.as_str().and_then(Variation::parse).unwrap_or(self.angle_mode),
+            "roundnessMode" if self.has_tip_modes() => self.roundness_mode = v.as_str().and_then(Variation::parse).unwrap_or(self.roundness_mode),
+            "sizeVariation" if self.has_tip_modes() => self.size_variation = v.as_f64().unwrap_or(self.size_variation).clamp(0.0, 1000.0),
+            "angleVariation" if self.has_tip_modes() => self.angle_variation = v.as_f64().unwrap_or(self.angle_variation).clamp(0.0, 180.0),
+            "roundnessVariation" if self.has_tip_modes() => {
                 self.roundness_variation = v.as_f64().unwrap_or(self.roundness_variation).clamp(0.0, 100.0)
             }
             "angle" => self.angle = v.as_f64().unwrap_or(self.angle).clamp(-180.0, 180.0),
-            "roundness" => self.roundness = v.as_f64().unwrap_or(self.roundness).clamp(if self.id == "blobBrush" { 0.0 } else { 1.0 }, 100.0),
+            "roundness" => self.roundness = v.as_f64().unwrap_or(self.roundness).clamp(self.least_roundness(), 100.0),
             "fill" => self.fill = v.as_bool().unwrap_or(self.fill),
             "altSmooth" => self.alt_smooth = v.as_bool().unwrap_or(self.alt_smooth),
             "livePreview" if self.id == "pencil" => self.live_preview = v.as_bool().unwrap_or(self.live_preview),
@@ -2346,13 +2344,10 @@ impl Tool for GestureTool {
             "size" => c::number(key, v, 0.1, 1000.0),
             "sizeVariation" => c::number(key, v, 0.0, 1000.0),
             "angle" => c::number(key, v, -180.0, 180.0),
-            "roundness" => c::number(key, v, if self.id == "blobBrush" { 0.0 } else { 1.0 }, 100.0),
+            "roundness" => c::number(key, v, self.least_roundness(), 100.0),
             "editWithin" | "closeWithin" => c::number(key, v, 0.0, 100.0),
             "angleVariation" => c::number(key, v, 0.0, 180.0),
             "roundnessVariation" => c::number(key, v, 0.0, 100.0),
-            // The Blob Brush's Size is Fixed, Pressure or Stylus Wheel; the Eraser's Angle,
-            // Roundness and Size take any mode (`set_option`).
-            "sizeMode" if self.id != "eraser" => c::one_of(key, v, &super::BLOB_SIZE_MODES.map(Variation::id)),
             "sizeMode" | "angleMode" | "roundnessMode" => c::one_of(key, v, &Variation::ALL.map(Variation::id)),
             "fill" | "altSmooth" | "livePreview" | "liveFit" | "keepSelected" | "mergeOnlySelection" => c::boolean(key, v),
             _ => Err(c::unknown(key)),

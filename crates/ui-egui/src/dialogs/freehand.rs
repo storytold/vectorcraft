@@ -11,9 +11,9 @@
 //! with its fill and stroke while it is drawn, or as a thin line until the release), `size`
 //! (points; Blob Brush and Eraser), and `sizeMode` and `sizeVariation` (points; Blob Brush and
 //! Eraser: with Pressure the tip is Size − Variation wide at the lightest pen pressure and Size +
-//! Variation at the heaviest). The Blob Brush's `sizeMode` is `fixed`, `pressure` or `stylusWheel`. The Eraser's
+//! Variation at the heaviest). The Blob Brush's and the Eraser's
 //! Angle, Roundness and Size each have a menu (`angleMode`, `roundnessMode`, `sizeMode`: `fixed`,
-//! `random`, `pressure`, `tilt`, `bearing` or `rotation`) before the field and a Variation field
+//! `random`, `pressure`, `stylusWheel`, `tilt`, `bearing` or `rotation`) before the field and a Variation field
 //! under it (`angleVariation` in degrees, `roundnessVariation` in percent, `sizeVariation`),
 //! greyed while the menu is Fixed. With another mode and a Variation of 0, a line under the Variation field says the
 //! value does not change.
@@ -222,8 +222,6 @@ fn paint_dabs(cx: &ContentPainterCx<'_>, rect: egui::Rect, tip: TipAngle) {
 /// dialog shows them.
 fn params(tool: &str, present: &[&str]) -> Vec<Param> {
     let has = |key: &str| present.contains(&key);
-    let blob = tool == "blobBrush";
-    let eraser = has("angleMode");
     let check = |key: &'static str, label: &'static str| Param::new(key, label, ParamKind::bool(false));
     let pixels = |key: &'static str, label: &'static str, default: f64| {
         Param::number(key, label, default, 1.0, 0).unit(UnitKind::Pixels).bounds(Some(0.0), Some(100.0))
@@ -247,28 +245,13 @@ fn params(tool: &str, present: &[&str]) -> Vec<Param> {
             Param::new("smoothness", tl!("Smoothness:"), ParamKind::range(0.0, 100.0, 50.0, SliderScale::Linear)).decimals(0).unit(UnitKind::Percent),
         );
     }
-    if eraser {
+    if has("angleMode") {
+        // The flattest tip, in percent: the Blob Brush takes 0, the Eraser 1.
+        let least = if tool == "blobBrush" { 0.0 } else { 1.0 };
         rows.push(variation_param("angle", tl!("Angle:"), UnitKind::Degrees, 0, (-180.0, 180.0), (0.0, 180.0), &Variation::ALL));
-        rows.push(variation_param("roundness", tl!("Roundness:"), UnitKind::Percent, 0, (1.0, 100.0), (0.0, 100.0), &Variation::ALL));
-        rows.push(Param::custom("tip", "", |ui, fields, _| tip_row(ui, fields, 0.01)).full_width());
+        rows.push(variation_param("roundness", tl!("Roundness:"), UnitKind::Percent, 0, (least, 100.0), (0.0, 100.0), &Variation::ALL));
+        rows.push(Param::custom("tip", "", move |ui, fields, _| tip_row(ui, fields, least / 100.0)).full_width());
         rows.push(variation_param("size", tl!("Size:"), UnitKind::Points, 1, (0.1, 1000.0), (0.0, 1000.0), &Variation::ALL));
-    } else {
-        if has("angle") {
-            rows.push(Param::number("angle", tl!("Angle:"), 0.0, 1.0, 0).unit(UnitKind::Degrees).bounds(Some(-180.0), Some(180.0)));
-        }
-        if has("roundness") {
-            let min = if blob { 0.0 } else { 1.0 };
-            rows.push(Param::number("roundness", tl!("Roundness:"), 100.0, 1.0, 0).unit(UnitKind::Percent).bounds(Some(min), Some(100.0)));
-        }
-        if blob {
-            rows.push(Param::custom("tip", "", |ui, fields, _| tip_row(ui, fields, 0.0)).full_width());
-        }
-        if has("sizeMode") {
-            let offered = &vectorcraft_tools::draw2::BLOB_SIZE_MODES;
-            rows.push(variation_param("size", tl!("Size:"), UnitKind::Points, 1, (0.1, 1000.0), (0.0, 1000.0), offered));
-        } else if has("size") {
-            rows.push(Param::number("size", tl!("Size:"), 10.0, 1.0, 1).unit(UnitKind::Points).bounds(Some(0.1), Some(1000.0)));
-        }
     }
     for (key, label) in [
         ("fill", tl!("Fill new strokes")),
