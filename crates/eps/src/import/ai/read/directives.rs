@@ -10,12 +10,18 @@ use super::types::{
     PatternHead, Place, Raster, SKIPPED, SymbolHead, VERSIONED_UNENDED,
 };
 use super::{Affine, Arc, BrushArtColors, FillRule, Global, Lexer, Node, NodeKind, PatternDef, Reader, Rect, Tok, V, marker, obj};
-use vectorcraft_doc::{NodeId, Symbol, SymbolRegistration};
+use vectorcraft_doc::{NodeId, Symbol, SymbolRegistration, cancel};
 use vectorcraft_effects::preview::{Measure, bounds_in_with};
 
 /// Maximum tolerance in points for pattern art extending past its tile, further limited to 1e-4
 /// of the tile's shorter side.
 const TILE_TOLERANCE: f64 = 1e-3;
+
+/// Ends the read after a definition when the import is canceled: a definition whose own read a cancel
+/// stopped is left out like any that can't be read, without an error.
+fn definition_read() -> Result<(), String> {
+    cancel::check().map_err(|e| e.to_string())
+}
 
 impl<'a> Reader<'a> {
     pub(super) fn push(&mut self, v: V) -> Result<(), String> {
@@ -113,12 +119,12 @@ impl<'a> Reader<'a> {
             } else {
                 self.define_pattern(section);
             }
-            return Ok(());
+            return definition_read();
         }
         if m == "BeginSymbol" {
             let section = self.section("EndSymbol")?;
             self.define_symbol(section);
-            return Ok(());
+            return definition_read();
         }
         if m == "BeginSymbolList" {
             let section = self.section("EndSymbolList")?;
@@ -134,7 +140,7 @@ impl<'a> Reader<'a> {
         if m == "BeginBrushPattern" && self.pattern.is_none() {
             let section = self.section("EndBrushPattern")?;
             self.define_brush_art(section);
-            return Ok(());
+            return definition_read();
         }
         if m == "BeginArtStyles" {
             let section = self.section("EndArtStyles")?;
@@ -1409,7 +1415,7 @@ mod tests {
         assert_eq!(live, [true, false]);
     }
 
-    /// Placed PDFs in symbols' definitions share the import's limits on their objects and on the
+    /// Placed PDFs in symbols' definitions share their reader's limits on their objects and on the
     /// bytes of their images. The symbol whose PDF goes past what is left isn't kept, nor is one
     /// with a PDF after it, while a symbol without one still is.
     #[test]
@@ -1445,7 +1451,7 @@ mod tests {
         }
     }
 
-    /// An import reads 64 placed PDFs in symbols at most, also when they draw nothing: a PDF that
+    /// A reader opens 64 placed PDFs in symbols at most, also when they draw nothing: a PDF that
     /// draws is kept as the 64th and left out as the 65th.
     #[test]
     fn placed_pdfs_that_draw_nothing_count_towards_the_imports_limit() {
@@ -1466,6 +1472,24 @@ mod tests {
         let kept = |name: &str| reader.doc.symbols.iter().any(|s| s.name == name);
         assert!(kept("Last"));
         assert!(!kept("Past"));
+    }
+
+    /// A placed PDF with more objects than the reader has room for is left out, and what follows it
+    /// still reads.
+    #[test]
+    fn a_placed_pdf_past_the_objects_limit_is_left_out_alone() {
+        use crate::import::ai::tests::{placed_pdf, tiny_pdf};
+        let squares: String = (0..5).map(|i| format!("0.{i} 0 1 rg 1 {} 4 1 re f ", 2 + i)).collect();
+        let section = symbol_section("Large", &placed_pdf(&tiny_pdf(10.0, &squares), -8104.0, 8257.0));
+        for (nodes, kept) in [(0, &["Large", "Plain"][..]), (MAX_NODES - 5, &["Plain"][..])] {
+            let mut reader = Reader::new(b"");
+            reader.template = Some([100.5, 50.5, 100.5, 50.5]);
+            reader.nodes = nodes;
+            reader.define_symbol(section.as_bytes());
+            reader.define_symbol(symbol_section("Plain", "0 g\n0 0 m\n4 0 L\n4 4 L\nf\n").as_bytes());
+            let names: Vec<&str> = reader.doc.symbols.iter().map(|s| s.name.as_str()).collect();
+            assert_eq!(names, kept, "{nodes}");
+        }
     }
 
     /// A placed PDF in a symbol counts as at least the smallest share of the limit when its read

@@ -691,7 +691,7 @@ struct Reader<'a> {
     /// How many more strokes with dashes aligned to corners this import may draw to check
     /// ([`super::MAX_DASH_CHECKS`]).
     dash_checks: usize,
-    /// What the placed PDFs in this import's symbols may still take.
+    /// What the placed PDFs in symbols may still take in this read.
     symbol_pdfs: art::SymbolPdfs,
     /// Whether this reader reads only what comes before the first layer (swatches, brushes, styles,
     /// symbols) for a file whose layers another reader reads: it makes no more checks once it

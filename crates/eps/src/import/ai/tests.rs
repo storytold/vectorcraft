@@ -8071,9 +8071,20 @@ fn an_embedded_pdf_reports_no_pages_and_an_already_canceled_editing_read_stops()
     let unread = cancel::scope(&token, None, || read(locked.as_bytes())).unwrap();
     assert!(unread.warnings.iter().any(|w| w.contains("password")), "{:?}", unread.warnings);
 
+    // In the definitions of a symbol, a pattern and a brush's art, which are left out when they
+    // can't be read.
+    let placed = placed_pdf(&pdf(std::slice::from_ref(&page), Some("pw")), -8104.0, 8257.0);
+    let defined = |def: &str| stream(&format!("%AI3_TemplateBox: 100.5 50.5 100.5 50.5\n{def}{}", layer("")));
+    let in_symbol = defined(&symbols(&symbol("Locked", &placed, 5)));
+    let in_pattern = defined(&format!("%AI3_BeginPattern: (Locked)\n(Locked) 0 0 8 8\n0 A\n0 Xw\n0 Ae\n{placed}E\n%AI3_EndPattern\n"));
+    let in_brush = defined(&format!("%AI8_BeginBrushPattern\n(Locked)\n0 A\n{placed}%AI8_EndBrushPattern\n"));
+    for data in [&in_symbol, &in_pattern, &in_brush] {
+        assert!(cancel::scope(&token, None, || read(data.as_bytes())).is_ok());
+    }
+
     // A PDF that doesn't open stops the read too.
     token.cancel();
-    for data in [&data, &locked] {
+    for data in [&data, &locked, &in_symbol, &in_pattern, &in_brush] {
         let cancelled = cancel::scope(&token, None, || read(data.as_bytes()));
         assert!(matches!(cancelled, Err(e) if e == cancel::Cancelled.to_string()));
     }
@@ -8225,6 +8236,20 @@ pub(crate) fn placed_pdf(pdf: &[u8], tx: f64, ty: f64) -> String {
     format!(
         "/ForeignObject :\n1 /Version ,\n1 0 0 -1 {tx} {ty}  /RTransform ,\n10 20  /Origin ,\n1 2 5 8  /Bounds ,\n/Data ,\n{data};\n0 0 Xd\n6 () XW\n0 Ae\n"
     )
+}
+
+/// The objects of a placed PDF, on a layer or in a symbol, count toward the objects an import reads:
+/// a PDF of two squares counts one more than a PDF of one.
+#[test]
+fn a_placed_pdfs_objects_count_toward_the_objects_read() {
+    let (one, two) = ("1 0 0 rg 1 2 4 6 re f", "0 0 1 rg 1 2 4 3 re f 1 0 0 rg 1 5 4 3 re f");
+    let placed = |content: &str| placed_pdf(&tiny_pdf(10.0, content), -8104.0, 8257.0);
+    let on_layer = |content: &str| stream(&layer(&placed(content)));
+    let in_symbol =
+        |content: &str| stream(&format!("%AI3_TemplateBox: 100.5 50.5 100.5 50.5\n{}{}", symbols(&symbol("Placed", &placed(content), 5)), layer("")));
+    let read = |data: String| objects_read(data.as_bytes()).unwrap();
+    assert_eq!(read(on_layer(two)), read(on_layer(one)) + 1);
+    assert_eq!(read(in_symbol(two)), read(in_symbol(one)) + 1);
 }
 
 /// The content of a placed PDF in a symbol's art stays in the symbol, under ids of the document and

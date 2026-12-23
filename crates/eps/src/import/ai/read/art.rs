@@ -4,8 +4,9 @@ use super::document::TEXT_SLOT;
 use super::legacy_object::LEGACY_TEXT;
 use super::raster::{self, Limits, Shape};
 use super::types::{
-    EPS_MIME, FLIP, Frame, GState, IMAGE_TOO_LARGE, Kind, LARGE_IMAGES, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, MAX_PIXELS, MAX_PLACED_ELSEWHERE,
-    MAX_POINTS, MAX_SIDE, NON_NATIVE_ART, NON_NATIVE_ART_UNREAD, PLACED_CROP, PLACED_PAGE, Place, PlacedEps, PlacedPage, PlacedTail,
+    EPS_MIME, FLIP, Frame, GState, IMAGE_TOO_LARGE, Kind, LARGE_IMAGES, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, MAX_NODES, MAX_PIXELS,
+    MAX_PLACED_ELSEWHERE, MAX_POINTS, MAX_SIDE, NON_NATIVE_ART, NON_NATIVE_ART_UNREAD, PLACED_CROP, PLACED_PAGE, Place, PlacedEps, PlacedPage,
+    PlacedTail,
 };
 use super::{
     Affine, AnchorKind, Appearance, AppearanceItem, Arc, BTreeSet, BezPath, CANVAS_CENTRE, Document, FillLayer, Gradient, ImageBlob, ImageObject,
@@ -18,16 +19,18 @@ use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{PlacedDocument, cancel};
 use vectorcraft_pdf::is_postscript;
 
-/// The most objects that the placed PDFs in the symbols of one import make: fewer than the PDF
-/// importer reads of one PDF, so that a PDF whose art it cuts short isn't kept.
+/// The most objects that the placed PDFs in symbols make in one read of the editing data: fewer than
+/// the PDF importer reads of one PDF, so that a PDF whose art it cuts short isn't kept. An import can
+/// read the editing data more than once, such as when its layers can't be used, each time with this
+/// limit.
 const MAX_SYMBOL_PDF_OBJECTS: usize = vectorcraft_doc::node::MAX_READ_NODES / 4;
 
 /// The objects that each placed PDF in a symbol counts as at the least, a 64th of
 /// [`MAX_SYMBOL_PDF_OBJECTS`]. A page can take long to draw and leave no art, so this is what bounds
-/// how many PDFs one import reads.
+/// how many of these PDFs one read of the editing data opens.
 pub(super) const MIN_SYMBOL_PDF_OBJECTS: usize = MAX_SYMBOL_PDF_OBJECTS / 64;
 
-/// The most bytes that the images of the placed PDFs in the symbols of one import take.
+/// The most bytes that the images of the placed PDFs in symbols take in one read of the editing data.
 const MAX_SYMBOL_PDF_BYTES: usize = 256 << 20;
 
 /// Is `note`, of a PDF's import, one that leaves none of the art its page shows out: art outside its
@@ -38,7 +41,7 @@ fn keeps_art(note: &str) -> bool {
     vectorcraft_pdf::is_outlines_note(note) || note == vectorcraft_pdf::OFF_ARTBOARD_NOTE || vectorcraft_text::UnavailableFonts::is_note(note)
 }
 
-/// What the placed PDFs in the symbols of an import may still take.
+/// What the placed PDFs in symbols may still take in this read of the editing data.
 #[derive(Debug)]
 pub(super) struct SymbolPdfs {
     pub(super) objects: usize,
@@ -290,7 +293,8 @@ impl<'a> Reader<'a> {
     /// `/Bounds` the art's box in a space measured from `/Origin` with y down, and `/RTransform`
     /// maps that space onto the art (both read off files: the box lands on the clipping paths
     /// around it). The PDF importer reads the PDF, and its art is fitted to the box, as one
-    /// group. Without data, or with a PDF that can't be read, nothing is drawn.
+    /// group. Without data, or with a PDF that can't be read or that takes the objects read past
+    /// [`MAX_NODES`], nothing is drawn.
     ///
     /// In a symbol's art `/RTransform` is taken as an image's matrix is ([`Self::image_space`]).
     /// The symbol is left out when its PDF can't be read whole or placed, has more than one page,
@@ -335,6 +339,8 @@ impl<'a> Reader<'a> {
             self.left_out_of_symbol();
             return Ok(());
         }
+        // Opening a PDF doesn't check for a cancel: this does before the PDF is opened, and after it,
+        // also when it doesn't open.
         cancel::check().map_err(|e| e.to_string())?;
         let read = cancel::quiet(|| {
             let opened = vectorcraft_pdf::open_pdf(&pdf, None)?;
@@ -344,7 +350,6 @@ impl<'a> Reader<'a> {
             }
             vectorcraft_pdf::import_opened(&pdf, &opened, &opts).map(Some)
         });
-        // Opening the PDF doesn't check for a cancel.
         cancel::check().map_err(|e| e.to_string())?;
         let read = match read {
             Ok(Some(r)) => r,
@@ -373,6 +378,14 @@ impl<'a> Reader<'a> {
             self.left_out_of_symbol();
             return Ok(());
         }
+        // Its objects count toward the objects read, the group they come in as when it is added. Art
+        // that there is no room for is left out, and the rest of the file still reads.
+        let nodes = art.iter().fold(self.nodes, |sum, n| sum.saturating_add(n.count_with_masks()));
+        if nodes >= MAX_NODES {
+            self.foreign_left_out(&format!("{NON_NATIVE_ART_UNREAD} (the file has more than {MAX_NODES} objects with it)"));
+            return Ok(());
+        }
+        self.nodes = nodes;
         // The art's own box onto the object's box (its measure of the same art), then its placement,
         // which can turn, slant or mirror it. The PDF importer hands the art back as the page shows
         // it, y down, and the greatest y of `/Bounds` is its top: with the usual `/RTransform`
