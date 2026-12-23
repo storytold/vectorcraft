@@ -1437,7 +1437,12 @@ fn use_item(s: &mut Session, p: &Value) -> Result<Value> {
 /// `base`, or `base 2`, `base 3`… the first that no character style (`para`: paragraph style) of
 /// `doc` has. It is not cut: the document's style is looked up by the item's whole name.
 fn free_style_name(doc: &vectorcraft_doc::Document, para: bool, base: &str) -> String {
-    let taken = |n: &str| super::textstyles::style_attrs(doc, para, n).is_some();
+    numbered(base, |n| super::textstyles::style_attrs(doc, para, n).is_some())
+}
+
+/// `base`, or `base 2`, `base 3`… the first that `taken` doesn't hold, uncut: a name in a document
+/// can be longer than one [`unique`] gives a library item.
+fn numbered(base: &str, taken: impl Fn(&str) -> bool) -> String {
     std::iter::once(base.to_string()).chain((2..).map(|n| format!("{base} {n}"))).find(|n| !taken(n)).unwrap_or_else(|| base.to_string())
 }
 
@@ -1545,7 +1550,7 @@ fn use_pattern(s: &mut Session, data: &Value, stroke: bool, only: bool) -> Resul
         }
         // Of the item's document's swatches only those it brings count: it has the default ones too.
         let taken = |n: &str| n != name && (doc.pattern(n).is_some() || clip.swatches.iter().any(|w| w.name == n));
-        let new = own.or(linked).unwrap_or_else(|| unique(item, taken));
+        let new = own.or(linked).unwrap_or_else(|| numbered(item, taken));
         if new != name {
             super::patternlib::rename_pattern(&mut doc, &name, &new);
             name = new;
