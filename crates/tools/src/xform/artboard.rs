@@ -241,10 +241,10 @@ impl ArtboardTool {
                     }
                 }
             }
-            ShownTargets::new(Targets::for_artboard(cx.doc, index, &art).styled(cx))
+            ShownTargets::new(Targets::for_artboard(cx.doc, index, &art).styled(cx).with_whole_slices(cx))
         });
-        // Nothing to skip: no artboard has this index.
-        self.copy_targets = cx.smart_guides.then(|| ShownTargets::new(Targets::for_artboard(cx.doc, usize::MAX, &[]).styled(cx)));
+        // Nothing to skip: no artboard has this index. A copy leaves the slices' clip box as it is.
+        self.copy_targets = cx.smart_guides.then(|| ShownTargets::new(Targets::for_artboard(cx.doc, usize::MAX, &[]).styled(cx).with_all_slices(cx)));
     }
 
     /// Snap a dragged handle: to whole pixels (Snap to Pixel's While Scaling option), the grid, or
@@ -623,7 +623,8 @@ impl Tool for ArtboardTool {
                     let bounds = OrientedBox { rect, angle: 0.0 };
                     self.guides.clear();
                     if cx.snaps_to_pixel(PixelOp::Scaling) || cx.snap_to_grid {
-                        let (scale, guides) = PointSnap::scaling(cx, Targets::default).snap_scale(cx, &bounds, handle, scale, proportional, m.alt);
+                        let snap = PointSnap::scaling_without_slices(cx, Targets::default);
+                        let (scale, guides) = snap.snap_scale(cx, &bounds, handle, scale, proportional, m.alt);
                         self.guides = guides;
                         scale
                     } else if cx.smart_guides

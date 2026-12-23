@@ -47,6 +47,7 @@ mod doc;
 pub(crate) mod document;
 pub(crate) mod docx;
 mod rtf;
+mod symbols;
 pub(super) mod text;
 
 #[cfg(test)]
@@ -891,11 +892,15 @@ fn build(d: &mut Document, l: Loaded, link: Option<LinkInfo>) -> Result<Node> {
 }
 
 /// `node` moved and scaled by `m` as placed art: strokes, effects, pattern tiles and unlinked
-/// opacity masks go along.
+/// opacity masks go along, and so do the strokes in the art of its symbol instances and the pattern
+/// tiles the instances put on that art. The rest of the symbols' art is placed by [`symbols::fit`].
 pub(crate) fn placed(mut node: Node, m: Affine) -> Node {
-    let scaling = Scaling { strokes: true, effects: Some(vectorcraft_render::effects::scale_effect), ..Default::default() };
+    let scaling = Scaling { strokes: true, effects: Some(vectorcraft_render::effects::scale_effect), symbol_art_strokes: true, ..Default::default() };
     vectorcraft_doc::pattern::place_art(&mut node, m, scaling);
-    adopt::each_mut(&mut node, &mut |n| vectorcraft_doc::pattern::transform_pattern_paints(n, m));
+    adopt::each_mut(&mut node, &mut |n| {
+        vectorcraft_doc::pattern::transform_pattern_paints(n, m);
+        symbols::place_override_tiles(n, m);
+    });
     node
 }
 
@@ -1375,6 +1380,9 @@ fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
         n => warnings.push(format!("{n} slices would lie outside the canvas and were left out")),
     }
     let measure_svg_art = matches!(format, "svg" | "svgz") && matches!(&loaded.art, Art::Vector { clip: None, .. });
+    if let Art::Vector { src, nodes, .. } = &mut loaded.art {
+        symbols::fit(src, nodes, m, PLACE)?;
+    }
     let (id, size, slice_ids) = s.edit("Place", |d, sel| {
         let mut node = placed(build(d, loaded, link)?, m);
         if let Some((old_image, (_, q, _))) = distorted {
