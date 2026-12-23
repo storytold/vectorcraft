@@ -40,7 +40,7 @@ fn near_placement(at: Affine, (w, h): (f64, f64)) -> Affine {
         return at;
     }
     let zero = at.inverse() * craft_geom::Point::ZERO;
-    at * Affine::translate(((zero.x / w).floor() * w, (zero.y / h).floor() * h))
+    at * Affine::translate(((zero.x / w).round() * w, (zero.y / h).round() * h))
 }
 
 /// The farthest from pattern space's origin that a tile's art can start and be drawn at the
@@ -1094,6 +1094,15 @@ mod tests {
             let n = Node::path(NodeId(0), craft_geom::shapes::rectangle(r), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
             let doc = vectorcraft_doc::Document::new(10.0, 10.0);
             assert_eq!(tile_origin(r, &n, &doc.symbol_boxes()), Vec2::from(origin), "{width} x {height} pt");
+        }
+    }
+
+    /// A far placement is moved by the whole periods that bring it nearest 0: none for a period
+    /// longer than the way there.
+    #[test]
+    fn a_far_placement_is_moved_by_whole_periods() {
+        for (x, period, near) in [(1025.0, 1e9, 1025.0), (1025.0, 20.0, 5.0), (-1e8, 7.0, -2.0), (1000.0, 20.0, 1000.0)] {
+            assert_eq!(near_placement(Affine::translate((x, 0.0)), (period, 20.0)), Affine::translate((near, 0.0)), "{x} by {period}");
         }
     }
 
