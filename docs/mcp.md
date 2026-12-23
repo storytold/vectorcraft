@@ -12767,6 +12767,15 @@ stroke did not follow the pen's pressure. On Windows, pen pressure needs Windows
 pressure clears the message. In Tool Options and Brush Options, a value on a mode other than Fixed with a Variation
 of 0 shows "At a Variation of 0, the value does not change." under its Variation field. These are VectorCraft's own rules.
 
+With the Paintbrush and a Bristle brush, the number keys (`press_key {key: "3"}`, without modifiers) set the brush's
+paint opacity: 1 to 9 set 10% to 90%, and 0 sets 100% ([painting keys](https://web.archive.org/web/20220911143322/https://helpx.adobe.com/pdf/cs6/illustrator_reference.pdf#page=498)).
+The key runs `brush.options {name, params: {opacity}}` on the brush the tool paints with, so strokes that already use
+the brush update too. That is one undo step, and none when the brush already has that opacity. The keys do nothing
+while a stroke is being painted and in Presentation Mode, and while the perspective grid shows, 1 to 4 pick its planes
+and the other number keys set no opacity. The page does not cover those cases, so these are VectorCraft's own rules. With a modifier, a
+number key keeps its shortcut, such as Cmd+3 (Hide Selection). As with the other tools' keys, the tool takes a plain
+number key before a command assigned to it in Keyboard Shortcuts.
+
 `path.eraseRegion {rect: [x, y, width, height]}` takes a rectangle in place of `points` and erases everything inside
 it from the paths (selected, or all), as an Alt-drag with the Eraser does ([Eraser tool
 reference](https://web.archive.org/web/20210601162814/https://helpx.adobe.com/pdf/illustrator_reference.pdf#page=133)).
