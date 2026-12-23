@@ -930,7 +930,14 @@ impl Rasterized {
 /// a CMYK document's colour model makes a CMYK image ([`cmyk_raster`]); otherwise images are PNGs,
 /// greyscale for the Grayscale and Bitmap colour models (an opaque Bitmap image is a 1-bit TIFF).
 /// `fine_images` draws it as finely as its images need ([`RenderOptions::fine_images`]).
-pub(crate) fn rasterize_art(doc: &vectorcraft_doc::Document, nodes: Vec<Node>, p: &Value, cmd: &str, inks: bool, fine_images: bool) -> Result<Rasterized> {
+pub(crate) fn rasterize_art(
+    doc: &vectorcraft_doc::Document,
+    nodes: Vec<Node>,
+    p: &Value,
+    cmd: &str,
+    inks: bool,
+    fine_images: bool,
+) -> Result<Rasterized> {
     check_numbers(p, &["ppi"], cmd)?;
     let ppi = f64_or(p, "ppi", doc.raster_effects_ppi);
     if !(1.0..=2400.0).contains(&ppi) {

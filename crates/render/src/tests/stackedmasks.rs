@@ -580,6 +580,43 @@ fn cmyk_exports_show_fine_black_and_cyan_as_an_rgb_document_does() {
     }
 }
 
+/// A CMYK PSD's layers are drawn at the merged image's supersampling, also where a layer, being
+/// smaller, could afford finer: the layer then shows the colors the merged image shows. The
+/// export is 8,200 pixels wide, so three times is the most the 32,768-pixel side allows, and its
+/// image, 0.23 pixels a pixel, would take five.
+#[test]
+fn a_cmyk_psd_draws_its_layers_at_the_merged_images_supersampling() {
+    use crate::encode::jpeg::ColorModel;
+    use crate::encode::psd::PsdOptions;
+    let mut d = Document::new(8_200.0, 4.0);
+    d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    d.images.insert("k".into(), ImageBlob::new("image/tiff", bilevel_tiff(16, 16, |x, y| (x + y) % 2 == 0)));
+    let im = ImageObject {
+        key: "k".into(),
+        width: 16,
+        height: 16,
+        xf: Affine::translate((0.3, 0.45)) * Affine::scale(0.23),
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let mut n = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)));
+    n.extras_mut().colorize = Some(Box::new(Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0))));
+    let layer = Some(d.layers[0].id);
+    d.insert(layer, 0, n).unwrap();
+    let o = encode::RasterExportOptions {
+        ppi: 72.0,
+        psd: PsdOptions { color_model: ColorModel::Cmyk, embed_icc: false, ..PsdOptions::default() },
+        ..Default::default()
+    };
+    crate::renderer::SUPERSAMPLED_BY.with(|v| v.borrow_mut().clear());
+    let file = Renderer::new().export_region(&d, Rect::new(0.0, 0.0, 8_200.0, 4.0), encode::RasterFormat::Psd, &o).unwrap();
+    let psd = craft_psd::PsdFile::from_bytes(&file).unwrap();
+    assert!(psd.iter_layers().any(|l| !l.record.rect.is_empty()), "a layer with pixels");
+    let factors = crate::renderer::SUPERSAMPLED_BY.with(|v| v.take());
+    assert!(factors.len() >= 4 && factors.iter().all(|k| *k == 3), "the merged image's colors and inks, then the layer's: {factors:?}");
+}
+
 /// A CMYK PSD layer of a partly transparent black image finer than its pixels keeps solid black
 /// ink wherever it paints: the layer's alpha and its inks are drawn at the same supersampling, so
 /// dividing one by the other gives the image's own K100. The image is uneven and off the pixel

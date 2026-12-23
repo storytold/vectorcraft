@@ -162,7 +162,15 @@ pub(crate) fn clip_group(d: &mut Document, path: PathData, rule: FillRule, art: 
 /// Render `nodes` alone over transparency: (premultiplied pixels, width, height). With
 /// `shadows_only`, only the shadows and outer glows below their art
 /// ([`RenderOptions::shadows_only`]).
-fn render(doc: &mut Document, nodes: Vec<Node>, region: Rect, scale: f64, anti_alias: AntiAlias, shadows_only: bool, fine_images: bool) -> vectorcraft_render::Rendered {
+fn render(
+    doc: &mut Document,
+    nodes: Vec<Node>,
+    region: Rect,
+    scale: f64,
+    anti_alias: AntiAlias,
+    shadows_only: bool,
+    fine_images: bool,
+) -> vectorcraft_render::Rendered {
     struct RestoreLayers<'a> {
         doc: &'a mut Document,
         original: Vec<Arc<Node>>,
@@ -185,7 +193,8 @@ fn render(doc: &mut Document, nodes: Vec<Node>, region: Rect, scale: f64, anti_a
     let mut r = vectorcraft_render::Renderer::new();
     r.threads = 0;
     // Art Optimized is supersampled, as in exports: shapes meeting edge to edge leave no seam.
-    let opts = RenderOptions { skip_templates: true, anti_alias, supersample: true, fine_images, shadows_only, rasterize_bands: true, ..Default::default() };
+    let opts =
+        RenderOptions { skip_templates: true, anti_alias, supersample: true, fine_images, shadows_only, rasterize_bands: true, ..Default::default() };
     r.render_region_with(scoped.doc, region, scale, &opts)
 }
 

@@ -11,7 +11,10 @@ use super::geometry::{MAX_GUIDE_DASHES, polygon_length, rects_overlap, region_pi
 use super::node_checks::{
     depends_on_document, drawable, holds_instance, holds_plugin_effect, holds_type, owns_stroke, painted_items, place, single_plain_fill, stain_bits,
 };
-use super::options::{AntiAlias, ISOLATION_DIM, MAX_CONTEXT_SIDE, RenderOptions, Rendered, downsample, ink_supersample_factor, supersample_factor};
+use super::options::{
+    AntiAlias, ISOLATION_DIM, MAX_CONTEXT_SIDE, MAX_INK_SUPERSAMPLE, RenderOptions, Rendered, downsample, ink_supersample_factor, supersample_factor,
+    supersample_fits,
+};
 use super::paint::{SUBSTITUTED, blend_mode, fill_rule};
 use super::text_geom::{TextGeom, text_geom, text_geom_snapped};
 use super::threads::{default_threads, single_threaded_context};
@@ -295,16 +298,9 @@ impl Renderer {
         let exact_pans = exact_pans || opts.supersample;
         if opts.supersample && opts.anti_alias == AntiAlias::Art && opts.mask_view.is_none() {
             let (w, h) = (width.clamp(1, MAX_CONTEXT_SIDE), height.clamp(1, MAX_CONTEXT_SIDE));
-            // Shown inks come from one mix per pixel: a frame drawn by ink planes is drawn fine
-            // enough to resolve its images first (#10546). Every output of such a frame uses the
-            // same factor, so a layer's colors, alpha and inks drawn separately (a CMYK PSD layer)
-            // sample the same art; so does a frame that asks for it (`fine_images`).
-            let factor = if Self::blends_in_cmyk(doc, opts) || opts.fine_images {
-                ink_supersample_factor(w, h, FineImages::finest(doc, view, w, h, !opts.skip_templates))
-            } else {
-                supersample_factor(w, h)
-            };
-            if let Some(k) = factor {
+            if let Some(k) = Self::supersample_for(doc, view, w, h, opts) {
+                #[cfg(test)]
+                SUPERSAMPLED_BY.with(|v| v.borrow_mut().push(k));
                 let hard = RenderOptions { anti_alias: AntiAlias::None, supersample: false, ..opts.clone() };
                 let hairline = std::mem::replace(&mut self.hairline, f64::from(k));
                 let big: Rendered = self.render_as(doc, w * k, h * k, Affine::scale(f64::from(k)) * view, &hard, output, true, k, patch);
@@ -820,6 +816,32 @@ impl Renderer {
         }
     }
 
+    /// How many times wider and taller a supersampled `w`×`h` frame of `doc` through `view` is
+    /// drawn; `None` when not even twice fits. Shown inks come from one mix per pixel: a frame drawn
+    /// by ink planes is drawn fine enough to resolve its images first (#10546). Every output of such
+    /// a frame uses the same factor, so a layer's colors, alpha and inks drawn separately (a CMYK
+    /// PSD layer) sample the same art; so does a frame that asks for it (`fine_images`). The images
+    /// are looked at only when the factor can rise past the usual one.
+    pub(crate) fn supersample_for(doc: &Document, view: Affine, w: u32, h: u32, opts: &RenderOptions) -> Option<u32> {
+        if let Some(k) = opts.supersample_by.filter(|k| *k >= 2 && supersample_fits(w, h, *k)) {
+            return Some(k);
+        }
+        let base = supersample_factor(w, h)?;
+        if !(Self::blends_in_cmyk(doc, opts) || opts.fine_images) || base >= MAX_INK_SUPERSAMPLE || !supersample_fits(w, h, base + 1) {
+            return Some(base);
+        }
+        ink_supersample_factor(w, h, FineImages::finest(doc, view, w, h, !opts.skip_templates))
+    }
+
+    /// [`Self::supersample_for`] for `region` of `doc` drawn at `scale` pixels per point.
+    pub(crate) fn region_supersample(doc: &Document, region: Rect, scale: f64, opts: &RenderOptions) -> Option<u32> {
+        let (w, h) = region_pixels(region, scale);
+        let view = Affine::scale(scale) * Affine::translate((-region.x0, -region.y0));
+        let adjusted = proof::document_separations(doc, opts);
+        let opts = adjusted.as_ref().unwrap_or(opts);
+        Self::supersample_for(doc, view, w.clamp(1, MAX_CONTEXT_SIDE), h.clamp(1, MAX_CONTEXT_SIDE), opts)
+    }
+
     /// Render one artboard (or any document rect) at `scale` pixels per point, transparent or on white,
     /// as exported: template layers and guides are left out.
     pub fn render_region(&mut self, doc: &Document, region: Rect, scale: f64, white: bool) -> Rendered {
@@ -1188,6 +1210,8 @@ const FINE_IMAGE_VISITS: u64 = 1 << 22;
 thread_local! {
     /// How many objects [`FineImages`] looked at on this thread.
     pub(crate) static FINE_IMAGE_VISITED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The factors supersampled frames were drawn at on this thread, in order.
+    pub(crate) static SUPERSAMPLED_BY: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Finds the narrowest image pixel a frame draws ([`ink_supersample_factor`]). A symbol is
@@ -1197,6 +1221,8 @@ thread_local! {
 pub(crate) struct FineImages<'a> {
     boxes: SymbolBoxes<'a>,
     templates: bool,
+    /// Document Raster Effects Settings › Resolution, in ppi.
+    raster_ppi: f64,
     /// Each symbol's images in symbol space, by name. `None` while it's measured (a symbol inside
     /// itself, which drawing leaves out) or when it shows no image.
     symbols: HashMap<&'a str, Option<Fine>>,
@@ -1214,6 +1240,7 @@ impl<'a> FineImages<'a> {
         let mut walk = FineImages {
             boxes: doc.symbol_boxes().quick(),
             templates,
+            raster_ppi: doc.raster_ppi(),
             symbols: HashMap::default(),
             sliced: HashMap::default(),
             visits: 0,
@@ -1249,6 +1276,20 @@ impl<'a> FineImages<'a> {
             return;
         }
         let to = view * place;
+        // A live Rasterize draws the art on its own grid: that image is what shows, whatever
+        // images the art holds, as when the effect is expanded.
+        let rasterized = (!n.appearance.effects.is_empty()).then(|| crate::effects::raster_effects(&n.appearance.effects)).and_then(|fx| {
+            fx.iter().find_map(|fx| match fx {
+                crate::effects::RasterFx::Rasterize(r) => Some(r.cell(72.0 / self.raster_ppi)),
+                _ => None,
+            })
+        });
+        if let Some(cell) = rasterized {
+            if let Some(b) = n.geometric_bounds_with(&self.boxes) {
+                Self::add(to, b, cell, clip, found);
+            }
+            return;
+        }
         match &n.kind {
             NodeKind::Image(im) => Self::add(to * im.xf, Rect::new(0.0, 0.0, f64::from(im.width), f64::from(im.height)), 1.0, clip, found),
             NodeKind::SymbolInstance { symbol, xf } => self.instance(symbol, view, place * *xf, clip, depth + 1, found),

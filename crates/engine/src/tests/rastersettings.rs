@@ -799,6 +799,25 @@ fn preserve_spot_colors_keeps_a_fine_1_bit_images_ink() {
         let d = &s.doc().unwrap().doc;
         let images = images_at(d, d.node(img).unwrap(), craft_geom::Point::new(70.0, 70.0));
         assert_eq!(images.iter().map(|i| (i.0.clone(), i.1)).collect::<Vec<_>>(), [(Some("Ink".into()), BlendMode::Normal)], "{effect}: {images:?}");
+        // Inside the art, away from the feathered edge, the ink covers as much as the art does.
+        let inside = |p: craft_geom::Point| (56.0..92.0).contains(&p.x) && (56.0..92.0).contains(&p.y);
+        let mut covered = (0.0, 0);
+        d.node(img).unwrap().walk(&mut |n| {
+            let NodeKind::Image(im) = &n.kind else { return };
+            let (w, h, rgba) = d.images[&im.key].rgba().unwrap();
+            for (i, px) in rgba.chunks_exact(4).enumerate() {
+                let at = im.xf * craft_geom::Point::new((i as u32 % w) as f64 + 0.5, (i as u32 / w) as f64 + 0.5);
+                if (i as u32) < w * h && inside(at) {
+                    covered.0 += px[3] as f64 / 255.0 * (1.0 - px[0] as f64 / 255.0);
+                    covered.1 += 1;
+                }
+            }
+        });
+        let art =
+            (0..400 * 400).filter(|i| inside(craft_geom::Point::new(50.3 + 0.12 * (i % 400) as f64 + 0.06, 50.45 + 0.12 * (i / 400) as f64 + 0.06)));
+        let (black, all) = art.fold((0, 0), |(b, a), i| (b + black(i % 400, i / 400) as u32, a + 1));
+        let (got, want) = (covered.0 / covered.1 as f64, black as f64 / all as f64);
+        assert!((got - want).abs() < 0.02, "{effect}: the ink covers {got:.3} of the art's inside, the art {want:.3}");
     }
 }
 

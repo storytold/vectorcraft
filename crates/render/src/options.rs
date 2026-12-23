@@ -119,6 +119,10 @@ pub struct RenderOptions {
     /// then combined (a spot ink's plate, drawn in RGB, and the process colors of a CMYK document)
     /// then sample the same art.
     pub fine_images: bool,
+    /// With [`Self::supersample`]: draw `k` times wider and taller, when that fits, instead of
+    /// choosing a factor. An export drawn in parts that make one picture (a PSD's merged image and
+    /// its layers) gives every part the factor of the whole.
+    pub supersample_by: Option<u32>,
     /// Screen views: an image drawn at half its size or smaller samples a copy shrunk by halves
     /// (box-filtered from the full image, kept with the decoded images), so the full image needn't
     /// stay in memory or be sampled. Off, images always sample their full pixels (exports).
@@ -262,6 +266,7 @@ impl Default for RenderOptions {
             precise: false,
             supersample: false,
             fine_images: false,
+            supersample_by: None,
             image_mips: false,
             mark_undecoded_images: false,
             kept_images_only: false,
@@ -307,7 +312,7 @@ pub(crate) fn ink_supersample_factor(w: u32, h: u32, finest: Option<f64>) -> Opt
     (base..=want).rev().find(|k| supersample_fits(w, h, *k))
 }
 
-fn supersample_fits(w: u32, h: u32, k: u32) -> bool {
+pub(crate) fn supersample_fits(w: u32, h: u32, k: u32) -> bool {
     let (sw, sh) = (u64::from(w) * u64::from(k), u64::from(h) * u64::from(k));
     sw <= u64::from(MAX_CONTEXT_SIDE) && sh <= u64::from(MAX_CONTEXT_SIDE) && sw * sh <= MAX_SUPERSAMPLED_PIXELS
 }
