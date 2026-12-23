@@ -123,16 +123,18 @@ fn control_requests_stay_inside_the_roots() {
 /// when a person plays the action.
 #[test]
 fn the_steps_of_an_action_stay_inside_the_roots_after_the_request() {
-    use crate::panels::actions::{PLAY_AT, PlaybackOptions, PlaybackSpeed, tests_support};
+    use crate::panels::actions::{CONTINUE_PLAYBACK, PLAY_AT, PlaybackOptions, PlaybackSpeed, STOP_STEP, tests_support};
     let (mut app, tx, base) = confined("action-steps");
     app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
     let rectangle = json!(["shape.rectangle", {"x": 0, "y": 0, "width": 20, "height": 10}]);
     let outside = json!(["file.place", {"path": s(base.join("outside/b.svg")), "link": false}]);
-    let one = |name: &str, steps: [&Value; 2], dialogs: &[usize]| json!({"name": name, "steps": steps, "dialog_steps": dialogs});
+    let stop = json!([STOP_STEP, {"message": "", "allowContinue": true}]);
+    let one = |name: &str, steps: &[&Value], dialogs: &[usize]| json!({"name": name, "steps": steps, "dialog_steps": dialogs});
     app.ui.actions = action_list(json!([{"name": "set", "actions": [
-        one("dialog", [&rectangle, &outside], &[0]),
-        one("paced", [&rectangle, &outside], &[]),
-        one("answered", [&outside, &rectangle], &[0]),
+        one("dialog", &[&rectangle, &outside], &[0]),
+        one("paced", &[&rectangle, &outside], &[]),
+        one("answered", &[&outside, &rectangle], &[0]),
+        one("continued", &[&stop, &rectangle, &outside], &[]),
     ]}]));
     let play = |action: usize| json!({"set": 0, "action": action});
     let refused = |text: &str| assert!(text.contains("outside the read root"), "{text}");
@@ -151,10 +153,24 @@ fn the_steps_of_an_action_stay_inside_the_roots_after_the_request() {
     app.ui.action_playback = PlaybackOptions { speed: PlaybackSpeed::Step, ..Default::default() };
     let r = request(&mut app, &tx, "engine.execute", json!({"command": PLAY_AT, "params": play(1)}));
     assert_eq!(r["result"]["pending"], 1, "{r}");
-    tests_support::frame(&mut app, 0.0);
-    tests_support::frame(&mut app, 0.0);
-    refused(&app.ui.status);
-    assert!(app.ui.action_playing.is_none());
+    // The first frame shows the step before, and the next one runs the step after it.
+    let play_on = |app: &mut VectorcraftApp| {
+        app.ui.status.clear();
+        tests_support::frame(app, 0.0);
+        tests_support::frame(app, 0.0);
+        refused(&app.ui.status);
+        assert!(app.ui.action_playing.is_none());
+    };
+    play_on(&mut app);
+
+    // A request that lets a person's action play on, at a step's dialog or at a stop, confines the steps after it.
+    app.run(PLAY_AT, play(0)).unwrap();
+    assert_eq!(request(&mut app, &tx, "ui.dialog.confirm", json!({}))["ok"], true);
+    play_on(&mut app);
+    app.run(PLAY_AT, play(3)).unwrap();
+    let r = request(&mut app, &tx, "engine.execute", json!({"command": CONTINUE_PLAYBACK, "params": {}}));
+    assert_eq!(r["result"]["pending"], 1, "{r}");
+    play_on(&mut app);
 
     app.ui.action_playback = PlaybackOptions::default();
     app.run(PLAY_AT, play(2)).unwrap();

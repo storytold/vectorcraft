@@ -613,7 +613,7 @@ fn show_step_dialog(app: &mut VectorcraftApp) {
         app,
         step,
         move |app, step| {
-            // An automation request that answers a person's playback gives the step its values.
+            // An automation request that answers a person's playback runs its step, and those after it, within its roots.
             if confirmed_by_control(app, &confirmed) {
                 app.with_control_origin(|app| run_asked_step(app, &confirmed, step)).and_then(std::convert::identity)
             } else {
@@ -662,6 +662,7 @@ fn run_asked_step(app: &mut VectorcraftApp, token: &Arc<()>, step: ActionStep) -
         return ran;
     }
     playing.asking = None;
+    playing.released_by(app);
     playing.from += 1;
     playing.doc = active_doc(app);
     playing.played_in = pass_now(app);
@@ -722,6 +723,7 @@ pub fn continue_playback(app: &mut VectorcraftApp, _: &Value) -> Result<Value, S
         return Err("no action is waiting at a stop".into());
     };
     playing.stop = None;
+    playing.released_by(app);
     playing.played_in = pass_now(app);
     close_stop_message(app);
     let results = advance(app, playing)?;
@@ -806,8 +808,8 @@ pub struct Playing {
     pub(super) stop: Option<AtStop>,
     /// The dialog of the next step, while the playback waits for its OK: no step runs until then.
     asking: Option<AtDialog>,
-    /// The files that whoever played the action may reach, and whether that was automation: every step runs so
-    /// ([`as_asked`]), also one that runs in a later frame.
+    /// The files that whoever played the action, and each caller that let it play on ([`Playing::released_by`]), may
+    /// reach, and whether one of them was automation: every step runs so ([`as_asked`]), also one in a later frame.
     asked: (ScopeHandle, bool),
 }
 
@@ -820,6 +822,13 @@ fn as_asked<T>(app: &mut VectorcraftApp, asked: &(ScopeHandle, bool), run: impl 
 }
 
 impl Playing {
+    /// Plays on from a stop or a step's dialog that the caller answers: the steps left reach only files that the caller
+    /// may reach as well, also a person's playback that automation answers.
+    fn released_by(&mut self, app: &VectorcraftApp) {
+        let (scope, automated) = &self.asked;
+        self.asked = (scope.clone().within_current(), *automated || app.automation_asked());
+    }
+
     /// Whether the playback waits for the dialog of `token`.
     fn asks(&self, token: &Arc<()>) -> bool {
         self.asking.as_ref().is_some_and(|asking| Arc::ptr_eq(&asking.token, token))

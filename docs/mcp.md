@@ -8798,8 +8798,9 @@ already walks Image Trace. Short agent entry points:
   every step of a set, every step of one action, or one step (0 is the top set, action or step), and returns
   `{set, action, step, dialog}`. Only the steps that have a dialog change. An `effect.apply` step has one when its
   effect has settings, other than a 3D effect, SVG Filters and an effect with Load Texture…. Any other step has one
-  when its recorded params hold a switch, a number, a color, a listed choice or text to change. Stops, View menu steps,
-  recorded batches, and params that only name objects or places have none. An invalid set, action or step, a `dialog`
+  when its recorded params hold a switch, a number, a color, a listed choice or the text of a `find`, `message`, `note`,
+  `replace`, `text` or `title` param. Stops, View menu steps, recorded batches, and steps whose params are all other text
+  or only name objects or places have none. An invalid set, action or step, a `dialog`
   that is not true or false, a step without a dialog, and an action or set with no step that has one are errors that
   change nothing. So is turning on dialogs that would give the set's action set file more than 8 MiB, counting the steps
   the recording in progress adds to the set. The dialogs are saved with the set. The dialog cells of the Actions
@@ -8809,13 +8810,15 @@ already walks Image Trace. Short agent entry points:
   A playing action waits at a step whose dialog is on, at any speed, and opens the dialog `actionStep` with the step's
   recorded values. A shape's place and size, and the distances of the steps that move, space, offset or transform
   objects, show in the General unit, a stroke's weight in the Stroke unit, and a type size, leading and baseline shift
-  in the Type unit; any other number shows as it was recorded. OK runs the step with the values shown, as its own undo
+  in the Type unit. A distance that the command's own dialog shows in a unit, such as the gutters of `text.areaOptions`
+  or the sliver width of `object.path.cleanUp`, shows in that unit here too; other numbers show as recorded. OK runs the step with the values shown, as its own undo
   step, and plays on; a value that the step refuses, or another active document than the action's, keeps the dialog
   open with the reason. Cancel ends the playback, and the steps already played stay. The recorded step keeps its
   values. A param that is not in the dialog plays as it was recorded. Batch… and scripts play the included steps with
   their recorded values and show no dialog. Which params get a row is VectorCraft's own rule. An action that a control
   or MCP request plays reads and writes only inside the automation roots at every step, also at the steps that play
-  after the request, at any speed and after a stop or a dialog.
+  after the request, at any speed and after a stop or a dialog. So do the steps left of a person's action once a request
+  answers a step's dialog or plays on from a stop.
 - Actions: `ui.action.new {set, name, key?, cmd?, shift?, color?, automaticAlignTo?}` adds an action named `name` (spaces
   trimmed) after the last action of set `set` (0 is the top set), starts recording into it and returns
   `{set, action}`; Stop Playing/Recording (`ui.action.stop`) ends the recording. `key` 1 to 15 is the function key F1 to F15 that plays the
