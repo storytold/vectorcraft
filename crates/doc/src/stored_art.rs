@@ -3,11 +3,12 @@
 //! layer tree only; the lookups here find the others by their ids too, which
 //! [`Document::fix_next_id`] keeps unique across all of them.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use super::limits::MAX_NEXT_ID;
-use super::{Document, Node, NodeId, OpacityMask};
+use super::placed_document::RESOURCE_PREFIX;
+use super::{Document, Node, NodeId, NodeKind, OpacityMask};
 
 /// The art a stored object belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,6 +74,27 @@ fn visit_where<'a>(
     }
 }
 
+/// [`visit`], also telling `f` whether each node is art of a placed document
+/// ([`shows_placed_art`]), as all of `n` is when `placed` is set.
+fn visit_with_placed(n: &Node, place: StoredPlace, placed: bool, f: &mut dyn FnMut(&Node, StoredPlace, bool)) {
+    f(n, place, placed);
+    if let Some(m) = &n.extras().mask {
+        visit_with_placed(&m.art, StoredPlace { mask_of: Some(n.id), ..place }, placed, f);
+    }
+    let placed = placed || shows_placed_art(n);
+    for c in n.children().into_iter().flatten() {
+        visit_with_placed(c, place, placed, f);
+    }
+}
+
+/// Whether `n` is a placed document that [`Document::placed_as_groups`] made a group: its only child
+/// is the root of the art, a group with the id of `n`. Not for an `n` that is such a root itself: its
+/// children are objects of the file, and one of them can have the placed document's id.
+fn shows_placed_art(n: &Node) -> bool {
+    let NodeKind::Group { children, .. } = &n.kind else { return false };
+    matches!(&children[..], [art] if art.id == n.id && n.id.0 != 0 && matches!(art.kind, NodeKind::Group { .. }))
+}
+
 /// The steps from `n` to the first node in [`visit`] order with id `id`, and the object whose mask
 /// holds it last on the way.
 fn find(n: &Node, id: NodeId, steps: &mut Vec<Step>, mask_of: &mut Option<NodeId>) -> bool {
@@ -124,67 +146,168 @@ fn at_mut<'a>(mut n: &'a mut Arc<Node>, steps: &[Step]) -> Option<&'a mut Node> 
 
 /// Gives every node from `root` down that `fresh` names, by its place in [`visit`] order, a new id
 /// from `next`. What names the nodes by id follows: blend matches, Objects on Path groups, the
-/// objects a trace made, and connectors.
+/// objects a trace made, connectors and dimensions.
 fn renumber(root: &mut Arc<Node>, fresh: &impl Fn(usize) -> bool, next: &mut impl FnMut() -> u64) {
     let old = Arc::clone(root);
     renumber_from(root, fresh, &mut 0, next);
-    if !Arc::ptr_eq(&old, root) && holds_connector(&old) {
-        follow_connectors(&old, root);
+    if !Arc::ptr_eq(&old, root) && holds_link(&old) {
+        follow_links(&old, root);
     }
 }
 
-/// Whether `n`, anything below it or their opacity-mask art is a connector.
-fn holds_connector(n: &Node) -> bool {
-    n.extras().connector.is_some()
-        || n.extras().mask.as_ref().is_some_and(|m| holds_connector(&m.art))
-        || n.children().into_iter().flatten().any(|c| holds_connector(c))
+/// Whether `n`, anything below it or their opacity-mask art is a connector or a linked dimension.
+pub(crate) fn holds_link(n: &Node) -> bool {
+    let extras = n.extras();
+    extras.connector.is_some()
+        || extras.dimension.as_ref().is_some_and(|d| d.source.is_some())
+        || extras.mask.as_ref().is_some_and(|m| holds_link(&m.art))
+        || n.children().into_iter().flatten().any(|c| holds_link(c))
 }
 
-/// Points the connectors of the tree `new` at the objects they named in `old`, the same tree before
-/// its nodes took new ids. The art of each opacity mask is a tree of its own, as it is when it is
-/// copied ([`Document::reid`]). A link to an object outside its tree stays as it is.
-fn follow_connectors(old: &Node, new: &mut Arc<Node>) {
-    let mut ids = std::collections::HashMap::new();
-    let mut pairs = vec![(old, &**new)];
-    while let Some((was, is)) = pairs.pop() {
-        // An id that repeats names the first object that has it.
+/// Points the connectors and dimensions of the tree `new` at the objects they named in `old`, the
+/// same tree before its nodes took new ids. The art of each opacity mask is a tree of its own, as it
+/// is when it is copied ([`Document::reid`]), and so is the art of each placed document made a group
+/// ([`shows_placed_art`]). A link to an object outside its tree stays as it is.
+fn follow_links(old: &Node, new: &mut Arc<Node>) {
+    let ids = new_ids([(old, &**new)]);
+    follow_links_in(old, new, &ids, false);
+}
+
+/// The new ids of the nodes of `trees`, each tree before and after its nodes took new ids, by the
+/// old ones, without the art of placed documents below them. An id that repeats names the first
+/// object that has it.
+fn new_ids<'a>(trees: impl IntoIterator<Item = (&'a Node, &'a Node)>) -> HashMap<NodeId, NodeId> {
+    fn collect(was: &Node, is: &Node, ids: &mut HashMap<NodeId, NodeId>) {
         ids.entry(was.id).or_insert(is.id);
-        if let (Some(a), Some(b)) = (was.children(), is.children()) {
-            pairs.extend(a.iter().zip(b).rev().map(|(a, b)| (&**a, &**b)));
+        if shows_placed_art(was) {
+            return;
+        }
+        for (a, b) in was.children().into_iter().flatten().zip(is.children().into_iter().flatten()) {
+            collect(a, b, ids);
         }
     }
-    follow_connectors_in(old, new, &ids);
+    let mut ids = HashMap::new();
+    for (was, is) in trees {
+        collect(was, is, &mut ids);
+    }
+    ids
 }
 
-/// [`follow_connectors`] for the node `new` and those below it, with the new ids of the tree's nodes
-/// by their old ones. Only the nodes on the way to a change are copied.
-fn follow_connectors_in(old: &Node, new: &mut Arc<Node>, ids: &std::collections::HashMap<NodeId, NodeId>) {
-    if let Some(was) = new.extras().connector {
-        let mut connector = was;
-        for link in [&mut connector.start, &mut connector.end].into_iter().flatten() {
-            link.object = ids.get(&link.object).copied().unwrap_or(link.object);
-        }
-        if connector != was {
-            Arc::make_mut(new).extras_mut().connector = Some(connector);
-        }
+/// [`follow_links`] for the node `new` and those below it, with the new ids of the tree's nodes by
+/// their old ones. `art_root` tells that the node is the root of a placed document's art
+/// ([`shows_placed_art`]). Only the nodes on the way to a change are copied.
+fn follow_links_in(old: &Node, new: &mut Arc<Node>, ids: &HashMap<NodeId, NodeId>, art_root: bool) {
+    let renamed = |id: NodeId| ids.get(&id).copied().unwrap_or(id);
+    let mut connector = new.extras().connector;
+    for link in connector.iter_mut().flat_map(|c| [&mut c.start, &mut c.end]).flatten() {
+        link.object = renamed(link.object);
+    }
+    let source = new.extras().dimension.as_ref().and_then(|d| d.source.as_ref()).and_then(|was| {
+        let mut source = was.clone();
+        source.map_nodes(renamed);
+        (source != *was).then_some(source)
+    });
+    if connector != new.extras().connector {
+        Arc::make_mut(new).extras_mut().connector = connector;
+    }
+    if source.is_some()
+        && let Some(dimension) = Arc::make_mut(new).extras_if_any().and_then(|e| e.dimension.as_mut())
+    {
+        dimension.source = source;
     }
     if let (Some(was), Some(is)) = (&old.extras().mask, &new.extras().mask) {
         let mut art = Arc::clone(&is.art);
-        follow_connectors(&was.art, &mut art);
+        follow_links(&was.art, &mut art);
         if !Arc::ptr_eq(&art, &is.art)
             && let Some(m) = Arc::make_mut(new).extras_if_any().and_then(|e| e.mask.as_mut())
         {
             m.art = art;
         }
     }
+    let own_art = art_root || !shows_placed_art(old);
     for (i, was) in old.children().into_iter().flatten().enumerate() {
         let Some(is) = new.children().and_then(|c| c.get(i)) else { break };
         let mut child = Arc::clone(is);
-        follow_connectors_in(was, &mut child, ids);
+        if own_art {
+            follow_links_in(was, &mut child, ids, false);
+        } else if holds_link(was) {
+            // The root of the art has the id of the placed document, which can be the id of an
+            // object of its file too: a link names the object.
+            let art = was.children().into_iter().flatten().zip(is.children().into_iter().flatten());
+            follow_links_in(was, &mut child, &new_ids(art.map(|(was, is)| (&**was, &**is))), true);
+        }
         if !Arc::ptr_eq(&child, is)
             && let Some(slot) = Arc::make_mut(new).children_mut().and_then(|c| c.get_mut(i))
         {
             *slot = child;
+        }
+    }
+}
+
+/// The ids of the nodes of `trees`, as [`new_ids`] takes them.
+fn tree_ids<'a>(trees: impl IntoIterator<Item = &'a Node>) -> HashSet<NodeId> {
+    new_ids(trees.into_iter().map(|n| (n, n))).into_keys().collect()
+}
+
+/// Whether the art of a placed document in `n` ([`shows_placed_art`]) holds a connector or a linked
+/// dimension.
+fn holds_placed_link(n: &Node) -> bool {
+    let holds = if shows_placed_art(n) { holds_link } else { holds_placed_link };
+    n.extras().mask.as_ref().is_some_and(|m| holds_placed_link(&m.art)) || n.children().into_iter().flatten().any(|c| holds(c))
+}
+
+/// [`unlink_placed_art`] for the art of each placed document in `n`.
+fn unlink_placed_below(n: &mut Node) {
+    if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
+        unlink_placed_below(Arc::make_mut(&mut m.art));
+    }
+    let unlink = if shows_placed_art(n) { unlink_placed_art } else { unlink_placed_below };
+    for c in n.children_mut().into_iter().flatten() {
+        unlink(Arc::make_mut(c));
+    }
+}
+
+/// Lets the connectors and dimensions in `art`, the art of a placed document, go of the objects of
+/// its file that are not in the art: their ids can name other objects where the art is shown.
+pub(crate) fn unlink_placed_art(art: &mut Node) {
+    if !holds_link(art) {
+        return;
+    }
+    // The root has the id of the placed document.
+    let ids = tree_ids(art.children().into_iter().flatten().map(|c| &**c));
+    unlink_outside(art, &ids, true);
+}
+
+/// Lets the connectors and dimensions of `n` and the nodes below it go of the objects that are not
+/// in `ids`, those of their tree. The art of each opacity mask and of each placed document is a tree
+/// of its own ([`follow_links`]); `art_root` tells that `n` is the root of the latter. A connector
+/// that loses one of its two ends keeps its route, as a copy does.
+fn unlink_outside(n: &mut Node, ids: &HashSet<NodeId>, art_root: bool) {
+    if let Some(e) = n.extras_if_any() {
+        if let Some(connector) = &mut e.connector {
+            let bound = connector.start.is_some() && connector.end.is_some();
+            for end in [&mut connector.start, &mut connector.end] {
+                *end = end.filter(|link| ids.contains(&link.object));
+            }
+            let one_end = connector.start.is_some() != connector.end.is_some();
+            connector.keep_copied_route = (connector.keep_copied_route || bound) && one_end;
+        }
+        if let Some(dimension) = &mut e.dimension
+            && dimension.source.as_ref().is_some_and(|source| source.nodes().iter().any(|id| !ids.contains(id)))
+        {
+            dimension.source = None;
+        }
+        if let Some(m) = &mut e.mask {
+            let ids = tree_ids([&*m.art]);
+            unlink_outside(Arc::make_mut(&mut m.art), &ids, false);
+        }
+    }
+    let placed = !art_root && shows_placed_art(n);
+    for c in n.children_mut().into_iter().flatten() {
+        if placed {
+            unlink_placed_art(Arc::make_mut(c));
+        } else {
+            unlink_outside(Arc::make_mut(c), ids, false);
         }
     }
 }
@@ -227,9 +350,9 @@ fn settle(n: &mut Node) {
     }
 }
 
-/// [`renumber`] from `n` down, counting nodes from `*count`, without the connectors; only the nodes
-/// on the way to a change are copied. Each part below is renumbered through a second handle, so a
-/// new pointer marks a change.
+/// [`renumber`] from `n` down, counting nodes from `*count`, without the connectors and dimensions;
+/// only the nodes on the way to a change are copied. Each part below is renumbered through a second
+/// handle, so a new pointer marks a change.
 fn renumber_from(n: &mut Arc<Node>, fresh: &impl Fn(usize) -> bool, count: &mut usize, next: &mut impl FnMut() -> u64) {
     let own = fresh(*count);
     *count += 1;
@@ -240,7 +363,7 @@ fn renumber_from(n: &mut Arc<Node>, fresh: &impl Fn(usize) -> bool, count: &mut 
     });
     let mut slots = vec![];
     // Children's new ids by their old ones. An id another child keeps still names that child.
-    let mut renamed = std::collections::HashMap::new();
+    let mut renamed = HashMap::new();
     let mut kept = HashSet::new();
     for (i, c) in n.children().into_iter().flatten().enumerate() {
         let mut new = Arc::clone(c);
@@ -259,6 +382,7 @@ fn renumber_from(n: &mut Arc<Node>, fresh: &impl Fn(usize) -> bool, count: &mut 
         return;
     }
     let traced = n.trace_made().map(|made| (Arc::clone(n), made));
+    let clip_paint = n.extras().clip_paint_bounds.is_some().then(|| Arc::clone(n));
     let node = Arc::make_mut(n);
     if own {
         node.id = NodeId(next());
@@ -276,24 +400,43 @@ fn renumber_from(n: &mut Arc<Node>, fresh: &impl Fn(usize) -> bool, count: &mut 
         }
     });
     if !renamed.is_empty()
-        && let Some(extras) = node.extras_if_any()
+        && let Some(on_path) = node.extras_if_any().and_then(|e| e.objects_on_path.as_mut())
     {
-        if let Some(bounds) = &mut extras.clip_paint_bounds {
-            bounds.rename(&renamed);
+        on_path.rename(&renamed);
+    }
+    // Separated clipping paint can sit in a plain group below. A child comes before an object below
+    // it that has the same id.
+    if let Some(old) = clip_paint {
+        let below = ids_below(&old, node);
+        kept.extend(below.iter().filter(|(old, new)| old == new).map(|(old, _)| *old));
+        for (old, new) in below.into_iter().filter(|(old, _)| !kept.contains(old)) {
+            renamed.entry(old).or_insert(new);
         }
-        if let Some(on_path) = &mut extras.objects_on_path {
-            on_path.rename(&renamed);
+        if let Some(bounds) = node.extras_if_any().and_then(|e| e.clip_paint_bounds.as_mut()) {
+            bounds.rename(&renamed);
         }
     }
     if let Some((old, made)) = traced {
-        let mut previous = vec![];
-        let mut updated = vec![];
-        old.walk(&mut |node| previous.push(node.id));
-        node.walk(&mut |node| updated.push(node.id));
-        node.set_trace_made(&crate::TraceMade::of(
-            previous.into_iter().zip(updated).skip(1).filter(|(old, _)| made.contains(*old)).map(|(_, new)| new),
-        ));
+        let below = ids_below(&old, node);
+        node.set_trace_made(&crate::TraceMade::of(below.into_iter().filter(|(old, _)| made.contains(*old)).map(|(_, new)| new)));
     }
+}
+
+/// The ids of the nodes below `old`, each with the one it has in `new`, the same tree after its
+/// nodes took new ids. Without the art of the placed documents in it ([`shows_placed_art`]), whose
+/// ids are those of another file.
+fn ids_below(old: &Node, new: &Node) -> Vec<(NodeId, NodeId)> {
+    fn collect(old: &Node, new: &Node, ids: &mut Vec<(NodeId, NodeId)>) {
+        for (was, is) in old.children().into_iter().flatten().zip(new.children().into_iter().flatten()) {
+            ids.push((was.id, is.id));
+            if !shows_placed_art(was) {
+                collect(was, is, ids);
+            }
+        }
+    }
+    let mut ids = vec![];
+    collect(old, new, &mut ids);
+    ids
 }
 
 /// Fresh IDs for temporary copies of stored artwork.
@@ -311,6 +454,7 @@ struct GapIds {
 fn each_stored_id<'a>(doc: &Document, unmounted: impl IntoIterator<Item = &'a Node>, mut see: impl FnMut(u64)) {
     doc.visit_stored(|n, _| see(n.id.0));
     doc.slices.iter().for_each(|slice| see(slice.id.0));
+    doc.saved_guides.iter().filter_map(|guide| guide.id).for_each(|id| see(id.0));
     doc.assets.iter().for_each(|asset| see(asset.id));
     for root in unmounted {
         crate::swatches::walk_with_masks(root, &mut |node| see(node.id.0));
@@ -393,6 +537,26 @@ fn take_id(next: &mut u64) -> u64 {
     let id = *next;
     *next += 1;
     id
+}
+
+/// The groups of stored objects that [`Document::renumber_stored_duplicates`] goes through, in this
+/// order: an object of an earlier group keeps an id that one of a later group has too.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Rank {
+    /// Objects that keep their ids whatever they are.
+    Taken,
+    Layers,
+    OutsideLayers,
+    PlacedInLayers,
+    PlacedOutsideLayers,
+}
+
+/// A stored object to renumber or not: the index of its root and its place there in [`visit`] order.
+struct Ranked {
+    rank: Rank,
+    root: usize,
+    at: usize,
+    id: NodeId,
 }
 
 impl Document {
@@ -479,12 +643,48 @@ impl Document {
         at_mut(self.stored_root_mut(place.root)?, &steps)
     }
 
-    /// Gives the objects outside the layer tree (in opacity-mask art and in the art of symbols,
-    /// graph designs and patterns) whose id is 0, past the id range, or already taken by an object
-    /// visited before them (the layer tree's own objects first) a new id, so every stored object
-    /// can be named by its id. Returns how many changed; the id counter then stands above them.
+    /// Gives the stored objects whose id is 0 or already taken by an object before them a new id, so
+    /// every stored object can be named by its id. The layer tree's objects come first, then those
+    /// outside it (in opacity-mask art and in the art of symbols, graph designs and patterns), whose
+    /// ids past the id range are new too, and the art of placed documents ([`shows_placed_art`], and
+    /// the symbols and patterns that a save for an older version named for one) comes after the
+    /// document's own objects. Before that, connectors and dimensions in the art of
+    /// placed documents let go of objects outside it ([`unlink_placed_art`]). Returns how many
+    /// objects got a new id; the id counter then stands above them.
     pub(crate) fn renumber_stored_duplicates(&mut self) -> usize {
-        self.renumber_duplicates_in(|_| true)
+        let linked: Vec<StoredRoot> = self.stored_roots().filter(|(n, _)| holds_placed_link(n)).map(|(_, r)| r).collect();
+        for r in linked {
+            if let Some(root) = self.stored_root_mut(r) {
+                unlink_placed_below(Arc::make_mut(root));
+            }
+        }
+        let placed = |d: &Self, root| match root {
+            StoredRoot::Symbol(i) => d.symbols.get(i).is_some_and(|s| s.name.starts_with(RESOURCE_PREFIX)),
+            StoredRoot::Pattern { pattern, .. } => d.patterns.get(pattern).is_some_and(|p| p.name.starts_with(RESOURCE_PREFIX)),
+            StoredRoot::Layer(_) | StoredRoot::GraphDesign(_) | StoredRoot::Mounted(_) => false,
+        };
+        self.renumber_duplicates_in(placed, |_, _| true)
+    }
+
+    /// Raises the id counter above the ids of the stored objects, then gives the art of placed
+    /// documents new ids as [`Self::renumber_stored_duplicates`] does. The document's own objects
+    /// keep theirs. The symbols and patterns that [`Self::with_placed_art`] added and the graph
+    /// designs from `own_designs` on belong to placed documents.
+    pub(crate) fn renumber_placed_duplicates(&mut self, own_designs: usize) -> usize {
+        let mut max = 0;
+        each_stored_id(self, [], |id| {
+            if id < MAX_NEXT_ID {
+                max = max.max(id);
+            }
+        });
+        self.raise_next_id(max.saturating_add(1));
+        let placed = |d: &Self, root| match root {
+            StoredRoot::Symbol(i) => d.symbols.get(i).is_some_and(|s| d.mounted_symbol(&s.name)),
+            StoredRoot::Pattern { pattern, .. } => d.patterns.get(pattern).is_some_and(|p| d.mounted_pattern(&p.name)),
+            StoredRoot::GraphDesign(i) => i >= own_designs,
+            StoredRoot::Layer(_) | StoredRoot::Mounted(_) => false,
+        };
+        self.renumber_duplicates_in(placed, |_, placed| placed)
     }
 
     /// Raises the id counter above the ids of [`Document::mounted_art`]'s objects, then gives those
@@ -501,40 +701,55 @@ impl Document {
             });
         }
         self.raise_next_id(max.saturating_add(1));
-        self.renumber_duplicates_in(|r| matches!(r, StoredRoot::Mounted(_)))
+        self.renumber_duplicates_in(|_, _| false, |r, _| matches!(r, StoredRoot::Mounted(_)))
     }
 
-    /// [`Self::renumber_stored_duplicates`] for the roots `pick` holds for only; the objects of the
-    /// others still count as taken.
-    fn renumber_duplicates_in(&mut self, pick: impl Fn(StoredRoot) -> bool) -> usize {
+    /// [`Self::renumber_stored_duplicates`] for the objects `pick` holds for only, given their root
+    /// and whether they are art of a placed document; the others still count as taken. All the art
+    /// of a root that `placed_root` holds for came with a placed document.
+    fn renumber_duplicates_in(&mut self, placed_root: impl Fn(&Self, StoredRoot) -> bool, pick: impl Fn(StoredRoot, bool) -> bool) -> usize {
         #[cfg(test)]
         tests::REPAIR_LAYER_VISITS.with(|n| n.set(0));
-        let mut seen: HashSet<NodeId> = HashSet::new();
-        for l in &self.layers {
-            l.walk(&mut |n| {
+        let mut stored = vec![];
+        let mut roots = vec![];
+        for (index, (root, r)) in self.stored_roots().enumerate() {
+            roots.push(r);
+            let mut at = 0;
+            visit_with_placed(root, StoredPlace { root: r, mask_of: None }, placed_root(self, r), &mut |n, place, placed| {
                 #[cfg(test)]
-                tests::REPAIR_LAYER_VISITS.with(|n| n.set(n.get() + 1));
-                seen.insert(n.id);
+                if place.in_layers() {
+                    tests::REPAIR_LAYER_VISITS.with(|n| n.set(n.get() + 1));
+                }
+                let rank = match (pick(r, placed), placed, place.in_layers()) {
+                    (false, ..) => Rank::Taken,
+                    (true, false, true) => Rank::Layers,
+                    (true, false, false) => Rank::OutsideLayers,
+                    (true, true, true) => Rank::PlacedInLayers,
+                    (true, true, false) => Rank::PlacedOutsideLayers,
+                };
+                stored.push(Ranked { rank, root: index, at, id: n.id });
+                at += 1;
             });
         }
-        self.slices.iter().for_each(|s| {
-            seen.insert(s.id);
-        });
+        let mut seen: HashSet<NodeId> = stored.iter().filter(|s| s.rank == Rank::Taken).map(|s| s.id).collect();
         // Per root, the visiting indices of the nodes that take a new id.
-        let mut fresh: Vec<(StoredRoot, HashSet<usize>)> = vec![];
-        for (root, r) in self.stored_roots() {
-            let (mut i, mut here, take) = (0, HashSet::new(), pick(r));
-            visit(root, StoredPlace { root: r, mask_of: None }, &mut |n, place| {
-                if !place.in_layers() && (n.id.0 == 0 || n.id.0 >= MAX_NEXT_ID || !seen.insert(n.id)) && take {
-                    here.insert(i);
+        let mut fresh: Vec<HashSet<usize>> = vec![HashSet::new(); roots.len()];
+        for rank in [Rank::Layers, Rank::OutsideLayers, Rank::PlacedInLayers, Rank::PlacedOutsideLayers] {
+            let past_range = matches!(rank, Rank::OutsideLayers | Rank::PlacedOutsideLayers);
+            for s in stored.iter().filter(|s| s.rank == rank) {
+                if (s.id.0 == 0 || past_range && s.id.0 >= MAX_NEXT_ID || !seen.insert(s.id))
+                    && let Some(here) = fresh.get_mut(s.root)
+                {
+                    here.insert(s.at);
                 }
-                i += 1;
-            });
-            if !here.is_empty() {
-                fresh.push((r, here));
+            }
+            if rank == Rank::Layers {
+                seen.extend(self.slices.iter().map(|s| s.id));
+                // These become nodes of the layers again ([`Document::guides_into_nodes`]).
+                seen.extend(self.saved_guides.iter().filter_map(|g| g.id));
             }
         }
-        let total = fresh.iter().map(|(_, f)| f.len()).sum();
+        let total: usize = fresh.iter().map(HashSet::len).sum();
         if total == 0 {
             return 0;
         }
@@ -543,13 +758,32 @@ impl Document {
             return 0;
         }
         let mut next = self.peek_next_id();
-        for (r, f) in fresh {
-            if let Some(root) = self.stored_root_mut(r) {
-                renumber(root, &|i| f.contains(&i), &mut || take_id(&mut next));
+        let mut new_id = || take_id(&mut next);
+        let layers = self.layers.clone();
+        for (r, f) in roots.into_iter().zip(fresh).filter(|(_, f)| !f.is_empty()) {
+            let Some(root) = self.stored_root_mut(r) else { continue };
+            match r {
+                StoredRoot::Layer(_) => renumber_from(root, &|i| f.contains(&i), &mut 0, &mut new_id),
+                _ => renumber(root, &|i| f.contains(&i), &mut new_id),
             }
         }
+        self.follow_layer_links(&layers);
+        self.drop_lookup_cache();
         self.raise_next_id(next);
         total
+    }
+
+    /// [`follow_links`] for the layers, which were `old` before their nodes took new ids. They are
+    /// one tree: a link in a layer names the first object of all layers that has the id.
+    fn follow_layer_links(&mut self, old: &[Arc<Node>]) {
+        let linked: Vec<bool> = old.iter().map(|layer| holds_link(layer)).collect();
+        if !linked.contains(&true) || old.iter().zip(&self.layers).all(|(was, is)| Arc::ptr_eq(was, is)) {
+            return;
+        }
+        let ids = new_ids(old.iter().zip(&self.layers).map(|(was, is)| (&**was, &**is)));
+        for ((was, is), _) in old.iter().zip(&mut self.layers).zip(linked).filter(|(_, linked)| *linked) {
+            follow_links_in(was, is, &ids, false);
+        }
     }
 }
 
@@ -616,10 +850,8 @@ mod tests {
     fn fix_next_id_skips_duplicate_repair_for_layer_art_only() {
         let mut d = Document::new(100.0, 100.0);
         let layer = Arc::make_mut(&mut d.layers[0]);
-        let mut children: Vec<Arc<Node>> = (100..356).map(|id| Arc::new(rect(id))).collect();
-        // Historically the repair leaves ordinary layer IDs alone, even malformed ones.
-        children.extend([Arc::new(rect(100)), Arc::new(rect(0)), Arc::new(rect(MAX_NEXT_ID))]);
-        *layer.children_mut().unwrap() = children;
+        // Ids past the range that are not repeated stay too.
+        *layer.children_mut().unwrap() = (100..356).chain([MAX_NEXT_ID]).map(|id| Arc::new(rect(id))).collect();
         d.next_id = 1;
         let before = Arc::clone(&d.layers[0]);
         REPAIR_LAYER_VISITS.with(|n| n.set(0));
@@ -627,6 +859,315 @@ mod tests {
         assert_eq!(d.peek_next_id(), 356);
         assert!(Arc::ptr_eq(&d.layers[0], &before));
         assert_eq!(REPAIR_LAYER_VISITS.with(std::cell::Cell::get), 0, "ordinary art needs no stored duplicate repair");
+    }
+
+    /// Checks that every stored object of `d` has an id of its own below the id counter, and gives
+    /// the ids in visiting order.
+    fn own_ids(d: &Document) -> Vec<u64> {
+        let mut ids = vec![];
+        d.visit_stored(|n, _| ids.push(n.id.0));
+        let mut seen = HashSet::new();
+        for id in &ids {
+            assert!(*id != 0 && *id < d.peek_next_id() && seen.insert(*id), "{id} in {ids:?}");
+        }
+        ids
+    }
+
+    #[test]
+    fn fix_next_id_gives_repeated_layer_objects_new_ids() {
+        let mut d = Document::new(100.0, 100.0);
+        let layer = d.layers[0].id.0;
+        let children = [10, 11, 10, 0, 0].map(|id| Arc::new(rect(id)));
+        *Arc::make_mut(&mut d.layers[0]).children_mut().unwrap() = children.to_vec();
+        // The lookup is built before the repair.
+        assert!(d.node(NodeId(11)).is_some());
+        d.fix_next_id();
+        let ids = own_ids(&d);
+        assert_eq!((ids.len(), &ids[..3]), (6, &[layer, 10, 11][..]), "the first object with an id keeps it");
+        for id in &ids {
+            assert_eq!(d.node(NodeId(*id)).map(|n| n.id.0), Some(*id));
+        }
+        let again = d.clone();
+        d.fix_next_id();
+        assert_eq!(d, again, "a second pass changes nothing");
+    }
+
+    /// The art of a placed document as a save for an older version holds it: a group in a group that
+    /// has its id.
+    fn placed_group(id: u64, art: Vec<Arc<Node>>) -> Arc<Node> {
+        Arc::new(Node::group(NodeId(id), vec![Arc::new(Node::group(NodeId(id), art))]))
+    }
+
+    /// A rectangle `id` with a dimension that measures object `node`.
+    fn measure(id: u64, node: u64) -> Arc<Node> {
+        use crate::dimension::{Dimension, DimensionSource};
+        let mut n = rect(id);
+        n.extras_mut().dimension = Some(Box::new(Dimension {
+            mode: Default::default(),
+            a: craft_geom::Point::ZERO,
+            b: craft_geom::Point::new(10.0, 0.0),
+            vertex: craft_geom::Point::ZERO,
+            offset: 10.0,
+            length: 10.0,
+            options: Default::default(),
+            source: Some(DimensionSource::Circle { node: NodeId(node) }),
+            orientation: Default::default(),
+            moved: None,
+            inks: Default::default(),
+        }));
+        Arc::new(n)
+    }
+
+    /// The objects the dimension `n` measures.
+    fn measured(n: &Node) -> Vec<NodeId> {
+        n.extras().dimension.as_ref().unwrap().source.as_ref().map(crate::dimension::DimensionSource::nodes).unwrap_or_default()
+    }
+
+    /// A placed document's art in front of the document's object 10 has an object 10 too, as does
+    /// a symbol it brought. The document's objects keep their ids and links, and the links of the
+    /// art follow the new ids.
+    #[test]
+    fn the_documents_objects_keep_their_ids_before_placed_art() {
+        let mut d = Document::new(100.0, 100.0);
+        let layer = d.layers[0].id.0;
+        let art = vec![Arc::new(rect(10)), Arc::new(rect(40)), wire(41, 10, 40), measure(42, 10), Arc::new(rect(0))];
+        let own = [placed_group(20, art), Arc::new(rect(10)), wire(21, 10, 40), measure(22, 10)];
+        *Arc::make_mut(&mut d.layers[0]).children_mut().unwrap() = own.to_vec();
+        d.symbols.push(Symbol { name: "placed:a/S".into(), art: Arc::new(rect(10)), dynamic: false });
+        d.symbols.push(Symbol { name: "S".into(), art: Arc::new(rect(40)), dynamic: false });
+        d.symbols.push(Symbol { name: "placed:a/T".into(), art: Arc::new(rect(43)), dynamic: false });
+        d.fix_next_id();
+        assert_eq!(own_ids(&d).len(), 14);
+        let own = d.layers[0].children().unwrap();
+        assert_eq!((d.layers[0].id.0, own[0].id.0, own[1].id.0), (layer, 20, 10));
+        // The document's connector to an object outside the layer does not follow the art's object.
+        assert_eq!(linked(&own[2]), [NodeId(10), NodeId(40)]);
+        assert_eq!(measured(&own[3]), [NodeId(10)]);
+        let art = &own[0].children().unwrap()[0];
+        let ids = kids(art);
+        assert_eq!(&ids[2..4], &[NodeId(41), NodeId(42)], "ids that nothing else has stay");
+        assert!(ids[0] != NodeId(10) && ids[1] != NodeId(40), "{ids:?}");
+        let art = art.children().unwrap();
+        assert_eq!(linked(&art[2]), [ids[0], ids[1]]);
+        assert_eq!(measured(&art[3]), [ids[0]]);
+        assert_eq!((d.symbols[1].art.id, d.symbols[2].art.id), (NodeId(40), NodeId(43)));
+        assert!(std::ptr::eq(d.node(NodeId(10)).unwrap(), &*d.layers[0].children().unwrap()[1]), "the id finds the document's object");
+    }
+
+    /// Placed twice, the art links its own objects each time. A mask in it is a tree of its own.
+    #[test]
+    fn placed_art_repeated_links_its_own_objects() {
+        let mut d = Document::new(100.0, 100.0);
+        let art = || {
+            let mask = Node::group(NodeId(32), vec![Arc::new(rect(30)), wire(33, 30, 30)]);
+            vec![Arc::new(rect(30)), wire(31, 30, 30), Arc::new(masked(34, mask))]
+        };
+        let own = [placed_group(20, art()), placed_group(21, art())];
+        *Arc::make_mut(&mut d.layers[0]).children_mut().unwrap() = own.to_vec();
+        d.fix_next_id();
+        assert_eq!(own_ids(&d).len(), 17);
+        let groups = d.layers[0].children().unwrap();
+        assert_eq!(groups.len(), 2);
+        for g in groups {
+            let art = g.children().unwrap()[0].children().unwrap();
+            assert_eq!(linked(&art[1]), [art[0].id; 2]);
+            let mask = art[2].extras().mask.as_ref().unwrap().art.children().unwrap();
+            assert_eq!(linked(&mask[1]), [mask[0].id; 2]);
+        }
+        assert_eq!(groups[0].children().unwrap()[0].children().unwrap()[0].id, NodeId(30), "the first keeps the ids of its file");
+    }
+
+    /// An object of the file can have the id of the placed document. It is no placed art of its own:
+    /// it, or what is in it, links objects of the whole art. A placed document inside the art is one,
+    /// with that id too.
+    #[test]
+    fn an_object_with_the_id_of_its_placed_document_links_the_art_around_it() {
+        let holder = |inner| Arc::new(Node::group(NodeId(20), vec![inner]));
+        for linking in [wire(20, 30, 31), measure(20, 30), holder(wire(33, 30, 31)), holder(measure(33, 30))] {
+            let mut d = Document::new(100.0, 100.0);
+            let art = vec![Arc::new(rect(30)), Arc::new(rect(31)), linking];
+            let own = [placed_group(20, art), Arc::new(rect(30)), Arc::new(rect(31))];
+            *Arc::make_mut(&mut d.layers[0]).children_mut().unwrap() = own.to_vec();
+            d.fix_next_id();
+            own_ids(&d);
+            let own = d.layers[0].children().unwrap();
+            assert_eq!((own[0].id, own[1].id, own[2].id), (NodeId(20), NodeId(30), NodeId(31)));
+            let art = own[0].children().unwrap()[0].children().unwrap();
+            assert!(art[0].id != NodeId(30) && art[1].id != NodeId(31));
+            let linking = art[2].children().map_or(&art[2], |c| &c[0]);
+            if linking.extras().connector.is_some() {
+                assert_eq!(linked(linking), [art[0].id, art[1].id]);
+            } else {
+                assert_eq!(measured(linking), [art[0].id]);
+            }
+        }
+
+        let mut d = Document::new(100.0, 100.0);
+        let inner = placed_group(20, vec![Arc::new(rect(30)), wire(32, 30, 30)]);
+        let own = [placed_group(20, vec![Arc::new(rect(30)), wire(33, 30, 20), inner]), Arc::new(rect(30))];
+        *Arc::make_mut(&mut d.layers[0]).children_mut().unwrap() = own.to_vec();
+        d.fix_next_id();
+        own_ids(&d);
+        let art = d.layers[0].children().unwrap()[0].children().unwrap()[0].children().unwrap();
+        assert_eq!(linked(&art[1]), [art[0].id, art[2].id]);
+        let inner = art[2].children().unwrap()[0].children().unwrap();
+        assert_eq!(linked(&inner[1]), [inner[0].id; 2]);
+        assert!(inner[0].id != art[0].id && inner[0].id != NodeId(30));
+    }
+
+    /// The ruler guides of a file, which are not in the layers yet, keep their ids before the art of
+    /// placed documents and before the new ids given out.
+    #[test]
+    fn saved_guides_keep_their_ids_before_placed_art() {
+        let mut d = Document::new(100.0, 100.0);
+        *Arc::make_mut(&mut d.layers[0]).children_mut().unwrap() = vec![placed_group(20, vec![Arc::new(rect(30))])];
+        d.saved_guides = [30, 31].map(|id| crate::Guide { id: Some(NodeId(id)), ..crate::Guide::new(true, id as f64) }).to_vec();
+        d.next_id = 1;
+        d.fix_next_id();
+        assert_eq!(d.guides_into_nodes(), 2);
+        own_ids(&d);
+        for id in [30, 31] {
+            assert_eq!(d.ruler_guide(NodeId(id)).map(|g| g.pos), Some(id as f64));
+        }
+    }
+
+    /// The art of a placed document in a file saved with links to objects that the art lacks lets go
+    /// of them on opening: their ids can be those of objects of the document, or of a placed document
+    /// inside the art.
+    #[test]
+    fn opened_placed_art_lets_go_of_objects_outside_it() {
+        let mut d = Document::new(100.0, 100.0);
+        let inner = placed_group(33, vec![Arc::new(rect(34)), wire(35, 34, 30)]);
+        let art = vec![Arc::new(rect(30)), wire(31, 30, 50), measure(32, 50), inner, wire(36, 34, 30)];
+        *Arc::make_mut(&mut d.layers[0]).children_mut().unwrap() = vec![placed_group(20, art), Arc::new(rect(50)), wire(51, 50, 30)];
+        d.fix_next_id();
+        own_ids(&d);
+        let ends = |n: &Node| {
+            let c = n.extras().connector.unwrap();
+            (c.start.map(|b| b.object.0), c.end.map(|b| b.object.0), c.keep_copied_route)
+        };
+        let own = d.layers[0].children().unwrap();
+        assert_eq!(ends(&own[2]), (Some(50), Some(30), false), "the document's own links stay");
+        let art = own[0].children().unwrap()[0].children().unwrap();
+        assert_eq!(ends(&art[1]), (Some(30), None, true));
+        assert!(measured(&art[2]).is_empty());
+        assert_eq!(ends(&art[4]), (None, Some(30), true));
+        assert_eq!(ends(&art[3].children().unwrap()[0].children().unwrap()[1]), (Some(34), None, true));
+    }
+
+    /// Only a group that is the one child of a group with its id is placed art. An object of the
+    /// document that repeats the id of its layer or group some other way keeps its links.
+    #[test]
+    fn objects_with_the_id_of_their_parent_keep_their_links() {
+        let group = |id, art| Arc::new(Node::group(NodeId(id), art));
+        let layer = Document::new(100.0, 100.0).layers[0].id.0;
+        let links = |id: u64| vec![wire(id, 30, 31), measure(id, 30)];
+        let beside = vec![group(20, links(40)), Arc::new(rect(41))];
+        for art in [links(layer), vec![group(layer, links(40))], vec![group(20, links(20))], vec![group(20, beside)]] {
+            let mut d = Document::new(100.0, 100.0);
+            let mut behind = Arc::clone(&d.layers[0]);
+            Arc::make_mut(&mut behind).id = NodeId(50);
+            *Arc::make_mut(&mut behind).children_mut().unwrap() = [30, 31].map(|id| Arc::new(rect(id))).to_vec();
+            *Arc::make_mut(&mut d.layers[0]).children_mut().unwrap() = art;
+            d.layers.push(behind);
+            d.fix_next_id();
+            own_ids(&d);
+            let mut seen = 0;
+            d.visit_stored(|n, _| {
+                if n.extras().connector.is_some() {
+                    assert_eq!(linked(n), [NodeId(30), NodeId(31)]);
+                    seen += 1;
+                }
+                if n.extras().dimension.is_some() {
+                    assert_eq!(measured(n), [NodeId(30)]);
+                    seen += 1;
+                }
+            });
+            assert_eq!(seen, 2);
+        }
+    }
+
+    /// A connector and a dimension stay linked to the first object of all layers with the id they
+    /// name, when an object of their own layer or of a later one repeats it, or when it has no id.
+    #[test]
+    fn links_name_the_first_object_of_all_layers() {
+        let mut d = Document::new(100.0, 100.0);
+        let layer = |id, children: Vec<Arc<Node>>| {
+            let mut layer = Node::clone(&d.layers[0]);
+            layer.id = NodeId(id);
+            *layer.children_mut().unwrap() = children;
+            Arc::new(layer)
+        };
+        let layers = [
+            layer(1, vec![Arc::new(rect(10)), wire(11, 10, 0), measure(12, 0)]),
+            layer(2, vec![Arc::new(rect(10)), Arc::new(rect(0)), wire(13, 10, 0), measure(14, 10)]),
+        ];
+        d.layers = layers.to_vec();
+        d.fix_next_id();
+        own_ids(&d);
+        let [first, second] = [0, 1].map(|i| d.layers[i].children().unwrap());
+        let given = second[1].id;
+        assert_eq!(first[0].id, NodeId(10));
+        assert_ne!(second[0].id, NodeId(10));
+        assert_eq!((linked(&first[1]), measured(&first[2])), ([NodeId(10), given], vec![given]));
+        assert_eq!((linked(&second[2]), measured(&second[3])), ([NodeId(10), given], vec![NodeId(10)]));
+    }
+
+    #[test]
+    fn renumbered_clipping_paint_in_a_group_stays_named() {
+        let mut d = Document::new(100.0, 100.0);
+        let clip = Arc::new(rect(11));
+        let paint = Arc::new(Node::group(NodeId(12), vec![Arc::new(rect(10))]));
+        let mut holder = Node::group(NodeId(13), vec![clip, paint]);
+        holder.extras_mut().clip_paint_bounds = Some(Box::new(crate::ClipPaintBounds { clip: NodeId(11), paint: vec![NodeId(10)] }));
+        *Arc::make_mut(&mut d.layers[0]).children_mut().unwrap() = vec![Arc::new(rect(10)), Arc::new(rect(11)), Arc::new(holder)];
+        d.fix_next_id();
+        assert_eq!(own_ids(&d).len(), 7);
+        let holder = &d.layers[0].children().unwrap()[2];
+        let parts = holder.children().unwrap();
+        let bounds = holder.extras().clip_paint_bounds.as_ref().unwrap();
+        assert_ne!(parts[0].id, NodeId(11));
+        assert_eq!((bounds.clip, &bounds.paint), (parts[0].id, &kids(&parts[1])));
+    }
+
+    /// The clipping paint of a placed file stays named when an object of a document placed in that
+    /// file has its id and keeps it.
+    #[test]
+    fn renumbered_clipping_paint_is_not_an_object_of_a_nested_placed_document() {
+        let mut d = Document::new(100.0, 100.0);
+        let paint = Arc::new(Node::group(NodeId(12), vec![Arc::new(rect(10))]));
+        let mut holder = Node::group(NodeId(13), vec![Arc::new(rect(11)), placed_group(14, vec![Arc::new(rect(10))]), paint]);
+        holder.extras_mut().clip_paint_bounds = Some(Box::new(crate::ClipPaintBounds { clip: NodeId(11), paint: vec![NodeId(10)] }));
+        *Arc::make_mut(&mut d.layers[0]).children_mut().unwrap() = vec![placed_group(20, vec![Arc::new(holder)])];
+        d.fix_next_id();
+        own_ids(&d);
+        let holder = &d.layers[0].children().unwrap()[0].children().unwrap()[0].children().unwrap()[0];
+        let parts = holder.children().unwrap();
+        assert_eq!(kids(&parts[1].children().unwrap()[0]), [NodeId(10)]);
+        let bounds = holder.extras().clip_paint_bounds.as_ref().unwrap();
+        assert_eq!((bounds.clip, &bounds.paint), (NodeId(11), &kids(&parts[2])));
+    }
+
+    /// Links in placed art to objects of its file that the art lacks are let go of: a connector with
+    /// one end left keeps its route, and a dimension stays as it is drawn.
+    #[test]
+    fn placed_art_lets_go_of_objects_outside_it() {
+        let mask = Node::group(NodeId(32), vec![Arc::new(rect(35)), wire(33, 35, 30)]);
+        let mut art =
+            Node::group(NodeId(10), vec![Arc::new(rect(30)), wire(31, 30, 10), wire(36, 98, 99), measure(34, 99), measure(37, 30), wire(38, 30, 30)])
+                .with_mask(Some(Box::new(OpacityMask::new(mask, true))));
+        unlink_placed_art(&mut art);
+        let kids = art.children().unwrap();
+        let ends = |n: &Node| {
+            let c = n.extras().connector.unwrap();
+            (c.start.map(|b| b.object.0), c.end.map(|b| b.object.0), c.keep_copied_route)
+        };
+        // The group has the id of the placed document, which is not an object of the file.
+        assert_eq!(ends(&kids[1]), (Some(30), None, true));
+        assert_eq!(ends(&kids[2]), (None, None, false));
+        assert_eq!(ends(&kids[5]), (Some(30), Some(30), false));
+        assert_eq!((measured(&kids[3]), measured(&kids[4])), (vec![], vec![NodeId(30)]));
+        assert_eq!(ends(&art.extras().mask.as_ref().unwrap().art.children().unwrap()[1]), (Some(35), None, true));
     }
 
     #[test]

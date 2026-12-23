@@ -439,6 +439,28 @@ impl DimensionSource {
                 .collect(),
         }
     }
+    /// Names each measured object by the id that `to` gives for its id.
+    pub(crate) fn map_nodes(&mut self, to: impl Fn(NodeId) -> NodeId) {
+        match self {
+            Self::Segment { edge } | Self::Arc { edge } => edge.node = to(edge.node),
+            Self::Angle { first, second } => {
+                first.node = to(first.node);
+                second.node = to(second.node);
+            }
+            Self::Circle { node } | Self::Extent { node, .. } => *node = to(*node),
+            Self::Points { a, b, vertex, free_a, free_b } => {
+                for point in [a, b, vertex].into_iter().flatten() {
+                    point.node = to(point.node);
+                }
+                for point in [free_a, free_b].into_iter().flatten() {
+                    match point {
+                        FreePoint::OnSegment { edge, .. } => edge.node = to(edge.node),
+                        FreePoint::Anchors { node, .. } => *node = to(*node),
+                    }
+                }
+            }
+        }
+    }
     /// Anchor indexes cannot safely follow a topology replacement. Ordinary moves and handle
     /// edits keep their topology and remain linked.
     pub fn topology_changed(&self, before: &Document, after: &Document) -> bool {

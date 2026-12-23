@@ -156,9 +156,11 @@ fn changed_with(old: &Document, new: &Document, renderer: Option<&mut crate::Ren
 }
 
 /// The pixels of a `w`×`h` render through `view` that drawing `area` again covers, as x0, y0, x1,
-/// y1: its box in the view, grown by a pixel for the anti-aliased edges. None when it covers none.
+/// y1: its box in the view, grown by two pixels: for the anti-aliased edges, and for the pieces of a
+/// mesh-warped image, which are drawn up to 2^(1/4) pixels wider along both axes of the page
+/// (`Renderer::widened_piece`). None when it covers none.
 pub fn view_pixels(area: Rect, view: Affine, w: u32, h: u32) -> Option<[u32; 4]> {
-    let r = view.transform_rect_bbox(area).inflate(1.0, 1.0);
+    let r = view.transform_rect_bbox(area).inflate(2.0, 2.0);
     if ![r.x0, r.y0, r.x1, r.y1].iter().all(|c| c.is_finite()) {
         return None;
     }
@@ -894,11 +896,12 @@ enum Side {
 }
 
 /// The members of a group or layer whose members draw each on their own: no clipping mask, no
-/// effects of its own and no Pathfinder effect.
+/// effects of its own, no Pathfinder effect and no pieces of a mesh-warped image, which draw past
+/// their own bounds ([`crate::Renderer::draw_warp_pieces`]).
 fn members(n: &Node) -> Option<&[Arc<Node>]> {
     match &n.kind {
         NodeKind::Layer { children, clip: false, .. } | NodeKind::Group { children, clip: false }
-            if !crate::fx::has_object_fx(n) && !crate::effects::has_pathfinder(n) =>
+            if !crate::fx::has_object_fx(n) && !crate::effects::has_pathfinder(n) && !children.iter().any(|c| c.extras().warp_piece) =>
         {
             Some(children)
         }
@@ -1210,8 +1213,9 @@ fn passes_through(n: &Node) -> bool {
 
 /// Are `e` the extras of an object that draws as its kind and appearance say, wherever it is: none
 /// but those that draw nothing (a layer's automatic name, the graphic style last applied, the
-/// Attributes panel's, Align to Pixel Grid and the frame of its ports) and the marks of a clipping
-/// path and of a clip group ([`clip_marks`])?
+/// Attributes panel's, Align to Pixel Grid, the frame of its ports and the mark of art that took the
+/// place of a symbol instance, which only a Pathfinder effect around it reads) and the marks of a
+/// clipping path and of a clip group ([`clip_marks`])?
 fn plain_extras(e: &NodeExtras) -> bool {
     *e == NodeExtras {
         auto_layer_name: e.auto_layer_name,
@@ -1220,6 +1224,7 @@ fn plain_extras(e: &NodeExtras) -> bool {
         pixel_aligned: e.pixel_aligned,
         port_frame: e.port_frame,
         port_segment_delta: e.port_segment_delta,
+        instance_art: e.instance_art,
         clip_intersect: e.clip_intersect,
         clip_wrapper: e.clip_wrapper,
         clipping: e.clipping,
