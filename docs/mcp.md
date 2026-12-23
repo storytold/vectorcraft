@@ -1,6 +1,6 @@
 # VectorCraft MCP server
 
-> **Last updated:** 2026-12-18 · **Change:** `text.setFormat {composer}` and paragraph styles also take `balanced` and `standardBalanced`; existing values and responses unchanged; previously: `pattern.options {proportional}` keeps the tile's proportions when only `width` or `height` is given (#8566); previously: the open window takes agents again without the suite's `AI-MCP` flag: *Let AI agents use this window* in Preferences › AI Integrations (off by default) lets plain `vectorcraft-cli mcp` reach it; [Install and register](#install-and-register) sets up the open window and a headless server with both automation roots. Previously: plain `vectorcraft-cli mcp` finds the open window through the ArtCraft Launcher's AI agents switch (no port or token to configure), `--when-closed`, the `agent_folders` tool, Preferences › AI Integrations and `prefs.agents`; `--connect` is deprecated. Previously: Anchor Inspector: canceled Corner and Shared Edge option edits restore their opening values; previously: Production Preflight command and report coverage; previously: `text.setFormat {composer}` and paragraph styles also take `standardSingleLine` and `standardEveryLine` (#4935); existing values and responses unchanged. Previously: Pencil ignores Smart Guides and Snap to Point and shows no Smart Guides, #7252; no response-shape change. Previously: Pencil continuation, straight-line and closing cursors; scores and estimates unchanged; no response-shape change. Previously: Snap to Point with Smart Guides off draws no Smart Guides labels or lines, #7250; no response-shape change. Previously: Envelopes: a top object's side whose pieces are all one curve split at anchors follows that curve's parameter (#7097); existing response shapes retained.
+> **Last updated:** 2026-12-19 · **Change:** `document.patch` needs the `uid`, `revision` and `identity` its client's copy came from (`document.inspect` reports `identity` too), refuses a stale patch and returns them for the next one; previously: `text.setFormat {composer}` and paragraph styles also take `balanced` and `standardBalanced`; existing values and responses unchanged; previously: `pattern.options {proportional}` keeps the tile's proportions when only `width` or `height` is given (#8566); previously: the open window takes agents again without the suite's `AI-MCP` flag: *Let AI agents use this window* in Preferences › AI Integrations (off by default) lets plain `vectorcraft-cli mcp` reach it; [Install and register](#install-and-register) sets up the open window and a headless server with both automation roots. Previously: plain `vectorcraft-cli mcp` finds the open window through the ArtCraft Launcher's AI agents switch (no port or token to configure), `--when-closed`, the `agent_folders` tool, Preferences › AI Integrations and `prefs.agents`; `--connect` is deprecated. Previously: Anchor Inspector: canceled Corner and Shared Edge option edits restore their opening values; previously: Production Preflight command and report coverage; previously: `text.setFormat {composer}` and paragraph styles also take `standardSingleLine` and `standardEveryLine` (#4935); existing values and responses unchanged. Previously: Pencil ignores Smart Guides and Snap to Point and shows no Smart Guides, #7252; no response-shape change. Previously: Pencil continuation, straight-line and closing cursors; scores and estimates unchanged; no response-shape change. Previously: Snap to Point with Smart Guides off draws no Smart Guides labels or lines, #7250; no response-shape change. Previously: Envelopes: a top object's side whose pieces are all one curve split at anchors follows that curve's parameter (#7097); existing response shapes retained.
 >
 > Tech Circuit update (2026-11-14): three original procedural brushes; ten built-in brush libraries (G5).
 
@@ -1360,6 +1360,42 @@ node (layers and groups too) reports its opacity when it is below 1, in both sca
 the document stores and `opacityPct` the 0–100 % that `object.setProps`, `transparency.set`, `draw_path` and
 `draw_shape` take (so an agent passes `opacityPct` back, never `opacity`); and `blend` when it isn't Normal, as
 the label `object.setProps {blend}` takes (`"Multiply"`, `"Color Burn"`).
+
+A client that keeps its own copy of the document writes its changes back with `run_command document.patch`, as one
+undo step:
+
+- `replace` takes objects as `document.node {id}` returns them, and `insert` such an object as `node`, with its
+  `parent` and `index`. An inserted object gets new ids; the reply's `ids` lists the one of each insert, in order.
+- `remove` takes ids, and `order` a `parent` with the ids of its `children`, the bottom one first (the summary lists
+  the top one first).
+- `threads` links type frames, `patterns` and `symbols` add or replace definitions the objects use, and `images` adds
+  image data. To give an image object other data, also `replace` it with the new content key as its `key`.
+- What a patch sends is kept within the ranges a file's is: type values out of range are put back in it, and tags
+  and opacity-mask art whose ids are missing or taken get ids of their own.
+
+Every patch names the document its client's copy came from: `uid`, `revision` and `identity`, as `document.inspect`
+returns them, and each patch's reply returns them for the next one. A patch from another document, or from before
+File › Revert, is refused; so is one from an older revision (after an edit or a selection change of the user's), unless
+it carries `keep`.
+
+`keep` names what changed in the document since the client read it, which the patch leaves out. The reply's `skipped`
+lists the objects left out and the parents whose order was, `skippedPatterns` and `skippedSymbols` the names of those, and
+`skippedLayers` is true for the layer list's order. An order is left out when it writes a list that changed, its own or
+one it takes an object out of, and so is a thread through a frame that changed or whose thread did. During a drag, an
+insert into a container only the drag's preview has is left out too: `skippedInserts` lists it by index, its `ids`
+entry is null, and the other inserts keep their `{new: k}`. An insert into a list that changed goes on top. The reply's `step` names the undo step the patch recorded or extended;
+without it, as during a drag or when nothing changed, none was. `extend` with it adds the next patch to that step while it is the
+newest one, also once the edits after it are undone; otherwise the patch records its own. A patch that fails changes
+nothing.
+
+Locked art (a locked layer, group or object with all it holds) stays as it was but for its Lock and Show flags: a patch
+that changes it, moves it out of its layer or group, removes it, puts anything in it or changes a thread through it is
+refused, unless it says `editLocked: true`, as a script engine does that acts for the user. What follows other art or a
+definition still does, as with other edits: a locked instance shows its symbol's new art, locked art its pattern's, and a
+locked dimension loses its link when the art it measures is removed.
+
+A patch sent during an interaction (a drag) applies beneath it and records no undo step: undoing the drag keeps it. It
+also leaves out what the drag changed, and reports that as skipped, without a `keep`.
 
 On a large document, drill instead of dumping: `inspect_document {depth: 0}` (or `run_command document.inspect
 {depth?, childLimit?}`, same rules) is the skeleton (artboards with top layers and counts), `run_command
@@ -2824,7 +2860,8 @@ snapped to pixels) and, for PNG, `interlaced`. `width` or `height` sets the size
 (with `useArtboards`, each file), `rect` or art bounds gets the scale that makes it that wide or high, within 0.01–64
 pixels per point, and the file stores the resolution that results, as with `ppi`. `width` wins over `height`, and
 either one wins over `ppi` and `scale`. A value that is not a positive number is refused. When that range keeps a
-file from the requested size, the reply's `warnings` name the requested and the written size. CLI `run --export` and
+file from the requested size, the reply's `warnings` name the requested and the written size; they do the same for a
+`ppi` or `scale` of more than 64 pixels per point, which is written at 64. CLI `run --export` and
 `convert` pass `--width N`, `--height N` and `--background V` on as these options for raster outputs. Export for Screens rows keep
 their own size (`scale: "512w"`).
 
@@ -4216,7 +4253,7 @@ These commands refuse a string, a number or another value that is not true or fa
 and `text.createInPath`; `underline`, `strikethrough`, `allCaps`, `proportionalMetrics`, `tateChuYoko`, `standardVerticalRoman` and `noBreak`
 in `text.setRangeStyle` and `text.setFormat`, which also checks `hyphenate`, `hyphenateCapitalized` and
 `romanHangingPunctuation`; `effective` and `story` in `text.getRange`; `story` in `text.setRangeStyle`; `on` in `type.opticalMarginAlignment`, `type.dynamicText`, `type.systemLayout`
-and `type.fractionalWidths`; `flip` in `type.dynamicTextPreset`; `remove` and `overhang` in `type.ruby`; `expandInstances` in `symbol.delete`; `alt` in
+and `type.fractionalWidths`; `flip` in `type.dynamicTextPreset`; `remove`, `overhang` and `optionsOnly` in `type.ruby`; `expandInstances` in `symbol.delete`; `alt` in
 `symbol.spray` and `symbol.adjust`; `usePressure`, `proportional` and `affectsDensity` in `symbol.adjust`; `spot` and `global` in `swatch.new` and `swatch.edit`; `unlink` in
 `swatch.delete`; `fromArtwork`, `toGlobal` and `includeTints` in `swatch.newGroup`; `global` and `selection` in
 `swatch.addUsedColors`; `visible` in `appearance.setItem`; `copy` in `appearance.transfer`; `reverse` and `append` in
@@ -11841,6 +11878,8 @@ the raster limit message if only that limit applies. A legacy `.ai` save also wa
 of the raster limit.
 The result is `{ids}`; when an image in the art can't be decoded, the images made from
 raster effects do not show it, and the result also carries the `warning` that Flatten Transparency gives.
+Expand Appearance and exports also warn when white strokes stay in the Vector Halftone dots because they could not be cut apart
+from the objects over them.
 Whenever the result includes `warning`, `warningDetails` lists the same warnings as separate strings.
 Expand Appearance skips an object for stroke complexity when a missing brush requires an outline that fails,
 or when a live Outline Stroke effect fails while baking geometry, converting an adjusted symbol instance to art,
@@ -19792,7 +19831,7 @@ each one: each frame keeps its other options (it used to take the first frame's)
 the frames that already shrink text to fit. Options that change nothing (the vertical alignment already set, say) add
 no undo step and keep redo. The same holds for `text.setText` when no object changes (the text it already has, in one
 style, every paragraph with the first one's attributes and no ruby), `text.setStyle` when no character, paragraph or
-graph label style changes, `type.ruby` with the same reading and options again or `remove` where there is no ruby, and
+graph label style changes, `type.ruby` with the same reading and options again, `remove` where there is no ruby, or `optionsOnly` where the readings under the range already have those options, and
 `text.fitHeadline` on a first line that already has the tracking it would set.
 
 Text that doesn't fit is drawn up to the last line that does, so a one-line headline in a frame lower than its line
@@ -22472,10 +22511,12 @@ effects keep their colours.
 ## Vector halftone
 
 `object.vectorHalftone` turns the selection into vector dots, lines or shapes sized by its
-tone (the `shape` and `style` values are those of the live effect below, Euclidean, Elliptical and Merging dots included; mono, or CMYK screens multiplied over each other), clipped to the art's outline by default. Euclidean, Elliptical, and Merging dots of one color join into one outline where they share a cell side. The outline omits the shared side, and separate color paths stay separate. Here a `shape` or `angle` given with a `style` wins over the style's, and an unknown style is refused. `screening`, `minDot`, `spread` and `seed` work as in the live effect, and an unknown screening, a `minDot` outside 1 to 20, a `spread` outside 0 to 100 or a `seed` that is not a whole number from 0 to 999999 is refused. In the result, `dots` counts `scattered` dots that have run together as one. An image in the
+tone (the `shape` and `style` values are those of the live effect below, Euclidean, Elliptical and Merging dots included; mono, or CMYK screens multiplied over each other), clipped to the art's outline by default. Euclidean, Elliptical, and Merging dots of one color join into one outline where they share a cell side. The outline omits the shared side, and separate color paths stay separate. Here a `shape` or `angle` given with a `style` wins over the style's, and an unknown style is refused. `screening`, `minDot`, `spread` and `seed` work as in the live effect, and an unknown screening, a `minDot` outside 1 to 20, a `spread` outside 0 to 100 or a `seed` that is not a whole number from 0 to 999999 is refused. In the result, `dots` counts `scattered` dots that have run together as one. White strokes stay strokes, below or above the dots, as in the live effect; art with nothing but white strokes to draw gives those strokes and 0 dots. An image in the
 art that can't be decoded is sampled as blank (no dots, or full dots with `invert`), and the result carries the
-`warning` that Flatten Transparency gives. Object › Vector Halftone's dialog opens with the values of its last OK that
-applied, Keep Original and the values of rows its choices hid (Shape and Angle under a named style, Color under CMYK)
+`warning` that Flatten Transparency gives. If the white strokes cannot be cut apart from the objects over them, the result
+includes the warning “The white strokes were halftoned with the art: they could not be cut apart from the objects over them”.
+`warning` joins the warnings with `; `, and `warningDetails` lists them as separate strings. Object › Vector Halftone's dialog
+opens with the values of its last OK that applied, Keep Original and the values of rows its choices hid (Shape and Angle under a named style, Color under CMYK)
 included, until the app quits; Cancel and a failed OK keep the earlier values:
 
 ```json
@@ -23079,16 +23120,23 @@ opacity mask and object attributes (text wrap included). `object.envelope.expand
 the group, and `object.expand` expands them, except those that Expand Appearance cannot expand, which stay live on the
 group. Both fail and change nothing when an envelope with `distortAppearance` on needs the outline of a stroke
 that is too complex to outline, or when a geometry effect that the distorted content replaces can't be applied in full.
-A placed document inside the envelope becomes its file's art, and so does a document placed in that file. When the
-placed document's file cannot be read, `object.envelope.expand` gives its preview, and `object.expand` fails and changes
-nothing. When only the file of a document placed in it cannot be read, both commands give that document's preview,
-except that `object.expand` fails and changes nothing when it also expands symbol instances in the selection. The
-images, symbols, patterns, swatches, brushes, graph designs and composite fonts that the art uses join the
-document. Where the document has a different one of the same name, the new one gets a free name (`Star 2`), and a color
-linked to a swatch that the document defines differently keeps its color without the link. Both commands fail and change nothing when
-these resources can't join the document, when placed documents in the envelope contain each other or are placed in one
-another more than 8 files deep (`object.expand` counts from the files inside the placed one), or when more than 256
-nested placed documents need to be read.
+A placed document inside the envelope becomes its file's art. When the file cannot be read, `object.envelope.expand`
+gives its saved preview, or no art when there is no readable one, and `object.expand` fails and changes nothing. A file
+placed inside the placed one becomes its art
+too. When that file cannot be read, both commands give its saved preview if there is a readable one, but `object.expand`
+can fail instead, changing nothing, when it also expands symbol instances. The images, symbols, patterns, swatches,
+brushes, graph designs and composite fonts that the art uses join the document. Where the document has a different
+image, symbol, pattern, brush, graph design or composite font of the same name, the new one gets a free name
+(`Star 2`). A swatch that the document defines differently is not copied, and a color linked to it keeps its color
+without the link. The spot swatch of an embedded image's plate is the exception: the plate and the colors linked to that
+swatch use a swatch with a numbered name, which is added when the document has no matching one. Both commands fail and
+change nothing when these resources can't join the document, when placed documents in the envelope contain each other or
+are placed in one another more than 8 files deep, or when more than 256 nested placed documents need to be read.
+`object.expand` replaces the placed documents directly in the envelope first, and when it also expands symbol instances,
+then those that are in the envelope after that. It counts the 8 files from the ones placed directly in the art that
+replaces them, and those files do not count toward the 256. Transform effects that stay live on the art have the move of
+the placed art in their `moveH` and `moveV`. A move over 10,000,000 pt on either axis is shortened to that limit in the
+same direction, and with `random` on the effect takes new random shares of these values.
 Type inside an envelope distorts as its glyph outlines, run by run in each run's paint, on the canvas and in every
 export (SVG, PDF, EPS, EMF/WMF, DXF).
 An envelope maps type from the bounds of its glyph outlines, underlines and strikethroughs instead of its laid-out
@@ -25146,19 +25194,47 @@ dots from light to dark; the strips are not settings and change no parameter.
 | `color` | `#rrggbb` (`#000000`) | The mono dot colour |
 | `fromArt` | bool (false) | Mono: each dot takes the art's colour under it (one path per colour) |
 | `invert` | bool (false) | Dots for light tones |
-| `clip` | bool (true) | The dots clipped to the art's outline |
+| `clip` | bool (true) | The dots clipped to the art's outline. The paper around the art then does not lighten the dots on its edge, so solid art is as dark at its outline as inside it; art that is itself see-through keeps its lighter tone. In a CMYK document `mono` dots read 100% K as the dark gray it displays as, which leaves about 12% of each cell light |
 | `screening` | `am`, `hybrid`, `scattered` (`am`) | `am` sizes every cell's dot by its tone. `hybrid` does the same between `minDot` and 100 − `minDot` percent. In lighter tones each dot keeps the `minDot` size and fewer cells get one; in darker tones each light hole on a cell corner keeps that size and fewer corners get one. A fixed threshold per grid point picks the cells and corners, so the same art gives the same dots and the coverage over an area follows the tone. It applies to `circle`, `ellipse`, `diamond`, `euclidean`, `elliptical` and `merging`; `square` and `line` screen as `am`. Each CMYK screen picks its own cells. `scattered` places round dots of varied size at irregular positions, about one per cell area and none nearer than 0.76 of a cell to another, with no grid or angle. Dots that come close run together with rounded necks as the tone rises, into blobs with small light holes and then solid ink, and the coverage over an area follows the tone. Where two dots would meet in a point, a small dot joins them with a round neck, and a hole among three dots narrower than the smallest dot's radius is filled. It does not use `shape`, `style` or `angle`, and the dialog hides them. Each CMYK screen has its own positions, and with `fromArt` joined dots of different colors are cut halfway between them. Names match in any letter case, and `effect.apply` and `effect.setParams` refuse an unknown screening |
 | `minDot` | percent of the cell 1…20 (10) | The smallest dot or hole `hybrid` screening draws; `effect.apply` and `effect.setParams` refuse a value outside the range |
 | `spread` | percent 0…100 (50) | How readily `scattered` dots run together: at 0 neighbors join only where they touch, at 50 they join in the middle tones, and at 100 they make heavy blobs of several dots; `effect.apply` and `effect.setParams` refuse a value outside the range |
 | `seed` | whole number 0…999999 (0) | Picks the positions of `scattered` dots. The same art in the same place, settings and seed give the same dots; `effect.apply` and `effect.setParams` refuse any other value |
 
 The object is sampled as it draws with its other effects (its own transparency and opacity mask apply to the dots).
+With `am` screening, light holes smaller than 1% of a cell are closed.
+
+White strokes are not halftoned. A visible stroke whose paint is a solid white in its own color mode (RGB 1, 1, 1, no
+ink in CMYK or gray, or white in Lab), at 100% opacity in Normal mode, stays a stroke with its width, dashes, arrowheads,
+width profile, alignment and brush, and the dots are made from the rest of the art. A white stroke with no art under it
+is drawn whole below the dots and shows between the dots of the art above it, unless `invert` is on and the dots are unclipped or the stroke reaches a clip group or an unfilled path.
+Art counts as under a stroke when its bounds reach the stroke, or with unclipped dots when the dots outside its bounds
+can. Other strokes are drawn above the dots and clipped where
+art covers them. A blend mode other than Normal anywhere in the art sends every stroke through this second rule.
+The part of a stroke under see-through art is sampled and drawn below the dots. The sample keeps the whole stroke
+when another painted row is above it on the same object or a shadow needs it. When the dots are clipped, an object's
+Drop Shadow or Outer Glow is cast without its white strokes only when it is the only drawn leaf object in the sampled
+art and its fills are solid. A live object such as a blend, an object with Transform copies, a group with a fill or stroke of its own, type with inline graphics or a painted type path, and a symbol instance with appearance
+changes of its own count as several objects.
+A white stroke with a Drop Shadow or Outer Glow of its own is drawn as a stroke and also sampled with the art, which the
+effect needs. White strokes in groups, clip groups, type and symbols are kept the same way. These strokes are halftoned with the art:
+
+- strokes in another color, a gradient or a pattern, and strokes with a brush that keeps its own colors;
+- strokes that are see-through, blended or set to overprint, or are inside an object that is see-through, blended or masked.
+  The stroke's own opacity counts, not that of its brush's bristles or art.
+  The opacity, blend mode, and mask of the object with the live effect apply to its dots and strokes together, so they do
+  not count here. `object.vectorHalftone` samples them, so they count there;
+- strokes with an effect that repaints them, such as a blur, on them or on an object they are in (geometry effects, Drop
+  Shadow and Outer Glow keep them);
+- strokes on an object with Outline Stroke on the object or on its fill, which makes the stroke part of the filled area;
+- strokes in placed documents and in type with inline graphics;
+- every white stroke when the strokes cannot be cut apart from the art over them, including when more than 4096 cuts are needed.
+
 Each screen takes at most 100000 cells: past that, or for art without area, the object draws as it is; so does art more
 than 10¹² cells from the document's origin with `scattered` screening, which `object.vectorHalftone` refuses. The dots are kept
 while the object and what it reads from the document (symbols, patterns, fonts, colour settings) stay the same, so
 redrawing, measuring or exporting unchanged art doesn't sample it again. Effect › Expand Appearance turns the object
-into the dots, a group of one path per ink (per colour with `fromArt`), and the SVG, PDF, EPS and AI exporters write
-those paths.
+into the dots, a group of one path per ink (per colour with `fromArt`) and the white strokes, and the SVG, PDF, EPS and
+AI exporters write those paths and strokes.
 
 ```json
 {"name":"run_command","arguments":{"command":"effect.apply","params":{"effect":"addon.color.halftone","params":{"frequency":24,"shape":"diamond","angle":30}}}}
