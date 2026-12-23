@@ -30,7 +30,9 @@ pub use fx::{
     leave_out_band_fallback_images, rasterize_band_fallbacks, tracks_band_fallback_images, with_band_fallback_images,
     without_rasterize_band_fallbacks,
 };
-pub use paint::{decode_failures, image_decodes, reduced_size};
+#[doc(hidden)]
+pub use paint::with_decode_room;
+pub use paint::{DecodeFailures, decode_failures, image_decodes, reduced_size};
 mod pattern;
 pub mod placed_document;
 pub mod proof;
@@ -372,8 +374,12 @@ pub struct Renderer {
     band_extra_symbol_nodes: u64,
     /// Image-stack work ([`Self::stack_budget`]) charged to repeated and discarded Rasterize bands in this frame.
     band_extra_stack_work: u64,
-    /// Source pixels reserved for Rasterize band plans in this frame.
-    banded_pixels: u64,
+    /// Source pixels reserved for Rasterize band plans in this frame or ink pass, those of its
+    /// shared draws included.
+    band_pixels: fx::BandPixels,
+    /// Shared draw charges in the draw being recorded ([`Self::record_band_pixels`]), keyed by
+    /// the unique number of each pattern tile or shared Rasterize image draw.
+    band_shared: fx::SharedCharges,
     /// Groups drawn twice (blending with their backdrop) that hold what is being drawn.
     twice_drawn: u32,
     /// Knockout elements drawn once per pass that hold what is being drawn (see
@@ -381,6 +387,17 @@ pub struct Renderer {
     knockout_passes: u32,
     /// What clipping paths paint, per clipping path (see [`Self::clip_paint_of`]).
     clip_paints: FrameCache<usize, ClipPaintEntry>,
+    /// While a part a clipping path paints is drawn: the opacity masks its parts share
+    /// ([`Self::object_mask_values`]). Empty while mask art is drawn.
+    shared_masks: shared_masks::SharedMasks,
+    /// The opacity masks this renderer has drawn ([`Self::mask_values`]), those in the art of other
+    /// masks included.
+    masks_drawn: u64,
+    /// The depth of opacity mask art currently being drawn.
+    mask_art_depth: usize,
+    /// The work of the shared masks drawn again for one part within the current outermost mask
+    /// ([`shared_masks::MAX_RETRIED`]).
+    masks_retried: u64,
     /// Gradients along or across strokes (see [`Self::fill_path_gradient`]), keyed by
     /// ([`Self::stroke_owner`], stroke layer address, tolerance level).
     stroke_slices: PtrMap<frame::SliceKey, SliceEntry>,
@@ -455,6 +472,8 @@ pub struct Renderer {
     stack_budget: u64,
     /// The [`Self::stack_work`] each frame starts with ([`Self::set_stack_spent`], 0 unless set).
     stack_spent: u64,
+    /// Whether the frames draw only the stacks whose pixels are made ([`Self::set_made_stacks_only`]).
+    made_stacks_only: bool,
     /// How many times the key of a stacked image's pixels was looked up ([`Self::stack_member_key`]).
     #[cfg(test)]
     stack_member_keys: usize,
@@ -485,6 +504,7 @@ mod kept_paths;
 mod node_checks;
 mod options;
 mod renderer;
+mod shared_masks;
 mod stacked;
 mod text_geom;
 mod threads;
