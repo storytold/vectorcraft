@@ -1451,12 +1451,13 @@ An **importer** gets the bytes of the file being opened, as they are (not JSON),
   no picked anchors or segments: it is selected whole, or was given to the plug-in in another way, such as `ids` or an
   input scope. `selected` is read only, and an output may leave it out or return it. Hosts from before `selected` never
   give it. When the objects, or the pixels and text of the ones among them, fit the input limit only without the
-  picks, no object has `selected`, and the input has `"selectedOmitted": true` next to `objects`.
+  picks, no object has `selected`, and the input has `"selectedOmitted": true` next to `objects`, which counts
+  toward the limit too.
 
   After a filter's run or a tool's gesture, the anchors and segments picked on a returned path stay picked while the
   path has as many subpaths as before, each still open or closed and with as many anchors, so the next run or gesture
-  is given them again. A path with other anchors, or with the same points in another order (a reversed path), is
-  selected whole. The picked members of a compound path stay selected in the same way while all its members keep their
+  is given them again. A path with other anchors, or with the same points in another order (a reversed path, or two
+  subpaths that traded places), is selected whole. The picked members of a compound path stay selected in the same way while all its members keep their
   anchors. The host goes by the numbers: a path returned both moved and with its anchors in another order keeps the
   picks at their old numbers.
 

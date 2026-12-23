@@ -3,10 +3,10 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
-use craft_geom::{Affine, PathData};
+use craft_geom::{Affine, PathData, SubPath};
 use serde::{Deserialize, Serialize};
 
-use crate::{Document, Node, NodeId, NodeKind};
+use crate::{Document, NodeId, NodeKind};
 
 /// (subpath index, anchor index) inside a path.
 pub type AnchorRef = (usize, usize);
@@ -221,19 +221,26 @@ impl Selection {
         let mut anchors = std::mem::take(&mut self.anchors);
         let mut segments = std::mem::take(&mut self.segments);
         let was: HashSet<NodeId> = self.objects.iter().copied().collect();
-        let keeps = |before: Option<&Node>, after: Option<&Node>| {
-            let paths = before.and_then(|n| n.path_data()).zip(after.and_then(|n| n.path_data()));
-            paths.is_some_and(|(b, a)| keeps_numbers(b, a))
+        // Do the anchors of paths `ids`, taken together, keep their numbers?
+        let keep = |ids: &[NodeId]| {
+            let (mut old, mut new) = (Vec::new(), Vec::new());
+            for id in ids {
+                let paths = before.node(*id).and_then(|n| n.path_data()).zip(after.node(*id).and_then(|n| n.path_data()));
+                let Some((b, a)) = paths.filter(|(b, a)| b.subpaths.len() == a.subpaths.len()) else { return false };
+                old.extend(&b.subpaths);
+                new.extend(&a.subpaths);
+            }
+            keeps_numbers(&old, &new)
         };
-        anchors.retain(|id, _| was.contains(id) && keeps(before.node(*id), after.node(*id)));
+        anchors.retain(|id, _| was.contains(id) && keep(&[*id]));
         segments.retain(|id, _| anchors.contains_key(id));
         let mut objects = Vec::new();
         for id in ids {
             let members: Vec<NodeId> = match (before.node(id).map(|n| &n.kind), after.node(id).map(|n| &n.kind)) {
-                (Some(NodeKind::Compound { children: old, .. }), Some(NodeKind::Compound { children: new, .. }))
-                    if !was.contains(&id) && old.len() == new.len() && old.iter().zip(new).all(|(b, a)| b.id == a.id && keeps(Some(b), Some(a))) =>
-                {
-                    new.iter().map(|c| c.id).filter(|c| anchors.contains_key(c)).collect()
+                (Some(NodeKind::Compound { children: old, .. }), Some(NodeKind::Compound { children: new, .. })) if !was.contains(&id) => {
+                    let members: Vec<NodeId> = new.iter().map(|c| c.id).collect();
+                    let same = old.iter().map(|c| c.id).eq(members.iter().copied()) && keep(&members);
+                    members.into_iter().filter(|c| same && anchors.contains_key(c)).collect()
                 }
                 _ => Vec::new(),
             };
@@ -811,21 +818,43 @@ impl Selection {
     }
 }
 
-/// Do the anchors of path `before` have the same numbers in `after`: as many subpaths, each as open
-/// or closed and with as many anchors, and none with the same points in another order, as reversing
-/// a path or moving its start point leaves them? Points that were moved as well as put in another
-/// order can't be told from points that were only moved.
-fn keeps_numbers(before: &PathData, after: &PathData) -> bool {
-    let points = |s: &craft_geom::SubPath| -> Vec<(f64, f64)> { s.anchors.iter().map(|a| (a.p.x, a.p.y)).collect() };
-    let sorted = |mut points: Vec<(f64, f64)>| {
-        points.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
-        points
+/// Do the anchors of subpaths `before` have the same numbers in `after`: as many subpaths, each as
+/// open or closed and with as many anchors, none with its points in another order, as reversing a
+/// path or moving its start point leaves them, and none that traded places with another? Points that
+/// were moved as well as put in another order can't be told from points that were only moved.
+fn keeps_numbers(before: &[&SubPath], after: &[&SubPath]) -> bool {
+    if before.len() != after.len() || before.iter().zip(after).any(|(b, a)| b.closed != a.closed || b.anchors.len() != a.anchors.len()) {
+        return false;
+    }
+    // Each subpath's points in order, and sorted. Adding 0 makes -0 the same as 0.
+    let points = |s: &&SubPath| -> Vec<(u64, u64)> { s.anchors.iter().map(|a| ((a.p.x + 0.0).to_bits(), (a.p.y + 0.0).to_bits())).collect() };
+    let sorted = |subpaths: &[&SubPath]| -> Vec<Vec<(u64, u64)>> {
+        let sort = |mut points: Vec<(u64, u64)>| {
+            points.sort_unstable();
+            points
+        };
+        subpaths.iter().map(|s| sort(points(s))).collect()
     };
-    before.subpaths.len() == after.subpaths.len()
-        && before.subpaths.iter().zip(&after.subpaths).all(|(b, a)| {
-            let (was, is) = (points(b), points(a));
-            b.closed == a.closed && was.len() == is.len() && (was == is || sorted(was) != sorted(is))
-        })
+    let (was, is) = (sorted(before), sorted(after));
+    if (0..was.len()).any(|i| was[i] == is[i] && points(&before[i]) != points(&after[i])) {
+        return false;
+    }
+    // Subpaths traded places when following each to the one whose old place it took comes back to
+    // the first. A row of them that all moved one place along does not.
+    let places: HashMap<_, usize> = was.iter().enumerate().map(|(i, points)| (points, i)).collect();
+    let took = |i: usize| if was[i] == is[i] { None } else { places.get(&is[i]).copied() };
+    let mut walk = vec![None; was.len()];
+    (0..was.len()).all(|start| {
+        let mut at = Some(start);
+        while let Some(i) = at {
+            if walk[i].is_some() {
+                return walk[i] != Some(start);
+            }
+            walk[i] = Some(start);
+            at = took(i);
+        }
+        true
+    })
 }
 
 #[cfg(test)]

@@ -222,7 +222,7 @@ pub fn encode_input_with(doc: &Document, ids: &[NodeId], kinds: &[InputKind], ca
 /// Selection, if anything, as its `selected`: `{anchors: [[subpath, anchor], …], segments:
 /// [[subpath, segment], …]}`, numbered as in its `path`. The picks count toward `capacity`: an input
 /// that fits only without them, or that would leave out pixels or text for them, has none and ends
-/// with `"selectedOmitted": true`.
+/// with `"selectedOmitted": true`, which counts toward `capacity` too.
 pub fn encode_input_picked(
     doc: &Document,
     ids: &[NodeId],
@@ -240,6 +240,7 @@ pub fn encode_input_picked(
     if !picked || !short {
         return encoded;
     }
+    // Room to say so is kept: without the key, the plug-in would take the objects for whole ones.
     let left = Allowance { input: left.input.saturating_sub(PICKS_OMITTED.len()), ..left };
     let Ok((mut bytes, read_only)) = encode_input_within(doc, ids, kinds, None, left) else { return encoded };
     // Pixels or text left out for another reason are no longer without the picks.

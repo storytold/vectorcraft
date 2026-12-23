@@ -919,6 +919,7 @@ fn picks_past_the_input_limit_are_omitted() {
     let mut whole: Value = serde_json::from_slice(&encode_input(&d, &ids)).unwrap();
     whole["selectedOmitted"] = json!(true);
     assert_eq!(serde_json::from_slice::<Value>(&under).unwrap(), whole);
+    // Never without picks and without saying so.
     let e = encode_input_picked(&d, &ids, &[], Some(&s), under.len() - 1).unwrap_err();
     assert!(matches!(&e, Error::Limit(m) if m == crate::runtime::SELECTION_TOO_LARGE), "{e}");
 }

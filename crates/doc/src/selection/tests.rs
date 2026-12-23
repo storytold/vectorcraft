@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use super::*;
+use crate::Node;
 
 #[test]
 fn renumber_anchors_checks_direction_for_each_subpath() {
@@ -56,29 +57,54 @@ fn picks_are_kept_where_their_numbers_still_fit() {
 }
 
 /// A compound path's picked member stays selected in its place after an edit that moves its
-/// subpaths. Once a member is gone, the ones after it may hold other subpaths: it is selected whole.
+/// subpaths. Once a member is gone or two trade subpaths, a member may hold another's subpath: the
+/// compound path is selected whole.
 #[test]
 fn a_compound_member_keeps_its_picks_while_every_member_does() {
     let mut before = Document::new(100.0, 100.0);
     let square = |x: f64| craft_geom::shapes::rectangle(craft_geom::Rect::new(x, 0.0, x + 10.0, 10.0));
-    let members = |ids: &[NodeId], from: f64| {
-        let member = |(i, id): (usize, &NodeId)| Arc::new(Node::path(*id, square(from + i as f64 * 20.0), crate::Appearance::default()));
-        NodeKind::Compound { children: ids.iter().enumerate().map(member).collect(), rule: craft_geom::FillRule::NonZero }
-    };
     let ids: Vec<NodeId> = (0..3).map(|_| before.alloc_id()).collect();
-    let compound = Node::new(before.alloc_id(), members(&ids, 0.0));
+    // The first of `ids` as members, each a square at its place in `at`.
+    let members = |at: &[f64]| {
+        let member = |(id, x): (&NodeId, &f64)| Arc::new(Node::path(*id, square(*x), crate::Appearance::default()));
+        NodeKind::Compound { children: ids.iter().zip(at).map(member).collect(), rule: craft_geom::FillRule::NonZero }
+    };
+    let compound = Node::new(before.alloc_id(), members(&[0.0, 20.0, 40.0]));
     let compound = before.insert(before.default_layer(), 0, compound).unwrap();
     let mut picked = Selection::default();
     picked.set([ids[1]]);
     picked.anchors.insert(ids[1], BTreeSet::from([(0, 2)]));
-    // The members after the edit, whose subpaths start `from` there, and what is then selected.
-    for (left, from, selected) in [(&ids[..], 5.0, ids[1]), (&ids[..2], 20.0, compound)] {
+    // Where the members' squares are after the edit, and what is then selected: all moved, the first
+    // subpath gone, the last two traded.
+    for (at, selected) in [(&[5.0, 25.0, 45.0][..], ids[1]), (&[20.0, 40.0], compound), (&[0.0, 40.0, 20.0], compound)] {
         let mut after = before.clone();
-        after.node_mut(compound).unwrap().kind = members(left, from);
+        after.node_mut(compound).unwrap().kind = members(at);
         let mut s = picked.clone();
         s.set_keeping_picks([compound], &before, &after);
         assert_eq!(s.objects, [selected]);
         assert_eq!(s.anchors.is_empty(), selected == compound);
+    }
+}
+
+/// Two subpaths of a path that trade places take their anchors' numbers with them, so the picks go,
+/// also when another subpath moved. Subpaths that each moved to where the next one was keep them.
+#[test]
+fn picks_go_when_two_subpaths_trade_places() {
+    let squares = |at: [f64; 3]| {
+        PathData::new(at.iter().flat_map(|&x| craft_geom::shapes::rectangle(craft_geom::Rect::new(x, 0.0, x + 10.0, 10.0)).subpaths).collect())
+    };
+    let mut before = Document::new(100.0, 100.0);
+    let id = before.alloc_id();
+    let id = before.insert(before.default_layer(), 0, Node::path(id, squares([0.0, 20.0, 40.0]), crate::Appearance::default())).unwrap();
+    for (at, kept) in [([20.0, 0.0, 40.0], false), ([20.0, 0.0, 41.0], false), ([20.0, 40.0, 0.0], false), ([20.0, 40.0, 60.0], true)] {
+        let mut after = before.clone();
+        let NodeKind::Path { path, .. } = &mut after.node_mut(id).unwrap().kind else { panic!("a path") };
+        *path = squares(at);
+        let mut s = Selection::default();
+        s.set([id]);
+        s.anchors.insert(id, BTreeSet::from([(0, 1)]));
+        s.set_keeping_picks([id], &before, &after);
+        assert_eq!((s.objects, s.anchors.contains_key(&id)), (vec![id], kept), "{at:?}");
     }
 }
 
