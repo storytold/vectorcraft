@@ -148,10 +148,12 @@ thread_local! {
     static UNWRITTEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// While the outermost [`bake_document`] or [`bake_art`] runs: the objects that the distorted
     /// Repeaters it bakes, with the live objects in their copies and in nested bakes, may still
-    /// generate ([`charged_to_repeaters`]), out of [`vectorcraft_doc::live::MAX_GENERATED`].
+    /// generate ([`charged_to_repeaters`], [`with_repeaters_charged`]), out of
+    /// [`vectorcraft_doc::live::MAX_GENERATED`].
     static REPEATER_LEFT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     /// Whether [`charged_to_repeaters`] is baking a distorted Repeater, whose copies' own
-    /// distorted Repeaters are charged to that Repeater's allowance.
+    /// distorted Repeaters are charged to that Repeater's allowance, or [`with_repeaters_charged`]
+    /// is evaluating an object, which charges every distorted Repeater in it.
     static IN_REPEATER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -195,8 +197,8 @@ fn is_distorted_repeater(n: &Node) -> bool {
 
 /// Export warning when a writer expands a distorted Repeater that baking left live
 /// ([`holds_distorted_repeater`]).
-pub const REPEATER_UNDISTORTED: &str =
-    "a distorted Repeater was written without its boundary's distortion and any geometry effects or color adjustments of its own";
+pub const REPEATER_UNDISTORTED: &str = "a distorted Repeater was written without its boundary's distortion and any geometry effects or color \
+     adjustments of its own; geometry and Pathfinder effects of the groups, layers and live objects around it can be missing too";
 
 /// The parts of evaluated art that a writer writes besides its shown objects
 /// ([`holds_distorted_repeater`]). By default it writes all but hidden objects.
@@ -543,6 +545,44 @@ fn charged_to_repeaters(bake: impl FnOnce() -> Option<Node>) -> Option<Node> {
     baked.and_then(|(m, _)| m)
 }
 
+/// `evaluate`, which gives the art of `n` with live objects in it expanded, run with the distorted
+/// Repeaters it expands charged to [`REPEATER_LEFT`]. `Err` when they do not fit there; `n` then
+/// stays as it is, and a writer finds the Repeater in it ([`holds_distorted_repeater`]). Nothing is
+/// charged for an `n` in which a writer finds none, or when `evaluate` gives no art.
+fn with_repeaters_charged(d: &Document, n: &Node, evaluate: impl FnOnce() -> Option<Node>) -> Result<Option<Node>, RepeaterRefused> {
+    let shown = WrittenArt { hidden: false, clear: false, masks: false, nested: true };
+    if IN_REPEATER.with(|c| c.get()) || UNWRITTEN.with(|c| c.get()) || !holds_distorted_repeater(d, n, shown) {
+        return Ok(evaluate());
+    }
+    let _budget = RepeaterBudget::enter();
+    let mut left = REPEATER_LEFT.with(std::cell::Cell::get).unwrap_or_default();
+    let _inside = InRepeater::enter();
+    let art = vectorcraft_doc::live::with_distorted_repeater_work(&mut left, unwritten, evaluate);
+    if !matches!(art, Some(None)) {
+        REPEATER_LEFT.with(|c| c.set(Some(left)));
+    }
+    art.ok_or(RepeaterRefused)
+}
+
+/// The distorted Repeaters in an object do not fit in [`REPEATER_LEFT`].
+struct RepeaterRefused;
+
+/// Leaves nothing in [`REPEATER_LEFT`] until it is dropped, so that the distorted Repeaters in an
+/// object that stays as it is ([`RepeaterRefused`]) stay live too.
+struct NoRepeaters(Option<usize>);
+
+impl NoRepeaters {
+    fn enter() -> Self {
+        Self(REPEATER_LEFT.with(|c| c.replace(Some(0))))
+    }
+}
+
+impl Drop for NoRepeaters {
+    fn drop(&mut self) {
+        REPEATER_LEFT.with(|c| c.set(self.0));
+    }
+}
+
 /// `f` run for an object one level deeper ([`LEVEL`]) than the one being baked.
 fn one_deeper<T>(f: impl FnOnce() -> T) -> T {
     LEVEL.with(|c| c.set(c.get() + 1));
@@ -836,7 +876,7 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
             }
             NESTED_NODES.with(|c| c.set(spent));
         }
-        let Some(m) = reshape(Some(d), n, symbol.as_ref()) else {
+        let Ok(Some(m)) = with_repeaters_charged(d, n, || reshape(Some(d), n, symbol.as_ref())) else {
             if nested {
                 NESTED_NODES.with(|c| c.set(before));
             }
@@ -892,14 +932,13 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
     }
     // Groups and layers: Pathfinder, geometry effects and their own fills and strokes (type that
     // Transform effects only move stays type). The new pieces (results, outlines, copies, the
-    // fills' and strokes' art) get ids of their own.
-    let (keeping_type, incomplete) = crate::trial_effects(|| container_keeping_type(d, n));
-    if incomplete && keeping_type.is_some() {
-        crate::note_incomplete_effect();
-    }
-    if let Some(m) = keeping_type.or_else(|| evaluate_container(Some(d), n)) {
-        return Some(bake_pieces(d, m));
-    }
+    // fills' and strokes' art) get ids of their own. A group or layer whose distorted Repeaters
+    // do not fit in what the export may generate keeps its effects, and those Repeaters stay live.
+    let _kept_live = match evaluated_container(d, n) {
+        Ok(Some(m)) => return Some(bake_pieces(d, m)),
+        Ok(None) => None,
+        Err(RepeaterRefused) => Some(NoRepeaters::enter()),
+    };
     if let Some(m) = bake_distorted_repeater(d, n) {
         return Some(m);
     }
@@ -943,6 +982,28 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
         return Some(m);
     }
     bake_leaf(d, n)
+}
+
+/// Group or layer `n` as plain art, with the type that its Transform effects only move kept as type
+/// ([`container_keeping_type`], [`evaluate_container`]). Its geometry and Pathfinder effects take the
+/// distorted Repeaters in it into that art, so these are charged ([`with_repeaters_charged`]). Fills
+/// and strokes of its own alone leave them live.
+fn evaluated_container(d: &Document, n: &Node) -> Result<Option<Node>, RepeaterRefused> {
+    let keeping_type = || {
+        let (art, incomplete) = crate::trial_effects(|| container_keeping_type(d, n));
+        if incomplete && art.is_some() {
+            crate::note_incomplete_effect();
+        }
+        art
+    };
+    let container = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
+    if !container || !(has_pathfinder(n) || has_geometry(&n.appearance.effects)) {
+        return Ok(keeping_type().or_else(|| evaluate_container(Some(d), n)));
+    }
+    if let Some(art) = with_repeaters_charged(d, n, keeping_type)? {
+        return Ok(Some(art));
+    }
+    with_repeaters_charged(d, n, || evaluate_container(Some(d), n))
 }
 
 /// Clip group or clipping layer `n` whose clipping path is type with geometry effects (its own, its

@@ -708,6 +708,9 @@ pub fn expand_live_with(n: &Node, outline: Outliner) -> Vec<Node> {
 
 /// [`expand_live_with`] with everything an envelope can ask of the crates above (see [`Hooks`]).
 pub fn expand_live_hooks(n: &Node, hooks: Hooks) -> Vec<Node> {
+    if let Some(art) = RepeaterWork::charged(n, || expand_live_hooks(n, hooks)) {
+        return art;
+    }
     let _generating = Generating::enter();
     let reserve = |nodes| hooks.reserve.is_none_or(|charge| charge(nodes));
     if !reserve(0) {
@@ -927,6 +930,7 @@ fn expand_deep_drawing(n: &Node, hooks: Hooks, keep_mounted: bool) -> Node {
     if hooks.skips(n) {
         return n.clone();
     }
+    let _charging = RepeaterCharging::enter(n);
     let _generating = Generating::enter();
     if keep_mounted
         && let NodeKind::PlacedDocument(p) = &n.kind
@@ -1064,6 +1068,118 @@ impl Drop for PlacementBudget {
     fn drop(&mut self) {
         PLACEMENT_BUDGET.set(self.0);
     }
+}
+
+std::thread_local! {
+    /// What the distorted Repeaters that live evaluation expands on this thread may still generate
+    /// ([`with_distorted_repeater_work`]); `None` outside such a run and while it expands one of them.
+    static REPEATER_WORK: std::cell::Cell<Option<RepeaterWork>> = const { std::cell::Cell::new(None) };
+}
+
+#[derive(Clone, Copy)]
+struct RepeaterWork {
+    left: usize,
+    refused: bool,
+    /// Whether the caller leaves an object and everything in it out, so nothing in it is charged.
+    left_out: fn(&Node) -> bool,
+    charging: Charging,
+}
+
+/// The live objects that a [`with_distorted_repeater_work`] charges.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Charging {
+    /// Distorted Repeaters.
+    Repeaters,
+    /// All of them, in the copies of a distorted Repeater.
+    All,
+    /// None of them, in an object that is left out.
+    Nothing,
+}
+
+/// Puts [`REPEATER_WORK`] back when it is dropped.
+struct RestoreRepeaterWork(Option<RepeaterWork>);
+
+impl Drop for RestoreRepeaterWork {
+    fn drop(&mut self) {
+        REPEATER_WORK.set(self.0);
+    }
+}
+
+fn is_distorted_repeater(n: &Node) -> bool {
+    matches!(&n.kind, NodeKind::Repeat(r) if r.distorted())
+}
+
+impl RepeaterWork {
+    /// `expand`, the expansion of live object `n`, charged to the running
+    /// [`with_distorted_repeater_work`]. Empty when it does not fit. `None`, with nothing expanded,
+    /// for an object that is not charged and outside such a run.
+    fn charged(n: &Node, expand: impl FnOnce() -> Vec<Node>) -> Option<Vec<Node>> {
+        let work = REPEATER_WORK.get()?;
+        let charges = match work.charging {
+            Charging::Repeaters => is_distorted_repeater(n),
+            Charging::All => is_drawn_live(n),
+            Charging::Nothing => false,
+        };
+        if !charges {
+            return None;
+        }
+        if work.refused {
+            return Some(vec![]);
+        }
+        let mut restore = RestoreRepeaterWork(REPEATER_WORK.replace(None));
+        let mut left = work.left;
+        let art = with_placement_work(&mut left, || {
+            let art = expand();
+            let used = art.iter().map(Node::count_with_masks).sum();
+            (art, used)
+        });
+        // A placement limit around the evaluation takes the same objects.
+        PlacementBudget::charge_generated(work.left - left);
+        restore.0 = Some(RepeaterWork { left, refused: art.is_none(), ..work });
+        Some(art.map_or_else(Vec::new, |(art, _)| art))
+    }
+}
+
+/// What the running [`with_distorted_repeater_work`] charges for `n` and the objects in it, until it
+/// is dropped: holds what was charged around `n`.
+struct RepeaterCharging(Option<Charging>);
+
+impl RepeaterCharging {
+    fn enter(n: &Node) -> Self {
+        let Some(work) = REPEATER_WORK.get() else { return Self(None) };
+        let charging = if (work.left_out)(n) {
+            Charging::Nothing
+        } else if work.charging == Charging::Repeaters && is_distorted_repeater(n) {
+            Charging::All
+        } else {
+            work.charging
+        };
+        REPEATER_WORK.set(Some(RepeaterWork { charging, ..work }));
+        Self(Some(work.charging))
+    }
+}
+
+impl Drop for RepeaterCharging {
+    fn drop(&mut self) {
+        if let Some(charging) = self.0
+            && let Some(work) = REPEATER_WORK.get()
+        {
+            REPEATER_WORK.set(Some(RepeaterWork { charging, ..work }));
+        }
+    }
+}
+
+/// Run `evaluate` with the objects that live evaluation makes for the distorted Repeaters in it, the
+/// live objects in their copies included, charged to `left`. Other live objects are not charged, and
+/// neither is anything in an object that `left_out` tells. `None` when a Repeater does not fit; the
+/// ones after it are then not expanded. What was generated until then stays charged.
+pub fn with_distorted_repeater_work<T>(left: &mut usize, left_out: fn(&Node) -> bool, evaluate: impl FnOnce() -> T) -> Option<T> {
+    let work = RepeaterWork { left: *left, refused: false, left_out, charging: Charging::Repeaters };
+    let _restore = RestoreRepeaterWork(REPEATER_WORK.replace(Some(work)));
+    let out = evaluate();
+    let work = REPEATER_WORK.get()?;
+    *left = work.left;
+    (!work.refused).then_some(out)
 }
 
 /// Reserve the nodes a live-expansion hook will generate before it allocates them.

@@ -1858,6 +1858,124 @@ fn distorted_repeaters_with_effects_of_their_own_share_the_allowance() {
     }
 }
 
+/// Distorted Repeater `id + 1`, wrapped by `wrap` into object `id` with an effect of its own.
+type Wrap = fn(u64) -> Node;
+
+/// The objects that a group, a layer, a Pathfinder group and a Grid Repeat take a distorted Repeater
+/// into with an effect of their own.
+fn holders() -> [(&'static str, Wrap); 4] {
+    fn with(mut n: Node, effect: Effect) -> Node {
+        n.appearance.effects.push(effect);
+        n
+    }
+    fn moved(n: Node) -> Node {
+        with(n, fx("distort.transform", json!({"moveV": 5})))
+    }
+    fn group(id: u64) -> Node {
+        Node::group(NodeId(id), vec![Arc::new(distorted_repeater(id + 1))])
+    }
+    [
+        ("a group", |id| moved(group(id))),
+        ("a layer", |id| {
+            let mut n = Node::layer(NodeId(id), "Copies", vectorcraft_doc::LayerColor::Preset(0));
+            n.children_mut().unwrap().push(Arc::new(distorted_repeater(id + 1)));
+            moved(n)
+        }),
+        ("a Pathfinder group", |id| with(group(id), fx("pathfinder.add", json!({})))),
+        ("a Grid Repeat", |id| moved(Node { id: NodeId(id), ..grid(distorted_repeater(id + 1)) })),
+    ]
+}
+
+/// What baking `n` takes from the objects that distorted Repeaters may generate.
+fn repeater_cost(d: &Document, n: &Node) -> usize {
+    let _budget = RepeaterBudget::enter();
+    let before = REPEATER_LEFT.with(std::cell::Cell::get).unwrap();
+    assert!(bake_object(&mut d.clone(), n).is_some());
+    before - REPEATER_LEFT.with(std::cell::Cell::get).unwrap()
+}
+
+/// Whether `n` is a distorted Repeater or holds one.
+fn holds_live(n: &Node) -> bool {
+    let mut live = false;
+    n.walk(&mut |c| live |= is_distorted_repeater(c));
+    if let NodeKind::Repeat(r) = &n.kind {
+        live |= r.repeated().iter().any(|c| holds_live(c));
+    }
+    live
+}
+
+/// The distorted Repeaters that the effect of a group, layer or live object takes into its art share
+/// the objects of the export: with room for one, the second object keeps its effect and its Repeater,
+/// which a writer then finds.
+#[test]
+fn distorted_repeaters_under_an_effect_share_the_allowance() {
+    for (what, wrap) in holders() {
+        let mut d = doc_with(wrap(900));
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 1, wrap(910)).unwrap();
+        let cost = repeater_cost(&d, &wrap(900));
+        assert!(cost > 0, "{what}");
+        let out = with_repeater_allowance(cost, || bake(&d, None)).unwrap();
+        let [first, second] = [900, 910].map(|id| out.node(NodeId(id)).unwrap());
+        assert!(!holds_live(first) && first.appearance.effects.is_empty(), "{what}: {first:?}");
+        assert!(holds_live(second) && second.appearance.effects.len() == 1, "{what}: {second:?}");
+        assert!(found(&out, second), "{what}: a writer finds the Repeater");
+        let out = with_repeater_allowance(2 * cost, || bake(&d, None)).unwrap();
+        assert!(!holds_live(out.node(NodeId(910)).unwrap()), "{what}: both fit");
+    }
+}
+
+/// A Repeater takes as much of the allowance in a group with an effect as it takes on its own, so an
+/// export that has room for it writes it either way.
+#[test]
+fn a_distorted_repeater_costs_the_same_under_a_group_effect() {
+    let d = Document::new(400.0, 400.0);
+    let (_, group) = holders()[0];
+    let (alone, grouped) = (repeater_cost(&d, &distorted_repeater(901)), repeater_cost(&d, &group(900)));
+    assert!(grouped > 0 && grouped <= alone, "{grouped} in the group, {alone} on its own");
+}
+
+/// A group that keeps its effect leaves the allowance to the Repeaters after it, and one of its
+/// Repeaters that would fit alone stays live with the other.
+#[test]
+fn a_group_whose_repeaters_do_not_fit_leaves_room_for_the_next() {
+    let (_, wrap) = holders()[0];
+    let d = Document::new(400.0, 400.0);
+    let cost = repeater_cost(&d, &wrap(900));
+    // Its first Repeater fits in what is left and its second one does not.
+    let mut two = wrap(900);
+    two.children_mut().unwrap().push(Arc::new(distorted_repeater(905)));
+    let mut d = doc_with(two);
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 1, wrap(910)).unwrap();
+    let budget = RepeaterBudget::enter();
+    REPEATER_LEFT.with(|c| c.set(Some(2 * cost - 1)));
+    let node = d.node(NodeId(900)).unwrap().clone();
+    let kept = bake_object(&mut d.clone(), &node).unwrap_or(node);
+    let live = kept.children().unwrap().iter().map(|c| is_distorted_repeater(c)).collect::<Vec<_>>();
+    assert_eq!(live, [true, true]);
+    assert_eq!(REPEATER_LEFT.with(std::cell::Cell::get), Some(cost - 1), "only the Repeater that was expanded is charged");
+    assert!(!IN_REPEATER.with(std::cell::Cell::get));
+    drop(budget);
+}
+
+/// Only distorted Repeaters that the export writes take from their allowance: other live objects in a
+/// group with an effect do not, and neither does a hidden Repeater there.
+#[test]
+fn other_art_under_a_group_effect_costs_nothing() {
+    let square = Node::path(NodeId(950), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+    let mut plain = Node::group(NodeId(900), vec![Arc::new(grid(square))]);
+    plain.appearance.effects.push(fx("distort.transform", json!({"moveV": 5})));
+    assert_eq!(repeater_cost(&Document::new(400.0, 400.0), &plain), 0);
+    let mut group = plain;
+    group.children_mut().unwrap().push(Arc::new(distorted_repeater(970)));
+    let cost = repeater_cost(&Document::new(400.0, 400.0), &group);
+    assert!(cost > 0);
+    group.children_mut().unwrap().insert(0, Arc::new(Node { visible: false, ..distorted_repeater(960) }));
+    let out = with_repeater_allowance(cost, || bake(&doc_with(group), Some((true, u64::MAX, WrittenLayers::default())))).unwrap();
+    assert!(out.node(NodeId(900)).unwrap().appearance.effects.is_empty(), "the group's effect is applied");
+}
+
 /// `n` in an envelope, with or without Distort Pattern Fills.
 fn envelope(n: Node, distort_pattern_fills: bool) -> Node {
     Node::new(
