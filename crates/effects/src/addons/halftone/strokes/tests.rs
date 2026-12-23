@@ -31,7 +31,15 @@ fn group(id: u64, children: Vec<Node>) -> Node {
     Node::group(NodeId(id), children.into_iter().map(Arc::new).collect())
 }
 
-const RULES: Rules = Rules { below: true, fills_clips: false, dot_reach: 0.0, shadows: false, whole: &|_| true, brush_reach: &|_| 0.0 };
+const RULES: Rules = Rules {
+    below: true,
+    fills_clips: false,
+    dot_reach: 0.0,
+    shadows: false,
+    whole: &|_| true,
+    brush_reach: &|_, _| 0.0,
+    symbol_brush_reach: |_, _, _| 0.0,
+};
 
 fn apart(nodes: Vec<Node>) -> Unstroked {
     without_white_strokes(&Document::new(100.0, 100.0), nodes, &RULES)
@@ -715,7 +723,7 @@ fn a_brushed_stroke_can_cover_a_white_stroke_past_its_nominal_line() {
     brush.brush = Some("Wide".into());
     let under = leaf(5, 0.0, vec![fill(BLACK), stroke(WHITE)]);
     let over = leaf(6, 29.0, vec![AppearanceItem::Stroke(brush)]);
-    let rules = Rules { brush_reach: &|_| 12.0, ..RULES };
+    let rules = Rules { brush_reach: &|_, _| 12.0, ..RULES };
     let out = without_white_strokes(&Document::new(100.0, 100.0), vec![under, over], &rules);
     assert_eq!((out.below.len(), out.above.len()), (1, 1));
     assert_samples_through(&out);
@@ -729,7 +737,7 @@ fn a_kept_brushed_stroke_is_cut_past_its_nominal_line() {
     brush.brush = Some("Wide".into());
     let under = leaf(5, 0.0, vec![fill(BLACK), AppearanceItem::Stroke(brush)]);
     let over = leaf(6, 50.0, vec![fill(BLACK)]);
-    let rules = Rules { brush_reach: &|_| 40.0, ..RULES };
+    let rules = Rules { brush_reach: &|_, _| 40.0, ..RULES };
     let out = without_white_strokes(&Document::new(100.0, 100.0), vec![under, over], &rules);
     assert_eq!((out.below.len(), out.above.len()), (0, 1));
     assert!(shows(&out.above[0], (48.0, 10.0)) && !shows(&out.above[0], (51.0, 10.0)));

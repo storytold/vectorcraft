@@ -2194,6 +2194,39 @@ fn source_sans_with_cmap(family: &str, postscript: &str, cmap: Option<&write_fon
     Some(builder.build())
 }
 
+/// The family of the font [`wedge_type`] is set in.
+const WEDGE_FAMILY: &str = "Miter Wedge Sans";
+
+/// Point type at `origin` that shows one glyph 100 pt in size, a wedge that points right, with its
+/// layout bounds kept: the glyph starts at `origin`, and its tip, 70 pt right of it and 10 pt above
+/// the baseline, ends its advance. A mitered stroke of weight `w` in `style` paints a spike 3.5 `w`
+/// long past the tip. The font, which maps only V, goes into [`crate::FontDb::global`]. `None` when
+/// it can't be built.
+pub fn wedge_type(origin: craft_geom::Point, style: vectorcraft_doc::CharStyle) -> Option<vectorcraft_doc::TextObject> {
+    static ADDED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let added = *ADDED.get_or_init(|| {
+        let mut outline = kurbo::BezPath::new();
+        outline.move_to((0.0, 0.0));
+        outline.line_to((700.0, 100.0));
+        outline.line_to((0.0, 200.0));
+        outline.close_path();
+        let info = crate::FileFontInfo {
+            family: WEDGE_FAMILY.into(),
+            style: "Regular".into(),
+            postscript: "MiterWedgeSans-Regular".into(),
+            ascent: 800.0,
+            descent: -200.0,
+            ..Default::default()
+        };
+        let font = crate::build_file_font(&info, &[crate::FileGlyph { ch: 'V', outline, advance: 700.0 }]);
+        font.is_some_and(|f| crate::FontDb::global().add_font(f) > 0)
+    });
+    let style = vectorcraft_doc::CharStyle { font_family: WEDGE_FAMILY.into(), size: 100.0, ..style };
+    let mut t = vectorcraft_doc::TextObject::point(origin, "V", style);
+    t.cached_bounds = Some(crate::layout(crate::FontDb::global(), &t).bounds);
+    added.then_some(t)
+}
+
 /// The family of [`tall_ideograph_font`].
 pub const TALL_IDEOGRAPH_FAMILY: &str = "Tall Ideograph Sans";
 

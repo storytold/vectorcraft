@@ -931,7 +931,7 @@ fn tile_holds_art(def: &PatternDef, doc: &Document) -> bool {
         return false;
     }
     let symbols = doc.symbol_boxes();
-    let symbol_brushes = doc.symbol_boxes().with_brush_art();
+    let symbol_brushes = doc.symbol_boxes().with_brush_art(vectorcraft_brush::instance_reach);
     let check = TileCheck { doc, symbols: &symbols, symbol_brushes: &symbol_brushes, room: t.inflate(1e-6, 1e-6), brushes: OnceCell::new() };
     let mut left = MAX_TILE_CHECKS;
     def.art.iter().any(|n| n.visual_bounds_with(&symbols).is_some()) && def.art.iter().all(|n| check.holds(n, &mut left, 0))
@@ -961,7 +961,7 @@ impl TileCheck<'_, '_> {
             NodeKind::Group { children, clip } | NodeKind::Layer { children, clip, .. } => {
                 // The clip keeps the other members within the clipping path.
                 let drawn = if *clip { children.get(..1).unwrap_or_default() } else { &children[..] };
-                fits(vectorcraft_brush::reach(n)) && drawn.iter().filter(|c| !c.is_guide()).all(|c| self.holds(c, left, nest))
+                fits(vectorcraft_brush::reach(self.symbols, n)) && drawn.iter().filter(|c| !c.is_guide()).all(|c| self.holds(c, left, nest))
             }
             NodeKind::SymbolInstance { symbol, xf } => {
                 let Some(sym) = self.doc.symbols.iter().find(|s| &s.name == symbol) else { return fits(0.0) };
@@ -992,7 +992,8 @@ impl TileCheck<'_, '_> {
                 })
             }
             _ => {
-                if !fits(vectorcraft_brush::reach_within(n)) || !n.visual_bounds_with(self.symbol_brushes).is_some_and(|b| self.room.contains_rect(b))
+                if !fits(vectorcraft_brush::reach_within(self.symbols, n))
+                    || !n.visual_bounds_with(self.symbol_brushes).is_some_and(|b| self.room.contains_rect(b))
                 {
                     return false;
                 }
@@ -1098,6 +1099,27 @@ mod tests {
         assert_eq!(defs.find(&white, None), Some(2));
         defs.truncate(0);
         assert!(defs.list.is_empty() && defs.names.is_empty() && defs.ramps.is_empty());
+    }
+
+    /// A group with a brushed stroke of its own stays within the tile only when the room its brush
+    /// takes does: the 100 pt it has to each side hold a 3 pt nib, and not a 300 pt one.
+    #[test]
+    fn a_tile_holds_a_group_only_when_the_room_for_its_brush_fits() {
+        for (size, holds) in [(3.0, true), (300.0, false)] {
+            let mut d = Document::new(200.0, 200.0);
+            let nib = vectorcraft_brush::Calligraphic { size, ..Default::default() };
+            let brush = vectorcraft_brush::Brush { name: "Nib".into(), kind: vectorcraft_brush::BrushKind::Calligraphic(nib) };
+            vectorcraft_brush::store(&mut d, &[brush]);
+            let square = craft_geom::shapes::rectangle(Rect::new(100.0, 100.0, 110.0, 110.0));
+            let look = vectorcraft_doc::Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+            let member = Node::path(d.alloc_id(), square, look);
+            let mut group = Node::group(d.alloc_id(), vec![std::sync::Arc::new(member)]);
+            group.appearance = vectorcraft_doc::Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0).into();
+            group.appearance.stroke_mut().unwrap().brush = Some("Nib".into());
+            let mut def = PatternDef::new("Tile", vec![std::sync::Arc::new(group)]);
+            def.tile = Rect::new(0.0, 0.0, 210.0, 210.0);
+            assert_eq!(tile_holds_art(&def, &d), holds, "a {size} pt nib");
+        }
     }
 
     /// A pattern's definition is found by its name.

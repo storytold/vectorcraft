@@ -317,9 +317,15 @@ fn an_instance_whose_brush_art_reaches_the_page_is_written() {
 #[test]
 fn an_instance_whose_character_strokes_reach_the_page_is_written() {
     // Type with 2 pt character strokes, scaled 10 times by its instance: the strokes draw 10 pt
-    // past the glyphs. The type's box ends 6 pt left of the page.
+    // past the glyphs. Their joins are round, as a miter could draw farther. The type's box ends
+    // 6 pt left of the page.
     let mut d = doc(200.0, 100.0);
-    let style = vectorcraft_doc::CharStyle { stroke: Paint::solid(Color::BLACK), stroke_width: 2.0, ..Default::default() };
+    let style = vectorcraft_doc::CharStyle {
+        stroke: Paint::solid(Color::BLACK),
+        stroke_width: 2.0,
+        stroke_join: vectorcraft_doc::LineJoin::Round,
+        ..Default::default()
+    };
     let text = Node::new(NodeId(0), NodeKind::Text(Box::new(vectorcraft_doc::TextObject::point(Point::ZERO, "I", style))));
     d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Type".into(), art: Arc::new(text) });
     let right = d.symbol_boxes().art_bounds("Type").unwrap().x1;
@@ -332,14 +338,38 @@ fn an_instance_whose_character_strokes_reach_the_page_is_written() {
     }
 }
 
+/// A line 40 pt left of the page with a 1 pt stroke that a 100 pt round nib paints is written with
+/// the nib's art, 10 pt of which is on the page: on its own and as a symbol's art. 60 pt left of
+/// the page, where the nib does not reach it, the line is left out.
+#[test]
+fn a_path_whose_wide_nib_reaches_the_page_is_written() {
+    for (x, written) in [(-40.0, true), (-60.0, false)] {
+        for instanced in [false, true] {
+            let mut d = doc_with_nib(100.0);
+            let mut n = nib_line(x, true);
+            if instanced {
+                d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Nib".into(), art: Arc::new(n) });
+                n = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Nib".into(), xf: Affine::IDENTITY });
+            }
+            add(&mut d, n);
+            assert_eq!(!leaves(&roundtrip(&d)).is_empty(), written, "x {x}, instance {instanced}");
+        }
+    }
+}
+
 /// A 200 × 100 pt document whose 3 pt. Round brush paints a 20 pt round nib.
 fn doc_with_wide_nib() -> Document {
+    doc_with_nib(20.0)
+}
+
+/// A 200 × 100 pt document whose 3 pt. Round brush paints a round nib `size` pt wide.
+fn doc_with_nib(size: f64) -> Document {
     let mut d = doc(200.0, 100.0);
     let mut lib = vectorcraft_brush::library(&d);
     let Some(vectorcraft_brush::BrushKind::Calligraphic(c)) = lib.iter_mut().find(|b| b.name == "3 pt. Round").map(|b| &mut b.kind) else {
         panic!("the 3 pt. Round brush")
     };
-    c.size = 20.0;
+    c.size = size;
     vectorcraft_brush::store(&mut d, &lib);
     d
 }

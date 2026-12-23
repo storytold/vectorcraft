@@ -4324,7 +4324,7 @@ fn lookup_prepares_only_requested_mounted_brushes() {
     let mut source = doc.clone();
     let mut small = calli(0.0, 100.0, 10.0);
     small.name = "Pen".into();
-    let mut large = calli(0.0, 100.0, 20.0);
+    let mut large = calli(0.0, 100.0, 100.0);
     large.name = "Pen".into();
     let mut unrelated = calli(0.0, 100.0, 30.0);
     unrelated.name = "Pen 2".into();
@@ -4363,6 +4363,10 @@ fn lookup_prepares_only_requested_mounted_brushes() {
     assert_eq!(brush.kind, large.kind);
     assert!(Arc::ptr_eq(&brush, &lookup.stroke(&doc, &stroke).unwrap()));
     assert_eq!(lookup.mounted.borrow()["lookup-mask"].len(), 1, "only the requested brush is retained");
+    let mut n = Node::path(NodeId(9), craft_geom::PathData::from_bezpath(&line(0.0, 0.0, 200.0, 0.0)), Appearance::default());
+    n.appearance.items = vec![vectorcraft_doc::AppearanceItem::Stroke(stroke.clone())];
+    let room = reach(&doc.symbol_boxes(), &n);
+    assert!((50.0..100.0).contains(&room), "the room of the placed document's 100 pt nib, not {room}");
 
     stroke.brush = Some("Missing".into());
     assert!(lookup.stroke(&doc, &stroke).is_none(), "a missing linked brush cannot fall back to the host");
@@ -4414,6 +4418,270 @@ fn hue_shift_turns_the_shown_hue_under_a_wide_working_space() {
         let got = n.appearance.fill_paint().color().unwrap().to_rgb();
         assert!((0..3).all(|i| (got[i] - want[i]).abs() < 1.0 / 255.0), "{got:?}, not {want:?}");
     });
+}
+
+/// A document whose only brush is `brush`, named "Reach", and a path along `bp` with a 1 pt stroke it
+/// paints.
+fn reach_scene(mut brush: Brush, bp: &BezPath) -> (Document, Node) {
+    brush.name = "Reach".into();
+    let mut d = Document::new(100.0, 100.0);
+    store(&mut d, &[brush]);
+    let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    appearance.stroke_mut().unwrap().brush = Some("Reach".into());
+    (d, Node::path(NodeId(7), craft_geom::PathData::from_bezpath(bp), appearance))
+}
+
+/// How far the brush art of `n`'s stroke paints past the box of its path.
+fn painted_past(d: &Document, n: &Node) -> f64 {
+    let art = stroke_pieces(d, &library(d)[0], &node_bezpath(n).unwrap(), n.appearance.stroke().unwrap());
+    let (art, path) = (pieces_bounds(&art).unwrap(), n.geometric_bounds().unwrap());
+    [path.x0 - art.x0, path.y0 - art.y0, art.x1 - path.x1, art.y1 - path.y1].into_iter().fold(0.0, f64::max)
+}
+
+/// The room left for brush art holds what each kind of brush paints past a path with a 1 pt stroke,
+/// farther than the 24 pt every brush is given.
+#[test]
+fn reach_holds_the_art_a_wide_brush_paints() {
+    let straight = line(0.0, 0.0, 200.0, 0.0);
+    let mut varied = calli(0.0, 100.0, 100.0);
+    let BrushKind::Calligraphic(c) = &mut varied.kind else { panic!("calligraphic brush") };
+    c.variation = [0.0, 0.0, 20.0];
+    let mut scattered = scatter_brush(100.0);
+    let BrushKind::Scatter(s) = &mut scattered.kind else { panic!("scatter brush") };
+    s.scatter = (1000.0, 1000.0);
+    let mut pattern = pattern_brush(PatternFit::Stretch, false);
+    let BrushKind::Pattern(p) = &mut pattern.kind else { panic!("pattern brush") };
+    p.side = rect_art(10.0, 100.0);
+    let mut corners = pattern_brush(PatternFit::Stretch, true);
+    let BrushKind::Pattern(p) = &mut corners.kind else { panic!("pattern brush") };
+    p.outer_corner = Some(rect_art(100.0, 100.0));
+    p.inner_corner = Some(rect_art(100.0, 100.0));
+    let mut bend = line(0.0, 0.0, 200.0, 0.0);
+    bend.line_to((200.0, 200.0));
+    let bristle = Bristle { size: 100.0, density: 100.0, ..Default::default() };
+    let cases = [
+        ("a 100 pt nib", calli(0.0, 100.0, 100.0), &straight),
+        ("a nib of 80 to 120 pt", varied, &straight),
+        ("art 100 pt high", art_brush(rect_art(10.0, 100.0), ArtScale::Stretch), &straight),
+        ("art stretched 20 times in proportion", art_brush(rect_art(10.0, 4.0), ArtScale::Proportional), &straight),
+        ("copies 40 pt off the path", scattered, &straight),
+        ("a side tile 100 pt high", pattern, &straight),
+        ("corner tiles 100 pt wide", corners, &bend),
+        ("a 100 pt bristle brush", Brush { name: "b".into(), kind: BrushKind::Bristle(bristle) }, &straight),
+    ];
+    for (what, brush, bp) in cases {
+        let (d, n) = reach_scene(brush, bp);
+        let (painted, room) = (painted_past(&d, &n), reach(&d.symbol_boxes(), &n));
+        assert!(painted > 24.0, "{what}: the art is {painted} pt past the path");
+        assert!(room >= painted, "{what}: {room} pt of room, {painted} pt painted");
+        assert!(room < 1000.0, "{what}: {room} pt of room");
+    }
+}
+
+/// Automatic corner tiles run to the diagonal of a sharp corner, inside the room left for them.
+#[test]
+fn reach_holds_automatic_corners_at_a_sharp_turn() {
+    let mut bp = line(0.0, 0.0, 300.0, 0.0);
+    bp.line_to((0.0, 60.0));
+    for source in AUTO {
+        let (d, n) = reach_scene(auto_corner_brush(Some(source), Some(source)), &bp);
+        let (painted, room) = (painted_past(&d, &n), reach(&d.symbol_boxes(), &n));
+        assert!(room >= painted, "{source:?}: {room} pt of room, {painted} pt painted");
+    }
+}
+
+/// `b` with a side tile 210 pt long that repeats every 10 pt: it runs 100 pt past both ends of its
+/// frame.
+fn past_its_frame(mut b: Brush) -> Brush {
+    let BrushKind::Pattern(p) = &mut b.kind else { panic!("pattern brush") };
+    (p.side, p.side_frame) = (rect_art(210.0, 10.0), Some(Rect::new(100.0, -5.0, 110.0, 5.0)));
+    b
+}
+
+/// Art past the frame of a tile, and the strokes past the ends of an art brush's art, keep their
+/// length along the path where the art bends or a profile varies its width, however small the brush
+/// is drawn. The room holds them.
+#[test]
+fn reach_holds_what_small_art_paints_past_its_frame() {
+    let straight = line(0.0, 0.0, 200.0, 0.0);
+    // Level at both ends.
+    let mut curve = BezPath::new();
+    curve.move_to((0.0, 0.0));
+    curve.curve_to((50.0, 0.0), (150.0, 40.0), (200.0, 40.0));
+    let tiles = past_its_frame(scaled_pattern(PatternFit::Stretch, false, 10.0, None, None));
+    // A 60 pt stroke, 30 pt past each end of the art.
+    let stroked = |scale| {
+        let mut art = rect_art(10.0, 4.0);
+        art.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 60.0).into();
+        art.appearance.stroke_mut().unwrap().join = vectorcraft_doc::LineJoin::Round;
+        let mut b = art_brush(art, scale);
+        let BrushKind::Art(a) = &mut b.kind else { panic!("art brush") };
+        a.width = 1.0;
+        b
+    };
+    let cases = [
+        ("tiles on a curve", tiles.clone(), &curve, false),
+        ("tiles with a width profile", tiles, &straight, true),
+        ("stroked art", stroked(ArtScale::Stretch), &straight, true),
+        ("stroked art in proportion", stroked(ArtScale::Proportional), &straight, true),
+    ];
+    for (what, brush, bp, profiled) in cases {
+        let (d, mut n) = reach_scene(brush, bp);
+        if profiled {
+            let profile = vectorcraft_doc::WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 0.5, 0.5)] };
+            n.appearance.stroke_mut().unwrap().set_width_profile(Some(profile));
+        }
+        let (painted, room) = (painted_past(&d, &n), reach(&d.symbol_boxes(), &n));
+        assert!(painted > 24.0, "{what}: the art is {painted} pt past the path");
+        assert!(room >= painted, "{what}: {room} pt of room, {painted} pt painted");
+        assert!(room < 1000.0, "{what}: {room} pt of room");
+    }
+}
+
+/// An automatic corner stretches what its side tile draws past its frame with the tile, most of all
+/// in a centered one, where that runs far past the ends of short arms.
+#[test]
+fn reach_holds_automatic_corners_of_a_tile_larger_than_its_frame() {
+    // The diagonal of this turn is 49.5 pt ahead of the corner, just inside the 50 pt arms.
+    let mut bp = line(0.0, 0.0, 50.0, 0.0);
+    bp.line_to((1.0, 10.0));
+    for source in AUTO {
+        let (d, n) = reach_scene(past_its_frame(auto_corner_brush(Some(source), Some(source))), &bp);
+        let (painted, room) = (painted_past(&d, &n), reach(&d.symbol_boxes(), &n));
+        assert!(source != CornerSource::AutoCentered || painted > 1900.0, "{source:?}: the art is {painted} pt past the path");
+        assert!(room >= painted, "{source:?}: {room} pt of room, {painted} pt painted");
+    }
+}
+
+/// Art and tiles that follow the stroke's width profile are given the room of its widest point, and
+/// corner tiles the room of the shift that a profile wider on one side gives them.
+#[test]
+fn reach_holds_the_art_a_width_profile_widens() {
+    let straight = line(0.0, 0.0, 200.0, 0.0);
+    let mut turn = line(0.0, 0.0, 300.0, 0.0);
+    turn.line_to((0.0, 60.0));
+    let high = |mut brush: Brush| {
+        let BrushKind::Pattern(p) = &mut brush.kind else { panic!("pattern brush") };
+        p.side = rect_art(10.0, 40.0);
+        brush
+    };
+    let cases = [
+        ("art", art_brush(rect_art(10.0, 40.0), ArtScale::Stretch), &straight),
+        ("side tiles", high(scaled_pattern(PatternFit::Stretch, false, 100.0, None, None)), &straight),
+        ("corner tiles", high(scaled_pattern(PatternFit::Stretch, true, 100.0, None, None)), &turn),
+        ("automatic corners", high(auto_corner_brush(Some(CornerSource::AutoSliced), Some(CornerSource::AutoSliced))), &turn),
+    ];
+    for (what, brush, bp) in cases {
+        for (left, right) in [(4.0, 0.0), (0.0, 4.0)] {
+            let (d, mut n) = reach_scene(brush.clone(), bp);
+            let plain = reach(&d.symbol_boxes(), &n);
+            let profile = vectorcraft_doc::WidthProfile { points: vec![(0.0, left, right), (1.0, left, right)] };
+            n.appearance.stroke_mut().unwrap().set_width_profile(Some(profile));
+            let (painted, room) = (painted_past(&d, &n), reach(&d.symbol_boxes(), &n));
+            // 80 pt on one side of a straight path, past the 16 × 4 + 8 pt left for any 4 pt stroke.
+            assert!(bp != &straight || painted > 72.0, "{what}: the art is {painted} pt past the path");
+            assert!(room >= painted, "{what}: {room} pt of room, {painted} pt painted");
+            assert!(room > plain, "{what}: {room} pt of room, {plain} pt without the profile");
+        }
+    }
+}
+
+/// A stroke that sets its brush's size for itself is given the room that size takes.
+#[test]
+fn reach_follows_the_strokes_own_brush_settings() {
+    let (d, mut n) = reach_scene(calli(0.0, 100.0, 3.0), &line(0.0, 0.0, 200.0, 0.0));
+    assert_eq!(reach(&d.symbol_boxes(), &n), 24.0, "16 × the 1 pt stroke + 8");
+    n.appearance.stroke_mut().unwrap().brush_options.insert("size".into(), json!(100.0));
+    let room = reach(&d.symbol_boxes(), &n);
+    assert!(painted_past(&d, &n) > 24.0);
+    assert!((50.0..100.0).contains(&room), "{room}");
+}
+
+/// A small brush, and one the document lacks, are given the least room; a stroke without a paint
+/// draws no brush art and is given none.
+#[test]
+fn reach_leaves_the_least_room_for_a_small_or_missing_brush() {
+    let (d, mut n) = reach_scene(calli(0.0, 100.0, 3.0), &line(0.0, 0.0, 200.0, 0.0));
+    let boxes = d.symbol_boxes();
+    n.appearance.stroke_mut().unwrap().width = 4.0;
+    assert_eq!(reach(&boxes, &n), 72.0, "16 × the 4 pt stroke + 8");
+    n.appearance.stroke_mut().unwrap().brush = Some("Missing".into());
+    assert_eq!(reach(&boxes, &n), 72.0);
+    n.appearance.stroke_mut().unwrap().paint = Paint::None;
+    assert_eq!(reach(&boxes, &n), 0.0);
+}
+
+/// A brush of any size is given no more room than a standard canvas is wide.
+#[test]
+fn reach_is_bounded_for_a_brush_of_any_size() {
+    // Kept in proportion along 200 pt, art 0.001 pt long and 100 pt high reaches 10 million pt.
+    let (d, n) = reach_scene(art_brush(rect_art(1e-3, 100.0), ArtScale::Proportional), &line(0.0, 0.0, 200.0, 0.0));
+    assert_eq!(reach(&d.symbol_boxes(), &n), vectorcraft_doc::MAX_COORD);
+    // A definition that says 1e300 pt is read as the largest nib there is.
+    let (d, mut n) = reach_scene(calli(0.0, 100.0, 1e300), &line(0.0, 0.0, 200.0, 0.0));
+    let room = reach(&d.symbol_boxes(), &n);
+    assert!((648.0..700.0).contains(&room), "{room}");
+    n.appearance.stroke_mut().unwrap().width = 1e300;
+    assert_eq!(reach(&d.symbol_boxes(), &n), vectorcraft_doc::MAX_COORD, "a stroke of any width");
+}
+
+/// An instance is given the room of the brushes in its symbol's art, and more when it scales the
+/// strokes in it. The visual box that the exports cull by grows by it.
+#[test]
+fn an_instance_is_given_the_room_of_the_brushes_in_its_art() {
+    let (mut d, n) = reach_scene(calli(0.0, 100.0, 100.0), &line(0.0, 0.0, 200.0, 0.0));
+    let own = reach(&d.symbol_boxes(), &n);
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Nib".into(), art: Arc::new(n) });
+    let plain = Node::new(NodeId(8), NodeKind::SymbolInstance { symbol: "Nib".into(), xf: Affine::IDENTITY });
+    let mut scaled = plain.clone();
+    scaled.scale_art_strokes(3.0);
+    let boxes = d.symbol_boxes().with_brush_art(instance_reach);
+    assert_eq!(instance_reach(&boxes, &plain, "Nib"), own);
+    let room = instance_reach(&boxes, &scaled, "Nib");
+    assert!((150.0..200.0).contains(&room), "the 100 pt nib at 3 times its size: {room}");
+    let grown = plain.visual_bounds_with(&boxes).unwrap();
+    assert!(grown.y0 <= -own && grown.y1 >= own, "{grown:?}");
+}
+
+/// An instance that stretches its symbol's art keeps the weight of the strokes in it, but lengthens
+/// the paths, which art scaled in proportion widens with, and can sharpen their corners, where
+/// automatic corner tiles run farther. The room for it holds the art of the path as it is placed.
+#[test]
+fn an_instance_is_given_the_room_of_the_paths_it_stretches() {
+    let mut corners = auto_corner_brush(Some(CornerSource::AutoSliced), Some(CornerSource::AutoSliced));
+    let BrushKind::Pattern(p) = &mut corners.kind else { panic!("pattern brush") };
+    p.side = rect_art(10.0, 40.0);
+    let mut turn = line(0.0, 100.0, 100.0, 0.0);
+    turn.line_to((200.0, 100.0));
+    let proportional = art_brush(rect_art(10.0, 4.0), ArtScale::Proportional);
+    let cases = [("longer", proportional, line(0.0, 0.0, 200.0, 0.0), (4.0, 1.0)), ("sharper", corners, turn, (0.1, 1.0))];
+    for (what, brush, bp, (x, y)) in cases {
+        let (mut d, n) = reach_scene(brush, &bp);
+        let xf = Affine::scale_non_uniform(x, y);
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Path".into(), art: Arc::new(n.clone()) });
+        let instance = |xf| Node::new(NodeId(8), NodeKind::SymbolInstance { symbol: "Path".into(), xf });
+        let boxes = d.symbol_boxes();
+        let placed = d.place_symbol_art("Path", &n, xf).unwrap();
+        let (painted, room) = (painted_past(&d, &placed), instance_reach(&boxes, &instance(xf), "Path"));
+        assert!(room >= painted, "{what}: {room} pt of room, {painted} pt painted");
+        let plain = instance_reach(&boxes, &instance(Affine::IDENTITY), "Path");
+        assert_eq!(plain, reach(&boxes, &n), "{what}: placed as it is");
+        assert!(room > plain, "{what}: {room} pt of room, {plain} pt placed as it is");
+    }
+}
+
+/// An instance that paints a brushed stroke its symbol's art leaves unpainted is given the room of
+/// that stroke's brush.
+#[test]
+fn an_instance_that_paints_a_brushed_stroke_is_given_its_room() {
+    let (mut d, mut n) = reach_scene(calli(0.0, 100.0, 100.0), &line(0.0, 0.0, 200.0, 0.0));
+    let own = reach(&d.symbol_boxes(), &n);
+    n.appearance.stroke_mut().unwrap().paint = Paint::None;
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: true, name: "Nib".into(), art: Arc::new(Node::group(NodeId(9), vec![Arc::new(n)])) });
+    let mut painted = Node::new(NodeId(8), NodeKind::SymbolInstance { symbol: "Nib".into(), xf: Affine::IDENTITY });
+    painted.extras_mut().symbol_overrides =
+        vec![vectorcraft_doc::SymbolOverride { path: vec![0], stroke: Some(Paint::solid(Color::BLACK)), ..Default::default() }];
+    assert_eq!(instance_reach(&d.symbol_boxes(), &painted, "Nib"), own);
 }
 
 #[test]
