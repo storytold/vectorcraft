@@ -702,8 +702,8 @@ preset name). Built-in presets are read-only. New… and Edit… open the preset
 dialog's option fields plus `name` and `description`; `ui.dialog.confirm` runs `pdf.preset.save` and returns to PDF
 Presets (a new preset can't take a name in use). Delete, Import… and Export… are `pdf.preset.delete`,
 `pdf.preset.import` and `pdf.preset.export`; `ui.dialog.confirm` closes. Opening a `.vcpdfpresets` file with `app.open`
-imports its presets. In the Save PDF dialog, the presets the preset row saves, renames or deletes go through
-`pdf.preset.save`, `pdf.preset.rename` and `pdf.preset.delete`.
+imports its presets. In the Save PDF dialog, the preset row saves and renames a preset with `pdf.preset.save` (a rename
+gives `newName`) and deletes one with `pdf.preset.delete`.
 
 Flattener Preview: `window.panel {panel: "flattenerPreview"}` shows the panel; `ui.flattenerPreview {highlight?,
 overprints?, preset?, options?, showOptions?}` sets it (a preset loads its options, `options` adjust them), shows it

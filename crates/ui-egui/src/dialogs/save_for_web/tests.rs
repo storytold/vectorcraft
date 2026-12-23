@@ -616,6 +616,33 @@ fn a_preset_saved_without_the_artboard_fill_setting_includes_the_fill() {
     assert!(app.session.last_web_settings().include_artboard_fill, "remembered");
 }
 
+/// Renaming a preset keeps its settings and its place in the list, also when only the case of its name changes. A name
+/// that another preset has and a preset that is gone are refused, and the saved presets stay as they were.
+#[test]
+fn renaming_a_preset_keeps_it_and_replaces_no_other() {
+    let dir = vectorcraft_testkit::temp_dir("sfw-rename-preset");
+    let (mut app, _) = app(&dir, false);
+    app.run("webExport.presets.save", json!({"name": "banner", "format": "jpg", "quality": 41})).unwrap();
+    app.run("webExport.presets.save", json!({"name": "Icon", "format": "png8", "colors": 7})).unwrap();
+    let saved = |app: &VectorcraftApp| -> Vec<(String, WebSettings)> {
+        app.session.prefs.web_export_presets.iter().map(|p| (p.name.clone(), p.settings.clone())).collect()
+    };
+    let [(_, banner), (_, icon)] = saved(&app).try_into().unwrap();
+    for (from, to) in [("banner", "Banner"), ("Banner", "Header")] {
+        rename_preset(&mut app, from, to).unwrap();
+        assert_eq!(saved(&app), [(to.to_string(), banner.clone()), ("Icon".to_string(), icon.clone())], "{from} to {to}");
+    }
+    // Names that only a preferences file holds: the engine takes the first for "Header" and does not find the second.
+    for name in ["HEADER", "Padded "] {
+        app.session.prefs.web_export_presets.push(serde_json::from_value(json!({"name": name, "settings": {"format": "png24"}})).unwrap());
+    }
+    let before = saved(&app);
+    for (from, to) in [("Header", "icon"), ("Header", "PNG-24"), ("Gone", "New"), ("HEADER", "New"), ("Padded ", "New")] {
+        assert!(rename_preset(&mut app, from, to).is_err(), "{from} to {to}");
+        assert_eq!(saved(&app), before, "{from} to {to} changes no preset");
+    }
+}
+
 /// The panes and the saved file draw pure CMYK black as Appearance of Black › Printing / Exporting
 /// says. A change of that preference while the dialog is open draws the panes and the Original
 /// picture again and drops the Optimize to File Size result.

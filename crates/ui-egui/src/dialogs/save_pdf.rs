@@ -774,7 +774,6 @@ fn with_custom(open: &SavePdfOpen, mut settings: Value) -> Value {
 
 /// Carry out a change the dialog made to the saved presets.
 fn preset_event(app: &mut VectorcraftApp, event: PdfPresetEvent) -> Result<(), String> {
-    // PLAN: assumed `PdfPreset { name, description, settings }` and the params `name`/`newName` of `pdf.preset.rename`.
     let (command, params) = match event {
         PdfPresetEvent::Saved(preset) => {
             let mut p = settings_json(&preset.settings);
@@ -782,11 +781,22 @@ fn preset_event(app: &mut VectorcraftApp, event: PdfPresetEvent) -> Result<(), S
             p.insert("description".into(), json!(preset.description));
             ("pdf.preset.save", Value::Object(p))
         }
-        PdfPresetEvent::Renamed { from, to, .. } => ("pdf.preset.rename", json!({ "name": from, "newName": to })),
+        PdfPresetEvent::Renamed { from, to, .. } => return rename_preset(app, &from, &to).map(|_| ()),
         PdfPresetEvent::Deleted(name) => ("pdf.preset.delete", json!({ "name": name })),
         _ => return Ok(()),
     };
     app.run(command, params).map(|_| ())
+}
+
+/// Renames the saved preset `from` to `to`; a name another preset has is refused. `pdf.preset.save` looks `from` up
+/// trimmed and in any letter case, and makes a new preset when it finds none, so a `from` it would not find as that very
+/// preset (deleted since the list was shown, or an odd name read from the preferences) is refused here.
+fn rename_preset(app: &mut VectorcraftApp, from: &str, to: &str) -> Result<Value, String> {
+    let found = app.session.prefs.pdf_presets.iter().find(|p| p.name.eq_ignore_ascii_case(from.trim()));
+    if found.is_none_or(|p| p.name != from) {
+        return Err(format!("no saved PDF preset named `{from}`"));
+    }
+    app.run("pdf.preset.save", json!({ "name": from, "newName": to }))
 }
 
 /// The preset editor's OK: `pdf.preset.save`, then back to Edit → PDF Presets on it.

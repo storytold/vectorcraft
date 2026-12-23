@@ -655,6 +655,29 @@ fn a_page_of_the_arts_bounds_has_no_artboards_section_and_takes_the_options() {
     assert!(url.ends_with("/tmp/art.pdf"), "{url}");
 }
 
+/// The preset row's Rename… keeps the preset's settings, description and place in the list. A name that another preset
+/// has and a preset that is gone are refused, and the saved presets stay as they were.
+#[test]
+fn renaming_a_preset_keeps_it_and_replaces_no_other() {
+    let (mut app, _) = app();
+    app.run("pdf.preset.save", json!({"name": "proof", "description": "For review", "compatibility": "1.5"})).unwrap();
+    app.run("pdf.preset.save", json!({"name": "Press", "compatibility": "1.4"})).unwrap();
+    let [proof, press] = app.session.prefs.pdf_presets.clone().try_into().unwrap();
+    for (from, to) in [("proof", "Proof"), ("Proof", "Draft")] {
+        rename_preset(&mut app, from, to).unwrap();
+        assert_eq!(app.session.prefs.pdf_presets, [vectorcraft_pdf::PdfPreset { name: to.into(), ..proof.clone() }, press.clone()], "{from} to {to}");
+    }
+    // Names that only a preferences file holds: the engine takes the first for "Draft" and does not find the second.
+    for name in ["DRAFT", "Padded "] {
+        app.session.prefs.pdf_presets.push(vectorcraft_pdf::PdfPreset { name: name.into(), ..press.clone() });
+    }
+    let before = app.session.prefs.pdf_presets.clone();
+    for (from, to) in [("Draft", "press"), ("Draft", "VectorCraft Default"), ("Gone", "New"), ("DRAFT", "New"), ("Padded ", "New")] {
+        assert!(rename_preset(&mut app, from, to).is_err(), "{from} to {to}");
+        assert_eq!(app.session.prefs.pdf_presets, before, "{from} to {to} changes no preset");
+    }
+}
+
 /// Whether the last file written is a tagged PDF.
 fn last_has_tags(written: &Log) -> bool {
     String::from_utf8_lossy(&written.borrow().last().expect("a written file").1).contains("/StructTreeRoot")
