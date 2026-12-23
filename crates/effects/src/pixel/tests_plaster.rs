@@ -436,7 +436,9 @@ fn mosaic_grout_keeps_its_share_zoomed_out() {
 /// Thin grout is ragged too, but its lines run on without a gap, drawn finer than a pixel or not.
 #[test]
 fn thin_mosaic_grout_has_no_gaps() {
-    for (tile, grout, px) in [(12.0, 1.0, 0.05), (8.0, 0.5, 0.05), (4.0, 0.3, 0.05), (8.0, 0.5, 1.0), (4.0, 0.3, 1.0)] {
+    let fine = [(12.0, 1.0, 0.05), (8.0, 0.5, 0.05), (4.0, 0.3, 0.05)];
+    let coarse = [(12.0, 1.0, 1.0), (12.0, 2.0, 1.0), (8.0, 0.5, 1.0), (4.0, 0.3, 1.0)];
+    for (tile, grout, px) in fine.into_iter().chain(coarse) {
         // The first line lies within half a pitch of 0.
         let half = 0.5 * (tile + grout);
         let widest = |a: f64| {

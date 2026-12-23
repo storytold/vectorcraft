@@ -319,9 +319,10 @@ pub(super) fn grout_along(salt: u64, a: f64, b: f64, tile: f64, grout: f64, px: 
         let side = if off >= 0.0 { 1 } else { 2 };
         let edge =
             0.45 * grout + bite * drift(salt + side, a / (0.42 * pitch), j).max(0.0) + rag * (drift(salt + 2 + side, a / ragged, j).round() - 0.8);
-        if grout < px {
-            // Lines thinner than a pixel shade every pixel they cross, by their share of it. A pixel
-            // that spans several lines holds as large a share of grout as one pitch does.
+        if grout < px || 2.0 * edge < px {
+            // Lines thinner than a pixel, here or everywhere, shade every pixel they cross, by their
+            // share of it. A pixel that spans several lines holds as large a share of grout as one
+            // pitch does.
             let across = px.min(pitch);
             let within = |edge: f64| ((edge - off.abs()) / across + 0.5).clamp(0.0, 1.0);
             cover += within(edge) - within(-edge);
