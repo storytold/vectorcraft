@@ -450,21 +450,10 @@ fn sent_name<'a>(fields: &'a serde_json::Map<String, Value>, key: &'a str) -> &'
     if key == "value" { fields.get("field").and_then(Value::as_str).unwrap_or(key) } else { key }
 }
 
-/// Is `s` a web link: a URL (`<scheme>://…`) other than a `file:` one? One letter before the `:` is a
-/// drive. A path param may hold a link, as the JavaScript Files dialog's `file` does.
-fn web_link(s: &str) -> bool {
-    s.trim_start().split_once("://").is_some_and(|(scheme, _)| {
-        scheme.len() > 1
-            && !scheme.eq_ignore_ascii_case("file")
-            && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
-            && scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
-    })
-}
-
 /// [`sent_paths`] on `v`, found at `place`, which a path param holds when `path_param` is set.
 fn collect_sent_paths(v: &Value, place: ParamsPlace, path_param: bool, out: &mut Vec<(String, String)>) {
     fn add(s: &str, path_param: bool, out: &mut Vec<(String, String)>) {
-        if !unreadable_path_like(s) && !(path_param && !web_link(s) && !readable_value(s)) {
+        if !unreadable_path_like(s) && !(path_param && !readable_value(s)) {
             return;
         }
         // A URL that names another host as the path after its scheme (`//host/share/…`).
@@ -495,7 +484,10 @@ fn collect_sent_paths(v: &Value, place: ParamsPlace, path_param: bool, out: &mut
             for (key, item) in fields {
                 add(key, false, out);
                 let (below, location) = place.member(sent_name(fields, key), carried);
-                collect_sent_paths(item, below, location.is_some(), out);
+                // A URL is no path where one is taken as well as a file: the JavaScript Files dialog's `file` too.
+                let takes_link = place.takes_web_link(key) || (key == "value" && sent_name(fields, key) == "file");
+                let link = takes_link && item.as_str().is_some_and(vectorcraft_engine::cmd::links::is_url);
+                collect_sent_paths(item, below, location.is_some() && !link, out);
             }
         }
         _ => {}
@@ -1445,7 +1437,8 @@ fn writes_whole_path(v: &Value, path: &str) -> bool {
 
 /// The strings that `v`'s path params hold at any depth, as the command they are for reads them
 /// ([`ParamsPlace`]), that name a file inside the write roots; `v`, found at `place`, is a path
-/// param's value when `path_param` is set.
+/// param's value when `path_param` is set. The files `xrefPaths` gives are only read, so they are left
+/// out ([`ParamsPlace::holds_named_files`]).
 fn written_paths(v: &Value, place: ParamsPlace, path_param: bool, out: &mut Vec<String>) {
     use vectorcraft_engine::file_access::{Access, current};
     match v {
@@ -1460,7 +1453,9 @@ fn written_paths(v: &Value, place: ParamsPlace, path_param: bool, out: &mut Vec<
             let carried = ParamsPlace::carried(fields);
             for (key, item) in fields {
                 let (below, location) = place.member(sent_name(fields, key), carried);
-                written_paths(item, below, location.is_some(), out);
+                if !below.holds_named_files() {
+                    written_paths(item, below, location.is_some(), out);
+                }
             }
         }
         _ => {}

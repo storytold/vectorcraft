@@ -425,21 +425,22 @@ fn a_reply_hides_the_xref_paths_the_request_sent() {
 
 /// The `value` a request gives a dialog's path field counts as that field's param, alone or in a
 /// `fields` list: its relative paths outside the read root are hidden, also as the absolute paths the
-/// dialog keeps, and those inside the write roots count among the paths given. The value of another
+/// dialog keeps, and one inside the write roots counts among the paths given. The value of another
 /// field is not a path.
 #[test]
 fn a_dialog_fields_value_is_read_as_the_field_it_sets() {
     let base = crate::tests_folder::Folder::new("dialog-xrefs");
     let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[base.as_path()], &[base.as_path()]).unwrap();
-    let inside = base.join("rooms.dxf").to_string_lossy().into_owned();
-    let one = json!({"field": "xrefPaths", "value": {"Plan": "private/plan.dxf", "Rooms": inside}});
-    let list = json!({"fields": [{"field": "layout", "value": "a/b"}, {"field": "file", "value": "private/log.txt"}]});
+    let inside = base.join("out.svg").to_string_lossy().into_owned();
+    let one = json!({"field": "xrefPaths", "value": {"Plan": "private/plan.dxf"}});
+    let list =
+        json!({"fields": [{"field": "layout", "value": "a/b"}, {"field": "file", "value": "private/log.txt"}, {"field": "path", "value": inside}]});
     let kept = std::path::absolute("private/plan.dxf").unwrap().to_string_lossy().into_owned();
     let mut reply = json!({"result": {"dialog": {"fields": {"xrefPaths": {"Plan": kept}}}}});
     let (mut sent, mut given) = (Vec::new(), Vec::new());
     vectorcraft_engine::file_access::confine(roots.as_ref(), || {
         super::sent_paths(&list, &mut sent);
-        super::written_paths(&one, vectorcraft_engine::cmd::ParamsPlace::top(None), false, &mut given);
+        super::written_paths(&list, vectorcraft_engine::cmd::ParamsPlace::top(None), false, &mut given);
         super::Hiding::default().hide(&mut reply, &one);
     });
     assert_eq!(sent, [("loaded/private/log.txt".to_string(), "loaded/log.txt".to_string())]);
@@ -447,35 +448,47 @@ fn a_dialog_fields_value_is_read_as_the_field_it_sets() {
     assert_eq!(reply["result"]["dialog"]["fields"]["xrefPaths"], json!({"Plan": "plan.dxf"}));
 }
 
-/// A web link under a path param or in a dialog's path field is not a path, so a reply shows it whole;
-/// a `file:` URL and a path that starts with a drive there are paths.
+/// A URL of any scheme but `file:` in a dialog's `file` field or in the `file` param of a command that
+/// takes links is not a path, so a reply shows it whole. A path or a `file:` URL there, and a URL in a
+/// param that takes only files, is a path.
 #[test]
-fn a_web_link_under_a_path_param_is_not_a_sent_path() {
+fn a_web_link_where_links_are_taken_is_not_a_sent_path() {
     let base = crate::tests_folder::Folder::new("sent-links");
     let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[base.as_path()], &[]).unwrap();
     let mut sent = Vec::new();
     vectorcraft_engine::file_access::confine(roots.as_ref(), || {
         super::sent_paths(&json!({"field": "file", "value": "https://example.com/lib/b.js"}), &mut sent);
-        super::sent_paths(&json!({"command": "svgInteractivity.addFile", "params": {"file": "HTTPS://example.com/lib/b.js"}}), &mut sent);
+        super::sent_paths(&json!({"field": "file", "value": "HTTP://example.com/lib/d.js"}), &mut sent);
+        super::sent_paths(&json!({"command": "svgInteractivity.addFile", "params": {"file": "https://example.com/lib/b.js"}}), &mut sent);
+        super::sent_paths(&json!({"command": "svgInteractivity.removeFile", "params": {"file": " ftp://example.com/lib/b.js"}}), &mut sent);
+        assert_eq!(sent, []);
+        super::sent_paths(&json!({"command": "svgInteractivity.addFile", "params": {"file": "private/g.js"}}), &mut sent);
         super::sent_paths(&json!({"field": "file", "value": "FILE:///outside/root/a.js"}), &mut sent);
-        super::sent_paths(&json!({"field": "file", "value": "C://outside/c.js"}), &mut sent);
+        super::sent_paths(&json!({"field": "path", "value": "https://plans/e.dxf"}), &mut sent);
+        super::sent_paths(&json!({"command": "document.open", "params": {"path": "private://plans/f.dxf"}}), &mut sent);
     });
     let names: Vec<&str> = sent.iter().map(|(_, shown)| shown.as_str()).collect();
-    assert_eq!(names, ["loaded/a.js", "loaded/c.js"], "{sent:?}");
+    assert_eq!(names, ["loaded/g.js", "loaded/a.js", "loaded/e.dxf", "loaded/f.dxf"], "{sent:?}");
 }
 
-/// The files `dxf.xrefPaths` gives inside the write roots count among the paths a request gave.
+/// A request only reads the files `dxf.xrefPaths` gives, so one inside the write roots is not among the
+/// files it wrote, as the request's or as a dialog field's param; a `path` next to it is.
 #[test]
-fn xref_paths_inside_the_write_roots_are_given_paths() {
+fn xref_paths_inside_the_write_roots_are_not_written_paths() {
     let base = crate::tests_folder::Folder::new("written-xrefs");
     let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[], &[&*base]).unwrap();
-    let inside = base.join("plan.dxf").to_string_lossy().into_owned();
-    let sent = json!({"command": "document.open", "params": {"dxf": {"xrefPaths": {"Plan": inside, "Rooms": "private/rooms.dxf"}}}});
+    let xref = base.join("plan.dxf").to_string_lossy().into_owned();
+    let out = base.join("out.svg").to_string_lossy().into_owned();
+    let sent = json!({"commands": [
+        {"command": "document.open", "params": {"dxf": {"xrefPaths": {"Plan": xref}}}},
+        {"field": "xrefPaths", "value": {"Plan": xref}},
+        {"command": "document.save", "params": {"path": out}},
+    ]});
     let mut given = Vec::new();
     vectorcraft_engine::file_access::confine(roots.as_ref(), || {
         super::written_paths(&sent, vectorcraft_engine::cmd::ParamsPlace::top(None), false, &mut given);
     });
-    assert_eq!(given, [inside]);
+    assert_eq!(given, [out]);
 }
 
 /// A request's relative path outside the read root is hidden in a reply where the command it calls

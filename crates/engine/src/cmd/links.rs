@@ -2638,6 +2638,12 @@ pub(crate) fn file_hidden(path: &str, doc_path: Option<&str>) -> bool {
     !path_shown(path, doc_path) && !matches!(fileio::document_path(path, doc_path), Err(craft_docpath::Refused::Url))
 }
 
+/// Is `link`, a file a document links as a request gives it, a URL and not a file: one a reply always
+/// shows as it is, as [`file_hidden`] tells it? A `file:` URL names a file.
+pub fn is_url(link: &str) -> bool {
+    craft_docpath::classify(link.trim()) == craft_docpath::PathKind::Url
+}
+
 /// Does an SVG of `d` (a document whose links are looked for from `base`) written for the caller
 /// asking now name the file of a linked image that [`file_hidden`] keeps from it? An `<image>`
 /// names its image's file with SVG Options › Images set to Link (`link`), and with Embed when the

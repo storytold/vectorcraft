@@ -1077,7 +1077,8 @@ the suite) keep the agent to the folders you give it:
   request wrote inside the write roots at the path the request gave: they stay as
   given, as for the save and export replies above. A path param (`path`, `file`,
   `destinationFolder` and the like, each file `dxf.xrefPaths` gives, and the `value` of a dialog field with such a
-  name) counts with a relative path too; a web link there is not a path. The hidden libraries' ids and paths are
+  name) counts with a relative path too; a URL other than a `file:` one in a dialog's `file` field, or in the `file` of
+  `svgInteractivity.addFile` and `svgInteractivity.removeFile`, is not a path. The hidden libraries' ids and paths are
   matched before the paths the request sent, so a sent path written over part of a hidden library's path does not
   keep that path in the reply. A relative path is not replaced where it ends a longer path (`/work/data/icon.svg`
   keeps `data/icon.svg`), and the absolute path it reads as from the app's working folder is replaced too. Encoded file data, a base64 string under `dataBase64`,

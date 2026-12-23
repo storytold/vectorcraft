@@ -245,6 +245,16 @@ impl ParamsPlace {
         (place, if document { None } else { key_location(key) })
     }
 
+    /// Whether this is inside a [`NAMED_FILES`] object, whose files a command reads and never writes.
+    pub fn holds_named_files(self) -> bool {
+        self.files
+    }
+
+    /// Whether the command here takes a web link as well as a file in its param `key` ([`FILES_OR_LINKS`]).
+    pub fn takes_web_link(self, key: &str) -> bool {
+        self.top && self.command.is_some_and(|id| FILES_OR_LINKS.contains(&(id, key)))
+    }
+
     /// The place of item `index` of an array here. `step` is [`ParamsPlace::step`] of that array: its
     /// item 1 is then the top of that command's params, except inside a [`NAMED_MEMBERS`] or a
     /// [`NAMED_FILES`] object.
@@ -304,9 +314,13 @@ const NESTED_NOT_FILES: &[(&str, &[&str])] = &[
 const NAMED_MEMBERS: &[(&str, &str)] = &[("dataset.new", "values"), ("dataset.set", "values")];
 
 /// The keys in [`FILE_KEYS`] whose object holds files by name: a member's key is a name, not a param
-/// key, and its value is a file's path. `dxf.xrefPaths` gives the files of a drawing's external
-/// references by the names of the references.
+/// key, and its value is the path of a file the command reads. `dxf.xrefPaths` gives the files of a
+/// drawing's external references by the names of the references.
 const NAMED_FILES: &[&str] = &["xrefPaths"];
+
+/// Commands and the param of theirs, a key in [`FILE_KEYS`], that takes a file's path or a web link: a
+/// JavaScript file a document links. Each key is a param the command takes ([`takes_param`]).
+const FILES_OR_LINKS: &[(&str, &str)] = &[("svgInteractivity.addFile", "file"), ("svgInteractivity.removeFile", "file")];
 
 /// Does `spec` take `key` as a param: its params description names it as one of its keys, or one
 /// of the commands its `…` entries name does ([`super::params::accepted_keys`]), or its schema has
@@ -805,9 +819,9 @@ mod tests {
 
     /// Every command in the registry is sorted: the ones a plug-in may call take no file, folder,
     /// clipboard, preference or script param, and the known file, document, script and history
-    /// commands are refused. Each [`NOT_FILES`] or [`NAMED_MEMBERS`] key, and the first key of each
-    /// [`NESTED_NOT_FILES`] list, is a param its command takes, not a word in its description's prose
-    /// or result.
+    /// commands are refused. Each [`NOT_FILES`], [`FILES_OR_LINKS`] or [`NAMED_MEMBERS`] key, and the
+    /// first key of each [`NESTED_NOT_FILES`] list, is a param its command takes, not a word in its
+    /// description's prose or result.
     #[test]
     fn every_command_is_sorted() {
         let specs = crate::cmd::command_specs();
@@ -858,7 +872,7 @@ mod tests {
             };
             in_schema || described.contains(&key)
         };
-        for (id, key) in NOT_FILES {
+        for (id, key) in NOT_FILES.iter().chain(FILES_OR_LINKS) {
             assert!(FILE_KEYS.contains(key), "{id} `{key}` isn't a file key");
             assert!(real(id, key), "{id} has no `{key}` param");
         }
@@ -1122,6 +1136,7 @@ mod tests {
         assert_eq!(dxf.member("Plan", None).1, None);
         let (files, location) = dxf.member("xrefPaths", None);
         assert_eq!(location, Some(Location::File));
+        assert!(files.holds_named_files() && !dxf.holds_named_files());
         assert_eq!(files.member("Plan", None).1, Some(Location::File));
         assert_eq!(files.member("folder", None).1, Some(Location::File));
         let call = json!({"command": "text.createInPath", "params": "plan.dxf"});
