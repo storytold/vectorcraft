@@ -194,9 +194,8 @@ fn rfc93_packed_regional_pdf_de_ch() {
 #[test]
 fn line_break_hyphens_of_right_to_left_lines_are_written_as_text_where_the_canvas_draws_them() {
     let db = FontDb::global();
-    let Some(face) =
-        ["Arial", "Noto Sans Hebrew", "DejaVu Sans", "Liberation Sans"].into_iter().filter_map(|f| db.face(f, "Regular")).find(|f| f.covers('ש'))
-    else {
+    let Some(face) = super::hebrew_face() else {
+        eprintln!("SKIPPED: line_break_hyphens_of_right_to_left_lines_are_written_as_text_where_the_canvas_draws_them; no font covers Hebrew");
         return;
     };
     let text = "שלוםעולם\u{AD}גדולמאוד\u{AD}ומאוד ירושלים\u{AD}שלזהב\u{AD}ובתלאביב";
@@ -231,6 +230,8 @@ fn kashidas_are_not_written_as_hyphens() {
         .filter_map(|f| db.face(f, "Regular"))
         .find(|f| f.covers('ب') && f.covers('د') && f.covers('\u{0640}'))
     else {
+        assert!(std::env::var("CRAFT_FONTS_REQUIRED").as_deref() != Ok("1"), "Noto Sans Arabic is required");
+        eprintln!("SKIPPED: kashidas_are_not_written_as_hyphens; no font covers Arabic and the tatweel");
         return;
     };
     let text = "كتب ورد محمد";

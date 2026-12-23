@@ -304,6 +304,8 @@ fn document_base(s: &Session) -> Value {
         "path": st.path.as_deref().filter(|p| crate::file_access::check_read(p).is_ok()),
         "dirty": st.is_dirty(),
         "revision": st.revision,
+        // With `uid` and `revision`, the base a `document.patch` names.
+        "identity": st.svg_source_draft_identity(),
         "units": d.units.label(),
         "colorMode": format!("{:?}", d.color_mode),
         "canvas": d.canvas.key(),
