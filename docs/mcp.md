@@ -1111,7 +1111,8 @@ the suite) keep the agent to the folders you give it:
   (`fontsFolder`, `pluginsFolder`, `scratchPrimary`, `scratchSecondary`, `recoveryFolder`, `templatesFolder`) as
   `null`; an empty folder and the scratch disk choices `Startup` and `None` stay. In `prefs.get {}` and
   `prefs.reset`, an export preset in `screenExportPresets` leaves out its `folder` when the folder is outside the
-  read roots, and the preset stays. The preferences themselves are not changed.
+  read roots, and the preset stays. `backgroundImage` is empty in `webExportSettings` and `webExportPresets` when it
+  names a file outside the read roots. The preferences themselves are not changed.
 - `document.inspect` (`inspect_document`) gives `path` as null when the document's file is outside the read roots.
   `document.json` names a linked image or placed file outside them by its file name alone in the link's `path`, and
   leaves out the link's `relative`, `size` and `modified`. This covers the art of the brushes in `unknown.brushes`
@@ -18747,7 +18748,8 @@ background. The defaults write the page described above.
   `copyBackground` (default true) copies a file of at most 64 MB, given by its whole path, into the images folder;
   false reads no file, and the page refers to it: a whole path becomes a `file:` URL, which only this computer opens,
   and a relative path is read from the page's folder. An address that starts with `//` is a URL on every system, so a
-  file on a Windows network share is given with backslashes. `backgroundColor` is `none` (default), `matte`, `white`, `black` or `"#rrggbb"`.
+  file on a Windows network share is given with backslashes; without a host (`///`) or with `localhost` it names a file
+  of this computer, which is never copied. `backgroundColor` is `none` (default), `matte`, `white`, `black` or `"#rrggbb"`.
 - Files: `fileName` is a name pattern for the slice images and the image beside a page, and `imagesFolder` (default
   `images`) is the one folder they go to; an empty name puts them beside the page.
 
@@ -18758,7 +18760,8 @@ images without a page; the rest applies to the page. A key that is not in this l
 characters, a folder that is not one safe folder name, a color or file type that cannot be used, a background file
 to copy that cannot be read, a background file that an exported image would replace, and characters in a slice's own
 script or style sheet that `latin1` cannot hold are errors, and nothing is written. Automation confined to read roots
-gets settings without a `backgroundImage` file outside them, and an export that uses one is refused.
+gets settings without a `backgroundImage` file outside them, and an export that uses one is refused. The settings show a
+relative path unless it leads out of the page's folder, and an export checks the file it names from the page's folder.
 `webExport.settings` remembers the keys given and keeps the others. A preset saved in the dialog holds the output
 settings, for `document.exportForWeb {preset}`; picking a preset in the dialog keeps the ones Output Settings
 remembers. The help page describes the dialog

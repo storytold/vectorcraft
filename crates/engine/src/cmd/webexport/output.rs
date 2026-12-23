@@ -4,6 +4,7 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -13,7 +14,7 @@ use super::{Cell, WebSettings, hex};
 use crate::cmd::fileio::imagemap::attr;
 use crate::cmd::fileio::{self, FileNameParts, render_file_name, safe_file_name};
 use crate::cmd::unique_name_from;
-use crate::cmd::variablecmds::library_path;
+use crate::cmd::variablecmds::percent_decoded;
 
 /// The case of the tags or the attribute names.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -200,7 +201,7 @@ impl OutputSettings {
         }
         self.color([0; 3])?;
         if let Some(path) = self.copied_background() {
-            let shown = fileio::shown_path(path);
+            let shown = shown_name(path, None);
             if background_type(path).is_none() {
                 return Err(format!("outputSettings.backgroundImage `{shown}`: a {} file, or a URL", BACKGROUND_TYPES.join(", ")));
             }
@@ -235,36 +236,39 @@ impl OutputSettings {
     /// The background file an export copies, read: its file name and its bytes.
     pub(super) fn read_background(&self) -> crate::Result<Option<(String, Vec<u8>)>> {
         let Some(path) = self.copied_background() else { return Ok(None) };
-        let bytes = fileio::read_file_head(path, MAX_BACKGROUND + 1).map_err(|e| fileio::naming_in_error(e, path))?;
+        let shown = shown_name(path, None);
+        let bytes = fileio::read_file_head(path, MAX_BACKGROUND + 1).map_err(|e| fileio::naming_as(e, path, &shown))?;
         if bytes.len() > MAX_BACKGROUND {
-            return Err(crate::EngineError::Other(format!("{path}: a background image is at most {} MB", MAX_BACKGROUND / (1024 * 1024))));
+            return Err(crate::EngineError::Other(format!("{shown}: a background image is at most {} MB", MAX_BACKGROUND / (1024 * 1024))));
         }
         let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
         Ok(Some((name.to_string(), bytes)))
     }
 
-    /// Refuse a page in the folder `dir` (empty: the files are not written) that would name a background file the request
-    /// being served may not see. A relative path is one from the page's folder.
-    pub(super) fn check_reference(&self, dir: &str) -> Result<(), String> {
-        let Some(image) = self.background() else { return Ok(()) };
-        let unseen = if is_url(image) || is_whole(image) { hidden(image) } else { hidden(&format!("{dir}{image}")) };
-        if !unseen {
-            return Ok(());
+    /// Refuse a page in the folder `dir` (`None`: the files are not written) that would name a background file the request
+    /// being served may not see ([`hidden`]), or an export that would copy one. A copy reads one file, and the page names
+    /// the copy.
+    pub(super) fn check_reference(&self, dir: Option<&str>) -> Result<(), String> {
+        let refused = |image: &&str| if self.copied_background().is_some() { unseen(image) } else { hidden(image, dir) };
+        match self.background().filter(refused) {
+            Some(image) => Err(format!("outputSettings.backgroundImage `{}`: outside the read roots", shown_name(image, dir))),
+            None => Ok(()),
         }
-        Err(format!("outputSettings.backgroundImage `{}`: outside the read roots", fileio::shown_path(image)))
     }
 
     /// Refuse an export into the folder `dir` whose page or images (`targets`, the background's copy last) would replace
     /// the background file, given by path or by a `file:` URL. The copy itself may be that file.
     pub(super) fn keep_background(&self, dir: &str, targets: &[String]) -> Result<(), String> {
-        let path = match self.background() {
-            Some(image) if is_url(image) => file_url_path(image).flatten(),
-            Some(path) if is_whole(path) => Some(path.to_string()),
-            path => path.map(|path| format!("{dir}{path}")),
+        let files = match self.copied_background() {
+            Some(path) => vec![path.to_string()],
+            None => self.background().map(|image| place(image).files(dir)).unwrap_or_default(),
         };
-        let Some(source) = path.and_then(|path| std::fs::canonicalize(path).ok()) else { return Ok(()) };
+        let sources: Vec<PathBuf> = files.iter().filter_map(|file| std::fs::canonicalize(file).ok()).collect();
+        if sources.is_empty() {
+            return Ok(());
+        }
         let images = targets.split_last().filter(|_| self.copied_background().is_some()).map_or(targets, |(_, images)| images);
-        match images.iter().find(|target| std::fs::canonicalize(target).is_ok_and(|target| target == source)) {
+        match images.iter().find(|target| std::fs::canonicalize(target).is_ok_and(|target| sources.contains(&target))) {
             Some(target) => Err(format!("{target} is the background image: name the exported images or their folder another way")),
             None => Ok(()),
         }
@@ -272,7 +276,7 @@ impl OutputSettings {
 
     /// Leave out a background file the request being served may not see.
     pub(super) fn leave_out_unreadable_background(&mut self) {
-        if hidden(&self.background_image) {
+        if hidden(&self.background_image, None) {
             self.background_image.clear();
         }
     }
@@ -313,29 +317,210 @@ fn is_url(s: &str) -> bool {
         })
 }
 
+/// Whether `path` starts with a drive.
+fn has_drive(path: &str) -> bool {
+    matches!(path.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic())
+}
+
 /// Whether `path` starts at a root or a drive.
 fn is_whole(path: &str) -> bool {
-    path.starts_with(['/', '\\']) || path.as_bytes().get(1) == Some(&b':')
+    path.starts_with(['/', '\\']) || has_drive(path)
 }
 
-/// The path of this computer a `file:` URL names, `Some(None)` when it names none (another host, or no whole path), and
-/// `None` when `s` is not a `file:` URL. As in a browser, the query and the fragment are no part of the path, and a
-/// backslash separates folders.
-fn file_url_path(s: &str) -> Option<Option<String>> {
-    let (scheme, rest) = s.split_at_checked(5)?;
-    let rest = rest.split(['?', '#']).next().unwrap_or(rest).replace('\\', "/");
-    scheme.eq_ignore_ascii_case("file:").then(|| library_path(&format!("file:{rest}")).filter(|path| !path.starts_with("//")))
+/// Whether `s` is a `file:` URL.
+fn is_file_url(s: &str) -> bool {
+    s.get(..5).is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:"))
 }
 
-/// Whether the request being served may not see the background image `background`: a path a reply does not name whole,
-/// or a `file:` URL of one. A web address is always seen.
-pub fn hidden(background: &str) -> bool {
-    let background = background.trim();
-    let unseen = |path: &str| fileio::shown_path(path) != path;
-    match file_url_path(background) {
-        Some(path) => path.map_or_else(|| crate::file_access::current().is_some(), |path| unseen(&path)),
-        None => !is_url(background) && unseen(background),
+/// The path of this computer that `s` names, a `file:` URL or an address that starts with `//` in a page opened from this
+/// computer: one without a host (`///tiles/tile.gif`), with the host `localhost`, or with a drive. `Some(None)` when that
+/// cannot be told from its text: a `file:` URL of another host or without a whole path, an escape that is not UTF-8, or an
+/// encoded slash, which does not end a name in an address. `None` for any other `s`. As in a browser, the query and the
+/// fragment are no part of the path, a backslash separates folders, and `C|` is a drive.
+fn local_address(s: &str) -> Option<Option<String>> {
+    let file = is_file_url(s);
+    if !file && !s.starts_with("//") {
+        return None;
     }
+    let rest = if file { &s[5..] } else { s };
+    let rest = rest.split(['?', '#']).next().unwrap_or(rest).replace('\\', "/");
+    let mut path = rest.as_str();
+    if let Some(after) = rest.strip_prefix("//") {
+        let host = after.split('/').next().unwrap_or_default();
+        path = match percent_decoded(host) {
+            _ if starts_with_drive(after) => after,
+            Some(name) if name.is_empty() || name.eq_ignore_ascii_case("localhost") => &after[host.len()..],
+            Some(_) if !file => return None,
+            _ => return Some(None),
+        };
+    }
+    let names = path.trim_start_matches('/');
+    let encoded = names.to_ascii_lowercase();
+    if encoded.contains("%2f") || (cfg!(windows) && encoded.contains("%5c")) {
+        return Some(None);
+    }
+    let drive = starts_with_drive(names);
+    if !drive && !path.starts_with('/') {
+        return Some(None);
+    }
+    Some(percent_decoded(names).map(|names| if drive { names.replacen('|', ":", 1) } else { format!("/{names}") }))
+}
+
+/// Whether `address` starts with a drive as a browser reads one: `C:` or `C|`.
+fn starts_with_drive(address: &str) -> bool {
+    matches!(address.as_bytes(), [drive, b':' | b'|', b'/', ..] if drive.is_ascii_alphabetic())
+}
+
+/// What a background image names, by its form alone.
+enum Place {
+    /// A web address.
+    Web,
+    /// A local address whose file cannot be told ([`local_address`]).
+    Elsewhere,
+    /// A file, by its whole path or a local address of it.
+    File(String),
+    /// A file, by its path from the page's folder, with `/` between the folders.
+    Beside(String),
+}
+
+/// What the background image `image` names.
+fn place(image: &str) -> Place {
+    let image = image.trim();
+    match local_address(image) {
+        Some(path) => path.map_or(Place::Elsewhere, Place::File),
+        None if is_url(image) => Place::Web,
+        None if is_whole(image) => Place::File(image.to_string()),
+        None => Place::Beside(image.replace('\\', "/")),
+    }
+}
+
+impl Place {
+    /// The files it may stand for with a page in the folder `dir` (empty: the working folder). A browser takes `.` and
+    /// `..` out of an address as text, while the file system follows the links before a `..`: a whole path stands for
+    /// both files, and a relative one for the files beside `dir` as written and with its links followed. In an address a `..` after `//`
+    /// takes out the empty name between the slashes, not the folder before them ([`address_path`]).
+    fn files(&self, dir: &str) -> Vec<String> {
+        match self {
+            Place::Web | Place::Elsewhere => vec![],
+            Place::File(path) => {
+                [Some(path.clone()), without_dots(Path::new(path)), without_dots(Path::new(&address_path(path)))].into_iter().flatten().collect()
+            }
+            Place::Beside(path) => {
+                let folders = [Some(PathBuf::from(dir)), written_folder(dir)];
+                let paths = [path.clone(), address_path(path)];
+                folders.iter().flatten().flat_map(|folder| paths.iter().filter_map(|path| without_dots(&folder.join(path)))).collect()
+            }
+        }
+    }
+}
+
+/// `path` with each `..` and the name before it taken out as a browser does in an address, where the empty name between
+/// two slashes counts. A `..` with no name before it stays.
+fn address_path(path: &str) -> String {
+    let path = if cfg!(windows) { path.replace('\\', "/") } else { path.to_string() };
+    let root = path.starts_with('/');
+    let mut names: Vec<&str> = vec![];
+    for name in path.strip_prefix('/').unwrap_or(&path).split('/').filter(|name| *name != ".") {
+        if name == ".." && names.last().is_some_and(|last| *last != "..") {
+            names.pop();
+        } else {
+            names.push(name);
+        }
+    }
+    format!("{}{}", if root { "/" } else { "" }, names.join("/"))
+}
+
+/// The folder the file system finds for `dir` with its links followed, whether the folder exists yet or not.
+fn written_folder(dir: &str) -> Option<PathBuf> {
+    let folder = crate::file_access::resolve(dir).ok()?;
+    // Windows gives a drive's folder in its `\\?\` form.
+    let plain = folder.to_str().and_then(|folder| folder.strip_prefix(r"\\?\")).filter(|folder| has_drive(folder)).map(PathBuf::from);
+    Some(plain.unwrap_or(folder))
+}
+
+/// `path` made absolute, with its `.` and `..` taken out as text. `None` where there is no file system.
+#[cfg(not(target_arch = "wasm32"))]
+fn without_dots(path: &Path) -> Option<String> {
+    fileio::normalized_absolute_path(path).map(|path| path.to_string_lossy().into_owned())
+}
+
+#[cfg(target_arch = "wasm32")]
+fn without_dots(_: &Path) -> Option<String> {
+    None
+}
+
+/// Whether the relative `path` leads out of the folder it starts from.
+fn climbs_out(path: &str) -> bool {
+    let mut depth = 0usize;
+    path.split('/').filter(|part| !matches!(*part, "" | ".")).any(|part| {
+        let out = part == ".." && depth == 0;
+        depth = if part == ".." { depth.saturating_sub(1) } else { depth + 1 };
+        out
+    })
+}
+
+/// Whether the request being served may not see the background image `image` of a page in the folder `dir` (`None`: no
+/// page is written yet). This is the one rule for the settings, the presets, the preferences, the open dialog, an export
+/// and the errors:
+///
+/// - A web address is always seen.
+/// - A script's command is held to the files the script may read, as a confined request is to its read roots.
+/// - A whole path or a `file:` URL is seen when each file it may stand for is inside the read roots. One of another
+///   platform, or of another computer, never is.
+/// - A relative path is judged by the file it names from the page's folder. Without a page it is seen as it is written,
+///   unless it leads out of the page's folder.
+fn hidden(image: &str, dir: Option<&str>) -> bool {
+    let confined = crate::file_access::current().is_some() || crate::file_access::in_script_command();
+    let place = place(image);
+    match (&place, dir) {
+        (Place::Web, _) => false,
+        (Place::Elsewhere, _) => confined,
+        (Place::Beside(path), None) => confined && climbs_out(path),
+        (Place::File(_) | Place::Beside(_), _) => {
+            let files = place.files(dir.unwrap_or_default());
+            if files.is_empty() { confined } else { files.iter().any(|file| unseen(file)) }
+        }
+    }
+}
+
+/// Whether the file `path` is outside the read roots of the request being served, or a path of another platform.
+fn unseen(path: &str) -> bool {
+    crate::file_access::written_elsewhere(path) || crate::file_access::check_read(path).is_err()
+}
+
+/// [`hidden`] for an image in the settings, which belong to no page yet.
+pub fn background_hidden(image: &str) -> bool {
+    hidden(image, None)
+}
+
+/// The background image `image` as an error names it to the request being served: as it is written, or by its file name
+/// when it is [`hidden`].
+fn shown_name(image: &str, dir: Option<&str>) -> String {
+    if !hidden(image, dir) {
+        return image.to_string();
+    }
+    let name = match place(image) {
+        Place::File(path) | Place::Beside(path) => path.rsplit(['/', '\\']).next().unwrap_or_default().to_string(),
+        Place::Web | Place::Elsewhere => String::new(),
+    };
+    if dots(&name) || name.contains('\u{FFFD}') { fileio::UNNAMED.to_string() } else { name }
+}
+
+/// Empties the background images the request being served may not see in `prefs`, the preferences as JSON: the ones of
+/// Save for Web's remembered settings and of its presets.
+pub fn leave_out_hidden_backgrounds(prefs: &mut serde_json::Map<String, Value>) {
+    let empty = |settings: &mut Value| {
+        if let Some(Value::String(image)) = settings.pointer_mut("/outputSettings/backgroundImage")
+            && background_hidden(image)
+        {
+            image.clear();
+        }
+    };
+    if let Some(settings) = prefs.get_mut("webExportSettings") {
+        empty(settings);
+    }
+    let presets = prefs.get_mut("webExportPresets").and_then(Value::as_array_mut);
+    presets.into_iter().flatten().filter_map(|preset| preset.get_mut("settings")).for_each(empty);
 }
 
 /// The byte of `c` in ISO 8859-1. Browsers read the bytes 0x80 to 0x9F of a page in it as other characters.
@@ -527,20 +712,22 @@ impl Html<'_> {
 }
 
 /// The file `name`, relative to the page, as a URL: the characters that end or escape a path are encoded, and a name
-/// with a colon does not read as a scheme.
+/// with a colon does not read as a scheme. A backslash is a character of the name, which a browser would read as `/`,
+/// and it would read `C|` as a drive.
 fn relative_url(name: &str) -> String {
-    let url = name.replace('%', "%25").replace('#', "%23").replace('?', "%3F");
+    let url = name.replace('%', "%25").replace('#', "%23").replace('?', "%3F").replace('\\', "%5C").replace('|', "%7C");
     if url.split('/').next().is_some_and(|first| first.contains(':')) { format!("./{url}") } else { url }
 }
 
-/// The path or URL `s` as a URL. Paths of this computer are encoded; a URL keeps its own encoding.
+/// The path or URL `s` as a URL. Paths of this computer are encoded; a URL keeps its own encoding, with the backslashes a
+/// browser reads as slashes in a `file:` URL and after `//` written as slashes.
 fn reference(s: &str) -> String {
     if is_url(s) {
-        return s.to_string();
+        return if is_file_url(s) || s.starts_with("//") { s.replace('\\', "/") } else { s.to_string() };
     }
-    let drive = s.as_bytes().get(1) == Some(&b':');
-    // In a Unix path a backslash is a character of a name; [`css_url`] encodes it.
-    let path = if drive || s.starts_with('\\') || cfg!(windows) { s.replace('\\', "/") } else { s.to_string() };
+    let drive = has_drive(s);
+    // In a whole Unix path a backslash is a character of a name; [`css_url`] encodes it.
+    let path = if s.starts_with('/') && !cfg!(windows) { s.to_string() } else { s.replace('\\', "/") };
     if drive || path.starts_with('/') {
         let root = if drive { "file:///" } else { "file://" };
         return format!("{root}{}", path.replace('%', "%25").replace('#', "%23").replace('?', "%3F"));

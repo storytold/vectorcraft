@@ -27,7 +27,8 @@ use super::{CommandSpec, Result, Session, always, bad, bool_or, cmd, f64_or, has
 mod output;
 
 pub use output::{
-    BACKGROUND_TYPES, HtmlCase, Indent, LineEndings, OutputSettings, PageEncoding, PageView, SlicePositions, hidden as background_hidden,
+    BACKGROUND_TYPES, HtmlCase, Indent, LineEndings, OutputSettings, PageEncoding, PageView, SlicePositions, background_hidden,
+    leave_out_hidden_backgrounds,
 };
 use output::{Names, Page};
 
@@ -1237,14 +1238,14 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let stem = if stem.trim().is_empty() { "Untitled".to_string() } else { stem };
     // Siblings keep the path's own separators.
-    let dir = path.map_or("", |path| &path[..path.rfind(['/', '\\']).map_or(0, |i| i + 1)]);
+    let dir = path.map(super::fileio::folder_of);
     if settings.output == WebOutput::Html {
         settings.output_settings.check_reference(dir).map_err(|e| bad(C, e))?;
     }
     let ((files, (width, height)), warnings) =
         render_with_warnings(|| export_files(&st.doc, &selected, &settings, rich, &stem, when)).map_err(|e| bad(C, e))?;
     let total: usize = files.iter().map(|f| f.bytes.len()).sum();
-    let Some(path) = path else {
+    let (Some(path), Some(dir)) = (path, dir) else {
         let rows: Vec<Value> = files.iter().map(|f| json!({ "name": f.name, "dataBase64": vectorcraft_format::base64_encode(&f.bytes) })).collect();
         return Ok(json!({ "files": rows, "bytes": total, "width": width, "height": height, "warnings": warnings }));
     };

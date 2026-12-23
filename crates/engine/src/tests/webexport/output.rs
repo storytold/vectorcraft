@@ -225,7 +225,9 @@ fn a_background_file_is_copied_or_referred_to() {
     for (image, url) in [
         ("/no/such/a (b).png", "file:///no/such/a%20%28b%29.png"),
         ("C:\\art\\tile.png", "file:///C:/art/tile.png"),
+        ("file:///C:\\art\\tile.png", "file:///C:/art/tile.png"),
         ("tiles/a.png", "tiles/a.png"),
+        ("..\\tiles\\a.png", "../tiles/a.png"),
         ("https://example.com/a.png?b=1&c", "https://example.com/a.png?b=1\\26 c"),
     ] {
         let files = page_files(&mut s, json!({"backgroundImage": image, "copyBackground": false}));
@@ -320,14 +322,9 @@ fn a_background_file_outside_the_read_roots_is_not_shown() {
     let mut s = two_colours();
     let path = |folder: &std::path::Path| folder.join("tile.gif").to_string_lossy().into_owned();
     let url = |folder| format!("File:///{}", path(folder).replace('\\', "/").trim_start_matches('/'));
-    for (tile, shown) in [
-        (path(&outside), false),
-        (url(&outside), false),
-        ("../clients/tile.gif".into(), false),
-        ("clients/tile.gif".into(), false),
-        (path(&inside), true),
-        (url(&inside), true),
-    ] {
+    for (tile, shown) in
+        [(path(&outside), false), (url(&outside), false), ("../clients/tile.gif".into(), false), (path(&inside), true), (url(&inside), true)]
+    {
         run(&mut s, "webExport.settings", json!({"outputSettings": {"backgroundImage": tile, "copyBackground": false}}));
         let mut preset = s.last_web_settings().to_json();
         preset["name"] = json!("Tiled");
@@ -336,6 +333,9 @@ fn a_background_file_outside_the_read_roots_is_not_shown() {
         assert_eq!(settings["settings"]["outputSettings"]["backgroundImage"], json!(if shown { tile.as_str() } else { "" }));
         let presets = confine(roots.as_ref(), || run(&mut s, "webExport.presets.list", json!({})));
         assert_eq!(presets.to_string().contains("tile.gif"), shown, "{presets}");
+        // The preferences hold both.
+        let prefs = confine(roots.as_ref(), || run(&mut s, "prefs.get", json!({})));
+        assert_eq!(prefs.to_string().matches("tile.gif").count(), if shown { 2 } else { 0 }, "{prefs}");
         // Copied or referred to.
         for copy in [true, false] {
             let p = json!({"preset": "Tiled", "output": "html", "outputSettings": {"copyBackground": copy}});
@@ -358,6 +358,169 @@ fn a_background_file_outside_the_read_roots_is_not_shown() {
     let p = json!({"path": page, "output": "html", "outputSettings": {"backgroundImage": "Cargo.toml", "copyBackground": false}});
     let e = confine(roots.as_ref(), || s.execute("document.exportForWeb", &p)).unwrap_err().to_string();
     assert!(e.contains("outside the read roots"), "{e}");
+}
+
+/// Each way to write a background file, with the working folder inside the read roots: whether the settings show it,
+/// whether a page may name it, and that a refusal gives its file name alone.
+#[test]
+fn one_rule_decides_which_background_files_a_confined_request_sees() {
+    use crate::file_access::{AutomationRoots, confine};
+
+    let dir = vectorcraft_testkit::TempDir::new("web-output-rule");
+    for folder in ["in", "clients"] {
+        std::fs::create_dir_all(dir.join(folder)).unwrap();
+    }
+    // As the system names it: a temporary folder can be a link.
+    let base = std::fs::canonicalize(&*dir).unwrap().to_string_lossy().replace(r"\\?\", "").replace('\\', "/");
+    let working = std::env::current_dir().unwrap();
+    let roots = AutomationRoots::new(&[dir.join("in").as_path(), working.as_path()], &[&*dir]).unwrap();
+    let page = |folder: &str| Some(format!("{base}/{folder}/page.html"));
+    let url = |file: &str| format!("file:///{}/{file}", base.trim_start_matches('/'));
+    let mut s = two_colours();
+    // (background, page, in the settings, in the page)
+    for (image, path, settings, exported) in [
+        (format!("{base}/in/tile.gif"), None, true, true),
+        (format!("{base}/clients/tile.gif"), None, false, false),
+        (format!("{base}/in/../clients/tile.gif"), None, false, false),
+        (url("in/tile.gif#x"), None, true, true),
+        (url("clients/tile.gif?v=1"), None, false, false),
+        // Without a host, or with this computer's name, an address names a file.
+        (format!("///{}/in/tile.gif", base.trim_start_matches('/')), None, true, true),
+        (format!("///{}/clients/tile.gif", base.trim_start_matches('/')), None, false, false),
+        (format!("//LocalHost/{}/clients/tile.gif", base.trim_start_matches('/')), None, false, false),
+        // A browser finds `clients/in/tile.gif` here.
+        (format!("{base}/clients//../in/tile.gif"), None, false, false),
+        // Escapes: in the host, one that is not text before a `..`, and a slash that ends no name.
+        (format!("//loc%61lhost/{}/clients/tile.gif", base.trim_start_matches('/')), None, false, false),
+        (url("in/%FF/%2e%2e/%2e%2e/clients/tile.gif"), None, false, false),
+        (format!("///{}/in/%FF/%2e%2e/%2e%2e/clients/tile.gif", base.trim_start_matches('/')), None, false, false),
+        (url("in/a%2Fb/../../clients/tile.gif"), None, false, false),
+        ("//C|/clients/tile.gif".into(), None, false, false),
+        ("//example.com/clients/tile.gif".into(), None, true, true),
+        ("file://server/clients/tile.gif".into(), None, false, false),
+        // Another platform's path is not a name in the working folder.
+        ("C:\\clients\\tile.gif".into(), None, false, false),
+        ("file:///C:/clients/tile.gif".into(), None, false, false),
+        ("https://example.com/clients/tile.gif".into(), None, true, true),
+        // By form alone without a page, and from the page's folder with one, whether the folder exists or not.
+        ("tiles/tile.gif".into(), None, true, true),
+        ("tiles/../tile.gif".into(), None, true, true),
+        ("tiles/../../clients/tile.gif".into(), None, false, false),
+        ("..\\clients\\tile.gif".into(), page("in"), false, false),
+        ("tiles/tile.gif".into(), page("in"), true, true),
+        ("clients/tile.gif".into(), page("."), true, false),
+        ("../tile.gif".into(), page("in/new"), false, true),
+        ("../../clients/tile.gif".into(), page("in/new"), false, false),
+    ] {
+        let o = json!({"backgroundImage": image, "copyBackground": false});
+        let shown = confine(roots.as_ref(), || run(&mut s, "webExport.settings", json!({ "outputSettings": o })));
+        assert_eq!(shown["settings"]["outputSettings"]["backgroundImage"], json!(if settings { image.as_str() } else { "" }), "{image}");
+        let mut p = json!({"output": "html", "outputSettings": o});
+        if let Some(path) = &path {
+            p["path"] = json!(path);
+        }
+        let reply = confine(roots.as_ref(), || s.execute("document.exportForWeb", &p)).map_err(|e| e.to_string());
+        match reply {
+            Ok(_) => assert!(exported, "{image} from {path:?}"),
+            Err(e) => {
+                assert!(!exported && e.contains("outside the read roots") && !e.contains("clients"), "{image} from {path:?}: {e}");
+            }
+        }
+    }
+}
+
+/// A page in a linked folder names what a browser finds from the address it was written to, and beside the folder the
+/// links lead to. A copied background is the one file that is read.
+#[cfg(unix)]
+#[test]
+fn a_background_is_looked_for_from_the_address_of_a_page_in_a_linked_folder() {
+    use crate::file_access::{AutomationRoots, confine};
+
+    let dir = vectorcraft_testkit::TempDir::new("web-output-link");
+    for folder in ["in/site", "other/site"] {
+        std::fs::create_dir_all(dir.join(folder)).unwrap();
+    }
+    std::os::unix::fs::symlink(dir.join("in/site"), dir.join("other/link")).unwrap();
+    std::os::unix::fs::symlink(dir.join("other/site"), dir.join("in/link")).unwrap();
+    let roots = AutomationRoots::new(&[dir.join("in").as_path()], &[&*dir]).unwrap();
+    let mut s = two_colours();
+    for (page, image) in [
+        // From `other/link/`, the address `../tile.gif` is `other/tile.gif`; through the link it would be `in/tile.gif`.
+        ("other/link/page.html", "../tile.gif"),
+        ("in/../other/link/page.html", "../tile.gif"),
+        // The page is written to `other/site`, and opened there it finds `other/tile.gif`.
+        ("in/link/page.html", "../tile.gif"),
+        // The page's folder is made at `other/new`, not at `in/new`.
+        ("in/link/../new/page.html", "tile.gif"),
+    ] {
+        let path = dir.join(page).to_string_lossy().into_owned();
+        let p = json!({"path": path, "output": "html", "outputSettings": {"backgroundImage": image, "copyBackground": false}});
+        let e = confine(roots.as_ref(), || s.execute("document.exportForWeb", &p)).unwrap_err().to_string();
+        assert!(e.contains("outside the read roots"), "{page}: {e}");
+    }
+    // The export keeps the file at the address.
+    std::fs::write(dir.join("other/page.gif"), b"GIF89a tile").unwrap();
+    let page = dir.join("other/page.html").to_string_lossy().into_owned();
+    let o = json!({"imagesFolder": "", "backgroundImage": "link/../page.gif", "copyBackground": false});
+    let e = s.execute("document.exportForWeb", &json!({"path": page, "output": "html", "outputSettings": o})).unwrap_err().to_string();
+    assert!(e.contains("is the background image"), "{e}");
+    // A copy reads `in/page.gif`, so `other/page.gif` is only an earlier export.
+    std::fs::write(dir.join("in/page.gif"), b"GIF89a copied").unwrap();
+    let copied = dir.join("other/link/../page.gif").to_string_lossy().into_owned();
+    let o = json!({"imagesFolder": "", "backgroundImage": copied, "copyBackground": true});
+    confine(roots.as_ref(), || run(&mut s, "document.exportForWeb", json!({"path": page, "output": "html", "outputSettings": o})));
+    assert_eq!(std::fs::read(dir.join("other/page 2.gif")).unwrap(), b"GIF89a copied");
+}
+
+/// A script's command sees no background file the script may not read, also without read roots.
+#[test]
+fn a_script_sees_no_background_file_it_may_not_read() {
+    use crate::file_access::{ScriptGate, ScriptScope, with_script_gate};
+
+    let dir = vectorcraft_testkit::TempDir::new("web-output-script");
+    let gate = ScriptGate {
+        read: ScriptScope::default(),
+        write: ScriptScope::default(),
+        documents: vec![],
+        held: vec![],
+        linked: Default::default(),
+        also: None,
+    };
+    let mut s = two_colours();
+    for image in ["../../clients/tile.gif".to_string(), dir.join("tile.gif").to_string_lossy().into_owned()] {
+        run(&mut s, "webExport.settings", json!({"outputSettings": {"backgroundImage": image, "copyBackground": false}}));
+        let mut shown = || {
+            let settings = run(&mut s, "webExport.settings", json!({}))["settings"]["outputSettings"]["backgroundImage"].clone();
+            let prefs = run(&mut s, "prefs.get", json!({}))["prefs"]["webExportSettings"]["outputSettings"]["backgroundImage"].clone();
+            (settings, prefs)
+        };
+        assert_eq!(shown(), (json!(image), json!(image)));
+        assert_eq!(with_script_gate(gate.clone(), &mut shown), (json!(""), json!("")), "{image}");
+    }
+}
+
+/// A browser reads `C|` at the start of an address as a drive: the bar of a relative path is encoded.
+#[test]
+fn a_bar_in_a_relative_background_names_no_drive() {
+    let o = json!({"backgroundImage": "C|/tile.gif", "copyBackground": false});
+    let dir = vectorcraft_testkit::TempDir::new("web-output-bar");
+    let path = dir.join("page.html").to_string_lossy().into_owned();
+    run(&mut two_colours(), "document.exportForWeb", json!({"path": path, "output": "html", "outputSettings": o}));
+    let html = std::fs::read_to_string(&path).unwrap();
+    assert!(html.contains("C%7C/tile.gif"), "{html}");
+}
+
+/// A backslash is a character of a Unix file name: the files beside such a page go to the page's own folder.
+#[cfg(unix)]
+#[test]
+fn a_backslash_in_the_pages_name_is_no_folder() {
+    let dir = vectorcraft_testkit::TempDir::new("web-output-backslash");
+    let path = dir.join("a\\b.html").to_string_lossy().into_owned();
+    run(&mut two_colours(), "document.exportForWeb", json!({"path": path, "output": "html"}));
+    assert!(dir.join("images/a\\b.gif").exists());
+    // A browser reads a backslash in an address as `/`.
+    let html = std::fs::read_to_string(&path).unwrap();
+    assert!(html.contains("src=\"images/a%5Cb.gif\""), "{html}");
 }
 
 /// A numeric reference does not stand for its character in a script or a style sheet.
