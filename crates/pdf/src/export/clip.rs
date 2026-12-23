@@ -61,6 +61,13 @@ impl Limits {
         (limits.outline > 0.0 && limits.outline.is_finite() && limits.overlap.is_finite()).then_some(limits)
     }
 
+    /// Whether an overlap can be lost somewhere in `area`: paths are written as `f32`, which rounds it away
+    /// far from the origin.
+    pub(super) fn loses_overlap(self, area: Rect) -> bool {
+        let farthest = [area.x0, area.x1, area.y0, area.y1].iter().fold(0.0_f64, |far, v| far.max(v.abs()));
+        farthest * f64::from(f32::EPSILON) * 4.0 > self.overlap
+    }
+
     /// Whether the outline of `path`, with its contours closed, may be longer than one part.
     fn may_be_passed_by(self, path: &BezPath) -> bool {
         // The line that closes a contour is no longer than the rest of it.
@@ -119,7 +126,7 @@ impl Exporter<'_> {
     /// ([`Self::written_parts`]). `opaque`: the paint is opaque everywhere. A fill that shows what is
     /// below it is painted once, through a mask of the parts, or whole where there can be no mask
     /// ([`Self::masks_parts`]).
-    pub(super) fn fill_path(&self, s: &mut Surface, (bp, path): (&BezPath, &Path), fill: Fill, opaque: bool, page: Rect) {
+    pub(super) fn fill_path(&mut self, s: &mut Surface, (bp, path): (&BezPath, &Path), fill: Fill, opaque: bool, page: Rect) {
         let over = self.covers(s, opaque, fill.opacity);
         let parts = if over || self.masks_parts(s) { self.written_parts(s, &[bp], page, page) } else { None };
         s.set_stroke(None);
@@ -134,6 +141,7 @@ impl Exporter<'_> {
             }
             Some(parts) => {
                 let mask = parts_mask(s, &parts, fill.rule);
+                self.masked = true;
                 self.fill_through(s, mask, fill, bp.control_box(), page);
             }
         }
@@ -146,10 +154,11 @@ impl Exporter<'_> {
         (opaque || self.pdf13) && opacity == NormalizedF32::ONE && !s.compositing().blends
     }
 
-    /// Whether art can be drawn on `s` through a mask of parts: the file can hold soft masks, and the
-    /// art is in no PDF knockout group, where it would knock out what the mask hides of it too.
+    /// Whether art can be drawn on `s` through a mask of parts: the file can hold soft masks, its document
+    /// was not flattened, and the art is in no PDF knockout group, where it would knock out what the mask
+    /// hides of it too.
     pub(super) fn masks_parts(&self, s: &Surface) -> bool {
-        !self.pdf13 && !s.compositing().knocks_out
+        !self.pdf13 && !self.flattened && !s.compositing().knocks_out
     }
 
     /// Paints `fill` through `mask`, over what `page` shows of `area`.
@@ -166,11 +175,12 @@ impl Exporter<'_> {
     /// Clips what is drawn next to `bp` (`path`, filled by `rule`): through a soft mask of its parts when
     /// it is longer than some renderers draw on `page`, where there can be one ([`Self::masks_parts`]).
     /// One [`Surface::pop`] ends it.
-    pub(super) fn push_clip(&self, s: &mut Surface, (bp, path): (&BezPath, &Path), rule: krilla::paint::FillRule, page: Rect) {
+    pub(super) fn push_clip(&mut self, s: &mut Surface, (bp, path): (&BezPath, &Path), rule: krilla::paint::FillRule, page: Rect) {
         let parts = if self.masks_parts(s) { self.written_parts(s, &[bp], page, page) } else { None };
         match parts {
             Some(parts) => {
                 let mask = parts_mask(s, &parts, rule);
+                self.masked = true;
                 s.push_mask(mask);
             }
             None => s.push_clip_path(path, &rule),
@@ -187,9 +197,7 @@ impl Exporter<'_> {
         }
         let on_page = page.inflate(1.0, 1.0);
         let shown = outlines.iter().fold(on_page.intersect(within), |shown, path| shown.intersect(path.control_box()));
-        // Paths are written as `f32`, which rounds an overlap away this far from the origin.
-        let farthest = [shown.x0, shown.x1, shown.y0, shown.y1].iter().fold(0.0_f64, |far, v| far.max(v.abs()));
-        if farthest * f64::from(f32::EPSILON) * 4.0 > limits.overlap {
+        if limits.loses_overlap(shown) {
             return None;
         }
         let parts = parts(outlines, on_page, shown, limits)?;
@@ -348,6 +356,19 @@ pub(super) fn outline(seg: &PathSeg) -> f64 {
     [(c.p0, c.p1), (c.p1, c.p2), (c.p2, c.p3)].iter().map(|(a, b)| (b.x - a.x).abs() + (b.y - a.y).abs()).sum()
 }
 
+/// The path along `segs`, which are joined, in one subpath. [`BezPath::from_path_segments`] starts a new
+/// one after a piece of a segment whose end is a rounding error away from the start of the next segment.
+pub(super) fn subpath(segs: impl IntoIterator<Item = PathSeg>) -> BezPath {
+    let mut path = BezPath::new();
+    for seg in segs {
+        if path.elements().is_empty() {
+            path.move_to(seg.start());
+        }
+        path.push(seg.as_path_el());
+    }
+    path
+}
+
 /// The [`outline`] of all of `contours`.
 fn total(contours: &Contours) -> f64 {
     contours.iter().flatten().map(outline).sum()
@@ -437,7 +458,7 @@ fn split(paths: Vec<Contours>, area: Rect, limits: Limits, out: &mut Vec<Part>) 
         let joined = |contours: Contours| {
             let mut path = BezPath::new();
             for contour in contours {
-                path.extend(BezPath::from_path_segments(contour.into_iter()));
+                path.extend(subpath(contour));
                 path.close_path();
             }
             path
@@ -599,6 +620,24 @@ mod tests {
                 let p = Point::new(f64::from(i) + 0.37, f64::from(j) * 4.0 + 0.83);
                 assert_eq!(winding(&parts, p), Some(path.winding(p)), "at {p:?}");
             }
+        }
+    }
+
+    /// The end of a piece of a line from 64.1 to 480.7 is a rounding error away from 480.7, where the next
+    /// line starts.
+    #[test]
+    fn a_contour_cut_at_fractions_of_a_point_stays_one_subpath() {
+        let mut path = BezPath::new();
+        path.move_to((0.0, 64.1));
+        for i in 1..40 {
+            path.line_to((f64::from(i) * 4.0, if i % 2 == 0 { 64.1 } else { 480.7 }));
+        }
+        path.close_path();
+        let parts = parts(&path, path.control_box(), Limits { outline: 5000.0, overlap: 1.0 }).unwrap();
+        assert!(parts.len() > 2, "{} parts", parts.len());
+        for part in &parts {
+            let starts = part.paths[0].elements().iter().filter(|el| matches!(el, PathEl::MoveTo(_))).count();
+            assert_eq!(starts, 1, "subpaths of the part at {:?}", part.area);
         }
     }
 

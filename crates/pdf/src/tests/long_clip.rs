@@ -9,8 +9,8 @@ use serde_json::json;
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientPaint, Paint};
 use vectorcraft_doc::pattern::pattern_paint;
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, CharStyle, Dash, Document, Effect, FillLayer, ImageBlob, ImageObject, Knockout, Node, NodeId, NodeKind, OpacityMask,
-    PatternDef, StrokeAlign, StrokeLayer, TextObject,
+    Appearance, AppearanceItem, CharStyle, ColorMode, Dash, Document, Effect, FillLayer, ImageBlob, ImageObject, Knockout, Node, NodeId, NodeKind,
+    OpacityMask, PatternDef, StrokeAlign, StrokeLayer, TextObject,
 };
 
 use crate::*;
@@ -266,6 +266,86 @@ fn art_that_shows_through_is_drawn_through_a_mask() {
     }
 }
 
+/// The parts are in the mask alone: however many there are, a see-through image is painted once.
+#[test]
+fn a_see_through_image_is_painted_once_through_the_mask() {
+    let [few, more] = [300, 500].map(|n| pdf(&squares(n, 128, |_, _| {})));
+    let [fewer_parts, more_parts] = [&few, &more].map(|pdf| outlines(pdf).fills.len());
+    assert!(1 < fewer_parts && fewer_parts < more_parts, "{fewer_parts} and {more_parts} parts");
+    assert_eq!(draws(&few), draws(&more), "the image is painted for each part");
+}
+
+/// The PDF that prints `d` with `settings`, as text.
+fn printed(d: &Document, settings: serde_json::Value) -> String {
+    let opts = PrintOptions { settings: serde_json::from_value(settings).unwrap(), created: Some(0), uncompressed: true, ..Default::default() };
+    String::from_utf8_lossy(&print(d, &opts).unwrap().bytes).into_owned()
+}
+
+/// A mask is transparency: a CMYK page whose art has no other is in a group that blends in CMYK too.
+#[test]
+fn a_cmyk_page_with_a_mask_of_parts_has_its_page_group() {
+    let shaded = |n: u32| {
+        let mut d = squares(n, 255, |_, _| {});
+        let group = d.layers[0].children().unwrap()[0].id;
+        let mut over = shade();
+        over.id = d.alloc_id();
+        d.insert(Some(group), 2, over).unwrap();
+        d
+    };
+    let patterned = |n: u32| painted(grid(n), fill(pattern_paint("Tile"), |_| {}));
+    let inside = |n: u32| painted(grid(n), stroke(0.2, |st| st.align = StrokeAlign::Inside));
+    let cases: [(&str, &dyn Fn(u32) -> Document); 3] =
+        [("art in a clipping path", &shaded), ("a pattern", &patterned), ("a stroke inside its path", &inside)];
+    for (name, document) in cases {
+        for (n, masked) in [(300, true), (30, false)] {
+            let mut d = document(n);
+            d.color_mode = ColorMode::Cmyk;
+            for (how, pdf) in [("exported", pdf(&d)), ("printed", printed(&d, json!({})))] {
+                let pdf = pdf.replace(' ', "");
+                assert_eq!(is_masked(&pdf), masked, "{name}, {how}, {n}");
+                assert_eq!(pdf.contains("/Itrue"), masked, "{name}, {how}, {n}: the group of the page");
+                assert_eq!(pdf.contains("/CS/DeviceCMYK"), masked, "{name}, {how}, {n}: it blends in CMYK");
+            }
+        }
+    }
+}
+
+/// Only a page that holds a mask is put in a group.
+#[test]
+fn a_cmyk_page_without_a_mask_gets_no_group() {
+    let mut d = painted(grid(300), fill(pattern_paint("Tile"), |_| {}));
+    d.color_mode = ColorMode::Cmyk;
+    // A page with a short pattern comes first.
+    let mut other = d.artboards[0].clone();
+    other.rect = Rect::new(700.0, 0.0, 1300.0, 600.0);
+    d.artboards.insert(0, other);
+    let mut short = tile();
+    short.id = d.alloc_id();
+    short.appearance = fill(pattern_paint("Tile"), |_| {}).into();
+    let NodeKind::Path { path, .. } = &mut short.kind else { panic!("not a path") };
+    *path = shapes::rectangle(Rect::new(800.0, 100.0, 900.0, 200.0));
+    d.insert(d.default_layer(), 1, short).unwrap();
+    let pdf = pdf(&d).replace(' ', "");
+    assert_eq!(pdf.matches("/Itrue").count(), 1, "one page has a group");
+}
+
+/// The flattener leaves no transparency in what prints, so long paths add none back.
+#[test]
+fn a_job_with_a_flattener_preset_prints_without_masks() {
+    let flattened = json!({"advanced": {"flattenerPreset": "high"}});
+    let shaded = shaded_squares(|_| {});
+    assert!(is_masked(&printed(&shaded, json!({}))), "transparency prints live without a preset");
+    let pdf = printed(&shaded, flattened.clone());
+    assert!(!is_masked(&pdf), "a mask in a flattened job");
+    assert_eq!(outlines(&pdf).too_long(), 0);
+    assert!(draws(&pdf) > 1, "the image is drawn part by part");
+
+    // Art that can't be drawn over itself keeps the path whole.
+    let pdf = printed(&painted(grid(300), fill(pattern_paint("Tile"), |_| {})), flattened);
+    assert!(!is_masked(&pdf), "a mask in a flattened job");
+    assert_eq!(outlines(&pdf).too_long(), 1);
+}
+
 /// A gray rectangle over the document.
 fn shade() -> Node {
     let path = shapes::rectangle(Rect::new(0.0, 0.0, 600.0, 600.0));
@@ -427,6 +507,18 @@ fn a_long_opaque_stroke_is_drawn_in_pieces() {
     // A short one is written whole.
     let short = outlines(&pdf(&painted(grid(30), stroke(0.1, |_| {}))));
     assert_eq!(short.strokes.len(), 1, "{short:?}");
+}
+
+/// Coordinates are written as `f32`, which holds no fraction of a point ten million points from the
+/// origin: the pieces of one line might not run over each other there. Lines that are not joined are not cut.
+#[test]
+fn a_long_line_too_far_from_the_origin_stays_whole() {
+    for (x, joined, whole) in [(0.0, true, false), (1e7, true, true), (1e7, false, false)] {
+        let mut d = painted(lines(joined).transformed(Affine::translate((x, 0.0))), stroke(0.1, |_| {}));
+        d.artboards[0].rect = Rect::new(x, 0.0, x + 600.0, 600.0);
+        let outlines = outlines(&pdf(&d));
+        assert_eq!(outlines.strokes.len() == 1, whole, "at {x}, joined {joined}: {outlines:?}");
+    }
 }
 
 #[test]

@@ -62,6 +62,8 @@ impl<'a> Exporter<'a> {
             lab_spots: vec![],
             interpolate: set.standard != Standard::PdfA2b,
             pdf13: set.pdf13(),
+            flattened: false,
+            masked: false,
             translucent_contour: false,
             sweeps: set.standard != Standard::PdfA2b,
             // PDF 1.3 and 1.4 files are written with the PDF 1.4 settings ([`Writer::new`]).

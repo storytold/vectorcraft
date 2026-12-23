@@ -2955,14 +2955,15 @@ once for each part, and so is an opaque image, without a distortion or a color o
 file holds the image once. When that path holds one more clipping path around the image, without a fill or a stroke, as
 when the image is also clipped to the pixels its art paints, each part is in both paths, so the gaps stay open. Other
 fills and strokes (with opacity, a blend mode, see-through gradient stops, a pattern, or a diamond, freeform, dithered,
-repeating or reflecting gradient) and other art in a clipping path are drawn once through a soft mask of the parts. A PDF
-1.3 file has no soft masks: opaque images and paths with plain fills and strokes are drawn again there for each part of a
-clipping path, up to 16,384 objects in all, and a clipping path that has a fill or holds other art stays whole, as does a
-path with one of those gradients. A path also stays whole when it needs more than 128 parts, when its detail is too dense
-to divide or a stroked contour has no segment to cut, when it is millions of points from the document's origin, when it
-would need a mask inside a knockout group, and when a
-part is more than 32,767 of the page's units along or up it in a PDF 1.3, PDF 1.4 or PDF/A file (a unit is a point, or
-the page's `UserUnit` where it has one). Layers the file leaves out (non-printing ones, unless
+repeating or reflecting gradient) and other art in a clipping path are drawn once through a soft mask of the parts. In a
+CMYK document, a page with such a mask is in a group that blends in CMYK, as a page with other transparency is. A PDF
+1.3 file has no soft masks, and `file.print` with a preset in `settings.advanced.flattenerPreset` writes none for a long
+path: opaque images and paths with plain fills and strokes are drawn again there for each part of a clipping path, up to
+16,384 objects in all, and a clipping path that has a fill or holds other art stays whole, as does a path with one of
+those gradients. A path also stays whole when it needs more than 128 parts, when its detail is too dense to divide or a
+stroked contour has no segment to cut, when it is millions of points from the document's origin, when it would need a
+mask inside a knockout group, and when a part is more than 32,767 of the page's units along or up it in a PDF 1.3, PDF
+1.4 or PDF/A file (a unit is a point, or the page's `UserUnit` where it has one). Layers the file leaves out (non-printing ones, unless
 `includeNonPrinting` or `createLayers` is set) are left out of the flattening. A file that would still have transparency fails the
 export. PDF/X-1a and PDF/X-3 files are PDF 1.3 files too. Linear and radial gradients that transparency reaches stay smooth
 shadings where the flattener keeps them as gradients. Colors are checked at sample points along each span, and stops

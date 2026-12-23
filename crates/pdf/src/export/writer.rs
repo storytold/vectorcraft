@@ -24,6 +24,13 @@ pub(crate) struct Writer {
     /// The document's images the exporters wrote, by key, gathered from the exporters
     /// ([`Self::absorb`]): [`Self::finish`] finds the key of an image the writer couldn't decode.
     images: Vec<(String, Image)>,
+    /// How many pages were drawn.
+    pages: usize,
+    /// The pages (counted from 0) whose only transparency is the soft masks of long paths. In a CMYK file
+    /// they need a page group too, which is written around the art before those masks are known:
+    /// [`Self::page`] adds each page it finds out about, and groups the ones already here
+    /// ([`super::entry::grouping_masked_pages`]).
+    pub masked_pages: HashSet<usize>,
 }
 
 /// What [`Writer::finish`] gives: the file, the warnings of its drawing, and the notes on the
@@ -125,6 +132,8 @@ impl Writer {
             rgb_in_cmyk: RgbInCmyk::default(),
             pdf13: set.pdf13(),
             images: vec![],
+            pages: 0,
+            masked_pages: HashSet::new(),
         })
     }
 
@@ -164,8 +173,12 @@ impl Writer {
         // ([`vectorcraft_doc::MAX_SYMBOL_NODES`]), so every copy leaves out the same instances.
         let limit = ex.symbol_limit;
         let share = limit.saturating_sub(ex.symbol_nodes) / moves.len() as u64;
-        let cmyk_page_group = fits && !self.pdf13 && self.cmyk && !page_group && ex.shows_transparency(r, share);
+        let index = self.pages;
+        self.pages += 1;
+        let groups_cmyk = fits && !self.pdf13 && self.cmyk && !page_group;
+        let cmyk_page_group = groups_cmyk && (self.masked_pages.contains(&index) || ex.shows_transparency(r, share));
         let isolated = page_group || (cmyk_page_group && !ex.blends_with_paper(r, share));
+        ex.masked = false;
         for m in moves {
             ex.symbol_limit = ex.symbol_nodes.saturating_add(share);
             let place = place_at(*m);
@@ -199,6 +212,9 @@ impl Writer {
             }
         }
         ex.symbol_limit = limit;
+        if groups_cmyk && !cmyk_page_group && ex.masked {
+            self.masked_pages.insert(index);
+        }
         if fits && let Some(art) = sheet.marks {
             // The drawing space the page shows (the marks' area).
             let shown = sheet.view.inverse().transform_rect_bbox(paper);

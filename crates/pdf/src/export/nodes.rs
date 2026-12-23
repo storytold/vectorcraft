@@ -1435,7 +1435,7 @@ impl Exporter<'_> {
     /// Returns how many were opened.
     #[inline(never)]
     fn clip_area(
-        &self,
+        &mut self,
         s: &mut Surface,
         (clip, rule): ((&BezPath, &Path), krilla::paint::FillRule),
         (opacity, mode): (f32, BlendMode),

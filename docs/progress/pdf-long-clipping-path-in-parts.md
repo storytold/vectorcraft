@@ -12,14 +12,16 @@ PDF export and File › Print write a path whose outline is longer than 125,000 
 
 The image can be in one more clipping path inside the first one, as when Flatten Transparency also clips an opaque image to the pixels its art paints. Each part is then in both paths, and neither is longer than the limit in it, so the gaps in the art stay open. A mask is used instead when the inner path has a fill or a stroke, or its group has opacity, a blend mode, an effect or an opacity mask, is isolated or is a knockout group.
 
-A PDF 1.3 file has no soft masks. Every fill and stroke is opaque there and is painted in parts, except where its gradient is drawn as art in a clipping path, which stays whole. In a clipping path, opaque images and paths that are filled and stroked with colors and plain linear or radial gradients are drawn again for each part. The clipping path stays whole when it has a fill, or when it holds other gradients, patterns, type, meshes, symbols, effects or brushes, or when more than 16,384 objects would be drawn over all the parts.
+A soft mask is transparency, so in a CMYK document a page with one is put in a page group that blends in CMYK, as a page with other transparency is.
+
+A PDF 1.3 file has no soft masks, and a job printed with a transparency flattener preset gets none for its long paths. Every fill and stroke is opaque there and is painted in parts, except where its gradient is drawn as art in a clipping path, which stays whole. In a clipping path, opaque images and paths that are filled and stroked with colors and plain linear or radial gradients are drawn again for each part. The clipping path stays whole when it has a fill, or when it holds other gradients, patterns, type, meshes, symbols, effects or brushes, or when more than 16,384 objects would be drawn over all the parts.
 
 In every file, a path stays whole:
 
 - When it needs more than 128 parts, or an area twice as wide as the overlap is still too dense to be one part.
 - When a stroked contour that is too long has no segment it can be cut in.
 - When a part is more than 32,767 of the page's units along or up it in a PDF 1.3, PDF 1.4 or PDF/A file (a unit is a point, or the page's `UserUnit` where it has one).
-- When it is millions of points from the document's origin.
+- When it is millions of points from the document's origin. A stroke is still drawn in several there when each holds whole contours.
 - When it would need a mask inside a knockout group, where the mask would knock out what it hides.
 
 The stroke of a clipping path is drawn once, over all the parts.

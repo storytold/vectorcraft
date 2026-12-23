@@ -43,7 +43,7 @@ mod transparency;
 mod writer;
 
 pub use entry::{CMYK_DOCUMENT, check_page_sizes, export, export_with_report, page_areas};
-pub(crate) use entry::{RgbInCmyk, leaving_out_undecodable};
+pub(crate) use entry::{RgbInCmyk, grouping_masked_pages, leaving_out_undecodable};
 #[cfg(test)]
 use exporter::{MAX_COORD, writable, xf};
 #[cfg(test)]
@@ -101,6 +101,12 @@ pub(crate) struct Exporter<'a> {
     interpolate: bool,
     /// PDF 1.3 page images must be opaque. Raster edge coverage uses a clipping path.
     pdf13: bool,
+    /// The transparency flattener ran on the document: a long path is not written through a soft mask of
+    /// its parts, which would put transparency back in the file ([`Self::masks_parts`]).
+    pub flattened: bool,
+    /// Whether a long path was drawn through a soft mask of its parts since [`Writer::page`] started
+    /// drawing the art of a page.
+    masked: bool,
     translucent_contour: bool,
     /// Conic gradients may be written as sweep shadings, whose PostScript calculator functions
     /// PDF/A forbids; otherwise they are drawn as images ([`Self::area_paint`]).

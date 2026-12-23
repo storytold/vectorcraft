@@ -8,7 +8,7 @@
 
 use kurbo::{ParamCurve, ParamCurveArclen, PathSeg, Point, Vec2};
 
-use super::clip::{Limits, MAX_PARTS, outline};
+use super::clip::{Limits, MAX_PARTS, outline, subpath};
 use super::exporter::{alpha_mask, white};
 use super::{Affine, BezPath, Exporter, Fill, NormalizedF32, Path, PathEl, Rect, Stroke, StrokeDash, Surface, krilla};
 use krilla::paint::{LineCap, LineJoin};
@@ -123,7 +123,7 @@ impl Exporter<'_> {
     /// on `page`. `opaque`: the paint is opaque everywhere. Neighboring pieces paint over each other, so
     /// a stroke that shows what is below it is painted once, through a mask of the pieces, or whole where
     /// there can be no mask ([`Self::masks_parts`]).
-    pub(super) fn draw_stroke(&self, s: &mut Surface, (bp, path): (&BezPath, &Path), stroke: Stroke, opaque: bool, page: Rect) {
+    pub(super) fn draw_stroke(&mut self, s: &mut Surface, (bp, path): (&BezPath, &Path), stroke: Stroke, opaque: bool, page: Rect) {
         s.set_fill(None);
         let over = self.covers(s, opaque, stroke.opacity);
         let found = if over || self.masks_parts(s) { self.stroke_pieces(s, bp, &stroke, page) } else { None };
@@ -136,6 +136,7 @@ impl Exporter<'_> {
             Some(found) => {
                 let white = Stroke { paint: white(), opacity: NormalizedF32::ONE, ..stroke.clone() };
                 let mask = alpha_mask(s, |ms| draw_pieces(ms, &found, &white));
+                self.masked = true;
                 let reach = Style::of(&stroke).reach() + 1.0;
                 let fill = Fill { paint: stroke.paint, opacity: stroke.opacity, rule: krilla::paint::FillRule::NonZero };
                 s.set_stroke(None);
@@ -150,8 +151,13 @@ impl Exporter<'_> {
     /// divided.
     fn stroke_pieces(&self, s: &Surface, bp: &BezPath, stroke: &Stroke, page: Rect) -> Option<Vec<(Path, Piece)>> {
         let limits = Limits::on_page(Affine::scale(self.page_unit) * super::exporter::ctm(s))?;
-        let found = pieces(bp, &Style::of(stroke), limits, page)?;
-        if found.iter().any(|p| self.past_reals(s, p.path.control_box())) {
+        let style = Style::of(stroke);
+        let reach = style.reach() + 1.0;
+        let found = pieces(bp, &style, limits, page)?;
+        // Pieces of whole contours have nothing to run over.
+        let cut = found.iter().any(|p| p.dashes != Dashes::AsWritten);
+        let shown = page.inflate(reach, reach).intersect(bp.control_box());
+        if (cut && limits.loses_overlap(shown)) || found.iter().any(|p| self.past_reals(s, p.path.control_box())) {
             return None;
         }
         found.into_iter().map(|p| Some((super::exporter::to_path(s, &p.path)?, p))).collect()
@@ -390,7 +396,8 @@ fn cut(contour: Contour, mut lengths: Vec<f64>, style: &Style, limits: Limits, o
             let skipped = if ends.0 { segs[from].subsegment(0.0..CUT.0).arclen(1e-6) } else { 0.0 };
             Dashes::From((d.offset + starts[from] + skipped).rem_euclid(d.period()))
         });
-        Piece { path: BezPath::from_path_segments((from..=to).map(part)), cap, dashes }
+        // In one subpath, which has a join at each corner and dashes that go on around it.
+        Piece { path: subpath((from..=to).map(part)), cap, dashes }
     };
     let (mut from, mut length, mut start_cut) = (0, style.caps(), ring && long(&segs[0]));
     // The last segment after the first one of the piece that the piece can end in.
@@ -526,6 +533,34 @@ mod tests {
                     let drawn = found.iter().any(|piece| paints(&piece.path, p, style.width));
                     assert_eq!(drawn, paints(path, p, style.width), "at {p:?}, {cap:?}");
                 }
+            }
+        }
+    }
+
+    /// The end of a piece of a line from 64.1 to 480.7 is a rounding error away from 480.7, where the next
+    /// line starts. A piece that started a contour there would lose the join and start its dashes over.
+    #[test]
+    fn a_piece_of_a_contour_at_fractions_of_a_point_is_one_contour() {
+        let mut path = BezPath::new();
+        path.move_to((0.0, 64.1));
+        for i in 1..40 {
+            path.line_to((f64::from(i) * 10.0, if i % 2 == 0 { 64.1 } else { 480.7 }));
+        }
+        let mut closed = path.clone();
+        closed.close_path();
+        let dashed = |array: Vec<f64>| Style { dash: Some(Dash { array, offset: 0.0 }), ..PLAIN };
+        // The closed contour is 16,822.7 long: the last of its long dashes runs on through its start.
+        let cases =
+            [("plain", &path, PLAIN), ("dashed", &path, dashed(vec![7.0, 4.0])), ("a dash through the start", &closed, dashed(vec![1000.0, 0.5]))];
+        for (name, path, style) in cases {
+            let found = pieces(path, &style, 10_000.0, PAGE).unwrap();
+            assert!(found.len() > 2, "{name}: {} pieces", found.len());
+            for piece in &found {
+                let starts = piece.path.elements().iter().filter(|el| matches!(el, PathEl::MoveTo(_))).count();
+                assert_eq!(starts, 1, "{name}: contours of a piece of {:?}", piece.dashes);
+            }
+            if name == "a dash through the start" {
+                assert_eq!(found[0].dashes, Dashes::Solid, "the dash that runs through the start");
             }
         }
     }
