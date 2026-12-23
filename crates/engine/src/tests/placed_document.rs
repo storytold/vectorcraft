@@ -3749,7 +3749,9 @@ fn expanded_symbol_art_keeps_the_opacity_of_its_pieces_in_a_saved_file() {
 fn expanded_placed_art_shows_the_moves_of_its_transform_effects() {
     let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
     let dir = Folder::new("placed-expanded-transform");
-    let (random, long) = (json!({"moveH": 80, "scaleH": 150, "random": true}), json!({"moveH": 1.0e7}));
+    // Placing takes only the art that draws on the artboard. With a copy, the object stays there and
+    // the copy takes the long move.
+    let (random, long) = (json!({"moveH": 80, "scaleH": 150, "random": true}), json!({"moveH": 1.0e7, "copies": 1}));
     for (i, params) in [random, long].into_iter().enumerate() {
         for (angle, scale) in [(30.0_f64, 200), (90.0, 200)] {
             let mut d = Document::new(100.0, 50.0);
@@ -3771,7 +3773,7 @@ fn expanded_placed_art_shows_the_moves_of_its_transform_effects() {
             assert!(!doc.has_placed());
             let mut effects = vec![];
             doc.walk(|n| effects.extend(n.appearance.effects.iter().map(|e| e.params.clone())));
-            let [e] = effects.as_slice() else { panic!("one effect stays: {effects:?}") };
+            let [e] = effects.as_slice() else { panic!("{params}, turned by {angle}: one effect stays: {effects:?}") };
             for hidden in ["moveMap", "scaleSharesSwapped"] {
                 assert!(e.get(hidden).is_none(), "turned by {angle}: {e} has {hidden}");
             }

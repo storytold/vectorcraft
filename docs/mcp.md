@@ -23074,7 +23074,9 @@ can't join the document, when placed documents in the envelope contain each othe
 documents directly in the envelope first, and when it also expands symbol instances, then those that are in the
 envelope after that. It counts only the files inside the ones it replaced. Transform effects that stay live on the art
 have the move of the placed art in their `moveH` and `moveV`. A move over 10,000,000 pt on either axis is shortened to
-that limit in the same direction, and with `random` on the effect takes new random shares of these values.
+that limit in the same direction, and with `random` on the effect takes new random shares of these values. In art placed
+at an angle other than a quarter turn, or skewed, an effect that turns, scales or reflects also keeps its `referenceMap`,
+which holds its reference point on the same point of the art.
 Type inside an envelope distorts as its glyph outlines, run by run in each run's paint, on the canvas and in every
 export (SVG, PDF, EPS, EMF/WMF, DXF).
 An envelope maps type from the bounds of its glyph outlines, underlines and strikethroughs instead of its laid-out
