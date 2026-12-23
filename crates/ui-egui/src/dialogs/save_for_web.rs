@@ -37,7 +37,7 @@ use crate::file_asks::{self, Owner};
 use crate::{VectorcraftApp, io};
 
 pub(super) mod color_table;
-pub(super) mod output_settings;
+pub(crate) mod output_settings;
 
 pub const KIND: &str = "saveForWeb";
 const WRONG_DOCUMENT: &str = "Save for Web belongs to the document that opened the dialog.";
@@ -718,7 +718,7 @@ fn update_presets(app: &mut VectorcraftApp, host: &craft::ui::shell::WindowDialo
     for event in events {
         let r = match event {
             WebPresetEvent::Saved(p) => {
-                let mut v = settings_of(&p.options, &app.web_export.table, None);
+                let mut v = export_of(app, &p.options, &app.web_export.table);
                 v["name"] = json!(p.name);
                 app.run("webExport.presets.save", v)
             }

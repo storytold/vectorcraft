@@ -10,7 +10,7 @@ use craft::ui::dialog::{DialogId, dialog_id};
 use craft::ui::patterns::form_dialogs::{HostedParamDialog, Param, ParamDialog, ParamKind, ParamTab};
 use craft::ui::runtime::requests::PathKind;
 use serde_json::{Value, json};
-use vectorcraft_engine::cmd::webexport::BACKGROUND_TYPES;
+use vectorcraft_engine::cmd::webexport::{BACKGROUND_TYPES, background_hidden};
 
 use crate::dialogs::png_options::{check, choice, color_choice, normalize_colors};
 use crate::dialogs::{form, host};
@@ -102,6 +102,18 @@ fn tabs(web: bool) -> Vec<ParamTab> {
         )
         .key("files"),
     ]
+}
+
+/// Empties the background image of an open Output Settings in `ui.inspect`'s list of open `dialogs` when the request may
+/// not see it ([`background_hidden`]).
+pub(crate) fn show_background(dialogs: &mut Value) {
+    for dialog in dialogs.as_array_mut().into_iter().flatten().filter(|d| d["key"] == KIND) {
+        if let Some(Value::String(image)) = dialog.pointer_mut("/fields/backgroundImage")
+            && background_hidden(image)
+        {
+            image.clear();
+        }
+    }
 }
 
 /// Answers the background image row's Browse.

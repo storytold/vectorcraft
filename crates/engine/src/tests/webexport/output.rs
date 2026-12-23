@@ -264,19 +264,27 @@ fn a_lone_slices_image_keeps_its_name_beside_the_path() {
     assert!(dir.join("page.gif").exists());
 }
 
-/// An exported image never replaces the background file the page copies. A copy may land on the file itself.
+/// An exported image never replaces the background file, copied or referred to. A copy may land on the file itself.
 #[test]
 fn an_export_does_not_replace_its_background_file() {
     let dir = vectorcraft_testkit::TempDir::new("web-output-replace");
     let path = dir.join("page.html").to_string_lossy().into_owned();
     let tile = dir.join("tile.gif");
     std::fs::write(&tile, b"GIF89a tile").unwrap();
-    let o = json!({"imagesFolder": "", "backgroundImage": tile.to_string_lossy()});
-    let p = json!({"path": path, "output": "html", "outputSettings": o});
-    let e = sliced(json!({"name": "tile"})).execute("document.exportForWeb", &p).unwrap_err().to_string();
-    assert!(e.contains("is the background image"), "{e}");
-    assert_eq!(std::fs::read_dir(&*dir).unwrap().count(), 1, "nothing is written");
-    run(&mut sliced(json!({"name": "logo"})), "document.exportForWeb", p);
+    let whole = tile.to_string_lossy().into_owned();
+    for (image, copy) in [(whole.as_str(), true), (whole.as_str(), false), ("tile.gif", false)] {
+        let o = json!({"imagesFolder": "", "backgroundImage": image, "copyBackground": copy});
+        let p = json!({"path": path, "output": "html", "outputSettings": o});
+        let mut s = two_colours();
+        // One slice over all the art: its image is the last file unless the background is copied.
+        run(&mut s, "object.slice.create", json!({"x": 0, "y": 0, "width": 40, "height": 30}));
+        run(&mut s, "object.slice.options", json!({"name": "tile"}));
+        let e = s.execute("document.exportForWeb", &p).unwrap_err().to_string();
+        assert!(e.contains("is the background image"), "{image}, copy {copy}: {e}");
+        assert_eq!(std::fs::read_dir(&*dir).unwrap().count(), 1, "nothing is written");
+    }
+    let o = json!({"imagesFolder": "", "backgroundImage": whole});
+    run(&mut sliced(json!({"name": "logo"})), "document.exportForWeb", json!({"path": path, "output": "html", "outputSettings": o}));
     assert_eq!(std::fs::read(&tile).unwrap(), b"GIF89a tile");
 }
 
@@ -296,7 +304,7 @@ fn a_background_file_outside_the_read_roots_is_not_shown() {
     let path = |folder: &std::path::Path| folder.join("tile.gif").to_string_lossy().into_owned();
     let url = format!("File://{}", path(&outside));
     for (tile, shown) in [(path(&outside), false), (url, false), ("../clients/tile.gif".into(), false), (path(&inside), true)] {
-        run(&mut s, "webExport.settings", json!({"outputSettings": {"backgroundImage": tile}}));
+        run(&mut s, "webExport.settings", json!({"outputSettings": {"backgroundImage": tile, "copyBackground": false}}));
         let mut preset = s.last_web_settings().to_json();
         preset["name"] = json!("Tiled");
         run(&mut s, "webExport.presets.save", preset);
@@ -354,6 +362,8 @@ fn bad_output_settings_are_refused() {
         (json!({"imagesFolder": ".."}), "imagesFolder `..`"),
         (json!({"backgroundColor": "beige-ish"}), "backgroundColor `beige-ish`"),
         (json!({"backgroundImage": "/art/tile.psd"}), "backgroundImage `/art/tile.psd`"),
+        // A page reads it from its own folder; a copy has no folder to read it from.
+        (json!({"backgroundImage": "art/tile.png"}), "backgroundImage `art/tile.png`: give the whole path"),
     ] {
         let e = refused(&mut s, o.clone());
         assert!(e.contains(says), "{o}: {e}");

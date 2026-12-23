@@ -26,7 +26,9 @@ use super::{CommandSpec, Result, Session, always, bad, bool_or, cmd, f64_or, has
 
 mod output;
 
-pub use output::{BACKGROUND_TYPES, HtmlCase, Indent, LineEndings, OutputSettings, PageEncoding, PageView, SlicePositions};
+pub use output::{
+    BACKGROUND_TYPES, HtmlCase, Indent, LineEndings, OutputSettings, PageEncoding, PageView, SlicePositions, hidden as background_hidden,
+};
 use output::{Names, Page};
 
 const C: &str = "document.exportForWeb";
@@ -1245,7 +1247,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let whole = files.len() == 1 && files.first().is_some_and(|f| f.name == format!("{stem}.{}", settings.format.ext()));
     let targets: Vec<String> = if whole { vec![path.to_string()] } else { files.iter().map(|f| format!("{dir}{}", f.name)).collect() };
     if settings.output == WebOutput::Html {
-        settings.output_settings.keep_background(&targets).map_err(|e| bad(C, e))?;
+        settings.output_settings.keep_background(dir, &targets).map_err(|e| bad(C, e))?;
     }
     super::fileio::portal_grants_only(path, targets.iter().map(String::as_str))?;
     if let Some(slot) = &mut s.web_hand_off {

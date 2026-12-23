@@ -18743,8 +18743,8 @@ background. The defaults write the page described above.
   `class` (in the style sheet). `sliceName` is a name pattern for slices without a name of their own.
 - Background: `pageView: background` (default `image`) repeats the whole image behind an empty page, without slices.
   `backgroundImage` is a GIF, JPEG, PNG, SVG, WebP, AVIF or BMP file, or a URL, repeated behind the art.
-  `copyBackground` (default true) copies a file of at most 64 MB into the images folder; false makes the page refer to
-  it where it is. An address that starts with `//` is a URL on every system, so a file on a Windows network share is
+  `copyBackground` (default true) copies a file of at most 64 MB, given by its whole path, into the images folder;
+  false makes the page refer to it where it is, a relative path from the page's folder. An address that starts with `//` is a URL on every system, so a file on a Windows network share is
   given with backslashes. `backgroundColor` is `none` (default), `matte`, `white`, `black` or `"#rrggbb"`.
 - Files: `fileName` is a name pattern for the slice images and the image beside a page, and `imagesFolder` (default
   `images`) is the one folder they go to; an empty name puts them beside the page.
@@ -18756,8 +18756,10 @@ images without a page; the rest applies to the page. A key that is not in this l
 characters, a folder that is not one safe folder name, a color or file type that cannot be used, a background file
 that cannot be read or that an exported image would replace, and characters in a slice's own script or style sheet
 that `latin1` cannot hold are errors, and nothing is written. Automation confined to read roots gets settings without a
-`backgroundImage` file outside them or a `file:` URL, and an export that uses one is refused. `webExport.settings` remembers the keys given and keeps the others. The help page describes the
-dialog (https://help.adobe.com/archive/en_US/illustrator/cs3/illustrator_cs3_help.pdf#page=383); the names of the keys,
+`backgroundImage` file outside them or a `file:` URL, and an export that uses one is refused. `webExport.settings`
+remembers the keys given and keeps the others. A preset saved in the dialog holds the output settings, for
+`document.exportForWeb {preset}`; picking a preset in the dialog keeps the ones Output Settings remembers. The help
+page describes the dialog (https://help.adobe.com/archive/en_US/illustrator/cs3/illustrator_cs3_help.pdf#page=383); the names of the keys,
 their defaults and the limits are VectorCraft's own.
 
 ```json

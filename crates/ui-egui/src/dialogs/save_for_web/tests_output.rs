@@ -1,7 +1,7 @@
 //! Output Settings over Save for Web: what it opens on, what OK and Cancel leave, and what Save then writes.
 
 use craft::ui::dialog::{DialogId, dialog_id};
-use craft::ui::patterns::form_dialogs::HostedParamDialog;
+use craft::ui::patterns::form_dialogs::{HostedParamDialog, SaveForWebOptions, WebPreset, WebPresetEvent};
 use egui::accesskit::Role;
 use serde_json::{Value, json};
 
@@ -130,6 +130,47 @@ fn browse_fills_the_background_image() {
     crate::tests_picks::poll(&mut app, &ctx);
     frame(&mut app);
     assert_eq!(fields(&app).expect("the dialog is open")["backgroundImage"], tile.as_str());
+}
+
+/// A preset saved in Save for Web holds the output settings too, for the exports that name it.
+#[test]
+fn a_saved_preset_holds_the_output_settings() {
+    let dir = vectorcraft_testkit::TempDir::new("sfw-output-preset");
+    let mut app = opened(&dir, false);
+    edit(&mut app, "imagesFolder", json!("art"));
+    confirm(&mut app);
+    let dialogs = host(&app);
+    let saved = WebPresetEvent::Saved(WebPreset::new("Site", SaveForWebOptions::default()));
+    super::update_presets(&mut app, &dialogs, vec![saved], false);
+    let preset = app.session.prefs.web_export_presets.last().expect("the preset is saved");
+    assert_eq!((preset.name.as_str(), preset.settings.output_settings.images_folder.as_str()), ("Site", "art"));
+}
+
+/// `ui.inspect` leaves out a page background the request may not read: remembered, in a preset and in the open dialog.
+#[test]
+fn inspect_leaves_out_a_background_outside_the_read_roots() {
+    use vectorcraft_engine::file_access::{AutomationRoots, confine};
+
+    let dir = vectorcraft_testkit::TempDir::new("sfw-output-roots");
+    let (inside, outside) = (dir.join("in"), dir.join("clients"));
+    for folder in [&inside, &outside] {
+        std::fs::create_dir_all(folder).unwrap();
+        std::fs::write(folder.join("backdrop.png"), b"").unwrap();
+    }
+    let roots = AutomationRoots::new(&[inside.as_path()], &[]).unwrap();
+    for (folder, shown) in [(&outside, 0), (&inside, 3)] {
+        let (mut app, _) = app(&dir, false);
+        let o = json!({"backgroundImage": folder.join("backdrop.png").to_string_lossy()});
+        app.run("webExport.settings", json!({ "outputSettings": o })).unwrap();
+        app.run("webExport.presets.save", json!({"name": "Tiled", "outputSettings": o})).unwrap();
+        app.ui.engine_prefs = app.session.prefs.to_json();
+        app.run("file.saveForWeb", json!({})).unwrap();
+        set(&mut app, "outputSettingsOpen", json!(true));
+        settle(&mut app);
+        let inspected = confine(roots.as_ref(), || crate::testing::control_reply(&mut app, "ui.inspect", json!({})));
+        assert_eq!(inspected["ok"], true, "{inspected}");
+        assert_eq!(inspected.to_string().matches("backdrop.png").count(), shown);
+    }
 }
 
 /// The web build has no file to copy: a background given by path is one the page refers to.

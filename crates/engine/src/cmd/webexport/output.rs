@@ -198,10 +198,15 @@ impl OutputSettings {
             return Err(format!("outputSettings.imagesFolder `{}`: one folder name, or empty for the page's own folder", self.images_folder));
         }
         self.color([0; 3])?;
-        if let Some(path) = self.copied_background()
-            && background_type(path).is_none()
-        {
-            return Err(format!("outputSettings.backgroundImage `{path}`: a {} file, or a URL", BACKGROUND_TYPES.join(", ")));
+        if let Some(path) = self.copied_background() {
+            let shown = fileio::shown_path(path);
+            if background_type(path).is_none() {
+                return Err(format!("outputSettings.backgroundImage `{shown}`: a {} file, or a URL", BACKGROUND_TYPES.join(", ")));
+            }
+            // A page reads a relative path from its own folder, a copy from the app's.
+            if !is_whole(path) {
+                return Err(format!("outputSettings.backgroundImage `{shown}`: give the whole path of a file to copy, or turn copyBackground off"));
+            }
         }
         Ok(())
     }
@@ -243,11 +248,13 @@ impl OutputSettings {
         Ok(Some((name.to_string(), bytes)))
     }
 
-    /// Refuse an export whose page or images (`targets`, the background's copy last) would replace the background file
-    /// it copies. The copy itself may be that file.
-    pub(super) fn keep_background(&self, targets: &[String]) -> Result<(), String> {
-        let Some(source) = self.copied_background().and_then(|path| std::fs::canonicalize(path).ok()) else { return Ok(()) };
-        let images = targets.split_last().map_or(targets, |(_, images)| images);
+    /// Refuse an export into the folder `dir` whose page or images (`targets`, the background's copy last) would replace
+    /// the background file. The copy itself may be that file.
+    pub(super) fn keep_background(&self, dir: &str, targets: &[String]) -> Result<(), String> {
+        let Some(path) = self.background().filter(|b| !is_url(b)) else { return Ok(()) };
+        let path = if is_whole(path) { path.to_string() } else { format!("{dir}{path}") };
+        let Ok(source) = std::fs::canonicalize(path) else { return Ok(()) };
+        let images = targets.split_last().filter(|_| self.copy_background).map_or(targets, |(_, images)| images);
         match images.iter().find(|target| std::fs::canonicalize(target).is_ok_and(|target| target == source)) {
             Some(target) => Err(format!("{target} is the background image: name the exported images or their folder another way")),
             None => Ok(()),
@@ -256,7 +263,7 @@ impl OutputSettings {
 
     /// Leave out a background file the request being served may not see.
     pub(super) fn leave_out_unreadable_background(&mut self) {
-        if hidden(self.background_image.trim()) {
+        if hidden(&self.background_image) {
             self.background_image.clear();
         }
     }
@@ -297,14 +304,19 @@ fn is_url(s: &str) -> bool {
         })
 }
 
-/// Whether the request being served may not see `background`: a path from a root, a drive, `.`, `..` or `~` that a
-/// reply does not name whole, or, for a request with read roots, any `file:` URL.
-fn hidden(background: &str) -> bool {
+/// Whether `path` starts at a root or a drive.
+fn is_whole(path: &str) -> bool {
+    path.starts_with(['/', '\\']) || path.as_bytes().get(1) == Some(&b':')
+}
+
+/// Whether the request being served may not see the background image `background`: a path from a root, a drive, `.`,
+/// `..` or `~` that a reply does not name whole, or, for a request with read roots, any `file:` URL.
+pub fn hidden(background: &str) -> bool {
+    let background = background.trim();
     if is_url(background) {
         return crate::file_access::current().is_some() && background.get(..5).is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:"));
     }
-    let placed = background.starts_with(['/', '\\', '.', '~']) || background.as_bytes().get(1) == Some(&b':');
-    placed && fileio::shown_path(background) != background
+    (is_whole(background) || background.starts_with(['.', '~'])) && fileio::shown_path(background) != background
 }
 
 /// The byte of `c` in ISO 8859-1. Browsers read the bytes 0x80 to 0x9F of a page in it as other characters.
