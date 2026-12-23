@@ -146,7 +146,8 @@ fn lister_hides_unlisted(service: bool) -> bool {
 /// read with their subfolders after the platform's. The lock is held while they are handed to
 /// [`FontDb::global`]'s catalog, so of two changes the last one stays.
 #[cfg(not(target_arch = "wasm32"))]
-static USER_FONT_DIRS: std::sync::RwLock<UserFontDirs> = std::sync::RwLock::new(UserFontDirs { dirs: Vec::new(), confined: false, real: Vec::new() });
+static USER_FONT_DIRS: std::sync::RwLock<UserFontDirs> =
+    std::sync::RwLock::new(UserFontDirs { dirs: Vec::new(), confined: false, real: Vec::new(), place: Vec::new() });
 
 /// The user's font folders ([`set_user_font_dirs`]).
 #[cfg(not(target_arch = "wasm32"))]
@@ -154,23 +155,43 @@ struct UserFontDirs {
     dirs: Vec<PathBuf>,
     /// They were chosen by a confined caller ([`set_user_font_dirs_confined`]).
     confined: bool,
-    /// Where `dirs` were when they were set: their real paths, through the nearest existing
-    /// folder for one that doesn't exist yet ([`real_place`]).
+    /// Where `dirs` were when they were set, when they are confined (else empty): their real
+    /// paths, through the nearest existing folder for one that doesn't exist yet ([`real_place`]).
     real: Vec<PathBuf>,
+    /// Where each of `dirs` itself was then, when they are confined (else empty): its name in the
+    /// real path of its parent ([`own_place`]), which differs from its real path when it was given
+    /// as a link.
+    place: Vec<PathBuf>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl UserFontDirs {
-    /// `dirs`, found where they are now; `confined` as [`set_user_font_dirs_confined`] takes it.
+    /// `dirs`, confined ones found where they are now (ordinary ones aren't looked up on disk);
+    /// `confined` as [`set_user_font_dirs_confined`] takes it.
     fn new(dirs: Vec<PathBuf>, confined: bool) -> Self {
-        let real = dirs.iter().map(|dir| real_place(dir)).collect();
-        Self { dirs, confined, real }
+        let (real, place) = if confined {
+            (dirs.iter().map(|dir| real_place(dir)).collect(), dirs.iter().map(|dir| own_place(dir)).collect())
+        } else {
+            (vec![], vec![])
+        };
+        Self { dirs, confined, real, place }
     }
 
     /// The folders, each with its real path when it was set when it is confined: the Type 1 search
     /// ([`type1_roots`]) skips a confined one whose real path is another now.
     fn type1_roots(&self) -> Vec<(PathBuf, Option<PathBuf>)> {
-        self.dirs.iter().zip(&self.real).map(|(dir, real)| (dir.clone(), self.confined.then(|| real.clone()))).collect()
+        if !self.confined {
+            return self.dirs.iter().map(|dir| (dir.clone(), None)).collect();
+        }
+        self.dirs.iter().zip(&self.real).map(|(dir, real)| (dir.clone(), Some(real.clone()))).collect()
+    }
+
+    /// The confined folders, each as given, with its real path and its own place when it was set.
+    fn confined_places(&self) -> Vec<Confined<'_>> {
+        if !self.confined {
+            return vec![];
+        }
+        self.dirs.iter().zip(&self.real).zip(&self.place).map(|((given, real), place)| Confined { given, real, place }).collect()
     }
 
     /// The folders VectorCraft adds to the platform's: its own Fonts folder ([`set_app_font_dir`]),
@@ -219,8 +240,10 @@ pub fn set_user_font_dirs_confined(dirs: Vec<PathBuf>, confined: bool) {
         // Made before the folders change, so that its catalog finds now where confined ones are, and
         // a database being made on another thread takes these folders too. Making it scans nothing.
         let db = super::FontDb::global();
+        // Found on disk before the lock is taken.
+        let dirs = UserFontDirs::new(dirs, confined);
         let mut user = USER_FONT_DIRS.write().unwrap_or_else(std::sync::PoisonError::into_inner);
-        *user = UserFontDirs::new(dirs, confined);
+        *user = dirs;
         FONT_DIRS_CHANGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // Its next check for installed fonts ([`FontDb::installed_fonts_changed`]) reports the change.
         user.apply(&db.catalog);
@@ -282,7 +305,7 @@ fn type1_roots_of(platform: Vec<PathBuf>, app: Option<PathBuf>, user: &UserFontD
     let mut roots: Vec<(PathBuf, Option<PathBuf>)> = app.into_iter().map(|dir| (dir, None)).collect();
     roots.extend(user.type1_roots());
     roots.extend(platform.into_iter().map(|path| (path, None)));
-    let confined: Vec<(&PathBuf, &PathBuf)> = if user.confined { user.dirs.iter().zip(&user.real).collect() } else { vec![] };
+    let confined = user.confined_places();
     for (path, real) in &mut roots {
         if real.is_none() {
             *real = confined_real(path, &confined).or_else(|| linked_confined_real(path, &confined));
@@ -291,18 +314,29 @@ fn type1_roots_of(platform: Vec<PathBuf>, app: Option<PathBuf>, user: &UserFontD
     roots
 }
 
-/// [`confined_real`] of where the link `path` leads, or a link it leads to (at most 8), when that is
-/// a confined folder or inside one: `~/.fonts` made a link to a folder in the Additional Fonts
-/// Folder keeps to it once a link takes that folder's place.
+/// [`confined_real`] of `path` with its links followed one at a time, the first link in it each
+/// time (at most 8), when that leads to a confined folder or inside one: `~/.fonts` made a link
+/// to the Additional Fonts Folder or a folder in it, with `path` that link or a folder below it,
+/// keeps to the folder once a link takes its place.
 #[cfg(not(target_arch = "wasm32"))]
-fn linked_confined_real(path: &Path, confined: &[(&PathBuf, &PathBuf)]) -> Option<PathBuf> {
+fn linked_confined_real(path: &Path, confined: &[Confined<'_>]) -> Option<PathBuf> {
     if confined.is_empty() {
         return None;
     }
-    let mut at = path.to_path_buf();
+    let mut at = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     for _ in 0..8 {
-        let target = std::fs::read_link(&at).ok()?;
-        at = at.parent().map_or_else(|| target.clone(), |parent| parent.join(&target));
+        let parts: Vec<std::path::Component<'_>> = at.components().collect();
+        let mut prefix = PathBuf::new();
+        let mut followed = None;
+        for (i, part) in parts.iter().enumerate() {
+            prefix.push(part);
+            if let Ok(target) = std::fs::read_link(&prefix) {
+                let led = prefix.parent().map_or_else(|| target.clone(), |parent| parent.join(&target));
+                followed = Some(parts[i + 1..].iter().fold(led, |led, part| led.join(part)));
+                break;
+            }
+        }
+        at = followed?;
         if let Some(real) = confined_real(&at, confined) {
             return Some(real);
         }
@@ -310,14 +344,36 @@ fn linked_confined_real(path: &Path, confined: &[(&PathBuf, &PathBuf)]) -> Optio
     None
 }
 
-/// The real path `path` had when the confined folders `confined` (each with its real path then)
-/// were set, when it is one of them or is inside one: by its path as written below the folder's,
-/// or by where one of the folders holding it is itself (its name in the real path of the folder
-/// above, which stays when a link takes its place) being the folder's real path then, as the font
-/// catalog finds a confined folder however a path spells it. `..` is taken as leaving the name
-/// before it. `None` without confined folders, without a look at the disk.
+/// A confined folder as it was set ([`UserFontDirs::confined_places`]).
 #[cfg(not(target_arch = "wasm32"))]
-fn confined_real(path: &Path, confined: &[(&PathBuf, &PathBuf)]) -> Option<PathBuf> {
+struct Confined<'a> {
+    /// The path given.
+    given: &'a PathBuf,
+    /// Its real path then.
+    real: &'a PathBuf,
+    /// Where the folder itself was then ([`own_place`]).
+    place: &'a PathBuf,
+}
+
+/// Where `path` itself is: its name in the real path of the folder holding it. Unlike its real
+/// path, it stays when a link takes the place of `path`, and it is the link's own place when
+/// `path` is a link.
+#[cfg(not(target_arch = "wasm32"))]
+fn own_place(path: &Path) -> PathBuf {
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => real_place(parent).join(name),
+        _ => real_place(path),
+    }
+}
+
+/// The real path `path` had when the confined folders `confined` were set, when it is one of them
+/// or is inside one: by its path as written below the folder's, or by where one of the folders
+/// holding it is itself ([`own_place`]) being the folder's real path or own place then, as the
+/// font catalog finds a confined folder however a path spells it, a folder given as a link
+/// included. `..` is taken as leaving the name before it. `None` without confined folders,
+/// without a look at the disk.
+#[cfg(not(target_arch = "wasm32"))]
+fn confined_real(path: &Path, confined: &[Confined<'_>]) -> Option<PathBuf> {
     if confined.is_empty() {
         return None;
     }
@@ -332,18 +388,23 @@ fn confined_real(path: &Path, confined: &[(&PathBuf, &PathBuf)]) -> Option<PathB
         }
         out
     };
-    let written = flat(path);
-    confined.iter().find_map(|(dir, real)| {
-        if let Ok(rest) = written.strip_prefix(flat(dir)) {
-            return Some(real.join(rest));
+    let (raw, written) = (std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()), flat(path));
+    confined.iter().find_map(|dir| {
+        if let Ok(rest) = written.strip_prefix(flat(dir.given)) {
+            return Some(dir.real.join(rest));
         }
-        written.ancestors().find_map(|at| {
-            let (parent, name) = (at.parent()?, at.file_name()?);
-            if real_place(parent).join(name) != **real {
-                return None;
-            }
-            Some(real.join(written.strip_prefix(at).ok()?))
-        })
+        // The folders holding `path` as written, up to a `..` (the folder before it needn't hold
+        // what follows), then with each `..` taken as leaving the name before it.
+        let by_place = |base: &Path| {
+            base.ancestors().take_while(|at| at.file_name().is_some()).find_map(|at| {
+                let place = own_place(at);
+                if place != *dir.real && place != *dir.place {
+                    return None;
+                }
+                Some(dir.real.join(base.strip_prefix(at).ok()?))
+            })
+        };
+        by_place(&raw).or_else(|| by_place(&written))
     })
 }
 

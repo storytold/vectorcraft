@@ -203,26 +203,38 @@ fn the_type1_search_reads_no_font_from_outside_a_confined_folder() {
 
 /// A confined folder that is also one of the platform's font folders (`~/.fonts`), or holds one,
 /// keeps its confinement in the Type 1 search, which lists it twice, also when the platform spells
-/// the path through a link to a folder above it or lists a link to a folder in it: a link put in
-/// the place of the folder or of that folder gives no font from outside.
+/// the path through a link to a folder above it, lists a link to a folder in it or a folder below a
+/// link to it (`mid/sub`), spells it with a `..` after a link that leads elsewhere, and when the
+/// folder was given as a link (`given`, to `picked`) that the platform reaches through another
+/// path: a link put in the place of the folder or of that folder gives no font from outside.
 #[test]
 fn a_platform_font_folder_in_a_confined_folder_stays_confined_for_the_type1_search() {
     let reads = cfg!(any(target_os = "linux", target_os = "android"));
-    for platform in ["picked", "picked/sub", "alias/picked/sub", "link"] {
-        for (swapped, read) in [(Swapped::Nothing, reads), (Swapped::Subfolder, false), (Swapped::Folder, false)] {
-            let root = TempDir::new(&format!("type1-platform-{}-{swapped:?}", platform.replace('/', "-")));
-            let (picked, outside) = (root.0.join("picked"), root.0.join("outside"));
-            for dir in [&picked, &outside] {
-                std::fs::create_dir_all(dir.join("sub")).unwrap();
-                std::fs::write(dir.join("sub/Swap.pfb"), super::super::type1::type1_font("ConfinedSwap-Bold", "", "", true)).unwrap();
+    let cases = [
+        ("picked", &["picked", "picked/sub", "alias/picked/sub", "link", "mid/sub", "deep/l/../picked/sub"][..]),
+        ("given", &["alias/given", "alias/given/sub"][..]),
+    ];
+    for (folder, platforms) in cases {
+        for platform in platforms {
+            for (swapped, read) in [(Swapped::Nothing, reads), (Swapped::Subfolder, false), (Swapped::Folder, false)] {
+                let root = TempDir::new(&format!("type1-platform-{folder}-{}-{swapped:?}", platform.replace('/', "-")));
+                let (picked, outside) = (root.0.join("picked"), root.0.join("outside"));
+                for dir in [&picked, &outside] {
+                    std::fs::create_dir_all(dir.join("sub")).unwrap();
+                    std::fs::write(dir.join("sub/Swap.pfb"), super::super::type1::type1_font("ConfinedSwap-Bold", "", "", true)).unwrap();
+                }
+                symlink(&root.0, root.0.join("alias")).unwrap();
+                symlink(root.0.join("picked/sub"), root.0.join("link")).unwrap();
+                symlink(&picked, root.0.join("given")).unwrap();
+                symlink(&picked, root.0.join("mid")).unwrap();
+                std::fs::create_dir(root.0.join("deep")).unwrap();
+                symlink(&outside, root.0.join("deep/l")).unwrap();
+                let user = UserFontDirs::new(vec![root.0.join(folder)], true);
+                swap(&root, swapped);
+                let roots = type1_roots_of(vec![root.0.join(platform)], None, &user);
+                let fonts = super::super::type1::installed_type1_fonts(&roots);
+                assert_eq!(fonts.iter().any(|f| f.postscript == "ConfinedSwap-Bold"), read, "{folder} {platform} {swapped:?}");
             }
-            symlink(&root.0, root.0.join("alias")).unwrap();
-            symlink(root.0.join("picked/sub"), root.0.join("link")).unwrap();
-            let user = UserFontDirs::new(vec![picked], true);
-            swap(&root, swapped);
-            let roots = type1_roots_of(vec![root.0.join(platform)], None, &user);
-            let fonts = super::super::type1::installed_type1_fonts(&roots);
-            assert_eq!(fonts.iter().any(|f| f.postscript == "ConfinedSwap-Bold"), read, "{platform} {swapped:?}");
         }
     }
 }
