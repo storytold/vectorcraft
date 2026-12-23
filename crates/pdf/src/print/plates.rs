@@ -2729,8 +2729,9 @@ mod mask_tests {
                 ..Default::default()
             }),
         };
-        let placed =
-            place_brush_file(&mut doc, "translated-scatter-mask", craft_geom::Affine::translate((31.0, 13.0)), linked_brush_art(brush, true));
+        // Read files are kept by key for every test of the process: each document has a key of its own.
+        let key = if repeated { "repeated-scatter-mask" } else { "translated-scatter-mask" };
+        let placed = place_brush_file(&mut doc, key, craft_geom::Affine::translate((31.0, 13.0)), linked_brush_art(brush, true));
         let mask = if repeated {
             let grid = vectorcraft_doc::RepeatKind::Grid {
                 h_spacing: 10.0,
