@@ -24,7 +24,7 @@ use std::rc::Rc;
 
 use craft_svg::tree::usvg::roxmltree;
 
-use super::css::{self, Styles, XNode, split_decls, strip_comments};
+use super::css::{self, Styles, XNode, parse_decls, split_decls, strip_comments};
 use super::prepass::without_sheets;
 use super::{Edits, SVG_NS, budget};
 
@@ -625,8 +625,10 @@ impl<'a, 'i> Walk<'a, 'i> {
         let kept = without_variables(written);
         if kept.is_some() || !style.is_empty() {
             let kept = kept.unwrap_or_else(|| strip_comments(written));
-            let kept = split_decls(&kept).into_iter().filter(|d| !d.trim().is_empty());
-            let (whole, partly): (Vec<&str>, Vec<&str>) = kept.chain(style.iter().map(String::as_str)).partition(|d| is_whole(d));
+            let kept = split_decls(&kept).into_iter().filter(|d| !d.trim().is_empty()).flat_map(longhands);
+            let (whole, mut partly): (Vec<String>, Vec<String>) = kept.chain(style).partition(|d| is_whole(d));
+            // Those go last, so one that another overrides goes: it would win there.
+            partly.retain(|d| parse_decls(d).iter().all(|(name, value, _)| declared.get(name).is_none_or(|v| v == value)));
             edits.set(svg, n, "style", &crate::xml_escape(&[whole, partly].concat().join(";")));
         }
     }
@@ -662,6 +664,16 @@ fn inline(svg: &str, xml: &roxmltree::Document, mut edits: Edits, warnings: &mut
     let text = without_sheets(&plain, &super::parse(&plain).ok()?, warnings)?;
     let count = |xml: &roxmltree::Document| xml.descendants().filter(XNode::is_element).count();
     (count(&super::parse(&text).ok()?) == count(xml)).then_some(text)
+}
+
+/// Declaration `decl`, a `font` or `marker` as its longhands: those after it may override some of them.
+fn longhands(decl: &str) -> Vec<String> {
+    let name = decl.split_once(':').map_or("", |(name, _)| name.trim());
+    if !["font", "marker"].iter().any(|k| name.eq_ignore_ascii_case(k)) {
+        return vec![decl.to_string()];
+    }
+    let important = |is: bool| if is { "!important" } else { "" };
+    parse_decls(decl).into_iter().map(|(name, value, is)| format!("{name}:{value}{}", important(is))).collect()
 }
 
 /// Does usvg read declaration `decl` whole? It reads nothing after one it doesn't, such as one with a

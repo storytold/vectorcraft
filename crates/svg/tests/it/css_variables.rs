@@ -114,6 +114,10 @@ fn the_declarations_beside_a_variable_apply() {
     assert_eq!(import_with_report(&entity).unwrap().1, ["CSS variables couldn't be worked out"]);
     let filter = "filter:drop-shadow(0 0 2px rgba(0, 0, 0, .5))";
     assert_eq!(drawn("", &format!(r#"{RECT} style="fill:var(--c, red);{filter}"/>"#)).0, "red");
+    // One usvg can't read doesn't override those after it.
+    let dash = "stroke:lime;stroke-width:var(--w, 60);stroke-dasharray:0.1 999 / 1";
+    assert_eq!(drawn("", &format!(r#"{RECT} style="{dash};stroke-dasharray:none"/>"#)).0, "lime");
+    assert_eq!(drawn("", &format!(r#"{RECT} style="{dash};stroke-dasharray:var(--d, none)"/>"#)).0, "lime");
     // Text that only looks like either.
     assert_eq!(drawn(".a--b{fill:red}", &format!(r#"{RECT} class="a--b" style="font-family:'var(--x)'"/>"#)), ("red", vec![]));
 }
@@ -233,6 +237,12 @@ fn shorthands_with_a_variable_and_longhands_override_each_other_in_order() {
     assert_eq!(size(&format!("{sheet}text{{font:var(--f)}}"), r#"font-size="10""#), 30.0);
     assert!(type_style(sheet, r#"<text y="30" style="font:var(--f)">H</text>"#).1.contains("Bold"));
     assert_eq!(type_style("", r#"<g font-size="40"><text y="30" style="font-size:var(--s, initial)">H</text></g>"#).0, 12.0);
+    // One without a variable keeps its place too, with a line height, which usvg can't read.
+    let plain = "font:10px/1.5 serif";
+    assert_eq!(size("", &format!(r#"style="{plain};font-size:20px;fill:var(--c,red)""#)), 20.0);
+    assert_eq!(size("", &format!(r#"style="{plain};font-size:var(--s,30px)""#)), 30.0);
+    assert_eq!(size("", &format!(r#"style="font-size:var(--s,30px);{plain}""#)), 10.0);
+    assert_eq!(size("", &format!(r#"style="{plain}!important;font-size:20px;fill:var(--c,red)""#)), 10.0);
     // usvg stops at the line height.
     let group = format!(r#"<g style="fill:red">{RECT}/></g>"#);
     assert_eq!(drawn(&format!("{sheet}g{{font:var(--f)}}"), &group).0, "red");
