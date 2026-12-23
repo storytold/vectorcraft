@@ -749,6 +749,65 @@ fn area_type() -> TextObject {
     t
 }
 
+/// Text wraps around a clip group by the objects in its clipping path that clip, not by a symbol
+/// instance, a guide or a hidden member there.
+#[test]
+fn a_clip_group_wraps_by_what_clips_in_its_clipping_path() {
+    use crate::{Appearance, Node, NodeId, NodeKind};
+    use std::sync::Arc;
+
+    let square = |id: u64, x: f64| Node::path(NodeId(id), craft_geom::shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), Appearance::default());
+    let shape = Arc::new(square(1, 0.0));
+    let instance = Node::new(NodeId(2), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: Affine::translate((200.0, 0.0)) });
+    let mut guide = square(3, 200.0);
+    if let NodeKind::Path { guide, .. } = &mut guide.kind {
+        *guide = true;
+    }
+    let mut hidden = square(4, 200.0);
+    hidden.visible = false;
+    for other in [instance, guide, hidden] {
+        let mask = Arc::new(Node::group(NodeId(5), vec![shape.clone(), Arc::new(other)]));
+        let clip = Node::new(NodeId(6), NodeKind::Group { children: vec![mask, Arc::new(square(7, 0.0))], clip: true });
+        assert_eq!(wrap_outline(&clip).subpaths, shape.path_data().unwrap().subpaths);
+    }
+}
+
+/// Each object that clips in a clip group's clipping path is a member of the wrap shape of its own,
+/// so where two overlap no hole is left for text. The clip group can be nested in a group or be the
+/// clipping path of another clip group.
+#[test]
+fn overlapping_objects_in_a_clip_groups_clipping_path_wrap_as_members() {
+    use crate::{Appearance, Document, LayerColor, Node, NodeId, NodeKind};
+    use std::sync::Arc;
+
+    let square = |id: u64, x: f64| {
+        let path = craft_geom::shapes::rectangle(Rect::new(x, 40.0, x + 20.0, 60.0));
+        Arc::new(Node::path(NodeId(id), path, Appearance::default()))
+    };
+    let mask = |group: bool| {
+        let children = vec![square(101, 60.0), square(102, 70.0)];
+        let mut mask = if group { Node::group(NodeId(103), vec![]) } else { Node::layer(NodeId(103), "Mask", LayerColor::Preset(0)) };
+        *mask.children_mut().unwrap() = children;
+        Arc::new(mask)
+    };
+    let clip = |id: u64, path: Arc<Node>| Node::new(NodeId(id), NodeKind::Group { children: vec![path, square(id + 1, 60.0)], clip: true });
+    let nested = clip(106, Arc::new(clip(104, mask(true))));
+    let grouped = Node::group(NodeId(106), vec![Arc::new(clip(104, mask(true)))]);
+    for (case, mut source) in [("group", clip(104, mask(true))), ("layer", clip(104, mask(false))), ("nested", nested), ("grouped", grouped)] {
+        source.extras_mut().wrap = Some(TextWrap::default());
+        let mut d = Document::new(300.0, 300.0);
+        let layer = d.default_layer();
+        let frame = d.alloc_id();
+        d.insert(layer, usize::MAX, Node::new(frame, NodeKind::Text(Box::new(area_type())))).unwrap();
+        d.insert(layer, usize::MAX, source).unwrap();
+        assert_eq!(resolve_wrap(None, &mut d), vec![frame], "{case}");
+        let NodeKind::Text(t) = &d.node(frame).unwrap().kind else { panic!("the frame is area type") };
+        assert_eq!((t.wrap[0].path.subpaths.len(), t.wrap[0].member_ends.as_slice()), (2, [1].as_slice()), "{case}");
+        // Eight anchors, two subpaths, two possible member boundaries and the shape.
+        assert_eq!(wrap_copy_units(&d), 13, "{case}");
+    }
+}
+
 #[test]
 fn repainting_a_wrap_path_keeps_cached_shapes_at_the_work_limit() {
     use crate::{Appearance, Document, Node, NodeKind};
@@ -1124,6 +1183,188 @@ fn fragment_scaling_keeps_inline_art_raise() {
     }
 }
 
+/// Copied type takes its pattern tiles, placed gradients, strokes and contour distances at the size
+/// they are drawn at, and pasting stores them at the destination's scale. Strokes and contours
+/// scale by the square root of the absolute determinant.
+#[test]
+fn fragment_scaling_keeps_character_paints_and_strokes_as_drawn() {
+    use crate::color::{
+        Color, ContourDirection, ContourGradient, Freeform, FreeformPoint, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint,
+    };
+
+    let gradient = |kind| GradientPaint::new(Gradient::new(kind, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)]));
+    let tile = Affine::translate((3.0, 5.0)) * Affine::rotate(0.4);
+    let (start, end, at) = (Point::new(2.0, -8.0), Point::new(30.0, -8.0), Point::new(6.0, -4.0));
+    let mut placed = gradient(GradientKind::Linear);
+    placed.geom = Some(GradientGeom { start, end, aspect: 1.0, focal: None });
+    let mut points = gradient(GradientKind::Freeform);
+    points.freeform = Some(Freeform { points: vec![FreeformPoint::new(at, Color::BLACK)], ..Default::default() });
+    let mut contour = gradient(GradientKind::Contour);
+    contour.contour = Some(ContourGradient { distance: 5.0, direction: ContourDirection::Outward });
+    let fitted = Paint::Gradient(Box::new(gradient(GradientKind::Radial)));
+    let [placed, points, contour, unset_contour] = [placed, points, contour, gradient(GradientKind::Contour)].map(|g| Paint::Gradient(Box::new(g)));
+    let pattern = Paint::Pattern { pattern: "Dots".into(), xf: tile };
+    let run = |fill: &Paint, stroke: &Paint| {
+        let dash = Dash { pattern: vec![4.0, 2.0], offset: 1.0, align_corners: false };
+        let style = CharStyle { fill: fill.clone(), stroke: stroke.clone(), stroke_width: 2.0, stroke_dash: Some(dash), ..Default::default() };
+        TextRun::new("a", style)
+    };
+    let runs = vec![run(&pattern, &placed), run(&points, &pattern), run(&contour, &unset_contour), run(&fitted, &contour)];
+    let f = TypeFragment { runs, ..Default::default() };
+
+    // `f`'s paints are the ones above mapped through `a`; its strokes and contours are scaled by `mean`.
+    let check = |f: &TypeFragment, a: Affine, mean: f64| {
+        let near = |v: f64, to: f64| assert!((v - to).abs() < 1e-9, "{v} != {to} at {a:?}");
+        let near_point = |p: Point, to: Point| assert!(p.distance(to) < 1e-9, "{p:?} != {to:?} at {a:?}");
+        let placed_tile = |p: &Paint| {
+            let Paint::Pattern { xf, .. } = p else { panic!("expected a pattern") };
+            for p in [Point::ZERO, Point::new(10.0, 0.0), Point::new(0.0, 10.0)] {
+                near_point(*xf * p, a * tile * p);
+            }
+        };
+        let grad = |p: &Paint| {
+            let Paint::Gradient(g) = p else { panic!("expected a gradient") };
+            g.clone()
+        };
+        let [first, second, third, last] = f.runs.as_slice() else { panic!("expected four runs") };
+        placed_tile(&first.style.fill);
+        let geom = grad(&first.style.stroke).geom.unwrap();
+        near_point(geom.start, a * start);
+        near_point(geom.end, a * end);
+        near_point(grad(&second.style.fill).freeform.unwrap().points[0].at, a * at);
+        placed_tile(&second.style.stroke);
+        let drawn = grad(&third.style.fill).contour().unwrap();
+        near(drawn.distance, 5.0 * mean);
+        assert_eq!(drawn.direction, ContourDirection::Outward);
+        near(grad(&third.style.stroke).contour().unwrap().distance, ContourGradient::default().distance * mean);
+        assert_eq!(last.style.fill, fitted);
+        near(grad(&last.style.stroke).contour().unwrap().distance, 5.0 * mean);
+        for r in &f.runs {
+            near(r.style.stroke_width, 2.0 * mean);
+            let dash = r.style.stroke_dash.as_ref().unwrap();
+            near(dash.pattern[0], 4.0 * mean);
+            near(dash.pattern[1], 2.0 * mean);
+            near(dash.offset, mean);
+        }
+    };
+    for (sx, sy, mean) in [(2.0, 2.0, 2.0), (8.0, 2.0, 4.0), (0.5, 2.0, 1.0)] {
+        let mut t = TextObject::point(Point::ZERO, "", CharStyle::default());
+        t.xf = Affine::translate((40.0, 60.0)) * Affine::rotate(0.3) * Affine::scale_non_uniform(sx, sy);
+        let shown = t.fragment_to_document(f.clone());
+        check(&shown, Affine::scale_non_uniform(sx, sy), mean);
+        check(&t.fragment_from_document(shown), Affine::IDENTITY, 1.0);
+        check(&t.fragment_from_document(f.clone()), Affine::scale_non_uniform(1.0 / sx, 1.0 / sy), 1.0 / mean);
+    }
+
+    // Sheared type: a vertical shear, a horizontal one, and a slant that keeps both axes' lengths.
+    for coeffs in [[1.0, 1.0, 0.0, 1.0, 0.0, 0.0], [1.0, 0.0, 1.0, 1.0, 0.0, 0.0], [1.0, 0.0, 0.6, 0.8, 0.0, 0.0]] {
+        let xf = Affine::new(coeffs);
+        let mut t = TextObject::point(Point::ZERO, "", CharStyle::default());
+        t.xf = xf;
+        t.runs.clone_from(&f.runs);
+        let scale = t.style_scale().unwrap();
+        // A transform with unit determinant has no stroke scale factor.
+        let stroke_scale = crate::Scaling::factor(t.xf).unwrap_or(1.0);
+        let shown = t.fragment_to_document(f.clone());
+        check(&shown, Affine::scale_non_uniform(scale.points * scale.horizontal, scale.points), stroke_scale);
+        assert_eq!(t.fragment_from_document(shown.clone()), f);
+        let mut other = TextObject::point(Point::ZERO, "", CharStyle::default());
+        other.xf = xf;
+        let pasted = other.fragment_from_document(shown);
+        for (stored, original) in pasted.runs.iter().zip(&f.runs) {
+            assert!((stored.style.stroke_width - original.style.stroke_width).abs() < 1e-9);
+        }
+        if coeffs == [1.0, 0.0, 0.6, 0.8, 0.0, 0.0] {
+            let geom = GradientGeom { start, end, aspect: 1e-9, focal: None };
+            let mut radial = gradient(GradientKind::Radial);
+            radial.geom = Some(geom);
+            let shown = t.fragment_to_document(TypeFragment { runs: vec![run(&Paint::Gradient(Box::new(radial)), &pattern)], ..Default::default() });
+            let Paint::Gradient(g) = &shown.runs[0].style.fill else { panic!("expected a gradient") };
+            assert_eq!(g.geom, Some(geom));
+        }
+    }
+
+    // Copying scaled type preserves the distinct endpoints of a short gradient.
+    for x in [1000.0, 500000.0] {
+        let mut short = gradient(GradientKind::Linear);
+        short.geom = Some(GradientGeom { start: Point::new(x, 0.0), end: Point::new(x + 2e-7, 0.0), aspect: 1.0, focal: None });
+        let mut t = TextObject::point(Point::ZERO, "", CharStyle::default());
+        t.xf = Affine::scale(2.0);
+        let shown = t.fragment_to_document(TypeFragment { runs: vec![run(&Paint::Gradient(Box::new(short)), &pattern)], ..Default::default() });
+        let Paint::Gradient(g) = &shown.runs[0].style.fill else { panic!("expected a gradient") };
+        let geom = g.geom.as_ref().unwrap();
+        assert_ne!(geom.start, geom.end, "at {x}");
+    }
+
+    // Pasted back into the type it was copied from, the type has equal attributes: values that have
+    // no short decimal form, an unset contour distance, and a conic gradient turned against an
+    // uneven scale included.
+    let mut conic = gradient(GradientKind::Conic);
+    conic.geom = Some(GradientGeom { start, end: Point::new(20.0, 7.0), aspect: 0.7, focal: None });
+    let mut own = f.clone();
+    own.runs.push(run(&Paint::Gradient(Box::new(conic)), &pattern));
+    own.paras = vec![ParaStyle { left_indent: 14.173228346456693, space_before: 2.834645669291339, ..Default::default() }];
+    for (sx, sy) in [(0.72, 0.72), (1.29, 1.29), (2.0, 2.0), (8.0, 2.0), (0.79, 1.83)] {
+        let mut t = TextObject::point(Point::ZERO, "", CharStyle::default());
+        t.runs.clone_from(&own.runs);
+        t.para = own.paras[0].clone();
+        t.xf = Affine::rotate(0.3) * Affine::scale_non_uniform(sx, sy);
+        let shown = t.fragment_to_document(own.clone());
+        assert_ne!(shown, own);
+        assert_eq!(t.fragment_from_document(shown), own, "{sx} x {sy}");
+    }
+
+    // Both the head with its glyph choice and the tail without it keep their stored paints.
+    let mut style = own.runs.last().unwrap().style.clone();
+    style.glyph_alternate = Some(GlyphChoice { ch: 'a', gid: 1, font: "Test".into(), version: String::new() });
+    let mut t = TextObject::point(Point::ZERO, "ab", style.clone());
+    t.xf = Affine::scale_non_uniform(8.0, 2.0);
+    let tail_style = CharStyle { glyph_alternate: None, ..style.clone() };
+    for (at, run) in [(0, TextRun::new("a", style)), (1, TextRun::new("b", tail_style))] {
+        let part = TypeFragment { runs: vec![run], ..Default::default() };
+        assert_eq!(t.fragment_from_document_at(t.fragment_to_document(part.clone()), at), part);
+    }
+
+    // Distinct contour settings can have equal document attributes. Each pasted run gets its own
+    // stored style, including when both runs are pasted together.
+    let mut explicit_contour = gradient(GradientKind::Contour);
+    explicit_contour.contour = Some(ContourGradient::default());
+    let explicit_contour = Paint::Gradient(Box::new(explicit_contour));
+    let mut t = TextObject::point(Point::ZERO, "", CharStyle::default());
+    t.runs = vec![run(&unset_contour, &pattern), run(&explicit_contour, &pattern)];
+    t.xf = Affine::scale(0.72);
+    let own = TypeFragment { runs: t.runs.clone(), ..Default::default() };
+    let shown = t.fragment_to_document(own.clone());
+    assert_ne!(own.runs[0].style, own.runs[1].style);
+    assert_eq!(shown.runs[0].style, shown.runs[1].style);
+    for (at, run) in own.runs.iter().enumerate() {
+        let part = TypeFragment { runs: vec![run.clone()], ..Default::default() };
+        assert_eq!(t.fragment_from_document_at(t.fragment_to_document(part.clone()), at), part);
+    }
+    assert_eq!(t.fragment_from_document_at(shown, 0), own);
+
+    // Type with the same scale that has none of those runs gets the values without rounding noise.
+    let mut t = TextObject::point(Point::ZERO, "", CharStyle::default());
+    t.xf = Affine::scale(0.72);
+    let plain_tile = Paint::Pattern { pattern: "Dots".into(), xf: Affine::IDENTITY };
+    let even = TypeFragment { runs: vec![run(&plain_tile, &placed), run(&points, &contour)], ..Default::default() };
+    assert_eq!(t.fragment_from_document(t.fragment_to_document(even.clone())), even);
+
+    // A contour distance past the limit on the clipboard returns to the type it came from as it was,
+    // and is kept to the limit in type without that scale.
+    let distance = |f: &TypeFragment| {
+        let Paint::Gradient(g) = &f.runs[2].style.fill else { panic!("expected a gradient") };
+        g.contour().unwrap().distance
+    };
+    let mut t = TextObject::point(Point::ZERO, "", CharStyle::default());
+    let plain = t.clone();
+    t.xf = Affine::scale(ContourGradient::MAX_DISTANCE);
+    let shown = t.fragment_to_document(f);
+    assert!(distance(&shown) > ContourGradient::MAX_DISTANCE);
+    assert!((distance(&t.fragment_from_document(shown.clone())) - 5.0).abs() < 1e-9);
+    assert_eq!(distance(&plain.fragment_from_document(shown)), ContourGradient::MAX_DISTANCE);
+}
+
 /// Clipboard distances may exceed local storage limits before destination conversion.
 #[test]
 fn fragment_scaling_keeps_large_intermediate_distances() {
@@ -1308,9 +1549,38 @@ fn baking_non_uniform_text_scale_keeps_clear_character_contour_paint() {
     }
 }
 
+/// A radial gradient far thinner across than along keeps its extent across when type is copied
+/// from or pasted into scaled type, and when Scale Text Attributes bakes the scale.
+#[test]
+fn text_scale_keeps_thin_radial_gradients() {
+    use crate::color::{Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint};
+
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+    let mut thin = GradientPaint::new(Gradient::new(GradientKind::Radial, stops));
+    thin.geom = Some(GradientGeom { start: Point::new(2.0, -8.0), end: Point::new(30.0, -8.0), aspect: 1e-9, focal: None });
+    let style = CharStyle { fill: Paint::Gradient(Box::new(thin)), ..Default::default() };
+    let copied = TypeFragment { runs: vec![TextRun::new("a", style.clone())], ..Default::default() };
+    // `ratio` is the vertical scale over the horizontal one.
+    let check = |style: &CharStyle, ratio: f64, step: &str| {
+        let Paint::Gradient(g) = &style.fill else { panic!("expected a gradient") };
+        let aspect = g.geom.unwrap().aspect;
+        assert!((aspect / (1e-9 * ratio) - 1.0).abs() < 1e-9, "{step}: {aspect} at ratio {ratio}");
+    };
+    for (sx, sy) in [(2.0, 2.0), (3.0, 0.5)] {
+        let mut t = TextObject::point(Point::ZERO, "a", style.clone());
+        t.xf = Affine::scale_non_uniform(sx, sy);
+        check(&t.fragment_to_document(copied.clone()).runs[0].style, sy / sx, "copied");
+        let mut destination = TextObject::point(Point::ZERO, "", CharStyle::default());
+        destination.xf = t.xf;
+        check(&destination.fragment_from_document(copied.clone()).runs[0].style, sx / sy, "pasted");
+        assert_eq!(t.try_scale_text_attributes(), Ok(true));
+        check(&t.runs[0].style, sy / sx, "baked");
+    }
+}
+
 /// Character paints and strokes are drawn in text space, through the object's transform: baking the
 /// scale into the characters keeps their tiles, placed gradients, weights and dashes as they are
-/// drawn. A gradient without a place of its own still fits the type.
+/// drawn. A horizontal linear fill without a place of its own still fits the type.
 #[test]
 fn baking_text_scale_keeps_character_paints_and_strokes_as_drawn() {
     use crate::color::{Color, Freeform, FreeformPoint, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint};
@@ -1323,9 +1593,9 @@ fn baking_text_scale_keeps_character_paints_and_strokes_as_drawn() {
     placed.geom = Some(GradientGeom { start, end, aspect: 1.0, focal: None });
     let mut points = gradient(GradientKind::Freeform);
     points.freeform = Some(Freeform { points: vec![FreeformPoint::new(at, Color::BLACK)], ..Default::default() });
-    let fitted = Paint::Gradient(Box::new(gradient(GradientKind::Radial)));
+    let fitted = Paint::Gradient(Box::new(gradient(GradientKind::Linear)));
     let (placed, points) = (Paint::Gradient(Box::new(placed)), Paint::Gradient(Box::new(points)));
-    let paints = [(pattern.clone(), placed.clone()), (placed, pattern), (points, fitted.clone())];
+    let paints = [(pattern.clone(), placed.clone()), (placed, pattern), (fitted.clone(), points)];
 
     for (sx, sy) in [(2.0, 2.0), (3.0, 0.5)] {
         let mut text = TextObject::point(Point::ZERO, "", CharStyle::default());
@@ -1370,8 +1640,202 @@ fn baking_text_scale_keeps_character_paints_and_strokes_as_drawn() {
             let (was, now) = (was.stroke_dash.as_ref().unwrap(), now.stroke_dash.as_ref().unwrap());
             assert!((now.pattern[0] - was.pattern[0] * drawn).abs() < 1e-9 && (now.offset - was.offset * drawn).abs() < 1e-9);
         }
-        assert_eq!(text.runs[2].style.stroke, fitted);
+        assert_eq!(text.runs[2].style.fill, fitted);
     }
+}
+
+/// Snapping takes the place of a paint within rounding of another's, and leaves one farther off, of
+/// another pattern or with a conic sweep the other way as it is.
+#[test]
+fn snapping_character_paints_joins_only_places_within_rounding() {
+    use crate::color::{Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint};
+
+    let style = |pattern: &str, dx: f64, aspect: f64| {
+        let xf = Affine::translate((3.0 + dx, 5.0)) * Affine::rotate(0.4);
+        let mut conic =
+            GradientPaint::new(Gradient::new(GradientKind::Conic, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)]));
+        conic.geom = Some(GradientGeom { start: Point::new(2.0 + dx, -8.0), end: Point::new(30.0 + dx, -8.0), aspect, focal: None });
+        CharStyle { fill: Paint::Pattern { pattern: pattern.into(), xf }, stroke: Paint::Gradient(Box::new(conic)), ..Default::default() }
+    };
+    let to = style("Dots", 0.0, 1e-8);
+    let snapped = |mut s: CharStyle| {
+        s.snap_placed_paints(&to);
+        s
+    };
+    assert_ne!(style("Dots", 1e-9, 1e-8), to);
+    assert_eq!(snapped(style("Dots", 1e-9, 1e-8)), to);
+    for other in [style("Dots", 1e-3, 1e-8), style("Lines", 1e-3, 1e-8)] {
+        assert_eq!(snapped(other.clone()), other);
+    }
+    let named = style("Lines", 1e-9, 1e-8);
+    assert_eq!(snapped(named.clone()).fill, named.fill);
+    let mirrored = style("Dots", 0.0, -1e-8);
+    assert_eq!(snapped(mirrored.clone()).stroke, mirrored.stroke);
+}
+
+/// The extent of a gradient across its vector is compared in points: a tiny change of the aspect of a
+/// long radial, conic or diamond gradient moves it by more than rounding. Snapping leaves such a
+/// gradient as it is, and an appearance with it does not compare equal.
+#[test]
+fn snapping_character_paints_compares_gradient_extents_in_points() {
+    use crate::color::{Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint};
+
+    let style = |kind, (start, end, aspect): (f64, f64, f64)| {
+        let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+        let mut gradient = GradientPaint::new(Gradient::new(kind, stops));
+        gradient.geom = Some(GradientGeom { start: Point::new(start, 0.0), end: Point::new(end, 0.0), aspect, focal: None });
+        CharStyle { fill: Paint::Gradient(Box::new(gradient)), ..Default::default() }
+    };
+    let look = |s: &CharStyle| crate::Appearance::basic(s.fill.clone(), Paint::None, 1.0);
+    let check = |kind, was, now, same: bool| {
+        let (to, from) = (style(kind, was), style(kind, now));
+        assert_ne!(from.fill, to.fill);
+        let mut snapped = from.clone();
+        snapped.snap_placed_paints(&to);
+        let expected = if same { &to } else { &from };
+        assert_eq!(snapped.fill, expected.fill, "{kind:?} at {now:?}");
+        assert_eq!(look(&from).approx_eq(&look(&to)), same, "appearance with {kind:?} at {now:?}");
+    };
+    for kind in [GradientKind::Radial, GradientKind::Conic, GradientKind::Diamond] {
+        check(kind, (0.0, 1e6, 1.0), (0.0, 1e6, 1.0 + 5e-7), false);
+        check(kind, (0.0, 1e6, 1.0), (0.0, 1e6, 1.0 + 1e-13), true);
+        check(kind, (0.0, 1.0, 1.0), (0.0, 1.0, 1.0 + 5e-7), true);
+        // The ends are within 1e-6 pt and the extents across are half a point apart.
+        check(kind, (0.0, 1.0, 1e6), (0.0, 1.0 + 5e-7, 1e6), false);
+    }
+    // A linear gradient has no extent across its vector: only its ends count.
+    check(GradientKind::Linear, (0.0, 1.0, 1.0), (0.75e-6, 1.0 - 0.75e-6, 1.0), true);
+}
+
+/// A gradient fitted to the type gives each point of the characters the same color after an uneven
+/// scale is baked. One that fits the scaled type the same way stays fitted, as all do under an even
+/// scale.
+#[test]
+fn baking_text_scale_keeps_fitted_character_gradients_as_drawn() {
+    use crate::appearance::stroke_paint_bounds;
+    use crate::color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+
+    let fitted = |kind, angle| {
+        let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+        Paint::Gradient(Box::new(GradientPaint { angle, ..GradientPaint::new(Gradient::new(kind, stops)) }))
+    };
+    let of = |paint: &Paint| match paint {
+        Paint::Gradient(g) => (**g).clone(),
+        p => panic!("not a gradient: {p:?}"),
+    };
+    let bounds = Rect::new(0.0, -10.0, 30.0, 6.0);
+    // The kind, its angle, and whether the fill still fits the unevenly scaled type.
+    let kinds = [
+        (GradientKind::Linear, 0.0, true),
+        (GradientKind::Linear, 90.0, true),
+        (GradientKind::Linear, 30.0, false),
+        (GradientKind::Radial, 0.0, false),
+        (GradientKind::Conic, 0.0, false),
+        (GradientKind::Diamond, 0.0, false),
+        (GradientKind::Freeform, 0.0, false),
+    ];
+    for (sx, sy) in [(2.0, 2.0), (0.5, 3.0)] {
+        for (kind, angle, refits) in kinds {
+            let style = CharStyle { fill: fitted(kind, angle), stroke: fitted(kind, angle), stroke_width: 2.0, ..Default::default() };
+            let mut text = TextObject::point(Point::ZERO, "Type", style);
+            text.xf = Affine::translate((40.0, 60.0)) * Affine::rotate(0.3) * Affine::scale_non_uniform(sx, sy);
+            text.cached_bounds = Some(bounds);
+            let before = text.clone();
+            assert_eq!(text.try_scale_text_attributes(), Ok(true));
+
+            let (was, now) = (&before.runs[0].style, &text.runs[0].style);
+            let even = sx == sy;
+            assert_eq!(of(&now.fill).geom.is_none(), even || refits, "{kind:?} at {angle} degrees, {sx}x{sy}");
+            assert_eq!(of(&now.stroke).geom.is_none(), even, "{kind:?} stroke at {angle} degrees, {sx}x{sy}");
+
+            let scaled = Affine::scale_non_uniform(sx, sy).transform_rect_bbox(bounds);
+            let to_new = text.xf.inverse() * before.xf;
+            let paints = [
+                (of(&was.fill), bounds, of(&now.fill), scaled),
+                (of(&was.stroke), stroke_paint_bounds(bounds, was.stroke_width), of(&now.stroke), stroke_paint_bounds(scaled, now.stroke_width)),
+            ];
+            for (was, was_box, now, now_box) in paints {
+                if kind == GradientKind::Freeform {
+                    let (was, now) = (was.freeform_on(was_box), now.freeform_on(now_box));
+                    assert_eq!(was.points.len(), now.points.len());
+                    for (p, q) in was.points.iter().zip(&now.points) {
+                        assert!((to_new * p.at).distance(q.at) < 1e-9, "{:?} != {:?}", to_new * p.at, q.at);
+                    }
+                    continue;
+                }
+                let (was, now) = (was.resolve(was_box), now.resolve(now_box));
+                for p in [Point::new(3.0, -8.0), Point::new(17.0, 4.0), Point::new(26.0, -5.0)] {
+                    let (a, b) = (was.param_at(kind, p), now.param_at(kind, to_new * p));
+                    assert!((a - b).abs() < 1e-9, "{kind:?} at {angle} degrees, {sx}x{sy}: {a} != {b} at {p:?}");
+                }
+            }
+        }
+    }
+}
+
+/// A freeform fill fitted to wide type gets the same grid of points on type stretched wider, so it
+/// stays fitted. Wide type that becomes tall gets another grid, and the points are placed.
+#[test]
+fn baking_text_scale_places_a_freeform_fill_only_for_another_grid() {
+    use crate::color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+    let freeform = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Freeform, stops))));
+    let bounds = Rect::new(0.0, -9.0, 100.0, 3.0);
+    for (sx, sy, stays) in [(3.0, 1.0, true), (0.1, 3.0, false)] {
+        let mut text = TextObject::point(Point::ZERO, "Type", CharStyle { fill: freeform.clone(), ..Default::default() });
+        text.xf = Affine::scale_non_uniform(sx, sy);
+        text.cached_bounds = Some(bounds);
+        assert_eq!(text.try_scale_text_attributes(), Ok(true));
+        assert_eq!(text.runs[0].style.fill == freeform, stays, "{sx}x{sy}");
+    }
+}
+
+/// Type that draws nothing keeps its fitted gradients fitted under an uneven scale: empty type, whose
+/// box is one line high and has no width, blanks alone, and type of which no line fits its frame.
+#[test]
+fn baking_text_scale_leaves_gradients_fitted_on_type_that_draws_nothing() {
+    use crate::color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+    let fitted = |kind| Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(kind, stops.clone()))));
+    let line = Rect::new(0.0, -9.0, 0.0, 3.0);
+    let blanks = Rect::new(0.0, -9.0, 8.0, 3.0);
+    // The text, its box, its measured ink, and whether its gradients stay fitted.
+    let cases = [
+        ("", line, None, true),
+        ("", line, Some((line, None)), true),
+        ("  ", blanks, Some((blanks, None)), true),
+        ("Type", Rect::ZERO, Some((Rect::ZERO, None)), true),
+        ("Type", blanks, Some((blanks, Some(blanks))), false),
+        // Ink measured with another box says nothing about this one.
+        ("Type", blanks, Some((line, None)), false),
+    ];
+    for (text, bounds, ink, stays) in cases {
+        for (fill, stroke) in [(GradientKind::Radial, GradientKind::Radial), (GradientKind::Radial, GradientKind::Linear)] {
+            let style = CharStyle { fill: fitted(fill), stroke: fitted(stroke), stroke_width: 2.0, ..Default::default() };
+            let mut t = TextObject::point(Point::ZERO, text, style.clone());
+            t.xf = Affine::scale_non_uniform(3.0, 1.0);
+            (t.cached_bounds, t.cached_ink) = (Some(bounds), ink);
+            assert_eq!(t.try_scale_text_attributes(), Ok(true));
+            let now = &t.runs[0].style;
+            assert_eq!((now.fill == style.fill, now.stroke == style.stroke), (stays, stays), "{text:?} in {bounds:?}, {stroke:?} stroke");
+        }
+    }
+}
+
+/// Type that is joined to other type keeps its fitted gradients fitted.
+#[test]
+fn baking_text_scale_to_join_leaves_gradients_fitted() {
+    use crate::color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+    let radial = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Radial, stops))));
+    let style = CharStyle { fill: radial.clone(), stroke: radial.clone(), stroke_width: 2.0, ..Default::default() };
+    let mut text = TextObject::point(Point::ZERO, "Type", style);
+    text.xf = Affine::scale_non_uniform(3.0, 1.0);
+    assert_eq!(text.try_scale_text_attributes_to_join(), Ok(true));
+    assert_eq!((&text.runs[0].style.fill, &text.runs[0].style.stroke), (&radial, &radial));
 }
 
 #[test]

@@ -239,6 +239,65 @@ pub(super) fn keywords_in(lang: Lang, key: &str, english: &str) -> &'static str 
     intern(words.iter().filter(|w| !w.is_empty()).copied().collect::<Vec<_>>().join(" "))
 }
 
+/// Whether the window shows the row `key` on this platform and with `app`'s host services.
+pub(super) fn shown_here(app: &VectorcraftApp, key: &str) -> bool {
+    match key {
+        key if UNREAD.contains(&key) => false,
+        // macOS always has the system's title bar, the web has none.
+        "systemTitleBar" => cfg!(all(not(target_arch = "wasm32"), not(target_os = "macos"))),
+        "appTitleBar" => APP_TITLE_BAR_SHOWN,
+        "linuxDisplayServer" => cfg!(target_os = "linux"),
+        "explorerAppIcon" => cfg!(windows),
+        // The macOS menu bar is the system's, and Alt (Option) does not reach it.
+        "altSelectsMenuBar" => !cfg!(target_os = "macos"),
+        "monitorProfileDisplay" | "lowLatencyDrawing" => !cfg!(target_arch = "wasm32"),
+        // The web build reads no .zip archives.
+        "pluginZipArchives" => !cfg!(target_arch = "wasm32"),
+        // The web saves by downloading: it makes no automatic saves.
+        "saveToFileAutomatically" | "saveToFileInterval" => !cfg!(target_arch = "wasm32"),
+        // Without the condensed tab-title face (web builds, builds without craft-fonts) tab titles already draw in
+        // the label's semibold face.
+        "regularWidthTabTitles" => vectorcraft_text::craft_fonts::has_tab_title_face(),
+        // Only where the session keeps script grants: not without a settings folder, and not on the web.
+        script_access::KEY => app.session.script_data_dir().is_some(),
+        "editOriginal" => app.services.check_application.is_some() && app.services.open_in_application.is_some(),
+        // Only where a hosting page can hand files over (the web).
+        "hostSaveInPlace" => app.services.page_inbox.is_some(),
+        _ => true,
+    }
+}
+
+/// The names of the row `key` as the window shows it in `app`, each in English and in `lang`: the row's label, or the
+/// labels of its buttons. Empty for a row the window hides here and for a key that names no row.
+pub(super) fn row_names(app: &VectorcraftApp, lang: Lang, key: &'static str) -> Vec<(&'static str, &'static str)> {
+    if !shown_here(app, key) {
+        return Vec::new();
+    }
+    let english: &[&'static str] = match key {
+        placement::PREFS_FILE_KEY if crate::io::is_web(app) => &["Export Preferences…", "Reset All Preferences…"],
+        placement::PREFS_FILE_KEY => &["Export Preferences…", "Import Preferences…", "Reset All Preferences…"],
+        RESET_WARNINGS_KEY => &["Reset All Warning Dialogs"],
+        script_access::KEY => &["Script File Access"],
+        "editOriginal" => &["Edit Original with:"],
+        controls::AUTO_THREADS_KEY => &[controls::AUTO_THREADS_LABEL],
+        _ => {
+            let Some(label) = label_of(key) else { return Vec::new() };
+            // A label that names a modifier key names the platform's.
+            let shown = controls::modifier_name(key, crate::keymap::platform().is_mac()).unwrap_or(label);
+            return vec![(shown, crate::i18n::tr(lang, shown))];
+        }
+    };
+    english.iter().map(|label| (*label, crate::i18n::tr(lang, label))).collect()
+}
+
+/// The English label of the row `key` that is a preference, a UI-only field or an options dialog's button.
+pub(super) fn label_of(key: &str) -> Option<&'static str> {
+    spec(key)
+        .map(|sp| sp.label)
+        .or_else(|| UI_FIELDS.iter().find(|field| field.0 == key).map(|field| field.2))
+        .or_else(|| OPTION_DIALOGS.iter().find(|dialog| dialog.0 == key).map(|dialog| dialog.1))
+}
+
 impl Live<'_> {
     fn bool_of(&self, key: &str) -> bool {
         self.w.draft.get::<bool>(key).unwrap_or(false)
@@ -296,35 +355,17 @@ impl Live<'_> {
             "editOriginal" => !self.bool_of("editOriginalSystemDefaults"),
             // The interval of Save Changes to File Automatically.
             "saveToFileInterval" => self.bool_of("saveToFileAutomatically"),
+            // A window without inversion support still lets users turn it off.
+            "invertTextSelection" => self.app.services.invert_triangles.is_some() || self.bool_of("invertTextSelection"),
             _ => true,
         }
     }
 
-    /// Whether the window shows the row `key` on this platform.
+    /// Whether the window shows the row `key`.
     fn visible(&self, key: &str) -> bool {
         match key {
-            key if UNREAD.contains(&key) => false,
-            // macOS always has the system's title bar, the web has none.
-            "systemTitleBar" => cfg!(all(not(target_arch = "wasm32"), not(target_os = "macos"))),
-            "appTitleBar" => APP_TITLE_BAR_SHOWN,
-            "linuxDisplayServer" => cfg!(target_os = "linux"),
-            "explorerAppIcon" => cfg!(windows),
-            // The macOS menu bar is the system's, and Alt (Option) does not reach it.
-            "altSelectsMenuBar" => !cfg!(target_os = "macos"),
-            "monitorProfileDisplay" | "lowLatencyDrawing" => !cfg!(target_arch = "wasm32"),
-            // The web build reads no .zip archives.
-            "pluginZipArchives" => !cfg!(target_arch = "wasm32"),
-            // The web saves by downloading: it makes no automatic saves.
-            "saveToFileAutomatically" | "saveToFileInterval" => !cfg!(target_arch = "wasm32"),
-            // Without the condensed tab-title face (web builds, builds without craft-fonts) tab titles already draw in
-            // the label's semibold face.
-            "regularWidthTabTitles" => vectorcraft_text::craft_fonts::has_tab_title_face(),
-            // Only where the session keeps script grants: not without a settings folder, and not on the web.
             script_access::KEY => self.w.script_access.is_some(),
-            "editOriginal" => self.app.services.check_application.is_some() && self.app.services.open_in_application.is_some(),
-            // Only where a hosting page can hand files over (the web).
-            "hostSaveInPlace" => self.app.services.page_inbox.is_some(),
-            _ => true,
+            _ => shown_here(self.app, key),
         }
     }
 
@@ -370,6 +411,9 @@ impl Live<'_> {
                 tl!("If a drawing tablet's pen doesn't draw, choose an X11 (XWayland) option.").to_string(),
             ],
             "monitorProfileDisplay" => vec![self.app.display_profile.note(self.bool_of(key))],
+            "invertTextSelection" if self.app.services.invert_triangles.is_none() => {
+                vec![tl!("This window cannot invert the colors under selected text.").to_string()]
+            }
             "hyphenationExceptions" => vec![tl!("Separate the words with commas.").to_string()],
             _ => Vec::new(),
         }

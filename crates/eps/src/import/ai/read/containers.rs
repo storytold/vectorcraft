@@ -1383,7 +1383,7 @@ pub(super) fn close(bp: &mut BezPath) {
 }
 
 /// How many levels of nodes `n` holds, itself included, its opacity masks' art included.
-fn depth(n: &Node) -> usize {
+pub(super) fn depth(n: &Node) -> usize {
     let mut deepest = 0;
     let mut todo = vec![(n, 1)];
     while let Some((n, d)) = todo.pop() {

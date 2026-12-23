@@ -499,6 +499,7 @@ fn beneath_interaction(s: &mut Session, ops: &mut Ops, mut keep: Touched) -> Res
     // change, or neither.
     let next = it.doc.peek_next_id().max(st.doc.peek_next_id());
     let mut base = it.doc.clone();
+    Arc::make_mut(&mut base).clear_checked_templates();
     Arc::make_mut(&mut base).reserve_ids(next);
     let ids = apply(Arc::make_mut(&mut base), ops)?;
     // Both settle as an edit does: what follows art follows the patch.
@@ -522,6 +523,7 @@ fn beneath_interaction(s: &mut Session, ops: &mut Ops, mut keep: Touched) -> Res
         (base.clone(), st.selection.clone())
     } else {
         let mut preview = st.doc.clone();
+        Arc::make_mut(&mut preview).clear_checked_templates();
         Arc::make_mut(&mut preview).reserve_ids(next);
         if apply(Arc::make_mut(&mut preview), ops)? != ids {
             return Err(bad(CMD, "the interaction's preview gave the new objects other ids"));

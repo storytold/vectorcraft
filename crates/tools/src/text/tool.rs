@@ -734,7 +734,7 @@ impl Tool for TypeTool {
         } else {
             for q in vectorcraft_text::selection_quads(&lay, a, b) {
                 if let [Some(a), Some(b), Some(c), Some(d)] = q.map(page) {
-                    o.push(Overlay::Highlight { quad: [a, b, c, d], color: [60, 120, 255, 90] });
+                    o.push(Overlay::TextSelection { quad: [a, b, c, d] });
                 }
             }
         }
@@ -745,7 +745,7 @@ impl Tool for TypeTool {
                 let Some(other) = Self::text(cx, f) else { continue };
                 let lay = Self::frame_layout(&mut now, &mut was, fonts, f, other);
                 for q in vectorcraft_text::selection_quads(&lay, 0, edit::runs_len(&other.runs)) {
-                    o.push(Overlay::Highlight { quad: q.map(|p| other.xf * p), color: [60, 120, 255, 90] });
+                    o.push(Overlay::TextSelection { quad: q.map(|p| other.xf * p) });
                 }
             }
         }
