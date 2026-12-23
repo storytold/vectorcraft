@@ -13513,13 +13513,33 @@ Sideways motion makes no step, except when Ctrl on Windows or Linux makes the fr
 The view does not zoom or scroll for the rest of that wheel turn. During a drag,
 C, `[` `]` and the wheel change the sharp-corner arc being
 dragged, and Alt switches its action. A dragged piece ends where the press is let go. A click on the first point
-closes the path, and a click on an end of an open path goes on drawing from that end. Escape or Enter ends the path,
+closes the path. While a path is being drawn, a click on an end of another open path that is not locked, hidden or a guide adds
+the piece up to that end and joins the two paths there, as one undo step (`connect` below), and the drawing ends; the
+cursor shows the join badge there, and the preview ends on that point. A click that only the snapping puts on the first
+point or on an end of another open path closes or joins it too. The path closes or joins when the click is let go. A
+press there that drags off the end adds a piece to where it is let go instead, and a dragged piece let go there neither closes nor
+joins. While the snapping keeps a dragged pointer on the end, the press has not left it, however far the pointer moves, so
+letting go there closes or joins. An arc to the end that would reach past the canvas neither closes nor joins: it adds nothing, and the
+drawing goes on. Of several
+ends within reach the click takes the nearest, and it passes over an end of an unselected path that a fill, type, an
+image, a symbol or a placed file above it covers, locked art included, or that a clipping mask cuts off. An image covers
+by its whole frame, also where its pixels are transparent, and a pattern fill covers also in the gaps of its tiles. The
+clipping path of a group or a layer is not joined. A gradient fill or a gradient mesh covers no end when one of
+its stops or points has an opacity below 100%. A group or a layer that holds both the end and the art above it fades
+the two together, so its own opacity and blend mode do not uncover the end. Art that shows
+what is below it covers no end: an object, a group, a layer or a fill with an opacity below 100% or a blend mode other
+than Normal. In a group with Knockout Group on, such an object or group still covers the ends of the paths below it in
+that group, unless Opacity & Mask Define Knockout Shape is on for it and its opacity is below 100% or it has an opacity
+mask. An image that its layer dims covers an end, and so does a template layer that the view shows. The joined
+path keeps the look of the path being drawn. With no path being drawn, a click on an end of an open path goes on drawing
+from that end. Escape or Enter ends the path,
 and so does an edit made to it by another command. An edit made by another command during a drag, to the path or to other art, also ends the path: the edit
 stays, and the piece stays as last shown. With the `realTimeDrawing` preference off, a press during which another
 command edits the document adds no piece, and the edit stays. The path's points show as circles without handles, and a
 preview shows the piece the next click adds. Points snap to Smart Guides. Each piece is one undo step, together with the
 flips and size changes made during its drag, and each flip or size change made between presses is one undo step. The
-arc size of 180°, its 15° steps, the side an arc bulges to, what C, `[` `]` and the wheel do during a drag, Enter
+arc size of 180°, its 15° steps, the side an arc bulges to, joining another open path, adding a piece with a drag from
+a path end, what C, `[` `]` and the wheel do during a drag, Enter
 ending the path, the mouse wheel changing the arc size, and the wheel's step per net wheel line and its direction are
 VectorCraft's own rules. The tool keeps `action` and `turn` with the preferences
 (`tool.setOption {tool: "quickPen", key, value}`).
@@ -13578,21 +13598,28 @@ removes the selected anchors, or the selected objects (`edit.clear {}`). While a
 adds a piece as before. Which presses select, which move, and the drag snapping only an anchor are VectorCraft's own
 rules.
 
-`path.quickPen {start?: [x, y], id?, subpath?, keep?, pieces?, closed?, drawn?}` draws such a path and selects it, as one
+`path.quickPen {start?: [x, y], id?, subpath?, keep?, pieces?, closed?, connect?, drawn?}` draws such a path and selects it, as one
 undo step, and answers `{id}`. With `start`, it makes a new path with the current paint (a black stroke when the paint
 has neither fill nor stroke). With `id`, it draws on the open subpath `subpath` (0 when left out) of that path: its
 first `keep` points stay (all of them when left out) and the pieces follow. Each piece is
 `{x, y, action?, turn?, flip?}`: it ends at `x`, `y`, `action` is `"line"` when left out, `turn` is 180 when left out,
 and `flip` puts a sharp-corner arc on the right of the direction drawn. A piece that ends where the path does adds
 nothing. With `closed: true`, a last piece that ends on the first point joins it; otherwise a straight segment closes
-the path. With `id` and `drawn: true`, `x` and `y` are where the canvas shows the path, which differs from the stored
+the path. With `id` and `connect: {id, subpath?, end}`, the path is joined, after its pieces, to the `end` (`"start"` or
+`"end"`) of the open subpath `subpath` (0 when left out) of that path, which can be another subpath of the same path. A
+last piece that ends there becomes one anchor with that end, which keeps the piece's handle and that end's own handle on
+the other side; otherwise a straight segment joins the two. The path drawn on keeps its id and its look, and the other
+path is removed when nothing of it is left. With `id` and `drawn: true`, `x` and `y` are where the canvas shows the path, which differs from the stored
 place in a blend key that Align to Path turns. On such a key the tool draws from the end the canvas shows, and an edit
 that makes the blend show the path elsewhere ends the path being drawn. These are VectorCraft's own rules.
 The command returns an error and changes nothing when both or neither of `start` and `id` are given
 (`` give either `start` for a new path or `id`, not both ``), when `subpath` or `keep` comes without `id`, when
 `pieces` is not a list of at most 10000 pieces, when a point's x or y is not a number or is 1e9 or more in size, for
 an unknown `action`, a `turn` outside 1 to 359, a `flip`, `closed` or `drawn` that is not true or false, a `keep` outside 1 to
-the subpath's points, and for a closed subpath, a locked or hidden path or an `id` that is not a path.
+the subpath's points, and for a closed subpath, a locked or hidden path or an `id` that is not a path. It also refuses a
+`connect` without the `id` of the path to draw on, with `closed: true`, without its own `id`, with an `end` other than
+`"start"` or `"end"`, or that names the subpath drawn on, a closed or missing subpath, a locked or hidden path, a
+guide, a clipping path or an object that is not a path.
 
 Dragging the handle at the start or end of the path makes the line or arc there longer or shorter, as
 [Draw with the Quick Pen tool](https://helpx.adobe.com/illustrator/web/add-and-edit-artwork/draw-and-edit-paths/draw-with-quick-pen-tool.html)
@@ -13606,7 +13633,7 @@ the drag takes it back, and the path being drawn goes on from the new end. The p
 drag does not change stay pieces: C and `[` `]` still change the last one. The last piece, dragged by its end, stays
 that piece, and as an arc it keeps an arc size of at least 1°. C and `[` `]` do nothing until the drag ends, and the
 end goes where the pointer is let go. A click on a handle that does not drag is an ordinary
-click: it adds a point, closes the path or starts a new one. The handle's place, the 359° limit, the 1° minimum,
+click: it adds a point, closes the path, joins it to another or starts a new one. The handle's place, the 359° limit, the 1° minimum,
 Escape during a drag, the handles on a selected path and the dragged end not snapping are VectorCraft's own rules.
 
 `path.quickPenLength {id, subpath?, end?, length, drawn?}` does the same for scripts and agents: it makes the line or arc at
