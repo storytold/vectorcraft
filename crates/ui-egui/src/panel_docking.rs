@@ -44,6 +44,7 @@ use serde_json::{Value, json};
 use crate::VectorcraftApp;
 use crate::i18n::LangExt as _;
 use crate::state::{DockTab, ICON_PANEL_GROUPS, UiState};
+use crate::theme;
 use crate::toolbar::Owner;
 
 /// The panel that holds the document area. It never moves, floats, closes or takes tabs.
@@ -2101,23 +2102,21 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, shell: Option<&S
     };
     let hand_over = app.dock_rt.hand_over.take();
     app.dock_rt.drawing_layers.clear();
+    let mut config = DockConfig::default()
+        .panel_menu_always(true)
+        .panel_menu_icon(IconId::new("menu"))
+        .floating_rounded_body(true)
+        .tab_look(PanelTabLook::Block)
+        .column_cards(ColumnCards::Stepped)
+        .flush_docks(true);
+    // Beside block tabs an icon column marks its open panel with the tab's faint fill. Contrast: High marks it as it
+    // does every other icon button that is on.
+    if theme::high_contrast(&app.session.prefs) {
+        config = config.rail_active_look(theme::active_look(&app.session.prefs));
+    }
     let output = {
         let mut panels = Panels { app: &mut *app, ctx: ctx.clone() };
-        let mut area = DockArea::new(
-            "Dock",
-            Bind::given(workspace),
-            &specs,
-            &mut panels,
-            DockConfig::default()
-                .panel_menu_always(true)
-                .panel_menu_icon(IconId::new("menu"))
-                .floating_rounded_body(true)
-                .tab_look(PanelTabLook::Block)
-                .column_cards(ColumnCards::Stepped)
-                .flush_docks(true),
-        )
-        .hide(hide)
-        .flyout(Bind::bound(&mut flyout));
+        let mut area = DockArea::new("Dock", Bind::given(workspace), &specs, &mut panels, config).hide(hide).flyout(Bind::bound(&mut flyout));
         if let Some((panel, grab)) = hand_over {
             area = area.continue_move((panel, grab));
         }
