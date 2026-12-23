@@ -231,11 +231,12 @@ impl StrokeChange {
 
     /// An error when type drawn at scale `k` would store a weight or dash length over `limit` that is
     /// larger than the one given, or a dash offset that is no number: layout and bounds can't hold them.
-    /// `limit` reads every run, so it is asked only for a length over [`crate::MAX_COORD`].
-    fn check_char_lengths(&self, k: f64, limit: impl Fn() -> f64, cmd: &str) -> Result<()> {
+    /// `limit` reads every run, so it is asked once, and only for a length over [`crate::MAX_COORD`].
+    fn check_char_lengths(&self, k: f64, limit: impl FnOnce() -> f64, cmd: &str) -> Result<()> {
+        let limit = std::cell::LazyCell::new(limit);
         let too_large = |v: &f64| {
             let local = (v / k).abs();
-            !local.is_finite() || (local > crate::MAX_COORD.max(v.abs()) && local > limit())
+            !local.is_finite() || (local > crate::MAX_COORD.max(v.abs()) && local > *limit)
         };
         let dash = self.dash.iter().flatten().flatten();
         if self.weight.iter().chain(dash).any(too_large) || self.dash_offset.is_some_and(|v| !(v / k).is_finite()) {
@@ -1222,6 +1223,37 @@ mod tests {
         let mm = Unit::Millimeters.to_pt(1.0);
         assert!((step_weight(mm, Unit::Millimeters, true) - 2.0 * mm).abs() < 1e-9);
         assert!((step_weight(mm, Unit::Millimeters, false) - 0.75 * mm).abs() < 1e-9);
+    }
+
+    /// The limit on the lengths of a character stroke reads every run and dash of the type, so a
+    /// pattern with many long dashes asks for it once, and one with short dashes not at all.
+    #[test]
+    fn a_long_dash_pattern_asks_once_for_the_length_limit() {
+        let reads = std::cell::Cell::new(0);
+        let limit = || {
+            reads.set(reads.get() + 1);
+            4_000_000.04
+        };
+        let dashes = |v: f64| StrokeChange { dash: Some(Some(vec![v; 6])), ..StrokeChange::default() };
+        dashes(3.0).check_char_lengths(0.5, limit, "stroke.set").unwrap();
+        assert_eq!(reads.get(), 0, "short dashes");
+        dashes(2_000_000.01).check_char_lengths(0.5, limit, "stroke.set").unwrap();
+        assert_eq!(reads.get(), 1, "six dashes over the fixed limit");
+    }
+
+    /// Type that already has a dash of 8,000,000 pt in its own units takes dashes up to that length,
+    /// and other type takes them up to 4,000,000 pt.
+    #[test]
+    fn a_stored_dash_raises_the_length_limit() {
+        let scaled = |dash: f64| {
+            let mut t = TextObject { xf: craft_geom::Affine::scale(0.5), ..TextObject::point(craft_geom::Point::ZERO, "Ab", CharStyle::default()) };
+            t.runs[0].style.stroke_dash = Some(Dash { pattern: vec![dash, 2.0], ..Dash::default() });
+            t
+        };
+        let dash = |v: f64| StrokeChange { dash: Some(Some(vec![v])), ..StrokeChange::default() };
+        assert_eq!(dash(3e6).char_scale(&scaled(8e6), "stroke.set").unwrap(), 0.5, "6,000,000 pt is under the dash it has");
+        assert!(dash(5e6).char_scale(&scaled(8e6), "stroke.set").is_err(), "10,000,000 pt is over it");
+        assert!(dash(3e6).char_scale(&scaled(4.0), "stroke.set").is_err(), "6,000,000 pt is over the fixed limit");
     }
 
     fn run(s: &mut Session, id: &str, p: Value) -> Value {
