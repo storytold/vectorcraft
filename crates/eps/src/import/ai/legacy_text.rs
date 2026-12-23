@@ -23,6 +23,7 @@ use vectorcraft_color::Paint;
 use vectorcraft_doc::{
     AppearanceItem, Burasagari, CharStyle, FillLayer, Justify, NodeKind, ParaStyle, TabAlign, TabStop, TextKind, TextObject, TextRun,
 };
+use vectorcraft_text::is_format_control;
 
 use super::super::super::predefined_cmap::{self, CMapCodes, composite_font};
 use super::super::obj::V;
@@ -260,22 +261,21 @@ fn style_bytes(style: &CharStyle) -> usize {
     names + dashes + vectorcraft_doc::paint_heap_bytes(&style.fill) + vectorcraft_doc::paint_heap_bytes(&style.stroke)
 }
 
-/// Is `c` a format character, which has no width: a soft hyphen, a zero-width or a bidi one?
-fn is_format(c: char) -> bool {
-    matches!(c, SOFT_HYPHEN | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
-}
-
-/// Is `c` a character that shows? Not a space, a control character or a format character.
+/// Is `c` a character that shows? Not a space, a control character or a format control
+/// ([`is_format_control`]), such as a soft hyphen or a variation selector.
 fn shows(c: char) -> bool {
-    !(c.is_whitespace() || c.is_control() || is_format(c))
+    !(c.is_whitespace() || c.is_control() || is_format_control(c))
 }
 
-/// How many half-width characters `c` is as wide as: 2 for a full-width East Asian character, 0 for
-/// a variation selector or a format character.
+/// Is `c` a format control that selects the form of the character it follows: a variation selector,
+/// a Mongolian one, or a tag of an emoji flag?
+fn selects_a_form(c: char) -> bool {
+    predefined_cmap::variation_selector(c) || matches!(c, '\u{180b}'..='\u{180d}' | '\u{180f}' | '\u{e0020}'..='\u{e007f}')
+}
+
+/// How many half-width characters `c`, which is no format control, is as wide as: 2 for a full-width
+/// East Asian character.
 fn half_widths(c: char) -> usize {
-    if predefined_cmap::variation_selector(c) || is_format(c) {
-        return 0;
-    }
     let full = matches!(u32::from(c),
         0x1100..=0x11FF | 0x2E80..=0xD7FF | 0xF900..=0xFAFF | 0xFE30..=0xFE6F | 0xFF01..=0xFF60 | 0xFFE0..=0xFFE6 | 0x20000..=0x3FFFF);
     if full { 2 } else { 1 }
@@ -291,26 +291,27 @@ fn half_widths(c: char) -> usize {
 /// tab or a paragraph's end, and the spaces around it stay in the column. A Kumi block it touches
 /// is part of it, since the layout sets the two as one block, and one across a space is not.
 ///
-/// Horizontal type whose only vertical characters are in Kumi blocks has no column, and stays
-/// horizontal.
+/// Horizontal type, in a Kumi block or not, whose only vertical characters are in Kumi blocks has no
+/// column, and stays horizontal.
 ///
 /// A block longer than [`MAX_HORIZONTAL_BLOCK`], a block in a paragraph with no vertical character
 /// (a line of horizontal type) and the blocks of a text object that would take the file past
 /// [`MAX_HORIZONTAL_BLOCKS`] or [`MAX_BLOCK_STYLES`] aren't marked, and the type then keeps the
 /// direction of its first character that shows. When that is vertical, a line of horizontal type
 /// marked as a Kumi block loses its mark, within the same limits. Characters that don't show
-/// ([`shows`]) don't change the direction.
+/// ([`shows`]) don't change the direction. A format control ends no block of characters without the
+/// Kumi mark, and parts a Kumi block from the block after it as a space does.
 fn settle_direction(runs: &mut Vec<TextRun>, directions: &[(bool, usize)], totals: &mut BlockTotals) -> (bool, bool) {
     let first = directions.first().is_some_and(|(vertical, _)| *vertical);
     if directions.len() < 2 {
         return (first, false);
     }
-    let Directions { first_shown, any_vertical, any_column, mut blocks } = horizontal_blocks(runs, directions);
+    let Directions { first_shown, any_horizontal, any_vertical, any_column, mut blocks } = horizontal_blocks(runs, directions);
     let first_shown = first_shown.unwrap_or(first);
     if !any_vertical {
         return (first_shown, false);
     }
-    if !any_column && blocks.iter().any(|b| !b.kumi) {
+    if !any_column && any_horizontal {
         return (false, true);
     }
     let mut left_out = !blocks.iter().all(HorizontalBlock::fits);
@@ -338,6 +339,8 @@ fn settle_direction(runs: &mut Vec<TextRun>, directions: &[(bool, usize)], total
 struct Directions {
     /// The first one's (true: vertical).
     first_shown: Option<bool>,
+    /// One of them is horizontal, in a Kumi block or not.
+    any_horizontal: bool,
     /// One of them is vertical.
     any_vertical: bool,
     /// One of them is vertical and outside of a Kumi block.
@@ -348,7 +351,7 @@ struct Directions {
 
 /// The directions `directions` of the characters `runs`, as [`settle_direction`] reads them.
 fn horizontal_blocks(runs: &[TextRun], directions: &[(bool, usize)]) -> Directions {
-    let mut out = Directions { first_shown: None, any_vertical: false, any_column: false, blocks: vec![] };
+    let mut out = Directions { first_shown: None, any_horizontal: false, any_vertical: false, any_column: false, blocks: vec![] };
     let blocks = &mut out.blocks;
     // Whether the last block goes on, where it starts in half-width characters, whether its last
     // character is in a Kumi block, and whether spaces outside of one follow that character.
@@ -362,9 +365,21 @@ fn horizontal_blocks(runs: &[TextRun], directions: &[(bool, usize)]) -> Directio
     // A break after the last character ends its paragraph.
     let chars = each_char.zip(each_direction).chain(std::iter::once((('\n', false), false)));
     for (i, ((c, kumi), vertical)) in chars.enumerate() {
+        if is_format_control(c) {
+            match blocks.last_mut().filter(|b| b.chars.end == i && selects_a_form(c)) {
+                // The layout ends a Kumi block at a character without its mark.
+                Some(b) => {
+                    b.chars.end = i + 1;
+                    gap |= b.kumi && !kumi;
+                }
+                None => gap |= !kumi,
+            }
+            continue;
+        }
         width += half_widths(c);
         if shows(c) {
             out.first_shown.get_or_insert(vertical);
+            out.any_horizontal |= !vertical;
             in_column |= vertical;
             out.any_column |= vertical && !kumi;
         }
@@ -1497,17 +1512,43 @@ mod tests {
         }
     }
 
-    /// A soft hyphen or a zero-width character set in the other direction is no block and changes
-    /// no direction, and inside a block it has no width.
+    /// A variation selector or a tag is marked with the character it follows, whatever direction it
+    /// is set in.
+    #[test]
+    fn a_variation_selector_stays_in_the_block_of_its_character() {
+        for c in ['\u{180b}', '\u{180f}', '\u{fe00}', '\u{e0067}', '\u{e0100}'] {
+            let selector = c.to_string();
+            let parts = [("A", true), ("1", false), (selector.as_str(), true), ("B", true)];
+            let block = settled(&parts, &CharStyle::default(), &mut BlockTotals::default());
+            let runs = vec![("A".to_string(), false), (format!("1{c}"), true), ("B".to_string(), false)];
+            assert_eq!(block, (runs, (true, false)), "{c:?}");
+            // One without the mark after a Kumi block parts it from the digits after it.
+            let kumi = CharStyle { tate_chu_yoko: true, ..CharStyle::default() };
+            let mut runs = vec![TextRun::new("1234", kumi), TextRun::new(format!("{c}56789B"), CharStyle::default())];
+            let direction = settle_direction(&mut runs, &[(true, 5), (false, 5), (true, 1)], &mut BlockTotals::default());
+            assert_eq!(direction, (true, false), "{c:?}");
+            let runs: Marks = runs.into_iter().map(|r| (r.text, r.style.tate_chu_yoko)).collect();
+            let marked = [("1234".to_string(), true), (c.to_string(), false), ("56789".to_string(), true), ("B".to_string(), false)];
+            assert_eq!(runs, marked, "{c:?}");
+        }
+    }
+
+    /// A soft hyphen or another format control set in the other direction is no block, ends none
+    /// and changes no direction, and inside a block it has no width.
     #[test]
     fn characters_with_no_width_set_no_direction() {
-        for c in [SOFT_HYPHEN, '\u{200b}', '\u{feff}'] {
+        for c in [SOFT_HYPHEN, '\u{34f}', '\u{61c}', '\u{200b}', '\u{fe00}', '\u{feff}', '\u{e0100}'] {
             let (style, mut totals) = (CharStyle::default(), BlockTotals::default());
             let c = c.to_string();
             let alone = settled(&[("A", true), (&c, false), ("B", true)], &style, &mut totals);
             assert_eq!(alone, (vec![(format!("A{c}B"), false)], (true, false)));
             let vertical = settled(&[(&c, true), ("Body", false)], &style, &mut totals);
             assert_eq!(vertical, (vec![(format!("{c}Body"), false)], (false, false)));
+            let after = settled(&[("Body", false), (&c, true)], &style, &mut totals);
+            assert_eq!(after, (vec![(format!("Body{c}"), false)], (false, false)));
+            // The digits on both sides are one block, which is too long.
+            let long = settled(&[("1234", false), (&c, true), ("56789", false), ("A", true)], &style, &mut totals);
+            assert_eq!(long, (vec![(format!("1234{c}56789A"), false)], (false, true)));
             assert_eq!(totals, BlockTotals::default());
             let eight = format!("12/3{c}1/98");
             let inside = settled(&[("A", true), (&eight, false)], &style, &mut totals);
