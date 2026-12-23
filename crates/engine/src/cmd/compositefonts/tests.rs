@@ -772,22 +772,482 @@ fn a_refused_edit_takes_back_its_new_composite_font() {
     assert!(db.composite_font("CF Refused Edit").is_none());
 }
 
-/// A loaded composite font cannot replace an installed family used by existing type.
-#[test]
-fn loaded_composite_font_cannot_take_an_installed_family_name() {
-    let mut s = session();
-    let id = s.execute("text.create", &json!({"x": 10, "y": 50, "text": "Ab", "size": 20, "font": "Inter"})).unwrap()["id"].as_u64().unwrap();
-    let mut doc = (*s.doc().unwrap().doc).clone();
-    doc.composite_fonts.push(vectorcraft_doc::CompositeFont::new("Inter", "Source Sans 3", "Regular"));
-    if let NodeKind::Text(t) = &mut doc.node_mut(NodeId(id)).unwrap().kind {
-        t.cached_bounds = None;
+/// Install a font of family `family`, which no other test uses, with Inter's glyphs.
+fn install(family: &str) {
+    let db = vectorcraft_text::FontDb::global();
+    let postscript = family.replace(' ', "");
+    // The session that made the file ([`full_roman_file`]) registered its composite font.
+    db.remove_composite_font(family);
+    db.add_font(vectorcraft_text::test_fonts::named_copy(true, (family, "Regular", "1.0", &postscript)).unwrap());
+    assert!(db.has_installed_family(family));
+}
+
+/// The advances of the glyphs of type `t`, laid out in the fonts in use.
+fn advances(t: &vectorcraft_doc::TextObject) -> Vec<f64> {
+    vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).glyphs.iter().map(|g| g.advance).collect()
+}
+
+/// `t` with its type set in `family`.
+fn set_in(t: &vectorcraft_doc::TextObject, family: &str) -> vectorcraft_doc::TextObject {
+    let mut t = t.clone();
+    for r in &mut t.runs {
+        r.style.font_family = family.into();
     }
+    t
+}
+
+/// Open the native file `bytes` in `s` → the reply of `document.open`.
+fn open_bytes(s: &mut Session, bytes: &[u8]) -> Value {
+    let file = crate::cmd::fileio::read_for_open("clash.vectorcraft", bytes, None, &json!({}), false, false).unwrap();
+    crate::cmd::fileio::open_read(s, file).unwrap()
+}
+
+/// A document's composite font named like an installed font is kept when the file opens: its type
+/// draws in the composite font, a note names it, and a save, a revert and an undo step leave it
+/// as it was.
+#[test]
+fn an_opened_composite_font_keeps_the_name_of_an_installed_font() {
+    const NAME: &str = "CF Clash Open";
+    let (bytes, id, width) = full_roman_file(NAME);
+    let defined = vectorcraft_format::load(&bytes).unwrap().composite_fonts;
+    install(NAME);
+    let mut s = session();
+    let reply = open_bytes(&mut s, &bytes);
+    assert_eq!(*s.doc().unwrap().doc.composite_fonts, *defined, "the definition is kept as it was saved");
+    let note = format!("{}: {NAME}", super::INSTALLED_NAMES_NOTE);
+    assert!(reply["warnings"].as_array().unwrap().iter().any(|w| *w == json!(note)), "{reply}");
+    let shown = text(&s, id);
+    assert!((shown.cached_bounds.unwrap().width() - width).abs() < 1e-6, "measured in the composite font");
+    // "Ab" in JetBrains Mono, not in the installed font (Inter's glyphs).
+    let apart = |family: &str| {
+        let (ours, theirs) = (advances(&shown), advances(&set_in(&shown, family)));
+        (ours[0] - theirs[0]).abs() + (ours[1] - theirs[1]).abs()
+    };
+    assert!(apart("Inter") > 1e-3, "not drawn in the installed font");
+    assert!(apart("JetBrains Mono") < 1e-6, "drawn in the composite font");
+    // Saved again, as opened and after an edit.
+    s.execute("object.move", &json!({"ids": [id], "dx": 5, "dy": 0})).unwrap();
+    let saved = vectorcraft_format::load(&vectorcraft_format::save_file(&s.doc().unwrap().doc)).unwrap();
+    assert_eq!(*saved.composite_fonts, *defined);
+    let Some(NodeKind::Text(t)) = saved.node(NodeId(id)).map(|n| &n.kind) else { panic!("text") };
+    assert_eq!(t.runs[0].style.font_family, NAME);
+    // A document read again in its tab (Revert) keeps it too.
+    let index = s.documents().len() - 1;
+    assert!(s.replace_document(index, vectorcraft_format::load(&bytes).unwrap()));
+    assert_eq!(*s.doc().unwrap().doc.composite_fonts, *defined);
+}
+
+/// A document without composite fonts whose type names the installed font keeps drawing it there
+/// while the other document is open, and opens without a note.
+#[test]
+fn a_composite_font_of_an_installed_name_stays_in_its_own_document() {
+    const NAME: &str = "CF Clash Apart";
+    let (bytes, id, _) = full_roman_file(NAME);
+    install(NAME);
+    let mut s = session();
+    let plain = s.execute("text.create", &json!({"x": 10, "y": 50, "text": "Ab12", "size": 20, "font": NAME})).unwrap()["id"].as_u64().unwrap();
+    let plain_file = vectorcraft_format::save_file(&s.doc().unwrap().doc);
+    let width = text(&s, plain).cached_bounds.unwrap().width();
+    open_bytes(&mut s, &bytes);
+    let composite = text(&s, id).cached_bounds.unwrap().width();
+    assert!((composite - width).abs() > 1e-6, "the composite font draws otherwise than the installed font of its name");
+    // Read while the composite font is in use in front.
+    let reply = open_bytes(&mut s, &plain_file);
+    assert!(!reply.to_string().contains(super::INSTALLED_NAMES_NOTE), "{reply}");
+    assert!((text(&s, plain).cached_bounds.unwrap().width() - width).abs() < 1e-6, "drawn in the installed font");
+    assert!(vectorcraft_text::FontDb::global().composite_font(NAME).is_none());
+}
+
+/// The missing fonts of a document are the same while a document in front has a composite font of
+/// the name, and a search for them starts.
+#[test]
+fn a_front_documents_composite_font_does_not_hide_a_missing_style_of_another_document() {
+    const NAME: &str = "CF Clash Missing";
+    let (bytes, _, _) = full_roman_file(NAME);
+    install(NAME);
+    let dir = vectorcraft_testkit::TempDir::new("composite-missing-style");
+    let folder = std::fs::canonicalize(&*dir).unwrap();
+    let mut s = session();
+    let user_content = vec![crate::cmd::findfiles::plain(folder.clone())];
+    s.search_rules = Some(crate::cmd::findfiles::Rules { user_content, ..Default::default() });
+    s.execute("text.create", &json!({"x": 10, "y": 50, "text": "Ab", "font": NAME, "style": "Bold"})).unwrap();
+    let listed = |s: &Session| -> Vec<(String, String)> {
+        crate::cmd::fontfiles::missing_fonts(&s.documents()[0].doc).into_iter().map(|f| (f.family, f.style)).collect()
+    };
+    let bold = [(NAME.to_string(), "Bold".to_string())];
+    assert_eq!(listed(&s), bold);
+    open_bytes(&mut s, &bytes);
+    assert!(vectorcraft_text::FontDb::global().composite_font(NAME).is_some(), "the document in front defines it");
+    assert_eq!(listed(&s), bold, "the first document still lacks the style");
+    let folder = crate::cmd::findfiles::plain(folder);
+    let sought = s.execute("text.findFontFiles", &json!({"folder": folder, "fonts": [{"family": NAME, "style": "Bold"}]})).unwrap();
+    assert_eq!((&sought["fonts"][0]["family"], &sought["fonts"][0]["style"]), (&json!(NAME), &json!("Bold")));
+    assert_eq!(sought["fonts"][0]["status"], "substitute", "the installed font has no Bold");
+}
+
+/// The pages of a PDF that File › Place and `clipboard.importPdf` read, and the SVG that
+/// `clipboard.importSvg` reads, are read in the installed fonts they name, also when the front
+/// document has a composite font of such a name.
+#[test]
+fn imported_pages_and_svg_are_read_in_installed_fonts_not_the_front_documents() {
+    const NAME: &str = "CF Clash Imported";
+    let (bytes, _, _) = full_roman_file(NAME);
+    install(NAME);
+    let mut s = session();
+    s.execute("text.create", &json!({"x": 10, "y": 50, "text": "Ab12", "size": 20, "font": NAME})).unwrap();
+    let pdf = vectorcraft_pdf::export(&s.doc().unwrap().doc, &vectorcraft_pdf::PdfOptions::uncompressed()).unwrap();
+    let opened = vectorcraft_pdf::open_pdf(&pdf, None).unwrap();
+    let opts = crate::cmd::fileio::LoadOptions::default();
+    // The family of the type read, and the version it names: only a version that the family and
+    // style don't lead to.
+    let fonts = |doc: &vectorcraft_doc::Document| {
+        let mut found = vec![];
+        doc.walk(|n| {
+            if let NodeKind::Text(t) = &n.kind {
+                found.extend(t.runs.iter().map(|r| (r.style.font_family.clone(), r.style.font_version.clone())));
+            }
+        });
+        found.dedup();
+        found
+    };
+    let page = || fonts(&crate::cmd::fileio::page_document(&pdf, 0, &opts).unwrap().0);
+    let opened_page = || fonts(&crate::cmd::fileio::opened_page_document(&pdf, &opened, 0, &opts).unwrap().0);
+    // A clip's type with a clip rule is read as outlines.
+    let svg = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300"><clipPath id="c"><text x="20" y="150" font-size="100" clip-rule="evenodd" font-family="{NAME}">Ab</text></clipPath><rect width="400" height="300" clip-path="url(#c)"/></svg>"##
+    );
+    let outlines = || {
+        let doc = crate::cmd::fileio::import_svg(&svg, None).unwrap().0;
+        assert!(fonts(&doc).is_empty(), "CONTROL: the clip is outlines");
+        vectorcraft_svg::export(&doc, &vectorcraft_svg::ExportOptions::default())
+    };
+    let installed = vec![(NAME.to_string(), None)];
+    assert_eq!(page(), installed, "CONTROL: read with no composite font of the name");
+    let drawn = outlines();
+    open_bytes(&mut s, &bytes);
+    assert!(vectorcraft_text::FontDb::global().composite_font(NAME).is_some(), "CONTROL: the front document has the composite font");
+    assert_eq!(page(), installed);
+    assert_eq!(opened_page(), installed);
+    assert_eq!(outlines(), drawn);
+}
+
+/// The font menus list a composite font once, ahead of the fonts, when an installed font has its
+/// name, without that font's styles, and Find Font's list names the type in it as available.
+#[test]
+fn font_lists_name_a_composite_font_over_the_installed_font_of_its_name() {
+    const NAME: &str = "CF Clash Listed";
+    let (bytes, _, _) = full_roman_file(NAME);
+    install(NAME);
+    let mut s = session();
+    let installed = s.execute("text.fontList", &json!({"family": NAME})).unwrap();
+    assert_eq!(installed["styles"], json!(["Regular"]), "CONTROL: the installed font has a style");
+    open_bytes(&mut s, &bytes);
+    let families = s.execute("text.fontList", &json!({})).unwrap()["families"].clone();
+    let at: Vec<usize> = families.as_array().unwrap().iter().enumerate().filter(|(_, f)| **f == json!(NAME)).map(|(i, _)| i).collect();
+    assert_eq!(at, [0], "listed once, with the composite fonts");
+    assert_eq!(s.execute("text.fontList", &json!({"family": NAME.to_lowercase()})).unwrap()["family"], json!(NAME));
+    assert_eq!(s.execute("text.fontList", &json!({"family": NAME})).unwrap()["styles"], json!([]));
+    let used = s.execute("text.fonts", &json!({})).unwrap();
+    let row = used.as_array().unwrap().iter().find(|f| f["family"] == json!(NAME)).unwrap_or_else(|| panic!("{used}")).clone();
+    assert_eq!(row["status"], json!("exact"), "{row}");
+}
+
+/// Composite Fonts… and Import keep a font the document already has under an installed font's
+/// name, and still refuse to give a document a new one.
+#[test]
+fn a_documents_own_composite_font_can_be_edited_under_an_installed_name() {
+    const NAME: &str = "CF Clash Edited";
+    let (bytes, id, width) = full_roman_file(NAME);
+    install(NAME);
+    let mut s = session();
+    let refused = s.execute("type.compositeFonts.set", &json!({"fonts": [font(NAME)]})).unwrap_err().to_string();
+    assert!(refused.contains("installed font"), "{refused}");
+    open_bytes(&mut s, &bytes);
+    let exported = s.execute("type.compositeFonts.export", &json!({})).unwrap();
+    // The document's own font at half size, beside a new one.
+    s.execute("type.compositeFonts.set", &json!({"fonts": [font(NAME), font("CF Clash Beside")]})).unwrap();
+    assert_eq!(names(&s), [NAME, "CF Clash Beside"]);
+    assert!(text(&s, id).cached_bounds.unwrap().width() < width - 1e-6, "its type follows the edit");
+    s.execute("type.compositeFonts.import", &json!({"data": exported["data"]})).unwrap();
+    assert!((text(&s, id).cached_bounds.unwrap().width() - width).abs() < 1e-6, "the imported definition replaces it");
+    // Taken out, the name is the installed font's again.
+    s.execute("type.compositeFonts.set", &json!({"fonts": []})).unwrap();
+    assert!(s.execute("type.compositeFonts.set", &json!({"fonts": [font(NAME)]})).is_err());
+    assert!(s.execute("type.compositeFonts.import", &json!({"data": exported["data"]})).is_err());
+}
+
+/// Type pasted into another document brings its composite font: under a free name when an
+/// installed font has the name, and the document's own type keeps the installed font.
+#[test]
+fn pasted_type_brings_its_composite_font_under_a_free_name() {
+    const NAME: &str = "CF Clash Pasted";
+    let (bytes, id, width) = full_roman_file(NAME);
+    let defined = vectorcraft_format::load(&bytes).unwrap().composite_fonts[0].clone();
+    install(NAME);
+    let mut s = session();
+    let own = s.execute("text.create", &json!({"x": 10, "y": 90, "text": "Ab12", "size": 20, "font": NAME})).unwrap()["id"].as_u64().unwrap();
+    let before = text(&s, own);
+    open_bytes(&mut s, &bytes);
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.execute("document.activate", &json!({"index": 0})).unwrap();
+    let start = steps(&s);
+    let reply = s.execute("edit.paste", &json!({})).unwrap();
+    let to = format!("{NAME} 2");
+    assert_eq!(reply["renamed"], json!([{"kind": "compositeFont", "from": NAME, "to": to}]), "{reply}");
+    assert_eq!(names(&s), [to.as_str()]);
+    let joined = s.doc().unwrap().doc.composite_fonts[0].clone();
+    assert_eq!((joined.parts, joined.custom), (defined.parts, defined.custom));
+    let pasted = text(&s, reply["ids"][0].as_u64().unwrap());
+    assert_eq!(pasted.runs[0].style.font_family, to);
+    assert!((pasted.cached_bounds.unwrap().width() - width).abs() < 1e-6, "measured in the composite font it brought");
+    assert_eq!(text(&s, own), before, "the document's own type is untouched");
+    // Pasted again, it uses the font the first paste added.
+    s.execute("edit.paste", &json!({})).unwrap();
+    assert_eq!(names(&s), [to.as_str()]);
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!((steps(&s), names(&s).len()), (start, 0));
+    // Back in its own document it stays as it is.
+    s.execute("document.activate", &json!({"index": 1})).unwrap();
+    let reply = s.execute("edit.paste", &json!({})).unwrap();
+    assert_eq!(text(&s, reply["ids"][0].as_u64().unwrap()).runs[0].style.font_family, NAME);
+    assert_eq!(names(&s), [NAME]);
+}
+
+/// Pasted back into the document it was copied from, type brings back its composite font when the
+/// document no longer has it: under its own name when nothing else has the name, else under a free
+/// name, which a second paste shares. A font the document still has stays as it is now.
+#[test]
+fn type_pasted_back_brings_back_a_removed_composite_font() {
+    const NAME: &str = "CF Pasted Back";
+    let (bytes, id, width) = full_roman_file(NAME);
+    let mut s = session();
+    open_bytes(&mut s, &bytes);
+    let exported = s.execute("type.compositeFonts.export", &json!({})).unwrap();
+    let paste = |s: &mut Session| {
+        let reply = s.execute("edit.paste", &json!({})).unwrap();
+        let pasted = text(s, reply["ids"][0].as_u64().unwrap());
+        (reply["renamed"].clone(), pasted.runs[0].style.font_family.clone(), pasted.cached_bounds.unwrap().width())
+    };
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    // Edited since the copy: the document's font stays.
+    s.execute("type.compositeFonts.set", &json!({"fonts": [font(NAME)]})).unwrap();
+    let (renamed, family, narrow) = paste(&mut s);
+    assert_eq!((renamed, family.as_str(), names(&s)), (json!([]), NAME, vec![NAME.to_string()]));
+    assert!(narrow < width - 1e-6, "the type follows the document's font");
+    // Removed while other type names it: that type stays in the missing font.
+    s.execute("type.compositeFonts.set", &json!({"fonts": []})).unwrap();
+    let missing = text(&s, id);
+    let free = format!("{NAME} 2");
+    for _ in 0..2 {
+        let (renamed, family, back) = paste(&mut s);
+        assert_eq!(names(&s), [free.as_str()], "the removed font comes back once");
+        assert_eq!((renamed, &family), (json!([{"kind": "compositeFont", "from": NAME, "to": free}]), &free));
+        assert!((back - width).abs() < 1e-6, "drawn in the font it was copied in");
+    }
+    assert_eq!(text(&s, id), missing);
+    // Removed with nothing else naming it.
+    let mut s = session();
+    open_bytes(&mut s, &bytes);
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    s.execute("edit.cut", &json!({})).unwrap();
+    s.execute("type.compositeFonts.set", &json!({"fonts": []})).unwrap();
+    let start = steps(&s);
+    let (renamed, family, back) = paste(&mut s);
+    assert_eq!((renamed, family.as_str(), names(&s)), (json!([]), NAME, vec![NAME.to_string()]));
+    assert!((back - width).abs() < 1e-6);
+    assert_eq!(s.execute("type.compositeFonts.export", &json!({})).unwrap()["data"], exported["data"]);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!((steps(&s), names(&s).len()), (start, 0));
+}
+
+/// A removed composite font comes back with a part in a font that the document has made a composite
+/// font since the copy: the part takes another name, and type pasted in that font draws in the
+/// document's composite font.
+#[test]
+fn a_part_of_a_font_brought_back_does_not_rename_pasted_type() {
+    const NAME: &str = "CF Back Holds Part";
+    const PART: &str = "CF Back Part";
+    let mut s = session();
+    let mut with_part = font(NAME);
+    with_part["parts"]["roman"]["font"] = json!(PART);
+    s.execute("type.compositeFonts.set", &json!({"fonts": [with_part]})).unwrap();
+    let ids = [NAME, PART].map(|family| {
+        let r = s.execute("text.create", &json!({"x": 10, "y": 50, "text": "Ab", "size": 20, "font": family})).unwrap();
+        r["id"].as_u64().unwrap()
+    });
+    s.execute("select.set", &json!({"ids": ids})).unwrap();
+    s.execute("edit.cut", &json!({})).unwrap();
+    s.execute("type.compositeFonts.set", &json!({"fonts": [font(PART)]})).unwrap();
+    let reply = s.execute("edit.paste", &json!({})).unwrap();
+    let family = |i: usize| text(&s, reply["ids"][i].as_u64().unwrap()).runs[0].style.font_family.clone();
+    assert_eq!([family(0), family(1)], [NAME, PART], "type keeps the document's composite font");
+    assert_eq!(reply["renamed"], json!([]));
+    assert_eq!(names(&s), [PART, NAME]);
+    assert_eq!(s.doc().unwrap().doc.composite_fonts[1].parts.roman.font, format!("{PART} 2"));
+}
+
+/// An instance pasted back into the document it was copied from places the document's symbol, so a
+/// composite font that only the symbol's type names does not come back while the document has the
+/// symbol. When the symbol was deleted too, both come back.
+#[test]
+fn an_instance_pasted_back_brings_back_a_composite_font_with_its_symbol_only() {
+    const NAME: &str = "CF Pasted Symbol";
+    let (bytes, id, _) = full_roman_file(NAME);
+    let mut s = session();
+    open_bytes(&mut s, &bytes);
+    let instance = s.execute("symbol.new", &json!({"name": "CF Back Mark", "ids": [id]})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [instance]})).unwrap();
+    s.execute("edit.cut", &json!({})).unwrap();
+    s.execute("type.compositeFonts.set", &json!({"fonts": []})).unwrap();
+    let reply = s.execute("edit.paste", &json!({})).unwrap();
+    assert_eq!((&reply["renamed"], names(&s).len()), (&json!([]), 0), "the document's symbol is used as it is");
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("symbol.delete", &json!({"name": "CF Back Mark"})).unwrap();
+    s.execute("edit.paste", &json!({})).unwrap();
+    assert_eq!(names(&s), [NAME], "the symbol's font comes back with it");
+}
+
+/// Type in the installed font, pasted into a document whose composite font has that name, names the
+/// installed font by another spelling and keeps its glyphs. A font of the same name and definition
+/// is shared, and one named like no installed font keeps its name.
+#[test]
+fn pasted_type_does_not_take_the_look_of_the_documents_composite_font() {
+    const NAME: &str = "CF Clash Plain";
+    let (bytes, id, _) = full_roman_file(NAME);
+    install(NAME);
+    let mut s = session();
+    let own = s.execute("text.create", &json!({"x": 10, "y": 90, "text": "Ab12", "size": 20, "font": NAME})).unwrap()["id"].as_u64().unwrap();
+    let copied = text(&s, own);
+    let in_installed = advances(&copied);
+    assert_ne!(in_installed, advances(&set_in(&copied, "No Such Family CF")), "CONTROL: a missing font draws otherwise");
+    s.execute("select.set", &json!({"ids": [own]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    open_bytes(&mut s, &bytes);
+    let reply = s.execute("edit.paste", &json!({})).unwrap();
+    let pasted = text(&s, reply["ids"][0].as_u64().unwrap());
+    assert_eq!(advances(&pasted), in_installed, "drawn in the installed font");
+    assert_eq!(pasted.runs[0].style.font_family, "CFClashPlain");
+    assert_eq!(reply["renamed"], json!([{"kind": "compositeFont", "from": NAME, "to": "CFClashPlain"}]), "{reply}");
+    let drawn = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &pasted).bounds;
+    assert_eq!(pasted.cached_bounds, Some(drawn), "measured as it draws");
+    assert_eq!(names(&s), [NAME], "no definition is made up for it");
+    assert_eq!(text(&s, id).runs[0].style.font_family, NAME);
+    // The same file open twice shares the definition.
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    open_bytes(&mut s, &bytes);
+    let reply = s.execute("edit.paste", &json!({})).unwrap();
+    assert_eq!(reply["renamed"], json!([]), "{reply}");
+    assert_eq!(text(&s, reply["ids"][0].as_u64().unwrap()).runs[0].style.font_family, NAME);
+    assert_eq!(names(&s), [NAME]);
+    // A name nothing else has comes in as it is.
+    let (free, free_id, _) = full_roman_file("CF Clash Free");
+    open_bytes(&mut s, &free);
+    s.execute("select.set", &json!({"ids": [free_id]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.execute("document.activate", &json!({"index": 0})).unwrap();
+    s.execute("edit.paste", &json!({})).unwrap();
+    assert_eq!(names(&s), ["CF Clash Free"]);
+}
+
+/// Paste without Formatting sets type in the default font of the document it is pasted into, also
+/// when a composite font of the copied document has the default font's name.
+#[test]
+fn unformatted_type_does_not_bring_a_composite_font_named_like_the_default_font() {
+    let default = vectorcraft_doc::CharStyle::default().font_family;
+    let mut s = session();
+    let id = s.execute("text.create", &json!({"x": 10, "y": 50, "text": "Ab", "size": 20, "font": default})).unwrap()["id"].as_u64().unwrap();
+    let mut doc = (*s.doc().unwrap().doc).clone();
+    doc.composite_fonts.push(vectorcraft_doc::CompositeFont::new(default.as_str(), "JetBrains Mono", "Regular"));
     s.add_document(doc, None);
+    assert_eq!(names(&s), [default.as_str()]);
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.execute("document.activate", &json!({"index": 0})).unwrap();
+    let reply = s.execute("edit.pasteWithoutFormatting", &json!({})).unwrap();
+    assert_eq!(text(&s, reply["ids"][0].as_u64().unwrap()).runs[0].style.font_family, default);
     assert!(names(&s).is_empty());
-    assert!(vectorcraft_text::FontDb::global().composite_font("Inter").is_none());
-    let actual = text(&s, id);
-    let expected = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &actual).bounds;
-    assert_eq!(actual.cached_bounds, Some(expected));
+    // With its formatting, the type keeps the composite font.
+    let reply = s.execute("edit.paste", &json!({})).unwrap();
+    let kept = format!("{default} 2");
+    assert_eq!(text(&s, reply["ids"][0].as_u64().unwrap()).runs[0].style.font_family, kept);
+    assert_eq!(names(&s), [kept]);
+}
+
+/// Type in a symbol's art, set in an installed font with a name of one word, keeps that font when
+/// the instance is pasted into a document whose composite font has the name; undo takes the paste
+/// back in one step and redo brings the same name again. Type in a missing font of the composite
+/// font's name takes a name nothing has.
+#[test]
+fn pasted_symbol_type_keeps_an_installed_font_of_one_word() {
+    const NAME: &str = "CfClashWord";
+    let symbol_type = |s: &Session| {
+        let mut found = Vec::new();
+        for symbol in s.doc().unwrap().doc.symbols.iter() {
+            symbol.art.walk(&mut |n| {
+                if let NodeKind::Text(t) = &n.kind {
+                    found.push((**t).clone());
+                }
+            });
+        }
+        found
+    };
+    let (bytes, _, _) = full_roman_file(NAME);
+    vectorcraft_text::FontDb::global().remove_composite_font(NAME);
+    let mut s = session();
+    let id = s.execute("text.create", &json!({"x": 10, "y": 90, "text": "Ab", "size": 20, "font": NAME})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    open_bytes(&mut s, &bytes);
+    let reply = s.execute("edit.paste", &json!({})).unwrap();
+    assert_eq!(text(&s, reply["ids"][0].as_u64().unwrap()).runs[0].style.font_family, format!("{NAME} 2"), "no installed font to name");
+
+    install(NAME);
+    let mut s = session();
+    let id = s.execute("text.create", &json!({"x": 10, "y": 90, "text": "Ab", "size": 20, "font": NAME})).unwrap()["id"].as_u64().unwrap();
+    let in_installed = advances(&text(&s, id));
+    let instance = s.execute("symbol.new", &json!({"name": "CF Clash Mark", "ids": [id]})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [instance]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    open_bytes(&mut s, &bytes);
+    let start = steps(&s);
+    s.execute("edit.paste", &json!({})).unwrap();
+    let pasted = symbol_type(&s);
+    assert_eq!(pasted.len(), 1);
+    assert_eq!(advances(&pasted[0]), in_installed, "drawn in the installed font");
+    assert_eq!(pasted[0].runs[0].style.font_family, format!("{NAME}-"));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!((steps(&s), symbol_type(&s).len()), (start, 0));
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(symbol_type(&s), pasted);
+}
+
+/// A composite font with a part in an installed font is pasted into a document whose composite font
+/// has that font's name: the part names the installed font by another spelling, as type in the font
+/// does, and a second paste shares the composite font the first one added.
+#[test]
+fn a_pasted_composite_font_part_does_not_name_the_documents_composite_font() {
+    const NAME: &str = "CF Clash Part";
+    let (bytes, _, _) = full_roman_file(NAME);
+    install(NAME);
+    let mut s = session();
+    let mut with_part = font("CF Holds Part");
+    with_part["parts"]["roman"]["font"] = json!(NAME);
+    s.execute("type.compositeFonts.set", &json!({"fonts": [with_part]})).unwrap();
+    let id = s.execute("text.create", &json!({"x": 10, "y": 50, "text": "Ab", "size": 20, "font": "CF Holds Part"})).unwrap()["id"].as_u64().unwrap();
+    let in_installed = advances(&text(&s, id));
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    open_bytes(&mut s, &bytes);
+    for _ in 0..2 {
+        let reply = s.execute("edit.paste", &json!({})).unwrap();
+        assert_eq!(names(&s), [NAME, "CF Holds Part"]);
+        assert_eq!(advances(&text(&s, reply["ids"][0].as_u64().unwrap())), in_installed, "the part draws in the installed font");
+        assert_eq!(s.doc().unwrap().doc.composite_fonts[1].parts.roman.font, "CFClashPart");
+    }
 }
 
 /// A file's composite fonts that Composite Fonts… would refuse (a value out of range, a name used
