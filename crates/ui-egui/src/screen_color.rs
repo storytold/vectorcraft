@@ -46,9 +46,14 @@ fn doc_key() -> egui::Id {
     egui::Id::unique("screen-color-doc")
 }
 
+/// The uid and revert count of the active document: Revert replaces its content and keeps its uid.
+fn active_doc(app: &VectorcraftApp) -> Option<(u64, u64)> {
+    app.session.active().map(|d| (d.uid, d.reverts))
+}
+
 fn remember_doc(app: &VectorcraftApp, ctx: &egui::Context) {
-    let uid = app.session.active().map(|d| d.uid);
-    ctx.data_mut(|d| d.insert_temp(doc_key(), uid));
+    let doc = active_doc(app);
+    ctx.data_mut(|d| d.insert_temp(doc_key(), doc));
 }
 
 /// Where the owner of the running pick is kept, as a hash of its key.
@@ -182,12 +187,12 @@ pub fn sampled(cms: &Cms, srgb: [f32; 3]) -> Color {
     Color::rgb(r, g, b)
 }
 
-/// The color `owner` picked, once. One that arrives after another document became active is
-/// dropped, and the status line says why.
+/// The color `owner` picked, once. One that arrives while another document is active, or after the
+/// document was reverted, is dropped, and the status line says why.
 pub(crate) fn take(app: &mut VectorcraftApp, ctx: &egui::Context, owner: impl Hash) -> Option<Srgba> {
     let color = app.screen_pick.take(owner)?;
-    let doc = ctx.data(|d| d.get_temp::<Option<u64>>(doc_key())).flatten();
-    if app.session.active().map(|d| d.uid) != doc {
+    let doc = ctx.data(|d| d.get_temp::<Option<(u64, u64)>>(doc_key())).flatten();
+    if active_doc(app) != doc {
         app.status(tl!("The active document changed while the screen color sampler was open"));
         return None;
     }
