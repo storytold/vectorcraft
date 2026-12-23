@@ -1200,6 +1200,334 @@ fn items_and_groups_are_reordered() {
     assert_eq!(groups(&mut s)[0].1, refs(&[("color", "Green"), ("color", "Gray")]), "a group keeps its items when it moves");
 }
 
+/// A library `name` with the items `lists` gives by kind, made current → its id.
+fn import(s: &mut Session, name: &str, mut lists: Value) -> String {
+    lists["name"] = json!(name);
+    run(s, "library.import", json!({"data": lists.to_string()}))["id"].as_str().unwrap().to_string()
+}
+
+/// Text styles of the library file format, named and sized by `names`.
+fn styles(names: &[(&str, f64)]) -> Value {
+    names.iter().map(|(name, size)| json!({"name": name, "attrs": {"size": size}})).collect()
+}
+
+/// Library `lib` as `library.get` reports it.
+fn get(s: &mut Session, lib: &str) -> Value {
+    run(s, "library.get", json!({"library": lib}))
+}
+
+/// The names of `lib`'s `list`, in its order.
+fn names_in(s: &mut Session, lib: &str, list: &str) -> Vec<String> {
+    get(s, lib)[list].as_array().unwrap().iter().map(|v| v["name"].as_str().unwrap().to_string()).collect()
+}
+
+/// Every kind of item a library holds.
+const LISTS: [(&str, &str); 6] = [
+    ("colors", "color"),
+    ("gradients", "gradient"),
+    ("patterns", "pattern"),
+    ("charStyles", "charStyle"),
+    ("paraStyles", "paraStyle"),
+    ("graphics", "graphic"),
+];
+
+/// A library "From" with one item of each kind, all in group G → its id, and the items by key.
+fn one_of_each(s: &mut Session) -> (String, Value) {
+    let red = json!({"model": "rgb", "r": 1, "g": 0, "b": 0});
+    let stops = json!([{"offset": 0, "color": red}, {"offset": 1, "color": red}]);
+    let items: Value = LISTS.iter().map(|(list, kind)| json!({"kind": kind, "item": if *list == "graphics" { "g" } else { *list }})).collect();
+    let lists = json!({
+        "colors": [{"name": "colors", "color": red, "spot": "Ink", "tint": 0.5}],
+        "gradients": [{"name": "gradients", "gradient": {"gradient": {"kind": "Linear", "stops": stops}, "angle": 30}}],
+        "patterns": [{"name": "patterns", "pattern": "P", "data": "pattern"}],
+        "charStyles": styles(&[("charStyles", 9.0)]),
+        "paraStyles": styles(&[("paraStyles", 9.0)]),
+        "graphics": [{"id": "g", "name": "graphics", "width": 4, "height": 3, "data": "art"}],
+        "groups": [{"name": "G", "items": items}]
+    });
+    (import(s, "From", lists), items)
+}
+
+/// `library.copyItems` adds an item of every kind to another library as it is, outside the
+/// groups, and leaves the originals and their group alone.
+#[test]
+fn items_are_copied_to_another_library() {
+    let mut s = session();
+    let (from, items) = one_of_each(&mut s);
+    let to = import(&mut s, "To", json!({"charStyles": styles(&[("First", 5.0)])}));
+    let undo = s.doc().unwrap().history.undo.len();
+    let before = get(&mut s, &from);
+    let r = run(&mut s, "library.copyItems", json!({"library": "From", "items": items, "to": "To"}));
+    assert_eq!((r["library"].as_str(), r["to"].as_str()), (Some(from.as_str()), Some(to.as_str())));
+    let got = r["items"].as_array().unwrap();
+    assert_eq!(got.len(), LISTS.len());
+    assert_eq!(got[5], json!({"kind": "graphic", "item": "g", "name": "graphics", "existing": false}));
+    assert_eq!(get(&mut s, &from), before, "the originals stay");
+    let after = get(&mut s, &to);
+    for (list, _) in LISTS {
+        let last = after[list].as_array().unwrap().last().unwrap_or_else(|| panic!("no {list}"));
+        assert_eq!(last, &before[list][0], "{list}");
+    }
+    assert_eq!(names_in(&mut s, &to, "charStyles"), ["First", "charStyles"], "after the ones there");
+    assert_eq!(after["groups"], json!([]));
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo, "not a document edit");
+}
+
+/// `library.moveItems` also takes the items out of their library and its groups.
+#[test]
+fn items_are_moved_to_another_library() {
+    let mut s = session();
+    let (from, items) = one_of_each(&mut s);
+    let to = import(&mut s, "To", json!({}));
+    let before = get(&mut s, &from);
+    run(&mut s, "library.moveItems", json!({"library": from, "items": items, "to": to}));
+    let (left, got) = (get(&mut s, &from), get(&mut s, &to));
+    for (list, _) in LISTS {
+        assert_eq!(left[list], json!([]), "{list} left");
+        assert_eq!(got[list], before[list], "{list} arrived");
+    }
+    assert_eq!(left["groups"], json!([{"name": "G", "items": []}]), "the group stays, empty");
+}
+
+/// Only the named items move: those of other kinds with their name, and the rest of the group,
+/// stay. A graphic is named by its name or its id, and one named twice goes once.
+#[test]
+fn only_the_named_items_move() {
+    let mut s = session();
+    let from = import(
+        &mut s,
+        "From",
+        json!({
+            "charStyles": styles(&[("A", 1.0), ("B", 2.0), ("C", 3.0)]),
+            "paraStyles": styles(&[("A", 1.0)]),
+            "graphics": [{"id": "g", "name": "Logo", "width": 1, "height": 1, "data": "x"}],
+            "groups": [{"name": "G", "items": [{"kind": "charStyle", "item": "A"}, {"kind": "charStyle", "item": "B"}]}]
+        }),
+    );
+    let to = import(&mut s, "To", json!({}));
+    let items = json!([
+        {"kind": "charStyle", "item": "C"},
+        {"kind": "charStyle", "item": "A"},
+        {"kind": "graphic", "item": "Logo"},
+        {"kind": "graphic", "item": "g"}
+    ]);
+    let r = run(&mut s, "library.moveItems", json!({"library": from, "items": items, "to": to}));
+    assert_eq!(r["items"].as_array().unwrap().len(), 3);
+    assert_eq!(names_in(&mut s, &to, "charStyles"), ["A", "C"], "in the library's order");
+    assert_eq!(names_in(&mut s, &to, "graphics"), ["Logo"]);
+    assert_eq!(names_in(&mut s, &from, "charStyles"), ["B"]);
+    assert_eq!(names_in(&mut s, &from, "paraStyles"), ["A"]);
+    assert_eq!(get(&mut s, &from)["groups"], json!([{"name": "G", "items": [{"kind": "charStyle", "item": "B"}]}]));
+}
+
+/// An item the other library has with the same contents is not added again. A name another item
+/// has there gets a number, and a graphic whose id is taken there another id.
+#[test]
+fn items_whose_name_is_taken_are_reused_or_numbered() {
+    let mut s = session();
+    let art = |id: &str, name: &str, data: &str| json!({"id": id, "name": name, "width": 1, "height": 1, "data": data});
+    let from = import(
+        &mut s,
+        "From",
+        json!({"charStyles": styles(&[("Head", 20.0), ("Body", 9.0)]), "graphics": [art("graphic", "Logo", "new"), art("g", "Seal", "seal")]}),
+    );
+    let to = import(
+        &mut s,
+        "To",
+        json!({
+            "charStyles": styles(&[("Head", 10.0), ("Head 2", 11.0), ("Body", 9.0)]),
+            "graphics": [art("graphic", "Logo", "old"), art("graphic-2", "Seal", "seal")]
+        }),
+    );
+    let items = json!([
+        {"kind": "charStyle", "item": "Head"},
+        {"kind": "charStyle", "item": "Body"},
+        {"kind": "graphic", "item": "graphic"},
+        {"kind": "graphic", "item": "g"}
+    ]);
+    let want = |existing: bool| {
+        json!([
+            {"kind": "charStyle", "item": "Head 3", "name": "Head 3", "existing": existing},
+            {"kind": "charStyle", "item": "Body", "name": "Body", "existing": true},
+            {"kind": "graphic", "item": "graphic-3", "name": "Logo 2", "existing": existing},
+            {"kind": "graphic", "item": "graphic-2", "name": "Seal", "existing": true}
+        ])
+    };
+    let params = json!({"library": from, "items": items, "to": to});
+    assert_eq!(run(&mut s, "library.copyItems", params.clone())["items"], want(false));
+    let after = get(&mut s, &to);
+    assert_eq!(names_in(&mut s, &to, "charStyles"), ["Head", "Head 2", "Body", "Head 3"]);
+    assert_eq!(names_in(&mut s, &to, "graphics"), ["Logo", "Seal", "Logo 2"]);
+    assert_eq!(after["charStyles"][3]["attrs"]["size"], 20.0);
+    // The numbered copies are found again.
+    assert_eq!(run(&mut s, "library.copyItems", params)["items"], want(true));
+    assert_eq!(get(&mut s, &to), after, "nothing is added twice");
+}
+
+/// An item that needs a number does not take the name of one that comes with it.
+#[test]
+fn a_numbered_item_leaves_the_names_that_come_with_it() {
+    let mut s = session();
+    let from = import(&mut s, "From", json!({"charStyles": styles(&[("Blue", 1.0), ("Blue 2", 2.0)])}));
+    let to = import(&mut s, "To", json!({"charStyles": styles(&[("Blue", 9.0)])}));
+    let items = json!([{"kind": "charStyle", "item": "Blue"}, {"kind": "charStyle", "item": "Blue 2"}]);
+    for existing in [false, true] {
+        let r = run(&mut s, "library.copyItems", json!({"library": from, "items": items, "to": to}));
+        let got: Vec<_> = r["items"].as_array().unwrap().iter().map(|i| (i["name"].as_str().unwrap(), i["existing"].as_bool().unwrap())).collect();
+        assert_eq!(got, [("Blue 3", existing), ("Blue 2", existing)]);
+    }
+    let sizes: Vec<f64> = get(&mut s, &to)["charStyles"].as_array().unwrap().iter().map(|t| t["attrs"]["size"].as_f64().unwrap()).collect();
+    assert_eq!(sizes, [9.0, 1.0, 2.0]);
+}
+
+/// Two items that differ in name alone stay two items when one of them needs a number.
+#[test]
+fn items_with_the_same_contents_are_not_joined() {
+    let mut s = session();
+    let from = import(&mut s, "From", json!({"charStyles": styles(&[("Blue 2", 1.0), ("Blue", 1.0)])}));
+    let to = import(&mut s, "To", json!({"charStyles": styles(&[("Blue", 9.0)])}));
+    let items = json!([{"kind": "charStyle", "item": "Blue 2"}, {"kind": "charStyle", "item": "Blue"}]);
+    run(&mut s, "library.moveItems", json!({"library": from, "items": items, "to": to}));
+    let got = get(&mut s, &to);
+    let names: Vec<&str> = got["charStyles"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["Blue", "Blue 2", "Blue 3"]);
+}
+
+/// `items` takes the place of `kind` and `item`: either beside it is an error.
+#[test]
+fn items_beside_a_kind_or_an_item_are_an_error() {
+    let mut s = session();
+    let lib = import(&mut s, "Brand", json!({"charStyles": styles(&[("A", 1.0), ("B", 2.0)])}));
+    let items = json!([{"kind": "charStyle", "item": "A"}]);
+    for (key, value) in [("kind", json!("charStyle")), ("item", json!("B")), ("item", json!(5))] {
+        for command in ["library.removeItem", "library.moveItem"] {
+            let mut params = json!({"library": lib, "items": items});
+            params[key] = value.clone();
+            let error = s.execute(command, &params).unwrap_err().to_string();
+            assert!(error.contains("not both"), "{command} with {key}: {error}");
+        }
+    }
+    assert_eq!(get(&mut s, &lib)["charStyles"].as_array().unwrap().len(), 2);
+}
+
+/// A numbered name stays within the 256 characters a name may have.
+#[test]
+fn a_long_name_is_cut_to_take_its_number() {
+    let mut s = session();
+    let long = "é".repeat(256);
+    let from = import(&mut s, "From", json!({"charStyles": styles(&[(&long, 1.0)])}));
+    let to = import(&mut s, "To", json!({"charStyles": styles(&[(&long, 2.0)])}));
+    run(&mut s, "library.copyItems", json!({"library": from, "items": [{"kind": "charStyle", "item": long}], "to": to}));
+    assert_eq!(names_in(&mut s, &to, "charStyles"), [long.clone(), format!("{} 2", "é".repeat(254))]);
+}
+
+/// A copied graphic is placed from the library it went to.
+#[test]
+fn a_copied_graphic_is_usable() {
+    let (mut s, g, _, _) = brand();
+    let to = run(&mut s, "library.create", json!({"name": "Client"}))["id"].clone();
+    run(&mut s, "library.moveItems", json!({"library": "Brand", "items": [{"kind": "graphic", "item": g}], "to": to}));
+    let count = objects(&s);
+    run(&mut s, "library.use", json!({"library": "Client", "kind": "graphic", "item": "Logo"}));
+    assert_eq!(objects(&s), count + 1);
+}
+
+/// A bad ask changes neither library, also when others of its items are good.
+#[test]
+fn a_failed_copy_or_move_changes_nothing() {
+    let mut s = session();
+    let from = import(&mut s, "From", json!({"charStyles": styles(&[("A", 1.0)])}));
+    let to = import(&mut s, "To", json!({"charStyles": styles(&[("B", 1.0)])}));
+    let before = (get(&mut s, &from), get(&mut s, &to));
+    let a = json!([{"kind": "charStyle", "item": "A"}]);
+    for (params, want) in [
+        (json!({"library": from, "items": a}), "missing `to`"),
+        (json!({"library": from, "items": a, "to": "Nope"}), "no library `Nope`"),
+        (json!({"library": from, "items": a, "to": "from"}), "`to` is the library the items are in"),
+        (json!({"library": from, "to": to}), "missing `items`"),
+        (json!({"library": from, "items": [], "to": to}), "missing `items`"),
+        (json!({"library": from, "items": "A", "to": to}), "`items` is a list of {kind, item}"),
+        (json!({"library": from, "items": ["A"], "to": to}), "kind"),
+        (json!({"library": from, "items": [a[0], {"kind": "paraStyle", "item": "A"}], "to": to}), "the library has no item `A`"),
+    ] {
+        for command in ["library.copyItems", "library.moveItems"] {
+            let e = s.execute(command, &params).err().unwrap_or_else(|| panic!("{command} {params} ran")).to_string();
+            assert!(e.contains(want), "{command} {params}: {e}");
+            assert_eq!((get(&mut s, &from), get(&mut s, &to)), before, "{command} {params}");
+        }
+    }
+}
+
+/// A move is kept in both files. When the library the items leave can't be written, they stay
+/// there and the other library gives up the ones it got.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_move_is_saved_or_taken_back() {
+    let dir = vectorcraft_testkit::TempDir::new("library-move-items");
+    let folder = dir.to_string_lossy().to_string();
+    let mut s = session();
+    s.libraries.set_dir(Some(folder.clone()));
+    let from = import(&mut s, "From", json!({"charStyles": styles(&[("A", 1.0), ("B", 2.0), ("C", 3.0)])}));
+    let to = import(&mut s, "To", json!({"charStyles": styles(&[("C", 3.0)])}));
+    let item = |name: &str| json!({"kind": "charStyle", "item": name});
+    run(&mut s, "library.moveItems", json!({"library": from, "items": [item("A")], "to": to}));
+    let kept = |id: &str, want: &[&str]| {
+        let mut t = session();
+        t.libraries.set_dir(Some(folder.clone()));
+        assert_eq!(names_in(&mut t, id, "charStyles"), want, "kept in the file of {id}");
+    };
+    kept(&from, &["B", "C"]);
+    kept(&to, &["C", "A"]);
+    // A folder stands where the file of `From` goes.
+    let file = dir.join(format!("{from}.vclibrary"));
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    assert!(s.execute("library.moveItems", &json!({"library": from, "items": [item("B"), item("C")], "to": to})).is_err());
+    assert_eq!(names_in(&mut s, &from, "charStyles"), ["B", "C"]);
+    assert_eq!(names_in(&mut s, &to, "charStyles"), ["C", "A"], "`B` is taken back, `C` was there");
+    kept(&to, &["C", "A"]);
+}
+
+/// `library.moveItem` and `library.removeItem` take several items: they go into a group, or next
+/// to an item one after another, or out of the library, all or none.
+#[test]
+fn several_items_are_placed_or_deleted_at_once() {
+    let mut s = session();
+    let lib = import(
+        &mut s,
+        "Lib",
+        json!({"charStyles": styles(&[("A", 1.0), ("B", 2.0), ("C", 3.0), ("D", 4.0)]), "paraStyles": styles(&[("P", 1.0)]), "groups": [{"name": "G", "items": []}]}),
+    );
+    let c = |name: &str| json!({"kind": "charStyle", "item": name});
+    let p = json!({"kind": "paraStyle", "item": "P"});
+    let r = run(&mut s, "library.moveItem", json!({"items": [c("B"), p], "group": "g"}));
+    assert_eq!(r, json!({"library": lib, "items": [c("B"), p], "group": "G"}));
+    assert_eq!(groups(&mut s), [("G".into(), refs(&[("charStyle", "B"), ("paraStyle", "P")]))]);
+    // In the order given, before an item and after one.
+    run(&mut s, "library.moveItem", json!({"items": [c("D"), c("C")], "before": "A"}));
+    assert_eq!(style_order_of(&mut s), ["D", "C", "A", "B"]);
+    run(&mut s, "library.moveItem", json!({"items": [c("C"), c("A")], "after": "B", "group": "G"}));
+    assert_eq!(style_order_of(&mut s), ["D", "B", "C", "A"]);
+    let grouped = [("G".to_string(), refs(&[("charStyle", "B"), ("charStyle", "C"), ("charStyle", "A"), ("paraStyle", "P")]))];
+    assert_eq!(groups(&mut s), grouped);
+    for (command, params) in [
+        ("library.moveItem", json!({"items": [c("A"), p], "before": "D"})),
+        ("library.moveItem", json!({"items": [c("A"), c("Nope")]})),
+        ("library.moveItem", json!({"items": []})),
+        ("library.moveItem", json!({"items": [c("A")], "kind": "charStyle", "item": "A"})),
+        ("library.removeItem", json!({"items": [c("A"), c("Nope")]})),
+        ("library.removeItem", json!({"items": []})),
+        ("library.removeItem", json!({"items": [c("A")], "kind": "charStyle", "item": "D"})),
+    ] {
+        assert!(s.execute(command, &params).is_err(), "{command} {params}");
+        assert_eq!(style_order_of(&mut s), ["D", "B", "C", "A"], "{command} {params}");
+        assert_eq!(groups(&mut s), grouped, "{command} {params}");
+    }
+    run(&mut s, "library.removeItem", json!({"items": [c("B"), p, c("D")]}));
+    assert_eq!(style_order_of(&mut s), ["C", "A"]);
+    assert_eq!(groups(&mut s), [("G".into(), refs(&[("charStyle", "C"), ("charStyle", "A")]))]);
+}
+
 /// Dropping art or a colour among the Libraries panel's items: the new item goes just before or
 /// after one of its kind and into a group, or into a group alone, and a bad place adds nothing.
 #[test]

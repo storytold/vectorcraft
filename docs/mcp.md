@@ -10895,6 +10895,22 @@ group headers in the panel runs these. An item is in one group at most; `library
 [{name, items: [{kind: "color"|"gradient"|"pattern"|"charStyle"|"paraStyle"|"graphic", item}]}]` (a graphic by its id), and each kind's
 items in the order the panel shows them.
 
+`library.copyItems {library?, items: [{kind, item}], to}` copies items to the library `to` (an id or a name), and
+`library.moveItems` with the same params moves them there: they leave the library they were in, and its groups. In `to`
+they follow its items of their kinds, in no group. An item `to` has already, of the same kind, name and contents, is
+not added again (`existing: true`). A name another item of its kind has there gets a number (`Blue 2`), and a graphic
+whose id is taken there gets another. Both return `{library, to, items: [{kind, item, name, existing}]}` with each
+item's key and name in `to`. An unknown item or library, and `to` being the library the items are in, are errors that
+change neither library; so is a library file that can't be written. Like the other library edits, they are not document undo
+steps. `library.removeItem` and `library.moveItem` take several items too, as `items: [{kind, item}]` in place of `kind`
+and `item`; with `before` or `after` those are of one kind and land next to each other in the order given. In the
+panel, Shift-click and Ctrl/Cmd-click select several items without using them, and a right-click on one of them offers
+Copy To and Move To (submenus of the other libraries), Move to Group and Delete for the whole selection; the first two
+are in the menu of a single item too
+([help page](https://helpx.adobe.com/illustrator/desktop/get-started/learn-the-basics/create-and-manage-creative-cloud-libraries.html)).
+Dragging a selected item in the panel moves the selected items of its list with it; dropped on the canvas, only the
+grabbed graphic is placed.
+
 `library.export {library?, path?}` writes a library (its colours, gradients, patterns, styles, graphics with their art
 and thumbnails, and its groups) as a `.vclibrary` file, the JSON the library folder keeps (without `path`: `{data}`, the file's text).
 `library.import {path? | data? | dataBase64?, name?}` adds the library of such a file as a new library and makes it

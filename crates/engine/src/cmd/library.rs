@@ -6,7 +6,8 @@
 //! symbols, patterns and swatches come along; a swatch name the document gives another colour is
 //! merged into the document's). Items can be put in user-named groups, and a library can be
 //! exported to a `.vclibrary` file and imported from one (#926). Items and groups are kept in the
-//! order the Libraries panel shows them, which dragging them there changes.
+//! order the Libraries panel shows them, which dragging them there changes. Items can be copied or
+//! moved to another library.
 //!
 //! A gradient is kept without the placement it had on its art, and fits each object it paints. A
 //! pattern is kept as a native document holding one swatch's worth of the pattern (its
@@ -31,6 +32,8 @@ pub const LIBRARY_EXTS: &[&str] = &[LIBRARY_EXT];
 const MAX_FILE: u64 = 512 << 20;
 /// Items of one kind a library may hold.
 const MAX_ITEMS: usize = 10_000;
+/// The kinds of item a library keeps, each a list of its own.
+const KINDS_OF_ITEM: usize = 6;
 /// Groups a library may hold.
 const MAX_GROUPS: usize = 1_000;
 /// Characters of a library, group or item name kept from a file.
@@ -269,10 +272,14 @@ impl Libraries {
     }
 
     /// Write library `id` to its file (nothing to do without a folder). The folder is the app's
-    /// own and ids are safe file names: automation roots don't apply ([`crate::file_access`]).
+    /// own and ids are safe file names: automation roots don't apply ([`crate::file_access`]). A
+    /// library over [`MAX_FILE`] is an error: [`Libraries::set_dir`] skips a larger file.
     fn save(&self, id: &str) -> Result<()> {
         let (Some(path), Some(lib)) = (self.path(id), self.get(id)) else { return Ok(()) };
         let bytes = serde_json::to_vec(lib).map_err(|e| EngineError::Other(e.to_string()))?;
+        if bytes.len() as u64 > MAX_FILE {
+            return Err(EngineError::Other(format!("the library `{}` would be larger than {} MB", lib.name, MAX_FILE >> 20)));
+        }
         crate::file_access::unconfined(|| {
             if let Some(dir) = self.dir.as_deref() {
                 super::fileio::create_dir(dir)?;
@@ -346,6 +353,96 @@ impl Library {
         let found = self.items().find(|(k, key, _)| *k == kind && *key == item);
         let found = found.or_else(|| self.items().find(|(k, _, name)| *k == kind && kind == ItemKind::Graphic && *name == item));
         found.map(|(kind, key, _)| ItemRef { kind, item: key.to_string() })
+    }
+
+    /// The items `wanted` names, as [`Library::item_ref`] reads each, without repeats. One the
+    /// library lacks is an error of `cmd`.
+    fn item_refs(&self, wanted: &[(ItemKind, &str)], cmd: &str) -> Result<Vec<ItemRef>> {
+        let mut keys = HashSet::new();
+        let mut graphics: HashMap<&str, &str> = HashMap::new();
+        for (kind, key, name) in self.items() {
+            keys.insert((kind, key));
+            if kind == ItemKind::Graphic {
+                graphics.entry(name).or_insert(key);
+            }
+        }
+        let mut seen = HashSet::new();
+        let mut refs = vec![];
+        for &(kind, item) in wanted {
+            let key = match graphics.get(item) {
+                _ if keys.contains(&(kind, item)) => item,
+                Some(&id) if kind == ItemKind::Graphic => id,
+                _ => return Err(bad(cmd, format!("the library has no item `{item}`"))),
+            };
+            if seen.insert((kind, key)) {
+                refs.push(ItemRef { kind, item: key.to_string() });
+            }
+        }
+        Ok(refs)
+    }
+
+    /// Copies of the items `refs`, in the order the library lists them, as a library of their own
+    /// without groups.
+    fn picked(&self, refs: &[ItemRef]) -> Library {
+        let refs: HashSet<(ItemKind, &str)> = refs.iter().map(|r| (r.kind, r.item.as_str())).collect();
+        let has = |kind: ItemKind, key: &str| refs.contains(&(kind, key));
+        Library {
+            colors: self.colors.iter().filter(|c| has(ItemKind::Color, &c.name)).cloned().collect(),
+            gradients: self.gradients.iter().filter(|g| has(ItemKind::Gradient, &g.name)).cloned().collect(),
+            patterns: self.patterns.iter().filter(|p| has(ItemKind::Pattern, &p.name)).cloned().collect(),
+            char_styles: self.char_styles.iter().filter(|t| has(ItemKind::CharStyle, &t.name)).cloned().collect(),
+            para_styles: self.para_styles.iter().filter(|t| has(ItemKind::ParaStyle, &t.name)).cloned().collect(),
+            graphics: self.graphics.iter().filter(|g| has(ItemKind::Graphic, &g.id)).cloned().collect(),
+            ..Default::default()
+        }
+    }
+
+    /// Take the items `refs` out of the library and of its groups.
+    fn remove_items(&mut self, refs: &[ItemRef]) {
+        let refs: HashSet<(ItemKind, &str)> = refs.iter().map(|r| (r.kind, r.item.as_str())).collect();
+        let keep = |kind: ItemKind, key: &str| !refs.contains(&(kind, key));
+        self.colors.retain(|c| keep(ItemKind::Color, &c.name));
+        self.gradients.retain(|g| keep(ItemKind::Gradient, &g.name));
+        self.patterns.retain(|p| keep(ItemKind::Pattern, &p.name));
+        self.char_styles.retain(|t| keep(ItemKind::CharStyle, &t.name));
+        self.para_styles.retain(|t| keep(ItemKind::ParaStyle, &t.name));
+        self.graphics.retain(|g| keep(ItemKind::Graphic, &g.id));
+        for g in &mut self.groups {
+            g.items.retain(|r| keep(r.kind, &r.item));
+        }
+    }
+
+    /// Add the items of `from` after those of their kinds, ungrouped ([`merge`] says what a taken
+    /// name does) → each as the library keeps it, by kind in the order of [`Library::items`]. A
+    /// graphic keeps its id unless another has it. An error of `cmd` leaves some of them added.
+    fn receive(&mut self, from: Library, cmd: &str) -> Result<Vec<Received>> {
+        let mut got = vec![];
+        let mut note = |kind: ItemKind, merged: Vec<Merged>| {
+            got.extend(merged.into_iter().map(|m| Received { r: ItemRef { kind, item: m.name.clone() }, name: m.name, existing: m.existing }));
+        };
+        let same_style = |a: &TextStyleDef, b: &TextStyleDef| a.attrs == b.attrs;
+        note(
+            ItemKind::Color,
+            merge(&mut self.colors, from.colors, |c| &mut c.name, |a, b| a.color == b.color && a.spot == b.spot && a.tint == b.tint, cmd)?,
+        );
+        note(ItemKind::Gradient, merge(&mut self.gradients, from.gradients, |g| &mut g.name, |a, b| a.gradient == b.gradient, cmd)?);
+        note(ItemKind::Pattern, merge(&mut self.patterns, from.patterns, |p| &mut p.name, |a, b| a.data == b.data && a.pattern == b.pattern, cmd)?);
+        note(ItemKind::CharStyle, merge(&mut self.char_styles, from.char_styles, |t| &mut t.name, same_style, cmd)?);
+        note(ItemKind::ParaStyle, merge(&mut self.para_styles, from.para_styles, |t| &mut t.name, same_style, cmd)?);
+        let mut ids: HashSet<String> = self.graphics.iter().map(|g| g.id.clone()).collect();
+        let mut next = 1usize;
+        for m in merge(&mut self.graphics, from.graphics, |g| &mut g.name, |a, b| a.data == b.data, cmd)? {
+            let Some(g) = self.graphics.get_mut(m.at) else { continue };
+            if !m.existing {
+                while ids.contains(&g.id) {
+                    g.id = if next == 1 { "graphic".to_string() } else { format!("graphic-{next}") };
+                    next += 1;
+                }
+                ids.insert(g.id.clone());
+            }
+            got.push(Received { r: ItemRef { kind: ItemKind::Graphic, item: g.id.clone() }, name: m.name, existing: m.existing });
+        }
+        Ok(got)
     }
 
     /// Take `r` out of its group.
@@ -477,6 +574,73 @@ impl Library {
         }
         self.groups = groups;
     }
+}
+
+/// An item as the library it was copied or moved to keeps it.
+struct Received {
+    r: ItemRef,
+    name: String,
+    /// The library had it already.
+    existing: bool,
+}
+
+/// Where [`merge`] put an item, and its name there.
+struct Merged {
+    at: usize,
+    name: String,
+    /// The list had it already.
+    existing: bool,
+}
+
+/// Add `items`, whose names differ, to the end of `list`, whose items `name` names. One whose name
+/// is taken by an item `list` holds and it is the `same` as is that item, and is not added; one
+/// whose name another item has gets the first number (`Blue 2`) that neither list uses. A list
+/// past [`MAX_ITEMS`] is an error of `cmd`.
+fn merge<T>(
+    list: &mut Vec<T>,
+    mut items: Vec<T>,
+    name: impl Fn(&mut T) -> &mut String,
+    same: impl Fn(&T, &T) -> bool,
+    cmd: &str,
+) -> Result<Vec<Merged>> {
+    let mut held: HashMap<String, usize> = list.iter_mut().enumerate().map(|(at, item)| (name(item).clone(), at)).collect();
+    let before = list.len();
+    let coming: HashSet<String> = items.iter_mut().map(|item| name(item).clone()).collect();
+    let mut merged = Vec::with_capacity(items.len());
+    for mut item in items {
+        let base = name(&mut item).clone();
+        let mut n = 1usize;
+        let (free, existing) = loop {
+            let candidate = numbered(&base, n);
+            match held.get(&candidate) {
+                Some(&at) if at < before && list.get(at).is_some_and(|other| same(other, &item)) => break (candidate, Some(at)),
+                None if n == 1 || !coming.contains(&candidate) => break (candidate, None),
+                _ => n += 1,
+            }
+        };
+        let at = existing.unwrap_or(list.len());
+        if existing.is_none() {
+            if at >= MAX_ITEMS {
+                return Err(bad(cmd, format!("the library holds {MAX_ITEMS} items of this kind already")));
+            }
+            name(&mut item).clone_from(&free);
+            held.insert(free.clone(), at);
+            list.push(item);
+        }
+        merged.push(Merged { at, name: free, existing: existing.is_some() });
+    }
+    Ok(merged)
+}
+
+/// `base`, or from `n` 2 on `base` and that number, cut to fit [`MAX_NAME`] characters.
+fn numbered(base: &str, n: usize) -> String {
+    if n < 2 {
+        return base.to_string();
+    }
+    let number = format!(" {n}");
+    let mut name: String = base.chars().take(MAX_NAME.saturating_sub(number.len())).collect();
+    name.push_str(&number);
+    name
 }
 
 /// Make `g` a library gradient: no placement, freeform points, swatch links or process plates (a
@@ -731,9 +895,27 @@ pub fn specs() -> Vec<CommandSpec> {
             "Delete Library Item",
             [],
             None,
-            "{library?, kind, item: name (graphic: id or name)} delete an item (out of its group too) → null",
+            "{library?, kind, item: name (graphic: id or name) | items: [{kind, item}] (in place of `kind` and `item`)} delete an item, or several (out of their groups too) → null",
             always,
             remove_item
+        ),
+        cmd!(
+            "library.copyItems",
+            "Copy Library Items",
+            [],
+            None,
+            "{library?: id or name (default: the current library), items: [{kind, item: name (graphic: id or name)}], to: id or name of another library} copy items to another library, after its items of their kinds and in none of its groups; the originals stay; an item `to` has already (same kind, name and contents) is not added again, and a name another item of its kind has there gets a number (`Blue 2`); all are copied or, on an error, none; not undoable → {library, to: its id, items: [{kind, item: name in `to` (graphic: id), name, existing: bool}]}",
+            always,
+            copy_items
+        ),
+        cmd!(
+            "library.moveItems",
+            "Move Library Items",
+            [],
+            None,
+            "{library?: id or name (default: the current library), items: [{kind, item: name (graphic: id or name)}], to: id or name of another library} move items to another library: they are added there as library.copyItems adds them, then removed from the library they were in and from its groups; all are moved or, on an error, none; not undoable → {library, to: its id, items: [{kind, item: name in `to` (graphic: id), name, existing: bool}]}",
+            always,
+            move_items
         ),
         cmd!(
             "library.renameItem",
@@ -785,7 +967,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Library Item to Group",
             [],
             None,
-            "{library?, kind, item: name (graphic: id or name), group?: name (null or none: out of its group), before?: item | after?: item (an item of the same kind, named as `item` is)} put an item in a group (out of the one it was in); with `before` or `after`, also move it just before or after that item in the order its kind is shown in, as dragging it in the Libraries panel does → {library, kind, item, group: name or null}",
+            "{library?, kind, item: name (graphic: id or name) | items: [{kind, item}] (in place of `kind` and `item`), group?: name (null or none: out of its group), before?: item | after?: item (an item of the same kind, named as `item` is)} put an item, or several in the order given, in a group (out of the one it was in); with `before` or `after`, also move it just before or after that item in the order its kind is shown in, as dragging it in the Libraries panel does (`items` are then of one kind) → {library, kind, item, group: name or null}; for `items` {library, items: [{kind, item}], group}",
             always,
             move_item
         ),
@@ -1422,22 +1604,57 @@ fn in_one_step<T>(s: &mut Session, f: impl FnOnce(&mut Session) -> Result<T>) ->
 
 fn remove_item(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "library.removeItem";
-    let (id, kind, item) = item_param(s, p, C)?;
-    let item = item.to_string();
+    let id = library_id(s, p, C)?;
+    let wanted = item_or_items(p, C)?;
     s.libraries.change(&id, |lib| {
-        let r = lib.item_ref(kind.item_kind(), &item).ok_or_else(|| bad(C, format!("the library has no item `{item}`")))?;
-        match kind {
-            Kind::Graphic => lib.graphics.retain(|g| g.id != r.item),
-            Kind::FillColor | Kind::StrokeColor => lib.colors.retain(|c| c.name != r.item),
-            Kind::FillGradient | Kind::StrokeGradient => lib.gradients.retain(|g| g.name != r.item),
-            Kind::FillPattern | Kind::StrokePattern => lib.patterns.retain(|x| x.name != r.item),
-            Kind::CharStyle => lib.char_styles.retain(|t| t.name != r.item),
-            Kind::ParaStyle => lib.para_styles.retain(|t| t.name != r.item),
-        }
-        lib.ungroup(&r);
+        let refs = lib.item_refs(&wanted, C)?;
+        lib.remove_items(&refs);
         Ok(())
     })?;
     ok()
+}
+
+fn copy_items(s: &mut Session, p: &Value) -> Result<Value> {
+    to_library(s, p, "library.copyItems", false)
+}
+
+fn move_items(s: &mut Session, p: &Value) -> Result<Value> {
+    to_library(s, p, "library.moveItems", true)
+}
+
+/// Copy the `items` of the library `p` names to its library `to`, and take them out of the first
+/// one when `leave`. All of them go, or on an error none do.
+fn to_library(s: &mut Session, p: &Value, cmd: &str, leave: bool) -> Result<Value> {
+    let from = library_id(s, p, cmd)?;
+    let key = str_param(p, "to").ok_or_else(|| bad(cmd, "missing `to` (a library's id or name)"))?;
+    let to = s.libraries.find(key).ok_or_else(|| bad(cmd, format!("no library `{key}`")))?;
+    if to == from {
+        return Err(bad(cmd, "`to` is the library the items are in"));
+    }
+    let wanted = items_param(p, cmd)?;
+    if wanted.is_empty() {
+        return Err(bad(cmd, "missing `items`"));
+    }
+    let lib = s.libraries.get(&from).ok_or_else(|| bad(cmd, format!("no library `{from}`")))?;
+    let refs = lib.item_refs(&wanted, cmd)?;
+    let items = lib.picked(&refs);
+    let got = s.libraries.change(&to, |lib| lib.receive(items, cmd))?;
+    if leave
+        && let Err(e) = s.libraries.change(&from, |lib| {
+            lib.remove_items(&refs);
+            Ok(())
+        })
+    {
+        // They stay where they were: what `to` got goes again. When that fails too, both keep them.
+        let added: Vec<ItemRef> = got.into_iter().filter(|x| !x.existing).map(|x| x.r).collect();
+        let _ = s.libraries.change(&to, |lib| {
+            lib.remove_items(&added);
+            Ok(())
+        });
+        return Err(e);
+    }
+    let items: Vec<Value> = got.iter().map(|x| json!({ "kind": x.r.kind, "item": x.r.item, "name": x.name, "existing": x.existing })).collect();
+    Ok(json!({ "library": from, "to": to, "items": items }))
 }
 
 fn rename_item(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1546,34 +1763,46 @@ fn group_at(lib: &Library, name: &str, cmd: &str) -> Result<usize> {
     lib.group_position(name).ok_or_else(|| bad(cmd, format!("the library has no group `{name}`")))
 }
 
+/// `p`'s `items`, each a kind and an item (a graphic by id or name); none when `p` has no list.
+fn items_param<'a>(p: &'a Value, cmd: &str) -> Result<Vec<(ItemKind, &'a str)>> {
+    match p.get("items") {
+        None | Some(Value::Null) => Ok(vec![]),
+        // A list may hold every item of a library, of whichever kinds.
+        Some(Value::Array(items)) if items.len() <= KINDS_OF_ITEM * MAX_ITEMS => items
+            .iter()
+            .map(|v| Ok((Kind::of(v, cmd)?.item_kind(), str_param(v, "item").ok_or_else(|| bad(cmd, "each of `items` is {kind, item}"))?)))
+            .collect(),
+        Some(_) => Err(bad(cmd, "`items` is a list of {kind, item}")),
+    }
+}
+
+/// The items `p` names: its `items`, else the one its `kind` and `item` give.
+fn item_or_items<'a>(p: &'a Value, cmd: &str) -> Result<Vec<(ItemKind, &'a str)>> {
+    if p.get("items").is_none_or(Value::is_null) {
+        let kind = Kind::of(p, cmd)?.item_kind();
+        let item = str_param(p, "item").ok_or_else(|| bad(cmd, "missing `item`"))?;
+        return Ok(vec![(kind, item)]);
+    }
+    if ["kind", "item"].iter().any(|key| p.get(key).is_some_and(|value| !value.is_null())) {
+        return Err(bad(cmd, "give `kind` and `item`, or `items`, not both"));
+    }
+    let items = items_param(p, cmd)?;
+    if items.is_empty() { Err(bad(cmd, "`items` is empty")) } else { Ok(items) }
+}
+
 fn create_group(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "library.createGroup";
     let id = library_id(s, p, C)?;
     let base = name_param(p, "Group");
-    let wanted = match p.get("items") {
-        None | Some(Value::Null) => vec![],
-        Some(Value::Array(items)) if items.len() <= 4 * MAX_ITEMS => items
-            .iter()
-            .map(|v| Ok((Kind::of(v, C)?.item_kind(), str_param(v, "item").ok_or_else(|| bad(C, "each of `items` is {kind, item}"))?)))
-            .collect::<Result<Vec<_>>>()?,
-        Some(_) => return Err(bad(C, "`items` is a list of {kind, item}")),
-    };
+    let wanted = items_param(p, C)?;
     let name = s.libraries.change(&id, |lib| {
         if lib.groups.len() >= MAX_GROUPS {
             return Err(bad(C, format!("the library holds {MAX_GROUPS} groups already")));
         }
-        let refs = wanted
-            .iter()
-            .map(|&(kind, item)| lib.item_ref(kind, item).ok_or_else(|| bad(C, format!("the library has no item `{item}`"))))
-            .collect::<Result<Vec<_>>>()?;
+        let items = lib.item_refs(&wanted, C)?;
         let name = unique(&base, |n| lib.group_position(n).is_some());
-        let mut items = vec![];
-        let mut seen = HashSet::new();
-        for r in refs {
-            lib.ungroup(&r);
-            if seen.insert(r.clone()) {
-                items.push(r);
-            }
+        for r in &items {
+            lib.ungroup(r);
         }
         lib.groups.push(LibraryGroup { name: name.clone(), items });
         Ok(name)
@@ -1615,15 +1844,19 @@ fn delete_group(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn move_item(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "library.moveItem";
-    let (id, kind, item) = item_param(s, p, C)?;
+    let id = library_id(s, p, C)?;
+    let wanted = item_or_items(p, C)?;
     let place = Placement::of(p, C)?;
-    let (key, to) = s.libraries.change(&id, |lib| {
-        let r = lib.item_ref(kind.item_kind(), item).ok_or_else(|| bad(C, format!("the library has no item `{item}`")))?;
-        let key = r.item.clone();
-        let to = place.apply(lib, r, C)?;
-        Ok((key, to))
+    let (refs, to) = s.libraries.change(&id, |lib| {
+        let refs = lib.item_refs(&wanted, C)?;
+        let to = place.apply_all(lib, &refs, C)?;
+        Ok((refs, to))
     })?;
-    Ok(json!({ "library": id, "kind": str_param(p, "kind"), "item": key, "group": to }))
+    // One item answers as it was asked for, `items` with their list.
+    Ok(match (refs.as_slice(), str_param(p, "item")) {
+        ([r], Some(_)) => json!({ "library": id, "kind": str_param(p, "kind"), "item": r.item, "group": to }),
+        _ => json!({ "library": id, "items": refs, "group": to }),
+    })
 }
 
 /// Where `library.add` and `library.moveItem` put an item: its `group` (none: out of any), and
@@ -1654,6 +1887,24 @@ impl<'a> Placement<'a> {
             })
             .transpose()?;
         Ok(lib.put(r, at, next_to.as_ref()))
+    }
+
+    /// Put the items `refs` of `lib` where this says, in their order: `before` or `after` puts the
+    /// first there and each other after the one before it, so they are of one kind → their group.
+    fn apply_all(&self, lib: &mut Library, refs: &[ItemRef], cmd: &str) -> Result<Option<String>> {
+        let Some((first, rest)) = refs.split_first() else { return Ok(None) };
+        if self.next_to.is_some() && rest.iter().any(|r| r.kind != first.kind) {
+            return Err(bad(cmd, "`before` and `after` take items of one kind"));
+        }
+        let to = self.apply(lib, first.clone(), cmd)?;
+        let at = self.group.map(|g| group_at(lib, g, cmd)).transpose()?;
+        let mut last = first;
+        for r in rest {
+            let next_to = self.next_to.is_some().then(|| (last.clone(), true));
+            lib.put(r.clone(), at, next_to.as_ref());
+            last = r;
+        }
+        Ok(to)
     }
 }
 
