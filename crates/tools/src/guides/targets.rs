@@ -23,6 +23,8 @@ pub(super) enum Kind {
     Edge,
     Artboard,
     Bleed,
+    /// A user slice's edge, with Snap to Slices on.
+    Slice,
     Guide,
     Glyph,
 }
@@ -36,6 +38,7 @@ impl Kind {
             Kind::Edge => "path",
             Kind::Artboard => "artboard",
             Kind::Bleed => "bleed",
+            Kind::Slice => "slice",
             Kind::Guide => "guide",
             Kind::Glyph => "glyph",
         }
@@ -463,11 +466,11 @@ fn radial_touches(seg: &PathSeg, center: Point) -> Vec<(Point, Vec2)> {
 /// limit, is the whole document. Ruler guides and the grid are never limited.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SnapScope {
-    /// Snap Only to the Active Artboard: only art whose bounds touch this artboard (an index into
-    /// the document's artboards) gives targets, and of the artboards only this one.
+    /// Snap Only to the Active Artboard: only art and slices whose bounds touch this artboard (an
+    /// index into the document's artboards) give targets, and of the artboards only this one.
     pub artboard: Option<usize>,
     /// Snap Only Inside the Isolated Group: only art inside this node (the isolated group, layer or
-    /// object in isolation mode) gives targets.
+    /// object in isolation mode) gives targets, and no slice does.
     pub isolated: Option<NodeId>,
 }
 
@@ -537,11 +540,15 @@ impl<'a> SnapArt<'a> {
         self.board().is_none_or(|a| b.x0 <= a.x1 && b.x1 >= a.x0 && b.y0 <= a.y1 && b.y1 >= a.y0)
     }
 
-    /// Whether artboard `i` gives targets: none does while snapping is limited to an isolated node
-    /// (one found in the document), as the artboards are outside it.
+    /// Whether snapping is limited to an isolated node (one found in the document).
+    fn isolating(&self) -> bool {
+        self.scope.isolated.is_some_and(|id| self.doc.ancestry(id).is_some())
+    }
+
+    /// Whether artboard `i` gives targets: none does while snapping is limited to an isolated node,
+    /// as the artboards are outside it.
     fn keeps_artboard(&self, i: usize) -> bool {
-        let isolating = self.scope.isolated.is_some_and(|id| self.doc.ancestry(id).is_some());
-        !isolating && (self.board().is_none() || self.scope.artboard == Some(i))
+        !self.isolating() && (self.board().is_none() || self.scope.artboard == Some(i))
     }
 }
 
@@ -1108,6 +1115,59 @@ impl Targets {
         self.sides.extend(box_sides(corners).map(|l| (Rect::from_points(l.p0, l.p1), PathSeg::Line(l))));
     }
 
+    /// The edges of `r` as targets of `kind` a point lines up with and, but for a bleed, its center,
+    /// which a point lands on too.
+    fn push_rect(&mut self, r: Rect, kind: Kind) {
+        let c = r.center();
+        for p in [Point::new(r.x0, r.y0), Point::new(r.x1, r.y0), Point::new(r.x1, r.y1), Point::new(r.x0, r.y1)] {
+            self.xs.push((p.x, p, kind));
+            self.ys.push((p.y, p, kind));
+        }
+        // A bleed shares its artboard's center.
+        if kind != Kind::Bleed {
+            self.points.push((c, Kind::Center));
+            self.xs.push((c.x, c, Kind::Center));
+            self.ys.push((c.y, c, Kind::Center));
+        }
+    }
+
+    /// These targets and, with Snap to Slices on ([`ToolContext::snap_to_slices`]), the edges and
+    /// centers of the user slices as drawn but `skip` (the slice being resized), at most [`BUDGET`]
+    /// of them. The Snapping Scope preferences limit them: like art, a slice must touch the artboard
+    /// the targets are limited to, and like the artboards it is outside an isolated node. An object
+    /// slice adds none, since its object is a target already.
+    pub(crate) fn with_slices(self, cx: &ToolContext, skip: Option<NodeId>) -> Self {
+        let art = cx.snap_art();
+        if art.isolating() {
+            return self;
+        }
+        let kept = cx.doc.user_slices_laid_out().filter(|(id, r)| Some(*id) != skip && art.keeps(*r));
+        self.with_slice_rects(cx, kept.map(|(_, r)| r))
+    }
+
+    /// [`Self::with_slices`] for a copied artboard: all the slices as drawn, since the Snapping Scope
+    /// preferences don't limit a dragged artboard ([`Self::for_artboard`]).
+    pub(crate) fn with_all_slices(self, cx: &ToolContext) -> Self {
+        self.with_slice_rects(cx, cx.doc.user_slices_laid_out().map(|(_, r)| r))
+    }
+
+    /// [`Self::with_all_slices`] for a moved or resized artboard: the slices' whole rectangles, since the box
+    /// Clip to Artboard clips them to moves with the artboard, and its old edge would hold it.
+    pub(crate) fn with_whole_slices(self, cx: &ToolContext) -> Self {
+        self.with_slice_rects(cx, cx.doc.slices.iter().map(|s| s.rect))
+    }
+
+    /// These targets and, with Snap to Slices on, the first [`BUDGET`] finite `rects`, sorted in.
+    fn with_slice_rects(mut self, cx: &ToolContext, rects: impl Iterator<Item = Rect>) -> Self {
+        if !cx.snap_to_slices || cx.doc.slices.is_empty() {
+            return self;
+        }
+        for r in rects.filter(|r| r.is_finite()).take(BUDGET) {
+            self.push_rect(r, Kind::Slice);
+        }
+        self.index()
+    }
+
     fn collect_inner(
         art: SnapArt,
         exclude: &[NodeId],
@@ -1118,23 +1178,10 @@ impl Targets {
     ) -> Self {
         let doc = art.doc;
         let mut t = Targets::default();
-        let add_rect = |t: &mut Targets, r: Rect, kind: Kind| {
-            let c = r.center();
-            for p in [Point::new(r.x0, r.y0), Point::new(r.x1, r.y0), Point::new(r.x1, r.y1), Point::new(r.x0, r.y1)] {
-                t.xs.push((p.x, p, kind));
-                t.ys.push((p.y, p, kind));
-            }
-            // A bleed shares its artboard's centre.
-            if kind != Kind::Bleed {
-                t.points.push((c, Kind::Center));
-                t.xs.push((c.x, c, Kind::Center));
-                t.ys.push((c.y, c, Kind::Center));
-            }
-        };
         for (_, ab) in doc.artboards.iter().enumerate().filter(|(i, _)| Some(*i) != skip_artboard && art.keeps_artboard(*i)) {
-            add_rect(&mut t, ab.rect, Kind::Artboard);
+            t.push_rect(ab.rect, Kind::Artboard);
             if doc.setup.has_bleed() {
-                add_rect(&mut t, doc.setup.bleed_rect(ab.rect), Kind::Bleed);
+                t.push_rect(doc.setup.bleed_rect(ab.rect), Kind::Bleed);
             }
         }
         // The anchors, segments and corners of turned boxes left to gather, of the art and of the guide
@@ -1215,7 +1262,7 @@ impl Targets {
             {
                 t.upright_corners.extend(corners);
             }
-            add_rect(&mut t, b, Kind::Edge);
+            t.push_rect(b, Kind::Edge);
             if n.is_guide() {
                 let [points, xs, ys, segments, sides] = before;
                 from_guides.push([points..t.points.len(), xs..t.xs.len(), ys..t.ys.len(), segments..t.segments.len(), sides..t.sides.len()]);

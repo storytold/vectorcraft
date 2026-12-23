@@ -403,9 +403,9 @@ impl MoveSnap {
         Self {
             bounds: selection_bounds(cx),
             edges: guides.then(|| bounds_of_with(&shown_selection(cx.doc, cx.selection), &cx.selection.objects, Measure::default())).flatten(),
-            targets: guides.then(|| ShownTargets::new(for_move(cx, &cx.selection.objects))),
+            targets: guides.then(|| ShownTargets::new(for_move(cx, &cx.selection.objects).with_slices(cx, None))),
             points: points(&cx.selection.objects),
-            copy_targets: guides.then(|| ShownTargets::new(for_move(cx, &[]))),
+            copy_targets: guides.then(|| ShownTargets::new(for_move(cx, &[]).with_slices(cx, None))),
             copy_points: points(&[]),
             rulers: (guides && cx.snap_to_point).then(|| Targets::rulers(cx)),
             by_edge: false,

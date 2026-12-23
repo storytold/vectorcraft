@@ -216,6 +216,8 @@ pub(super) struct SnapChecks {
     snap_tangent: bool,
     /// The Snap to Perpendicular preference.
     snap_perpendicular: bool,
+    /// The Snap to Slices preference.
+    snap_to_slices: bool,
 }
 
 impl SnapChecks {
@@ -234,6 +236,7 @@ impl SnapChecks {
             snap_moved_nearest: prefs.snap_moved_nearest,
             snap_tangent: prefs.snap_tangent,
             snap_perpendicular: prefs.snap_perpendicular,
+            snap_to_slices: prefs.snap_to_slices,
         }
     }
 }
@@ -258,6 +261,7 @@ pub(super) fn snapping_menu_contents(checks: SnapChecks, ui: &mut Ui) -> Option<
             preference(tl!("Snap Moved Objects by Nearest Point"), "snapMovedNearest", checks.snap_moved_nearest),
             preference(tl!("Snap to Tangent"), "snapTangent", checks.snap_tangent),
             preference(tl!("Snap to Perpendicular"), "snapPerpendicular", checks.snap_perpendicular),
+            preference(tl!("Snap to Slices"), "snapToSlices", checks.snap_to_slices),
         ],
         vec![
             preference(tl!("Snap to Size Reference"), "snapToSizeReference", checks.snap_to_size_reference),

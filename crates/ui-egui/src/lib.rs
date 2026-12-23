@@ -295,6 +295,9 @@ pub struct VectorcraftApp {
     /// The font list and the font download running ([`font_downloads`]). The web has none.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) font_downloads: font_downloads::Runtime,
+    /// The Retype panel's fonts to download that look like the selection ([`panels::retype::similar`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) similar_fonts: panels::retype::similar::Similar,
     /// Save Changes to File Automatically's timer ([`autosave`]).
     pub autosave: autosave::Timer,
     /// Data Recovery's timer and startup question ([`recovery`]).

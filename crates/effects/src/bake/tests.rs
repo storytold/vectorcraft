@@ -1302,6 +1302,23 @@ fn placing_symbols_bakes_their_art_where_each_instance_places_it() {
     assert_eq!(out.symbols[0].art.appearance.effects.len(), 1, "the symbol's art keeps its effect");
 }
 
+/// The art placed for an export of a symbol whose art's root is hidden is visible, as the canvas
+/// draws it, and the symbol keeps its own art as it is.
+#[test]
+fn placing_symbols_shows_art_whose_root_is_hidden() {
+    use craft_geom::Affine;
+    let mut d = doc_with(instance(900, "S", Affine::IDENTITY));
+    let mut art = moved_square(800);
+    art.visible = false;
+    add_symbol(&mut d, "S", art);
+    let out = bake_document_placing_symbols(&d, true, ALL).unwrap();
+    let mut hidden = 0;
+    out.node(NodeId(900)).unwrap().walk(&mut |n| hidden += usize::from(!n.visible));
+    assert!(!is_instance(&out, 900));
+    assert_eq!(hidden, 0, "every object of the placed art shows");
+    assert!(!out.symbols[0].art.visible, "the symbol's art keeps its root hidden");
+}
+
 /// An instance of a symbol whose art holds an instance of another symbol with effects draws that
 /// art with its effects too.
 #[test]
