@@ -319,15 +319,22 @@ fn layer_vis(elements: u32, name: u32, visibility: u16) -> Vec<u8> {
 }
 
 fn block(layers: u32) -> Vec<u8> {
-    block_at(layers, 9)
+    block_at(layers, 0, 9)
 }
 
-fn block_at(layers: u32, version: u8) -> Vec<u8> {
+/// The document block. `layers` is the layer list. Version 10 also stores `current`, the current
+/// layer, right after it, and an id in the first slot, as FreeHand 10 files do.
+fn block_at(layers: u32, current: u32, version: u8) -> Vec<u8> {
     let mut w = Buf(Vec::new());
     if version == 10 {
-        w.u16(0);
-        for i in 0..21 {
-            w.id(if i == 5 { layers } else { 0 });
+        for i in 0..22 {
+            w.id(match i {
+                // Any record that is not a list.
+                0 => 1,
+                5 => layers,
+                6 => current,
+                _ => 0,
+            });
         }
         w.u8(0);
         w.id(0);
@@ -587,7 +594,7 @@ pub fn repeated_paragraph(text: &str, paras: u32) -> Vec<u8> {
     let page_id = push(&mut records, "VMpObj", page(0.0, 0.0, 200.0, 200.0));
     let pages = push(&mut records, "MList", list(&[page_id]));
     let props = push(&mut records, "PropLst", prop_list(1, pages));
-    let block_id = push(&mut records, "Block", block_at(layers, 8));
+    let block_id = push(&mut records, "Block", block_at(layers, layer, 8));
     pack_at(&records, block_id, props, 8)
 }
 
@@ -647,6 +654,50 @@ fn text_column(story: u32) -> Vec<u8> {
         w.u16(id);
         w.fixed(value);
     }
+    w.0
+}
+
+/// One text on a path and, stored after its letter placement, one triangle, in the layout of
+/// FreeHand `version` (8, 9, 10 or 11). The placement record is 46 bytes in every version here,
+/// so a version 8 file is only for checking that the reader refuses it.
+pub fn text_on_path(text: &str, version: u8) -> Vec<u8> {
+    let version = version.clamp(8, 11);
+    let mut records: Vec<(String, Vec<u8>)> = Vec::new();
+    records.push(("MName".into(), mname("pages")));
+    records.push(("MName".into(), mname("Ink")));
+    let block = push(&mut records, "TextBlok", text_blok(text));
+    let para = push(&mut records, "Paragraph", paragraph(block));
+    let story = push(&mut records, "TString", tstring(&[para]));
+    // No byte is zero, so a reader that takes a different size misreads the next record.
+    let placement = push(&mut records, "PathTextLineInfo", vec![0x5A; 46]);
+    let line = push(&mut records, "TFOnPath", text_in_path(story, placement));
+    let triangle = push(&mut records, "Path", path(0, 1, &[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]]));
+    let layer_list = push(&mut records, "MList", list(&[line, triangle]));
+    let layer = push(&mut records, "Layer", layer(layer_list, 2));
+    let layers = push(&mut records, "MList", list(&[layer]));
+    let page_id = push(&mut records, "VMpObj", page(0.0, 0.0, 200.0, 200.0));
+    let pages = push(&mut records, "MList", list(&[page_id]));
+    let props = push(&mut records, "PropLst", prop_list(1, pages));
+    let block_id = push(&mut records, "Block", block_at(layers, layer, version));
+    pack_at(&records, block_id, props, version)
+}
+
+/// A path text object with the id of its letter placement and no frame.
+fn text_in_path(story: u32, placement: u32) -> Vec<u8> {
+    let mut w = Buf(Vec::new());
+    w.zeros(4);
+    w.u16(1);
+    w.u16(0);
+    w.id(0);
+    w.id(0);
+    w.zeros(8);
+    w.id(0);
+    w.id(story);
+    w.id(0);
+    // Kind 2 is a record id.
+    w.u16(2);
+    w.u16(0x1399);
+    w.id(placement);
     w.0
 }
 
@@ -813,6 +864,7 @@ pub fn fuzz_seeds() -> Vec<(String, Vec<u8>)> {
         ("shared-63.fh".into(), shared_groups(63)),
         ("many-paths.fh".into(), many_paths(32, 4)),
         ("compound-children.fh".into(), compound_children(32, 4)),
+        ("text-on-path.fh".into(), text_on_path("Curved", 9)),
     ]);
     seeds
 }
@@ -845,8 +897,16 @@ fn demo_records(version: u8) -> Vec<(&'static str, Vec<u8>)> {
         ("VMpObj", page(0.0, 0.0, 200.0, 100.0)),                           // 23
         ("MList", list(&[23])),                                             // 24
         ("PropLst", prop_list(3, 24)),                                      // 25
-        ("Block", block_at(22, version)),                                   // 26
+        ("Block", block_at(22, 21, version)),                               // 26
     ]
+}
+
+/// The [`demo_at`] drawing with a layer where the block should name the layer list.
+pub fn without_layer_list(version: u8) -> Vec<u8> {
+    let version = version.clamp(8, 11);
+    let mut records = demo_records(version);
+    records[25] = ("Block", block_at(21, 21, version));
+    pack_at(&records, 26, 25, version)
 }
 
 /// A FreeHand MX group with two gradients and a reflected symbol instance of the same art.
