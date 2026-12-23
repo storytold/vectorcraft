@@ -1136,7 +1136,8 @@ fn releasing_another_wrap_object_keeps_the_shape_of_a_clipping_path() {
     move_options_to_mask(&mut d, 1000);
     resolve_wrap(None, &mut d);
     let shapes = wrap_shapes(&d, frames[0]);
-    assert_eq!(shapes.len(), 2);
+    // The clipping path is the lower of the two. Its shape is the five squares under the rectangle.
+    assert_eq!((shapes.len(), shapes[0].path.subpaths.len()), (2, 5));
     let before = d.clone();
     d.node_mut(crate::NodeId(2000)).unwrap().extras_mut().wrap = None;
     let rebuild = changed_wrap_copy_units(&before, &d);
