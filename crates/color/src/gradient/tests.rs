@@ -799,6 +799,25 @@ fn non_uniform_scale_turns_a_circle_into_an_ellipse() {
     assert!(close(v.end, Point::new(0.0, -10.0)) && (v.aspect - 2.0).abs() < 1e-9, "{v:?}");
 }
 
+/// A radial far thinner across its vector than along it, or far wider, keeps both of its radii. A
+/// transform onto a line leaves none across.
+#[test]
+fn thin_radials_keep_both_radii_when_scaled() {
+    for aspect in [1e-9, 1e9] {
+        for (turn, sx, sy) in [(0.0, 2.0, 2.0), (0.0, 0.72, 0.72), (0.4, 2.0, 2.0), (0.0, 3.0, 0.5)] {
+            let before = GradientGeom { start: Point::new(2.0, -8.0), end: Point::new(30.0, -8.0), aspect, focal: None };
+            let mut g = before;
+            let a = Affine::rotate(turn) * Affine::scale_non_uniform(sx, sy);
+            g.transform(a, GradientKind::Radial);
+            assert!(close(g.start, a * before.start) && close(g.end, a * before.end), "{aspect} at {turn}, {sx} x {sy}: {g:?}");
+            assert!((g.aspect / (aspect * sy / sx) - 1.0).abs() < 1e-9, "{aspect} at {turn}, {sx} x {sy}: {g:?}");
+        }
+    }
+    let mut g = linear((0.0, 0.0), (20.0, 10.1));
+    g.transform(Affine::new([1.0, 3.0, 2.0, 6.0, 0.0, 0.0]), GradientKind::Radial);
+    assert_eq!(g.aspect, 0.0, "{g:?}");
+}
+
 #[test]
 fn samples_follow_shear_and_rotation() {
     let shear = Affine::new([1.0, 0.3, 0.7, 1.2, 15.0, -4.0]) * Affine::rotate(0.4);
