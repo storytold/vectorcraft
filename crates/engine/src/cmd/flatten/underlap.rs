@@ -37,6 +37,9 @@ const MAX_WORK: usize = 1 << 28;
 /// The comparisons that count as much work as one path segment in the path operations.
 const SEGMENT_WORK: usize = 256;
 
+/// One region takes at most one part in this many of the work left to find its edges near others.
+const SHARE: usize = 8;
+
 /// The regions [`underlap`] extends at once for each thread.
 const BATCH: usize = 4;
 
@@ -84,7 +87,7 @@ fn underlap_within(regions: &mut Regions, mut work: usize, threads: usize) {
             // The opaque regions after this one, which still have their own outlines.
             let near = index.near(own.inflate(REACH, REACH), first_opaque.max(k + 1), &bounds, &mut work);
             let over = near.into_iter().filter_map(|(i, b)| regions.get(i).filter(|(_, f)| f.line == fill.line).map(|(p, _)| (p, b)));
-            if let Some(over) = beside(path, over, INSIDE, &mut work) {
+            if let Some(over) = beside(path, over, INSIDE, &mut work, SHARE) {
                 jobs.push((k, path, over));
             }
         }
@@ -168,12 +171,17 @@ impl Columns {
     }
 
     /// The indices from `from` on whose bounds in `bounds` meet `reach`, in ascending order, with
-    /// these bounds. Each one looked at takes one of `work`.
+    /// these bounds. Each one looked at takes one of `work`: when that is too little, it is used up
+    /// and none are found.
     fn near(&self, reach: Rect, from: usize, bounds: &[Option<Rect>], work: &mut usize) -> Vec<(usize, Rect)> {
         let mut found = vec![];
         for list in self.lists.get(self.reached(reach)).into_iter().flatten().chain([&self.long]) {
             let later = list.get(list.partition_point(|i| *i < from)..).unwrap_or_default();
-            *work = work.saturating_sub(later.len());
+            let Some(left) = work.checked_sub(later.len()) else {
+                *work = 0;
+                return vec![];
+            };
+            *work = left;
             found.extend(later.iter().filter_map(|&i| bounds.get(i).copied().flatten().filter(|b| meet(reach, *b)).map(|b| (i, b))));
         }
         found.sort_unstable_by_key(|(i, _)| *i);
@@ -364,15 +372,16 @@ fn meet(a: Rect, b: Rect) -> bool {
 /// no area, when the paths are too complex to resolve, or when there is less than the needed `work`
 /// left.
 fn extended<'a>(path: &PathData, over: impl Iterator<Item = (&'a PathData, Rect)>, margin: f64, work: &mut usize) -> Option<PathData> {
-    let over = beside(path, over, margin, work)?;
+    let over = beside(path, over, margin, work, 1)?;
     widened(path, &over, margin)
 }
 
 /// The parts of `over` (each with its bounds) that [`widened`] needs to extend `path` under them by
 /// `margin`: each one near its edge, cut to what can change the result ([`cut`]). `None` when none
 /// is near, or when there is less than the `work` left that finding and using them needs: what using
-/// them needs is then left for other paths.
-fn beside<'a>(path: &PathData, over: impl Iterator<Item = (&'a PathData, Rect)>, margin: f64, work: &mut usize) -> Option<PathData> {
+/// them needs is then left for other paths. Finding the edges near the neighbors takes at most one
+/// part in `share` of the work.
+fn beside<'a>(path: &PathData, over: impl Iterator<Item = (&'a PathData, Rect)>, margin: f64, work: &mut usize, share: usize) -> Option<PathData> {
     let spend = |work: &mut usize, n: usize| work.checked_sub(n).map(|left| *work = left).is_some();
     let reach = path.bounds()?.inflate(REACH, REACH);
     let near: Vec<(&PathData, Rect)> = over.filter(|(_, b)| meet(reach, *b)).collect();
@@ -388,8 +397,7 @@ fn beside<'a>(path: &PathData, over: impl Iterator<Item = (&'a PathData, Rect)>,
     // What lies further from an edge of `path` changes nothing within its reach: the corners of the
     // two offsets that find the outer edge reach no further than their miter limit.
     let far = REACH + MITER * (2.0 * CLOSE + margin);
-    // One path takes at most an eighth of what is left to find the edges near its neighbors.
-    let mut look = *work / 8;
+    let mut look = *work / share.max(1);
     *work -= look;
     let mut over = PathData::default();
     for (p, b) in near {
@@ -590,7 +598,7 @@ mod tests {
         let path = detailed();
         let squares: Vec<PathData> = (0..100).map(|i| f64::from(i) * 20.0).map(|y| rect(101.0, y, 106.0, y + 5.0)).collect();
         let mut work = MAX_WORK;
-        let over = beside(&path, squares.iter().map(|p| (p, p.bounds().unwrap())), INSIDE, &mut work).unwrap();
+        let over = beside(&path, squares.iter().map(|p| (p, p.bounds().unwrap())), INSIDE, &mut work, SHARE).unwrap();
         assert_eq!(over.subpaths.len(), squares.len());
         let compared = MAX_WORK - work - (over.anchor_count() + path.anchor_count()) * SEGMENT_WORK;
         assert!(compared < path.anchor_count() * squares.len() / 4, "{compared} comparisons");
@@ -688,17 +696,21 @@ mod tests {
     /// as large as the whole area are each looked at once, not once for every column they cross.
     #[test]
     fn long_regions_are_compared_at_most_once() {
-        let near = |bounds: &[Option<Rect>]| {
-            let mut work = 1000;
+        let near_within = |bounds: &[Option<Rect>], limit: usize| {
+            let mut work = limit;
             let found = Columns::new(bounds, 0).near(Rect::new(0.0, 49.5, 1000.0, 50.5), 0, bounds, &mut work);
-            (found.into_iter().map(|(i, _)| i).collect::<Vec<_>>(), 1000 - work)
+            (found.into_iter().map(|(i, _)| i).collect::<Vec<_>>(), limit - work)
         };
+        let near = |bounds: &[Option<Rect>]| near_within(bounds, 1000);
         let strips: Vec<Option<Rect>> = (0..100).map(f64::from).map(|y| Some(Rect::new(0.0, y, 1000.0, y + 1.0))).collect();
         let (found, compared) = near(&strips);
         assert_eq!(found, [49, 50]);
         assert!(compared < strips.len() / 2, "{compared} comparisons");
-        let (found, compared) = near(&[Some(Rect::new(0.0, 0.0, 1000.0, 100.0)); 100]);
+        let large = [Some(Rect::new(0.0, 0.0, 1000.0, 100.0)); 100];
+        let (found, compared) = near(&large);
         assert_eq!((found.len(), compared), (100, 100));
+        // One comparison too few: none are found.
+        assert_eq!(near_within(&large, 99), (vec![], 99));
     }
 
     /// A region that needs too many comparisons to find what lies beside it keeps its outline, and
@@ -706,13 +718,15 @@ mod tests {
     #[test]
     fn looking_beside_a_region_leaves_work_for_the_others() {
         let path = detailed();
+        // A hundred neighbors whose bounds meet those of all 2,000 segments: 200,000 comparisons.
         let whole = path.bounds().unwrap();
-        // What is left after counting the anchors of the path and of its 100 neighbors, whose bounds
-        // meet those of every segment.
-        let before = 20_000;
-        let mut work = before + 101 * path.anchor_count();
-        assert!(beside(&path, [(&path, whole); 100].into_iter(), INSIDE, &mut work).is_none());
-        assert!((before / 2..before).contains(&work), "{work} of {before} left");
+        let neighbor = shapes::rectangle(whole);
+        let neighbors = || [(&neighbor, whole); 100].into_iter();
+        let mut work = 1_000_000;
+        assert!(beside(&path, neighbors(), INSIDE, &mut work, SHARE).is_none());
+        assert!(work > 800_000, "{work} left");
+        // An image has the work to itself.
+        assert!(beside(&path, neighbors(), INSIDE, &mut 1_000_000, 1).is_some());
     }
 
     /// Of a square and the region around it, the one with more anchors goes first, whichever way
