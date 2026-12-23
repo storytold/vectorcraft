@@ -285,7 +285,7 @@ fn a_library_drop_of_a_swatch_row_held_across_file_revert_adds_nothing() {
     app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
     app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
     app.run("library.create", json!({"name": "Brand"})).unwrap();
-    let name = "Sunset";
+    let name = "Dusk";
     let gradient = json!({"stops": [{"offset": 0, "color": "#ffcc00"}, {"offset": 1, "color": "#cc3300"}]});
     app.run("swatch.new", json!({"name": name, "gradient": gradient})).unwrap();
     let folder = vectorcraft_testkit::TempDir::new("library-swatch-drop-revert");
@@ -325,7 +325,7 @@ fn gradients_and_patterns_come_from_swatches_and_paint_the_selection() {
     let mut app = app();
     app.run("library.create", json!({"name": "Brand"})).unwrap();
     let sunset = json!({"stops": [{"offset": 0, "color": "#ffcc00"}, {"offset": 1, "color": "#cc3300"}]});
-    app.run("swatch.new", json!({"name": "Sunset", "gradient": sunset})).unwrap();
+    app.run("swatch.new", json!({"name": "Dusk", "gradient": sunset})).unwrap();
     let dot = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 8, "height": 8})).unwrap()["id"].clone();
     app.run("select.set", json!({"ids": [dot]})).unwrap();
     app.run("object.pattern.make", json!({"name": "Checks", "width": 16, "height": 16})).unwrap();
@@ -333,7 +333,7 @@ fn gradients_and_patterns_come_from_swatches_and_paint_the_selection() {
     app.ui.libraries_list_view = true;
     let mut panel = Harness::new(app, with_source);
     panel.frame();
-    for name in ["Sunset", "Checks"] {
+    for name in ["Dusk", "Checks"] {
         let paint = panel.app().session.active().unwrap().doc.swatch(name).unwrap().paint.clone();
         drop_at(&mut panel, PanelDrag::Paint { paint, params: json!({"swatch": name}), rows: None, library: None, source: None }, BELOW);
     }
@@ -342,13 +342,13 @@ fn gradients_and_patterns_come_from_swatches_and_paint_the_selection() {
         let lib = app.session.libraries.get("Brand").unwrap();
         assert_eq!((lib.gradients.len(), lib.patterns.len()), (1, 1));
     }
-    for s in ["Gradients", "Sunset", "Patterns", "Checks"] {
+    for s in ["Gradients", "Dusk", "Patterns", "Checks"] {
         assert!(panel.shows(s), "{s} shows");
     }
     let id = panel.app().run("shape.rectangle", json!({"x": 40, "y": 40, "width": 60, "height": 60})).unwrap()["id"].as_u64().unwrap();
     panel.app().run("select.set", json!({"ids": [id]})).unwrap();
     let fill = |panel: &Harness| panel.app().session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().appearance.fill_paint();
-    panel.click("Sunset");
+    panel.click("Dusk");
     assert!(matches!(fill(&panel), Paint::Gradient(_)), "{:?}", fill(&panel));
     panel.click("Checks");
     assert!(matches!(fill(&panel), Paint::Pattern { ref pattern, .. } if pattern == "Checks"), "{:?}", fill(&panel));
