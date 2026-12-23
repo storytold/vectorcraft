@@ -175,10 +175,6 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "artboardUpdateWhileDragging",
         "With Fade Region Outside Artboard on, the area outside the artboards stays dark while you drag with the Artboard tool.",
     ),
-    (
-        "rearrangeArtboardsPreview",
-        "Rearrange All Artboards shows a Preview checkbox that moves the artboards on the canvas while you change the settings. When off, the settings apply on OK only.",
-    ),
     // Type
     (
         "typeSizeIncrement",

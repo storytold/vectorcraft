@@ -15048,14 +15048,6 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   hidden art, and art that is also on a locked artboard, with the artboard too, and `artboard.setProps {scaleArt: true}`
   scales it too; off (the default) it stays where it is. `artboard.duplicate`, `artboard.copy` and `artboard.cut` copy or
   cut locked and hidden art only with it on. A `lockedAndHidden` param on any of these commands takes its place.
-- `rearrangeArtboardsPreview` (General › Artboards › Preview in Rearrange All Artboards, off by default): on, the
-  Rearrange All Artboards dialog (key `artboard.rearrange`) has a Preview checkbox, field `preview`, off when the dialog
-  opens. While it is on, the artboards, and their art with `moveArtwork`, follow the fields on the canvas. Cancel or
-  turning it off puts them back without a history step, and OK keeps them as one undo step, or records none when nothing
-  moved. Another document in front or
-  File › Revert ends the preview. It starts again when the document the dialog opened on is in front; after a revert it
-  does not, and OK asks for the dialog to be reopened. Rearrange for the selected artboards has no Preview checkbox. Off,
-  the fields apply on OK only. The checkbox and the preference are VectorCraft's own.
 - `penRubberBand`, `curvatureRubberBand` (on by default): off, the Pen and Curvature tools draw no preview segment to
   the pointer. With either off, the Pen, the Smart Pen (`penRubberBand`) and the Curvature tool (`curvatureRubberBand`)
   still show the D / Angle / dX / dY readout at the pointer while `measurementLabels` is on.
@@ -16910,6 +16902,14 @@ artboards (Esc cancels)" meanwhile. The top-left reference point, the outline, t
 corner and the rules for locked artboards and art on other artboards are VectorCraft's own. Object › Artboards ›
 Rearrange All Artboards…, the Artboards panel's Rearrange All Artboards… and the Properties panel's Rearrange All still
 lay out every artboard at once.
+
+The Rearrange All Artboards dialog (key `artboard.rearrange` without `indices`) has a Preview checkbox, field `preview`,
+off when the dialog opens. While it is on, the artboards, and their art with `moveArtwork`, follow the fields on the
+canvas. Cancel or turning it off puts them back without a history step, and OK keeps them as one undo step, or records
+none when nothing moved. While it is off, the fields apply on OK only. Another document in front or File › Revert ends
+the preview. It starts again when the document the dialog opened on is in front; after a revert it does not, and OK asks
+for the dialog to be reopened. Rearrange for the selected artboards has no Preview checkbox. The checkbox is
+VectorCraft's own.
 
 Locked artboards: `artboard.setProps {index, locked: true}` locks an artboard and `{index, locked: false}` unlocks it,
 each in one undo step. The Artboards panel's lock column, left of a row's options icon, shows a lock on a locked
