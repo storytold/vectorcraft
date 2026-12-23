@@ -137,18 +137,18 @@ impl Kept {
 
 #[derive(Clone)]
 pub(super) enum KeptImage {
-    /// The image on its own grid, as [`Renderer::rasterize_image`] makes it, and how many images
-    /// in the content failed to decode while it was made ([`crate::paint::decode_failures`]):
-    /// each draw of the image from here counts them again ([`crate::paint::add_decode_failures`]).
+    /// The image on its own grid, as [`Renderer::rasterize_image`] makes it, and the images in the
+    /// content that failed to decode while it was made: each draw of the image from here counts
+    /// them again ([`crate::paint::DecodeFailures::count_again`]).
     /// The remaining values record omitted images, draft fallback pixels, a stroke lobe fallback,
     /// contour fallbacks and band fallbacks, including whether they depend on the frame's allowance.
-    Grid(std::rc::Rc<(Vec<u8>, usize, usize)>, u64, bool, bool, bool, usize, u64, bool),
+    Grid(std::rc::Rc<(Vec<u8>, usize, usize)>, crate::paint::DecodeFailures, bool, bool, bool, usize, u64, bool),
     /// An image over [`Renderer::rasterize_image`]'s limits: the content's raster with the
     /// Rasterize applied, as the first draw made it, and the transform from its pixels to
     /// document space. The remaining values record decode failures, omitted images, draft fallback
     /// pixels, a stroke lobe fallback, contour fallbacks and band fallbacks, including whether they
     /// depend on the frame's allowance.
-    Raster(Arc<vello_cpu::Pixmap>, Affine, u64, bool, bool, bool, usize, u64, bool),
+    Raster(Arc<vello_cpu::Pixmap>, Affine, crate::paint::DecodeFailures, bool, bool, bool, usize, u64, bool),
 }
 
 /// A cached shadow / glow raster: premultiplied, already tinted and faded, positioned relative to
@@ -172,9 +172,9 @@ pub(crate) struct ShadowEntry {
     /// Made for the object before it moved ([`Renderer::move_shadow`]), or made over rasters
     /// made before their objects moved: only a frame rendered while interacting draws it.
     pub(super) moved: bool,
-    /// How many images in the silhouette failed to decode while the raster was made, as
+    /// The images in the silhouette that failed to decode while the raster was made, as
     /// [`PixelEntry::failed`].
-    pub(super) failed: u64,
+    pub(super) failed: crate::paint::DecodeFailures,
     /// Whether a trimmed stroke fell back to keeping its lobes in the silhouette.
     pub(super) lobe_fallback: bool,
     /// How many Rasterize band fallbacks each reuse of this shadow reports.
@@ -353,6 +353,10 @@ pub(crate) struct Reads {
     /// ([`crate::RenderOptions::three_d_draft`]). Symbol, pattern, brush and placed document art
     /// can hold them too.
     pub(super) three_d: bool,
+    /// Gradients with neighboring stops linked to two swatches
+    /// ([`vectorcraft_color::Gradient::links_two_inks`]): which swatches are spot inks. Symbol,
+    /// pattern and brush art can hold them too.
+    pub(super) spots: bool,
 }
 
 impl Reads {
@@ -380,6 +384,7 @@ impl Reads {
                 text: true,
                 plugins: reads.plugins,
                 three_d: true,
+                spots: true,
             };
         }
         reads
@@ -406,7 +411,7 @@ impl Reads {
     /// brushes and type that art can hold, with progressive bitmap readiness, placed documents and
     /// the plug-ins as `self` reads them.
     pub(super) fn with_definitions(self) -> Self {
-        Self { patterns: true, symbols: true, images: true, brushes: true, text: true, ..self }
+        Self { patterns: true, symbols: true, images: true, brushes: true, text: true, spots: true, ..self }
     }
 
     /// Adds what `n` and its descendants read. `drawn` is whether `n` draws: a hidden child does
@@ -432,7 +437,9 @@ impl Reads {
                                 && effects::classic_shading(&e.params).surface.id() != "wireframe"
                                 && !effects::surface_maps(&e.params).is_empty()))
                 });
+        let two_inks = |p: &vectorcraft_color::Paint| matches!(p, vectorcraft_color::Paint::Gradient(g) if g.gradient.links_two_inks());
         for item in &n.appearance.items {
+            self.spots |= two_inks(item.paint());
             self.patterns |= pattern(item.paint());
             self.brushes |= matches!(item, AppearanceItem::Stroke(s) if s.brush.is_some());
         }
@@ -456,6 +463,7 @@ impl Reads {
                 self.text = true;
                 self.symbols |= t.runs.iter().any(|r| r.inline.is_some());
                 self.patterns |= t.runs.iter().any(|r| pattern(&r.style.fill) || pattern(&r.style.stroke));
+                self.spots |= t.runs.iter().any(|r| two_inks(&r.style.fill) || two_inks(&r.style.stroke));
             }
             _ => {}
         }

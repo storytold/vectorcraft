@@ -189,6 +189,8 @@ pub(super) enum Kind {
     Compound,
     Clip,
     Mask,
+    /// The art that stands for text that was never updated ([`super::legacy_object`]).
+    LegacyText,
     Obj(Box<Obj>),
 }
 
@@ -200,6 +202,10 @@ pub(super) struct Frame {
     pub(super) hidden: bool,
     /// [`Reader::after_object`] when it opened.
     pub(super) after: bool,
+    /// [`Reader::legacy_apart`] when it opened.
+    pub(super) legacy_apart: Option<(NodeId, bool)>,
+    /// [`Reader::legacy_clip`] when it opened.
+    pub(super) legacy_clip: Option<NodeId>,
     /// [`Reader::mesh_ended`] when it opened.
     pub(super) mesh_ended: bool,
     /// The state when it opened (a container's lock and visibility; a dictionary's state to go
@@ -279,6 +285,8 @@ pub(super) struct BrushArtColors {
     /// Its colors set in each model.
     pub(super) cmyk: usize,
     pub(super) rgb: usize,
+    /// It lost inks that its colors mix ([`super::Structure::mixed_inks`]).
+    pub(super) mixed_inks: bool,
 }
 
 impl BrushArtColors {

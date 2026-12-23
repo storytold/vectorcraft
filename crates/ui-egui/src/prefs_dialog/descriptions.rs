@@ -17,6 +17,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ("usePreciseCursors", "Drawing tools show a crosshair pointer instead of their icon; Caps Lock does the same while it is on."),
     ("showToolTips", "Shows a tip when the pointer rests on a button or field that has one."),
     ("showToolCards", "Shows a card with what a toolbar tool does and what its keys do instead of its tip; it needs Show Tool Tips."),
+    (
+        "searchFindsSettings",
+        "Search Commands also lists the settings of panels, dialogs and Preferences pages; choosing one opens the window that has it.",
+    ),
     ("showExternalScriptWarning", "Shows a warning before a script you choose runs."),
     (
         "runStartupScripts",
@@ -314,6 +318,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ("gridColor", "The color of the grid; the lines between major gridlines are drawn in a fainter shade of it."),
     ("gridStyle", "Draws the grid as lines, or as dots along the major gridlines at each subdivision."),
     (
+        "snapKeyboardNudgesToGrid",
+        "Moves selected artwork or anchors to the next gridline with a plain arrow key when Snap to Grid is on. Pixel-aligned artwork passes a gridline too near for it to reach.",
+    ),
+    (
         "gridlineEvery",
         "The distance between major gridlines, in every open document and in new ones; a VectorCraft document opens with the grid it was saved with.",
     ),
@@ -442,6 +450,14 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     (
         "taskBarPaintPopover",
         "Open the Fill and Stroke color palette at the Contextual Task Bar. Off, the chips open the Swatches panel in its usual place.",
+    ),
+    (
+        "hideStatusBarSnapping",
+        "The status bar leaves out its Smart Guides, Snap to Point and Snap to Grid buttons and its Snapping menu; the View menu and the shortcuts still change snapping.",
+    ),
+    (
+        "hidePropertiesSnapOptions",
+        "The Properties panel leaves out the Snap Options section it shows with nothing selected; the View menu and the shortcuts still change snapping.",
     ),
     (
         "swatchGroupFolders",

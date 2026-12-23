@@ -38,7 +38,9 @@ pub(crate) mod placed_document;
 mod previewbounds;
 mod rasterize;
 mod setup;
+mod sharedmasks;
 mod sourceicc;
+mod spotgradient;
 mod stackedmasks;
 mod strokegradient;
 mod strokeunion;
@@ -2384,13 +2386,7 @@ fn a_jpeg_past_the_allowance_as_rgba_is_shrunk_and_a_gif_past_it_is_not_decoded(
 /// decoded once there is room.
 #[test]
 fn a_reduced_decode_counts_what_reading_takes_beside_the_images_paints_hold() {
-    /// Runs `f` with room for `bytes` beside the images paints hold.
-    fn with_room<T>(bytes: u64, f: impl FnOnce() -> T) -> T {
-        paint::TEST_ROOM.with(|c| c.set(Some(bytes)));
-        let out = f();
-        paint::TEST_ROOM.with(|c| c.set(None));
-        out
-    }
+    use paint::with_decode_room as with_room;
     // Decoded whole: 14,400 bytes of RGB and a 16-row band of 8,960 bytes, beside a 73 × 54 result
     // of 15,768 bytes.
     let jpeg = encoded(image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(80, 60, image::Rgb([30, 120, 200]))), image::ImageFormat::Jpeg);

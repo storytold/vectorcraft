@@ -75,6 +75,7 @@ fn fields(values: &Map<String, Value>, lengths: LengthUnits) -> Vec<Param> {
     fields.extend(
         [
             ("angle", tl!("Rotation"), -360.0, 360.0, UnitKind::Degrees),
+            ("copyRotation", tl!("Copy Rotation"), -360.0, 360.0, UnitKind::Degrees),
             ("scaleMin", tl!("Minimum Scale"), 0.0, 1000.0, UnitKind::Percent),
             ("scaleMax", tl!("Maximum Scale"), 0.0, 1000.0, UnitKind::Percent),
             ("toneRotation", tl!("Rotation by Tone"), -360.0, 360.0, UnitKind::Degrees),
@@ -268,6 +269,23 @@ mod tests {
         }
         panel.app().run("edit.undo", json!({})).unwrap();
         assert_eq!(panel.app().session.active().unwrap().doc, before);
+    }
+
+    #[test]
+    fn copy_rotation_previews_and_applies_as_one_undo_step() {
+        let mut panel = adjusting(json!({}));
+        let before = panel.app().session.active().unwrap().doc.clone();
+        let undo = steps(&panel);
+        set(&mut panel, "copyRotation", json!(30.0));
+        assert_ne!(panel.app().session.active().unwrap().doc, before);
+        assert_eq!(option(&panel, "copyRotation"), json!(30.0), "the preview sets the option");
+        assert_eq!(option(&panel, "angle"), json!(0.0));
+        ok(&mut panel);
+        assert!(!is_open(&panel));
+        assert_eq!(steps(&panel), undo + 1);
+        assert_eq!(option(&panel, "copyRotation"), json!(30.0));
+        panel.app().run("edit.undo", json!({})).unwrap();
+        assert_eq!(option(&panel, "copyRotation"), json!(0.0));
     }
 
     #[test]
