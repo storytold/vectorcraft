@@ -3308,6 +3308,8 @@ mod tests {
     /// after it takes nothing from the shared budget and cannot stop the flattening.
     #[test]
     fn plain_clipping_paths_skip_the_art_that_a_nested_clip_group_clips() {
+        use craft_geom::Shape as _;
+
         let mut d = Document::new(40.0, 40.0);
         let art = black_square(&mut d, Rect::new(2.0, 2.0, 10.0, 10.0));
         let unused = arched(&mut d, vec![art], Default::default());
@@ -3318,7 +3320,7 @@ mod tests {
         let bent = arched(&mut d, vec![group.clone()], Default::default());
         let mut hidden = group.clone();
         Arc::make_mut(&mut hidden.children_mut().unwrap()[0]).visible = false;
-        let bent_hidden = arched(&mut d, vec![hidden], Default::default());
+        let bent_hidden = arched(&mut d, vec![hidden.clone()], Default::default());
         let bent_clip = arched(&mut d, vec![clip], Default::default());
         let shown = black_square(&mut d, Rect::new(-20.0, -20.0, 20.0, 20.0));
         let under_bent_clip = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(bent_clip), Arc::new(shown)], clip: true });
@@ -3331,14 +3333,29 @@ mod tests {
         let clip = &plain.children().unwrap()[0];
         assert!(matches!(clip.children().unwrap()[1].kind, NodeKind::Envelope { .. }));
 
-        for (bent, clip) in [(&bent, "the clip group"), (&bent_hidden, "a hidden clip group")] {
+        // A hidden clipping path becomes a path of its region, which the first member alone gives.
+        let plain = sc.plain(&hidden);
+
+        assert_eq!(sc.symbol_nodes_left, 100, "nor for the region of a hidden clip group");
+        let clip = &plain.children().unwrap()[0];
+        assert!(!clip.visible && matches!(clip.kind, NodeKind::Path { .. }));
+
+        let [clip, hidden_clip] = [&bent, &bent_hidden].map(|bent| {
             sc.symbol_nodes_left = 100;
 
             let plain = sc.plain(bent);
 
-            let shown = &plain.children().unwrap()[1].children().unwrap()[0];
-            assert!(matches!(shown.children().unwrap()[1].kind, NodeKind::Envelope { .. }), "nor when an envelope bends {clip}");
-        }
+            plain.children().unwrap()[1].children().unwrap()[0].clone()
+        });
+        assert!(matches!(clip.children().unwrap()[1].kind, NodeKind::Envelope { .. }), "nor when an envelope bends the clip group");
+        assert!(!hidden_clip.visible && matches!(hidden_clip.kind, NodeKind::Path { .. }));
+        let [region, hidden_region] = [&clip, &hidden_clip].map(|clip| {
+            let (region, _) = effects::clip_outline(clip).unwrap();
+            let r = region.bounding_box();
+            [r.x0, r.y0, r.x1, r.y1, region.area()]
+        });
+        assert!(region[4].abs() > 1.0);
+        assert!(region.iter().zip(hidden_region).all(|(a, b)| (a - b).abs() < 1e-6), "a hidden clip group clips alike: {region:?} {hidden_region:?}");
 
         let plain = sc.plain(&under_bent_clip);
 
