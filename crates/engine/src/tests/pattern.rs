@@ -1557,6 +1557,49 @@ fn a_pattern_transform_that_moves_no_tiles_records_no_undo_step() {
     assert_eq!(history(&s), before, "flattened type");
 }
 
+/// A transform that would give a pattern placement a number too large to store is refused, whether
+/// the pattern is an object's own, on the characters of type or in the art of a linked opacity mask:
+/// the document and its undo history stay as they were, and it opens again once saved.
+#[test]
+fn a_transform_past_what_a_pattern_placement_can_store_is_refused() {
+    use crate::tests::history;
+    for target in ["a path", "type", "a linked mask"] {
+        for again in ["pattern.transform", "object.transform", "object.transformAgain"] {
+            let mut s = session();
+            make_dots(&mut s);
+            let tile = rect(&mut s, 100.0, 100.0, 50.0, 50.0);
+            s.execute("paint.setFill", &json!({"ids": [tile.0], "swatch": "Dots"})).unwrap();
+            let id = match target {
+                "type" => patterned_type(&mut s),
+                "a linked mask" => {
+                    let masked = rect(&mut s, 200.0, 200.0, 50.0, 50.0);
+                    let mask = vectorcraft_doc::OpacityMask::new(node(&s, tile), true);
+                    edit_node(&mut s, masked, |n| n.extras_mut().mask = Some(Box::new(mask)));
+                    masked
+                }
+                _ => tile,
+            };
+            sel(&mut s, &[id]);
+            let why = format!("{target}, {again}");
+            let huge = json!({"matrix": [1e200, 0, 0, 1e200, 0, 0], "objects": false, "patterns": true});
+            let at = node(&s, id);
+            s.execute("object.transform", &huge).unwrap();
+            assert_ne!(node(&s, id), at, "{why}: the first one is stored");
+            let (before, steps) = (s.doc().unwrap().doc.clone(), history(&s));
+            let p = match again {
+                "pattern.transform" => json!({"matrix": huge["matrix"]}),
+                "object.transform" => huge,
+                _ => json!({}),
+            };
+            let e = s.execute(again, &p).unwrap_err().to_string();
+            assert!(e.contains("coordinates out of range"), "{why}: {e}");
+            assert!(s.doc().unwrap().doc == before, "{why}: the document stays");
+            assert_eq!(history(&s), steps, "{why}");
+            assert!(vectorcraft_format::load(&vectorcraft_format::save(&before, false)).is_ok(), "{why}");
+        }
+    }
+}
+
 /// Type in the unlinked mask of a graph's copy of a design has its tiles moved with the graph's, and
 /// out of a graph they stay.
 #[test]

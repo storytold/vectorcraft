@@ -57,6 +57,32 @@ fn abbreviated_styles_in_postscript_names_are_spelled_out() {
     assert_eq!(crate::family_style("Helvetica-BoldOblique").1, "Bold Oblique");
 }
 
+/// A family can hold hyphens: the name splits before the part that names the style, not at its
+/// first hyphen, and a name with several hyphens and no such part is all family (#13177).
+#[test]
+fn a_missing_font_keeps_the_hyphenated_part_of_its_family() {
+    assert_eq!(crate::family_style("28-Days-Later-Regular"), ("28 Days Later".to_string(), "Regular".to_string()));
+    assert_eq!(crate::family_style("Zed-Grotesk-BoldItalic"), ("Zed Grotesk".to_string(), "Bold Italic".to_string()));
+    // No part names a style: a name with one hyphen splits at it, as before; one with more is all
+    // family, in Regular.
+    assert_eq!(crate::family_style("MyriadPro-BoldCond"), ("Myriad Pro".to_string(), "Bold Condensed".to_string()));
+    assert_eq!(crate::family_style("Black-Ops-One"), ("Black Ops One".to_string(), "Regular".to_string()));
+    // Shown type and the `.ai` text readers name the font the same way. With 28 Days Later
+    // installed, the family comes in its installed spelling and the PostScript name is kept as
+    // well, so only the family, ignoring case, and the style are compared. The made-up names are
+    // installed nowhere and are kept, since their family and style don't give the hyphens back.
+    let (family, style, _, _) = crate::import::text::document_font_kept("28-Days-Later-Regular", None, None);
+    assert!(family.eq_ignore_ascii_case("28 Days Later"), "{family}");
+    assert_eq!(style, "Regular");
+    for name in ["Zqx-Hyphen-Fixture-Regular", "Zqx-Hyphen-Fixture"] {
+        assert_eq!(
+            crate::import::text::document_font_kept(name, None, None),
+            ("Zqx Hyphen Fixture".to_string(), "Regular".to_string(), None, Some(name.to_string())),
+            "{name}"
+        );
+    }
+}
+
 /// A face of that exact PostScript name gives its own family and style, however the name splits
 /// (a family can hold hyphens, as Rounded-X M+ 1c's `rounded-x-mplus-1c-black` does).
 #[test]
