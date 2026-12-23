@@ -65,8 +65,8 @@ pub use read::read;
 pub(crate) use read::with_image_limits;
 pub(crate) use read::{
     BLEND_BUDGET, MAX_ASSET_ARTS, MAX_ASSET_MEMBERS, MAX_ASSET_TAGGED, MAX_ASSETS, MAX_NODES as MAX_EDITING_OBJECTS, MAX_SYMBOLS, ParsedStyle,
-    join_and, parse_art_style, parsed_moves_with, parsed_type_color, read_over_page, read_parsed_style, read_program, read_style_list, slot_frame,
-    slot_of, symbol_art_member,
+    join_and, parse_art_style, parsed_moves_with, parsed_type_color, parsed_type_pattern, read_over_page, read_parsed_style, read_program,
+    read_style_list, slot_frame, slot_of, symbol_art_member,
 };
 pub use read::{
     BindingRef, Brushes, GraphicStyles, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, PaletteSwatches, PlacedEps, PlacedPage, STYLES_UNREAD, Structure,
@@ -76,7 +76,7 @@ pub use read::{
 pub(crate) use style::ART_STYLE_PARSES;
 
 pub(crate) use read::{clip_by_type, is_look_slot};
-pub(crate) use style::{MAX_LISTED, MAX_LISTED_NAME, warp_number};
+pub(crate) use style::{MAX_LISTED, MAX_LISTED_NAME, pathfinder_command, warp_number};
 
 #[cfg(test)]
 mod tests;

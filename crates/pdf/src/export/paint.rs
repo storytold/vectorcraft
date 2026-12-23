@@ -66,18 +66,22 @@ impl Exporter<'_> {
         c
     }
 
-    /// The Separation colour space of spot swatch `name` (its CMYK equivalent is the alternate
-    /// space; a Lab spot colour also gets a Lab one, [`crate::lab_spot`], unless the Spot Colors
-    /// options use CMYK values); `None` when `name` isn't a spot colour.
+    /// The Separation color space of spot swatch `name`. Its alternate is the RGB color of an ink
+    /// with an RGB alternate ([`ColorOut::rgb_alternate`](crate::output::ColorOut::rgb_alternate)),
+    /// else its CMYK equivalent (a Lab spot color also gets a Lab one, [`crate::lab_spot`], unless
+    /// the Spot Colors options use CMYK values); `None` when `name` isn't a spot color.
     fn separation(&mut self, name: &str) -> Option<SeparationSpace> {
         let (ink, full) = self.spot_ink(name)?;
-        let alt = krilla::color::RegularColor::Cmyk(cmyk::Color::new_f32(full[0], full[1], full[2], full[3]));
+        let alt = match self.rgb_spots.iter().find(|(n, _)| *n == ink) {
+            Some(&(_, [r, g, b])) => krilla::color::RegularColor::Rgb(rgb::Color::new(r, g, b)),
+            None => krilla::color::RegularColor::Cmyk(cmyk::Color::new_f32(full[0], full[1], full[2], full[3])),
+        };
         Some(SeparationSpace::new(SeparationColorant::Custom(ink), alt))
     }
 
     /// The ink name of spot swatch `name` ([`Self::colorant_name`]) and its CMYK equivalent at
-    /// 100% (a Lab spot color is noted for [`crate::lab_spot`]); `None` when `name` isn't a spot
-    /// color.
+    /// 100% (a Lab spot color is noted for [`crate::lab_spot`], and one with an RGB alternate for
+    /// [`crate::rgb_spot`]); `None` when `name` isn't a spot color.
     pub(super) fn spot_ink(&mut self, name: &str) -> Option<(String, [f32; 4])> {
         let doc = self.doc;
         let sw = doc.swatch(name).filter(|s| s.spot)?;
@@ -87,6 +91,17 @@ impl Exporter<'_> {
             && !self.lab_spots.iter().any(|(n, _)| *n == ink)
         {
             self.lab_spots.push((ink.clone(), vectorcraft_color::cms::Lab::new(l, a, b)));
+        }
+        // An ink named as a process plate prints on it, and process art uses that name too.
+        let process = vectorcraft_color::cms::PROCESS_PLATES.contains(&ink.as_str());
+        if !process
+            && !self.rgb_spots.iter().any(|(n, _)| *n == ink)
+            && let Some(alternate) = self.out.rgb_alternate(&color, self.intent, doc.color_mode == vectorcraft_doc::ColorMode::Cmyk)
+        {
+            self.rgb_spots.push((ink.clone(), alternate.map(q)));
+            if let Some(note) = self.out.srgb_note.clone() {
+                self.warn(note);
+            }
         }
         Some((ink, self.out.cmyk(&color, self.intent)))
     }
@@ -186,7 +201,7 @@ impl Exporter<'_> {
             if let Some(n) = g.stops.get(i + 1)
                 && (s.midpoint - 0.5).abs() > 1e-3
             {
-                let at = s.offset + (n.offset - s.offset) * s.midpoint;
+                let at = s.half_mix_offset(n);
                 out.push((at, tint((tints[i] + tints[i + 1]) / 2.0), (s.opacity + n.opacity) / 2.0));
             }
         }
@@ -284,7 +299,7 @@ impl Exporter<'_> {
             if let Some(n) = g.stops.get(i + 1)
                 && (s.midpoint - 0.5).abs() > 1e-3
             {
-                let at = s.offset + (n.offset - s.offset) * s.midpoint;
+                let at = s.half_mix_offset(n);
                 let half = coverage(i).into_iter().zip(coverage(i + 1)).map(|(a, b)| (a + b) / 2.0).collect();
                 out.push((at, color(half)?, (s.opacity + n.opacity) / 2.0));
             }
@@ -723,7 +738,8 @@ impl Exporter<'_> {
         }
         let [a, b, c, d, _, _] = ctm(s).as_coeffs();
         let scale = a.hypot(b).max(c.hypot(d)) * self.doc.raster_effects_ppi / 72.0;
-        let raster = ContourRaster::new(g, geometry, rule == krilla::paint::FillRule::EvenOdd, scale, fill, &Color::to_rgb);
+        let shown = vectorcraft_doc::inks::shown_gradient_paint(self.doc, g);
+        let raster = ContourRaster::new(&shown, geometry, rule == krilla::paint::FillRule::EvenOdd, scale, fill, &Color::to_rgb);
         if matches!(raster, Ok(None)) {
             return;
         }
@@ -840,7 +856,8 @@ impl Exporter<'_> {
     /// [`MAX_FIELD_PX`] a side), or a linear, radial, conic or diamond gradient (at most [`MAX_GRADIENT_PX`] a side),
     /// with dither's noise when it paints a fill (`fill`). A linear or radial gradient whose stops
     /// are all CMYK and none of which prints a spot swatch ([`Self::prints_spot`]) is a CMYK image,
-    /// unless its Perceptual curve has too many stops; any other is an RGB image.
+    /// unless its Perceptual curve has too many stops; any other is an RGB image, with two spot inks
+    /// side by side printed over each other ([`vectorcraft_doc::inks::shown_gradient_paint`]).
     pub(super) fn field_image(&mut self, s: &mut Surface, g: &vectorcraft_color::GradientPaint, bounds: Rect, area: Rect, fill: bool) {
         use vectorcraft_color::cms::Model;
         use vectorcraft_color::freeform::{painted_box, spread_scale};
@@ -894,7 +911,10 @@ impl Exporter<'_> {
             _ => {
                 let rgba: Vec<u8> = match &field {
                     Some(field) => field.display_grid(area, cols, rows).flat_map(|(c, a)| [q(c[0]), q(c[1]), q(c[2]), q(a)]).collect(),
-                    None => g.pixels(b, area, cols, rows, fill, &|c| c.to_rgb()).flatten().collect(),
+                    None => {
+                        let shown = vectorcraft_doc::inks::shown_gradient_paint(self.doc, g);
+                        shown.pixels(b, area, cols, rows, fill, &|c| c.to_rgb()).flatten().collect()
+                    }
                 };
                 let pixels = if self.convert { self.out.pixels() } else { None };
                 crate::images::from_rgba_in(rgba, cols.into(), rows.into(), self.interpolate, pixels)
