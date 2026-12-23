@@ -720,8 +720,8 @@ impl Interp<'_> {
     /// `CharStrings` for a font of name `name` whose program isn't in the file: programs look a glyph
     /// up there to learn whether the font has it (`/CharStrings get /Agrave known`). It lists
     /// `.notdef` and the names of [`GlyphNames`] whose character the face type in the font is set in
-    /// has a glyph for, each with an empty string. Fonts set in one face share it, as nothing
-    /// writes to it: it is read-only in PostScript.
+    /// has a glyph for, each with an empty string. Fonts set in one face share it: in
+    /// PostScript a program can't write to it.
     fn char_strings(&mut self, name: &str) -> Res<DictRef> {
         // Finding the font costs about what it does when type is laid out in it (`set_text_in`).
         self.spend(300)?;

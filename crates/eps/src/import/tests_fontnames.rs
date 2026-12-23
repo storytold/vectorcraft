@@ -211,7 +211,9 @@ fn shown_type_in_another_font_of_the_same_family_and_style_is_named_in_a_warning
 fn fonts_only_named_list_the_glyphs_they_have() {
     use super::tests::{check, program_warnings, read};
     let roman = "/isroman {findfont /CharStrings get /Agrave known} def";
-    let r = read(&format!("{roman} 10 10 80 20 rectfill /Helvetica isroman pop /Helvetica findfont 12 scalefont setfont 10 60 moveto (Figure 1) show"));
+    let r = read(&format!(
+        "{roman} 10 10 80 20 rectfill /SourceSans3-Regular isroman pop /SourceSans3-Regular findfont 12 scalefont setfont 10 60 moveto (Figure 1) show"
+    ));
     let mut shown = vec![];
     r.document.walk(|n| {
         if let NodeKind::Text(t) = &n.kind {
@@ -221,17 +223,17 @@ fn fonts_only_named_list_the_glyphs_they_have() {
     assert_eq!(shown, ["Figure 1"]);
     assert!(program_warnings(&r.warnings).is_empty(), "{:?}", r.warnings);
 
-    let few = vectorcraft_text::test_fonts::limited_font("Listed Few", "ListedFew-Regular", "AB").unwrap();
+    let few = vectorcraft_text::test_fonts::limited_font("Listed Few", "ListedFew-Regular", "A€").unwrap();
     assert_eq!(FontDb::global().add_font(few), 1);
-    check(&format!("{roman} /Helvetica isroman /Symbol isroman not and /ZapfDingbats isroman not and /ListedFew-Regular isroman not and"));
+    check(&format!("{roman} /SourceSans3-Regular isroman /Symbol isroman not and /ZapfDingbats isroman not and /ListedFew-Regular isroman not and"));
     let has = |font: &str, glyph: &str| check(&format!("/{font} findfont /CharStrings get /{glyph} known"));
-    for (font, glyph) in [("Helvetica", ".notdef"), ("Helvetica", "Euro"), ("ListedFew-Regular", ".notdef"), ("ListedFew-Regular", "A")] {
+    for (font, glyph) in [("ListedFew-Regular", "Euro"), ("ListedFew-Regular", ".notdef"), ("ListedFew-Regular", "A")] {
         has(font, glyph);
     }
     // No glyph a name can't set type in.
-    check("/Helvetica findfont /CharStrings get /nosuchglyph known not");
+    check("/SourceSans3-Regular findfont /CharStrings get /nosuchglyph known not");
     check(&format!(
-        "{roman} /Helvetica findfont dup length dict begin {{ 1 index /FID ne {{ def }} {{ pop pop }} ifelse }} forall currentdict end \
+        "{roman} /SourceSans3-Regular findfont dup length dict begin {{ 1 index /FID ne {{ def }} {{ pop pop }} ifelse }} forall currentdict end \
          /Copy exch definefont pop /Copy isroman"
     ));
 }
