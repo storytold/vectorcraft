@@ -5,7 +5,7 @@ use serde_json::json;
 use vectorcraft_color::BlendMode;
 use vectorcraft_doc::{Effect, Knockout, Node, NodeKind, OpacityMask};
 
-use super::clip::{id_of, render, select, session};
+use super::clip::{id_of, opaque, render, select, session};
 use super::history;
 use crate::*;
 
@@ -127,6 +127,71 @@ fn a_mask_blending_mode_or_effect_of_a_group_applies_to_its_offsets() {
         let new = offset(&mut s, &[group], 3.0);
         assert_eq!(top(&s), [group], "{name}");
         assert_eq!(members(&s, group), [paths[0], new[0], paths[1], new[1]], "{name}");
+    }
+}
+
+/// A 40 pt white square at 30 as an opacity mask that hides what is outside it.
+fn white_mask(s: &mut Session) -> Box<OpacityMask> {
+    let id = square(s, 30.0, 40.0);
+    s.execute("paint.setFill", &json!({"color": "#ffffff", "ids": [id.0]})).unwrap();
+    let art = node(s, id).clone();
+    select(s, &[id]);
+    s.execute("edit.clear", &json!({})).unwrap();
+    Box::new(OpacityMask::new(art, true))
+}
+
+/// The offset of a path or compound path that has an opacity mask of its own shows only through a
+/// copy of that mask, whether the path or the plain group it is in is selected. It keeps the path's
+/// isolated blending and knockout too.
+#[test]
+fn the_offset_of_a_path_keeps_the_opacity_mask_of_the_path() {
+    for (compound, grouped) in [(false, false), (true, false), (false, true)] {
+        let case = format!("compound {compound}, grouped {grouped}");
+        let mut s = session();
+        let mask = white_mask(&mut s);
+        let mut path = square(&mut s, 40.0, 20.0);
+        if compound {
+            let hole = square(&mut s, 47.0, 6.0);
+            path = made(&mut s, "object.compoundPath.make", &[path, hole]);
+        }
+        change(&mut s, path, |n| {
+            (n.isolate, n.knockout) = (true, Knockout::On);
+            n.extras_mut().mask = Some(mask);
+        });
+        let selected = if grouped { made(&mut s, "object.group", &[path]) } else { path };
+
+        let mut new = offset(&mut s, &[selected], 20.0)[0];
+        if grouped {
+            new = members(&s, new)[0];
+        }
+        let after = render(&s);
+        assert_eq!(after.pixel(25, 35)[3], 0, "{case}: the offset reaches past the mask, where it is hidden");
+        assert!(opaque(&after, 35, 35), "{case}: the offset shows through the mask");
+        let offset = node(&s, new);
+        assert_eq!((offset.isolate, offset.knockout), (true, Knockout::On), "{case}");
+        let art = |n: &Node| n.extras().mask.as_ref().unwrap().art.id;
+        assert_ne!(art(offset), art(node(&s, path)), "{case}: the mask's art is a copy with an id of its own");
+    }
+}
+
+/// A compound shape and a Pathfinder effect draw their result without the opacity masks of the paths
+/// they take, so the offsets of those paths have none either. A Trap effect only adds to what its
+/// members draw, so those offsets keep theirs.
+#[test]
+fn the_offsets_of_a_pathfinder_group_leave_out_the_masks_of_its_paths() {
+    for (effect, masked) in [(None, false), (Some("pathfinder.add"), false), (Some("pathfinder.trap"), true)] {
+        let mut s = session();
+        let mask = white_mask(&mut s);
+        let paths = [square(&mut s, 40.0, 20.0), square(&mut s, 50.0, 20.0)];
+        change(&mut s, paths[0], |n| n.extras_mut().mask = Some(mask));
+        let shape = made(&mut s, if effect.is_some() { "object.group" } else { "object.compoundShape.make" }, &paths);
+        if let Some(id) = effect {
+            change(&mut s, shape, |n| n.appearance.effects.push(Effect { id: id.into(), params: json!({}), visible: true }));
+        }
+        let new = offset(&mut s, &[shape], 2.0);
+        let offsets = node(&s, new[0]).children().unwrap();
+        assert_eq!(offsets.len(), 2, "{effect:?}");
+        assert_eq!(offsets[0].extras().mask.is_some(), masked, "{effect:?}");
     }
 }
 

@@ -2032,20 +2032,41 @@ type OffsetResult = std::result::Result<Option<PathData>, po::PathOpsError>;
 
 /// The new object to make for one of the [`OffsetTargets`].
 enum OffsetPlan {
-    /// The offset of the next of the [`OffsetSource`]s, in this style and with this
-    /// [`Node::knockout_shape`].
-    Path(Style, bool),
+    /// The offset of the next of the [`OffsetSource`]s, in this style and with this transparency.
+    Path(Style, OffsetTransparency),
     Group(OffsetGroup, Vec<OffsetPlan>),
+}
+
+/// The transparency settings beside opacity and blend mode that a new object takes from the one it
+/// stands for.
+#[derive(Default)]
+struct OffsetTransparency {
+    isolate: bool,
+    knockout: Knockout,
+    knockout_shape: bool,
+    mask: Option<Box<OpacityMask>>,
+}
+
+impl OffsetTransparency {
+    fn of(n: &Node) -> Self {
+        OffsetTransparency { isolate: n.isolate, knockout: n.knockout, knockout_shape: n.knockout_shape, mask: n.extras().mask.clone() }
+    }
+
+    /// Gives `n` these settings, with a copy of the opacity mask's art that has ids of its own.
+    fn apply(self, d: &mut Document, n: &mut Node) {
+        (n.isolate, n.knockout, n.knockout_shape) = (self.isolate, self.knockout, self.knockout_shape);
+        if let Some(mut mask) = self.mask {
+            mask.art = Arc::new(d.reid_with_connectors(&mask.art));
+            n.extras_mut().mask = Some(mask);
+        }
+    }
 }
 
 /// What a new group of offsets takes from the group it stands for.
 struct OffsetGroup {
     opacity: f32,
     blend: BlendMode,
-    isolate: bool,
-    knockout: Knockout,
-    knockout_shape: bool,
-    mask: Option<Box<OpacityMask>>,
+    transparency: OffsetTransparency,
     /// The clipping path, for a clip group.
     clip: Option<Arc<Node>>,
     /// Whether the group it stands for is a compound shape.
@@ -2060,7 +2081,7 @@ impl OffsetPlan {
         let NodeKind::Group { children, .. } = &n.kind else {
             let (path, rule) = node_path(n).filter(|_| offset_leaf(n))?;
             sources.push((path, rule, matches!(n.kind, NodeKind::Compound { .. })));
-            return Some(OffsetPlan::Path(Style::of(n), n.knockout_shape));
+            return Some(OffsetPlan::Path(Style::of(n), OffsetTransparency::of(n)));
         };
         let whole = whole || offsets_stay_outside(n);
         let mut members = vec![];
@@ -2075,15 +2096,13 @@ impl OffsetPlan {
         let group = OffsetGroup {
             opacity: n.opacity,
             blend: n.blend,
-            isolate: n.isolate,
-            knockout: n.knockout,
-            knockout_shape: n.knockout_shape,
-            mask: n.extras().mask.clone(),
+            transparency: OffsetTransparency::of(n),
             clip: children.first().filter(|_| n.clips()).cloned(),
             compound_shape: n.is_compound_shape(),
         };
         if cuts_members(n) {
             members = members.into_iter().flat_map(OffsetPlan::into_shapes).collect();
+            members.iter_mut().for_each(OffsetPlan::clear_transparency);
         }
         if n.is_compound_shape() {
             members.iter_mut().for_each(OffsetPlan::make_opaque);
@@ -2111,13 +2130,21 @@ impl OffsetPlan {
         }
     }
 
-    /// Takes away the opacity, blending and opacity mask of the object and of those in it: a compound
-    /// shape is drawn with its own and not with its members'.
+    /// Takes away the opacity mask, isolated blending and knockout of the object: a Pathfinder
+    /// operation around it ([`cuts_members`]) draws its result with the opacity and blend mode of the
+    /// paths it takes, and without these.
+    fn clear_transparency(&mut self) {
+        let (OffsetPlan::Path(_, transparency) | OffsetPlan::Group(OffsetGroup { transparency, .. }, _)) = self;
+        *transparency = OffsetTransparency::default();
+    }
+
+    /// Takes away the opacity and blending of the object and of those in it: a compound shape is
+    /// drawn with its own and not with its members'.
     fn make_opaque(&mut self) {
         match self {
             OffsetPlan::Path(style, _) => (style.opacity, style.blend) = (1.0, BlendMode::Normal),
             OffsetPlan::Group(group, members) => {
-                (group.opacity, group.blend, group.mask) = (1.0, BlendMode::Normal, None);
+                (group.opacity, group.blend) = (1.0, BlendMode::Normal);
                 members.iter_mut().for_each(OffsetPlan::make_opaque);
             }
         }
@@ -2127,11 +2154,11 @@ impl OffsetPlan {
     /// leaves nothing of them.
     fn make(self, d: &mut Document, offsets: &mut impl Iterator<Item = Option<OffsetResult>>) -> Result<Option<Node>> {
         let (group, members) = match self {
-            OffsetPlan::Path(style, knockout_shape) => {
+            OffsetPlan::Path(style, transparency) => {
                 return match offsets.next().flatten() {
                     Some(Ok(Some(off))) if !off.is_empty() => {
                         let mut new = shape_node_styled(d, off, &style);
-                        new.knockout_shape = knockout_shape;
+                        transparency.apply(d, &mut new);
                         Ok(Some(new))
                     }
                     Some(Err(po::PathOpsError::TooComplex)) => Err(EngineError::Other("Offset Path: the path is too complex to offset".into())),
@@ -2149,12 +2176,8 @@ impl OffsetPlan {
             return Ok(None);
         }
         let mut g = Node::group(d.alloc_id(), made);
-        (g.opacity, g.blend, g.isolate) = (group.opacity, group.blend, group.isolate);
-        (g.knockout, g.knockout_shape) = (group.knockout, group.knockout_shape);
-        if let Some(mut mask) = group.mask {
-            mask.art = Arc::new(d.reid_with_connectors(&mask.art));
-            g.extras_mut().mask = Some(mask);
-        }
+        (g.opacity, g.blend) = (group.opacity, group.blend);
+        group.transparency.apply(d, &mut g);
         if let Some(clip) = group.clip
             && let NodeKind::Group { children, clip: clips } = &mut g.kind
         {

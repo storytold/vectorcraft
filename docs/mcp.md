@@ -13104,7 +13104,9 @@ opacity, blend mode, isolated blending, knockout and opacity mask. A selected gr
 members too. Locked members of these get offsets, since they are part of the art the group draws. A clip group in one
 of these gives a clip group of offsets with an unpainted copy of its clipping path, except in a compound shape and in a
 group whose Pathfinder effect combines or divides its members, which use the paths of the groups in them without those
-groups' clipping and look.
+groups' clipping and look. The offset of a path keeps the path's fills, strokes, effects, opacity, blend mode, isolated
+blending, knockout and opacity mask. In the groups of offsets above those last two, whose result is drawn without the
+opacity masks, isolated blending and knockout of their paths, it has none of these three.
 
 `object.path.cleanUp` with `hairlineSlivers: true` also removes hairline slivers: closed paths and compound paths with
 a visible fill, no visible stroke and no effect, so thin that no circle `sliverWidth` across fits inside their fill
