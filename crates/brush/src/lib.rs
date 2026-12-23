@@ -1388,12 +1388,10 @@ pub fn is_bristle(doc: &Document, name: &str) -> bool {
     possible && stored_brush(doc, name).is_some_and(|brush| matches!(brush.kind, BrushKind::Bristle(_)))
 }
 
-/// Does the document's own library have a brush called `name`? A stored entry with that name counts
-/// without its art being read, so a tool can ask on every frame.
+/// Does the document's own library have a brush called `name` ([`find`])? Only the entries of that
+/// name are read; one that is no valid brush does not count.
 pub fn is_listed(doc: &Document, name: &str) -> bool {
-    let entries = doc.unknown.get(DOC_KEY).and_then(serde_json::Value::as_array);
-    entries.is_some_and(|entries| entries.iter().any(|entry| entry.get("name").and_then(serde_json::Value::as_str) == Some(name)))
-        || stored_brush(doc, name).is_some()
+    stored_brush(doc, name).is_some()
 }
 
 /// A unique name based on `base` ("Base", "Base 2", …).

@@ -320,6 +320,23 @@ fn the_canvas_gives_the_paintbrush_the_number_keys_with_a_bristle_brush() {
     }
 }
 
+/// A plain number key pressed before Cmd in the same frame still sets the opacity.
+#[test]
+fn a_number_key_pressed_just_before_cmd_is_not_lost() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", serde_json::json!({"width": 400, "height": 300})).unwrap();
+    app.run("brush.setCurrent", serde_json::json!({"name": "Bristle Round"})).unwrap();
+    app.select_tool("paintbrush");
+    let ctx = crate::testing::ui_context();
+    frame(&mut app, &ctx, vec![]);
+    frame(&mut app, &ctx, vec![]);
+    let key = egui::Event::Key { key: egui::Key::Num3, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+    frame(&mut app, &ctx, vec![key, egui::Event::ModifiersChanged(egui::Modifiers::COMMAND)]);
+    frame(&mut app, &ctx, vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)]);
+    let brush = app.run("brush.get", serde_json::json!({"name": "Bristle Round"})).unwrap();
+    assert_eq!(brush["opacity"].as_f64(), Some(30.0));
+}
+
 /// The Blob Brush's or the Eraser's tip outline at the pointer, as the canvas draws it this pass.
 fn shows_tip(app: &mut VectorcraftApp) -> bool {
     let view = app.view_info();

@@ -407,15 +407,12 @@ impl BrushPaintTool {
         if self.inner.busy() || crate::distort::perspective::PerspectiveGrid::current(cx.doc).visible {
             return None;
         }
-        // The canvas asks on every frame, so the brushes go by name: the library's art is not read.
         let of_new_art = || cx.paint.appearance.as_ref()?.stroke().filter(|stroke| stroke.brush_placement.is_none())?.brush.clone();
-        let listed = |name: &String| vectorcraft_brush::is_listed(cx.doc, name);
-        self.brush
-            .clone()
-            .filter(listed)
-            .or_else(|| vectorcraft_brush::current(cx.doc).filter(listed))
-            .or_else(of_new_art)
-            .filter(|name| vectorcraft_brush::is_bristle(cx.doc, name))
+        let names: Vec<String> = [self.brush.clone(), vectorcraft_brush::current(cx.doc), of_new_art()].into_iter().flatten().collect();
+        // The canvas asks on every frame: a brush of another type is read only when a Bristle brush
+        // comes after it, to skip one the library cannot give.
+        let (before, from_bristle) = names.split_at(names.iter().position(|name| vectorcraft_brush::is_bristle(cx.doc, name))?);
+        from_bristle.first().filter(|_| !before.iter().any(|name| vectorcraft_brush::is_listed(cx.doc, name))).cloned()
     }
     /// The brush and stroke-specific settings on the stroke that receives the pen samples. A
     /// hidden stroke counts: it keeps the brush and the samples for when it is shown.
@@ -926,6 +923,13 @@ mod tests {
         free(&d, &mut t, "a stroke is painted");
         t.pointer(&view, &PointerEvent::new(PointerKind::Up, 30.0, 0.0));
         assert!(t.claims_key(&view, ToolKey::Digit(3)), "after the stroke");
+
+        // A stored entry that is no valid brush is skipped, as for the stroke.
+        let mut library = serde_json::to_value(vectorcraft_brush::library(&d)).unwrap();
+        library.as_array_mut().unwrap().push(json!({"name": "Broken", "type": "unknown"}));
+        d.unknown.insert(vectorcraft_brush::DOC_KEY.into(), library);
+        t.set_option("brush", &json!("Broken"));
+        assert_eq!(t.key(&cx(&d, &s, &p), ToolKey::Digit(3), plain), sets("Bristle Round", 30));
     }
 
     #[test]

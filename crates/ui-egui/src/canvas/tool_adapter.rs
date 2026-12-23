@@ -739,7 +739,13 @@ impl CanvasTool for SessionTool<'_> {
                 {
                     return true;
                 }
-                engine_key(*chord).is_some_and(|(k, shift)| self.send_key(k, Mods { shift, ..held }) || self.busy_key(k)) || self.again(*chord)
+                engine_key(*chord).is_some_and(|(k, shift)| {
+                    // The canvas keeps a number key only plain, or for a gesture. With no gesture to constrain, or none
+                    // left, it goes plain: Cmd pressed later in the frame does not take it from the tool.
+                    let plain = matches!(k, EngineKey::Digit(_)) && !busy_tool(&self.app());
+                    let mods = if plain { Mods::default() } else { Mods { shift, ..held } };
+                    self.send_key(k, mods) || self.busy_key(k)
+                }) || self.again(*chord)
             }
             ToolKey::AltTap => self.send_key(EngineKey::AltTap, held),
             _ => false,
