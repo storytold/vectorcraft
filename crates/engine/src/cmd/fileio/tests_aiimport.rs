@@ -162,22 +162,28 @@ fn an_ai_file_with_a_missing_link_keeps_its_bleed_and_profile_when_its_pdf_part_
     }
 }
 
-/// The same when its PDF part has only type, or nothing: the layers have a missing linked file off
-/// the artboard, and open with the bleed and the size in points the page has.
+/// The same when its PDF part has only type, or nothing: the missing linked file is off the artboard,
+/// and the layers, which have type of their own, open with the bleed and the size in points the page has.
 #[test]
 fn an_ai_file_with_a_missing_link_off_a_page_of_type_keeps_its_bleed_and_size() {
-    let place = "%AI5_BeginPlace\n%%FileType: 1\n[0.1 0 0 -0.1 300 80] 0 0 600 300 4 4 0\n(/no/such/folder/photo.png)`\n\
+    let place = "%AI5_BeginPlace\n%%FileType: 1\n[0.1 0 0 -0.1 -409.15 904.15] 8091.5 8241.5 8691.5 8541.5 4 4 0\n(/no/such/folder/photo.png)`\n\
          %AI26_BeginPlacedObjectPreview\n2 1 8 32 17 \x7f\x10\x10\x60\x7f\x10\x10\x60\n%AI26_EndPlacedObjectPreview\n~\n%AI5_EndPlace\n";
-    let private = compressed(ai::editing_data(180.0, 80.0, &ai::layer("Photo", place)).as_bytes());
-    for content in ["BT /F1 12 Tf 10 50 Td (Only type here) Tj ET", ""] {
-        let boxes = "/UserUnit 2 /TrimBox [10 10 190 90] /BleedBox [0 0 200 100]";
-        let loaded = load_with("photo.ai", &ai::ai_with_entries_and_content(&private, content, boxes, ""), &LoadOptions::default()).unwrap();
+    let head = format!("%AI3_TemplateBox: 100 50 100 50\n{}", ai::layer("Photo", place));
+    for content in [TEXT_ART, ""] {
+        let page = |p: PdfPage| PdfPage {
+            media: [0.0, 0.0, 220.0, 120.0],
+            bleed: Some([0.0, 0.0, 220.0, 120.0]),
+            trim: Some([10.0, 10.0, 210.0, 110.0]),
+            content: content.into(),
+            entries: format!("{} /UserUnit 2", p.entries),
+            ..p
+        };
+        let loaded = load_with("photo.ai", &half_outlined_ai_on(Some("first draft"), 0, "", &head, page), &LoadOptions::default()).unwrap();
         let warnings = &loaded.warnings;
-        assert!(loaded.editing_data && warnings.iter().any(|w| w == vectorcraft_eps::LINKED_PREVIEWS), "{warnings:?}");
-        assert_eq!(names(&loaded.doc.layers), ["Photo"], "{warnings:?}");
-        assert_eq!(loaded.doc.setup.bleed, [20.0; 4], "{warnings:?}");
-        let page = loaded.doc.artboards[0].rect;
-        assert_eq!((page.width(), page.height()), (360.0, 160.0), "{warnings:?}");
+        assert!(loaded.editing_data && warnings.iter().any(|w| w == vectorcraft_eps::LINKED_PREVIEWS), "{content}: {warnings:?}");
+        assert_eq!(names(&loaded.doc.layers), ["Photo", "Art"], "{content}: {warnings:?}");
+        assert_eq!(loaded.doc.setup.bleed, [20.0; 4], "{content}: {warnings:?}");
+        assert_eq!(loaded.doc.artboards[0].rect.size(), craft_geom::Size::new(400.0, 200.0), "{content}: {warnings:?}");
     }
 }
 
