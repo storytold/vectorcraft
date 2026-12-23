@@ -1372,15 +1372,30 @@ pub(crate) fn target_path(
 }
 
 /// [`target_path`] for an export in format `f` (Export As's OK and [`export`]): a name typed with
-/// `.svgz` for an SVG stays as typed, and [`export`] writes it compressed.
+/// `.svgz` for an SVG stays as typed, and [`export`] writes it compressed. Export As can
+/// suggest the one artboard's name as a suffix; a path supplied or edited by the user is kept.
 pub(crate) fn export_path(
     app: &mut VectorcraftApp,
     path: Option<String>,
     f: &Format,
+    suggested_artboard: Option<usize>,
     then: impl FnOnce(&mut VectorcraftApp, String) -> Result<Value, String> + 'static,
 ) -> Result<Value, String> {
     let id = f.id;
-    target_path_keeping(app, path, f.extensions.first().copied().unwrap_or_default(), move |g| id == "svg" && g.id == "svgz", then)
+    let ext = f.extensions.first().copied().unwrap_or_default();
+    let (mut name, folder) = suggested(app, ext);
+    if let Some(i) = suggested_artboard
+        && let Some(source) = app.session.active()
+        && source.doc.artboards.get(i).is_some()
+        && let Some(board) = fileio::artboard_file_names(&source.doc, &[i]).into_iter().next()
+    {
+        let stem = format!("{}-{board}", fileio::file_stem(&name));
+        // The embedded web host truncates whole file names. Leave room for the extension.
+        let suffix = format!(".{ext}");
+        let stem: String = stem.chars().take(HOST_FILE_NAME_LIMIT.saturating_sub(suffix.chars().count())).collect();
+        name = format!("{stem}{suffix}");
+    }
+    ask_path(app, Owner::Document, path, name, folder, file_types(ext), ext.to_string(), move |g| id == "svg" && g.id == "svgz", then)
 }
 
 /// [`target_path`], keeping a typed extension of a format `keeps` takes.

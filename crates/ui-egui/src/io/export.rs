@@ -126,7 +126,7 @@ fn export_with_crop(
         std::borrow::Cow::Owned(options) => Some(options),
     };
     let export = Export { f, selection, params, expanded, doc, trim_inner_lobes, crop_lobe_fallback, own_title, uid, made_at };
-    export_path(app, path, f, move |app, path| write_export(app, export, path))
+    export_path(app, path, f, None, move |app, path| write_export(app, export, path))
 }
 
 /// Runs the export command again with the snapshot from before the confirmation.
