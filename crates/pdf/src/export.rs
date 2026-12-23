@@ -35,6 +35,7 @@ mod entry;
 mod exporter;
 mod images;
 mod links;
+mod long_stroke;
 mod nodes;
 mod paint;
 mod text;

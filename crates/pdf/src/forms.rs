@@ -97,9 +97,9 @@ pub(crate) fn layer_form(s: &mut Surface, i: usize, paper: craft_geom::Rect, dra
 /// Draw `draw` as a form of its own, marked `mark`: an empty clip from the mark's first point
 /// through `rest`.
 fn marked(s: &mut Surface, mark: Mark, rest: [(f32, f32); 2], draw: impl FnOnce(&mut Surface)) {
-    let transform = s.group_transform();
+    let (transform, compositing) = (s.group_transform(), s.compositing());
     let mut sb = s.stream_builder();
-    let mut fs = Surface::stream(sb.surface());
+    let mut fs = Surface::form(sb.surface(), compositing);
     let (x, y) = mark.at();
     let mut pb = PathBuilder::new();
     pb.move_to(x, y);
