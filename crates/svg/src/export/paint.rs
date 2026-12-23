@@ -7,8 +7,8 @@ use super::{
     LinkedImage, Node, Paint, PathData, Point, Props, Rect, StrokeAlign, StrokeLayer, StrokeSpace, Writer, Written, WrittenShape, base64_encode,
     blend_css, css, fmt_num, stroke,
 };
-use vectorcraft_doc::SymbolBoxes;
 use vectorcraft_doc::symbol_overrides::dynamic_art;
+use vectorcraft_doc::{NodeKind, SymbolBoxes};
 
 /// Image `b` as SVG viewers show it: PNG, JPEG, GIF, WebP and SVG as they are, other formats (a
 /// CMYK TIFF) as PNG.
