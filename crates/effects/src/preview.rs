@@ -477,12 +477,14 @@ pub fn encloses_area(g: &BezPath) -> bool {
     false
 }
 
-/// Whether `points` lie on one line.
+/// Whether `points` lie on one line, within a billionth of its length and at most 0.002 pt, which
+/// holds the points of a line rounded to three decimals.
 fn collinear(points: &[Point]) -> bool {
     let Some(&o) = points.first() else { return true };
     let far = points.iter().map(|p| *p - o).fold(Vec2::ZERO, |f, d| if d.hypot2() > f.hypot2() { d } else { f });
     let len = far.hypot();
-    !len.is_normal() || points.iter().all(|p| far.cross(*p - o).abs() <= 1e-9 * len * len)
+    let off_line = (1e-9 * len).min(2e-3);
+    !len.is_normal() || points.iter().all(|p| far.cross(*p - o).abs() <= off_line * len)
 }
 
 /// The filled area of a clip group's clipping path in the measurement frame.
@@ -1843,6 +1845,24 @@ mod tests {
         let hidden = measured(false);
         assert!(hidden.x1 > frame.x1, "{hidden:?}");
         assert_eq!(hidden, measured(true));
+    }
+
+    /// A rectangle half a point high encloses an area at any length. A straight line encloses none at
+    /// any length, nor does a long one whose middle point is rounded to three decimals.
+    #[test]
+    fn a_thin_rectangle_encloses_an_area_as_long_as_the_infinite_canvas() {
+        for (x, rounded) in [(50.0, false), (2e6, true), (vectorcraft_doc::MAX_COORD_INFINITE, true)] {
+            let rectangle = craft_geom::shapes::rectangle(Rect::new(-x, 10.0, x, 10.5)).to_bezpath();
+            assert!(encloses_area(&rectangle), "a rectangle from {} to {x}", -x);
+            let (start, end) = (Point::new(-x, -0.6 * x), Point::new(x, 0.7 * x));
+            let third = start.lerp(end, 1.0 / 3.0);
+            let decimals = Point::new((third.x * 1e3).round() / 1e3, (third.y * 1e3).round() / 1e3);
+            let mut line = BezPath::new();
+            line.move_to(start);
+            line.line_to(if rounded { decimals } else { third });
+            line.line_to(end);
+            assert!(!encloses_area(&line), "a line from {start:?} to {end:?}");
+        }
     }
 
     /// Thin curves keep their usual bounds, and wide curves in symbols still leave area text measured by its frame.
