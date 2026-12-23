@@ -4,8 +4,8 @@ use super::region::Region;
 use super::ruby::{ruby_layout, work_limit_for_base_glyphs};
 use super::vertical::{EM_CENTER, QUARTER_TURN, align_vertically, finish_bounds};
 use super::{
-    Affine, BezPath, CharStyle, Ctx, FontDb, LayoutOptions, OtFeatures, Point, Rect, Shape, TextKind, TextLayout, TextObject, VerticalAlign,
-    keep_lone_ligature_carets,
+    Affine, BezPath, CharStyle, Ctx, FontDb, LayoutOptions, OtFeatures, PathData, Point, Rect, Shape, TextKind, TextLayout, TextObject,
+    VerticalAlign, keep_lone_ligature_carets,
 };
 
 /// Lay out a text object into text-space glyph outlines (default [`LayoutOptions`]).
@@ -85,75 +85,96 @@ pub fn fit_first_line(db: &FontDb, t: &mut TextObject) -> bool {
 /// made taller, from its bottom, by its lines' deepest descent plus 0.05 pt, when that lays out
 /// more of the source's lines and no more than it has. Horizontal type only. Whether it was.
 pub fn fit_source_lines(db: &FontDb, t: &mut TextObject, lines: usize) -> bool {
-    let TextKind::Area { frame } = &t.kind else { return false };
-    if t.vertical {
-        return false;
-    }
-    let Some(b) = frame.bounds().filter(|b| b.height() > 1e-6) else { return false };
-    let laid = layout(db, t);
-    let have = laid.lines.len();
-    if !laid.overflow || have == 0 || have >= lines {
-        return false;
-    }
-    // The deepest descent of its lines (a little more, for the rounding of the layout).
-    let Some(descent) = laid.lines.iter().map(|l| l.descent).reduce(f64::max).filter(|d| d.is_finite() && *d > 0.0) else { return false };
-    let by = (b.height() + descent + 0.05) / b.height();
-    if !(by.is_finite() && by > 1.0) {
-        return false;
-    }
-    let taller = frame.transformed(Affine::translate((0.0, b.y0)) * Affine::scale_non_uniform(1.0, by) * Affine::translate((0.0, -b.y0)));
-    let short = std::mem::replace(&mut t.kind, TextKind::Area { frame: taller });
-    let now = layout(db, t).lines.len();
-    if now > have && now <= lines {
-        return true;
-    }
-    t.kind = short;
-    false
+    lines_missing(db, t, lines).is_some_and(|laid| grow_by_descent(db, t, lines, &laid).is_some())
 }
 
-/// Area type whose source lays out `lines` lines in its frame, where fewer of them fit here even
-/// after [`fit_source_lines`] (#2769). Each line here can be a little taller than the source's (a
-/// font shown in a fallback, CJK line heights), so a paragraph's lines push the last one more than
-/// a descent past the frame's bottom, and a line that doesn't fit isn't drawn: it went missing
-/// without a sign. For importers: the frame is made taller, from its bottom, by the least that lays
-/// the source's lines out (or all of the text, when it has fewer), plus 0.05 pt for the rounding of
-/// the layout, and never so that it shows more lines than the source. Horizontal type only. Whether
-/// it was.
-pub fn fit_lines(db: &FontDb, t: &mut TextObject, lines: usize) -> bool {
-    if t.vertical || lines == 0 {
-        return false;
+/// Is `laid` without lines its source sets: fewer than `lines`, with text left over for them?
+fn misses_lines(laid: &TextLayout, lines: usize) -> bool {
+    laid.overflow && laid.lines.len() < lines
+}
+
+/// The layout of horizontal area type that shows fewer than its source's `lines` lines while text is
+/// left over. `None` for any other type.
+fn lines_missing(db: &FontDb, t: &TextObject, lines: usize) -> Option<TextLayout> {
+    let TextKind::Area { frame } = &t.kind else { return None };
+    if t.vertical {
+        return None;
     }
+    frame.bounds().filter(|b| b.height() > 1e-6 && b.height().is_finite())?;
+    let laid = layout(db, t);
+    misses_lines(&laid, lines).then_some(laid)
+}
+
+/// `frame`, whose bounds are `b`, made `height` tall from its bottom.
+fn frame_of_height(frame: &PathData, b: Rect, height: f64) -> PathData {
+    let by = height / b.height();
+    frame.transformed(Affine::translate((0.0, b.y0)) * Affine::scale_non_uniform(1.0, by) * Affine::translate((0.0, -b.y0)))
+}
+
+/// [`fit_source_lines`] for type laid out as `laid`: its layout in the taller frame, when it got one.
+/// Type that shows no line has no descent to grow by.
+fn grow_by_descent(db: &FontDb, t: &mut TextObject, lines: usize, laid: &TextLayout) -> Option<TextLayout> {
+    let TextKind::Area { frame } = &t.kind else { return None };
+    let b = frame.bounds()?;
+    // The deepest descent of its lines (a little more, for the rounding of the layout).
+    let descent = laid.lines.iter().map(|l| l.descent).reduce(f64::max).filter(|d| d.is_finite() && *d > 0.0)?;
+    let taller = frame_of_height(frame, b, b.height() + descent + 0.05);
+    let short = std::mem::replace(&mut t.kind, TextKind::Area { frame: taller });
+    let now = layout(db, t);
+    if now.lines.len() > laid.lines.len() && now.lines.len() <= lines {
+        return Some(now);
+    }
+    t.kind = short;
+    None
+}
+
+/// Area type whose source lays out `lines` lines in its frame, more than fit here. For importers:
+/// the frame is made taller as [`fit_source_lines`] makes it, and when lines are still missing, by
+/// the least that lays the source's lines out (or all of the text, when it has fewer). Each line
+/// here can be a little taller than the source's (a font shown in a fallback, CJK line heights), so
+/// the last line of a paragraph can end more than a descent past the frame's bottom (#2769). The
+/// least height gets 0.05 pt more, for the rounding of the layout, unless that shows more lines than
+/// the source; when even the least height does, only the growth by the descent stays. Type that shows
+/// no line, which [`fit_first_line`] can leave so in a frame of rows, is fitted too. Horizontal type
+/// only. Whether the frame was made taller.
+pub fn fit_lines(db: &FontDb, t: &mut TextObject, lines: usize) -> bool {
+    let Some(mut laid) = lines_missing(db, t, lines) else { return false };
+    let mut deeper = false;
+    if let Some(now) = grow_by_descent(db, t, lines, &laid) {
+        deeper = true;
+        if !misses_lines(&now, lines) {
+            return true;
+        }
+        laid = now;
+    }
+    grow_to_lines(db, t, lines, laid.lines.len()) || deeper
+}
+
+/// The search of [`fit_lines`]: the least height that lays out `lines` lines of type that shows
+/// `shown`, fewer, with text left over.
+fn grow_to_lines(db: &FontDb, t: &mut TextObject, lines: usize, shown: usize) -> bool {
     let TextKind::Area { frame } = &t.kind else { return false };
     let frame = frame.clone();
-    let Some(b) = frame.bounds().filter(|b| b.height() > 1e-6 && b.height().is_finite()) else { return false };
-    // Lines the source has but this layout doesn't, with text left over for them.
-    let fits = |t: &TextObject| {
-        let l = layout(db, t);
-        l.lines.len() >= lines || !l.overflow
-    };
-    if fits(t) {
-        return false;
-    }
-    let at = |height: f64| {
-        let by = height / b.height();
-        frame.transformed(Affine::translate((0.0, b.y0)) * Affine::scale_non_uniform(1.0, by) * Affine::translate((0.0, -b.y0)))
-    };
+    let Some(b) = frame.bounds() else { return false };
+    let at = |height: f64| TextKind::Area { frame: frame_of_height(&frame, b, height) };
     let mut probe = t.clone();
     let mut fits_at = |height: f64| {
-        probe.kind = TextKind::Area { frame: at(height) };
-        fits(&probe)
+        probe.kind = at(height);
+        !misses_lines(&layout(db, &probe), lines)
     };
-    // The line pitch a frame of `lines` lines would have, to start from.
-    let shown = layout(db, t).lines.len().max(1);
-    let pitch = (b.height() / shown as f64).max(t.runs.iter().map(|r| r.style.size).fold(0.0, f64::max)).max(1.0);
-    let (mut lo, mut hi) = (b.height(), b.height() + pitch * (lines - shown.min(lines) + 1) as f64);
-    // Doubling what is added, a few times at most: a frame narrower than a letter never fits.
+    // The line pitch of the frame as it is, to start from.
+    let pitch = (b.height() / shown.max(1) as f64).max(t.runs.iter().map(|r| r.style.size).fold(0.0, f64::max)).max(1.0);
+    let (mut lo, mut hi) = (b.height(), b.height() + pitch * (lines.saturating_sub(shown) + 1) as f64);
+    // Doubling what is added, a few times at most: a word wider than the frame can never fit.
     let mut tries = 0;
-    while !fits_at(hi) {
-        tries += 1;
+    loop {
         if tries > 6 || !hi.is_finite() {
             return false;
         }
+        if fits_at(hi) {
+            break;
+        }
+        tries += 1;
         lo = hi;
         hi = b.height() + (hi - b.height()) * 2.0;
     }
@@ -174,9 +195,9 @@ pub fn fit_lines(db: &FontDb, t: &mut TextObject, lines: usize) -> bool {
     // (with the rounding margin or without), and the frame stays as it was.
     let short = t.kind.clone();
     for height in [hi + 0.05, hi] {
-        t.kind = TextKind::Area { frame: at(height) };
-        let l = layout(db, t);
-        if (l.lines.len() >= lines || !l.overflow) && l.lines.len() <= lines {
+        t.kind = at(height);
+        let laid = layout(db, t);
+        if !misses_lines(&laid, lines) && laid.lines.len() <= lines {
             return true;
         }
     }

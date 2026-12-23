@@ -823,10 +823,7 @@ fn fit_lines_grows_the_frame_until_the_source_s_lines_fit() {
 /// showing the fourth line it keeps overset; a source that sets four gets them.
 #[test]
 fn fit_lines_never_shows_more_lines_than_the_source() {
-    let text = "one
-two
-three
-four";
+    let text = "one\ntwo\nthree\nfour";
     let tall = layout(db(), &area(text, style(12.0), Rect::new(0.0, 0.0, 200.0, 400.0), Justify::Left));
     let frame = Rect::new(0.0, 0.0, 200.0, tall.lines[0].baseline + tall.lines[0].descent + 1.0);
     let columns = |frame: Rect| {
@@ -842,6 +839,65 @@ four";
     assert!(fit_lines(db(), &mut t, 4));
     let fitted = layout(db(), &t);
     assert!(!fitted.overflow && fitted.lines.len() == 4);
+}
+
+/// #2769: the frame grows to the last line the source sets and leaves the lines after it overset,
+/// whether the growth by a descent shows none, some or all of the lines that are missing.
+#[test]
+fn fit_lines_goes_past_the_descent_and_leaves_the_source_s_overset_lines() {
+    let text = "one\ntwo\nthree\nfour\nfive";
+    let tall = layout(db(), &area(text, style(12.0), Rect::new(0.0, 0.0, 200.0, 400.0), Justify::Left));
+    let bottom = |line: usize| tall.lines[line].baseline + tall.lines[line].descent;
+    let frame = |height: f64| area(text, style(12.0), Rect::new(0.0, 0.0, 200.0, height), Justify::Left);
+    let shown = |t: &TextObject| {
+        let laid = layout(db(), t);
+        (laid.lines.len(), laid.overflow)
+    };
+    // Two of the five lines show, and a descent more shows none: the source's third is the last.
+    let mut t = frame(bottom(1) + 1.0);
+    assert_eq!(shown(&t), (2, true));
+    assert!(fit_lines(db(), &mut t, 3));
+    assert_eq!(shown(&t), (3, true));
+    // A descent more shows the third line but not the source's fourth.
+    let short = bottom(2) - tall.lines[2].descent / 2.0;
+    let mut by_descent = frame(short);
+    assert!(fit_source_lines(db(), &mut by_descent, 4));
+    assert_eq!(shown(&by_descent), (3, true));
+    let mut t = frame(short);
+    assert!(fit_lines(db(), &mut t, 4));
+    assert_eq!(shown(&t), (4, true));
+    // A descent more shows all the source sets: the frame is the one it gives.
+    let mut t = frame(short);
+    assert!(fit_lines(db(), &mut t, 3));
+    assert_eq!(t.kind, by_descent.kind);
+}
+
+/// #2769: a frame of two rows, each too short for a line, shows nothing. It is taller than a line,
+/// so `fit_first_line` leaves it, and `fit_lines` grows it until the source's lines show. A source
+/// that sets no line in it keeps it as it is.
+#[test]
+fn fit_lines_grows_a_frame_of_rows_that_shows_no_line() {
+    let mut t = area("one\ntwo", style(12.0), Rect::new(0.0, 0.0, 200.0, 20.0), Justify::Left);
+    (t.area.rows, t.area.row_gutter) = (2, Some(0.0));
+    let short = t.kind.clone();
+    assert!(layout(db(), &t).lines.is_empty());
+    assert!(!fit_first_line(db(), &mut t));
+    assert!(!fit_source_lines(db(), &mut t, 2));
+    assert!(!fit_lines(db(), &mut t, 0));
+    assert_eq!(t.kind, short);
+    assert!(fit_lines(db(), &mut t, 2));
+    let fitted = layout(db(), &t);
+    assert!(!fitted.overflow && fitted.lines.len() == 2);
+}
+
+/// Type that isn't missing lines is laid out once.
+#[test]
+fn fit_lines_lays_out_type_that_shows_its_lines_once() {
+    let text = "one\ntwo";
+    let mut t = area(text, style(12.0), Rect::new(0.0, 0.0, 200.0, 400.0), Justify::Left);
+    let before = crate::test_fonts::layouts_on_this_thread();
+    assert!(!fit_lines(db(), &mut t, 9));
+    assert_eq!(crate::test_fonts::layouts_on_this_thread() - before, 1);
 }
 
 #[test]
