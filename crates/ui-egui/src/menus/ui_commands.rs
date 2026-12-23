@@ -199,7 +199,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "prefs.agents",
         "AI Integrations",
         "",
-        "{connectAgents?: bool, allowAgentControl?: bool, controlPort?: 0–65535, readRoot?: string, writeRoot?: string, whenAppClosed?: launch|headless|error} the agent settings of Preferences › AI Integrations (agents in the open window: Let AI agents use this window, or the ArtCraft Launcher's switch with the AI-MCP flag); given keys are saved where vectorcraft-cli mcp reads them, refused from an agent's or a control client's request → {settings, status: {port, launchFlags, error}, allowed, mcpFlag}; an error in the web build and in a run without preferences",
+        "{connectAgents?: bool, allowAgentControl?: bool, controlPort?: 0–65535, readRoot?: string, writeRoot?: string, whenAppClosed?: launch|headless|error} the agent settings of Preferences › AI Integrations (agents in the open window: Let AI agents use this window, or the ArtCraft Launcher's switch with the AI-MCP flag); given keys are saved where vectorcraft-cli mcp reads them, refused from an agent's or a control client's request → {settings, status: {port, starting?: true while the connection starts, launchFlags, error}, allowed, mcpFlag}; an error in the web build and in a run without preferences",
     ),
     ("edit.keyboardShortcuts", "Keyboard Shortcuts…", "Cmd+Alt+Shift+K", "{}"),
     (
@@ -674,7 +674,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "window.toolbarCompact",
         "Compact Tools",
         "",
-        "{on?: bool} use smaller tool cells and a narrower main Tools panel (true), restore its regular spacing (false), or toggle (omitted or null); the choice starts off and is kept with the workspace, independently of one/two columns and Basic/Advanced or edited tools. Tool icons and footer controls keep their size; tool flyouts, torn-off groups and named custom toolbars keep their spacing. A value other than true, false or null is an error and changes nothing; returns the new state",
+        "{on?: bool} use smaller tool cells and a narrower main Tools panel (true), restore its regular spacing (false), or toggle (omitted or null); the choice starts off and is kept with the workspace, independently of one/two columns and Basic/Advanced or edited tools. Tool icons and footer controls keep their size; tool flyouts, torn-off groups and named custom toolbars keep their spacing. With a larger Tool Icon Size (the preference `toolIconSize`) the compact cells grow with the icons and stay smaller than the regular cells of that size, and an icon can be up to two points smaller in them. A value other than true, false or null is an error and changes nothing; returns the new state",
     ),
     (
         "window.floatTools",

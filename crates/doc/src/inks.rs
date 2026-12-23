@@ -321,11 +321,11 @@ mod tests {
     use craft_geom::Affine;
     use vectorcraft_color::{Freeform, FreeformPoint, GradientKind, GradientStop, Swatch, SwatchGroup};
 
-    /// A document with spot swatch `Gold` and process swatch `Teal`.
+    /// A document with spot swatch `Gold` and process swatch `Teal`, before the default `Teal`.
     fn gold_doc() -> Document {
         let mut d = Document::new(100.0, 100.0);
         d.swatches.push(Swatch { name: "Gold".into(), paint: Paint::solid(Color::cmyk(0.0, 0.2, 0.8, 0.1)), global: true, spot: true });
-        d.swatches.push(Swatch { name: "Teal".into(), paint: Paint::solid(Color::cmyk(0.8, 0.0, 0.3, 0.0)), global: true, spot: false });
+        d.swatches.insert(0, Swatch { name: "Teal".into(), paint: Paint::solid(Color::cmyk(0.8, 0.0, 0.3, 0.0)), global: true, spot: false });
         d
     }
 
@@ -452,14 +452,14 @@ mod tests {
         assert_eq!(spot_color(&d, "Cyan"), None);
         assert_eq!(spot_plates(&d), ["Gold"]);
         // A gradient from it to another spot ink mixes evenly: a DeviceN shading can't hold a spot
-        // ink of that name.
-        d.swatches.push(Swatch { name: "Azure".into(), paint: Paint::solid(blue), global: true, spot: true });
+        // ink of that name. No default swatch is named `Harbor`; the first swatch of a name is used.
+        d.swatches.push(Swatch { name: "Harbor".into(), paint: Paint::solid(blue), global: true, spot: true });
         let to_gold = |name: &str| {
             let linked = |color, name: &str, at| GradientStop { swatch: Some(name.into()), ..GradientStop::new(at, color) };
             Gradient::new(GradientKind::Linear, vec![linked(blue, name, 0.0), linked(Color::cmyk(0.0, 0.2, 0.8, 0.1), "Gold", 1.0)])
         };
         assert_eq!(shown_gradient(&d, &to_gold("Cyan")), None);
-        assert!(shown_gradient(&d, &to_gold("Azure")).is_some(), "the same color under another name overprints");
+        assert!(shown_gradient(&d, &to_gold("Harbor")).is_some(), "the same color under another name overprints");
     }
 
     #[test]
