@@ -2227,6 +2227,12 @@ gradient commands with a fill or stroke `item`, which is a row of the group's ow
 same way. `paint.setFill`, `paint.setStroke` and the recolor commands given the Axes group store the line rows, as
 described below. The Appearance panel and `appearance.setActiveItem` read the selected group's own rows.
 
+The opacity masks in a graph's copies of its marker and column designs follow the copies when the graph, or an object
+around it, is moved, turned, scaled, warped with Free Distort, put in an envelope or reshaped by a geometry effect,
+whether the masks are linked or not, and unlinked ones stay unlinked. As with any linked mask, art keeps its shape
+under a geometry effect that one of these masks can't take with it, such as Warp on an image. A copy changed
+on its own, or in an ungrouped graph, leaves an unlinked mask in place. This rule is VectorCraft's own.
+
 When a graph is drawn again (a change to its data, its type, or its column or marker designs), it draws the art of a
 column or marker design in a series again from the design, and an edit made to that art is lost. The art is any object
 inside a series group other than a path directly in it, a legend swatch's included, whether given by id, selected, or
@@ -7089,10 +7095,17 @@ object's opacity and opacity mask scale how much it knocks out. `transparency.to
 `transparency.togglePageIsolatedBlending` (`{value?}`) treat the whole page as a knockout or isolated group; they are
 saved with the document and undoable, and `transparency.info` reports them. PDF writes a knockout group as a PDF
 knockout group, which PDF import reads back as one. Where an element knocks out less than the area it paints
-(`knockoutShape: true` with opacity or a mask, or translucent paint), PDF draws each element through one soft mask of
-the overlapping elements above it, as SVG does for every knockout group of translucent art. A group whose masks would
-hold more than 65,536 objects (PDF) or shapes (SVG), or that has more than 2,048 elements, is written as a PDF knockout
-group or a plain SVG group instead, and the export reports a warning.
+(`knockoutShape: true` with opacity or a mask, or translucent paint), PDF draws an element through one soft mask when an element that overlaps
+it from above has its own opacity or opacity mask, or blends with or overprints the art below it. The mask holds the
+overlapping elements above. An element whose opacity and mask define its knockout shape, or that has neither, needs no
+mask below it unless it blends or overprints. Under an element with a partly transparent knockout shape that blends with
+or overprints the art below it, or whose opacity mask has a brushed stroke or too many objects, the PDF hides too much of
+that art, and the export reports a warning. In a CMYK document the groups inside these masks and inside opacity masks
+blend in RGB, as the masks do on screen, unless the page draws an identical group. SVG draws each element of a knockout
+group of translucent art that has overlapping elements above it through one mask of them. A group whose masks would hold
+more than 65,536 objects (PDF) or shapes (SVG), or that has more than 2,048 elements, is written as a PDF knockout group
+or a plain SVG group instead, and the export reports a warning. In PDF, the masks of the knockout groups inside the art
+that a group's masks draw count toward that group's 65,536 objects.
 
 Groups are not isolated unless Isolate Blending is on: a blend mode inside a group with opacity, a blend mode, an
 opacity mask, knockout or a clip reaches the art below the group, on screen and in PDF (a knockout group's elements
@@ -8367,6 +8380,9 @@ already walks Image Trace. Short agent entry points:
   brush art keeps that order around one editable compound shape. Interleaved paint is refused before
   any artwork, selection or history changes because preserving it would require splitting the editable
   shape. Hidden and unpainted rows do not affect this order check.
+  A linked opacity mask in the art of a brush follows the art along the path. An image, type or symbol
+  instance in the mask's art can't bend: it is moved, turned and scaled as the art at its center is.
+  So is an envelope, blend, Repeat or Intertwine object there, and the strokes in it scale with it.
   A target that names a brush missing from the document library is refused before any artwork,
   selection or undo history changes; the error names the missing brush. Hidden objects stay hidden
   after expansion. Object transparency and the opacity mask apply once to the whole replacement group.
@@ -13635,10 +13651,12 @@ turned box, so after a rotation they start from the corners the canvas shows.
 
 After the warp, each warped object's bounding box stands at the angle the warp turns the object's own x axis to at
 the object's center, as measured before the warp. This covers the objects inside a warped group, compound path or clip
-group, each at its own center, and the art of a linked opacity mask; an unlinked mask's art keeps its angle. A warp
+group, each at its own center, and the art of a linked opacity mask; an unlinked mask's art keeps its angle, except
+in a graph's copies of its marker and column designs, whose unlinked masks are warped with the graph. A warp
 that mirrors the object keeps the angle nearer the old one, and an object whose x axis the warp collapses keeps its
-angle. `object.resetBoundingBox` squares the boxes to the page again. Corners that equal the corners of the box being
-warped (`from`, or the selection's bounds) change nothing and add no undo step. This angle rule is VectorCraft's own.
+angle. `object.resetBoundingBox` squares the boxes to the page again, except those in the art of an unlinked mask, a
+design copy's included. Corners that equal the corners of the box being warped (`from`, or the selection's bounds)
+change nothing and add no undo step. This angle rule is VectorCraft's own.
 
 ```json
 {"name":"run_command","arguments":{"command":"object.distort","params":{"from":[-100,0,0,100],"angle":90,"corners":[[0,100],[0,0],[120,-20],[100,100]]}}}
@@ -14847,7 +14865,8 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
 - `snapToPointTolerance` (1–8 px, 2 by default): with View › Snap to Point on and Smart Guides off (desktop app), the
   point a selection is dragged by, a drawn point and a transform tool's reference point land on an anchor or a ruler
   guide that near. A dragged selection, a drawn point and a dragged reference point show none of the Smart Guides labels
-  or lines. A clicked reference point also lands on an object's center, and hovering shows what a click lands on.
+  or lines. A clicked reference point also lands on an object's center and on the corners of an image, placed file, text
+  object or symbol instance, and hovering shows what a click lands on.
 - `moveLockedWithArtboard`: `artboard.move {moveArt: true}`, the Artboard tool and `artboard.rearrange` move locked and
   hidden art, and art that is also on a locked artboard, with the artboard too, and `artboard.setProps {scaleArt: true}`
   scales it too; off (the default) it stays where it is. `artboard.duplicate`, `artboard.copy` and `artboard.cut` copy or
@@ -15462,8 +15481,10 @@ anchors, the shape tools' start and dragged corner or radius (`rectangle`,
 `roundedRectangle`, `ellipse`, `polygon`, `star`, `lineSegment`, `arc`, `spiral`, `rectangularGrid`, `polarGrid`), the
 Three-Point Arc tool's ends and third point, the Type tool's click and frame, and a new artboard's corners. The Pencil ignores Smart Guides and Snap to Point and
 shows no Smart Guides: its strokes and straight lines follow the hand (Snap to Pixel still moves
-their ends, and Snap to Grid a straight line's; a freehand stroke keeps its ends off the grid). The point lands on another object's anchor, centre or
-path ("anchor", "center", "path"), else lines up with the anchors, edges and centres of the art and the artboards (a
+their ends, and Snap to Grid a straight line's; a freehand stroke keeps its ends off the grid). The point lands on another object's anchor or centre,
+or on a corner of a turned image, placed file, text object or symbol instance ("anchor", "center", "corner"), else
+where paths cross ("intersect") or a drawn segment touches one ("tangent", "perpendicular"), else on the point halfway
+along a path segment or along a side of such a turned box ("midpoint"), else anywhere on a path ("path"), else lines up with the anchors, edges and centres of the art and the artboards (a
 line from the target and "align"); the Pen's lands on the path being drawn too, so a click on its first anchor closes
 it exactly. With `mods.shift` the point keeps to its 45° step from the anchor before it (from `constrainAngle`; a box
 dragged keeps its corner on a diagonal) and slides along that way into line with the nearest target. A `move` event
@@ -15584,6 +15605,16 @@ Guides off, this drag leaves a 70 × 50 and a 90 × 50 copy and the 110 × 70 re
   highlight. `document.setup` ignores this key and adds a `warnings` entry that names `prefs.set` to its reply. A file
   saved with the key in its Document Setup still opens and keeps the value it was saved with, and the preference
   decides whether that file shows the highlight.
+- `invertTextSelection` (off by default, VectorCraft's own): Preferences › Type › Invert Colors Under Selected Text. On,
+  text selected with a Type tool is highlighted by inverting the colors under it, with a light line and dark halo in
+  the theme's overlay colors around it. Off, a blue tint marks the selection. The desktop app inverts in windows
+  drawn with wgpu, and the browser app on WebGPU and WebGL2. A window with an sRGB surface or drawn with the OpenGL
+  renderer keeps the tint. A selection with too many separate or overlapping parts to invert in one frame also keeps
+  the tint. In a window that cannot invert colors, the Preferences row stays enabled while the setting is on so you
+  can turn it off. The row dims when the setting is off. Where no window can invert colors, `prefs.set` stores the
+  value and warns when set to true, `prefs.list` adds a warning to the row while the setting is on, and `prefs.import`
+  warns when the file turns it on.
+  In Preferences, `ui.dialog.set` refuses `true` and `"true"` for this field when the window cannot invert colors and still accepts `false` and `"false"`.
 
 ```json
 {"name":"run_command","arguments":{"command":"prefs.set","params":{"values":{"typeSizeIncrement":4,"trackingIncrement":50}}}}
@@ -15876,7 +15907,8 @@ holds every preference `prefs.list` lists and the `eyedropper`, `perspectiveWidg
 `recoveryFolder`, `templatesFolder`) and saved presets. An export over 1 MB, the most `prefs.import` reads, is an error and writes nothing.
 `prefs.import {path | data}` applies such a file and replies `{imported}`, the number of preferences it
 set. The reply also has `warnings?: [string]` when the file sets `regularWidthTabTitles` to true on a build without
-the condensed tab-title face. It checks every value first, as `prefs.set` does: a file over 1 MB, malformed JSON,
+the condensed tab-title face, or `invertTextSelection` to true without a window that can invert the colors under
+selected text. It checks every value first, as `prefs.set` does: a file over 1 MB, malformed JSON,
 another `format`, a newer `version`, an empty `prefs`, an unknown preference, a value of the wrong type or out of range, or a folder preference
 is an error, and nothing changes. For `scratchPrimary` and `scratchSecondary` only a folder is an error: an empty
 value and the choices `Startup` and `None` are read. A preference an earlier version had
@@ -22220,7 +22252,10 @@ plug-in, and its `warnings` name the plug-in of each object whose plug-in is mis
 changed, and say so once for objects with damaged fields. `plugin.run` of a generator is an error
 that names `plugin.generate`. In the app, Object › Plug-ins lists the generators with the filters (`plugin.dialog {id}`
 opens the `pluginGenerate` dialog for one with parameters), and Object › Plug-ins › Edit Generated Art…
-(`ui.editGeneratedArt {id?}`) opens that dialog with a selected object's parameters. A panel plug-in has a panel in
+(`ui.editGeneratedArt {id?}`) opens that dialog with a selected object's parameters. When another version of the
+plug-in is installed while that dialog or a tool plug-in's options dialog (`pluginTool`) is open, OK keeps the values the
+new manifest still takes, brought into its ranges, and gives the default to a parameter whose value it doesn't. For a
+parameter the Edit Generated Art… dialog has no row for, that value is the one the object was drawn with. A panel plug-in has a panel in
 the desktop app (Window › Plug-ins, `window.pluginPanel {id}`); `plugin.panelEvent {id, event, values?, artboard?}` hands it an
 event as its panel does (`{type: "open"}`, `{type: "click", target}`, `{type: "change", target, value}`, `{type:
 "file", target, name, dataBase64}`, or `{type: "selection"}` or `{type: "document"}` to a panel explicitly subscribed to that event) and runs the commands it answers
@@ -22238,8 +22273,12 @@ representable whole numbers. The host validates the controls before accepting th
 The slider sends its `change` only when the edit commits, through the same transaction as other panel controls;
 number-only rows retain their behavior. A panel that requires sliders declares `api: 6` so older hosts refuse it.
 See [Panel controls](plugins.md#panels) for the bounds and typing policy. No new permission or command authority is
-granted by the slider.
-A failing plug-in of another kind
+granted by the slider. A tool plug-in, whose manifest declares `api: 8`
+([plug-ins](plugins.md#tools)), adds the tool its `plugin.list` entry names in `tool`, `plugin.<id>`, which
+`ui.tool.list` lists in its last group: `select_tool` chooses it, `tool.setOption {key: "params", value: {…}}` sets its
+parameters, keeping the ones not named, and `pointer_gesture` draws with it. What a gesture draws is one undo step
+named after the plug-in. A gesture whose plug-in fails leaves the document as it was, and the status bar says why
+(headless, a `status` in the reply's `requests` does). A failing plug-in of another kind
 returns an error and leaves the document as it was (an export writes
 no file, and an import opens no document). A filter whose manifest asks for a heavy budget (minutes rather than a minute, `budget: "heavy"` in its
 `plugin.inspect {path | dataBase64}` entry) needs a person's approval, and `plugin.install` refuses `allowHeavy: true`
@@ -24056,7 +24095,11 @@ Tools:
   `bezier` or `arc`; E cycles it. Shift steps the length by the keyboard increment.
 - **Measure & Inspect tool** (`measureInspect`): a drag measures distance, angle and offsets, as the Measure tool does
   (`tool.options` reports the last one); hovering a path reads it, as `addon.pathtools.inspect` does. Nothing goes into
-  the document. With Snap to Glyph, Smart Guides and Alignment Guides on, and Snap to Grid and Snap to Pixel off, both ends
+  the document. With Smart Guides on, both ends of either tool's drag land on the art's anchors, the midpoints of its
+  path segments, and the corners and side midpoints of turned images, placed files, text objects and symbol instances.
+  They do not while Snap to Pixel applies to drawing (`view.snapToPixel.options`), or with Snap to Grid on and
+  `preferSnapTargetsOverGrid` off.
+  With Snap to Glyph, Smart Guides and Alignment Guides on, and Snap to Grid and Snap to Pixel off, both ends
   of either tool's drag land within the snapping tolerance on the guides of live type, except Anchor Point, and the guide
   shows during the drag. With Preferences › Smart Guides › Measure & Inspect › Show Curve Normals enabled
   (`prefs.set` key `measureCurveNormals`), hold Shift over a curve to draw normals at equal Bézier parameter intervals,
