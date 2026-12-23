@@ -10975,7 +10975,7 @@ locked objects in `ids` or directly in the layers and sublayers that stand for t
 other object is flattened as a whole:
 `textToOutlines` and `strokesToOutlines` can also outline hidden and locked art inside it, `preserveOverprints: false`
 clears the overprints of that art too, and when regions or an image replace the object, its locked art goes with it. So
-does its hidden art, unless the object is replaced as part of a layer.
+does its hidden art, unless the object is in a layer that is flattened as one object.
 When `textToOutlines` places the copies of a Repeat, art in different layers stays in its layers, but for art that blends
 in a mode other than Normal, or has a shadow or outer glow that does: it is flattened with the art it overlaps in lower
 layers, in the upper layer, when those layers print, show and are templates alike.
