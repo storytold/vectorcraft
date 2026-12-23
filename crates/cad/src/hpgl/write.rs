@@ -734,7 +734,7 @@ impl<'a> Walk<'a> {
         // A clipping mask can cut away all of the art in a box that shows through the mask's box.
         let cut = unsure || !self.clips.is_empty();
         if !unsure {
-            self.effects_warning(n);
+            self.note_raster_effects(n, true);
         }
         let before = self.runs.len();
         self.art(n, cut);
@@ -744,7 +744,7 @@ impl<'a> Walk<'a> {
             self.warn(MASKS);
         }
         if unsure && plotted {
-            self.effects_warning(n);
+            self.note_raster_effects(n, true);
         }
     }
 
@@ -884,30 +884,31 @@ impl<'a> Walk<'a> {
         vectorcraft_effects::raster_effects_draw(self.doc, n, drawn, left, &mut |path, st, left| self.brushes.art_along(self.doc, path, st, left))
     }
 
-    /// The warning about the raster effects of `n`, which are left out.
-    fn effects_warning(&mut self, n: &Node) {
-        // Asked until the first warning: it can take the art of brushes.
-        if !self.warned(RASTER_FX) && self.raster_effects_draw(n) {
+    /// Warn when raster effects of `n` that draw are left out, `drawn` saying whether its art draws
+    /// ([`vectorcraft_effects::raster_effects_draw`]). Asked until the first warning: it can take the
+    /// art of brushes.
+    fn note_raster_effects(&mut self, n: &Node, drawn: bool) {
+        if !self.warned(RASTER_FX)
+            && vectorcraft_effects::raster_effects_draw(self.doc, n, drawn, &mut self.look_left, &mut |path, st, left| {
+                self.brushes.art_along(self.doc, path, st, left)
+            })
+        {
             self.warn(RASTER_FX);
         }
-    }
-
-    /// Do the raster effects of `n` or of its fills and strokes draw anything?
-    fn raster_effects_draw(&mut self, n: &Node) -> bool {
-        vectorcraft_effects::raster_effects_draw(self.doc, n, true, &mut self.look_left, &mut |path, st, left| {
-            self.brushes.art_along(self.doc, path, st, left)
-        })
     }
 
     /// Does the art of `n`, which lies off the plotted region, draw a line on the region asked for past
     /// the plotter's range? The box of `n` can touch that region where nothing is drawn: fills and
     /// strokes can paint nothing, and [`Walk::type_reaches`] measures an object that holds type by a
     /// box that can be larger than its glyphs. So the art itself is walked, and [`Walk::add`] warns of
-    /// a line that crosses. The plot draws none of this art: the walk keeps no lines and no warnings,
-    /// and spends limits of its own. Art that a limit keeps it from walking counts as crossing.
+    /// a line that crosses. The plot draws none of this art, so the walk keeps no lines. When no line
+    /// crosses, the plot takes the walk's warnings of what shows without one: images, inline graphics
+    /// and the raster effects that draw where the art does not. The walk spends limits of its own. Art
+    /// that a limit keeps it from walking counts as crossing.
     fn art_past_range(&mut self, n: &Node) -> bool {
         if self.range_walking {
             // Inside such a walk, the art gives its warnings to that walk.
+            self.note_raster_effects(n, false);
             self.art(n, true);
             return false;
         }
@@ -915,12 +916,20 @@ impl<'a> Walk<'a> {
         self.swap_spent();
         let kept = std::mem::take(&mut self.warnings);
         let drawn = self.runs.len();
+        self.note_raster_effects(n, false);
         self.art(n, true);
         self.runs.truncate(drawn);
         let walked = std::mem::replace(&mut self.warnings, kept);
         self.swap_spent();
         self.range_walking = false;
-        walked.iter().any(|w| [OUT_OF_RANGE, TOO_MANY_POINTS, TOO_DEEP, LIVE_LEFT_OUT, SYMBOLS_LEFT_OUT].contains(&w.as_str()))
+        let warned = |w: &str| walked.iter().any(|walked| walked == w);
+        let crosses = [OUT_OF_RANGE, TOO_MANY_POINTS, TOO_DEEP, LIVE_LEFT_OUT, SYMBOLS_LEFT_OUT].into_iter().any(warned);
+        if !crosses {
+            for w in [IMAGES, INLINE_GRAPHICS, RASTER_FX].into_iter().filter(|w| warned(w)) {
+                self.warn(w);
+            }
+        }
+        crosses
     }
 
     /// Exchange what the plot has spent of its limits with [`Walk::range_walks`].
