@@ -37,8 +37,10 @@ struct Window {
     title: Option<String>,
     /// The window its builder names as its owner, which Windows keeps it above.
     owner: Option<ViewportId>,
-    /// The window level its builder gives it.
+    /// The level it stands at: the one its builder last changed to or a later `WindowLevel` command set.
     level: Option<egui::WindowLevel>,
+    /// The level its builder last gave it, which sets `level` only when it changes, as egui's `ViewportBuilder::patch` does.
+    built_level: Option<egui::WindowLevel>,
     /// Whether the OS reports the window minimized.
     minimized: bool,
     /// How many `Focus` commands the window was sent.
@@ -98,6 +100,7 @@ impl Host {
                         window.visible = *visible;
                         window.hides += usize::from(!*visible);
                     }
+                    ViewportCommand::WindowLevel(level) => window.level = Some(*level),
                     ViewportCommand::Focus => window.focus_requests += 1,
                     _ => {}
                 }
@@ -125,6 +128,7 @@ impl Host {
                 title: builder.title.clone(),
                 owner: builder.owner,
                 level: builder.window_level,
+                built_level: builder.window_level,
                 minimized: false,
                 focus_requests: 0,
                 frames: 0,
@@ -139,7 +143,10 @@ impl Host {
             window.resizable = builder.resizable;
             window.title = builder.title.clone().or(window.title.take());
             window.owner = builder.owner;
-            window.level = builder.window_level;
+            if builder.window_level.is_some() && builder.window_level != window.built_level {
+                window.level = builder.window_level;
+                window.built_level = builder.window_level;
+            }
             egui::RawInput {
                 viewport_id: id,
                 viewports,
@@ -998,6 +1005,20 @@ fn a_floating_toolbar_stays_above_the_main_window_on_windows_when_another_app_ta
     h.host.borrow_mut().focus = ViewportId::from_hash_of("another app");
     h.frames(12);
     assert_eq!(standing(&h), above_main, "the toolbar's window stays above the main window while another app has the focus");
+}
+
+/// The stand-in window system keeps the level a `WindowLevel` command gave a window while its builder's level stays the
+/// same, so a test sees a window raised above every app's windows.
+#[test]
+fn the_stand_in_window_system_keeps_the_level_a_command_gave_a_window() {
+    let mut h = Harness::new();
+    craft::ui::testing::windows::set_os(&h.ctx, craft::host::target::Os::Windows);
+    let viewport = h.float("swatches");
+    let level = |h: &Harness| h.host.borrow().windows[&viewport].level;
+    assert_eq!(level(&h), Some(egui::WindowLevel::Normal), "the window opens at its builder's level");
+    h.ctx.send_viewport_cmd_to(viewport, ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
+    h.frames(3);
+    assert_eq!(level(&h), Some(egui::WindowLevel::AlwaysOnTop), "the command's level stays while the builder's does not change");
 }
 
 #[test]
