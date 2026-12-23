@@ -587,12 +587,11 @@ impl Scratch {
                 let effect_scale = effects::effect_reach(self.placed_xf);
                 let in_file = art_in_file(n, self.placed_xf, effect_scale);
                 let mut art = instance_group_as_drawn(&self.doc, in_file.as_ref().unwrap_or(n));
-                let mut in_masks = 0;
+                let mut count = art.as_ref().map_or(0, |art| art.count_with_masks() as u64);
                 if in_file.is_some()
                     && let Some(group) = &mut art
                 {
-                    // The count below takes the art of the masks from the budget with the rest, or the
-                    // objects made for the masks where effects take many of them away again.
+                    // Taken from the budget with the rest of the art below.
                     let mut left = self.symbol_nodes_left;
                     // The instance's own mask is drawn already.
                     let own_mask = group.extras_mut().mask.take();
@@ -604,10 +603,9 @@ impl Scratch {
                         self.live_refused |= self.report(n, output, EngineError::Other(TOO_MANY_MASK_OBJECTS.into()));
                         return n.clone();
                     }
-                    in_masks = self.symbol_nodes_left - left;
+                    count = count.saturating_add(self.symbol_nodes_left - left);
                 }
-                let mut made = art.filter(|art| {
-                    let count = in_masks.max(art.count_with_masks() as u64);
+                let mut made = art.filter(|_| {
                     let fits = count <= self.symbol_nodes_left;
                     self.symbol_nodes_left = self.symbol_nodes_left.saturating_sub(count);
                     fits
@@ -2724,7 +2722,8 @@ mod tests {
     }
 
     /// The mask in the art of a placed file's symbol makes 60 copies that a Pathfinder effect unites.
-    /// The copies come out of the object limit, though the art that is left has few objects.
+    /// The copies come out of the object limit with the 60 other objects of the art, though the mask
+    /// that is left has few objects.
     #[test]
     fn objects_a_mask_in_symbol_art_makes_and_loses_count() {
         use crate::tests_links::{Folder, place, session, write};
@@ -2739,6 +2738,8 @@ mod tests {
         united.appearance.effects.push(Effect { id: "pathfinder.add".into(), params: json!({}), visible: true });
         let mut art = black_square(&mut source, Rect::new(0.0, 0.0, 12.0, 12.0));
         art.extras_mut().mask = Some(Box::new(OpacityMask::new(united, true)));
+        let plain = (0..60).map(|_| Arc::new(black_square(&mut source, Rect::new(0.0, 0.0, 12.0, 12.0)))).collect::<Vec<_>>();
+        let art = Node::group(source.alloc_id(), plain.into_iter().chain([Arc::new(art)]).collect());
         source.symbols.push(Symbol { name: "Masked".into(), art: Arc::new(art), dynamic: false });
         let art = instance(&mut source, "Masked");
         source.insert(Some(source.layers[0].id), 0, art).unwrap();
@@ -2757,9 +2758,9 @@ mod tests {
         let plain = sc.plain(&n);
 
         assert!(!sc.live_refused && sc.outline_error.is_none());
-        assert!(plain.count_with_masks() < 30, "the copies are united: {} objects", plain.count_with_masks());
+        assert!(plain.count_with_masks() < 90, "the copies are united: {} objects", plain.count_with_masks());
         let used = budget - sc.symbol_nodes_left;
-        assert!(used >= 60, "{used} objects taken from the limit");
+        assert!(used >= 120, "{used} objects taken from the limit");
     }
 
     /// A placed file has a small opacity mask on the left page and one past the object limit on the
