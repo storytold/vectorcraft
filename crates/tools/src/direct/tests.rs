@@ -3694,9 +3694,11 @@ fn dragged_anchors_snap_to_points_segments_and_smart_guides() {
     // B's top-left corner, pressed 1 pt off, onto A's bottom-right one.
     let (v, labels) = drag(&mut t, &c, (301.0, 301.0), (203.0, 199.0), none);
     assert_eq!((v, labels), (json!({"dx": -100.0, "dy": -100.0}), vec!["anchor".to_string()]));
-    // Onto A's right side.
-    let (v, labels) = drag(&mut t, &c, (300.0, 300.0), (203.0, 150.0), none);
-    assert_eq!((v, labels), (json!({"dx": -100.0, "dy": -150.0}), vec!["path".to_string()]));
+    // Onto A's right side, and onto the middle of that side.
+    let (v, labels) = drag(&mut t, &c, (300.0, 300.0), (203.0, 130.0), none);
+    assert_eq!((v, labels), (json!({"dx": -100.0, "dy": -170.0}), vec!["path".to_string()]));
+    let (v, labels) = drag(&mut t, &c, (300.0, 300.0), (202.0, 152.0), none);
+    assert_eq!((v, labels), (json!({"dx": -100.0, "dy": -150.0}), vec!["midpoint".to_string()]));
     // In line with B's own bottom-left corner, which stays put.
     let (v, labels) = drag(&mut t, &c, (300.0, 300.0), (303.0, 330.0), none);
     assert_eq!((v, labels), (json!({"dx": 0.0, "dy": 30.0}), vec!["align".to_string()]));
@@ -4555,17 +4557,29 @@ fn a_press_on_a_dynamic_instance_passes_over_guides_while_they_cannot_be_picked(
     assert_eq!(down(&d, false, 305.0, 305.0), part(json!([0])), "guides off: the square beneath");
     assert_eq!(down(&d, true, 305.0, 305.0), part(json!([1])), "guides on: the guide");
     // A guide gives a clip group no clip region, so nothing in the group is hit away from its edge,
-    // as outside symbols. With guides off a press on its edge picks the instance whole.
+    // as outside symbols. With guides off the instance shows nothing, so a press on its edge misses.
     let clip = Rect::new(0.0, 0.0, 20.0, 20.0);
     let masked =
         Node::new(NodeId(0), NodeKind::Group { children: vec![square(clip, true), square(Rect::new(-10.0, -10.0, 30.0, 30.0), false)], clip: true });
     d.symbols[0].art = Arc::new(masked);
-    assert_eq!(
-        down(&d, false, 319.0, 310.0),
-        vec![Action::Exec("select.set".into(), json!({"ids": [id.0]}))],
-        "guides off: the clipping path's edge"
-    );
+    assert_eq!(down(&d, false, 319.0, 310.0), vec![], "guides off: the clipping path's edge");
     assert_eq!(down(&d, true, 319.0, 310.0), part(json!([0])), "guides on: the clipping path's edge");
+    // Outside symbols the same press picks the guide, also when its layer holds other art.
+    let group = |d: &mut vectorcraft_doc::Document| {
+        let mut path = |r: Rect, is_guide: bool| {
+            let mut n = Arc::unwrap_or_clone(square(r, is_guide));
+            n.id = d.alloc_id();
+            Arc::new(n)
+        };
+        let (clip, under) = (path(Rect::new(100.0, 100.0, 120.0, 120.0), true), path(Rect::new(90.0, 90.0, 130.0, 130.0), false));
+        let picked = clip.id;
+        let id = d.alloc_id();
+        d.insert(Some(l), usize::MAX, Node::new(id, NodeKind::Group { children: vec![clip, under], clip: true })).unwrap();
+        picked
+    };
+    let guide = group(&mut d);
+    assert_eq!(down(&d, false, 120.0, 107.0), vec![], "guides off: the guide that clips a group");
+    assert!(format!("{:?}", down(&d, true, 120.0, 107.0)).contains(&format!("Number({})", guide.0)), "guides on: the guide that clips a group");
 }
 
 /// In a dynamic symbol's art, a Direct Selection press on the outline of a clip group's clipping
