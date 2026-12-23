@@ -451,10 +451,10 @@ impl Node {
         })
     }
 
-    /// Geometric bounds (no stroke), recursively. Clip groups are bounded by their clip path. A
-    /// symbol instance is measured as its transform applied to the 20 × 20 square around the origin
-    /// that symbols made in the app keep their art in ([`Node::geometric_bounds_with`] measures
-    /// its art).
+    /// Geometric bounds (no stroke), recursively. Clip groups are bounded by the shapes their
+    /// clipping path clips to ([`Node::clip_box`]). A symbol instance is measured as its transform
+    /// applied to the 20 × 20 square around the origin that symbols made in the app keep their art
+    /// in ([`Node::geometric_bounds_with`] measures its art).
     pub fn geometric_bounds(&self) -> Option<Rect> {
         self.geometric(None)
     }
@@ -661,25 +661,37 @@ impl Node {
         Some(appearance.stroked_bounds(b, || self.stroke_path().unwrap_or_default()))
     }
 
-    /// The geometric box of the art this object clips as the clipping path of a clip group: its
-    /// geometric box, or for a group that clips by its members' overlap
+    /// The geometric box of the art this object clips as the clipping path of a clip group: the
+    /// union of the geometric boxes of the objects that shape the region ([`Node::clip_shapes`]),
+    /// or for a group that clips by its members' overlap
     /// ([`crate::NodeExtras::clip_intersect`]) the box of the region where its visible members
     /// overlap, measured when the engine has registered how ([`crate::hit::set_clip_region`]), else
-    /// the box all of its visible members' boxes share; `None` when they share none.
-    pub(crate) fn clip_box(&self, symbols: Option<&SymbolBoxes>) -> Option<Rect> {
-        if !matches!(self.kind, NodeKind::Group { clip: false, .. }) || !self.extras().clip_intersect {
-            return self.geometric(symbols);
+    /// the box all of its visible members' boxes share. Symbol instances, guides and the hidden
+    /// members of a group add nothing. `None` when no object shapes the region or the members share
+    /// no box: the clipped art is then hidden.
+    pub fn clip_box(&self, symbols: Option<&SymbolBoxes>) -> Option<Rect> {
+        let measure = |n: &Node| n.geometric(symbols);
+        match &self.kind {
+            NodeKind::Group { children, clip: true } => return children.first()?.clip_box(symbols),
+            NodeKind::Group { clip: false, .. } if self.extras().clip_intersect => {}
+            _ => return self.clip_shapes_box(&measure),
         }
         if let Some(measured) = crate::hit::overlap_clip_box(self) {
             return measured;
         }
-        let mut boxes = self.children()?.iter().filter(|c| c.visible).map(|c| c.geometric(symbols));
+        let mut boxes = self.children()?.iter().filter(|c| c.visible).map(|c| c.clip_shapes_box(&measure));
         let first = boxes.next()??;
         boxes.try_fold(first, |acc, b| {
             let b = b?;
             let shared = Rect::new(acc.x0.max(b.x0), acc.y0.max(b.y0), acc.x1.min(b.x1), acc.y1.min(b.y1));
             (shared.x0 <= shared.x1 && shared.y0 <= shared.y1).then_some(shared)
         })
+    }
+
+    /// Whether this object, as the clipping path of a clip group, can paint strokes past the region
+    /// it clips to ([`Node::clip_paint`]): the group's visual box then takes in its visual box.
+    pub(crate) fn strokes_past_clip(&self) -> bool {
+        matches!(self.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } | NodeKind::Text(_)) || self.extras().clip_pieces
     }
 
     /// Returns the character stroke margins by axis, or zero for objects other than type.
@@ -701,11 +713,7 @@ impl Node {
             NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
                 // A clipping path that paints (see `clip_paint`) strokes over the clip edge.
                 let clip = children.first()?;
-                if matches!(clip.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_)) || clip.extras().clip_pieces {
-                    clip.visual(symbols)
-                } else {
-                    clip.clip_box(symbols)
-                }
+                if clip.strokes_past_clip() { clip.visual(symbols) } else { clip.clip_box(symbols) }
             }
             NodeKind::Intertwine { children } => children.iter().fold(None, |acc, c| craft_geom::union_opt(acc, c.visual(symbols))),
             NodeKind::Layer { .. } | NodeKind::Group { .. } => {
@@ -1368,8 +1376,8 @@ impl Node {
     }
 
     /// Whether blending inside this object reaches the art below it unless the object isolates
-    /// it: a blend mode other than Normal on a child (or, in a leaf, on a fill or stroke),
-    /// directly or through children that don't isolate their own blending.
+    /// it: a blend mode other than Normal on a child (or, in a leaf, on a fill or stroke that has
+    /// a paint), directly or through children that don't isolate their own blending.
     pub fn blends_through(&self) -> bool {
         self.blends_through_with(&mut |c| c.blends_through())
     }
@@ -1381,7 +1389,7 @@ impl Node {
         }
         match self.children() {
             Some(ch) if !matches!(self.kind, NodeKind::Compound { .. }) => Self::children_blend(ch, inner),
-            _ => self.appearance.items.iter().any(|i| i.visible() && i.blend() != BlendMode::Normal),
+            _ => self.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none() && i.blend() != BlendMode::Normal),
         }
     }
 

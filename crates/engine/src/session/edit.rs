@@ -810,7 +810,9 @@ impl Session {
         let mut placed_backdrops = HashSet::new();
         // Checks made without the document use its limit (an infinite canvas reaches further).
         let _limit = vectorcraft_doc::canvas::CoordLimit::set(before.coord_limit());
-        let edited = f(Arc::make_mut(&mut st.doc), &mut st.selection, &mut placed_backdrops);
+        let doc = Arc::make_mut(&mut st.doc);
+        doc.clear_checked_templates();
+        let edited = f(doc, &mut st.selection, &mut placed_backdrops);
         let result = edited.and_then(|v| {
             let doc = Arc::make_mut(&mut st.doc);
             // An edit that makes the canvas infinite is laid out with its limit; one that makes it
@@ -833,6 +835,8 @@ impl Session {
             let (resolved, refreshed_snap) =
                 refresh_after_edit(&before, &before_sel, &mut st.doc, &mut st.selection, st.inline_resolved.as_ref(), &placed_backdrops)?;
             snapped = refreshed_snap;
+            // Art made again above can leave a Template Repeater without the source the edit kept.
+            st.doc.recheck_template_sources()?;
             if st.doc.too_deep(Some(&before)) {
                 // Deeper trees overflow the stack of what walks them.
                 return Err(EngineError::Other(TOO_DEEP.into()));
