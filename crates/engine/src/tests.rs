@@ -171,7 +171,10 @@ mod perspgrid;
 mod pixelalign;
 mod place;
 mod placed_document;
+#[cfg(not(target_arch = "wasm32"))]
+mod plugin_archives;
 mod plugin_events;
+mod plugin_tools;
 mod plugins;
 mod prefs;
 mod prefs_file;
@@ -219,6 +222,7 @@ mod script_include;
 mod script_io;
 mod script_modules;
 mod script_palettes;
+mod script_plugins;
 mod script_print;
 mod script_raster_capture;
 mod script_run;
