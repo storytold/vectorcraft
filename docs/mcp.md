@@ -14479,7 +14479,7 @@ name and the whole error of each file or data set that failed, a line when Stop 
 counts. Line breaks in an error become spaces, and a library file or a recovery folder outside the automation read root
 is shown by its name alone. The log is written with `stopOnError` on or off, also when nothing failed, and a batch that
 the 32 MiB limit ends logs the failures so far, the file or data set that passed the limit, the reason and the counts up
-to there. The batch makes the file, replacing one there, before it opens a source file or selects a data set, and stops
+to there. The batch makes the file, replacing one there, in the destination folder too, before it opens a source file or selects a data set, and stops
 when it cannot be written, when a file there cannot be read, or when it is a source file, the file of an open document or
 an existing file that a step names. Canceling the batch once it has made the file does not stop the log from being
 written; one canceled before that leaves a file there as it is. The reply gives the file as `errorLogPath`. When the log cannot be written after the batch ran, or the file there no longer holds what the
