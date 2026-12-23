@@ -1484,14 +1484,14 @@ impl<'a> Writer<'a> {
     /// variables, text wrap options and opacity mask), when it has one, on an unpainted path (a
     /// compound path for several subpaths), uncut, locked and hidden as `first` is. The path is the
     /// outline area type wraps around when `first` has text wrap options
-    /// ([`vectorcraft_doc::text::wrap_outline`]); else, and without the options when that outline is
-    /// empty, `first`'s clipping outline, or the rectangle of its bounds when it has none. Nothing
-    /// is written without such a path, or without room for the path ([`Self::take_objects`]), or
-    /// when the dictionary would be empty (an opacity mask left out with nothing else in it).
-    fn object_carrier(&mut self, first: &Node) {
+    /// ([`vectorcraft_doc::text::clipping_wrap_outline`]); else, and without the options when that
+    /// outline is empty, `first`'s clipping outline, or the rectangle of its bounds when it has none.
+    /// Nothing is written without such a path, or without room for the path ([`Self::take_objects`]),
+    /// or when the dictionary would be empty (an opacity mask left out with nothing else in it).
+    fn object_carrier(&mut self, first: &Arc<Node>) {
         let points = |p: &PathData| p.subpaths.iter().any(|sp| !sp.anchors.is_empty());
         let wrap = first.extras().wrap.filter(|_| self.drawn == 0 && !self.in_look);
-        let wrap_outline = wrap.map(|_| vectorcraft_doc::text::wrap_outline(first)).filter(points);
+        let wrap_outline = wrap.map(|_| vectorcraft_doc::text::clipping_wrap_outline(first)).filter(points);
         let named = first.name.as_deref().is_some_and(|s| !s.is_empty());
         let bound = !self.bound_variables(first, false, false).is_empty();
         if wrap_outline.is_none() && !named && !bound && first.extras().mask.is_none() {
