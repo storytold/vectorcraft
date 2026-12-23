@@ -1155,11 +1155,10 @@ fn vec_size(v: Vec2) -> f64 {
     v.x.abs().max(v.y.abs())
 }
 
-/// `m` · `v` for the matrix with the columns (`m0`, `m1`) and (`m2`, `m3`), as `d` and `e` of
-/// `d` · 2^`e`, with the larger coordinate of `d` about 1. The powers of two of the coefficients and
-/// of the coordinates are added apart from their digits, so that no product is rounded to 0 or
-/// infinity.
-fn mapped(m: [f64; 4], v: Vec2) -> (Vec2, i32) {
+/// The coordinates of `m` · `v` for the matrix with the columns (`m0`, `m1`) and (`m2`, `m3`), each as
+/// `d` and `e` of `d` · 2^`e`, with `d` about 1 or 0. The powers of two of the coefficients and of the
+/// coordinates are added apart from their digits, so that no product is rounded to 0 or infinity.
+fn mapped_coords(m: [f64; 4], v: Vec2) -> [(f64, i32); 2] {
     // A value of 0 counts as smaller than any other.
     let split = |v: f64, e: i32| if v == 0.0 { (0.0, -4096) } else { (v / pow2(exponent(v)), e + exponent(v)) };
     let product = |a: f64, b: f64| {
@@ -1170,7 +1169,13 @@ fn mapped(m: [f64; 4], v: Vec2) -> (Vec2, i32) {
         let e = a.1.max(b.1);
         split(times_pow2(a.0, a.1 - e) + times_pow2(b.0, b.1 - e), e)
     };
-    let (x, y) = (row(product(m[0], v.x), product(m[2], v.y)), row(product(m[1], v.x), product(m[3], v.y)));
+    [row(product(m[0], v.x), product(m[2], v.y)), row(product(m[1], v.x), product(m[3], v.y))]
+}
+
+/// `m` · `v` as [`mapped_coords`] gives it, as `d` and `e` of `d` · 2^`e`, with the larger coordinate
+/// of `d` about 1. A coordinate far smaller than the other can be rounded to 0.
+fn mapped(m: [f64; 4], v: Vec2) -> (Vec2, i32) {
+    let [x, y] = mapped_coords(m, v);
     let e = x.1.max(y.1);
     (Vec2::new(times_pow2(x.0, x.1 - e), times_pow2(y.0, y.1 - e)), e)
 }
@@ -1238,13 +1243,18 @@ impl GradientGeom {
     /// across the vector and mirrors, and the nearest square stretched across its vector under a
     /// shear or another scale.
     pub fn transform(&mut self, a: Affine, kind: GradientKind) {
-        // The focal point is a point like any other.
-        self.focal = self.focal.map(|f| a * f);
         let [m0, m1, m2, m3, _, _] = a.as_coeffs();
         let m = [m0, m1, m2, m3];
-        let lin = |v: Vec2| Vec2::new(m0 * v.x + m2 * v.y, m1 * v.x + m3 * v.y);
+        // The two products of a coordinate can be past the largest `f64` when their sum is not.
+        let lin = |v: Vec2| {
+            let [x, y] = mapped_coords(m, v).map(|(d, e)| times_pow2(d, e));
+            Vec2::new(x, y)
+        };
+        let place = |p: Point| (lin(p.to_vec2()) + a.translation()).to_point();
+        // The focal point is a point like any other.
+        self.focal = self.focal.map(place);
         let perp = |v: Vec2| Vec2::new(-v.y, v.x);
-        let start = a * self.start;
+        let start = place(self.start);
         let u = self.end - self.start;
         let (det, det_exp) = determinant(m);
         let mirror = det < 0.0;
@@ -1294,7 +1304,7 @@ impl GradientGeom {
             return;
         }
         if kind != GradientKind::Radial {
-            let far = a * self.end;
+            let far = place(self.end);
             // The mapped extent across the vector can be past the largest `f64` when the end is not.
             // Only its direction is used.
             let (across, exp) = mapped(m, perp(u));

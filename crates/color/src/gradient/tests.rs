@@ -861,6 +861,29 @@ fn huge_vectors_keep_their_placement_in_every_kind() {
     assert!(flat.is_mirrored() && close(flat.end, Point::new(-1.0, 0.0)), "{flat:?}");
 }
 
+/// A map whose products are past the largest `f64` and cancel, so that every mapped point is an ordinary one.
+#[test]
+fn products_past_the_largest_number_that_cancel_keep_the_placement() {
+    let map = Affine::new([1e200, 1e-200, -1e200, 1e-200, 0.0, 0.0]);
+    let (start, end) = (Point::new(1e200, 1e200), Point::new(2e200, 2e200));
+    for kind in [GradientKind::Linear, GradientKind::Radial, GradientKind::Conic, GradientKind::Diamond] {
+        let mut g = GradientGeom { start, end, aspect: 1e-250, focal: Some(end) };
+        g.transform(map, kind);
+        assert!(close(g.start, Point::new(0.0, 2.0)) && close(g.end, Point::new(0.0, 4.0)), "{kind:?}: {g:?}");
+        assert!(g.focal.is_some_and(|f| close(f, Point::new(0.0, 4.0))), "{kind:?}: {g:?}");
+        // The extent across the vector is mapped to 2e150, by a determinant of 2.
+        let want = if kind == GradientKind::Linear { 1e-250 } else { 1e150 };
+        assert!((g.aspect / want - 1.0).abs() < 1e-9, "{kind:?}: {g:?}");
+    }
+    // Coordinates too far apart for one power of two to hold both keep each their own.
+    let (start, end) = (Point::new(1e200, 1e-200), Point::new(2e200, 1e-200));
+    for kind in [GradientKind::Linear, GradientKind::Radial, GradientKind::Conic, GradientKind::Diamond] {
+        let mut g = GradientGeom { start, end, aspect: 1.0, focal: None };
+        g.transform(Affine::IDENTITY, kind);
+        assert_eq!(g.start, start, "{kind:?}: {g:?}");
+    }
+}
+
 /// An aspect that one factor of the map alone would take past the largest or below the smallest `f64`.
 #[test]
 fn an_aspect_near_the_limits_of_a_number_is_scaled_once() {
