@@ -8,6 +8,8 @@
 use std::cell::{RefCell, RefMut};
 use std::rc::Rc;
 
+use craft::ui::layout::measure_slot;
+use craft::ui::runtime::measure;
 use craft::ui::testing::{Fixture, Target};
 use craft_geom::Point;
 use egui::{Key, Modifiers, Pos2, Rect, Ui, Vec2, vec2};
@@ -2086,6 +2088,36 @@ fn the_task_bar_returns_below_the_windows_when_the_canvas_grows() {
             assert_eq!(floating.last(), Some(&egui::Id::unique("Floating window")), "{short:?}: the window is in front");
         });
     }
+}
+
+/// A bar brought to the front stays there while a container measures the canvas before each run that shows it: a
+/// measuring run does not make the bar count as one that appears again.
+#[test]
+fn the_task_bar_keeps_its_place_when_the_canvas_is_measured() {
+    let mut app = app();
+    app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 80, "height": 60})).unwrap();
+    let show = |app: &mut VectorcraftApp, ui: &mut Ui| {
+        let (ctx, room) = (ui.ctx().clone(), ui.available_size());
+        measure::run(&ctx, || {
+            measure_slot(ui, room.x, |unseen| {
+                unseen.set_max_height(room.y);
+                canvas::show(app, unseen);
+            })
+        });
+        canvas::show(app, ui);
+        egui::Area::new(egui::Id::unique("Floating window")).fixed_pos(egui::pos2(0.0, 0.0)).show(ui.ctx(), |ui| {
+            ui.allocate_exact_size(vec2(6.0, 6.0), egui::Sense::click());
+        });
+    };
+    driven(&mut app, CANVAS_ROOM, show, |rig| {
+        let at = rig.target(BAR).expect("the bar shows").rect.center();
+        let bar = rig.fx.ctx().layer_id_at(at).expect("the bar has a layer");
+        assert_eq!(bar.order, egui::Order::Middle, "the bar and the window share an order");
+        rig.fx.ctx().move_to_top(bar);
+        assert!(rig.target(BAR).is_some(), "the bar still shows");
+        let front = rig.fx.ctx().memory(|m| m.layer_ids().filter(|layer| layer.order == bar.order && m.areas().visible_last_frame(layer)).last());
+        assert_eq!(front, Some(bar), "the bar stays in front of the window");
+    });
 }
 
 /// Draw (Pencil) switches to the Pencil tool; Place Image is offered beside it.
