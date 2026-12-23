@@ -754,6 +754,15 @@ fn a_move_grabbed_by_an_anchor_lands_it_on_another_path() {
     assert!(off_line(corner) < 1e-9, "the corner lands at {corner:?}, {} off the line", off_line(corner));
     assert!((corner.x - 430.0).abs() < 0.5, "{corner:?}");
     assert_eq!(label.as_deref(), Some("path"));
+    // Near the middle of a segment, the corner lands on that point. The line's other segment keeps it
+    // off the center of the line's bounds.
+    let mut bent = d.clone();
+    let (l, n) = (bent.layers[0].id, bent.alloc_id());
+    let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&[Point::new(300.0, 480.0), Point::new(400.0, 440.0), b], false));
+    bent.insert(Some(l), 1, vectorcraft_doc::Node::path(n, path, vectorcraft_doc::Appearance::default_art())).unwrap();
+    let (corner, label) = grabbed_and_dragged(&bent, id, true, (201.0, 201.0), (351.5, 461.5));
+    assert!(corner.distance(Point::new(350.0, 460.0)) < 1e-9, "the corner lands at {corner:?}");
+    assert_eq!(label.as_deref(), Some("midpoint"));
     // Grabbed by its fill instead, the pointer stays half a point beside the line.
     let (grip, _) = grabbed_and_dragged(&d, id, true, (150.0, 170.0), (430.0, 335.5));
     assert!(off_line(grip) > 0.4, "the grip lands at {grip:?}");
@@ -858,6 +867,29 @@ fn a_move_held_by_an_edge_on_a_straight_path_still_lines_its_bounds_up_along_it(
     let (edge, label) = pressed_and_dragged(&d, id, (130.0, 100.0), top, (351.0, 300.5), false);
     assert!(edge.distance(Point::new(350.0, 300.0)) < 1e-9, "the edge lands at {edge:?}");
     assert_eq!(label.as_deref(), Some("path"));
+}
+
+/// A selection held by its edge lands that point on the middle of a curve, and on the middle of a
+/// straight segment when its bounds have nothing in line to slide to.
+#[test]
+fn a_move_held_by_an_edge_lands_it_on_the_middle_of_a_segment() {
+    let mut straight = craft_geom::BezPath::new();
+    straight.move_to((280.0, 420.0));
+    straight.line_to((400.0, 380.0));
+    let mut curved = craft_geom::BezPath::new();
+    curved.move_to((280.0, 420.0));
+    curved.curve_to((320.0, 360.0), (360.0, 360.0), (400.0, 420.0));
+    for (name, mut path, middle) in [("straight", straight, Point::new(340.0, 400.0)), ("curved", curved, Point::new(340.0, 375.0))] {
+        path.line_to((480.0, 250.0));
+        let (mut d, id) = doc_with_rect();
+        let (l, n) = (d.layers[0].id, d.alloc_id());
+        let path = craft_geom::PathData::from_bezpath(&path);
+        d.insert(Some(l), 1, vectorcraft_doc::Node::path(n, path, vectorcraft_doc::Appearance::default_art())).unwrap();
+        let bottom = Point::new(150.0, 200.0);
+        let (edge, label) = pressed_and_dragged(&d, id, (150.0, 200.0), bottom, (middle.x + 1.0, middle.y + 1.5), false);
+        assert!(edge.distance(middle) < 1e-4, "{name}: the edge lands at {edge:?}");
+        assert_eq!(label.as_deref(), Some("midpoint"), "{name}");
+    }
 }
 
 /// #8568: near the end of a steep straight path, the bounds of a selection held by its edge line
