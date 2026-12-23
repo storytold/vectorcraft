@@ -355,6 +355,8 @@ impl Live<'_> {
             "editOriginal" => !self.bool_of("editOriginalSystemDefaults"),
             // The interval of Save Changes to File Automatically.
             "saveToFileInterval" => self.bool_of("saveToFileAutomatically"),
+            // A window without inversion support still lets users turn it off.
+            "invertTextSelection" => self.app.services.invert_triangles.is_some() || self.bool_of("invertTextSelection"),
             _ => true,
         }
     }
@@ -409,6 +411,9 @@ impl Live<'_> {
                 tl!("If a drawing tablet's pen doesn't draw, choose an X11 (XWayland) option.").to_string(),
             ],
             "monitorProfileDisplay" => vec![self.app.display_profile.note(self.bool_of(key))],
+            "invertTextSelection" if self.app.services.invert_triangles.is_none() => {
+                vec![tl!("This window cannot invert the colors under selected text.").to_string()]
+            }
             "hyphenationExceptions" => vec![tl!("Separate the words with commas.").to_string()],
             _ => Vec::new(),
         }
