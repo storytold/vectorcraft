@@ -272,7 +272,7 @@ fn a_see_through_image_is_painted_once_through_the_mask() {
     let [few, more] = [300, 500].map(|n| pdf(&squares(n, 128, |_, _| {})));
     let [fewer_parts, more_parts] = [&few, &more].map(|pdf| outlines(pdf).fills.len());
     assert!(1 < fewer_parts && fewer_parts < more_parts, "{fewer_parts} and {more_parts} parts");
-    assert_eq!(draws(&few), draws(&more), "the image is painted for each part");
+    assert_eq!([&few, &more].map(|pdf| draws(pdf)), [2; 2], "the form that the mask is on and the image in it");
 }
 
 /// The PDF that prints `d` with `settings`, as text.
@@ -391,6 +391,7 @@ fn shaded_squares(change: impl FnOnce(&mut Node)) -> Document {
 fn several_objects_are_drawn_once_through_a_mask() {
     let pdf = pdf(&shaded_squares(|_| {}));
     assert_masked(&pdf, "two objects");
+    assert_eq!(draws(&pdf), 2, "the form that the mask is on and the image in it");
     let outlines = outlines(&pdf);
     // Each part has its rectangle and is filled in the mask, and the shade is filled once.
     assert_eq!(outlines.fills.len(), outlines.clips.len() + 1, "{outlines:?}");
@@ -482,7 +483,9 @@ fn a_long_fill_that_shows_through_is_painted_once_through_a_mask() {
     for (name, appearance) in cases {
         assert_masked(&pdf(&painted(grid(300), appearance)), name);
     }
-    let outlines = outlines(&pdf(&painted(grid(300), fill(black(), |f| f.opacity = 0.5))));
+    let see_through = pdf(&painted(grid(300), fill(black(), |f| f.opacity = 0.5)));
+    assert_eq!(draws(&see_through), 1, "the form that the mask is on");
+    let outlines = outlines(&see_through);
     assert_eq!(outlines.fills.len(), outlines.clips.len() + 1, "the parts of the mask and the paint: {outlines:?}");
 }
 
@@ -550,6 +553,7 @@ fn a_long_stroke_that_shows_through_is_painted_once_through_a_mask() {
     assert_eq!(outlines.too_long(), 0, "{outlines:?}");
     assert!(outlines.strokes.len() > 1 && is_masked(&see_through), "{outlines:?}");
     assert_eq!(outlines.fills.len(), 1, "the paint: {outlines:?}");
+    assert_eq!(draws(&see_through), 1, "the form that the mask is on");
 }
 
 /// A stroke on one side of its path is clipped to that side, by a path as long as its own.
