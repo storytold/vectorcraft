@@ -3275,8 +3275,9 @@ without giving the document a path. An export and `serialize` take these options
 (`{format: "ai", aiVersion: "14"}`), and a save also takes them in `options`. `aiVersion: "14"` writes that file with its
 editing copy in the older form of version 14, for apps that don't read the newer one. Type, layers, groups, live blends,
 symbols and Calligraphic and Scatter brushes stay as they are in the newer form. Artboard names of your own are left out, linked images
-are embedded, strokes with a gradient or a width profile are written as filled outlines, strokes with an Art brush as the
-brush's art, and gradient meshes with see-through points as their drawn look, each with a warning. It is refused with
+are embedded (one that can't be decoded or has more than 33,554,432 pixels is written as its outline filled mid gray),
+strokes with a gradient or a width profile are written as filled outlines, strokes with an Art brush as the brush's art,
+and gradient meshes with see-through points as their drawn look, each with a warning. It is refused with
 `editingData: false`, for a `.ait` file, and for more than 100 artboards or artboards that don't fit together in
 16,381 pt by 16,381 pt. An export and `serialize` also refuse a choice that leaves artboards out; a save writes
 every artboard. VectorCraft opens the document it carries, which is unchanged.

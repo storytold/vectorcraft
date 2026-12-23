@@ -255,14 +255,13 @@ const ARTBOARD_ARRAY: &[u8] = b"%_; (ArtboardArray) ,";
 const CROP_AREA_ARRAY: &[u8] = b"%_; (CropAreaArray) ,";
 
 /// Where the entry of `data` that holds the artboards ends: the `ArtboardArray`'s key, else the
-/// `CropAreaArray`'s in a file whose crop areas are its artboards ([`crops_are_artboards`], from
-/// the creator line in the header comments).
+/// `CropAreaArray`'s in a file whose crop areas are its artboards ([`crops_are_artboards`], as
+/// [`Reader::header_of`] reads its header).
 fn artboards_end(data: &[u8]) -> Option<usize> {
     let end = |key: &[u8]| Some(data.windows(key.len()).rposition(|w| w == key)? + key.len());
     end(ARTBOARD_ARRAY).or_else(|| {
-        let mut header = data.split(|b| matches!(b, b'\n' | b'\r')).take_while(|line| !line.starts_with(b"%%EndComments"));
-        let creator = header.find_map(|line| line.strip_prefix(b"%%Creator:"));
-        if creator.is_some_and(|c| crops_are_artboards(c.trim_ascii())) { end(CROP_AREA_ARRAY) } else { None }
+        let crops = end(CROP_AREA_ARRAY)?;
+        Reader::header_of(data, NameEncoding::default()).crops_are_artboards.then_some(crops)
     })
 }
 
@@ -2460,11 +2459,18 @@ mod tests {
         assert_eq!(active_artboard(data("13.0", "").as_bytes()), None);
         assert_eq!(active_artboard(data("without a version", "").as_bytes()), None);
         assert_eq!(active_artboard(data("14.0", "").as_bytes()), Some(0));
+        // A header that nothing closes ends before the program: a creator line after it isn't the file's.
+        let unclosed = data("14.0", "").replace("%%EndComments\n", "0 g\n%%BeginDocument: a\n%%Creator: Other App 6.0\n%%EndDocument\n");
+        assert_eq!(active_artboard(unclosed.as_bytes()), Some(0));
         // Also when art in the document's own data stops the reading before the crop areas.
         for before in ["", "%_/Array :\n%_/Dictionary :\nLB\n"] {
             let boards = |version: &str| artboards(data(version, before).as_bytes(), &mut obj::Names::default());
             assert_eq!(boards("13.0"), (vec![], None), "{before}");
-            assert_eq!(boards("14.0"), (vec![("Artboard 1".to_string(), Rect::new(0.0, 0.0, 100.0, 100.0))], Some(0)), "{before}");
+            let one = (vec![("Artboard 1".to_string(), Rect::new(0.0, 0.0, 100.0, 100.0))], Some(0));
+            assert_eq!(boards("14.0"), one, "{before}");
+            // Of two creator lines, the last one counts.
+            assert_eq!(boards("14.0\n%%Creator: Some App 13.0"), (vec![], None), "{before}");
+            assert_eq!(boards("13.0\n%%Creator: Some App 14.0"), one, "{before}");
         }
     }
 
