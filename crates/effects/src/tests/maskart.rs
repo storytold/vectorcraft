@@ -132,13 +132,15 @@ fn objects_a_pathfinder_group_loses_do_not_hide_those_an_effect_makes() {
         let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
         Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look))
     };
-    let mut united = Node::group(NodeId(10), (11..19).map(square).collect());
+    // More objects than the effects make, also where each copy becomes an object of its own.
+    let mut united = Node::group(NodeId(10), (11..31).map(square).collect());
     united.appearance.effects.push(fx("pathfinder.add", json!({})));
     // An effect on the whole object puts the path in a group.
-    let mut rounded = square(20);
+    let mut rounded = square(31);
     Arc::make_mut(&mut rounded).appearance.effects.push(fx("stylize.roundCorners", json!({"radius": 2})));
     let members = Node::group(NodeId(9), vec![Arc::new(united), Arc::new(copied(2)), rounded]);
-    // The same members in a group whose own effect moves what they draw.
+    // The same members in a group whose own effect moves what they draw. It makes a compound path of
+    // each fill and stroke with copies, with a member for each copy.
     let mut moved = members.clone();
     moved.appearance.effects.push(fx("distort.transform", json!({"moveH": 5})));
     for (name, art) in [("a plain group", members), ("a group with an effect", moved)] {
