@@ -15469,7 +15469,7 @@ lands on:
   another path within `snappingTolerance`: a curve against a curve, from outside or inside, or a curve against a
   straight segment. It may be grabbed inside, by an anchor or by its edge, however far from where the outlines touch.
   Where it can touch in two places at once within `snappingTolerance`, it does, even when touching in one is nearer. Each
-  touch shows a line along the tangent and the label "tangent". Going back with `snapToLastLocation` comes first. A
+  touch shows a line along the tangent (with `alignmentGuides` on) and the label "tangent" (with `anchorPathLabels` on). Going back with `snapToLastLocation` comes first. A
   grabbed point that comes near an anchor, corner or center, or that lands where paths or ruler guides cross or in the
   middle of a segment, stays there. When the bounds or a ruler guide line up as near or nearer, the selection lines up;
   in line on one axis alone, it also slides along the other until it touches. Where lining up on both axes also makes it
