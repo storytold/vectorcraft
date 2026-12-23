@@ -160,6 +160,18 @@ fn version_14_needs_the_editing_copy() {
     assert!(e.contains("\"14\"") && e.contains("\"7\""), "{e}");
 }
 
+/// Artboards that version 14 can't hold are refused with the save's options, before its job starts.
+#[test]
+fn version_14_artboards_are_checked_before_the_save_starts() {
+    use crate::cmd::fileio::{SaveMode, save_plan};
+    let mut s = three_boards();
+    let params = json!({"path": "/tmp/boards.ai", "format": "ai", "options": {"aiVersion": "14"}});
+    save_plan(&s, SaveMode::Copy, &params).unwrap().validate(&s).unwrap();
+    s.execute("artboard.new", &json!({"x": 16_000, "y": 0, "width": 1000, "height": 100})).unwrap();
+    let e = save_plan(&s, SaveMode::Copy, &params).unwrap().validate(&s).unwrap_err().to_string();
+    assert!(e.contains("16,381 pt"), "{e}");
+}
+
 #[test]
 fn errors_name_the_legacy_ai_not_the_pdf_compatible_one() {
     let mut s = three_boards();

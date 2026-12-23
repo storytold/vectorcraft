@@ -961,6 +961,7 @@ fn ai_pdf_params(p: &Value, editing: bool) -> Value {
 /// version 14, which only that copy holds, need every artboard.
 fn ai_page_options(cmd: &str, f: &Format, doc: &Document, params: &Value) -> Result<(vectorcraft_format::SaveOptions, Option<AiVersion>)> {
     let version = super::legacy_ai::editing_version(cmd, f, params)?;
+    version.check_artboards(doc).map_err(|e| bad(cmd, e))?;
     let pdf_compatible = bool_or(params, "pdfCompatible", true);
     let f = &if pdf_compatible { *f } else { without_pdf(f) };
     let native_options = super::native::ai_options(cmd, f, doc, params)?;

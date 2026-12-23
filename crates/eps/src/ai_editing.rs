@@ -347,6 +347,14 @@ pub enum AiVersion {
     V14,
 }
 
+impl AiVersion {
+    /// An error when files of this version can't hold `doc`'s artboards.
+    pub fn check_artboards(self, doc: &Document) -> Result<(), String> {
+        let refused = self == Self::V14 && (canvas_scale(doc) != 1.0 || doc.artboards.len() > MAX_ARTBOARDS_14);
+        if refused { Err(CANVAS_14.into()) } else { Ok(()) }
+    }
+}
+
 /// What to write in the header, and the form of the data.
 #[derive(Clone, Debug, Default)]
 pub struct AiEditingOptions {
@@ -412,12 +420,10 @@ fn export_held_inner(
     if !(board.is_finite() && board.width() > 0.0 && board.height() > 0.0) {
         return Err("the document has no artboard".into());
     }
+    o.version.check_artboards(doc)?;
     // Artboards that don't fit on the canvas are written on a large canvas, at 1/scale.
     let scale = canvas_scale(doc);
     let v14 = o.version == AiVersion::V14;
-    if v14 && (scale != 1.0 || doc.artboards.len() > MAX_ARTBOARDS_14) {
-        return Err(CANVAS_14.into());
-    }
     // The objects that may keep their effects in an art style, as they are before baking (not on
     // a large canvas, whose scale the styles' strokes and effects would need; there only the styles
     // that link type's colors to their swatches are written, which hold no lengths).
