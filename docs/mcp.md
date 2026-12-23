@@ -14382,7 +14382,8 @@ the art on that artboard, in one undo step. The art is what an export draws, mea
 art of brushed strokes and with the effects on paths, compound paths and symbol instances. The Pathfinder effect of a
 layer, and every effect of a clipping layer, is measured without the layer's template sublayers, as an export draws it.
 An object counts for every artboard its bounds overlap, also when it reaches past the artboard's edge or only its brush
-art is on the artboard, and a group or a clipping layer counts whole. An
+art is on the artboard, and a group or a clipping layer counts whole. Each contour of a path that a layer's Pathfinder
+effect makes counts alone, unless its stroke has a brush that draws random values: then the path counts whole. An
 artboard with no art on it, or a locked one, keeps its size and place. The call fails with `the artboard is locked`
 when every artboard it names is locked, and with `no artwork` when none of the others has art. When every artboard
 already fits its art, no undo step is recorded.

@@ -52,6 +52,13 @@ pub(crate) fn with_brush_art_bounds<R>(symbols: &SymbolBoxes, f: impl FnOnce(&dy
     f(&|n| measure.object(n))
 }
 
+/// The bounds of the brush art that `clip` paints as the clipping object of a clip group or clipping
+/// layer ([`Node::clip_paint`]), `of` giving those of an object. A group's members paint none there.
+pub(crate) fn clip_brush_art_bounds(clip: &Node, of: impl Fn(&Node) -> Option<Rect>) -> Option<Rect> {
+    let paint = clip.clip_paint();
+    [&paint.background, &paint.stroke].into_iter().flatten().fold(None, |acc, part| union_opt(acc, of(part)))
+}
+
 struct SymbolBrushBounds {
     inline_depth: u32,
     changes: Vec<SymbolOverride>,
@@ -347,10 +354,14 @@ impl Measure<'_, '_> {
     }
 
     /// The brush art of the members of group or layer `n`: those a clip leaves whole, which is its
-    /// clipping path alone, and not a Shaper group's source art.
+    /// clipping path alone, as far as it paints there, and not a Shaper group's source art.
     fn members(&self, n: &Node) -> Option<Rect> {
         let children = n.children()?;
-        let shown = if n.clips() { children.get(..1) } else { children.get(usize::from(n.extras().shaper.is_some())..) };
+        if n.clips() {
+            let clip = children.first().filter(|clip| self.may_draw_brush(clip))?;
+            return clip_brush_art_bounds(clip, |part| self.object(part));
+        }
+        let shown = children.get(usize::from(n.extras().shaper.is_some())..);
         shown.unwrap_or_default().iter().fold(None, |acc, c: &Arc<Node>| union_opt(acc, self.object(c)))
     }
 

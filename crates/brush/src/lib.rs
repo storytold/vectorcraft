@@ -1462,6 +1462,18 @@ pub fn scatter_places_copy(brush: &Brush, art_width: f64, bp: &BezPath, stroke: 
     warp::scatter_can_place(s, art_width, bp, stroke_weight(stroke), stroke)
 }
 
+/// Does `stroke` with `brush` draw random values that place or size its brush art? They come from the
+/// whole path, so a contour drawn alone gets other ones. The stroke's own brush settings apply as in
+/// [`stroke_pieces`].
+pub fn varies_at_random(brush: &Brush, stroke: &StrokeLayer) -> bool {
+    match &with_stroke_settings(brush, stroke).kind {
+        BrushKind::Calligraphic(c) => c.modes().iter().zip(c.variation).any(|(mode, by)| *mode == Variation::Random && by != 0.0),
+        BrushKind::Scatter(s) => s.modes().iter().zip(s.values()).any(|(mode, (a, b))| *mode == Variation::Random && a != b),
+        BrushKind::Bristle(_) => true,
+        BrushKind::Art(_) | BrushKind::Pattern(_) => false,
+    }
+}
+
 /// The brush a stroke draws with: the stroke's own brush settings replace the brush's values,
 /// and settings that do not read leave the brush as it is.
 fn with_stroke_settings<'a>(brush: &'a Brush, stroke: &StrokeLayer) -> std::borrow::Cow<'a, Brush> {

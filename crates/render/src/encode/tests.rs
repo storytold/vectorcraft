@@ -929,6 +929,88 @@ fn artboard_bounds_hold_only_the_brush_art_that_is_drawn() {
         assert!((b.x0 - left).abs() < 0.6, "the brushed object in front: {brush_in_front}, {b:?}");
         assert_eq!(Renderer::new().art_bounds_on(&d, board), Some(b), "the brushed object in front: {brush_in_front}");
     }
+
+    // A group that clips paints none of its members' strokes.
+    let [plain, brushed] = [false, true].map(|brushed| {
+        let mut d = nib_doc();
+        let mut line = nib_line(&mut d, Paint::solid(Color::BLACK));
+        if !brushed {
+            line.appearance.stroke_mut().unwrap().brush = None;
+        }
+        let clip = Node::group(d.alloc_id(), vec![Arc::new(line)]);
+        let member = Node::path(d.alloc_id(), shapes::rectangle(shape), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        let group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(member)], clip: true });
+        holding(d, group)
+    });
+    assert_eq!(art_bounds_on(&brushed, board), art_bounds_on(&plain, board), "a clipping group's member");
+    assert_eq!(output_bounds(&brushed), output_bounds(&plain), "a clipping group's member in an export");
+}
+
+/// `d` with its brush made `kind`.
+fn with_brush_kind(mut d: Document, kind: impl FnOnce(&mut vectorcraft_brush::BrushKind)) -> Document {
+    let mut lib = vectorcraft_brush::library(&d);
+    kind(&mut lib.iter_mut().find(|b| b.name == "3 pt. Round").unwrap().kind);
+    vectorcraft_brush::store(&mut d, &lib);
+    d
+}
+
+/// The random values of a brush come from the whole path, so an artboard with one contour of a
+/// Pathfinder piece fits the whole piece, as it is drawn. Without random values each contour counts alone.
+#[test]
+fn artboard_bounds_measure_a_randomly_brushed_piece_as_a_whole() {
+    for by in [0.0, 10.0] {
+        let mut d = with_brush_kind(nib_doc(), |kind| {
+            let vectorcraft_brush::BrushKind::Calligraphic(c) = kind else { panic!("the 3 pt. Round brush") };
+            (c.variation, c.modes) = ([0.0, 0.0, by], None);
+        });
+        let l = d.layers[0].id;
+        for (i, x) in [30.0, 120.0].into_iter().enumerate() {
+            let mut look = Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 1.0);
+            look.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+            let rect = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(x, 40.0, x + 20.0, 60.0)), look);
+            d.insert(Some(l), i, rect).unwrap();
+        }
+        let params = serde_json::json!({});
+        let layer = Arc::make_mut(&mut d.layers[0]);
+        layer.appearance.effects.push(vectorcraft_doc::Effect { id: "pathfinder.add".into(), params, visible: true });
+        let b = art_bounds_on(&d, Rect::new(0.0, 0.0, 90.0, 100.0)).unwrap();
+        if by == 0.0 {
+            assert!((b.x0 - 20.0).abs() < 0.5 && (b.x1 - 60.0).abs() < 0.5, "one contour: {b:?}");
+        } else {
+            assert_eq!(Some(b), output_bounds(&d), "the whole piece");
+            assert!(b.x1 > 140.0, "the other contour too: {b:?}");
+        }
+    }
+}
+
+/// A clipping layer's mask that its Pathfinder result keeps is one object with its brush art, also
+/// on an artboard that only the art to the side of the mask overlaps.
+#[test]
+fn artboard_bounds_hold_a_kept_mask_with_its_brush_art() {
+    let mut d = with_brush_kind(nib_doc(), |kind| {
+        let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let art = Node::path(vectorcraft_doc::NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 4.0)), look);
+        // Each copy lies 40 pt to one side of the path.
+        *kind = vectorcraft_brush::BrushKind::Scatter(vectorcraft_brush::Scatter { art, scatter: (1000.0, 1000.0), ..Default::default() });
+    });
+    let l = d.layers[0].id;
+    let mask = nib_line(&mut d, Paint::solid(Color::BLACK));
+    d.insert(Some(l), 0, mask).unwrap();
+    let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let member = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(150.0, 40.0, 160.0, 60.0)), look);
+    d.insert(Some(l), 1, member).unwrap();
+    let layer = Arc::make_mut(&mut d.layers[0]);
+    if let NodeKind::Layer { clip, .. } = &mut layer.kind {
+        *clip = true;
+    }
+    let params = serde_json::json!({});
+    layer.appearance.effects.push(vectorcraft_doc::Effect { id: "pathfinder.trap".into(), params, visible: true });
+    let on = |x0: f64, x1: f64| art_bounds_on(&d, Rect::new(x0, 0.0, x1, 100.0));
+    let whole = on(0.0, 100.0).unwrap();
+    assert!(whole.width() > 40.0, "the line and the copies beside it: {whole:?}");
+    assert_eq!(on(45.0, 55.0), Some(whole), "an artboard with the line");
+    let beside = [on(5.0, 15.0), on(85.0, 95.0)];
+    assert_eq!(beside.iter().flatten().collect::<Vec<_>>(), [&whole], "an artboard with the copies: {beside:?}");
 }
 
 #[test]

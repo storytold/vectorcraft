@@ -1589,11 +1589,11 @@ fn rect_map(from: Rect, to: Rect) -> Option<Affine> {
 }
 
 /// Each artboard of `index` or `indices` (default: the first) fits the art on it that exports
-/// draw ([`vectorcraft_render::encode::art_bounds_on`]), with the brush art of brushed strokes: hidden
-/// objects and layers, guides and template layers don't count, nor do template sublayers in the Pathfinder effect of the layer that
-/// holds them or in the effects of a clipping one. An artboard with no art on it, or a locked one,
-/// stays as it is, and the command fails when every one it names is locked or none has art. The fits
-/// are one undo step named Artboard Options.
+/// draw ([`vectorcraft_render::encode::art_bounds_on`]), with the brush art of brushed strokes:
+/// hidden objects and layers, guides and template layers don't count, nor do template sublayers in
+/// the Pathfinder effect of the layer that holds them or in the effects of a clipping one. An
+/// artboard with no art on it, or a locked one, stays as it is, and the command fails when every one
+/// it names is locked or none has art. The fits are one undo step named Artboard Options.
 fn artboard_fit_art(s: &mut Session, p: &Value) -> Result<Value> {
     let d = &s.doc()?.doc;
     let indices =
