@@ -15421,6 +15421,34 @@ fn a_layers_clipping_path_in_a_multi_layer_mask_clips_the_layer() {
     assert_eq!(layer_trees(&read7(&body).doc), [("A".to_string(), "c k[c p p]".to_string(), true)]);
 }
 
+/// The clipping paths before a multi-layer mask, and among the objects it masks, stay the layer's own, in their order,
+/// over several masks in the layer.
+#[test]
+fn a_layers_clipping_paths_keep_their_order_around_several_multi_layer_masks() {
+    let path = |x0: f64, x1: f64| format!("{}h\nW\nn\n", rect_path(x0, x0, x1, x1));
+    let body = format!(
+        "{}{}{}{}{}MB\nMb\n{}{}Md\n{}{}MB\n{END7}",
+        begin7("A", 1),
+        path(10.0, 190.0),
+        masked(5.0),
+        mask_start(),
+        masked(15.0),
+        masked(20.0),
+        path(40.0, 120.0),
+        path(20.0, 170.0),
+        masked(30.0)
+    );
+    let doc = read7(&body).doc;
+    assert_eq!(layer_trees(&doc), [("A".to_string(), "c k[c p k[c p] k[c p p]]".to_string(), true)]);
+    let width = |n: &Node| n.geometric_bounds().unwrap().width();
+    let outer = doc.layers[0].children().unwrap();
+    let inner = outer[1].children().unwrap();
+    assert_eq!((width(&outer[0]), width(&inner[0])), (180.0, 150.0), "the first path is around the second");
+    for mask in &inner[2..] {
+        assert_eq!(width(&mask.children().unwrap()[0]), 80.0);
+    }
+}
+
 /// `Mb` before the first layer it covers and `MB` after the last one's `LB`.
 #[test]
 fn a_multi_layer_mask_begun_or_ended_between_layers() {

@@ -309,7 +309,7 @@ impl<'a> Reader<'a> {
         let innermost = clip.len() - 1;
         // A fill read apart follows its clipping path; the art goes in the innermost level.
         let level = |i: usize, n: &Node| {
-            if self.clip_fills.contains(&n.id) { clip.iter().rposition(|(c, _)| *c < i).unwrap_or(0) } else { innermost }
+            if self.clip_fills.contains(&n.id) { clip.partition_point(|(c, _)| *c < i).saturating_sub(1) } else { innermost }
         };
         // Each nested clipping group adds a level over the nodes placed in it, the clipping paths included. Past the
         // document's limit, the document would merge the deepest groups and drop their clipping paths. Recover
@@ -386,28 +386,33 @@ impl<'a> Reader<'a> {
             return (kids, others);
         }
         let clips: HashSet<usize> = clips.iter().copied().collect();
-        let (mut out, mut out_clips) = (Vec::with_capacity(kids.len()), Vec::with_capacity(others.len() + threads.len()));
-        // The frames of each linked text object, taken out of `kids`, and the place of its group among `out`.
+        // An empty place holds the group of a linked text object, whose frames are taken out of `kids`.
+        let mut out: Vec<Option<Node>> = Vec::with_capacity(kids.len());
+        let mut out_clips = Vec::with_capacity(others.len() + threads.len());
         let mut linked: HashMap<NodeId, (usize, Vec<Node>)> = HashMap::new();
         for (i, kid) in kids.into_iter().enumerate() {
-            let place = out.len() + linked.len();
             if clips.contains(&i) {
                 if let Some(thread) = self.linked_clips.get(&kid.id) {
-                    linked.entry(*thread).or_insert((place, Vec::new())).1.push(kid);
+                    let (_, frames) = linked.entry(*thread).or_insert_with(|| {
+                        out.push(None);
+                        (out.len() - 1, Vec::new())
+                    });
+                    frames.push(kid);
                     continue;
                 }
-                out_clips.push(place);
+                out_clips.push(out.len());
             }
-            out.push(kid);
+            out.push(Some(kid));
         }
         let mut groups: Vec<(usize, Vec<Node>)> = linked.into_values().collect();
         groups.sort_unstable_by_key(|(place, _)| *place);
         for (place, frames) in groups {
-            let group = self.linked_type_group(frames);
-            out.insert(place, group);
+            if let Some(empty) = out.get_mut(place) {
+                *empty = Some(self.linked_type_group(frames));
+            }
             out_clips.push(place);
         }
-        (out, out_clips)
+        (out.into_iter().flatten().collect(), out_clips)
     }
 
     /// The first frame of the linked text object whose frames `n` is the group of ([`Self::linked_type_group`]).
@@ -1571,6 +1576,25 @@ fn ungrouped(kids: Vec<Node>) -> Vec<Node> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The frames of several linked text objects used as masks, the first and the last object of the container included,
+    /// go into one group each in the place of the lowest frame. The other objects keep their order, and every clipping
+    /// path keeps its place.
+    #[test]
+    fn groups_of_linked_type_take_their_places_among_the_other_objects() {
+        let mut reader = Reader::new(&[]);
+        for (first, frames) in [(12, [11, 12]), (22, [21, 22]), (32, [31, 32])] {
+            reader.linked_clips.extend(frames.map(|id| (NodeId(id), NodeId(first))));
+        }
+        let ids = [11, 12, 1, 2, 21, 3, 22, 4, 31, 32];
+        let kids = ids.map(|id| Node::path(NodeId(id), PathData::default(), Default::default())).to_vec();
+        // The object 2 is a `W` path. The others that clip are the frames.
+        let (out, clips) = reader.group_linked_type(kids, &[0, 1, 3, 4, 6, 8, 9], 1);
+        let members = |n: &Node| n.children().map_or(vec![n.id.0], |c| c.iter().map(|k| k.id.0).collect());
+        assert_eq!(out.iter().map(members).collect::<Vec<_>>(), [vec![11, 12], vec![1], vec![2], vec![21, 22], vec![3], vec![4], vec![31, 32]]);
+        assert_eq!(clips, [2, 0, 3, 6]);
+        assert!(reader.warnings.is_empty(), "{:?}", reader.warnings);
+    }
 
     #[test]
     fn overflowing_clips_with_geometry_effects_keep_the_depth_error() {
