@@ -1441,7 +1441,7 @@ fn painted_pixels(doc: &Document, art: &[Node], rect: Rect, ppi: f64, o: &Flatte
 /// [`draw_raster`] without the outline of its painted pixels.
 fn draw_image(doc: &Document, art: &[Node], rect: Rect, ppi: f64, clip: Option<PathData>, o: &FlattenOptions) -> Result<Raster> {
     let scale = raster_scale(rect, ppi);
-    let clip = clip.map(|c| grown_clip(c, 1.0 / scale));
+    let clip = clip.map(|c| grown_clip(c, 1.0 / scale, po::Join::Miter));
     let region = raster_region(rect, scale);
     let xf = Affine::translate(region.origin().to_vec2()) * Affine::scale(1.0 / scale);
     let tmp = isolated_doc(doc, art.to_vec());

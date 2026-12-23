@@ -130,8 +130,9 @@ fn extended<'a>(path: &PathData, over: impl Iterator<Item = (&'a PathData, Rect)
     if near.is_empty() || !spend(segments.saturating_mul(SEGMENT_WORK)) {
         return None;
     }
+    // Round corners: a mitered one reaches further than the distance.
+    let grown = grown_clip(path.clone(), REACH, po::Join::Round);
     let join = po::Join::Miter;
-    let grown = grown_clip(path.clone(), REACH);
     // The area and the regions over it as one, with the gaps along their shared edges closed.
     let over = PathData::new(near.into_iter().flat_map(|p| p.subpaths.iter().cloned()).collect());
     let all = PathData::new(path.subpaths.iter().chain(&over.subpaths).cloned().collect());
@@ -173,6 +174,25 @@ mod tests {
         underlap(&mut regions);
         assert!(is(&regions[0].0, [0.0, 0.0, 51.0, 40.0], 2000.0 + 39.5), "{:?}", regions[0].0);
         assert_eq!(regions[1].0, rect(50.0, 0.0, 100.0, 40.0));
+    }
+
+    /// The tip of a triangle in a notch of the opaque region goes no further under it than the
+    /// sides do, for a region and for an image.
+    #[test]
+    fn a_sharp_corner_reaches_no_further_than_an_edge() {
+        let polygon = |points: &[(f64, f64)]| {
+            let points: Vec<_> = points.iter().map(|&(x, y)| craft_geom::Point::new(x, y)).collect();
+            PathData::single(craft_geom::SubPath::polyline(&points, true))
+        };
+        let triangle = polygon(&[(0.0, 0.0), (50.0, 20.0), (0.0, 40.0)]);
+        let notched = polygon(&[(0.0, 0.0), (100.0, 0.0), (100.0, 40.0), (0.0, 40.0), (50.0, 20.0)]);
+        let over = vec![(notched.clone(), fill())];
+        let (_, clip) = image_underlap(triangle.bounds().unwrap(), Some(triangle.clone()), &over, 0.1);
+        let mut regions = vec![(triangle, RegionFill { alpha: 0.5, ..fill() }), (notched, fill())];
+        underlap(&mut regions);
+        for wide in [&regions[0].0, &clip.unwrap()] {
+            assert!((wide.bounds().unwrap().x1 - 51.0).abs() < 0.01, "{wide:?}");
+        }
     }
 
     /// Nothing reaches under a see-through region or one that overprints, which go first and reach
