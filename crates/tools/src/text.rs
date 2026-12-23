@@ -39,7 +39,7 @@
 use std::ops::Range;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use craft_geom::{BezPath, Homography, Point, Rect, Shape};
+use craft_geom::{BezPath, Homography, Point, Rect, Shape, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::hit::hit_test;
 use vectorcraft_doc::{NodeId, NodeKind, Quotes, TextKind, TextObject, TextRun, TypeFragment};
@@ -1106,7 +1106,7 @@ impl TypeTool {
 
     /// The text a press at `p` on a port of selected type loads. The characters come first: the ports
     /// of area type reach into its frame, and those of type on a closed path lie on the path along the
-    /// characters. A press on a character there, more than [`PORT_INSIDE_PX`] from the frame's side
+    /// characters. A press on a character there, more than [`PORT_INSIDE_PX`] on screen from the frame's side
     /// or the path, edits the text (None), and so does one on a character of other type: the type being
     /// edited, or the type a click there edits ([`Self::type_under`]).
     fn port_text(&self, cx: &ToolContext, p: Point) -> Option<LoadedText> {
@@ -1119,10 +1119,15 @@ impl TypeTool {
         let edited = self.current(cx).filter(|_| self.editing == Some(id));
         let t = edited.as_ref().or_else(|| Self::text(cx, id))?;
         let at = Self::layout_point(cx, id, t, p)?;
-        let c = t.xf.as_coeffs();
-        let inside = cx.tol(PORT_INSIDE_PX) / c[0].hypot(c[1]).max(1e-9);
+        // The layout distance along unit `normal` that is PORT_INSIDE_PX on screen from a line across it.
+        let inside = |normal: Vec2| {
+            let [a, b, c, d, ..] = t.xf.as_coeffs();
+            let line = Vec2::new(c * normal.x - a * normal.y, d * normal.x - b * normal.y);
+            cx.tol(PORT_INSIDE_PX) * line.hypot() / t.xf.determinant().abs()
+        };
         let quads = || vectorcraft_text::selection_quads(&self.layout(t), 0, edit::runs_len(&t.runs));
         let over = if let TextKind::Area { frame } = &t.kind {
+            let inside = inside(Vec2::new(1.0, 0.0));
             let within = Point::new(if text.before() { at.x - inside } else { at.x + inside }, at.y);
             // A space at a line's end can lie outside the frame, where the port takes the press.
             frame.bounds().is_some_and(|b| b.contains(within)) && quads().iter().any(|q| quad_contains(q, at))
@@ -1133,7 +1138,7 @@ impl TypeTool {
             quads().iter().any(|q| {
                 let up = (q[0] - q[3]).normalize();
                 let side = (q[0].midpoint(q[2]) - port).dot(up).signum();
-                quad_contains(q, at) && (at - port).dot(up) * side > inside
+                quad_contains(q, at) && (at - port).dot(up) * side > inside(up)
             })
         };
         (!over).then_some(text)

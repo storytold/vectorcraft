@@ -2273,7 +2273,8 @@ fn a_press_on_the_port_of_a_frame_in_front_of_other_type_loads_its_text() {
 }
 
 /// The out port of type on a closed path lies on the path below the first characters: a press on
-/// their side of the path edits the text, and one on the path or past it loads it.
+/// their side of the path edits the text, and one on the path or past it loads it. How far that side
+/// starts from the path is the same on screen for type scaled along or across the path.
 #[test]
 fn a_press_on_a_character_over_the_port_of_a_closed_path_edits_the_text() {
     let (mut d, id) = crate::testutil::doc_with_path_type();
@@ -2284,21 +2285,51 @@ fn a_press_on_a_character_over_the_port_of_a_closed_path_edits_the_text() {
         path.line_to(*p);
     }
     path.close_path();
+    let (mut sel, p) = (Selection::default(), paint());
+    sel.set([id]);
+    let port = Point::new(100.0 + PORT_RISE_PX, 300.0);
+    for scale in [(1.0, 1.0), (1.0, 4.0), (4.0, 1.0)] {
+        let xf = craft_geom::Affine::scale_non_uniform(scale.0, scale.1);
+        let t = text_mut(&mut d, id);
+        t.xf = xf;
+        t.kind = TextKind::OnPath { path: craft_geom::PathData::from_bezpath(&(xf.inverse() * &path)), start: 0.0, end: None };
+        t.runs = vec![TextRun::new("HHH", CharStyle { size: 30.0, ..Default::default() })];
+        let c = cx(&d, &sel, &p);
+        for (dy, edits) in [(-4.0, true), (-1.0, false), (0.0, false), (3.0, false)] {
+            let case = format!("scaled {scale:?}, {dy} from the path");
+            let at = Point::new(port.x, port.y + dy);
+            assert!(port_at(&c, at).is_some(), "{case}: within the port's reach");
+            let mut tool = TypeTool::new("typeOnPath");
+            tool.start_editing(id, 3);
+            assert_eq!(tool.cursor(&c, at, Mods::default()) == Cursor::Arrow, !edits, "{case}");
+            click(&mut tool, &c, at.x, at.y);
+            assert_eq!((tool.editing.is_some(), tool.loaded.is_some()), (edits, !edits), "{case}");
+        }
+    }
+}
+
+/// The port of a sheared frame takes a press on a letter up to the same distance on screen from the
+/// frame's slanted side.
+#[test]
+fn a_port_of_a_sheared_frame_reaches_as_far_over_the_letters() {
+    let (mut d, ids) = area_frames(&["HHH"]);
+    let id = ids[0];
     let t = text_mut(&mut d, id);
-    t.kind = TextKind::OnPath { path: craft_geom::PathData::from_bezpath(&path), start: 0.0, end: None };
     t.runs = vec![TextRun::new("HHH", CharStyle { size: 30.0, ..Default::default() })];
+    // The left side runs down and right at 45 degrees.
+    t.xf = craft_geom::Affine::new([1.0, 0.0, 1.0, 1.0, 50.0, 50.0]);
+    let port = port_centre(t, Port::In, 1.0).unwrap();
     let (mut sel, p) = (Selection::default(), paint());
     sel.set([id]);
     let c = cx(&d, &sel, &p);
-    let port = Point::new(100.0 + PORT_RISE_PX, 300.0);
-    for (dy, edits) in [(-4.0, true), (0.0, false), (3.0, false)] {
-        let at = Point::new(port.x, port.y + dy);
-        assert!(port_at(&c, at).is_some(), "{dy}: within the port's reach");
-        let mut tool = TypeTool::new("typeOnPath");
-        tool.start_editing(id, 3);
-        assert_eq!(tool.cursor(&c, at, Mods::default()) == Cursor::Arrow, !edits, "{dy}");
+    // 1.8 px to the right of the side is under 1.5 px from it, and 3 px is over.
+    for (dx, edits) in [(1.8, false), (3.0, true)] {
+        let at = Point::new(port.x + dx, port.y);
+        assert_eq!(port_at(&c, at), Some((id, Port::In)), "{dx}: within the port's reach");
+        let mut tool = TypeTool::new("type");
+        assert!(tool.on_character(&c, id, at), "{dx}: on the first letter");
         click(&mut tool, &c, at.x, at.y);
-        assert_eq!((tool.editing.is_some(), tool.loaded.is_some()), (edits, !edits), "{dy}");
+        assert_eq!((tool.editing.is_some(), tool.loaded.is_some()), (edits, !edits), "{dx}");
     }
 }
 
