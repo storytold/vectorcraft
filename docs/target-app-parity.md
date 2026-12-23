@@ -747,8 +747,6 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 - SVG gradients: freeform gradients, and gradients that mix spot and process stops, are written as images or approximated stops;
 
-- Eyedropper: pressing in the document and dragging out of the window to sample a color on the desktop (Sample Color from Screen is a separate command)
-
 <a id="parity-area-colour-swatches-gradients-patterns-mesh-recolor-basis"></a>
 
 **Assessment basis**
