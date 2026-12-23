@@ -66,6 +66,8 @@ pub use layers::{
     layered_ai_from,
 };
 pub(super) use layers::{layered, program_alone};
+#[cfg(test)]
+pub(crate) use page_pictures::PICTURE_PIXELS;
 pub use page_pictures::{is_page_picture, page_picture_key};
 pub(crate) use slots::MAX_TEXT;
 pub use slots::is_loss;

@@ -8,6 +8,7 @@ use super::build::{
     PAGE_MOVE, Page, ReadText, alone_scale, build, build_from, build_on_page, build_weighing, build_without_page, clear_compact_masks, reid_page_art,
     scale_symbol_art,
 };
+use super::page_pictures::wants_page_pictures;
 use super::slots::{DREW_DIFFERENTLY, LAYERS_UNREAD};
 use super::{Affine, Arc, Cow, Document, Imported, Node, NodeKind, PathData, Rect, Vec2, ai};
 
@@ -537,8 +538,10 @@ pub fn ai_layers_alone_decoded_with_fonts(
     // An envelope of type opens live only where the layers with it draw as the page, as the other
     // live envelopes do: the PDF part is imported to compare them with. Should none open live, the
     // layers open alone as they would have, the envelopes keeping their drawn art ([`layered_ai_from`]).
-    // Linked files that show a preview wait on it too: it may have their pictures.
-    let waits = structure.warped_type.has_envelopes() || structure.warnings.iter().any(|w| w == ai::LINKED_PREVIEWS);
+    // Linked files that show a preview wait on it too: it may have their pictures. Placed pages and
+    // EPS files keep their preview whatever it has.
+    let documents = structure.placed_pages.iter().map(|p| p.id).chain(structure.placed_eps.iter().map(|p| p.id)).collect();
+    let waits = structure.warped_type.has_envelopes() || wants_page_pictures(&structure.doc, &documents);
     if waits && alone_scale(&structure, &data, pages, unit, &mut text).is_some() {
         let alone = Some(Box::new(AlonePageFrames { pages: pages.to_vec(), unit }));
         return Err(AiLayers {
@@ -620,6 +623,15 @@ impl AiLayers {
             page_frame: AiPageFrame::Artboard,
             pdf_trim: None,
         }
+    }
+
+    /// The layers without the PDF part, and the notes on them, when they waited on it only for their
+    /// envelopes of type or the pictures of their linked files ([`ai_layers_alone`]): what they open
+    /// as when it can't be imported. The envelopes keep their drawn art and the images their previews.
+    pub fn open_alone(self) -> Option<(Document, Vec<String>)> {
+        let Self { data, structure, alone, mut text, .. } = self;
+        let (data, structure, pages) = (data.ok()?, structure?.ok()?, alone?);
+        build_without_page(structure, &data, &pages.pages, pages.unit, &mut text, None).ok()?.ok()
     }
 
     /// Keep the original PDF frame available when the output is cropped to painted bounds.

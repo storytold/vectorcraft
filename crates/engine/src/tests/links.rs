@@ -2507,9 +2507,12 @@ fn a_link_that_shows_the_pdf_parts_copy_is_output_from_its_file_once_that_is_bac
         ("pic.K", plate_eps([255, 255, 255, 0]).into_bytes()),
         ("photo.eps", main.as_bytes().to_vec()),
     ];
-    for (files, clipped, spot) in [(&in_one[..], true, true), (&in_files[..], false, false)] {
+    // The last path is written another way than the one its file is found at, as `C:/…` is on Windows.
+    for (files, stored, clipped, spot) in
+        [(&in_one[..], "photo.eps", true, true), (&in_files[..], "photo.eps", false, false), (&in_one[..], "./photo.eps", true, true)]
+    {
         let dir = Folder::new("page-copy-output");
-        let at = dir.file("photo.eps").replace('\\', "/");
+        let at = format!("{}/{stored}", dir.0.to_string_lossy().replace('\\', "/"));
         let place = format!(
             "%AI5_BeginPlace\n%%FileType: 1\n[0.1 0 0 -0.1 20 80] 0 0 600 300 4 4 0\n({at})`\n%%IncludeFile:{at}\n\
              %AI26_BeginPlacedObjectPreview\n2 1 8 32 17 \x7f\x10\x10\x60\x7f\x10\x10\x60\n%AI26_EndPlacedObjectPreview\n~\n%AI5_EndPlace\n"
@@ -2536,7 +2539,7 @@ fn a_link_that_shows_the_pdf_parts_copy_is_output_from_its_file_once_that_is_bac
         full.visit_images(|_, im| found.push((im.width, im.height, im.link.as_ref().is_some_and(|l| l.hash.is_some() && l.size.is_some()))));
         full.walk(|n| clips += usize::from(matches!(n.kind, NodeKind::Group { clip: true, .. })));
         assert_eq!(found, [(2, 2, true)], "the file's pixels and link details");
-        assert_eq!(clips == 1, clipped, "the file's clipping path");
+        assert_eq!(clips, usize::from(clipped), "the file's clipping path");
         assert_eq!(full.swatches.iter().any(|w| w.name == "PANTONE 185 C"), spot);
         assert!(doc.images[key].is_proxy(), "the document keeps the copy until links are updated");
     }

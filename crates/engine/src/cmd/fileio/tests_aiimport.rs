@@ -123,6 +123,50 @@ fn an_ai_file_read_from_its_layers_alone_keeps_the_cmyk_profile_of_its_pdf_part(
     assert_eq!(vectorcraft_color::cms::icc_bytes(&name).unwrap().as_ref(), icc.as_slice());
 }
 
+/// A `.ai` whose layers waited on its PDF part only for the picture of a missing linked file opens
+/// from them when the PDF part can't be imported, with the bleed and the CMYK profile it says.
+#[test]
+fn an_ai_file_with_a_missing_link_keeps_its_bleed_and_profile_when_its_pdf_part_cant_be_read() {
+    // Opening it registers a profile, which changes the generation other tests read.
+    if !crate::tests::in_own_process(
+        "cmd::fileio::tests_aiimport::an_ai_file_with_a_missing_link_keeps_its_bleed_and_profile_when_its_pdf_part_cant_be_read",
+    ) {
+        return;
+    }
+    let icc = vectorcraft_testkit::pdf::made_up_cmyk_profile("Unread CMY");
+    let place = "%AI5_BeginPlace\n%%FileType: 1\n[0.1 0 0 -0.1 -789.15 904.15] 8091.5 8241.5 8691.5 8541.5 4 4 0\n(/no/such/folder/photo.png)`\n\
+         %AI26_BeginPlacedObjectPreview\n2 1 8 32 17 \x7f\x10\x10\x60\x7f\x10\x10\x60\n%AI26_EndPlacedObjectPreview\n~\n%AI5_EndPlace\n";
+    let head = format!("%AI3_TemplateBox: 100 50 100 50\n{}", ai::layer("Photo", place));
+    let extra = first_extra(1) + 2;
+    let page = |p: PdfPage| PdfPage {
+        media: [0.0, 0.0, 220.0, 120.0],
+        bleed: Some([0.0, 0.0, 220.0, 120.0]),
+        trim: Some([10.0, 10.0, 210.0, 110.0]),
+        resources: format!("{} /ColorSpace << /CS0 [/ICCBased {extra} 0 R] >>", p.resources),
+        ..p
+    };
+    // The page's content is the one it draws, and with `refused` one more, which the import refuses.
+    let contents = format!("[4 0 R {} 0 R]", extra + 2);
+    let refused = format!("<< /Length 1 {REFUSED_CONTENT} >>\nstream\nq\nendstream");
+    let objects = [&vectorcraft_testkit::pdf::cmyk_profile_object(&icc), contents.as_str(), refused.as_str()];
+    let file = half_outlined_ai_with(Some("first draft"), 0, "/CS0 cs 0 1 1 0 scn 120 20 40 40 re f", &head, page, &objects);
+    let (from, to) = (b"/Contents 4 0 R".as_slice(), format!("/Contents {} 0 R", extra + 1));
+    assert_eq!(from.len(), to.len());
+    let at = file.windows(from.len()).position(|w| w == from).unwrap();
+    let mut unreadable = file.clone();
+    unreadable[at..at + to.len()].copy_from_slice(to.as_bytes());
+    for (file, unread) in [(&file, false), (&unreadable, true)] {
+        let loaded = load_with("photo.ai", file, &LoadOptions::default()).unwrap();
+        let warnings = &loaded.warnings;
+        assert_eq!(warnings.iter().any(|w| w.starts_with("the PDF part couldn't be read (")), unread, "{warnings:?}");
+        assert!(loaded.editing_data && warnings.iter().any(|w| w == vectorcraft_eps::LINKED_PREVIEWS), "{warnings:?}");
+        assert_eq!(names(&loaded.doc.layers), ["Photo", "Art"], "{warnings:?}");
+        assert_eq!(loaded.doc.setup.bleed, [10.0; 4], "{warnings:?}");
+        let name = loaded.doc.color_profiles.cmyk.clone().expect("tagged with the PDF part's CMYK profile");
+        assert_eq!(vectorcraft_color::cms::icc_bytes(&name).unwrap().as_ref(), icc.as_slice());
+    }
+}
+
 /// The sample `.ai` with its private data `private` cut into streams of `size` bytes, each
 /// deflated on its own, and `content` more in its page's content stream dictionary.
 fn deflated_streams(private: &[u8], size: usize, content: &str) -> Vec<u8> {

@@ -15,6 +15,23 @@ const CORNER_REACH: f64 = 0.1;
 /// The most pairs of a layer image and a page picture compared: past it the previews stay.
 const MAX_PICTURE_PAIRS: usize = 1_000_000;
 
+/// The most bytes of pixels decoded, over all the pictures of a page, to take them as previews: the
+/// linked images whose pictures are past it keep the previews they have.
+const MAX_PICTURE_PIXELS: u64 = 1 << 30;
+
+#[cfg(test)]
+thread_local! {
+    /// In place of [`MAX_PICTURE_PIXELS`] on this thread.
+    pub(crate) static PICTURE_PIXELS: std::cell::Cell<u64> = const { std::cell::Cell::new(MAX_PICTURE_PIXELS) };
+}
+
+fn max_picture_pixels() -> u64 {
+    #[cfg(test)]
+    return PICTURE_PIXELS.get();
+    #[cfg(not(test))]
+    MAX_PICTURE_PIXELS
+}
+
 /// Where three corners of an image are, its pixels' origin first: images with the same ones show
 /// their pixels in the same place, the same way round.
 type Corners = [craft_geom::Point; 3];
@@ -63,15 +80,86 @@ fn shown_images<'a>(nodes: &'a [Arc<Node>], masked: bool, out: &mut Vec<(&'a Nod
 /// A page's picture taken for a linked image: its key and its size in pixels.
 type Taken = (String, (u32, u32));
 
+/// Does the image `im` (object `n`) of `doc` show the preview of a linked file that the page may
+/// have a picture of? Those in `skip`, placed documents, keep their preview.
+fn shows_preview(doc: &Document, skip: &BTreeSet<NodeId>, n: &Node, im: &ImageObject) -> bool {
+    im.link.is_some() && !skip.contains(&n.id) && doc.images.get(&im.key).is_some_and(ImageBlob::is_proxy)
+}
+
+/// Does `doc` show a linked image that [`take_page_pictures`] looks for on the page?
+pub(super) fn wants_page_pictures(doc: &Document, skip: &BTreeSet<NodeId>) -> bool {
+    let mut layers = vec![];
+    shown_images(&doc.layers, false, &mut layers);
+    layers.iter().any(|(n, im, _)| shows_preview(doc, skip, n, im))
+}
+
+/// The pictures of a page as previews. Each is made once, whatever the files it is taken for, and
+/// the pixels decoded for all of them stay within [`MAX_PICTURE_PIXELS`].
+struct PagePictures<'a> {
+    page: &'a Document,
+    /// The bytes of pixels that may still be decoded.
+    left: u64,
+    /// Each picture, by its own key and its mask's, with the key of its content.
+    made: BTreeMap<(&'a str, Option<&'a str>), Option<(ImageBlob, String)>>,
+    /// Whether each picture has transparent pixels of its own, by its key.
+    clear: BTreeMap<&'a str, bool>,
+}
+
+impl<'a> PagePictures<'a> {
+    fn of(page: &'a Document) -> Self {
+        Self { page, left: max_picture_pixels(), made: BTreeMap::new(), clear: BTreeMap::new() }
+    }
+
+    /// Takes the pixels of the picture `key` from what may still be decoded: `false` past it.
+    fn may_decode(&mut self, key: &str) -> bool {
+        let size = self.page.images.get(key).and_then(|b| vectorcraft_doc::header_size(&b.bytes));
+        let left = size.and_then(|(w, h)| self.left.checked_sub(u64::from(w).saturating_mul(u64::from(h)).saturating_mul(4)));
+        self.left = left.unwrap_or(self.left);
+        left.is_some()
+    }
+
+    /// The picture `key` with the image `alpha` as its alpha ([`picture_blob`]), and the key of its content.
+    fn picture(&mut self, key: &'a str, alpha: Option<&'a str>) -> Option<&(ImageBlob, String)> {
+        if !self.made.contains_key(&(key, alpha)) {
+            let blob = if alpha.is_none() || self.may_decode(key) { picture_blob(self.page, key, alpha) } else { None };
+            let made = blob.map(|blob| {
+                let content = blob.content_key();
+                (blob, content)
+            });
+            self.made.insert((key, alpha), made);
+        }
+        self.made.get(&(key, alpha))?.as_ref()
+    }
+
+    /// Does the picture `key` have transparent pixels of its own, as the PDF import gives one with a
+    /// soft mask? Also `true` when they can't be looked at.
+    fn has_clear_pixels(&mut self, key: &'a str) -> bool {
+        if let Some(clear) = self.clear.get(key) {
+            return *clear;
+        }
+        let jpeg = |b: &ImageBlob| matches!(craft_image_codecs::detect(&b.bytes), Some(craft_image_codecs::Format::Jpeg));
+        let clear = match self.page.images.get(key) {
+            Some(blob) if jpeg(blob) => false,
+            Some(blob) if self.may_decode(key) => {
+                let img = vectorcraft_doc::decode::decode_within(&blob.bytes, vectorcraft_doc::MAX_RASTER_ALLOC).ok().flatten();
+                img.is_none_or(|(img, _)| img.color().has_alpha() && img.into_rgba8().pixels().any(|px| px.0[3] < u8::MAX))
+            }
+            _ => true,
+        };
+        self.clear.insert(key, clear);
+        clear
+    }
+}
+
 /// The linked images of `doc` that show a preview take the pixels the page has of them, and stay
 /// linked, with those pixels as their preview. An image takes the page's picture that is at its
 /// place, or at the other place its data gives (`placed`: a move in the preview's pixels, kept
 /// right for the new ones), when there is one such picture with more pixels and no other image of
 /// the layers is there. Those in `skip` keep their preview, as do images whose picture is in ink
-/// amounts, which a preview can't hold, masked ones whose picture has a soft mask: it may be the
-/// same mask, which would then cover them twice, and ones no mask covers whose picture is in a
-/// masked group: its pixels alone don't look as they do on the page. `notes` then says which pictures the linked
-/// images show.
+/// amounts, which a preview can't hold, masked ones whose picture has a soft mask or transparent
+/// pixels: they may be the same mask, which would then cover them twice, and ones no mask covers
+/// whose picture is in a masked group: its pixels alone don't look as they do on the page. `notes`
+/// then says which pictures the linked images show.
 pub(super) fn take_page_pictures(
     doc: &mut Document,
     frame: &Frame<'_>,
@@ -84,8 +172,7 @@ pub(super) fn take_page_pictures(
     {
         let mut layers = vec![];
         shown_images(&doc.layers, false, &mut layers);
-        let previews =
-            |n: &Node, im: &ImageObject| im.link.is_some() && !skip.contains(&n.id) && doc.images.get(&im.key).is_some_and(ImageBlob::is_proxy);
+        let previews = |n: &Node, im: &ImageObject| shows_preview(doc, skip, n, im);
         if !layers.iter().any(|(n, im, _)| previews(n, im)) {
             return;
         }
@@ -115,8 +202,7 @@ pub(super) fn take_page_pictures(
                 Some((n, im, group_masked, c, alone))
             })
             .collect();
-        // The key of each picture (by its own key and its mask's) taken for a file, by its path.
-        let mut keys: BTreeMap<(&str, Option<&str>, &str), Option<String>> = BTreeMap::new();
+        let mut made = PagePictures::of(frame.page);
         for ((n, im, group_masked), place) in layers.iter().zip(&places).filter(|((n, im, _), _)| previews(n, im)) {
             let mut here = pictures.iter().filter(|(_, _, _, c, _)| at(place, c));
             let (Some((picture, shown, page_masked, _, true)), None) = (here.next(), here.next()) else { continue };
@@ -126,18 +212,13 @@ pub(super) fn take_page_pictures(
             }
             let Some((alpha, link)) = picture_alpha(picture, shown).zip(im.link.as_ref()) else { continue };
             let masked = *group_masked || has_mask(n);
-            if (masked && alpha.is_some()) || (!masked && *page_masked) {
+            if (masked && (alpha.is_some() || made.has_clear_pixels(&shown.key))) || (!masked && *page_masked) {
                 continue;
             }
-            let key = keys.entry((&shown.key, alpha, &link.path)).or_insert_with(|| {
-                let blob = picture_blob(frame.page, &shown.key, alpha)?;
-                let key = page_picture_key(&ai::linked_key(&blob, &link.path));
-                blobs.insert(key.clone(), blob);
-                Some(key)
-            });
-            if let Some(key) = key {
-                found.insert(n.id, (key.clone(), (shown.width, shown.height)));
-            }
+            let Some((blob, content)) = made.picture(&shown.key, alpha) else { continue };
+            let key = page_picture_key(&ai::linked_content_key(content, &link.path));
+            blobs.entry(key.clone()).or_insert_with(|| blob.clone());
+            found.insert(n.id, (key, (shown.width, shown.height)));
         }
     }
     if found.is_empty() {

@@ -76,7 +76,7 @@ pub use read::{
 #[cfg(test)]
 pub(crate) use style::ART_STYLE_PARSES;
 
-pub(crate) use read::{clip_by_type, is_look_slot, linked_key};
+pub(crate) use read::{clip_by_type, is_look_slot, linked_content_key};
 pub(crate) use style::{MAX_LISTED, MAX_LISTED_NAME, warp_number};
 
 #[cfg(test)]

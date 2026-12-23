@@ -423,12 +423,26 @@ pub(super) fn without_pdf_part(bytes: &[u8], opts: &LoadOptions, e: EngineError)
     vectorcraft_doc::cancel::check()?;
     match read {
         Ok(Some((doc, warnings))) => {
-            let notes =
-                std::iter::once(format!("the PDF part couldn't be read ({e}): the file opened from its editing data")).chain(warnings).collect();
+            let notes = std::iter::once(unread_pdf_part(&e)).chain(warnings).collect();
             Ok(outlined_if_asked(doc, notes, opts))
         }
         Ok(None) => Err(e),
         Err(why) => Err(err(format!("{e}; its editing data couldn't be read either ({why})"))),
+    }
+}
+
+/// The note on a file opened from its editing data because its PDF part can't be read (`e`).
+fn unread_pdf_part(e: &EngineError) -> String {
+    format!("the PDF part couldn't be read ({e}): the file opened from its editing data")
+}
+
+/// `doc`, read from the layers of the editor's copy alone, with what the PDF part `opened` says of
+/// them: the `bleed` of its pages, and the CMYK profile its colours carry, which is the editing
+/// data's too.
+fn with_page_setup(doc: &mut Document, warnings: &mut Vec<String>, opened: &vectorcraft_pdf::Opened, bleed: [f64; 4]) {
+    doc.setup.bleed = bleed;
+    if doc.color_profiles.cmyk.is_none() {
+        opened.adopt_cmyk_profile(doc, warnings);
     }
 }
 
@@ -978,11 +992,7 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                             {
                                 (doc, warnings) = refitted;
                             }
-                            doc.setup.bleed = pages.bleed;
-                            // The CMYK profile the PDF part's colours carry is the editing data's too.
-                            if doc.color_profiles.cmyk.is_none() {
-                                o.adopt_cmyk_profile(&mut doc, &mut warnings);
-                            }
+                            with_page_setup(&mut doc, &mut warnings, o, pages.bleed);
                             vectorcraft_doc::cancel::check()?;
                             editing_data = true;
                             return Ok((doc, warnings));
@@ -990,7 +1000,23 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                         Err(read) => layers = Some(read),
                     }
                 }
-                match imported() {
+                let page = imported();
+                // Layers that only waited on a PDF part that can't be imported open as they would
+                // have without it. A placeholder is no loss to note.
+                if let Err(e) = &page
+                    && !matches!(e, EngineError::Cancelled)
+                    && let Ok(o) = &opened
+                    && let Some((mut doc, mut warnings)) = layers.take().and_then(vectorcraft_eps::AiLayers::open_alone)
+                {
+                    with_page_setup(&mut doc, &mut warnings, o, o.trim_pages().bleed);
+                    if !is_placeholder(e) {
+                        warnings.insert(0, unread_pdf_part(e));
+                    }
+                    vectorcraft_doc::cancel::check()?;
+                    editing_data = true;
+                    return Ok((doc, warnings));
+                }
+                match page {
                     Ok(r) => {
                         vectorcraft_doc::cancel::check()?;
                         // The editor's copy, read once the import is done with the pages, unless
