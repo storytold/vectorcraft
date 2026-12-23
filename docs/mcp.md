@@ -15448,8 +15448,8 @@ lands on:
   tool, `pointer_gesture`) also lands on the other art within `snappingTolerance`, wherever it was grabbed. One of the
   selection's anchors, or a corner of its image, placed file, type or symbol instance, lands on an anchor or corner of
   the other art ("anchor", "corner"). Else one of those lands on a path ("path"), or an edge of one of the
-  selection's paths lands on an anchor or corner, whichever is nearer. Along a straight edge the selection then slides until its bounds line up.
-  The selection still lines up by its edges and center, with ruler guides, or by the grabbed point as it does with
+  selection's paths lands on an anchor or corner, whichever is nearer. Along a straight edge the selection then
+  slides until its bounds line up. The selection still lines up by its edges and center, with ruler guides, or by the grabbed point as it does with
   this off: whichever of the two is nearer happens, measured to where the art meets the other art before it slides
   along it or goes to a crossing or a midpoint there, and it lines up when both are as near. Lined up on one axis alone,
   it also slides along the other onto the other art. With Shift it slides along the drag's own line until they meet,
@@ -15459,8 +15459,7 @@ lands on:
   search is limited, so in very dense art the selection may land on the nearest contact found by then, not the nearest
   of all. With View › Snap to Grid on (unless Prioritize Snap Targets Over Grid is on), or with Snap to Pixel on and its
   `moving` option on, its art does not land and the move snaps to the grid (with `forceSnapToGrid` off, only near a
-  grid line) or to whole pixels instead. A value other than `true` or `false` (a
-  boolean or that string) is refused.
+  grid line) or to whole pixels instead. A value other than `true` or `false` (a boolean or that string) is refused.
 - `snapActiveArtboardOnly` (Snap Only to the Active Artboard, off by default): moved, resized and drawn points
   snap only to art whose bounds touch the view's active artboard (`ViewInfo.artboard`; on its edge counts), and of
   the artboards only to that one, with Smart Guides and with View › Snap to Point alike. Ruler guides, the grid and pixels still snap, the path

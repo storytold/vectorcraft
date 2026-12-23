@@ -1042,6 +1042,12 @@ fn moved_from_inside(
 fn moved_with(down: &ToolContext, drag: &ToolContext, press: (f64, f64), by: (f64, f64), mods: Mods) -> (Vec2, Option<String>) {
     let mut t = SelectionTool::default();
     t.pointer(down, &ev(PointerKind::Down, press.0, press.1));
+    dragged_with(&mut t, drag, press, by, mods)
+}
+
+/// A drag of `t`, pressed at `press`, to `by` from there with `drag`'s settings: the move, and the
+/// label shown.
+fn dragged_with(t: &mut SelectionTool, drag: &ToolContext, press: (f64, f64), by: (f64, f64), mods: Mods) -> (Vec2, Option<String>) {
     let a = t.pointer(drag, &ev(PointerKind::Drag, press.0 + by.0, press.1 + by.1).with_mods(mods));
     let Some(Action::Preview(_, v)) = a.iter().find(|a| matches!(a, Action::Preview(..))) else { panic!("{a:?}") };
     let label = t.overlays(drag).iter().find_map(|o| match o {
@@ -1304,7 +1310,13 @@ fn a_move_from_inside_lands_on_nothing_hidden_or_switched_off() {
     s.add(id);
     let on = ToolContext { snap_moved_nearest: true, ..cx(&d, &s, &p) };
     let (press, by, none) = ((140.0, 140.0), (299.0 - 170.0, 399.0 - 165.0), Mods::default());
-    let moved = |drag: &ToolContext| moved_with(&on, drag, press, by, none);
+    // The drag lands with everything on, then goes on with `drag`'s settings.
+    let moved = |drag: &ToolContext| {
+        let mut t = SelectionTool::default();
+        t.pointer(&on, &ev(PointerKind::Down, press.0, press.1));
+        dragged_with(&mut t, &on, press, by, none);
+        dragged_with(&mut t, drag, press, by, none)
+    };
     let (m, label) = moved(&on);
     assert!(!moved_by(m, by), "{m:?}");
     assert_eq!(label.as_deref(), Some("anchor"));
@@ -1332,6 +1344,41 @@ fn a_move_from_inside_lands_on_nothing_hidden_or_switched_off() {
     let (m, label) = moved_from_inside(&hidden, id, press, by, none, true);
     assert!(moved_by(m, by), "{m:?}: onto hidden art");
     assert_eq!(label, None);
+}
+
+/// Snap Moved Objects by Nearest Point: the anchor of a guide object in the moved selection lands on
+/// other art while the guides show, and stops landing once they are hidden during the drag, also with
+/// Shift.
+#[test]
+fn a_guide_hidden_during_a_move_from_inside_stops_landing() {
+    let (square, id) = doc_with_rect();
+    // The guide's end (130, 130), inside the square, comes 1.4 pt and 2 pt from the end of the path,
+    // which is out of reach of the square's corners, edges and center.
+    for (end, by, want, shift) in [((371.0, 259.0), (240.0, 128.0), (241.0, 129.0), false), ((372.0, 130.0), (240.0, 0.0), (242.0, 0.0), true)] {
+        let mut d = with_lines(square.clone(), &[(end, (600.0, 560.0))]);
+        let (l, n) = (d.layers[0].id, d.alloc_id());
+        let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&[Point::new(130.0, 130.0), Point::new(160.0, 145.0)], false));
+        let mut line = vectorcraft_doc::Node::path(n, path, vectorcraft_doc::Appearance::default_art());
+        if let NodeKind::Path { guide, .. } = &mut line.kind {
+            *guide = true;
+        }
+        d.insert(Some(l), 1, line).unwrap();
+        let (mut s, p) = (Selection::default(), paint());
+        s.add(id);
+        s.add(n);
+        let on = cx(&d, &s, &p);
+        let (press, mods) = ((130.0, 160.0), Mods { shift, ..Mods::default() });
+        let mut t = SelectionTool::default();
+        t.pointer(&on, &ev(PointerKind::Down, press.0, press.1));
+        let (m, label) = dragged_with(&mut t, &on, press, by, mods);
+        assert!(moved_by(m, want), "{m:?}: guides shown, shift {shift}");
+        assert_eq!(label.as_deref(), Some("anchor"), "shift {shift}");
+        // The same drag goes on with the guides hidden.
+        let hidden = ToolContext { guides: false, guides_visible: false, ..on };
+        let (m, label) = dragged_with(&mut t, &hidden, press, by, mods);
+        assert!(moved_by(m, by), "{m:?}: guides hidden during the drag, shift {shift}");
+        assert_eq!(label, None, "shift {shift}");
+    }
 }
 
 /// #3716: a press a few pixels from an anchor grabs the object by that anchor, but the drag
