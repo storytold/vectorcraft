@@ -1459,6 +1459,31 @@ fn the_shadow_of_images_near_the_region_gives_a_warning() {
     }
 }
 
+/// The shadow of a group of brushed paths is reported when they are close enough to the artboard for
+/// their brush art to be tried, and none of it reaches it: the art of a round nib, and the fill of a
+/// path too short for its brush's first copy. A clear fill on such a path draws nothing.
+#[test]
+fn the_shadow_of_brushed_art_cropped_off_the_drawing_gives_a_warning() {
+    for (brush, side, fill, draws) in [("3 pt. Round", 30.0, 0.0, true), ("Leaves", 1.0, 1.0, true), ("Leaves", 1.0, 0.0, false)] {
+        let d = doc_with(|d| {
+            let sides = [-5.0 - side, 205.0].map(|x| {
+                let (black, square) = (Paint::solid(Color::BLACK), shapes::rectangle(Rect::new(x, 40.0, x + side, 40.0 + side)));
+                let mut n = path(d, square, black.clone(), black, 1.0);
+                n.appearance.fill_mut().unwrap().opacity = fill;
+                n.appearance.stroke_mut().unwrap().brush = Some(brush.into());
+                Arc::new(n)
+            });
+            let mut group = Node::group(d.alloc_id(), sides.to_vec());
+            group.appearance.effects.push(vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params: Default::default(), visible: true });
+            vec![group]
+        });
+        let what = format!("{brush}, side {side}, fill {fill}");
+        let out = export(&d, &DxfOptions { version: DxfVersion::R2000, crop: true, ..opts(&d) }).unwrap();
+        assert!(entities(&out).is_empty(), "{what}: {:?}", kinds(&out));
+        assert_eq!(out.warnings.iter().any(|w| w.contains("raster effects")), draws, "{what}: {:?}", out.warnings);
+    }
+}
+
 /// The steps of a blend with hidden keys draw, so the shadow of such blends cropped off the drawing
 /// is reported.
 #[test]

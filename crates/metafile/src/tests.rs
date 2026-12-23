@@ -977,6 +977,30 @@ fn the_shadow_of_images_near_the_page_gives_a_warning() {
     }
 }
 
+/// The shadow of a group of brushed paths is reported when they are close enough to the artboard for
+/// their brush art to be tried, and none of it reaches it: the art of a round nib, and the fill of a
+/// path too short for its brush's first copy. A clear fill on such a path draws nothing.
+#[test]
+fn the_shadow_of_brushed_art_off_the_page_gives_a_warning() {
+    for (brush, side, fill, draws) in [("3 pt. Round", 30.0, 0.0, true), ("Leaves", 1.0, 1.0, true), ("Leaves", 1.0, 0.0, false)] {
+        let what = format!("{brush}, side {side}, fill {fill}");
+        let square = |x: f64| {
+            let mut n = path(shapes::rectangle(Rect::new(x, 40.0, x + side, 40.0 + side)), red(), blue(), 1.0);
+            n.appearance.fill_mut().unwrap().opacity = fill;
+            n.appearance.stroke_mut().unwrap().brush = Some(brush.into());
+            Arc::new(n)
+        };
+        let mut group = Node::group(NodeId(0), vec![square(-5.0 - side), square(105.0)]);
+        group.appearance.effects.push(vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params: Default::default(), visible: true });
+        let d = doc_with(100.0, 100.0, vec![group]);
+        for clips in [true, false] {
+            let (ops, warnings) = crate::scene::Scene::new(&d, d.artboards[0].rect, clips).run();
+            assert!(fills(&ops).is_empty(), "{what}, clips {clips}: {ops:?}");
+            assert_eq!(warnings.iter().any(|w| w.contains("raster effects")), draws, "{what}, clips {clips}: {warnings:?}");
+        }
+    }
+}
+
 /// The steps of a blend with hidden keys draw, so the shadow of such blends off the page is
 /// reported.
 #[test]

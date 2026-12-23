@@ -110,12 +110,6 @@ fn clip_reaches(clip: &Node, region: Rect) -> bool {
     vectorcraft_effects::clip_outline(clip).is_some_and(|(path, _)| !path.elements().is_empty() && overlaps(path.bounding_box(), region))
 }
 
-/// Report the stroke lobes baked into `n` and into the paths of a compound path.
-fn note_baked_lobes(n: &Node) {
-    stroke::note_baked_lobe_fallback(n);
-    stroke::note_baked_compound_lobe_fallback(n);
-}
-
 fn rgb_of(c: &vectorcraft_color::Color) -> [u8; 3] {
     let [r, g, b, _] = c.to_rgba8(1.0);
     [r, g, b]
@@ -305,9 +299,6 @@ impl<'a> Scene<'a> {
         if self.is_clear(n.opacity) {
             return;
         }
-        if !off {
-            note_baked_lobes(n);
-        }
         let (painted, cropped) = (self.painted, self.cropped);
         let opacity = self.opacity;
         self.opacity *= n.opacity.clamp(0.0, 1.0);
@@ -391,19 +382,20 @@ impl<'a> Scene<'a> {
         }
         self.opacity = opacity;
         self.raster = raster;
-        if !off {
-            self.note_losses(n, self.painted > painted, self.cropped > cropped);
-        } else if self.painted > painted {
-            note_baked_lobes(n);
-            self.note_losses(n, true, self.cropped > cropped);
-        } else if self.cropped == cropped {
-            // Art near the region that painted nothing on it is left out as art far from it is.
+        let written = self.painted > painted;
+        // Off the region, a look loses nothing unless some of its art was written.
+        if !off || written {
+            stroke::note_baked_lobe_fallback(n);
+            stroke::note_baked_compound_lobe_fallback(n);
+            self.note_losses(n, written, self.cropped > cropped);
+        }
+        if off && !written && self.cropped == cropped {
             self.count_cropped(n);
         }
     }
 
-    /// Count `n`, which is left out off the region, in [`Self::cropped`] when it is inside an object
-    /// with a raster effect and draws something.
+    /// Count `n`, left out off the region, in [`Self::cropped`] when it is inside an object with a
+    /// raster effect and draws something.
     fn count_cropped(&mut self, n: &Node) {
         if self.raster && !self.warned(RASTER_FX) && !self.is_clear(n.opacity) {
             let (doc, mut left) = (self.doc, self.look_left);
@@ -448,8 +440,7 @@ impl<'a> Scene<'a> {
             (None, false)
         };
         let clipped = outline.is_some();
-        // Whether art was written whole that the clipping path clips.
-        let mut whole = false;
+        let mut clipped_art = false;
         if !off || clip_reaches(first, self.region) {
             let start = self.painted;
             let outer_crop = self.crop;
@@ -465,7 +456,7 @@ impl<'a> Scene<'a> {
             }
             let before = self.painted;
             rest.iter().for_each(|c| self.node(c, false));
-            whole = !clipped && self.painted > before;
+            clipped_art = self.painted > before;
             if lobes && (!off || self.painted > start) {
                 stroke::note_lobe_fallback();
             }
@@ -477,9 +468,9 @@ impl<'a> Scene<'a> {
         if let Some(s) = &paint.stroke {
             self.node(s, false);
         }
-        // Of a group off the region, the clipped art alone counts: its clipping path's stroke can be
-        // all that is written.
-        if whole || (!off && !clipped && self.painted > painted) {
+        // Clipped art off the region is left out, not written whole.
+        let whole = if off { clipped_art } else { self.painted > painted };
+        if !clipped && whole {
             self.warn(CLIPPING);
         }
     }

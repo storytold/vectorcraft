@@ -503,6 +503,15 @@ mod tests {
         }
     }
 
+    /// Each icon a plug-in's manifest may name for its tool is drawn as itself.
+    #[test]
+    fn every_icon_a_plugin_tool_may_name_resolves() {
+        for name in vectorcraft_plugins::tool::ICONS {
+            assert_eq!(tool_icon(name), *name);
+            assert!(resolves(tool_icon(name)), "{name}");
+        }
+    }
+
     /// An unresolved name draws the fallback square silently, and the registration only logs a refused
     /// icon: this is what notices either, for the command icon set too.
     #[test]

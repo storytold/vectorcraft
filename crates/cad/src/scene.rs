@@ -525,12 +525,6 @@ fn clip_reaches(clip: &Node, region: Rect) -> bool {
     vectorcraft_effects::clip_outline(clip).is_some_and(|(path, _)| !path.elements().is_empty() && overlaps(path.bounding_box(), region))
 }
 
-/// Report the stroke lobes baked into `n` and into the paths of a compound path.
-fn note_baked_lobes(n: &Node) {
-    stroke::note_baked_lobe_fallback(n);
-    stroke::note_baked_compound_lobe_fallback(n);
-}
-
 /// The layer flags art inherits from the layers around it.
 #[derive(Clone, Copy)]
 struct LayerFlags {
@@ -745,9 +739,6 @@ impl<'a> Scene<'a> {
         if left_out && !layer {
             return;
         }
-        if !left_out && !off {
-            note_baked_lobes(n);
-        }
         let (points, cropped) = (self.points, self.cropped);
         let opacity = self.opacity;
         self.opacity *= n.opacity.clamp(0.0, 1.0);
@@ -847,22 +838,20 @@ impl<'a> Scene<'a> {
         }
         self.opacity = opacity;
         self.raster = raster;
-        if left_out {
-            return;
+        let written = self.points > points;
+        // Off the region, a look loses nothing unless some of its art was written.
+        if !left_out && (!off || written) {
+            stroke::note_baked_lobe_fallback(n);
+            stroke::note_baked_compound_lobe_fallback(n);
+            self.note_losses(n, written, self.cropped > cropped);
         }
-        if !off {
-            self.note_losses(n, self.points > points, self.cropped > cropped);
-        } else if self.points > points {
-            note_baked_lobes(n);
-            self.note_losses(n, true, self.cropped > cropped);
-        } else if self.cropped == cropped {
-            // Art near the region that wrote no entity is left out as art far from it is.
+        if off && !written && self.cropped == cropped {
             self.count_cropped(n);
         }
     }
 
-    /// Count `n`, which is left out off the region, in [`Self::cropped`] when it is inside an object
-    /// with a raster effect and draws something.
+    /// Count `n`, left out off the region, in [`Self::cropped`] when it is inside an object with a
+    /// raster effect and draws something.
     fn count_cropped(&mut self, n: &Node) {
         if self.raster && !self.warned(RASTER_FX) && !self.left_out(n.opacity) {
             // Art at 0% opacity counts in the versions that write it.
@@ -917,26 +906,25 @@ impl<'a> Scene<'a> {
             return;
         };
         let points = self.points;
-        // Whether art was written whole that the clipping path clips.
-        let mut whole = false;
         let paint = first.clip_paint();
         if let Some(background) = &paint.background {
             self.node(background, false);
         }
+        let mut clipped_art = false;
         if !off || clip_reaches(first, self.o.region) {
             if let Some(f) = &paint.fill {
                 self.node(f, false);
             }
             let before = self.points;
             rest.iter().for_each(|c| self.node(c, false));
-            whole = self.points > before;
+            clipped_art = self.points > before;
         }
         if let Some(s) = &paint.stroke {
             self.node(s, false);
         }
-        // Of a group off the region, the clipped art alone counts: its clipping path's stroke can be
-        // all that is written.
-        if whole || (!off && self.points > points) {
+        // Clipped art off the region is left out, not written whole.
+        let whole = if off { clipped_art } else { self.points > points };
+        if whole {
             self.warn(CLIPPING);
         }
     }
