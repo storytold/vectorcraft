@@ -652,6 +652,10 @@ type Word97Style = (u16, u16, Vec<u8>, Vec<u8>);
 struct Word97 {
     /// The main text's pieces: their text and whether it is stored compressed.
     pieces: Vec<(&'static str, bool)>,
+    /// The pieces' own properties (`Pcd.prm`), by piece; 0 for the ones past the end.
+    prms: Vec<u16>,
+    /// The lists of properties the Clx holds (`RgPrc`), which a Prm1 names.
+    prcs: Vec<Vec<u8>>,
     /// Character properties of characters `start..end`.
     chpx: Vec<(u32, u32, Vec<u8>)>,
     /// The character properties of character `cp`, instead of `chpx`'s.
@@ -777,12 +781,14 @@ impl Word97 {
         for (text, _) in &self.pieces {
             cps.push(cps.last().unwrap() + text.encode_utf16().count() as u32);
         }
-        let pcds = self.pieces.iter().zip(&stored).flat_map(|((_, compressed), &at)| {
+        let prms = self.prms.iter().copied().chain(std::iter::repeat(0));
+        let pcds = self.pieces.iter().zip(&stored).zip(prms).flat_map(|(((_, compressed), &at), prm)| {
             let fc = if *compressed { (at * 2) | 0x4000_0000 } else { at };
-            [&[0u8, 0][..], &fc.to_le_bytes(), &[0, 0]].concat()
+            [&[0u8, 0][..], &fc.to_le_bytes(), &prm.to_le_bytes()].concat()
         });
         let plc: Vec<u8> = cps.iter().flat_map(|c| c.to_le_bytes()).chain(pcds).collect();
-        let clx = self.clx.clone().unwrap_or_else(|| [vec![0x02], (plc.len() as u32).to_le_bytes().to_vec(), plc].concat());
+        let prcs = self.prcs.iter().flat_map(|p| [&[0x01][..], &(p.len() as u16).to_le_bytes(), p].concat());
+        let clx = self.clx.clone().unwrap_or_else(|| prcs.chain([vec![0x02], (plc.len() as u32).to_le_bytes().to_vec(), plc].concat()).collect());
         let words = |v: &[u16]| v.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
         let mut stsh = words(&[18, self.cstd.unwrap_or(self.styles.len() as u16), 10, 1, 0, 15, 0, 0, 0, 0]);
         for (istd, s) in self.styles.iter().enumerate() {
@@ -921,6 +927,202 @@ fn doc_places_as_area_type_with_its_styles_and_formatting() {
     assert_eq!((q["count"].as_u64(), q["files"][0]["format"].as_str()), (Some(1), Some("doc")));
 }
 
+/// The Prm0 of the sprm `isprm` stands for, with operand `val`.
+fn prm0(isprm: u8, val: u8) -> u16 {
+    u16::from_le_bytes([isprm << 1, val])
+}
+
+/// The Prm1 of list `igrpprl` of the Clx.
+fn prm1(igrpprl: u16) -> u16 {
+    (igrpprl << 1) | 1
+}
+
+#[test]
+fn doc_saved_with_fast_save_places_with_the_properties_of_its_pieces() {
+    use vectorcraft_doc::Justify;
+    // Normal: 11 pt with 8 pt after; Heading 1: centered, bold, 16 pt; Heading 2, based on Normal:
+    // italic; a character style: italic.
+    let mut styles = vec![
+        Some((1, 0x0FFF, prls(&[(0xA414, &[160, 0])]), prls(&[(0x4A43, &[22, 0])]))),
+        Some((1, 0x0FFF, prls(&[(0x2403, &[1])]), prls(&[(0x0835, &[1]), (0x4A43, &[32, 0])]))),
+        Some((1, 0, vec![], prls(&[(0x0836, &[1])]))),
+    ];
+    styles.resize_with(10, || None);
+    styles.push(Some((2, 0x0FFF, vec![], prls(&[(0x0836, &[1])]))));
+    let doc = |flags| Word97 {
+        pieces: vec![
+            ("Old ", true),      // 0 to 3
+            ("words\r", true),   // 4 to 9
+            ("Title\r", true),   // 10 to 15
+            ("gone", true),      // 16 to 19
+            ("right\r", false),  // 20 to 25
+            ("a", true),         // 26
+            ("b\r", true),       // 27 and 28
+            ("Sub\r", true),     // 29 to 32
+            ("plain\r", true),   // 33 to 38
+            ("the end\r", true), // 39 to 46
+        ],
+        prms: vec![
+            prm0(0x55, 1), // sprmCFBold
+            0,
+            prm1(0),
+            prm0(0x41, 1), // sprmCFRMarkDel
+            prm1(1),
+            prm0(0x05, 2), // sprmPJc, in a piece that holds no paragraph mark
+            prm0(0x05, 1),
+            prm0(0x04, 1),    // sprmPIncLvl
+            prm0(0x55, 0x80), // bold as the styles give it
+            prm1(9),          // no such list
+        ],
+        prcs: vec![
+            // Heading 1, and no direct character formatting.
+            prls(&[(0x4600, &[1, 0]), (0x2A33, &[0])]),
+            // Aligned to the end, 36 pt from the start; the character style, at 24 pt.
+            prls(&[(0x2461, &[2]), (0x845E, &720i16.to_le_bytes()), (0x4A30, &[10, 0]), (0x4A43, &[48, 0])]),
+        ],
+        chpx: vec![(10, 16, prls(&[(0x4A43, &[20, 0])])), (20, 26, prls(&[(0x0835, &[1]), (0x2A3E, &[1])])), (33, 39, prls(&[(0x0835, &[1])]))],
+        // "Sub" is in Heading 1, aligned right: its piece makes it Heading 2 and keeps the alignment.
+        papx: [9, 15, 25, 28, 32, 38, 46].map(|mark| if mark == 32 { (mark, 1, prls(&[(0x2403, &[2])])) } else { (mark, 0, vec![]) }).to_vec(),
+        styles: styles.clone(),
+        fonts: vec!["Arial"],
+        flags,
+        ..Word97::default()
+    };
+    // fComplex with three fast saves (cQuickSaves), then the same pieces after a full save.
+    for flags in [0x0034, 0] {
+        let mut s = session();
+        let file = json!({"name": "fast.doc", "dataBase64": vectorcraft_format::base64_encode(&doc(flags).build())});
+        let r = s.execute("file.place", &file).unwrap();
+        let n = s.doc().unwrap().doc.node(NodeId(r["ids"][0].as_u64().unwrap())).unwrap().clone();
+        let NodeKind::Text(t) = &n.kind else { panic!("not type") };
+        let runs: Vec<_> = t.runs.iter().map(|r| (r.text.as_str(), r.style.font_style.as_str(), r.style.size, r.style.underline)).collect();
+        assert_eq!(
+            runs,
+            [
+                ("Old ", "Bold", 11.0, false),
+                ("words\n", "Regular", 11.0, false),
+                ("Title\n", "Bold", 16.0, false),
+                ("right\n", "Italic", 24.0, false),
+                ("ab\n", "Regular", 11.0, false),
+                ("Sub\n", "Italic", 11.0, false),
+                ("plain\nthe end", "Regular", 11.0, false),
+            ],
+            "flags {flags:#x}"
+        );
+        let paras: Vec<_> = t.paragraph_styles().iter().map(|p| (p.justify, p.left_indent, p.space_after)).collect();
+        assert_eq!(
+            paras,
+            [
+                (Justify::Left, 0.0, 8.0),
+                (Justify::Center, 0.0, 0.0),
+                (Justify::Right, 36.0, 8.0),
+                (Justify::Center, 0.0, 8.0),
+                (Justify::Right, 0.0, 8.0),
+                (Justify::Left, 0.0, 8.0),
+                (Justify::Left, 0.0, 8.0),
+            ],
+            "flags {flags:#x}"
+        );
+        let revisions = "the Word document's tracked changes were accepted: deleted text was left out and inserted text kept";
+        assert_eq!(r["warnings"], json!([revisions]));
+    }
+}
+
+#[test]
+fn doc_piece_properties_that_depend_on_the_text_are_applied_to_it() {
+    use vectorcraft_doc::Justify;
+    // Normal: 11 pt; style 1: bold; style 2: centered, 20 pt; character styles 11: italic, 12: bold.
+    let mut styles = vec![
+        Some((1, 0x0FFF, vec![], prls(&[(0x4A43, &[22, 0])]))),
+        Some((1, 0x0FFF, vec![], prls(&[(0x0835, &[1])]))),
+        Some((1, 0x0FFF, prls(&[(0x2403, &[1])]), prls(&[(0x4A43, &[40, 0])]))),
+    ];
+    styles.resize_with(11, || None);
+    styles.push(Some((2, 0x0FFF, vec![], prls(&[(0x0836, &[1])]))));
+    styles.push(Some((2, 0x0FFF, vec![], prls(&[(0x0835, &[1])]))));
+    let doc = Word97 {
+        pieces: vec![
+            ("one\r", true),    // 0 to 3
+            ("two\r", true),    // 4 to 7
+            ("word ", true),    // 8 to 12
+            ("own ", true),     // 13 to 16
+            ("styled\r", true), // 17 to 23
+        ],
+        prms: vec![prm1(0), prm1(0), prm1(1), prm1(2), prm1(2)],
+        prcs: vec![
+            // sprmPIstdPermute: styles 1 and 2 become 2 and 0.
+            prls(&[(0xC601, &[9, 0, 1, 0, 2, 0, 2, 0, 0, 0])]),
+            // sprmCIstdPermute: style 11 becomes 12.
+            prls(&[(0xCA31, &[7, 0, 11, 0, 11, 0, 12, 0])]),
+            // sprmCMajority: bold, 14 pt and a double underline.
+            prls(&[(0xCA47, &[&[10][..], &prls(&[(0x0835, &[1]), (0x4A43, &[28, 0]), (0x2A3E, &[3])])].concat())]),
+        ],
+        chpx: vec![
+            (8, 13, prls(&[(0x4A30, &[11, 0]), (0x4A43, &[28, 0])])),
+            // Bold, 14 pt and a single underline.
+            (13, 17, prls(&[(0x0835, &[1]), (0x4A43, &[28, 0]), (0x2A3E, &[1])])),
+            (17, 23, prls(&[(0x4A30, &[11, 0]), (0x4A43, &[28, 0])])),
+        ],
+        papx: vec![(3, 1, vec![]), (7, 0, vec![]), (23, 0, vec![])],
+        styles,
+        fonts: vec!["Arial"],
+        ..Word97::default()
+    };
+    let mut s = session();
+    let r = s.execute("file.place", &json!({"name": "a.doc", "dataBase64": vectorcraft_format::base64_encode(&doc.build())})).unwrap();
+    let n = s.doc().unwrap().doc.node(NodeId(r["ids"][0].as_u64().unwrap())).unwrap().clone();
+    let NodeKind::Text(t) = &n.kind else { panic!("not type") };
+    let runs: Vec<_> = t.runs.iter().map(|r| (r.text.as_str(), r.style.font_style.as_str(), r.style.size, r.style.underline)).collect();
+    assert_eq!(
+        runs,
+        [
+            ("one\n", "Regular", 20.0, false),
+            ("two\n", "Regular", 11.0, false),
+            ("word ", "Bold", 14.0, false),
+            ("own ", "Regular", 11.0, true),
+            ("styled", "Italic", 14.0, false),
+        ]
+    );
+    let paras: Vec<_> = t.paragraph_styles().iter().map(|p| p.justify).collect();
+    assert_eq!(paras, [Justify::Center, Justify::Left, Justify::Left]);
+}
+
+#[test]
+fn doc_piece_properties_read_are_limited() {
+    let mut s = session();
+    let place = |s: &mut Session, doc: &Word97| {
+        s.execute("file.place", &json!({"name": "a.doc", "dataBase64": vectorcraft_format::base64_encode(&doc.build())})).map_err(|e| e.to_string())
+    };
+    let centered = |n: usize| prls(&[(0x2403, &[1])]).repeat(n);
+    // 600 lists of 30,000 bytes: more than 16 MB.
+    let doc = Word97 { pieces: vec![("words\r", true)], prcs: vec![centered(10_000); 600], ..Word97::default() };
+    let e = place(&mut s, &doc).unwrap_err();
+    assert!(e.contains("more than 16 MB of formatting properties"), "{e}");
+    // One such list that 600 paragraphs take: more than 16 MB applied.
+    let text: &'static str = "x\r".repeat(600).leak();
+    let doc = Word97 { pieces: vec![(text, true)], prms: vec![prm1(0)], prcs: vec![centered(10_000)], ..Word97::default() };
+    let e = place(&mut s, &doc).unwrap_err();
+    assert!(e.contains("more than 16 MB of formatting properties"), "{e}");
+    // A list with a sprmCIstdPermute, which depends on the text's style, that 600 runs take.
+    let list = [prls(&[(0xCA31, &[7, 0, 10, 0, 10, 0, 10, 0])]), prls(&[(0x0835, &[1])]).repeat(10_000)].concat();
+    let doc = Word97 { pieces: vec![(text, true)], prms: vec![prm1(0)], prcs: vec![list], ..Word97::default() };
+    let e = place(&mut s, &doc).unwrap_err();
+    assert!(e.contains("more than 16 MB of formatting properties"), "{e}");
+    assert_eq!(s.doc().unwrap().history.undo.len(), 0, "failed places leave no undo step");
+    // A list of 10,000 character properties that 1,000 pieces name is read once.
+    let mut pieces = vec![("x", true); 1_000];
+    pieces.push(("\r", true));
+    let doc = Word97 { pieces, prms: vec![prm1(0); 1_000], prcs: vec![prls(&[(0x0835, &[1])]).repeat(10_000)], ..Word97::default() };
+    let bytes = vectorcraft_format::base64_encode(&doc.build());
+    crate::cmd::place::PRLS_READ.set(0);
+    let r = s.execute("file.place", &json!({"name": "a.doc", "dataBase64": bytes})).unwrap();
+    let read = crate::cmd::place::PRLS_READ.get();
+    let n = s.doc().unwrap().doc.node(NodeId(r["ids"][0].as_u64().unwrap())).unwrap().clone();
+    let NodeKind::Text(t) = &n.kind else { panic!("not type") };
+    assert_eq!((t.runs.len(), t.runs[0].text.len(), t.runs[0].style.font_style.as_str()), (1, 1_000, "Bold"));
+    assert!(read < 50_000, "{read} properties read");
+}
+
 #[test]
 fn doc_indents_set_later_hold_over_the_styles_physical_or_logical_ones() {
     let twips = |v: i16| v.to_le_bytes();
@@ -1039,8 +1241,6 @@ fn malformed_doc_fails_cleanly() {
     assert!(e.contains("Word 6.0 or Word 95"), "{e}");
     let e = place(&mut s, "a.doc", &Word97 { flags: 0x0100, ..words() }.build()).unwrap_err();
     assert!(e.contains("encrypted"), "{e}");
-    let e = place(&mut s, "a.doc", &Word97 { flags: 0x0004, ..words() }.build()).unwrap_err();
-    assert!(e.contains("fast save"), "{e}");
     let e = place(&mut s, "a.doc", &Word97 { ccp_extra: 3, ..words() }.build()).unwrap_err();
     assert!(e.contains("doesn't cover its text"), "{e}");
     // A piece stored past the end of the WordDocument stream.
@@ -1048,8 +1248,11 @@ fn malformed_doc_fails_cleanly() {
     let clx = [&[0x02][..], &(far.len() as u32).to_le_bytes(), &far].concat();
     let e = place(&mut s, "a.doc", &Word97 { clx: Some(clx), ..words() }.build()).unwrap_err();
     assert!(e.contains("lies outside its WordDocument stream"), "{e}");
-    let e = place(&mut s, "a.doc", &Word97 { clx: Some(vec![0x02, 0xFF, 0xFF, 0, 0]), ..words() }.build()).unwrap_err();
-    assert!(e.contains("piece table is damaged"), "{e}");
+    // A piece table shorter than its size, and a list of piece properties shorter than its own.
+    for clx in [vec![0x02, 0xFF, 0xFF, 0, 0], vec![0x01, 0x10, 0, 0x35, 0x08, 1]] {
+        let e = place(&mut s, "a.doc", &Word97 { flags: 0x0004, clx: Some(clx), ..words() }.build()).unwrap_err();
+        assert!(e.contains("piece table is damaged"), "{e}");
+    }
     let e = place(&mut s, "a.doc", &Word97 { pieces: vec![("\r\r", true)], ..Word97::default() }.build()).unwrap_err();
     assert!(e.contains("no text to place"), "{e}");
     // 16-bit text with half of a surrogate pair is refused rather than placed with a stand-in.
