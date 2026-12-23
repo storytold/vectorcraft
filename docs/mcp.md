@@ -2436,6 +2436,18 @@ those outlines. On paths, compound paths and images it does not change what is d
 it gives the outline of the image's opaque area, or the image's frame, as described under images' fills and strokes
 below.
 
+`pixelate.pointillize`, `pixelate.mezzotint`, `texture.craquelure`, `texture.mosaicTiles` and `texture.patchwork` keep the
+object's outline and transparency. Their sizes are points: Pointillize's dots are about 0.9 × `cellSize` across, Mosaic
+Tiles' grout is about `groutWidth` wide, and Patchwork's squares are `squareSize` + 5 across. Scaling an object with its
+effects scales these sizes. A size outside its documented range is drawn at the nearest end of that range, scaled sizes
+of `cellSize` and `crackSpacing` included. Mosaic Tiles and Patchwork store the `tileSize`, `groutWidth` or `squareSize`
+that scaling took past its range in the object `_scaled`, and draw that parameter up to there; Patchwork's squares stop at
+0.5 and 45 points across. Keep this key when reapplying parameters returned by `effect.list`. Craquelure, Mosaic Tiles
+and Patchwork are lit from the top of the page, with light colours standing higher than dark ones. Grout is a darker
+tone of the art, so black art shows none, and Patchwork's squares at the outline take in the white around the object.
+`crackBrightness` and `lightenGrout` set how light the cracks and the grout are, and `crackDepth` 0 leaves the object as
+it is.
+
 Errors (unknown tool, bad arguments, a disabled or failing command) come back as a normal result with
 `isError: true` and a message. The model can read the message and retry.
 
@@ -2611,9 +2623,22 @@ written as outlines with a warning, since viewers can't find that font by name. 
 written as type in an installed font is, with its font embedded, unless the font's license forbids embedding, the
 type uses color glyphs, or ligatures or combined characters of a font embedded as a subset, or `profile` is
 `tiny12`; the warning then names the reason. Type that is written as outlines anyway (vertical type, small caps,
-`outlineText`) gives no warning about the font. Type names its faces by numeric `font-weight` (600 for Semibold and for a Japanese face's W6, 300 for Light, `bold` for 700),
-embedded or not. `variableData: true` (SVG Options › Include Variable Data) writes the document's text variables and
-data sets as a `variableSets` element in the layout `variable.loadLibrary` reads, so the SVG works as a data merge
+`outlineText`) gives no warning about the font. Type names its faces by numeric `font-weight` (600 for Semibold and for a Japanese face's W6, 300 for
+Light, `bold` for 700), embedded or not. When another face of the family fits the weight, slant and width as well or
+better (Skinny beside Bulky), `font-family` lists the face's legacy family name and its PostScript name before the
+family, each only when it identifies the face, and an embedded face's rule uses the first of them. The names come from
+the font version the type asks for, or from the version drawn when that one isn't installed.
+A face that neither name tells apart, a face identified only by its PostScript name when CSS matching alone cannot
+identify it, and a style that isn't installed whose name says more than a weight and a slant, get a warning.
+`embedFonts: true` leaves these warnings out, also for a font whose licence forbids embedding, which gets the licence
+warning. Import reads these names back to the face's family and style. When the face isn't installed, the
+`data-vc-face` attribute that export writes next to the names gives them while the list's first name, weight and slant
+are the ones written and the family is still one of the list's first three names, unless the first name is another
+installed family's. Export writes the attribute next to the family alone too, when the face has no name to list and
+import would read another installed style of the family from the weight and slant.
+`variableData: true` (SVG Options ›
+Include Variable Data) writes the document's text variables and data sets as a `variableSets` element in the layout
+`variable.loadLibrary` reads, so the SVG works as a data merge
 template ([help](https://helpx.adobe.com/illustrator/desktop/automate-visualize-data/automate-actions/merge-data.html)).
 Each text variable names its bound type object by the element's id, `docRef="id('…')"` (VectorCraft's own form); an
 unnamed object, or any object with `objectIds: "minimal"`, is given an id for it. A variable bound to several type
@@ -2660,7 +2685,7 @@ Saving beyond `save_file` goes through `run_command`: `file.saveAs {path?, forma
 on the new file and format; for `format: "ait"`, or a `.ait` path without `format`, it fails with an error that names
 `file.saveAsTemplate`), `file.saveCopy` (the document keeps its path, title and modified state),
 `file.saveAsTemplate {path?, format?}` (it writes a `.vctemplate`, or, for `format: "ait"` or a `.ait` path, a
-PDF-compatible `.ait` written as a `.ai` file is, and with `aiVersion: "7"` it fails with an error; both open untitled;
+PDF-compatible `.ait` written as a `.ai` file is, and with `aiVersion: "7"` or `"14"` it fails with an error; both open untitled;
 a path whose extension names another format has
 it replaced by the template's extension, and any other path that does not end in that extension has it added, so
 `card.png` is saved as `card.vctemplate` and `card` as `card.vctemplate`; the suggested name and the Templates folder
@@ -2835,7 +2860,7 @@ dialog. A PDF of that page, from either command, carries no Preserve Editing dat
 is in VectorCraft Default), the export comes back with a warning that says so. A `.ai` export with
 `useArtboards: false` writes that one page too, without the native document and without the editing copy for other
 apps (`editingData`), and always comes back with the warning `Preserve editing was left out: an .ai file of the art's
-bounds would replace the document's artboards when reopened`; with `pdfCompatible: false` it is refused, whatever
+bounds would replace the document's artboards when reopened`; with `pdfCompatible: false` or `aiVersion: "14"` it is refused, whatever
 `editingData` says. A legacy version 7 `.ai` (`aiVersion: "7"`) of the art's bounds is written as before.
 Export As PDF continues in the Save PDF dialog with Use Artboards on or off; with it off, the dialog has no
 Artboards section and the page is the bounds of the visible art. `document.exportSelection` run in the app with no
@@ -3338,7 +3363,17 @@ document, takes the PDF options and keeps its path when reopened, so Save writes
 The restored document opens on the artboard its editing copy names as active. A file saved with `editingData: false` has
 no editing copy and opens on the first artboard.
 `document.export` / `serialize` to `.ai` (and the CLI's `run --export x.ai` and `convert in.svg out.ai`) write the same file
-without giving the document a path. `options: {aiVersion: "7"}` writes legacy `.ai` files of version 7 instead (the
+without giving the document a path. An export and `serialize` take these options beside the format
+(`{format: "ai", aiVersion: "14"}`), and a save also takes them in `options`. `aiVersion: "14"` writes that file with its
+editing copy in the older form of version 14, for apps that don't read the newer one. Type, layers, groups, live blends,
+symbols and Calligraphic and Scatter brushes stay as they are in the newer form. Artboard names of your own are left out, linked images
+are embedded (one that can't be decoded or has more than 33,554,432 pixels is written as its outline filled mid gray),
+strokes with a gradient or a width profile are written as filled outlines, strokes with an Art brush as the brush's art,
+and gradient meshes with see-through points as their drawn look, each with a warning. It is refused with
+`editingData: false`, for a `.ait` file, and for more than 100 artboards or artboards that don't fit together in
+16,381 pt by 16,381 pt. An export and `serialize` also refuse a choice that leaves artboards out; a save writes
+every artboard. VectorCraft opens the document it carries, which is unchanged.
+`aiVersion: "7"` writes legacy `.ai` files of version 7 instead (the
 PostScript form, which keeps layers, groups, compound paths and clipping groups in apps that read it), one per artboard
 of `range` (default all; `{name}-{artboard}.ai` when several, listed in the result's `files`), with
 `transparentImages: "flatten"` (default) or `"omit"` for images with see-through pixels, opacity, a blending mode
@@ -3362,7 +3397,7 @@ characters)". An image that can't be decoded is left out of
 the file and does not show in art that is flattened or whose raster effects are expanded; `warnings` carries "an image
 couldn't be decoded and is missing from the picture" once for all such images. From the CLI: `vectorcraft-cli convert in.svg
 out.ai --ai-version 7 [--hidden-objects layer|omit|visible] [--transparent-images flatten|omit] [--outline-text]
-[--range R]`. `document.export`, `serialize`, `exportSelection` and `exportForScreens` refuse a `.ait` path or
+[--range R]`, or `--ai-version 14`. `document.export`, `serialize`, `exportSelection` and `exportForScreens` refuse a `.ait` path or
 `format: "ait"` with an error that names `file.saveAsTemplate`, which writes it. The CLI's `run --export x.ait` and
 `convert in.svg out.ait` write it as `file.saveAsTemplate` does, with every artboard; `convert` refuses `--artboard`
 and `--range` for a `.ait`.
@@ -5256,7 +5291,8 @@ through `$`:
   without options the name supplied by the script picks the format before symbolic links are resolved, and a name
   without a recognized extension uses the document's current format. Without options, `saveAs` to a `.ai`, `.eps` or `.pdf` path and
   `exportFile` as `PNG24`, `JPEG` or `SVG` use the defaults a new options object of that class holds. `saveAs` maps `compressed`, `pdfCompatible`, `embedICCProfile` and
-  `compatibility` (`ILLUSTRATOR17` and `ILLUSTRATOR19`), `saveMultipleArtboards` and `artboardRange` of `.ai`;
+  `compatibility` (`ILLUSTRATOR14` as `aiVersion: "14"`, `ILLUSTRATOR17` and `ILLUSTRATOR19` as `"pdf"`),
+  `saveMultipleArtboards` and `artboardRange` of `.ai`;
   `cmykPostScript`, `includeDocumentThumbnails`, `postScript`, `preview`, `overprint`, `compatibility`,
   `saveMultipleArtboards` and `artboardRange` of EPS; and `pDFPreset`, `compatibility` (`ACROBAT4` to
   `ACROBAT8` as PDF 1.3 to 1.7), `artboardRange`, `preserveEditability`, `acrobatLayers` and `compressArt` of PDF.
@@ -10391,10 +10427,17 @@ and edited color groups to the document's model. A row's own `model` (the same v
 place of the command's for that row's colors. Invalid values fail before editing. The Recolor
 Artwork dialog gives a row `model: "new"` when its color sliders edit the row's new color in a color
 mode. A returned `note` reports a model conversion in `keep` mode.
+Color keys round, so `recolor.apply` compares a color with its new color as keys. A color whose key stays the same
+keeps the value, tint and swatch link stored in the art, unless its row links it to another swatch or gives it another
+tint of its swatch, or `group` rewrites its swatch with another color. A map that gives each color itself changes
+nothing and records no undo step when no `swatch`, `limitTo`, `tint`, `model`, `globalAdjust` or `group` changes
+anything. In a rewritten `group`, a swatch whose new color, after the Global Adjust, is the color its own key names
+keeps its color unrounded, whether the color was given as a key or as numbers.
 
 `method` says how a row's colours take its new colour: `exact`, `preserveTints` (tints of the row's darkest colour
 stay tints), `scaleTints` (every colour becomes a tint as light, relative to the darkest), `tintsShades` (lighter and
-darker than the row's average become tints and shades) or `hueShift` (the most saturated colour takes the new colour,
+darker than the row's average become tints and shades; while the new color is the one of the row's colors nearest that
+average, lightness is measured from that color, which stays as it is) or `hueShift` (the most saturated colour takes the new colour,
 the others turn by the same hue). `limitTo` snaps new colours to a swatch library's nearest colour;
 `recolor.randomize {map, order?, saturationBrightness?, seed?}` shuffles or varies new colours; a row with
 `exclude: true` keeps its colours. A row's `from` may be an empty list: the row recolors nothing, adds no library swatch with
@@ -10446,7 +10489,9 @@ or to black (below 0); temperature adds 0.2 × temperature/100 to red and subtra
 lightness that share of the way to 100 or to 0 and keeps Lab a and b, so the hue stays. Each color keeps its own
 model, and a changed color is no longer linked to its swatch. The colors a `group` is rewritten with take the same
 change. With `limitTo`, each row's new color takes the change before it snaps to the library, so the art still takes
-the library's colors. Colors that no row holds, such as preserved White and Black, and excluded rows stay as they are.
+the library's colors. Without `limitTo`, `model: "document"` converts the rows' and the group's new colors before the
+change. With it, the group's colors are converted after they snap, and art that takes the library's swatch keeps that swatch's own
+model. Colors that no row holds, such as preserved White and Black, and excluded rows stay as they are.
 
 ```json
 {"name":"run_command","arguments":{"command":"recolor.apply","params":{"map":{"#ff0000":"#ff0000","#0000ff":"#0000ff"},"globalAdjust":{"saturation":-40,"temperature":25}}}}
@@ -13500,13 +13545,33 @@ Sideways motion makes no step, except when Ctrl on Windows or Linux makes the fr
 The view does not zoom or scroll for the rest of that wheel turn. During a drag,
 C, `[` `]` and the wheel change the sharp-corner arc being
 dragged, and Alt switches its action. A dragged piece ends where the press is let go. A click on the first point
-closes the path, and a click on an end of an open path goes on drawing from that end. Escape or Enter ends the path,
+closes the path. While a path is being drawn, a click on an end of another open path that is not locked, hidden or a guide adds
+the piece up to that end and joins the two paths there, as one undo step (`connect` below), and the drawing ends; the
+cursor shows the join badge there, and the preview ends on that point. A click that only the snapping puts on the first
+point or on an end of another open path closes or joins it too. The path closes or joins when the click is let go. A
+press there that drags off the end adds a piece to where it is let go instead, and a dragged piece let go there neither closes nor
+joins. While the snapping keeps a dragged pointer on the end, the press has not left it, however far the pointer moves, so
+letting go there closes or joins. An arc to the end that would reach past the canvas neither closes nor joins: it adds nothing, and the
+drawing goes on. Of several
+ends within reach the click takes the nearest, and it passes over an end of an unselected path that a fill, type, an
+image, a symbol or a placed file above it covers, locked art included, or that a clipping mask cuts off. An image covers
+by its whole frame, also where its pixels are transparent, and a pattern fill covers also in the gaps of its tiles. The
+clipping path of a group or a layer is not joined. A gradient fill or a gradient mesh covers no end when one of
+its stops or points has an opacity below 100%. A group or a layer that holds both the end and the art above it fades
+the two together, so its own opacity and blend mode do not uncover the end. Art that shows
+what is below it covers no end: an object, a group, a layer or a fill with an opacity below 100% or a blend mode other
+than Normal. In a group with Knockout Group on, such an object or group still covers the ends of the paths below it in
+that group, unless Opacity & Mask Define Knockout Shape is on for it and its opacity is below 100% or it has an opacity
+mask. An image that its layer dims covers an end, and so does a template layer that the view shows. The joined
+path keeps the look of the path being drawn. With no path being drawn, a click on an end of an open path goes on drawing
+from that end. Escape or Enter ends the path,
 and so does an edit made to it by another command. An edit made by another command during a drag, to the path or to other art, also ends the path: the edit
 stays, and the piece stays as last shown. With the `realTimeDrawing` preference off, a press during which another
 command edits the document adds no piece, and the edit stays. The path's points show as circles without handles, and a
 preview shows the piece the next click adds. Points snap to Smart Guides. Each piece is one undo step, together with the
 flips and size changes made during its drag, and each flip or size change made between presses is one undo step. The
-arc size of 180°, its 15° steps, the side an arc bulges to, what C, `[` `]` and the wheel do during a drag, Enter
+arc size of 180°, its 15° steps, the side an arc bulges to, joining another open path, adding a piece with a drag from
+a path end, what C, `[` `]` and the wheel do during a drag, Enter
 ending the path, the mouse wheel changing the arc size, and the wheel's step per net wheel line and its direction are
 VectorCraft's own rules. The tool keeps `action` and `turn` with the preferences
 (`tool.setOption {tool: "quickPen", key, value}`).
@@ -13565,21 +13630,28 @@ removes the selected anchors, or the selected objects (`edit.clear {}`). While a
 adds a piece as before. Which presses select, which move, and the drag snapping only an anchor are VectorCraft's own
 rules.
 
-`path.quickPen {start?: [x, y], id?, subpath?, keep?, pieces?, closed?, drawn?}` draws such a path and selects it, as one
+`path.quickPen {start?: [x, y], id?, subpath?, keep?, pieces?, closed?, connect?, drawn?}` draws such a path and selects it, as one
 undo step, and answers `{id}`. With `start`, it makes a new path with the current paint (a black stroke when the paint
 has neither fill nor stroke). With `id`, it draws on the open subpath `subpath` (0 when left out) of that path: its
 first `keep` points stay (all of them when left out) and the pieces follow. Each piece is
 `{x, y, action?, turn?, flip?}`: it ends at `x`, `y`, `action` is `"line"` when left out, `turn` is 180 when left out,
 and `flip` puts a sharp-corner arc on the right of the direction drawn. A piece that ends where the path does adds
 nothing. With `closed: true`, a last piece that ends on the first point joins it; otherwise a straight segment closes
-the path. With `id` and `drawn: true`, `x` and `y` are where the canvas shows the path, which differs from the stored
+the path. With `id` and `connect: {id, subpath?, end}`, the path is joined, after its pieces, to the `end` (`"start"` or
+`"end"`) of the open subpath `subpath` (0 when left out) of that path, which can be another subpath of the same path. A
+last piece that ends there becomes one anchor with that end, which keeps the piece's handle and that end's own handle on
+the other side; otherwise a straight segment joins the two. The path drawn on keeps its id and its look, and the other
+path is removed when nothing of it is left. With `id` and `drawn: true`, `x` and `y` are where the canvas shows the path, which differs from the stored
 place in a blend key that Align to Path turns. On such a key the tool draws from the end the canvas shows, and an edit
 that makes the blend show the path elsewhere ends the path being drawn. These are VectorCraft's own rules.
 The command returns an error and changes nothing when both or neither of `start` and `id` are given
 (`` give either `start` for a new path or `id`, not both ``), when `subpath` or `keep` comes without `id`, when
 `pieces` is not a list of at most 10000 pieces, when a point's x or y is not a number or is 1e9 or more in size, for
 an unknown `action`, a `turn` outside 1 to 359, a `flip`, `closed` or `drawn` that is not true or false, a `keep` outside 1 to
-the subpath's points, and for a closed subpath, a locked or hidden path or an `id` that is not a path.
+the subpath's points, and for a closed subpath, a locked or hidden path or an `id` that is not a path. It also refuses a
+`connect` without the `id` of the path to draw on, with `closed: true`, without its own `id`, with an `end` other than
+`"start"` or `"end"`, or that names the subpath drawn on, a closed or missing subpath, a locked or hidden path, a
+guide, a clipping path or an object that is not a path.
 
 Dragging the handle at the start or end of the path makes the line or arc there longer or shorter, as
 [Draw with the Quick Pen tool](https://helpx.adobe.com/illustrator/web/add-and-edit-artwork/draw-and-edit-paths/draw-with-quick-pen-tool.html)
@@ -13593,7 +13665,7 @@ the drag takes it back, and the path being drawn goes on from the new end. The p
 drag does not change stay pieces: C and `[` `]` still change the last one. The last piece, dragged by its end, stays
 that piece, and as an arc it keeps an arc size of at least 1°. C and `[` `]` do nothing until the drag ends, and the
 end goes where the pointer is let go. A click on a handle that does not drag is an ordinary
-click: it adds a point, closes the path or starts a new one. The handle's place, the 359° limit, the 1° minimum,
+click: it adds a point, closes the path, joins it to another or starts a new one. The handle's place, the 359° limit, the 1° minimum,
 Escape during a drag, the handles on a selected path and the dragged end not snapping are VectorCraft's own rules.
 
 `path.quickPenLength {id, subpath?, end?, length, drawn?}` does the same for scripts and agents: it makes the line or arc at
@@ -24490,7 +24562,8 @@ Tools:
   Canceling a Parametric Shape panel edit or Shape menu choice restores its opening value: a selected shape's edit is
   one undo step that the cancel takes back, and with no shape selected the tool keeps its opening option. With no
   shape selected, a highlighted Shape menu entry applies only once it is chosen. A double-click on the tool
-  (`tool.options {tool: "parametricShape"}`) shows the Parametric Shape panel.
+  (`tool.options {tool: "parametricShape"}`) shows the Parametric Shape panel and, with a document
+  open, puts the keyboard focus on Shape.
 - **Corner Tool** (`cornerTool`, or the UI command `addon.pathtools.cornerTool`, which also shows the Anchor Inspector
   panel with its Corners section): edits the app's Live Corners on any path, selected or not. Over an anchor where two
   sides meet at an angle the anchor shows; a click runs `addon.pathtools.cornerSet` with the tool's `radius` (pt, 10)
@@ -24501,7 +24574,9 @@ Tools:
   toggles), and a click away deselects. The panel section sets `radius` and `kind`, counts the selected corners and has
   Apply to Selected Anchors. Canceling a Radius edit or Corner menu choice restores its opening tool value;
   accepting keeps the new setting without editing the document or adding Undo. A double-click on the tool
-  (`tool.options {tool: "cornerTool"}`) shows the Anchor Inspector panel.
+  (`tool.options {tool: "cornerTool"}`) shows the Anchor Inspector panel and, with a document open, scrolls
+  to its Corners section and puts the keyboard focus on Radius with its value selected;
+  `addon.pathtools.cornerTool` does not move the focus to Radius.
 - **Slide Anchor Along Path** (`slideAnchor`): a drag on an anchor runs `addon.pathtools.slideAnchor`, previewed while
   dragging: the anchor runs along the curve it sits on, as far as just short of its neighbours, and the two segments
   beside it are refitted. Shift snaps to where the path's tangent is at a multiple of 45° from the Constrain Angle. Ends
@@ -24517,7 +24592,9 @@ Tools:
   preferences): `diameter` (0.25 to 200 pt, 20), `tolerance` (how near two anchors count as coincident, 0 to 3 pt,
   0.002) and `together` (Keep Shared Points Together). Canceling a Diameter or Coincidence edit restores its
   opening tool value; accepting keeps the setting without editing the document or adding Undo. A double-click on the
-  tool (`tool.options {tool: "sharedEdge"}`) shows the Anchor Inspector panel.
+  tool (`tool.options {tool: "sharedEdge"}`) shows the Anchor Inspector panel and, with a document open, scrolls
+  to its Shared Edges section and puts the keyboard focus on Diameter with its value selected;
+  `addon.pathtools.sharedEdgeTool` does not move the focus to Diameter.
 - **Tangent Circle Tool** (`tangentCircle`): draws a circle on two path segments of any unlocked paths, selected or
   not. A click picks the segment nearest the pointer within reach (see `snapTolerance` below) as the first segment;
   over a second segment the circle that would be drawn shows (in `color`) with its center cross, its radii to the two
@@ -24956,7 +25033,8 @@ switching tools. Its commands are `addon.pen.*`; in the desktop app it lives in 
 panel (`window.panel {panel: "smartPen"}`) and in the Smart Pen Tool (`smartPen`), which both shipped toolbars show in
 the Pen tool's group, after the Quick Pen (`ui.tool.list` lists it there); it has no shortcut. Each gesture and each command is
 one undo step; an edit that changes nothing makes no step. The standard Pen tool is unchanged. A double-click on the
-tool (`tool.options {tool: "smartPen"}`) shows the Smart Pen panel.
+tool (`tool.options {tool: "smartPen"}`) shows the Smart Pen panel and, with a document open, puts the keyboard
+focus on the chosen Next Segment.
 
 The tool (`smartPen`), option `next`: `"straight"` (default) or `"curved"`, the segment a click adds:
 
