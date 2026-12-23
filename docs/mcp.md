@@ -11194,7 +11194,8 @@ VectorCraft's own. Each shape becomes a new symbol of the document with the shap
 shape, with a number after a name that a symbol has already (Tile 2); a shape that is a symbol instance keeps its symbol, and one without bounds, such as an empty group, is left out. The
 shapes themselves are then only in their symbols. A hidden or locked shape gives hidden or locked instances. The boundary,
 which a Repeater does not draw, stays as a hidden object directly behind the set, or behind the outermost object the set
-is in (a group, a blend, another Repeat). With Clipped Content on, the Repeater becomes a clip group that holds the
+is in (a group, a blend, another Repeat). In a Template Repeater, which places its shapes by name, the set of a named
+Repeater is in a group with that name. With Clipped Content on, the Repeater becomes a clip group that holds the
 boundary, unpainted, and the set.
 The effects of a Distorted Repeater stay live on the set, or on that clip group. A color sampled from the boundary becomes
 each instance's stain, which the Symbol Stainer changes and which, as every stain, draws in RGB. An instance that a stain

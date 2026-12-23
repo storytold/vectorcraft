@@ -2064,7 +2064,7 @@ impl RepeatSpec {
             .fold(None, |acc, n| craft_geom::union_opt(acc, measured_node_bounds(n, Affine::IDENTITY, count, None, &interrupted)));
         (bounds, interrupted.get())
     }
-    pub(crate) fn template_layout(&self) -> bool {
+    pub fn template_layout(&self) -> bool {
         matches!(&self.kind, RepeatKind::Repeater(grid) if grid.geometry == RepeaterGeometry::Template)
     }
 

@@ -26,7 +26,7 @@ pub(super) fn specs() -> [CommandSpec; 1] {
         "Convert to Symbol Set",
         ["Object", "Repeat"],
         None,
-        "{ids?: Repeaters (default: the selected ones)} replace each Repeater by a symbol set, a group named Symbol Set that holds one symbol instance per copy of each shape, where the copy was, for the symbolism tools to change. A shape that is not a symbol instance becomes a new symbol of the document, named after the shape, with a number when a symbol has that name; a symbol instance keeps its symbol, and a shape without bounds is left out. The boundary stays as a hidden object directly behind the set, or behind the outermost object the set is in. With Clipped Content on, the Repeater becomes a clip group that holds the boundary, unpainted, and the set. One undo step; a Repeater that draws no copies or that clips other art, or a call that places more objects than one Expand Repeat may place, is an error → {ids: the sets, selected; symbols: names of the new symbols}",
+        "{ids?: Repeaters (default: the selected ones)} replace each Repeater by a symbol set, a group named Symbol Set that holds one symbol instance per copy of each shape, where the copy was, for the symbolism tools to change. A shape that is not a symbol instance becomes a new symbol of the document, named after the shape, with a number when a symbol has that name; a symbol instance keeps its symbol, and a shape without bounds is left out. The boundary stays as a hidden object directly behind the set, or behind the outermost object the set is in. In a Template Repeater, the set of a named Repeater is in a group with that name. With Clipped Content on, the Repeater becomes a clip group that holds the boundary, unpainted, and the set. One undo step; a Repeater that draws no copies or that clips other art, or a call that places more objects than one Expand Repeat may place, is an error → {ids: the sets, selected; symbols: names of the new symbols}",
         has_repeater,
         convert
     )]
@@ -75,7 +75,7 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// What Repeater `id` becomes: the id of the symbol set, the object that goes in the Repeater's place
-/// (the set, or the clip group around it) and, unless that object holds it, the boundary. The
+/// (the set, or the group around it) and, unless that object holds it, the boundary. The
 /// Repeater did not draw its boundary, so it is hidden. The names of the symbols the shapes become
 /// are pushed onto `symbols`.
 fn symbol_set(d: &mut Document, id: NodeId, work: &mut RepeatExpansion, symbols: &mut Vec<String>) -> Result<(NodeId, Node, Option<Node>)> {
@@ -108,7 +108,14 @@ fn symbol_set(d: &mut Document, id: NodeId, work: &mut RepeatExpansion, symbols:
     if let Some(children) = group.children_mut() {
         *children = instances;
     }
-    group.name = Some(SYMBOL_SET.into());
+    let name = group.name.replace(SYMBOL_SET.into());
+    // A Template Repeater places its shapes by name, so there the set is in a group with the
+    // Repeater's name.
+    let parent = d.parent_of(id).and_then(|p| d.node(p));
+    if name.is_some() && parent.is_some_and(|p| matches!(&p.kind, NodeKind::Repeat(outer) if outer.template_layout())) {
+        group = Node::group(d.alloc_id(), vec![Arc::new(group)]);
+        group.name = name;
+    }
     let boundary = spec.boundary().map(|boundary| {
         let mut boundary = (**boundary).clone();
         boundary.visible = false;

@@ -370,6 +370,41 @@ fn the_boundary_goes_behind_the_object_that_holds_the_repeater() {
     }
 }
 
+/// A Template Repeater places its shapes by name, so the set of a named Repeater in one stays under that name and is
+/// still drawn.
+#[test]
+fn a_template_repeater_still_places_a_converted_shape() {
+    let mut s = session();
+    let (inner, ..) = repeater(&mut s, &json!({"clipped": false}));
+    let area = rect(&mut s, 150.0, 0.0, 20.0, 20.0);
+    s.edit("Name", |doc, _| {
+        for id in [inner, area] {
+            doc.node_mut(id).unwrap().name = Some("Tile".into());
+        }
+        Ok(())
+    })
+    .unwrap();
+    let template = id_of(&s.execute("object.group", &json!({"ids": [area.0]})).unwrap());
+    let boundary = rect(&mut s, 0.0, 0.0, 80.0, 40.0);
+    let params = json!({
+        "ids": [inner.0, template.0, boundary.0], "boundary": boundary.0,
+        "geometry": "template", "templateId": template.0, "clipped": false
+    });
+    let outer = id_of(&s.execute("object.repeater.make", &params).unwrap());
+    let copies = |s: &Session| {
+        let NodeKind::Repeat(spec) = &node(s, outer).kind else { panic!("a Repeater") };
+        spec.transforms(Some(&s.doc().unwrap().doc)).len()
+    };
+    let before = copies(&s);
+    assert!(before > 0);
+    let made = s.execute(CONVERT, &json!({"ids": [inner.0]})).unwrap();
+    assert_eq!(made["ids"], json!([inner.0]));
+    assert_eq!(copies(&s), before);
+    let holder = s.doc().unwrap().doc.parent_of(inner).unwrap();
+    assert_eq!(node(&s, holder).name.as_deref(), Some("Tile"));
+    assert_eq!(s.doc().unwrap().doc.parent_of(holder), Some(outer));
+}
+
 /// Two Repeaters in one group are converted in one step, and both boundaries go behind the group.
 #[test]
 fn repeaters_in_one_group_are_converted_together() {
