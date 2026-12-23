@@ -1064,6 +1064,10 @@ fn type_with_only_its_stroke_on_an_ai_files_artboard_stays_in_the_clip() {
     let clips = document_clips(&d);
     let [((width, _), _)] = clips.as_slice() else { panic!("one clip group: {clips:?}") };
     assert!(*width > 5.0, "the clip takes in the stroke on the artboard: {clips:?}");
+
+    // Glyphs within the clip, and a stroke past it.
+    let cut = "q -5 -5 110 110 re W n BT /F1 20 Tf 2 Tr 60 w 1 0 0 RG 85 40 Td (I) Tj ET Q";
+    assert_eq!(document_clips(&open_trimmed(&[page(cut)], &[], "")).len(), 1, "the clip cuts the stroke");
 }
 
 /// The elements of a knockout group stay its elements when a larger clip cuts them.

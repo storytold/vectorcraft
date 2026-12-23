@@ -553,10 +553,8 @@ impl<'p> Builder<'p> {
             let mut outline = path.clone();
             if self.shared_pages && self.nested == 0 {
                 // Another artboard's art ([`Self::shared_pages`]): in the group it would stay.
-                // Of type both its ink counts and its bounds, which take in its strokes.
-                let reaches = |n: &Arc<Node>| [self.reach(n), n.visual_bounds()].into_iter().flatten();
-                run.retain(|n| reaches(n).next().is_none() || reaches(n).any(|b| touches(b, self.page)));
-                let Some(reach) = run.iter().flat_map(reaches).reduce(|a, b| a.union(b)) else { continue };
+                run.retain(|n| self.reach(n).is_none_or(|b| touches(b, self.page)));
+                let Some(reach) = run.iter().filter_map(|n| self.reach(n)).reduce(|a, b| a.union(b)) else { continue };
                 // The artboards are laid out by the clip's box: round several of them, it stops
                 // where its art does.
                 if is_rectangle(path) {
@@ -581,10 +579,12 @@ impl<'p> Builder<'p> {
     }
 
     /// How far `n` paints. A line of type is measured by the glyphs the file draws, which its own
-    /// bounds only estimate.
+    /// bounds only estimate, and by how far its strokes reach round them.
     fn reach(&self, n: &Node) -> Option<Rect> {
-        let ink = self.lines.get(&n.id).and_then(|l| l.ink.iter().copied().reduce(|a, b| a.union(b)));
-        ink.or_else(|| n.visual_bounds())
+        let shown = n.visual_bounds();
+        let Some(ink) = self.lines.get(&n.id).and_then(|l| l.ink.iter().copied().reduce(|a, b| a.union(b))) else { return shown };
+        let (dx, dy) = shown.zip(n.geometric_bounds()).map_or((0.0, 0.0), |(v, g)| (g.x0 - v.x0, g.y0 - v.y0));
+        Some(ink.inflate(dx.max(0.0), dy.max(0.0)))
     }
 
     /// Does a clip to `path`, a polygon covering the artboard, cut some of `n`? Art without bounds
