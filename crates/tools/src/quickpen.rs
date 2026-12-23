@@ -310,7 +310,8 @@ fn tail(sp: &SubPath, kept: usize) -> Option<SubPath> {
 }
 
 /// Closes `sp`: a last point that lies on the first joins it (the first point takes its incoming
-/// handle); otherwise a straight segment closes the path. Fewer than two points stay open.
+/// handle); otherwise a straight segment closes the path, and the two points lose their handles on
+/// that side. Fewer than two points stay open.
 pub fn close(sp: &mut SubPath) {
     let n = sp.anchors.len();
     if n < 2 {
@@ -323,6 +324,15 @@ pub fn close(sp: &mut SubPath) {
         sp.anchors.pop();
         if let Some(f) = sp.anchors.first_mut() {
             f.h_in = last.h_in;
+        }
+    } else {
+        if let Some(l) = sp.anchors.last_mut().filter(|l| l.h_out != l.p) {
+            l.h_out = l.p;
+            l.kind = AnchorKind::Corner;
+        }
+        if let Some(f) = sp.anchors.first_mut().filter(|f| f.h_in != f.p) {
+            f.h_in = f.p;
+            f.kind = AnchorKind::Corner;
         }
     }
     sp.closed = true;
@@ -803,10 +813,14 @@ impl QuickPenTool {
         Some(JoinEnd { at: end.p, other: Some((id, si, at_first)) })
     }
 
-    /// Adds the piece from the end of the path being drawn, which has `kept` points, to `end`, joins
-    /// the two there as one undo step, and ends the drawing.
-    fn join_to(&mut self, cx: &ToolContext, end: JoinEnd, kept: usize) -> Vec<Action> {
-        let piece = self.piece_to(end.at);
+    /// Adds the piece from the end of `sp`, the path being drawn, to `end`, joins the two there as one
+    /// undo step, and ends the drawing. A piece that reaches past the canvas is refused, and the
+    /// drawing goes on.
+    fn join_to(&mut self, cx: &ToolContext, end: JoinEnd, sp: &SubPath) -> Vec<Action> {
+        let (piece, kept) = (self.piece_to(end.at), sp.anchors.len());
+        if !tail(sp, kept).is_some_and(|before| on_canvas(&build(&before, &[piece], false))) {
+            return vec![];
+        }
         if let Some(dr) = self.drawing.as_mut() {
             dr.push(piece, kept);
         }
@@ -896,7 +910,7 @@ impl QuickPenTool {
         if let Some((id, sp)) = self.active(cx) {
             let Some(last) = sp.anchors.last().map(|a| a.p) else { return vec![] };
             if let Some(end) = self.join_end_at(cx, &sp, p) {
-                return self.join_to(cx, end, sp.anchors.len());
+                return self.join_to(cx, end, &sp);
             }
             if p.distance(last) <= tol {
                 return vec![];
@@ -906,7 +920,7 @@ impl QuickPenTool {
             if snapped != p
                 && let Some(end) = self.join_end_at(cx, &sp, snapped)
             {
-                return self.join_to(cx, end, sp.anchors.len());
+                return self.join_to(cx, end, &sp);
             }
             let landed = self.action == Stroke::ContinuousArc && self.landed(cx, p, snapped, from.as_ref());
             let q = self.on_tick(cx, &sp, self.piece_to(snapped), p, snapped, landed);

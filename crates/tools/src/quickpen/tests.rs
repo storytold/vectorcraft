@@ -571,6 +571,25 @@ fn a_press_smart_guides_land_on_another_paths_end_joins_it() {
     assert_eq!(t.drawing.unwrap().pieces.last().unwrap().to, raw);
 }
 
+/// A joining or closing arc that reaches past the canvas is refused, and the drawing goes on.
+#[test]
+fn a_join_past_the_canvas_keeps_the_drawing() {
+    let (first, last) = (pt(100_100.0, 0.0), pt(0.0, 0.0));
+    let (d, id, mut t) = drawing_line(first, last);
+    (t.action, t.turn) = (Stroke::SharpArc, MAX_TURN);
+    assert!(!on_canvas(&build(&start(last), &[t.piece_to(first)], false)), "the arc leaves the canvas");
+    let mut sel = Selection::default();
+    sel.set([id]);
+    let paint = paint();
+    let cx = cx(&d, &sel, &paint);
+    let before = t.drawing.clone();
+    let press = PointerEvent::new(PointerKind::Down, first.x, first.y);
+    assert!(t.pointer(&cx, &press).is_empty());
+    assert_eq!(t.drawing, before);
+    t.turn = DEFAULT_TURN;
+    assert!(matches!(t.pointer(&cx, &press).as_slice(), [Action::Exec(..)]), "an arc on the canvas closes the path");
+}
+
 /// A press that the snap puts on the first point of the path being drawn closes the path, as a
 /// press on that point does.
 #[test]

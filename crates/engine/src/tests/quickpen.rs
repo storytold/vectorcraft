@@ -722,6 +722,68 @@ fn path_quick_pen_connects_to_another_path() {
     assert_eq!(undo_steps(&s), undo + 1);
 }
 
+/// Where the pieces do not reach the other end, or the first point of a path being closed, the segment
+/// between them is straight, whatever handles the two points had. Their handles on the other side stay.
+#[test]
+fn path_quick_pen_joins_and_closes_with_a_straight_segment() {
+    let mut s = session();
+    let a = unselected_path(&mut s, "M100 100 C100 50 150 150 200 100").0;
+    let b = unselected_path(&mut s, "M300 200 C330 150 370 150 400 200").0;
+    let set_handles = |s: &mut Session, id: u64, first_in: Point, last_out: Point| {
+        s.edit("Handles", |d, _| {
+            let NodeKind::Path { path, .. } = &mut d.node_mut(NodeId(id)).unwrap().kind else { panic!("a path") };
+            path.subpaths[0].anchors.first_mut().unwrap().h_in = first_in;
+            path.subpaths[0].anchors.last_mut().unwrap().h_out = last_out;
+            Ok(())
+        })
+        .unwrap();
+    };
+    set_handles(&mut s, a, pt(80.0, 160.0), pt(250.0, 50.0));
+    set_handles(&mut s, b, pt(270.0, 250.0), pt(430.0, 250.0));
+
+    s.execute("path.quickPen", &json!({"id": a, "closed": true})).unwrap();
+    let closed = stored_path(&s, NodeId(a));
+    let (first, last) = (closed.anchors.first().unwrap(), closed.anchors.last().unwrap());
+    assert_eq!((closed.closed, first.h_in, first.h_out), (true, first.p, pt(100.0, 50.0)));
+    assert_eq!((last.h_in, last.h_out), (pt(150.0, 150.0), last.p));
+    s.execute("edit.undo", &json!({})).unwrap();
+
+    s.execute("path.quickPen", &json!({"id": a, "connect": {"id": b, "end": "start"}})).unwrap();
+    let joined = stored_path(&s, NodeId(a));
+    let handles: Vec<_> = joined.anchors.iter().map(|a| (a.p, a.h_in, a.h_out)).collect();
+    assert_eq!(
+        handles,
+        [
+            (pt(100.0, 100.0), pt(80.0, 160.0), pt(100.0, 50.0)),
+            (pt(200.0, 100.0), pt(150.0, 150.0), pt(200.0, 100.0)),
+            (pt(300.0, 200.0), pt(300.0, 200.0), pt(330.0, 150.0)),
+            (pt(400.0, 200.0), pt(370.0, 150.0), pt(430.0, 250.0)),
+        ]
+    );
+}
+
+/// A guide is not joined, by a click on its end or by `connect`.
+#[test]
+fn a_guide_is_not_joined() {
+    let mut s = session();
+    let guide = unselected_path(&mut s, "M300 200 L400 200");
+    s.edit("Guide", |d, _| {
+        let NodeKind::Path { guide, .. } = &mut d.node_mut(guide).unwrap().kind else { panic!("a path") };
+        *guide = true;
+        Ok(())
+    })
+    .unwrap();
+    quick_pen(&mut s);
+    click(&mut s, 100.0, 100.0);
+    click(&mut s, 301.0, 200.0);
+    let drawn = s.doc().unwrap().selection.objects[0];
+    assert_eq!(stored_path(&s, drawn).anchors.last().unwrap().p, pt(301.0, 200.0));
+    let (before, undo) = (paths(&s), undo_steps(&s));
+    let p = json!({"id": drawn.0, "connect": {"id": guide.0, "end": "start"}});
+    assert!(s.execute("path.quickPen", &p).unwrap_err().to_string().contains("is a guide"));
+    assert_eq!((paths(&s), undo_steps(&s)), (before, undo));
+}
+
 /// With Smart Guides on, a click near another path's anchor puts the point on that anchor; with
 /// them off, the point stays where the click was.
 #[test]

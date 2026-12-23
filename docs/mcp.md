@@ -13175,7 +13175,7 @@ Sideways motion makes no step, except when Ctrl on Windows or Linux makes the fr
 The view does not zoom or scroll for the rest of that wheel turn. During a drag,
 C, `[` `]` and the wheel change the sharp-corner arc being
 dragged, and Alt switches its action. A dragged piece ends where the press is let go. A click on the first point
-closes the path. While a path is being drawn, a click on an end of another open path that is not locked or hidden adds
+closes the path. While a path is being drawn, a click on an end of another open path that is not locked, hidden or a guide adds
 the piece up to that end and joins the two paths there, as one undo step (`connect` below), and the drawing ends; the
 cursor shows the join badge there, and the preview ends on that point. A click that only the snapping puts on the first
 point or on an end of another open path closes or joins it too, and a dragged piece let go there does not. The joined
@@ -13265,8 +13265,8 @@ The command returns an error and changes nothing when both or neither of `start`
 an unknown `action`, a `turn` outside 1 to 359, a `flip`, `closed` or `drawn` that is not true or false, a `keep` outside 1 to
 the subpath's points, and for a closed subpath, a locked or hidden path or an `id` that is not a path. It also refuses a
 `connect` without the `id` of the path to draw on, with `closed: true`, without its own `id`, with an `end` other than
-`"start"` or `"end"`, or that names the subpath drawn on, a closed or missing subpath, a locked or hidden path or an
-object that is not a path.
+`"start"` or `"end"`, or that names the subpath drawn on, a closed or missing subpath, a locked or hidden path, a
+guide or an object that is not a path.
 
 Dragging the handle at the start or end of the path makes the line or arc there longer or shorter, as
 [Draw with the Quick Pen tool](https://helpx.adobe.com/illustrator/web/add-and-edit-artwork/draw-and-edit-paths/draw-with-quick-pen-tool.html)

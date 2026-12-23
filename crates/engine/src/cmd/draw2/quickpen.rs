@@ -5,7 +5,9 @@ use vectorcraft_tools::quickpen::length as qpl;
 use vectorcraft_tools::quickpen::{self as qp, Piece, Stroke};
 
 use super::common::{path_kind, path_mut, point_entry, usize_opt, within_input_bound};
-use super::{Color, Document, NodeId, Paint, PathData, Result, Session, SubPath, Value, add_look, bad, json, number_or, object_param, switch_or};
+use super::{
+    Color, Document, NodeId, NodeKind, Paint, PathData, Result, Session, SubPath, Value, add_look, bad, json, number_or, object_param, switch_or,
+};
 use crate::cmd::f64_req;
 use crate::cmd::path::{compound_or_self, join_pair, join_step};
 
@@ -49,7 +51,7 @@ fn pieces(p: &Value) -> Result<Vec<Piece>> {
 type OpenEnd = (NodeId, usize, bool);
 
 /// The `connect` param of a request that draws on subpath `from.1` of path `from.0`: an end of
-/// another open subpath of an editable path. None when it is left out or null.
+/// another open subpath of an editable path that is not a guide. None when it is left out or null.
 fn connect(d: &Document, p: &Value, from: (NodeId, usize)) -> Result<Option<OpenEnd>> {
     let Some(v) = p.get("connect").filter(|v| !v.is_null()) else { return Ok(None) };
     let id = object_param(v, "id", C)?.ok_or_else(|| bad(C, "`connect` needs an `id`"))?;
@@ -62,7 +64,12 @@ fn connect(d: &Document, p: &Value, from: (NodeId, usize)) -> Result<Option<Open
     if (id, si) == from {
         return Err(bad(C, "`connect` names the subpath drawn on; `closed` closes it"));
     }
-    let path = d.node(id).and_then(|n| n.path_data()).ok_or_else(|| bad(C, "the `id` of `connect` is not a path"))?;
+    let node = d.node(id);
+    let path = node.and_then(|n| n.path_data()).ok_or_else(|| bad(C, "the `id` of `connect` is not a path"))?;
+    // The tool joins no guide either.
+    if node.is_some_and(|n| matches!(n.kind, NodeKind::Path { guide: true, .. })) {
+        return Err(bad(C, "the path to connect is a guide"));
+    }
     if !d.is_editable(id) {
         return Err(bad(C, "the path to connect is locked or hidden"));
     }
@@ -124,7 +131,7 @@ pub(super) fn quick_pen(s: &mut Session, p: &Value) -> Result<Value> {
     let to = connect(d, p, (id, si))?;
     let out = qp::build(&base, &pieces, closed);
     let top = compound_or_self(d, id);
-    let draw = |d: &mut Document| -> Result<()> {
+    let draw = |d: &mut Document, out: SubPath| -> Result<()> {
         let slot = path_mut(d, id)?.subpaths.get_mut(si).ok_or_else(|| crate::EngineError::Other("no such subpath".into()))?;
         *slot = out;
         Ok(())
@@ -132,12 +139,24 @@ pub(super) fn quick_pen(s: &mut Session, p: &Value) -> Result<Value> {
     match to {
         // The pieces and the join are one undo step.
         Some((other, osi, at_end)) => join_step(s, "Quick Pen", &[id, other], |d, sel| {
-            draw(d)?;
+            let mut out = out;
+            // An end the pieces do not reach is joined by a straight segment, whatever handles the
+            // two ends have. The join makes ends closer than this one anchor.
+            let end = d.node(other).and_then(|n| n.path_data()).and_then(|path| path.subpaths.get(osi)).and_then(|sp| {
+                let anchor = if at_end { sp.anchors.last() } else { sp.anchors.first() };
+                anchor.map(|a| a.p)
+            });
+            if let (Some(to), Some(last)) = (end, out.anchors.last())
+                && last.p.distance(to) >= 1e-6
+            {
+                qp::append(&mut out, &Piece { to, stroke: Stroke::Line, turn: qp::DEFAULT_TURN, flip: false });
+            }
+            draw(d, out)?;
             sel.set([join_pair(d, (id, si), (other, osi), (false, at_end), None)?]);
             Ok(())
         })?,
         None => s.edit("Quick Pen", |d, sel| {
-            draw(d)?;
+            draw(d, out)?;
             sel.set([top]);
             Ok(())
         })?,
