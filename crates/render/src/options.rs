@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::sync::OnceLock;
 
 use super::geometry::region_pixels;
 use super::{Arc, NodeId, Rect, encode, proof};
@@ -12,23 +13,60 @@ pub const MAX_RASTER_SIDE: u32 = 32_768;
 /// contexts stay within the side raster exports are limited to.
 pub(crate) const MAX_CONTEXT_SIDE: u32 = MAX_RASTER_SIDE;
 
-/// Largest raster an export may ask for in total (16384², 1 GiB of RGBA pixels).
-pub const MAX_RASTER_PIXELS: u64 = 1 << 28;
+/// Largest raster an export may ask for in total: 24576 × 32768 (3 GiB of RGBA pixels, within the
+/// 4 GiB that TIFF and BMP address), or [`BASE_RASTER_PIXELS`] where the address space is 32-bit, as
+/// on the web. The computer's memory can set a lower limit ([`raster_pixel_limit`]).
+pub const MAX_RASTER_PIXELS: u64 = if cfg!(target_pointer_width = "64") { 3 << 28 } else { BASE_RASTER_PIXELS };
+
+/// The total every computer may ask for, whatever its memory (16384², 1 GiB of RGBA pixels).
+const BASE_RASTER_PIXELS: u64 = 1 << 28;
+
+/// Estimated peak bytes per pixel of an export: the picture, the renderer's buffers and the encoder's
+/// copies. Exports of 300 to 450 megapixels peaked at 13 to 19.
+pub(crate) const EXPORT_PEAK_BYTES: u64 = 20;
+
+/// [`EXPORT_PEAK_BYTES`] of a PSD, which also holds its planes, inks and layers: exports of 300
+/// megapixels peaked at 25 (RGB) and 36 (CMYK).
+pub(crate) const PSD_PEAK_BYTES: u64 = 40;
+
+/// The most pixels an export that peaks at `peak_bytes` per pixel may have on a computer with
+/// `memory` bytes: what fits in three quarters of it, the rest left to the system and the open
+/// documents, between [`BASE_RASTER_PIXELS`] and [`MAX_RASTER_PIXELS`]. The lower of the two where
+/// the memory isn't known.
+pub(crate) fn raster_pixel_limit(memory: Option<u64>, peak_bytes: u64) -> u64 {
+    memory.map_or(BASE_RASTER_PIXELS, |m| (m / 4 * 3 / peak_bytes).clamp(BASE_RASTER_PIXELS, MAX_RASTER_PIXELS))
+}
+
+/// An error when `w` × `h` pixels exceed [`MAX_RASTER_SIDE`] or, for an export that peaks at
+/// `peak_bytes` per pixel, what this computer's memory allows ([`raster_pixel_limit`]).
+pub(crate) fn check_raster_size(w: u32, h: u32, peak_bytes: u64) -> Result<(), String> {
+    static MEMORY: OnceLock<Option<u64>> = OnceLock::new();
+    check_raster_memory(w, h, peak_bytes, *MEMORY.get_or_init(crate::installed_memory))
+}
+
+/// [`check_raster_size`] on a computer with `memory` bytes. The error names that computer's limit,
+/// whether a side or the total is too large.
+pub(crate) fn check_raster_memory(w: u32, h: u32, peak_bytes: u64, memory: Option<u64>) -> Result<(), String> {
+    let limit = raster_pixel_limit(memory, peak_bytes);
+    if w <= MAX_RASTER_SIDE && h <= MAX_RASTER_SIDE && u64::from(w) * u64::from(h) <= limit {
+        return Ok(());
+    }
+    Err(format!(
+        "the image would be {w} × {h} pixels; raster exports are limited to {MAX_RASTER_SIDE} pixels per side and {} megapixels: lower the scale or resolution",
+        limit / 1_000_000
+    ))
+}
 
 /// Pixel size of `region` rendered at `scale` (as [`Renderer::render_region`] rounds it), or an error
-/// when it exceeds [`MAX_RASTER_SIDE`] / [`MAX_RASTER_PIXELS`]. Raster exports check this first,
-/// because the renderer can only clamp (wrong picture) or fail (abort) at those sizes.
+/// when it exceeds [`MAX_RASTER_SIDE`], [`MAX_RASTER_PIXELS`] or what this computer's memory allows.
+/// Raster exports check this first, because the renderer can only clamp (wrong picture) or fail
+/// (abort) at those sizes.
 pub fn raster_size(region: Rect, scale: f64) -> Result<(u32, u32), String> {
     if !(scale.is_finite() && scale > 0.0) {
         return Err(format!("invalid scale {scale}"));
     }
     let (w, h) = region_pixels(region, scale);
-    if !(w <= MAX_RASTER_SIDE && h <= MAX_RASTER_SIDE && u64::from(w) * u64::from(h) <= MAX_RASTER_PIXELS) {
-        return Err(format!(
-            "the image would be {w} × {h} pixels; raster exports are limited to {MAX_RASTER_SIDE} pixels per side and {} megapixels: lower the scale or resolution",
-            MAX_RASTER_PIXELS / 1_000_000
-        ));
-    }
+    check_raster_size(w, h, EXPORT_PEAK_BYTES)?;
     Ok((w, h))
 }
 
@@ -48,6 +86,8 @@ pub struct RenderOptions {
     pub dim_templates: bool,
     /// Soft proof / separations preview (see [`proof`]).
     pub proof: Option<proof::ProofSetup>,
+    /// Show the actual ink color when one plate is visible in Separations Preview.
+    pub color_single_plate: bool,
     /// Overprint Preview (see [`proof`] for what overprints).
     pub overprint_preview: bool,
     /// Trim View: clip the artwork to the artboards (nothing on the pasteboard is drawn).
@@ -94,6 +134,12 @@ pub struct RenderOptions {
     /// Images are sampled smoothly when scaled or rotated; off, each pixel takes its nearest image
     /// pixel (Pixel Preview with File Handling › Display Bitmaps as Anti-aliased Images off).
     pub smooth_images: bool,
+    /// A black-and-white colorized image (a 1-bit image mask) drawn magnified from its full pixels
+    /// keeps them hard, as a RIP prints it, whatever `smooth_images`; off, it is drawn as other
+    /// images are. Images stacked on one pixel grid follow their stack's rule either way.
+    /// Import comparison can pair an editable mask with a flattened image; it turns this off
+    /// to sample both representations consistently.
+    pub hard_image_masks: bool,
     /// Screen view in isolation mode: the isolated group or layer. Everything around it draws
     /// dimmed ([`ISOLATION_DIM`]).
     pub isolated: Option<NodeId>,
@@ -133,12 +179,40 @@ pub struct RenderOptions {
     /// above 0 it does the same for drop shadows, outer glows and inner glows. No raster made that
     /// way is kept (see `fx`). Off, they render as in a still frame.
     pub dragging: bool,
+    /// Screen views while a 3D and Materials panel control is dragged: 3D effects in Render
+    /// Settings › Rendered draw their image at Low quality (one sample a pixel and draft shadow
+    /// maps). Off, each draws at the quality it holds, as exports and printing do.
+    pub three_d_draft: bool,
     /// Appearance of Black's Rich Black: pure CMYK black (black ink alone at 100%) shows as RGB
     /// black. Off, it shows through the CMYK profile, a dark grey, as other colours do.
     pub rich_black: bool,
     /// Dashed strokes draw as solid lines, without their dashes (the Navigator's Draw Dashed Lines
     /// as Solid Lines). Off, they draw their dashes.
     pub solid_dashes: bool,
+    /// Raster effect images of one object that [`crate::casts_alone`] accepts: only the drop shadows
+    /// and outer glows it paints below all its art draw (its own, and those of its lowest fill or
+    /// stroke that paints), and the art does not. Off, everything draws.
+    pub shadows_only: bool,
+    /// Exports, printing and the images of raster effects: an Effect › Rasterize image of more than
+    /// 8.4 million pixels, up to 64 million and at most 32,768 pixels wide, is drawn on its own grid
+    /// in bands, except while interacting or dragging. Each row of the output raster must read at
+    /// most 8.4 million image pixels. Up to 32 bands draw at most 128 million pixels in total,
+    /// with each band at most 32,768 pixels on a side. Each drawing of the export has its own symbol
+    /// and image-stack allowances, as does each pattern tile. The bands of a drawing or ink plane
+    /// share an allowance of 256 million pixels, those in its pattern tiles included. Both ink passes
+    /// of a transparent Bitmap are charged to it, each starting with the same pixels left, so the last
+    /// such Bitmap can go past it. When this is off, past a limit, or when a band meets an incomplete
+    /// opacity mask or is denied work, the image uses the drawing's resolution and the allowances
+    /// it had before its bands. A completed banded image charges the drawing for one draw. Repeated
+    /// and discarded bands can spend one extra allowance of each kind per drawing or tile. Once
+    /// either is spent, later large images use that drawing's resolution.
+    /// Skipped or discarded eligible bands increment [`crate::rasterize_band_fallbacks`] so the
+    /// export can warn when the image uses the drawing's resolution.
+    /// A larger Rasterize inside one drawn in bands is made from the art drawn at the band's resolution.
+    pub rasterize_bands: bool,
+    /// Draw positive object and paint opacity at full strength with Normal blending.
+    /// Opacity masks keep their luminance, and transparent Bitmaps keep their live cutoff.
+    pub coverage_opacity: bool,
 }
 
 /// The opacity of the art around an isolated group or layer.
@@ -199,6 +273,7 @@ impl Default for RenderOptions {
             hidden: HashSet::new(),
             dim_templates: true,
             proof: None,
+            color_single_plate: false,
             overprint_preview: false,
             trim: false,
             skip_templates: false,
@@ -215,6 +290,7 @@ impl Default for RenderOptions {
             trace_views: false,
             trace_source: None,
             smooth_images: true,
+            hard_image_masks: true,
             isolated: None,
             precise: false,
             supersample: false,
@@ -223,8 +299,12 @@ impl Default for RenderOptions {
             kept_images_only: false,
             interacting: false,
             dragging: false,
+            three_d_draft: false,
             rich_black: false,
             solid_dashes: false,
+            shadows_only: false,
+            rasterize_bands: false,
+            coverage_opacity: false,
         }
     }
 }
@@ -243,11 +323,11 @@ pub fn supersample_factor(w: u32, h: u32) -> Option<u32> {
     })
 }
 
-/// Average each `k`×`k` block of `src` (`w`×`h` pixels of 4 premultiplied bytes) into one pixel.
-pub(crate) fn downsample(src: &[u8], w: usize, h: usize, k: usize) -> Vec<u8> {
-    let (ow, oh) = (w / k.max(1), h / k.max(1));
+/// Average each `k`×`k` block of `src` (pixels of 4 premultiplied bytes in rows `w` wide) into one
+/// pixel of `out`, whose rows are `w` / `k` pixels wide.
+pub(crate) fn downsample(src: &[u8], w: usize, k: usize, out: &mut [u8]) {
+    let ow = w / k.max(1);
     let n = (k * k).max(1) as u32;
-    let mut out = vec![0u8; ow * oh * 4];
     for (o, px) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         let (ox, oy) = (o % ow.max(1), o / ow.max(1));
         let mut acc = [0u32; 4];
@@ -263,7 +343,6 @@ pub(crate) fn downsample(src: &[u8], w: usize, h: usize, k: usize) -> Vec<u8> {
             *d = ((a + n / 2) / n).min(255) as u8;
         }
     }
-    out
 }
 
 /// For each of `to` pixels spread over `from` (both above 0), the `from` pixels under it and the
@@ -285,11 +364,14 @@ fn area_spans(from: usize, to: usize) -> Vec<Vec<(usize, f64)>> {
         .collect()
 }
 
-/// A rendered image (premultiplied RGBA8, row-major).
-pub struct Rendered {
+/// A rendered image (premultiplied RGBA8, row-major). Its pixels are bytes, or, from
+/// [`crate::Renderer::render_words`], words of four bytes that hold each pixel's bytes in memory
+/// in the same order: a buffer aligned to four bytes, which a 4-byte pixel type can take over
+/// without a copy.
+pub struct Rendered<P = Vec<u8>> {
     pub width: u32,
     pub height: u32,
-    pub pixels: Vec<u8>,
+    pub pixels: P,
 }
 
 impl Rendered {
@@ -352,6 +434,10 @@ impl Rendered {
     /// Encode as PNG without metadata (thumbnails, screenshots, embedded rasters; exports use
     /// [`encode`]).
     pub fn to_png(&self) -> Result<Vec<u8>, String> {
+        self.to_png_with(craft_image_codecs::PngCompression::Default)
+    }
+    /// [`Self::to_png`] with the zlib effort `compression`.
+    pub fn to_png_with(&self, compression: craft_image_codecs::PngCompression) -> Result<Vec<u8>, String> {
         let img = craft_image_codecs::Image::from_raw(
             self.width,
             self.height,
@@ -360,8 +446,8 @@ impl Rendered {
             self.to_straight(),
         )
         .map_err(|e| format!("PNG encoding failed: {e}"))?;
-        craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default())
-            .map_err(|e| format!("PNG encoding failed: {e}"))
+        let options = craft_image_codecs::EncodeOptions { png_compression: compression, ..Default::default() };
+        craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &options).map_err(|e| format!("PNG encoding failed: {e}"))
     }
     /// Each pixel's grey level and alpha: the Rec. 709 luma of its straight colour, with `bilevel`
     /// black below 128 and white from there up. A clear pixel is white: no ink where a fill
@@ -421,7 +507,7 @@ impl Rendered {
     }
     /// Encode as lossless WebP.
     pub fn to_webp(&self) -> Result<Vec<u8>, String> {
-        encode::webp(self, None)
+        encode::webp(self, None, false)
     }
     /// Straight-alpha RGBA at (x, y).
     pub fn pixel(&self, x: u32, y: u32) -> [u8; 4] {

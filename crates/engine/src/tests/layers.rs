@@ -70,7 +70,7 @@ fn art_in_a_sublayer_is_selected_as_objects_not_the_sublayer() {
     let sel = s.doc().unwrap().selection.objects.clone();
     assert!(sel.contains(&a) && sel.contains(&g) && sel.contains(&c) && !sel.contains(&sub), "{sel:?}");
     // The Selection tool's click takes the object in the sublayer.
-    let h = vectorcraft_doc::hit::hit_test(&s.doc().unwrap().doc, vectorcraft_geom::Point::new(10.0, 10.0), Default::default()).unwrap();
+    let h = vectorcraft_doc::hit::hit_test(&s.doc().unwrap().doc, craft_geom::Point::new(10.0, 10.0), Default::default()).unwrap();
     assert_eq!(h.top_object(None), a);
     // Deleting it works (layers were skipped by Clear before).
     run(&mut s, "select.set", json!({"ids": [a.0]}));
@@ -903,6 +903,29 @@ fn new_layers_go_below_the_current_one_and_sublayers_under_the_contents() {
     assert_eq!(children(&s, layer), vec![front, under, back]);
 }
 
+#[test]
+fn clearing_a_layers_clipping_path_releases_its_mask_when_sublayers_are_empty() {
+    for with_art in [false, true] {
+        let mut s = session();
+        let layer = s.doc().unwrap().doc.layers[0].id;
+        let mask = rect(&mut s, 0.0);
+        run(&mut s, "layer.clippingMask.toggle", json!({"id": layer.0}));
+        let sub = id(&run(&mut s, "layer.newSublayer", json!({"parent": layer.0})));
+        let nested = id(&run(&mut s, "layer.newSublayer", json!({"parent": sub.0})));
+        run(&mut s, "layer.setCurrent", json!({"id": nested.0}));
+        run(&mut s, "guide.add", json!({"vertical": true, "pos": 120}));
+        if with_art {
+            let art = rect(&mut s, 40.0);
+            assert_eq!(parent(&s, art), Some(nested));
+        }
+        run(&mut s, "edit.clear", json!({"ids": [mask.0]}));
+        assert_eq!(children(&s, layer), vec![sub]);
+        assert_eq!(children(&s, sub), vec![nested]);
+        assert!(children(&s, nested).iter().any(|&id| node(&s, id).is_ruler_guide()));
+        assert_eq!(node(&s, layer).clips(), with_art);
+    }
+}
+
 /// In Draw Behind a new layer goes directly below the current layer, at its level, in one undo
 /// step; `top` and `below` keep their meaning, Draw Inside and Draw Normal keep it above, and new
 /// sublayers are not affected.
@@ -1020,9 +1043,34 @@ fn moves_are_validated() {
     assert_eq!(parent(&s, sub), None);
 }
 
+/// `node.move` keeps a clip group's clipping path at its bottom: the path does not leave the group
+/// or move up in it, and a row moved to index 0 goes directly above it.
+#[test]
+fn node_move_keeps_a_clip_groups_clipping_path_at_the_bottom() {
+    let mut s = session();
+    let (a, b, c) = (rect(&mut s, 0.0), rect(&mut s, 30.0), rect(&mut s, 60.0));
+    let layer = parent(&s, a).unwrap();
+    run(&mut s, "select.set", json!({"ids": [a.0, b.0, c.0]}));
+    let g = id(&run(&mut s, "object.clippingMask.make", json!({})));
+    let before = children(&s, g);
+    let mask = before[0];
+    for p in [json!({"id": mask.0, "parent": layer.0, "index": 0}), json!({"id": mask.0, "parent": g.0, "index": 2})] {
+        let err = s.execute("node.move", &p).unwrap_err().to_string();
+        assert!(err.contains("clipping path stays at the bottom"), "{p}: {err}");
+        assert_eq!(children(&s, g), before, "{p}");
+    }
+    run(&mut s, "node.move", json!({"id": mask.0, "parent": g.0, "index": 0}));
+    assert_eq!(children(&s, g), before, "the clipping path stays where it is");
+    let d = rect(&mut s, 90.0);
+    run(&mut s, "node.move", json!({"id": d.0, "parent": g.0, "index": 0}));
+    assert_eq!(children(&s, g)[..2], [mask, d], "the row goes directly above the clipping path");
+    run(&mut s, "node.move", json!({"id": before[2].0, "parent": g.0, "index": 0}));
+    assert_eq!(children(&s, g)[..2], [mask, before[2]]);
+}
+
 /// The Layers panel's commands refuse a switch given as text or as another value that is not true
 /// or false, and leave the document, the selection, the highlighted rows and the undo history as
-/// they were; true, false and null still work.
+/// they were; so does a null. True and false still work.
 #[test]
 fn layer_commands_refuse_a_switch_given_as_text() {
     let fixture = || {
@@ -1036,6 +1084,7 @@ fn layer_commands_refuse_a_switch_given_as_text() {
     for (cmd, p, key) in [
         ("layer.new", json!({"top": "true"}), "top"),
         ("layer.new", json!({"top": 1, "name": "Top"}), "top"),
+        ("layer.new", json!({"top": null}), "top"),
         ("layer.newSublayer", json!({"top": "false"}), "top"),
         ("layer.selectAll", json!({"id": layer.0, "add": "true"}), "add"),
         ("layer.target", json!({"id": layer.0, "add": 1}), "add"),
@@ -1060,18 +1109,18 @@ fn layer_commands_refuse_a_switch_given_as_text() {
     }
     assert!(unexpected.is_empty(), "not refused: {}", unexpected.join("; "));
     let (mut s, layer, sub, a, g, c) = fixture();
-    // A null reads as the key left out.
-    let n = id(&run(&mut s, "layer.new", json!({"top": null})));
+    // A key left out takes its default.
+    let n = id(&run(&mut s, "layer.new", json!({})));
     assert_eq!(parent(&s, n), Some(layer), "beside the current sublayer");
-    run(&mut s, "layer.selectAll", json!({"id": sub.0, "add": null}));
+    run(&mut s, "layer.selectAll", json!({"id": sub.0}));
     run(&mut s, "layer.selectAll", json!({"id": c.0, "add": true}));
     assert_eq!(s.doc().unwrap().selection.objects, vec![a, g, c]);
     run(&mut s, "layer.move", json!({"ids": [a.0], "target": g.0, "copy": false}));
     assert_eq!(parent(&s, a), Some(g));
-    assert_eq!(run(&mut s, "layer.template", json!({"ids": [layer.0], "on": null}))["on"], true);
+    assert_eq!(run(&mut s, "layer.template", json!({"ids": [layer.0]}))["on"], true);
     assert_eq!(run(&mut s, "layer.template", json!({"ids": [layer.0], "on": false}))["on"], false);
-    assert_eq!(run(&mut s, "layer.pasteRemembersLayers", json!({"on": null}))["on"], true, "null toggles");
-    assert_eq!(ids(&run(&mut s, "layer.releaseToLayers", json!({"id": g.0, "build": null}))).len(), 2);
+    assert_eq!(run(&mut s, "layer.pasteRemembersLayers", json!({}))["on"], true, "left out, it toggles");
+    assert_eq!(ids(&run(&mut s, "layer.releaseToLayers", json!({"id": g.0}))).len(), 2);
 }
 
 /// `node.move` into a hidden or locked layer deselects the object it moves, here the key object.

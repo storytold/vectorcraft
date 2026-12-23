@@ -9,10 +9,10 @@
 //! the stroke with what the pen recorded on it (`StrokeLayer::pressure`, `tilt`, `bearing` and
 //! `rotation`): the sweep is sampled densely and each sample takes the nib for the pen there.
 
+use craft_geom::{BezPath, PathData, Point, SubPath, Vec2};
 use vectorcraft_doc::{Node, StrokeLayer};
-use vectorcraft_geom::{BezPath, PathData, Point, SubPath, Vec2};
 
-use crate::track::{Rng, Track, normal, seed_of, tracks};
+use crate::track::{Rng, Track, normal, tracks};
 use crate::{Bristle, BristleShape, Calligraphic, PenAt, Variation, filled, tolerance};
 
 /// The most pieces a varying nib cuts one segment of a subpath into, and about how many samples
@@ -145,21 +145,26 @@ fn pressured(c: &Calligraphic, base: [f64; 3], pen: PenAt) -> [f64; 3] {
     [angle, round.clamp(1.0, 100.0), size.max(0.05)]
 }
 
-pub(crate) fn calligraphic(c: &Calligraphic, bp: &BezPath, weight: f64, stroke: &StrokeLayer, name: &str) -> Vec<Node> {
-    let mut rng = Rng::new(seed_of(bp, name));
+pub(crate) fn calligraphic(c: &Calligraphic, bp: &BezPath, weight: f64, stroke: &StrokeLayer, seed: u64) -> Vec<Node> {
+    let mut rng = Rng::new(seed);
     let base = randomized(c, &mut rng);
     let subs: Vec<SubPath> = if c.uses_pen() {
         let nib = |f: f64| {
             let [angle, round, size] = pressured(c, base, PenAt::of(stroke, f));
             Nib::new(angle, round / 100.0, size * weight)
         };
-        // Flattened for the largest nib the pen gives.
-        let size = pressured(c, base, PenAt::uniform(0.0))[2].max(pressured(c, base, PenAt::uniform(1.0))[2]) * weight;
-        tracks(bp, tolerance(size)).iter().flat_map(|t| sweep(t, &nib, Some((t.len() / MAX_STEPS).max(0.25)))).collect()
+        // Flattened for the narrowest stroke the pen gives.
+        let narrowest = [0.0, 1.0].map(|p| {
+            let [_, round, size] = pressured(c, base, PenAt::uniform(p));
+            size * round / 100.0
+        });
+        let width = narrowest[0].min(narrowest[1]) * weight;
+        tracks(bp, tolerance(width)).iter().flat_map(|t| sweep(t, &nib, Some((t.len() / MAX_STEPS).max(0.25)))).collect()
     } else {
         let [angle, round, size] = base;
         let nib = Nib::new(angle, round / 100.0, size * weight);
-        tracks(bp, tolerance(size * weight)).iter().flat_map(|t| sweep(t, &|_| nib, None)).collect()
+        // Flattened for the stroke's narrowest width, the nib's minor axis.
+        tracks(bp, tolerance(size * weight * round / 100.0)).iter().flat_map(|t| sweep(t, &|_| nib, None)).collect()
     };
     if subs.is_empty() {
         return vec![];
@@ -260,8 +265,8 @@ fn source_fraction(source: &[(f64, f64)], distance: f64) -> f64 {
     if d1 - d0 < 1e-9 { f1 } else { f0 + (f1 - f0) * ((distance - d0) / (d1 - d0)) }
 }
 
-pub(crate) fn bristle(b: &Bristle, bp: &BezPath, weight: f64, stroke: &StrokeLayer, name: &str) -> Vec<Node> {
-    let mut rng = Rng::new(seed_of(bp, name));
+pub(crate) fn bristle(b: &Bristle, bp: &BezPath, weight: f64, stroke: &StrokeLayer, seed: u64) -> Vec<Node> {
+    let mut rng = Rng::new(seed);
     let size = b.size.max(0.1) * weight;
     let strands = (3.0 + b.density.clamp(1.0, 100.0) / 100.0 * 13.0).round() as usize;
     let thick = (size * b.thickness.clamp(1.0, 100.0) / 100.0 * 0.45).max(0.15);

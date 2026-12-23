@@ -6,7 +6,7 @@
 
 use std::sync::OnceLock;
 
-use vectorcraft_geom::{Affine, Point};
+use craft_geom::{Affine, Point};
 
 use super::{Channels, PixelSpace, Px16, gaussian, pick, to16};
 use crate::util::noise;
@@ -190,8 +190,10 @@ pub(super) fn value_noise(salt: u64, x: f64, y: f64) -> f64 {
     let smooth = |t: f64| t * t * (3.0 - 2.0 * t);
     let (fx, fy) = (smooth(x - i as f64), smooth(y - j as f64));
     let at = |di: i64, dj: i64| rand(salt, i.wrapping_add(di), j.wrapping_add(dj), 0);
-    let top = at(0, 0) + (at(1, 0) - at(0, 0)) * fx;
-    let bottom = at(0, 1) + (at(1, 1) - at(0, 1)) * fx;
+    let top_left = at(0, 0);
+    let bottom_left = at(0, 1);
+    let top = top_left + (at(1, 0) - top_left) * fx;
+    let bottom = bottom_left + (at(1, 1) - bottom_left) * fx;
     top + (bottom - top) * fy
 }
 
@@ -437,7 +439,7 @@ impl Screen {
 
 /// Color Halftone: each channel screened at its angle in square cells sized so that a dot of
 /// `max_radius` (pixels of the document's raster grid, `space.line` each) fills one; each cell's
-/// dot covers the share of it that is the channel's mean there (white stays white, black black).
+/// dot covers the mean ink coverage of that cell (white stays white, black black).
 /// Coverage stays as it is.
 pub(super) fn color_halftone(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpace, max_radius: f64, angles: [f64; 4]) {
     let Some(place) = Place::new(space, w, h) else { return };
@@ -446,7 +448,8 @@ pub(super) fn color_halftone(px: &mut [[u8; 4]], w: usize, h: usize, space: &Pix
     if !(side.is_finite() && side / place.px >= 3.0) {
         return;
     }
-    let channels = space.channels;
+    // Screen RGB as dark ink against white, like the CMY channel previews.
+    let channels = if space.channels == Channels::Rgb { Channels::CmyPlane } else { space.channels };
     let n = split([0; 4], channels).1;
     let limit = w.saturating_mul(h).saturating_add(4096);
     let mut screens = Vec::with_capacity(n);
@@ -478,7 +481,7 @@ pub(super) fn color_halftone(px: &mut [[u8; 4]], w: usize, h: usize, space: &Pix
             let mean = if sum[1] > 1e-6 { f64::from(sum[0] / sum[1]) } else { 0.0 };
             // Full strength fills the cell, corners too; none leaves no speck.
             let radius = match mean {
-                m if m >= 254.5 / 255.0 => f64::INFINITY,
+                m if m >= 254.5 / 255.0 => side / std::f64::consts::SQRT_2 + 0.5 * place.px,
                 m if m <= 0.5 / 255.0 => 0.0,
                 m => dot_radius(m) * side,
             };

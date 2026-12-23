@@ -23,7 +23,7 @@ pub const FUEL_SLICE: u64 = 20_000_000;
 /// wasmi's fuel costs, but compiling costs nothing. wasmi compiles a function when it is first
 /// called, and charges the run that calls it by the function's size. When the slice a run was in
 /// ran out meanwhile, wasmi ended the run with an error, not an out-of-fuel pause the host resumes:
-/// a first run failed with `Limit("instruction budget")` and most of its budget left, as where the
+/// a first run failed with `Limit(INSTRUCTION_BUDGET)` and most of its budget left, as where the
 /// slices fell decided. So a run pays for its own instructions only, as many on a first run as on
 /// the next. Copying keeps wasmi's default cost, a unit for every 64 bytes.
 const FUEL_COSTS: CustomFuelCosts = CustomFuelCosts { bytes_copied_per_fuel: 64, fuel_per_bytes_translated: 0, fuel_per_bytes_validated: 0 };
@@ -172,6 +172,14 @@ impl Default for Limits {
     }
 }
 
+impl Limits {
+    /// The instructions `vc_run` gets for `input_bytes` of input: [`Limits::fuel_base`] plus
+    /// [`Limits::fuel_per_byte`] for each byte.
+    pub fn run_fuel(&self, input_bytes: usize) -> u64 {
+        self.fuel_base.saturating_add((input_bytes as u64).saturating_mul(self.fuel_per_byte))
+    }
+}
+
 /// Do the plug-ins loaded from now on keep their module's bytes ([`Plugin::module_bytes`])?
 static KEEP_MODULES: AtomicBool = AtomicBool::new(false);
 
@@ -298,7 +306,7 @@ impl Live {
 fn charge(live: &mut Live, left: &mut u64, cost: u64) -> Result<()> {
     let held = live.store.get_fuel().map_err(wasm_err)?;
     if held.saturating_add(*left) < cost {
-        return Err(Error::Limit("instruction budget".into()));
+        return Err(Error::Limit(host::INSTRUCTION_BUDGET.into()));
     }
     let from_left = cost.min(*left);
     *left -= from_left;
@@ -317,7 +325,7 @@ fn slice<T>(live: &mut Live, left: &mut u64, step: impl FnOnce(&mut Store<Host>)
 
 /// Why a storage call ended a run of `store` ([`host::Run::storage_stop`]).
 fn stop_reason(store: &mut Store<Host>) -> Error {
-    store.data_mut().run.storage_stop.take().unwrap_or_else(|| Error::Limit("instruction budget".into()))
+    store.data_mut().run.storage_stop.take().unwrap_or_else(|| Error::Limit(host::INSTRUCTION_BUDGET.into()))
 }
 
 /// The error `e` that a run of `store` ended with: a storage call's reason ([`host::StorageStop`])
@@ -327,11 +335,14 @@ fn run_err(store: &mut Store<Host>, e: wasmi::Error) -> Error {
 }
 
 fn wasm_err(e: wasmi::Error) -> Error {
-    if e.as_trap_code() == Some(wasmi::TrapCode::OutOfFuel) { Error::Limit("instruction budget".into()) } else { Error::Trap(e.to_string()) }
+    if e.as_trap_code() == Some(wasmi::TrapCode::OutOfFuel) { Error::Limit(host::INSTRUCTION_BUDGET.into()) } else { Error::Trap(e.to_string()) }
 }
 
 /// `vc_run(input_ptr, input_len, params_ptr, params_len) -> len << 32 | ptr` (negative: error).
 type RunArgs = (i32, i32, i32, i32);
+
+/// `vc_event(event_ptr, event_len) -> 0` (anything else: the handler failed).
+type EventArgs = (i32, i32);
 
 /// The manifest in the module's [`MANIFEST_SECTION`] custom section, or `None` when it has none.
 /// A module with more than one is refused, and so is a section longer than [`MAX_MANIFEST_BYTES`],
@@ -394,18 +405,25 @@ fn check_tables(bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Checks the exports a run needs without instantiating `module`: its memory as `memory`, whose
-/// initial size fits in `max_memory_bytes`, and `vc_alloc` and `vc_run` with the ABI's types.
-fn check_exports(module: &Module, max_memory_bytes: usize) -> Result<()> {
-    use ValType::{I32, I64};
-    let export = |name: &str| module.exports().find(|e| e.name() == name).map(|e| e.ty().clone());
-    let Some(ExternType::Memory(memory)) = export("memory") else {
-        return Err(Error::Abi("the module must export its linear memory as `memory`".into()));
-    };
+/// Checks that the memory `module` exports, when it exports one, starts within `max_memory_bytes`.
+fn check_memory(module: &Module, max_memory_bytes: usize) -> Result<()> {
+    let Some(ExternType::Memory(memory)) = module.get_export("memory") else { return Ok(()) };
     // Pages are 64 KiB: the engine's configuration leaves custom page sizes off.
     let initial = memory.minimum().saturating_mul(1 << 16);
     if initial > max_memory_bytes as u64 {
         return Err(Error::Limit(format!("memory budget (the module's initial memory is {initial} bytes, limit {max_memory_bytes})")));
+    }
+    Ok(())
+}
+
+/// Checks the exports a run needs without instantiating `module`: its memory as `memory`, `vc_alloc`
+/// and `vc_run` with the ABI's types, and `vc_event` with its type when `events` is set (the
+/// manifest lists events).
+fn check_exports(module: &Module, events: bool) -> Result<()> {
+    use ValType::{I32, I64};
+    let export = |name: &str| module.exports().find(|e| e.name() == name).map(|e| e.ty().clone());
+    if !matches!(export("memory"), Some(ExternType::Memory(_))) {
+        return Err(Error::Abi("the module must export its linear memory as `memory`".into()));
     }
     let wanted: [(&str, &[ValType], &[ValType], &str); 2] =
         [("vc_alloc", &[I32], &[I32], "(param i32) (result i32)"), ("vc_run", &[I32, I32, I32, I32], &[I64], "(param i32 i32 i32 i32) (result i64)")];
@@ -413,6 +431,9 @@ fn check_exports(module: &Module, max_memory_bytes: usize) -> Result<()> {
         if !matches!(export(name), Some(ExternType::Func(f)) if f.params() == params && f.results() == results) {
             return Err(Error::Abi(format!("the module must export `{name}` with the type {signature}")));
         }
+    }
+    if events && !matches!(export("vc_event"), Some(ExternType::Func(f)) if f.params() == [I32, I32] && f.results() == [I32]) {
+        return Err(Error::Abi("the module lists `events`, so it must export `vc_event` with the type (param i32 i32) (result i32)".into()));
     }
     Ok(())
 }
@@ -449,6 +470,9 @@ impl Plugin {
         // The other exports must exist with the right types.
         live.func::<i32, i32>("vc_alloc")?;
         live.func::<RunArgs, i64>("vc_run")?;
+        if !p.manifest.events.is_empty() {
+            live.func::<EventArgs, i32>("vc_event")?;
+        }
         Ok(p)
     }
 
@@ -475,6 +499,10 @@ impl Plugin {
             return Err(Error::Abi("the module must export its linear memory as `memory`".into()));
         }
         p.read(manifest.to_vec(), &imports)?;
+        if !p.manifest.events.is_empty() {
+            let Code::Wasm { module, .. } = &p.code else { return Ok(p) };
+            exports_func(module, "vc_event", &[ValType::I32; 2], &[ValType::I32])?;
+        }
         Ok(p)
     }
 
@@ -498,13 +526,14 @@ impl Plugin {
             return Ok(false);
         };
         self.take(manifest, text, imports)?;
-        check_exports(&module, self.limits.max_memory_bytes)?;
+        check_exports(&module, !self.manifest.events.is_empty())?;
         check_tables(bytes)?;
         Ok(true)
     }
 
     /// Takes `manifest`, parsed from JSON `text`, as the plug-in's: checks that it allows each host
-    /// import of `imports`, and gives a heavy filter its larger budget. A WebAssembly module's
+    /// import of `imports`, and gives a heavy filter its larger budget and a tool its smaller one
+    /// ([`crate::tool::limits`]), which the module's initial memory must fit. A WebAssembly module's
     /// manifest must leave `runtime` out.
     fn take(&mut self, manifest: Manifest, text: Vec<u8>, imports: &[&Import]) -> Result<()> {
         if manifest.runtime != Runtime::Wasm {
@@ -513,6 +542,12 @@ impl Plugin {
         self.manifest = manifest;
         host::check_granted(&self.manifest, imports)?;
         self.heavy_limits();
+        if self.manifest.kind == crate::Kind::Tool {
+            self.limits = crate::tool::limits(&self.limits);
+        }
+        if let Code::Wasm { module, .. } = &self.code {
+            check_memory(module, self.limits.max_memory_bytes)?;
+        }
         self.manifest_text = text;
         Ok(())
     }
@@ -612,6 +647,17 @@ impl Plugin {
     pub fn limits(&self) -> &Limits {
         &self.limits
     }
+    /// Does a run take `bytes` of input and parameters together? One past half its memory (less
+    /// for a JavaScript plug-in, whose heap holds the input as text) ends with
+    /// [`SELECTION_TOO_LARGE`] before the plug-in runs.
+    pub fn takes(&self, bytes: usize) -> bool {
+        let max = self.limits.max_memory_bytes;
+        let js = match &self.code {
+            Code::Js(_) => crate::js::takes(bytes, max),
+            Code::Wasm { .. } => true,
+        };
+        bytes <= i32::MAX as usize && bytes <= max / 2 && js
+    }
     /// Its limits with the Large instruction budget: at least [`LARGE_FUEL`] instructions besides
     /// those for each byte of input, and every other limit, the time budget included, as it is. A
     /// heavy filter keeps its larger budget.
@@ -646,6 +692,12 @@ impl Plugin {
     /// A new instance for `run`, with the host imports of the permissions `granted` linked. When the
     /// module's start function fails, what it reported through the host imports goes to `report`.
     fn instantiate(&self, run: Run, granted: &[Permission], report: &mut Report) -> Result<Live> {
+        self.instantiate_with(run, granted, report, self.limits.fuel_base)
+    }
+
+    /// [`Plugin::instantiate`] with the start function given at most `start_fuel` instructions;
+    /// the instance's store holds what it left.
+    fn instantiate_with(&self, run: Run, granted: &[Permission], report: &mut Report, start_fuel: u64) -> Result<Live> {
         let Code::Wasm { engine, module } = &self.code else { return Err(Error::Module("not a WebAssembly binary (missing \\0asm header)".into())) };
         let limits = StoreLimitsBuilder::new()
             .memory_size(self.limits.max_memory_bytes)
@@ -658,7 +710,7 @@ impl Plugin {
         store.limiter(|h| &mut h.limits);
         // The start function (if any) runs on one slice of fuel: it runs before `call` can check
         // the deadline or a cancel between slices, so a heavy budget would let it run for minutes.
-        store.set_fuel(self.limits.fuel_base.min(FUEL_SLICE)).map_err(wasm_err)?;
+        store.set_fuel(start_fuel.min(FUEL_SLICE)).map_err(wasm_err)?;
         let linker = host::linker(engine, granted);
         let instance = match linker.instantiate_and_start(&mut store, module) {
             Ok(instance) => instance,
@@ -703,6 +755,37 @@ impl Plugin {
         slice(live, left, start)
     }
 
+    /// Calls `f` on at most `budget` instructions, which holds what the call left unused when it
+    /// returns `Ok`, for the next call to share. With `bridge`, each command call `vc_call` asks
+    /// for is made with it while the call waits ([`Plugin::answer`]); without it one fails the call.
+    fn call_budget<P: WasmParams, R: WasmResults>(
+        live: &mut Live,
+        f: &TypedFunc<P, R>,
+        params: P,
+        budget: &mut u64,
+        deadline: &Deadline,
+        mut bridge: Option<&mut Bridge<'_>>,
+    ) -> Result<R> {
+        let mut call = Self::first_slice(live, budget, |store| f.call_resumable(store, params))?;
+        loop {
+            match Self::drive(live, budget, deadline, call)? {
+                Driven::Finished(r) => {
+                    *budget = budget.saturating_add(live.store.get_fuel().map_err(wasm_err)?);
+                    return Ok(r);
+                }
+                Driven::Call(command, args, paused) => {
+                    let Some(bridge) = bridge.as_deref_mut() else {
+                        return Err(Error::Trap("unexpected host trap".into()));
+                    };
+                    // A panic making the call fails the handler, as one in the runtime does.
+                    let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| bridge(&command, &args)))
+                        .map_err(|_| Error::Trap("the runtime panicked".into()))?;
+                    call = Self::answer(live, budget, deadline, &command, answer, paused)?;
+                }
+            }
+        }
+    }
+
     /// Goes on with `call` slice by slice ([`Plugin::call`]) until it finishes or pauses for a
     /// command call that `vc_call` asked for ([`host::Run::pending`]). Each command call costs
     /// [`host::CALL_FUEL`] instructions and one for every 64 bytes of its arguments, and the deadline
@@ -728,7 +811,7 @@ impl Plugin {
                     let held = live.store.get_fuel().map_err(wasm_err)?;
                     let total = held.saturating_add(*left);
                     if need > total {
-                        return Err(Error::Limit("instruction budget".into()));
+                        return Err(Error::Limit(host::INSTRUCTION_BUDGET.into()));
                     }
                     deadline.check()?;
                     vectorcraft_doc::cancel::check().map_err(|_| Error::Cancelled)?;
@@ -836,8 +919,7 @@ impl Plugin {
     }
 
     fn begin_inner(&self, input: &[u8], params: &[u8], limits: &Limits, calls: bool) -> (Option<Paused>, Step) {
-        let total = input.len().checked_add(params.len()).filter(|b| *b <= i32::MAX as usize && *b <= self.limits.max_memory_bytes / 2);
-        if total.is_none() {
+        if !input.len().checked_add(params.len()).is_some_and(|b| self.takes(b)) {
             return (None, Step::Done(Err(Error::Limit(SELECTION_TOO_LARGE.into())), Report::default()));
         }
         let deadline = Deadline::new(limits.wall_time_ms);
@@ -853,7 +935,9 @@ impl Plugin {
             let out = crate::js::run(script, m, &call, run, &mut report);
             return (None, Step::Done(out, report));
         }
-        let mut live = match self.instantiate(run, &m.permissions(), &mut report) {
+        // A tool's start function takes its instructions from the budget of the whole event.
+        let start_fuel = if m.kind == Kind::Tool { limits.run_fuel(input.len()) } else { self.limits.fuel_base };
+        let mut live = match self.instantiate_with(run, &m.permissions(), &mut report, start_fuel) {
             Ok(live) => live,
             Err(e) => return (None, Step::Done(Err(e), report)),
         };
@@ -861,13 +945,16 @@ impl Plugin {
         if calls {
             live.store.data_mut().run.allow_calls(m.command_allowlist.clone());
         }
-        let mut left = 0;
+        // What the start function left of its slice, and the rest of the budget.
+        let mut left = start_fuel.saturating_sub(FUEL_SLICE).saturating_add(live.store.get_fuel().unwrap_or(0));
         let call = self.start_live(&mut live, &mut left, input, params, limits, &deadline);
         self.advance(live, left, deadline, limits.clone(), call)
     }
 
     /// Hands `input` and `params` to the instance `live` and starts `vc_run`, on the first slice of
-    /// its instructions; the rest is left in `left`.
+    /// its instructions; the rest is left in `left`. A tool's `vc_alloc` calls and `vc_run` share the
+    /// instructions `left` holds, what its start function left of the event's; each call of any other
+    /// plug-in gets a budget of its own.
     fn start_live(
         &self,
         live: &mut Live,
@@ -879,8 +966,13 @@ impl Plugin {
     ) -> Result<TypedResumableCall<i64>> {
         let alloc: TypedFunc<i32, i32> = live.func("vc_alloc")?;
         let run: TypedFunc<RunArgs, i64> = live.func("vc_run")?;
-        let place = |live: &mut Live, bytes: &[u8]| -> Result<usize> {
-            let ptr = self.call(live, &alloc, bytes.len().max(1) as i32, limits.fuel_base, deadline)? as u32 as usize;
+        let shared = self.manifest.kind == Kind::Tool;
+        let mut place = |live: &mut Live, bytes: &[u8]| -> Result<usize> {
+            let size = bytes.len().max(1) as i32;
+            let ptr = match shared {
+                true => Self::call_budget(live, &alloc, size, left, deadline, None)?,
+                false => self.call(live, &alloc, size, limits.fuel_base, deadline)?,
+            } as u32 as usize;
             if ptr == 0 {
                 return Err(Error::Failed("vc_alloc returned 0 (out of memory)".into()));
             }
@@ -891,7 +983,9 @@ impl Plugin {
         };
         let iptr = place(live, input)?;
         let pptr = place(live, params)?;
-        *left = limits.fuel_base.saturating_add((input.len() as u64).saturating_mul(limits.fuel_per_byte));
+        if !shared {
+            *left = limits.run_fuel(input.len());
+        }
         let args = (iptr as i32, input.len() as i32, pptr as i32, params.len() as i32);
         Self::first_slice(live, left, |store| run.call_resumable(store, args))
     }
@@ -936,5 +1030,76 @@ impl Plugin {
             return Err(Error::Failed(format!("vc_run returned error code {packed}")));
         }
         live.read_packed(packed, "the output", limits.max_output_bytes)
+    }
+
+    /// Its limits for one event handler: at most [`crate::events::EVENT_FUEL`] instructions and
+    /// [`crate::events::EVENT_WALL_TIME_MS`], or its own budgets when they are smaller, and every
+    /// other limit as it is.
+    pub fn event_limits(&self) -> Limits {
+        Limits {
+            fuel_base: self.limits.fuel_base.min(crate::events::EVENT_FUEL),
+            wall_time_ms: self.limits.wall_time_ms.min(crate::events::EVENT_WALL_TIME_MS),
+            ..self.limits.clone()
+        }
+    }
+
+    /// Calls `vc_event` with `event` (the event JSON) in a fresh instance under
+    /// [`Plugin::event_limits`] → `Ok` when it returned 0, and what it reported through the host
+    /// imports. With `bridge`, each `vc_call` of a command its `commandAllowlist` names is made with
+    /// it; a failed call fails the handler. A module that doesn't react to events, an event past
+    /// [`crate::events::MAX_EVENT_BYTES`] and Safe Mode run nothing.
+    pub fn run_event(&self, event: &[u8], bridge: Option<&mut Bridge<'_>>) -> (Result<()>, Report) {
+        let mut report = Report::default();
+        if let Err(e) = crate::safe_mode::check() {
+            return (Err(e), report);
+        }
+        if self.manifest.events.is_empty() {
+            return (Err(Error::Abi("the module reacts to no events".into())), report);
+        }
+        if event.len() > crate::events::MAX_EVENT_BYTES {
+            let (len, max) = (event.len(), crate::events::MAX_EVENT_BYTES);
+            return (Err(Error::Limit(format!("event size ({len} bytes, limit {max})"))), report);
+        }
+        let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.event_inner(event, &mut report, bridge)));
+        (run.map_err(|_| Error::Trap("the runtime panicked".into())).and_then(|r| r), report)
+    }
+
+    fn event_inner(&self, event: &[u8], report: &mut Report, bridge: Option<&mut Bridge<'_>>) -> Result<()> {
+        let limits = self.event_limits();
+        let deadline = Deadline::new(limits.wall_time_ms);
+        let m = &self.manifest;
+        let run = Run::new(&m.id, false, true, deadline).with_storage(crate::registry::storage(&m.id));
+        let mut live = self.instantiate_with(run, &m.permissions(), report, limits.fuel_base)?;
+        // The start function, `vc_alloc` and `vc_event` share the one budget.
+        let mut budget = live.store.get_fuel().map_err(wasm_err)?;
+        if bridge.is_some() {
+            live.store.data_mut().run.allow_calls(m.command_allowlist.clone());
+        }
+        let out = (|| {
+            let alloc: TypedFunc<i32, i32> = live.func("vc_alloc")?;
+            let handler: TypedFunc<EventArgs, i32> = live.func("vc_event")?;
+            // The start function may have used the time: neither call runs past it.
+            deadline.check()?;
+            let ptr = Self::call_budget(&mut live, &alloc, event.len().max(1) as i32, &mut budget, &deadline, None)? as u32 as usize;
+            if ptr == 0 {
+                return Err(Error::Failed("vc_alloc returned 0 (out of memory)".into()));
+            }
+            let outside = || Error::Abi("vc_alloc returned a block outside memory".into());
+            let end = ptr.checked_add(event.len()).ok_or_else(outside)?;
+            live.memory.data_mut(&mut live.store).get_mut(ptr..end).ok_or_else(outside)?.copy_from_slice(event);
+            deadline.check()?;
+            let code = Self::call_budget(&mut live, &handler, (ptr as i32, event.len() as i32), &mut budget, &deadline, bridge)?;
+            deadline.check()?;
+            if code != 0 {
+                return Err(Error::Failed(format!("vc_event returned {code}")));
+            }
+            Ok(())
+        })();
+        let state = &mut live.store.data_mut().run;
+        *report = std::mem::take(&mut state.report);
+        match (state.call_failure.take(), out) {
+            (Some(e), _) => Err(e),
+            (None, out) => out,
+        }
     }
 }

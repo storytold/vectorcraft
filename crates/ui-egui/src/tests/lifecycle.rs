@@ -69,6 +69,15 @@ fn run_frame(
     (passes, out.platform_output.ime)
 }
 
+/// A test fails when the app catches a panic in its background work, so it does not pass over it.
+#[test]
+#[should_panic(expected = "the app caught a panic: the pen wheel service failed")]
+fn a_test_frame_fails_on_a_panic_the_app_caught() {
+    let mut app = app();
+    app.services.stylus_wheel = Some(Box::new(|_| panic!("the pen wheel service failed")));
+    crate::testing::app_frame(&mut app, &crate::testing::ui_context(), egui::RawInput { screen_rect: Some(screen()), ..Default::default() });
+}
+
 /// A paste in a frame whose pass reruns runs once: one object and one undo step.
 #[test]
 fn a_discarded_rerun_runs_a_duplicate_once() {
@@ -244,4 +253,23 @@ fn ime_delete_surrounding_then_commit_edit_the_type_tool_once_in_order() {
     ime_frame(&mut app, &ctx, vec![left], |_| {});
     ime_frame(&mut app, &ctx, vec![Event::Ime(egui::ImeEvent::Commit("Q".into()))], |_| {});
     assert_eq!(plain(&app, id), "abcQZ");
+}
+
+/// While the Type tool edits text, each idle frame and each typing frame runs its UI once: the text part measures the
+/// same in the measuring run and the real run, so no frame is discarded and run again.
+#[test]
+fn an_edit_runs_each_idle_and_typing_frame_once() {
+    let (mut app, id) = app_with_text("abc");
+    let ctx = crate::testing::ui_context();
+    ime_frame(&mut app, &ctx, vec![], |_| {});
+    ime_frame(&mut app, &ctx, vec![], |_| {});
+    begin_typing(&mut app, &ctx, id);
+    for _ in 0..3 {
+        ime_frame(&mut app, &ctx, vec![], |_| {});
+    }
+    let idle: Vec<usize> = (0..6).map(|_| run_frame(&mut app, &ctx, vec![], |_| {}, false).0).collect();
+    assert_eq!(idle, [1; 6], "each idle frame of the edit runs one pass");
+    let typing: Vec<usize> = (0..6).map(|_| run_frame(&mut app, &ctx, vec![Event::Text("x".into())], |_| {}, false).0).collect();
+    assert_eq!(typing, [1; 6], "each typing frame runs one pass");
+    assert!(plain(&app, id).contains("xxxxxx"), "every frame's typing reached the text");
 }

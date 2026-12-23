@@ -13,7 +13,7 @@
 use std::sync::Arc;
 
 use serde_json::Value;
-use vectorcraft_doc::color::{Color, Paint, keep_model};
+use vectorcraft_doc::color::{Color, Paint};
 use vectorcraft_doc::recolor::{ColorVisitor, Reach, map_links, recolor_node};
 use vectorcraft_doc::{Document, Effect, Node, NodeKind};
 
@@ -140,7 +140,7 @@ impl ColorMap {
                 let rgb = c.to_rgb();
                 let out = apply_rgb(run, rgb);
                 if !out.iter().zip(rgb).all(|(a, b)| (a - b).abs() < 1e-6) {
-                    *c = keep_model(*c, Color::rgb(out[0], out[1], out[2]));
+                    *c = Color::from_display_rgb_in(out, c.model());
                     *link = None;
                     *tint = 1.0;
                     changed = true;
@@ -425,7 +425,7 @@ impl ColorVisitor for Live<'_, '_> {
     fn color(&mut self, c: Color) -> Color {
         self.map.apply(c)
     }
-    fn image(&mut self, key: &str) -> Option<String> {
+    fn image(&mut self, key: &str, _embedded_profile: bool) -> Option<String> {
         (self.images)(key, self.map)
     }
 }
@@ -540,21 +540,48 @@ pub fn adjust_in_document(d: &mut Document, n: &Node, symbol_art: Option<Node>) 
     let mut masked = vec![];
     color_mask_keys(src, &mut masked);
     masked.retain(|k| d.images.contains_key(*k));
+    let recolored = RECOLORED.get();
     let mut hook = |key: &str, map: &ColorMap| -> Option<String> {
-        let blob = d.images.get(key)?.map_rgb(|rgb| map.apply_rgb8(rgb))?;
+        let source = d.images.get(key)?;
+        let blob = source.map_rgb(|rgb| map.apply_rgb8(rgb))?;
+        let from = source.bytes.clone();
         let k = blob.content_key();
-        d.images.entry(k.clone()).or_insert(blob);
+        let to = &d.images.entry(k.clone()).or_insert(blob).bytes;
+        if let Some(each) = recolored {
+            each(&from, to);
+        }
         Some(k)
     };
     adjust(src, None, &|name| kinds.get(name).copied(), &mut hook, &|key| masked.contains(&key))
 }
 
+/// What [`with_recolored_images`] calls with the encoded bytes of an embedded image and of its
+/// recolored copy.
+pub type RecoloredImage = fn(&Arc<Vec<u8>>, &Arc<Vec<u8>>);
+
+thread_local! {
+    static RECOLORED: std::cell::Cell<Option<RecoloredImage>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` while [`adjust_in_document`] calls `each` on this thread with the encoded bytes of
+/// every embedded image it recolors and those of the recolored copy it puts in the document.
+pub fn with_recolored_images<R>(each: RecoloredImage, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<RecoloredImage>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            RECOLORED.set(self.0);
+        }
+    }
+    let _restore = Restore(RECOLORED.replace(Some(each)));
+    f()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use craft_geom::{Rect, shapes};
     use serde_json::json;
     use vectorcraft_doc::{Appearance, NodeId};
-    use vectorcraft_geom::{Rect, shapes};
 
     fn map(id: &str, params: Value) -> ColorMap {
         color_map(&[Effect { id: id.into(), params, visible: true }]).unwrap()
@@ -574,6 +601,22 @@ mod tests {
         }
         let cmyk = Color::cmyk(0.1, 0.2, 0.3, 0.4);
         assert_eq!(map("adjust.levels", json!({})).apply(cmyk), cmyk, "an untouched colour keeps its exact values");
+    }
+
+    /// Under a working RGB space other than sRGB, an adjusted color shows as the adjustment of the
+    /// color it showed.
+    #[test]
+    fn an_adjusted_color_shows_as_worked_out_under_a_wide_working_space() {
+        use vectorcraft_color::cms;
+        let settings = cms::ColorSettings { rgb: cms::PROPHOTO_RGB.into(), ..Default::default() };
+        cms::with_active(Arc::new(cms::Cms::new(&settings).unwrap()), || {
+            let m = map("adjust.brightnessContrast", json!({"brightness": 20}));
+            for c in [Color::rgb(0.5, 0.3, 0.4), Color::lab(60.0, 30.0, 20.0)] {
+                let (got, want) = (m.apply(c), m.apply_rgb(c.to_rgb()));
+                assert_eq!(got.model(), c.model());
+                assert!(close(got.to_rgb(), want), "{c:?}: {:?}, not {want:?}", got.to_rgb());
+            }
+        });
     }
 
     #[test]

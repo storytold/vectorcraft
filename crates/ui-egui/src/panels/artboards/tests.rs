@@ -9,6 +9,7 @@ use vectorcraft_engine::Session;
 use crate::dialogs::artboard_options::ArtboardOptionsDialog;
 use crate::dialogs::rearrange_artboards::RearrangeArtboardsDialog;
 use crate::dialogs::rename_artboards;
+use crate::i18n::LangExt;
 
 /// The key of every dialog open on the window's host.
 fn open_keys(app: &VectorcraftApp) -> Vec<String> {
@@ -55,6 +56,35 @@ fn enabled_state(app: &VectorcraftApp, id: &'static str) -> bool {
     let mut states = CommandStates::new();
     menu_states(app, &mut states);
     states.get(&CommandRef::new(id)).is_some_and(CommandState::is_enabled)
+}
+
+#[test]
+fn cached_artboard_rows_show_the_guide_label_and_refresh_its_name() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    let rows = |app: &VectorcraftApp| {
+        let st = app.session.active().unwrap();
+        artboard_rows(&st.doc, st.revision)
+    };
+    let previous = crate::i18n::current();
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    assert!(rows(&app)[0].color_label.is_none(), "an artboard with No Label has no marker");
+    app.run("artboard.setProps", json!({"index": 0, "guideLabel": "Light Blue"})).unwrap();
+    let english = rows(&app);
+    assert_eq!(english[0].color_label.as_ref().unwrap().name, "Light Blue");
+    assert_eq!(english[0].color_label.as_ref().unwrap().rgb, vectorcraft_doc::LAYER_COLORS[0].1);
+    assert!(Rc::ptr_eq(&english, &rows(&app)), "ordinary passes keep the cached rows");
+    crate::i18n::set_current(crate::i18n::Lang::from_code("ja").unwrap());
+    let japanese = rows(&app);
+    assert_eq!(japanese[0].color_label.as_ref().unwrap().name, "ライトブルー");
+    assert!(!Rc::ptr_eq(&english, &japanese), "changing language refreshes accessible labels");
+    crate::i18n::set_current(previous);
+    app.run("artboard.setProps", json!({"index": 0, "guideLabel": "#123456"})).unwrap();
+    let custom = rows(&app);
+    assert_eq!(custom[0].color_label.as_ref().unwrap().rgb, [0x12, 0x34, 0x56]);
+    assert_eq!(custom[0].color_label.as_ref().unwrap().name, "#123456");
+    app.run("artboard.setProps", json!({"index": 0, "guideLabel": null})).unwrap();
+    assert!(rows(&app)[0].color_label.is_none());
 }
 
 /// Every event the list reports and every row of the panel menu reaches the artboard commands: the
@@ -179,7 +209,7 @@ fn fit_to_artwork_bounds_and_selected_art_resize_the_active_artboard() {
         app.session.execute("shape.rectangle", &json!({"x": 90, "y": 10, "width": 60, "height": 30})).unwrap();
         app.session.execute("paint.setStroke", &json!({"none": true})).unwrap();
         let boards = |app: &VectorcraftApp| app.session.active().unwrap().doc.artboards.iter().map(|a| a.rect).collect::<Vec<_>>();
-        let (first, art) = (boards(&app)[0], vectorcraft_geom::Rect::new(90.0, 10.0, 150.0, 40.0));
+        let (first, art) = (boards(&app)[0], craft_geom::Rect::new(90.0, 10.0, 150.0, 40.0));
         select(&mut app, 1);
         crate::menus::invoke(&mut app, id, json!({}));
         assert_eq!(boards(&app), [first, art], "{id} resizes Artboard 2, the active one");
@@ -205,7 +235,7 @@ fn fit_to_artwork_bounds_fits_each_selected_artboard_to_its_own_art() {
     select(&mut app, 0);
     app.session.set_tool_option("selected", &json!([0, 2]));
     crate::menus::invoke(&mut app, "artboard.fitToArt", json!({}));
-    let rect = vectorcraft_geom::Rect::new;
+    let rect = craft_geom::Rect::new;
     assert_eq!(boards(&app), [rect(10.0, 10.0, 30.0, 40.0), was[1], rect(250.0, 10.0, 270.0, 50.0)]);
 }
 
@@ -227,8 +257,21 @@ fn a_batchs_fit_to_artwork_bounds_step_fits_each_selected_artboard() {
     select(&mut app, 1);
     app.session.set_tool_option("selected", &json!([0, 2]));
     app.run("command.batch", json!({"commands": [{"command": "artboard.fitToArt", "params": {}}]})).unwrap();
-    let rect = vectorcraft_geom::Rect::new;
+    let rect = craft_geom::Rect::new;
     assert_eq!(boards(&app), [rect(10.0, 10.0, 30.0, 40.0), was[1], rect(250.0, 10.0, 270.0, 50.0)]);
+}
+
+/// The window does not give a batch with `discard: true` the active artboard, which that batch refuses,
+/// so the commands a canceled panel preview dropped replay in the window as they do headless.
+#[test]
+fn a_discarding_batch_runs_in_the_window() {
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+    app.session.execute("file.new", &json!({"width": 100, "height": 100, "units": "Points", "artboards": 2})).unwrap();
+    app.session.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    let doc = app.session.active().unwrap().doc.clone();
+    let batch = json!({"discard": true, "preview": {"command": "object.move", "params": {"dx": 5}}, "commands": [{"command": "edit.copy"}]});
+    app.run("command.batch", batch).unwrap();
+    assert_eq!(app.session.active().unwrap().doc, doc, "the preview is canceled");
 }
 
 /// With the Artboard tool, a range of rows (Shift-click) selects those artboards and makes the last one
@@ -304,6 +347,22 @@ fn the_panel_menus_rename_opens_on_a_selected_artboard() {
     assert_eq!(board_names(&app), ["Artboard 1", "Artboard 2", "Pasted"]);
 }
 
+/// Rename opens the name field in the list where the panel's container measures the panel first.
+#[test]
+fn a_measured_panel_opens_the_name_field() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+    app.session.execute("file.new", &json!({"width": 200, "height": 150, "artboards": 2})).unwrap();
+    let mut panel = Panel::measured(app, show);
+    run(&mut panel.app(), "ui.artboards.rename", &json!({})).unwrap().unwrap();
+    panel.frame();
+    panel.frame();
+    assert_eq!(panel.value_role("Artboard 1", Role::TEXT_INPUT).as_deref(), Some("Artboard 1"), "the name field is open on the row");
+    assert_eq!(panel.app().ui.artboards_ui.rename, None, "the request is taken");
+}
+
 /// With the Artboard tool, Paste and Paste in Place make the pasted artboard the active one
 /// (the navigator's and the panel's), and Cut makes the artboard before the cut one active, the
 /// one the tool then has active.
@@ -336,8 +395,8 @@ fn in_place_pastes_put_a_copy_on_each_artboard_the_artboard_tool_selects() {
     app.run("select.set", json!({"ids": [r]})).unwrap();
     app.run("edit.copy", json!({})).unwrap();
     app.select_tool("artboard");
-    let offset = vectorcraft_geom::Vec2::new(10.0, 20.0);
-    let pasted = |app: &mut VectorcraftApp, id: &str| -> Vec<vectorcraft_geom::Point> {
+    let offset = craft_geom::Vec2::new(10.0, 20.0);
+    let pasted = |app: &mut VectorcraftApp, id: &str| -> Vec<craft_geom::Point> {
         let r = app.run(id, json!({})).unwrap();
         let doc = &app.session.active().unwrap().doc;
         r["ids"].as_array().unwrap().iter().map(|i| doc.bounds_of(&[vectorcraft_doc::NodeId(i.as_u64().unwrap())], false).unwrap().origin()).collect()
@@ -514,7 +573,7 @@ fn the_panel_menus_convert_to_artboards_converts_the_selected_objects() {
     app.session.execute("select.all", &json!({})).unwrap();
     assert!(enabled_state(&app, "artboard.convertToArtboards"));
     crate::menus::invoke(&mut app, "artboard.convertToArtboards", json!({}));
-    let rect = vectorcraft_geom::Rect::new;
+    let rect = craft_geom::Rect::new;
     assert_eq!(boards(&app), [first, rect(10.0, 10.0, 30.0, 40.0), rect(60.0, 10.0, 80.0, 40.0)]);
     let d = app.session.active().unwrap();
     assert_eq!((d.doc.layers[0].children().unwrap().len(), d.selection.objects.len()), (0, 0), "the rectangles are removed");
@@ -524,7 +583,7 @@ fn the_panel_menus_convert_to_artboards_converts_the_selected_objects() {
 }
 
 /// The artboards' rectangles, the undo steps and the artboards' names.
-fn boards(app: &VectorcraftApp) -> (Vec<vectorcraft_geom::Rect>, usize, Vec<String>) {
+fn boards(app: &VectorcraftApp) -> (Vec<craft_geom::Rect>, usize, Vec<String>) {
     let st = app.session.active().unwrap();
     (st.doc.artboards.iter().map(|a| a.rect).collect(), st.history.undo.len(), st.doc.artboards.iter().map(|a| a.name.clone()).collect())
 }
@@ -581,6 +640,74 @@ fn control_bar_name_cancels_typing_and_commits_one_rename() {
     }
 }
 
+/// The artboards' names in each open document.
+fn names_in_every_document(app: &VectorcraftApp) -> Vec<Vec<String>> {
+    app.session.documents().iter().map(|st| st.doc.artboards.iter().map(|a| a.name.clone()).collect()).collect()
+}
+
+/// A name typed in the Control bar's or Properties' Name field and not yet entered is dropped when another
+/// artboard becomes active or moves to the active artboard's number, File Revert replaces the document, or
+/// another document becomes active, each time showing an artboard with the same name: Enter then renames nothing. A name typed after the change renames
+/// the artboard now shown.
+#[test]
+fn a_name_typed_before_the_active_artboard_changes_does_not_rename_another_artboard() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+
+    fn bar(app: &mut VectorcraftApp, ui: &mut Ui) {
+        assert!(control_bar(app, ui, true, false));
+    }
+    type Change = fn(&mut VectorcraftApp);
+    let changes: [(&str, Change); 4] = [
+        ("another artboard became active", |app| select(app, 1)),
+        ("another artboard took its number", |app| {
+            app.run("artboard.reorder", json!({"index": 1, "to": 0})).unwrap();
+        }),
+        ("File Revert", |app| {
+            let uid = app.session.active().unwrap().uid;
+            app.session.document_mut(uid).unwrap().reverts += 1;
+        }),
+        ("another document became active", |app| {
+            app.run("document.activate", json!({"index": 1})).unwrap();
+        }),
+    ];
+    for (field, draw) in [("Name:", bar as fn(&mut VectorcraftApp, &mut Ui)), ("Name", crate::panels::properties::show)] {
+        for (change, apply) in changes {
+            let mut app = VectorcraftApp::new(Session::new(), Default::default());
+            for _ in 0..2 {
+                app.run("file.new", json!({"width": 200, "height": 100, "artboards": 2})).unwrap();
+                for index in 0..2 {
+                    app.run("artboard.setProps", json!({"index": index, "name": "Same"})).unwrap();
+                }
+            }
+            app.run("document.activate", json!({"index": 0})).unwrap();
+            app.select_tool("artboard");
+            select(&mut app, 0);
+            let mut panel = Panel::new(app, draw);
+            panel.room(egui::vec2(1000.0, 500.0));
+            let before = names_in_every_document(&panel.app());
+            panel.click_role(field, Role::TEXT_INPUT);
+            panel.key(Key::A, Modifiers::COMMAND);
+            panel.type_text("Typed");
+            apply(&mut panel.app());
+            panel.frame();
+            panel.key(Key::Enter, Modifiers::NONE);
+            assert_eq!(names_in_every_document(&panel.app()), before, "{field:?}: a name typed, then {change}, then Enter");
+
+            panel.click_role(field, Role::TEXT_INPUT);
+            panel.key(Key::A, Modifiers::COMMAND);
+            panel.type_text("Typed");
+            panel.key(Key::Enter, Modifiers::NONE);
+            let app = panel.app();
+            let doc = &app.session.active().unwrap().doc;
+            assert_eq!(doc.artboards[selected(&app, doc.artboards.len())].name, "Typed", "{field:?}: a name typed after {change}");
+            let typed = names_in_every_document(&app).concat().iter().filter(|n| *n == "Typed").count();
+            assert_eq!(typed, 1, "{field:?}: a name typed after {change} renames one artboard");
+        }
+    }
+}
+
 /// The Control bar's size fields resize the active artboard about the reference point in one undo
 /// step: about its center, and from its top-left corner once the top-left point is chosen.
 #[test]
@@ -596,7 +723,7 @@ fn the_control_bar_resizes_the_active_artboard_about_the_reference_point() {
     let refi = app.ui.transform_panel.reference_point;
     crate::panels::transform::set_artboard(&mut app, 1, refi, [None, None, Some(300.0), None], false);
     let mut want = before.clone();
-    want[1] = vectorcraft_geom::Rect::new(b.x0 - 50.0, b.y0, b.x1 + 50.0, b.y1);
+    want[1] = craft_geom::Rect::new(b.x0 - 50.0, b.y0, b.x1 + 50.0, b.y1);
     assert_eq!(boards(&app).0, want, "Artboard 2 widens about its center");
     assert_eq!(boards(&app).1, undo + 1, "one undo step");
     app.run("edit.undo", json!({})).unwrap();
@@ -604,7 +731,7 @@ fn the_control_bar_resizes_the_active_artboard_about_the_reference_point() {
     app.ui.transform_panel.reference_point = 0;
     let refi = app.ui.transform_panel.reference_point;
     crate::panels::transform::set_artboard(&mut app, 1, refi, [None, None, Some(300.0), None], false);
-    want[1] = vectorcraft_geom::Rect::new(b.x0, b.y0, b.x0 + 300.0, b.y1);
+    want[1] = craft_geom::Rect::new(b.x0, b.y0, b.x0 + 300.0, b.y1);
     assert_eq!(boards(&app).0, want, "Artboard 2 widens from its left edge");
 }
 
@@ -778,7 +905,7 @@ fn alt_clicking_new_artboard_opens_artboard_options_for_the_new_artboard() {
     cancel_open(&mut app, &ctx);
     apply(&mut app, vec![PageListEvent::new_row(None, false)]);
     let ab = app.session.active().unwrap().doc.artboards[2].clone();
-    assert_eq!((ab.name.as_str(), ab.rect), ("Artboard 3", vectorcraft_geom::Rect::new(520.0, 300.0, 620.0, 350.0)));
+    assert_eq!((ab.name.as_str(), ab.rect), ("Artboard 3", craft_geom::Rect::new(520.0, 300.0, 620.0, 350.0)));
     assert!(open_keys(&app).is_empty());
     app.run("edit.undo", json!({})).unwrap();
     select(&mut app, 0);
@@ -791,7 +918,7 @@ fn alt_clicking_new_artboard_opens_artboard_options_for_the_new_artboard() {
     let undo = app.session.doc().unwrap().history.undo.len();
     confirm_open(&mut app, &ctx, &[("name", json!("Cover")), ("width", json!(300))]);
     let ab = app.session.active().unwrap().doc.artboards[2].clone();
-    assert_eq!((ab.name.as_str(), ab.rect), ("Cover", vectorcraft_geom::Rect::new(520.0, 300.0, 820.0, 350.0)));
+    assert_eq!((ab.name.as_str(), ab.rect), ("Cover", craft_geom::Rect::new(520.0, 300.0, 820.0, 350.0)));
     assert_eq!((app.view().unwrap().artboard, app.session.doc().unwrap().history.undo.len()), (2, undo + 1));
     assert!(open_keys(&app).is_empty());
 }
@@ -1097,7 +1224,7 @@ fn the_artboard_tools_menu_fits_the_selected_artboards_and_undoes() {
     let mut app = menu_app(2);
     let rects = |app: &VectorcraftApp| app.session.active().unwrap().doc.artboards.iter().map(|a| a.rect).collect::<Vec<_>>();
     let before = rects(&app);
-    let on = |r: vectorcraft_geom::Rect| json!({"x": r.x0 + 10.0, "y": r.y0 + 10.0, "width": 20, "height": 20});
+    let on = |r: craft_geom::Rect| json!({"x": r.x0 + 10.0, "y": r.y0 + 10.0, "width": 20, "height": 20});
     app.session.execute("shape.rectangle", &on(before[0])).unwrap();
     app.session.execute("shape.rectangle", &on(before[1])).unwrap();
     app.session.set_tool_option("selected", &json!([1]));
@@ -1176,15 +1303,15 @@ fn the_artboard_tools_lock_entries_have_something_to_change() {
         Some(sub) => menu_labels(children_of(sub)),
         None => vec![],
     };
-    assert_eq!(subs("Lock Artboards"), ["Lock All Except Selected", "Lock All"], "the selected artboard is locked already");
-    assert_eq!(subs("Unlock Artboards"), ["Unlock Selected", "Unlock All"]);
+    assert_eq!(subs("Lock Artboards"), ["Lock All Except Selected"], "only the unselected artboard can be locked");
+    assert_eq!(subs("Unlock Artboards"), ["Unlock Selected"], "only the selected artboard can be unlocked");
 }
 
 /// A right-click on an artboard that isn't selected selects it alone; on a selected one the selection
 /// stays; off every artboard it stays too.
 #[test]
 fn a_right_click_with_the_artboard_tool_selects_the_artboard_under_the_pointer() {
-    use vectorcraft_geom::Point;
+    use craft_geom::Point;
     let mut app = menu_app(3);
     let doc = &app.session.active().unwrap().doc;
     let (a, c) = (doc.artboards[0].rect.center(), doc.artboards[2].rect.center());
@@ -1202,7 +1329,7 @@ fn a_right_click_with_the_artboard_tool_selects_the_artboard_under_the_pointer()
 /// no point it puts them right of the last artboard.
 #[test]
 fn the_artboard_tools_paste_goes_to_the_right_click() {
-    use vectorcraft_geom::Point;
+    use craft_geom::Point;
     let mut app = menu_app(2);
     app.run("edit.copy", json!({})).unwrap();
     right_click(&mut app, Point::new(-300.0, 700.0));
@@ -1222,7 +1349,7 @@ fn the_artboard_tools_paste_goes_to_the_right_click() {
 /// what it measured stands until the document or the selection changes.
 #[test]
 fn the_open_menu_reads_what_the_right_click_measured() {
-    use vectorcraft_geom::Point;
+    use craft_geom::Point;
     let mut app = menu_app(2);
     right_click(&mut app, Point::new(10.0, 10.0));
     let facts = app.ui.context_artboards.as_mut().unwrap();
@@ -1254,7 +1381,7 @@ fn fit_to_art_is_measured_for_each_version_of_the_document() {
     let id = doc.alloc_id();
     let art = vectorcraft_doc::Node::path(
         id,
-        vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(10.0, 10.0, 20.0, 20.0)),
+        craft_geom::shapes::rectangle(craft_geom::Rect::new(10.0, 10.0, 20.0, 20.0)),
         vectorcraft_doc::Appearance::basic(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), vectorcraft_color::Paint::None, 0.0),
     );
     doc.insert(Some(l), 0, art).unwrap();

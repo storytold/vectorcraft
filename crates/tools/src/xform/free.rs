@@ -8,15 +8,18 @@
 //! corner on the diagonal through the opposite corner. After a rotation the box stays turned with
 //! the selection, as the Selection tool's does: its handles scale, shear and distort along the selection's own sides.
 
+use craft_geom::{Affine, Point, Rect, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::OrientedBox;
-use vectorcraft_geom::{Affine, Point, Rect, Vec2};
 
 use super::{BLUE, polygon, rect_corners};
-use crate::bbox::{Handle, hit_handle, in_rotate_zone, move_delta, rotate_for_drag, scale_for_drag};
-use crate::guides::{PointSnap, Targets};
-use crate::select::{handle_cursor, matrix_json, screen_handle, selection_box};
-use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
+use crate::bbox::{Handle, hit_handle, in_rotate_zone, move_delta, rotate_for_drag_ticked, scale_for_drag};
+use crate::drawn::transform_on_canvas;
+use crate::guides::PointSnap;
+use crate::guides::level::LevelSnap;
+use crate::guides::ticks::{TickSnap, rotation_ticks};
+use crate::select::{handle_cursor, matrix_json, scaled_box_size, screen_handle, selection_box};
+use crate::{Action, Cursor, Mods, Overlay, PixelOp, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DistortMode {
@@ -76,6 +79,40 @@ struct Drag {
     bx: OrientedBox,
     start: Point,
     began: bool,
+    /// Whether strokes or effects put the visual box (Use Preview Bounds) off the geometric one
+    /// along x and y; true where it was not measured, with no size marked at the press.
+    margins: [bool; 2],
+    /// Along an axis with [`Self::margins`]: whether the scale in proportion that takes the box to
+    /// the size marked at the press gives it that size. Strokes and effects that keep their size,
+    /// such as the strokes in a symbol's art, can leave it off.
+    in_proportion: [bool; 2],
+}
+
+/// [`Drag::in_proportion`] of the selection, whose box is `bx`, with its `margins`.
+fn in_proportion(cx: &ToolContext, bx: &OrientedBox, margins: [bool; 2]) -> [bool; 2] {
+    // Pixels, and the grid unless snap targets go first, snap instead of the marked size.
+    let marked = cx.snap_size_reference.filter(|_| !cx.grid_overrides_snap_targets() && !cx.snaps_to_pixel(PixelOp::Scaling));
+    let Some(marked) = marked else { return [false; 2] };
+    let length = [bx.rect.width(), bx.rect.height()];
+    [0, 1].map(|i| {
+        let k = marked[i] / length[i];
+        let lands = |size: [f64; 2]| (size[i] - marked[i]).abs() <= 1e-6 * marked[i];
+        margins[i] && k.is_finite() && k > 0.0 && scaled_box_size(cx, bx.angle, k).is_some_and(lands)
+    })
+}
+
+/// [`Drag::margins`] of the selection, whose box is `bx`.
+fn margins(cx: &ToolContext, bx: &OrientedBox) -> [bool; 2] {
+    if !cx.preview_bounds {
+        return [false; 2];
+    }
+    if cx.snap_size_reference.is_none() {
+        return [true; 2];
+    }
+    let Some(geometric) = selection_box(&ToolContext { preview_bounds: false, preview_memo: None, ..*cx }) else { return [true; 2] };
+    let (g, r) = (geometric.rect, bx.rect);
+    let off = |a: f64, b: f64| a.abs() > 1e-6 || b.abs() > 1e-6;
+    [off(g.x0 - r.x0, g.x1 - r.x1), off(g.y0 - r.y0, g.y1 - r.y1)]
 }
 
 #[derive(Default)]
@@ -92,6 +129,8 @@ pub struct FreeTransformTool {
     targets: Option<PointSnap>,
     /// The lines of the current snap.
     guides: Vec<Overlay>,
+    /// The levels a rotation snaps to (Level Guides While Rotating).
+    level: Option<LevelSnap>,
 }
 
 /// Shear for dragging side `h` of `r` by `d` (about the opposite side, or the centre with Alt).
@@ -111,6 +150,21 @@ pub fn shear_for_side(r: Rect, h: Handle, d: Vec2, from_center: bool) -> Affine 
         }
     };
     Affine::translate(o.to_vec2()) * m * Affine::translate(-o.to_vec2())
+}
+
+/// The displayed shear angle in degrees, with the same sign as the Shear tool.
+pub(crate) fn shear_angle(handle: Handle, a: Affine) -> f64 {
+    let [_, vertical, horizontal, ..] = a.as_coeffs();
+    let slope = if matches!(handle, Handle::Top | Handle::Bottom) { horizontal } else { vertical };
+    0.0 - slope.atan().to_degrees()
+}
+
+/// The shear cursor along the handle's edge at its angle on screen.
+pub(crate) fn shear_cursor(handle: Handle, shown: f64) -> Cursor {
+    match screen_handle(handle, shown) {
+        Handle::Top | Handle::Bottom | Handle::TopLeft | Handle::BottomRight => Cursor::ShearH,
+        _ => Cursor::ShearV,
+    }
 }
 
 /// Corner index (TL, TR, BR, BL) for a corner handle.
@@ -220,7 +274,7 @@ impl FreeTransformTool {
                 if bx.angle != 0.0 {
                     params["angle"] = json!(bx.angle);
                 }
-                return Action::Preview("object.distort".into(), params);
+                return Action::Preview("object.distort".into(), transform_on_canvas(cx, params));
             }
             Op::Move => {
                 let v = move_delta(d.start, p, shift, cx.constrain_angle);
@@ -231,29 +285,33 @@ impl FreeTransformTool {
                 // Scaled in the box's own frame, then turned back onto the page.
                 let mut a = scale_for_drag(bx.rect, h, bx.to_local(p), shift, m.alt);
                 if let Some(t) = &self.targets {
-                    (a, self.guides) = t.snap_scale(cx, &bx, h, a, shift, m.alt);
+                    // Margins that don't scale with the box leave it off the marked size: they can only
+                    // in proportion, and only those that scale. A size of 0 is not snapped to.
+                    let reach = |size: f64, i: usize| if d.margins[i] && !(shift && d.in_proportion[i]) { 0.0 } else { size };
+                    let size = cx.snap_size_reference.map(|[w, h]| [reach(w, 0), reach(h, 1)]);
+                    let cx = ToolContext { snap_size_reference: size, ..*cx };
+                    (a, self.guides) = t.snap_scale(&cx, &bx, h, a, shift, m.alt);
                 }
-                let nr = a.transform_rect_bbox(bx.rect);
-                self.measure = cx.transform_tools_guides.then(|| (p, cx.size_label(nr.width(), nr.height())));
+                let (w, h) = bx.shown_size(a.transform_rect_bbox(bx.rect));
+                self.measure = cx.transform_tools_guides.then(|| (p, cx.size_label(w, h)));
                 bx.conjugate(a)
             }
             Op::Shear(h) => {
                 let a = shear_for_side(bx.rect, h, local, m.alt);
-                // The shear's slope, read from the matrix the preview applies, labeled with the
-                // angle the Shear tool shows for the same slant.
-                let [_, vertical, horizontal, ..] = a.as_coeffs();
-                let k = if matches!(h, Handle::Top | Handle::Bottom) { horizontal } else { vertical };
-                self.measure = cx.transform_tools_guides.then(|| (p, format!("{:.1}°", 0.0 - k.atan().to_degrees())));
+                self.measure = cx.transform_tools_guides.then(|| (p, format!("{:.1}°", shear_angle(h, a))));
                 bx.conjugate(a)
             }
             Op::Rotate => {
-                let (a, deg) = rotate_for_drag(bx.center(), d.start, p, shift);
+                let level = self.level.as_ref();
+                let (a, deg) = rotate_for_drag_ticked(bx.center(), d.start, p, shift, TickSnap::rotation(cx), level.and_then(|l| l.at(cx)));
                 self.measure = cx.transform_tools_guides.then(|| (p, format!("{:.1}°", -deg)));
+                self.guides = rotation_ticks(cx, bx.center(), d.start, p);
+                self.guides.extend(level.map(|l| l.overlays(cx, bx.center(), deg)).unwrap_or_default());
                 a
             }
         };
         self.quad = Some(bx.corners().map(|c| xf * c));
-        Action::Preview("object.transform".into(), json!({ "matrix": matrix_json(xf), "copy": false }))
+        Action::Preview("object.transform".into(), transform_on_canvas(cx, json!({ "matrix": matrix_json(xf), "copy": false })))
     }
 }
 
@@ -273,8 +331,11 @@ impl Tool for FreeTransformTool {
                 self.drag = None;
                 let Some(bx) = selection_box(cx) else { return vec![] };
                 if let Some(op) = self.classify(cx, &bx, p, ev.mods) {
-                    self.targets = op.handle().is_some().then(|| PointSnap::scaling(cx, || Targets::for_scale(cx)));
-                    self.drag = Some(Drag { op, bx, start: p, began: false });
+                    self.targets = op.handle().is_some().then(|| PointSnap::scaling_selection(cx).by_matrix());
+                    self.level = if matches!(op, Op::Rotate) { LevelSnap::begin(cx, false) } else { None };
+                    let margins = if op.handle().is_some() { margins(cx, &bx) } else { [true; 2] };
+                    let in_proportion = if op.handle().is_some() { in_proportion(cx, &bx, margins) } else { [false; 2] };
+                    self.drag = Some(Drag { op, bx, start: p, began: false, margins, in_proportion });
                 }
                 vec![]
             }
@@ -309,7 +370,7 @@ impl Tool for FreeTransformTool {
                 self.quad = None;
                 self.measure = None;
                 self.guides.clear();
-                self.targets = None;
+                (self.targets, self.level) = (None, None);
                 if d.is_some_and(|d| d.began) { vec![Action::Commit] } else { vec![] }
             }
             _ => vec![],
@@ -322,7 +383,7 @@ impl Tool for FreeTransformTool {
             self.quad = None;
             self.measure = None;
             self.guides.clear();
-            self.targets = None;
+            (self.targets, self.level) = (None, None);
             return vec![Action::Cancel];
         }
         vec![]
@@ -359,10 +420,7 @@ impl Tool for FreeTransformTool {
         match self.drag.map(|d| d.op).or_else(|| self.classify(cx, &bx, p, m)) {
             Some(Op::Rotate) => Cursor::rotate_about_in_view(bx.center(), p, cx.view_angle()),
             Some(Op::Move) => Cursor::Move,
-            Some(Op::Shear(h)) => match screen_handle(h, shown) {
-                Handle::Top | Handle::Bottom | Handle::TopLeft | Handle::BottomRight => Cursor::ShearH,
-                _ => Cursor::ShearV,
-            },
+            Some(Op::Shear(h)) => shear_cursor(h, shown),
             Some(Op::Scale(h)) => handle_cursor(h, shown),
             Some(Op::Corners(..)) => Cursor::Crosshair,
             None => Cursor::Arrow,
@@ -433,6 +491,60 @@ mod tests {
         assert!(matches!(&a[1], Action::Preview(_, v) if v["matrix"][4] == 10.0 && v["matrix"][5] == 20.0));
     }
 
+    /// #12272: with Smart Guides › Angle Ticks While Rotating on, a Free Transform rotation shows the
+    /// angle ticks around the box's center and a turn near one takes its angle; off, it does neither.
+    #[test]
+    fn a_rotation_snaps_to_angle_ticks_with_the_preference_on() {
+        let (d, id) = doc_with_rect();
+        let mut s = Selection::default();
+        s.add(id);
+        let p = paint();
+        let (center, press) = (Point::new(150.0, 150.0), Point::new(210.0, 210.0));
+        let to = center + Vec2::from_angle(76f64.to_radians()) * (press - center).hypot();
+        for (ticks_on, want, ticks) in [(true, 30.0, 72), (false, 31.0, 0)] {
+            let cx = ToolContext { rotation_angle_ticks: ticks_on, ..cx(&d, &s, &p) };
+            let mut t = FreeTransformTool::default();
+            t.pointer(&cx, &ev(PointerKind::Down, press.x, press.y));
+            let a = t.pointer(&cx, &ev(PointerKind::Drag, to.x, to.y));
+            assert_eq!(a[0], Action::Begin("Rotate".into()));
+            let Action::Preview(_, v) = &a[1] else { panic!("{a:?}") };
+            let m: Vec<f64> = v["matrix"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect();
+            assert!((m[1].atan2(m[0]).to_degrees() - want).abs() < 1e-9, "{ticks_on}: {m:?}");
+            let shown =
+                t.overlays(&cx).iter().filter(|o| matches!(o, Overlay::Line { color, dashed: false, .. } if *color == cx.smart_guide_color)).count();
+            assert_eq!(shown, ticks, "{ticks_on}");
+        }
+    }
+
+    /// #13044: with Smart Guides › Level Guides While Rotating on, a Free Transform rotation that
+    /// comes near putting a side of the selected triangle level takes that turn and shows a line
+    /// through the side; off, it does neither. The levels end with the release.
+    #[test]
+    fn a_rotation_snaps_to_a_level_with_the_preference_on() {
+        let (d, id) = doc_with_tilted_triangle();
+        let mut s = Selection::default();
+        s.add(id);
+        let p = paint();
+        let (center, press) = (Point::new(150.0, 150.0), Point::new(210.0, 210.0));
+        let to = center + Vec2::from_angle(28f64.to_radians()) * (press - center).hypot();
+        let level = -(30f64.atan2(100.0).to_degrees());
+        for (on, want, lines) in [(true, level, 1), (false, -17.0, 0)] {
+            let cx = ToolContext { rotation_level_guides: on, ..cx(&d, &s, &p) };
+            let mut t = FreeTransformTool::default();
+            t.pointer(&cx, &ev(PointerKind::Down, press.x, press.y));
+            let a = t.pointer(&cx, &ev(PointerKind::Drag, to.x, to.y));
+            assert_eq!(a[0], Action::Begin("Rotate".into()));
+            let Action::Preview(_, v) = &a[1] else { panic!("{a:?}") };
+            let m: Vec<f64> = v["matrix"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect();
+            assert!((m[1].atan2(m[0]).to_degrees() - want).abs() < 1e-9, "{on}: {m:?}");
+            let shown =
+                t.overlays(&cx).iter().filter(|o| matches!(o, Overlay::Line { color, dashed: false, .. } if *color == cx.smart_guide_color)).count();
+            assert_eq!(shown, lines, "{on}");
+            assert_eq!(t.pointer(&cx, &ev(PointerKind::Up, to.x, to.y)), vec![Action::Commit]);
+            assert_eq!(t.level, None, "{on}");
+        }
+    }
+
     /// #2054: with Snap to Grid on, a handle drag lands the side it moves on the nearest gridline
     /// (every 9 pt by default) while the opposite side stays put.
     #[test]
@@ -452,6 +564,133 @@ mod tests {
         let r = matrix(&t.pointer(&cx, &ev(PointerKind::Drag, 213.0, 150.0))).transform_rect_bbox(Rect::new(100.0, 100.0, 200.0, 200.0));
         assert!((r.x1 - 216.0).abs() < 1e-9 && (r.x0 - 100.0).abs() < 1e-9, "{r:?}");
         assert_eq!(t.pointer(&cx, &ev(PointerKind::Up, 213.0, 150.0)), vec![Action::Commit]);
+    }
+
+    /// With Use Preview Bounds on, a handle drags the visual box, and Smart Guides line up the
+    /// selection's geometric edge with the other art's geometric edge. The matrix scales the
+    /// geometric box with the visual one, whether the strokes scale or not.
+    #[test]
+    fn handle_drag_lines_up_geometric_edges_with_use_preview_bounds_on() {
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::{Appearance, Document, Node};
+        let mut d = Document::new(1000.0, 1000.0);
+        let l = d.layers[0].id;
+        let mut add = |r: Rect| {
+            let id = d.alloc_id();
+            let wide = Appearance::basic(Paint::solid(Color::WHITE), Paint::solid(Color::BLACK), 20.0);
+            d.insert(Some(l), 0, Node::path(id, craft_geom::shapes::rectangle(r), wide)).unwrap();
+            id
+        };
+        let a = add(Rect::new(100.0, 100.0, 200.0, 200.0));
+        add(Rect::new(300.0, 100.0, 400.0, 200.0));
+        let s = Selection { objects: vec![a], ..Default::default() };
+        let p = paint();
+        for scale_strokes in [false, true] {
+            let c = ToolContext { preview_bounds: true, scale_strokes, ..cx(&d, &s, &p) };
+            // Where `x` goes in a drag of the right-middle handle of the visual box (90 to 210).
+            let moved = |to: f64, x: f64| {
+                let mut t = FreeTransformTool::default();
+                t.pointer(&c, &ev(PointerKind::Down, 210.0, 150.0));
+                let a = t.pointer(&c, &ev(PointerKind::Drag, to, 150.0));
+                let Some(Action::Preview(_, v)) = a.last() else { panic!("{a:?}") };
+                v["matrix"][0].as_f64().unwrap() * x + v["matrix"][4].as_f64().unwrap()
+            };
+            // The geometric edge (200) 1 pt short of x = 300 lands on it; the visual edge 1 pt past
+            // does not.
+            assert!((moved(318.0, 200.0) - 300.0).abs() < 1e-9, "strokes {scale_strokes}: {}", moved(318.0, 200.0));
+            assert!((moved(301.0, 210.0) - 301.0).abs() < 1e-9, "strokes {scale_strokes}: {}", moved(301.0, 210.0));
+        }
+    }
+
+    /// A handle lands on a marked size when the scale gives the box that size, and not when strokes
+    /// leave the visual box off it.
+    #[test]
+    fn a_marked_size_snaps_only_when_the_scale_reaches_it() {
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::{Appearance, Document, Node};
+        let p = paint();
+        let square = Rect::new(100.0, 100.0, 200.0, 200.0);
+        // Its 20 pt stroke reaches past the top of `square` and not past its sides.
+        let above = Rect::new(120.0, 90.0, 180.0, 110.0);
+        let (plain, stroked, top) = (vec![(square, 0.0)], vec![(square, 20.0)], vec![(square, 0.0), (above, 20.0)]);
+        // The art, Use Preview Bounds, Scale Strokes & Effects, Constrain, and whether it snaps.
+        for (art, preview_bounds, scale_strokes, constrain, snaps) in [
+            (&stroked, false, false, false, true),
+            (&stroked, true, false, false, false),
+            (&stroked, true, false, true, false),
+            // A stroke scales by the mean of the two axes, so only a drag in proportion fits.
+            (&stroked, true, true, false, false),
+            (&stroked, true, true, true, true),
+            (&plain, true, false, false, true),
+            (&top, true, false, false, true),
+        ] {
+            let mut d = Document::new(1000.0, 1000.0);
+            let l = d.layers[0].id;
+            let mut objects = vec![];
+            for (r, stroke) in art {
+                let id = d.alloc_id();
+                let line = if *stroke > 0.0 { Paint::solid(Color::BLACK) } else { Paint::None };
+                let look = Appearance::basic(Paint::solid(Color::WHITE), line, *stroke);
+                d.insert(Some(l), 0, Node::path(id, craft_geom::shapes::rectangle(*r), look)).unwrap();
+                objects.push(id);
+            }
+            let s = Selection { objects, ..Default::default() };
+            let c = ToolContext { preview_bounds, scale_strokes, snap_size_reference: Some([160.0, 0.0]), ..cx(&d, &s, &p) };
+            let b = selection_box(&c).unwrap().rect;
+            let mut t = FreeTransformTool { constrain, ..Default::default() };
+            t.pointer(&c, &ev(PointerKind::Down, b.x1, b.center().y));
+            let a = t.pointer(&c, &ev(PointerKind::Drag, b.x0 + 161.0, b.center().y));
+            let Some(Action::Preview(_, v)) = a.last() else { panic!("{a:?}") };
+            let width = v["matrix"][0].as_f64().unwrap() * b.width();
+            let want = if snaps { 160.0 } else { 161.0 };
+            assert!((width - want).abs() < 1e-6, "{art:?}, preview {preview_bounds}, scaled {scale_strokes}, in proportion {constrain}: {width}");
+        }
+    }
+
+    /// A drag in proportion with Use Preview Bounds and Scale Strokes & Effects on lands a symbol
+    /// instance on a marked size when the strokes in its art scale with it, or stay inside the box.
+    #[test]
+    fn a_marked_size_counts_the_strokes_in_symbol_art_that_keep_their_weight() {
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, Symbol};
+        let p = paint();
+        let stroked = |id, r| {
+            let look = Appearance::basic(Paint::solid(Color::WHITE), Paint::solid(Color::BLACK), 20.0);
+            Node::path(id, craft_geom::shapes::rectangle(r), look)
+        };
+        // Scale Strokes in Symbol Instances, whether a larger stroked path lies around the
+        // instance, Snap to Grid with snap targets going first, and whether it snaps.
+        for (art_strokes, around, grid, snaps) in
+            [(false, false, false, false), (true, false, false, true), (false, true, false, true), (true, false, true, true)]
+        {
+            let mut d = Document::new(1000.0, 1000.0);
+            let l = d.layers[0].id;
+            // A 100 pt square in the symbol, 120 pt wide with its stroke.
+            let art = stroked(NodeId(0), Rect::new(-50.0, -50.0, 50.0, 50.0));
+            d.symbols.push(Symbol { dynamic: false, name: "Frame".into(), art: std::sync::Arc::new(art) });
+            let instance = d.alloc_id();
+            let xf = Affine::translate((200.0, 200.0));
+            d.insert(Some(l), 0, Node::new(instance, NodeKind::SymbolInstance { symbol: "Frame".into(), xf })).unwrap();
+            let mut objects = vec![instance];
+            if around {
+                let id = d.alloc_id();
+                d.insert(Some(l), 0, stroked(id, Rect::new(100.0, 100.0, 300.0, 300.0))).unwrap();
+                objects.push(id);
+            }
+            let s = Selection { objects, ..Default::default() };
+            let shown = ToolContext { preview_bounds: true, scale_strokes: true, scale_symbol_art_strokes: art_strokes, ..cx(&d, &s, &p) };
+            let b = selection_box(&shown).unwrap().rect;
+            assert!((b.width() - if around { 220.0 } else { 120.0 }).abs() < 1e-6, "{b:?}");
+            let marked = b.width() + 40.0;
+            let c = ToolContext { snap_size_reference: Some([marked, 0.0]), snap_to_grid: grid, prefer_snap_targets_over_grid: grid, ..shown };
+            let mut t = FreeTransformTool { constrain: true, ..Default::default() };
+            t.pointer(&c, &ev(PointerKind::Down, b.x1, b.center().y));
+            let a = t.pointer(&c, &ev(PointerKind::Drag, b.x1 + 41.0, b.center().y));
+            let Some(Action::Preview(_, v)) = a.last() else { panic!("{a:?}") };
+            let width = v["matrix"][0].as_f64().unwrap() * b.width();
+            let want = if snaps { marked } else { marked + 1.0 };
+            assert!((width - want).abs() < 1e-6, "art strokes scale {art_strokes}, path around {around}, grid {grid}: {width}, not {want}");
+        }
     }
 
     /// In a view turned 90° the handles' cursors turn with the view.

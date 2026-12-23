@@ -4,9 +4,9 @@
 
 use std::sync::Arc;
 
+use craft_geom::Rect;
 use vectorcraft_color::{BlendMode, Color};
 use vectorcraft_doc::{Document, LayerColor, Node, NodeId, Slice, SliceKind, SliceOptions};
-use vectorcraft_geom::Rect;
 use vectorcraft_testkit::fixtures::DocBuilder;
 
 use super::jpeg::ColorModel;
@@ -55,6 +55,8 @@ struct Rec {
     /// Top, left, bottom, right.
     rect: [i32; 4],
     channels: usize,
+    /// The bytes of its channels' data.
+    data: usize,
     blend: [u8; 4],
     opacity: u8,
     hidden: bool,
@@ -91,6 +93,7 @@ fn parse(f: &[u8]) -> Parsed<'_> {
     for _ in 0..out.count.unsigned_abs() {
         let rect: [i32; 4] = std::array::from_fn(|i| u32_at(f, p + i * 4) as i32);
         let channels = u16_at(f, p + 16) as usize;
+        let data = (0..channels).map(|c| u32_at(f, p + 20 + c * 6)).sum();
         p += 18 + channels * 6;
         assert_eq!(&f[p..p + 4], b"8BIM");
         let blend: [u8; 4] = f[p + 4..p + 8].try_into().unwrap();
@@ -111,7 +114,7 @@ fn parse(f: &[u8]) -> Parsed<'_> {
             }
             q += 12 + len;
         }
-        out.records.push(Rec { name, rect, channels, blend, opacity, hidden: flags & 2 != 0, divider, type_tool });
+        out.records.push(Rec { name, rect, channels, data, blend, opacity, hidden: flags & 2 != 0, divider, type_tool });
         p = end;
     }
     out
@@ -295,7 +298,7 @@ fn ruler_guides_are_not_exported() {
     use vectorcraft_doc::{NodeId, NodeKind};
     let plain = doc();
     let mut guided = plain.clone();
-    let guide = |id, vertical, pos| Node::new(NodeId(id), NodeKind::RulerGuide { vertical, pos, artboard: None });
+    let guide = |id, vertical, pos| Node::new(NodeId(id), NodeKind::RulerGuide { vertical, pos, angle: 0.0, artboard: None });
     let (bottom, inner) = (guided.layers[0].id, guided.layers[1].children().unwrap().last().unwrap().id);
     guided.insert(Some(bottom), usize::MAX, guide(900, true, 20.0)).unwrap();
     guided.insert(Some(bottom), usize::MAX, guide(901, false, 15.0)).unwrap();
@@ -359,6 +362,24 @@ fn the_profile_and_the_size_limit() {
     let o = RasterExportOptions { ppi: 72.0 * 301.0, ..RasterExportOptions::default() };
     let err = Renderer::new().export_region(&doc, doc.artboards[0].rect, RasterFormat::Psd, &o).unwrap_err();
     assert!(err.contains(&MAX_SIDE.to_string()), "{err}");
+}
+
+/// The limit is given, so the test needs no picture of 4 GB.
+#[test]
+fn layers_past_the_limit_are_an_error_when_they_are_added() {
+    let doc = doc();
+    let o = opts(PsdOptions { max_editability: true, ..PsdOptions::default() });
+    let within = |o: &RasterExportOptions, limit: u64| psd::export_within(&mut Renderer::new(), &doc, doc.artboards[0].rect, o, limit);
+    let records = parse(&export(&doc, &o)).records;
+    let held: u64 = records.iter().map(|r| r.data as u64).sum();
+    assert!(records.len() > 1, "the document has several layers");
+    assert!(records.iter().all(|r| (r.data as u64) < held), "no record alone holds it all");
+    assert_eq!(within(&o, held).ok(), Some(export(&doc, &o)), "what fits is written as before");
+    let e = within(&o, held - 1).err().unwrap_or_default();
+    assert!(e.contains("4 GB"), "{e}");
+    // Without layers there is nothing to count.
+    let flat = opts(PsdOptions { layers: false, ..PsdOptions::default() });
+    assert_eq!(within(&flat, 0).ok(), Some(export(&doc, &flat)));
 }
 
 /// A descriptor value as the format's specification lays it out.
@@ -466,7 +487,7 @@ fn engine_string(s: &str) -> Vec<u8> {
 fn type_node(b: &mut DocBuilder, origin: (f64, f64), text: &str, f: impl FnOnce(&mut vectorcraft_doc::TextObject)) -> Node {
     use vectorcraft_doc::{CharStyle, NodeKind, TextObject};
     let style = CharStyle { size: 12.0, fill: vectorcraft_color::Paint::solid(Color::rgb8(0, 0, 0)), ..CharStyle::default() };
-    let mut t = TextObject::point(vectorcraft_geom::Point::new(origin.0, origin.1), text, style);
+    let mut t = TextObject::point(craft_geom::Point::new(origin.0, origin.1), text, style);
     f(&mut t);
     Node::new(b.alloc(), NodeKind::Text(Box::new(t)))
 }
@@ -535,11 +556,11 @@ fn preserve_text_writes_point_type_as_a_type_layer_between_pixel_layers() {
 
 #[test]
 fn type_a_type_layer_cant_draw_stays_pixels() {
+    use craft_geom::PathData;
     use vectorcraft_doc::{NodeKind, TextKind};
-    use vectorcraft_geom::PathData;
     let mut b = DocBuilder::new(100.0, 60.0);
     let area = type_node(&mut b, (10.0, 20.0), "Area", |t| {
-        t.kind = TextKind::Area { frame: PathData::from_bezpath(&vectorcraft_geom::Shape::to_path(&Rect::new(5.0, 5.0, 60.0, 50.0), 0.1)) };
+        t.kind = TextKind::Area { frame: PathData::from_bezpath(&craft_geom::Shape::to_path(&Rect::new(5.0, 5.0, 60.0, 50.0), 0.1)) };
     });
     b.add(area);
     let stroked = type_node(&mut b, (10.0, 50.0), "Stroked", |t| {
@@ -586,13 +607,39 @@ fn type_a_type_layer_cant_draw_stays_pixels() {
     assert_eq!(with(PsdOptions { preserve_text: true, ..PsdOptions::default() }), with(PsdOptions::default()), "one pixel layer either way");
 
     // An empty point type object has no text to edit.
-    let empty = Node::new(
-        doc.alloc_id(),
-        NodeKind::Text(Box::new(vectorcraft_doc::TextObject::point(vectorcraft_geom::Point::ZERO, "", Default::default()))),
-    );
+    let empty =
+        Node::new(doc.alloc_id(), NodeKind::Text(Box::new(vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "", Default::default()))));
     doc.insert(Some(doc.layers[0].id), usize::MAX, empty).unwrap();
     let file = export(&doc, &opts(PsdOptions { preserve_text: true, ..PsdOptions::default() }));
-    assert!(parse(&file).records.iter().all(|r| r.type_tool.is_none()));
+    let records = parse(&file).records;
+    assert!(!records.is_empty());
+    assert!(records.iter().all(|r| r.type_tool.is_none()));
+}
+
+/// All Caps type is a type layer when its font has the capitals it is drawn in, whether or not the
+/// font has the letters as typed; with a capital from another font it stays pixels.
+#[test]
+fn all_caps_type_is_a_type_layer_when_its_font_has_the_capitals() {
+    let style = vectorcraft_doc::CharStyle::default();
+    let face = vectorcraft_text::FontDb::global().face(&style.font_family, &style.font_style).unwrap();
+    let find = |typed: bool, capital: bool| {
+        (0x80..0x3000u32)
+            .filter_map(char::from_u32)
+            .find(|&c| {
+                let mut up = c.to_uppercase();
+                up.len() == 1 && face.covers(c) == typed && up.next().is_some_and(|u| u != c && face.covers(u) == capital)
+            })
+            .unwrap_or_else(|| panic!("no letter with typed {typed} and capital {capital} in {}", face.family))
+    };
+    for (c, all_caps, editable) in
+        [(find(false, true), true, true), (find(false, true), false, false), (find(true, false), true, false), (find(true, false), false, true)]
+    {
+        let mut b = DocBuilder::new(100.0, 60.0);
+        let t = type_node(&mut b, (20.0, 40.0), &c.to_string(), |t| t.runs[0].style.all_caps = all_caps);
+        b.add(t);
+        let file = export(&b.build(), &opts(PsdOptions { preserve_text: true, ..PsdOptions::default() }));
+        assert_eq!(parse(&file).records.iter().any(|r| r.type_tool.is_some()), editable, "{c:?}, All Caps {all_caps}");
+    }
 }
 
 #[test]
@@ -824,8 +871,8 @@ fn slices_are_cut_to_the_exported_region_in_its_pixels() {
 
 #[test]
 fn an_html_text_slice_writes_one_break_for_each_line_ending() {
+    use craft_geom::Point;
     use vectorcraft_doc::{CharStyle, NodeKind, TextObject};
-    use vectorcraft_geom::Point;
     let mut d = DocBuilder::new(100.0, 60.0).build();
     let t = TextObject::point(Point::new(10.0, 30.0), "A\r\nB\rC\nD\u{2029}E", CharStyle { size: 12.0, ..CharStyle::default() });
     let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));

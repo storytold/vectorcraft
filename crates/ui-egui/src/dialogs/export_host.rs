@@ -34,6 +34,8 @@ pub(crate) enum Export {
     Svg {
         /// What OK does.
         mode: svg_options::Mode,
+        /// The name Save counted up from, when this dialog continues a suggested web save.
+        suggested_from: Option<String>,
     },
     /// EPS Options.
     Eps,
@@ -70,6 +72,8 @@ pub(crate) struct Open {
     pub kind: Export,
     /// Whether Export Selection opened it: OK then writes the selection alone.
     pub selection: bool,
+    /// The Export As run that opened it.
+    export_as_scope: Option<export_as::Scope>,
     /// What runs once the dialog has closed after an OK; empty for a dialog that was cancelled.
     pub after: After,
 }
@@ -80,6 +84,18 @@ pub(crate) struct Open {
 pub(crate) struct ExportDialogs(Vec<Open>, pub(super) Option<hpgl_options::Asked>);
 
 impl ExportDialogs {
+    /// The dialogs that can show raster options, Export As included, each with the uid of the drawing it exports.
+    pub(super) fn raster_owners(&self) -> impl Iterator<Item = (DialogId, u64)> + '_ {
+        self.0.iter().filter_map(|open| {
+            let document = match open.kind {
+                Export::Raster { .. } => open.document,
+                Export::As { document } => document,
+                _ => None,
+            };
+            document.map(|(uid, _)| (open.id, uid))
+        })
+    }
+
     fn find(&self, id: DialogId) -> Option<&Open> {
         self.0.iter().find(|o| o.id == id)
     }
@@ -125,7 +141,7 @@ pub(crate) fn open(app: &mut VectorcraftApp, kind: Export, selection: bool, dial
     };
     let id = host::open_held_with(app, dialog, answer, options)?;
     app.export_dialogs.0.retain(|o| o.id != id);
-    app.export_dialogs.0.push(Open { id, document, kind, selection, after: None });
+    app.export_dialogs.0.push(Open { id, document, kind, selection, export_as_scope: app.export_as_scope, after: None });
     Some(id)
 }
 
@@ -143,8 +159,9 @@ fn answer(app: &mut VectorcraftApp, result: &ParamResult) -> Result<(), String> 
     let open = app.export_dialogs.find(result.id).ok_or("this export dialog is no longer open")?;
     open.check_source(app)?;
     let id = open.id;
-    let open = Open { id, document: open.document, kind: open.kind.clone(), selection: open.selection, after: None };
-    let after = confirm(app, &open, &result.fields)?;
+    let open =
+        Open { id, document: open.document, kind: open.kind.clone(), selection: open.selection, export_as_scope: open.export_as_scope, after: None };
+    let after = export_as::scoped(app, open.export_as_scope, |app| confirm(app, &open, &result.fields))?;
     if let Some(record) = app.export_dialogs.0.iter_mut().find(|o| o.id == id) {
         record.after = after;
     }
@@ -235,11 +252,11 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
             }
             continue;
         }
-        if let Export::Svg { mode } = kind {
+        if let Export::Svg { mode, .. } = kind {
             if footer.as_deref() == Some(svg_options::BROWSER_ACTION)
                 && let Some(fields) = fields_of(app, id)
             {
-                let result = svg_options::browser_preview(app, &svg_options::preview_params(mode, selection, &fields));
+                let result = svg_options::preview_params(app, mode, selection, &fields).and_then(|params| svg_options::browser_preview(app, &params));
                 report(app, result);
             }
             svg_options::refresh_code(app, id, mode, selection);

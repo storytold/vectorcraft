@@ -3,10 +3,10 @@
 //! linked and embedded images, repeat objects), for the whole document or the selection only. The flyout picks one category (or all)
 //! and saves the text report (`docInfo.save`, the report File → Package writes too).
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use craft::keymap::CommandRef;
-use craft::ui::contract::{Show as _, ShowContainer as _};
+use craft::ui::contract::{Gap, Show as _, ShowContainer as _};
 use craft::ui::display::{Divider, Shade, Text};
 use craft::ui::layout::RowAlign;
 use craft::ui::layout_components::{Row, Stack};
@@ -28,6 +28,56 @@ pub struct DocInfoView {
     pub selection_only: bool,
     /// The id of the one category shown; empty for all of them.
     pub category: String,
+    localized: Option<LocalizedRows>,
+}
+
+/// Translated values for the displayed categories, in report section and row order. Raw values
+/// can stay in the report. Keep one set per panel so hidden categories need no formatting.
+type LocalizedValues = Vec<Vec<Option<String>>>;
+
+#[derive(Clone, Debug)]
+struct LocalizedRows {
+    report: Weak<Value>,
+    language: crate::i18n::Lang,
+    category: String,
+    values: Arc<LocalizedValues>,
+}
+
+impl DocInfoView {
+    fn localized_values(&mut self, report: &Arc<Value>) -> Arc<LocalizedValues> {
+        let language = crate::i18n::current();
+        if let Some(held) = &self.localized
+            && held.report.as_ptr() == Arc::as_ptr(report)
+            && held.language == language
+            && held.category == self.category
+        {
+            return Arc::clone(&held.values);
+        }
+        let values = Arc::new(
+            report["sections"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|s| self.category.is_empty() || s["id"] == self.category.as_str())
+                .map(|s| {
+                    let id = s["id"].as_str().unwrap_or_default();
+                    let rows = s["rows"].as_array().map_or(&[][..], Vec::as_slice);
+                    let named = named_rows(id, rows);
+                    let images = image_rows(report, id);
+                    rows.iter()
+                        .enumerate()
+                        .map(|(k, r)| {
+                            let (label, value) = (r[0].as_str().unwrap_or_default(), r[1].as_str().unwrap_or_default());
+                            if value.is_empty() { None } else { shown_value(report, id, k, (label, value), named.contains(&k), &images) }
+                        })
+                        .collect()
+                })
+                .collect(),
+        );
+        self.localized =
+            Some(LocalizedRows { report: Arc::downgrade(report), language, category: self.category.clone(), values: Arc::clone(&values) });
+        values
+    }
 }
 
 /// A `label: value` row. `label` is shown as given: translate an interface label first, a name
@@ -35,11 +85,15 @@ pub struct DocInfoView {
 /// the second or third click of a double or triple click.
 pub(crate) fn row(ui: &mut Ui, label: &str, value: &str) -> bool {
     let mut clicked = false;
+    // A row whose label and value fit on one line keeps the value at its end; otherwise the value wraps under the
+    // label, as in a narrow panel or a longer translation.
     Row::new().fill_width().align(RowAlign::SpaceBetween).wrap(true).show(ui, |ui, _| {
         Text::new(label.to_string()).shade(Shade::Muted).show(ui);
         // The value can be selected and copied, and a click copies all of it (#8432). A drag selects
-        // and a Shift-click extends the selection, so neither copies.
-        clicked = copy_value(ui, label, value, false);
+        // and a Shift-click extends the selection, so neither copies. A value wider than the panel
+        // wraps inside it.
+        let shown = SelectableText::new(label.to_string(), value).multiline().show(ui);
+        clicked = copy_shown(ui, &shown, value);
     });
     clicked
 }
@@ -55,6 +109,12 @@ pub(crate) fn copy_value(ui: &mut Ui, label: &str, value: &str, mono: bool) -> b
 /// The same guarded full-value copy for an already shown readout. An elided path remains
 /// static text: selection indices must describe the text actually shown by the framework.
 pub(crate) fn copy_shown(ui: &mut Ui, shown: &egui::Response, value: &str) -> bool {
+    // A container's measuring run shows the readout in an invisible sizing pass before the frame's real run, with the
+    // same id and the same input. It neither copies nor reads or clears the remembered press: clearing it there would
+    // leave the real run's release without its press.
+    if ui.is_sizing_pass() {
+        return false;
+    }
     // The click's own position and keys: a move or a key change after the release in the same
     // frame leaves the pointer and the held keys elsewhere. A frame with more than one release
     // copies nothing, since the click flags below do not say which release they describe.
@@ -149,12 +209,17 @@ pub(crate) fn info(app: &mut VectorcraftApp) -> Option<Arc<Value>> {
 
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let Some(i) = info(app) else {
+        app.ui.doc_info.localized = None;
         Text::new(tl!("No document").to_string()).shade(Shade::Muted).show(ui);
         return;
     };
-    let DocInfoView { selection_only: sel_only, category } = app.ui.doc_info.clone();
+    let localized = app.ui.doc_info.localized_values(&i);
+    let sel_only = app.ui.doc_info.selection_only;
+    let category = &app.ui.doc_info.category;
     let mut copy = None;
-    Stack::new().show(ui, |ui, _| {
+    // The sections fill the panel's width, so each row's value stands at its end, and a section gap sets the
+    // dividers apart from the sections around them.
+    Stack::new().fill_width().gap(Gap::Section).show(ui, |ui, _| {
         if sel_only && no_artwork_selected(app) {
             Text::new(tl!("(No artwork selected)").to_string()).shade(Shade::Muted).show(ui);
         }
@@ -164,38 +229,44 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             if n > 0 {
                 Divider::horizontal().show(ui);
             }
-            let title = s["title"].as_str().unwrap_or_default();
-            let rows = s["rows"].as_array().map_or(&[][..], Vec::as_slice);
-            // Lists show how many they hold; the selection scope shows on the first.
-            let title = match s["id"].as_str() {
-                Some("document" | "objects") => tl!(title).to_string(),
-                _ => format!("{} ({})", tl!(title), rows.len()),
-            };
-            let title =
-                if sel_only && n == 0 && category.is_empty() { crate::i18n::fmt(tl!("{title} (selection)"), &[("title", &title)]) } else { title };
-            Text::new(title).role(TypeRole::Heading).show(ui);
-            if rows.is_empty() {
-                Text::new(tl!("None").to_string()).shade(Shade::Muted).show(ui);
-            }
-            let id = s["id"].as_str().unwrap_or_default();
-            let named = named_rows(id, rows);
-            for (k, r) in rows.iter().enumerate() {
-                let (label, value) = (r[0].as_str().unwrap_or_default(), r[1].as_str().unwrap_or_default());
-                if value.is_empty() {
-                    if named.contains(&k) && !label.is_empty() {
-                        if copy_value(ui, label, label, false) {
-                            copy = Some(label.to_string());
+            Stack::new().fill_width().show(ui, |ui, _| {
+                let title = s["title"].as_str().unwrap_or_default();
+                let rows = s["rows"].as_array().map_or(&[][..], Vec::as_slice);
+                // Lists show how many they hold; the selection scope shows on the first.
+                let title = match s["id"].as_str() {
+                    Some("document" | "objects") => tl!(title).to_string(),
+                    _ => format!("{} ({})", tl!(title), rows.len()),
+                };
+                let title = if sel_only && n == 0 && category.is_empty() {
+                    crate::i18n::fmt(tl!("{title} (selection)"), &[("title", &title)])
+                } else {
+                    title
+                };
+                Text::new(title).role(TypeRole::Heading).show(ui);
+                if rows.is_empty() {
+                    Text::new(tl!("None").to_string()).shade(Shade::Muted).show(ui);
+                    return;
+                }
+                let id = s["id"].as_str().unwrap_or_default();
+                let named = named_rows(id, rows);
+                for (k, r) in rows.iter().enumerate() {
+                    let (label, value) = (r[0].as_str().unwrap_or_default(), r[1].as_str().unwrap_or_default());
+                    if value.is_empty() {
+                        if named.contains(&k) && !label.is_empty() {
+                            if copy_value(ui, label, label, false) {
+                                copy = Some(label.to_string());
+                            }
+                        } else {
+                            Text::new(super::label_or_name(label, !named.contains(&k)).to_string()).shade(Shade::Muted).show(ui);
                         }
                     } else {
-                        Text::new(super::label_or_name(label, !named.contains(&k)).to_string()).shade(Shade::Muted).show(ui);
-                    }
-                } else {
-                    let shown = shown_value(&i, id, k, (label, value), named.contains(&k)).unwrap_or_else(|| value.to_string());
-                    if row(ui, super::label_or_name(label, !named.contains(&k)), &shown) {
-                        copy = Some(shown);
+                        let shown = localized.get(n).and_then(|rows| rows.get(k)).and_then(Option::as_deref).unwrap_or(value);
+                        if row(ui, super::label_or_name(label, !named.contains(&k)), shown) {
+                            copy = Some(shown.to_owned());
+                        }
                     }
                 }
-            }
+            });
         }
     });
     if let Some(text) = copy {
@@ -226,7 +297,7 @@ fn brush_value(value: &str) -> &str {
 /// kinds of the gradients no swatch names. Names (fonts, files, faces, swatches) stay as they are.
 /// None when the row's value is shown as `document.info` gives it, or the values do not match the
 /// row.
-fn shown_value(info: &Value, id: &str, k: usize, (label, value): (&str, &str), named: bool) -> Option<String> {
+fn shown_value(info: &Value, id: &str, k: usize, (label, value): (&str, &str), named: bool, images: &[&Value]) -> Option<String> {
     let entry = |list: &str| info[list].get(k).filter(|e| e["name"] == label || e["font"] == label);
     match id {
         "document" if !named => match label {
@@ -247,14 +318,23 @@ fn shown_value(info: &Value, id: &str, k: usize, (label, value): (&str, &str), n
         "fonts" => font_use_value(entry("fontUses")?),
         "fontDetails" => font_detail_value(entry("fontDetails")?),
         "linkedImages" | "embeddedImages" => {
-            let linked = id == "linkedImages";
-            let image = info["imageObjects"].as_array()?.iter().filter(|o| o["linked"] == linked).nth(k).filter(|o| o["name"] == label)?;
+            let image = images.get(k).filter(|o| o["name"] == label)?;
             image_value(image)
         }
         "repeats" => repeat_value(entry("repeatObjects")?),
         "gradients" => gradient_value(entry("gradientObjects")?),
         _ => None,
     }
+}
+
+/// The image entries in a section's row order, so each displayed row can look up its entry by position.
+fn image_rows<'a>(info: &'a Value, id: &str) -> Vec<&'a Value> {
+    let linked = match id {
+        "linkedImages" => true,
+        "embeddedImages" => false,
+        _ => return Vec::new(),
+    };
+    info["imageObjects"].as_array().into_iter().flatten().filter(|o| o["linked"] == linked).collect()
 }
 
 /// A transparency row of Document (`label`) in the interface language, from `document.info`'s
@@ -637,11 +717,12 @@ mod tests {
         let section = info["sections"].as_array().unwrap().iter().find(|s| s["id"] == id).unwrap_or_else(|| panic!("no {id}"));
         let rows = section["rows"].as_array().unwrap();
         let named = named_rows(id, rows);
+        let images = image_rows(info, id);
         rows.iter()
             .enumerate()
             .map(|(k, r)| {
                 let (label, value) = (r[0].as_str().unwrap(), r[1].as_str().unwrap());
-                (label.to_string(), shown_value(info, id, k, (label, value), named.contains(&k)).unwrap_or_else(|| value.to_string()))
+                (label.to_string(), shown_value(info, id, k, (label, value), named.contains(&k), &images).unwrap_or_else(|| value.to_string()))
             })
             .collect()
     }
@@ -933,7 +1014,7 @@ mod tests {
             app.canvas.doc_info.clone().unwrap().1
         };
         let all = shown(&mut app, "");
-        assert!(all["pathArea"].as_f64().is_some_and(|a| a > 0.0), "{}", all["pathArea"]);
+        assert!(all["pathArea"].as_f64().is_some_and(|a| (a - 200.0).abs() < 1e-6), "{}", all["pathArea"]);
         assert!(Arc::ptr_eq(&all, &shown(&mut app, "objects")), "Objects reuses All Categories' result");
         for category in ["document", "fonts"] {
             let other = shown(&mut app, category);

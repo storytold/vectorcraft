@@ -13,7 +13,7 @@
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
-use vectorcraft_geom::{Anchor, PathData, Point, SubPath};
+use craft_geom::{Anchor, PathData, Point, SubPath};
 
 use crate::{Method, Mode, TraceParams, TracedPath};
 
@@ -98,10 +98,12 @@ fn fills(paths: &[TracedPath], size: (u32, u32)) -> Option<SeamFills> {
     // One fill per color (per path, for a gradient), in the order of the first path it lies under.
     let mut out: Vec<TracedPath> = vec![];
     let mut by_color: HashMap<[u8; 3], usize> = HashMap::new();
+    let mut marks = Vec::new();
     for (i, p) in paths.iter().enumerate().filter(|(_, p)| filled(p)) {
         let mut runs: Vec<SubPath> = vec![];
         for sp in &p.path.subpaths {
-            let marks: Vec<bool> = segments(sp).map(|(a, b)| a.p != b.p && owner.get(&key(a, b)) == Some(&(i, true))).collect();
+            marks.clear();
+            marks.extend(segments(sp).map(|(a, b)| a.p != b.p && owner.get(&key(a, b)) == Some(&(i, true))));
             let n = sp.anchors.len();
             if marks.is_empty() {
                 continue;
@@ -311,7 +313,7 @@ mod tests {
         assert!(keys(seam).iter().all(|k| lower.contains(k) && upper.contains(k)));
         assert!(seam.path.anchor_count() <= res.anchor_count());
         for a in seam.path.subpaths.iter().flat_map(|sp| &sp.anchors) {
-            assert!((a.p.x - 10.4).abs() < 0.5, "{a:?}");
+            assert!((a.p.x - 10.4).abs() < 0.05, "{a:?}");
         }
         let ys: Vec<f64> = seam.path.subpaths.iter().flat_map(|sp| sp.anchors.iter().map(|a| a.p.y)).collect();
         assert_eq!((ys.iter().copied().fold(f64::INFINITY, f64::min), ys.iter().copied().fold(f64::NEG_INFINITY, f64::max)), (0.0, 16.0));

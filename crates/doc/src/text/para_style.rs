@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use super::char_style::CharStyle;
 use super::kinsoku_set::KinsokuSet;
+use super::mojikumi_set::MojikumiSet;
 use super::tabs_lists::{ParaList, TabStop};
 use super::{Deserialize, Serialize};
 
@@ -21,12 +22,12 @@ pub enum Justify {
 }
 
 /// Paragraph composer (Paragraph panel menu): how lines are broken, and whether complex scripts
-/// (Indic, Arabic, Hebrew) are shaped. `SingleLine` and `EveryLine` are the Middle Eastern & South
-/// Asian composers: they shape complex scripts with the font's layout tables, as all type is set
-/// here, and are what documents saved before the four composers existed use. The `Standard`
-/// composers break lines the same way but set a complex script glyph by glyph as the font maps its
-/// characters, with no conjuncts, marks placed or joining forms: what fonts that keep a script's
-/// glyphs on Latin character codes (legacy ANSI Indic fonts) need.
+/// (Indic, Arabic, Hebrew) are shaped. `SingleLine`, `EveryLine` and `Balanced` are the Middle
+/// Eastern & South Asian composers: they shape complex scripts with the font's layout tables, as
+/// all type is set here, and are what documents saved before the other composers existed use. The
+/// `Standard` composers break lines the same way but set a complex script glyph by glyph as the
+/// font maps its characters, with no conjuncts, marks placed or joining forms: what fonts that
+/// keep a script's glyphs on Latin character codes (legacy ANSI Indic fonts) need.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Composer {
@@ -40,6 +41,11 @@ pub enum Composer {
     StandardSingleLine,
     /// Standard Every-line Composer: [`Composer::EveryLine`]'s breaks, complex scripts not shaped.
     StandardEveryLine,
+    /// Middle Eastern & South Asian Balanced Composer: [`Composer::EveryLine`]'s total fit, with
+    /// the lines of ragged text, the last one too, as close to the same length as they can be.
+    Balanced,
+    /// Standard Balanced Composer: [`Composer::Balanced`]'s breaks, complex scripts not shaped.
+    StandardBalanced,
 }
 
 impl Composer {
@@ -52,9 +58,15 @@ impl Composer {
         matches!(self, Self::SingleLine | Self::StandardSingleLine)
     }
 
-    /// Does this composer shape complex scripts ([`Composer::SingleLine`], [`Composer::EveryLine`])?
+    /// Does this composer shape complex scripts ([`Composer::SingleLine`], [`Composer::EveryLine`],
+    /// [`Composer::Balanced`])?
     pub fn shapes_complex_scripts(self) -> bool {
-        matches!(self, Self::SingleLine | Self::EveryLine)
+        matches!(self, Self::SingleLine | Self::EveryLine | Self::Balanced)
+    }
+
+    /// Does this composer balance the lengths of ragged lines?
+    pub fn is_balanced(self) -> bool {
+        matches!(self, Self::Balanced | Self::StandardBalanced)
     }
 
     /// The same shaping with the other line breaking (`single_line`: one line at a time).
@@ -243,6 +255,8 @@ pub struct ParaStyle {
     pub composer: Composer,
     /// Tab stops (Tabs panel), sorted by position.
     pub tabs: Vec<TabStop>,
+    /// Distance between implicit tab stops; None keeps the standard half-inch grid.
+    pub default_tab_interval: Option<f64>,
     /// Bullets (Paragraph panel): the list the paragraph is in; None for a paragraph that is not
     /// in a list.
     pub list: Option<ParaList>,
@@ -252,6 +266,13 @@ pub struct ParaStyle {
     /// with the Type tools and `text.create` takes [`Mojikumi::LineEndHalf`]; documents from before
     /// it and imported text (already set) keep [`Mojikumi::None`].
     pub mojikumi: Mojikumi,
+    /// A copy of the named custom set, carried with the paragraph and its styles.
+    /// The built-in `mojikumi` value is the fallback for older applications.
+    pub mojikumi_set: Option<Arc<MojikumiSet>>,
+    /// Spacing between Japanese and Latin text in thousandths of a Japanese em.
+    /// Each unset side uses the selected Mojikumi set.
+    pub mojikumi_before_roman: Option<u16>,
+    pub mojikumi_after_roman: Option<u16>,
     /// Paragraph direction (Paragraph panel): the base direction of each paragraph for
     /// bidirectional text (UAX #9). None: from each paragraph's first strong character (Hebrew or
     /// Arabic: right to left).
@@ -315,6 +336,59 @@ impl ParaStyle {
         for t in &mut self.tabs {
             t.position = within(t.position, 0.0, 100_000.0);
         }
+    }
+
+    /// Spacing before and after Latin text, in thousandths of a Japanese em.
+    pub fn mojikumi_roman_spacing(&self) -> (u16, u16) {
+        let preset = match self.mojikumi {
+            Mojikumi::None | Mojikumi::YakumonoZenkaku => 0,
+            _ => 250,
+        };
+        (self.mojikumi_before_roman.unwrap_or(preset).min(1000), self.mojikumi_after_roman.unwrap_or(preset).min(1000))
+    }
+
+    /// The paragraph style attributes as a reusable text-style definition, including defaults
+    /// omitted by saved paragraph JSON but understood by paraStyle.apply.
+    pub fn style_attrs(&self) -> serde_json::Map<String, serde_json::Value> {
+        let mut attrs = match serde_json::to_value(self) {
+            Ok(serde_json::Value::Object(attrs)) => attrs,
+            _ => serde_json::Map::new(),
+        };
+        if attrs.remove("justify_auto") == Some(serde_json::Value::Bool(true)) {
+            attrs.insert("justify".into(), serde_json::Value::String("Auto".into()));
+        }
+        attrs.remove("style_name");
+        for (key, value) in [
+            ("hyphenation", serde_json::json!(self.hyphenation)),
+            ("justification", serde_json::json!(self.justification)),
+            ("composer", serde_json::json!(self.composer)),
+            ("tabs", serde_json::json!(self.tabs)),
+            ("default_tab_interval", serde_json::json!(self.default_tab_interval)),
+            ("list", serde_json::json!(self.list)),
+            ("mojikumi", serde_json::json!(self.mojikumi)),
+            ("mojikumi_set", serde_json::json!(self.mojikumi_set)),
+            ("mojikumi_before_roman", serde_json::json!(self.mojikumi_before_roman)),
+            ("mojikumi_after_roman", serde_json::json!(self.mojikumi_after_roman)),
+            ("direction", serde_json::json!(self.direction)),
+            ("leading_model", serde_json::json!(self.leading_model)),
+            ("burasagari", serde_json::json!(self.burasagari)),
+            ("kinsoku", serde_json::json!(self.kinsoku)),
+            ("kinsoku_set", serde_json::json!(self.kinsoku_set)),
+            ("kinsoku_type", serde_json::json!(self.kinsoku_type)),
+            ("bunri_kinshi", serde_json::json!(self.bunri_kinshi)),
+            ("kurikaeshi_moji_shori", serde_json::json!(self.kurikaeshi_moji_shori)),
+            ("roman_hanging", serde_json::json!(self.roman_hanging)),
+            ("kashida", serde_json::json!(self.kashida)),
+            ("korean_line_break_anywhere", serde_json::json!(self.korean_line_break_anywhere)),
+        ] {
+            attrs.insert(key.into(), value);
+        }
+        attrs
+    }
+
+    /// The implicit tab grid, falling back for invalid saved distances.
+    pub fn tab_interval(&self) -> f64 {
+        self.default_tab_interval.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(super::DEFAULT_TAB_INTERVAL)
     }
 
     /// Does kinsoku apply: a custom set, or a Kinsoku Set other than None?
@@ -382,11 +456,19 @@ struct ParaStyleFile {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     tabs: Vec<TabStop>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    default_tab_interval: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     list: Option<ParaList>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     style_name: Option<String>,
     #[serde(default, skip_serializing_if = "Mojikumi::is_none")]
     mojikumi: Mojikumi,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mojikumi_set: Option<Arc<MojikumiSet>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mojikumi_before_roman: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mojikumi_after_roman: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     direction: Option<ParaDirection>,
     #[serde(default, skip_serializing_if = "crate::skip::is_default")]
@@ -432,9 +514,13 @@ impl From<ParaStyle> for ParaStyleFile {
             justification,
             composer,
             tabs,
+            default_tab_interval,
             list,
             style_name,
             mojikumi,
+            mojikumi_set,
+            mojikumi_before_roman,
+            mojikumi_after_roman,
             direction,
             leading_model,
             burasagari,
@@ -461,9 +547,13 @@ impl From<ParaStyle> for ParaStyleFile {
             justification,
             composer,
             tabs,
+            default_tab_interval,
             list,
             style_name,
-            mojikumi,
+            mojikumi: mojikumi_set.as_ref().map_or(mojikumi, |set| set.base),
+            mojikumi_set,
+            mojikumi_before_roman,
+            mojikumi_after_roman,
             direction,
             leading_model,
             burasagari,
@@ -494,9 +584,13 @@ impl From<ParaStyleFile> for ParaStyle {
             hyphenation,
             composer,
             tabs,
+            default_tab_interval,
             list,
             style_name,
             mojikumi,
+            mojikumi_set,
+            mojikumi_before_roman,
+            mojikumi_after_roman,
             direction,
             leading_model,
             burasagari,
@@ -527,9 +621,13 @@ impl From<ParaStyleFile> for ParaStyle {
             justification,
             composer,
             tabs,
+            default_tab_interval,
             list,
             style_name,
-            mojikumi,
+            mojikumi: mojikumi_set.as_ref().map_or(mojikumi, |set| set.base),
+            mojikumi_set,
+            mojikumi_before_roman,
+            mojikumi_after_roman,
             direction,
             leading_model,
             burasagari,

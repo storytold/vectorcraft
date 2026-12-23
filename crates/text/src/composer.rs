@@ -13,6 +13,10 @@
 //!   rag zone of a sixth of the line width, so the rag is even rather than full lines followed by
 //!   a short one, and hyphenating costs less. The last line costs nothing unless it is shorter
 //!   than a third of the width (a word or two left dangling).
+//! - **Balanced** ragged lines: the last line is scored like the others, and loose lines aren't
+//!   capped. For a number of lines their leftover space adds up to the same, so the breaks that
+//!   cost least leave each line about as much: lines of about the same length. A line more leaves
+//!   a whole line's width more, so balancing doesn't add lines.
 
 use crate::justify::Flex;
 use crate::shape::SGlyph;
@@ -59,6 +63,9 @@ pub(crate) struct Params {
     /// Hyphen Limit: the most consecutive lines that may end with a hyphen before a hyphenation
     /// point is no longer a break; 0 sets no limit. A soft hyphen stays a break and counts.
     pub hyphen_limit: usize,
+    /// Ragged lines, the last one too, as close to the same length as they can be (the Balanced
+    /// composers).
+    pub balance: bool,
 }
 
 /// The search gave up: it ran past its budget ([`Measure::line`]).
@@ -134,7 +141,7 @@ fn adjustment_ratio(natural: f64, width: f64, stretch: f64, shrink: f64, last: b
         if natural > width + EPS {
             return None;
         }
-        return Some(if last && !p.justify_last {
+        return Some(if last && !p.justify_last && !p.balance {
             ((width * SHORT_LAST - natural) / (width * SHORT_LAST_ZONE).max(1.0)).max(0.0)
         } else {
             (width - natural).max(0.0) / (width * RAG_ZONE).max(1.0)
@@ -155,6 +162,16 @@ fn adjustment_ratio(natural: f64, width: f64, stretch: f64, shrink: f64, last: b
     })
 }
 
+/// Adjustment ranges for the glyph's custom internal and boundary gaps.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct CustomSpacing {
+    pub pair: Option<(f64, f64)>,
+    pub start: (f64, f64),
+    pub end: (f64, f64),
+    /// What a line ending in a hyphen after the glyph takes off its advance.
+    pub hyphen: f64,
+}
+
 /// Compose the paragraph `g` into lines. `width(k)` is the available width of line `k`;
 /// `start_credit(i)` is the width a wrapped line starting at glyph `i` gives back (Mojikumi sets
 /// an opening bracket there flush with the line's start); `end_credit(t)` is the width a line whose
@@ -170,10 +187,45 @@ pub(crate) fn compose(
     start_credit: &dyn Fn(usize) -> f64,
     end_credit: &dyn Fn(usize) -> f64,
     cands: &[Breakpoint],
-    flex: &[Flex],
+    (flex, custom): (&[Flex], &[CustomSpacing]),
     p: &Params,
 ) -> Option<Vec<(usize, bool)>> {
-    compose_with(g, &mut ByLine { width, uniform_from: p.uniform_from }, start_credit, end_credit, cands, flex, p)
+    compose_with(g, &mut ByLine { width, uniform_from: p.uniform_from }, start_credit, end_credit, cands, (flex, custom), p)
+}
+
+/// Apply boundary ranges to the prefix-summed internal capacities of a candidate.
+fn candidate_capacity(
+    custom: &[CustomSpacing],
+    flex: &[Flex],
+    range: std::ops::Range<usize>,
+    (mut stretch, mut shrink, ordinary): (f64, f64, f64),
+    has_word_space: bool,
+    hyphen: bool,
+) -> (f64, f64) {
+    if custom.is_empty() {
+        return (stretch, shrink + ordinary);
+    }
+    if range.is_empty() {
+        return (stretch, shrink);
+    }
+    let edge = custom[range.end - 1];
+    if let Some((grow, close)) = edge.pair {
+        stretch -= grow;
+        shrink -= close;
+        let original = flex.get(range.end - 1).copied().unwrap_or_default();
+        stretch += original.word.0 + original.letter.0;
+        if has_word_space {
+            shrink += original.word.1 + original.letter.1;
+        }
+    }
+    let first = custom[range.start].start;
+    let end = if hyphen { (0.0, 0.0) } else { edge.end };
+    stretch += first.0 + end.0;
+    shrink += first.1 + end.1;
+    if has_word_space {
+        shrink += ordinary;
+    }
+    (stretch, shrink)
 }
 
 /// [`compose`] with each line's width from `measure`, which follows where the lines above it went.
@@ -183,7 +235,7 @@ pub(crate) fn compose_with<M: Measure>(
     start_credit: &dyn Fn(usize) -> f64,
     end_credit: &dyn Fn(usize) -> f64,
     cands: &[Breakpoint],
-    flex: &[Flex],
+    (flex, custom): (&[Flex], &[CustomSpacing]),
     p: &Params,
 ) -> Option<Vec<(usize, bool)>> {
     let n = g.len();
@@ -194,11 +246,17 @@ pub(crate) fn compose_with<M: Measure>(
     let mut w = vec![0.0; n + 1];
     let mut st = vec![0.0; n + 1];
     let mut sh = vec![0.0; n + 1];
+    let mut ordinary_shrink = vec![0.0; n + 1];
+    let mut uncontrolled_spaces = vec![0; n + 1];
     for (i, gl) in g.iter().enumerate() {
         let f = flex.get(i).copied().unwrap_or_default();
         w[i + 1] = w[i] + gl.adv;
-        st[i + 1] = st[i] + f.stretch();
-        sh[i + 1] = sh[i] + f.shrink();
+        let pair = custom.get(i).and_then(|gap| gap.pair);
+        let (stretch, shrink) = pair.map_or((f.stretch(), 0.0), |(grow, close)| (grow + f.glyph.0, close));
+        st[i + 1] = st[i] + stretch;
+        sh[i + 1] = sh[i] + shrink;
+        ordinary_shrink[i + 1] = ordinary_shrink[i] + if pair.is_none() { f.shrink() } else { f.glyph.1 };
+        uncontrolled_spaces[i + 1] = uncontrolled_spaces[i] + usize::from(pair.is_none() && crate::justify::is_word_space(gl));
     }
     if !w[n].is_finite() {
         return None;
@@ -213,8 +271,9 @@ pub(crate) fn compose_with<M: Measure>(
     let line_end_credit = |t: usize| {
         let credit = end_credit(t);
         let most = t.checked_sub(1).and_then(|k| g.get(k)).map_or(0.0, |gl| gl.adv.max(0.0));
-        if credit.is_finite() { credit.clamp(0.0, most) } else { 0.0 }
+        if credit.is_finite() { credit.min(most) } else { 0.0 }
     };
+    let max_end_shrink = custom.iter().map(|gap| gap.end.1).fold(0.0, f64::max);
     let mut all: Vec<Breakpoint> = cands.iter().copied().filter(|c| c.end > 0 && c.end < n).collect();
     all.push(Breakpoint { end: n, hyphen: 0.0 });
     let (adj_demerits, hyphen_penalty) =
@@ -233,10 +292,14 @@ pub(crate) fn compose_with<M: Measure>(
             crate::layout::count_layout_work(1);
             let Some(a) = nodes.get(ai) else { continue };
             let t = trim(bp.end, a.pos);
-            let credit = if a.pos > 0 { start_credit(a.pos) } else { 0.0 };
-            // A line that ends with a hyphen ends with it, not with its last character. At most the
-            // last glyph's advance, so a longer line from the same node is never narrower.
-            let end = if hyphen || t <= a.pos { 0.0 } else { line_end_credit(t) };
+            let credit = start_credit(a.pos);
+            // A hyphen ends the line in place of the boundary spacing after its last character. The
+            // change a custom set made to the gap the hyphen splits is still taken off.
+            let end = match t.checked_sub(1).filter(|&k| k >= a.pos) {
+                None => 0.0,
+                Some(k) if hyphen => custom.get(k).map_or(0.0, |gap| gap.hyphen),
+                Some(_) => line_end_credit(t),
+            };
             let natural = w[t] - w[a.pos] - credit - end + bp.hyphen;
             // A line that can't be set (no room left in the frame) ends this node's reach, unless a
             // longer line may be placed elsewhere (a taller line steps down the frame by its own
@@ -248,11 +311,19 @@ pub(crate) fn compose_with<M: Measure>(
                 continue;
             };
             // Adjustment ratio, badness and whether the line ends the active node's reach.
-            let ratio = adjustment_ratio(natural, lw, st[t] - st[a.pos], sh[t] - sh[a.pos], last, p);
+            let mut stretch = st[t] - st[a.pos];
+            let mut shrink = sh[t] - sh[a.pos];
+            let ordinary = ordinary_shrink[t] - ordinary_shrink[a.pos];
+            (stretch, shrink) =
+                candidate_capacity(custom, flex, a.pos..t, (stretch, shrink, ordinary), uncontrolled_spaces[t] > uncontrolled_spaces[a.pos], hyphen);
+            let ratio = adjustment_ratio(natural, lw, stretch, shrink, last, p);
             let Some(ratio) = ratio.filter(|&r| r >= -1.0 || r.is_nan()) else {
-                // Too long already; longer lines from this node only get worse, unless they may
-                // get more room (a taller line set lower down a shaped frame).
-                if measure.may_widen(&a.state, a.pos, bp.end) {
+                // A future break can drop its final advance entirely. Added boundary space
+                // and a hyphen count only against this candidate.
+                let full = w[t] - w[a.pos] - credit;
+                let minimum = full
+                    - if p.ragged { 0.0 } else { sh[t] - sh[a.pos] + ordinary + custom.get(a.pos).map_or(0.0, |gap| gap.start.1) + max_end_shrink };
+                if minimum <= lw + EPS || measure.may_widen(&a.state, a.pos, bp.end) {
                     keep.push(ai);
                 }
                 continue;
@@ -261,15 +332,15 @@ pub(crate) fn compose_with<M: Measure>(
             if automatic && p.hyphen_limit > 0 && a.hyphens >= p.hyphen_limit {
                 continue;
             }
-            let free_last = last && (p.ragged || !p.justify_last);
+            let free_last = last && !p.balance && (p.ragged || !p.justify_last);
             // A line that can't stretch at all (no word spaces, nor letter spacing or glyph scaling
             // to vary) never fills its measure, however loose the tolerance.
             if (ratio > p.tolerance || ratio == f64::INFINITY) && !(last && (p.ragged || (ratio.is_infinite() && p.justify_last))) {
                 continue;
             }
-            // Justified lines aren't capped: past a ratio of 4.6 (only reached in the unbounded pass)
-            // a looser line must still score worse than a less loose one.
-            let cap = if p.ragged { 10_000.0 } else { f64::INFINITY };
+            // Justified and balanced lines aren't capped: past a ratio of 4.6 (only reached in the
+            // unbounded pass) a looser line must still score worse than a less loose one.
+            let cap = if p.ragged && !p.balance { 10_000.0 } else { f64::INFINITY };
             let badness = if ratio.is_finite() { (100.0 * ratio.abs().powi(3)).min(cap) } else { 10_000.0 };
             let penalty = if hyphen { hyphen_penalty } else { 0.0 };
             let mut d = (LINE_PENALTY + badness).powi(2) + penalty * penalty;

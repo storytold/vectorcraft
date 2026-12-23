@@ -1,9 +1,9 @@
 //! Overprint per fill and stroke (`object.setOverprint`, `attributes.info`), its preview, the
 //! legacy Overprint Black list, and Edit → Edit Colors → Overprint Black.
 
+use craft_geom::Affine;
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, Node, NodeKind};
-use vectorcraft_geom::Affine;
 use vectorcraft_render::{RenderOptions, Renderer};
 
 use crate::*;
@@ -212,13 +212,15 @@ fn overprint_black_refuses_a_param_of_the_wrong_type() {
         (json!({"ids": [k.0], "includeCmyBlacks": "yes"}), "`includeCmyBlacks` must be true or false"),
         (json!({"ids": [k.0], "includeSpotBlacks": 1}), "`includeSpotBlacks` must be true or false"),
         (json!({"ids": [k.0], "percentage": "75"}), "`percentage` must be a number"),
+        (json!({"ids": [k.0], "fill": null}), "`fill` must be true or false"),
+        (json!({"ids": [k.0], "percentage": null}), "`percentage` must be a number"),
     ] {
         let e = s.execute("edit.colors.overprintBlack", &p).unwrap_err().to_string();
         assert!(e.contains(want), "{p}: {e}");
     }
     assert_eq!((overprints(&s, k), undo_len(&s)), ((false, false), before), "nothing changed, no undo step");
-    // A null is read as a key left out.
-    s.execute("edit.colors.overprintBlack", &json!({"ids": [k.0], "fill": null, "percentage": null})).unwrap();
+    // A key left out takes its default.
+    s.execute("edit.colors.overprintBlack", &json!({"ids": [k.0]})).unwrap();
     assert_eq!(overprints(&s, k), (true, true));
 }
 
@@ -269,7 +271,8 @@ fn overprint_black_covers_type_gradients_spots_and_groups() {
 
     s.execute("edit.colors.overprintBlack", &json!({})).unwrap();
     let NodeKind::Text(tx) = &node(&s, t).kind else { panic!() };
-    assert!(tx.runs.iter().all(|r| r.style.overprint_fill), "type characters, inside the selected group");
+    assert_eq!(tx.plain_text(), "Hi");
+    assert!(!tx.runs.is_empty() && tx.runs.iter().all(|r| r.style.overprint_fill), "type characters, inside the selected group");
     let fill = |s: &Session, id| node(s, id).appearance.fill().unwrap().overprint;
     assert!(!fill(&s, g), "a gradient with a rich-black stop");
     assert!(!fill(&s, spot), "spot blacks need includeSpotBlacks");

@@ -1,10 +1,11 @@
 //! Symbols panel: the document's symbols as rendered thumbnails or in a small or large list. Click
-//! selects a symbol (it becomes the Symbol Sprayer's current symbol); double-click opens it in symbol editing mode. Symbol
+//! selects a symbol (it becomes the Symbol Sprayer's current symbol); double-click opens it in symbol editing mode. F2
+//! renames a symbol in its row in the lists, and opens its Symbol Options in Thumbnail View. Symbol
 //! libraries open in library panels ([`SymbolLibraries`]).
 
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::{Arc, Weak};
 
@@ -36,6 +37,7 @@ use vectorcraft_engine::cmd::symbollib::{self, SymbolLibrary};
 
 use super::library_panel::{self, LibraryKey, LibraryKind, LibraryRef, Row};
 use super::memo::Memo;
+use super::rename_key::renamed_preset;
 use crate::VectorcraftApp;
 use crate::caches::SymbolInstances;
 use crate::menus::{Sep, c, cp, sub};
@@ -58,6 +60,8 @@ fn thumb_px(size: f32, pixels_per_point: f32) -> u32 {
 pub(crate) struct SymbolKey {
     /// The uid of the document whose Symbols panel showed the symbol.
     pub doc: u64,
+    /// The document's revert count: a drag held across File › Revert names a symbol of contents that are gone.
+    pub reverts: u64,
     /// The symbol's name.
     pub name: String,
 }
@@ -79,9 +83,9 @@ struct SymbolPictures<'a> {
 }
 
 impl ThumbSource<SymbolThumb> for SymbolPictures<'_> {
-    /// The key already names the symbol's content, so one key has one picture.
+    /// The key names the symbol's content. Stroke trimming can change how it is drawn.
     fn revision(&self, key: &SymbolThumb, _: &ThumbRequest) -> Revision {
-        Revision::of(key)
+        Revision::of(&(key, vectorcraft_render::effects::stroke::trim_generation()))
     }
 
     /// Rendered on the UI thread, which the store limits to a few renders a pass. An art picture is
@@ -95,7 +99,7 @@ impl ThumbSource<SymbolThumb> for SymbolPictures<'_> {
             SymbolThumb::Symbol { .. } => render_thumb(&mut renderer, self.doc, self.name, request.side),
             SymbolThumb::Art { w, h, art, .. } => {
                 let [x0, y0, x1, y1] = art.map(f64::from_bits);
-                render_art(&mut renderer, self.doc, self.name, vectorcraft_geom::Rect::new(x0, y0, x1, y1), (*w, *h))
+                render_art(&mut renderer, self.doc, self.name, craft_geom::Rect::new(x0, y0, x1, y1), (*w, *h))
             }
         };
         img.map_or(ThumbRender::Blank, |img| ThumbRender::Ready(crate::canvas::color_image_owned(img)))
@@ -125,7 +129,7 @@ pub(crate) fn paint_symbol(cx: &ContentPainterCx<'_>, rect: Rect, doc: &Document
 /// Symbol `name`'s art on white in `rect`, its bounds `art` (at its own size, as a mapped graphic
 /// measures them) stretched to fill `rect`, as a box the art is scaled into shows it. The art is
 /// rendered at most [`MAX_THUMB_PX`] pixels on a side, keyed by its key in `keys`.
-pub(crate) fn paint_symbol_art(cx: &ContentPainterCx<'_>, rect: Rect, doc: &Document, keys: &Thumbs, name: &str, art: vectorcraft_geom::Rect) {
+pub(crate) fn paint_symbol_art(cx: &ContentPainterCx<'_>, rect: Rect, doc: &Document, keys: &Thumbs, name: &str, art: craft_geom::Rect) {
     let Some(&key) = keys.keys.get(name) else { return };
     let ppp = cx.pixels_per_point();
     let (w, h) = (thumb_px(rect.width(), ppp), thumb_px(rect.height(), ppp));
@@ -136,8 +140,9 @@ pub(crate) fn paint_symbol_art(cx: &ContentPainterCx<'_>, rect: Rect, doc: &Docu
 /// The thumbnail keys of a document version's or a library's symbols, worked out once for it
 /// ([`document_symbols`], [`library_symbols`]): a symbol's key is its name, its art and every
 /// resource the art uses ([`art_resources`]: the symbols it nests, patterns with their options,
-/// swatches and colour groups, gradients, images, styles…), so a thumbnail renders again when one
-/// of those changes and stays cached when anything else does.
+/// swatches and colour groups, gradients, images, styles…), and whether the document is CMYK (drawn
+/// through ink planes), plus the active color settings and profiles, so a thumbnail renders again when one of those changes and stays cached when
+/// anything else does.
 pub(crate) struct Thumbs {
     keys: HashMap<String, u64>,
     /// Keeps the addresses the keys count from being reused.
@@ -154,7 +159,7 @@ impl Thumbs {
             counters::KEYED.with(|c| c.set(c.get() + 1));
             let deps = art_resources(doc, [&*s.art]);
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            (&s.name, Arc::as_ptr(&s.art) as usize, deps.key).hash(&mut h);
+            (&s.name, Arc::as_ptr(&s.art) as usize, deps.key, doc.color_mode == vectorcraft_doc::ColorMode::Cmyk, super::color_key()).hash(&mut h);
             keys.entry(s.name.clone()).or_insert(h.finish());
             kept.push((Arc::downgrade(&s.art), deps));
         }
@@ -168,20 +173,20 @@ impl Thumbs {
     }
 }
 
-/// [`Thumbs`] of document `doc` at `revision`.
+/// [`Thumbs`] of document `doc` at `revision` and the current color context.
 pub(crate) fn document_symbols(doc: &Arc<Document>, revision: u64) -> Rc<Thumbs> {
     thread_local! {
         static MEMO: RefCell<Memo<Document, Thumbs>> = RefCell::new(Memo::default());
     }
-    MEMO.with(|m| m.borrow_mut().get(doc, revision, || Thumbs::of(doc)))
+    MEMO.with(|m| m.borrow_mut().get(doc, revision.wrapping_add(super::color_key()), || Thumbs::of(doc)))
 }
 
-/// [`Thumbs`] of symbol library `lib`.
+/// [`Thumbs`] of symbol library `lib` and the current color context.
 pub(crate) fn library_symbols(lib: &Arc<SymbolLibrary>) -> Rc<Thumbs> {
     thread_local! {
         static MEMO: RefCell<Memo<SymbolLibrary, Thumbs>> = RefCell::new(Memo::default());
     }
-    MEMO.with(|m| m.borrow_mut().get(lib, 0, || Thumbs::of(&lib.doc)))
+    MEMO.with(|m| m.borrow_mut().get(lib, super::color_key(), || Thumbs::of(&lib.doc)))
 }
 
 /// Symbol thumbnails' keys worked out and thumbnails rendered on this test thread.
@@ -195,28 +200,28 @@ pub(crate) mod counters {
 
 /// Symbol `name` of `doc` rendered `px` pixels wide: an instance at its natural size, alone on a
 /// copy of `doc` that keeps its resources (the symbols it nests, patterns, images, swatches,
-/// brushes, graphic styles) but none of its art.
-fn render_thumb(r: &mut vectorcraft_render::Renderer, doc: &Document, name: &str, px: u32) -> Option<vectorcraft_render::Rendered> {
+/// brushes, graphic styles) but none of its art. White paper goes beneath each ink plane.
+fn render_thumb(r: &mut vectorcraft_render::Renderer, doc: &Document, name: &str, px: u32) -> Option<vectorcraft_render::Rendered<Vec<u32>>> {
     let (w, h) = symbol_size(doc, name);
     let mut d = doc.clone();
     let layer = d.alloc_id();
     d.layers = vec![Arc::new(Node::layer(layer, "Preview", vectorcraft_doc::LayerColor::Preset(0)))];
     let id = d.alloc_id();
-    let xf = vectorcraft_geom::Affine::scale_non_uniform(w / 20.0, h / 20.0);
+    let xf = craft_geom::Affine::scale_non_uniform(w / 20.0, h / 20.0);
     d.insert(Some(layer), 0, Node::new(id, NodeKind::SymbolInstance { symbol: name.into(), xf })).ok()?;
-    r.render_thumbnail(&d, id, px)
+    r.render_node_thumbnail_words(&d, d.node(id)?, px, Some([255; 4]))
 }
 
 /// Symbol `name` of `doc` (an instance at its natural size, as [`render_thumb`] places it) drawn
 /// into `w` × `h` pixels with its bounds `art` stretched to fill them. `None` for bounds with no
-/// area.
+/// area. White paper goes beneath each ink plane, as in [`render_thumb`].
 fn render_art(
     r: &mut vectorcraft_render::Renderer,
     doc: &Document,
     name: &str,
-    art: vectorcraft_geom::Rect,
+    art: craft_geom::Rect,
     (w, h): (u32, u32),
-) -> Option<vectorcraft_render::Rendered> {
+) -> Option<vectorcraft_render::Rendered<Vec<u32>>> {
     let (aw, ah) = (art.width(), art.height());
     if !(aw.is_finite() && ah.is_finite() && aw > 0.0 && ah > 0.0) {
         return None;
@@ -226,11 +231,13 @@ fn render_art(
     let layer = d.alloc_id();
     d.layers = vec![Arc::new(Node::layer(layer, "Preview", vectorcraft_doc::LayerColor::Preset(0)))];
     let id = d.alloc_id();
-    let xf = vectorcraft_geom::Affine::scale_non_uniform(sw / 20.0, sh / 20.0);
-    let n = Arc::new(Node::new(id, NodeKind::SymbolInstance { symbol: name.into(), xf }));
-    let view =
-        vectorcraft_geom::Affine::scale_non_uniform(f64::from(w) / aw, f64::from(h) / ah) * vectorcraft_geom::Affine::translate((-art.x0, -art.y0));
-    r.render_node(&d, &n, u16::try_from(w).ok()?, u16::try_from(h).ok()?, view)
+    let xf = craft_geom::Affine::scale_non_uniform(sw / 20.0, sh / 20.0);
+    let n = Node::new(id, NodeKind::SymbolInstance { symbol: name.into(), xf });
+    let view = craft_geom::Affine::scale_non_uniform(f64::from(w) / aw, f64::from(h) / ah) * craft_geom::Affine::translate((-art.x0, -art.y0));
+    let (w, h) = (u16::try_from(w).ok()?, u16::try_from(h).ok()?);
+    d.insert(Some(layer), 0, n).ok()?;
+    let opts = vectorcraft_render::RenderOptions { background: Some([255; 4]), ..Default::default() };
+    Some(r.render_words(&d, u32::from(w), u32::from(h), view, &opts))
 }
 
 /// The active document's current symbol (`symbol.list`'s `current`), read without running a
@@ -321,21 +328,25 @@ fn instance_flags(app: &VectorcraftApp) -> InstanceFlags {
     }
 }
 
-/// The names of the symbols the selected instances are instances of, each once.
-fn linked_symbols(app: &mut VectorcraftApp) -> Vec<String> {
-    let Some(doc) = app.session.active().map(|st| st.doc.clone()) else { return vec![] };
-    let Some(found) = selected_instances(app) else { return vec![] };
-    let mut names: Vec<String> = found
-        .ids
+/// The names of the symbols the instances `ids` of `doc` are instances of, each once and sorted.
+fn symbol_names(doc: &Document, ids: &[NodeId]) -> Vec<String> {
+    let names: std::collections::BTreeSet<&str> = ids
         .iter()
         .filter_map(|id| match doc.node(*id).map(|n| &n.kind) {
-            Some(NodeKind::SymbolInstance { symbol, .. }) => Some(symbol.clone()),
+            Some(NodeKind::SymbolInstance { symbol, .. }) => Some(symbol.as_str()),
             _ => None,
         })
         .collect();
-    names.sort();
-    names.dedup();
-    names
+    names.into_iter().map(str::to_owned).collect()
+}
+
+/// The names of the symbols the selected instances are instances of, each once, looked up once per
+/// (document uid, revision) ([`SymbolInstances::names`]).
+fn linked_symbols(app: &mut VectorcraftApp) -> Vec<String> {
+    let Some(doc) = app.session.active().map(|st| st.doc.clone()) else { return vec![] };
+    let Some(found) = selected_instances(app) else { return vec![] };
+    let ids = &found.ids;
+    found.names.get_or_insert_with(|| symbol_names(&doc, ids)).clone()
 }
 
 /// Collect the IDs of selected instances of symbol `name` (including inside groups).
@@ -390,7 +401,7 @@ fn item_command(app: &mut VectorcraftApp, name: &str, command: &str) {
                 .view()
                 .map(|v| v.center)
                 .or_else(|| app.session.active().and_then(|st| st.doc.artboards.first().map(|a| a.rect.center())))
-                .unwrap_or(vectorcraft_geom::Point::ZERO);
+                .unwrap_or(craft_geom::Point::ZERO);
             run_reported(app, "symbol.place", json!({ "name": name, "x": center.x, "y": center.y }));
         }
         ITEM_EDIT => run_reported(app, "symbol.edit", json!({ "name": name })),
@@ -429,19 +440,40 @@ fn transformed_instances_selected(app: &mut VectorcraftApp) -> bool {
     *found.transformed.get_or_insert_with(|| transformed(&doc, ids))
 }
 
-/// The symbols of the selected objects when every one is a symbol instance; `None` otherwise.
-fn selected_instance_symbols(app: &VectorcraftApp) -> Option<Vec<String>> {
+/// The symbol the selected objects of `st` share when every one is a symbol instance, blank when
+/// they are instances of different symbols; `None` when nothing is selected or one is not an
+/// instance.
+fn shared_symbol(st: &DocState) -> Option<String> {
+    let mut shared: Option<&str> = None;
+    for id in &st.selection.objects {
+        let Some(NodeKind::SymbolInstance { symbol, .. }) = st.doc.node(*id).map(|n| &n.kind) else { return None };
+        if shared.is_some_and(|s| s != symbol) {
+            shared = Some("");
+        } else if shared.is_none() {
+            shared = Some(symbol);
+        }
+    }
+    shared.map(str::to_string)
+}
+
+/// [`shared_symbol`] of the active document, kept in [`SymbolInstances::shared`] once per
+/// (document uid, revision). While that version's selection has not been walked for its instances,
+/// the walk runs only when instances alone are selected, so a selected group is not walked for the
+/// Control bar.
+fn selected_shared_symbol(app: &mut VectorcraftApp) -> Option<String> {
     let st = app.session.active()?;
-    let symbols: Option<Vec<String>> = st
-        .selection
-        .objects
-        .iter()
-        .map(|id| match st.doc.node(*id).map(|n| &n.kind) {
-            Some(NodeKind::SymbolInstance { symbol, .. }) => Some(symbol.clone()),
-            _ => None,
-        })
-        .collect();
-    symbols.filter(|s| !s.is_empty())
+    let walked = match &app.canvas.symbol_instances {
+        Some((key, found)) if *key == (st.uid, st.revision) => match &found.shared {
+            Some(shared) => return shared.clone(),
+            None => true,
+        },
+        _ => false,
+    };
+    let shared = shared_symbol(st);
+    if walked || shared.is_some() {
+        selected_instances(app)?.shared = Some(shared.clone());
+    }
+    shared
 }
 
 /// The Control bar's Replace menu while symbol instances alone are selected: the document's
@@ -454,10 +486,13 @@ fn selected_instance_symbols(app: &VectorcraftApp) -> Option<Vec<String>> {
 /// by its rank before the Transform link. Returns whether it drew them (symbol instances alone are
 /// selected).
 pub(crate) fn control_bar(app: &mut VectorcraftApp, ui: &mut Ui) -> bool {
-    let Some(symbols) = selected_instance_symbols(app) else { return false };
+    let Some(shared) = selected_shared_symbol(app) else { return false };
     let Some(st) = app.session.active() else { return false };
-    let entries: Vec<Entry<String>> = st.doc.symbols.iter().map(|s| Entry::new(s.name.clone(), s.name.clone())).collect();
-    let shared = symbols.first().filter(|first| symbols.iter().all(|s| s == *first)).cloned().unwrap_or_default();
+    thread_local! {
+        static REPLACE_ROWS: RefCell<Memo<Document, Vec<Entry<String>>>> = RefCell::new(Memo::default());
+    }
+    let entries = REPLACE_ROWS
+        .with(|m| m.borrow_mut().get(&st.doc, st.revision, || st.doc.symbols.iter().map(|s| Entry::new(s.name.clone(), s.name.clone())).collect()));
     // Reset: Reset Transformation, enabled while an instance's scale, rotation or shear differs
     // from its symbol's.
     let transformed = transformed_instances_selected(app);
@@ -473,7 +508,7 @@ pub(crate) fn control_bar(app: &mut VectorcraftApp, ui: &mut Ui) -> bool {
                 .clicked();
         // The select reports a pick of another symbol only.
         let replace = Field::new(tl!("Replace:"))
-            .show(ui, |ui, _| Select::new(tl!("Replace:"), Bind::given(shared.clone()), &entries).show(ui))
+            .show(ui, |ui, _| Select::new(tl!("Replace:"), Bind::given(shared.clone()), entries.as_slice()).show(ui))
             .inner
             .and_then(|out| out.events.committed().cloned());
         let reset = Button::new(tl!("Reset")).tooltip(tl!("Reset Transformation")).enabled(transformed).show(ui).clicked();
@@ -496,6 +531,7 @@ pub(crate) fn control_bar(app: &mut VectorcraftApp, ui: &mut Ui) -> bool {
 #[derive(MemoProps)]
 struct SymbolSource<'a> {
     uid: u64,
+    reverts: u64,
     revision: u64,
     #[memo_props(covered_by = "revision", reason = "a document version's symbols are fixed")]
     doc: &'a Document,
@@ -504,11 +540,17 @@ struct SymbolSource<'a> {
 }
 
 /// The panel's presets: a row per symbol of the document, in its order, each with its thumbnail.
-fn symbol_source(inputs: SymbolSource<'_>) -> PresetSource<'_, SymbolKey> {
+/// `in_place` says whether a symbol is renamed in its row.
+fn symbol_source(inputs: SymbolSource<'_>, in_place: bool) -> PresetSource<'_, SymbolKey> {
     let fns = PresetFns::<SymbolSource<'_>, SymbolKey>::new(|s, _| {
-        s.doc.symbols.iter().map(|sym| PresetRow::item(SymbolKey { doc: s.uid, name: sym.name.clone() }, sym.name.clone(), 0)).collect()
+        s.doc
+            .symbols
+            .iter()
+            .map(|sym| PresetRow::item(SymbolKey { doc: s.uid, reverts: s.reverts, name: sym.name.clone() }, sym.name.clone(), 0))
+            .collect()
     })
     .thumb(|s, cx, rect, info| paint_symbol(cx, rect, s.doc, s.keys, &info.key.name));
+    let fns = if in_place { fns.can_rename(|_, _| true) } else { fns.can_rename(|_, _| false) };
     PresetSource::new(inputs, fns)
 }
 
@@ -528,7 +570,7 @@ const AT_START: usize = 4;
 /// A click makes a symbol current and a double click edits it; a symbol drags out to the canvas,
 /// onto New Symbol (duplicated) or onto Delete Symbol. Art dragged off the canvas and dropped on the
 /// list becomes a symbol (Shift at the release keeps the art as ordinary art); dropped on a symbol
-/// with Alt it redefines that symbol in one undo step.
+/// with Alt it redefines that symbol in one undo step, and Alt+Shift also keeps the art.
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let Some((doc, revision, uid, reverts, has_sel)) =
         app.session.active().map(|st| (st.doc.clone(), st.revision, st.uid, st.reverts, !st.selection.is_empty()))
@@ -536,12 +578,16 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         return;
     };
     let keys = document_symbols(&doc, revision);
-    let sel = current(app);
-    let marked = marked(app);
+    let mut sel = current(app);
+    let mut marked = marked(app);
     let inst = has_instances_selected(app);
     let linked = linked_symbols(app);
-    let key = |name: &str| SymbolKey { doc: uid, name: name.to_string() };
-    let source = symbol_source(SymbolSource { uid, revision, doc: &doc, keys: &keys });
+    let key = |name: &str| SymbolKey { doc: uid, reverts, name: name.to_string() };
+    let (view, zoom) = app.ui.symbols_view.preset();
+    // A tile shows no name, so only the lists rename in place. Thumbnail View and the lists keep their own browser
+    // state, so a rename open in a row does not move into a tile.
+    let in_place = view == PresetView::List;
+    let source = symbol_source(SymbolSource { uid, reverts, revision, doc: &doc, keys: &keys }, in_place);
     // The symbols drawn selected: the ones Select All Unused picked, which further picks change,
     // else the current one.
     let (mut selection, select) = if marked.is_empty() {
@@ -549,11 +595,10 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     } else {
         (Selection::new(marked.iter().map(|name| key(name)).collect(), None, None), SelectMode::Multi)
     };
-    let (view, zoom) = app.ui.symbols_view.preset();
-    let browser_id = ui.make_persistent_id("symbols-browser");
+    let browser_id = ui.make_persistent_id(("symbols-browser", in_place));
     let list = PresetBrowser::<SymbolKey>::list_id(browser_id);
-    // A symbol dragged from this panel's list, of the document it shows.
-    let ours = move |drag: &ListDrag<SymbolKey>| drag.list == list && drag.grabbed.doc == uid;
+    // A symbol dragged from this panel's list, of the contents of the document it shows.
+    let ours = move |drag: &ListDrag<SymbolKey>| drag.list == list && (drag.grabbed.doc, drag.grabbed.reverts) == (uid, reverts);
     let svg = |name: &'static str| IconSpec::svg(IconId::new(name));
     let actions = [
         FooterAction::new(svg("library"), tl!(SymbolLibraries::MENU))
@@ -578,9 +623,14 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             // Art dropped anywhere on the list becomes a symbol; dropped on a symbol, the browser's
             // own target takes it.
             DropAction::<PanelDrag>::new(move |drag| art_of(drag, uid, reverts).is_some()).show(ui, |ui, _| {
+                // With no symbols the body says how to make one, as the other panels' empty states do.
+                if doc.symbols.is_empty() {
+                    super::empty_state(ui, "spray-can", tl!("No symbols in this document"), tl!("Select art and click New Symbol to make one."));
+                    return None;
+                }
                 let mut state = PresetState::new();
                 state.zoom = zoom;
-                PresetBrowser::new(tl!("Symbols"), Bind::bound(&mut state), &source)
+                let shown = PresetBrowser::new(tl!("Symbols"), Bind::bound(&mut state), &source)
                     .browser_id(browser_id)
                     .selection(Bind::given(selection.clone()))
                     .select(select)
@@ -591,14 +641,15 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                     .takes_drop(PresetDrop::new::<PanelDrag>(DropPlace::Onto, move |drag: &PanelDrag, _: &DropAt<SymbolKey>| {
                         art_of(drag, uid, reverts).is_some()
                     }))
-                    .empty(tl!("No symbols in this document"))
-                    .show(ui)
+                    .show(ui);
+                Some(shown)
             })
         });
     let taken = shown.settle(|_, list| {
         let dropped = list.output.dropped.take().map(|drag| (drag, list.output.mods));
-        (dropped, list.inner.take().map(|out| out.events).unwrap_or_default())
+        (dropped, list.inner.take().flatten().map(|out| out.events).unwrap_or_default())
     });
+    let renamed = if in_place { None } else { renamed_preset(ui, browser_id, &source) };
     let footer = footer.into_inner();
     if let Some(opener) = footer.as_ref().and_then(|out| out.responses.get(AT_LIBRARY)) {
         Menu::new(tl!(SymbolLibraries::MENU))
@@ -639,8 +690,25 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                         && redefines(&doc, ids)
                     {
                         // Redefine Symbol with the dropped art, which becomes an instance of it, in one
-                        // undo step. Alt art that cannot redefine changes nothing.
-                        run_reported(app, "symbol.update", json!({ "name": target.name, "ids": node_ids(ids) }));
+                        // undo step; Shift keeps the art as ordinary art, as the menu's Redefine Symbol
+                        // does. Alt art that cannot redefine changes nothing.
+                        let mut params = json!({ "name": target.name, "ids": node_ids(ids) });
+                        if mods.shift {
+                            params["keepArt"] = json!(true);
+                        }
+                        run_reported(app, "symbol.update", params);
+                    }
+                }
+                // A rename begun in another document, or before File › Revert, is not one of this list's symbols.
+                PresetEvent::Rename { key, text, .. } if (key.doc, key.reverts) == (uid, reverts) => {
+                    if let Some(name) = rename(app, &key.name, &text) {
+                        // The click elsewhere that ended the rename may press a footer button or change the selection.
+                        for target in marked.iter_mut().chain(&mut sel).filter(|target| **target == key.name) {
+                            target.clone_from(&name);
+                        }
+                        for held in selection.items.iter_mut().chain(&mut selection.lead).chain(&mut selection.anchor).filter(|held| **held == key) {
+                            held.name.clone_from(&name);
+                        }
                     }
                 }
                 PresetEvent::Menu { target, command, .. } => item_command(app, &target.name, &command),
@@ -648,10 +716,14 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             }
         }
     }
+    if let Some(key) = renamed {
+        run_reported(app, "ui.symbolOptions", json!({ "edit": true, "name": key.name }));
+    }
     let Some(out) = footer else { return };
     match &out.dropped {
         Some(dropped) => {
-            let Some(drag) = dropped.payload::<ListDrag<SymbolKey>>() else { return };
+            // A symbol of other contents, another document's or the ones File › Revert replaced, drops nothing.
+            let Some(drag) = dropped.payload::<ListDrag<SymbolKey>>().filter(|drag| ours(drag)) else { return };
             let name = &drag.grabbed.name;
             // A symbol deleted while it was dragged drops nothing.
             if !doc.symbols.iter().any(|s| s.name == *name) {
@@ -719,6 +791,32 @@ fn pick(app: &mut VectorcraftApp, name: &str) {
     }
 }
 
+/// Renames the symbol `from` to `to` and gives the name it has then; a symbol Select All Unused picked stays picked.
+fn rename(app: &mut VectorcraftApp, from: &str, to: &str) -> Option<String> {
+    let name = match app.run("symbol.options", json!({ "name": from, "newName": to })) {
+        Ok(out) => out["name"].as_str()?.to_string(),
+        Err(e) => {
+            app.status(e);
+            return None;
+        }
+    };
+    renamed(app, from, &name);
+    Some(name)
+}
+
+/// Keeps the symbol `from` of the active document among its picked symbols by its new name `to`, once it has been
+/// renamed.
+pub(crate) fn renamed(app: &mut VectorcraftApp, from: &str, to: &str) {
+    let uid = app.session.active().map(|st| st.uid);
+    let (of, picks) = &mut app.ui.symbol_picks;
+    // Picks of another document stay as they are.
+    if Some(*of) == uid {
+        for picked in picks.iter_mut().filter(|picked| *picked == from) {
+            *picked = to.to_string();
+        }
+    }
+}
+
 /// The parameters of a command fired with `mods` from the panel's menu or its New Symbol button:
 /// Shift keeps the art as ordinary art (`keepArt`) for New Symbol… (`ui.symbolOptions` for a new
 /// symbol), Redefine Symbol (`symbol.update`) and New Symbol with Alt (`symbol.new`). Other commands
@@ -761,39 +859,43 @@ fn menu_lines(app: &VectorcraftApp) -> Vec<MenuLine> {
     let picked = !marked(app).is_empty();
     let inst = instance_flags(app);
     let name = json!({ "name": sel });
-    let row = |id: &str, params: Value, enabled: bool| MenuLine::Command(CommandRef::with_params(id, params), CommandState::new().enabled(enabled));
+    // Each row is named here: several share a command (New Symbol… and Symbol Options…), and most take params that
+    // the catalog's rows do not list.
+    let row = |id: &str, params: Value, enabled: bool, label: &str| {
+        MenuLine::Command(CommandRef::with_params(id, params), CommandState::new().enabled(enabled).title(tl!(label)))
+    };
     let view = app.ui.symbols_view;
-    let views = View::ALL.iter().map(|&(v, _)| {
+    let views = View::ALL.iter().map(|&(v, label)| {
         let params = json!({ "panel": "symbols", "view": v });
-        MenuLine::Command(CommandRef::with_params("ui.panelView", params), CommandState::new().checked(view == v))
+        MenuLine::Command(CommandRef::with_params("ui.panelView", params), CommandState::new().checked(view == v).title(tl!(label)))
     });
     let mut lines = vec![
         // Shift on New Symbol… and Redefine Symbol keeps the selected art as ordinary art
         // ([`fired_params`]).
-        row("ui.symbolOptions", json!({}), has_sel),
-        row("symbol.update", name.clone(), has_sel && sel.is_some()),
-        row("symbol.duplicate", name.clone(), sel.is_some()),
+        row("ui.symbolOptions", json!({}), has_sel, "New Symbol…"),
+        row("symbol.update", name.clone(), has_sel && sel.is_some(), "Redefine Symbol"),
+        row("symbol.duplicate", name.clone(), sel.is_some(), "Duplicate Symbol"),
         // Asks first, as the panel's button does; the menu row has no Alt shortcut.
-        row(ROW_DELETE, Value::Null, sel.is_some() || picked),
-        row("ui.symbolOptions", json!({ "edit": true, "name": sel }), sel.is_some()),
+        row(ROW_DELETE, Value::Null, sel.is_some() || picked, "Delete Symbol"),
+        row("ui.symbolOptions", json!({ "edit": true, "name": sel }), sel.is_some(), "Symbol Options…"),
         // The selected instance's symbol, else the symbol selected in the panel.
-        row("symbol.edit", if inst.any { json!({}) } else { name.clone() }, inst.any || sel.is_some()),
-        row("symbol.place", name.clone(), sel.is_some()),
-        row("symbol.replace", name.clone(), inst.any && sel.is_some()),
-        row("symbol.breakLink", json!({}), inst.any),
-        row("symbol.instance.reset", json!({}), inst.changed),
-        row("symbol.instance.resetTransform", json!({}), inst.transformed),
-        row("symbol.selectInstances", name, sel.is_some()),
+        row("symbol.edit", if inst.any { json!({}) } else { name.clone() }, inst.any || sel.is_some(), "Edit Symbol"),
+        row("symbol.place", name.clone(), sel.is_some(), "Place Symbol Instance"),
+        row("symbol.replace", name.clone(), inst.any && sel.is_some(), "Replace Symbol"),
+        row("symbol.breakLink", json!({}), inst.any, "Break Link to Symbol"),
+        row("symbol.instance.reset", json!({}), inst.changed, "Reset Symbol Instance"),
+        row("symbol.instance.resetTransform", json!({}), inst.transformed, "Reset Transformation"),
+        row("symbol.selectInstances", name, sel.is_some(), "Select All Instances"),
         MenuLine::Separator,
         // Select All Unused (#4918): the symbols nothing places show selected, and Delete Symbol
         // deletes them all.
-        row(ROW_SELECT_UNUSED, Value::Null, symbols > 0),
+        row(ROW_SELECT_UNUSED, Value::Null, symbols > 0, "Select All Unused"),
         // The document's symbols in name order, as one undo step.
-        row("symbol.sortByName", json!({}), symbols > 1),
+        row("symbol.sortByName", json!({}), symbols > 1, "Sort by Name"),
         MenuLine::Separator,
     ];
     lines.extend(views);
-    lines.extend([MenuLine::Separator, MenuLine::Libraries, row(ROW_SAVE_LIBRARY, Value::Null, symbols > 0)]);
+    lines.extend([MenuLine::Separator, MenuLine::Libraries, row(ROW_SAVE_LIBRARY, Value::Null, symbols > 0, "Save Symbol Library…")]);
     lines
 }
 
@@ -886,7 +988,19 @@ fn marked(app: &VectorcraftApp) -> Vec<String> {
     if *of != st.uid {
         return vec![];
     }
-    picks.iter().filter(|m| st.doc.symbols.iter().any(|s| s.name == **m)).cloned().collect()
+    // A few names are often found near the start of the list, without allocating an index.
+    if picks.len() <= 8 {
+        return picks.iter().filter(|m| st.doc.symbols.iter().any(|s| s.name == **m)).cloned().collect();
+    }
+    // Index the picks rather than the document, and stop as soon as every picked name is found.
+    let mut missing: HashSet<&str> = picks.iter().map(String::as_str).collect();
+    for symbol in &st.doc.symbols {
+        missing.remove(symbol.name.as_str());
+        if missing.is_empty() {
+            return picks.clone();
+        }
+    }
+    picks.iter().filter(|name| !missing.contains(name.as_str())).cloned().collect()
 }
 
 /// Picks the symbols `names` of the active document, as Select All Unused does; none clears the
@@ -941,6 +1055,7 @@ impl LibraryKind for SymbolLibraries {
     /// Symbols need room to show their art.
     const VIEW: super::swatches::View = super::swatches::View::LargeThumb;
     type Lib = Arc<Vec<LibSymbol>>;
+    type Items = Vec<LibSymbol>;
     type Item = LibSymbol;
     type Thumbs = ();
 
@@ -950,6 +1065,13 @@ impl LibraryKind for SymbolLibraries {
     }
     fn get(app: &VectorcraftApp, id: &str) -> Option<(String, Self::Lib)> {
         let (info, lib) = symbollib::library(&app.session, id)?;
+        let panel = library_panel::panel_id(Self::KIND, id);
+        if let Some(shown) = library_panel::cached_library::<Self>(&panel)
+            && shown.len() == lib.len()
+            && shown.first().is_none_or(|symbol| Arc::ptr_eq(&symbol.lib, &lib))
+        {
+            return Some((info.name, shown));
+        }
         let shown = (0..lib.len()).map(|index| LibSymbol { lib: lib.clone(), index }).collect();
         Some((info.name, Arc::new(shown)))
     }
@@ -959,8 +1081,15 @@ impl LibraryKind for SymbolLibraries {
     fn path(app: &VectorcraftApp, id: &str) -> Option<String> {
         app.session.symbol_libraries.path(id).map(str::to_string)
     }
+    /// Compare the original library even if its wrapper was rebuilt.
+    fn same(a: &Self::Lib, b: &Self::Lib) -> bool {
+        a.len() == b.len() && a.first().zip(b.first()).is_none_or(|(a, b)| Arc::ptr_eq(&a.lib, &b.lib))
+    }
     fn rows<'a>(lib: &'a Self::Lib, _id: &str) -> Vec<Row<'a, LibSymbol>> {
-        lib.iter().map(|s| Row { name: s.name(), item: Some(s) }).collect()
+        lib.iter().enumerate().map(|(index, s)| Row { name: s.name(), item: Some((s, library_panel::ItemIndex::Flat(index))) }).collect()
+    }
+    fn item_at(items: &Self::Items, index: library_panel::ItemIndex) -> Option<&Self::Item> {
+        index.in_flat(items)
     }
     /// A built-in library's symbol in the UI language; a User Defined or loaded library's symbol as
     /// it is named.
@@ -974,7 +1103,7 @@ impl LibraryKind for SymbolLibraries {
         row.search_name = Some(s.name().to_string());
         row
     }
-    fn thumbs(_: &VectorcraftApp, _: &Self::Lib) {}
+    fn thumbs(_: &VectorcraftApp, _: &Self::Lib, _: &[library_panel::ItemIndex]) {}
     /// The symbol's art on white, as the Symbols panel shows it.
     fn thumb(_: &(), cx: &ContentPainterCx<'_>, rect: Rect, s: &LibSymbol) {
         paint_symbol(cx, rect, &s.lib.doc, &library_symbols(&s.lib), s.name());

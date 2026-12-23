@@ -1,18 +1,21 @@
 use super::{Affine, Arc, BezPath, BlendMode, Color, FillRule, GradientStop, HashMap, Node, PathData, Point, XNode, roxmltree};
+use craft_geom::path::{Anchor, AnchorKind, SubPath};
+use craft_geom::shapes::KAPPA;
 use craft_svg::tree::usvg;
-use vectorcraft_geom::path::{Anchor, AnchorKind, SubPath};
-use vectorcraft_geom::shapes::KAPPA;
 
 /// `n` with every object id (its descendants' and its mask art's too) zeroed, to compare art.
 pub(super) fn without_ids(n: &Node) -> Node {
     let mut n = n.clone();
+    n.resolve_blend_matches();
     n.id = vectorcraft_doc::NodeId(0);
     if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_deref_mut()) {
         m.art = Arc::new(without_ids(&m.art));
     }
-    for c in n.children_mut().into_iter().flatten() {
-        *c = Arc::new(without_ids(c));
-    }
+    n.remap_blend_child_ids(|n| {
+        for c in n.children_mut().into_iter().flatten() {
+            *c = Arc::new(without_ids(c));
+        }
+    });
     n
 }
 
@@ -80,7 +83,7 @@ pub(super) fn mask_flags(xml: &roxmltree::Document) -> HashMap<String, (bool, bo
 }
 
 /// Prefix of the ids [`prepass`] gives the elements it has to find again that have none.
-pub(super) const MADE_UP_ID: &str = "vectorcraft-id-";
+pub(crate) const MADE_UP_ID: &str = "vectorcraft-id-";
 
 /// Is `id` one [`prepass`] made up (not a name)?
 pub(super) fn made_up(id: &str) -> bool {
@@ -263,12 +266,12 @@ fn intersect_shapes(shapes: &[(BezPath, FillRule)], clips: &[(BezPath, FillRule)
         _ => {
             let paths: Vec<(PathData, FillRule)> = clips.iter().map(|(bp, r)| (PathData::from_bezpath(bp), *r)).collect();
             let refs: Vec<(&PathData, FillRule)> = paths.iter().map(|(p, r)| (p, *r)).collect();
-            (vectorcraft_pathops::unite_all(&refs), FillRule::NonZero)
+            (craft_pathops::unite_all(&refs), FillRule::NonZero)
         }
     };
     for (bp, r) in shapes {
         let child_data = PathData::from_bezpath(bp);
-        let inter = vectorcraft_pathops::boolean(&child_data, *r, &clip_data.0, clip_data.1, vectorcraft_pathops::BoolOp::Intersect);
+        let inter = craft_pathops::boolean(&child_data, *r, &clip_data.0, clip_data.1, craft_pathops::BoolOp::Intersect);
         if !inter.subpaths.is_empty() {
             out.push((inter.to_bezpath(), FillRule::NonZero));
         }
@@ -295,5 +298,66 @@ pub(super) fn rule(r: usvg::FillRule) -> FillRule {
     match r {
         usvg::FillRule::NonZero => FillRule::NonZero,
         usvg::FillRule::EvenOdd => FillRule::EvenOdd,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn without_ids_normalizes_stored_blend_matches() {
+        use vectorcraft_doc::{Appearance, BlendSpec, NodeId, NodeKind};
+
+        let art = |offset: u64| {
+            let children = [0_u64, 1]
+                .into_iter()
+                .map(|i| {
+                    let x = i as f64 * 20.0;
+                    let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(x, 0.0, x + 10.0, 10.0));
+                    let member = Arc::new(Node::path(NodeId(offset + 2 * i), path, Appearance::default_art()));
+                    Arc::new(Node::group(NodeId(offset + 2 * i + 1), vec![member]))
+                })
+                .collect::<Vec<_>>();
+            let mut spec = BlendSpec::default();
+            spec.matches = vectorcraft_doc::blend::blend_matches(&children, &spec);
+            assert!(!spec.matches[0].members.is_empty());
+            Node::new(NodeId(offset + 4), NodeKind::Blend { children, spec: Box::new(spec) })
+        };
+        let a = art(1);
+        let b = art(10);
+        assert_eq!(without_ids(&a), without_ids(&b));
+    }
+
+    /// Clip paths are shared, so children that each name the next one multiply at every level: ten
+    /// children on seven levels would take 10^7 reads unbounded. The paths read stay within ten (the
+    /// children of one clip path) per clip path read, and the clip still has shapes.
+    #[test]
+    fn clip_paths_whose_children_fan_out_are_read_a_bounded_number_of_times() {
+        let mut defs = String::from(r#"<clipPath id="c0"><rect width="10" height="10"/></clipPath>"#);
+        for n in 1..8 {
+            let kids = format!(r#"<rect width="10" height="10" clip-path="url(#c{})"/>"#, n - 1).repeat(10);
+            defs += &format!(r#"<clipPath id="c{n}">{kids}</clipPath>"#);
+        }
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><defs>{defs}</defs><rect width="20" height="20" clip-path="url(#c7)"/></svg>"#
+        );
+        let tree = usvg::Tree::from_str(&svg, &usvg::Options::default()).unwrap();
+        let cp = tree
+            .root()
+            .children()
+            .iter()
+            .find_map(|c| match c {
+                usvg::Node::Group(g) => g.clip_path(),
+                _ => None,
+            })
+            .unwrap();
+        let visits = std::cell::Cell::new(0usize);
+        let shapes = clip_shapes(cp, Affine::IDENTITY, &|_, _| {
+            visits.set(visits.get() + 1);
+            None
+        });
+        assert!(!shapes.is_empty());
+        assert!(visits.get() <= 10 * MAX_CLIP_READS, "{} paths read", visits.get());
     }
 }

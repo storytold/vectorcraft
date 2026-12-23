@@ -113,7 +113,7 @@ fn explicit_empty_and_named_rdf_subjects_cannot_be_merged() {
 fn packet_padding_requires_an_actual_wrapper_trailer() {
     let packet = r#"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:a="urn:test"><a:value><![CDATA[   <?xpacket end=]]></a:value></rdf:Description></rdf:RDF>"#;
     assert_eq!(xmp::pad_size(packet), 0);
-    assert!(xmp::pad_size(PACKET) > 0);
+    assert_eq!(xmp::pad_size(PACKET), 1);
     let prefixed = format!("<?xml version=\"1.0\"?>\n<!-- prolog -->\n{PACKET}");
     assert_eq!(xmp::pad_size(&prefixed), xmp::pad_size(PACKET));
     assert_eq!(xmp::pad_size(&format!("<?xpacket-note example?>{PACKET}")), xmp::pad_size(PACKET));
@@ -451,7 +451,8 @@ fn malformed_and_huge_packets_are_refused() {
         "<rdf:Description>".repeat(200),
         "</rdf:Description>".repeat(200)
     );
-    assert_eq!(xmp::parse(&deep, &mut Registry::default()), Err(XmpError::TooLarge));
+    let refused = crate::tests::with_stack(1 << 20, || xmp::parse(&deep, &mut Registry::default()).err());
+    assert_eq!(refused, Some(XmpError::TooLarge));
     let huge = "x".repeat(xmp::MAX_BYTES + 1);
     assert_eq!(xmp::parse(&huge, &mut Registry::default()), Err(XmpError::TooLarge));
     let r = realm().run("new ExternalObject('lib:AdobeXMPScript'); var s = 'xxxxxxxx'; while (s.length < 9000000) s += s; try { new XMPMeta(s); 'read' } catch (e) { e.name + ': ' + e.message }");

@@ -2,7 +2,8 @@
 //! and Show Diameter switch the center cross, the radius lines and the diameter label the tool
 //! shows while a circle is drawn; Color is the color of the cross and the lines; Anchors at
 //! Standard Positions off puts the circle's anchors at the points it was drawn through; Third
-//! Point by Dragging off places the second point with a click and the third with another. OK sets
+//! Point by Dragging off places the second point with a click and the third with another. Tangent
+//! to Start Path constrains a circle started on a path to touch it at the first point. OK sets
 //! them with `tool.setOption {tool: "circle", values}`; they last across tool switches and are
 //! saved with the preferences.
 
@@ -19,12 +20,13 @@ use crate::VectorcraftApp;
 pub const KIND: &str = "circleOptions";
 
 /// The options the dialog edits, in the order it shows its check boxes, with their labels.
-const SWITCHES: [(&str, &str); 5] = [
+const SWITCHES: [(&str, &str); 6] = [
     ("center", "Show Center"),
     ("radii", "Show Radii"),
     ("diameter", "Show Diameter"),
     ("standardAnchors", "Anchors at Standard Positions"),
     ("dragThird", "Third Point by Dragging"),
+    ("tangentToStartPath", "Tangent to Start Path"),
 ];
 
 /// The labels of [`COLORS`], in its order.
@@ -36,7 +38,9 @@ fn params() -> Vec<Param> {
     let colors = COLORS.iter().zip(COLOR_LABELS).map(|((name, _), label)| (name.to_string(), Label::from(tl!(label)))).collect();
     let mut rows: Vec<Param> = SWITCHES[..3].iter().map(switch).collect();
     rows.push(Param::new("color", tl!("Color:"), ParamKind::choice(colors, Some("blue".into()))));
-    rows.extend(SWITCHES[3..].iter().map(switch));
+    rows.extend(SWITCHES[3..5].iter().map(switch));
+    let (key, label) = SWITCHES[5];
+    rows.push(Param::new(key, tl!(label), ParamKind::bool(false)));
     rows
 }
 

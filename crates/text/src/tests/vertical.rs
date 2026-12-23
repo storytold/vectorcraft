@@ -1,9 +1,9 @@
 //! Vertical type (bundled fonts: `§` and `×` stand upright like CJK, letters lie on their side;
 //! Japanese text only with craft-fonts' faces, skipped without them).
 use crate::*;
+use craft_geom::PathData;
 use kurbo::Shape;
 use vectorcraft_doc::{AreaFit, CharStyle, Justify, TextKind, TextRun};
-use vectorcraft_geom::PathData;
 
 fn vertical(text: &str) -> TextObject {
     vertical_styled(text, CharStyle { size: 20.0, ..CharStyle::default() })
@@ -949,6 +949,118 @@ fn upright_glyphs_follow_the_fonts_vertical_metrics() {
     assert!((l.glyphs[1].origin.y - l.glyphs[0].origin.y - 20.0).abs() < 0.01);
 }
 
+/// At a variable font's instance, an upright glyph's cell follows the instance's vertical metrics:
+/// its advance down the column and its vertical origin move by their variation deltas, from `VVAR`
+/// (with `VORG`, or with top side bearing deltas, which add to the glyph's top at the instance when
+/// its outline moves too) or from the `gvar` deltas of its top and bottom phantom points.
+#[test]
+fn upright_glyphs_take_a_variable_instances_vertical_metrics() {
+    use crate::test_fonts::{
+        VARIABLE_LIGATURE_CARET_FAMILY, VARIED_VERTICAL_GLYPH, VARIED_VERTICAL_OUTLINE_RISE, VerticalVariations, varied_vertical_metrics_font,
+    };
+    // Weight 610 is 0.7 of the way to 700, where the advance changes by −200 and the origin by +100.
+    let axes = std::collections::BTreeMap::from([("wght".to_string(), 610.0)]);
+    let kinds =
+        [VerticalVariations::VvarOrigin, VerticalVariations::VvarSideBearing, VerticalVariations::VvarSideBearingOutline, VerticalVariations::Gvar];
+    for kind in kinds {
+        let db = FontDb::with_font_dirs(vec![]);
+        assert_eq!(db.add_font(varied_vertical_metrics_font(-200, 100, kind).expect("the test font builds")), 2, "Regular and Bold");
+        let regular = db.face(VARIABLE_LIGATURE_CARET_FAMILY, "Regular").expect("the test font is added");
+        let gid = regular.glyph_for(VARIED_VERTICAL_GLYPH);
+        let (advance, origin) = regular.vertical_glyph(gid).expect("the font has vertical metrics");
+        assert!((advance - 1000.0).abs() < 1e-9 && (origin - 880.0).abs() < 1.0, "{kind:?}: the default weight: {advance} {origin}");
+        let face = db.instance(&regular, &axes);
+        let rise = db.outline(&regular, gid).bounding_box().y0 - db.outline(&face, gid).bounding_box().y0;
+        let expected_rise =
+            if matches!(kind, VerticalVariations::VvarSideBearingOutline) { 0.7 * f64::from(VARIED_VERTICAL_OUTLINE_RISE) } else { 0.0 };
+        assert!((rise - expected_rise).abs() < 0.5, "{kind:?}: the outline's rise at 610: {rise}");
+        let (advance, origin) = face.vertical_glyph(gid).expect("the instance has vertical metrics");
+        assert!((advance - 860.0).abs() < 0.01, "{kind:?}: the advance down the column at 610: {advance}");
+        assert!((origin - 950.0).abs() < 1.0, "{kind:?}: the vertical origin at 610: {origin}");
+        let text: String = [VARIED_VERTICAL_GLYPH; 2].iter().collect();
+        let mut t = vertical(&text);
+        t.runs[0].style.font_family = VARIABLE_LIGATURE_CARET_FAMILY.into();
+        t.runs[0].style.standard_vertical_roman = true;
+        t.runs[0].style.font_axes = axes.clone();
+        let l = layout(&db, &t);
+        let step = l.glyphs[1].origin.y - l.glyphs[0].origin.y;
+        assert!((step - 17.2).abs() < 0.01, "{kind:?}: 0.86 em down the column at 20 pt: {step}");
+        // The glyph hangs from its vertical origin: its top is (the origin − its own top) below the
+        // top of its cell.
+        let top = db.outline(&face, gid).bounding_box().y0; // y-down: −yMax
+        let expected = l.glyphs[0].origin.y + (origin + top) / 1000.0 * 20.0;
+        assert!((ink(&l, 0).y0 - expected).abs() < 0.05, "{kind:?}: ink top {} against {expected}", ink(&l, 0).y0);
+    }
+}
+
+/// At a variable font's instance, a composite glyph whose metrics come from a component without
+/// variation data keeps its vertical origin where its phantom points leave it, though another
+/// component's outline moves up: the ink rises inside the cell instead of the cell moving with it.
+#[test]
+fn an_upright_composite_keeps_its_origin_when_only_a_components_outline_varies() {
+    use crate::test_fonts::{VARIABLE_LIGATURE_CARET_FAMILY, VerticalVariations, varied_vertical_metrics_font};
+    let axes = std::collections::BTreeMap::from([("wght".to_string(), 610.0)]);
+    let db = FontDb::with_font_dirs(vec![]);
+    let font = varied_vertical_metrics_font(0, 100, VerticalVariations::GvarComponent).expect("the test font builds");
+    assert_eq!(db.add_font(font), 2, "Regular and Bold");
+    let regular = db.face(VARIABLE_LIGATURE_CARET_FAMILY, "Regular").expect("the test font is added");
+    let gid = regular.glyph_for('i');
+    let face = db.instance(&regular, &axes);
+    let rise = db.outline(&regular, gid).bounding_box().y0 - db.outline(&face, gid).bounding_box().y0;
+    assert!((rise - 70.0).abs() < 0.5, "the dot rises 0.7 of 100 units at 610: {rise}");
+    let (advance, origin) = face.vertical_glyph(gid).expect("the instance has vertical metrics");
+    assert!((advance - 1000.0).abs() < 1e-9, "the advance down the column: {advance}");
+    assert!((origin - 880.0).abs() < 1.0, "the vertical origin stays at 0.88 em: {origin}");
+    let mut t = vertical("i");
+    t.runs[0].style.font_family = VARIABLE_LIGATURE_CARET_FAMILY.into();
+    t.runs[0].style.standard_vertical_roman = true;
+    t.runs[0].style.font_axes = axes;
+    let l = layout(&db, &t);
+    let top = db.outline(&face, gid).bounding_box().y0; // y-down: −yMax
+    let expected = l.glyphs[0].origin.y + (origin + top) / 1000.0 * 20.0;
+    assert!((ink(&l, 0).y0 - expected).abs() < 0.05, "ink top {} against {expected}", ink(&l, 0).y0);
+}
+
+/// At the instance of a variable font with `CFF2` outlines, whose upright glyphs have neither `VVAR`
+/// top side bearing deltas nor `gvar` phantom points, the vertical origin is the glyph's top at the
+/// instance plus its top side bearing, and the advance down the column takes `VVAR`'s advance delta
+/// when the font has one.
+#[test]
+fn an_upright_cff2_glyph_takes_its_origin_from_its_top_at_the_instance() {
+    use crate::test_fonts::{VARIABLE_LIGATURE_CARET_FAMILY, VARIED_VERTICAL_GLYPH, cff2_vertical_metrics_font};
+    // Weight 610 is 0.7 of the way to 700, where the advance changes by −200 and the glyph's top by +100.
+    let axes = std::collections::BTreeMap::from([("wght".to_string(), 610.0)]);
+    for vvar in [true, false] {
+        let db = FontDb::with_font_dirs(vec![]);
+        assert_eq!(db.add_font(cff2_vertical_metrics_font(-200, 100, vvar).expect("the test font builds")), 2, "Regular and Bold");
+        let regular = db.face(VARIABLE_LIGATURE_CARET_FAMILY, "Regular").expect("the test font is added");
+        let gid = regular.glyph_for(VARIED_VERTICAL_GLYPH);
+        let (advance, origin) = regular.vertical_glyph(gid).expect("the font has vertical metrics");
+        assert!((advance - 1000.0).abs() < 1e-9 && (origin - 880.0).abs() < 1.0, "VVAR {vvar}: the default weight: {advance} {origin}");
+        let face = db.instance(&regular, &axes);
+        let rise = db.outline(&regular, gid).bounding_box().y0 - db.outline(&face, gid).bounding_box().y0;
+        assert!((rise - 70.0).abs() < 0.5, "VVAR {vvar}: the top rises 0.7 of 100 units at 610: {rise}");
+        let (advance, origin) = face.vertical_glyph(gid).expect("the instance has vertical metrics");
+        // Without VVAR nothing changes the advance down the column.
+        let em = if vvar { 0.86 } else { 1.0 };
+        assert!((advance - em * 1000.0).abs() < 0.01, "VVAR {vvar}: the advance down the column at 610: {advance}");
+        assert!((origin - 950.0).abs() < 1.0, "VVAR {vvar}: the vertical origin at 610: {origin}");
+        let text: String = [VARIED_VERTICAL_GLYPH; 2].iter().collect();
+        let mut t = vertical(&text);
+        t.runs[0].style.font_family = VARIABLE_LIGATURE_CARET_FAMILY.into();
+        t.runs[0].style.standard_vertical_roman = true;
+        t.runs[0].style.font_axes = axes.clone();
+        let l = layout(&db, &t);
+        let step = l.glyphs[1].origin.y - l.glyphs[0].origin.y;
+        assert!((step - em * 20.0).abs() < 0.01, "VVAR {vvar}: {em} em down the column at 20 pt: {step}");
+        // The glyph hangs from its vertical origin: its top is (the origin − its own top) below the
+        // top of its cell.
+        let top = db.outline(&face, gid).bounding_box().y0; // y-down: −yMax
+        let expected = l.glyphs[0].origin.y + (origin + top) / 1000.0 * 20.0;
+        assert!((ink(&l, 0).y0 - expected).abs() < 0.05, "VVAR {vvar}: ink top {} against {expected}", ink(&l, 0).y0);
+    }
+}
+
 /// Mojikumi (JLREQ 3.1): with Line-end Punctuation Half Width, a closing mark ending a line is set
 /// half width, a closing mark followed by punctuation loses the space after it, and an opening
 /// bracket after another loses the space before it; vertical type the same way down the column.
@@ -1024,6 +1136,75 @@ fn mojikumi_spaces_japanese_from_latin_by_a_quarter_em() {
     let on = lay("第10回", Mojikumi::LineEndHalf, true);
     let off = lay("第10回", Mojikumi::None, true);
     assert!(on.glyphs.iter().zip(&off.glyphs).all(|(a, b)| (a.advance - b.advance).abs() < 0.01));
+}
+
+#[test]
+fn mojikumi_roman_spacing_uses_each_side_of_latin_text() {
+    let advances = |before, after, vertical| {
+        let style = CharStyle { size: 20.0, ..CharStyle::default() };
+        let mut text = TextObject::point(Point::ZERO, "雅A楽", style);
+        text.vertical = vertical;
+        text.para.mojikumi_before_roman = before;
+        text.para.mojikumi_after_roman = after;
+        layout(FontDb::global(), &text).glyphs.iter().map(|g| g.advance).collect::<Vec<_>>()
+    };
+    for vertical in [false, true] {
+        let unspaced = advances(None, None, vertical);
+        let spaced = advances(Some(100), Some(400), vertical);
+        assert_eq!(spaced.len(), 3);
+        assert_eq!(unspaced.len(), 3);
+        let extra: Vec<f64> = spaced.iter().zip(unspaced).map(|(a, b)| ((a - b) * 100.0).round() / 100.0).collect();
+        assert_eq!(extra, [2.0, 8.0, 0.0], "vertical={vertical}");
+    }
+}
+
+/// Spacing uses the Japanese glyph's em, including its size but no vertical-type scale.
+#[test]
+fn mojikumi_roman_spacing_keeps_the_vertical_em_unscaled() {
+    for vertical in [false, true] {
+        for h_scale in [50.0, 100.0, 150.0] {
+            for v_scale in [50.0, 100.0, 150.0] {
+                let advances = |before, after| {
+                    let mut t = TextObject::point(Point::ZERO, "雅A楽", CharStyle { size: 20.0, h_scale, v_scale, ..CharStyle::default() });
+                    t.vertical = vertical;
+                    t.para.mojikumi_before_roman = Some(before);
+                    t.para.mojikumi_after_roman = Some(after);
+                    layout(FontDb::global(), &t).glyphs.iter().map(|g| g.advance).collect::<Vec<_>>()
+                };
+                let baseline = advances(0, 0);
+                assert_eq!(baseline.len(), 3);
+                for (before, after) in [(500, 0), (0, 750), (500, 750)] {
+                    let spaced = advances(before, after);
+                    assert_eq!(spaced.len(), baseline.len());
+                    let em = if vertical { 20.0 } else { 20.0 * h_scale / 100.0 };
+                    for ((on, off), fraction) in spaced.iter().zip(&baseline).zip([f64::from(before) / 1000.0, f64::from(after) / 1000.0, 0.0]) {
+                        assert!((on - off - fraction * em).abs() < 1e-6, "vertical={vertical}, h={h_scale}, v={v_scale}: {on} {off}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn mojikumi_roman_overrides_leave_vertical_blocks_unchanged() {
+    for (block, manual) in [("10", false), ("AB", true)] {
+        let plain = CharStyle { size: 20.0, ..CharStyle::default() };
+        let mut t = vertical_styled("第", plain.clone());
+        t.runs.push(TextRun::new(block, CharStyle { tate_chu_yoko: manual, ..plain.clone() }));
+        t.runs.push(TextRun::new("回", plain));
+        let baseline = layout(FontDb::global(), &t);
+        assert_eq!(baseline.glyphs.len(), 4);
+        for (before, after) in [(Some(500), None), (None, Some(750)), (Some(500), Some(750))] {
+            t.para.mojikumi_before_roman = before;
+            t.para.mojikumi_after_roman = after;
+            let spaced = layout(FontDb::global(), &t);
+            assert_eq!(spaced.glyphs.len(), baseline.glyphs.len());
+            for (on, off) in spaced.glyphs.iter().zip(&baseline.glyphs) {
+                assert_eq!((on.advance, on.origin), (off.advance, off.origin));
+            }
+        }
+    }
 }
 
 /// Mojikumi applies to type holding Japanese punctuation or a Japanese letter; type without either
@@ -1438,6 +1619,7 @@ fn mojikumi_narrows_a_lines_first_word_when_looking_for_room() {
         t.para.kinsoku_type = KinsokuShoriType::PushOutOnly;
         let frame = if wrapped {
             t.wrap = vec![WrapShape {
+                member_ends: Vec::new(),
                 path: PathData::from_bezpath(&Rect::new(top, -10.0, 210.0, 40.0).to_path(0.1)),
                 wrap: TextWrap { offset: 0.0, invert: false },
             }];
@@ -1766,6 +1948,21 @@ fn proportional_metrics_kern_the_glyphs_they_respace() {
     };
     assert!(auto.iter().zip(&optical).all(|(a, b)| (a - b).abs() < 0.01), "vertical Optical uses font metrics: {auto:?} {optical:?}");
     assert!(lay(false, None).iter().all(|a| (a - 20.0).abs() < 0.01), "off: an em each, as before");
+}
+
+#[test]
+fn vertical_manual_kerning_on_the_last_two_letters_turns_off_their_pair() {
+    use crate::test_fonts::{PAIR_KERNING_FAMILY, pair_kerning_font};
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(pair_kerning_font().unwrap());
+    let positions = |manual: std::ops::Range<usize>| {
+        let mut t = vertical_styled("HAV", CharStyle { font_family: PAIR_KERNING_FAMILY.into(), size: 100.0, ..CharStyle::default() });
+        edit::style_range(&mut t.runs, manual.start, manual.end, |s| s.kerning = Some(0.0));
+        layout(&db, &t).glyphs.iter().map(|g| (g.advance, g.origin, g.xf.as_coeffs()[4], g.xf.as_coeffs()[5])).collect::<Vec<_>>()
+    };
+    let unkerned = positions(0..3);
+    assert_ne!(positions(0..0), unkerned, "the font kerns A-V");
+    assert_eq!(positions(1..3), unkerned, "manual kerning after the H turns off the A-V pair");
 }
 
 #[test]

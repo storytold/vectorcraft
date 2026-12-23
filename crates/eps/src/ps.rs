@@ -1,7 +1,7 @@
 //! PostScript writing primitives: numbers, strings, paths, the prolog's short operator names, and
 //! the data encodings images and embedded data use (ASCII85, run-length, Flate).
 
-use vectorcraft_geom::{BezPath, FillRule};
+use craft_geom::{BezPath, FillRule};
 
 pub(crate) use craft_ps::write::{
     LineCap, LineJoin, ShadingKind, bytes, deflate, inflate, matrix, num, push_image_array_ref, push_inline_image, push_line_style, push_num,
@@ -62,6 +62,18 @@ pub(crate) fn ascii85_decode_within(text: &str, max: usize) -> Option<Vec<u8>> {
     craft_eps::ascii85::decode(text.as_bytes(), max)
 }
 
+/// The first end (`~>`) of the ASCII85 data at the start of `data`: the range from its `~` to just
+/// past its `>`. White space in ASCII85 data is ignored (PLRM 3rd ed., §3.13, `ASCII85Decode`), and
+/// a writer that breaks lines may put some between the two characters. Data in comment lines ends
+/// as `import::lex::ascii85_end` finds.
+pub(crate) fn ascii85_end(data: &[u8]) -> Option<std::ops::Range<usize>> {
+    memchr::memchr_iter(b'~', data).find_map(|at| {
+        let rest = data.get(at + 1..)?;
+        let blanks = rest.iter().take_while(|b| b.is_ascii_whitespace()).count();
+        (rest.get(blanks) == Some(&b'>')).then_some(at..at + blanks + 2)
+    })
+}
+
 /// Run-length encoding (PackBits: what PostScript's `RunLengthDecode` reads), shared with TIFF.
 pub(crate) use vectorcraft_render::encode::tiff::packbits;
 
@@ -71,16 +83,16 @@ mod tests {
 
     #[test]
     fn shared_writer_preserves_vcdict_path_and_operands() {
-        let mut path = vectorcraft_geom::BezPath::new();
+        let mut path = craft_geom::BezPath::new();
         path.move_to((1.0, 2.0));
         path.line_to((3.0, 4.0));
         path.close_path();
         let mut output = String::new();
         super::push_path(&mut output, &path);
         assert_eq!(output, "1 2 m\n3 4 l\nh\n");
-        assert_eq!(super::matrix(vectorcraft_geom::Affine::IDENTITY), "[1 0 0 1 0 0]");
-        assert_eq!(super::fill_op(vectorcraft_geom::FillRule::EvenOdd), "f*\n");
-        assert_eq!(super::clip_op(vectorcraft_geom::FillRule::NonZero), "W\n");
+        assert_eq!(super::matrix(craft_geom::Affine::IDENTITY), "[1 0 0 1 0 0]");
+        assert_eq!(super::fill_op(craft_geom::FillRule::EvenOdd), "f*\n");
+        assert_eq!(super::clip_op(craft_geom::FillRule::NonZero), "W\n");
     }
 
     #[test]

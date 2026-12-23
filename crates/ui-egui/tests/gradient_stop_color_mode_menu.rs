@@ -2,10 +2,11 @@
 // Integration tests may unwrap and panic (AGENTS.md, Robustness).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use craft::behavior::OwnerClass;
 use craft::color_ui::ui::ColorPanelMode as Mode;
+use craft::theme::{AppSizes, SizeValue};
 use craft::ui::dialog::dialog_id;
 use craft::ui::runtime::env::WindowKey;
 use craft::ui::runtime::frame::take_output;
@@ -56,6 +57,7 @@ struct Scene {
     time: f64,
     freeform: bool,
     nodes: Vec<Node>,
+    sizes: Option<Arc<AppSizes>>,
 }
 
 impl Scene {
@@ -87,7 +89,7 @@ impl Scene {
         embed::install(&ctx, craft::ui::testing::install_spec(), &vectorcraft_ui_egui::ui_fonts()).unwrap();
         app.adopt_context(&ctx);
         ctx.enable_accesskit();
-        Self { app, ctx, size, time: 0.0, freeform, nodes: vec![] }
+        Self { app, ctx, size, time: 0.0, freeform, nodes: vec![], sizes: None }
     }
 
     fn frame(&mut self, events: Vec<Event>) {
@@ -102,7 +104,13 @@ impl Scene {
             ..Default::default()
         };
         self.app.raw_input(&self.ctx, &mut raw);
-        embed::before_input(&self.ctx, |out| self.app.frame_input(out));
+        embed::before_input(&self.ctx, |out| {
+            let mut input = self.app.frame_input(out);
+            if let Some(sizes) = &self.sizes {
+                input.root.sizes = Arc::clone(sizes);
+            }
+            input
+        });
         let mut output = self.ctx.run_ui(raw, |ui| {
             self.app.tick(ui.ctx());
             self.app.ui(ui);
@@ -267,6 +275,44 @@ impl Scene {
     }
 }
 
+/// The pointer drifting a few points while the second press of a double click on a stop's marker is held leaves the
+/// stop where it was, so the popover the double click opened stays open (#10560).
+#[test]
+fn gradient_stop_popover_stays_open_when_the_double_click_drifts() {
+    let _globals = GlobalState::new();
+    let mut scene = Scene::new(vec2(960.0, 720.0), false);
+    scene.idle(8);
+    let marker = scene.nodes.iter().filter(|n| n.label() == Some("Color stop 1 of 2")).find_map(Scene::node_rect).expect("the stop's marker");
+    let before = scene.snapshot();
+    let at = marker.center();
+    let button = |pos: Pos2, pressed: bool| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    scene.frame(vec![Event::PointerMoved(at)]);
+    for pressed in [true, false, true] {
+        scene.frame(vec![button(at, pressed)]);
+    }
+    assert!(scene.editor_open(), "the second press opens the popover");
+    let mut to = at;
+    for step in 1..=6 {
+        to = at + vec2(step as f32, 0.0);
+        scene.frame(vec![Event::PointerMoved(to)]);
+    }
+    scene.frame(vec![button(to, false)]);
+    scene.idle(3);
+    assert!(scene.editor_open(), "the popover stays open after the drift and the release");
+    assert_eq!(scene.snapshot(), before, "the drift moves no stop and records no undo step");
+    // A drag of its own, after the double click's time, moves the stop again.
+    scene.escape();
+    scene.idle(30);
+    scene.frame(vec![Event::PointerMoved(at)]);
+    scene.frame(vec![button(at, true)]);
+    for step in 1..=4 {
+        scene.frame(vec![Event::PointerMoved(at + vec2(15.0 * step as f32, 0.0))]);
+    }
+    scene.frame(vec![button(at + vec2(60.0, 0.0), false)]);
+    scene.idle(3);
+    assert!(scene.gradient().gradient.stops[0].offset > 0.0, "the next drag moves the stop");
+}
+
 #[test]
 fn gradient_stop_mode_baseline_shift_and_menu_are_display_only() {
     let _globals = GlobalState::new();
@@ -344,21 +390,36 @@ fn gradient_stop_mode_converts_only_selected_stop_and_unlinks_tint_with_one_undo
         assert_eq!(scene.gradient(), original);
         if !tint {
             // Hide Options is the existing compact mixer; its child menu can outgrow the editor.
+            // The editor is a pop-up, so the Color panel's own Hide Options leaves its size alone.
+            scene.idle(3);
+            let full = scene.popover().size();
             scene.app.run("ui.colorPanel", json!({"options": false})).unwrap();
+            scene.idle(3);
+            assert_eq!(scene.popover().size(), full);
+            scene.app.run("ui.colorPanel", json!({"popup": true, "options": false})).unwrap();
+            scene.idle(3);
+            assert!(scene.popover().height() < full.y, "the pop-ups' Hide Options makes it compact");
+            // Force the child to extend past its editor through the native menu's size token.
+            // Default menu rows can all fit inside the editor depending on the theme's spacing.
+            let mut sizes = (*vectorcraft_ui_egui::theme::app_sizes()).clone();
+            sizes.compact.insert("size.row.menu".into(), SizeValue::Number(44.0));
+            sizes.comfortable.insert("size.row.menu".into(), SizeValue::Number(44.0));
+            scene.sizes = Some(Arc::new(sizes));
             scene.idle(3);
             scene.open_mode("RGB Sliders");
             scene.assert_modes(Some("RGB Sliders"));
             let row = scene.mode_rows().into_iter().find(|(label, _, _)| label == "Web Color Sliders").unwrap().2;
             let parent = scene.popover();
-            // The row is picked by a click on its part outside the editor.
+            // Click the exposed part of the real child, outside its editor.
             let outside = [
-                pos2(row.right() - 1.0, row.center().y),
-                pos2(row.center().x, row.bottom() - 1.0),
-                pos2(row.left() + 1.0, row.center().y),
-                pos2(row.center().x, row.top() + 1.0),
+                pos2((row.right() + parent.right()) / 2.0, row.center().y),
+                pos2(row.center().x, (row.bottom() + parent.bottom()) / 2.0),
+                pos2((row.left() + parent.left()) / 2.0, row.center().y),
+                pos2(row.center().x, (row.top() + parent.top()) / 2.0),
+                row.center(),
             ]
             .into_iter()
-            .find(|point| !parent.contains(*point));
+            .find(|point| row.contains(*point) && !parent.contains(*point));
             let outside =
                 outside.unwrap_or_else(|| panic!("compact editor must expose a real child row outside itself: parent={parent:?}, row={row:?}"));
             scene.click(outside);

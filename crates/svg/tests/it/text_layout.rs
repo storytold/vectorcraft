@@ -5,9 +5,9 @@
 use craft_svg::tree::usvg;
 use std::sync::Arc;
 
+use craft_geom::{Affine, BezPath, PathData, Point, Rect, shapes};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{CharStyle, Document, Justify, Node, NodeKind, TextKind, TextObject, TextRun};
-use vectorcraft_geom::{Affine, BezPath, PathData, Point, Rect, shapes};
 use vectorcraft_svg::{ExportOptions, export};
 use vectorcraft_testkit::raster::{assert_similar, render_artboard};
 
@@ -36,6 +36,64 @@ fn area_doc_justified(runs: Vec<TextRun>, w: f64, justify: Justify, j: vectorcra
 
 fn run(text: &str, st: CharStyle) -> TextRun {
     TextRun { text: text.into(), style: st, inline: None }
+}
+
+#[test]
+fn run_decorations_do_not_spread_to_other_runs_after_empty_runs() {
+    assert_run_decorations(false);
+}
+
+#[test]
+fn path_run_decorations_do_not_spread_to_other_runs_after_empty_runs() {
+    assert_run_decorations(true);
+}
+
+fn assert_run_decorations(on_path: bool) {
+    for fewer_tspans in [false, true] {
+        for leading_empty in [false, true] {
+            for (first, second) in [
+                ((true, false), (false, false)),
+                ((false, true), (false, false)),
+                ((true, true), (true, false)),
+                ((false, false), (true, true)),
+                ((true, true), (true, true)),
+                ((false, false), (false, false)),
+            ] {
+                let decorated = |(underline, strikethrough)| CharStyle { underline, strikethrough, ..style(12.0) };
+                let mut t = TextObject::point(Point::new(20.0, 50.0), "", style(12.0));
+                t.runs.clear();
+                if leading_empty {
+                    t.runs.push(run("", style(12.0)));
+                }
+                t.runs.extend([run("Alpha", decorated(first)), run("Beta", decorated(second))]);
+                if on_path {
+                    let mut path = BezPath::new();
+                    path.move_to((20.0, 50.0));
+                    path.line_to((280.0, 50.0));
+                    t.kind = TextKind::OnPath { path: PathData::from_bezpath(&path), start: 0.0, end: None };
+                }
+                let mut d = Document::new(300.0, 200.0);
+                let n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+                d.insert(Some(d.layers[0].id), 0, n).unwrap();
+                let svg = export(&d, &ExportOptions { fewer_tspans, ..Default::default() });
+                let xml = usvg::roxmltree::Document::parse(&svg).unwrap();
+                for (content, (underline, strike)) in [("A", first), ("B", second)] {
+                    let text = xml
+                        .descendants()
+                        .find(|n| n.is_text() && n.text().is_some_and(|text| text.contains(content)))
+                        .unwrap_or_else(|| panic!("written live run containing {content}: {svg}"));
+                    // SVG decorations from any ancestor keep applying even when a descendant
+                    // sets text-decoration="none". Check the effective decoration of each run.
+                    for (token, expected) in [("underline", underline), ("line-through", strike)] {
+                        let present = text
+                            .ancestors()
+                            .any(|n| n.attribute("text-decoration").is_some_and(|value| value.split_whitespace().any(|part| part == token)));
+                        assert_eq!(present, expected, "{content} {token}, path={on_path}, fewer={fewer_tspans}, empty={leading_empty}: {svg}");
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// The `<tspan …>` start tags.
@@ -251,6 +309,45 @@ fn feature_values_write_their_number() {
     assert_eq!(tags.len(), 2, "{svg}");
     assert!(tags[1].contains("font-feature-settings:&quot;salt&quot; 2, &quot;liga&quot; 0, &quot;ss01&quot; 1, &quot;swsh&quot; 12"), "{}", tags[1]);
     assert!(!tags[1].contains("salt=x") && !tags[0].contains("salt"), "{svg}");
+}
+
+/// Identically styled runs retain their own language, even when SVG export uses fewer spans.
+#[test]
+fn live_text_keeps_run_languages() {
+    let tagged = [("ગુજરાતી ", "gu"), ("हिन्दी ", "hi"), ("English ", "en-GB"), ("other ", "x-unknown")];
+    let mut runs: Vec<_> = tagged.iter().map(|&(text, language)| run(text, CharStyle { language: Some(language.into()), ..style(12.0) })).collect();
+    runs.push(run("default", style(12.0)));
+    let plain: String = runs.iter().map(|r| r.text.as_str()).collect();
+
+    let area = area_doc(runs.clone(), 280.0, Justify::Left);
+    let mut path = BezPath::new();
+    path.move_to((20.0, 100.0));
+    path.line_to((280.0, 100.0));
+    let mut text = TextObject::point(Point::ZERO, "", style(12.0));
+    text.runs = runs;
+    text.kind = TextKind::OnPath { path: PathData::from_bezpath(&path), start: 0.0, end: None };
+    let mut on_path = Document::new(300.0, 200.0);
+    let node = Node::new(on_path.alloc_id(), NodeKind::Text(Box::new(text)));
+    on_path.insert(Some(on_path.layers[0].id), 0, node).unwrap();
+
+    for (doc, on_path) in [(&area, false), (&on_path, true)] {
+        for fewer_tspans in [false, true] {
+            let svg = export(doc, &ExportOptions { fewer_tspans, ..Default::default() });
+            let xml = usvg::roxmltree::Document::parse(&svg).unwrap();
+            let text = xml.descendants().find(|n| n.has_tag_name(if on_path { "textPath" } else { "text" })).unwrap();
+            let mut contents = String::new();
+            let mut languages = Vec::new();
+            for node in text.descendants().filter(|n| n.is_text()) {
+                let value = node.text().unwrap();
+                contents.push_str(value);
+                if let Some(tag) = node.ancestors().find_map(|n| n.attribute(("http://www.w3.org/XML/1998/namespace", "lang"))) {
+                    languages.push((value, tag));
+                }
+            }
+            assert_eq!(contents, plain, "{svg}");
+            assert_eq!(languages, tagged, "{svg}");
+        }
+    }
 }
 
 /// Character Direction: live text writes each run set Left to Right as a bidi embedding

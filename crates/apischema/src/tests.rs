@@ -467,8 +467,9 @@ fn keys_requirements_nulls_and_defaults() {
     let e = s.validate(&json!({"centre": [0, 0]})).unwrap_err();
     assert_eq!((e.path.as_str(), e.problem), ("centre", Problem::Unknown { keys: vec!["name", "center", "rotation"] }));
     assert_eq!(s.validate(&json!({})).unwrap_err(), ParamError { path: "center".into(), problem: Problem::Missing });
-    // Null counts as omitted only where the schema says so.
-    assert_eq!(s.validate(&json!({"center": [1, 2], "name": null, "rotation": 15})).unwrap(), None);
+    // Null counts as omitted only where the schema says so, and is then left out, so the command
+    // reads the value as omitted too.
+    assert_eq!(s.validate(&json!({"center": [1, 2], "name": null, "rotation": 15})).unwrap(), Some(json!({"center": [1, 2], "rotation": 15})));
     assert_eq!(s.validate(&json!({"center": [1, 2], "rotation": null})).unwrap_err().path, "rotation");
     // An omitted value with a default gets it; one with a note is left to the command.
     assert_eq!(s.validate(&json!({"center": [1, 2]})).unwrap(), Some(json!({"center": [1, 2], "rotation": 0})));

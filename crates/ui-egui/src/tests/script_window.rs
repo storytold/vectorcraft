@@ -291,6 +291,27 @@ fn quitting_while_a_handler_runs_keeps_the_events_still_queued() {
 }
 
 #[test]
+fn a_question_open_over_the_dialog_keeps_its_queued_click_until_it_is_answered() {
+    let mut app = app();
+    start(&mut app, &format!("{DRAW} {FORM} vc.log(w.show());"));
+    assert!(until_window(&mut app));
+    with_window(&app, |d| d.queue(&UiEvent::Click(3))).unwrap();
+    crate::dialogs::script_run::ask_to_close(&mut app);
+    assert!(is_open::<CloseQuestion>(&app));
+    for _ in 0..3 {
+        pump(&mut app);
+        script_runs::poll(&mut app);
+    }
+    assert!(matches!(queued(&app).as_slice(), [Queued::Click(_)]), "the click waits under the question");
+    assert!(app.session.script_window().is_some(), "the run still waits at the dialog");
+    cancel_close_question(&mut app);
+    assert!(until_window(&mut app), "the dialog shows again");
+    step(&mut app, Vec::new());
+    assert!(!until_window(&mut app), "the queued click on OK closes the dialog");
+    assert_eq!(log(&app), json!([1]));
+}
+
+#[test]
 fn a_click_from_ui_dialog_confirm_gives_the_typed_text_first() {
     let mut app = app();
     start(&mut app, &format!("{FORM} vc.log([w.show(), name.text]);"));
@@ -500,6 +521,125 @@ fn until_growth(app: &mut VectorcraftApp) {
         script_runs::poll(app);
     }
     panic!("the run did not ask about its growth");
+}
+
+#[test]
+fn a_run_waiting_at_its_dialog_asks_for_no_frames() {
+    let mut app = app();
+    start(&mut app, &format!("{FORM} vc.log(w.show());"));
+    assert!(until_window(&mut app));
+    let ctx = app.ui_ctx.clone().unwrap();
+    let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0)));
+    let mut delay = std::time::Duration::ZERO;
+    for _ in 0..5 {
+        let out = crate::testing::part_frame(&mut app, &ctx, egui::RawInput { screen_rect, ..Default::default() }, |app, ui| app.tick(ui.ctx()));
+        delay = out.viewport_output.get(&egui::ViewportId::ROOT).map_or(std::time::Duration::MAX, |v| v.repaint_delay);
+        if delay == std::time::Duration::MAX {
+            break;
+        }
+    }
+    assert_eq!(delay, std::time::Duration::MAX, "the app idles until the person answers");
+    assert!(app.session.script_window().is_some(), "the run still waits at its dialog");
+}
+
+#[test]
+fn a_control_request_while_a_run_waits_at_its_dialog_asks_for_the_next_frame() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut app = app().with_control(rx);
+    start(&mut app, &format!("{FORM} vc.log(w.show());"));
+    assert!(until_window(&mut app));
+    let ctx = app.ui_ctx.clone().unwrap();
+    let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0)));
+    let drain = |app: &mut VectorcraftApp| {
+        let out = crate::testing::part_frame(app, &ctx, egui::RawInput { screen_rect, ..Default::default() }, |app, ui| app.run_control(ui.ctx()));
+        out.viewport_output.get(&egui::ViewportId::ROOT).map_or(std::time::Duration::MAX, |v| v.repaint_delay)
+    };
+    // A new context asks for a frame or two of its own first.
+    let mut settled = false;
+    for _ in 0..10 {
+        if !drain(&mut app).is_zero() {
+            settled = true;
+            break;
+        }
+    }
+    assert!(settled, "nothing asks for a frame while the run waits");
+    // What MCP's `answer_dialog` sends, which a later pass gives the run.
+    let (req, _reply) = ControlRequest::new("ui.dialog.confirm", json!({}));
+    tx.send(req).unwrap();
+    let delay = drain(&mut app);
+    assert!(delay.is_zero(), "the answer is taken in the next frame: {delay:?}");
+}
+
+#[test]
+fn a_pass_that_gives_the_dialog_s_queued_event_asks_for_the_next_frame() {
+    let mut app = app();
+    start(&mut app, &format!("{FORM} vc.log(w.show());"));
+    assert!(until_window(&mut app));
+    let ctx = app.ui_ctx.clone().unwrap();
+    let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0)));
+    // One pass of the frame's pump, which gives the run the dialog's next queued event.
+    let pass = |app: &mut VectorcraftApp| {
+        let out = crate::testing::part_frame(app, &ctx, egui::RawInput { screen_rect, ..Default::default() }, |app, _| script_window::pump(app));
+        out.viewport_output.get(&egui::ViewportId::ROOT).map_or(std::time::Duration::MAX, |v| v.repaint_delay)
+    };
+    let mut settled = false;
+    for _ in 0..40 {
+        if !pass(&mut app).is_zero() {
+            settled = true;
+            break;
+        }
+    }
+    assert!(settled, "the pump stops asking for the very next frame while nothing waits in the dialog");
+    // A click on Bold that waited in line behind a typed text.
+    with_window(&app, |d| d.queue(&UiEvent::Click(2))).unwrap();
+    assert!(pass(&mut app).is_zero(), "the run the click let go on asks for its next slice");
+    assert!(app.session.script_window().is_none(), "the run took the click and has not waited again yet");
+}
+
+#[test]
+fn a_queued_list_choice_is_not_given_after_a_handler_changed_the_list() {
+    let mut app = app();
+    start(
+        &mut app,
+        "var w = new Window('dialog'); var l = w.add('listbox', undefined, ['a', 'b']); var swap = w.add('button', undefined, 'Swap'); \
+        w.add('button', undefined, 'OK'); swap.onClick = function () { l.removeAll(); l.add('item', 'x'); l.add('item', 'y'); }; \
+        vc.log([w.show(), String(l.selection)]);",
+    );
+    assert!(until_window(&mut app));
+    // A click on Swap, then a choice in the list as it was before Swap's handler ran, both given
+    // in one frame. Swap puts back items with other texts.
+    with_window(&app, |d| {
+        d.queue(&UiEvent::Click(2));
+        d.queue(&UiEvent::Change(1, UiValue::Index(Some(1))));
+    })
+    .unwrap();
+    step(&mut app, Vec::new());
+    assert!(until_window(&mut app), "the script takes the click and waits again");
+    assert_eq!(app.session.script_window().unwrap().nodes[1].items, ["x", "y"]);
+    step(&mut app, Vec::new());
+    assert!(queued(&app).is_empty(), "the choice left the line");
+    assert!(until_window(&mut app));
+    give(&mut app, json!({"event": "click", "control": "OK"})).unwrap();
+    assert!(!until_window(&mut app));
+    assert_eq!(log(&app), json!([[1, "null"]]), "the choice for the old items was not given");
+}
+
+#[test]
+fn a_queued_list_choice_is_given_while_its_list_is_unchanged() {
+    let mut app = app();
+    start(
+        &mut app,
+        "var w = new Window('dialog'); var l = w.add('listbox', undefined, ['a', 'b']); w.add('button', undefined, 'OK'); \
+        vc.log([w.show(), String(l.selection)]);",
+    );
+    assert!(until_window(&mut app));
+    with_window(&app, |d| d.queue(&UiEvent::Change(1, UiValue::Index(Some(1))))).unwrap();
+    step(&mut app, Vec::new());
+    assert!(queued(&app).is_empty(), "the choice left the line");
+    assert!(until_window(&mut app), "the script takes the choice and waits again");
+    give(&mut app, json!({"event": "click", "control": "OK"})).unwrap();
+    assert!(!until_window(&mut app));
+    assert_eq!(log(&app), json!([[1, "b"]]), "the choice for the same items was given");
 }
 
 #[test]
@@ -713,6 +853,9 @@ fn ui_dialog_set_with_an_action_gives_the_event() {
     let fields = json!({"fields": [{"field": "event", "value": "change"}, {"field": "control", "value": "name"}, {"field": "value", "value": "Ann"}], "action": "confirm"});
     let r = run(&mut app, "ui.dialog.set", fields);
     assert_eq!(r["ok"], true, "{r}");
+    // A set with an `action` replies `{dialog, result}`: the dialog as the set left it, and the answer's result.
+    assert!(r["result"]["dialog"]["fields"].is_object(), "{r}");
+    assert!(r["result"].get("result").is_some(), "{r}");
     assert!(until_window(&mut app));
     let r = run(&mut app, "ui.dialog.set", json!({"field": "title", "value": "x"}));
     assert_eq!(r["ok"], false, "the title is read only: {r}");
@@ -738,7 +881,7 @@ fn an_unnamed_edit_field_is_called_by_the_static_text_before_it() {
     );
     assert!(until_window(&mut app));
     let w = app.session.script_window().unwrap();
-    let name = |i: usize| script_window::screen_reader_name(&w.nodes[i], script_window::prompt_of(&w, i));
+    let name = |i: usize| script_window::screen_reader_name(&w.nodes[i], &script_window::prompt_of(&w, i));
     assert_eq!(name(3), "Width:", "the static text before it in its group");
     assert_eq!(name(4), "height", "the name the script gave it");
     assert_eq!(name(5), "Text", "the control before it is no static text, and the script gave it no name");
@@ -981,6 +1124,13 @@ fn ui_dialog_requests_on_the_script_dialog_are_checked_as_on_other_dialogs() {
     assert_eq!(r["ok"], false, "{r}");
     let r = run(&mut app, "ui.dialog.set", json!({"dialog": id, "action": "confirm"}));
     assert_eq!(r["ok"], false, "{r}");
+    // Cancel waits for that answer too.
+    let r = run(&mut app, "ui.dialog.cancel", json!({"dialog": id}));
+    assert_eq!(r["ok"], false, "{r}");
+    let r = run(&mut app, "ui.dialog.set", json!({"dialog": id, "action": "cancel"}));
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(queued(&app).is_empty(), "the refused cancels queued nothing");
+    assert!(is_open::<CloseQuestion>(&app), "the question stays open");
     assert!(app.session.script_window().is_some(), "the script still waits at its dialog");
     cancel_close_question(&mut app);
     let r = run(&mut app, "ui.dialog.confirm", json!({}));
@@ -1132,4 +1282,219 @@ fn a_queued_text_the_script_refuses_goes_back_in_its_field() {
     give(&mut app, json!({"event": "click", "control": "OK"})).unwrap();
     assert!(!until_window(&mut app));
     assert_eq!(log(&app), json!([[1, "first"]]));
+}
+
+/// While a dialog over the ScriptUI dialog closes with the app's accepted answer at the next pass, a cancel, a confirm
+/// and a set with an `action` are refused: the script gets no event, and the dialog over it keeps that answer. A set
+/// without an `action` still sets the fields. Each request goes to a run of its own.
+#[test]
+fn an_accepted_dialog_over_it_holds_back_its_answers() {
+    use craft::ui::dialog::HeldOk;
+    use craft::ui::patterns::form_dialogs::{DialogFields, HostedParamDialog, ParamDialog};
+
+    let click = json!([{"field": "event", "value": "click"}, {"field": "control", "value": "OK"}]);
+    let mut wrong = Vec::new();
+    for (method, params, answers) in [
+        ("ui.dialog.cancel", json!({}), true),
+        ("ui.dialog.set", json!({"fields": [], "action": "cancel"}), true),
+        ("ui.dialog.confirm", json!({}), true),
+        ("ui.dialog.set", json!({"fields": click, "action": "confirm"}), true),
+        ("ui.dialog.set", json!({"fields": click}), false),
+    ] {
+        let mut app = app();
+        start(&mut app, &format!("{FORM} vc.log([w.show(), name.text]);"));
+        assert!(until_window(&mut app));
+        let ctx = app.ui_ctx.clone().unwrap();
+        let parent = open_id(&app, KIND);
+        let over = HostedParamDialog::new(&ctx, "over", DialogFields::new(), |_| ParamDialog::new("over", "Over", vec![]));
+        let options = crate::dialogs::host::HeldOptions { parent: Some(parent), cancel: None };
+        let over = crate::dialogs::host::open_held_with(&mut app, over, |_, _| Ok(()), options).expect("the dialog over it opens");
+        assert!(!with_host(&app, |h, c| h.confirm_by_id(c, over)).unwrap(), "OK waits for the app's answer");
+        for _ in 0..2 {
+            crate::dialogs::host::pump(&mut app, &ctx);
+        }
+        assert_eq!(with_host(&app, |h, _| h.held_state(over)).unwrap(), Some(HeldOk::Accepted), "the app accepted the OK");
+
+        let (req, _) = ControlRequest::new(method, params.clone());
+        let Reply::Done(r) = crate::control::handle(&mut app, &ctx, &req) else { panic!("{method}: not done") };
+        let kept = with_host(&app, |h, _| h.held_state(over)).flatten() == Some(HeldOk::Accepted);
+        let refused = r["error"].as_str().is_some_and(|e| e.contains("accepted answer"));
+        let staged = with_window(&app, |d| {
+            let fields = d.json_fields().unwrap();
+            [fields["event"].clone(), fields["control"].clone()]
+        });
+        let as_expected = if answers { refused } else { r["ok"] == true && staged == Some([json!("click"), json!("OK")]) };
+        if !as_expected || !kept || !queued(&app).is_empty() || app.session.script_window().is_none() {
+            wrong.push(format!("{method} {params}: {r}, the dialog over it keeps its answer: {kept}"));
+        }
+    }
+    assert!(wrong.is_empty(), "not as expected while a dialog over it closes: {wrong:#?}");
+}
+
+#[test]
+fn a_button_its_on_draw_paints_without_its_own_look_is_still_read_and_clicked() {
+    let mut app = app();
+    start(
+        &mut app,
+        "var w = new Window('dialog'); var b = w.add('button', undefined, 'Paint'); b.size = [80, 24]; \
+         b.onDraw = function () { var g = this.graphics; g.rectPath(0, 0); g.fillPath(g.newBrush(g.BrushType.SOLID_COLOR, [0, 0.5, 0])); \
+           g.drawString('Paint', g.newPen(g.PenType.SOLID_COLOR, [1, 1, 1]), 4, 4); }; \
+         b.onClick = function () { w.close(7); }; vc.log(w.show());",
+    );
+    assert!(until_window(&mut app));
+    step(&mut app, Vec::new());
+    access_nodes(&mut app);
+    let nodes = access_nodes(&mut app);
+    let found = nodes.iter().map(|(_, n)| n).find(|n| n.role() == egui::accesskit::Role::Button && n.label() == Some("Paint"));
+    let b = found.and_then(egui::accesskit::Node::bounds).expect("screen readers read the painted button as a button");
+    let at = egui::pos2((b.x0 + b.x1) as f32 * 0.5, (b.y0 + b.y1) as f32 * 0.5);
+    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    step(&mut app, vec![egui::Event::PointerMoved(at)]);
+    step(&mut app, vec![button(true)]);
+    step(&mut app, vec![button(false)]);
+    assert!(!until_window(&mut app), "the click reached the button's handler, which closed the dialog");
+    assert_eq!(log(&app), json!([7]));
+}
+
+#[test]
+fn a_painted_button_without_text_is_read_by_its_name() {
+    let mut app = app();
+    start(
+        &mut app,
+        "var w = new Window('dialog'); var b = w.add('button', undefined, '', {name: 'Swatch'}); b.size = [24, 24]; \
+         b.onDraw = function () { var g = this.graphics; g.rectPath(0, 0); g.fillPath(g.newBrush(g.BrushType.SOLID_COLOR, [1, 0, 0])); }; \
+         vc.log(w.show());",
+    );
+    assert!(until_window(&mut app));
+    step(&mut app, Vec::new());
+    let nodes = access_nodes(&mut app);
+    assert!(
+        nodes.iter().any(|(_, n)| n.role() == egui::accesskit::Role::Button && n.label() == Some("Swatch")),
+        "screen readers read the painted button by the name the script gave it"
+    );
+}
+
+#[test]
+fn a_button_its_on_draw_paints_without_its_own_look_is_clicked_by_the_space_bar_and_enter() {
+    for k in [egui::Key::Space, egui::Key::Enter] {
+        let mut app = app();
+        start(
+            &mut app,
+            "var w = new Window('dialog'); var b = w.add('button', undefined, 'Paint'); b.size = [80, 24]; w.add('button', undefined, 'OK'); \
+             b.onDraw = function () { var g = this.graphics; g.rectPath(0, 0); g.fillPath(g.newBrush(g.BrushType.SOLID_COLOR, [0, 0.5, 0])); }; \
+             b.onClick = function () { w.close(7); }; vc.log(w.show());",
+        );
+        assert!(until_window(&mut app));
+        step(&mut app, Vec::new());
+        focus_painted(&mut app);
+        step(&mut app, vec![key(k)]);
+        assert!(!until_window(&mut app), "{k:?} clicked the button, whose handler closed the dialog");
+        assert_eq!(log(&app), json!([7]), "{k:?} clicked the focused button, not the default one");
+    }
+}
+
+/// Moves the keyboard focus with Tab to the button named "Paint".
+fn focus_painted(app: &mut VectorcraftApp) {
+    let focused = |app: &VectorcraftApp| {
+        let ctx = app.ui_ctx.clone().unwrap();
+        ctx.enable_accesskit();
+        let dialogs = app.dialogs().unwrap();
+        let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0)));
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect, ..Default::default() }, |ui| dialogs.with(|host| host.run(ui)));
+        out.textures_delta.clear();
+        out.platform_output
+            .accesskit_update
+            .is_some_and(|u| u.nodes.iter().any(|(id, n)| *id == u.focus && n.role() == egui::accesskit::Role::Button && n.label() == Some("Paint")))
+    };
+    for _ in 0..4 {
+        if focused(app) {
+            break;
+        }
+        step(app, vec![key(egui::Key::Tab)]);
+    }
+    assert!(focused(app), "Tab reaches the painted button");
+}
+
+/// The fill colors of the meshes and rectangles, and the texts, one pass of the dialog host paints.
+fn painted(app: &VectorcraftApp) -> (Vec<egui::Color32>, Vec<String>) {
+    fn walk(shape: &egui::Shape, out: &mut (Vec<egui::Color32>, Vec<String>)) {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, out)),
+            egui::Shape::Mesh(mesh) => out.0.extend(mesh.vertices.iter().map(|v| v.color)),
+            egui::Shape::Rect(rect) => out.0.push(rect.fill),
+            egui::Shape::Text(text) => out.1.push(text.galley.text().to_string()),
+            _ => {}
+        }
+    }
+    let ctx = app.ui_ctx.clone().unwrap();
+    let dialogs = app.dialogs().unwrap();
+    let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0)));
+    let mut out = ctx.run_ui(egui::RawInput { screen_rect, ..Default::default() }, |ui| dialogs.with(|host| host.run(ui)));
+    out.textures_delta.clear();
+    let mut found = (Vec::new(), Vec::new());
+    out.shapes.iter().for_each(|c| walk(&c.shape, &mut found));
+    found
+}
+
+fn painted_fills(app: &VectorcraftApp) -> Vec<egui::Color32> {
+    painted(app).0
+}
+
+#[test]
+fn a_button_s_solid_background_fills_its_face() {
+    let mut app = app();
+    start(
+        &mut app,
+        "var w = new Window('dialog'); var b = w.add('button', undefined, 'Tinted'); var g = b.graphics; \
+         g.backgroundColor = g.newBrush(g.BrushType.SOLID_COLOR, [1, 0, 1]); w.show();",
+    );
+    assert!(until_window(&mut app));
+    step(&mut app, Vec::new());
+    let fills = painted_fills(&app);
+    let magenta = egui::Color32::from_rgb(255, 0, 255);
+    assert!(fills.contains(&magenta), "the face is painted in the brush's color: {fills:?}");
+}
+
+#[test]
+fn a_static_text_its_on_draw_paints_without_its_own_look_shows_only_the_drawing_and_is_still_read() {
+    let mut app = app();
+    start(
+        &mut app,
+        "var w = new Window('dialog'); var t = w.add('statictext', undefined, 'Caption'); t.size = [80, 24]; \
+         t.onDraw = function () { var g = this.graphics; g.drawString('Drawn', g.newPen(g.PenType.SOLID_COLOR, [0, 0, 0]), 0, 0); }; \
+         w.add('edittext', undefined, 'x'); \
+         var s = w.add('statictext', undefined, 'Unseen'); s.onDraw = function () { var g = this.graphics; g.rectPath(0, 0, 4, 4); \
+         g.fillPath(g.newBrush(g.BrushType.SOLID_COLOR, [0, 0, 0])); }; w.add('edittext', undefined, 'y'); w.show();",
+    );
+    assert!(until_window(&mut app));
+    step(&mut app, Vec::new());
+    let texts = painted(&app).1;
+    assert!(texts.iter().any(|t| t.contains("Drawn")), "the drawing is painted: {texts:?}");
+    assert!(!texts.iter().any(|t| t.contains("Caption")), "the static text's own look is not painted: {texts:?}");
+    let nodes = access_nodes(&mut app);
+    let read = |n: &egui::accesskit::Node| n.label() == Some("Drawn") || n.value() == Some("Drawn");
+    let found: Vec<String> = nodes.iter().map(|(_, n)| format!("{:?} {:?} {:?}", n.role(), n.label(), n.value())).collect();
+    assert!(nodes.iter().any(|(_, n)| n.role() == egui::accesskit::Role::Label && read(n)), "screen readers read the text it shows: {found:?}");
+    let w = app.session.script_window().unwrap();
+    let prompt = script_window::prompt_of(&w, 2);
+    assert_eq!(script_window::screen_reader_name(&w.nodes[2], &prompt), "Drawn", "the field after it is named by the text it shows");
+    let prompt = script_window::prompt_of(&w, 4);
+    assert_eq!(script_window::screen_reader_name(&w.nodes[4], &prompt), "Text", "a static text that draws no string names nothing");
+}
+
+#[test]
+fn the_dialog_paints_its_own_background_and_on_draw_drawing() {
+    let mut app = app();
+    start(
+        &mut app,
+        "var w = new Window('dialog'); w.add('statictext', undefined, 'Hi'); var g = w.graphics; \
+         g.backgroundColor = g.newBrush(g.BrushType.SOLID_COLOR, [0, 1, 0]); \
+         w.onDraw = function () { var d = this.graphics; d.rectPath(0, 0, 20, 20); d.fillPath(d.newBrush(d.BrushType.SOLID_COLOR, [1, 0, 1])); }; \
+         w.show();",
+    );
+    assert!(until_window(&mut app));
+    step(&mut app, Vec::new());
+    let fills = painted_fills(&app);
+    assert!(fills.contains(&egui::Color32::from_rgb(0, 255, 0)), "the dialog's background brush is painted");
+    assert!(fills.contains(&egui::Color32::from_rgb(255, 0, 255)), "the dialog's onDraw drawing is painted");
 }

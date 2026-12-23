@@ -2,10 +2,10 @@ use std::collections::BTreeSet;
 
 use craft::behavior::CanvasView;
 use craft::ui::primitives::textures::{CachedTexture, TextureState};
+use craft_geom::{Point, Rect};
 use egui::{Color32, Pos2, Shape, pos2, vec2};
 use serde_json::json;
 use vectorcraft_engine::Session;
-use vectorcraft_geom::{Point, Rect};
 
 use super::*;
 use crate::menus::{Node, enabled};
@@ -38,20 +38,12 @@ fn frame(app: &mut VectorcraftApp, ctx: &egui::Context, events: Vec<egui::Event>
 
 /// [`frame`] on a window `size` points large.
 fn frame_in(app: &mut VectorcraftApp, ctx: &egui::Context, events: Vec<egui::Event>, size: egui::Vec2) -> Vec<Shape> {
-    fn flat(s: Shape, out: &mut Vec<Shape>) {
-        match s {
-            Shape::Vec(v) => v.into_iter().for_each(|s| flat(s, out)),
-            s => out.push(s),
-        }
-    }
     let raw =
         egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, size)), max_texture_side: Some(8192), events, ..Default::default() };
     let mut out = ctx.run_ui(raw, |ui| app.canvas_area(ui));
     // A pane's picture is uploaded once, maybe in this frame: [`wait_ready`] finds it later.
     note_uploads(&mut out.textures_delta);
-    let mut shapes = vec![];
-    out.shapes.into_iter().for_each(|c| flat(c.shape, &mut shapes));
-    shapes
+    crate::tests_labels::flat_painted_shapes(&out.shapes)
 }
 
 /// A texture's picture: its pixels and size.
@@ -415,10 +407,11 @@ fn tile_shows_a_pane_for_each_document_fitted_to_it() {
     frame(&mut app, &ctx, vec![]);
     let (docs, rects) = panes(&app);
     assert_eq!(docs, [0, 1, 2]);
-    // Three documents: two columns and two rows, the lower-right cell empty.
-    assert_eq!(rects[0].top(), rects[1].top());
-    assert_eq!(rects[0].left(), rects[2].left());
-    assert!(rects[2].top() > rects[0].top());
+    // Three documents: two columns and two rows filled column by column, the lower-right cell empty.
+    assert_eq!(rects[0].left(), rects[1].left());
+    assert!(rects[1].top() > rects[0].top());
+    assert_eq!(rects[0].top(), rects[2].top());
+    assert!(rects[2].left() > rects[0].left());
     let canvas = app.canvas_view().unwrap().rect;
     // The scroll bars are drawn inside the canvas (cv.S2), which fills its half-wide pane.
     assert!(rects[2].contains_rect(canvas) && canvas.width() <= tabbed.width() / 2.0, "the current document's pane is the canvas: {canvas:?}");
@@ -627,15 +620,10 @@ fn art_carried_through_a_tab_drops_into_a_third_documents_pane() {
     // A tab's title starts with its document's name (an inactive tab shows the name alone).
     let names: Vec<String> = app.session.documents().iter().map(|d| d.title()).collect();
     let titles = |out: egui::FullOutput| -> Vec<egui::Rect> {
-        let mut t: Vec<_> = out
-            .shapes
-            .iter()
-            .filter_map(|s| match &s.shape {
-                Shape::Text(t) if names.iter().any(|n| t.galley.text().starts_with(n.as_str())) => {
-                    Some(egui::Rect::from_min_size(t.pos, t.galley.size()))
-                }
-                _ => None,
-            })
+        let mut t: Vec<_> = crate::tests_labels::text_shapes(&out)
+            .into_iter()
+            .filter(|(t, _)| names.iter().any(|n| t.galley.text().starts_with(n.as_str())))
+            .map(|(t, transform)| transform * egui::Rect::from_min_size(t.pos, t.galley.size()))
             .collect();
         t.sort_by(|a, b| a.left().total_cmp(&b.left()));
         t
@@ -1002,14 +990,15 @@ fn other_panes_draw_through_their_documents_profiles() {
     let fills = |out: &egui::FullOutput, rgb: [u8; 3]| {
         fn any(s: &Shape, f: &dyn Fn(Color32) -> bool) -> bool {
             match s {
-                Shape::Vec(v) => v.iter().any(|s| any(s, f)),
                 Shape::Path(p) => f(p.fill),
                 Shape::Rect(r) => f(r.fill),
                 Shape::Mesh(m) if m.texture_id == egui::TextureId::default() => m.vertices.iter().any(|v| f(v.color)),
                 _ => false,
             }
         }
-        out.shapes.iter().any(|c| any(&c.shape, &|c: Color32| c.a() == 255 && near([c.r(), c.g(), c.b()], rgb)))
+        crate::tests_labels::painted_shapes(&out.shapes)
+            .into_iter()
+            .any(|(s, ..)| any(s, &|c: Color32| c.a() == 255 && near([c.r(), c.g(), c.b()], rgb)))
     };
     let ctx = crate::testing::ui_context();
     let raw = || egui::RawInput {

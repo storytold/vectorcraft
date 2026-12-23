@@ -21,20 +21,11 @@ fn app() -> VectorcraftApp {
 
 /// One frame of `draw` with `events`; the texts it painted.
 fn frame(ctx: &egui::Context, events: Vec<Event>, time: f64, mut draw: impl FnMut(&mut egui::Ui)) -> Vec<String> {
-    fn texts(s: &egui::Shape, out: &mut Vec<String>) {
-        match s {
-            egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
-            egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
-            _ => {}
-        }
-    }
     let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0)));
     let input = egui::RawInput { events, time: Some(time), screen_rect, ..Default::default() };
     let mut out = ctx.run_ui(input, &mut draw);
     out.textures_delta.clear();
-    let mut v = vec![];
-    out.shapes.iter().for_each(|c| texts(&c.shape, &mut v));
-    v
+    crate::tests_labels::text_shapes(&out).into_iter().map(|(t, _)| t.galley.text().to_string()).collect()
 }
 
 fn undo_len(app: &VectorcraftApp) -> usize {
@@ -68,7 +59,7 @@ fn clicking_a_library_symbol_adds_it_to_the_documents_symbols_in_one_step() {
     // List rows give the natural size.
     let lib = SymbolLibraries::get(&app, "basic-shapes").unwrap().1;
     let rows = SymbolLibraries::rows(&lib, "basic-shapes");
-    let arrow = rows.iter().find(|r| r.name == "Arrow").and_then(|r| r.item).unwrap();
+    let (arrow, _) = rows.iter().find(|r| r.name == "Arrow").and_then(|r| r.item).unwrap();
     assert_eq!(SymbolLibraries::describe(arrow), "48 × 32 pt");
     assert!(app.run("window.symbolLibrary", json!({"library": "nope"})).is_err());
     app.run("window.symbolLibrary", json!({"library": null})).unwrap();
@@ -93,6 +84,20 @@ fn the_window_menu_and_the_symbols_panel_open_symbol_libraries() {
             json!("weather-icons"),
             json!("nature-icons"),
             json!("media-controls"),
+            json!("currency-tokens"),
+            json!("world-props"),
+            json!("party-roles"),
+            json!("loot-chests"),
+            json!("resource-nodes"),
+            json!("quest-marks"),
+            json!("status-pips"),
+            json!("vehicle-icons"),
+            json!("dialogue-ui"),
+            json!("crafting-stations"),
+            json!("arrow-marks"),
+            json!("ui-badges"),
+            json!("hazard-signs"),
+            json!("tool-icons"),
         ]
     );
     let has = |cmd: &str| entries.iter().find(|e| under(e) && e.command.as_deref() == Some(cmd)).map(|e| e.enabled);

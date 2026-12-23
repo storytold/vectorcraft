@@ -1,9 +1,9 @@
 //! Direct Selection picks several direction handles and drags them together (`path.moveHandles`).
 
+use craft_geom::{Anchor, AnchorKind, Point};
 use serde_json::{Value, json};
-use vectorcraft_doc::NodeId;
+use vectorcraft_doc::{NodeId, NodeKind};
 use vectorcraft_engine::{Session, ViewInfo};
-use vectorcraft_geom::{Anchor, AnchorKind, Point};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
 
 fn view() -> ViewInfo {
@@ -119,6 +119,78 @@ fn picked_handles_stay_picked_after_they_are_dragged() {
     near(anchor(&s, id, 2).h_in, Point::new(310.0, 170.0));
 }
 
+/// With two handles picked, Cmd/Ctrl held before the press on one of them drags that handle alone
+/// and mirrors its opposite handle; the other picked handle stays where it is.
+#[test]
+fn a_cmd_drag_of_one_of_two_picked_handles_mirrors_its_opposite_handle() {
+    let (mut s, id) = session();
+    click(&mut s, Point::new(180.0, 100.0), Mods::default());
+    click(&mut s, Point::new(300.0, 140.0), shift());
+    let cmd = Mods { cmd: true, ..Mods::default() };
+    drag(&mut s, Point::new(180.0, 100.0), Point::new(180.0, 160.0), cmd);
+    assert_eq!(s.tool_id(), "directSelection");
+    let a = anchor(&s, id, 1);
+    near(a.h_out, Point::new(180.0, 160.0));
+    near(a.h_in, Point::new(20.0, 40.0));
+    assert_eq!(a.kind, AnchorKind::Smooth);
+    near(anchor(&s, id, 2).h_in, Point::new(300.0, 140.0));
+}
+
+/// Both handles stay picked after a Cmd/Ctrl drag of one of them: a drag of the other without
+/// Cmd/Ctrl then moves both.
+#[test]
+fn picked_handles_stay_picked_after_a_cmd_drag_of_one_of_them() {
+    let (mut s, id) = session();
+    click(&mut s, Point::new(180.0, 100.0), Mods::default());
+    click(&mut s, Point::new(300.0, 140.0), shift());
+    let cmd = Mods { cmd: true, ..Mods::default() };
+    drag(&mut s, Point::new(180.0, 100.0), Point::new(180.0, 160.0), cmd);
+    drag(&mut s, Point::new(300.0, 140.0), Point::new(310.0, 140.0), Mods::default());
+    near(anchor(&s, id, 1).h_out, Point::new(190.0, 160.0));
+    near(anchor(&s, id, 2).h_in, Point::new(310.0, 140.0));
+}
+
+/// Both handles stay picked after a Cmd/Ctrl+Shift drag of one of them, and after Escape during
+/// one.
+#[test]
+fn picked_handles_stay_picked_after_a_cmd_shift_drag_of_one_of_them() {
+    for escape in [false, true] {
+        let (mut s, id) = session();
+        click(&mut s, Point::new(180.0, 100.0), Mods::default());
+        click(&mut s, Point::new(300.0, 140.0), shift());
+        let cmd_shift = Mods { cmd: true, shift: true, ..Mods::default() };
+        pointer(&mut s, PointerKind::Down, Point::new(180.0, 100.0), cmd_shift);
+        pointer(&mut s, PointerKind::Drag, Point::new(220.0, 100.0), cmd_shift);
+        if escape {
+            s.tool_key(ToolKey::Escape, Mods::default(), view()).unwrap();
+        }
+        pointer(&mut s, PointerKind::Up, Point::new(220.0, 100.0), cmd_shift);
+        let x = if escape { 180.0 } else { 220.0 };
+        near(anchor(&s, id, 1).h_out, Point::new(x, 100.0));
+        drag(&mut s, Point::new(300.0, 140.0), Point::new(310.0, 140.0), Mods::default());
+        near(anchor(&s, id, 1).h_out, Point::new(x + 10.0, 100.0));
+        near(anchor(&s, id, 2).h_in, Point::new(310.0, 140.0));
+    }
+}
+
+/// Escape during a Cmd/Ctrl drag of one of two picked handles puts the handle back and leaves both
+/// picked.
+#[test]
+fn escape_during_a_cmd_drag_of_a_picked_handle_keeps_both_picked() {
+    let (mut s, id) = session();
+    click(&mut s, Point::new(180.0, 100.0), Mods::default());
+    click(&mut s, Point::new(300.0, 140.0), shift());
+    let cmd = Mods { cmd: true, ..Mods::default() };
+    pointer(&mut s, PointerKind::Down, Point::new(180.0, 100.0), cmd);
+    pointer(&mut s, PointerKind::Drag, Point::new(180.0, 160.0), cmd);
+    s.tool_key(ToolKey::Escape, Mods::default(), view()).unwrap();
+    pointer(&mut s, PointerKind::Up, Point::new(180.0, 160.0), cmd);
+    near(anchor(&s, id, 1).h_out, Point::new(180.0, 100.0));
+    drag(&mut s, Point::new(300.0, 140.0), Point::new(310.0, 140.0), Mods::default());
+    near(anchor(&s, id, 1).h_out, Point::new(190.0, 100.0));
+    near(anchor(&s, id, 2).h_in, Point::new(310.0, 140.0));
+}
+
 /// A Shift-click on a picked handle takes it away, and Escape lets every picked handle go: a drag
 /// then moves only the handle pressed.
 #[test]
@@ -190,4 +262,23 @@ fn move_handles_checks_its_params() {
     s.execute("path.moveHandles", &json!({"handles": [h(2, "in"), h(2, "in")], "dx": 5, "dy": 0})).unwrap();
     near(anchor(&s, id, 2).h_in, Point::new(305.0, 140.0));
     assert_eq!(undo_len(&s), undo + 1);
+}
+
+/// A move by nothing that makes one path's smooth anchor a corner leaves a listed handle of a live
+/// rectangle, which needs no change, alone: the rectangle stays live.
+#[test]
+fn a_move_by_nothing_leaves_a_live_shape_that_needs_no_change_live() {
+    let (mut s, id) = session();
+    let rect = s.execute("shape.rectangle", &json!({"x": 500, "y": 400, "width": 100, "height": 60})).unwrap();
+    let rect = NodeId(rect["id"].as_u64().unwrap());
+    let live = |s: &Session| matches!(&s.doc().unwrap().doc.node(rect).unwrap().kind, NodeKind::Path { live: Some(_), .. });
+    assert!(live(&s), "shape.rectangle makes a live rectangle");
+    let handles = json!([
+        {"id": id.0, "anchor": 1, "which": "in"},
+        {"id": id.0, "anchor": 1, "which": "out"},
+        {"id": rect.0, "anchor": 0, "which": "out"}
+    ]);
+    s.execute("path.moveHandles", &json!({"handles": handles, "dx": 0, "dy": 0})).unwrap();
+    assert_eq!(anchor(&s, id, 1).kind, AnchorKind::Corner, "both handles listed make the smooth anchor a corner");
+    assert!(live(&s), "the rectangle's listed handle needed no change, so the rectangle stays live");
 }

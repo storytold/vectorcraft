@@ -99,6 +99,36 @@ fn a_layer_id_collects_the_art_under_it_including_sublayers() {
     assert_eq!(assets(&mut s).last().unwrap()["nodes"], json!([a, b]));
 }
 
+/// `collects_art` answers whether `assets.add` finds art under a layer: not for ruler guides and empty sublayers, yes
+/// for a path made into a guide.
+#[test]
+fn collects_art_matches_what_assets_add_finds_under_a_layer() {
+    let mut s = session();
+    let layer = run(&mut s, "layer.new", json!({"name": "Guides"}))["id"].as_u64().unwrap();
+    run(&mut s, "guide.add", json!({"vertical": true, "pos": 50}));
+    run(&mut s, "layer.newSublayer", json!({}));
+    let doc = |s: &Session| s.doc().unwrap().doc.clone();
+    assert!(doc(&s).node(NodeId(layer)).unwrap().children().unwrap().iter().any(|c| c.is_ruler_guide()), "the guide is in the layer");
+    assert!(!crate::cmd::collects_art(&doc(&s), NodeId(layer)));
+    assert!(s.execute("assets.add", &json!({"ids": [layer]})).is_err());
+    run(&mut s, "layer.setCurrent", json!({"id": layer}));
+    rect(&mut s, 10.0, 10.0, 20.0, 20.0);
+    run(&mut s, "view.guides.make", json!({}));
+    assert!(crate::cmd::collects_art(&doc(&s), NodeId(layer)));
+    assert_eq!(run(&mut s, "assets.add", json!({"ids": [layer]}))["added"], 1);
+
+    // A ruler guide itself, and an id that names nothing, have nothing to collect; art in a sublayer does.
+    let guide = doc(&s).ruler_guides()[0].id.expect("the guide is a node");
+    assert!(!crate::cmd::collects_art(&doc(&s), guide));
+    assert!(!crate::cmd::collects_art(&doc(&s), NodeId(u64::MAX)));
+    let sub = run(&mut s, "layer.newSublayer", json!({}))["id"].as_u64().unwrap();
+    assert!(!crate::cmd::collects_art(&doc(&s), NodeId(sub)), "an empty sublayer");
+    run(&mut s, "layer.setCurrent", json!({"id": sub}));
+    let art = rect(&mut s, 40.0, 40.0, 10.0, 10.0);
+    assert!(crate::cmd::collects_art(&doc(&s), NodeId(art)));
+    assert!(crate::cmd::collects_art(&doc(&s), NodeId(sub)));
+}
+
 #[test]
 fn deleting_the_object_prunes_it_and_undo_brings_it_back() {
     let mut s = session();

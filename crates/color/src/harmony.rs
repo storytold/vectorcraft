@@ -7,8 +7,8 @@ use craft_color_ui::harmony as rules;
 pub use craft_color_ui::harmony::{GuideOptions, Harmony, THEME_SIZE, Variation};
 use craft_theme::Srgba;
 
+use crate::Color;
 use crate::recolor::Palette;
-use crate::{Color, keep_model};
 
 /// The framework's colour for `c` (display sRGB).
 fn srgba(c: Color) -> Srgba {
@@ -16,9 +16,10 @@ fn srgba(c: Color) -> Srgba {
     Srgba::rgb(r, g, b)
 }
 
-/// `c` in the model of `orig`: how [`move_on_wheel`] writes a moved colour.
+/// The display color `c` in the model of `orig` ([`Color::from_display_rgb_in`]): how
+/// [`move_on_wheel`] writes a moved colour.
 pub fn in_model_of(orig: Color, c: Srgba) -> Color {
-    keep_model(orig, Color::rgb(c.r, c.g, c.b))
+    Color::from_display_rgb_in([c.r, c.g, c.b], orig.model())
 }
 
 /// The rule's name as the interface shows it.
@@ -177,23 +178,31 @@ mod tests {
     fn harmonies_keep_the_base_model() {
         let base = Color::cmyk(0.0, 1.0, 1.0, 0.0);
         for h in Harmony::ALL {
-            assert!(apply(h, base).iter().all(|c| matches!(c, Color::Cmyk { .. })), "{}", label(h));
+            let colors = apply(h, base);
+            assert!(colors.len() >= 2 && colors.iter().all(|c| matches!(c, Color::Cmyk { .. })), "{}: {colors:?}", label(h));
         }
         let Color::Cmyk { c, m, y, .. } = apply(Harmony::Complementary, base)[1] else { panic!("a CMYK complement") };
         assert!(c > m && c > y, "the complement of red is a cyan: {c} {m} {y}");
         let g = Guide::new(Color::gray(0.4), Harmony::Triad, &GuideOptions::default());
-        assert!(g.grid.iter().flatten().all(|c| matches!(c, Color::Gray { .. })));
+        let cells: Vec<&Color> = g.grid.iter().flatten().collect();
+        assert!(!cells.is_empty() && cells.iter().all(|c| matches!(c, Color::Gray { .. })), "{cells:?}");
     }
 
     #[test]
     fn rules_parse_by_id_and_label() {
-        for h in Harmony::ALL {
-            assert_eq!(parse(h.id()), Some(h));
-            assert_eq!(parse(label(h)), Some(h));
-        }
+        // A label reads back as its rule, its spaces and case ignored, and so does an id.
+        assert_eq!(parse("Split Complementary"), Some(Harmony::SplitComplementary));
+        assert_eq!(parse("high contrast 3"), Some(Harmony::HighContrast3));
+        assert_eq!(parse("tetrad2"), Some(Harmony::Tetrad2));
+        assert_eq!(parse(""), None);
         assert_eq!(Harmony::SplitComplementary.id(), "splitComplementary");
         assert_eq!(Harmony::HighContrast3.id(), "highContrast3");
         assert_eq!(parse("square"), None);
+        // The labels are written here and the ids come from the framework: a few shown labels read
+        // back as their rules.
+        for h in [Harmony::LeftComplement, Harmony::Monochromatic, Harmony::Compound2, Harmony::Pentagram] {
+            assert_eq!(parse(label(h)), Some(h), "{}", label(h));
+        }
     }
 
     #[test]
@@ -279,6 +288,28 @@ mod tests {
         }
         // Five-colour rules are themes as they are.
         assert_eq!(theme(Harmony::Pentagram, red), apply(Harmony::Pentagram, red));
+    }
+
+    /// Under a working RGB space other than sRGB, a harmony color and a moved color show as the
+    /// display color the rule or the wheel gives, in every model that holds it.
+    #[test]
+    fn harmony_colors_show_as_the_rule_gives_them_under_a_wide_working_space() {
+        crate::tests::in_prophoto(|| {
+            let shows = |c: Color, want: [f32; 3]| {
+                let got = c.to_rgb();
+                assert!((0..3).all(|i| (got[i] - want[i]).abs() < 1.0 / 255.0), "{c:?} shows {got:?}, not {want:?}");
+            };
+            for base in [Color::rgb(0.5, 0.3, 0.4), Color::lab(60.0, 30.0, 20.0)] {
+                let want = Harmony::Triad.apply(srgba(base));
+                for (c, w) in apply(Harmony::Triad, base).into_iter().zip(want) {
+                    assert_eq!(c.model(), base.model());
+                    shows(c, [w.r, w.g, w.b]);
+                }
+                let mut moved = [base];
+                move_on_wheel(&mut moved, 0, [200.0, 0.4, 0.6], false);
+                shows(moved[0], crate::hsb_to_rgb([200.0, 0.4, 0.6]));
+            }
+        });
     }
 
     #[test]

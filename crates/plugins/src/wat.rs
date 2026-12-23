@@ -82,6 +82,18 @@ pub fn with_field(module: &str, field: &str) -> Option<String> {
 /// A `vc_run` body returning the input unchanged.
 pub const ECHO: &str = "(i64.or (i64.shl (i64.extend_i32_u (local.get $il)) (i64.const 32)) (i64.extend_i32_u (local.get $in)))";
 
+/// A plug-in that reacts to events ([`crate::events`]): `manifest` (JSON that lists `events`), the
+/// module fields `imports` before the others, a `vc_event` whose body is `handler` (parameters
+/// `$ep $el`, result i32) and a `vc_run` that returns its input.
+pub fn reacting(manifest: &str, imports: &str, handler: &str) -> String {
+    let extra = format!(r#"{imports} (func (export "vc_event") (param $ep i32) (param $el i32) (result i32) {handler})"#);
+    module(manifest, ECHO, &extra, 1)
+}
+
+/// A `vc_event` body that writes the event it is given as an information log line (with
+/// [`HOST_IMPORTS`]) and returns 0.
+pub const LOG_EVENT: &str = "(drop (call $vc_log (i32.const 2) (local.get $ep) (local.get $el))) (i32.const 0)";
+
 /// A plug-in that always returns `output` (whatever it is given).
 pub fn returning(manifest: &str, output: &str) -> String {
     then_returning(manifest, "", output)
@@ -99,6 +111,71 @@ pub fn with_imports(manifest: &str, imports: &str, first: &str, output: &str) ->
     let run = format!("{first} (i64.or (i64.shl (i64.const {}) (i64.const 32)) (i64.const {OUTPUT_AT}))", output.len());
     let extra = format!(r#"{imports} (data (i32.const {OUTPUT_AT}) "{}")"#, string(output));
     module(manifest, &run, &extra, (OUTPUT_AT + output.len()).div_ceil(0x1_0000) as u32 + 1)
+}
+
+/// A tool plug-in ([`crate::tool`]) that answers an event of each type named in `answers` with the
+/// output beside it. An event with an empty output, or of a type not listed, makes it stop with an
+/// error.
+pub fn tool(manifest: &str, answers: &[(&str, &str)]) -> String {
+    let mut at = OUTPUT_AT;
+    let mut data = String::new();
+    let mut run = String::new();
+    for (event, output) in answers {
+        let sought = format!(r#""type":"{event}""#);
+        let (seek, out) = (at, at + sought.len());
+        at = out + output.len();
+        data.push_str(&format!(r#"(data (i32.const {seek}) "{}{}")"#, string(&sought), string(output)));
+        let answer = match output.len() {
+            0 => "(unreachable)".to_string(),
+            len => format!("(return (i64.or (i64.shl (i64.const {len}) (i64.const 32)) (i64.const {out})))"),
+        };
+        run.push_str(&format!(
+            "(if (call $has (local.get $in) (local.get $il) (i32.const {seek}) (i32.const {})) (then {answer}))\n    ",
+            sought.len()
+        ));
+    }
+    run.push_str("(unreachable)");
+    let extra = format!(
+        r#"{data}
+  (func $has (param $in i32) (param $il i32) (param $s i32) (param $sl i32) (result i32) (local $i i32) (local $j i32)
+    (block $none (loop $next
+      (br_if $none (i32.gt_u (i32.add (local.get $i) (local.get $sl)) (local.get $il)))
+      (local.set $j (i32.const 0))
+      (block $differs (loop $same
+        (br_if $differs (i32.ne (i32.load8_u (i32.add (local.get $in) (i32.add (local.get $i) (local.get $j))))
+          (i32.load8_u (i32.add (local.get $s) (local.get $j)))))
+        (local.set $j (i32.add (local.get $j) (i32.const 1)))
+        (br_if $same (i32.lt_u (local.get $j) (local.get $sl)))
+        (return (i32.const 1))))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br $next)))
+    (i32.const 0))"#
+    );
+    module(manifest, &run, &extra, at.div_ceil(0x1_0000) as u32 + 1)
+}
+
+/// A tool plug-in that keeps its whole input as its state and returns nothing else, so the state
+/// holds the last event with the state before it inside.
+pub fn tool_keeping_input(manifest: &str) -> String {
+    let (open, close) = (r#"{"state":"#, "}");
+    let run = format!(
+        r#"(local $o i32)
+    (local.set $o (call $alloc (i32.add (local.get $il) (i32.const {}))))
+    (memory.copy (local.get $o) (i32.const {OUTPUT_AT}) (i32.const {open}))
+    (memory.copy (i32.add (local.get $o) (i32.const {open})) (local.get $in) (local.get $il))
+    (i32.store8 (i32.add (local.get $o) (i32.add (local.get $il) (i32.const {open}))) (i32.const 125))
+    (i64.or (i64.shl (i64.extend_i32_u (i32.add (local.get $il) (i32.const {}))) (i64.const 32)) (i64.extend_i32_u (local.get $o)))"#,
+        open.len() + close.len(),
+        open.len() + close.len(),
+        open = open.len(),
+    );
+    let extra = format!(
+        r#"(data (i32.const {OUTPUT_AT}) "{}")
+  (func $alloc (param $n i32) (result i32)
+    (i32.mul (memory.grow (i32.shr_u (i32.add (local.get $n) (i32.const 65535)) (i32.const 16))) (i32.const 65536)))"#,
+        string(open)
+    );
+    module(manifest, &run, &extra, 2)
 }
 
 /// The host imports of plug-in API level 2 ([`crate::host::IMPORTS`]), as `$vc_progress`,
@@ -229,6 +306,25 @@ fn given_or(manifest: &str, given: Given, needle: &str, output: &str, otherwise:
 /// The manifest of a test plug-in `id` of `kind` with `params` (a JSON object of specs).
 pub fn manifest(id: &str, kind: &str, params: &str) -> String {
     format!(r#"{{"id":"{id}","name":"Test {id}","version":"1","kind":"{kind}","params":{params}}}"#)
+}
+
+/// The manifest of a test live effect `id` without parameters, at the API level that lets it show
+/// an overlay ([`crate::permissions::OVERLAY_API`]).
+pub fn showing_effect(id: &str) -> String {
+    let api = crate::permissions::OVERLAY_API;
+    format!(r#"{{"id":"{id}","name":"Test {id}","version":"1","kind":"effect","api":{api},"params":{{}}}}"#)
+}
+
+/// The permissions a test panel lists ([`panel`]), which installing it has to grant: its panel,
+/// the objects and data it is given, and the commands its answers run.
+pub const PANEL_PERMISSIONS: &str = r#"["ui.panel","doc.read","state","commands"]"#;
+
+/// The manifest of a test panel `id` whose answers may run the commands `allowlist` names (a
+/// non-empty JSON list), asking for `panel_events` (a JSON list).
+pub fn panel(id: &str, allowlist: &str, panel_events: &str) -> String {
+    format!(
+        r#"{{"id":"{id}","name":"Test {id}","version":"1","kind":"panel","api":2,"permissions":{PANEL_PERMISSIONS},"commandAllowlist":{allowlist},"panelEvents":{panel_events},"params":{{}}}}"#
+    )
 }
 
 /// The manifest of a test exporter `id` writing `extensions` (a JSON list) with `params`.

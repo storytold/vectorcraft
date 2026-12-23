@@ -29,11 +29,15 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Affine, Anchor, CubicBez, FillRule, ParamCurve, PathData, Point, Rect, SubPath, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
-use vectorcraft_geom::{Affine, Anchor, CubicBez, FillRule, ParamCurve, PathData, Point, Rect, SubPath, shapes};
 
+use crate::pattern::MaskScope;
 use crate::{Appearance, Document, MAX_SYMBOL_NODES, Node, NodeId, NodeKind, SymbolBoxes};
+
+mod instances;
+pub use instances::InstancePieces;
 
 /// Document unknown key: `{ symbolName: [left, top, right, bottom] }`.
 pub const SYMBOL_NINE_SLICE: &str = "symbolNineSlice";
@@ -390,6 +394,12 @@ impl NineSliceMap {
         b
     }
 
+    /// How much the map stretches the most stretched direction of the art in any of the nine cells.
+    pub(crate) fn max_stretch(&self) -> f64 {
+        let cells = (0..9).map(|n| crate::image_quad::max_stretch(self.cell_xf(n % 3, n / 3)));
+        cells.fold(0.0, f64::max)
+    }
+
     /// The guides in symbol space: the two x values and the two y values.
     fn cuts(&self) -> ([f64; 2], [f64; 2]) {
         let inv = self.natural.inverse();
@@ -468,8 +478,17 @@ impl NineSliceMap {
 
     /// [`Self::place`] with the instances in `art` measured by `boxes`, quick boxes or boxes
     /// measuring symbol art.
-    pub(crate) fn place_with(&self, art: &Node, boxes: &SymbolBoxes) -> Node {
-        self.place_at(art, boxes, 0)
+    pub fn place_with(&self, art: &Node, boxes: &SymbolBoxes) -> Node {
+        self.place_at(art, MaskScope::default(), boxes, 0, None)
+    }
+
+    /// Place the art and record child-index paths to the groups enclosing the generated
+    /// cells. Each such group and its cell groups add two levels around the copied art.
+    /// Paths describe the placed artwork's children. Opacity masks hang off that tree.
+    pub fn place_with_clip_groups(&self, art: &Node, boxes: &SymbolBoxes) -> (Node, Vec<Vec<usize>>) {
+        let mut groups = ClipGroupPaths::default();
+        let art = self.place_at(art, MaskScope::default(), boxes, 0, Some(&mut groups));
+        (art, groups.enclosing)
     }
 
     /// [`Self::place`] without clip groups, for writers that do not apply clipping (DXF, WMF):
@@ -490,8 +509,8 @@ impl NineSliceMap {
 
     /// [`Self::most_placed`] with the instances in `art` measured by `boxes`, quick boxes or boxes
     /// measuring symbol art.
-    pub(crate) fn most_placed_with(&self, art: &Node, boxes: &SymbolBoxes) -> u64 {
-        self.most_at(art, boxes, 0)
+    pub fn most_placed_with(&self, art: &Node, boxes: &SymbolBoxes) -> u64 {
+        self.most_at(art, MaskScope::default(), boxes, 0)
     }
 
     /// The affine map that [`Self::place`] and [`Self::place_unclipped`] move object `n` by as one
@@ -503,7 +522,7 @@ impl NineSliceMap {
 
     /// [`Self::one_cell`] with the instances in `n` measured by `boxes`.
     pub(crate) fn one_cell_with(&self, n: &Node, boxes: &SymbolBoxes) -> Option<Affine> {
-        let Some(b) = n.geometric(Some(boxes)).map(|b| self.natural.transform_rect_bbox(b)).filter(|b| finite(*b)) else {
+        let Some(b) = boxes.slicing_box(n).map(|b| self.natural.transform_rect_bbox(b)).filter(|b| finite(*b)) else {
             return Some(self.cell_at(Point::ZERO));
         };
         let (cols, rows) = (self.x.cells(b.x0, b.x1), self.y.cells(b.y0, b.y1));
@@ -516,14 +535,15 @@ impl NineSliceMap {
     }
 
     /// This map placing without clip groups, as [`Self::place_unclipped`] does.
-    pub(crate) fn unclipped(&self) -> Self {
+    pub fn unclipped(&self) -> Self {
         Self { clips: false, ..*self }
     }
 
-    /// [`Self::most_placed`] for `n` at nesting depth `depth`, following [`Self::place_at`].
-    fn most_at(&self, n: &Node, boxes: &SymbolBoxes, depth: u32) -> u64 {
+    /// [`Self::most_placed`] for `n` in `outer` at nesting depth `depth`, following
+    /// [`Self::place_at`].
+    fn most_at(&self, n: &Node, outer: MaskScope, boxes: &SymbolBoxes, depth: u32) -> u64 {
         let whole = n.count_with_masks() as u64;
-        let Some(b) = n.geometric(Some(boxes)).map(|b| self.natural.transform_rect_bbox(b)).filter(|b| finite(*b)) else {
+        let Some(b) = boxes.slicing_box(n).map(|b| self.natural.transform_rect_bbox(b)).filter(|b| finite(*b)) else {
             return whole;
         };
         let (cols, rows) = (self.x.cells(b.x0, b.x1), self.y.cells(b.y0, b.y1));
@@ -534,25 +554,27 @@ impl NineSliceMap {
             return self.most_clipped(n, boxes, b);
         }
         match &n.kind {
-            NodeKind::Group { .. } | NodeKind::Layer { .. } => self.most_container(n, boxes, depth),
-            NodeKind::Compound { .. } if !self.clips || plain_paint(n) => self.most_container(n, boxes, depth),
-            NodeKind::Path { .. } if !self.clips || plain_paint(n) => self.most_mask(n, boxes, depth).saturating_add(1),
+            NodeKind::Group { .. } | NodeKind::Layer { .. } => self.most_container(n, outer, boxes, depth),
+            NodeKind::Compound { .. } if !self.clips || plain_paint(n) => self.most_container(n, outer, boxes, depth),
+            NodeKind::Path { .. } if !self.clips || plain_paint(n) => self.most_mask(n, outer.at(n), boxes, depth).saturating_add(1),
             _ => self.most_clipped(n, boxes, b),
         }
     }
 
     /// [`Self::most_placed`] for a container placed by [`Self::container`].
-    fn most_container(&self, n: &Node, boxes: &SymbolBoxes, depth: u32) -> u64 {
-        let own = self.most_mask(n, boxes, depth).saturating_add(1);
+    fn most_container(&self, n: &Node, outer: MaskScope, boxes: &SymbolBoxes, depth: u32) -> u64 {
+        let scope = outer.at(n);
+        let own = self.most_mask(n, scope, boxes, depth).saturating_add(1);
         // As [`Self::container`] places it: a layer's ruler guides left out.
-        n.children().into_iter().flatten().filter(|c| !c.is_ruler_guide()).fold(own, |sum, c| sum.saturating_add(self.most_at(c, boxes, depth + 1)))
+        let children = n.children().into_iter().flatten().filter(|c| !c.is_ruler_guide());
+        children.fold(own, |sum, c| sum.saturating_add(self.most_at(c, scope, boxes, depth + 1)))
     }
 
-    /// [`Self::most_placed`] for the opacity mask of `n` as [`Self::place_mask`] places it: a
-    /// linked one through the map, an unlinked one as it is.
-    fn most_mask(&self, n: &Node, boxes: &SymbolBoxes, depth: u32) -> u64 {
+    /// [`Self::most_placed`] for the opacity mask of `n`, in `scope`, as [`Self::place_mask`]
+    /// places it: one that moves with `n` through the map, another as it is.
+    fn most_mask(&self, n: &Node, scope: MaskScope, boxes: &SymbolBoxes, depth: u32) -> u64 {
         match n.extras().mask.as_ref() {
-            Some(m) if m.linked => self.most_at(&m.art, boxes, depth + 1),
+            Some(m) if scope.moves(m) => self.most_at(&m.art, scope.mask_art(), boxes, depth + 1),
             Some(m) => m.art.count_with_masks() as u64,
             None => 0,
         }
@@ -577,21 +599,22 @@ impl NineSliceMap {
         ((self.x.cells(v.x0, v.x1), self.y.cells(v.y0, v.y1)), v)
     }
 
-    fn place_at(&self, n: &Node, boxes: &SymbolBoxes, depth: u32) -> Node {
-        let Some(b) = n.geometric(Some(boxes)).map(|b| self.natural.transform_rect_bbox(b)).filter(|b| finite(*b)) else {
-            return transformed(n, self.cell_at(Point::ZERO));
+    /// `n`, whose masks move as `outer` says, placed through the map at nesting depth `depth`.
+    fn place_at(&self, n: &Node, outer: MaskScope, boxes: &SymbolBoxes, depth: u32, groups: Option<&mut ClipGroupPaths>) -> Node {
+        let Some(b) = boxes.slicing_box(n).map(|b| self.natural.transform_rect_bbox(b)).filter(|b| finite(*b)) else {
+            return transformed_in(outer, n, self.cell_at(Point::ZERO));
         };
         let (cols, rows) = (self.x.cells(b.x0, b.x1), self.y.cells(b.y0, b.y1));
         if cols[0] == cols[1] && rows[0] == rows[1] {
-            return transformed(n, self.cell_xf(cols[0], rows[0]));
+            return transformed_in(outer, n, self.cell_xf(cols[0], rows[0]));
         }
         let center = self.cell_xf(self.x.cell(b.center().x), self.y.cell(b.center().y));
         if depth >= MAX_SLICE_DEPTH {
-            return self.clipped(n, boxes, b, center);
+            return self.clipped(n, outer, boxes, b, center, groups);
         }
         match &n.kind {
-            NodeKind::Group { .. } | NodeKind::Layer { .. } => self.container(n, boxes, depth, center),
-            NodeKind::Compound { .. } if !self.clips || plain_paint(n) => self.container(n, boxes, depth, center),
+            NodeKind::Group { .. } | NodeKind::Layer { .. } => self.container(n, outer, boxes, depth, center, groups),
+            NodeKind::Compound { .. } if !self.clips || plain_paint(n) => self.container(n, outer, boxes, depth, center, groups),
             NodeKind::Path { path: src, .. } if !self.clips || plain_paint(n) => {
                 let mut out = n.clone();
                 out.transform(center, false);
@@ -599,34 +622,51 @@ impl NineSliceMap {
                     *path = self.map_path(src);
                     *live = None;
                 }
-                self.place_mask(n, &mut out, boxes, depth);
+                self.place_mask(n, &mut out, outer.at(n), boxes, depth);
                 out
             }
-            _ => self.clipped(n, boxes, b, center),
+            _ => self.clipped(n, outer, boxes, b, center, groups),
         }
     }
 
     /// Group, layer or compound path `n`: its members placed one by one, the container itself
     /// (its gradients and frames) by `center`.
-    fn container(&self, n: &Node, boxes: &SymbolBoxes, depth: u32, center: Affine) -> Node {
+    fn container(
+        &self,
+        n: &Node,
+        outer: MaskScope,
+        boxes: &SymbolBoxes,
+        depth: u32,
+        center: Affine,
+        mut groups: Option<&mut ClipGroupPaths>,
+    ) -> Node {
+        let scope = outer.at(n);
         let mut out = n.clone();
         let kids = out.children_mut().map(std::mem::take).unwrap_or_default();
         out.transform(center, false);
         if let Some(children) = out.children_mut() {
             // A ruler guide of a layer is not art: it is not placed.
-            *children = kids.iter().filter(|c| !c.is_ruler_guide()).map(|c| Arc::new(self.place_at(c, boxes, depth + 1))).collect();
+            for (i, child) in kids.iter().filter(|c| !c.is_ruler_guide()).enumerate() {
+                if let Some(groups) = &mut groups {
+                    groups.path.push(i);
+                }
+                children.push(Arc::new(self.place_at(child, scope, boxes, depth + 1, groups.as_deref_mut())));
+                if let Some(groups) = &mut groups {
+                    groups.path.pop();
+                }
+            }
         }
-        self.place_mask(n, &mut out, boxes, depth);
+        self.place_mask(n, &mut out, scope, boxes, depth);
         out
     }
 
-    /// The linked opacity mask of `src` placed through the map into `out`; an unlinked one stays
-    /// where it is, as [`Node::transform`] leaves it.
-    fn place_mask(&self, src: &Node, out: &mut Node, boxes: &SymbolBoxes, depth: u32) {
-        if let Some(m) = src.extras().mask.as_ref().filter(|m| m.linked)
+    /// The opacity mask of `src`, in `scope`, placed through the map into `out` when it moves with
+    /// `src`; another stays where it is, as [`Node::transform`] leaves it.
+    fn place_mask(&self, src: &Node, out: &mut Node, scope: MaskScope, boxes: &SymbolBoxes, depth: u32) {
+        if let Some(m) = src.extras().mask.as_ref().filter(|m| scope.moves(m))
             && let Some(dst) = out.extras_if_any().and_then(|e| e.mask.as_mut())
         {
-            dst.art = Arc::new(self.place_at(&m.art, boxes, depth + 1));
+            dst.art = Arc::new(self.place_at(&m.art, scope.mask_art(), boxes, depth + 1, None));
         }
     }
 
@@ -642,9 +682,9 @@ impl NineSliceMap {
     /// outer cells instead of being clipped to them. Its other effects stay on each copy, in their
     /// order before the moved ones, so effects that reshape it do not reshape the cells' clip
     /// paths, and effects that follow its outline follow the copy's.
-    fn clipped(&self, n: &Node, boxes: &SymbolBoxes, b: Rect, center: Affine) -> Node {
+    fn clipped(&self, n: &Node, outer: MaskScope, boxes: &SymbolBoxes, b: Rect, center: Affine, groups: Option<&mut ClipGroupPaths>) -> Node {
         if !self.clips || draws_symbol_art(n, boxes.document()) {
-            return transformed(n, center);
+            return transformed_in(outer, n, center);
         }
         let mut piece = n.clone();
         let own = &mut piece.appearance.effects;
@@ -669,11 +709,16 @@ impl NineSliceMap {
                 let mut clip = Node::new(NodeId(0), NodeKind::Path { path: area, rule: FillRule::NonZero, live: None, clipping: true, guide: false });
                 clip.appearance = Appearance::default().into();
                 clip.bbox_angle = crate::orient::transformed_angle(0.0, local);
-                let copy = transformed(n, local * self.natural);
+                let copy = transformed_in(outer, n, local * self.natural);
                 let mut cell = Node::new(NodeId(0), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(copy)], clip: true });
                 cell.bbox_angle = crate::orient::transformed_angle(0.0, local);
                 cells.push(Arc::new(cell));
             }
+        }
+        if let Some(groups) = groups
+            && !cells.is_empty()
+        {
+            groups.enclosing.push(groups.path.clone());
         }
         let mut out = Node::group(n.id, cells);
         out.bbox_angle = crate::orient::transformed_angle(n.bbox_angle, center);
@@ -689,10 +734,21 @@ impl NineSliceMap {
     }
 }
 
+#[derive(Default)]
+struct ClipGroupPaths {
+    path: Vec<usize>,
+    enclosing: Vec<Vec<usize>>,
+}
+
 /// `n` moved by `a`, its strokes at their own weight.
 pub(crate) fn transformed(n: &Node, a: Affine) -> Node {
+    transformed_in(MaskScope::default(), n, a)
+}
+
+/// [`transformed`] for `n` in `outer`.
+fn transformed_in(outer: MaskScope, n: &Node, a: Affine) -> Node {
     let mut out = n.clone();
-    out.transform(a, false);
+    outer.transform(&mut out, a, false);
     out
 }
 
@@ -752,7 +808,7 @@ fn crossings(c: CubicBez, xs: &[f64; 2], ys: &[f64; 2]) -> Vec<f64> {
     let mut ts = vec![];
     for (k, cuts) in [(cx, xs), (cy, ys)] {
         for v in cuts {
-            for t in vectorcraft_geom::kurbo::common::solve_cubic(k[0] - v, k[1], k[2], k[3]) {
+            for t in craft_geom::kurbo::common::solve_cubic(k[0] - v, k[1], k[2], k[3]) {
                 if t.is_finite() && t > 1e-9 && t < 1.0 - 1e-9 {
                     ts.push(t);
                 }
@@ -798,11 +854,18 @@ impl Document {
     /// it has them ([`NineSliceMap::place`]), otherwise by `xf`. `None` when placing it through
     /// the guides could make more than [`MAX_SYMBOL_NODES`] objects ([`NineSliceMap::most_placed`]).
     pub fn place_symbol_art(&self, name: &str, art: &Node, xf: Affine) -> Option<Node> {
+        self.place_symbol_art_reserving(name, art, xf, |_| true)
+    }
+
+    /// Like [`Self::place_symbol_art`], checking the caller's capacity for sliced pieces before
+    /// placing them.
+    pub fn place_symbol_art_reserving(&self, name: &str, art: &Node, xf: Affine, reserve_slices: impl FnOnce(u64) -> bool) -> Option<Node> {
         let boxes = self.symbol_boxes().quick();
-        match boxes.slice_map(name, xf) {
-            Some(m) if m.most_placed_with(art, &boxes) > MAX_SYMBOL_NODES => None,
-            Some(m) => Some(m.place_with(art, &boxes)),
-            None => Some(transformed(art, xf)),
+        if let Some(map) = boxes.slice_map(name, xf) {
+            let most = map.most_placed_with(art, &boxes);
+            (most <= MAX_SYMBOL_NODES && reserve_slices(most)).then(|| map.place_with(art, &boxes))
+        } else {
+            Some(transformed(art, xf))
         }
     }
 
@@ -838,8 +901,8 @@ impl Document {
 
 #[cfg(test)]
 mod tests {
+    use craft_geom::{Vec2, shapes};
     use vectorcraft_color::{Color, Gradient, GradientPaint, Paint};
-    use vectorcraft_geom::{Vec2, shapes};
 
     use super::*;
     use crate::{Appearance, ImageObject, OpacityMask, PatternDef, PlacedDocument, SYMBOL_SIZES, Symbol};
@@ -1160,6 +1223,30 @@ mod tests {
             let got = p.extras().mask.as_ref().unwrap().art.geometric_bounds().unwrap();
             let want = if linked { Rect::new(0.0, 0.0, 200.0, 150.0) } else { Rect::new(0.0, 0.0, 100.0, 100.0) };
             assert!(near(got, want), "linked {linked}: {got:?}");
+        }
+    }
+
+    /// The unlinked mask of a graph's copy of a design is placed through the guides with the copy.
+    #[test]
+    fn unlinked_masks_of_graph_design_copies_follow_the_guides() {
+        let mut d = markers(Some(SymbolNineSlice::default()));
+        let m = d.symbol_slice_map("S", Affine::scale_non_uniform(2.0, 1.5)).unwrap();
+        // A mask that spans every cell, and one that lies in the bottom right cell.
+        for (mask_box, want) in [
+            (Rect::new(0.0, 0.0, 100.0, 100.0), Rect::new(0.0, 0.0, 200.0, 150.0)),
+            (Rect::new(92.0, 92.0, 98.0, 98.0), Rect::new(192.0, 142.0, 198.0, 148.0)),
+        ] {
+            for in_graph in [true, false] {
+                let mut mask = crate::OpacityMask::new(square(&mut d, mask_box, 0.0), true);
+                mask.linked = false;
+                let mut bar = square(&mut d, Rect::new(0.0, 40.0, 100.0, 60.0), 0.0).with_mask(Some(Box::new(mask)));
+                bar.extras_mut().graph_design_art = true;
+                let mut graph = Node::group(d.alloc_id(), vec![Arc::new(bar)]);
+                graph.extras_mut().graph = in_graph.then(Box::default);
+                let placed = m.place(&graph, &d);
+                let got = placed.children().unwrap()[0].extras().mask.as_ref().unwrap().art.geometric_bounds().unwrap();
+                assert!(near(got, if in_graph { want } else { mask_box }), "in a graph {in_graph}: {got:?}");
+            }
         }
     }
 

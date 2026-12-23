@@ -14,7 +14,7 @@ use craft::ui::testing::Fixture;
 use serde_json::{Map, Value, json};
 use vectorcraft_engine::Session;
 
-use super::{Target, apply, changed_settings, handles, send, set_type, show, target};
+use super::{Target, apply, changed_settings, drafting, handles, send, set_type, show, target};
 use crate::dialogs::form;
 use crate::panels::Live;
 use crate::tests_labels::painted_text;
@@ -207,6 +207,57 @@ fn render_settings_wireframe_turns_the_mode_on_and_off_for_the_selection() {
     assert!(!painted_text(&mut app, show).contains("Render Settings"));
 }
 
+/// Render Settings is shown while any selected object's 3D effect takes it, whichever object was
+/// selected first: a 3D (Classic) effect or a plain path beside one that takes it does not hide
+/// the menu.
+#[test]
+fn render_settings_shows_for_a_mixed_selection_in_either_order() {
+    let mut app = app();
+    let a = app.session.active().unwrap().selection.objects[0].0;
+    app.run("effect.apply", json!({"effect": "threeD.extrude", "item": null, "params": {"lightColor": "#112233"}})).unwrap();
+    let c = app.run("shape.rectangle", json!({"x": 100, "y": 250, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+    app.run("effect.apply", json!({"effect": "threeD.classicExtrude", "item": null})).unwrap();
+    let p = app.run("shape.rectangle", json!({"x": 250, "y": 250, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+    for ids in [[a, c], [c, a], [a, p], [p, a]] {
+        app.run("select.set", json!({ "ids": ids })).unwrap();
+        assert!(painted_text(&mut app, show).contains("Render Settings"), "{ids:?}");
+        let mut fields = DialogFields::default();
+        super::mark_mixed(&app, &mut fields);
+        assert!(!fields.is_mixed("lightColor"), "{ids:?}");
+    }
+}
+
+/// Render Settings › Rendered and its qualities: each sets `render` on the selection in one undo
+/// step, and turning Wireframe on keeps the chosen quality.
+#[test]
+fn render_settings_rendered_sets_the_mode_and_quality() {
+    let mut app = app();
+    set_type(&mut app, "extrude").unwrap();
+    let render = |app: &VectorcraftApp| target(app).unwrap().params.get("render").cloned().unwrap_or(Value::Null);
+    let history = undo_len(&app);
+    super::set_render(&mut app, "rendered", None);
+    assert_eq!(undo_len(&app), history + 1);
+    assert_eq!(render(&app)["mode"], "rendered");
+    super::set_render(&mut app, "rendered", Some("high"));
+    assert_eq!((render(&app)["mode"].as_str(), render(&app)["quality"].as_str()), (Some("rendered"), Some("high")));
+    super::set_wireframe(&mut app, true);
+    assert_eq!((render(&app)["mode"].as_str(), render(&app)["quality"].as_str()), (Some("wireframe"), Some("high")));
+    assert!(painted_text(&mut app, show).contains("Render Settings"));
+    // Each selected object keeps its own other render settings.
+    let a = app.session.active().unwrap().selection.objects[0].0;
+    let b = app.run("shape.rectangle", json!({"x": 250, "y": 100, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+    app.run("effect.apply", json!({"effect": "threeD.extrude", "item": null})).unwrap();
+    app.run("effect.setParams", json!({"index": 0, "item": null, "params": {"render": {"mode": "shaded", "background": "white"}}})).unwrap();
+    app.run("select.set", json!({"ids": [a, b]})).unwrap();
+    super::set_render(&mut app, "rendered", Some("low"));
+    let of = |app: &VectorcraftApp, id: u64| {
+        let n = app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().clone();
+        n.appearance.effects[0].params["render"].clone()
+    };
+    assert_eq!(of(&app, a), json!({"mode": "rendered", "quality": "low"}));
+    assert_eq!(of(&app, b), json!({"mode": "rendered", "quality": "low", "background": "white"}));
+}
+
 #[test]
 fn a_drag_previews_and_records_one_undo_step_when_released() {
     let mut app = app();
@@ -235,6 +286,183 @@ fn a_drag_previews_and_records_one_undo_step_when_released() {
     // Nothing changed and no drag: nothing runs.
     send(&mut app, Map::new(), Live::Released);
     assert_eq!(undo_len(&app), history + 1);
+}
+
+/// The canvas draws rendered 3D effects at draft quality only while a drag previews a change: not
+/// before the value moves, nor once it is back where it began, released, canceled or its control went away.
+#[test]
+fn a_drag_drafts_rendered_3d_only_while_it_previews_a_change() {
+    let mut app = app();
+    set_type(&mut app, "extrude").unwrap();
+    assert!(!drafting(&app), "no drag");
+    let before = begin(&mut app, GESTURE);
+    assert!(!drafting(&app), "a drag that changed nothing yet");
+    update(&mut app, GESTURE, &[("depth", json!(80.0))]);
+    assert!(drafting(&app), "a drag previewing a change");
+    update(&mut app, GESTURE, &[("depth", json!(50.0))]);
+    assert!(!drafting(&app), "a drag back where it began");
+    update(&mut app, GESTURE, &[("depth", json!(90.0))]);
+    assert!(drafting(&app), "a drag previewing a change again");
+    commit(&mut app, GESTURE, before);
+    assert!(!drafting(&app), "a released drag");
+    let before = begin(&mut app, GESTURE);
+    update(&mut app, GESTURE, &[("depth", json!(70.0))]);
+    assert!(drafting(&app), "a second drag");
+    pass(&mut app, &before, EditEvent::cancel(GESTURE, CancelReason::Escape, None));
+    assert!(!drafting(&app), "a canceled drag");
+    assert_eq!(effect(&app).1["depth"], 90.0, "the cancel restores the value");
+    // The panel closing or showing another page during a drag removes the control: the drag ends with what it
+    // previewed, as one undo step.
+    begin(&mut app, GESTURE);
+    update(&mut app, GESTURE, &[("depth", json!(60.0))]);
+    assert!(drafting(&app), "a third drag");
+    let history = undo_len(&app);
+    super::end_removed(&mut app, &[GESTURE]);
+    assert!(!drafting(&app) && !app.session.in_interaction(), "a drag whose control went away");
+    assert_eq!((effect(&app).1["depth"].as_f64(), undo_len(&app)), (Some(60.0), history + 1), "the removed drag keeps its value as one step");
+}
+
+/// A bevel shape highlighted with the arrow keys leaves the effect as it was, Escape closes the list with nothing
+/// changed, and the shape chosen with Enter applies in one undo step.
+#[test]
+fn a_highlighted_bevel_shape_applies_only_once_it_is_chosen() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+
+    use crate::tests::panel_harness::Panel;
+
+    let mut app = app();
+    set_type(&mut app, "extrude").unwrap();
+    let mut panel = Panel::new(app, show);
+    let state = |panel: &Panel| {
+        let app = panel.app();
+        (effect(&app).1, undo_len(&app))
+    };
+    let before = state(&panel);
+    panel.click_role("Bevel Shape", Role::COMBO_BOX);
+    panel.key(Key::ArrowDown, Modifiers::NONE);
+    panel.frame();
+    assert_eq!(state(&panel), before, "a highlighted bevel shape changes nothing");
+    panel.key(Key::Escape, Modifiers::NONE);
+    panel.frame();
+    assert_eq!(state(&panel), before, "Escape leaves the effect as it was");
+    panel.click_role("Bevel Shape", Role::COMBO_BOX);
+    panel.key(Key::ArrowDown, Modifiers::NONE);
+    panel.key(Key::Enter, Modifiers::NONE);
+    panel.frame();
+    let (params, undo) = state(&panel);
+    assert_ne!(params["bevel"], before.0["bevel"], "Enter applies the chosen bevel shape");
+    assert_eq!(undo, before.1 + 1, "the choice is one undo step");
+}
+
+/// Revolve's view picker is reachable without the pointer, previews no merely highlighted entry, returns focus on
+/// Escape, and commits a chosen view in one undo step.
+#[test]
+fn revolve_rotation_presets_select_by_keyboard_and_undo_as_one_step() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+
+    use crate::tests::panel_harness::Panel;
+
+    let mut app = app();
+    set_type(&mut app, "revolve").unwrap();
+    app.three_d.page = "rotation".into();
+    app.session.doc_mut().unwrap().mark_saved();
+    let before = app.session.doc().unwrap().doc.clone();
+    let history = undo_len(&app);
+    let mut panel = Panel::new(app, show);
+    assert!(panel.shows_role("Presets", Role::COMBO_BOX));
+    assert_eq!(panel.value_role("Presets", Role::COMBO_BOX).as_deref(), Some("Front"));
+    panel.focus("Presets");
+    assert!(panel.focused_role("Presets", Role::COMBO_BOX));
+    panel.key(Key::Enter, Modifiers::NONE);
+    panel.key(Key::ArrowDown, Modifiers::NONE);
+    assert_eq!(panel.app().session.doc().unwrap().doc, before, "highlighting a view edits nothing");
+    panel.key(Key::Escape, Modifiers::NONE);
+    assert!(panel.focused_role("Presets", Role::COMBO_BOX), "Escape returns focus to the picker");
+    assert_eq!(panel.app().session.doc().unwrap().doc, before);
+    assert_eq!(undo_len(&panel.app()), history);
+
+    panel.key(Key::Enter, Modifiers::NONE);
+    panel.key(Key::ArrowDown, Modifiers::NONE);
+    panel.key(Key::Enter, Modifiers::NONE);
+    panel.frame();
+    assert_eq!(panel.value_role("Presets", Role::COMBO_BOX).as_deref(), Some("Back"));
+    assert!(panel.focused_role("Presets", Role::COMBO_BOX));
+    let changed = panel.app().session.doc().unwrap().doc.clone();
+    assert_ne!(changed, before);
+    assert_eq!(undo_len(&panel.app()), history + 1);
+    panel.app().run("edit.undo", json!({})).unwrap();
+    panel.frame();
+    assert_eq!(panel.app().session.doc().unwrap().doc, before);
+    assert!(!panel.app().session.doc().unwrap().is_dirty());
+    assert_eq!(panel.value_role("Presets", Role::COMBO_BOX).as_deref(), Some("Front"));
+    panel.app().run("edit.redo", json!({})).unwrap();
+    panel.frame();
+    assert_eq!(panel.app().session.doc().unwrap().doc, changed);
+}
+
+/// Different rotations have no shared preset. Choosing one unifies every object in one undo step.
+#[test]
+fn revolve_rotation_presets_show_custom_for_mixed_axes_and_apply_to_every_object() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+
+    use crate::tests::panel_harness::Panel;
+
+    for mixed_axis in ["rotationX", "rotationY", "rotationZ"] {
+        let mut app = app();
+        let a = app.session.active().unwrap().selection.objects[0].0;
+        set_type(&mut app, "revolve").unwrap();
+        let b = app.run("shape.rectangle", json!({"x": 250, "y": 100, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+        let mut params = json!({"rotationX": 0.0, "rotationY": 0.0, "rotationZ": 0.0});
+        params[mixed_axis] = json!(90.0);
+        app.run("effect.apply", json!({"effect": "threeD.revolve", "item": null, "params": params})).unwrap();
+        app.run("select.set", json!({"ids": [a, b]})).unwrap();
+        app.three_d.page = "rotation".into();
+        app.session.doc_mut().unwrap().mark_saved();
+        let before = app.session.doc().unwrap().doc.clone();
+        let history = undo_len(&app);
+        let mut panel = Panel::new(app, show);
+        for ids in [[a, b], [b, a]] {
+            panel.app().run("select.set", json!({"ids": ids})).unwrap();
+            panel.frame();
+            assert_eq!(panel.value_role("Presets", Role::COMBO_BOX).as_deref(), Some("Custom"), "{mixed_axis}");
+            assert_eq!(panel.app().session.doc().unwrap().doc, before, "reading a mixed preset edits nothing");
+            assert_eq!(undo_len(&panel.app()), history);
+        }
+
+        panel.focus("Presets");
+        panel.key(Key::Enter, Modifiers::NONE);
+        panel.key(Key::Home, Modifiers::NONE);
+        assert_eq!(panel.app().session.doc().unwrap().doc, before, "highlighting Front edits nothing");
+        panel.key(Key::Enter, Modifiers::NONE);
+        panel.frame();
+        {
+            let app = panel.app();
+            let doc = &app.session.doc().unwrap().doc;
+            for id in [a, b] {
+                let params = &doc.node(vectorcraft_doc::NodeId(id)).unwrap().appearance.effects[0].params;
+                let params = vectorcraft_effects::merged_params("threeD.revolve", params);
+                for key in ["rotationX", "rotationY", "rotationZ"] {
+                    assert_eq!(params[key].as_f64(), Some(0.0), "Front applies to {id}'s {key}");
+                }
+            }
+        }
+        assert_eq!(panel.value_role("Presets", Role::COMBO_BOX).as_deref(), Some("Front"));
+        assert!(panel.focused_role("Presets", Role::COMBO_BOX));
+        let changed = panel.app().session.doc().unwrap().doc.clone();
+        assert_eq!(undo_len(&panel.app()), history + 1);
+        panel.app().run("edit.undo", json!({})).unwrap();
+        panel.frame();
+        assert_eq!(panel.app().session.doc().unwrap().doc, before);
+        assert!(!panel.app().session.doc().unwrap().is_dirty());
+        assert_eq!(panel.value_role("Presets", Role::COMBO_BOX).as_deref(), Some("Custom"));
+        panel.app().run("edit.redo", json!({})).unwrap();
+        panel.frame();
+        assert_eq!(panel.app().session.doc().unwrap().doc, changed);
+        assert_eq!(panel.value_role("Presets", Role::COMBO_BOX).as_deref(), Some("Front"));
+    }
 }
 
 #[test]
@@ -623,6 +851,40 @@ fn graphics(app: &VectorcraftApp) -> Value {
 }
 
 #[test]
+fn effect_menu_materials_opens_and_focuses_the_materials_page() {
+    let (mut app, ctx) = materials_app();
+    ctx.enable_accesskit();
+    let entry = crate::menus::menu_entries(&app)
+        .into_iter()
+        .find(|entry| entry.path == ["Effect", "3D and Materials"] && entry.label == "Materials…")
+        .expect("Materials menu entry");
+    assert!(entry.enabled);
+    let command = entry.command.as_deref().expect("Materials command");
+    let history = undo_len(&app);
+
+    for _ in 0..2 {
+        app.three_d.page = "rotation".into();
+        app.run(command, entry.params.clone()).unwrap();
+        assert!(crate::panel_docking::visible(&app, super::ID));
+        assert_eq!(app.three_d.page, "materials");
+    }
+    named(&controls(&mut app, &ctx), "Add as Single Graphic");
+    assert_eq!(undo_len(&app), history);
+
+    app.run("shape.rectangle", json!({"x": 8, "y": 8, "width": 12, "height": 12})).unwrap();
+    app.run("effect.apply", json!({"effect": "threeD.classicExtrude", "item": null})).unwrap();
+    app.three_d.page = "object".into();
+    app.run(command, entry.params.clone()).unwrap();
+    let classic = controls(&mut app, &ctx);
+    named(&classic, "Add as Single Graphic");
+    assert!(!classic.iter().any(|node| node.label() == Some("Roughness")));
+
+    app.ui.screen_mode = 3;
+    assert!(!crate::menus::menu_entries(&app).into_iter().any(|entry| entry.command.as_deref() == Some(command) && entry.enabled));
+    assert!(app.run(command, entry.params).is_err());
+}
+
+#[test]
 fn the_materials_tab_lists_the_graphics_and_maps_one_in_one_undo_step() {
     let (mut app, ctx) = materials_app();
     ctx.enable_accesskit();
@@ -853,7 +1115,7 @@ thread_local! {
 /// Where document point (`x`, `y`) is on the canvas of [`handles_fixture`], as the canvas shows it.
 fn screen_at(x: f64, y: f64) -> egui::Pos2 {
     let space = SHOWN_SPACE.with(std::cell::Cell::get).expect("the canvas has shown");
-    space.view.to_screen(vectorcraft_geom::Point::new(x, y))
+    space.view.to_screen(craft_geom::Point::new(x, y))
 }
 
 /// Whether a drag from `from` moves a graphic (it records an undo step then); a drag that did is undone.
@@ -866,6 +1128,23 @@ fn grabs(app: &Rc<RefCell<VectorcraftApp>>, fixture: &mut Fixture, from: egui::P
         fixture.idle(1);
     }
     moved
+}
+
+/// A held drag of a graphic's handle previews the move without drafting rendered 3D effects, and its release records
+/// one undo step.
+#[test]
+fn a_graphic_handle_drag_does_not_draft_rendered_3d() {
+    let (mut app, _) = materials_app();
+    app.run("threeD.mapGraphic", json!({"symbol": "Graphic"})).unwrap();
+    let (app, mut fixture) = handles_fixture(app);
+    let history = undo_len(&app.borrow());
+    let (from, by) = (screen_at(150.0, 150.0), egui::vec2(12.0, 0.0));
+    fixture.drag_hold_at(from, by).settle();
+    assert!(app.borrow().session.in_interaction(), "the held drag previews the move");
+    assert!(!drafting(&app.borrow()), "a handle drag draws at the quality each effect holds");
+    fixture.release_at(from + by).settle();
+    assert!(!app.borrow().session.in_interaction());
+    assert_eq!(undo_len(&app.borrow()), history + 1, "the release records one undo step");
 }
 
 #[test]
@@ -1014,6 +1293,376 @@ fn lighting(params: Value) -> (Rc<RefCell<VectorcraftApp>>, Fixture) {
     (app, fixture)
 }
 
+/// The panel on its page `page` with the app's dialogs over it, for a test that answers the Color Picker.
+fn with_dialogs(mut app: VectorcraftApp, page: &str) -> crate::tests::panel_harness::Panel {
+    app.three_d.page = page.into();
+    let mut panel = crate::tests::panel_harness::Panel::showing(app, |app, ui| {
+        show(app, ui);
+        crate::tests::picks::dialogs(app, ui);
+    });
+    panel.room(egui::vec2(1000.0, 1600.0));
+    panel
+}
+
+/// Presses the color well `name`, which opens the Color Picker, and returns the picker.
+fn press_well(panel: &mut crate::tests::panel_harness::Panel, name: &str) -> craft::ui::dialog::DialogId {
+    panel.click_role(name, craft::ui::contract::Role::COLOR_WELL);
+    panel.frame();
+    let app = panel.app();
+    app.color_dialogs.pickers.last().map(|open| open.id).unwrap_or_else(|| panic!("{name} opened no Color Picker"))
+}
+
+/// Closes `picker` with OK on `color`, or with Cancel after `color` was entered when `keep` is false.
+fn close_picker(panel: &mut crate::tests::panel_harness::Panel, picker: craft::ui::dialog::DialogId, color: &str, keep: bool) {
+    let (dialogs, ctx) = (panel.app().dialogs().unwrap(), panel.ctx().clone());
+    dialogs.with(|h| h.set_json_field(&ctx, picker, "color", json!(color))).unwrap();
+    panel.frame();
+    assert!(dialogs.with(|h| if keep { h.confirm_by_id(&ctx, picker) } else { h.cancel_by_id(&ctx, picker) }));
+    panel.frame();
+    panel.frame();
+    assert!(panel.app().color_dialogs.pickers.is_empty(), "the picker closed");
+}
+
+/// Setting `key` of the first selected effect and the number of undo steps.
+fn setting(panel: &crate::tests::panel_harness::Panel, key: &str) -> (Value, usize) {
+    let app = panel.app();
+    (effect(&app).1[key].clone(), undo_len(&app))
+}
+
+/// Checks that `picker` refuses an OK with `reason`: `ui.dialog.confirm` says it and leaves the picker open, and the OK
+/// button closes it with the reason in the status bar and no undo step.
+fn refuses(panel: &mut crate::tests::panel_harness::Panel, picker: craft::ui::dialog::DialogId, reason: &str) {
+    let history = undo_len(&panel.app());
+    let dialogs = panel.app().dialogs().unwrap();
+    let params = json!({"dialog": picker.value().to_string()});
+    let refused = dialogs.with(|h| crate::dialogs::color_picker::check_confirm(&panel.app(), h, &params));
+    assert_eq!(refused, Err(reason.to_owned()));
+    close_picker(panel, picker, "#00ff00", true);
+    let app = panel.app();
+    assert_eq!((app.ui.status.as_str(), undo_len(&app)), (reason, history));
+}
+
+const EFFECT_CHANGED: &str = "The 3D effect changed while the Color Picker was open. Open it again to continue.";
+
+/// The light's Color Picker records one undo step for a changed color. Cancel and OK on the opening color record none.
+/// OK refuses a changed effect, including a same-type replacement that differs only in depth.
+#[test]
+fn the_lights_color_swatch_sets_the_single_lights_color_in_one_undo_step() {
+    let mut app = app();
+    app.run("effect.apply", json!({"effect": "threeD.extrude", "item": null, "params": {"lightColor": "#112233", "depth": 40.0}})).unwrap();
+    let mut panel = with_dialogs(app, "lighting");
+    let history = undo_len(&panel.app());
+    let picker = press_well(&mut panel, "Color");
+    close_picker(&mut panel, picker, "#ff8040", false);
+    let picker = press_well(&mut panel, "Color");
+    close_picker(&mut panel, picker, "#112233", true);
+    assert_eq!(setting(&panel, "lightColor"), (json!("#112233"), history));
+    let picker = press_well(&mut panel, "Color");
+    close_picker(&mut panel, picker, "#ff8040", true);
+    assert_eq!(setting(&panel, "lightColor"), (json!("#ff8040"), history + 1));
+    assert_eq!(panel.value_role("Color", craft::ui::contract::Role::COLOR_WELL).as_deref(), Some("#ff8040"));
+
+    let picker = press_well(&mut panel, "Color");
+    panel.app().run("effect.remove", json!({"index": 0, "item": null})).unwrap();
+    panel.app().run("effect.apply", json!({"effect": "threeD.extrude", "item": null, "params": {"lightColor": "#ff8040", "depth": 80.0}})).unwrap();
+    refuses(&mut panel, picker, EFFECT_CHANGED);
+    assert_eq!(setting(&panel, "lightColor").0, json!("#ff8040"));
+    assert_eq!(setting(&panel, "depth").0.as_f64(), Some(80.0));
+
+    let picker = press_well(&mut panel, "Color");
+    panel.app().run("effect.setParams", json!({"index": 0, "item": null, "threeDType": "revolve"})).unwrap();
+    refuses(&mut panel, picker, EFFECT_CHANGED);
+    assert_eq!(setting(&panel, "lightColor").0, json!("#ff8040"), "the effect that replaced the first keeps its color");
+
+    let picker = press_well(&mut panel, "Color");
+    panel.app().run("effect.setParams", json!({"index": 0, "item": null, "params": {"lightColor": "#abcdef"}})).unwrap();
+    refuses(&mut panel, picker, EFFECT_CHANGED);
+    assert_eq!(setting(&panel, "lightColor").0, json!("#abcdef"), "a color set under the open picker stays");
+}
+
+/// In a list of lights the picker colors the light selected when it opened and leaves the others. A list that changed
+/// under the open picker, or one that replaced the single light, takes no answer. A light with no color of its own
+/// shows and opens on white, whatever the single light's color is. An oversized list falls back to the single light.
+#[test]
+fn the_lights_color_swatch_sets_the_selected_light_of_a_list() {
+    let mut app = app();
+    let two = json!([{"color": "#112233", "rotation": 20.0}, {"color": "#445566", "rotation": -35.0}]);
+    app.run("effect.apply", json!({"effect": "threeD.extrude", "item": null, "params": {"lights": two}})).unwrap();
+    app.three_d.light = 1;
+    let mut panel = with_dialogs(app, "lighting");
+    let history = undo_len(&panel.app());
+    let picker = press_well(&mut panel, "Color");
+    assert!(panel.shows_role("Color", craft::ui::contract::Role::DIALOG));
+    close_picker(&mut panel, picker, "#ff8040", true);
+    let want = json!([{"color": "#112233", "rotation": 20.0}, {"color": "#ff8040", "rotation": -35.0}]);
+    assert_eq!(setting(&panel, "lights"), (want, history + 1));
+
+    let plain = json!({"lightColor": "#ff8040", "lights": [{"color": "#112233"}, {"rotation": 20.0}]});
+    panel.app().run("effect.setParams", json!({"index": 0, "item": null, "params": plain})).unwrap();
+    panel.frame();
+    assert_eq!(panel.value_role("Color", craft::ui::contract::Role::COLOR_WELL).as_deref(), Some("#ffffff"));
+    let before = setting(&panel, "lights");
+    let picker = press_well(&mut panel, "Color");
+    let (dialogs, ctx) = (panel.app().dialogs().unwrap(), panel.ctx().clone());
+    assert!(dialogs.with(|h| h.confirm_by_id(&ctx, picker)));
+    panel.frame();
+    panel.frame();
+    assert_eq!(setting(&panel, "lights"), before, "OK on the color the picker opened with changes nothing");
+
+    for before in [json!([{"color": "#00ff00"}, {"color": "#0000ff"}]), Value::Null] {
+        let set = |panel: &crate::tests::panel_harness::Panel, lights: &Value| {
+            panel.app().run("effect.setParams", json!({"index": 0, "item": null, "params": {"lights": lights}})).unwrap();
+        };
+        set(&panel, &before);
+        panel.frame();
+        let picker = press_well(&mut panel, "Color");
+        let other = json!([{"color": "#abcdef"}]);
+        set(&panel, &other);
+        refuses(&mut panel, picker, EFFECT_CHANGED);
+        assert_eq!(setting(&panel, "lights").0, other, "{before}");
+    }
+
+    {
+        let mut app = panel.app();
+        let st = app.session.active_mut().unwrap();
+        let id = st.selection.objects[0];
+        let node = std::sync::Arc::make_mut(&mut st.doc).node_mut(id).unwrap();
+        node.appearance.effects[0].params["lights"] = Value::Array(vec![json!({"color": "#112233"}); vectorcraft_three_d::MAX_LIGHTS + 1]);
+    }
+    panel.frame();
+    let picker = press_well(&mut panel, "Color");
+    assert_eq!(panel.app().color_dialogs.pickers.last().unwrap().start.to_hex(), "#ff8040");
+    close_picker(&mut panel, picker, "#ff8040", false);
+}
+
+/// Objects whose lists of lights differ only in colors all take the picked color in the selected light, as one undo step,
+/// and keep their other lights. The swatch shows as mixed for the light they disagree on and not for the one they share.
+/// An object whose lights differ in another setting keeps its list.
+#[test]
+fn the_lights_color_picker_reaches_lists_that_differ_only_in_colors() {
+    let mut app = app();
+    let lights = |first: &str, second: &str, rotation: f64| json!([{"color": first}, {"color": second, "rotation": rotation}]);
+    app.run("effect.apply", json!({"effect": "threeD.extrude", "item": null, "params": {"lights": lights("#112233", "#ff0000", 20.0)}})).unwrap();
+    let mut ids = vec![app.session.active().unwrap().selection.objects[0].0];
+    for (first, second, rotation) in [("#112233", "#0000ff", 20.0), ("#112233", "#445566", 70.0)] {
+        let id = app.run("shape.rectangle", json!({"x": 250, "y": 250, "width": 80, "height": 80})).unwrap()["id"].as_u64().unwrap();
+        app.run("effect.apply", json!({"effect": "threeD.extrude", "item": null, "params": {"lights": lights(first, second, rotation)}})).unwrap();
+        ids.push(id);
+    }
+    app.run("select.set", json!({"ids": ids})).unwrap();
+    let mut panel = with_dialogs(app, "lighting");
+    let well = |panel: &crate::tests::panel_harness::Panel| panel.value_role("Color", craft::ui::contract::Role::COLOR_WELL);
+    assert_eq!(well(&panel).as_deref(), Some("#112233"), "the light the objects share");
+    panel.app().three_d.light = 1;
+    panel.frame();
+    assert_eq!(well(&panel).as_deref(), Some("Mixed"));
+
+    let history = undo_len(&panel.app());
+    let picker = press_well(&mut panel, "Color");
+    close_picker(&mut panel, picker, "#00ff00", true);
+    let stored = |panel: &crate::tests::panel_harness::Panel, id: u64| {
+        let app = panel.app();
+        app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().appearance.effects[0].params["lights"].clone()
+    };
+    let picked = lights("#112233", "#00ff00", 20.0);
+    assert_eq!([ids[0], ids[1]].map(|id| stored(&panel, id)), [picked.clone(), picked]);
+    assert_eq!(stored(&panel, ids[2]), lights("#112233", "#445566", 70.0));
+    assert_eq!(undo_len(&panel.app()), history + 1);
+    assert_eq!(well(&panel).as_deref(), Some("#00ff00"), "the object the pick leaves out does not show as mixed");
+}
+
+/// Lists that write the same settings in another form (`20` and `20.0`, a default left out or written) all take the
+/// picked color. A list whose other light holds a value that is not a color is left out, so it does not stop the pick
+/// for the rest.
+#[test]
+fn the_lights_color_picker_matches_lists_by_value_and_leaves_out_unreadable_ones() {
+    let mut app = app();
+    let lists = [
+        json!([{"color": "#112233"}, {"color": "#ff0000", "rotation": 20}]),
+        json!([{"color": "#445566", "softness": 0}, {"color": "#0000ff", "rotation": 20.0}]),
+        json!([{"color": 42}, {"color": "#0000ff", "rotation": 20}]),
+        json!([{"color": "ff0000 "}, {"color": "#0000ff", "rotation": 20}]),
+    ];
+    app.run("effect.apply", json!({"effect": "threeD.extrude", "item": null})).unwrap();
+    let mut ids = vec![app.session.active().unwrap().selection.objects[0].0];
+    for _ in 1..lists.len() {
+        ids.push(app.run("shape.rectangle", json!({"x": 250, "y": 250, "width": 80, "height": 80})).unwrap()["id"].as_u64().unwrap());
+        app.run("effect.apply", json!({"effect": "threeD.extrude", "item": null})).unwrap();
+    }
+    let st = app.session.active_mut().unwrap();
+    for (id, lights) in ids.iter().zip(&lists) {
+        let node = std::sync::Arc::make_mut(&mut st.doc).node_mut(vectorcraft_doc::NodeId(*id)).unwrap();
+        node.appearance.effects[0].params["lights"] = lights.clone();
+    }
+    app.run("select.set", json!({"ids": ids})).unwrap();
+    app.three_d.light = 1;
+    let mut panel = with_dialogs(app, "lighting");
+    let picker = press_well(&mut panel, "Color");
+    close_picker(&mut panel, picker, "#00ff00", true);
+    let app = panel.app();
+    let color = |id: u64| {
+        let node = app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap();
+        node.appearance.effects[0].params["lights"][1]["color"].clone()
+    };
+    let colors: Vec<Value> = ids.iter().map(|id| color(*id)).collect();
+    assert_eq!(json!(colors), json!(["#00ff00", "#00ff00", "#0000ff", "#0000ff"]));
+}
+
+/// A saved light whose color is not a color shows and opens on white, and OK replaces the stored value, also with white.
+/// Both confirmation paths refuse a saved light entry that is not an object and preserve the entry.
+#[test]
+fn the_lights_color_picker_replaces_a_stored_value_that_is_not_a_color() {
+    for stored in [json!(42), json!("ff0000 ")] {
+        let mut app = app();
+        app.run("effect.apply", json!({"effect": "threeD.extrude", "item": null, "params": {"lights": [{"color": "#112233"}]}})).unwrap();
+        let st = app.session.active_mut().unwrap();
+        let id = st.selection.objects[0];
+        let node = std::sync::Arc::make_mut(&mut st.doc).node_mut(id).unwrap();
+        node.appearance.effects[0].params["lights"] = json!([{"color": stored}]);
+        let mut panel = with_dialogs(app, "lighting");
+        assert_eq!(panel.value_role("Color", craft::ui::contract::Role::COLOR_WELL).as_deref(), Some("#ffffff"), "{stored}");
+        let history = undo_len(&panel.app());
+        let picker = press_well(&mut panel, "Color");
+        assert_eq!(panel.app().color_dialogs.pickers.last().unwrap().start.to_hex(), "#ffffff", "{stored}");
+        let (dialogs, ctx) = (panel.app().dialogs().unwrap(), panel.ctx().clone());
+        assert!(dialogs.with(|h| h.confirm_by_id(&ctx, picker)));
+        panel.frame();
+        panel.frame();
+        assert_eq!(setting(&panel, "lights"), (json!([{"color": "#ffffff"}]), history + 1), "{stored}");
+    }
+
+    let mut app = app();
+    app.run("effect.apply", json!({"effect": "threeD.extrude", "item": null})).unwrap();
+    let st = app.session.active_mut().unwrap();
+    let id = st.selection.objects[0];
+    let node = std::sync::Arc::make_mut(&mut st.doc).node_mut(id).unwrap();
+    node.appearance.effects[0].params["lights"] = json!([false]);
+    let mut panel = with_dialogs(app, "lighting");
+    let picker = press_well(&mut panel, "Color");
+    refuses(&mut panel, picker, "This light can't take a color.");
+    assert_eq!(setting(&panel, "lights").0, json!([false]));
+}
+
+/// The picker writes to the objects selected when it opened, whatever is selected at its OK, and gives them all the
+/// first object's color when OK leaves the opening color as it is. An object with a list of lights keeps the
+/// single light's color it stores unused. A classic effect keeps its list when the picker colors a modern light.
+#[test]
+fn the_lights_color_picker_writes_to_the_objects_it_opened_for() {
+    let mut app = app();
+    app.run("effect.apply", json!({"effect": "threeD.extrude", "item": null, "params": {"lightColor": "#112233"}})).unwrap();
+    let a = app.session.active().unwrap().selection.objects[0].0;
+    let add = |app: &mut VectorcraftApp, effect: &str, params: Value| {
+        let id = app.run("shape.rectangle", json!({"x": 250, "y": 250, "width": 80, "height": 80})).unwrap()["id"].as_u64().unwrap();
+        app.run("effect.apply", json!({"effect": effect, "item": null, "params": params})).unwrap();
+        id
+    };
+    let b = add(&mut app, "threeD.extrude", json!({"lightColor": "#445566"}));
+    let c = add(&mut app, "threeD.extrude", json!({"lightColor": "#778899"}));
+    let lights = json!([{"color": "#0000ff"}]);
+    let listed = add(&mut app, "threeD.extrude", json!({"lightColor": "#aabbcc", "lights": lights}));
+    let classic = add(&mut app, "threeD.classicExtrude", json!({"lights": lights}));
+    app.run("select.set", json!({"ids": [a, b, listed]})).unwrap();
+    let mut panel = with_dialogs(app, "lighting");
+    assert_eq!(panel.value_role("Color", craft::ui::contract::Role::COLOR_WELL).as_deref(), Some("Mixed"));
+    let picker = press_well(&mut panel, "Color");
+    panel.app().run("select.set", json!({"ids": [c]})).unwrap();
+    let history = undo_len(&panel.app());
+    let (dialogs, ctx) = (panel.app().dialogs().unwrap(), panel.ctx().clone());
+    assert!(dialogs.with(|h| h.confirm_by_id(&ctx, picker)));
+    panel.frame();
+    panel.frame();
+    let param = |panel: &crate::tests::panel_harness::Panel, id: u64, key: &str| {
+        let app = panel.app();
+        let node = app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap();
+        node.appearance.effects[0].params[key].clone()
+    };
+    assert_eq!([a, b, c, listed].map(|id| param(&panel, id, "lightColor")), ["#112233", "#112233", "#778899", "#aabbcc"].map(|hex| json!(hex)));
+    assert_eq!(undo_len(&panel.app()), history + 1);
+    panel.app().run("select.set", json!({"ids": [a, b]})).unwrap();
+    panel.frame();
+    assert_eq!(panel.value_role("Color", craft::ui::contract::Role::COLOR_WELL).as_deref(), Some("#112233"));
+
+    assert_eq!(param(&panel, listed, "lights"), lights);
+    assert_eq!(param(&panel, classic, "lights"), lights);
+    panel.app().run("select.set", json!({"ids": [listed, classic]})).unwrap();
+    panel.frame();
+    let picker = press_well(&mut panel, "Color");
+    close_picker(&mut panel, picker, "#ff8040", true);
+    assert_eq!(param(&panel, listed, "lights"), json!([{"color": "#ff8040"}]));
+    assert_eq!(param(&panel, classic, "lights"), lights);
+}
+
+/// The custom shading color of a classic effect opens the picker in the panel too, and an OK after another document
+/// came to the front changes neither document.
+#[test]
+fn the_custom_shading_color_swatch_opens_the_color_picker() {
+    let mut app = app();
+    let params = json!({"surface": "plastic", "shadingColor": "custom", "shadingCustom": "#336699"});
+    app.run("effect.apply", json!({"effect": "threeD.classicExtrude", "item": null, "params": params})).unwrap();
+    let st = app.session.active_mut().unwrap();
+    let id = st.selection.objects[0];
+    let node = std::sync::Arc::make_mut(&mut st.doc).node_mut(id).unwrap();
+    node.appearance.effects[0].params["shadingCustom"] = json!("ff0000 ");
+    let mut panel = with_dialogs(app, "lighting");
+    assert_eq!(panel.value_role("Color", craft::ui::contract::Role::COLOR_WELL).as_deref(), Some("#000000"));
+    let picker = press_well(&mut panel, "Color");
+    assert_eq!(panel.app().color_dialogs.pickers.last().unwrap().start.to_hex(), "#000000");
+    close_picker(&mut panel, picker, "#ff8040", true);
+    assert_eq!(effect(&panel.app()).1["shadingCustom"], json!("#ff8040"));
+
+    let picker = press_well(&mut panel, "Color");
+    panel.app().run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    refuses(&mut panel, picker, "The active document changed while the Color Picker was open");
+    panel.app().run("document.activate", json!({"index": 0})).unwrap();
+    assert_eq!(effect(&panel.app()).1["shadingCustom"], json!("#ff8040"));
+
+    let other = panel.app().run("shape.rectangle", json!({"x": 250, "y": 250, "width": 80, "height": 80})).unwrap()["id"].as_u64().unwrap();
+    let params = json!({"surface": "plastic", "shadingColor": "custom", "shadingCustom": "#FF8040"});
+    panel.app().run("effect.apply", json!({"effect": "threeD.classicExtrude", "item": null, "params": params})).unwrap();
+    panel.app().run("select.set", json!({"ids": [id.0, other]})).unwrap();
+    panel.frame();
+    assert_eq!(panel.value_role("Color", craft::ui::contract::Role::COLOR_WELL).as_deref(), Some("#ff8040"));
+
+    let modern = panel.app().run("shape.rectangle", json!({"x": 50, "y": 250, "width": 80, "height": 80})).unwrap()["id"].as_u64().unwrap();
+    panel.app().run("effect.apply", json!({"effect": "threeD.extrude", "item": null, "params": {"depth": 40.0}})).unwrap();
+    panel.app().run("select.set", json!({"ids": [id.0, modern]})).unwrap();
+    panel.frame();
+    let picker = press_well(&mut panel, "Color");
+    panel.app().run("effect.setParams", json!({"ids": [modern], "index": 0, "item": null, "params": {"depth": 80.0}})).unwrap();
+    let history = undo_len(&panel.app());
+    close_picker(&mut panel, picker, "#00ff00", true);
+    assert_eq!(setting(&panel, "shadingCustom"), (json!("#00ff00"), history + 1));
+}
+
+/// A material's Base Color swatch sets the material's color in one undo step and keeps its opacity. An OK after the
+/// material was replaced by another of its name, or deleted, changes nothing.
+#[test]
+fn a_materials_base_color_swatch_opens_the_color_picker() {
+    let mut app = app();
+    let surface = json!({"roughness": 0.5, "metallic": 0.2, "baseColor": [1.0, 1.0, 1.0, 0.5]});
+    app.run("material.new", json!({"name": "Paint", "surface": surface})).unwrap();
+    super::material_library::select_imported(&mut app, "Paint");
+    let mut panel = with_dialogs(app, "materials");
+    let base = |panel: &crate::tests::panel_harness::Panel| panel.app().session.doc().unwrap().doc.material("Paint").unwrap().surface.base_color;
+    let history = undo_len(&panel.app());
+    let picker = press_well(&mut panel, "Base Color");
+    close_picker(&mut panel, picker, "#ffffff", true);
+    assert_eq!(undo_len(&panel.app()), history, "the color it already has records no undo step");
+    let picker = press_well(&mut panel, "Base Color");
+    close_picker(&mut panel, picker, "#ff0000", true);
+    assert_eq!((base(&panel), undo_len(&panel.app())), (Some([1.0, 0.0, 0.0, 0.5]), history + 1));
+
+    let changed = "The material changed while the Color Picker was open. Open it again to continue.";
+    let picker = press_well(&mut panel, "Base Color");
+    panel.app().run("material.delete", json!({"name": "Paint"})).unwrap();
+    panel.app().run("material.new", json!({"name": "Paint", "surface": {"roughness": 0.9, "metallic": 0.0}})).unwrap();
+    refuses(&mut panel, picker, changed);
+    assert_eq!(base(&panel), None, "the new material keeps the artwork's color");
+    let picker = press_well(&mut panel, "Base Color");
+    panel.app().run("material.delete", json!({"name": "Paint"})).unwrap();
+    refuses(&mut panel, picker, changed);
+}
+
 /// The lighting widget's part for light `n` (from 1): its screen-reader name and the control to press.
 fn light(fixture: &Fixture, n: usize) -> (String, craft::ui::testing::Target) {
     let tree = fixture.tree();
@@ -1107,6 +1756,51 @@ fn the_lighting_widget_selects_a_light_and_moves_it_behind_the_object() {
     fixture.click(&to_front);
     assert_eq!(behind(), [json!(false), json!(false)]);
     assert_eq!(undo_len(&app.borrow()), history + 2);
+}
+
+/// The reset dot beside a light's Intensity sets the default the effect draws with, for the single light and for the
+/// selected light of a list, each click one undo step.
+#[test]
+fn the_intensity_reset_dot_sets_the_default_the_effect_draws_with() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+
+    let mut app = app();
+    app.run("effect.apply", json!({"effect": "threeD.revolve", "item": null, "params": {"lightIntensity": 35.0}})).unwrap();
+    app.three_d.page = "lighting".into();
+    let mut panel = Panel::new(app, show);
+    let reset = |panel: &mut Panel| {
+        let shapes = panel.clipped_shapes();
+        let dot = panel.part_rect_role("Intensity", Role::LABEL, craft::behavior::PartKey::new("reset")).expect("the Intensity reset dot");
+        let filled = |shape: &egui::Shape| matches!(shape, egui::Shape::Circle(mark) if dot.contains(mark.center) && mark.fill.a() > 0);
+        assert!(shapes.iter().any(|(_, shape)| filled(shape)), "the reset dot is painted filled");
+        panel.click_at(dot.center());
+    };
+    let merged = |panel: &Panel| {
+        let (id, params) = effect(&panel.app());
+        vectorcraft_effects::merged_params(&id, &params)
+    };
+    let history = undo_len(&panel.app());
+    reset(&mut panel);
+    let default = vectorcraft_effects::default_params("threeD.revolve").unwrap()["lightIntensity"].as_f64();
+    assert_eq!(merged(&panel)["lightIntensity"].as_f64(), default, "the single light's default");
+    assert!(merged(&panel)["lights"].is_null());
+    assert_eq!(undo_len(&panel.app()), history + 1);
+
+    panel.type_into("Intensity", "35");
+    panel.click("Add Light");
+    panel.type_into("Intensity", "45");
+    let before = merged(&panel)["lights"].clone();
+    assert_eq!(before.as_array().map(Vec::len), Some(2));
+    assert_eq!(before[0]["intensity"].as_f64(), Some(35.0));
+    assert_eq!(before[1]["intensity"].as_f64(), Some(45.0), "the added light is selected");
+    let history = undo_len(&panel.app());
+    reset(&mut panel);
+    let after = merged(&panel)["lights"].clone();
+    let default = vectorcraft_three_d::Light::default().intensity * 100.0;
+    assert_eq!(after[1]["intensity"].as_f64(), Some(default), "the default of a light in a list");
+    assert_eq!(after[0], before[0], "the other light stays as it is");
+    assert_eq!(undo_len(&panel.app()), history + 1);
 }
 
 /// The lights' list, buttons and sphere are one group and the selected light's settings another, a stack gap apart;
@@ -1372,4 +2066,788 @@ fn export_3d_object_state_is_worked_out_once_per_revision() {
     app.run("select.none", json!({})).unwrap();
     painted_text(&mut app, show);
     assert_eq!(app.canvas.three_d_exportable, Some((key(&app), false)));
+}
+
+/// The Materials tab's Properties show Roughness and Metallic, and a change of them is one undo
+/// step that writes the effect's `material`.
+#[test]
+fn the_materials_tab_sets_roughness_and_metallic_in_one_undo_step() {
+    let (mut app, ctx) = materials_app();
+    ctx.enable_accesskit();
+    let nodes = controls(&mut app, &ctx);
+    named(&nodes, "Roughness");
+    named(&nodes, "Metallic");
+    let history = undo_len(&app);
+    let before = begin(&mut app, GESTURE);
+    update(&mut app, GESTURE, &[("material", json!({"roughness": 0.3, "metallic": 0.6}))]);
+    commit(&mut app, GESTURE, before);
+    assert_eq!(undo_len(&app), history + 1);
+    assert_eq!(effect(&app).1["material"], json!({"roughness": 0.3, "metallic": 0.6}));
+}
+
+/// A drag that goes back to the value it began with previews that value again, and its release leaves the effect
+/// as it was without an undo step.
+#[test]
+fn a_drag_back_to_its_start_value_restores_it() {
+    let (mut app, _) = materials_app();
+    let history = undo_len(&app);
+    let start = effect(&app).1;
+    let before = begin(&mut app, GESTURE);
+    update(&mut app, GESTURE, &[("material", json!({"roughness": 1.0, "metallic": 0.5}))]);
+    assert_eq!(effect(&app).1["material"]["metallic"], 0.5);
+    update(&mut app, GESTURE, &[("material", json!({"roughness": 1.0, "metallic": 0.0}))]);
+    assert_eq!(effect(&app).1["material"]["metallic"].as_f64().unwrap_or(0.0), 0.0, "the preview follows the slider back");
+    commit(&mut app, GESTURE, before);
+    assert_eq!(effect(&app).1, start);
+    assert_eq!(undo_len(&app), history);
+    assert!(!app.session.in_interaction());
+}
+
+/// A Metallic slider dragged away and back on an effect whose `material` leaves Metallic out keeps the effect as it
+/// was and records no undo step.
+#[test]
+fn a_metallic_drag_back_to_its_start_keeps_a_partial_material() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+
+    let (mut app, _) = materials_app();
+    app.run("effect.setParams", json!({"index": 0, "item": null, "params": {"material": {"roughness": 0.3}}})).unwrap();
+    let mut panel = Panel::new(app, show);
+    let start = effect(&panel.app()).1;
+    let history = undo_len(&panel.app());
+    let slider = panel.rect_role("Metallic", Role::SLIDER);
+    panel.drag_hold_role("Metallic", Role::SLIDER, egui::vec2(10.0, 0.0));
+    panel.frame_with(vec![egui::Event::PointerMoved(slider.center() + egui::vec2(30.0, 0.0))]);
+    assert!(effect(&panel.app()).1["material"]["metallic"].as_f64().unwrap() > 0.0);
+    // Past the slider's left end, Metallic is back at 0.
+    panel.frame_with(vec![egui::Event::PointerMoved(slider.left_center() - egui::vec2(20.0, 0.0))]);
+    assert_eq!(effect(&panel.app()).1, start, "the held drag shows the effect as it began");
+    panel.release();
+    assert_eq!(effect(&panel.app()).1, start);
+    assert_eq!(undo_len(&panel.app()), history);
+}
+
+fn selected_materials(app: &VectorcraftApp) -> Vec<Value> {
+    let st = app.session.active().unwrap();
+    st.selection
+        .objects
+        .iter()
+        .map(|id| {
+            let t = super::find(st.doc.node(*id).unwrap()).unwrap();
+            let material = vectorcraft_effects::merged_params(&t.effect, &t.params)["material"].clone();
+            json!({"roughness": material.get("roughness").and_then(Value::as_f64).unwrap_or(1.0),
+                "metallic": material.get("metallic").and_then(Value::as_f64).unwrap_or(0.0)})
+        })
+        .collect()
+}
+
+/// A Roughness and a Metallic the selected objects hold with different values are shown blank with their reset dots
+/// filled; a typed Roughness sets it on every object and keeps each object's Metallic.
+#[test]
+fn a_mixed_material_shows_its_defaults_and_sets_every_object() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+
+    let (mut app, _) = materials_app();
+    let a = app.session.active().unwrap().selection.objects[0].0;
+    app.run("effect.setParams", json!({"index": 0, "item": null, "params": {"material": {"roughness": 0.5}}})).unwrap();
+    let b = app.run("shape.rectangle", json!({"x": 250, "y": 100, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+    app.run("effect.apply", json!({"effect": "threeD.extrude", "item": null, "params": {"material": {"roughness": 0.2, "metallic": 1.0}}})).unwrap();
+    app.run("select.set", json!({"ids": [a, b]})).unwrap();
+    app.three_d.page = "materials".into();
+    let mut panel = Panel::new(app, show);
+    for name in ["Roughness", "Metallic"] {
+        assert!(panel.shows_role(name, Role::SLIDER));
+        assert_eq!(panel.value_role(name, Role::SPIN_BUTTON).as_deref(), Some(""), "a mixed {name} is shown blank");
+        assert!(panel.part_rect_role(name, Role::LABEL, craft::behavior::PartKey::new("reset")).is_some(), "{name} has a filled reset dot");
+    }
+    let history = undo_len(&panel.app());
+    let (fields, _) = mixed_settings(&panel.app());
+    assert!(fields.is_mixed("__materialRoughness"));
+    assert!(fields.is_mixed("__materialMetallic"));
+    panel.type_into("Roughness", "0.4");
+    assert_eq!(undo_len(&panel.app()), history + 1);
+    assert_eq!(selected_materials(&panel.app()), vec![json!({"roughness": 0.4, "metallic": 0.0}), json!({"roughness": 0.4, "metallic": 1.0})]);
+    let (fields, _) = mixed_settings(&panel.app());
+    assert!(!fields.is_mixed("__materialRoughness"));
+    assert!(fields.is_mixed("__materialMetallic"));
+    assert_eq!(panel.value_role("Roughness", Role::SPIN_BUTTON).unwrap().parse::<f64>().unwrap(), 0.4);
+}
+
+/// Numeric entry commits once, unchanged entry does nothing, a slider drag commits on release,
+/// and the reset dot applies to every selected effect in one step.
+#[test]
+fn the_materials_sliders_commit_typing_dragging_and_resetting() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+
+    let (app, _) = materials_app();
+    let mut panel = Panel::new(app, show);
+    let history = undo_len(&panel.app());
+    let journal = panel.app().session.journal.len();
+    panel.type_into("Roughness", "0.3");
+    assert_eq!(undo_len(&panel.app()), history + 1);
+    assert_eq!(effect(&panel.app()).1["material"], json!({"roughness": 0.3, "metallic": 0.0}));
+    {
+        let app = panel.app();
+        let commands = app.session.journal.since(journal);
+        assert_eq!(commands.len(), 1, "typing commits one command");
+        assert_eq!(commands[0].0, "effect.setParams");
+    }
+    let params = effect(&panel.app()).1;
+    panel.type_into("Roughness", "0.3");
+    assert_eq!(undo_len(&panel.app()), history + 1, "typing the same value adds no undo step");
+    assert_eq!(effect(&panel.app()).1, params);
+
+    let from = panel.rect_role("Metallic", Role::SLIDER).center();
+    panel.drag_hold_role("Metallic", Role::SLIDER, egui::vec2(10.0, 0.0));
+    for dx in [15.0, 20.0, 25.0] {
+        panel.frame_with(vec![egui::Event::PointerMoved(from + egui::vec2(dx, 0.0))]);
+        assert!(panel.app().session.in_interaction());
+        assert_eq!(undo_len(&panel.app()), history + 1, "a held drag adds no undo step");
+    }
+    let preview = effect(&panel.app()).1;
+    assert!(preview["material"]["metallic"].as_f64().unwrap() > 0.0);
+    panel.release();
+    assert_eq!(undo_len(&panel.app()), history + 2, "release records the whole drag once");
+    assert_eq!(effect(&panel.app()).1, preview);
+    assert!(!panel.app().session.in_interaction());
+
+    {
+        let mut app = panel.app();
+        let a = app.session.active().unwrap().selection.objects[0].0;
+        let b = app.run("shape.rectangle", json!({"x": 250, "y": 100, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+        app.run("effect.apply", json!({"effect": "threeD.inflate", "item": null, "params": {"material": {"roughness": 0.2, "metallic": 1.0}}}))
+            .unwrap();
+        app.run("select.set", json!({"ids": [a, b]})).unwrap();
+    }
+    panel.frame();
+    let before = selected_materials(&panel.app());
+    let history = undo_len(&panel.app());
+    let reset = panel.part_rect_role("Roughness", Role::LABEL, craft::behavior::PartKey::new("reset")).unwrap();
+    panel.click_at(reset.center());
+    assert_eq!(undo_len(&panel.app()), history + 1, "reset is one step for the selection");
+    let after = selected_materials(&panel.app());
+    for (before, after) in before.iter().zip(after) {
+        assert_eq!(after["roughness"], 1.0);
+        assert_eq!(after["metallic"], before["metallic"]);
+    }
+}
+
+#[test]
+fn rendered_warning_reaches_the_status_bar() {
+    let mut app = app();
+    let a = app.session.active().unwrap().selection.objects[0].0;
+    let b = app.run("shape.rectangle", json!({"x": 250, "y": 100, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+    app.run(
+        "paint.setFill",
+        json!({"gradient": {"kind": "linear", "stops": [
+            {"offset": 0, "color": "#000000"}, {"offset": 1, "color": "#ffffff"}
+        ]}}),
+    )
+    .unwrap();
+    app.run("select.set", json!({"ids": [a, b]})).unwrap();
+    set_type(&mut app, "extrude").unwrap();
+    super::set_render(&mut app, "rendered", None);
+    assert_eq!(app.ui.status, vectorcraft_effects::rendered::OPAQUE_ONLY);
+    app.ui.status.clear();
+    super::set_render(&mut app, "rendered", Some("low"));
+    assert_eq!(app.ui.status, vectorcraft_effects::rendered::OPAQUE_ONLY);
+}
+
+#[test]
+fn live_rendered_edits_report_fallback_for_single_and_batched_targets() {
+    for count in [1, 2] {
+        let mut app = app();
+        let a = app.session.active().unwrap().selection.objects[0].0;
+        let mut ids = vec![a];
+        if count == 2 {
+            let b = app.run("shape.rectangle", json!({"x": 250, "y": 100, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+            ids.push(b);
+        }
+        app.run("select.set", json!({"ids": ids})).unwrap();
+        app.run(
+            "paint.setFill",
+            json!({"gradient": {"kind": "linear", "stops": [
+                {"offset": 0, "color": "#000000"}, {"offset": 1, "color": "#ffffff"}
+            ]}}),
+        )
+        .unwrap();
+        set_type(&mut app, "extrude").unwrap();
+        super::set_render(&mut app, "rendered", Some("low"));
+        for phase in [Live::Dragging, Live::Released] {
+            app.ui.status.clear();
+            send(&mut app, Map::from_iter([("depth".into(), json!(40))]), phase);
+            assert_eq!(app.ui.status, vectorcraft_effects::rendered::OPAQUE_ONLY, "{count} targets");
+        }
+    }
+}
+
+/// A live edit whose preview has no warning clears the warning an earlier preview showed, and
+/// leaves a status line that something else set in between.
+#[test]
+fn a_live_edit_without_a_warning_clears_the_earlier_one() {
+    let gradient = json!({"gradient": {"kind": "linear", "stops": [
+        {"offset": 0, "color": "#000000"}, {"offset": 1, "color": "#ffffff"}
+    ]}});
+    let mut app = app();
+    app.run("paint.setFill", gradient.clone()).unwrap();
+    set_type(&mut app, "extrude").unwrap();
+    super::set_render(&mut app, "rendered", Some("low"));
+    send(&mut app, Map::from_iter([("depth".into(), json!(40))]), Live::Released);
+    assert_eq!(app.ui.status, vectorcraft_effects::rendered::OPAQUE_ONLY);
+    app.run("paint.setFill", json!({"color": "#ff0000"})).unwrap();
+    send(&mut app, Map::from_iter([("depth".into(), json!(50))]), Live::Released);
+    assert_eq!(app.ui.status, "");
+
+    app.run("paint.setFill", gradient.clone()).unwrap();
+    send(&mut app, Map::from_iter([("depth".into(), json!(60))]), Live::Released);
+    assert_eq!(app.ui.status, vectorcraft_effects::rendered::OPAQUE_ONLY);
+    app.status("Something else");
+    app.run("paint.setFill", json!({"color": "#ff0000"})).unwrap();
+    send(&mut app, Map::from_iter([("depth".into(), json!(70))]), Live::Released);
+    assert_eq!(app.ui.status, "Something else");
+
+    // A newer status line with the same text is kept too.
+    app.run("paint.setFill", gradient.clone()).unwrap();
+    send(&mut app, Map::from_iter([("depth".into(), json!(80))]), Live::Released);
+    app.status(vectorcraft_effects::rendered::OPAQUE_ONLY);
+    app.run("paint.setFill", json!({"color": "#ff0000"})).unwrap();
+    send(&mut app, Map::from_iter([("depth".into(), json!(90))]), Live::Released);
+    assert_eq!(app.ui.status, vectorcraft_effects::rendered::OPAQUE_ONLY);
+}
+
+/// A drag whose preview falls back to shaded faces and is then canceled, or dragged back to where it
+/// began, clears the fallback warning, since the restored settings render; a newer status line stays.
+#[test]
+fn a_canceled_drag_clears_the_fallback_warning_its_preview_showed() {
+    let fresh = || {
+        let mut app = app();
+        app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 500, "height": 500})).unwrap();
+        let render = json!({"mode": "rendered", "quality": "low", "resolution": 300});
+        app.run("effect.apply", json!({"effect": "threeD.extrude", "item": null, "params": {"depth": 50, "render": render}})).unwrap();
+        app.ui.status.clear();
+        app
+    };
+    let too_large = vectorcraft_effects::rendered::TOO_LARGE;
+    for back in [false, true] {
+        let mut app = fresh();
+        let before = begin(&mut app, GESTURE);
+        update(&mut app, GESTURE, &[("depth", json!(2000.0))]);
+        assert_eq!(app.ui.status, too_large);
+        if back {
+            update(&mut app, GESTURE, &[("depth", json!(50.0))]);
+        } else {
+            pass(&mut app, &before, EditEvent::cancel(GESTURE, CancelReason::Escape, None));
+        }
+        assert_eq!(effect(&app).1["depth"], 50.0);
+        assert_eq!(app.ui.status, "", "dragged back: {back}");
+    }
+    let mut app = fresh();
+    let before = begin(&mut app, GESTURE);
+    update(&mut app, GESTURE, &[("depth", json!(2000.0))]);
+    app.status("Something else");
+    pass(&mut app, &before, EditEvent::cancel(GESTURE, CancelReason::Escape, None));
+    assert_eq!(app.ui.status, "Something else");
+
+    // A warning an earlier edit of other objects showed stays when a drag that showed none is canceled.
+    let mut app = fresh();
+    let square = app.session.active().unwrap().selection.objects[0].0;
+    let a = app.run("shape.rectangle", json!({"x": 600, "y": 0, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+    let b = app.run("shape.rectangle", json!({"x": 750, "y": 0, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [a, b]})).unwrap();
+    app.run(
+        "paint.setFill",
+        json!({"gradient": {"kind": "linear", "stops": [
+            {"offset": 0, "color": "#000000"}, {"offset": 1, "color": "#ffffff"}
+        ]}}),
+    )
+    .unwrap();
+    set_type(&mut app, "extrude").unwrap();
+    super::set_render(&mut app, "rendered", Some("low"));
+    app.ui.status.clear();
+    send(&mut app, Map::from_iter([("depth".into(), json!(40))]), Live::Released);
+    assert_eq!(app.ui.status, vectorcraft_effects::rendered::OPAQUE_ONLY);
+    app.run("select.set", json!({"ids": [square]})).unwrap();
+    let before = begin(&mut app, GESTURE);
+    update(&mut app, GESTURE, &[("depth", json!(60.0))]);
+    pass(&mut app, &before, EditEvent::cancel(GESTURE, CancelReason::Escape, None));
+    assert_eq!(app.ui.status, vectorcraft_effects::rendered::OPAQUE_ONLY);
+}
+
+/// Raster Settings OK shows why a rendered image falls back to shaded faces at a higher resolution.
+#[test]
+fn raster_settings_rendered_warning_reaches_the_status_bar() {
+    use craft::ui::dialog::dialog_id;
+
+    use crate::tests::panel_harness::Panel;
+
+    let mut app = app();
+    let id = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 3000, "height": 3000})).unwrap()["id"].as_u64().unwrap();
+    app.run(
+        "effect.apply",
+        json!({"effect": "threeD.extrude", "item": null, "params": {"render": {"mode": "rendered", "quality": "low", "resolution": 1}}}),
+    )
+    .unwrap();
+    app.ui.status.clear();
+    let mut panel = Panel::new(app, show_with_dialogs);
+    panel.frame();
+    panel.click("Render Settings");
+    panel.click("Raster Settings…");
+    panel.frame();
+    let (dialog, ctx) = (dialog_id(super::raster::KIND), panel.ctx().clone());
+    panel.app().dialogs().unwrap().with(|host| host.set_json_field(&ctx, dialog, "resolution", json!(2400))).unwrap();
+    panel.app().dialogs().unwrap().with(|host| host.confirm_by_id(&ctx, dialog));
+    panel.frame();
+    panel.frame();
+    assert_eq!(render_of(&panel.app(), id)["resolution"].as_f64(), Some(2400.0));
+    assert_eq!(panel.app().ui.status, vectorcraft_effects::rendered::TOO_LARGE);
+    panel.click("Render Settings");
+    panel.click("Raster Settings…");
+    panel.frame();
+    panel.app().dialogs().unwrap().with(|host| host.set_json_field(&ctx, dialog, "resolution", json!(1))).unwrap();
+    panel.app().dialogs().unwrap().with(|host| host.confirm_by_id(&ctx, dialog));
+    panel.frame();
+    panel.frame();
+    assert_eq!(render_of(&panel.app(), id)["resolution"].as_f64(), Some(1.0));
+    assert_eq!(panel.app().ui.status, "", "a resolution that renders again clears the warning");
+}
+
+/// Raster Settings OK keeps a rendered warning that a selected object outside the dialog still
+/// gives after the objects the dialog opened on render again.
+#[test]
+fn raster_settings_keeps_the_warning_of_another_selected_object() {
+    use craft::ui::dialog::dialog_id;
+
+    use crate::tests::panel_harness::Panel;
+
+    let mut app = app();
+    let render = json!({"render": {"mode": "rendered", "quality": "low", "resolution": 2400}});
+    let mut big = || {
+        let id = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 3000, "height": 3000})).unwrap()["id"].as_u64().unwrap();
+        app.run("effect.apply", json!({"effect": "threeD.extrude", "item": null, "params": render})).unwrap();
+        id
+    };
+    let (p, q) = (big(), big());
+    // An object with a gradient fill, selected first, gives another warning.
+    let o = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+    let gradient = json!({"kind": "linear", "stops": [{"offset": 0, "color": "#000000"}, {"offset": 1, "color": "#ffffff"}]});
+    app.run("paint.setFill", json!({"gradient": gradient})).unwrap();
+    app.run("effect.apply", json!({"effect": "threeD.extrude", "item": null, "params": {"render": {"mode": "rendered", "quality": "low"}}})).unwrap();
+    app.run("select.set", json!({"ids": [o]})).unwrap();
+    assert_eq!(super::rendered_warning_of(&app, &[o]).as_deref(), Some(vectorcraft_effects::rendered::OPAQUE_ONLY));
+    app.run("select.set", json!({"ids": [q]})).unwrap();
+    app.ui.status = vectorcraft_effects::rendered::TOO_LARGE.to_owned();
+    let mut panel = Panel::new(app, show_with_dialogs);
+    panel.frame();
+    panel.click("Render Settings");
+    panel.click("Raster Settings…");
+    panel.frame();
+    let (dialog, ctx) = (dialog_id(super::raster::KIND), panel.ctx().clone());
+    panel.app().run("select.set", json!({"ids": [o, p, q]})).unwrap();
+    panel.app().dialogs().unwrap().with(|host| host.set_json_field(&ctx, dialog, "resolution", json!(1))).unwrap();
+    panel.app().dialogs().unwrap().with(|host| host.confirm_by_id(&ctx, dialog));
+    panel.frame();
+    panel.frame();
+    assert_eq!(render_of(&panel.app(), q)["resolution"].as_f64(), Some(1.0));
+    assert_eq!(render_of(&panel.app(), p)["resolution"].as_f64(), Some(2400.0));
+    assert_eq!(panel.app().ui.status, vectorcraft_effects::rendered::TOO_LARGE, "the other selected object still falls back");
+}
+
+/// After an undo group that created the object Raster Settings opened on is canceled, OK keeps the
+/// dialog open even when the same steps make an equal object with the same id again.
+#[test]
+fn raster_settings_ok_is_refused_after_a_canceled_undo_group() {
+    use crate::tests::panel_harness::Panel;
+
+    let (mut app, a, _) = two_renders();
+    let make = |app: &mut VectorcraftApp| {
+        let c = app.run("shape.rectangle", json!({"x": 500, "y": 100, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+        app.run("effect.apply", json!({"effect": "threeD.extrude", "item": null})).unwrap();
+        let render = json!({"mode": "rendered", "resolution": 150});
+        app.run("effect.setParams", json!({"index": 0, "item": null, "params": {"render": render}})).unwrap();
+        c
+    };
+    app.session.begin_undo_group();
+    let c = make(&mut app);
+    let mut panel = Panel::new(app, show_with_dialogs);
+    panel.frame();
+    panel.click("Render Settings");
+    panel.click("Raster Settings…");
+    panel.frame();
+    panel.app().session.end_undo_group(true);
+    assert!(panel.app().session.active().unwrap().doc.node(vectorcraft_doc::NodeId(c)).is_none());
+    assert_eq!(make(&mut panel.app()), c, "the same steps make an object with the same id");
+    assert_refused(&mut panel, a, c);
+}
+
+/// While a Shape Builder merge is computed on another thread, Raster Settings OK keeps the dialog
+/// open and the merge pending, and leaves the render settings as they are.
+#[test]
+fn raster_settings_ok_is_refused_while_a_tool_edit_is_pending() {
+    use craft::ui::dialog::{HeldOk, dialog_id};
+    use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
+
+    use crate::tests::panel_harness::Panel;
+
+    let (mut app, a, b) = two_renders();
+    let rects: Vec<u64> = (0..40)
+        .map(|k| app.run("shape.rectangle", json!({"x": 1000 + k * 10, "y": 0, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap())
+        .collect();
+    app.run("select.set", json!({"ids": [b]})).unwrap();
+    let mut panel = Panel::new(app, show_with_dialogs);
+    panel.frame();
+    panel.click("Render Settings");
+    panel.click("Raster Settings…");
+    panel.frame();
+    {
+        let mut app = panel.app();
+        app.run("select.set", json!({"ids": rects})).unwrap();
+        app.run("tool.select", json!({"tool": "shapeBuilder"})).unwrap();
+        let view = app.view_info();
+        let at = |kind| PointerEvent {
+            kind,
+            pos: craft_geom::Point::new(1015.0, 10.0),
+            mods: Mods::default(),
+            pressure: 1.0,
+            backquote: false,
+            pen: None,
+        };
+        crate::canvas::dispatch(&mut app, &at(PointerKind::Move), view);
+        app.session.tool_poll(view, true).unwrap();
+        crate::canvas::dispatch(&mut app, &at(PointerKind::Down), view);
+        crate::canvas::dispatch(&mut app, &at(PointerKind::Up), view);
+        assert!(app.session.tool_editing(), "the merge is being computed");
+    }
+    let history = undo_len(&panel.app());
+    assert_refused(&mut panel, a, b);
+    let dialog = dialog_id(super::raster::KIND);
+    let refused = panel.app().dialogs().unwrap().with(|h| h.held_state(dialog));
+    assert!(matches!(refused, Some(HeldOk::Refused(reason)) if format!("{reason:?}").contains("Finish the active edit first.")));
+    assert!(panel.app().session.tool_editing(), "the merge stays pending");
+    assert_eq!(undo_len(&panel.app()), history);
+}
+
+/// Raster Settings OK sets the objects the dialog opened on: an object selected after it opened
+/// keeps its render settings.
+#[test]
+fn raster_settings_ok_keeps_the_objects_it_opened_on() {
+    use craft::ui::dialog::dialog_id;
+
+    use crate::tests::panel_harness::Panel;
+
+    let (mut app, a, b) = two_renders();
+    app.run("select.set", json!({"ids": [b]})).unwrap();
+    let a_before = render_of(&app, a);
+    let mut panel = Panel::new(app, show_with_dialogs);
+    panel.frame();
+    panel.click("Render Settings");
+    panel.click("Raster Settings…");
+    panel.frame();
+    let (dialog, ctx) = (dialog_id(super::raster::KIND), panel.ctx().clone());
+    panel.app().run("select.set", json!({"ids": [a]})).unwrap();
+    panel.app().dialogs().unwrap().with(|host| host.set_json_field(&ctx, dialog, "resolution", json!(300))).unwrap();
+    panel.app().dialogs().unwrap().with(|host| host.confirm_by_id(&ctx, dialog));
+    panel.frame();
+    panel.frame();
+    assert_eq!(render_of(&panel.app(), a), a_before, "the object selected after the dialog opened keeps its settings");
+    assert_eq!(render_of(&panel.app(), b)["resolution"].as_f64(), Some(300.0), "OK sets the object the dialog opened on");
+}
+
+/// After an Undo while Raster Settings is open, OK keeps the dialog open and changes nothing: the
+/// objects it opened on may no longer be the ones with their ids.
+#[test]
+fn raster_settings_ok_is_refused_after_undo() {
+    use crate::tests::panel_harness::Panel;
+
+    let (mut app, a, b) = two_renders();
+    app.run("select.set", json!({"ids": [b]})).unwrap();
+    let mut panel = Panel::new(app, show_with_dialogs);
+    panel.frame();
+    panel.click("Render Settings");
+    panel.click("Raster Settings…");
+    panel.frame();
+    panel.app().run("edit.undo", json!({})).unwrap();
+    assert_refused(&mut panel, a, b);
+}
+
+/// An object locked while Raster Settings is open keeps its settings: OK keeps the dialog open.
+#[test]
+fn raster_settings_ok_is_refused_after_a_lock() {
+    use crate::tests::panel_harness::Panel;
+
+    let (mut app, a, b) = two_renders();
+    app.run("select.set", json!({"ids": [b]})).unwrap();
+    let mut panel = Panel::new(app, show_with_dialogs);
+    panel.frame();
+    panel.click("Render Settings");
+    panel.click("Raster Settings…");
+    panel.frame();
+    panel.app().run("object.lock", json!({})).unwrap();
+    assert_refused(&mut panel, a, b);
+}
+
+/// Raster Settings OK keeps another object's preview in progress and leaves its undo history unchanged.
+#[test]
+fn raster_settings_ok_is_refused_during_another_preview() {
+    use craft::ui::dialog::{HeldOk, dialog_id};
+
+    use crate::tests::panel_harness::Panel;
+
+    let (mut app, a, b) = two_renders();
+    app.run("select.set", json!({"ids": [b]})).unwrap();
+    let mut panel = Panel::new(app, show_with_dialogs);
+    panel.frame();
+    panel.click("Render Settings");
+    panel.click("Raster Settings…");
+    panel.frame();
+    panel.app().run("select.set", json!({"ids": [a]})).unwrap();
+    let before = panel.app().session.active().unwrap().doc.node(vectorcraft_doc::NodeId(a)).unwrap().clone();
+    panel.app().session.begin_interaction("Change fill").unwrap();
+    panel.app().session.preview("paint.setFill", &json!({"color": "#00ff00"})).unwrap();
+    let preview = panel.app().session.active().unwrap().doc.node(vectorcraft_doc::NodeId(a)).unwrap().clone();
+    assert_ne!(preview, before, "the other object has a previewed edit");
+    let history = undo_len(&panel.app());
+    assert_refused(&mut panel, a, b);
+    let dialog = dialog_id(super::raster::KIND);
+    let refused = panel.app().dialogs().unwrap().with(|h| h.held_state(dialog));
+    assert!(matches!(refused, Some(HeldOk::Refused(reason)) if format!("{reason:?}").contains("Finish the active edit first.")));
+    assert_eq!(panel.app().session.active().unwrap().doc.node(vectorcraft_doc::NodeId(a)), Some(&preview));
+    assert!(panel.app().session.in_interaction(), "the other edit stays in progress");
+    assert_eq!(undo_len(&panel.app()), history);
+    panel.app().session.cancel_interaction().unwrap();
+    assert_eq!(panel.app().session.active().unwrap().doc.node(vectorcraft_doc::NodeId(a)), Some(&before));
+}
+
+/// Raster Settings, open, is given a resolution and OK: it stays open, and `a` and `b` keep their
+/// render settings.
+fn assert_refused(panel: &mut crate::tests::panel_harness::Panel, a: u64, b: u64) {
+    use craft::ui::dialog::{HeldOk, dialog_id};
+
+    use crate::tests::panel_harness::Panel;
+
+    let (dialog, ctx) = (dialog_id(super::raster::KIND), panel.ctx().clone());
+    let renders = |panel: &Panel| {
+        let app = panel.app();
+        [render_of(&app, a), render_of(&app, b)]
+    };
+    let before = renders(panel);
+    panel.app().dialogs().unwrap().with(|host| host.set_json_field(&ctx, dialog, "resolution", json!(300))).unwrap();
+    panel.app().dialogs().unwrap().with(|host| host.confirm_by_id(&ctx, dialog));
+    panel.frame();
+    panel.frame();
+    let refused = panel.app().dialogs().unwrap().with(|h| matches!(h.held_state(dialog), Some(HeldOk::Refused(_))));
+    assert!(refused, "OK is refused and the dialog stays open");
+    assert_eq!(renders(panel), before);
+}
+
+/// The panel with the window's dialogs run and their held answers applied, as in the app's frame.
+fn show_with_dialogs(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+    app.ui_ctx = Some(ui.ctx().clone());
+    show(app, ui);
+    if let Some(dialogs) = app.dialogs() {
+        dialogs.with(|host| host.run(ui));
+    }
+    crate::dialogs::host::pump(app, ui.ctx());
+}
+
+/// Two squares with Extrude & Bevel, `a` with the default render settings and `b` rendered at
+/// High quality, 150 ppi, on white, selected `b` first. Returns the app and their ids.
+fn two_renders() -> (VectorcraftApp, u64, u64) {
+    let mut app = app();
+    let a = app.session.active().unwrap().selection.objects[0].0;
+    set_type(&mut app, "extrude").unwrap();
+    let b = app.run("shape.rectangle", json!({"x": 250, "y": 100, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+    app.run("effect.apply", json!({"effect": "threeD.extrude", "item": null})).unwrap();
+    let render = json!({"mode": "rendered", "quality": "high", "resolution": 150, "background": "white"});
+    app.run("effect.setParams", json!({"index": 0, "item": null, "params": {"render": render}})).unwrap();
+    app.run("select.set", json!({"ids": [b, a]})).unwrap();
+    assert_eq!(app.session.active().unwrap().selection.objects[0].0, b);
+    (app, a, b)
+}
+
+/// Object `id`'s 3D effect's render settings.
+fn render_of(app: &VectorcraftApp, id: u64) -> Value {
+    app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().appearance.effects[0].params["render"].clone()
+}
+
+/// Render Settings lists Wireframe, Rendered, the three qualities and Raster Settings…. A mode or
+/// quality the selected objects hold differently shows no check; choosing one sets it on every
+/// object in one undo step, and choosing what every object already holds records none.
+#[test]
+fn render_settings_menu_shows_a_mixed_selection_unchecked() {
+    use craft::behavior::Mixed;
+
+    use crate::tests::panel_harness::Panel;
+
+    let (app, a, b) = two_renders();
+    let mut panel = Panel::new(app, show_with_dialogs);
+    panel.frame();
+    panel.click("Render Settings");
+    for name in ["Wireframe", "Rendered", "Low Quality", "Medium Quality", "High Quality", "Raster Settings…"] {
+        assert!(panel.shows(name), "the menu lists {name}");
+    }
+    for name in ["Wireframe", "Rendered", "High Quality"] {
+        assert_ne!(panel.toggled(name), Some(Mixed::Same(true)), "a mixed selection checks {name}");
+    }
+    let history = undo_len(&panel.app());
+    panel.click("High Quality");
+    assert_eq!(undo_len(&panel.app()), history + 1, "the choice is one undo step for the selection");
+    for id in [a, b] {
+        let render = render_of(&panel.app(), id);
+        assert_eq!((render["mode"].as_str(), render["quality"].as_str()), (Some("rendered"), Some("high")), "{id}");
+    }
+    panel.click("Render Settings");
+    assert_eq!(panel.toggled("Rendered"), Some(Mixed::Same(true)));
+    assert_eq!(panel.toggled("High Quality"), Some(Mixed::Same(true)));
+    panel.click("High Quality");
+    assert_eq!(undo_len(&panel.app()), history + 1, "choosing what every object holds records no undo step");
+}
+
+/// Raster Settings… opens blank on the settings the selected objects hold differently, and OK
+/// leaves those as each object has them. OK sets the edited settings on every object in one undo
+/// step, and records none when every object already holds them.
+#[test]
+fn raster_settings_sets_resolution_and_background() {
+    use craft::ui::dialog::dialog_id;
+    use craft::ui::patterns::form_dialogs::HostedParamDialog;
+
+    use crate::tests::panel_harness::Panel;
+
+    let (app, a, b) = two_renders();
+    let mut panel = Panel::new(app, show_with_dialogs);
+    panel.frame();
+    let (id, ctx) = (dialog_id(super::raster::KIND), panel.ctx().clone());
+    let is_open = |panel: &Panel| panel.app().dialogs().is_some_and(|d| d.with(|host| host.get_mut_by_id::<HostedParamDialog>(id).is_some()));
+    let set = |panel: &Panel, key: &str, value: Value| panel.app().dialogs().unwrap().with(|host| host.set_json_field(&ctx, id, key, value)).unwrap();
+    let ok = |panel: &mut Panel| {
+        panel.app().dialogs().unwrap().with(|host| host.confirm_by_id(&ctx, id));
+        panel.frame();
+        panel.frame();
+    };
+    let open = |panel: &mut Panel| {
+        panel.click("Render Settings");
+        panel.click("Raster Settings…");
+        panel.frame();
+        assert!(is_open(panel));
+    };
+    open(&mut panel);
+    for name in ["Use Document Raster Effects Resolution", "Transparent", "White"] {
+        assert!(panel.shows(name), "the dialog shows {name}");
+    }
+    // One object takes the document's resolution and the other 150 ppi. The switch and resolution
+    // field are mixed, and neither background is picked.
+    use craft::behavior::Mixed;
+    let switch = panel.toggled("Use Document Raster Effects Resolution");
+    assert!(!matches!(switch, Some(Mixed::Same(_))), "the switch shows {switch:?} for a mixed selection");
+    for name in ["Transparent", "White"] {
+        assert_ne!(panel.toggled(name), Some(Mixed::Same(true)), "{name} is shown picked for a mixed selection");
+    }
+    let role = craft::ui::contract::Role::SPIN_BUTTON;
+    assert_eq!(panel.value_role("Resolution (ppi)", role).as_deref(), Some(""), "a mixed resolution field is blank");
+    let history = undo_len(&panel.app());
+    let renders = |panel: &Panel| {
+        let app = panel.app();
+        (render_of(&app, a), render_of(&app, b))
+    };
+    let before = renders(&panel);
+    ok(&mut panel);
+    assert!(!is_open(&panel));
+    assert_eq!(undo_len(&panel.app()), history, "OK with every field blank changes nothing");
+    assert_eq!(renders(&panel), before);
+    open(&mut panel);
+    set(&panel, "background", json!("white"));
+    ok(&mut panel);
+    assert_eq!(undo_len(&panel.app()), history + 1, "OK is one undo step for the selection");
+    assert_eq!(render_of(&panel.app(), a).get("resolution"), None, "a blank resolution stays as the object has it");
+    assert_eq!(render_of(&panel.app(), b)["resolution"], 150);
+    for id in [a, b] {
+        assert_eq!(render_of(&panel.app(), id)["background"], "white", "{id}");
+    }
+    open(&mut panel);
+    set(&panel, "document", json!(false));
+    set(&panel, "resolution", json!(300));
+    ok(&mut panel);
+    assert_eq!(undo_len(&panel.app()), history + 2);
+    for id in [a, b] {
+        assert_eq!(render_of(&panel.app(), id)["resolution"].as_f64(), Some(300.0), "{id}");
+    }
+    open(&mut panel);
+    ok(&mut panel);
+    assert_eq!(undo_len(&panel.app()), history + 2, "OK with what every object holds records no undo step");
+    open(&mut panel);
+    set(&panel, "document", json!(true));
+    ok(&mut panel);
+    for id in [a, b] {
+        assert_eq!(render_of(&panel.app(), id)["resolution"], Value::Null, "{id}");
+    }
+}
+
+/// Raster Settings… shows Color as RGB (in a CMYK document too, since the image is made in RGB),
+/// Grayscale or Bitmap. OK sets the picked model on every object in one undo step; a model the
+/// objects hold differently opens blank and stays as each object has it.
+#[test]
+fn raster_settings_sets_the_color_model() {
+    use craft::ui::contract::Role;
+    use craft::ui::dialog::dialog_id;
+    use craft::ui::patterns::form_dialogs::HostedParamDialog;
+
+    use crate::tests::panel_harness::Panel;
+
+    let (app, a, b) = two_renders();
+    let mut panel = Panel::new(app, show_with_dialogs);
+    panel.frame();
+    let (id, ctx) = (dialog_id(super::raster::KIND), panel.ctx().clone());
+    let is_open = |panel: &Panel| panel.app().dialogs().is_some_and(|d| d.with(|host| host.get_mut_by_id::<HostedParamDialog>(id).is_some()));
+    let set = |panel: &Panel, key: &str, value: Value| panel.app().dialogs().unwrap().with(|host| host.set_json_field(&ctx, id, key, value)).unwrap();
+    let ok = |panel: &mut Panel| {
+        panel.app().dialogs().unwrap().with(|host| host.confirm_by_id(&ctx, id));
+        panel.frame();
+        panel.frame();
+    };
+    let open = |panel: &mut Panel| {
+        panel.click("Render Settings");
+        panel.click("Raster Settings…");
+        panel.frame();
+        assert!(is_open(panel));
+    };
+    open(&mut panel);
+    assert_eq!(panel.value_role("Color", Role::COMBO_BOX).as_deref(), Some("RGB"), "both objects take the document's color mode");
+    let history = undo_len(&panel.app());
+    set(&panel, "colorModel", json!("grayscale"));
+    ok(&mut panel);
+    assert!(!is_open(&panel));
+    assert_eq!(undo_len(&panel.app()), history + 1, "OK is one undo step for the selection");
+    for id in [a, b] {
+        assert_eq!(render_of(&panel.app(), id)["colorModel"], "grayscale", "{id}");
+    }
+    open(&mut panel);
+    assert_eq!(panel.value_role("Color", Role::COMBO_BOX).as_deref(), Some("Grayscale"));
+    ok(&mut panel);
+    assert_eq!(undo_len(&panel.app()), history + 1, "OK with what every object holds records no undo step");
+    panel.app().run("select.set", json!({"ids": [b]})).unwrap();
+    let mut bitmap = render_of(&panel.app(), b);
+    bitmap["colorModel"] = json!("bitmap");
+    panel.app().run("effect.setParams", json!({"index": 0, "item": null, "params": {"render": bitmap}})).unwrap();
+    panel.app().run("select.set", json!({"ids": [b, a]})).unwrap();
+    panel.frame();
+    open(&mut panel);
+    let shown = panel.value_role("Color", Role::COMBO_BOX).unwrap_or_default();
+    assert!(!["RGB", "Grayscale", "Bitmap"].contains(&shown.as_str()), "a mixed color model shows {shown:?}");
+    let history = undo_len(&panel.app());
+    set(&panel, "background", json!("transparent"));
+    ok(&mut panel);
+    assert_eq!(undo_len(&panel.app()), history + 1);
+    assert_eq!(render_of(&panel.app(), a)["colorModel"], "grayscale", "a blank color model stays as each object has it");
+    assert_eq!(render_of(&panel.app(), b)["colorModel"], "bitmap");
+    panel.app().run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
+    panel.frame();
+    open(&mut panel);
+    set(&panel, "colorModel", json!("document"));
+    panel.frame();
+    assert_eq!(panel.value_role("Color", Role::COMBO_BOX).as_deref(), Some("RGB"), "the image is made in RGB in a CMYK document");
+    ok(&mut panel);
+    for id in [a, b] {
+        assert_eq!(render_of(&panel.app(), id)["colorModel"], "document", "{id}");
+    }
 }
