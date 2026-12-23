@@ -493,7 +493,12 @@ impl<'a> Writer<'a> {
     /// The records of graph `n`, with the definitions of the graph designs it uses made
     /// ([`crate::ai_graph::definition`]). `None` when it is written as its art.
     fn graph_records(&mut self, n: &Node) -> Option<crate::ai_graph::Records> {
-        let records = crate::ai_graph::records(n, self.to_art, &mut self.designs)?;
+        let mut records = crate::ai_graph::records(n, self.to_art, &mut self.designs)?;
+        records.paint_axes(|p| {
+            let body = std::mem::take(&mut self.body);
+            self.color(p, true);
+            std::mem::replace(&mut self.body, body)
+        });
         let mut made = vec![];
         for name in &records.designs {
             if self.design_definitions.contains_key(name) {

@@ -15254,6 +15254,7 @@ fn graphs_with_customizations_the_model_cant_keep_stay_plain_art() {
         ("all marks as a column design's target", designed_columns("%_(Bars) 6 16 0 GD\n%_5 2 Gx\n%_GX\n")),
         ("a customization without a design", plain_columns("%_(Bars) 6 16 0 GD\n%_1 0 Gx\n%_GX\n")),
         ("a graph type set for a series", plain_columns("%_(Bars) 6 16 0 GD\n%_1 1 Gx\n%_GX\n")),
+        ("a paint given to a series drawn with copies", designed_columns(&format!("%_(Bars) 6 16 0 GD\n{apply}%_1 Gp\n%_1 Gl\n%_2 0 Gx\n%_GX\n"))),
         ("a customization that isn't applied", plain_columns("%_(Bars) 6 16 0 GD\n%_1 3 Gx\n")),
         ("operands before GX", plain_columns("%_(Bars) 6 16 0 GD\n%_1 3 Gx\n%_1 GX\n")),
         ("a plain column in a series with a design", customized(&format!("%_(Bars) 6 16 0 GD\n{apply}"), [design_copy(110.0), series_bar(140.0)])),
@@ -15266,6 +15267,190 @@ fn graphs_with_customizations_the_model_cant_keep_stay_plain_art() {
         assert_eq!(s.doc.graph_designs.len(), 0, "{what}");
         assert_eq!(s.doc.patterns.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Bars"], "{what}: the definition stays a pattern");
         assert_eq!(art(&s.doc)[0].children().map(Vec::len), Some(3), "{what}: the drawn art is kept");
+    }
+}
+
+/// The one live graph of a file whose layer holds `text`, read without a warning.
+fn one_live_graph(text: &str) -> Box<vectorcraft_doc::GraphSpec> {
+    let r = read(stream7(&layer7("Graph", text)).as_bytes()).unwrap_or_else(|e| panic!("{text}: {e}"));
+    assert_eq!(r.warnings.len(), 0, "{text}: {:?}", r.warnings);
+    let (graphs, tagged) = live_graphs(&r.doc);
+    assert_eq!((graphs.len(), tagged), (1, 2), "{text}");
+    graphs[0].extras().graph.clone().unwrap_or_else(|| panic!("{text}: a live graph"))
+}
+
+/// The series West drawn as a magenta line 1 pt wide.
+fn west_line() -> String {
+    "0 1 0 0 K\n1 w\n140 120 m\n180 150 L\nS\n%_5 2 0 0 Go\n".to_string()
+}
+
+/// A customization that sets a graph style (`Gy` with `Gx`'s customization 1) gives the series it names,
+/// or all of them, a type of their own; the one set last stays. The settings of its lines are the graph's.
+#[test]
+fn a_graphs_customizations_set_the_type_of_the_series_they_name() {
+    let line = "%_7 0 0 14 0 1 0 0 6 44 Gy\n";
+    let (column, lines) = (GraphKind::Column, GraphKind::Line);
+    for (customs, kind, kinds) in [
+        (format!("%_1 Gl\n{line}%_2 1 Gx\n%_GX\n"), column, vec![None, Some(lines)]),
+        // A style of all series is the graph's.
+        (format!("{line}%_1 1 Gx\n%_GX\n%_0 Gl\n{LIVE_STYLE}%_2 1 Gx\n%_GX\n"), lines, vec![Some(column)]),
+        (format!("%_0 Gl\n{line}%_2 1 Gx\n%_GX\n{LIVE_STYLE}%_0 1 Gx\n%_GX\n%_1 Gl\n{line}%_2 1 Gx\n%_GX\n"), column, vec![None, Some(lines)]),
+    ] {
+        let g = one_live_graph(&customized(&customs, [series_bar(110.0), west_line()]));
+        assert_eq!((g.kind, &g.series_kinds), (kind, &kinds), "{customs}");
+        assert_eq!((g.value_axis, g.separate_scales), (vectorcraft_doc::ValueAxisSide::Left, false), "{customs}");
+        assert_eq!(g.series_paints[0].fill, Some(Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0))), "{customs}");
+        let stroke = (g.series_paints[1].stroke.clone(), g.series_paints[1].stroke_width);
+        assert_eq!(stroke, (Some(Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0))), Some(1.0)), "{customs}");
+        assert!(!g.mark_points && g.connect_points && !g.filled_lines, "{customs}: {g:?}");
+    }
+    // The legends go across the top when the whole graph's style puts them there. The series' styles hold
+    // the value as a placeholder.
+    let top = "%_5 0 0 14 0 1 0 1 6 44 Gy\n";
+    for (customs, across_top) in [
+        (format!("{top}%_0 1 Gx\n%_GX\n"), true),
+        (format!("{top}%_0 1 Gx\n%_GX\n{LIVE_STYLE}%_1 Gl\n%_2 1 Gx\n%_GX\n"), true),
+        (format!("{top}%_1 1 Gx\n%_GX\n"), false),
+    ] {
+        let g = one_live_graph(&plain_columns(&customs));
+        assert_eq!((g.kind, g.series_kinds.len(), g.legend_across_top), (column, 0, across_top), "{customs}");
+    }
+    // Lines drawn as shapes, 8 pt wide, with marks, in a graph of columns whose own style has neither.
+    let filled = "%_1 Gl\n%_7 0 0 14 1 1 1 0 8 44 Gy\n%_2 1 Gx\n%_GX\n";
+    let g = one_live_graph(&customized(filled, [series_bar(110.0), band_series(140.0)]));
+    assert_eq!((g.mark_points, g.filled_lines, g.line_width), (true, true, Some(8.0)));
+    assert_eq!(g.series_paints[1].stroke, None, "the bands' outline isn't the series' stroke");
+}
+
+/// A graph style measures its series against the right axis (`whichAxis` 45). A graph with series on both
+/// axes has a scale of its own on each, its series' groups tagged on theirs or on none.
+#[test]
+fn a_graphs_series_on_both_axes_have_separate_scales() {
+    let right = LIVE_STYLE.replace("44 Gy", "45 Gy");
+    let one = plain_columns(&format!("%_1 Gl\n{right}%_2 1 Gx\n%_GX\n"));
+    for (what, text) in [
+        ("tagged on the right axis", one.replace("%_2 2 0 0 Go", "%_2 2 0 4 Go")),
+        ("tagged on no axis", one.clone()),
+        // `useBothAxis` means something only while all series are on one axis.
+        ("both axes alike", one.replace(LIVE_DIALOG, "%_10 2 0 1 90 80 0 Gd\n")),
+        ("the graph's own style on the right axis", plain_columns(&format!("{LIVE_STYLE}%_0 Gl\n%_2 1 Gx\n%_GX\n")).replacen(LIVE_STYLE, &right, 1)),
+    ] {
+        let g = one_live_graph(&text);
+        assert_eq!((g.value_axis, g.separate_scales, g.right_series.as_slice()), (vectorcraft_doc::ValueAxisSide::Both, true, &[1][..]), "{what}");
+        assert_eq!(g.series_kinds.len(), 0, "{what}");
+    }
+}
+
+/// A paint style customization (`1 Gp`) of all series, one, its marks or its legend's leaves the graph
+/// live, its paint operators on `%_` lines painting nothing: the drawn art gives the series' paint.
+#[test]
+fn a_painted_series_keeps_the_paint_its_art_has() {
+    let magenta = series_bar(140.0).replace("0 0 0 1 k", "0 1 0 0 k");
+    let paint = "%_1 Gl\n%_0 A\n%_0 0.5 0.5 0 k 0 O\n%_-- w [4 2] 0 d 0 i 0 J 0 j 4 M\n%_1 0 1 0 0 Gf\n%_1 Gp\n";
+    let targets = [1, 2, 3, 4, 5, 6, 7, 8, 19];
+    for target in targets {
+        let g = one_live_graph(&customized(&format!("{paint}%_{target} 0 Gx\n%_GX\n"), [series_bar(110.0), magenta.clone()]));
+        let fills: Vec<_> = g.series_paints.iter().map(|p| p.fill.clone()).collect();
+        let want = [Color::cmyk(0.0, 0.0, 0.0, 1.0), Color::cmyk(0.0, 1.0, 0.0, 0.0)].map(|c| Some(Paint::solid(c)));
+        assert_eq!(fills, want, "{target}");
+        assert_eq!(g.label_styles, vectorcraft_doc::LabelStyles::default(), "{target}");
+    }
+}
+
+/// [`plain_columns`] with its axis lines stroked by the operators `stroke`, after the customizations
+/// `customs`.
+fn stroked_axes(customs: &str, stroke: &str) -> String {
+    let axes = "0 0 0 1 K\n100 200 m\n100 100 L\n300 100 L\nS\n";
+    let text = plain_columns(customs);
+    assert!(text.contains(axes));
+    text.replace(axes, &format!("{stroke}\n100 200 m\n100 100 L\n300 100 L\nS\n"))
+}
+
+/// A paint style customization of an axis' line or tick marks makes the graph keep the stroke its art
+/// draws them with. Without one, the axis lines keep the graph's default stroke.
+#[test]
+fn painted_axis_lines_keep_the_stroke_their_art_has() {
+    let paint = "%_0.5 0 0 0 K\n%_2 w\n%_0 1 0 1 0 Gf\n%_1 Gp\n";
+    let cyan = Paint::solid(Color::cmyk(0.5, 0.0, 0.0, 0.0));
+    for part in
+        ["%_10 0 Gx", "%_1 Gi\n%_11 0 Gx", "%_2 Gi\n%_12 0 Gx", "%_2 Gi\n%_17 0 Gx", "%_4 Gi\n%_23 0 Gx", "%_2 Gi\n%_24 0 Gx", "%_2 Gi\n%_25 0 Gx"]
+    {
+        let g = one_live_graph(&stroked_axes(&format!("{paint}{part}\n%_GX\n"), "0.5 0 0 0 K\n2 w"));
+        let rows = g.label_styles.axis_rows.clone().unwrap_or_else(|| panic!("{part}: rows"));
+        assert_eq!((rows.paint.stroke, rows.paint.stroke_width, rows.paint.fill), (Some(cyan.clone()), Some(2.0), Some(Paint::None)), "{part}");
+    }
+    let g = one_live_graph(&stroked_axes("", "0.5 0 0 0 K\n2 w"));
+    assert_eq!(g.label_styles.axis_rows, None);
+}
+
+/// A graph whose customized series or parts the model can't hold keeps its drawn art as plain objects,
+/// with one note.
+#[test]
+fn customized_series_and_parts_the_model_cant_keep_stay_plain_art() {
+    let style = |series: usize, style: &str| format!("%_{series} Gl\n{style}%_2 1 Gx\n%_GX\n");
+    let line = "%_7 0 0 14 0 1 0 0 6 44 Gy\n";
+    let right = LIVE_STYLE.replace("44 Gy", "45 Gy");
+    let paint = |part: &str| plain_columns(&format!("%_0 1 0 0 k\n%_1 0 1 0 0 Gf\n%_1 Gp\n{part}\n%_GX\n"));
+    let axis = "%_1 Gp\n%_2 Gi\n%_17 0 Gx\n%_GX\n";
+    let dashed = format!("{}[]0 d\n", series_bar(110.0).replace("k\n", "k\n0 0 0 1 K\n[4 2]0 d\n").replace("f\n", "B\n"));
+    let two_dashed = |customs: &str| customized(customs, [dashed.clone(), dashed.clone()]);
+    let cases = [
+        ("a scatter series in a column graph", plain_columns(&style(1, "%_9 0 0 14 0 1 0 0 6 44 Gy\n"))),
+        ("a pie series in a column graph", plain_columns(&style(1, "%_8 0 0 14 0 1 0 0 6 44 Gy\n"))),
+        ("a type that isn't one", plain_columns(&style(1, "%_11 0 0 14 0 1 0 0 6 44 Gy\n"))),
+        ("an axis that isn't one", plain_columns(&style(1, "%_5 0 0 14 0 1 0 0 6 46 Gy\n"))),
+        ("a style of nine values", plain_columns(&style(1, "%_5 0 0 14 0 1 0 0 6 Gy\n"))),
+        ("a drop shadow on one series", plain_columns(&style(1, "%_5 1 0 14 0 1 0 0 6 44 Gy\n"))),
+        ("a scatter graph's style on all series of a column graph", plain_columns("%_9 0 0 14 0 1 0 0 6 44 Gy\n%_1 1 Gx\n%_GX\n")),
+        ("one series with its first row in front", plain_columns(&style(1, "%_5 0 1 14 0 1 0 0 6 44 Gy\n"))),
+        (
+            "lines with marks beside lines without",
+            customized(&format!("{}{}", style(0, line), style(1, &line.replace("14 0 1", "14 1 1"))), [west_line(), west_line()]),
+        ),
+        ("every series on the right axis", plain_columns(&format!("{right}%_1 1 Gx\n%_GX\n"))),
+        ("a style for a series past the table", plain_columns(&style(2, line))),
+        ("a style for one series without its legend", plain_columns(&format!("%_1 Gl\n{line}%_3 1 Gx\n%_GX\n"))),
+        ("a style that is never set", plain_columns("%_1 Gl\n%_2 1 Gx\n%_GX\n")),
+        ("a column series drawn as a line", customized("", [series_bar(110.0), west_line()])),
+        ("the paint of the whole graph", paint("%_0 0 Gx")),
+        ("the paint of an axis with its labels", paint("%_2 Gi\n%_9 0 Gx")),
+        ("the paint of an axis' labels", paint("%_2 Gi\n%_13 0 Gx")),
+        ("the paint of the legends' text", paint("%_15 0 Gx")),
+        ("the paint of the category labels", paint("%_20 0 Gx")),
+        ("the paint of the shadow", paint("%_22 0 Gx")),
+        ("the paint of the top axis", paint("%_8 Gi\n%_17 0 Gx")),
+        ("the paint of no axis", paint("%_17 0 Gx")),
+        ("the paint of a series past the table", paint("%_2 Gl\n%_2 0 Gx")),
+        ("a paint added to another", paint("%_1 G+\n%_2 0 Gx")),
+        ("a series moved", paint("%_0 Gp\n%_2 0 Gx")),
+        ("a series' character style", paint("%_10 Gp\n%_2 0 Gx")),
+        ("a locked series", paint("%_1 A\n%_2 0 Gx")),
+        ("an operator that isn't a style's", paint("%_0 0 m\n%_2 0 Gx")),
+        ("a painted series with dashes", two_dashed("%_1 Gp\n%_1 0 Gx\n%_GX\n")),
+        ("painted axis lines with dashes", stroked_axes(axis, "0 0 0 1 K\n[4 2]0 d")),
+        ("painted axis lines of two weights", stroked_axes(axis, "0 0 0 1 K\n100 100 m\n95 100 L\nS\n3 w")),
+    ];
+    for (what, text) in cases {
+        let r = read(stream7(&layer7("Graph", &text)).as_bytes()).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(r.warnings, [GRAPH_PLAIN], "{what}");
+        assert_eq!(live_graphs(&r.doc), (vec![], 0), "{what}");
+        let drawn = text.matches("\nS\n").count() + text.matches("\nf\n").count() + text.matches("\nB\n").count();
+        let mut paths = 0;
+        r.doc.walk(|n| paths += usize::from(matches!(n.kind, NodeKind::Path { .. })));
+        assert_eq!(paths, drawn, "{what}: the drawn art is kept");
+    }
+    // Without a customization of its paint, a dashed series leaves the graph live.
+    let r = read(stream7(&layer7("Graph", &two_dashed(""))).as_bytes()).unwrap();
+    assert_eq!((r.warnings.len(), live_graphs(&r.doc).0.len()), (0, 1), "{:?}", r.warnings);
+}
+
+/// A graph applies 4,096 customizations at most, those of series' styles and paints counted with the rest.
+#[test]
+fn a_graphs_customizations_have_a_limit() {
+    let styles = |n: usize| plain_columns(&format!("{LIVE_STYLE}%_1 1 Gx\n{}%_1 Gp\n%_1 0 Gx\n%_GX\n", "%_GX\n".repeat(n)));
+    for (n, live) in [(4_095, 1), (4_096, 0)] {
+        let r = read(stream7(&layer7("Graph", &styles(n))).as_bytes()).unwrap();
+        assert_eq!(live_graphs(&r.doc).0.len(), live, "{n}: {:?}", r.warnings);
     }
 }
 

@@ -34,10 +34,10 @@ const MIN_SIDE: f64 = 0.01;
 /// How far two frames of one design may be apart, in points.
 const SAME_FRAME: f64 = 0.001;
 
-/// Whether graph `g` draws the marks of its series `series` with a graph design: a column design in a
-/// column graph, a marker design in a line or scatter graph.
+/// Whether graph `g` draws the marks of its series `series` with a graph design: a column design for a
+/// series drawn as columns, a marker design for one drawn as a line or as scattered points.
 pub(crate) fn draws_design(g: &GraphSpec, series: usize) -> bool {
-    match g.kind {
+    match g.series_kind(series) {
         GraphKind::Column | GraphKind::StackedColumn => g.series_columns.get(series).is_some_and(Option::is_some),
         k => draws_lines(k) && g.series_markers.get(series).is_some_and(Option::is_some),
     }
@@ -191,8 +191,8 @@ fn alike<T: PartialEq>(list: &[Option<T>], width: usize) -> bool {
     list.get(..width).and_then(<[_]>::split_first).is_some_and(|(first, rest)| first.is_some() && rest.iter().all(|other| other == first))
 }
 
-/// The customizations of graph `g`, whose table has `width` columns of values, `%_2 Gt` to `%_GT`: one
-/// for each design a series has, and the names of the designs they use, each once; nothing for a graph
+/// The design customizations of graph `g`, whose table has `width` columns of values (they go between
+/// `%_2 Gt` and `%_GT`): one for each design a series has, and the names of the designs they use, each once; nothing for a graph
 /// without designs. A series of a scatter graph takes two columns, and the graph has a design for each
 /// column, as it draws one series for each as another type: a design all columns have is set for all
 /// series, and one of a column past the series is left out, as is any past the table. `None` when a
@@ -216,7 +216,7 @@ pub(super) fn customizations(g: &GraphSpec, width: usize, designs: &mut Designs)
     }
     columns().all(|(_, c)| c.each.is_finite() && c.each > 0.0).then_some(())?;
     designs.copies.take(g, |name| objects.get(name).copied().unwrap_or(0)).then_some(())?;
-    let mut s = String::from("%_2 Gt\n");
+    let mut s = String::new();
     // `Gx`'s target: all series (1) or one (2).
     let sets = |every: bool| if every { (1, 1) } else { (series, 2) };
     let (count, target) = sets(every_column);
@@ -238,7 +238,6 @@ pub(super) fn customizations(g: &GraphSpec, width: usize, designs: &mut Designs)
     for (i, name) in markers().take(count) {
         let _ = writeln!(s, "%_{} Gl\n%_{} 6 16 0 GD\n%_{target} 3 Gx\n%_GX", i * step, ps::bytes(name.as_bytes()));
     }
-    s.push_str("%_GT\n");
     Some((s, names))
 }
 

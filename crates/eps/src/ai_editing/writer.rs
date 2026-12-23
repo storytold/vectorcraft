@@ -1045,7 +1045,12 @@ impl<'a> Writer<'a> {
         if !placed || has_style(n, &self.styled) {
             return None;
         }
-        let records = crate::ai_graph::records(n, self.to_art, &mut self.designs)?;
+        let mut records = crate::ai_graph::records(n, self.to_art, &mut self.designs)?;
+        records.paint_axes(|p| {
+            let body = std::mem::take(&mut self.body);
+            self.color(p, true);
+            std::mem::replace(&mut self.body, body)
+        });
         self.define_designs(&records.designs)?;
         Some(records)
     }

@@ -12059,6 +12059,83 @@ fn a_drawn_graph_with_filled_lines_saved_as_ai_opens_with_them() {
     }
 }
 
+/// Graphs the graph tools draw with a series of another type, a series on the right axis and painted axis lines, saved as
+/// `.ai` in either form, open again as the same graphs without a warning about graphs. New data then draws as many marks
+/// for each series, and axis lines with the same stroke, as in the document that was saved.
+#[test]
+fn drawn_graphs_with_customized_series_and_axes_saved_as_ai_open_with_them() {
+    let dir = vectorcraft_testkit::temp_dir("graph-ai-customized");
+    let line = json!({"seriesIndexes": [1], "type": "line"});
+    let right = json!({"seriesIndexes": [1], "valueAxis": "right"});
+    let both = json!({"valueAxis": "both", "separateScales": true});
+    let cases = [
+        ("a line", "column", vec![line.clone()], false),
+        ("a filled line", "stackedColumn", vec![line.clone(), json!({"filledLines": true, "lineWidth": 8.0})], false),
+        ("a column in an area graph", "area", vec![json!({"seriesIndexes": [0], "type": "column"})], false),
+        ("the right axis", "column", vec![right.clone(), both.clone()], false),
+        ("a line on the right axis with painted axis lines", "column", vec![line, right, both], true),
+        ("painted axis lines", "line", vec![], true),
+    ];
+    for (i, (what, ty, options, painted)) in cases.into_iter().enumerate() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+        let csv = ",2024,2025\nQ1,3,200\nQ2,5,400\nQ3,1,600";
+        let id = s.execute("graph.create", &json!({"type": ty, "x": 100, "y": 100, "width": 300, "height": 200, "csv": csv})).unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        let id = NodeId(id);
+        for mut options in options {
+            options["id"] = json!(id.0);
+            s.execute("graph.setType", &options).unwrap_or_else(|e| panic!("{what}: {options}: {e}"));
+        }
+        if painted {
+            let lines: Vec<u64> = line_nodes(&s, id).iter().map(|n| n.id.0).collect();
+            s.execute("paint.setStroke", &json!({"ids": lines, "color": "#0000ff"})).unwrap();
+        }
+        let written = spec(&s, id);
+        assert_eq!(written.label_styles.axis_rows.is_some(), painted, "{what}");
+        assert!(ty == "line" || written.series_kinds.len() + written.right_series.len() > 0, "{what}: a customized series");
+        let axes = |g: &GraphSpec| {
+            let rows = g.label_styles.axis_rows.clone().map(|r| r.paint);
+            rows.map(|p| (p.stroke.and_then(|p| p.color()).map(|c| c.to_hex()), p.stroke_width))
+        };
+        let series = |g: &GraphSpec| {
+            let kinds = [g.series_kind(0), g.series_kind(1)];
+            (g.kind, kinds, g.filled_lines, g.line_width, g.value_axis, g.separate_scales, g.right_series.clone())
+        };
+        // Each series' marks and the axis lines after new data.
+        let redraw = |s: &mut Session, id: NodeId| {
+            s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+            s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,4,100\nQ2,2,700"})).unwrap();
+            let looks = line_nodes(s, id).iter().map(line_look).collect::<Vec<_>>();
+            (marks_of(s, id, 0).len(), marks_of(s, id, 1).len(), looks)
+        };
+        let mut opened = vec![];
+        for (name, version) in [("v7.ai", Some("7")), ("pdf.ai", None)] {
+            let path = dir.join(format!("{i}-{name}"));
+            let mut p = json!({"path": path, "format": "ai"});
+            if let Some(v) = version {
+                p["aiVersion"] = json!(v);
+            }
+            let r = s.execute("file.saveAs", &p).unwrap();
+            let notes = r["warnings"].as_array().cloned().unwrap_or_default();
+            assert!(!notes.iter().any(|w| w.as_str().is_some_and(|w| w.starts_with("graphs are written as their art"))), "{what} {name}: {r}");
+            let mut again = Session::new();
+            again.execute("document.open", &json!({"path": path})).unwrap();
+            let mut found = vec![];
+            again.doc().unwrap().doc.walk(|n| found.extend(n.extras().graph.is_some().then_some(n.id)));
+            assert_eq!(found.len(), 1, "{what} {name}");
+            let g = spec(&again, found[0]);
+            assert_eq!((series(&g), axes(&g)), (series(&written), axes(&written)), "{what} {name}");
+            opened.push((name, redraw(&mut again, found[0])));
+        }
+        let want = redraw(&mut s, id);
+        for (name, got) in opened {
+            assert_eq!(got, want, "{what} {name}");
+        }
+    }
+}
+
 /// A default legend swatch has the stroke paint and weight of its series' marks, beside the plot or across the top: the
 /// thin white line of stacked columns and bars, areas and pie wedges, and none on columns and bars. A stroke color kept
 /// on the series, with or without a weight of its own, is on the swatch too.
