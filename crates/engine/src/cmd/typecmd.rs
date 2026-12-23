@@ -127,7 +127,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Type Path Handle",
             [],
             None,
-            "{id, subpath?, anchor, which: \"in\"|\"out\", x, y, independent?: bool, symmetric?: bool, drawn?: bool (false; true: as in path.moveAnchor)} move a direction handle of an anchor of type on a path's path to (x, y), as path.setHandle moves a path's (independent: that side only, the anchor becomes a corner; symmetric: mirror the other handle about the anchor without changing its kind, except at an open end of the path; independent and symmetric cannot both be true; both default false); the start and end brackets keep their fractions of the path and the text reflows along it (what Direct Selection does dragging a handle of the path); no undo step when the handle is already there and the path does not change",
+            "{id, subpath?, anchor, which: \"in\"|\"out\", x, y, independent?: bool, symmetric?: bool, proportional?: bool, drawn?: bool (false; true: as in path.moveAnchor)} move a direction handle of an anchor of type on a path's path to (x, y), as path.setHandle moves a path's (independent: that side only, the anchor becomes a corner; symmetric: mirror the other handle about the anchor without changing its kind, except at an open end of the path; proportional: keep the handle on its line, at the point nearest (x, y), and scale the other along its own by the same factor; no two of the three can be true; all default false); the start and end brackets keep their fractions of the path and the text reflows along it (what Direct Selection does dragging a handle of the path); no undo step when the handle is already there and the path does not change",
             has_doc,
             |s, p| on_canvas(s, p, "text.setPathHandle", set_path_handle)
         ),
@@ -154,7 +154,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Ruby…",
             [],
             None,
-            "{ids?|id?, start?: byte, end?: byte, text?: reading, position?: above|below (vertical type: right|left), align?: start|center|end, size?: 1–100 (percent of the base text's size, default 50), overhang?: bool (default true), remove?: bool} set the ruby (furigana) over the selected text's bytes in `start..end` (without them: all its text): the reading over the base characters, above them in horizontal type and right of them in vertical type; `remove` takes the ruby off the range instead; no undo step when the ruby does not change (the same reading and options again, or `remove` where there is none) → {ids, ruby: [{start, end, text, position, align, sizePercent, overhang}…] (the first object's ruby)}",
+            "{ids?|id?, start?: byte, end?: byte, text?: reading, position?: above|below (vertical type: right|left), align?: start|center|end, size?: 1–100 (percent of the base text's size, default 50), overhang?: bool (default true), optionsOnly?: bool (set only the options given, on the readings the range touches, and no reading), remove?: bool} set the ruby (furigana) over the selected text's bytes in `start..end` (without them: all its text): the reading over the base characters, above them in horizontal type and right of them in vertical type; `remove` takes the ruby off the range instead; with `optionsOnly`, every reading the range touches keeps its reading and its range and takes the options given, so two that overlap stay apart (it takes no `text` and no `remove`); no undo step when the ruby does not change (the same reading and options again, `remove` where there is none, or no reading under the range) → {ids, ruby: [{start, end, text, position, align, sizePercent, overhang}…] (the first object's ruby)}",
             has_selection,
             ruby
         ),
@@ -269,27 +269,31 @@ fn fractional_widths(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"on": on, "ids": ids.iter().map(|id| id.0).collect::<Vec<_>>()}))
 }
 
-/// Type › Ruby: set or remove the ruby (furigana) over a byte range of the selected type in one
-/// undo step (none when nothing changes). Without `start`/`end` the range is all the text; a new
-/// reading replaces the ruby over the range. The reply lists the first object's ruby (start/end in bytes of its plain text).
+/// Type › Ruby: set, re-option or remove the ruby (furigana) over a byte range of the selected type
+/// in one undo step (none when nothing changes). Without `start`/`end` the range is all the text; a
+/// new reading replaces the ruby over the range; `optionsOnly` sets the options given on every
+/// reading the range touches, each keeping its reading and its range, so readings that overlap
+/// stay apart. The reply lists the first object's ruby (start/end in bytes of its plain text).
 fn ruby(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "type.ruby";
     let ids = text_targets(s, p, C)?;
     let range = TextRange::parse(p, C)?;
     let remove = switch_or(p, "remove", false, C)?;
     let reading = text_param(p, "text", C)?.map(str::trim).filter(|t| !t.is_empty()).map(str::to_string);
-    if !remove && reading.is_none() {
-        return Err(bad(C, "give `text` (the reading) or `remove`"));
-    }
+    // The four options are read once, as what the command gives: a new reading takes all of them
+    // (the defaults for those left out), `optionsOnly` only those it gives, and the others of each
+    // reading stay as they are.
     let position = match text_param(p, "position", C)?.map(str::to_ascii_lowercase).as_deref() {
-        None | Some("above") | Some("right") => RubyPosition::Above,
-        Some("below") | Some("left") => RubyPosition::Below,
+        None => None,
+        Some("above") | Some("right") => Some(RubyPosition::Above),
+        Some("below") | Some("left") => Some(RubyPosition::Below),
         Some(_) => return Err(bad(C, "`position` is above or below")),
     };
     let align = match text_param(p, "align", C)?.map(str::to_ascii_lowercase).as_deref() {
-        None | Some("center") | Some("centre") => RubyAlign::Center,
-        Some("start") | Some("left") | Some("top") => RubyAlign::Start,
-        Some("end") | Some("right") | Some("bottom") => RubyAlign::End,
+        None => None,
+        Some("center") | Some("centre") => Some(RubyAlign::Center),
+        Some("start") | Some("left") | Some("top") => Some(RubyAlign::Start),
+        Some("end") | Some("right") | Some("bottom") => Some(RubyAlign::End),
         Some(_) => return Err(bad(C, "`align` is start, center or end")),
     };
     let size = number_or(p, "size", 50.0, C)?;
@@ -297,6 +301,19 @@ fn ruby(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "`size` is a percentage of the base text's size, 1 to 100"));
     }
     let overhang = switch_or(p, "overhang", true, C)?;
+    // As the param helpers read them: a key that is left out or null is not given.
+    let given = |key: &str| p.get(key).is_some_and(|v| !v.is_null());
+    let options_only = switch_or(p, "optionsOnly", false, C)?;
+    if options_only {
+        if remove || reading.is_some() {
+            return Err(bad(C, "`optionsOnly` takes no `text` or `remove`"));
+        }
+        if !["position", "align", "size", "overhang"].iter().any(|key| given(key)) {
+            return Err(bad(C, "`optionsOnly` sets `position`, `align`, `size` or `overhang`"));
+        }
+    } else if !remove && reading.is_none() {
+        return Err(bad(C, "give `text` (the reading) or `remove`"));
+    }
     let mut first: Option<Value> = None;
     // The same reading again, or a removal where there is no ruby, is no undo step.
     edit_if_nodes_changed(s, "Ruby", &ids, |d| {
@@ -308,17 +325,37 @@ fn ruby(s: &mut Session, p: &Value) -> Result<Value> {
                 Some(r) => r.bytes(t),
                 None => (0, vectorcraft_text::edit::runs_len(&t.runs)),
             };
-            // The ruby over the range goes; a new reading takes its place.
-            t.ruby.retain(|r| r.end <= a || r.start >= b);
-            if let Some(text) = &reading
-                && a < b
-            {
-                let mut span = RubySpan::new(a, b, text.clone());
-                span.position = position;
-                span.align = align;
-                span.size_percent = size;
-                span.overhang = overhang;
-                t.ruby.push(span);
+            // The options given, on every reading the range touches; else the ruby over the range
+            // goes and a new reading takes its place.
+            if options_only {
+                // The options given, on every reading the range touches: each keeps its reading
+                // and its range, so no reading goes and two that overlap stay apart.
+                for r in t.ruby.iter_mut().filter(|r| r.start < b && a < r.end) {
+                    if let Some(position) = position {
+                        r.position = position;
+                    }
+                    if let Some(align) = align {
+                        r.align = align;
+                    }
+                    if given("size") {
+                        r.size_percent = size;
+                    }
+                    if given("overhang") {
+                        r.overhang = overhang;
+                    }
+                }
+            } else {
+                t.ruby.retain(|r| r.end <= a || r.start >= b);
+                if let Some(text) = &reading
+                    && a < b
+                {
+                    let mut span = RubySpan::new(a, b, text.clone());
+                    span.position = position.unwrap_or_default();
+                    span.align = align.unwrap_or_default();
+                    span.size_percent = if given("size") { size } else { 50.0 };
+                    span.overhang = if given("overhang") { overhang } else { true };
+                    t.ruby.push(span);
+                }
             }
             t.normalize_ruby();
             refresh_bounds(t);
@@ -1570,7 +1607,7 @@ pub(super) fn set_style(s: &mut Session, p: &Value) -> Result<Value> {
             let size = size.map(|v| local_type_value(t, v, (0.1, 1296.0), false, C)).transpose()?;
             let leading = leading.map(|v| v.map(|v| local_type_value(t, v, (0.1, 5000.0), false, C)).transpose()).transpose()?;
             // The stroke weight is in document points, as stroke.set gives it; the character stroke is drawn in text space.
-            let k = vectorcraft_doc::Scaling::factor(t.xf).filter(|k| k.is_finite() && *k > 1e-12).unwrap_or(1.0);
+            let k = stroke_weight.char_scale(t, C)?;
             let before = protect.then(|| t.as_ref().clone());
             style_chars(t, range, |st| {
                 change_font(st, font.as_deref(), style.as_deref());
@@ -2079,24 +2116,37 @@ fn set_path_handle(s: &mut Session, p: &Value) -> Result<Value> {
     if symmetric && independent {
         return Err(bad(C, "`independent` and `symmetric` cannot both be true"));
     }
+    let proportional = super::path::is_proportional(p, pos, C)?;
     let node = s.doc()?.doc.node(id);
     let on_path = matches!(node.map(|n| &n.kind), Some(NodeKind::Text(t)) if matches!(t.kind, vectorcraft_doc::TextKind::OnPath { .. }));
     if !on_path || node.is_some_and(|n| n.extras().perspective.is_some()) {
         return Err(bad(C, "not type on a path outside perspective"));
     }
+    if proportional
+        && let Some(path) = node.and_then(|n| n.anchor_path())
+        && let Some(a) = path.subpaths.get(si).and_then(|sp| sp.anchors.get(ai))
+        && !(if out { a.has_out() } else { a.has_in() })
+    {
+        return Err(super::path::no_handle_to_scale(C));
+    }
     // A handle moved to where it is is no undo step.
     edit_if_nodes_changed(s, "Reshape Type Path", &[id], |doc| {
         let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) else { return Err(EngineError::NoNode(id)) };
-        let before = t.kind.clone();
         let within = |t: &TextObject| {
             t.type_path().and_then(|p| p.bounds()).is_some_and(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.abs() <= crate::coord_limit()))
         };
-        if !(t.set_path_handle_with_symmetry((si, ai), out, pos, independent, symmetric) && within(t)) {
-            t.kind = before;
-            return Err(bad(C, "no such path anchor, or the path would reach past the canvas"));
+        let placed = if proportional {
+            t.scale_path_handles((si, ai), out, pos)
+        } else {
+            t.set_path_handle_with_symmetry((si, ai), out, pos, independent, symmetric)
+        };
+        if placed && within(t) {
+            refresh_bounds(t);
+            if crate::sanity::objects_in_range(doc, &[id]) {
+                return Ok(((), false));
+            }
         }
-        refresh_bounds(t);
-        Ok(((), false))
+        Err(bad(C, "no such path anchor, or the path would reach past the canvas"))
     })?;
     ok()
 }
@@ -2278,6 +2328,39 @@ mod ruby_tests {
             assert!(s.execute("type.ruby", &p).is_err(), "{p}");
         }
         assert!(text_of(&s, id).ruby.is_empty());
+    }
+
+    /// #3458: `optionsOnly` sets the option on every reading the range touches, each keeping its
+    /// reading and its range, so two readings that overlap stay apart; the options it does not give
+    /// keep their values, and a new reading still replaces the ones it runs into.
+    #[test]
+    fn ruby_options_only_keeps_every_reading() {
+        let (mut s, id) = session_with_text();
+        // A file can carry readings that overlap; `type.ruby` with a reading would replace them.
+        {
+            let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            let NodeKind::Text(t) = &mut doc.node_mut(NodeId(id)).unwrap().kind else { panic!("text object") };
+            t.ruby = vec![RubySpan::new(0, 3, "かん"), RubySpan::new(0, 6, "かんじ")];
+        }
+        s.execute("type.ruby", &json!({"start": 0, "end": 6, "optionsOnly": true, "align": "end"})).unwrap();
+        let t = text_of(&s, id);
+        assert_eq!(t.ruby.len(), 2, "both readings stay: {:?}", t.ruby);
+        assert_eq!([t.ruby[0].align, t.ruby[1].align], [RubyAlign::End, RubyAlign::End]);
+        assert_eq!((t.ruby[0].start, t.ruby[0].end, t.ruby[0].text.as_str()), (0, 3, "かん"));
+        assert_eq!((t.ruby[1].start, t.ruby[1].end, t.ruby[1].text.as_str()), (0, 6, "かんじ"));
+        assert!(t.ruby.iter().all(|r| (r.size_percent - 50.0).abs() < 1e-9), "an option not given stays");
+        // Only the reading the range touches takes a size; one undo step puts it back.
+        s.execute("type.ruby", &json!({"start": 3, "end": 6, "optionsOnly": true, "size": 30})).unwrap();
+        let t = text_of(&s, id);
+        assert!((t.ruby[1].size_percent - 30.0).abs() < 1e-9);
+        assert!((t.ruby[0].size_percent - 50.0).abs() < 1e-9, "the reading outside the range keeps its size");
+        assert_eq!(t.ruby[0].align, RubyAlign::End, "the size edit keeps the alignment");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!((text_of(&s, id).ruby[1].size_percent - 50.0).abs() < 1e-9);
+        // A new reading still replaces the ones it runs into, and `optionsOnly` refuses a reading.
+        assert!(s.execute("type.ruby", &json!({"start": 0, "end": 6, "optionsOnly": true, "text": "あ"})).is_err());
+        s.execute("type.ruby", &json!({"start": 0, "end": 3, "text": "かん"})).unwrap();
+        assert_eq!(text_of(&s, id).ruby.len(), 1);
     }
 
     #[test]
