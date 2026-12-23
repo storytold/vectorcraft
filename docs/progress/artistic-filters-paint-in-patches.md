@@ -1,0 +1,1 @@
+Effect > Artistic > Dry Brush, Fresco, Paint Daubs, Palette Knife, Sponge and Watercolor repaint an object in flat patches with crisp borders. The patches are sized in document units, the object keeps its coverage, and no pixel outside it is read (`pixel::tests_patches::*` and `pixel::tests_paint::*` in `crates/effects`).
