@@ -100,7 +100,7 @@ pub fn specs() -> Vec<CommandSpec> {
 }
 
 /// Whether `n` can be a Repeater's boundary: a path that is not a guide, or a compound path.
-fn boundary_kind(n: &Node) -> bool {
+pub(super) fn boundary_kind(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. })
 }
 
