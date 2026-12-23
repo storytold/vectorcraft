@@ -544,6 +544,12 @@ impl Reader {
         self.skip = self.group.uc;
     }
 
+    /// The rest of the current group is part of `dest`; the bytes before it are not.
+    fn begin(&mut self, dest: Dest) {
+        self.finish_bytes();
+        self.group.dest = dest;
+    }
+
     /// Control word `w` with parameter `n`; `starred` when `\*` came before it.
     fn word(&mut self, w: &str, n: Option<i32>, starred: bool) {
         if self.skip > 0 {
@@ -563,7 +569,7 @@ impl Reader {
         }
         // An ignorable destination (`\*`): VectorCraft reads none of them.
         if starred {
-            self.group.dest = Dest::Skip;
+            self.begin(Dest::Skip);
             return;
         }
         if self.group.dest == Dest::Skip {
@@ -576,13 +582,13 @@ impl Reader {
         let c = &mut self.group.chars;
         let p = &mut self.group.para;
         match w {
-            "fonttbl" => self.group.dest = Dest::Fonts,
-            "colortbl" => self.group.dest = Dest::Colors,
+            "fonttbl" => self.begin(Dest::Fonts),
+            "colortbl" => self.begin(Dest::Colors),
             "upr" => self.group.upr = true,
             "stylesheet" | "info" | "pict" | "object" | "shp" | "nonshppict" | "header" | "headerl" | "headerr" | "headerf" | "footer"
             | "footerl" | "footerr" | "footerf" | "footnote" | "annotation" | "fldinst" | "pn" | "listtable" | "listoverridetable" | "revtbl"
             | "rsidtbl" | "filetbl" | "bkmkstart" | "bkmkend" | "xe" | "tc" | "txe" | "template" | "ftnsep" | "ftnsepc" | "ftncn" | "aftnsep"
-            | "aftnsepc" | "aftncn" | "nonesttables" => self.group.dest = Dest::Skip,
+            | "aftnsepc" | "aftncn" | "nonesttables" => self.begin(Dest::Skip),
             "ansi" => self.charset = Some(1252),
             "mac" => self.charset = Some(MAC_ROMAN_CODE_PAGE),
             "pc" => self.charset = Some(437),
@@ -805,7 +811,7 @@ mod tests {
         for (rtf, text) in [
             (r"{\rtf1\ansi\ansicpg1251 \'c8\'ec\'ff}", "Имя"),
             (r"{\rtf1\ansi\ansicpg1250 \'a3\'f3\'9f}", "Łóź"),
-            (r"{\rtf1\ansi\ansicpg932 \'93\'fa\'96\'7b A}", "日本A"),
+            (r"{\rtf1\ansi\ansicpg932 \'93\'fa\'96\'7b A}", "日本 A"),
             (r"{\rtf1\ansi\ansicpg936 \'d6\'d0\'ce\'c4}", "中文"),
             (r"{\rtf1\ansi\ansicpg949 \'c7\'d1\'b1\'db}", "한글"),
             (r"{\rtf1\ansi\ansicpg950 \'a4\'a4\'a4\'e5}", "中文"),
@@ -829,6 +835,9 @@ mod tests {
         assert_eq!(name, Some("ＭＳ"), "a font's name reads in its own code page");
         // The default font's code page applies without a `\f`, over the document's.
         assert_eq!(text_of(&read(r"{\rtf1\ansi\ansicpg1252\deff3{\fonttbl{\f3\fcharset161 G;}}\'c1}")), "\u{391}");
+        // Vietnamese (code page 1258) and PC (437) fonts.
+        let s = read(r"{\rtf1\ansi{\fonttbl{\f0\fcharset163 V;}{\f1\fcharset254 P;}}\'d0{\f1\'9b}}");
+        assert_eq!(text_of(&s), "\u{110}\u{A2}");
         let mac = read(r"{\rtf1\mac{\fonttbl{\f0\fcharset0 Geneva;}{\f1\fcharset77 Monaco;}{\f2\fcharset204 C;}}\'8e{\f1\'8e}{\f2\'c8}}");
         assert_eq!(text_of(&mac), "ééИ", "a Mac Roman document's western fonts");
     }
@@ -843,8 +852,10 @@ mod tests {
             (r"\'95\'5c\'95\\\'96\{", "表表本"),
             // A character's two fallback bytes.
             (r"\uc2\u26085\'93\'fa!", "日!"),
-            // A lead byte that its group, a paragraph, a cell or another character cuts off.
+            // A lead byte that its group, a skipped destination, a paragraph, a cell or another character cuts off.
             (r"{\'93}A", "\u{FFFD}A"),
+            (r"{\'93\pict 00}A", "\u{FFFD}A"),
+            (r"{\'93\*\zz x}A", "\u{FFFD}A"),
             (r"\'93\par A", "\u{FFFD}\nA"),
             (r"\'93\cell A", "\u{FFFD}\tA"),
             (r"a\cell\'93\row b", "a\t\u{FFFD}\nb"),
@@ -866,7 +877,10 @@ mod tests {
             (r"{\rtf1\ansi\ansicpg9999 \'e9}", "é"),
             (r"{\rtf1\ansi\ansicpg-1252 \'e9}", "é"),
             (r"{\rtf1\mac\ansicpg9999 \'8e}", "é"),
+            (r"{\rtf1\ansi\ansicpg65001 \'e9}", "é"),
             (r"{\rtf1\ansi\ansicpg1251{\fonttbl{\f0\fcharset99 A;}}\'c8}", "И"),
+            // Johab, code page 1361.
+            (r"{\rtf1\ansi\ansicpg1251{\fonttbl{\f0\fcharset130 A;}}\'c8}", "И"),
             (r"{\rtf1\ansi{\fonttbl{\f0\cpg9999\fcharset204 A;}}\'c8}", "И"),
         ] {
             assert_eq!(text_of(&read(rtf)), text, "{rtf}");
