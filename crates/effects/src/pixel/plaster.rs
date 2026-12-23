@@ -243,6 +243,7 @@ pub(super) fn craquelure(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSp
     }
     let (depth, brightness) = (depth.min(10.0), brightness.clamp(0.0, 10.0));
     let relief = (depth / 3.0).min(1.0);
+    // Specks and thin lines are as bright as the plaster around them, in their own hue.
     let value = values(px);
     let filled = median(&value, px, w, h, ((FILLED / place.px).round() as usize).min(w.max(h)));
     // The tones' detail, without the slow changes that would tilt every crack.
@@ -333,9 +334,12 @@ struct Patch {
 /// How much wider (points) a Patchwork square is than its Square Size.
 pub(crate) const PATCH_EXTRA: f64 = 5.0;
 
-/// The side of a Patchwork square of size `square`, in points: size 0 draws the smallest.
+/// The Square Sizes Patchwork draws. The dialog offers 0 to 10; scaling an object goes past them.
+pub(super) const PATCH_SIZES: std::ops::RangeInclusive<f64> = -4.5..=40.0;
+
+/// The side of a Patchwork square of size `square`, in points.
 fn patch_side(square: f64) -> f64 {
-    square.max(0.0) + PATCH_EXTRA
+    square.max(*PATCH_SIZES.start()) + PATCH_EXTRA
 }
 
 /// How far (points) from a pixel the content that decides Patchwork's lies: the squares above and
@@ -380,7 +384,6 @@ pub(super) fn patchwork(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpa
         return;
     }
     let relief = relief.clamp(0.0, 25.0);
-    let src = px.to_vec();
     // Where a square's mean colour is read along each axis, in squares, and how much each reading
     // counts: a Gaussian of 0.3 squares, out to 0.75. Large pixels need fewer readings.
     let steps = (1.2 * side / place.px).ceil().clamp(1.0, 5.0) as i32;
@@ -391,15 +394,23 @@ pub(super) fn patchwork(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpa
         })
         .collect();
     let whole = readings.iter().map(|(_, weight)| weight).sum::<f64>().powi(2) as f32;
+    // Each reading is the mean of the pixels nearest it. The canvas around the object is white; how
+    // transparent the object is doesn't count.
+    let half = (0.5 * (0.75 * side / f64::from(steps) / place.px - 1.0)).round().clamp(0.0, w.max(h) as f64) as usize;
+    let planes: [Vec<f32>; 3] = std::array::from_fn(|c| {
+        let plane: Vec<f32> = px.iter().map(|p| if p[3] > 0 { straight(*p)[c] } else { 1.0 }).collect();
+        means(&plane, w, h, (half, half))
+    });
     let patch = |i: i64, j: i64| {
         let mut mean = [0.0f32; 3];
         for (y, down) in &readings {
             for (x, across) in &readings {
                 let at = Point::new((i as f64 + x) * side, (j as f64 + y) * side);
-                // The canvas around the object is white; how transparent the object is doesn't count.
-                let c = place.index(at).and_then(|k| src.get(k)).filter(|p| p[3] > 0).map_or([1.0; 3], |p| straight(*p));
+                let k = place.index(at);
                 let share = (down * across) as f32 / whole;
-                mean.iter_mut().zip(c).for_each(|(m, c)| *m += share * c);
+                for (m, plane) in mean.iter_mut().zip(&planes) {
+                    *m += share * k.and_then(|k| plane.get(k)).copied().unwrap_or(1.0);
+                }
             }
         }
         let colour = brightened(mean.map(|v| v.min(1.0)));

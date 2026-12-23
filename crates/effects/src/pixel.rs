@@ -595,7 +595,11 @@ pub(crate) fn parse(id: &str, p: &Value) -> Option<PixelFx> {
             lighten: num(p, "lightenGrout", 9.0).clamp(0.0, 10.0),
         },
         "texture.patchwork" => {
-            PixelFx::Patchwork { square: num(p, "squareSize", 4.0).clamp(0.0, 10.0), relief: num(p, "relief", 8.0).clamp(0.0, 25.0) }
+            let sizes = plaster::PATCH_SIZES;
+            PixelFx::Patchwork {
+                square: num(p, "squareSize", 4.0).clamp(*sizes.start(), *sizes.end()),
+                relief: num(p, "relief", 8.0).clamp(0.0, 25.0),
+            }
         }
         "texture.stainedGlass" => PixelFx::StainedGlass {
             cell: num(p, "cellSize", 10.0).clamp(2.0, 50.0),

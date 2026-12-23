@@ -117,7 +117,7 @@ fn craquelure_spacing_and_depth_set_the_cracks() {
     }
     // The cracks and their edges keep the colour's hue.
     let d = run("texture.craquelure", json!({}), &src);
-    assert!(d.as_chunks::<4>().0.iter().all(|p| p[0] >= p[1] && p[1] >= p[2]));
+    assert_eq!(share(&d, |p| p[0] >= p[1] && p[1] >= p[2]), 1.0);
 }
 
 #[test]
@@ -132,7 +132,7 @@ fn mosaic_grout_is_as_wide_as_asked_in_the_tiles_own_colour() {
     assert!(thin > 0.4 && wide < 0.25, "{thin} of thin grout's picture is tile, {wide} of wide grout's");
     // Grout is a darker tone of the art, not a grey of its own, and lighter when asked.
     let (dark, light) = (run(12, 0), run(12, 10));
-    assert!(light.as_chunks::<4>().0.iter().all(|p| p[2] >= 3 * p[0].saturating_sub(2)));
+    assert_eq!(share(&light, |p| p[2] >= 3 * p[0].saturating_sub(2)), 1.0);
     let mean = |d: &[u8]| d.as_chunks::<4>().0.iter().map(|p| f64::from(p[2])).sum::<f64>() / (W * W) as f64;
     assert!(mean(&light) > 1.4 * mean(&dark), "{} light, {} dark", mean(&light), mean(&dark));
 }
@@ -173,10 +173,11 @@ fn relief_textures_keep_the_objects_outline() {
         let a = ((38.0 - r + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
         [0, 0, (u32::from(a) * 160 / 255) as u8, a]
     });
+    let alphas = |d: &[u8]| d.iter().skip(3).step_by(4).copied().collect::<Vec<u8>>();
     for id in ["texture.craquelure", "texture.mosaicTiles", "texture.patchwork"] {
         let d = run(id, json!({}), &disc);
-        assert!(d.iter().zip(&disc).skip(3).step_by(4).all(|(a, b)| a == b), "{id}: coverage stays");
-        assert!(d.as_chunks::<4>().0.iter().all(|p| p[0].max(p[1]).max(p[2]) <= p[3]), "{id}: premultiplied");
+        assert!(alphas(&d) == alphas(&disc), "{id}: coverage stays");
+        assert_eq!(share(&d, |p| p[0].max(p[1]).max(p[2]) <= p[3]), 1.0, "{id}: premultiplied");
     }
 }
 
@@ -286,4 +287,33 @@ fn craquelure_fills_in_specks_and_thin_lines() {
     let d = run("texture.craquelure", json!({"crackSpacing": 100, "crackBrightness": 10}), &src);
     // The line is gone but for a crack that crosses it.
     assert!(row(&d, 40) > 200.0, "{}", row(&d, 40));
+    // A line in a colour keeps its hue, as bright as the white around it.
+    let navy = image(|_, y| if y == 40 { [0, 0, 100, 255] } else { grey(255) });
+    let d = run("texture.craquelure", json!({"crackSpacing": 100, "crackBrightness": 10}), &navy);
+    let bright = (0..W).filter(|x| at(&d, *x, 40) == [0, 0, 255, 255]).count();
+    assert!(bright > W / 2, "{bright} of {W} bright blue");
+}
+
+/// A square takes the mean of finely striped art, not the one stripe its readings fall on.
+#[test]
+fn patchwork_squares_average_fine_stripes() {
+    // Stripes 9 pixels (2.25 points) apart, 4 of them black, on squares of 15 points.
+    let n = 240;
+    let mut d: Vec<u8> = (0..n * n).flat_map(|i| grey(if i % n % 9 < 4 { 0 } else { 255 })).collect();
+    let space = PixelSpace { to_doc: Affine::scale(0.25), px: 0.25, center: Point::new(30.0, 30.0), ..space() };
+    fx("texture.patchwork", json!({"squareSize": 10, "relief": 0})).apply(&mut d, n, n, &space);
+    let middle = d[(150 * n + 150) * 4];
+    assert!((180..230).contains(&middle), "{middle}");
+}
+
+/// A scaled object's squares go past the sizes the dialog offers.
+#[test]
+fn patchwork_draws_scaled_squares_of_any_size() {
+    let ramp = image(|x, _| grey(100 + x as u8));
+    // The tone changes at the left edge of each square: the darkest pixel, its seam.
+    let across = |square: f64| {
+        let d = run("texture.patchwork", json!({"squareSize": square, "relief": 0}), &ramp);
+        (49..90).find(|x| at(&d, *x, 50)[0] < at(&d, x - 1, 50)[0]).map(|x| x + 1 - 48)
+    };
+    assert_eq!((across(-1.0), across(13.0)), (Some(4), Some(18)));
 }

@@ -1320,7 +1320,8 @@ fn pointillize_paints_dots_on_a_white_canvas() {
     assert!(dots.iter().any(|p| p[1] > 20) && dots.iter().any(|p| p[2] > 20) && dots.iter().any(|p| p[0].abs_diff(200) > 10));
     assert!(dots.iter().all(|p| (136..=255).contains(&p[0])), "near the object's red");
     // Dots stop at the object's outline.
-    assert!(d.iter().zip(&src).skip(3).step_by(4).all(|(a, b)| a == b));
+    let alphas = |d: &[u8]| d.iter().skip(3).step_by(4).copied().collect::<Vec<u8>>();
+    assert!(alphas(&d) == alphas(&src));
     assert!(d.as_chunks::<4>().0.iter().all(|p| p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3]));
 }
 

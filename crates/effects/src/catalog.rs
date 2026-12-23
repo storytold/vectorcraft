@@ -772,7 +772,7 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "texture.craquelure",
             "Craquelure…",
             TEXTURE,
-            "{crackSpacing: pt 2..100 (15; how far apart the cracks are), crackDepth: 0..10 (6; how deep the cracks are and how strong the relief is, 0 leaves the object as it is), crackBrightness: 0..10 (9; how light the bottoms of the cracks are)} paints the object on cracked relief plaster lit from the top of the page, where light tones stand higher than dark ones and small details are smoothed away",
+            "{crackSpacing: pt 2..100 (15; how far apart the cracks are), crackDepth: 0..10 (6; how deep the cracks are and how strong the relief is, 0 leaves the object as it is), crackBrightness: 0..10 (9; how light the bottoms of the cracks are)} paints the object on cracked relief plaster lit from the top of the page, where light tones stand higher than dark ones; specks and thin lines become as bright as the art around them, in their own hue",
             json!({"crackSpacing": 15.0, "crackDepth": 6.0, "crackBrightness": 9.0}),
         ),
         r(
@@ -793,7 +793,7 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "texture.patchwork",
             "Patchwork…",
             TEXTURE,
-            "{squareSize: pt 0..10 (4; the squares are 5 pt wider than this), relief: 0..25 (8; how strong the light and shade are)} redraws the object in squares of the brightened colour around their centres, the brighter the higher, a little more or less at random, lit from the top of the page; the object keeps its outline, and squares there take in the white around it",
+            "{squareSize: pt 0..10 (4; the squares are 5 pt wider than this; scaling an object can take it to -4.5..40), relief: 0..25 (8; how strong the light and shade are)} redraws the object in squares of the brightened colour around their centres, the brighter the higher, a little more or less at random, lit from the top of the page; the object keeps its outline, and squares there take in the white around it",
             json!({"squareSize": 4.0, "relief": 8.0}),
         ),
         r(
