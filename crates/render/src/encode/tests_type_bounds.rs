@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, Point, Rect, shapes};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{Appearance, CharStyle, Document, Effect, LineJoin, Node, NodeKind, Symbol, TextKind, TextObject};
+use vectorcraft_doc::{Appearance, AppearanceItem, CharStyle, Document, Effect, FillLayer, LineJoin, Node, NodeKind, Symbol, TextKind, TextObject};
 
 use super::{Renderer, art_bounds, art_bounds_on};
 use crate::tests_fontchange::{fonts_steady, with_fonts_unchanged};
@@ -110,6 +110,31 @@ fn type_in_symbols_blends_and_clips_is_measured_by_its_letters() {
     let under = black_rect(&mut d, PAGE);
     let n = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(under)], clip: true });
     ends_with_the_paint(&holding(d, n), "a clip group");
+}
+
+/// Only type under a visible Rasterize effect keeps its layout box.
+#[test]
+fn rasterize_on_other_art_or_a_hidden_fill_leaves_type_measured_by_its_letters() {
+    let _fonts = fonts_steady();
+    let rasterize = || Effect { id: "rasterize".into(), params: serde_json::json!({"background": "white"}), visible: true };
+
+    let mut d = page();
+    let mut n = type_at(&mut d, 60.0, "HOME", letters(Some(LineJoin::Miter)));
+    let mut hidden = FillLayer::new(Paint::solid(Color::BLACK));
+    hidden.visible = false;
+    hidden.effects.push(rasterize());
+    n.appearance.items.push(AppearanceItem::Fill(hidden));
+    ends_with_the_paint(&holding(d, n), "type with a hidden rasterized fill");
+
+    // The rasterized square is behind the letters, inside their box.
+    let mut d = page();
+    let mut square = black_rect(&mut d, Rect::new(90.0, 125.0, 100.0, 135.0));
+    square.appearance.effects.push(rasterize());
+    let text = type_at(&mut d, 60.0, "HOME", letters(Some(LineJoin::Miter)));
+    let art = Node::group(d.alloc_id(), vec![Arc::new(square), Arc::new(text)]);
+    d.symbols.push(Symbol { dynamic: false, name: "Sign".into(), art: Arc::new(art) });
+    let n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Sign".into(), xf: Affine::IDENTITY });
+    ends_with_the_paint(&holding(d, n), "a symbol that holds type and a rasterized square");
 }
 
 #[test]

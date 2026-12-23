@@ -854,24 +854,25 @@ fn outline_view() -> bool {
     crate::placed_document::LayerMode::now().is_some_and(|m| m.outline)
 }
 
-/// Does an effect of `n` or of one of its fills and strokes make an image over `n`'s box, whose
-/// background can paint where the art in it paints nothing: Rasterize and SVG filters?
+/// Does an effect of `n` or of one of its visible fills and strokes make an image over `n`'s box,
+/// whose background can paint where the art in it paints nothing: Rasterize and SVG filters?
 fn sizes_image(n: &Node) -> bool {
     let images = |fx: &[Effect]| {
         effects::raster_effects(fx)
             .iter()
             .any(|e| matches!(e, effects::RasterFx::Rasterize(_) | effects::RasterFx::Pixel(effects::pixel::PixelFx::Svg(_))))
     };
-    images(&n.appearance.effects) || n.appearance.items.iter().any(|i| images(i.effects()))
+    images(&n.appearance.effects) || n.appearance.items.iter().any(|i| i.visible() && images(i.effects()))
 }
 
-/// Does `n`, a symbol's art, hold an object that [`sizes_image`], in it or in the art of the symbols
-/// its instances show? The canvas sizes that image by the layout box of type in it, which the
-/// outlined art of an instance no longer has. Each symbol's art is searched once for `symbols`.
+/// Does `n`, a symbol's art, hold an object that draws type and [`sizes_image`], in it or in the art
+/// of the symbols its instances show? The canvas sizes that image by the layout box of the type,
+/// which the outlined art of an instance no longer has. Each symbol's art is searched once for
+/// `symbols`.
 fn holds_sized_image(symbols: &SymbolBoxes, n: &Node) -> bool {
     let mut holds = false;
     n.walk(&mut |c| {
-        holds |= sizes_image(c)
+        holds |= (sizes_image(c) && draws_type(symbols, c))
             || matches!(&c.kind, NodeKind::SymbolInstance { symbol, .. } if {
                 let found = || symbols.measure_art(symbol, |art| if holds_sized_image(symbols, art) { 1.0 } else { 0.0 });
                 symbols.measured_width("sized image", symbol, found).is_some_and(|t| t > 0.0)
