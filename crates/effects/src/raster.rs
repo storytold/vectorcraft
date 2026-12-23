@@ -87,6 +87,15 @@ impl RasterFx {
             RasterFx::Rasterize(r) => r.outset(),
         }
     }
+    /// How far the art within `bounds` can show through this effect from where it lies: past what it
+    /// paints around ([`Self::outset`]), and inside it as far as the effect takes colors from.
+    pub fn carries(&self, bounds: Rect) -> f64 {
+        let within = match self {
+            RasterFx::Pixel(p) => p.reach(1.0).unwrap_or(0.0),
+            _ => 0.0,
+        };
+        self.outset(bounds).max(within)
+    }
     /// This effect with a Rasterize that takes the document's resolution at `ppi` ([`Rasterize::at_document_ppi`]).
     pub fn at_document_ppi(&self, ppi: f64) -> RasterFx {
         match self {

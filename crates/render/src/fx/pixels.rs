@@ -274,8 +274,8 @@ impl Renderer {
             None => (f, Rect::new(0.0, 0.0, ctx.width() as f64, ctx.height() as f64)),
         };
         // A Bitmap image on a transparent background is clear where the art's color is light, which
-        // one ink plane alone does not show, as it doesn't show every line of Glowing Edges: the
-        // content and effects draw in screen colors, and the result is separated into the plane.
+        // one ink plane alone does not show. Glowing Edges needs the whole color too: the content and
+        // effects draw in screen colors, and the result is separated into the plane.
         let ink = f.ink;
         let separated = bitmap_plane(ink, &chain);
         // Separations Preview prepares vector paints in the visible plates. A Bitmap must draw its

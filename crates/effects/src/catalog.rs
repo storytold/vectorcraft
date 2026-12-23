@@ -737,7 +737,7 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "stylize.glowingEdges",
             "Glowing Edges…",
             STYLIZE,
-            "{edgeWidth: pt 1..14 (2), edgeBrightness: 0..20 (6), smoothness: pt 1..15 (5; smaller details are left out)} draws a line where red, green or blue changes, in the channels that change and as bright as they change times half of edgeBrightness, on black. A shape's outline is an edge against white; the border of a picture is not one. The object keeps its shape",
+            "{edgeWidth: pt 1..14 (2), edgeBrightness: 0..20 (6), smoothness: pt 1..15 (5; smaller details are left out)} draws a line where red, green or blue changes, in the channels that change and as bright as they change times half of edgeBrightness, on black. A shape's outline is an edge against the white beside it within the object's bounds; the bounds themselves are not one, so a picture has no line along its border. The object keeps its shape",
             json!({"edgeWidth": 2.0, "edgeBrightness": 6.0, "smoothness": 5.0}),
         ),
         r(

@@ -250,7 +250,7 @@ fn glowing_edges_lines_are_as_wide_at_any_resolution() {
 #[test]
 fn a_part_of_the_object_draws_as_in_the_whole() {
     let (w, h, cut) = (200usize, 60usize, 80usize);
-    let art = |x: usize, y: usize| [(x * 37 % 256) as u8, if (x / 9 + y / 7) % 2 == 0 { 230 } else { 30 }, (y * 4) as u8, 255];
+    let art = |x: usize, y: usize| [(x * 37 % 256) as u8, if (x / 9 + y / 7).is_multiple_of(2) { 230 } else { 30 }, (y * 4) as u8, 255];
     let whole = image(w, h, art);
     for (id, p) in [
         ("distort.glass", json!({"distortion": 8})),

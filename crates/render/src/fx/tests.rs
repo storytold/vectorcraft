@@ -7021,6 +7021,24 @@ fn glowing_edges_show_their_lines_in_a_cmyk_document() {
     assert!(light(120) < 3 * 60 && light(280) < 3 * 60, "black beside it: {:?} {:?}", img.pixel(120, 120), img.pixel(280, 120));
 }
 
+/// Diffuse Glow leaves black ink alone in a CMYK document: it doesn't turn into other inks.
+#[test]
+fn diffuse_glow_keeps_black_ink_in_a_cmyk_document() {
+    let color = |glow: bool| {
+        let mut d = Document::new(100.0, 100.0);
+        d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+        let black = Appearance::basic(Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)), Paint::None, 0.0);
+        let mut n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 90.0)), black);
+        if glow {
+            n.appearance.effects.push(Effect { id: "distort.diffuseGlow".into(), params: json!({"graininess": 0}), visible: true });
+        }
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, n).unwrap();
+        Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &RenderOptions::default()).pixel(50, 50)
+    };
+    assert_eq!(color(true), color(false));
+}
+
 /// The content drawn for the effects after it holds all that they take colors from.
 #[test]
 fn a_view_keeps_the_content_that_glass_after_it_shifts_in() {
