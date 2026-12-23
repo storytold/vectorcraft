@@ -8311,8 +8311,8 @@ already walks Image Trace. Short agent entry points:
   instance's own values as they are. `attributes.set` without `ids` or `id` changes the instance's `imageMap`,
   `url` and `note` as one undo step, and refuses `overprintFill`, `overprintStroke` and `showCenter`, which belong to the
   selected object; `attributes.info` and the Attributes panel show the instance's image map, URL and note, with
-  `symbolPart` true and no value for overprinting, Show Center, the fill rule and the path direction, whose controls the
-  panel dims. `appearance.copyFrom` takes the source's
+  `symbolPart` true, the selected object's own overprint values, and no value for Show Center, the fill rule and the
+  path direction. The panel dims the overprint boxes and those controls. `appearance.copyFrom` takes the source's
   fill and stroke (including a gradient or pattern) for this instance only when `ids` is omitted and `reverse`,
   `append` and `defaultsOnly` are false or omitted, and only for each paint the Eyedropper Options pick up and
   apply; a paint disabled in either tree stays as it was. With `ids`, and `reverse` false or omitted, it copies
@@ -12303,7 +12303,9 @@ export writes as an image in process colors, such as a dithered fill, has no spo
 The Attributes panel (`window.panel {panel: "attributes"}`, Cmd+F11) reads `attributes.info {ids?}`:
 `overprintFill`, `overprintStroke`, `showCenter`, `imageMap`, `url`, `note`, `fillRule` and `reversed` (null where the
 objects differ), `recentUrls` and `symbolPart` (true while an object of a dynamic symbol instance's art is selected:
-the values are then the instance's image map, URL and note, and the rest are null). `attributes.set {overprintFill?,
+the values are then the instance's image map, URL and note and the selected object's own overprint values, and the rest
+are null). `overprintFill` and `overprintStroke` are also null where nothing has a fill or a stroke; the panel shows a
+dash in a box only where the objects differ, and an unchecked box where there is nothing to overprint. `attributes.set {overprintFill?,
 overprintStroke?, showCenter?, imageMap?, url?, note?, ids?}` sets them in one undo step; `path.setFillRule {rule: "nonZero"|"evenOdd"}` sets the fill rule of the
 paths and compound paths, and `path.reverse {reversed?}` makes subpaths run counter-clockwise (true) or clockwise
 (false). When every subpath of a path or compound path turns alike, its strokes' width profiles (left and right swapped) and pen
