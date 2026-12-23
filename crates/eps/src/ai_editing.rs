@@ -121,8 +121,9 @@
 //!   for area type and type on a path with its frame's path (`/Art :` … `; /ConfiningPath ,`), and
 //!   the text document after the document data (`%AI11_BeginTextDocument`, see
 //!   `writer::texts`), in the form the reader's `ate.rs` reads: the characters, the fonts, sizes,
-//!   leading, tracking, baseline shift, scales, solid fills and strokes and capitals of each run,
-//!   the alignment, indents, spacing, hyphenation and direction of each paragraph, and the frame:
+//!   leading, tracking, kerning, language, baseline shift, scales, solid fills and strokes and
+//!   capitals of each run, the alignment, indents, spacing, hyphenation, justification options, tab
+//!   stops and direction of each paragraph, and the frame:
 //!   point type's point and matrix, area type's frame, rows, columns, gutters and first baseline,
 //!   type on a path's path and span, vertical type, and the frames a threaded story flows through.
 //! - Symbols, as the reader reads them ([`crate::import`]'s `.ai` reader, `read.rs`): every symbol

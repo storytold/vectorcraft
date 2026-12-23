@@ -24,14 +24,15 @@ use kurbo::{ParamCurveArclen, PathSeg};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::text::MAX_AKI;
 use vectorcraft_doc::{
-    AreaOptions, Burasagari, CharPosition, CharStyle, DocSetup, Document, FirstBaseline, Justify, Kinsoku, KinsokuShoriType, LineCap, LineJoin,
-    Mojikumi, Node, NodeId, NodeKind, ParaDirection, ParaStyle, PathAlign, PathEffect, ScriptMetrics, TextKind, TextObject, VerticalAlign,
+    AreaOptions, Burasagari, CharPosition, CharStyle, DocSetup, Document, FirstBaseline, HyphenationOptions, JustificationOptions, Justify, Kinsoku,
+    KinsokuShoriType, LineCap, LineJoin, Mojikumi, Node, NodeId, NodeKind, ParaDirection, ParaStyle, PathAlign, PathEffect, ScriptMetrics, TabAlign,
+    TabStop, TextKind, TextObject, TextRun, VerticalAlign,
 };
 
 use crate::{ai_ops, ps};
 
 /// What the text document holds of type, and what it leaves out.
-pub(in crate::ai_editing) const TYPE_ATTRIBUTES: &str = "attributes of type other than its font, size, leading, tracking, baseline shift, character rotation, kerning turned off (0) or optical, horizontal and vertical scale, solid fill, solid stroke and its weight, cap, join and miter limit, capitals, small capitals at the document's size, superscript and subscript at the document's proportions, Tate-chu-yoko, Standard Vertical Roman Alignment, Insert Aki, paragraph alignment, indents, space before and after, hyphenation on or off, right-to-left direction, Kinsoku set, Kinsoku Shori Type, Burasagari and Bunri-Kinshi (for example underline, other kerning values, OpenType features, swatch links of its colors other than to spot colors, global process colors and Registration, character and paragraph styles, tabs, lists, optical margin alignment, area type's inset spacing, vertical alignment and flow, a minimum first baseline with the Ascent first baseline, the fill and stroke of a type path, and type on a path's effect, alignment and spacing and an end bracket at the very end of an open path) are left out of the editing data for other apps";
+pub(in crate::ai_editing) const TYPE_ATTRIBUTES: &str = "attributes of type other than its font, size, leading, tracking, baseline shift, character rotation, kerning, language, horizontal and vertical scale, solid fill, solid stroke and its weight, cap, join and miter limit, capitals, small capitals at the document's size, superscript and subscript at the document's proportions, Tate-chu-yoko, Standard Vertical Roman Alignment, Insert Aki, paragraph alignment, indents, space before and after, hyphenation, justification spacing and auto leading, tab stops, right-to-left direction, Kinsoku set, Kinsoku Shori Type, Burasagari and Bunri-Kinshi (for example underline, kerning before a line's first character, languages the editing data has no number for, OpenType features, swatch links of its colors other than to spot colors, global process colors and Registration, character and paragraph styles, tab leaders, decimal tabs aligned on a character other than a period, single word justification, lists, optical margin alignment, area type's inset spacing, vertical alignment and flow, a minimum first baseline with the Ascent first baseline, the fill and stroke of a type path, and type on a path's effect, alignment and spacing and an end bracket at the very end of an open path) are left out of the editing data for other apps";
 
 /// The version of the text document's form (`/98 << /0 n >>`), as the newest files users sent have it.
 const STREAM_VERSION: u32 = 14;
@@ -471,7 +472,105 @@ fn held_turn(v: f64) -> f64 {
         return 0.0;
     }
     let turn = v % 360.0;
-    if ((turn * 1e8).round() / 1e8).abs() >= 360.0 { 0.0 } else { turn }
+    if eight_decimals(turn).abs() >= 360.0 { 0.0 } else { turn }
+}
+
+/// `v` as [`V::Small`] writes it, to eight decimals.
+fn eight_decimals(v: f64) -> f64 {
+    (v * 1e8).round() / 1e8
+}
+
+/// The manual kerning of characters in style `st` that key 8 of their story's text holds, as the
+/// reader's `manual_kerning` reads it, in thousandths of an em. `None` for automatic kerning, for a
+/// value the reader doesn't read, and for a 0 without optical kerning, which key 11 of the run holds
+/// as no automatic kerning.
+fn held_kerning(st: &CharStyle) -> Option<f64> {
+    st.kerning.filter(|k| *k != 0.0 || st.optical_kerning).map(eight_decimals).filter(|k| k.abs() < 1e5)
+}
+
+/// The manual kerning of `runs` ([`held_kerning`]) as key 8 of their story's text holds it: runs of
+/// characters, each its length and its value, neighbors of one value together. Empty when no
+/// character has any.
+fn kern_runs(runs: &[TextRun]) -> Vec<(usize, Option<f64>)> {
+    let mut out: Vec<(usize, Option<f64>)> = vec![];
+    for r in runs.iter().filter(|r| !r.text.is_empty()) {
+        let (n, kerning) = (r.text.chars().count(), held_kerning(&r.style));
+        match out.last_mut() {
+            Some((count, last)) if *last == kerning => *count += n,
+            _ => out.push((n, kerning)),
+        }
+    }
+    if out.iter().all(|(_, k)| k.is_none()) {
+        out.clear();
+    }
+    out
+}
+
+/// Have the characters `runs` of a story more runs of manual kerning than the reader reads?
+pub(in crate::ai_editing) fn kerning_past_reader(runs: &[TextRun]) -> bool {
+    kern_runs(runs).len() > crate::import::MAX_KERN_RUNS
+}
+
+/// Most tab stops the stories of a text document hold in all, fewer than the reader reads of one
+/// story, so stops take at most a small part of the bytes and values it reads ([`TextDoc::fits`]).
+/// A story past it is written without its stops.
+pub(in crate::ai_editing) const MAX_DOC_TABS: usize = 1 << 17;
+
+/// Hyphenation options `h` as the reader's `Texts::para` reads keys 10 to 15 back, at `scale`
+/// (document points to a unit of the text document): an option out of the range it reads at its
+/// default.
+fn held_hyphenation(h: &HyphenationOptions, scale: f64) -> HyphenationOptions {
+    let d = HyphenationOptions::default();
+    let within = |v: u32, lo: u32, hi: u32, default: u32| if (lo..=hi).contains(&v) { v } else { default };
+    HyphenationOptions {
+        words_longer_than: within(h.words_longer_than, 1, 25, d.words_longer_than),
+        after_first: within(h.after_first, 1, 15, d.after_first),
+        before_last: within(h.before_last, 1, 15, d.before_last),
+        hyphen_limit: within(h.hyphen_limit, 0, 25, d.hyphen_limit),
+        zone: if (0.0..=1296.0).contains(&eight_decimals(h.zone / scale)) { h.zone } else { d.zone },
+        capitalized: h.capitalized,
+    }
+}
+
+/// Justification options `j` as the reader's `para_style` reads keys 7 and 17 to 19 back: percent
+/// to four decimals, in the ranges of the options, an Auto Leading of 0 as the default and no Single
+/// Word Justification.
+fn held_justification(j: &JustificationOptions) -> JustificationOptions {
+    let d = JustificationOptions::default();
+    let percent = |v: f64| crate::import::justification_percent(v / 100.0);
+    let mut held = JustificationOptions {
+        word_spacing: j.word_spacing.map(percent),
+        letter_spacing: j.letter_spacing.map(percent),
+        glyph_scaling: j.glyph_scaling.map(percent),
+        auto_leading: Some(percent(j.auto_leading)).filter(|v| *v > 0.0).unwrap_or(d.auto_leading),
+        ..d
+    };
+    held.keep_in_range();
+    held
+}
+
+/// Are justification options `j` held but for the rounding of their percentages to four decimals
+/// ([`held_justification`])?
+fn justification_held(j: &JustificationOptions) -> bool {
+    let held = held_justification(j);
+    let percents = |j: &JustificationOptions| [j.word_spacing, j.letter_spacing, j.glyph_scaling, [j.auto_leading; 3]].concat();
+    held.single_word == j.single_word && percents(&held).iter().zip(percents(j)).all(|(a, b)| (a - b).abs() <= 1e-4)
+}
+
+/// Tab stops `tabs` as the reader's `Texts::para` reads key 30 back, at `scale` (document points to a
+/// unit of the text document): those at a position it reads, sorted, one at a place, without leaders,
+/// decimal stops aligned on a period, at most [`crate::import::MAX_TABS`].
+fn held_tabs(tabs: &[TabStop], scale: f64) -> Vec<TabStop> {
+    let mut held: Vec<TabStop> = tabs
+        .iter()
+        .filter(|t| (0.0..=crate::import::MAX_TAB_POSITION).contains(&eight_decimals(t.position / scale)))
+        // A stop of another alignment doesn't use its character.
+        .map(|t| TabStop { leader: String::new(), align_on: if t.align == TabAlign::Decimal { '.' } else { t.align_on }, ..t.clone() })
+        .collect();
+    held.sort_by(|a, b| a.position.total_cmp(&b.position));
+    held.dedup_by(|a, b| (a.position - b.position).abs() / scale < 1e-6);
+    held.truncate(crate::import::MAX_TABS);
+    held
 }
 
 /// Has type `t` attributes the text document leaves out ([`TYPE_ATTRIBUTES`])? `fonts` holds the
@@ -499,10 +598,10 @@ fn loses(t: &TextObject, fonts: &mut ResolvedFonts, links: &HashMap<LinkKey, Opt
             tracking: s.tracking.round(),
             baseline_shift: s.baseline_shift,
             rotation: held_turn(s.rotation),
-            // Manual kerning is left out, except 0, which key 11 holds as no automatic kerning, in
-            // place of the optical kerning.
-            kerning: s.kerning.filter(|k| *k == 0.0),
-            optical_kerning: s.optical_kerning && s.kerning.is_none(),
+            // Key 11 holds a kerning of 0 without optical kerning, key 8 of the story the others.
+            kerning: s.kerning.filter(|k| *k == 0.0 || held_kerning(s).is_some()),
+            optical_kerning: s.optical_kerning,
+            language: s.language.clone().filter(|l| crate::import::dictionary_language_code(l).is_some()),
             h_scale: s.h_scale,
             v_scale: s.v_scale,
             fill: unlinked(&s.fill),
@@ -549,6 +648,7 @@ fn loses(t: &TextObject, fonts: &mut ResolvedFonts, links: &HashMap<LinkKey, Opt
         let lab = |p: &Paint| matches!(p, Paint::Solid { color: Color::Lab { .. }, .. }) && !linked(p);
         s != held_char(&s) || lab(&s.fill) || lab(&s.stroke) || !fonts.kept(&s)
     };
+    let scale = story_scale(t);
     // A paragraph's style as the text document holds it, and its text: aligned to the start of
     // its direction (Auto) without a direction of its own, it comes back aligned left, which
     // differs when its first strong letter is right-to-left.
@@ -567,6 +667,9 @@ fn loses(t: &TextObject, fonts: &mut ResolvedFonts, links: &HashMap<LinkKey, Opt
             space_before: p.space_before,
             space_after: p.space_after,
             hyphenate: p.hyphenate,
+            hyphenation: held_hyphenation(&p.hyphenation, scale),
+            justification: if justification_held(&p.justification) { p.justification.clone() } else { held_justification(&p.justification) },
+            tabs: held_tabs(&p.tabs, scale),
             direction: p.direction.filter(|d| *d == ParaDirection::RightToLeft),
             // The Mojikumi set new type gets (Line-end Punctuation Half Width) isn't reported: it
             // changes no other script's lines.
@@ -585,6 +688,7 @@ fn loses(t: &TextObject, fonts: &mut ResolvedFonts, links: &HashMap<LinkKey, Opt
     let area = AreaOptions::default();
     let text = t.plain_text();
     t.runs.iter().any(|r| run_lost(&r.style))
+        || kerning_past_reader(&t.runs)
         || t.paragraph_styles().iter().zip(text.split('\n')).any(para_lost)
         || t.optical_margin
         || t.system_layout
@@ -902,7 +1006,7 @@ fn place_on(segments: &[[f64; 8]], f: f64) -> f64 {
 /// Where the text document ended at some point ([`TextDoc::written`]).
 #[derive(Clone, Copy)]
 pub(in crate::ai_editing) struct TextMark {
-    at: (usize, usize, usize, usize, usize),
+    at: (usize, usize, usize, usize, usize, usize),
     values: usize,
     lost: bool,
     planned: usize,
@@ -920,8 +1024,10 @@ pub(in crate::ai_editing) struct TextDoc {
     /// The threads (by their first frame) already planned.
     planned: HashSet<NodeId>,
     /// A thread written since the last [`Self::take_lost`] has attributes the text document leaves
-    /// out ([`loses`], in any of its frames).
+    /// out ([`loses`], in any of its frames), or a story its tab stops ([`MAX_DOC_TABS`]).
     lost: bool,
+    /// The tab stops of the stories written.
+    tab_stops: usize,
     /// The bytes of the stories written, each counted once for each text object that names it.
     text_bytes: usize,
     /// The bytes of the frames and stories as written in the text document, and the values the
@@ -1063,9 +1169,10 @@ impl TextDoc {
         }
         // The automatic kerning, as the reader reads key 11: 0 none, 2 optical. No key is the
         // font's own: neither the stories' character attributes nor `[Normal Character Style]` set one.
+        // Manual kerning is in key 8 of the story's text ([`kern_runs`]).
         match st.kerning {
+            _ if st.optical_kerning => d.push((11, V::Int(2))),
             Some(0.0) => d.push((11, V::Int(0))),
-            None if st.optical_kerning => d.push((11, V::Int(2))),
             _ => {}
         }
         let caps = if st.all_caps {
@@ -1084,6 +1191,12 @@ impl TextDoc {
         };
         d.push((13, V::Int(position)));
         d.push((35, V::Int(baseline_direction(st))));
+        // The dictionary language, as the reader's `dictionary_language` numbers them. No key is
+        // type without a language of its own: neither the stories' character attributes nor
+        // `[Normal Character Style]` set one.
+        if let Some(code) = st.language.as_deref().and_then(crate::import::dictionary_language_code) {
+            d.push((38, V::Int(i64::from(code))));
+        }
         // Insert Aki Left and Right in 1/1000 em, as the reader reads keys 49 and 50. No key is no
         // space added: neither the stories' character attributes nor `[Normal Character Style]` set one.
         for (key, v) in [(49, st.aki_left), (50, st.aki_right)] {
@@ -1144,7 +1257,34 @@ impl TextDoc {
             (3, len(p.right_indent)),
             (4, len(p.space_before)),
             (5, len(p.space_after)),
-            (9, V::Bool(p.hyphenate)),
+        ];
+        // The justification options as shares (1.0 is 100%): Auto Leading, then Word Spacing, Letter
+        // Spacing and Glyph Scaling, each `[min, desired, max]`. A paragraph with the defaults
+        // writes none of them, and neither does `[Normal Paragraph Style]`.
+        let j = held_justification(&p.justification);
+        let justified = j != JustificationOptions::default();
+        if justified {
+            d.push((7, real(j.auto_leading / 100.0)));
+        }
+        d.push((9, V::Bool(p.hyphenate)));
+        // The hyphenation options, for a paragraph with any of its own.
+        let h = held_hyphenation(&p.hyphenation, scale);
+        if h != HyphenationOptions::default() {
+            d.extend([
+                (10, V::Int(i64::from(h.words_longer_than))),
+                (11, V::Int(i64::from(h.after_first))),
+                (12, V::Int(i64::from(h.before_last))),
+                (13, V::Int(i64::from(h.hyphen_limit))),
+                (14, len(h.zone)),
+                (15, V::Bool(h.capitalized)),
+            ]);
+        }
+        if justified {
+            for (key, spacing) in [(17, j.word_spacing), (18, j.letter_spacing), (19, j.glyph_scaling)] {
+                d.push((key, V::List(spacing.iter().map(|v| real(v / 100.0)).collect())));
+            }
+        }
+        d.extend([
             (23, V::Bool(p.bunri_kinshi)),
             (
                 24,
@@ -1171,7 +1311,23 @@ impl TextDoc {
                     Kinsoku::Soft => V::Int(1),
                 },
             ),
-        ];
+        ]);
+        // The tab stops, each its position and alignment.
+        let stops: Vec<V> = held_tabs(&p.tabs, scale)
+            .iter()
+            .map(|t| {
+                let align = match t.align {
+                    TabAlign::Left => 0,
+                    TabAlign::Center => 1,
+                    TabAlign::Right => 2,
+                    TabAlign::Decimal => 3,
+                };
+                dict(vec![(0, len(t.position)), (1, V::Int(align))])
+            })
+            .collect();
+        if !stops.is_empty() {
+            d.push((30, dict(vec![(0, V::List(stops))])));
+        }
         if rtl {
             d.push((33, V::Int(1)));
         }
@@ -1210,8 +1366,18 @@ impl TextDoc {
                 char_runs.push((features, 1));
             }
         }
-        let paras: Vec<(V, usize)> =
-            text.split_inclusive('\r').enumerate().map(|(i, p)| (Self::para_features(t.para_at(i), scale), p.chars().count())).collect();
+        let stops: usize = (0..text.matches('\r').count()).map(|i| held_tabs(&t.para_at(i).tabs, scale).len()).sum();
+        let keeps_stops = self.tab_stops + stops <= MAX_DOC_TABS;
+        if keeps_stops {
+            self.tab_stops += stops;
+        } else {
+            self.lost = true;
+        }
+        let features = |i: usize| match t.para_at(i) {
+            p if keeps_stops => Self::para_features(p, scale),
+            p => Self::para_features(&ParaStyle { tabs: vec![], ..p.clone() }, scale),
+        };
+        let paras: Vec<(V, usize)> = text.split_inclusive('\r').enumerate().map(|(i, p)| (features(i), p.chars().count())).collect();
         let run = |features: V, n: usize, para: bool| {
             let sheet = if para {
                 dict(vec![(0, V::Str(String::new())), (5, features), (6, V::Int(0))])
@@ -1222,12 +1388,24 @@ impl TextDoc {
         };
         let para_runs: Vec<V> = paras.into_iter().map(|(f, n)| run(f, n, true)).collect();
         let char_runs: Vec<V> = char_runs.into_iter().map(|(f, n)| run(f, n, false)).collect();
-        let model = dict(vec![
-            (0, V::Str(text)),
-            (5, dict(vec![(0, V::List(para_runs))])),
-            (6, dict(vec![(0, V::List(char_runs))])),
-            (10, dict(vec![(0, V::Int(4)), (2, V::Bool(true))])),
-        ]);
+        let mut model = vec![(0, V::Str(text)), (5, dict(vec![(0, V::List(para_runs))])), (6, dict(vec![(0, V::List(char_runs))]))];
+        // The manual kerning, as the reader's `manual_kerning` reads key 8: runs over the whole
+        // story, each its value (none where the characters' automatic kerning applies) and its
+        // characters, the last one taking the story's last `\r`. No key without any.
+        let mut kerns = kern_runs(&t.runs);
+        if let Some(last) = kerns.last_mut() {
+            last.0 += 1;
+        }
+        if !kerns.is_empty() {
+            let value = |k: f64| if k.fract() == 0.0 { V::Int(k as i64) } else { real(k) };
+            let kern = |(n, k): (usize, Option<f64>)| {
+                let kerning = k.map(|k| (0, value(k))).into_iter().collect();
+                dict(vec![(0, dict(kerning)), (1, V::Int(n as i64))])
+            };
+            model.push((8, dict(vec![(0, V::List(kerns.into_iter().map(kern).collect()))])));
+        }
+        model.push((10, dict(vec![(0, V::Int(4)), (2, V::Bool(true))])));
+        let model = dict(model);
         let view = dict(vec![(0, V::List(frames.iter().map(|f| dict(vec![(0, V::Int(*f as i64))])).collect()))]);
         self.stories.push(dict(vec![(0, model), (1, view)]));
         self.stories.len() - 1
@@ -1342,16 +1520,16 @@ impl TextDoc {
         self.fits(mark).then_some(story)
     }
 
-    /// Where the frames, stories and fonts written so far end, and the bytes of the document they
-    /// make.
-    fn mark(&self) -> (usize, usize, usize, usize, usize) {
-        (self.frames.len(), self.stories.len(), self.doc_bytes, self.text_bytes, self.fonts.len())
+    /// Where the frames, stories and fonts written so far end, the bytes of the document they make
+    /// and their tab stops.
+    fn mark(&self) -> (usize, usize, usize, usize, usize, usize) {
+        (self.frames.len(), self.stories.len(), self.doc_bytes, self.text_bytes, self.fonts.len(), self.tab_stops)
     }
 
     /// Whether the frames and stories written since `mark` keep the text document within what the
     /// reader reads of it (its ASCII85, a quarter of the bytes it decodes, with room for the
     /// resources and settings); when they don't, they are taken out again.
-    fn fits(&mut self, (frames, stories, bytes, text, fonts_before): (usize, usize, usize, usize, usize)) -> bool {
+    fn fits(&mut self, (frames, stories, bytes, text, fonts_before, tab_stops): (usize, usize, usize, usize, usize, usize)) -> bool {
         // Room for the fonts, sheets and settings: bytes, and values.
         const RESERVE: usize = 1 << 20;
         const RESERVE_VALUES: usize = 1 << 16;
@@ -1379,7 +1557,7 @@ impl TextDoc {
         self.stories.truncate(stories);
         // The fonts only the stories taken out named.
         self.fonts.truncate(fonts_before);
-        self.text_bytes = text;
+        (self.text_bytes, self.tab_stops, self.lost) = (text, tab_stops, false);
         false
     }
 
@@ -1435,7 +1613,9 @@ impl TextDoc {
                 if !whole.runs.iter().any(|r| r.text.chars().any(|c| !c.is_whitespace())) || !self.room(&whole, texts.len()) {
                     return None;
                 }
-                let lost = split_differs || texts.iter().any(|t| loses(t, &mut self.resolved, &self.links, self.scripts));
+                let lost = split_differs
+                    || kerning_past_reader(&whole.runs)
+                    || texts.iter().any(|t| loses(t, &mut self.resolved, &self.links, self.scripts));
                 let frames: Vec<usize> = texts.iter().map(|t| self.frame(t, canvas, scale)).collect();
                 let story = self.story(&whole, &frames, scale);
                 if !self.fits(mark) {
@@ -1461,14 +1641,16 @@ impl TextDoc {
         if self.planned.len() != m.planned {
             return;
         }
-        let (frames, stories, bytes, text, fonts) = m.at;
+        let (frames, stories, bytes, text, fonts, tab_stops) = m.at;
+        self.tab_stops = tab_stops;
         self.frames.truncate(frames);
         self.stories.truncate(stories);
         self.fonts.truncate(fonts);
         (self.doc_bytes, self.text_bytes, self.doc_values, self.lost) = (bytes, text, m.values, m.lost);
     }
 
-    /// Whether a thread written since the last call has attributes the text document leaves out.
+    /// Whether a thread written since the last call has attributes the text document leaves out, or a
+    /// story its tab stops.
     pub(in crate::ai_editing) fn take_lost(&mut self) -> bool {
         std::mem::take(&mut self.lost)
     }

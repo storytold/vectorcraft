@@ -6719,9 +6719,8 @@ fn insert_aki_comes_back() {
 }
 
 /// Type with its kerning at 0 or optical comes back with it: such a run writes key 11 as 0 or 2, a
-/// run with the font's own kerning writes none, and nothing is reported. Any other kerning value is
-/// reported, and the run writes no key 11. A run with both a value of 0 and Optical is written as 0
-/// and reported.
+/// run with the font's own kerning writes none, and nothing is reported. A run with both a value and
+/// Optical comes back with both, a value of 0 too. A value the reader doesn't read is reported.
 #[test]
 fn kerning_turned_off_or_optical_comes_back() {
     use vectorcraft_doc::{CharStyle, TextObject, TextRun};
@@ -6755,19 +6754,385 @@ fn kerning_turned_off_or_optical_comes_back() {
     }
     let decoded = text_document(&program(&doc));
     assert_eq!((decoded.matches("/11 0 ").count(), decoded.matches("/11 2 ").count()), (1, 1), "{decoded}");
-    // A value other than 0 is left out, with Optical under it, and a 0 takes the place of Optical;
-    // each is reported.
-    for (kerning, optical, read) in [(-80.0, false, None), (-80.0, true, None), (0.0, true, Some(0.0))] {
-        let mut lossy = doc.clone();
-        let id = lossy.layers[0].children().unwrap()[0].id;
-        if let Some(NodeKind::Text(t)) = lossy.node_mut(id).map(|n| &mut n.kind) {
+    // A value with Optical under it, and values the reader doesn't read.
+    for (kerning, optical, read, kept) in [
+        (-80.0, false, Some(-80.0), true),
+        (-80.0, true, Some(-80.0), true),
+        (0.0, true, Some(0.0), true),
+        (1e5, false, None, false),
+        (-1e5, true, None, false),
+        (f64::NAN, false, None, false),
+    ] {
+        let mut other = doc.clone();
+        let id = other.layers[0].children().unwrap()[0].id;
+        if let Some(NodeKind::Text(t)) = other.node_mut(id).map(|n| &mut n.kind) {
             t.runs[0].style.kerning = Some(kerning);
             t.runs[0].style.optical_kerning = optical;
         }
-        assert_eq!(export_ai_editing(&lossy, &opts()).unwrap().warnings, [writer::TYPE_ATTRIBUTES], "{kerning} {optical}");
-        let first = texts(&read_back(&lossy))[0].runs[0].style.clone();
-        assert_eq!((first.kerning, first.optical_kerning), (read, false), "{kerning} {optical}");
+        let want: &[&str] = if kept { &[] } else { &[writer::TYPE_ATTRIBUTES] };
+        assert_eq!(export_ai_editing(&other, &opts()).unwrap().warnings, want, "{kerning} {optical}");
+        let first = texts(&read_back(&other))[0].runs[0].style.clone();
+        assert_eq!((first.kerning, first.optical_kerning), (read, optical), "{kerning} {optical}");
     }
+}
+
+/// A document of one text object `t` on its first layer.
+fn one_text(t: vectorcraft_doc::TextObject) -> Document {
+    let mut doc = Document::new(300.0, 200.0);
+    let layer = doc.layers[0].id;
+    let n = text_node(&mut doc, t);
+    doc.insert(Some(layer), usize::MAX, n).unwrap();
+    doc
+}
+
+/// The text object of `doc` ([`one_text`]).
+fn only_text(doc: &Document) -> vectorcraft_doc::TextObject {
+    let [n] = doc.layers[0].children().unwrap().as_slice() else { panic!("one object") };
+    let NodeKind::Text(t) = &n.kind else { panic!("not type: {n:?}") };
+    (**t).clone()
+}
+
+/// Manual kerning comes back on the characters it is on, across style runs, a forced line break and
+/// a paragraph end, with nothing reported: key 8 of the story's text holds it as runs of characters,
+/// neighbors of one value together, empty where there is none, the last one with the story's last
+/// `\r`. The type lays out as it did. A story without manual kerning writes no key 8.
+#[test]
+fn manual_kerning_comes_back() {
+    use vectorcraft_doc::{CharStyle, TextObject, TextRun};
+    let plain = style(40.0, Color::BLACK);
+    let kerned = |k: f64| CharStyle { kerning: Some(k), ..plain.clone() };
+    let mut t = TextObject::point(craft_geom::Point::new(20.0, 50.0), "", plain.clone());
+    t.runs = vec![
+        TextRun::new("W", kerned(-140.0)),
+        TextRun::new("a", CharStyle { size: 30.0, ..kerned(-140.0) }),
+        TextRun::new("ve\u{2028}", plain.clone()),
+        TextRun::new("A\nV", kerned(62.5)),
+        TextRun::new("A", kerned(0.0)),
+        TextRun::new("\u{1f600}T", kerned(20.0)),
+    ];
+    let doc = one_text(t.clone());
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    let back = only_text(&read_back(&doc));
+    let kernings = |t: &TextObject| t.runs.iter().flat_map(|r| r.text.chars().map(|c| (c, r.style.kerning)).collect::<Vec<_>>()).collect::<Vec<_>>();
+    assert_eq!(kernings(&back), kernings(&t));
+    let origins = |t: &TextObject| {
+        vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).glyphs.iter().map(|g| (r3(g.origin.x), r3(g.origin.y))).collect::<Vec<_>>()
+    };
+    assert_eq!(origins(&back), origins(&t));
+    let decoded = text_document(&program(&doc));
+    let runs = "/8 << /0 [ << /0 << /0 -140 >> /1 2 >> << /0 << >> /1 3 >> << /0 << /0 62.5 >> /1 3 >> << /0 << >> /1 1 >> \
+        << /0 << /0 20 >> /1 3 >> ] >>";
+    assert!(decoded.contains(runs), "{decoded}");
+    // Without manual kerning, or with 0 alone, the document has one key 8 with a list fewer: the
+    // story's text has none.
+    let lists = |k: Option<f64>| {
+        let doc = one_text(TextObject::point(craft_geom::Point::new(20.0, 50.0), "Wave", CharStyle { kerning: k, ..plain.clone() }));
+        text_document(&program(&doc)).matches("/8 << /0 [ ").count()
+    };
+    assert_eq!((lists(None) + 1, lists(Some(0.0)) + 1), (lists(Some(5.0)), lists(Some(5.0))));
+}
+
+/// A story with more runs of manual kerning than the reader reads of one is past its limit
+/// ([`writer::kerning_past_reader`]), one at the limit isn't. Stories whose tab stops reach the most
+/// a text document holds keep them with nothing reported; a story after them stays type without its
+/// stops, which is reported.
+#[test]
+fn kerning_and_tab_stops_past_the_limits_are_reported() {
+    use crate::import::{MAX_KERN_RUNS, MAX_TABS};
+    use vectorcraft_doc::{CharStyle, ParaStyle, TabAlign, TabStop, TextObject, TextRun};
+    let plain = style(12.0, Color::BLACK);
+    let kerned = |n: usize| {
+        let mut t = TextObject::point(craft_geom::Point::ZERO, "", plain.clone());
+        let k = |i: usize| if i.is_multiple_of(2) { 10.0 } else { 20.0 };
+        t.runs = (0..n).map(|i| TextRun::new("a", CharStyle { kerning: Some(k(i)), ..plain.clone() })).collect();
+        t.runs
+    };
+    assert_eq!([MAX_KERN_RUNS, MAX_KERN_RUNS + 1].map(|n| writer::kerning_past_reader(&kerned(n))), [false, true]);
+    let stop = |i: usize| TabStop { position: i as f64, align: TabAlign::Left, leader: String::new(), align_on: '.' };
+    let tabbed = |paragraphs: usize, stops: usize| {
+        let mut t = TextObject::point(craft_geom::Point::new(20.0, 20.0), &vec!["a"; paragraphs].join("\n"), plain.clone());
+        t.set_all_paras(ParaStyle { tabs: (0..stops).map(stop).collect(), ..ParaStyle::default() });
+        t
+    };
+    let mut doc = one_text(tabbed(writer::MAX_DOC_TABS / MAX_TABS, MAX_TABS));
+    assert!(export_ai_editing(&doc, &opts()).unwrap().warnings.is_empty());
+    let layer = doc.layers[0].id;
+    let after = text_node(&mut doc, tabbed(1, 1));
+    doc.insert(Some(layer), usize::MAX, after).unwrap();
+    assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, [writer::TYPE_ATTRIBUTES]);
+    let back = read_back(&doc);
+    let mut stops: Vec<usize> = back.layers[0]
+        .children()
+        .unwrap()
+        .iter()
+        .map(|n| if let NodeKind::Text(t) = &n.kind { t.para.tabs.len() } else { panic!("not type: {n:?}") })
+        .collect();
+    stops.sort_unstable();
+    assert_eq!(stops, [0, MAX_TABS]);
+}
+
+/// The language of each run comes back, with nothing reported: every language of the Character panel
+/// the reader has a number for, and those only the reader gives. A run without one writes no key 38
+/// and comes back without one. A language without a number, or a tag in another case, is reported and
+/// left out.
+#[test]
+fn the_language_of_type_comes_back() {
+    use vectorcraft_doc::{CharStyle, TextObject, TextRun};
+    let plain = style(14.0, Color::BLACK);
+    let spoken = |l: &str| CharStyle { language: Some(l.into()), ..plain.clone() };
+    let held = [
+        ("en-US", 0),
+        ("fi", 1),
+        ("fr", 2),
+        ("fr-CA", 3),
+        ("de", 4),
+        ("de-CH", 6),
+        ("it", 7),
+        ("nb", 8),
+        ("nn", 9),
+        ("pt", 10),
+        ("pt-BR", 11),
+        ("es", 12),
+        ("sv", 13),
+        ("en-GB", 14),
+        ("nl", 15),
+        ("da", 16),
+        ("ca", 17),
+        ("ru", 18),
+        ("uk", 19),
+        ("bg", 20),
+        ("sr", 21),
+        ("cs", 22),
+        ("pl", 23),
+        ("tr", 26),
+        ("hu", 28),
+        ("zh", 29),
+        ("ja", 30),
+        ("ar", 39),
+        ("hi", 49),
+        ("ml", 58),
+    ];
+    let mut t = TextObject::point(craft_geom::Point::new(20.0, 40.0), "", plain.clone());
+    t.runs = held.iter().map(|(l, _)| TextRun::new("word ", spoken(l))).collect();
+    t.runs.push(TextRun::new("none", plain.clone()));
+    let doc = one_text(t.clone());
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    let languages = |t: &TextObject| t.runs.iter().map(|r| (r.text.clone(), r.style.language.clone())).collect::<Vec<_>>();
+    assert_eq!(languages(&only_text(&read_back(&doc))), languages(&t));
+    let decoded = text_document(&program(&doc));
+    for (language, code) in held {
+        assert_eq!(decoded.matches(&format!("/38 {code} ")).count(), 1, "{language}: {decoded}");
+    }
+    assert_eq!(decoded.matches("/38 ").count(), held.len(), "{decoded}");
+    for language in ["hr", "sr-Cyrl", "ur", "EN-gb", ""] {
+        let doc = one_text(TextObject::point(craft_geom::Point::new(20.0, 40.0), "word", spoken(language)));
+        assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, [writer::TYPE_ATTRIBUTES], "{language:?}");
+        assert_eq!(only_text(&read_back(&doc)).runs[0].style.language, None, "{language:?}");
+    }
+}
+
+/// A paragraph's hyphenation options (keys 10 to 15) and justification spacing and Auto Leading
+/// (keys 17 to 19 and 7) come back, at the ends of their ranges too, with nothing reported; a
+/// paragraph with the defaults writes none of these keys. Single Word Justification, an Auto Leading
+/// of 0 and hyphenation options out of the reader's ranges are reported and come back as the
+/// defaults, the options next to them as they were.
+#[test]
+fn hyphenation_and_justification_options_come_back() {
+    use vectorcraft_doc::{HyphenationOptions, JustificationOptions, ParaStyle, SingleWordJustify, TextObject};
+    let point = |text: &str| TextObject::point(craft_geom::Point::new(20.0, 40.0), text, style(14.0, Color::BLACK));
+    let own = |hyphenation: HyphenationOptions, justification: JustificationOptions| ParaStyle { hyphenation, justification, ..ParaStyle::default() };
+    let (h, j) = (HyphenationOptions::default(), JustificationOptions::default());
+    let paras = vec![
+        own(
+            HyphenationOptions { words_longer_than: 8, after_first: 2, before_last: 4, hyphen_limit: 3, zone: 36.5, capitalized: false },
+            JustificationOptions {
+                word_spacing: [75.0, 110.5, 250.0],
+                letter_spacing: [-5.0, 2.25, 25.0],
+                glyph_scaling: [97.0, 101.0, 103.0],
+                auto_leading: 145.0,
+                ..j.clone()
+            },
+        ),
+        own(
+            HyphenationOptions { words_longer_than: 25, after_first: 15, before_last: 15, hyphen_limit: 25, zone: 1296.0, capitalized: true },
+            JustificationOptions {
+                word_spacing: [0.0, 1000.0, 1000.0],
+                letter_spacing: [-100.0, 0.0, 500.0],
+                glyph_scaling: [50.0, 50.0, 200.0],
+                auto_leading: 500.0,
+                ..j.clone()
+            },
+        ),
+        own(HyphenationOptions { words_longer_than: 1, after_first: 1, before_last: 1, ..h.clone() }, j.clone()),
+        own(h.clone(), JustificationOptions { auto_leading: 100.0, ..j.clone() }),
+        ParaStyle::default(),
+    ];
+    let mut t = point("One\nTwo\nThree\nFour\nFive");
+    t.set_paragraph_styles(paras.clone());
+    let doc = one_text(t);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    let options = |p: &[ParaStyle]| p.iter().map(|p| (p.hyphenation.clone(), p.justification.clone())).collect::<Vec<_>>();
+    assert_eq!(options(&only_text(&read_back(&doc)).paragraph_styles()), options(&paras));
+    let decoded = text_document(&program(&doc));
+    assert!(
+        decoded.contains("/7 1.45 /9 false /10 8 /11 2 /12 4 /13 3 /14 36.5 /15 false /17 [ 0.75 1.105 2.5 ] /18 [ -0.05 0.0225 0.25 ]"),
+        "{decoded}"
+    );
+    // Three paragraphs with hyphenation options of their own, and three with justification options.
+    for (key, count) in [("/15 true ", 2), ("/15 false ", 1), ("/17 [ ", 3), ("/18 [ ", 3), ("/19 [ ", 3)] {
+        assert_eq!(decoded.matches(key).count(), count, "{key}: {decoded}");
+    }
+    // Percentages come back to four decimals; the rounding isn't reported.
+    let mut t = point("Word");
+    t.set_all_paras(own(h.clone(), JustificationOptions { letter_spacing: [0.0, 100.0 / 3.0, 50.0], auto_leading: 114.990_234_37, ..j.clone() }));
+    let doc = one_text(t);
+    assert!(export_ai_editing(&doc, &opts()).unwrap().warnings.is_empty());
+    let read = only_text(&read_back(&doc)).para.justification;
+    assert_eq!((read.letter_spacing, read.auto_leading), ([0.0, 33.3333, 50.0], 114.9902));
+    // What the reader doesn't read, and what comes back in its place.
+    let cases = [
+        (h.clone(), JustificationOptions { single_word: SingleWordJustify::AlignLeft, ..j.clone() }, h.clone(), j.clone()),
+        (h.clone(), JustificationOptions { auto_leading: 0.0, ..j.clone() }, h.clone(), j.clone()),
+        (
+            HyphenationOptions { words_longer_than: 26, hyphen_limit: 2, ..h.clone() },
+            j.clone(),
+            HyphenationOptions { hyphen_limit: 2, ..h.clone() },
+            j.clone(),
+        ),
+        (HyphenationOptions { after_first: 0, before_last: 16, ..h.clone() }, j.clone(), h.clone(), j.clone()),
+        (HyphenationOptions { zone: 1297.0, ..h.clone() }, j.clone(), h.clone(), j.clone()),
+        (HyphenationOptions { zone: f64::NAN, ..h.clone() }, j.clone(), h.clone(), j.clone()),
+        (h.clone(), JustificationOptions { word_spacing: [120.0, 100.0, 133.0], ..j.clone() }, h.clone(), j.clone()),
+    ];
+    for (hyphenation, justification, read_h, read_j) in cases {
+        let label = format!("{hyphenation:?} {justification:?}");
+        let mut t = point("Word");
+        t.set_all_paras(own(hyphenation, justification));
+        let doc = one_text(t);
+        assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, [writer::TYPE_ATTRIBUTES], "{label}");
+        let back = only_text(&read_back(&doc));
+        assert_eq!((back.para.hyphenation.clone(), back.para.justification.clone()), (read_h, read_j), "{label}");
+    }
+}
+
+/// A paragraph's tab stops come back at their positions with their alignments, with nothing reported
+/// (key 30), and the type lays out as it did; a paragraph without stops writes no key 30. Leaders, a
+/// decimal stop aligned on another character and a stop past the reader's positions are reported and
+/// left out, the other stops kept.
+#[test]
+fn tab_stops_come_back() {
+    use vectorcraft_doc::{ParaStyle, TabAlign, TabStop, TextObject};
+    let stop = |position: f64, align: TabAlign| TabStop { position, align, leader: String::new(), align_on: '.' };
+    let text = |text: &str, tabs: Vec<TabStop>| {
+        let mut t = TextObject::point(craft_geom::Point::new(20.0, 40.0), text, style(14.0, Color::BLACK));
+        t.set_paragraph_styles(text.split('\n').map(|_| ParaStyle { tabs: tabs.clone(), ..ParaStyle::default() }).collect());
+        t
+    };
+    let tabs = vec![stop(0.0, TabAlign::Left), stop(60.25, TabAlign::Center), stop(120.0, TabAlign::Right), stop(180.5, TabAlign::Decimal)];
+    let mut t = text("a\tb\tc\t1.50\nplain", tabs.clone());
+    t.set_paragraph_styles(vec![ParaStyle { tabs: tabs.clone(), ..ParaStyle::default() }, ParaStyle::default()]);
+    let doc = one_text(t.clone());
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    let back = only_text(&read_back(&doc));
+    let read: Vec<Vec<TabStop>> = back.paragraph_styles().iter().map(|p| p.tabs.clone()).collect();
+    assert_eq!(read, [tabs, vec![]]);
+    let origins = |t: &TextObject| {
+        vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).glyphs.iter().map(|g| (r3(g.origin.x), r3(g.origin.y))).collect::<Vec<_>>()
+    };
+    assert_eq!(origins(&back), origins(&t));
+    let decoded = text_document(&program(&doc));
+    let key = "/30 << /0 [ << /0 0.0 /1 0 >> << /0 60.25 /1 1 >> << /0 120.0 /1 2 >> << /0 180.5 /1 3 >> ] >>";
+    assert_eq!((decoded.matches(key).count(), decoded.matches("/30 ").count()), (1, 1), "{decoded}");
+    // The character of a stop that isn't decimal draws nothing: nothing is lost.
+    let comma = TabStop { align_on: ',', ..stop(50.0, TabAlign::Right) };
+    assert!(export_ai_editing(&one_text(text("a\tb", vec![comma])), &opts()).unwrap().warnings.is_empty());
+    let kept = stop(20.0, TabAlign::Left);
+    for (lossy, read) in [
+        (TabStop { leader: ". ".into(), ..stop(50.0, TabAlign::Right) }, Some(stop(50.0, TabAlign::Right))),
+        (TabStop { align_on: ',', ..stop(50.0, TabAlign::Decimal) }, Some(stop(50.0, TabAlign::Decimal))),
+        (stop(100_001.0, TabAlign::Left), None),
+    ] {
+        let doc = one_text(text("a\tb", vec![kept.clone(), lossy.clone()]));
+        assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, [writer::TYPE_ATTRIBUTES], "{lossy:?}");
+        let want: Vec<TabStop> = std::iter::once(kept.clone()).chain(read).collect();
+        assert_eq!(only_text(&read_back(&doc)).para.tabs, want, "{lossy:?}");
+    }
+    // As many stops as the reader reads of a paragraph come back, one more is reported.
+    let row = |n: usize| text("a\tb", (0..n).map(|i| stop(i as f64, TabAlign::Left)).collect());
+    let (full, over) = (one_text(row(crate::import::MAX_TABS)), one_text(row(crate::import::MAX_TABS + 1)));
+    assert!(export_ai_editing(&full, &opts()).unwrap().warnings.is_empty());
+    assert_eq!(export_ai_editing(&over, &opts()).unwrap().warnings, [writer::TYPE_ATTRIBUTES]);
+    for doc in [full, over] {
+        assert_eq!(only_text(&read_back(&doc)).para.tabs.len(), crate::import::MAX_TABS);
+    }
+}
+
+/// Type that is scaled keeps the lengths it draws: its tab stops and hyphenation zone come back
+/// scaled as its size does, and its kerning and percentages as they were.
+#[test]
+fn tab_stops_and_options_of_scaled_type_come_back_at_the_size_it_draws_at() {
+    use vectorcraft_doc::{CharStyle, HyphenationOptions, JustificationOptions, ParaStyle, TabAlign, TabStop, TextObject};
+    let stop = |position: f64| TabStop { position, align: TabAlign::Right, leader: String::new(), align_on: '.' };
+    let justification = JustificationOptions { auto_leading: 150.0, ..JustificationOptions::default() };
+    let mut t = TextObject::point(craft_geom::Point::ZERO, "a\tb", CharStyle { kerning: Some(-35.0), ..style(12.0, Color::BLACK) });
+    t.xf = Affine::translate((20.0, 40.0)) * Affine::scale(1.5);
+    t.set_all_paras(ParaStyle {
+        tabs: vec![stop(40.0)],
+        hyphenation: HyphenationOptions { zone: 24.0, ..HyphenationOptions::default() },
+        justification: justification.clone(),
+        ..ParaStyle::default()
+    });
+    let doc = one_text(t);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    let back = only_text(&read_back(&doc));
+    assert_eq!(back.para.tabs.iter().map(|t| (r3(t.position), t.align)).collect::<Vec<_>>(), [(r3(60.0), TabAlign::Right)]);
+    assert_eq!((r3(back.runs[0].style.size), r3(back.para.hyphenation.zone)), (r3(18.0), r3(36.0)));
+    assert_eq!((back.runs[0].style.kerning, &back.para.justification), (Some(-35.0), &justification));
+}
+
+/// A threaded story keeps the kerning, tab stops, hyphenation and justification options of the text
+/// in each of its frames, with nothing reported.
+#[test]
+fn kerning_and_paragraph_options_of_a_thread_come_back() {
+    use vectorcraft_doc::{CharStyle, HyphenationOptions, JustificationOptions, ParaStyle, TabAlign, TabStop, TextKind, TextObject, TextRun};
+    let plain = style(10.0, Color::BLACK);
+    let tabbed = ParaStyle {
+        tabs: vec![TabStop { position: 30.0, align: TabAlign::Center, leader: String::new(), align_on: '.' }],
+        hyphenation: HyphenationOptions { hyphen_limit: 2, ..HyphenationOptions::default() },
+        ..ParaStyle::default()
+    };
+    let spaced = ParaStyle {
+        justification: JustificationOptions { glyph_scaling: [95.0, 100.0, 105.0], ..JustificationOptions::default() },
+        ..tabbed.clone()
+    };
+    let mut first = TextObject::point(craft_geom::Point::ZERO, "", plain.clone());
+    first.runs = vec![TextRun::new("One", CharStyle { kerning: Some(15.0), ..plain.clone() }), TextRun::new("\ttwo\n", plain.clone())];
+    first.set_paragraph_styles(vec![tabbed.clone(), spaced.clone()]);
+    first.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 40.0)) };
+    first.xf = Affine::IDENTITY;
+    let mut second = first.clone();
+    second.runs = vec![TextRun::new("AV", CharStyle { kerning: Some(-60.0), ..plain.clone() }), TextRun::new(" end", plain)];
+    second.set_paragraph_styles(vec![spaced.clone()]);
+    second.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(110.0, 10.0, 190.0, 40.0)) };
+    let mut doc = Document::new(200.0, 100.0);
+    let layer = doc.layers[0].id;
+    let (first, second) = (text_node(&mut doc, first), text_node(&mut doc, second));
+    doc.text_threads.push(vec![first.id, second.id]);
+    doc.insert(Some(layer), usize::MAX, first).unwrap();
+    doc.insert(Some(layer), usize::MAX, second).unwrap();
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    let back = read_back(&doc);
+    let NodeKind::Text(t) = &back.layers[0].children().unwrap()[0].kind else { panic!("not type") };
+    let runs: Vec<(&str, Option<f64>)> = t.runs.iter().map(|r| (r.text.as_str(), r.style.kerning)).collect();
+    assert_eq!(runs, [("One", Some(15.0)), ("\ttwo\n", None), ("AV", Some(-60.0)), (" end", None)]);
+    let options = |p: &ParaStyle| (p.tabs.clone(), p.hyphenation.clone(), p.justification.clone());
+    assert_eq!(t.paragraph_styles().iter().map(options).collect::<Vec<_>>(), [options(&tabbed), options(&spaced)]);
 }
 
 /// Character Rotation comes back on each run, either way, and a run without it stays upright, with
