@@ -1299,7 +1299,7 @@ impl SaveJob {
         crate::cancel::check()?;
         let extra = json!({ "format": plan.format.id, "warnings": enc.notes() });
         let Some(path) = &plan.path else {
-            let mut out = write_encoded(None, &plan.name, doc, &enc, extra)?;
+            let mut out = write_encoded(None, &plan.name, doc, &enc, extra, None)?;
             out["name"] = json!(plan.name);
             if let Some(folder) = &plan.folder {
                 out["folder"] = json!(folder);
@@ -1308,7 +1308,10 @@ impl SaveJob {
         };
         let files = enc.named(doc, path);
         if let Some(source) = &plan.lossy_source {
-            super::check_files_not_lossy_overwrite(source, files.iter().map(|(p, _)| p.as_str()), plan.mode.command())?;
+            for (p, _) in &files {
+                super::check_files_not_lossy_overwrite(source, [p.as_str()], plan.mode.command())
+                    .map_err(|e| if self.redact_paths { super::access::naming_in_error(e, p) } else { e })?;
+            }
         }
         // The SVG encoder lists generated images after the main files. Placed links are
         // references to existing paths.
