@@ -29,6 +29,9 @@ impl<'a> DepthOutliner<'a> {
 /// `region` (see [`crate::PatternDef::instances_in`]); `None` without such a swatch.
 pub type PatternTiles<'a> = &'a dyn Fn(&str, Affine, Rect) -> Option<Vec<Node>>;
 
+/// The art a live object at a drawing level draws with its own effects (see [`Hooks::live_member`]).
+pub type LiveMemberHook<'a> = &'a dyn Fn(&Node, usize) -> Option<Node>;
+
 /// What live evaluation asks of the crates above this one (`vectorcraft-effects` supplies them).
 #[derive(Clone, Copy, Default)]
 pub struct Hooks<'a> {
@@ -76,8 +79,9 @@ pub struct Hooks<'a> {
     pub placed_art: Option<crate::placed_document::FileArtHook<'a>>,
     /// A visible live object inside the art that [`expand_deep_hooks`] evaluates, as the plain art
     /// it draws with effects of its own (`None` when it has none). It is not asked for the object
-    /// that call is given, whose effects stay with the caller, nor in a clipping path.
-    pub live_member: Outliner<'a>,
+    /// that call is given, whose effects stay with the caller, nor in a clipping path. It also gets
+    /// the drawing level of the object, as [`Hooks::outline_at_depth`] counts it (0 without that hook).
+    pub live_member: Option<LiveMemberHook<'a>>,
 }
 
 impl Hooks<'_> {
@@ -982,7 +986,7 @@ fn live_member_art(n: &Node, hooks: Hooks) -> Option<Node> {
     }
     let hook = hooks.live_member?;
     let left = GENERATED_LEFT.get().unwrap_or(0);
-    let art = hook(n)?;
+    let art = hook(n, hooks.outline_at_depth.map_or(0, |o| o.level))?;
     let charged = left.saturating_sub(GENERATED_LEFT.get().unwrap_or(0));
     if !Generating::charge(art.count().saturating_sub(charged)) {
         return Some(Node::new(n.id, NodeKind::Group { children: vec![], clip: false }));
@@ -1299,7 +1303,7 @@ mod tests {
     }
 
     /// The live member hook gets the visible live objects below the evaluated object: not that
-    /// object, a hidden one or a clipping path.
+    /// object, a hidden one or a clipping path. Each comes with its level below that object.
     #[test]
     fn the_live_member_hook_gets_the_visible_live_objects_below_the_root() {
         let mesh = |id| Arc::new(Node { id: NodeId(id), ..mesh_fixture() });
@@ -1308,13 +1312,14 @@ mod tests {
         let clipped = Node::new(NodeId(4), NodeKind::Group { children: vec![mesh(5), mesh(6)], clip: true });
         let root = Node::group(NodeId(2), vec![mesh(3), Arc::new(clipped), Arc::new(hidden)]);
         let asked = std::cell::RefCell::new(vec![]);
-        let own = |n: &Node| {
-            asked.borrow_mut().push(n.id);
+        let own = |n: &Node, level: usize| {
+            asked.borrow_mut().push((n.id, level));
             (n.id == NodeId(6)).then(|| Node::group(NodeId(60), vec![]))
         };
-        let hooks = Hooks { live_member: Some(&own), ..Default::default() };
+        let outline = |_: &Node, _: usize, _: bool| None;
+        let hooks = Hooks { outline_at_depth: Some(DepthOutliner::new(&outline)), live_member: Some(&own), ..Default::default() };
         let art = expand_deep_hooks(&root, hooks);
-        assert_eq!(asked.take(), [NodeId(3), NodeId(6)]);
+        assert_eq!(asked.take(), [(NodeId(3), 1), (NodeId(6), 2)]);
         let member = |n: &Node, i: usize| Arc::clone(&n.children().unwrap()[i]);
         assert_eq!(*member(&member(&art, 1), 1), Node::group(NodeId(60), vec![]), "the hook's art stands for the object");
         assert_eq!(*member(&art, 0), expand_deep_hooks(&mesh(3), hooks), "without art from the hook, the object is evaluated");

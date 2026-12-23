@@ -555,6 +555,10 @@ fn evaluate_row_art(n: &Node, transfer: RowTransfer<'_>) -> Option<Node> {
         refused.set(!accepted);
         accepted
     };
+    let live_member = |node: &Node, level: usize| {
+        let print = transfer.print.map(|(cache, _, outline)| (cache, &charge as ReserveArtwork<'_>, outline));
+        row_member_art(node, RowTransfer { print, level: transfer.level + level, ..transfer })
+    };
     let outline = |node: &Node, level, clipping| outline(node, transfer.level + level, transfer.slice_levels, clipping);
     // Distort Appearance bakes strokes and geometry effects as ordinary evaluation does. The
     // envelope charges each baked or separated node before it maps it.
@@ -566,6 +570,7 @@ fn evaluate_row_art(n: &Node, transfer: RowTransfer<'_>) -> Option<Node> {
     let unless_refused = |_| if charge(0) { Ok(()) } else { Err(()) };
     let separate_clip = |node: &Node| try_separate_type_clip_reserving(node, unless_refused, |_| Ok(())).ok().flatten();
     let hooks = Hooks {
+        live_member: Some(&live_member),
         outline_at_depth: Some(DepthOutliner::new(&outline)),
         appearance: Some(&appearance),
         type_appearance: Some(&type_appearance),
@@ -577,6 +582,22 @@ fn evaluate_row_art(n: &Node, transfer: RowTransfer<'_>) -> Option<Node> {
     };
     let art = vectorcraft_doc::live::expand_deep_hooks(n, hooks);
     (!refused.get()).then_some(art)
+}
+
+/// [`live_member_art`] for print, with `n`, a live object inside the art being evaluated, evaluated
+/// as [`evaluate_row_art`] does, which charges what it makes. What outlining type and the effects
+/// add is charged once they are applied. A refusal gives an empty group.
+fn row_member_art(n: &Node, transfer: RowTransfer<'_>) -> Option<Node> {
+    let (_, reserve, _) = transfer.print?;
+    if !n.appearance.effects.iter().any(|e| e.visible) {
+        return None;
+    }
+    let empty = || Some(Node::group(n.id, vec![]));
+    let Some(evaluated) = evaluate_row_art(n, transfer) else { return empty() };
+    let within = (&SymbolNodes::default(), &[] as &[String], Some(reserve));
+    let art = art_with_own_effects(transfer.doc, transfer.doc, n, Some(&evaluated), &outline_text, within);
+    let growth = art.as_ref().map_or(0, |art| art.count_with_masks().saturating_sub(evaluated.count_with_masks()));
+    if reserve(growth) { art } else { empty() }
 }
 
 /// Does the art of the symbol named `from` in `doc` hold an instance of the symbol named `to`, at
@@ -1733,7 +1754,8 @@ pub fn outline_art(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>) 
 }
 
 /// [`outline_art`] with live objects evaluated through `outline` inside the art of the symbols
-/// named in `shown` ([`resolved`]); with
+/// named in `shown` ([`resolved`]), or given as `symbol_art` when `n` is a live object that is
+/// evaluated already; with
 /// `apart`, also a path or compound path whose Transform effect makes copies
 /// ([`has_transform_copies`]), as the one piece the copies are made from. `symbols` is the document
 /// the symbols of the art come from; `paint_doc` is the one the swatches and patterns of painted
@@ -1787,7 +1809,10 @@ fn outline_art_with(
         }
         // The object as the one piece the copies of its Transform effect are made from.
         _ if has_transform_art(n) || (apart && has_transform_copies(n)) => one_piece(n),
-        _ if vectorcraft_doc::live::is_live(n) => resolved(symbols, paint_doc, n, outline, nodes, shown, reserve),
+        _ if vectorcraft_doc::live::is_live(n) => match symbol_art {
+            Some(evaluated) => evaluated.clone(),
+            None => resolved(symbols, paint_doc, n, outline, nodes, shown, reserve),
+        },
         _ => return None,
     };
     if reserve.is_some_and(|charge| !charge(0)) {
@@ -1944,19 +1969,32 @@ fn live_member_art(
         accepted
     };
     let within = (nodes, shown, reserve.map(|_| &counting as ReserveArtwork<'_>));
-    let three_d = crate::has_solid(n) || crate::has_revolve(n);
-    let art = if !three_d && needs_outline(n) && !geometry_effects(n).is_empty() {
-        as_art_opts(symbols, paint_doc, n, None, outline, within, (false, None))
-    } else {
-        outline_art_with(symbols, paint_doc, n, None, outline, within, false).map(|art| dressed(art, n))
-    };
+    let art = art_with_own_effects(symbols, paint_doc, n, None, outline, within);
     if let Some(charge) = reserve {
         let growth = art.as_ref().map_or(0, |art| art.count_with_masks().saturating_sub(n.count_with_masks()).saturating_sub(charged.get()));
         if !charge(growth) {
             return Some(Node::group(n.id, vec![]));
         }
     }
-    let mut art = art?;
+    art
+}
+
+/// The art of live object `n` with the effects of its own, as [`live_member_art`] gives it,
+/// without charging the art the effects add. `evaluated` is `n` already evaluated, when it is given.
+fn art_with_own_effects(
+    symbols: Option<&Document>,
+    paint_doc: Option<&Document>,
+    n: &Node,
+    evaluated: Option<&Node>,
+    outline: OutlineHook,
+    within: (&SymbolNodes, &[String], Option<ReserveArtwork<'_>>),
+) -> Option<Node> {
+    let three_d = crate::has_solid(n) || crate::has_revolve(n);
+    let mut art = if !three_d && needs_outline(n) && !geometry_effects(n).is_empty() {
+        as_art_opts(symbols, paint_doc, n, evaluated, outline, within, (false, None))?
+    } else {
+        dressed(outline_art_with(symbols, paint_doc, n, evaluated, outline, within, false)?, n)
+    };
     if three_d {
         art.appearance.effects = n.appearance.effects.clone();
     }
@@ -2000,7 +2038,7 @@ fn resolved(
         _ => art_of(doc, paint_doc, m, outline, nodes, shown),
     };
     let placed = |file: &FileArt<'_>| crate::placed::file_art(doc?, file, outline, nodes, shown);
-    let live_member = |m: &Node| live_member_art(doc, paint_doc, m, outline, nodes, shown, reserve);
+    let live_member = |m: &Node, _: usize| live_member_art(doc, paint_doc, m, outline, nodes, shown, reserve);
     let hooks = Hooks {
         outline_at_depth: Some(DepthOutliner::new(&inner)),
         symbols: doc,
@@ -3050,7 +3088,7 @@ fn outlined_mask_art(doc: Option<&Document>, art: &Node, reserve: Option<Reserve
             (out, growth)
         }
         None => {
-            let live_member = |m: &Node| live_member(m, Some(&hook_charge));
+            let live_member = |m: &Node, _: usize| live_member(m, Some(&hook_charge));
             // As `evaluated` evaluates it: type outlined and symbol instances left in place.
             let hooks = Hooks {
                 outline: Some(&outline_text),
@@ -7224,6 +7262,65 @@ mod row_effect_transfer_tests {
             }
         });
         assert_eq!(nested, vec![Some(projection)]);
+    }
+
+    /// A blend with Offset Path inside a repeat in symbol art draws with the offset when its instance's
+    /// fill has an effect, and in print as on the canvas. Print stops when the blend's art is refused.
+    #[test]
+    fn print_transfer_gives_nested_live_objects_their_own_effects() {
+        let effect = |id: &str, params| Effect { id: id.into(), params, visible: true };
+        let mut doc = Document::new(500.0, 500.0);
+        let key = |id, x| {
+            let square = shapes::rectangle(Rect::new(x, 100.0, x + 100.0, 200.0));
+            Arc::new(Node::path(NodeId(id), square, Appearance::default_art()))
+        };
+        let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(1), ..Default::default() };
+        let mut blend = Node::new(NodeId(20), NodeKind::Blend { children: vec![key(21, 100.0), key(22, 300.0)], spec: Box::new(spec) });
+        blend.appearance.effects.push(effect("path.offsetPath", serde_json::json!({ "offset": 10 })));
+        let mut grid = vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(blend)], 0.0, 0.0);
+        if let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut grid.kind {
+            (*rows, *cols) = (1, 1);
+        }
+        let source = Node::new(NodeId(30), NodeKind::Repeat(grid));
+        doc.symbols.push(vectorcraft_doc::Symbol { name: "S".into(), art: Arc::new(source.clone()), dynamic: false });
+        let mut instance = Node::new(NodeId(40), NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::IDENTITY });
+        let mut fill = vectorcraft_doc::FillLayer::new(vectorcraft_doc::color::Paint::None);
+        fill.effects.push(effect("distort.transform", serde_json::json!({ "moveH": 3 })));
+        instance.appearance.items.push(AppearanceItem::Fill(fill));
+
+        let mut canvas = source.clone();
+        add_instance_row_effects(Some(&doc), &instance, &mut canvas);
+        let symbols = doc.symbol_boxes().quick();
+        let transfer = InstanceEffectTransfer::new(&symbols);
+        // The transferred art and the number of objects charged, when `allowed` objects fit.
+        let print = |allowed: usize| {
+            let left = Cell::new(allowed);
+            let reserve = |nodes: usize| {
+                let rest = left.get().checked_sub(nodes);
+                left.set(rest.unwrap_or(left.get()));
+                rest.is_some()
+            };
+            let outline = |_: &Node, _: usize, _: usize, _: bool| None;
+            let mut art = source.clone();
+            let complete = transfer.transfer_instance(&instance, &mut art, &reserve, &outline, &HashSet::new()).is_some();
+            (complete.then_some(art), allowed - left.get())
+        };
+        let (printed, charged) = print(1000);
+        let printed = printed.unwrap();
+        let paths = |art: &Node| {
+            let mut paths = vec![];
+            art.walk(&mut |n| paths.extend(n.path_data().map(|path| (path.clone(), n.appearance.clone()))));
+            paths
+        };
+        assert_eq!(paths(&canvas).len(), 3);
+        assert_eq!(paths(&printed), paths(&canvas));
+        for (what, art) in [("canvas", &canvas), ("print", &printed)] {
+            let width = art.geometric_bounds().unwrap().width();
+            assert!((width - 320.0).abs() < 1e-6, "{what}: {width}");
+        }
+        assert!(charged > 0);
+        assert!(print(charged).0.is_some());
+        assert!(print(charged - 1).0.is_none(), "one object too few refuses the transfer");
     }
 
     #[test]
