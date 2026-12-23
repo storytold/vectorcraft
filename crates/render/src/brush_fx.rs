@@ -207,23 +207,31 @@ pub(crate) fn path_cull_bounds(symbols: &SymbolBoxes, n: &Node, visual: impl FnO
     }))
 }
 
-/// How far brush art can paint past `n`'s brushed strokes, or past the brushed strokes in the art
-/// of symbol instance `n`: `16 × w + 8`, where `w` is the widest stroke (at least 1) of `n` when it
-/// has a visible brushed stroke with a paint and of the objects in that art that have one
-/// ([`SymbolBoxes::instance_brush_width`]) or the pieces live-effect plug-ins paint for them
-/// ([`crate::fx::painted_brush_width`]), and 0 when neither has one. An instance that scales the
-/// strokes in its art ([`Node::art_stroke_scale`]) scales that width too. The room for `n`'s own strokes
-/// is [`vectorcraft_brush::reach`], which the exports leave too.
+/// How far brush art can paint past `n`'s brushed strokes ([`vectorcraft_brush::reach`]), or past
+/// the brushed strokes in the art of symbol instance `n` ([`vectorcraft_brush::instance_reach`])
+/// and in the pieces live-effect plug-ins paint for that art
+/// ([`crate::fx::instance_painted_brush`]), and 0 when none has one. The exports leave the room for
+/// `n`'s own strokes and for its symbol's art too.
 pub(crate) fn pad(symbols: &SymbolBoxes, n: &Node) -> f64 {
-    let own = vectorcraft_brush::reach(n);
-    let art = match &n.kind {
-        NodeKind::SymbolInstance { symbol, .. } => {
-            let pieces = crate::fx::painted_brush_width(symbols, symbol).map(|w| w * n.art_stroke_scale());
-            symbols.instance_brush_width(n, symbol).into_iter().chain(pieces).reduce(f64::max).map(|w| w.max(1.0))
-        }
-        _ => None,
-    };
-    art.map_or(own, |w| own.max(16.0 * w + 8.0))
+    let own = vectorcraft_brush::reach(symbols, n);
+    let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return own };
+    let pieces = crate::fx::instance_painted_brush(symbols, n).map_or(0.0, |(width, room)| room.reach(width));
+    own.max(vectorcraft_brush::instance_reach(symbols, n, symbol)).max(pieces)
+}
+
+/// Do the cull bounds of `n` depend on brush definitions: does it, or an object in it, have a
+/// brushed stroke, show a symbol whose art draws one, or have a live-effect plug-in that paints
+/// pieces, which can have one?
+pub(crate) fn measures_brushes(symbols: &SymbolBoxes, n: &Node) -> bool {
+    let mut measures = crate::node_checks::holds_brush(n);
+    if !measures {
+        n.walk(&mut |c| {
+            measures = measures
+                || matches!(&c.kind, NodeKind::SymbolInstance { symbol, .. }
+                    if symbols.instance_brush_width(c, symbol).is_some() || crate::fx::instance_painted_brush(symbols, c).is_some())
+        });
+    }
+    measures
 }
 
 pub use vectorcraft_brush::instance_art;
@@ -294,8 +302,13 @@ impl Renderer {
         let mut draw = |r: &mut Self, c: &mut RenderContext, fr: &Frame| r.draw_brush_pieces(c, fr, &pieces, kept);
         if st.opacity < 1.0 || blend != vectorcraft_color::BlendMode::Normal {
             let blends = f.brush_plate.is_some() && st.overprint && blend == vectorcraft_color::BlendMode::Normal;
-            let editor_marks = f.editor_probe.is_some() && pieces.iter().any(|p| crate::proof::raster_can_hold_editor_marks(f, p));
-            self.group(ctx, f, crate::group::Composite { blend, editor_marks, opacity: st.opacity, blends, ..Default::default() }, &mut draw);
+            let editor_marks =
+                f.editor_probe.is_some() && !f.neutral_editor_marks && pieces.iter().any(|p| crate::proof::raster_can_hold_editor_marks(f, p));
+            // A piece without bounds leaves the group without them.
+            let bounds =
+                if editor_marks { pieces.iter().map(|p| self.frame_bounds_of(f, p)).reduce(|a, b| Some(a?.union(b?))).flatten() } else { None };
+            let comp = crate::group::Composite { blend, editor_marks, opacity: st.opacity, blends, bounds, ..Default::default() };
+            self.group(ctx, f, comp, &mut draw);
         } else {
             draw(self, ctx, f);
         }

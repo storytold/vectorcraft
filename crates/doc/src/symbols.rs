@@ -2,8 +2,10 @@
 //! the document and measures it once, and an instance's bounds are its art's box placed by the
 //! instance's transform ([`Node::geometric_bounds_with`]).
 
+use std::any::Any;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use craft_geom::{Affine, Point, Rect};
@@ -44,6 +46,13 @@ type PlacementMeasure = (Placing, [u64; 4], bool);
 /// Placement, measuring frame (linear parts only), and the bits of the art stroke scale of the
 /// instance that places the art.
 type StrokeScaledPlacing = (Placing, [u64; 4], u64);
+
+/// How far brush art can paint past the visual box of an instance of the named symbol, from the
+/// brushed strokes it draws: 0 when it draws none.
+pub type BrushReach = fn(&SymbolBoxes, &Node, &str) -> f64;
+
+/// What [`SymbolBoxes::kept`] has made, by kind and name.
+type KeptByName = HashMap<(&'static str, String), Rc<dyn Any>>;
 
 /// Each symbol name of a document → the index of the first symbol of that name.
 pub(crate) type SymbolNames = HashMap<String, usize>;
@@ -163,7 +172,7 @@ pub struct SymbolBoxes<'a> {
     exact_geometry: bool,
     /// Set in boxes made by [`Self::with_brush_art`], and cleared while symbol art is measured
     /// ([`Self::scaled_brush_pad`]).
-    brush_art: Cell<bool>,
+    brush_art: Cell<Option<BrushReach>>,
     /// Cleared in boxes made by [`Self::without_art_strokes`], and set while symbol art is
     /// measured ([`Self::art_strokes`]).
     art_strokes: Cell<bool>,
@@ -216,6 +225,8 @@ pub struct SymbolBoxes<'a> {
     sliced_most: u64,
     /// The widths [`Self::measured_width`] has measured, by kind and symbol name.
     widths: RefCell<HashMap<(&'static str, String), Option<f64>>>,
+    /// What [`Self::kept`] has made, by kind and name.
+    kept: Rc<RefCell<KeptByName>>,
     /// The boxes [`Self::outline_placement`] has measured, by the placement and whether layer
     /// Preview is ignored.
     outline_placements: RefCell<HashMap<(Placing, bool), Option<Rect>>>,
@@ -388,7 +399,7 @@ impl Document {
             inline_repeats: RefCell::default(),
             quick: Cell::new(false),
             exact_geometry: false,
-            brush_art: Cell::new(false),
+            brush_art: Cell::new(None),
             art_strokes: Cell::new(true),
             frames: Cell::new(false),
             drawn: RefCell::default(),
@@ -409,6 +420,7 @@ impl Document {
             stroke_scaled: RefCell::default(),
             sliced_most: MAX_SYMBOL_NODES,
             widths: RefCell::default(),
+            kept: Rc::default(),
             outline_placements: RefCell::default(),
             consulted: RefCell::default(),
             reads: Cell::default(),
@@ -534,7 +546,7 @@ impl<'a> SymbolBoxes<'a> {
     pub fn unmeasured(&self) -> SymbolBoxes<'a> {
         let doc: &'a Document = self.doc;
         let names = self.names.get_or_init(|| Arc::new(doc.symbol_names()));
-        doc.symbol_boxes().with_names(names)
+        SymbolBoxes { kept: Rc::clone(&self.kept), ..doc.symbol_boxes().with_names(names) }
     }
 
     /// Makes these boxes find symbols by `names` ([`Document::symbol_names`]), made from the
@@ -584,10 +596,11 @@ impl<'a> SymbolBoxes<'a> {
     }
 
     /// Makes these boxes grow the visual box of each symbol instance whose art holds brushed
-    /// strokes by as far as their brush art can paint past it ([`Self::scaled_brush_pad`]). The visual
-    /// boxes of the groups, layers and live objects that hold such an instance grow with it.
-    pub fn with_brush_art(self) -> Self {
-        self.brush_art.set(true);
+    /// strokes by as far as their brush art can paint past it, which `reach` measures
+    /// (`vectorcraft_brush::instance_reach`). The visual boxes of the groups, layers and live
+    /// objects that hold such an instance grow with it.
+    pub fn with_brush_art(self, reach: BrushReach) -> Self {
+        self.brush_art.set(Some(reach));
         self
     }
 
@@ -751,7 +764,7 @@ impl<'a> SymbolBoxes<'a> {
                     };
                     let placed = pruned_drawn_art(&placed).unwrap_or(placed);
                     // Brush reach is added by the outer instance.
-                    let brush = self.brush_art.replace(false);
+                    let brush = self.brush_art.take();
                     let visual = placed.bounds_in_frame(self, axes, true);
                     self.brush_art.set(brush);
                     visual
@@ -1379,17 +1392,38 @@ impl<'a> SymbolBoxes<'a> {
         w
     }
 
+    /// What `make` gives for `name`, made once for these boxes and the boxes made from them by
+    /// [`Self::unmeasured`] for each `kind`, which names what `make` makes. `make` may call this
+    /// again for other names, and must read nothing but the document.
+    pub fn kept<T: 'static>(&self, kind: &'static str, name: &str, make: impl FnOnce() -> T) -> Rc<T> {
+        let key = (kind, name.to_string());
+        let found = self.kept.borrow().get(&key).cloned();
+        if let Some(value) = found.and_then(|value| value.downcast().ok()) {
+            return value;
+        }
+        let value = Rc::new(make());
+        self.kept.borrow_mut().insert(key, value.clone());
+        value
+    }
+
+    /// The art of the symbol named `name` that holds the brushed strokes instance `inst` draws, and
+    /// whether that is all of the symbol's art, its hidden objects included: it is for an instance
+    /// whose paint overrides show groups with a brushed stroke. `None` when the instance draws no
+    /// brushed stroke ([`Self::instance_brush_width`]).
+    pub fn brushed_art(&self, inst: &Node, name: &str) -> Option<(Arc<Node>, bool)> {
+        self.instance_brush_width(inst, name)?;
+        let art = self.symbol_art(name)?;
+        let whole = self.shown_art(inst, name).is_some_and(|shown| shown.brush.is_some());
+        Some((if whole { Arc::clone(art) } else { self.drawn_art(name, art) }, whole))
+    }
+
     /// How far the visual box of instance `inst` of the symbol named `name` grows in boxes made by
-    /// [`Self::with_brush_art`]: `16 × max(w, 1) + 8` for the widest brushed stroke `w` it draws
-    /// ([`Self::instance_brush_width`]).
+    /// [`Self::with_brush_art`], as the [`BrushReach`] given there measures it.
     /// This matches the renderer's cull bounds padding for a brushed path (`brush_fx::cull_bounds`
     /// in vectorcraft-render). Returns 0 in other boxes, while symbol art is measured, and when
     /// the art has no brushed stroke.
     pub(crate) fn scaled_brush_pad(&self, inst: &Node, name: &str) -> f64 {
-        if !self.brush_art.get() {
-            return 0.0;
-        }
-        self.instance_brush_width(inst, name).map_or(0.0, |w| 16.0 * w.max(1.0) + 8.0)
+        self.brush_art.get().map_or(0.0, |reach| reach(self, inst, name))
     }
 
     /// Can the art of the symbol named `name` be placed and walked ([`Self::depth`])? It may still
@@ -1615,7 +1649,7 @@ impl<'a> SymbolBoxes<'a> {
             }
         };
         // Keep exact measurement enabled for nested placements. Brush reach is added by the outer instance.
-        let brush = self.brush_art.replace(false);
+        let brush = self.brush_art.take();
         let bounds = if visual {
             let visual = art.bounds_in_frame(self, axes, true);
             if self.geometric_work_limit_hit() { None } else { craft_geom::union_opt(visual, art.bounds_in_frame(self, axes, false)) }
@@ -1698,7 +1732,7 @@ impl<'a> SymbolBoxes<'a> {
     }
 
     fn in_art<R>(&self, f: impl FnOnce() -> R) -> R {
-        let pad = self.brush_art.replace(false);
+        let pad = self.brush_art.take();
         let strokes = self.art_strokes.replace(true);
         let consulted = self.consulted.take();
         let r = self.quickly(f);
@@ -1967,6 +2001,13 @@ pub(crate) fn without_hidden_members(n: &Node, painted: bool) -> Option<Node> {
     let mut out = n.clone();
     *out.children_mut()? = members;
     Some(out)
+}
+
+/// The least room left for brush art, for tests of what [`SymbolBoxes::with_brush_art`] grows:
+/// `16 × max(w, 1) + 8` for the widest brushed stroke `w` the instance draws.
+#[cfg(test)]
+pub(crate) fn least_brush_reach(symbols: &SymbolBoxes, inst: &Node, name: &str) -> f64 {
+    symbols.instance_brush_width(inst, name).map_or(0.0, |w| 16.0 * w.max(1.0) + 8.0)
 }
 
 /// [`ArtBox::brush`] of `art`: the widest stroke of the objects in it with a visible brushed
@@ -2684,6 +2725,159 @@ mod tests {
         assert_eq!(placed.geometric_bounds_with(&d.symbol_boxes().with_exact_geometry()), Some(expected));
     }
 
+    /// A clip group and a clipping layer are measured by the members of the clipping path that clip:
+    /// a symbol instance, a guide and a hidden member beside the square widen no box, on the page or
+    /// in a turned frame, in a group, a layer or a nested clip group.
+    #[test]
+    fn a_clip_box_leaves_out_what_adds_nothing_to_the_region() {
+        let mut d = Document::new(400.0, 400.0);
+        let dot = rect(&mut d, Rect::new(0.0, 0.0, 20.0, 20.0), 0.0);
+        symbol(&mut d, "Dot", vec![dot]);
+        let square = Arc::new(rect(&mut d, Rect::new(0.0, 0.0, 100.0, 100.0), 0.0));
+        let far = Affine::translate((300.0, 0.0));
+        let placed = instance(&mut d, "Dot", far);
+        let mut guide = rect(&mut d, Rect::new(300.0, 0.0, 320.0, 20.0), 0.0);
+        if let NodeKind::Path { guide, .. } = &mut guide.kind {
+            *guide = true;
+        }
+        let mut hidden = rect(&mut d, Rect::new(300.0, 0.0, 320.0, 20.0), 0.0);
+        hidden.visible = false;
+        let source = Arc::new(instance(&mut d, "Dot", far));
+        let repeat = Node::new(d.alloc_id(), NodeKind::Repeat(crate::RepeatSpec::grid(vec![source], 5.0, 5.0)));
+        let art = Arc::new(rect(&mut d, Rect::new(0.0, 0.0, 400.0, 100.0), 0.0));
+        let turn = Affine::rotate(0.5);
+        for (what, other) in [("an instance", placed), ("a guide", guide), ("a hidden path", hidden), ("a repeat of instances", repeat)] {
+            let members = vec![square.clone(), Arc::new(other)];
+            let group = Node::group(d.alloc_id(), members.clone());
+            let nested = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(group.clone()), art.clone()], clip: true });
+            let mut layer = Node::layer(d.alloc_id(), "Mask", crate::LayerColor::Preset(2));
+            *layer.children_mut().unwrap() = members;
+            for (mask_kind, mask) in [("group", group), ("clip group", nested), ("layer", layer)] {
+                let mask = Arc::new(mask);
+                let clip = Node::new(d.alloc_id(), NodeKind::Group { children: vec![mask.clone(), art.clone()], clip: true });
+                let mut clip_layer = Node::layer(d.alloc_id(), "Clipped", crate::LayerColor::Preset(2));
+                *clip_layer.children_mut().unwrap() = vec![mask, art.clone()];
+                clip_layer.set_clips(true);
+                let symbols = d.symbol_boxes();
+                for n in [&clip, &clip_layer] {
+                    let what = format!("{what} in a {mask_kind}, clipping layer: {}", n.is_layer());
+                    let page = Some(Rect::new(0.0, 0.0, 100.0, 100.0));
+                    assert_eq!(n.geometric_bounds_with(&symbols), page, "{what}");
+                    assert_eq!(n.visual_bounds_with(&symbols), page, "{what}");
+                    for visual in [false, true] {
+                        assert_eq!(n.bounds_in_frame(&symbols, turn, visual), square.bounds_in_frame(&symbols, turn, false), "{what}, turned");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A clipping path of symbol instances alone hides the art, and so does an overlap that one of
+    /// them is a member of, so the clip group has no box.
+    #[test]
+    fn a_clipping_path_of_instances_alone_leaves_no_box() {
+        let mut d = Document::new(400.0, 400.0);
+        let dot = rect(&mut d, Rect::new(0.0, 0.0, 20.0, 20.0), 0.0);
+        symbol(&mut d, "Dot", vec![dot]);
+        let art = Arc::new(rect(&mut d, Rect::new(0.0, 0.0, 400.0, 100.0), 0.0));
+        let lone = instance(&mut d, "Dot", Affine::IDENTITY);
+        let member = Arc::new(instance(&mut d, "Dot", Affine::IDENTITY));
+        let grouped = Node::group(d.alloc_id(), vec![member.clone()]);
+        let square = Arc::new(rect(&mut d, Rect::new(0.0, 0.0, 100.0, 100.0), 0.0));
+        let mut overlap = Node::group(d.alloc_id(), vec![square, member]);
+        overlap.extras_mut().clip_intersect = true;
+        for (what, mask) in [("an instance", lone), ("a group of one", grouped), ("an overlap with one", overlap)] {
+            let clip = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(mask), art.clone()], clip: true });
+            let symbols = d.symbol_boxes();
+            assert_eq!(clip.geometric_bounds_with(&symbols), None, "{what}");
+            assert_eq!(clip.visual_bounds_with(&symbols), None, "{what}");
+            assert_eq!(clip.bounds_in_frame(&symbols, Affine::rotate(0.5), true), None, "{what}");
+        }
+
+        // A Repeater of instances clips to its boundary when it is clipped, and to nothing when not.
+        for clipped in [true, false] {
+            let source = Arc::new(instance(&mut d, "Dot", Affine::IDENTITY));
+            let boundary = Arc::new(rect(&mut d, Rect::new(0.0, 0.0, 100.0, 100.0), 0.0));
+            let mut spec = crate::RepeatSpec::repeater(vec![source], boundary);
+            let crate::RepeatKind::Repeater(g) = &mut spec.kind else { panic!("a Repeater") };
+            g.clipped = clipped;
+            let mask = Arc::new(Node::new(d.alloc_id(), NodeKind::Repeat(spec)));
+            let clip = Node::new(d.alloc_id(), NodeKind::Group { children: vec![mask, art.clone()], clip: true });
+            assert_eq!(clip.geometric_bounds_with(&d.symbol_boxes()).is_some(), clipped, "clipped: {clipped}");
+        }
+
+        // Intertwine areas supply clipping paths around the raised copies of visible members.
+        for has_area in [true, false] {
+            let mut raised = instance(&mut d, "Dot", Affine::IDENTITY);
+            if has_area {
+                raised.extras_mut().intertwine = Some(Box::new(shapes::rectangle(Rect::new(10.0, 0.0, 20.0, 20.0))));
+            }
+            let other = instance(&mut d, "Dot", Affine::translate((10.0, 0.0)));
+            let mask = Arc::new(Node::new(d.alloc_id(), NodeKind::Intertwine { children: vec![Arc::new(raised), Arc::new(other)] }));
+            let clip = Node::new(d.alloc_id(), NodeKind::Group { children: vec![mask, art.clone()], clip: true });
+            assert_eq!(clip.geometric_bounds_with(&d.symbol_boxes()).is_some(), has_area, "overlap area: {has_area}");
+        }
+    }
+
+    /// A live object clips by its visible contents, so a clipping path whose contents are all hidden
+    /// leaves no box and no shapes, type that an envelope outlines included.
+    #[test]
+    fn a_live_clipping_path_of_hidden_contents_alone_leaves_no_box() {
+        let mut d = Document::new(400.0, 400.0);
+        let art = Arc::new(rect(&mut d, Rect::new(0.0, 0.0, 400.0, 100.0), 0.0));
+        let outlined = |n: &Node| Some(Node::path(n.id, shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)), Appearance::default()));
+        let envelope = |content: Vec<Arc<Node>>| NodeKind::Envelope {
+            content,
+            kind: Box::new(crate::live::EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 0 }),
+            fidelity: 50.0,
+            editing: false,
+            options: Default::default(),
+            frame: Box::new(Affine::IDENTITY),
+        };
+        type Make<'a> = &'a dyn Fn(Vec<Arc<Node>>) -> NodeKind;
+        let kinds: [(&str, Make); 4] = [
+            ("envelope", &envelope),
+            ("blend", &|children| NodeKind::Blend { children, spec: Default::default() }),
+            ("repeat", &|source| NodeKind::Repeat(crate::RepeatSpec::grid(source, 5.0, 5.0))),
+            ("intertwine", &|children| NodeKind::Intertwine { children }),
+        ];
+        let text = crate::TextObject::point(Point::new(10.0, 50.0), "Hi", Default::default());
+        for (what, kind) in kinds {
+            for content in [rect(&mut d, Rect::new(0.0, 0.0, 50.0, 50.0), 0.0), Node::new(d.alloc_id(), NodeKind::Text(Box::new(text.clone())))] {
+                for visible in [true, false] {
+                    let mut content = content.clone();
+                    content.visible = visible;
+                    let mask = Node::new(d.alloc_id(), kind(vec![Arc::new(content)]));
+                    assert_eq!(!mask.clip_shapes(Some(&outlined)).is_empty(), visible, "{what} shapes, visible: {visible}");
+                    let clip = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(mask), art.clone()], clip: true });
+                    assert_eq!(clip.geometric_bounds_with(&d.symbol_boxes()).is_some(), visible, "{what} box, visible: {visible}");
+                }
+            }
+        }
+    }
+
+    /// The contents of an envelope that hold type in a clip group map from the box of the shapes
+    /// that clip, without a symbol instance in the clipping path.
+    #[test]
+    fn envelope_contents_leave_an_instance_in_a_clipping_path_out_of_their_box() {
+        let mut d = Document::new(400.0, 400.0);
+        let square = Arc::new(rect(&mut d, Rect::new(0.0, 0.0, 100.0, 100.0), 0.0));
+        let far = Arc::new(instance(&mut d, "Dot", Affine::translate((300.0, 0.0))));
+        let mask = Arc::new(Node::group(d.alloc_id(), vec![square.clone(), far]));
+        let text = crate::TextObject::point(Point::new(10.0, 50.0), "Hi", Default::default());
+        let text = Arc::new(Node::new(d.alloc_id(), NodeKind::Text(Box::new(text))));
+        let clip = Arc::new(Node::new(d.alloc_id(), NodeKind::Group { children: vec![mask, text.clone()], clip: true }));
+        assert_eq!(crate::live::envelope_content_bounds(&[clip]), Some(Rect::new(0.0, 0.0, 100.0, 100.0)));
+
+        // A nested clip group that clips by its members' overlap counts by that overlap.
+        let right = Arc::new(rect(&mut d, Rect::new(50.0, 0.0, 150.0, 100.0), 0.0));
+        let mut overlap = Node::group(d.alloc_id(), vec![square.clone(), right]);
+        overlap.extras_mut().clip_intersect = true;
+        let nested = Arc::new(Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(overlap), square], clip: true }));
+        let clip = Arc::new(Node::new(d.alloc_id(), NodeKind::Group { children: vec![nested, text], clip: true }));
+        assert_eq!(crate::live::envelope_content_bounds(&[clip]), Some(Rect::new(50.0, 0.0, 100.0, 100.0)));
+    }
+
     /// An effect on the type path of area type in a symbol's art counts as the art's effect, and
     /// not once the type is in perspective, where the type path doesn't draw.
     #[test]
@@ -3183,7 +3377,7 @@ mod tests {
         let holder = instance(&mut d, "Holder", Affine::translate((-5.0, 0.0)));
         let group = Node::group(d.alloc_id(), vec![Arc::new(nib.clone())]);
         let repeat = Node::new(d.alloc_id(), NodeKind::Repeat(crate::RepeatSpec::mirror(vec![Arc::new(nib.clone())], 90.0, 10.0)));
-        let (plain, brushed) = (d.symbol_boxes(), d.symbol_boxes().with_brush_art());
+        let (plain, brushed) = (d.symbol_boxes(), d.symbol_boxes().with_brush_art(least_brush_reach));
         // 16 × 1 + 8 for the 1 pt stroke.
         for n in [&nib, &holder, &group, &repeat] {
             let b = n.visual_bounds_with(&plain).unwrap();
@@ -3702,7 +3896,7 @@ mod tests {
             vec![crate::SymbolOverride { path: vec![1, 0], stroke: Some(Paint::solid(Color::BLACK)), ..Default::default() }];
         symbol(&mut d, "Holder", vec![painted.clone()]);
         let holder = instance(&mut d, "Holder", Affine::IDENTITY);
-        let boxes = d.symbol_boxes().with_brush_art();
+        let boxes = d.symbol_boxes().with_brush_art(least_brush_reach);
         assert_eq!(boxes.brush_width("Brushed mask"), None);
         assert_eq!(boxes.instance_brush_width(&painted, "Brushed mask"), Some(4.0));
         let v = plain.visual_bounds_with(&boxes).unwrap();

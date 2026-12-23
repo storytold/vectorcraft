@@ -616,20 +616,21 @@ impl<'a> Reader<'a> {
     /// tile is left as it is; other art goes in one group clipped to the tile. When that group
     /// would exceed the depth or object limit, the art stays intact without the tile clip, with a
     /// warning. Hidden art counts as if shown, and guides are left out of the measurement. The
-    /// document has no brushes yet, so a brushed stroke counts as reaching as far as brush art can.
+    /// document has no brushes yet, so a brushed stroke counts as reaching the least room left for
+    /// brush art.
     fn cut_to_tile(&mut self, art: Vec<Arc<Node>>, tile: Rect) -> Vec<Arc<Node>> {
         let measure = Measure { preview: true, glyphs: false };
         let tolerance = TILE_TOLERANCE.min(1e-4 * tile.width().min(tile.height()));
         let room = tile.inflate(tolerance, tolerance);
         let fits = {
-            let symbols = self.doc.symbol_boxes().with_brush_art();
+            let symbols = self.doc.symbol_boxes().with_brush_art(vectorcraft_brush::instance_reach);
             art.iter()
                 .filter(|n| !n.is_guide())
                 .filter_map(|n| {
                     let mut shown = n.without_guides().unwrap_or_else(|| (**n).clone());
                     shown.visible = true;
                     show_members(&mut shown);
-                    Some((bounds_in_with(&symbols, &shown, Affine::IDENTITY, measure)?, vectorcraft_brush::reach_within(&shown)))
+                    Some((bounds_in_with(&symbols, &shown, Affine::IDENTITY, measure)?, vectorcraft_brush::reach_within(&symbols, &shown)))
                 })
                 .all(|(b, o)| b.x0 - o >= room.x0 && b.y0 - o >= room.y0 && b.x1 + o <= room.x1 && b.y1 + o <= room.y1)
         };

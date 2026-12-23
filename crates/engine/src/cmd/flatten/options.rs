@@ -467,7 +467,7 @@ impl<'a> Painters<'a> {
             spots,
             converts,
             converted_spots,
-            symbols: d.symbol_boxes().with_brush_art(),
+            symbols: d.symbol_boxes().with_brush_art(vectorcraft_brush::instance_reach),
         };
         for layer in &d.layers {
             out.add(layer, transparent, None);
@@ -478,20 +478,11 @@ impl<'a> Painters<'a> {
     }
 
     /// Where `n` can paint ([`reach`]), grown by as far as the art of its brushed strokes can
-    /// paint past them (`16 × max(width, 1) + 8`, as the renderer culls a brushed path), and for
+    /// paint past them ([`vectorcraft_brush::reach`], as the renderer culls a brushed path), and for
     /// art drawn from elsewhere (symbol instances and the like) or with effects, where the renderer
     /// draws it, geometry effects included.
     fn reach(&self, n: &Node, drawn_elsewhere: bool) -> Option<Rect> {
-        let brush_pad = n
-            .appearance
-            .items
-            .iter()
-            .filter(|i| i.visible())
-            .filter_map(|i| match i {
-                AppearanceItem::Stroke(s) if s.brush.is_some() => Some(16.0 * s.width.max(1.0) + 8.0),
-                _ => None,
-            })
-            .fold(0.0_f64, f64::max);
+        let brush_pad = vectorcraft_brush::reach(&self.symbols, n);
         let own = reach(n).map(|r| r.inflate(brush_pad, brush_pad));
         let effects = !n.appearance.effects.is_empty() || n.appearance.items.iter().any(|i| !i.effects().is_empty());
         if !drawn_elsewhere && !effects {
@@ -742,6 +733,31 @@ mod tests {
         assert!(near <= 4, "{near} candidates");
         let found: Vec<NodeId> = painters.near(Rect::new(0.0, 9_990.0, 5.0, 9_995.0)).map(|p| p.0).collect();
         assert_eq!(found.len(), 1, "the last box");
+    }
+
+    /// A line is counted as painting as far as its brush does: 50 pt to each side with a 100 pt nib,
+    /// past the 24 pt every brush on a 1 pt stroke is given.
+    #[test]
+    fn a_brushed_line_paints_as_far_as_its_nib_reaches() {
+        let mut d = Document::new(200.0, 200.0);
+        let mut lib = vectorcraft_brush::library(&d);
+        let Some(vectorcraft_brush::BrushKind::Calligraphic(c)) = lib.iter_mut().find(|b| b.name == "3 pt. Round").map(|b| &mut b.kind) else {
+            panic!("the 3 pt. Round brush")
+        };
+        c.size = 100.0;
+        vectorcraft_brush::store(&mut d, &lib);
+        let mut n = Node::path(
+            d.alloc_id(),
+            shapes::line((100.0, 40.0).into(), (100.0, 60.0).into()),
+            Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0),
+        );
+        n.appearance.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+        let layer = d.layers[0].id;
+        let id = d.insert(Some(layer), 0, n).unwrap();
+        let none = BTreeSet::new();
+        let painters = Painters::of(&d, false, &none, &|_| false);
+        let found: Vec<NodeId> = painters.near(Rect::new(55.0, 45.0, 60.0, 55.0)).map(|p| p.0).collect();
+        assert_eq!(found, [id], "40 pt left of the line, under its nib");
     }
 
     #[test]

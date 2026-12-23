@@ -2115,10 +2115,10 @@ fn a_measuring_pass_sweeps_the_bounds_of_held_art_as_they_double() {
     assert!(r.three_d_sweeps <= 2, "{} sweeps", r.three_d_sweeps);
 }
 
-/// A renderer checks the brush library between frames only once it has measured 3D art, and again
-/// only after measuring 3D art since the library last changed.
+/// A renderer checks the brush library between frames only once it has measured 3D art or a brushed
+/// stroke, and again only after measuring one since the library last changed.
 #[test]
-fn the_brush_library_is_checked_only_after_3d_art_is_measured() {
+fn the_brush_library_is_checked_only_after_3d_art_or_a_brushed_stroke_is_measured() {
     let mut d = doc_with(Rect::new(30.0, 30.0, 60.0, 60.0), Color::BLACK, vec![]);
     let mut r = Renderer::new();
     r.render(&d, 100, 100, Affine::IDENTITY, &RenderOptions::default());
@@ -2133,6 +2133,45 @@ fn the_brush_library_is_checked_only_after_3d_art_is_measured() {
     vectorcraft_brush::store(&mut d, &lib);
     r.check_symbols(&d);
     assert_eq!(r.brush_library, None);
+    // A brushed stroke is measured by its brush.
+    let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    d.node_mut(id).unwrap().appearance = look.clone().into();
+    r.render(&d, 100, 100, Affine::IDENTITY, &RenderOptions::default());
+    assert_eq!(r.brush_library, None);
+    look.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+    d.node_mut(id).unwrap().appearance = look.into();
+    r.render(&d, 100, 100, Affine::IDENTITY, &RenderOptions::default());
+    assert!(r.brush_library.is_some());
+}
+
+/// A path whose art brush shows a symbol is measured again when the symbol's art changes: the bounds
+/// a renderer keeps leave the room of the symbol's new art.
+#[test]
+fn a_brush_that_shows_a_symbol_is_measured_again_when_the_symbol_changes() {
+    let dot = |half: f64| {
+        let square = shapes::rectangle(Rect::new(-5.0, -half, 5.0, half));
+        Arc::new(Node::path(vectorcraft_doc::NodeId(0), square, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)))
+    };
+    let mut d = Document::new(100.0, 100.0);
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Dot".into(), art: dot(5.0) });
+    let art = Node::new(vectorcraft_doc::NodeId(0), vectorcraft_doc::NodeKind::SymbolInstance { symbol: "Dot".into(), xf: Affine::IDENTITY });
+    let kind = vectorcraft_brush::BrushKind::Art(vectorcraft_brush::ArtBrush { art, ..Default::default() });
+    vectorcraft_brush::store(&mut d, &[vectorcraft_brush::Brush { name: "Dots".into(), kind }]);
+    let mut n = Node::path(
+        d.alloc_id(),
+        shapes::line((140.0, 20.0).into(), (140.0, 80.0).into()),
+        Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0),
+    );
+    n.appearance.stroke_mut().unwrap().brush = Some("Dots".into());
+    let n = Arc::new(n);
+    let mut r = Renderer::new();
+    r.check_symbols(&d);
+    let before = r.bounds_of(&d.symbol_boxes(), &n).unwrap();
+    d.symbols[0].art = dot(100.0);
+    r.check_symbols(&d);
+    let fresh = Renderer::new().bounds_of(&d.symbol_boxes(), &n).unwrap();
+    assert!(fresh.x0 < before.x0, "the room of the taller art: {before:?}, then {fresh:?}");
+    assert_eq!(r.bounds_of(&d.symbol_boxes(), &n), Some(fresh));
 }
 
 /// An object whose 3D effect builds nothing (Revolve on a group's fill) is measured by the renderer
@@ -2266,7 +2305,7 @@ fn a_pass_measures_brushed_art_as_exports_do() {
     let n = d.layers[0].children().unwrap()[0].clone();
     let rect = Rect::new(0.0, 0.0, 100.0, 100.0);
     assert_eq!(Renderer::new().art_bounds_on(&d, rect), crate::encode::art_bounds_on(&d, rect));
-    let symbols = d.symbol_boxes().with_brush_art();
+    let symbols = d.symbol_boxes().with_brush_art(vectorcraft_brush::instance_reach);
     assert_eq!(Renderer::new().effect_bounds(&symbols, &n), crate::effect_bounds(&symbols, &n));
 }
 
@@ -2294,6 +2333,39 @@ fn a_3d_objects_wider_brush_is_drawn_where_it_reaches() {
     let fresh = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts).pixels;
     assert!(fresh.iter().any(|c| *c < 128), "the wider brush reaches into the view");
     assert!(drawn == fresh, "as a new renderer draws it");
+}
+
+/// A line 40 pt right of the view with a 1 pt stroke that a 100 pt nib paints is drawn where the nib
+/// reaches into the view, on its own and as a symbol's art: by a new renderer, and by one that
+/// measured it with a 3 pt nib before.
+#[test]
+fn a_line_off_the_view_is_drawn_where_its_wide_brush_reaches() {
+    for instanced in [false, true] {
+        let mut d = Document::new(100.0, 100.0);
+        let mut ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+        ap.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+        let mut n = Node::path(d.alloc_id(), shapes::line((140.0, 20.0).into(), (140.0, 80.0).into()), ap);
+        if instanced {
+            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Nib".into(), art: Arc::new(n) });
+            n = Node::new(d.alloc_id(), vectorcraft_doc::NodeKind::SymbolInstance { symbol: "Nib".into(), xf: Affine::IDENTITY });
+        }
+        let l = d.layers[0].id;
+        d.insert(Some(l), 0, n).unwrap();
+        let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+        let mut r = Renderer::new();
+        let before = r.render(&d, 100, 100, Affine::IDENTITY, &opts).pixels;
+        assert!(!before.iter().any(|c| *c < 128), "the 3 pt nib stays off the view");
+        let mut lib = vectorcraft_brush::library(&d);
+        let round = lib.iter_mut().find(|b| b.name == "3 pt. Round").unwrap();
+        if let vectorcraft_brush::BrushKind::Calligraphic(c) = &mut round.kind {
+            c.size = 100.0;
+        }
+        vectorcraft_brush::store(&mut d, &lib);
+        let drawn = r.render(&d, 100, 100, Affine::IDENTITY, &opts).pixels;
+        let fresh = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts).pixels;
+        assert!(fresh.iter().any(|c| *c < 128), "instance {instanced}: the 100 pt nib reaches into the view");
+        assert!(drawn == fresh, "instance {instanced}: as a new renderer draws it");
+    }
 }
 
 /// A 20 pt square at `x` with a fill-level 3D effect, a brushed stroke and Rasterize, in a 100 pt
@@ -3691,6 +3763,37 @@ fn bitmap_passes_reuse_only_the_tiles_charged_in_both() {
     assert_eq!(left, 50, "the kept tile is charged once and the tile drawn again is charged again");
     assert!(inks, "a later Bitmap reuses the tiles of both ink planes");
     assert!(!coverage, "live and coverage passes have not both charged the tile");
+}
+
+/// Restoring the saved work takes back the band pixels charged since, own and shared, from the pass
+/// and from the record of the draw around it.
+#[test]
+fn restored_draw_work_takes_back_the_band_pixels_charged_since() {
+    use super::raster::{BandPixels, FRAME_BANDED_PIXEL_BUDGET};
+
+    let budget = FRAME_BANDED_PIXEL_BUDGET.replace(90);
+    let tile = |pixels| {
+        let mut tile = BandPixels::default();
+        tile.reserve(pixels);
+        tile
+    };
+    let mut r = Renderer::new();
+    let ((), record) = r.record_band_pixels(|r| {
+        r.band_pixels.reserve(10);
+        let before = r.draw_work();
+        r.charge_shared_draw(tile(20), false);
+        r.band_pixels.reserve(30);
+        r.set_draw_work(&before);
+        r.charge_shared_draw(tile(5), false);
+    });
+    let left = r.band_pixels.left();
+    let mut reused = Renderer::new();
+    reused.replay_band_pixels(&record);
+    let reused_left = reused.band_pixels.left();
+    FRAME_BANDED_PIXEL_BUDGET.set(budget);
+
+    assert_eq!(left, 75, "the pass is charged for the draws before and after the restored one");
+    assert_eq!(reused_left, 75, "the record holds the same charges");
 }
 
 /// Transform copies of a banded Rasterize image share one frame allowance of band pixels: a copy

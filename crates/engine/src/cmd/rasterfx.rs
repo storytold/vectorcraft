@@ -16,6 +16,7 @@
 //! when source colors or gradients cannot be represented by an RGB component-transfer filter.
 //! SVG export prepares these images with [`flatten_pixel_effects`].
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use craft_geom::{Affine, FillRule, PathData, Rect};
@@ -23,6 +24,7 @@ use craft_image_codecs::PngCompression;
 use serde_json::{Map, Value, json};
 use vectorcraft_color::{BlendMode, Paint};
 use vectorcraft_doc::rastersettings::MAX_ADD_AROUND;
+use vectorcraft_doc::symbol_overrides::root_shown;
 use vectorcraft_doc::{
     Appearance, AppearanceItem, ColorMode, Document, Effect, ImageBlob, ImageObject, Node, NodeId, NodeKind, RasterColorModel, StrokeLayer,
 };
@@ -974,16 +976,34 @@ fn simple_rgb_shadow_source(n: &Node, fx: &[RasterFx]) -> bool {
 /// its opacity mask's or (groups and layers) its members'? Hidden objects, template layers and
 /// disabled opacity masks aren't drawn.
 fn needs(n: &Node, which: Which) -> bool {
-    n.visible
-        && !matches!(n.kind, NodeKind::Layer { template: true, .. })
+    n.visible && needs_shown(n, which)
+}
+
+/// [`needs`] of the root of a symbol's art, which instances draw whatever its own visibility
+/// ([`root_shown`]).
+fn needs_shown(n: &Node, which: Which) -> bool {
+    !matches!(n.kind, NodeKind::Layer { template: true, .. })
         && (imaged(n, which)
             || n.type_path_shape().is_some_and(|shape| needs(&shape, which))
             || n.extras().mask.as_ref().is_some_and(|m| !m.disabled && needs(&m.art, which))
             || (is_container(n) && n.children().is_some_and(|ch| ch.iter().any(|c| needs(c, which)))))
 }
 
-pub(super) fn has_raster_symbols(doc: &Document) -> bool {
-    doc.symbols.iter().any(|s| needs(&s.art, Which::All))
+pub(crate) fn has_raster_symbols(doc: &Document) -> bool {
+    doc.symbols.iter().any(|s| needs_shown(&s.art, Which::All))
+}
+
+/// `doc` with each symbol's art as its instances draw it ([`root_shown`]); `doc` itself when no
+/// art has a hidden root.
+fn symbol_roots_shown(doc: &Document) -> Cow<'_, Document> {
+    if doc.symbols.iter().all(|s| s.art.visible) {
+        return Cow::Borrowed(doc);
+    }
+    let mut out = doc.clone();
+    for s in &mut out.symbols {
+        s.art = root_shown(&s.art);
+    }
+    Cow::Owned(out)
 }
 
 /// For pre-rasterization culling, measure ordinary paths with the same pixel rectangle used
@@ -1331,9 +1351,11 @@ fn flatten(doc: &Document, report: &mut FlattenReport) -> Option<Document> {
     }
     let which = report.which;
     let any = |nodes: &[Arc<Node>]| nodes.iter().any(|n| needs(n, which));
-    if !any(&doc.layers) && !doc.symbols.iter().any(|s| needs(&s.art, which)) && !doc.patterns.iter().any(|p| any(&p.art)) {
+    if !any(&doc.layers) && !doc.symbols.iter().any(|s| needs_shown(&s.art, which)) && !doc.patterns.iter().any(|p| any(&p.art)) {
         return None;
     }
+    let shown = symbol_roots_shown(doc);
+    let doc = &*shown;
     // Rasterize images that Transform effects after them move, before those effects are baked.
     let pre = staged_document(doc, report);
     let doc = pre.as_ref().unwrap_or(doc);

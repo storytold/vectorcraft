@@ -2186,6 +2186,39 @@ fn source_sans_with_cmap(family: &str, postscript: &str, cmap: Option<&write_fon
     Some(builder.build())
 }
 
+/// The family of the font [`wedge_type`] is set in.
+const WEDGE_FAMILY: &str = "Miter Wedge Sans";
+
+/// Point type at `origin` that shows one glyph 100 pt in size, a wedge that points right, with its
+/// layout bounds kept: the glyph starts at `origin`, and its tip, 70 pt right of it and 10 pt above
+/// the baseline, ends its advance. A mitered stroke of weight `w` in `style` paints a spike 3.5 `w`
+/// long past the tip. The font, which maps only V, goes into [`crate::FontDb::global`]. `None` when
+/// it can't be built.
+pub fn wedge_type(origin: craft_geom::Point, style: vectorcraft_doc::CharStyle) -> Option<vectorcraft_doc::TextObject> {
+    static ADDED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let added = *ADDED.get_or_init(|| {
+        let mut outline = kurbo::BezPath::new();
+        outline.move_to((0.0, 0.0));
+        outline.line_to((700.0, 100.0));
+        outline.line_to((0.0, 200.0));
+        outline.close_path();
+        let info = crate::FileFontInfo {
+            family: WEDGE_FAMILY.into(),
+            style: "Regular".into(),
+            postscript: "MiterWedgeSans-Regular".into(),
+            ascent: 800.0,
+            descent: -200.0,
+            ..Default::default()
+        };
+        let font = crate::build_file_font(&info, &[crate::FileGlyph { ch: 'V', outline, advance: 700.0 }]);
+        font.is_some_and(|f| crate::FontDb::global().add_font(f) > 0)
+    });
+    let style = vectorcraft_doc::CharStyle { font_family: WEDGE_FAMILY.into(), size: 100.0, ..style };
+    let mut t = vectorcraft_doc::TextObject::point(origin, "V", style);
+    t.cached_bounds = Some(crate::layout(crate::FontDb::global(), &t).bounds);
+    added.then_some(t)
+}
+
 /// The family of [`tall_ideograph_font`].
 pub const TALL_IDEOGRAPH_FAMILY: &str = "Tall Ideograph Sans";
 
@@ -2674,11 +2707,15 @@ pub fn colour_bitmap_font(sbix: bool) -> Option<Vec<u8>> {
 
 /// [`colour_bitmap_font`] with `png` as the bitmap of its largest strike (a malformed one, say).
 pub fn colour_bitmap_font_with(sbix: bool, png: &[u8]) -> Option<Vec<u8>> {
+    colour_bitmap_font_as(colour_bitmap_family(sbix), sbix, png)
+}
+
+/// [`colour_bitmap_font_with`] as `family`.
+pub fn colour_bitmap_font_as(family: &str, sbix: bool, png: &[u8]) -> Option<Vec<u8>> {
     const BASE: &[u8] = include_bytes!("../../../assets/fonts/SourceSans3-Regular.ttf");
     let font = skrifa::FontRef::new(BASE).ok()?;
     let glyphs = font.maxp().ok()?.num_glyphs();
     let gid = u16::try_from(font.charmap().map(COLOUR_CHAR)?.to_u32()).ok()?;
-    let family = colour_bitmap_family(sbix);
     let ps = family.replace(' ', "");
     let name = name_table(&[(1, family), (2, "Regular"), (4, &format!("{family} Regular")), (6, &format!("{ps}-Regular"))])?;
     let mut builder = FontBuilder::new();
@@ -2906,6 +2943,18 @@ pub fn colr_clipped_font() -> Option<Vec<u8>> {
     let clip = ClipBox::format_1(FWord::new(-50), FWord::new(-250), FWord::new(300), FWord::new(800));
     colr.clip_list = Some(ClipList::new(1, 1, vec![Clip::new(base, base, clip)])).into();
     colr_font_with(COLR_CLIPPED_FAMILY, &colr)
+}
+
+/// [`colr_font`] (v1) as `family`, with [`COLOUR_CHAR`] as `O` in red at `alpha`. `None` when it
+/// can't be built.
+pub fn colr_alpha_font(family: &str, alpha: f32) -> Option<Vec<u8>> {
+    use write_fonts::tables::colr::{BaseGlyphList, BaseGlyphPaint, Colr, Paint};
+    use write_fonts::types::GlyphId16;
+    let [base, o] = source_sans_gids([COLOUR_CHAR, 'O'])?;
+    let mut colr = Colr::new(0, None, None, 0);
+    let paint = Paint::glyph(Paint::solid(0, F2Dot14::from_f32(alpha)), GlyphId16::new(o));
+    colr.base_glyph_list = Some(BaseGlyphList::new(1, vec![BaseGlyphPaint::new(GlyphId16::new(base), paint)])).into();
+    colr_font_with(family, &colr)
 }
 
 /// The bundled Source Sans 3 Regular as `family` with `colr` and [`colr_font`]'s palette.

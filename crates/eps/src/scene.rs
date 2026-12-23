@@ -11,7 +11,7 @@ use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, Vec2};
 use kurbo::Shape;
 use vectorcraft_color::{BlendMode, Color, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::{
-    AppearanceItem, ColorMode, Document, Effect, ImageBlob, LineCap, LineJoin, Node, NodeKind, StrokeAlign, StrokeLayer, SymbolBoxes, TextObject,
+    AppearanceItem, ColorMode, Document, ImageBlob, LineCap, LineJoin, Node, NodeKind, StrokeAlign, StrokeLayer, SymbolBoxes, TextObject,
 };
 use vectorcraft_effects::stroke::{self, WrittenShape};
 
@@ -281,6 +281,8 @@ pub(crate) struct Scene<'a> {
     device_n: Vec<String>,
     warnings: Vec<String>,
     brushes: vectorcraft_brush::BrushLookup,
+    /// Objects left to look at for the raster effects warning.
+    look_left: usize,
     /// Image keys → the index in `codes` of what draws them (`None`: left out).
     images: HashMap<String, Option<usize>>,
     /// The source key and solid paint together identify a colorized encoding.
@@ -334,7 +336,7 @@ impl<'a> Scene<'a> {
     pub fn new(doc: &'a Document, o: &'a EpsOptions) -> Self {
         Self {
             doc,
-            symbols: doc.symbol_boxes().quick().with_brush_art(),
+            symbols: doc.symbol_boxes().quick().with_brush_art(vectorcraft_brush::instance_reach),
             o,
             region: o.region,
             cmyk: o.cmyk || doc.color_mode == ColorMode::Cmyk,
@@ -345,6 +347,7 @@ impl<'a> Scene<'a> {
             device_n: vec![],
             warnings: vec![],
             brushes: Default::default(),
+            look_left: vectorcraft_effects::MAX_LOOKED_AT,
             images: HashMap::new(),
             colorized_images: HashMap::new(),
             too_large_images: HashMap::new(),
@@ -624,10 +627,12 @@ impl<'a> Scene<'a> {
             return;
         }
         // Off the region, an object is still written when brush art painted along its brushed
-        // strokes, or those of the objects in it, can reach the region.
+        // strokes, or those of the objects in it, can reach the region, or when its type can
+        // paint past its box onto the region.
         let off = |b: Rect, reach: f64| !overlaps(b.inflate(1.0 + reach, 1.0 + reach), self.region);
+        let reach = || vectorcraft_brush::reach_within(&self.symbols, n).max(vectorcraft_effects::type_reach_within(&self.symbols, n));
         match n.visual_bounds_with(&self.symbols) {
-            Some(b) if !force && off(b, 0.0) && off(b, vectorcraft_brush::reach_within(n)) => return,
+            Some(b) if !force && off(b, 0.0) && off(b, reach()) => return,
             None if !n.is_container() => return,
             _ => {}
         }
@@ -805,8 +810,12 @@ impl<'a> Scene<'a> {
         if n.opacity < 1.0 || n.blend != BlendMode::Normal || n.extras().mask.as_ref().is_some_and(|m| !m.disabled) {
             self.warn(TRANSPARENCY);
         }
-        let raster = |fx: &[Effect]| fx.iter().any(|e| e.visible && vectorcraft_effects::is_raster(&e.id));
-        if raster(&n.appearance.effects) || n.appearance.items.iter().any(|i| vectorcraft_effects::draws_effects(n, i) && raster(i.effects())) {
+        // Asked until the first warning: it can take the art of brushes.
+        if !self.warnings.iter().any(|w| w == RASTER_FX)
+            && vectorcraft_effects::raster_effects_draw(self.doc, n, true, &mut self.look_left, &mut |path, st, left| {
+                self.brushes.art_along(self.doc, path, st, left)
+            })
+        {
             self.warn(RASTER_FX);
         }
     }

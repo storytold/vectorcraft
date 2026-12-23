@@ -164,6 +164,27 @@ pub(crate) fn holds_instance(n: &Node) -> bool {
     holds
 }
 
+/// Does `n` hold a visible brushed stroke, in it or on the type path of type in it, or an object
+/// whose live-effect plug-ins paint pieces, which can have one? Its viewport bounds leave the room
+/// the brush definition asks for.
+pub(crate) fn holds_brush(n: &Node) -> bool {
+    let brushed = |s: &StrokeLayer| s.visible && s.brush.is_some();
+    let mut holds = false;
+    n.walk(&mut |c| {
+        let type_path = if let NodeKind::Text(t) = &c.kind { t.type_path_appearance() } else { None };
+        holds = holds
+            || std::iter::once(&*c.appearance).chain(type_path).flat_map(|a| &a.items).any(|i| matches!(i, AppearanceItem::Stroke(s) if brushed(s)))
+            || effects::has_painted_effects(c)
+    });
+    holds
+}
+
+/// Does `n` hold an object that is measured by art the document keeps elsewhere: a symbol instance
+/// ([`holds_instance`]), or a brushed stroke ([`holds_brush`]), whose brush art can show symbols?
+pub(crate) fn holds_named_art(n: &Node) -> bool {
+    holds_instance(n) || holds_brush(n)
+}
+
 /// Is `a` left out of a frame `doc` draws with `opts`, before any culling: hidden, a template or
 /// guide the view hides, a ruler guide (the canvas draws those), drawn hidden, or the instance its
 /// symbol is being edited from?

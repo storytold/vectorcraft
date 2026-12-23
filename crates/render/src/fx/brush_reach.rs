@@ -389,7 +389,7 @@ impl Measure<'_, '_> {
                     NodeKind::PlacedDocument(_) => true,
                     NodeKind::SymbolInstance { symbol, .. } => {
                         self.symbols.instance_brush_width(c, symbol).is_some()
-                            || super::painted_brush_width(self.symbols, symbol).is_some()
+                            || super::instance_painted_brush(self.symbols, c).is_some()
                             || self.symbols.symbol(symbol).is_some_and(|s| {
                                 // Symbols and inline graphics in the art can show brush art or placed documents.
                                 crate::node_checks::holds_placed_document(&s.art)
@@ -398,7 +398,7 @@ impl Measure<'_, '_> {
                             })
                     }
                     NodeKind::Text(t) if t.runs.iter().any(|r| r.inline.is_some()) => true,
-                    _ => vectorcraft_brush::reach(c) > 0.0 || effects::has_painted_effects(c),
+                    _ => vectorcraft_brush::reach(self.symbols, c) > 0.0 || effects::has_painted_effects(c),
                 };
         });
         found

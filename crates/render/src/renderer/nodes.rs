@@ -5,7 +5,7 @@ use super::{
     shape_masked_image, single_plain_fill, text_geom_snapped, white_shape_mask,
 };
 use crate::kept_paths::{self, KeptPath};
-use crate::node_checks::{holds_measured_three_d, holds_type_path_three_d, measures_three_d};
+use crate::node_checks::{holds_measured_three_d, holds_named_art, holds_type_path_three_d, measures_three_d};
 use crate::placed_document::{InMode, LayerMode, enter_layer};
 use crate::{AppearanceItem, FlatLayerBounds, WideLayerBoxes};
 
@@ -357,7 +357,8 @@ impl Renderer {
                 .or_else(|| self.measured_fill_effect_bounds(symbols, a))
                 .unwrap_or_else(|| brush_fx::cull_bounds(symbols, a)),
         };
-        if self.brush_library.is_none() && subtree_needs_three_d_bounds(symbols, a) {
+        // The room left for brush art comes from the brush definitions.
+        if self.brush_library.is_none() && (subtree_needs_three_d_bounds(symbols, a) || brush_fx::measures_brushes(symbols, a)) {
             self.brush_library = Some(self.brushes.library_key_now(symbols.document(), self.stamp));
         }
         self.geom.insert(key, GeomEntry { node: a.clone(), bounds: b, path: None, raster_ppi, stamp: self.stamp });
@@ -444,8 +445,8 @@ impl Renderer {
             self.pass_bounds.retain(|_, e| !crate::holds_placed_document(&e.0) && !holds_instance(&e.0));
             self.pass_pieces.retain(|_, e| !crate::holds_placed_document(&e.0) && !holds_instance(&e.0));
             self.pass_result_art.retain(|_, e| !crate::holds_placed_document(&e.0) && !holds_instance(&e.0));
-            self.geom.retain(|_, e| !crate::holds_placed_document(&e.node) && !holds_instance(&e.node));
-            self.forget_wide_layers(|n| crate::holds_placed_document(n) || holds_instance(n));
+            self.geom.retain(|_, e| !crate::holds_placed_document(&e.node) && !holds_named_art(&e.node));
+            self.forget_wide_layers(|n| crate::holds_placed_document(n) || holds_named_art(n));
             self.live.expanded.retain(|e| !crate::holds_placed_document(&e.0) && !holds_instance(&e.0));
         }
         let fonts = vectorcraft_text::layout_inputs();
@@ -454,15 +455,16 @@ impl Renderer {
             self.pass_bounds.retain(|_, e| !crate::holds_type(&e.0) && !crate::holds_placed_document(&e.0) && !holds_instance(&e.0));
             self.pass_pieces.retain(|_, e| !crate::holds_type(&e.0) && !crate::holds_placed_document(&e.0) && !holds_instance(&e.0));
             self.pass_result_art.retain(|_, e| !crate::holds_type(&e.0) && !crate::holds_placed_document(&e.0) && !holds_instance(&e.0));
-            self.geom.retain(|_, e| !crate::holds_type(&e.node) && !crate::holds_placed_document(&e.node) && !holds_instance(&e.node));
-            self.forget_wide_layers(|n| crate::holds_type(n) || crate::holds_placed_document(n) || holds_instance(n));
+            self.geom.retain(|_, e| !crate::holds_type(&e.node) && !crate::holds_placed_document(&e.node) && !holds_named_art(&e.node));
+            self.forget_wide_layers(|n| crate::holds_type(n) || crate::holds_placed_document(n) || holds_named_art(n));
         }
     }
 
-    /// Drop the cached bounds of symbol instances and of the objects that hold them when `doc`'s
-    /// symbols are not those of the document last drawn (by name and art): those bounds measured
-    /// the instances by their symbol's art. Likewise drop those of objects measured by a 3D
-    /// effect's art, and of the objects that hold them, when the brush library has changed.
+    /// Drop the cached bounds of symbol instances, of brushed strokes and of the objects that hold
+    /// them when `doc`'s symbols are not those of the document last drawn (by name and art): those
+    /// bounds measured the instances, and the ones in brush art, by their symbol's art. Likewise
+    /// drop those, and the ones of objects measured by a 3D effect's art and of the objects that
+    /// hold them, when the brush library has changed.
     /// Also run [`Self::check_reads_and_fonts`].
     pub(crate) fn check_symbols(&mut self, doc: &Document) {
         self.check_reads_and_fonts();
@@ -476,17 +478,17 @@ impl Renderer {
         let same = self.symbols.len() == doc.symbols.len()
             && self.symbols.iter().zip(&doc.symbols).all(|((name, art), s)| *name == s.name && std::ptr::eq(art.as_ptr(), Arc::as_ptr(&s.art)));
         if !same {
-            self.geom.retain(|_, e| !holds_instance(&e.node));
-            self.forget_wide_layers(holds_instance);
+            self.geom.retain(|_, e| !holds_named_art(&e.node));
+            self.forget_wide_layers(holds_named_art);
             self.symbols = doc.symbols.iter().map(|s| (s.name.clone(), Arc::downgrade(&s.art))).collect();
         }
-        // That art is measured with the art its brushed strokes draw ([`Self::bounds_of`]). Without
-        // such bounds, nothing is checked.
+        // Brushed strokes are measured by their brush definitions, and 3D art with the art its
+        // brushed strokes draw ([`Self::bounds_of`]). Without such bounds, nothing is checked.
         if let Some(was) = self.brush_library
             && self.brushes.library_key_now(doc, self.stamp) != was
         {
-            self.geom.retain(|_, e| !holds_measured_three_d(&e.node) && !holds_type_path_three_d(&e.node) && !holds_instance(&e.node));
-            self.forget_wide_layers(|n| holds_measured_three_d(n) || holds_type_path_three_d(n) || holds_instance(n));
+            self.geom.retain(|_, e| !holds_measured_three_d(&e.node) && !holds_type_path_three_d(&e.node) && !holds_named_art(&e.node));
+            self.forget_wide_layers(|n| holds_measured_three_d(n) || holds_type_path_three_d(n) || holds_named_art(n));
             self.brush_library = None;
         }
     }
@@ -1006,16 +1008,9 @@ impl Renderer {
         let enclosing = std::mem::replace(&mut self.knockout, knockout);
         if !outline && (opacity < 1.0 || blend != vectorcraft_color::BlendMode::Normal || n.isolate || knockout) {
             let blends = self.blends_through(n);
-            let bounds = if blends { self.node_bounds(f.symbols, n) } else { None };
-            let comp = Composite {
-                blend,
-                editor_marks: f.editor_probe.is_some() && crate::proof::raster_can_hold_editor_marks(f, n),
-                opacity,
-                isolated: n.isolate,
-                blends,
-                bounds,
-                ..Default::default()
-            };
+            let editor_marks = f.editor_probe.is_some() && !f.neutral_editor_marks && crate::proof::raster_can_hold_editor_marks(f, n);
+            let bounds = if blends || editor_marks { self.node_bounds(f.symbols, n) } else { None };
+            let comp = Composite { blend, editor_marks, opacity, isolated: n.isolate, blends, bounds, ..Default::default() };
             self.group(ctx, f, comp, &mut |r, c, fr| r.draw_content(c, fr, n, knockout));
         } else {
             self.draw_content(ctx, f, n, knockout);

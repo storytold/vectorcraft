@@ -188,9 +188,9 @@ pub struct Renderer {
     /// were last checked (see [`Self::check_trim_lobes`]).
     trim_key: u64,
     /// The key of the brush library ([`brush_fx::BrushCache::library_key`]) when `geom`'s bounds of
-    /// 3D art were measured with it (see [`Self::check_symbols`]): set by the first such measure
-    /// and kept, whether or not those bounds still are, until the library changes. `None` until
-    /// then, and nothing is checked.
+    /// brushed strokes and of 3D art were measured with it (see [`Self::check_symbols`]): set by the
+    /// first such measure and kept, whether or not those bounds still are, until the library
+    /// changes. `None` until then, and nothing is checked.
     brush_library: Option<u64>,
     /// The placed documents' reads revision ([`vectorcraft_doc::placed_document::reads_revision`])
     /// that `geom`'s bounds of objects holding a placed document were measured at (see

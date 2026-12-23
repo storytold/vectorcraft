@@ -98,6 +98,9 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(path) = path {
         super::check_not_lossy_overwrite(s.doc()?, path, p, "document.export")?;
     }
+    // The file the document was read from, when reading it left things out: the files named
+    // after the artboards, the linked images and the image maps written beside `path` may be it too.
+    let lossy = if path.is_some() { super::lossy_source(s.doc()?, p) } else { None };
     let f = writable("document.export", text_param(p, "format", "document.export")?, path)?;
     let unused = unused_option_notes("document.export", f, p);
     let expanded = expand_export_presets(s, "document.export", f, p)?;
@@ -113,6 +116,11 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut enc = super::encode::encode_all_with_base(doc, f.id, &q, crate::cmd::links::LinkBase::of(s.doc()?))?;
     enc.add_setting_notes(unused);
+    if let (Some(source), Some(path)) = (&lossy, path) {
+        // Every file this writes, resolved before any is written.
+        let files = enc.named(doc, path);
+        super::check_files_not_lossy_overwrite(source, files.iter().map(|(name, _)| name.as_str()), "document.export")?;
+    }
     write_encoded(path, &default_name(doc, f.extensions[0]), doc, &enc, json!({ "format": f.id, "warnings": enc.notes() }))
 }
 
@@ -569,7 +577,7 @@ fn art_over_regions(doc: &Document, regions: &[craft_geom::Rect], renderer: &mut
         n.walk(&mut |c| holds_instance |= matches!(c.kind, NodeKind::SymbolInstance { .. }));
         // Measured in boxes of its own, which find symbols through the same index.
         let painted = || holds_instance && vectorcraft_render::painted_bounds_with(&symbols.unmeasured(), n).is_some_and(over);
-        let reach = vectorcraft_brush::reach_within(n);
+        let reach = vectorcraft_brush::reach_within(symbols, n);
         let brushed = |b: craft_geom::Rect| over(if reach > 0.0 { b.inflate(reach, reach) } else { b });
         let prepared = || match crop {
             ArtboardCrop::BeforeRasterEffects { raster_symbols } => {
@@ -580,7 +588,7 @@ fn art_over_regions(doc: &Document, regions: &[craft_geom::Rect], renderer: &mut
         (n.visual_bounds_with(symbols).is_none_or(brushed) || renderer.effect_bounds(symbols, n).is_some_and(brushed) || painted() || prepared())
             .then(|| n.clone())
     }
-    let symbols = doc.symbol_boxes().with_brush_art();
+    let symbols = doc.symbol_boxes().with_brush_art(vectorcraft_brush::instance_reach);
     let mut d = doc.clone();
     d.layers = without_lobe_fallback(|| doc.layers.iter().filter_map(|l| kept(l, &symbols, regions, renderer, crop)).collect());
     d

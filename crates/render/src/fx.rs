@@ -77,7 +77,7 @@ pub use placement::pinned_appearance_for_geometry_edit;
 pub use predicates::casts_alone;
 
 pub(crate) use bounds::{
-    brushed_cull_bounds, cull_bounds, drawn_outline, drawn_outlines, effect_cull_bounds, measuring_left_out, painted_brush_width,
+    brushed_cull_bounds, cull_bounds, drawn_outline, drawn_outlines, effect_cull_bounds, instance_painted_brush, measuring_left_out,
     painted_cull_bounds, painted_reach, path_cull_bounds, plain_cull_bounds, rasterize_stage, three_d_art_bounds, with_own_raster_reach,
 };
 #[cfg(test)]
@@ -86,7 +86,7 @@ pub(crate) use brush_reach::brush_art_bounds;
 #[cfg(test)]
 pub(crate) use entries::Drawn;
 pub(crate) use entries::{DocInputs, FxGeom, Inputs, Kept, Reads, ShadowEntry};
-pub(crate) use pixels::paint_names;
+pub(crate) use pixels::{DrawWork, paint_names};
 pub(crate) use predicates::{has_fx, has_object_fx, has_own_effects, plain_in_outline, without_member_effects, without_own_effects};
 pub(crate) use raster::{
     BandPixels, PIXEL_BUDGET, PixelEntry, SharedCharges, add_rasterize_band_fallbacks, band_work_fallbacks, draws_in_bands, linear_key,
