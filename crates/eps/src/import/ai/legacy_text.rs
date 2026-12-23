@@ -200,8 +200,7 @@ struct HorizontalBlock {
     width: usize,
     /// All of it is marked as a Kumi block already.
     kumi: bool,
-    /// Its paragraph has a vertical character that shows. A block that isn't all marked needs one
-    /// outside of a Kumi block.
+    /// Its paragraph has a vertical character that shows.
     in_column: bool,
 }
 
@@ -292,21 +291,27 @@ fn half_widths(c: char) -> usize {
 /// tab or a paragraph's end, and the spaces around it stay in the column. A Kumi block it touches
 /// is part of it, since the layout sets the two as one block, and one across a space is not.
 ///
+/// Horizontal type whose only vertical characters are in Kumi blocks has no column, and stays
+/// horizontal.
+///
 /// A block longer than [`MAX_HORIZONTAL_BLOCK`], a block in a paragraph with no vertical character
-/// outside of a Kumi block (a line of horizontal type) and the blocks of a text object that would
-/// take the file past [`MAX_HORIZONTAL_BLOCKS`] or [`MAX_BLOCK_STYLES`] aren't marked, and the type
-/// then keeps the direction of its first character that shows. When that is vertical, a line of
-/// horizontal type marked as a Kumi block loses its mark, within the same limits. Characters that
-/// don't show ([`shows`]) don't change the direction.
+/// (a line of horizontal type) and the blocks of a text object that would take the file past
+/// [`MAX_HORIZONTAL_BLOCKS`] or [`MAX_BLOCK_STYLES`] aren't marked, and the type then keeps the
+/// direction of its first character that shows. When that is vertical, a line of horizontal type
+/// marked as a Kumi block loses its mark, within the same limits. Characters that don't show
+/// ([`shows`]) don't change the direction.
 fn settle_direction(runs: &mut Vec<TextRun>, directions: &[(bool, usize)], totals: &mut BlockTotals) -> (bool, bool) {
     let first = directions.first().is_some_and(|(vertical, _)| *vertical);
     if directions.len() < 2 {
         return (first, false);
     }
-    let Directions { first_shown, any_vertical, mut blocks } = horizontal_blocks(runs, directions);
+    let Directions { first_shown, any_vertical, any_column, mut blocks } = horizontal_blocks(runs, directions);
     let first_shown = first_shown.unwrap_or(first);
     if !any_vertical {
         return (first_shown, false);
+    }
+    if !any_column && blocks.iter().any(|b| !b.kumi) {
+        return (false, true);
     }
     let mut left_out = !blocks.iter().all(HorizontalBlock::fits);
     // The blocks whose mark changes.
@@ -335,22 +340,23 @@ struct Directions {
     first_shown: Option<bool>,
     /// One of them is vertical.
     any_vertical: bool,
+    /// One of them is vertical and outside of a Kumi block.
+    any_column: bool,
     /// The horizontal blocks, in order, and the Kumi blocks of vertical type.
     blocks: Vec<HorizontalBlock>,
 }
 
 /// The directions `directions` of the characters `runs`, as [`settle_direction`] reads them.
 fn horizontal_blocks(runs: &[TextRun], directions: &[(bool, usize)]) -> Directions {
-    let mut out = Directions { first_shown: None, any_vertical: false, blocks: vec![] };
+    let mut out = Directions { first_shown: None, any_vertical: false, any_column: false, blocks: vec![] };
     let blocks = &mut out.blocks;
     // Whether the last block goes on, where it starts in half-width characters, whether its last
     // character is in a Kumi block, and whether spaces outside of one follow that character.
     let mut open = false;
     let (mut start, mut width) = (0, 0);
     let (mut after_kumi, mut gap) = (false, false);
-    // The first block of the paragraph, whether a vertical character shows in it, and whether one
-    // outside of a Kumi block does.
-    let (mut para, mut any_vertical, mut in_column) = (0, false, false);
+    // The first block of the paragraph, and whether a vertical character shows in it.
+    let (mut para, mut in_column) = (0, false);
     let each_direction = directions.iter().flat_map(|&(vertical, n)| std::iter::repeat_n(vertical, n));
     let each_char = runs.iter().flat_map(|r| r.text.chars().map(|c| (c, r.style.tate_chu_yoko)));
     // A break after the last character ends its paragraph.
@@ -359,8 +365,8 @@ fn horizontal_blocks(runs: &[TextRun], directions: &[(bool, usize)]) -> Directio
         width += half_widths(c);
         if shows(c) {
             out.first_shown.get_or_insert(vertical);
-            any_vertical |= vertical;
-            in_column |= vertical && !kumi;
+            in_column |= vertical;
+            out.any_column |= vertical && !kumi;
         }
         if (vertical && !kumi) || matches!(c, '\n' | '\t') {
             open = false;
@@ -383,10 +389,10 @@ fn horizontal_blocks(runs: &[TextRun], directions: &[(bool, usize)]) -> Directio
         }
         if c == '\n' {
             for b in blocks.iter_mut().skip(para) {
-                b.in_column = in_column || (b.kumi && any_vertical);
+                b.in_column = in_column;
             }
-            out.any_vertical |= any_vertical;
-            (para, any_vertical, in_column) = (blocks.len(), false, false);
+            out.any_vertical |= in_column;
+            (para, in_column) = (blocks.len(), false);
         }
     }
     out
