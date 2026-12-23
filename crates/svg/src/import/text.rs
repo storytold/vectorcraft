@@ -1581,7 +1581,46 @@ impl Ctx {
                     s.clamp(0.0, 1.0)
                 }
             });
-            obj.kind = TextKind::OnPath { path, start, end: None };
+            // A centred or right-aligned line on an open path that runs past the path's end only by
+            // the tracking after its last character, as VectorCraft writes tracked type it aligns
+            // without that tracking, reads back aligned as it was: the layout leaves that tracking
+            // out again, so the line starts where the reader starts it (`s0`) and keeps its last
+            // character. Right aligned, its span ends where the line does less that tracking;
+            // centred, its span starts as far before the line as it ends past it. Left-to-right
+            // horizontal type only, whose last character is drawn last.
+            let left_to_right = !vertical && !rtl && cells.iter().all(|c| text_first_strong_rtl(&c.ch.to_string()) != Some(true));
+            let s0 = start * len;
+            let trailing = || measure(&point_text(&cells)).lines.last().map_or(0.0, |l| l.trailing);
+            let aligned = if anchor > 0.0 && open && left_to_right && len > 0.0 && s0 + width > len + 1e-6 {
+                let t = trailing();
+                let end = s0 + width - t;
+                // The end is met within the offset's precision, which the span takes up so that the
+                // line fits it as the layout judges (with that tracking) and doesn't start before
+                // the path for rounding alone. A centred line fits its span (it ends past the path by
+                // at most half that tracking); a right-aligned one's span starts before the path
+                // where the line would not fit it otherwise (nothing is drawn there).
+                let tolerance = len * 1e-5 + 1e-4;
+                (t > 0.0 && end <= len + tolerance && (anchor >= 1.0 || s0 + width - len <= t / 2.0 + tolerance)).then(|| {
+                    if anchor < 1.0 {
+                        let from = 2.0 * s0 + width - t - len;
+                        let from = if from.abs() <= tolerance { 0.0 } else { from };
+                        (Justify::Center, from.min(len - width) / len, None)
+                    } else {
+                        let end = end.min(len);
+                        let end = if end < width && width - end <= tolerance && width <= len { width } else { end };
+                        (Justify::Right, ((end - width) / len).min(0.0), Some(end / len))
+                    }
+                })
+            } else {
+                None
+            };
+            obj.kind = match aligned {
+                Some((justify, from, end)) => {
+                    obj.para.justify = justify;
+                    TextKind::OnPath { path, start: from.max(-vectorcraft_doc::PATH_LEAD_MAX), end }
+                }
+                None => TextKind::OnPath { path, start, end: None },
+            };
             obj.xf = Affine::IDENTITY;
         } else if vertical {
             // Type on a vertical path: dy is extra advance, dx shifts across the column.

@@ -56,6 +56,8 @@ mod import_fonts;
 mod import_image;
 mod import_lines;
 mod import_mask;
+mod import_profile;
+pub use import_profile::is_cmyk_profile_note;
 mod import_scan;
 mod import_shading;
 mod import_text;
@@ -89,6 +91,7 @@ pub use import::{form_content_of, function_evaluations_of, imports_of};
 pub use import_scan::form_content_limit;
 #[cfg(any(test, feature = "read-count"))]
 pub use import_shading::function_evaluation_limit;
+pub use import_text::style_split;
 pub use marks::{leaves_out_bleed, page_bleed, printer_marks};
 pub use output::{ActiveProfiles, keeps_process_numbers};
 pub use page_widths::{FontWidths, PageWidths};

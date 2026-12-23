@@ -325,6 +325,134 @@ fn font_licences_are_respected() {
     assert!(o.setting_notes.iter().any(|w| w.contains("Wholed Sans 3") && w.contains("whole")), "{:?}", o.setting_notes);
 }
 
+/// The family of the fonts only a document carries: no machine has it.
+const CARRIED: &str = "Zyxwvu Carried Blocks";
+
+/// A font with a wide low block for `a`, a narrow tall one for `b` and a glyph for `fi`, and the OS/2
+/// `fsType` `fs_type`.
+fn carried_blocks(fs_type: Option<u16>) -> Vec<u8> {
+    use vectorcraft_text::{FileFontInfo, FileGlyph, FileLigature, build_merged_file_font};
+    let block = |w: f64, h: f64| shapes::rectangle(Rect::new(0.0, 0.0, w, h)).to_bezpath();
+    let info = FileFontInfo { family: CARRIED.into(), style: "Regular".into(), fs_type, ..Default::default() };
+    let glyphs =
+        [FileGlyph { ch: 'a', outline: block(900.0, 300.0), advance: 1000.0 }, FileGlyph { ch: 'b', outline: block(200.0, 800.0), advance: 300.0 }];
+    let ligature = FileLigature { text: "fi".into(), outline: block(700.0, 700.0), advance: 800.0 };
+    build_merged_file_font(&info, &[], &glyphs, &[ligature]).unwrap()
+}
+
+/// Type `runs` in a document that carries `font` for the family [`CARRIED`], `edit`ed before the
+/// font is bound.
+fn carried_doc(font: Vec<u8>, runs: &[(&str, CharStyle)], edit: impl FnOnce(&mut TextObject)) -> Document {
+    use vectorcraft_doc::{FILE_FONT_MIME, FileFont, FileFonts, ImageBlob};
+    let mut d = Document::new(300.0, 200.0);
+    d.images.insert("carried".into(), ImageBlob::new(FILE_FONT_MIME, font));
+    let mut n = text(Point::new(20.0, 60.0), runs);
+    let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+    let fonts = vec![FileFont { family: CARRIED.into(), style: "Regular".into(), key: "carried".into() }];
+    t.file_fonts = Some(Box::new(FileFonts::new(fonts, &t.plain_text())));
+    edit(t);
+    add(&mut d, n);
+    assert!(vectorcraft_text::FontDb::global().bind_document_file_fonts(&mut d).is_empty());
+    d
+}
+
+/// The warnings that say type in a carried font is written as outlines.
+fn carried_warnings(o: &vectorcraft_svg::Output) -> Vec<&str> {
+    o.warnings.iter().map(String::as_str).filter(|w| w.contains("only the document carries")).collect()
+}
+
+/// Viewers can't find a font only the document carries by its name: its type, also beside type in
+/// an installed font and on a path, is written as the outlines the canvas draws, with one warning
+/// (#13926).
+#[test]
+fn type_in_a_carried_font_is_outlined_as_the_canvas_draws_it() {
+    use vectorcraft_testkit::raster::{assert_similar, render_artboard};
+    let carried = style(CARRIED, "Regular");
+    let line = shapes::line(Point::new(0.0, 0.0), Point::new(200.0, 40.0));
+    let on_path = |t: &mut TextObject| t.kind = vectorcraft_doc::TextKind::OnPath { path: line, start: 0.0, end: None };
+    let docs = [
+        carried_doc(carried_blocks(None), &[("abab", carried.clone())], |_| {}),
+        carried_doc(carried_blocks(None), &[("ab", carried.clone()), (" Hello", style("Source Sans 3", "Regular"))], |_| {}),
+        carried_doc(carried_blocks(None), &[("abab", carried)], on_path),
+    ];
+    for mut d in docs {
+        // A second object in the same font adds no second warning.
+        let again = Node::clone(&d.layers[0].editing_children()[0]);
+        add(&mut d, again);
+        let o = export_full(&d, &ExportOptions::default(), None);
+        assert!(!o.svg.contains("<text") && !o.svg.contains(CARRIED), "{}", o.svg);
+        assert_eq!(carried_warnings(&o).len(), 1, "{:?}", o.warnings);
+        assert_similar(&render_artboard(&d), &render_artboard(&import(&o.svg).unwrap()), 40.0, 0.01);
+    }
+}
+
+/// With its font embedded, type in a carried font stays text; where the font can't be embedded with
+/// every glyph the type uses, it is outlined and the warning says why.
+#[test]
+fn embedding_a_carried_font_keeps_its_type_live_where_the_font_can_be_embedded() {
+    use vectorcraft_text::test_fonts::{COLOUR_CHAR, colour_bitmap_font};
+    let carried = |s: &str, font: Vec<u8>| carried_doc(font, &[(s, style(CARRIED, "Regular"))], |_| {});
+    let embed = ExportOptions { embed_fonts: true, ..Default::default() };
+    let o = export_full(&carried("abab", carried_blocks(None)), &embed, None);
+    let fonts = embedded(&o.svg);
+    assert!(o.svg.contains("<text"), "{}", o.svg);
+    assert_eq!(fonts.iter().map(|f| f.0.as_str()).collect::<Vec<_>>(), [format!("\"{CARRIED}\"")], "{}", o.svg);
+    let font = skrifa::FontRef::new(&fonts[0].2).unwrap();
+    assert!(['a', 'b'].iter().all(|c| font.cmap().unwrap().map_codepoint(*c).is_some()));
+    assert!(o.warnings.is_empty(), "{:?}", o.warnings);
+    // A font embedded whole keeps its ligatures, which a subset drops.
+    let whole = export_full(&carried("abfi", carried_blocks(Some(0x0100))), &embed, None);
+    let fonts = embedded(&whole.svg);
+    assert!(whole.svg.contains("<text") && carried_warnings(&whole).is_empty(), "{:?}: {}", whole.warnings, whole.svg);
+    assert!(skrifa::FontRef::new(&fonts[0].2).unwrap().gsub().is_ok(), "the ligatures are embedded");
+
+    let tiny = ExportOptions { profile: Profile::Tiny12, ..embed.clone() };
+    let bitmap = colour_bitmap_font(false).unwrap();
+    let color = COLOUR_CHAR.to_string();
+    for (s, font, options, why) in [
+        ("abab", carried_blocks(None), &tiny, "Tiny"),
+        ("abab", carried_blocks(Some(0x0002)), &embed, "license"),
+        ("abfi", carried_blocks(None), &embed, "ligatures"),
+        (color.as_str(), bitmap, &embed, "color glyphs"),
+    ] {
+        let o = export_full(&carried(s, font), options, None);
+        assert!(!o.svg.contains("<text") && !o.svg.contains("@font-face"), "{why}: {}", o.svg);
+        let warnings = carried_warnings(&o);
+        assert!(warnings.len() == 1 && warnings[0].contains(why), "{why}: {:?}", o.warnings);
+    }
+}
+
+/// Edited type no longer takes the carried font, and type that Outline Text or another reason
+/// already writes as outlines says nothing of the font.
+#[test]
+fn only_live_type_drawn_in_a_carried_font_is_outlined_for_it() {
+    let carried = style(CARRIED, "Regular");
+    let edited = carried_doc(carried_blocks(None), &[("abab", carried.clone())], |t| t.runs[0].text.push('a'));
+    let o = export_full(&edited, &ExportOptions::default(), None);
+    assert!(o.svg.contains("<text") && carried_warnings(&o).is_empty(), "{:?}: {}", o.warnings, o.svg);
+    // Installed type beside the kept font's reference is live too.
+    let installed = carried_doc(carried_blocks(None), &[("abab", style("Source Sans 3", "Regular"))], |_| {});
+    let o = export_full(&installed, &ExportOptions::default(), None);
+    assert!(o.svg.contains("<text") && carried_warnings(&o).is_empty(), "{:?}: {}", o.warnings, o.svg);
+
+    let plain = carried_doc(carried_blocks(None), &[("abab", carried.clone())], |_| {});
+    let vertical = carried_doc(carried_blocks(None), &[("abab", carried.clone())], |t| t.vertical = true);
+    let mut rtl = carried.clone();
+    rtl.char_direction = Some(vectorcraft_doc::ParaDirection::RightToLeft);
+    let rtl = carried_doc(carried_blocks(None), &[("abab", rtl)], |_| {});
+    let line = shapes::line(Point::new(0.0, 0.0), Point::new(200.0, 40.0));
+    let bracketed = carried_doc(carried_blocks(None), &[("abab", carried)], |t| {
+        t.kind = vectorcraft_doc::TextKind::OnPath { path: line, start: 0.0, end: Some(0.9) };
+    });
+    for (d, outline_text, why) in
+        [(plain, true, None), (vertical, false, None), (rtl, false, Some("bidirectional")), (bracketed, false, Some("end bracket"))]
+    {
+        let o = export_full(&d, &ExportOptions { outline_text, ..Default::default() }, None);
+        assert!(!o.svg.contains("<text") && carried_warnings(&o).is_empty(), "{:?}: {}", o.warnings, o.svg);
+        assert!(why.is_none_or(|why| o.warnings.iter().any(|w| w.contains(why))), "{why:?}: {:?}", o.warnings);
+    }
+}
+
 proptest::proptest! {
     /// Reading any bytes as SVG text never panics: byte order marks with odd or unpaired UTF-16,
     /// declarations naming encodings, junk.
