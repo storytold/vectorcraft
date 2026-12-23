@@ -207,7 +207,7 @@ pub(crate) fn keeps_slices(m: Affine) -> bool {
 
 /// Calls `f` with the name of each symbol that `n` shows, in its opacity masks and in the lines of
 /// its type too.
-fn shown_symbols<'a>(n: &'a Node, f: &mut dyn FnMut(&'a str)) {
+pub(crate) fn shown_symbols<'a>(n: &'a Node, f: &mut dyn FnMut(&'a str)) {
     crate::swatches::walk_with_masks(n, &mut |n| match &n.kind {
         NodeKind::SymbolInstance { symbol, .. } => f(symbol),
         NodeKind::Text(t) => t.runs.iter().filter_map(|r| r.inline.as_ref()).for_each(|i| f(&i.symbol)),

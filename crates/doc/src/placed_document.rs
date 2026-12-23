@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use vectorcraft_color::swatch::{REGISTRATION, registration};
 use vectorcraft_color::{Color, Paint, Swatch};
 
-use crate::symbol_nine_slice::keeps_slices;
+use crate::symbol_nine_slice::{keeps_slices, shown_symbols};
 use crate::{
     Appearance, AppearanceItem, Document, ImageBlob, ImageObject, LinkInfo, Node, NodeKind, PatternDef, PlacementOptions, Symbol, SymbolNineSlice,
 };
@@ -448,7 +448,32 @@ impl Document {
             for root in roots_mut(self) {
                 update(root, &doc);
             }
+            self.drop_unshown_unsliced_copies();
         }
+    }
+
+    /// Drops the symbols' copies without 9-slice guides ([`Self::is_unsliced_copy`]) that no art of
+    /// the document shows.
+    fn drop_unshown_unsliced_copies(&mut self) {
+        if self.placed_reads.unsliced_symbols.is_empty() {
+            return;
+        }
+        let (copies, symbols): (Vec<_>, Vec<_>) = std::mem::take(&mut self.symbols).into_iter().partition(|s| self.is_unsliced_copy(&s.name));
+        self.symbols = symbols;
+        let art: BTreeMap<&str, &Arc<Node>> = copies.iter().map(|s| (s.name.as_str(), &s.art)).collect();
+        let mut shown = BTreeSet::new();
+        let mut left: Vec<&Arc<Node>> = roots(self).collect();
+        while let Some(n) = left.pop() {
+            shown_symbols(n, &mut |name| {
+                if let Some((&name, &art)) = art.get_key_value(name)
+                    && shown.insert(name)
+                {
+                    left.push(art);
+                }
+            });
+        }
+        let kept: Vec<Symbol> = copies.iter().filter(|s| shown.contains(s.name.as_str())).cloned().collect();
+        self.symbols.extend(kept);
     }
 
     /// Placed documents whose key is in `keys` replaced by images of their previews (for output
@@ -1478,23 +1503,31 @@ pub fn relink_resources(d: &mut Document, prefix: &str, links: &PlacedSwatchLink
 
 /// The resources of `src` (a read file's) added to `d` under `prefix`: symbols, patterns, images;
 /// swatches by name, when `d` has none of that name. The symbols with 9-slice guides, and those that
-/// show them, get a copy without guides for art placed at another scale ([`show_unsliced`]).
+/// show them, get a copy without guides for art placed at another scale ([`show_unsliced`]). A
+/// document that a save as groups of art made can hold the symbols without those copies
+/// ([`Document::placed_as_groups`]).
 fn add_resources(d: &mut Document, src: &Document, key: &str, prefix: &str) {
     let brush_owner = d.placed_reads.brush_dependencies.is_some().then_some(key);
     let sliced = src.symbols_with_slices();
     for s in &src.symbols {
         let name = format!("{prefix}{}", s.name);
-        if !d.symbols.iter().any(|x| x.name == name) {
-            let mut s = s.clone();
-            rename_resources(Arc::make_mut(&mut s.art), prefix, brush_owner);
+        let missing = |d: &Document, name: &str| !d.symbols.iter().any(|x| x.name == name);
+        let copy = sliced.contains(s.name.as_str()).then(|| unsliced_name(prefix, &s.name)).filter(|copy| missing(d, copy));
+        let add = missing(d, &name);
+        if !add && copy.is_none() {
+            continue;
+        }
+        let mut s = s.clone();
+        rename_resources(Arc::make_mut(&mut s.art), prefix, brush_owner);
+        if let Some(copy) = copy {
+            let mut copy = Symbol { name: copy, ..s.clone() };
+            point_at_unsliced(Arc::make_mut(&mut copy.art), &sliced, prefix);
+            d.copy_symbol_natural_size(src, &s.name, &copy.name);
+            Arc::make_mut(&mut d.placed_reads.unsliced_symbols).insert(copy.name.clone());
+            d.symbols.push(copy);
+        }
+        if add {
             d.copy_symbol_placement(src, &s.name, &name);
-            if sliced.contains(s.name.as_str()) {
-                let mut copy = Symbol { name: unsliced_name(prefix, &s.name), ..s.clone() };
-                point_at_unsliced(Arc::make_mut(&mut copy.art), &sliced, prefix);
-                d.copy_symbol_natural_size(src, &s.name, &copy.name);
-                Arc::make_mut(&mut d.placed_reads.unsliced_symbols).insert(copy.name.clone());
-                d.symbols.push(copy);
-            }
             d.symbols.push(Symbol { name, ..s });
         }
     }
@@ -1614,10 +1647,30 @@ mod tests {
         let holder = host.symbols.iter().find(|s| s.name == copies[1]).unwrap();
         let NodeKind::SymbolInstance { symbol, .. } = &holder.art.children().unwrap()[0].kind else { panic!("nested instance") };
         assert_eq!(symbol, copies[0]);
+        // A file for older versions, which holds groups of the art, keeps the copies that art shows.
+        let kept = |d: &Document| d.symbols.iter().filter(|s| host.is_unsliced_copy(&s.name)).map(|s| s.name.clone()).collect::<Vec<_>>();
+        let older = |p: &PlacedDocument| {
+            let mut older = host.clone();
+            let placed = Node::new(NodeId(70), NodeKind::PlacedDocument(Box::new(p.clone())));
+            Arc::make_mut(&mut older.layers[0]).children_mut().unwrap().push(Arc::new(placed));
+            older.placed_as_groups();
+            assert!(!older.has_placed());
+            assert!(older.symbols.iter().any(|s| s.name == "placed:sliced/Holder"));
+            older
+        };
+        assert_eq!(kept(&older(&scaled)), copies);
         // At the size of the file, turned.
         let turned = PlacedDocument { width: 40.0, height: 20.0, xf: Affine::new([0.0, 1.0, -1.0, 0.0, 0.0, 0.0]), ..scaled };
         let names = ["Panel", "Holder", "Plain", "Panel"].map(|name| format!("placed:sliced/{name}"));
         assert_eq!(shown(&turned, &host), names);
+        // Such a file without the copies, opened again, gets them back with the next placement.
+        let mut reopened = older(&turned);
+        assert!(kept(&reopened).is_empty());
+        reopened.placed_reads = PlacedReads::default();
+        reopened.mount_placed_resources([turned]);
+        assert_eq!(kept(&reopened), copies);
+        let named = |name: &str| reopened.symbols.iter().filter(|s| s.name == name).count();
+        assert!(names.iter().all(|name| named(name) == 1));
 
         host.drop_placed_resources();
         assert_eq!(host.symbol_nine_slice("placed:sliced/Panel"), None);
