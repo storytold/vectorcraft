@@ -1145,7 +1145,7 @@ mod tests {
     fn definitions_used_since_a_mark_are_unused_again() {
         let mut defs = GradientDefs::default();
         for name in ["Ramp", "Sky", "Sea"] {
-            defs.push(def(name, two(0.0, Color::BLACK), true));
+            defs.push(GradientDef { used: false, ..def(name, two(0.0, Color::BLACK), true) });
         }
         let uses = |defs: &GradientDefs| defs.list.iter().map(|d| d.used).collect::<Vec<_>>();
         assert_eq!(defs.name_at(1, true).as_deref(), Some("Sky"));

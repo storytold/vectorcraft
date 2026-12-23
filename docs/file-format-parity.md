@@ -282,7 +282,7 @@ private editing data. VectorCraft:
   effects, are left out. A path or compound path keeps several fills or strokes, opaque or not, and the opacity and
   blending mode of each of its fills and strokes, in
   an art style when they are solid colors, or solid colors and one gradient fill that is shown, without brushes or
-  effects of their own, filled by the non-zero rule and with no Warp, Distort & Transform or Blur effect on the object. A
+  effects of their own, filled by the non-zero or the even-odd rule and with no Warp, Distort & Transform or Blur effect on the object. A
   stack with a gradient fill also needs an outline that the object's effects don't leave empty. Other
   paths, those in symbols and pattern tiles, those in a graph that stays live, those that define a knockout shape,
   clipping paths, those on a large canvas, and an object with one shown fill or stroke that type wraps around are written
