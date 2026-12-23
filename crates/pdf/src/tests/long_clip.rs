@@ -415,6 +415,42 @@ fn several_opaque_objects_are_drawn_part_by_part_in_a_file_without_masks() {
     assert_eq!(found.too_long(), 1, "{found:?}");
 }
 
+/// The parts of a clipping path in the art of another long one draw that art again too. Both count
+/// toward the same number of objects.
+#[test]
+fn long_clipping_paths_inside_one_another_share_the_limit_on_objects() {
+    // `n` bars down the document, as wide as the gaps between them.
+    let bars = |n: u32| {
+        let pitch = 600.0 / f64::from(n);
+        let bar = |i: u32| shapes::rectangle(Rect::new(f64::from(i) * pitch, 0.0, (f64::from(i) + 0.5) * pitch, 600.0)).subpaths;
+        PathData::new((0..n).flat_map(bar).collect())
+    };
+    let settings = json!({"compatibility": "1.3", "compression": {"compressText": false}});
+    for (objects, whole) in [(1, false), (3000, true)] {
+        let mut d = Document::new(600.0, 600.0);
+        // The inner group is not alone in the outer one, so the two paths are not divided together.
+        let mut art: Vec<Arc<Node>> = vec![];
+        for (n, count) in [(600, objects), (300, 1)] {
+            let kind = NodeKind::Path { path: bars(n), rule: FillRule::NonZero, live: None, clipping: true, guide: false };
+            let mut children = vec![Arc::new(Node::new(d.alloc_id(), kind))];
+            children.append(&mut art);
+            for _ in 0..count {
+                let mut over = shade();
+                over.id = d.alloc_id();
+                children.push(Arc::new(over));
+            }
+            art.push(Arc::new(Node::new(d.alloc_id(), NodeKind::Group { children, clip: true })));
+        }
+        let layer = d.default_layer().unwrap();
+        d.insert(Some(layer), 0, (*art[0]).clone()).unwrap();
+        let found = outlines(&pdf_with(&d, settings.clone()));
+        let fills = found.fills.len();
+        assert_eq!(found.too_long() > 0, whole, "{objects} objects: {fills} fills, clips {:?}", found.clips);
+        assert!(fills >= 2 * objects, "{objects} objects: the outer path is in parts: {fills} fills");
+        assert!(fills <= 1 << 14, "{objects} objects: {fills} fills");
+    }
+}
+
 /// A small black square.
 fn tile() -> Node {
     let path = shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0));
@@ -573,15 +609,25 @@ fn the_pieces_of_a_long_dashed_line_start_where_its_dashes_are() {
     let dash = Dash { pattern: vec![7.0, 4.0], offset: 0.0, align_corners: false };
     let pdf = pdf(&painted(lines(true), stroke(0.1, |st| st.dash = Some(dash))));
     // `[7 4]0 d`: no space has to follow the bracket.
-    let offset = |rest: &str| {
-        let mut operands = rest.split_ascii_whitespace();
-        let offset = operands.next().unwrap().parse().unwrap();
-        assert_eq!(operands.next(), Some("d"), "after {offset}");
-        offset
+    let piece = |rest: &str| {
+        let operands: Vec<&str> = rest.split_ascii_whitespace().take_while(|t| *t != "m").collect();
+        let number = |i: usize| operands[i].parse::<f64>().unwrap();
+        assert_eq!(operands[1], "d", "after {}", operands[0]);
+        // Its offset, and the point it starts at.
+        (number(0), number(operands.len() - 2), number(operands.len() - 1))
     };
-    let offsets: Vec<f64> = pdf.split("[7 4]").skip(1).map(offset).collect();
-    assert!(offsets.len() > 1 && offsets[0] == 0.0, "{offsets:?}");
-    assert!(offsets[1..].iter().all(|o| (0.0..11.0).contains(o)) && offsets[1..].iter().any(|o| *o > 0.0), "{offsets:?}");
+    let pieces: Vec<(f64, f64, f64)> = pdf.split("[7 4]").skip(1).map(piece).collect();
+    assert!(pieces.len() > 1 && pieces[0].0 == 0.0, "{pieces:?}");
+    // The first piece starts at the top of the first line. The lines are 600 pt long and 1.5 pt apart,
+    // and go down and up in turn.
+    let (_, left, top) = pieces[0];
+    for (offset, x, y) in &pieces {
+        let line = ((x - left) / 1.5).round();
+        let down = (y - top).abs();
+        let along = line * 601.5 + if line % 2.0 == 0.0 { down } else { 600.0 - down };
+        let apart = (offset - along).rem_euclid(11.0);
+        assert!(apart.min(11.0 - apart) < 0.01, "{along} pt along the line, the dashes start at {offset}: {pieces:?}");
+    }
     assert_eq!(outlines(&pdf).too_long(), 0);
 }
 

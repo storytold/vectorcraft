@@ -39,8 +39,8 @@ const OVERLAP: f64 = 2.0;
 /// more is written whole.
 pub(super) const MAX_PARTS: usize = 128;
 
-/// The most objects drawn again for the parts of a clipping path, over all of its parts. Art that needs
-/// more stays in the whole path.
+/// The most objects drawn again for the parts of a clipping path, over all of its parts and those of the
+/// clipping paths in the art. Art that needs more stays in the whole path.
 const MAX_REPEATED: usize = 1 << 14;
 
 /// The lengths [`split`] works to, in the space of the path.
@@ -250,16 +250,17 @@ impl Exporter<'_> {
         let clips: Vec<&(BezPath, FillRule)> = std::iter::once(clip).chain(&inner).collect();
         let outlines: Vec<&BezPath> = clips.iter().map(|c| &c.0).collect();
         let Some(parts) = self.written_parts(s, &outlines, page, image.unwrap_or(page)) else { return false };
+        let objects: usize = art.iter().map(|n| n.count()).sum();
+        // The path around this one, when it is in parts, counted this art once already.
+        let (left, times) = self.repeats_left.map_or((MAX_REPEATED, parts.len()), |left| (left, parts.len().saturating_sub(1)));
+        let Some(left) = left.checked_sub(objects.saturating_mul(times)) else { return false };
         // Read last: it can decode images.
-        let opaque = if image.is_some() {
-            self.is_opaque(art)
-        } else {
-            let objects: usize = art.iter().map(|n| n.count()).sum();
-            objects.saturating_mul(parts.len()) <= MAX_REPEATED && art.iter().all(|n| self.repeats(n))
-        };
+        let opaque = if image.is_some() { self.is_opaque(art) } else { art.iter().all(|n| self.repeats(n)) };
         if !opaque {
             return false;
         }
+        // The clipping paths in the art are divided again in each part, while there is some left.
+        let outermost = self.repeats_left.replace(left).is_none();
         for part in parts {
             s.push_clip_path(&part.area, &krilla::paint::FillRule::NonZero);
             for (path, clip) in part.paths.iter().zip(&clips) {
@@ -270,6 +271,9 @@ impl Exporter<'_> {
             for _ in 0..=part.paths.len() {
                 s.pop();
             }
+        }
+        if outermost {
+            self.repeats_left = None;
         }
         true
     }

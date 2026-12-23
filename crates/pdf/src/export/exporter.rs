@@ -74,6 +74,7 @@ impl<'a> Exporter<'a> {
             intent: vectorcraft_color::cms::active().settings().intent,
             see_through: HashMap::new(),
             opaque_images: HashMap::new(),
+            repeats_left: None,
             out: Arc::default(),
             convert: true,
             rgb_in_cmyk: RgbInCmyk::default(),

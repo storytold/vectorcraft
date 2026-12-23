@@ -3012,7 +3012,8 @@ given in `flattener` are not used). In every PDF, a fill, a stroke or a clipping
 than 125,000 pt where the page shows it is written in several shorter parts, which overlap (the outline of a stroke goes
 along both sides of its path). Fills and strokes with an opaque color, or an opaque linear or radial gradient, are painted
 once for each part, and so is an opaque image, without a distortion or a color of its own, alone in a clipping path; the
-file holds the image once. When that path holds one more clipping path around the image, without a fill or a stroke, as
+file holds the image once. When that path holds one more clipping path around the image, without a fill or a stroke and
+in a group that only clips (no opacity, blend mode, effect or opacity mask, and not isolated or a knockout group), as
 when the image is also clipped to the pixels its art paints, each part is in both paths, so the gaps stay open. Other
 fills and strokes (with opacity, a blend mode, see-through gradient stops, a pattern, or a diamond, freeform, dithered,
 repeating or reflecting gradient) and other art in a clipping path are drawn once through a soft mask of the parts. In a
@@ -3021,11 +3022,12 @@ CMYK document, a page with such a mask is in a group that blends in CMYK, as a p
 path, except on a page where the flattener leaves transparency (images with see-through pixels, overprints on plates).
 Without masks, other fills and strokes are painted once for each part too, except those with one of the gradients just
 named, which stay whole. Opaque images and paths with plain fills and strokes are then drawn again for each part of a
-clipping path, up to 16,384 objects in all, and a clipping path that has a fill or holds other art stays whole.
+clipping path, up to 16,384 objects in all, those drawn again for long clipping paths inside it included, and a clipping
+path that has a fill or holds other art stays whole.
 A path also stays whole when it needs more than 128 parts, when its detail is too dense to divide or a stroked contour
-has no segment to cut, when it is millions of points from the document's origin, when it would need a
-mask inside a knockout group, and when a part is more than 32,767 of the page's units along or up it in a PDF 1.3, PDF
-1.4 or PDF/A file (a unit is a point, or the page's `UserUnit` where it has one). Layers the file leaves out (non-printing ones, unless
+has no segment to cut, when it is millions of points from the document's origin (a stroke is still drawn in several
+there when each holds whole contours), when it would need a mask inside a knockout group, and when a part is more than
+32,767 of the page's units along or up it in a PDF 1.3, PDF 1.4 or PDF/A file (a unit is a point, or the page's `UserUnit` where it has one). Layers the file leaves out (non-printing ones, unless
 `includeNonPrinting` or `createLayers` is set) are left out of the flattening. A file that would still have transparency fails the
 export. PDF/X-1a and PDF/X-3 files are PDF 1.3 files too. Linear and radial gradients that transparency reaches stay smooth
 shadings where the flattener keeps them as gradients. Colors are checked at sample points along each span, and stops

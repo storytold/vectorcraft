@@ -129,6 +129,9 @@ pub(crate) struct Exporter<'a> {
     /// Whether each image looked at for [`Self::clipped_in_parts`] is opaque, by the address of its
     /// bytes, which the kept image holds.
     opaque_images: HashMap<usize, (vectorcraft_doc::ImageBlob, bool)>,
+    /// While [`Self::clipped_in_parts`] draws art for each part of a clipping path: how many more
+    /// objects the clipping paths in that art may draw for their parts.
+    repeats_left: Option<usize>,
     /// How colours are written (the Output settings; print writes them as they are).
     pub out: Arc<ColorOut>,
     /// Colours are converted to the destination (printer's marks aren't).
