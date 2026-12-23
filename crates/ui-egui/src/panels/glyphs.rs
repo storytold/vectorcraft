@@ -701,8 +701,8 @@ impl Pick {
         }
     }
 
-    /// The pick for the default glyph: `change` takes the alternate features off every character of
-    /// the glyph drawn now ([`ContextAlternates::reset`]).
+    /// The pick for the default glyph: `change` takes the alternate features that hide it off the
+    /// characters of the glyph drawn now ([`ContextAlternates::reset`]).
     fn reset(change: Option<&FeatureChange>) -> Self {
         change.cloned().map_or(Self::Default, Self::Change)
     }
@@ -803,10 +803,11 @@ fn replace_glyph(app: &mut VectorcraftApp, id: NodeId, bytes: (usize, usize), fe
 /// Do what a double-click on a variant says to the character at `bytes` of text `id`, whose style
 /// has `features` and, when `has_choice`, a glyph choice: one command, so one undo step. A feature
 /// goes through `text.setRangeStyle` on exactly the character (its other alternate features are
-/// turned off, a glyph choice is taken away); a ligature the same way on all its characters; a
-/// glyph no feature draws through `text.setGlyphAlternate`. The default glyph, or a variant the
-/// character already has, changes nothing. Whether the command ran or nothing needed to change; a
-/// failed command's error goes to the status.
+/// turned off, a glyph choice is taken away); a ligature or contextual form with its own changes
+/// on all its characters ([`FeatureChange`]); a glyph no feature draws through
+/// `text.setGlyphAlternate`. The default glyph, or a variant the character already has, changes
+/// nothing. Whether the command ran or nothing needed to change; a failed command's error goes to
+/// the status.
 fn apply_alternate(app: &mut VectorcraftApp, id: NodeId, bytes: (usize, usize), features: &[String], has_choice: bool, pick: Pick) -> bool {
     let Some((cmd, params)) = alternate_command(id, bytes, features, has_choice, pick) else { return true };
     match app.run(cmd, params) {

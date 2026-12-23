@@ -4247,6 +4247,32 @@ fn the_glyph_query_shapes_an_overflowing_character_in_its_paragraph_direction() 
     }
 }
 
+/// A character that overflows its area is shaped with its paragraph's composer: Devanagari Ka with
+/// `salt` on it is drawn as `salt` draws it in the first paragraph, and with its default glyph in the
+/// second, whose Standard composer sets the script glyph by glyph.
+#[test]
+fn the_glyph_query_shapes_an_overflowing_character_with_its_paragraphs_composer() {
+    use vectorcraft_text::test_fonts::{MATRA_FAMILY, matra_font, source_sans_gid};
+    let _fonts = crate::adding_fonts();
+    let db = vectorcraft_text::FontDb::global();
+    db.add_font(matra_font().expect("the test font builds"));
+    let g = |c| u32::from(source_sans_gid(c).expect("a Source Sans glyph"));
+    let mut s = session();
+    let text = "क\nक";
+    let second = "क\n".len();
+    for height in [200, 4] {
+        let area = json!({"x": 0, "y": 0, "text": text, "size": 20, "font": MATRA_FAMILY, "area": {"width": 200, "height": height}});
+        let id = NodeId(s.execute("text.create", &area).unwrap()["id"].as_u64().unwrap());
+        s.execute("text.setRangeStyle", &json!({"id": id.0, "start": 0, "end": text.len(), "features": ["salt"]})).unwrap();
+        s.execute("text.setFormat", &json!({"ids": [id.0], "composer": "standardEveryLine", "start": second, "end": text.len()})).unwrap();
+        assert_eq!(vectorcraft_text::layout(db, &obj(&s, id)).glyphs.is_empty(), height == 4, "the short area holds no line");
+        for (start, drawn) in [(0, 'b'), (second, 'a')] {
+            let r = s.execute("text.glyphAlternates", &json!({"id": id.0, "start": start})).unwrap();
+            assert_eq!(r["chosen"], json!(g(drawn)), "height {height}, start {start}");
+        }
+    }
+}
+
 /// A vowel sign drawn before its consonant (Devanagari Ka with the vowel sign I) is in the
 /// consonant's cluster, drawn first: with `salt`, the glyph reported for the consonant is the one
 /// the feature draws, not the vowel sign's, and the default glyph chosen for it is drawn.

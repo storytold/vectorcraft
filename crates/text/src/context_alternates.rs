@@ -120,8 +120,9 @@ pub struct ContextAlternates {
     /// The glyph it is drawn with now.
     pub current: u32,
     /// The change that draws [`Self::default`] again when an alternate feature draws another glyph:
-    /// those features off on every character that glyph stands for. It turns no feature off when
-    /// taking the character's glyph choice away draws that glyph with its alternate features on.
+    /// the features that hide it off on every character that glyph stands for, or on the character
+    /// alone where only that draws it. It turns no feature off when taking the character's glyph
+    /// choice away draws that glyph with its alternate features on.
     pub reset: Option<FeatureChange>,
     /// The alternates of [`Self::default`] in the font's order (`aalt`, `salt`, `ss01`… as
     /// [`crate::FontFace::alternates`]), without it unless `aalt` lists it, then the glyphs that
@@ -331,7 +332,8 @@ pub fn alternates_in_context(db: &FontDb, text: &TextObject, byte: usize) -> Opt
     let mut probe = TextObject::point(Point::ZERO, "", CharStyle::default());
     probe.runs = edit::slice_runs(&text.runs, start, stop);
     probe.vertical = text.vertical;
-    probe.para = text.para.clone();
+    // The character's own paragraph: its composer decides whether a complex script is shaped.
+    probe.para = text.para_at(plain[..byte].matches('\n').count()).clone();
     let (a, b) = (byte - start, end - start);
     let now = glyph_at(db, &probe, a)?;
     let own = |probe: &TextObject, tag: Option<&str>| {

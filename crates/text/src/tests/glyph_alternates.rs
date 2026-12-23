@@ -412,6 +412,39 @@ fn a_letter_with_a_mark_is_offered_its_ligature() {
     assert_eq!(offered, [(g('H'), Some(FeatureChange { bytes: 0..6, changes: vec!["dlig".to_string()] }))]);
 }
 
+/// The glyphs offered are those of the character's own paragraph: the lam-alef ligature is offered
+/// in a paragraph whose composer shapes Arabic, and not in one with a Standard composer, which sets
+/// it glyph by glyph even with the feature on, whichever of the two comes first.
+#[test]
+fn a_ligature_is_offered_only_where_the_paragraphs_composer_shapes_the_text() {
+    use crate::test_fonts::{lam_alef_family, lam_alef_font};
+    use vectorcraft_doc::{Composer, ParaStyle};
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(lam_alef_font(b"dlig").expect("the test font builds"));
+    let family = lam_alef_family(b"dlig");
+    let word = "\u{0644}\u{0627}";
+    let second = word.len() + 1;
+    for (composers, shaped, unshaped) in
+        [([Composer::EveryLine, Composer::StandardEveryLine], 0, second), ([Composer::StandardEveryLine, Composer::EveryLine], second, 0)]
+    {
+        let text = |features: &[&str]| {
+            let mut t = TextObject::point(Point::ZERO, &format!("{word}\n{word}"), style(family, features));
+            t.set_paragraph_styles(composers.map(|composer| ParaStyle { composer, ..ParaStyle::default() }).to_vec());
+            t
+        };
+        let offered = |byte| {
+            let found = alternates_in_context(&db, &text(&[]), byte).expect("the lam");
+            (found.default, found.alternates.into_iter().map(|a| (a.gid, a.change)).collect::<Vec<_>>())
+        };
+        let change = FeatureChange { bytes: shaped..shaped + word.len(), changes: vec!["dlig".to_string()] };
+        assert_eq!(offered(shaped), (g('l'), vec![(g('H'), Some(change))]), "{composers:?}");
+        assert_eq!(offered(unshaped), (g('l'), vec![]), "{composers:?}");
+        let drawn = layout(&db, &text(&["dlig"])).glyphs;
+        let at = |byte| drawn.iter().find(|glyph| glyph.byte == byte && glyph.len > 0).map(|glyph| glyph.gid);
+        assert_eq!((at(shaped), at(unshaped)), (Some(g('H')), Some(g('l'))), "{composers:?}: what the feature draws");
+    }
+}
+
 /// [`crate::test_fonts::substitutions_in_text_font`] in a font database of its own.
 fn in_text_db() -> FontDb {
     let db = FontDb::with_font_dirs(vec![]);

@@ -1527,10 +1527,10 @@ fn own_glyph(
 }
 
 /// The glyph of `face` drawn for the character `ch` at `bytes` of `t` when the character is shaped
-/// alone in the writing direction of `t` and the direction its paragraph sets it in, with the rest
-/// of its grapheme in the grapheme's own styles: the glyph of a character that is not laid out
-/// (overflowing text). Also the glyph drawn for the character in whatever face draws it
-/// ([`drawn_glyph`]).
+/// alone in the writing direction of `t`, with its paragraph's composer and the direction the
+/// paragraph sets it in, with the rest of its grapheme in the grapheme's own styles: the glyph of
+/// a character that is not laid out (overflowing text). Also the glyph drawn for the character in
+/// whatever face draws it ([`drawn_glyph`]).
 fn shaped_alone(t: &TextObject, ch: char, bytes: &std::ops::Range<usize>, face: &vectorcraft_text::FontFace) -> (Option<u32>, Option<u32>) {
     use vectorcraft_doc::ParaDirection;
     let plain = t.plain_text();
@@ -1542,7 +1542,10 @@ fn shaped_alone(t: &TextObject, ch: char, bytes: &std::ops::Range<usize>, face: 
     let before = plain.get(..bytes.start).unwrap_or_default();
     let (paragraph, start) = (before.matches('\n').count(), before.rfind('\n').map_or(0, |i| i + 1));
     let stop = plain.get(bytes.start..).and_then(|after| after.find('\n')).map_or(plain.len(), |i| bytes.start + i);
-    let rtl = vectorcraft_text::char_is_rtl(plain.get(start..stop).unwrap_or_default(), t.para_at(paragraph).direction, bytes.start - start);
+    let para = t.para_at(paragraph);
+    let rtl = vectorcraft_text::char_is_rtl(plain.get(start..stop).unwrap_or_default(), para.direction, bytes.start - start);
+    // A Standard composer sets a complex script glyph by glyph.
+    single.para.composer = para.composer;
     single.para.direction = Some(if rtl { ParaDirection::RightToLeft } else { ParaDirection::LeftToRight });
     let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &single);
     let (alone, at) = (single.plain_text(), 0..bytes.len());

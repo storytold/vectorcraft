@@ -21956,7 +21956,8 @@ instead lists those of the glyph the shaper makes for the character in its word 
 for each the feature value that draws it there, and on a double-click runs one `text.setRangeStyle` on exactly that
 character (on all of a ligature's characters for a [ligature](#ligatures-and-contextual-forms)): for a glyph
 that one of the alternate features (`salt`, `aalt`, `swsh`, `ss01`–`ss20`) draws, `featureChanges` turns the others off
-and sets the value (`["-ss01", "salt=2"]`), and `glyphAlternate: null` takes away a glyph choice that would otherwise keep drawing
+and sets the value (`["-ss01", "salt=2"]`), but a ligature turns them off only when it is not drawn with them on, and
+`glyphAlternate: null` takes away a glyph choice that would otherwise keep drawing
 its own glyph (`text.setRangeStyle` takes it; any other value is refused). It is one undo step.
 
 ```json
@@ -21975,6 +21976,8 @@ contextual one. The characters keep their stylistic sets, `salt`, `aalt` and `sw
 turned on or off, unless the glyph is drawn only without them. A ligature of a feature the style has no tag for (`rlig`,
 `hlig`, `ccmp`) is not listed, and neither is one of the style's other features (`frac`, `ordn`, `titl`, `smcp`, the
 figure features and so on). A form that is drawn only when the characters after it have the feature too is not listed.
+The word is set with its paragraph's composer: a Standard composer sets a complex script such as Arabic glyph by glyph,
+so none are listed there.
 The search reads up to 32 characters on each side of the character and sets the word for up to 256 trials. It tries up to
 16 values of a feature, and stops after three in a row that draw the default glyph or when the second value draws the
 same other glyph as the first. The character's other alternates take up to 512 trials of their own. These rules are
@@ -21986,8 +21989,11 @@ ligature leaves the ligature: use the `inContext` entry for both.
 `inContext` of `text.glyphAlternates` gives each with the `text.setRangeStyle` parameters that draw it as one undo step:
 `start` and `end` (every character of a ligature it makes) and `featureChanges`. When an alternate feature draws the
 character with another glyph, the first entry changes it back: its `gid` is the glyph the character has in its word
-without its own alternate features, which can differ from the character's `default` glyph (a medial letter). It turns
-those features off on every character that the glyph drawn now stands for, and `feature` is the first of them. When the
+without its own alternate features, which can differ from the character's `default` glyph (a medial letter). On every
+character that the glyph drawn now stands for, it turns off only those of the character's alternate features that keep
+that glyph from being drawn (with `ss03` and `ss05` on, `["-ss05"]` when `ss05` alone hides it). When that does not draw
+it, it turns off all the alternate features of those characters, or else those of the character alone. `feature` is the
+first one it turns off. When the
 character has alternate features and only its glyph choice draws the other glyph, `featureChanges` is empty and `feature`
 is `""`. Add `glyphAlternate: null` to each so that a glyph choice does not keep its own glyph. The glyph ids are those
 of the character's own font, so a character drawn in a fallback font has none there.
