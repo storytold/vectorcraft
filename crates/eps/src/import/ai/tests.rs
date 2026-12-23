@@ -7217,6 +7217,18 @@ fn instance_box(doc: &Document, n: &Node) -> Rect {
     n.visual_bounds_with(&doc.symbol_boxes()).expect("a box")
 }
 
+/// A state read before a symbol instance, whose dictionary has no operator of its own, isn't the
+/// layer's: the layer's follows its last object.
+#[test]
+fn a_state_before_a_symbol_instance_is_not_its_layers() {
+    let instance = instance("Dot", [1.0, 0.0, 0.0, -1.0, 20.0, 50.0]);
+    for (after, of_layer) in [(instance.as_str(), 1.0), ("", 0.5)] {
+        let doc = read_ok(&format!("{}{}", symbols(&symbol("Dot", &dot(), 5)), layer(&format!("{}0 0.5 0 0 0 Xy\n{after}", dot())))).doc;
+        assert_eq!(art(&doc).len(), 1 + usize::from(!after.is_empty()), "{after:?}");
+        assert_eq!((art(&doc)[0].opacity, doc.layers[0].opacity), (1.0, of_layer), "{after:?}");
+    }
+}
+
 #[test]
 fn a_symbol_comes_in_once_and_its_instances_stay_live() {
     let body = symbols(&symbol("Dot", &dot(), 5))

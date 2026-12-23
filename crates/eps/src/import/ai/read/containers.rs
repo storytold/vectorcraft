@@ -71,12 +71,10 @@ impl<'a> Reader<'a> {
         }
         match self.frames.last_mut() {
             Some(f) => {
-                // The layer's art goes on: an `Xy` or `Xd` right after its last object was that object's.
+                // The layer's art goes on: a state read after its last object wasn't the layer's.
                 if matches!(f.kind, Kind::Layer(_)) {
-                    self.container_undo = None;
-                    if self.mesh_undo.take().is_some() {
-                        self.layer_state = None;
-                    }
+                    self.layer_state = None;
+                    (self.mesh_undo, self.container_undo) = (None, None);
                 }
                 f.children.push(node);
             }
