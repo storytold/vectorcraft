@@ -44,6 +44,7 @@ use serde_json::{Value, json};
 use crate::VectorcraftApp;
 use crate::i18n::LangExt as _;
 use crate::state::{DockTab, ICON_PANEL_GROUPS, UiState};
+use crate::theme;
 use crate::toolbar::Owner;
 
 /// The panel that holds the document area. It never moves, floats, closes or takes tabs.
@@ -1581,6 +1582,12 @@ pub(crate) fn floating_size(panel: &str) -> egui::Vec2 {
         // Tall enough to show the CMYK sliders and the room of a full list of Recent Colors.
         "color" => egui::vec2(260.0, 440.0),
         crate::addons::packaging::preview::ID => egui::vec2(520.0, 440.0),
+        // Tall enough to show its asset list and, in the lower half it gives them, the export settings of a 3D asset
+        // above the Export button. A shorter dock area caps the window at its height.
+        crate::panels::asset_export::ID => egui::vec2(320.0, 600.0),
+        // Tall enough to show an extruded object's Object page, whose sliders sit under their labels at this width, down
+        // to the Export 3D Object button. A shorter dock area caps the window at its height, and the panel scrolls.
+        crate::panels::three_d::ID => egui::vec2(260.0, 900.0),
         _ => egui::vec2(260.0, 360.0),
     }
 }
@@ -2020,8 +2027,8 @@ pub(crate) fn os_window_at(app: &VectorcraftApp, ctx: &egui::Context, pos: egui:
     if app.dock_rt.windows.is_empty() {
         return false;
     }
-    // A dialog hides the palette windows a few passes after it opens, and `WindowHost::viewports_at` lists them until
-    // then: while a dialog is open, none counts.
+    // A dialog takes the pointer from the canvas. It hides the palette windows a few passes after it opens (on Windows
+    // they can stay behind it), and `WindowHost::viewports_at` lists the shown ones: while a dialog is open, none counts.
     if app.any_dialog_open() {
         return false;
     }
@@ -2101,23 +2108,21 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, shell: Option<&S
     };
     let hand_over = app.dock_rt.hand_over.take();
     app.dock_rt.drawing_layers.clear();
+    let mut config = DockConfig::default()
+        .panel_menu_always(true)
+        .panel_menu_icon(IconId::new("menu"))
+        .floating_rounded_body(true)
+        .tab_look(PanelTabLook::Block)
+        .column_cards(ColumnCards::Stepped)
+        .flush_docks(true);
+    // Beside block tabs an icon column marks its open panel with the tab's faint fill. Contrast: High marks it as it
+    // does every other icon button that is on.
+    if theme::high_contrast(&app.session.prefs) {
+        config = config.rail_active_look(theme::active_look(&app.session.prefs));
+    }
     let output = {
         let mut panels = Panels { app: &mut *app, ctx: ctx.clone() };
-        let mut area = DockArea::new(
-            "Dock",
-            Bind::given(workspace),
-            &specs,
-            &mut panels,
-            DockConfig::default()
-                .panel_menu_always(true)
-                .panel_menu_icon(IconId::new("menu"))
-                .floating_rounded_body(true)
-                .tab_look(PanelTabLook::Block)
-                .column_cards(ColumnCards::Stepped)
-                .flush_docks(true),
-        )
-        .hide(hide)
-        .flyout(Bind::bound(&mut flyout));
+        let mut area = DockArea::new("Dock", Bind::given(workspace), &specs, &mut panels, config).hide(hide).flyout(Bind::bound(&mut flyout));
         if let Some((panel, grab)) = hand_over {
             area = area.continue_move((panel, grab));
         }
