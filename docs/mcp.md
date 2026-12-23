@@ -1036,7 +1036,9 @@ the suite) keep the agent to the folders you give it:
   in a recorded action's steps in `ui.action_sets`, also in a batch step's commands, the `path`, `paths`, `file`,
   `files` and `folder` params, a param whose name ends in `Path`, `Paths`, `File`, `Files` or `Folder` (`diffPath`,
   `destinationFolder`), the entries of a list under such a param, the files `dxf.xrefPaths` gives by the names of the
-  external references, and under any other param, as a key or in any
+  external references, the `value` of a dialog field whose `field` has such a name, is a folder preference or is `ppd.path`, `picks` or `chosen` (a URL other than a `file:` one
+  stays in a dialog's `file` field and in the `file` of `svgInteractivity.addFile` and `svgInteractivity.removeFile`),
+  and under any other param, as a key or in any
   list, an absolute path or a `file:` URL outside the roots, also with whitespace around it (any case of `file:`, `%XX` escapes decoded; a URL that
   names another host is always left out), and `~`, a path under `~` or a path that starts with `./` or `../`
   (either separator) that resolves outside the roots from the app's working folder; and the folder

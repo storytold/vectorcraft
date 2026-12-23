@@ -251,6 +251,12 @@ impl ParamsPlace {
         self.files
     }
 
+    /// Whether this is inside a [`NAMED_MEMBERS`] or a [`NAMED_FILES`] object, whose keys are names and
+    /// never params.
+    pub fn holds_names(self) -> bool {
+        self.data || self.files
+    }
+
     /// Whether the command here takes a web link as well as a file in its param `key` ([`FILES_OR_LINKS`]).
     pub fn takes_web_link(self, key: &str) -> bool {
         self.top && self.command.is_some_and(|id| FILES_OR_LINKS.contains(&(id, key)))
@@ -1138,6 +1144,8 @@ mod tests {
         let (files, location) = dxf.member("xrefPaths", None);
         assert_eq!(location, Some(Location::File));
         assert!(files.holds_named_files() && !dxf.holds_named_files());
+        assert!(files.holds_names() && !dxf.holds_names());
+        assert!(ParamsPlace::of("dataset.set").member("values", None).0.holds_names());
         assert_eq!(files.member("Plan", None).1, Some(Location::File));
         assert_eq!(files.member("folder", None).1, Some(Location::File));
         let call = json!({"command": "text.createInPath", "params": "plan.dxf"});

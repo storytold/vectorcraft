@@ -431,6 +431,125 @@ fn recorded_steps_leave_out_unreadable_xref_paths() {
     assert_eq!(batch, json!({"commands": [{"command": "document.open", "params": want}]}));
 }
 
+/// Under a read root, a recorded step's dialog field loses a `value` outside it when its `field` names a
+/// path param, alone or in a `fields` list, and keeps one inside it, a web link in a `file` field and the
+/// value of any other field.
+#[test]
+fn recorded_steps_read_a_dialog_fields_value_as_the_field_it_sets() {
+    let base = crate::tests_folder::Folder::new("recorded-dialog");
+    let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[&*base], &[]).unwrap();
+    let inside = base.join("rooms.dxf").to_string_lossy().into_owned();
+    let mut one = json!({"field": "path", "value": "private/plan.dxf"});
+    let mut list = json!({"fields": [
+        {"field": "xrefPaths", "value": {"Plan": "private/plan.dxf", "Rooms": inside}},
+        {"field": "paths", "value": ["private/plan.dxf", inside]},
+        {"field": "path", "value": inside},
+        {"field": "path", "value": "https://plans/e.dxf"},
+        {"field": "file", "value": "https://example.com/lib/b.js"},
+        {"field": "layout", "value": "a/b"},
+    ]});
+    vectorcraft_engine::file_access::confine(roots.as_ref(), || {
+        super::leave_out_unreadable_step("ui.dialog.set", one.as_object_mut().unwrap());
+        super::leave_out_unreadable_step("ui.dialog.set", list.as_object_mut().unwrap());
+    });
+    assert_eq!(one, json!({"field": "path"}));
+    let want = json!({"fields": [
+        {"field": "xrefPaths", "value": {"Rooms": inside}},
+        {"field": "paths", "value": [inside]},
+        {"field": "path", "value": inside},
+        {"field": "path"},
+        {"field": "file", "value": "https://example.com/lib/b.js"},
+        {"field": "layout", "value": "a/b"},
+    ]});
+    assert_eq!(list, want);
+}
+
+/// The dialog fields that hold a path under a name no command takes as a param, and the scratch disk
+/// preferences, are read as paths in a reply and in a recorded step; a scratch disk choice is not one.
+#[test]
+fn a_dialog_field_that_is_no_commands_param_holds_a_path() {
+    let base = crate::tests_folder::Folder::new("dialog-own-paths");
+    let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[&*base], &[]).unwrap();
+    vectorcraft_engine::file_access::confine(roots.as_ref(), || {
+        for field in ["chosen", "picks"] {
+            let mut step = json!({"field": field, "value": ["private/job", null]});
+            let mut sent = Vec::new();
+            super::sent_paths(&step, &mut sent);
+            assert_eq!(sent, [("loaded/private/job".to_string(), "loaded/job".to_string())], "{field}");
+            super::leave_out_unreadable_step("ui.dialog.set", step.as_object_mut().unwrap());
+            assert_eq!(step, json!({"field": field, "value": [null]}));
+        }
+        for field in ["devicePath", "ppd.path", "searchFolder", "texturePath", "scratchPrimary", "scratchSecondary"] {
+            let mut step = json!({"field": field, "value": "private/job"});
+            let mut sent = Vec::new();
+            super::sent_paths(&step, &mut sent);
+            assert_eq!(sent, [("loaded/private/job".to_string(), "loaded/job".to_string())], "{field}");
+            super::leave_out_unreadable_step("ui.dialog.set", step.as_object_mut().unwrap());
+            assert_eq!(step, json!({"field": field}));
+        }
+        let mut choice = json!({"field": "scratchPrimary", "value": "Startup"});
+        super::leave_out_unreadable_step("ui.dialog.set", choice.as_object_mut().unwrap());
+        assert_eq!(choice, json!({"field": "scratchPrimary", "value": "Startup"}));
+    });
+}
+
+/// Under a read root, a recorded step keeps a web link in the `file` param of a command that takes links,
+/// also inside a `command.batch` step, and loses a path (a colon-separated one on Windows too) or a `file:`
+/// URL there and a URL in a param that takes only files.
+#[test]
+fn recorded_steps_keep_a_web_link_where_links_are_taken() {
+    let base = crate::tests_folder::Folder::new("recorded-links");
+    let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[&*base], &[]).unwrap();
+    let link = json!({"file": "https://example.com/lib/b.js"});
+    let steps = [
+        ("svgInteractivity.addFile", link.clone(), link.clone()),
+        ("svgInteractivity.removeFile", link.clone(), link.clone()),
+        ("svgInteractivity.addFile", json!({"file": "private/g.js"}), json!({})),
+        ("svgInteractivity.addFile", json!({"file": "file:///outside/root/a.js"}), json!({})),
+        ("svgInteractivity.addFile", json!({"file": "Studio:Clients:menu.js"}), json!({})),
+        ("svgInteractivity.addFile", json!({"file": "Studio:Clients/menu.js"}), json!({})),
+        ("document.open", json!({"path": "private://plans/f.dxf"}), json!({})),
+    ];
+    let batch = |params: fn(&(&str, Value, Value)) -> Value| {
+        let commands: Vec<Value> = steps.iter().map(|step| json!({"command": step.0, "params": params(step)})).collect();
+        json!({"commands": commands})
+    };
+    let mut batched = batch(|step| step.1.clone());
+    vectorcraft_engine::file_access::confine(roots.as_ref(), || {
+        for (command, params, want) in &steps {
+            let mut params = params.clone();
+            super::leave_out_unreadable_step(command, params.as_object_mut().unwrap());
+            assert_eq!(params, *want, "{command}");
+        }
+        super::leave_out_unreadable_step("command.batch", batched.as_object_mut().unwrap());
+    });
+    assert_eq!(batched, batch(|step| step.2.clone()));
+}
+
+/// Inside `xrefPaths`, `field` and `value` are names of external references, not a dialog field: a URL-like
+/// path under `value` is hidden in a reply and left out of a recorded step, as the other references' are.
+/// In a data set's `values` they are names of variables, whose text stays.
+#[test]
+fn members_named_field_and_value_are_not_a_dialog_field() {
+    let base = crate::tests_folder::Folder::new("named-field-value");
+    let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[&*base], &[]).unwrap();
+    let mut params = json!({"dxf": {"xrefPaths": {"field": "file", "value": "https://plans/f.dxf"}}});
+    let sent_params = json!({"command": "document.open", "params": params});
+    let variables = json!({"values": {"field": "searchFolder", "value": "Summer/Sale"}});
+    let mut data_set = variables.clone();
+    let mut sent = Vec::new();
+    vectorcraft_engine::file_access::confine(roots.as_ref(), || {
+        super::sent_paths(&json!({"command": "dataset.set", "params": data_set}), &mut sent);
+        assert_eq!(sent, []);
+        super::leave_out_unreadable_step("dataset.set", data_set.as_object_mut().unwrap());
+        super::sent_paths(&sent_params, &mut sent);
+        super::leave_out_unreadable_step("document.open", params.as_object_mut().unwrap());
+    });
+    assert_eq!(data_set, variables);
+    assert_eq!(sent, [("loaded/https://plans/f.dxf".to_string(), "loaded/f.dxf".to_string())]);
+    assert_eq!(params, json!({"dxf": {"xrefPaths": {}}}));
+}
+
 /// A relative path outside the read root that a request gives in `dxf.xrefPaths` is hidden in its
 /// reply as one under `path` is.
 #[test]

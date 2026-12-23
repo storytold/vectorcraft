@@ -435,7 +435,7 @@ impl Hiding {
 /// ([`unreadable_path_like`]) or held by a path param, a relative one too, each as a hidden library id
 /// (`loaded/<path>`) with `loaded/<file name>` shown. A param is a path param as the command it is
 /// for reads it ([`ParamsPlace`]: `engine.execute`'s `params`, a `command.batch` step's and a
-/// recorded step's), and a dialog field's `value` as its `field` names it ([`sent_name`]), so a web
+/// recorded step's), and a dialog field's `value` as its `field` names it ([`path_member`]), so a web
 /// link or an export's folder grouping is not one. A reply hides them as
 /// it hides a hidden library's path, with that file name also for a hidden library shown as
 /// `loaded/<file name> (2)`, so that it reads the same whether or not a library was loaded from one
@@ -444,11 +444,28 @@ fn sent_paths(v: &Value, out: &mut Vec<(String, String)>) {
     collect_sent_paths(v, ParamsPlace::top(None), false, out);
 }
 
-/// The param key that tells what member `key` of `fields`, an object a request sent, holds: `key`, or
-/// for the `value` of a dialog field (`{field, value}`, `ui.dialog.set`) the name of that field.
-fn sent_name<'a>(fields: &'a serde_json::Map<String, Value>, key: &'a str) -> &'a str {
-    if key == "value" { fields.get("field").and_then(Value::as_str).unwrap_or(key) } else { key }
+/// The place of member `key`, holding `v`, of an object at `place`, and whether it names a file or a folder
+/// there ([`ParamsPlace::member`]). `field` is the object's `field` string: the `value` of a dialog field
+/// (`{field, value}`, `ui.dialog.set`) is read as the param that field names. Where keys are names
+/// ([`ParamsPlace::holds_names`]: external references in `xrefPaths`, a data set's variables), `field`
+/// and `value` are names as any other key is. A URL names no file where one
+/// is taken as well as a file ([`ParamsPlace::takes_web_link`]), the JavaScript Files dialog's `file` too.
+/// A dialog field of [`DIALOG_PATHS`] and a folder preference's
+/// ([`vectorcraft_engine::cmd::prefscmds::names_a_folder`]) name a file or a folder too.
+fn path_member(place: ParamsPlace, field: Option<&str>, key: &str, v: &Value, carried: Option<ParamsPlace>) -> (ParamsPlace, bool) {
+    let field = field.filter(|_| key == "value" && !place.holds_names());
+    let (below, location) = place.member(field.unwrap_or(key), carried);
+    let takes_link = place.takes_web_link(key) || field == Some("file");
+    let link = takes_link && v.as_str().is_some_and(vectorcraft_engine::cmd::links::is_url);
+    let folder_pref = |f: &str| v.as_str().is_some_and(|v| vectorcraft_engine::cmd::prefscmds::names_a_folder(f, v));
+    let dialog_path = field.is_some_and(|f| DIALOG_PATHS.contains(&f) || folder_pref(f));
+    (below, dialog_path || (location.is_some() && !link))
 }
+
+/// The dialog fields that name files or a folder and are no command's param: the cutter connection's file
+/// or device, the folder searched for missing links or fonts, the files picked for them, an effect's
+/// texture file and the Print dialog's PPD file.
+const DIALOG_PATHS: [&str; 6] = ["chosen", "devicePath", "picks", "ppd.path", "searchFolder", "texturePath"];
 
 /// [`sent_paths`] on `v`, found at `place`, which a path param holds when `path_param` is set.
 fn collect_sent_paths(v: &Value, place: ParamsPlace, path_param: bool, out: &mut Vec<(String, String)>) {
@@ -481,13 +498,11 @@ fn collect_sent_paths(v: &Value, place: ParamsPlace, path_param: bool, out: &mut
         }
         Value::Object(fields) => {
             let carried = ParamsPlace::carried(fields);
+            let field = fields.get("field").and_then(Value::as_str);
             for (key, item) in fields {
                 add(key, false, out);
-                let (below, location) = place.member(sent_name(fields, key), carried);
-                // A URL is no path where one is taken as well as a file: the JavaScript Files dialog's `file` too.
-                let takes_link = place.takes_web_link(key) || (key == "value" && sent_name(fields, key) == "file");
-                let link = takes_link && item.as_str().is_some_and(vectorcraft_engine::cmd::links::is_url);
-                collect_sent_paths(item, below, location.is_some() && !link, out);
+                let (below, names_file) = path_member(place, field, key, item, carried);
+                collect_sent_paths(item, below, names_file, out);
             }
         }
         _ => {}
@@ -1115,25 +1130,27 @@ fn leave_out_unreadable_pref_steps(command: &str, params: &mut serde_json::Map<S
 /// Takes out of a recorded step's params at `place`, at any depth (the commands of a `command.batch`
 /// step), the paths the request may not read: the value of a path param as the command reads it
 /// ([`ParamsPlace`]: `path`, `file`, `diffPath`, `destinationFolder` and the like, but not a key that
-/// names part of the document in that command), each path of a list under such a param, and under
-/// any other param, as a key too, a string written as a path ([`unreadable_path_like`]). A web link,
-/// a choice or a switch whose name ends like a path param's (`alignToPath`, `linksFolder`) stays, and
-/// so does an empty or blank value, which names no path.
+/// names part of the document in that command), a dialog field's `value` as its `field` names it
+/// ([`path_member`]), each path of a list under such a param, and under any other param, as a key too,
+/// a string written as a path ([`unreadable_path_like`]). A web link where one is taken, a choice or a
+/// switch whose name ends like a path param's (`alignToPath`, `linksFolder`) stays, and so does an empty
+/// or blank value, which names no path.
 fn leave_out_unreadable_params(params: &mut serde_json::Map<String, Value>, place: ParamsPlace) {
     let shown = |p: &str| p.trim().is_empty() || readable_value(p);
     let carried = ParamsPlace::carried(params);
+    let field = params.get("field").and_then(Value::as_str).map(str::to_owned);
     params.retain(|key, v| {
         !unreadable_path_like(key)
             && match v.as_str() {
-                Some(p) => !unreadable_path_like(p) && !(place.member(key, carried).1.is_some() && !shown(p)),
+                Some(p) => !unreadable_path_like(p) && !(path_member(place, field.as_deref(), key, v, carried).1 && !shown(p)),
                 None => true,
             }
     });
     let carried = ParamsPlace::carried(params);
     for (key, v) in params.iter_mut() {
-        let (below, location) = place.member(key, carried);
+        let (below, names_file) = path_member(place, field.as_deref(), key, v, carried);
         if let Value::Array(paths) = v
-            && location.is_some()
+            && names_file
         {
             paths.retain(|p| p.as_str().is_none_or(shown));
         }
