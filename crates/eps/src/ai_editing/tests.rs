@@ -3091,41 +3091,191 @@ fn objects_after_a_group_keep_their_transparency() {
 }
 
 #[test]
-fn transparency_of_single_fills_and_layer_masks_is_reported_left_out() {
+fn opacity_masks_on_layers_are_reported_left_out() {
     let mut doc = Document::new(200.0, 100.0);
     let layer = doc.layers[0].id;
-    let mut fill = FillLayer::new(solid(Color::BLACK));
-    fill.opacity = 0.5;
-    let n = Node::path(
-        doc.alloc_id(),
-        shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)),
-        Appearance { items: vec![AppearanceItem::Fill(fill)], ..Appearance::default() },
-    );
+    let n = square(&mut doc, Rect::new(0.0, 0.0, 10.0, 10.0), Color::BLACK);
     doc.insert(Some(layer), usize::MAX, n).unwrap();
     let art = square(&mut doc, Rect::new(0.0, 0.0, 10.0, 10.0), Color::gray(0.5));
     Arc::make_mut(&mut doc.layers[0]).extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
     let out = export_ai_editing(&doc, &opts()).unwrap();
-    for w in [writer::ITEM_TRANSPARENCY, writer::LAYER_MASKS] {
-        assert!(out.warnings.iter().any(|x| x == w), "{w}: {:?}", out.warnings);
-    }
+    assert!(out.warnings.iter().any(|x| x == writer::LAYER_MASKS), "{:?}", out.warnings);
     // A disabled one too.
     if let Some(m) = Arc::make_mut(&mut doc.layers[0]).extras_mut().mask.as_mut() {
         m.disabled = true;
     }
     let out = export_ai_editing(&doc, &opts()).unwrap();
     assert!(out.warnings.iter().any(|x| x == writer::LAYER_MASKS), "{:?}", out.warnings);
-    // A clipping path's fill of its own opacity.
-    let mut doc = Document::new(200.0, 100.0);
-    let layer = doc.layers[0].id;
-    let mut clip = clipping(&mut doc, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)));
-    let mut fill = FillLayer::new(solid(Color::BLACK));
-    fill.opacity = 0.5;
-    clip.appearance = Appearance { items: vec![AppearanceItem::Fill(fill)], ..Appearance::default() }.into();
-    let inside = square(&mut doc, Rect::new(0.0, 0.0, 20.0, 20.0), Color::gray(0.5));
-    let g = group(&mut doc, vec![clip, inside], true);
-    doc.insert(Some(layer), usize::MAX, g).unwrap();
-    let out = export_ai_editing(&doc, &opts()).unwrap();
-    assert!(out.warnings.iter().any(|x| x == writer::ITEM_TRANSPARENCY), "{:?}", out.warnings);
+}
+
+/// A fill of `paint` at `opacity` in `blend`.
+fn clear_fill(paint: Paint, opacity: f32, blend: BlendMode) -> AppearanceItem {
+    AppearanceItem::Fill(FillLayer { opacity, blend, ..FillLayer::new(paint) })
+}
+
+/// A 2 pt stroke of `paint` at `opacity` in `blend`.
+fn clear_stroke(paint: Paint, opacity: f32, blend: BlendMode) -> AppearanceItem {
+    AppearanceItem::Stroke(StrokeLayer { opacity, blend, ..StrokeLayer::new(paint, 2.0) })
+}
+
+/// A path and a compound path reopen as one object whose fills and strokes have their own opacity
+/// and blending mode, with the object's own transparency and effects: a single fill, a single
+/// stroke, a fill and a stroke of which one or both are translucent, two fills, a hidden translucent
+/// fill, a gradient fill, and a fill under a drop shadow.
+#[test]
+fn fills_and_strokes_keep_their_opacity_and_blending_mode() {
+    let red = || solid(Color::rgb(1.0, 0.0, 0.0));
+    let black = || solid(Color::BLACK);
+    let graded = gradient_paint(sunset(), None, None);
+    let with = |items: Vec<AppearanceItem>| Appearance { items, ..Appearance::default() };
+    let opaque_stroke = || clear_stroke(black(), 1.0, BlendMode::Normal);
+    let mut hidden = clear_fill(black(), 0.5, BlendMode::Multiply);
+    if let AppearanceItem::Fill(f) = &mut hidden {
+        f.visible = false;
+    }
+    let cases = [
+        ("a fill", with(vec![clear_fill(red(), 0.5, BlendMode::Normal)])),
+        ("a stroke in Multiply", with(vec![clear_stroke(red(), 1.0, BlendMode::Multiply)])),
+        ("a fill under an opaque stroke", with(vec![clear_fill(red(), 0.25, BlendMode::Screen), opaque_stroke()])),
+        ("a stroke over an opaque fill", with(vec![clear_fill(red(), 1.0, BlendMode::Normal), clear_stroke(black(), 0.75, BlendMode::Overlay)])),
+        ("both", with(vec![clear_fill(red(), 0.5, BlendMode::Darken), clear_stroke(black(), 0.3, BlendMode::Normal)])),
+        ("two fills", with(vec![clear_fill(red(), 1.0, BlendMode::Normal), clear_fill(black(), 0.5, BlendMode::Hue)])),
+        ("a hidden fill", with(vec![clear_fill(red(), 1.0, BlendMode::Normal), hidden])),
+        ("a gradient fill", with(vec![clear_fill(graded, 0.5, BlendMode::Multiply), opaque_stroke()])),
+        ("a fill under a shadow", Appearance { effects: vec![drop_shadow()], ..with(vec![clear_fill(red(), 0.5, BlendMode::Multiply)]) }),
+    ];
+    for (what, ap) in cases {
+        for compound in [false, true] {
+            let (n, warnings, p) = read_one(|doc| {
+                let mut n = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 50.0, 40.0)), ap.clone());
+                if compound {
+                    n = ring(doc, ap.clone());
+                    if let NodeKind::Compound { rule, .. } = &mut n.kind {
+                        *rule = FillRule::NonZero;
+                    }
+                }
+                see_through(n, 0.8, BlendMode::Lighten)
+            });
+            let what = format!("{what}, compound: {compound}");
+            assert_eq!(warnings, Vec::<String>::new(), "{what}");
+            assert!(p.contains("%AI9_BeginArtStyles"), "{what}: {p}");
+            assert_eq!(matches!(n.kind, NodeKind::Compound { .. }), compound, "{what}: {n:?}");
+            assert_eq!(matches!(n.kind, NodeKind::Path { .. }), !compound, "{what}: {n:?}");
+            assert!((n.opacity - 0.8).abs() < 1e-3 && n.blend == BlendMode::Lighten, "{what}: {} {:?}", n.opacity, n.blend);
+            assert!(writer::same_appearance(&unplaced(&n.appearance), &unplaced(&ap)), "{what}:\n  got  {:?}\n  want {ap:?}", n.appearance);
+        }
+    }
+}
+
+/// An object that no art style holds is written as a path for each fill and stroke, each with its
+/// opacity and blending mode: a single one has them on its path, in a group when the object has
+/// transparency of its own, and several are a group.
+#[test]
+fn drawn_looks_keep_the_opacity_and_blending_mode_of_fills_and_strokes() {
+    let read = |items: Vec<AppearanceItem>, opacity: f32| {
+        let (n, warnings, p) = read_one(|doc| {
+            let tile = square(doc, Rect::new(0.0, 0.0, 5.0, 5.0), Color::BLACK);
+            let tile_box = Rect::new(0.0, 0.0, 10.0, 10.0);
+            doc.patterns.push(vectorcraft_doc::PatternDef { tile: tile_box, ..vectorcraft_doc::PatternDef::new("Squares", vec![Arc::new(tile)]) });
+            let n = painted(doc, shapes::rectangle(Rect::new(10.0, 10.0, 50.0, 40.0)), items);
+            see_through(n, opacity, BlendMode::Normal)
+        });
+        assert!(!p.contains("1 (Anon"), "{warnings:?}\n{p}");
+        n
+    };
+    let pattern = || Paint::Pattern { pattern: "Squares".into(), xf: Affine::IDENTITY };
+    let state = |n: &Node| (r3(f64::from(n.opacity)), n.blend);
+    let fill = || clear_fill(pattern(), 0.5, BlendMode::Multiply);
+    let n = read(vec![fill()], 1.0);
+    assert!(matches!(n.kind, NodeKind::Path { .. }), "{n:?}");
+    assert_eq!(state(&n), (r3(0.5), BlendMode::Multiply));
+    let n = read(vec![fill()], 0.8);
+    let NodeKind::Group { children, clip: false } = &n.kind else { panic!("{n:?}") };
+    assert_eq!(state(&n), (r3(0.8), BlendMode::Normal));
+    assert_eq!(children.iter().map(|c| state(c)).collect::<Vec<_>>(), [(r3(0.5), BlendMode::Multiply)]);
+    let n = read(vec![fill(), clear_stroke(solid(Color::BLACK), 0.25, BlendMode::Normal)], 1.0);
+    let NodeKind::Group { children, clip: false } = &n.kind else { panic!("{n:?}") };
+    // In a knockout group the stroke doesn't knock out the fill below it.
+    assert_eq!(n.knockout, vectorcraft_doc::Knockout::Off);
+    assert_eq!(state(&n), (r3(1.0), BlendMode::Normal));
+    assert_eq!(children.iter().map(|c| state(c)).collect::<Vec<_>>(), [(r3(0.5), BlendMode::Multiply), (r3(0.25), BlendMode::Normal)]);
+}
+
+/// A clipping path's fill and stroke with an opacity or a blending mode of their own are paths of
+/// their own that have it, the fill under the clipped art and the stroke over it.
+#[test]
+fn a_clipping_paths_fill_and_stroke_keep_their_opacity_and_blending_mode() {
+    let (n, warnings, _) = read_one(|doc| {
+        let mut clip = clipping(doc, shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0)));
+        let items = vec![clear_fill(solid(Color::BLACK), 0.5, BlendMode::Normal), clear_stroke(solid(Color::BLACK), 0.75, BlendMode::Multiply)];
+        clip.appearance = Appearance { items, ..Appearance::default() }.into();
+        let inside = square(doc, Rect::new(0.0, 0.0, 40.0, 20.0), Color::gray(0.5));
+        group(doc, vec![clip, inside], true)
+    });
+    assert_eq!(warnings, [writer::CLIP_PAINT]);
+    let NodeKind::Group { children, clip: true } = &n.kind else { panic!("{n:?}") };
+    assert!(matches!(children[0].kind, NodeKind::Path { clipping: true, .. }), "{children:?}");
+    let states: Vec<_> = children[1..].iter().map(|c| (r3(f64::from(c.opacity)), c.blend)).collect();
+    assert_eq!(states, [(r3(0.5), BlendMode::Normal), (r3(1.0), BlendMode::Normal), (r3(0.75), BlendMode::Multiply)]);
+}
+
+/// A clipping path with a half opaque fill alone, and an opacity mask, keeps both on the clipping
+/// path.
+#[test]
+fn a_masked_clipping_path_keeps_a_half_opaque_fill() {
+    let (n, warnings, _) = read_one(|doc| {
+        let mut clip = clipping(doc, shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0)));
+        clip.appearance = Appearance { items: vec![clear_fill(solid(Color::BLACK), 0.5, BlendMode::Multiply)], ..Appearance::default() }.into();
+        let art = square(doc, Rect::new(10.0, 10.0, 20.0, 30.0), Color::gray(0.5));
+        clip.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+        let inside = square(doc, Rect::new(0.0, 0.0, 40.0, 20.0), Color::gray(0.5));
+        group(doc, vec![clip, inside], true)
+    });
+    assert_eq!(warnings, Vec::<String>::new());
+    let NodeKind::Group { children, clip: true } = &n.kind else { panic!("{n:?}") };
+    assert_eq!(children.len(), 2, "{children:?}");
+    assert!((children[0].opacity - 0.5).abs() < 1e-3 && children[0].blend == BlendMode::Multiply, "{:?}", children[0]);
+    assert!(children[0].appearance.fill().is_some_and(|f| !f.paint.is_none()), "{:?}", children[0]);
+    assert!(children[0].extras().mask.is_some(), "{:?}", children[0]);
+}
+
+/// A group merged by Pathfinder › Add takes the paint of one object: with a member of a half opaque
+/// fill and a stroke, which are two objects in the data, it is written as its drawn look.
+#[test]
+fn a_merged_group_with_a_half_opaque_fill_and_a_stroke_is_its_drawn_look() {
+    for (opacity, live) in [(1.0, true), (0.5, false)] {
+        let (_, _, p) = read_one(|doc| {
+            let a = square(doc, Rect::new(10.0, 10.0, 50.0, 50.0), Color::gray(0.5));
+            let items = vec![
+                clear_fill(solid(Color::rgb(1.0, 0.0, 0.0)), opacity, BlendMode::Normal),
+                clear_stroke(solid(Color::BLACK), 1.0, BlendMode::Normal),
+            ];
+            let b = painted(doc, shapes::rectangle(Rect::new(30.0, 30.0, 70.0, 70.0)), items);
+            let mut g = group(doc, vec![a, b], false);
+            g.appearance = Appearance { effects: vec![fx("pathfinder.add", serde_json::json!({}))], ..Appearance::default() }.into();
+            g
+        });
+        assert_eq!(p.contains("1 (Anon"), live, "{opacity}: {p}");
+    }
+}
+
+/// An instance of a dynamic symbol that changes a part with a fill or stroke of its own transparency
+/// is written as its art: the part's data is several objects, or one whose transparency is the fill's.
+#[test]
+fn a_dynamic_instance_that_changes_a_translucent_part_is_written_as_its_art() {
+    let red = solid(Color::rgb(1.0, 0.0, 0.0));
+    let half = || clear_fill(solid(LEAF), 0.5, BlendMode::Normal);
+    for items in [vec![half()], vec![half(), clear_stroke(solid(Color::BLACK), 1.0, BlendMode::Normal)]] {
+        let doc = dynamic_instance_doc(
+            |doc| painted(doc, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), items),
+            vec![vectorcraft_doc::SymbolOverride { fill: Some(red.clone()), ..Default::default() }],
+        );
+        let (fills, opacities) = dynamic_instance_as_art(&doc);
+        let fills: Vec<_> = fills.iter().filter(|f| !f.is_none()).collect();
+        assert_eq!(fills.len(), 1, "{fills:?}");
+        assert_ne!(*fills[0], solid(LEAF), "the part keeps its changed fill");
+        assert!(opacities.iter().any(|o| (o - 0.5).abs() < 1e-3), "{opacities:?}");
+    }
 }
 
 // ---------- gradients and patterns ----------
@@ -9631,10 +9781,10 @@ fn appearances_the_reader_wouldnt_read_are_their_drawn_look() {
     let mut doc = Document::new(200.0, 100.0);
     let layer = doc.layers[0].id;
     let shadow = fx("stylize.dropShadow", serde_json::json!({}));
-    // Two fills and an effect: the reader keeps such an object's drawn look.
+    // Two opaque fills and an effect are written as the drawn look.
     let mut two = styled_rect(&mut doc, "Two fills", Rect::new(10.0, 10.0, 40.0, 40.0), solid(Color::BLACK), Paint::None, vec![shadow.clone()]);
     let mut ap = (*two.appearance).clone();
-    ap.items.push(AppearanceItem::Fill(FillLayer { opacity: 0.5, ..FillLayer::new(solid(Color::WHITE)) }));
+    ap.items.push(AppearanceItem::Fill(FillLayer::new(solid(Color::WHITE))));
     two.appearance = ap.into();
     doc.insert(Some(layer), usize::MAX, two).unwrap();
     // A warp on a path: the reader keeps a path's drawn look for it.
@@ -10827,10 +10977,9 @@ fn a_drawn_looks_strokes_warn_only_where_its_style_leaves_them_out() {
 
 /// A path linked to a graphic style with a drop shadow and a stroke with a width profile is written
 /// with that style, which holds the profile, and doesn't warn; it reads back linked, with its
-/// profile. A linked path whose fill is half opaque in Screen mode isn't written with its style, which
-/// the reader reads on no object, and warns that the fill's transparency is left out.
+/// profile, and with its fill's opacity and blending mode when the fill is half opaque in Screen mode.
 #[test]
-fn a_linked_paths_drawn_look_warns_only_for_what_its_style_leaves_out() {
+fn a_linked_path_keeps_what_its_style_holds() {
     let profile = vectorcraft_doc::WidthProfile { points: vec![(0.0, 1.0, 0.5), (0.5, 0.25, 0.75), (1.0, 0.0, 1.0)] };
     let linked = |doc: &mut Document, fill: FillLayer| {
         let mut stroke = StrokeLayer::new(black_fill(), 4.0);
@@ -10847,19 +10996,16 @@ fn a_linked_paths_drawn_look_warns_only_for_what_its_style_leaves_out() {
         n.extras_mut().graphic_style = Some(7);
         n
     };
-    let (n, warnings, p) = read_one(|doc| linked(doc, FillLayer::new(solid(Color::rgb(0.2, 0.2, 0.9)))));
-    assert!(p.contains("1 (Linked) XW"), "{warnings:?}");
-    assert!(!warnings.iter().any(|w| w == writer::STROKES), "{warnings:?}");
-    assert!(n.extras().graphic_style.is_some(), "{n:?}");
-    assert_eq!(n.appearance.stroke().and_then(|s| s.profile.clone()), Some(profile.clone()));
-    let (_, warnings, p) = read_one(|doc| {
-        let mut fill = FillLayer::new(solid(Color::rgb(0.2, 0.2, 0.9)));
-        fill.opacity = 0.5;
-        fill.blend = BlendMode::Screen;
-        linked(doc, fill)
-    });
-    assert!(!p.contains("1 (Linked) XW"), "{p}");
-    assert!(warnings.iter().any(|w| w == writer::ITEM_TRANSPARENCY), "{warnings:?}");
+    for (opacity, blend) in [(1.0, BlendMode::Normal), (0.5, BlendMode::Screen)] {
+        let fill = FillLayer { opacity, blend, ..FillLayer::new(solid(Color::rgb(0.2, 0.2, 0.9))) };
+        let (n, warnings, p) = read_one(|doc| linked(doc, fill));
+        assert!(p.contains("1 (Linked) XW"), "{warnings:?}");
+        assert!(!warnings.iter().any(|w| w == writer::STROKES || w == writer::STYLE_LINKS), "{warnings:?}");
+        assert!(n.extras().graphic_style.is_some(), "{n:?}");
+        assert_eq!(n.appearance.stroke().and_then(|s| s.profile.clone()), Some(profile.clone()));
+        assert_eq!(n.appearance.fill().map(|f| (f.opacity, f.blend)), Some((opacity, blend)));
+        assert_eq!(n.appearance.effects.len(), 1);
+    }
 }
 
 /// Each effect a graphic style can hold, in a style of its own, reads back with its settings, whatever
@@ -11670,17 +11816,6 @@ fn appearances_written_as_their_drawn_look() {
                 let stops = vec![GradientStop::new(0.0, Color::WHITE), GradientStop::new(1.0, Color::BLACK)];
                 let graded = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
                 styled_rect(doc, "G", Rect::new(10.0, 10.0, 50.0, 40.0), Paint::None, graded, vec![drop_shadow()])
-            }),
-        ),
-        (
-            "a fill with an opacity of its own",
-            Box::new(|doc| {
-                let ap = Appearance {
-                    items: vec![AppearanceItem::Fill(FillLayer { opacity: 0.5, ..FillLayer::new(black_fill()) })],
-                    effects: vec![drop_shadow()],
-                    contents_index: None,
-                };
-                Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 50.0, 40.0)), ap)
             }),
         ),
         (
@@ -15921,7 +16056,24 @@ fn area_type_wrapped_by_plain_objects_stays_type() {
         ring.appearance = Appearance::basic(solid(Color::gray(0.5)), Paint::None, 0.0).into();
         ring
     }
-    let cases: [(&str, Make); 6] = [
+    fn half(mut n: Node) -> Node {
+        n.appearance.fill_mut().unwrap().opacity = 0.5;
+        n
+    }
+    let cases: [(&str, Make); 9] = [
+        ("a path whose half opaque fill is hidden", |doc| {
+            let mut n = half(square(doc, Rect::new(100.0, 40.0, 160.0, 120.0), Color::gray(0.5)));
+            n.appearance.fill_mut().unwrap().visible = false;
+            vec![wrapped(n, 4.0, false)]
+        }),
+        ("a path with a half opaque fill", |doc| {
+            vec![wrapped(half(square(doc, Rect::new(100.0, 40.0, 160.0, 120.0), Color::gray(0.5))), 4.0, false)]
+        }),
+        ("a group of a path with a half opaque fill and another path", |doc| {
+            let a = half(square(doc, Rect::new(40.0, 40.0, 80.0, 80.0), Color::gray(0.5)));
+            let b = square(doc, Rect::new(200.0, 100.0, 240.0, 140.0), Color::gray(0.5));
+            vec![wrapped(group(doc, vec![a, b], false), 4.0, false)]
+        }),
         ("a path, a negative offset, Invert Wrap", |doc| {
             vec![wrapped(square(doc, Rect::new(100.0, 40.0, 160.0, 120.0), Color::gray(0.5)), -4.25, true)]
         }),
@@ -15981,11 +16133,19 @@ fn area_type_wrapped_by_plain_objects_stays_type() {
 /// Area type stays outlines when a wrap object above it is not written as itself, or its shapes
 /// are not the ones the objects above it give it: an object with an effect, a blend, a symbol
 /// instance, a path with a gradient, a compound path with a hidden member, a group holding type,
-/// a compound path of one subpath (read back as a path), an offset past 1000 pt, a clipping group, and shapes of an object that has moved since.
+/// a compound path of one subpath (read back as a path), an offset past 1000 pt, a clipping group, a
+/// path whose half opaque fill and stroke are written as a group of two, and shapes of an object that has moved since.
 #[test]
 fn area_type_wrapped_by_other_objects_stays_outlines() {
     type Make = fn(&mut Document) -> Vec<Node>;
-    let cases: [(&str, Make); 10] = [
+    let cases: [(&str, Make); 11] = [
+        ("a half opaque fill under a stroke that defines a knockout shape", |doc| {
+            let mut ap = Appearance::basic(solid(Color::gray(0.5)), solid(Color::BLACK), 2.0);
+            ap.fill_mut().unwrap().opacity = 0.5;
+            let mut n = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(100.0, 40.0, 160.0, 120.0)), ap);
+            n.knockout_shape = true;
+            vec![wrapped(n, 4.0, false)]
+        }),
         ("an effect", |doc| {
             let n = styled_rect(doc, "Shadowed", Rect::new(100.0, 40.0, 160.0, 120.0), solid(Color::gray(0.5)), Paint::None, vec![drop_shadow()]);
             vec![wrapped(n, 4.0, false)]

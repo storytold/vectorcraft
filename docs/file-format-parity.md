@@ -267,10 +267,18 @@ private editing data. VectorCraft:
   or across a stroke and gradients without stops, with more than 256 stops or without extent as their average
   color, each with a warning. Gradients that dither are written without dither's noise, Perceptual gradients and
   gradients mixed around the hue wheel as classic gradients of the stops on their curve in process colors (at most
-  256), and gradient stops linked to global process colors as their colors, each with a warning. The opacity
-  and blending mode of single fills and strokes, opacity masks on layers, the placement of pattern swatches that
+  256), and gradient stops linked to global process colors as their colors, each with a warning. Opacity masks on
+  layers, the placement of pattern swatches that
   move, turn or scale their pattern, and the effects of objects written without an art style, other than geometry
-  effects, are left out.
+  effects, are left out. A path or compound path keeps the opacity and blending mode of each of its fills and strokes in
+  an art style when they are solid colors, or solid colors and one gradient fill that is shown, without brushes or
+  effects of their own, filled by the non-zero rule and with object effects that leave its outline in place. Other
+  paths, those in symbols and pattern tiles, those that define a knockout shape, clipping paths, those on a large
+  canvas, and an object with one shown fill or stroke that type wraps around are written with a path for each fill and
+  stroke that has its opacity and blending mode. Area type that wraps around an object with both a shown fill and a
+  shown stroke, one of which has an opacity or a blending mode of its own, is written as outlines. A dynamic symbol's
+  instance that changes such a part is written as its art, and a group with a Pathfinder effect and such a member as
+  its drawn look.
   The editing copy also holds the document's variables, data sets, the data set shown and the variables' lock as
   the variable library the reader reads, with the objects bound to visibility variables, the type bound to text
   variables and the linked images bound to image variables. Bindings to layers, to type written as outlines and to

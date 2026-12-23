@@ -132,6 +132,14 @@ fn changes_kept(art: &Node, overrides: &[vectorcraft_doc::SymbolOverride], omiss
             }
             n = c;
         }
+        // A part written as several objects is a group, which takes no change of its fill or
+        // stroke; a single fill's or stroke's own transparency is the part's, which a change sets.
+        if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
+            && !o.is_empty()
+            && (super::splits(n) || super::visible_items(n).iter().any(|i| super::translucent(i)))
+        {
+            return None;
+        }
     }
     Some(json)
 }

@@ -426,7 +426,10 @@ fn plain_wrap_art(n: &Node, styled: &HashMap<NodeId, Arc<Node>>) -> bool {
         [] => true,
         [AppearanceItem::Fill(f)] => solid(&f.paint),
         [AppearanceItem::Stroke(s)] => solid(&s.paint) && crate::ai_ops::plain_stroke(s),
-        [AppearanceItem::Fill(f), AppearanceItem::Stroke(s)] => solid(&f.paint) && solid(&s.paint) && crate::ai_ops::plain_stroke(s),
+        // A fill and a stroke of their own transparency are two objects.
+        items @ [AppearanceItem::Fill(f), AppearanceItem::Stroke(s)] => {
+            !items.iter().any(|i| super::translucent(i)) && solid(&f.paint) && solid(&s.paint) && crate::ai_ops::plain_stroke(s)
+        }
         _ => false,
     };
     let whole = |p: &PathData| p.subpaths.iter().all(|sp| sp.anchors.len() >= 2);

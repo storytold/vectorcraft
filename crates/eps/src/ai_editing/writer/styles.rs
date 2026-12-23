@@ -49,7 +49,7 @@ pub(in crate::ai_editing) fn style_links(doc: &Document) -> usize {
 /// The objects of `doc`'s layers and of their opacity masks' art that may be written with an art
 /// style ([`Writer::styled_object`]), by id (a mask's art root shown, as [`Writer::mask`] writes
 /// it): paths and compound paths with points and groups, with live effects, linked to a graphic
-/// style or (paths and compound paths) with a solid paint stack or a brush on a stroke, and images with one Warp
+/// style or (paths and compound paths) with a paint stack ([`paint_stack`]) or a brush on a stroke, and images with one Warp
 /// ([`warped_image`]), without Opacity & Mask Define
 /// Knockout Shape (the reader takes an object's transparency
 /// from its look, which doesn't carry it). A group's members are paths, compound paths or such
@@ -75,9 +75,11 @@ pub(in crate::ai_editing) fn styled_definitions(doc: &Document) -> (HashMap<Stri
 /// The objects of `nodes` that may be written with an art style ([`styled_objects`]): with `own`,
 /// `nodes` and their members as well as their opacity masks' art, else their masks' art only.
 fn styled_in(nodes: &[Arc<Node>], own: bool) -> StyledMap {
-    fn walk(nodes: &[Arc<Node>], own: bool, out: &mut StyledMap) {
+    // `wrapping`: `nodes` are in an object with text wrap options.
+    fn walk(nodes: &[Arc<Node>], own: bool, wrapping: bool, out: &mut StyledMap) {
         for n in nodes {
-            if own && candidate(n) {
+            let wrapping = wrapping || n.extras().wrap.is_some();
+            if own && candidate(n, wrapping) {
                 out.insert(n.id, n.clone());
             }
             if let Some(m) = n.extras().mask.as_ref() {
@@ -85,7 +87,7 @@ fn styled_in(nodes: &[Arc<Node>], own: bool) -> StyledMap {
                 if !art.visible {
                     Arc::make_mut(&mut art).visible = true;
                 }
-                walk(std::slice::from_ref(&art), true, out);
+                walk(std::slice::from_ref(&art), true, false, out);
             }
             // A group's members are written with a style of their own only when the group is written
             // without one. Baking a container with effects of its own changes its members, which
@@ -93,12 +95,12 @@ fn styled_in(nodes: &[Arc<Node>], own: bool) -> StyledMap {
             if let NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } = &n.kind
                 && !bakes_members(n)
             {
-                walk(children, own, out);
+                walk(children, own, wrapping, out);
             }
         }
     }
     let mut out = HashMap::new();
-    walk(nodes, own, &mut out);
+    walk(nodes, own, false, &mut out);
     out
 }
 
@@ -111,10 +113,24 @@ fn bakes_members(n: &Node) -> bool {
     vectorcraft_effects::needs_bake(&own)
 }
 
-/// Whether `n` may be written with an art style ([`styled_objects`]).
-fn candidate(n: &Node) -> bool {
+/// Is a path or compound path of `m` (or `m` itself) written as several objects ([`super::splits`]),
+/// of which a Pathfinder effect takes the paint of one?
+fn splits_within(m: &Node) -> bool {
+    match &m.kind {
+        NodeKind::Group { children, .. } => children.iter().any(|c| splits_within(c)),
+        _ => super::splits(m),
+    }
+}
+
+/// Whether `n` may be written with an art style ([`styled_objects`]). `wrapping`: it has text wrap
+/// options, or is in an object with them. Area type stays type only around objects without an art
+/// style ([`super::wraps_held`]), so such an object that shows one fill or stroke at most has no
+/// style for its fills' and strokes' own transparency, which its one path holds.
+fn candidate(n: &Node, wrapping: bool) -> bool {
     let brushed = brushed(n) && matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
-    let styled = !n.appearance.effects.is_empty() || n.extras().graphic_style.is_some() || brushed || solid_paint_stack(n);
+    let one_path = || super::visible_items(n).len() <= 1 && n.appearance.items.iter().any(|i| !i.paint().is_none() && super::translucent(i));
+    let stack = paint_stack(n) && !(wrapping && one_path());
+    let styled = !n.appearance.effects.is_empty() || n.extras().graphic_style.is_some() || brushed || stack;
     if !styled || n.knockout_shape {
         return false;
     }
@@ -143,23 +159,28 @@ fn brushed(n: &Node) -> bool {
     n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some() && !s.paint.is_none()))
 }
 
-/// Multiple solid fills or strokes on one outline can be written as an editable art style.
-fn solid_paint_stack(n: &Node) -> bool {
-    if !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) || !n.appearance.effects.is_empty() {
+/// Are the fills and strokes of path or compound path `n` a stack that an art style holds and the
+/// reader reads placed on the outline ([`crate::import::read_parsed_style`]'s `stacked`): without
+/// brushes or effects of their own, either several solid fills or strokes on an object without live
+/// effects, or fills and strokes some of which have an opacity or a blending mode of their own? A
+/// gradient fill among the latter is shown, as the reader places it where the drawn look has it.
+fn paint_stack(n: &Node) -> bool {
+    if !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
         return false;
     }
-    let (mut fills, mut strokes) = (0, 0);
-    for item in n.appearance.items.iter().filter(|i| !i.paint().is_none()) {
-        if !matches!(item.paint(), Paint::Solid { .. }) || item.opacity() < 1.0 || item.blend() != BlendMode::Normal || !item.effects().is_empty() {
-            return false;
-        }
-        match item {
-            AppearanceItem::Fill(_) => fills += 1,
-            AppearanceItem::Stroke(stroke) if stroke.brush.is_none() => strokes += 1,
-            AppearanceItem::Stroke(_) => return false,
-        }
-    }
-    fills > 1 || strokes > 1
+    let items: Vec<&AppearanceItem> = n.appearance.items.iter().filter(|i| !i.paint().is_none()).collect();
+    let own = items.iter().any(|i| super::translucent(i));
+    let held = |i: &AppearanceItem| {
+        let paint = match i.paint() {
+            Paint::Solid { .. } => true,
+            Paint::Gradient(_) => own && i.is_fill() && i.visible(),
+            Paint::Pattern { .. } | Paint::None => false,
+        };
+        paint && i.effects().is_empty() && !matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some())
+    };
+    let fills = items.iter().filter(|i| i.is_fill()).count();
+    let several = fills > 1 || items.len() - fills > 1;
+    (own || several && n.appearance.effects.is_empty()) && items.iter().all(|i| held(i))
 }
 
 /// Does `path` write anything ([`Writer::plain_object`] skips subpaths without points)?
@@ -511,8 +532,7 @@ impl Writer<'_> {
         for e in item.effects() {
             s.push_str(&self.effect_filter(e)?);
         }
-        let opacity = if item.opacity().is_finite() { item.opacity().clamp(0.0, 1.0) } else { 1.0 };
-        blend_filter(s, Xy { blend: item.blend(), opacity, ..Xy::OPAQUE });
+        blend_filter(s, Xy::of_item(item).object());
         s.push_str(";\n /Part ,\n");
         Some(())
     }
@@ -823,9 +843,11 @@ impl Writer<'_> {
     pub(super) fn object_style(&mut self, n: &Node, orig: &Node) -> Option<String> {
         if let NodeKind::Group { children, .. } = &orig.kind
             && bakes_members(orig)
-            && !children.iter().all(|c| self.member_keeps_outline(c))
         {
-            return None;
+            let merged = orig.appearance.effects.iter().any(|e| e.visible && e.id.starts_with("pathfinder."));
+            if !children.iter().all(|c| self.member_keeps_outline(c) && !(merged && splits_within(c))) {
+                return None;
+            }
         }
         let doc = self.doc;
         if let Some(id) = orig.extras().graphic_style
@@ -838,8 +860,7 @@ impl Writer<'_> {
             return Some(name.clone());
         }
         let brushed = brushed(orig);
-        if (orig.appearance.effects.is_empty() && !brushed && !solid_paint_stack(orig)) || !(own_style_holds(&orig.appearance) || warped_image(orig))
-        {
+        if (orig.appearance.effects.is_empty() && !brushed && !paint_stack(orig)) || !(own_style_holds(&orig.appearance) || warped_image(orig)) {
             return None;
         }
         let graded = orig.appearance.items.iter().any(|i| matches!(i.paint(), Paint::Gradient(_)));
@@ -1065,13 +1086,12 @@ fn object_rule(n: &Node) -> FillRule {
 }
 
 /// Can appearance `ap` be written as a style of an object's own: fills and strokes that paint without
-/// transparency or effects of their own, and no Warp, Distort & Transform or Blur effect? Those
+/// effects of their own, and no Warp, Distort & Transform or Blur effect? Those
 /// are written only in the Graphic Styles panel's styles, apart from a Warp on an image
 /// ([`warped_image`]).
 fn own_style_holds(ap: &Appearance) -> bool {
-    let plain = |i: &AppearanceItem| i.opacity() >= 1.0 && i.blend() == BlendMode::Normal && i.effects().is_empty();
     let panel_only = |e: &Effect| ["warp.", "distort.", "blur."].iter().any(|p| e.id.starts_with(p));
-    ap.items.iter().filter(|i| !i.paint().is_none()).all(plain) && !ap.effects.iter().any(panel_only)
+    ap.items.iter().filter(|i| !i.paint().is_none()).all(|i| i.effects().is_empty()) && !ap.effects.iter().any(panel_only)
 }
 
 /// Does the reader read graphic style `g` from style text `text` as it is? It leaves out a graphic
@@ -1087,7 +1107,7 @@ fn panel_reads(g: &GraphicStyle, text: &str, parsed: &mut Parsed) -> bool {
 }
 
 /// Does the reader read object `n` written with style text `text` as it is: a path or compound
-/// path with a style it reads on any object or a solid paint stack, filled by the non-zero rule when the style fills it,
+/// path with a style it reads on any object or a paint stack ([`paint_stack`]), filled by the non-zero rule when the style fills it,
 /// or a group with no fills or strokes of its own, with effects that move the outline only where the
 /// reader reads them ([`crate::import::parsed_moves_with`]), or an image ([`warped_image`]) with a
 /// style of one Warp? The reader takes such an image's Warp where it draws as its drawn look.
@@ -1099,7 +1119,7 @@ fn object_reads(n: &Node, text: &str, parsed: &mut Parsed) -> bool {
     let group = matches!(n.kind, NodeKind::Group { .. });
     let image = matches!(n.kind, NodeKind::Image(_));
     if (image && !(read.image_warp && warped_image(n)))
-        || (!image && !(read.simple || read.stacked && solid_paint_stack(n)))
+        || (!image && !(read.simple || read.stacked && paint_stack(n)))
         || (group && !read.appearance.items.is_empty())
         || (!group && read.pathfinder)
         || !crate::import::parsed_moves_with(st, n)

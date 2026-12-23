@@ -82,8 +82,6 @@ pub(super) const LIVE: &str =
 pub(super) const DEEP_DISTORTED: &str = "images changed by Perspective Distort or Free Distort nested 8 deep in opacity masks, symbols, live objects and pattern tiles are written as the nearest parallelogram in the editing data for other apps";
 pub(super) const GRAPHS: &str = "graphs are written as their art, without their data or settings, in the editing data for other apps";
 pub(super) const STROKES: &str = "strokes a plain line can't draw (inside or outside the path, variable width, complex dash patterns, dots, dashes fitted to corners, gradients, patterns, arrowheads) are written as filled outlines, and brushed strokes as their brush's art, in the editing data for other apps";
-pub(super) const ITEM_TRANSPARENCY: &str =
-    "the opacity and blending modes of single fills and strokes are left out of the editing data for other apps";
 pub(super) const LAYER_MASKS: &str = "opacity masks on layers are left out of the editing data for other apps";
 pub(super) const DEEP_MASKS: &str =
     "opacity masks more than 8 deep in opacity masks, symbols, live objects and pattern tiles are left out of the editing data for other apps";
@@ -116,14 +114,34 @@ impl Xy {
 
     /// `n`'s transparency.
     fn of(n: &Node) -> Xy {
-        let opacity = if n.opacity.is_finite() { n.opacity.clamp(0.0, 1.0) } else { 1.0 };
-        Xy { blend: n.blend, opacity, isolate: n.isolate, knockout: n.knockout, shape: n.knockout_shape }
+        Xy { blend: n.blend, opacity: opacity(n.opacity), isolate: n.isolate, knockout: n.knockout, shape: n.knockout_shape }
+    }
+
+    /// Fill or stroke `i`'s own transparency.
+    fn of_item(i: &AppearanceItem) -> Xy {
+        Xy { blend: i.blend(), opacity: opacity(i.opacity()), ..Self::PLAIN }
+    }
+
+    /// Does a single object draw the same with and without this transparency (knockout is among
+    /// several)?
+    fn draws_plain(self) -> bool {
+        Xy { knockout: Knockout::Neutral, ..self } == Self::PLAIN
     }
 
     /// As a path's own: isolation and knockout are a group's.
     fn object(self) -> Xy {
         Xy { isolate: false, knockout: Knockout::Off, ..self }
     }
+}
+
+/// Opacity `v` as `Xy` holds it: 0 to 1, and 1 for a value that is not a number.
+fn opacity(v: f32) -> f32 {
+    if v.is_finite() { v.clamp(0.0, 1.0) } else { 1.0 }
+}
+
+/// Does fill or stroke `i` have an opacity or a blending mode of its own?
+fn translucent(i: &AppearanceItem) -> bool {
+    i.opacity() < 1.0 || i.blend() != BlendMode::Normal
 }
 
 /// The number `Xy` gives blending mode `b`.
@@ -1372,19 +1390,16 @@ impl<'a> Writer<'a> {
             return self.clip_contents(children);
         };
         let items = self.items(first, &path.to_bezpath());
-        let painted = self.plain_paint(&items);
+        let painted = self.plain_paint(&items, Xy::of(first));
         // The clipping path goes after the others, so its objects are counted first.
         let subpaths: Vec<&SubPath> = path.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).collect();
-        let (fill, stroke) = painted.unwrap_or_default();
+        let (fill, stroke, xy) = painted.unwrap_or((None, None, Xy::of(first)));
         let painted_before = self.painted;
         if !self.take_objects(clip_object_count(&subpaths, fill, stroke)) {
             return;
         }
         if fill.is_none() && stroke.is_none() {
             self.painted = painted_before;
-        }
-        if items.iter().any(|i| i.opacity() < 1.0 || i.blend() != BlendMode::Normal) {
-            self.warn(ITEM_TRANSPARENCY);
         }
         // Paint the clipping path can't carry: its fills under the others, its strokes over them.
         let (fills, strokes): (Vec<&AppearanceItem>, Vec<&AppearanceItem>) =
@@ -1404,7 +1419,7 @@ impl<'a> Writer<'a> {
         self.clip_paint_part(first, &path, rule, &strokes);
         self.state(first.locked, !first.visible);
         let start = self.body.len();
-        self.paint_state(fill, stroke, Xy::of(first).object(), rule);
+        self.paint_state(fill, stroke, xy.object(), rule);
         let op = paint_op(fill.is_some(), stroke.is_some());
         let several = subpaths.len() > 1;
         if several {
@@ -1427,24 +1442,14 @@ impl<'a> Writer<'a> {
     }
 
     /// The fills or the strokes `items` of clipping path `first` (outline `path`) that it can't paint
-    /// itself, locked and hidden as it is, with its transparency once for all of them: one object,
-    /// or a group of an object for each (as the canvas draws them, [`Node::clip_paint`]).
+    /// itself, locked and hidden as it is, with its transparency once for all of them, as the canvas
+    /// draws them ([`Node::clip_paint`], [`Self::paint_items`]).
     fn clip_paint_part(&mut self, first: &Node, path: &PathData, rule: FillRule, items: &[&AppearanceItem]) {
         if items.is_empty() {
             return;
         }
         self.state(first.locked, !first.visible);
-        let xy = Xy::of(first);
-        if let [one] = items {
-            return self.item(path, rule, one, xy);
-        }
-        if !self.open_group("u") {
-            return;
-        }
-        for i in items {
-            self.item(path, rule, i, Xy::PLAIN);
-        }
-        self.end_group("U", xy);
+        self.paint_items(path, rule, items, Xy::of(first));
     }
 
     /// A container's members, the first one's outline cutting the others: its fills painted
@@ -1535,26 +1540,37 @@ impl<'a> Writer<'a> {
     // ---------- paths ----------
 
     /// A path's fills and strokes, with the path's transparency `xy`: one object with one fill and
-    /// a plain stroke over it where it can be, else a group of an object for each (in paint order).
+    /// a plain stroke over it where it can be, else [`Self::paint_items`].
     fn shape(&mut self, n: &Node, path: &PathData, rule: FillRule, xy: Xy) {
         if path.is_empty() {
             return;
         }
         let items = self.items(n, &path.to_bezpath());
-        if items.iter().any(|i| i.opacity() < 1.0 || i.blend() != BlendMode::Normal) {
-            self.warn(ITEM_TRANSPARENCY);
+        match self.plain_paint(&items, xy) {
+            Some((fill, stroke, xy)) => self.path_object(path, rule, fill, stroke, xy),
+            None => self.paint_items(path, rule, &items.iter().collect::<Vec<_>>(), xy),
         }
-        match (self.plain_paint(&items), items.as_slice()) {
-            (Some((fill, stroke)), _) => self.path_object(path, rule, fill, stroke, xy),
-            (None, [one]) => self.item(path, rule, one, xy),
-            (None, items) => {
-                if self.open_group("u") {
-                    for i in items {
-                        self.item(path, rule, i, Xy::PLAIN);
-                    }
-                    self.end_group("U", xy);
-                }
+    }
+
+    /// The fills and strokes `items` of a path of transparency `xy`, each with its own opacity and
+    /// blending mode: a single one as one object where one transparency holds both, else a group of
+    /// an object for each (in paint order), of transparency `xy`. In a group of translucent ones none
+    /// knocks out those below it, also inside a knockout group: they are one object's paint.
+    fn paint_items(&mut self, path: &PathData, rule: FillRule, items: &[&AppearanceItem], mut xy: Xy) {
+        match items {
+            [] => return,
+            [one] if !translucent(one) => return self.item(path, rule, one, xy),
+            [one] if xy.draws_plain() => return self.item(path, rule, one, Xy::of_item(one)),
+            _ => {}
+        }
+        if items.len() > 1 && items.iter().any(|i| translucent(i)) {
+            xy.knockout = Knockout::Off;
+        }
+        if self.open_group("u") {
+            for i in items {
+                self.item(path, rule, i, Xy::of_item(i));
             }
+            self.end_group("U", xy);
         }
     }
 
@@ -2117,6 +2133,16 @@ fn gradient(p: Option<&Paint>) -> Option<&vectorcraft_color::GradientPaint> {
     match p {
         Some(Paint::Gradient(g)) => Some(g),
         _ => None,
+    }
+}
+
+/// Are `n`'s fills and strokes several objects in its drawn look, whatever their paint: all of
+/// several but an opaque fill under an opaque stroke?
+fn splits(n: &Node) -> bool {
+    match visible_items(n).as_slice() {
+        [] | [_] => false,
+        items @ [AppearanceItem::Fill(_), AppearanceItem::Stroke(_)] => items.iter().any(|i| translucent(i)),
+        _ => true,
     }
 }
 
