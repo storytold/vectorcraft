@@ -19,10 +19,23 @@ pub(super) fn deinterlace(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelS
         return;
     }
     let src = px.to_vec();
-    // The pixel holding document point `q`.
+    // The pixel holding document point `q`, and the line its centre lies in.
     let at = |q: Point| {
         let p = to_px * q;
-        (p.x >= 0.0 && p.y >= 0.0 && p.x < w as f64 && p.y < h as f64).then(|| src.get(p.y as usize * w + p.x as usize).copied()).flatten()
+        if !(p.x >= 0.0 && p.y >= 0.0 && p.x < w as f64 && p.y < h as f64) {
+            return None;
+        }
+        let centre = space.to_doc * Point::new(p.x.floor() + 0.5, p.y.floor() + 0.5);
+        Some((*src.get(p.y as usize * w + p.x as usize)?, (centre.y / line).floor()))
+    };
+    // What line `k` holds at `q`. On turned lines the pixel at `q` can have its centre in the next
+    // line, so the pixels at the middle of line `k` are tried after it.
+    let sample = |q: Point, k: f64| {
+        let middle = (k + 0.5) * line;
+        let beside = 0.5 * space.px;
+        let first = at(q)?;
+        let others = [0.0, -beside, beside].into_iter().filter_map(|dx| at(Point::new(q.x + dx, middle)));
+        std::iter::once(first).chain(others).find(|(_, held)| *held == k).or(Some(first)).map(|(v, _)| v)
     };
     for (i, out) in px.iter_mut().enumerate().take(w.saturating_mul(h)) {
         let q = space.to_doc * Point::new((i % w) as f64 + 0.5, (i / w) as f64 + 0.5);
@@ -31,7 +44,7 @@ pub(super) fn deinterlace(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelS
         if !k.is_finite() || ((k as i64).rem_euclid(2) == 1) != even {
             continue;
         }
-        let (above, below) = (at(Point::new(q.x, q.y - line)), at(Point::new(q.x, q.y + line)));
+        let (above, below) = (sample(Point::new(q.x, q.y - line), k - 1.0), sample(Point::new(q.x, q.y + line), k + 1.0));
         let made = match (interpolate, above, below) {
             (true, Some(a), Some(b)) => Some([0, 1, 2, 3].map(|c| (u16::from(a[c]) + u16::from(b[c])).div_ceil(2) as u8)),
             (_, a, b) => a.or(b),

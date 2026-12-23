@@ -1116,10 +1116,11 @@ fn pixelate_params_take_defaults_and_stay_in_range() {
     assert_eq!(fx("pixelate.crystallize", json!({"cellSize": -4})), PixelFx::Crystallize { cell: 3.0 });
     assert_eq!(fx("pixelate.pointillize", json!({})), PixelFx::Pointillize { cell: 5.0 });
     assert_eq!(fx("pixelate.pointillize", json!({"cellSize": 1e300})), PixelFx::Pointillize { cell: 300.0 });
-    assert_eq!(fx("pixelate.mezzotint", json!({})), PixelFx::Mezzotint { kind: Mezzotint::FINE_DOTS });
-    assert_eq!(fx("pixelate.mezzotint", json!({"type": "LONGSTROKES"})), PixelFx::Mezzotint { kind: Mezzotint::Lines { length: 24, width: 2 } });
+    let mezzotint = |kind| PixelFx::Mezzotint { kind, basis: Affine::IDENTITY };
+    assert_eq!(fx("pixelate.mezzotint", json!({})), mezzotint(Mezzotint::FINE_DOTS));
+    assert_eq!(fx("pixelate.mezzotint", json!({"type": "LONGSTROKES"})), mezzotint(Mezzotint::Lines { length: 24, width: 2 }));
     for junk in [json!({"type": 7}), json!({"type": "nonsense"})] {
-        assert_eq!(fx("pixelate.mezzotint", junk), PixelFx::Mezzotint { kind: Mezzotint::FINE_DOTS });
+        assert_eq!(fx("pixelate.mezzotint", junk), mezzotint(Mezzotint::FINE_DOTS));
     }
     // Every Type is a pattern of its own, documented in the catalogue.
     let doc = crate::effect_info("pixelate.mezzotint").unwrap().params;
@@ -1410,10 +1411,10 @@ fn texture_params_take_defaults_and_stay_in_range() {
         fx("texture.craquelure", json!({"crackSpacing": 1e9, "crackDepth": -1, "crackBrightness": "x"})),
         PixelFx::Craquelure { spacing: 100.0, depth: 0.0, brightness: 9.0 }
     );
-    assert_eq!(fx("texture.grain", json!({})), PixelFx::Grain { intensity: 40.0, contrast: 50.0, kind: Grain::Regular });
+    assert_eq!(fx("texture.grain", json!({})), PixelFx::Grain { intensity: 40.0, contrast: 50.0, kind: Grain::Regular, basis: Affine::IDENTITY });
     assert_eq!(
         fx("texture.grain", json!({"intensity": 1e300, "contrast": -5, "grainType": "SPECKLE"})),
-        PixelFx::Grain { intensity: 100.0, contrast: 0.0, kind: Grain::Speckle }
+        PixelFx::Grain { intensity: 100.0, contrast: 0.0, kind: Grain::Speckle, basis: Affine::IDENTITY }
     );
     assert_eq!(fx("texture.mosaicTiles", json!({})), PixelFx::MosaicTiles { tile: 12.0, grout: 3.0, lighten: 9.0 });
     assert_eq!(
@@ -1678,7 +1679,7 @@ fn texturizer_draws_a_loaded_texture_as_relief() {
 /// Malformed saved frames fall back to the same rendering as a missing frame.
 #[test]
 fn invalid_texture_basis_uses_default_axes() {
-    for id in ["brushStrokes.angledStrokes", "texture.texturizer"] {
+    for id in TEXTURE_BASIS_EFFECTS {
         let original = fx(id, json!({}));
         for value in
             [json!(null), json!([1, 0, 1]), json!([1, 0, 0, 1, 0]), json!(["1", 0, 0, 1]), json!([1, 2, 2, 4]), json!([1e-320, 0, 0, 1e-320])]
@@ -1751,7 +1752,7 @@ fn texture_axis_normalizes_extreme_frames_and_falls_back_for_invalid_axes() {
 /// A hidden or collapsed Transform leaves the frame alone; successive turns compose.
 #[test]
 fn texture_basis_follows_only_visible_invertible_transforms() {
-    for id in ["brushStrokes.angledStrokes", "texture.texturizer"] {
+    for id in TEXTURE_BASIS_EFFECTS {
         let paint = Effect { id: id.into(), params: json!({}), visible: true };
         let turn = Effect { id: "distort.transform".into(), params: json!({"rotate": 90}), visible: true };
         let hidden = Effect { visible: false, ..turn };
@@ -1824,6 +1825,173 @@ fn a_transform_after_texturizer_turns_its_loaded_relief() {
     assert!(across > down * 2, "the filter after the rotation keeps vertical stripes: {across} vs {down}");
     let (across, down) = axis_variation(&directional_texture(&[paint, turn], w), w);
     assert!(down > across * 2, "the rotation after the filter makes horizontal stripes: {across} vs {down}");
+}
+
+/// On flat art, a filter's pattern before a Transform effect is the pattern it draws alone, turned
+/// a quarter counterclockwise or flipped left to right with the art. (Crosshatch lays its rows
+/// across the flipped strokes from their own side, so only its turn is compared.)
+#[test]
+fn a_transform_turns_and_reflects_the_patterns_before_it() {
+    let w = 64;
+    let turn = Effect { id: "distort.transform".into(), params: json!({"rotate": 90}), visible: true };
+    let flip = Effect { id: "distort.transform".into(), params: json!({"reflectX": true}), visible: true };
+    for (id, params, reflects) in [
+        ("brushStrokes.crosshatch", json!({"strength": 2}), false),
+        ("pixelate.mezzotint", json!({"type": "mediumLines"}), true),
+        ("pixelate.mezzotint", json!({"type": "longStrokes"}), true),
+        ("sketch.halftonePattern", json!({"patternType": "line", "size": 5}), false),
+        ("texture.grain", json!({"grainType": "horizontal"}), true),
+        ("texture.grain", json!({"grainType": "vertical"}), true),
+    ] {
+        let paint = Effect { id: id.into(), params: params.clone(), visible: true };
+        let plain = directional_texture(std::slice::from_ref(&paint), w);
+        let turned = directional_texture(&[paint.clone(), turn.clone()], w);
+        let flipped = directional_texture(&[paint.clone(), flip.clone()], w);
+        assert_ne!(turned, plain, "{id} {params}");
+        assert_eq!(directional_texture(&[turn.clone(), paint], w), plain, "{id} {params}: after the Transform effect");
+        // Crosshatch's strokes average in the transparency beyond the raster's edges.
+        for y in 12..w - 12 {
+            for x in 12..w - 12 {
+                let (p, q) = (at(&plain, w, x, y), at(&turned, w, y, w - 1 - x));
+                assert!(p.iter().zip(&q).all(|(p, q)| p.abs_diff(*q) <= 1), "{id} {params} turned at ({x}, {y}): {p:?} {q:?}");
+                if reflects {
+                    let q = at(&flipped, w, w - 1 - x, y);
+                    assert!(p.iter().zip(&q).all(|(p, q)| p.abs_diff(*q) <= 1), "{id} {params} flipped at ({x}, {y}): {p:?} {q:?}");
+                }
+            }
+        }
+        if reflects {
+            assert_ne!(flipped, plain, "{id} {params}");
+        }
+    }
+}
+
+/// An uneven scale neither stretches nor skews a pattern, which follows only the turn or
+/// reflection, through several Transform effects too.
+#[test]
+fn an_uneven_scale_only_turns_or_reflects_a_pattern() {
+    let r = std::f64::consts::FRAC_1_SQRT_2;
+    let (wide, half_right) = (Affine::scale_non_uniform(4.0, 1.0), Affine::rotate(PI / 4.0));
+    for (maps, want) in [
+        (vec![wide], [1.0, 0.0, 0.0, 1.0]),
+        (vec![Affine::scale(49.0)], [1.0, 0.0, 0.0, 1.0]),
+        (vec![Affine::scale_non_uniform(-4.0, 1.0)], [-1.0, 0.0, 0.0, 1.0]),
+        (vec![Affine::rotate(PI / 2.0), Affine::scale_non_uniform(1.0, -4.0)], [0.0, -1.0, -1.0, 0.0]),
+        (vec![wide, half_right], [r, r, -r, r]),
+        // A turn around a scaled fill, as the fill's own frame takes it before that scale.
+        (vec![wide.inverse() * half_right * wide, wide], [r, r, -r, r]),
+    ] {
+        let mut p = json!({});
+        for a in &maps {
+            let (key, frame) = turned_texture_basis("texture.grain", &p, *a).unwrap();
+            p = json!({ key: frame });
+        }
+        for (got, want) in pattern_turn(&p).as_coeffs().into_iter().zip(want) {
+            assert!((got - want).abs() < 1e-12, "{maps:?}: {p} does not turn as {want:?}");
+        }
+    }
+    // A frame with large coefficients turns too.
+    assert_eq!(pattern_turn(&json!({"_textureBasis": [0, 1e150, -1e150, 0]})), Affine::new([0.0, 1.0, -1.0, 0.0, 0.0, 0.0]));
+    let grain = Effect { id: "texture.grain".into(), params: json!({"grainType": "horizontal"}), visible: true };
+    let stretch = Effect { id: "distort.transform".into(), params: json!({"scaleH": 400, "scaleV": 100}), visible: true };
+    assert_eq!(directional_texture(&[grain.clone(), stretch], 64), directional_texture(&[grain], 64));
+}
+
+/// De-Interlace's lines before a quarter turn lie on the document's raster grid wherever the
+/// object's centre is, so neighbouring columns are never in the same field.
+#[test]
+fn turned_deinterlace_lines_stay_on_the_raster_grid() {
+    let w = 40;
+    let line = 72.0 / 300.0;
+    let src = image(w, w, |x, _| grey(if x % 2 == 0 { 40 } else { 200 }));
+    for center in [Point::new(12.0, 13.0), Point::new(4.0, 4.12), Point::new(5.0, 3.92), Point::new(4.8, 4.8)] {
+        let s = PixelSpace { to_doc: Affine::scale(line), px: line, center, line, ..space(w, w) };
+        let mut d = src.clone();
+        fx("video.deinterlace", json!({"_textureBasis": [0, -1, 1, 0]})).apply(&mut d, w, w, &s);
+        // One field is copied over the other, so a single grey is left away from the edge.
+        let kept = at(&d, w, 20, 20);
+        for y in 0..w {
+            for x in 2..w - 2 {
+                assert_eq!(at(&d, w, x, y), kept, "{center:?}: ({x}, {y})");
+            }
+        }
+    }
+}
+
+/// Lines at 45 degrees are made again from the lines beside them alone, although the pixel a line
+/// away can have its centre in the line taken out.
+#[test]
+fn diagonal_deinterlace_lines_leave_nothing_of_the_field_taken_out() {
+    let w = 40;
+    let r = std::f64::consts::FRAC_1_SQRT_2;
+    let s = PixelSpace { center: Point::new(20.5, 20.5), ..space(w, w) };
+    // Odd lines (even `line`) are dark, even ones light.
+    let line = |x: usize, y: usize| ((y as f64 - x as f64) * r + 20.5).floor() as i64;
+    let mut d = image(w, w, |x, y| grey(if line(x, y).rem_euclid(2) == 0 { 40 } else { 200 }));
+    assert!((4..w - 4).any(|x| at(&d, w, x, 20) == grey(40)));
+    fx("video.deinterlace", json!({"_textureBasis": [r, r, -r, r]})).apply(&mut d, w, w, &s);
+    for y in 4..w - 4 {
+        for x in 4..w - 4 {
+            assert_eq!(at(&d, w, x, y), grey(200), "({x}, {y})");
+        }
+    }
+}
+
+/// Rounding errors in the object's centre don't change the field a turned De-Interlace takes out.
+#[test]
+fn turned_deinterlace_lines_do_not_depend_on_rounding() {
+    let w = 40;
+    let line = 72.0 / 300.0;
+    let src = image(w, w, |x, _| grey(if x % 2 == 0 { 40 } else { 200 }));
+    let run = |x: f64, y: f64| {
+        let s = PixelSpace { to_doc: Affine::scale(line), px: line, center: Point::new(x, y), line, ..space(w, w) };
+        let mut d = src.clone();
+        fx("video.deinterlace", json!({"_textureBasis": [0, -1, 1, 0]})).apply(&mut d, w, w, &s);
+        d
+    };
+    // 3 points between the coordinates are 12.5 lines.
+    for error in [1e-13, -1e-13, 1e-12, -1e-12] {
+        assert_eq!(run(5.0 + error, 2.0), run(5.0, 2.0), "x off by {error}");
+        assert_eq!(run(5.0, 2.0 + error), run(5.0, 2.0), "y off by {error}");
+    }
+}
+
+/// De-Interlace's lines before a quarter turn are the columns, taken out and made again from the
+/// ones beside them. A half turn or a reflection down the page takes the same field of the art as
+/// without it.
+#[test]
+fn a_transform_after_deinterlace_turns_its_lines() {
+    let w = 6;
+    let run = |params: &serde_json::Value, transform: &serde_json::Value, src: &[u8]| {
+        let paint = Effect { id: "video.deinterlace".into(), params: params.clone(), visible: true };
+        let transform = Effect { id: "distort.transform".into(), params: transform.clone(), visible: true };
+        let effects = raster_effects(&[paint, transform]);
+        let Some(RasterFx::Pixel(effect)) = effects.first() else { panic!("expected a pixel effect") };
+        let mut d = src.to_vec();
+        effect.apply(&mut d, w, w, &space(w, w));
+        d
+    };
+    // Column (row) n, from 1, is grey 40 n.
+    let columns = image(w, w, |x, _| grey(40 * (x as u8 + 1)));
+    let rows = image(w, w, |_, y| grey(40 * (y as u8 + 1)));
+    for (params, transform, want) in [
+        (json!({}), json!({"rotate": 90}), [80, 80, 80, 160, 160, 240]),
+        (json!({"eliminate": "even"}), json!({"rotate": 90}), [40, 40, 120, 120, 200, 200]),
+        (json!({"eliminate": "even", "create": "interpolation"}), json!({"rotate": 90}), [40, 80, 120, 160, 200, 200]),
+        // Lines counted from the right: 1, 3 and 5 are columns 6, 4 and 2.
+        (json!({}), json!({"rotate": -90}), [40, 120, 120, 200, 200, 200]),
+    ] {
+        let d = run(&params, &transform, &columns);
+        for y in 0..w {
+            assert_eq!((0..w).map(|x| at(&d, w, x, y)[0]).collect::<Vec<_>>(), want, "{params}, {transform}, row {y}");
+        }
+    }
+    for transform in [json!({"rotate": 180}), json!({"reflectY": true})] {
+        let d = run(&json!({}), &transform, &rows);
+        for x in 0..w {
+            assert_eq!((0..w).map(|y| at(&d, w, x, y)[0]).collect::<Vec<_>>(), [40, 120, 120, 200, 200, 200], "{transform}, column {x}");
+        }
+    }
 }
 
 /// Rough Pastels draws a loaded texture as its surface, and Scaling, Relief, Light Direction and
@@ -2143,12 +2311,10 @@ fn brush_strokes_params_take_defaults_and_stay_in_range() {
         fx("brushStrokes.angledStrokes", json!({"directionBalance": 1e308, "strokeLength": 0, "sharpness": 11})),
         PixelFx::AngledStrokes { balance: 100.0, length: 3.0, sharpness: 10.0, basis: Affine::IDENTITY }
     );
-    assert_eq!(fx("brushStrokes.crosshatch", json!({})), PixelFx::Crosshatch { length: 9.0, sharpness: 6.0, strength: 1 });
-    assert_eq!(
-        fx("brushStrokes.crosshatch", json!({"strokeLength": 51, "sharpness": -1, "strength": 2.6})),
-        PixelFx::Crosshatch { length: 50.0, sharpness: 0.0, strength: 3 }
-    );
-    assert_eq!(fx("brushStrokes.crosshatch", json!({"strength": -7})), PixelFx::Crosshatch { length: 9.0, sharpness: 6.0, strength: 1 });
+    let crosshatch = |length, sharpness, strength| PixelFx::Crosshatch { length, sharpness, strength, basis: Affine::IDENTITY };
+    assert_eq!(fx("brushStrokes.crosshatch", json!({})), crosshatch(9.0, 6.0, 1));
+    assert_eq!(fx("brushStrokes.crosshatch", json!({"strokeLength": 51, "sharpness": -1, "strength": 2.6})), crosshatch(50.0, 0.0, 3));
+    assert_eq!(fx("brushStrokes.crosshatch", json!({"strength": -7})), crosshatch(9.0, 6.0, 1));
     assert_eq!(fx("brushStrokes.darkStrokes", json!({})), PixelFx::DarkStrokes { balance: 5.0, black: 6.0, white: 2.0 });
     assert_eq!(
         fx("brushStrokes.darkStrokes", json!({"balance": 11, "blackIntensity": -1, "whiteIntensity": 1e9})),
@@ -2550,14 +2716,12 @@ fn graphic_pen_draws_ink_and_paper_on_grey() {
 
 #[test]
 fn halftone_pattern_params_take_defaults_and_stay_in_range() {
-    assert_eq!(fx("sketch.halftonePattern", json!({})), PixelFx::HalftonePattern { size: 1.0, contrast: 5.0, kind: HalftonePattern::Dot });
-    assert_eq!(
-        fx("sketch.halftonePattern", json!({"size": 1e9, "contrast": -3, "patternType": "LINE"})),
-        PixelFx::HalftonePattern { size: 12.0, contrast: 0.0, kind: HalftonePattern::Line }
-    );
+    let halftone = |size, contrast, kind| PixelFx::HalftonePattern { size, contrast, kind, basis: Affine::IDENTITY };
+    assert_eq!(fx("sketch.halftonePattern", json!({})), halftone(1.0, 5.0, HalftonePattern::Dot));
+    assert_eq!(fx("sketch.halftonePattern", json!({"size": 1e9, "contrast": -3, "patternType": "LINE"})), halftone(12.0, 0.0, HalftonePattern::Line));
     assert_eq!(
         fx("sketch.halftonePattern", json!({"size": 0, "contrast": 1e9, "patternType": "circle"})),
-        PixelFx::HalftonePattern { size: 1.0, contrast: 50.0, kind: HalftonePattern::Circle }
+        halftone(1.0, 50.0, HalftonePattern::Circle)
     );
     for junk in [json!({"patternType": 2}), json!({"patternType": "nonsense"})] {
         assert_eq!(fx("sketch.halftonePattern", junk), fx("sketch.halftonePattern", json!({})));

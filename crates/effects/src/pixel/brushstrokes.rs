@@ -342,10 +342,17 @@ pub(super) fn angled_strokes(
     });
 }
 
-/// Crosshatch: the object's detail kept under pencil hatching along both diagonals, strokes `len`
-/// long, roughening its edges; `sharpness` (0..20) sets how crisp and dark the hatching is,
-/// `passes` (1..3) how many layers of it there are.
-pub(super) fn crosshatch(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpace, len: f64, sharpness: f64, passes: u32) {
+/// Crosshatch: the object's detail kept under pencil hatching along both diagonals, `right` and
+/// `left`, strokes `len` long, roughening its edges; `sharpness` (0..20) sets how crisp and dark
+/// the hatching is, `passes` (1..3) how many layers of it there are.
+pub(super) fn crosshatch(
+    px: &mut [[u8; 4]],
+    w: usize,
+    h: usize,
+    space: &PixelSpace,
+    (len, sharpness, passes): (f64, f64, u32),
+    [right, left]: [Vec2; 2],
+) {
     let Some(place) = Place::new(space, w, h) else { return };
     let smear = Smear::new(px, w, h, &place, len);
     let tones = Tones::new(px, w, h, TONE_SOFTNESS / place.px);
@@ -357,13 +364,13 @@ pub(super) fn crosshatch(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSp
     place.each(px, |x, y, p| {
         let q = place.at(x, y);
         let line = |k: u32| {
-            let dir = if k.is_multiple_of(2) { RIGHT } else { LEFT };
+            let dir = if k.is_multiple_of(2) { right } else { left };
             streak(SALT_CROSS + u64::from(k), q, dir, smear.len.max(1.0), 0.7 + 0.3 * f64::from(k))
         };
         let first = line(0);
         // The edges roughened along the first hatching.
-        let o = q + RIGHT * (roughen * first);
-        let strokes = mix(smear.stroke(SALT_CROSS + 4, o, RIGHT, row), smear.stroke(SALT_CROSS + 5, o, LEFT, row), 0.5);
+        let o = q + right * (roughen * first);
+        let strokes = mix(smear.stroke(SALT_CROSS + 4, o, right, row), smear.stroke(SALT_CROSS + 5, o, left, row), 0.5);
         let pm = mix(unit(src.get(y * w + x).copied().unwrap_or([0; 4])), strokes, 0.5);
         let (mut c, a) = unpremultiply(pm);
         if a <= 0.0 {
