@@ -5618,6 +5618,64 @@ fn an_image_mask_in_an_opacity_mask_is_on_hidden_lines() {
     assert!(text.contains("XI\n<4 bytes>%_%%EndData\n%_XH\n%_%AI5_EndRaster\n%_F\n"), "{text}");
 }
 
+/// The images in `art` and under it.
+fn images_under(art: &Node) -> Vec<Node> {
+    let mut found = vec![];
+    art.walk(&mut |n| {
+        if matches!(n.kind, NodeKind::Image(_)) {
+            found.push(n.clone());
+        }
+    });
+    found
+}
+
+/// An image colorized with a spot ink or Registration in an opacity mask's art, or in a pattern's
+/// tile, reads back with its ink and the tones it had, so the mask shows and hides what it did.
+#[test]
+fn an_ink_image_in_an_opacity_mask_or_a_tile_keeps_its_ink_and_tones() {
+    // GUARDS: on `%_` lines the image lost its ink, and its tints were read as gray levels, inverted.
+    let red = Color::rgb(0.8, 0.0, 0.2);
+    let registration = vectorcraft_color::swatch::REGISTRATION;
+    for (ink, paint) in [("Red Ink", linked("Red Ink", red, 1.0)), (registration, linked(registration, Color::cmyk(1.0, 1.0, 1.0, 1.0), 1.0))] {
+        let mut doc = Document::new(200.0, 100.0);
+        let layer = doc.layers[0].id;
+        doc.swatches.push(Swatch { name: "Red Ink".into(), paint: solid(red), global: true, spot: true });
+        let board = colorized_image(&mut doc, &lines_pixels(), 10, paint.clone(), false);
+        let masked = masked_square(&mut doc, board);
+        doc.insert(Some(layer), usize::MAX, masked).unwrap();
+        let art = colorized_image(&mut doc, &lines_pixels(), 10, paint, false);
+        let mut pattern = vectorcraft_doc::PatternDef::new("Pic", vec![Arc::new(art)]);
+        pattern.tile = Rect::new(0.0, 0.0, 120.0, 40.0);
+        doc.patterns.push(pattern);
+        let filled = Node::path(
+            doc.alloc_id(),
+            shapes::rectangle(Rect::new(0.0, 60.0, 200.0, 100.0)),
+            Appearance::basic(Paint::Pattern { pattern: "Pic".into(), xf: Affine::IDENTITY }, Paint::None, 0.0),
+        );
+        doc.insert(Some(layer), usize::MAX, filled).unwrap();
+        assert!(program_shown(&doc).contains("%_%AI5_BeginRaster\n"), "{ink}: the images are on `%_` lines");
+
+        let back = read_back(&doc);
+        let mask = mask_art_in(&back.layers[0]).expect("the opacity mask");
+        let tile = back.pattern("Pic").expect("the pattern is defined");
+        for (place, found) in [("mask", images_under(&mask)), ("tile", tile.art.iter().flat_map(|n| images_under(n)).collect())] {
+            let [n] = found.as_slice() else { panic!("{ink}, {place}: {found:#?}") };
+            let NodeKind::Image(im) = &n.kind else { panic!("{ink}, {place}: {:?}", n.kind) };
+            let colorize = n.extras().colorize.as_deref();
+            assert!(matches!(colorize, Some(Paint::Solid { swatch: Some(s), .. }) if s == ink), "{ink}, {place}: {colorize:?}");
+            let pixels: Vec<u8> = back.images[&im.key].rgba().unwrap().2.chunks(4).map(|p| p[0]).collect();
+            assert_eq!(pixels, LINES, "{ink}, {place}");
+        }
+        // The square shows through the board's white fields more than through its dark ones.
+        let (saved, read) = (vectorcraft_testkit::raster::render_artboard(&doc), vectorcraft_testkit::raster::render_artboard(&back));
+        let (dark, white) = ((15, 15), (25, 15));
+        assert_ne!(saved.pixel(dark.0, dark.1), saved.pixel(white.0, white.1), "{ink}: the mask shows no tones");
+        for (x, y) in [dark, white] {
+            assert_eq!(read.pixel(x, y), saved.pixel(x, y), "{ink}: at {x}, {y}");
+        }
+    }
+}
+
 /// An image in an opacity mask's art inside a pattern's tile is hidden once: its samples end
 /// `%_%%EndData`.
 #[test]
@@ -11489,6 +11547,7 @@ fn an_image_on_hidden_lines_does_not_come_in_beside_its_look() {
     let art = back.layers[0].children().unwrap();
     assert_eq!(art.len(), 1, "{:#?}", lines(&back));
     assert!(matches!(art[0].kind, NodeKind::Group { .. }), "the drawn look: {:?}", art[0].kind);
+    assert!(!images_under(&art[0]).is_empty(), "the look keeps the photo's bent pieces: {:#?}", lines(&back));
     assert_eq!(art[0].name.as_deref(), Some("Photo"));
 }
 
