@@ -1131,8 +1131,7 @@ fn settle_warped_type(
     if !typed.kept.is_empty() && !notes.iter().any(|n| n == ai::ENVELOPE_TYPE_DRAWN) {
         notes.push(ai::ENVELOPE_TYPE_DRAWN.into());
     }
-    let alone = |slot| made_type(slot).filter(|id| filled.get(&slot).is_some_and(|f| f.objects == [*id]));
-    let dashed = warped.settle_dashed(doc, alone, grouped, threaded, restyled);
+    let dashed = warped.settle_dashed(doc, |slot| filled.get(&slot).and_then(only_text), grouped, threaded, restyled);
     for id in &dashed.live {
         // Like other type with an art style, it isn't weighed against the page.
         if let Some(text) = doc.node_mut(*id)
@@ -1150,6 +1149,14 @@ fn settle_warped_type(
         resolve_text_wrap(doc)?;
     }
     Ok(typed)
+}
+
+/// The text object that a slot became, where it became that object alone.
+fn only_text(filled: &Filled) -> Option<NodeId> {
+    match (filled.text.as_slice(), filled.objects.as_slice()) {
+        ([text], [object]) if text == object => Some(*text),
+        _ => None,
+    }
 }
 
 /// Most anchors copied into the wrap shapes of a file's area type ([`vectorcraft_doc::text::wrap_work`]).
@@ -3247,6 +3254,18 @@ mod candidate_tests {
     use super::*;
 
     use vectorcraft_doc::ImageObject;
+
+    /// Type is compared with its drawn look only where its slot became one text object and nothing
+    /// else: not two, not one beside other art, and not one in a group.
+    #[test]
+    fn a_slot_that_became_more_than_a_text_object_has_no_type_of_its_own() {
+        let ids = |ids: &[u64]| -> Vec<NodeId> { ids.iter().copied().map(NodeId).collect() };
+        for (text, objects, only) in
+            [(&[7][..], &[7][..], Some(7)), (&[7], &[7, 8], None), (&[7, 8], &[7, 8], None), (&[7], &[9], None), (&[], &[], None)]
+        {
+            assert_eq!(only_text(&Filled { text: ids(text), objects: ids(objects) }), only.map(NodeId), "{text:?} {objects:?}");
+        }
+    }
 
     /// The pages compared stop where their drawings would take more than the pixels allowed.
     #[test]

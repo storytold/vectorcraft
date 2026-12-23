@@ -1154,7 +1154,7 @@ impl WarpedType {
             let group = grouped.get(&one.slot).copied().filter(|g| doc.parent_of(id) == Some(*g));
             let Ok(look) = doc.remove(one.look) else { continue };
             if shown.contains(&one.look) && shown.contains(&id) {
-                restyled.extend(look.visual_bounds());
+                restyled.extend(look.visual_bounds().and_then(|b| clipped_box(doc, id, b)));
             }
             let Some(text) = doc.node_mut(id) else { continue };
             text.appearance = one.styled.appearance.clone();
@@ -1169,12 +1169,12 @@ impl WarpedType {
         settled
     }
 
-    /// Does the text object `id` of `doc`, directly over its drawn look in a layer or a plain group,
-    /// draw under its style as its look `dashed` does, with its characters where the look drew them?
-    /// Takes one of the import's checks when they are drawn.
+    /// Does the text object `id` of `doc`, directly over its drawn look in a layer or a group
+    /// ([`replaceable`]), draw under its style as its look `dashed` does, with its characters where the
+    /// look drew them? Takes one of the import's checks when they are drawn.
     fn draws_dashed(&mut self, doc: &mut Document, dashed: &DashedLook, id: NodeId) -> bool {
         let (Some((parent, at, _)), Some((look_parent, look_at, _))) = (doc.position(id), doc.position(dashed.look)) else { return false };
-        if parent != look_parent || look_at + 1 != at || !parent.and_then(|p| doc.node(p)).is_some_and(holds_plain_art) {
+        if parent != look_parent || look_at + 1 != at || !replaceable(doc, dashed.look) {
             return false;
         }
         let (Some(text), Some(look)) = (doc.node(id), doc.node(dashed.look)) else { return false };
@@ -1187,9 +1187,7 @@ impl WarpedType {
         if plain.extras().mask.is_some() {
             (plain.extras_mut().mask, look.extras_mut().mask) = (None, None);
         }
-        if !look.visible {
-            super::read::show_members(&mut look);
-        }
+        // What a hidden look holds is shown already.
         for n in [&mut plain, &mut look] {
             (n.visible, n.opacity, n.blend) = (true, 1.0, BlendMode::Normal);
         }
@@ -1303,14 +1301,28 @@ fn collect_shown(n: &Node, out: &mut BTreeSet<NodeId>) {
     }
 }
 
-/// Is `n` a layer or a group that means nothing beyond holding its objects, so that one of them can
-/// go?
-fn holds_plain_art(n: &Node) -> bool {
-    match &n.kind {
-        NodeKind::Layer { .. } => true,
-        NodeKind::Group { clip, .. } => !clip && !n.is_compound_shape() && n.extras().objects_on_path.is_none(),
+/// Can object `id` of `doc` go, or another take its place, with what holds it staying what it is? In
+/// a layer or a group, clipped or not, but not where the object is the path that clips the others, in
+/// a compound shape or among objects on a path.
+fn replaceable(doc: &Document, id: NodeId) -> bool {
+    let Some((Some(parent), at, _)) = doc.position(id) else { return false };
+    doc.node(parent).is_some_and(|p| match &p.kind {
+        NodeKind::Layer { .. } => !p.clips() || at > 0,
+        NodeKind::Group { .. } => (!p.clips() || at > 0) && !p.is_compound_shape() && p.extras().objects_on_path.is_none(),
         _ => false,
+    })
+}
+
+/// What the boxes of the clipping paths round object `id` of `doc` leave of `bounds`, or `None` when
+/// they leave nothing.
+fn clipped_box(doc: &Document, id: NodeId, bounds: Rect) -> Option<Rect> {
+    let (mut inner, mut left) = (id, bounds);
+    while let Some((Some(outer), at, _)) = doc.position(inner) {
+        let clip = doc.node(outer).filter(|n| at > 0 && n.clips()).and_then(|n| n.children()?.first()?.geometric_bounds());
+        left = clip.map_or(left, |c| left.intersect(c));
+        inner = outer;
     }
+    (left.area() > 0.0).then_some(left)
 }
 
 /// Put text object `id` of `doc`, all that `group` holds, in the group's place with the group's
@@ -1320,7 +1332,7 @@ fn ungroup(doc: &mut Document, group: NodeId, id: NodeId) -> bool {
     let Some(g) = doc.node(group) else { return false };
     let bare = g.name.is_none() && g.appearance.items.is_empty() && g.appearance.effects.is_empty() && g.extras().mask.is_none();
     let Some([text]) = g.children().filter(|_| bare).map(Vec::as_slice) else { return false };
-    if text.id != id || !doc.parent_of(group).and_then(|p| doc.node(p)).is_some_and(holds_plain_art) {
+    if text.id != id || !replaceable(doc, group) {
         return false;
     }
     let mut text = Node::clone(text);
@@ -1613,6 +1625,36 @@ mod tests {
             let kept: Vec<(NodeId, usize)> = doc.layers[0].children().unwrap().iter().map(|n| (n.id, 0)).collect();
             assert_eq!(settled(&mut doc, &mut warped, threaded), (0, kept, 0), "{checks} {threaded}");
             assert_eq!(warped.dash_checks, left, "{checks} {threaded}");
+        }
+    }
+
+    /// In a clipped layer, type takes the place of a look over the path that clips, and what that path
+    /// shows of the look is left out of the comparisons with the page. A look that is itself what clips
+    /// the type stays, without a check.
+    #[test]
+    fn type_with_aligned_dashes_leaves_a_look_that_clips() {
+        for over_path in [true, false] {
+            let (mut doc, mut warped) = dashed_type(false, true, Some(aligned(vec![6.0, 4.0])));
+            let layer = doc.layers[0].id;
+            let [look, text] = doc.layers[0].children().unwrap().as_slice() else { panic!("{:?}", doc.layers[0]) };
+            let (look, text, drawn) = (look.id, text.id, look.visual_bounds().unwrap());
+            let (mut left, mut restyled) = (vec![look, text], vec![]);
+            if let Some(NodeKind::Layer { clip, .. }) = doc.node_mut(layer).map(|l| &mut l.kind) {
+                *clip = true;
+            }
+            if over_path {
+                let path = square_node(doc.alloc_id().0, None);
+                left = vec![path.id, text];
+                doc.insert(Some(layer), 0, path).unwrap();
+            }
+            assert!(doc.layers[0].clips());
+            let live = warped.settle_dashed(&mut doc, |_| Some(text), &HashMap::new(), &BTreeSet::new(), &mut restyled).live;
+            assert_eq!(live, if over_path { vec![text] } else { vec![] }, "{over_path}");
+            let shown = drawn.intersect(Rect::new(10.0, 10.0, 50.0, 50.0));
+            assert!(shown.area() > 0.0 && shown != drawn, "{drawn:?}");
+            assert_eq!(restyled, if over_path { vec![shown] } else { vec![] }, "{over_path}");
+            assert_eq!(warped.dash_checks, usize::from(!over_path), "{over_path}");
+            assert_eq!(doc.layers[0].children().unwrap().iter().map(|n| n.id).collect::<Vec<_>>(), left, "{over_path}");
         }
     }
 

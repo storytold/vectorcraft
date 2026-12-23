@@ -1032,7 +1032,8 @@ impl<'a> Reader<'a> {
             }
         }
         // Showing the look of a hidden object shows what it draws.
-        if (centered || dashed.is_some()) && !look.visible {
+        let shows_members = (centered || dashed.is_some()) && !look.visible;
+        if shows_members {
             show_members(look);
         }
         if is_text {
@@ -1059,6 +1060,7 @@ impl<'a> Reader<'a> {
                 }
                 self.type_left_plain.push(TypeLeftPlain { slot: object.id, beside });
             }
+            // As many wait as there are checks left, those that later take none among them.
             let dashed = dashed.filter(|_| self.dashed_type.len() < self.dash_checks);
             self.dashed_type.extend(dashed.and_then(|ap| dashed_look(&object, look, ap, type_copies, style)));
             if empty || (look.opacity >= 1.0 && look.blend == BlendMode::Normal && !look.isolate && !look.knockout_shape) {
@@ -1079,6 +1081,8 @@ impl<'a> Reader<'a> {
             (object.opacity, object.blend, object.isolate, object.knockout_shape) = (1.0, BlendMode::Normal, false, false);
             object.visible = true;
             object.locked = false;
+            // A hidden group hides the look, so the look shows with it.
+            look.visible |= shows_members && !visible;
             let mut group = Node::group(self.doc.alloc_id(), vec![Arc::new(look), Arc::new(object)]);
             (group.opacity, group.blend, group.isolate, group.knockout, group.knockout_shape) = state;
             group.visible = visible;
@@ -1535,7 +1539,7 @@ fn varied_stroke(object: &Node, appearance: &Appearance) -> Option<WeighedStroke
 }
 
 /// Show every object in container `n`, at any depth.
-pub(crate) fn show_members(n: &mut Node) {
+pub(super) fn show_members(n: &mut Node) {
     for c in n.children_mut().into_iter().flatten() {
         let c = Arc::make_mut(c);
         c.visible = true;
@@ -2490,6 +2494,40 @@ mod tests {
         assert_eq!(legacy_data_end(b"\n%_(a\n%_X=\n%AI11_EndTextDocument\n", section), 6);
         // Outside a section no comment is its marker.
         assert_eq!(legacy_data_end(b"\n%_(a\n%AI11_EndTextDocument\nb\n", None), 28);
+    }
+
+    /// Type with aligned dashes is compared with its look only where the look drew its characters at
+    /// most once, draws something else and no other type, and the style paints all on one side of the
+    /// characters where the look drew them.
+    #[test]
+    fn dashed_type_is_compared_only_with_a_look_that_can_be_told_from_it() {
+        let mut slot = Node::group(NodeId(1), vec![]);
+        slot.name = Some(format!("{}0", super::super::document::TEXT_SLOT));
+        let black = || square(3, Paint::solid(vectorcraft_color::Color::BLACK));
+        let other = Arc::new(Node { id: NodeId(4), ..slot.clone() });
+        // Two items, the characters under both, between them or over both.
+        let appearance = |contents_at: usize| {
+            let mut a = Appearance::basic(Paint::None, Paint::solid(vectorcraft_color::Color::BLACK), 2.0);
+            a.items.truncate(1);
+            a.items.push(a.items[0].clone());
+            a.set_contents_at(contents_at);
+            a
+        };
+        for (contents_at, copies, art, characters) in [
+            (0, 0, vec![black()], Some(false)),
+            (0, 1, vec![black()], Some(true)),
+            (2, 1, vec![black()], Some(true)),
+            (1, 0, vec![black()], Some(false)),
+            (1, 1, vec![black()], None),
+            (0, 2, vec![black()], None),
+            (0, 0, vec![black(), other], None),
+            (0, 0, vec![square(3, Paint::None)], None),
+        ] {
+            let held = art.len();
+            let look = Node::group(NodeId(2), art);
+            let got = dashed_look(&slot, &look, appearance(contents_at), copies, String::new());
+            assert_eq!(got.map(|d| (d.slot, d.look, d.characters)), characters.map(|c| (slot.id, look.id, c)), "{contents_at} {copies} {held}");
+        }
     }
 
     #[test]

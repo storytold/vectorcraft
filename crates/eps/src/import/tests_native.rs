@@ -11434,19 +11434,32 @@ fn aligned_dashes() -> Option<vectorcraft_doc::Dash> {
 /// The editing copy of `before`, then the type `TILT` under [`aligned_dash_style`] with its stroke
 /// `width` units wide, with the look `drawing`.
 fn dashed_type_file(width: f64, before: &str, drawing: &str) -> String {
-    let doc = unsplit_text_document(&[("TILT\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0)]);
-    let own: String = text_object(0).lines().map(|l| format!("%_{l}\n")).collect();
-    let style = aligned_dash_style().replace("0 j 2 w", &format!("0 j {width} w"));
-    native_with_text(&(style + &layer("Art", true, &format!("{before}u\n{drawing}\nU\n9 () XW\n{own}1 (Dashed) XW\n"))), &doc)
+    file_with_dashed_type(width, &format!("{before}{}", dashed_type_object(drawing, false)))
 }
 
-/// The objects of the first layer of `d`: for each, whether it is type, and the dashes of its strokes.
-fn dashes_of_type(d: &Document) -> Vec<(bool, Vec<vectorcraft_doc::Dash>)> {
+/// The type `TILT` that [`file_with_dashed_type`] places, under [`aligned_dash_style`], with the look
+/// `drawing`, half opaque when `faded`.
+fn dashed_type_object(drawing: &str, faded: bool) -> String {
+    let own: String = text_object(0).lines().map(|l| format!("%_{l}\n")).collect();
+    let state = if faded { "0 0.5 0 0 0 Xy\n0 0 Xd\n6 () XW\n" } else { "9 () XW\n" };
+    format!("0 Ae\nu\n{drawing}\nU\n{state}{own}1 (Dashed) XW\n")
+}
+
+/// The editing copy of `art` in one layer, with the type `TILT` for its [`dashed_type_object`] and
+/// [`aligned_dash_style`] with its stroke `width` units wide.
+fn file_with_dashed_type(width: f64, art: &str) -> String {
+    let doc = unsplit_text_document(&[("TILT\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0)]);
+    let style = aligned_dash_style().replace("0 j 2 w", &format!("0 j {width} w"));
+    native_with_text(&(style + &layer("Art", true, art)), &doc)
+}
+
+/// The objects in `within`: for each, whether it is type, and the dashes of its strokes.
+fn dashes_of_type(within: &Node) -> Vec<(bool, Vec<vectorcraft_doc::Dash>)> {
     let dashes = |n: &Node| {
         let dash = |i: &vectorcraft_doc::AppearanceItem| if let vectorcraft_doc::AppearanceItem::Stroke(s) = i { s.dash.clone() } else { None };
         n.appearance.items.iter().filter_map(dash).collect()
     };
-    d.layers[0].children().unwrap().iter().map(|n| (matches!(n.kind, NodeKind::Text(_)), dashes(n))).collect()
+    within.children().unwrap().iter().map(|n| (matches!(n.kind, NodeKind::Text(_)), dashes(n))).collect()
 }
 
 /// Type under a style with dashes aligned to corners comes in as type with that stroke, editable,
@@ -11456,8 +11469,58 @@ fn type_with_dashes_aligned_to_corners_that_draws_as_its_look_comes_in_live() {
     crate::import::ai::DASH_CHECKS_MADE.set(0);
     let file = dashed_type_file(2.0, "", &dashed_type_look(2.0, aligned_dashes()));
     let (d, notes) = crate::ai_alone(&private(&file)).unwrap();
-    assert_eq!(dashes_of_type(&d), [(true, vec![aligned_dashes().unwrap()])], "{notes:?}");
+    assert_eq!(dashes_of_type(&d.layers[0]), [(true, vec![aligned_dashes().unwrap()])], "{notes:?}");
     assert_eq!(crate::import::ai::DASH_CHECKS_MADE.get(), 1);
+}
+
+/// So does type in a clipping group, over the clipping path. A half opaque look and its type leave no
+/// group behind there.
+#[test]
+fn type_with_aligned_dashes_in_a_clipping_group_comes_in_live() {
+    for (faded, opacity) in [(false, 1.0), (true, 0.5)] {
+        let object = dashed_type_object(&dashed_type_look(2.0, aligned_dashes()), faded);
+        let art = format!("0 Ae\nq\n10 10 m\n95 10 L\n95 95 L\n10 95 L\nh\nW\nn\n{object}Q\n");
+        crate::import::ai::DASH_CHECKS_MADE.set(0);
+        let (d, notes) = crate::ai_alone(&private(&file_with_dashed_type(2.0, &art))).unwrap();
+        assert_eq!(crate::import::ai::DASH_CHECKS_MADE.get(), 1, "{faded}: {notes:?}");
+        let [group] = d.layers[0].children().unwrap().as_slice() else { panic!("{faded}: {notes:?}") };
+        assert!(matches!(group.kind, NodeKind::Group { clip: true, .. }), "{faded}: {group:#?}");
+        assert_eq!(dashes_of_type(group), [(false, vec![]), (true, vec![aligned_dashes().unwrap()])], "{faded}: {notes:?}");
+        let [path, text] = group.children().unwrap().as_slice() else { panic!("{faded}: {group:#?}") };
+        assert!(path.is_clipping_path(), "{faded}: {path:?}");
+        assert_eq!(text.opacity, opacity, "{faded}");
+    }
+}
+
+/// Hidden type is compared with its look, hidden with it, as shown type is, and opens live and hidden.
+/// A look that stays shows all that it draws once the type or the group of both is shown.
+#[test]
+fn hidden_type_with_aligned_dashes_is_checked_against_its_look() {
+    // GUARDS: each object of a hidden look is hidden, so the look counted as empty and stayed so.
+    fn members(n: &Node) -> Vec<bool> {
+        n.children().into_iter().flatten().flat_map(|c| std::iter::once(c.visible).chain(members(c))).collect()
+    }
+    let unfitted = || aligned_dashes().map(|d| vectorcraft_doc::Dash { align_corners: false, ..d });
+    for (dash, faded, live) in [(aligned_dashes(), false, true), (unfitted(), false, false), (unfitted(), true, false)] {
+        let art = format!("1 Xw\n{}0 Xw\n", dashed_type_object(&dashed_type_look(2.0, dash), faded));
+        crate::import::ai::DASH_CHECKS_MADE.set(0);
+        let (d, notes) = crate::ai_alone(&private(&file_with_dashed_type(2.0, &art))).unwrap();
+        assert_eq!(crate::import::ai::DASH_CHECKS_MADE.get(), 1, "{live} {faded}: {notes:?}");
+        let layer = &d.layers[0];
+        if live {
+            assert_eq!(dashes_of_type(layer), [(true, vec![aligned_dashes().unwrap()])], "{notes:?}");
+            assert!(!layer.children().unwrap()[0].visible, "{notes:?}");
+            continue;
+        }
+        // The group of both hides them, or each is hidden itself.
+        let (holder, visible) = if faded { (&*layer.children().unwrap()[0], true) } else { (&**layer, false) };
+        assert_eq!(holder.visible, !faded, "{faded}: {notes:?}");
+        assert_eq!(dashes_of_type(holder), [(false, vec![]), (true, vec![])], "{faded}: {notes:?}");
+        let [look, text] = holder.children().unwrap().as_slice() else { panic!("{faded}: {holder:#?}") };
+        assert_eq!((look.visible, text.visible), (visible, visible), "{faded}: {notes:?}");
+        let members = members(look);
+        assert!(!members.is_empty() && !members.contains(&false), "{faded}: {look:#?}");
+    }
 }
 
 /// Where the look draws the dashes elsewhere (here, not fitted), the type stays plain over its drawn
@@ -11469,7 +11532,7 @@ fn type_with_dashes_aligned_to_corners_that_draws_apart_from_its_look_keeps_it()
         let file = dashed_type_file(width, "", &dashed_type_look(width, dash));
         crate::import::ai::DASH_CHECKS_MADE.set(0);
         let (d, notes) = crate::ai_alone(&private(&file)).unwrap();
-        assert_eq!(dashes_of_type(&d), [(false, vec![]), (true, vec![])], "{width}: {notes:?}");
+        assert_eq!(dashes_of_type(&d.layers[0]), [(false, vec![]), (true, vec![])], "{width}: {notes:?}");
         assert!(d.layers[0].children().unwrap()[0].visual_bounds().is_some(), "{width}: {notes:?}");
         assert_eq!(crate::import::ai::DASH_CHECKS_MADE.get(), made, "{width}");
     }
@@ -11488,7 +11551,7 @@ fn type_with_dashes_aligned_to_corners_shares_the_checks_of_paths() {
         crate::import::ai::DASH_CHECKS_MADE.set(0);
         let (d, notes) = crate::ai_alone(&private(&file)).unwrap();
         assert_eq!(dashed_paths(&d).len(), paths, "{notes:?}");
-        let all = dashes_of_type(&d);
+        let all = dashes_of_type(&d.layers[0]);
         let kept = [(false, vec![]), (true, vec![])];
         let opened = [(true, vec![aligned_dashes().unwrap()])];
         assert_eq!(&all[paths..], if live { opened.as_slice() } else { kept.as_slice() }, "{notes:?}");
@@ -11512,7 +11575,7 @@ fn type_with_aligned_dashes_takes_the_place_of_the_group_with_its_look() {
     let styled = format!("{look}1 Xw\n1 A\n{own}{}1 (Dashed) XW\n0 Xw\n0 A\n", named("type_x5F_1"));
     let file = native_with_text(&(library + &aligned_dash_style() + &layer("Art", true, &styled)), &doc);
     let (d, notes) = crate::ai_alone(&private(&file)).unwrap();
-    assert_eq!(dashes_of_type(&d), [(true, vec![aligned_dashes().unwrap()])], "{notes:?}");
+    assert_eq!(dashes_of_type(&d.layers[0]), [(true, vec![aligned_dashes().unwrap()])], "{notes:?}");
     let text = &d.layers[0].children().unwrap()[0];
     assert_eq!((text.opacity, text.visible, text.locked), (0.5, false, true), "{notes:?}");
     assert_eq!(d.variables.objects_of("v_shown"), [text.id], "{notes:?}");
