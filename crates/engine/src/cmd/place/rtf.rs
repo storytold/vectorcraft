@@ -11,8 +11,8 @@
 //! - Code pages: a font's is the one its font table entry names with `\cpg`, else the one its
 //!   `\fcharset` stands for. A font that names none uses the document's: `\ansicpg`, else the
 //!   page of `\ansi`, `\mac`, `\pc` or `\pca`, else Windows-1252. `\fcharset0` is Windows-1252,
-//!   except in a Mac Roman document, where it is Mac Roman, and text in a symbol font
-//!   (`\fcharset2`) reads as Windows-1252. A code page VectorCraft has no table for counts as not
+//!   except in a Mac Roman document, where it is Mac Roman, and `\fcharset2` (a symbol font) is
+//!   Windows-1252 for the text set in it. A code page VectorCraft has no table for counts as not
 //!   named. In the East Asian code pages (932, 936, 949, 950) a lead byte and its trail byte are
 //!   one character, across two `\'hh` too; a lead byte without its trail byte is U+FFFD.
 //! - Character formatting, reset by `\plain`: the font table's font (`\f`, else `\deff`), the size
@@ -550,6 +550,15 @@ impl Reader {
         self.group.dest = dest;
     }
 
+    /// The text after this point is hidden (`\v`) or not. A lead byte waiting for its trail byte
+    /// ends with the text before a change, so no character is part hidden and part visible.
+    fn set_hidden(&mut self, hidden: bool) {
+        if self.group.chars.hidden != hidden {
+            self.finish_bytes();
+            self.group.chars.hidden = hidden;
+        }
+    }
+
     /// Control word `w` with parameter `n`; `starred` when `\*` came before it.
     fn word(&mut self, w: &str, n: Option<i32>, starred: bool) {
         if self.skip > 0 {
@@ -652,7 +661,10 @@ impl Reader {
             "zwnj" => self.text('\u{200C}'),
             "ltrmark" => self.text('\u{200E}'),
             "rtlmark" => self.text('\u{200F}'),
-            "plain" => *c = Chars::default(),
+            "plain" => {
+                self.set_hidden(false);
+                self.group.chars = Chars::default();
+            }
             "fs" => c.half_points = n.unwrap_or(24),
             "b" => c.bold = on,
             "i" => c.italic = on,
@@ -668,7 +680,7 @@ impl Reader {
             "up" => c.shift = n.unwrap_or(6),
             "dn" => c.shift = n.unwrap_or(6).saturating_neg(),
             "cf" => c.color = v,
-            "v" => c.hidden = on,
+            "v" => self.set_hidden(on),
             "pard" => *p = Para::default(),
             "ql" => p.justify = Justify::Left,
             "qc" => p.justify = Justify::Center,
@@ -862,6 +874,12 @@ mod tests {
             (r"\'93\tab A", "\u{FFFD}\tA"),
             (r"\'93\~A", "\u{FFFD}\u{A0}A"),
             (r"\uc0\'93\u233 A", "\u{FFFD}éA"),
+            // Text that becomes hidden or visible cuts a lead byte off too, and a hidden one is not text.
+            (r"\v\'93\v0 ABC", "ABC"),
+            (r"\v\'93\plain ABC", "ABC"),
+            (r"\'93\v\'fa\v0 A", "\u{FFFD}A"),
+            // `\v0` and `\plain` in visible text do not.
+            (r"\'93\v0\'fa\'93\plain\'fa", "日日"),
         ] {
             assert_eq!(text_of(&read(&format!(r"{{\rtf1\ansi\ansicpg932 {body}}}"))), text, "{body}");
         }
