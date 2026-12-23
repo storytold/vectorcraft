@@ -786,14 +786,14 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "texture.mosaicTiles",
             "Mosaic Tiles…",
             TEXTURE,
-            "{tileSize: pt 2..100 (12), groutWidth: pt 1..15 (3; the space between tiles; scaling an object can take it to 0.1..60), lightenGrout: 0..10 (9; how light the grout is)} lays the object in rough-edged square tiles with sunken grout in darker tones of its colours between them, in relief lit from the top of the page",
+            "{tileSize: pt 2..100 (12), groutWidth: pt 1..15 (3; the space between tiles), lightenGrout: 0..10 (9; how light the grout is), _scaled?: object (stored when the object is scaled with its effects: the tileSize and groutWidth that this took past their ranges, which are drawn up to there)} lays the object in rough-edged square tiles with sunken grout in darker tones of its colours between them, in relief lit from the top of the page",
             json!({"tileSize": 12.0, "groutWidth": 3.0, "lightenGrout": 9.0}),
         ),
         r(
             "texture.patchwork",
             "Patchwork…",
             TEXTURE,
-            "{squareSize: pt 0..10 (4; the squares are 5 pt wider than this; scaling an object can take it to -4.5..40), relief: 0..25 (8; how strong the light and shade are)} redraws the object in squares of the brightened colour around their centres, the brighter the higher, a little more or less at random, lit from the top of the page; the object keeps its outline, and squares there take in the white around it",
+            "{squareSize: pt 0..10 (4; the squares are 5 pt wider than this), relief: 0..25 (8; how strong the light and shade are), _scaled?: object (stored when the object is scaled with its effects: the squareSize that this took past its range, which is drawn up to there, in squares of 0.5 to 45 pt)} redraws the object in squares of the brightened colour around their centres, the brighter the higher, a little more or less at random, lit from the top of the page; the object keeps its outline, and squares there take in the white around it",
             json!({"squareSize": 4.0, "relief": 8.0}),
         ),
         r(

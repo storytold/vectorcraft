@@ -140,25 +140,42 @@ pub(super) fn median(v: &[f32], px: &[[u8; 4]], w: usize, h: usize, r: usize) ->
     out
 }
 
-/// The mean of `v` over boxes `rx` × `ry` pixels each way, with white (1) around the raster.
-fn means(v: &[f32], w: usize, h: usize, (rx, ry): (usize, usize)) -> Vec<f32> {
+/// The mean of `v` over boxes that reach `rx` × `ry` pixels beyond the middle one each way, with
+/// white (1) around the raster. Of the pixels at a box's ends only the part it reaches counts.
+fn means(v: &[f32], w: usize, h: usize, (rx, ry): (f64, f64)) -> Vec<f32> {
     let mut mean = v.to_vec();
     if w == 0 || h == 0 {
         return mean;
     }
     let mut tmp = vec![0.0; v.len()];
-    for (len, other, r) in [(w, h, rx), (h, w, ry)] {
-        box_plane(&mean, &mut tmp, len, r);
-        // The boxes count what lies beyond the raster as 0.
-        for row in tmp.chunks_exact_mut(len) {
-            for (i, m) in row.iter_mut().enumerate() {
-                let inside = (i + r).min(len - 1) + 1 - i.saturating_sub(r);
-                *m += (2 * r + 1 - inside) as f32 / (2 * r + 1) as f32;
-            }
+    // The means over the box of whole pixels inside, and the one with both end pixels whole.
+    let mut wider = Vec::new();
+    for (len, other, reach) in [(w, h, rx), (h, w, ry)] {
+        let reach = reach.clamp(0.0, w.max(h) as f64);
+        let r = reach as usize;
+        whole_means(&mean, &mut tmp, len, r);
+        let part = reach - r as f64;
+        if part > 0.0 {
+            wider.resize(v.len(), 0.0);
+            whole_means(&mean, &mut wider, len, r + 1);
+            let share = (part * (2 * r + 3) as f64 / (2.0 * reach + 1.0)) as f32;
+            tmp.iter_mut().zip(&wider).for_each(|(m, wider)| *m += (wider - *m) * share);
         }
         transpose(&tmp, &mut mean, len, other);
     }
     mean
+}
+
+/// The means of `src` over `2 r + 1` pixels of its rows of `len`, with white (1) past their ends.
+fn whole_means(src: &[f32], out: &mut [f32], len: usize, r: usize) {
+    box_plane(src, out, len, r);
+    // The boxes count what lies beyond the raster as 0.
+    for row in out.chunks_exact_mut(len) {
+        for (i, m) in row.iter_mut().enumerate() {
+            let inside = (i + r).min(len - 1) + 1 - i.saturating_sub(r);
+            *m += (2 * r + 1 - inside) as f32 / (2 * r + 1) as f32;
+        }
+    }
 }
 
 /// Light a surface `high` over the pixels (0..1 each, as high as white where there is no art) from
@@ -167,7 +184,7 @@ fn means(v: &[f32], w: usize, h: usize, (rx, ry): (usize, usize)) -> Vec<f32> {
 fn light_from_above(px: &mut [[u8; 4]], w: usize, h: usize, place: &Place, value: &[f32], high: &[f32], gain: f64) {
     // The box each side of the slope covers: `ACROSS` along the page's x, `STEP` along its y.
     let [a, b, c, d, _, _] = place.to_px.as_coeffs();
-    let half = |x: f64, y: f64| (0.5 * (x.abs() * ACROSS + y.abs() * STEP - 1.0)).round().clamp(0.0, w.max(h) as f64) as usize;
+    let half = |x: f64, y: f64| (0.5 * (x.abs() * ACROSS + y.abs() * STEP - 1.0)).round();
     let mean = means(high, w, h, (half(a, c), half(b, d)));
     // One step down the page, at least a pixel.
     let k = STEP.max(place.px);
@@ -278,10 +295,11 @@ pub(super) fn craquelure(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSp
 
 /// How much of the pixel at `b` across and `a` along the grout lines of pattern `salt` is grout:
 /// lines `grout` wide between tiles `tile` wide, eaten into the tiles unevenly on both sides.
-fn grout_along(salt: u64, a: f64, b: f64, tile: f64, grout: f64, px: f64) -> f64 {
+pub(super) fn grout_along(salt: u64, a: f64, b: f64, tile: f64, grout: f64, px: f64) -> f64 {
     let pitch = tile + grout;
     let Some(j0) = cell(b / pitch + 0.5) else { return 0.0 };
-    let (bite, rag) = (0.24 * tile, 0.4 * (tile / 6.0).min(1.0));
+    // The raggedness leaves a fifth of thin grout at least, so its lines don't break off.
+    let (bite, rag) = (0.24 * tile, (0.4 * (tile / 6.0).min(1.0)).min(0.2 * grout));
     let mut cover: f64 = 0.0;
     for j in [j0, j0.wrapping_sub(1), j0.wrapping_add(1)] {
         // Each line runs a little beside its place on the grid, and wanders.
@@ -292,9 +310,17 @@ fn grout_along(salt: u64, a: f64, b: f64, tile: f64, grout: f64, px: f64) -> f64
         let side = if off >= 0.0 { 1 } else { 2 };
         let edge =
             0.45 * grout + bite * drift(salt + side, a / (0.42 * pitch), j).max(0.0) + rag * (drift(salt + 2 + side, a / 2.2, j).round() - 0.8);
-        cover = cover.max(hard(edge - off.abs(), px));
+        if grout < px {
+            // Lines thinner than a pixel shade every pixel they cross, by their share of it. A pixel
+            // that spans several lines holds as large a share of grout as one pitch does.
+            let across = px.min(pitch);
+            let within = |edge: f64| ((edge - off.abs()) / across + 0.5).clamp(0.0, 1.0);
+            cover += within(edge) - within(-edge);
+        } else {
+            cover = cover.max(hard(edge - off.abs(), px));
+        }
     }
-    cover
+    cover.min(1.0)
 }
 
 /// Mosaic Tiles: the object laid in rough square tiles `tile` across with sunken grout `grout` wide
@@ -315,7 +341,9 @@ pub(super) fn mosaic_tiles(px: &mut [[u8; 4]], w: usize, h: usize, space: &Pixel
                 return 1.0;
             }
             let q = place.at(i % w, i / w);
-            let sunk = grout_along(SALT_TILES, q.x, q.y, tile, grout, place.px).max(grout_along(SALT_TILES + 100, q.y, q.x, tile, grout, place.px));
+            let along = grout_along(SALT_TILES, q.x, q.y, tile, grout, place.px);
+            let down = grout_along(SALT_TILES + 100, q.y, q.x, tile, grout, place.px);
+            let sunk = along + down - along * down;
             let v = f64::from(*v);
             (v + (top * v.powf(1.45) - v) * sunk * takes(space, v)) as f32
         })
@@ -384,6 +412,9 @@ pub(super) fn patchwork(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpa
         return;
     }
     let relief = relief.clamp(0.0, 25.0);
+    // How long a point of the edges' shade, the seams and the lumps is: squares scaled below the
+    // smallest the dialog offers keep the look of those.
+    let point = (side / PATCH_EXTRA).min(1.0);
     // Where a square's mean colour is read along each axis, in squares, and how much each reading
     // counts: a Gaussian of 0.3 squares, out to 0.75. Large pixels need fewer readings.
     let steps = (1.2 * side / place.px).ceil().clamp(1.0, 5.0) as i32;
@@ -394,9 +425,9 @@ pub(super) fn patchwork(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpa
         })
         .collect();
     let whole = readings.iter().map(|(_, weight)| weight).sum::<f64>().powi(2) as f32;
-    // Each reading is the mean of the pixels nearest it. The canvas around the object is white; how
-    // transparent the object is doesn't count.
-    let half = (0.5 * (0.75 * side / f64::from(steps) / place.px - 1.0)).round().clamp(0.0, w.max(h) as f64) as usize;
+    // Each reading is the mean of the pixels up to halfway to the next one, so none is left out. The
+    // canvas around the object is white; how transparent the object is doesn't count.
+    let half = 0.5 * (0.75 * side / f64::from(steps) / place.px - 1.0);
     let planes: [Vec<f32>; 3] = std::array::from_fn(|c| {
         let plane: Vec<f32> = px.iter().map(|p| if p[3] > 0 { straight(*p)[c] } else { 1.0 }).collect();
         means(&plane, w, h, (half, half))
@@ -439,15 +470,17 @@ pub(super) fn patchwork(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpa
         let Some(own) = get(0) else { return };
         let (fx, fy) = (q.x - i as f64 * side, q.y - j as f64 * side);
         // The squares' upper and lower edges are a little worn.
-        let worn = (relief / 8.0).min(1.0) * (0.5 * drift(SALT_PATCH + 1, q.x / 2.5, j)).max(0.0);
+        let worn = (relief / 8.0).min(1.0) * (0.5 * drift(SALT_PATCH + 1, q.x / (2.5 * point), j)).max(0.0);
         // How much of the pixel lies between `from` and `to` points from an edge `d` away.
-        let band =
-            |d: f64, from: f64, to: f64| (((to - d) / place.px + 0.5).clamp(0.0, 1.0) - ((from - d) / place.px + 0.5).clamp(0.0, 1.0)).max(0.0);
+        let band = |d: f64, from: f64, to: f64| {
+            let within = |to: f64| ((to * point - d) / place.px + 0.5).clamp(0.0, 1.0);
+            (within(to) - within(from)).max(0.0)
+        };
         let (outer, inner) = (band(side - fy, 0.0, 1.0 + worn), band(side - fy, 1.0 + worn, 2.0 + worn));
         let (first, second) = (band(fy, 0.0, 1.0), band(fy, 1.0, 2.0));
         let mut light = relief * (PATCH_TOP[0] * first + PATCH_TOP[1] * second - PATCH_BOTTOM[0] * outer - PATCH_BOTTOM[1] * inner);
         // Lumps in the paint, faint next to the edges.
-        light += relief * PATCH_LUMPS * (value_noise(SALT_PATCH + 2, q.x / 2.5, q.y / 2.0) - 0.5);
+        light += relief * PATCH_LUMPS * (value_noise(SALT_PATCH + 2, q.x / (2.5 * point), q.y / (2.0 * point)) - 0.5);
         let shade = takes(space, height(own.colour));
         light *= shade;
         // A lower square below lies in the shadow of the one above it; a higher one catches light.

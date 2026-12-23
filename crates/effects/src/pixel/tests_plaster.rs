@@ -306,14 +306,118 @@ fn patchwork_squares_average_fine_stripes() {
     assert!((180..230).contains(&middle), "{middle}");
 }
 
+/// No pixel lies between a square's readings: stripes a pixel wide give every square the same half
+/// tone, wherever its readings fall.
+#[test]
+fn patchwork_squares_average_stripes_as_fine_as_the_pixels() {
+    let stripes = image(|x, _| grey(if x % 2 == 0 { 0 } else { 255 }));
+    // Squares of 13 points from the centre (48): the middles of the four across the raster.
+    let d = run("texture.patchwork", json!({"squareSize": 8, "relief": 0}), &stripes);
+    let tones = [28, 41, 54, 67].map(|x| at(&d, x, 54)[0]);
+    assert!(tones.iter().all(|t| (175..210).contains(t)), "{tones:?}");
+}
+
+/// The parameters of effect `id` made with `p` once its object is scaled by `s`.
+fn scaled(id: &str, p: serde_json::Value, s: f64) -> serde_json::Value {
+    let mut e = Effect { id: id.into(), params: p, visible: true };
+    crate::scale_effect(&mut e, s);
+    e.params
+}
+
 /// A scaled object's squares go past the sizes the dialog offers.
 #[test]
 fn patchwork_draws_scaled_squares_of_any_size() {
     let ramp = image(|x, _| grey(100 + x as u8));
     // The tone changes at the left edge of each square: the darkest pixel, its seam.
-    let across = |square: f64| {
-        let d = run("texture.patchwork", json!({"squareSize": square, "relief": 0}), &ramp);
+    let across = |square: f64, s: f64| {
+        let d = run("texture.patchwork", scaled("texture.patchwork", json!({"squareSize": square, "relief": 0}), s), &ramp);
         (49..90).find(|x| at(&d, *x, 50)[0] < at(&d, x - 1, 50)[0]).map(|x| x + 1 - 48)
     };
-    assert_eq!((across(-1.0), across(13.0)), (Some(4), Some(18)));
+    assert_eq!((across(3.0, 0.5), across(4.0, 2.0)), (Some(4), Some(18)));
+}
+
+/// The shade, the seams and the lumps of squares scaled below the smallest the dialog offers shrink
+/// with them: the art stays as bright.
+#[test]
+fn patchwork_keeps_its_brightness_when_scaled_down() {
+    let mean = |s: f64, zoom: usize| {
+        let (d, _) = run_zoomed("texture.patchwork", scaled("texture.patchwork", json!({"squareSize": 0}), s), grey(128), zoom);
+        let inside: Vec<f64> = d.as_chunks::<4>().0.iter().filter(|p| p[3] > 0).map(|p| f64::from(p[0])).collect();
+        inside.iter().sum::<f64>() / inside.len() as f64
+    };
+    let own = mean(1.0, 8);
+    for (s, zoom) in [(0.5, 8), (0.2, 8), (0.2, 1), (0.1, 1)] {
+        let small = mean(s, zoom);
+        assert!((small / own - 1.0).abs() < 0.06, "{own} at its own size, {small} scaled by {s} at {zoom} px a point");
+    }
+}
+
+/// Only scaling takes sizes past their documented ranges, and tiles as far as their grout.
+#[test]
+fn scaling_widens_the_ranges_of_scaled_sizes_only() {
+    let sizes = |p: serde_json::Value| match fx("texture.mosaicTiles", p) {
+        PixelFx::MosaicTiles { tile, grout, .. } => (tile, grout),
+        other => panic!("{other:?}"),
+    };
+    let own = json!({"tileSize": 12, "groutWidth": 3});
+    for (s, expected) in [(20.0, (240.0, 60.0)), (0.125, (1.5, 0.375))] {
+        let enlarged = scaled("texture.mosaicTiles", own.clone(), s);
+        assert_eq!(sizes(enlarged.clone()), expected, "scaled by {s}");
+        // Scaled back, the effect is as it was.
+        assert_eq!(scaled("texture.mosaicTiles", enlarged, 1.0 / s), json!({"tileSize": 12.0, "groutWidth": 3.0}));
+    }
+    // Sizes typed out of range are drawn as the ranges' ends, scaled.
+    assert_eq!(sizes(scaled("texture.mosaicTiles", json!({"tileSize": 500, "groutWidth": 50}), 2.0)), (200.0, 30.0));
+    // Files from before scales were stored hold only the scaled sizes: scaling back restores them.
+    assert_eq!(sizes(scaled("texture.mosaicTiles", json!({"tileSize": 240, "groutWidth": 60}), 0.05)), (12.0, 3.0));
+    // An object scaled down still takes every size the dialog offers, and sizes typed between two
+    // scalings scale as they are.
+    let mut small = scaled("texture.mosaicTiles", own, 0.125);
+    small["groutWidth"] = json!(15);
+    assert_eq!(sizes(small.clone()), (1.5, 15.0));
+    small["tileSize"] = json!(60);
+    assert_eq!(sizes(scaled("texture.mosaicTiles", small, 8.0)), (480.0, 120.0));
+    // A stored size that is none is left out.
+    for v in [json!(null), json!(4), json!({"tileSize": "900"}), json!({"tileSize": null}), json!({"squareSize": 900})] {
+        assert_eq!(sizes(json!({"tileSize": 900, "groutWidth": 0, "_scaled": v})), (100.0, 1.0));
+    }
+    // Patchwork's whole squares scale, 5 points more than their size, up to 45 points.
+    let square = |p: serde_json::Value| match fx("texture.patchwork", p) {
+        PixelFx::Patchwork { square, .. } => square,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(square(scaled("texture.patchwork", json!({"squareSize": 10}), 2.0)), 25.0);
+    assert_eq!(square(scaled("texture.patchwork", json!({"squareSize": 0}), 0.5)), -2.5);
+    assert_eq!(square(scaled("texture.patchwork", json!({"squareSize": 10}), 9.0)), 40.0);
+    assert_eq!(square(scaled("texture.patchwork", json!({"squareSize": 0}), 0.01)), -4.5);
+}
+
+/// Far zoomed out, a pixel that spans several tiles holds as much grout as the tiles do up close.
+#[test]
+fn mosaic_grout_keeps_its_share_zoomed_out() {
+    let (tile, grout) = (12.0, 3.0);
+    let mean = |px: f64, n: u32| {
+        let at = |k: u32| (f64::from(k) + 0.5) * 300.0 / f64::from(n) - 150.0;
+        (0..n * n).map(|k| plaster::grout_along(88, at(k % n), at(k / n), tile, grout, px)).sum::<f64>() / f64::from(n * n)
+    };
+    let close = mean(0.5, 600);
+    for px in [5.0, 20.0, 60.0] {
+        let far = mean(px, 100);
+        assert!((far / close - 1.0).abs() < 0.15, "{close} up close, {far} at {px} points a pixel");
+    }
+}
+
+/// Thin grout is ragged too, but its lines run on without a gap, drawn finer than a pixel or not.
+#[test]
+fn thin_mosaic_grout_has_no_gaps() {
+    for (tile, grout, px) in [(12.0, 1.0, 0.05), (8.0, 0.5, 0.05), (4.0, 0.3, 0.05), (8.0, 0.5, 1.0), (4.0, 0.3, 1.0)] {
+        // The first line lies within half a pitch of 0.
+        let half = 0.5 * (tile + grout);
+        let widest = |a: f64| {
+            let across = (0..(2.0 * half / px) as usize).map(|k| (k as f64 + 0.5) * px - half);
+            across.map(|b| plaster::grout_along(88, a, b, tile, grout, px)).sum::<f64>() * px
+        };
+        let thinnest = (0..800).map(|k| widest(0.25 * f64::from(k))).fold(f64::INFINITY, f64::min);
+        assert!(thinnest > 0.1 * grout, "{thinnest} points of {grout} between tiles of {tile} at {px} points a pixel");
+    }
 }

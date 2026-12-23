@@ -43,7 +43,6 @@ pub use brushstrokes::{STROKE_DIRECTIONS, StrokeDirection};
 pub use distort::{GLASS_TEXTURES, GLASS_TEXTURES_LOADED, GlassTexture};
 pub use loaded::{LOADED, LoadedTexture, TEXTURE_IMAGE, texture};
 pub use pixelate::{MEZZOTINT_TYPES, Mezzotint};
-pub(crate) use plaster::PATCH_EXTRA;
 pub use sketch::{HALFTONE_TYPES, HalftonePattern};
 pub use texture::{GRAIN_TYPES, Grain, LIGHT_DIRECTIONS, Light, TEXTURES, TEXTURES_LOADED, Texture};
 
@@ -589,18 +588,12 @@ pub(crate) fn parse(id: &str, p: &Value) -> Option<PixelFx> {
             contrast: num(p, "contrast", 50.0).clamp(0.0, 100.0),
             kind: Grain::parse(text(p, "grainType", "regular")),
         },
-        "texture.mosaicTiles" => PixelFx::MosaicTiles {
-            tile: num(p, "tileSize", 12.0).clamp(2.0, 100.0),
-            // The dialog offers 1 to 15; scaling an object goes past them.
-            grout: num(p, "groutWidth", 3.0).clamp(0.1, 60.0),
-            lighten: num(p, "lightenGrout", 9.0).clamp(0.0, 10.0),
-        },
+        "texture.mosaicTiles" => {
+            PixelFx::MosaicTiles { tile: TILE_SIZE.drawn(p), grout: GROUT_WIDTH.drawn(p), lighten: num(p, "lightenGrout", 9.0).clamp(0.0, 10.0) }
+        }
         "texture.patchwork" => {
             let sizes = plaster::PATCH_SIZES;
-            PixelFx::Patchwork {
-                square: num(p, "squareSize", 4.0).clamp(*sizes.start(), *sizes.end()),
-                relief: num(p, "relief", 8.0).clamp(0.0, 25.0),
-            }
+            PixelFx::Patchwork { square: SQUARE_SIZE.drawn(p).clamp(*sizes.start(), *sizes.end()), relief: num(p, "relief", 8.0).clamp(0.0, 25.0) }
         }
         "texture.stainedGlass" => PixelFx::StainedGlass {
             cell: num(p, "cellSize", 10.0).clamp(2.0, 50.0),
@@ -891,6 +884,82 @@ const TIE: f64 = 1e-9;
 
 /// The intrinsic texture frame kept when geometry effects are expanded.
 const TEXTURE_BASIS: &str = "_textureBasis";
+
+/// The sizes that scaling an object with its effects took past their ranges, by parameter: it tells
+/// them from sizes out of range that someone typed ([`ScaledSize::drawn`]).
+const SCALED: &str = "_scaled";
+
+/// A size that scaling an object with its effects can take past the range the effect documents.
+struct ScaledSize {
+    key: &'static str,
+    default: f64,
+    range: (f64, f64),
+    /// How much longer than the size what it draws is. The whole of it scales.
+    extra: f64,
+}
+
+const TILE_SIZE: ScaledSize = ScaledSize { key: "tileSize", default: 12.0, range: (2.0, 100.0), extra: 0.0 };
+const GROUT_WIDTH: ScaledSize = ScaledSize { key: "groutWidth", default: 3.0, range: (1.0, 15.0), extra: 0.0 };
+const SQUARE_SIZE: ScaledSize = ScaledSize { key: "squareSize", default: 4.0, range: (0.0, 10.0), extra: plaster::PATCH_EXTRA };
+
+fn scaled_sizes(id: &str) -> &'static [ScaledSize] {
+    match id {
+        "texture.mosaicTiles" => &[TILE_SIZE, GROUT_WIDTH],
+        "texture.patchwork" => &[SQUARE_SIZE],
+        _ => &[],
+    }
+}
+
+impl ScaledSize {
+    fn scale(&self, v: f64, s: f64) -> f64 {
+        (v + self.extra) * s - self.extra
+    }
+
+    /// The size that parameters `p` draw: the one they give, held to the range, or to the size that
+    /// scaling reached where that lies further out (at most a thousand times either way).
+    fn drawn(&self, p: &Value) -> f64 {
+        let (lo, hi) = self.range;
+        let reached = p.get(SCALED).and_then(|m| m.get(self.key)).and_then(Value::as_f64);
+        let (from, to) = reached.map_or((lo, hi), |v| {
+            let v = v.clamp(self.scale(lo, 1e-3), self.scale(hi, 1e3));
+            (lo.min(v), hi.max(v))
+        });
+        num(p, self.key, self.default).clamp(from, to)
+    }
+}
+
+/// Distance `v` of parameter `key` of effect `id`, scaled by `s`.
+pub(crate) fn scale_length(id: &str, key: &str, v: f64, s: f64) -> f64 {
+    scaled_sizes(id).iter().find(|size| size.key == key).map_or(v * s, |size| size.scale(v, s))
+}
+
+/// Keep in `p`, the parameters of effect `id` scaled by `s`, how far past their ranges this took
+/// the sizes that the parameters `before` drew.
+pub(crate) fn keep_scaled(id: &str, before: &Value, p: &mut Value, s: f64) {
+    let sizes = scaled_sizes(id);
+    let Some(p) = p.as_object_mut().filter(|_| !sizes.is_empty()) else { return };
+    let mut past = serde_json::Map::new();
+    for size in sizes {
+        let (v, (lo, hi)) = (size.scale(size.drawn(before), s), size.range);
+        // Scaled back to an end of the range but for rounding, a size is in range.
+        if v.is_finite() && !(lo - 1e-9..=hi + 1e-9).contains(&v) {
+            past.insert(size.key.into(), serde_json::json!(v));
+        }
+    }
+    if past.is_empty() {
+        p.remove(SCALED);
+    } else {
+        p.insert(SCALED.into(), Value::Object(past));
+    }
+}
+
+/// Can `v` be the `_scaled` of effect `id`: an object of numbers for the sizes that the effect
+/// draws past their ranges once they are scaled? `None` for an effect without such sizes.
+pub fn valid_scaled(id: &str, v: &Value) -> Option<bool> {
+    let sizes = scaled_sizes(id);
+    let valid = |m: &serde_json::Map<String, Value>| m.iter().all(|(k, v)| v.is_number() && sizes.iter().any(|size| size.key == k));
+    (!sizes.is_empty()).then(|| v.as_object().is_some_and(valid))
+}
 
 /// Read a stored texture frame: four finite linear coefficients with a finite inverse.
 /// Rendering and command validation use the same rule for saved effect parameters.
