@@ -187,6 +187,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("scaleSymbolArtStrokes", "General", "Options", "Scale Strokes in Symbol Instances", bool),
     p!("trimInnerStrokeLobes", "General", "Options", "Trim Inner Stroke Lobes on Tight Curves", bool),
     p!("transformAgainFollowsHistory", "General", "Options", "Transform Again Follows Undo History", bool),
+    p!("wireframesTraceStrokesAsLines", "General", "Options", "Expand as Wireframes Traces Strokes as Single Lines", bool),
     p!("zoomWithMouseWheel", "General", "Options", "Zoom with Mouse Wheel", bool),
     p!("ctrlWheelScrollsSideways", "General", "Options", "Scroll Sideways with Cmd/Ctrl + Wheel", bool),
     p!("altSelectsMenuBar", "General", "Options", "Alt Key Selects the Menu Bar", bool),

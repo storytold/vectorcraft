@@ -189,6 +189,11 @@ pub struct Prefs {
     /// step they go to, so Transform Again repeats the transformation the history now ends on.
     /// Off (the default), Undo and Redo leave it as the last transformation made.
     pub transform_again_follows_history: bool,
+    /// General › Expand as Wireframes Traces Strokes as Single Lines: on, a stroked shape gives its
+    /// own path with Rotate and the solid inside its path with Extrude & Bevel and Inflate, with the
+    /// exceptions of [`vectorcraft_render::effects::WireStrokes::SingleLines`]. Off (the
+    /// default), it gives the edges of the band each stroke is outlined to. Revolve does not use it.
+    pub wireframes_trace_strokes_as_lines: bool,
     pub zoom_with_mouse_wheel: bool,
     /// While Zoom with Mouse Wheel is off, Cmd/Ctrl-wheel scrolls sideways instead of zooming.
     pub ctrl_wheel_scrolls_sideways: bool,
@@ -1003,6 +1008,7 @@ impl Default for Prefs {
             scale_symbol_art_strokes: false,
             trim_inner_stroke_lobes: false,
             transform_again_follows_history: false,
+            wireframes_trace_strokes_as_lines: false,
             zoom_with_mouse_wheel: false,
             ctrl_wheel_scrolls_sideways: true,
             alt_selects_menu_bar: false,
