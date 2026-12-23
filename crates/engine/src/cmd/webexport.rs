@@ -654,8 +654,7 @@ fn art_measured(doc: &Document, s: &WebSettings) -> Option<Rect> {
         return None;
     }
     // Drawing the image reads the placed files, whose brush art the region holds.
-    vectorcraft_render::placed_document::read_drawn_files(doc);
-    vectorcraft_render::encode::output_bounds(doc)
+    vectorcraft_render::encode::read_output_bounds(doc)
 }
 
 /// [`region`] with the art as [`art_measured`] gives it.

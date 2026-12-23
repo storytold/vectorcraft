@@ -503,7 +503,12 @@ pub(super) fn art_page(cmd: &str, format: &str, doc: &Document, p: &Value, left_
         return Ok(None);
     }
     let doc = &*doc.without_edit_modes();
-    let bounds = bounds_without(doc, format, &left_out).ok_or_else(|| bad(cmd, "nothing to export: the document has no visible art"))?;
+    let bounds = if prepares_its_files(format) {
+        crate::cmd::place::document::measured_full(doc, |full| bounds_without(full, format, &left_out))
+    } else {
+        bounds_without(doc, format, &left_out)
+    };
+    let bounds = bounds.ok_or_else(|| bad(cmd, "nothing to export: the document has no visible art"))?;
     let mut q = super::export::without_artboards(p);
     if let Some(o) = q.as_object_mut() {
         o.remove("useArtboards");
@@ -522,16 +527,32 @@ pub fn export_art_bounds(doc: &Document, format: &str) -> Option<Rect> {
     bounds_without(doc, format, &|n| format == "hpgl" && vectorcraft_cad::hpgl::write::plots_nothing(doc, n))
 }
 
+/// [`export_art_bounds`] with the files of linked art back, as the page of the exported file is
+/// measured.
+pub fn output_art_bounds(doc: &Document, format: &str) -> Option<Rect> {
+    crate::cmd::place::document::measured_full(doc, |full| export_art_bounds(full, format))
+}
+
 /// Whether the page of a format is measured by plain paths and strokes. HP-GL plots the paths;
 /// DXF and DWG use the region to set the drawing's origin and omit objects wholly outside it.
 pub(super) fn page_uses_paths(format: &str) -> bool {
     matches!(format, "hpgl" | "dxf" | "dwg")
 }
 
-/// The bounds of the art of `doc` as it is held for a `format` file, including brush art unless the
-/// page uses paths.
+/// The bounds of the art of `doc` as it is held for a `format` file, including brush art, that of
+/// placed files not read yet too, unless the page uses paths.
 fn page_bounds(doc: &Document, format: &str) -> Option<Rect> {
-    if page_uses_paths(format) { vectorcraft_render::encode::art_bounds_as_held(doc) } else { vectorcraft_render::encode::output_bounds_as_held(doc) }
+    if page_uses_paths(format) {
+        vectorcraft_render::encode::art_bounds_as_held(doc)
+    } else {
+        vectorcraft_render::encode::read_output_bounds_as_held(doc)
+    }
+}
+
+/// Whether the encoder of a format takes the original document, for its editing data, and prepares
+/// the placed files of what it draws itself.
+fn prepares_its_files(format: &str) -> bool {
+    matches!(format, "vectorcraft" | "template" | "ai" | "pdf" | "eps" | "svg" | "svgz")
 }
 
 /// The bounds ([`page_bounds`]) of the visible art of `doc` with the objects that `left_out` picks hidden
@@ -1130,9 +1151,8 @@ pub fn encode_all(doc: &Document, format: &str, p: &Value) -> Result<Encoded> {
 
 pub(super) fn encode_all_with_base(doc: &Document, format: &str, p: &Value, base: LinkBase<'_>) -> Result<Encoded> {
     let format = super::writable(C, Some(format), None)?.id;
-    // Formats with editing data prepare their drawn output separately from their original
-    // document. Other formats only need the placed files' art.
-    if !matches!(format, "vectorcraft" | "template" | "ai" | "pdf" | "eps" | "svg" | "svgz") {
+    // Other formats only need the placed files' art.
+    if !prepares_its_files(format) {
         let (full, warnings) = crate::cmd::place::document::full_documents(doc);
         let _reads = full.use_prepared_placed_reads();
         if !warnings.is_empty() {

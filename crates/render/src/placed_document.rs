@@ -747,20 +747,23 @@ pub fn exact_placed_art(p: &PlacedDocument, blob: &ImageBlob, depth: usize) -> O
 /// are left out. Every symbol, pattern and graph design of `doc` counts as drawn.
 pub fn read_drawn_files(doc: &Document) {
     /// The placed documents in `n` that are hidden, by address.
-    fn hidden(n: &Node, inside: bool, out: &mut HashSet<*const Node>) {
-        let inside = inside || !n.visible || n.is_template();
-        if inside && matches!(n.kind, NodeKind::PlacedDocument(_)) {
-            out.insert(n);
-        }
-        if let Some(mask) = n.extras().mask.as_deref() {
-            hidden(&mask.art, inside, out);
-        }
-        n.children().into_iter().flatten().for_each(|c| hidden(c, inside, out));
+    fn hidden(n: &Node, out: &mut HashSet<*const Node>) {
+        let mut placed = |n: &Node, held: bool| {
+            if matches!(n.kind, NodeKind::PlacedDocument(_)) {
+                if held {
+                    out.insert(std::ptr::from_ref(n));
+                } else {
+                    out.remove(&std::ptr::from_ref(n));
+                }
+            }
+        };
+        vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| placed(c, true));
+        vectorcraft_brush::walk_shown(n, false, &mut |c| placed(c, false));
     }
     fn read(doc: &Document, art: Option<&Node>, depth: usize, seen: &mut HashSet<(String, usize)>) {
         let drawn: Vec<&Node> = doc.layers.iter().map(Arc::as_ref).chain(art).collect();
         let mut left_out = HashSet::new();
-        drawn.iter().for_each(|n| hidden(n, false, &mut left_out));
+        drawn.iter().for_each(|n| hidden(n, &mut left_out));
         let mut placed = vec![];
         let mut found = |n: &Node, p: &PlacedDocument| {
             if !left_out.contains(&std::ptr::from_ref(n)) {
@@ -775,13 +778,14 @@ pub fn read_drawn_files(doc: &Document) {
                 }
             });
         }
-        let brushed: Vec<&Node> = drawn
-            .into_iter()
-            .chain(doc.symbols.iter().map(|s| s.art.as_ref()))
+        let resources: Vec<&Node> = doc
+            .symbols
+            .iter()
+            .map(|s| s.art.as_ref())
             .chain(doc.graph_designs.iter().map(|g| g.art.as_ref()))
             .chain(doc.patterns.iter().flat_map(|p| p.art.iter().map(Arc::as_ref)))
             .collect();
-        placed.extend(vectorcraft_brush::brush_dependencies(doc, &brushed));
+        placed.extend(vectorcraft_brush::drawn_brush_dependencies(doc, &drawn, &resources));
         for p in &placed {
             let Some(blob) = doc.images.get(&p.key).filter(|_| seen.insert((p.key.clone(), depth))) else { continue };
             if let Some(ExactPlacedArt::Document { read: file, saved_preview: false }) = exact_placed_art(p, blob, depth) {

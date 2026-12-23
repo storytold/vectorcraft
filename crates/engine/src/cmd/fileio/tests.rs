@@ -888,7 +888,7 @@ fn pictures_and_bounds_leave_template_sublayers_out_of_a_layers_appearance() {
             assert!(expected.is_some(), "{look}: {id:?}");
             assert_eq!(super::export::ObjectCrops::new(&template.0, &drawn).get(id), expected, "{look}: {id:?}");
         }
-        let exported = |doc: &vectorcraft_doc::Document, id| super::isolated(doc, &[id], "Part").unwrap().0;
+        let exported = |doc: &vectorcraft_doc::Document, id| super::export::isolated(doc, &[id], "Part").unwrap().0;
         assert!(exported(&template.0, template.1).node(template.2).is_some(), "{look}: the layer keeps its template for editing");
         assert!(exported(&template.0, template.2).node(template.2).is_some(), "{look}: an object of the template, chosen itself");
     }
@@ -1045,7 +1045,7 @@ fn symbol_instance_crops_leave_template_sublayers_out_of_symbol_art() {
     for look in LOOKS {
         let crop = |sublayer| {
             let (doc, id, blue) = dressed_instance(look, sublayer);
-            let (exported, _) = super::isolated(&doc, &[id], "Part").unwrap();
+            let (exported, _) = super::export::isolated(&doc, &[id], "Part").unwrap();
             assert_eq!(symbol_holds(&exported, blue), sublayer != Sublayer::EmptyTemplate, "{look}: the exported symbol art");
             super::export::export_crop(&doc, &[id]).unwrap()
         };

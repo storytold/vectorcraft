@@ -147,31 +147,100 @@ fn auto_slices_of_the_art_hold_its_brush_art() {
     assert!(near(covered, web_region(&s), 1e-3), "{covered:?}");
 }
 
-/// The slices and the saved image hold the brush art of a placed file that has not been read yet, as
-/// they do once it is read: `slice.list` gives the slices Save for Web cuts.
-#[test]
-fn auto_slices_hold_the_brush_art_of_a_placed_file_not_read_yet() {
+/// A session on a 400 × 300 document that shows a file placed with the line of [`nib_session`],
+/// selected. The line's bounds, 1 pt wide, are centered on 200, 150; the nib paints 10 pt to each
+/// side, [`PLACED_NIB`]. Also the placed file's id, and the folder `name` of the file.
+fn placed_nib_session(name: &str) -> (Session, NodeId, vectorcraft_testkit::TempDir) {
     let (file, _, _) = nib_session();
-    let dir = vectorcraft_testkit::TempDir::new("slices-placed-nib");
+    let dir = vectorcraft_testkit::TempDir::new(name);
     let path = dir.join("nib.vectorcraft");
     std::fs::write(&path, vectorcraft_format::save_file(&file.doc().unwrap().doc)).unwrap();
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
-    // The line's bounds, 1 pt wide, are centered on 200, 150; the nib paints 10 pt to each side.
-    s.execute("file.place", &json!({"path": path.to_string_lossy(), "at": [200, 150], "crop": "bounding"})).unwrap();
+    let r = s.execute("file.place", &json!({"path": path.to_string_lossy(), "at": [200, 150], "crop": "bounding"})).unwrap();
+    let id = NodeId(r["ids"][0].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    (s, id, dir)
+}
+
+/// The box of the brush art that [`placed_nib_session`] places.
+const PLACED_NIB: Rect = Rect::new(190.0, 130.0, 210.0, 170.0);
+
+/// Let go of what placing the file of [`placed_nib_session`] read, by preparing the document with
+/// previews only.
+fn forget_placed_nib(s: &Session) {
+    let doc = &s.doc().unwrap().doc;
+    drop(vectorcraft_doc::placed_document::with_previews(|| doc.with_placed_art().into_owned()));
+    assert!(vectorcraft_render::encode::output_bounds(doc).unwrap().x0 > 195.0, "only the line's box is measured");
+}
+
+/// The page of an export of the art holds the brush art of a placed file that has not been read
+/// yet, as it does once the file is read.
+#[test]
+fn an_export_page_holds_the_brush_art_of_a_placed_file_not_read_yet() {
+    let (mut s, id, _dir) = placed_nib_session("pages-placed-nib");
+    let nib_sized = |(w, h): (f64, f64), what: &str| {
+        assert!((w - PLACED_NIB.width()).abs() <= 1.0 && (h - PLACED_NIB.height()).abs() <= 1.0, "{what}: {w} × {h}");
+    };
+    for format in ["png", "svg", "eps", "pdf"] {
+        forget_placed_nib(&s);
+        let file = b64(&s.execute("document.export", &json!({"format": format, "useArtboards": false})).unwrap());
+        let size = match format {
+            "png" => png_size(&file),
+            "svg" => view_size(std::str::from_utf8(&file).unwrap()),
+            "eps" => {
+                let b = dsc_box(&file, "HiResBoundingBox");
+                (b.width(), b.height())
+            }
+            _ => {
+                let text = String::from_utf8_lossy(&file);
+                let page = text.split_once("/MediaBox").unwrap().1.split_once('[').unwrap().1.split(']').next().unwrap();
+                let v: Vec<f64> = page.split_whitespace().map(|n| n.parse().unwrap()).collect();
+                (v[2] - v[0], v[3] - v[1])
+            }
+        };
+        nib_sized(size, format);
+    }
+
+    forget_placed_nib(&s);
+    let r = s.execute("document.exportForScreens", &json!({"fullDocument": true, "formats": [{"format": "png"}]})).unwrap();
+    nib_sized(png_size(&b64(&r["files"][0])), "Full Document");
+
+    forget_placed_nib(&s);
+    let r = s.execute("document.exportSelection", &json!({"format": "png"})).unwrap();
+    nib_sized(png_size(&b64(&r)), "the selection");
+
+    forget_placed_nib(&s);
+    s.execute("assets.add", &json!({"ids": [id]})).unwrap();
+    forget_placed_nib(&s);
+    let listed = s.execute("assets.list", &json!({})).unwrap();
+    let b: Vec<f64> = listed["assets"][0]["bounds"].as_array().unwrap().iter().map(|n| n.as_f64().unwrap()).collect();
+    nib_sized((b[2], b[3]), "a listed asset");
+
+    forget_placed_nib(&s);
+    let r = s.execute("css.export", &json!({"rasterize": true})).unwrap();
+    let css = r["data"].as_str().unwrap();
+    let px = |key: &str| -> f64 {
+        let prefix = format!("{key}: ");
+        let value = css.lines().find_map(|l| l.trim().strip_prefix(&prefix)).unwrap_or_else(|| panic!("{key} in {css}"));
+        value.trim_end_matches("px;").parse().unwrap()
+    };
+    nib_sized((px("width"), px("height")), "the CSS rule");
+    nib_sized(png_size(&b64(&r["images"][0])), "the CSS picture");
+}
+
+/// The slices and the saved image hold the brush art of a placed file that has not been read yet, as
+/// they do once it is read: `slice.list` gives the slices Save for Web cuts.
+#[test]
+fn auto_slices_hold_the_brush_art_of_a_placed_file_not_read_yet() {
+    let (mut s, _, _dir) = placed_nib_session("slices-placed-nib");
     s.execute("object.slice.create", &json!({"x": 198, "y": 148, "width": 4, "height": 4})).unwrap();
     s.execute("object.slice.clipToArtboard", &json!({"on": false})).unwrap();
-    let doc = s.doc().unwrap().doc.clone();
-    // Placing the file read it. Preparing the document with previews only lets the read go.
-    let unread = || {
-        drop(vectorcraft_doc::placed_document::with_previews(|| doc.with_placed_art().into_owned()));
-        assert!(vectorcraft_render::encode::output_bounds(&doc).unwrap().x0 > 195.0, "only the line's box is measured");
-    };
-    unread();
+    forget_placed_nib(&s);
     let (covered, count) = listed_slices(&mut s);
-    assert!(near(covered, Rect::new(190.0, 130.0, 210.0, 170.0), 0.5), "{covered:?}");
+    assert!(near(covered, PLACED_NIB, 0.5), "{covered:?}");
     assert_eq!(count, 5, "the slice, and a slice above, below, left and right of it");
-    unread();
+    forget_placed_nib(&s);
     let saved = s.execute("document.exportForWeb", &json!({"format": "png24", "clipToArtboard": false})).unwrap();
     assert_eq!(saved["files"].as_array().unwrap().len(), count);
     let (w, h) = (saved["width"].as_f64().unwrap(), saved["height"].as_f64().unwrap());
@@ -318,7 +387,7 @@ fn object_crops_match_the_crop_of_an_isolated_object() {
     let drawn = doc.without_template_sublayers();
     let crops = ObjectCrops::new(&doc, &drawn);
     for id in [top, nested_id, member_id, clip_id, hidden_id, layer, group, moved_id] {
-        let expected = export_crop(&doc, &[id]);
+        let expected = export::export_crop(&doc, &[id]);
         assert!(expected.is_some(), "{id:?}");
         assert_eq!(crops.get(id), expected, "{id:?}");
     }

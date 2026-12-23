@@ -91,10 +91,10 @@ pub(crate) use batch::{
 pub use dxf::{UNSUPPORTED, Unsupported, unsupported, write_hint};
 pub use encode::{
     ARTBOARD_PARAMS, ArtboardPick, Encoded, Note, NoteKind, encode, encode_all, encode_with_notes, encode_with_warnings, export_art_bounds,
-    note_texts,
+    note_texts, output_art_bounds,
 };
 pub(crate) use encode::{anti_alias, background, with_single_artboard};
-pub(crate) use export::{EXPORT_PARAMS, ObjectCrops, export_crop, isolated};
+pub(crate) use export::{EXPORT_PARAMS, ObjectCrops, OutputCrops};
 pub use export::{expand_export_presets, export_doc, export_source, for_format, selection_doc, unused_option_notes};
 pub(crate) use export::{include_artboard_fill, rasterize_band_fallback_over};
 pub(crate) use load::decode_native_file;

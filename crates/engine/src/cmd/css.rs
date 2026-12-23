@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::NodeId;
 use vectorcraft_svg::{CssOptions, CssSheet, css_rules_with};
 
-use super::fileio::{Note, ObjectCrops, default_name, encode_with_notes, isolated, note_texts, write_file};
+use super::fileio::{Note, ObjectCrops, OutputCrops, default_name, encode_with_notes, note_texts, write_file};
 use super::{CommandSpec, Result, Session, bad, cmd, has_doc, named_ids, targets};
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -42,13 +42,29 @@ fn options(p: &Value, cmd: &str) -> Result<CssOptions> {
     CssOptions::deserialize(p).map_err(|e| bad(cmd, format!("CSS options: {e}")))
 }
 
-/// The CSS of objects `ids` (back to front) with the options of `p`.
-fn sheet(s: &Session, p: &Value, ids: Vec<NodeId>, cmd: &str) -> Result<CssSheet> {
+/// The CSS of objects `ids` (back to front) with the options of `p`, and with `rasterize` what
+/// measured its pictures, which cuts them out.
+fn sheet(s: &Session, p: &Value, ids: Vec<NodeId>, cmd: &str) -> Result<(CssSheet, Option<OutputCrops>)> {
     let opts = options(p, cmd)?;
     let d = &s.doc()?.doc;
-    let drawn = d.without_template_sublayers();
-    let crops = ObjectCrops::new(d, &drawn);
-    Ok(css_rules_with(d, &d.paint_order(ids), &opts, &|n| crops.get(n.id)))
+    let ids = d.paint_order(ids);
+    // Only pictures are measured, and only the files they show are opened.
+    let pictures = std::cell::RefCell::new(vec![]);
+    let sheet = css_rules_with(d, &ids, &opts, &|n| {
+        pictures.borrow_mut().push(n.id);
+        None
+    });
+    let pictures = pictures.into_inner();
+    if pictures.is_empty() {
+        return Ok((sheet, None));
+    }
+    let output = OutputCrops::of(d, &pictures);
+    let sheet = output.measure(&pictures, |full| {
+        let drawn = full.without_template_sublayers();
+        let crops = ObjectCrops::new(full, &drawn);
+        css_rules_with(d, &ids, &opts, &|n| crops.get(n.id))
+    });
+    Ok((sheet, Some(output)))
 }
 
 /// Every object of the active document: its layers.
@@ -76,7 +92,7 @@ fn result(sheet: &CssSheet) -> Value {
 
 fn selection(s: &mut Session, p: &Value) -> Result<Value> {
     let ids = targets(s, p)?;
-    Ok(result(&sheet(s, p, ids, "css.selection")?))
+    Ok(result(&sheet(s, p, ids, "css.selection")?.0))
 }
 
 /// Checks the form of the `ids` or `id` that `p` gives a command that exports every object and does
@@ -88,7 +104,7 @@ fn unused_ids(p: &Value) -> Result<()> {
 fn generate(s: &mut Session, p: &Value) -> Result<Value> {
     unused_ids(p)?;
     let ids = everything(s)?;
-    Ok(result(&sheet(s, p, ids, "css.generate")?))
+    Ok(result(&sheet(s, p, ids, "css.generate")?.0))
 }
 
 /// The string `p` gives for `key`, or `None` when `p` leaves it out. Any value given that is not a
@@ -109,7 +125,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         }
         other => return Err(bad(C, format!("scope must be selection or all (got {other})"))),
     };
-    let sheet = sheet(s, p, ids, C)?;
+    let (sheet, output) = sheet(s, p, ids, C)?;
     if sheet.rules.is_empty() {
         let why = if sheet.skipped > 0 {
             "the objects are unnamed: name them, or give unnamed: true"
@@ -125,8 +141,8 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let mut images = Vec::new();
     let mut notes: Vec<Note> = sheet.warnings.iter().cloned().map(Note::loss).collect();
     for r in &sheet.rules {
-        let Some(name) = &r.image else { continue };
-        let (d, _) = isolated(doc, &[r.id], name).ok_or_else(|| bad(C, format!("{} paints nothing to rasterize", r.selector)))?;
+        let (Some(name), Some(output)) = (&r.image, &output) else { continue };
+        let (d, _) = output.isolated(&[r.id], name).ok_or_else(|| bad(C, format!("{} paints nothing to rasterize", r.selector)))?;
         let (png, given) = encode_with_notes(&d, "png", &json!({}))?;
         images.push((name, png));
         for n in given {

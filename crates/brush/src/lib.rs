@@ -25,6 +25,7 @@ use std::sync::Arc;
 use craft_geom::{BezPath, Rect};
 use serde::{Deserialize, Serialize};
 use vectorcraft_color::{BlendMode, Paint};
+use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, Node, NodeId, NodeKind, StrokeLayer};
 
 pub use colorize::{art_colors, colorize, instance_art, stain, tint_node};
@@ -1197,6 +1198,47 @@ pub fn scope_placed_brushes(doc: &mut Document) {
 /// The placed documents in the art of the brushes that visible strokes of `art` draw with, those of
 /// the brushes used in that art included.
 pub fn brush_dependencies(doc: &Document, art: &[&Node]) -> Vec<vectorcraft_doc::PlacedDocument> {
+    dependencies(doc, |f| art.iter().for_each(|n| walk_with_masks(n, &mut |c| f(c))), |n, f| walk_with_masks(n, &mut |c| f(c)))
+}
+
+/// [`brush_dependencies`] of what drawing shows: `drawn` without its hidden objects and template
+/// layers, and all the art in `resources`. A brush draws its art whatever the visibility of the
+/// art's root, and without the hidden objects in it ([`walk_shown`]).
+pub fn drawn_brush_dependencies(doc: &Document, drawn: &[&Node], resources: &[&Node]) -> Vec<vectorcraft_doc::PlacedDocument> {
+    let art = |f: &mut dyn FnMut(&Node)| {
+        drawn.iter().for_each(|n| walk_shown(n, false, &mut |c| f(c)));
+        resources.iter().for_each(|n| walk_with_masks(n, &mut |c| f(c)));
+    };
+    dependencies(doc, art, |n, f| walk_shown(n, true, &mut |c| f(c)))
+}
+
+/// Visit `n` and what drawing shows in it, opacity-mask art included, without hidden objects and
+/// template layers. `forced`: `n` is drawn whatever its own visibility, as mask art is. The steps of
+/// a blend with two keys or more show its hidden keys and the hidden objects in them.
+pub fn walk_shown<'a>(n: &'a Node, forced: bool, f: &mut dyn FnMut(&'a Node)) {
+    fn walk<'a>(n: &'a Node, forced: bool, steps: bool, f: &mut dyn FnMut(&'a Node)) {
+        if !forced && !steps && (!n.visible || n.is_template()) {
+            return;
+        }
+        f(n);
+        if let Some(mask) = n.extras().mask.as_deref() {
+            walk(&mask.art, true, steps, f);
+        }
+        let steps = steps || matches!(&n.kind, NodeKind::Blend { children, .. } if children.len() > 1);
+        for c in n.children().into_iter().flatten() {
+            walk(c, false, steps, f);
+        }
+    }
+    walk(n, forced, false, f);
+}
+
+/// The placed documents in the art of the brushes that visible strokes of the objects `art` visits
+/// draw with. `in_brush` visits the objects of a brush's art to look at.
+fn dependencies(
+    doc: &Document,
+    art: impl Fn(&mut dyn FnMut(&Node)),
+    in_brush: impl Fn(&Node, &mut dyn FnMut(&Node)),
+) -> Vec<vectorcraft_doc::PlacedDocument> {
     // The built-in brushes carry no placed artwork.
     if !doc.unknown.contains_key(DOC_KEY) {
         return Vec::new();
@@ -1219,14 +1261,12 @@ pub fn brush_dependencies(doc: &Document, art: &[&Node]) -> Vec<vectorcraft_doc:
             }
         }
     };
-    for root in art {
-        vectorcraft_doc::swatches::walk_with_masks(root, &mut |node| enqueue(node, &mut pending));
-    }
+    art(&mut |node| enqueue(node, &mut pending));
     let mut placements = Vec::new();
     while let Some(name) = pending.pop_first() {
         let Some(brush) = stored_brush(doc, &name) else { continue };
         for root in brush.art() {
-            vectorcraft_doc::swatches::walk_with_masks(root, &mut |node| {
+            in_brush(root, &mut |node| {
                 if let NodeKind::PlacedDocument(placed) = &node.kind {
                     placements.push(placed.as_ref().clone());
                 }

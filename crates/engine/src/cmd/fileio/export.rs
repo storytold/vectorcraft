@@ -11,8 +11,9 @@ use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobe
 
 use crate::DocState;
 
+use super::super::place::document::full_placed_documents;
 use super::super::{Result, Session, bad, check_switches, edit, number_or, switch_or, text_param};
-use super::encode::{page_uses_paths, single_artboard};
+use super::encode::{page_uses_paths, with_single_artboard};
 use super::{
     ARTBOARD_PARAMS, Format, check_images_in, check_linked_scripts, default_name, encode_with_warnings, merge, with_black_output, writable,
     write_encoded, write_or_return,
@@ -658,7 +659,7 @@ pub fn selection_doc(st: &DocState, cmd: &str, format: &str) -> Result<(Document
     let ids = artwork_of(st);
     let doc = &st.doc;
     let (mut d, bounds) = if page_uses_paths(format) {
-        isolated_with_measure(doc, &ids, "Selection", vectorcraft_render::effect_bounds)
+        crop_by(doc, &ids, vectorcraft_render::effect_bounds).map(|b| (with_single_artboard(alone(doc, &ids), b, "Selection"), b))
     } else {
         isolated(doc, &ids, "Selection")
     }
@@ -694,9 +695,33 @@ fn artwork_of(st: &DocState) -> Vec<NodeId> {
 /// ([`vectorcraft_render::output_bounds`]; symbol instances are measured by their art), with what
 /// the layers and groups that hold them apply (a clipping group or layer is measured by its clip)
 /// and without the template sublayers in them ([`Document::without_template_sublayers`]), `None`
-/// when they have none.
+/// when they have none. A placed file counts as far as it is read: [`OutputCrops`] reads it first.
 pub(crate) fn export_crop(doc: &Document, ids: &[NodeId]) -> Option<craft_geom::Rect> {
-    isolated_art(doc, ids, vectorcraft_render::output_bounds).1
+    crop_by(doc, ids, vectorcraft_render::output_bounds)
+}
+
+/// [`export_crop`] according to `measure`. A template layer that holds one of `ids` shows it, so the
+/// crop empties template sublayers once the objects are in their layers.
+fn crop_by(doc: &Document, ids: &[NodeId], measure: impl Fn(&SymbolBoxes, &Node) -> Option<craft_geom::Rect>) -> Option<craft_geom::Rect> {
+    let mut drawn = enclosed(doc, &ids.iter().copied().collect(), true);
+    Document::empty_template_sublayers(&mut drawn);
+    let filtered = doc.without_template_sublayers();
+    let symbols = filtered.symbol_boxes();
+    drawn.iter().filter_map(|l| measure(&symbols, l)).reduce(|a, b| a.union(b))
+}
+
+/// `doc` with only objects `ids`, each in the layers and groups that hold it ([`enclosed`], made
+/// visible). A template layer that holds one of them shows it.
+fn alone(doc: &Document, ids: &[NodeId]) -> Document {
+    let mut d = doc.clone();
+    d.layers = enclosed(doc, &ids.iter().copied().collect(), true);
+    d
+}
+
+/// Read the placed files that objects `ids` of `doc` show, for the crops measured after
+/// ([`vectorcraft_render::placed_document::read_drawn_files`]).
+fn read_files_of(doc: &Document, ids: &[NodeId]) {
+    vectorcraft_render::placed_document::read_drawn_files(&alone(doc, ids));
 }
 
 /// The [`export_crop`]s of many single objects of one document. The members of each layer or group
@@ -733,43 +758,51 @@ impl<'a> ObjectCrops<'a> {
     }
 }
 
-/// The layers of [`isolated`] and their crop according to `measure`. A template layer that holds one
-/// of `ids` shows it, so the crop empties template sublayers once the objects are in their layers.
-fn isolated_art(
-    doc: &Document,
-    ids: &[NodeId],
-    measure: impl Fn(&SymbolBoxes, &Node) -> Option<craft_geom::Rect>,
-) -> (Vec<Arc<Node>>, Option<craft_geom::Rect>) {
-    let keep: HashSet<NodeId> = ids.iter().copied().collect();
-    let layers = enclosed(doc, &keep, true);
-    let mut drawn = layers.clone();
-    Document::empty_template_sublayers(&mut drawn);
-    let filtered = doc.without_template_sublayers();
-    let symbols = filtered.symbol_boxes();
-    let bounds = drawn.iter().filter_map(|l| measure(&symbols, l)).reduce(|a, b| a.union(b));
-    (layers, bounds)
+/// The crops of exports of objects of one document, measured as output draws them: with the placed
+/// files back ([`full_placed_documents`]), once for every object measured, and read
+/// ([`read_files_of`]).
+pub(crate) struct OutputCrops {
+    doc: Document,
+    /// `doc` with its placed files back.
+    full: Document,
 }
 
-/// Objects `ids` of `doc` alone, each in the layers and groups that hold it ([`enclosed`], made
-/// visible), with one artboard named `name`: their [`export_crop`] (`None` when they have none).
-/// The template sublayers that the crop leaves out keep their art here, for the editing data of the
-/// file: the writers leave them out of what they draw, except the legacy `.ai` one ([`for_format`]).
+impl OutputCrops {
+    pub(crate) fn new(doc: Document) -> Self {
+        let full = full_placed_documents(&doc).into_owned();
+        Self { doc, full }
+    }
+
+    /// For objects `ids` of `doc` only: the files that just other objects show are not opened.
+    pub(crate) fn of(doc: &Document, ids: &[NodeId]) -> Self {
+        Self::new(alone(doc, ids))
+    }
+
+    /// What `measure` finds of the document with its files back, those that objects `ids` show read.
+    pub(crate) fn measure<T>(&self, ids: &[NodeId], measure: impl FnOnce(&Document) -> T) -> T {
+        let _reads = self.full.use_prepared_placed_reads();
+        read_files_of(&self.full, ids);
+        measure(&self.full)
+    }
+
+    /// The [`export_crop`] of objects `ids`.
+    pub(crate) fn crop(&self, ids: &[NodeId]) -> Option<craft_geom::Rect> {
+        self.measure(ids, |full| export_crop(full, ids))
+    }
+
+    /// Objects `ids` [`alone`], with one artboard named `name`: their [`Self::crop`] (`None` when
+    /// they have none). The template sublayers that the crop leaves out keep their art here, for the
+    /// editing data of the file: the writers leave them out of what they draw, except the legacy
+    /// `.ai` one ([`for_format`]).
+    pub(crate) fn isolated(&self, ids: &[NodeId], name: &str) -> Option<(Document, craft_geom::Rect)> {
+        let bounds = self.crop(ids)?;
+        Some((with_single_artboard(alone(&self.doc, ids), bounds, name), bounds))
+    }
+}
+
+/// [`OutputCrops::isolated`] of objects `ids` of `doc`, for one export.
 pub(crate) fn isolated(doc: &Document, ids: &[NodeId], name: &str) -> Option<(Document, craft_geom::Rect)> {
-    isolated_with_measure(doc, ids, name, vectorcraft_render::output_bounds)
-}
-
-/// Builds the isolated document with one artboard sized to the bounds from `measure`.
-fn isolated_with_measure(
-    doc: &Document,
-    ids: &[NodeId],
-    name: &str,
-    measure: impl Fn(&SymbolBoxes, &Node) -> Option<craft_geom::Rect>,
-) -> Option<(Document, craft_geom::Rect)> {
-    let (layers, bounds) = isolated_art(doc, ids, measure);
-    let bounds = bounds?;
-    let mut d = single_artboard(doc, bounds, name);
-    d.layers = layers;
-    Some((d, bounds))
+    OutputCrops::of(doc, ids).isolated(ids, name)
 }
 
 /// `doc`, objects alone ([`isolated`]), without the template sublayers that the crop leaves out, when

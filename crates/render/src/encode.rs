@@ -278,6 +278,33 @@ pub fn output_bounds_as_held(doc: &Document) -> Option<Rect> {
     doc.layers.iter().fold(art_bounds_as_held(doc), |acc, l| craft_geom::union_opt(acc, fx::brush_art_bounds(&symbols, l)))
 }
 
+/// [`output_bounds`] of `doc` with the placed files its art shows read first
+/// ([`crate::placed_document::read_drawn_files`]), as drawing the output reads them: the page of an
+/// export is then the same before and after the document is drawn.
+pub fn read_output_bounds(doc: &Document) -> Option<Rect> {
+    let doc = &*doc.without_template_sublayers();
+    crate::placed_document::read_drawn_files(doc);
+    output_bounds_as_held(doc)
+}
+
+/// [`read_output_bounds`] of `doc` with the art of its template sublayers ([`output_bounds_as_held`]),
+/// whose files are read too: the effects of the layers around them take in that art.
+pub fn read_output_bounds_as_held(doc: &Document) -> Option<Rect> {
+    let template_sublayer = |n: &Node| n.is_template() && !doc.layers.iter().any(|l| l.id == n.id);
+    if doc.any_node(template_sublayer) {
+        let mut shown = doc.clone();
+        shown.edit_nodes_where(template_sublayer, |n| {
+            if let NodeKind::Layer { template, .. } = &mut n.kind {
+                *template = false;
+            }
+        });
+        crate::placed_document::read_drawn_files(&shown);
+    } else {
+        crate::placed_document::read_drawn_files(doc);
+    }
+    output_bounds_as_held(doc)
+}
+
 /// The slices of `doc` as laid out and numbered ([`Document::slice_layout`]). With Clip to Artboard
 /// off, the auto slices cover what web output draws: [`output_bounds`] of the document without its
 /// opacity-mask or symbol editing layer. A placed file counts with its brush art once it is read:
@@ -293,17 +320,16 @@ pub fn slice_layout(doc: &Document) -> Vec<SliceArea> {
 pub fn output_slice_layout(doc: &Document) -> Vec<SliceArea> {
     doc.slice_layout(|d| {
         let d = d.without_edit_modes();
-        crate::placed_document::read_drawn_files(&d);
-        crate::effects::stroke::without_lobe_fallback(|| output_bounds(&d))
+        crate::effects::stroke::without_lobe_fallback(|| read_output_bounds(&d))
     })
 }
 
-/// The first artboard (else the art, [`output_bounds`]) rendered with a transparent background, its
+/// The first artboard (else the art, [`read_output_bounds`]) rendered with a transparent background, its
 /// longer side `max_side` pixels: the picture of a native file's embedded preview, and of the
 /// thumbnail `vectorcraft-cli thumbnail` writes for file managers. `None` when the document has
 /// no artboard and no art, or the region can't be rendered at that size ([`crate::raster_size`]).
 pub fn first_artboard(doc: &Document, max_side: u32) -> Option<Rendered> {
-    let r = doc.artboards.first().map(|a| a.rect).or_else(|| output_bounds(doc))?;
+    let r = doc.artboards.first().map(|a| a.rect).or_else(|| read_output_bounds(doc))?;
     let scale = f64::from(max_side) / r.width().max(r.height());
     crate::raster_size(r, scale).ok()?;
     Some(Renderer::new().render_region(&doc.without_template_sublayers(), r, scale, false))

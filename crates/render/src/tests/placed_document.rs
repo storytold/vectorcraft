@@ -1323,6 +1323,66 @@ fn read_drawn_files_reads_the_files_of_brush_art_and_leaves_out_hidden_ones() {
     assert!(!read(hidden), "nothing draws it");
 }
 
+/// Files in the art of brushes that only a hidden path, a path in a hidden group or one in a template
+/// layer draws with are not read, nor is a hidden object's file in the art of a brush that is drawn.
+#[test]
+fn read_drawn_files_leaves_out_the_brush_art_that_drawing_does_not_show() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+
+    let _serial = serial();
+    vectorcraft_doc::placed_document::set_loader(gated_blue_page);
+    let uses = ["shown", "hidden-path", "hidden-group", "template-layer", "hidden-blend-key"];
+    let key = |name: &str| format!("read-drawn-files-unseen-{name}");
+    let mut d = Document::new(100.0, 100.0);
+    for name in uses.iter().chain(&["hidden-in-brush"]) {
+        d.images.insert(key(name), ImageBlob::new("application/json", key(name).into_bytes()));
+    }
+    let brushes = uses.map(|name| {
+        let mut art = placed_node(d.alloc_id().0, &key(name), 40.0, 20.0, Affine::IDENTITY);
+        if name == "shown" {
+            let mut unseen = placed_node(d.alloc_id().0, &key("hidden-in-brush"), 40.0, 20.0, Affine::IDENTITY);
+            unseen.visible = false;
+            art = Node::group(d.alloc_id(), vec![Arc::new(art), Arc::new(unseen)]);
+            // A brush draws its art whether or not the art itself is hidden.
+            art.visible = false;
+        }
+        Brush { name: name.into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }
+    });
+    vectorcraft_brush::store(&mut d, &brushes);
+    let [shown, mut hidden, in_group, in_template, mut key_path] = uses.map(|name| {
+        let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0);
+        appearance.stroke_mut().unwrap().brush = Some(name.into());
+        Node::path(d.alloc_id(), shapes::line((20.0, 50.0).into(), (80.0, 50.0).into()), appearance)
+    });
+    hidden.visible = false;
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(in_group)]);
+    group.visible = false;
+    let mut sublayer = Node::layer(d.alloc_id(), "Template", vectorcraft_doc::LayerColor::Preset(1));
+    let NodeKind::Layer { template, children, .. } = &mut sublayer.kind else { panic!("a layer") };
+    *template = true;
+    children.push(Arc::new(in_template));
+    key_path.visible = false;
+    let black = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0);
+    let other_key = Node::path(d.alloc_id(), shapes::line((20.0, 80.0).into(), (80.0, 80.0).into()), black);
+    let keys = vec![Arc::new(key_path), Arc::new(other_key)];
+    let blend = Node::new(d.alloc_id(), NodeKind::Blend { children: keys, spec: Default::default() });
+    let l = d.layers[0].id;
+    for n in [shown, hidden, group, sublayer, blend] {
+        d.insert(Some(l), 0, n).unwrap();
+    }
+
+    placed_document::read_drawn_files(&d);
+    let read = |name: &str| {
+        let NodeKind::PlacedDocument(p) = placed_node(0, &key(name), 40.0, 20.0, Affine::IDENTITY).kind else { panic!("a placed document") };
+        vectorcraft_doc::placed_document::read_cached(&p).is_some()
+    };
+    assert!(read("shown"), "the brush of a visible path draws it");
+    assert!(read("hidden-blend-key"), "the steps of a blend draw the brush of its hidden key");
+    for name in ["hidden-path", "hidden-group", "template-layer", "hidden-in-brush"] {
+        assert!(!read(name), "nothing draws {name}");
+    }
+}
+
 /// A path with a whole-object effect filled with a pattern whose art is a placed document filters
 /// its content again when a plug-in used only in the placed art is installed and the view pans by
 /// whole pixels.

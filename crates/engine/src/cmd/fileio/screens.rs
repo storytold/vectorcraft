@@ -19,7 +19,7 @@ use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobe
 
 use super::super::{EngineError, NodeId, Result, Session, bad, bool_or, str_param};
 use super::encode::{add_note, single_artboard};
-use super::export::{export_crop, export_reads, isolated, selected_artwork, without_artboards};
+use super::export::{OutputCrops, export_crop, export_reads, selected_artwork, without_artboards};
 use super::naming::{self, NameParts};
 use super::{
     ARTBOARD_PARAMS, ArtboardPick, Format, Note, ReplaceCheck, artboard_file_names_keeping_dots, create_dir, distinct_names_by, merge, note_texts,
@@ -410,7 +410,7 @@ struct Item {
     region: Rect,
     /// Full Document: what a PDF row writes (every artboard of the document).
     every_artboard: Option<Arc<Document>>,
-    /// Does `doc` hold the art of an asset, a layer or the selection alone ([`isolated`])?
+    /// Does `doc` hold the art of an asset, a layer or the selection alone ([`OutputCrops::isolated`])?
     alone: bool,
 }
 
@@ -1639,7 +1639,8 @@ fn encode_and_write(export: ScreenExport, writer: &mut dyn FnMut(&str, &[u8]) ->
                 let d = if legacy && item.every_artboard.is_some() {
                     // The file draws the template layers, so its page holds what the effects of the
                     // layers around them make of them.
-                    let region = vectorcraft_render::encode::output_bounds_as_held(&item.doc).unwrap_or(item.region);
+                    let region = crate::cmd::place::document::measured_full(&item.doc, vectorcraft_render::encode::read_output_bounds_as_held)
+                        .unwrap_or(item.region);
                     Arc::new(board_document(item, region, pdf_doc.is_some()))
                 } else {
                     board_docs
@@ -1799,12 +1800,15 @@ fn items(
     rows: &[Row],
     art: bool,
 ) -> Result<Vec<Item>> {
+    // Without the Full Document or artboards, the crops of the objects cut out.
+    let cut_out = art && !o.full_document && (o.assets.is_some() || o.layers.is_some() || selection.is_some());
+    let crops = cut_out.then(|| OutputCrops::new(Document::clone(doc)));
     // The art of `ids` alone, as an item named `name`.
     let alone = |ids: &[NodeId], name: &str| -> Option<(Arc<Document>, Rect)> {
-        if !art {
+        let Some(crops) = &crops else {
             return Some((doc.clone(), Rect::ZERO));
-        }
-        isolated(doc, &doc.paint_order(ids.iter().copied()), name).map(|(d, r)| (Arc::new(d), r))
+        };
+        crops.isolated(&doc.paint_order(ids.iter().copied()), name).map(|(d, r)| (Arc::new(d), r))
     };
     // Each item's stem follows Windows' file-naming rules, and no two items share one, compared as
     // the item folders are (`fold`).
@@ -1825,11 +1829,14 @@ fn items(
         // draws template sublayers, the bounds hold what the effects of the layers around them
         // make of them.
         let (whole, region) = if art && rows.iter().any(|r| r.format.id != "pdf") {
-            let bounds = if rows.iter().all(|r| r.format.id == "pdf" || super::save::legacy_file(C, r.format, &r.options)) {
-                vectorcraft_render::encode::output_bounds_as_held(doc)
-            } else {
-                vectorcraft_render::encode::output_bounds(doc)
-            }
+            let as_held = rows.iter().all(|r| r.format.id == "pdf" || super::save::legacy_file(C, r.format, &r.options));
+            let bounds = crate::cmd::place::document::measured_full(doc, |full| {
+                if as_held {
+                    vectorcraft_render::encode::read_output_bounds_as_held(full)
+                } else {
+                    vectorcraft_render::encode::read_output_bounds(full)
+                }
+            })
             .ok_or_else(|| bad(C, "nothing to export: the document has no visible art"))?;
             (Arc::new(single_artboard(doc, bounds, &doc.title)), bounds)
         } else {

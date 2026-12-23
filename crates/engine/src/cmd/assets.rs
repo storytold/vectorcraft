@@ -11,7 +11,7 @@ use vectorcraft_doc::{ExportAsset, NodeId};
 
 use super::edit::{refuse_symbol_part, roots_of, selected_roots};
 use super::fileio::{
-    DEFAULT_FORMAT_3D, FORMATS_3D, SCREEN_SETTINGS_KEYS, TEXTURE_SIZE, TEXTURE_SIZES, TextureReads, check_screen_settings, create_dir, export_crop,
+    DEFAULT_FORMAT_3D, FORMATS_3D, OutputCrops, SCREEN_SETTINGS_KEYS, TEXTURE_SIZE, TEXTURE_SIZES, TextureReads, check_screen_settings, create_dir,
     export_screens, image_maps, mesh_file_names, mesh_files_in, replaced, replaces_reply, safe_file_name, screen_file_names_of,
     store_screen_settings, textures, with_screen_export_preset,
 };
@@ -469,11 +469,16 @@ fn rename(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn list(s: &mut Session, _: &Value) -> Result<Value> {
     let d = &s.doc()?.doc;
+    if d.assets.is_empty() {
+        return Ok(json!({ "assets": [] }));
+    }
+    let nodes: Vec<NodeId> = d.assets.iter().flat_map(|a| a.nodes.iter().copied()).collect();
+    let crops = OutputCrops::of(d, &nodes);
     let rows: Vec<Value> = d
         .assets
         .iter()
         .map(|a| {
-            let bounds = export_crop(d, &a.nodes);
+            let bounds = crops.crop(&a.nodes);
             json!({
                 "id": a.id,
                 "name": a.name,

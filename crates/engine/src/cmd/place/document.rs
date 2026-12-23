@@ -545,6 +545,22 @@ pub(crate) fn full_documents(d: &Document) -> (Cow<'_, Document>, Vec<String>) {
     (out, warnings)
 }
 
+/// `d` for measuring its output: its placed documents get their files back as [`full_documents`]
+/// gives them. A linked image has the same box with its preview.
+pub(crate) fn full_placed_documents(d: &Document) -> Cow<'_, Document> {
+    let mut out = Cow::Borrowed(d);
+    recover_placed(&mut out, d, d, LinkBase::default(), &mut vec![], (None, PlacementPass::All), super::super::links::OutputArt::All);
+    out
+}
+
+/// What `measure` finds of `d` as output draws it, with its placed files back
+/// ([`full_placed_documents`]): the size of a page chosen before the encoder prepares the document.
+pub(crate) fn measured_full<T>(d: &Document, measure: impl FnOnce(&Document) -> T) -> T {
+    let full = full_placed_documents(d);
+    let _reads = full.use_prepared_placed_reads();
+    measure(&full)
+}
+
 /// SVG link output resolves readable image paths independently of saved-pixel recovery.
 pub(in crate::cmd) fn full_documents_for_svg_links<'a>(
     d: &'a Document,
