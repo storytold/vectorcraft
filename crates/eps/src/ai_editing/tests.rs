@@ -17100,28 +17100,40 @@ fn area_type_wrapped_past_the_object_limit_is_written_as_outlines() {
 }
 
 /// On a large canvas, area type wrapped by a plain path is written as type and reopens with the
-/// same wrap shapes, the offset at its size.
+/// same wrap shapes, the offset at its size; and so is type wrapped by a path with an opaque fill
+/// under a hidden one, which is one path there, without an art style or its hidden fill.
 #[test]
 fn area_type_wrapped_on_a_large_canvas_stays_type() {
-    let doc = wrapped_body(20_000.0, 20_000.0, Rect::new(1000.0, 1000.0, 9000.0, 9000.0), |doc| {
-        vec![wrapped(square(doc, Rect::new(3000.0, 3000.0, 5000.0, 6000.0), Color::gray(0.5)), -12.5, true)]
-    });
-    let before = area_type(&doc).unwrap();
-    assert_ne!(before.2, 0);
-    let out = export_ai_editing(&doc, &opts()).unwrap();
-    assert!(!out.warnings.iter().any(|w| w == writer::TYPE), "{:?}", out.warnings);
-    let back = read_back(&doc);
-    let after = area_type(&back).expect("area type");
-    assert_eq!((after.0.as_str(), after.2), (before.0.as_str(), before.2));
-    let (b, a) = (area_wrap_region(&doc), area_wrap_region(&back));
-    let close = b.len() == a.len()
-        && b.iter().zip(&a).all(|(b, a)| {
-            b.0.len() == a.0.len()
-                && b.0.iter().zip(&a.0).all(|(x, y)| x.iter().zip(y).all(|(x, y)| (x - y).abs() < 1e-2))
-                && (b.1 - a.1).abs() < 1e-3
-                && b.2 == a.2
+    for hidden in [false, true] {
+        let doc = wrapped_body(20_000.0, 20_000.0, Rect::new(1000.0, 1000.0, 9000.0, 9000.0), |doc| {
+            let mut n = square(doc, Rect::new(3000.0, 3000.0, 5000.0, 6000.0), Color::gray(0.5));
+            if hidden {
+                let fill = FillLayer { visible: false, ..FillLayer::new(solid(Color::BLACK)) };
+                n.appearance.items.push(AppearanceItem::Fill(fill));
+            }
+            vec![wrapped(n, -12.5, true)]
         });
-    assert!(close, "{b:?}\n{a:?}");
+        let over = doc.layers[0].children().unwrap()[1].id;
+        assert_eq!(writer::styled_objects(&doc).contains_key(&over), hidden, "may have an art style");
+        let before = area_type(&doc).unwrap();
+        assert_ne!(before.2, 0, "hidden: {hidden}");
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(!out.warnings.iter().any(|w| w == writer::TYPE), "hidden: {hidden}, {:?}", out.warnings);
+        let back = read_back(&doc);
+        let after = area_type(&back).expect("area type");
+        assert_eq!((after.0.as_str(), after.2), (before.0.as_str(), before.2), "hidden: {hidden}");
+        let path = &back.layers[0].children().unwrap()[1];
+        assert!(matches!(path.kind, NodeKind::Path { .. }), "hidden: {hidden}, {path:?}");
+        let (b, a) = (area_wrap_region(&doc), area_wrap_region(&back));
+        let close = b.len() == a.len()
+            && b.iter().zip(&a).all(|(b, a)| {
+                b.0.len() == a.0.len()
+                    && b.0.iter().zip(&a.0).all(|(x, y)| x.iter().zip(y).all(|(x, y)| (x - y).abs() < 1e-2))
+                    && (b.1 - a.1).abs() < 1e-3
+                    && b.2 == a.2
+            });
+        assert!(close, "hidden: {hidden}, {b:?}\n{a:?}");
+    }
 }
 
 /// Type written as its outlines wraps area type below it by its bounds, as it did before saving,

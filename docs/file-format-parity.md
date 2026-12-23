@@ -287,8 +287,8 @@ private editing data. VectorCraft:
   with a path for each fill and stroke that has its opacity and blending mode. The paths of a clipping path's fills and
   strokes have its opacity mask and visibility variables too. Area type that wraps around a path or compound path whose
   several solid fills and strokes, or whose fill and stroke with an opacity or a blending mode of their own, are kept in
-  an art style is written as type; around one written with a path for each fill and stroke, one with a gradient fill or
-  one with dashes fitted to corners, it is written as outlines. A dynamic symbol's
+  an art style is written as type; around one written with a path for each fill and stroke, one with a gradient fill,
+  one with a brush on a stroke or one with dashes fitted to corners, it is written as outlines. A dynamic symbol's
   instance is written as its art when it changes the fill or stroke of a part written as several paths, anything of a
   part whose one shown fill or stroke has an opacity or a blending mode of its own, or anything in a clipping group whose
   clipping path's fills and strokes are paths of their own. A group with a Pathfinder effect is
