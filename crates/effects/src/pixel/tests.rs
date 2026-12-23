@@ -2731,7 +2731,7 @@ fn halftone_pattern_params_take_defaults_and_stay_in_range() {
     let doc = crate::effect_info("sketch.halftonePattern").unwrap().params;
     let kinds: Vec<HalftonePattern> = HALFTONE_TYPES.iter().map(|(_, v)| HalftonePattern::parse(v)).collect();
     assert_eq!(kinds, [HalftonePattern::Circle, HalftonePattern::Dot, HalftonePattern::Line]);
-    assert!(HALFTONE_TYPES.iter().all(|(_, v)| doc.contains(&format!("\"{v}\""))), "{doc}");
+    assert!(doc.contains("\"circle\"") && doc.contains("\"dot\"") && doc.contains("\"line\""), "{doc}");
     let f = fx("sketch.halftonePattern", json!({"size": 12}));
     assert_eq!(f.outset(Rect::new(0.0, 0.0, 100.0, 50.0)), 0.0);
     assert_eq!(f.reach(1.0), Some(0.0));
