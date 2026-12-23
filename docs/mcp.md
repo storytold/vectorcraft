@@ -19875,7 +19875,8 @@ empty while the frame isn't threaded on that side, shows an arrow when it is, an
 the text doesn't fit (with more than 1,000 such objects selected no ports are drawn). A click on the out
 port with the Selection tool or a Type tool loads the pointer with the text ([create text
 threads](https://helpx.adobe.com/illustrator/desktop/design-with-text/add-manage-text/create-text-threads-between-objects.html)).
-With a Type tool the click also ends the text editing and keeps the typed text. The next click
+With a Type tool the click also ends the text editing and keeps the typed text, and a click on a character that lies
+within the port's reach edits the text instead: click on the frame's side, or on the path, to load it. The next click
 threads it into the closed path, area type or type on a path under the pointer, which becomes the next frame; a click
 on empty canvas makes a new frame of the first one's kind, shape and size with its top-left corner at the click, and a
 drag draws a rectangle for the new frame. A click on the in port works the same way, but the frame placed comes

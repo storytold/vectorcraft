@@ -1123,9 +1123,9 @@ impl TypeTool {
         let inside = cx.tol(PORT_INSIDE_PX) / c[0].hypot(c[1]).max(1e-9);
         let quads = || vectorcraft_text::selection_quads(&self.layout(t), 0, edit::runs_len(&t.runs));
         let over = if let TextKind::Area { frame } = &t.kind {
-            let at = Point::new(if text.before() { at.x - inside } else { at.x + inside }, at.y);
+            let within = Point::new(if text.before() { at.x - inside } else { at.x + inside }, at.y);
             // A space at a line's end can lie outside the frame, where the port takes the press.
-            frame.bounds().is_some_and(|b| b.contains(at)) && quads().iter().any(|q| quad_contains(q, at))
+            frame.bounds().is_some_and(|b| b.contains(within)) && quads().iter().any(|q| quad_contains(q, at))
         } else {
             let port = port_centre(t, if text.before() { Port::In } else { Port::Out }, cx.tol(1.0))?;
             let port = Self::layout_point(cx, id, t, port)?;

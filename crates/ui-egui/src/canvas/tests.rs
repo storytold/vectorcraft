@@ -6025,7 +6025,9 @@ fn double_clicking_type_on_a_port_with_the_direct_selection_tool_puts_the_caret_
     timed(&mut app, 1.15, vec![]);
     assert_eq!(app.session.tool_id(), "type");
     assert!(app.session.tool_wants_text() && !app.session.tool_busy());
-    assert_eq!(app.session.tool_options()["editing"], json!(id));
+    let o = app.session.tool_options();
+    // The in port is at the start of the first line.
+    assert_eq!((&o["editing"], &o["caret"]), (&json!(id), &json!(0)));
 }
 
 /// Double-clicking type set in a family that isn't available asks before the Type tool edits it:

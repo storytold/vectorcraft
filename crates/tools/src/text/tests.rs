@@ -2341,6 +2341,26 @@ fn a_press_on_a_character_beside_a_port_edits_the_text() {
     }
 }
 
+/// With a frame inset, a press just inside the first letter's side is on the letter, though a point
+/// nearer the frame's side by the distance a port takes from the letters is not.
+#[test]
+fn a_press_just_inside_an_inset_character_beside_a_port_edits_the_text() {
+    let (mut d, ids) = area_frames(&["HHH"]);
+    let id = ids[0];
+    let t = text_mut(&mut d, id);
+    t.runs = vec![TextRun::new("HHH", CharStyle { size: 24.0, ..Default::default() })];
+    t.area.inset = 4.0;
+    let (mut sel, p) = (Selection::default(), paint());
+    sel.set([id]);
+    let c = cx(&d, &sel, &p);
+    let at = Point::new(IN_PORT.x + 5.0, IN_PORT.y);
+    assert_eq!(port_at(&c, at), Some((id, Port::In)), "within the port's reach");
+    let mut tool = TypeTool::new("type");
+    assert!(tool.on_character(&c, id, at));
+    click(&mut tool, &c, at.x, at.y);
+    assert_eq!((tool.editing, tool.caret, tool.loaded.is_some()), (Some(id), 0, false));
+}
+
 /// `editAtPress` makes the next press edit the type under it on a port too, that press alone.
 #[test]
 fn edit_at_press_puts_the_caret_on_a_port_once() {
