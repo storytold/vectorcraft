@@ -386,7 +386,7 @@ private editing data. VectorCraft:
   design: the pattern definition it names gives the design's art, with the pattern's tile as its frame, and
   `GD` and `Ge` give a column design's type (vertically scaled, uniformly scaled, repeating or sliding), the
   value one copy stands for and what happens to a repeating design's last copy. Such a definition is a pattern swatch
-  too only when art paints with it. The copies one graph draws may hold 200,000 objects and those of all graphs in a
+  too only when art, a palette swatch or an art style uses it. The copies one graph draws may hold 200,000 objects and those of all graphs in a
   file 1,000,000, the art of opacity masks included, which are VectorCraft's own limits; a graph past them comes in as
   plain art. Other graphs (pie graphs
   with percentages or pies on one center, graphs with other customizations or a design turned in the legend, records of
