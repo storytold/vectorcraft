@@ -591,10 +591,9 @@ struct PdfTrim {
 }
 
 impl AiLayers {
-    /// Decode the editing copy for layer import. Only unfiltered streams count the
-    /// stored bytes needed to justify growing past the ordinary limit.
+    /// Only distinct unfiltered streams can justify growing past the ordinary limit.
     pub fn read_data(opened: &vectorcraft_pdf::Opened) -> Option<Result<Vec<u8>, String>> {
-        opened.read_illustrator_data(|private| ai::decode_private_from(private, opened.illustrator_data_is_unfiltered()))
+        opened.read_illustrator_data(|private| ai::decode_private_from(private, opened.illustrator_data_has_distinct_raw_streams()))
     }
 
     /// Borrow the editing copy already read when trying the layers alone.

@@ -8418,6 +8418,27 @@ fn large_streams_stay_within_the_machine_budget() {
     assert_eq!(large_stream_limit(Some(256 * gib)), large_stream_limit(workstation));
 }
 
+/// Reusing a private stream is valid within the ordinary budget, but its bytes
+/// cannot count twice toward the larger allowance. Equal bytes in distinct objects can.
+#[test]
+fn repeated_private_streams_keep_the_ordinary_limit() {
+    let frame = zstd(b"first");
+    let middle = zstd(b"second");
+    let distinct = vectorcraft_testkit::ai::ai_with_parts(&[b"%AI24_ZStandard_Data", &frame, &middle, &frame], "", "", "");
+    let mut shared = distinct.clone();
+    // Point part four back to part two, keeping all object offsets unchanged.
+    let key = b"/AIPrivateData4 8 0 R";
+    let at = shared.windows(key.len()).position(|w| w == key).unwrap();
+    shared[at..at + key.len()].copy_from_slice(b"/AIPrivateData4 6 0 R");
+    let read = |file: &[u8]| crate::AiLayers::read_data(&vectorcraft_pdf::open_pdf(file, None).unwrap()).unwrap();
+    let expected = b"firstsecondfirst";
+    assert_eq!(read(&shared).unwrap(), expected);
+    crate::with_ai_decode_limits(10, expected.len() as u64, || {
+        assert_eq!(read(&distinct).unwrap(), expected);
+        assert_eq!(read(&shared), Err(too_large_at(10)));
+    });
+}
+
 /// One 128-byte run in a ten-byte Zstandard frame. At the first boundary the
 /// decoded prefix fits the 16:1 rule, although the next allocation would not.
 #[test]
