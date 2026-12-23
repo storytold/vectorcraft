@@ -19264,9 +19264,10 @@ Library surfaces keep their supported PBR maps and UV transforms in all four for
 beside the file as above ([three-d.md](three-d.md#material-library) lists what each format holds). In an OBJ with a
 library surface every picture has a number of its own, `<name>-texture-2.png` and so on, the `map_d` pictures too. If both normal and
 height maps are present, the export keeps the normal map and omits the height map. Retain an original texture package to
-keep both maps. OBJ has no place for an ambient occlusion map or for the edge pixels a clamped texture extends past its
+keep both maps. OBJ, USDA and USDZ hold only the base color and opacity maps of an unlit material, and no emissive map
+when the emissive color is black. OBJ has no place for an ambient occlusion map or for the edge pixels a clamped texture extends past its
 picture, and leaves them out. The reply's `warnings` lists what an export changed or left out, the maps it scaled down to
-4096 pixels along a side included. The pictures of one
+4096 pixels along a side included, but not the maps left out because they have no effect on the surface. The pictures of one
 asset with a library surface take at most 128 MiB, and so does a whole `.gltf` file, which holds them as base64. In OBJ,
 USDA and USDZ, where a picture that several materials share counts once, they also hold at most 536,870,912 pixels, the
 PNG maps prepared for them take at most 128 MiB, and drawing them takes at most 2,147,483,648 pixels, equal pictures
