@@ -1767,6 +1767,14 @@ impl<'a> Writer<'a> {
 
     // ---------- type ----------
 
+    /// Reports the attributes the stories lose to make room for one another
+    /// ([`texts::TextDoc::options_dropped`]), once all the type is written.
+    pub(super) fn lost_type_options(&mut self) {
+        if self.texts.options_dropped() {
+            self.warn(texts::TYPE_ATTRIBUTES);
+        }
+    }
+
     /// Type `n`: a text object stub naming its story in the text document ([`texts`]) when the
     /// text document can hold it, on the layers or in an envelope's contents, outside opacity
     /// masks, pattern tiles, envelopes in symbols' art and art cut to a clipping object; else its outlines

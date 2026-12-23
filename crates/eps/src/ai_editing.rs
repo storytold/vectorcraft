@@ -439,6 +439,7 @@ fn export_held_inner(
         w.lost_links(links);
     }
     let library = w.variable_library() + &w.asset_collection();
+    w.lost_type_options();
     let first = to_art.transform_rect_bbox(board);
     let art = match eps_page {
         // The reader aligns the private bounding box with the actual printed EPS page.

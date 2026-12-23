@@ -33,7 +33,7 @@ use vectorcraft_doc::{
 use crate::{ai_ops, ps};
 
 /// What the text document holds of type, and what it leaves out.
-pub(in crate::ai_editing) const TYPE_ATTRIBUTES: &str = "attributes of type other than its font, size, leading, tracking, baseline shift, character rotation, kerning, language, horizontal and vertical scale, solid fill, solid stroke and its weight, cap, join and miter limit, capitals, small capitals at the document's size, superscript and subscript at the document's proportions, Tate-chu-yoko, Standard Vertical Roman Alignment, Insert Aki, paragraph alignment, indents, space before and after, hyphenation, justification spacing and auto leading, tab stops, right-to-left direction, Kinsoku set, Kinsoku Shori Type, Burasagari and Bunri-Kinshi, and values of these past the limits of the editing data (for example too many tab stops in a paragraph or in the document, too many runs of kerning in a story, the kerning, language, hyphenation, justification and tab stops of a story too large to hold them, underline, kerning before a line's first character, languages the editing data has no number for, OpenType features, swatch links of its colors other than to spot colors, global process colors and Registration, character and paragraph styles, tab leaders, decimal tabs aligned on a character other than a period, single word justification, lists, optical margin alignment, area type's inset spacing, vertical alignment and flow, a minimum first baseline with the Ascent first baseline, the fill and stroke of a type path, and type on a path's effect, alignment and spacing and an end bracket at the very end of an open path) are left out of the editing data for other apps";
+pub(in crate::ai_editing) const TYPE_ATTRIBUTES: &str = "attributes of type other than its font, size, leading, tracking, baseline shift, character rotation, kerning, language, horizontal and vertical scale, solid fill, solid stroke and its weight, cap, join and miter limit, capitals, small capitals at the document's size, superscript and subscript at the document's proportions, Tate-chu-yoko, Standard Vertical Roman Alignment, Insert Aki, paragraph alignment, indents, space before and after, hyphenation, justification spacing and auto leading, tab stops, right-to-left direction, Kinsoku set, Kinsoku Shori Type, Burasagari and Bunri-Kinshi, and values of these past the limits of the editing data (for example too many tab stops in a paragraph or in the document, too many runs of kerning in a story, the kerning, language, hyphenation, justification and tab stops of type in a document too large to hold them, underline, kerning before a line's first character, languages the editing data has no number for, OpenType features, swatch links of its colors other than to spot colors, global process colors and Registration, character and paragraph styles, tab leaders, decimal tabs aligned on a character other than a period, single word justification, lists, optical margin alignment, area type's inset spacing, vertical alignment and flow, a minimum first baseline with the Ascent first baseline, the fill and stroke of a type path, and type on a path's effect, alignment and spacing and an end bracket at the very end of an open path) are left out of the editing data for other apps";
 
 /// The version of the text document's form (`/98 << /0 n >>`), as the newest files users sent have it.
 const STREAM_VERSION: u32 = 14;
@@ -73,6 +73,14 @@ impl V {
             V::Dict(d) => 1 + d.iter().map(|(_, v)| v.count()).sum::<usize>(),
             _ => 1,
         }
+    }
+
+    /// The value at the keys `path` of the dictionaries nested in `self`.
+    fn at(&mut self, path: &[u32]) -> Option<&mut V> {
+        path.iter().try_fold(self, |v, key| match v {
+            V::Dict(d) => d.iter_mut().find(|(k, _)| k == key).map(|(_, v)| v),
+            _ => None,
+        })
     }
 
     fn write(&self, out: &mut Vec<u8>) {
@@ -311,7 +319,8 @@ fn block_spaced(t: &TextObject) -> Cow<'_, TextObject> {
 
 /// Type `t` ([`block_spaced`]) without the attributes its story can do without when it has no room
 /// for them: manual kerning other than 0, language, hyphenation options, justification options and
-/// tab stops. Type with Block on keeps its word spacing, which its sizes are fitted with.
+/// tab stops. Type with Block on keeps its justification options, whose word spacing its sizes are
+/// fitted with.
 fn without_options(t: &TextObject) -> TextObject {
     let mut bare = t.clone();
     for r in &mut bare.runs {
@@ -321,11 +330,36 @@ fn without_options(t: &TextObject) -> TextObject {
     let block = t.dynamic_text && matches!(t.kind, TextKind::Area { .. });
     for p in bare.para_styles_mut() {
         p.hyphenation = HyphenationOptions::default();
-        let d = JustificationOptions::default();
-        p.justification = JustificationOptions { word_spacing: if block { p.justification.word_spacing } else { d.word_spacing }, ..d };
+        if !block {
+            p.justification = JustificationOptions::default();
+        }
         p.tabs.clear();
     }
     bare
+}
+
+/// The entries of a dictionary of the text document.
+type Entries = Vec<(u32, V)>;
+
+/// Calls `f` with each dictionary of the written story `story` that can hold an attribute it can do
+/// without ([`without_options`]), and the keys of those attributes there. `block`: its type has Block
+/// on, whose justification options are not among them.
+fn story_options(story: &mut V, block: bool, f: &mut dyn FnMut(&mut Entries, &[u32])) {
+    // Manual kerning, in the story's text.
+    if let Some(V::Dict(model)) = story.at(&[0]) {
+        f(model, &[8]);
+    }
+    // The hyphenation options and tab stops of a paragraph with its justification options, and the
+    // language of a run.
+    let para: &[u32] = if block { &[10, 11, 12, 13, 14, 15, 30] } else { &[7, 10, 11, 12, 13, 14, 15, 17, 18, 19, 30] };
+    for (key, options) in [(5, para), (6, &[38])] {
+        let Some(V::List(runs)) = story.at(&[0, key, 0]) else { continue };
+        for run in runs {
+            if let Some(V::Dict(features)) = run.at(&[0, 0, key]) {
+                f(features, options);
+            }
+        }
+    }
 }
 
 /// Are the runs of `t` characters (no inline graphics, and none of the characters a story ends its
@@ -1090,6 +1124,8 @@ pub(in crate::ai_editing) struct TextMark {
     values: usize,
     lost: bool,
     planned: usize,
+    options: (usize, usize),
+    options_dropped: bool,
 }
 
 /// The text document being written.
@@ -1115,6 +1151,15 @@ pub(in crate::ai_editing) struct TextDoc {
     /// reader counts in them.
     doc_bytes: usize,
     doc_values: usize,
+    /// The bytes and values of those that are attributes the stories can do without
+    /// ([`story_options`]).
+    options: (usize, usize),
+    /// Whether the stories lose those attributes to make room for another ([`Self::fits`]): they are
+    /// left out when the section is written ([`Self::written_story`]), and the bytes, values and tab
+    /// stops counted are those without them. The stories after it are made without them.
+    options_dropped: bool,
+    /// The stories of area type with Dynamic Text (Block) on.
+    block: HashSet<usize>,
     /// The fonts of the styles written so far, as they resolve.
     resolved: ResolvedFonts,
     /// The swatch links of type's colors looked at so far, by swatch and tint: the art style that
@@ -1493,8 +1538,15 @@ impl TextDoc {
         model.push((10, dict(vec![(0, V::Int(4)), (2, V::Bool(true))])));
         let model = dict(model);
         let view = dict(vec![(0, V::List(frames.iter().map(|f| dict(vec![(0, V::Int(*f as i64))])).collect()))]);
+        let story = self.stories.len();
         self.stories.push(dict(vec![(0, model), (1, view)]));
-        self.stories.len() - 1
+        // The index may be that of a story taken out.
+        if t.dynamic_text && matches!(t.kind, TextKind::Area { .. }) {
+            self.block.insert(story);
+        } else {
+            self.block.remove(&story);
+        }
+        story
     }
 
     /// The frame of type `t`, `canvas` taking the document onto the canvas (y down) and `scale`
@@ -1601,30 +1653,36 @@ impl TextDoc {
 
     /// The story of `whole`, whose lengths are at `scale`, with the frames of `texts` it flows
     /// through; its index. A story the text document has no room for is written without the
-    /// attributes it can do without ([`without_options`]), which [`Self::take_lost`] reports. `None`
-    /// when there is no room for that either.
+    /// attributes it can do without ([`without_options`]), which [`Self::take_lost`] reports, and when
+    /// that leaves too little room, the stories before it lose theirs too ([`Self::options_dropped`]).
+    /// `None` when there is no room for that either.
     fn place(&mut self, whole: &TextObject, texts: &[&TextObject], canvas: Affine, scale: f64) -> Option<usize> {
-        if let Some(story) = self.place_as(whole, texts, canvas, scale) {
+        if !self.options_dropped
+            && let Some(story) = self.place_as(whole, texts, canvas, scale, false)
+        {
             return Some(story);
         }
         let bare = without_options(whole);
-        if bare == *whole {
+        let differs = bare != *whole;
+        // The same story again fits only where the others have attributes to lose.
+        if !differs && !self.options_dropped && self.options == (0, 0) {
             return None;
         }
-        let story = self.place_as(&bare, texts, canvas, scale)?;
-        self.lost = true;
+        let story = self.place_as(&bare, texts, canvas, scale, true)?;
+        self.lost |= differs;
         Some(story)
     }
 
-    /// [`Self::place`] with every attribute of `whole` the text document holds, or `None`.
-    fn place_as(&mut self, whole: &TextObject, texts: &[&TextObject], canvas: Affine, scale: f64) -> Option<usize> {
+    /// [`Self::place`] with every attribute of `whole` the text document holds, or `None`. `drop`: may
+    /// the other stories lose attributes for it ([`Self::fits`])?
+    fn place_as(&mut self, whole: &TextObject, texts: &[&TextObject], canvas: Affine, scale: f64, drop: bool) -> Option<usize> {
         let mark = self.mark();
         if !self.room(whole, texts.len()) {
             return None;
         }
         let frames: Vec<usize> = texts.iter().map(|t| self.frame(t, canvas, scale)).collect();
         let story = self.story(whole, &frames, scale);
-        self.fits(mark).then_some(story)
+        self.fits(mark, drop).then_some(story)
     }
 
     /// Where the frames, stories and fonts written so far end, the bytes of the document they make
@@ -1635,8 +1693,10 @@ impl TextDoc {
 
     /// Whether the frames and stories written since `mark` keep the text document within what the
     /// reader reads of it (its ASCII85, a quarter of the bytes it decodes, with room for the
-    /// resources and settings); when they don't, they are taken out again.
-    fn fits(&mut self, (frames, stories, bytes, text, fonts_before, tab_stops): (usize, usize, usize, usize, usize, usize)) -> bool {
+    /// resources and settings); when they don't, they are taken out again. With `drop`, the stories
+    /// before `mark` lose the attributes they can do without ([`Self::options_dropped`]) when that makes
+    /// the room.
+    fn fits(&mut self, (frames, stories, bytes, text, fonts_before, tab_stops): (usize, usize, usize, usize, usize, usize), drop: bool) -> bool {
         let (mut added, mut values) = (0, 0);
         for v in self.frames.iter().skip(frames).chain(self.stories.iter().skip(stories)) {
             let mut out = vec![];
@@ -1651,10 +1711,32 @@ impl TextDoc {
         let fonts: usize =
             self.fonts.iter().map(|f| f.name.encode_utf16().count() * 2 + 64 + f.design.len() * 12 + f.version.encode_utf16().count() * 2).sum();
         // ASCII85 writes five characters for every four bytes.
-        if total.saturating_add(RESERVE).saturating_add(fonts).saturating_mul(5) / 4 <= crate::import::MAX_TEXT_DOCUMENT / 4
-            && total_values.saturating_add(RESERVE_VALUES) <= crate::import::MAX_TEXT_VALUES
-        {
+        let within = |bytes: usize, values: usize| {
+            bytes.saturating_add(RESERVE).saturating_add(fonts).saturating_mul(5) / 4 <= crate::import::MAX_TEXT_DOCUMENT / 4
+                && values.saturating_add(RESERVE_VALUES) <= crate::import::MAX_TEXT_VALUES
+        };
+        // What the attributes the stories can do without take, in the stories before and in the new.
+        let before = self.options;
+        let mut new = (0, 0);
+        for (i, story) in self.stories.iter_mut().enumerate().skip(stories) {
+            story_options(story, self.block.contains(&i), &mut |entries, options| {
+                for (k, v) in entries.iter().filter(|(k, _)| options.contains(k)) {
+                    let mut out = vec![];
+                    let _ = write!(Bytes(&mut out), " /{k} ");
+                    v.write(&mut out);
+                    new = (new.0 + out.len(), new.1 + v.count());
+                }
+            });
+        }
+        if within(total, total_values) {
             (self.doc_bytes, self.doc_values) = (total, total_values);
+            self.options = (before.0 + new.0, before.1 + new.1);
+            return true;
+        }
+        let (least, least_values) = (total.saturating_sub(before.0), total_values.saturating_sub(before.1));
+        if drop && before != (0, 0) && within(least, least_values) {
+            (self.doc_bytes, self.doc_values, self.options) = (least, least_values, (0, 0));
+            (self.tab_stops, self.options_dropped) = (0, true);
             return true;
         }
         self.frames.truncate(frames);
@@ -1730,7 +1812,14 @@ impl TextDoc {
 
     /// Where the text document written so far ends, for [`Self::take_back`].
     pub(in crate::ai_editing) fn written(&self) -> TextMark {
-        TextMark { at: self.mark(), values: self.doc_values, lost: self.lost, planned: self.planned.len() }
+        TextMark {
+            at: self.mark(),
+            values: self.doc_values,
+            lost: self.lost,
+            planned: self.planned.len(),
+            options: self.options,
+            options_dropped: self.options_dropped,
+        }
     }
 
     /// Take the frames, stories and fonts added since `m` out again, with what they counted. Where
@@ -1745,6 +1834,23 @@ impl TextDoc {
         self.stories.truncate(stories);
         self.fonts.truncate(fonts);
         (self.doc_bytes, self.text_bytes, self.doc_values, self.lost) = (bytes, text, m.values, m.lost);
+        // Stories that lost their options for one taken out have them again.
+        (self.options, self.options_dropped) = (m.options, m.options_dropped);
+    }
+
+    /// Whether the stories lose the attributes they can do without to make room for another.
+    pub(in crate::ai_editing) fn options_dropped(&self) -> bool {
+        self.options_dropped
+    }
+
+    /// Story `i` as the section holds it: without the attributes it can do without when the stories
+    /// lose them ([`Self::options_dropped`]).
+    fn written_story(&self, i: usize, story: &V) -> V {
+        let mut story = clone_v(story);
+        if self.options_dropped {
+            story_options(&mut story, self.block.contains(&i), &mut |entries, options| entries.retain(|(k, _)| !options.contains(k)));
+        }
+        story
     }
 
     /// Whether a thread written since the last call has attributes the text document leaves out, or a
@@ -1869,7 +1975,8 @@ impl TextDoc {
             (16, V::Bool(true)),
             (17, V::Int(0)),
         ]);
-        dict(vec![(0, settings), (1, V::List(self.stories.iter().map(clone_v).collect())), (2, Self::normal_char()), (3, Self::normal_para())])
+        let stories = self.stories.iter().enumerate().map(|(i, story)| self.written_story(i, story)).collect();
+        dict(vec![(0, settings), (1, V::List(stories)), (2, Self::normal_char()), (3, Self::normal_para())])
     }
 }
 
@@ -2058,7 +2165,7 @@ mod tests {
     /// Story `i` of `w` as the text document holds it.
     fn story_text(w: &TextDoc, i: usize) -> String {
         let mut out = vec![];
-        w.stories[i].write(&mut out);
+        w.written_story(i, &w.stories[i]).write(&mut out);
         String::from_utf8_lossy(&out).into_owned()
     }
 
@@ -2161,6 +2268,62 @@ mod tests {
             let written: Vec<&str> = story.split(" /17 ").skip(1).filter_map(|s| s.split_inclusive(']').next()).collect();
             let want = if lost { &spacings[..1] } else { &spacings[..] };
             assert_eq!(written, want, "{first:?}: {story}");
+        }
+    }
+
+    /// Type that the text document has no room for, even without options of its own, is written when
+    /// the stories before it can lose theirs for it: they are then as they are written without them,
+    /// and so are the bytes and values counted. Type after it is written without its options. When that
+    /// type is taken back, or the room wouldn't do either, the stories keep theirs.
+    #[test]
+    fn stories_lose_their_options_to_make_room_for_another() {
+        let para = ParaStyle {
+            tabs: vec![TabStop { position: 30.0, align: TabAlign::Right, leader: String::new(), align_on: '.' }],
+            hyphenation: HyphenationOptions { hyphen_limit: 2, ..HyphenationOptions::default() },
+            justification: JustificationOptions { auto_leading: 150.0, ..JustificationOptions::default() },
+            ..ParaStyle::default()
+        };
+        let kerned = CharStyle { kerning: Some(-40.0), language: Some("fr".into()), ..CharStyle::default() };
+        let first = area(0.0, vec![TextRun::new("AV\tb\nc", kerned)], para);
+        // Block's word gap is not an option: it stays.
+        let mut block = first.clone();
+        (block.dynamic_text, block.area.word_gap) = (true, 50.0);
+        // Runs enough to take more room than the options of the story before.
+        let mut plain = TextObject::point(Point::ZERO, "", CharStyle::default());
+        plain.runs = (0..20).map(|i| TextRun::new("d", CharStyle { size: 10.0 + f64::from(i), ..CharStyle::default() })).collect();
+        // A document with the type `texts` alone.
+        let alone = |texts: &[&TextObject]| {
+            let mut w = TextDoc::default();
+            for (i, t) in texts.iter().enumerate() {
+                assert_eq!(w.add(t, Affine::IDENTITY), Some(i));
+            }
+            w
+        };
+        let stories = |w: &TextDoc| (0..w.stories.len()).map(|i| story_text(w, i)).collect::<Vec<_>>();
+        for first in [first, block] {
+            let bare = without_options(&block_spaced(&first));
+            let (whole, least) = (alone(&[&first, &plain]), alone(&[&bare, &plain]));
+            assert!(least.doc_values < whole.doc_values, "{} {}", least.doc_values, whole.doc_values);
+            let with_room = |room: usize| TextDoc { doc_values: crate::import::MAX_TEXT_VALUES - RESERVE_VALUES - room, ..TextDoc::default() };
+            let own = alone(&[&first]);
+            assert!(own.doc_values < least.doc_values, "the first story alone fits with its options");
+            let mut w = with_room(least.doc_values - 1);
+            assert_eq!((w.add(&first, Affine::IDENTITY), w.add(&plain, Affine::IDENTITY)), (Some(0), None));
+            assert_eq!((w.take_lost(), w.options_dropped(), stories(&w)), (false, false, stories(&own)));
+            for room in [whole.doc_values - 1, least.doc_values] {
+                let mut w = with_room(room);
+                let before = w.doc_values;
+                assert_eq!((w.add(&first, Affine::IDENTITY), w.take_lost(), w.tab_stops), (Some(0), false, 2));
+                let mark = w.written();
+                assert_eq!((w.add(&plain, Affine::IDENTITY), w.options_dropped(), w.tab_stops), (Some(1), true, 0));
+                assert_eq!(stories(&w), stories(&least));
+                assert_eq!((w.doc_bytes, w.doc_values - before), (least.doc_bytes, least.doc_values));
+                w.doc_values = 0;
+                assert_eq!((w.add(&first, Affine::IDENTITY), w.take_lost(), w.tab_stops), (Some(2), true, 0), "type after it");
+                w.take_back(mark);
+                assert_eq!((w.options_dropped(), stories(&w)), (false, stories(&own)));
+                assert_eq!((w.doc_bytes, w.doc_values - before, w.tab_stops), (own.doc_bytes, own.doc_values, own.tab_stops));
+            }
         }
     }
 
