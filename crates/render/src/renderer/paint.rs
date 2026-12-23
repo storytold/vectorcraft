@@ -157,25 +157,17 @@ impl Renderer {
                     if !fl.visible || fl.opacity <= 0.0 || fl.paint.is_none() {
                         continue;
                     }
-                    let (frame, blend) = f.paint_blend(&fl.paint, fl.blend);
-                    let f = &*frame;
-                    let layered = fl.opacity < 1.0 || blend != vectorcraft_color::BlendMode::Normal;
-                    if layered {
-                        ctx.set_transform(Affine::IDENTITY);
-                        ctx.push_layer(None, Some(blend_mode(blend)), Some(fl.opacity), None, None);
-                    }
-                    ctx.set_transform(f.view);
-                    if let vectorcraft_color::Paint::Gradient(g) = &fl.paint
-                        && g.contour().is_some()
-                    {
-                        self.draw_contour(ctx, f, g, bp, rule, true);
-                    } else if self.set_shape_fill_paint(ctx, f, &fl.paint, paint_bounds(&fl.paint), p.bands.is_none()) {
-                        ctx.set_fill_rule(fill_rule(rule));
-                        ctx.fill_path(p.fill());
-                    }
-                    if layered {
-                        ctx.pop_layer();
-                    }
+                    self.paint_layer(ctx, f, &fl.paint, (fl.opacity, fl.blend), || paint_bounds(&fl.paint), &mut |r, ctx, f| {
+                        ctx.set_transform(f.view);
+                        if let vectorcraft_color::Paint::Gradient(g) = &fl.paint
+                            && g.contour().is_some()
+                        {
+                            r.draw_contour(ctx, f, g, bp, rule, true);
+                        } else if r.set_shape_fill_paint(ctx, f, &fl.paint, paint_bounds(&fl.paint), p.bands.is_none()) {
+                            ctx.set_fill_rule(fill_rule(rule));
+                            ctx.fill_path(p.fill());
+                        }
+                    });
                 }
                 AppearanceItem::Stroke(st) => {
                     if !st.visible || st.paint.is_none() || st.width <= 0.0 {
@@ -325,6 +317,34 @@ impl Renderer {
         bounds: Rect,
         geometry: Option<&Arc<BezPath>>,
     ) {
+        if f.probes_paint(&st.paint, st.blend) {
+            let reach = stroke_probe_reach(st, f.px, xf);
+            let area = xf.transform_rect_bbox(bp.bounding_box().inflate(reach, reach));
+            return self.paint_probe(ctx, f, (st.opacity, st.blend), area, &mut |r, ctx, f| {
+                let plain = (1.0, vectorcraft_color::BlendMode::Normal);
+                r.draw_composited_stroke(ctx, f, xf, bp, rule, st, plain, chars, bounds, geometry);
+            });
+        }
+        self.draw_composited_stroke(ctx, f, xf, bp, rule, st, (st.opacity, st.blend), chars, bounds, geometry);
+    }
+
+    /// Draw stroke `st` with `opacity` and `blend` in place of its own. `st` stays the document's
+    /// stroke, so its kept outline is used ([`Self::cached_stroke`]). A contour gradient takes the
+    /// stroke's own opacity and blend.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_composited_stroke(
+        &mut self,
+        ctx: &mut RenderContext,
+        f: &Frame,
+        xf: Affine,
+        bp: &BezPath,
+        rule: FillRule,
+        st: &StrokeLayer,
+        (opacity, blend): (f32, vectorcraft_color::BlendMode),
+        chars: Option<(&Arc<TextGeom>, usize)>,
+        bounds: Rect,
+        geometry: Option<&Arc<BezPath>>,
+    ) {
         // A stroke drawn without its dashes is a copy, not the document's stroke: its outline is
         // made here and not kept with the document's outlines.
         let drawn = f.stroke(st);
@@ -339,8 +359,8 @@ impl Renderer {
         // The line and its heads overlap: they take the opacity once, in one layer, instead of
         // each folding it into its paint.
         let folded = if pieces.heads.is_empty() { 1.0 } else { std::mem::replace(&mut self.alpha, 1.0) };
-        let opacity = st.opacity * folded;
-        let (frame, blend) = f.paint_blend(&st.paint, st.blend);
+        let opacity = opacity * folded;
+        let frame = f.paint_frame(&st.paint, blend);
         let f = &*frame;
         let layered = opacity < 1.0 || blend != vectorcraft_color::BlendMode::Normal || st.align == StrokeAlign::Outside;
         if layered {
@@ -917,7 +937,7 @@ thread_local! {
     /// How many stroke outlines of nodes [`Renderer::cached_stroke`] has made on this thread.
     pub(crate) static STROKES_OUTLINED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many stroke outlines the draw path made without using a kept outline.
-    static UNCACHED_DRAW_STROKES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static UNCACHED_DRAW_STROKES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many sets of gradient stroke slices [`Renderer::fill_path_gradient`] has made on this
     /// thread.
     pub(crate) static SLICES_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -1052,6 +1072,11 @@ pub(crate) fn min_display_width(st: &StrokeLayer, px: f64, xf: Affine) -> f64 {
     px * 0.5 / xf.determinant().abs().sqrt().max(1e-9) / widest
 }
 
+/// How far stroke `st` can paint from its path at the width it draws with ([`min_display_width`]).
+pub(crate) fn stroke_probe_reach(st: &StrokeLayer, px: f64, xf: Affine) -> f64 {
+    StrokeLayer { width: st.width.max(min_display_width(st, px, xf)), ..st.clone() }.reach()
+}
+
 /// The outline of the line `line` of stroke `st` at `width` and tolerance `tol`, for a stroke that
 /// [`Renderer::cached_stroke`] does not keep; with `fine`, its long curves drawn as lines
 /// ([`crate::stroke::wide`]).
@@ -1163,6 +1188,19 @@ mod effect_stroke_tests {
     use serde_json::json;
     use vectorcraft_color::{Color, Paint};
     use vectorcraft_doc::{Appearance, Document, Effect};
+
+    /// A thin stroke's reach covers the miter of the width it draws with.
+    #[test]
+    fn stroke_probe_reach_covers_the_widened_miter() {
+        let st = StrokeLayer {
+            join: vectorcraft_doc::LineJoin::Miter,
+            miter_limit: 10.0,
+            align: StrokeAlign::Outside,
+            ..StrokeLayer::new(Paint::None, 0.01)
+        };
+        let width = min_display_width(&st, 2.0, Affine::IDENTITY);
+        assert!(stroke_probe_reach(&st, 2.0, Affine::IDENTITY) >= width * st.miter_limit);
+    }
 
     #[test]
     fn roughened_stroke_keeps_its_outline_in_warm_frames() {

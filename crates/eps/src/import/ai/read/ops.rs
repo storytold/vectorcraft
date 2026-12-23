@@ -2,7 +2,8 @@ use super::containers::close;
 use super::document::slot_of;
 use super::legacy_object::{LEGACY_TEXT, is_legacy_text, legacy_data_end};
 use super::types::{
-    BLENDS, FLIP, Frame, GRAPH_UNENDED, IGNORED, Kind, MAX_DEPTH, MAX_NODES, MAX_TAG_TEXT, MAX_TAGS, Place, TYPE_STYLE_UNREAD, URL_TAG, line_width,
+    BLENDS, FLIP, Frame, GRAPH_UNENDED, IGNORED, Kind, MAX_DEPTH, MAX_NODES, MAX_TAG_TEXT, MAX_TAGS, Place, SetFor, TypeLeftPlain, URL_TAG,
+    line_width,
 };
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BlendMode, BrushesKept, CustomArrowhead, Dash, FillLayer, FillRule, Global, Gradient, GradientDef,
@@ -104,7 +105,8 @@ impl<'a> Reader<'a> {
         // aside: the writer leaves out paint that doesn't change, so a mask rectangle with no color
         // of its own takes the white of the art before it, not a fresh state's black, which hides
         // what it masks. Lock, visibility and transparency start afresh, as a dictionary's art does.
-        if let Some(f) = self.frames.iter().rev().take_while(|f| matches!(f.kind, Kind::Obj(_))).last() {
+        if let Some(f) = self.frames.iter_mut().rev().take_while(|f| matches!(f.kind, Kind::Obj(_))).last() {
+            f.gs.used_by_art();
             self.gs.take_paint(&f.gs);
             (self.pending_unread_fill, self.pending_unread_stroke) = (f.pending_unread_fill, f.pending_unread_stroke);
         }
@@ -561,6 +563,11 @@ impl<'a> Reader<'a> {
         if self.frames.is_empty() {
             return;
         }
+        if w == "p" {
+            self.gs.fill_for = SetFor::Next;
+        } else {
+            self.gs.stroke_for = SetFor::Next;
+        }
         let name = vals.iter().find(|v| matches!(v, V::Str(_))).and_then(|v| self.names.text(v));
         let Some(tile) = name.as_deref().and_then(|n| self.pattern_tiles.get(n)).copied() else {
             self.unread_pattern(w);
@@ -620,6 +627,7 @@ impl<'a> Reader<'a> {
         // path) is the next object's paint, not the gradient.
         if w.ends_with(|c: char| c.is_ascii_lowercase()) {
             self.gs.fill = p;
+            self.gs.fill_for = SetFor::Next;
             self.pending_fill = None;
             self.pending_unread_fill = false;
             if let Some(head) = self.symbol.as_mut() {
@@ -627,6 +635,7 @@ impl<'a> Reader<'a> {
             }
         } else {
             self.gs.stroke = p;
+            self.gs.stroke_for = SetFor::Next;
             self.pending_stroke = None;
             self.pending_unread_stroke = false;
             if let Some(head) = self.symbol.as_mut() {
@@ -1019,11 +1028,23 @@ impl<'a> Reader<'a> {
             let empty = look.children().is_some_and(|c| c.is_empty());
             // The copies of the type its look drew went. One copy beside other art is the
             // characters themselves, under the style's drawing that stays; more copies, or a look
-            // that draws nothing else (the groups the copy was in may stay, empty) and holds no
-            // other type, carried the style's fills, strokes or effects, now left out.
-            let lost = type_copies > 1 || (type_copies == 1 && !draws(look, &self.hidden_ids) && !holds_type(look));
-            if lost && !hidden && !self.warnings.iter().any(|w| w == TYPE_STYLE_UNREAD) && self.warnings.len() < 64 {
-                self.warnings.push(TYPE_STYLE_UNREAD.to_string());
+            // that draws nothing else (the groups the copy was in may stay, empty) and shows no
+            // other type, carried the style's fills, strokes or effects, now left out. Which type
+            // comes in is known once the slots are filled: an object around this one may still go
+            // or stay, and a slot's story may be missing.
+            let lost = type_copies > 1 || (type_copies == 1 && !draws(look, &HashSet::new()));
+            if lost {
+                let mut beside = vec![];
+                if type_copies == 1 {
+                    shown_type(look, &mut beside);
+                }
+                // Looks inside looks list the same slots again. Past the budget the type is kept
+                // without its list, and so is noted whatever is beside it.
+                match self.type_beside.checked_sub(beside.len()) {
+                    Some(left) => self.type_beside = left,
+                    None => beside = vec![],
+                }
+                self.type_left_plain.push(TypeLeftPlain { slot: object.id, beside });
             }
             if empty || (look.opacity >= 1.0 && look.blend == BlendMode::Normal && !look.isolate && !look.knockout_shape) {
                 (object.opacity, object.blend, object.isolate, object.knockout, object.knockout_shape) =
@@ -1075,6 +1096,17 @@ fn draws_art(n: &Node, depth: usize) -> bool {
 /// Is `n` or anything in it a text slot?
 fn holds_type(n: &Node) -> bool {
     slot_of(n.name.as_deref()).is_some() || n.children().into_iter().flatten().any(|c| holds_type(c))
+}
+
+/// Add to `out` the ids of the text slots in `n` that show when `n` does.
+fn shown_type(n: &Node, out: &mut Vec<NodeId>) {
+    for c in n.children().into_iter().flatten().filter(|c| c.visible) {
+        if slot_of(c.name.as_deref()).is_some() {
+            out.push(c.id);
+        } else {
+            shown_type(c, out);
+        }
+    }
 }
 
 /// The note, Show Center, URL and data (object tags) of `object` stay with the `look` that stands

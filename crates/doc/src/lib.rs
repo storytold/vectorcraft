@@ -33,6 +33,7 @@ pub mod flare;
 pub mod generated;
 pub mod graph;
 mod halftone_radii;
+pub mod handles;
 pub mod hit;
 mod id_index;
 pub mod image_quad;
@@ -543,6 +544,10 @@ pub struct Document {
     /// Where each node is in the tree, for lookups by id ([`id_index`]): a cache, never saved.
     #[serde(skip)]
     index: id_index::IdIndex,
+    /// The Template Repeaters whose sources the current edit checked
+    /// ([`Document::recheck_template_sources`]): never saved.
+    #[serde(skip)]
+    checked_templates: document::CheckedTemplates,
     /// The ruler guides as [`Document::ruler_guides`] lists them: a cache, never saved.
     #[serde(skip)]
     guide_cache: document_guides::GuideCache,
@@ -559,6 +564,10 @@ pub struct Document {
     /// Verified placed art kept alive by an output document and its copies, never saved.
     #[serde(skip)]
     prepared_placed: Arc<BTreeMap<String, Arc<placed_document::ReadDocument>>>,
+    /// For the document of a placed file's read that leaves out template sublayers: the document
+    /// and art with them ([`Document::keep_editable_read`]), never saved.
+    #[serde(skip)]
+    editable_read: Option<placed_document::EditableRead>,
     /// Image keys of placements replaced by their saved previews for output, never saved.
     #[serde(skip)]
     placed_preview_keys: BTreeSet<String>,

@@ -35,7 +35,7 @@ struct Running {
 #[derive(Clone, Debug, Default)]
 pub(super) struct LivePreview {
     /// The settings shown were drawn, or could not be.
-    settled: bool,
+    pub(super) settled: bool,
     /// An inline preview requested but not yet started.
     requested: bool,
     /// When the next job starts, on the clock of egui's input.
@@ -238,6 +238,16 @@ mod tests {
         panel.frame();
         assert!(panel.shows("Font preview AA"));
         assert!(!panel.shows(PICTURE));
+
+        edit(&mut panel, |studio| studio.pairs = "AV".into());
+        panel.click("Preview");
+        crate::background::wait_lookups(&mut panel.app());
+        panel.frame();
+        let why = error(&panel).unwrap();
+        assert!(!panel.painted_runs(&why).is_empty(), "{why}");
+        edit(&mut panel, |studio| studio.pairs.clear());
+        panel.frame();
+        assert!(panel.painted_runs(&why).is_empty(), "the corrected settings show no old error");
     }
 
     #[test]

@@ -4,7 +4,7 @@ use craft::host::{AppInfo, Host, Wake};
 use craft::layers::ui::filter::ObjectsSearch;
 use craft::platform::clipboard::{Clipboard, ClipboardProbe, EventClipboard};
 use craft::platform::clock::monotonic_ms;
-use craft::theme::{ContrastChoice, variant::Tone};
+use craft::theme::{ContrastChoice, MotionChoice, variant::Tone};
 use craft::ui::buttons::{ActiveLook, PushButtonLook};
 use craft::ui::canvas::RulerStrip;
 use craft::ui::choice::{ChoiceLook, SwatchCorners};
@@ -78,6 +78,7 @@ impl VectorcraftApp {
     /// and the like). It registers the app's icon sets, starts cataloguing the installed fonts at
     /// once, gives Data Recovery the host's store and makes a view for each open document.
     pub fn new(mut session: Session, mut services: Services) -> Self {
+        session.can_invert_text_selection = services.invert_triangles.is_some();
         session.subscribe_swatch_changes();
         // Every entry point (desktop, web, tests) makes the app before its first pass.
         super::icons::register();
@@ -297,6 +298,8 @@ impl VectorcraftApp {
             language_packs: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             font_downloads: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            similar_fonts: Default::default(),
             autosave: Default::default(),
             recovery: Default::default(),
             closing: None,
@@ -495,6 +498,7 @@ impl VectorcraftApp {
         crate::panels::three_d::poll_material_source(self);
         placing::poll(self);
         retype_runs::poll(self);
+        crate::panels::retype::similar::poll(self);
         // The handlers' time counts toward the frame-time sample, as the delivery after the UI
         // pass does.
         let t0 = monotonic_ms();
@@ -596,6 +600,7 @@ impl VectorcraftApp {
 
     /// [`Self::frame_input`]'s work.
     fn frame_input_work(&mut self, out: FrameOutput) -> FrameInput {
+        self.session.can_invert_text_selection = self.services.invert_triangles.is_some();
         // Paste's state for the first frame's paste events, which come before the tick first reads the clipboard.
         // While the probe thread answers, the tick never sets `system_paste_at`, so a running probe skips this too.
         if self.system_paste_at == f64::NEG_INFINITY && self.services.clipboard_probe.is_none() && self.clipboard_probe.is_none() {
@@ -748,8 +753,11 @@ impl VectorcraftApp {
         }
         crate::script_runs::poll(self);
         // Apply the work that waited for the script in the frame it ended in.
-        if script_was_running && !self.session.script_running() && self.poll_finished_work() {
-            ctx.request_repaint();
+        if script_was_running && !self.session.script_running() {
+            self.follow_fonts();
+            if self.poll_finished_work() {
+                ctx.request_repaint();
+            }
         }
         // A panel's, a dialog's or the text input's commit journaled in the frame before.
         crate::panels::actions::after_journaled_edit(self);
@@ -799,6 +807,7 @@ impl VectorcraftApp {
             || !self.trace_runs.running.is_empty()
             || self.retype_runs.running.is_some()
             || self.concept_runs.busy()
+            || crate::panels::retype::similar::busy(self)
         {
             // Keep the status bar's progress moving and pick the result up when it arrives.
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
@@ -1157,6 +1166,7 @@ pub(crate) fn interface_direction(choice: &str, lang: i18n::Lang) -> craft::i18n
 /// over the display's `native_ppp`), Show Tool Tips, the zoom stops (100% at `print` screen points
 /// to an inch, [`crate::state::print_ppi`]) and which drags scrub a value (Scrub Numeric Fields: the
 /// side label only, or nothing) and the decimals of an ink percent (Show CMYK and Gray Percents as Whole Numbers).
+/// Motion follows the system's reduced motion setting.
 pub(crate) fn root_env(prefs: &vectorcraft_engine::Prefs, native_ppp: f32, print: Option<f64>) -> RootEnv {
     let (theme, mode, accent) = theme::root_theme(prefs);
     let scaling = applied_ui_scaling(prefs.ui_scaling);
@@ -1166,6 +1176,8 @@ pub(crate) fn root_env(prefs: &vectorcraft_engine::Prefs, native_ppp: f32, print
     root.values.set(EguiStyle::Theme);
     // Painted tool cursors grow with UI Scaling only when Scale Cursor Proportional to UI is on.
     root = root.cursor_follows_zoom(prefs.scale_cursor_with_ui);
+    // The interface animates unless the system asks for reduced motion. The reader the host installs tells which.
+    root.motion = MotionChoice::System;
     // The Selection, Direct Selection and Hand pointers, the drawing crosshairs and the tool cursors draw in black and
     // white over the artwork in either interface theme.
     root.values.set(DrawingCursorLook::Monochrome);

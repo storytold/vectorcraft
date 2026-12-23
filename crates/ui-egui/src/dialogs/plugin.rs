@@ -17,10 +17,11 @@
 //! after it, holding its item and then its commands; a command with parameters opens the same dialog
 //! for them ([`open_command`]). A command whose manifest names another menu is listed in that menu
 //! instead ([`place_commands`]), and one whose manifest lists context menus is also listed there
-//! ([`context_commands`]).
+//! ([`context_commands`]). A dialog with a parameter of type `file` has no Preview: only the run OK
+//! starts reads the files a person chose in it ([`super::plugin_files`]).
 //! Object › Plug-ins starts with Apply Last Filter and Last Filter…, which run the filter that last
 //! ran again with the same parameters or open its dialog with them, and a filter's dialog opens with
-//! the parameters it last ran with in the session ([`LastFilters`]).
+//! the parameters it last ran with in the session ([`LastFilters`]), without the files.
 //! Exporters are formats of File › Export › Export As; one with parameters opens dialog
 //! `pluginExport` once the file is picked, and its Export button writes the file. Importers open the
 //! files File › Open finds no built-in format for, and File › Open With lists them; one with
@@ -54,6 +55,7 @@ use vectorcraft_engine::cmd::plugin::InstallApproval;
 use vectorcraft_plugins::{Budget, ContextMenu, ContextWhen, Kind, Manifest, Plugin, permissions, registry};
 
 use super::form;
+use super::plugin_files::FileRows;
 use super::preview::LivePreview;
 use crate::VectorcraftApp;
 use crate::i18n::LangExt as _;
@@ -432,10 +434,13 @@ pub(crate) enum Opened {
         use_selection: bool,
         /// The only document a dialog with an explicit target can filter.
         doc: Option<u64>,
+        /// The files a person chose in it, when it has file rows.
+        files: Option<FileRows>,
     },
     /// A generator's parameters: for new generated art (`edit` is `None`), or for drawing the
-    /// generated art object `edit` names again.
-    Generate { plugin: String, edit: Option<EditTarget>, params: Arc<[Param]> },
+    /// generated art object `edit` names again. `serial` is the installation ([`Plugin::serial`])
+    /// whose parameters the rows are.
+    Generate { plugin: String, serial: u64, edit: Option<EditTarget>, params: Arc<[Param]> },
     /// An exporter's parameters, with Export As's own parameters (`format`, `path`, …) kept for Export.
     Export {
         plugin: String,
@@ -448,6 +453,9 @@ pub(crate) enum Opened {
     /// An importer's parameters, with Open With's own parameters (`path`, `importer`, `picked`) kept for Open;
     /// `bytes` holds the file the web's picker answered (`open` then names it with `name`).
     Import { plugin: String, open: Value, bytes: Option<Arc<[u8]>>, params: Arc<[Param]> },
+    /// The parameters of the plug-in's tool, whose id is `tool`; `serial` is the installation
+    /// ([`Plugin::serial`]) whose parameters the rows are.
+    Tool { plugin: String, serial: u64, tool: String, params: Arc<[Param]> },
 }
 
 impl PluginDialog {
@@ -456,9 +464,30 @@ impl PluginDialog {
             Opened::Filter { doc, .. } => *doc,
             Opened::Export { document, .. } => document.map(|(uid, _)| uid),
             Opened::Generate { edit, .. } => edit.as_ref().and_then(|target| target.doc),
-            Opened::Import { .. } => None,
+            Opened::Import { .. } | Opened::Tool { .. } => None,
         }?;
         Some((self.id, uid))
+    }
+
+    /// Its id on the host.
+    pub(super) fn id(&self) -> DialogId {
+        self.id
+    }
+
+    /// Its file rows, when this is opening `opened` of a dialog ([`FileRows::opened`]).
+    pub(super) fn files(&self, opened: u64) -> Option<&FileRows> {
+        match &self.kind {
+            Opened::Filter { files: Some(files), .. } if files.opened() == opened => Some(files),
+            _ => None,
+        }
+    }
+
+    /// [`PluginDialog::files`], to change them.
+    pub(super) fn files_mut(&mut self, opened: u64) -> Option<&mut FileRows> {
+        match &mut self.kind {
+            Opened::Filter { files: Some(files), .. } if files.opened() == opened => Some(files),
+            _ => None,
+        }
     }
 
     /// Whether the dialog is an importer's whose Open opens a file the picker chose, which is read off the UI thread
@@ -482,19 +511,29 @@ impl PluginDialog {
 impl Opened {
     fn plugin(&self) -> &str {
         match self {
-            Opened::Filter { plugin, .. } | Opened::Generate { plugin, .. } | Opened::Export { plugin, .. } | Opened::Import { plugin, .. } => plugin,
+            Opened::Filter { plugin, .. }
+            | Opened::Generate { plugin, .. }
+            | Opened::Export { plugin, .. }
+            | Opened::Import { plugin, .. }
+            | Opened::Tool { plugin, .. } => plugin,
         }
     }
 
     fn params(&self) -> &Arc<[Param]> {
         match self {
-            Opened::Filter { params, .. } | Opened::Generate { params, .. } | Opened::Export { params, .. } | Opened::Import { params, .. } => params,
+            Opened::Filter { params, .. }
+            | Opened::Generate { params, .. }
+            | Opened::Export { params, .. }
+            | Opened::Import { params, .. }
+            | Opened::Tool { params, .. } => params,
         }
     }
 
-    /// Whether the plug-in, or the command the dialog is for, is no longer installed.
+    /// Whether the plug-in, or the command the dialog is for, is no longer installed. A dialog with
+    /// file rows is for one installation: another one in its place was not given the files.
     fn gone(&self) -> bool {
         match self {
+            Opened::Filter { files: Some(files), .. } if files.plugin().is_none() => true,
             Opened::Filter { command: Some(c), .. } => vectorcraft_engine::cmd::plugin::command_of(c).is_none(),
             other => registry::get(other.plugin()).is_none(),
         }
@@ -618,8 +657,10 @@ fn open_hosted(
     close_open(app);
     let all: Arc<[Param]> = form::plugin_params(&m, &values).into();
     let fields = form::fields_of(&all, &values);
+    let with_files = m.file_params().next().is_some();
     let canvas = crate::doc_windows::current(app).map(crate::canvas::canvas_id);
-    let held = look.command.is_some();
+    // A refused run leaves the dialog open, with the files chosen in it.
+    let held = look.command.is_some() || with_files;
     let dialog = HostedParamDialog::new(&ctx, key, fields, build(key, m, look, canvas)).instance(instance.to_string());
     let dialog = if held { dialog.held_ok() } else { dialog };
     let id = dialogs.with(|host| host.open(dialog));
@@ -707,6 +748,14 @@ pub(crate) fn before_command() -> u64 {
 /// (`command.batch`, or `action.batch` on at least one file or data set) in the order they ran, is
 /// noted ([`record`]), so the last one is the filter that ran last.
 pub(crate) fn after_command(app: &mut VectorcraftApp, id: &str, params: &Value, r: &Result<Value, String>, before: u64) {
+    // A strip torn off a group whose first tool was a plug-in's has no tools left to show once the
+    // plug-in is removed or one of another kind is installed over it, also by a step of a batch.
+    if registry::revision() != before {
+        let bars = app.ui.custom_toolbars.iter().map(|bar| crate::toolbar::Owner::Toolbar(bar.id));
+        for owner in bars.chain([crate::toolbar::Owner::Tools]).collect::<Vec<_>>() {
+            crate::toolbar::close_gone_strips(app, &owner);
+        }
+    }
     let Ok(reply) = r else { return };
     // Action Batch returns success even when files or data sets fail, and runs every step on each
     // one that doesn't.
@@ -797,10 +846,14 @@ pub(crate) fn last_filter_name(app: &VectorcraftApp) -> Option<String> {
 }
 
 /// `plugin.applyLastFilter`: runs the filter that ran last again, with the same parameters, on the
-/// selection, without its dialog, as its menu item runs it ([`run`]).
+/// selection, without its dialog, as its menu item runs it ([`run`]). A filter with file parameters
+/// opens its dialog instead ([`open_last`]): its files were for the run they were chosen for.
 pub fn apply_last(app: &mut VectorcraftApp) -> Result<Value, String> {
     app.session.active().ok_or("no document open")?;
     let (plugin, params) = last_filter(app).ok_or(NO_LAST_FILTER)?;
+    if plugin.manifest().file_params().next().is_some() {
+        return open_last(app);
+    }
     let p = json!({"id": plugin.id(), "params": params, "useSelection": true});
     run(app, &plugin, p)
 }
@@ -844,6 +897,7 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
         Kind::Exporter => return Err(format!("{} is an exporter (File › Export › Export As…)", m.name)),
         Kind::Importer => return Err(format!("{} is an importer (File › Open With)", m.name)),
         Kind::Panel => return Err(format!("{} is a panel (Window › Plug-ins)", m.name)),
+        Kind::Tool => return Err(format!("{} is a tool (the Tools panel's All Tools drawer)", m.name)),
     }
     let given = p.get("params").filter(|v| v.as_object().is_some_and(|o| !o.is_empty()));
     if m.params.is_empty() || given.is_some() {
@@ -855,9 +909,9 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
 }
 
 /// Opens the dialog of filter `plugin`, or of its command `command`, with `m` the manifest it runs
-/// with, headed `heading`: the rows at `values`, with a live Preview for a light filter. Where
-/// filters run in workers (the web build) the dialog has no Preview: a preview would run the plug-in
-/// on the page. A command's dialog runs on its objects when given, and only on its document
+/// with, headed `heading`: the rows at `values`, with a live Preview for a light filter without file
+/// rows. Where filters run in workers (the web build) the dialog has no Preview: a preview would run
+/// the plug-in on the page. A command's dialog runs on its objects when given, and only on its document
 /// ([`FilterTarget`]).
 fn open_filter(
     app: &mut VectorcraftApp,
@@ -874,7 +928,8 @@ fn open_filter(
     };
     let own = plugin.manifest();
     let heavy = own.budget == Budget::Heavy;
-    let light = !heavy && !crate::plugin_runs::in_workers(app);
+    let files = FileRows::new(plugin, &m);
+    let light = !heavy && files.is_none() && !crate::plugin_runs::in_workers(app);
     let look = Look {
         plugin: plugin.id().to_string(),
         command: command.clone(),
@@ -898,6 +953,7 @@ fn open_filter(
         ids,
         use_selection,
         doc,
+        files,
     };
     app.plugin_dialog = Some(PluginDialog { id, kind });
     Ok(())
@@ -1006,8 +1062,33 @@ fn open_generate(app: &mut VectorcraftApp, plugin: &Plugin, edit: Option<EditTar
     };
     let rows = vectorcraft_plugins::generate::resolve_over(plugin, values, &Value::Null).map_err(|error| error.to_string())?;
     let (id, params) = open_hosted(app, GENERATE_KIND, plugin.id(), m.clone(), rows, look)?;
-    app.plugin_dialog = Some(PluginDialog { id, kind: Opened::Generate { plugin: plugin.id().to_string(), edit, params } });
+    app.plugin_dialog = Some(PluginDialog { id, kind: Opened::Generate { plugin: plugin.id().to_string(), serial: plugin.serial(), edit, params } });
     Ok(())
+}
+
+/// The dialog key of a tool's parameters.
+pub const TOOL_KIND: &str = "pluginTool";
+
+/// Opens the dialog of `tool`, a plug-in's tool, with the parameters it has now. OK keeps them for
+/// its next gesture and for when it is chosen again.
+pub(crate) fn open_tool(app: &mut VectorcraftApp, tool: &str) -> Result<Value, String> {
+    use vectorcraft_tools::plugin_tool::{PARAMS, plugin_id};
+    let plugin = vectorcraft_plugins::tool::named(plugin_id(tool).unwrap_or_default()).map_err(|e| e.to_string())?;
+    let m = plugin.manifest();
+    let look = Look {
+        plugin: plugin.id().to_string(),
+        command: None,
+        title: m.name.trim_end_matches('…').to_string(),
+        description: m.description.clone(),
+        previews: false,
+        note: false,
+        ok: None,
+    };
+    let values = app.session.tool_options_of(tool).get(PARAMS).and_then(Value::as_object).cloned().unwrap_or_else(|| m.defaults());
+    let (id, params) = open_hosted(app, TOOL_KIND, plugin.id(), m.clone(), values, look)?;
+    let kind = Opened::Tool { plugin: plugin.id().to_string(), serial: plugin.serial(), tool: tool.to_string(), params };
+    app.plugin_dialog = Some(PluginDialog { id, kind });
+    Ok(json!({ "dialog": TOOL_KIND }))
 }
 
 /// `ui.editGeneratedArt {id?}`: opens the dialog of generated art object `id` (else the one
@@ -1188,6 +1269,39 @@ fn confirm_filter(app: &mut VectorcraftApp, kind: &mut Opened, values: Map<Strin
     }
 }
 
+/// [`confirm_filter`] with the files chosen in the dialog, which are for this run only.
+fn confirm_with_files(app: &mut VectorcraftApp, kind: &mut Opened, mut values: Map<String, Value>) -> Result<Value, String> {
+    if let Opened::Filter { command, files: Some(rows), .. } = kind
+        && let Some(files) = rows.for_run(app, &mut values)?
+    {
+        app.session.hand_plugin_files(command.as_deref().unwrap_or(CMD), files);
+    }
+    let r = confirm_filter(app, kind, values);
+    app.session.clear_plugin_files();
+    r
+}
+
+/// The answers `values` of a generator's or tool's dialog, opened for the installation `serial` of
+/// plug-in `id`, as it takes them now. When it was installed again since, they are the parameters
+/// its manifest still declares, brought into range, and the default for a value it no longer takes.
+/// The `saved` parameters of the generated art object being edited are answers too, for those the
+/// dialog has no row for.
+fn still_taken(id: &str, serial: u64, saved: Map<String, Value>, values: Map<String, Value>) -> Map<String, Value> {
+    let Some(plugin) = registry::get(id).filter(|p| p.serial() != serial) else { return values };
+    let mut answers = saved;
+    answers.extend(values);
+    let m = plugin.manifest();
+    let mut defaults = m.defaults();
+    let taken = |(k, v): (String, Value)| {
+        let v = match m.resolve_params(&Value::Object(Map::from_iter([(k.clone(), v)]))) {
+            Ok(mut resolved) => resolved.remove(&k),
+            Err(_) => defaults.remove(&k),
+        };
+        v.map(|v| (k, v))
+    };
+    answers.into_iter().filter_map(taken).collect()
+}
+
 /// Once per frame, after the shell pass: the plug-in install answer, then the open plug-in dialog,
 /// which previews with its values, closes when its plug-in is gone, and acts on its answer.
 pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
@@ -1205,9 +1319,9 @@ fn pump_dialog(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let params = Arc::clone(open.kind.params());
     let live = dialogs.with(|host| {
         let d = host.get_mut_by_id::<HostedParamDialog>(id)?;
-        Some((d.take_help_link(), d.is_previewing(), form::json_of(&params, d.fields())))
+        Some((d.take_help_link(), d.is_previewing(), form::json_of(&params, d.fields()), d.take_actions()))
     });
-    if let Some((help, on, values)) = live {
+    if let Some((help, on, values, actions)) = live {
         if let Some(link) = help {
             form::open_help(app, &link);
         }
@@ -1222,6 +1336,10 @@ fn pump_dialog(app: &mut VectorcraftApp, ctx: &egui::Context) {
             open.kind.roll_back(app);
             return;
         }
+        if let Opened::Filter { files: Some(files), .. } = &mut open.kind {
+            files.follow(app, id, &values);
+            files.act(app, id, &actions);
+        }
         let held = dialogs.with(|host| host.held_state_with_open_serial(id));
         if matches!(held, Some((_, Some(HeldOk::Accepted)))) {
             app.plugin_dialog = Some(open);
@@ -1235,9 +1353,9 @@ fn pump_dialog(app: &mut VectorcraftApp, ctx: &egui::Context) {
             let values = form::json_of(&params, &answer.fields);
             let from_control = held.is_some_and(|(serial, _)| app.held_confirms.iter().any(|confirm| confirm.confirms((id, serial))));
             let result = if from_control {
-                app.with_control_origin(|app| confirm_filter(app, &mut open.kind, values)).and_then(std::convert::identity)
+                app.with_control_origin(|app| confirm_with_files(app, &mut open.kind, values)).and_then(std::convert::identity)
             } else {
-                confirm_filter(app, &mut open.kind, values)
+                confirm_with_files(app, &mut open.kind, values)
             };
             let verdict = result.map(|_| ()).map_err(Into::into);
             dialogs.with(|host| {
@@ -1269,13 +1387,24 @@ fn pump_dialog(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let values = form::json_of(&params, &result.fields);
     // The dialog is already closed, so a failure goes to the status line.
     let done = match open.kind {
-        Opened::Filter { command: Some(_), .. } => Ok(Value::Null),
+        // Its OK was held, and has already run.
+        Opened::Filter { command: Some(_), .. } | Opened::Filter { files: Some(_), .. } => Ok(Value::Null),
         Opened::Filter { .. } => confirm_filter(app, &mut open.kind, values),
-        Opened::Generate { plugin, edit, .. } => generate_with(app, plugin, edit, values),
+        Opened::Generate { plugin, serial, edit, .. } => {
+            let info = edit.as_ref().and_then(|e| app.run("plugin.generatedInfo", json!({"id": e.object})).ok());
+            let saved = info.and_then(|info| info.get("params")?.as_object().cloned()).unwrap_or_default();
+            let values = still_taken(&plugin, serial, saved, values);
+            generate_with(app, plugin, edit, values)
+        }
         Opened::Export { export, export_as_scope, document, .. } => {
             super::export_as::scoped(app, export_as_scope, |app| export_with(app, export, document, values))
         }
         Opened::Import { open, bytes, .. } => import_with(app, open, bytes, values),
+        Opened::Tool { plugin, serial, tool, .. } => {
+            let values = Value::Object(still_taken(&plugin, serial, Map::new(), values));
+            let values = Map::from_iter([(vectorcraft_tools::plugin_tool::PARAMS.to_string(), values)]);
+            super::tool_options::set_options(app, &tool, values).map(|()| Value::Null)
+        }
     };
     if let Err(e) = done {
         app.status(e);

@@ -185,12 +185,11 @@ pub(crate) use ops::{ParsedStyle, parse_art_style, parsed_moves_with, parsed_typ
 pub(crate) use raster::with_image_limits;
 pub(crate) use types::BLEND_BUDGET;
 pub(crate) use types::MAX_NODES;
-#[cfg(test)]
 pub(crate) use types::TYPE_STYLE_UNREAD;
 use types::{BrushArtColors, FLIP, Frame, GState, Kind, MAX_PLACED_DOCUMENT, PatternHead, PendingEnvelope, Place, PlacedTail, Raster, SymbolHead};
 #[cfg(test)]
 pub use types::{GRAPH_PLAIN, GRAPH_UNENDED, NON_NATIVE_ART, NON_NATIVE_ART_UNREAD, VERSIONED_UNENDED};
-pub use types::{LINKED_PLACEHOLDERS, LINKED_PREVIEWS, PlacedEps, PlacedPage, STYLES_UNREAD};
+pub use types::{LINKED_PLACEHOLDERS, LINKED_PREVIEWS, PlacedEps, PlacedPage, STYLES_UNREAD, TypeLeftPlain};
 pub(super) use types::{blend_mode, blend_name};
 
 #[path = "legacy_text.rs"]
@@ -268,6 +267,8 @@ pub struct Structure {
     /// The data's symbols are at their own size, whatever its scale: VectorCraft wrote it (its
     /// `%%Creator` is [`crate::ai_editing::CREATOR_TEXT`]).
     pub symbols_own_size: bool,
+    /// The header has [`crate::ai_editing::TEMPLATE_LAYERS_FLAGGED`].
+    pub template_layers_flagged: bool,
     /// The objects by their XML id (`AI10_ArtUID`), a text object by its slot's id, and the slot of
     /// a story's first frame by the story's XML id (`AI11_StoryUID`): `None` for an id two objects
     /// have.
@@ -275,6 +276,10 @@ pub struct Structure {
     /// The group of a styled text object and its look, by the text object's slot id. The group,
     /// not the type in it, is hidden or locked where the text object was.
     pub text_looks: HashMap<NodeId, NodeId>,
+    /// The type on the layers that comes in without its art style or the copies its look drew: the
+    /// importer notes it once it knows which of it came in. A symbol whose art has such copies is
+    /// left out (`Reader::text_slot`).
+    pub type_left_plain: Vec<TypeLeftPlain>,
     /// The objects the variable library binds to its variables, by their XML ids: the importer
     /// binds those it keeps.
     pub bindings: Vec<BindingRef>,
@@ -725,6 +730,10 @@ struct Reader<'a> {
     /// Groups of a text object and its look (see [`Self::style_marker`]), which aren't a look, each
     /// with the text object's slot id.
     text_looks: HashMap<NodeId, NodeId>,
+    /// [`Structure::type_left_plain`].
+    type_left_plain: Vec<TypeLeftPlain>,
+    /// How many more slots the [`TypeLeftPlain::beside`] lists of `type_left_plain` may hold in all.
+    type_beside: usize,
     /// The text slots in [`Self::hidden_ids`] that came in with an object that replaced or joined its
     /// drawn look (see [`Self::style_marker`]): the look of an object around them keeps them. They
     /// stay in `hidden_ids`, by which a story also written plainly loses its copy on `%_` lines.
@@ -823,6 +832,8 @@ struct Reader<'a> {
     illustrator_creator: bool,
     /// The header has [`crate::ai_editing::PATTERN_RASTER_CANVAS`].
     pattern_raster_canvas: bool,
+    /// [`Structure::template_layers_flagged`].
+    template_layers_flagged: bool,
     /// This reader reads a pattern's definition whose images are written about the canvas point of
     /// art space's origin ([`Reader::image_space`]): Illustrator's data, and VectorCraft's that says so.
     tile_images_about_canvas: bool,
@@ -1017,6 +1028,8 @@ impl<'a> Reader<'a> {
             ruler_guides: HashMap::new(),
             compound_groups: HashSet::new(),
             text_looks: HashMap::new(),
+            type_left_plain: Vec::new(),
+            type_beside: types::MAX_NODES,
             kept_type: HashSet::new(),
             pen_samples: HashSet::new(),
             group_ended: false,
@@ -1065,6 +1078,7 @@ impl<'a> Reader<'a> {
             symbols_own_size: false,
             illustrator_creator: false,
             pattern_raster_canvas: false,
+            template_layers_flagged: false,
             tile_images_about_canvas: false,
             ruler_units: None,
             pattern: None,

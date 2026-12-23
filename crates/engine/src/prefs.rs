@@ -100,11 +100,20 @@ pub struct Prefs {
     /// General › Repeat › Preview in Radial and Mirror Repeat Options (off by default).
     /// Adds the Preview checkbox to Radial and Mirror Repeat Options.
     pub repeat_preview_radial_mirror: bool,
+    /// General › Repeat › Resize Repeater Grids by Changing the Copy Count (off by default). On,
+    /// stretching a Repeater with Grid geometry and no template (with its bounding box, turned or
+    /// not, the Scale tool or the Transform panel's W and H) resizes only its boundary: the cells
+    /// keep their size and spacing, so more or fewer copies fit, and Fixed Tile Count fits the steps
+    /// to the new boundary ([`vectorcraft_doc::Scaling::repeater_extent`]). Off, the whole Repeater
+    /// scales, copies included.
+    pub repeater_resize_changes_count: bool,
     pub use_precise_cursors: bool,
     pub show_tool_tips: bool,
     /// General › Show Tool Cards: with tool tips on, a tool button's tool tip is a card with what the
     /// tool does and its keys, for tools that have a description.
     pub show_tool_cards: bool,
+    /// Help › Search Commands… also finds the settings inside panels, dialogs and Preferences pages.
+    pub search_finds_settings: bool,
     /// Other Script… warns before it runs a chosen script.
     pub show_external_script_warning: bool,
     /// General › Run Startup Scripts: the `.jsx` files of the Startup Scripts folder run when the
@@ -180,6 +189,11 @@ pub struct Prefs {
     /// step they go to, so Transform Again repeats the transformation the history now ends on.
     /// Off (the default), Undo and Redo leave it as the last transformation made.
     pub transform_again_follows_history: bool,
+    /// General › Expand as Wireframes Traces Strokes as Single Lines: on, a stroked shape gives its
+    /// own path with Rotate and the solid inside its path with Extrude & Bevel and Inflate, with the
+    /// exceptions of [`vectorcraft_render::effects::WireStrokes::SingleLines`]. Off (the
+    /// default), it gives the edges of the band each stroke is outlined to. Revolve does not use it.
+    pub wireframes_trace_strokes_as_lines: bool,
     pub zoom_with_mouse_wheel: bool,
     /// While Zoom with Mouse Wheel is off, Cmd/Ctrl-wheel scrolls sideways instead of zooming.
     pub ctrl_wheel_scrolls_sideways: bool,
@@ -270,6 +284,10 @@ pub struct Prefs {
     /// directions and only change length; a handle pushed through its anchor makes that anchor a
     /// corner. Shift overrides this with perpendicular bending. Off (the default), they move with the drag.
     pub reshape_keeps_handle_angles: bool,
+    /// Selection & Anchor Display › Cmd/Ctrl-Drag Scales Both Handles in Proportion: on, a Direct
+    /// Selection Cmd/Ctrl-drag of a direction handle scales both handles of its anchor by one
+    /// factor, each on its own line. Off (the default), it mirrors the opposite handle.
+    pub cmd_drag_scales_handles: bool,
     pub anchor_size: u32,
     pub handle_style: String,
     pub highlight_anchors_on_hover: bool,
@@ -312,6 +330,10 @@ pub struct Prefs {
     /// Type › Highlight Substituted Fonts: on screen, text drawn in a substitute for a missing
     /// font is highlighted, in every document (on by default).
     pub highlight_substituted_fonts: bool,
+    /// Type › Invert Colors Under Selected Text: text selected with a Type tool is highlighted by
+    /// inverting the colors under it instead of a tint, where the window's renderer can (off by
+    /// default).
+    pub invert_text_selection: bool,
     pub placeholder_text: bool,
     /// Type › Start Lists From Typed Markers: a list marker and a space typed at the start of a
     /// paragraph start a list (on by default). Off, they stay as typed text.
@@ -345,6 +367,8 @@ pub struct Prefs {
     pub allow_snapping: bool,
     /// Snap selection resizes to a size marked in the current document.
     pub snap_to_size_reference: bool,
+    /// With Smart Guides on, snap to the edges and centers of the shown user slices.
+    pub snap_to_slices: bool,
     pub smart_guide_color: String,
     pub alignment_guides: bool,
     pub object_highlighting: bool,
@@ -365,6 +389,8 @@ pub struct Prefs {
     pub rotation_angle_ticks: bool,
     pub rotation_level_guides: bool,
     pub snap_to_last_location: bool,
+    /// A selection dragged from inside its art lands its nearest anchor or edge on other paths.
+    pub snap_moved_nearest: bool,
     pub snap_active_artboard_only: bool,
     pub snap_isolated_group_only: bool,
     /// With Snap to Grid enabled, a plain arrow key moves artwork to the next gridline.
@@ -387,8 +413,16 @@ pub struct Prefs {
     /// Type › Options › Additional Fonts Folder: a folder (read with its subfolders) whose fonts
     /// are listed and used as if installed (#683); empty for none.
     pub fonts_folder: String,
+    /// Set once a caller confined to automation roots chose the folder in `fonts_folder`.
+    /// Not a preference a caller sets or sees: [`Session::apply_prefs`](crate::Session::apply_prefs)
+    /// keeps it with the folder.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fonts_folder_confined: Option<ConfinedFolder>,
     // Plug-ins & Scratch Disks
     pub plugins_folder: String,
+    /// `fonts_folder_confined` for `plugins_folder`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plugins_folder_confined: Option<ConfinedFolder>,
     /// Look Inside ZIP Archives: Install Plug-in… also offers `.zip` files, and `plugin.install`
     /// and `plugin.inspect` read the `.wasm` or `.vcplugin` plug-in an archive holds. Off by default.
     pub plugin_zip_archives: bool,
@@ -437,6 +471,9 @@ pub struct Prefs {
     /// User Interface › Tool Icons: "classic" (the default), the pictures the tools had in 0.24,
     /// or "current", this version's pictures, which the toolbar, its flyouts, tool cards and the command palette show.
     pub ui_tool_icons: String,
+    /// User Interface › Tool Icon Size: "regular" (the default), "large" or "extraLarge". The tool buttons of every
+    /// toolbar and their icons grow together, without UI Scaling.
+    pub tool_icon_size: String,
     pub open_documents_as_tabs: bool,
     pub large_tabs: bool,
     /// User Interface › Document Tabs › Regular-Width Tab Titles. Off by default. This changes standard-size tab titles
@@ -734,6 +771,94 @@ pub struct Prefs {
     pub script_preferences: std::collections::BTreeMap<String, ScriptPreference>,
 }
 
+/// A folder preference's value chosen by a caller confined to automation roots, saved with the
+/// preferences: after a restart too, the app reads only what is inside the folder, not what links
+/// in it lead to elsewhere.
+///
+/// Once a preference has had such a value it keeps a record, which names the folder it is about. A
+/// saved record about another folder than the saved preference (two windows saved one each) shows
+/// that who chose the folder isn't known, and the folder is not read until it is set again.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ConfinedFolder {
+    /// The preference's value, trimmed.
+    folder: String,
+    /// Where the folder was when it was chosen, its links followed. Empty when that is not known.
+    real: String,
+    /// The folder was set without roots after a confined caller had set one: it isn't confined.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    lifted: bool,
+}
+
+impl ConfinedFolder {
+    /// `folder`, trimmed, as a confined caller chooses it; `real`: where the check of its roots
+    /// found it.
+    pub(crate) fn chosen(folder: &str, real: Option<&std::path::Path>) -> Self {
+        let real = real.and_then(|p| p.to_str()).unwrap_or_default();
+        Self { folder: folder.to_string(), real: real.to_string(), lifted: false }
+    }
+
+    /// `folder`, trimmed, set without roots in place of a folder a confined caller chose.
+    pub(crate) fn lifted(folder: &str) -> Self {
+        Self { folder: folder.to_string(), real: String::new(), lifted: true }
+    }
+
+    /// Whether this is about the preference value `folder`, trimmed.
+    pub(crate) fn is_for(&self, folder: &str) -> bool {
+        std::path::Path::new(&self.folder) == std::path::Path::new(folder)
+    }
+
+    /// The roots to read the folder with: they refuse the folder itself once a link leads it
+    /// elsewhere, and when where it was is not known. `None`: it isn't confined, or no folder is
+    /// set.
+    pub(crate) fn roots(&self) -> Option<std::sync::Arc<crate::file_access::AutomationRoots>> {
+        (!self.lifted && !self.folder.is_empty()).then(|| crate::file_access::AutomationRoots::reading(std::path::Path::new(&self.real)))
+    }
+
+    /// [`ConfinedFolder::roots`] when `folder` is this folder, however its path is written: with
+    /// `..` parts, through a link, or in other letter case where that names the same folder. A path
+    /// that can't be looked up may be this folder, so it gets the roots too.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn roots_for(&self, folder: &str) -> Option<std::sync::Arc<crate::file_access::AutomationRoots>> {
+        use crate::file_access::{resolve, same_folder};
+        let roots = self.roots()?;
+        let same = |given: std::path::PathBuf| {
+            same_folder(&given, std::path::Path::new(&self.real)) || resolve(&self.folder).is_ok_and(|now| same_folder(&given, &now))
+        };
+        let other = !self.is_for(folder) && resolve(folder).is_ok_and(|given| !same(given));
+        (!other).then_some(roots)
+    }
+
+    /// [`ConfinedFolder::roots_for`] for a caller confined to `here`, whose roots found `folder` at
+    /// `given`, its links followed. The saved folder is compared as text, then looked up only where
+    /// `here` allows it. When it can't be compared, the roots hold `given` alone: the folder may be
+    /// this one, so links in it lead nowhere else.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn roots_within(
+        &self,
+        folder: &str,
+        given: &std::path::Path,
+        here: &crate::file_access::AutomationRoots,
+    ) -> Option<std::sync::Arc<crate::file_access::AutomationRoots>> {
+        use crate::file_access::{Access, AutomationRoots, same_folder, same_path};
+        let roots = self.roots()?;
+        let real = std::path::Path::new(&self.real);
+        if self.is_for(folder) || same_path(given, real) {
+            return Some(roots);
+        }
+        let mut compared = true;
+        // A place that was not known when the folder was set has nothing to compare.
+        for saved in [real, std::path::Path::new(&self.folder)].into_iter().filter(|p| !p.as_os_str().is_empty()) {
+            match here.locate_saved(saved, Access::Read) {
+                Some(now) if same_folder(given, &now) => return Some(roots),
+                Some(_) => {}
+                None => compared = false,
+            }
+        }
+        (!compared).then(|| AutomationRoots::reading(given))
+    }
+}
+
 /// A value a script stored with `app.preferences`, with the type it was stored as. Two real
 /// values are equal when their bits are, so 0 and -0 differ.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -855,9 +980,11 @@ impl Default for Prefs {
             repeat_options_on_make: false,
             repeater_last_settings: false,
             repeat_preview_radial_mirror: false,
+            repeater_resize_changes_count: false,
             use_precise_cursors: false,
             show_tool_tips: true,
             show_tool_cards: false,
+            search_finds_settings: false,
             show_external_script_warning: true,
             run_startup_scripts: false,
             anti_aliased_artwork: true,
@@ -887,6 +1014,7 @@ impl Default for Prefs {
             scale_symbol_art_strokes: false,
             trim_inner_stroke_lobes: false,
             transform_again_follows_history: false,
+            wireframes_trace_strokes_as_lines: false,
             zoom_with_mouse_wheel: false,
             ctrl_wheel_scrolls_sideways: true,
             alt_selects_menu_bar: false,
@@ -918,6 +1046,7 @@ impl Default for Prefs {
             zoom_to_selection: true,
             move_locked_with_artboard: false,
             reshape_keeps_handle_angles: false,
+            cmd_drag_scales_handles: false,
             anchor_size: 3,
             handle_style: s("solid"),
             highlight_anchors_on_hover: true,
@@ -944,6 +1073,7 @@ impl Default for Prefs {
             highlight_alternate_glyphs: false,
             show_character_alternates: true,
             highlight_substituted_fonts: true,
+            invert_text_selection: false,
             placeholder_text: true,
             typed_lists: true,
             units_general: s("points"),
@@ -980,11 +1110,13 @@ impl Default for Prefs {
             rotation_angle_ticks: false,
             rotation_level_guides: false,
             snap_to_last_location: false,
+            snap_moved_nearest: true,
             snap_active_artboard_only: false,
             snap_isolated_group_only: false,
             snap_keyboard_nudges_to_grid: false,
             allow_snapping: true,
             snap_to_size_reference: false,
+            snap_to_slices: false,
             force_snap_to_grid: true,
             prefer_snap_targets_over_grid: false,
             snapping_tolerance: 4.0,
@@ -995,7 +1127,9 @@ impl Default for Prefs {
             hyphenation_language: s("en-US"),
             hyphenation_exceptions: String::new(),
             fonts_folder: String::new(),
+            fonts_folder_confined: None,
             plugins_folder: String::new(),
+            plugins_folder_confined: None,
             plugin_zip_archives: false,
             show_centerline_command: false,
             plugin_instruction_budget: PluginBudget::Normal,
@@ -1016,6 +1150,7 @@ impl Default for Prefs {
             tool_strips_in_row: false,
             add_tool_submenus: false,
             ui_tool_icons: s("classic"),
+            tool_icon_size: s("regular"),
             open_documents_as_tabs: true,
             large_tabs: false,
             regular_width_tab_titles: false,

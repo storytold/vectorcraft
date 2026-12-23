@@ -7,8 +7,10 @@ use serde_json::{Map, Value, json};
 use crate::dialog::ParamUi;
 use crate::events::{EVENTS_API, Event};
 use crate::permissions::{
-    self, API_LEVEL, APPEARANCE_API, CONTEXT_API, DELETE_INPUTS_API, INPUTS_API, OUTPUT_KINDS_API, PROGRESS_API, Permission, SCOPE_API, WRITES_API,
+    self, API_LEVEL, APPEARANCE_API, CONTEXT_API, DELETE_INPUTS_API, FILES_API, INPUTS_API, OUTPUT_KINDS_API, PROGRESS_API, Permission, SCOPE_API,
+    TOOL_API, WRITES_API,
 };
+use crate::picked::MAX_FILES;
 use crate::translations::Translations;
 use crate::{Error, Result};
 
@@ -249,6 +251,9 @@ pub enum Kind {
     /// A panel: a panel of its own whose contents it declares, answering the events of its fields
     /// with new contents and commands to run (`plugin.panelEvent`; see [`crate::panel`]).
     Panel,
+    /// A tool: a tool of its own in the toolbar, which answers the presses and drags made with it on
+    /// the canvas with guides and with new or changed paths (see [`crate::tool`]).
+    Tool,
 }
 
 /// An event a panel asks for in its manifest (`panelEvents`), besides those of its own fields.
@@ -273,6 +278,7 @@ impl Kind {
             Kind::Importer => "importer",
             Kind::Generator => "generator",
             Kind::Panel => "panel",
+            Kind::Tool => "tool",
         }
     }
 }
@@ -534,6 +540,20 @@ pub enum ParamSpec {
         #[serde(default)]
         default: Value,
     },
+    /// Files a person picks for the run in its dialog, which the plug-in reads with the host import
+    /// `vc_file_read` ([`crate::picked`]). The plug-in is given a list of `{"handle", "name", "size"}`,
+    /// empty when no file was picked. A file is never given as a parameter: any value but an empty
+    /// list is an error. Only a filter's parameters and a command's may be files, at `api`
+    /// [`FILES_API`] with the permission `files.read`.
+    #[serde(rename_all = "camelCase")]
+    File {
+        /// The file extensions the dialog offers, lower case and without the dot; none: any file.
+        #[serde(default)]
+        extensions: Vec<String>,
+        /// Most files it holds, 1 to [`crate::picked::MAX_FILES`] (1 when left out).
+        #[serde(default = "one_file")]
+        max_files: usize,
+    },
 }
 
 /// A color parameter's value: a color object, or a hex string (display sRGB, converted into the
@@ -565,6 +585,22 @@ fn text_max() -> usize {
 }
 fn list_max() -> usize {
     16
+}
+fn one_file() -> usize {
+    1
+}
+
+/// Checks a list of file extensions: each 1 to 16 lower-case letters and digits, and none twice.
+fn check_extensions(exts: &[String]) -> std::result::Result<(), String> {
+    for (i, e) in exts.iter().enumerate() {
+        if !(1..=16).contains(&e.len()) || !e.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()) {
+            return Err(format!("extension {e:?}: use 1-16 lower-case letters and digits, without the dot"));
+        }
+        if exts.get(..i).is_some_and(|before| before.contains(e)) {
+            return Err(format!("extension {e:?} is listed twice"));
+        }
+    }
+    Ok(())
 }
 fn first_api() -> u32 {
     1
@@ -681,6 +717,15 @@ impl ParamSpec {
             ParamSpec::Text { default, max_length } => json!(default.chars().take(*max_length).collect::<String>()),
             ParamSpec::NumberList { min, max, default, .. } => json!(default.iter().map(|x| x.clamp(*min, *max)).collect::<Vec<f64>>()),
             ParamSpec::Color { default } => serde_json::to_value(color_value(default).unwrap_or_default()).unwrap_or_default(),
+            ParamSpec::File { .. } => json!([]),
+        }
+    }
+
+    /// Most files the parameter holds: 0 unless it is a [`ParamSpec::File`].
+    fn max_files(&self) -> usize {
+        match self {
+            ParamSpec::File { max_files, .. } => *max_files,
+            _ => 0,
         }
     }
 
@@ -714,6 +759,15 @@ impl ParamSpec {
                     return bad(&format!("`minItems` and `maxItems` must be 0-{MAX_LIST}, `maxItems` at least 1, and the default that many"));
                 }
                 Ok(())
+            }
+            ParamSpec::File { extensions, max_files } => {
+                if !(1..=MAX_FILES).contains(max_files) {
+                    return bad(&format!("`maxFiles` must be 1-{MAX_FILES}"));
+                }
+                if extensions.len() > MAX_EXTENSIONS {
+                    return bad(&format!("at most {MAX_EXTENSIONS} `extensions`"));
+                }
+                check_extensions(extensions).or_else(|e| bad(&e))
             }
             _ => Ok(()),
         }
@@ -782,6 +836,18 @@ pub struct Manifest {
     /// declare them.
     #[serde(default, rename = "panelEvents", skip_serializing_if = "Vec::is_empty")]
     pub panel_events: Vec<PanelEvent>,
+    /// The toolbar group a tool joins, by the id of the group's first tool (one of
+    /// [`crate::tool::GROUPS`]). Every tool gives it, and only a tool does.
+    #[serde(default, rename = "toolGroup", skip_serializing_if = "Option::is_none", deserialize_with = "tool_key")]
+    pub tool_group: Option<String>,
+    /// The icon of a tool, one of [`crate::tool::ICONS`] (the first of them when left out). Only a
+    /// tool gives it.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "tool_key")]
+    pub icon: Option<String>,
+    /// The pointer shown while a tool is chosen, one of [`crate::tool::CURSORS`] (the first of them
+    /// when left out). Only a tool gives it.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "tool_key")]
+    pub cursor: Option<String>,
     /// An importer whose files File › Place also reads (`file.place`), into the open document as one
     /// group ([`crate::import::Mode::Place`]): `true` when the manifest has `"place": true`. Only an
     /// importer sets it.
@@ -844,6 +910,11 @@ impl Manifest {
             return Err(Error::Manifest("`appearanceOutput` may only be true".into()));
         }
         let mut man: Manifest = serde_json::from_str(text).map_err(|e| Error::Manifest(format!("manifest: {e}")))?;
+        // Below the level that adds tools, their keys are ignored like any other key this host
+        // doesn't read.
+        if man.api < TOOL_API && man.kind != Kind::Tool {
+            (man.tool_group, man.icon, man.cursor) = (None, None, None);
+        }
         man.validate()?;
         man.read_places()?;
         Ok(man)
@@ -869,6 +940,9 @@ impl Manifest {
             params: Vec::new(),
             extensions: Vec::new(),
             panel_events: Vec::new(),
+            tool_group: None,
+            icon: None,
+            cursor: None,
             place: false,
             budget: Budget::Light,
             paint_output: false,
@@ -983,6 +1057,7 @@ impl Manifest {
         if self.kind == Kind::Panel && self.permissions.is_none() {
             return Err(Error::Manifest("a panel lists its `permissions`, `ui.panel` among them".into()));
         }
+        self.validate_tool()?;
         if self.place && self.kind != Kind::Importer {
             return Err(Error::Manifest("`place` is only for an importer (`kind` \"importer\")".into()));
         }
@@ -1003,13 +1078,55 @@ impl Manifest {
             (Budget::Heavy, Kind::Panel) => {
                 return Err(Error::Manifest("a panel answers its events while the user waits, so it can't be `heavy`".into()));
             }
+            (Budget::Heavy, Kind::Tool) => {
+                return Err(Error::Manifest("a tool answers the pointer while the user drags, so it can't be `heavy`".into()));
+            }
         }
         self.validate_params()?;
         self.validate_commands()?;
+        self.validate_files()?;
         self.validate_allowlist()?;
         self.validate_events()?;
         self.validate_translations()?;
         self.validate_runtime()
+    }
+
+    /// A tool needs `api` [`TOOL_API`], lists its `permissions`, names the toolbar group it joins
+    /// and may choose its icon and pointer from the host's lists; another kind gives none of those
+    /// keys. Each error names the key it is about.
+    fn validate_tool(&self) -> Result<()> {
+        if self.kind != Kind::Tool {
+            let given = [("toolGroup", &self.tool_group), ("icon", &self.icon), ("cursor", &self.cursor)];
+            return match given.into_iter().find(|(_, v)| v.is_some()) {
+                Some((key, _)) => Err(Error::Manifest(format!("only a tool (`kind` \"tool\") declares `{key}`"))),
+                None => Ok(()),
+            };
+        }
+        if self.api < TOOL_API {
+            return Err(Error::Manifest(format!("a tool needs plug-in API level {TOOL_API}: give `api` {TOOL_API}")));
+        }
+        // Installing a tool always asks the user: its manifest lists what it may do.
+        if self.permissions.is_none() {
+            return Err(Error::Manifest("a tool lists its `permissions`, `ui.tool` among them".into()));
+        }
+        let one_of = |key: &str, what: &str, given: &str, list: &[&str]| {
+            if list.contains(&given) {
+                return Ok(());
+            }
+            let shown = permissions::display_text(given, permissions::MAX_SHOWN_FIELD);
+            Err(Error::Manifest(format!("`{key}` names an unknown {what} `{shown}`: use {}", list.join(", "))))
+        };
+        let Some(group) = &self.tool_group else {
+            return Err(Error::Manifest(format!("a tool names its toolbar group in `toolGroup`: use {}", crate::tool::GROUPS.join(", "))));
+        };
+        one_of("toolGroup", "toolbar group", group, crate::tool::GROUPS)?;
+        if let Some(icon) = &self.icon {
+            one_of("icon", "icon", icon, crate::tool::ICONS)?;
+        }
+        match &self.cursor {
+            Some(cursor) => one_of("cursor", "pointer", cursor, crate::tool::CURSORS),
+            None => Ok(()),
+        }
     }
 
     /// `events` names each [`Event`] at most once, and a list needs `api` 2 or later and the
@@ -1047,7 +1164,8 @@ impl Manifest {
     }
 
     /// A JavaScript plug-in (`"runtime": "js"`) is an object filter, and of the host's permissions
-    /// it lists only `progress`: its realm has no settings, cache, command calls or `vc_event`.
+    /// it lists only `progress`: its realm has no settings, cache, command calls, picked files or
+    /// `vc_event`.
     fn validate_runtime(&self) -> Result<()> {
         if self.runtime == Runtime::Wasm {
             return Ok(());
@@ -1057,7 +1175,7 @@ impl Manifest {
             return Err(Error::Manifest(format!("`runtime` \"js\" is for an object filter (`kind` \"filter\"), not `kind` \"{kind}\"")));
         }
         let listed = self.permissions.as_deref().unwrap_or_default();
-        for p in [Permission::Settings, Permission::Cache, Permission::Commands, Permission::Events] {
+        for p in [Permission::Settings, Permission::Cache, Permission::Commands, Permission::Events, Permission::FilesRead] {
             if listed.iter().any(|n| n == p.name()) {
                 let name = p.name();
                 return Err(Error::Manifest(format!(
@@ -1116,6 +1234,14 @@ impl Manifest {
         let shared = ungrouped.remove(&None).unwrap_or_default();
         if shared > MAX_UNGROUPED || ungrouped.values().any(|count| shared + count > MAX_UNGROUPED) {
             return Err(Error::Manifest(format!("at most {MAX_UNGROUPED} parameters outside groups: give the others a `group`")));
+        }
+        // A tool starts with its defaults, which can take more room written out than in the manifest.
+        if self.kind == Kind::Tool {
+            let most = crate::tool::MAX_PARAMS_BYTES;
+            let defaults: Map<String, Value> = self.params.iter().map(|(k, p)| (k.clone(), p.spec.default_value())).collect();
+            if serde_json::to_vec(&defaults).map_or(usize::MAX, |b| b.len()) > most {
+                return Err(Error::Manifest(format!("the defaults of `params` are larger than the {most} bytes a tool keeps")));
+            }
         }
         Ok(())
     }
@@ -1273,7 +1399,7 @@ impl Manifest {
         if self.commands.is_empty() {
             return Ok(());
         }
-        if matches!(self.kind, Kind::Exporter | Kind::Importer | Kind::Generator | Kind::Panel) {
+        if matches!(self.kind, Kind::Exporter | Kind::Importer | Kind::Generator | Kind::Panel | Kind::Tool) {
             return Err(Error::Manifest("only a filter or a live effect declares `commands`".into()));
         }
         if self.budget == Budget::Heavy {
@@ -1335,15 +1461,37 @@ impl Manifest {
             _ if exts.is_empty() => return Ok(()),
             _ => return Err(Error::Manifest("only an exporter or an importer declares `extensions`".into())),
         }
-        for (i, e) in exts.iter().enumerate() {
-            if !(1..=16).contains(&e.len()) || !e.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()) {
-                return Err(Error::Manifest(format!("extension {e:?}: use 1-16 lower-case letters and digits, without the dot")));
-            }
-            if exts.get(..i).is_some_and(|before| before.contains(e)) {
-                return Err(Error::Manifest(format!("extension {e:?} is listed twice")));
-            }
+        check_extensions(exts).map_err(Error::Manifest)
+    }
+
+    /// Only a filter's own parameters and a command's may be files ([`ParamSpec::File`]), at `api`
+    /// [`FILES_API`] or later with the permission `files.read`, which needs one: a person picks the
+    /// files in the dialog of a run they start. One run has at most [`MAX_FILES`] files.
+    fn validate_files(&self) -> Result<()> {
+        let files = |params: &[(String, Param)]| params.iter().fold(0usize, |sum, (_, p)| sum.saturating_add(p.spec.max_files()));
+        let own = files(&self.params);
+        if own > 0 && self.kind != Kind::Filter {
+            return Err(Error::Manifest("only a filter's parameters or a command's may be of type `file`".into()));
+        }
+        let most = self.commands.iter().map(|c| files(&c.params)).fold(own, usize::max);
+        if most > MAX_FILES {
+            return Err(Error::Manifest(format!("the `maxFiles` of one dialog's `file` parameters come to {most}: use at most {MAX_FILES}")));
+        }
+        let listed = self.permissions.as_ref().is_some_and(|names| names.iter().any(|n| n == Permission::FilesRead.name()));
+        if (most > 0) != listed {
+            return Err(Error::Manifest(
+                "a parameter of type `file` needs the permission `files.read`, and `files.read` needs a parameter of type `file`".into(),
+            ));
+        }
+        if listed && self.api < FILES_API {
+            return Err(Error::Manifest(format!("`files.read` needs plug-in API level {FILES_API}: give `api` {FILES_API}")));
         }
         Ok(())
+    }
+
+    /// The names of its parameters that are files ([`ParamSpec::File`]).
+    pub fn file_params(&self) -> impl Iterator<Item = &str> {
+        self.params.iter().filter(|(_, p)| matches!(p.spec, ParamSpec::File { .. })).map(|(k, _)| k.as_str())
     }
 
     /// The parameters documented the way command and effect parameters are
@@ -1365,6 +1513,7 @@ impl Manifest {
                     format!("{k}: {min_items} to {max_items} numbers {min}..{max} ({})", p.spec.default_value())
                 }
                 ParamSpec::Color { default } => format!("{k}: color object or hex ({})", color_value(default).unwrap_or_default().to_hex()),
+                ParamSpec::File { max_files, .. } => format!("{k}: [] (up to {max_files} files a person picks in the plug-in's dialog)"),
             })
             .collect();
         format!("{{{}}}", parts.join(", "))
@@ -1446,6 +1595,10 @@ impl Manifest {
                     let c = color_value(v).ok_or_else(|| wrong("a color object or a hex string such as \"#3a7bd5\""))?;
                     serde_json::to_value(c).map_err(|e| Error::Params(format!("`{k}`: {e}")))?
                 }
+                ParamSpec::File { .. } if v.as_array().is_some_and(Vec::is_empty) => spec.default_value(),
+                ParamSpec::File { .. } => {
+                    return Err(Error::Params(format!("`{k}`: a person picks its files in the plug-in's dialog; give no value or []")));
+                }
             };
             out.insert(k.clone(), resolved);
         }
@@ -1515,6 +1668,17 @@ fn output_kind_names<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Res
         Value::Array(names) => names.into_iter().map(|n| if let Value::String(s) = n { Ok(s) } else { Err(wrong()) }).collect(),
         _ => Err(wrong()),
     }
+}
+
+/// Reads one of a tool's keys, `toolGroup`, `icon` and `cursor`: its text (`null`: left out).
+/// Another value is kept as its JSON, which [`Manifest::validate_tool`] refuses naming the key when
+/// the manifest is one that reads it.
+fn tool_key<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<String>, D::Error> {
+    Ok(match Value::deserialize(d)? {
+        Value::Null => None,
+        Value::String(s) => Some(s),
+        other => Some(other.to_string()),
+    })
 }
 
 /// Reads `writes` as [`input_names`] reads `inputs`.
@@ -2060,7 +2224,7 @@ mod tests {
         assert!(!plain2.permissions().iter().any(|p| permissions::HOST.contains(p)), "never implied");
         for (bad, says) in [
             (r#"{"id":"a","name":"x","kind":"filter","permissions":["doc.read","net.fetch"]}"#, "unknown permission `net.fetch`"),
-            (r#"{"id":"a","name":"x","kind":"filter","permissions":["ui.tool"]}"#, "reserved"),
+            (r#"{"id":"a","name":"x","kind":"filter","permissions":["ui.tool"]}"#, "doesn't apply to a plug-in of kind `filter`"),
             (r#"{"id":"a","name":"x","kind":"filter","permissions":["ui.panel"]}"#, "doesn't apply to a plug-in of kind `filter`"),
             (r#"{"id":"a","name":"x","kind":"effect","permissions":["doc.read"]}"#, "effect.render"),
             (r#"{"id":"a","name":"x","kind":"filter","permissions":"doc.read"}"#, "manifest"),
@@ -2074,6 +2238,143 @@ mod tests {
         ] {
             let e = Manifest::parse(bad.as_bytes()).unwrap_err().to_string();
             assert!(e.contains(says), "{bad}: {e}");
+        }
+    }
+
+    /// A file parameter starts empty and takes no value: only the host fills it, from what a person
+    /// picked.
+    #[test]
+    fn a_file_parameter_takes_no_value() {
+        let m = Manifest::parse(
+            br#"{"id":"a","name":"x","kind":"filter","api":8,"permissions":["files.read"],
+                "params":{"art":{"type":"file","extensions":["svg","png"],"maxFiles":3},"n":{"type":"int"},"any":{"type":"file"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(m.file_params().collect::<Vec<_>>(), ["art", "any"]);
+        assert_eq!(m.params[0].1.spec, ParamSpec::File { extensions: vec!["svg".into(), "png".into()], max_files: 3 });
+        assert_eq!(m.params[2].1.spec, ParamSpec::File { extensions: vec![], max_files: 1 });
+        assert_eq!(Manifest::parse(&serde_json::to_vec(&m).unwrap()).unwrap(), m, "the manifest is written as it is read");
+        for none in [json!({}), json!({"art": null}), json!({"art": []})] {
+            assert_eq!(m.resolve_params(&none).unwrap()["art"], json!([]), "{none}");
+        }
+        for given in [json!("/etc/hosts"), json!(["art.svg"]), json!([{"handle": 1, "name": "art.svg", "size": 4}]), json!(1), json!({})] {
+            let e = m.resolve_params(&json!({"art": given})).unwrap_err().to_string();
+            assert!(e.contains("`art`: a person picks its files in the plug-in's dialog"), "{given}: {e}");
+        }
+        assert!(m.params_doc().starts_with("{art: [] (up to 3 files a person picks in the plug-in's dialog)"), "{}", m.params_doc());
+    }
+
+    /// Files are picked in the dialog of a run a person starts, so only a filter's parameters and a
+    /// command's are files, with their permission and API level, and one dialog holds a limited number.
+    #[test]
+    fn file_parameters_need_a_dialog_a_permission_and_level_8() {
+        let filter = |rest: &str| format!(r#"{{"id":"a","name":"x","kind":"filter",{rest}}}"#);
+        let file = |spec: &str| filter(&format!(r#""api":8,"permissions":["files.read"],"params":{{"f":{{"type":"file"{spec}}}}}"#));
+        let effect = |rest: &str| {
+            format!(
+                r#"{{"id":"a","name":"x","kind":"effect","api":8,"permissions":["doc.read","effect.render","files.read"],
+                    "commands":[{{"id":"load","label":"Load","params":{{"f":{{"type":"file"}}}}}}]{rest}}}"#
+            )
+        };
+        let command = Manifest::parse(effect("").as_bytes()).unwrap();
+        assert_eq!(command.for_command(&command.commands[0]).file_params().collect::<Vec<_>>(), ["f"]);
+        assert_eq!(command.file_params().count(), 0);
+        let both = "`files.read` needs a parameter of type `file`";
+        for (bad, says) in [
+            (effect(r#","params":{"g":{"type":"file"}}"#), "only a filter's parameters or a command's may be of type `file`"),
+            (r#"{"id":"a","name":"x","kind":"generator","api":8,"params":{"f":{"type":"file"}}}"#.to_string(), "only a filter's parameters"),
+            (
+                r#"{"id":"a","name":"x","kind":"tool","api":8,"permissions":["ui.tool"],"toolGroup":"rectangle","params":{"f":{"type":"file"}}}"#
+                    .to_string(),
+                "only a filter's parameters",
+            ),
+            (filter(r#""api":8,"params":{"f":{"type":"file"}}"#), both),
+            (filter(r#""api":8,"permissions":["doc.read"],"params":{"f":{"type":"file"}}"#), both),
+            (filter(r#""api":8,"permissions":["files.read"]"#), both),
+            (filter(r#""api":7,"permissions":["files.read"],"params":{"f":{"type":"file"}}"#), "`files.read` needs plug-in API level 8"),
+            (file(r#","maxFiles":0"#), "parameter `f`: `maxFiles` must be 1-32"),
+            (file(r#","maxFiles":33"#), "parameter `f`: `maxFiles` must be 1-32"),
+            (file(r#","extensions":["SVG"]"#), "parameter `f`: extension \"SVG\": use 1-16 lower-case letters and digits"),
+            (file(r#","extensions":["svg","svg"]"#), "extension \"svg\" is listed twice"),
+            (file(r#","extensions":["a","b","c","d","e","f","g","h","i"]"#), "at most 8 `extensions`"),
+            (
+                filter(r#""api":8,"permissions":["files.read"],"params":{"f":{"type":"file","maxFiles":32},"g":{"type":"file"}}"#),
+                "come to 33: use at most 32",
+            ),
+            (
+                filter(r#""runtime":"js","script":"a.js","api":8,"permissions":["files.read"],"params":{"f":{"type":"file"}}"#),
+                "a JavaScript plug-in can't list the permission `files.read`",
+            ),
+        ] {
+            let e = Manifest::parse(bad.as_bytes()).unwrap_err().to_string();
+            assert!(e.contains(says), "{bad}: {e}");
+        }
+    }
+
+    /// A tool at `api` 8 lists its permissions and names its toolbar group; its icon and pointer
+    /// come from the host's lists. Each error names the key it is about, the keys of other kinds
+    /// are refused, and a manifest for an earlier level may still hold keys of those names.
+    #[test]
+    fn a_tool_names_its_group_icon_and_cursor() {
+        let tool = |extra: Value| {
+            let mut m = json!({"id": "a", "name": "x", "kind": "tool", "api": 8, "permissions": ["ui.tool"], "toolGroup": "rectangle"});
+            for (k, v) in extra.as_object().unwrap() {
+                m[k] = v.clone();
+            }
+            Manifest::parse(m.to_string().as_bytes())
+        };
+        let plain = tool(json!({})).unwrap();
+        assert_eq!((plain.kind, plain.tool_group.as_deref(), &plain.icon, &plain.cursor), (Kind::Tool, Some("rectangle"), &None, &None));
+        assert_eq!(plain.permissions(), [Permission::UiTool]);
+        assert!(plain.asks_permissions(), "installing a tool always asks");
+        let all = tool(json!({"icon": "ruler", "cursor": "pen", "permissions": ["doc.read", "doc.write", "ui.tool"]})).unwrap();
+        let written = serde_json::to_value(&all).unwrap();
+        assert_eq!((&written["toolGroup"], &written["icon"], &written["cursor"]), (&json!("rectangle"), &json!("ruler"), &json!("pen")));
+        assert!(tool(json!({"toolGroup": "pen"})).is_ok(), "another drawing group");
+        assert!(tool(json!({"icon": "star"})).is_ok(), "another icon of the list");
+        for (extra, says) in [
+            (json!({"toolGroup": null}), "names its toolbar group in `toolGroup`"),
+            (json!({"toolGroup": "selection"}), "`toolGroup` names an unknown toolbar group `selection`"),
+            (json!({"toolGroup": 3}), "`toolGroup` names an unknown toolbar group `3`"),
+            (json!({"icon": "nope"}), "`icon` names an unknown icon `nope`"),
+            (json!({"icon": {"svg": ""}}), "`icon` names an unknown icon"),
+            (json!({"cursor": "none"}), "`cursor` names an unknown pointer `none`"),
+            (json!({"permissions": null}), "a tool lists its `permissions`"),
+            (json!({"permissions": ["doc.read"]}), "needs the permission `ui.tool`"),
+            (json!({"api": 7}), "a tool needs plug-in API level 8"),
+            (json!({"budget": "heavy"}), "a tool answers the pointer while the user drags"),
+            (json!({"commands": [{"id": "c", "label": "C"}]}), "only a filter or a live effect declares `commands`"),
+            (json!({"commandAllowlist": ["shape.rectangle"]}), "`commandAllowlist` needs the permission `commands`"),
+            (json!({"events": ["selection.changed"]}), "`events` needs the permission `events`"),
+            (json!({"panelEvents": ["selection"]}), "only a panel declares `panelEvents`"),
+            (json!({"inputs": ["type"]}), "only a filter declares `inputs`"),
+            (json!({"writes": ["type"]}), "only a filter declares `writes`"),
+            (json!({"extensions": ["plt"]}), "extensions"),
+            (json!({"place": true}), "`place` is only for an importer"),
+            (json!({"paintOutput": true}), "`paintOutput` is only for a live effect"),
+            (json!({"runtime": "js"}), "`runtime` \"js\" is for an object filter"),
+        ] {
+            let e = tool(extra.clone()).unwrap_err().to_string();
+            assert!(e.contains(says), "{extra}: {e}");
+        }
+        // Each 0 of the defaults is 0.0 in the options, so they outgrow the limit the manifest is within.
+        let lists = |n: usize| {
+            let list = json!({"type": "numberList", "min": 0, "max": 1, "maxItems": MAX_LIST, "default": vec![0; MAX_LIST]});
+            tool(json!({"params": (0..n).map(|i| (format!("list{i}"), list.clone())).collect::<Map<_, _>>()}))
+        };
+        assert!(lists(32).is_ok());
+        let e = lists(64).unwrap_err().to_string();
+        assert!(e.contains("the defaults of `params` are larger than the 65536 bytes"), "{e}");
+        for key in ["toolGroup", "icon", "cursor"] {
+            let filter = |api: u32| {
+                let mut m = json!({"id": "a", "name": "x", "kind": "filter", "api": api});
+                m[key] = json!("rectangle");
+                Manifest::parse(m.to_string().as_bytes())
+            };
+            let e = filter(8).unwrap_err().to_string();
+            assert!(e.contains(&format!("only a tool (`kind` \"tool\") declares `{key}`")), "{e}");
+            let old = filter(7).unwrap();
+            assert!(old.tool_group.is_none() && old.icon.is_none() && old.cursor.is_none(), "`{key}` is ignored below level 8");
         }
     }
 

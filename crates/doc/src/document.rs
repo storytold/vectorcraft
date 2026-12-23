@@ -20,6 +20,17 @@ fn sorted_svg_source_ids(mut ids: Vec<SvgSourceId>) -> Shared<Vec<SvgSourceId>> 
     ids.into()
 }
 
+/// The Template Repeaters that [`Document::wrap`] and [`Document::keep_template_sources`] checked.
+/// Two documents that differ only in these are equal.
+#[derive(Clone, Debug, Default)]
+pub(super) struct CheckedTemplates(Vec<NodeId>);
+
+impl PartialEq for CheckedTemplates {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
 /// Whether `n` holds the appearance that draws its members. Compound paths and compound shapes do.
 pub fn owns_members_appearance(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Compound { .. }) || n.is_compound_shape()
@@ -106,10 +117,12 @@ impl Document {
             opened_artboard: _,
             units_from_file: _,
             index: _,
+            checked_templates: _,
             guide_cache: _,
             inline_cycles: _,
             mounted_art: _,
             prepared_placed: _,
+            editable_read: _,
             placed_preview_keys: _,
             placed_preview_read_limit: _,
             image_preview_read_limit: _,
@@ -357,10 +370,12 @@ impl Document {
             opened_artboard: None,
             units_from_file: false,
             index: Default::default(),
+            checked_templates: Default::default(),
             guide_cache: Default::default(),
             inline_cycles: Default::default(),
             mounted_art: vec![],
             prepared_placed: Default::default(),
+            editable_read: None,
             placed_preview_keys: Default::default(),
             placed_preview_read_limit: Default::default(),
             image_preview_read_limit: Default::default(),
@@ -720,27 +735,32 @@ impl Document {
     /// below the layer's ruler guides and a ruler guide among them ([`Node::insert_index`]). A
     /// node that is or holds a dimension (a pasted one) sets [`Document::dimensions`].
     pub fn insert(&mut self, parent: Option<NodeId>, index: usize, node: Node) -> Result<NodeId, DocError> {
+        let id = node.id;
+        self.check_ruler_guide_place(&node, parent)?;
+        let index = if parent.and_then(|p| self.node(p)).is_some_and(|n| matches!(&n.kind, NodeKind::Repeat(r) if r.boundary().is_some())) {
+            index.min(self.children(parent).map_or(0, |c| c.len().saturating_sub(1)))
+        } else {
+            index
+        };
+        let node = Arc::new(node);
+        let ch = self.children_mut(parent)?;
+        let i = Node::insert_index(ch, index, &node);
+        ch.insert(i, node.clone());
+        self.note_links(&node);
+        Ok(id)
+    }
+
+    /// Sets [`Document::dimensions`] and [`Document::connectors`] when `node`, which goes into the
+    /// document, is or holds one, so edits keep it up to date.
+    pub fn note_links(&mut self, node: &Node) {
         fn holds_dimension(n: &Node) -> bool {
             n.extras().dimension.is_some() || n.children().into_iter().flatten().any(|c| holds_dimension(c))
         }
         fn holds_connector(n: &Node) -> bool {
             n.extras().connector.is_some() || n.children().into_iter().flatten().any(|c| holds_connector(c))
         }
-        let id = node.id;
-        self.check_ruler_guide_place(&node, parent)?;
-        let dimension = !self.dimensions && holds_dimension(&node);
-        let connector = !self.connectors && holds_connector(&node);
-        let index = if parent.and_then(|p| self.node(p)).is_some_and(|n| matches!(&n.kind, NodeKind::Repeat(r) if r.boundary().is_some())) {
-            index.min(self.children(parent).map_or(0, |c| c.len().saturating_sub(1)))
-        } else {
-            index
-        };
-        let ch = self.children_mut(parent)?;
-        let i = Node::insert_index(ch, index, &node);
-        ch.insert(i, Arc::new(node));
-        self.dimensions |= dimension;
-        self.connectors |= connector;
-        Ok(id)
+        self.dimensions = self.dimensions || holds_dimension(node);
+        self.connectors = self.connectors || holds_connector(node);
     }
 
     /// Remove a node and return it.
@@ -852,6 +872,9 @@ impl Document {
     /// Remove the nodes `ids` names, as [`Document::remove_many`] does, and put the node that `make`
     /// builds from them (in the order of `ids`) in the parent of the last of them, at that node's
     /// index less the number of listed nodes below it there. Returns the new node's id.
+    ///
+    /// It fails and leaves the document as it was when that takes the last source a Template
+    /// Repeater around the listed nodes can place ([`crate::RepeatSpec::has_template_source`]).
     pub fn wrap(&mut self, ids: &[NodeId], make: impl FnOnce(Vec<Arc<Node>>) -> Node) -> Result<NodeId, DocError> {
         let places = self.places(ids, false, |_| false)?;
         let last = ids.len().checked_sub(1);
@@ -866,6 +889,7 @@ impl Document {
         let below = |parent: &[usize], index: usize| places.get(parent).map_or(0, |kids| kids.partition_point(|(j, _)| *j < index));
         let to: Vec<usize> = up.iter().enumerate().map(|(l, &j)| j.saturating_sub(below(&up[..l], j))).collect();
         let at = i.saturating_sub(below(&up, i));
+        let before = self.before_losing_sources(places.keys().map(Vec::as_slice));
         let node = if needs_path {
             // Build from the original nodes before mutating the tree so a refused replacement is atomic.
             let mut inputs = vec![None; ids.len()];
@@ -891,7 +915,92 @@ impl Document {
         let at = at.min(children.len());
         children.insert(at, Arc::new(node));
         self.index.clear();
+        self.refuse_lost_sources(before)?;
         Ok(id)
+    }
+
+    /// Run `edit`, which takes the nodes `ids` names from where they are, under the rule of
+    /// [`Document::wrap`]: when that takes the last source a Template Repeater around them can place,
+    /// it fails and the document is as it was before `edit`. An error of `edit` is returned as it is,
+    /// with what `edit` changed left in place.
+    pub fn keep_template_sources<T, E: From<DocError>>(&mut self, ids: &[NodeId], edit: impl FnOnce(&mut Self) -> Result<T, E>) -> Result<T, E> {
+        let paths = self.index_paths(ids.iter().copied());
+        let before = self.before_losing_sources(paths.values().filter_map(|path| path.split_last()).map(|(_, up)| up));
+        let made = edit(self)?;
+        self.refuse_lost_sources(before)?;
+        Ok(made)
+    }
+
+    /// The Template Repeaters at or above the index paths `parents` that have a source to place, with
+    /// a copy of the document. `None` when there are none.
+    fn before_losing_sources<'a>(&self, parents: impl Iterator<Item = &'a [usize]>) -> Option<(Vec<NodeId>, Self)> {
+        let templates = self.templates_with_source(parents);
+        (!templates.is_empty()).then(|| (templates, self.clone()))
+    }
+
+    /// Fail and restore the document of `before` ([`Self::before_losing_sources`]) when one of its
+    /// Template Repeaters has no source to place now. Otherwise note them for
+    /// [`Self::recheck_template_sources`].
+    fn refuse_lost_sources(&mut self, before: Option<(Vec<NodeId>, Self)>) -> Result<(), DocError> {
+        let Some((templates, before)) = before else { return Ok(()) };
+        if let Err(e) = self.templates_keep_source(&templates) {
+            *self = before;
+            return Err(e);
+        }
+        self.checked_templates.0.extend(templates);
+        Ok(())
+    }
+
+    /// Forget the Template Repeaters that earlier edits checked, before an edit that ends with
+    /// [`Self::recheck_template_sources`].
+    pub fn clear_checked_templates(&mut self) {
+        self.checked_templates.0.clear();
+    }
+
+    /// Fail when a Template Repeater that [`Self::wrap`] or [`Self::keep_template_sources`] checked
+    /// since [`Self::clear_checked_templates`] has no source to place now. Their own check measures
+    /// live art as it was generated before the edit. This one is for after that art is generated
+    /// again, which can empty or remove a source, as when a Shaper Group has lost its last original
+    /// shape. The document stays as it is.
+    pub fn recheck_template_sources(&self) -> Result<(), DocError> {
+        if self.checked_templates.0.is_empty() {
+            return Ok(());
+        }
+        self.templates_keep_source(&self.checked_templates.0)
+    }
+
+    /// The Template Repeaters at or above the index paths `parents` that have a source to place.
+    fn templates_with_source<'a>(&self, parents: impl Iterator<Item = &'a [usize]>) -> Vec<NodeId> {
+        let mut around = BTreeMap::new();
+        for up in parents {
+            let mut nodes = &self.layers;
+            for &i in up {
+                let Some(node) = nodes.get(i) else { break };
+                if let NodeKind::Repeat(spec) = &node.kind
+                    && spec.template_layout()
+                {
+                    around.insert(node.id, spec);
+                }
+                let Some(children) = node.children() else { break };
+                nodes = children;
+            }
+        }
+        let symbols = self.symbol_boxes();
+        around.into_iter().filter(|(_, spec)| spec.has_template_source(&symbols)).map(|(id, _)| id).collect()
+    }
+
+    /// Fail when one of `ids` is a Template Repeater with no source to place. A Repeater that is gone
+    /// or has another geometry now passes.
+    fn templates_keep_source(&self, ids: &[NodeId]) -> Result<(), DocError> {
+        let symbols = self.symbol_boxes();
+        let lost = |id: &NodeId| match self.node(*id).map(|n| &n.kind) {
+            Some(NodeKind::Repeat(spec)) => spec.template_layout() && !spec.has_template_source(&symbols),
+            _ => false,
+        };
+        if ids.iter().any(lost) {
+            return Err(DocError::Invalid("the Template Repeater around these objects needs a named source with positive width and height".into()));
+        }
+        Ok(())
     }
 
     /// Put each list of nodes in `items` directly above its anchor (`replace`: in its place), in

@@ -66,7 +66,8 @@
 //!   none).
 //! * `<mask>` imports as a luminance opacity mask; a mask we exported keeps its options and art
 //!   (its `data-vectorcraft-mask="noclip invert"` lists the options that differ from clipping and
-//!   not inverted). Nested clip paths (`<clipPath clip-path>`) are clip groups in clip groups.
+//!   not inverted). A mask's filter that only makes its art white (how cairo writes a group's opacity)
+//!   becomes white art. Nested clip paths (`<clipPath clip-path>`) are clip groups in clip groups.
 //! * Filters that are a Gaussian blur, a drop shadow (`feDropShadow` or the usual chains of offset,
 //!   blur, flood or colour matrix, composite and merge), a glow or a feather (as we export them)
 //!   become those live effects; other filters are ignored (reported as warnings).
@@ -323,7 +324,9 @@ pub struct ExportOptions {
     pub profile: Profile,
     /// Embed the fonts type uses as `@font-face` rules, each subset to the characters used where
     /// its licence allows (whole where it forbids subsetting, left out where it forbids
-    /// embedding). Not with outlined text or the Tiny profile.
+    /// embedding). Not with outlined text or the Tiny profile. Type in a font only the document
+    /// carries is written as outlines, with a warning, unless the font is embedded here with every
+    /// glyph the type uses.
     pub embed_fonts: bool,
     /// Include Variable Data: write the document's text variables, its data sets and the object
     /// each text variable is bound to as a `variableSets` element, in the layout Load Variable

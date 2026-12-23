@@ -59,12 +59,39 @@ use crate::{ColorConversion, Compatibility, PdfError, PdfSettings, ProfileCatalo
 /// Most characters of an output intent's text entries written.
 const MAX_TEXT: usize = 255;
 
-/// Most conversion tables of CMYK images' own profiles kept at once
+/// Most results for CMYK images' own profiles kept at once
 /// ([`ColorOut::recode_cmyk_image`]).
 const MAX_OWN_CMYK_TABLES: usize = 8;
 
-/// A table [`ColorOut::recode_cmyk_image`] keeps: the SHA-256 of a CMYK profile and its transform.
-type OwnCmykEntry = ([u8; 32], Option<Arc<CmykPixels>>);
+/// What a CMYK image's own profile makes of its inks at the destination.
+#[derive(Clone)]
+enum OwnCmyk {
+    /// It is the destination's press under other bytes: the inks stay as they are.
+    SamePress,
+    Converted(Arc<CmykPixels>),
+    /// The color engine can't convert from it.
+    Failed,
+}
+
+/// Results by the SHA-256 of the image profile they are for, the least recently used first.
+type ByProfile<T> = Mutex<Vec<([u8; 32], T)>>;
+
+/// The result for profile `icc` in `cache`, made when it isn't there. A full cache discards its
+/// least recently used entry.
+fn by_profile<T: Clone>(cache: &ByProfile<T>, icc: &[u8], make: impl FnOnce() -> T) -> T {
+    let key: [u8; 32] = Sha256::digest(icc).into();
+    let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = match cache.iter().position(|(cached, _)| *cached == key) {
+        Some(index) => cache.remove(index),
+        None => (key, make()),
+    };
+    if cache.len() >= MAX_OWN_CMYK_TABLES {
+        cache.remove(0);
+    }
+    let result = entry.1.clone();
+    cache.push(entry);
+    result
+}
 
 /// The warning for a CMYK image whose numbers are kept because the colour engine can't use the
 /// CMYK profile it carries ([`ColorOut::recode_cmyk_image`]).
@@ -134,11 +161,11 @@ pub(crate) struct ColorOut {
     tagged_pixels: OnceLock<Option<Pixels>>,
     /// The CMYK image transform, built when the first CMYK image needs it.
     cmyk_pixels: OnceLock<Option<CmykPixels>>,
-    /// The transforms of CMYK images that carry a CMYK profile other than a CMYK destination whose
-    /// numbers are kept ([`Self::recode_cmyk_image`]), keyed by the SHA-256 of the profile's bytes.
-    /// Entries are ordered from least to most recently used. Each transform is built on demand.
-    /// An entry stores `None` when the color engine can't use the profile.
-    own_cmyk_pixels: Mutex<Vec<OwnCmykEntry>>,
+    /// What the CMYK profiles that images carry make of their inks, for a CMYK destination whose
+    /// numbers are kept ([`Self::recode_cmyk_image`]). Each result is made on demand.
+    own_cmyk_pixels: ByProfile<OwnCmyk>,
+    /// Whether an image's CMYK profile is that of `device_icc`.
+    intent_press: ByProfile<bool>,
     intent: Intent,
     /// The output intent and Trapped entries to write.
     catalog: Option<Catalog>,
@@ -187,7 +214,8 @@ impl Default for ColorOut {
             pixels: OnceLock::new(),
             tagged_pixels: OnceLock::new(),
             cmyk_pixels: OnceLock::new(),
-            own_cmyk_pixels: Mutex::new(Vec::new()),
+            own_cmyk_pixels: Mutex::default(),
+            intent_press: Mutex::default(),
             intent,
             catalog: None,
             standard: Standard::None,
@@ -368,7 +396,7 @@ impl ColorOut {
         if out.tagged
             && set.standard.is_pdfx()
             && let Some(intent) = intent_cmyk.and_then(|(name, _)| cms::icc_bytes(name).ok())
-            && ((none && !to_cmyk) || cms::icc_bytes(&out.cmyk_profile).is_ok_and(|own| own == intent))
+            && ((none && !to_cmyk) || cms::icc_bytes(&out.cmyk_profile).is_ok_and(|own| cms::same_cmyk_profile(&own, &intent)))
         {
             out.device_icc = Some(intent);
             out.untag_cmyk_images = none;
@@ -441,6 +469,19 @@ impl ColorOut {
         match &self.dest {
             Some(d) if d.model == Model::Cmyk => d.cms.to_cmyk(&d.convert(&self.source, c, intent), intent),
             _ => self.source.to_cmyk(c, intent),
+        }
+    }
+
+    /// The color a spot ink of color `c` has as its RGB alternate: `c` as a plain fill is written.
+    /// `None` when its alternate is CMYK: `c` isn't RGB, the document is CMYK (`cmyk_doc`), colors
+    /// are converted to a CMYK destination, or the file is PDF/X, which is made for a press.
+    pub(crate) fn rgb_alternate(&self, c: &Color, intent: Intent, cmyk_doc: bool) -> Option<[f32; 3]> {
+        if cmyk_doc || self.standard.is_pdfx() || !matches!(c, Color::Rgb { .. }) {
+            return None;
+        }
+        match self.color(c, intent, cmyk_doc, true) {
+            Color::Rgb { r, g, b } => Some([r, g, b]),
+            _ => None,
         }
     }
 
@@ -555,12 +596,20 @@ impl ColorOut {
     /// profile segments when Don't Include Profiles was set or CMYK colors are DeviceCMYK.
     fn cmyk_tag<'a>(&self, icc: Option<&'a [u8]>) -> crate::images::CmykTag<'a> {
         use crate::images::CmykTag;
-        let source = icc.filter(|icc| self.image_icc && self.device_icc.as_ref().is_none_or(|intent| !self.untag_cmyk_images && *icc != &**intent));
+        let source = icc.filter(|icc| {
+            self.image_icc && self.device_icc.as_ref().is_none_or(|intent| !self.untag_cmyk_images && !self.in_intent_press(icc, intent))
+        });
         match source {
             Some(icc) => CmykTag::Profile(icc),
             None if self.no_profiles || self.device_cmyk() => CmykTag::Removed,
             None => CmykTag::Untagged,
         }
+    }
+
+    /// Whether an image's CMYK profile `icc` is that of the output intent, `intent`. Comparing reads
+    /// both profiles, so images that share a profile share the answer.
+    fn in_intent_press(&self, icc: &[u8], intent: &[u8]) -> bool {
+        icc == intent || by_profile(&self.intent_press, icc, || cms::same_cmyk_profile(icc, intent))
     }
 
     /// What happens to the ICC profile a gray or RGB image carries ([`crate::images::recode`]):
@@ -602,28 +651,25 @@ impl ColorOut {
             .as_ref()
     }
 
-    /// The embedded profile's transform to the destination, through ProPhoto RGB. Cache both
-    /// available transforms and failures. A matching destination profile needs no transform.
+    /// The embedded profile's transform to the destination, through ProPhoto RGB. Cache available
+    /// transforms, failures, and profiles of the destination's press, which need no transform.
     fn profile_cmyk_pixels(&self, d: &Dest, icc: &[u8]) -> Result<Option<Arc<CmykPixels>>, &'static str> {
         let dest_icc = d.cms.cmyk_icc_bytes().map_err(|_| CMYK_PROFILE_UNUSED)?;
         if &*dest_icc == icc {
             return Ok(None);
         }
-        let key: [u8; 32] = Sha256::digest(icc).into();
-        let mut own = self.own_cmyk_pixels.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(index) = own.iter().position(|(cached_key, _)| *cached_key == key) {
-            let entry = own.remove(index);
-            let p = entry.1.clone();
-            own.push(entry);
-            return p.map(Some).ok_or(CMYK_PROFILE_UNUSED);
+        // Each table uses about 1.3 MiB.
+        let own = by_profile(&self.own_cmyk_pixels, icc, || {
+            if cms::same_cmyk_profile(icc, &dest_icc) {
+                return OwnCmyk::SamePress;
+            }
+            self.build_profile_cmyk_pixels(icc, &dest_icc).map_or(OwnCmyk::Failed, OwnCmyk::Converted)
+        });
+        match own {
+            OwnCmyk::SamePress => Ok(None),
+            OwnCmyk::Converted(pixels) => Ok(Some(pixels)),
+            OwnCmyk::Failed => Err(CMYK_PROFILE_UNUSED),
         }
-        let p = self.build_profile_cmyk_pixels(icc, &dest_icc);
-        // Each table uses about 1.3 MiB. A full cache discards its least recently used entry.
-        if own.len() >= MAX_OWN_CMYK_TABLES {
-            own.remove(0);
-        }
-        own.push((key, p.clone()));
-        p.map(Some).ok_or(CMYK_PROFILE_UNUSED)
     }
 
     fn build_profile_cmyk_pixels(&self, source: &[u8], dest: &[u8]) -> Option<Arc<CmykPixels>> {
@@ -892,6 +938,7 @@ impl CmykPixels {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::images::CmykTag;
 
     #[test]
     fn cmyk_image_profile_cache_reuses_transforms_and_evicts_the_oldest_entry() {
@@ -915,7 +962,7 @@ mod tests {
             let cache = out.own_cmyk_pixels.lock().unwrap();
             let failure_key: [u8; 32] = Sha256::digest([1]).into();
             let evicted_key: [u8; 32] = Sha256::digest([2]).into();
-            assert!(cache.iter().any(|(key, pixels)| *key == failure_key && pixels.is_none()));
+            assert!(cache.iter().any(|(key, pixels)| *key == failure_key && matches!(pixels, OwnCmyk::Failed)));
             assert!(!cache.iter().any(|(key, _)| *key == evicted_key));
         }
 
@@ -924,5 +971,50 @@ mod tests {
         }
         let rebuilt = out.profile_cmyk_pixels(dest, &profile).unwrap().unwrap();
         assert!(!Arc::ptr_eq(&first, &rebuilt));
+
+        // The destination's press under other bytes: a result of its own, found again.
+        let other = by_another_version(&cms::icc_bytes(cms::FOGRA51_CMYK).unwrap());
+        let same_key: [u8; 32] = Sha256::digest(&other).into();
+        for _ in 0..2 {
+            assert!(matches!(out.profile_cmyk_pixels(dest, &other), Ok(None)));
+            let cache = out.own_cmyk_pixels.lock().unwrap();
+            let same: Vec<_> = cache.iter().filter(|(key, _)| *key == same_key).collect();
+            assert!(matches!(same[..], [(_, OwnCmyk::SamePress)]));
+        }
+        // Found, not made again: later images take what the cache holds.
+        out.own_cmyk_pixels.lock().unwrap().last_mut().unwrap().1 = OwnCmyk::Failed;
+        assert!(matches!(out.profile_cmyk_pixels(dest, &other), Err(CMYK_PROFILE_UNUSED)));
+    }
+
+    /// Images that carry the output intent's press under other bytes compare it once.
+    #[test]
+    fn images_share_the_comparison_with_the_output_intents_press() {
+        let mut settings = PdfSettings { standard: Standard::PdfX3, ..PdfSettings::default() };
+        settings.output.output_intent = cms::FOGRA51_CMYK.into();
+        let mut doc = Document::new_with_mode(10.0, 10.0, ColorMode::Cmyk);
+        doc.color_profiles.cmyk = Some(cms::FOGRA51_CMYK.into());
+        let out = ColorOut::new(&doc, &settings).unwrap();
+        let other = by_another_version(&cms::icc_bytes(cms::FOGRA51_CMYK).unwrap());
+        assert!(matches!(out.cmyk_tag(Some(&other)), CmykTag::Removed));
+        let compared = std::mem::replace(&mut out.intent_press.lock().unwrap()[0].1, false);
+        assert!(compared);
+        // The next image takes what the cache holds.
+        assert!(matches!(out.cmyk_tag(Some(&other)), CmykTag::Profile(_)));
+        assert_eq!(out.intent_press.lock().unwrap().len(), 1);
+
+        // A profile of another press is remembered as one too.
+        let another = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
+        assert!(matches!(out.cmyk_tag(Some(&another)), CmykTag::Profile(_)));
+        let compared = std::mem::replace(&mut out.intent_press.lock().unwrap()[1].1, true);
+        assert!(!compared);
+        assert!(matches!(out.cmyk_tag(Some(&another)), CmykTag::Removed));
+        assert_eq!(out.intent_press.lock().unwrap().len(), 2);
+    }
+
+    fn by_another_version(icc: &[u8]) -> Vec<u8> {
+        let mut icc = icc.to_vec();
+        // The creator signature, in the header.
+        icc[80] ^= 1;
+        icc
     }
 }

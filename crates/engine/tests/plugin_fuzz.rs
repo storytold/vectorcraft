@@ -5,7 +5,8 @@
 //! instructions (`memory.fill`, `memory.copy`, `memory.init`, `data.drop`) on ranges in, at and past
 //! the ends of memory and the data segment, under small and default budgets. Each run must end as
 //! an error that leaves the document as it was, or as a document that then renders and exports,
-//! without a panic. A bulk memory run traps exactly when a range leaves its region.
+//! without a panic, also when the plug-in is a tool and the output answers the events of a gesture.
+//! A bulk memory run traps exactly when a range leaves its region.
 //!
 //! `PROPTEST_CASES=2000 cargo test -p vectorcraft-engine --test plugin_fuzz` runs a deeper search.
 // Integration tests: unwrapping and panicking on failure is fine here, unlike in shipped code (AGENTS.md › Robustness).
@@ -13,11 +14,13 @@
 
 use proptest::prelude::*;
 use serde_json::{Map, Value, json};
-use vectorcraft_engine::{EngineError, Session};
+use vectorcraft_engine::{EngineError, Session, ViewInfo};
 use vectorcraft_plugins::wat as tpl;
 use vectorcraft_plugins::{BYTES_COPIED_PER_FUEL, Error, FUEL_SLICE, Kind, Limits, Plugin};
 use vectorcraft_testkit::catch_quiet;
 use vectorcraft_testkit::fixtures::rich_session;
+use vectorcraft_tools::plugin_tool::editable_paths;
+use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
 
 const DESATURATE: &[u8] = include_bytes!("../../plugins/tests/fixtures/desaturate.wasm");
 
@@ -589,8 +592,105 @@ fn arb_panel_output() -> impl Strategy<Value = String> {
     prop_oneof![4 => answer, 1 => arb_junk().prop_map(|j| j.to_string())]
 }
 
+/// A tool's answer: its objects, each with the index of the input it changes, and its other keys.
+type ToolAnswer = (Vec<(Option<usize>, Value)>, Map<String, Value>);
+
+/// A tool's answer to one event: objects (ids resolved against `inputs` by [`output`]) with guides,
+/// state and other keys that are valid, hostile or junk.
+fn arb_tool_answer() -> impl Strategy<Value = ToolAnswer> {
+    let guide =
+        (prop::collection::vec(arb_point(), 0..5), any::<bool>(), arb_junk()).prop_map(|(p, c, d)| json!({"points": p, "closed": c, "dashed": d}));
+    let guides = prop_oneof![3 => prop::collection::vec(guide, 0..4).prop_map(Value::from), 1 => arb_junk()];
+    let more =
+        (prop::option::of(guides), prop::option::of(arb_junk()), prop::option::weighted(0.1, arb_junk())).prop_map(|(guides, state, error)| {
+            let keys = [("guides", guides), ("state", state), ("error", error)];
+            keys.into_iter().filter_map(|(k, v)| Some((k.to_string(), v?))).collect()
+        });
+    (prop::collection::vec(arb_object(), 0..4), more)
+}
+
+/// One pointer event or key press of a gesture.
+#[derive(Clone, Copy, Debug)]
+enum Input {
+    Pointer(PointerKind, f64, f64, Mods),
+    Key(ToolKey),
+}
+
+fn arb_input() -> impl Strategy<Value = Input> {
+    let kind = prop::sample::select(vec![
+        PointerKind::Down,
+        PointerKind::Drag,
+        PointerKind::Drag,
+        PointerKind::Up,
+        PointerKind::Move,
+        PointerKind::DoubleClick,
+        PointerKind::TripleClick,
+    ]);
+    let at = || prop_oneof![8 => -50.0f64..650.0, 1 => Just(1e308), 1 => Just(-4.0e6)];
+    let mods = (any::<bool>(), any::<bool>(), any::<bool>()).prop_map(|(shift, alt, cmd)| Mods { shift, alt, cmd, ..Mods::default() });
+    let key = prop::sample::select(vec![ToolKey::Escape, ToolKey::Enter, ToolKey::Right, ToolKey::Left, ToolKey::Up, ToolKey::Down]);
+    prop_oneof![5 => (kind, at(), at(), mods).prop_map(|(k, x, y, m)| Input::Pointer(k, x, y, m)), 1 => key.prop_map(Input::Key)]
+}
+
 proptest! {
     #![proptest_config(config())]
+
+    /// Whatever a plug-in's tool returns for whatever gesture, the gesture ends as undo steps of its
+    /// own or as nothing.
+    #[test]
+    fn hostile_tool_output_never_crashes(
+        answers in prop::collection::vec(arb_tool_answer(), 5),
+        junk in prop::option::weighted(0.1, arb_junk()),
+        inputs in prop::collection::vec(arb_input(), 1..8),
+    ) {
+        let mut s = rich_session();
+        s.allow_plugin_grants_from_requests();
+        let permissions = json!(["doc.read", "doc.write", "ui.tool"]);
+        let manifest = json!({
+            "id": "fuzz.tool", "name": "Fuzz", "version": "1", "abi": 1, "api": 8, "kind": "tool", "toolGroup": "rectangle", "permissions": permissions,
+        });
+        let paths: Vec<u64> = editable_paths(&s.doc().unwrap().doc, None).into_iter().map(|id| id.0).collect();
+        let texts: Vec<String> = answers.iter().map(|(objects, more)| {
+            let mut out: Value = serde_json::from_str(&output(objects, &paths, junk.clone())).unwrap();
+            if let Some(o) = out.as_object_mut() {
+                o.extend(more.clone());
+            }
+            out.to_string()
+        }).collect();
+        let events: Vec<(&str, &str)> = ["down", "drag", "up", "key", "doubleClick"].into_iter().zip(texts.iter().map(String::as_str)).collect();
+        let data = vectorcraft_format::base64_encode(&wat::parse_str(tpl::tool(&manifest.to_string(), &events)).unwrap());
+        s.execute("plugin.install", &json!({"dataBase64": data, "grant": permissions, "replace": true})).unwrap();
+        let view = ViewInfo::default();
+        s.select_tool("plugin.fuzz.tool", view).unwrap();
+        let before = s.doc().unwrap().doc.clone();
+        let steps = s.doc().unwrap().history.undo.len();
+        let r = catch_quiet(|| {
+            for input in &inputs {
+                let done = match *input {
+                    Input::Pointer(kind, x, y, mods) => s.pointer(&PointerEvent { mods, ..PointerEvent::new(kind, x, y) }, view),
+                    Input::Key(key) => s.tool_key(key, Mods::default(), view),
+                };
+                if let Err(e @ EngineError::Internal { .. }) = done {
+                    return Err(e);
+                }
+            }
+            s.select_tool("selection", view)
+        });
+        match r {
+            Err(msg) => return Err(TestCaseError::fail(format!("panicked on {texts:?}: {msg}"))),
+            Ok(Err(e)) => return Err(TestCaseError::fail(format!("the host failed on {texts:?}: {e}"))),
+            Ok(Ok(())) => {}
+        }
+        let made = s.doc().unwrap().history.undo.len() - steps;
+        if made == 0 {
+            prop_assert!(s.doc().unwrap().doc.layers == before.layers, "a gesture that kept nothing changed the document: {:?}", texts);
+        }
+        renders(&s, "a tool's output")?;
+        for _ in 0..made {
+            s.execute("edit.undo", &json!({})).unwrap();
+        }
+        prop_assert!(s.doc().unwrap().doc.layers == before.layers, "undo takes the gestures back: {:?}", texts);
+    }
 
     #[test]
     fn hostile_panel_output_never_crashes(out in arb_panel_output(), values in arb_junk()) {
@@ -807,7 +907,9 @@ proptest! {
         kind in prop::sample::select(vec!["filter", "effect", "exporter", "importer"]),
         names in prop::collection::vec(
             prop_oneof![
-                prop::sample::select(vec!["doc.read", "doc.write", "state", "effect.render", "export.write", "import.read", "progress", "ui.panel", ""]),
+                prop::sample::select(vec![
+                    "doc.read", "doc.write", "state", "effect.render", "export.write", "import.read", "progress", "ui.panel", "files.read", "",
+                ]),
                 Just("doc.read\u{202E}"),
                 Just("\u{0007}"),
             ],
