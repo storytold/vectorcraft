@@ -1122,7 +1122,7 @@ impl Writer<'_> {
     /// Fills and strokes that [`Self::shape`] doesn't write (hidden, unpainted or zero-width) are
     /// skipped.
     fn holds_raster(&self, n: &Node) -> bool {
-        self.holds(&[n], |n| {
+        self.holds(&[n], self.opts.hidden_layers, |n| {
             node_appearances(n).any(|ap| has_raster(&ap.effects) || ap.items.iter().any(|i| item_paints(i) && has_raster(i.effects())))
         })
     }
@@ -1130,7 +1130,7 @@ impl Writer<'_> {
     /// Can something in `nodes` blend with the art below them: an object, fill or stroke with a
     /// blend mode? Brush art and the inline art of type count as if they had one.
     fn holds_blend(&self, nodes: &[&Node]) -> bool {
-        self.holds(nodes, |n| {
+        self.holds(nodes, self.opts.hidden_layers, |n| {
             let brushed = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some());
             n.blend != BlendMode::Normal
                 || matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.inline.is_some()))
@@ -1140,16 +1140,16 @@ impl Writer<'_> {
 
     /// Is `found` true of one of `nodes`, their members at any depth, their symbols' art or the
     /// art their live objects are written as?
-    /// Objects that aren't written (hidden ones, unless the options keep them) are skipped.
+    /// Hidden objects, with the art in them, are looked at only with `hidden`.
     /// An instance with overrides is looked at in the art it is written as
     /// ([`vectorcraft_brush::instance_art`]). The walk keeps its own stack, and looks at each
     /// shared symbol appearance at its shallowest visited depth.
-    fn holds(&self, nodes: &[&Node], found: impl Fn(&Node) -> bool) -> bool {
+    fn holds(&self, nodes: &[&Node], hidden: bool, found: impl Fn(&Node) -> bool) -> bool {
         let mut stack: Vec<(std::sync::Arc<Node>, u32)> = vec![];
         let mut symbols = HashMap::new();
         // Whether `n` itself is one; else its members, symbol art or expanded art go on the stack.
         let mut visit = |n: &Node, nesting: u32, stack: &mut Vec<(std::sync::Arc<Node>, u32)>| {
-            if !(n.visible || self.opts.hidden_layers) {
+            if !(n.visible || hidden) {
                 return false;
             }
             if found(n) {
@@ -1680,8 +1680,9 @@ impl Writer<'_> {
 
     /// Whether the knockout shape of `c`, an element drawn at a [`knockout_opacity`], is opaque
     /// wherever it paints: nothing in it is translucent, has an effect that paints, or is art that
-    /// can be partly transparent, such as a pattern or a brush. `images` keeps, by key, whether
-    /// each of the document's images looked at has transparent pixels.
+    /// can be partly transparent, such as a pattern or a brush. Hidden art in `c` paints nothing,
+    /// so it doesn't count, whether the options keep it or not. `images` keeps, by key, whether
+    /// each of the document's images looked at can have transparent pixels.
     fn opaque_shape(&self, c: &Node, images: &std::cell::RefCell<HashMap<String, bool>>) -> bool {
         let clear = |e: &[vectorcraft_doc::Effect]| e.iter().any(|e| e.visible && !vectorcraft_effects::is_geometry_only(&e.id));
         let see_through = |p: &Paint| match p {
@@ -1696,12 +1697,14 @@ impl Writer<'_> {
                 NodeKind::Text(t) => t.runs.iter().any(|r| r.inline.is_some() || see_through(&r.style.fill) || see_through(&r.style.stroke)),
                 NodeKind::Image(im) => {
                     let e = n.extras();
+                    // An image that can't be read here can be partly transparent where the file is
+                    // drawn, except a JPEG, which has no alpha.
+                    let faded = |b: &vectorcraft_doc::ImageBlob| {
+                        b.mime != "image/jpeg" && b.alpha().is_none_or(|(_, _, alpha)| alpha.iter().any(|&a| a < 255))
+                    };
                     let pixels = || match &im.pixels {
-                        Some(b) => b.has_transparency(),
-                        None => *images
-                            .borrow_mut()
-                            .entry(im.key.clone())
-                            .or_insert_with(|| self.doc.images.get(&im.key).is_none_or(|b| b.has_transparency())),
+                        Some(b) => faded(b),
+                        None => *images.borrow_mut().entry(im.key.clone()).or_insert_with(|| self.doc.images.get(&im.key).is_none_or(faded)),
                     };
                     e.color_mask.is_some() || e.colorize.is_some() || pixels()
                 }
@@ -1719,7 +1722,7 @@ impl Writer<'_> {
                         })
                 })
         };
-        c.knockout_outline().is_none() && !self.holds(&[&shape_art(c)], translucent)
+        c.knockout_outline().is_none() && !self.holds(&[&shape_art(c)], false, translucent)
     }
 
     /// One copy of the knockout shape of `c` in the definitions: `c` at full object opacity

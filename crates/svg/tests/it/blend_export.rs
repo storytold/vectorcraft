@@ -428,12 +428,16 @@ fn only_partly_transparent_shapes_nest_knockout_masks() {
         image.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png).unwrap();
         vectorcraft_doc::ImageBlob::new("image/png", out)
     };
-    let opaque = ["path", "multiply", "roughen", "group", "symbol", "type", "opaque image"];
-    let partly = ["fill", "blur", "pattern", "member", "symbol art", "clear image"];
+    let opaque = ["path", "multiply", "roughen", "group", "symbol", "type", "opaque image", "unread JPEG"];
+    let partly = ["fill", "blur", "pattern", "member", "symbol art", "clear image", "unread image"];
     for (case, nests) in opaque.map(|c| (c, false)).into_iter().chain(partly.map(|c| (c, true))) {
         let mut d = Document::new(60.0, 60.0);
         d.images.insert("opaque image".into(), pixels(255));
         d.images.insert("clear image".into(), pixels(128));
+        // What these draw can't be told here, but no JPEG has transparent pixels.
+        for (key, mime) in [("unread image", "image/png"), ("unread JPEG", "image/jpeg")] {
+            d.images.insert(key.into(), vectorcraft_doc::ImageBlob::new(mime, b"not a picture".to_vec()));
+        }
         let dot = rect(&mut d, Rect::new(0.0, 0.0, 5.0, 5.0), [0; 3]);
         d.patterns.push(vectorcraft_doc::PatternDef::new("Dots", vec![dot.into()]));
         let square = Rect::new(10.0, 10.0, 50.0, 50.0);
@@ -466,7 +470,7 @@ fn only_partly_transparent_shapes_nest_knockout_masks() {
                     let text = TextObject::point(Point::new(5.0, 30.0), "Wide", CharStyle::default());
                     element = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
                 }
-                "opaque image" | "clear image" => {
+                "opaque image" | "clear image" | "unread image" | "unread JPEG" => {
                     let xf = craft_geom::Affine::translate((10.0, 10.0)) * craft_geom::Affine::scale(20.0);
                     let (link, placement, pixels) = (None, Default::default(), None);
                     let image = vectorcraft_doc::ImageObject { key: case.into(), width: 2, height: 2, xf, link, placement, pixels };
@@ -483,6 +487,45 @@ fn only_partly_transparent_shapes_nest_knockout_masks() {
         let (svg, warnings) = vectorcraft_svg::export_with_report(&d, &ExportOptions::default());
         assert_eq!(masks_nest(&svg), nests, "{case}: {svg}");
         assert_eq!(warnings.iter().any(|w| w.contains("many different opacities")), nests, "{case}: {warnings:?}");
+    }
+}
+
+/// Translucent art hidden in an element, or in the art of a symbol, leaves the shape of the element
+/// opaque: keeping hidden art in the file nests no masks, causes no warning and draws the same.
+#[test]
+fn hidden_translucent_art_in_an_element_nests_no_knockout_masks() {
+    for in_symbol in [false, true] {
+        let mut d = Document::new(60.0, 60.0);
+        let square = Rect::new(10.0, 10.0, 50.0, 50.0);
+        let art = |d: &mut Document| {
+            let shown = rect(d, square, [0, 0, 200]);
+            let mut hidden = rect(d, square, [0, 160, 0]);
+            (hidden.visible, hidden.opacity) = (false, 0.5);
+            Node::group(d.alloc_id(), vec![shown.into(), hidden.into()])
+        };
+        let badge = art(&mut d);
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Badge".into(), art: badge.into() });
+        let mut elements = vec![std::sync::Arc::new(rect(&mut d, Rect::new(0.0, 0.0, 60.0, 60.0), [200, 0, 0]))];
+        for i in 0..10 {
+            let mut element = if in_symbol {
+                Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Badge".into(), xf: craft_geom::Affine::IDENTITY })
+            } else {
+                art(&mut d)
+            };
+            element.opacity = if i % 2 == 0 { 0.5 } else { 0.6 };
+            elements.push(element.into());
+        }
+        let mut group = Node::group(d.alloc_id(), elements);
+        group.knockout = vectorcraft_doc::Knockout::On;
+        add(&mut d, group);
+        let svg = |hidden_layers: bool| vectorcraft_svg::export_with_report(&d, &ExportOptions { hidden_layers, ..Default::default() });
+        let ((left_out, _), (kept, warnings)) = (svg(false), svg(true));
+        assert!(kept.contains("display=\"none\"") && !left_out.contains("display=\"none\""), "in a symbol {in_symbol}: {kept}");
+        assert!(!masks_nest(&kept), "in a symbol {in_symbol}: {kept}");
+        assert!(!warnings.iter().any(|w| w.contains("many different opacities")), "in a symbol {in_symbol}: {warnings:?}");
+        assert_eq!(kept.matches("<mask ").count(), left_out.matches("<mask ").count(), "in a symbol {in_symbol}: {kept}");
+        let (a, b) = (resvg_render(&left_out, 60, 60), resvg_render(&kept, 60, 60));
+        assert_eq!(a.over_white(30, 30), b.over_white(30, 30), "in a symbol {in_symbol}");
     }
 }
 
