@@ -1253,6 +1253,14 @@ fn compare_page_type(
     compare_page_type_measured(content, boxes, shown, count, &mut std::collections::HashMap::new())
 }
 
+/// The box a piece of the page's type is matched by: its type's, without its strokes. The visual box
+/// allows for mitered corners as long as the miter limit, so round a wide stroke it can be more than
+/// twice as large as the type, and the text object with that type held less than half of it. Type whose
+/// box has no area keeps its visual box.
+fn piece_box(n: &Node) -> Option<Rect> {
+    n.geometric_bounds().filter(|r| !r.is_zero_area()).or_else(|| n.visual_bounds())
+}
+
 fn compare_page_type_measured(
     content: &mut [Content],
     boxes: &mut Vec<Option<[Rect; 2]>>,
@@ -1268,7 +1276,7 @@ fn compare_page_type_measured(
             (
                 o.iter()
                     .enumerate()
-                    .filter_map(|(piece, n)| if matches!(n.kind, NodeKind::Text(_)) { n.visual_bounds().map(|r| (piece, r)) } else { None })
+                    .filter_map(|(piece, n)| if matches!(n.kind, NodeKind::Text(_)) { piece_box(n).map(|r| (piece, r)) } else { None })
                     .collect(),
                 if count.is_some() { placed_words(o) } else { vec![] },
                 false,
@@ -3203,6 +3211,26 @@ mod tests {
         let mut few = WordChecks(one_word_everywhere);
         assert_eq!(has_made_words(&present, &content, &[], &spelled, &mut few, None, None), Some(true));
         assert!(one_word_everywhere - few.0 < one_word_everywhere / 2, "{} searches", one_word_everywhere - few.0);
+    }
+
+    /// The page's type is matched by its own box, not by how far the mitered corners of its stroke
+    /// could reach: the text object with that type holds it, and one beside it still doesn't.
+    #[test]
+    fn a_wide_mitered_stroke_doesnt_keep_the_page_s_type_from_its_text_object() {
+        use vectorcraft_color::{Color, Paint};
+        let left_out = |made_at: Point| {
+            let style = CharStyle { font_family: "Source Sans 3".into(), font_style: "Regular".into(), size: 60.0, ..CharStyle::default() };
+            let mut page = Node::new(NodeId(2), NodeKind::Text(Box::new(TextObject::point(Point::new(100.0, 100.0), "TOP", style.clone()))));
+            page.appearance = vectorcraft_doc::Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 10.0).into();
+            let (own, reach) = (page.geometric_bounds().unwrap(), page.visual_bounds().unwrap());
+            assert!(own.area() < 0.25 * reach.area(), "the stroke's corners could reach far past the type: {own:?} {reach:?}");
+            let made = Node::new(NodeId(1), NodeKind::Text(Box::new(TextObject::point(made_at, "TOP", style))));
+            let mut warn = vec![];
+            let _ = made_only(&[slot_info(Some(0), 0)], &[None], vec![Some((Box::new(made), None))], [&[vec![Arc::new(page)]], &[]], &mut warn);
+            warn.iter().any(|w| w == PAGE_TYPE_LEFT_OUT)
+        };
+        assert!(!left_out(Point::new(100.0, 100.0)));
+        assert!(left_out(Point::new(300.0, 100.0)));
     }
 
     /// Made type on a path holds the page's type where its glyphs draw and along its path, not in

@@ -752,10 +752,26 @@ fn absolute_cmyk_conversion_keeps_the_absolute_appearance() {
 #[test]
 fn tagged_builtin_cmyk_keeps_its_ink_values() {
     let values = [0.4, 0.3, 0.2, 0.8];
-    for name in [GENERIC_CMYK, DEVICE_CMYK] {
+    for name in BUILTIN_CMYK {
         let destination = Cms::new(&ColorSettings { cmyk: name.into(), ..Default::default() }).unwrap();
         let profile = IccProfile::from_bytes(None, &builtin_icc_bytes(name).unwrap()).unwrap();
         assert_eq!(destination.tagged_cmyk(&Arc::new(profile), values), Some(Color::cmyk(values[0], values[1], values[2], values[3])));
+    }
+}
+
+/// RGB numbers tagged with the file written for a built-in space keep their values in that space, and
+/// convert into the other ones.
+#[test]
+fn tagged_builtin_rgb_keeps_its_values() {
+    let values = [32.0 / 255.0, 224.0 / 255.0, 48.0 / 255.0];
+    for name in BUILTIN_RGB {
+        let destination = Cms::new(&ColorSettings { rgb: name.into(), ..Default::default() }).unwrap();
+        for source in BUILTIN_RGB {
+            let profile = IccProfile::from_bytes(None, &builtin_icc_bytes(source).unwrap()).unwrap();
+            let same = source == name;
+            assert_eq!(destination.uses_rgb_icc(&profile), same && name != SRGB, "{source} in {name}");
+            assert_eq!(destination.tagged_to_rgb(&profile, &values).unwrap() == values, same, "{source} in {name}");
+        }
     }
 }
 
