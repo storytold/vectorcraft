@@ -514,8 +514,9 @@ fn expand_clip_members(n: &Node, reserve: &dyn Fn(usize) -> bool) -> Option<Node
 /// draw with the compound path's fills and strokes), the geometry effects of `n`'s own fills and
 /// strokes are left out. A member with a geometry effect ([`clip_takes_geometry`]) that is not
 /// visited in an inline graphic makes that graphic incomplete
-/// ([`crate::reshape::note_inline_art_left`]). In the art of a live object (`in_live`), a placed
-/// document clips by its art instead of its frame ([`ClipHooks::in_live`]). Under the geometry
+/// ([`crate::reshape::note_inline_art_left`]), as does a live member that `reshaped` replaces. In
+/// the art of a live object (`in_live`), a placed document clips by its art instead of its frame
+/// ([`ClipHooks::in_live`]). Under the geometry
 /// effect of a group or layer around `n` (`reshaped`), live clipping members with source effects
 /// become paths of their regions before the container evaluates their art without the clipping
 /// hooks. With `reserve`, the live art this generates is charged, that of hidden members included,
@@ -596,7 +597,7 @@ fn clip_effects_applied(
     let mut members = clip_members(n);
     while let Some((i, c)) = members.next() {
         if !take() {
-            let takes = |c: &Node| clip_takes_geometry(c, items && !compound);
+            let takes = |c: &Node| clip_takes_geometry(c, items && !compound) || (reshaped && live_member_has(c, &live_source_has_effects));
             crate::reshape::note_inline_art_left(|| takes(c) || members.any(|(_, c)| takes(c)));
             break;
         }

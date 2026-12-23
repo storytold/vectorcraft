@@ -386,14 +386,19 @@ fn half_clipped(d: &mut Document) -> (Node, Node) {
 
 /// A stand-in for the engine's [`ClipRegion`]: with an effect named `test.move` in the clipping
 /// path, its first shape moved 100 pt right; with one named `test.empty`, no region left to clip
-/// by; without either, no geometry effect.
+/// by; with one named `test.refused`, none because its art is past the generation budget; without
+/// any of these, no geometry effect.
 fn moved_clip_region(clip: &Node) -> Option<Option<(BezPath, FillRule)>> {
-    let (mut moves, mut empty) = (false, false);
+    let (mut moves, mut empty, mut refused) = (false, false, false);
     clip.walk(&mut |n| {
         moves |= n.appearance.effects.iter().any(|e| e.visible && e.id == "test.move");
         empty |= n.appearance.effects.iter().any(|e| e.visible && e.id == "test.empty");
+        refused |= n.appearance.effects.iter().any(|e| e.visible && e.id == "test.refused");
     });
-    if empty {
+    if refused {
+        crate::live::with_generation_budget(0, || crate::live::charge_generated(1));
+    }
+    if empty || refused {
         return Some(None);
     }
     if !moves {
@@ -709,6 +714,31 @@ fn a_clipping_layer_with_preview_off_counts_its_plain_clipping_path() {
     assert_eq!(hit_test(&d, p, HitOptions::default()).map(|h| h.leaf), Some(art_id));
     assert_eq!(objects_at(&d, p, HitOptions::default(), None).first(), Some(&art_id));
     assert!(marquee(&d, Rect::new(45.0, -5.0, 55.0, 5.0), None, true).contains(&art_id));
+}
+
+/// The kept region and box of a clipping path whose art is past the generation budget count as a
+/// refusal each time they are given, without evaluating the art again; those of a region that is
+/// empty do not.
+#[test]
+fn a_kept_region_that_was_refused_counts_as_a_refusal() {
+    set_clip_region(moved_clip_region);
+    let refusals = crate::live::generation_refusals;
+    let evaluated = || CLIPS_EVALUATED.with(std::cell::Cell::get);
+    for (effect, refused) in [("test.refused", 1), ("test.empty", 0)] {
+        let mut d = Document::new(300.0, 200.0);
+        let (mut mask, _) = half_clipped(&mut d);
+        mask.appearance.effects.push(crate::Effect { id: effect.into(), params: serde_json::json!({}), visible: true });
+        let first = evaluated();
+        for ask in 0..3 {
+            let before = refusals();
+            assert_eq!(reshaped_clip_box(&mask), None);
+            assert_eq!(refusals() - before, refused, "the box, {effect}, {ask}");
+            let before = refusals();
+            assert!(clip_region(&mask).is_some_and(|r| r.is_none()));
+            assert_eq!(refusals() - before, refused, "the region, {effect}, {ask}");
+        }
+        assert_eq!(evaluated(), first + 1, "{effect}");
+    }
 }
 
 /// The pointer moving over empty canvas past more clip groups with live effects than the regions

@@ -1097,6 +1097,11 @@ pub fn generation_refusals() -> u64 {
     GENERATION_REFUSALS.get()
 }
 
+/// Count a refusal ([`generation_refusals`]) for kept art that an evaluation left incomplete.
+pub(crate) fn note_generation_refusal() {
+    GENERATION_REFUSALS.set(GENERATION_REFUSALS.get().wrapping_add(1));
+}
+
 std::thread_local! {
     static PLACEMENT_BUDGET: std::cell::Cell<Option<PlacementWork>> = const { std::cell::Cell::new(None) };
 }
