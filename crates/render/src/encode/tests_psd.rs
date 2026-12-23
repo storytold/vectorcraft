@@ -382,9 +382,8 @@ fn the_profile_and_the_size_limit() {
 fn layers_past_the_limit_are_an_error_when_they_are_added() {
     let doc = doc();
     let o = opts(PsdOptions { max_editability: true, ..PsdOptions::default() });
-    let within = |o: &RasterExportOptions, limit: u64| {
-        psd::export_within(&mut Renderer::new(), &doc, doc.artboards[0].rect, o, limit).map(|(file, _)| file)
-    };
+    let within =
+        |o: &RasterExportOptions, limit: u64| psd::export_within(&mut Renderer::new(), &doc, doc.artboards[0].rect, o, limit).map(|(file, _)| file);
     let records = parse(&export(&doc, &o)).records;
     let held: u64 = records.iter().map(|r| r.data as u64).sum();
     assert!(records.len() > 1, "the document has several layers");
