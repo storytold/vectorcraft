@@ -600,7 +600,7 @@ impl<'a> Reader<'a> {
         };
         self.open(Kind::Obj(Box::new(Obj { ty, ..Obj::default() })), hidden)?;
         // A dictionary's state starts afresh (styles set theirs inside).
-        self.gs = GState::default();
+        self.gs = self.fresh_state();
         self.pending_unread_fill = false;
         self.pending_unread_stroke = false;
         Ok(())

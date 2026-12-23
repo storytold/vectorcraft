@@ -6,8 +6,8 @@ use super::containers::{depth, drop_commented_copies};
 use super::ops::{Dictionaries, show_members};
 use super::raster::{end_hex, push_hex};
 use super::types::{
-    FLIP, GState, Kind, MAX_DEPTH, MAX_LISTED, MAX_NODES, MAX_NOTE, MAX_PATTERNS, MAX_PLACED_FOLDER, MAX_STACK, MAX_SUBREADERS, MAX_SYMBOLS,
-    PatternHead, Place, Raster, SKIPPED, SymbolHead, VERSIONED_UNENDED,
+    FLIP, Kind, MAX_DEPTH, MAX_LISTED, MAX_NODES, MAX_NOTE, MAX_PATTERNS, MAX_PLACED_FOLDER, MAX_STACK, MAX_SUBREADERS, MAX_SYMBOLS, PatternHead,
+    Place, Raster, SKIPPED, SymbolHead, VERSIONED_UNENDED,
 };
 use super::{Affine, Arc, BrushArtColors, FillRule, Global, Lexer, Node, NodeKind, PatternDef, Reader, Rect, Tok, V, marker, obj};
 use vectorcraft_doc::{NodeId, Symbol, SymbolRegistration};
@@ -272,7 +272,7 @@ impl<'a> Reader<'a> {
         } else if let Some(v) = line.strip_prefix("AI24_LargeCanvasScale:") {
             self.large_canvas_scale(v);
         } else if let Some(v) = line.strip_prefix("AI9_ColorModel:") {
-            self.color_model = Some(v.trim() == "2");
+            self.set_color_model(Some(v.trim() == "2"));
         }
         Ok(())
     }
@@ -416,6 +416,7 @@ impl<'a> Reader<'a> {
         }
         let mut sub = Reader::new(section);
         sub.names = super::obj::Names::new(self.names.encoding);
+        sub.set_color_model(self.color_model);
         sub.subreader_depth = self.subreader_depth + 1;
         sub.pattern = Some(PatternHead::default());
         sub.tile_images_about_canvas = self.illustrator_creator || (self.symbols_own_size && self.pattern_raster_canvas);
@@ -452,6 +453,7 @@ impl<'a> Reader<'a> {
     fn define_legacy_pattern(&mut self, def: &LegacyPattern) {
         let mut sub = Reader::new(b"");
         sub.names = super::obj::Names::new(self.names.encoding);
+        sub.set_color_model(self.color_model);
         sub.subreader_depth = self.subreader_depth + 1;
         sub.pattern = Some(PatternHead { taken: true, name: self.names.bytes(&def.name), tile: Some(def.tile) });
         sub.gradients = std::mem::take(&mut self.gradients);
@@ -486,7 +488,7 @@ impl<'a> Reader<'a> {
 
     /// One layer of a definition in the version 7 form, read into the definition's group.
     fn pattern_layer(&mut self, layer: &'a LegacyLayer, tile: Rect) -> Result<(), String> {
-        self.gs = GState::default();
+        self.gs = self.fresh_state();
         self.pending_fill = None;
         self.pending_stroke = None;
         self.pending_unread_fill = false;
@@ -676,6 +678,7 @@ impl<'a> Reader<'a> {
         };
         let mut sub = Reader::new(section);
         sub.names = super::obj::Names::new(self.names.encoding);
+        sub.set_color_model(self.color_model);
         sub.subreader_depth = self.subreader_depth + 1;
         sub.symbol = Some(SymbolHead::default());
         sub.template = self.template;
@@ -914,6 +917,7 @@ impl<'a> Reader<'a> {
         let name = self.names.bytes(&name);
         let mut sub = Reader::new(lex.slice(lex.offset(), section.len()));
         sub.names = obj::Names::new(self.names.encoding);
+        sub.set_color_model(self.color_model);
         // In a space of its own (y down), with no head to take.
         sub.pattern = Some(PatternHead { taken: true, ..PatternHead::default() });
         sub.subreader_depth = self.subreader_depth + 1;

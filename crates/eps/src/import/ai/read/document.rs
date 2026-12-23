@@ -3,7 +3,7 @@ use super::art::{element_name, join_and, sane};
 use super::containers::drop_commented_copies;
 use super::legacy_object::{is_legacy_text, name_legacy_slots};
 use super::ops::appearance_from_art_style;
-use super::types::{FLIP, Kind, MAX_DEPTH, STYLES_UNREAD, default_black, settle_black};
+use super::types::{FLIP, GState, Kind, MAX_DEPTH, STYLES_UNREAD, default_black, settle_black};
 use super::{
     Affine, Arc, Artboard, CANVAS_CENTRE, ColorMode, Document, Global, HashMap, Node, NodeId, NodeKind, Obj, OpacityMask, Paint, Point, Reader, Rect,
     Structure, Swatch, Unit, V, obj,
@@ -1486,6 +1486,24 @@ impl<'a> Reader<'a> {
     /// one most of the colors read so far are in, RGB when neither has more.
     pub(super) fn color_mode(&self) -> ColorMode {
         if self.color_model.unwrap_or(self.cmyk_colors > self.rgb_colors) { ColorMode::Cmyk } else { ColorMode::Rgb }
+    }
+
+    /// Take `model` as the color model the header gives (`Some(true)`: CMYK), and its black as the
+    /// color of the art that comes before any color. A reader of a definition takes its file's.
+    pub(super) fn set_color_model(&mut self, model: Option<bool>) {
+        self.color_model = model;
+        if model.is_some() {
+            self.gs.settle_black(default_black(self.color_mode()));
+        }
+    }
+
+    /// The painting state that a dictionary's art and a pattern's layer start with.
+    pub(super) fn fresh_state(&self) -> GState {
+        let mut gs = GState::default();
+        if self.color_model.is_some() {
+            gs.settle_black(default_black(self.color_mode()));
+        }
+        gs
     }
 
     /// [`settle_black`] in the symbols and patterns read and in the art of the brushes `lib`, for a

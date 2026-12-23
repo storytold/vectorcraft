@@ -3993,6 +3993,19 @@ fn an_rgb_black_the_data_gives_stays_rgb_in_a_cmyk_document() {
     assert_eq!(runs, [("Hi", &black_ink()), ("Yo", &Paint::solid(Color::BLACK))]);
 }
 
+/// Where the header gives the color mode, a black set before any color is the same black as one the
+/// data sets: legacy type in one and then the other is one run.
+#[test]
+fn the_black_before_any_color_joins_the_same_black_the_data_sets() {
+    for (model, set, want) in [(2, "0 0 0 1 k\n", black_ink()), (1, "0 0 0 1 0 0 0 Xa\n", Paint::solid(Color::BLACK))] {
+        let type_ = format!("0 To\n1 0 0 1 10 50 0 Tp\nTP\n0 Tr\n/_Helvetica 12 Tf\n(Hi) Tx\n{set}(Yo) Tx\nTO\n");
+        let doc = read(&before_layers(type_stream7(&type_).into_bytes(), &format!("%AI9_ColorModel: {model}\n"))).unwrap().doc;
+        let texts = art_texts(&doc);
+        let runs: Vec<(&str, &Paint)> = texts.iter().flat_map(|t| &t.runs).map(|r| (r.text.as_str(), &r.style.fill)).collect();
+        assert_eq!(runs, [("HiYo", &want)], "color model {model}");
+    }
+}
+
 /// Definitions read without the layers, from data with no color mode header, take the black of the
 /// document they go to for art without a color, whatever color the data's other art has.
 #[test]
