@@ -1,0 +1,1 @@
+Object › Rasterize and the Rasterize effect take in the effects of type and groups inside a blend, envelope or repeat, those on their own fills and strokes included, only as far as they paint. Type with a drop shadow or another raster effect of its own is measured by its letters and their strokes.
