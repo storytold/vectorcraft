@@ -1865,6 +1865,7 @@ impl Session {
             preview_warn_on_snap: false,
             preview_queued: false,
             preview_commands: Vec::new(),
+            preview_run: 0,
             screen_exports_written: Default::default(),
             preview_selection_changed: false,
             preview_defaults_only: false,

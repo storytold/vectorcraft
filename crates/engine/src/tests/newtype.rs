@@ -320,6 +320,104 @@ fn a_canceled_scope_does_not_bring_back_a_replaced_preview() {
     assert!(!s.journal.iter().any(|(id, p)| id == ID || p.to_string().contains(ID)), "{:?}", s.journal);
 }
 
+/// The same choice made again after the preview was replaced is the scope's own, so its cancel takes it.
+#[test]
+fn a_canceled_scope_takes_a_choice_repeated_in_a_later_preview() {
+    let mut s = session();
+    run(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50}));
+    s.begin_interaction("Bounds").unwrap();
+    s.preview("object.setBounds", &json!({"width": 150})).unwrap();
+    run(&mut s, ID, json!({"size": 30}));
+    let scope = s.begin_undo_scope().unwrap();
+    s.preview("object.setBounds", &json!({"width": 200})).unwrap();
+    run(&mut s, ID, json!({"size": 30}));
+    s.end_undo_scope(scope, true);
+    s.commit_interaction().unwrap();
+    assert_eq!(chosen(&mut s), json!({}));
+    assert!(!s.journal.iter().any(|(id, p)| id == ID || p.to_string().contains(ID)), "{:?}", s.journal);
+}
+
+/// A preview that ended in the scope it was open before leaves nothing behind when the scope is
+/// canceled, whether it was canceled or kept.
+#[test]
+fn a_canceled_scope_does_not_bring_back_a_preview_that_ended_in_it() {
+    for kept in [false, true] {
+        let mut s = session();
+        s.begin_interaction("Font").unwrap();
+        s.preview(ID, &json!({"tracking": 50})).unwrap();
+        run(&mut s, ID, json!({"size": 30}));
+        let scope = s.begin_undo_scope().unwrap();
+        if kept {
+            s.commit_interaction().unwrap();
+        } else {
+            s.cancel_interaction().unwrap();
+        }
+        s.end_undo_scope(scope, true);
+        assert_eq!(chosen(&mut s), json!({}), "kept {kept}");
+        assert!(!s.journal.iter().any(|(id, p)| id == ID || p.to_string().contains(ID)), "kept {kept}: {:?}", s.journal);
+    }
+}
+
+/// Canceling a scope, or an undo group begun from outside a dialog, leaves a preview of settings from
+/// before it on show, to be kept or canceled.
+#[test]
+fn a_cancel_leaves_a_preview_from_before_it() {
+    let shown = |s: &Session| Value::Object((*s.doc().unwrap().new_type_attrs).clone());
+    for (dialog, keep) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut s = session();
+        s.begin_interaction("Font").unwrap();
+        s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog = dialog;
+        s.preview(ID, &json!({"tracking": 50})).unwrap();
+        if dialog {
+            run(&mut s, "edit.undoGroup.begin", json!({}));
+            run(&mut s, "edit.undoGroup.end", json!({"cancel": true}));
+        } else {
+            let scope = s.begin_undo_scope().unwrap();
+            s.end_undo_scope(scope, true);
+        }
+        assert!(s.in_interaction(), "dialog {dialog}");
+        assert_eq!(shown(&s), json!({"tracking": 50.0}), "dialog {dialog}");
+        if keep {
+            s.commit_interaction().unwrap();
+        } else {
+            s.cancel_interaction().unwrap();
+        }
+        assert_eq!(chosen(&mut s), if keep { json!({"tracking": 50.0}) } else { json!({}) }, "dialog {dialog}");
+        assert_eq!(s.journal.iter().filter(|(id, _)| id == ID).count(), usize::from(keep), "dialog {dialog}");
+    }
+}
+
+/// A scope in a group with an edit ends the preview open when it is canceled, and the settings
+/// previewed go with it.
+#[test]
+fn a_preview_that_a_canceled_scope_ends_leaves_no_settings() {
+    let mut s = session();
+    run(&mut s, ID, json!({"size": 30}));
+    run(&mut s, "edit.undoGroup.begin", json!({}));
+    run(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50}));
+    s.begin_interaction("Font").unwrap();
+    s.preview(ID, &json!({"tracking": 50})).unwrap();
+    let scope = s.begin_undo_scope().unwrap();
+    s.end_undo_scope(scope, true);
+    assert!(!s.in_interaction());
+    assert_eq!(chosen(&mut s), json!({"size": 30.0}));
+}
+
+/// Settings chosen by a command while type is typed stay when the typing is canceled, as the journal
+/// holds them.
+#[test]
+fn settings_chosen_while_typing_outlast_its_cancel() {
+    let mut s = session();
+    let id = run(&mut s, "text.create", json!({"x": 40, "y": 60, "text": "A"}))["id"].clone();
+    s.begin_interaction("Typing").unwrap();
+    s.preview("text.setText", &json!({"id": id, "text": "AB"})).unwrap();
+    run(&mut s, ID, json!({"size": 30}));
+    assert!(s.in_interaction());
+    s.cancel_interaction().unwrap();
+    assert_eq!(chosen(&mut s), json!({"size": 30.0}));
+    assert_eq!(s.journal.iter().filter(|(id, _)| id == ID).count(), 1);
+}
+
 /// A command from outside a dialog that cancels the group also cancels the settings the dialog
 /// previews, which was set aside while it ran.
 #[test]

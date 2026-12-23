@@ -3053,6 +3053,7 @@ impl Session {
                 it.text_place,
                 it.text_place_on_baseline.clone(),
                 it.repeater_last.clone(),
+                it.preview_run,
             );
             (st.doc.clone(), st.selection.clone(), st.isolation, st.revision, self.pending_paint.clone(), interaction_fields)
         };
@@ -3088,6 +3089,7 @@ impl Session {
                 it.text_place = interaction_fields.8;
                 it.text_place_on_baseline = interaction_fields.9;
                 it.repeater_last = interaction_fields.10;
+                it.preview_run = interaction_fields.11;
             }
             let uid = st.uid;
             self.restore_interaction_mesh_picks(uid);

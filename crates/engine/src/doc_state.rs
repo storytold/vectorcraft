@@ -1103,7 +1103,7 @@ impl DocState {
         self.canceled_interactions.iter().find(|(s, ..)| s.as_ptr() == selection.as_ptr()).map(|(_, fill, stroke)| (fill, stroke))
     }
     /// [`Self::new_type_attrs`], or those from before a preview of others on show.
-    pub(crate) fn chosen_new_type_attrs(&self) -> &Arc<serde_json::Map<String, Value>> {
+    pub fn chosen_new_type_attrs(&self) -> &Arc<serde_json::Map<String, Value>> {
         self.interaction.as_ref().filter(|it| it.previews_new_type()).map_or(&self.new_type_attrs, |it| &it.new_type_attrs)
     }
 

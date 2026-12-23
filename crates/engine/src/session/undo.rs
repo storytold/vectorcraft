@@ -59,7 +59,9 @@ impl Session {
     pub fn begin_named_undo_group(&mut self, label: Option<String>) {
         let paint = self.paint.clone();
         let gradient_marks = self.gradient_marks();
-        if let Some(st) = self.active_mut()
+        let new_type = self.active().map(|st| NewTypeStart::of(st, self.held_interaction.as_ref()));
+        if let Some(new_type) = new_type
+            && let Some(st) = self.active_mut()
             && st.undo_group.is_none()
         {
             let isolation = st.isolation;
@@ -84,7 +86,7 @@ impl Session {
                 isolation,
                 isolation_changes,
                 transform_again,
-                new_type: NewTypeStart::of(st),
+                new_type,
             });
         }
     }
@@ -103,6 +105,7 @@ impl Session {
                 let isolation = st.isolation;
                 let isolation_changes = st.isolation_changes;
                 let transform_again = RepeatBaseline::capture(st);
+                let new_type = NewTypeStart::of(st, self.held_interaction.as_ref());
                 st.undo_group = Some(UndoGroup {
                     id: Arc::new(()),
                     first: None,
@@ -122,7 +125,7 @@ impl Session {
                     isolation,
                     isolation_changes,
                     transform_again,
-                    new_type: NewTypeStart::of(st),
+                    new_type,
                 });
             }
         }
@@ -305,6 +308,7 @@ impl Session {
                 }
                 if st.discard_interaction().is_some() {
                     self.pending_paint = None;
+                    st.new_type_attrs.clone_from(&g.new_type.chosen);
                 }
                 st.selection = Arc::unwrap_or_clone(e.selection);
                 st.selections = st.selections.wrapping_add(1);
@@ -476,6 +480,7 @@ impl Session {
         let _ = self.finish_tool_edit_later();
         let journal = self.journal.len();
         let paint = self.paint.clone();
+        let new_type = NewTypeStart::of(self.active()?, self.held_interaction.as_ref());
         let st = self.active_mut()?;
         let uid = st.uid;
         let color_mode_paints = st
@@ -506,7 +511,6 @@ impl Session {
         let isolation = st.isolation;
         let isolation_changes = st.isolation_changes;
         let symbol_edit_return = st.history.symbol_edit_return.clone();
-        let new_type = NewTypeStart::of(st);
         let transform_again = RepeatBaseline::capture(st);
         let group_transform_again = st.undo_group.as_ref().map(|g| g.transform_again.clone());
         let step_selections = match &st.undo_group {
@@ -686,28 +690,29 @@ impl Session {
         }
     }
 
-    /// Puts back the character settings for new type `start` in document `uid`, ends an open preview of
-    /// others, and removes the entries and batch steps that chose others from the interaction in
+    /// Puts back the character settings for new type `start` in document `uid`, ends a preview of others
+    /// made since, and removes the entries and batch steps that chose others from the interaction in
     /// progress and from its undo group's part of the journal, from entry `from` on.
     fn restore_new_type_attrs(&mut self, uid: u64, from: usize, start: &NewTypeStart) {
         let Some(st) = self.docs.iter_mut().find(|d| d.uid == uid) else { return };
         // A preview over a step of the group, or with commands run in it, is left to the group's cancel
         // or its own.
         let stepped = st.undo_group.as_ref().is_some_and(|g| g.has_undo_step(&st.history));
-        let alone = |it: &crate::Interaction| it.previews_new_type() && it.preview_commands.is_empty() && Arc::ptr_eq(&it.doc, &st.doc);
+        let alone = |it: &crate::Interaction| {
+            it.previews_new_type() && !start.began_in(it) && it.preview_commands.is_empty() && Arc::ptr_eq(&it.doc, &st.doc)
+        };
         if !stepped && st.interaction.as_ref().is_some_and(alone) {
             st.discard_interaction();
         }
-        st.new_type_attrs.clone_from(&start.attrs);
+        st.new_type_attrs.clone_from(&start.chosen);
         if let Some(it) = &mut st.interaction {
             st.new_type_attrs = it.cancel_new_type(start);
         }
-        // One set aside for the command that cancels goes on from the same settings.
+        // One set aside for the command that cancels goes on from the same settings, which it shows
+        // again once the command is done.
         if let Some(held) = self.held_interaction.as_mut().filter(|held| held.uid == uid) {
-            let attrs = held.interaction.cancel_new_type(start);
-            held.state.new_type_attrs.clone_from(&attrs);
-            held.new_type_shown.clone_from(&attrs);
-            st.new_type_attrs = attrs;
+            held.new_type_shown = held.interaction.cancel_new_type(start);
+            held.state.new_type_attrs.clone_from(&start.chosen);
         }
         let Some(g) = &st.undo_group else { return };
         let (mut entries, mut steps) = (vec![], vec![]);
@@ -836,6 +841,9 @@ impl Session {
         // A joined scope restores its own baseline, just as a canceled group does.
         let interaction = st.discard_interaction();
         let discarded_preview = interaction.is_some();
+        if discarded_preview {
+            st.new_type_attrs.clone_from(&scope.new_type.chosen);
+        }
         let preview_item = interaction.as_ref().and_then(|it| it.active_appearance_item.clone());
         let canceled_paint = interaction.and_then(|it| it.canceled_paint(tool_paints, new_art_basic));
         st.selection = selection;

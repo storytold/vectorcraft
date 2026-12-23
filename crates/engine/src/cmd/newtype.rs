@@ -77,7 +77,14 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
     let mut out = json!({ "attrs": attrs });
     if attrs != *chosen {
         // Not a change to the document, so its revision stays, as with Ignore All.
-        s.doc_mut()?.new_type_attrs = Arc::new(attrs);
+        let typing = super::typing_in_progress(s);
+        let st = s.doc_mut()?;
+        st.new_type_attrs = Arc::new(attrs);
+        // The journal holds a choice made while typing goes on as a step of its own, so it stays when
+        // the typing is canceled.
+        if let Some(it) = st.interaction.as_mut().filter(|_| typing) {
+            it.new_type_attrs.clone_from(&st.new_type_attrs);
+        }
     }
     if change.sets_font() {
         let run = TextRun { text: String::new(), style, inline: None };

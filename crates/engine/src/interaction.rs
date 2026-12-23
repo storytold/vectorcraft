@@ -47,6 +47,8 @@ pub struct Interaction {
     /// Successful direct commands already applied, retained for replay on commit.
     /// A replacement preview discards them along with the document they changed.
     pub(crate) preview_commands: Vec<(String, Value)>,
+    /// Counts each replacement of the preview, which drops `preview_commands`.
+    pub(crate) preview_run: u64,
     /// Indices of buffered screen exports that finished writing to disk.
     pub(crate) screen_exports_written: BTreeSet<usize>,
     /// A direct command changed the drawing preview's selection.
@@ -153,38 +155,40 @@ impl Interaction {
         self.preview.as_ref().is_some_and(|(id, _)| id == crate::cmd::newtype::ID)
     }
 
-    /// The parameters of each `text.newTypeStyle` run in the interaction beside its preview. A batch
-    /// is never one of these commands, as it ends the interaction first.
-    fn new_type_choices(&self) -> impl Iterator<Item = &Value> {
-        self.preview_commands.iter().filter(|(id, _)| id == crate::cmd::newtype::ID).map(|(_, p)| p)
+    /// How many times `text.newTypeStyle` ran in the interaction beside its preview. A batch is never
+    /// one of these commands, as it ends the interaction first.
+    fn new_type_choices(&self) -> usize {
+        self.preview_commands.iter().filter(|(id, _)| id == crate::cmd::newtype::ID).count()
     }
 
-    /// Takes out the settings for new type chosen since `start`, the start of a canceled undo group or
-    /// scope → the settings to put back.
+    /// Takes out the settings for new type chosen or previewed since `start`, the start of a canceled
+    /// undo group or scope → the settings to show. A preview from before `start` that is still the
+    /// interaction's stays.
     pub(crate) fn cancel_new_type(&mut self, start: &NewTypeStart) -> Arc<serde_json::Map<String, Value>> {
-        let made = start.choices.as_ref().filter(|(id, _)| *id == self.id).map(|(_, choices)| choices);
+        let open = start.open.as_ref().filter(|open| open.id == self.id);
         // A later preview drops the choices made before it.
-        let kept = made.filter(|made| self.new_type_choices().take(made.len()).eq(made.iter())).map_or(0, Vec::len);
+        let same = open.filter(|open| open.run == self.preview_run);
+        let kept = same.map_or(0, |open| open.choices);
         // The places of the commands stay, as `screen_exports_written` counts them.
         for (_, p) in self.preview_commands.iter_mut().filter(|(id, _)| id == crate::cmd::newtype::ID).skip(kept) {
             *p = serde_json::json!({});
         }
-        while self.preview_commands.last().is_some_and(|(id, p)| id == crate::cmd::newtype::ID && crate::cmd::newtype::only_reads(p)) {
+        let blank = |(id, p): &(String, Value)| id == crate::cmd::newtype::ID && crate::cmd::newtype::only_reads(p);
+        while self.preview_commands.last().is_some_and(blank) && self.new_type_choices() > kept {
             self.preview_commands.pop();
         }
-        if kept > 0 {
-            return start.attrs.clone();
-        }
-        if made.is_none() {
-            self.new_type_attrs.clone_from(&start.attrs);
+        self.new_type_attrs.clone_from(open.map_or(&start.chosen, |open| &open.before));
+        if let Some(open) = same {
+            return open.shown.clone();
         }
         if self.previews_new_type() {
             self.preview = None;
         }
-        self.new_type_attrs.clone()
+        start.chosen.clone()
     }
 
     pub(crate) fn clear_preview_commands(&mut self) {
+        self.preview_run += 1;
         self.preview_commands.clear();
         self.screen_exports_written.clear();
         self.preview_selection_changed = false;
@@ -255,17 +259,51 @@ pub(crate) struct HeldInteraction {
 /// The character settings for new type when an undo group or scope began.
 #[derive(Clone, Debug)]
 pub(crate) struct NewTypeStart {
-    /// Those chosen, with a preview on show when a command run in it had chosen some too.
-    pub(crate) attrs: Arc<serde_json::Map<String, Value>>,
-    /// The [`Interaction::id`] of the interaction in progress and the choices made in it by then, if any.
-    choices: Option<(u64, Vec<Value>)>,
+    /// Those chosen, without what the interaction in progress previewed or a command run in it chose.
+    pub(crate) chosen: Arc<serde_json::Map<String, Value>>,
+    /// The interaction in progress, if any.
+    open: Option<NewTypeInteraction>,
+}
+
+/// The interaction in progress when an undo group or scope began ([`NewTypeStart`]).
+#[derive(Clone, Debug)]
+struct NewTypeInteraction {
+    /// [`Interaction::id`].
+    id: u64,
+    /// [`Interaction::preview_run`].
+    run: u64,
+    /// How many of the interaction's commands had chosen settings.
+    choices: usize,
+    /// [`Interaction::new_type_attrs`].
+    before: Arc<serde_json::Map<String, Value>>,
+    /// The settings on show.
+    shown: Arc<serde_json::Map<String, Value>>,
 }
 
 impl NewTypeStart {
-    pub(crate) fn of(st: &crate::DocState) -> Self {
-        let choices = st.interaction.as_ref().map(|it| (it.id, it.new_type_choices().cloned().collect::<Vec<_>>())).filter(|(_, c)| !c.is_empty());
-        let attrs = if choices.is_some() { &st.new_type_attrs } else { st.chosen_new_type_attrs() };
-        NewTypeStart { attrs: attrs.clone(), choices }
+    /// The settings of `st`, whose interaction can be `held`, set aside for the command that begins
+    /// the group.
+    pub(crate) fn of(st: &crate::DocState, held: Option<&HeldInteraction>) -> Self {
+        // Once the command has chosen others, the preview set aside no longer shows what it would show.
+        let held = held.filter(|h| h.uid == st.uid && h.state.new_type_attrs == st.new_type_attrs).map(|h| (&h.interaction, &h.new_type_shown));
+        let open = st.interaction.as_ref().map(|it| (it, &st.new_type_attrs)).or(held);
+        let open = open.map(|(it, shown)| (it, NewTypeInteraction::of(it, shown)));
+        let chosen = match &open {
+            Some((it, open)) if open.choices > 0 || it.previews_new_type() => &it.new_type_attrs,
+            _ => &st.new_type_attrs,
+        };
+        NewTypeStart { chosen: chosen.clone(), open: open.map(|(_, open)| open) }
+    }
+
+    /// Whether interaction `it` was in progress already.
+    pub(crate) fn began_in(&self, it: &Interaction) -> bool {
+        self.open.as_ref().is_some_and(|open| open.id == it.id)
+    }
+}
+
+impl NewTypeInteraction {
+    fn of(it: &Interaction, shown: &Arc<serde_json::Map<String, Value>>) -> Self {
+        NewTypeInteraction { id: it.id, run: it.preview_run, choices: it.new_type_choices(), before: it.new_type_attrs.clone(), shown: shown.clone() }
     }
 }
 
