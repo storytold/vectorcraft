@@ -373,23 +373,27 @@ fn check_artwork_scope(doc: &Document, p: &Value, saving: bool) -> Result<()> {
 fn encode_document(doc: &Document, p: &Value, saving: bool) -> Result<Encoded> {
     use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 
+    use crate::cmd::rasterfx::{rasterize_band_warning, uncut_strokes_warning};
+
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
+    let uncut_before = vectorcraft_render::addons::halftone::uncut_strokes();
     let (out, fallback) = with_lobe_fallback(|| encode_document_inner(doc, p, saving));
     let mut out = out?;
     if fallback {
         out.warnings.retain(|warning| warning != STROKE_OUTLINE_LOBES);
         out.warnings.push(STROKE_OUTLINE_LOBES.into());
     }
-    if let Some(w) = crate::cmd::rasterfx::rasterize_band_warning(band_fallbacks)
-        && !out.warnings.iter().any(|note| note == w)
-    {
-        out.warnings.push(w.into());
+    for w in rasterize_band_warning(band_fallbacks).into_iter().chain(uncut_strokes_warning(uncut_before)) {
+        if !out.warnings.iter().any(|note| note == w) {
+            out.warnings.push(w.into());
+        }
     }
     Ok(out)
 }
 
 /// Prepare the printable art and write the requested EPS files.
 fn encode_document_inner(doc: &Document, p: &Value, saving: bool) -> Result<Encoded> {
+    let uncut_before = vectorcraft_render::addons::halftone::uncut_strokes();
     let mut set = parse(p)?;
     // EPS flattens over white and keeps no alpha.
     set.flatten.preserve_alpha = false;
@@ -514,6 +518,11 @@ fn encode_document_inner(doc: &Document, p: &Value, saving: bool) -> Result<Enco
         }
     }
     enc.warnings.extend(band.map(str::to_owned));
+    // The dots are made for the whole document. The editing copy holds all of it; the pages only
+    // the art over them.
+    if !set.editable {
+        enc.warnings.extend(super::export::uncut_strokes_warning_over(source, &regions, false, uncut_before).map(str::to_owned));
+    }
     Ok(enc)
 }
 
