@@ -9,7 +9,7 @@ use vectorcraft_doc::placed_document::MAX_DEPTH;
 use super::apply::stroked;
 use super::{Document, EngineError, Node, NodeId, NodeKind, PlacedDocument, Result};
 use crate::cmd::brushsym::{MAX_EXPAND_NODES, expand_drawn_instance, expands_as_drawn};
-use crate::cmd::place::document::expand_read;
+use crate::cmd::place::document::{box_nodes, expand_read};
 
 const C: &str = "object.flattenTransparency";
 
@@ -184,8 +184,8 @@ impl Files {
             return Ok(());
         };
         let boxed = is_measured(d, id);
-        // The path of the box that art not clipped to it gets counts too.
-        let made = read.art.count_with_masks() as u64 + u64::from(boxed && !read.art.clips());
+        // The box that the art gets counts too.
+        let made = read.art.count_with_masks() as u64 + if boxed { box_nodes(&p, &read) } else { 0 };
         self.left = self.left.checked_sub(made).ok_or_else(too_many)?;
         if expand_read(d, id, &read, boxed, C)? {
             let mut within = file.and_then(|f| self.opened.get(&f)).cloned().unwrap_or_default();
@@ -334,23 +334,34 @@ mod tests {
         let n = Node::path(file.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0)), look);
         file.insert(Some(file.layers[0].id), 0, n).unwrap();
         write(&src, &vectorcraft_format::save_file(&file));
-        let mut s = session();
-        let placed = s.execute("file.place", &json!({"path": src, "at": [200, 150], "crop": "bounding"})).unwrap()["ids"][0].clone();
-        let id = NodeId(placed.as_u64().unwrap());
-        s.execute("select.set", &json!({"ids": [placed]})).unwrap();
-        s.execute("object.envelope.makeWithWarp", &json!({"style": "arch", "bend": 20})).unwrap();
-        let mut d = Document::clone(&s.doc().unwrap().doc);
+        // A turned link clipped to its box also gets a group around the clip group.
+        for (crop, angle) in [("bounding", 0), ("bounding", 30), ("artboard", 0), ("artboard", 30)] {
+            let case = format!("{crop}, {angle} degrees");
+            let mut s = session();
+            let mut p = json!({"path": src, "at": [200, 150]});
+            if crop == "bounding" {
+                p["crop"] = json!(crop);
+            }
+            let placed = s.execute("file.place", &p).unwrap()["ids"][0].clone();
+            let id = NodeId(placed.as_u64().unwrap());
+            s.execute("select.set", &json!({"ids": [placed]})).unwrap();
+            if angle != 0 {
+                s.execute("object.rotate", &json!({"angle": angle, "ids": [placed]})).unwrap();
+            }
+            s.execute("object.envelope.makeWithWarp", &json!({"style": "arch", "bend": 20})).unwrap();
+            let mut d = Document::clone(&s.doc().unwrap().doc);
 
-        let before = d.clone();
-        let mut files = Files { left: 100, ..Files::new() };
-        files.open(&mut d, id, None).unwrap();
-        let made = d.node(id).unwrap().count_with_masks() as u64;
-        assert_eq!(files.left, 100 - made, "the group, its box and its art count: {made}");
+            let before = d.clone();
+            let mut files = Files { left: 100, ..Files::new() };
+            files.open(&mut d, id, None).unwrap();
+            let made = d.node(id).unwrap().count_with_masks() as u64;
+            assert_eq!(files.left, 100 - made, "{case}: the groups, the box and the art count: {made}");
 
-        d = before.clone();
-        let mut files = Files { left: made - 1, ..Files::new() };
-        assert!(files.open(&mut d, id, None).unwrap_err().to_string().contains("too many objects"));
-        assert!(d == before, "a refused file changes nothing");
+            d = before.clone();
+            let mut files = Files { left: made - 1, ..Files::new() };
+            assert!(files.open(&mut d, id, None).unwrap_err().to_string().contains("too many objects"), "{case}");
+            assert!(d == before, "{case}: a refused file changes nothing");
+        }
     }
 
     /// The art drawn for a symbol instance with an effect on its fill holds the copies of a Repeat

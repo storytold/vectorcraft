@@ -524,18 +524,25 @@ fn flattening_keeps_type_wrapped_around_the_box_of_a_linked_file() {
     let dir = Folder::new("flatten-wrap");
     let src = dir.file("frame.vectorcraft");
     source(&src, "flatten-wrap", |d| vec![frame(d)]);
-    let mut s = session();
     let text = "HHHH ".repeat(400);
-    let p = json!({"x": 0, "y": 20, "text": text, "size": 9, "font": vectorcraft_text::FALLBACK_FAMILY, "area": {"width": 400, "height": 260}});
-    s.execute("text.create", &p).unwrap();
-    let id = place_with(&mut s, &src, &json!({"crop": "bounding"}));
-    let unwrapped = picture(&s);
-    s.execute("object.textWrap.make", &json!({"ids": [id.0]})).unwrap();
-    let before = picture(&s);
-    assert!(unwrapped != before, "the type wraps around the link");
-    s.execute(FLATTEN, &json!({"ids": [id.0], "strokesToOutlines": true})).unwrap();
-    assert_eq!(tally(doc(&s)), Tally { text: 1, ..Default::default() });
-    assert_looks_like(&s, &before, "wrapped type");
+    // Type wraps around the upright box of a turned link.
+    for (crop, angle) in [("bounding", 0), ("bounding", 30), ("artboard", 0), ("artboard", 30)] {
+        let case = format!("{crop}, {angle} degrees");
+        let mut s = session();
+        let p = json!({"x": 0, "y": 20, "text": text, "size": 9, "font": vectorcraft_text::FALLBACK_FAMILY, "area": {"width": 400, "height": 260}});
+        s.execute("text.create", &p).unwrap();
+        let id = place_with(&mut s, &src, &if crop == "bounding" { json!({"crop": crop}) } else { json!({}) });
+        if angle != 0 {
+            s.execute("object.rotate", &json!({"angle": angle, "ids": [id.0]})).unwrap();
+        }
+        let unwrapped = picture(&s);
+        s.execute("object.textWrap.make", &json!({"ids": [id.0]})).unwrap();
+        let before = picture(&s);
+        assert!(unwrapped != before, "{case}: the type wraps around the link");
+        s.execute(FLATTEN, &json!({"ids": [id.0], "strokesToOutlines": true})).unwrap();
+        assert_eq!(tally(doc(&s)), Tally { text: 1, ..Default::default() }, "{case}");
+        assert_looks_like(&s, &before, &case);
+    }
 }
 
 /// A symbol instance with an effect on its fill stays as it is when the symbol holds a linked file,

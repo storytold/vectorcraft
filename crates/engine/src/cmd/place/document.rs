@@ -953,11 +953,25 @@ fn editable_art(
     Ok((super::placed(Node::new(d.alloc_id(), NodeKind::Group { children, clip: clip.is_some() }), m), renamed))
 }
 
+/// How many objects [`expand_read`] adds with `boxed` to give the art of `p`, read as `read`, the box
+/// around `p`: none to art clipped to an upright box, a path to art that isn't clipped, and a path
+/// and a group to art clipped to a turned box.
+pub(in crate::cmd) fn box_nodes(p: &PlacedDocument, read: &ReadDocument) -> u64 {
+    let [a, b, c, d, _, _] = p.xf.as_coeffs();
+    let none = |v: f64| v.abs() < 1e-9;
+    match read.art.clips() {
+        true if (none(b) && none(c)) || (none(a) && none(d)) => 0,
+        true => 2,
+        false => 1,
+    }
+}
+
 /// Placed document `id` in the object tree of `d` replaced by an editable copy of its art, as
 /// [`expand`] gives, from its file as `read` already. Its own fills and strokes are dropped: a
-/// placed document draws only its file's art, and a group would paint them. With `boxed`, art that
-/// isn't clipped to its box gets an unpainted path of it, so that an envelope around it measures
-/// what it measured before. → whether the art has a size to be placed by.
+/// placed document draws only its file's art, and a group would paint them. With `boxed`, art whose
+/// clipping path isn't the box around the placed document ([`box_nodes`]) gets an unpainted path of
+/// that box, so that an envelope around it and type wrapped around it measure what they measured
+/// before. → whether the art has a size to be placed by.
 pub(in crate::cmd) fn expand_read(d: &mut Document, id: NodeId, read: &ReadDocument, boxed: bool, cmd: &str) -> Result<bool> {
     let n = d.node(id).cloned().ok_or(EngineError::NoNode(id))?;
     let NodeKind::PlacedDocument(p) = &n.kind else { return Err(bad(cmd, format!("object {} is not a placed document", id.0))) };
@@ -965,12 +979,18 @@ pub(in crate::cmd) fn expand_read(d: &mut Document, id: NodeId, read: &ReadDocum
     // The art as read is one group, clipped to the frame by its first member unless the art's
     // bounds are shown.
     let clips = read.art.clips();
-    let mut nodes: Vec<Node> = read.art.children().into_iter().flatten().skip(usize::from(clips)).map(|n| Node::clone(n)).collect();
-    if boxed && !clips {
-        nodes.insert(0, Node::path(NodeId(0), craft_geom::shapes::rectangle(read.frame), Appearance::basic(Paint::None, Paint::None, 0.0)));
-    }
-    let (art, renamed) = editable_art(d, &mut Document::clone(&read.doc), nodes, clips.then_some(read.frame), m, cmd)?;
+    let nodes: Vec<Node> = read.art.children().into_iter().flatten().skip(usize::from(clips)).map(|n| Node::clone(n)).collect();
+    let (mut art, renamed) = editable_art(d, &mut Document::clone(&read.doc), nodes, clips.then_some(read.frame), m, cmd)?;
     d.keep_placed_reads_of(read, &renamed);
+    if boxed && box_nodes(p, read) > 0 {
+        let around = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(p.bounds()), Appearance::basic(Paint::None, Paint::None, 0.0));
+        if clips {
+            // Type wraps by a clip group's clipping path alone.
+            art = Node::group(d.alloc_id(), vec![Arc::new(around), Arc::new(art)]);
+        } else if let Some(children) = art.children_mut() {
+            children.insert(0, Arc::new(around));
+        }
+    }
     let mut out = n.clone();
     out.appearance.items.clear();
     out.appearance.contents_index = None;

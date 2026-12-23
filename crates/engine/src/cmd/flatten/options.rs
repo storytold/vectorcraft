@@ -6,9 +6,7 @@ use vectorcraft_doc::overprint::{DiscardWhite, image_overprints_whole};
 use super::super::pathops::with_trim_param;
 use super::super::rasterfx;
 use super::analysis::{draws_image, reach};
-use super::apply::{
-    apply, apply_with_repeat_placement, needs_selected_repeat_placement, place_selected_repeat_sources, plan, plan_placed_sources,
-};
+use super::apply::{apply, apply_with_repeat_placement, needs_selected_repeat_placement, place_selected_repeat_sources, plan, plan_placed_sources};
 use super::files::unread_warning;
 use super::presets::{FlattenerPreset, saved_preset};
 use super::report::target_roots;
