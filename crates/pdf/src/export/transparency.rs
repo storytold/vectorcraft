@@ -1,6 +1,6 @@
 //! What a page's transparency group is written for: transparency and blending of the objects on the
 //! page and of the art they draw, including live objects, symbols, pattern tiles, brushes, placed
-//! files and images.
+//! files, images and color glyphs.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -70,22 +70,22 @@ fn isolates(n: &Node) -> bool {
 }
 
 /// Whether the object draws more than its own shape and plain paints: members it places or clips,
-/// art by name, or an image.
-fn draws_art(n: &Node, sought: Sought) -> bool {
+/// art by name, or an image. Only the layout of type says whether it draws color glyphs.
+fn draws_art(n: &Node) -> bool {
     let pattern = |p: &Paint| matches!(p, Paint::Pattern { .. });
-    let by_kind = match &n.kind {
+    let by_kind = matches!(
+        n.kind,
         NodeKind::Layer { .. }
-        | NodeKind::Group { .. }
-        | NodeKind::Blend { .. }
-        | NodeKind::Envelope { .. }
-        | NodeKind::Repeat(_)
-        | NodeKind::Intertwine { .. }
-        | NodeKind::SymbolInstance { .. }
-        | NodeKind::PlacedDocument(_)
-        | NodeKind::Image(_) => true,
-        NodeKind::Text(t) => t.type_path_paint.is_some() || t.runs.iter().any(|r| run_draws_art(r, sought)),
-        _ => false,
-    };
+            | NodeKind::Group { .. }
+            | NodeKind::Blend { .. }
+            | NodeKind::Envelope { .. }
+            | NodeKind::Repeat(_)
+            | NodeKind::Intertwine { .. }
+            | NodeKind::SymbolInstance { .. }
+            | NodeKind::PlacedDocument(_)
+            | NodeKind::Image(_)
+            | NodeKind::Text(_)
+    );
     by_kind || n.appearance.items.iter().any(|i| pattern(i.paint()) || matches!(i, AppearanceItem::Stroke(st) if st.brush.is_some()))
 }
 
@@ -145,6 +145,13 @@ enum Sought {
 /// A pattern can draw art wrapped from neighboring cells. Search it at its own size over a
 /// rectangle much larger than the canvas, with finite width, height and area.
 const TILE_PAGE: Rect = Rect::new(-1e100, -1e100, 1e100, 1e100);
+
+/// The page in the space of art that `transform` places. An unrestricted tile search stays
+/// unrestricted there.
+fn source_page(page: Rect, transform: Affine) -> Rect {
+    let page = if page == TILE_PAGE { TILE_PAGE } else { transform.inverse().transform_rect_bbox(page) };
+    if page.area().is_finite() && [page.x0, page.y0, page.x1, page.y1].iter().all(|v| v.is_finite()) { page } else { TILE_PAGE }
+}
 
 /// Where an object is drawn.
 #[derive(Clone, Copy, Default)]
@@ -265,7 +272,7 @@ impl<'s, 'a> Search<'s, 'a> {
                     _ => true,
                 };
         }
-        if (self.sought == Sought::Blending && isolates(n)) || !draws_art(n, self.sought) {
+        if (self.sought == Sought::Blending && isolates(n)) || !draws_art(n) {
             return false;
         }
         let inside = at.inside();
@@ -441,14 +448,7 @@ impl<'s, 'a> Search<'s, 'a> {
                 NodeKind::PlacedDocument(p) => p.mounted_art(doc).is_some_and(|(art, transform, origin)| {
                     transform.determinant().abs() > 0.0
                         && self.with_origin(origin, |search| {
-                            // An unrestricted tile search stays unrestricted in source space.
-                            let page = if page == TILE_PAGE { TILE_PAGE } else { transform.inverse().transform_rect_bbox(page) };
-                            let page = if page.area().is_finite() && [page.x0, page.y0, page.x1, page.y1].iter().all(|v| v.is_finite()) {
-                                page
-                            } else {
-                                TILE_PAGE
-                            };
-                            !search.charge(&art) || search.node(&art, Some(page), At { in_brush: false, ..at })
+                            !search.charge(&art) || search.node(&art, Some(source_page(page, transform)), At { in_brush: false, ..at })
                         })
                 }),
                 _ => vectorcraft_doc::live::with_generation_budget(super::nodes::generation_limit(), || {
@@ -622,23 +622,19 @@ impl<'s, 'a> Search<'s, 'a> {
         self.named(std::ptr::from_ref(sym).addr(), at, false, |search| !search.charge(&sym.art) || search.root(&sym.art, None, at))
     }
 
-    /// Whether appearance rows, laid-out character paints or inline graphic art show what is sought
-    /// on the page. Brush expansion leaves inline graphics in place.
+    /// Whether appearance rows, color glyphs, laid-out character paints or inline graphic art show
+    /// what is sought on the page. Brush expansion leaves inline graphics in place.
     fn text_art(&mut self, n: &Node, t: &TextObject, page: Option<Rect>, at: At) -> bool {
-        let runs = t.runs.iter().any(|r| run_draws_art(r, self.sought));
         let rows = n.appearance.items.iter().filter(|i| i.visible()).any(|i| match i {
             AppearanceItem::Fill(fl) => matches!(fl.paint, Paint::Pattern { .. }),
             AppearanceItem::Stroke(st) => !st.paint.is_none() && st.width > 0.0 && (matches!(st.paint, Paint::Pattern { .. }) || st.brush.is_some()),
         });
-        if !runs && !rows {
-            return false;
-        }
         let art = TextArt::new(self.ex.doc, t);
         let inside = at.inside();
-        if rows && self.rows(n, page, inside, Some(&art)) {
+        if (rows && self.rows(n, page, inside, Some(&art))) || self.color_glyphs(&art, page, At { in_brush: false, ..inside }) {
             return true;
         }
-        if !runs {
+        if !t.runs.iter().any(|r| run_draws_art(r, self.sought)) {
             return false;
         }
         let TextArt { text, layout, .. } = &art;
@@ -685,6 +681,42 @@ impl<'s, 'a> Search<'s, 'a> {
                 vectorcraft_doc::placed_document::rebase_materialized_art(&mut art, origin);
             }
             self.root(&art, Some(page), at)
+        })
+    }
+
+    /// Whether the color glyphs of `text` on the page (bitmaps, COLR layers and SVG art, which
+    /// paint themselves whatever the character paints) show what is sought. Glyphs that share their
+    /// art have it searched once before it is placed.
+    fn color_glyphs(&mut self, text: &TextArt<'_>, page: Option<Rect>, at: At) -> bool {
+        let xf = text.text.xf;
+        // Type that its transform flattens shows no bitmaps, and the writer leaves out its COLR and
+        // SVG art.
+        if xf.determinant() == 0.0 {
+            return false;
+        }
+        let meets = |to_doc: Affine, bounds: Rect| page.is_none_or(|page| super::exporter::rects_overlap(to_doc.transform_rect_bbox(bounds), page));
+        // Whether each art may show what is sought.
+        let mut arts: HashMap<*const Node, bool> = HashMap::new();
+        text.layout.glyphs.iter().any(|g| {
+            if let Some((image, to_text)) = g.placed_image()
+                && meets(xf * to_text, image.rect())
+                && self.pixels(&image.blob, self.ex.sixteen_bit)
+            {
+                return true;
+            }
+            let Some(art) = &g.colour else { return false };
+            let shows = *arts.entry(Arc::as_ptr(art)).or_insert_with(|| {
+                let source = |search: &mut Self| !search.charge(art) || search.root(art, None, at);
+                // Without a page, the images in the art are kept for the search it is part of.
+                if page.is_some() { self.may_show(source) } else { source(self) }
+            });
+            let Some(page) = page.filter(|_| shows) else { return shows };
+            // The writer places the art in text space, which scales its strokes evenly, and draws it
+            // from there, where an uneven transform stretches them.
+            g.placed_colour(Affine::IDENTITY).is_some_and(|art| {
+                self.ex.painted_box(&art).is_none_or(|bounds| meets(xf, bounds))
+                    && (!self.charge(&art) || self.root(&art, Some(source_page(page, xf)), at))
+            })
         })
     }
 
@@ -813,17 +845,23 @@ impl<'s, 'a> Search<'s, 'a> {
         })
     }
 
-    /// Whether image `im` of `n` is known to have see-through pixels, which are written as a soft
-    /// mask. An image not looked at yet is added to [`Self::images`].
+    /// [`Self::pixels`] of image `im` of `n`, as it is shown.
     fn image(&mut self, n: &Node, im: &ImageObject) -> bool {
-        if self.sought == Sought::Blending {
-            return false;
-        }
         let shown = self.ex.doc.shown_image(n, im);
         let Some(blob) = self.ex.doc.image_blob(&shown) else { return false };
         // Opaque colorization writes the image's own alpha at 8 bits.
         let colorized = n.colorize_opaque() && matches!(n.extras().colorize.as_deref(), Some(Paint::Solid { .. })) && blob.takes_colorize();
-        let key = (Arc::as_ptr(&blob.bytes).addr(), self.ex.sixteen_bit && !colorized);
+        self.pixels(blob, self.ex.sixteen_bit && !colorized)
+    }
+
+    /// Whether the image in `blob`, written at 16 bits when `sixteen_bit`, is known to have
+    /// see-through pixels, which are written as a soft mask. An image not looked at yet is added to
+    /// [`Self::images`].
+    fn pixels(&mut self, blob: &ImageBlob, sixteen_bit: bool) -> bool {
+        if self.sought == Sought::Blending {
+            return false;
+        }
+        let key = (Arc::as_ptr(&blob.bytes).addr(), sixteen_bit);
         if let Some((_, shows)) = self.ex.see_through.get(&key) {
             return *shows;
         }
@@ -1022,6 +1060,70 @@ mod tests {
         for (x, shows) in [(0.0, true), (50.0, true), (200.0, false)] {
             let page = Rect::new(x, 0.0, x + 40.0, 100.0);
             assert_eq!(ex.shows_transparency(page, vectorcraft_doc::MAX_SYMBOL_NODES), shows, "page at {x}");
+        }
+    }
+
+    /// Color glyphs of type flattened onto a line cover no area, so they do not count, though a
+    /// slanted line has a box on the page.
+    #[test]
+    fn color_glyphs_in_flattened_type_do_not_count() {
+        use vectorcraft_text::test_fonts::{COLOUR_CHAR, COLOUR_PPEM, colour_bitmap_font_as, colr_alpha_font, solid_png};
+
+        let (layer, bitmap) = ("Pdfgroup Flat Layer", "Pdfgroup Flat Bitmap");
+        let fonts = vectorcraft_text::FontDb::global();
+        fonts.add_font(colr_alpha_font(layer, 0.5).unwrap());
+        fonts.add_font(colour_bitmap_font_as(bitmap, true, &solid_png(COLOUR_PPEM.into(), [255, 0, 0, 128])).unwrap());
+        for family in [layer, bitmap] {
+            for (xf, shows) in [(Affine::translate((10.0, 50.0)), true), (Affine::new([1.0, 0.25, 0.0, 0.0, 10.0, 50.0]), false)] {
+                let style = vectorcraft_doc::CharStyle { font_family: family.into(), size: 20.0, ..Default::default() };
+                let mut t = TextObject::point(craft_geom::Point::ZERO, &COLOUR_CHAR.to_string(), style);
+                t.xf = xf;
+                let mut d = Document::new(100.0, 100.0);
+                let id = d.alloc_id();
+                d.insert(d.default_layer(), 0, Node::new(id, NodeKind::Text(Box::new(t)))).unwrap();
+                let set = crate::PdfSettings::default();
+                let mut ex = Exporter::new(&d, &set);
+                let page = Rect::new(0.0, 0.0, 100.0, 100.0);
+                assert_eq!(ex.shows_transparency(page, vectorcraft_doc::MAX_SYMBOL_NODES), shows, "{family} placed by {xf:?}");
+            }
+        }
+    }
+
+    /// A stroke in a color glyph's art is scaled evenly into text space and stretched by the type's
+    /// transform from there. Stretched type paints it from x = 74 to 106, where the even scale would
+    /// paint from 86 to 94. A squeezed glyph paints it from x = 51 to 59, where the squeeze would paint
+    /// from 53 to 57. Each page is 40 wide.
+    #[test]
+    fn a_color_glyphs_stroke_counts_where_uneven_scales_paint_it() {
+        let mut line = Node::path(
+            NodeId(0),
+            shapes::line((500.0, 0.0).into(), (500.0, -500.0).into()),
+            Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 400.0),
+        );
+        line.opacity = 0.5;
+        let line = Arc::new(line);
+        let d = Document::new(300.0, 100.0);
+        let set = crate::PdfSettings::default();
+        let ex = Exporter::new(&d, &set);
+        for (name, type_scale, glyph_xf, pages) in [
+            (
+                "stretched type",
+                Affine::scale_non_uniform(4.0, 0.25),
+                Affine::scale(0.02),
+                [(30.0, false), (40.0, true), (100.0, true), (110.0, false)],
+            ),
+            ("a squeezed glyph", Affine::IDENTITY, Affine::scale_non_uniform(0.01, 0.04), [(10.0, false), (12.0, true), (58.0, true), (60.0, false)]),
+        ] {
+            let mut t = TextObject::point(craft_geom::Point::ZERO, "A", vectorcraft_doc::CharStyle::default());
+            t.xf = Affine::translate((50.0, 50.0)) * type_scale;
+            let mut text = TextArt::new(&d, &t);
+            let glyph = &mut text.layout.glyphs[0];
+            (glyph.colour, glyph.xf) = (Some(line.clone()), glyph_xf);
+            for (x, shows) in pages {
+                let mut search = Search::new(&ex, Sought::Transparency, vectorcraft_doc::MAX_SYMBOL_NODES);
+                let page = Rect::new(x, 0.0, x + 40.0, 100.0);
+                assert_eq!(search.color_glyphs(&text, Some(page), At::default()), shows, "{name}, page at {x}");
+            }
         }
     }
 
