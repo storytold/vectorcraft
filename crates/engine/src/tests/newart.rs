@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use vectorcraft_color::{BlendMode, Color, Paint};
-use vectorcraft_doc::{Appearance, AppearanceItem, Dash, LineCap, Node};
+use vectorcraft_doc::{Appearance, AppearanceItem, ColorMode, Dash, LineCap, Node};
 
 use crate::*;
 
@@ -923,6 +923,217 @@ fn switching_documents_keeps_the_earlier_patterns_for_undo() {
     assert!(is_pattern(&s.paint.fill, "Polka Dots"));
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(s.paint.fill, white);
+}
+
+/// The fill and stroke a document of color mode `mode` starts new art with.
+fn shipped(mode: ColorMode) -> (Paint, Paint) {
+    let (white, black) = match mode {
+        ColorMode::Rgb => (Color::WHITE, Color::BLACK),
+        ColorMode::Cmyk => (Color::cmyk(0.0, 0.0, 0.0, 0.0), Color::cmyk(0.0, 0.0, 0.0, 1.0)),
+    };
+    (Paint::solid(white), Paint::solid(black))
+}
+
+/// An RGB document in tab 0 and a CMYK one in tab 1, with the RGB one in front and new art's look
+/// untouched.
+fn rgb_and_cmyk() -> Session {
+    let mut s = session();
+    run(&mut s, "file.new", json!({"width": 400, "height": 300, "colorMode": "cmyk"}));
+    s.set_active(0);
+    s
+}
+
+#[test]
+fn the_default_look_takes_the_color_mode_of_the_document_in_front() {
+    let mut s = rgb_and_cmyk();
+    // A stroke option and a click on art in the default look choose no color.
+    run(&mut s, "stroke.set", json!({"weight": 3, "cap": "round"}));
+    for (tab, mode) in [(0, ColorMode::Rgb), (1, ColorMode::Cmyk), (0, ColorMode::Rgb), (1, ColorMode::Cmyk)] {
+        s.set_active(tab);
+        let id = rect(&mut s, 20.0);
+        let n = node(&s, id);
+        assert_eq!((n.appearance.fill_paint(), n.appearance.stroke_paint()), shipped(mode), "tab {tab}");
+        let line = n.appearance.stroke().unwrap();
+        assert_eq!((line.width, line.cap), (3.0, LineCap::Round), "tab {tab}");
+        run(&mut s, "select.none", json!({}));
+        run(&mut s, "select.set", json!({"ids": [id.0]}));
+    }
+    // Closing the document in front brings another one there.
+    run(&mut s, "file.close", json!({"index": 1}));
+    assert_eq!(drawn(&mut s), shipped(ColorMode::Rgb));
+}
+
+#[test]
+fn default_fill_and_stroke_gives_back_the_look_that_follows_the_color_mode() {
+    let mut s = rgb_and_cmyk();
+    run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
+    run(&mut s, "paint.setStroke", json!({"color": "#0000ff"}));
+    run(&mut s, "paint.default", json!({}));
+    s.set_active(1);
+    assert_eq!(drawn(&mut s), shipped(ColorMode::Cmyk));
+}
+
+#[test]
+fn a_chosen_paint_keeps_its_color_mode_when_the_document_changes() {
+    let (_, black) = shipped(ColorMode::Cmyk);
+    // Also a paint equal to the default one, chosen by hand; the stroke nobody chose still follows.
+    for color in ["#ff0000", "#ffffff"] {
+        let mut s = rgb_and_cmyk();
+        run(&mut s, "paint.setFill", json!({"color": color}));
+        let chosen = s.paint.fill.clone();
+        s.set_active(1);
+        assert_eq!(drawn(&mut s), (chosen.clone(), black.clone()), "{color}");
+        s.set_active(0);
+        assert_eq!(drawn(&mut s), (chosen, shipped(ColorMode::Rgb).1), "{color}");
+    }
+    // Inverting the default with nothing selected chooses a color, also when a second Invert gives white again.
+    let mut s = rgb_and_cmyk();
+    run(&mut s, "paint.invert", json!({}));
+    assert_eq!(s.paint.fill, shipped(ColorMode::Rgb).1);
+    run(&mut s, "paint.invert", json!({}));
+    s.set_active(1);
+    assert_eq!(drawn(&mut s), (shipped(ColorMode::Rgb).0, black));
+    // A fill taken from the selection is a choice as well.
+    let mut s = rgb_and_cmyk();
+    let id = painted(&mut s, 20.0, "#ff0000", "#0000ff", 2.0);
+    run(&mut s, "select.none", json!({}));
+    run(&mut s, "paint.default", json!({}));
+    run(&mut s, "select.set", json!({"ids": [id.0]}));
+    let taken = (s.paint.fill.clone(), s.paint.stroke.clone());
+    s.set_active(1);
+    assert_eq!(drawn(&mut s), taken);
+}
+
+#[test]
+fn a_graphic_style_with_the_default_colors_keeps_them_in_a_document_of_the_other_mode() {
+    let mut s = rgb_and_cmyk();
+    rect(&mut s, 20.0);
+    run(&mut s, "transparency.set", json!({"opacity": 50}));
+    run(&mut s, "graphicStyle.new", json!({"name": "Half"}));
+    run(&mut s, "select.none", json!({}));
+    for add in [false, true] {
+        run(&mut s, "paint.default", json!({}));
+        run(&mut s, "graphicStyle.apply", json!({"name": "Half", "add": add}));
+        s.set_active(1);
+        assert_eq!(drawn(&mut s), shipped(ColorMode::Rgb), "add: {add}");
+        s.set_active(0);
+    }
+}
+
+#[test]
+fn the_default_paint_behind_a_missing_pattern_follows_the_color_mode() {
+    let mut s = rgb_and_cmyk();
+    add_pattern(&mut s, "Polka Dots", Some("fill"));
+    s.set_active(1);
+    assert_eq!(drawn(&mut s), shipped(ColorMode::Cmyk), "the stand-in");
+    s.set_active(0);
+    assert!(is_pattern(&drawn(&mut s).0, "Polka Dots"), "back in the pattern's document");
+    // Undo there gives the default of that document, and Redo the pattern, also after a visit to
+    // the other document.
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!((s.paint.fill.clone(), s.paint.stroke.clone()), shipped(ColorMode::Rgb));
+    s.set_active(1);
+    assert_eq!(s.paint.fill, shipped(ColorMode::Cmyk).0);
+    s.set_active(0);
+    assert_eq!(s.paint.fill, shipped(ColorMode::Rgb).0);
+    run(&mut s, "edit.redo", json!({}));
+    assert!(is_pattern(&s.paint.fill, "Polka Dots"));
+
+    // A paint chosen before the pattern stands in for it as it is.
+    run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
+    let red = s.paint.fill.clone();
+    run(&mut s, "paint.setFill", json!({"swatch": "Polka Dots"}));
+    s.set_active(1);
+    assert_eq!(s.paint.fill, red);
+}
+
+#[test]
+fn undo_of_a_pattern_in_a_document_of_the_other_mode_gives_that_documents_default() {
+    let mut s = rgb_and_cmyk();
+    s.set_active(1);
+    add_pattern(&mut s, "Polka Dots", None);
+    s.set_active(0);
+    add_pattern(&mut s, "Polka Dots", Some("fill"));
+    // New art keeps the pattern when it comes to a document that has it.
+    s.set_active(1);
+    assert!(is_pattern(&s.paint.fill, "Polka Dots"));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.paint.fill, shipped(ColorMode::Cmyk).0);
+}
+
+#[test]
+fn undo_of_a_pattern_changes_only_the_paint_that_takes_its_place() {
+    let mut s = session();
+    run(&mut s, "file.documentColorMode", json!({"mode": "cmyk", "convert": false}));
+    add_pattern(&mut s, "Polka Dots", Some("fill"));
+    assert_eq!(s.paint.stroke, shipped(ColorMode::Rgb).1);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!((s.paint.fill.clone(), s.paint.stroke.clone()), (shipped(ColorMode::Cmyk).0, shipped(ColorMode::Rgb).1));
+}
+
+#[test]
+fn a_converted_default_look_is_still_the_default_in_the_next_document() {
+    let mut s = session();
+    run(&mut s, "file.new", json!({"width": 400, "height": 300}));
+    run(&mut s, "file.documentColorMode", json!({"mode": "cmyk"}));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!((s.paint.fill.clone(), s.paint.stroke.clone()), shipped(ColorMode::Rgb));
+    run(&mut s, "edit.redo", json!({}));
+    s.set_active(0);
+    assert_eq!(drawn(&mut s), shipped(ColorMode::Rgb));
+    s.set_active(1);
+    assert_eq!(drawn(&mut s), shipped(ColorMode::Cmyk));
+    // Without a switch, changing only the mode leaves the paints as they are, as it does the art.
+    run(&mut s, "file.documentColorMode", json!({"mode": "rgb", "convert": false}));
+    assert_eq!(drawn(&mut s), shipped(ColorMode::Cmyk));
+}
+
+#[test]
+fn a_failed_batch_leaves_the_default_look_unchosen() {
+    let mut s = rgb_and_cmyk();
+    let white = json!({"command": "paint.setFill", "params": {"color": "#ffffff"}});
+    let bad = json!({"command": "paint.setFill", "params": {"swatch": "No Such Swatch"}});
+    assert!(s.execute("command.batch", &json!({"commands": [white, bad]})).is_err());
+    s.set_active(1);
+    assert_eq!(drawn(&mut s), shipped(ColorMode::Cmyk));
+    // The same choice in a batch that succeeds is one.
+    s.set_active(0);
+    run(&mut s, "command.batch", json!({"commands": [white]}));
+    s.set_active(1);
+    assert_eq!(s.paint.fill, shipped(ColorMode::Rgb).0);
+}
+
+#[test]
+fn a_look_inherited_from_the_selection_keeps_its_colors_and_a_tools_own_fill_follows() {
+    // With New Art Has Basic Appearance off, new art takes the look of the object, default or not.
+    let mut s = rgb_and_cmyk();
+    run(&mut s, "appearance.setNewArtBasic", json!({"on": false}));
+    rect(&mut s, 20.0);
+    run(&mut s, "select.none", json!({}));
+    s.set_active(1);
+    assert_eq!(drawn(&mut s), shipped(ColorMode::Rgb));
+
+    // The fill the Shape Builder paints with is not taken from the object, so it is still the default.
+    let mut s = rgb_and_cmyk();
+    let id = painted(&mut s, 20.0, "#ff0000", "#0000ff", 2.0);
+    run(&mut s, "select.none", json!({}));
+    let blue = s.paint.stroke.clone();
+    run(&mut s, "paint.default", json!({}));
+    s.select_tool("shapeBuilder", ViewInfo::default()).unwrap();
+    run(&mut s, "appearance.setNewArtBasic", json!({"on": false}));
+    run(&mut s, "select.set", json!({"ids": [id.0]}));
+    assert_eq!((s.paint.fill.clone(), s.paint.stroke.clone()), (shipped(ColorMode::Rgb).0, blue.clone()));
+    s.set_active(1);
+    assert_eq!((s.paint.fill.clone(), s.paint.stroke.clone()), (shipped(ColorMode::Cmyk).0, blue));
+}
+
+#[test]
+fn reverting_to_the_other_color_mode_gives_the_default_look_that_mode() {
+    let mut s = session();
+    let saved = (*s.doc().unwrap().doc).clone();
+    run(&mut s, "file.documentColorMode", json!({"mode": "cmyk"}));
+    assert!(s.replace_document(0, saved));
+    assert_eq!(drawn(&mut s), shipped(ColorMode::Rgb));
 }
 
 /// Document Color Mode converts the stand-in fill and rows without choosing another paint.

@@ -1194,7 +1194,8 @@ pub(crate) fn run_proxy(app: &mut VectorcraftApp, out: &SwatchPairOutput<PanelDr
 /// The Fill/Stroke proxy of [`proxy`], replayed while what it shows ([`ProxyInputs`]) holds still and nothing reaches
 /// it (`MemoView`): the Tools panel shows it under the tools in every frame. `id` is the view's id among the memoized
 /// views of its scroll area. Scrolled out of view, it still runs or replays, so its accessibility nodes stay. With
-/// `fill_width` (a Tools rail of two or more columns) its wells grow to take the width `ui` offers.
+/// `fill_width` (a Tools rail of two or more columns or with enlarged tools) its wells grow to take the width `ui`
+/// offers.
 pub(crate) fn proxy_replayed(app: &mut VectorcraftApp, ui: &mut Ui, id: &'static str, fill_width: bool) {
     let mut picks = Vec::new();
     let props = ProxyInputs::of(app, ui.ctx(), &mut picks, true, fill_width);
@@ -1243,7 +1244,8 @@ struct ProxyInputs<'a> {
     lang: crate::i18n::Lang,
     /// Live labels also invalidate the replay when a shortcut is changed or removed.
     names: [String; 4],
-    /// The wells grow to take the width the proxy is offered (a Tools rail of two or more columns).
+    /// The wells grow to take the width the proxy is offered (a Tools rail of two or more columns or with enlarged
+    /// tools).
     fill_width: bool,
     /// What the proxy reported in the pass.
     picked: craft::ui::contract::Outbox<'a, ProxyPick>,
