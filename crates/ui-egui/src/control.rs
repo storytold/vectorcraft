@@ -1382,7 +1382,7 @@ impl HeldConfirm {
 /// `sent`, the request's params, holds ([`handle`]), and the recovery folders outside the read root
 /// that are in use or that a failure message named, with each folder on the way to one that the reply
 /// writes as a whole path ([`writes_whole_path`]): a failure names a file or a missing folder there.
-/// The `path` and `files` entries of the reply's
+/// The `path`, `errorLogPath` and `files` entries of the reply's
 /// `result`, at any depth, that name a file the request gave inside the write roots, the file it
 /// wrote, stay as given ([`written_paths`]).
 fn hide_in_reply(app: &VectorcraftApp, reply: &mut Value, sent: &Value, before: Hiding) {
@@ -1450,7 +1450,7 @@ fn written_paths(v: &Value, place: ParamsPlace, path_param: bool, out: &mut Vec<
 }
 
 /// The entries under `reply`'s `result`, at any depth (a `command.batch` step's result too), that a
-/// `path` key or a `files` list holds and that are one of `given`: each entry's JSON pointer and text.
+/// `path` or `errorLogPath` key or a `files` list holds and that are one of `given`: each entry's JSON pointer and text.
 fn kept_written_paths(reply: &Value, given: &[String]) -> Vec<(String, String)> {
     let mut kept = Vec::new();
     if !given.is_empty() {
@@ -1472,7 +1472,7 @@ fn kept_under(v: &Value, at: &str, given: &[String], out: &mut Vec<(String, Stri
             for (key, item) in fields {
                 let here = format!("{at}/{}", key.replace('~', "~0").replace('/', "~1"));
                 match (key.as_str(), is_given(item), item.as_array()) {
-                    ("path", Some(path), _) => out.push((here, path)),
+                    ("path" | "errorLogPath", Some(path), _) => out.push((here, path)),
                     ("files", _, Some(rows)) => {
                         for (i, row) in rows.iter().enumerate() {
                             match is_given(row) {

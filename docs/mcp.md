@@ -8696,7 +8696,7 @@ already walks Image Trace. Short agent entry points:
   `xml`). A path with any other extension, or none, is refused before the file is read. The panel menu's Import Data
   Sets… and Load Variable Library… stay.
 - Batch: `action.batch {commands, source?: folder|datasets, folder?, destination?: none|saveAndClose|folder,
-  destinationFolder?, overrideOpen?, overrideSave?, overrideExport?, includeSubdirs?, stopOnError?}` plays an
+  destinationFolder?, overrideOpen?, overrideSave?, overrideExport?, includeSubdirs?, stopOnError?, errorLogPath?}` plays an
   action on every file in a folder or every data set (the Actions panel menu's Batch…). Override Save and Override
   Export end the file name of a step with `format` in that `format`, in lower case and without a leading dot, when it
   is one of the format's extensions (`.svg` and `SVG` give `.svg`, `.JPEG` gives `.jpeg`), and otherwise in the
@@ -14463,8 +14463,8 @@ error even with `stopOnError: false`. Source edits or files may already have cha
 no outer replay entry. `action.batch` refuses `includeSubdirs`, `overrideOpen`,
 `overrideSave`, `overrideExport` or `stopOnError` given as anything but true or false, such as `"false"`, with
 `` `stopOnError` must be true or false ``, and `source`, `folder`, `destination`, `destinationFolder`,
-`datasetFileNaming` or `label` given as anything but a string with `` `label` must be a string ``, naming the key.
-It checks them, and that `source` is `folder` or `datasets`, before it makes the destination folder or opens a file.
+`datasetFileNaming`, `errorLogPath` or `label` given as anything but a string with `` `label` must be a string ``, naming the key.
+It refuses a blank `errorLogPath` too. It checks them, and that `source` is `folder` or `datasets`, before it makes the destination folder or opens a file.
 An explicit null is refused; omit the key to keep its default. A `document.save`, `file.saveAs`, `file.saveCopy` or `file.saveAsTemplate` step that
 writes no file, such as a save without `path` of a document with no file of its own, fails for that file or data set.
 When a step fails on a file or data set, that row's `error` names the step by its
@@ -14474,7 +14474,16 @@ opening of a source file, choosing of a data set and destination save, export or
 step number. This numbering is VectorCraft's own rule. When a file or data set fails in a batch run from the Batch
 dialog, the status bar gives the counts and a message lists each failed path or data set name with its `error`: the
 first 10, each error cut to 300 characters, then how many more failed, and a line when Stop on Errors ended the
-batch. Before any file is opened, `action.batch` refuses a step
+batch. `errorLogPath` names a text file that gets every failure: the batch's `label`, a line with the path or data set
+name and the whole error of each file or data set that failed, a line when Stop on Errors ended the batch, and the
+counts. Line breaks in an error become spaces, and a library file or a
+recovery folder outside the automation read root is shown by its name alone. The log is written with `stopOnError` on or off, also when nothing
+failed, and a batch that the 32 MiB limit ends logs the failures so far and the reason. The batch makes the
+file, replacing one there, before it opens a source file or selects a data set, and stops when it cannot be written or
+when it is a source file, the file of an open document or an existing file that a step names. Canceling the batch does
+not stop the log from being written. The reply gives the file as `errorLogPath`. When the log cannot be written after
+the batch ran, or another file was written at that path meanwhile, as by a step (it is kept), the reply gives the reason as `errorLogError`, and the dialog's message shows it. In the dialog, Log Errors to File shows an Error Log row
+with Browse… to name the file. The log's layout is VectorCraft's own. Before any file is opened, `action.batch` refuses a step
 without a command, with a command the engine does not have, with params its command refuses, or with
 `command.batch`, `action.batch` (batches cannot nest) or `prefs.import`, and names it the same way, from 1: with
 `commands` of an Unlock All and a `prefs.import`, the error is
