@@ -14517,11 +14517,13 @@ art. When every artboard already fits its art, no undo step is recorded.
 `artboard.fitToSelection {index?}` (Object › Artboards › Fit to Selected Art) fits artboard `index` to the selected
 art. Each selected object is measured on its own as `artboard.fitToArt` measures art, with its strokes, brush art and
 effects, and what the groups and layers that hold it apply to it does not count. A selected member of a compound path
-is measured with the compound path's fills and strokes. The whole compound path counts instead when it is in
-perspective, has a visible effect or paints a stroke that is aligned inside or outside or has a brush, arrowheads or a
-width profile. For a member of a compound shape, the whole compound shape counts. Guides count only when nothing else
-that is selected draws. A plain click of the Artboard tool on an object measures it the same way. Both commands take
-0-based indexes and resize the first artboard when the call names none. The desktop app adds
+is measured with the compound path's fills and strokes. The whole compound path counts instead when it has a visible
+effect or paints a stroke that is aligned inside or outside or has a brush, arrowheads or a width profile. For a member
+of a compound shape, the whole compound shape counts. Guides count only when nothing else that is selected draws. A
+plain click of the Artboard tool on an object measures it the same way. Both commands can leave empty room around the
+art: an object's drop shadow or glow adds its farthest reach on every side, and a brushed stroke in a blend, envelope
+or repeat adds room past its brush art. Both commands take 0-based indexes and resize the first artboard when the call
+names none. The desktop app adds
 the selected artboards (those the Artboard tool has selected, else the active one) as `indices` to the
 `artboard.fitToArt` calls it runs without `index` or `indices`. It adds its active artboard as `index` to the
 `artboard.fitToSelection` calls it runs without `index`. Both include MCP's `run_command` calls in remote mode. The

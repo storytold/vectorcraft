@@ -482,9 +482,9 @@ fn objects_art_bounds(doc: &Document, ids: Vec<NodeId>) -> Option<Rect> {
     vectorcraft_render::encode::output_bounds_of(&art.symbol_boxes(), &objects).or_else(|| shown.bounds_of(&ids, true))
 }
 
-/// Does `n` paint each of its members as it would alone? A compound path does without perspective,
-/// visible effects, and strokes that are aligned inside or outside or have a brush, arrowheads or a
-/// width profile: those go by its whole outline. Fills and strokes that paint nothing don't count.
+/// Does `n` paint each of its members as it would alone? A compound path does without visible effects
+/// and without strokes that are aligned inside or outside or have a brush, arrowheads or a width
+/// profile: those go by its whole outline. Fills and strokes that paint nothing don't count.
 fn paints_members_apart(n: &vectorcraft_doc::Node) -> bool {
     use vectorcraft_doc::{AppearanceItem, StrokeAlign};
     let look = &n.appearance;
@@ -496,7 +496,6 @@ fn paints_members_apart(n: &vectorcraft_doc::Node) -> bool {
     };
     let painted = |item: &&AppearanceItem| vectorcraft_render::effects::paints(item) && item.opacity() > 0.0;
     matches!(n.kind, NodeKind::Compound { .. })
-        && n.projection().is_none()
         && !look.effects.iter().any(|e| e.visible)
         && look.items.iter().filter(painted).all(|i| apart(i) && !i.effects().iter().any(|e| e.visible))
 }

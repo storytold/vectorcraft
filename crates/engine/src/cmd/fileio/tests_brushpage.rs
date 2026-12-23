@@ -7,7 +7,9 @@ use std::sync::Arc;
 use craft_geom::{Point, Rect, Vec2, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{Appearance, Document, Effect, LayerColor, Node, NodeId, NodeKind};
+use vectorcraft_doc::{
+    Appearance, AppearanceItem, Arrowhead, Document, Effect, LayerColor, Node, NodeId, NodeKind, StrokeAlign, StrokeLayer, WidthProfile,
+};
 
 use super::*;
 
@@ -315,13 +317,14 @@ fn an_artboard_fits_selected_members_and_guides() {
     let members = vec![line(doc, 50.0, plain.clone()), line(doc, 150.0, plain.clone())];
     let (left_member, right_member) = (members[0].id, members[1].id);
     let mut compound = Node::new(doc.alloc_id(), NodeKind::Compound { children: members, rule: craft_geom::FillRule::NonZero });
-    // Brushed strokes that are turned off or have no paint do not count.
+    // Brushed strokes that are turned off, have no paint or are fully transparent do not count.
     let mut stroked = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 10.0);
-    let (mut hidden, mut blank) = (look.stroke().unwrap().clone(), look.stroke().unwrap().clone());
+    let [mut hidden, mut blank, mut clear] = [(); 3].map(|()| look.stroke().unwrap().clone());
     hidden.visible = false;
     blank.paint = Paint::None;
-    stroked.items.extend([hidden, blank].map(vectorcraft_doc::AppearanceItem::Stroke));
-    compound.appearance = stroked.into();
+    clear.opacity = 0.0;
+    stroked.items.extend([hidden, blank, clear].map(AppearanceItem::Stroke));
+    compound.appearance = stroked.clone().into();
     let compound_id = compound.id;
     doc.insert(Some(layer), 2, compound).unwrap();
     let ten = |x: f64| Rect::new(at.x + x - 5.0, at.y + 40.0, at.x + x + 5.0, at.y + 60.0);
@@ -359,28 +362,39 @@ fn an_artboard_fits_selected_members_and_guides() {
         assert!(near(fitted, want, 0.5), "{what}: {fitted:?}");
     }
 
-    // A stroke aligned outside goes by the outline of the whole.
+    // A stroke of the compound path with one of these goes by the outline of the whole.
     s.doc_mut().unwrap().selection.objects = vec![right_member];
-    let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
-    for item in &mut doc.node_mut(compound_id).unwrap().appearance.items {
-        if let vectorcraft_doc::AppearanceItem::Stroke(stroke) = item {
-            stroke.align = vectorcraft_doc::StrokeAlign::Outside;
-        }
+    let changes: [(&str, fn(&mut StrokeLayer)); 5] = [
+        ("aligned outside", |stroke| stroke.align = StrokeAlign::Outside),
+        ("a start arrowhead", |stroke| stroke.start_arrow = Some(Arrowhead::Triangle)),
+        ("an end arrowhead", |stroke| stroke.end_arrow = Some(Arrowhead::Triangle)),
+        ("a width profile", |stroke| stroke.profile = Some(WidthProfile::lens())),
+        ("an effect on the stroke", |stroke| {
+            stroke.effects.push(Effect { id: "stylize.dropShadow".into(), params: json!({"x": 0, "y": 0, "blur": 0}), visible: true });
+        }),
+    ];
+    for (what, change) in changes {
+        let mut look = stroked.clone();
+        // The 10 pt stroke, below the ones that paint nothing.
+        change(look.items.iter_mut().find_map(|i| if let AppearanceItem::Stroke(s) = i { Some(s) } else { None }).unwrap());
+        let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        doc.node_mut(compound_id).unwrap().appearance = look.into();
+        s.execute("artboard.fitToSelection", &json!({"index": 0})).unwrap();
+        let fitted = s.doc().unwrap().doc.artboards[0].rect;
+        assert!(fitted.x0 < at.x + 51.0 && fitted.x1 > at.x + 149.0, "{what}: {fitted:?}");
     }
-    s.execute("artboard.fitToSelection", &json!({"index": 0})).unwrap();
-    let fitted = s.doc().unwrap().doc.artboards[0].rect;
-    assert!(fitted.x0 < at.x + 51.0 && fitted.x1 > at.x + 149.0, "{fitted:?}");
 
-    // Turned a quarter about its center, the compound path lies above and below that center.
+    // Turned a quarter about its center by an effect, the compound path with its plain stroke lies
+    // above and below that center.
+    let mut turned = stroked;
+    turned.effects.push(Effect { id: "distort.transform".into(), params: json!({"rotate": 90}), visible: true });
     let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
-    let turn = Effect { id: "distort.transform".into(), params: json!({"rotate": 90}), visible: true };
-    doc.node_mut(compound_id).unwrap().appearance.effects.push(turn);
-    s.doc_mut().unwrap().selection.objects = vec![right_member];
+    doc.node_mut(compound_id).unwrap().appearance = turned.into();
     s.execute("artboard.fitToSelection", &json!({"index": 0})).unwrap();
     let fitted = s.doc().unwrap().doc.artboards[0].rect;
     assert!(fitted.contains(Point::new(at.x + 100.0, at.y)) && fitted.contains(Point::new(at.x + 100.0, at.y + 100.0)), "{fitted:?}");
 
-    // So does a brushed stroke.
+    // A brushed stroke makes the whole count.
     let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
     doc.node_mut(compound_id).unwrap().appearance = look.into();
     s.execute("artboard.fitToSelection", &json!({"index": 0})).unwrap();
@@ -395,7 +409,7 @@ fn an_artboard_fits_selected_members_and_guides() {
 fn an_artboard_tool_click_fits_brush_art_and_finds_its_artboard_again() {
     use crate::ViewInfo;
     use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
-    let (mut s, _, at) = nib_session();
+    let (mut s, id, at) = nib_session();
     let on = Point::new(at.x + 50.0, at.y + 50.0);
     s.select_tool("artboard", ViewInfo::default()).unwrap();
     for click in ["first", "second"] {
@@ -415,6 +429,10 @@ fn an_artboard_tool_click_fits_brush_art_and_finds_its_artboard_again() {
         s.cursor(Point::new(on.x, on.y + dy), Mods::default(), ViewInfo::default());
     }
     assert_eq!(measures(), before, "the document has not changed");
+    let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    doc.node_mut(id).unwrap().appearance.stroke_mut().unwrap().width = 2.0;
+    s.cursor(on, Mods::default(), ViewInfo::default());
+    assert_eq!(measures(), before + 1, "a changed document is measured again");
 }
 
 /// HP-GL, DXF and DWG measure the document or selection by its plain paths and strokes.
