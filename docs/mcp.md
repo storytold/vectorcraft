@@ -21454,7 +21454,8 @@ it was. Each row shows the font's family and style over a sample of the font. Wh
 click on a row sets that font on it, as the font menus do; live type inside a selected group counts too. The list
 stays when the selection changes.
 
-`retype.list {}` → `{searched, fonts: [{family, style, matched}], shapes, more, truncated, size, text}`. `searched` is
+`retype.list {}` → `{searched, fonts: [{family, style, matched}], shapes, more, truncated, size, text, similar}`. `similar`
+is described under [Similar fonts to download](#similar-fonts-to-download). `searched` is
 false until a search runs and after a reset. `truncated` is true when the last search left out shapes past the limits
 of `type.retype` (2,048 shapes, 16 nested groups); the panel then says that some shapes were not compared.
 `size` is `small`, `medium` or `large`, and `text` is the samples' text (empty for a generic sample). The panel menu's Small, Medium and Large items and the sample field run
@@ -21464,6 +21465,60 @@ and text; a search Find Matching Fonts started in the background stops and does 
 
 ```json
 {"name":"run_command","arguments":{"command":"type.retypeFonts","params":{"count":5}}}
+```
+
+## Similar fonts to download
+
+`type.retypeSimilar {count?}` lists font families that are not here and whose letters look like the selected outlined
+text, or like the lettering in selected readable placed images → `{fonts: [{family, style, source, likeness}], truncated}`, the
+closest first, ten unless `count` (1 to 50) says otherwise. The desktop app has a table of the shapes of the Latin letters and
+digits of about 1,500 families from Google Fonts and Noto, measured in Regular, Bold, Italic and Bold Italic where a family
+has them. The command compares the selection with that table. It requests and downloads nothing, and does not change the
+document.
+
+- Each selected shape is compared with every letter of a face, at any size, upright and unturned. A compound path of
+  several letters is split within the path limits, and an outlined dot or accent goes with the outlined letter under
+  or over it. Letters traced from images are already grouped. Plain shapes, such as a rectangle or a triangle, and
+  marks far smaller than the letters are left out.
+- A family ranks by the average difference of its closest face. `likeness` is 1 when the letters look the same and 0 at
+  the largest difference listed. Families past that difference are not listed.
+- `truncated` is true when the search leaves out shapes past Retype's collection limits, the first 4,096 parts scanned,
+  the first 512 letter parts, or the first 64 different shapes compared. It is also true when splitting or measuring
+  a path hits a limit. A compound path past the edge limit is left out.
+- At least three different letters are needed. With fewer, and when no family looks alike, `fonts` is empty. A selection
+  with no closed path, compound path or readable placed image is an error.
+- A family whose letters look the same as those of another one is not in the table: the family made for Latin text,
+  then the one with the shorter name, stands for both.
+- Letters of other scripts are not in the table. Small lettering in a picture, about 20 pixels tall, seldom lists a font.
+
+These are similar fonts, not identified ones: the lettering may be in another font. This search is VectorCraft's own.
+
+After Find Matching Fonts, when no font here matches every shape, the Retype panel runs this search in the background
+and lists up to ten of these fonts under Similar fonts you can download, with their source, license and size. Download
+gets a font and installs it for every Craft app, with the same consent as in the Missing Fonts dialog, and Apply then
+sets it on the live text selected. The search makes no request. A download starts when the person presses Download or,
+once the person has turned font downloads on, when automation runs `retype.downloadFont`. `retype.list` returns the list as
+`similar`: `{searching, truncated, fonts: [{family, style, likeness, source, license, size, state, error}], downloadAccess,
+downloading, downloadProgress, error}`. `searching` stays true until the search finishes and its results have been
+looked up in the font list. The panel announces the search and how many fonts it found, and reports when shapes went
+uncompared (`similar.truncated`). `state` is `offered`, `installed` or `failed`, and `error` in a row is why its last
+download failed. `downloadAccess` is `on`, `notChosen` or `off` after a search in which no font here matched every
+shape. It is empty before the first search, after a reset, when a font here matches every shape, and where fonts can't
+be downloaded, so an empty value alone doesn't mean that downloads are unavailable. In the last two cases no search for
+similar fonts runs. `downloadProgress` is `{done, total}` in bytes or null, and the outer `error` is why the search
+failed, why the last download did not start or why the font list can't be read. An error that `retype.downloadFont`
+itself returns, such as while downloads are off, is not repeated there.
+
+`retype.downloadFont {family, style}` downloads a font listed under `similar`, and `retype.stopDownload {}` stops that
+download. Both return what `retype.list` returns while the download goes on in the background. The download starts in a
+later frame. When a listed font is already installed as the command runs, the command succeeds without a download, and the
+font's `state` is `installed`. A font not listed is an error, and so is a download while another one runs, while downloads
+are off or not chosen yet (only the person can turn them on), or when automation is limited to its roots. `retype.reset`
+clears the list and leaves a running download alone.
+In the web build `type.retypeSimilar` and both commands are errors, and `similar` is empty.
+
+```json
+{"name":"run_command","arguments":{"command":"type.retypeSimilar","params":{"count":5}}}
 ```
 
 ## Alternate glyphs
