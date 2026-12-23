@@ -41,7 +41,7 @@ mod text;
 mod transparency;
 mod writer;
 
-pub use entry::{CMYK_DOCUMENT, check_page_sizes, export, export_with_report, page_areas};
+pub use entry::{CMYK_DOCUMENT, check_page_sizes, export, export_with_report, page_areas, writes_hidden_layers};
 pub(crate) use entry::{RgbInCmyk, leaving_out_undecodable};
 #[cfg(test)]
 use exporter::{MAX_COORD, writable, xf};
@@ -96,6 +96,8 @@ pub(crate) struct Exporter<'a> {
     knockout: bool,
     /// Spot colours written with a Lab alternate ([`crate::lab_spot`]): colorant name, Lab values.
     lab_spots: Vec<(String, vectorcraft_color::cms::Lab)>,
+    /// Spot colors written with an RGB alternate ([`crate::rgb_spot`]).
+    rgb_spots: Vec<crate::rgb_spot::RgbSpot>,
     /// Images may ask viewers to smooth them (not in PDF/A).
     interpolate: bool,
     /// PDF 1.3 page images must be opaque. Raster edge coverage uses a clipping path.
