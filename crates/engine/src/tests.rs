@@ -20,6 +20,7 @@ pub(crate) mod blendfidelity;
 mod blendopts;
 mod blendpaint;
 mod blendspine;
+mod bristle_strokes;
 mod brushlib;
 mod brushsym;
 mod build;
@@ -175,6 +176,7 @@ mod placed_document;
 #[cfg(not(target_arch = "wasm32"))]
 mod plugin_archives;
 mod plugin_events;
+mod plugin_files;
 mod plugin_tools;
 mod plugins;
 mod prefs;

@@ -69,7 +69,7 @@ pub(super) use variables::{ACTIVE, BINDINGS, LIMITS, VALUES};
 /// [`vectorcraft_doc::MAX_DEPTH`].
 pub(super) const MAX_NEST: u32 = 8;
 
-pub(super) const TYPE: &str = "type in opacity masks, pattern tiles, large-canvas symbols and art cut to a clipping object, mirrored type, area type and type on a path that is turned or unevenly scaled or whose frame or path has several parts, area type in an open frame, type on an open path whose ends meet, area type whose text wrap cannot be preserved from the saved objects, type of only white space, threads of type on a path, threads whose frames differ in orientation or hold a frame written as outlines, type of sizes past what the reader reads, stories past what the reader reads (1,048,576 bytes a story, 16,777,216 bytes in all, and the size of text document it reads), and type with inline graphics, ruby, gradient or pattern paint, or fills, strokes, effects or an opacity mask of the object's own, is written as its outlines in the editing data for other apps";
+pub(super) const TYPE: &str = "type in opacity masks, pattern tiles, large-canvas symbols and art cut to a clipping object, mirrored type, area type and type on a path that is turned or unevenly scaled or whose frame or path has several parts, area type in an open frame, type on an open path whose ends meet, area type whose text wrap cannot be preserved from the saved objects, type of only white space, threads of type on a path, threads whose frames differ in orientation or hold a frame written as outlines, type of sizes past what the reader reads, stories past what the reader reads (1,048,576 bytes a story, 16,777,216 bytes in all, and the size of text document it reads), pattern-painted type in a symbol's definition or an envelope's contents or with a pattern that can't be written as a pattern, and type with inline graphics, ruby or gradient paint, or fills, strokes, effects or an opacity mask of the object's own, is written as its outlines in the editing data for other apps";
 pub(super) const PATTERNS: &str = "pattern fills whose tiles aren't a grid or whose art reaches past the tile, pattern fills in another pattern's tile or in a large canvas's symbol, and pattern fills nested more than 8 deep are written as their tiles cut to the shape in the editing data for other apps";
 pub(super) const PATTERN_TILES: &str = "pattern fills with more tiles than a fill places are written filled gray in the editing data for other apps";
 pub(super) const PATTERN_PLACEMENT: &str =
@@ -1341,8 +1341,10 @@ impl<'a> Writer<'a> {
 
     /// A clipping group: `q`, its members, its clipping path or compound path last (the top object:
     /// a mask shows the objects beneath it, §5.6.2) with `W`, `Q`, then the group's transparency.
-    /// `Q` sets back the state at `q`. A clipping object of another kind cuts the members instead,
-    /// in a group ([`Self::clip_contents`]). A clipping group without members is an empty group.
+    /// `Q` sets back the locked and hidden state at `q`, but not the transparency: the last `Xy` in
+    /// the group stays in force after it, as the reader reads it. A clipping object of another kind
+    /// cuts the members instead, in a group ([`Self::clip_contents`]). A clipping group without
+    /// members is an empty group.
     fn clip_group(&mut self, children: &[Arc<Node>], xy: Xy) {
         if self.clip.is_some() || children.first().is_none_or(|c| clip_path(c).is_none()) {
             self.warn_cut(children.first());
@@ -1356,12 +1358,12 @@ impl<'a> Writer<'a> {
             }
             return;
         }
-        let at_q = (self.state, self.gs);
+        let at_q = self.state;
         if !self.open_group("q") {
             return;
         }
         self.clipped(children);
-        (self.state, self.gs) = at_q;
+        self.state = at_q;
         self.end_group("Q", xy);
     }
 
@@ -1843,19 +1845,34 @@ impl<'a> Writer<'a> {
         if !self.take_objects(stub) {
             return;
         }
-        // The art styles that hold the swatch links of its colors, its thread's too.
-        let members: Vec<&vectorcraft_doc::TextObject> = match thread {
-            Some(thread) => thread
-                .iter()
-                .filter_map(|id| match &doc.node(*id)?.kind {
-                    NodeKind::Text(t) => Some(t.as_ref()),
-                    _ => None,
-                })
-                .collect(),
-            None => vec![t],
-        };
-        self.link_type_colors(&members);
-        let placed = if let Some(thread) = thread {
+        // The art styles that hold the swatch links of its colors and its patterns, those of a whole
+        // thread with the first of its frames written. A pattern's style places it in the document,
+        // which a symbol's definition and an envelope's contents aren't drawn in: patterned type there is
+        // written as its outlines, as is type with a pattern that no style holds.
+        let held = thread.and_then(|thread| self.texts.thread_held(thread)).unwrap_or_else(|| {
+            let members: Vec<&vectorcraft_doc::TextObject> = match thread {
+                Some(thread) => thread
+                    .iter()
+                    .filter_map(|id| match &doc.node(*id)?.kind {
+                        NodeKind::Text(t) => Some(t.as_ref()),
+                        _ => None,
+                    })
+                    .collect(),
+                None => vec![t],
+            };
+            let in_document = !self.in_symbol && contents.is_none();
+            let held = (in_document || !members.iter().any(|t| texts::patterned(t))) && {
+                self.link_type_paints(&members);
+                self.texts.patterns_held(&members)
+            };
+            if let Some(thread) = thread {
+                self.texts.set_thread_held(thread, held);
+            }
+            held
+        });
+        let placed = if !held {
+            None
+        } else if let Some(thread) = thread {
             // A thread is checked for what it loses, in every frame, when its story is written.
             let placed = self.texts.thread(doc, thread, n.id, self.canvas, &|id| !cut_to_clipping_object(doc, id), &self.wraps_held);
             placed.map(|p| (p, self.texts.take_lost()))
