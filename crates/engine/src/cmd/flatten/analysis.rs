@@ -714,7 +714,8 @@ impl Scratch {
                     self.clipping = clipping;
                     (self.ancestor_opacity, self.parent_knockout) = (ancestor_opacity, parent_knockout);
                     // Report against the outermost clip container before visiting its other children.
-                    if !self.clipping && std::mem::take(&mut self.clip_refused) {
+                    // One with nothing visible in it does not need its region.
+                    if !self.clipping && std::mem::take(&mut self.clip_refused) && ch.iter().any(|c| c.visible) {
                         self.live_refused |= self.report(n, output, EngineError::Other(TOO_MANY_LIVE_OBJECTS.into()));
                     }
                     Arc::new(child)
@@ -3201,6 +3202,14 @@ mod tests {
                 assert_eq!(sc.outline_error.take().map(|e| e.to_string()).as_deref(), Some(TOO_MANY_LIVE_OBJECTS));
             }
         }
+
+        // Without visible art in the group, the region is not needed.
+        let mut empty = group.clone();
+        Arc::make_mut(&mut empty.children_mut().unwrap()[1]).visible = false;
+        sc.symbol_nodes_left = 1;
+        sc.live_refused = false;
+        sc.plain(&empty);
+        assert!(!sc.live_refused && sc.outline_error.is_none(), "a clip group that shows nothing is not refused");
 
         // A hidden member of an ordinary group that clips gives no region.
         let clip = group.children().unwrap()[0].clone();
