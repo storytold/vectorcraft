@@ -1,1 +1,1 @@
-A compound shape with a Pathfinder effect of its own takes part in the Pathfinder effect or compound shape around it as the shapes its effect leaves, painted with the compound shape's fills and strokes (VectorCraft's own rule).
+A compound shape with a visible Pathfinder effect of its own takes part in the Pathfinder effect or compound shape around it as the shapes its effect leaves, painted with the compound shape's fills and strokes (VectorCraft's own rule).
