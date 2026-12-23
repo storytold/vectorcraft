@@ -647,7 +647,7 @@ fn glyph_artwork_bounds(doc: &Document) -> Vec<Rect> {
         &symbols,
         |node| {
             if has_visible_outline_effects(node) {
-                container_bounds.extend(vectorcraft_render::painted_bounds_with(&symbols, node).filter(Rect::is_finite));
+                container_bounds.extend(vectorcraft_render::painted_extent_with(&symbols, node).filter(Rect::is_finite));
             }
         },
         |source, strokes| {

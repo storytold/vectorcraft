@@ -25,7 +25,10 @@ use std::sync::Arc;
 use craft_geom::{BezPath, Rect};
 use serde::{Deserialize, Serialize};
 use vectorcraft_color::{BlendMode, Paint};
-use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, Node, NodeId, NodeKind, StrokeLayer, brush_room};
+use vectorcraft_doc::{
+    Appearance, AppearanceItem, Document, FillLayer, Node, NodeId, NodeKind, StrokeLayer, SymbolBoxes,
+    brush_room::{self, Reshaping},
+};
 
 pub use colorize::{art_colors, colorize, instance_art, stain, tint_node};
 pub use defaults::defaults;
@@ -1187,6 +1190,15 @@ impl BrushLookup {
     pub fn art_along(&self, doc: &Document, path: Option<&BezPath>, stroke: &StrokeLayer, left: &mut usize) -> Option<Vec<Node>> {
         self.stroke(doc, stroke)?.art_along(doc, path, stroke, left)
     }
+
+    /// The box of what the stroke's brush draws along `path`, in the document `symbols` measures: `None`
+    /// when it draws nothing and without a brush. The pieces come off `left` ([`stroke_pieces_within`]).
+    pub fn box_along(&self, symbols: &SymbolBoxes, path: &BezPath, stroke: &StrokeLayer, left: &mut usize) -> Option<Rect> {
+        let doc = symbols.document();
+        let brush = self.stroke(doc, stroke)?;
+        let boxes = stroke_pieces_within(doc, &brush, path, stroke, left).into_iter().filter_map(|p| p.visual_bounds_with(symbols));
+        boxes.reduce(|a, b| a.union(b))
+    }
 }
 
 /// Give placed brushes the file's resource namespace and mount the links used by those brushes.
@@ -1945,6 +1957,11 @@ pub fn keeps_brush_size(lib: &[Brush], stroke: &StrokeLayer) -> bool {
 /// This is the room the renderer and
 /// the exports leave for brush art when they cull.
 pub fn reach(n: &Node) -> f64 {
+    reach_inside(n, Reshaping::Keeps)
+}
+
+/// [`reach`] of `n` in objects that do `around` to the corners of the art in them.
+pub fn reach_inside(n: &Node, around: Reshaping) -> f64 {
     let paints = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(s) if s.visible && s.brush.is_some() && !s.paint.is_none());
     let frame = n.type_path_shape();
     let items = || n.appearance.items.iter().chain(frame.iter().flat_map(|shape| shape.appearance.items.iter()));
@@ -1952,21 +1969,31 @@ pub fn reach(n: &Node) -> f64 {
         return 0.0;
     }
     let w = items().filter_map(|i| if let AppearanceItem::Stroke(s) = i { Some(brush_room::art_width(s)) } else { None }).fold(1.0, f64::max);
-    brush_room::room(w, brush_room::tip(n))
+    brush_room::room(w, around.tip(brush_room::tip(n)))
 }
 
 /// The largest [`reach`] of `n` and of the objects in it: the members of its groups, layers and
 /// live objects. Of a group or layer with a clipping path only the clipping path counts, as the
 /// clip keeps its members' brush art inside it. A compound path counts its own strokes only, as
-/// it is painted with its own appearance and not its paths'. Symbol art is not looked into
-/// ([`vectorcraft_doc::SymbolBoxes::with_brush_art`] measures it).
+/// it is painted with its own appearance and not its paths'. Corners that effects of the groups,
+/// layers and live objects around a stroke can give it count ([`Reshaping`]). Symbol art is not looked
+/// into ([`vectorcraft_doc::SymbolBoxes::with_brush_art`] measures it).
 pub fn reach_within(n: &Node) -> f64 {
+    reach_within_inside(n, Reshaping::Keeps)
+}
+
+fn reach_within_inside(n: &Node, around: Reshaping) -> f64 {
     let members = match &n.kind {
         NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => children.get(..1).unwrap_or_default(),
         NodeKind::Compound { .. } => &[],
         _ => n.children().map_or(&[][..], |c| &c[..]),
     };
-    members.iter().map(|c| reach_within(c)).fold(reach(n), f64::max)
+    let own = reach_inside(n, around);
+    if members.is_empty() {
+        return own;
+    }
+    let around = around.max(Reshaping::of(n));
+    members.iter().map(|c| reach_within_inside(c, around)).fold(own, f64::max)
 }
 
 /// Expand a brushed path: a group of [the path with its fills and unbrushed strokes (if any

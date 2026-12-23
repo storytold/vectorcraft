@@ -216,19 +216,38 @@ pub(crate) fn path_cull_bounds(symbols: &SymbolBoxes, n: &Node, visual: impl FnO
 /// strokes in its art ([`Node::art_stroke_scale`]) scales that width too. The room for `n`'s own strokes
 /// is [`vectorcraft_brush::reach`], which the exports leave too.
 pub(crate) fn pad(symbols: &SymbolBoxes, n: &Node) -> f64 {
-    let own = vectorcraft_brush::reach(n);
+    pad_inside(symbols, n, brush_room::Reshaping::Keeps)
+}
+
+/// [`pad`] of `n` in objects that do `around` to the corners of the art in them.
+pub(crate) fn pad_inside(symbols: &SymbolBoxes, n: &Node, around: brush_room::Reshaping) -> f64 {
+    let own = vectorcraft_brush::reach_inside(n, around);
     let art = match &n.kind {
         NodeKind::SymbolInstance { symbol, xf } => {
             let pieces = crate::fx::painted_brush_width(symbols, symbol).map(|w| w * n.art_stroke_scale());
             let tip = || {
                 let tip = symbols.instance_brush_tip(n, symbol).max(crate::fx::painted_brush_tip(symbols, symbol));
-                symbols.placed_brush_tip(symbol, tip, *xf)
+                around.tip(symbols.placed_brush_tip(n, symbol, tip, *xf))
             };
             symbols.instance_brush_width(n, symbol).into_iter().chain(pieces).reduce(f64::max).map(|w| brush_room::room(w, tip()))
         }
         _ => None,
     };
     art.map_or(own, |room| own.max(room))
+}
+
+/// The box of the brush art that the brushed strokes of `n` and of the objects in it draw, for bounds
+/// that measure art instead of leaving room for it ([`crate::effects::brush_art_box`]).
+pub(crate) fn art_box(symbols: &SymbolBoxes, n: &Node) -> Option<Option<Rect>> {
+    let brushes = vectorcraft_brush::BrushLookup::default();
+    let mut left = crate::effects::MAX_LOOKED_AT;
+    let mut brush = |path: &BezPath, st: &StrokeLayer, left: &mut usize| brushes.box_along(symbols, path, st, left);
+    crate::effects::brush_art_box(symbols.document(), n, &mut left, &mut brush)
+}
+
+/// Does `n`, an object in it or the art of a symbol they show draw a brushed stroke?
+pub(crate) fn holds_brushed(symbols: &SymbolBoxes, n: &Node) -> bool {
+    n.try_walk(&mut |c| if pad(symbols, c) > 0.0 { std::ops::ControlFlow::Break(()) } else { std::ops::ControlFlow::Continue(()) }).is_break()
 }
 
 pub use vectorcraft_brush::instance_art;

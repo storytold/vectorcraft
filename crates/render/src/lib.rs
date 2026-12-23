@@ -308,7 +308,7 @@ pub struct Renderer {
     /// [`Renderer::finish_measurement_only`] last aged its caches.
     measuring: bool,
     /// The export bounds of the objects measured without their hidden members
-    /// (`encode::drawn_bounds`), by the object they were made from: kept for a pass over artboards,
+    /// (`encode::drawn_bounds`), by the object they were made from, and of those that hold brushed strokes: kept for a pass over artboards,
     /// let go when a frame ends.
     pub(crate) pass_bounds: PtrMap<usize, (Arc<Node>, Option<Rect>)>,
     /// The painted objects' bounds in a layer's evaluated Pathfinder and geometry art, by the
@@ -510,7 +510,8 @@ mod text_geom;
 mod threads;
 
 pub use bounds::{
-    drawn_bounds, drawn_bounds_with, drawn_outline, drawn_outlines, effect_bounds, painted_bounds, painted_bounds_with, rasterize_stage,
+    drawn_bounds, drawn_bounds_with, drawn_outline, drawn_outlines, effect_bounds, painted_bounds, painted_bounds_with, painted_extent,
+    painted_extent_with, rasterize_stage,
 };
 pub use frame::FrameStats;
 use frame::{

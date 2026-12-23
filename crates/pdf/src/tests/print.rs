@@ -653,6 +653,51 @@ fn a_brushed_paths_brush_art_keeps_its_artboard_printed_and_framed() {
     assert!(preview(&d, &settings(json!({"skipBlank": true}))).is_err());
 }
 
+/// A star with a 1 pt stroke painted by an Art brush 4 pt tall, whose points turn by 144°: brush art
+/// runs to a point about 6 pt past each. The page is the size of that art, not of the room left for
+/// art along corners, and an artboard that only the room reaches is blank.
+#[test]
+fn a_brushed_star_prints_at_the_size_of_its_art() {
+    use vectorcraft_brush::{ArtBrush, ArtScale, Brush, BrushKind};
+
+    let points: Vec<_> = (0..10)
+        .map(|i| {
+            let (sin, cos) = (f64::from(i) * 36.0 - 90.0).to_radians().sin_cos();
+            let r = if i % 2 == 0 { 100.0 } else { 38.2 };
+            craft_geom::Point::new(230.0 + r * cos, 150.0 + r * sin)
+        })
+        .collect();
+    let mut ap = Appearance::basic(Paint::None, rgb(1.0, 0.0, 0.0), 1.0);
+    ap.stroke_mut().unwrap().brush = Some("Bar".into());
+    let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&points, true));
+    let star = Node::path(vectorcraft_doc::NodeId(0), path, ap);
+    let plain = star.geometric_bounds().unwrap();
+    let art = Appearance::basic(rgb(0.0, 0.0, 0.0), Paint::None, 0.0);
+    let art = Node::path(vectorcraft_doc::NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 4.0)), art);
+    let brush = Brush { name: "Bar".into(), kind: BrushKind::Art(ArtBrush { art, scale: ArtScale::Stretch, ..Default::default() }) };
+    for what in ["path", "group", "symbol instance"] {
+        let mut d = doc(100.0, 100.0, &[]);
+        vectorcraft_brush::store(&mut d, std::slice::from_ref(&brush));
+        let mut n = match what {
+            "path" => star.clone(),
+            "group" => Node::group(vectorcraft_doc::NodeId(0), vec![Arc::new(star.clone())]),
+            _ => {
+                d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Star".into(), art: Arc::new(star.clone()) });
+                Node::new(vectorcraft_doc::NodeId(0), NodeKind::SymbolInstance { symbol: "Star".into(), xf: craft_geom::Affine::IDENTITY })
+            }
+        };
+        n.id = d.alloc_id();
+        let layer = d.default_layer().unwrap();
+        d.insert(Some(layer), 0, n).unwrap();
+        let t = preview(&d, &settings(json!({"artboards": "ignore"}))).unwrap().sheets[0].trim;
+        let (w, h) = (t[2] - t[0], t[3] - t[1]);
+        assert!(w > plain.width() + 6.0 && h > plain.height() + 4.0, "{what}: the points are on the page: {t:?}");
+        assert!(w < plain.width() + 20.0 && h < plain.height() + 20.0, "{what}: the page is close to the art: {t:?}");
+        // The star starts 35 pt to the right of the artboard.
+        assert!(preview(&d, &settings(json!({"skipBlank": true}))).is_err(), "{what}: the artboard is blank");
+    }
+}
+
 #[test]
 fn symbol_art_effects_print_where_they_draw() {
     // A red square and the symbol's blue square, each moved 100 pt right by a Transform effect,

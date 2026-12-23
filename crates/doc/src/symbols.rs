@@ -11,7 +11,10 @@ use craft_geom::{Affine, Point, Rect};
 use crate::image_quad::max_stretch;
 use crate::pattern::{MIN_GRID_PITCH, MaskScope};
 use crate::symbol_nine_slice::transformed;
-use crate::{AppearanceItem, Document, MAX_SYMBOL_NODES, NineSliceMap, Node, NodeKind, RepeatKind, SYMBOL_HALF, Symbol, brush_room};
+use crate::{
+    AppearanceItem, Document, MAX_SYMBOL_NODES, NineSliceMap, Node, NodeKind, RepeatKind, SYMBOL_HALF, Symbol,
+    brush_room::{self, Reshaping},
+};
 
 /// The box a symbol instance is measured by when its symbol's art has no box
 /// ([`SymbolBoxes::art`]), and in [`Node::geometric_bounds`]: the 20 × 20 square around the origin
@@ -891,7 +894,12 @@ impl<'a> SymbolBoxes<'a> {
                 };
                 let shown = match self.groups_shown(art, inst, name) {
                     Some(groups) if groups.is_empty() => None,
-                    Some(groups) => measure(groups).map(|b| ArtBox { frame: whole.frame, ..b }),
+                    // The groups are measured without what is around them in the art.
+                    Some(groups) => measure(groups).map(|b| ArtBox {
+                        frame: whole.frame,
+                        brush_tip: if b.brush.is_some() { Reshaping::within(art).tip(b.brush_tip) } else { b.brush_tip },
+                        ..b
+                    }),
                     None => Some(self.shown_art_estimate(inst, name, art, whole)),
                 };
                 self.shown_groups.borrow_mut().insert(key, shown);
@@ -1395,8 +1403,9 @@ impl<'a> SymbolBoxes<'a> {
     /// instance placed with `xf`, for a symbol whose art has any. 9-slice guides stretch each part of
     /// the art by its own amount, which can turn even a straight path as sharply as any where it
     /// crosses a guide. An instance around this one can stretch it too, so that holds whatever `xf` is.
-    pub fn placed_brush_tip(&self, name: &str, tip: f64, xf: Affine) -> f64 {
-        if self.doc.symbol_nine_slice(name).is_some() { brush_room::most() } else { brush_room::placed_tip(tip, xf) }
+    /// The effects of the instance `inst` can add corners once the art is placed ([`Reshaping`]).
+    pub fn placed_brush_tip(&self, inst: &Node, name: &str, tip: f64, xf: Affine) -> f64 {
+        if self.doc.symbol_nine_slice(name).is_some() { brush_room::most() } else { Reshaping::of(inst).tip(brush_room::placed_tip(tip, xf)) }
     }
 
     /// The width `measure` gives for the symbol named `name`, measured once for these boxes for each
@@ -1414,16 +1423,19 @@ impl<'a> SymbolBoxes<'a> {
     /// How far the visual box of instance `inst` of the symbol named `name` grows in boxes made by
     /// [`Self::with_brush_art`]: the [`crate::brush_room::room`] of the widest brushed stroke it
     /// draws ([`Self::instance_brush_width`]) at the corners those strokes turn at
-    /// ([`Self::instance_brush_tip`]) once placed with `xf`.
+    /// ([`Self::instance_brush_tip`]) once placed with `xf` and reshaped by what `around` says the
+    /// objects around the instance do to them.
     /// This matches the renderer's cull bounds padding for a brushed path (`brush_fx::cull_bounds`
     /// in vectorcraft-render). Returns 0 in other boxes, while symbol art is measured, and when
     /// the art has no brushed stroke.
-    pub(crate) fn scaled_brush_pad(&self, inst: &Node, name: &str, xf: Affine) -> f64 {
+    pub(crate) fn scaled_brush_pad(&self, inst: &Node, name: &str, xf: Affine, around: impl FnOnce() -> Reshaping) -> f64 {
         if !self.brush_art.get() {
             return 0.0;
         }
-        self.instance_brush_width(inst, name)
-            .map_or(0.0, |w| brush_room::room(w, self.placed_brush_tip(name, self.instance_brush_tip(inst, name), xf)))
+        self.instance_brush_width(inst, name).map_or(0.0, |w| {
+            let placed = self.placed_brush_tip(inst, name, self.instance_brush_tip(inst, name), xf);
+            brush_room::room(w, around().tip(placed))
+        })
     }
 
     /// Can the art of the symbol named `name` be placed and walked ([`Self::depth`])? It may still
@@ -2005,13 +2017,12 @@ pub(crate) fn without_hidden_members(n: &Node, painted: bool) -> Option<Node> {
 
 /// [`ArtBox::brush`] of `art`: the widest stroke of the objects in it with a visible brushed
 /// stroke, their type paths' included, and of the brushed strokes its instances draw
-/// ([`SymbolBoxes::instance_brush_width`]), and [`ArtBox::brush_tip`] of those strokes. `None` and 1
-/// when nothing in it has one.
+/// ([`SymbolBoxes::instance_brush_width`]), and [`ArtBox::brush_tip`] of those strokes, reshaped by
+/// the groups, layers and live objects around them ([`Reshaping`]). `None` and 1 when nothing in it
+/// has one.
 fn widest_brush(art: &Node, symbols: &SymbolBoxes) -> (Option<f64>, f64) {
-    let mut brush: Option<f64> = None;
-    let mut tip: f64 = 1.0;
-    art.walk(&mut |n| {
-        tip = tip.max(brush_room::tip(n));
+    fn add(n: &Node, symbols: &SymbolBoxes, around: Reshaping, widest: &mut (Option<f64>, f64)) {
+        let (brush, tip) = &mut *widest;
         let type_path = match &n.kind {
             NodeKind::Text(t) if n.extras().perspective.is_none() => t.type_path_appearance(),
             _ => None,
@@ -2019,17 +2030,24 @@ fn widest_brush(art: &Node, symbols: &SymbolBoxes) -> (Option<f64>, f64) {
         for ap in std::iter::once(&*n.appearance).chain(type_path) {
             let strokes = || ap.items.iter().filter_map(|i| if let AppearanceItem::Stroke(s) = i { Some(s) } else { None });
             if strokes().any(|s| s.visible && s.brush.is_some()) {
-                brush = Some(strokes().fold(brush.unwrap_or(0.0), |w, s| w.max(brush_room::art_width(s))));
+                *brush = Some(strokes().fold(brush.unwrap_or(0.0), |w, s| w.max(brush_room::art_width(s))));
+                *tip = tip.max(around.tip(brush_room::tip(n)));
             }
         }
         if let NodeKind::SymbolInstance { symbol, xf } = &n.kind
             && let Some(w) = symbols.instance_brush_width(n, symbol)
         {
-            brush = Some(brush.map_or(w, |b| b.max(w)));
-            tip = tip.max(symbols.placed_brush_tip(symbol, symbols.instance_brush_tip(n, symbol), *xf));
+            *brush = Some(brush.map_or(w, |b| b.max(w)));
+            *tip = tip.max(around.tip(symbols.placed_brush_tip(n, symbol, symbols.instance_brush_tip(n, symbol), *xf)));
         }
-    });
-    (brush, tip)
+        if let Some(members) = n.children() {
+            let around = around.max(Reshaping::of(n));
+            members.iter().for_each(|c| add(c, symbols, around, widest));
+        }
+    }
+    let mut widest = (None, 1.0);
+    add(art, symbols, Reshaping::Keeps, &mut widest);
+    widest
 }
 
 /// Measures symbol art `art`, with the instances in it measured by `symbols`: its art box and the
@@ -4018,6 +4036,48 @@ mod tests {
             assert!((pad(n) - straight * 2f64.sqrt()).abs() < 1e-6, "{name}: {}", pad(n));
         }
         assert!(pad(&squeezed) > pad(&shown) * 1.5, "squeezed: {}", pad(&squeezed));
+    }
+
+    /// Zig Zag on an instance of a straight brushed line, or on a group around the line in the symbol,
+    /// gives the line corners of any turn, and so does an envelope. The room is the one for the
+    /// sharpest of them, and a shadow leaves it as it was.
+    #[test]
+    fn effects_around_a_straight_brushed_line_give_its_corners_room() {
+        let mut d = Document::new(200.0, 200.0);
+        let mut ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+        ap.stroke_mut().unwrap().brush = Some("Bar".into());
+        let line = Node::path(d.alloc_id(), shapes::line((0.0, 0.0).into(), (100.0, 0.0).into()), ap);
+        let with = |mut n: Node, id: &str| {
+            n.appearance.effects.push(crate::Effect { id: id.into(), params: Default::default(), visible: true });
+            n
+        };
+        symbol(&mut d, "Line", vec![line.clone()]);
+        let zigzag = with(Node::group(d.alloc_id(), vec![Arc::new(line.clone())]), "distort.zigZag");
+        symbol(&mut d, "Zig Zag group", vec![zigzag, line.clone()]);
+        let envelope = NodeKind::Envelope {
+            content: vec![Arc::new(line.clone())],
+            kind: Box::new(crate::live::EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+            frame: Box::new(Affine::IDENTITY),
+            options: Default::default(),
+            fidelity: 0.0,
+            editing: false,
+        };
+        let envelope = Node::new(d.alloc_id(), envelope);
+        symbol(&mut d, "Envelope", vec![envelope, line]);
+        let plain = instance(&mut d, "Line", Affine::IDENTITY);
+        let cases = [
+            ("plain", plain.clone(), false),
+            ("shadow", with(plain.clone(), "stylize.dropShadow"), false),
+            ("Zig Zag on the instance", with(plain, "distort.zigZag"), true),
+            ("Zig Zag in the symbol", instance(&mut d, "Zig Zag group", Affine::IDENTITY), true),
+            ("an envelope in the symbol", instance(&mut d, "Envelope", Affine::IDENTITY), true),
+        ];
+        let (boxes, with_art) = (d.symbol_boxes(), d.symbol_boxes().with_brush_art());
+        for (name, n, corners) in cases {
+            let pad = n.visual_bounds_with(&boxes).unwrap().x0 - n.visual_bounds_with(&with_art).unwrap().x0;
+            let want = brush_room::room(1.0, if corners { brush_room::most() } else { 1.0 });
+            assert!((pad - want).abs() < 1e-6, "{name}: {pad}, expected {want}");
+        }
     }
 
     #[test]

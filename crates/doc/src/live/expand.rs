@@ -6,6 +6,7 @@ use super::warp::map_nonlinear;
 use super::{
     Affine, Appearance, AppearanceItem, Arc, Color, FillLayer, ImageObject, Node, NodeId, NodeKind, Paint, PathData, Point, Rect, SubPath, Vec2,
 };
+use crate::brush_room::Reshaping;
 use crate::pattern::MaskScope;
 
 /// Optional hook that converts nodes the pure evaluation can't map (text) to outlines.
@@ -1141,6 +1142,11 @@ fn subtree_has_drawn_live(n: &Node) -> bool {
 /// by [`crate::SymbolBoxes::without_art_strokes`], the outsets in the art do not count, and the pad
 /// does. Unpainted Repeater boundary subtrees are excluded.
 pub(crate) fn max_outset(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxes>) -> f64 {
+    max_outset_in(nodes, symbols, Reshaping::Keeps)
+}
+
+/// [`max_outset`] of the contents of an object that does `around` to the corners of brushed art.
+pub(crate) fn max_outset_in(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxes>, around: Reshaping) -> f64 {
     let mut o = 0.0f64;
     for n in nodes {
         n.walk_art(&mut |c| {
@@ -1161,7 +1167,7 @@ pub(crate) fn max_outset(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxe
                 } else {
                     0.0
                 };
-                o = o.max(reach + s.scaled_brush_pad(c, symbol, *xf));
+                o = o.max(reach + s.scaled_brush_pad(c, symbol, *xf, || around.max(Reshaping::within(n))));
             }
         });
     }

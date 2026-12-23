@@ -86,16 +86,64 @@ fn outline_tip(n: &Node) -> f64 {
 
 /// `tip` of an outline once the visible effects of `a` have reshaped it.
 fn reshaped(tip: f64, a: &Appearance) -> f64 {
-    let effects = a.effects.iter().chain(a.items.iter().flat_map(AppearanceItem::effects));
-    let after = |tip: f64, e: &Effect| match e.id.as_str() {
-        // It only takes corners away.
-        "stylize.roundCorners" => tip,
-        // They sharpen the corners there are, and make none.
-        "distort.transform" | "distort.freeDistort" => sharpened(tip),
-        id if overprint::reshapes_only(id) || id.starts_with("plugin.") || id.starts_with("pathfinder.") => most(),
-        _ => tip,
-    };
-    effects.filter(|e| e.visible).fold(tip, after)
+    Reshaping::by(a).tip(tip)
+}
+
+/// What the objects around a path do to its corners.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Reshaping {
+    /// They leave them as they are, or only take corners away.
+    #[default]
+    Keeps,
+    /// They sharpen the corners there are, and make none.
+    Sharpens,
+    /// They can make corners of any turn.
+    Makes,
+}
+
+impl Reshaping {
+    /// What `n` does to the corners of the art in it: with its visible effects, as an envelope, blend or
+    /// distorted Repeater, or by drawing it in perspective.
+    pub fn of(n: &Node) -> Self {
+        match &n.kind {
+            NodeKind::Envelope { .. } | NodeKind::Blend { .. } => Self::Makes,
+            NodeKind::Repeat(r) if r.distorted() => Self::Makes,
+            _ if n.projection().is_some() => Self::Sharpens.max(Self::by(&n.appearance)),
+            _ => Self::by(&n.appearance),
+        }
+    }
+
+    /// The most that `n`, or an object in it that holds art, does to the corners of that art.
+    pub fn within(n: &Node) -> Self {
+        let mut most = Self::Keeps;
+        n.walk(&mut |c| {
+            if c.children().is_some() || matches!(c.kind, NodeKind::SymbolInstance { .. }) {
+                most = most.max(Self::of(c));
+            }
+        });
+        most
+    }
+
+    /// What the visible effects of `a` do.
+    fn by(a: &Appearance) -> Self {
+        let effects = a.effects.iter().chain(a.items.iter().flat_map(AppearanceItem::effects));
+        let does = |e: &Effect| match e.id.as_str() {
+            "stylize.roundCorners" => Self::Keeps,
+            "distort.transform" | "distort.freeDistort" => Self::Sharpens,
+            id if overprint::reshapes_only(id) || id.starts_with("plugin.") || id.starts_with("pathfinder.") => Self::Makes,
+            _ => Self::Keeps,
+        };
+        effects.filter(|e| e.visible).map(does).max().unwrap_or_default()
+    }
+
+    /// [`tip`] of brushed art inside, given what it is without this.
+    pub fn tip(self, tip: f64) -> f64 {
+        match self {
+            Self::Keeps => tip,
+            Self::Sharpens => sharpened(tip),
+            Self::Makes => most(),
+        }
+    }
 }
 
 /// [`tip`] of `path`. The anchor a closed subpath starts at doesn't count: brush art starts and

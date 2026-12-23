@@ -1289,7 +1289,7 @@ impl Writer<'_> {
             // holds its effects too.
             let points = symbols.instance_brush_width(n, &s.name).map_or(0.0, |w| {
                 let tip = symbols.instance_brush_tip(n, &s.name);
-                let placed = symbols.placed_brush_tip(&s.name, tip, *xf);
+                let placed = symbols.placed_brush_tip(n, &s.name, tip, *xf);
                 if placed > tip { brush_room::room(w, placed) } else { 0.0 }
             });
             inner = inner.max(art + points);

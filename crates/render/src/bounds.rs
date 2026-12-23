@@ -15,10 +15,25 @@ pub fn painted_bounds_with(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     brush_fx::cull_bounds(symbols, n)
 }
 
+/// The bounds an image of everything `n` paints needs: [`painted_bounds`], with the brush art measured as
+/// it is drawn where those leave room for it.
+pub fn painted_extent(doc: &Document, n: &Node) -> Option<Rect> {
+    painted_extent_with(&doc.symbol_boxes(), n)
+}
+
+/// [`painted_extent`] with symbol instances measured by their art in `symbols`.
+pub fn painted_extent_with(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    if brush_fx::holds_brushed(symbols, n) {
+        craft_geom::union_opt(effect_bounds(symbols, n), drawn_bounds_with(symbols, n))
+    } else {
+        painted_bounds_with(symbols, n)
+    }
+}
+
 /// [`painted_bounds`] of `n` without the room it leaves for brush art past the brushed strokes of
 /// `n` and of a symbol instance's art (the brush art of the objects in a blend, envelope or repeat
-/// still counts). A group or layer without effects of its own that does not clip is measured by
-/// its members, leaving out the transparent source art of a Shaper group as
+/// still counts, as far as it is drawn). A group or layer without effects of its own that does not
+/// clip is measured by its members, leaving out the transparent source art of a Shaper group as
 /// [`Node::visual_bounds_with`] does; one with a Pathfinder effect is measured by its members, and
 /// also by the effect's painted result pieces, which can draw past them. A clipping layer with a Pathfinder
 /// effect is measured by the region its clip shows and by the result's objects that paint past
@@ -93,18 +108,35 @@ pub(crate) fn effect_bounds_with(
             })
         }
         _ => match (renderer, held) {
-            // Viewport bounds include unpainted Pathfinder pieces and can leave room for brush
-            // art. External art can contain Pathfinder results even when the instance or placed
-            // document does not. Reuse viewport bounds only without those dependencies, or for
-            // an object's own 3D art.
-            (Some(r), Some(a))
-                if brush_fx::pad(symbols, a) == 0.0
-                    && ((!crate::node_checks::holds_pathfinder(n)
+            (Some(r), Some(a)) => {
+                // Bounds that measured brush art are kept for the pass, as measuring makes it. The key, odd
+                // where an address is even, sets them apart from those kept for the object without its
+                // hidden members.
+                let key = Arc::as_ptr(a) as usize | 1;
+                if let Some((node, b)) = r.pass_bounds.get(&key)
+                    && Arc::ptr_eq(node, a)
+                {
+                    return *b;
+                }
+                // Viewport bounds include unpainted Pathfinder pieces and leave room for brush
+                // art. External art can contain Pathfinder results even when the instance or placed
+                // document does not. Reuse viewport bounds only without those dependencies, or for
+                // an object's own 3D art.
+                let brushed = brush_fx::holds_brushed(symbols, a);
+                let three_d = crate::node_checks::measures_three_d(n) && brush_fx::pad(symbols, a) == 0.0;
+                if three_d
+                    || (!brushed
+                        && !crate::node_checks::holds_pathfinder(n)
                         && !crate::node_checks::holds_instance(n)
                         && !crate::node_checks::holds_placed_document(n))
-                        || crate::node_checks::measures_three_d(n)) =>
-            {
-                r.bounds_of(symbols, a)
+                {
+                    return r.bounds_of(symbols, a);
+                }
+                let b = fx::effect_cull_bounds(symbols, n);
+                if brushed {
+                    r.pass_bounds.insert(key, (a.clone(), b));
+                }
+                b
             }
             _ => fx::effect_cull_bounds(symbols, n),
         },
