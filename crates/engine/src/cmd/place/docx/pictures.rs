@@ -9,7 +9,8 @@
 //! - `mc:AlternateContent` holds one drawing in several forms (ECMA-376 Part 3): the first form with
 //!   a picture that can be read is the one placed.
 //! - PNG, JPEG, GIF, WebP, BMP, TIFF and the other raster files whose header gives their size are
-//!   read, and EMF, WMF and PICT pictures as vector art.
+//!   read, and EMF, WMF and PICT pictures as vector art. A part's bytes tell its format, not its
+//!   name.
 //!
 //! A part is read once however many pictures show it. A picture counts towards [`Limits`], and a
 //! picture past them, in another format, in a damaged or missing part, or inside a shape, a
@@ -196,8 +197,9 @@ impl<'a> Drawings<'a> {
             return holds_picture(n).then_some(Err(LeftOut::Group));
         };
         let style = shape.attr("style").unwrap_or_default();
-        let property =
-            |name: &str| style.split(';').filter_map(|p| p.split_once(':')).find_map(|(k, v)| k.trim().eq_ignore_ascii_case(name).then_some(v.trim()));
+        let property = |name: &str| {
+            style.split(';').filter_map(|p| p.split_once(':')).find_map(|(k, v)| k.trim().eq_ignore_ascii_case(name).then_some(v.trim()))
+        };
         if property("visibility").is_some_and(|v| v.eq_ignore_ascii_case("hidden")) {
             return None;
         }
@@ -304,7 +306,8 @@ impl<'a> Drawings<'a> {
         self.spend(size as u64)?;
         // A part that unpacks to more than the size it gives is damaged, and isn't unpacked further.
         let bytes = zip.read(name, size).ok().flatten().ok_or(LeftOut::Unreadable)?;
-        let format = fileio::detect(name, &bytes).ok_or(LeftOut::Format)?;
+        // The bytes alone tell the format: a part's name can say anything.
+        let format = fileio::detect("", &bytes).ok_or(LeftOut::Format)?;
         // The placed picture's name, kept as short as a font's.
         let file = font_name(&fileio::file_name(name));
         if matches!(format.id, "emf" | "wmf" | "pict") {
@@ -322,7 +325,8 @@ impl<'a> Drawings<'a> {
         // Each copy of the art has the file's clipping path.
         let copy = clip.as_ref().map_or(0, |path| (path.anchor_count() as u64).saturating_mul(size_of::<Anchor>() as u64));
         // The orientations `raster_image` applies.
-        let orientation = matches!(format.id, "png" | "jpg" | "gif" | "webp" | "tiff").then(|| vectorcraft_doc::cmyk::exif_orientation(&bytes)).flatten();
+        let orientation =
+            matches!(format.id, "png" | "jpg" | "gif" | "webp" | "tiff").then(|| vectorcraft_doc::cmyk::exif_orientation(&bytes)).flatten();
         let stored = orientation.map_or(Affine::IDENTITY, |o| unturned(o.to_exif(), natural.width(), natural.height()));
         source(file, format, Art::Image(img, clip), natural, stored, copy)
     }
@@ -332,7 +336,13 @@ impl<'a> Drawings<'a> {
         if self.no_metafiles {
             return Err(LeftOut::Limit);
         }
-        let read = fileio::load_with(&name, bytes, &fileio::LoadOptions::default()).map_err(|_| LeftOut::Unreadable)?;
+        // Only this format's reader is used. Others, such as that of SVG, can read files outside the
+        // package.
+        let file = format!("picture.{}", format.id);
+        if fileio::detect(&file, bytes).is_none_or(|f| f.id != format.id) {
+            return Err(LeftOut::Format);
+        }
+        let read = fileio::load_with(&file, bytes, &fileio::LoadOptions::default()).map_err(|_| LeftOut::Unreadable)?;
         let mut doc = read.doc;
         let frame = doc.artboards.first().map(|a| a.rect).ok_or(LeftOut::Unreadable)?;
         let layers = std::mem::take(&mut doc.layers);
@@ -379,14 +389,7 @@ impl<'a> Drawings<'a> {
 }
 
 /// The art of the file `name`, whose natural box is `natural`.
-fn source(
-    name: String,
-    format: &'static fileio::Format,
-    art: Art,
-    natural: Rect,
-    stored: Affine,
-    copy: u64,
-) -> std::result::Result<Source, LeftOut> {
+fn source(name: String, format: &'static fileio::Format, art: Art, natural: Rect, stored: Affine, copy: u64) -> std::result::Result<Source, LeftOut> {
     if ![natural.width(), natural.height()].iter().all(|v| v.is_finite() && *v > 0.0) {
         return Err(LeftOut::Unreadable);
     }
@@ -630,7 +633,10 @@ mod tests {
         assert_eq!((emu(&ext("wide"), "cx"), emu(&ext("1"), "cy")), (None, None));
         assert_eq!((percentage("25000"), percentage("25%"), percentage("-50000")), (Some(0.25), Some(0.25), Some(-0.5)));
         assert_eq!((percentage("1e999"), percentage("")), (None, None));
-        assert_eq!((vml_length("96px"), vml_length("96"), vml_length("1.5in"), vml_length("10pt")), (Some(72.0), Some(72.0), Some(108.0), Some(10.0)));
+        assert_eq!(
+            (vml_length("96px"), vml_length("96"), vml_length("1.5in"), vml_length("10pt")),
+            (Some(72.0), Some(72.0), Some(108.0), Some(10.0))
+        );
         assert_eq!((vml_length("auto"), vml_length("2em")), (None, None));
         assert_eq!((vml_fraction("16384f"), vml_fraction(".25"), vml_fraction("25%"), vml_fraction("f")), (Some(0.25), Some(0.25), Some(0.25), None));
     }

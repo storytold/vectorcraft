@@ -18,8 +18,11 @@ const TRANSITIONAL: [&str; 3] = [
     "http://schemas.openxmlformats.org/drawingml/2006/",
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
 ];
-const STRICT: [&str; 3] =
-    ["http://purl.oclc.org/ooxml/wordprocessingml/main", "http://purl.oclc.org/ooxml/drawingml/", "http://purl.oclc.org/ooxml/officeDocument/relationships"];
+const STRICT: [&str; 3] = [
+    "http://purl.oclc.org/ooxml/wordprocessingml/main",
+    "http://purl.oclc.org/ooxml/drawingml/",
+    "http://purl.oclc.org/ooxml/officeDocument/relationships",
+];
 
 /// The main part of a Word document with `body` inside `w:body`.
 fn main_part(body: &str) -> String {
@@ -176,11 +179,8 @@ fn an_anchored_picture_goes_where_its_anchor_is() {
     let mut s = session();
     let anchored = frame("anchor", &pic("rId1", (50, 50), "", ""), (50, 50));
     let underlined = |inside: &str| run(&format!(r#"<w:rPr><w:u w:val="single"/></w:rPr>{inside}"#));
-    let body = [
-        paragraph(&words("First")),
-        paragraph(&[underlined("<w:t>Sec</w:t>"), underlined(&anchored), underlined("<w:t>ond</w:t>")].concat()),
-    ]
-    .concat();
+    let body = [paragraph(&words("First")), paragraph(&[underlined("<w:t>Sec</w:t>"), underlined(&anchored), underlined("<w:t>ond</w:t>")].concat())]
+        .concat();
     let (t, warnings) = place(&mut s, &with_picture(&body));
     assert_eq!(t.plain_text(), format!("First\nSec{ART}ond"));
     assert_eq!(warnings, Vec::<String>::new());
@@ -233,8 +233,7 @@ fn a_photo_is_not_turned_by_its_camera_orientation() {
     let tiff = [&b"II*\0\x08\0\0\0\x01\0"[..], &[0x12, 0x01, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0], &[0; 4]].concat();
     let chunk = [&b"eXIf"[..], &tiff].concat();
     let plain = png(20, 10, RED);
-    let photo =
-        [&plain[..33], &(tiff.len() as u32).to_be_bytes(), &chunk, &crc32fast::hash(&chunk).to_be_bytes(), &plain[33..]].concat();
+    let photo = [&plain[..33], &(tiff.len() as u32).to_be_bytes(), &chunk, &crc32fast::hash(&chunk).to_be_bytes(), &plain[33..]].concat();
     assert!(vectorcraft_doc::cmyk::exif_orientation(&photo).is_some());
     let mut s = session();
     let body = paragraph(&run(&inline("rId1", (60, 30))));
@@ -334,7 +333,8 @@ fn text_typed_after_a_picture_does_not_take_its_leading() {
 #[test]
 fn a_vml_picture_is_placed() {
     let mut s = session();
-    let shape = r#"<w:pict><v:shape style="position:absolute;width:1in;height:48px"><v:imagedata r:id="rId1" cropright="32768f"/></v:shape></w:pict>"#;
+    let shape =
+        r#"<w:pict><v:shape style="position:absolute;width:1in;height:48px"><v:imagedata r:id="rId1" cropright="32768f"/></v:shape></w:pict>"#;
     let (t, warnings) = place(&mut s, &with_picture(&paragraph(&[words("Seal "), run(shape)].concat())));
     assert_eq!(t.plain_text(), format!("Seal {ART}"));
     assert_eq!(warnings, Vec::<String>::new());
@@ -362,8 +362,13 @@ fn pictures_that_cant_be_read_are_left_out() {
     let mut s = session();
     let ids = ["rIdNone", "rIdGone", "rIdUp", "rIdBad", "rIdZip"];
     let runs: String = ids.iter().map(|id| run(&inline(id, (40, 40)))).collect();
-    let rels =
-        [("rIdGone", "media/gone.png"), ("rIdUp", "../../../logo.png"), ("rIdBad", "media/bad.png"), ("rIdZip", "media/image1.emz"), ("rId1", "ok.png")];
+    let rels = [
+        ("rIdGone", "media/gone.png"),
+        ("rIdUp", "../../../logo.png"),
+        ("rIdBad", "media/bad.png"),
+        ("rIdZip", "media/image1.emz"),
+        ("rId1", "ok.png"),
+    ];
     let red = png(20, 10, RED);
     let media: [(&str, &[u8]); 3] =
         [("word/media/bad.png", b"\x89PNG\r\n\x1a\nnot a header"), ("word/media/image1.emz", b"\x1f\x8b\x08packed"), ("word/ok.png", &red)];
@@ -377,6 +382,27 @@ fn pictures_that_cant_be_read_are_left_out() {
             "4 pictures in the Word document were left out: missing from the document or damaged",
         ]
     );
+}
+
+/// The bytes of a picture's part tell its format. A part named as a metafile isn't read in another
+/// format, such as SVG, which can show files outside the document. The name of the first one also
+/// ends in `.svg` where a long name is cut.
+#[test]
+fn a_part_that_is_only_named_a_metafile_is_left_out() {
+    let mut s = session();
+    // The comment is longer than the start of a file that is searched for an `svg` element.
+    let comment = " ".repeat(5000);
+    let svg =
+        format!(r#"<!--{comment}--><svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"><rect width="20" height="10" fill="red"/></svg>"#);
+    let long = format!("{}.svg.wmf", "a".repeat(252));
+    let body = paragraph(&[words("Text"), run(&inline("rId1", (40, 20))), run(&inline("rId2", (40, 20)))].concat());
+    let rels = [("rId1", long.as_str()), ("rId2", "image.emf")];
+    let part = format!("word/{long}");
+    let media = [(part.as_str(), svg.as_bytes()), ("word/image.emf", svg.as_bytes())];
+    let (t, warnings) = place(&mut s, &package(&main_part(&body), &rels, &media));
+    assert_eq!(t.plain_text(), "Text");
+    assert_eq!(warnings, ["2 pictures in the Word document were left out: in a format that isn't placed from a Word document"]);
+    assert_eq!(picture_symbols(&s), 0);
 }
 
 /// A picture inside a group or a drawing canvas is left out with a warning. A shape without a
@@ -437,7 +463,7 @@ fn a_picture_has_room_in_the_frame() {
     assert!(second - first >= 100.0, "the line above is at {first}, the picture's at {second}");
     assert_size(layout.inlines[0].bounds, (200.0, 100.0));
 
-    for (size, indent) in [((2000, 1000), ""), ((1000, 2000), ""), ((400, 400), r#"<w:pPr><w:ind w:left="4000"/></w:pPr>"#)] {
+    for (size, indent) in [((2000, 1000), ""), ((1000, 2000), ""), ((400, 400), r#"<w:pPr><w:ind w:left="8000"/></w:pPr>"#)] {
         let body = format!("<w:p>{indent}{}</w:p>", run(&inline("rId1", size)));
         let (t, warnings) = place(&mut s, &with_picture(&body));
         assert_eq!(warnings, Vec::<String>::new());
@@ -478,6 +504,21 @@ fn a_picture_is_clear_of_a_lowered_one_above_it() {
     let [(first, baseline), (second, _)] = drawn(&t)[..] else { panic!("both pictures aren't drawn") };
     assert_near(first.y1 - baseline, 20.0);
     assert!(second.y0 >= first.y1 - 0.01, "{first:?} {second:?}");
+}
+
+/// A picture's line leaves more room below a line with a subscript than below the same line without
+/// one.
+#[test]
+fn a_picture_is_clear_of_a_subscript_above_it() {
+    let leading = |script: &str| {
+        let above = run(&format!(r#"<w:rPr>{script}<w:sz w:val="120"/></w:rPr><w:t>g</w:t>"#));
+        let body = [paragraph(&above), paragraph(&run(&inline("rId1", (72, 72))))].concat();
+        let (t, _) = place(&mut session(), &with_picture(&body));
+        let picture = t.runs.iter().find(|r| r.inline.is_some()).unwrap();
+        picture.style.leading.unwrap()
+    };
+    let (plain, lowered) = (leading(""), leading(r#"<w:vertAlign w:val="subscript"/>"#));
+    assert!(lowered > plain + 1.0, "{lowered} is not more than {plain}");
 }
 
 /// A picture in a table cell comes after the tab between the cells.

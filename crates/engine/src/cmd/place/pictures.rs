@@ -15,9 +15,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use vectorcraft_doc::text::{INLINE_MAX_SCALE, LEADING};
-use vectorcraft_doc::{CharStyle, InlineArt, ParaStyle, Symbol, TextRun};
+use vectorcraft_doc::{CharStyle, DocSetup, InlineArt, ParaStyle, Symbol, TextRun};
 
 use super::{Affine, Document, Loaded, Node, NodeKind, Rect, Result, build, clip_path, placed};
+use crate::cmd::docsetup::position_in;
 use crate::cmd::unique_name_from;
 
 /// The base name of the symbols pictures are kept in.
@@ -87,7 +88,7 @@ impl Pictures {
             names.push(name);
         }
         let bounds = d.inline_art_bounds_for(names.iter().map(String::as_str));
-        let descents = descents(runs);
+        let descents = descents(runs, &d.setup);
         let (mut shown, mut para) = (self.shown.into_iter(), 0);
         for run in runs {
             let Some(inline) = &mut run.inline else {
@@ -108,15 +109,17 @@ impl Pictures {
     }
 }
 
-/// How far the characters and pictures of each paragraph of `runs` reach below the baseline at most.
-fn descents(runs: &[TextRun]) -> Vec<f64> {
+/// How far the characters and pictures of each paragraph of `runs` reach below the baseline at most,
+/// subscripts in the proportions of `setup`.
+fn descents(runs: &[TextRun], setup: &DocSetup) -> Vec<f64> {
     let mut faces: HashMap<(&str, &str), f64> = HashMap::new();
     let (mut descents, mut para) = (vec![0.0_f64], 0);
     for run in runs {
         let style = &run.style;
         let per_em = *faces.entry((&style.font_family, &style.font_style)).or_insert_with(|| descent_per_em(style));
         let lowered = run.inline.as_ref().map_or(0.0, |art| -art.baseline_shift);
-        let descent = (per_em * style.size + (-style.baseline_shift).max(0.0)).max(lowered);
+        let (scale, shift) = position_in(setup, style.position).scale_shift(style.size);
+        let descent = (per_em * style.size).max(per_em * style.size * scale - style.baseline_shift - shift).max(lowered);
         for (i, text) in run.text.split('\n').enumerate() {
             if i > 0 {
                 para += 1;
