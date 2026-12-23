@@ -137,7 +137,36 @@ fn light_black_ink_does_not_turn_solid() {
         let mut out = src.clone();
         fx(id, json!({})).apply(&mut out, w, h, &plate);
         assert_eq!([20, 58].map(|x| tone(&out, w, x)), [255, 178], "{id}");
+        // The other plate of a pale tint beside art in black ink alone.
+        let mut out = image(w, h, |x, _| grey(if x < 44 { 229 } else { 255 }));
+        fx(id, json!({})).apply(&mut out, w, h, &PixelSpace { channels: Channels::CmyPlane, ..space(w, h) });
+        assert_eq!([20, 58].map(|x| tone(&out, w, x)), [229, 255], "{id}");
     }
+}
+
+#[test]
+fn dark_marks_put_no_black_ink_where_there_is_none() {
+    let (w, h) = (64, 48);
+    let none = image(w, h, |_, _| grey(255));
+    let plate = |channels| PixelSpace { channels, ..space(w, h) };
+    for (id, p) in [("artistic.paintDaubs", json!({"brushType": "darkRough"})), ("artistic.sponge", json!({"definition": 25}))] {
+        let (mut black, mut others) = (none.clone(), none.clone());
+        fx(id, p.clone()).apply(&mut black, w, h, &plate(Channels::KPlane));
+        fx(id, p).apply(&mut others, w, h, &plate(Channels::CmyPlane));
+        assert_eq!(black, none, "{id}");
+        assert_ne!(others, none, "{id}: the marks go in the other inks");
+    }
+}
+
+#[test]
+fn watercolor_draws_its_borders_and_tide_lines_zoomed_out() {
+    // Four points to a pixel: the windows that look beside a pixel still hold its neighbours.
+    let (w, h) = (64, 32);
+    let src = image(w, h, |x, _| grey(if x < 32 { 180 } else { 110 }));
+    let coarse = PixelSpace { to_doc: Affine::scale(4.0), px: 4.0, ..space(4 * w, 4 * h) };
+    let mut out = src.clone();
+    fx("artistic.watercolor", json!({"texture": 3})).apply(&mut out, w, h, &coarse);
+    assert!(tone(&out, w, 31) + 40 < tone(&out, w, 10), "{} vs {}", tone(&out, w, 31), tone(&out, w, 10));
 }
 
 #[test]

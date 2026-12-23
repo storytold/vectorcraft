@@ -99,12 +99,13 @@ pub(super) fn sponge(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpace,
     let definition = definition.clamp(0.0, 25.0);
     if definition > 0.0 {
         let blob = SPONGE_BLOB + 0.12 * brush.clamp(0.0, 10.0);
-        let tone = art.tone();
+        let (tone, black_ink) = (art.tone(), art.black_ink());
         art.set_tone(|k| {
             let q = place.at(k % w, k / w);
             let n = 0.75 * smooth_noise(SALT_SPONGE, q, blob) + 0.25 * smooth_noise(SALT_SPONGE + 1, q, 0.5 * blob);
             // The blobs are more often darker than lighter, as wet pigment is.
-            f32::from(tone[k]) + (definition * ((4.0 * n).clamp(-1.0, 1.0) - 0.2)) as f32
+            let change = (definition * ((4.0 * n).clamp(-1.0, 1.0) - 0.2)) as f32;
+            f32::from(tone[k]) + if black_ink { change.max(0.0) } else { change }
         });
     }
     let window = sponge_softness(brush, smoothness);
@@ -135,14 +136,14 @@ pub(super) fn watercolor(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSp
     art.colour = [0, 1, 2].map(|c| art.lightest(&art.darkest(&art.colour[c], &brush), &brush));
 
     let tone = art.tone();
-    let beside = art.lightest(&tone, &art.disc(1.5));
+    let beside = art.lightest(&tone, &art.neighbours(1.5));
     let tide = 0.5 * f32::from(texture.clamp(1, 3) as u8 - 1);
     // The tones around each pixel, how near it lies to an edge between them, and where that begins.
     let near = (tide > 0.0).then(|| {
-        let around = art.disc(TIDE);
+        let around = art.neighbours(TIDE);
         let (light, dark) = (art.lightest(&first, &around), art.darkest(&first, &around));
         let step: Vec<u8> = light.iter().zip(&dark).map(|(l, d)| l.saturating_sub(*d).saturating_mul(4)).collect();
-        let line = art.disc(1.0);
+        let line = art.neighbours(1.0);
         let (high, low) = (art.lightest(&step, &line), art.darkest(&step, &line));
         (light, dark, step, high, low)
     });

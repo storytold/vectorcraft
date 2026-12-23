@@ -38,10 +38,10 @@ pub(super) struct Canvas {
     /// The pixels a window reads. The straight colour of a faint pixel, or of one an outline runs
     /// through, is rounded too much to read: it is repainted from the others.
     covered: Vec<bool>,
-    /// The smallest alpha (1..255) of those pixels.
-    least: u8,
-    /// Whether the colours are the black ink of a CMYK object, whose other inks are painted apart.
-    black_ink: bool,
+    /// The mean alpha (1..255) of those pixels.
+    alpha: f32,
+    /// What the colours are: light, or some of a CMYK object's inks, which are painted apart.
+    channels: Channels,
 }
 
 impl Canvas {
@@ -53,8 +53,7 @@ impl Canvas {
         }
         let colours: Vec<[u8; 3]> = px.iter().map(|p| straight(*p).map(|v| (v * 255.0).round() as u8)).collect();
         let colour = [0, 1, 2].map(|c| colours.iter().map(|p| p[c]).collect());
-        let black_ink = space.channels == Channels::KPlane;
-        let mut art = Canvas { w, h, unit: space.px, colour, covered: vec![true; w * h], least: 255, black_ink };
+        let mut art = Canvas { w, h, unit: space.px, colour, covered: vec![true; w * h], alpha: 255.0, channels: space.channels };
         let alpha: Plane = px.iter().map(|p| p[3]).collect();
         // An outline runs where the coverage falls steeply around a pixel that covers less than a
         // neighbour does.
@@ -62,8 +61,19 @@ impl Canvas {
         let (low, high) = (art.darkest(&alpha, &next), art.lightest(&alpha, &next));
         art.covered =
             alpha.iter().zip(low.iter().zip(&high)).map(|(own, (low, high))| *own >= FAINT && (own == high || high - low < high / 4)).collect();
-        art.least = alpha.iter().zip(&art.covered).filter(|(_, covered)| **covered).map(|(a, _)| *a).min()?;
+        let read = art.covered.iter().filter(|c| **c).count();
+        if read == 0 {
+            return None;
+        }
+        let sum: u64 = alpha.iter().zip(&art.covered).map(|(a, covered)| u64::from(*a) * u64::from(*covered)).sum();
+        art.alpha = sum as f32 / read as f32;
         Some(art)
+    }
+
+    /// Whether the colours are the black ink of a CMYK object. Marks that darken go in its other
+    /// inks: in both, they would darken twice.
+    pub(super) fn black_ink(&self) -> bool {
+        self.channels == Channels::KPlane
     }
 
     /// The colours painted back over `px`, whose coverage stays.
@@ -86,6 +96,11 @@ impl Canvas {
     pub(super) fn square(&self, side: f64) -> Window {
         let side = span(self.pixels(side));
         vec![(side, side)]
+    }
+
+    /// [`Self::disc`], with at least the pixels next to each in it.
+    pub(super) fn neighbours(&self, radius: f64) -> Window {
+        self.disc(radius.max(self.unit))
     }
 
     /// A round window `radius` (document units) in radius. One of many pixels has an outline of
@@ -357,15 +372,21 @@ impl Canvas {
 
     /// A table that spreads the object's tones over the whole range: the darkest `dark` (0..1) of
     /// them turn black, the lightest `light` white. A tone that fills all between stays, as do those
-    /// no farther from it than rounding sets them. The black ink of a CMYK object stays too: its
-    /// tones say nothing of how light the object is.
+    /// no farther from it than rounding sets them.
+    ///
+    /// The inks of a CMYK object are painted apart, and one plate doesn't tell how light the object
+    /// is: the black ink stays, and where the others are missing, which may be paper or black ink,
+    /// they don't count as light.
     pub(super) fn stretch(&self, tone: &[u8], dark: f64, light: f64) -> [f32; 256] {
-        if self.black_ink {
+        if self.black_ink() {
             return std::array::from_fn(|v| v as f32);
         }
         let mut counts = [0u64; 256];
         for (v, covered) in tone.iter().zip(&self.covered) {
             counts[usize::from(*v)] += u64::from(*covered);
+        }
+        if self.channels == Channels::CmyPlane {
+            counts[255] = 0;
         }
         let all: u64 = counts.iter().sum();
         let at = |share: f64| {
@@ -381,7 +402,7 @@ impl Canvas {
         };
         let (lo, hi) = (at(dark), at(1.0 - light));
         // Rounding alone sets the tones of a single colour up to this far apart.
-        let rounding = 2.0 * 255.0 / f32::from(self.least);
+        let rounding = 2.0 * 255.0 / self.alpha;
         let strength = |range: f32| ((range - rounding) / 32.0).clamp(0.0, 1.0);
         let between = strength(hi - lo);
         std::array::from_fn(|v| {

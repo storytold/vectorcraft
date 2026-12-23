@@ -402,6 +402,7 @@ pub(super) fn paint_daubs(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelS
     let bristle = |k: usize| (2.0 * noise(k, 1.5 + 0.1 * size)).clamp(0.0, 1.0);
     match kind {
         PaintDaubBrush::LightRough => art.whiten(|k| 0.35 * bristle(k)),
+        PaintDaubBrush::DarkRough if art.black_ink() => {}
         PaintDaubBrush::DarkRough => art.set_tone(|k| own(k) * (1.0 - 0.35 * bristle(k))),
         // Bright specks on the lighter dabs.
         PaintDaubBrush::Sparkle => art.whiten(|k| (8.0 * (noise(k, 4.0) - 0.45)).clamp(0.0, 1.0) * ((own(k) - 100.0) / 60.0).clamp(0.0, 1.0)),
