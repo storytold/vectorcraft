@@ -1,5 +1,6 @@
-//! Smart Guides: snapping to anchors, path segments (for dragged anchors, drawn points and a
-//! transform tool's reference point), object bounds (edges/centres), artboards, with the magenta
+//! Smart Guides: snapping to anchors, path segments and their middles (for dragged anchors, drawn
+//! points and a transform tool's reference point), the corners and the middles of the sides of
+//! turned images, placed files, type and symbol instances, object bounds (edges/centres), artboards, with the magenta
 //! construction lines and labels Illustrator users expect. Preferences › Smart Guides sets their
 //! colour, which of them show ([`GuideStyle`]), how near a target pulls (`ToolContext::snapping_tolerance`) and the angles of the construction
 //! guides drawn points land on (`ToolContext::construction_angles`).
@@ -145,7 +146,7 @@ pub struct GuideStyle {
     pub color: [u8; 3],
     /// Alignment Guides: the lines along the edges and centres the art lines up with.
     pub lines: bool,
-    /// Anchor/Path Labels: "anchor", "center", "path", "align"…
+    /// Anchor/Path Labels: "anchor", "center", "corner", "midpoint", "path", "align"…
     pub labels: bool,
 }
 

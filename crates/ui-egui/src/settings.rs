@@ -4,12 +4,12 @@
 use craft::settings::{MergeRule, SectionError, Settings};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use vectorcraft_engine::cmd::prefscmds::CONFINED_FOLDERS;
 
 use crate::{UiState, VectorcraftApp};
 
 /// What VectorCraft saves between runs.
-#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
-#[serde(default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct AppSettings {
     /// The UI state with the engine preferences (`engine_prefs`).
     pub ui: UiState,
@@ -21,9 +21,11 @@ impl Settings for AppSettings {
     const SCHEMA_VERSION: u32 = 1;
 
     /// The last Export As is one choice: two windows' exports never save the format of one with the artboards of the other.
+    /// So is the record of who chose a folder ([`CONFINED_FOLDERS`]): it always names the folder it is about.
     fn merge_rule(path: &[&str]) -> MergeRule {
         match path {
             ["ui", "export_as_last"] => MergeRule::Whole,
+            [key] if CONFINED_FOLDERS.contains(key) => MergeRule::Whole,
             _ => MergeRule::ByKey,
         }
     }
@@ -77,19 +79,52 @@ pub fn from_app(app: &VectorcraftApp) -> AppSettings {
 
 /// The UI state as the preferences file holds it. TOML has no null, so the action steps are
 /// rewritten without one ([`crate::panels::actions::prefs::without_nulls`]) and every other null is
-/// removed ([`keeps`]).
+/// removed ([`keeps`]). The records of who chose a folder ([`CONFINED_FOLDERS`]) are kept beside the
+/// UI state: a version that doesn't know them leaves them in the file when it saves, and would
+/// remove them from the engine preferences.
 impl Serialize for AppSettings {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         #[derive(Serialize)]
         struct Saved {
             ui: Value,
+            #[serde(flatten)]
+            records: serde_json::Map<String, Value>,
         }
         let mut ui = serde_json::to_value(&self.ui).map_err(serde::ser::Error::custom)?;
         if let Some(sets) = ui.get_mut("action_sets") {
             crate::panels::actions::prefs::without_nulls(sets);
         }
         keeps(&mut ui);
-        Saved { ui }.serialize(s)
+        let mut records = serde_json::Map::new();
+        if let Some(prefs) = ui.get_mut("engine_prefs").and_then(Value::as_object_mut) {
+            for key in CONFINED_FOLDERS {
+                records.extend(prefs.remove(key).map(|record| (key.to_string(), record)));
+            }
+        }
+        Saved { ui, records }.serialize(s)
+    }
+}
+
+/// Reads what [`AppSettings`] saves: the records of who chose a folder ([`CONFINED_FOLDERS`]) go back
+/// into the engine preferences.
+impl<'de> Deserialize<'de> for AppSettings {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Default, Deserialize)]
+        #[serde(default)]
+        struct Saved {
+            ui: UiState,
+            #[serde(rename = "fontsFolderConfined")]
+            fonts: Option<Value>,
+            #[serde(rename = "pluginsFolderConfined")]
+            plugins: Option<Value>,
+        }
+        let Saved { mut ui, fonts, plugins } = Saved::deserialize(d)?;
+        if let Some(prefs) = ui.engine_prefs.as_object_mut() {
+            for (key, record) in CONFINED_FOLDERS.into_iter().zip([fonts, plugins]) {
+                prefs.extend(record.map(|record| (key.to_string(), record)));
+            }
+        }
+        Ok(Self { ui })
     }
 }
 
@@ -116,5 +151,56 @@ fn keeps(value: &mut Value) -> bool {
         }
         Value::Array(items) => items.iter_mut().all(keeps),
         _ => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use craft::settings::SettingsStore;
+    use serde_json::json;
+    use vectorcraft_testkit::TempDir;
+
+    use super::*;
+
+    /// The settings as a version without the records of who chose a folder reads and saves them.
+    #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+    #[serde(default)]
+    struct EarlierSettings {
+        ui: serde_json::Map<String, Value>,
+    }
+
+    impl Settings for EarlierSettings {
+        const APP_ID: &'static str = AppSettings::APP_ID;
+        const FOLDER_NAME: &'static str = AppSettings::FOLDER_NAME;
+        const SCHEMA_VERSION: u32 = AppSettings::SCHEMA_VERSION;
+    }
+
+    /// An earlier version that saves the preferences leaves the records of the folders a confined
+    /// client set in the file, though its own preferences have none.
+    #[test]
+    fn an_earlier_version_keeps_the_records_of_confined_folders() {
+        let dir = TempDir::new("settings-earlier-version");
+        let (mut store, _) = SettingsStore::<AppSettings>::open_at(&*dir);
+        let folders = json!({
+            "fontsFolder": "/work/fonts",
+            "fontsFolderConfined": {"folder": "/work/fonts", "real": "/disk/fonts"},
+            "pluginsFolder": "/work/plugins",
+            "pluginsFolderConfined": {"folder": "/work/plugins", "real": "", "lifted": true},
+        });
+        store.update(|s| s.ui.engine_prefs = folders.clone());
+        store.flush().unwrap();
+
+        let (mut earlier, _) = SettingsStore::<EarlierSettings>::open_at(&*dir);
+        earlier.update(|s| {
+            // It writes only the preferences it has.
+            let prefs = s.ui["engine_prefs"].as_object_mut().unwrap();
+            prefs.retain(|key, _| !CONFINED_FOLDERS.contains(&key.as_str()));
+            prefs.insert("showToolTips".into(), json!(false));
+        });
+        earlier.flush().unwrap();
+
+        let mut expected = folders;
+        expected["showToolTips"] = json!(false);
+        assert_eq!(SettingsStore::<AppSettings>::open_at(&*dir).0.get().ui.engine_prefs, expected);
     }
 }

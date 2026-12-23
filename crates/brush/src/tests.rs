@@ -3403,6 +3403,79 @@ fn an_ordinary_stroke_is_unaffected_by_the_budget() {
     assert!(anchors(&out) < 2_000_000);
 }
 
+/// The pieces made for a caller with a limit come off it, and none is made once it is used up.
+#[test]
+fn pieces_stop_at_the_callers_limit() {
+    let doc = Document::new(1.0, 1.0);
+    let mut path = BezPath::new();
+    for i in 0..8 {
+        path.extend(line(0.0, 50.0 * f64::from(i), 40.0, 50.0 * f64::from(i)));
+    }
+    let art = || rect_art(10.0, 4.0);
+    for kind in [
+        BrushKind::Pattern(PatternBrush { side: art(), ..Default::default() }),
+        BrushKind::Scatter(Scatter { art: art(), ..Default::default() }),
+        BrushKind::Art(ArtBrush { art: art(), ..Default::default() }),
+    ] {
+        let brush = Brush { name: "b".into(), kind };
+        let within = |mut left: usize| {
+            let pieces = brush.art_along(&doc, Some(&path), &stroke(1.0), &mut left).unwrap();
+            (pieces, left)
+        };
+        let (all, left) = within(1_000_000);
+        assert_eq!(all, stroke_pieces(&doc, &brush, &path, &stroke(1.0)), "{:?}: a limit that is not reached cuts nothing", brush.kind);
+        let each = (1_000_000 - left) / all.len();
+        assert!(all.len() >= 8 && each > 1, "{} pieces of {each} objects and anchors", all.len());
+        for (limit, count) in [(0, 0), (1, 1), (3 * each - 1, 3), (3 * each, 3)] {
+            let (pieces, left) = within(limit);
+            assert_eq!((pieces.len(), left), (count, 0), "{:?}: a limit of {limit}, {each} a piece", brush.kind);
+        }
+    }
+}
+
+/// Pieces sized by the stroke's width profile come off the caller's limit too, with the outlines
+/// that replace the strokes of their art.
+#[test]
+fn pieces_sized_by_a_width_profile_stop_at_the_callers_limit() {
+    let doc = Document::new(1.0, 1.0);
+    let mut path = BezPath::new();
+    for i in 0..8 {
+        path.extend(line(0.0, 50.0 * f64::from(i), 40.0, 50.0 * f64::from(i)));
+    }
+    let mut profiled = stroke(1.0);
+    profiled.set_width_profile(Some(vectorcraft_doc::WidthProfile { points: vec![(0.0, 0.5, 0.5), (1.0, 2.0, 2.0)] }));
+    let mut stroked = rect_art(10.0, 4.0);
+    stroked.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 1.0).into();
+    // The objects and anchors in a piece.
+    let cost = |piece: &Node| {
+        let mut total = 0;
+        piece.walk(&mut |n| total += 1 + n.path_data().map_or(0, |p| p.subpaths.iter().map(|s| s.anchors.len()).sum::<usize>()));
+        total
+    };
+    for (art, outlined) in [(rect_art(10.0, 4.0), false), (stroked, true)] {
+        for kind in [
+            BrushKind::Pattern(PatternBrush { side: art.clone(), ..Default::default() }),
+            BrushKind::Art(ArtBrush { art: art.clone(), ..Default::default() }),
+        ] {
+            let brush = Brush { name: "b".into(), kind };
+            let within = |mut left: usize| {
+                let pieces = brush.art_along(&doc, Some(&path), &profiled, &mut left).unwrap();
+                (pieces, left)
+            };
+            let (all, left) = within(1_000_000);
+            assert_eq!(all, stroke_pieces(&doc, &brush, &path, &profiled), "{:?}: a limit that is not reached cuts nothing", brush.kind);
+            assert_ne!(all, stroke_pieces(&doc, &brush, &path, &stroke(1.0)), "{:?}: the profile sizes the pieces", brush.kind);
+            assert_eq!(all.iter().all(|n| n.children().is_some()), outlined, "{:?}: outlined strokes make groups", brush.kind);
+            assert_eq!(1_000_000 - left, all.iter().map(cost).sum::<usize>(), "{:?}: every piece is counted", brush.kind);
+            let three: usize = all.iter().take(3).map(cost).sum();
+            for (limit, count) in [(0, 0), (1, 1), (three - 1, 3), (three, 3)] {
+                let (pieces, left) = within(limit);
+                assert_eq!((pieces.len(), left), (count, 0), "{:?}: a limit of {limit}, {three} for three pieces", brush.kind);
+            }
+        }
+    }
+}
+
 /// A straight-sided art brush on a smooth curve draws smooth edges: they do not turn at the smooth
 /// anchors the fit puts along them.
 #[test]
