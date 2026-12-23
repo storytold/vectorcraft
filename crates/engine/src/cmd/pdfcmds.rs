@@ -9,6 +9,7 @@ use vectorcraft_pdf::{APP, ActiveProfiles, PdfPreset, builtin_preset, builtin_pr
 
 use super::fileio::pdf::{find_preset, resolve};
 use super::{CommandSpec, EngineError, Result, Session, always, bad, bool_or, cmd, str_param};
+use crate::store::PresetTurn;
 
 /// The `format` of a PDF presets file, also its extension.
 pub const PRESET_FORMAT: &str = "vcpdfpresets";
@@ -131,6 +132,11 @@ fn unsaved(name: &str) -> EngineError {
     EngineError::Other(format!("the PDF preset `{name}` could not be saved: its file can't be written"))
 }
 
+/// The turn on the preset store that a command changes the presets in.
+fn turn(s: &Session) -> Result<PresetTurn> {
+    s.pdf_preset_turn().ok_or_else(|| EngineError::Other("the PDF presets were not changed: another window or process is changing them".into()))
+}
+
 fn save(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "pdf.preset.save";
     let name = match str_param(p, "name").map(str::trim) {
@@ -159,7 +165,7 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let description = str_param(p, "description").map(str::to_string).or_else(|| saved.map(|old| old.description)).unwrap_or_default();
     let preset = PdfPreset { name: name.clone(), description, settings: settings.clone() };
-    if !s.store_pdf_preset(old_name.as_deref(), &preset) {
+    if !s.store_pdf_preset(&turn(s)?, old_name.as_deref(), &preset) {
         return Err(unsaved(&name));
     }
     let changed = match at.and_then(|i| s.prefs.pdf_presets.get_mut(i)) {
@@ -187,7 +193,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let i = s.pdf_saved_index(name).ok_or_else(|| bad(C, format!("no saved PDF preset named `{name}`")))?;
     if let Some(preset) = s.prefs.pdf_presets.get(i)
-        && !s.unstore_pdf_preset(&preset.name)
+        && !s.unstore_pdf_preset(&turn(s)?, &preset.name)
     {
         return Err(EngineError::Other(format!("the PDF preset `{}` could not be deleted: its file can't be removed", preset.name)));
     }
@@ -250,6 +256,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     let mut changed = false;
     // The presets the store can't write; the others are imported.
     let mut failed = vec![];
+    let turn = turn(s)?;
     for mut preset in file.presets {
         preset.settings.clear_passwords();
         let base = Some(preset.name.trim()).filter(|n| !n.is_empty()).unwrap_or("PDF Preset").to_string();
@@ -258,7 +265,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
             Some(saved) => saved.name.clone(),
             None => super::unique_name_from(&base, &mut next, |n| s.pdf_preset_taken(n, None)),
         };
-        if !s.store_pdf_preset(None, &preset) {
+        if !s.store_pdf_preset(&turn, None, &preset) {
             failed.push(preset.name);
             continue;
         }

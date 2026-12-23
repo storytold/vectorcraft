@@ -1096,7 +1096,8 @@ const LOCK_PAUSE: std::time::Duration = std::time::Duration::from_millis(50);
 /// dropped, so that processes that read and change the grants file take turns. While another
 /// process or handle holds it, the lock is tried [`LOCK_TRIES`] times, [`LOCK_PAUSE`] apart, and
 /// then the result is `Err` with [`std::io::ErrorKind::TimedOut`]. A change is not made when the
-/// lock cannot be taken.
+/// lock cannot be taken. The PDF preset folder is locked the same way
+/// ([`crate::Session::pdf_preset_turn`]).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn lock_store(store: &Path) -> std::io::Result<crate::store::LockedFile> {
     let lock = store.with_extension("lock");
@@ -1140,7 +1141,7 @@ thread_local! {
 
 /// The browser has no folders to keep anything in.
 #[cfg(target_arch = "wasm32")]
-fn lock_store(_: &Path) -> std::io::Result<crate::store::LockedFile> {
+pub(crate) fn lock_store(_: &Path) -> std::io::Result<crate::store::LockedFile> {
     Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "no file system"))
 }
 

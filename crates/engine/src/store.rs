@@ -8,6 +8,8 @@
 //!   so a file can also be imported by hand), named after the preset. A session that attaches the
 //!   folder replaces its saved presets with the ones in it; a folder that doesn't exist yet takes
 //!   the presets the session has (the ones an older version kept in the preferences file).
+//!   Windows and processes that change the folder take turns on `PDF Presets.lock` beside it
+//!   ([`PresetTurn`]).
 //! * **ICC profiles**: the bytes of each profile `color.loadProfile` registered, as `.icc` files
 //!   named after the profile, never the path they came from (a profile in a system folder may
 //!   move or go away). Attaching the folder registers them again.
@@ -791,6 +793,14 @@ impl StoreTurn {
     }
 }
 
+/// A turn on the PDF preset store ([`Session::pdf_preset_turn`]): while it is held, no other window
+/// or process that takes one changes the preset files. A command takes one turn for all its writes.
+pub(crate) struct PresetTurn {
+    /// The lock file beside the folder (`PDF Presets.lock`), locked; `None` without a store, and
+    /// where the lock file can't be made or locked.
+    _lock: Option<LockedFile>,
+}
+
 #[cfg(test)]
 thread_local! {
     /// Tests: [`Session::put_back_plugin`] fails on this thread, as on a full volume.
@@ -845,19 +855,38 @@ impl Session {
     /// Keep the PDF presets this session saves in `dir`, and take the ones already there as the
     /// saved presets (see the module docs). Call it once, after the preferences were restored.
     pub fn attach_pdf_preset_store(&mut self, dir: PathBuf) {
-        if dir.is_dir() {
-            let loaded = load_presets(&dir);
-            if loaded != self.prefs.pdf_presets {
-                self.export_presets_changed();
+        self.pdf_preset_dir = Some(dir.clone());
+        let fill = !dir.is_dir() && !self.prefs.pdf_presets.is_empty();
+        // The first writes go ahead without a turn too, as no command reports that they failed.
+        let turn = fill.then(|| self.pdf_preset_turn().unwrap_or(PresetTurn { _lock: None }));
+        if turn.is_none() && !dir.is_dir() {
+            return;
+        }
+        // Another process can have filled the folder while this one waited: its presets are taken,
+        // and the session's other presets are added to them.
+        let mut presets = load_presets(&dir);
+        if let Some(turn) = turn {
+            for own in &self.prefs.pdf_presets {
+                if !presets.iter().any(|q| q.name.eq_ignore_ascii_case(&own.name)) {
+                    // A preset that can't be written stays saved for this session; the failure is logged.
+                    self.store_pdf_preset(&turn, None, own);
+                    presets.push(own.clone());
+                }
             }
-            self.prefs.pdf_presets = loaded;
-            self.pdf_preset_dir = Some(dir);
-        } else {
-            self.pdf_preset_dir = Some(dir);
-            // A preset that can't be written stays saved for this session; the failure is logged.
-            for preset in &self.prefs.pdf_presets {
-                self.store_pdf_preset(None, preset);
-            }
+        }
+        if presets != self.prefs.pdf_presets {
+            self.export_presets_changed();
+        }
+        self.prefs.pdf_presets = presets;
+    }
+
+    /// Take a turn on the PDF preset store ([`PresetTurn`]); `None` when another window or process
+    /// still holds it after the tries of [`crate::script::files::lock_store`]. Where the file
+    /// system has no locks or the lock file can't be made, the change goes ahead without one.
+    pub(crate) fn pdf_preset_turn(&self) -> Option<PresetTurn> {
+        match self.pdf_preset_dir.as_deref().map(crate::script::files::lock_store) {
+            Some(Err(e)) if e.kind() == std::io::ErrorKind::TimedOut => None,
+            locked => Some(PresetTurn { _lock: locked.and_then(Result::ok) }),
         }
     }
 
@@ -867,8 +896,9 @@ impl Session {
     /// preset under its old name. When the old file can't be removed, the new one is removed again,
     /// or gets back what it held. When the two names differ only in case, the old file is written
     /// and then renamed to the new name; when that rename fails, the old file gets its content
-    /// back. Without a store, nothing is written and the result is `true`.
-    pub(crate) fn store_pdf_preset(&self, old_name: Option<&str>, preset: &PdfPreset) -> bool {
+    /// back. The caller's turn keeps the files from changing between those steps. Without a store,
+    /// nothing is written and the result is `true`.
+    pub(crate) fn store_pdf_preset(&self, _turn: &PresetTurn, old_name: Option<&str>, preset: &PdfPreset) -> bool {
         let Some(dir) = &self.pdf_preset_dir else { return true };
         let mut clean = preset.clone();
         clean.settings.clear_passwords();
@@ -929,7 +959,7 @@ impl Session {
     }
 
     /// Remove the preset `name` from the store; `false` when it is still there.
-    pub(crate) fn unstore_pdf_preset(&self, name: &str) -> bool {
+    pub(crate) fn unstore_pdf_preset(&self, _turn: &PresetTurn, name: &str) -> bool {
         self.pdf_preset_dir.as_deref().is_none_or(|dir| take(dir, &format!("{}.{PRESET_FORMAT}", file_stem(name))))
     }
 

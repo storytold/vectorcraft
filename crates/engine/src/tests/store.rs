@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use vectorcraft_color::cms;
 
 use crate::Session;
+use crate::script::files::{LOCK_TRIES, WHILE_GRANTS_LOCKED, lock_store};
 use crate::store::{MAX_PRESET_FILE, file_stem, holds};
 
 fn fresh_dir(tag: &str) -> vectorcraft_testkit::TempDir {
@@ -109,6 +110,111 @@ fn a_preset_change_the_store_refuses_fails_and_changes_no_preset() {
     std::fs::write(path("Screen"), &oversized).unwrap();
     s.execute("pdf.preset.save", &json!({"name": "Web", "newName": "Screen"})).unwrap_err();
     assert_eq!(std::fs::read(path("Screen")).unwrap().len(), oversized.len());
+}
+
+/// A rename waits while another process holds the preset folder, and so sees what that process
+/// saved under the new name: when the old file can't be removed, that preset comes back.
+#[test]
+fn a_refused_rename_keeps_what_another_process_saved_while_it_waited() {
+    let root = fresh_dir("rename-waits");
+    let dir = root.join("PDF Presets");
+    let path = |name: &str| dir.join(format!("{}.vcpdfpresets", file_stem(name)));
+    let mut s = Session::new();
+    s.attach_pdf_preset_store(dir.clone());
+    s.execute("pdf.preset.save", &json!({"name": "Web"})).unwrap();
+    // A folder in the place of the old file makes its removal fail.
+    std::fs::remove_file(path("Web")).unwrap();
+    std::fs::create_dir(path("Web")).unwrap();
+
+    let mut held = Some(lock_store(&dir).unwrap());
+    let screen = path("Screen");
+    WHILE_GRANTS_LOCKED.set(Some(Box::new(move || {
+        if let Some(lock) = held.take() {
+            std::fs::write(&screen, b"from the other process").unwrap();
+            drop(lock);
+        }
+    })));
+    let renamed = s.execute("pdf.preset.save", &json!({"name": "Web", "newName": "Screen"}));
+    WHILE_GRANTS_LOCKED.set(None);
+    let e = renamed.unwrap_err().to_string();
+    assert!(e.contains("`Screen` could not be saved"), "{e}");
+    assert_eq!(std::fs::read(path("Screen")).ok().as_deref(), Some(&b"from the other process"[..]));
+}
+
+/// Two processes start before the preset folder exists: the one that waits for its turn takes the
+/// presets the other stored, does not write its own over them, and adds the ones they lack.
+#[test]
+fn a_session_that_waited_to_fill_the_folder_adds_to_the_presets_that_are_there_by_then() {
+    let root = fresh_dir("seed-waits");
+    let made = root.join("Made");
+    let mut other = Session::new();
+    other.attach_pdf_preset_store(made.clone());
+    other.execute("pdf.preset.save", &json!({"name": "Web", "description": "from the other process"})).unwrap();
+
+    let dir = root.join("PDF Presets");
+    let mut s = Session::new();
+    s.execute("pdf.preset.save", &json!({"name": "Web", "description": "from the preferences"})).unwrap();
+    s.execute("pdf.preset.save", &json!({"name": "Press"})).unwrap();
+    let mut held = Some(lock_store(&dir).unwrap());
+    let moved = dir.clone();
+    WHILE_GRANTS_LOCKED.set(Some(Box::new(move || {
+        if let Some(lock) = held.take() {
+            std::fs::rename(&made, &moved).unwrap();
+            drop(lock);
+        }
+    })));
+    s.attach_pdf_preset_store(dir.clone());
+    WHILE_GRANTS_LOCKED.set(None);
+    let mut next = Session::new();
+    next.attach_pdf_preset_store(dir);
+    for (session, name) in [(&mut s, "waited"), (&mut next, "next")] {
+        let mut names = saved_names(session);
+        names.sort();
+        assert_eq!(names, ["Press", "Web"], "{name}");
+        let web = session.prefs.pdf_presets.iter().find(|p| p.name == "Web").unwrap();
+        assert_eq!(web.description, "from the other process", "{name}");
+    }
+}
+
+/// While another process keeps the preset folder locked, each command that changes presets gives up
+/// after one round of tries and changes neither the session's presets nor the files.
+#[test]
+fn preset_changes_are_refused_while_another_process_keeps_the_folder_locked() {
+    let root = fresh_dir("locked");
+    let dir = root.join("PDF Presets");
+    let mut s = Session::new();
+    s.attach_pdf_preset_store(dir.clone());
+    s.execute("pdf.preset.save", &json!({"name": "Web"})).unwrap();
+    s.execute("pdf.preset.save", &json!({"name": "Press"})).unwrap();
+    let presets = s.execute("pdf.preset.export", &json!({})).unwrap()["data"].clone();
+    let files = || {
+        let mut names = file_names(&dir);
+        names.sort();
+        names
+    };
+    let (before, stored) = (s.prefs.pdf_presets.clone(), files());
+
+    let lock = lock_store(&dir).unwrap();
+    let waits = std::rc::Rc::new(std::cell::Cell::new(0));
+    let counted = waits.clone();
+    WHILE_GRANTS_LOCKED.set(Some(Box::new(move || counted.set(counted.get() + 1))));
+    for (command, params) in [
+        ("pdf.preset.save", json!({"name": "New"})),
+        ("pdf.preset.save", json!({"name": "Web", "newName": "Screen"})),
+        ("pdf.preset.delete", json!({"name": "Web"})),
+        ("pdf.preset.import", json!({"data": presets})),
+    ] {
+        waits.set(0);
+        let e = s.execute(command, &params).unwrap_err().to_string();
+        assert!(e.contains("another window or process is changing them"), "{command} {params}: {e}");
+        assert_eq!(waits.get(), LOCK_TRIES - 1, "{command} {params}: one turn for all its presets");
+        assert_eq!(s.prefs.pdf_presets, before, "{command} {params}");
+        assert_eq!(files(), stored, "{command} {params}");
+    }
+    WHILE_GRANTS_LOCKED.set(None);
+    drop(lock);
+    s.execute("pdf.preset.delete", &json!({"name": "Web"})).unwrap();
+    assert_eq!(saved_names(&mut s), ["Press"]);
 }
 
 /// An import leaves out the preset the store refuses and names it; the others are there in this
