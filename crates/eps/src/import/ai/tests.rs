@@ -4034,6 +4034,13 @@ fn an_image_with_hex_samples_on_hidden_lines_does_not_come_in_beside_its_look() 
     let a = art(&r.doc);
     assert_eq!(a.len(), 1, "{a:#?}");
     assert!(matches!(a[0].kind, NodeKind::Group { .. }), "the drawn look: {:?}", a[0].kind);
+    let mut fills = vec![];
+    a[0].walk(&mut |n| {
+        if let NodeKind::Path { .. } = &n.kind {
+            fills.push(fill(n).color());
+        }
+    });
+    assert_eq!(fills, [Some(Color::rgb(1.0, 0.0, 0.0))], "the look's red square: {a:#?}");
 }
 
 /// A Separation image reduced to fit the limits keeps its ink, and its alpha channel becomes its
