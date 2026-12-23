@@ -418,10 +418,27 @@ pub fn encode(img: &Rendered, ppi: f64, o: &PsdOptions) -> Result<Vec<u8>, Strin
 /// into `region` are written with or without layers ([`slices`]). Returned with the file: the
 /// objects whose pixels no longer blend with the layers below them.
 pub(crate) fn export(r: &mut Renderer, doc: &Document, region: Rect, opts: &RasterExportOptions) -> Result<(Vec<u8>, Vec<LostBlend>), String> {
+    export_within(r, doc, region, opts, MAX_LAYER_BYTES)
+}
+
+/// The most channel data the layers of one file hold together: the layer section's length is 32-bit.
+const MAX_LAYER_BYTES: u64 = u32::MAX as u64;
+
+/// [`export`] whose layers hold at most `layer_bytes` of channel data together
+/// ([`MAX_LAYER_BYTES`]): an error as soon as the layers drawn so far hold more, before the rest are
+/// drawn and all of them copied into the file.
+pub(crate) fn export_within(
+    r: &mut Renderer,
+    doc: &Document,
+    region: Rect,
+    opts: &RasterExportOptions,
+    layer_bytes: u64,
+) -> Result<(Vec<u8>, Vec<LostBlend>), String> {
     let o = &opts.psd;
     let scale = opts.scale();
     let (width, height) = crate::region_pixels(region, scale);
     check_size(width, height)?;
+    crate::options::check_raster_size(width, height, crate::options::PSD_PEAK_BYTES)?;
     let slices = slices(doc, region, scale, (width, height))?;
     let ro = opts.render_options(RasterFormat::Psd);
     let (mut merged, mut alpha) = {
@@ -446,6 +463,7 @@ pub(crate) fn export(r: &mut Renderer, doc: &Document, region: Rect, opts: &Rast
             ro,
             o,
             records: vec![],
+            budget: layer_bytes,
             below: vec![],
             apart: 0,
             symbols,
@@ -453,13 +471,13 @@ pub(crate) fn export(r: &mut Renderer, doc: &Document, region: Rect, opts: &Rast
             lost: vec![],
         };
         if let Some(bg) = opts.background {
-            parts.background(bg);
+            parts.background(bg)?;
         }
         for l in &doc.layers {
-            parts.add(l);
+            parts.add(l)?;
         }
         if opts.background.is_some() {
-            parts.keep_background_apart();
+            parts.keep_background_apart()?;
         }
         (records, lost) = (parts.records, parts.lost);
     }
@@ -634,6 +652,8 @@ struct Parts<'a> {
     ro: RenderOptions,
     o: &'a PsdOptions,
     records: Vec<Record>,
+    /// Bytes of channel data the records may still take.
+    budget: u64,
     /// Where the visible records paint, in canvas pixels: what the next one can blend with.
     below: Vec<Rect>,
     /// How many objects are written apart from the art around them because they, or objects in them,
@@ -667,53 +687,69 @@ impl Parts<'_> {
         self.o.color_model.channels()
     }
 
-    /// The export's background colour as the bottom layer.
-    fn background(&mut self, rgb: [u8; 3]) {
-        let px = [rgb[0], rgb[1], rgb[2], 255];
-        let inks = (self.o.color_model == ColorModel::Cmyk).then(|| jpeg::separated(&Rendered { width: 1, height: 1, pixels: px.to_vec() }));
-        let values: Vec<u8> = planes(self.o.color_model, &px, inks.as_deref(), false, true).iter().map(|p| p.first().copied().unwrap_or(0)).collect();
-        // Not in `below`: the art doesn't blend with the background ([`Self::keep_background_apart`]).
-        self.records.push(Record::solid("Background".into(), &values, self.width, self.height));
+    /// Takes the channel data of `record` from the `budget`: an error when it is more than is left.
+    fn charge(&mut self, record: &Record) -> Result<(), String> {
+        let bytes: u64 = record.channels.iter().map(|(_, data)| data.len() as u64).sum();
+        self.budget = self.budget.checked_sub(bytes).ok_or_else(too_large)?;
+        Ok(())
     }
 
-    /// The render puts the background under the finished art, which blends only with itself: when a
-    /// layer over the background (the first record) has a blend mode, all of them go in one group
-    /// that blends only what is in it.
-    fn keep_background_apart(&mut self) {
-        if self.records.iter().all(|r| matches!(&r.blend, b"norm" | b"pass")) {
-            return;
-        }
-        let colors = self.colors();
-        self.records.insert(1, Record { divider: Some(END_GROUP), ..Record::empty(GROUP_END.into(), colors) });
-        self.records.push(Record { divider: Some(OPEN_GROUP), ..Record::empty(ART_GROUP.into(), colors) });
-    }
-
-    /// Write `record`. What it paints is below the records that follow it.
-    fn push(&mut self, record: Record) {
+    /// Keeps `record`, or an error when the `budget` has no room for it ([`Self::charge`]). What it
+    /// paints is below the records that follow it.
+    fn push(&mut self, record: Record) -> Result<(), String> {
+        self.charge(&record)?;
         if !record.hidden && record.rect != [0; 4] {
             let [top, left, bottom, right] = record.rect.map(f64::from);
             self.below.push(Rect::new(left, top, right, bottom));
         }
         self.records.push(record);
+        Ok(())
+    }
+
+    /// The export's background colour as the bottom layer.
+    fn background(&mut self, rgb: [u8; 3]) -> Result<(), String> {
+        let px = [rgb[0], rgb[1], rgb[2], 255];
+        let inks = (self.o.color_model == ColorModel::Cmyk).then(|| jpeg::separated(&Rendered { width: 1, height: 1, pixels: px.to_vec() }));
+        let values: Vec<u8> = planes(self.o.color_model, &px, inks.as_deref(), false, true).iter().map(|p| p.first().copied().unwrap_or(0)).collect();
+        // Not in `below`: the art doesn't blend with the background ([`Self::keep_background_apart`]).
+        let record = Record::solid("Background".into(), &values, self.width, self.height);
+        self.charge(&record)?;
+        self.records.push(record);
+        Ok(())
+    }
+
+    /// The render puts the background under the finished art, which blends only with itself: when a
+    /// layer over the background (the first record) has a blend mode, all of them go in one group
+    /// that blends only what is in it.
+    fn keep_background_apart(&mut self) -> Result<(), String> {
+        if self.records.iter().all(|r| matches!(&r.blend, b"norm" | b"pass")) {
+            return Ok(());
+        }
+        let colors = self.colors();
+        let end = Record { divider: Some(END_GROUP), ..Record::empty(GROUP_END.into(), colors) };
+        self.charge(&end)?;
+        self.records.insert(1, end);
+        self.push(Record { divider: Some(OPEN_GROUP), ..Record::empty(ART_GROUP.into(), colors) })
     }
 
     /// Node `n` (a top-level layer, or a part of one that gets records of its own) and its parts.
-    fn add(&mut self, n: &Node) {
+    fn add(&mut self, n: &Node) -> Result<(), String> {
         // Templates and guides aren't artwork.
         if n.is_template() || n.is_guide() || !(n.visible || self.o.hidden_layers) {
-            return;
+            return Ok(());
         }
         let (below, lost) = (self.below.len(), self.lost.len());
-        self.add_parts(n);
+        self.add_parts(n)?;
         if !drawn(n) {
             // Nothing in it shows: it is below nothing, and blends with nothing.
             self.below.truncate(below);
             self.lost.truncate(lost);
         }
+        Ok(())
     }
 
     /// [`Self::add`] of a node that is written.
-    fn add_parts(&mut self, n: &Node) {
+    fn add_parts(&mut self, n: &Node) -> Result<(), String> {
         let (hidden, opacity) = (!n.visible, opacity_byte(n.opacity));
         if self.o.preserve_text
             && let Some(t) = psd_type::editable(n)
@@ -723,8 +759,7 @@ impl Parts<'_> {
             let origin = Point::new(self.region.x0, self.region.y0);
             let aa = if self.ro.anti_alias == AntiAlias::None { TypeAntiAlias::None } else { t.anti_alias };
             let type_tool = Some(psd_type::type_block(t, origin, self.scale, Rect::new(left, top, right, bottom), aa));
-            self.push(Record { blend: blend_key(n.blend), opacity, hidden, type_tool, ..record });
-            return;
+            return self.push(Record { blend: blend_key(n.blend), opacity, hidden, type_tool, ..record });
         }
         let hidden_layers = self.o.hidden_layers;
         let per_object = self.o.max_editability && splits(n);
@@ -744,10 +779,10 @@ impl Parts<'_> {
         if split && let Some(children) = n.children() {
             // Other groups blend only what is in them.
             let outer = (!pass).then(|| std::mem::take(&mut self.below));
-            self.push(Record { divider: Some(END_GROUP), ..Record::empty(GROUP_END.into(), self.colors()) });
+            self.push(Record { divider: Some(END_GROUP), ..Record::empty(GROUP_END.into(), self.colors()) })?;
             if per_object {
                 for c in children {
-                    self.add(c);
+                    self.add(c)?;
                 }
             } else {
                 // The art between type layers and objects that blend with the art below stays
@@ -756,25 +791,24 @@ impl Parts<'_> {
                 for c in children {
                     let blends = self.blends_over(c);
                     if blends || self.o.preserve_text && type_layer(c, self.blending(), hidden_layers) {
-                        self.add_stretch(n, std::mem::take(&mut stretch));
+                        self.add_stretch(n, std::mem::take(&mut stretch))?;
                         self.apart += usize::from(blends);
-                        self.add(c);
+                        self.add(c)?;
                     } else {
                         stretch.push(c.clone());
                     }
                 }
-                self.add_stretch(n, stretch);
+                self.add_stretch(n, stretch)?;
             }
             if let Some(outer) = outer {
                 let own = std::mem::replace(&mut self.below, outer);
                 self.below.extend(own);
             }
             let blend = if pass { *b"pass" } else { blend_key(n.blend) };
-            self.push(Record { divider: Some(OPEN_GROUP), blend, opacity, hidden, ..Record::empty(n.display_name(), self.colors()) });
-            return;
+            return self.push(Record { divider: Some(OPEN_GROUP), blend, opacity, hidden, ..Record::empty(n.display_name(), self.colors()) });
         }
         let record = self.draw(n);
-        self.push(Record { blend: blend_key(n.blend), opacity, hidden, ..record });
+        self.push(Record { blend: blend_key(n.blend), opacity, hidden, ..record })
     }
 
     /// The blending inside `n` ([`inner`]), over the layers written so far.
@@ -828,18 +862,19 @@ impl Parts<'_> {
 
     /// `nodes`, children of group or layer `layer` next to each other, drawn together as one pixel
     /// layer named after it (nothing when they paint nothing).
-    fn add_stretch(&mut self, layer: &Node, nodes: Vec<Arc<Node>>) {
+    fn add_stretch(&mut self, layer: &Node, nodes: Vec<Arc<Node>>) -> Result<(), String> {
         if nodes.is_empty() {
-            return;
+            return Ok(());
         }
         let mut part = layer.clone();
         if let Some(children) = part.children_mut() {
             *children = nodes;
         }
         let record = self.draw(&part);
-        if record.rect != [0; 4] {
-            self.push(record);
+        if record.rect == [0; 4] {
+            return Ok(());
         }
+        self.push(record)
     }
 
     /// `n` drawn alone, visible, at full opacity in normal blending (its record carries those).

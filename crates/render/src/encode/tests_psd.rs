@@ -55,6 +55,8 @@ struct Rec {
     /// Top, left, bottom, right.
     rect: [i32; 4],
     channels: usize,
+    /// The bytes of its channels' data.
+    data: usize,
     blend: [u8; 4],
     opacity: u8,
     hidden: bool,
@@ -91,6 +93,7 @@ fn parse(f: &[u8]) -> Parsed<'_> {
     for _ in 0..out.count.unsigned_abs() {
         let rect: [i32; 4] = std::array::from_fn(|i| u32_at(f, p + i * 4) as i32);
         let channels = u16_at(f, p + 16) as usize;
+        let data = (0..channels).map(|c| u32_at(f, p + 20 + c * 6)).sum();
         p += 18 + channels * 6;
         assert_eq!(&f[p..p + 4], b"8BIM");
         let blend: [u8; 4] = f[p + 4..p + 8].try_into().unwrap();
@@ -111,7 +114,7 @@ fn parse(f: &[u8]) -> Parsed<'_> {
             }
             q += 12 + len;
         }
-        out.records.push(Rec { name, rect, channels, blend, opacity, hidden: flags & 2 != 0, divider, type_tool });
+        out.records.push(Rec { name, rect, channels, data, blend, opacity, hidden: flags & 2 != 0, divider, type_tool });
         p = end;
     }
     out
@@ -372,6 +375,29 @@ fn the_profile_and_the_size_limit() {
     let o = RasterExportOptions { ppi: 72.0 * 301.0, ..RasterExportOptions::default() };
     let err = Renderer::new().export_region(&doc, doc.artboards[0].rect, RasterFormat::Psd, &o).unwrap_err();
     assert!(err.contains(&MAX_SIDE.to_string()), "{err}");
+}
+
+/// `doc` as a PSD whose layers hold at most `limit` bytes of channel data.
+fn export_within(doc: &Document, o: &RasterExportOptions, limit: u64) -> Result<Vec<u8>, String> {
+    psd::export_within(&mut Renderer::new(), doc, doc.artboards[0].rect, o, limit).map(|(file, _)| file)
+}
+
+/// The limit is given, so the test needs no picture of 4 GB.
+#[test]
+fn layers_past_the_limit_are_an_error_when_they_are_added() {
+    let doc = doc();
+    let o = opts(PsdOptions { max_editability: true, ..PsdOptions::default() });
+    let within = |o: &RasterExportOptions, limit: u64| export_within(&doc, o, limit);
+    let records = parse(&export(&doc, &o)).records;
+    let held: u64 = records.iter().map(|r| r.data as u64).sum();
+    assert!(records.len() > 1, "the document has several layers");
+    assert!(records.iter().all(|r| (r.data as u64) < held), "no record alone holds it all");
+    assert_eq!(within(&o, held).ok(), Some(export(&doc, &o)), "what fits is written as before");
+    let e = within(&o, held - 1).err().unwrap_or_default();
+    assert!(e.contains("4 GB"), "{e}");
+    // Without layers there is nothing to count.
+    let flat = opts(PsdOptions { layers: false, ..PsdOptions::default() });
+    assert_eq!(within(&flat, 0).ok(), Some(export(&doc, &flat)));
 }
 
 /// A descriptor value as the format's specification lays it out.
@@ -886,6 +912,23 @@ fn a_background_color_does_not_blend_with_the_art() {
     doc.layers.remove(0);
     let names: Vec<String> = rows(&export(&doc, &o)).into_iter().map(|r| r.0).collect();
     assert_eq!(names, ["Background", "Shading"]);
+}
+
+/// The layers a blend mode splits off, and the group over the background, count toward the limit.
+#[test]
+fn layers_split_for_blend_modes_count_toward_the_limit() {
+    let doc = shaded(|b| {
+        let n = grey(b, "Shade");
+        b.add(multiply(n));
+    });
+    let o = RasterExportOptions { background: Some([0, 128, 255]), ..opts(PsdOptions::default()) };
+    let file = export(&doc, &o);
+    let records = parse(&file).records;
+    assert_eq!(records.last().map(|r| r.name.as_str()), Some("Artwork"));
+    let held: u64 = records.iter().map(|r| r.data as u64).sum();
+    assert_eq!(export_within(&doc, &o, held), Ok(file), "what fits is written as before");
+    let e = export_within(&doc, &o, held - 1).err().unwrap_or_default();
+    assert!(e.contains("4 GB"), "{e}");
 }
 
 /// Blending that no PSD layer can hold: the layer stays one pixel layer, as it is drawn alone, and

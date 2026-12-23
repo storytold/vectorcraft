@@ -11,6 +11,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use vectorcraft_doc::{Artboard, CanvasKind, Document, Node, NodeKind, SYMBOL_SIZES, SymbolOverride};
 use vectorcraft_render::AntiAlias;
+use vectorcraft_render::addons::halftone::uncut_strokes;
 use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 use vectorcraft_render::encode::jpeg::{self, JpegOptions};
 use vectorcraft_render::encode::quantize::{Dither, PaletteOptions, Reduction};
@@ -359,11 +360,14 @@ impl RasterOptions {
     }
 
     /// The render and encoder settings: `ppi`, else 72 × `scale`, else the document's resolution,
-    /// within 0.01–64 pixels per point;
+    /// within 0.01–64 pixels per point (a `ppi` or `scale` that isn't positive is an error);
     /// `background`, else `page` (the document's background).
     fn settings(&self, page: Option<[u8; 3]>, document_ppi: f64) -> Result<RasterExportOptions> {
         if let Some(ppi) = self.ppi.filter(|p| !(p.is_finite() && *p > 0.0)) {
             return Err(bad(C, format!("ppi must be a positive number, not {ppi}")));
+        }
+        if let Some(scale) = self.scale.filter(|s| !(s.is_finite() && *s > 0.0)) {
+            return Err(bad(C, format!("scale must be a positive number, not {scale}")));
         }
         let ppi = self.ppi.unwrap_or_else(|| self.scale.map_or(document_ppi, |scale| 72.0 * scale));
         let color_model = parse(self.color_model.as_deref(), jpeg::ColorModel::from_id, "colorModel", "rgb, cmyk or gray")?;
@@ -1143,6 +1147,7 @@ fn encode_all_of(doc: &Document, format: &str, p: &Value, base: LinkBase<'_>) ->
     }
     let failed = vectorcraft_render::decode_failures();
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
+    let uncut_before = uncut_strokes();
     let (encoded, fallback) = with_lobe_fallback(|| encode_files(doc, f, p, base));
     let mut enc = encoded?;
     // Baking, flattening and drawing stop early when cancelled and leave a truncated result.
@@ -1159,6 +1164,11 @@ fn encode_all_of(doc: &Document, format: &str, p: &Value, base: LinkBase<'_>) ->
     }
     if let Some(w) = crate::cmd::rasterfx::rasterize_band_warning(band_fallbacks)
         && !enc.warnings.iter().any(|note| note.as_str() == w)
+    {
+        enc.warnings.push(w.into());
+    }
+    if let Some(w) = crate::cmd::rasterfx::uncut_strokes_warning(uncut_before)
+        && !enc.warnings.iter().any(|note| note == w)
     {
         enc.warnings.push(w.into());
     }
@@ -1369,6 +1379,12 @@ fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Re
             // The objects whose blending with the art below the PSD layers don't keep, once each.
             let (mut lost_blends, mut seen_blends) = (vec![], HashSet::new());
             let total = chosen.len() as u64;
+            // `ppi`, else `scale`, asking for more than the limit (`width` and `height` win over both).
+            let over_limit = match (size, o.ppi, o.scale) {
+                (None, Some(ppi), _) if ppi / 72.0 > 64.0 => Some(("ppi", ppi)),
+                (None, None, Some(scale)) if scale > 64.0 => Some(("scale", scale)),
+                _ => None,
+            };
             for (done, b) in chosen.into_iter().enumerate() {
                 vectorcraft_doc::cancel::check()?;
                 vectorcraft_doc::cancel::progress(done as u64, total, &format!("Rendering artboard {} of {total}", done + 1));
@@ -1396,6 +1412,12 @@ fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Re
                             b + 1
                         )]);
                     }
+                }
+                if let Some((key, requested)) = over_limit {
+                    enc.add_setting_notes([format!(
+                        "{key} {requested} needs more than 64 pixels per point: artboard {} was written {width} × {height} px",
+                        b + 1
+                    )]);
                 }
                 enc.maps.extend(imagemap::build(doc, region, scale, map, enc.files.len()));
                 let bytes = if format == RasterFormat::Psd {
