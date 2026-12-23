@@ -159,7 +159,7 @@ pub const FILE_BAD_OFFSET: i32 = -4;
 /// What `vc_file_read` returns: the read would take the run past
 /// [`crate::picked::MAX_FILE_BYTES`]; nothing was read.
 pub const FILE_BUDGET: i32 = -5;
-/// What `vc_file_read` returns: reading the file failed, or it is shorter than when it was picked.
+/// What `vc_file_read` returns: reading the file failed, or it no longer holds the bytes asked for.
 pub const FILE_FAILED: i32 = -6;
 
 /// Why a command a plug-in called with `vc_call` didn't run, or failed: the code `vc_call` returns

@@ -1107,7 +1107,8 @@ before. A name has no folder, no control or bidirectional characters, and at mos
 A read that fails returns `-1` when the run was given no file with that handle or the plug-in was removed or replaced
 since the run began, `-2` when the buffer doesn't lie inside the module's memory, `-3` when `out_cap` is over 16 MiB,
 `-4` for a negative offset, `-5` when the run would have read more than 64 MiB of its files, and `-6` when reading the
-file failed or the file is now shorter than when it was chosen. A read that returns `-1` to `-5` copies nothing. Read a
+file failed, also because the file is now too short to hold the bytes asked for. A shorter file is not noticed by a
+read of bytes it still holds. A read that returns `-1` to `-5` copies nothing. Read a
 file longer than 16 MiB in parts; of a file longer than 64 MiB, one run can read 64 MiB. The bytes cost one instruction
 of the run's budget for every 64. A read that returns `-6` counts in full toward the 64 MiB and the budget. Cancel and
 the time budget are checked before each MiB, so a read that the system holds up, as on a network drive that stopped
