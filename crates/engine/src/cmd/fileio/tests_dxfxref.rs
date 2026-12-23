@@ -341,6 +341,11 @@ fn a_drawing_with_only_a_missing_reference_names_it_when_it_cannot_be_placed() {
     s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
     let e = s.execute("file.place", &json!({"path": path, "dxf": {}})).unwrap_err().to_string();
     assert!(e.contains("has no art to place") && e.contains("`Plan`") && e.contains("wasn't found"), "{e}");
+    // The row of a batch that places the drawing names the reference too.
+    let batch = json!({"folder": dir.file(""), "placeInSameDocument": true, "commands": [{"command": "object.unlockAll"}]});
+    let r = s.execute("action.batch", &batch).unwrap();
+    let e = r["processed"][0]["error"].as_str().unwrap();
+    assert!(e.contains("has no art to place") && e.contains("`Plan`") && e.contains("wasn't found"), "{e}");
 }
 
 #[test]

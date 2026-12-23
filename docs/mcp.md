@@ -14547,16 +14547,18 @@ VectorCraft's own:
   changes only when a step saves it. `overrideSave` and `overrideExport` still point the steps' saves and exports into
   `destinationFolder` when it is given. A document that a step opens stays open and is not placed.
 - A file's art becomes one group named after the file, as an editable copy, with the resources it uses. It takes in the
-  art on and beside all the artboards and the artboards' background colors. Guides, hidden layers and template layers
-  are left out.
+  art on and beside all the artboards and the artboards' background colors. A layer with its own opacity, blending
+  mode, fills, strokes, effects or opacity mask becomes a group with them inside it. Guides, hidden layers and template
+  layers are left out.
 - The groups go on top of the active layer, in the order of the files. Each one is centered on the document's first
   artboard, as `file.place` centers art without `at`. They are selected after the batch.
 - All the groups are one undo step named by `label`, together with any edits the steps make to that document. A batch
   that places nothing adds no undo step.
 - A file with no art to place, with art that would lie outside the canvas, whose document a step closed, or that opens
   only as the embedded preview of an Affinity file gives an `error` like any other failed file, and `stopOnError`
-  applies to it. The files placed before it stay. When the whole batch ends in an error, such as the replay memory
-  limit, the placed groups are taken back.
+  applies to it. The error of a file with no art to place includes the warnings from opening it, such as an external
+  reference that was not found. The files placed before it stay. When the whole batch ends in an error, such as the
+  replay memory limit, the placed groups are taken back.
 - The file is closed after it is placed, so its row keeps what `document.open` warned of as `warnings`, with a line for
   each linked file that was not found. After a batch from the dialog, a message lists the first 10 warnings and counts
   the rest.

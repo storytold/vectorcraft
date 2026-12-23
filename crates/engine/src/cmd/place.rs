@@ -549,11 +549,14 @@ fn load_into(
     };
     let natural = clip.or_else(|| placed_bounds(&symbols, &nodes, matches!(format.id, "svg" | "svgz")));
     // What the read left out (a referenced drawing not found) can be why nothing is left.
-    let natural = natural.filter(|r| r.width() > 0.0 || r.height() > 0.0).ok_or_else(|| {
-        let none = format!("`{name}` has no art to place");
-        bad(cmd, if warnings.is_empty() { none } else { format!("{none}: {}", warnings.join("; ")) })
-    })?;
+    let natural = natural.filter(|r| r.width() > 0.0 || r.height() > 0.0).ok_or_else(|| no_art(&name, &warnings, cmd))?;
     Ok(Loaded { name, format, art: Art::Vector { src: Box::new(doc), nodes, clip }, natural, warnings, link: None, board })
+}
+
+/// The error for the file `name` that leaves nothing to place, with the `warnings` of its read.
+fn no_art(name: &str, warnings: &[String], cmd: &str) -> EngineError {
+    let none = format!("`{name}` has no art to place");
+    bad(cmd, if warnings.is_empty() { none } else { format!("{none}: {}", warnings.join("; ")) })
 }
 
 /// The box placed `nodes` are centered by: the bounds of what they draw, for the art of an SVG file
@@ -628,9 +631,11 @@ fn plugin_art(
 
 /// The art of the open document `st` as one group named `name`, for [`add_group`]: the art of every
 /// artboard and beside them, with the artboards' background colors behind it. Hidden and template
-/// layers and guides are left out, as File › Place leaves them out.
+/// layers and guides are left out, as File › Place leaves them out. A layer with a look of its own
+/// ([`has_look`]) becomes a group with that look. The error for a document without art gives
+/// `warnings`, those of the read of its file.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn document_group(st: &crate::DocState, name: &str, cmd: &str) -> Result<DocumentGroup> {
+pub(crate) fn document_group(st: &crate::DocState, name: &str, warnings: &[String], cmd: &str) -> Result<DocumentGroup> {
     let mut doc = (*st.doc).clone();
     super::links::anchor_missing_relative(&mut doc, super::links::LinkBase::of(st));
     doc.drop_edit_modes();
@@ -641,11 +646,11 @@ pub(crate) fn document_group(st: &crate::DocState, name: &str, cmd: &str) -> Res
     let fonts = doc.composite_fonts.clone();
     let _fonts = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&fonts);
     let layers = std::mem::take(&mut doc.layers);
-    let nodes = art_of(layer_art(&layers));
+    let shown = layers.iter().filter(|l| placeable(l));
+    let nodes = art_of(shown.flat_map(|l| if has_look(l) { std::slice::from_ref(l) } else { objects_of(l) }));
     let svg = matches!(fileio::extension(name).as_str(), "svg" | "svgz");
-    let natural = placed_bounds(&doc.symbol_boxes(), &nodes, svg)
-        .filter(|r| r.width() > 0.0 || r.height() > 0.0)
-        .ok_or_else(|| bad(cmd, format!("`{name}` has no art to place")))?;
+    let natural =
+        placed_bounds(&doc.symbol_boxes(), &nodes, svg).filter(|r| r.width() > 0.0 || r.height() > 0.0).ok_or_else(|| no_art(name, warnings, cmd))?;
     Ok(DocumentGroup { name: name.to_string(), src: Box::new(doc), nodes, natural })
 }
 
@@ -880,10 +885,28 @@ fn on_artboard(symbols: &SymbolBoxes, layers: &[Arc<Node>], board: Rect) -> Vec<
 /// The objects of the placeable `layers`, a clipping layer as itself: its objects alone would lose
 /// their clip, and its clipping path would come in as a loose path.
 fn layer_art(layers: &[Arc<Node>]) -> impl Iterator<Item = &Arc<Node>> {
-    layers.iter().filter(|l| placeable(l)).flat_map(|l| match &l.kind {
-        NodeKind::Layer { clip: true, .. } => std::slice::from_ref(l),
-        _ => l.children().map_or(&[][..], Vec::as_slice),
-    })
+    layers.iter().filter(|l| placeable(l)).flat_map(objects_of)
+}
+
+/// The objects of `layer`, or a clipping layer as itself.
+fn objects_of(layer: &Arc<Node>) -> &[Arc<Node>] {
+    match &layer.kind {
+        NodeKind::Layer { clip: true, .. } => std::slice::from_ref(layer),
+        _ => layer.children().map_or(&[][..], Vec::as_slice),
+    }
+}
+
+/// Whether the container `n` changes how its objects draw: opacity, blending, knockout, fills,
+/// strokes, effects or an opacity mask of its own.
+#[cfg(not(target_arch = "wasm32"))]
+fn has_look(n: &Node) -> bool {
+    n.opacity < 1.0
+        || n.blend != vectorcraft_color::BlendMode::Normal
+        || n.isolate
+        || n.knockout != vectorcraft_doc::Knockout::Neutral
+        || !n.appearance.items.is_empty()
+        || !n.appearance.effects.is_empty()
+        || n.extras().mask.is_some()
 }
 
 /// A clipping path of rectangle `r`, with id `id`.

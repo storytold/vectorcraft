@@ -418,7 +418,8 @@ impl SameDocument {
         if s.active().is_none() {
             return Err(bad(cmd, "`placeInSameDocument` needs an open document to place the files in"));
         }
-        if !s.previewing {
+        // As a step of another batch, the interaction holds that batch's own edits and stays open.
+        if !s.previewing && s.batch_stash.is_none() {
             // Typing or a drag in progress is an undo step of its own, before the batch's.
             super::super::edit::settle_interaction(s)?;
         }
@@ -443,16 +444,17 @@ impl SameDocument {
     fn place(&self, s: &mut Session, label: &str, path: &str, opened: Option<u64>, played: Result<(Value, Value)>) -> Result<Value> {
         const C: &str = "action.batch";
         let art = played.and_then(|(mut row, open)| {
-            let warnings = open_warnings(&open);
-            if !warnings.is_empty() {
-                row["warnings"] = json!(warnings);
-            }
             let file = s.documents().iter().find(|d| Some(d.uid) == opened);
             let file = file.ok_or_else(|| bad(C, "the action closed the file's document, so its art was not placed"))?;
             if file.preview_only {
                 return Err(bad(C, "only this Affinity file's embedded preview could be read, so it was not placed"));
             }
-            Ok((row, crate::cmd::place::document_group(file, &super::file_name(path), C)?))
+            let warnings = open_warnings(&open);
+            let group = crate::cmd::place::document_group(file, &super::file_name(path), &warnings, C)?;
+            if !warnings.is_empty() {
+                row["warnings"] = json!(warnings);
+            }
+            Ok((row, group))
         });
         let closed = match s.documents().iter().position(|d| Some(d.uid) == opened) {
             Some(index) => s.execute("file.close", &json!({"index": index})).map(drop),
@@ -470,13 +472,18 @@ impl SameDocument {
 }
 
 /// The warnings in the result of a `document.open`, with one for each linked file it did not find
-/// that no warning names.
+/// that no warning names. A warning names a file in single quotes, alone or at the end of a path.
 #[cfg(not(target_arch = "wasm32"))]
 fn open_warnings(open: &Value) -> Vec<String> {
     let given = open["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str);
     let mut warnings: Vec<String> = given.map(str::to_string).collect();
     for name in open["missingLinks"].as_array().into_iter().flatten().filter_map(|row| row["name"].as_str()) {
-        if !warnings.iter().any(|w| w.contains(name)) {
+        // The importers quote the path as the file writes it, spaces around it included.
+        let named = |w: &String| {
+            w.match_indices(name)
+                .any(|(at, _)| w[..at].trim_end().ends_with(['\'', '/', '\\', ':']) && w[at + name.len()..].trim_start().starts_with('\''))
+        };
+        if !warnings.iter().any(named) {
             warnings.push(format!("linked file '{name}' wasn't found"));
         }
     }
@@ -2143,7 +2150,11 @@ mod tests {
         let before = files.each_ref().map(|f| std::fs::read(f).unwrap());
         let mut s = target();
         let uid = s.active().unwrap().uid;
-        let square = json!([{"command": "shape.rectangle", "params": {"x": 60, "y": 10, "width": 30, "height": 30}}]);
+        // Without a stroke, the drawn art the group is centered by has the bounds of the paths.
+        let square = json!([
+            {"command": "paint.setStroke", "params": {"none": true}},
+            {"command": "shape.rectangle", "params": {"x": 60, "y": 10, "width": 30, "height": 30}},
+        ]);
         let r = place_batch(&mut s, &dir, json!({"commands": square})).unwrap();
         assert_eq!((&r["count"], &r["failed"]), (&json!(2), &json!(0)), "{r}");
         assert_eq!(s.documents().len(), 1, "the files are closed");
@@ -2260,6 +2271,47 @@ mod tests {
         assert!((bounds.width() - 230.0).abs() < 1e-6 && (bounds.height() - 80.0).abs() < 1e-6, "{bounds:?}");
     }
 
+    /// A layer's opacity stays on its art, on a group with the layer's name.
+    #[test]
+    fn batch_placing_keeps_the_look_of_a_layer() {
+        let dir = vectorcraft_testkit::TempDir::new("batch-place-layer-look");
+        let mut source = Session::new();
+        source.execute("file.new", &json!({"width": 100, "height": 80})).unwrap();
+        source.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        let layer = source.active().unwrap().doc.layers[0].clone();
+        source.execute("transparency.set", &json!({"ids": [layer.id.0], "opacity": 50})).unwrap();
+        source.execute("document.save", &json!({"path": dir.join("a.vectorcraft").to_string_lossy()})).unwrap();
+        let mut s = target();
+        let r = place_batch(&mut s, &dir, json!({})).unwrap();
+        assert_eq!(r["failed"], 0, "{r}");
+        let children = s.active().unwrap().doc.layers[0].children().unwrap();
+        assert_eq!(children.len(), 1);
+        let members = children[0].children().unwrap();
+        assert_eq!(members.len(), 1);
+        assert_eq!((members[0].name.as_ref(), members[0].opacity), (layer.name.as_ref(), 0.5));
+        assert!(matches!(members[0].kind, vectorcraft_doc::NodeKind::Group { .. }));
+    }
+
+    /// Undo takes back the edits that came before a placing batch in the same `command.batch`.
+    #[test]
+    fn a_placing_batch_keeps_the_undo_of_the_steps_before_it() {
+        let dir = vectorcraft_testkit::TempDir::new("batch-place-nested");
+        write_svg(&dir, "a.svg", "#f00");
+        let mut s = target();
+        let steps = s.active().unwrap().history.undo.len();
+        let place = json!({"folder": dir.to_string_lossy(), "placeInSameDocument": true, "commands": [{"command": "object.unlockAll"}]});
+        let commands = json!([
+            {"command": "shape.rectangle", "params": {"x": 0, "y": 0, "width": 20, "height": 20}},
+            {"command": "action.batch", "params": place},
+        ]);
+        s.execute("command.batch", &json!({"commands": commands})).unwrap();
+        assert_eq!(placed_groups(&s).len(), 2, "the rectangle and the file's group");
+        while s.active().unwrap().history.undo.len() > steps {
+            s.execute("edit.undo", &json!({})).unwrap();
+        }
+        assert!(placed_groups(&s).is_empty());
+    }
+
     /// The row of a placed file names the linked file that was not found; other rows have no warnings.
     #[test]
     fn batch_placing_gives_the_warnings_of_each_file() {
@@ -2272,6 +2324,16 @@ mod tests {
         assert!(r["processed"][0].get("warnings").is_none(), "{r}");
         let warnings = r["processed"][1]["warnings"].as_array().unwrap();
         assert_eq!(warnings.iter().filter(|w| w.as_str().unwrap().contains("gone.png")).count(), 1, "{warnings:?}");
+    }
+
+    /// Each missing file has one line, also when its name ends another missing file's name.
+    #[test]
+    fn open_warnings_name_each_missing_file_once() {
+        for path in ["11.png", "img/11.png", r"C:\img\11.png", "Disk:Art:11.png", " 11.png "] {
+            let given = format!("linked image '{path}' not found: a placeholder keeps its place until it is relinked");
+            let open = json!({"warnings": [&given], "missingLinks": [{"name": "11.png"}, {"name": "1.png"}]});
+            assert_eq!(open_warnings(&open), [given.as_str(), "linked file '1.png' wasn't found"]);
+        }
     }
 
     /// A clip that shows no art does not move the group off center, as with File › Place.
