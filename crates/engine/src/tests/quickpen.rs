@@ -2529,11 +2529,27 @@ fn art_hides_what_is_below_it_as_the_canvas_draws_it() {
         check(&format!("a layer's own fill at {opacity}"), &d, hides);
         let mut art = Node::group(NodeId(0), vec![Arc::new(faded.clone())]);
         own_fill(&mut art, opacity);
-        let instance = Node::new(sheet, NodeKind::SymbolInstance { symbol: "Sheet".into(), xf: craft_geom::Affine::IDENTITY });
-        let mut d = above(instance);
-        let art = Arc::new(d.reid(&art));
-        d.symbols.push(vectorcraft_doc::Symbol { name: "Sheet".into(), art, dynamic: false });
-        check(&format!("the own fill of a group in a symbol, at {opacity}"), &d, hides);
+        let placed = |art: &Node| {
+            let instance = Node::new(sheet, NodeKind::SymbolInstance { symbol: "Sheet".into(), xf: craft_geom::Affine::IDENTITY });
+            let mut d = above(instance);
+            let art = Arc::new(d.reid(art));
+            d.symbols.push(vectorcraft_doc::Symbol { name: "Sheet".into(), art, dynamic: false });
+            d
+        };
+        check(&format!("the own fill of a group in a symbol, at {opacity}"), &placed(&art), hides);
+        // Two members without a fill, and a geometry effect that moves the group off the point or not.
+        for (by, over) in [(2, true), (60, false)] {
+            let empty = || {
+                let mut n = square(NodeId(0));
+                n.appearance = Appearance::basic(Paint::None, Paint::None, 1.0).into();
+                Arc::new(n)
+            };
+            let mut art = Node::group(NodeId(0), vec![empty(), empty()]);
+            own_fill(&mut art, opacity);
+            let params = json!({"moveH": by});
+            art.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+            check(&format!("the own fill of a group in a symbol moved by {by}, at {opacity}"), &placed(&art), over && hides);
+        }
     }
     // The fill of a group that holds the object paints the object's shape too, so it covers no end of it,
     // and neither does that of a group with a member that is passed over.

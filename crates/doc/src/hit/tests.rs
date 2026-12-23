@@ -3223,6 +3223,15 @@ fn a_warped_image_hides_what_is_below_its_pieces() {
         assert!(hides(40.0, 50.0), "the folded piece, masked {masked}");
         assert!(!hides(30.0, 50.0), "just past the folded edge, masked {masked}");
         assert!(!hides(10.0, 90.0), "past the fold, masked {masked}");
+        if !masked {
+            // An opacity mask added to each piece shows what is below it.
+            let dark = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art());
+            let NodeKind::Group { children, .. } = &mut d.node_mut(image).unwrap().kind else { panic!("the pieces are in a group") };
+            for piece in children {
+                Arc::make_mut(piece).extras_mut().mask = Some(Box::new(crate::OpacityMask::new(dark.clone(), true)));
+            }
+            assert!(hit_test_hiding_art(&d, below, Point::new(70.0, 30.0), SELECTING, &|id| id == below).is_none(), "a mask added to the pieces");
+        }
     }
 }
 

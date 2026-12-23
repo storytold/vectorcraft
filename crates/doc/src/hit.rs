@@ -175,9 +175,11 @@ impl HitOptions {
 }
 
 /// Does `n` have an opacity mask that is not disabled? Not the one that cuts a piece of a mesh-warped
-/// image, which only gives the piece its outline ([`Node::knockout_outline`]).
+/// image, which only gives the piece its outline ([`Node::knockout_outline`]). A piece that a clipping
+/// path cuts, a group, has only a mask that was added to it.
 fn has_active_mask(n: &Node) -> bool {
-    n.extras().mask.as_deref().is_some_and(|m| !m.disabled) && n.knockout_outline().is_none()
+    let cuts_piece = || matches!(n.kind, NodeKind::Image(_)) && n.knockout_outline().is_some();
+    n.extras().mask.as_deref().is_some_and(|m| !m.disabled) && !cuts_piece()
 }
 
 /// Whether the pixels of an image can be decoded, as far as is known: true until a decode has failed.
@@ -4224,7 +4226,13 @@ impl FindPart<'_> {
         if !opt.hides_below || outline || !opt.hits_fill(&n.appearance) {
             return None;
         }
-        own_fill_hit(&self.art.place(n, whole)?, self.p, opt, self.symbols)
+        // Where its own geometry effects draw the fill, as in [`hit_any`].
+        let placed = self.art.place(n, whole)?;
+        if let Some(art) = drawn_art(self.symbols, &placed, false) {
+            let _off = DrawnOff::set();
+            return art.iter().rev().find_map(|a| hit_any(a, self.p, opt, self.symbols));
+        }
+        own_fill_hit(&placed, self.p, opt, self.symbols)
     }
 }
 
