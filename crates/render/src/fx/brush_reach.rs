@@ -6,7 +6,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use craft_geom::{BezPath, union_opt};
+use craft_geom::{BezPath, FillRule, PathData, union_opt};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::placed_document::ReadDocument;
 use vectorcraft_doc::{Document, SymbolOverride, symbol_overrides::dynamic_art};
@@ -15,7 +15,7 @@ use super::bounds::{
     apply, each_brushed_piece, effect_cull_bounds, effected_path, item_effects, item_raster, node_bezpath, painted_art, painted_reach, paints, ran,
     rasterize_stage, spread, staged_reach, with_own_raster_reach, with_raster_reach,
 };
-use super::predicates::has_object_fx;
+use super::predicates::{has_fx, has_object_fx};
 use super::{Affine, AppearanceItem, GeomContext, Node, NodeKind, Rect, Shape, SymbolBoxes, effects};
 
 /// Budget for evaluating symbol instances, inline graphics, placed documents and live objects in one measurement.
@@ -430,11 +430,131 @@ impl Measure<'_, '_> {
 /// The bounds of `pieces`, a stroke's brush art, without the unpainted objects in them such as a
 /// tile's frame. A piece draws whatever its own visibility.
 pub(crate) fn pieces_bounds<P: std::borrow::Borrow<Node>>(symbols: &SymbolBoxes, pieces: &[P]) -> Option<Rect> {
-    pieces.iter().map(<P as std::borrow::Borrow<Node>>::borrow).filter(|p| crate::bounds::result_piece_paints(p)).fold(None, |acc, piece| {
+    painted_pieces(symbols, pieces).fold(None, |acc, art| union_opt(acc, effect_cull_bounds(symbols, &art)))
+}
+
+/// The area that `pieces`, a stroke's brush art, paint, as one clean path to fill non-zero, and
+/// whether the art can leave parts of that area clear. The fills and strokes of paths give their own
+/// shapes, strokes without their dashes when `solid_dashes` draws them so. Images give their frames
+/// and clip groups their clipping paths, which their art may not fill. Other art, such as type,
+/// symbol instances and art with effects or an opacity mask, gives its whole box. An area with more
+/// than [`OUTLINE_ANCHORS`] anchors, or one that is empty or cannot be united, is `bounds`, those of
+/// the pieces ([`pieces_bounds`]).
+pub(crate) fn pieces_outline<P: std::borrow::Borrow<Node>>(symbols: &SymbolBoxes, pieces: &[P], bounds: Rect, solid_dashes: bool) -> (BezPath, bool) {
+    let mut painted = PaintedShapes { symbols, solid_dashes, shapes: vec![], left: OUTLINE_ANCHORS, loose: false };
+    for art in painted_pieces(symbols, pieces) {
+        if !painted.object(&art) {
+            break;
+        }
+    }
+    let shapes: Vec<_> = painted.shapes.iter().map(|(path, rule)| (path, *rule)).collect();
+    let area = if painted.left > 0 { craft_pathops::try_unite_all(&shapes).ok() } else { None };
+    match area.filter(|area| !area.is_empty()) {
+        Some(area) => (area.to_bezpath(), painted.loose),
+        None => (bounds.to_path(0.1), true),
+    }
+}
+
+/// The most anchors [`pieces_outline`] unites.
+const OUTLINE_ANCHORS: usize = 1 << 14;
+
+/// The painted art of each of `pieces` that paints, visible whatever its own visibility.
+fn painted_pieces<P: std::borrow::Borrow<Node>>(symbols: &SymbolBoxes, pieces: &[P]) -> impl Iterator<Item = Node> {
+    pieces.iter().map(<P as std::borrow::Borrow<Node>>::borrow).filter(|p| crate::bounds::result_piece_paints(p)).map(|piece| {
         let mut art = crate::bounds::painted_result_art(symbols.document(), piece);
         art.visible = true;
-        union_opt(acc, effect_cull_bounds(symbols, &art))
+        art
     })
+}
+
+/// The shapes that brush art covers ([`pieces_outline`]).
+struct PaintedShapes<'a, 'd> {
+    symbols: &'a SymbolBoxes<'d>,
+    solid_dashes: bool,
+    shapes: Vec<(PathData, FillRule)>,
+    /// How many more anchors the shapes may have.
+    left: usize,
+    /// Whether a shape can reach past the art it stands for.
+    loose: bool,
+}
+
+impl PaintedShapes<'_, '_> {
+    /// Add the shapes of painted art `n`; false once they have too many anchors.
+    fn object(&mut self, n: &Node) -> bool {
+        // Effects and an opacity mask change the shape, as does an appearance on anything but a path.
+        let plain = n.extras().mask.is_none()
+            && !n.appearance.effects.iter().any(|e| e.visible)
+            && !has_fx(n)
+            && !has_object_fx(n)
+            && !effects::has_pathfinder(n);
+        let painted: Vec<_> = n.appearance.items.iter().filter(|i| paints(i) && i.opacity() > 0.0).collect();
+        match &n.kind {
+            NodeKind::Path { rule, .. } | NodeKind::Compound { rule, .. } if plain => {
+                let path = PathData::from_bezpath(&node_bezpath(n).unwrap_or_default());
+                // Outlining a stroke takes as long as its path has anchors.
+                if !self.take(&path) {
+                    return false;
+                }
+                let areas: Option<Vec<_>> = painted.iter().map(|item| self.area(&path, *rule, item)).collect();
+                if let Some(areas) = areas {
+                    return areas.into_iter().all(|(area, rule)| self.add(area, rule));
+                }
+            }
+            NodeKind::Group { children, clip: false } | NodeKind::Layer { children, clip: false, .. } if plain && painted.is_empty() => {
+                // The first member of a Shaper group is its source art, which is not drawn.
+                let drawn = children.iter().skip(usize::from(n.extras().shaper.is_some()));
+                return drawn.filter(|c| c.visible && c.opacity > 0.0 && !c.is_guide() && !c.is_template()).all(|c| self.object(c));
+            }
+            NodeKind::Group { children, clip: true } if plain && children.first().is_none_or(|c| clips_alone(c)) => return self.clip_region(n),
+            NodeKind::Image(_) if plain && painted.is_empty() => return self.clip_region(n),
+            _ => {}
+        }
+        self.loose = true;
+        effect_cull_bounds(self.symbols, n).is_none_or(|b| self.add(craft_geom::shapes::rectangle(b), FillRule::NonZero))
+    }
+
+    /// The area that `item` of a path without effects paints along `path`; `None` when it is not
+    /// known.
+    fn area(&self, path: &PathData, rule: FillRule, item: &AppearanceItem) -> Option<(PathData, FillRule)> {
+        // An outward contour gradient paints past the path.
+        if item.paint().contour_outset() > 0.0 {
+            return None;
+        }
+        match item {
+            AppearanceItem::Fill(_) => Some((path.clone(), rule)),
+            AppearanceItem::Stroke(s) if s.brush.is_some() => None,
+            AppearanceItem::Stroke(s) => {
+                let solid = (self.solid_dashes && s.dash.is_some()).then(|| vectorcraft_doc::StrokeLayer { dash: None, ..s.clone() });
+                let area = effects::stroke::try_outline_region(path, rule, solid.as_ref().unwrap_or(s)).ok()?;
+                Some((area, FillRule::EvenOdd))
+            }
+        }
+    }
+
+    /// Add the region that image or clip group `n` is drawn in.
+    fn clip_region(&mut self, n: &Node) -> bool {
+        self.loose = true;
+        effects::clip_outline(n).is_none_or(|(path, rule)| self.add(PathData::from_bezpath(&path), rule))
+    }
+
+    fn add(&mut self, shape: PathData, rule: FillRule) -> bool {
+        let fits = self.take(&shape);
+        self.shapes.push((shape, rule));
+        fits
+    }
+
+    /// Count the anchors of `path`; false when there are too many.
+    fn take(&mut self, path: &PathData) -> bool {
+        self.left = self.left.saturating_sub(path.subpaths.iter().map(|s| s.anchors.len()).sum());
+        self.left > 0
+    }
+}
+
+/// Whether clipping path `c` paints nothing outside the region it clips to: strokes and the frame
+/// of type are not clipped.
+fn clips_alone(c: &Node) -> bool {
+    let paint = c.clip_paint();
+    paint.stroke.is_none() && paint.background.is_none()
 }
 
 /// The largest axis-aligned expansion of a square under the linear transform.
@@ -489,6 +609,52 @@ mod tests {
         for visible in [true, false] {
             group.visible = visible;
             assert_eq!(brush_art_bounds_before_raster(&symbols, &group), Some(plain), "visible: {visible}");
+        }
+    }
+
+    /// The outline of brush art covers overlapping shapes once, whichever way they run, strokes by
+    /// their width and a symbol instance by its box. It leaves out unpainted and hidden objects, and
+    /// stops at the clipping path of a clip group.
+    #[test]
+    fn the_outline_of_brush_art_covers_what_it_paints() {
+        let (doc, _) = inline_nib_file();
+        let symbols = doc.symbol_boxes();
+        let square = |x: f64, y: f64| shapes::rectangle(Rect::new(x, y, x + 20.0, y + 20.0));
+        let black = || Paint::solid(Color::BLACK);
+        let filled = |path| Arc::new(Node::path(NodeId(9), path, Appearance::basic(black(), Paint::None, 0.0)));
+        // Mirrored, the second square runs the other way.
+        let back = square(-30.0, 10.0).transformed(Affine::scale_non_uniform(-1.0, 1.0));
+        let frame = Node::path(NodeId(9), square(-200.0, 0.0), Appearance::basic(Paint::None, Paint::None, 0.0));
+        let mut hidden = (*filled(square(-100.0, 0.0))).clone();
+        hidden.visible = false;
+        let line = Node::path(NodeId(9), shapes::line(Point::new(50.0, 0.0), Point::new(50.0, 40.0)), Appearance::basic(Paint::None, black(), 10.0));
+        let clip = Node::new(NodeId(9), NodeKind::Group { children: vec![filled(square(100.0, 0.0)), filled(square(110.0, 0.0))], clip: true });
+        let nib = Node::new(NodeId(9), NodeKind::SymbolInstance { symbol: "Nib".into(), xf: Affine::translate((300.0, 0.0)) });
+        let overlap = Node::group(NodeId(9), vec![filled(square(0.0, 0.0)), filled(back), Arc::new(frame), Arc::new(hidden)]);
+        let pieces = [overlap, line, clip, nib];
+        let bounds = pieces_bounds(&symbols, &pieces).unwrap();
+        let (outline, loose) = pieces_outline(&symbols, &pieces, bounds, false);
+        assert!(loose, "the instance's box");
+        assert!(!pieces_outline(&symbols, &pieces[..2], bounds, false).1, "paths give their own shapes");
+        let inside = |x: f64, y: f64| outline.winding(Point::new(x, y));
+        for (what, x, y) in [
+            ("the first square", 5.0, 5.0),
+            ("where the squares overlap", 15.0, 15.0),
+            ("the second square", 25.0, 25.0),
+            ("within the line's width", 46.0, 20.0),
+            ("the clipping path", 105.0, 10.0),
+            ("the instance", 350.0, 50.0),
+        ] {
+            assert_eq!(inside(x, y).abs(), 1, "{what}");
+        }
+        for (what, x, y) in [
+            ("past the line's width", 57.0, 20.0),
+            ("the clipped art past the clipping path", 125.0, 10.0),
+            ("the unpainted frame", -190.0, 10.0),
+            ("the hidden square", -90.0, 10.0),
+            ("between the squares and the line", 35.0, 5.0),
+        ] {
+            assert_eq!(inside(x, y), 0, "{what}");
         }
     }
 

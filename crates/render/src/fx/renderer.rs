@@ -696,7 +696,18 @@ impl Renderer {
         // One of several placements of a path's Rasterize image ([`Self::draw_staged`]).
         let placement = self.fx_placement.take();
         let (slot, kept) = placement.as_ref().map_or((0, None), |(slot, kept)| (*slot, Some(&**kept)));
-        let content = Content { node: n, owner: None, cache: Some(slot), reach, object: reach, outline: Some((g, rule)), bounds, kept, split: None };
+        let content = Content {
+            node: n,
+            owner: None,
+            cache: Some(slot),
+            reach,
+            object: reach,
+            outline: Some((g, rule)),
+            loose: false,
+            bounds,
+            kept,
+            split: None,
+        };
         let mut items = cached.map(|cache| &mut cache.items);
         self.raster_fx(ctx, f, &content, &rfx, rfx.len() == 1, &mut |r, c, fr| r.paint_items(c, fr, paints, g, rule, &gctx, items.as_deref_mut()));
         ctx.set_transform(Affine::IDENTITY);
@@ -853,6 +864,7 @@ impl Renderer {
                     reach,
                     object: reach,
                     outline: region.as_deref().map(|r| (&r.0, r.1)),
+                    loose: false,
                     bounds,
                     kept: None,
                     split: None,
@@ -1290,6 +1302,7 @@ impl Renderer {
                     reach: content.reach,
                     object: content.object,
                     outline: content.outline,
+                    loose: content.loose,
                     bounds: content.bounds,
                     kept: kept.as_ref(),
                     split: None,
@@ -1304,6 +1317,7 @@ impl Renderer {
                     reach,
                     object: content.object,
                     outline,
+                    loose: content.loose && image.is_none(),
                     bounds: spread,
                     kept: content.kept.filter(|_| split == at),
                     split: kept.as_ref(),
@@ -1397,9 +1411,11 @@ impl Renderer {
             paint(self, ctx, f);
         }
         // Above the content: inner glows, clipped to its outline. An image's glow follows its
-        // visible pixels, not its frame (#5308).
+        // visible pixels, not its frame (#5308), as does that of brush art that is not only paths.
         let Some((g, rule)) = content.outline else { return };
-        let pixels = matches!(content.node.kind, NodeKind::Image(_));
+        let pixels = content.loose || matches!(content.node.kind, NodeKind::Image(_));
+        // Brush art casts its glow at full opacity, as the outline of paths does.
+        let solid = content.loose.then(|| crate::RenderOptions { coverage_opacity: true, ..f.opts.clone() });
         for fx in rfx {
             let RasterFx::InnerGlow { mode, opacity, blur, color, center } = fx else { continue };
             if *opacity == 0.0 {
@@ -1426,7 +1442,7 @@ impl Renderer {
                         c.push_layer(None, Some(peniko::BlendMode::new(peniko::Mix::Normal, peniko::Compose::DestOut)), None, None, None);
                     }
                     // The glow is cast by the pixels' alpha alone (the filter takes no color from them).
-                    paint(r, c, fr);
+                    paint(r, c, &Frame { opts: solid.as_ref().unwrap_or(fr.opts), ..*fr });
                     if !*center {
                         c.pop_layer();
                     }
@@ -1444,11 +1460,11 @@ impl Renderer {
                 c.pop_layer();
             });
             if pixels {
-                // Mask only this isolated glow, never the base image or the canvas. The image's
+                // Mask only this isolated glow, never the content or the canvas. The content's
                 // alpha is painted again on the destination grid, even when the source was coarse.
                 ctx.set_transform(Affine::IDENTITY);
                 ctx.push_layer(None, Some(peniko::BlendMode::new(peniko::Mix::Normal, peniko::Compose::DestIn)), None, None, None);
-                self.inside_layer(|r| paint(r, ctx, f));
+                self.inside_layer(|r| paint(r, ctx, &Frame { opts: solid.as_ref().unwrap_or(f.opts), ..*f }));
                 ctx.pop_layer();
             }
             ctx.pop_layer();

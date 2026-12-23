@@ -1419,6 +1419,10 @@ impl Renderer {
         // The silhouette Feather and Create Clipping Mask clip to: the content's, or after a Rasterize
         // on white without a clipping mask, its image.
         let mut image_outline: Option<BezPath> = None;
+        // The alpha Feather takes when the content can leave parts of its outline clear: that of the
+        // content before the effects, or of its Rasterize image.
+        let alpha = |pm: &Pixmap| pm.data().iter().map(|p| p.a).collect::<Vec<u8>>();
+        let mut art = (content.loose && chain.iter().any(|fx| matches!(fx, RasterFx::Feather { .. }))).then(|| alpha(pm));
         for (i, fx) in chain.iter().enumerate() {
             let before = bounds;
             bounds = fx.spread(before, space.line);
@@ -1431,9 +1435,10 @@ impl Renderer {
                     blur(pm.data_as_u8_slice_mut(), wz, hz, radius / 2.0 / space.px)
                 }
                 RasterFx::Feather { radius } => {
+                    let drawn = art.as_deref().filter(|_| image_outline.is_none());
                     effects::pixel::gaussian_rgba(pm.data_as_u8_slice_mut(), wz, hz, radius / 2.0 / space.px);
                     if let Some((g, rule)) = outline {
-                        self.feather_pixels(pm, frame, g, rule, radius / space.px);
+                        self.feather_pixels(pm, frame, (g, rule), drawn, radius / space.px);
                     }
                 }
                 RasterFx::Pixel(p) => p.apply(pm.data_as_u8_slice_mut(), wz, hz, space),
@@ -1459,6 +1464,9 @@ impl Renderer {
                     }
                     if r.white && !r.clipping_mask {
                         image_outline = Some(bounds.to_path(0.1));
+                    }
+                    if art.is_some() && (i == 0 || r.white) {
+                        art = Some(alpha(pm));
                     }
                 }
                 _ => {}
@@ -1673,10 +1681,17 @@ impl Renderer {
     /// Feather's fade: `pm` within the silhouette `g`, clear on the outline and full `radius`
     /// pixels inside it, by each pixel's distance from the outline. The blurred content alone is
     /// still half opaque on the outline, so clipping it there left a hard edge (#9761). A grid too
-    /// large to measure is clipped as before.
-    fn feather_pixels(&mut self, pm: &mut vello_cpu::Pixmap, frame: &Frame, g: &BezPath, rule: FillRule, radius: f64) {
+    /// large to measure is clipped to `g`. `drawn` is the alpha of the content before the blur, when
+    /// it can leave parts of `g` clear, which are then outside the silhouette too.
+    fn feather_pixels(&mut self, pm: &mut vello_cpu::Pixmap, frame: &Frame, (g, rule): (&BezPath, FillRule), drawn: Option<&[u8]>, radius: f64) {
         let mask = self.silhouette(pm, frame, g, rule);
-        let coverage: Vec<u8> = mask.data().iter().map(|c| c.a).collect();
+        let clip: Vec<u8> = mask.data().iter().map(|c| c.a).collect();
+        let mut coverage = clip.clone();
+        // Measured against the strongest alpha: the opacity of the whole content is not coverage.
+        let full = f64::from(drawn.into_iter().flatten().copied().max().unwrap_or(0).max(1));
+        for (c, drawn) in coverage.iter_mut().zip(drawn.into_iter().flatten()) {
+            *c = (*c).min((f64::from(*drawn) * 255.0 / full).ceil() as u8);
+        }
         let (w, h) = (pm.width() as usize, pm.height() as usize);
         // Below half scale the grid's margin is under a pixel, so an outline near the grid's edge
         // can leave no clear pixel outside it there. Where the silhouette ends inside the grid,
@@ -1694,7 +1709,7 @@ impl Renderer {
         }
         let fade = effects::pixel::feather_fade(&padded, pw, h + t + b, radius)
             .map(|fade| fade.chunks_exact(pw).skip(t).take(h).flat_map(|row| row[l..l + w].to_vec()).collect::<Vec<u8>>())
-            .unwrap_or(coverage);
+            .unwrap_or(clip);
         scale_pixels(pm, fade);
     }
 
@@ -1870,7 +1885,10 @@ impl Renderer {
                 .take(MAX_RASTERIZE)
                 .last();
             let clips = rfx.iter().any(|fx| matches!(fx, RasterFx::InnerGlow { .. } | RasterFx::Feather { .. }));
-            let outline = (rasterize.is_some() || clips).then(|| match item {
+            // A brushed stroke paints its brush art, which can reach past the plain stroke.
+            let masks = clips || rfx.iter().any(|fx| matches!(fx, RasterFx::Rasterize(r) if r.clipping_mask));
+            let art = self.item_brush_area(f, n, source, item, ig, masks);
+            let outline = (rasterize.is_some() || (clips && art.is_none())).then(|| match item {
                 AppearanceItem::Fill(_) => ig.clone(),
                 AppearanceItem::Stroke(st) => {
                     #[cfg(test)]
@@ -1883,25 +1901,26 @@ impl Renderer {
             let outset = n.appearance.outset();
             let orule = if item.is_fill() { rule } else { FillRule::NonZero };
             // Each item's shadows get their own cache slots.
-            // Rasterize measures the painted area. Explicit clips keep the original silhouette.
-            // A brushed stroke paints its brush art, which can reach past the plain stroke.
-            let art = self.item_brush_bounds(f, n, source, item, ig);
+            // Rasterize measures the painted area. Explicit clips keep the original silhouette, which
+            // for a brushed stroke is that of its brush art.
             let bounds = outline.as_ref().zip(rasterize).map(|(outline, r)| {
                 let plain = || rasterize_item_bounds(item, ig, rule, outline, f, r);
-                match art {
-                    Some(art) if outline.elements().is_empty() => art,
-                    Some(art) => art.union(plain()),
+                match &art {
+                    Some(art) if outline.elements().is_empty() => art.bounds,
+                    Some(art) => art.bounds.union(plain()),
                     None => plain(),
                 }
             });
-            let reach = bounds.into_iter().chain(art).fold(ib.inflate(outset, outset), |acc, b| acc.union(b));
+            let reach = bounds.into_iter().chain(art.as_ref().map(|a| a.bounds)).fold(ib.inflate(outset, outset), |acc, b| acc.union(b));
+            let brushed = art.as_ref().and_then(|a| a.outline.as_ref());
             let content = Content {
                 node: n,
                 owner: None,
                 cache: Some((j + 1) << 8),
                 reach,
                 object: reach,
-                outline: outline.as_ref().map(|g| (g, orule)),
+                outline: brushed.map(|(g, _)| (&**g, FillRule::NonZero)).or(outline.as_ref().map(|g| (g, orule))),
+                loose: brushed.is_some_and(|(_, loose)| *loose),
                 bounds,
                 kept: None,
                 split: None,
@@ -1914,16 +1933,24 @@ impl Renderer {
         }
     }
 
-    /// The bounds of the brush art that `item`, drawn for the item `source` of `n`, paints along
-    /// `ig` ([`Self::paint_item`]); `None` for a fill, a plain stroke and a stroke whose brush is
-    /// unknown.
-    fn item_brush_bounds(&mut self, f: &Frame, n: &Node, source: &AppearanceItem, item: &AppearanceItem, ig: &BezPath) -> Option<Rect> {
+    /// Where the brush art that `item`, drawn for the item `source` of `n`, paints along `ig`
+    /// ([`Self::paint_item`]) lies, with its outline when `outlined` asks for it; `None` for a fill,
+    /// a plain stroke and a stroke whose brush is unknown.
+    fn item_brush_area(
+        &mut self,
+        f: &Frame,
+        n: &Node,
+        source: &AppearanceItem,
+        item: &AppearanceItem,
+        ig: &BezPath,
+        outlined: bool,
+    ) -> Option<crate::brush_fx::BrushArea> {
         let item = crate::renderer::coverage_item(f, item);
         let AppearanceItem::Stroke(st) = item.as_ref() else { return None };
         if st.width <= 0.0 {
             return None;
         }
-        self.brush_bounds(f, n, ig, st, source)
+        self.brush_area(f, n, ig, st, source, outlined)
     }
 
     /// Paint one fill or stroke of `n` on its geometry `ig` (bounds `ib`).

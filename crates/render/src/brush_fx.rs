@@ -36,15 +36,25 @@ pub(crate) struct Entry {
 /// coverage mode.
 type BrushKey = (u64, usize, u64, bool);
 
-/// The bounds of brush art ([`Renderer::brush_bounds`]) and what they were measured with: the
-/// path, the stroke, the inputs of a raster of the object (the brush library among them), and the
-/// stroke trimming key with the placed documents' reads revision.
+/// The area of brush art ([`Renderer::brush_area`]) and what it was measured with: the path, the
+/// stroke, the inputs of a raster of the object (the brush library among them), and the stroke
+/// trimming key with the placed documents' reads revision.
 pub(crate) struct ArtBounds {
     path: BezPath,
     stroke: StrokeLayer,
     inputs: crate::fx::Inputs,
     at: (u64, u64),
-    bounds: Option<Rect>,
+    /// `None` when the art paints nothing.
+    area: Option<BrushArea>,
+}
+
+/// Where brush art paints.
+#[derive(Clone)]
+pub(crate) struct BrushArea {
+    pub bounds: Rect,
+    /// The outline of the art to fill non-zero, and whether the art can leave parts of it clear
+    /// ([`crate::fx::pieces_outline`]), when it was asked for.
+    pub outline: Option<(Arc<BezPath>, bool)>,
 }
 
 /// Can the brush art of `brush` along a stroke `st` show symbol or pattern art: does the stroke
@@ -88,13 +98,13 @@ pub(crate) struct BrushCache {
     definitions: Vec<(String, Weak<Node>)>,
     /// Brush art per stroke and path.
     pub(crate) entries: FrameCache<BrushKey, Entry>,
-    /// The bounds of the brush art of strokes with effects of their own, kept apart from the art so
+    /// The areas of the brush art of strokes with effects of their own, kept apart from the art so
     /// that a frame that draws a kept image needs no art, whether or not `entries` has room for it.
     pub(crate) bounds: FrameCache<BrushKey, ArtBounds>,
     /// How many times [`Renderer::brush_pieces`] made brush art.
     #[cfg(test)]
     pub(crate) made: usize,
-    /// How many times [`Renderer::brush_bounds`] measured brush art.
+    /// How many times [`Renderer::brush_area`] measured brush art.
     #[cfg(test)]
     pub(crate) measured: usize,
 }
@@ -289,11 +299,19 @@ impl Renderer {
         self.brushes.stroke(st)
     }
 
-    /// The bounds of the brush art of stroke `st` of `n` along `bp`, measured once while it is used
-    /// and nothing the art is made from or shows changes. `source` is the item of `n` that `st`
-    /// comes from. `None` when the stroke has no brush or an unknown one, and when its art paints
-    /// nothing.
-    pub(crate) fn brush_bounds(&mut self, f: &Frame, n: &Node, bp: &BezPath, st: &StrokeLayer, source: &AppearanceItem) -> Option<Rect> {
+    /// Where the brush art of stroke `st` of `n` along `bp` paints, with its outline when `outlined`
+    /// asks for it, measured once while it is used and nothing the art is made from or shows
+    /// changes. `source` is the item of `n` that `st` comes from. `None` when the stroke has no
+    /// brush or an unknown one, and when its art paints nothing.
+    pub(crate) fn brush_area(
+        &mut self,
+        f: &Frame,
+        n: &Node,
+        bp: &BezPath,
+        st: &StrokeLayer,
+        source: &AppearanceItem,
+        outlined: bool,
+    ) -> Option<BrushArea> {
         st.brush.as_ref()?;
         // The inputs hold the key of the brush library, so a hit needs no brush: another document
         // drawn in the frame (a placed file) parses the library again with new brushes.
@@ -305,8 +323,9 @@ impl Renderer {
             && e.inputs == inputs
             && e.stroke == *st
             && e.path == *bp
+            && e.area.as_ref().is_none_or(|a| !outlined || a.outline.is_some())
         {
-            return e.bounds;
+            return e.area.clone();
         }
         #[cfg(test)]
         {
@@ -314,11 +333,19 @@ impl Renderer {
         }
         let (pieces, _) = self.brush_pieces(f, n, bp, st, source)?;
         // Drawing the art notes any stroke lobe fallback in it.
-        let bounds = crate::effects::stroke::without_lobe_fallback(|| crate::fx::pieces_bounds(f.symbols, &pieces));
-        let bytes = size_of::<(BrushKey, ArtBounds)>() + lru::path_bytes(bp);
-        let entry = ArtBounds { path: bp.clone(), stroke: st.clone(), inputs, at, bounds };
+        let area = crate::effects::stroke::without_lobe_fallback(|| {
+            let bounds = crate::fx::pieces_bounds(f.symbols, &pieces)?;
+            let outline = outlined.then(|| {
+                let (outline, loose) = crate::fx::pieces_outline(f.symbols, &pieces, bounds, f.opts.solid_dashes);
+                (Arc::new(outline), loose)
+            });
+            Some(BrushArea { bounds, outline })
+        });
+        let outline = area.as_ref().and_then(|a| a.outline.as_ref()).map_or(0, |(g, _)| lru::path_bytes(g));
+        let bytes = size_of::<(BrushKey, ArtBounds)>() + lru::path_bytes(bp) + outline;
+        let entry = ArtBounds { path: bp.clone(), stroke: st.clone(), inputs, at, area: area.clone() };
         self.brushes.bounds.insert(key, entry, bytes, stamp);
-        bounds
+        area
     }
 
     /// The brush art of stroke `st` of `n` along `bp`, from the brush cache when it holds it, and

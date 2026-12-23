@@ -21,6 +21,9 @@ pub(super) struct Content<'a> {
     /// Its silhouette: Feather and Inner Glow clip to it (without one, Feather only blurs and
     /// Inner Glow is skipped).
     pub(super) outline: Option<(&'a BezPath, FillRule)>,
+    /// Whether the content can leave parts of `outline` clear: Feather and Inner Glow then follow
+    /// the pixels it draws there.
+    pub(super) loose: bool,
     /// What Rasterize makes its image over: the object's [`drawn_bounds`] as far as the effects
     /// before it spread them (`None`: `reach`).
     pub(super) bounds: Option<Rect>,
