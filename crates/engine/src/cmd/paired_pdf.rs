@@ -148,16 +148,18 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let encode = |printing: bool| {
         let mut d = source.as_ref().clone();
-        d.layers.retain(|l| Some(l.id) == marks || if printing { artwork(l) } else { l.id == contour });
+        d.layers.retain(|l| {
+            selected(l) || (printing && artwork(l) && l.visible && matches!(l.kind, NodeKind::Layer { printable: true, template: false, .. }))
+        });
         for entry in d.layers.iter_mut().filter(|n| selected(n)) {
             let n = Arc::make_mut(entry);
-            n.visible = true;
+            n.visible = !printing || Some(n.id) == marks;
             if let NodeKind::Layer { printable, .. } = &mut n.kind {
-                *printable = true;
+                *printable = n.visible;
             }
         }
         d.drop_lookup_cache();
-        let settings = json!({"compatibility":"1.6","createLayers":false,"preserveEditing":false,"includeNonPrinting":false,
+        let settings = json!({"compatibility":"1.6","createLayers":printing,"preserveEditing":false,"includeNonPrinting":false,
                             "useArtboards":true,"range":"all"});
         fileio::check_linked_scripts(CMD, "pdf", st, &settings)?;
         fileio::check_linked_images(CMD, "pdf", st, &d, &settings)?;
@@ -209,7 +211,7 @@ mod tests {
     }
 
     #[test]
-    fn both_pages_share_only_the_marks_and_have_identical_boxes() {
+    fn matching_pages_keep_cut_paths_hidden_and_nonprinting_only_on_print() {
         let mut s = job().unwrap();
         let original = Arc::clone(&s.doc().unwrap().doc);
         let dir = TempDir::new("paired-pdf");
@@ -223,8 +225,17 @@ mod tests {
         for file in [&a, &b] {
             assert!(!String::from_utf8_lossy(file).contains("/EmbeddedFiles"));
         }
-        let (print, cut) = (paths(&vectorcraft_pdf::import(&a).unwrap()), paths(&vectorcraft_pdf::import(&b).unwrap()));
+        let mut reopened = vectorcraft_pdf::import(&a).unwrap();
+        let hidden = reopened.layers.iter().find(|l| l.name.as_deref() == Some("Knife")).unwrap();
+        assert!(!hidden.visible);
+        assert!(matches!(hidden.kind, NodeKind::Layer { printable: false, .. }));
+        let all = paths(&reopened);
+        reopened.layers.retain(|l| l.visible);
+        let print = paths(&reopened);
+        // Inspect every path in the cut PDF, including any hidden content.
+        let cut = paths(&vectorcraft_pdf::import(&b).unwrap());
         let has = |v: &[craft_geom::Rect], x: f64| v.iter().any(|r| (r.x0 - x).abs() < 0.01);
+        assert!(has(&all, 320.));
         assert!(has(&print, 120.) && !has(&print, 320.), "{print:?}");
         assert!(has(&cut, 320.) && !has(&cut, 120.), "{cut:?}");
         let marks = |v: Vec<craft_geom::Rect>| v.into_iter().filter(|r| r.x1 < 100. || r.x0 > 700.).collect::<Vec<_>>();
@@ -258,7 +269,11 @@ mod tests {
         s.execute(CMD, &p).unwrap();
         assert!(dir.join("Panel_corte.pdf").exists());
         let bytes = std::fs::read(dir.join("Panel-art.pdf")).unwrap();
-        let print = paths(&vectorcraft_pdf::import(&bytes).unwrap());
+        let mut reopened = vectorcraft_pdf::import(&bytes).unwrap();
+        let contours = |r: &&craft_geom::Rect| (r.x0 - 320.).abs() < 0.01 || (r.x0 - 520.).abs() < 0.01;
+        assert_eq!(paths(&reopened).iter().filter(contours).count(), 1);
+        reopened.layers.retain(|l| l.visible);
+        let print = paths(&reopened);
         assert!(!print.iter().any(|r| (r.x0 - 320.).abs() < 0.01 || (r.x0 - 520.).abs() < 0.01));
     }
 }
