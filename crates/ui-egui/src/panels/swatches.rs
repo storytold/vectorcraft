@@ -273,11 +273,16 @@ impl Model {
 
     /// The selected row `old` becomes `new`, or leaves the selection with `None`; the lead and the anchor follow.
     fn replace(&mut self, old: &SwatchKey, new: Option<&SwatchKey>) {
-        let moved = |k: &SwatchKey| if k == old { new.cloned() } else { Some(k.clone()) };
         let s = &mut self.state.selection;
-        s.items = s.items.iter().filter_map(moved).collect();
-        s.lead = s.lead.as_ref().and_then(moved);
-        s.anchor = s.anchor.as_ref().and_then(moved);
+        match new {
+            Some(new) => s.items.iter_mut().filter(|k| *k == old).for_each(|k| k.clone_from(new)),
+            None => s.items.retain(|k| k != old),
+        }
+        for k in [&mut s.lead, &mut s.anchor] {
+            if k.as_ref() == Some(old) {
+                *k = new.cloned();
+            }
+        }
     }
 }
 
