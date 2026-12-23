@@ -1187,8 +1187,7 @@ const MAX_BOX_OBJECTS: usize = 65_536;
 /// nested in them included, may expand to. The boxes of the first one that needs more and of all
 /// after it grow by the conservative reach instead. Type itself uses none of them.
 fn box_with_type(symbols: &SymbolBoxes, n: &Node, left: &mut usize) -> Option<Rect> {
-    use vectorcraft_doc::live::{is_live, reserve_placement_work, with_placement_work};
-    use vectorcraft_effects::outline_art;
+    use vectorcraft_doc::live::{is_live, with_placement_work};
     let visual = n.visual_bounds_with(symbols);
     let reach = vectorcraft_effects::type_reach_within(symbols, n);
     if reach == 0.0 {
@@ -1202,23 +1201,13 @@ fn box_with_type(symbols: &SymbolBoxes, n: &Node, left: &mut usize) -> Option<Re
     if !members.is_empty() {
         return members.into_iter().fold(visual, |b, c| craft_geom::union_opt(b, box_with_type(symbols, c, left)));
     }
-    let doc = Some(symbols.document());
-    let outlined = || match &n.kind {
-        NodeKind::SymbolInstance { symbol, .. } => symbols
-            .measure_art(symbol, |art| {
-                // Charged before the art is copied.
-                reserve_placement_work(|| art.count_with_masks()).then(|| outline_art(doc, n, Some(&dynamic_art(art, n)))).flatten()
-            })
-            .flatten(),
-        _ => outline_art(doc, n, None),
-    };
     let drawn = if matches!(&n.kind, NodeKind::SymbolInstance { .. }) || is_live(n) {
         let grown = visual.map(|b| b.inflate(reach, reach));
         if *left == 0 {
             return grown;
         }
         let expanded = with_placement_work(left, || {
-            let drawn = outlined();
+            let drawn = outlined(symbols, n);
             let objects = drawn.as_ref().map_or(1, Node::count_with_masks);
             (drawn, objects)
         });
@@ -1229,10 +1218,33 @@ fn box_with_type(symbols: &SymbolBoxes, n: &Node, left: &mut usize) -> Option<Re
         };
         drawn
     } else {
-        outlined()
+        outlined(symbols, n)
     };
     // The outlines keep the symbol instances nested in the art, which can hold type as well.
     craft_geom::union_opt(visual, drawn.and_then(|d| box_with_type(symbols, &d, left)))
+}
+
+/// `n` as its outlines ([`vectorcraft_effects::outline_art`]). In bounded placement
+/// ([`vectorcraft_doc::live::with_placement_work`]), the objects of a symbol instance's art are
+/// reserved before the art is copied, and the most that its 9-slice guides can cut the art into
+/// before it is cut. `None` when they do not fit.
+fn outlined(symbols: &SymbolBoxes, n: &Node) -> Option<Node> {
+    use vectorcraft_doc::live::reserve_placement_work;
+    use vectorcraft_effects::outline_art;
+    let doc = symbols.document();
+    let NodeKind::SymbolInstance { symbol, xf } = &n.kind else { return outline_art(Some(doc), n, None) };
+    symbols
+        .measure_art(symbol, |art| {
+            let count = art.count_with_masks();
+            if !reserve_placement_work(|| count) {
+                return None;
+            }
+            let art = dynamic_art(art, n);
+            let pieces = || doc.symbol_slice_map(symbol, *xf).map_or(0, |map| map.most_placed(&art, doc));
+            let fits = reserve_placement_work(|| usize::try_from(pieces()).unwrap_or(usize::MAX).saturating_sub(count));
+            fits.then(|| outline_art(Some(doc), n, Some(&art))).flatten()
+        })
+        .flatten()
 }
 
 /// Any visible raster effect (shadow, glow, blur, feather) in `effects`?
@@ -1244,18 +1256,41 @@ pub(super) fn has_raster(effects: &[vectorcraft_doc::Effect]) -> bool {
 mod box_with_type_tests {
     use super::*;
     use std::sync::Arc;
-    use vectorcraft_doc::{BlendSpacing, BlendSpec, CharStyle, Document, NodeId, RepeatKind, RepeatSpec, Symbol};
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, CharStyle, Document, NodeId, RepeatKind, RepeatSpec, Symbol, SymbolNineSlice};
+
+    /// Type at (0, `y`) whose character stroke paints a miter spike past its box.
+    fn wedge(id: u64, y: f64) -> Arc<Node> {
+        let style = CharStyle { stroke: Paint::solid(Color::BLACK), stroke_width: 8.0, stroke_miter_limit: 10.0, ..Default::default() };
+        let t = vectorcraft_text::test_fonts::wedge_type(Point::new(0.0, y), style).unwrap();
+        Arc::new(Node::new(NodeId(id), NodeKind::Text(Box::new(t))))
+    }
+
+    /// The pieces that 9-slice guides cut the art of a symbol instance into are reserved before the
+    /// art is cut, so an instance whose art fits in the limit but whose pieces do not is not placed.
+    #[test]
+    fn nine_slice_pieces_are_reserved_before_the_art_is_cut() {
+        // Each wedge crosses the guides, which cut it into several clip groups.
+        let crowd = Arc::new(Node::group(NodeId(1), (0..100).map(|i| wedge(10 + i, i as f64)).collect()));
+        let xf = Affine::scale_non_uniform(2.0, 1.0);
+        for (guides, limit, fits) in [(false, 500, true), (true, 500, false), (true, MAX_BOX_OBJECTS, true)] {
+            let mut d = Document::new(300.0, 300.0);
+            d.symbols.push(Symbol { dynamic: false, name: "Crowd".into(), art: crowd.clone() });
+            d.set_symbol_nine_slice("Crowd", guides.then(SymbolNineSlice::default));
+            let instance = Node::new(NodeId(2), NodeKind::SymbolInstance { symbol: "Crowd".into(), xf });
+            let (mut left, mut placed) = (limit, false);
+            vectorcraft_doc::live::with_placement_work(&mut left, || {
+                placed = outlined(&d.symbol_boxes(), &instance).is_some();
+                ((), 0)
+            });
+            assert_eq!(placed, fits, "guides: {guides}, limit: {limit}, {left} left");
+        }
+    }
 
     /// The live objects inside a live object, and the art of a symbol instance, count toward the
     /// objects that measuring may expand to.
     #[test]
     fn expanded_objects_count_toward_the_limit_wherever_they_are_nested() {
         const LIMIT: usize = 500;
-        let style = CharStyle { stroke: Paint::solid(Color::BLACK), stroke_width: 8.0, stroke_miter_limit: 10.0, ..Default::default() };
-        let wedge = |id, y| {
-            let t = vectorcraft_text::test_fonts::wedge_type(Point::new(0.0, y), style.clone()).unwrap();
-            Arc::new(Node::new(NodeId(id), NodeKind::Text(Box::new(t))))
-        };
         let spec = BlendSpec { spacing: BlendSpacing::Steps(3), ..Default::default() };
         let blend = Node::new(NodeId(3), NodeKind::Blend { children: vec![wedge(1, 0.0), wedge(2, 200.0)], spec: Box::new(spec) });
         // 100 copies of the blend, each with two keys and three steps.
