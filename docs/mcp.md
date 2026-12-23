@@ -12938,6 +12938,16 @@ the dialog on those settings next time.
 `"joins": 3`, `"rows": "many"` or `"addGuides": "yes"`, and change nothing. A distance still takes a string with a unit
 (`"5 mm"`). `joins` must be `miter`, `round` or `bevel`. Omitting a param or giving null keeps its default.
 
+`object.path.offsetPath` puts one new object above each selected path or group and returns their ids; a group gives a
+group of its paths' offsets. Clipping paths and hidden and locked members of a group get no offset. When a selected
+group clips, or has opacity, a blend mode, an opacity mask, isolated blending, knockout, fills, strokes or effects of
+its own, or holds such a group, the offsets go inside it instead, each directly above its original, so the group's
+clipping path and look apply to them. The returned ids are then those of the objects inside the group. A plain group in
+there gets a group of offsets above it. A compound shape, a graph, other live or generated art, a group used as a
+clipping path and a group with a Pathfinder effect keep their members: a group of offsets goes above each one, with its
+opacity, blend mode, isolated blending, knockout and opacity mask, and with an unpainted copy of its clipping path if it
+clips.
+
 `object.path.cleanUp` with `hairlineSlivers: true` also removes hairline slivers: closed paths and compound paths with
 a visible fill, no visible stroke and no effect, so thin that no circle `sliverWidth` across fits inside their fill
 (Unpainted Objects covers shapes with no paint). A compound path is measured as one fill, so a compound path with one

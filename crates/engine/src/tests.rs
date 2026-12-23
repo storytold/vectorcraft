@@ -137,6 +137,7 @@ mod newart;
 mod newdoc;
 mod objects_on_path;
 mod objexpand;
+mod offset_groups;
 mod opacitymask;
 mod outlineobject;
 pub(super) mod outlinestroke;
