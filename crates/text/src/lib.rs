@@ -460,6 +460,10 @@ pub struct TextLayout {
     /// span between the brackets with what hangs outside them ([`Self::fit_scale`]'s first guess
     /// for Dynamic Text). `None` for other type and for a path with no length.
     pub path_fill: Option<(f64, f64)>,
+    /// Type on a path: how far along its path the first glyph starts, as the line is aligned (a
+    /// centred or right-aligned line without the tracking after its last character). `None` for
+    /// other type and for a path with no length.
+    pub path_start: Option<f64>,
     /// Inline graphics, in text order.
     pub inlines: Vec<InlineGlyph>,
     /// List markers, in text order.
@@ -486,6 +490,7 @@ impl Default for TextLayout {
             frames: Vec::new(),
             fit_scale: 1.0,
             path_fill: None,
+            path_start: None,
             inlines: Vec::new(),
             markers: Vec::new(),
             repeat_marks: Vec::new(),
