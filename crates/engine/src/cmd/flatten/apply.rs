@@ -2523,6 +2523,8 @@ pub(crate) fn placed_art_shows_transparency(doc: &Document, o: &FlattenOptions) 
     if !doc.has_placed() {
         return false;
     }
+    // The files are looked up by their key alone below: in what this document mounts here.
+    let _reads = doc.nest_placed_reads();
     let shown = doc.with_placed_art().into_owned();
     let mut sc = Scratch::new(shown.clone(), o.clone());
     let plain: Vec<Node> = shown.layers.iter().map(|l| sc.prepared_art(l, false)).collect();
