@@ -25,9 +25,9 @@
 //!   gives it its paint, as Make Compound Path takes the paint of a path it joins.
 //! - `groupItems.createFromFile()` places the file as `file.place` does by default without a link: at its
 //!   own size, centered on the first artboard (a CAD drawing: laid out on it), and a multi-page file
-//!   by its first page. The group goes on top of the layer's or group's contents, and the document's on
-//!   top of the current layer. An image file, a text file, or a file whose first page or artboard
-//!   shows no art is refused.
+//!   by its first page (an HP-GL plot: by every page with art, each in its own place). The group goes on
+//!   top of the layer's or group's contents, and the document's on top of the current layer. An image
+//!   file, a text file, or a file whose first page or artboard shows no art is refused.
 //! - `artboards.add` and `artboards.insert` stop at [`super::MAX_ARTBOARDS`] artboards in a
 //!   document, the limit `Documents.add` uses. Two artboards may have the same name.
 //! - A layer's or artboard's `name` takes a number or a boolean as `String()` writes it.

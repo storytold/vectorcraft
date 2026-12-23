@@ -303,6 +303,34 @@ fn create_from_file_takes_the_first_artboard_with_its_swatches_and_symbols() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// An HP-GL plot comes in with the art of each page in its own place and no clipping path, as
+/// `file.place` places one, also when nothing is drawn before its first page advance.
+#[test]
+fn create_from_file_brings_in_every_page_of_a_plot() {
+    let base = folder("group-from-plot");
+    let plot = base.join("main/pages.plt");
+    for start in ["IN;SP1;", "IN;SP1;PG;"] {
+        std::fs::write(&plot, format!("{start}PA0,0;PD1016,0;PU;PG;PA0,0;PD0,1016;PU;")).unwrap();
+        let mut s = session();
+        let out = log(
+            &mut s,
+            &base,
+            &format!(
+                "var g = app.activeDocument.groupItems.createFromFile(new File('{}')); vc.log([g.typename, g.clipped, g.pathItems.length]);",
+                js_path(&plot)
+            ),
+        );
+        assert_eq!(out, vec![json!(["GroupItem", false, 2])], "{start}");
+        let st = s.active().unwrap();
+        let group = st.doc.layers[0].children().unwrap().last().unwrap();
+        let pages: Vec<_> = group.children().unwrap().iter().map(|n| n.geometric_bounds().unwrap()).collect();
+        // An inch across on the first page, an inch down on the second, which lies to its right.
+        assert!((pages[0].width() - 72.0).abs() < 1e-6 && (pages[1].height() - 72.0).abs() < 1e-6, "{start}: {pages:?}");
+        assert!(pages[1].x0 > pages[0].x1, "{start}: {pages:?}");
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
 /// An image, a text file and a file whose first artboard shows no art are refused, as are a value that
 /// is no `File`, a missing file and one the script may not read. The document stays as it was, the id
 /// it gives next included.

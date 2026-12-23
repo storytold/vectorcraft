@@ -5086,7 +5086,8 @@ through `$`:
   `groupItems.createFromFile(imageFile)` takes a `File` and embeds its vector art as one group in the same place as
   `groupItems.add()`. The art keeps the size and position `file.place` gives it by default: its own size, centered on
   the first artboard (a CAD drawing is laid out on that artboard), with the first page of a multi-page file, clipped
-  to the page. The group is named after the file, the swatches, symbols, patterns and brushes the art uses join the
+  to the page. An HP-GL plot brings in every page with art instead, unclipped and each in its own place (see HP-GL
+  import). The group is named after the file, the swatches, symbols, patterns and brushes the art uses join the
   document, and warnings go to the Script Console. The selection, the current layer and isolation mode stay as they are.
   The file, at most 256 MiB, must be one the script may read. A missing file, an image, a text file, a file whose first
   page or artboard has no art or only hidden art, a hidden or locked layer or group, and a group that `file.place` refuses as `parent` (see Place) throw and change nothing.
