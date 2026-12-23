@@ -1197,10 +1197,12 @@ fn each_transform_copy_of_a_masked_member_with_its_own_effect_carries_its_mask()
         let g = Node::new(NodeId(10), NodeKind::Group { children: members, clip: clipped });
         let g = with_effect(g, effect("distort.transform", serde_json::json!({"moveH": 300, "copies": 1})));
         let art = evaluate_container(None, &g).unwrap();
-        let copies = art.children().unwrap().last().unwrap().children().expect("the member and its copy are objects of their own");
+        // Art drawn as several pieces is copied whole, so a copy can sit in a group of its own.
+        let mut copies = vec![];
+        art.walk(&mut |c| copies.extend(c.extras().mask.is_some().then_some(c)));
         // The member is on top of its copy.
         assert_eq!(copies.len(), 2, "{what}");
-        for (c, x) in copies.iter().zip([400.0, 100.0]) {
+        for (c, x) in copies.into_iter().zip([400.0, 100.0]) {
             let mask = c.extras().mask.as_deref().unwrap().art.geometric_bounds().unwrap();
             assert!((mask.x0 - x).abs() < 1e-6 && (mask.width() - 100.0).abs() < 1e-6, "{what}: the mask is at {mask:?}");
             let drawn = c.geometric_bounds().unwrap();
