@@ -146,6 +146,13 @@ enum Sought {
 /// rectangle much larger than the canvas, with finite width, height and area.
 const TILE_PAGE: Rect = Rect::new(-1e100, -1e100, 1e100, 1e100);
 
+/// The page in the space of art that `transform` places. An unrestricted tile search stays
+/// unrestricted there.
+fn source_page(page: Rect, transform: Affine) -> Rect {
+    let page = if page == TILE_PAGE { TILE_PAGE } else { transform.inverse().transform_rect_bbox(page) };
+    if page.area().is_finite() && [page.x0, page.y0, page.x1, page.y1].iter().all(|v| v.is_finite()) { page } else { TILE_PAGE }
+}
+
 /// Where an object is drawn.
 #[derive(Clone, Copy, Default)]
 struct At {
@@ -445,14 +452,7 @@ impl<'s, 'a> Search<'s, 'a> {
                 NodeKind::PlacedDocument(p) => p.mounted_art(doc).is_some_and(|(art, transform, origin)| {
                     transform.determinant().abs() > 0.0
                         && self.with_origin(origin, |search| {
-                            // An unrestricted tile search stays unrestricted in source space.
-                            let page = if page == TILE_PAGE { TILE_PAGE } else { transform.inverse().transform_rect_bbox(page) };
-                            let page = if page.area().is_finite() && [page.x0, page.y0, page.x1, page.y1].iter().all(|v| v.is_finite()) {
-                                page
-                            } else {
-                                TILE_PAGE
-                            };
-                            !search.charge(&art) || search.node(&art, Some(page), At { in_brush: false, ..at })
+                            !search.charge(&art) || search.node(&art, Some(source_page(page, transform)), At { in_brush: false, ..at })
                         })
                 }),
                 _ => vectorcraft_doc::live::with_generation_budget(super::nodes::generation_limit(), || {
@@ -712,11 +712,10 @@ impl<'s, 'a> Search<'s, 'a> {
                 let shows = if page.is_some() { self.may_show(source) } else { source(self) };
                 (shows, self.ex.painted_box(art))
             });
-            if !shows || page.is_none() {
-                return shows;
-            }
+            let Some(page) = page.filter(|_| shows) else { return shows };
+            // The writer draws the art in text space, so an uneven transform stretches its strokes.
             bounds.is_none_or(|bounds| meets(xf * g.xf, bounds))
-                && g.placed_colour(xf).is_some_and(|art| !self.charge(&art) || self.root(&art, page, at))
+                && g.placed_colour(Affine::IDENTITY).is_some_and(|art| !self.charge(&art) || self.root(&art, Some(source_page(page, xf)), at))
         })
     }
 
@@ -1082,6 +1081,30 @@ mod tests {
             let mut ex = Exporter::new(&d, &set);
             let page = Rect::new(0.0, 0.0, 100.0, 100.0);
             assert_eq!(ex.shows_transparency(page, vectorcraft_doc::MAX_SYMBOL_NODES), shows, "type placed by {xf:?}");
+        }
+    }
+
+    /// Type stretched 4 times across and squeezed as much down stretches the stroke of its glyph's
+    /// art, which then covers x = 74 to 106. At the even scale of 1 it would end at x = 94.
+    #[test]
+    fn a_color_glyphs_stroke_counts_where_uneven_type_stretches_it() {
+        let mut line = Node::path(
+            NodeId(0),
+            shapes::line((500.0, 0.0).into(), (500.0, -500.0).into()),
+            Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 400.0),
+        );
+        line.opacity = 0.5;
+        let mut t = TextObject::point(craft_geom::Point::ZERO, "A", vectorcraft_doc::CharStyle::default());
+        t.xf = Affine::translate((50.0, 50.0)) * Affine::scale_non_uniform(4.0, 0.25);
+        let d = Document::new(300.0, 100.0);
+        let mut text = TextArt::new(&d, &t);
+        let glyph = &mut text.layout.glyphs[0];
+        (glyph.colour, glyph.xf) = (Some(Arc::new(line)), Affine::scale(0.02));
+        let set = crate::PdfSettings::default();
+        let ex = Exporter::new(&d, &set);
+        for (x, shows) in [(0.0, true), (100.0, true), (110.0, false)] {
+            let mut search = Search::new(&ex, Sought::Transparency, vectorcraft_doc::MAX_SYMBOL_NODES);
+            assert_eq!(search.color_glyphs(&text, Some(Rect::new(x, 0.0, x + 40.0, 100.0)), At::default()), shows, "page at {x}");
         }
     }
 
