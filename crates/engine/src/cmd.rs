@@ -11,6 +11,7 @@ pub use assets::{collects_art, export_file_names as asset_export_file_names};
 mod attributes;
 pub mod bevels;
 pub mod bookmarks;
+pub mod bristle_strokes;
 pub mod brushlib;
 mod brushsym;
 mod buildcmds;

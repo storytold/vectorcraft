@@ -20,6 +20,7 @@ pub(crate) mod blendfidelity;
 mod blendopts;
 mod blendpaint;
 mod blendspine;
+mod bristle_strokes;
 mod brushlib;
 mod brushsym;
 mod build;
