@@ -963,7 +963,7 @@ fn collinear_cubic_with_endpoint_handles_keeps_its_outline() {
 
 #[test]
 fn nearly_collinear_turns_keep_the_same_lobe_classification_at_each_fit() {
-    // The third curve starts with a tight turn next to its handles, both near its start.
+    // The third curve starts with a tight turn, next to handles on and near its start.
     let curves = [("M0 0 C1 0 1 .005 0 .005", 20.0, true), ("M0 0 C1 0 1 0 0 0", 20.0, false), ("M0 0 C0 0 0 .015 20 0", 60.0, true)];
     for (svg, width, has_lobe) in curves {
         let st = StrokeLayer::new(Paint::solid(Color::BLACK), width);

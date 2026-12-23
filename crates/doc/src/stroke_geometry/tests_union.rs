@@ -278,16 +278,32 @@ fn two_handles_next_to_one_end_point_keep_the_whole_stroke() {
 }
 
 /// A turn next to an end point sweeps the stroke's inner side too, which nothing else covers on a
-/// curve shorter than half the stroke's width. The tolerance doesn't change that.
+/// curve shorter than half the stroke's width, and nothing behind a butt cap that it doesn't turn
+/// through. The tolerance doesn't change that.
 #[test]
-fn a_turn_next_to_an_end_point_sweeps_both_sides_at_every_tolerance() {
-    for svg in ["M0 0 C0 0 0 0.015 20 0", "M0 0 C0 0 0 0.005 20 0", "M0 0 C0 0.001 0.004 -0.003 20 0", "M0 0 C-0.001 0 5 6 20 0"] {
+fn a_turn_next_to_an_end_point_sweeps_what_the_curve_does_at_every_tolerance() {
+    // Each leaves (0, 0) down the page and turns to the right at once, the short way.
+    let curves = [
+        "M0 0 C0 0 0 0.015 20 0",
+        "M0 0 C0 0 0 0.005 20 0",
+        "M0 0 C0 0.001 0 0 20 0",
+        "M0 0 C0 0.001 0.004 -0.003 20 0",
+        "M0 0 C0 0.0019 -0.02 -0.02 20 0",
+    ];
+    for svg in curves {
         for path in both_ways(BezPath::from_svg(svg).unwrap()) {
             for tol in [0.25, 0.01, 0.005, 0.001] {
                 let outline = expand(&path, &kurbo::Stroke::new(WIDTH).with_caps(kurbo::Cap::Butt), tol);
-                assert_eq!(bare(&path, &outline, &|_| WIDTH), None, "{} at {tol}", path.to_svg());
+                let painted = [(25.0, -5.0), (15.0, -20.0), (-8.0, 20.0), (-8.0, -20.0), (-20.0, -8.0)].map(|p| outline.winding(p.into()) != 0);
+                assert_eq!(painted, [true, true, true, false, false], "{} at {tol}", path.to_svg());
             }
         }
+    }
+    // This one turns to 0.95 radians and back at once. The point is on the normal at 0.885.
+    let swing = BezPath::from_svg("M0 0 C0.0000085 0.00000025 -0.0054 0.00031 3.8 0").unwrap();
+    for path in both_ways(swing) {
+        let outline = expand(&path, &kurbo::Stroke::new(WIDTH).with_caps(kurbo::Cap::Butt), 0.01);
+        assert_ne!(outline.winding(Point::new(-19.35, 15.83)), 0, "{}", path.to_svg());
     }
 }
 
