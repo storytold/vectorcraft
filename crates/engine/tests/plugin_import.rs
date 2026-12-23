@@ -258,6 +258,8 @@ fn file_open_lists_only_the_extensions_it_opens_with_an_importer() {
     assert!(fileio::open_extensions().contains(&"tcl"));
     let filters: Vec<_> = fileio::open_filters().collect();
     assert!(filters.contains(&("Test test.claimed", &["tcl"][..])), "{filters:?}");
+    let at = |label: &str| filters.iter().position(|f| f.0 == label);
+    assert!(at("Targa") < at("Test test.claimed") && at("Test test.claimed") < at("TIFF"), "sorted among the formats: {filters:?}");
     assert!(!filters.iter().any(|(label, _)| *label == "Test test.claimedonly"), "{filters:?}");
     assert!(filters.contains(&("Composite fonts", vectorcraft_engine::cmd::compositefonts::EXTS)), "{filters:?}");
     s.execute("plugin.remove", &json!({"id": "test.claimed"})).unwrap();
