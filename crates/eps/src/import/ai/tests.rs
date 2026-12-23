@@ -2438,16 +2438,17 @@ fn a_layer_keeps_its_own_transparency() {
     assert_eq!(art(&doc)[0].opacity, 0.5, "the group's own state");
     // A layer whose last object is a gradient mesh: an `Xy` right after the mesh's end is the
     // layer's when `LB` follows (directly or after the layer's `Xd` and `7 () XW`), and the mesh's
-    // when its own `6 () XW` follows.
+    // when its own `6 () XW` follows. So it is for a mesh that comes in as a group of its patches.
     let corner =
         |x: i32, y: i32, next: (i32, i32), prev: (i32, i32)| format!("%_[1 1 1 1 {x} {y} {} {} 1 {} {} 1] /N X#\n", next.0, next.1, prev.0, prev.1);
-    let mesh = format!(
-        "0 0.8 0 0 0 Xy\n/Mesh X!\n%_(DeviceRGB) /CS X#\n%_[0 0] /P X#\n{}{}{}{}%_0 /E X#\n/End X!\n",
+    let patch = format!(
+        "%_[0 0] /P X#\n{}{}{}{}%_0 /E X#\n",
         corner(0, 0, (0, 10), (10, 0)),
         corner(0, 40, (10, 40), (0, 30)),
         corner(40, 40, (40, 30), (30, 40)),
         corner(40, 0, (30, 0), (40, 10)),
     );
+    let mesh = |patches: usize| format!("0 0.8 0 0 0 Xy\n/Mesh X!\n%_(DeviceRGB) /CS X#\n{}/End X!\n", patch.repeat(patches));
     for (after, layer_state, mesh_state) in [
         ("1 0.35 0 0 0 Xy\n", (0.35, BlendMode::Multiply), (0.8, BlendMode::Normal)),
         ("1 0.35 0 0 0 Xy\n0 0 Xd\n7 () XW\n", (0.35, BlendMode::Multiply), (0.8, BlendMode::Normal)),
@@ -2455,11 +2456,13 @@ fn a_layer_keeps_its_own_transparency() {
         // The stroke style in the layer's state block.
         ("1 0.35 0 0 0 Xy\n0 J 0 j 1 w 10 M []0 d\n0 XR\n0 0 Xd\n7 () XW\n", (0.35, BlendMode::Multiply), (0.8, BlendMode::Normal)),
     ] {
-        let doc = read_ok(&layer(&format!("{mesh}{after}"))).doc;
-        let l = &doc.layers[0];
-        assert!(matches!(art(&doc)[0].kind, NodeKind::Mesh(_)), "{after:?}");
-        assert_eq!((l.opacity, l.blend), layer_state, "the layer's state after {after:?}");
-        assert_eq!((art(&doc)[0].opacity, art(&doc)[0].blend), mesh_state, "the mesh's state after {after:?}");
+        for patches in [1, 2] {
+            let doc = read_ok(&layer(&format!("{}{after}", mesh(patches)))).doc;
+            let l = &doc.layers[0];
+            assert_eq!(matches!(art(&doc)[0].kind, NodeKind::Mesh(_)), patches == 1, "{:?}", art(&doc)[0].kind);
+            assert_eq!((l.opacity, l.blend), layer_state, "the layer's state after {patches} patches and {after:?}");
+            assert_eq!((art(&doc)[0].opacity, art(&doc)[0].blend), mesh_state, "the state of {patches} patches after {after:?}");
+        }
     }
 }
 

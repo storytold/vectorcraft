@@ -36,6 +36,9 @@ const MAX_INKS: usize = 32;
 /// The most rows or columns a mesh stitched from its patches may have once the lines through the
 /// anchors on its patches' edges are added.
 const MAX_LINES: usize = MAX_SIDE;
+/// How far apart the colors, a channel, or the opacities two patches give a point they share may
+/// be: half an 8-bit step, which covers rounding in the file.
+const SHARED_TOLERANCE: f32 = 0.5 / 255.0;
 
 /// A patch as read: its place in the grid (`/P`), its corners and the anchors on its edges.
 #[derive(Debug, Clone)]
@@ -51,8 +54,8 @@ pub(super) enum NotOne {
     /// They don't say where they are in it (no `/Size` or `/P`, or ones that don't add up): read
     /// as separate patches, as files that don't say are.
     Unplaced,
-    /// They fill the grid but don't join up (corners or edge anchors that don't meet, or more
-    /// lines than are kept).
+    /// They fill the grid but don't join up (corners or edge anchors that don't meet, or that meet
+    /// in different colors or opacities, or more lines than are kept).
     Unjoined,
 }
 
@@ -440,8 +443,22 @@ fn union(a: &[f64], b: &[f64]) -> Vec<f64> {
     c
 }
 
+/// Whether two patches give a point they share one color: in the same model, each channel within
+/// [`SHARED_TOLERANCE`]. A patch mixes its colors by their models, so a color that looks the same in
+/// another model is another color.
+fn same_color(a: &Color, b: &Color) -> bool {
+    let near = |x: &[f32], y: &[f32]| x.iter().zip(y).all(|(x, y)| (x - y).abs() <= SHARED_TOLERANCE);
+    match (a, b) {
+        (Color::Gray { k }, Color::Gray { k: k2 }) => near(&[*k], &[*k2]),
+        (Color::Rgb { r, g, b }, Color::Rgb { r: r2, g: g2, b: b2 }) => near(&[*r, *g, *b], &[*r2, *g2, *b2]),
+        (Color::Cmyk { c, m, y, k }, Color::Cmyk { c: c2, m: m2, y: y2, k: k2 }) => near(&[*c, *m, *y, *k], &[*c2, *m2, *y2, *k2]),
+        _ => a == b,
+    }
+}
+
 /// The patches `cells`, each at `at` (row, column) of a `rows` × `cols` grid, as one mesh; `None`
-/// when their shared points don't meet, a value isn't finite, or the mesh would be too large.
+/// when their shared points don't meet or differ in color or opacity (a mesh point has one of
+/// each), a value isn't finite, or the mesh would be too large.
 fn stitch(cells: &[Cell], at: &[(usize, usize)], rows: usize, cols: usize) -> Option<GradientMesh> {
     // The cuts each row and column of patches takes: those of every patch in it.
     let (mut col_cuts, mut row_cuts) = (vec![vec![0.0, 1.0]; cols], vec![vec![0.0, 1.0]; rows]);
@@ -480,8 +497,12 @@ fn stitch(cells: &[Cell], at: &[(usize, usize)], rows: usize, cols: usize) -> Op
             match slot {
                 None => *slot = Some(q),
                 Some(had) => {
-                    // A point two patches share: where both have it.
-                    if (had.p - q.p).hypot() > 1e-6 * (1.0 + had.p.to_vec2().hypot()) {
+                    // A point two patches share: where both have it, in the color and opacity both
+                    // give it.
+                    if (had.p - q.p).hypot() > 1e-6 * (1.0 + had.p.to_vec2().hypot())
+                        || !same_color(&had.color, &q.color)
+                        || (had.opacity - q.opacity).abs() > SHARED_TOLERANCE
+                    {
                         return None;
                     }
                     // Its handles towards each side come from the patch on that side.
@@ -1003,6 +1024,25 @@ mod tests {
             c.corners[0].0 = Point::new(10.0, 1.0);
         }
         assert_eq!(r.one_mesh().unwrap_err(), NotOne::Unjoined);
+    }
+
+    /// Patches that give a point they share different colors, color models or opacities stay
+    /// separate, each with its own; a difference as small as rounding in the file joins.
+    #[test]
+    fn patches_that_meet_in_different_colors_or_opacities_stay_separate() {
+        // The second patch's first corner is the first one's fourth: gray 0.75, opaque.
+        let with = |color: Color, opacity: f32| {
+            let mut r = Grid::new(2, 1).read([2.0, 1.0]);
+            let corner = &mut r.cells[1].corners[0];
+            assert_eq!((corner.3, corner.4), (Color::gray(0.75), 1.0));
+            (corner.3, corner.4) = (color, opacity);
+            r.one_mesh()
+        };
+        for (color, opacity) in [(Color::gray(0.0), 1.0), (Color::cmyk(0.0, 0.0, 0.0, 0.75), 1.0), (Color::gray(0.75), 0.5)] {
+            assert_eq!(with(color, opacity).unwrap_err(), NotOne::Unjoined, "{color:?} at {opacity}");
+        }
+        let mesh = with(Color::gray(0.7501), 0.9999).unwrap();
+        assert_eq!((mesh.rows, mesh.cols), (1, 2));
     }
 
     fn nums(v: &[f64]) -> V {
