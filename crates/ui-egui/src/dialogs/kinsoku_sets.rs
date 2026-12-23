@@ -40,6 +40,7 @@ use vectorcraft_doc::{Kinsoku, KinsokuSet};
 
 use super::composite_fonts::name_refusal;
 use crate::VectorcraftApp;
+use crate::preset_keys::PresetKeys;
 
 /// The command OK runs, the menu item's, and the key of the dialog on the host.
 pub const COMMAND: &str = vectorcraft_engine::cmd::kinsokusets::SET;
@@ -82,7 +83,9 @@ pub(crate) struct KinsokuDialog {
     base: String,
     code: String,
     into: String,
-    picker: PresetState<String>,
+    picker: PresetState<u64>,
+    /// The keys of the sets the Kinsoku Set row lists.
+    keys: PresetKeys,
     held: HeldAnswer<Request>,
     /// Why the last action or the last OK was refused, until a value changes.
     problem: Option<String>,
@@ -201,6 +204,7 @@ impl KinsokuDialog {
             code: String::new(),
             into: "cannotStart".into(),
             picker: PresetState::default(),
+            keys: PresetKeys::default(),
             held: HeldAnswer::new(),
             problem: None,
         };
@@ -295,7 +299,14 @@ impl KinsokuDialog {
             self.base = to.to_owned();
         }
         self.sets = json!(list);
+        self.keys.renamed(from, to);
         Ok(())
+    }
+
+    /// The name of the set `key` of the Kinsoku Set row, refused once the set is gone: the name prompt can still name a
+    /// set that the open list has deleted.
+    fn name_at(&self, key: u64) -> Result<String, String> {
+        self.keys.name(key).map(str::to_owned).ok_or_else(|| "no such Kinsoku set".into())
     }
 
     /// Takes the set `name` out; a Based On naming it falls back to Hard.
@@ -339,16 +350,13 @@ impl KinsokuDialog {
     }
 
     /// Applies what the Kinsoku Set row reported, then Rename and Delete on a row of its open list.
-    fn apply(&mut self, row: NamedPresetOutput<String>, words: &PresetWords) {
+    fn apply(&mut self, row: NamedPresetOutput<u64>, words: &PresetWords) {
         for event in row.events {
             let done = match event {
-                NamedPresetEvent::Apply(name) => {
-                    self.pick_named(&name);
-                    Ok(())
-                }
+                NamedPresetEvent::Apply(key) => self.name_at(key).map(|name| self.pick_named(&name)),
                 NamedPresetEvent::Create { name, .. } => self.create(&name),
-                NamedPresetEvent::Rename { key, text, .. } => self.rename(&key, &text),
-                NamedPresetEvent::Delete(key) => self.delete(&key),
+                NamedPresetEvent::Rename { key, text, .. } => self.name_at(key).and_then(|name| self.rename(&name, &text)),
+                NamedPresetEvent::Delete(key) => self.name_at(key).and_then(|name| self.delete(&name)),
                 _ => Ok(()),
             };
             self.edited();
@@ -356,8 +364,8 @@ impl KinsokuDialog {
         }
         for event in row.picker {
             let done = match event {
-                PresetEvent::Rename { key, text, .. } => self.rename_listed(&key, &text, words),
-                PresetEvent::Delete(key) => self.delete(&key),
+                PresetEvent::Rename { key, text, .. } => self.name_at(key).and_then(|name| self.rename_listed(&name, &text, words)),
+                PresetEvent::Delete(key) => self.name_at(key).and_then(|name| self.delete(&name)),
                 _ => continue,
             };
             self.edited();
@@ -391,8 +399,9 @@ impl KinsokuDialog {
     fn body(&mut self, ui: &mut Ui) {
         let row = {
             let list: Vec<_> = listed_sets(&self.sets).collect();
-            let rows: Vec<PresetRow<String>> = list.iter().map(|s| PresetRow::item(name_of(s).to_owned(), name_of(s), 0)).collect();
-            let mut value = list.get(self.index(list.len())).map(|s| name_of(s).to_owned());
+            self.keys.list(list.iter().map(|s| name_of(s)));
+            let rows: Vec<PresetRow<u64>> = self.keys.keys().zip(&list).map(|(key, s)| PresetRow::item(key, name_of(s), 0)).collect();
+            let mut value = self.keys.keys().nth(self.index(list.len()));
             let suggestion = new_name(&list, &self.opened);
             let source = PresetSource::listed(&rows);
             let refuses = |typed: &str| name_problem(&list, typed);

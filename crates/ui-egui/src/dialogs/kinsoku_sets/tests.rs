@@ -151,6 +151,37 @@ fn the_open_set_list_renames_and_deletes_sets() {
     assert_eq!(steps(&panel.app()), undo + 1);
 }
 
+/// The name prompt renames the set it was opened for after the open list renames that set and gives its old name to
+/// another one, and no set once the list deletes it.
+#[test]
+fn the_set_name_prompt_keeps_its_set_while_the_open_list_renames() {
+    use crate::tests::panel_harness::Panel;
+
+    const LIST: &str = "Kinsoku Set";
+    let mut app = app();
+    let sets: Vec<Value> = ["Alpha", "Beta"].iter().map(|name| json!({"name": name, "cannotStart": "", "cannotEnd": ""})).collect();
+    app.run(COMMAND, json!({"sets": sets})).unwrap();
+    let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+    panel.room(egui::vec2(900.0, 1000.0));
+    open(&mut panel.app()).unwrap();
+    let listed = |panel: &Panel| {
+        dialog(&panel.app(), |d| (listed_sets(&d.sets).map(|s| name_of(s).to_owned()).collect::<Vec<_>>().join(", "), d.problem.clone()))
+    };
+    panel.prompt_preset_name(LIST);
+    panel.rename_preset_row(LIST, "Alpha", "Proofs");
+    panel.rename_preset_row(LIST, "Beta", "Alpha");
+    panel.close_preset_list("Alpha");
+    panel.type_into("Name", "Kept");
+    assert_eq!(listed(&panel), ("Kept, Alpha".into(), None), "the set first named Alpha");
+
+    panel.prompt_preset_name(LIST);
+    panel.delete_preset_row(LIST, "Kept");
+    panel.rename_preset_row(LIST, "Alpha", "Kept");
+    panel.close_preset_list("Kept");
+    panel.type_into("Name", "Lost");
+    assert_eq!(listed(&panel), ("Kept".into(), Some("no such Kinsoku set".into())), "the set of the prompt is gone");
+}
+
 #[test]
 fn empty_kinsoku_list_shows_none_in_the_preset_picker() {
     let mut fixture = craft::ui::testing::Fixture::new(|ui| crate::dialogs::host::window_dialogs(ui.ctx()).with(|host| host.run(ui)));

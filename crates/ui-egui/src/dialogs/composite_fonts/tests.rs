@@ -169,8 +169,11 @@ fn picker_store_refreshes_external_preferences_and_document_families() {
 
 /// The file dialog the Composite Font row's `command` asks for, for the font named `key`, taken by [`pump`].
 fn request(app: &mut VectorcraftApp, command: PresetCommands, key: Option<&str>) {
-    let key = key.map(str::to_owned);
-    let asked = dialog(app, |d| files(&d.fonts).request(command, key.as_ref()));
+    let asked = dialog(app, |d| {
+        d.list_fonts();
+        let key = key.and_then(|name| d.font_keys.key(name));
+        files(&d.fonts, &d.font_keys).request(command, key.as_ref())
+    });
     assert!(asked.is_some(), "the entry asks for a file dialog");
     dialog(app, |d| d.file = asked);
     let ctx = ctx(app);
@@ -327,7 +330,7 @@ fn composite_fonts_change_on_ok_as_one_undo_step() {
         d.edit_part(row(CharClass::Roman), PartEdit::Font("JetBrains Mono".into(), None));
         d.edit_part(row(CharClass::Roman), PartEdit::Size(80.0));
         d.edit_part(row(CharClass::Kana), PartEdit::ScaleAtCenter(true));
-        d.rename_font("Composite Font 1", "UI Composite A".into());
+        d.name_font(0, "UI Composite A".into()).unwrap();
     });
     assert!(names(&app).is_empty());
     let before = steps(&app);
@@ -520,7 +523,7 @@ fn custom_character_sets_are_edited_in_the_dialog() {
     edit(&mut app, SetAction::Delete).unwrap();
     assert_eq!(sets(&mut app).len(), 1);
     assert_eq!(dialog(&mut app, |d| d.json_fields()).unwrap()["setName"], "Letters");
-    dialog(&mut app, |d| d.rename_font("Composite Font 1", "UI Composite Sets".into()));
+    dialog(&mut app, |d| d.name_font(0, "UI Composite Sets".into())).unwrap();
     let before = steps(&app);
     ok(&mut app).unwrap();
     assert_eq!(steps(&app), before + 1);
@@ -803,8 +806,8 @@ fn a_documents_own_font_can_take_back_an_installed_fonts_name() {
     assert_eq!(names(&p.app()), ["cf dialog own name"]);
 }
 
-/// A rename of a font or set that the open list has renamed or deleted since the prompt opened is refused with a reason,
-/// and OK takes that reason away, so the notice shows why OK itself was refused.
+/// A rename of a font or set that is gone is refused with a reason, and OK takes that reason away, so the notice shows
+/// why OK itself was refused.
 #[test]
 fn a_rename_of_a_missing_font_or_set_is_refused_and_ok_clears_the_reason() {
     let mut app = app();
@@ -812,8 +815,9 @@ fn a_rename_of_a_missing_font_or_set_is_refused_and_ok_clears_the_reason() {
     dialog(&mut app, |d| {
         d.new_font("Alpha".into());
         d.new_font("Beta".into());
-        assert_eq!(d.rename_set("Gone", "Marks".into()), Err("no such character set".into()));
-        d.rename_font("Gone", "Proofs".into());
+        // 0 is the key of no font or set.
+        assert_eq!(d.rename_set(0, "Marks".into()), Err("no such character set".into()));
+        d.rename_font(0, "Proofs".into());
         assert_eq!(d.refusal.as_deref(), Some("no such composite font"));
         d.fonts[0].parts.kanji.font = "Beta".into();
     });
@@ -871,6 +875,78 @@ fn the_open_character_set_list_renames_and_deletes_sets() {
     assert_eq!(shown(&p), ("Beta, Gamma".into(), "Gamma".into()));
     p.delete_preset_row(LIST, "Gamma");
     assert_eq!(shown(&p), ("Beta".into(), "Beta".into()), "the set picked gives way to the one left");
+}
+
+/// The name prompt renames the font it was opened for after the open list renames that font and gives its old name to
+/// another one, and no font once the list deletes it.
+#[test]
+fn the_font_name_prompt_keeps_its_font_while_the_open_list_renames() {
+    const LIST: &str = "Composite Font";
+    let mut p = crate::tests::panel_harness::Panel::new(app(), crate::tests::picks::dialogs);
+    p.room(egui::vec2(1280.0, 1100.0));
+    open(&mut p.app()).unwrap();
+    dialog(&mut p.app(), |d| {
+        d.new_font("Alpha".into());
+        d.new_font("Beta".into());
+        d.select(0);
+    });
+    let fonts = |p: &crate::tests::panel_harness::Panel| {
+        dialog(&mut p.app(), |d| (d.fonts.iter().map(|f| f.name.clone()).collect::<Vec<_>>().join(", "), d.refusal.clone()))
+    };
+    p.prompt_preset_name(LIST);
+    p.rename_preset_row(LIST, "Alpha", "Proofs");
+    p.rename_preset_row(LIST, "Beta", "Alpha");
+    p.close_preset_list("Alpha");
+    p.type_into("Name", "Kept");
+    assert_eq!(fonts(&p), ("Kept, Alpha".into(), None), "the font first named Alpha");
+
+    p.prompt_preset_name(LIST);
+    p.delete_preset_row(LIST, "Kept");
+    p.rename_preset_row(LIST, "Alpha", "Kept");
+    p.close_preset_list("Kept");
+    p.type_into("Name", "Lost");
+    assert_eq!(fonts(&p), ("Kept".into(), Some("no such composite font".into())), "the font of the prompt is gone");
+}
+
+/// The name prompt renames the character set it was opened for after the open list gives that set's old name to another
+/// one, and none once the list deletes it or while another font, with a set of the same name, is picked.
+#[test]
+fn the_set_name_prompt_keeps_its_set_while_the_open_list_renames() {
+    const LIST: &str = "Character Set";
+    let mut p = crate::tests::panel_harness::Panel::new(app(), crate::tests::picks::dialogs);
+    p.room(egui::vec2(1280.0, 1100.0));
+    open(&mut p.app()).unwrap();
+    new_font(&mut p.app());
+    for name in ["Alpha", "Beta"] {
+        edit(&mut p.app(), SetAction::New(name.into())).unwrap();
+    }
+    dialog(&mut p.app(), |d| {
+        d.custom = true;
+        d.select_set(0);
+    });
+    let sets = |p: &crate::tests::panel_harness::Panel| {
+        dialog(&mut p.app(), |d| (d.font().unwrap().custom.iter().map(|s| s.name.clone()).collect::<Vec<_>>().join(", "), d.refusal.clone()))
+    };
+    let gone = Some("no such character set".to_owned());
+    p.prompt_preset_name(LIST);
+    p.rename_preset_row(LIST, "Alpha", "Marks");
+    p.rename_preset_row(LIST, "Beta", "Alpha");
+    p.close_preset_list("Alpha");
+    p.type_into("Name", "Kept");
+    assert_eq!(sets(&p), ("Kept, Alpha".into(), None), "the set first named Alpha");
+
+    // A new font starts with copies of the sets of the font picked.
+    p.prompt_preset_name(LIST);
+    dialog(&mut p.app(), |d| d.new_font("Copy".into()));
+    p.type_into("Name", "Lost");
+    assert_eq!(sets(&p), ("Kept, Alpha".into(), gone.clone()), "the prompt names a set of the other font");
+
+    p.prompt_preset_name(LIST);
+    p.delete_preset_row(LIST, "Kept");
+    p.rename_preset_row(LIST, "Alpha", "Kept");
+    p.close_preset_list("Kept");
+    p.type_into("Name", "Lost");
+    assert_eq!(sets(&p), ("Kept".into(), gone), "the set of the prompt is gone");
 }
 
 /// With Custom on, the dialog draws the set's characters and its buttons.

@@ -1116,6 +1116,55 @@ fn the_open_preset_list_renames_and_deletes_saved_presets_only() {
     assert_eq!(shown_preset(&panel), "Sketched Art", "the panel's preset stays");
 }
 
+/// The name prompt renames the preset it was opened for after the open list renames that preset and gives its old name to
+/// another one, and no preset once the list deletes it.
+#[test]
+fn the_name_prompt_keeps_its_preset_while_the_open_list_renames() {
+    let mut app = traced_app_with_ink(100);
+    for name in ["Ink", "Wash"] {
+        app.session.execute("imageTrace.presets.save", &json!({ "name": name, "preset": "Sketched Art" })).unwrap();
+    }
+    trace_and_open(&mut app, "Ink");
+    let mut panel = panel_over(app);
+    let saved = |panel: &Panel| panel.app().session.prefs.trace_presets.iter().map(|p| p.name.clone()).collect::<Vec<_>>();
+    let prompt = |panel: &mut Panel| {
+        panel.click(MANAGE);
+        panel.click_menu_item("Rename…");
+        assert!(panel.shows("Name"), "the name prompt opens");
+    };
+    prompt(&mut panel);
+    panel.rename_preset_row("Preset", "Ink", "Dark Ink");
+    panel.rename_preset_row("Preset", "Wash", "Ink");
+    panel.close_preset_list("Ink");
+    panel.type_into("Name", "Kept");
+    assert_eq!(saved(&panel), ["Kept", "Ink"], "the preset first named Ink");
+
+    assert_eq!(shown_preset(&panel), "Kept");
+    prompt(&mut panel);
+    panel.delete_preset_row("Preset", "Kept");
+    panel.rename_preset_row("Preset", "Ink", "Kept");
+    panel.close_preset_list("Kept");
+    panel.type_into("Name", "Lost");
+    assert_eq!(saved(&panel), ["Kept"], "the preset of the prompt is gone");
+    assert_eq!(panel.app().ui.status, "no such tracing preset");
+}
+
+/// Reset to Default sets the panel's settings back while the name prompt is open, and the prompt still renames its
+/// preset.
+#[test]
+fn the_name_prompt_keeps_its_preset_through_a_reset_of_the_panel() {
+    let mut app = traced_app_with_ink(100);
+    app.session.execute("imageTrace.presets.save", &json!({ "name": "Ink", "preset": "Sketched Art" })).unwrap();
+    trace_and_open(&mut app, "Ink");
+    let mut panel = panel_over(app);
+    panel.click(MANAGE);
+    panel.click_menu_item("Rename…");
+    panel.app().ui.image_trace_panel.reset();
+    panel.frame();
+    panel.type_into("Name", "Kept");
+    assert_eq!(panel.app().session.prefs.trace_presets[0].name, "Kept");
+}
+
 #[test]
 fn renaming_another_saved_preset_with_the_same_settings_keeps_the_panel_preset() {
     let mut app = traced_app_with_ink(100);

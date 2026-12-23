@@ -26,6 +26,7 @@
 //! <https://web.archive.org/web/20220911143322/https://helpx.adobe.com/pdf/cs6/illustrator_reference.pdf#page=348>.
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -67,6 +68,7 @@ use vectorcraft_text::FontDb;
 use crate::VectorcraftApp;
 use crate::file_asks::{Owner, ask_while, open_params, save};
 use crate::font_menu::{PickerHold, family_picker_with_store, family_sets};
+use crate::preset_keys::PresetKeys;
 
 mod sample;
 
@@ -310,7 +312,11 @@ pub struct CompositeFontsDialog {
     /// percentage on cancellation; a later automation edit takes precedence over that older gesture.
     sample: Map<String, Value>,
     /// The view settings of the Composite Font row's picker and of the Character Set row's.
-    pickers: (PresetState<String>, PresetState<String>),
+    pickers: (PresetState<u64>, PresetState<u64>),
+    /// The keys of the fonts the Composite Font row lists.
+    font_keys: PresetKeys,
+    /// The keys of the sets the Character Set row lists for each font, by the font's key.
+    set_keys: BTreeMap<u64, PresetKeys>,
     /// What the family pickers of the Font column read.
     hold: PickerStore,
     /// OK, from the click to the app's held-dialog verdict.
@@ -432,10 +438,11 @@ fn export_name(name: &str) -> String {
 }
 
 /// The file entries of the Composite Font row over `fonts`: Load…, Replace… and Save…, which writes the
-/// font the row names.
-fn files(fonts: &[CompositeFont]) -> PresetFiles<'_, String> {
-    PresetFiles::new(PURPOSE, tl!("Composite fonts"), EXTS).replace(true).export(move |key: Option<&String>| {
-        let font = fonts.iter().find(|f| Some(&f.name) == key)?;
+/// font the row names by its key in `keys`.
+fn files<'a>(fonts: &'a [CompositeFont], keys: &'a PresetKeys) -> PresetFiles<'a, u64> {
+    PresetFiles::new(PURPOSE, tl!("Composite fonts"), EXTS).replace(true).export(move |key: Option<&u64>| {
+        let name = keys.name(*key?)?;
+        let font = fonts.iter().find(|f| f.name == name)?;
         let bytes = file_bytes(std::slice::from_ref(font)).ok()?;
         Some(PresetExport::new(export_name(&font.name), bytes))
     })
@@ -467,6 +474,8 @@ impl CompositeFontsDialog {
             picked_char: None,
             sample,
             pickers: (PresetState::new(), PresetState::new()),
+            font_keys: PresetKeys::default(),
+            set_keys: BTreeMap::new(),
             hold: PickerStore::new(hold),
             held: HeldAnswer::new(),
             file: None,
@@ -518,12 +527,52 @@ impl CompositeFontsDialog {
         self.select(self.selected);
     }
 
-    /// Rename the font named `key` to `text`. The name prompt can still name a font that the open list has renamed or
-    /// deleted, and then the rename is refused.
-    fn rename_font(&mut self, key: &str, text: String) {
-        match self.fonts.iter_mut().find(|f| f.name == key) {
-            Some(f) => f.name = text,
-            None => self.refusal = Some("no such composite font".into()),
+    /// The index of the font `key` of the Composite Font row; `None` once the font is gone.
+    fn font_at(&mut self, key: u64) -> Option<usize> {
+        self.list_fonts();
+        self.font_keys.position(key)
+    }
+
+    /// The index of the custom set `key` of the Character Set row, in the font picked; `None` once the set is gone or
+    /// when it is another font's.
+    fn set_at(&mut self, key: u64) -> Option<usize> {
+        self.list_sets()?.position(key)
+    }
+
+    /// Bring the keys of the fonts in line with the fonts.
+    fn list_fonts(&mut self) {
+        self.font_keys.list(self.fonts.iter().map(|f| f.name.as_str()));
+    }
+
+    /// The keys of the custom sets of the font picked, in line with its sets.
+    fn list_sets(&mut self) -> Option<&mut PresetKeys> {
+        self.list_fonts();
+        let font = self.fonts.get(self.selected)?;
+        let keys = self.set_keys.entry(self.font_keys.keys().nth(self.selected)?).or_default();
+        keys.list(font.custom.iter().map(|s| s.name.as_str()));
+        Some(keys)
+    }
+
+    /// Name font `i` `name`; its key stays.
+    fn name_font(&mut self, i: usize, name: String) -> Option<()> {
+        self.list_fonts();
+        self.font_keys.renamed_at(i, &name);
+        self.fonts.get_mut(i)?.name = name;
+        Some(())
+    }
+
+    /// Name custom set `i` of the font picked `name`; its key stays.
+    fn name_set(&mut self, i: usize, name: String) -> Option<()> {
+        self.list_sets()?.renamed_at(i, &name);
+        self.fonts.get_mut(self.selected)?.custom.get_mut(i)?.name = name;
+        Some(())
+    }
+
+    /// Rename the font `key` to `text`. The name prompt can still name a font that the open list has deleted, and then
+    /// the rename is refused.
+    fn rename_font(&mut self, key: u64, text: String) {
+        if self.font_at(key).and_then(|i| self.name_font(i, text)).is_none() {
+            self.refusal = Some("no such composite font".into());
         }
     }
 
@@ -555,18 +604,17 @@ impl CompositeFontsDialog {
     }
 
     /// Apply what the Composite Font row reported.
-    fn font_event(&mut self, event: NamedPresetEvent<String>) {
-        let at = |dialog: &Self, key: &str| dialog.fonts.iter().position(|f| f.name == key);
+    fn font_event(&mut self, event: NamedPresetEvent<u64>) {
         self.refusal = None;
         match event {
             NamedPresetEvent::Apply(key) => {
-                if let Some(i) = at(self, &key) {
+                if let Some(i) = self.font_at(key) {
                     self.select(i);
                 }
             }
             NamedPresetEvent::Create { name, .. } => self.new_font(name),
-            NamedPresetEvent::Rename { key, text, .. } => self.rename_font(&key, text),
-            NamedPresetEvent::Delete(key) => match at(self, &key) {
+            NamedPresetEvent::Rename { key, text, .. } => self.rename_font(key, text),
+            NamedPresetEvent::Delete(key) => match self.font_at(key) {
                 Some(i) if i == self.selected => self.delete_font(),
                 // Another font of the open list: the one picked stays picked.
                 Some(i) => {
@@ -581,13 +629,14 @@ impl CompositeFontsDialog {
     }
 
     /// Apply what the open list of the Composite Font row reported: Rename and Delete on one of its rows.
-    fn font_list_event(&mut self, event: PresetEvent<String>, words: &PresetWords) {
+    fn font_list_event(&mut self, event: PresetEvent<u64>, words: &PresetWords) {
         match event {
             PresetEvent::Rename { key, text, .. } => {
-                let others = self.fonts.iter().map(|f| f.name.as_str()).filter(|name| *name != key);
+                let own = self.font_at(key);
+                let others = self.fonts.iter().enumerate().filter(|(i, _)| Some(*i) != own).map(|(_, f)| f.name.as_str());
                 self.refusal = name_error(others, &text).map(|error| name_refusal(&error, words)).or_else(|| installed_refusal(&text, &self.defined));
                 if self.refusal.is_none() {
-                    self.rename_font(&key, text);
+                    self.rename_font(key, text);
                 }
             }
             PresetEvent::Delete(key) => self.font_event(NamedPresetEvent::Delete(key)),
@@ -595,22 +644,22 @@ impl CompositeFontsDialog {
         }
     }
 
-    /// Rename the custom set named `key` of the font picked to `text`. The name prompt can still name a set that the
-    /// open list has renamed or deleted, and then the rename is refused.
-    fn rename_set(&mut self, key: &str, text: String) -> Result<(), String> {
-        let set = self.fonts.get_mut(self.selected).and_then(|f| f.custom.iter_mut().find(|s| s.name == key));
-        set.ok_or("no such character set")?.name = text;
-        Ok(())
+    /// Rename the custom set `key` of the font picked to `text`. The name prompt can still name a set that the open
+    /// list has deleted, or a set of the font picked before, and then the rename is refused.
+    fn rename_set(&mut self, key: u64, text: String) -> Result<(), String> {
+        self.set_at(key).and_then(|i| self.name_set(i, text)).ok_or_else(|| "no such character set".into())
     }
 
     /// Apply what the open list of the Character Set row reported: Rename and Delete on one of its rows.
-    fn set_list_event(&mut self, event: PresetEvent<String>, words: &PresetWords) {
+    fn set_list_event(&mut self, event: PresetEvent<u64>, words: &PresetWords) {
         match event {
             PresetEvent::Rename { key, text, .. } => {
-                let others = self.font().into_iter().flat_map(|f| &f.custom).map(|s| s.name.as_str()).filter(|name| *name != key);
+                let own = self.set_at(key);
+                let sets = self.font().into_iter().flat_map(|f| &f.custom).enumerate();
+                let others = sets.filter(|(i, _)| Some(*i) != own).map(|(_, s)| s.name.as_str());
                 self.refusal = name_error(others, &text).map(|error| name_refusal(&error, words));
                 if self.refusal.is_none() {
-                    self.refusal = self.rename_set(&key, text).err();
+                    self.refusal = self.rename_set(key, text).err();
                 }
             }
             PresetEvent::Delete(key) => self.set_event(NamedPresetEvent::Delete(key)),
@@ -619,20 +668,19 @@ impl CompositeFontsDialog {
     }
 
     /// Apply what the Character Set row reported.
-    fn set_event(&mut self, event: NamedPresetEvent<String>) {
-        let at = |dialog: &Self, key: &str| dialog.font().and_then(|f| f.custom.iter().position(|s| s.name == key));
+    fn set_event(&mut self, event: NamedPresetEvent<u64>) {
         let done = match event {
             NamedPresetEvent::Apply(key) => {
-                if let Some(i) = at(self, &key) {
+                if let Some(i) = self.set_at(key) {
                     self.select_set(i);
                 }
                 Ok(())
             }
             NamedPresetEvent::Create { name, .. } => self.edit_sets(SetAction::New(name)),
-            NamedPresetEvent::Rename { key, text, .. } => self.rename_set(&key, text),
+            NamedPresetEvent::Rename { key, text, .. } => self.rename_set(key, text),
             NamedPresetEvent::Delete(key) => {
                 let picked = self.set_index();
-                match at(self, &key) {
+                match self.set_at(key) {
                     Some(i) if i == picked => self.edit_sets(SetAction::Delete),
                     // Another set of the open list: the one picked stays picked.
                     Some(i) => {
@@ -793,11 +841,12 @@ impl CompositeFontsDialog {
     /// The Composite Font row: the fonts to pick, New, Rename, Delete and the file entries.
     fn font_row(&mut self, ui: &mut Ui) {
         let installed = RefCell::new(None);
+        self.list_fonts();
         let row = {
             let fonts = &self.fonts;
-            let rows: Vec<PresetRow<String>> = fonts.iter().map(|f| PresetRow::item(f.name.clone(), f.name.clone(), 0)).collect();
-            let current = self.fonts.get(self.selected).map(|f| f.name.clone());
-            let entries = files(fonts);
+            let rows: Vec<PresetRow<u64>> = self.font_keys.keys().zip(fonts).map(|(key, f)| PresetRow::item(key, f.name.clone(), 0)).collect();
+            let current = self.font_keys.keys().nth(self.selected);
+            let entries = files(fonts, &self.font_keys);
             let source = PresetSource::listed(&rows);
             // The prompt has no words for an installed font's name, so the dialog's notice names the font.
             let refuses = |typed: &str| {
@@ -911,10 +960,12 @@ impl CompositeFontsDialog {
     /// The custom character sets of the font picked: the Character Set row, the Character row that adds
     /// characters, and the set's characters with Delete.
     fn custom_sets(&mut self, ui: &mut Ui) {
+        let picked = self.set_index();
+        let keys: Vec<u64> = self.list_sets().map(|keys| keys.keys().collect()).unwrap_or_default();
         let row = {
             let sets = self.fonts.get(self.selected).map(|f| f.custom.as_slice()).unwrap_or_default();
-            let rows: Vec<PresetRow<String>> = sets.iter().map(|s| PresetRow::item(s.name.clone(), s.name.clone(), 0)).collect();
-            let current = sets.get(self.set_index()).map(|s| s.name.clone());
+            let rows: Vec<PresetRow<u64>> = keys.iter().zip(sets).map(|(key, s)| PresetRow::item(*key, s.name.clone(), 0)).collect();
+            let current = keys.get(picked).copied();
             let source = PresetSource::listed(&rows);
             let refuses = |typed: &str| name_error(sets.iter().map(|s| s.name.as_str()), typed);
             let picker =
@@ -1126,7 +1177,7 @@ impl StackDialog for CompositeFontsDialog {
             }
             "name" => {
                 let name = text(&value)?;
-                self.fonts.get_mut(self.selected).ok_or_else(|| FieldRefusal::Inactive.message(field))?.name = name;
+                self.name_font(self.selected, name).ok_or_else(|| FieldRefusal::Inactive.message(field))?;
             }
             "units" => {
                 self.units = match value.as_str() {
@@ -1153,9 +1204,7 @@ impl StackDialog for CompositeFontsDialog {
             }
             "setName" => {
                 let name = text(&value)?;
-                let k = self.set_index();
-                let set = self.fonts.get_mut(self.selected).and_then(|f| f.custom.get_mut(k));
-                set.ok_or_else(|| FieldRefusal::Inactive.message(field))?.name = name;
+                self.name_set(self.set_index(), name).ok_or_else(|| FieldRefusal::Inactive.message(field))?;
             }
             "char" => self.picked_char = Some(index(&value)?),
             field if sample::is_field(field) => {
