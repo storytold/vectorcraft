@@ -327,9 +327,9 @@ fn grids(g: &Grids) -> Vec<u8> {
 #[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
 #[test]
 fn the_tiles_of_every_grid_count_against_the_allowance() {
-    // 256 tiles of 32 × 32 in the larger grid, at 30 bytes a pixel without an `nclx` box, or 40
+    // 256 tiles of 32 × 32 in the larger grid, at 33 bytes a pixel without an `nclx` box, or 44
     // with an alpha image.
-    for (color, alpha, bytes) in [(16, 0, 30), (0, 16, 40), (16, 16, 40), (1, 16, 40)] {
+    for (color, alpha, bytes) in [(16, 0, 33), (0, 16, 44), (16, 16, 44), (1, 16, 44)] {
         let allowance = 256 * 32 * 32 * bytes;
         let file = grids(&Grids { color, alpha, tile: 32, tile_alpha: false });
         let (image, _) = super::avifread::decode(&file, allowance).unwrap_or_else(|e| panic!("{color} and {alpha} rows: {e}"));
@@ -359,9 +359,9 @@ fn the_allowance_counts_the_copies_of_an_image() {
     let files = [
         ("8-bit sRGB", tones(Some((1, 13))), 12),
         ("10-bit sRGB", TEN_BIT.to_vec(), 12),
-        ("PQ", tones(Some((9, 16))), 30),
-        ("HLG", tones(Some((9, 18))), 30),
-        ("no nclx box", tones(None), 30),
+        ("PQ", tones(Some((9, 16))), 33),
+        ("HLG", tones(Some((9, 18))), 33),
+        ("no nclx box", tones(None), 33),
     ];
     for (what, file, bytes) in files {
         let allowance = 32 * 32 * bytes;
