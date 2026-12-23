@@ -482,6 +482,26 @@ fn envelope_doc(content: Node, distort_appearance: bool) -> Document {
     doc_with(Document::new(100.0, 100.0), Node::new(NodeId(0), envelope))
 }
 
+/// A Transform effect with its default settings, on a Squeeze envelope or on the group that holds it,
+/// leaves the envelope's bent 16 pt stroke as it draws without the effect.
+#[test]
+fn a_default_transform_effect_on_an_envelope_or_its_group_keeps_the_stroke_bent() {
+    let look = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.8, 0.0)), Paint::solid(Color::BLACK), 16.0);
+    let square = Node::path(NodeId(0), shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), look);
+    let mut d = envelope_doc(square, true);
+    let id = d.layers[0].children().unwrap()[0].id;
+    let NodeKind::Envelope { kind, .. } = &mut d.node_mut(id).unwrap().kind else { panic!("an envelope") };
+    **kind = vectorcraft_doc::EnvelopeKind::Warp { style: "squeeze".into(), bend: 60.0, h: 0.0, v: 0.0, horizontal: true, version: 1 };
+    let envelope = d.node(id).unwrap().clone();
+    let plain = render(&d);
+    let mut effected = envelope.clone();
+    effected.appearance.effects.push(fx("distort.transform", json!({})));
+    let mut group = Node::group(NodeId(0), vec![Arc::new(envelope)]);
+    group.appearance.effects.push(fx("distort.transform", json!({})));
+    let changed = [effected, group].map(|n| differing(&render(&doc_with(Document::new(100.0, 100.0), n)), &plain));
+    assert!(changed.iter().all(|&n| n < 10), "pixels changed: {changed:?}");
+}
+
 #[test]
 fn a_transform_effect_moves_and_scales_the_gradients_of_type_with_its_outlines() {
     let mut changed = vec![];

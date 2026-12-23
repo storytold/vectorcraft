@@ -203,6 +203,12 @@ impl Node {
         matches!(self.kind, NodeKind::Layer { template: true, .. })
     }
 
+    /// Does this object leave no paint of its own on the page: hidden, a template layer, or at 0%
+    /// opacity? It can still give a clipping path, a contour or a knockout its shape.
+    pub fn draws_nothing(&self) -> bool {
+        !self.visible || self.is_template() || self.opacity <= 0.0
+    }
+
     /// Whether a view that hides template layers (`templates`) or guides (`guides`) leaves this
     /// object out: a template layer while templates are hidden, or a path made into a guide while
     /// guides are hidden. The canvas draws ruler guides apart from the art.
