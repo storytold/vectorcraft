@@ -372,6 +372,7 @@ fn layers_past_the_limit_are_an_error_when_they_are_added() {
     let within = |o: &RasterExportOptions, limit: u64| psd::export_within(&mut Renderer::new(), &doc, doc.artboards[0].rect, o, limit);
     let records = parse(&export(&doc, &o)).records;
     let held: u64 = records.iter().map(|r| r.data as u64).sum();
+    assert!(records.len() > 1, "the document has several layers");
     assert!(records.iter().all(|r| (r.data as u64) < held), "no record alone holds it all");
     assert_eq!(within(&o, held).ok(), Some(export(&doc, &o)), "what fits is written as before");
     let e = within(&o, held - 1).err().unwrap_or_default();
