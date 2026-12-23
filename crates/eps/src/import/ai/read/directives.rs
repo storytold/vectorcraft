@@ -972,10 +972,11 @@ impl<'a> Reader<'a> {
         self.brush_art_colors.insert(name, colors);
     }
 
-    /// Lend `sub`, a reader of a definition, what this import may still spend on laying out blends
-    /// and checking envelopes and aligned dashes ([`Reader::take_back_budgets`] takes back what is
-    /// left).
+    /// Lend `sub`, a reader of a definition, what this import may still spend on laying out blends,
+    /// checking envelopes and aligned dashes, and cutting type into horizontal blocks
+    /// ([`Reader::take_back_budgets`] takes back what is left).
     fn lend_budgets(&mut self, sub: &mut Reader<'_>) {
+        sub.type_state.horizontal_blocks = self.type_state.horizontal_blocks;
         sub.blend_budget = self.blend_budget;
         sub.envelope_checks = self.envelope_checks;
         sub.envelope_spent = std::mem::take(&mut self.envelope_spent);
@@ -984,6 +985,7 @@ impl<'a> Reader<'a> {
 
     /// Take back from `sub` what [`Self::lend_budgets`] lent it, less what it spent.
     fn take_back_budgets(&mut self, sub: &mut Reader<'_>) {
+        self.type_state.horizontal_blocks = sub.type_state.horizontal_blocks;
         self.blend_budget = sub.blend_budget;
         self.envelope_checks = sub.envelope_checks;
         self.envelope_spent = std::mem::take(&mut sub.envelope_spent);

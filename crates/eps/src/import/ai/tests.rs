@@ -5805,6 +5805,25 @@ fn a_re_encoded_fonts_own_encoding_pairs_decode_only_its_strings() {
     assert_eq!(texts[0].runs[0].style.font_family, "Courier");
 }
 
+/// A font's name is read up to 256 bytes, in `Tf`, `TZ` and the comment that begins an encoding, so
+/// a re-encoded font with a longer name is still the font it was made from, with its own encoding.
+#[test]
+fn legacy_font_names_are_read_up_to_256_bytes() {
+    let (new, old) = (format!("_{}", "n".repeat(1000)), "x".repeat(1000));
+    // The `_` that starts a re-encoded font's name is not part of the font's.
+    let unlisted = legacy_texts(&point_type("", "A").replace("_Helvetica", &format!("_{old}")));
+    assert_eq!(unlisted[0].runs[0].style.font_family, "x".repeat(255));
+    for (original, family) in [(old.as_str(), "x".repeat(256)), ("Courier", "Courier".to_string())] {
+        for comment in [format!("%AI3_BeginEncoding: {new} {original}"), "%AI3_BeginEncoding:".to_string()] {
+            let setup = format!("{comment}\n[ 65/eacute\n/{new}/{original} 0 0 1 TZ\n%AI3_EndEncoding AdobeType\n");
+            let data = type_stream7(&point_type("", "A").replace("_Helvetica", &new))
+                .replace("%%BeginSetup\n%%EndSetup", &format!("%%BeginSetup\n{setup}%%EndSetup"));
+            let texts = art_texts(&read(data.as_bytes()).unwrap().doc);
+            assert_eq!((texts[0].plain_text().as_str(), &texts[0].runs[0].style.font_family), ("é", &family));
+        }
+    }
+}
+
 /// The reader does not use the pairs of a `TZ` whose font names aren't the last two operands, or
 /// are followed by other values. The first `TZ` for a font is used, also when it has no pairs.
 #[test]
@@ -6279,6 +6298,49 @@ fn legacy_type_keeps_its_first_direction_when_a_horizontal_block_does_not_fit() 
     }
     let (_, runs) = mixed_directions("1 TV\n(A) Tx\n0 TV", &"1\\t".repeat((1 << 16) + 1), true);
     assert_eq!(runs.len(), 1);
+}
+
+/// The horizontal blocks of all the text objects in a file share 16 MiB for the copies of their
+/// styles: past it a text object's blocks stay unmarked, with a warning, and an object with short
+/// names after it is still marked. Type in symbols counts as well.
+#[test]
+fn legacy_horizontal_blocks_share_a_total_of_copied_styles() {
+    // Each of the 100 blocks cuts the run twice, and each cut copies the name of the fill's swatch.
+    let object = |name: usize| {
+        let fill = format!("1 0 0 0 ({}) 0 x", "n".repeat(name));
+        point_type(&format!("{fill}\n1 TV\n(A) Tx\n0 TV"), &"1\\t".repeat(100))
+    };
+    let defs = symbols(&(symbol("One", &object(1 << 16), 5) + &symbol("Two", &object(1 << 16), 5)));
+    let doc = read_ok(&(defs + &layer(&object(1 << 16)))).doc;
+    fn marked_in(n: &Node) -> usize {
+        match &n.kind {
+            NodeKind::Text(t) => t.runs.iter().filter(|r| r.style.tate_chu_yoko).count(),
+            _ => n.children().map_or(0, |c| c.iter().map(|c| marked_in(c)).sum()),
+        }
+    }
+    let marked: Vec<_> = doc.symbols.iter().map(|s| marked_in(&s.art)).chain(art(&doc).iter().map(|n| marked_in(n))).collect();
+    assert_eq!(marked, [100, 0, 0], "the two symbols, then the page");
+    let r = legacy_read(&format!("{}{}{}", object(1 << 16), object(1 << 16), object(8)));
+    let texts = art_texts(&r.doc);
+    assert_eq!(texts.iter().map(|t| t.vertical).collect::<Vec<_>>(), [true, true, true]);
+    let marked = |t: &vectorcraft_doc::TextObject| t.runs.iter().filter(|r| r.style.tate_chu_yoko).count();
+    assert_eq!(texts.iter().map(marked).collect::<Vec<_>>(), [100, 0, 100]);
+    assert_eq!(r.warnings, [DIRECTION_CHANGE_LEFT_OUT]);
+}
+
+/// A discretionary hyphen (`T+`) set in the other direction is no horizontal block and changes no
+/// direction, and one inside a block doesn't make it wider.
+#[test]
+fn legacy_discretionary_hyphens_set_no_writing_direction() {
+    let run = |text: &str, kumi: bool| (text.to_string(), kumi);
+    let (alone, runs) = mixed_directions("1 TV\n(A) Tx\n0 TV\nT+\n1 TV", "B", false);
+    assert!(alone.vertical);
+    assert_eq!(runs, [run("A\u{ad}B", false)]);
+    let (horizontal, runs) = mixed_directions("0 TV\n(co) Tx\n1 TV\nT+\n0 TV", "op", false);
+    assert!(!horizontal.vertical);
+    assert_eq!(runs, [run("co\u{ad}op", false)]);
+    let (_, runs) = mixed_directions("1 TV\n(A) Tx\n0 TV\n(12/3) Tx\nT+", "1/98", false);
+    assert_eq!(runs, [run("A", false), run("12/3\u{ad}1/98", true)]);
 }
 
 /// A horizontal block that touches a Kumi block is one block with it, as the layout sets them, and

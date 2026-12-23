@@ -37,6 +37,9 @@ const MAX_CHARS: usize = 1 << 22;
 const MAX_SIZE: f64 = 1e4;
 /// Most re-encoded fonts read in one file, for their names and for their encodings each.
 const MAX_FONTS: usize = 4096;
+/// Most bytes read of a font's name, since each run of type in the font holds a copy of it. A
+/// PostScript name has up to 127.
+const MAX_FONT_NAME: usize = 256;
 /// Most tab stops read in one tab definition.
 const MAX_TABS: usize = 1024;
 /// Largest tab stop position read (points), as `text.tabs.set` takes it.
@@ -70,6 +73,8 @@ const MASK_NOT_CLIPPED: &str = "type used as a mask in linked areas, wraparound 
 const MAX_HORIZONTAL_BLOCK: usize = 8;
 /// Most horizontal blocks opened as Tate-chu-yoko in one file: each one is a run of its own.
 const MAX_HORIZONTAL_BLOCKS: usize = 1 << 16;
+/// Most bytes of character styles ([`style_bytes`]) copied into those runs in one file.
+const MAX_BLOCK_STYLES: usize = 16 << 20;
 /// The warning when `TV` changes inside a text object and a horizontal block of it doesn't open as
 /// Tate-chu-yoko: the object keeps the direction of its first character.
 const DIRECTION_CHANGE_LEFT_OUT: &str = "type that changes writing direction inside a text object opens in the direction of its first character";
@@ -206,16 +211,69 @@ impl HorizontalBlock {
     }
 }
 
-/// Is `c` a character that shows? Not a space, a control or format character, or a soft hyphen.
+/// How many horizontal blocks of a file were marked Tate-chu-yoko or unmarked ([`settle_direction`]),
+/// and the [`style_bytes`] copied into the runs they were cut into.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub(super) struct BlockTotals {
+    blocks: usize,
+    styles: usize,
+}
+
+impl BlockTotals {
+    /// These totals with `blocks` of the text object `runs` added; None past
+    /// [`MAX_HORIZONTAL_BLOCKS`] or [`MAX_BLOCK_STYLES`].
+    fn with(self, runs: &[TextRun], blocks: &[HorizontalBlock]) -> Option<Self> {
+        let count = self.blocks.saturating_add(blocks.len());
+        if count > MAX_HORIZONTAL_BLOCKS {
+            return None;
+        }
+        let styles = self.styles.saturating_add(copied_styles(runs, blocks));
+        (styles <= MAX_BLOCK_STYLES).then_some(Self { blocks: count, styles })
+    }
+}
+
+/// The [`style_bytes`] that cutting `runs` where `blocks`, which are in order, start and end copies:
+/// each cut inside a run makes one more run in its style.
+fn copied_styles(runs: &[TextRun], blocks: &[HorizontalBlock]) -> usize {
+    let mut edges = blocks.iter().flat_map(|b| [b.chars.start, b.chars.end]).peekable();
+    let mut end = 0;
+    let mut bytes: usize = 0;
+    for run in runs {
+        let start = end;
+        end += run.text.chars().count();
+        while edges.next_if(|&e| e <= start).is_some() {}
+        let mut cuts: usize = 0;
+        while edges.next_if(|&e| e < end).is_some() {
+            cuts += 1;
+        }
+        bytes = bytes.saturating_add(cuts.saturating_mul(style_bytes(&run.style)));
+    }
+    bytes
+}
+
+/// The bytes a copy of `style` holds outside itself, of the attributes the legacy format sets: its
+/// font names and language, its paints and its dashes.
+fn style_bytes(style: &CharStyle) -> usize {
+    let names = [&style.font_version, &style.font_postscript, &style.language].into_iter().flatten();
+    let names = names.chain([&style.font_family, &style.font_style]).map(String::len).sum::<usize>();
+    let dashes = style.stroke_dash.as_ref().map_or(0, |d| std::mem::size_of_val(d.pattern.as_slice()));
+    names + dashes + vectorcraft_doc::paint_heap_bytes(&style.fill) + vectorcraft_doc::paint_heap_bytes(&style.stroke)
+}
+
+/// Is `c` a format character, which has no width: a soft hyphen, a zero-width or a bidi one?
+fn is_format(c: char) -> bool {
+    matches!(c, SOFT_HYPHEN | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
+}
+
+/// Is `c` a character that shows? Not a space, a control character or a format character.
 fn shows(c: char) -> bool {
-    let format = matches!(c, SOFT_HYPHEN | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}');
-    !(c.is_whitespace() || c.is_control() || format)
+    !(c.is_whitespace() || c.is_control() || is_format(c))
 }
 
 /// How many half-width characters `c` is as wide as: 2 for a full-width East Asian character, 0 for
-/// a variation selector.
+/// a variation selector or a format character.
 fn half_widths(c: char) -> usize {
-    if predefined_cmap::variation_selector(c) {
+    if predefined_cmap::variation_selector(c) || is_format(c) {
         return 0;
     }
     let full = matches!(u32::from(c),
@@ -225,8 +283,7 @@ fn half_widths(c: char) -> usize {
 
 /// The one writing direction (true: vertical) that a text object with the characters `runs`, set in
 /// the directions `directions` ([`LegacyText::directions`]), opens in, and whether a change of
-/// direction inside it is left out. `changed` counts the horizontal blocks marked or unmarked in the
-/// file.
+/// direction inside it is left out. `totals` are the file's so far.
 ///
 /// Type set all in one direction keeps it. With both directions the type opens vertical and its
 /// horizontal characters are marked Tate-chu-yoko: §15.3.4 gives a Kumi block of vertical type and
@@ -235,11 +292,12 @@ fn half_widths(c: char) -> usize {
 /// is part of it, since the layout sets the two as one block, and one across a space is not.
 ///
 /// A block longer than [`MAX_HORIZONTAL_BLOCK`], a block in a paragraph with no vertical character
-/// (a line of horizontal type) and the blocks past [`MAX_HORIZONTAL_BLOCKS`] aren't marked, and the
-/// type then keeps the direction of its first character that shows. When that is vertical, a line
-/// of horizontal type marked as a Kumi block loses its mark. Characters that don't show ([`shows`])
-/// don't change the direction.
-fn settle_direction(runs: &mut Vec<TextRun>, directions: &[(bool, usize)], changed: &mut usize) -> (bool, bool) {
+/// (a line of horizontal type) and the blocks of a text object that would take the file past
+/// [`MAX_HORIZONTAL_BLOCKS`] or [`MAX_BLOCK_STYLES`] aren't marked, and the type then keeps the
+/// direction of its first character that shows. When that is vertical, a line of horizontal type
+/// marked as a Kumi block loses its mark, within the same limits. Characters that don't show
+/// ([`shows`]) don't change the direction.
+fn settle_direction(runs: &mut Vec<TextRun>, directions: &[(bool, usize)], totals: &mut BlockTotals) -> (bool, bool) {
     let first = directions.first().is_some_and(|(vertical, _)| *vertical);
     if directions.len() < 2 {
         return (first, false);
@@ -252,15 +310,19 @@ fn settle_direction(runs: &mut Vec<TextRun>, directions: &[(bool, usize)], chang
     let mut left_out = !blocks.iter().all(HorizontalBlock::fits);
     // The blocks whose mark changes.
     blocks.retain(|b| b.fits() != b.kumi);
-    if blocks.len() > MAX_HORIZONTAL_BLOCKS.saturating_sub(*changed) {
+    let mut marked = totals.with(runs, &blocks);
+    if marked.is_none() {
         left_out = true;
-        blocks.clear();
+        // The lines of horizontal type marked as Kumi blocks lose their marks all the same, within
+        // the limits.
+        blocks.retain(|b| b.kumi);
+        marked = totals.with(runs, &blocks);
     }
     if left_out && !first_shown {
         return (false, true);
     }
-    *changed += blocks.len();
-    if !blocks.is_empty() {
+    if let Some(marked) = marked.filter(|_| !blocks.is_empty()) {
+        *totals = marked;
         mark_kumi(runs, &blocks);
     }
     (true, left_out)
@@ -463,8 +525,9 @@ pub(super) struct TypeState {
     /// Between `Xb` and `XB`: the tab stops of the tab definition read so far.
     tabs: Option<Vec<TabStop>>,
     chars: usize,
-    /// How many horizontal blocks were marked Tate-chu-yoko or unmarked ([`settle_direction`]).
-    horizontal_blocks: usize,
+    /// The horizontal blocks marked in the text objects read so far, those of the definitions the
+    /// file holds included ([`Reader::lend_budgets`]).
+    pub(super) horizontal_blocks: BlockTotals,
 }
 
 impl Default for TypeState {
@@ -487,7 +550,7 @@ impl Default for TypeState {
             cmaps: vec![],
             tabs: None,
             chars: 0,
-            horizontal_blocks: 0,
+            horizontal_blocks: BlockTotals::default(),
         }
     }
 }
@@ -504,6 +567,7 @@ impl TypeState {
 
     /// Re-encoded font `new` is font `old`. The first statement for a name is used.
     fn font_names(&mut self, new: &str, old: &str) {
+        let (new, old) = (font_name(new), font_name(old));
         if self.fonts.len() < MAX_FONTS && !self.fonts.iter().any(|(n, _)| n == new) {
             self.fonts.push((new.to_string(), old.to_string()));
         }
@@ -538,6 +602,11 @@ impl TypeState {
         self.cmaps.push((cmap.to_string(), codes.clone()));
         codes
     }
+}
+
+/// The font name `name` as it is read: its first [`MAX_FONT_NAME`] bytes, to the end of a character.
+fn font_name(name: &str) -> &str {
+    name.get(..name.floor_char_boundary(MAX_FONT_NAME)).unwrap_or(name)
 }
 
 /// Encoding pairs (§3.3.1): codes, each followed by the glyph names from it on, into `table`.
@@ -604,6 +673,7 @@ impl Reader<'_> {
             return;
         }
         let te = !matches!(numbers.last(), Some(V::Num(n)) if *n == 0.0);
+        let new = font_name(new);
         let st = &mut self.type_state;
         st.font_names(new, old);
         if st.font_encodings.iter().any(|(n, _, _)| n == new) || st.font_encodings.len() >= MAX_FONTS {
@@ -615,9 +685,9 @@ impl Reader<'_> {
         let mut table = vec![None; 256];
         encoding_pairs(&mut table, pairs);
         if pairs.iter().any(|v| matches!(v, V::Name(_))) {
-            st.paired_fonts.push(new.clone());
+            st.paired_fonts.push(new.to_string());
         }
-        st.font_encodings.push((new.clone(), table, te));
+        st.font_encodings.push((new.to_string(), table, te));
     }
 
     /// What is between `%AI3_BeginEncoding` and `%AI3_EndEncoding` (§3.3): its `TZ` is read, and
@@ -809,12 +879,13 @@ impl Reader<'_> {
                 // `/name size Tf`, or `/name size ascent descent Tf`.
                 let Some(at) = vals.iter().position(|v| matches!(v, V::Name(_))) else { return };
                 if let Some(V::Name(name)) = vals.get(at) {
-                    st.font = Some(name.clone());
+                    let name = font_name(name);
+                    st.font = Some(name.to_string());
                     let full =
                         st.fonts.iter().find(|(new, _)| new == name).map_or_else(|| name.trim_start_matches('_').to_string(), |(_, old)| old.clone());
                     // A font whose `TZ` gives encoding pairs is re-encoded, which a composite font
                     // can't be; a `TZ` without pairs only names the font.
-                    let reencoded = st.paired_fonts.contains(name);
+                    let reencoded = st.paired_fonts.iter().any(|new| new == name);
                     let (name, cmap) = match composite_font(&full).filter(|_| !reencoded) {
                         Some((base, cmap)) => (base, st.cmap_codes(cmap)),
                         None => (full.as_str(), None),
@@ -1321,4 +1392,114 @@ fn start_fraction(path: &BezPath, start: f64) -> f64 {
     let before: f64 = lengths.iter().take(index).sum();
     let along = seg.subsegment(0.0..(start - start.floor()).clamp(0.0, 1.0)).arclen(ACCURACY);
     ((before + along) / total).clamp(0.0, 1.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop};
+    use vectorcraft_doc::Dash;
+
+    use super::*;
+
+    /// The characters of a text object's runs, each with whether it is marked Tate-chu-yoko.
+    type Marks = Vec<(String, bool)>;
+
+    /// Settle the direction of a text object in `style` with the characters `parts`, each set with
+    /// `TV` its flag: its runs, and what [`settle_direction`] gives.
+    fn settled(parts: &[(&str, bool)], style: &CharStyle, totals: &mut BlockTotals) -> (Marks, (bool, bool)) {
+        let mut t = LegacyText::default();
+        for (text, vertical) in parts {
+            push_run(&mut t.runs, text.to_string(), style.clone());
+            t.add_direction(*vertical, text.chars().count());
+        }
+        let direction = settle_direction(&mut t.runs, &t.directions, totals);
+        (t.runs.into_iter().map(|r| (r.text, r.style.tate_chu_yoko)).collect(), direction)
+    }
+
+    const MIXED: [(&str, bool); 3] = [("A", true), ("1", false), ("B", true)];
+
+    /// The runs of [`MIXED`] with its block marked, and without.
+    fn mixed_runs() -> (Marks, Marks) {
+        (vec![("A".into(), false), ("1".into(), true), ("B".into(), false)], vec![("A1B".into(), false)])
+    }
+
+    /// The most horizontal blocks marked in a file counts those of all its text objects.
+    #[test]
+    fn the_block_limit_adds_up_over_text_objects() {
+        let (marked, unmarked) = mixed_runs();
+        let style = CharStyle::default();
+        let mut totals = BlockTotals { blocks: MAX_HORIZONTAL_BLOCKS - 2, styles: 0 };
+        for left in [1, 0] {
+            assert_eq!(settled(&MIXED, &style, &mut totals), (marked.clone(), (true, false)), "{left}");
+            assert_eq!(totals.blocks, MAX_HORIZONTAL_BLOCKS - left);
+        }
+        let full = totals;
+        assert_eq!(settled(&MIXED, &style, &mut totals), (unmarked, (true, true)));
+        // Horizontal type first: the object stays horizontal.
+        let first = settled(&[("1", false), ("A", true)], &style, &mut totals);
+        assert_eq!(first, (vec![("1A".to_string(), false)], (false, true)));
+        assert_eq!(totals, full);
+    }
+
+    /// The styles copied into the runs of horizontal blocks stop at the file's total, however few
+    /// blocks they are.
+    #[test]
+    fn the_styles_copied_for_blocks_stop_at_a_total() {
+        let (marked, unmarked) = mixed_runs();
+        let style = CharStyle { font_family: "x".repeat(MAX_FONT_NAME), ..CharStyle::default() };
+        let each = style_bytes(&style);
+        assert!(each >= MAX_FONT_NAME, "{each}");
+        // A block inside a run cuts it twice.
+        let mut totals = BlockTotals { blocks: 0, styles: MAX_BLOCK_STYLES - 2 * each };
+        assert_eq!(settled(&MIXED, &style, &mut totals), (marked, (true, false)));
+        assert_eq!(totals, BlockTotals { blocks: 1, styles: MAX_BLOCK_STYLES });
+        assert_eq!(settled(&MIXED, &style, &mut totals), (unmarked.clone(), (true, true)));
+        // A block that is a whole run copies nothing.
+        let mut runs = vec![TextRun::new("A", style.clone()), TextRun::new("1", CharStyle { size: 9.0, ..style.clone() })];
+        assert_eq!(settle_direction(&mut runs, &[(true, 1), (false, 1)], &mut totals), (true, false));
+        assert_eq!(runs.iter().map(|r| r.style.tate_chu_yoko).collect::<Vec<_>>(), [false, true]);
+        assert_eq!(totals, BlockTotals { blocks: 2, styles: MAX_BLOCK_STYLES });
+        // Past the total, a line of horizontal type marked as a Kumi block loses its mark.
+        let kumi = CharStyle { tate_chu_yoko: true, ..style.clone() };
+        let mut runs = vec![TextRun::new("A1\n", style.clone()), TextRun::new("Phone", kumi)];
+        assert_eq!(settle_direction(&mut runs, &[(true, 1), (false, 1), (true, 1), (false, 5)], &mut totals), (true, true));
+        assert_eq!(runs.iter().map(|r| (r.text.as_str(), r.style.tate_chu_yoko)).collect::<Vec<_>>(), [("A1\nPhone", false)]);
+        assert_eq!(totals, BlockTotals { blocks: 3, styles: MAX_BLOCK_STYLES });
+        // A long font name with many blocks, fewer than the block limit.
+        let many = "1\t".repeat(MAX_BLOCK_STYLES / each);
+        assert!(many.len() / 2 < MAX_HORIZONTAL_BLOCKS);
+        let mut totals = BlockTotals::default();
+        let (runs, direction) = settled(&[("A", true), (&many, false)], &style, &mut totals);
+        assert_eq!((runs.len(), direction, totals), (1, (true, true), BlockTotals::default()));
+        // The paints and dashes count as well.
+        let plain = style_bytes(&CharStyle::default());
+        let stops = vec![GradientStop::new(0.5, Color::BLACK); 100];
+        let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+        let dash = Dash { pattern: vec![1.0; 10], ..Dash::default() };
+        for (style, least) in [
+            (CharStyle { fill: gradient.clone(), ..CharStyle::default() }, 100 * size_of::<GradientStop>()),
+            (CharStyle { stroke: gradient, ..CharStyle::default() }, 100 * size_of::<GradientStop>()),
+            (CharStyle { stroke_dash: Some(dash), ..CharStyle::default() }, 10 * size_of::<f64>()),
+        ] {
+            assert!(style_bytes(&style) >= plain + least, "{least}");
+        }
+    }
+
+    /// A soft hyphen or a zero-width character set in the other direction is no block and changes
+    /// no direction, and inside a block it has no width.
+    #[test]
+    fn characters_with_no_width_set_no_direction() {
+        for c in [SOFT_HYPHEN, '\u{200b}', '\u{feff}'] {
+            let (style, mut totals) = (CharStyle::default(), BlockTotals::default());
+            let c = c.to_string();
+            let alone = settled(&[("A", true), (&c, false), ("B", true)], &style, &mut totals);
+            assert_eq!(alone, (vec![(format!("A{c}B"), false)], (true, false)));
+            let vertical = settled(&[(&c, true), ("Body", false)], &style, &mut totals);
+            assert_eq!(vertical, (vec![(format!("{c}Body"), false)], (false, false)));
+            assert_eq!(totals, BlockTotals::default());
+            let eight = format!("12/3{c}1/98");
+            let inside = settled(&[("A", true), (&eight, false)], &style, &mut totals);
+            assert_eq!(inside, (vec![("A".to_string(), false), (eight, true)], (true, false)));
+        }
+    }
 }
