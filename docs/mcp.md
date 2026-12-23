@@ -2976,12 +2976,17 @@ exported by VectorCraft with `editableEps` draws the visible layers, those that 
 layers. They come back as template layers with their Print and Dim Images settings; the editing data's header then has the comment
 `%%VectorCraftTemplateLayers: Flagged`. In an editable EPS from an earlier version, without that comment, they can come back as
 dimmed layers that don't print: when a layer that shows is dimmed and doesn't print, the page is compared with the layers
-that print, otherwise with the visible layers. Such a file opens as its printed page when that comparison fails, for example
-because it also has another visible layer that doesn't print, whose art is on the page. The page of any other EPS is compared with the layers that print. A file whose editing data can't be decompressed or has symbols,
-pattern fills, placed files or anything else the reader doesn't read on a layer that shows, or whose layers look
-different from its page, opens as before: an EPS as its printed page, a `.ai` file from its PDF content (where plain
-groups open ungrouped), with a warning saying why. Layers look different when they draw an object the page doesn't (or
-miss one it draws), and, for an EPS whose page is the box of its art, when they print art outside it. When the PDF
+that print, otherwise with the visible layers. That comparison can fail, for example because the file also has another
+visible layer that doesn't print, whose art is on the page. The page of any other EPS is compared
+with the layers that print. A file whose editing data can't be decompressed or has symbols, pattern fills, placed
+files or anything else the reader doesn't read on a layer that shows, or whose layers look
+different from its page, opens as before: an EPS as its printed page, on a layer above its own layers, which come in
+empty (left out when they can't be read), and a `.ai` file from its PDF content (where plain groups open ungrouped), with a warning saying why. Where only
+some objects look different, the import first tries to replace each of them with the page's art in its place. When the
+layers then look like the page, the file opens with its layers, and a warning counts the replaced objects on each layer.
+A replaced group keeps the art in it that the page leaves out, such as guides and hidden objects.
+Layers look different when they draw an object the page doesn't (or miss one it draws), and, for an EPS whose page
+is the box of its art, when they print art outside it. When the PDF
 content of a `.ai` has a page for each artboard, the layers are compared with each page on its artboard, until the
 pages compared take 8,388,608 pixels at the comparison's scale (about 67 letter-size pages, or 4 when the PDF content
 is only images) or number 128; when it has pages for some of the artboards, or its pages are cropped to the art, they

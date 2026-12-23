@@ -1192,12 +1192,54 @@ fn page_for(bounds: Rect, pages: &[Rect]) -> usize {
     best.0
 }
 
+/// Does the page leave out `node`: hidden, at 0% opacity, a layer it doesn't draw ([`on_page`]), or
+/// a guide? `non_printing` as in [`Frame`] for a layer ([`non_printing_in`]).
+fn undrawn(node: &Node, non_printing: bool) -> bool {
+    !node.visible || node.opacity <= 0.0 || !on_page(node, non_printing) || matches!(node.kind, NodeKind::Path { guide: true, .. })
+}
+
+/// The art in the group `node` that the page leaves out ([`undrawn`]), in groups and layers inside it
+/// too: what goes under the group's drawn objects, and what goes over them. A layer between drawn
+/// objects goes under them: the canvas shows a template layer, which would cover them. An object in
+/// a locked group or layer inside `node` is locked itself. A clipping path isn't art. `non_printing`
+/// as in [`Frame`] for a layer ([`non_printing_in`]).
+fn undrawn_in(node: &Node, non_printing: bool) -> [Vec<Arc<Node>>; 2] {
+    #[derive(Default)]
+    struct Sides {
+        under: Vec<Arc<Node>>,
+        over: Vec<Arc<Node>>,
+        drawn: bool,
+    }
+    fn collect(node: &Node, non_printing: bool, locked: bool, sides: &mut Sides) {
+        let (NodeKind::Group { children, .. } | NodeKind::Layer { children, .. }) = &node.kind else {
+            sides.drawn = true;
+            sides.under.extend(sides.over.extract_if(.., |n| n.is_layer()));
+            return;
+        };
+        let non_printing = non_printing_in(node, non_printing);
+        for child in children.iter().skip(usize::from(node.clips())).filter(|child| !child.is_clipping_path()) {
+            if undrawn(child, non_printing) {
+                let mut art = Arc::clone(child);
+                if locked && !art.locked {
+                    Arc::make_mut(&mut art).locked = true;
+                }
+                let side = if sides.drawn { &mut sides.over } else { &mut sides.under };
+                side.push(art);
+            } else {
+                collect(child, non_printing, locked || child.locked, sides);
+            }
+        }
+    }
+    let mut sides = Sides::default();
+    collect(node, non_printing, false, &mut sides);
+    [sides.under, sides.over]
+}
+
 /// The bounds of what the page draws of `node`, the objects in `unread` left out. Art the page
-/// doesn't draw (hidden, at 0% opacity, on a layer it leaves out ([`on_page`]), or a guide) has no
-/// copy in the page's art. `non_printing` as in [`Frame`] for a layer ([`non_printing_in`]).
+/// doesn't draw ([`undrawn`]) has no copy in the page's art. `non_printing` as in [`Frame`] for a
+/// layer ([`non_printing_in`]).
 fn collect_live(node: &Node, unread: &BTreeSet<NodeId>, non_printing: bool, live: &mut Vec<Rect>) {
-    let undrawn = !node.visible || node.opacity <= 0.0 || !on_page(node, non_printing) || matches!(node.kind, NodeKind::Path { guide: true, .. });
-    if undrawn || unread.contains(&node.id) {
+    if undrawn(node, non_printing) || unread.contains(&node.id) {
         return;
     }
     if let Some(children) = node.children() {
@@ -1403,7 +1445,8 @@ fn take_unread_type(
     taken
 }
 
-/// Replace each unread top-level object with painted page objects inside its readable bounds.
+/// Replace each unread top-level object with painted page objects inside its readable bounds. The art
+/// in a group that the page leaves out ([`undrawn_in`]) stays in the group that replaces it.
 /// `copied` gets the ids of the page's nodes copied.
 fn replace_unread(
     doc: &mut Document,
@@ -1521,7 +1564,7 @@ fn replace_unread(
             return Err("an unread object holds a frame of threaded type".into());
         }
         copy_page_resources(doc, frame.page, &selected.iter().map(|&i| art[i].node.as_ref()).collect::<Vec<_>>())?;
-        let mut found = Vec::new();
+        let [mut found, over] = undrawn_in(&editing, frame.non_printing);
         for &i in &selected {
             let mut copy = Node::clone(&art[i].node);
             if let Some(shift) = moves.get(page) {
@@ -1531,6 +1574,7 @@ fn replace_unread(
             claimed.insert(i, art[i].end);
             subtree(&art[i].node, copied);
         }
+        found.extend(over);
         let mut replacement = Node::group(*id, found);
         replacement.name = name;
         replacement.visible = visible;
@@ -4414,6 +4458,60 @@ mod candidate_tests {
         };
         assert!(notes.iter().any(|n| n.starts_with(DREW_DIFFERENTLY) && n.ends_with(": Over (1)")), "{notes:?}");
         assert_ne!(kept.node(object), doc.node(object));
+    }
+
+    /// A group on a layer that doesn't print, replaced by the art of a page that draws the layer,
+    /// keeps what the page leaves out of it: a guide under that art, a template layer between the
+    /// group's objects under it too, an object at 0% opacity over it, and so a hidden object in a
+    /// locked group, locked. Its clipping path doesn't stay.
+    #[test]
+    fn a_group_replaced_by_the_page_art_keeps_what_the_page_leaves_out() {
+        let black = vectorcraft_color::Color::BLACK;
+        for clips in [false, true] {
+            let (page, mut doc, over, _) = page_with_a_dot_under_a_square();
+            doc.node_mut(over).unwrap().visible = false;
+            let first = doc.layers[0].id;
+            let NodeKind::Layer { printable, children, .. } = &mut doc.node_mut(first).unwrap().kind else { panic!("the fixture must be a layer") };
+            *printable = false;
+            let group = children.iter().find(|c| matches!(c.kind, NodeKind::Group { .. })).unwrap().id;
+            let small = Rect::new(12.0, 12.0, 16.0, 16.0);
+            let [mut guide, traced, mut clear, mut hidden] = std::array::from_fn(|_| filled_rect(&mut doc, small, black));
+            let mut tracing = Node::layer(doc.alloc_id(), "Tracing", vectorcraft_doc::LayerColor::Preset(0));
+            let NodeKind::Layer { template, children, .. } = &mut tracing.kind else { panic!("the fixture must be a layer") };
+            (*template, *children) = (true, vec![Arc::new(traced)]);
+            let mut clip = filled_rect(&mut doc, Rect::new(10.0, 10.0, 50.0, 20.0), black);
+            let NodeKind::Path { guide: is_guide, .. } = &mut guide.kind else { panic!("the fixture must be a path") };
+            *is_guide = true;
+            clear.opacity = 0.0;
+            hidden.visible = false;
+            clip.visible = false;
+            clip.set_clipping_path(true);
+            let left_out = [guide.clone(), tracing.clone(), clear.clone(), Node { locked: true, ..hidden.clone() }];
+            let (clip_id, nested) = (clip.id, doc.alloc_id());
+            let NodeKind::Group { children, clip: group_clips } = &mut doc.node_mut(group).unwrap().kind else {
+                panic!("the fixture must be a group")
+            };
+            let last = children.pop().unwrap();
+            children.insert(0, Arc::new(guide));
+            let nested = Node { locked: true, ..Node::group(nested, vec![last, Arc::new(hidden)]) };
+            children.extend([tracing, clear, nested].map(Arc::new));
+            if clips {
+                *group_clips = true;
+                children.insert(0, Arc::new(clip));
+            }
+
+            let frame = Frame { non_printing: true, ..frame_of(&page, false) };
+            let mut copied = BTreeSet::new();
+            replace_unread(&mut doc, &frame, &[(group, vec![])], &[], &BTreeSet::new(), &mut copied).unwrap();
+            for n in &left_out {
+                assert_eq!(doc.node(n.id), Some(n), "clips {clips}: what the page leaves out stays as it was");
+            }
+            assert!(doc.node(clip_id).is_none(), "clips {clips}: the clipping path goes with the art it clipped");
+            let children = doc.node(group).unwrap().children().unwrap();
+            let places = left_out.each_ref().map(|n| children.iter().position(|c| c.id == n.id));
+            // Between them: the page's two rectangles and its dot.
+            assert_eq!(places, [Some(0), Some(1), Some(5), Some(6)], "clips {clips}: {children:?}");
+        }
     }
 
     /// The page draws a layer in a group whose Print option is off, so its art counts as art the page
