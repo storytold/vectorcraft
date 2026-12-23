@@ -30,6 +30,8 @@ use vectorcraft_color::{Color, Paint, Swatch};
 
 use crate::{Appearance, AppearanceItem, Document, ImageBlob, ImageObject, LinkInfo, Node, NodeKind, PatternDef, PlacementOptions, Symbol};
 
+mod design_art;
+
 /// A placed document: an artboard of another VectorCraft file, a page of a PDF or `.ai` file, or
 /// an EPS file's art, shown as one locked object.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -397,8 +399,9 @@ impl Document {
     }
 
     /// Every placed document (those in the art they show too) replaced by a plain group of that
-    /// art, for apps that don't know them: call it on [`Self::with_placed_art`]'s copy. Only the
-    /// subtrees holding one are copied.
+    /// art, for apps that don't know them: call it on [`Self::with_placed_art`]'s copy. In a graph
+    /// design that this takes past [`crate::GraphDesign::MAX_NODES`] objects, an instance of a new
+    /// symbol shows the art. Only the subtrees holding one are copied.
     pub fn placed_as_groups(&mut self) {
         fn holds(n: &Node) -> bool {
             let mut hit = false;
@@ -428,6 +431,7 @@ impl Document {
             for root in roots_mut(self) {
                 update(root, &doc);
             }
+            design_art::fit_designs(self, &doc);
         }
     }
 

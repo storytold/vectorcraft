@@ -1,0 +1,1 @@
+A save for a version before placed documents (`version` below 4) keeps a graph design whose placed documents show more objects than the 2,000 a design holds. The art of each placed document in such a design is saved as a symbol named after the design, and the design holds an instance of it.
