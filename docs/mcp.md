@@ -8478,11 +8478,13 @@ already walks Image Trace. Short agent entry points:
   the shape keeps it, still editable, when it has a painted fill or a painted stroke without a brush, even when
   that row is hidden. Hidden rows stay hidden. When a raster effect such as Drop Shadow is listed before a
   Transform effect of the shape that makes copies, each copy carries that effect and the shape is not kept:
-  the replacement holds one group per copy, with its effects, its painted paths and its brush art. When no brushed
-  stroke paints, for want of a paint or a width, no copies are made: the shape stays editable with all its effects.
-  A shape too complex to evaluate
-  is refused with "the compound shape is too complex to expand". A visible, painted brushed stroke of a compound
-  shape with any visible Appearance row effect is refused before any artwork, selection or undo history changes;
+  the replacement holds one group per copy, with its effects, its painted paths, its hidden rows as hidden
+  paths and its brush art. When the paths for the hidden rows leave room for fewer copies in the effects
+  budget, the command is refused: delete the hidden rows first. Copies do not carry the effect on a shape with a
+  linked opacity mask, a 3D effect, Crop Marks, Vector Halftone, a live-effect plug-in that paints, a perspective,
+  or a painted row with geometry effects of its own. When no brushed stroke paints, for want of a paint or a width,
+  no copies are made: the shape stays editable with all its effects. A shape too complex to evaluate is refused
+  with "the compound shape is too complex to expand". A visible, painted brushed stroke of a compound shape with any visible Appearance row effect is refused before any artwork, selection or undo history changes;
   turn off those effects or use Expand Appearance first. Hidden effects, hidden or unpainted stroke rows, effects
   on other paint rows and the supported object-level effects do not trigger this refusal.
   Visible painted brush rows must all be above or all below the other painting rows. The generated

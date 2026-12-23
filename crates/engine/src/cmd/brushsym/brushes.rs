@@ -1023,7 +1023,8 @@ fn compound_brush_below_paint(n: &Node) -> Result<bool> {
 }
 
 /// `n`, a compound shape's evaluated art, whose paths each paint one fill or stroke, with each
-/// brushed path in it, at any depth, replaced by its brush art. Paths that paint nothing are left out.
+/// brushed path in it, at any depth, replaced by its brush art. Paths whose fill or stroke is hidden
+/// stay, hidden ([`keeps_hidden_row`]); the other paths that paint nothing are left out.
 fn expand_brushes_within(d: &Document, n: &Node) -> Node {
     if brush::has_brush(n)
         && let Some(g) = brush::expand(d, n)
@@ -1033,13 +1034,75 @@ fn expand_brushes_within(d: &Document, n: &Node) -> Node {
     let mut out = n.clone();
     if let NodeKind::Group { children, .. } = &mut out.kind {
         children.retain(|c| {
-            !matches!(c.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) || c.appearance.items.iter().any(vectorcraft_render::effects::paints)
+            !matches!(c.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
+                || c.appearance.items.iter().any(|item| vectorcraft_render::effects::paints(item) || keeps_hidden_row(item))
         });
         for c in children {
             *c = Arc::new(expand_brushes_within(d, c));
         }
     }
     out
+}
+
+/// Is `item` a hidden fill or stroke without a brush that paints when it is shown? Expanding the
+/// brush strokes keeps such a row, hidden.
+fn keeps_hidden_row(item: &AppearanceItem) -> bool {
+    !item.visible() && vectorcraft_render::effects::paints_when_shown(item) && !matches!(item, AppearanceItem::Stroke(st) if st.brush.is_some())
+}
+
+/// `evaluated`, the evaluated art of the compound shape `n` whose copies carry its raster effects,
+/// with its hidden fills and strokes as hidden paths in each copy ([`with_hidden_paths`]). An error
+/// when the paths of the hidden rows keep effects from being applied in full that are without them,
+/// or leave room for fewer copies.
+fn with_hidden_rows(d: &Document, n: &Node, evaluated: &Node) -> Result<Node> {
+    use vectorcraft_render::effects;
+
+    if !n.appearance.items.iter().any(keeps_hidden_row) {
+        return Ok(evaluated.clone());
+    }
+    let evaluate = || effects::evaluate_container_rows(Some(d), n, |item| effects::paints(item) || keeps_hidden_row(item));
+    let all = match effects::try_whole_effects(evaluate) {
+        Ok(all) => all,
+        Err(_) if effects::try_whole_effects(|| effects::evaluate_container(Some(d), n)).is_ok() => None,
+        // An effect of the shape is left incomplete on the canvas too, such as a missing plug-in's.
+        Err(_) => evaluate(),
+    };
+    all.and_then(|all| with_hidden_paths(evaluated, &all)).ok_or_else(|| {
+        EngineError::Other(
+            "the compound shape's effects cannot be applied in full with its hidden fills and strokes; delete its hidden rows first".into(),
+        )
+    })
+}
+
+/// `drawn` with the hidden paths of `all`, the same art evaluated with its hidden rows, at their
+/// place in the paint order. The rest stays as `drawn` has it: a hidden path can widen the bounds
+/// that an effect measures. `None` when the two are not built alike apart from the hidden paths.
+fn with_hidden_paths(drawn: &Node, all: &Node) -> Option<Node> {
+    /// Is `n` a hidden row's path, or the group of its paths?
+    fn hidden(n: &Node) -> bool {
+        match &n.kind {
+            NodeKind::Group { children, .. } => !children.is_empty() && children.iter().all(|c| hidden(c)),
+            _ => n.appearance.items.iter().any(keeps_hidden_row),
+        }
+    }
+    let (members, others) = match (&drawn.kind, &all.kind) {
+        (NodeKind::Group { children, .. }, NodeKind::Group { children: others, .. }) => (children, others),
+        (NodeKind::Group { .. }, _) | (_, NodeKind::Group { .. }) => return None,
+        _ => return Some(drawn.clone()),
+    };
+    let mut members = members.iter();
+    let mut merged = vec![];
+    for other in others {
+        merged.push(if hidden(other) { other.clone() } else { Arc::new(with_hidden_paths(members.next()?, other)?) });
+    }
+    if members.next().is_some() {
+        return None;
+    }
+    let mut out = drawn.clone();
+    if let Some(children) = out.children_mut() {
+        *children = merged;
+    }
+    Some(out)
 }
 
 fn expand_compound_brush(d: &Document, n: &Node) -> Result<Option<Node>> {
@@ -1095,9 +1158,11 @@ fn expand_compound_brush(d: &Document, n: &Node) -> Result<Option<Node>> {
         return Err(EngineError::Other("turn off the effect that groups the compound shape's brush art before expanding it".into()));
     }
     // Such copies cannot share one editable base: each stays a group with its effects, holding its
-    // paths and their brush art.
+    // paths, the hidden ones included, and their brush art.
     if nested_brush {
-        let mut group = Node::group(NodeId(0), paths.map(|c| Arc::new(expand_brushes_within(d, c))).collect());
+        let copies = with_hidden_rows(d, n, &evaluated)?;
+        let copies = copies.children().into_iter().flatten().map(|c| Arc::new(expand_brushes_within(d, c))).collect();
+        let mut group = Node::group(NodeId(0), copies);
         group.visible = n.visible;
         group.name = n.name.clone();
         group.appearance.effects = evaluated.appearance.effects.clone();
