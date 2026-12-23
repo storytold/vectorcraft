@@ -1729,8 +1729,12 @@ fn unlinked_masks_of_a_graph_in_a_projected_images_mask_follow_the_projection() 
     let copy = &mask.art.children().unwrap()[0];
     let design = copy.extras().mask.as_deref().unwrap();
     assert!(mask.linked && !design.linked, "the masks keep their Link settings");
-    let moved = Some(Rect::new(30.0, 0.0, 40.0, 10.0));
-    assert_eq!((copy.geometric_bounds(), design.art.geometric_bounds()), (moved, moved), "the design's mask moves with the copy");
+    // The projection rounds in the last bits.
+    for (what, n) in [("the copy", copy), ("the design's mask", &design.art)] {
+        let b = n.geometric_bounds().unwrap();
+        let off = (b.x0 - 30.0).abs() + b.y0.abs() + (b.x1 - 40.0).abs() + (b.y1 - 10.0).abs();
+        assert!(off < 1e-9, "{what} moves with the image: {b:?}");
+    }
 }
 
 /// Linking the masks of a graph's design copies and unlinking them again copies the objects that
