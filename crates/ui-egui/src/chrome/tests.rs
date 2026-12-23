@@ -3464,6 +3464,13 @@ fn the_control_bar_snapping_menu_shares_glyph_and_alignment_settings() {
     dismiss(&mut bar);
     open(&mut bar);
     check(&bar, "Snap Moved Objects by Nearest Point", false);
+    // So does Snap Moved Objects Tangent to Paths.
+    let tangent = check(&bar, "Snap Moved Objects Tangent to Paths", true);
+    bar.click_on(&tangent).settle();
+    assert!(!bar.app().session.prefs.snap_moved_tangent);
+    dismiss(&mut bar);
+    open(&mut bar);
+    check(&bar, "Snap Moved Objects Tangent to Paths", false);
     // Snap to Slices starts off; a click turns it on.
     let slices = check(&bar, "Snap to Slices", false);
     bar.click_on(&slices).settle();
