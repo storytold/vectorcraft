@@ -579,7 +579,9 @@ fn step_units(command: &str, key: &str, params: &Map<String, Value>, setting: Se
         "shape.polygon" | "shape.star" | "shape.spiral" => &["cx", "cy", "radius", "radius1", "radius2", "edgeLength"],
         "shape.line" | "shape.arc" => &["x1", "y1", "x2", "y2", "x", "y", "lengthX", "lengthY"],
         "shape.flare" => &["cx", "cy", "x2", "y2"],
-        "object.move" | "edit.duplicate" | "artboard.move" | "path.moveAnchors" | "path.moveHandles" | "object.slice.duplicate" => &["dx", "dy"],
+        "object.move" | "edit.duplicate" | "artboard.move" | "path.moveAnchors" | "path.moveHandles" => &["dx", "dy"],
+        "object.slice.move" | "object.slice.duplicate" | "text.touchType" => &["dx", "dy"],
+        "object.slice.create" | "object.slice.setRect" => &["x", "y", "width", "height"],
         "guide.add" | "guide.move" => &["pos", "dx", "dy"],
         "object.setBounds" | "artboard.new" | "artboard.setProps" | "addon.arrange.size" => &["x", "y", "width", "height"],
         // Absolute scales are the size each object becomes.
@@ -606,9 +608,15 @@ fn step_units(command: &str, key: &str, params: &Map<String, Value>, setting: Se
         "object.repeat.radial" => &["radius"],
         "object.repeat.grid" => &["hSpacing", "vSpacing"],
         "object.repeat.mirror" => &["offset"],
+        // `value` is a count of steps with the other spacings.
+        "object.blend.options" if params.get("spacing").and_then(Value::as_str) == Some("distance") => &["distance", "value"],
         "object.blend.make" | "object.blend.options" => &["distance"],
+        "shapeBuilder.merge" | "shapeBuilder.copyRegion" => &["gap"],
+        "path.eraseSegments" => &["width"],
+        "path.smoothRegion" => &["radius"],
+        "perspective.grid.set" => &["leftOffset", "rightOffset", "groundOffset"],
         "text.create" => &["x", "y", "width", "height"],
-        "graph.create" | "symbol.place" | "symbol.placeFromDocument" | "object.mesh.slidePoint" => &["x", "y"],
+        "graph.create" | "symbol.place" | "symbol.placeFromDocument" | "object.mesh.slidePoint" | "threeD.mapArt" => &["x", "y"],
         // With Resize Using Percentages, the size is a percentage of the image's.
         "object.createObjectMosaic" if params.get("percentages").and_then(Value::as_bool) == Some(true) => &["spacingX", "spacingY"],
         "object.createObjectMosaic" => &["width", "height", "spacingX", "spacingY"],
@@ -624,7 +632,7 @@ fn step_units(command: &str, key: &str, params: &Map<String, Value>, setting: Se
         "addon.arrange.markBounds" => &["length"],
         "addon.cleanup.rejoin" => &["gap"],
         "addon.color.screenMarks" => &["size", "inset"],
-        "addon.color.swatchLegend" => &["size", "gap"],
+        "addon.color.swatchLegend" => &["size", "gap", "x", "y"],
         "addon.contour.set" => &["offset"],
         "addon.pathtools.bridge" | "addon.pathtools.commonTangents" => &["gap", "reach"],
         "addon.pathtools.cornerSet" | "addon.pathtools.tangentCircle" | "addon.shapes.configure" => &["radius"],
@@ -660,9 +668,12 @@ fn step_units(command: &str, key: &str, params: &Map<String, Value>, setting: Se
 }
 
 /// Whether `key` is a value of `command` though [`STEP_REFERENCES`] or [`STEP_TEXTS`] lists its name: the first, step
-/// and last number of a sequence, a place along a path, and the word that says what a sequence replaces.
+/// and last number of a sequence, a place along a path, the densities of a symbol set, Expand's Object switch, and the
+/// word that says what a sequence replaces.
 fn is_step_value(command: &str, key: &str) -> bool {
     match command {
+        "object.expand" => key == "object",
+        "symbol.setDensity" => matches!(key, "from" | "to"),
         "addon.type.numbers" => matches!(key, "start" | "step" | "end" | "replace"),
         "addon.type.textTweaker" => matches!(key, "from" | "to"),
         "type.pathOptions" => matches!(key, "start" | "end"),
@@ -698,6 +709,7 @@ const STEP_REFERENCES: &[&str] = &[
     "end",
     "from",
     "fromItem",
+    "gid",
     "glyph",
     "graphic",
     "group",
@@ -709,6 +721,7 @@ const STEP_REFERENCES: &[&str] = &[
     "item",
     "layer",
     "line",
+    "matchedArt",
     "member",
     "neighbor",
     "node",

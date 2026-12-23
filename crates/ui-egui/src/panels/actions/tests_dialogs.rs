@@ -95,6 +95,18 @@ fn a_step_whose_params_only_name_objects_has_no_dialog() {
     assert_eq!(shown(&app, "onLayer"), None, "the layer has no field");
 }
 
+/// Expand's Object is a switch and Symbol Set Density's from and to are numbers, though other commands name objects and
+/// places with those params.
+#[test]
+fn a_value_named_like_a_reference_has_a_field() {
+    let (mut app, _) = app_with_three_moves();
+    app.ui.actions = ActionList::new();
+    let steps = [("object.expand", json!({"object": true})), ("symbol.setDensity", json!({"from": 5, "to": 8}))];
+    push_set(&mut app, "Set", vec![action("A", &steps)]);
+    app.run(STEP_DIALOGS, json!({"set": 0, "dialog": true})).unwrap();
+    assert_eq!(dialogs(&app, 0), [BTreeSet::from([0, 1])]);
+}
+
 /// Text Flow of Area Type Options has its two choices in the step's dialog, also in a step that sets nothing else.
 #[test]
 fn a_step_that_sets_the_text_flow_has_a_dialog() {
