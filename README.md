@@ -284,7 +284,7 @@ All 57 approximated Photoshop-style raster filters are available. The Effect Gal
 alongside the raster-effects package; then type, recent additions and 3D. The ranked list is in
 [`docs/gaps.md`](docs/gaps.md).
 
-**Workspace:** VectorCraft contains 27 local crate manifests and six app manifests. The main apps
+**Workspace:** VectorCraft contains 28 local crate manifests and six app manifests. The main apps
 are `apps/{vectorcraft, vectorcraft-cli, vectorcraft-web}`. Geometry and path operations are supplied by
 `craft-geom` and `craft-pathops` in Craft Libs. The app also retains its own `vectorcraft-trace` crate.
 The egui frontend is separate from the engine. See [architecture](docs/architecture.md) for the current crate map.

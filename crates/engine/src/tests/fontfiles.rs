@@ -485,7 +485,7 @@ fn a_search_skips_font_files_too_large_to_add() {
 
 /// The folder `in/pick` with a font file, the folder `out` with another of the same name, and the
 /// step that puts a link to `out` in the place of `in/pick`; with the read root `in`.
-#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+#[cfg(unix)]
 fn swappable(root: &Path) -> (PathBuf, Arc<crate::file_access::AutomationRoots>, impl FnOnce() + 'static) {
     let (inside, pick, outside) = (root.join("in"), root.join("in/pick"), root.join("out"));
     for (dir, family) in [(&pick, "Inside Sans 3"), (&outside, "Outside Sans3")] {
@@ -503,7 +503,7 @@ fn swappable(root: &Path) -> (PathBuf, Arc<crate::file_access::AutomationRoots>,
 
 /// A folder swapped for a link to one outside the read roots after a file's path was checked: the
 /// file the link leads to is skipped, not copied.
-#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+#[cfg(unix)]
 #[test]
 fn a_file_outside_the_read_roots_is_not_copied_when_its_folder_becomes_a_link() {
     let (_dir, root) = folder("swap-copy");
@@ -518,7 +518,7 @@ fn a_file_outside_the_read_roots_is_not_copied_when_its_folder_becomes_a_link() 
 
 /// The same swap during a search: a walker thread, which has no scope of its own, reads the file in
 /// the scope the search was started in, and doesn't look at the one outside.
-#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+#[cfg(unix)]
 #[test]
 fn a_file_outside_the_read_roots_is_not_searched_when_its_folder_becomes_a_link() {
     let (_dir, root) = folder("swap-search");

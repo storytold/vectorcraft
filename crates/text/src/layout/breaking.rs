@@ -416,11 +416,11 @@ pub(super) fn drawn_width(
     x - x_start
 }
 
-/// Most breaks, or hyphenation points, [`break_line`] measures as drawn one by one from the latest
+/// Most breaks, or hyphenation points, [`break_line_with_mojikumi`] measures as drawn one by one from the latest
 /// back before bisecting the earlier ones.
 const MAX_DRAWN_CHECKS: usize = 256;
 
-/// Most breaks, or hyphenation points, [`break_line`] measures as drawn one by one when a glyph of
+/// Most breaks, or hyphenation points, [`break_line_with_mojikumi`] measures as drawn one by one when a glyph of
 /// the line has a negative advance: a later break can then be drawn narrower than an earlier one,
 /// and bisecting can miss the latest break that fits. It is also the most legal breaks such a line
 /// reads past where it first overflows in the order of its text.
@@ -466,7 +466,7 @@ pub(super) fn leader_outline(db: &FontDb, g: &SGlyph, leader: &str, origin: f64,
 
 /// Width of the word starting at glyph `i`: its advances up to the first place a line may break
 /// (spaces left out, the hyphen of a soft hyphen in), the least room a line needs not to break
-/// inside it. As in [`break_line`], kinsoku keeps a character that may not end a line with the one
+/// inside it. As in [`break_line_with_mojikumi`], kinsoku keeps a character that may not end a line with the one
 /// after it, spaces between them included, a No Break run (its spaces inside it included) is one word up to a forced line break,
 /// and a cluster is never split. A soft hyphen just before a forced line break adds no hyphen. A list marker at `i` (glyphs of length 0) counts whole, with the word after it. A word
 /// that ends where a line may end is measured as the line is set: without the spaces at its end,
@@ -487,13 +487,13 @@ pub(super) fn word_width<'k>(g: &[SGlyph], i: usize, line_end: &[f64], kinsoku: 
     let (mut trailing, mut ink) = (0.0, start);
     let set = |w: f64, trailing: f64, ink: usize| w - trailing - line_end_credit(g, line_end, ink);
     while let Some(gl) = g.get(end).filter(|_| end - start < MAX_GLYPHS) {
-        // A forced line break ends the line, inside a No Break run too, as in [`break_line`].
+        // A forced line break ends the line, inside a No Break run too, as in [`break_line_with_mojikumi`].
         if gl.ch == '\u{2028}' {
             return set(w, trailing, ink);
         }
         if gl.is_space() && (end == start || !splits_no_break(g, end)) {
             // A line breaks after one of these spaces only where kinsoku allows it, as in
-            // [`break_line`]; where it allows none (after 「, or before 」), the word goes on past them.
+            // [`break_line_with_mojikumi`]; where it allows none (after 「, or before 」), the word goes on past them.
             let run = end + g[end..].iter().take(start + MAX_GLYPHS - end).take_while(|h| h.is_space()).count();
             if end == start || (end..run).any(|k| g[k].break_after() && g[k].len > 0 && kinsoku_allows(g, k, kinsoku) && !splits_no_break(g, k + 1)) {
                 return set(w, trailing, ink);
@@ -514,7 +514,7 @@ pub(super) fn word_width<'k>(g: &[SGlyph], i: usize, line_end: &[f64], kinsoku: 
             (trailing, ink) = (0.0, end);
         }
         let cluster_ends = g.get(end).is_none_or(|next| next.byte != gl.byte);
-        // Hanging punctuation of one glyph may end the line with Burasagari, as in [`break_line`].
+        // Hanging punctuation of one glyph may end the line with Burasagari, as in [`break_line_with_mojikumi`].
         let alone = cluster_ends && end.checked_sub(2).and_then(|k| g.get(k)).is_none_or(|p| p.byte != gl.byte);
         let hang_break = burasagari != Burasagari::None && alone && hangs(gl, kinsoku);
         if (gl.break_after() || hang_break) && cluster_ends && kinsoku_allows(g, end - 1, kinsoku) && !splits_no_break(g, end) {
@@ -569,6 +569,7 @@ fn drawn_last(g: &[SGlyph], i: usize, j: usize, end: usize) -> bool {
 /// drawn. Such a line with a tab hangs a burasagari mark only when the mark is drawn at its right
 /// end in the visual order of the line's levels ([`drawn_last`]) and the line before the mark fits
 /// as drawn.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn break_line<'k>(
     text: &str,
@@ -586,6 +587,54 @@ pub(super) fn break_line<'k>(
     vertical: bool,
     line_end: &[f64],
     fits: Option<&dyn Fn(usize, bool) -> bool>,
+) -> (usize, bool) {
+    break_line_with_mojikumi(
+        text,
+        g,
+        i,
+        width,
+        tabs,
+        interval,
+        x_start,
+        hyphenate,
+        burasagari,
+        kinsoku,
+        kinsoku_type,
+        hanging,
+        vertical,
+        line_end,
+        fits,
+        &[],
+    )
+}
+
+/// The gap after a glyph that a custom Mojikumi set controls: how much the set changed the glyph's
+/// advance, and how far the gap may still close.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct CustomGap {
+    pub change: f64,
+    pub shrink: f64,
+}
+
+/// `break_line` with the gaps a custom Mojikumi set controls, by glyph (empty: none).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn break_line_with_mojikumi<'k>(
+    text: &str,
+    g: &[SGlyph],
+    i: usize,
+    width: f64,
+    tabs: &[vectorcraft_doc::TabStop],
+    interval: f64,
+    x_start: f64,
+    hyphenate: Option<(&HyphenationOptions, f64)>,
+    burasagari: Burasagari,
+    kinsoku: impl Into<KinsokuRules<'k>>,
+    kinsoku_type: KinsokuShoriType,
+    hanging: bool,
+    vertical: bool,
+    line_end: &[f64],
+    fits: Option<&dyn Fn(usize, bool) -> bool>,
+    custom_gaps: &[Option<CustomGap>],
 ) -> (usize, bool) {
     let kinsoku = kinsoku.into();
     let settle = |tabbed: bool, checks: usize, chosen: (usize, bool), breaks: &[(usize, bool)]| {
@@ -625,6 +674,12 @@ pub(super) fn break_line<'k>(
         }
     };
     let mut last_break: Option<(usize, bool)> = None;
+    // The width of the line read so far without the spaces at its end, what the last glyph of that
+    // width gives back where a line ends after it, and the same only where this one may end after
+    // the spaces that follow it.
+    let mut drawn_end = (0.0, 0.0, 0.0);
+    // Whether that is the least the line holds and is too wide by itself: the line ends after it.
+    let mut least = false;
     // Whether the line, once it holds a tab and is measured as drawn, has been wider in the order of
     // its text than `width`, and how many legal breaks it has read since then with a glyph stepping
     // back: past MAX_DRAWN_CHECKS_STEPPING_BACK of them the line stops reading.
@@ -633,6 +688,9 @@ pub(super) fn break_line<'k>(
     // A list marker (length 0) is a cluster of its own; the line holds it and at least the first
     // cluster after it.
     let first = i + g.get(i..).unwrap_or_default().iter().take_while(|h| h.len == 0).count();
+    // Where the word being read starts, after a legal break even when the line is too wide there. A
+    // list marker starting the line is not part of a word.
+    let mut word_start = first;
     let mut j = i;
     while j < g.len() {
         #[cfg(test)]
@@ -670,10 +728,17 @@ pub(super) fn break_line<'k>(
         if gl.ch == '\u{2028}' {
             return settle(tabbed, checks(back), (cluster_end, false), &breaks);
         }
-        // Measured as the line is set when it ends with this cluster: only the cluster's last glyph
-        // is narrowed, and only where the line may end.
-        let end_credit =
-            Some(line_end_credit(g, line_end, cluster_end)).filter(|&c| c > 0.0 && may_end_after(g, cluster_end, kinsoku)).unwrap_or(0.0);
+        // A line that ends here is drawn without the spaces at its end. Only a legal boundary adds or
+        // removes spacing after the last glyph drawn, and the spaces after it share its results.
+        let trailing = g[j..cluster_end].iter().rev().take_while(|glyph| glyph.is_space()).count();
+        if trailing < cluster_end - j {
+            let kept = cluster_end - trailing;
+            let spaces: f64 = g[kept..cluster_end].iter().map(|glyph| glyph.adv).sum();
+            let (break_credit, end_credit) = line_end_credits(g, line_end, kept, kinsoku);
+            drawn_end = (x + cluster_width - spaces, break_credit, end_credit);
+            least = j <= first && drawn_end.0 > width + EPS;
+        }
+        let (drawn_to, break_credit, end_credit) = drawn_end;
         // Once the line holds a tab and is measured as drawn, it reads on while the least it can be
         // drawn at fits, and where it ends is settled then. That least is its glyphs other than the
         // tabs and, while no glyph steps back, the stop its tabs reach: each tab then goes to a later
@@ -683,7 +748,12 @@ pub(super) fn break_line<'k>(
         let stops_reached = if back + cluster_back > 0.0 { f64::NEG_INFINITY } else { nth_stop(tabs_read) - x_start };
         let measured = if tabbed && fits.is_some() { (ink + cluster_ink).max(stops_reached) } else { x + cluster_width };
         overflowed |= tabbed && fits.is_some() && j > first && !gl.is_space() && x + cluster_width - end_credit > width + EPS;
-        if j > first && !gl.is_space() && measured - end_credit > width + EPS {
+        // A boundary can add width which disappears when the following glyph stays on this line.
+        // Keep looking while the unadjusted width still fits, but never save this boundary.
+        let drawn = if trailing == 0 || (tabbed && fits.is_some()) { measured } else { drawn_to };
+        let boundary_fits = drawn - end_credit <= width + EPS;
+        let overflows = drawn - end_credit.max(0.0) > width + EPS;
+        if j > first && !gl.is_space() && (overflows || (!boundary_fits && ends_at_paragraph_or_return(g, cluster_end))) {
             // It ends the line with the spaces after it, when it hangs alone: not with the rest of a
             // No Break run or an inseparable sequence it starts, and only as one glyph, the one the
             // line's geometry hangs. Once the line holds a tab and is measured as drawn, the mark
@@ -710,7 +780,8 @@ pub(super) fn break_line<'k>(
                 return (end, false);
             }
             let pushed_out = last_break.map(|b| b.0);
-            if let Some(end) = push_in(g, i, j, cluster_end, x + cluster_width, width, pushed_out, kinsoku, kinsoku_type, hanging, vertical, line_end)
+            if let Some(end) =
+                push_in(g, i, j, cluster_end, x + cluster_width, width, pushed_out, kinsoku, kinsoku_type, hanging, vertical, line_end, custom_gaps)
             {
                 return (end, false);
             }
@@ -726,8 +797,14 @@ pub(super) fn break_line<'k>(
         if (last.break_after() || hang_break) && last.len > 0 && kinsoku_allows(g, cluster_end - 1, kinsoku) && !splits_no_break(g, cluster_end) {
             // Once the line holds a tab, whether a break fits as drawn is settled when the line ends.
             let hyphenated = last.is_soft_hyphen();
-            if !hyphenated || (tabbed && fits.is_some()) || x + hyphen_glyph(last).adv <= width + EPS {
+            // The line ends here, so its last glyph has the spacing of a line's end.
+            let break_fits = drawn - break_credit <= width + EPS;
+            if !hyphenated {
+                word_start = cluster_end;
+            }
+            if ((break_fits || least) && !hyphenated) || (tabbed && fits.is_some()) || (hyphenated && x + hyphen_glyph(last).adv <= width + EPS) {
                 last_break = Some((cluster_end, hyphenated));
+                word_start = cluster_end;
                 if fits.is_some() {
                     breaks.push((cluster_end, hyphenated));
                 }
@@ -747,14 +824,15 @@ pub(super) fn break_line<'k>(
     if j >= g.len() {
         return settle(tabbed, checks(back), (g.len(), false), &breaks);
     }
-    // Hyphenate the word that overflows. A list marker starting the line is not part of a word.
-    let word_start = last_break.map_or(first, |b| b.0);
+    // Hyphenate the word that overflows.
     let in_zone = |zone: f64| {
-        let mut te = word_start;
+        let mut te = last_break.map_or(first, |b| b.0);
         while te > first && g[te - 1].is_space() {
             te -= 1;
         }
-        te > first && zone > 0.0 && width - g[i..te].iter().map(|g| g.adv).sum::<f64>() <= zone + EPS
+        // With a custom set, the line would end with the spacing its last glyph has there.
+        let credit = if custom_gaps.is_empty() { 0.0 } else { line_end_credit(g, line_end, te) };
+        te > first && zone > 0.0 && width - (g[i..te].iter().map(|g| g.adv).sum::<f64>() - credit) <= zone + EPS
     };
     if let Some((opts, zone)) = hyphenate
         && g[j].is_letter()
@@ -769,24 +847,17 @@ pub(super) fn break_line<'k>(
             .into_iter()
             .filter(|&k| k > 0 && kinsoku_allows(g, k - 1, kinsoku) && !splits_no_break(g, k))
             .collect();
-        // The points the line may end at, the latest first. Measured as drawn, at most
-        // `checks(back)` of them are measured one by one, and the earlier ones are bisected:
-        // each ends with a hyphen, so a later one is drawn no narrower.
-        let points: Vec<usize> = pts.iter().rev().copied().filter(|&k| k <= j && k > i).collect();
-        let drawn = fits.filter(|_| tabbed);
-        let one_by_one = checks(back);
-        for &k in points.iter().take(if drawn.is_some() { one_by_one } else { usize::MAX }) {
-            let w = x_ws + g[word_start..k].iter().map(|g| g.adv).sum::<f64>() + hyphen_glyph(&g[k - 1]).adv;
-            if drawn.map_or(w <= width + EPS, |fits| fits(k, true)) {
-                return (k, true);
-            }
-        }
-        if let Some(fits) = drawn {
-            let earlier: Vec<usize> = points.iter().skip(one_by_one).rev().copied().collect();
-            let fitting = earlier.partition_point(|&k| fits(k, true));
-            if let Some(&k) = fitting.checked_sub(1).and_then(|n| earlier.get(n)) {
-                return (k, true);
-            }
+        // The points the line may end at, the latest first.
+        // A hyphen after the cluster that overflows takes the place of a custom gap after it, so the
+        // line may still fit with that cluster.
+        let reach = if custom_gaps.is_empty() { j } else { j + g[j..].iter().take_while(|glyph| glyph.byte == g[j].byte).count() };
+        let points: Vec<usize> = pts.iter().rev().copied().filter(|&k| k <= reach && k > i).collect();
+        let fits_in_order = |k: usize| {
+            let gap = custom_gaps.get(k - 1).copied().flatten().map_or(0.0, |gap| gap.change);
+            x_ws + g[word_start..k].iter().map(|g| g.adv).sum::<f64>() - gap + hyphen_glyph(&g[k - 1]).adv <= width + EPS
+        };
+        if let Some(k) = latest_hyphen_that_fits(&points, checks(back), fits.filter(|_| tabbed), fits_in_order) {
+            return (k, true);
         }
     }
     // Break candidates and greedy overflow are cluster boundaries; hyphenation also returns only
@@ -795,6 +866,25 @@ pub(super) fn break_line<'k>(
         Some(b) if b.0 > i => settle(tabbed, checks(back), b, &breaks),
         _ => (j, false),
     }
+}
+
+/// The latest of `points` (the latest first) where a line that ends in a hyphen fits: as `drawn`
+/// measures it, or by `fits_in_order` in the order of its text. Measured as drawn, at most
+/// `one_by_one` of them are measured one by one, and the earlier ones are bisected: each ends with
+/// a hyphen, so a later one is drawn no narrower.
+fn latest_hyphen_that_fits(
+    points: &[usize],
+    one_by_one: usize,
+    drawn: Option<&dyn Fn(usize, bool) -> bool>,
+    fits_in_order: impl Fn(usize) -> bool,
+) -> Option<usize> {
+    let Some(fits) = drawn else { return points.iter().copied().find(|&k| fits_in_order(k)) };
+    if let Some(k) = points.iter().take(one_by_one).copied().find(|&k| fits(k, true)) {
+        return Some(k);
+    }
+    let earlier: Vec<usize> = points.iter().skip(one_by_one).rev().copied().collect();
+    let fitting = earlier.partition_point(|&k| fits(k, true));
+    fitting.checked_sub(1).and_then(|n| earlier.get(n)).copied()
 }
 
 /// Can glyph `g` hang outside the line (burasagari)? An East Asian comma or full stop, full width
@@ -881,21 +971,34 @@ pub(super) fn optical_hangs_rtl(line: &[(&SGlyph, f64)], share: fn(&SGlyph) -> f
     (left, right, left_glyphs, right_glyphs)
 }
 
-/// How much narrower a line whose last character is glyph `end - 1` is set: `line_end` of that
-/// glyph ([`break_line`]), at most its advance, and 0 when it is not finite.
+/// How much advance `line_end` removes at glyph `end - 1` ([`break_line_with_mojikumi`]), at most that glyph's
+/// advance, and 0 when it is not finite. A custom boundary rule can add space instead.
 fn line_end_credit(g: &[SGlyph], line_end: &[f64], end: usize) -> f64 {
     let Some(k) = end.checked_sub(1) else { return 0.0 };
     match (line_end.get(k), g.get(k)) {
-        (Some(&credit), Some(gl)) if credit.is_finite() && credit > 0.0 => credit.min(gl.adv.max(0.0)),
+        (Some(&credit), Some(gl)) if credit.is_finite() => credit.min(gl.adv.max(0.0)),
         _ => 0.0,
     }
 }
 
-/// May [`break_line`] end a line after glyph `end - 1` (and the spaces after it)? At the paragraph's
+/// [`line_end_credit`] for a line that ends after glyph `end - 1`, and the same only where the line
+/// may end after the spaces that follow it ([`may_end_after`]).
+fn line_end_credits(g: &[SGlyph], line_end: &[f64], end: usize, kinsoku: KinsokuRules<'_>) -> (f64, f64) {
+    let credit = line_end_credit(g, line_end, end);
+    (credit, if credit != 0.0 && may_end_after(g, end, kinsoku) { credit } else { 0.0 })
+}
+
+fn ends_at_paragraph_or_return(g: &[SGlyph], end: usize) -> bool {
+    g.get(end..).and_then(|rest| rest.iter().find(|glyph| !glyph.is_space())).is_none_or(|glyph| glyph.ch == '\u{2028}')
+}
+
+/// May [`break_line_with_mojikumi`] end a line after glyph `end - 1` (and the spaces after it)? At the paragraph's
 /// end or a forced line break, and where it records a break without a hyphen.
 fn may_end_after(g: &[SGlyph], end: usize, kinsoku: KinsokuRules<'_>) -> bool {
     let mut e = end;
     while g.get(e).is_some_and(SGlyph::is_space) {
+        #[cfg(test)]
+        super::count_layout_work(1);
         e += 1;
     }
     if e >= g.len() || g[e].ch == '\u{2028}' {
@@ -956,7 +1059,7 @@ const PUSH_IN_RUN: usize = 16;
 /// reach a space after a character that may not end a line. With `hanging` (Optical Margin
 /// Alignment or Roman Hanging Punctuation), the gaps that hanging punctuation keeps open are not
 /// counted. `vertical`: the line is a column of vertical type ([`squeeze_em`]). Both lines are
-/// measured with their last character set as narrow as `line_end` sets it ([`break_line`]).
+/// measured with their last character set as narrow as `line_end` sets it ([`break_line_with_mojikumi`]).
 #[allow(clippy::too_many_arguments)]
 fn push_in(
     g: &[SGlyph],
@@ -971,6 +1074,7 @@ fn push_in(
     hanging: bool,
     vertical: bool,
     line_end: &[f64],
+    custom_gaps: &[Option<CustomGap>],
 ) -> Option<usize> {
     if kinsoku.is_none() || kinsoku_type == KinsokuShoriType::PushOutOnly {
         return None;
@@ -1022,7 +1126,16 @@ fn push_in(
                 || (a + 2 == last && punct(last - 1))
                 || (a + 3 == last && punct(last - 2) && quote(last - 1)))
     };
-    let room: f64 = (i..end - 1).filter(|&a| closes(g, a, end) && !may_hang(a)).map(|a| PUSH_IN_SQUEEZE * squeeze_em(&g[a], vertical)).sum();
+    let room: f64 = (i..last.saturating_sub(1))
+        .filter(|&a| !may_hang(a))
+        .map(|a| {
+            custom_gaps
+                .get(a)
+                .copied()
+                .flatten()
+                .map_or_else(|| if closes(g, a, last) { PUSH_IN_SQUEEZE * squeeze_em(&g[a], vertical) } else { 0.0 }, |gap| gap.shrink)
+        })
+        .sum();
     if x - line_end_credit(g, line_end, last) - width > room + EPS {
         return None;
     }
@@ -1161,7 +1274,7 @@ fn word_hyphen_breaks(text: &str, g: &[SGlyph], ws: usize, we: usize, opts: &Hyp
 /// Break candidates for the every-line composer: hyphenation points under `hyphenate` (the
 /// paragraph's Hyphenation options) when it is given. No break comes before a space: a line that
 /// may end after a dash, a Thai word or a space ends after the spaces that follow it, as in
-/// [`break_line`].
+/// [`break_line_with_mojikumi`].
 pub(super) fn candidates<'k>(
     text: &str,
     g: &[SGlyph],

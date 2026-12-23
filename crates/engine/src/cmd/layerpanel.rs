@@ -292,7 +292,7 @@ fn merge(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "a layer can't be merged into its own sublayer"));
     }
     s.edit("Merge Selected", |d, sel| {
-        merge_into(d, into, &others)?;
+        d.keep_template_sources(&others, |d| merge_into(d, into, &others))?;
         sel.prune(d);
         sel.deselect_uneditable(d);
         Ok(())
@@ -362,32 +362,35 @@ fn release(s: &mut Session, p: &Value) -> Result<Value> {
         } else {
             (id, 0)
         };
-        let originals = d.remove_many(&objects)?;
-        if group {
-            d.remove(id)?;
-        }
-        let mut names = NewLayers::of(d);
-        let mut layers = Vec::with_capacity(originals.len());
-        let last = originals.len().saturating_sub(1);
-        for k in 0..originals.len() {
-            let mut layer = names.make(d, None);
-            let held: Vec<Arc<Node>> = if build {
-                // Copies of the objects below and itself; the top layer keeps the originals.
-                (0..=k).filter_map(|j| originals.get(j)).map(|o| if k == last { o.clone() } else { Arc::new(d.reid(o)) }).collect()
-            } else {
-                originals.get(k).cloned().into_iter().collect()
-            };
-            if let Some(ch) = layer.children_mut() {
-                ch.extend(held);
+        let new = d.keep_template_sources(&[id], |d| -> Result<Vec<NodeId>> {
+            let originals = d.remove_many(&objects)?;
+            if group {
+                d.remove(id)?;
             }
-            names.add(&layer);
-            layers.push(Arc::new(layer));
-        }
-        let new: Vec<NodeId> = layers.iter().map(|l| l.id).collect();
-        let ch = d.children_mut(Some(parent))?;
-        // Below the parent's ruler guides.
-        let at = index.min(Node::guide_run_start(ch));
-        ch.splice(at..at, layers);
+            let mut names = NewLayers::of(d);
+            let mut layers = Vec::with_capacity(originals.len());
+            let last = originals.len().saturating_sub(1);
+            for k in 0..originals.len() {
+                let mut layer = names.make(d, None);
+                let held: Vec<Arc<Node>> = if build {
+                    // Copies of the objects below and itself; the top layer keeps the originals.
+                    (0..=k).filter_map(|j| originals.get(j)).map(|o| if k == last { o.clone() } else { Arc::new(d.reid(o)) }).collect()
+                } else {
+                    originals.get(k).cloned().into_iter().collect()
+                };
+                if let Some(ch) = layer.children_mut() {
+                    ch.extend(held);
+                }
+                names.add(&layer);
+                layers.push(Arc::new(layer));
+            }
+            let new: Vec<NodeId> = layers.iter().map(|l| l.id).collect();
+            let ch = d.children_mut(Some(parent))?;
+            // Below the parent's ruler guides.
+            let at = index.min(Node::guide_run_start(ch));
+            ch.splice(at..at, layers);
+            Ok(new)
+        })?;
         // Copied type whose layout caches `reid` dropped has them again.
         if build {
             super::typecmd::refresh_bounds_of(d, &new);
