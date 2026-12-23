@@ -2490,9 +2490,10 @@ mod naming_tests {
         let files: [(&str, &dyn Fn(u8) -> (Document, Vec<Node>)); 2] = [("designs", &designs), ("images", &images)];
         for (kind, file) in files {
             let mut target = Document::new(10.0, 10.0);
-            // The number that a clashing `Star`, and any other clashing name, gets.
-            for (time, (look, files, star, other)) in [(1, 1, 1, 1), (2, 2, COUNT + 1, 2), (2, 2, COUNT + 1, 2), (3, 3, COUNT + 2, 3)].into_iter().enumerate()
-            {
+            // The look of the file, the looks placed so far, and the number that a clashing `Star`, and
+            // any other clashing name, gets.
+            let placements = [(1, 1, 1, 1), (2, 2, COUNT + 1, 2), (2, 2, COUNT + 1, 2), (3, 3, COUNT + 2, 3)];
+            for (time, (look, files, star, other)) in placements.into_iter().enumerate() {
                 let (source, mut art) = file(look);
                 NAMES_READ.set(0);
                 adopt(&mut target, &source, &mut art, "file.place").unwrap();
