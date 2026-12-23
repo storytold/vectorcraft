@@ -258,31 +258,156 @@ fn colors_share_the_maps_of_a_material() {
 }
 
 #[test]
-fn maps_are_prepared_and_drawn_once() {
+fn maps_are_prepared_once() {
     let (doc, surface) = textured(SurfaceMaterial::default(), &[(Role::Roughness, gray(60))]);
-    let (mut known, mut warnings) = (vec![], vec![]);
+    let (mut library, mut warnings) = (Library::new(MAX_IMAGE_BYTES), vec![]);
     for (k, color) in [WHITE, [1.0, 0.0, 0.0, 1.0]].into_iter().enumerate() {
         let part = covered(color, &surface);
-        let source = library_material(&doc, (k, &part), &surface, Target::Usd, &mut known, &mut warnings).unwrap();
+        let source = library_material(&doc, (k, &part), &surface, Target::Usd, &mut library, &mut warnings).unwrap();
         assert_eq!((source.first, source.material.base_color), (0, color));
-        assert_eq!(known.len(), 1);
+        assert_eq!(library.prepared.len(), 1);
     }
+}
 
-    let mut drawn = pictures::Pictures::default();
+/// The start of a PNG file, up to its size of `side` by `side` pixels, and `tail`.
+fn png_header(side: u32, tail: u8) -> Vec<u8> {
+    [&b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"[..], &side.to_be_bytes(), &side.to_be_bytes(), &[tail]].concat()
+}
+
+#[test]
+fn pictures_count_once_toward_their_limits() {
+    let side = 16_384;
+    // Each picture has half of the pixels a file may hold.
+    let mut pictures = pictures::Pictures::new(MAX_IMAGE_BYTES);
     let mut runs = 0;
-    let of = |color| pictures::Use { first: 0, name: "map_Kd", mirrored: [false; 2], color };
-    let mut draw = |color, side: u32| {
-        drawn.draw(of(color), || {
+    let mut draw = |factor: f32, side, tail| {
+        pictures.draw(pictures::Use::new(0, "map_Kd", [false; 2], &[factor]), || {
             runs += 1;
-            // A PNG file up to its size.
-            Ok(vec![[&b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"[..], &side.to_be_bytes(), &side.to_be_bytes()].concat()])
+            Ok(vec![png_header(side, tail)])
         })
     };
-    assert_eq!(draw([0; 3], 16_384).unwrap(), [0]);
-    assert_eq!(draw([0; 3], 16_384).unwrap(), [0]);
-    assert_eq!(draw([1; 3], 16_384).unwrap(), [0]);
-    assert!(draw([2; 3], 1).unwrap_err().contains("too many pixels"));
-    assert_eq!(runs, 3);
+    assert_eq!(draw(0.0, side, 0).unwrap(), [0]);
+    assert_eq!(draw(0.0, side, 0).unwrap(), [0]);
+    // Equal pictures drawn with other factors add nothing to the file.
+    assert_eq!(draw(1.0, side, 0).unwrap(), [0]);
+    assert_eq!(draw(2.0, side, 0).unwrap(), [0]);
+    assert_eq!(draw(3.0, side, 1).unwrap(), [1]);
+    assert!(draw(4.0, 1, 2).unwrap_err().contains("hold too many pixels"));
+    assert_eq!(runs, 5);
+
+    // Drawing one picture again and again has a limit of its own, eight of these.
+    let mut pictures = pictures::Pictures::new(MAX_IMAGE_BYTES);
+    let mut draw = |k: u8| pictures.draw(pictures::Use::new(0, "map_Kd", [false; 2], &[f32::from(k)]), || Ok(vec![png_header(side, 0)]));
+    for k in 0..8 {
+        assert_eq!(draw(k).unwrap(), [0], "{k}");
+    }
+    assert!(draw(8).unwrap_err().contains("draw too many pixels"));
+
+    // The bytes of two pictures, and no more.
+    let mut pictures = pictures::Pictures::new(2 * png_header(1, 0).len());
+    let mut draw = |k: u8, tail| pictures.draw(pictures::Use::new(0, "map_Kd", [false; 2], &[f32::from(k)]), || Ok(vec![png_header(1, tail)]));
+    for (k, tail) in [(0, 0), (1, 1), (2, 0)] {
+        assert_eq!(draw(k, tail).unwrap(), [usize::from(tail)], "{k}");
+    }
+    assert_eq!(draw(3, 2).unwrap_err(), TOO_LARGE);
+}
+
+/// Materials that differ only in a factor share their maps, and the byte limit covers the maps held
+/// while the materials are made as well as the pictures written.
+#[test]
+fn the_byte_limit_counts_shared_maps_once() {
+    let base = SurfaceMaterial { base_color: Some(WHITE), ..Default::default() };
+    let (mut doc, surface) = textured(base, &[(Role::BaseColor, [[10, 20, 30, 255], [200, 100, 50, 255]])]);
+    let rough: Vec<_> = [0.25, 0.5, 0.75].map(|roughness| Arc::new(SurfaceMaterial { roughness, ..surface.as_ref().clone() })).to_vec();
+    let parts: Vec<SolidMesh> = rough.iter().map(|surface| covered(WHITE, surface)).collect();
+    let picture = doc.images[&format!("{:?}", Role::BaseColor)].bytes.len();
+    let refused = |doc: &Document, format, parts: &[SolidMesh], limit| LibrarySurfaces::within(doc, format, parts, &[], limit).err();
+    for format in ["usda", "usdz", "obj"] {
+        let made = LibrarySurfaces::within(&doc, format, &parts, &[], picture).unwrap().expect("library surfaces");
+        assert_eq!((made.pictures.len(), made.pictures[0].len()), (1, picture), "{format}");
+        assert_eq!(refused(&doc, format, &parts, picture - 1).as_deref(), Some(TOO_LARGE), "{format}");
+    }
+    // A glTF file has the picture in each of its materials.
+    assert_eq!(refused(&doc, "gltf", &parts, 3 * picture), None);
+    assert_eq!(refused(&doc, "gltf", &parts, 3 * picture - 1).as_deref(), Some(TOO_LARGE));
+
+    // A second set of maps with one of the first set's pictures adds only its own.
+    let other = pictures::encode(RgbaImage::from_pixel(3, 1, Rgba([1, 2, 3, 255]))).unwrap();
+    let both = picture + other.len();
+    doc.images.insert("other".into(), ImageBlob::new("image/png", other));
+    let mut lit = surface.as_ref().clone();
+    lit.emissive = [1.0; 3];
+    lit.maps.insert(Role::Emissive, MaterialMap { key: "other".into(), linear: false });
+    let lit = Arc::new(lit);
+    for target in [Target::Usd, Target::Mtl] {
+        for (limit, fits) in [(both, true), (both - 1, false)] {
+            let mut library = Library::new(limit);
+            let mut add = |k, surface| library_material(&doc, (k, &covered(WHITE, surface)), surface, target, &mut library, &mut vec![]).err();
+            for (k, surface) in rough.iter().enumerate() {
+                assert_eq!(add(k, surface), None, "{} {limit}", target.label());
+            }
+            assert_eq!(add(3, &lit), (!fits).then(|| TOO_LARGE.to_string()), "{} {limit}", target.label());
+            assert_eq!(library.images.len(), if fits { 2 } else { 1 });
+        }
+    }
+}
+
+#[test]
+fn materials_that_share_maps_draw_their_own_factors() {
+    let mask = |roughness, alpha_cutoff| SurfaceMaterial {
+        base_color: Some(WHITE),
+        roughness,
+        alpha: MaterialAlpha::Mask,
+        alpha_cutoff,
+        ..Default::default()
+    };
+    let (doc, low) = textured(mask(0.5, 0.25), &[(Role::BaseColor, [[200, 200, 200, 128]; 2]), (Role::Roughness, gray(200))]);
+    let high = Arc::new(SurfaceMaterial { maps: low.maps.clone(), ..mask(1.0, 0.75) });
+    let (files, _) = export(&doc, "obj", &[covered(WHITE, &low), covered(WHITE, &high)]).unwrap();
+    let mtl = text(&files, "Box.mtl");
+    let maps: Vec<&str> = mtl.lines().filter(|l| l.starts_with("map_")).collect();
+    assert_eq!(
+        maps,
+        ["map_Kd Box-texture-1.png", "map_Pr Box-texture-2.png", "map_Kd Box-texture-1.png", "map_d Box-texture-3.png", "map_Pr Box-texture-4.png"]
+    );
+    // An alpha of 128 passes the first cutoff alone, which leaves nothing to cut, and roughness
+    // 200/255 at half strength is 100/255.
+    for (name, level) in [("Box-texture-1.png", 200), ("Box-texture-2.png", 100), ("Box-texture-3.png", 0), ("Box-texture-4.png", 200)] {
+        assert_eq!(row(&files, name), gray(level), "{name}");
+    }
+
+    // See-through art has the cut in its USD picture.
+    let faded = [1.0, 1.0, 1.0, 0.5];
+    let (files, _) = export(&doc, "usda", &[covered(faded, &low), covered(faded, &high)]).unwrap();
+    assert_eq!(names(&files).len(), 4);
+    assert_eq!(row(&files, "Box-texture-1.png"), [[200, 200, 200, 255]; 2]);
+    assert_eq!(row(&files, "Box-texture-3.png"), [[200, 200, 200, 0]; 2]);
+    let u = text(&files, "Box.usda");
+    for scale in ["(1, 0.5, 0, 1)", "(1, 1, 0, 1)"] {
+        assert_eq!(u.matches(&format!("inputs:scale = {scale}")).count(), 1, "{scale}\n{u}");
+    }
+
+    // Every alpha passes a cutoff of 0.
+    let all = Arc::new(SurfaceMaterial { alpha_cutoff: 0.0, ..low.as_ref().clone() });
+    let u = text(&export(&doc, "usda", &[covered(WHITE, &all)]).unwrap().0, "Box.usda");
+    assert!(u.contains("float inputs:opacity = 1\n") && !u.contains("opacityThreshold") && !u.contains("outputs:a"), "{u}");
+
+    let bump = |normal_scale| SurfaceMaterial { base_color: Some(WHITE), normal_scale, ..Default::default() };
+    let (doc, twice) = textured(bump(2.0), &[(Role::Normal, [[192, 128, 220, 255]; 2])]);
+    let thrice = Arc::new(SurfaceMaterial { maps: twice.maps.clone(), ..bump(3.0) });
+    for format in ["usda", "obj"] {
+        let (files, _) = export(&doc, format, &[covered(WHITE, &twice), covered(WHITE, &thrice)]).unwrap();
+        assert_ne!(row(&files, "Box-texture-1.png"), row(&files, "Box-texture-2.png"), "{format}");
+    }
+
+    // One color map under a solid and a see-through material: only the second one blends.
+    let clear = |alpha| SurfaceMaterial { base_color: Some([1.0, 1.0, 1.0, alpha]), ..Default::default() };
+    let (doc, solid) = textured(clear(1.0), &[(Role::BaseColor, gray(90))]);
+    let half = Arc::new(SurfaceMaterial { maps: solid.maps.clone(), ..clear(0.5) });
+    let (files, _) = export(&doc, "usda", &[covered(WHITE, &solid), covered(WHITE, &half)]).unwrap();
+    assert_eq!(names(&files), ["Box.usda", "Box-texture-1.png"]);
+    let u = text(&files, "Box.usda");
+    assert_eq!((u.matches("opacityMode").count(), u.matches("inputs:scale = (1, 1, 1, 0.5)").count()), (1, 1), "{u}");
 }
 
 #[test]

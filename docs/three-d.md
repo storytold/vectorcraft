@@ -709,8 +709,11 @@ glTF embeds the textures, USDZ stores them after the layer, and USDA and OBJ wri
   ambient occlusion map, and the edge pixels a clamped texture extends past its picture, are left out with a warning.
   These are VectorCraft's own rules.
 - The pictures of one asset take at most 128 MiB, and so does a whole `.gltf` file, which holds them as base64.
-  In OBJ, USDA and USDZ they also hold at most 536,870,912 pixels; an OBJ has a base color picture for each color of the
-  art. An asset past these limits, which are VectorCraft's own, is refused.
+  In OBJ, USDA and USDZ, materials with equal maps share their pictures, and a shared picture counts once. There the
+  PNG maps prepared for the pictures also take at most 128 MiB, and the pictures hold at most 536,870,912 pixels; an OBJ
+  has a base color picture for each color of the art. Drawing the pictures takes at most 2,147,483,648 pixels, which
+  count a picture again when another color or factor gives an equal one. An asset past these limits, which are
+  VectorCraft's own, is refused.
 
 Wireframe retains the editable effect and shows its edges.
 

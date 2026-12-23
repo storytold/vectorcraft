@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use image::{DynamicImage, GrayImage, RgbaImage};
 use vectorcraft_doc::{MaterialMapRole as Role, SurfaceMaterial};
 
-use super::MAX_IMAGE_BYTES;
+use super::TOO_LARGE;
 use crate::cmd::materials::gltf::resize;
 
 /// The most pixels along a side of a picture drawn with its mirror image beside it.
@@ -14,14 +14,20 @@ const MAX_MIRRORED_SIDE: u32 = 4096;
 
 /// The most pixels the pictures of one 3D object hold together: 32 pictures of 4096 x 4096. An MTL
 /// file has a picture for each color of the art, which the size of the PNG files alone does not bound.
-const MAX_DRAWN_PIXELS: u64 = 1 << 29;
+const MAX_PIXELS: u64 = 1 << 29;
+
+/// The most pixels drawn for the pictures of one 3D object, those of a picture equal to an earlier
+/// one included.
+const MAX_DRAWN_PIXELS: u64 = 4 * MAX_PIXELS;
 
 /// The distinct pictures of one 3D object, in order of first use.
-#[derive(Default)]
 pub(super) struct Pictures {
     pub list: Vec<Vec<u8>>,
+    /// The bytes and the pixels of `list`, and the most bytes it may take.
     bytes: usize,
     pixels: u64,
+    limit: usize,
+    drawn_pixels: u64,
     drawn: HashMap<Use, Vec<usize>>,
 }
 
@@ -32,25 +38,36 @@ fn png_pixels(png: &[u8]) -> u64 {
 }
 
 /// What decides the pictures drawn for one use of a map: the first part with the map
-/// ([`super::Source::first`]), the use, the mirrored directions, and the bits of the color drawn in.
+/// ([`super::Source::first`]), the use, the mirrored directions, and the bits of the factors drawn in.
 #[derive(PartialEq, Eq, Hash)]
 pub(super) struct Use {
-    pub first: usize,
-    pub name: &'static str,
-    pub mirrored: [bool; 2],
-    pub color: [u32; 3],
+    first: usize,
+    name: &'static str,
+    mirrored: [bool; 2],
+    factors: Vec<u32>,
+}
+
+impl Use {
+    pub fn new(first: usize, name: &'static str, mirrored: [bool; 2], factors: &[f32]) -> Self {
+        Self { first, name, mirrored, factors: factors.iter().map(|v| v.to_bits()).collect() }
+    }
 }
 
 impl Pictures {
+    /// No pictures yet, and at most `limit` bytes of them.
+    pub fn new(limit: usize) -> Self {
+        Self { list: vec![], bytes: 0, pixels: 0, limit, drawn_pixels: 0, drawn: HashMap::new() }
+    }
+
     /// The indices of the pictures `draw` makes for `of`, which are drawn once.
     pub fn draw(&mut self, of: Use, draw: impl FnOnce() -> Result<Vec<Vec<u8>>, String>) -> Result<Vec<usize>, String> {
         if let Some(known) = self.drawn.get(&of) {
             return Ok(known.clone());
         }
         let made = draw()?;
-        self.pixels = made.iter().fold(self.pixels, |sum, png| sum.saturating_add(png_pixels(png)));
-        if self.pixels > MAX_DRAWN_PIXELS {
-            return Err("The 3D asset's material pictures hold too many pixels: use smaller maps or fewer colors".into());
+        self.drawn_pixels = made.iter().fold(self.drawn_pixels, |sum, png| sum.saturating_add(png_pixels(png)));
+        if self.drawn_pixels > MAX_DRAWN_PIXELS {
+            return Err("The 3D asset's materials draw too many pixels: use smaller maps, or fewer colors or materials".into());
         }
         let made = made.into_iter().map(|png| self.add(png)).collect::<Result<Vec<_>, _>>()?;
         self.drawn.insert(of, made.clone());
@@ -63,8 +80,12 @@ impl Pictures {
             return Ok(known);
         }
         self.bytes = self.bytes.saturating_add(png.len());
-        if self.bytes > MAX_IMAGE_BYTES {
-            return Err("The 3D asset's material images exceed the export size limit".into());
+        if self.bytes > self.limit {
+            return Err(TOO_LARGE.into());
+        }
+        self.pixels = self.pixels.saturating_add(png_pixels(&png));
+        if self.pixels > MAX_PIXELS {
+            return Err("The 3D asset's material pictures hold too many pixels: use smaller maps or fewer colors".into());
         }
         self.list.push(png);
         Ok(self.list.len() - 1)

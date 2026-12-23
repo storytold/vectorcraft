@@ -48,11 +48,13 @@ fn number(v: f32) -> Input {
 pub(super) fn preview(source: &Source, pictures: &mut Pictures) -> Result<Preview, String> {
     let opacity = opacity(source);
     let Source { material, fade, .. } = source;
-    // The picture for the use `name` of `map`, changed by `edit` when there is one.
-    let mut picture = |name, map: TextureRef, edit: Option<&dyn Fn(&mut RgbaImage)>| -> Result<usize, String> {
+    // The picture for the use `name` of `map`, changed when there is an edit, which draws the factors
+    // beside it into the picture.
+    type Edit<'a> = (&'a [f32], &'a dyn Fn(&mut RgbaImage));
+    let mut picture = |name, map: TextureRef, edit: Option<Edit>| -> Result<usize, String> {
         let png = source.png(map)?;
-        let drawn = pictures.draw(Use { first: source.first, name, mirrored: [false; 2], color: [0; 3] }, || {
-            let Some(edit) = edit else { return Ok(vec![png.to_vec()]) };
+        let drawn = pictures.draw(Use::new(source.first, name, [false; 2], edit.map_or(&[], |(factors, _)| factors)), || {
+            let Some((_, edit)) = edit else { return Ok(vec![png.to_vec()]) };
             let mut image = decode(png)?;
             edit(&mut image);
             Ok(vec![encode(image)?])
@@ -91,7 +93,7 @@ pub(super) fn preview(source: &Source, pictures: &mut Pictures) -> Result<Previe
         }
         color = Input::Texture("BaseColor", "rgb");
         let index = match cut_at {
-            Some(cutoff) => picture("cut", base, Some(&|image: &mut RgbaImage| cut(image, a, cutoff)))?,
+            Some(cutoff) => picture("cut", base, Some((&[a, cutoff], &|image: &mut RgbaImage| cut(image, a, cutoff))))?,
             None => picture("color", base, None)?,
         };
         textures.push(Texture { scale, ..texture("BaseColor", index, true, base.wrap, outputs) });
@@ -134,10 +136,11 @@ pub(super) fn preview(source: &Source, pictures: &mut Pictures) -> Result<Previe
         if let Some(map) = material.normal_texture {
             // The specification fixes the scale and bias of an 8-bit normal map, so its strength
             // is in the picture.
-            let index = if material.normal_scale == 1.0 {
+            let scale = material.normal_scale;
+            let index = if scale == 1.0 {
                 picture("normal", map, None)?
             } else {
-                picture("normal", map, Some(&|image: &mut RgbaImage| scale_normals(image, material.normal_scale)))?
+                picture("normal", map, Some((&[scale], &|image: &mut RgbaImage| scale_normals(image, scale))))?
             };
             let normal = texture("Normal", index, false, map.wrap, vec!["rgb"]);
             textures.push(Texture { scale: [2.0, 2.0, 2.0, 1.0], bias: [-1.0, -1.0, -1.0, 0.0], ..normal });

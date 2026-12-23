@@ -98,15 +98,19 @@ pub(super) fn block(
             "The MTL material has no place for the edge pixels its textures extend past their pictures; the surface looks different there.".into(),
         );
     }
-    let (mut maps, no_color) = (vec![], [0; 3]);
-    let usage = |name, color| Use { first: source.first, name, mirrored: twice, color };
+    let mut maps = vec![];
+    let usage = |name, factors: &[f32]| Use::new(source.first, name, twice, factors);
     let [r, g, b, a] = material.base_color;
     let mut color = display([r, g, b]);
     if let Some(map) = material.base_color_texture {
         color = [1.0; 3];
         let png = source.png(map)?;
         let tinted = [r, g, b] != [1.0; 3];
-        let drawn = pictures.draw(usage("map_Kd", [r, g, b].map(f32::to_bits)), || {
+        let of = match material.alpha_mode {
+            AlphaMode::Mask(cutoff) => usage("map_Kd", &[r, g, b, a, cutoff]),
+            AlphaMode::Opaque | AlphaMode::Blend => usage("map_Kd", &[r, g, b]),
+        };
+        let drawn = pictures.draw(of, || {
             if material.alpha_mode == AlphaMode::Opaque && !tinted && !doubled {
                 return Ok(vec![png.to_vec()]);
             }
@@ -132,7 +136,8 @@ pub(super) fn block(
         let mapped = [Role::Roughness, Role::Metallic].map(|role| surface.is_some_and(|s| s.maps.contains_key(&role)));
         let channels: Vec<usize> = (0..2).filter(|k| mapped[*k]).collect();
         let png = source.png(map)?;
-        let drawn = pictures.draw(usage("map_Pr", no_color), || {
+        let drawn_in: Vec<f32> = channels.iter().map(|&k| factors[k]).collect();
+        let drawn = pictures.draw(usage("map_Pr", &drawn_in), || {
             let image = mirrored(decode(png)?, twice, Role::Roughness, surface, warnings)?;
             channels.iter().map(|&k| encode(channel(&image, k + 1, factors[k]))).collect()
         })?;
@@ -149,7 +154,7 @@ pub(super) fn block(
         let share = material.emissive.map(|v| v / strength);
         if let Some(map) = material.emissive_texture {
             let png = source.png(map)?;
-            let drawn = pictures.draw(usage("map_Ke", no_color), || {
+            let drawn = pictures.draw(usage("map_Ke", &share), || {
                 if !doubled && share == [1.0; 3] {
                     return Ok(vec![png.to_vec()]);
                 }
@@ -164,7 +169,7 @@ pub(super) fn block(
     }
     if let Some(map) = material.normal_texture {
         let png = source.png(map)?;
-        let drawn = pictures.draw(usage("norm", no_color), || {
+        let drawn = pictures.draw(usage("norm", &[material.normal_scale]), || {
             if !doubled && material.normal_scale == 1.0 {
                 return Ok(vec![png.to_vec()]);
             }

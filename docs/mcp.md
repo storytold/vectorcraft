@@ -18960,7 +18960,9 @@ height maps are present, the export keeps the normal map and omits the height ma
 keep both maps. OBJ has no place for an ambient occlusion map or for the edge pixels a clamped texture extends past its
 picture, and leaves them out. The reply's `warnings` lists what an export changed or left out. The pictures of one
 asset with a library surface take at most 128 MiB, and so does a whole `.gltf` file, which holds them as base64. In OBJ,
-USDA and USDZ they also hold at most 536,870,912 pixels. Past these limits the export is refused.
+USDA and USDZ, where a picture that several materials share counts once, they also hold at most 536,870,912 pixels, the
+PNG maps prepared for them take at most 128 MiB, and drawing them takes at most 2,147,483,648 pixels, equal pictures
+drawn for different colors or factors included. Past these limits the export is refused.
 `material.export` separately exports the current library entry by name. An edited entry can differ from an earlier
 applied copy, and a deleted entry cannot be exported by name.
 With `zip`, the files go into one ZIP named after the document with `-3D` added (`Untitled-1-3D.zip`), or
