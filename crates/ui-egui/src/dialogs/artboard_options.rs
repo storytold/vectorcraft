@@ -23,6 +23,7 @@
 //! the artboard command and answers it, so a refused command keeps the dialog open with the reason.
 
 use std::cell::Cell;
+use std::collections::BTreeSet;
 
 use craft::behavior::Mixed;
 use craft::color_ui::ui::{ChosenColor, ColorChoice, NamedColor};
@@ -107,6 +108,8 @@ pub struct ArtboardOptionsValue {
     update_while_dragging: bool,
     /// The Convert to Artboards Offset, in points.
     convert_offset: f64,
+    /// The preferences of the settings under Global that were set in the form, to another value or to the same one.
+    edited_globals: BTreeSet<&'static str>,
     /// The reference point, an index into the nine points row by row.
     reference: usize,
     /// The column and row of the reference point of the last Width or Height change, which the other
@@ -150,11 +153,17 @@ impl ArtboardOptionsValue {
         })
     }
 
-    /// Takes the settings under Global from the preferences.
+    /// Takes the settings under Global that were not set in the form from the preferences.
     fn seed_globals(&mut self, prefs: &Prefs) {
-        self.fade = prefs.fade_region_outside_artboard;
-        self.update_while_dragging = prefs.artboard_update_while_dragging;
-        self.convert_offset = prefs.convert_to_artboards_offset;
+        if !self.edited_globals.contains(FADE) {
+            self.fade = prefs.fade_region_outside_artboard;
+        }
+        if !self.edited_globals.contains(UPDATE_WHILE_DRAGGING) {
+            self.update_while_dragging = prefs.artboard_update_while_dragging;
+        }
+        if !self.edited_globals.contains(CONVERT_OFFSET) {
+            self.convert_offset = prefs.convert_to_artboards_offset;
+        }
     }
 
     /// The settings under Global: each one's preference and value.
@@ -388,6 +397,18 @@ impl StackDialog for ArtboardOptionsDialog {
         Some(fields)
     }
 
+    /// Puts the whole value back when a field is refused, so no setting under Global counts as set in the form.
+    fn set_json_fields(&mut self, ctx: &egui::Context, fields: &[(String, Value)]) -> Result<(), String> {
+        let before = self.value.clone();
+        for (field, value) in fields {
+            if let Err(reason) = self.set_json_field(ctx, field, value.clone()) {
+                self.value = before;
+                return Err(reason);
+            }
+        }
+        Ok(())
+    }
+
     fn set_json_field(&mut self, _: &egui::Context, field: &str, value: Value) -> Result<(), String> {
         let rejects = || FieldRefusal::Rejects(&value).message(field);
         let number = || value.as_f64().filter(|n| n.is_finite()).ok_or_else(rejects);
@@ -416,14 +437,21 @@ impl StackDialog for ArtboardOptionsDialog {
                 }
                 v.pixel_aspect = n;
             }
-            FADE => v.fade = on()?,
-            UPDATE_WHILE_DRAGGING => v.update_while_dragging = on()?,
+            FADE => {
+                v.fade = on()?;
+                v.edited_globals.insert(FADE);
+            }
+            UPDATE_WHILE_DRAGGING => {
+                v.update_while_dragging = on()?;
+                v.edited_globals.insert(UPDATE_WHILE_DRAGGING);
+            }
             CONVERT_OFFSET => {
                 let (n, (least, most)) = (number()?, CONVERT_TO_ARTBOARDS_OFFSET_RANGE);
                 if !(least..=most).contains(&n) {
                     return Err(rejects());
                 }
                 v.convert_offset = n;
+                v.edited_globals.insert(CONVERT_OFFSET);
             }
             _ => return Err(FieldRefusal::Unknown.message(field)),
         }
@@ -512,11 +540,11 @@ fn length_row_in(
     typed
 }
 
-/// A check box row.
-fn check(ui: &mut Ui, label: impl Into<Label>, salt: &str, on: &mut bool) {
-    if let Some(now) = Checkbox::new(Bind::given(*on)).label(label).id_salt(salt).show(ui).value().copied() {
-        *on = now;
-    }
+/// A check box row → whether it was clicked.
+fn check(ui: &mut Ui, label: impl Into<Label>, salt: &str, on: &mut bool) -> bool {
+    let now = Checkbox::new(Bind::given(*on)).label(label).id_salt(salt).show(ui).value().copied();
+    *on = now.unwrap_or(*on);
+    now.is_some()
 }
 
 /// The colors a [`color_row`] lists: the named entries, the custom color, and the color each swatch
@@ -645,11 +673,16 @@ fn place_rows(ui: &mut Ui, v: &mut ArtboardOptionsValue, s: &Setup, (was, w0, h0
 
 /// The Global checkboxes and the Convert to Artboards Offset, shown in `lengths`.
 fn global_rows(ui: &mut Ui, v: &mut ArtboardOptionsValue, lengths: LengthUnits) {
-    check(ui, tl!("Fade Region Outside Artboard"), FADE, &mut v.fade);
-    check(ui, tl!("Update While Dragging"), UPDATE_WHILE_DRAGGING, &mut v.update_while_dragging);
+    if check(ui, tl!("Fade Region Outside Artboard"), FADE, &mut v.fade) {
+        v.edited_globals.insert(FADE);
+    }
+    if check(ui, tl!("Update While Dragging"), UPDATE_WHILE_DRAGGING, &mut v.update_while_dragging) {
+        v.edited_globals.insert(UPDATE_WHILE_DRAGGING);
+    }
     let (least, most) = CONVERT_TO_ARTBOARDS_OFFSET_RANGE;
     if let Some(offset) = length_row_in(ui, tl!("Convert to Artboards Offset:"), CONVERT_OFFSET, v.convert_offset, lengths, Some(least..=most)) {
         v.convert_offset = offset;
+        v.edited_globals.insert(CONVERT_OFFSET);
     }
 }
 
@@ -747,11 +780,12 @@ fn guide_label_row(ui: &mut Ui, cx: &mut FormCx<'_, '_>, v: &mut ArtboardOptions
     }
 }
 
-/// The preferences under Global whose value in the form is not the current one, with the form's value.
+/// The preferences under Global that were set in the form and are not at the form's value, with that value. One left
+/// alone in the form keeps the value it got elsewhere since the form opened.
 fn global_changes(app: &VectorcraftApp, v: &ArtboardOptionsValue) -> serde_json::Map<String, Value> {
     let mut now = ArtboardOptionsValue::default();
     now.seed_globals(&app.session.prefs);
-    let changed = v.globals().into_iter().zip(now.globals()).filter(|(shown, now)| shown != now);
+    let changed = v.globals().into_iter().zip(now.globals()).filter(|(set, now)| v.edited_globals.contains(set.0) && set != now);
     changed.map(|((key, value), _)| (key.to_string(), value)).collect()
 }
 
@@ -890,11 +924,20 @@ pub fn open_new(app: &mut VectorcraftApp) -> Result<Value, String> {
 
 /// Runs once per frame after the shell pass: runs the artboard command of a filed OK and answers it
 /// (a refusal keeps the dialog open with its reason), and gives the Transform panel the reference
-/// point picked in the dialog. Refreshes the background choices when the owning document changes color mode.
+/// point picked in the dialog. Refreshes the background choices when the owning document changes color mode, and the
+/// settings under Global that were not set in the form when their preferences change.
 pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let Some(host) = app.dialogs() else { return };
     let Some((target, color_context, held, reference)) = host.with(|h| {
         let d = h.get_mut::<ArtboardOptionsDialog>()?;
+        // A filed OK, or a refusal whose reason shows until the form changes, keeps the values it was filed with.
+        if d.held.state().is_none() {
+            let shown = d.value.globals();
+            d.value.seed_globals(&app.session.prefs);
+            if d.value.globals() != shown {
+                ctx.request_repaint();
+            }
+        }
         if let Some(st) = app.session.documents().iter().find(|st| st.uid == d.target.document) {
             let mode = st.doc.color_mode;
             let cmyk = mode == ColorMode::Cmyk;
@@ -1621,6 +1664,41 @@ mod tests {
         set(&app, &[(UPDATE_WHILE_DRAGGING, json!(false))]).unwrap();
         ok(&mut app).unwrap();
         assert_eq!(prefs(&app), (false, false, -4.5));
+    }
+
+    /// The dialog shows, and OK keeps, a preference under Global that was changed elsewhere while the dialog was open.
+    /// One set in the form wins, also when it is set to the value it opened with, but not one from a refused set of
+    /// fields.
+    #[test]
+    fn globals_left_alone_keep_a_change_made_while_the_dialog_is_open() {
+        let mut app = app();
+        open(&mut app).unwrap();
+        assert!(set(&app, &[(CONVERT_OFFSET, json!(5)), ("width", json!("wide"))]).is_err());
+        app.run("prefs.set", json!({"values": {FADE: false, UPDATE_WHILE_DRAGGING: false, CONVERT_OFFSET: 9}})).unwrap();
+        set(&app, &[(FADE, json!(true))]).unwrap();
+        pump(&mut app, &crate::testing::ui_context());
+        let shown = app.dialogs().unwrap().with(|h| h.get_mut::<ArtboardOptionsDialog>().unwrap().json_fields().unwrap());
+        assert_eq!((&shown[FADE], &shown[UPDATE_WHILE_DRAGGING], &shown[CONVERT_OFFSET]), (&json!(true), &json!(false), &json!(9.0)));
+        ok(&mut app).unwrap();
+        let prefs = &app.session.prefs;
+        assert_eq!((prefs.fade_region_outside_artboard, prefs.artboard_update_while_dragging, prefs.convert_to_artboards_offset), (true, false, 9.0));
+    }
+
+    /// While a refused OK shows its reason, the form keeps the values it was refused for, and the next OK still keeps a
+    /// preference changed elsewhere meanwhile.
+    #[test]
+    fn a_refused_ok_keeps_the_globals_shown() {
+        let mut app = app();
+        open(&mut app).unwrap();
+        set(&app, &[(GUIDE_LABEL, json!("purple"))]).unwrap();
+        assert!(ok(&mut app).is_err());
+        app.run("prefs.set", json!({"key": CONVERT_OFFSET, "value": 9})).unwrap();
+        pump(&mut app, &crate::testing::ui_context());
+        let shown = app.dialogs().unwrap().with(|h| h.get_mut::<ArtboardOptionsDialog>().unwrap().json_fields().unwrap());
+        assert_eq!(shown[CONVERT_OFFSET], json!(0.0));
+        set(&app, &[(GUIDE_LABEL, Value::Null)]).unwrap();
+        ok(&mut app).unwrap();
+        assert_eq!(app.session.prefs.convert_to_artboards_offset, 9.0);
     }
 
     /// The Convert to Artboards Offset is the last row under Global and opens with the preference in the General unit. A
