@@ -467,6 +467,54 @@ fn translucent_fill_and_stroke_text_is_one_object_with_an_opacity_for_each() {
     }
 }
 
+/// Type filled and stroked by several text-showing operators at the same see-through opacity is one
+/// object for each: the next operator's fill doesn't go on the line of strokes over the one before,
+/// nor do glyphs filled only or stroked only. Type filled only and type stroked only after it, at
+/// the same opacity, stay one line. A line filled whole of which only the end is stroked stays a
+/// filled object and a stroked one.
+#[test]
+fn translucent_type_of_several_operators_is_one_object_for_each() {
+    const HALF: f32 = 128.0 / 255.0;
+    let own = |text| own_paint(text, HALF, HALF);
+    let plain = |text: &str, fill, stroke| (text.to_string(), HALF, (fill, stroke), vec![]);
+    for (show, want) in [
+        ("2 Tr (AB) Tj (C) Tj", vec![own("AB"), own("C")]),
+        ("2 Tr (A) Tj (B) Tj (C) Tj", vec![own("A"), own("B"), own("C")]),
+        ("2 Tr (AB) Tj 0 Tr (C) Tj", vec![own("AB"), plain("C", true, false)]),
+        ("2 Tr (AB) Tj 1 Tr (C) Tj", vec![own("AB"), plain("C", false, true)]),
+        ("0 Tr (AB) Tj 1 Tr (C) Tj", vec![plain("ABC", true, false)]),
+        ("1 Tr (AB) Tj 0 Tr (C) Tj", vec![plain("ABC", false, true)]),
+        ("0 Tr (AB) Tj 2 Tr (C) Tj", vec![plain("ABC", true, false), plain("C", false, true)]),
+        // Another word stroked where one was filled is one line of its own.
+        ("0 Tr (AB) Tj 1 Tr 1 0 0 1 10 20 Tm (CA) Tj", vec![plain("AB", true, false), plain("CA", false, true)]),
+    ] {
+        let content = format!("/G gs 1 0 0 rg 0 0 1 RG 2 w BT /F1 20 Tf 1 0 0 1 10 20 Tm {show} 0 Tr ET");
+        let d = import(&crate::tests::reader_compat::text_pdf_with("/ca 0.5 /CA 0.5", &content)).unwrap();
+        assert_eq!(type_looks(&d), want, "{content}");
+    }
+}
+
+/// See-through type narrower than the overlap a line of type takes between two glyphs is filled and
+/// stroked once: its stroke is not another character after its fill. A span with replacement text
+/// (`ActualText`) after such type is an object of its own.
+#[test]
+fn narrow_translucent_type_filled_and_stroked_is_not_doubled() {
+    use vectorcraft_testkit::pdf::{PdfPage, pdf};
+    const HALF: f32 = 128.0 / 255.0;
+    let own = |text| own_paint(text, HALF, HALF);
+    let resources = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> /ExtGState << /G << /ca 0.5 /CA 0.5 >> >>";
+    for (show, want) in [
+        ("(i) Tj", vec![own("i")]),
+        ("(il) Tj", vec![own("il")]),
+        ("(e) Tj (n) Tj", vec![own("e"), own("n")]),
+        ("(i) Tj /Span << /ActualText (l) >> BDC (l) Tj EMC", vec![own("i"), ("l".to_string(), HALF, (true, true), vec![])]),
+    ] {
+        let content = format!("/G gs 0 0 0 RG 1 1 0.8 rg 3 w BT 2 Tr /F1 48 Tf 20 80 Td {show} 0 Tr ET");
+        let bytes = pdf(&[PdfPage { resources: resources.into(), ..PdfPage::new(300.0, 200.0, content.as_str()) }], None);
+        assert_eq!(type_looks(&import(&bytes).unwrap()), want, "{content}");
+    }
+}
+
 /// Type `text` at `x`, a line of its own in 40 points, drawn in `style` at `opacity`, with the ink
 /// of its glyphs: 25 points wide and 30 apart.
 fn typed_line(d: &mut Document, text: &str, x: f64, style: CharStyle, opacity: f32) -> (Node, crate::import_text::LineFacts) {

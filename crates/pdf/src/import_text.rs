@@ -295,6 +295,10 @@ pub(crate) struct TextLine {
     pub file_conflict: bool,
     /// At least one glyph has both a paint operation and an outline.
     pub has_painted_ink: bool,
+    /// Its glyphs are strokes over glyphs filled before them on another line, the fills or the
+    /// strokes see-through ([`FillPass::stroke`]). The caller adds only such glyphs to it, and none
+    /// to another line, so that the line has the text of the type it goes over.
+    pub over_fill: bool,
 }
 
 /// Where the file put a glyph and how many characters it shows. `advance` is the advance in
@@ -373,6 +377,55 @@ impl LostFills {
     }
 }
 
+/// The glyphs filled since the last stroke on type, in drawing order, on lines finished or open: a
+/// stroke over one of them where the fill or the stroke is see-through can't join it on its line
+/// ([`TextLine::stroke_filled`]), and goes on a line of strokes over fills
+/// ([`TextLine::over_fill`]) that takes no other glyph. A stroke pass draws the glyphs of its fill
+/// pass in order, so each stroke is matched to the glyphs after the one matched last.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct FillPass {
+    /// Each glyph's font, placement, opacity and text.
+    fills: Vec<(u128, Placement, f32, String)>,
+    /// The first glyph the next stroke may be drawn over.
+    next: usize,
+    /// A stroke was drawn since the glyphs were filled: the next fill starts another pass.
+    stroked: bool,
+}
+
+impl FillPass {
+    /// The most glyphs kept, for bounded memory: past them the pass starts over.
+    const MAX_FILLS: usize = 1 << 16;
+
+    /// Forget the glyphs: something else is drawn over them.
+    pub fn clear(&mut self) {
+        self.fills.clear();
+        (self.next, self.stroked) = (0, false);
+    }
+
+    /// Note glyph `text` filled in `font` at `at` at `opacity`.
+    pub fn fill(&mut self, font: u128, at: Placement, opacity: f32, text: &str) {
+        if self.stroked || self.fills.len() >= Self::MAX_FILLS {
+            self.clear();
+        }
+        self.fills.push((font, at, opacity, text.to_string()));
+    }
+
+    /// Whether glyph `text` stroked in `font` at `at` at `opacity` goes over one of the glyphs
+    /// with the same text, either of the two see-through. A stroke over none of them is type of
+    /// its own: no later stroke goes back over them.
+    pub fn stroke(&mut self, font: u128, at: Placement, opacity: f32, text: &str) -> bool {
+        self.stroked = true;
+        let rest = self.fills.get(self.next..).unwrap_or_default();
+        let over = rest.iter().position(|(f, a, _, t)| *f == font && a.same_as(&at) && t == text);
+        let Some((i, fill)) = over.and_then(|i| Some((i, rest.get(i)?.2))) else {
+            self.clear();
+            return false;
+        };
+        self.next = self.next.saturating_add(i).saturating_add(1);
+        opacity < 0.999 || fill < 0.999
+    }
+}
+
 /// Glyphs next to each other in one run that a stroke is drawn over, not yet restyled
 /// ([`TextLine::stroke_filled`]): the run's index, the text's byte range in it, and the stroke.
 #[derive(Clone, Debug)]
@@ -441,6 +494,7 @@ impl TextLine {
             has_type3: false,
             file_conflict: false,
             has_painted_ink: false,
+            over_fill: false,
         }
     }
 

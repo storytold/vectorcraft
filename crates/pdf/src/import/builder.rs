@@ -75,6 +75,7 @@ impl<'p> Builder<'p> {
             parked: vec![],
             held: vec![],
             lost: None,
+            fill_pass: Default::default(),
             text_as,
             embedded_fonts: true,
             actual: Default::default(),
@@ -167,6 +168,7 @@ impl<'p> Builder<'p> {
         self.parked.clear();
         self.held.clear();
         self.lost = None;
+        self.fill_pass.clear();
         self.mask = None;
         self.masked.clear();
         self.marked.clear();
@@ -528,6 +530,7 @@ impl<'p> Builder<'p> {
     pub(super) fn flush_text(&mut self) {
         self.finish_text();
         self.lost = None;
+        self.fill_pass.clear();
     }
 
     /// Finish the open line of type ([`Self::end_text`]) and the outlines it was kept as. Unlike
@@ -1508,7 +1511,7 @@ impl<'p> Builder<'p> {
             return self.actual_type3_glyph(font_key, at, look, opacity, advance);
         }
         let text = visual_glyph_text(text);
-        let place = |line: &mut TextLine| line.push(&look, at, opacity, advance, &text);
+        let place = |line: &mut TextLine| !line.over_fill && line.push(&look, at, opacity, advance, &text);
         self.flush_glyphs();
         self.flush_type3();
         if let (Some(s), Some(line)) = (&look.stroke, &mut self.text)
@@ -1673,6 +1676,12 @@ impl<'p> Builder<'p> {
             None => line.push(&look, at, opacity, advance, &text),
         };
         let stroking = look.fill.is_none() && look.stroke.is_some();
+        // A see-through stroke, or one over a see-through fill, goes on a line of such strokes
+        // alone: [`import_lines`] makes one object of it and the line filled below it.
+        let over_fill = stroking && self.fill_pass.stroke(key, at, opacity, &text);
+        if look.fill.is_some() {
+            self.fill_pass.fill(key, at, opacity, &text);
+        }
         // A stroke over a glyph filled before it, on the open line or one the same operator's
         // kerning finished: matched once its stroke pass ends.
         if let Some(s) = &look.stroke
@@ -1699,9 +1708,10 @@ impl<'p> Builder<'p> {
         if stroking {
             self.end_fills();
         }
-        if !self.text.as_mut().is_some_and(place) {
+        if !self.text.as_mut().is_some_and(|line| line.over_fill == over_fill && place(line)) {
             self.park_text(!stroking);
             let mut line = TextLine::new(at, opacity);
+            line.over_fill = over_fill;
             place(&mut line);
             self.text = Some(line);
         }
