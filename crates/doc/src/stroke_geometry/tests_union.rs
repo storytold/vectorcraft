@@ -277,6 +277,20 @@ fn two_handles_next_to_one_end_point_keep_the_whole_stroke() {
     }
 }
 
+/// A turn next to an end point sweeps the stroke's inner side too, which nothing else covers on a
+/// curve shorter than half the stroke's width. The tolerance doesn't change that.
+#[test]
+fn a_turn_next_to_an_end_point_sweeps_both_sides_at_every_tolerance() {
+    for svg in ["M0 0 C0 0 0 0.015 20 0", "M0 0 C0 0 0 0.005 20 0", "M0 0 C0 0.001 0.004 -0.003 20 0", "M0 0 C-0.001 0 5 6 20 0"] {
+        for path in both_ways(BezPath::from_svg(svg).unwrap()) {
+            for tol in [0.25, 0.01, 0.005, 0.001] {
+                let outline = expand(&path, &kurbo::Stroke::new(WIDTH).with_caps(kurbo::Cap::Butt), tol);
+                assert_eq!(bare(&path, &outline, &|_| WIDTH), None, "{} at {tol}", path.to_svg());
+            }
+        }
+    }
+}
+
 /// A butt cap at such an end is where the curve ends, however long the curve is.
 #[test]
 fn a_butt_cap_by_a_handle_on_its_end_point_reaches_the_end_of_a_long_curve() {

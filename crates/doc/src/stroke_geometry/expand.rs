@@ -129,17 +129,17 @@ fn ends(c: &CubicBez) -> (Vec2, Vec2) {
 /// [`offset_cubic`] can't tell which way it turns there, looks for a cusp that isn't there and can
 /// divide by the missing speed, which leaves points that aren't finite. A handle that is almost on
 /// its end turns the curve on the spot, between the points the fit is checked at. Such a handle is
-/// put on its end, and the curve stops just short of it.
+/// put on its end, and the curve stops just short of it. [`Expander::turn`] makes the turns left out.
+/// What counts as on an end doesn't depend on `tol`, so neither does the stroke's shape.
 fn without_sharp_ends(c: &CubicBez, tol: f64) -> Option<CubicBez> {
     /// The longest handle that counts as on its end, also as a share of the curve's size. Putting it
     /// there moves the curve by at most 4/9 as far. That can be more than a very fine tolerance, but
     /// the outline of such a turn could miss a piece as large as the stroke is wide.
     const ON_END: f64 = 2e-3;
     const ON_END_SHARE: f64 = 1e-4;
-    /// The same for the other handle where it is near that end too: a share of the curve's size and
-    /// of the tolerance.
+    /// The same for the other handle where it is near that end too.
+    const OTHER: f64 = 1e-2;
     const OTHER_SHARE: f64 = 1e-3;
-    const OTHER_TOL: f64 = 2.0;
     /// The most and the least of the curve left out at such an end, as a share. The curve covers
     /// about the square of it there. The closer the other handle is too, the faster the curve turns
     /// and the less is left out. On a very long curve it is less too, so that what is left out is no
@@ -148,7 +148,7 @@ fn without_sharp_ends(c: &CubicBez, tol: f64) -> Option<CubicBez> {
     const SHORT_OF_LEAST: f64 = 1e-6;
     let size = [c.p1, c.p2, c.p3].iter().map(|p| (*p - c.p0).hypot()).fold(0.0, f64::max);
     let near = ON_END.min(ON_END_SHARE * size).max(SHORT2.sqrt());
-    let near_too = (OTHER_TOL * tol).min(OTHER_SHARE * size).max(near);
+    let near_too = OTHER.min(OTHER_SHARE * size).max(near);
     let (start, end) = (c.p1.distance(c.p0) <= near, c.p2.distance(c.p3) <= near);
     if !(start || end) {
         return None;
@@ -303,9 +303,13 @@ impl Expander<'_> {
         self.dir = t0.normalize();
         let (whole, sharp) = (c, without_sharp_ends(&c, self.tol.min(cutoff)));
         let c = sharp.unwrap_or(c);
+        // Where both handles were put on one end, the curve turned from one to the other too.
+        let between = whole.p2 - whole.p1;
         if sharp.is_some() {
-            self.join(Join::Round, ends(&c).0, f64::INFINITY);
-            self.dir = ends(&c).0.normalize();
+            if c.p2 == c.p0 {
+                self.turn(between, cutoff);
+            }
+            self.turn(ends(&c).0, cutoff);
         }
         // A nearly straight fold can still make a tight turn. Classify it on the
         // curve before replacing it with straight segments.
@@ -324,8 +328,11 @@ impl Expander<'_> {
         self.at = whole.p3;
         if sharp.is_some() {
             self.dir = ends(&c).1.normalize();
-            self.join(Join::Round, t1, f64::INFINITY);
-            // The join leaves a slight turn alone. The sides still end where the curve does.
+            if c.p1 == c.p3 {
+                self.turn(between, cutoff);
+            }
+            self.turn(t1, cutoff);
+            // A slight turn adds nothing. The sides still end where the curve does.
             let n = normal(t1.normalize()) * self.half;
             for (side, p) in self.sides.iter_mut().zip([whole.p3 - n, whole.p3 + n]) {
                 if last_point(side).is_some_and(|last| last.distance(p) > 0.1 * self.tol) {
@@ -334,6 +341,28 @@ impl Expander<'_> {
             }
         }
         self.dir = t1.normalize();
+    }
+
+    /// Turns to direction `to` on the spot, as a curve does next to a handle that is almost on its
+    /// end: a round join on the outer side and, as in [`Expander::tight`], a contour of its own on
+    /// the inner side when that side runs backward by more than `cutoff`.
+    fn turn(&mut self, to: Vec2, cutoff: f64) {
+        if to.hypot2() <= SHORT2 {
+            return;
+        }
+        let (p, before, to) = (self.at, self.dir, to.normalize());
+        self.join(Join::Round, to, f64::INFINITY);
+        self.dir = to;
+        let angle = before.cross(to).atan2(before.dot(to));
+        if self.half * angle.abs() <= cutoff {
+            return;
+        }
+        // Wound as the sides are.
+        let from = if angle > 0.0 { normal(before) } else { -normal(to) } * self.half;
+        self.far.move_to(p + from);
+        arc(&mut self.far, p, from, angle.abs());
+        self.far.line_to(p);
+        self.far.close_path();
     }
 
     /// Draw the curve's tight parts and the ordinary offsets between them.
