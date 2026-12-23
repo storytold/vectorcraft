@@ -3661,14 +3661,16 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   the 8 or 16 bits, resolution, transparency and clipping path the image has. `preserveEmbedded` keeps the image as its
   file has it. In a document whose RGB profile is not sRGB, an RGB image that a policy changed is tagged with that
   profile. An image that can't be changed, because its profile is unusable or it is too large, is left as it is, and
-  the reply's `warnings` say so. Images without a profile, gray images and DCS plates stay as they are. The layer
-  images of a CMYK PSD or PSB file placed with `layers: true` follow the policies too. An RGB PSD or PSB file and a
-  JPEG 2000 or HEIC file are read without their profile, so the policies leave them as they are. A bitmap
-  `clipboard.importImage` loaded follows them for the document it is pasted into. A linked image keeps its file's
-  pixels: `file.place` warns when a policy would change it, and `links.embed` applies the policy in force, also to the
-  colors its color mask hides. A CMYK TIFF with an alpha channel is stored as RGB when it is read. In a CMYK
-  document's normal view, with or without transparency, ink composition uses the active CMYK profile, or the
-  proof profile when proofing preserves numbers, instead of the image's embedded profile.
+  the reply's `warnings` say so. Images without a profile, gray images and DCS plates stay as they are. The opaque
+  layers of a CMYK PSD or PSB file placed with `layers: true` follow the policies too, unless they are merged. Its
+  other layers, and a CMYK PSD, PSB or TIFF image with transparency, are stored as RGB without a profile when they are
+  read, their inks converted through the color settings and not through the profile the file embeds. An RGB PSD or PSB
+  file is read without its profile, and a JPEG 2000 or HEIC file is converted to sRGB through its own when it is read.
+  The policies leave all of these as they are. A bitmap `clipboard.importImage` loaded follows them for the document it
+  is pasted into. A linked image keeps its file's pixels: `file.place` warns when a policy would change it, and
+  `links.embed` applies the policy in force, also to the colors its color mask hides. In a CMYK document's normal view,
+  with or without transparency, ink composition uses the active CMYK profile, or the proof profile when proofing
+  preserves numbers, instead of the image's embedded profile.
   `edit.assignProfile` tags the document only: colors show and convert through the profiles it assigns, and the
   working spaces and the file stay as they are. The profiles in use are those of the document in front, after
   `file.new`, `document.open`, `document.activate`, `file.close`, `file.revert`, `edit.undo`, `edit.redo` and a

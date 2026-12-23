@@ -2191,7 +2191,7 @@ fn cmyk_layers_and_fills_keep_their_inks() {
     assert!(cmyk_blob(d, &kids[0]).is_cmyk() && !cmyk_blob(d, &kids[3]).is_cmyk());
 }
 
-/// Placed with its layers, a file's CMYK layers follow Color Settings' CMYK policy as an embedded
+/// Placed with its layers, a file's opaque CMYK layers follow Color Settings' CMYK policy as an embedded
 /// image does: Preserve Numbers takes the file's profile off, and Convert to Working Space also
 /// gives the inks that print the same colors.
 #[test]

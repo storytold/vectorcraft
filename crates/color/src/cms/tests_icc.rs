@@ -435,7 +435,9 @@ fn a_run_of_tagged_pixels_converts_as_each_color_does() {
         dest.tagged_to_rgb_pixels(&source, colors.as_flattened(), &mut out).unwrap();
         for (color, got) in colors.iter().zip(out.as_chunks::<3>().0) {
             let want = dest.tagged_to_rgb(&source, color).unwrap();
-            assert!(want.iter().zip(got).all(|(a, b)| (a - b).abs() < 0.002), "{name} {color:?}: {got:?}, not {want:?}");
+            for (a, b) in want.iter().zip(got) {
+                assert!((a - b).abs() < 0.002, "{name} {color:?}: {got:?}, not {want:?}");
+            }
         }
         assert!(dest.tagged_to_rgb_pixels(&source, &[0.5; 4], &mut [0.0; 3]).is_none(), "part of a pixel");
         assert!(dest.tagged_to_rgb_pixels(&source, &[0.5; 6], &mut [0.0; 3]).is_none(), "no room for the second pixel");

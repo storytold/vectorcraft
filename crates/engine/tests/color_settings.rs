@@ -2381,7 +2381,9 @@ fn placing_an_rgb_image_embedded_follows_the_rgb_policy() {
         assert_eq!(blob.bytes.as_slice() == png.as_slice(), policy == "preserveEmbedded", "{policy}: the file's bytes");
         assert_eq!(kept.is_some(), policy == "preserveEmbedded", "{policy}: the profile");
         for px in end_pixels(&pixels) {
-            assert!(px.iter().zip(stored).all(|(a, b)| (a - b).abs() <= 1), "{policy}: {px:?}, not {stored:?}");
+            for (a, b) in px.iter().zip(stored) {
+                assert!((a - b).abs() <= 1, "{policy}: {px:?}, not {stored:?}");
+            }
         }
         let got = middle_color(&mut Renderer::new(), &s.doc().unwrap().doc);
         assert!(near_rgb(got, shown), "{policy}: shown as {got:?}, not {shown:?}");
