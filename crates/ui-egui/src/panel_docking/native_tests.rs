@@ -39,8 +39,10 @@ struct Window {
     owner: Option<ViewportId>,
     /// The level it stands at: the one its builder last changed to or a later `WindowLevel` command set.
     level: Option<egui::WindowLevel>,
-    /// The level its builder last gave it, which sets `level` only when it changes, as egui's `ViewportBuilder::patch` does.
-    built_level: Option<egui::WindowLevel>,
+    /// Its builder as of its last frame, which the next one patches as the window system does.
+    built: egui::ViewportBuilder,
+    /// The main window's frame it was last drawn in.
+    drawn_in: usize,
     /// Whether the OS reports the window minimized.
     minimized: bool,
     /// How many `Focus` commands the window was sent.
@@ -65,6 +67,8 @@ struct Host {
     /// A control that takes the focus at the start of its native window's next frame.
     focus_control: Option<(ViewportId, egui::Id)>,
     time: f64,
+    /// How many frames the main window ran.
+    main_frames: usize,
 }
 
 impl Host {
@@ -113,6 +117,7 @@ impl Host {
         let id = viewport.ids.this;
         let input = {
             let mut host = host.borrow_mut();
+            let main_frames = host.main_frames;
             let builder = &viewport.builder;
             let rect = Rect::from_min_size(builder.position.unwrap_or_default(), builder.inner_size.unwrap_or(vec2(300.0, 200.0)));
             host.windows.entry(id).or_insert_with(|| Window {
@@ -128,7 +133,8 @@ impl Host {
                 title: builder.title.clone(),
                 owner: builder.owner,
                 level: builder.window_level,
-                built_level: builder.window_level,
+                built: builder.clone(),
+                drawn_in: main_frames,
                 minimized: false,
                 focus_requests: 0,
                 frames: 0,
@@ -142,11 +148,21 @@ impl Host {
             window.tool_window = builder.tool_window;
             window.resizable = builder.resizable;
             window.title = builder.title.clone().or(window.title.take());
-            window.owner = builder.owner;
-            if builder.window_level.is_some() && builder.window_level != window.built_level {
+            // A main frame that did not draw the window closed it, and a builder change can make it anew. A new window
+            // stands at its builder's level. `patch` counts a changed owner only when the tests run on Windows.
+            let reopened = window.drawn_in + 1 < main_frames || window.owner != builder.owner;
+            let (commands, recreated) = window.built.patch(builder.clone());
+            if reopened || recreated {
+                window.built = builder.clone();
                 window.level = builder.window_level;
-                window.built_level = builder.window_level;
             }
+            for command in commands {
+                if let ViewportCommand::WindowLevel(level) = command {
+                    window.level = Some(level);
+                }
+            }
+            window.drawn_in = main_frames;
+            window.owner = builder.owner;
             egui::RawInput {
                 viewport_id: id,
                 viewports,
@@ -202,7 +218,7 @@ impl Harness {
     }
 
     fn with_app(app: VectorcraftApp) -> Self {
-        let host = Rc::new(RefCell::new(Host { windows: HashMap::new(), focus: ViewportId::ROOT, focus_control: None, time: 0.0 }));
+        let host = Rc::new(RefCell::new(Host { windows: HashMap::new(), focus: ViewportId::ROOT, focus_control: None, time: 0.0, main_frames: 0 }));
         let shared = host.clone();
         egui::Context::set_immediate_viewport_renderer(move |ctx, viewport| Host::render(&shared, ctx, viewport));
         let ctx = crate::testing::ui_context();
@@ -219,6 +235,7 @@ impl Harness {
         let (viewports, focused, time) = {
             let mut host = self.host.borrow_mut();
             host.time += 0.05;
+            host.main_frames += 1;
             (host.infos(), host.focus == ViewportId::ROOT, host.time)
         };
         let input = egui::RawInput { time: Some(time), events, screen_rect: Some(SCREEN), viewports, focused, ..Default::default() };
@@ -1004,11 +1021,16 @@ fn a_floating_toolbar_stays_above_the_main_window_on_windows_when_another_app_ta
     // Another app takes the focus: no window of this app has it.
     h.host.borrow_mut().focus = ViewportId::from_hash_of("another app");
     h.frames(12);
+    let drawn = |h: &Harness| h.host.borrow().windows[&viewport].frames;
+    let before = drawn(&h);
+    h.frame(vec![]);
+    assert!(drawn(&h) > before, "the toolbar's window is still open while another app has the focus");
     assert_eq!(standing(&h), above_main, "the toolbar's window stays above the main window while another app has the focus");
 }
 
 /// The stand-in window system keeps the level a `WindowLevel` command gave a window while its builder's level stays the
-/// same, so a test sees a window raised above every app's windows.
+/// same, so a test sees a window raised above every app's windows. A window that closes and opens again starts at its
+/// builder's level.
 #[test]
 fn the_stand_in_window_system_keeps_the_level_a_command_gave_a_window() {
     let mut h = Harness::new();
@@ -1019,6 +1041,11 @@ fn the_stand_in_window_system_keeps_the_level_a_command_gave_a_window() {
     h.ctx.send_viewport_cmd_to(viewport, ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
     h.frames(3);
     assert_eq!(level(&h), Some(egui::WindowLevel::AlwaysOnTop), "the command's level stays while the builder's does not change");
+    h.app.run("window.panel.dock", json!({"panel": "swatches"})).unwrap();
+    h.frames(3);
+    let reopened = h.float("swatches");
+    let host = h.host.borrow();
+    assert_eq!(host.windows[&reopened].level, Some(egui::WindowLevel::Normal), "the reopened window starts at its builder's level");
 }
 
 #[test]
