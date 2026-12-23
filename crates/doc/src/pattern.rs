@@ -1807,13 +1807,20 @@ fn measured_node_bounds(n: &Arc<Node>, m: Affine, count: &NestedCount, blank_typ
             let mask = children.first()?;
             if count.charge_layout.is_some() {
                 for c in mask.clip_objects().into_iter().filter(|c| c.clips_in_part()) {
+                    // The evaluation stops at `LIVE_KEPT_SIZE`.
                     let work = crate::symbols::geometric_measurement_cost(c, true)
-                        .saturating_add(count.geometry().nodes(std::slice::from_ref(c)).copies as u64);
+                        .saturating_add(count.geometry().nodes(std::slice::from_ref(c)).copies as u64)
+                        .min(crate::hit::LIVE_KEPT_SIZE as u64);
                     // The steps of a blend are counted once they are made.
                     let made = || c.evaluated_clip().map_or(0, |shapes| shapes.size as u64);
                     if count.charge(work).and_then(|()| count.charge(made().saturating_sub(work))).is_none() {
                         interrupted.set(true);
-                        return None;
+                        if m != Affine::IDENTITY {
+                            return None;
+                        }
+                        // The boxes of the whole objects are the estimate.
+                        let whole = mask.clip_objects().into_iter().map(|c| measured_node_bounds(c, m, count, blank_type, interrupted));
+                        return whole.fold(None, craft_geom::union_opt);
                     }
                 }
             }
@@ -4216,14 +4223,15 @@ mod tests {
             (bounds, interrupted.get())
         };
         assert!(mask.clips_in_part());
-        assert_eq!(measure(source_work), (None, true));
+        assert!(measure(source_work).1);
         let region = mask.clip_shapes(None).into_iter().map(|(path, _)| path.bounding_box()).reduce(|a, b| a.union(b));
         assert!(region.is_some());
         assert_eq!(measure(100_000), (region, false));
     }
 
     /// Evaluating a blend that clips only in part counts the shapes of its steps toward the measuring
-    /// allowance: an allowance that takes no more than its keys interrupts the measurement.
+    /// allowance: an allowance that takes no more than its keys interrupts the measurement, which then
+    /// gives the box of the whole blend as an estimate.
     #[test]
     fn measuring_a_partial_blend_clip_charges_for_its_steps() {
         use craft_geom::kurbo::Shape as _;
@@ -4250,9 +4258,10 @@ mod tests {
             + NestedCount::new(None).geometry().nodes(std::slice::from_ref(&mask)).copies as u64;
         let shapes = mask.evaluated_clip().unwrap().size as u64;
         assert!(shapes > keys, "{shapes} for the shapes, {keys} for the keys");
-        assert_eq!(measure(shapes - 1), (None, true));
         let region = mask.clip_shapes(None).into_iter().map(|(path, _)| path.bounding_box()).reduce(|a, b| a.union(b));
-        assert!(region.is_some());
+        let whole = measured_node_bounds(&mask, Affine::IDENTITY, &NestedCount::new(None), None, &Cell::new(false));
+        assert!(region.unwrap().width() + 10.0 < whole.unwrap().width(), "{region:?} in {whole:?}");
+        assert_eq!(measure(shapes - 1), (whole, true));
         assert_eq!(measure(shapes), (region, false));
     }
 
