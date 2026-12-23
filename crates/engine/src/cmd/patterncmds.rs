@@ -1649,7 +1649,8 @@ mod expansion_tests {
         art.walk(&mut |n| {
             let Some(record) = &n.extras().objects_on_path else { return };
             let ids: Vec<NodeId> = n.children().unwrap().iter().map(|child| child.id).collect();
-            assert!(ids.contains(&record.path) && record.members.iter().all(|member| ids.contains(&member.id)));
+            assert_eq!(record.members.len(), 1);
+            assert!(ids.contains(&record.path) && ids.contains(&record.members[0].id));
             assert!(paths.insert(record.path), "no two copies share a path");
         });
         assert!(paths.len() > 1, "{} copies", paths.len());

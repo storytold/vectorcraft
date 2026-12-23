@@ -467,6 +467,32 @@ fn turned_repeats_in_envelopes_and_painted_groups_draw_as_before() {
     }
 }
 
+/// A Grid Repeat keeps its rows level in a turned copy, which one symbol can't draw, so turned copies of it are refused
+/// without an undo step. Copies that only move convert.
+#[test]
+fn a_grid_repeat_in_turned_copies_is_refused() {
+    for rotation in [0, 90] {
+        let mut s = session();
+        let tile = rect(&mut s, 0.0, 0.0, 6.0, 3.0);
+        s.execute("paint.setFill", &json!({"ids": [tile.0], "color": "#000000"})).unwrap();
+        let grid = json!({"ids": [tile.0], "rows": 1, "cols": 3, "hSpacing": 2, "vSpacing": 2});
+        let grid = id_of(&s.execute("object.repeat.grid", &grid).unwrap());
+        let outer = repeater_of(&mut s, &[grid], (100.0, 100.0));
+        s.execute("object.repeater.options", &json!({"ids": [outer.0], "copyRotation": rotation})).unwrap();
+        s.execute("select.set", &json!({"ids": [outer.0]})).unwrap();
+        let drawn = pixels(&s);
+        let steps = undo_steps(&s);
+        if rotation == 0 {
+            convert(&mut s);
+        } else {
+            let error = s.execute(CONVERT, &json!({})).unwrap_err().to_string();
+            assert!(error.contains("Grid Repeat"), "{error}");
+            assert_eq!(undo_steps(&s), steps);
+        }
+        assert!(draw_alike(&pixels(&s), &drawn), "copies turned by {rotation}");
+    }
+}
+
 /// A shape that is a Repeater without copies draws nothing, so it makes no symbol.
 #[test]
 fn a_repeater_without_copies_in_a_shape_is_left_out() {
