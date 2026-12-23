@@ -209,8 +209,7 @@ pub(super) fn prepass<'s>(
     let not = markers.contains(":not(");
     let events = SVG_EVENTS.iter().any(|e| markers.contains(e));
     let foreign_attrs = markers.contains("xmlns:") && has_foreign_attributes(xml);
-    let attribute_selectors =
-        xml.descendants().filter(|n| n.is_element() && n.tag_name().name() == "style").filter_map(|n| n.text()).any(|text| text.contains('['));
+    let attribute_selectors = has_attribute_selectors(xml);
     let ellipses = !attribute_selectors && ["<circle", ":circle", "<ellipse", ":ellipse"].iter().any(|t| markers.contains(t));
     if !css_transform
         && !not
@@ -245,7 +244,7 @@ pub(super) fn prepass<'s>(
         }
     }
     if markers.contains(crate::export::MIXES) {
-        found.mixing = elements().filter(|g| g.has_attribute(crate::export::MIXES)).map(|g| edits.id(svg, g)).collect();
+        found.mixing = mixing(svg, xml, &mut edits);
     }
     if foreign_attrs {
         for e in elements().filter(|e| OBJECT_ELEMENTS.contains(&e.tag_name().name())) {
@@ -315,6 +314,31 @@ pub(super) fn prepass<'s>(
         id_styles::preserve_matches(svg, xml, &mut edits, &mut found.warnings)?;
     }
     Ok((edits.apply(svg), found))
+}
+
+/// Do the style sheets have an attribute selector, which an id made up may match?
+fn has_attribute_selectors(xml: &roxmltree::Document) -> bool {
+    xml.descendants().filter(|n| n.is_element() && n.tag_name().name() == "style").filter_map(|n| n.text()).any(|text| text.contains('['))
+}
+
+/// The ids of the groups export marked as not isolated ([`MIXES`](crate::export::MIXES)), made up where
+/// they have none.
+fn mixing(svg: &str, xml: &roxmltree::Document, edits: &mut Edits) -> HashSet<String> {
+    let marked = xml.descendants().filter(|g| g.is_element() && g.has_attribute(crate::export::MIXES));
+    marked.map(|g| edits.id(svg, g)).collect()
+}
+
+/// [`mixing`] in an SVG image, `svg`, which has no prepass of its own: its style sheets keep matching what
+/// they matched without the made-up ids. `None` when that takes too much text.
+pub(super) fn mixing_in_image(svg: &str, xml: &roxmltree::Document, edits: &mut Edits) -> Option<HashSet<String>> {
+    if !svg.contains(crate::export::MIXES) {
+        return Some(HashSet::new());
+    }
+    let ids = mixing(svg, xml, edits);
+    if !edits.ids.is_empty() && has_attribute_selectors(xml) {
+        id_styles::preserve_matches(svg, xml, edits, &mut vec![]).ok()?;
+    }
+    Some(ids)
 }
 
 /// Is there a `transform` CSS declaration in `markers` (`transform` followed by `:`)?

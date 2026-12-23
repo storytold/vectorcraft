@@ -698,25 +698,32 @@ impl Importer {
     }
 
     /// Put `art` in layer `l` at `index` (at most its end) unclipped: a clipping mask on the layer
-    /// becomes a clip group in it, holding the art it clipped, and takes the layer's isolation. The layer's ruler guides stay last,
-    /// outside the clip group.
+    /// becomes a clip group in it, holding the art it clipped. So does the isolation of a layer whose art
+    /// blends, when `art` blends too (with the layers below) or goes under it. The layer's ruler guides stay last,
+    /// outside the group.
     pub(super) fn add_unclipped(&mut self, l: &mut Node, index: usize, art: Vec<Arc<Node>>) {
         if art.is_empty() {
             return;
         }
-        let isolate = l.isolate;
+        let blends = |art: &[Arc<Node>]| Node::children_blend(art, &mut |n| n.blends_through());
+        // With nothing that blends in the layer, its isolation changes nothing.
+        let isolate = std::mem::take(&mut l.isolate);
+        let limits = isolate && l.children().is_some_and(|own| blends(own));
+        // Under the layer's own art, `art` would be what that blends with.
+        let apart = limits && (index == 0 || blends(&art));
         if let NodeKind::Layer { children, clip, .. } = &mut l.kind
-            && (*clip || isolate)
+            && (*clip || apart)
         {
             let clip = std::mem::take(clip);
-            l.isolate = false;
-            let mut clipped = std::mem::take(children);
-            let guides = clipped.split_off(Node::guide_run_start(&clipped));
-            if let Some(mut group) = self.named("", NodeKind::Group { children: clipped, clip }) {
+            let mut own = std::mem::take(children);
+            let guides = own.split_off(Node::guide_run_start(&own));
+            if let Some(mut group) = self.named("", NodeKind::Group { children: own, clip }) {
                 group.isolate = isolate;
                 children.push(Arc::new(group));
             }
             children.extend(guides);
+        } else {
+            l.isolate = isolate && !blends(&art);
         }
         if let Some(ch) = l.children_mut() {
             let i = index.min(Node::guide_run_start(ch));
@@ -1043,11 +1050,13 @@ impl Importer {
             std::mem::take(&mut self.non_scaling),
             std::mem::take(&mut self.data),
             std::mem::take(&mut self.events),
+            std::mem::take(&mut self.foreign),
             std::mem::take(&mut self.ellipses),
             std::mem::take(&mut self.mixing),
             std::mem::take(&mut self.clip_paths),
             std::mem::take(&mut self.filter_sources),
         );
+        super::files::Groups { mixing: self.mixing, clip_paths: self.clip_paths } = self.files.groups(tree);
         let art = self.group_node(tree.root(), acc, true);
         (
             self.links,
@@ -1057,6 +1066,7 @@ impl Importer {
             self.non_scaling,
             self.data,
             self.events,
+            self.foreign,
             self.ellipses,
             self.mixing,
             self.clip_paths,

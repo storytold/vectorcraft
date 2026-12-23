@@ -1670,7 +1670,8 @@ impl Writer<'_> {
                             self.line("</g>");
                         }
                     }
-                    let mixes = self.mixes(n);
+                    // The group around it is what isolates: the art still blends with the paint in there.
+                    let mixes = if n.blends_through() && !self.tiny() { MIXES_ATTR } else { "" };
                     self.line(&format!("<g clip-path=\"url(#{cid})\"{mixes}>"));
                 } else {
                     self.line(&format!("<g{id} clip-path=\"url(#{cid})\"{a}>"));

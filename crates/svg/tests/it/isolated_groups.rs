@@ -1,10 +1,10 @@
 //! Blend modes inside groups that SVG isolates (#14047). The colors expected are those Chromium
 //! draws for the same SVGs.
 
-use craft_geom::{Rect, shapes};
+use craft_geom::{Point, Rect, shapes};
 use std::sync::Arc;
 use vectorcraft_color::{BlendMode, Color, Paint};
-use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, Node, NodeKind, OpacityMask};
+use vectorcraft_doc::{Appearance, AppearanceItem, CharStyle, Document, Effect, Node, NodeKind, OpacityMask, TextKind, TextObject};
 use vectorcraft_svg::{ExportOptions, base64_encode, export, import};
 use vectorcraft_testkit::raster::{assert_similar, render_artboard};
 
@@ -78,6 +78,24 @@ fn an_svg_image_is_isolated() {
     for body in viewports {
         assert!(mixes(&image(&svg(&body))), "{body}");
     }
+    // Its own clip paths do, whatever their ids, and groups our export marked don't.
+    let clipped = format!(r##"<clipPath id="clipPath7"><rect width="40" height="40"/></clipPath><g clip-path="url(#clipPath7)">{CYAN}</g>"##);
+    assert!(!mixes(&image(&svg(&clipped))));
+    for id in ["", r#"id="named""#] {
+        let marked = format!(r#"<g {id} opacity=".999" data-vc-blend-through="true">{CYAN}</g>"#);
+        assert!(mixes(&image(&svg(&marked))), "{id}");
+        // The marks and clip paths are those of each file.
+        assert!(mixes(&format!("{}{marked}", image(&svg("")))), "{id}");
+    }
+    let selected = format!(r#"<style>g:first-child, g[id]{{display:none}}</style><g opacity=".999" data-vc-blend-through="true">{CYAN}</g>"#);
+    assert!(mixes(&image(&svg(&selected))), "an id made up for the group matches no selector");
+    // Nor does it name an element of the SVG around the image.
+    let rect = r#"<rect width="9" height="9" p:pen="2" xmlns:p="urn:plotter"/>"#;
+    let marked = format!(r#"<g opacity=".5" data-vc-blend-through="true">{CYAN}{CYAN}</g>"#);
+    let doc = import(&svg(&format!("{rect}{}", image(&svg(&marked))))).unwrap();
+    let mut pens = 0;
+    doc.walk(|n| pens += n.extras().attrs.as_ref().map_or(0, |a| a.foreign.len()));
+    assert_eq!(pens, 1);
 }
 
 /// A plain or moved group, and the viewport of an `<svg>` or a symbol, which cuts its art as a clip
@@ -160,7 +178,8 @@ fn groups_that_are_not_isolated_come_back_from_svg_as_they_were() {
             d.insert(Some(layer), usize::MAX, yellow.clone()).unwrap();
             d.insert(Some(layer), usize::MAX, group).unwrap();
             let svg = export(&d, &ExportOptions::default());
-            assert_eq!(svg.contains("data-vc-blend-through"), !isolate, "{name}: {svg}");
+            // Isolated or not, the art blends with the paint of the clipping path in the group.
+            assert_eq!(svg.contains("data-vc-blend-through"), !isolate || clipped == Some(true), "{name}: {svg}");
             assert_similar(&render_artboard(&import(&svg).unwrap()), &render_artboard(&d), 4.0, 0.01);
         }
     }
@@ -184,4 +203,57 @@ fn a_blended_fill_with_an_effect_comes_back_from_svg_as_it_was() {
     }
     let back = import(&export(&d, &ExportOptions::default())).unwrap();
     assert_similar(&render_artboard(&back), &render_artboard(&d), 4.0, 0.01);
+}
+
+/// Area type that clips, with a filled frame: the art blends with the frame's fill, which is written
+/// outside the clip.
+#[test]
+fn art_clipped_by_type_blends_with_its_filled_frame_after_svg() {
+    let full = Rect::new(0.0, 0.0, 120.0, 120.0);
+    for isolate in [false, true] {
+        let mut d = Document::new(120.0, 120.0);
+        let mut type_ = TextObject::point(Point::ZERO, "M", CharStyle { size: 40.0, ..Default::default() });
+        type_.kind = TextKind::Area { frame: shapes::rectangle(full) };
+        type_.type_path_paint = Some(Box::new(Appearance::basic(Paint::solid(Color::rgb8(255, 255, 0)), Paint::None, 0.0)));
+        for run in &mut type_.runs {
+            run.style.fill = Paint::None;
+        }
+        let type_ = Node::new(d.alloc_id(), NodeKind::Text(Box::new(type_)));
+        let mut cyan = Node::path(d.alloc_id(), shapes::rectangle(full), Appearance::basic(Paint::solid(Color::rgb8(0, 255, 255)), Paint::None, 0.0));
+        cyan.blend = BlendMode::Multiply;
+        let mut group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(type_), Arc::new(cyan)], clip: true });
+        group.isolate = isolate;
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), usize::MAX, group).unwrap();
+        let canvas = render_artboard(&d);
+        let green = |p: &[u8]| p[0] < 4 && p[1] > 250 && p[2] < 4;
+        assert!(canvas.rgba.chunks(4).any(green), "the art blends with the frame on the canvas");
+        assert_similar(&render_artboard(&import(&export(&d, &ExportOptions::default())).unwrap()), &canvas, 8.0, 0.02);
+    }
+}
+
+/// Loose type after an isolated layer joins it. The layer's own art is only put in a group when both
+/// blend, so that sublayers stay sublayers.
+#[test]
+fn type_after_an_isolated_layer_leaves_its_sublayers() {
+    let layers = |art: &str, text: &str| {
+        let sublayer = format!(r#"<g id="Sub" data-vc-layer="sublayer"><rect width="9" height="9"/>{art}</g>"#);
+        let text = format!(r#"<text y="30" style="mix-blend-mode:{text}">M</text>"#);
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><g id="A"><rect width="9" height="9"/></g><g id="B" style="isolation:isolate">{sublayer}</g>{text}</svg>"#
+        );
+        let doc = import(&svg).unwrap();
+        let mut sublayers = 0;
+        doc.layers[1].walk(&mut |n| sublayers += usize::from(n.is_layer() && n.name.as_deref() == Some("Sub")));
+        (doc.layers.len(), sublayers, doc.layers[1].isolate)
+    };
+    assert_eq!(layers("", "multiply"), (2, 1, false));
+    assert_eq!(layers(CYAN, "normal"), (2, 1, true));
+    // Here the layer's isolation has to go on a group.
+    assert_eq!(layers(CYAN, "multiply"), (2, 0, false));
+    // Type before the first layer goes under its art, which doesn't blend with it.
+    let text = r#"<text y="40" font-size="60" fill="yellow">MMM</text>"#;
+    let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40">{text}<g id="B" style="isolation:isolate">{CYAN}</g></svg>"#);
+    let drawn = render_artboard(&import(&svg).unwrap());
+    assert!(drawn.rgba.chunks(4).all(|p| p[2] > 250), "no green where the type is");
 }
