@@ -2402,7 +2402,8 @@ fn brush_strokes_look_no_farther_than_their_reach() {
         let (a, b) = (run_fx(&base, w, h, id, p.clone()), run_fx(&other, w, h, id, p.clone()));
         for (x, y) in (0..20).flat_map(|x| (0..h).map(move |y| (x, y))) {
             let (pa, pb) = (at(&a, w, x, y), at(&b, w, x, y));
-            assert!(pa.iter().zip(pb).all(|(u, v)| u.abs_diff(v) <= 2), "{id} {p}: ({x}, {y}) {pa:?} vs {pb:?}, reach {reach}");
+            let most = pa.iter().zip(pb).map(|(u, v)| u.abs_diff(v)).max();
+            assert!(most.is_some_and(|d| d <= 2), "{id} {p}: ({x}, {y}) {pa:?} vs {pb:?}, reach {reach}");
         }
     }
 }

@@ -408,7 +408,8 @@ fn odd_rasters_and_spaces_survive() {
         for p in [json!({}), most.clone()] {
             for s in &spaces {
                 let d = run_in(id, p.clone(), &src, w, s);
-                assert!(d.iter().zip(&src).all(|(a, b)| a[3] == b[3]), "{id} {p}");
+                let coverage = |px: &[[u8; 4]]| px.iter().map(|c| c[3]).collect::<Vec<u8>>();
+                assert_eq!(coverage(&d), coverage(&src), "{id} {p}");
             }
             assert_eq!(run(id, p.clone(), &[[0; 4]; 12], 4), [[0; 4]; 12], "{id} {p} on a clear raster");
             assert_eq!(run(id, p.clone(), &[[90, 60, 30, 255]], 1), [[90, 60, 30, 255]], "{id} {p} on one pixel");
