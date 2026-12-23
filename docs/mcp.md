@@ -14953,12 +14953,12 @@ edges aligned to the pixel grid only take other lengths or a connector is joined
 Window › Path Length shows the length in the document's unit. Committing a value scales the selection about the
 Transform panel's reference point. A press on the canvas commits a typed value first. The selection tools, Free
 Transform, Magic Wand and Eyedropper then act on what the canvas showed under the pointer before the resize.
-`object.setLength` leaves a path whose points are all picked selected as a whole object. A press that adds to the
-selection or takes from it (a Shift-click, a Shift-marquee, Magic Wand with Shift or Alt) first picks the points and
-segments again on the paths that lost them, and so does a click that sets or cancels the key object or key anchor. After
-any other press, those paths are selected as whole objects or as the press selects them. A refused value is reported in
-the status bar. The field is disabled, with the reason under it, while the selection has no length to set. The panel
-and the command are VectorCraft's own.
+When `object.setLength` scales a path whose points are all picked, it leaves the path selected as a whole object. A path
+that already has the length keeps its picked points. A press that adds to the selection or takes from it (a Shift-click,
+a Shift-marquee, Magic Wand with Shift or Alt) first picks the points and segments again on the paths that lost them,
+and so does a click that sets or cancels the key object or key anchor. After any other press, those paths are selected
+as whole objects or as the press selects them. A refused value is reported in the status bar. The field is disabled,
+with the reason under it, while the selection has no length to set. The panel and the command are VectorCraft's own.
 
 ```json
 {"name":"run_command","arguments":{"command":"object.setLength","params":{"length":500,"origin":[100,100]}}}

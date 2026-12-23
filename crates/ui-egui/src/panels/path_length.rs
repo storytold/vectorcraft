@@ -130,6 +130,7 @@ mod tests {
     use egui::{Key, Modifiers};
     use vectorcraft_doc::{NodeId, NodeKind, TextObject};
     use vectorcraft_engine::Session;
+    use vectorcraft_tools::blendwidget::{BlendControl, BlendWidget};
     use vectorcraft_tools::objects_on_path::Widgets;
     use vectorcraft_tools::text::{Port, port_centre};
     use vectorcraft_tools::{Cursor, Mods, Overlay};
@@ -543,17 +544,44 @@ mod tests {
         });
     }
 
+    /// A selected blend of two squares whose spine goes down to a smooth point at (200, 250), halfway along it.
+    fn blend(app: &mut VectorcraftApp) -> NodeId {
+        let keys = [90, 290].map(|x| made(app, "shape.rectangle", json!({"x": x, "y": 140, "width": 20, "height": 20})).0);
+        let blend = made(app, "object.blend.make", json!({"ids": keys, "steps": 1}));
+        app.run("object.blend.spine.addAnchor", json!({"id": blend.0, "x": 200, "y": 150})).unwrap();
+        app.run("object.blend.spine.moveAnchor", json!({"id": blend.0, "anchor": 1, "x": 200, "y": 250})).unwrap();
+        app.run("object.blend.spine.convertAnchor", json!({"id": blend.0, "anchor": 1, "to": "smooth", "x": 240, "y": 250})).unwrap();
+        app.run("select.set", json!({"ids": [blend.0]})).unwrap();
+        blend
+    }
+
+    /// The widgets beside the middle of the spine keep their distance from it on screen, so the length moves them with it.
+    #[test]
+    fn a_canvas_press_that_enters_a_length_drags_a_blends_own_widgets() {
+        fn widget(app: &VectorcraftApp, control: BlendControl) -> Point {
+            let st = app.session.active().unwrap();
+            let widgets = BlendWidget::of(&st.doc, &st.selection, app.view_info().zoom, Vec2::new(0.0, -1.0));
+            widgets.iter().find(|widget| widget.control == control).unwrap().at
+        }
+        let drag = |what, at: fn(&VectorcraftApp, NodeId) -> Point| Drag {
+            what,
+            tool: "selection",
+            build: blend,
+            click: None,
+            at,
+            by: Vec2::new(40.0, 0.0),
+            read: |app, id| {
+                let NodeKind::Blend { spec, .. } = &node(app, id).kind else { panic!("a blend") };
+                vec![spec.color_shift, spec.ease.ramp]
+            },
+            readout: true,
+        };
+        assert_the_press_takes_what_it_shows(&drag("the color shift widget", |app, _| widget(app, BlendControl::Appearance)));
+        assert_the_press_takes_what_it_shows(&drag("the easing widget", |app, _| widget(app, BlendControl::Easing)));
+    }
+
     #[test]
     fn a_canvas_press_that_enters_a_length_drags_a_point_and_a_handle_of_a_blend_spine() {
-        fn blend(app: &mut VectorcraftApp) -> NodeId {
-            let keys = [90, 290].map(|x| made(app, "shape.rectangle", json!({"x": x, "y": 140, "width": 20, "height": 20})).0);
-            let blend = made(app, "object.blend.make", json!({"ids": keys, "steps": 1}));
-            app.run("object.blend.spine.addAnchor", json!({"id": blend.0, "x": 200, "y": 150})).unwrap();
-            app.run("object.blend.spine.moveAnchor", json!({"id": blend.0, "anchor": 1, "x": 200, "y": 250})).unwrap();
-            app.run("object.blend.spine.convertAnchor", json!({"id": blend.0, "anchor": 1, "to": "smooth", "x": 240, "y": 250})).unwrap();
-            app.run("select.set", json!({"ids": [blend.0]})).unwrap();
-            blend
-        }
         fn spine(app: &VectorcraftApp, id: NodeId) -> PathData {
             let NodeKind::Blend { children, spec } = &node(app, id).kind else { panic!("a blend") };
             vectorcraft_doc::live::blend_spine(children, spec).unwrap().0

@@ -943,6 +943,35 @@ fn a_direction_handle_pressed_as_a_length_is_entered_moves_from_where_it_is_now(
     assert!((moved.x - 12.0).abs() < 1e-3 && (moved.y - 9.0).abs() < 1e-3, "{moved:?}");
 }
 
+/// With Cmd/Ctrl-Drag Scales Both Handles in Proportion on, a Cmd/Ctrl-drag of a handle pressed where it was shown
+/// scales the handle the resized path has: moved along its line by its own length, it doubles.
+#[test]
+fn a_direction_handle_scaled_as_a_length_is_entered_scales_from_where_it_is_now() {
+    let mut s = session();
+    s.prefs.cmd_drag_scales_handles = true;
+    let circle = id_of(&s.execute("shape.ellipse", &json!({"x": 100, "y": 100, "width": 100, "height": 100})).unwrap());
+    s.select(|_, sel| {
+        sel.anchors.insert(circle, (0..4).map(|anchor| (0, anchor)).collect());
+    })
+    .unwrap();
+    s.select_tool("directSelection", no_snapping()).unwrap();
+    let anchor = |s: &Session| s.doc().unwrap().doc.node(circle).unwrap().path_data().unwrap().subpaths[0].anchors[0];
+    let shown = anchor(&s).h_out;
+    scale_and_press(&mut s, shown);
+    let resized = anchor(&s);
+    let to = shown + (resized.h_out - resized.p);
+    let cmd = vectorcraft_tools::Mods { cmd: true, ..Default::default() };
+    for kind in [PointerKind::Drag, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(kind, to.x, to.y).with_mods(cmd), no_snapping()).unwrap();
+    }
+    let scaled = anchor(&s);
+    let doubled = [resized.p + (resized.h_in - resized.p) * 2.0, resized.p + (resized.h_out - resized.p) * 2.0];
+    assert!(
+        scaled.h_in.distance(doubled[0]) < 1e-3 && scaled.h_out.distance(doubled[1]) < 1e-3,
+        "both handles are twice as long as the resized path's: {scaled:?}, not {doubled:?}"
+    );
+}
+
 /// A click beside the box's edge, where nothing was drawn, clears the selection although the resized square lies there
 /// now.
 #[test]
