@@ -57,7 +57,7 @@ fn literal(file: &File, at: usize) -> Option<(String, usize)> {
 
 /// Whether `t` runs only when someone asks for it, on every target: `#[ignore]`, not a
 /// `cfg_attr` that ignores it on some.
-fn ignored(file: &File, t: &TestFn) -> bool {
+pub(super) fn ignored(file: &File, t: &TestFn) -> bool {
     words(&file.m, b"ignore", t.attr, t.fn_at)
         .into_iter()
         .any(|at| file.m[..at].trim_ascii_end().strip_suffix(b"[").is_some_and(|before| before.trim_ascii_end().ends_with(b"#")))
@@ -65,7 +65,7 @@ fn ignored(file: &File, t: &TestFn) -> bool {
 
 /// Whether `t` runs in a process of its own when it comes to `at`: it starts itself again there,
 /// and returns in the process it shares.
-fn isolated(file: &File, t: &TestFn, at: usize) -> bool {
+pub(super) fn isolated(file: &File, t: &TestFn, at: usize) -> bool {
     let m = &file.m;
     let any = |names: &[&str], (from, to): Span| names.iter().any(|name| !words(m, name.as_bytes(), from, to).is_empty());
     // A `return` of the block's own, in a block of the test's own, is on every path to `at`.
