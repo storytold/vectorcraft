@@ -1424,12 +1424,20 @@ fn a_groups_random_transform_scales_the_raster_effects_of_a_member_with_its_own_
 fn the_pieces_of_a_masks_own_effects_have_ids_of_their_own_in_export() {
     let mut mask_art = with_effect(square_at_100(), offset_10());
     mask_art.id = NodeId(4);
-    let g = with_effect(Node::group(NodeId(10), vec![Arc::new(masked_by(square_at_100(), mask_art, true))]), scaled(50.0));
+    // The layer of a new document has the id 1.
+    let mut member = square_at_100();
+    member.id = NodeId(3);
+    let g = with_effect(Node::group(NodeId(10), vec![Arc::new(masked_by(member, mask_art, true))]), scaled(50.0));
     let mut d = Document::new(800.0, 800.0);
     let layer = d.layers[0].id;
     d.insert(Some(layer), 0, g).unwrap();
+    d.fix_next_id();
     let baked = crate::bake_document(&d).unwrap();
-    let mask = &baked.node(NodeId(1)).unwrap().extras().mask.as_deref().unwrap().art;
+    let mut masked = vec![];
+    baked.walk(|n| masked.extend(n.extras().mask.is_some().then_some(n)));
+    let [masked] = masked.as_slice() else { panic!("one object has the mask, not {}", masked.len()) };
+    assert_eq!(masked.id, NodeId(3), "the member has the mask");
+    let mask = &masked.extras().mask.as_deref().unwrap().art;
     let mut ids = vec![];
     mask.walk(&mut |n| ids.push(n.id));
     assert!(ids.first() == Some(&NodeId(4)) && ids.len() > 1, "{ids:?}");
