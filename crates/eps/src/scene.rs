@@ -1487,7 +1487,7 @@ impl<'a> Scene<'a> {
                 && (s.midpoint - 0.5).abs() > 1e-3
             {
                 let half: Vec<f32> = inks[i].iter().zip(next).map(|(a, b)| (a + b) / 2.0).collect();
-                out.push((s.offset + (n.offset - s.offset) * s.midpoint, pick(&half)));
+                out.push((s.half_mix_offset(n), pick(&half)));
             }
         }
         Some((space, out))
@@ -2018,8 +2018,9 @@ impl<'a> Scene<'a> {
             return Some(());
         }
         let scale = self.doc.raster_effects_ppi / 72.0;
+        let shown = vectorcraft_doc::inks::shown_gradient_paint(self.doc, g);
         let sampled = |channels: &dyn Fn(&Color) -> [f32; 3]| {
-            vectorcraft_effects::contour::ContourRaster::new(g, path, rule == FillRule::EvenOdd, scale, true, channels).ok()
+            vectorcraft_effects::contour::ContourRaster::new(&shown, path, rule == FillRule::EvenOdd, scale, true, channels).ok()
         };
         // On a page that the output device separates, the samples are inks: cyan, magenta and
         // yellow here, black in a raster of its own.

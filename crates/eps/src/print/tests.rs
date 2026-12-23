@@ -1315,6 +1315,40 @@ fn a_black_contour_gradient_on_an_in_rip_page_is_an_image_in_black_ink() {
     }
 }
 
+/// Every ink of the image of a contour gradient between two spot inks, black included, is that of
+/// the two printed over each other; the inks mix evenly once both print in process colors.
+#[test]
+fn a_contour_gradient_between_two_spot_inks_on_an_in_rip_page_prints_them_over_each_other() {
+    let (ochre, moss) = ([0.0, 0.2, 0.8, 0.8], [1.0, 0.0, 1.0, 1.0]);
+    let color = |[c, m, y, k]: [f32; 4]| Color::cmyk(c, m, y, k);
+    let stop = |offset, name: &str, ink| GradientStop { swatch: Some(name.into()), ..GradientStop::new(offset, color(ink)) };
+    let paint = GradientPaint::new(Gradient::new(GradientKind::Contour, vec![stop(0.0, "Ochre", ochre), stop(1.0, "Moss", moss)]));
+    let rect = shapes::rectangle(Rect::new(20.0, 10.0, 180.0, 90.0));
+    let art = Node::path(NodeId(0), rect, Appearance::basic(Paint::Gradient(Box::new(paint)), Paint::None, 0.0));
+    let mut d = over(None, &[art]);
+    d.raster_effects_ppi = 144.0;
+    for (name, ink) in [("Ochre", ochre), ("Moss", moss)] {
+        d.swatches.push(Swatch { name: name.into(), paint: Paint::solid(color(ink)), global: true, spot: true });
+    }
+    for (mode, to_process) in
+        [(vectorcraft_doc::ColorMode::Cmyk, false), (vectorcraft_doc::ColorMode::Rgb, false), (vectorcraft_doc::ColorMode::Cmyk, true)]
+    {
+        d.color_mode = mode;
+        let pixels = cmyk_pixels(&in_rip(&d, serde_json::json!({"spotsToProcess": to_process}), Level::Three));
+        assert!(pixels.iter().any(|p| (100..=155).contains(&p[0])), "samples halfway between the inks");
+        for p in pixels {
+            // Only the second ink has cyan, all of it: its amount is the mix position.
+            let v = f32::from(p[0]) / 255.0;
+            let want = [0, 1, 2, 3].map(|i| {
+                let (a, b) = (ochre[i] * (1.0 - v), moss[i] * v);
+                let amount = if to_process { a + b } else { 1.0 - (1.0 - a) * (1.0 - b) };
+                (amount * 255.0).round() as u8
+            });
+            assert!(p.iter().zip(&want).all(|(p, w)| p.abs_diff(*w) <= 4), "{mode:?}, to process {to_process}: {p:?}, not {want:?}");
+        }
+    }
+}
+
 #[test]
 fn a_placed_dcs_image_on_an_in_rip_page_keeps_its_process_plates() {
     use vectorcraft_doc::separated::{InkPlate, Separated};
