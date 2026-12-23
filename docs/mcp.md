@@ -1554,7 +1554,7 @@ change nothing. They refuse a null `id` too, and an omitted `id` keeps the defau
 `path` keys of `appearance.transfer`, `appearance.copyFrom`, `layer.move`, the `livePaint.*` commands and
 `text.createInPath`) refuse a value that is not a non-negative integer with "`id` must be a whole number", naming the
 key, and report a key left out or null as missing. The optional `group` of `livePaint.fill` and `parent` of
-`text.create` are refused the same way when given; left out, they keep their defaults. In `node.move`,
+`text.create`, `symbol.place` and `file.place` are refused the same way when given; left out, they keep their defaults. In `node.move`,
 an omitted or null `parent` moves the node to the top level. `livePaint.info` reads `id` when
 `group` is left out or null, and reports a missing group only when both are left out. A command that needs a number
 (`x` of `shape.rectangle`, `pos` of `guide.add`, `index`, `x` and `y` of the `object.mesh.*` and
@@ -4996,13 +4996,19 @@ through `$`:
   layers it throws, since a document keeps at least one layer. Assigning a layer to `activeLayer` runs
   `layer.setCurrent`. A `Layer` (https://ai-scripting.docsforadobe.dev/jsobjref/Layer/) has `typename`, `name`,
   `visible`, `locked`, `printable`, `preview`, `dimPlacedImages`, `opacity` (0 to 100), `color`, `parent`,
-  `layers`, `pageItems`, `groupItems`, `compoundPathItems`, `pathItems`, `zOrderPosition`, `hasSelectedArtwork`,
+  `layers`, `pageItems`, `groupItems`, `compoundPathItems`, `pathItems`, `symbolItems`, `placedItems`,
+  `rasterItems`, `blendingMode`, `artworkKnockout`, `zOrderPosition`, `hasSelectedArtwork`,
   `isIsolated`, `move(relativeObject, insertionLocation?)`, `remove()` and `zOrder(method)`. Its properties run
-  `layer.setProps`, and `opacity` runs `object.setProps`. `opacity` reads rounded to 4 decimals; assigning the number it
+  `layer.setProps`, and `opacity`, `blendingMode` and `artworkKnockout` run `object.setProps`. `blendingMode` is a
+  `BlendModes` value, and `artworkKnockout` a `KnockoutState` value, `ENABLED`, `DISABLED` or `INHERITED`, which are
+  the three states of the Transparency panel's Knockout Group
+  (https://ai-scripting.docsforadobe.dev/jsobjref/scripting-constants/); any other value, `KnockoutState.Unknown`
+  included, throws a `TypeError` with nothing changed. `opacity` reads rounded to 4 decimals; assigning the number it
   reads, or one that stores as the same opacity, runs no command. `move` and `zOrder` run `node.move`; a layer goes into
   another layer, to the top level of the document, or directly above or below another layer. Every page item has
   `layer`, the layer it is in. A `GroupItem` (https://ai-scripting.docsforadobe.dev/jsobjref/GroupItem/) also has
-  `clipped`, `pageItems`, `groupItems`, `compoundPathItems` and `pathItems`, and a `CompoundPathItem`
+  `clipped`, `pageItems`, `groupItems`, `compoundPathItems`, `pathItems`, `symbolItems`, `placedItems` and
+  `rasterItems`, and a `CompoundPathItem`
   (https://ai-scripting.docsforadobe.dev/jsobjref/CompoundPathItem/) has `pathItems`. `groupItems`
   (https://ai-scripting.docsforadobe.dev/jsobjref/GroupItems/) and `compoundPathItems` have `length`, `[i]`,
   `index(key)`, `getByName(name)`, `add()` and `removeAll()`. `groupItems.add()` runs `object.newGroup`.
@@ -5017,11 +5023,17 @@ through `$`:
   properties run `artboard.setProps`, and `rulerOrigin` runs `document.setRulerOrigin`. One document always keeps
   one artboard.
   VectorCraft's own rules: `layers` lists layers top first, as the Layers panel shows them. A layer's or group's
-  `pageItems`, `groupItems` and `compoundPathItems`, and a compound path's `pathItems`, list the objects directly in
-  it, topmost first. The document's `groupItems` and `compoundPathItems` hold every group or compound path at any
-  depth, in the order of the document's `pageItems`. A layer's `pageItems` leave out its sublayers. A compound
-  path's `pathItems` are a `PathItems` collection: `add()` and its shape methods make the new path inside the
-  compound path.
+  `pageItems`, `groupItems`, `compoundPathItems`, `symbolItems`, `placedItems` and `rasterItems`, and a compound
+  path's `pathItems`, list the objects directly in it, topmost first. `add()` of a layer's or group's `symbolItems`
+  and `placedItems` puts the object on top of its contents (the `parent` of `symbol.place` and `file.place`) and leaves
+  the current layer as it was; a placed item goes in when its `file` is assigned, and a file with a clipping path goes
+  in as its clip group. A hidden or locked layer or group, one inside a hidden or locked one, and a Live
+  Paint group take none: `add()` throws, and so does assigning `file` when the layer or group was hidden, locked or
+  deleted since. A Shaper group, a compound shape, a dimension, a flare, an Objects on Path group and a plug-in's generated
+  art take none either, nor does a group inside one of them or inside a graph: the instance or image is refused. The document's
+  `groupItems` and `compoundPathItems` hold every group or compound path at any depth, in the order of the document's
+  `pageItems`. A layer's `pageItems` leave out its sublayers. A compound path's `pathItems` are a `PathItems`
+  collection: `add()` and its shape methods make the new path inside the compound path.
   Scoped collections support `toString()` and `String()`. For `Layers`, `GroupItems`, `CompoundPathItems` and
   `Artboards`, the conversion throws the same error as `typename` once the container is deleted or the document is
   closed. A layer's or artboard's `name` takes a number or a boolean as
@@ -5070,8 +5082,8 @@ through `$`:
   the list. Reading an index past the last artboard gives `undefined` from `artboards[i]` and throws `Not found` from
   `artboards.index(i)`. `layers.index(n)` and `artboards.index(n)` on a collection whose document or layer is stale
   throw its stale error for any number, a negative or fractional one included, before `Not found`. A layer that was deleted throws `Stale layer`, and an artboard that was deleted throws
-  `Stale artboard`. `Layer.blendingMode`, `artworkKnockout` and `sliced` and `GroupItems.createFromFile` throw an
-  error that says they are not available yet. `GroupItems.createFromFile` on a collection whose document, layer or
+  `Stale artboard`. `Layer.sliced` and `GroupItems.createFromFile` throw an error that says they are not available
+  yet. `GroupItems.createFromFile` on a collection whose document, layer or
   group was deleted throws `Stale page item` or `Stale document` first.
 - A document also has `showPerspectiveGrid()`, `hidePerspectiveGrid()`, `getPerspectiveActivePlane()`,
   `setActivePlane(gridPlane)` and `selectPerspectivePreset(gridType, presetName)`
@@ -5336,7 +5348,8 @@ through `$`:
   earlier exports' files are written. The warnings of each export go to the console after `Document.exportForScreens: `.
 - `Document.placedItems` (https://ai-scripting.docsforadobe.dev/jsobjref/PlacedItems/) lists the document's linked
   images and `Document.rasterItems` (https://ai-scripting.docsforadobe.dev/jsobjref/RasterItems/) its embedded ones,
-  topmost first as `pageItems` lists them, each with `length`, `[i]`, `index(key)`, `getByName(name)` and `removeAll()`. `placedItems.add()`
+  topmost first as `pageItems` lists them, each with `length`, `[i]`, `index(key)`, `getByName(name)` and `removeAll()`.
+  A layer and a group have both too, with the images directly in them. `placedItems.add()`
   gives a `PlacedItem` with no file; assigning a `File` to its `file` runs `file.place` with `link: true`, and every
   other member of it throws `PlacedItem.file is required` until then. A `PlacedItem`
   (https://ai-scripting.docsforadobe.dev/jsobjref/PlacedItem/) has `file`, `relink(file)` (`links.relink`), `embed()`
@@ -5650,7 +5663,8 @@ through `$`:
   `getByName(name)`; all but `brushes` have `removeAll()`. `swatches.add()` and `spots.add()` run `swatch.new`,
   `swatchGroups.add()` runs `swatch.newGroup`, `symbols.add(sourceArt, registrationPoint?)` runs `symbol.new` with
   `keepArt: true` (the default point is `SymbolRegistrationPoint.SYMBOLCENTERPOINT`), and `symbolItems.add(symbol)`
-  runs `symbol.place`. `swatches.getSelected()` throws that it is not available yet. A `Swatch` (https://ai-scripting.docsforadobe.dev/jsobjref/Swatch/)
+  runs `symbol.place`. A layer and a group have `symbolItems` too, with the instances directly in them.
+  `swatches.getSelected()` throws that it is not available yet. A `Swatch` (https://ai-scripting.docsforadobe.dev/jsobjref/Swatch/)
   has `name` and `color` (`swatch.edit`) and `remove()` (`swatch.delete`); the `color` of a spot swatch or of Registration reads as a
   `SpotColor` with its `spot` and a `tint` of 100, and a tint of a spot as that `spot` at its `tint`. A `Spot` (https://ai-scripting.docsforadobe.dev/jsobjref/Spot/) has
   `name`, `color`, `colorType`, `spotKind`, `getInternalColor()` and `remove()`. A `SwatchGroup`
@@ -16461,8 +16475,12 @@ Drawing modes (`view.drawMode`) apply
 too: in Draw Inside, `edit.paste`, `edit.pasteInPlace` and `edit.pasteOnAllArtboards` put the objects inside the
 object drawn into (its clip group, made on the first paste), whatever Paste Remembers Layers says; in Draw Behind,
 `edit.pasteInPlace` and `edit.pasteOnAllArtboards` put them just below the selection, and a placed symbol instance
-(`symbol.place`) goes just below the selection too. `edit.pasteInFront` and
-`edit.pasteInBack` ignore the drawing mode. When another document becomes current, Draw Inside turns into Draw Normal;
+(`symbol.place`) goes just below the selection too. `symbol.place` and `file.place` with `parent`, a shown, unlocked
+layer or group, put the instance or the file's art on top of that layer's or group's contents in every drawing mode; a
+Shaper group, a Live Paint group, a compound shape, an Image Trace object, a dimension, a flare, an Objects on
+Path group and a plug-in's generated art are refused, and so is a group inside one of them or inside a graph.
+`file.place` refuses `parent` with `replace` or `template`.
+`edit.pasteInFront` and `edit.pasteInBack` ignore the drawing mode. When another document becomes current, Draw Inside turns into Draw Normal;
 it comes back on the same object when that document is current again, unless a drawing mode was picked meanwhile or
 the object was deleted. Reverting the current document ends Draw Inside. Draw Behind stays on. In Draw Behind, an Alt-drag (Option-drag on macOS) of whole objects with
 the Selection or Direct Selection tool puts each copy directly below its own original, in the original's group or layer,

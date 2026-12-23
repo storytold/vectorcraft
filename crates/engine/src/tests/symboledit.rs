@@ -544,6 +544,28 @@ fn leaving_right_after_a_batch_that_edited_and_entered_keeps_its_edits() {
     assert!(close(bounds(&s, second), Rect::new(260.0, 180.0, 340.0, 220.0)), "{:?}", bounds(&s, second));
 }
 
+/// While a symbol is edited, `symbol.place` with `parent`, and a script's `symbolItems.add()` on
+/// another layer, put an instance of that symbol on the layer they name, and the symbol's art and
+/// the editing layer stay as they were.
+#[test]
+fn an_instance_goes_on_a_named_layer_while_its_symbol_is_edited() {
+    let (mut s, first, _) = two_instances();
+    let home = s.doc().unwrap().doc.layer_containing(first).unwrap();
+    run(&mut s, "layer.setProps", json!({"id": home.0, "name": "Home"}));
+    run(&mut s, "symbol.edit", json!({"id": first.0}));
+    let (symbols, art) = (format!("{:?}", s.doc().unwrap().doc.symbols), layer_art(&s));
+    let e = s.execute("symbol.place", &json!({"name": "Box"})).unwrap_err().to_string();
+    assert!(e.contains("can't hold an instance of itself"), "{e}");
+    let placed = id(&run(&mut s, "symbol.place", json!({"name": "Box", "parent": home.0})));
+    assert_eq!(s.doc().unwrap().doc.parent_of(placed), Some(home));
+    let script = "var d = app.activeDocument, L = d.layers.getByName('Home'), n = L.symbolItems.length, i = L.symbolItems.add(d.symbols[0]);\
+                  vc.log([L.symbolItems.length - n, L.pageItems[0] === i]);";
+    let out = run(&mut s, "script.run", json!({"source": script, "name": "t.js"}));
+    assert_eq!(out["log"], json!([[1, true]]));
+    // `layer_art` reads the editing layer, so the symbol is still being edited.
+    assert_eq!((format!("{:?}", s.doc().unwrap().doc.symbols), layer_art(&s)), (symbols, art));
+}
+
 #[test]
 fn redefining_the_symbol_being_edited_leaves_symbol_editing_mode_in_the_same_step() {
     let (mut s, first, second) = two_instances();

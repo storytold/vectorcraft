@@ -534,6 +534,136 @@ fn symbols_add_keeps_the_source_and_instances_follow_their_symbol() {
     assert_eq!(out, vec![json!(0), json!("Stale Symbol")]);
 }
 
+/// The `symbolItems` of a layer and of a group list the instances directly in them, topmost first,
+/// and `add()` puts an instance on top of the contents without changing the current layer.
+#[test]
+fn a_layers_and_a_groups_symbol_items_are_the_instances_directly_in_them() {
+    let (mut s, _) = doc();
+    let out = log(
+        &mut s,
+        "var d = app.activeDocument, sym = d.symbols.add(d.pageItems[0]), L = d.layers[0], g = L.groupItems.add();\
+         var top = d.layers.add(); top.name = 'Top';\
+         var one = L.symbolItems.add(sym); one.name = 'one'; var two = L.symbolItems.add(sym); two.name = 'two';\
+         var inner = g.symbolItems.add(sym); inner.name = 'one';\
+         vc.log([L.symbolItems.length, g.symbolItems.length, top.symbolItems.length, d.symbolItems.length]);\
+         vc.log([L.pageItems[0].name, L.pageItems[1].name, inner.parent.typename, d.activeLayer.name]);\
+         vc.log([L.symbolItems.typename, L.symbolItems.parent.typename, g.symbolItems.parent.typename]);\
+         var S = L.symbolItems;\
+         vc.log([S[0] === two, S[1] === one, S[2] === undefined, S.index(1) === one, S.getByName('one') === one, S['one'] === one,\
+                 'three' in S, g.symbolItems.getByName('one') === inner]);\
+         S.removeAll(); vc.log([L.symbolItems.length, g.symbolItems.length, d.symbolItems.length, L.pageItems.length]);",
+    );
+    assert_eq!(out[0], json!([2, 1, 0, 3]));
+    assert_eq!(out[1], json!(["two", "one", "GroupItem", "Top"]));
+    assert_eq!(out[2], json!(["SymbolItems", "Layer", "GroupItem"]));
+    assert_eq!(out[3], json!([true, true, true, true, true, true, false, true]));
+    // `removeAll()` leaves the group with its instance and the rectangle.
+    assert_eq!(out[4], json!([0, 1, 1, 2]));
+}
+
+/// `add()` on a group's `symbolItems` is one undo step and keeps the selection.
+#[test]
+fn a_groups_symbol_items_add_is_one_undo_step() {
+    let (mut s, a) = doc();
+    log(&mut s, "var d = app.activeDocument; d.symbols.add(d.pageItems[0]); d.layers[0].groupItems.add().name = 'G'; d.layers.add();");
+    s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    let (before, steps) = (resources(&s), undo_steps(&s));
+    let out = log(
+        &mut s,
+        "var d = app.activeDocument, g = d.groupItems[0]; g.symbolItems.add(d.symbols[0]); vc.log(g.symbolItems.length); vc.log(d.selection.length);",
+    );
+    assert_eq!(out, [json!(1), json!(1)]);
+    assert_eq!(s.active().unwrap().selection.objects, [a]);
+    assert_eq!(undo_steps(&s), steps + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(resources(&s), before);
+}
+
+/// A locked or hidden layer, a group in one, a Live Paint group, a deleted group and a symbol of
+/// another document make no instance, and the document stays as it was.
+#[test]
+fn symbol_items_of_a_layer_or_group_that_takes_no_art_make_nothing() {
+    let (mut s, _) = doc();
+    log(&mut s, "var d = app.activeDocument; d.symbols.add(d.pageItems[0]); d.layers[0].groupItems.add().name = 'G';");
+    let lid = s.active().unwrap().doc.layers[0].id;
+    let add = "var d = app.activeDocument, sym = d.symbols[0], m = [];\
+               try { d.layers[0].symbolItems.add(sym); } catch (e) { m.push(e.message); }\
+               try { d.groupItems.getByName('G').symbolItems.add(sym); } catch (e) { m.push(e.message); }\
+               vc.log(m); vc.log(d.symbolItems.length);";
+    let says = "the layer or group is hidden or locked";
+    for (refused, allowed) in [(json!({"locked": true}), json!({"locked": false})), (json!({"visible": false}), json!({"visible": true}))] {
+        let with_id = |v: &Value| {
+            let mut v = v.clone();
+            v["id"] = json!(lid.0);
+            v
+        };
+        s.execute("layer.setProps", &with_id(&refused)).unwrap();
+        let before = resources(&s);
+        assert_eq!(log(&mut s, add), [json!([says, says]), json!(0)], "{refused}");
+        assert_eq!(resources(&s), before, "{refused}");
+        s.execute("layer.setProps", &with_id(&allowed)).unwrap();
+    }
+    let gone = "var d = app.activeDocument, g = d.groupItems.getByName('G'), S = g.symbolItems, m = []; g.remove();\
+                try { S.length; } catch (e) { m.push(e.message); } try { S.typename; } catch (e) { m.push(e.message); }\
+                try { S.add(d.symbols[0]); } catch (e) { m.push(e.message); } vc.log(m); vc.log(d.symbolItems.length);";
+    assert_eq!(log(&mut s, gone), [json!(["Stale page item", "Stale page item", "Stale page item"]), json!(0)]);
+    let (x, y) = (rect(&mut s, 100.0, 100.0, 50.0, 50.0), rect(&mut s, 120.0, 120.0, 50.0, 50.0));
+    s.execute("select.set", &json!({"ids": [x.0, y.0]})).unwrap();
+    s.execute("livePaint.make", &json!({})).unwrap();
+    let before = resources(&s);
+    let e = failure(&mut s, "var d = app.activeDocument; d.groupItems[0].symbolItems.add(d.symbols[0]);");
+    assert!(e.contains("Live Paint group"), "{e}");
+    assert_eq!(resources(&s), before);
+    // `symbol.place` refuses as its `parent` a group that makes its art from a source of its own,
+    // and a group inside one.
+    let paint = s.active().unwrap().doc.layers[0].children().unwrap().last().unwrap().id.0;
+    let (a, b) = (rect(&mut s, 200.0, 20.0, 30.0, 40.0), rect(&mut s, 220.0, 20.0, 30.0, 40.0));
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    let shaper = s.execute("shaper.scribble", &json!({"points": [[215, 40], [240, 40]]})).unwrap()["id"].as_u64().unwrap();
+    let (a, b) = (rect(&mut s, 300.0, 20.0, 30.0, 40.0), rect(&mut s, 320.0, 20.0, 30.0, 40.0));
+    s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    let member = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [member, b.0]})).unwrap();
+    let shape = s.execute("object.compoundShape.make", &json!({})).unwrap()["id"].as_u64().unwrap();
+    let graph = json!({"type": "column", "x": 100, "y": 200, "width": 300, "height": 200, "csv": ",2024\nQ1,3\nQ2,5"});
+    let graph = NodeId(s.execute("graph.create", &graph).unwrap()["id"].as_u64().unwrap());
+    let art = s.active().unwrap().doc.node(graph).unwrap().children().unwrap();
+    let series = art.iter().find(|n| matches!(n.kind, NodeKind::Group { .. })).unwrap().id.0;
+    let dimension = s.execute("dimension.create", &json!({"a": [20, 250], "b": [120, 250]})).unwrap()["id"].as_u64().unwrap();
+    let flare = s.execute("shape.flare", &json!({"cx": 60, "cy": 220, "diameter": 20})).unwrap()["id"].as_u64().unwrap();
+    let (path, bead) = (rect(&mut s, 20.0, 150.0, 60.0, 40.0), rect(&mut s, 150.0, 150.0, 8.0, 8.0));
+    let beads = s.execute("object.objectsOnPath.attach", &json!({"path": path.0, "ids": [bead.0]})).unwrap()["id"].as_u64().unwrap();
+    let layer = s.active().unwrap().doc.layers[0].id;
+    let generated = s.execute("object.newGroup", &json!({"parent": layer.0})).unwrap()["id"].as_u64().unwrap();
+    s.edit("Generated Art", |d, _| {
+        let settings = vectorcraft_doc::generated::GeneratedArt::new("test.plugin", "Test", serde_json::Map::new());
+        d.node_mut(NodeId(generated)).unwrap().extras_mut().generated = Some(Box::new(settings));
+        Ok(())
+    })
+    .unwrap();
+    let before = resources(&s);
+    for (parent, says) in [
+        (dimension, "is a dimension"),
+        (flare, "is a flare"),
+        (beads, "is an Objects on Path group"),
+        (generated, "is a plug-in's generated art"),
+        (paint, "is a Live Paint group"),
+        (shaper, "is a Shaper group"),
+        (shape, "is a compound shape"),
+        (member, "is inside a compound shape"),
+        (series, "is inside a graph"),
+    ] {
+        let e = s.execute("symbol.place", &json!({"parent": parent})).unwrap_err().to_string();
+        assert!(e.contains(says), "{says}: {e}");
+        assert_eq!(resources(&s), before, "{says}");
+    }
+    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    let before = resources(&s);
+    let e = failure(&mut s, "app.documents[0].layers[0].symbolItems.add(app.documents[1].symbols[0]);");
+    assert!(e.contains("Cross-document"), "{e}");
+    assert_eq!(resources(&s), before);
+}
+
 #[test]
 fn resources_refuse_objects_of_another_document() {
     let (mut s, _) = doc();

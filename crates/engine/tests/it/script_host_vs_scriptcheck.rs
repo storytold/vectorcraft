@@ -105,7 +105,7 @@ const INSIDE: &[(&str, &str)] = &[
         "activeDocument activeDocument= app Application Artboard Artboards BlendModes Brush Brushes ColorModel CompoundPathItem \
          CompoundPathItems CoordinateSystem Document DocumentArtboardLayout DocumentColorSpace DocumentPreset DocumentPresetType \
          DocumentPreviewMode DocumentRasterResolution DocumentTransparencyGrid documents Documents ElementPlacement \
-         GraphicStyle GraphicStyles GroupItem GroupItems Layer Layers PageItem PageItems PathItem PathItems PathPoint \
+         GraphicStyle GraphicStyles GroupItem GroupItems KnockoutState Layer Layers PageItem PageItems PathItem PathItems PathPoint \
          PathPointSelection PathPoints PerspectiveGridPlaneType PerspectiveGridType PlacedItem PlacedItems PluginItem PointType \
          PolarityValues Preferences RasterItem RasterItems RulerUnits ScreenMode selection selection= Spot SpotColorKind Spots \
          StrokeCap StrokeJoin Swatch SwatchGroup SwatchGroups Swatches Symbol SymbolItem SymbolItems SymbolRegistrationPoint \
@@ -160,8 +160,8 @@ const INSIDE: &[(&str, &str)] = &[
         "Layer.prototype.",
         "artworkKnockout artworkKnockout= blendingMode blendingMode= color color= compoundPathItems constructor \
          dimPlacedImages dimPlacedImages= groupItems hasSelectedArtwork hasSelectedArtwork= isIsolated layers locked \
-         locked= move name name= opacity opacity= pageItems parent pathItems placedItems placedItems= preview \
-         preview= printable printable= rasterItems rasterItems= remove sliced sliced= symbolItems symbolItems= textFrames \
+         locked= move name name= opacity opacity= pageItems parent pathItems placedItems preview \
+         preview= printable printable= rasterItems remove sliced sliced= symbolItems textFrames \
          toString typename visible visible= zOrder zOrderPosition",
     ),
     ("Layers.", "prototype"),
@@ -169,8 +169,8 @@ const INSIDE: &[(&str, &str)] = &[
     ("GroupItem.", "prototype"),
     (
         "GroupItem.prototype.",
-        "clipped clipped= compoundPathItems constructor groupItems pageItems pathItems placedItems placedItems= \
-         rasterItems rasterItems= symbolItems symbolItems= textFrames",
+        "clipped clipped= compoundPathItems constructor groupItems pageItems pathItems placedItems rasterItems \
+         symbolItems textFrames",
     ),
     ("GroupItems.", "prototype"),
     ("GroupItems.prototype.", "add constructor createFromFile createFromFile= getByName index length parent removeAll toString typename"),
@@ -305,6 +305,7 @@ const INSIDE: &[(&str, &str)] = &[
          TransparencyGridNone TransparencyGridOrange TransparencyGridPurple TransparencyGridRed",
     ),
     ("ElementPlacement.", "INSIDE PLACEAFTER PLACEATBEGINNING PLACEATEND PLACEBEFORE"),
+    ("KnockoutState.", "DISABLED ENABLED INHERITED Unknown"),
     ("PathPointSelection.", "ANCHORPOINT LEFTDIRECTION LEFTRIGHTPOINT NOSELECTION RIGHTDIRECTION"),
     ("PerspectiveGridPlaneType.", "GRIDFLOORPLANETYPE GRIDLEFTPLANETYPE GRIDRIGHTPLANETYPE INVALIDGRIDPLANETYPE"),
     ("PerspectiveGridType.", "InvalidPerspectiveGridType OnePointPerspectiveGridType ThreePointPerspectiveGridType TwoPointPerspectiveGridType"),
