@@ -125,6 +125,9 @@ rustix = { workspace = true, features = ["std", "process", "fs"] }
 # (walkdir), so this adds no new crate.
 [target.'cfg(windows)'.dependencies]
 same-file = "1.0.6"
+# How many names a file has (`cmd::plugin_files`). Already in Cargo.lock (same-file), so this adds
+# no new crate.
+winapi-util = "0.1.11"
 # Credential Manager, the system key store of grant_keys.rs on Windows (see keyring-core below).
 windows-native-keyring-store = "1.1"
 

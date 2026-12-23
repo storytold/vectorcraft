@@ -155,6 +155,20 @@
 //!   the process it shares with the crate's other tests ([`shared_process`]).
 //! - `document-date`: a comparison of two whole documents that `file.new` dates from the clock, which
 //!   differ when a second passes between them ([`document_date`]).
+//! - `value-skip`: a return with only a comment to explain it, when a value the test computed does
+//!   not fit ([`value_skip`]).
+//! - `fitted-bounds`: an exact comparison of the bounds of art that a projection or a curve fit made
+//!   with a rectangle of numbers ([`fitted_bounds`]).
+//! - `cache-key`: two tests of a file that put a placed file in the process's cache under one key
+//!   ([`cache_key`]).
+//! - `session-fonts`: a test about composite fonts that lays out type of two sessions without
+//!   lending the fonts of each document ([`session_fonts`]).
+//! - `set-compare`: an `assert_eq!` of a list collected into a set with another set the test builds,
+//!   which passes when an item is there twice ([`set_compare`]).
+//! - `silent-font-skip`: a test that returns when a font is missing without printing or asserting
+//!   anything ([`font_skip`]).
+//! - `dialog-before-panel`: a dialog opened on an app before the app goes into the panel fixture,
+//!   whose window does not hold it ([`panel_dialog`]).
 //!
 //! Test code is a test file (`tests.rs`, `tests_*.rs`, `*_tests.rs`, a file in a `tests` or
 //! `benches` folder, `crates/testkit`), an item under `#[cfg(test)]` or `#[cfg(all(test, …))]`,
@@ -183,15 +197,23 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+mod cache_key;
 mod clock_step;
 mod deep_stack;
 mod default_swatch;
 mod document_date;
+mod fitted_bounds;
+mod flow;
+mod font_skip;
 mod link_time;
 mod os_paths;
+mod panel_dialog;
 mod path_word;
 mod reach;
+mod session_fonts;
+mod set_compare;
 mod shared_process;
+mod value_skip;
 
 /// Test files that read Rust source on purpose: they audit the source tree.
 pub const SOURCE_AUDITS: &[&str] = &[
@@ -268,10 +290,17 @@ pub enum Rule {
     SharedFolder,
     SharedColor,
     DocumentDate,
+    ValueSkip,
+    FittedBounds,
+    CacheKey,
+    SessionFonts,
+    SetCompare,
+    SilentFontSkip,
+    DialogBeforePanel,
 }
 
 impl Rule {
-    pub const ALL: [Rule; 29] = [
+    pub const ALL: [Rule; 36] = [
         Rule::AllUnguarded,
         Rule::OnlyWeak,
         Rule::SelfCompare,
@@ -301,6 +330,13 @@ impl Rule {
         Rule::SharedFolder,
         Rule::SharedColor,
         Rule::DocumentDate,
+        Rule::ValueSkip,
+        Rule::FittedBounds,
+        Rule::CacheKey,
+        Rule::SessionFonts,
+        Rule::SetCompare,
+        Rule::SilentFontSkip,
+        Rule::DialogBeforePanel,
     ];
 
     pub fn id(self) -> &'static str {
@@ -334,6 +370,13 @@ impl Rule {
             Rule::SharedFolder => "shared-folder",
             Rule::SharedColor => "shared-color",
             Rule::DocumentDate => "document-date",
+            Rule::ValueSkip => "value-skip",
+            Rule::FittedBounds => "fitted-bounds",
+            Rule::CacheKey => "cache-key",
+            Rule::SessionFonts => "session-fonts",
+            Rule::SetCompare => "set-compare",
+            Rule::SilentFontSkip => "silent-font-skip",
+            Rule::DialogBeforePanel => "dialog-before-panel",
         }
     }
 
@@ -387,6 +430,25 @@ impl Rule {
             }
             Rule::DocumentDate => {
                 "pass `\"created\": null` (or one number for both) to `file.new` where the test makes the documents: without it each document takes the current second"
+            }
+            Rule::ValueSkip => {
+                "build the input so that the value is always there and `expect` it, or print `SKIPPED: …` before the return, which `cargo test -- --nocapture` shows: a comment is in no log"
+            }
+            Rule::FittedBounds => {
+                "assert that each edge is within a small distance (1e-9) of its number: a projection and a curve fit round in the last bits"
+            }
+            Rule::CacheKey => {
+                "give each test a key of its own: the cache of placed files is the whole process's, and `cargo test` runs the tests of a crate in one"
+            }
+            Rule::SessionFonts => {
+                "hold `FontDb::global().lend_document_composite_fonts(&doc.composite_fonts)` while the type of a document is laid out: the font database keeps those of the session before"
+            }
+            Rule::SetCompare => "compare a sorted `Vec` on each side, or assert the length of the list too",
+            Rule::SilentFontSkip => {
+                "use a bundled font and require it, or print `SKIPPED: …` before the return, after an assertion that `CRAFT_FONTS_REQUIRED` is not 1 when craft-fonts supplies the font"
+            }
+            Rule::DialogBeforePanel => {
+                "make the panel first, open the dialog through `&mut panel.app()`, then draw a frame: the panel gives the app a window of its own"
             }
         }
     }
@@ -2662,7 +2724,17 @@ struct File<'a> {
     cfgs: Vec<CfgSpan>,
 }
 
-impl File<'_> {
+impl<'a> File<'a> {
+    fn new(path: &'a str, src: &'a str) -> File<'a> {
+        let m = mask(src);
+        let depths = brace_depths(&m);
+        let tests = tests_in(&m);
+        let regions = test_regions(path, &m, &tests);
+        let exec = executed(&m, &tests);
+        let cfgs = cfg_spans(&m, src.as_bytes());
+        File { path, src: src.as_bytes(), m, depths, exec, lines: Lines::new(src), tests, regions, cfgs }
+    }
+
     fn hit(&self, at: usize, rule: Rule, test: &str, note: String) -> Hit {
         let line = self.lines.of(at);
         Hit { path: self.path.to_owned(), line, rule, test: test.to_owned(), note, first: line, last: line, gates: vec![], report_only: false }
@@ -2694,13 +2766,7 @@ impl File<'_> {
 
 /// Every hit in one file, exemptions applied.
 pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
-    let m = mask(src);
-    let depths = brace_depths(&m);
-    let tests = tests_in(&m);
-    let regions = test_regions(path, &m, &tests);
-    let exec = executed(&m, &tests);
-    let cfgs = cfg_spans(&m, src.as_bytes());
-    let file = File { path, src: src.as_bytes(), m, depths, exec, lines: Lines::new(src), tests, regions, cfgs };
+    let file = File::new(path, src);
     let mut hits: Vec<Hit> = file.tests.iter().flat_map(|t| test_hits(&file, t, ctx)).collect();
     hits.extend(ignore_hits(&file));
     hits.extend(sleep_hits(&file));
@@ -2716,6 +2782,13 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(default_swatch::hits(&file));
     hits.extend(shared_process::hits(&file, inherited_cfgs));
     hits.extend(document_date::hits(&file));
+    hits.extend(value_skip::hits(&file));
+    hits.extend(fitted_bounds::hits(&file));
+    hits.extend(cache_key::hits(&file));
+    hits.extend(session_fonts::hits(&file));
+    hits.extend(set_compare::hits(&file));
+    hits.extend(font_skip::hits(&file));
+    hits.extend(panel_dialog::hits(&file));
     let allows = allows(src, &file.m);
     hits.retain(|h| {
         let first = if h.rule == Rule::AllUnguarded { h.line } else { h.first };
@@ -7936,23 +8009,42 @@ fn opens_closure_or_fn(m: &[u8], open: usize, brace: usize) -> bool {
 /// why it returns; or its guard skips for a resource, a platform or a child process.
 fn skip_guard(file: &File, open: usize, at: usize, end: usize) -> bool {
     let m = &file.m;
-    let block = m[open..at].iter().rposition(|&c| c == b'{').map_or(open, |p| p + open);
-    let stmt = m[open..block].iter().rposition(|&c| c == b';' || c == b'}').map_or(open, |p| p + open);
+    let stmt = guard_statement(m, open, at);
     let line_end = find(m, b"\n", end).unwrap_or(m.len());
+    let commented = (stmt..line_end).any(|i| file.src[i..].starts_with(b"//") && m[i] == b' ');
+    commented || uncommented_skip(file, file.src, open, at, end)
+}
+
+/// Where the statement whose block ends with the return at `at` starts.
+fn guard_statement(m: &[u8], open: usize, at: usize) -> usize {
+    let block = m[open..at].iter().rposition(|&c| c == b'{').map_or(open, |p| p + open);
+    m[open..block].iter().rposition(|&c| c == b';' || c == b'}').map_or(open, |p| p + open)
+}
+
+/// [`skip_guard`] without its comments: the block asserts or prints first, or the guard skips for a
+/// resource, a platform or a child process. The names of those are read in `src`: the source, or the
+/// source without its comments.
+fn uncommented_skip(file: &File, src: &[u8], open: usize, at: usize, end: usize) -> bool {
+    let m = &file.m;
+    let block = m[open..at].iter().rposition(|&c| c == b'{').map_or(open, |p| p + open);
+    let stmt = guard_statement(m, open, at);
     let asserted = macro_calls(m, block, at).iter().any(|c| is_assert_macro(&c.name));
     let printed = macro_calls(m, stmt, at).iter().any(|c| c.name.ends_with("print") || c.name.ends_with("println"));
-    let commented = (stmt..line_end).any(|i| file.src[i..].starts_with(b"//") && m[i] == b' ');
-    if asserted || printed || commented {
-        return true;
-    }
-    let guard = norm(&file.src[stmt..end]);
+    let wide = &src[stmt.saturating_sub(250).max(open)..end];
+    asserted
+        || printed
+        || names_resource(&src[stmt..end])
+        || ["in_own_process", "OWN_PROCESS", "_TEST_CHILD", "current_exe()"].iter().any(|g| contains(wide, g.as_bytes()))
+        || !words(wide, b"CHILD", 0, wide.len()).is_empty()
+}
+
+/// Whether the code asks for a resource that can be missing, the platform or a child process.
+fn names_resource(code: &[u8]) -> bool {
+    let guard = norm(code);
     let lower = guard.to_ascii_lowercase();
-    let wide = &file.src[stmt.saturating_sub(250).max(open)..end];
     SKIP_GUARDS.iter().any(|g| guard.contains(g))
         || SKIP_GUARDS_ANY_CASE.iter().any(|g| lower.contains(g))
         || (lower.contains("fs::write(") && lower.contains(".is_err()"))
-        || ["in_own_process", "OWN_PROCESS", "_TEST_CHILD", "current_exe()"].iter().any(|g| contains(wide, g.as_bytes()))
-        || !words(wide, b"CHILD", 0, wide.len()).is_empty()
 }
 
 fn env_gates(v: &View, ctx: &Ctx) -> Vec<Hit> {
