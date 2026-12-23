@@ -841,20 +841,29 @@ impl ScaledSample {
         ScaledSample(Mutex::new(Vec::new()))
     }
 
-    /// The picture at `w` by `h` pixels, RGBA. The size used longest ago is dropped.
+    /// The picture at `w` by `h` pixels, RGBA. The size used longest ago is dropped. The picture is scaled outside the
+    /// lock, so the preview does not wait for a thumbnail job; two jobs that miss together both scale it.
     fn at(&self, w: usize, h: usize) -> Arc<[u8]> {
+        if let Some(pixels) = self.kept(w, h) {
+            return pixels;
+        }
+        let scaled = image::imageops::resize(sample(), w as u32, h as u32, image::imageops::FilterType::CatmullRom);
+        let pixels: Arc<[u8]> = Arc::from(scaled.into_raw());
         let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let entry = match kept.iter().position(|(size, _)| *size == (w, h)) {
-            Some(at) => kept.remove(at),
-            None => {
-                let scaled = image::imageops::resize(sample(), w as u32, h as u32, image::imageops::FilterType::CatmullRom);
-                ((w, h), Arc::from(scaled.into_raw()))
-            }
-        };
-        let pixels = Arc::clone(&entry.1);
-        kept.insert(0, entry);
+        kept.retain(|(size, _)| *size != (w, h));
+        kept.insert(0, ((w, h), Arc::clone(&pixels)));
         kept.truncate(Self::KEPT);
         pixels
+    }
+
+    /// The picture at `w` by `h` pixels if it is kept, which makes it the size used last.
+    fn kept(&self, w: usize, h: usize) -> Option<Arc<[u8]>> {
+        let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let at = kept.iter().position(|(size, _)| *size == (w, h))?;
+        let entry = kept.remove(at);
+        let pixels = Arc::clone(&entry.1);
+        kept.insert(0, entry);
+        Some(pixels)
     }
 }
 
@@ -1232,7 +1241,8 @@ mod tests {
         });
         let preview = super::PreviewSample::new(points, 2.0);
         assert!(points > 0.0 && picture.width() as usize >= preview.width, "{} {preview:?}", picture.width());
-        assert!(picture.pixels().all(|p| p[3] == 255), "the filters read the pixels as premultiplied");
+        let clear = picture.pixels().filter(|p| p[3] != 255).count();
+        assert_eq!(clear, 0, "the filters read the pixels as premultiplied");
     }
 
     /// Bytes that are not a picture, and a picture cut short, give the plain drawing in the same shape.
