@@ -10146,7 +10146,9 @@ fn appearances_the_reader_wouldnt_read_are_their_drawn_look() {
     let out = export_ai_editing(&doc, &opts()).unwrap();
     assert!(out.warnings.iter().any(|w| w == writer::EFFECTS), "{:?}", out.warnings);
     let p = String::from_utf8(out.program).unwrap();
-    assert!(!p.contains("%AI9_BeginArtStyles") && !p.lines().any(|l| l.starts_with("1 (")), "{p}");
+    // A gradient's own line starts with `1 (` too.
+    let styled = |l: &str| l.starts_with("1 (") && l.ends_with(" XW");
+    assert!(!p.contains("%AI9_BeginArtStyles") && !p.lines().any(styled), "{p}");
     let back = read_back(&doc);
     assert!(back.layers[0].children().unwrap().iter().all(|n| n.appearance.effects.is_empty()));
     // A graphic style with a gradient: left out, the others listed.
