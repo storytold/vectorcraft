@@ -3460,6 +3460,29 @@ fn a_closed_line_in_a_nested_clip_group_does_not_divide() {
     assert!((b.x0 - 5.0).abs() < 0.01 && (b.x1 - 10.0).abs() < 0.01, "{b:?}");
 }
 
+/// Each part of a line between two crossings with a clipping path counts in the budget of an operation,
+/// as finding whether the clip shows it goes over the whole outline.
+#[test]
+fn the_parts_of_a_line_across_a_nested_clips_outline_count_in_the_budget() {
+    // The clipping path has 100 notches, and the line goes through all of them.
+    let mut outline: Vec<Point> = (0..100).flat_map(|i| [Point::new(f64::from(i), 0.0), Point::new(f64::from(i) + 0.5, 8.0)]).collect();
+    outline.extend([Point::new(100.0, 0.0), Point::new(100.0, 10.0), Point::new(0.0, 10.0)]);
+    let bare = Appearance::basic(Paint::None, Paint::None, 0.0);
+    let clip = Arc::new(Node::path(NodeId(4), PathData::single(SubPath::polyline(&outline, true)), bare));
+    let line = PathData::single(SubPath::polyline(&[Point::new(-5.0, 4.0), Point::new(105.0, 4.0)], false));
+    let line = Node::path(NodeId(5), line, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0));
+    let clipped = clip_group(11, clip, vec![Arc::new(line)]);
+    // The segments count for about 200 and the parts for more than 2,000.
+    for (left, spent, parts) in [(1_000, true, 1), (10_000, false, 101)] {
+        let (nodes, mut out) = (SymbolNodes::default(), vec![]);
+        nodes.restart_with(left);
+        leaves(None, &clipped, None, &nodes, Some(&OwnPaint::default()), &mut out);
+        assert_eq!(nodes.spent(), spent, "{left}");
+        assert_eq!(out.len(), 1, "{left}");
+        assert_eq!(out[0].path_data().unwrap().subpaths.len(), parts, "{left}");
+    }
+}
+
 /// An open contour of more segments than one search for crossings takes is cut to the clip of a nested
 /// clip group, within the budget of the operation.
 #[test]

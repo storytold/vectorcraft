@@ -447,16 +447,14 @@ fn cut_to_clip(doc: Option<&Document>, l: &mut Node, region: &ClipRegion, nodes:
                 Err(_) => return nodes.spend(),
             }
         }
+        let mut work = pathtools::Work::default();
         for mut sp in drawn {
-            if !nodes.charge_count(region.pass() as u64) {
-                return;
-            }
             // A closed line is cut with the segment that closes it.
             let closed = std::mem::take(&mut sp.closed);
             if closed && let Some(&start) = sp.anchors.first() {
                 sp.anchors.push(start);
             }
-            match line_inside(&sp, region) {
+            match line_inside(&sp, region, nodes, &mut work) {
                 Some(parts) if closed => shown.extend(closed_lines(parts)),
                 Some(parts) => shown.extend(parts),
                 None => return nodes.spend(),
@@ -485,18 +483,26 @@ fn fills(clip: &Node) -> bool {
     paint.fill.is_some() || paint.background.is_some()
 }
 
-/// The parts of the open contour `sp` inside `region`. `None` when they cross too often to tell.
-fn line_inside(sp: &SubPath, region: &ClipRegion) -> Option<Vec<SubPath>> {
+/// The parts of the open contour `sp` inside `region`. Each search for crossings and each part between
+/// two crossings is a pass over the region's outline that counts in `nodes`. `None` past that budget or
+/// when finding the crossings takes more than `work`.
+fn line_inside(sp: &SubPath, region: &ClipRegion, nodes: &SymbolNodes, work: &mut pathtools::Work) -> Option<Vec<SubPath>> {
     // `crossings_on_within` takes a limited number of segments and compares each with all the others.
     const RUN: usize = 1000;
-    let mut work = pathtools::Work::default();
+    let passes = |n: usize| nodes.charge_count(n.saturating_mul(region.pass()) as u64);
     let mut places: Vec<(usize, f64)> = vec![];
     for start in (0..sp.segment_count()).step_by(RUN) {
+        if !passes(1) {
+            return None;
+        }
         let run = sp.anchors.iter().skip(start).take(RUN + 1).copied().collect();
-        let crossings = pathtools::crossings_on_within(&PathData::single(SubPath::new(run, false)), &[&region.path], &mut work)?;
+        let crossings = pathtools::crossings_on_within(&PathData::single(SubPath::new(run, false)), &[&region.path], work)?;
         places.extend(crossings.into_iter().map(|(_, segment, t)| (start + segment, t)));
     }
     let (sp, cuts) = pathtools::insert_at(sp, &places);
+    if !passes(cuts.len() + 1) {
+        return None;
+    }
     // Every part between two crossings is inside or outside as a whole.
     let inside = |part: &SubPath| {
         let segments = part.segment_count();
