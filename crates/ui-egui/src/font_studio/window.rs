@@ -68,6 +68,8 @@ pub(super) struct Parts {
     content: f32,
     /// The results of the last action, and the check and export row.
     footer: f32,
+    /// Whether the header and the footer stayed in place.
+    pinned: bool,
 }
 
 impl Parts {
@@ -161,7 +163,14 @@ impl Contents<'_> {
             });
             Scrolled { content: shown.content_size, inner: shown.inner_rect }
         } else if !painted || self.s.parts.scroll_together(room, gap) {
-            let scroll = scroll.id_salt("create-font-body").max_height(room).min_scrolled_height(room.min(64.));
+            let mut scroll = scroll.id_salt("create-font-body").max_height(room).min_scrolled_height(room.min(64.));
+            if painted && self.s.parts.pinned {
+                // The header or the footer grew: the view starts at the top, where a new error shows, instead of where
+                // it was the last time all parts scrolled together. Without an error, the focused control stays in sight.
+                scroll = scroll.vertical_scroll_offset(0.);
+                let focused = ui.memory(|memory| memory.focused()).filter(|_| self.state.font_import_error.is_none());
+                self.s.reveal = focused.map(|id| super::FocusReveal { id, last_attempt: None });
+            }
             let shown = scroll.show(ui, |ui| {
                 parts.header = self.region(ui, "header", |contents, ui| contents.header(ui, true));
                 parts.content = self.tab(ui);
@@ -170,6 +179,7 @@ impl Contents<'_> {
             });
             Scrolled { content: shown.content_size, inner: shown.inner_rect }
         } else {
+            parts.pinned = true;
             parts.header = self.region(ui, "header", |contents, ui| contents.header(ui, false));
             let room = (bottom - ui.cursor().top() - self.s.parts.footer - gap).max(0.);
             // The view keeps its height where the settings are shorter, so the footer stays at the window's bottom.
@@ -248,7 +258,8 @@ impl Contents<'_> {
         let line = PREVIEW_LINE * (ui.available_width() / PREVIEW_LINE.x).clamp(0., 1.);
         let live = &self.s.live;
         let error = |ui: &mut egui::Ui| {
-            if let Some(error) = &live.error {
+            // Where the preview waits for its button, an error shows only for the settings it was drawn with.
+            if let Some(error) = live.error.as_ref().filter(|_| live.settled || !self.manual_preview) {
                 let notice = Notice::new(Tone::Neutral, error_text(self.lang, error)).layout(NoticeLayout::Inline);
                 notice.announce(Politeness::Polite).show(ui);
             }
@@ -998,12 +1009,79 @@ mod tests {
     /// everything fits.
     #[test]
     fn a_short_window_scrolls_all_parts_together() {
-        let parts = Parts { header: 100., content: 400., footer: 40. };
+        let parts = Parts { header: 100., content: 400., footer: 40., pinned: false };
         assert!(Parts::default().scroll_together(1000., 0.), "nothing is measured before the first frame");
         assert!(!parts.scroll_together(600., 0.));
         assert!(!parts.scroll_together(300., 0.));
         assert!(parts.scroll_together(270., 0.));
         assert!(!Parts { content: 50., ..parts }.scroll_together(200., 0.), "everything fits");
+    }
+
+    /// Whether the window shows the whole line `text`.
+    fn in_sight(panel: &Panel, text: &str) -> bool {
+        panel.painted_runs(text).iter().any(|(rect, clip, elided)| !elided && clip.contains_rect(rect.shrink(0.5)))
+    }
+
+    /// An import that fails where all parts scroll together scrolls its error into view, above the import far below it.
+    #[test]
+    fn an_import_error_scrolls_into_view_in_a_short_window() {
+        let mut panel = studio_with_a_clean_glyph();
+        panel.exact_window(egui::vec2(800., 260.)).frame();
+        for name in ["Import font outlines", "Choose TTF, OTF, WOFF, WOFF2, TTC, or OTC"] {
+            panel.focus(name);
+            for _ in 0..3 {
+                panel.advance(1.);
+                panel.frame();
+            }
+            assert!(!in_sight(&panel, "Sample"), "{name} is below the sample");
+            panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+            panel.advance(1.);
+            panel.frame();
+        }
+        for _ in 0..3 {
+            panel.advance(1.);
+            panel.frame();
+        }
+        assert!(in_sight(&panel, "Enter 1 to 256 characters to import."));
+    }
+
+    /// An export error that makes the header too tall to stay in place shows at the top of the window, although all
+    /// parts were scrolled to their end the last time they scrolled together.
+    #[test]
+    fn an_export_error_shows_when_it_ends_the_fixed_header() {
+        let mut panel = studio_with_a_clean_glyph();
+        let picker = crate::tests::picks::scripted(&mut panel.app());
+        let pinned = |panel: &Panel| panel.app().ui.font_studio.as_ref().unwrap().parts.pinned;
+        let settle = |panel: &mut Panel| {
+            for _ in 0..3 {
+                panel.advance(1.);
+                panel.frame();
+            }
+        };
+        for section in ["Import font outlines", "Glyph components and anchors"] {
+            panel.click(section);
+            settle(&mut panel);
+        }
+        let mut height = 700.;
+        while pinned(&panel) {
+            height -= 10.;
+            assert!(height > 100., "a short window scrolls all parts together");
+            panel.exact_window(egui::vec2(800., height)).frame();
+            settle(&mut panel);
+        }
+        panel.scroll_at(dialog(&panel).center(), -5000.);
+        settle(&mut panel);
+        assert!(!in_sight(&panel, "Sample"));
+        panel.exact_window(egui::vec2(800., height + 10.)).frame();
+        settle(&mut panel);
+        assert!(pinned(&panel) && in_sight(&panel, "Sample"));
+
+        panel.click("Export");
+        picker.fail("Could not show the save dialog.");
+        file_asks::poll(&mut panel.app());
+        settle(&mut panel);
+        assert!(!pinned(&panel), "the error leaves no room for a fixed header");
+        assert!(in_sight(&panel, "TTF font export failed: Could not show the save dialog.") && in_sight(&panel, "Sample"));
     }
 
     /// Export saves the format chosen in the menu, and TTF before one is chosen.

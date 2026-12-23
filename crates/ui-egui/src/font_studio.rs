@@ -866,7 +866,8 @@ impl Studio {
         }
         if matches!(action, "import" | "browse") {
             clear_panel_error(app);
-            app.ui.font_import_error = self.build(app, action).err();
+            let error = self.build(app, action).err();
+            set_import_error(app, error);
             return;
         }
         let result = match action {
@@ -1003,7 +1004,7 @@ impl Studio {
                     && app.ui.font_studio.as_ref().is_some_and(|studio| studio.open)
                 {
                     clear_panel_error(app);
-                    app.ui.font_import_error = Some(error.clone());
+                    set_import_error(app, Some(error.clone()));
                 }
                 result
             });
@@ -1328,6 +1329,12 @@ fn show_panel_error(app: &mut VectorcraftApp, command: &str, export: Option<&'st
         app.ui.font_import_error_export = export;
         app.ui.scroll_to_font_import_error = true;
     }
+}
+
+/// Shows the `error` of an import, if any, in the Create Font panel and scrolls it into view.
+fn set_import_error(app: &mut VectorcraftApp, error: Option<String>) {
+    app.ui.scroll_to_font_import_error = error.is_some();
+    app.ui.font_import_error = error;
 }
 
 /// Removes the Create Font panel's error together with the name of its export and any scroll to it.
@@ -1728,7 +1735,8 @@ fn apply_collection_action(app: &mut VectorcraftApp, ctx: &egui::Context, action
             && open
         {
             clear_panel_error(app);
-            app.ui.font_import_error = finish_collection_import(app, pending).err();
+            let error = finish_collection_import(app, pending).err();
+            set_import_error(app, error);
         }
         ctx.request_repaint();
     }
@@ -4743,7 +4751,7 @@ mod tests {
             app.ui.scroll_to_font_import_error = true;
             apply_collection_action(&mut app, &egui::Context::default(), Some(true), true);
             assert_eq!(app.ui.font_import_error_export, None);
-            assert!(!app.ui.scroll_to_font_import_error);
+            assert_eq!(app.ui.scroll_to_font_import_error, chosen.is_none(), "only a new error scrolls into view");
             assert!(app.ui.font_import_collection.is_none());
             if chosen.is_none() {
                 let error = app.ui.font_import_error.as_deref().ok_or("Missing collection selection error")?;
