@@ -459,9 +459,9 @@ A link keeps its file's modification time only when it reads the file at least 2
 
 ### Lists compared as sets
 
-`assert_eq!(names.iter().collect::<HashSet<_>>(), want.iter().collect())` passes when `names` holds a name twice. Compare a sorted `Vec` on each side, or assert the length of the list as well.
+`assert_eq!(names.iter().collect::<HashSet<_>>(), want.iter().collect())` passes when `names` holds a name twice. Compare a sorted `Vec` on each side. When the expected items are all different, you can keep the sets and assert the number of items as well: `assert_eq!(names.len(), 2)`.
 
-`set-compare` reports an `assert_eq!` in which one operand collects a list into a set and the test writes the other as a collection too (`.collect()`, `.into()`, `BTreeSet::from(…)`). It does not report a list whose length the test also asserts (`got.len() % 2` and `got.len() as u8` state no length, and a length does not count when the list changes between the two reads, in an operand of either assertion too), items that cannot repeat (map keys, a numbered list, a local that is a set), or a comparison with a set that the code under test returns. When a list repeats items by design, such as the colors of a mesh's vertices, collect it into a local first: `let colors: HashSet<_> = …`.
+`set-compare` reports an `assert_eq!` in which one operand collects a list into a set and the test writes the other as a collection too (`.collect()`, `.into()`, `BTreeSet::from(…)`). It does not report a list whose length the test also asserts (`got.len() % 2`, `got.len() as u8` and a comparison of the length with itself state no length, and a length does not count when the list changes between the two reads, in an operand of either assertion too, or when its assertion runs only inside an `if got.len() == 2`), items that cannot repeat (map keys, a numbered list, a local that is a set), or a comparison with a set that the code under test returns. When a list repeats items by design, such as the colors of a mesh's vertices, collect it into a local first: `let colors: HashSet<_> = …`.
 
 ### Tests that need a font
 
@@ -472,20 +472,28 @@ A test that returns when a font is missing passes without checking anything. `si
 - For any other font, print `SKIPPED: …` with the name of the font before the return.
 
 ```rust
-let Some(face) = db.face_covering('ب') else {
+if !db.has_family("Noto Sans Arabic") {
     assert!(std::env::var("CRAFT_FONTS_REQUIRED").as_deref() != Ok("1"), "Noto Sans Arabic is required");
-    eprintln!("SKIPPED: needs a font with Arabic");
+    eprintln!("SKIPPED: needs Noto Sans Arabic");
     return;
-};
+}
 ```
 
-The rule follows one function of the same file that looks the font up. It does not follow a function of another file.
+Ask for the font by its name: `db.face_covering('ب')` can find another Arabic font, and the test then runs in a build that lost its own.
+
+The rule reads a lookup on `FontDb::…`, on a local or a parameter declared with `FontDb`, or on a value called `db` or `…_db`. It follows one function of the same file that looks the font up. It does not follow a function of another file.
 
 ### Dialogs in the panel fixture
 
 `Panel::new(app, draw)` in the app's tests gives the app a window of its own. A dialog opened on the app before that belongs to the window the app had, so the panel's frames can leave it out. Make the panel first, open the dialog through `&mut panel.app()`, and call `panel.frame()`.
 
 `dialog-before-panel` reports a panel that draws `dialogs` when the last thing the test does with the app before making it is to open a dialog, through an `open` function of a `dialogs` module or through a function of the file whose name starts with `open`. It does not report a test that opens a dialog again through `panel.app()`.
+
+### Sections in the panel fixture
+
+An open collapsible section (`Section::new("Layout", …)`) gives its title to two nodes: the region that holds its rows, and the button in its header. `panel.rect("Layout")`, `focus`, `focused`, `hover` and `press` find the region, so a test that means the header measures or focuses the wrong node. A closed section has only the button. Ask for the header by its role: `rect_role("Layout", Role::BUTTON)`, `click_role`, `focused_role`, or `access_role` with `AccessActionKind::Focus`.
+
+The lint also fails on a hit of `section-name`, which reports these calls when a panel of the same module, or of a module around it, has a section with that title. It reports `click` only when the section is open: a section starts open unless `initially_open`, `open` or `remember` says otherwise, and a click on the title opens a closed one.
 
 ### Tests that depend on the runner
 
@@ -499,6 +507,13 @@ The test runner decides the stack of a test's thread, and the machine decides wh
 - `value-skip`: a test returns when a value it computed does not fit, and only a comment says why. No log shows the comment, so the test passes without checking anything on a build with other fonts. Build the input so that the value is always there and `expect` it, or print `SKIPPED: …` before the return. The output of a test that passes shows only with `cargo test -- --nocapture`, so use `expect` when the check has to run. The rule does not report a condition that asks for a file, a font, the environment or the platform, a condition that calls a function rather than a closure of the test, or a test that changes the permissions of a file.
 - `fitted-bounds`: a test compares the `geometric_bounds()` of art that a projection or a curve fit made (`project_leaves`, `map_smooth_within` and the others in `xtask/src/test_lint/fitted_bounds.rs`) exactly with a `Rect::new` of numbers. The edges round in the last bits, so they can differ between processors. Assert that each edge is within `1e-9` of its number. The rule does not report a comparison with the bounds of other art.
 - `session-fonts`: a test about composite fonts lays out type of two sessions with `vectorcraft_text::layout(FontDb::global(), …)`. The font database holds the composite fonts of one session at a time, so the type of one session can take its glyphs from the fonts of the other. Hold `FontDb::global().lend_document_composite_fonts(&doc.composite_fonts)` while the type of a document is laid out. The rule does not report a test that lends the fonts of a document anywhere.
+- `font-version`: a test expects two reads of `dock::body_version`, `layout_inputs` or `shared_layout_inputs` to be equal. The app scans the system's fonts in the background, and the end of the scan changes these values, so the test fails when the scan ends between the reads. Hold `vectorcraft_text::test_fonts::steady_fonts(FontDb::global())` from before the app is made. An `assert_ne!` of two reads of `body_version` passes for the same reason and is reported too. The rule does not report a test that holds the fonts or waits for them before the first read, or an `assert_ne!` of the other two values. The lint fails on a hit of it.
+
+### Elements counted in SVG
+
+A test that counts the elements of an exported file by a guessed tag and compares the counts only with each other passes when the writer uses another tag: both counts are 0. `assert_eq!(drawn(&whole), 4 * drawn(&one))` is such a test when `drawn` counts `<rect` and `<path`. The lint also fails on a hit of `tag-count`, which reports it. Assert the exact number of the element the writer emits: `assert_eq!(whole.matches("<path").count(), 4)`.
+
+The rule does not report a test that expects a count of the tag to equal another value, that asserts that the tag is there (`assert!(svg.contains("<mask"))`), or that expects two counts of it to differ, in the test itself or in a function of the file that it calls. A count of 0, an upper bound and `!svg.contains("<mask")` do not count, because they also pass when the tag is absent. `drawn(&one) > 0` does not show which of two tags was found, so it counts only for a single tag.
 
 ### Swatches a test adds
 
