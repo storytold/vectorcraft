@@ -1917,6 +1917,16 @@ pub(crate) fn parsed_type_color(parsed: &ParsedStyle) -> Option<&Paint> {
     parsed.style.simple_color.as_ref().map(|(paint, _)| paint)
 }
 
+/// The name of the pattern type takes from art style `parsed` when a character's fill or stroke
+/// names it (key 5 of its paint, `ate`): a style of one paint whose paint is a pattern placed by a
+/// matrix that can be inverted ([`crate::import::ai::style::ArtStyle::simple_pattern`],
+/// [`style_pattern`]). `None` for any other style.
+pub(crate) fn parsed_type_pattern(parsed: &ParsedStyle) -> Option<&str> {
+    let crate::import::ai::style::StyleItem::Pattern { name, matrix, .. } = parsed.style.simple_pattern.as_ref()? else { return None };
+    let xf = paint::affine(matrix.as_ref()?)?;
+    (xf.determinant().abs() >= 1e-12).then_some(name.as_str())
+}
+
 /// Art style `parsed` as the reader reads it ([`StyleRead`]): [`appearance_from_art_style`], with a
 /// style's one gradient fill as `own_gradient`, the object's own gradient, as [`styled`] reads it on
 /// objects other than type. A stroke that names a brush is read with that brush's name, as [`styled`]

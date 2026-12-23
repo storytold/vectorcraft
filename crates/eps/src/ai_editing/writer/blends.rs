@@ -243,7 +243,7 @@ impl Writer<'_> {
         }
         texts_in(k, &mut found);
         // Colors linked to a swatch are held by art styles, which are looked at first.
-        self.link_type_colors(&found);
+        self.link_type_paints(&found);
         found.iter().all(|t| !self.texts.loses(t))
     }
 
