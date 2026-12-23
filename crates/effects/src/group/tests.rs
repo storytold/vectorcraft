@@ -1460,6 +1460,390 @@ fn a_groups_geometry_effects_reshape_a_members_linked_mask_with_it() {
     }
 }
 
+/// A geometry effect on a graph, or on a group around one, reshapes the unlinked masks of the graph's
+/// copies of its designs with the copies, also where a copy has an effect of its own, and leaves
+/// them unlinked. Other unlinked masks in the graph, and those of copies outside a graph, stay.
+#[test]
+fn a_graphs_geometry_effects_reshape_the_unlinked_masks_of_its_design_copies() {
+    let transform = |params| Effect { id: "distort.transform".into(), params, visible: true };
+    let effects = reshaping_effects().into_iter().chain([transform(serde_json::json!({"moveH": 30, "copies": 2}))]);
+    for e in effects {
+        for (in_graph, design, around, own) in [
+            (true, true, false, false),
+            (true, true, true, false),
+            (true, true, false, true),
+            (true, false, false, false),
+            (false, true, false, false),
+        ] {
+            let mut copy = masked_by(white_square(1), masked_by(white_square(4), white_square(5), false), false);
+            if own {
+                copy.appearance.effects.push(transform(serde_json::json!({"moveH": 0, "moveV": 0, "rotate": 0})));
+            }
+            copy.extras_mut().graph_design_art = design;
+            let mut graph = Node::group(NodeId(10), vec![Arc::new(copy), sq(2, 20.0, Color::BLACK)]);
+            graph.extras_mut().graph = in_graph.then(Default::default);
+            let mut n = if around { Node::group(NodeId(11), vec![Arc::new(graph)]) } else { graph };
+            n.appearance.effects.push(e.clone());
+            let art = evaluate_container(None, &n).unwrap();
+            let what = format!("{} {}, graph: {in_graph}, design: {design}, around: {around}, own: {own}", e.id, e.params);
+            let mut seen = 0;
+            vectorcraft_doc::swatches::walk_with_masks(&art, &mut |n| {
+                let Some(mask) = n.extras().mask.as_deref() else { return };
+                seen += 1;
+                assert!(!mask.linked, "{what}: the mask stays unlinked");
+                let want = if in_graph && design { n.geometric_bounds() } else { white_square(4).geometric_bounds() };
+                let (want, at) = (want.unwrap(), mask.art.geometric_bounds().unwrap());
+                let off = (want.x0 - at.x0).abs() + (want.y0 - at.y0).abs() + (want.x1 - at.x1).abs() + (want.y1 - at.y1).abs();
+                assert!(off < 1e-9, "{what}: the mask is at {at:?}, not {want:?}");
+            });
+            assert!(seen >= 2, "{what}: the masks are kept");
+        }
+    }
+}
+
+/// A Transform with Scale Strokes & Effects moves a member's mask with the member, including the
+/// mask of a graph's design copy whose own effect reshapes the art inside the mask.
+#[test]
+fn a_groups_transform_with_scaled_strokes_moves_masks_of_members_with_their_own_effects() {
+    for linked in [true, false] {
+        let mut member = masked_by(white_square(1), white_square(4), linked);
+        member.appearance.effects.push(effect("distort.transform", serde_json::json!({"moveV": 5})));
+        member.extras_mut().graph_design_art = !linked;
+        let mut g = Node::group(NodeId(10), vec![Arc::new(member), sq(2, 20.0, Color::BLACK)]);
+        g.extras_mut().graph = (!linked).then(Default::default);
+        g.appearance.effects.push(effect("distort.transform", serde_json::json!({"moveH": 30, "strokes": true})));
+        let art = evaluate_container(None, &g).unwrap();
+        let member = &art.children().unwrap()[0];
+        let mask = member.extras().mask.as_deref().unwrap();
+        // The linked member keeps its own effect live, and the design copy applies its own effect
+        // inside the mask. Each mask's stored art takes the group's horizontal move only.
+        assert_eq!(mask.art.geometric_bounds(), Some(Rect::new(30.0, 0.0, 40.0, 10.0)), "linked: {linked}");
+        assert_eq!(mask.linked, linked);
+    }
+}
+
+/// A Transform with Scale Strokes & Effects moves the linked mask of type in the group with the
+/// type, whose outlines have its id.
+#[test]
+fn a_groups_transform_with_scaled_strokes_moves_the_linked_mask_of_type() {
+    if skip_without_craft_fonts() {
+        return;
+    }
+    let text = masked_by(type_h(), white_square(4), true);
+    let mut g = Node::group(NodeId(10), vec![Arc::new(text), sq(1, 20.0, Color::BLACK)]);
+    g.appearance.effects.push(effect("distort.transform", serde_json::json!({"moveH": 30, "strokes": true})));
+    let art = evaluate_container(None, &g).unwrap();
+    let outlines = &art.children().unwrap()[0];
+    assert!(outlines.children().unwrap().iter().any(|c| c.id == outlines.id), "the outlines have the id of the type");
+    let mask = outlines.extras().mask.as_deref().unwrap();
+    assert_eq!(mask.art.geometric_bounds(), Some(Rect::new(30.0, 0.0, 40.0, 10.0)));
+    assert!(mask.linked);
+}
+
+/// In generated art, whose objects share one id, only the unlinked masks of a graph's copies of its
+/// designs take the effect with the linked ones. Every mask keeps its Link setting and every object
+/// its id.
+#[test]
+fn masks_of_graph_designs_are_told_apart_in_art_that_shares_ids() {
+    for e in reshaping_effects() {
+        let mut copy = masked_by(white_square(0), white_square(0), false);
+        copy.name = Some("design".into());
+        copy.extras_mut().graph_design_art = true;
+        let mut graph = Node::group(NodeId(0), vec![Arc::new(copy)]);
+        graph.extras_mut().graph = Some(Default::default());
+        let members = [graph, masked_by(white_square(0), white_square(0), true), masked_by(white_square(0), white_square(0), false)];
+        let mut n = Node::group(NodeId(10), members.into_iter().map(Arc::new).collect());
+        n.appearance.effects.push(e.clone());
+        let art = evaluate_container(None, &n).unwrap();
+        let [graph, linked, unlinked] = art.children().unwrap().as_slice() else { panic!("{}: three members", e.id) };
+        let copy = &graph.children().unwrap()[0];
+        assert_eq!(copy.name.as_deref(), Some("design"));
+        for (n, link, moves) in [(copy, false, true), (linked, true, true), (unlinked, false, false)] {
+            let mask = n.extras().mask.as_deref().unwrap();
+            let still = white_square(0);
+            assert_eq!((n.id, mask.art.id, mask.linked), (NodeId(0), NodeId(0), link), "{}", e.id);
+            assert!(n.path_data() != still.path_data(), "{}: the object is reshaped", e.id);
+            let want = if moves { n.path_data() } else { still.path_data() };
+            assert!(mask.art.path_data() == want, "{}: linked {link}, moves {moves}", e.id);
+        }
+    }
+}
+
+/// The copies that a Repeat in the art of a design's mask draws have no ids. The unlinked masks of
+/// its objects stay unlinked when a geometry effect or a projection evaluates it, and the linked
+/// ones stay linked.
+#[test]
+fn unlinked_masks_in_a_repeat_in_a_designs_mask_stay_unlinked() {
+    let graph = || {
+        let mut source = [5, 7].map(|id| Arc::new(masked_by(white_square(id), white_square(id + 1), id == 7)));
+        for (n, name) in source.iter_mut().zip(["unlinked", "linked"]) {
+            Arc::make_mut(n).name = Some(name.into());
+        }
+        let mut grid = vectorcraft_doc::RepeatSpec::grid(source.to_vec(), 0.0, 0.0);
+        if let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut grid.kind {
+            (*rows, *cols) = (1, 2);
+        }
+        let repeat = Node::new(NodeId(4), NodeKind::Repeat(grid));
+        let mut copy = masked_by(white_square(1), repeat, false);
+        copy.extras_mut().graph_design_art = true;
+        let mut graph = Node::group(NodeId(10), vec![Arc::new(copy), sq(2, 20.0, Color::BLACK)]);
+        graph.extras_mut().graph = Some(Default::default());
+        graph
+    };
+    let mut results: Vec<(String, Node)> = reshaping_effects()
+        .into_iter()
+        .map(|e| {
+            let mut n = graph();
+            n.appearance.effects.push(e.clone());
+            (format!("{} {}", e.id, e.params), evaluate_container(None, &n).unwrap())
+        })
+        .collect();
+    let mut projected = graph();
+    let map = craft_geom::Homography::from_array([1.0, 0.0, 30.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]).unwrap();
+    crate::reshape::project_leaves(&mut projected, &map, None);
+    results.push(("projection".into(), projected));
+    for (what, art) in results {
+        let design = &art.children().unwrap()[0];
+        let mask = design.extras().mask.as_deref().unwrap();
+        assert!(!mask.linked, "{what}: the design's mask");
+        let mut links = [vec![], vec![]];
+        vectorcraft_doc::swatches::walk_with_masks(&mask.art, &mut |n| {
+            assert_eq!(n.extras().design_mask_link, None, "{what}: no mark is left");
+            let Some(m) = n.extras().mask.as_deref() else { return };
+            match n.name.as_deref() {
+                Some("unlinked") => links[0].push(m.linked),
+                Some("linked") => links[1].push(m.linked),
+                other => panic!("{what}: a mask on {other:?}"),
+            }
+        });
+        assert_eq!(links, [vec![false; 2], vec![true; 2]], "{what}");
+    }
+}
+
+/// The live art in the mask of a design is evaluated with the masks in it as they are, and the
+/// result takes the effect or the projection with its unlinked masks: an envelope bends a square and
+/// leaves the square's unlinked mask, and a placed document brings both.
+#[test]
+fn unlinked_masks_of_live_art_in_a_designs_mask_only_follow_the_graph() {
+    use vectorcraft_doc::{EnvelopeKind, live};
+    let masked = || {
+        let mut n = masked_by(white_square(5), white_square(6), false);
+        n.name = Some("masked".into());
+        n
+    };
+    let warp = EnvelopeKind::Warp { style: "arc".into(), bend: 50.0, h: 0.0, v: 0.0, horizontal: true, version: live::WARP_NET };
+    let envelope = NodeKind::Envelope {
+        content: vec![Arc::new(masked())],
+        kind: Box::new(warp),
+        fidelity: 100.0,
+        editing: false,
+        options: Default::default(),
+        frame: Box::new(craft_geom::Affine::IDENTITY),
+    };
+    let placed = vectorcraft_doc::PlacedDocument {
+        link: vectorcraft_doc::LinkInfo::new("/art/design-mask.vectorcraft"),
+        key: "design-mask-with-unlinked-mask".into(),
+        bounding: false,
+        page_box: Default::default(),
+        width: 10.0,
+        height: 10.0,
+        xf: craft_geom::Affine::IDENTITY,
+        placement: Default::default(),
+    };
+    let file = (Document::new(0.0, 0.0), Node::group(NodeId(0), vec![Arc::new(masked())]), Rect::new(0.0, 0.0, 10.0, 10.0));
+    vectorcraft_doc::placed_document::prime(&placed, Default::default(), file);
+    let moved = |n: &Node| {
+        let b = n.geometric_bounds().unwrap();
+        (b.x0 - 30.0).abs() + b.y0.abs() + (b.x1 - 40.0).abs() + (b.y1 - 10.0).abs() < 1e-9
+    };
+    for (what, kind, bends) in [("an envelope", envelope, true), ("a placed document", NodeKind::PlacedDocument(Box::new(placed)), false)] {
+        let mut copy = masked_by(white_square(1), Node::group(NodeId(3), vec![Arc::new(Node::new(NodeId(4), kind))]), false);
+        copy.extras_mut().graph_design_art = true;
+        let mut graph = Node::group(NodeId(10), vec![Arc::new(copy), sq(2, 20.0, Color::BLACK)]);
+        graph.extras_mut().graph = Some(Default::default());
+        let mut projected = graph.clone();
+        let map = craft_geom::Homography::from_array([1.0, 0.0, 30.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]).unwrap();
+        crate::reshape::project_leaves(&mut projected, &map, None);
+        graph.appearance.effects.push(effect("distort.transform", serde_json::json!({"moveH": 30})));
+        for (how, art) in [("Transform", evaluate_container(None, &graph).unwrap()), ("projection", projected)] {
+            let mut seen = 0;
+            vectorcraft_doc::swatches::walk_with_masks(&art, &mut |n| {
+                if n.name.as_deref() != Some("masked") {
+                    return;
+                }
+                seen += 1;
+                let mask = n.extras().mask.as_deref().unwrap();
+                assert!(!mask.linked, "{what}, {how}");
+                assert!(moved(&mask.art), "the mask in {what}, {how}: {:?}", mask.art.geometric_bounds());
+                assert_eq!(!moved(n), bends, "the square in {what}, {how}: {:?}", n.geometric_bounds());
+            });
+            assert_eq!(seen, 1, "{what}, {how}");
+        }
+    }
+}
+
+/// The linked mask of an image and the unlinked one of a group can share their art, a graph with a
+/// masked design copy. Only the image's mask follows a Transform effect; the other keeps the shared
+/// art with its Link settings.
+#[test]
+fn a_mask_that_stays_keeps_the_art_it_shares_with_one_that_moves() {
+    let graph = |id: u64| {
+        let mut copy = masked_by(white_square(id + 1), white_square(id + 2), false);
+        copy.extras_mut().graph_design_art = true;
+        let mut graph = Node::group(NodeId(id), vec![Arc::new(copy)]);
+        graph.extras_mut().graph = Some(Default::default());
+        Arc::new(graph)
+    };
+    let shared = graph(20);
+    let share = |mut n: Node, linked: bool| {
+        let mut mask = vectorcraft_doc::OpacityMask::new(white_square(0), true);
+        (mask.art, mask.linked) = (shared.clone(), linked);
+        n.extras_mut().mask = Some(Box::new(mask));
+        Arc::new(n)
+    };
+    let holder = Node::group(NodeId(3), vec![graph(30)]);
+    let mut group = Node::group(NodeId(1), vec![share(image_node(2), true), share(holder, false)]);
+    group.appearance.effects.push(effect("distort.transform", serde_json::json!({"moveH": 30})));
+    let art = evaluate_container(None, &group).unwrap();
+    let mask = |i: usize| &art.children().unwrap()[i].extras().mask.as_deref().unwrap().art;
+    assert_eq!(mask(1), &shared, "the art of the mask that stays");
+    let copy = &mask(0).children().unwrap()[0];
+    let design = copy.extras().mask.as_deref().unwrap();
+    assert!(!design.linked);
+    let moved = Some(Rect::new(30.0, 0.0, 40.0, 10.0));
+    assert_eq!((copy.geometric_bounds(), design.art.geometric_bounds()), (moved, moved), "the design's mask moves with the copy");
+}
+
+/// A projected image takes its linked mask along, with the unlinked masks of the design copies of a
+/// graph in that mask's art.
+#[test]
+fn unlinked_masks_of_a_graph_in_a_projected_images_mask_follow_the_projection() {
+    let mut copy = masked_by(white_square(1), white_square(4), false);
+    copy.extras_mut().graph_design_art = true;
+    let mut graph = Node::group(NodeId(10), vec![Arc::new(copy)]);
+    graph.extras_mut().graph = Some(Default::default());
+    let mut image = masked_by(image_node(2), graph, true);
+    let map = craft_geom::Homography::from_array([1.0, 0.0, 30.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]).unwrap();
+    crate::reshape::project_leaves(&mut image, &map, None);
+    let mask = image.extras().mask.as_deref().unwrap();
+    let copy = &mask.art.children().unwrap()[0];
+    let design = copy.extras().mask.as_deref().unwrap();
+    assert!(mask.linked && !design.linked, "the masks keep their Link settings");
+    // The projection rounds in the last bits.
+    for (what, n) in [("the copy", copy), ("the design's mask", &design.art)] {
+        let b = n.geometric_bounds().unwrap();
+        let off = (b.x0 - 30.0).abs() + b.y0.abs() + (b.x1 - 40.0).abs() + (b.y1 - 10.0).abs();
+        assert!(off < 1e-9, "{what} moves with the image: {b:?}");
+    }
+}
+
+/// Linking the masks of a graph's design copies and unlinking them again copies the objects that
+/// hold those masks and the outlined art of the masks that move, and no other object.
+#[test]
+fn linking_design_masks_copies_only_the_objects_that_hold_them() {
+    let parts = |id: u64| Node::group(NodeId(id), vec![Arc::new(white_square(id + 1)), Arc::new(white_square(id + 2))]);
+    let mut copy = masked_by(parts(20), white_square(30), false);
+    copy.extras_mut().graph_design_art = true;
+    let mut graph = Node::group(NodeId(10), vec![Arc::new(copy), Arc::new(parts(40))]);
+    graph.extras_mut().graph = Some(Default::default());
+    let linked = masked_by(parts(50), parts(60), true);
+    let still = masked_by(parts(70), masked_by(parts(80), parts(90), true), false);
+    let source = Node::group(NodeId(1), vec![Arc::new(graph), Arc::new(linked), Arc::new(still)]);
+    let mut shared = std::collections::HashSet::new();
+    vectorcraft_doc::swatches::walk_with_masks(&source, &mut |n| {
+        shared.insert(std::ptr::from_ref(n));
+    });
+    let mut art = source.clone();
+    crate::reshape::linking_design_masks(&mut art, None, &Node::clone, |_| ());
+    let mut copied = vec![];
+    vectorcraft_doc::swatches::walk_with_masks(&art, &mut |n| {
+        if !shared.contains(&std::ptr::from_ref(n)) {
+            copied.push(n.id.0);
+        }
+    });
+    copied.sort_unstable();
+    assert_eq!(copied, [1, 10, 20, 30, 50, 60], "the objects that hold a mask that moves, and its art");
+    assert_eq!(art, source, "every mask has its Link setting again");
+}
+
+/// Masked objects that share an id take a Transform effect's copies each by the art of its own mask,
+/// in either order and through a second effect: as objects with ids of their own do. The masks are
+/// linked ones, or the unlinked ones of a graph's design copies. Side by side, the objects are
+/// copied whole with their masks. One in the other, they hold one path, which is copied in its
+/// place, and each mask takes the copies on its own.
+#[test]
+fn masks_of_objects_that_share_an_id_are_copied_each_by_their_own_art() {
+    let transform = |by: f64| effect("distort.transform", serde_json::json!({"moveH": by, "copies": 1, "strokes": true}));
+    for (in_graph, flip, nested) in [false, true].into_iter().flat_map(|g| [(g, false, false), (g, true, false), (g, false, true), (g, true, true)]) {
+        let what = format!("in a graph: {in_graph}, flipped: {flip}, nested: {nested}");
+        let masks = |[first, second]: [u64; 2]| -> Vec<Node> {
+            let mut art = [white_square(4), Node::group(NodeId(5), vec![Arc::new(white_square(6)), sq(7, 5.0, Color::WHITE)])];
+            if flip {
+                art.reverse();
+            }
+            let [a, b] = art;
+            let member = |id: u64, child: Node, art: Node| {
+                let mut n = masked_by(Node::group(NodeId(id), vec![Arc::new(child)]), art, !in_graph);
+                n.extras_mut().graph_design_art = in_graph;
+                n
+            };
+            let members = if nested {
+                vec![Arc::new(member(first, member(second, white_square(1), b), a))]
+            } else {
+                vec![Arc::new(member(first, white_square(1), a)), Arc::new(member(second, white_square(1), b))]
+            };
+            let mut g = Node::group(NodeId(10), members);
+            g.extras_mut().graph = in_graph.then(Default::default);
+            g.appearance.effects.extend([transform(30.0), transform(100.0)]);
+            let out = evaluate_container(None, &g).unwrap();
+            let mut found = vec![];
+            vectorcraft_doc::swatches::walk_with_masks(&out, &mut |n| {
+                assert_eq!(n.extras().mask_copied_whole, None, "no mark is left, {what}");
+                found.extend(n.extras().mask.as_deref().map(|m| (*m.art).clone()));
+            });
+            found
+        };
+        let apart = masks([2, 3]);
+        // Copied whole, the two objects are there twice after the first effect and four times after
+        // the second.
+        assert_eq!(apart.len(), if nested { 2 } else { 8 }, "the masks of the result, {what}");
+        assert_ne!(apart[0], apart[1], "{what}");
+        if nested {
+            // Each mask holds the squares of its art four times.
+            for (mask, squares) in apart.iter().zip(if flip { [2, 1] } else { [1, 2] }) {
+                let mut count = 0;
+                vectorcraft_doc::swatches::walk_with_masks(mask, &mut |n| count += usize::from(n.path_data().is_some()));
+                assert_eq!(count, 4 * squares, "the copies in a mask, {what}");
+            }
+        }
+        for id in [0, 2] {
+            assert!(masks([id, id]) == apart, "objects with id {id}, {what}");
+        }
+    }
+}
+
+/// Reshaping a graph does not copy the art of the other unlinked masks around it, which stay where
+/// they are: the result shares it with the source.
+#[test]
+fn reshaping_a_graph_shares_the_art_of_masks_that_stay() {
+    let mut copy = masked_by(white_square(1), white_square(4), false);
+    copy.extras_mut().graph_design_art = true;
+    let mut graph = Node::group(NodeId(10), vec![Arc::new(copy)]);
+    graph.extras_mut().graph = Some(Default::default());
+    let still = masked_by(white_square(2), white_square(5), false);
+    let source = Node::group(NodeId(11), vec![Arc::new(graph), Arc::new(still)]);
+    let mut art = source.clone();
+    let map = craft_geom::Homography::from_array([1.0, 0.0, 30.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]).unwrap();
+    crate::reshape::project_leaves(&mut art, &map, None);
+    let mask = |n: &Node| n.children().unwrap()[1].extras().mask.as_deref().unwrap().art.clone();
+    assert!(Arc::ptr_eq(&mask(&source), &mask(&art)), "the mask that stays is not copied");
+    let copy = &art.children().unwrap()[0].children().unwrap()[0];
+    let design = copy.extras().mask.as_deref().unwrap();
+    assert!(!design.linked);
+    assert_eq!(design.art.path_data(), copy.path_data(), "the design's mask moves with the copy");
+    assert_ne!(copy.path_data(), white_square(1).path_data());
+}
+
 /// The mask of a group inside the group, the mask of a path in it, a mask inside that mask's art and
 /// an inverted mask all take the outer group's effect with the paths they mask.
 #[test]
@@ -2771,6 +3155,75 @@ fn review11_clipping_container_keeps_own_paint() {
     let mut found = false;
     art.walk(&mut |n| found |= n.appearance.fill_paint() == red);
     assert!(found, "container fill survives the frame-first wrapper");
+}
+
+/// Art of a symbol in perspective that holds a graph takes the unlinked masks of the graph's copies
+/// of its designs through the projection.
+#[test]
+fn unlinked_masks_of_graph_designs_follow_the_projection() {
+    let projection = [1.0, 0.2, 3.0, 0.1, 1.0, 2.0, 0.01, 0.02, 1.0];
+    let attachment = vectorcraft_doc::PerspectiveAttachment { projection: Some(projection), ..Default::default() };
+    let h = attachment.homography().unwrap();
+    for in_graph in [true, false] {
+        let mut copy = masked_by(white_square(1), white_square(4), false);
+        copy.extras_mut().graph_design_art = true;
+        let mut graph = Node::group(NodeId(3), vec![Arc::new(copy)]);
+        graph.extras_mut().graph = in_graph.then(Default::default);
+        crate::reshape::project_leaves(&mut graph, &h, None);
+        let copy = &graph.children().unwrap()[0];
+        let mask = copy.extras().mask.as_deref().unwrap();
+        assert!(!mask.linked);
+        let square = white_square(4);
+        assert_ne!(copy.path_data(), square.path_data(), "the copy is projected");
+        let expected = if in_graph { copy.path_data() } else { square.path_data() };
+        assert_eq!(mask.art.path_data(), expected, "in a graph: {in_graph}");
+    }
+}
+
+/// The masks that an envelope around an image gives the image's pieces stay linked when it is
+/// evaluated in the art of a design's mask, also when the image shares the id of the design's object
+/// or is masked itself. The masks of the design are unlinked again.
+#[test]
+fn masks_of_image_pieces_in_the_masks_of_graph_designs_stay_linked() {
+    use vectorcraft_doc::{EnvelopeKind, live};
+    let projection = [1.0, 0.2, 3.0, 0.1, 1.0, 2.0, 0.01, 0.02, 1.0];
+    let attachment = vectorcraft_doc::PerspectiveAttachment { projection: Some(projection), ..Default::default() };
+    let h = attachment.homography().unwrap();
+    for [copy, art, envelope, own] in [[5, 6, 7, 8], [0; 4]] {
+        for masked in [false, true] {
+            let design = |n: Node, art: Node| {
+                let mut n = masked_by(n, art, false);
+                n.name = Some("design".into());
+                n
+            };
+            let image = if masked { design(image_node(copy), white_square(own)) } else { image_node(copy) };
+            let warp = EnvelopeKind::Warp { style: "arc".into(), bend: 35.0, h: 0.0, v: 0.0, horizontal: true, version: live::WARP_NET };
+            let options = live::EnvelopeOptions { preserve_shape: live::PreserveShape::Transparency, ..Default::default() };
+            let kind = NodeKind::Envelope {
+                content: vec![Arc::new(image)],
+                kind: Box::new(warp),
+                fidelity: 100.0,
+                editing: false,
+                options,
+                frame: Box::new(craft_geom::Affine::IDENTITY),
+            };
+            let art = Node::group(NodeId(art), vec![Arc::new(Node::new(NodeId(envelope), kind))]);
+            let mut member = design(white_square(copy), art);
+            member.extras_mut().graph_design_art = true;
+            let mut graph = Node::group(NodeId(3), vec![Arc::new(member)]);
+            graph.extras_mut().graph = Some(Default::default());
+            crate::reshape::project_leaves(&mut graph, &h, None);
+            let (mut designs, mut pieces) = (0, 0);
+            vectorcraft_doc::swatches::walk_with_masks(&graph, &mut |n| {
+                let Some(mask) = n.extras().mask.as_deref() else { return };
+                let design = n.name.as_deref() == Some("design");
+                *(if design { &mut designs } else { &mut pieces }) += 1;
+                assert_eq!(mask.linked, !design, "one id {}, masked image {masked}", copy == 0);
+            });
+            assert_eq!(designs, 1 + usize::from(masked), "the masks of the design are kept");
+            assert!(pieces > 0, "the image is cut into masked pieces");
+        }
+    }
 }
 
 #[test]

@@ -384,7 +384,8 @@ pub(crate) struct Frame<'a> {
     pub(crate) output: Affine,
     /// With Separations Preview, the tables placed images show the visible plates through.
     pub(crate) plates: Option<&'a crate::proof::PlateLut>,
-    /// Editor marks use blend-neutral coverage samples in the reference.
+    /// Editor marks use blend-neutral coverage samples in the reference. With `editor_probe` set,
+    /// the art pass omits only the marks restored by the probes.
     pub(crate) neutral_editor_marks: bool,
     /// Reference paint, retaining an outer no-op boundary through nested groups.
     pub(crate) editor_reference: u8,
@@ -395,7 +396,8 @@ pub(crate) struct Frame<'a> {
     /// Track marks whose contribution depends on group blending.
     pub(crate) blended_editor_marks: Option<&'a std::cell::Cell<bool>>,
     pub(crate) blending_editor_marks: bool,
-    /// Paint complex editor marks white or black in a visibility probe.
+    /// Paint complex editor marks white or black in a visibility probe. With `neutral_editor_marks`
+    /// set, draw the art pass with those marks omitted and other marks in their own colors.
     pub(crate) editor_probe: Option<u8>,
 }
 
@@ -442,6 +444,9 @@ impl Frame<'_> {
         }
         let probe = self.editor_probe.filter(|_| self.blending_editor_marks && rgba[..3] != [255; 3]);
         let probe = probe.filter(|_| self.editor_reference != 0 || rgba[..3] != [0; 3]);
+        if self.neutral_editor_marks && self.editor_probe.is_some() {
+            return self.ink.fixed(if probe.is_some() { [rgba[0], rgba[1], rgba[2], 0] } else { rgba });
+        }
         let neutral = if self.neutral_editor_marks { Some(self.editor_reference) } else { probe };
         // Black is neutral for these blends only where a backdrop exists. Omitting the mark
         // also avoids inventing ink coverage where the backdrop is transparent.
@@ -467,17 +472,25 @@ impl Frame<'_> {
         Self { editor_reference, blending_editor_marks: self.blending_editor_marks || blend != Blend::Normal, ..*self }
     }
 
-    /// The frame that sets `paint` of a fill or stroke composited with `blend`, and the blend mode
-    /// to composite it with. Only pattern paints draw editor marks (those in their tiles, or the
-    /// placeholder of a missing pattern). As with groups, a paint that can hold marks composites
-    /// in Normal mode in the visibility probes.
-    pub(crate) fn paint_blend(&self, paint: &Paint, blend: Blend) -> (Cow<'_, Self>, Blend) {
+    /// The frame that sets `paint` of a fill or stroke composited with `blend`. Only pattern paints
+    /// draw editor marks (those in their tiles, or the placeholder of a missing pattern).
+    pub(crate) fn paint_frame(&self, paint: &Paint, blend: Blend) -> Cow<'_, Self> {
         let follows_marks = self.blended_editor_marks.is_some() || self.neutral_editor_marks || self.editor_probe.is_some();
         if blend == Blend::Normal || !follows_marks || !matches!(paint, Paint::Pattern { .. }) {
-            return (Cow::Borrowed(self), blend);
+            return Cow::Borrowed(self);
         }
-        let probed = self.editor_probe.is_some() && crate::proof::paint_can_hold_editor_marks(self, paint);
-        (Cow::Owned(self.blended(blend)), if probed { Blend::Normal } else { blend })
+        Cow::Owned(self.blended(blend))
+    }
+
+    /// Whether a fill or stroke of `paint` composited with `blend` is drawn as a group that can
+    /// hold editor marks ([`Renderer::paint_probe`](crate::Renderer::paint_probe)) in this frame.
+    /// The art pass of such a group keeps the paint's own blend.
+    pub(crate) fn probes_paint(&self, paint: &Paint, blend: Blend) -> bool {
+        self.editor_probe.is_some()
+            && !self.neutral_editor_marks
+            && blend != Blend::Normal
+            && matches!(paint, Paint::Pattern { .. })
+            && crate::proof::paint_can_hold_editor_marks(self, paint)
     }
 
     pub(crate) fn track_blended_editor_mark(&self, drawn: bool) {
