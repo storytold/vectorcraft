@@ -266,8 +266,10 @@ pub fn trim_generation() -> u64 {
 
 /// A cache key for stroke geometry: the process-wide generation and the setting in effect on this
 /// thread ([`trims_inner_lobes`]), so work drawn with the same setting, scoped or not, shares it.
+/// It also tells whether [`crate::blend::SingleStrokes`] is on, so art an export evaluates with it
+/// is not kept as what the canvas draws, nor the other way around.
 pub fn trim_key() -> u64 {
-    (trim_generation() << 1) | u64::from(trims_inner_lobes())
+    (trim_generation() << 2) | (u64::from(crate::blend::single_strokes()) << 1) | u64::from(trims_inner_lobes())
 }
 
 /// [`expand`] without the inner lobes of tight turns.

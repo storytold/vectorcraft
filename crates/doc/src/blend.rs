@@ -1308,8 +1308,9 @@ fn ring_fill_ratio(key: &Node, step_width: impl FnOnce() -> f64, work: usize) ->
 /// their alignments differ, both have a paint other than a contour gradient, and neither has a
 /// brush or effects of its own. When either has a gradient that can be laid along or across the path
 /// (not a freeform one), neither has a mode that lays it so: a step takes its mode from the nearer
-/// key, even from a solid stroke. A pattern stroke's steps take paint and mode from one key, so the
-/// mode it keeps does not count.
+/// key, even from a solid stroke. The mode that a pattern or freeform stroke keeps does not count:
+/// a pattern's steps take paint and mode from one key, and so do a freeform gradient's, unless they
+/// are freeform, which no mode lays along or across the path.
 fn blends_edges(x: &StrokeLayer, y: &StrokeLayer) -> bool {
     let plain = |s: &StrokeLayer| {
         let painted = match source_paint(s) {
@@ -1319,8 +1320,16 @@ fn blends_edges(x: &StrokeLayer, y: &StrokeLayer) -> bool {
         };
         painted && s.brush.is_none() && s.effects.is_empty()
     };
-    let gradient = [x, y].iter().any(|s| matches!(source_paint(s), Paint::Gradient(g) if g.gradient.kind != GradientKind::Freeform));
-    let on_path = [x, y].iter().any(|s| s.gradient_mode != StrokeGradientMode::Within && !matches!(source_paint(s), Paint::Pattern { .. }));
+    let freeform = |g: &GradientPaint| g.gradient.kind == GradientKind::Freeform;
+    let gradient = [x, y].iter().any(|s| matches!(source_paint(s), Paint::Gradient(g) if !freeform(g)));
+    let on_path = [x, y].iter().any(|s| {
+        s.gradient_mode != StrokeGradientMode::Within
+            && match source_paint(s) {
+                Paint::Pattern { .. } => false,
+                Paint::Gradient(g) => !freeform(g),
+                _ => true,
+            }
+    });
     x.align != y.align && plain(x) && plain(y) && !(gradient && on_path)
 }
 
@@ -7790,6 +7799,11 @@ impl Drop for SingleStrokes {
     }
 }
 
+/// Whether a [`SingleStrokes`] made with `true` is in effect on this thread.
+pub(crate) fn single_strokes() -> bool {
+    SINGLE_STROKES.with(std::cell::Cell::get)
+}
+
 /// Evaluate a blend: the keys and generated steps in paint order. The steps keep to
 /// [`MAX_BLEND_STEPS`] in all ([`blend_steps`]).
 pub fn blend_expand(keys: &[Arc<Node>], spec: &BlendSpec) -> Vec<Node> {
@@ -7845,7 +7859,7 @@ pub(crate) fn blend_expand_with(
             }
             if j == 1 {
                 lerp.set_rings(spec.rings, share, RING_HULL_WORK / pair_count / n);
-                lerp.set_stroke_edges(spec.stroke_edges && !SINGLE_STROKES.with(std::cell::Cell::get));
+                lerp.set_stroke_edges(spec.stroke_edges && !single_strokes());
             }
             #[cfg(test)]
             EXPANDED_STEPS.with(|steps| steps.set(steps.get() + 1));
@@ -9536,7 +9550,7 @@ mod tests {
 
     /// A solid stroke that keeps a gradient mode gives it to the steps near it, so a gradient key
     /// beside it follows the plain rule. Solid and freeform strokes, which ignore the mode, take the
-    /// option whatever their modes.
+    /// option whatever their modes, a freeform one beside a linear gradient too.
     #[test]
     fn stroke_edges_look_at_the_gradient_mode_a_solid_stroke_keeps() {
         let across = restroked(aligned_key(200.0, 8.0, StrokeAlign::Outside), |s| s.gradient_mode = StrokeGradientMode::Across);
@@ -9546,8 +9560,9 @@ mod tests {
         let plain = pair.at(0.75);
         assert_eq!(pair.with_stroke_edges(true).at(0.75), plain);
         let freeform = restroked(solid.clone(), |s| s.paint = gradient_fill(red_to_blue(GradientKind::Freeform)));
-        for (key, what) in [(solid, "solid"), (freeform, "freeform")] {
-            let step = Lerp::new(&key, &across, (None, None)).with_stroke_edges(true).at(0.75);
+        let freeform_across = restroked(across.clone(), |s| s.paint = gradient_fill(red_to_blue(GradientKind::Freeform)));
+        for (key, other, what) in [(solid, &across, "solid"), (freeform, &across, "freeform"), (graded, &freeform_across, "linear beside freeform")] {
+            let step = Lerp::new(&key, other, (None, None)).with_stroke_edges(true).at(0.75);
             assert_eq!(stroke_rows(&step), [(StrokeAlign::Outside, 6.0), (StrokeAlign::Center, 2.0)], "{what}");
         }
     }

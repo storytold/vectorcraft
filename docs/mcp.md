@@ -23552,7 +23552,8 @@ closed paths or compound paths whose strokes have different alignments: halfway 
 outside stroke for the farther reach and, right above it, a centered stroke for the nearer one. A stroke that is not
 opaque and in Normal mode, or has a pattern, is drawn as an inside and an outside stroke that meet at the path. Expand
 gives those strokes. Dashes and width profiles interpolate as on other steps. Both strokes need a paint, and neither can
-have a brush, a contour gradient or a gradient along or across the path. Neither key can have effects, and the
+have a brush, a contour gradient or a gradient along or across the path. Beside a gradient, a solid stroke counts as
+laid along or across the path when that is the gradient setting it keeps. Neither key can have effects, and the
 strokes' width profiles cannot give a step more than about 1,000 points. Other pairs, and paths with an open subpath, switch halfway. An
 effect on the blend itself or on a group that holds it, when it reads an object's stroke as Outline Stroke does, reads
 the top one of a step's strokes. Two strokes that meet at the path can show a faint line there where the path crosses

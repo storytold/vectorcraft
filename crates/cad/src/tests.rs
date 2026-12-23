@@ -1451,11 +1451,12 @@ fn the_shadow_of_blend_steps_cropped_off_the_drawing_gives_a_warning() {
 }
 
 /// A blend step that draws two strokes for one, as its keys' alignments differ, is one line where
-/// every stroke is written as a line, inside another live object and under an effect too.
+/// every stroke is written as a line, inside another live object, in a symbol that one holds and
+/// under an effect too.
 #[test]
 fn a_blend_step_with_stroke_edges_is_one_line() {
     use vectorcraft_doc::{BlendSpacing, BlendSpec, Effect, StrokeAlign};
-    let lines = |stroke_edges: bool, nested: bool, moved: bool| {
+    let lines = |stroke_edges: bool, nested: bool, in_symbol: bool, moved: bool| {
         let d = doc_with(|d| {
             let keys = [(20.0, 4.0, StrokeAlign::Inside), (150.0, 8.0, StrokeAlign::Outside)].map(|(x, width, align)| {
                 let square = shapes::rectangle(Rect::new(x, 30.0, x + 30.0, 60.0));
@@ -1468,6 +1469,10 @@ fn a_blend_step_with_stroke_edges_is_one_line() {
             if moved {
                 blend.appearance.effects.push(Effect { id: "distort.transform".into(), params: serde_json::json!({"moveV": 10}), visible: true });
             }
+            if in_symbol {
+                d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Steps".into(), art: Arc::new(blend) });
+                blend = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Steps".into(), xf: Affine::IDENTITY });
+            }
             if !nested {
                 return vec![blend];
             }
@@ -1475,10 +1480,13 @@ fn a_blend_step_with_stroke_edges_is_one_line() {
         });
         kinds(&export(&d, &DxfOptions { preserve: Preserve::Editability, ..opts(&d) }).unwrap())
     };
-    for (nested, moved) in [(false, false), (true, false), (false, true)] {
-        let off = lines(false, nested, moved);
-        assert_eq!(off.len(), 5, "two keys and three steps, nested {nested}, moved {moved}: {off:?}");
-        assert_eq!(lines(true, nested, moved), off, "nested {nested}, moved {moved}");
+    for (nested, in_symbol, moved) in
+        [(false, false, false), (true, false, false), (false, true, false), (true, true, false), (false, false, true), (true, true, true)]
+    {
+        let what = format!("nested {nested}, in a symbol {in_symbol}, moved {moved}");
+        let off = lines(false, nested, in_symbol, moved);
+        assert_eq!(off.len(), 5, "two keys and three steps, {what}: {off:?}");
+        assert_eq!(lines(true, nested, in_symbol, moved), off, "{what}");
     }
 }
 

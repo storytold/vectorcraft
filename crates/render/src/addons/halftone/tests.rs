@@ -159,6 +159,31 @@ fn too_many_cells_draw_the_object_as_it_is() {
     assert!(art(&d, &n).is_none(), "no area");
 }
 
+/// The dots of a blend evaluated with single strokes, as a DXF export of lines does, are kept apart
+/// from the dots the canvas draws.
+#[test]
+fn dots_of_single_strokes_are_kept_apart() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, NodeKind, blend::SingleStrokes};
+    let mut d = Document::new(300.0, 200.0);
+    let keys = [(20.0, 8.0, StrokeAlign::Inside), (180.0, 16.0, StrokeAlign::Outside)].map(|(x, width, align)| {
+        let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), width);
+        look.stroke_mut().unwrap().align = align;
+        Arc::new(Node::path(d.alloc_id(), shapes::rectangle(Rect::new(x, 40.0, x + 50.0, 90.0)), look))
+    });
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), stroke_edges: true, ..Default::default() });
+    let mut n = Node::new(d.alloc_id(), NodeKind::Blend { children: keys.to_vec(), spec });
+    n.appearance.effects.push(Effect { id: HALFTONE.into(), params: json!({"frequency": 18}), visible: true });
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, n.clone()).unwrap();
+    let drawn = art(&d, &n);
+    assert!(drawn.is_some());
+    {
+        let _single = SingleStrokes::set(true);
+        assert_ne!(art(&d, &n), drawn, "the dots kept for the canvas are not used");
+    }
+    assert_eq!(art(&d, &n), drawn, "the dots of single strokes are not used");
+}
+
 /// The art drawn while a 3D and Materials panel control is dragged samples the 3D effect under the
 /// halftone at Low quality, and is kept apart from the art sampled at the effect's own quality.
 #[test]
