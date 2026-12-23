@@ -1437,8 +1437,9 @@ fn writes_whole_path(v: &Value, path: &str) -> bool {
 
 /// The strings that `v`'s path params hold at any depth, as the command they are for reads them
 /// ([`ParamsPlace`]), that name a file inside the write roots; `v`, found at `place`, is a path
-/// param's value when `path_param` is set. The files `xrefPaths` gives are only read, so they are left
-/// out ([`ParamsPlace::holds_named_files`]).
+/// param's value when `path_param` is set. The files `xrefPaths` gives are only read
+/// ([`ParamsPlace::holds_named_files`]), and a dialog field's name does not tell whether its dialog reads
+/// or writes the file its `value` names, so both are left out.
 fn written_paths(v: &Value, place: ParamsPlace, path_param: bool, out: &mut Vec<String>) {
     use vectorcraft_engine::file_access::{Access, current};
     match v {
@@ -1452,8 +1453,9 @@ fn written_paths(v: &Value, place: ParamsPlace, path_param: bool, out: &mut Vec<
         Value::Object(fields) => {
             let carried = ParamsPlace::carried(fields);
             for (key, item) in fields {
-                let (below, location) = place.member(sent_name(fields, key), carried);
-                if !below.holds_named_files() {
+                let dialog_value = key == "value" && fields.get("field").is_some_and(Value::is_string);
+                let (below, location) = place.member(key, carried);
+                if !dialog_value && !below.holds_named_files() {
                     written_paths(item, below, location.is_some(), out);
                 }
             }

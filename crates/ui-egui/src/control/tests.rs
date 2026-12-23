@@ -425,26 +425,21 @@ fn a_reply_hides_the_xref_paths_the_request_sent() {
 
 /// The `value` a request gives a dialog's path field counts as that field's param, alone or in a
 /// `fields` list: its relative paths outside the read root are hidden, also as the absolute paths the
-/// dialog keeps, and one inside the write roots counts among the paths given. The value of another
-/// field is not a path.
+/// dialog keeps. The value of another field is not a path.
 #[test]
 fn a_dialog_fields_value_is_read_as_the_field_it_sets() {
     let base = crate::tests_folder::Folder::new("dialog-xrefs");
-    let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[base.as_path()], &[base.as_path()]).unwrap();
-    let inside = base.join("out.svg").to_string_lossy().into_owned();
+    let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[base.as_path()], &[]).unwrap();
     let one = json!({"field": "xrefPaths", "value": {"Plan": "private/plan.dxf"}});
-    let list =
-        json!({"fields": [{"field": "layout", "value": "a/b"}, {"field": "file", "value": "private/log.txt"}, {"field": "path", "value": inside}]});
+    let list = json!({"fields": [{"field": "layout", "value": "a/b"}, {"field": "file", "value": "private/log.txt"}]});
     let kept = std::path::absolute("private/plan.dxf").unwrap().to_string_lossy().into_owned();
     let mut reply = json!({"result": {"dialog": {"fields": {"xrefPaths": {"Plan": kept}}}}});
-    let (mut sent, mut given) = (Vec::new(), Vec::new());
+    let mut sent = Vec::new();
     vectorcraft_engine::file_access::confine(roots.as_ref(), || {
         super::sent_paths(&list, &mut sent);
-        super::written_paths(&list, vectorcraft_engine::cmd::ParamsPlace::top(None), false, &mut given);
         super::Hiding::default().hide(&mut reply, &one);
     });
     assert_eq!(sent, [("loaded/private/log.txt".to_string(), "loaded/log.txt".to_string())]);
-    assert_eq!(given, [inside]);
     assert_eq!(reply["result"]["dialog"]["fields"]["xrefPaths"], json!({"Plan": "plan.dxf"}));
 }
 
@@ -471,17 +466,18 @@ fn a_web_link_where_links_are_taken_is_not_a_sent_path() {
     assert_eq!(names, ["loaded/g.js", "loaded/a.js", "loaded/e.dxf", "loaded/f.dxf"], "{sent:?}");
 }
 
-/// A request only reads the files `dxf.xrefPaths` gives, so one inside the write roots is not among the
-/// files it wrote, as the request's or as a dialog field's param; a `path` next to it is.
+/// A request only reads the files `dxf.xrefPaths` gives, and a dialog field may name a file that is only
+/// read, so neither counts as a file the request wrote inside the write roots; a command's `path` does.
 #[test]
-fn xref_paths_inside_the_write_roots_are_not_written_paths() {
+fn xref_paths_and_dialog_values_are_not_written_paths() {
     let base = crate::tests_folder::Folder::new("written-xrefs");
     let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[], &[&*base]).unwrap();
     let xref = base.join("plan.dxf").to_string_lossy().into_owned();
     let out = base.join("out.svg").to_string_lossy().into_owned();
     let sent = json!({"commands": [
         {"command": "document.open", "params": {"dxf": {"xrefPaths": {"Plan": xref}}}},
-        {"field": "xrefPaths", "value": {"Plan": xref}},
+        {"field": "xrefPaths", "value": {"path": xref}},
+        {"field": "path", "value": xref},
         {"command": "document.save", "params": {"path": out}},
     ]});
     let mut given = Vec::new();

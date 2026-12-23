@@ -1075,7 +1075,8 @@ the suite) keep the agent to the folders you give it:
   request succeeded or failed, so that the reply reads the same either way. The one exception is the `path`
   and `files` entries of a reply's result, a `command.batch` step's result included, that name the file the
   request wrote inside the write roots at the path the request gave: they stay as
-  given, as for the save and export replies above. A path param (`path`, `file`,
+  given, as for the save and export replies above. The files `dxf.xrefPaths` gives and the `value` of a dialog field
+  (also when the request confirms the dialog) do not count as files the request wrote. A path param (`path`, `file`,
   `destinationFolder` and the like, each file `dxf.xrefPaths` gives, and the `value` of a dialog field with such a
   name) counts with a relative path too; a URL other than a `file:` one in a dialog's `file` field, or in the `file` of
   `svgInteractivity.addFile` and `svgInteractivity.removeFile`, is not a path. The hidden libraries' ids and paths are
