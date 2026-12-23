@@ -1456,7 +1456,9 @@ An **importer** gets the bytes of the file being opened, as they are (not JSON),
   After a filter's run or a tool's gesture, the anchors and segments picked on a returned path stay picked while the
   path has as many subpaths as before, each still open or closed and with as many anchors, so the next run or gesture
   is given them again. A path with other anchors, or with the same points in another order (a reversed path), is
-  selected whole. The picked members of a compound path stay selected in the same way.
+  selected whole. The picked members of a compound path stay selected in the same way while all its members keep their
+  anchors. The host goes by the numbers: a path returned both moved and with its anchors in another order keeps the
+  picks at their old numbers.
 
   Picking an anchor on a compound path's member selects the member, which a filter is not given on its own. When a
   filter is given the compound path, through `ids` or an input scope for example, its `selected` lists the picks on its
@@ -2092,8 +2094,9 @@ The realm has no `$`, `File`, `Folder`, `app`, `#include` or other part of the s
 command access, and no clock: `Date.now()` is `NaN`. A run gets a filter's instruction budget (one budget for the top
 level and the call, plus the budget per byte of input) and wall-clock budget, checked between slices of 1,000,000
 instructions, where Cancel stops it too; its heap is at most the interpreter's default heap and the plug-in's memory cap (512 MiB), whichever is smaller, and
-an input and parameters larger than an eighth of the heap fail the run with the memory-budget error for a selection
-too large to hand over. A thrown error, a limit, a missing `run`, a result that is not an object JSON can write, or an
+the input and the parameters share an eighth of the heap, as they share [half the memory
+cap](#reading-type-images-and-symbols) of a WebAssembly filter: past it, pixels, text and picks are left out, and paths
+that still don't fit fail the run with the memory-budget error for a selection too large to hand over. A thrown error, a limit, a missing `run`, a result that is not an object JSON can write, or an
 output larger than 64 MiB fails the run, and the document and undo history stay as they were. The error names the
 plug-in, its script and, for an error in the script, the line and column, for example `plug-in exceeded its
 instruction budget (org.example.tint, tint.js line 3, column 5)`.

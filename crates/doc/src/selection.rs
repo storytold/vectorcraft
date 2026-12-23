@@ -6,7 +6,7 @@ use std::sync::Arc;
 use craft_geom::{Affine, PathData};
 use serde::{Deserialize, Serialize};
 
-use crate::{Document, NodeId, NodeKind};
+use crate::{Document, Node, NodeId, NodeKind};
 
 /// (subpath index, anchor index) inside a path.
 pub type AnchorRef = (usize, usize);
@@ -214,23 +214,26 @@ impl Selection {
     /// [`Self::set`] after an edit made document `before` into `after`, keeping the direct-selected
     /// anchors and segments of each of `ids` that was selected before and is a path whose anchors
     /// still have their numbers ([`keeps_numbers`]). In place of a compound path that was not
-    /// selected itself, its members with such picks stay selected. Any other object is selected
-    /// whole.
+    /// selected itself, its members with such picks stay selected, unless any of its members was
+    /// added, removed or numbered anew: the others may then hold another's subpaths. Any other
+    /// object is selected whole.
     pub fn set_keeping_picks(&mut self, ids: impl IntoIterator<Item = NodeId>, before: &Document, after: &Document) {
         let mut anchors = std::mem::take(&mut self.anchors);
         let mut segments = std::mem::take(&mut self.segments);
         let was: HashSet<NodeId> = self.objects.iter().copied().collect();
-        let keeps = |id: NodeId| {
-            let path = |doc: &Document| doc.node(id).and_then(|n| n.path_data()).cloned();
-            was.contains(&id) && path(before).zip(path(after)).is_some_and(|(b, a)| keeps_numbers(&b, &a))
+        let keeps = |before: Option<&Node>, after: Option<&Node>| {
+            let paths = before.and_then(|n| n.path_data()).zip(after.and_then(|n| n.path_data()));
+            paths.is_some_and(|(b, a)| keeps_numbers(b, a))
         };
-        anchors.retain(|id, _| keeps(*id));
+        anchors.retain(|id, _| was.contains(id) && keeps(before.node(*id), after.node(*id)));
         segments.retain(|id, _| anchors.contains_key(id));
         let mut objects = Vec::new();
         for id in ids {
-            let members: Vec<NodeId> = match after.node(id).map(|n| &n.kind) {
-                Some(NodeKind::Compound { children, .. }) if !was.contains(&id) => {
-                    children.iter().map(|c| c.id).filter(|c| anchors.contains_key(c)).collect()
+            let members: Vec<NodeId> = match (before.node(id).map(|n| &n.kind), after.node(id).map(|n| &n.kind)) {
+                (Some(NodeKind::Compound { children: old, .. }), Some(NodeKind::Compound { children: new, .. }))
+                    if !was.contains(&id) && old.len() == new.len() && old.iter().zip(new).all(|(b, a)| b.id == a.id && keeps(Some(b), Some(a))) =>
+                {
+                    new.iter().map(|c| c.id).filter(|c| anchors.contains_key(c)).collect()
                 }
                 _ => Vec::new(),
             };
@@ -810,7 +813,8 @@ impl Selection {
 
 /// Do the anchors of path `before` have the same numbers in `after`: as many subpaths, each as open
 /// or closed and with as many anchors, and none with the same points in another order, as reversing
-/// a path or moving its start point leaves them?
+/// a path or moving its start point leaves them? Points that were moved as well as put in another
+/// order can't be told from points that were only moved.
 fn keeps_numbers(before: &PathData, after: &PathData) -> bool {
     let points = |s: &craft_geom::SubPath| -> Vec<(f64, f64)> { s.anchors.iter().map(|a| (a.p.x, a.p.y)).collect() };
     let sorted = |mut points: Vec<(f64, f64)>| {

@@ -1,7 +1,6 @@
 use std::sync::Arc;
 
 use super::*;
-use crate::Node;
 
 #[test]
 fn renumber_anchors_checks_direction_for_each_subpath() {
@@ -54,6 +53,33 @@ fn picks_are_kept_where_their_numbers_still_fit() {
     assert_eq!(s.objects, [moved, longer, opened, reversed, unselected]);
     assert_eq!(s.anchors, BTreeMap::from([(moved, BTreeSet::from([(0, 1), (0, 2)]))]));
     assert_eq!(s.segments, BTreeMap::from([(moved, BTreeSet::from([(0, 1)]))]));
+}
+
+/// A compound path's picked member stays selected in its place after an edit that moves its
+/// subpaths. Once a member is gone, the ones after it may hold other subpaths: it is selected whole.
+#[test]
+fn a_compound_member_keeps_its_picks_while_every_member_does() {
+    let mut before = Document::new(100.0, 100.0);
+    let square = |x: f64| craft_geom::shapes::rectangle(craft_geom::Rect::new(x, 0.0, x + 10.0, 10.0));
+    let members = |ids: &[NodeId], from: f64| {
+        let member = |(i, id): (usize, &NodeId)| Arc::new(Node::path(*id, square(from + i as f64 * 20.0), crate::Appearance::default()));
+        NodeKind::Compound { children: ids.iter().enumerate().map(member).collect(), rule: craft_geom::FillRule::NonZero }
+    };
+    let ids: Vec<NodeId> = (0..3).map(|_| before.alloc_id()).collect();
+    let compound = Node::new(before.alloc_id(), members(&ids, 0.0));
+    let compound = before.insert(before.default_layer(), 0, compound).unwrap();
+    let mut picked = Selection::default();
+    picked.set([ids[1]]);
+    picked.anchors.insert(ids[1], BTreeSet::from([(0, 2)]));
+    // The members after the edit, whose subpaths start `from` there, and what is then selected.
+    for (left, from, selected) in [(&ids[..], 5.0, ids[1]), (&ids[..2], 20.0, compound)] {
+        let mut after = before.clone();
+        after.node_mut(compound).unwrap().kind = members(left, from);
+        let mut s = picked.clone();
+        s.set_keeping_picks([compound], &before, &after);
+        assert_eq!(s.objects, [selected]);
+        assert_eq!(s.anchors.is_empty(), selected == compound);
+    }
 }
 
 #[test]
