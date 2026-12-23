@@ -711,9 +711,29 @@ impl Interp<'_> {
         d.insert(Key::name("FontMatrix"), matrix_obj(Affine::scale(0.001)));
         d.insert(Key::name("FontBBox"), Obj::array(vec![Obj::Int(0), Obj::Int(-250), Obj::Int(1000), Obj::Int(1000)]));
         d.insert(Key::name("Encoding"), Obj::array(vec![Obj::name(".notdef"); 256]));
+        d.insert(Key::name("CharStrings"), Obj::Dict(self.char_strings(&text)?));
         let font = DictRef::new(d);
         self.fonts.borrow_mut().insert(key, Obj::Dict(font.clone()));
         Ok(font)
+    }
+
+    /// `CharStrings` for a font of name `name` whose program isn't in the file: the glyphs type in
+    /// it can show, by name ([`listed_glyphs`]). Programs look a glyph up there to learn whether the
+    /// font has it (`/CharStrings get /Agrave known`). The entries are empty strings, and fonts with
+    /// the same glyphs share one dictionary.
+    fn char_strings(&mut self, name: &str) -> Res<DictRef> {
+        // Finding the font costs about what it does when type is laid out in it (`set_text_in`),
+        // so names made up in a loop run out of the budget.
+        self.spend(300)?;
+        let glyphs = listed_glyphs(name);
+        if let Some((_, d)) = self.char_strings.iter().find(|(of, _)| *of == glyphs) {
+            return Ok(d.clone());
+        }
+        self.alloc(glyphs.len() * 64)?;
+        let none = Obj::string(vec![]);
+        let d = DictRef::new(glyphs.iter().map(|n| (Key::name(n), none.clone())).collect());
+        self.char_strings.push((glyphs, d.clone()));
+        Ok(d)
     }
 
     /// Font name `name` as a CIDFont's name and the name of a predefined CMap other than a Unicode
@@ -2016,6 +2036,36 @@ fn standard_name(code: u8, iso: bool) -> &'static str {
         (true, 0xa1..=0xff) => crate::latin::high_name(code).unwrap_or(".notdef"),
         _ => ".notdef",
     }
+}
+
+/// The glyph names [`named_char`] reads that the Symbol font has (PLRM 3rd ed., Appendix E).
+const SYMBOL_GLYPHS: &str = "space exclam numbersign percent ampersand parenleft parenright plus comma period slash zero one two three four five six \
+                             seven eight nine colon semicolon less equal greater question bracketleft bracketright underscore braceleft bar \
+                             braceright Euro lessequal fraction infinity florin degree plusminus greaterequal multiply partialdiff bullet divide \
+                             notequal approxequal ellipsis logicalnot product summation integral radical lozenge Omega Delta mu pi";
+
+/// The glyph names a font of name `name` whose program isn't in the file has: `.notdef`, and those
+/// type can be set by ([`named_char`]) whose character the face it is set in has a glyph for. The
+/// Symbol font has only its own ([`SYMBOL_GLYPHS`]), and of a dingbats font's names only `space`
+/// is read: a face that stands in for either has Latin letters the font doesn't.
+fn listed_glyphs(name: &str) -> Vec<&'static str> {
+    use skrifa::raw::ps::encoding::PredefinedEncoding;
+    static READ: std::sync::LazyLock<Vec<(&str, char)>> = std::sync::LazyLock::new(|| {
+        let standard = (0x20u8..=0xff).map(|c| PredefinedEncoding::Standard.name(c));
+        let mut names: Vec<_> = standard.chain(crate::latin::names()).filter(|n| *n != ".notdef").collect();
+        names.sort_unstable();
+        names.dedup();
+        names.into_iter().filter_map(|n| Some((n, named_char(0, n)?))).collect()
+    });
+    let (family, style, version, _) = document_font_kept(name, None, None);
+    let Some(face) = vectorcraft_text::FontDb::global().face_version(&family, &style, version.as_deref()) else { return vec![".notdef"] };
+    let named = split_name(bare_name(name)).0.to_ascii_lowercase();
+    let has = |glyph: &str| match named.as_str() {
+        "symbol" => SYMBOL_GLYPHS.split(' ').any(|n| n == glyph),
+        n if n.contains("dingbats") || n.contains("wingdings") || n.contains("webdings") => glyph == "space",
+        _ => true,
+    };
+    std::iter::once(".notdef").chain(READ.iter().filter(|(n, c)| has(n) && face.covers(*c)).map(|(n, _)| *n)).collect()
 }
 
 /// Most Type 1 fonts read from their encrypted parts.

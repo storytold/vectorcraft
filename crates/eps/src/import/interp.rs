@@ -118,6 +118,9 @@ pub(crate) struct Interp<'a> {
     /// The Type 1 fonts read from the encrypted part of their programs, by the `CharStrings`
     /// dictionary given to their font dictionaries (see `type1`).
     pub type1: Vec<(DictRef, Rc<super::type1::Font>)>,
+    /// The `CharStrings` dictionaries of the fonts the file only names, by the glyph names they list
+    /// (see `text`).
+    pub char_strings: Vec<(Vec<&'static str>, DictRef)>,
     /// The CIDFonts a FontSet's Compact Font Format data defined, by their dictionaries: the
     /// data and the font's index in it (see `cid`).
     pub cff: Vec<(DictRef, Rc<super::cid::Cff>)>,
@@ -271,6 +274,7 @@ impl<'a> Interp<'a> {
             type42: vec![],
             cmaps: vec![],
             type1: vec![],
+            char_strings: vec![],
             cff: vec![],
             cid_subrs: vec![],
             cmap_font: 0,
