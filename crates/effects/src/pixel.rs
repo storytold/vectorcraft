@@ -726,7 +726,8 @@ impl PixelFx {
 
     /// How far (document units) from a pixel the content that decides it lies, with lines of the
     /// raster grid `line` apart ([`PixelSpace::line`]); `None` when that is anywhere in the object
-    /// (Radial Blur, and the filters that turn a share of the object's tones black and white).
+    /// (Radial Blur, the filters that turn a share of the object's tones black and white, and those
+    /// that measure where the object ends).
     pub fn reach(&self, line: f64) -> Option<f64> {
         match *self {
             PixelFx::RadialBlur { .. } => None,

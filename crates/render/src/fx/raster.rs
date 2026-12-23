@@ -613,13 +613,16 @@ pub(super) fn widest_pixel(dragging: bool, area: f64, budget: f64) -> f64 {
     over.sqrt().clamp(1.0, 64.0)
 }
 
-/// The part of the content (document units) whose colors the effects `after` it carry into
-/// `visible`, drawn with pixels `px` document units wide.
-pub(super) fn carried_window(visible: Rect, after: &[RasterFx], px: f64) -> Rect {
-    after.iter().fold(visible, |w, fx| {
-        let o = fx.carries(w) + fx.pixels_around() * px;
-        w.inflate(o, o)
-    })
+/// The part of the content (document units) that the effects `after` it need to draw `visible`, with
+/// raster grid lines `line` apart and pixels `px` document units wide: what they paint into it and
+/// what they look at around that, or all of the content, which lies in `whole`, when one of them
+/// looks anywhere in the object.
+pub(super) fn carried_window(visible: Rect, whole: Rect, after: &[RasterFx], line: f64, px: f64) -> Rect {
+    let window = after.iter().try_fold(visible, |w, fx| {
+        let o = fx.carries(w).max(looks_around(fx, line)?) + fx.pixels_around() * px;
+        Some(w.inflate(o, o))
+    });
+    window.unwrap_or(whole)
 }
 
 /// The content of an object with Photoshop-style effects as filtered pixels, drawn at
