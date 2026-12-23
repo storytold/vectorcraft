@@ -712,6 +712,7 @@ impl Renderer {
         self.let_go_of_measured();
         self.placed_arts.sweep(g);
         self.brushes.entries.sweep(g);
+        self.brushes.bounds.sweep(g);
         self.live.sweep(g);
     }
 

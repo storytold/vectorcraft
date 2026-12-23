@@ -385,24 +385,13 @@ impl Measure<'_, '_> {
             }
             let Some(brush) = self.brushes.stroke(doc, stroke) else { return acc };
             let along = apply(item_effects(item), path, &ctx.item(item));
-            let art = vectorcraft_brush::stroke_pieces(doc, &brush, &along, stroke).iter().fold(None, |acc, piece| union_opt(acc, self.piece(piece)));
+            let art = pieces_bounds(self.symbols, &vectorcraft_brush::stroke_pieces(doc, &brush, &along, stroke));
             let Some(art) = art else { return acc };
             let (b, frame) = (spread(self.symbols, &item_raster(ran, drawn), art), along.bounding_box());
             let reach = (frame.x0 - b.x0).max(frame.y0 - b.y0).max(b.x1 - frame.x1).max(b.y1 - frame.y1);
             self.reach.set(self.reach.get().max(reach));
             union_opt(acc, Some(b))
         })
-    }
-
-    /// The bounds of `piece` of a stroke's brush art, without the unpainted objects in it such as a
-    /// tile's frame. A piece draws whatever its own visibility.
-    fn piece(&self, piece: &Node) -> Option<Rect> {
-        if !crate::bounds::result_piece_paints(piece) {
-            return None;
-        }
-        let mut art = crate::bounds::painted_result_art(self.symbols.document(), piece);
-        art.visible = true;
-        effect_cull_bounds(self.symbols, &art)
     }
 
     /// Can `n` or an object in it draw brush art, as far as its strokes, its plug-in effects and the
@@ -438,6 +427,16 @@ impl Measure<'_, '_> {
     }
 }
 
+/// The bounds of `pieces`, a stroke's brush art, without the unpainted objects in them such as a
+/// tile's frame. A piece draws whatever its own visibility.
+pub(crate) fn pieces_bounds<P: std::borrow::Borrow<Node>>(symbols: &SymbolBoxes, pieces: &[P]) -> Option<Rect> {
+    pieces.iter().map(<P as std::borrow::Borrow<Node>>::borrow).filter(|p| crate::bounds::result_piece_paints(p)).fold(None, |acc, piece| {
+        let mut art = crate::bounds::painted_result_art(symbols.document(), piece);
+        art.visible = true;
+        union_opt(acc, effect_cull_bounds(symbols, &art))
+    })
+}
+
 /// The largest axis-aligned expansion of a square under the linear transform.
 fn geometric_scale(xf: Affine) -> f64 {
     let [a, b, c, d, _, _] = xf.as_coeffs();
@@ -471,6 +470,44 @@ mod tests {
         let mut t = TextObject::point(Point::new(20.0, 50.0), "A", style.clone());
         t.runs.push(TextRun::inline(InlineArt::new("Nib"), style));
         (file, Node::new(NodeId(2), NodeKind::Text(Box::new(t))))
+    }
+
+    fn effect(id: &str, params: serde_json::Value) -> vectorcraft_doc::Effect {
+        vectorcraft_doc::Effect { id: id.into(), params, visible: true }
+    }
+
+    /// The brush art under a group's Drop Shadow is measured without the shadow's reach, and in a
+    /// hidden group as in a shown one.
+    #[test]
+    fn brush_art_before_raster_leaves_out_the_objects_own_effects_and_visibility() {
+        let (doc, _) = inline_nib_file();
+        let symbols = doc.symbol_boxes();
+        let mut group = Node::group(NodeId(3), vec![doc.symbols[0].art.clone()]);
+        let plain = brush_art_bounds(&symbols, &group).unwrap();
+        group.appearance.effects.push(effect("stylize.dropShadow", serde_json::json!({"x": 0, "y": 0, "blur": 20})));
+        assert_ne!(brush_art_bounds(&symbols, &group), Some(plain), "the shadow reaches past the brush art");
+        for visible in [true, false] {
+            group.visible = visible;
+            assert_eq!(brush_art_bounds_before_raster(&symbols, &group), Some(plain), "visible: {visible}");
+        }
+    }
+
+    /// Rasterize's 72 pt pixels at 1 ppi start at the top left corner of a 3D object with a brushed
+    /// stroke, so its image reaches no further left or up than the object.
+    #[test]
+    fn a_coarse_image_of_brushed_3d_art_starts_at_its_corner() {
+        let (doc, _) = inline_nib_file();
+        let symbols = doc.symbol_boxes();
+        let mut solid = (*doc.symbols[0].art).clone();
+        let mut fill = vectorcraft_doc::FillLayer::new(Paint::solid(Color::BLACK));
+        fill.effects.push(effect("threeD.extrude", serde_json::json!({"depth": 20.0, "position": "isometricTop"})));
+        solid.appearance.items.insert(0, AppearanceItem::Fill(fill));
+        solid.kind = Node::path(NodeId(1), shapes::rectangle(Rect::new(40.0, 40.0, 60.0, 60.0)), Default::default()).kind;
+        let plain = brush_art_bounds(&symbols, &solid).unwrap();
+        solid.appearance.effects.push(effect("rasterize", serde_json::json!({"useDocumentResolution": false, "resolution": 1})));
+        let image = brush_art_bounds(&symbols, &solid).unwrap();
+        assert!((image.x0 - plain.x0).abs() < 1e-6 && (image.y0 - plain.y0).abs() < 1e-6, "{image:?} of {plain:?}");
+        assert!(image.x1 > plain.x1 + 1.0, "{image:?} of {plain:?}");
     }
 
     /// Past the placement budget, a placed file's cached measurement counts for one inline nesting

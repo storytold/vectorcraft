@@ -421,21 +421,72 @@ fn rasterize_takes_in_brush_art_wider_than_the_stroke() {
     assert!(pixel(&r, 100, 52)[3] > 128, "{:?}", pixel(&r, 100, 52));
 }
 
+/// Give the 3 pt. Round brush of `d` a round nib of `size` pt.
+fn set_nib(d: &mut Document, size: f64) {
+    let mut lib = vectorcraft_brush::library(d);
+    let Some(vectorcraft_brush::BrushKind::Calligraphic(c)) = lib.iter_mut().find(|b| b.name == "3 pt. Round").map(|b| &mut b.kind) else {
+        panic!("the 3 pt. Round brush")
+    };
+    c.size = size;
+    vectorcraft_brush::store(d, &lib);
+}
+
+/// An effect on a brushed stroke itself is made over all of the brush art, here a 40 pt nib on a
+/// 1 pt stroke: along the path, along the path a Transform effect of the object or of the stroke
+/// makes, and with an arrowhead on the stroke. The brush art is made and measured once for two
+/// frames, and measured once when the brush cache has no room for it.
+#[test]
+fn effects_of_a_brushed_stroke_hold_its_brush_art() {
+    let moved = Effect { id: "distort.transform".into(), params: json!({"moveH": 90}), visible: true };
+    for (id, params) in [("rasterize", json!({})), ("blur.gaussian", json!({"radius": 2}))] {
+        for what in ["plain", "moved object", "moved stroke", "arrowhead"] {
+            let mut d = Document::new(200.0, 100.0);
+            set_nib(&mut d, 40.0);
+            let mut ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+            let st = ap.stroke_mut().unwrap();
+            st.brush = Some("3 pt. Round".into());
+            match what {
+                "moved stroke" => st.effects.push(moved.clone()),
+                "arrowhead" => st.start_arrow = Some(vectorcraft_doc::Arrowhead::Triangle),
+                _ => {}
+            }
+            st.effects.push(Effect { id: id.into(), params: params.clone(), visible: true });
+            let mut n = Node::path(d.alloc_id(), shapes::line((40.0, 30.0).into(), (40.0, 70.0).into()), ap);
+            if what == "moved object" {
+                n.appearance.effects.push(moved.clone());
+            }
+            let l = d.layers[0].id;
+            d.insert(Some(l), 0, n).unwrap();
+            let opts = RenderOptions { background: None, artboards: false, ..Default::default() };
+            let mut r = Renderer::new();
+            let first = r.render(&d, 200, 100, Affine::IDENTITY, &opts);
+            // 15.5 pt right of the line, inside the nib's 20 pt.
+            let (nib, before) = if what.starts_with("moved") { (145, 55) } else { (55, 145) };
+            assert!(pixel(&first, nib, 50)[3] > 240, "{id}, {what}: {:?}", pixel(&first, nib, 50));
+            assert_eq!(pixel(&first, before, 50)[3], 0, "{id}, {what}");
+            let made = r.brushes.made;
+            assert_eq!(r.render(&d, 200, 100, Affine::IDENTITY, &opts).pixels, first.pixels, "{id}, {what}");
+            assert_eq!((made, r.brushes.made), (1, 1), "{id}, {what}: the brush art measured is the art drawn");
+            assert_eq!(r.brushes.measured, 1, "{id}, {what}: and it is measured once");
+
+            // The bounds are kept where the brush cache has no room for the art.
+            let mut full = Renderer::new();
+            full.brushes.entries = FrameCache::new(0, 0);
+            for frame in 1..=2 {
+                assert_eq!(full.render(&d, 200, 100, Affine::IDENTITY, &opts).pixels, first.pixels, "{id}, {what}, frame {frame}");
+                assert_eq!(full.brushes.measured, 1, "{id}, {what}, no room, frame {frame}");
+            }
+        }
+    }
+}
+
 /// A renderer that drew the Rasterize image of a group or a symbol instance keeps its bounds, and
 /// measures it again when the brush of a path in it changes while the object stays the same.
 #[test]
 fn a_rasterize_image_grows_with_the_brush_of_the_paths_in_it() {
-    let size = |d: &mut Document, size: f64| {
-        let mut lib = vectorcraft_brush::library(d);
-        let Some(vectorcraft_brush::BrushKind::Calligraphic(c)) = lib.iter_mut().find(|b| b.name == "3 pt. Round").map(|b| &mut b.kind) else {
-            panic!("the 3 pt. Round brush")
-        };
-        c.size = size;
-        vectorcraft_brush::store(d, &lib);
-    };
     for what in ["a group", "a symbol instance"] {
         let mut d = Document::new(200.0, 100.0);
-        size(&mut d, 10.0);
+        set_nib(&mut d, 10.0);
         let mut ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
         ap.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
         let line = Node::path(d.alloc_id(), shapes::line((60.0, 50.0).into(), (140.0, 50.0).into()), ap);
@@ -453,7 +504,7 @@ fn a_rasterize_image_grows_with_the_brush_of_the_paths_in_it() {
         // 12 pt below the line: outside a 10 pt nib and inside a 40 pt one.
         assert_eq!(pixel(&r.render(&d, 200, 100, Affine::IDENTITY, &opts), 100, 62)[3], 0, "{what}");
         assert_eq!(r.rasterize_bounds.len(), 1, "{what}");
-        size(&mut d, 40.0);
+        set_nib(&mut d, 40.0);
         assert!(pixel(&r.render(&d, 200, 100, Affine::IDENTITY, &opts), 100, 62)[3] > 250, "{what}");
     }
 }

@@ -1092,3 +1092,18 @@ fn rasterize_holds_brush_art_of_moved_clipping_blended_and_repeated_paths() {
         assert!(apart(before, after) <= 2.0, "{what}, Expand Appearance: {after:?}, {before:?} before");
     }
 }
+
+/// The raster budget charges the Rasterize image of a hidden clip group with a brushed clipping
+/// path as many pixels as the image of the same group when it is shown.
+#[test]
+fn the_rasterize_image_of_hidden_brush_art_counts_its_whole_size() {
+    let (mut s, n) = nib_art("a clip group");
+    s.execute("effect.apply", &json!({"effect": "rasterize", "params": {"background": "transparent"}, "ids": [n.0]})).unwrap();
+    let d = &s.doc().unwrap().doc;
+    let shown = d.node(n).cloned().unwrap();
+    let mut hidden = shown.clone();
+    hidden.visible = false;
+    let pixels = |n| crate::cmd::rasterfx::raster_pixels(d, n, false, true);
+    assert!(pixels(&shown) > 0);
+    assert_eq!(pixels(&hidden), pixels(&shown));
+}

@@ -1884,8 +1884,17 @@ impl Renderer {
             let orule = if item.is_fill() { rule } else { FillRule::NonZero };
             // Each item's shadows get their own cache slots.
             // Rasterize measures the painted area. Explicit clips keep the original silhouette.
-            let bounds = outline.as_ref().zip(rasterize).map(|(outline, r)| rasterize_item_bounds(item, ig, rule, outline, f, r));
-            let reach = bounds.map_or(ib.inflate(outset, outset), |b| b.union(ib.inflate(outset, outset)));
+            // A brushed stroke paints its brush art, which can reach past the plain stroke.
+            let art = self.item_brush_bounds(f, n, source, item, ig);
+            let bounds = outline.as_ref().zip(rasterize).map(|(outline, r)| {
+                let plain = || rasterize_item_bounds(item, ig, rule, outline, f, r);
+                match art {
+                    Some(art) if outline.elements().is_empty() => art,
+                    Some(art) => art.union(plain()),
+                    None => plain(),
+                }
+            });
+            let reach = bounds.into_iter().chain(art).fold(ib.inflate(outset, outset), |acc, b| acc.union(b));
             let content = Content {
                 node: n,
                 owner: None,
@@ -1903,6 +1912,18 @@ impl Renderer {
                 break;
             }
         }
+    }
+
+    /// The bounds of the brush art that `item`, drawn for the item `source` of `n`, paints along
+    /// `ig` ([`Self::paint_item`]); `None` for a fill, a plain stroke and a stroke whose brush is
+    /// unknown.
+    fn item_brush_bounds(&mut self, f: &Frame, n: &Node, source: &AppearanceItem, item: &AppearanceItem, ig: &BezPath) -> Option<Rect> {
+        let item = crate::renderer::coverage_item(f, item);
+        let AppearanceItem::Stroke(st) = item.as_ref() else { return None };
+        if st.width <= 0.0 {
+            return None;
+        }
+        self.brush_bounds(f, n, ig, st, source)
     }
 
     /// Paint one fill or stroke of `n` on its geometry `ig` (bounds `ib`).

@@ -32,6 +32,21 @@ pub(crate) struct Entry {
     definitions: bool,
 }
 
+/// The cache key of brush art: node id, stroke item index, [`path_key`] of the stroked path,
+/// coverage mode.
+type BrushKey = (u64, usize, u64, bool);
+
+/// The bounds of brush art ([`Renderer::brush_bounds`]) and what they were measured with: the
+/// path, the stroke, the inputs of a raster of the object (the brush library among them), and the
+/// stroke trimming key with the placed documents' reads revision.
+pub(crate) struct ArtBounds {
+    path: BezPath,
+    stroke: StrokeLayer,
+    inputs: crate::fx::Inputs,
+    at: (u64, u64),
+    bounds: Option<Rect>,
+}
+
 /// Can the brush art of `brush` along a stroke `st` show symbol or pattern art: does the stroke
 /// paint with a pattern, or does the brush's own art show a symbol or a pattern?
 fn shows_definitions(brush: &Brush, st: &StrokeLayer) -> bool {
@@ -71,11 +86,17 @@ pub(crate) struct BrushCache {
     /// The names and art of the document's patterns and symbols ([`definitions`]) when the library
     /// was last validated, the art held weakly as the pattern tiles hold theirs.
     definitions: Vec<(String, Weak<Node>)>,
-    /// Brush art per (node id, stroke item index, [`path_key`] of the stroked path, coverage mode).
-    pub(crate) entries: FrameCache<(u64, usize, u64, bool), Entry>,
-    /// How many times [`Renderer::draw_brush`] made brush art.
+    /// Brush art per stroke and path.
+    pub(crate) entries: FrameCache<BrushKey, Entry>,
+    /// The bounds of the brush art of strokes with effects of their own, kept apart from the art so
+    /// that a frame that draws a kept image needs no art, whether or not `entries` has room for it.
+    pub(crate) bounds: FrameCache<BrushKey, ArtBounds>,
+    /// How many times [`Renderer::brush_pieces`] made brush art.
     #[cfg(test)]
     pub(crate) made: usize,
+    /// How many times [`Renderer::brush_bounds`] measured brush art.
+    #[cfg(test)]
+    pub(crate) measured: usize,
 }
 
 impl Default for BrushCache {
@@ -91,8 +112,11 @@ impl Default for BrushCache {
             placed: false,
             definitions: Vec::new(),
             entries: FrameCache::new(lru::BRUSH_BUDGET, 512),
+            bounds: FrameCache::new(lru::BRUSH_BOUNDS_BUDGET, 0),
             #[cfg(test)]
             made: 0,
+            #[cfg(test)]
+            measured: 0,
         }
     }
 }
@@ -248,7 +272,80 @@ fn path_key(bp: &BezPath) -> u64 {
     h.finish()
 }
 
+/// The key of the brush art along `bp` of the stroke that comes from item `source` of `n`.
+fn brush_key(f: &Frame, n: &Node, bp: &BezPath, source: &AppearanceItem) -> BrushKey {
+    // Coverage drawing can normalize an owned copy of a stroke. Identify its original item
+    // so two brushed rows of the same node still have independent cached pieces.
+    let idx = n.appearance.items.iter().position(|i| std::ptr::eq(i, source)).unwrap_or(usize::MAX);
+    (n.id.0, idx, path_key(bp), f.opts.coverage_opacity)
+}
+
 impl Renderer {
+    /// The brush that stroke `st` draws with in the document of `f`; `None` without one or when it
+    /// is unknown.
+    fn stroke_brush(&mut self, f: &Frame, st: &StrokeLayer) -> Option<Arc<Brush>> {
+        st.brush.as_ref()?;
+        self.brushes.library(f.doc, self.stamp);
+        self.brushes.stroke(st)
+    }
+
+    /// The bounds of the brush art of stroke `st` of `n` along `bp`, measured once while it is used
+    /// and nothing the art is made from or shows changes. `source` is the item of `n` that `st`
+    /// comes from. `None` when the stroke has no brush or an unknown one, and when its art paints
+    /// nothing.
+    pub(crate) fn brush_bounds(&mut self, f: &Frame, n: &Node, bp: &BezPath, st: &StrokeLayer, source: &AppearanceItem) -> Option<Rect> {
+        st.brush.as_ref()?;
+        // The inputs hold the key of the brush library, so a hit needs no brush: another document
+        // drawn in the frame (a placed file) parses the library again with new brushes.
+        let inputs = self.raster_inputs(f, n, crate::fx::Reads::of(n));
+        let at = (crate::effects::stroke::trim_key(), vectorcraft_doc::placed_document::reads_revision());
+        let (key, stamp) = (brush_key(f, n, bp, source), self.stamp);
+        if let Some(e) = self.brushes.bounds.get(&key, stamp)
+            && e.at == at
+            && e.inputs == inputs
+            && e.stroke == *st
+            && e.path == *bp
+        {
+            return e.bounds;
+        }
+        #[cfg(test)]
+        {
+            self.brushes.measured += 1;
+        }
+        let (pieces, _) = self.brush_pieces(f, n, bp, st, source)?;
+        // Drawing the art notes any stroke lobe fallback in it.
+        let bounds = crate::effects::stroke::without_lobe_fallback(|| crate::fx::pieces_bounds(f.symbols, &pieces));
+        let bytes = size_of::<(BrushKey, ArtBounds)>() + lru::path_bytes(bp);
+        let entry = ArtBounds { path: bp.clone(), stroke: st.clone(), inputs, at, bounds };
+        self.brushes.bounds.insert(key, entry, bytes, stamp);
+        bounds
+    }
+
+    /// The brush art of stroke `st` of `n` along `bp`, from the brush cache when it holds it, and
+    /// whether the cache keeps it. `source` is the item of `n` that `st` comes from. `None` when the
+    /// stroke has no brush or an unknown one.
+    fn brush_pieces(&mut self, f: &Frame, n: &Node, bp: &BezPath, st: &StrokeLayer, source: &AppearanceItem) -> Option<(Arc<Vec<Arc<Node>>>, bool)> {
+        let brush = self.stroke_brush(f, st)?;
+        let (key, stamp) = (brush_key(f, n, bp, source), self.stamp);
+        if let Some(e) = self.brushes.entries.get(&key, stamp)
+            && Arc::ptr_eq(&e.brush, &brush)
+            && e.stroke == *st
+            && e.path == *bp
+        {
+            return Some((e.pieces.clone(), true));
+        }
+        #[cfg(test)]
+        {
+            self.brushes.made += 1;
+        }
+        let pieces: Arc<Vec<Arc<Node>>> = Arc::new(vectorcraft_brush::stroke_pieces(f.doc, &brush, bp, st).into_iter().map(Arc::new).collect());
+        let bytes = size_of::<Entry>() + lru::path_bytes(bp) + pieces.iter().map(|p| lru::node_bytes(p)).sum::<usize>();
+        let definitions = shows_definitions(&brush, st);
+        let entry = Entry { path: bp.clone(), stroke: st.clone(), brush, pieces: pieces.clone(), definitions };
+        let kept = self.brushes.entries.insert(key, entry, bytes, stamp);
+        Some((pieces, kept))
+    }
+
     /// Paint stroke `st` of `n` (outline `bp`) with its brush. Returns false when the brush is
     /// unknown (the caller then draws a plain stroke).
     pub(crate) fn draw_brush(
@@ -260,36 +357,13 @@ impl Renderer {
         st: &StrokeLayer,
         source: &AppearanceItem,
     ) -> bool {
-        if st.brush.is_none() {
-            return false;
-        }
-        self.brushes.library(f.doc, self.stamp);
-        let Some(brush) = self.brushes.stroke(st) else { return false };
-        // Coverage drawing can normalize an owned copy of a stroke. Identify its original item
-        // so two brushed rows of the same node still have independent cached pieces.
-        let idx = n.appearance.items.iter().position(|i| std::ptr::eq(i, source)).unwrap_or(usize::MAX);
-        let key = (n.id.0, idx, path_key(bp), f.opts.coverage_opacity);
-        let stamp = self.stamp;
         let (pieces, kept, blend) = if let Some(plate) = f.brush_plate {
+            let Some(brush) = self.stroke_brush(f, st) else { return false };
             let (pieces, blend) = vectorcraft_brush::drawing_pieces(f.doc, &brush, bp, st, Some(plate));
             (Arc::new(pieces.into_iter().map(Arc::new).collect()), false, blend)
         } else {
-            match self.brushes.entries.get(&key, stamp) {
-                Some(e) if Arc::ptr_eq(&e.brush, &brush) && e.stroke == *st && e.path == *bp => (e.pieces.clone(), true, st.blend),
-                _ => {
-                    #[cfg(test)]
-                    {
-                        self.brushes.made += 1;
-                    }
-                    let pieces: Arc<Vec<Arc<Node>>> =
-                        Arc::new(vectorcraft_brush::stroke_pieces(f.doc, &brush, bp, st).into_iter().map(Arc::new).collect());
-                    let bytes = size_of::<Entry>() + lru::path_bytes(bp) + pieces.iter().map(|p| lru::node_bytes(p)).sum::<usize>();
-                    let definitions = shows_definitions(&brush, st);
-                    let entry = Entry { path: bp.clone(), stroke: st.clone(), brush, pieces: pieces.clone(), definitions };
-                    let kept = self.brushes.entries.insert(key, entry, bytes, stamp);
-                    (pieces, kept, st.blend)
-                }
-            }
+            let Some((pieces, kept)) = self.brush_pieces(f, n, bp, st, source) else { return false };
+            (pieces, kept, st.blend)
         };
         let mut draw = |r: &mut Self, c: &mut RenderContext, fr: &Frame| r.draw_brush_pieces(c, fr, &pieces, kept);
         if st.opacity < 1.0 || blend != vectorcraft_color::BlendMode::Normal {
