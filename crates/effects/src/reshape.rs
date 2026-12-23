@@ -549,9 +549,11 @@ fn apply_rows(art: &mut Node, rows: &InstanceRowEffects, transfer: RowTransfer<'
 
 /// `n`, a live object in an instance's art, evaluated so that the instance's fill and stroke effects
 /// reach what it draws: the canvas outlines the type in it, and print does through its outliner.
+/// Both mark the filled paths that were character strokes, so the stroke effects reach those.
 /// `None` when print refuses it.
 fn evaluate_row_art(n: &Node, transfer: RowTransfer<'_>) -> Option<Node> {
     let Some((_, reserve, outline)) = transfer.print else {
+        let _marked = MarkedStrokes::enter();
         let mut art = evaluated(transfer.doc, n);
         outline_nested_text(transfer.doc, &mut art, false);
         return Some(art);
@@ -671,6 +673,7 @@ fn add_row_effects(outer: &str, n: &mut Node, fill: &[Effect], stroke: &[Effect]
     if !transfer.print.is_none_or(|(_, reserve, _)| reserve(0)) {
         return false;
     }
+    let mut evaluated_on_canvas = false;
     match &n.kind {
         NodeKind::Path { clipping: true, .. } | NodeKind::Path { guide: true, .. } | NodeKind::RulerGuide { .. } => return true,
         NodeKind::SymbolInstance { symbol, .. } => {
@@ -691,10 +694,11 @@ fn add_row_effects(outer: &str, n: &mut Node, fill: &[Effect], stroke: &[Effect]
             }
             let Some(art) = evaluate_row_art(n, transfer) else { return false };
             *n = art;
+            evaluated_on_canvas = transfer.print.is_none();
         }
         _ => {}
     }
-    let outlined_stroke = transfer.print.is_some() && n.extras().outlined_text_stroke;
+    let outlined_stroke = n.extras().outlined_text_stroke;
     let row = |item: &AppearanceItem| if !outlined_stroke && matches!(item, AppearanceItem::Fill(_)) { fill } else { stroke };
     if n.appearance.items.iter().any(|item| crate::paints(item) && !row(item).is_empty()) {
         for item in n.appearance.items.iter_mut().filter(|item| crate::paints(item)) {
@@ -710,10 +714,38 @@ fn add_row_effects(outer: &str, n: &mut Node, fill: &[Effect], stroke: &[Effect]
     let clips = n.clips();
     let _later = later_effects_of(n);
     let child = RowTransfer { level: transfer.level + 1, ..transfer };
-    n.children_mut().into_iter().flatten().skip(usize::from(clips)).all(|c| {
+    let added = n.children_mut().into_iter().flatten().skip(usize::from(clips)).all(|c| {
         let child = child.enter(c);
         (transfer.print.is_some() && !c.visible) || add_row_effects(outer, Arc::make_mut(c), fill, stroke, child)
-    })
+    });
+    if evaluated_on_canvas {
+        // Expand Appearance can make this art objects of the document, which does not save the mark.
+        unmark_strokes(n);
+    }
+    added
+}
+
+/// Take [`vectorcraft_doc::NodeExtras::outlined_text_stroke`] off the paths in `n` and its opacity
+/// masks. Art without a marked path is not copied.
+fn unmark_strokes(n: &mut Node) {
+    let mut marked = false;
+    vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| marked |= n.extras().outlined_text_stroke);
+    if marked {
+        clear_stroke_marks(n);
+    }
+}
+
+/// [`unmark_strokes`] for art that holds a marked path.
+fn clear_stroke_marks(n: &mut Node) {
+    if n.extras().outlined_text_stroke {
+        n.extras_mut().outlined_text_stroke = false;
+    }
+    if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
+        clear_stroke_marks(Arc::make_mut(&mut mask.art));
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        clear_stroke_marks(Arc::make_mut(c));
+    }
 }
 
 /// Add `fill` to the effects of symbol instance `n`'s active fill and `stroke` to those of its
@@ -7480,21 +7512,12 @@ mod row_effect_transfer_tests {
     }
 
     /// On the canvas, the letters that a placed document in symbol art shows take the instance's fill
-    /// and stroke effects.
+    /// and stroke effects, also when the placement stretches them, which makes their stroke a filled
+    /// path.
     #[test]
     fn type_in_a_placed_document_in_symbol_art_takes_the_instances_row_effects() {
         use vectorcraft_doc::color::{Color, Paint};
 
-        let placed = vectorcraft_doc::PlacedDocument {
-            link: vectorcraft_doc::LinkInfo::new("/art/row-effects.vectorcraft"),
-            key: "row-effects-on-placed-type".into(),
-            bounding: false,
-            page_box: Default::default(),
-            width: 100.0,
-            height: 100.0,
-            xf: Affine::IDENTITY,
-            placement: Default::default(),
-        };
         let style = vectorcraft_doc::CharStyle {
             fill: Paint::solid(Color::BLACK),
             stroke: Paint::solid(Color::WHITE),
@@ -7504,11 +7527,6 @@ mod row_effect_transfer_tests {
         let text = TextObject::point(Point::new(10.0, 28.0), "H", style);
         let file = Node::group(NodeId(0), vec![Arc::new(Node::new(NodeId(0), NodeKind::Text(Box::new(text))))]);
         let frame = Rect::new(0.0, 0.0, 100.0, 100.0);
-        vectorcraft_doc::placed_document::prime(&placed, Default::default(), (Document::new(0.0, 0.0), file, frame));
-
-        let mut art = Node::new(NodeId(30), NodeKind::PlacedDocument(Box::new(placed)));
-        let mut doc = Document::new(500.0, 500.0);
-        doc.symbols.push(vectorcraft_doc::Symbol { name: "S".into(), art: Arc::new(art.clone()), dynamic: false });
         let mut instance = Node::new(NodeId(40), NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::IDENTITY });
         let transform = |by: f64| Effect { id: "distort.transform".into(), params: serde_json::json!({ "moveH": by }), visible: true };
         let mut fill = vectorcraft_doc::FillLayer::new(Paint::None);
@@ -7517,17 +7535,35 @@ mod row_effect_transfer_tests {
         stroke.effects.push(transform(7.0));
         instance.appearance.items.extend([AppearanceItem::Fill(fill), AppearanceItem::Stroke(stroke)]);
 
-        add_instance_row_effects(Some(&doc), &instance, &mut art);
-        let (mut fills, mut strokes) = (vec![], vec![]);
-        art.walk(&mut |n| {
-            assert!(!matches!(n.kind, NodeKind::Text(_)), "the type is outlined");
-            for item in n.appearance.items.iter().filter(|item| crate::paints(item)) {
-                let by: Vec<f64> = item.effects().iter().filter_map(|e| e.params["moveH"].as_f64()).collect();
-                if matches!(item, AppearanceItem::Fill(_)) { fills.push(by) } else { strokes.push(by) }
-            }
-        });
-        assert_eq!(fills, [vec![3.0]], "the letter's fill");
-        assert_eq!(strokes, [vec![7.0]], "the letter's stroke");
+        for (width, outlined) in [(100.0, false), (200.0, true)] {
+            let placed = vectorcraft_doc::PlacedDocument {
+                link: vectorcraft_doc::LinkInfo::new("/art/row-effects.vectorcraft"),
+                key: format!("row-effects-on-placed-type-{width}"),
+                bounding: false,
+                page_box: Default::default(),
+                width,
+                height: 100.0,
+                xf: Affine::IDENTITY,
+                placement: Default::default(),
+            };
+            vectorcraft_doc::placed_document::prime(&placed, Default::default(), (Document::new(0.0, 0.0), file.clone(), frame));
+            let mut art = Node::new(NodeId(30), NodeKind::PlacedDocument(Box::new(placed)));
+            let mut doc = Document::new(500.0, 500.0);
+            doc.symbols.push(vectorcraft_doc::Symbol { name: "S".into(), art: Arc::new(art.clone()), dynamic: false });
+
+            add_instance_row_effects(Some(&doc), &instance, &mut art);
+            // Whether each painted row is a fill, and the moves of its effects.
+            let mut rows = vec![];
+            art.walk(&mut |n| {
+                assert!(!matches!(n.kind, NodeKind::Text(_)), "the type is outlined at a width of {width}");
+                assert!(!n.extras().outlined_text_stroke, "no mark is left at a width of {width}");
+                for item in n.appearance.items.iter().filter(|item| crate::paints(item)) {
+                    let by: Vec<f64> = item.effects().iter().filter_map(|e| e.params["moveH"].as_f64()).collect();
+                    rows.push((matches!(item, AppearanceItem::Fill(_)), by));
+                }
+            });
+            assert_eq!(rows, [(true, vec![3.0]), (outlined, vec![7.0])], "the fill, then the stroke, at a width of {width}");
+        }
     }
 
     #[test]
