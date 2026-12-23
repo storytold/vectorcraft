@@ -11042,16 +11042,18 @@ stroke that effect takes its settings from (the topmost painted stroke). If the 
 leaves no stroke to outline, the flattened art uses
 the remaining rows and the kept object retains its original rows. If outlining still fails, the command fails
 without changes for art it flattens or visible art it keeps. A hidden object it keeps stays with its strokes.
-The command also fails without changes when a blend, envelope or repeat that shows makes too many objects to flatten,
-one in a clipping path included. A hidden one it keeps stays live, with its type.
+The command also fails without changes when a blend, envelope or repeat makes too many objects to flatten and either
+shows or clips visible art that the command flattens. A hidden clipping path still clips, so a hidden one that clips such
+art makes the command fail too. Any other hidden one stays live, with its type.
 With `strokesToOutlines` off, compositing ignores an outline failure when the object has 0% opacity and its
 parent is not a knockout group, or when an enclosing group or layer has 0% opacity and its own parent is not
 a knockout group. Failures inside a group or layer at 0% opacity directly inside a knockout group are
 reported, but not those in the opacity mask of an object that is at 0% opacity itself. The rule is the same when only
 an object inside a group is selected.
 Blends, envelopes, repeats and symbol instances share one limit on the objects they make. When a blend, envelope or
-repeat that shows does not fit in it, the command fails without changes: "Flatten Transparency: the blends, envelopes
-and repeats make too many objects". The art that symbol instances make in the opacity masks of a placed file counts too,
+repeat that shows, or that clips visible art the command flattens, does not fit in it, the command fails without
+changes: "Flatten Transparency: the blends, envelopes and repeats make too many objects". The art that symbol
+instances make in the opacity masks of a placed file counts too,
 and so does that of the blends, envelopes and repeats there that hold symbols or geometry effects. The mask of an
 object at 0% opacity does not count, unless that object is in a blend, envelope or repeat or in a group with effects
 (for the clipping path of a clip group, an effect that changes shapes). In EPS, PDF and print output that flattens
