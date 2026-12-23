@@ -312,11 +312,12 @@ fn leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &S
 /// The [`leaves`] of `n`, a clip group or clipping layer: those of its members cut to the region that
 /// its clipping path clips to ([`crate::clip::clip_outline`]), above the ones of a clipping path that
 /// paints a fill. The clipping path is no shape of its own otherwise, as a stroke adds no area. When
-/// the clip shows nothing of the members, they take part as one [`empty_operand`].
+/// the clip shows nothing of the members, they take part as one [`empty_operand`]. A clipping path of
+/// more than [`PATHFINDER_MAX_SEGMENTS`] segments stops the operation, as a shape does.
 fn clipped_leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes, paint: Option<&OwnPaint>, out: &mut Vec<Node>) {
     let Some((clip, rest)) = n.children().and_then(|ch| ch.split_first()) else { return };
     let first = out.len();
-    if fills(clip) {
+    if clip_fills(clip) {
         filled_leaves(doc, clip, hook, nodes, out);
     }
     let members = out.len();
@@ -328,6 +329,9 @@ fn clipped_leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, n
         return;
     }
     let region = ClipRegion::of(clip);
+    if region.segments.len() > PATHFINDER_MAX_SEGMENTS {
+        return nodes.spend();
+    }
     for l in out.iter_mut().skip(members) {
         cut_to_clip(doc, l, &region, nodes, paint);
     }
@@ -385,6 +389,45 @@ impl ClipRegion {
     fn pass(&self) -> usize {
         self.segments.len() / 16
     }
+
+    /// `path` for an operation with a shape inside `bounds`: each run of segments that stays on one side
+    /// of `bounds` is one straight line on that side, and a contour that this leaves without area is left
+    /// out. No line comes near `bounds`, so the region is the same there.
+    fn around(&self, bounds: Rect) -> PathData {
+        // Farther than the tolerance of an operation, which can move a line.
+        let b = bounds.inflate(1.0, 1.0);
+        // One bit for each side of `b` that a segment stays on, none when it can reach `b`.
+        let sides_of = |s: &Rect| [s.x1 < b.x0, s.x0 > b.x1, s.y1 < b.y0, s.y0 > b.y1].into_iter().fold(0u8, |bits, on| (bits << 1) | u8::from(on));
+        let mut segments = self.segments.iter().map(sides_of);
+        let contour = |sp: &SubPath| {
+            let sides: Vec<u8> = segments.by_ref().take(sp.segment_count()).collect();
+            let mut anchors = vec![];
+            // The sides that every segment of the run before an anchor stays on.
+            let mut run = 0;
+            for (a, &next) in sp.anchors.iter().zip(&sides) {
+                if run & next != 0 {
+                    run &= next;
+                    continue;
+                }
+                let mut a = *a;
+                if run != 0 {
+                    a.h_in = a.p;
+                }
+                if next != 0 {
+                    a.h_out = a.p;
+                }
+                anchors.push(a);
+                run = next;
+            }
+            if run != 0
+                && let Some(first) = anchors.first_mut()
+            {
+                first.h_in = first.p;
+            }
+            (anchors.len() > 2 || sides.contains(&0)).then(|| SubPath::new(anchors, true))
+        };
+        PathData::new(self.path.subpaths.iter().filter_map(contour).collect())
+    }
 }
 
 /// How closely the paths that [`cut_to_clip`] gives follow the ones it cuts, in points: the finest
@@ -395,9 +438,11 @@ const CLIP_PRECISION: f64 = *PATHFINDER_EFFECT_PRECISION.start();
 /// nothing. With `paint`, the effects that its fills and strokes share reshape it first
 /// ([`shaped_leaf`]), and a gradient fitted to `l` stays where it is. A contour is cut as a line when it
 /// encloses no area, as a straight line does, or when it is open and [`OwnPaint::lines`] is set, and as
-/// the area it fills otherwise. The segments of `l` and of the region count in `nodes` when they can
-/// cross, and so does each pass over the region's outline. `l` stays whole past that budget or that of
-/// the effects, which stops the operation, and when a coordinate is not finite.
+/// the area it fills otherwise. When the region's outline can cross `l`, the segments of `l` and those of
+/// the outline within its bounds count in `nodes`, and for an area so do all the segments of the outline
+/// it is cut with ([`ClipRegion::around`]). So does each pass over the region's outline. `l` stays whole
+/// past that budget or that of the effects, which stops the operation, and when a coordinate is not
+/// finite.
 fn cut_to_clip(doc: Option<&Document>, l: &mut Node, region: &ClipRegion, nodes: &SymbolNodes, paint: Option<&OwnPaint>) {
     if let Some(paint) = paint
         && reshapes(&l.appearance.items)
@@ -442,7 +487,13 @@ fn cut_to_clip(doc: Option<&Document>, l: &mut Node, region: &ClipRegion, nodes:
         };
         let (drawn, areas): (Vec<SubPath>, Vec<SubPath>) = path.subpaths.into_iter().partition(|sp| (lines && !sp.closed) || flat(sp));
         if !areas.is_empty() {
-            match po::try_boolean(&PathData::new(areas), rule, &region.path, region.rule, po::BoolOp::Intersect, CLIP_PRECISION) {
+            // The operation goes over every segment of both paths, however far from each other they are.
+            let around = region.around(bounds);
+            let segments: usize = around.subpaths.iter().map(SubPath::segment_count).sum();
+            if !nodes.charge_count(segments as u64) {
+                return;
+            }
+            match po::try_boolean(&PathData::new(areas), rule, &around, region.rule, po::BoolOp::Intersect, CLIP_PRECISION) {
                 Ok(area) => shown = area.subpaths,
                 Err(_) => return nodes.spend(),
             }
@@ -466,21 +517,27 @@ fn cut_to_clip(doc: Option<&Document>, l: &mut Node, region: &ClipRegion, nodes:
     if paint.is_some() && !shown.bounds().is_some_and(kept) {
         l.pin_gradients();
     }
-    l.kind = NodeKind::Path { path: shown, rule: FillRule::NonZero, live: None, clipping: false, guide: false };
+    // Under its own rule, a line that goes over itself still encloses nothing. The areas do not overlap.
+    l.kind = NodeKind::Path { path: shown, rule, live: None, clipping: false, guide: false };
 }
 
 /// The children of `n` that can take part in an operation around it: all but the clipping path of a
 /// clip group or clipping layer when it has no fill ([`clipped_leaves`]).
 fn taking_part(n: &Node) -> impl Iterator<Item = &Arc<Node>> {
     let children = n.children().map(Vec::as_slice).unwrap_or_default();
-    let unfilled = n.clips() && !has_pathfinder(n) && children.first().is_some_and(|clip| !fills(clip));
+    let unfilled = n.clips() && !has_pathfinder(n) && children.first().is_some_and(|clip| !clip_fills(clip));
     children.iter().skip(usize::from(unfilled))
 }
 
-/// Does `clip`, the clipping path of a clip group, paint a fill?
-fn fills(clip: &Node) -> bool {
+/// Does `clip`, the clipping path of a clip group, paint a fill, its own or that of the frame or path
+/// of its type?
+pub fn clip_fills(clip: &Node) -> bool {
     let paint = clip.clip_paint();
-    paint.fill.is_some() || paint.background.is_some()
+    let mut filled = paint.fill.is_some();
+    if let Some(frame) = &paint.background {
+        frame.walk(&mut |n| filled |= top_painting_fill(&n.appearance).is_some());
+    }
+    filled
 }
 
 /// The parts of the open contour `sp` inside `region`. Each search for crossings and each part between

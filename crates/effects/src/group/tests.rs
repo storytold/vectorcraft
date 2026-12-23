@@ -3483,6 +3483,83 @@ fn the_parts_of_a_line_across_a_nested_clips_outline_count_in_the_budget() {
     }
 }
 
+/// Twenty black squares, 0 to 10, in a clip group with the contours `outline` as its clipping path,
+/// cut within a budget of `left`: is the budget spent, and the area each square takes part with.
+fn twenty_clipped_squares(outline: Vec<SubPath>, left: u64) -> (bool, Vec<f64>) {
+    let clip = Node::path(NodeId(4), PathData::new(outline), Appearance::basic(Paint::None, Paint::None, 0.0));
+    let clipped = clip_group(11, Arc::new(clip), (0..20).map(|i| sq(20 + i, 0.0, Color::BLACK)).collect());
+    let (nodes, mut out) = (SymbolNodes::default(), vec![]);
+    nodes.restart_with(left);
+    leaves(None, &clipped, None, &nodes, Some(&OwnPaint::default()), &mut out);
+    (nodes.spent(), out.iter().map(area).collect())
+}
+
+/// The closed contour through `points`.
+fn contour(points: &[(f64, f64)]) -> SubPath {
+    SubPath::polyline(&points.iter().map(|&(x, y)| Point::new(x, y)).collect::<Vec<_>>(), true)
+}
+
+/// All the segments of a clipping path that goes around a member count in the budget of an operation for
+/// each member it cuts, not only the ones that cross the member.
+#[test]
+fn the_segments_of_a_nested_clip_around_its_members_count_in_the_budget() {
+    // The clipping path shows the left half of each square. The 200 larger squares around it go one way
+    // and the other in turn, so they add nothing to the region there.
+    let mut outline = vec![contour(&[(-20.0, -20.0), (5.0, -20.0), (5.0, 30.0), (-20.0, 30.0)])];
+    outline.extend((0..200).map(|i| {
+        let r = 100.0 + f64::from(i);
+        let mut corners = [(-r, -r), (r, -r), (r, r), (-r, r)];
+        if i % 2 == 1 {
+            corners.reverse();
+        }
+        contour(&corners)
+    }));
+    // Each square counts for a little over 800 segments, of which only one crosses it.
+    let (spent, _) = twenty_clipped_squares(outline.clone(), 10_000);
+    assert!(spent);
+    let (spent, areas) = twenty_clipped_squares(outline, 30_000);
+    assert!(!spent);
+    assert_eq!(areas.len(), 20);
+    for got in areas {
+        assert!((got - 50.0).abs() < 0.01, "{got}");
+    }
+}
+
+/// The parts of a clipping path that are all on one side of a member do not count as segments that the
+/// member is cut with, and the member is cut to the same region: a jagged side of the contour that
+/// crosses the member, and contours beside the member.
+#[test]
+fn the_parts_of_a_nested_clip_beside_its_members_do_not_fill_the_budget() {
+    let mut jagged = vec![(-20.0, -20.0), (5.0, -20.0), (5.0, 30.0)];
+    jagged.extend((0..4_000).map(|i| (-20.0 - f64::from(i % 2) * 5.0, 30.0 - f64::from(i) / 80.0)));
+    let mut beside = vec![contour(&[(-20.0, -20.0), (5.0, -20.0), (5.0, 30.0), (-20.0, 30.0)])];
+    beside.extend((0..2_000).map(|i| {
+        let x = 100.0 + f64::from(i);
+        contour(&[(x, 0.0), (x + 0.5, 0.0), (x + 0.5, 10.0), (x, 10.0)])
+    }));
+    for (name, outline) in [("a jagged side", vec![contour(&jagged)]), ("contours beside", beside)] {
+        let (spent, areas) = twenty_clipped_squares(outline, 20_000);
+        assert!(!spent, "{name}");
+        assert_eq!(areas.len(), 20, "{name}");
+        for got in areas {
+            assert!((got - 50.0).abs() < 0.01, "{name}: {got}");
+        }
+    }
+}
+
+/// A clipping path of more segments than an operation takes in stops the operation, also when it goes
+/// around the members without crossing them.
+#[test]
+fn a_nested_clip_of_too_many_segments_stops_the_operation() {
+    for (count, spent) in [(1_000, false), (PATHFINDER_MAX_SEGMENTS + 1, true)] {
+        let turn = std::f64::consts::TAU / count as f64;
+        let circle: Vec<(f64, f64)> = (0..count).map(|i| (100.0 * (turn * i as f64).cos(), 100.0 * (turn * i as f64).sin())).collect();
+        let (got, areas) = twenty_clipped_squares(vec![contour(&circle)], crate::SYMBOL_ART_MAX_NODES);
+        assert_eq!(got, spent, "{count}");
+        assert_eq!(areas.len(), 20, "{count}");
+    }
+}
+
 /// An open contour of more segments than one search for crossings takes is cut to the clip of a nested
 /// clip group, within the budget of the operation.
 #[test]
@@ -3497,6 +3574,48 @@ fn a_long_open_contour_in_a_nested_clip_group_is_cut() {
     assert_eq!(out.len(), 1);
     let b = out[0].geometric_bounds().unwrap();
     assert!(b.x0.abs() < 0.01 && (b.x1 - 10.0).abs() < 0.01, "{b:?}");
+}
+
+/// An open evenodd contour that goes twice around a square fills nothing, and neither does the part of
+/// it that a nested clip group shows. A square beside it in the same path keeps its area.
+#[test]
+fn an_evenodd_contour_drawn_twice_fills_nothing_in_a_nested_clip_group() {
+    let turn = [(-5.0, 2.0), (4.0, 2.0), (4.0, 8.0), (-5.0, 8.0)].map(|(x, y)| Point::new(x, y));
+    let twice = SubPath::polyline(&[turn, turn].concat(), false);
+    let beside = contour(&[(6.0, 2.0), (9.0, 2.0), (9.0, 8.0), (6.0, 8.0)]);
+    for (subpaths, want) in [(vec![twice.clone()], 0.0), (vec![twice, beside], 18.0)] {
+        let mut member = Node::path(NodeId(5), PathData::new(subpaths), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        if let NodeKind::Path { rule, .. } = &mut member.kind {
+            *rule = FillRule::EvenOdd;
+        }
+        let shown = operands(&clip_group(11, bare_sq(4, 0.0), vec![Arc::new(member)]), None);
+        assert_eq!(shown.len(), 1, "{shown:?}");
+        let (mut path, rule) = geometry(&shown[0]).unwrap();
+        assert!(!path.is_empty());
+        path.subpaths.iter_mut().for_each(close_outline);
+        let got = po::area(&path, rule).abs();
+        assert!((got - want).abs() < 0.01, "{got}, not {want}: {path:?}");
+    }
+}
+
+/// The frame of an area type that is a clipping path takes part only when it has a fill, as a stroke
+/// adds no area.
+#[test]
+fn a_clipping_types_frame_takes_part_only_with_a_fill() {
+    let (none, black) = (|| Paint::None, || Paint::solid(Color::BLACK));
+    for (fill, stroke, want) in [(none(), black(), 1), (black(), none(), 2)] {
+        for own_effect in [false, true] {
+            let mut t = TextObject::point(Point::ZERO, "H", CharStyle { fill: Paint::None, ..Default::default() });
+            t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)) };
+            t.type_path_paint = Some(Box::new(Appearance::basic(fill.clone(), stroke.clone(), 1.0)));
+            let mut text = Node::new(NodeId(4), NodeKind::Text(Box::new(t)));
+            if own_effect {
+                text.appearance.effects.push(effect("distort.transform", serde_json::json!({"moveH": 1})));
+            }
+            let clipped = clip_group(11, Arc::new(text), vec![sq(5, 5.0, Color::BLACK)]);
+            assert_eq!(taking_part(&clipped).count(), want, "an effect of the type {own_effect}");
+        }
+    }
 }
 
 /// A nested operation on a clip group of an image alone takes no part, as its clipping path is no

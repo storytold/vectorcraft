@@ -605,6 +605,47 @@ fn a_clip_group_gives_the_paint_its_clip_shows() {
     }
 }
 
+/// A layer in a member gives the paint of the shapes that it takes part as. A clipping layer with a Trap
+/// effect takes part whole, its filled clipping path included, and a layer whose first object is a
+/// ruler guide does not clip.
+#[test]
+fn a_layer_that_does_not_clip_its_members_gives_the_paint_of_the_frontmost_one() {
+    let (green, blue) = (Color::rgb(0.0, 1.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
+    let yellow = Color::rgb(1.0, 1.0, 0.0);
+    let cases = [("Trap on two squares", true, 3, blue), ("Trap on the clipping path", true, 1, yellow), ("a ruler guide", false, 2, green)];
+    for (what, trap, count, want) in cases {
+        let mut s = Session::new();
+        run(&mut s, "file.new", json!({"width": 400, "height": 300}));
+        let bar = square(&mut s, 0.0, "#ff0000");
+        // The yellow clipping path covers 100 to 200 and does not reach the blue square.
+        let ids = [square(&mut s, 100.0, "#ffff00"), square(&mut s, 120.0, "#00ff00"), square(&mut s, 250.0, "#0000ff")];
+        run(&mut s, "select.set", json!({"ids": ids.map(|i| i.0)}));
+        let group = NodeId(run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap());
+        {
+            let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            let (layer, guide) = (d.alloc_id(), d.alloc_id());
+            let mut layer = Node::layer(layer, "Clipped", vectorcraft_doc::LayerColor::Preset(1));
+            let members = d.node_mut(group).unwrap().children_mut().unwrap();
+            let mut children = std::mem::take(members);
+            children.truncate(count);
+            if trap {
+                std::sync::Arc::make_mut(&mut children[0]).set_clipping_path(true);
+                layer.appearance.effects.push(vectorcraft_doc::Effect { id: effects::TRAP.into(), params: json!({}), visible: true });
+            } else {
+                let guide = Node::new(guide, vectorcraft_doc::NodeKind::RulerGuide { vertical: true, pos: 50.0, angle: 0.0, artboard: None });
+                children[0] = std::sync::Arc::new(guide);
+            }
+            *layer.children_mut().unwrap() = children;
+            let vectorcraft_doc::NodeKind::Layer { clip, .. } = &mut layer.kind else { panic!("a layer") };
+            *clip = true;
+            members.push(std::sync::Arc::new(layer));
+        }
+        run(&mut s, "select.set", json!({"ids": [bar.0, group.0]}));
+        let id = make(&mut s, "add");
+        assert_eq!(node(&s, id).appearance.fill_paint().color(), Some(want), "{what}");
+    }
+}
+
 /// The frontmost member that a clip shows gives the paint, wherever it is among the members that the
 /// clip hides.
 #[test]

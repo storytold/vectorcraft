@@ -290,10 +290,12 @@ fn top_style_in(d: &Document, n: &Node, hook: effects::OutlineHook, clips: &[&Ar
         return front.map(|l| if inside { style_of(&l).within(n) } else { style_of(&l) });
     }
     match &n.kind {
-        NodeKind::Group { children, clip } | NodeKind::Layer { children, clip, .. } if !n.is_compound_shape() => {
-            let clipping = children.first().filter(|_| *clip);
-            let inside: Vec<&Arc<Node>> = clips.iter().copied().chain(clipping).collect();
-            let members = children.get(usize::from(*clip)..).unwrap_or_default();
+        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } if !n.is_compound_shape() => {
+            let clipping = children.first().filter(|_| n.clips());
+            // A clipping layer with a Pathfinder effect, Trap included, takes part without its clip.
+            let cuts = clipping.filter(|_| !effects::has_pathfinder(n));
+            let inside: Vec<&Arc<Node>> = clips.iter().copied().chain(cuts).collect();
+            let members = children.get(usize::from(cuts.is_some())..).unwrap_or_default();
             // With clips, a search by halves passes over the members in front that they hide, so that the
             // clips are not measured for each one: the members from one on show something only when it is
             // not in front of the frontmost member shown.
@@ -304,7 +306,7 @@ fn top_style_in(d: &Document, n: &Node, hook: effects::OutlineHook, clips: &[&Ar
             let shown = if inside.is_empty() { members.len() } else { (0..members.len()).collect::<Vec<_>>().partition_point(shows) };
             // A type path's frame is painted apart from its characters.
             let filled = || {
-                let paint = clipping.filter(|c| c.visible)?.clip_paint();
+                let paint = clipping.filter(|c| c.visible && effects::clip_fills(c))?.clip_paint();
                 let mut path = if paint.fill.is_some() { Node::clone(clipping?) } else { paint.background? };
                 path.set_clipping_path(false);
                 top_style_in(d, &path, hook, clips)
