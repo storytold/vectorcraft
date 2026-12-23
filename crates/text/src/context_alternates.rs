@@ -66,8 +66,8 @@ pub fn alternate_changes(features: &[String], tag: Option<&str>) -> Vec<String> 
 /// alternate's number.
 const MAX_CONTEXT_VALUES: u16 = 16;
 
-/// How many values in a row that draw nothing new end the search of [`MAX_CONTEXT_VALUES`]: a set
-/// can hold the default glyph or a repeated one before others.
+/// How many values in a row that draw the default glyph end the search of [`MAX_CONTEXT_VALUES`]: a
+/// set can hold the default glyph before others.
 const MAX_IDLE_VALUES: u16 = 3;
 
 /// The feature change that draws a glyph which depends on the characters around it: a ligature, a
@@ -204,11 +204,9 @@ fn found_in_text(db: &FontDb, face: &FontFace, text: &TextObject, (start, end): 
         let new = drawn.font == default.font && drawn.gid != default.gid && drawn.gid != 0;
         // The glyph stands for exactly the characters the change is made on.
         let own = drawn.byte == start && drawn.len == change.bytes.len();
-        let new = new && own && !out.iter().any(|a| a.gid == drawn.gid);
-        if new {
+        if new && own && !out.iter().any(|a| a.gid == drawn.gid) {
             out.push(ContextAlternate { gid: drawn.gid, feature, apply: Some(tag.to_string()), change: Some(change) });
         }
-        new
     };
     let single = default.len == end - start;
     // Where a ligature that starts at the character is looked for ([`ligature`]).
@@ -249,18 +247,16 @@ fn found_in_text(db: &FontDb, face: &FontFace, text: &TextObject, (start, end): 
             for value in 1..=MAX_CONTEXT_VALUES {
                 let tag = if value == 1 { name.to_string() } else { format!("{name}={value}") };
                 let Some((drawn, change)) = trial(start..end, &[&tag], Others::Off) else { break };
+                // A value past the font's alternates draws the default glyph.
+                idle = if drawn.gid == default.gid { idle + 1 } else { 0 };
                 // A substitution by one glyph draws it at any value.
-                if value == 2 && drawn.gid == first && first != default.gid {
+                if idle == MAX_IDLE_VALUES || (value == 2 && idle == 0 && drawn.gid == first) {
                     break;
                 }
                 if value == 1 {
                     first = drawn.gid;
                 }
-                // A value past the font's alternates draws the default glyph.
-                idle = if add(&tag, drawn, change, feature) { 0 } else { idle + 1 };
-                if idle == MAX_IDLE_VALUES {
-                    break;
-                }
+                add(&tag, drawn, change, feature);
             }
         }
         if let Some((drawn, change)) = ways.iter().find_map(|&others| ligature(&mut trial, (start, end), &stops, name, others)) {
@@ -308,7 +304,7 @@ fn ligature(
 /// 32 to find ligatures and contextual forms), so the cost does not grow with the text. It is set at
 /// most 512 times for the values of the alternates the font lists and 256 times to find ligatures
 /// and contextual forms. The glyph drawn now, the default glyph and [`ContextAlternates::reset`] take
-/// up to six more, and one for each alternate feature on the character.
+/// up to seven more, and one for each alternate feature on the character.
 pub fn alternates_in_context(db: &FontDb, text: &TextObject, byte: usize) -> Option<ContextAlternates> {
     let plain = text.plain_text();
     let ch = plain.get(byte..)?.chars().next()?;
@@ -395,21 +391,35 @@ pub fn alternates_in_context(db: &FontDb, text: &TextObject, byte: usize) -> Opt
             None => alternates.push(found),
         }
     }
-    // On all of a ligature's characters, the feature that makes it alone when that is enough (the
-    // others may be another character's), else on the character.
+    // On all of a ligature's characters, those of the selected character's features that keep the
+    // default glyph from being drawn when turning them off is enough, else all the features there,
+    // else on the character.
     let all = now.byte..now.byte + now.len;
-    let offs = if all == (a..b) {
-        vec![]
-    } else {
-        let features: Vec<String> = edit::slice_runs(&probe.runs, a, b).into_iter().flat_map(|r| r.style.features).collect();
-        alternate_changes(&features, None)
+    let resets = |bytes: Range<usize>, offs: &[String], others: Others| {
+        let tags: Vec<&str> = offs.iter().map(String::as_str).collect();
+        let (glyph, change) = drawn_with(db, &probe, bytes, &tags, others, a)?;
+        (glyph.gid == default && !change.changes.is_empty()).then_some(change)
     };
-    let one_off = offs.iter().filter_map(|off| drawn_with(db, &probe, all.clone(), &[off], Others::Keep, a));
-    let every = [all.clone(), a..b].into_iter().filter_map(|bytes| drawn_with(db, &probe, bytes, &[], Others::Off, a));
-    let reset = one_off
-        .chain(every)
-        .take_while(|_| now.gid != default)
-        .find(|(glyph, change)| glyph.gid == default && !change.changes.is_empty())
-        .map(|(_, change)| moved(change, start));
+    let reset = if now.gid == default {
+        None
+    } else {
+        let mut offs = vec![];
+        if all != (a..b) {
+            let features: Vec<String> = edit::slice_runs(&probe.runs, a, b).into_iter().flat_map(|r| r.style.features).collect();
+            offs = alternate_changes(&features, None);
+        }
+        let mut least = resets(all.clone(), &offs, Others::Keep);
+        for off in offs.clone() {
+            if least.is_none() {
+                break;
+            }
+            let fewer: Vec<String> = offs.iter().filter(|o| **o != off).cloned().collect();
+            if let Some(change) = resets(all.clone(), &fewer, Others::Keep) {
+                (least, offs) = (Some(change), fewer);
+            }
+        }
+        least.or_else(|| resets(all, &[], Others::Off)).or_else(|| resets(a..b, &[], Others::Off))
+    };
+    let reset = reset.map(|change| moved(change, start));
     Some(ContextAlternates { font_id: default_font, default, current: now.gid, reset, alternates })
 }

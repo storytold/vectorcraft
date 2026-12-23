@@ -21730,9 +21730,10 @@ contextual one. The characters keep their stylistic sets, `salt`, `aalt` and `sw
 turned on or off, unless the glyph is drawn only without them. A ligature of a feature the style has no tag for (`rlig`,
 `hlig`, `ccmp`) is not listed, and neither is one of the style's other features (`frac`, `ordn`, `titl`, `smcp`, the
 figure features and so on). A form that is drawn only when the characters after it have the feature too is not listed.
-The search reads up to 32 characters on each side of the character, tries up to 16 values of a feature and sets the word
-for up to 256 trials. The character's other alternates take up to 512 trials of their own. These rules are VectorCraft's
-own.
+The search reads up to 32 characters on each side of the character and sets the word for up to 256 trials. It tries up to
+16 values of a feature, and stops after three in a row that draw the default glyph or when the second value draws the
+same other glyph as the first. The character's other alternates take up to 512 trials of their own. These rules are
+VectorCraft's own.
 
 `text.setGlyphAlternate` sets one character's glyph, so it refuses a ligature, and the separate glyph of a character in a
 ligature leaves the ligature: use the `inContext` entry for both.

@@ -1323,7 +1323,9 @@ pub const SUBSTITUTIONS_IN_TEXT_FAMILY: &str = "Intexttest Sans";
 /// the text: `calt` gives `C` for an `a` before `b`, `dlig` joins `f` + `i` into `W` and
 /// after that `j` + `f` into `R`, `liga` joins `c` + `b` into `V`, `ss03` gives an `a` before `x` an
 /// alternate of the set `a`, `D`, `E`, `ss04` joins `d` + `i` into `U`, and both `liga` and `dlig`
-/// join `g` + `i` into `T`. Family [`SUBSTITUTIONS_IN_TEXT_FAMILY`]. `None` when it can't be built.
+/// join `g` + `i` into `T`. `ss05` gives an `a` before `x` an alternate of the set `D`, `E`, `D`,
+/// `F`, and a `d` before `i` that `ss04` leaves apart the glyph `G` when a `y` comes first. Family
+/// [`SUBSTITUTIONS_IN_TEXT_FAMILY`]. `None` when it can't be built.
 pub fn substitutions_in_text_font() -> Option<Vec<u8>> {
     use write_fonts::tables::gsub::{
         AlternateSet, AlternateSubstFormat1, Gsub, Ligature, LigatureSet, LigatureSubstFormat1, SingleSubst, SingleSubstFormat2, SubstitutionLookup,
@@ -1348,29 +1350,47 @@ pub fn substitutions_in_text_font() -> Option<Vec<u8>> {
         let set = LigatureSet::new(vec![Ligature::new(gid(to)?, vec![gid(second)?])]);
         Some(SubstitutionLookup::Ligature(Lookup::new(Default::default(), vec![LigatureSubstFormat1::new(cover(first)?.into(), vec![set])])))
     };
-    // Lookup `nested` on an `a` before `next`.
-    let before = |next, nested| {
-        let input = vec![cover('a')?.into()];
-        let context = ChainedSequenceContextFormat3::new(vec![], input, vec![cover(next)?.into()], vec![SequenceLookupRecord::new(0, nested)]);
-        Some(SubstitutionLookup::ChainContextual(Lookup::new(Default::default(), vec![ChainedSequenceContext::from(context).into()])))
+    // Lookup `nested` on `on` between the glyphs of `last` and `next`.
+    let between = |last: Option<char>, on, next, nested| {
+        let last = last.map(|c| Some(cover(c)?.into())).into_iter().collect::<Option<Vec<_>>>()?;
+        let records = vec![SequenceLookupRecord::new(0, nested)];
+        let context = ChainedSequenceContextFormat3::new(last, vec![cover(on)?.into()], vec![cover(next)?.into()], records);
+        Some(ChainedSequenceContext::from(context).into())
     };
-    let single = SingleSubst::from(SingleSubstFormat2::new(cover('a')?.into(), vec![gid('C')?]));
-    let alternates = AlternateSubstFormat1::new(cover('a')?.into(), vec![AlternateSet::new(vec![gid('a')?, gid('D')?, gid('E')?])]);
-    // No feature lists lookups 6 and 7: only the contexts reach them.
+    let contexts = |contexts| SubstitutionLookup::ChainContextual(Lookup::new(Default::default(), contexts));
+    let single = |from, to| {
+        let single = SingleSubst::from(SingleSubstFormat2::new(cover(from)?.into(), vec![gid(to)?]));
+        Some(SubstitutionLookup::Single(Lookup::new(Default::default(), vec![single])))
+    };
+    let alternates = |set: &str| {
+        let set = AlternateSet::new(set.chars().map(gid).collect::<Option<Vec<_>>>()?);
+        Some(SubstitutionLookup::Alternate(Lookup::new(Default::default(), vec![AlternateSubstFormat1::new(cover('a')?.into(), vec![set])])))
+    };
+    // No feature lists lookups 6, 7, 10 and 11: only the contexts reach them.
     let lookups = SubstitutionLookupList::new(vec![
-        before('b', 6)?,
+        contexts(vec![between(None, 'a', 'b', 6)?]),
         ligature('f', 'i', 'W')?,
         ligature('c', 'b', 'V')?,
-        before('x', 7)?,
+        contexts(vec![between(None, 'a', 'x', 7)?]),
         ligature('d', 'i', 'U')?,
         ligature('g', 'i', 'T')?,
-        SubstitutionLookup::Single(Lookup::new(Default::default(), vec![single])),
-        SubstitutionLookup::Alternate(Lookup::new(Default::default(), vec![alternates])),
+        single('a', 'C')?,
+        alternates("aDE")?,
         ligature('j', 'f', 'R')?,
+        contexts(vec![between(None, 'a', 'x', 10)?, between(Some('y'), 'd', 'i', 11)?]),
+        alternates("DEDF")?,
+        single('d', 'G')?,
     ]);
     let record = |tag, lookups: &[u16]| FeatureRecord::new(Tag::new(tag), Feature::new(None, lookups.to_vec()));
-    let records = vec![record(b"calt", &[0]), record(b"dlig", &[1, 5, 8]), record(b"liga", &[2, 5]), record(b"ss03", &[3]), record(b"ss04", &[4])];
-    let script = || Script::new(Some(LangSys::new(vec![0, 1, 2, 3, 4])), vec![]);
+    let records = vec![
+        record(b"calt", &[0]),
+        record(b"dlig", &[1, 5, 8]),
+        record(b"liga", &[2, 5]),
+        record(b"ss03", &[3]),
+        record(b"ss04", &[4]),
+        record(b"ss05", &[9]),
+    ];
+    let script = || Script::new(Some(LangSys::new(vec![0, 1, 2, 3, 4, 5])), vec![]);
     let scripts = ScriptList::new(vec![ScriptRecord::new(Tag::new(b"DFLT"), script()), ScriptRecord::new(Tag::new(b"latn"), script())]);
     builder.add_table(&Gsub::new(scripts, FeatureList::new(records), lookups)).ok()?;
     for r in font.table_directory.table_records() {

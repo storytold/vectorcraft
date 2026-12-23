@@ -445,7 +445,7 @@ fn offered_in_text(db: &FontDb, text: &TextObject, byte: usize) -> InText {
 #[test]
 fn the_gsub_reader_lists_the_features_that_depend_on_the_text() {
     let face = in_text_db().face(crate::test_fonts::SUBSTITUTIONS_IN_TEXT_FAMILY, "Regular").expect("the test face");
-    assert_eq!(face.text_features(), [*b"liga", *b"dlig", *b"calt", *b"ss03", *b"ss04"]);
+    assert_eq!(face.text_features(), [*b"liga", *b"dlig", *b"calt", *b"ss03", *b"ss04", *b"ss05"]);
     assert!(face.substitutions(g('a')).is_empty(), "the a's glyphs come from contexts alone");
     assert!(db().face(JOINING_ALTERNATES_FAMILY, "Regular").expect("the test face").text_features().is_empty());
 }
@@ -508,17 +508,27 @@ fn a_stylistic_sets_ligature_is_reset_on_all_its_characters() {
     let more = in_text("xdi", (1, 3), &["ss03", "ss04"]);
     assert_eq!(alternates_in_context(&db, &more, 1).expect("the d").reset, reset);
     assert_eq!(alternates_in_context(&db, &in_text("xdi", (0, 0), &[]), 1).expect("the d").reset, None);
+    // Where two features of the d keep its default glyph from being drawn, both go. Another set stays,
+    // on the d too or on the i alone.
+    let changes = vec!["-ss04".to_string(), "-ss05".to_string()];
+    let reset = Some(FeatureChange { bytes: 1..3, changes });
+    for on_d in [&["ss04", "ss05"][..], &["ss03", "ss04", "ss05"]] {
+        let mut two = in_text("ydi", (1, 3), on_d);
+        edit::style_range(&mut two.runs, 2, 3, |st| st.features = vec!["ss03".to_string(), "ss04".to_string()]);
+        let d = alternates_in_context(&db, &two, 1).expect("the d");
+        assert_eq!((d.default, d.current, d.reset), (g('d'), g('U'), reset.clone()), "{on_d:?}");
+    }
 }
 
 /// The glyphs of contextual lookups are offered where the context matches: each value of a
-/// stylistic set that draws another glyph (its first gives the default one), and for contextual
-/// alternates the form without them and back.
+/// stylistic set that draws another glyph (its first can give the default one, or several a glyph
+/// that is offered already), and for contextual alternates the form without them and back.
 #[test]
 fn contextual_substitutions_are_alternates_where_the_context_matches() {
     let db = in_text_db();
     let offer = |c, tag: &str| (g(c), tag.to_string(), 1, vec![tag.to_string()]);
     let set = in_text("ax", (0, 0), &[]);
-    assert_eq!(offered_in_text(&db, &set, 0), (g('a'), vec![offer('D', "ss03=2"), offer('E', "ss03=3")]));
+    assert_eq!(offered_in_text(&db, &set, 0), (g('a'), vec![offer('D', "ss03=2"), offer('E', "ss03=3"), offer('F', "ss05=4")]));
     assert_eq!(offered_in_text(&db, &in_text("ay", (0, 0), &[]), 0), (g('a'), vec![]), "no context matches");
     let contextual = in_text("ab", (0, 0), &[]);
     assert_eq!(offered_in_text(&db, &contextual, 0), (g('C'), vec![offer('a', "-calt")]));
@@ -587,8 +597,8 @@ fn the_trials_for_contextual_forms_are_capped() {
     let before = layouts_on_this_thread();
     let found = alternates_in_context(&db, &text("xa"), 1).expect("the a");
     let layouts = layouts_on_this_thread() - before;
-    // The trials, and up to six settings for the glyph drawn now, the default one and the reset.
-    assert!((256..=262).contains(&layouts), "{layouts}");
+    // The trials, and up to seven settings for the glyph drawn now, the default one and the reset.
+    assert!((256..=263).contains(&layouts), "{layouts}");
     let first = u32::from(LIMITED_SEARCH_FIRST);
     let listed: Vec<u32> = found.alternates.iter().map(|a| a.gid).collect();
     assert_eq!(listed, (first..first + 256).collect::<Vec<_>>());
