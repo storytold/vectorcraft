@@ -2032,6 +2032,17 @@ dragged, headless `press_key` `c` chooses the tool bound to C (headless has no b
 from the typed letter, so with nothing being dragged `c` and `f` do not run their shortcuts there. Use `select_tool` or
 `invoke_menu` instead.
 
+With the Paintbrush, `press_key {key: "]"}` runs `stroke.weightUp` and `{key: "["}` runs `stroke.weightDown`, both with
+`orNewArt: true`: the selected strokes step, or with nothing selected the weight of the next stroke does. `orNewArt`
+leaves strokes without paint alone, and steps the weight of the next object drawn when the command targets no stroke with
+paint. A press while a stroke is being drawn does nothing. Headless `press_key` with `cmd`, `ctrl` or `alt` and a bracket runs the shortcut bound to it, such as
+Bring Forward for Cmd+], and fails when there is none; a tool takes such a press only while its gesture is in progress.
+
+After `stroke.weightUp` or `stroke.weightDown`, the next object drawn takes the weight the stepped strokes ended up with
+when they share one. When they do not, new art keeps its weight. `undo` and `redo` of such a step also put back the
+weight of new art, unless another weight was chosen since. A step inside a `command_batch` or another open undo group
+leaves the weight of new art as it is when undone.
+
 An Arc tool drag sends `shape.arc` with `x1`, `y1` at the drag's origin and `x2`, `y2` at the pointer, in whichever
 direction the drag goes, with the tool's `baseAlong`, `slope`, `closed` and `fillArc`. The origin is the press until Space
 is held during the drag; while Space is held, the origin moves with the pointer, so the arc moves without changing size.

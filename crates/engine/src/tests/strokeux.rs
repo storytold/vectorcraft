@@ -3,6 +3,7 @@
 
 use serde_json::{Value, json};
 use vectorcraft_doc::{NodeId, NodeKind, Unit};
+use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
 
 use crate::*;
 
@@ -173,6 +174,195 @@ fn stroke_weight_up_and_down_step_each_selected_stroke() {
     assert_eq!((w(&s, a), w(&s, b)), (0.25, 0.5));
     run(&mut s, "edit.undo", json!({}));
     assert_eq!((w(&s, a), w(&s, b)), (0.25, 0.75), "one undo step per press");
+}
+
+/// The weight for new art follows a step of the selection: the weight the stepped strokes share, also on type and on a
+/// type path. Strokes that differ, strokes without paint and a refused step leave it as it was.
+#[test]
+fn a_weight_step_of_the_selection_sets_up_new_art() {
+    let mut s = session();
+    let (a, b) = (rect(&mut s, 10.0), rect(&mut s, 60.0));
+    select(&mut s, &[a, b]);
+    run(&mut s, "stroke.set", json!({"weight": 3}));
+    run(&mut s, "stroke.weightUp", json!({}));
+    assert_eq!(s.paint.stroke_width, 4.0, "both are 4 pt");
+    assert!(s.execute("stroke.weightUp", &json!({"target": "bogus"})).is_err());
+    assert_eq!(s.paint.stroke_width, 4.0, "a refused step");
+
+    run(&mut s, "stroke.set", json!({"ids": [a.0], "weight": 9}));
+    run(&mut s, "stroke.set", json!({"defaultsOnly": true, "weight": 2}));
+    select(&mut s, &[a, b]);
+    let before = s.paint.stroke_width;
+    run(&mut s, "stroke.weightUp", json!({}));
+    assert_eq!(s.paint.stroke_width, before, "10 pt and 5 pt share no weight");
+
+    select(&mut s, &[b]);
+    run(&mut s, "paint.setStroke", json!({"none": true}));
+    let before = s.paint.stroke_width;
+    run(&mut s, "stroke.weightUp", json!({}));
+    assert_eq!(s.paint.stroke_width, before, "a stroke without paint");
+
+    let text = run(&mut s, "text.create", json!({"x": 20, "y": 100, "size": 12, "area": {"width": 120, "height": 60}, "text": "Area"}));
+    let text = NodeId(text["id"].as_u64().unwrap());
+    select(&mut s, &[text]);
+    run(&mut s, "paint.setStroke", json!({"color": "#ff0000"}));
+    run(&mut s, "stroke.set", json!({"weight": 5}));
+    run(&mut s, "stroke.weightUp", json!({}));
+    assert_eq!(s.paint.stroke_width, 6.0, "the characters' stroke");
+    run(&mut s, "select.typePath", json!({"ids": [text.0]}));
+    run(&mut s, "stroke.set", json!({"weight": 7}));
+    run(&mut s, "stroke.weightDown", json!({}));
+    assert_eq!(s.paint.stroke_width, 6.0, "the type path's stroke");
+    run(&mut s, "stroke.weightDown", json!({}));
+    assert_eq!(s.paint.stroke_width, 5.0);
+}
+
+/// #1661: with the Paintbrush, `[` and `]` step the weight of the stroke just drawn while it is selected, as one undo
+/// step each, and else the weight of the next one. The next stroke is as wide as the last step left the weight. A press
+/// while a stroke is being drawn changes nothing.
+#[test]
+fn paintbrush_brackets_step_the_selected_stroke_and_the_next_one() {
+    let mut s = session();
+    run(&mut s, "stroke.set", json!({"weight": 3}));
+    let v = ViewInfo::default();
+    s.select_tool("paintbrush", v).unwrap();
+    let press = |s: &mut Session, key: ToolKey| {
+        s.tool_key(key, Mods::default(), v).unwrap();
+    };
+    let begin = |s: &mut Session, y: f64| {
+        for (kind, x) in [(PointerKind::Down, 20.0), (PointerKind::Drag, 60.0), (PointerKind::Drag, 100.0)] {
+            s.pointer(&PointerEvent::new(kind, x, y), v).unwrap();
+        }
+    };
+    let end = |s: &mut Session, y: f64| {
+        s.pointer(&PointerEvent::new(PointerKind::Up, 140.0, y), v).unwrap();
+        s.doc().unwrap().selection.objects[0]
+    };
+    let width = |s: &Session, id: NodeId| s.doc().unwrap().doc.node(id).unwrap().appearance.stroke_width();
+    let steps = |s: &Session| s.doc().unwrap().history.undo.len();
+
+    press(&mut s, ToolKey::BracketRight);
+    assert_eq!((s.paint.stroke_width, steps(&s)), (4.0, 0), "nothing selected: the next stroke's weight, no undo step");
+    begin(&mut s, 40.0);
+    let first = end(&mut s, 40.0);
+    assert_eq!(width(&s, first), 4.0);
+
+    let n = steps(&s);
+    press(&mut s, ToolKey::BracketRight);
+    assert_eq!((width(&s, first), steps(&s)), (5.0, n + 1), "the stroke just drawn");
+    begin(&mut s, 120.0);
+    press(&mut s, ToolKey::BracketRight);
+    let second = end(&mut s, 120.0);
+    assert_eq!((width(&s, first), width(&s, second)), (5.0, 5.0), "the next stroke, with `]` pressed while it was drawn");
+    assert_eq!(steps(&s), n + 2, "the stroke is the only other undo step");
+
+    press(&mut s, ToolKey::BracketLeft);
+    assert_eq!((width(&s, first), width(&s, second)), (5.0, 4.0));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!((width(&s, second), s.paint.stroke_width), (5.0, 5.0), "one press, one undo step, the next stroke's weight with it");
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!((width(&s, second), s.paint.stroke_width), (4.0, 4.0));
+    // A weight chosen for new art alone since stays through undo.
+    run(&mut s, "stroke.set", json!({"weight": 8, "defaultsOnly": true}));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!((width(&s, second), s.paint.stroke_width), (5.0, 8.0));
+}
+
+/// With only objects without a painted stroke selected, the Paintbrush's `]` steps the next stroke's weight and leaves
+/// them as they are, without an undo step. A group with one stroked object in it steps that stroke.
+#[test]
+fn paintbrush_brackets_step_the_next_stroke_beside_art_without_one() {
+    let mut s = session();
+    let (bare, lined) = (rect(&mut s, 10.0), rect(&mut s, 60.0));
+    select(&mut s, &[bare]);
+    run(&mut s, "paint.setStroke", json!({"none": true}));
+    run(&mut s, "stroke.set", json!({"weight": 3, "defaultsOnly": true}));
+    let v = ViewInfo::default();
+    s.select_tool("paintbrush", v).unwrap();
+    let before = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+    s.tool_key(ToolKey::BracketRight, Mods::default(), v).unwrap();
+    assert_eq!(s.paint.stroke_width, 4.0);
+    assert_eq!((s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len()), before);
+
+    let group = NodeId(run(&mut s, "object.group", json!({"ids": [bare.0, lined.0]}))["id"].as_u64().unwrap());
+    select(&mut s, &[group]);
+    let width = |s: &Session| s.doc().unwrap().doc.node(lined).unwrap().appearance.stroke_width();
+    let was = width(&s);
+    s.tool_key(ToolKey::BracketRight, Mods::default(), v).unwrap();
+    assert!(width(&s) > was, "{was} to {}", width(&s));
+}
+
+/// `orNewArt` goes by the strokes the step is aimed at: a compound path's own stroke for a member selected in it, and
+/// a type path's own stroke, not its characters'.
+#[test]
+fn a_weight_step_or_new_art_goes_by_the_strokes_it_targets() {
+    let mut s = session();
+    let (a, b) = (rect(&mut s, 10.0), rect(&mut s, 60.0));
+    select(&mut s, &[a, b]);
+    let compound = NodeId(run(&mut s, "object.compoundPath.make", json!({}))["id"].as_u64().unwrap());
+    run(&mut s, "stroke.set", json!({"ids": [compound.0], "weight": 3}));
+    let member = s.doc().unwrap().doc.node(compound).unwrap().children().unwrap()[0].id;
+    select(&mut s, &[member]);
+    run(&mut s, "stroke.weightUp", json!({"orNewArt": true}));
+    assert_eq!(s.doc().unwrap().doc.node(compound).unwrap().appearance.stroke_width(), 4.0);
+
+    let text = run(&mut s, "text.create", json!({"x": 20, "y": 100, "size": 12, "area": {"width": 120, "height": 60}, "text": "Area"}));
+    let text = text["id"].as_u64().unwrap();
+    select(&mut s, &[NodeId(text)]);
+    run(&mut s, "paint.setStroke", json!({"color": "#ff0000"}));
+    run(&mut s, "select.typePath", json!({"ids": [text]}));
+    run(&mut s, "stroke.set", json!({"weight": 8, "defaultsOnly": true}));
+    let before = s.doc().unwrap().doc.clone();
+    run(&mut s, "stroke.weightUp", json!({"orNewArt": true}));
+    assert_eq!(s.paint.stroke_width, 9.0, "the type path has no painted stroke");
+    assert_eq!(s.doc().unwrap().doc, before);
+    assert!(s.execute("stroke.weightUp", &json!({"orNewArt": "yes"})).is_err());
+}
+
+/// Undo and Redo of a step put back the weight new art had, also when the selected strokes differ again.
+#[test]
+fn undoing_a_weight_step_puts_back_the_weight_of_new_art() {
+    let mut s = session();
+    let (a, b) = (rect(&mut s, 10.0), rect(&mut s, 60.0));
+    run(&mut s, "stroke.set", json!({"ids": [a.0], "weight": 3}));
+    run(&mut s, "stroke.set", json!({"ids": [b.0], "weight": 3.5}));
+    select(&mut s, &[a, b]);
+    run(&mut s, "stroke.set", json!({"weight": 1, "defaultsOnly": true}));
+    run(&mut s, "stroke.weightUp", json!({}));
+    assert_eq!(s.paint.stroke_width, 4.0);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.paint.stroke_width, 1.0);
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(s.paint.stroke_width, 4.0);
+    run(&mut s, "edit.undo", json!({}));
+
+    // Replayed as a step of its own after the scope it ran in was taken back.
+    let scope = s.begin_undo_scope().unwrap();
+    run(&mut s, "stroke.weightUp", json!({}));
+    assert!(s.replay_paint_scope(scope, &[("stroke.weightUp".into(), json!({}))], |_, _, _| true));
+    assert_eq!(s.paint.stroke_width, 4.0);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.paint.stroke_width, 1.0);
+
+    s.begin_interaction("Weight").unwrap();
+    s.preview("stroke.weightUp", &json!({})).unwrap();
+    s.cancel_interaction().unwrap();
+    assert_eq!(s.paint.stroke_width, 1.0, "a canceled preview");
+}
+
+/// With New Art Has Basic Appearance off, a step for new art beside a selected object whose stroke has no paint stays.
+#[test]
+fn a_weight_step_for_new_art_stays_without_basic_appearance() {
+    let mut s = session();
+    let a = rect(&mut s, 10.0);
+    select(&mut s, &[a]);
+    run(&mut s, "paint.setStroke", json!({"none": true}));
+    run(&mut s, "appearance.setNewArtBasic", json!({"on": false}));
+    let before = s.paint.stroke_width;
+    run(&mut s, "stroke.weightUp", json!({"orNewArt": true}));
+    let once = s.paint.stroke_width;
+    run(&mut s, "stroke.weightUp", json!({"orNewArt": true}));
+    assert!(before < once && once < s.paint.stroke_width, "{before}, {once}, {}", s.paint.stroke_width);
 }
 
 /// With nothing selected the next object drawn takes the stepped weight.
