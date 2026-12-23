@@ -48,7 +48,8 @@ fn app_with_agents(base: &Path, switch: AgentSwitch) -> (VectorcraftApp, Arc<Mut
         into.lock().unwrap().push(settings.clone());
         Ok(())
     });
-    let agents = Agents::new(Some(base.join("settings")), "VectorCraft test".into(), switch, settings, save).with_default_folder(None);
+    let agents =
+        Agents::new(Some(base.join("settings")), "VectorCraft test".into(), switch, settings, save).with_default_folder(None).with_inline_jobs();
     let app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services).with_agents(agents));
     (app, saved)
 }
