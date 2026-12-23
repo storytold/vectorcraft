@@ -135,7 +135,7 @@ fn link_in(stops: &[GradientStop], t: f32) -> (Option<String>, f32, Option<[f32;
         if t <= b.offset {
             let span = (b.offset - a.offset).max(1e-6);
             let u = (t - a.offset) / span;
-            let m = a.midpoint.clamp(0.01, 0.99);
+            let m = a.half_mix();
             let v = if u < m { 0.5 * u / m } else { 0.5 + 0.5 * (u - m) / (1.0 - m) };
             return match (&a.swatch, &b.swatch) {
                 _ if v <= 0.0 => link(a),
@@ -186,7 +186,7 @@ fn gradient_breaks(g: &Gradient, out: &mut Vec<f32>) {
         if let Some(n) = g.stops.get(i + 1)
             && (s.midpoint - 0.5).abs() > 1e-3
         {
-            out.push(s.offset + (n.offset - s.offset) * s.midpoint);
+            out.push(s.half_mix_offset(n));
         }
     }
 }
@@ -13060,6 +13060,23 @@ mod tests {
         assert_eq!(m.gradient.stops.len(), 4);
         assert!(m.gradient.stops.iter().all(|s| s.swatch.as_deref() == Some("Spot")), "{:?}", m.gradient.stops);
         assert_plates(m.gradient.stops[2].plates, [0.3, 0.3, 0.2, 0.1]);
+    }
+
+    /// A midpoint stored outside 0.01..=0.99 gets a stop where the gradient draws it, with half of
+    /// each neighbor's tint.
+    #[test]
+    fn resampled_gradients_keep_a_midpoint_out_of_range() {
+        for (midpoint, want) in [(0.0, [0.0, 0.01, 0.5, 1.0]), (1.0, [0.0, 0.5, 0.99, 1.0]), (-0.5, [0.0, 0.01, 0.5, 1.0])] {
+            let first = GradientStop { midpoint, ..spot_stop(0.0, 0.2, None) };
+            let two = Gradient { stops: vec![first, spot_stop(1.0, 0.8, None)], ..Gradient::default() };
+            let three = Gradient { stops: [0.0, 0.5, 1.0].map(|o| spot_stop(o, 1.0, None)).to_vec(), ..Gradient::default() };
+            let Some((resampled, _)) = common_stops(&two, &three) else { panic!() };
+            let offsets: Vec<f32> = resampled.stops.iter().map(|s| s.offset).collect();
+            assert_eq!(offsets, want, "midpoint {midpoint}");
+            let half = &resampled.stops[if midpoint > 0.5 { 2 } else { 1 }];
+            assert_eq!(half.swatch.as_deref(), Some("Spot"));
+            assert!((half.tint - 0.5).abs() < 1e-5, "midpoint {midpoint}: {}", half.tint);
+        }
     }
 
     #[test]
