@@ -1,6 +1,6 @@
-//! Color Settings' RGB and CMYK policies for the images a document takes in: File › Place, a pasted
-//! bitmap, Replace Image and Embed Image. A policy acts on an image whose embedded ICC profile is
-//! not the document's:
+//! Color Settings' RGB and CMYK policies for the images a document takes in: a raster image file
+//! that File › Open or New from Template reads, File › Place, a pasted bitmap, Replace Image and
+//! Embed Image. A policy acts on an image whose embedded ICC profile is not the document's:
 //!
 //! * Off (and Preserve Numbers for CMYK) keeps the image's color numbers and leaves its profile
 //!   out, so they are read as the document's.
@@ -12,17 +12,20 @@
 //! linked image shows its file, so it keeps the file's pixels until it is embedded; that is
 //! VectorCraft's own rule.
 
+use std::borrow::Borrow;
 use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::io::Cursor;
 use std::sync::{Arc, Mutex};
 
+use craft_geom::FillRule;
 use image::DynamicImage;
 use vectorcraft_color::Color;
 use vectorcraft_color::cms::{self, Cms, CmykLut, ColorSettings, IccProfile, Policy, ProfileKind};
 use vectorcraft_doc::cmyk::{jpeg_with_icc, jpeg_without_icc, untagged_cmyk_tiff, valid_icc};
-use vectorcraft_doc::{Document, ImageBlob};
+use vectorcraft_doc::{Document, ImageBlob, Node, NodeKind};
 
-use super::load::{CLIP_KEYWORD, MAX_PNG_CLIP, MAX_RASTER_ALLOC, RasterImage, as_png, png_with_clip, stored};
+use super::load::{CLIP_KEYWORD, MAX_PNG_CLIP, MAX_RASTER_ALLOC, RasterImage, as_png, image_clip, png_with_clip, stored};
 use crate::cancel;
 use crate::cmd::Result;
 use crate::cmd::colormgmt::CMYK_BPC_WARNING;
@@ -40,6 +43,9 @@ const CMYK_SAMPLES: usize = 256;
 /// The reasons an image keeps its own colors.
 const NOT_REWRITTEN: &str = "it is too large, or its pixels can't be written again";
 const NO_TRANSFORM: &str = "its profile can't convert with the rendering intent of Color Settings";
+
+/// Why the profile of an RGB image can't be used.
+const NOT_RGB: &str = "it is damaged or isn't a profile of RGB colors";
 
 /// An image written again, or why it keeps its own colors.
 type Remade = std::result::Result<RasterImage, &'static str>;
@@ -113,11 +119,7 @@ impl ImagePolicies {
             return Plan::Keep;
         }
         let Some(icc) = rgb_icc(&blob.bytes) else { return Plan::Keep };
-        let own = if valid_icc(&icc, *b"RGB ") {
-            IccProfile::from_bytes(None, &icc).map_err(|e| e.to_string())
-        } else {
-            Err("it is damaged or isn't a profile of RGB colors".to_owned())
-        };
+        let own = if valid_icc(&icc, *b"RGB ") { IccProfile::from_bytes(None, &icc).map_err(|e| e.to_string()) } else { Err(NOT_RGB.to_owned()) };
         match own {
             Ok(own) => {
                 let both_srgb = || self.cms.rgb_is_srgb() && vectorcraft_doc::source_icc::source_profile(Some(&icc), true).is_none();
@@ -163,7 +165,10 @@ impl ImagePolicies {
     pub(crate) fn embedded(&self, img: RasterImage) -> Result<(RasterImage, Option<String>)> {
         let mut bpc_skipped = false;
         let (space, made) = match self.plan(&img.blob) {
-            Plan::Keep => return Ok((img, None)),
+            Plan::Keep => {
+                let note = self.left_out_note(img.icc_left_out);
+                return Ok((img, note));
+            }
             Plan::Unusable(space, why) => {
                 let note = format!("the {space} profile the image embeds can't be used ({why}), so its colors were not converted");
                 return Ok((img, Some(note)));
@@ -179,6 +184,85 @@ impl ImagePolicies {
             Ok(made) => (RasterImage { note: img.note, ..made }, bpc_skipped.then(|| CMYK_BPC_WARNING.to_owned())),
             Err(why) => (img, Some(format!("Color Settings' {space} policy did not change the image: {why}"))),
         })
+    }
+
+    /// The note for an RGB image whose file embeds a profile that is not one of RGB colors
+    /// (`left_out`: [`RasterImage::icc_left_out`]) when the policy asks to convert from it. The
+    /// image shows as one without a profile does.
+    fn left_out_note(&self, left_out: bool) -> Option<String> {
+        (left_out && self.rgb == Policy::Convert)
+            .then(|| format!("the profile the image embeds can't be used for its RGB colors ({NOT_RGB}), so they were not converted"))
+    }
+
+    /// The images `nodes` show, opacity masks included, with the pixels `blobs` holds, as
+    /// [`Self::embedded`] takes them in → those it changed, by the key they had, and its notes, each
+    /// once.
+    pub(crate) fn images_of<'a, N: Borrow<Node> + 'a>(
+        &self,
+        nodes: impl IntoIterator<Item = &'a N>,
+        blobs: &BTreeMap<String, ImageBlob>,
+    ) -> Result<(BTreeMap<String, RasterImage>, Vec<String>)> {
+        let mut images = vec![];
+        for n in nodes {
+            vectorcraft_doc::swatches::walk_with_masks(n.borrow(), &mut |n| {
+                if let NodeKind::Image(im) = &n.kind {
+                    images.push(im);
+                }
+            });
+        }
+        let (mut made, mut notes) = (BTreeMap::new(), vec![]);
+        for im in images {
+            let Some(blob) = blobs.get(&im.key).filter(|_| !made.contains_key(&im.key)) else { continue };
+            let (key, blob, ppi) = (im.key.clone(), blob.clone(), super::ppi::resolution(&blob.bytes));
+            let clip = image_clip(&blob).map(|path| (path, FillRule::EvenOdd));
+            let img = RasterImage { key, blob, width: im.width, height: im.height, ppi, clip, note: None, icc_left_out: false };
+            let (img, note) = self.embedded(img)?;
+            notes.extend(note.filter(|note| !notes.contains(note)));
+            made.insert(im.key.clone(), img);
+        }
+        made.retain(|key, img| *key != img.key);
+        Ok((made, notes))
+    }
+
+    /// Take in the images of `d`, the document a raster image file opens as (`icc_left_out`:
+    /// [`RasterImage::icc_left_out`] of the file's image) → what became of their colors and what the
+    /// policies warn of, and whether an image changed. An error, with `d` as it was, when the work
+    /// is canceled.
+    pub(super) fn open(&self, d: &mut Document, icc_left_out: bool) -> Result<(Vec<String>, bool)> {
+        if self.keep_all() {
+            return Ok((vec![], false));
+        }
+        let (made, warned) = self.images_of(&d.layers, &d.images)?;
+        let mut notes = vec![];
+        for (space, policy, to, cmyk) in [("RGB", self.rgb, &self.cms.settings().rgb, false), ("CMYK", self.cmyk, &self.cms.settings().cmyk, true)] {
+            if !made.values().any(|img| img.blob.is_cmyk() == cmyk) {
+                continue;
+            }
+            notes.push(if policy == Policy::Convert {
+                let to = cms::canonical_name(to);
+                format!("the {space} colors were converted from the profile the file embeds into the profile “{to}”")
+            } else {
+                format!("the {space} profile the file embeds was not used: Color Settings' {space} policy is {}", policy.label())
+            });
+        }
+        notes.extend(warned);
+        notes.extend(self.left_out_note(icc_left_out));
+        if made.is_empty() {
+            return Ok((notes, false));
+        }
+        d.edit_nodes_where(
+            |n| matches!(&n.kind, NodeKind::Image(im) if made.contains_key(&im.key)),
+            |n| {
+                if let NodeKind::Image(im) = &mut n.kind
+                    && let Some(img) = made.get(&im.key)
+                {
+                    im.key.clone_from(&img.key);
+                }
+            },
+        );
+        d.images.retain(|key, _| !made.contains_key(key));
+        d.images.extend(made.into_values().map(|img| (img.key, img.blob)));
+        Ok((notes, true))
     }
 
     /// Can an image come in otherwise by these policies than by `other`? The profiles count, not

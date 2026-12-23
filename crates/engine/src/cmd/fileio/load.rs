@@ -12,7 +12,7 @@ use vectorcraft_text::{FontDb, FontFace, FontMatch, cased_chars, shaped_texts};
 use super::super::fileinfo::imported_title;
 use super::super::{Result, Session, bad, bool_or, clipboard, parse_range, str_param};
 use super::pdfimport::LoadOptions;
-use super::{Format, SAVE_FORMATS, absolute_path, file_stamp, format, jxlread, psdread, read_file};
+use super::{Format, ImagePolicies, SAVE_FORMATS, absolute_path, file_stamp, format, jxlread, psdread, read_file};
 use crate::cmd::links::Resolved;
 use crate::{EngineError, Prefs};
 
@@ -47,6 +47,8 @@ pub struct Loaded {
     pub svg_physical_size: bool,
     /// A native EPS was explicitly saved with an editing copy for other applications.
     pub(crate) native_editable_eps: bool,
+    /// [`RasterImage::icc_left_out`] of the image a raster image file opened as.
+    pub(crate) icc_left_out: bool,
 }
 
 impl Loaded {
@@ -96,6 +98,9 @@ pub struct RasterImage {
     /// What the image leaves out of its file, for Open, Place and the Links commands to warn of: a
     /// `.pcraft` document read as its reduced preview ([`super::pcraftread`]).
     pub note: Option<String>,
+    /// An image of RGB samples whose file embeds an ICC profile that `blob` can't carry: it is
+    /// damaged, or a profile of other colors ([`samples_png`]). `blob` has no profile then.
+    pub icc_left_out: bool,
 }
 
 /// The error of a `layerComp` that `document.open` can't apply.
@@ -845,6 +850,7 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
     let mut file_info = None;
     let mut converted = false;
     let mut preview_only = false;
+    let mut icc_left_out = false;
     let mut editing_data = false;
     let mut editor_copy = false;
     let mut text_as = opts.text_as;
@@ -1166,6 +1172,7 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
             let mut img = raster_image(bytes)?;
             img.blob = crate::cmd::links::readable_and_kept(img.blob, true, false)?;
             let note = img.note.take();
+            icc_left_out = img.icc_left_out;
             (image_doc(&title, img)?, note.into_iter().collect(), false)
         }
         "freehand" => {
@@ -1188,7 +1195,11 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
             };
             (doc, warnings, false)
         }
-        _ if format.raster => (raster_doc(&title, bytes)?, vec![], false),
+        _ if format.raster => {
+            let img = raster_image(bytes)?;
+            icc_left_out = img.icc_left_out;
+            (image_doc(&title, img)?, vec![], false)
+        }
         _ => return Err(err(format!("{} files can't be opened yet", format.label))),
     };
     // A PSD or PSB file's slices become user slices over its canvas (`importSlices`, default on),
@@ -1249,6 +1260,7 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
         native_has_preview,
         svg_physical_size,
         native_editable_eps,
+        icc_left_out,
     })
 }
 
@@ -1325,7 +1337,8 @@ pub struct ReadFile {
     path: Option<String>,
     /// What became of its linked files.
     links: Resolved,
-    /// Whether the color management policies changed the document ([`apply_policies`]).
+    /// Whether the color management policies changed the document or its images
+    /// ([`apply_policies`]).
     policy_changed: bool,
     /// The answer to the document's profile question (`profileChoice`, or the app's prompt).
     choice: Option<crate::cmd::colormgmt::ProfileChoice>,
@@ -1339,9 +1352,32 @@ pub struct ReadFile {
     /// The profile question as it was last asked ([`ReadFile::ask`]): an answer is taken only while
     /// the question is still the same.
     asked: Option<crate::cmd::colormgmt::ProfileQuestion>,
-    /// Update Links and the low-resolution EPS proxy setting, while the linked files and the type
-    /// are left to do after the answer ([`ReadFile::finish_read`]).
-    links_left: Option<(bool, bool)>,
+    /// What is left to do after the answer ([`ReadFile::finish_read`]).
+    left: Option<Left>,
+    /// The images of a raster image file as they were before the policies took them in.
+    taken: Option<TakenImages>,
+}
+
+/// A raster image file's document as it was read, to take its images in again when Color Settings
+/// changed before it opens ([`ReadFile::take_images_again`]).
+struct TakenImages {
+    /// The policies its images were taken in with.
+    policies: ImagePolicies,
+    /// The document before that.
+    doc: Document,
+    /// What they said of the images.
+    notes: Vec<String>,
+    /// [`ReadFile::policy_changed`] before that.
+    policy_changed: bool,
+}
+
+/// The part of [`read_for_open`] left once the profile answer is applied: the colors of a raster
+/// image, the linked files and the type.
+struct Left {
+    update_links: bool,
+    low_res_proxy_eps: bool,
+    /// Color Settings' policies for the images of a raster image file ([`image_policies`]).
+    images: Option<ImagePolicies>,
 }
 
 /// The part of [`read_for_open`] a file waiting for a profile answer has left to do.
@@ -1368,15 +1404,25 @@ fn clear_resolved_link_warnings(loaded: &mut Loaded) {
 }
 
 /// Edit › Color Settings: the color management policies keep, take off or convert from the
-/// profiles the document `loaded` holds is tagged with, and their notes go to its warnings →
-/// whether they changed the document.
-fn apply_policies(loaded: &mut Loaded) -> bool {
+/// profiles the document `loaded` holds is tagged with, and those the images of a raster image file
+/// embed ([`image_policies`]), and their notes go to its warnings → whether they changed the
+/// document. An error when the work is canceled.
+fn apply_policies(loaded: &mut Loaded) -> Result<bool> {
     let (notes, changed) = crate::cmd::colormgmt::apply_open_policies(&mut loaded.doc);
     loaded.warnings.extend(notes);
     let policy = vectorcraft_color::cms::working_settings().cmyk_policy;
     let notes = show_embedded_cmyk_profiles(loaded.format.id, policy, &mut loaded.doc);
     loaded.warnings.extend(notes);
-    changed
+    let Some(policies) = image_policies(loaded) else { return Ok(changed) };
+    let (notes, images_changed) = policies.open(&mut loaded.doc, loaded.icc_left_out)?;
+    loaded.warnings.extend(notes);
+    Ok(changed || images_changed)
+}
+
+/// Color Settings' policies for the images of `loaded`, a raster image file, through the profiles
+/// its document has now. `None` for a file of another kind.
+fn image_policies(loaded: &Loaded) -> Option<ImagePolicies> {
+    loaded.format.raster.then(|| ImagePolicies::of(&loaded.doc))
 }
 
 #[cfg(test)]
@@ -1418,6 +1464,7 @@ fn text_or_load(name: &str, bytes: &[u8], p: &Value, opts: &LoadOptions) -> Resu
         native_has_preview: false,
         svg_physical_size: false,
         native_editable_eps: false,
+        icc_left_out: false,
     })
 }
 
@@ -1462,7 +1509,8 @@ pub fn read_for_open_asking(
         rest: Some(Rest { update_links, low_res_proxy_eps, color_mode }),
         answered: None,
         asked: None,
-        links_left: None,
+        left: None,
+        taken: None,
     };
     if ask && file.choice.is_none() && file.ask().is_some() {
         return Ok(file);
@@ -1494,11 +1542,11 @@ impl ReadFile {
     }
 
     /// Answer the profile question with `choice` and apply it: the policies (the answer in place of
-    /// the one of the document's color mode) and the color mode. The linked files and the type are
-    /// left for [`Self::finish_read`] or [`open_read`]. An error leaves the file waiting: a profile
-    /// to assign that is not one of that model, or Color Settings changed since the question was
-    /// asked ([`Self::ask`]) so that the question, its model, the profile it is about or the working
-    /// space differ.
+    /// the one of the document's color mode) and the color mode. The colors of a raster image file,
+    /// the linked files and the type are left for [`Self::finish_read`] or [`open_read`]. An error
+    /// leaves the file waiting: a profile to assign that is not one of that model, or Color Settings
+    /// changed since the question was asked ([`Self::ask`]) so that the question, its model, the
+    /// profile it is about or the working space differ.
     pub fn answer(&mut self, choice: crate::cmd::colormgmt::ProfileChoice) -> Result<()> {
         if let Some(asked) = &self.asked
             && self.rest.is_some()
@@ -1518,35 +1566,49 @@ impl ReadFile {
     }
 
     /// Is part of the read still to do ([`Self::finish_read`]): the policies and the color mode of a
-    /// file that stopped for its profile question, or the linked files and the type of an answered
-    /// one?
+    /// file that stopped for its profile question, or the raster images' colors, the linked files and
+    /// the type of an answered one?
     pub fn read_left(&self) -> bool {
-        self.rest.is_some() || self.links_left.is_some()
+        self.rest.is_some() || self.left.is_some()
     }
 
     /// The rest of [`read_for_open_asking`], once: the color management policies with the profile
-    /// answer (or as the policy says without one), the color mode `colorMode` asks for, the linked
-    /// files and the type. The app runs it off the UI thread once the question is answered.
+    /// answer (or as the policy says without one), the color mode `colorMode` asks for, the colors
+    /// of a raster image file, the linked files and the type. The app runs it off the UI thread once
+    /// the question is answered.
     pub fn finish_read(&mut self) -> Result<()> {
         self.apply_answer()?;
-        self.finish_links();
+        self.finish_left()?;
         vectorcraft_doc::cancel::check()?;
         Ok(())
     }
 
-    /// Read the linked files and lay out the type of a file whose profile answer is applied
-    /// ([`Self::answer`]), once. A file still waiting for its answer is left as it is.
-    fn finish_links(&mut self) {
-        let Some((update_links, low_res_proxy_eps)) = self.links_left.take() else { return };
+    /// Take in the images of a raster image file by Color Settings' policies, read the linked files
+    /// and lay out the type of a file whose profile answer is applied ([`Self::answer`]), once. A
+    /// file still waiting for its answer is left as it is, and so is one whose work is canceled,
+    /// which is an error.
+    fn finish_left(&mut self) -> Result<()> {
+        let Some(left) = self.left.take() else { return Ok(()) };
         let base = crate::cmd::links::LinkBase::file(self.path.as_deref());
         let mut doc = self.loaded.doc.clone();
-        let links = vectorcraft_doc::cancel::quiet(|| crate::cmd::links::resolve(&mut doc, base, update_links, low_res_proxy_eps));
-        if vectorcraft_doc::cancel::is_cancelled() {
-            self.links_left = Some((update_links, low_res_proxy_eps));
-            return;
+        let taken = left.images.as_ref().map_or(Ok((vec![], false)), |policies| policies.open(&mut doc, self.loaded.icc_left_out));
+        let (notes, changed) = match taken {
+            Ok(taken) => taken,
+            Err(e) => {
+                self.left = Some(left);
+                return Err(e);
+            }
+        };
+        let links = vectorcraft_doc::cancel::quiet(|| crate::cmd::links::resolve(&mut doc, base, left.update_links, left.low_res_proxy_eps));
+        if let Err(e) = vectorcraft_doc::cancel::check() {
+            self.left = Some(left);
+            return Err(e.into());
         }
-        self.loaded.doc = doc;
+        let read = std::mem::replace(&mut self.loaded.doc, doc);
         self.links = links;
+        self.loaded.warnings.extend(notes.iter().cloned());
+        self.taken = left.images.map(|policies| TakenImages { policies, doc: read, notes, policy_changed: self.policy_changed });
+        self.policy_changed |= changed;
         clear_resolved_link_warnings(&mut self.loaded);
         if matches!(self.loaded.format.id, "dxf" | "dwg") {
             self.loaded.warnings.extend(super::dxfimport::missing_image_notes(&self.links.missing));
@@ -1556,10 +1618,31 @@ impl ReadFile {
                 self.loaded.warnings.push(note);
             }
         }
+        Ok(())
+    }
+
+    /// Take in the images of a raster image file from the pixels it was read with once more, when
+    /// Color Settings changed since [`Self::finish_left`] did so that they come in otherwise.
+    fn take_images_again(&mut self) -> Result<()> {
+        let Some(TakenImages { policies, mut doc, notes: before, policy_changed }) = self.taken.take() else { return Ok(()) };
+        let now = ImagePolicies::of(&doc);
+        if !now.differ_from(&policies) {
+            return Ok(());
+        }
+        let cmyk_policy = vectorcraft_color::cms::working_settings().cmyk_policy;
+        let mut notes = show_embedded_cmyk_profiles(self.loaded.format.id, cmyk_policy, &mut doc);
+        let (images, changed) = now.open(&mut doc, self.loaded.icc_left_out)?;
+        notes.extend(images);
+        self.loaded.doc = doc;
+        self.loaded.warnings.retain(|w| !before.contains(w) && !notes.contains(w));
+        self.loaded.warnings.extend(notes);
+        self.policy_changed = policy_changed || changed;
+        Ok(())
     }
 
     /// The policies with the profile answer and the color mode `colorMode` asks for, once; the
-    /// linked files and the type are left for [`Self::finish_read`].
+    /// colors of a raster image file, the linked files and the type are left for
+    /// [`Self::finish_read`].
     fn apply_answer(&mut self) -> Result<()> {
         if self.rest.is_none() {
             return Ok(());
@@ -1587,7 +1670,8 @@ impl ReadFile {
                 super::super::colormgmt::set_color_mode(doc, mode, true, None, grays);
             });
         }
-        self.links_left = Some((rest.update_links, rest.low_res_proxy_eps));
+        let images = image_policies(&self.loaded);
+        self.left = Some(Left { update_links: rest.update_links, low_res_proxy_eps: rest.low_res_proxy_eps, images });
         Ok(())
     }
 }
@@ -1641,14 +1725,17 @@ fn linked_pages(name: &str, bytes: &[u8], path: Option<&str>, opts: &LoadOptions
         native_has_preview: false,
         svg_physical_size: false,
         native_editable_eps: false,
+        icc_left_out: false,
     })
 }
 
 /// The second half of [`open_bytes_with`]: open a file [`read_for_open`] read as the new active
 /// document → `document.open`'s result.
 /// A file still waiting for its profile answer ([`ReadFile::question`]) opens as its policy says.
+/// The images of a raster image file follow the Color Settings in force now.
 pub fn open_read(s: &mut Session, mut file: ReadFile) -> Result<Value> {
     file.finish_read()?;
+    file.take_images_again()?;
     let answered = file.answered.take();
     let mut r = open_loaded(s, file.loaded, file.links, file.path, &file.opts, false, file.policy_changed)?;
     if let Some(a) = answered {
@@ -1671,7 +1758,7 @@ pub fn open_template(s: &mut Session, name: &str, bytes: &[u8], path: Option<&st
             "only this Affinity file's embedded preview could be read: use File › Open to see it with its warning, or export SVG or PDF from Affinity first",
         ));
     }
-    let policy_changed = apply_policies(&mut loaded);
+    let policy_changed = apply_policies(&mut loaded)?;
     let base = crate::cmd::links::LinkBase::file(path);
     let links = crate::cmd::links::resolve(&mut loaded.doc, base, s.prefs.update_links == "automatically", s.prefs.low_res_proxy_eps);
     vectorcraft_doc::cancel::check()?;
@@ -2081,10 +2168,13 @@ pub fn raster_image(bytes: &[u8]) -> Result<RasterImage> {
     samples_png(img, icc, shown_ppi)
 }
 
-/// [`as_png`] of `img`, leaving out an ICC profile `icc` its PNG can't carry ([`png_takes_icc`]).
+/// [`as_png`] of `img`, leaving out an ICC profile `icc` its PNG can't carry ([`png_takes_icc`],
+/// [`RasterImage::icc_left_out`]).
 pub(crate) fn samples_png(img: image::DynamicImage, icc: Option<Vec<u8>>, ppi: Option<(f64, f64)>) -> Result<RasterImage> {
+    let icc = icc.filter(|icc| !icc.is_empty());
+    let icc_left_out = img.color().has_color() && icc.as_ref().is_some_and(|icc| !png_takes_icc(&img, icc));
     let icc = icc.filter(|icc| png_takes_icc(&img, icc));
-    as_png(img, icc, ppi)
+    Ok(RasterImage { icc_left_out, ..as_png(img, icc, ppi)? })
 }
 
 /// Can a PNG of `img`'s samples carry ICC profile `icc`? Its color space must be the samples':
@@ -2167,7 +2257,7 @@ pub(super) fn stored(bytes: Vec<u8>, mime: &'static str, (width, height): (u32, 
     }
     let blob = ImageBlob::new(mime, bytes);
     let clip = image_clip(&blob).map(|path| (path, craft_geom::FillRule::EvenOdd));
-    Ok(RasterImage { key: blob.content_key(), blob, width, height, ppi, clip, note: None })
+    Ok(RasterImage { key: blob.content_key(), blob, width, height, ppi, clip, note: None, icc_left_out: false })
 }
 
 /// The keyword of the PNG text chunk holding the clipping path of the file a PNG was made from
@@ -2325,7 +2415,7 @@ pub(super) fn raster_doc(name: &str, bytes: &[u8]) -> Result<Document> {
 
 /// [`raster_doc`] of an image already read.
 fn image_doc(name: &str, img: RasterImage) -> Result<Document> {
-    let RasterImage { key, blob, width, height, ppi, clip, note: _ } = img;
+    let RasterImage { key, blob, width, height, ppi, clip, .. } = img;
     let (sx, sy) = crate::cmd::place::pt_per_px(ppi);
     let mut d = Document::new(width as f64 * sx, height as f64 * sy);
     let layer = d.layers[0].id;

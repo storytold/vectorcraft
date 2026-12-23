@@ -3653,16 +3653,22 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   RGB raster exports through the CMYK ICC profile the file embeds: the inks, the profile and the CMYK output stay as the
   file has them, the document is not assigned the profile, and the choice is saved with the image. An embedded
   profile that can't convert leaves the working CMYK profile in use, with a warning; Place and other policies use
-  the working CMYK profile. The policies also apply when a document takes in an RGB or CMYK image as an embedded one
-  (`file.place` without a link, `clipboard.importImage`, `links.replaceEmbedded` and `links.embed`) and its file embeds
-  a profile other than the document's (the profile it is assigned, else the working space). `off` and
+  the working CMYK profile. A raster image file that `document.open` or `file.newFromTemplate` reads follows the
+  policies as an embedded image does (below), and so do the opaque layers of a CMYK PSD or PSB file. The document is
+  not tagged with the image's profile, and with `profileChoice` `assign` the image converts into the profile assigned.
+  `warnings` name each profile left out or converted from, and the document opens with unsaved changes when its image
+  changed. `profileChoice` is about the document's own profile, not the one its image embeds. The policies also apply
+  when a document takes in an RGB or CMYK image as an embedded one (`file.place` without a link,
+  `clipboard.importImage`, `links.replaceEmbedded` and `links.embed`) and its file embeds a profile other than the
+  document's (the profile it is assigned, else the working space). `off` and
   `preserveNumbers` keep the image's color numbers and leave its profile out, so they show through the document's
   profile. `convert` converts the pixels into the document's profile with the intent and black point compensation, at
   the 8 or 16 bits, resolution, transparency and clipping path the image has. `preserveEmbedded` keeps the image as its
   file has it. In a document whose RGB profile is not sRGB, an RGB image that a policy changed is tagged with that
-  profile. `convert` leaves an image whose profile is unusable (damaged, or of other colors than the image's) as it is,
-  and so does each policy an image that is too large to change; the reply's `warnings` say so. They also say when inks
-  converted without the black point compensation asked for, because a profile's black point can't be measured. RGB
+  profile. `convert` keeps the colors of an image whose profile is unusable (damaged, or of other colors than the
+  image's), which show as those of an image without a profile. Each policy leaves an image that is too large to
+  change as it is. The reply's `warnings` name both cases. They also say when inks converted without the black
+  point compensation asked for, because a profile's black point can't be measured. RGB
   pixels take no compensation in a document whose RGB profile converts through lookup tables. The status bar shows
   the warnings of `links.embed` and `links.replaceEmbedded`; of a batch, it shows the warnings of the first
   step that has any. Images without a profile, gray images and DCS plates stay as they are. The opaque layers of a

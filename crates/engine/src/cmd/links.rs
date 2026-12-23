@@ -4300,7 +4300,7 @@ fn shown_image(d: &Document, doc: &Document, g: &Group) -> Option<RasterImage> {
     let NodeKind::Image(im) = &stored(doc, *g.ids.first()?)?.kind else { return None };
     let clip = fileio::image_clip(blob).map(|path| (path, FillRule::EvenOdd));
     let ppi = fileio::ppi::resolution(&blob.bytes);
-    Some(RasterImage { key: g.key.clone(), blob: blob.clone(), width: im.width, height: im.height, ppi, clip, note: None })
+    Some(RasterImage { key: g.key.clone(), blob: blob.clone(), width: im.width, height: im.height, ppi, clip, note: None, icc_left_out: false })
 }
 
 fn embed(s: &mut Session, p: &Value) -> Result<Value> {

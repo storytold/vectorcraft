@@ -2798,6 +2798,341 @@ fn an_unusable_embedded_profile_is_reported_instead_of_converted() {
     }
 }
 
+/// An RGB TIFF of [`GREEN`] with the ICC profile `icc`.
+#[allow(clippy::unwrap_used, reason = "a test helper: a TIFF that can't be written fails the test")]
+fn green_tiff(icc: &[u8]) -> Vec<u8> {
+    use vectorcraft_render::encode::tiff::{ByteOrder, Compression, Image, Layout, Photometric, write};
+    let data = GREEN.repeat(GREEN_SIDE as usize * GREEN_SIDE as usize);
+    let image = Image { width: GREEN_SIDE, height: GREEN_SIDE, data: &data, photometric: Photometric::Rgb, samples: 3, bits: 8, alpha: false };
+    write(&image, &Layout { byte_order: ByteOrder::Little, compression: Compression::None, ppi: 72.0, icc: Some(icc) }).unwrap()
+}
+
+/// A JPEG of [`GREEN`] with the ICC profile `icc`.
+#[allow(clippy::unwrap_used, reason = "a test helper: a JPEG that can't be written fails the test")]
+fn green_jpeg(icc: &[u8]) -> Vec<u8> {
+    let mut plain = Vec::new();
+    let img = image::RgbImage::from_pixel(GREEN_SIDE, GREEN_SIDE, image::Rgb(GREEN));
+    img.write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(&mut plain, 100)).unwrap();
+    vectorcraft_doc::cmyk::jpeg_with_icc(&plain, icc).unwrap()
+}
+
+/// The file `name` of `bytes` opened with Color Settings' both policies `policy` → the session and
+/// the reply's warnings.
+#[allow(clippy::unwrap_used, reason = "a test helper: a reply without warnings fails the test")]
+fn open_image(name: &str, bytes: &[u8], policy: &str) -> (Session, Vec<String>) {
+    let mut s = session();
+    exec(&mut s, "edit.colorSettings", json!({"rgbPolicy": policy, "cmykPolicy": policy}));
+    let r = exec(&mut s, "document.open", json!({"name": name, "dataBase64": b64(bytes)}));
+    let warnings = r["warnings"].as_array().unwrap().iter().map(|w| w.as_str().unwrap().to_owned()).collect();
+    (s, warnings)
+}
+
+/// Color Settings' RGB policy decides what an RGB image file with another profile than the working
+/// space opens as: Preserve Embedded Profiles keeps the file, Off keeps the numbers without the
+/// profile, and Convert to Working Space keeps the look with the working space's numbers. A changed
+/// image is named in a warning and opens with unsaved changes; the document is tagged with no
+/// profile.
+#[test]
+fn opening_an_rgb_image_file_follows_the_rgb_policy() {
+    let _g = settings();
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let icc = cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap();
+    let (numbers, own) = (GREEN.map(i32::from), green_through(&icc, &cms::working()));
+    assert!((numbers[0] - own[0]).abs() > 10, "the profiles differ: {own:?}");
+    for (name, file) in [("green.png", green_png(&icc)), ("green.jpg", green_jpeg(&icc)), ("green.tif", green_tiff(&icc))] {
+        for (policy, stored, shown, says) in [
+            ("preserveEmbedded", numbers, own, None),
+            ("off", numbers, numbers, Some("RGB policy is Off")),
+            ("convert", own, own, Some("RGB colors were converted from the profile the file embeds")),
+        ] {
+            let (s, warnings) = open_image(name, &file, policy);
+            assert_eq!(warnings.len(), usize::from(says.is_some()), "{name}, {policy}: {warnings:?}");
+            for warning in &warnings {
+                assert!(says.is_some_and(|says| warning.contains(says)), "{name}, {policy}: {warning}");
+            }
+            let ds = s.doc().unwrap();
+            assert_eq!(ds.is_dirty(), says.is_some(), "{name}, {policy}: unsaved changes");
+            assert_eq!(doc_profiles(&ds.doc), (None, None), "{name}, {policy}: the document's profiles");
+            assert_eq!(ds.doc.images.len(), 1, "{name}, {policy}: the file's own pixels are left out");
+            let (_, pixels, kept) = only_image(&s);
+            assert_eq!((pixels.width(), pixels.height()), (GREEN_SIDE, GREEN_SIDE), "{name}, {policy}");
+            assert_eq!(kept.is_some(), policy == "preserveEmbedded", "{name}, {policy}: the profile");
+            for px in end_pixels(&pixels) {
+                assert!(near_rgb(px, stored), "{name}, {policy}: {px:?}, not {stored:?}");
+            }
+            let got = middle_color(&mut Renderer::new(), &ds.doc);
+            assert!(near_rgb(got, shown), "{name}, {policy}: shown as {got:?}, not {shown:?}");
+        }
+    }
+}
+
+/// Off opens a JPEG without its profile and without compressing it again.
+#[test]
+fn opening_a_jpeg_under_off_keeps_its_compressed_pixels() {
+    let _g = settings();
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let jpeg = green_jpeg(&cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap());
+    let (s, _) = open_image("green.jpg", &jpeg, "off");
+    let (blob, pixels, icc) = only_image(&s);
+    assert_eq!((blob.mime.as_str(), icc), ("image/jpeg", None));
+    assert!(blob.bytes.as_slice() == vectorcraft_doc::cmyk::jpeg_without_icc(&jpeg).unwrap(), "the file without its profile");
+    let (before, _) = vectorcraft_doc::decode::decode_within(&jpeg, vectorcraft_doc::MAX_RASTER_ALLOC).unwrap().unwrap();
+    assert!(pixels == before, "the same pixels");
+}
+
+/// Color Settings' CMYK policy decides what a CMYK TIFF with another profile than the working space
+/// opens as: Off and Preserve Numbers keep its inks without the profile, and Convert to Working
+/// Space gives the inks that print its colors in the working space.
+#[test]
+fn opening_a_cmyk_tiff_follows_the_cmyk_policy() {
+    let _g = settings();
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let icc = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
+    let inks = [0u8, 255, 0, 0];
+    let own = std::sync::Arc::new(cms::IccProfile::from_bytes(None, &icc).unwrap());
+    let Some(Color::Cmyk { c, m, y, k }) = cms::working().tagged_cmyk(&own, inks.map(|v| f32::from(v) / 255.0)) else {
+        panic!("the profile converts")
+    };
+    let converted = [c, m, y, k].map(|v| (v * 255.0).round() as u8);
+    assert!(converted.iter().zip(inks).any(|(a, b)| a.abs_diff(b) > 5), "the profiles differ: {converted:?}");
+    let tiff = magenta_cmyk_tiff(Some(&icc));
+    for (policy, want, says) in [
+        ("preserveEmbedded", inks, None),
+        ("off", inks, Some("CMYK policy is Off")),
+        ("preserveNumbers", inks, Some("CMYK policy is Preserve Numbers")),
+        ("convert", converted, Some("CMYK colors were converted from the profile the file embeds")),
+    ] {
+        let mut s = session();
+        exec(&mut s, "edit.colorSettings", json!({"cmykPolicy": policy}));
+        let r = exec(&mut s, "document.open", json!({"name": "magenta.tif", "dataBase64": b64(&tiff)}));
+        let warnings = r["warnings"].as_array().unwrap();
+        assert_eq!(warnings.len(), usize::from(says.is_some()), "{policy}: {warnings:?}");
+        for warning in warnings {
+            assert!(says.is_some_and(|says| warning.as_str().unwrap().contains(says)), "{policy}: {warning}");
+        }
+        let ds = s.doc().unwrap();
+        assert_eq!(ds.is_dirty(), says.is_some(), "{policy}: unsaved changes");
+        assert_eq!(ds.doc.images.len(), 1, "{policy}: the file's own pixels are left out");
+        let blob = ds.doc.images.values().next().unwrap();
+        assert_eq!(blob.cmyk_icc_profile().is_some(), policy == "preserveEmbedded", "{policy}: the profile");
+        let got = blob.cmyk().unwrap().data;
+        assert_eq!(got.len(), 4 * 16 * 16, "{policy}");
+        for px in [&got[..4], &got[got.len() - 4..]] {
+            for (a, b) in px.iter().zip(want) {
+                assert!(a.abs_diff(b) <= 1, "{policy}: {px:?}, not {want:?}");
+            }
+        }
+    }
+}
+
+/// Image files without a profile, those of gray samples and those already in the working space open
+/// as their files have them under every policy, with nothing to save.
+#[test]
+fn opening_untagged_gray_and_working_space_images_changes_nothing() {
+    let _g = settings();
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let png = |img: image::DynamicImage| {
+        let mut png = Vec::new();
+        img.write_with_encoder(image::codecs::png::PngEncoder::new(&mut png)).unwrap();
+        png
+    };
+    let gray = image::GrayImage::from_pixel(16, 16, image::Luma([90]));
+    // The header of a profile of gray colors.
+    let mut gray_icc = vec![0u8; 132];
+    gray_icc[..4].copy_from_slice(&132u32.to_be_bytes());
+    gray_icc[12..16].copy_from_slice(b"mntr");
+    gray_icc[16..20].copy_from_slice(b"GRAY");
+    gray_icc[20..24].copy_from_slice(b"XYZ ");
+    gray_icc[36..40].copy_from_slice(b"acsp");
+    for (name, bytes) in [
+        ("plain.png", png(image::RgbImage::from_pixel(16, 16, image::Rgb(GREEN)).into())),
+        ("gray.png", png(gray.clone().into())),
+        ("tagged-gray.png", tagged_png(&gray.into(), &gray_icc)),
+        ("srgb.png", green_png(&cms::icc_bytes(cms::SRGB).unwrap())),
+        ("plain.tif", magenta_cmyk_tiff(None)),
+    ] {
+        for policy in ["preserveEmbedded", "off", "convert"] {
+            let (s, warnings) = open_image(name, &bytes, policy);
+            assert_eq!(warnings, Vec::<String>::new(), "{name}, {policy}");
+            let ds = s.doc().unwrap();
+            assert!(!ds.is_dirty(), "{name}, {policy}: nothing to save");
+            assert_eq!(ds.doc.images.len(), 1, "{name}, {policy}");
+            assert!(ds.doc.images.values().next().unwrap().bytes.as_slice() == bytes.as_slice(), "{name}, {policy}: the file's bytes");
+        }
+    }
+}
+
+/// An image file whose profile is damaged or of other colors than its pixels opens with its color
+/// numbers under each policy. Convert to Working Space says so in one warning; there is nothing to
+/// save.
+#[test]
+fn opening_an_image_with_an_unusable_profile_warns_and_keeps_its_colors() {
+    let _g = settings();
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let (srgb, cmyk) = (cms::icc_bytes(cms::SRGB).unwrap(), cms::icc_bytes(cms::FOGRA52_CMYK).unwrap());
+    for (name, bytes, model) in [
+        ("damaged.png", green_png(&[7; 200]), "RGB"),
+        ("damaged.jpg", green_jpeg(&[7; 200]), "RGB"),
+        ("damaged.tif", green_tiff(&[7; 200]), "RGB"),
+        ("inks.tif", green_tiff(&cmyk), "RGB"),
+        ("other.tif", magenta_cmyk_tiff(Some(&srgb)), "CMYK"),
+    ] {
+        for policy in ["preserveEmbedded", "off", "convert"] {
+            let (s, warnings) = open_image(name, &bytes, policy);
+            assert!(!s.doc().unwrap().is_dirty(), "{name}, {policy}: nothing to save");
+            let images = &s.doc().unwrap().doc.images;
+            assert_eq!(images.len(), 1, "{name}, {policy}");
+            let blob = images.values().next().unwrap();
+            if model == "CMYK" {
+                assert!(blob.cmyk().unwrap().data == [0, 255, 0, 0].repeat(16 * 16), "{name}, {policy}: the inks");
+            } else {
+                for px in end_pixels(&only_image(&s).1) {
+                    assert!(near_rgb(px, GREEN.map(i32::from)), "{name}, {policy}: {px:?}");
+                }
+            }
+            assert_eq!(warnings.len(), usize::from(policy == "convert"), "{name}, {policy}: {warnings:?}");
+            for warning in &warnings {
+                assert!(warning.contains(&format!("isn't a profile of {model} colors")), "{name}: {warnings:?}");
+            }
+        }
+    }
+}
+
+/// Placing an RGB TIFF whose profile is damaged says so when the policy converts colors.
+#[test]
+fn placing_a_tiff_with_an_unusable_profile_warns() {
+    let _g = settings();
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let tiff = green_tiff(&[7; 200]);
+    for (policy, count) in [("off", 0), ("convert", 1)] {
+        let mut s = session();
+        exec(&mut s, "edit.colorSettings", json!({"rgbPolicy": policy}));
+        let r = exec(&mut s, "file.place", json!({"name": "damaged.tif", "dataBase64": b64(&tiff)}));
+        let warnings = r["warnings"].as_array().unwrap();
+        assert_eq!(warnings.len(), count, "{policy}: {warnings:?}");
+        for warning in warnings {
+            assert!(warning.as_str().unwrap().contains("isn't a profile of RGB colors"), "{warnings:?}");
+        }
+    }
+}
+
+/// An image file that Convert to Working Space converted into a working space other than sRGB
+/// carries that profile. The document saved and opened again, and the converted image opened as a
+/// file, keep the very same image, and so does a template made from the document.
+#[test]
+fn a_converted_image_does_not_convert_again() {
+    let _g = settings();
+    let dir = fresh_dir("open-image-again");
+    let _reset = ColorSettingsReset { profile: None, paths: vec![dir.clone()] };
+    std::fs::create_dir_all(&dir).unwrap();
+    let (wide, p3) = (cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap(), cms::icc_bytes(cms::DISPLAY_P3).unwrap());
+    let (image, saved) = (dir.join("green.png"), dir.join("green.vectorcraft"));
+    std::fs::write(&image, green_png(&wide)).unwrap();
+    let mut s = session();
+    exec(&mut s, "edit.colorSettings", json!({"rgb": cms::DISPLAY_P3, "rgbPolicy": "convert"}));
+    let want = green_through(&wide, &cms::working());
+    assert!((want[0] - i32::from(GREEN[0])).abs() > 3, "the profiles differ: {want:?}");
+
+    let (r, mut opened) = open_with(&image, json!({}));
+    assert_eq!(r.unwrap()["warnings"].as_array().unwrap().len(), 1);
+    let (converted, pixels, icc) = only_image(&opened);
+    assert_eq!(icc.as_deref(), Some(&*p3), "in the working space");
+    for px in end_pixels(&pixels) {
+        for (a, b) in px.iter().zip(want) {
+            assert!((a - b).abs() <= 1, "{px:?}, not {want:?}");
+        }
+    }
+    exec(&mut opened, "file.saveAs", json!({"path": saved.to_str().unwrap()}));
+    let (again, template) = (dir.join("converted.png"), dir.join("template.png"));
+    std::fs::write(&again, converted.bytes.as_slice()).unwrap();
+    std::fs::write(&template, green_png(&wide)).unwrap();
+    for path in [&saved, &again] {
+        let (r, reopened) = open_with(path, json!({}));
+        assert_eq!(r.unwrap()["warnings"], json!([]), "{path:?}");
+        assert!(!reopened.doc().unwrap().is_dirty(), "{path:?}: nothing to save");
+        assert!(only_image(&reopened).0.bytes == converted.bytes, "{path:?}: the same image");
+    }
+    // New from Template takes an image file in as File › Open does.
+    let r = exec(&mut s, "file.newFromTemplate", json!({"path": template.to_str().unwrap()}));
+    assert_eq!(r["warnings"].as_array().unwrap().len(), 1, "{r}");
+    assert!(only_image(&s).0.bytes == converted.bytes, "converted as File › Open does");
+}
+
+/// An image file that waits for the profile question converts once, into the profile the answer
+/// assigns the document. Work canceled part way leaves it to be done, and it is done when the file
+/// opens.
+#[test]
+fn a_waiting_image_file_converts_once_into_the_assigned_profile() {
+    use vectorcraft_engine::cmd::fileio::{open_read, read_for_open_asking};
+    let _g = settings();
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let mut s = session();
+    exec(&mut s, "edit.colorSettings", json!({"rgbPolicy": "convert", "askMissingOpen": true}));
+    let (wide, p3) = (cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap(), cms::icc_bytes(cms::DISPLAY_P3).unwrap());
+    let mut waiting = read_for_open_asking("green.png", &green_png(&wide), None, &json!({}), false, false, true).unwrap();
+    assert_eq!(waiting.question().unwrap().issue, ProfileIssue::Missing);
+    waiting.answer(ProfileChoice::Assign(cms::DISPLAY_P3.into())).unwrap();
+
+    let token = vectorcraft_engine::cancel::CancelToken::new();
+    token.cancel();
+    assert!(vectorcraft_engine::cancel::scope(&token, None, || waiting.finish_read()).is_err());
+    assert!(waiting.read_left(), "left to be done");
+
+    waiting.finish_read().unwrap();
+    assert!(!waiting.read_left());
+    let r = open_read(&mut s, waiting).unwrap();
+    let warnings = r["warnings"].as_array().unwrap();
+    let converted = warnings.iter().filter(|w| w.as_str().unwrap().contains("were converted from the profile the file embeds")).count();
+    assert_eq!(converted, 1, "{warnings:?}");
+    assert_eq!(doc_profiles(&s.doc().unwrap().doc).0.as_deref(), Some(cms::DISPLAY_P3));
+    let (_, pixels, icc) = only_image(&s);
+    assert_eq!(icc.as_deref(), Some(&*p3), "in the document's profile");
+    let want = green_through(&wide, &cms::for_document(Some(cms::DISPLAY_P3), None));
+    for px in end_pixels(&pixels) {
+        for (a, b) in px.iter().zip(want) {
+            assert!((a - b).abs() <= 1, "{px:?}, not {want:?}");
+        }
+    }
+}
+
+/// An image file read before Color Settings change opens as the settings in force when it opens say,
+/// from the pixels its file has: into the new working space, or as its file has it.
+#[test]
+fn an_image_file_read_before_the_color_settings_change_follows_the_new_ones() {
+    use vectorcraft_engine::cmd::fileio::{open_read, read_for_open_asking};
+    let _g = settings();
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let wide = cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap();
+    let png = green_png(&wide);
+    for (new, converted) in
+        [(json!({"rgb": cms::DISPLAY_P3, "rgbPolicy": "convert"}), true), (json!({"rgb": cms::SRGB, "rgbPolicy": "preserveEmbedded"}), false)]
+    {
+        let mut s = session();
+        exec(&mut s, "edit.colorSettings", json!({"rgb": cms::SRGB, "rgbPolicy": "convert"}));
+        let read = read_for_open_asking("green.png", &png, None, &json!({}), false, false, false).unwrap();
+        exec(&mut s, "edit.colorSettings", new.clone());
+        let r = open_read(&mut s, read).unwrap();
+        let warnings = r["warnings"].as_array().unwrap();
+        assert_eq!(warnings.len(), usize::from(converted), "{new}: {warnings:?}");
+        for warning in warnings {
+            assert!(warning.as_str().unwrap().contains(cms::DISPLAY_P3), "{new}: {warning}");
+        }
+        assert_eq!(s.doc().unwrap().is_dirty(), converted, "{new}");
+        let (blob, pixels, icc) = only_image(&s);
+        if converted {
+            assert!(icc.as_deref() == Some(&*cms::icc_bytes(cms::DISPLAY_P3).unwrap()), "{new}: in the working space");
+            let want = green_through(&wide, &cms::working());
+            for px in end_pixels(&pixels) {
+                for (a, b) in px.iter().zip(want) {
+                    assert!((a - b).abs() <= 1, "{new}: {px:?}, not {want:?}");
+                }
+            }
+        } else {
+            assert!(blob.bytes.as_slice() == png.as_slice(), "{new}: the file's bytes");
+        }
+    }
+}
+
 /// A CMYK image converts without black-point compensation when a profile's black point can't be
 /// measured, and the reply says so, in an image small enough to convert color by color and in a
 /// larger one.

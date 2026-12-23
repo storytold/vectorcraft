@@ -2228,6 +2228,34 @@ fn placed_cmyk_layers_follow_the_cmyk_policy() {
     }
 }
 
+/// Opened with its layers, a file's opaque CMYK layers follow Color Settings' CMYK policy too, with
+/// one warning that says what became of their profile, and the document opens with unsaved changes.
+#[test]
+fn opened_cmyk_layers_follow_the_cmyk_policy() {
+    use vectorcraft_color::cms;
+    let (_, resources) = profile_resource(cms::FOGRA52_CMYK);
+    let ink = |name, x| L { inks: Some([191, 127, 63, 223]), ..layer(name, [0, x, 2, x + 2], [0, 0, 0, 255]) };
+    let f = cmyk_file(4, 4, &[ink("Left", 0), ink("Right", 2)], 8, &resources);
+    for (policy, says) in [(cms::Policy::PreserveNumbers, "was not used"), (cms::Policy::Convert, "were converted")] {
+        let settings = cms::ColorSettings { cmyk_policy: policy, ..Default::default() };
+        let active = std::sync::Arc::new(cms::Cms::new(&settings).unwrap());
+        let (s, r) = cms::with_active(active, || open(&f, json!({})));
+        let warnings = r["warnings"].as_array().unwrap();
+        assert_eq!(warnings.len(), 1, "{policy:?}: {warnings:?}");
+        assert!(warnings[0].as_str().unwrap().contains(says), "{policy:?}: {warnings:?}");
+        let ds = s.doc().unwrap();
+        assert!(ds.is_dirty(), "{policy:?}");
+        assert_eq!(ds.doc.layers.len(), 2, "{policy:?}");
+        for l in &ds.doc.layers {
+            let blob = cmyk_blob(&ds.doc, &l.children().unwrap()[0]);
+            assert!(blob.cmyk_icc_profile().is_none(), "{policy:?}: in the document's profile");
+            let kept = blob.cmyk().unwrap().data == [64, 128, 192, 32].repeat(4);
+            assert_eq!(kept, policy == cms::Policy::PreserveNumbers, "{policy:?}: the inks");
+        }
+        assert_eq!(ds.doc.images.len(), 1, "{policy:?}: the file's own pixels are left out");
+    }
+}
+
 /// The generic CMYK profile, and the image resources that embed it in a file (resource 1039).
 fn cmyk_profile_resource() -> (std::sync::Arc<[u8]>, Vec<u8>) {
     profile_resource(vectorcraft_color::cms::GENERIC_CMYK)
