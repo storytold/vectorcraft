@@ -1984,6 +1984,85 @@ fn print_preflight_reports_fonts_in_recovered_art() {
     );
 }
 
+/// The objects that the Production Preflight of `output` lists for the missing font `font`, if any.
+fn missing_font_owners(s: &mut Session, output: &str, font: &str) -> Option<Value> {
+    let report = s.execute("document.preflight", &json!({"output": output})).unwrap();
+    let named = |f: &&Value| f["code"] == "missingFont" && f["name"].as_str().is_some_and(|name| name.contains(font));
+    report["findings"].as_array().unwrap().iter().find(named).map(|f| f["ids"].clone())
+}
+
+/// A session with one 100×50 artboard and a text object in `font`.
+fn type_in_font(font: &str) -> (Session, NodeId) {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 50})).unwrap();
+    let id = s.execute("text.create", &json!({"x": 10, "y": 25, "text": "Ink", "font": font})).unwrap()["id"].as_u64().unwrap();
+    (s, NodeId(id))
+}
+
+/// Preflight checks the type of a file placed in a brush's art, of which the document stores only
+/// the preview, where its caller may read the file. A caller that may not read it gets no finding
+/// for that type, also while the file's art is cached for another caller.
+#[test]
+fn preflight_checks_a_file_in_brush_art_only_where_the_caller_may_read_it() {
+    let dir = Folder::new("preflight-brush-file");
+    let other = Folder::new("preflight-brush-file-other");
+    let src = dir.file("stamp.vectorcraft");
+    let font = "Unavailable Brush File Fixture Face";
+    let (mut child, _) = type_in_font(font);
+    save(&mut child, &src);
+
+    let mut s = session();
+    let id = place(&mut s, &src);
+    let p = placed(&s, id);
+    s.execute("brush.new", &json!({"type": "scatter", "name": "Stamps", "ids": [id.0]})).unwrap();
+    s.execute("edit.clear", &json!({"ids": [id.0]})).unwrap();
+    let line = s.execute("shape.line", &json!({"x1": 20, "y1": 150, "x2": 380, "y2": 150})).unwrap()["id"].clone();
+    s.execute("brush.apply", &json!({"name": "Stamps", "ids": [line]})).unwrap();
+    // As a document saved with previews opens.
+    {
+        let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        assert!(!d.has_placed(), "only the brush holds it");
+        let blob = d.images.get_mut(&p.key).unwrap();
+        blob.bytes = blob.proxy.clone().unwrap();
+    }
+
+    let roots = crate::file_access::AutomationRoots::new(&[&other.0], &[]).unwrap().unwrap();
+    for output in ["pdf", "screen", "print"] {
+        // The file holds no images; a read of the preview holds one.
+        assert!(vectorcraft_doc::placed_document::read_cached(&p).is_some_and(|read| read.doc.images.is_empty()), "{output}: the file is cached");
+        let refused = crate::file_access::confine(Some(&roots), || missing_font_owners(&mut s, output, font));
+        assert_eq!(refused, None, "{output}: the caller may not read the file");
+        assert_eq!(missing_font_owners(&mut s, output, font), Some(json!([line])), "{output}: the caller may read the file");
+    }
+}
+
+/// Preflight checks the type that a placed file's own brushes draw along its strokes.
+#[test]
+fn preflight_checks_the_type_in_a_placed_files_brushes() {
+    let dir = Folder::new("preflight-placed-file-brush");
+    let src = dir.file("border.vectorcraft");
+    let font = "Unavailable Placed Brush Fixture Face";
+    let (mut child, text) = type_in_font(font);
+    let text = child.doc().unwrap().doc.node(text).unwrap().clone();
+    child.execute("edit.clear", &json!({"ids": [text.id.0]})).unwrap();
+    let tile = Node::path(vectorcraft_doc::NodeId(900), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 10.0)), look(BLUE));
+    let art = Node::group(vectorcraft_doc::NodeId(901), vec![Arc::new(tile), Arc::new(text)]);
+    let scatter = vectorcraft_brush::Scatter { art, ..Default::default() };
+    vectorcraft_brush::store(
+        Arc::make_mut(&mut child.doc_mut().unwrap().doc),
+        &[vectorcraft_brush::Brush { name: "Fixture Border".into(), kind: vectorcraft_brush::BrushKind::Scatter(scatter) }],
+    );
+    let line = child.execute("shape.line", &json!({"x1": 5, "y1": 25, "x2": 95, "y2": 25})).unwrap()["id"].clone();
+    child.execute("brush.apply", &json!({"name": "Fixture Border", "ids": [line]})).unwrap();
+    save(&mut child, &src);
+
+    let mut s = session();
+    let id = place(&mut s, &src);
+    for output in ["pdf", "screen", "print"] {
+        assert_eq!(missing_font_owners(&mut s, output, font), Some(json!([id.0])), "{output}");
+    }
+}
+
 #[test]
 fn printing_a_recovered_placement_verifies_svg_imported_rasters() {
     let dir = Folder::new("print-svg-raster");

@@ -596,14 +596,22 @@ fn on_page(area: Rect, to_page: Affine, (w, h): (f64, f64)) -> Option<Rect> {
     (r.area() > 0.0).then_some(r)
 }
 
-/// The fallback and type warnings for artwork that reaches the printed sheets.
+/// `doc` with its placed files' art mounted for the fallback and type checks, as the PDF writer
+/// mounts it: the files placed in the art of the brushes that its strokes draw with are included,
+/// and the strokes in a placed file draw with that file's own brushes. With it, the warning that
+/// only part of the placed art was mounted.
 pub(super) fn inspect_print_placements(doc: &Document, bitmap: bool) -> (Cow<'_, Document>, Option<&'static str>) {
-    if bitmap {
-        let (art, incomplete) = doc.with_bitmap_placed_art();
-        (art, incomplete.then_some("Bitmap print warnings checked only part of the placed artwork because the inspection reached its limit."))
-    } else {
-        (doc.with_placed_art(), None)
+    if !doc.has_placed() && !doc.unknown.contains_key(vectorcraft_brush::DOC_KEY) {
+        return (Cow::Borrowed(doc), None);
     }
+    let mut scoped = doc.clone();
+    vectorcraft_brush::scope_placed_brushes(&mut scoped);
+    let (art, incomplete) = if bitmap { scoped.with_bitmap_placed_art() } else { (scoped.with_placed_art(), false) };
+    let art = match art {
+        Cow::Owned(art) => Cow::Owned(art),
+        Cow::Borrowed(_) => Cow::Borrowed(doc),
+    };
+    (art, incomplete.then_some("Bitmap print warnings checked only part of the placed artwork because the inspection reached its limit."))
 }
 
 /// What [`art_warnings`] finds in the art that reaches the printed sheets.

@@ -838,16 +838,16 @@ impl DocState {
     /// answer is kept for this version of the document and those artboards, and a change of the
     /// selection or the view keeps it. It is measured again when what the measure reads outside the
     /// document changes. Those inputs include the installed plug-ins, the fonts and hyphenation
-    /// exceptions, the placed files read or let go, and stroke trimming.
+    /// exceptions, the placed files read, let go or allowed to be read, and stroke trimming.
     pub fn any_art_to_fit(&self, indices: &[usize]) -> bool {
         self.any_art_to_fit_with(
             indices,
-            (vectorcraft_plugins::registry::revision(), vectorcraft_text::layout_inputs(), vectorcraft_doc::placed_document::reads_revision()),
+            (vectorcraft_plugins::registry::revision(), vectorcraft_text::layout_inputs(), vectorcraft_doc::placed_document::reads_state()),
         )
     }
     /// [`Self::any_art_to_fit`], with `outside` the generations of the plug-ins, the layout inputs
     /// ([`vectorcraft_text::layout_inputs`]) and the placed files' reads
-    /// ([`vectorcraft_doc::placed_document::reads_revision`]).
+    /// ([`vectorcraft_doc::placed_document::reads_state`]).
     pub(crate) fn any_art_to_fit_with(&self, indices: &[usize], outside: (u64, u64, u64)) -> bool {
         let trim = vectorcraft_render::effects::stroke::trim_key();
         // Measuring runs renderer and plug-in code; should it ever ask again while measuring, it

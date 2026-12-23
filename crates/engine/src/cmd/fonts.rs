@@ -1103,7 +1103,7 @@ impl<'a> Printed<'a> {
                 let shifted = translated_areas(areas, offset);
                 let areas = offset.and(shifted.as_ref().or(areas));
                 let own = std::mem::replace(&mut self.own, false);
-                for art in p.art(n) {
+                for art in p.art_in(n, Some(self.d)) {
                     self.node(&art, areas);
                 }
                 self.own = own;
