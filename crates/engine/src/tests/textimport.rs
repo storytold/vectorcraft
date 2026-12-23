@@ -682,6 +682,8 @@ struct Word97 {
     boxes: Vec<(u16, u32)>,
     /// The PlcfSpa: each shape's anchor and identifier.
     anchors: Vec<(u32, u32)>,
+    /// Bytes written at the end of the PlcfSpa.
+    anchors_tail: Vec<u8>,
     /// Characters `ccpText` gives beyond the pieces.
     ccp_extra: u32,
     /// A Clx to write instead of the pieces'.
@@ -844,6 +846,7 @@ impl Word97 {
             for (_, shape) in &self.anchors {
                 part.extend([&shape.to_le_bytes()[..], &[0; 22]].concat());
             }
+            part.extend(&self.anchors_tail);
             pairs[40] = (table.len() as u32, part.len() as u32);
             table.extend(part);
         }
@@ -1255,19 +1258,27 @@ fn doc_text_boxes_place_after_the_main_text_in_the_order_of_their_anchors() {
 
 #[test]
 fn a_doc_text_box_ends_its_own_fields_and_table_cells_and_a_blank_one_places_nothing() {
-    // A blank main text; then text boxes with a field that never ends, a table cell whose row never
-    // ends, blank paragraphs, and a picture, none of them anchored in the main text.
+    // A blank main text; then text boxes with a field that never ends (its mark at 9), blank centered
+    // paragraphs (marks at 12 and 13), one more nested field than is read, a table cell whose row
+    // never ends, and a picture, none of them anchored in the main text. The table's text box is
+    // right before one with text, which a tab left over from the cell would separate from it.
+    let text = format!("\ra\u{13} PAGE \r  \r\rb{}\rc\u{7}\rd\u{1}\r\r", "\u{13}".repeat(65));
     let doc = Word97 {
-        pieces: vec![("\ra\u{13} PAGE \rb\u{7}\r  \r\rd\u{1}\r\r", true)],
+        pieces: vec![(text.leak(), true)],
         ccp_text: Some(1),
-        stories: [0, 0, 0, 0, 20, 0],
-        box_cps: vec![0, 9, 12, 16, 19, 20],
-        boxes: vec![(0, 1), (0, 2), (0, 3), (0, 4), (1, 0)],
+        stories: [0, 0, 0, 0, 87, 0],
+        box_cps: vec![0, 9, 13, 80, 83, 86, 87],
+        boxes: vec![(0, 1), (0, 2), (0, 3), (0, 4), (0, 5), (1, 0)],
+        papx: vec![(9, 0, vec![]), (12, 0, prls(&[(0x2403, &[1])])), (13, 0, prls(&[(0x2403, &[1])]))],
         ..Word97::default()
     };
     let mut s = session();
     let r = s.execute("file.place", &json!({"name": "a.doc", "dataBase64": vectorcraft_format::base64_encode(&doc.build())})).unwrap();
-    assert_eq!(placed(&s, &r).0, "a\nb\nd");
+    assert_eq!(placed(&s, &r).0, "a\nb\nc\nd");
+    let n = s.doc().unwrap().doc.node(NodeId(r["ids"][0].as_u64().unwrap())).unwrap().clone();
+    let NodeKind::Text(t) = &n.kind else { panic!("not type") };
+    let justify: Vec<_> = t.paragraph_styles().iter().map(|p| p.justify).collect();
+    assert_eq!(justify, [vectorcraft_doc::Justify::Left; 4], "the blank text box leaves no paragraph's alignment behind");
     assert_eq!(
         r["warnings"],
         json!([
@@ -1305,6 +1316,36 @@ fn a_doc_text_box_anchored_in_text_that_is_left_out_is_left_out_with_it() {
             "the Word document's text boxes anchored in hidden or deleted text or in a field's instructions were left out",
         ])
     );
+}
+
+#[test]
+fn a_doc_text_box_takes_its_first_anchor_and_none_from_a_damaged_list_of_anchors() {
+    let mut s = session();
+    let mut place = |doc: &Word97| {
+        let r = s.execute("file.place", &json!({"name": "a.doc", "dataBase64": vectorcraft_format::base64_encode(&doc.build())})).unwrap();
+        (placed(&s, &r).0, r["warnings"].clone())
+    };
+    // The anchor at 1 is in shown text, the one at 3 in hidden text.
+    let doc = |anchors: Vec<(u32, u32)>, anchors_tail: Vec<u8>| Word97 {
+        pieces: vec![("a\u{8}b\u{8}\rp\rq\r\r", true)],
+        ccp_text: Some(5),
+        stories: [0, 0, 0, 0, 5, 0],
+        box_cps: vec![0, 2, 4, 5],
+        boxes: vec![(0, 1), (0, 2), (1, 0)],
+        anchors,
+        anchors_tail,
+        chpx: vec![(3, 4, prls(&[(0x083C, &[1])]))],
+        ..Word97::default()
+    };
+    let after = "the Word document's text boxes were placed after its text";
+    // Shape 1 is listed at both anchors, shape 2 at none.
+    assert_eq!(place(&doc(vec![(1, 1), (3, 1)], vec![])), ("ab\np\nq".into(), json!([after])));
+    let hidden = "the Word document's text boxes anchored in hidden or deleted text or in a field's instructions were left out";
+    assert_eq!(place(&doc(vec![(1, 2), (3, 1)], vec![])), ("ab\nq".into(), json!([after, hidden])));
+    // With a byte too many, the same list gives no anchors: both text boxes place, in the order they
+    // are listed, and the shown anchor counts as a picture.
+    let pictures = "the Word document's pictures and embedded objects were left out";
+    assert_eq!(place(&doc(vec![(1, 2), (3, 1)], vec![0])), ("ab\np\nq".into(), json!([pictures, after])));
 }
 
 #[test]
