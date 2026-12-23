@@ -11,7 +11,9 @@
 //! `rdf:Seq` or `rdf:Alt`, each item with an optional `xml:lang`), or any other value (a structure,
 //! a value with qualifiers, an array of structures), which is kept as the XML it was written in and
 //! written back with the namespace declarations it uses; a value with qualifiers in the `rdf:value`
-//! form gives the text and the options of its `rdf:value`. The namespaces of the property, element and
+//! form gives the text and the options of its `rdf:value`. [`tree`] reads and changes the parts of a
+//! value, [`path`] names them, and [`alias`] holds the names that stand for a property in another
+//! place. The namespaces of the property, element and
 //! attribute names under `rdf:Description` are added to the realm's [`Registry`] with the prefix the
 //! packet gives them, or a new prefix when that one is taken; a namespace the packet declares and no
 //! such name uses is not added.
@@ -31,6 +33,13 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use craft_xml::{Doctype, El, Limits, Names, Node, Options, UnknownEntity, XML_NS};
+
+pub(crate) mod alias;
+pub(crate) mod path;
+pub(crate) mod tree;
+pub(crate) mod walk;
+
+pub(crate) use path::Step;
 
 #[cfg(test)]
 thread_local! {
@@ -82,6 +91,8 @@ const MAX_HEADER: usize = 256;
 pub(crate) const PROP_VALUE_IS_URI: u32 = 0x2;
 /// The property has qualifiers.
 const PROP_HAS_QUALIFIERS: u32 = 0x10;
+/// The property is a qualifier.
+const PROP_IS_QUALIFIER: u32 = 0x20;
 /// The property has an `xml:lang` qualifier.
 const PROP_HAS_LANG: u32 = 0x40;
 /// The property is a structure.
@@ -110,8 +121,10 @@ pub(crate) enum XmpError {
     BadName,
     /// Text with a character XML does not allow.
     BadText,
-    /// An unsupported packet language, structure field, qualifier or selector form.
+    /// An unsupported packet language, or a selector by a qualifier other than `xml:lang`.
     NotYet,
+    /// Metadata that uses a namespace the realm has no prefix for, which deleting it leaves.
+    NoPrefix,
     /// The metadata a packet gives is larger than the budget [`parse_within`] was given.
     Heap,
 }
@@ -297,14 +310,16 @@ fn entry_bytes(uri: &str, prefix: &str) -> usize {
     ENTRY_BYTES + 2 * (uri.len() + prefix.len())
 }
 
+/// The namespaces every realm knows, with their prefixes.
+const STANDARD: [(&str, &str); 8] =
+    [("rdf", RDF), ("x", X), ("xml", XML), ("dc", DC), ("xmp", XMP), ("xmpRights", XMP_RIGHTS), ("pdf", PDF), ("photoshop", PHOTOSHOP)]; // brand-ok: the XMP namespace prefix the files use
+
 impl Default for Registry {
     fn default() -> Self {
-        let standard =
-            [("rdf", RDF), ("x", X), ("xml", XML), ("dc", DC), ("xmp", XMP), ("xmpRights", XMP_RIGHTS), ("pdf", PDF), ("photoshop", PHOTOSHOP)]; // brand-ok: the XMP namespace prefix the files use
         Self {
-            prefixes: standard.iter().map(|(p, u)| ((*u).to_string(), (*p).to_string())).collect(),
-            uris: standard.iter().map(|(p, u)| ((*p).to_string(), (*u).to_string())).collect(),
-            bytes: standard.iter().map(|(p, u)| entry_bytes(u, p)).sum(),
+            prefixes: STANDARD.iter().map(|(p, u)| ((*u).to_string(), (*p).to_string())).collect(),
+            uris: STANDARD.iter().map(|(p, u)| ((*p).to_string(), (*u).to_string())).collect(),
+            bytes: STANDARD.iter().map(|(p, u)| entry_bytes(u, p)).sum(),
         }
     }
 }
@@ -372,6 +387,28 @@ impl Registry {
         let growth = entry_bytes(uri, &prefix);
         Ok((prefix, growth))
     }
+
+    /// Takes out the namespace `uri`, which must not be [`Registry::is_built_in`], and gives the
+    /// bytes it held.
+    pub(crate) fn remove(&mut self, uri: &str) -> usize {
+        let Some(prefix) = self.prefixes.remove(uri) else { return 0 };
+        self.uris.remove(&prefix);
+        let freed = entry_bytes(uri, &prefix);
+        self.bytes -= freed;
+        freed
+    }
+
+    /// Is `uri` one of the namespaces every realm knows? The packets written use some of them.
+    pub(crate) fn is_built_in(uri: &str) -> bool {
+        STANDARD.iter().any(|(_, standard)| *standard == uri)
+    }
+
+    /// One line for each namespace, in the order of the prefixes: `prefix: => uri`.
+    pub(crate) fn dump(&self) -> String {
+        let mut lines: Vec<String> = self.uris.iter().map(|(prefix, uri)| format!("{prefix}: => {uri}\n")).collect();
+        lines.sort_unstable();
+        lines.concat()
+    }
 }
 
 /// Is `s` an XML name without a colon?
@@ -384,48 +421,32 @@ pub(crate) fn is_text(s: &str) -> bool {
     s.chars().all(craft_xml::is_xml_char)
 }
 
-/// Where a property path leads: the whole property, or one item of an array by its position from 1
-/// (-1 for the last).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Step {
-    Whole,
-    Item(i64),
+/// The order of a language alternative's items: `x-default` first, the others by language without
+/// regard to case.
+fn lang_key(lang: Option<&str>) -> (bool, String) {
+    let lang = lang.unwrap_or("").to_ascii_lowercase();
+    (lang != "x-default", lang)
 }
 
-/// The property name and step of the path `path` in the namespace `ns`: `name`, `prefix:name`,
-/// either with `[n]` or `[last()]` after it. A prefix must name `ns`.
-pub(crate) fn parse_path(path: &str, ns: &str, registry: &Registry) -> Result<(String, Step), XmpError> {
-    if path.contains(['/', '?', '@']) {
-        return Err(XmpError::NotYet);
-    }
-    let (name, step) = match path.split_once('[') {
-        None => (path, Step::Whole),
-        Some((name, rest)) => {
-            let inner = rest.strip_suffix(']').ok_or(XmpError::BadName)?;
-            let step = match inner {
-                "last()" => Step::Item(-1),
-                n if !n.is_empty() && n.len() <= 9 && n.bytes().all(|b| b.is_ascii_digit()) => match n.parse::<i64>() {
-                    Ok(i) if i >= 1 => Step::Item(i),
-                    _ => return Err(XmpError::BadName),
-                },
-                _ => return Err(XmpError::NotYet),
-            };
-            (name, step)
+/// The text of a packet's bytes in UTF-8 or UTF-16, without its byte order mark. UTF-16 without a
+/// mark is known by the zero byte beside the first character, which is `<` or a space.
+pub(crate) fn text_of_bytes(bytes: &[u8]) -> Result<String, XmpError> {
+    let utf16 = |bytes: &[u8], unit: fn([u8; 2]) -> u16| {
+        let (pairs, rest) = bytes.as_chunks::<2>();
+        if !rest.is_empty() {
+            return Err(XmpError::Malformed);
         }
+        char::decode_utf16(pairs.iter().map(|pair| unit(*pair))).collect::<Result<String, _>>().map_err(|_| XmpError::Malformed)
     };
-    let local = match name.split_once(':') {
-        Some((prefix, local)) => {
-            if registry.uri_of(prefix) != Some(ns) {
-                return Err(XmpError::BadName);
-            }
-            local
-        }
-        None => name,
+    let text = match bytes {
+        [0xFE, 0xFF, rest @ ..] => utf16(rest, u16::from_be_bytes)?,
+        [0xFF, 0xFE, rest @ ..] => utf16(rest, u16::from_le_bytes)?,
+        [0, 1..=0xFF, ..] => utf16(bytes, u16::from_be_bytes)?,
+        [1..=0xFF, 0, ..] => utf16(bytes, u16::from_le_bytes)?,
+        [0xEF, 0xBB, 0xBF, rest @ ..] => std::str::from_utf8(rest).map_err(|_| XmpError::Malformed)?.to_string(),
+        _ => std::str::from_utf8(bytes).map_err(|_| XmpError::Malformed)?.to_string(),
     };
-    if !is_ncname(local) {
-        return Err(XmpError::BadName);
-    }
-    Ok((local.to_string(), step))
+    if text.len() > MAX_BYTES { Err(XmpError::TooLarge) } else { Ok(text) }
 }
 
 /// The bindings of namespace prefixes in scope, innermost last; `""` is the default namespace.
@@ -765,7 +786,7 @@ fn array_of(children: &[&El], scope: &mut Scope) -> Option<Value> {
 /// A value kept as the XML it was read as, refused when the element written for it would hold more
 /// than [`MAX_ATTRS`] attributes or declarations in scope, which a packet could then not read back.
 fn other(p: &El, own: &[(&str, &str)], children: &[&El], scope: &mut Scope, mark: usize, (budget, keep): (usize, bool)) -> Result<Value, XmpError> {
-    let (options, text) = match qualified_value(own, children, scope) {
+    let (options, text) = match tree::shape(p, scope).or_else(|| qualified_value(own, children, scope)) {
         Some(found) => found,
         None => kept_form(p, own, children, scope),
     };
@@ -1033,7 +1054,7 @@ pub(crate) fn serialize(meta: &Meta, registry: &Registry, wrapper: bool) -> Resu
         if matches!(p.value, Value::Other { .. }) || !declared.insert(&*p.ns) {
             continue;
         }
-        let prefix = registry.prefix_of(&p.ns).ok_or(XmpError::BadName)?;
+        let prefix = registry.prefix_of(&p.ns).ok_or(XmpError::NoPrefix)?;
         namespaces.push((prefix, &*p.ns));
     }
     // A read takes at most `MAX_ATTRS` declarations in scope at one element: those of `x:xmpmeta`
@@ -1044,7 +1065,7 @@ pub(crate) fn serialize(meta: &Meta, registry: &Registry, wrapper: bool) -> Resu
     if around + kept > MAX_ATTRS {
         return Err(XmpError::TooLarge);
     }
-    let prefix = |ns: &str| registry.prefix_of(ns).ok_or(XmpError::BadName);
+    let prefix = |ns: &str| registry.prefix_of(ns).ok_or(XmpError::NoPrefix);
     let mut out = Out(String::new());
     if wrapper {
         out.push(&format!("<?xpacket begin=\"\u{FEFF}\" id=\"{WRAPPER_ID}\"?>\n"))?;

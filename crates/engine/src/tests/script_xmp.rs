@@ -109,10 +109,15 @@ fn a_sidecar_packet_reads_and_writes() {
              x.putXMP(m); x.closeFile();\n\
              var y = new XMPFile(p, XMPConst.FILE_UNKNOWN, XMPConst.OPEN_FOR_READ); var n = y.getXMP();\n\
              out.push(n.getProperty(XMPConst.NS_DC, 'format').value, n.getArrayItem(XMPConst.NS_DC, 'subject', 3).value, y.getPacketInfo().offset, y.canPutXMP(n));\n\
-             y.closeFile(); vc.log(out); vc.log(p);"
+             y.closeFile();\n\
+             n.setStructField(XMPConst.NS_XMP, 'size', XMPConst.NS_XMP, 'w', '5');\n\
+             var z = new XMPFile(p, XMPConst.FILE_UNKNOWN, XMPConst.OPEN_FOR_UPDATE); var bytes = n.serializeToArray();\n\
+             out.push(z.canPutXMP(bytes), z.canPutXMP([60]), z.getFileInfo().handlerFlags === XMPFile.getFormatInfo(XMPConst.FILE_XML)); z.putXMP(bytes); z.closeFile();\n\
+             out.push(new XMPFile(p).getXMP().getStructField(XMPConst.NS_XMP, 'size', XMPConst.NS_XMP, 'w').value);\n\
+             vc.log(out); vc.log(p);"
         ),
     );
-    assert_eq!(log[0], json!(["image/svg+xml", 2, true, true, "text/plain", "c", 0, false]));
+    assert_eq!(log[0], json!(["image/svg+xml", 2, true, true, "text/plain", "c", 0, false, true, false, true, "5"]));
     let path = PathBuf::from(log[1].as_str().unwrap());
     let text = std::fs::read_to_string(&path).unwrap();
     assert!(text.contains("<dc:format>text/plain</dc:format>"), "{text}");

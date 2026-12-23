@@ -12,10 +12,11 @@
 //!
 //! `XMPMeta` holds its metadata in its object. Its namespace prefixes are the realm's: those a
 //! packet declares are registered when it is read, and `XMPMeta.registerNamespace` adds others.
-//! `getNamespacePrefix` and `registerNamespace` give a prefix with its colon. Property paths are a
-//! name, `prefix:name`, and either with `[n]` (from 1) or `[last()]` for an array item. An array
-//! property holds simple items; any other value a packet holds is kept as it was written and
-//! `getProperty` gives its text, when it has one, and its options.
+//! `getNamespacePrefix` and `registerNamespace` give a prefix with its colon. A property path is a
+//! name, `prefix:name`, and either with steps after it ([`crate::xmp::path`]): `[n]` (from 1),
+//! `[last()]`, `[@xml:lang="…"]` or `[prefix:field="…"]` for an array item, `/prefix:name` for a
+//! structure field and `/?prefix:name` for a qualifier. [`nodes`] follows the steps, [`iterate`] has
+//! the iterators, and [`aliases`] the aliases and the other static members.
 //! `insertArrayItem` inserts before the last existing item when its index is `ARRAY_LAST_ITEM`.
 //! `insertArrayItem` and `setArrayItem` store `null` as an empty item value.
 //! Metadata edits charge fuel for size accounting.
@@ -30,15 +31,22 @@
 //! `closeFile` always replaces the file through a temporary one when the folder may hold one, and
 //! with `CLOSE_UPDATE_SAFELY` it writes no other way, throwing and keeping the packet instead; an
 //! `XMPFile` is open only in the file run that opened it. Closing it successfully or beginning
-//! another file run with `Realm::reset_folder_current` releases its packet buffers. A member the
-//! reference lists that is not built yet, and a flag, format or option not handled yet, throws an
-//! error that says so.
+//! another file run with `Realm::reset_folder_current` releases its packet buffers. A flag, format or
+//! option not handled yet throws an error that says so. The part of a value is read and changed when
+//! the value has at most [`xmp::tree::MAX_TREE_NODES`] values and qualifiers. A change that throws
+//! leaves the metadata as it was. An alias leads to a property and never to another alias.
 
 use crate::builtins::arg;
 use crate::heap::{Class, ENUMERABLE, HIDDEN, NativeKind, OBJECT_BYTES, ObjId, Object, PROP_BYTES, Prop, PropMap, key, string_bytes};
 use crate::interp::{Abrupt, ErrorType, Interp, JsResult};
 use crate::value::Value;
-use crate::xmp::{self, Form, Item, Meta, Registry, Step, XmpError};
+use crate::xmp::alias::{AliasForm, Aliases};
+use crate::xmp::tree::{New, position};
+use crate::xmp::{self, Form, Item, Meta, Registry, Step, XmpError, walk};
+
+mod aliases;
+mod iterate;
+mod nodes;
 
 /// The one library `ExternalObject` loads.
 const LIBRARY: &str = "lib:AdobeXMPScript"; // brand-ok: the library name scripts load
@@ -52,6 +60,34 @@ const OPEN_ONLY_XMP: u32 = 0x4;
 const OPEN_USE_PACKET_SCANNING: u32 = 0x40;
 const CLOSE_UPDATE_SAFELY: u32 = 0x1;
 const SERIALIZE_OMIT_PACKET_WRAPPER: u32 = 0x10;
+
+/// What a format handler does, as `XMPFile.getFormatInfo` tells it.
+const HANDLERS: [(&str, u32); 13] = [
+    ("HANDLER_CAN_INJECT_XMP", HANDLER_CAN_INJECT_XMP),
+    ("HANDLER_CAN_EXPAND", HANDLER_CAN_EXPAND),
+    ("HANDLER_CAN_REWRITE", 0x4),
+    // The reference spells the name in this way.
+    ("HANDLER_PPEFERS_IN_PLACE", 0x8),
+    ("HANDLER_PREFERS_IN_PLACE", 0x8),
+    ("HANDLER_CAN_RECONCILE", 0x10),
+    ("HANDLER_ALLOWS_ONLY_XMP", HANDLER_ALLOWS_ONLY_XMP),
+    ("HANDLER_RETURNS_RAW_PACKETS", HANDLER_RETURNS_RAW_PACKETS),
+    ("HANDLER_RETURNS_TNAIL", 0x80),
+    ("HANDLER_OWNS_FILE", 0x100),
+    ("HANDLER_ALLOWS_SAFE_UPDATE", HANDLER_ALLOWS_SAFE_UPDATE),
+    ("HANDLER_NEEDS_READONLY_PACKET", 0x400),
+    ("HANDLER_USES_SIDECAR_XMP", 0x800),
+];
+const HANDLER_CAN_INJECT_XMP: u32 = 0x1;
+const HANDLER_CAN_EXPAND: u32 = 0x2;
+const HANDLER_ALLOWS_ONLY_XMP: u32 = 0x20;
+const HANDLER_RETURNS_RAW_PACKETS: u32 = 0x40;
+const HANDLER_ALLOWS_SAFE_UPDATE: u32 = 0x200;
+/// A `.xmp` file is a packet, which is read and written whole.
+const XML_HANDLER: u32 =
+    HANDLER_CAN_INJECT_XMP | HANDLER_CAN_EXPAND | HANDLER_ALLOWS_ONLY_XMP | HANDLER_RETURNS_RAW_PACKETS | HANDLER_ALLOWS_SAFE_UPDATE;
+/// Any other file is scanned for a packet, which is only read.
+const SCAN_HANDLER: u32 = HANDLER_ALLOWS_ONLY_XMP | HANDLER_RETURNS_RAW_PACKETS;
 
 const LIBRARY_SLOT: &str = "__vcLibrary";
 const PATH: &str = "__vcXmpPath";
@@ -67,11 +103,13 @@ const SIDECAR: &str = "__vcXmpSidecar";
 const CHAR_FORM: &str = "__vcXmpCharForm";
 const PENDING: &str = "__vcXmpPending";
 
-/// The objects of `ExternalObject` and the XMP classes, kept by the realm, and its namespaces.
+/// The objects of `ExternalObject` and the XMP classes, kept by the realm, and its namespaces and
+/// aliases.
 #[derive(Debug)]
 pub(crate) struct Classes {
     ids: Ids,
     registry: Registry,
+    aliases: Aliases,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -83,17 +121,19 @@ struct Ids {
     file_proto: ObjId,
     constants: ObjId,
     property_proto: ObjId,
+    iterator_proto: ObjId,
+    alias_proto: ObjId,
 }
 
 impl Classes {
     pub(crate) fn bytes(&self) -> usize {
-        self.registry.bytes()
+        self.registry.bytes() + self.aliases.bytes()
     }
 
     /// The objects a collection keeps.
-    pub(crate) fn objects(&self) -> [ObjId; 7] {
+    pub(crate) fn objects(&self) -> [ObjId; 9] {
         let i = self.ids;
-        [i.external_proto, i.meta, i.meta_proto, i.file, i.file_proto, i.constants, i.property_proto]
+        [i.external_proto, i.meta, i.meta_proto, i.file, i.file_proto, i.constants, i.property_proto, i.iterator_proto, i.alias_proto]
     }
 }
 
@@ -134,6 +174,7 @@ fn xmp_error(i: &mut Interp, what: &str, e: XmpError, name: &str) -> Abrupt {
         XmpError::BadName => i.throw(ErrorType::Error, &format!("{what}: {name} is not a valid property name")),
         XmpError::BadText => i.throw(ErrorType::Error, &format!("{what}: the text holds a character XML does not allow")),
         XmpError::NotYet => not_handled(i, what, &name),
+        XmpError::NoPrefix => i.throw(ErrorType::Error, &format!("{what}: the metadata uses a namespace that is not registered")),
         XmpError::Heap => Abrupt::Limit(crate::LimitKind::Heap),
     }
 }
@@ -204,6 +245,12 @@ fn only(i: &mut Interp, value: u32, allowed: u32, what: &str) -> JsResult<()> {
 /// Takes fuel for reading or writing `bytes` bytes of XMP.
 fn spend(i: &mut Interp, bytes: usize) -> JsResult<()> {
     crate::regexp_vm::use_fuel_n(i, 1 + bytes as u64 / 256)
+}
+
+/// Takes fuel for turning a value of `bytes` bytes into a tree or a tree into the value, which a
+/// script can ask for again with each call.
+fn spend_tree(i: &mut Interp, bytes: usize) -> JsResult<()> {
+    spend(i, bytes.saturating_mul(64))
 }
 
 fn slot(i: &Interp, o: ObjId, name: &str) -> JsResult<Value> {
@@ -385,14 +432,36 @@ fn parse_packet(i: &mut Interp, what: &str, text: &str) -> JsResult<Meta> {
     Ok(meta)
 }
 
+/// The text of a packet argument: a string, or an array of the packet's bytes in UTF-8 or UTF-16.
+fn packet_text(i: &mut Interp, v: &Value, what: &str) -> JsResult<String> {
+    let Value::Object(o) = *v else { return text(i, v) };
+    if !matches!(i.heap.object(o).map(|ob| &ob.class), Some(Class::Array { .. })) {
+        return text(i, v);
+    }
+    let length = i.get_from(o, &key("length"), v)?;
+    let length = i.to_number(&length)?;
+    let limit = 2 * xmp::MAX_BYTES;
+    let Some(length) = u32::try_from(limit).ok().filter(|limit| length <= f64::from(*limit)).map(|_| length as u32) else {
+        return Err(xmp_error(i, what, XmpError::TooLarge, ""));
+    };
+    i.reserve_heap(2 * length as usize)?;
+    let mut bytes = Vec::new();
+    for n in 0..length {
+        i.use_fuel()?;
+        match i.get_from(o, &crate::value::index_key(n), v)? {
+            Value::Number(b) if b.fract() == 0.0 && (0.0..=255.0).contains(&b) => bytes.push(b as u8),
+            _ => return Err(i.throw(ErrorType::Range, &format!("{what}: a packet's bytes are whole numbers from 0 to 255"))),
+        }
+    }
+    spend(i, bytes.len().saturating_mul(2))?;
+    xmp::text_of_bytes(&bytes).map_err(|e| xmp_error(i, what, e, ""))
+}
+
 fn meta_ctor(i: &mut Interp, _: Value, args: &[Value], _: bool) -> JsResult<Value> {
     let meta = match arg(args, 0) {
         Value::Undefined => Meta::default(),
-        Value::Object(o) if matches!(i.heap.object(o).map(|ob| &ob.class), Some(Class::Array { .. })) => {
-            return Err(not_yet(i, "new XMPMeta(buffer)"));
-        }
         v => {
-            let packet = text(i, &v)?;
+            let packet = packet_text(i, &v, "XMPMeta")?;
             parse_packet(i, "XMPMeta", &packet)?
         }
     };
@@ -410,33 +479,71 @@ fn namespace(i: &mut Interp, v: &Value, what: &str) -> JsResult<String> {
 
 /// The namespace and path arguments at `at`, each converted once.
 struct Target {
+    /// The namespace and name of the property, which are those an alias leads to when an alias was
+    /// given, and the steps to a part of its value.
     ns: String,
-    /// The property name and its step.
     name: String,
-    step: Step,
-    /// The path as given.
+    steps: Vec<Step>,
+    /// The namespace and path as given.
+    given: String,
     path: String,
+    /// The form of the alias given, whose step is the first of `steps`; `Simple` without an alias.
+    form: AliasForm,
 }
 
-/// The namespace and path arguments at `at`.
-fn target(i: &mut Interp, args: &[Value], at: usize, what: &str) -> JsResult<Target> {
+/// The namespace and path arguments at `at` of a member of `o`. A property of `o` with the name of an
+/// alias comes before the alias.
+fn target(i: &mut Interp, o: ObjId, args: &[Value], at: usize, what: &str) -> JsResult<Target> {
     let ns = namespace(i, &arg(args, at), what)?;
     let path = text(i, &arg(args, at + 1))?;
     // A packet holds no property in the RDF or XML namespace.
     if ns == xmp::RDF || ns == xmp::XML {
         return Err(xmp_error(i, what, XmpError::BadName, &path));
     }
-    let r = xmp::parse_path(&path, &ns, registry(i)?);
-    match r {
-        Ok((name, step)) => Ok(Target { ns, name, step, path }),
-        Err(e) => Err(xmp_error(i, what, e, &path)),
+    spend(i, path.len())?;
+    let r = xmp::path::parse_path(&path, &ns, registry(i)?);
+    let (name, mut steps) = r.map_err(|e| xmp_error(i, what, e, &path))?;
+    // A short path can name a long namespace in each of its steps.
+    let held = xmp::path::steps_bytes(&steps);
+    spend(i, held)?;
+    i.reserve_heap(held)?;
+    let mut alias = i.xmp.as_ref().and_then(|c| c.aliases.get(&ns, &name)).cloned();
+    if alias.is_some() && meta_of(i, o)?.find(&ns, &name).is_some() {
+        alias = None;
     }
+    Ok(match alias {
+        None => Target { given: ns.clone(), ns, name, steps, path, form: AliasForm::Simple },
+        Some(alias) => {
+            steps.splice(0..0, alias.form.step());
+            Target { ns: alias.ns, name: alias.name, steps, given: ns, path, form: alias.form }
+        }
+    })
 }
 
-/// The index an item position names in an array of `len` items: -1 is the last.
-fn position(index: i64, len: usize) -> Option<usize> {
-    let i = if index == -1 { len } else { usize::try_from(index).ok()? };
-    (1..=len).contains(&i).then(|| i - 1)
+/// What the steps of a [`Target`] lead to in a value that is no [`xmp::Value::Other`].
+#[derive(Clone, Copy)]
+enum Direct {
+    Whole,
+    Item(i64),
+}
+
+/// Does `t` lead to a whole property, or to an item of an array of simple items? `None` when
+/// [`nodes`] is to follow its steps.
+fn direct(i: &Interp, o: ObjId, t: &Target) -> JsResult<Option<Direct>> {
+    let m = meta_of(i, o)?;
+    let other = m.find(&t.ns, &t.name).and_then(|at| m.props.get(at)).is_some_and(|p| matches!(p.value, xmp::Value::Other { .. }));
+    Ok(match t.steps.as_slice() {
+        [] => Some(Direct::Whole),
+        [Step::Item(index)] if !other => Some(Direct::Item(*index)),
+        _ => None,
+    })
+}
+
+/// Is what `t` names a whole property that is no [`xmp::Value::Other`], or is not there?
+fn is_plain(i: &Interp, o: ObjId, t: &Target) -> JsResult<bool> {
+    let m = meta_of(i, o)?;
+    let other = m.find(&t.ns, &t.name).and_then(|at| m.props.get(at)).is_some_and(|p| matches!(p.value, xmp::Value::Other { .. }));
+    Ok(t.steps.is_empty() && !other)
 }
 
 /// An item position argument: a whole number from 1, or -1 for the last.
@@ -503,18 +610,20 @@ fn property_at(i: &mut Interp, o: ObjId, at: usize, item: Option<usize>, ns: &st
 fn get_property(i: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult<Value> {
     let what = "XMPMeta.getProperty";
     let o = this_meta(i, &this, what)?;
-    let Target { ns, name, step, path } = target(i, args, 0, what)?;
+    let t = target(i, o, args, 0, what)?;
     if !matches!(arg(args, 2), Value::Undefined) {
         let v = text(i, &arg(args, 2))?;
         return Err(not_handled(i, what, &v));
     }
+    let Some(step) = direct(i, o, &t)? else { return nodes::node_property(i, o, &t, what) };
+    let Target { ns, name, given, path, .. } = t;
     let found = {
         let m = meta_of(i, o)?;
         match m.find(&ns, &name) {
             None => Ok(None),
             Some(at) => match step {
-                Step::Whole => Ok(Some((at, None))),
-                Step::Item(index) => match &m.props[at].value {
+                Direct::Whole => Ok(Some((at, None))),
+                Direct::Item(index) => match &m.props[at].value {
                     xmp::Value::Array { items, .. } => Ok(position(index, items.len()).map(|p| (at, Some(p)))),
                     _ => Err(()),
                 },
@@ -523,46 +632,39 @@ fn get_property(i: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResul
     };
     let found = found.map_err(|()| not_array(i, what, &name))?;
     let Some((at, item)) = found else { return Ok(Value::Undefined) };
-    property_at(i, o, at, item, &ns, &path)
+    property_at(i, o, at, item, &given, &path)
 }
 
 fn set_property(i: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult<Value> {
     let what = "XMPMeta.setProperty";
     let o = this_meta(i, &this, what)?;
-    let Target { ns, name, step, .. } = target(i, args, 0, what)?;
+    let t = target(i, o, args, 0, what)?;
     let options = flags(i, &arg(args, 3), what)?;
-    only(i, options, xmp::PROP_IS_ARRAY | xmp::ARRAY_IS_ORDERED | xmp::ARRAY_IS_ALTERNATIVE, what)?;
+    only(i, options, nodes::NEW_VALUE, what)?;
     if !matches!(arg(args, 4), Value::Undefined) {
         let v = text(i, &arg(args, 4))?;
         return Err(not_handled(i, what, &v));
     }
     let value = arg(args, 2);
-    if let Step::Item(index) = step {
-        // An array item is a simple value, which takes no options.
+    if matches!(t.steps.as_slice(), [Step::Item(_)]) && !matches!(value, Value::Undefined | Value::Null) {
+        // An array item that has a value is a simple one, which takes no options.
         only(i, options, 0, what)?;
-        let v = xml_text(i, &value, what)?;
-        return set_item(i, o, &ns, &name, index, v, false, what);
     }
-    if options != 0 {
-        // An array is made empty; one that exists is left as it is.
-        if !matches!(value, Value::Undefined | Value::Null) {
-            let v = text(i, &value)?;
-            return Err(not_handled(i, what, &v));
+    // Text that is not given is "undefined" or "null" here, and empty in the other members.
+    let new = if options == 0 { New::Text(xml_text(i, &value, what)?) } else { nodes::new_value(i, &value, options, what)? };
+    let v = match (direct(i, o, &t)?, new) {
+        (Some(Direct::Item(index)), New::Text(v)) if t.form == AliasForm::Simple => return set_item(i, o, &t.ns, &t.name, index, v, false, what),
+        (Some(Direct::Whole), New::Text(v)) if is_plain(i, o, &t)? => v,
+        // An array of simple items stays as it is, however long it is.
+        (Some(Direct::Whole), New::Array(_))
+            if meta_of(i, o)?.props.iter().any(|p| *p.ns == *t.ns && p.name == t.name && matches!(p.value, xmp::Value::Array { .. })) =>
+        {
+            return Ok(Value::Undefined);
         }
-        let kind = {
-            let m = meta_of(i, o)?;
-            m.find(&ns, &name).map(|at| matches!(m.props[at].value, xmp::Value::Array { .. }))
-        };
-        return match kind {
-            Some(true) => Ok(Value::Undefined),
-            Some(false) => Err(not_array(i, what, &name)),
-            None => {
-                let prop = xmp::Prop { ns: ns.into(), name, value: xmp::Value::Array { form: Form::from_options(options), items: Vec::new() } };
-                change(i, o, prop.heap_bytes(), |m, _| m.props.push(prop)).map(|()| Value::Undefined)
-            }
-        };
-    }
-    let v = xml_text(i, &value, what)?;
+        // An array or a structure is made empty; one that exists is left as it is.
+        (_, new) => return nodes::put(i, o, &t, new, what),
+    };
+    let Target { ns, name, .. } = t;
     let simple = {
         let m = meta_of(i, o)?;
         m.find(&ns, &name).map(|at| (at, matches!(m.props[at].value, xmp::Value::Simple { .. })))
@@ -589,29 +691,31 @@ fn set_property(i: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResul
 fn delete_property(i: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult<Value> {
     let what = "XMPMeta.deleteProperty";
     let o = this_meta(i, &this, what)?;
-    let Target { ns, name, step, .. } = target(i, args, 0, what)?;
-    match step {
-        Step::Whole => {
-            let at = meta_of(i, o)?.find(&ns, &name);
+    let t = target(i, o, args, 0, what)?;
+    match direct(i, o, &t)? {
+        Some(Direct::Whole) => {
+            let at = meta_of(i, o)?.find(&t.ns, &t.name);
             if let Some(at) = at {
                 change(i, o, 0, |m, _| m.props.remove(at))?;
             }
             Ok(Value::Undefined)
         }
-        Step::Item(index) => delete_item(i, o, &ns, &name, index, what, true),
+        Some(Direct::Item(index)) => delete_item(i, o, &t.ns, &t.name, index, what, true),
+        None => nodes::remove(i, o, &t, what),
     }
 }
 
 fn does_property_exist(i: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult<Value> {
     let what = "XMPMeta.doesPropertyExist";
     let o = this_meta(i, &this, what)?;
-    let Target { ns, name, step, .. } = target(i, args, 0, what)?;
+    let t = target(i, o, args, 0, what)?;
+    let Some(step) = direct(i, o, &t)? else { return nodes::exists(i, o, &t, what) };
     let m = meta_of(i, o)?;
-    let exists = match (m.find(&ns, &name).map(|at| &m.props[at].value), step) {
+    let exists = match (m.find(&t.ns, &t.name).map(|at| &m.props[at].value), step) {
         (None, _) => false,
-        (Some(_), Step::Whole) => true,
-        (Some(xmp::Value::Array { items, .. }), Step::Item(index)) => position(index, items.len()).is_some(),
-        (Some(_), Step::Item(_)) => false,
+        (Some(_), Direct::Whole) => true,
+        (Some(xmp::Value::Array { items, .. }), Direct::Item(index)) => position(index, items.len()).is_some(),
+        (Some(_), Direct::Item(_)) => false,
     };
     Ok(Value::Bool(exists))
 }
@@ -633,47 +737,66 @@ fn array_items(i: &mut Interp, o: ObjId, ns: &str, name: &str, what: &str) -> Js
     }
 }
 
-/// The namespace and array name arguments: a whole property.
-fn array_target(i: &mut Interp, args: &[Value], what: &str) -> JsResult<Target> {
-    let t = target(i, args, 0, what)?;
-    if t.step != Step::Whole {
-        return Err(not_handled(i, what, &t.path));
+/// How many items the array `t` names has, 0 when there is none.
+fn array_len(i: &mut Interp, o: ObjId, t: &Target, what: &str) -> JsResult<usize> {
+    if !is_plain(i, o, t)? {
+        return nodes::count(i, o, t, what);
     }
-    Ok(t)
+    Ok(array_items(i, o, &t.ns, &t.name, what)?.map_or(0, |(_, _, len)| len))
 }
 
 fn count_array_items(i: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult<Value> {
     let what = "XMPMeta.countArrayItems";
     let o = this_meta(i, &this, what)?;
-    let Target { ns, name, .. } = array_target(i, args, what)?;
-    let n = array_items(i, o, &ns, &name, what)?.map_or(0, |(_, _, len)| len);
-    Ok(Value::Number(n as f64))
+    let t = target(i, o, args, 0, what)?;
+    Ok(Value::Number(array_len(i, o, &t, what)? as f64))
 }
 
 fn get_array_item(i: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult<Value> {
     let what = "XMPMeta.getArrayItem";
     let o = this_meta(i, &this, what)?;
-    let Target { ns, name, path, .. } = array_target(i, args, what)?;
+    let t = target(i, o, args, 0, what)?;
     let index = item_index(i, &arg(args, 2), what)?;
-    let Some((at, _, len)) = array_items(i, o, &ns, &name, what)? else { return Ok(Value::Undefined) };
+    if !is_plain(i, o, &t)? {
+        return nodes::item_property(i, o, &t, index, what);
+    }
+    let Some((at, _, len)) = array_items(i, o, &t.ns, &t.name, what)? else { return Ok(Value::Undefined) };
     let Some(p) = position(index, len) else { return Ok(Value::Undefined) };
-    let path = format!("{path}[{}]", p + 1);
-    property_at(i, o, at, Some(p), &ns, &path)
+    let path = format!("{}[{}]", t.path, p + 1);
+    property_at(i, o, at, Some(p), &t.given, &path)
 }
 
 fn does_array_item_exist(i: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult<Value> {
     let what = "XMPMeta.doesArrayItemExist";
     let o = this_meta(i, &this, what)?;
-    let Target { ns, name, .. } = array_target(i, args, what)?;
+    let t = target(i, o, args, 0, what)?;
     let index = item_index(i, &arg(args, 2), what)?;
-    let len = array_items(i, o, &ns, &name, what)?.map_or(0, |(_, _, len)| len);
+    let len = array_len(i, o, &t, what)?;
     Ok(Value::Bool(position(index, len).is_some()))
 }
 
-/// The item options argument: 0 alone, for a simple item.
-fn item_options(i: &mut Interp, v: &Value, what: &str) -> JsResult<()> {
-    let options = flags(i, v, what)?;
-    only(i, options, 0, what)
+/// The value and item options arguments of an array member.
+fn new_item(i: &mut Interp, value: &Value, options: &Value, what: &str) -> JsResult<New> {
+    let options = flags(i, options, what)?;
+    nodes::new_value(i, value, options, what)
+}
+
+/// Where an item inserted at the position `index` (from 1; one past the last appends, and -1 is
+/// before the last) goes in an array of `len` items, at the end with `None`.
+fn insertion(index: Option<i64>, len: usize) -> Option<usize> {
+    match index {
+        None => Some(len),
+        Some(-1) => len.checked_sub(1),
+        Some(n) => usize::try_from(n).ok().filter(|n| (1..=len + 1).contains(n)).map(|n| n - 1),
+    }
+}
+
+/// [`insert_item`] for the array `t` names and an item of any kind.
+fn insert_new(i: &mut Interp, o: ObjId, t: &Target, index: Option<i64>, new: New, form: Option<Form>, what: &str) -> JsResult<Value> {
+    match new {
+        New::Text(value) if is_plain(i, o, t)? => insert_item(i, o, &t.ns, &t.name, index, value, form, what),
+        new => nodes::insert(i, o, t, index, new, form, what).map(|()| Value::Undefined),
+    }
 }
 
 /// Adds `value` to the array `name` in `ns` of `o` at the position `index` (from 1; one past the
@@ -682,17 +805,7 @@ fn item_options(i: &mut Interp, v: &Value, what: &str) -> JsResult<()> {
 fn insert_item(i: &mut Interp, o: ObjId, ns: &str, name: &str, index: Option<i64>, value: String, form: Option<Form>, what: &str) -> JsResult<Value> {
     let found = array_items(i, o, ns, name, what)?;
     let len = found.map_or(0, |(_, _, len)| len);
-    let p = match index {
-        None => len,
-        Some(-1) => match len.checked_sub(1) {
-            Some(p) => p,
-            None => return Err(out_of_range(i, what, -1)),
-        },
-        Some(n) => match usize::try_from(n) {
-            Ok(n) if (1..=len + 1).contains(&n) => n - 1,
-            _ => return Err(out_of_range(i, what, n)),
-        },
-    };
+    let Some(p) = insertion(index, len) else { return Err(out_of_range(i, what, index.unwrap_or(-1))) };
     let grow = 48 + value.len();
     spend(i, len.saturating_sub(p).saturating_mul(std::mem::size_of::<Item>()))?;
     match found {
@@ -758,53 +871,50 @@ fn delete_item(i: &mut Interp, o: ObjId, ns: &str, name: &str, index: i64, what:
 fn append_array_item(i: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult<Value> {
     let what = "XMPMeta.appendArrayItem";
     let o = this_meta(i, &this, what)?;
-    let Target { ns, name, .. } = array_target(i, args, what)?;
+    let t = target(i, o, args, 0, what)?;
     // Full calls keep their argument positions. Short calls can omit `itemOptions`.
     let third = arg(args, 2);
     let positional = args.len() >= 5
         || matches!(&third, Value::Number(_) | Value::Undefined)
         || (matches!(&third, Value::Null) && matches!(arg(args, 3), Value::String(_)));
-    let (value, array_options) = if positional {
-        item_options(i, &third, what)?;
-        (arg(args, 3), arg(args, 4))
-    } else {
-        (third, arg(args, 3))
-    };
+    let (options, value, array_options) = if positional { (third, arg(args, 3), arg(args, 4)) } else { (Value::Undefined, third, arg(args, 3)) };
+    let options = flags(i, &options, what)?;
     let array_options = flags(i, &array_options, what)?;
     only(i, array_options, xmp::PROP_IS_ARRAY | xmp::ARRAY_IS_ORDERED | xmp::ARRAY_IS_ALTERNATIVE, what)?;
-    let value = if matches!(value, Value::Null | Value::Undefined) { String::new() } else { xml_text(i, &value, what)? };
+    let new = nodes::new_value(i, &value, options, what)?;
     let form = (array_options != 0).then(|| Form::from_options(array_options));
-    insert_item(i, o, &ns, &name, None, value, form, what)
+    insert_new(i, o, &t, None, new, form, what)
 }
 
 fn insert_array_item(i: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult<Value> {
     let what = "XMPMeta.insertArrayItem";
     let o = this_meta(i, &this, what)?;
-    let Target { ns, name, .. } = array_target(i, args, what)?;
+    let t = target(i, o, args, 0, what)?;
     let index = item_index(i, &arg(args, 2), what)?;
-    let value = arg(args, 3);
-    let value = if matches!(value, Value::Null | Value::Undefined) { String::new() } else { xml_text(i, &value, what)? };
-    item_options(i, &arg(args, 4), what)?;
-    insert_item(i, o, &ns, &name, Some(index), value, None, what)
+    let new = new_item(i, &arg(args, 3), &arg(args, 4), what)?;
+    insert_new(i, o, &t, Some(index), new, None, what)
 }
 
 fn set_array_item(i: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult<Value> {
     let what = "XMPMeta.setArrayItem";
     let o = this_meta(i, &this, what)?;
-    let Target { ns, name, .. } = array_target(i, args, what)?;
+    let t = target(i, o, args, 0, what)?;
     let index = item_index(i, &arg(args, 2), what)?;
-    let value = arg(args, 3);
-    let value = if matches!(value, Value::Null | Value::Undefined) { String::new() } else { xml_text(i, &value, what)? };
-    item_options(i, &arg(args, 4), what)?;
-    set_item(i, o, &ns, &name, index, value, true, what)
+    match new_item(i, &arg(args, 3), &arg(args, 4), what)? {
+        New::Text(value) if is_plain(i, o, &t)? => set_item(i, o, &t.ns, &t.name, index, value, true, what),
+        new => nodes::set(i, o, &t, index, new, what).map(|()| Value::Undefined),
+    }
 }
 
 fn delete_array_item(i: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult<Value> {
     let what = "XMPMeta.deleteArrayItem";
     let o = this_meta(i, &this, what)?;
-    let Target { ns, name, .. } = array_target(i, args, what)?;
+    let t = target(i, o, args, 0, what)?;
     let index = item_index(i, &arg(args, 2), what)?;
-    delete_item(i, o, &ns, &name, index, what, false)
+    if !is_plain(i, o, &t)? {
+        return nodes::delete(i, o, &t, index, what).map(|()| Value::Undefined);
+    }
+    delete_item(i, o, &t.ns, &t.name, index, what, false)
 }
 
 /// Does language tag `lang` match `want`, ignoring case?
@@ -849,12 +959,27 @@ fn is_alt_text(i: &Interp, o: ObjId, at: usize) -> JsResult<bool> {
     })
 }
 
+/// The namespace and array name arguments of a language alternative. An alias for its `x-default`
+/// item names the array.
+fn alt_target(i: &mut Interp, o: ObjId, args: &[Value], what: &str) -> JsResult<Target> {
+    let mut t = target(i, o, args, 0, what)?;
+    if t.form == AliasForm::Default && t.steps.len() == 1 {
+        t.steps.clear();
+        t.form = AliasForm::Simple;
+    }
+    Ok(t)
+}
+
 fn get_localized_text(i: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult<Value> {
     let what = "XMPMeta.getLocalizedText";
     let o = this_meta(i, &this, what)?;
-    let Target { ns, name, .. } = array_target(i, args, what)?;
+    let t = alt_target(i, o, args, what)?;
     let generic = lang(i, &arg(args, 2), what)?;
     let specific = lang(i, &arg(args, 3), what)?;
+    if !is_plain(i, o, &t)? {
+        return nodes::alt_text(i, o, &t, (&generic, &specific), what);
+    }
+    let Target { ns, name, .. } = t;
     let Some((at, _, len)) = array_items(i, o, &ns, &name, what)? else { return Ok(Value::Undefined) };
     spend(i, len.saturating_mul(std::mem::size_of::<Item>()).saturating_mul(6))?;
     let language_bytes = match &meta_of(i, o)?.props[at].value {
@@ -878,13 +1003,17 @@ fn get_localized_text(i: &mut Interp, this: Value, args: &[Value], _: bool) -> J
 fn set_localized_text(i: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult<Value> {
     let what = "XMPMeta.setLocalizedText";
     let o = this_meta(i, &this, what)?;
-    let Target { ns, name, .. } = array_target(i, args, what)?;
+    let t = alt_target(i, o, args, what)?;
     let generic = lang(i, &arg(args, 2), what)?;
     let specific = lang(i, &arg(args, 3), what)?;
     if specific.is_empty() || specific.contains(char::is_whitespace) {
         return Err(not_handled(i, what, &specific));
     }
     let value = xml_text(i, &arg(args, 4), what)?;
+    if !is_plain(i, o, &t)? {
+        return nodes::set_alt_text(i, o, &t, (&generic, &specific), value, what).map(|()| Value::Undefined);
+    }
+    let Target { ns, name, .. } = t;
     let found = array_items(i, o, &ns, &name, what)?;
     // A new array is added in the same change that sets its item, so a refused change adds nothing.
     let (at, new) = match found {
@@ -994,17 +1123,42 @@ fn serialized(i: &mut Interp, o: ObjId, v: &Value, what: &str) -> JsResult<Strin
     Ok(s)
 }
 
-fn serialize(i: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult<Value> {
-    let what = "XMPMeta.serialize";
-    let o = this_meta(i, &this, what)?;
+/// The packet the arguments of `serialize` or `serializeToArray` ask for.
+fn packet_of(i: &mut Interp, this: &Value, args: &[Value], what: &str) -> JsResult<String> {
+    let o = this_meta(i, this, what)?;
     // Padding, indent, newline and base indent are not handled yet.
     for (n, a) in args.iter().enumerate().skip(1) {
         if !matches!(a, Value::Undefined) {
             let name = ["", "padding", "indent", "newline", "baseIndent"].get(n).copied().unwrap_or("argument");
-            return Err(not_yet(i, &format!("XMPMeta.serialize {name}")));
+            return Err(not_yet(i, &format!("{what} {name}")));
         }
     }
-    let s = serialized(i, o, &arg(args, 0), what)?;
+    serialized(i, o, &arg(args, 0), what)
+}
+
+fn serialize(i: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult<Value> {
+    let s = packet_of(i, &this, args, "XMPMeta.serialize")?;
+    string(i, &s)
+}
+
+/// `XMPMeta.serializeToArray`: the packet's bytes in UTF-8, one number each.
+fn serialize_to_array(i: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult<Value> {
+    let s = packet_of(i, &this, args, "XMPMeta.serializeToArray")?;
+    i.reserve_heap(OBJECT_BYTES.saturating_add(s.len().saturating_mul(PROP_BYTES)))?;
+    i.rooted(&[], |i| {
+        let array = crate::string_builtins::new_array(i);
+        for (n, byte) in s.bytes().enumerate() {
+            crate::string_builtins::set_element(i, array, n, Value::Number(f64::from(byte)))?;
+        }
+        Ok(Value::Object(array))
+    })
+}
+
+/// `XMPMeta.dumpObject`: the metadata as RDF, without a packet wrapper.
+fn dump_object(i: &mut Interp, this: Value, _: &[Value], _: bool) -> JsResult<Value> {
+    let what = "XMPMeta.dumpObject";
+    let o = this_meta(i, &this, what)?;
+    let s = serialized(i, o, &Value::Number(f64::from(SERIALIZE_OMIT_PACKET_WRAPPER)), what)?;
     string(i, &s)
 }
 
@@ -1041,37 +1195,6 @@ fn get_namespace_uri(i: &mut Interp, _: Value, args: &[Value], _: bool) -> JsRes
         Some(u) => string(i, &u),
         None => Ok(Value::Undefined),
     }
-}
-
-/// Defines functions that throw that they are not available yet.
-macro_rules! not_yet_fns {
-    ($($f:ident => $name:literal,)*) => {
-        $(fn $f(i: &mut Interp, _: Value, _: &[Value], _: bool) -> JsResult<Value> {
-            Err(not_yet(i, $name))
-        })*
-    };
-}
-
-not_yet_fns! {
-    meta_iterator => "XMPMeta.iterator",
-    meta_serialize_to_array => "XMPMeta.serializeToArray",
-    meta_dump_object => "XMPMeta.dumpObject",
-    meta_sort => "XMPMeta.sort",
-    meta_get_struct_field => "XMPMeta.getStructField",
-    meta_set_struct_field => "XMPMeta.setStructField",
-    meta_delete_struct_field => "XMPMeta.deleteStructField",
-    meta_does_struct_field_exist => "XMPMeta.doesStructFieldExist",
-    meta_get_qualifier => "XMPMeta.getQualifier",
-    meta_set_qualifier => "XMPMeta.setQualifier",
-    meta_delete_qualifier => "XMPMeta.deleteQualifier",
-    meta_does_qualifier_exist => "XMPMeta.doesQualifierExist",
-    meta_dump_namespaces => "XMPMeta.dumpNamespaces",
-    meta_register_alias => "XMPMeta.registerAlias",
-    meta_resolve_alias => "XMPMeta.resolveAlias",
-    meta_dump_aliases => "XMPMeta.dumpAliases",
-    meta_delete_alias => "XMPMeta.deleteAlias",
-    meta_delete_namespace => "XMPMeta.deleteNamespace",
-    file_get_format_info => "XMPFile.getFormatInfo",
 }
 
 // ---- XMPFile ----
@@ -1197,13 +1320,25 @@ fn get_packet_info(i: &mut Interp, this: Value, _: &[Value], _: bool) -> JsResul
 fn get_file_info(i: &mut Interp, this: Value, _: &[Value], _: bool) -> JsResult<Value> {
     let what = "XMPFile.getFileInfo";
     let o = open_file(i, &this, what)?;
+    let handler = if slot(i, o, SIDECAR)?.truthy() { XML_HANDLER } else { SCAN_HANDLER };
     let fields = vec![
         ("filePath", slot(i, o, PATH)?),
         ("format", slot(i, o, FORMAT)?),
-        ("handlerFlags", Value::Number(0.0)),
+        ("handlerFlags", Value::Number(f64::from(handler))),
         ("openFlags", slot(i, o, FLAGS)?),
     ];
     record(i, None, fields)
+}
+
+/// `XMPFile.getFormatInfo`: the handler flags of a file format, 0 for one the constructor refuses
+/// and for `FILE_UNKNOWN`, which names none.
+fn get_format_info(i: &mut Interp, _: Value, args: &[Value], _: bool) -> JsResult<Value> {
+    let handler = match flags(i, &arg(args, 0), "XMPFile.getFormatInfo")? {
+        FILE_XML => XML_HANDLER,
+        FILE_TEXT => SCAN_HANDLER,
+        _ => 0,
+    };
+    Ok(Value::Number(f64::from(handler)))
 }
 
 /// Can `o` take a packet: opened for update, and a `.xmp` file?
@@ -1216,17 +1351,12 @@ fn can_update(i: &Interp, o: ObjId) -> JsResult<bool> {
 }
 
 /// The packet the argument `v` of `putXMP` or `canPutXMP` gives: an `XMPMeta` serialized with its
-/// wrapper, or a string, which must be a packet that can be read.
+/// wrapper, or a string or an array of bytes, which must be a packet that can be read.
 fn packet_arg(i: &mut Interp, v: &Value, what: &str) -> JsResult<String> {
     if let Some(m) = is_meta(i, v) {
         return serialized(i, m, &Value::Undefined, what);
     }
-    if let Value::Object(o) = v
-        && matches!(i.heap.object(*o).map(|ob| &ob.class), Some(Class::Array { .. }))
-    {
-        return Err(not_yet(i, &format!("{what}(buffer)")));
-    }
-    let s = text(i, v)?;
+    let s = packet_text(i, v, what)?;
     if s.len() > xmp::MAX_BYTES {
         return Err(xmp_error(i, what, XmpError::TooLarge, ""));
     }
@@ -1361,6 +1491,17 @@ fn constants(i: &mut Interp) -> JsResult<ObjId> {
         for (name, n) in numbers {
             constant(i, o, name, Value::Number(n))?;
         }
+        let iterators = [
+            ("ITERATOR_JUST_CHILDREN", walk::JUST_CHILDREN),
+            ("ITERATOR_JUST_LEAFNODES", walk::JUST_LEAFNODES),
+            ("ITERATOR_JUST_LEAFNAMES", walk::JUST_LEAFNAMES),
+            ("ITERATOR_INCLUDE_ALIASES", walk::INCLUDE_ALIASES),
+            ("ITERATOR_OMIT_QUALIFIERS", walk::OMIT_QUALIFIERS),
+        ];
+        let aliases = AliasForm::ALL.map(|(name, _, n)| (name, n));
+        for (name, n) in iterators.into_iter().chain(aliases).chain(HANDLERS) {
+            constant(i, o, name, Value::Number(f64::from(n)))?;
+        }
         i.object_mut(o)?.extensible = false;
         Ok(o)
     })
@@ -1381,27 +1522,27 @@ fn meta_members(i: &mut Interp, ctor: ObjId, proto: ObjId) -> JsResult<()> {
     method(i, proto, "getLocalizedText", get_localized_text, 4)?;
     method(i, proto, "setLocalizedText", set_localized_text, 5)?;
     method(i, proto, "serialize", serialize, 0)?;
-    method(i, proto, "iterator", meta_iterator, 0)?;
-    method(i, proto, "serializeToArray", meta_serialize_to_array, 0)?;
-    method(i, proto, "dumpObject", meta_dump_object, 0)?;
-    method(i, proto, "sort", meta_sort, 0)?;
-    method(i, proto, "getStructField", meta_get_struct_field, 4)?;
-    method(i, proto, "setStructField", meta_set_struct_field, 5)?;
-    method(i, proto, "deleteStructField", meta_delete_struct_field, 4)?;
-    method(i, proto, "doesStructFieldExist", meta_does_struct_field_exist, 4)?;
-    method(i, proto, "getQualifier", meta_get_qualifier, 4)?;
-    method(i, proto, "setQualifier", meta_set_qualifier, 5)?;
-    method(i, proto, "deleteQualifier", meta_delete_qualifier, 4)?;
-    method(i, proto, "doesQualifierExist", meta_does_qualifier_exist, 4)?;
+    method(i, proto, "iterator", iterate::iterator, 3)?;
+    method(i, proto, "serializeToArray", serialize_to_array, 0)?;
+    method(i, proto, "dumpObject", dump_object, 0)?;
+    method(i, proto, "sort", nodes::sort, 0)?;
+    method(i, proto, "getStructField", nodes::get_struct_field, 4)?;
+    method(i, proto, "setStructField", nodes::set_struct_field, 5)?;
+    method(i, proto, "deleteStructField", nodes::delete_struct_field, 4)?;
+    method(i, proto, "doesStructFieldExist", nodes::does_struct_field_exist, 4)?;
+    method(i, proto, "getQualifier", nodes::get_qualifier, 4)?;
+    method(i, proto, "setQualifier", nodes::set_qualifier, 5)?;
+    method(i, proto, "deleteQualifier", nodes::delete_qualifier, 4)?;
+    method(i, proto, "doesQualifierExist", nodes::does_qualifier_exist, 4)?;
     method(i, ctor, "registerNamespace", register_namespace, 2)?;
     method(i, ctor, "getNamespacePrefix", get_namespace_prefix, 1)?;
     method(i, ctor, "getNamespaceURI", get_namespace_uri, 1)?;
-    method(i, ctor, "dumpNamespaces", meta_dump_namespaces, 0)?;
-    method(i, ctor, "registerAlias", meta_register_alias, 5)?;
-    method(i, ctor, "resolveAlias", meta_resolve_alias, 2)?;
-    method(i, ctor, "dumpAliases", meta_dump_aliases, 0)?;
-    method(i, ctor, "deleteAlias", meta_delete_alias, 2)?;
-    method(i, ctor, "deleteNamespace", meta_delete_namespace, 1)
+    method(i, ctor, "dumpNamespaces", aliases::dump_namespaces, 0)?;
+    method(i, ctor, "registerAlias", aliases::register_alias, 5)?;
+    method(i, ctor, "resolveAlias", aliases::resolve_alias, 2)?;
+    method(i, ctor, "dumpAliases", aliases::dump_aliases, 0)?;
+    method(i, ctor, "deleteAlias", aliases::delete_alias, 2)?;
+    method(i, ctor, "deleteNamespace", aliases::delete_namespace, 1)
 }
 
 fn file_members(i: &mut Interp, ctor: ObjId, proto: ObjId) -> JsResult<()> {
@@ -1411,7 +1552,7 @@ fn file_members(i: &mut Interp, ctor: ObjId, proto: ObjId) -> JsResult<()> {
     method(i, proto, "getPacketInfo", get_packet_info, 0)?;
     method(i, proto, "getFileInfo", get_file_info, 0)?;
     method(i, proto, "closeFile", close_file, 1)?;
-    method(i, ctor, "getFormatInfo", file_get_format_info, 1)
+    method(i, ctor, "getFormatInfo", get_format_info, 1)
 }
 
 /// Links the constructor `ctor` and its prototype `proto`, without making it a global.
@@ -1428,12 +1569,10 @@ pub(crate) fn install(i: &mut Interp) -> JsResult<()> {
         return Err(Abrupt::Internal("ExternalObject is already added".into()));
     }
     let object_proto = i.intrinsics.object_proto;
-    i.reserve_heap(4 * OBJECT_BYTES)?;
-    let external_proto = i.heap.alloc_object(Object::new(Class::Ordinary, Some(object_proto)));
-    let meta_proto = i.heap.alloc_object(Object::new(Class::Ordinary, Some(object_proto)));
-    let file_proto = i.heap.alloc_object(Object::new(Class::Ordinary, Some(object_proto)));
-    let property_proto = i.heap.alloc_object(Object::new(Class::Ordinary, Some(object_proto)));
-    let keep = [external_proto, meta_proto, file_proto, property_proto].map(Value::Object);
+    i.reserve_heap(6 * OBJECT_BYTES)?;
+    let protos: [ObjId; 6] = std::array::from_fn(|_| i.heap.alloc_object(Object::new(Class::Ordinary, Some(object_proto))));
+    let [external_proto, meta_proto, file_proto, property_proto, iterator_proto, alias_proto] = protos;
+    let keep = protos.map(Value::Object);
     let installed = i.rooted(&keep, |i| {
         let meta = native(i, "XMPMeta", meta_ctor, 1, NativeKind::Plain, true)?;
         i.rooted(&[Value::Object(meta)], |i| {
@@ -1443,11 +1582,13 @@ pub(crate) fn install(i: &mut Interp) -> JsResult<()> {
                 let registry = Registry::default();
                 i.rooted(&[Value::Object(constants)], |i| i.reserve_heap(registry.bytes()))?;
                 i.heap.bytes = i.heap.bytes.saturating_add(registry.bytes());
-                i.xmp = Some(Classes { ids: Ids { external_proto, meta, meta_proto, file, file_proto, constants, property_proto }, registry });
+                let ids = Ids { external_proto, meta, meta_proto, file, file_proto, constants, property_proto, iterator_proto, alias_proto };
+                i.xmp = Some(Classes { ids, registry, aliases: Aliases::default() });
                 link(i, meta, meta_proto)?;
                 link(i, file, file_proto)?;
                 meta_members(i, meta, meta_proto)?;
                 file_members(i, file, file_proto)?;
+                iterate::members(i, iterator_proto)?;
                 method(i, property_proto, "toString", property_to_string, 0)?;
                 let external = native(i, "ExternalObject", external_ctor, 1, NativeKind::Plain, true)?;
                 i.rooted(&[Value::Object(external)], |i| {
