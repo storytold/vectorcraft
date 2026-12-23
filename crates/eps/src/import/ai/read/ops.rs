@@ -1639,11 +1639,28 @@ fn painted_bounds(object: &Node, appearance: &Appearance) -> Option<Rect> {
     out
 }
 
+/// What `effect` draws of an object that paints `bounds`: when it is a Transform that only moves, the
+/// bounds moved, or for copies the box from the original to the last copy (each copy is moved once
+/// more than the one before, so the others lie between them). `bounds` for any other effect.
+fn moved_bounds(bounds: Rect, effect: &vectorcraft_doc::Effect) -> Rect {
+    let mut effect = effect.clone();
+    // Whether patterns move along makes no difference to where the object is.
+    if let Some(p) = effect.params.as_object_mut() {
+        p.insert("patterns".into(), false.into());
+    }
+    match vectorcraft_effects::transform_translation(&effect) {
+        Some((step, 0)) => bounds + step,
+        Some((step, copies)) => bounds.union(bounds + step * copies as f64),
+        None => bounds,
+    }
+}
+
 /// `appearance` (on `object`, whose drawn look is `look`, in a space `space` takes to the
 /// document) with its strokes' arrowheads placed as the look draws them: the tips on the ends of
 /// the path, or past them by the line's length under each head (Extend), whichever gives the
-/// object the look's bounds within a quarter of the least distance a head moves between the two
-/// (at least 0.05 pt, at most 0.5 pt). `None`
+/// object, moved and copied as its Transform effects say ([`moved_bounds`]), the look's bounds
+/// within a quarter of the least distance a head moves between the two (at least 0.05 pt, at most
+/// 0.5 pt). `None`
 /// when neither does (the file draws the heads elsewhere: on other subpaths, say), or when both do
 /// and any head moves 0.2 pt or more between them (the bounds can't tell which the file draws).
 fn heads_placed(object: &Node, look: &Node, mut appearance: Appearance, space: Affine) -> Option<Appearance> {
@@ -1677,7 +1694,8 @@ fn heads_placed(object: &Node, look: &Node, mut appearance: Appearance, space: A
         }
         let mut scaled = appearance.clone();
         scaled.scale_strokes(k);
-        let got = painted_bounds(object, &scaled)?;
+        scaled.scale_effects(k, vectorcraft_effects::scale_effect);
+        let got = scaled.effects.iter().fold(painted_bounds(object, &scaled)?, moved_bounds);
         let off = [got.x0 - want.x0, got.y0 - want.y0, got.x1 - want.x1, got.y1 - want.y1].iter().fold(0.0f64, |m, d| m.max(d.abs()));
         if off <= tolerance {
             fits.push(align);

@@ -538,6 +538,31 @@ fn copies_with_a_fill_and_a_stroke_are_drawn_one_below_another() {
     assert!(!has_transform_art(&filled_and_stroked(Paint::solid(Color::BLACK), json!({"rotate": 10}))));
 }
 
+/// Each copy of a stroked line with arrowheads draws both heads: the copies are objects of their own,
+/// as one path would have a head on its first and its last end only.
+#[test]
+fn each_copy_of_a_line_has_its_arrowheads() {
+    use vectorcraft_doc::Arrowhead;
+    let mut n =
+        Node::path(NodeId(14), shapes::line((0.0, 0.0).into(), (100.0, 0.0).into()), Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0));
+    n.appearance.effects.push(transform(json!({"moveV": 30, "copies": 2})));
+    assert!(!has_transform_art(&n), "copies of a plain line paint alike as one path");
+    if let Some(s) = n.appearance.stroke_mut() {
+        (s.start_arrow, s.end_arrow) = (Some(Arrowhead::Triangle), Some(Arrowhead::Triangle));
+        s.arrow_align = vectorcraft_doc::ArrowAlign::Tip;
+    }
+    assert!(has_transform_art(&n));
+    let art = reshape(None, &n, None).unwrap();
+    let copies = leaves(&art);
+    assert_eq!(copies.len(), 3, "the original and 2 copies");
+    for (copy, y) in copies.iter().zip([60.0, 30.0, 0.0]) {
+        let (path, stroke) = (copy.path_data().unwrap().to_bezpath(), copy.appearance.stroke().unwrap());
+        let heads = vectorcraft_doc::arrow::stroke_pieces(&path, stroke).heads;
+        let tips: Vec<_> = heads.iter().map(|h| (h.tip.x.round(), h.tip.y.round())).collect();
+        assert_eq!(tips, [(0.0, y), (100.0, y)]);
+    }
+}
+
 /// A group of two squares side by side, each with a black fill and a white stroke, with the
 /// Transform effect `params`.
 fn two_squares(params: Value) -> Node {

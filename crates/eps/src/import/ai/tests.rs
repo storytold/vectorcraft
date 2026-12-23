@@ -10330,6 +10330,67 @@ fn copied(copies: usize, step: f64) -> String {
     format!("{step} /Real (moveH_Pts) ,\n{copies} /Int (numCopies) ,\n0 /Bool (scaleLines) ,\n0 /Bool (transformPatterns) ,\n")
 }
 
+/// A file with a 2 pt line from (0, 50) to (100, 50) that has [`END_WEDGE`] on its end and a
+/// Transform with the entries `keys`, drawn as `look`.
+fn transformed_arrow(keys: &str, look: &str) -> String {
+    let chain = "(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n";
+    let effect =
+        format!("{chain}/BasicFilter :\n(Adobe Transform) 1 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n{keys}; /Dict ;\n /Part ,\n");
+    let style = arrow_style("Arrowed", END_WEDGE, 2.0).replacen(chain, &effect, 1);
+    let styles = styles_and_list(&[style], &["Arrowed"]);
+    format!("{}{styles}{}", symbols(&symbol("Wedge", WEDGE_ART, 5)), layer(&arrowed_line("Arrowed", look)))
+}
+
+/// The look of [`transformed_arrow`]'s line moved `x` pt to the right, its head's tip `past` pt past
+/// its end (`None`: with no head).
+fn moved_arrow(x: f64, past: Option<f64>) -> String {
+    let end = 100.0 + x + past.unwrap_or(0.0);
+    let line = format!("0 0 0 1 0 0 0 XA\n2 w\n{x} 50 m\n{} 50 l\nS\n", if past.is_some() { end - 4.0 } else { end });
+    let head = format!("0 0 0 1 0 0 0 Xa\n{} 53 m\n{end} 50 l\n{} 47 l\nf\n", end - 6.0, end - 6.0);
+    if past.is_some() { line + &head } else { line }
+}
+
+#[test]
+fn an_arrowed_line_whose_transform_moves_or_copies_it_is_live() {
+    // GUARDS: the look's bounds, with the move or the copies in them, were compared with the line's
+    // alone, so a line with arrowheads and a Transform came in as its drawn look.
+    use vectorcraft_doc::ArrowAlign;
+    let with_patterns = copied(2, 130.0).replace("0 /Bool (transformPatterns)", "1 /Bool (transformPatterns)");
+    for (what, keys, past, places, align) in [
+        ("moved", copied(0, 30.0), 0.0, vec![30.0], ArrowAlign::Tip),
+        ("copied", copied(2, 130.0), 0.0, vec![260.0, 130.0, 0.0], ArrowAlign::Tip),
+        ("copied to the left", copied(2, -130.0), 0.0, vec![-260.0, -130.0, 0.0], ArrowAlign::Tip),
+        ("copied, the heads past the ends", copied(2, 130.0), 4.0, vec![260.0, 130.0, 0.0], ArrowAlign::Extend),
+        ("copied with patterns", with_patterns, 0.0, vec![260.0, 130.0, 0.0], ArrowAlign::Tip),
+    ] {
+        let look: String = places.iter().map(|x| moved_arrow(*x, Some(past))).collect();
+        let r = read_ok(&transformed_arrow(&keys, &look));
+        let (object, s) = arrowed(&r);
+        assert!(s.end_arrow.is_some(), "{what}: the head");
+        assert_eq!(s.arrow_align, align, "{what}");
+        let [e] = object.appearance.effects.as_slice() else { panic!("{what}: {:?}", object.appearance) };
+        assert_eq!((e.id.as_str(), e.params["copies"].as_u64()), ("distort.transform", Some(places.len() as u64 - 1)), "{what}");
+    }
+}
+
+#[test]
+fn an_arrowed_line_whose_copies_are_drawn_another_way_keeps_the_drawn_look() {
+    let arrow = |x| moved_arrow(x, Some(0.0));
+    for (what, look) in [
+        ("a middle copy without its head", arrow(260.0) + &moved_arrow(130.0, None) + &arrow(0.0)),
+        ("the middle copy missing", arrow(260.0) + &arrow(0.0)),
+        ("the last copy missing", arrow(130.0) + &arrow(0.0)),
+        ("copies on the other side", arrow(-260.0) + &arrow(-130.0) + &arrow(0.0)),
+    ] {
+        let r = read_ok(&transformed_arrow(&copied(2, 130.0), &look));
+        let a = art(&r.doc);
+        assert_eq!(a.len(), 1, "{what}: {a:#?}");
+        assert!(matches!(a[0].kind, NodeKind::Group { .. }), "{what}: the drawn look: {a:#?}");
+        assert!(a[0].appearance.effects.is_empty(), "{what}: {:?}", a[0].appearance);
+        assert!(r.warnings.iter().any(|w| w.contains("drawn look")), "{what}: {:?}", r.warnings);
+    }
+}
+
 /// An object, `own` on `%_` lines, whose drawn look is `look`, with the style `Bent`.
 fn bent_object(look: &str, own: &str) -> String {
     format!("0 Ae\nu\n{look}U\n%_{}1 (Bent) XW\n", own.trim_end_matches('\n').replace('\n', "\n%_") + "\n")
