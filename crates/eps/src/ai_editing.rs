@@ -157,9 +157,12 @@
 //!   (`%AI9_BeginArtStyles`, each `/KnownStyle :` with its name and a filter tree: a chain of the
 //!   stack of fills and strokes with the contents among them, the effects and the blend filter), the
 //!   Graphic Styles panel's first; the panel's order follows the palette (`%AI9_BeginArtStyleList`).
-//!   A fill filter fills by the non-zero rule (`0 /Bool (UseEvenOdd)`), so a filled object that
-//!   fills by the even-odd rule is written as its drawn look. A style is written only when the
-//!   reader reads it back as the object's appearance (or the graphic style's).
+//!   A fill filter fills by its object's rule (`UseEvenOdd`), which the object's own `XR` holds
+//!   too; the panel's styles fill by the non-zero rule, so an object filled by the even-odd rule
+//!   is written with a style of its own, without its link to a graphic style. A Pathfinder effect
+//!   on a group is its operation's `Command` number with the default Pathfinder Options; with other
+//!   options, the group is written as its drawn look. A style is written only when the reader reads
+//!   it back as the object's appearance (or the graphic style's).
 //! - Brushes, as the reader reads them (`brush.rs`, `style.rs`): the Brushes panel's brushes as
 //!   plug-in objects in a non-printing block after the symbols (`%AI8_BeginPluginObject`, the
 //!   plug-in's name, the brush's name, its parameters in strings that `-` continues and `.` ends),
