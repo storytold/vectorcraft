@@ -110,6 +110,19 @@ fn an_even_odd_compound_path_keeps_its_holes() {
     }
 }
 
+/// Paths that are all even-odd make an even-odd compound path, and none has to turn.
+#[test]
+fn even_odd_paths_make_an_even_odd_compound_path() {
+    let mut s = session();
+    let ids = draw(&mut s, &["M0 0H100V100H0Z M20 20H80V80H20Z", "M60 0H200V100H60Z"]);
+    run(&mut s, "path.setFillRule", json!({"rule": "evenOdd", "ids": ids}));
+    let drawn: Vec<f64> = s.doc().unwrap().doc.layers.iter().flat_map(|l| contours(&s, l.id)).map(|sp| sp.signed_area()).collect();
+    let c = make(&mut s, &ids);
+    assert!(matches!(s.doc().unwrap().doc.node(c).unwrap().kind, NodeKind::Compound { rule: craft_geom::FillRule::EvenOdd, .. }));
+    assert_eq!(contours(&s, c).iter().map(SubPath::signed_area).collect::<Vec<_>>(), drawn);
+    assert_eq!(filled(&s, 50.0, &[10.0, 50.0, 70.0, 90.0, 150.0]), [true, false, true, false, true]);
+}
+
 /// A compound path whose first path is the hole still cuts by its outside, and keeps the hole.
 #[test]
 fn a_compound_path_inside_another_path_cuts_by_its_outside() {

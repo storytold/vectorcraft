@@ -22,7 +22,9 @@ pub(super) fn compound_make(s: &mut Session, _: &Value) -> Result<Value> {
             compound_members(n, &mut backmost, &mut units);
         }
         let cid = d.alloc_id();
-        let mut c = Node::new(cid, NodeKind::Compound { children: vec![], rule: FillRule::NonZero });
+        // Under the even-odd rule the paths cut holes where they overlap whichever way they run.
+        let rule = if !units.is_empty() && units.iter().all(|u| u.rule == FillRule::EvenOdd) { FillRule::EvenOdd } else { FillRule::NonZero };
+        let mut c = Node::new(cid, NodeKind::Compound { children: vec![], rule });
         // The compound path takes the paint and the transparency of the backmost object, its opacity
         // mask included. A backmost path gives its mask up: mask art is stored art, and its ids are
         // in the document once.
@@ -36,10 +38,10 @@ pub(super) fn compound_make(s: &mut Session, _: &Value) -> Result<Value> {
         // Paths that overlap run opposite ways, so they cut holes under the non-zero fill rule
         // (#1197), and one apart from the others keeps its direction, and with it the holes in it
         // (#14160). The contours of a compound path turn together, so its own holes (a letter's
-        // counters) stay holes; an even-odd one has holes whichever way they run, so each turns
-        // on its own.
+        // counters) stay holes; an even-odd one among non-zero ones has holes whichever way they
+        // run, so each turns on its own.
         let mut turning: Vec<Vec<&SubPath>> = vec![];
-        for unit in &units {
+        for unit in units.iter().filter(|_| rule == FillRule::NonZero) {
             let contours = unit.paths.iter().filter_map(|p| p.path_data()).flat_map(|pd| &pd.subpaths);
             match unit.rule {
                 FillRule::NonZero => turning.push(contours.collect()),

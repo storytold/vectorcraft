@@ -38,8 +38,18 @@ pub(super) fn reversals(units: &[Vec<&SubPath>]) -> Vec<bool> {
         let mut around = 0;
         if let Some(j) = container.filter(|&j| windings[j] != 0) {
             let other = &contours[j];
-            links.oppose((c.unit, c.turn()), (other.unit, windings[j]));
+            // Where a larger contour of this one's unit goes around it and crosses the container,
+            // as a ring's outside does when only its hole is in the container, that crossing
+            // settles the direction. Up to `j` they are no smaller than the container.
+            let own = |i: usize| {
+                let outer = &contours[i];
+                outer.unit == c.unit && c.lies_in(outer) && outer.sides_of(other, |inside, outside| inside && outside) == (true, true)
+            };
+            let outer = (other.unit != c.unit && units[c.unit].len() > 1).then(|| boxes.last_before(j, |b| within(c.bounds, b), own)).flatten();
+            let turn = outer.map_or(c.turn(), |i| contours[i].turn());
+            links.oppose((c.unit, turn), (other.unit, windings[j]));
             around = if links.find(c.unit).1 == links.find(other.unit).1 { windings[j] } else { -windings[j] };
+            around += outer.map_or(0, |i| contours[i].turn());
         } else {
             free.push((container, k));
         }
@@ -520,6 +530,11 @@ mod tests {
         let path = contours("M0 0H100V100H0Z M10 10H90V90H10Z M20 20V80H80V20Z M40 40H60V60H40Z");
         let sp = |i: usize| &path.subpaths[i];
         assert_eq!(reversals(&[vec![sp(0), sp(1), sp(2)], vec![sp(3)]]), [false, true]);
+        // Two of the first unit and one of the second, which is reversed, go around its last one,
+        // and all of them make a hole around the third unit.
+        let path = contours("M0 0H100V100H0Z M5 5H95V95H5Z M40 40V60H60V40Z M20 20H80V80H20Z M45 45H55V55H45Z");
+        let sp = |i: usize| &path.subpaths[i];
+        assert_eq!(reversals(&[vec![sp(0), sp(1), sp(2)], vec![sp(3)], vec![sp(4)]]), [false, true, false]);
     }
 
     /// A contour in a hole crosses the island there: only running against the island cuts a hole.
@@ -532,6 +547,18 @@ mod tests {
         assert_eq!(reversals(&[ring, vec![sp(4)]]), [false, false]);
         // Each contour on its own: the last crosses the third in the hole of the first two.
         assert_eq!(reversals(&[vec![sp(0)], vec![sp(1)], vec![sp(2)], vec![sp(3)]]), [false, false, false, true]);
+    }
+
+    /// The ring's hole lies in the square, and the ring's outside, which is larger, crosses it: the
+    /// two overlap beside the hole, and only opposite outsides cut a hole there.
+    #[test]
+    fn a_ring_runs_by_its_outside_against_what_covers_its_hole() {
+        let path = contours("M0 0H100V100H0Z M20 20H200V80H20Z M40 40V60H60V40Z M20 20V80H200V20Z M40 40H60V60H40Z");
+        let sp = |i: usize| &path.subpaths[i];
+        assert!(sp(1).signed_area() > sp(0).signed_area());
+        assert_eq!(reversals(&[vec![sp(0)], vec![sp(1), sp(2)]]), [false, true]);
+        assert_eq!(reversals(&[vec![sp(1), sp(2)], vec![sp(0)]]), [false, true]);
+        assert_eq!(reversals(&[vec![sp(0)], vec![sp(3), sp(4)]]), [false, false]);
     }
 
     #[test]
