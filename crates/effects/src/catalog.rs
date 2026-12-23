@@ -175,8 +175,6 @@ fn lengths_of(id: &str) -> Lengths {
         "texture.stainedGlass" => always(&["cellSize"]),
         "sketch.graphicPen" => always(&["strokeLength"]),
         "sketch.halftonePattern" => always(&["size"]),
-        "sketch.notePaper" => always(&["relief"]),
-        "sketch.tornEdges" => always(&["smoothness"]),
         "sketch.waterPaper" => always(&["fiberLength"]),
         TRAP => always(&["thickness", "precision"]),
         // The Pathfinder Options' refit tolerance.
@@ -642,7 +640,7 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "sketch.basRelief",
             "Bas Relief…",
             SKETCH,
-            "{detail: 1..15 (13; the larger, the finer the features that stay), smoothness: 1..15 (3; rounds the carving), lightDirection: \"bottom\"|\"bottomLeft\"|\"left\"|\"topLeft\"|\"top\"|\"topRight\"|\"right\"|\"bottomRight\" (\"bottom\"; where the light comes from)} carves the object in low relief in black and white: surfaces facing the light turn white, those turned away black, flat areas grey. Coverage is kept. Original visual approximation; chosen VectorCraft defaults.",
+            "{detail: 1..15 (13; the larger, the finer the features that stay), smoothness: 1..15 (3; rounds the carving), lightDirection: \"bottom\"|\"bottomLeft\"|\"left\"|\"topLeft\"|\"top\"|\"topRight\"|\"right\"|\"bottomRight\" (\"bottom\"; where the light comes from)} carves the object in low relief: flat areas run from white on the side facing the light to black on the other, edges that get lighter towards the light turn white and those that get darker turn black. Coverage is kept. Original visual approximation; chosen VectorCraft defaults.",
             json!({"detail": 13.0, "smoothness": 3.0, "lightDirection": "bottom"}),
         ),
         r(
@@ -663,8 +661,8 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "sketch.chrome",
             "Chrome…",
             SKETCH,
-            "{detail: 0..10 (4; finer surface texture), smoothness: 0..10 (4; softer relief before the highlights and shadows)} treats the object as polished chrome lit from the top left: bright highlights on high points and dark shadows in low ones, keeping its coverage. Original visual approximation; chosen VectorCraft defaults.",
-            json!({"detail": 4.0, "smoothness": 4.0}),
+            "{detail: 0..10 (4; finer relief on the surface), smoothness: 0..10 (7; evens the surface)} treats the object as polished chrome in grays: its light areas are high, its dark areas low, and the slopes between them mirror the rest of the object in bent bands, keeping its coverage. Original visual approximation; chosen VectorCraft defaults.",
+            json!({"detail": 4.0, "smoothness": 7.0}),
         ),
         r(
             "sketch.conteCrayon",
@@ -699,8 +697,8 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "sketch.notePaper",
             "Note Paper…",
             SKETCH,
-            "{imageBalance: 0..50 (25; lower tones darken the emboss, higher lighten it), graininess: 0..10 (0; fibrous paper texture), relief: 0..50 (4; emboss strength in points)} embosses the object's tones on warm paper, keeping its coverage. Original visual approximation from the public Sketch effects reference; slider ranges follow the documented control names, numeric defaults are chosen for VectorCraft and are not verified against proprietary defaults (the public help pages give no numbers).",
-            json!({"imageBalance": 25.0, "graininess": 0.0, "relief": 4.0}),
+            "{imageBalance: 0..50 (25; the tone the two papers are split at, the higher, the more is dark paper), graininess: 0..10 (10; how rough the paper is), relief: 0..50 (11; how strongly the grain and the edges stand out)} cuts the object from a light and a dark gray paper with a grain, embossed and lit from the top, keeping its coverage. Original visual approximation; chosen VectorCraft defaults.",
+            json!({"imageBalance": 25.0, "graininess": 10.0, "relief": 11.0}),
         ),
         r(
             "sketch.photocopy",
@@ -713,8 +711,8 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "sketch.plaster",
             "Plaster…",
             SKETCH,
-            "{imageBalance: 1..50 (20; higher values sink more of the image), smoothness: 1..15 (8; higher values soften the relief), lightDirection: \"bottom\"|\"bottomLeft\"|\"left\"|\"topLeft\"|\"top\"|\"topRight\"|\"right\"|\"bottomRight\" (\"top\")} molds the object in relief plaster and lights it from that direction; dark areas are raised and light areas recessed, keeping its coverage. Original visual approximation; chosen VectorCraft defaults.",
-            json!({"imageBalance": 20.0, "smoothness": 8.0, "lightDirection": "top"}),
+            "{imageBalance: 1..50 (20; the tone below which areas are raised, the higher, the more is raised), smoothness: 1..15 (2; higher values simplify the shapes), lightDirection: \"bottom\"|\"bottomLeft\"|\"left\"|\"topLeft\"|\"top\"|\"topRight\"|\"right\"|\"bottomRight\" (\"top\")} molds the object in gray plaster lit from that direction: dark areas are raised as black shapes with a bright slope facing the light and a dark one behind, and the light areas run from white near the light to black far from it. Coverage is kept. Original visual approximation; chosen VectorCraft defaults.",
+            json!({"imageBalance": 20.0, "smoothness": 2.0, "lightDirection": "top"}),
         ),
         r(
             "sketch.reticulation",
@@ -734,7 +732,7 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "sketch.tornEdges",
             "Torn Edges…",
             SKETCH,
-            "{imageBalance: 0..50 (25; lower leaves more midtones as ink, higher as paper), smoothness: 0..15 (11; softens tones and the ragged edges), contrast: 0..20 (17; 20 is pure black and white)} redraws the object in high-contrast black and white with torn, ragged edges along its tones, keeping its coverage. Original visual approximation; chosen VectorCraft defaults.",
+            "{imageBalance: 0..50 (25; the tone black and white are split at, the higher, the more is black), smoothness: 0..15 (11; higher values narrow the ragged edges and keep smaller pieces), contrast: 0..20 (17; 20 is pure black and white)} redraws the object in high-contrast black and white with torn, ragged edges along its tones, keeping its coverage. Original visual approximation; chosen VectorCraft defaults.",
             json!({"imageBalance": 25.0, "smoothness": 11.0, "contrast": 17.0}),
         ),
         r(

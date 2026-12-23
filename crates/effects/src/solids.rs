@@ -42,8 +42,8 @@ pub(crate) mod shadow;
 
 pub(crate) mod wireframe;
 pub use wireframe::{
-    RENDER, RENDER_BACKGROUNDS, RENDER_COLOR_MODELS, RENDER_MODES, RENDER_QUALITIES, RenderSettings, render_settings, renders_image,
-    renders_wireframe, three_d_wireframe_in,
+    RENDER, RENDER_BACKGROUNDS, RENDER_COLOR_MODELS, RENDER_MODES, RENDER_QUALITIES, RenderSettings, WireStrokes, render_settings, renders_image,
+    renders_wireframe, three_d_wireframe_in, three_d_wireframe_with,
 };
 
 pub mod rendered;
@@ -970,8 +970,11 @@ pub(crate) fn facets_bounds(facets: &[Facet]) -> Rect {
 /// neighbors. No wider than the facet is thick: seen at a grazing angle a facet can be thinner than
 /// the stroke, and its stroke would then paint over its neighbors.
 pub(crate) fn seam_width(face: &Facet) -> f64 {
-    (face.thickness() / 2.0).clamp(0.05, 0.75)
+    (face.thickness() / 2.0).clamp(0.05, MAX_SEAM)
 }
+
+/// The widest [`seam_width`], in points.
+pub(crate) const MAX_SEAM: f64 = 0.75;
 
 /// Is a surface of `facets` in `paint` one composite of all its facets when [`surface`] draws it
 /// whole: a solid color under colored lights with smooth shading, and no material highlight?

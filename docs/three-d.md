@@ -52,8 +52,8 @@ pages describe it.
   page describes for editing Depth, Taper and Twist in a mesh view. The item is checked while the first selected
   object's effect is in wireframe mode, and choosing it turns the mode on or off for every selected Extrude & Bevel,
   Revolve, Inflate and Rotate (`effect.setParams` with `render: {mode}`), as one undo step. The effect stays live:
-  each edit to its settings redraws the edges. The edges are the ones Expand as Wireframes gives, each once, with a
-  0.5 pt black stroke, round joins and no fill (VectorCraft's own choice). Geometry effects after the 3D effect
+  each edit to its settings redraws the edges. The edges are the ones Expand as Wireframes gives with its
+  single-line strokes preference off, whatever that preference is, each once, with a 0.5 pt black stroke, round joins and no fill (VectorCraft's own choice). Geometry effects after the 3D effect
   reshape the drawn edges, as they reshape shaded art. Expand as Wireframes reshapes each face before it joins the
   edges, so with such an effect its paths can differ from the drawn ones. The mesh shows every edge whatever the
   opacity, blending mode or opacity mask of the fills, strokes and group members, as Expand as Wireframes does;
@@ -164,7 +164,15 @@ pages describe it.
   them (Draw Hidden Faces and the Wireframe surface of Extrude & Bevel (Classic)). Geometry effects after a 3D
   effect, on the object or on a fill or stroke, reshape the edges as they reshape the drawn art. Shadows are not
   part of the wireframe. The paths have a 0.5 pt black stroke with round joins and no fill, which is VectorCraft's
-  own choice. The group keeps the object's place, id, name, opacity, blending mode, opacity mask, attributes
+  own choice. Rotate, Extrude & Bevel, their 3D (Classic) forms and Inflate outline a stroke before they turn or
+  extrude it, so a stroked shape gives the edges of both sides of its stroke. With VectorCraft's own preference
+  General › Expand as Wireframes Traces Strokes as Single Lines (`wireframesTraceStrokesAsLines`, off by default),
+  Rotate gives a stroked shape's own path, once and without arrowheads, and Extrude & Bevel and Inflate give the edges
+  of the solid inside the path, so a stroked box gives the same nine edges as a filled one. An Extrude & Bevel or
+  Inflate shape keeps both sides of its stroke when it has an open or a straight subpath, which encloses no area, or
+  when parts of its path run along each other. A stroke in a clipping group keeps both sides too. Revolve sweeps the
+  path itself, so its edges are the same with the preference on or off.
+  The group keeps the object's place, id, name, opacity, blending mode, opacity mask, attributes
   and text wrap and is selected; objects without a visible 3D effect do not change. It is one undo step, and an error changes nothing
   when no selected object has a visible 3D effect.
 - **Export 3D Object** is a button in the panel, as the public
