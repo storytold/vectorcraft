@@ -23556,7 +23556,7 @@ have a brush, a contour gradient or a gradient along or across the path. Neither
 strokes' width profiles cannot give a step more than about 1,000 points. Other pairs, and paths with an open subpath, switch halfway. An
 effect on the blend itself or on a group that holds it, when it reads an object's stroke as Outline Stroke does, reads
 the top one of a step's strokes. Two strokes that meet at the path can show a faint line there where the path crosses
-pixels. A DXF export that writes every stroke as a line writes one line per step and leaves the option out.
+pixels. A DXF export that writes every stroke as a line leaves the option out, so it adds no second line.
 This option is VectorCraft's own. When the keys' fills and strokes do not line up row by row, only
 each key's top fill and top stroke follow
 these rules; the steps take their other rows from the back key until halfway through the color transition and from

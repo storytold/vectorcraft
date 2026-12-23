@@ -1306,7 +1306,10 @@ fn ring_fill_ratio(key: &Node, step_width: impl FnOnce() -> f64, work: usize) ->
 
 /// Whether [`Lerp::with_stroke_edges`] interpolates the edges of strokes `x` and `y` of closed keys:
 /// their alignments differ, both have a paint other than a contour gradient, and neither has a
-/// brush, effects of its own or a gradient laid along or across the path.
+/// brush or effects of its own. When either has a gradient that can be laid along or across the path
+/// (not a freeform one), neither has a mode that lays it so: a step takes its mode from the nearer
+/// key, even from a solid stroke. A pattern stroke's steps take paint and mode from one key, so the
+/// mode it keeps does not count.
 fn blends_edges(x: &StrokeLayer, y: &StrokeLayer) -> bool {
     let plain = |s: &StrokeLayer| {
         let painted = match source_paint(s) {
@@ -1314,9 +1317,11 @@ fn blends_edges(x: &StrokeLayer, y: &StrokeLayer) -> bool {
             Paint::Gradient(g) => g.gradient.kind != GradientKind::Contour,
             _ => true,
         };
-        painted && s.brush.is_none() && s.effects.is_empty() && !lays_gradient_on_path(s)
+        painted && s.brush.is_none() && s.effects.is_empty()
     };
-    x.align != y.align && plain(x) && plain(y)
+    let gradient = [x, y].iter().any(|s| matches!(source_paint(s), Paint::Gradient(g) if g.gradient.kind != GradientKind::Freeform));
+    let on_path = [x, y].iter().any(|s| s.gradient_mode != StrokeGradientMode::Within && !matches!(source_paint(s), Paint::Pattern { .. }));
+    x.align != y.align && plain(x) && plain(y) && !(gradient && on_path)
 }
 
 /// Whether `ap` or a fill or stroke of it has effects. Those of an object or a fill can read the
@@ -7761,6 +7766,30 @@ pub fn blend_matches(keys: &[Arc<Node>], spec: &BlendSpec) -> Vec<BlendPairMatch
     if matches.iter().all(|p| p.contours.is_empty()) { vec![] } else { matches }
 }
 
+std::thread_local! {
+    /// Whether [`SingleStrokes`] is on for this thread.
+    static SINGLE_STROKES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While one made with `true` is alive, blends evaluated on this thread leave
+/// [`BlendSpec::stroke_edges`] out, so that a step draws one stroke for each stroke of its keys;
+/// once dropped, the setting before it applies again. A writer that stands a line for every stroke
+/// holds one: two strokes on one path would be the same line twice.
+#[must_use]
+pub struct SingleStrokes(bool);
+
+impl SingleStrokes {
+    pub fn set(on: bool) -> Self {
+        Self(SINGLE_STROKES.with(|single| single.replace(on)))
+    }
+}
+
+impl Drop for SingleStrokes {
+    fn drop(&mut self) {
+        SINGLE_STROKES.with(|single| single.set(self.0));
+    }
+}
+
 /// Evaluate a blend: the keys and generated steps in paint order. The steps keep to
 /// [`MAX_BLEND_STEPS`] in all ([`blend_steps`]).
 pub fn blend_expand(keys: &[Arc<Node>], spec: &BlendSpec) -> Vec<Node> {
@@ -7816,7 +7845,7 @@ pub(crate) fn blend_expand_with(
             }
             if j == 1 {
                 lerp.set_rings(spec.rings, share, RING_HULL_WORK / pair_count / n);
-                lerp.set_stroke_edges(spec.stroke_edges);
+                lerp.set_stroke_edges(spec.stroke_edges && !SINGLE_STROKES.with(std::cell::Cell::get));
             }
             #[cfg(test)]
             EXPANDED_STEPS.with(|steps| steps.set(steps.get() + 1));
@@ -9503,6 +9532,42 @@ mod tests {
             ];
             assert_eq!(rows, want);
         }
+    }
+
+    /// A solid stroke that keeps a gradient mode gives it to the steps near it, so a gradient key
+    /// beside it follows the plain rule. Solid and freeform strokes, which ignore the mode, take the
+    /// option whatever their modes.
+    #[test]
+    fn stroke_edges_look_at_the_gradient_mode_a_solid_stroke_keeps() {
+        let across = restroked(aligned_key(200.0, 8.0, StrokeAlign::Outside), |s| s.gradient_mode = StrokeGradientMode::Across);
+        let solid = aligned_key(0.0, 4.0, StrokeAlign::Inside);
+        let graded = restroked(solid.clone(), |s| s.paint = gradient_fill(red_to_blue(GradientKind::Linear)));
+        let pair = Lerp::new(&graded, &across, (None, None));
+        let plain = pair.at(0.75);
+        assert_eq!(pair.with_stroke_edges(true).at(0.75), plain);
+        let freeform = restroked(solid.clone(), |s| s.paint = gradient_fill(red_to_blue(GradientKind::Freeform)));
+        for (key, what) in [(solid, "solid"), (freeform, "freeform")] {
+            let step = Lerp::new(&key, &across, (None, None)).with_stroke_edges(true).at(0.75);
+            assert_eq!(stroke_rows(&step), [(StrokeAlign::Outside, 6.0), (StrokeAlign::Center, 2.0)], "{what}");
+        }
+    }
+
+    /// While [`SingleStrokes`] is on, a blend with `stroke_edges` set has the steps of one without
+    /// it, and the option applies again once it is dropped.
+    #[test]
+    fn single_strokes_leave_the_stroke_edges_option_out_while_on() {
+        let keys = [Arc::new(aligned_key(0.0, 4.0, StrokeAlign::Inside)), Arc::new(aligned_key(200.0, 8.0, StrokeAlign::Outside))];
+        let rows = |stroke_edges| {
+            let spec = BlendSpec { spacing: BlendSpacing::Steps(1), stroke_edges, ..Default::default() };
+            blend_expand(&keys, &spec).iter().map(stroke_rows).collect::<Vec<_>>()
+        };
+        let (off, on) = (rows(false), rows(true));
+        assert_eq!((off[1].len(), on[1].len()), (1, 2));
+        {
+            let _single = SingleStrokes::set(true);
+            assert_eq!(rows(true), off);
+        }
+        assert_eq!(rows(true), on);
     }
 
     /// A plate whose ink the strokes do not hold draws them where the composite does.
