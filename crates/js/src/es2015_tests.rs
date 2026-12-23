@@ -1397,12 +1397,10 @@ fn a_directive_after_a_template_over_lines_must_start_its_line() {
 
 #[test]
 fn nested_arrows_and_templates_stay_within_the_depth_limit() {
-    let deep = format!("{}0", "x => ".repeat(400));
-    let e = es().run(&deep).unwrap_err();
-    assert_eq!(e.kind, RunErrorKind::Syntax, "{e:?}");
-    let deep = format!("{}1{}", "`${".repeat(300), "}`".repeat(300));
-    let e = es().run(&deep).unwrap_err();
-    assert_eq!(e.kind, RunErrorKind::Syntax, "{e:?}");
+    for deep in [format!("{}0", "x => ".repeat(400)), format!("{}1{}", "`${".repeat(300), "}`".repeat(300))] {
+        let kind = crate::tests::with_stack(1 << 20, || es().run(&deep).unwrap_err().kind);
+        assert_eq!(kind, RunErrorKind::Syntax, "{}", &deep[..20]);
+    }
     assert_eq!(string(&format!("{}1{}", "`${".repeat(50), "}`".repeat(50))), "1");
 }
 
@@ -2192,8 +2190,8 @@ fn for_of_and_patterns_stay_within_the_limits() {
     assert!(wrong.is_empty(), "runs that ended past the heap limit: {wrong:?}");
     // Patterns nested past the nesting limit are a SyntaxError.
     for src in [format!("var {}a{} = 1;", "[".repeat(5000), "]".repeat(5000)), format!("({}a{} = 1);", "[".repeat(5000), "]".repeat(5000))] {
-        let e = es().run(&src).unwrap_err();
-        assert_eq!(e.kind, RunErrorKind::Syntax, "{e:?}");
+        let kind = crate::tests::with_stack(1 << 20, || es().run(&src).unwrap_err().kind);
+        assert_eq!(kind, RunErrorKind::Syntax, "{}", &src[..20]);
     }
 }
 

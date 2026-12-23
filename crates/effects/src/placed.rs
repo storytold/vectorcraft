@@ -72,8 +72,9 @@ pub(crate) fn file_art(doc: &Document, file: &FileArt<'_>, outline: OutlineHook,
 /// Applies the geometry effects of the objects in the opacity masks of `n` before replacing their
 /// symbol instances by the art they draw, in the coordinates of the symbols' stored art, so that
 /// placing `n` places what the masks show. Takes the objects of symbol and live art it adds,
-/// opacity masks included, from `left`, up to the symbol art limit. Replacements stop when the
-/// budget refuses art. → `false` then: some of the masks still hold objects this leaves as they are.
+/// opacity masks included, from `left`, or the objects a mask gains where its effects make more. The
+/// symbol art limit applies to the mask of each object on its own. Replacements stop at the first mask
+/// past either limit. → `false` then: that mask and those after it stay as they are.
 /// Objects at 0% opacity, and their masks, stay as they are and take nothing from `left` where they
 /// draw nothing: outside a knockout group. `parent_knockout` is whether `n` is in one. The masks of
 /// paths without paint and effects, and of clipping paths without paint, stay as they are too, and so
@@ -84,12 +85,10 @@ pub fn draw_mask_art(doc: &Document, n: &mut Node, left: &mut u64, parent_knocko
         return true;
     }
     let symbols = doc.symbol_boxes();
-    let nodes = SymbolNodes::with_left(*left);
-    let available = nodes.left();
     let drawn = |n: &Node| drawn_instance(&symbols, n);
-    masks_as_art(doc, n, &drawn, &nodes, &mut MaskOwner { place: vec![], shown }, (0, Some(parent_knockout)));
-    *left -= available - nodes.left();
-    !nodes.spent()
+    let mut owner = MaskOwner { place: vec![], shown, left: Some(left), fits: true };
+    masks_as_art(doc, n, &drawn, &SymbolNodes::default(), &mut owner, (0, Some(parent_knockout)));
+    owner.fits
 }
 
 /// The object that [`masks_as_art`] looks at, and which objects it draws the masks of.
@@ -97,12 +96,17 @@ struct MaskOwner<'a> {
     /// The index of a member at each level from the art's root to the object.
     place: Vec<usize>,
     shown: &'a dyn Fn(&[usize]) -> bool,
+    /// The objects that all the masks can still gain, with a count of the symbol art for each mask
+    /// from the start. With `None`, one count of the symbol art limits all of them.
+    left: Option<&'a mut u64>,
+    /// No mask has passed `left` or the symbol art limit yet.
+    fits: bool,
 }
 
 impl MaskOwner<'_> {
     /// The root of art whose masks are all drawn.
     fn any() -> Self {
-        Self { place: vec![], shown: &|_| true }
+        Self { place: vec![], shown: &|_| true, left: None, fits: true }
     }
 }
 
@@ -146,17 +150,30 @@ fn masks_as_art(
     (depth, knockout): (usize, Option<bool>),
 ) {
     // A symbol whose art is masked by an instance of itself gives masks in masks without end.
-    if depth >= vectorcraft_doc::depth::MAX_DEPTH || !masks_change(n, knockout) {
+    if depth >= vectorcraft_doc::depth::MAX_DEPTH || !owner.fits || !masks_change(n, knockout) {
         return;
     }
     let inside = member_knockout(n, knockout);
     if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()).filter(|m| !m.disabled && (owner.shown)(&owner.place)) {
+        if let Some(left) = owner.left.as_deref() {
+            nodes.restart_with(*left);
+        }
+        let available = nodes.left();
         let mut art = Node::group(NodeId(0), vec![mask.art.clone()]);
         crate::group::members_as_drawn(Some(doc), &mut art);
         members_as_art(doc, &mut art, outline, nodes, &[], (0, IN_MASK));
         masks_as_art(doc, &mut art, outline, nodes, &mut MaskOwner::any(), (depth + 1, IN_MASK));
         if let Some(art) = art.children_mut().and_then(Vec::pop) {
-            mask.art = art;
+            if let Some(left) = owner.left.as_deref_mut() {
+                // `nodes` does not count the objects that geometry effects make, such as copies.
+                let gained = art.count_with_masks().saturating_sub(mask.art.count_with_masks()) as u64;
+                let used = (available - nodes.left()).max(gained);
+                owner.fits = !nodes.spent() && used <= *left;
+                *left = left.saturating_sub(used);
+            }
+            if owner.fits {
+                mask.art = art;
+            }
         }
     }
     let clips = knockout.is_some() && n.clips();
@@ -285,4 +302,75 @@ fn holds_sized_effect(n: &Node) -> bool {
     let mut found = false;
     walk_with_masks(n, &mut |n| found |= sized(&n.appearance.effects) || n.appearance.items.iter().any(|i| sized(i.effects())));
     found
+}
+
+#[cfg(test)]
+mod mask_tests {
+    use super::*;
+    use craft_geom::{Rect, shapes};
+    use serde_json::json;
+    use vectorcraft_doc::{Appearance, MAX_SYMBOL_NODES, OpacityMask, Symbol};
+
+    fn square(id: u64) -> Node {
+        Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art())
+    }
+
+    /// Three squares, each with an unlinked opacity mask that shows `art`.
+    fn masked(art: &Node) -> Node {
+        let member = |id| {
+            let mut n = square(id);
+            n.extras_mut().mask = Some(Box::new(OpacityMask { linked: false, ..OpacityMask::new(art.clone(), true) }));
+            Arc::new(n)
+        };
+        Node::group(NodeId(1), vec![member(2), member(3), member(4)])
+    }
+
+    /// Masks that each fit the symbol art limit are drawn when together they are past it, as long as
+    /// `left` has room for all of them.
+    #[test]
+    fn the_symbol_art_limit_applies_to_each_mask() {
+        let each = crate::SYMBOL_ART_MAX_NODES / 3 + 1;
+        let mut doc = Document::new(100.0, 100.0);
+        let member = Arc::new(square(11));
+        let many = Node::group(NodeId(10), vec![member; each as usize]);
+        doc.symbols.push(Symbol { name: "Many".into(), art: Arc::new(many), dynamic: false });
+        let instance = Node::new(NodeId(12), NodeKind::SymbolInstance { symbol: "Many".into(), xf: Affine::IDENTITY });
+        let mut art = masked(&instance);
+        let mut left = MAX_SYMBOL_NODES;
+
+        assert!(draw_mask_art(&doc, &mut art, &mut left, false, &|_| true));
+
+        assert!(!holds_instance(&art), "every mask holds the art of the symbol");
+        assert!(MAX_SYMBOL_NODES - left >= 3 * each, "all of it counts: {left} left");
+    }
+
+    /// A geometry effect on a path gives a group that holds the reshaped path. The objects that
+    /// effects add to the masks count, and the mask that passes the limit stays as it is.
+    #[test]
+    fn the_objects_that_effects_make_in_masks_count() {
+        let doc = Document::new(100.0, 100.0);
+        let moved = |id| {
+            let mut n = square(id);
+            n.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 5}), visible: true });
+            Arc::new(n)
+        };
+        let source = masked(&Node::group(NodeId(10), (11..21).map(moved).collect()));
+        let objects = |n: &Node| n.count_with_masks() as u64;
+        let mut art = source.clone();
+        let mut left = MAX_SYMBOL_NODES;
+
+        assert!(draw_mask_art(&doc, &mut art, &mut left, false, &|_| true));
+
+        let made = objects(&art) - objects(&source);
+        assert!(made >= 30, "{made} objects");
+        assert_eq!(MAX_SYMBOL_NODES - left, made);
+
+        let (mut exact, mut left) = (source.clone(), made);
+        assert!(draw_mask_art(&doc, &mut exact, &mut left, false, &|_| true));
+        assert_eq!((objects(&exact), left), (objects(&art), 0));
+
+        let (mut short, mut left) = (source.clone(), made - 1);
+        assert!(!draw_mask_art(&doc, &mut short, &mut left, false, &|_| true));
+        assert_eq!((objects(&short), left), (objects(&source) + made / 3 * 2, 0), "the last mask stays as it is");
+    }
 }
