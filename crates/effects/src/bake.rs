@@ -1555,9 +1555,12 @@ pub fn bake_appearance(doc: Option<&Document>, n: &Node) -> Option<Node> {
 
 /// [`bake_appearance`] for art that effects then reshape, move or copy: a stroke with a gradient
 /// along or across it stays a stroke, as effects do not reshape the gradient meshes that
-/// [`bake_appearance`] makes of it.
+/// [`bake_appearance`] makes of it, and so does one at 0% opacity, which does not draw.
 pub(crate) fn bake_appearance_for_effects(doc: Option<&Document>, n: &Node) -> Option<Node> {
-    let outline: OutlineStroke = |path, rule, st| Ok(st.path_gradient().is_none().then(|| crate::geometry::live_outline_region(path, rule, st)));
+    let outline: OutlineStroke = |path, rule, st| {
+        let keep = st.path_gradient().is_some() || st.opacity <= 0.0;
+        Ok((!keep).then(|| crate::geometry::live_outline_region(path, rule, st)))
+    };
     bake_appearance_as(doc, n, Some(outline)).ok().flatten()
 }
 

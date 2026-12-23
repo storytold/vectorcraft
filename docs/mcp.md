@@ -11846,7 +11846,8 @@ Expand Appearance skips an object for stroke complexity when a missing brush req
 or when a live Outline Stroke effect fails while baking geometry, converting an adjusted symbol instance to art,
 sampling Vector Halftone, or rendering a raster effect. An ordinary complex stroke stays live during vector expansion.
 Expanding a geometry effect on or around a Distort Appearance envelope also checks the visible strokes the envelope
-outlines; a hidden stroke, or one at 0% opacity, that is too complex to outline stays a stroke.
+outlines. A stroke that is too complex to outline stays a stroke when it, or the object it is on, is at 0% opacity, or
+when that object is hidden. Hidden fills and strokes of a visible path in the envelope are left out of the result.
 When Expand Appearance renders a raster effect on or around a Distort Appearance envelope, it checks the strokes
 that the envelope draws. The check skips an envelope or a container holding one when its own opacity is 0%
 and its parent is not a knockout group. Inside a visible envelope that the check reaches, it still evaluates

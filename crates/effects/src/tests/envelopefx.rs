@@ -146,6 +146,17 @@ fn an_effect_around_a_group_that_takes_shapes_leaves_stroke_outlines_out_of_them
     assert!((effected - plain).abs() < 1.0, "the clipping region is that of the path: {effected} and {plain}");
 }
 
+/// A stroke at 0% opacity stays a stroke, so one too complex to outline does not stop an edit.
+#[test]
+fn an_effect_on_an_envelope_leaves_a_clear_stroke_a_stroke() {
+    let mut content = stroked();
+    content.appearance.stroke_mut().unwrap().opacity = 0.0;
+    let mut envelope = squeezed(content, bending());
+    envelope.appearance.effects.push(moved(40.0));
+    let strokes: Vec<bool> = painted(&reshape(None, &envelope, None).unwrap()).into_iter().map(|(_, stroke)| stroke).collect();
+    assert_eq!(strokes, [false, true]);
+}
+
 /// The tiles of a pattern fill bend with an envelope that has an effect, as without one.
 #[test]
 fn an_effect_on_an_envelope_keeps_its_pattern_fills_bent() {

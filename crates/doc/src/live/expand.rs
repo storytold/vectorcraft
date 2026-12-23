@@ -97,7 +97,7 @@ pub struct Hooks<'a> {
     pub enter_member: Option<EnterMemberHook<'a>>,
     /// Asked when evaluation reaches art that does not draw: an object that draws nothing
     /// ([`Node::draws_nothing`]) outside a clipping path and a compound path, or an opacity mask
-    /// that is disabled or masks a hidden object. What it
+    /// that is disabled or masks such an object. What it
     /// returns is dropped once that art is evaluated.
     pub enter_hidden: Option<EnterHiddenHook<'a>>,
 }
@@ -380,7 +380,7 @@ fn map_plain_node(n: &Node, w: &Warper) -> Option<Node> {
         // A disabled mask, and the mask of an object that paints nothing, keeps its art, which does
         // not show, without generating more of it.
         let hidden = w.hidden || hooks.geometry_only || (m.disabled && hooks.visible_appearance_only);
-        let _hidden = if m.disabled || !n.visible { hooks.enter_hidden.map(|enter| enter()) } else { None };
+        let _hidden = if m.disabled || n.draws_nothing() { hooks.enter_hidden.map(|enter| enter()) } else { None };
         m.art = Arc::new(map_node(&m.art, &Warper { hidden, hooks, scope: w.scope.mask_art(), ..*w })?);
     }
     match &mut out.kind {
@@ -1364,7 +1364,7 @@ mod tests {
     }
 
     /// What the hidden hook returns is held while Distort Appearance bakes a hidden object, the
-    /// visible ones in it, a disabled opacity mask and the mask of a hidden clipping path, and not
+    /// visible ones in it, a disabled opacity mask and the mask of a clear clipping path, and not
     /// while it bakes the rest.
     #[test]
     fn the_hidden_hook_holds_its_value_while_art_that_does_not_draw_is_baked() {
@@ -1392,7 +1392,7 @@ mod tests {
         };
         let hide = |n: Node| Node { visible: false, ..n };
         let mask = |id, disabled| Some(Box::new(crate::OpacityMask { disabled, ..crate::OpacityMask::new(square(id), true) }));
-        let (mut masked, mut clip) = (square(2), hide(square(5)));
+        let (mut masked, mut clip) = (square(2), Node { opacity: 0.0, ..square(5) });
         masked.extras_mut().mask = mask(13, true);
         clip.extras_mut().mask = mask(6, false);
         let clipped = Node::new(NodeId(4), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(square(7))], clip: true });
