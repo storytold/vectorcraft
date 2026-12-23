@@ -18,7 +18,8 @@ per inch, with every transform composed. It does not write FreeHand files.
 | Rectangles, including a corner radius, ovals (full ellipses; version 11 arcs as polylines), polygons and stars | closed paths |
 | Solid fills and strokes, dash patterns | solid paints and dash arrays. Caps stay butt and joins stay miter: the file stores a miter-like number and a 4-byte tail, and neither is a confirmed cap or join |
 | Linear gradients (`TaperedFillX` with a stop list) and radial gradients (`RadialFillX`) | linear and radial gradients, when a shown object uses them |
-| Text blocks (`TextColumn`, `TextInPath`, `TFOnPath`) | text, best effort: string, font name, size, box, orientation, scale and colour |
+| Text blocks (`TextColumn`, `TextInPath`) | text, best effort: string, font name, size, box, orientation, scale and colour |
+| Text on a path (`TFOnPath`), in versions 9 to 11 | type on a path, from the start of the path its property `0x13D1` names, with the same text attributes. The path is taken through the text's own transform |
 | Symbol instances | the symbol's artwork, with the instance matrix |
 
 Y-up page space is flipped so each page's top-left is the artboard's origin.
@@ -41,9 +42,18 @@ zero id is no paint. Blends are drawn from the objects already stored, not regen
 Arrowheads are left off: `ArrowPath` has a known size and is a closed cubic, and the description
 does not say how that art is placed, scaled or rotated onto the stroke. Brushes, envelopes,
 perspective, extrusion, shadows, glows and other filters are not applied. Guides are not drawn.
-Glyph positions stored for text on a path (`PathTextLineInfo`) are skipped in versions 9 to 11.
-The record is 46 bytes in the FreeHand 9 and MX files that were checked. Version 10 is
-read with the same size, but no FreeHand 10 file with such a record was available to check.
+Text on a path is laid out again from the start of its path with its baseline on the path, and a
+warning says so. The letter positions the file stores and the other placement properties of
+`TFOnPath` are not used, and letters past the end of the path are hidden. In the one FreeHand 9
+file that was checked, both texts start at the first point of the path, and their letters stand on
+the left of its direction. Several lines of text on one path are joined into one line, with a
+warning. The path itself is not drawn. When the record names no path, names a shape that is not a
+plain path, or names a path with no length, the text is placed at the frame the record stores,
+and a missing left or top counts as 0. A record with neither a left nor a top is placed at the
+top left of the first page. Both cases give a warning.
+`PathTextLineInfo`, stored for text on a path, is skipped in versions 9 to 11. The record is 46
+bytes in the FreeHand 9 and MX files that were checked. Version 10 is read with the same size,
+but no FreeHand 10 file with such a record was available to check.
 A file whose layers cannot be found opens with empty pages and a warning.
 Records that no layer reaches (unused swatches, a symbol master that is never instanced) are
 not drawn. Sizes that the description does not fix refuse the file instead of guessing.

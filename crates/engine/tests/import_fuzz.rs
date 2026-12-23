@@ -777,6 +777,12 @@ proptest! {
         let bytes = vectorcraft_freehand::synth::compound_children(children, nodes);
         prop_assert_eq!(freehand_artboards("FreeHand compound children", &bytes)?, Some(1));
     }
+
+    #[test]
+    fn freehand_path_text_renders_and_exports(text in "\\PC{0,12}", version in 9u8..=11) {
+        let bytes = vectorcraft_freehand::synth::text_on_path(&text, version);
+        prop_assert_eq!(freehand_artboards("FreeHand text on a path", &bytes)?, Some(1));
+    }
 }
 
 /// Run the same import, render and export checks for every input. Damaged files
