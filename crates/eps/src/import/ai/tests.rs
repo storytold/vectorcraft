@@ -62,7 +62,9 @@ fn ruler_units_from_the_header_set_the_documents_units() {
 #[test]
 fn arrays_nested_past_the_depth_limit_are_refused() {
     let deep = |n: usize| layer(&format!("{}{} pop", "[".repeat(n), "]".repeat(n)));
-    let nested = |n: usize| read(stream(&deep(n)).as_bytes()).err().is_some_and(|e| e.contains("nested too deeply"));
+    let nested = |n: usize| {
+        vectorcraft_testkit::with_stack(1 << 20, || read(stream(&deep(n)).as_bytes()).err().is_some_and(|e| e.contains("nested too deeply")))
+    };
     assert!(!nested(200));
     assert!(nested(100_000));
 }
