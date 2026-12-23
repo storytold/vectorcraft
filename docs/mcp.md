@@ -13304,7 +13304,9 @@ dragged, and Alt switches its action. A dragged piece ends where the press is le
 closes the path. While a path is being drawn, a click on an end of another open path that is not locked, hidden or a guide adds
 the piece up to that end and joins the two paths there, as one undo step (`connect` below), and the drawing ends; the
 cursor shows the join badge there, and the preview ends on that point. A click that only the snapping puts on the first
-point or on an end of another open path closes or joins it too, and a dragged piece let go there does not. The joined
+point or on an end of another open path closes or joins it too, and a dragged piece let go there does not. Of several
+ends within reach the click takes the nearest, and it passes over an end of an unselected path that a fill, type, an
+image, a symbol or a placed file above it covers, or that a clipping mask cuts off. The joined
 path keeps the look of the path being drawn. With no path being drawn, a click on an end of an open path goes on drawing
 from that end. Escape or Enter ends the path,
 and so does an edit made to it by another command. An edit made by another command during a drag, to the path or to other art, also ends the path: the edit
