@@ -98,10 +98,12 @@ pub struct Interaction {
     /// from before the interaction, whichever tool is active then.
     pub(crate) tool_paints: bool,
     /// Per-document state restored on cancel (current layer, highlighted Layers panel rows,
-    /// isolation).
+    /// character settings for new type, isolation).
     pub active_layer: Option<NodeId>,
     pub layer_rows: Vec<NodeId>,
     pub variables_highlight: Option<String>,
+    /// [`crate::DocState::new_type_attrs`], which each preview starts from as well.
+    pub new_type_attrs: Arc<serde_json::Map<String, Value>>,
     pub isolation: Option<NodeId>,
     pub(crate) isolation_changes: crate::doc_state::IsolationChanges,
     /// The perspective transform the previews make (`perspective.transform` params): Transform
@@ -196,6 +198,8 @@ pub(crate) struct HeldInteraction {
     /// The document's current layer, highlighted Layers panel rows, highlighted variable and
     /// isolation when the command began; a cancel puts back the ones it changed as it left them.
     pub(crate) state: ViewState,
+    /// [`crate::DocState::new_type_attrs`] as a preview showed them when the command began.
+    pub(crate) new_type_shown: Arc<serde_json::Map<String, Value>>,
     /// The row on show with `shown`, restored when an outside command preserves the baseline row.
     pub(crate) appearance_item: Option<crate::cmd::appearance::ActiveItem>,
     /// The new-art paints when the command began: a change the command makes to them stays when
@@ -219,6 +223,7 @@ pub(crate) struct ViewState {
     pub(crate) active_layer: Option<NodeId>,
     pub(crate) layer_rows: Vec<NodeId>,
     pub(crate) variables_highlight: Option<String>,
+    pub(crate) new_type_attrs: Arc<serde_json::Map<String, Value>>,
     pub(crate) isolation: Option<NodeId>,
     pub(crate) isolation_changes: crate::doc_state::IsolationChanges,
 }
@@ -229,6 +234,7 @@ impl ViewState {
             active_layer: st.active_layer,
             layer_rows: st.layer_rows.clone(),
             variables_highlight: st.variables_highlight.clone(),
+            new_type_attrs: st.new_type_attrs.clone(),
             isolation: st.isolation,
             isolation_changes: st.isolation_changes,
         }
@@ -245,12 +251,25 @@ impl ViewState {
         if now.variables_highlight != self.variables_highlight {
             it.variables_highlight = now.variables_highlight;
         }
+        if now.new_type_attrs != self.new_type_attrs {
+            it.new_type_attrs = now.new_type_attrs;
+        }
         if now.isolation_changes != self.isolation_changes {
             it.isolation_changes = now.isolation_changes;
         }
         if now.isolation != self.isolation {
             it.isolation = now.isolation;
         }
+    }
+
+    /// Puts the settings for new type that a preview showed back on show, unless a command changed
+    /// them from `self`'s. False when it did and the preview showed others, which has to run again.
+    pub(crate) fn show_new_type(&self, st: &mut crate::DocState, shown: Arc<serde_json::Map<String, Value>>) -> bool {
+        if st.new_type_attrs != self.new_type_attrs {
+            return shown == self.new_type_attrs;
+        }
+        st.new_type_attrs = shown;
+        true
     }
 }
 
@@ -331,6 +350,8 @@ pub struct UndoGroup {
     /// the group. Cancellation restores it when it drops the group's journal entries, matching journal
     /// playback.
     pub(crate) transform_again: crate::history::RepeatBaseline,
+    /// [`crate::DocState::new_type_attrs`] when the group began, which a cancel puts back.
+    pub(crate) new_type_attrs: Arc<serde_json::Map<String, Value>>,
 }
 
 /// An Undo or Redo of a step outside the open undo group ([`UndoGroup::history_moves`]).
@@ -395,6 +416,8 @@ pub struct UndoScope {
     pub(crate) id: Arc<()>,
     /// The group's [`UndoGroup::joined_scopes`] when the scope began.
     pub(crate) outer_scopes: Vec<JoinedScope>,
+    /// [`crate::DocState::new_type_attrs`] when the scope began, which canceling it puts back.
+    pub(crate) new_type_attrs: Arc<serde_json::Map<String, Value>>,
     /// The active Appearance row when the scope began.
     pub(crate) appearance_item: Option<crate::cmd::appearance::ActiveItem>,
     /// Enclosing step metadata, restored when a joined scope is canceled.

@@ -762,7 +762,7 @@ fn listed(overrides: &Overrides, e: &Entry) -> bool {
 /// Repeater Geometry, which fails without a `name` or `data`, and Select Slices and Highlight
 /// Variable, which clear the choice without one). New Symbol is left out because the Symbols panel
 /// runs it through the Symbol Options dialog.
-const NEEDS_A_PARAM: [&str; 88] = [
+const NEEDS_A_PARAM: [&str; 89] = [
     "transparency.set",
     "transparency.setOpacityMask",
     "stroke.set",
@@ -845,6 +845,7 @@ const NEEDS_A_PARAM: [&str; 88] = [
     "stroke.setAdvanced",
     "symbol.new",
     "symbol.options",
+    "text.newTypeStyle",
     "text.setFormat",
     "text.setRangeStyle",
     "text.setStyle",

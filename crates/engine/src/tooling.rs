@@ -797,6 +797,7 @@ impl Session {
                 restored
             }
         });
+        let new_type_attrs = crate::cmd::newtype::in_setup(st, &st.new_type_attrs);
         let cx = ToolContext {
             doc,
             ruler_origin: doc.ruler_origin_for(view.artboard),
@@ -887,6 +888,7 @@ impl Session {
             pen_rubber_band: self.prefs.pen_rubber_band,
             curvature_rubber_band: self.prefs.curvature_rubber_band,
             placeholder_text: self.prefs.placeholder_text,
+            new_type_attrs: Some(&*new_type_attrs).filter(|attrs| !attrs.is_empty()),
             typed_lists: self.prefs.typed_lists,
             smart_guide_color: rgb(&self.prefs.smart_guide_color, vectorcraft_tools::guides::MAGENTA),
             alignment_guides: self.prefs.alignment_guides,

@@ -114,6 +114,11 @@ pub struct DocState {
     /// Bound Object act on. Panel state, not art selection: not saved, not undoable
     /// (`variable.highlight`). A name, so renaming a variable moves the highlight with it.
     pub variables_highlight: Option<String>,
+    /// The character settings chosen with no type selected, which the Type tools give the type they
+    /// make next: the attributes that differ from `[Normal Character Style]`, in the form
+    /// `charStyle.new` takes (`text.newTypeStyle`). Kept while the document is open: not saved, not
+    /// undoable.
+    pub new_type_attrs: Arc<serde_json::Map<String, Value>>,
     /// The order of the Variables panel's list: the column it is sorted by, and whether it is
     /// reversed. Panel state: not saved, not undoable (`variable.sort`).
     pub variables_sort: cmd::VariableSort,
@@ -664,6 +669,7 @@ impl DocState {
             layer_rows: vec![],
             layers_reveal: None,
             variables_highlight: None,
+            new_type_attrs: Default::default(),
             variables_sort: Default::default(),
             isolation: None,
             isolation_changes: Default::default(),
@@ -1127,6 +1133,7 @@ impl DocState {
             self.active_layer = it.active_layer;
             self.layer_rows = it.layer_rows;
             self.variables_highlight = it.variables_highlight;
+            self.new_type_attrs = it.new_type_attrs;
             self.isolation = it.isolation;
             self.isolation_changes = it.isolation_changes;
             self.revision += 1;

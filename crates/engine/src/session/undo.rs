@@ -84,6 +84,7 @@ impl Session {
                 isolation,
                 isolation_changes,
                 transform_again,
+                new_type_attrs: st.new_type_attrs.clone(),
             });
         }
     }
@@ -121,6 +122,7 @@ impl Session {
                     isolation,
                     isolation_changes,
                     transform_again,
+                    new_type_attrs: st.new_type_attrs.clone(),
                 });
             }
         }
@@ -203,9 +205,15 @@ impl Session {
     /// document with [`DocState::uid`] `only` alone when given. The groups that stay open follow the
     /// journal entries and batch steps of theirs that a cancel renumbers. A cancel restores gradient marks with their
     /// document and keeps other documents' default-paint marks only when their fill or stroke stays unchanged.
+    /// It puts back the character settings for new type also when the group has no undo step.
     fn close_undo_groups(&mut self, cancel: bool, only: Option<u64>, scope_item: Option<Option<crate::cmd::appearance::ActiveItem>>) {
         if cancel {
             cmd::repeater::last::refresh(self);
+            let canceled = self.docs.iter().filter(|st| only.is_none_or(|uid| uid == st.uid));
+            let settings: Vec<_> = canceled.filter_map(|st| Some((st.uid, st.undo_group.as_ref()?.new_type_attrs.clone()))).collect();
+            for (uid, attrs) in settings {
+                self.restore_new_type_attrs(uid, 0, &attrs);
+            }
         }
         let mut journal: Vec<(usize, Option<usize>)> = vec![];
         let mut steps: Vec<BatchSteps> = vec![];
@@ -498,6 +506,7 @@ impl Session {
         let isolation = st.isolation;
         let isolation_changes = st.isolation_changes;
         let symbol_edit_return = st.history.symbol_edit_return.clone();
+        let new_type_attrs = st.new_type_attrs.clone();
         let transform_again = RepeatBaseline::capture(st);
         let group_transform_again = st.undo_group.as_ref().map(|g| g.transform_again.clone());
         let step_selections = match &st.undo_group {
@@ -521,6 +530,7 @@ impl Session {
             uid,
             id,
             outer_scopes,
+            new_type_attrs,
             appearance_item,
             row_metadata,
             row_remaps,
@@ -650,6 +660,8 @@ impl Session {
     /// undo step that the scope's first edit recorded goes too. An Undo or Redo in the scope of a step
     /// from before the group stays when the scope recorded the group's step; the document is then put
     /// back as that Undo or Redo left it. A scope whose group has closed since, opened or joined, does nothing.
+    /// The character settings for new type ([`crate::DocState::new_type_attrs`]) have no undo step: `cancel` puts
+    /// back those the scope began with, whatever the group's step, and the journal drops their entries.
     pub fn end_undo_scope(&mut self, mut scope: UndoScope, cancel: bool) {
         let (uid, id) = (scope.uid, scope.id.clone());
         let Some(group) = self.document_mut(uid).and_then(|st| st.undo_group.as_ref()) else { return };
@@ -662,6 +674,9 @@ impl Session {
         let Some(own) = group.joined_scopes.iter().find(|j| Arc::ptr_eq(&j.id, &id)) else { return };
         let kept = own.kept.clone();
         scope.journal = own.journal;
+        if cancel {
+            self.restore_new_type_attrs(uid, scope.journal, &scope.new_type_attrs);
+        }
         self.end_joined_scope(scope, joined, kept, cancel);
         if let Some(g) = self.document_mut(uid).and_then(|st| st.undo_group.as_mut()) {
             g.joined_scopes.retain(|j| !Arc::ptr_eq(&j.id, &id));
@@ -669,6 +684,18 @@ impl Session {
                 g.moved_states = vec![];
             }
         }
+    }
+
+    /// Puts back the character settings for new type `attrs` in document `uid` and removes the entries
+    /// that only chose others, batches included, from its undo group's part of the journal, from entry
+    /// `from` on.
+    fn restore_new_type_attrs(&mut self, uid: u64, from: usize, attrs: &Arc<serde_json::Map<String, Value>>) {
+        let Some(st) = self.document_mut(uid) else { return };
+        st.new_type_attrs.clone_from(attrs);
+        let entries = st.undo_group.as_ref().map(|g| g.journal.clone()).unwrap_or_default();
+        let chose = |n: usize| n >= from && self.journal.get(n).is_some_and(|(id, p)| cmd::newtype::only_chooses(id, p));
+        let entries = entries.into_iter().filter(|&(n, _)| chose(n)).collect();
+        self.remove_undo_group_journal(entries, &[], None);
     }
 
     /// [`Session::end_undo_scope`] for a scope that joined the open undo group: `joined` is its

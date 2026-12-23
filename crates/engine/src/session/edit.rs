@@ -1313,6 +1313,7 @@ impl Session {
             st.revision += 1;
             cmd::globaledit::follow_history(st);
         }
+        let new_type_shown = std::mem::replace(&mut st.new_type_attrs, interaction.new_type_attrs.clone());
         // The journal holds the dialog's base selection, so the command replays on the one it acts on.
         let reselect = (interaction.dialog && st.selection != *interaction.selection)
             .then(|| selection_steps(&st.selection, &interaction.selection, &st.doc, st.active_layer, &st.highlighted_rows()));
@@ -1358,6 +1359,7 @@ impl Session {
             shown,
             svg_source_targets,
             state,
+            new_type_shown,
             appearance_item,
             paint,
             journaled,
@@ -1438,6 +1440,7 @@ impl Session {
             shown,
             svg_source_targets,
             state,
+            new_type_shown,
             appearance_item,
             paint,
             journaled,
@@ -1510,7 +1513,7 @@ impl Session {
             }
             None => (*it.selection).clone(),
         };
-        if Arc::ptr_eq(&st.doc, &it.doc) && st.selection == given {
+        if Arc::ptr_eq(&st.doc, &it.doc) && st.selection == given && state.show_new_type(st, new_type_shown) {
             // The journal goes back to the dialog's base selection, as the preview on show again holds it.
             let back = (journaled && active).then(|| selection_steps(&it.selection, &given, &st.doc, st.active_layer, &st.highlighted_rows()));
             if let Some((doc, selection)) = shown {
@@ -1883,6 +1886,7 @@ impl Session {
             active_layer: st.active_layer,
             layer_rows: st.layer_rows.clone(),
             variables_highlight: st.variables_highlight.clone(),
+            new_type_attrs: st.new_type_attrs.clone(),
             isolation: st.isolation,
             isolation_changes: st.isolation_changes,
             perspective_again: None,
@@ -1998,6 +2002,7 @@ impl Session {
             it.effect = None;
             it.suppress_subject = false;
             it.appearance_rows_changed = false;
+            st.new_type_attrs.clone_from(&it.new_type_attrs);
             if selection_changed {
                 st.selection.clone_from(&it.selection);
             }

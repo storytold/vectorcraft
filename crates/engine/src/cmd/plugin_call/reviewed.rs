@@ -707,6 +707,7 @@ pub(super) const ALLOWED: &[&str] = &[
     "text.insertInline",
     "text.keepFont",
     "text.missingFonts",
+    "text.newTypeStyle",
     "text.replaceFont",
     "text.reshapeArea",
     "text.reshapePath",
