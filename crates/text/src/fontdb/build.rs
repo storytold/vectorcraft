@@ -27,11 +27,7 @@ pub(super) fn instanced(face: &FontFace, variations: Vec<Variation>, id: u32) ->
 /// [`FontFace::file_stamp`] is `None`: a caller that read the bytes from `path` sets the stamp it
 /// took before reading them.
 pub(super) fn make_face(bytes: FontBytes, index: u32, spec: FaceStyle, path: Option<std::path::PathBuf>) -> Option<FontFace> {
-    let data: &[u8] = match &bytes {
-        FontBytes::Static(b) => b,
-        FontBytes::Owned(v) => v.as_slice(),
-        FontBytes::Shared(b) => b,
-    };
+    let data = bytes.as_slice();
     let f = skrifa::FontRef::from_index(data, index).ok()?;
     let FaceStyle { family, native_family, style, keys, variations, weight, italic, traits } = spec;
     let version = name(&f, &[StringId::VERSION_STRING]).unwrap_or_default();
@@ -39,7 +35,8 @@ pub(super) fn make_face(bytes: FontBytes, index: u32, spec: FaceStyle, path: Opt
     let location = if variations.is_empty() { Location::default() } else { f.axes().location(variations.iter().map(|(t, v)| (Tag::new(t), *v))) };
     let m = f.metrics(Size::unscaled(), &location);
     let a = f.attributes();
-    let hb = harfrust::FontRef::from_index(data, index).ok()?;
+    let sorted_kern = super::kern_order::for_shaping(&bytes, &f);
+    let hb = harfrust::FontRef::from_index(sorted_kern.as_ref().map_or(data, |copy| copy.data()), index).ok()?;
     let shaper = harfrust::ShaperData::new(&hb);
     let instance =
         (!variations.is_empty()).then(|| harfrust::ShaperInstance::from_variations(&hb, variations.iter().map(|(t, v)| (harfrust::Tag::new(t), *v))));
@@ -76,6 +73,7 @@ pub(super) fn make_face(bytes: FontBytes, index: u32, spec: FaceStyle, path: Opt
         shaper,
         bytes,
         index,
+        sorted_kern,
         path,
         file_stamp: None,
         plans: std::sync::Mutex::new(Vec::new()),

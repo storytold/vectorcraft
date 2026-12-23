@@ -1098,6 +1098,50 @@ fn template_sublayers_are_emptied_under_an_appearance() {
     assert_eq!((held(&out, notes), held(&out, top), held(&out, plain)), (0, 2, 2));
 }
 
+/// The template sublayer of a filled layer in the art of an opacity mask is emptied, in the mask of a
+/// path, of a group and of a clipping path. The fill of the layer that holds the masked object
+/// doesn't read it.
+#[test]
+fn template_sublayers_in_opacity_masks_are_emptied() {
+    use vectorcraft_color::{Color, Paint};
+    let square = |d: &mut Document| {
+        let path = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+        Arc::new(Node::path(d.alloc_id(), path, Appearance::default()))
+    };
+    let fill = || Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+    for masked in ["path", "group", "clipping path"] {
+        let mut d = Document::new(100.0, 100.0);
+        let mut notes = Node::layer(d.alloc_id(), "Notes", LayerColor::Preset(1));
+        if let NodeKind::Layer { template, children, .. } = &mut notes.kind {
+            *template = true;
+            children.push(square(&mut d));
+        }
+        let art = Node::group(d.alloc_id(), vec![square(&mut d), Arc::new(notes)]);
+        let mut shown = Node::clone(&square(&mut d));
+        if masked == "group" {
+            shown = Node::group(d.alloc_id(), vec![Arc::new(shown)]);
+        }
+        shown.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+        let (layer, id) = (d.layers[0].id, shown.id);
+        if masked == "clipping path" {
+            shown = Node::group(d.alloc_id(), vec![Arc::new(shown), square(&mut d)]);
+            if let NodeKind::Group { clip, .. } = &mut shown.kind {
+                *clip = true;
+            }
+        }
+        d.insert(Some(layer), 0, shown).unwrap();
+        d.node_mut(layer).unwrap().appearance = fill();
+        assert!(matches!(d.without_template_sublayers(), std::borrow::Cow::Borrowed(_)), "{masked}: nothing reads the template");
+        if let Some(mask) = &mut d.node_mut(id).unwrap().extras_mut().mask {
+            Arc::make_mut(&mut mask.art).appearance = fill();
+        }
+        let out = d.without_template_sublayers();
+        let members = out.node(id).unwrap().extras().mask.as_ref().unwrap().art.children().unwrap();
+        assert_eq!(members.len(), 2, "{masked}: the template layer keeps its place");
+        assert_eq!(members[1].children().unwrap().len(), 0, "{masked}: the mask's fill reads the template");
+    }
+}
+
 /// Template layers in the objects of a blend, envelope, repeat or Intertwine object are emptied like
 /// those in groups. [`Document::without_template_layers`] leaves them in a blend, envelope or repeat
 /// that holds other art, which their boxes help to place. The boundary of a Repeater stays as it is.
@@ -1279,6 +1323,194 @@ fn art_bounds_without_template_layers_leave_out_artless_instances_at_any_depth()
             } else {
                 assert_eq!(bounds, Some(Rect::new(0.0, 0.0, 10.0, 10.0)), "{holder}, template layer emptied: {emptied}");
             }
+        }
+    }
+}
+
+/// A symbol that places art in a repeat is measured there with its template art, and its other
+/// instances without it, whether the repeat is drawn, in a symbol that is drawn or in one that is not.
+#[test]
+fn art_bounds_without_template_layers_keep_placing_art_out_of_other_instances() {
+    for shown in ["nowhere", "in the layer", "in a shown symbol"] {
+        let mut d = Document::new(100.0, 100.0);
+        let square = |d: &mut Document, at: f64| {
+            let path = shapes::rectangle(Rect::new(at, at, at + 10.0, at + 10.0));
+            Arc::new(Node::path(d.alloc_id(), path, Appearance::default()))
+        };
+        let instance = |d: &mut Document, symbol: &str, x: f64| {
+            let xf = Affine::translate((x, 0.0));
+            Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: symbol.into(), xf }))
+        };
+        let mut notes = Node::layer(d.alloc_id(), "Notes", LayerColor::Preset(1));
+        if let NodeKind::Layer { template, children, .. } = &mut notes.kind {
+            *template = true;
+            children.push(square(&mut d, 500.0));
+        }
+        let art = Node::group(d.alloc_id(), vec![square(&mut d, 0.0), Arc::new(notes)]);
+        let kind = RepeatKind::Radial {
+            instances: 3,
+            radius: 40.0,
+            center: Point::new(100.0, 100.0),
+            reverse_overlap: false,
+            start_angle: 0.0,
+            end_angle: 360.0,
+        };
+        let source = vec![instance(&mut d, "Square", 0.0)];
+        let repeat = Arc::new(Node::new(d.alloc_id(), NodeKind::Repeat(RepeatSpec { kind, source })));
+        let holder = Node::group(d.alloc_id(), vec![repeat.clone()]);
+        for (name, art) in [("Square", art), ("Holder", holder)] {
+            d.symbols.push(Symbol { name: name.into(), art: Arc::new(art), dynamic: false });
+        }
+        let layer = d.layers[0].id;
+        let placed = match shown {
+            "nowhere" => None,
+            "in the layer" => Some(repeat),
+            _ => Some(instance(&mut d, "Holder", 0.0)),
+        };
+        if let Some(n) = &placed {
+            d.insert(Some(layer), 0, Node::clone(n)).unwrap();
+        }
+        // The repeat alone, as the picture places its copies, with the template art.
+        let repeated = d.without_template_sublayers().art_bounds();
+        let alone = instance(&mut d, "Square", 5000.0);
+        d.insert(Some(layer), 0, Node::clone(&alone)).unwrap();
+        let expected = craft_geom::union_opt(repeated, Some(Rect::new(5000.0, 0.0, 5010.0, 10.0)));
+        assert_eq!(d.art_bounds_without_template_layers(), expected, "the repeat is {shown}");
+    }
+}
+
+/// A clipping group whose content is template art draws nothing, so those bounds leave it out, also in
+/// a symbol. A clipping path that paints, also with the paint a symbol instance gives it, other
+/// content, and a fill of the layer around it keep it; a fill of no paint does not.
+#[test]
+fn art_bounds_without_template_layers_leave_out_clips_of_template_art() {
+    use vectorcraft_color::{Color, Paint};
+    let cases = ["nothing", "nothing, an unpainted fill", "a painted clipping path", "other content", "a filled layer", "an instance's paint"];
+    for keeps in cases {
+        for in_symbol in [false, true] {
+            if keeps == "an instance's paint" && !in_symbol {
+                continue;
+            }
+            let mut d = Document::new(100.0, 100.0);
+            let mut path = |at: f64| {
+                let path = shapes::rectangle(Rect::new(at, 0.0, at + 10.0, 10.0));
+                Node::path(d.alloc_id(), path, Appearance::default())
+            };
+            let (near, mut clip, held, other) = (path(0.0), path(500.0), path(500.0), path(500.0));
+            let black = || Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+            if keeps == "a painted clipping path" {
+                clip.appearance = black();
+            }
+            let mut notes = Node::layer(d.alloc_id(), "Notes", LayerColor::Preset(1));
+            if let NodeKind::Layer { template, children, .. } = &mut notes.kind {
+                *template = true;
+                children.push(Arc::new(held));
+            }
+            let mut clipped = vec![Arc::new(clip), Arc::new(notes)];
+            if keeps == "other content" {
+                clipped.push(Arc::new(other));
+            }
+            let mut group = Node::group(d.alloc_id(), clipped);
+            if let NodeKind::Group { clip, .. } = &mut group.kind {
+                *clip = true;
+            }
+            let mut around = Node::layer(d.alloc_id(), "Around", LayerColor::Preset(2));
+            if keeps == "a filled layer" {
+                around.appearance = black();
+            } else if keeps == "nothing, an unpainted fill" {
+                around.appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into();
+            }
+            around.children_mut().unwrap().push(Arc::new(group));
+            if in_symbol {
+                let art = Arc::new(Node::group(d.alloc_id(), vec![Arc::new(around)]));
+                d.symbols.push(Symbol { name: "Clip".into(), art, dynamic: true });
+                around = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Clip".into(), xf: Affine::IDENTITY });
+                if keeps == "an instance's paint" {
+                    // The clipping path of the group in the symbol's layer.
+                    let fill = Some(Paint::solid(Color::BLACK));
+                    around.extras_mut().symbol_overrides.push(SymbolOverride { path: vec![0, 0, 0], fill, ..Default::default() });
+                }
+            }
+            let layer = d.layers[0].id;
+            for n in [near, around] {
+                d.insert(Some(layer), usize::MAX, n).unwrap();
+            }
+            let right = if keeps.starts_with("nothing") { 10.0 } else { 510.0 };
+            let bounds = d.art_bounds_without_template_layers();
+            assert_eq!(bounds, Some(Rect::new(0.0, 0.0, right, 10.0)), "kept by {keeps}, in a symbol: {in_symbol}");
+        }
+    }
+}
+
+/// A symbol holds a square and two clipping groups of template art. Those bounds keep the clipping
+/// group that an instance paints for that instance alone: the group it does not paint, and both groups
+/// of an instance that paints neither, are left out, also in another symbol. An override that paints
+/// the square, or gives a clipping path no paint, keeps no group.
+#[test]
+fn art_bounds_without_template_layers_keep_a_painted_clip_for_the_instance_that_paints_it() {
+    use vectorcraft_color::{Color, Paint};
+    let black = Paint::solid(Color::BLACK);
+    let cases = [
+        ("the first clipping path", vec![1, 0], black.clone(), 510.0),
+        ("the second clipping path", vec![2, 0], black.clone(), 910.0),
+        ("the group around both", vec![], black.clone(), 910.0),
+        ("the square", vec![0], black, 10.0),
+        ("no paint for a clipping path", vec![1, 0], Paint::None, 10.0),
+    ];
+    for (paints, path, fill, right) in cases {
+        for (nested, other) in [(false, ""), (false, "plain"), (false, "first painted"), (true, ""), (true, "plain"), (true, "first painted")] {
+            let mut d = Document::new(100.0, 100.0);
+            let mut square = |at: f64| {
+                let path = shapes::rectangle(Rect::new(at, 0.0, at + 10.0, 10.0));
+                Arc::new(Node::path(d.alloc_id(), path, Appearance::default()))
+            };
+            let (near, clips) = (square(0.0), [500.0, 900.0].map(|at| (square(at), square(at))));
+            let mut art = vec![near];
+            for (clip, held) in clips {
+                let mut notes = Node::layer(d.alloc_id(), "Notes", LayerColor::Preset(1));
+                if let NodeKind::Layer { template, children, .. } = &mut notes.kind {
+                    *template = true;
+                    children.push(held);
+                }
+                let mut group = Node::group(d.alloc_id(), vec![clip, Arc::new(notes)]);
+                if let NodeKind::Group { clip, .. } = &mut group.kind {
+                    *clip = true;
+                }
+                art.push(Arc::new(group));
+            }
+            let art = Arc::new(Node::group(d.alloc_id(), art));
+            d.symbols.push(Symbol { name: "Clips".into(), art, dynamic: true });
+            let mut instance = |symbol: &str, x: f64| {
+                let xf = Affine::translate((x, 0.0));
+                Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: symbol.into(), xf })
+            };
+            let mut painting = instance("Clips", 0.0);
+            painting.extras_mut().symbol_overrides.push(SymbolOverride { path: path.clone(), fill: Some(fill.clone()), ..Default::default() });
+            let mut shown = vec![Arc::new(painting)];
+            if !other.is_empty() {
+                let mut n = instance("Clips", 5000.0);
+                if other == "first painted" {
+                    let fill = Some(Paint::solid(Color::BLACK));
+                    n.extras_mut().symbol_overrides.push(SymbolOverride { path: vec![1, 0], fill, ..Default::default() });
+                }
+                shown.push(Arc::new(n));
+            }
+            if nested {
+                let holder = Arc::new(instance("Holder", 0.0));
+                let art = Arc::new(Node::group(d.alloc_id(), std::mem::replace(&mut shown, vec![holder])));
+                d.symbols.push(Symbol { name: "Holder".into(), art, dynamic: false });
+            }
+            let layer = d.layers[0].id;
+            for n in shown {
+                d.insert(Some(layer), usize::MAX, Node::clone(&n)).unwrap();
+            }
+            let right = match other {
+                "" => right,
+                "plain" => 5010.0,
+                _ => 5510.0,
+            };
+            let bounds = d.art_bounds_without_template_layers();
+            assert_eq!(bounds, Some(Rect::new(0.0, 0.0, right, 10.0)), "painting {paints}, in a symbol: {nested}, another instance: {other:?}");
         }
     }
 }
