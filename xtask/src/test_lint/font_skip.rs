@@ -21,8 +21,8 @@ use std::cell::LazyCell;
 
 use super::reach::run_code;
 use super::{
-    File, Hit, Rule, bare_return_end, calls_at, enclosing_open, is_assert_macro, is_ident, let_binding, macro_calls, matching, nested, norm,
-    panel_dialog::called_fn, runs_with_assertion_within, skip_guard, skip_ws, split_args, statement_end, words,
+    File, Hit, Rule, bare_return_end, call_name_end, calls_at, enclosing_open, is_assert_macro, is_ident, let_binding, macro_calls, matching, nested,
+    norm, panel_dialog::called_fn, runs_with_assertion_within, skip_guard, skip_ws, split_args, statement_end, words,
 };
 
 type Span = (usize, usize);
@@ -104,7 +104,11 @@ fn looks_up(m: &[u8], scope: usize, (from, to): Span) -> bool {
 
 /// Whether the method at `at`, in the function that starts at `scope`, is called on a font database.
 fn on_font_db(m: &[u8], scope: usize, at: usize) -> bool {
-    let Some(receiver) = m[..at].trim_ascii_end().strip_suffix(b".").map(<[u8]>::trim_ascii_end) else { return false };
+    let Some(mut receiver) = m[..at].trim_ascii_end().strip_suffix(b".").map(<[u8]>::trim_ascii_end) else { return false };
+    // `(db)` and `(*db)`
+    while receiver.ends_with(b")") && enclosing_open(m, receiver.len() - 1).is_some_and(|open| groups(m, open)) {
+        receiver = m[..receiver.len() - 1].trim_ascii_end();
+    }
     // `db()` and `FontDb::global()`
     let call = receiver.ends_with(b")").then(|| enclosing_open(m, receiver.len() - 1)).flatten();
     let end = call.map_or(receiver.len(), |open| m[..open].trim_ascii_end().len());
@@ -133,12 +137,36 @@ fn on_font_db(m: &[u8], scope: usize, at: usize) -> bool {
     name == b"db" || name.ends_with(b"_db")
 }
 
+/// Whether the `(` at `open` only groups an expression, rather than holding the arguments of a
+/// function, a method or a macro.
+fn groups(m: &[u8], open: usize) -> bool {
+    let before = m[..open].trim_ascii_end();
+    // `made()(db)` calls what the first call gives. `!(db)` negates, and `made!(db)` is a macro.
+    let called = matches!(before.last(), Some(b')' | b']')) || before.strip_suffix(b"!").and_then(<[u8]>::last).is_some_and(|&c| is_ident(c));
+    m[open] == b'(' && !called && call_name_end(m, 0, open).is_none()
+}
+
 /// Whether the `let` statement `made`, without whitespace, gets its value from a function of a type
 /// (`letdb=Store::open()`), other than a pointer around a value of any type.
 fn other_type(made: &str) -> bool {
-    let value = made.split_once('=').map_or("", |(_, value)| value);
-    let mut path = value.split('(').next().unwrap_or(value).trim_start_matches(['&', '*']).rsplit("::").skip(1);
-    path.next().is_some_and(|ty| ty.starts_with(|c: char| c.is_ascii_uppercase()) && !["Arc", "Rc", "Box"].contains(&ty))
+    let (pattern, value) = made.split_once('=').unwrap_or_default();
+    // The first type in a tuple can belong to another name of the pattern.
+    let tuple = pattern.contains('(');
+    let value = value.trim_start_matches(|c| matches!(c, '&' | '*') || (c == '(' && !tuple));
+    let (path, call) = value.find('(').map_or((value, ""), |open| value.split_at(open));
+    // Another method can give a value of another type (`App::new().font_db()`).
+    const KEEP_TYPE: &[&str] = &["await", "clone", "expect", "unwrap", "unwrap_or", "unwrap_or_default", "unwrap_or_else"];
+    let after = |text: &str| matching(text.as_bytes(), 0).map_or(0, |close| close + 1);
+    let mut rest = &call[after(call)..];
+    while let Some(step) = rest.trim_start_matches([')', '?']).strip_prefix('.') {
+        let (method, args) = step.split_at(step.bytes().position(|c| !is_ident(c)).unwrap_or(step.len()));
+        if !KEEP_TYPE.contains(&method) {
+            return false;
+        }
+        rest = &args[after(args)..];
+    }
+    const ANY: &[&str] = &["Arc", "Rc", "Box", "Cow", "Default", "LazyLock", "Mutex", "OnceLock", "Option", "RefCell", "RwLock"];
+    path.rsplit("::").nth(1).is_some_and(|ty| ty.starts_with(|c: char| c.is_ascii_uppercase()) && !ANY.contains(&ty))
 }
 
 /// The one function of the file that the condition `m[from..to]` calls and that looks a font up
@@ -215,6 +243,25 @@ mod tests {
             ("let fonts = vectorcraft_text::FontDb::global();", "fonts", 1),
             ("let fonts: &FontDb = made();", "fonts", 1),
             ("let db = Arc::new(made());", "db", 1),
+            // Parentheses around the receiver.
+            ("", "(db)", 1),
+            ("", "(&*db)", 1),
+            ("", "((app.db))", 1),
+            ("", "(db())", 1),
+            ("", "(FontDb::global())", 1),
+            ("let fonts: &FontDb = made();", "(fonts)", 1),
+            ("", "(store)", 0),
+            ("let db = Store::open();", "(db)", 0),
+            ("let db = (*Store::open()).clone();", "db", 0),
+            ("let (page, db) = (Page::new(), made());", "db", 1),
+            ("let db = App::new().font_db();", "db", 1),
+            ("let db = Default::default();", "db", 1),
+            ("let db = Store::open(\"a\").expect(\"a store\");", "db", 0),
+            ("let db = Store::open().await.unwrap_or_else(|_| Store::new());", "db", 0),
+            ("let Some(db) = Store::open() else { panic!() };", "db", 0),
+            ("", "store(db)", 0),
+            ("", "stores()(db)", 0),
+            ("", "store!(db)", 0),
         ] {
             for lookup in ["has_family(&std::env::var(\"FAMILY\").unwrap())", "face(&std::env::var(\"FAMILY\").unwrap(), \"Regular\").is_some()"] {
                 assert_eq!(guarded(&format!("{made}\nif !{receiver}.{lookup} {{\n    return;\n}}")), count, "{made} {receiver}.{lookup}");

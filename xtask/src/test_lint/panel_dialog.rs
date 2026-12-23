@@ -162,6 +162,17 @@ fn closure_uses(file: &File, t: &TestFn, at: usize, to: usize) -> Vec<usize> {
     around.filter_map(|(_, sites)| sites).flatten().map(|site| file.lines.of(site)).collect()
 }
 
+/// Whether `value`, the rest of a `let` statement from its `=` and without whitespace, is one call of
+/// a fixture's constructor (`=Panel::new(second(),dialogs)`).
+fn makes_fixture(value: &str) -> bool {
+    let value = value.trim_start_matches('=');
+    let value = value.strip_prefix("&mut").unwrap_or(value);
+    let Some((path, _)) = value.split_once('(') else { return false };
+    let Some((ty, constructor)) = path.rsplit_once("::") else { return false };
+    let named = ty.bytes().all(|c| is_ident(c) || c == b':') && ty.split("::").any(|part| part == "Panel");
+    named && FIXTURES.contains(&constructor) && matching(value.as_bytes(), path.len()) == Some(value.len() - 1)
+}
+
 /// Whether the test, after it makes the fixture at `at`, hands the fixture's app on to be changed or
 /// runs a command of the interface (`ui.…`) on it, or keeps the fixture somewhere the rule cannot
 /// follow. Code that the test cannot run, such as the body of a closure it drops, does neither.
@@ -173,13 +184,14 @@ fn reopens(file: &File, t: &TestFn, at: usize) -> bool {
     let start = t.open + 1;
     let body = &m[start..t.close];
     // A `let` that makes another fixture under this name. Any other binding of the name, such as a
-    // closure's parameter or `let p: &mut Panel = &mut p;`, can stand for this fixture.
+    // closure's parameter, `let p: &mut Panel = &mut p;` or `let p = if reuse { saved } else { … };`,
+    // can stand for this fixture.
     let another = |used: usize| {
         let bound = shadow_binding(body, name, used - start).filter(|&bound| start + bound != skip_ws(m, first));
         bound.is_some_and(|bound| {
             let made = &m[start + bound..statement_end(m, start + bound)];
             let value = &made[let_pattern_end(made, 0)..];
-            made.starts_with(b"let") && norm(value).contains("Panel::") && words(value, name.as_bytes(), 0, value.len()).is_empty()
+            made.starts_with(b"let") && makes_fixture(&norm(value)) && words(value, name.as_bytes(), 0, value.len()).is_empty()
         })
     };
     name.is_empty()
@@ -296,6 +308,11 @@ mod tests {
             ("{\n    let mut p = Panel::new(second(), dialogs);\n    open_from_menu(&mut p.app());\n}", 1),
             ("{\n    let mut p = Panel::new(second(), dialogs);\n    p.app().run(\"ui.dialog\", &q);\n}", 1),
             ("{\n    let mut p = Panel::new(second(), dialogs);\n    p.frame();\n}\nopen_from_menu(&mut p.app());", 0),
+            ("{\n    let p = &mut fixtures::Panel::showing(second(), dialogs);\n    open_from_menu(&mut p.app());\n}", 1),
+            // This can be the same panel.
+            ("let saved = p;\nlet mut p = if reuse { saved } else { Panel::new(second(), dialogs) };\nopen_from_menu(&mut p.app());", 0),
+            ("let saved = p;\nlet mut p = Panel::new(second(), dialogs).or(saved);\nopen_from_menu(&mut p.app());", 0),
+            ("let saved = p;\nlet mut p = Panel::from(saved);\nopen_from_menu(&mut p.app());", 0),
             // The same panel under a binding of its own.
             ("{\n    let p = &mut p;\n    open_from_menu(&mut p.app());\n}", 0),
             ("{\n    let p: &mut Panel = &mut p;\n    open_from_menu(&mut p.app());\n}", 0),
