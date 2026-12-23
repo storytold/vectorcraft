@@ -153,6 +153,60 @@ fn a_box_expands_to_the_nine_edges_of_its_three_faces() {
     assert!(segments(&s, id) > 9);
 }
 
+/// How many paths the square of a new document with `effect` and the default stroke becomes with the
+/// preference at `on` and params `p`.
+fn paths(on: bool, p: Value) -> usize {
+    let (mut s, id) = setup(Some("threeD.rotate"));
+    s.execute("prefs.set", &json!({"key": "wireframesTraceStrokesAsLines", "value": on})).unwrap();
+    run(&mut s, p).unwrap();
+    s.doc().unwrap().doc.node(id).unwrap().children().unwrap().len()
+}
+
+/// #14001: the flat square is one path with General › Expand as Wireframes Traces Strokes as Single
+/// Lines on, and `singleLineStrokes` overrides the preference either way.
+#[test]
+fn a_stroked_plane_is_one_path_with_the_preference_or_the_param() {
+    assert!(!crate::Prefs::default().wireframes_trace_strokes_as_lines);
+    let both = paths(false, json!({}));
+    assert!(both > 1, "{both}");
+    assert_eq!(paths(true, json!({})), 1);
+    assert_eq!(paths(false, json!({"singleLineStrokes": true})), 1);
+    assert_eq!(paths(true, json!({"singleLineStrokes": false})), both);
+}
+
+/// The journal holds the value used, and a played-back step without it outlines the strokes.
+#[test]
+fn the_journal_records_what_the_strokes_gave() {
+    let (mut s, id) = setup(Some("threeD.rotate"));
+    s.execute("prefs.set", &json!({"key": "wireframesTraceStrokesAsLines", "value": true})).unwrap();
+    run(&mut s, json!({})).unwrap();
+    assert_eq!(s.journal.last().unwrap().1["singleLineStrokes"], json!(true));
+    s.execute("edit.undo", &json!({})).unwrap();
+    let was = s.set_replaying(true);
+    run(&mut s, json!({"ids": [id.0]})).unwrap();
+    s.set_replaying(was);
+    assert!(s.doc().unwrap().doc.node(id).unwrap().children().unwrap().len() > 1);
+}
+
+#[test]
+fn single_line_strokes_must_be_true_or_false() {
+    let (mut s, _) = setup(Some("threeD.rotate"));
+    let (history, before) = (undo_len(&s), s.doc().unwrap().doc.clone());
+    for (p, says) in [
+        (json!({"singleLineStrokes": "yes"}), "`singleLineStrokes` must be true or false"),
+        (json!({"singleLineStrokes": 1}), "`singleLineStrokes` must be true or false"),
+        (json!([]), "params must be an object"),
+    ] {
+        let e = run(&mut s, p.clone()).unwrap_err().to_string();
+        assert!(e.contains(says), "{p}: {e}");
+    }
+    // A batch is refused before its first step.
+    let steps = json!({"commands": [{"command": "select.none"}, {"command": "effect.expandAsWireframes", "params": {"singleLineStrokes": 1}}]});
+    let e = crate::cmd::params::check_params("command.batch", &steps).unwrap_err().to_string();
+    assert!(e.contains("`singleLineStrokes` must be true or false"), "{e}");
+    assert_eq!((undo_len(&s), &s.doc().unwrap().doc), (history, &before));
+}
+
 #[test]
 fn objects_without_a_3d_effect_are_left_and_none_at_all_is_an_error() {
     let (mut s, plain) = setup(None);
