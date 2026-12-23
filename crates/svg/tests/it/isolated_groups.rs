@@ -255,5 +255,6 @@ fn type_after_an_isolated_layer_leaves_its_sublayers() {
     let text = r#"<text y="40" font-size="60" fill="yellow">MMM</text>"#;
     let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40">{text}<g id="B" style="isolation:isolate">{CYAN}</g></svg>"#);
     let drawn = render_artboard(&import(&svg).unwrap());
+    assert!(!drawn.rgba.is_empty());
     assert!(drawn.rgba.chunks(4).all(|p| p[2] > 250), "no green where the type is");
 }
