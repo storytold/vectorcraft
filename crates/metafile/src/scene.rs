@@ -511,7 +511,8 @@ impl<'a> Scene<'a> {
     }
 
     /// A path's fills and strokes, in paint order. `off`: the path's visual box, which holds all of
-    /// them but brush art, is off the region, so only brush art is written.
+    /// them but brush art, is off the region, so only brush art is written. One
+    /// without a paint draws nothing, not even its brush art, and gives no warning.
     fn shape(&mut self, n: &Node, bp: &BezPath, rule: FillRule, off: bool) {
         if bp.elements().is_empty() {
             return;
@@ -520,7 +521,7 @@ impl<'a> Scene<'a> {
         for item in &n.appearance.items {
             let painted = self.painted;
             let blend = match item {
-                i if self.is_clear(i.opacity()) => continue,
+                i if i.paint().is_none() || self.is_clear(i.opacity()) => continue,
                 AppearanceItem::Stroke(st) if off && st.visible && st.width > 0.0 && st.width.is_finite() => {
                     self.brush_stroke(bp, st);
                     st.blend
@@ -652,7 +653,8 @@ impl<'a> Scene<'a> {
     }
 
     /// A gradient fill: an image of its colours over the shape's box, clipped to the shape,
-    /// sampled at the document's raster effects resolution. `false` (nothing written) once the
+    /// sampled at the document's raster effects resolution, with two spot inks side by side printed
+    /// over each other ([`vectorcraft_doc::inks::shown_gradient_paint`]). `false` (nothing written) once the
     /// gradients' images would pass [`MAX_GRADIENT_PIXELS`] in all; from then on every gradient is.
     fn gradient(&mut self, bp: &BezPath, rule: FillRule, g: &GradientPaint, opacity: f32, bounds: Rect) -> bool {
         let area = bp.bounding_box().intersect(self.region);
@@ -675,7 +677,8 @@ impl<'a> Scene<'a> {
             field.display_grid(area, cols, rows).flat_map(|(c, a)| [q(c[0]), q(c[1]), q(c[2]), q(a)]).collect()
         } else {
             let geom = g.resolve(bounds);
-            let (sample, spread) = (g.gradient.sampler(), g.gradient.spreader());
+            let shown = vectorcraft_doc::inks::shown_gradient_paint(self.doc, g);
+            let (sample, spread) = (shown.gradient.sampler(), g.gradient.spreader());
             let (cw, ch) = (area.width() / f64::from(cols), area.height() / f64::from(rows));
             (0..usize::from(rows) * usize::from(cols))
                 .flat_map(|i| {
