@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use vectorcraft_doc::placed_document::PlacedSwatchLinks;
 
@@ -1296,6 +1296,8 @@ pub(crate) struct LiveClipWork {
     refused: HashSet<NodeId>,
     /// Where the output shows art: everywhere without them.
     regions: Option<Vec<Rect>>,
+    /// Whether each object measured so far lies outside `regions`.
+    off: HashMap<NodeId, bool>,
 }
 
 impl Default for LiveClipWork {
@@ -1307,18 +1309,28 @@ impl Default for LiveClipWork {
 impl LiveClipWork {
     /// The work of an edit for output that shows only `regions`.
     pub(super) fn for_output(regions: Option<Vec<Rect>>) -> Self {
-        Self { shown: vectorcraft_doc::MAX_SYMBOL_NODES, hidden: vectorcraft_doc::MAX_SYMBOL_NODES, refused: HashSet::new(), regions }
+        let limit = vectorcraft_doc::MAX_SYMBOL_NODES;
+        Self { shown: limit, hidden: limit, refused: HashSet::new(), regions, off: HashMap::new() }
     }
 
-    /// Whether the clip group or clipping layer `holder` of `d`, or a group or layer around it, lies
-    /// outside the output, as [`Scratch::cannot_show`] measures it for the plan. A group that neither
-    /// clips nor has effects shows only what is in it, so it is not measured.
-    fn off_output(&self, d: &Document, holder: NodeId) -> bool {
-        self.regions.as_ref().is_some_and(|regions| {
-            let around = d.ancestry(holder).unwrap_or_default();
-            let mut measured = around.into_iter().rev().filter_map(|id| d.node(id)).filter(|n| n.clips() || effects_change_reach(n));
-            measured.any(|n| !OutlineOutput::new(regions, d, n.id).reaches(|| vectorcraft_render::painted_bounds(d, n)))
-        })
+    /// Whether the clip group or clipping layer `holder` of `d`, or an object around it, lies outside
+    /// the output, as [`Scratch::cannot_show`] measures it for the plan. A group that neither clips
+    /// nor has effects shows only what is in it, so it is not measured. In a live object, only that
+    /// object is: its copies and bent art show elsewhere than their source.
+    fn off_output(&mut self, d: &Document, holder: NodeId) -> bool {
+        let Some(regions) = &self.regions else { return false };
+        for n in d.ancestry(holder).unwrap_or_default().into_iter().filter_map(|id| d.node(id)) {
+            let live = vectorcraft_doc::live::is_live(n);
+            let off = (live || n.clips() || effects_change_reach(n))
+                && *self
+                    .off
+                    .entry(n.id)
+                    .or_insert_with(|| !OutlineOutput::new(regions, d, n.id).reaches(|| vectorcraft_render::painted_bounds(d, n)));
+            if off || live {
+                return off;
+            }
+        }
+        false
     }
 
     /// The region of live object `live` of `d` ([`live_clip_region`]), with the object. It is in the
@@ -3602,15 +3614,24 @@ mod tests {
         assert!(outline_text_in_place(&mut moved, off_page, &mut work, &|_| {}).unwrap().is_some());
         assert!(work.shown < MAX_SYMBOL_NODES && work.hidden == MAX_SYMBOL_NODES, "an effect moves it onto the page");
 
-        let mut shadowed = d.clone();
-        let holder = shadowed.ancestry(off_page).unwrap()[1];
-        let group = shadowed.remove(holder).unwrap();
-        let mut around = Node::group(shadowed.alloc_id(), vec![group]);
-        around.appearance.effects.push(Effect { id: "stylize.dropShadow".into(), params: serde_json::json!({}), visible: true });
-        shadowed.insert(Some(layer), 0, around).unwrap();
-        let mut work = LiveClipWork::for_output(Some(page.clone()));
-        assert!(outline_text_in_place(&mut shadowed, off_page, &mut work, &|_| {}).unwrap().is_some());
-        assert!(work.shown == MAX_SYMBOL_NODES && work.hidden < MAX_SYMBOL_NODES, "its shadow is off the page too");
+        // In a group whose shadow is off the page too, and as a key of a blend that reaches the page.
+        for blended in [false, true] {
+            let mut d = d.clone();
+            let holder = d.ancestry(off_page).unwrap()[1];
+            let group = d.remove(holder).unwrap();
+            let around = if blended {
+                let key = black_square(&mut d, Rect::new(0.0, 0.0, 40.0, 40.0));
+                Node::new(d.alloc_id(), NodeKind::Blend { children: vec![group, Arc::new(key)], spec: Default::default() })
+            } else {
+                let mut around = Node::group(d.alloc_id(), vec![group]);
+                around.appearance.effects.push(Effect { id: "stylize.dropShadow".into(), params: serde_json::json!({}), visible: true });
+                around
+            };
+            d.insert(Some(layer), 0, around).unwrap();
+            let mut work = LiveClipWork::for_output(Some(page.clone()));
+            assert!(outline_text_in_place(&mut d, off_page, &mut work, &|_| {}).unwrap().is_some());
+            assert_eq!([work.shown, work.hidden].map(|left| left < MAX_SYMBOL_NODES), [blended, !blended], "in a blend: {blended}");
+        }
 
         // Not enough for both.
         let mut work = LiveClipWork { shown: 2 * one - 1, ..LiveClipWork::for_output(Some(page)) };
