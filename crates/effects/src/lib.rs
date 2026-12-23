@@ -84,7 +84,7 @@ pub use clip::{
     PieceAlpha, WarpSeams, clip_has_effects, clip_members, clip_outline, clip_outline_for_output, clip_paints, expand_clipping, expanded_clip,
     geometric_clip_outline, knockout_silhouette, outline_clip_glyphs, reshaped_clip_outline, warp_pieces_translucent, warp_pieces_translucent_under,
 };
-pub use distort::transform_move;
+pub use distort::{RANDOM_SETTLED, transform_move};
 pub use drawn::{BrushArt, MAX_LOOKED_AT, art_draws};
 pub use group::{
     OutlineHook, PATHFINDER_EFFECT_PRECISION, PATHFINDER_EFFECTS, PATHFINDER_OPTION_KEYS, PATHFINDER_OPTIONS_DOC, PathfinderEffectOptions,
@@ -100,7 +100,7 @@ pub use live::{
 pub use marks::{CROP_MARKS, crop_marks_art, has_crop_marks};
 pub use params::{blend_mode_id, parse_blend_mode, takes_blend_mode};
 pub use pixel::{PIXEL_EFFECTS, PixelFx, PixelSpace};
-pub use placed::{draw_mask_art, effect_reach, place_from_file};
+pub use placed::{draw_mask_art, effect_reach, has_random, place_from_file, settle_random};
 pub use placement::pinned_gradient_item;
 pub use raster::{
     RASTERIZE, RasterFx, Rasterize, blend_mode, color_param, follow_items, has_raster_effects, item_effects_in, outset, raster_effects,

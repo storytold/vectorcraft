@@ -77,6 +77,14 @@ impl PlacedDesigns {
     }
 }
 
+impl Document {
+    /// The designs that graphs in the document, its symbols and its patterns name and the document
+    /// does not have.
+    pub fn missing_graph_designs(&self) -> BTreeSet<String> {
+        lacking(self, std::iter::empty())
+    }
+}
+
 /// Visit the name of each design that the graphs in `n` name, opacity-mask art included.
 fn designs_in<'a>(n: &'a Node, f: &mut impl FnMut(&'a str)) {
     walk_all(n, &mut |c| {

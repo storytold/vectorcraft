@@ -17119,7 +17119,10 @@ places into the same folder. That file finds them by name,
 and Package warns when one is copied under another name: the copy then shows the file of that name, or its preview.
 Saving the file in the app updates the open documents that place it. `links.embed` (the Links panel's Break Link)
 turns one into the editable copy placing without link gives, its symbols, patterns, swatches and images joining
-the document; so does `object.expand`. The strokes, effects, pattern tiles and opacity masks in the art of its symbols
+the document; so does `object.expand`. The objects get new ids, so Transform effects with Random on give other
+results after `links.embed`. `object.expand` turns Random off and keeps the results the canvas showed, except for
+effects in blends, repeats and Intertwine groups and on a fill or stroke of a symbol instance.
+The strokes, effects, pattern tiles and opacity masks in the art of its symbols
 take the size and place of the placed art. When the placement scales width and height by different amounts, stroke
 widths and the distances of effects take the mean scale, the square root of the two multiplied, so a Transform effect
 that moves art along one axis can leave it in another place than the placed file shows. A symbol whose art changes
@@ -17130,7 +17133,8 @@ file, when those extra definitions hold more objects or path anchors than a file
 and other object data counted as the anchors they take the memory of, or when the symbols are drawn in over 65,536
 turns and sizes, or in fewer when their art holds many instances (VectorCraft's own limits).
 The designs that the copy's graphs name for their columns, bars and markers join the document too, with what their art
-uses. A design that differs from the document's of that name gets a free name (`Coin 2`), and the graphs name it so. A
+uses. A design that differs from the document's of that name gets a free name (`Coin 2`), and the graphs name it so. So
+does a design whose name a graph in the document gives for a design that the document lacks. A
 graph that names a design its file does not hold keeps its marks as they are drawn, and drops the name when the document
 has a design under it.
 
@@ -23061,9 +23065,12 @@ the group, and `object.expand` expands them, except those that Expand Appearance
 group. Both fail and change nothing when an envelope with `distortAppearance` on needs the outline of a stroke
 that is too complex to outline, or when a geometry effect that the distorted content replaces can't be applied in full.
 A placed document inside the envelope becomes its file's art. When the file cannot be read, `object.envelope.expand`
-gives its preview, and `object.expand` fails and changes nothing; a file placed inside the placed one gives its preview
-with both. The images, symbols, patterns, swatches, brushes, graph designs and composite fonts that the art uses join the
-document. Where the document has a different one of the same name, the new one gets a free name (`Star 2`), and a color
+gives its preview, and `object.expand` fails and changes nothing. A file placed inside the placed one gives its art with
+both, or its preview when it cannot be read. Transform effects with Random on in that art keep the results the canvas
+showed, with Random off, except for effects in blends, repeats and Intertwine groups and on a fill or stroke of a symbol
+instance. The images, symbols, patterns, swatches, brushes, graph designs and composite fonts that the art uses join the
+document. Where the document has a different one of the same name, the new one gets a free name (`Star 2`), as does a
+design whose name a graph in the document gives for a design that the document lacks. A color
 linked to a swatch that the document defines differently keeps its color without the link. Both commands fail and change nothing when
 these resources can't join the document, when placed documents in the envelope contain each other or are placed in one
 another more than 8 files deep (`object.expand` counts from the files inside the placed one), or when more than 256

@@ -110,7 +110,7 @@ pub fn has_expandable(s: &Session) -> bool {
 
 /// Every placed document in `roots` of `d` (at any depth) replaced by an editable copy of the art it
 /// shows, keeping its id and place; the resources the art uses join `d` (a name `d` uses for
-/// something else gets a free variant).
+/// something else gets a free variant). Random effects stay as the canvas shows them.
 fn expand_placed_under(d: &mut Document, roots: &[NodeId]) -> Result<()> {
     let mut ids = vec![];
     for n in roots.iter().filter_map(|r| d.node(*r)) {
@@ -120,7 +120,7 @@ fn expand_placed_under(d: &mut Document, roots: &[NodeId]) -> Result<()> {
             }
         });
     }
-    ids.into_iter().try_for_each(|id| super::place::document::expand(d, id, C))
+    ids.into_iter().try_for_each(|id| super::place::document::expand(d, id, true, C))
 }
 
 /// Expand Gradient To.

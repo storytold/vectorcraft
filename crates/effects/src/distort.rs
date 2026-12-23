@@ -154,7 +154,7 @@ pub fn transform_move(p: &Value) -> Option<(Vec2, usize)> {
     // Transform Patterns moves the patterns along; with Transform Objects off, Scale Strokes &
     // Effects still scales the strokes by the map the geometry doesn't take.
     let o = TransformOptions::of(p);
-    let plain = !flag(p, "random", false) && !o.patterns && (o.objects || !o.strokes);
+    let plain = !is_random(p) && !o.patterns && (o.objects || !o.strokes);
     (plain && [a, b, c, d] == [1.0, 0.0, 0.0, 1.0]).then_some((Vec2::new(x, y), copies))
 }
 
@@ -292,7 +292,7 @@ pub(crate) fn transform_map(b: Rect, p: &Value, seed: u64) -> (Affine, usize) {
 pub(crate) fn transform_affine(b: Rect, p: &Value, seed: u64) -> Affine {
     let random = flag(p, "random", false);
     // The share (0..1) of value `k` applied.
-    let share = |k: u64| if random { (noise(seed, k, 0, 0) + 1.0) / 2.0 } else { 1.0 };
+    let share = |k: u64| if random { random_share(seed, k) } else { 1.0 };
     let scale = |key: &str, k: u64| 1.0 + (num(p, key, 100.0).clamp(-MAX_SCALE, MAX_SCALE) / 100.0 - 1.0) * share(k);
     let reflect = |key: &str| if flag(p, key, false) { -1.0 } else { 1.0 };
     let o = craft_geom::reference_point(b, num(p, "reference", 4.0).clamp(0.0, 8.0) as usize).to_vec2();
@@ -316,6 +316,48 @@ pub(crate) const MOVE_MAP: &str = "moveMap";
 /// The parameter of a Transform effect in placed art whose horizontal and vertical scales have
 /// changed places: with Random on, their shares do too.
 pub(crate) const SCALE_SHARES_SWAPPED: &str = "scaleSharesSwapped";
+
+/// The parameter of a Transform effect whose values are the ones that Random took
+/// ([`settle_random`]). Raster effects and placements treat it as one with Random on
+/// ([`is_random`]), so that the art looks as it did, until the effect is edited.
+pub const RANDOM_SETTLED: &str = "randomSettled";
+
+/// Whether the Transform effect with params `p` moves at random, or did when its values were
+/// settled ([`RANDOM_SETTLED`]).
+pub(crate) fn is_random(p: &Value) -> bool {
+    flag(p, "random", false) || flag(p, RANDOM_SETTLED, false)
+}
+
+/// The share (0..1) that Random takes of value `k` of a Transform effect for `seed`.
+fn random_share(seed: u64, k: u64) -> f64 {
+    (noise(seed, k, 0, 0) + 1.0) / 2.0
+}
+
+/// Gives the Transform effect with params `p` the values that Random takes for `seed`, with Random
+/// off and [`RANDOM_SETTLED`] on: [`transform_affine`] of it is the same, whatever the seed. Without
+/// Random `p` stays.
+pub(crate) fn settle_random(p: &mut Value, seed: u64) {
+    if !flag(p, "random", false) {
+        return;
+    }
+    let m = move_values(p);
+    let (h, v) = if flag(p, SCALE_SHARES_SWAPPED, false) { (1, 0) } else { (0, 1) };
+    let scale = |key: &str, k: u64| 100.0 + (num(p, key, 100.0).clamp(-MAX_SCALE, MAX_SCALE) - 100.0) * random_share(seed, k);
+    let settled = [
+        ("scaleH", scale("scaleH", h)),
+        ("scaleV", scale("scaleV", v)),
+        ("moveH", m.x * random_share(seed, 2)),
+        ("moveV", m.y * random_share(seed, 3)),
+        ("rotate", num(p, "rotate", 0.0) * random_share(seed, 4)),
+    ];
+    for (key, value) in settled {
+        if p.get(key).is_some() {
+            p[key] = value.into();
+        }
+    }
+    p["random"] = false.into();
+    p[RANDOM_SETTLED] = true.into();
+}
 
 /// The move of the Transform effect with params `p`, within the largest it takes, before its
 /// [`MOVE_MAP`].

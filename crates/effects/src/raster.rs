@@ -718,7 +718,7 @@ pub(crate) fn transform_step(e: &Effect) -> Option<Affine> {
         return Some(Affine::IDENTITY);
     }
     let (map, copies) = crate::distort::transform_map(Rect::ZERO, &p, 0);
-    (copies == 0 && !flag(&p, "random", false)).then(|| map.with_translation(Vec2::ZERO))
+    (copies == 0 && !crate::distort::is_random(&p)).then(|| map.with_translation(Vec2::ZERO))
 }
 
 /// The Transform effects of `effects` that move the image of its last visible Rasterize effect
@@ -742,7 +742,7 @@ pub fn rasterize_stage(effects: &[Effect]) -> Option<Vec<usize>> {
         if !flag(&p, "objects", true) {
             continue;
         }
-        if flag(&p, "random", false) {
+        if crate::distort::is_random(&p) {
             return None;
         }
         let (map, copies) = crate::distort::transform_map(Rect::ZERO, &p, 0);

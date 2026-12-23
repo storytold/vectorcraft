@@ -4233,7 +4233,7 @@ fn embed(s: &mut Session, p: &Value) -> Result<Value> {
                         im.link = None;
                     }
                 }
-                documents.iter().try_for_each(|id| super::place::document::expand(d, *id, C))
+                documents.iter().try_for_each(|id| super::place::document::expand(d, *id, false, C))
             })
         })?;
     }

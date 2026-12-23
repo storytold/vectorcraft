@@ -1145,6 +1145,10 @@ fn set_params_on(s: &mut Session, p: &Value, index: usize, targets: &[EffectTarg
                             m.insert(vectorcraft_render::effects::addons::halftone::ink_keys(ink).1, json!(true));
                         }
                     }
+                    // A Transform effect edited has values of its own, no longer the ones Random took.
+                    if !new.is_empty() {
+                        m.remove(effects::RANDOM_SETTLED);
+                    }
                     m.extend(new);
                 }
             }

@@ -3167,6 +3167,69 @@ fn expanding_an_envelope_brings_in_the_resources_of_a_placed_document() {
     assert_eq!((doc.symbols.len(), doc.swatch("Plate")), (1, None), "one undo step");
 }
 
+/// Expand Envelope and Expand leave the art of a placed file in an envelope where Transform effects
+/// with Random on put it on the canvas, on an object of the file and in the art of a symbol: the
+/// shares come from the ids in the file, also when an object beside the placed one has the same id.
+#[test]
+fn expanding_a_placed_document_keeps_the_results_of_random_effects() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Folder::new("placed-random-effects");
+    let left = |s: &Session| {
+        let shown = picture(s);
+        (0..400).find(|x| near(picture_at(&shown, *x, 150), RED)).unwrap()
+    };
+    for in_symbol in [false, true] {
+        let mut art = rect(502, 0.0, 10.0, look(RED));
+        let params = json!({"moveH": 80, "random": true});
+        art.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+        let mut d = Document::new(100.0, 50.0);
+        if in_symbol {
+            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Bar".into(), art: Arc::new(art) });
+            art = Node::new(NodeId(503), NodeKind::SymbolInstance { symbol: "Bar".into(), xf: craft_geom::Affine::IDENTITY });
+        }
+        d.insert(Some(d.layers[0].id), 0, art).unwrap();
+        d.raise_next_id(1000);
+        let src = dir.file(if in_symbol { "symbol.vectorcraft" } else { "path.vectorcraft" });
+        write(&src, &vectorcraft_format::save_file(&d));
+        for (command, distort) in ["object.envelope.expand", "object.expand"].into_iter().flat_map(|command| [(command, false), (command, true)]) {
+            let mut s = session();
+            let id = place(&mut s, &src);
+            let host = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            host.raise_next_id(1000);
+            let beside = Node::path(NodeId(502), shapes::rectangle(Rect::new(110.0, 110.0, 120.0, 120.0)), look(BLUE));
+            host.insert(Some(host.layers[0].id), usize::MAX, beside).unwrap();
+            s.execute("select.set", &json!({"ids": [id.0, 502]})).unwrap();
+            s.execute("object.envelope.makeWithMesh", &json!({"rows": 1, "cols": 1})).unwrap();
+            s.execute("object.envelope.options", &json!({"distortAppearance": distort})).unwrap();
+            let before = left(&s);
+            s.execute(command, &json!({})).unwrap();
+            assert!(!s.doc().unwrap().doc.has_placed());
+            let after = left(&s);
+            assert!(before.abs_diff(after) <= 1, "{command}, in a symbol {in_symbol}, distort {distort}: from {before} to {after}");
+        }
+    }
+}
+
+/// New values for a Transform effect whose random results an expansion kept make it a plain one, and
+/// hiding it does not.
+#[test]
+fn an_edited_transform_effect_no_longer_keeps_random_results() {
+    let mut s = session();
+    let mut art = rect(502, 0.0, 10.0, look(RED));
+    let params = json!({"moveH": 25, "random": false, "randomSettled": true});
+    art.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+    let host = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    host.raise_next_id(1000);
+    host.insert(Some(host.layers[0].id), usize::MAX, art).unwrap();
+    for (edit, kept) in [(json!({"visible": false}), true), (json!({"params": {"rotate": 90}}), false)] {
+        let mut p = json!({"ids": [502], "index": 0, "item": null});
+        p.as_object_mut().unwrap().extend(edit.as_object().unwrap().clone());
+        s.execute("effect.setParams", &p).unwrap();
+        let effect = &s.doc().unwrap().doc.node(NodeId(502)).unwrap().appearance.effects[0];
+        assert_eq!((effect.params["moveH"].as_f64(), effect.params.get("randomSettled").is_some()), (Some(25.0), kept), "{edit}");
+    }
+}
+
 /// A rectangle from `x0` to `x1`, 50 pt high.
 fn rect(id: u64, x0: f64, x1: f64, look: Appearance) -> Node {
     Node::path(NodeId(id), shapes::rectangle(Rect::new(x0, 0.0, x1, 50.0)), look)
