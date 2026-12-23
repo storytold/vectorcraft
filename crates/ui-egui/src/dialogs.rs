@@ -239,6 +239,8 @@ mod tests_plugin_generate;
 #[cfg(test)]
 mod tests_plugin_import;
 #[cfg(test)]
+mod tests_plugin_tool;
+#[cfg(test)]
 mod tests_raster_formats;
 #[cfg(test)]
 mod tests_raster_supplied_options;

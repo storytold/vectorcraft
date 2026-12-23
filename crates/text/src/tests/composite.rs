@@ -471,6 +471,19 @@ fn composite_fonts_resolve_to_their_base_and_list_first() {
     assert_eq!((face.family.as_str(), how), ("Source Sans 3", FontMatch::Exact));
     assert!(db.has_family("Zeta Mixed"));
     assert_eq!(db.menu_family_list().first().map(String::as_str), Some("Zeta Mixed"));
+    // While a guard lends other fonts, the menus list those instead, and an empty loan lists none.
+    let starts = |names: &[&str]| {
+        let menu = db.menu_family_list();
+        assert_eq!(menu[..names.len()], *names);
+        assert!(!menu[names.len()..].iter().any(|f| f.ends_with(" Mixed")), "{menu:?}");
+    };
+    {
+        let _lent = db.lend_document_composite_fonts(&[mixed("Omega Mixed"), mixed("Alpha Mixed")]);
+        starts(&["Alpha Mixed", "Omega Mixed"]);
+        let _none = db.lend_document_composite_fonts(&[]);
+        starts(&[]);
+    }
+    starts(&["Zeta Mixed"]);
     // Registering the same definition again changes nothing.
     let generation = db.generation();
     db.set_composite_font(&mixed("Zeta Mixed"));
