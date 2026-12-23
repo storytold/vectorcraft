@@ -237,6 +237,34 @@ fn an_artboard_shows_its_background_color_live() {
     assert!(app.run("ui.colorPicker", json!({"artboard": 9})).is_err());
 }
 
+/// Deleting an artboard before the one the picker opened for moves its number: the picker keeps coloring its own
+/// artboard. When that one is deleted too, OK colors none.
+#[test]
+fn an_artboard_picker_keeps_its_artboard_when_the_numbers_change() {
+    let (mut app, ctx) = app();
+    app.run("artboard.new", json!({})).unwrap();
+    app.run("artboard.new", json!({})).unwrap();
+    let own = app.session.doc().unwrap().doc.artboards[1].id;
+    let colored = |app: &VectorcraftApp| -> Vec<(u32, String)> {
+        app.session.doc().unwrap().doc.artboards.iter().filter_map(|board| Some((board.id, board.color?.to_hex()))).collect()
+    };
+    app.run("ui.colorPicker", json!({"artboard": 1})).unwrap();
+    set_hex(&mut app, &ctx, "#ff0000");
+    app.run("artboard.delete", json!({"indices": [0]})).unwrap();
+    set_hex(&mut app, &ctx, "#00ff00");
+    assert_eq!(colored(&app), [(own, "#00ff00".to_owned())], "the preview after the deletion");
+    ok(&mut app, &ctx);
+    assert_eq!(colored(&app), [(own, "#00ff00".to_owned())], "OK");
+
+    app.run("ui.colorPicker", json!({"artboard": 0})).unwrap();
+    set_hex(&mut app, &ctx, "#0000ff");
+    app.run("artboard.delete", json!({"indices": [0]})).unwrap();
+    ok(&mut app, &ctx);
+    assert_eq!(colored(&app), [], "the artboard is gone");
+    assert_eq!(app.session.doc().unwrap().doc.artboards.len(), 1);
+    assert_eq!(app.ui.status, "This artboard was removed.");
+}
+
 #[test]
 fn the_artboard_picker_previews_only_in_its_opening_document() {
     let (mut app, ctx) = two_documents_with_artboards();
