@@ -30,9 +30,11 @@ pub(super) struct MultiMask {
 
 /// What a copy of `mask` holds: its objects and those of their opacity masks, the points of paths and of type's frames and
 /// paths, and type's characters, runs, paragraph styles and tab stops. The story of linked type is laid out again through
-/// its `areas` frames in every copy: its characters count once for each.
+/// its `areas` frames in every copy: its characters count once for each. So does the opacity mask that its frames share,
+/// whose art is read once.
 fn copy_weight(mask: &Node, areas: usize) -> usize {
     let mut weight = 0usize;
+    let mut masks: std::collections::HashMap<*const Node, usize> = Default::default();
     mask.walk(&mut |n| {
         let own = match &n.kind {
             NodeKind::Path { path, .. } => path.anchor_count(),
@@ -47,7 +49,7 @@ fn copy_weight(mask: &Node, areas: usize) -> usize {
             }
             _ => 0,
         };
-        let masked = n.extras().mask.as_ref().map_or(0, |m| copy_weight(&m.art, 1));
+        let masked = n.extras().mask.as_ref().map_or(0, |m| *masks.entry(Arc::as_ptr(&m.art)).or_insert_with(|| copy_weight(&m.art, 1)));
         weight = weight.saturating_add(1).saturating_add(own).saturating_add(masked);
     });
     weight
@@ -274,5 +276,30 @@ impl Reader<'_> {
         }
         self.after_object = false;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use craft_geom::PathData;
+    use vectorcraft_doc::OpacityMask;
+
+    /// Opacity mask art that the objects of a mask share counts for each of them, as art of their own does: each copy of
+    /// the mask holds it once for each.
+    #[test]
+    fn shared_opacity_mask_art_counts_for_each_object() {
+        let leaf = |id| Node::path(NodeId(id), PathData::default(), Default::default());
+        let group =
+            |children: Vec<Node>| Node::new(NodeId(9), NodeKind::Group { children: children.into_iter().map(Arc::new).collect(), clip: false });
+        let masked = |id, mask: &OpacityMask| {
+            let mut n = leaf(id);
+            n.extras_mut().mask = Some(Box::new(mask.clone()));
+            n
+        };
+        let mask = || OpacityMask::new(group(vec![leaf(3), leaf(4)]), true);
+        let shared = mask();
+        assert_eq!(copy_weight(&group(vec![masked(1, &shared), masked(2, &shared)]), 1), 9);
+        assert_eq!(copy_weight(&group(vec![masked(1, &mask()), masked(2, &mask())]), 1), 9);
     }
 }

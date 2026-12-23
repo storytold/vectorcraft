@@ -316,19 +316,18 @@ impl<'a> Reader<'a> {
         // with one path for their common area only when the replacement and surviving art fit. Refuse paths with
         // paint other than one fill they all share, effects, unsupported or inconclusive geometry, and output that is
         // still too deep.
-        let deepest =
-            rest.iter().map(|(i, n)| level(*i, n) + depth(n)).chain(clip.iter().enumerate().map(|(k, (_, n))| k + depth(n))).max().unwrap_or(0);
+        let deepest_level = deepest(rest.iter().map(|(i, n)| (level(*i, n), n)).chain(clip.iter().enumerate().map(|(k, (_, n))| (k, n))));
         // Recovery replaces every compound clip with a path and keeps only the first clip's
         // opacity mask. Its discarded members do not contribute to the output depth.
         let replacement_depth = clip.first().and_then(|(_, n)| n.extras().mask.as_ref()).map_or(1, |m| 1 + depth(&m.art));
         // Clipping paths that share one fill keep the first path whole, painted, beside a group that holds a path of
         // their common area and the art.
-        let rest_depth = rest.iter().map(|(_, n)| depth(n)).max().unwrap_or(0);
+        let rest_depth = deepest(rest.iter().map(|(_, n)| (0, n)));
         let output_depth = match clip.first() {
             Some((_, first)) if !first.appearance.items.is_empty() => depth(first).max(1 + rest_depth.max(1)),
             _ => replacement_depth.max(rest_depth),
         };
-        if at + deepest > MAX_DEPTH || at + deepest > vectorcraft_doc::MAX_DEPTH {
+        if at + deepest_level > MAX_DEPTH || at + deepest_level > vectorcraft_doc::MAX_DEPTH {
             let fits = at + output_depth <= vectorcraft_doc::MAX_DEPTH;
             let kept = (!self.linked_clips.is_empty()).then(|| (clip.clone(), rest.clone()));
             if let Some(one) = fits.then(|| self.clip_intersection(clip, rest)).flatten() {
@@ -380,8 +379,8 @@ impl<'a> Reader<'a> {
         let others: Vec<usize> = clips.iter().copied().filter(|&i| thread_of(i).is_none()).collect();
         // A group adds a level over its frames. The levels that other clipping paths add are checked where they nest
         // ([`Self::clip_first`]).
-        let deepest = kids.iter().filter(|n| self.linked_clips.contains_key(&n.id)).map(depth).max().unwrap_or(0);
-        if at + 1 + deepest > vectorcraft_doc::MAX_DEPTH {
+        let frames_depth = deepest(kids.iter().filter(|n| self.linked_clips.contains_key(&n.id)).map(|n| (0, n)));
+        if at + 1 + frames_depth > vectorcraft_doc::MAX_DEPTH {
             self.warn(MASK_NOT_CLIPPED);
             return (kids, others);
         }
@@ -1515,13 +1514,25 @@ pub(super) fn close(bp: &mut BezPath) {
 
 /// How many levels of nodes `n` holds, itself included, its opacity masks' art included.
 pub(super) fn depth(n: &Node) -> usize {
+    deepest([(0, n)])
+}
+
+/// How many levels `nodes` go down to, each with the levels over it: the most levels over a node and in it ([`depth`]).
+/// The frames of a linked text object share one opacity mask's art, which is read once and not for every frame.
+fn deepest<'a>(nodes: impl IntoIterator<Item = (usize, &'a Node)>) -> usize {
     let mut deepest = 0;
-    let mut todo = vec![(n, 1)];
+    let mut todo: Vec<(&Node, usize)> = nodes.into_iter().map(|(over, n)| (n, over + 1)).collect();
+    // The level that each opacity mask's art was read at.
+    let mut masks: HashMap<*const Node, usize> = HashMap::new();
     while let Some((n, d)) = todo.pop() {
         deepest = deepest.max(d);
         todo.extend(n.children().into_iter().flatten().map(|c| (c.as_ref(), d + 1)));
         if let Some(m) = n.extras().mask.as_ref() {
-            todo.push((m.art.as_ref(), d + 1));
+            let read_at = masks.entry(Arc::as_ptr(&m.art)).or_default();
+            if *read_at < d + 1 {
+                *read_at = d + 1;
+                todo.push((m.art.as_ref(), d + 1));
+            }
         }
     }
     deepest
@@ -1594,6 +1605,24 @@ mod tests {
         assert_eq!(out.iter().map(members).collect::<Vec<_>>(), [vec![11, 12], vec![1], vec![2], vec![21, 22], vec![3], vec![4], vec![31, 32]]);
         assert_eq!(clips, [2, 0, 3, 6]);
         assert!(reader.warnings.is_empty(), "{:?}", reader.warnings);
+    }
+
+    /// Opacity mask art that several objects share counts at the deepest of them, in either order.
+    #[test]
+    fn shared_mask_art_counts_at_its_deepest_object() {
+        let group =
+            |id, children: Vec<Node>| Node::new(NodeId(id), NodeKind::Group { children: children.into_iter().map(Arc::new).collect(), clip: false });
+        let leaf = |id| Node::path(NodeId(id), PathData::default(), Default::default());
+        let mut masked = leaf(1);
+        // The mask's art holds two levels.
+        masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(group(2, vec![leaf(3)]), true)));
+        assert_eq!(depth(&masked), 3);
+        let deeper = group(4, vec![masked.clone()]);
+        for nodes in [[&masked, &deeper], [&deeper, &masked]] {
+            assert_eq!(deepest(nodes.map(|n| (0, n))), 4);
+        }
+        assert_eq!(deepest([(5, &masked), (0, &deeper)]), 8);
+        assert_eq!(deepest([]), 0);
     }
 
     #[test]
