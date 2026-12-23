@@ -789,19 +789,21 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
     if n.is_ruler_guide() || !(needs_bake(n) || placed_symbol_in(n, false)) || vectorcraft_doc::cancel::is_cancelled() {
         return None;
     }
+    // A distorted Repeater is charged once, whichever of its effects is baked first below.
+    let unwritten_repeater = is_distorted_repeater(n) && UNWRITTEN.with(|c| c.get());
+    if is_distorted_repeater(n) && !IN_REPEATER.with(|c| c.get()) && !unwritten_repeater {
+        return charged_to_repeaters(|| bake_object(d, n));
+    }
     // A clipping path clips by the frames of its placed documents, not by their art. An object that
     // only holds members to bake stays as it is, so that a live object is evaluated after them. A
     // blend is evaluated first, since its steps lie between placed documents, not between a baked
-    // frame and a placed document.
+    // frame and a placed document. A distorted Repeater that the export leaves out stays live.
     if baking_clipping_path()
+        && !unwritten_repeater
         && (needs_own_bake(n) || matches!(n.kind, NodeKind::Blend { .. }))
         && let Some(framed) = n.with_placed_frames(Some(&crate::clip::glyph_runs))
     {
         return Some(bake_object(d, &framed).unwrap_or(framed));
-    }
-    // A distorted Repeater is charged once, whichever of its effects is baked first below.
-    if is_distorted_repeater(n) && !IN_REPEATER.with(|c| c.get()) && !UNWRITTEN.with(|c| c.get()) {
-        return charged_to_repeaters(|| bake_object(d, n));
     }
     if n.type_path_shape().is_some_and(|shape| needs_bake(&shape))
         && let Some(group) = n.separate_type_path()

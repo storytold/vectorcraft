@@ -2117,6 +2117,29 @@ fn distorted_repeaters_with_effects_of_their_own_share_the_allowance() {
     }
 }
 
+/// The distorted Repeaters of placed documents in a clipping path share the objects that a bake lets
+/// them generate too: with room for one of them, the second stays live.
+#[test]
+fn distorted_repeaters_of_clipping_placed_documents_share_the_allowance() {
+    let repeater = |id: u64| {
+        let mut n = distorted_repeater(id);
+        let NodeKind::Repeat(spec) = &mut n.kind else { panic!("a Repeater") };
+        spec.source[0] = Arc::new(placed_with_small_art(id + 1, 0.0));
+        n
+    };
+    let d = doc_with(clipping_to(Node::group(NodeId(703), vec![Arc::new(repeater(900)), Arc::new(repeater(910))])));
+    let budget = RepeaterBudget::enter();
+    let before = REPEATER_LEFT.with(std::cell::Cell::get).unwrap();
+    assert!(with_clipping_path(true, || bake_object(&mut d.clone(), &repeater(900))).is_some());
+    let cost = before - REPEATER_LEFT.with(std::cell::Cell::get).unwrap();
+    assert!(cost > 0, "the frames of the copies are charged");
+    REPEATER_LEFT.with(|c| c.set(Some(cost)));
+    let out = bake(&d, None).unwrap();
+    let live = [900, 910].map(|id| matches!(out.node(NodeId(id)).unwrap().kind, NodeKind::Repeat(_)));
+    assert_eq!(live, [false, true]);
+    drop(budget);
+}
+
 /// `n` in an envelope, with or without Distort Pattern Fills.
 fn envelope(n: Node, distort_pattern_fills: bool) -> Node {
     Node::new(

@@ -93,8 +93,8 @@ impl Hooks<'_> {
 
     /// The hooks for art that is part of a clipping path evaluated apart from its container, when
     /// `clipping` is set: type gives only its glyph outlines, clip groups only their region, strokes
-    /// and pattern fills stay paint, and symbol instances stay. The linked opacity masks that bend
-    /// with that art are evaluated as painted art.
+    /// and pattern fills stay paint, symbol instances stay, and placed documents give their frames. The
+    /// linked opacity masks that bend with that art are evaluated as painted art.
     pub fn in_clipping_path(self, clipping: bool) -> Self {
         if clipping { self.with_clipping(|_| true).keeping_paint() } else { self }
     }
