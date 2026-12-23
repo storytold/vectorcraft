@@ -146,14 +146,14 @@ fn a_story_range_names_the_members_it_does_not_have_yet() {
         "var r = app.activeDocument.textFrames[0].story.textRange;\
          try { r.characterAttributes; } catch (e) { vc.log(String(e.message)); }\
          try { r.size = 20; } catch (e) { vc.log(String(e.message)); }\
-         try { app.activeDocument.textFrames[0].story.lines; } catch (e) { vc.log(String(e.message)); }",
+         try { app.activeDocument.textFrames[0].story.textSelection; } catch (e) { vc.log(String(e.message)); }",
     );
     assert_eq!(
         out,
         vec![
             json!("TextRange.characterAttributes is not available yet"),
             json!("TextRange.size is not available yet"),
-            json!("Story.lines is not available yet")
+            json!("Story.textSelection is not available yet")
         ]
     );
     let message = failure(

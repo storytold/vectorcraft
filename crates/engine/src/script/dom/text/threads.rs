@@ -37,8 +37,8 @@ use super::super::{
     handle_of, id_of, id_parts, in_compound, item_of, item_ref, method, named, num, property, returns, text, typed, whole, with_doc,
 };
 use super::{
-    ATTRS, Index, Log, Part, STALE_RANGE, frame_ids, from_script, part_spans, range_ref, read_only, text_of, this_frame, to_script, touched,
-    usize_of, whole_span,
+    ATTRS, Index, Log, PARTS, Part, STALE_RANGE, frame_ids, from_script, lists, range_ref, read_only, refuse_protected, text_of, this_frame,
+    to_script, touched, usize_of, whole_span,
 };
 use crate::cmd::threads::story_of;
 use crate::{DocState, Document, NodeId};
@@ -66,7 +66,7 @@ fn frames_of(st: &DocState, id: NodeId) -> Vec<NodeId> {
 }
 
 /// The frames of the story `id` is a frame of, charged to the run.
-fn charged_frames(h: &Host, st: &DocState, id: NodeId) -> std::result::Result<Vec<NodeId>, HostError> {
+pub(super) fn charged_frames(h: &Host, st: &DocState, id: NodeId) -> std::result::Result<Vec<NodeId>, HostError> {
     h.charge_call(st.doc.text_threads.len() as u64)?;
     let frames = frames_of(st, id);
     h.charge_call(frames.len() as u64)?;
@@ -201,7 +201,7 @@ pub(super) fn thread_new(h: &Host, base: Item, id: NodeId, postfix: bool) -> std
 
 // ---- Story ----
 
-fn story_ref(h: &Host, item: Item) -> Data {
+pub(super) fn story_ref(h: &Host, item: Item) -> Data {
     let [high, low] = id_parts(item.id);
     host_ref("Story", &[float(h.run), float(item.doc.uid), high, low])
 }
@@ -251,7 +251,7 @@ fn story_length(h: &Host, a: &[Data]) -> Answer {
 
 /// A range or a collection of the whole story, as `frame_class` for a story of one frame and
 /// `story_class` for a longer one.
-fn story_whole(h: &Host, a: &[Data], frame_class: &str, story_class: &str) -> Answer {
+pub(super) fn story_whole(h: &Host, a: &[Data], frame_class: &str, story_class: &str) -> Answer {
     let story = this_story(h, a)?;
     if let Some(frame) = single(h, story)? {
         let (_, r) = whole_span(h, frame)?;
@@ -343,22 +343,29 @@ fn observe(h: &Host, st: &DocState, anchor: NodeId) -> std::result::Result<(Rc<I
 /// A range of a story: the frame the story was read from, its span in UTF-16 units and the
 /// generation it was made at.
 #[derive(Clone, Copy)]
-struct StorySpan {
-    story: Item,
-    start: usize,
-    end: usize,
-    stamp: u64,
+pub(super) struct StorySpan {
+    pub(super) story: Item,
+    pub(super) start: usize,
+    pub(super) end: usize,
+    pub(super) stamp: u64,
 }
 
-const STORY_PARTS: [(&str, Part); 3] = [("StoryCharacters", Part::Characters), ("StoryWords", Part::Words), ("StoryParagraphs", Part::Paragraphs)];
+const STORY_PARTS: [(&str, Part); 6] = [
+    ("StoryCharacters", Part::Characters),
+    ("StoryWords", Part::Words),
+    ("StoryParagraphs", Part::Paragraphs),
+    ("StoryLines", Part::Lines),
+    ("StoryInsertionPoints", Part::InsertionPoints),
+    ("StoryTextRanges", Part::TextRanges),
+];
 
-fn span_ref(h: &Host, story: Item, s: usize, e: usize, stamp: u64, class: &str) -> Data {
+pub(super) fn span_ref(h: &Host, story: Item, s: usize, e: usize, stamp: u64, class: &str) -> Data {
     let [high, low] = id_parts(story.id);
     host_ref(class, &[float(h.run), float(story.doc.uid), high, low, float(s as u64), float(e as u64), float(stamp)])
 }
 
 /// The story span `d` names, when it is an object of one of `classes`.
-fn span_of(h: &Host, d: &Data, classes: &[&str]) -> std::result::Result<StorySpan, HostError> {
+pub(super) fn span_of(h: &Host, d: &Data, classes: &[&str]) -> std::result::Result<StorySpan, HostError> {
     let handle = classes.iter().find_map(|c| handle_of(d, c));
     let Some(&[run, uid, high, low, s, e, stamp]) = handle.as_deref() else {
         return Err(HostError::Type(format!("this is not a {}", classes.first().copied().unwrap_or("TextRange"))));
@@ -373,7 +380,7 @@ fn this_span(h: &Host, a: &[Data]) -> std::result::Result<StorySpan, HostError> 
 }
 
 /// The span and index of `r` now.
-fn resolve(h: &Host, r: StorySpan) -> std::result::Result<(Rc<Index>, usize, usize, u64), HostError> {
+pub(super) fn resolve(h: &Host, r: StorySpan) -> std::result::Result<(Rc<Index>, usize, usize, u64), HostError> {
     with_doc(h, r.story.doc, |_, st| {
         let (index, stamp) = observe(h, st, r.story.id)?;
         let logs = h.dom.text.stories.logs.borrow();
@@ -456,8 +463,10 @@ fn record(h: &Host, story: Item, before: &Index, at: usize, removed: usize, inse
 
 /// Replaces bytes `a..b` of the story's text with `insert`, a frame at a time from the end, with
 /// `text.editRange`: the frames before the one an edit changes keep their text, so `a` stays in
-/// place while the frames after it flow again.
+/// place while the frames after it flow again. Throws `Cannot edit`, with nothing changed, when a
+/// frame that holds some of the text is protected as for an edit of its own text.
 fn replace(h: &Host, story: Item, a: usize, mut b: usize, insert: &str) -> std::result::Result<(), HostError> {
+    let mut checked = false;
     loop {
         let spans: Vec<(NodeId, usize, usize)> = with_doc(h, story.doc, |_, st| {
             if text_of(st, story.id).is_none() {
@@ -477,6 +486,12 @@ fn replace(h: &Host, story: Item, a: usize, mut b: usize, insert: &str) -> std::
         let target =
             if b > a { spans.iter().find(|(_, x, y)| *x < b && b <= *y) } else { spans.iter().find(|(_, x, y)| *x < a && a <= *y).or(spans.first()) };
         let Some(&(f, x, _)) = target else { return Err(HostError::Error(STALE_RANGE.into())) };
+        if !checked {
+            for &(id, _, _) in spans.iter().filter(|&&(id, x, y)| id == f || (x < y && x < b && a < y)) {
+                refuse_protected(h, Item { doc: story.doc, id }, "TextFrame")?;
+            }
+            checked = true;
+        }
         let item = Item { doc: story.doc, id: f };
         if x <= a {
             edit_item(h, item, "text.editRange", &json!({"id": f.0, "start": a - x, "end": b - x, "insert": insert}))?;
@@ -542,7 +557,7 @@ fn span_paragraph_length(h: &Host, a: &[Data]) -> Answer {
     Ok(num(float(p as u64)))
 }
 
-fn span_part(h: &Host, a: &[Data], class: &str) -> Answer {
+pub(super) fn span_part(h: &Host, a: &[Data], class: &str) -> Answer {
     let r = this_span(h, a)?;
     let (_, s, e, stamp) = resolve(h, r)?;
     Ok(span_ref(h, r.story, s, e, stamp, class))
@@ -566,14 +581,10 @@ fn this_part(h: &Host, a: &[Data]) -> std::result::Result<(StorySpan, Part), Hos
     Ok((span_of(h, arg(a, 0), &STORY_PARTS.map(|(c, _)| c))?, part))
 }
 
-fn part_typename(h: &Host, a: &[Data]) -> Answer {
+pub(super) fn part_typename(h: &Host, a: &[Data]) -> Answer {
     let (r, part) = this_part(h, a)?;
     resolve(h, r)?;
-    Ok(text(match part {
-        Part::Characters => "Characters",
-        Part::Words => "Words",
-        Part::Paragraphs => "Paragraphs",
-    }))
+    Ok(text(PARTS.iter().find(|(_, p)| *p == part).map_or("Characters", |(c, _)| c)))
 }
 
 fn span_typename(h: &Host, a: &[Data]) -> Answer {
@@ -586,30 +597,44 @@ fn story_typename(h: &Host, a: &[Data]) -> Answer {
     Ok(text("Story"))
 }
 
-fn part_length(h: &Host, a: &[Data]) -> Answer {
+pub(super) fn part_length(h: &Host, a: &[Data]) -> Answer {
     let (r, part) = this_part(h, a)?;
     let (index, s, e, _) = resolve(h, r)?;
-    Ok(num(float(part_spans(&index, part, s, e).0.len() as u64)))
+    let (items, _) = lists::items(&index, part, s, e, || lists::story_lines(h, r, &index))?;
+    Ok(num(float(items.len() as u64)))
 }
 
-fn part_parent(h: &Host, a: &[Data]) -> Answer {
+pub(super) fn part_parent(h: &Host, a: &[Data]) -> Answer {
     let (r, _) = this_part(h, a)?;
     let (_, s, e, stamp) = resolve(h, r)?;
     Ok(span_ref(h, r.story, s, e, stamp, "StoryRange"))
 }
 
-fn part_at(h: &Host, a: &[Data]) -> Answer {
+pub(super) fn part_at(h: &Host, a: &[Data]) -> Answer {
     let (r, part) = this_part(h, a)?;
     let Data::Number(n) = arg(a, 1) else { return Ok(Data::Undefined) };
     let Some(i) = usize_of(*n) else { return Ok(Data::Undefined) };
     let (index, s, e, stamp) = resolve(h, r)?;
-    let (items, spans) = part_spans(&index, part, s, e);
+    let (items, list) = lists::items(&index, part, s, e, || lists::story_lines(h, r, &index))?;
     let Some(k) = items.start.checked_add(i).filter(|k| *k < items.end) else { return Ok(Data::Undefined) };
-    let span = match spans {
-        None => index.char_span(k),
-        Some(list) => list.get(k).copied(),
-    };
-    Ok(span.map_or(Data::Undefined, |(x, y)| span_ref(h, r.story, x, y, stamp, "StoryRange")))
+    let class = if part == Part::InsertionPoints { "StoryInsertionPoint" } else { "StoryRange" };
+    Ok(list.span(&index, k).map_or(Data::Undefined, |(x, y)| span_ref(h, r.story, x, y, stamp, class)))
+}
+
+/// `index(itemKey)`.
+pub(super) fn part_index(h: &Host, a: &[Data]) -> Answer {
+    lists::by_key(h, a, part_at)
+}
+
+/// `removeAll()`: deletes the text of every item.
+pub(super) fn part_remove_all(h: &Host, a: &[Data]) -> Answer {
+    let (r, part) = this_part(h, a)?;
+    let (index, s, e, stamp) = resolve(h, r)?;
+    let (items, list) = lists::items(&index, part, s, e, || lists::story_lines(h, r, &index))?;
+    match lists::removed(&index, &items, &list) {
+        Some((start, end)) => write_contents(h, StorySpan { start, end, stamp, ..r }, &text("")),
+        None => Ok(Data::Undefined),
+    }
 }
 
 // ---- Stories ----
@@ -756,7 +781,8 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
         ("words", get(l, story_words), collection("*")),
         ("paragraphs", get(l, story_paragraphs), collection("*")),
     ]);
-    story.extend(["lines", "insertionPoints", "textRanges", "textSelection"].into_iter().map(|m| story_later(l, m)));
+    story.extend(lists::story_members(l));
+    story.push(story_later(l, "textSelection"));
     let mut range = named(vec![
         ("typename", get(l, span_typename), typed("string")),
         ("parent", get(l, span_story), typed("Story")),
@@ -772,11 +798,9 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
         ("getParagraphLength", method(l, span_paragraph_length), returns("number", &[])),
         ("remove", method(l, span_remove), returns("undefined", &[])),
     ]);
+    range.extend(lists::span_members(l));
     range.extend(
         [
-            "lines",
-            "insertionPoints",
-            "textRanges",
             "characterAttributes",
             "paragraphAttributes",
             "kerning",
@@ -796,24 +820,24 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
         .chain(ATTRS.iter().map(|(n, _)| *n))
         .map(|m| range_later(l, m)),
     );
-    let part = |name: &'static str| {
-        class(
-            name,
-            None,
-            named(vec![
-                ("typename", get(l, part_typename), typed("string")),
-                ("length", get(l, part_length), typed("number")),
-                ("parent", get(l, part_parent), typed("StoryRange")),
-            ]),
-            Some(function(l, part_at)),
-        )
+    let part = |name: &'static str, remove_all: bool| {
+        let mut members = named(vec![
+            ("typename", get(l, part_typename), typed("string")),
+            ("length", get(l, part_length), typed("number")),
+            ("parent", get(l, part_parent), typed("StoryRange")),
+            ("index", method(l, part_index), returns("StoryRange", &[("itemKey", "*")])),
+        ]);
+        if remove_all {
+            members.extend(named(vec![("removeAll", method(l, part_remove_all), returns("undefined", &[]))]));
+        }
+        class(name, None, members, Some(function(l, part_at)))
     };
     vec![
         class("Story", None, story, None),
         class("StoryRange", None, range, None),
-        part("StoryCharacters"),
-        part("StoryWords"),
-        part("StoryParagraphs"),
+        part("StoryCharacters", true),
+        part("StoryWords", false),
+        part("StoryParagraphs", true),
         class(
             "Stories",
             None,
