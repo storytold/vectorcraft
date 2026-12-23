@@ -17427,12 +17427,14 @@ A Word 97-2003 document (a compound file named `.doc`, or one that holds a `Word
 `.doc` is placed as RTF) is placed the same way and keeps the same formatting, taken from the style sheet's default
 font, the paragraph style and the character style (and the styles each is based on) and direct formatting. Its main
 text is read; table cells are separated by tabs and each row is a paragraph, and a field places as its result. Hidden
-and deleted text, field instructions, pictures and embedded objects, headers, footers, notes, comments and text boxes
-are left out, and `warnings` names each kind of content left out or changed once (pictures and objects, fields,
-tracked changes, tables, and the other stories the document has); a field with no result is left out with its own
-warning. A document last saved with fast save places as it was last saved, with the formatting its piece table gives the
+and deleted text, field instructions, floating pictures and shapes, shapes drawn in the text, headers, footers, notes,
+comments and text boxes are left out, and `warnings` names each kind of content left out or changed once (floating
+pictures and shapes, fields, tracked changes, tables, and the other stories the document has); a field with no result is
+left out with its own warning. An inline picture, and the picture an embedded object shows, is an inline graphic as in a
+`.docx` document, with the same rules, limits and warnings; the stream that holds the document's pictures counts towards
+their 2 GB or 512 MB too. A picture both linked and embedded is placed from its embedded copy. A document last saved with fast save places as it was last saved, with the formatting its piece table gives the
 changed text. Documents saved by Word 6.0 or Word 95 and encrypted or password-protected documents
-are refused, and so are a stream larger than 64 MiB, a document with more than 4 MiB of text, 100,000 pieces,
+are refused, and so are a stream of text or formatting larger than 64 MiB, a document with more than 4 MiB of text, 100,000 pieces,
 16,384 pages of properties, 100,000 runs of character or of paragraph properties, 16 MiB of properties in its styles,
 property runs and piece table (a piece's paragraph properties count once for each paragraph they change, and properties
 that depend on the text's own formatting once for each run), or 100,000 paragraphs (hidden and deleted ones and those in field instructions counted) or runs of

@@ -29,7 +29,8 @@
 //!   styles and direct formatting give ([`docx`]), its pictures as inline graphics in the text
 //!   ([`pictures`]).
 //! - A Word 97-2003 document (`.doc`) becomes area type the same way, its main text read from its
-//!   compound file, with a warning for each kind of content left out ([`doc`]).
+//!   compound file with its inline pictures, and a warning for each kind of content left out
+//!   ([`doc`]).
 //! - A VectorCraft document placed from a file with Link (the default) becomes a placed document:
 //!   one locked object showing the artboard `page`, linked to the file and read again when it
 //!   changes ([`document`]); without Link, an editable copy of its art.
