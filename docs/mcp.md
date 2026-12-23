@@ -25111,6 +25111,7 @@ The tool (`smartPen`), option `next`: `"straight"` (default) or `"curved"`, the 
 - Drawing: a click adds the next anchor with a straight segment into it (the previous anchor's handle on it retracted)
   or a curved one (the previous anchor gets a handle if it has none: in line with its other handle, or, after a straight
   segment, along it, so the curve leaves tangent). A drag makes a smooth anchor; Alt breaks the outgoing handle off,
+  Cmd/Ctrl pressed during the drag changes its length alone (the incoming handle stays, and the two stay in line),
   Shift keeps it to 45° steps, Space moves the anchor. Tab switches the segment into the anchor being placed, or the
   last segment drawn, between straight and curved. A rubber band shows the next segment. A press on the first anchor
   closes the path; on an end of another open path it joins the two (`path.join`); with no path being drawn, a click on
