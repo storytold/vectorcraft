@@ -569,6 +569,12 @@ fn copies_of_a_line_with_an_arrowhead_each_have_it() {
     // Without arrowheads, or with no end to put one on, one path paints the copies alike.
     assert!(!has_transform_art(&line(None, false)));
     assert!(!has_transform_art(&line(Some(Arrowhead::Triangle), true)));
+    // The start arrowhead goes on the first subpath, which is closed here.
+    let mut mixed = line(None, true);
+    let NodeKind::Path { path, .. } = &mut mixed.kind else { panic!("a path") };
+    path.subpaths.push(SubPath::polyline(&[Point::new(0.0, 20.0), Point::new(100.0, 20.0)], false));
+    mixed.appearance.stroke_mut().unwrap().start_arrow = Some(Arrowhead::Triangle);
+    assert!(!has_transform_art(&mixed));
     let mut brushed = n;
     brushed.appearance.stroke_mut().unwrap().brush = Some("Charcoal".into());
     assert!(!has_transform_art(&brushed), "brush art has no arrowheads");

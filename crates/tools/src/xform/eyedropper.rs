@@ -477,7 +477,7 @@ fn path_paint_sample(s: &mut Sampler, levels: &mut [Option<Document>], n: &Node,
             || n.appearance.items.iter().any(|item| item.visible() && vectorcraft_effects::has_geometry(item.effects())))
     {
         s.spend(n.count())?;
-        if let Some(mut art) = path_paint_art(n) {
+        if let Some(mut art) = path_paint_art(s.doc, n) {
             s.spend(art.count())?;
             // Apply object opacity once after composing its paints.
             art.opacity = 1.0;
@@ -533,8 +533,18 @@ fn path_paint_sample(s: &mut Sampler, levels: &mut [Option<Document>], n: &Node,
 
 /// Geometry for sampling, with one path per paint in appearance order. The hit-test
 /// preview groups plain paints together, which can move them below effected paints.
-fn path_paint_art(n: &Node) -> Option<Node> {
+/// A path whose Transform effect makes art of separate objects gives that art, as the canvas
+/// draws it: each copy has its own arrowheads, and its paints lie under those of the copy above.
+fn path_paint_art(doc: &Document, n: &Node) -> Option<Node> {
     use vectorcraft_effects::{GeomContext, apply_geometry_with};
+    if vectorcraft_effects::has_transform_art(n)
+        && let Some(mut art) = vectorcraft_effects::reshape(Some(doc), n, None)
+    {
+        paints_alone(&mut art);
+        // The hit on the object already took these into account.
+        (art.locked, art.blend) = (false, Default::default());
+        return Some(art);
+    }
     let (path, rule) = match &n.kind {
         NodeKind::Path { path, rule, .. } => (path.clone(), *rule),
         NodeKind::Compound { children, rule } => {
@@ -561,6 +571,23 @@ fn path_paint_art(n: &Node) -> Option<Node> {
         pieces.push(Arc::new(piece));
     }
     Some(Node::group(n.id, pieces))
+}
+
+/// Leave only the paints of `n` and the objects in it, and the geometry effects of their fills
+/// and strokes: samples take no color from shadows and other raster effects, nor from masks.
+fn paints_alone(n: &mut Node) {
+    n.appearance.effects.clear();
+    for item in &mut n.appearance.items {
+        item.effects_mut().retain(|e| vectorcraft_effects::is_geometry(&e.id));
+    }
+    if n.extras().mask.is_some() {
+        n.extras_mut().mask = None;
+    }
+    if matches!(n.kind, NodeKind::Group { .. }) {
+        for c in n.children_mut().into_iter().flatten() {
+            paints_alone(Arc::make_mut(c));
+        }
+    }
 }
 
 /// Source-over composition in document inks for CMYK, or display RGB otherwise.
@@ -3234,6 +3261,36 @@ mod tests {
         d.node_mut(id).unwrap().appearance.fill_mut().unwrap().visible = false;
         let at = |x: f64| sample_color_at(&cx(&d, &s, &p), Point::new(x, 155.0)).map(|c| c.to_hex());
         assert_eq!(at(125.0), Some("#0000ff".to_string()));
+    }
+
+    /// Each copy that a Transform effect makes of a line has an arrowhead to sample, and the
+    /// object's opacity counts once where copies overlap.
+    #[test]
+    fn the_arrowheads_of_translucent_copies_are_sampled() {
+        use craft_geom::{PathData, SubPath};
+        use vectorcraft_doc::{Appearance, Arrowhead, Effect};
+        vectorcraft_doc::hit::set_drawn_art(vectorcraft_effects::preview::drawn_art);
+        for step in [20.0, 6.0] {
+            // A blue 4 pt line from (110, 110) to (150, 110) and three copies of it below one
+            // another, over the red square (100, 100)–(200, 200).
+            let (mut d, below) = doc_with_rect();
+            d.node_mut(below).unwrap().appearance = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0).into();
+            let line = PathData::single(SubPath::polyline(&[Point::new(110.0, 110.0), Point::new(150.0, 110.0)], false));
+            let id = d.alloc_id();
+            let mut n = Node::path(id, line, Appearance::basic(Paint::None, Paint::solid(Color::rgb(0.0, 0.0, 1.0)), 4.0));
+            n.opacity = 0.5;
+            n.appearance.stroke_mut().unwrap().end_arrow = Some(Arrowhead::Triangle);
+            n.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveV": step, "copies": 3}), visible: true });
+            d.insert(Some(d.layers[0].id), usize::MAX, n).unwrap();
+            let (selection, paint) = (Selection::default(), paint());
+            let at = |x: f64, y: f64| sample_color_at(&cx(&d, &selection, &paint), Point::new(x, y)).unwrap().to_rgb();
+            for copy in 0..4 {
+                // On the head, beside the line.
+                let got = at(145.0, 114.5 + step * f64::from(copy));
+                assert!((got[0] - 0.5).abs() < 0.01 && got[1] < 0.01 && (got[2] - 0.5).abs() < 0.01, "step {step}, copy {copy}: {got:?}");
+            }
+            assert_eq!(at(180.0, 114.5), [1.0, 0.0, 0.0], "beside the copies");
+        }
     }
 
     #[test]

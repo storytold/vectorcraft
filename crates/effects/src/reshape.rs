@@ -62,26 +62,30 @@ pub fn has_gradient_copies(n: &Node) -> bool {
 /// an object of its own below the one before ([`copy_leaf`]), as Expand Appearance makes it
 /// (#5920, #6316).
 pub(crate) fn has_layered_copies(n: &Node) -> bool {
-    leaf_geometry(n).is_some_and(|(path, rule)| paints_copies_apart(&n.appearance, &path, rule)) && has_transform_copies(n)
+    has_transform_copies(n) && leaf_geometry(n).is_some_and(|(path, rule)| paints_copies_apart(&n.appearance, &path, rule))
 }
 
 /// Do the fills and strokes `a` of `path` with fill rule `rule` paint a Transform effect's copies
 /// differently when the copies are one path than when each is an object of its own? They do
 /// unless they paint once, in full and in Normal mode, with a stroke without arrowheads or a
-/// nonzero fill: then the one path paints what the copies paint together. A fill and a stroke paint each copy's stroke
-/// under the fills of the copies above it, a second fill or stroke likewise, the even-odd rule
-/// leaves holes where copies overlap, and a partly transparent or blended fill or stroke paints
-/// overlapping copies twice (#5920). Arrowheads go on the start and the end of a whole path, so
-/// one path of every copy has them on its first and last copy only.
+/// nonzero fill: then the one path paints what the copies paint together. A fill and a stroke
+/// paint each copy's stroke under the fills of the copies above it, a second fill or stroke
+/// likewise, the even-odd rule leaves holes where copies overlap, and a partly transparent or
+/// blended fill or stroke paints overlapping copies twice (#5920). Arrowheads
+/// go on the start and the end of a whole path, so one path of every copy has them on its first and
+/// last copy only.
 fn paints_copies_apart(a: &Appearance, path: &PathData, rule: FillRule) -> bool {
     let mut painting = a.items.iter().filter(|i| crate::paints(i));
     let (Some(one), None) = (painting.next(), painting.next()) else {
         // None paints (nothing to draw either way), or several do.
         return a.items.iter().any(crate::paints);
     };
-    // A closed path has no ends for arrowheads, and brush art is drawn without them.
-    let arrows =
-        |s: &StrokeLayer| (s.start_arrow.is_some() || s.end_arrow.is_some()) && s.brush.is_none() && path.subpaths.iter().any(|sp| !sp.closed);
+    // The path has an end that takes one of the stroke's arrowheads. Brush art is drawn without them.
+    let arrows = |s: &StrokeLayer| {
+        (s.start_arrow.is_some() || s.end_arrow.is_some())
+            && s.brush.is_none()
+            && !vectorcraft_doc::arrow::stroke_pieces(&path.to_bezpath(), s).heads.is_empty()
+    };
     one.opacity() < 1.0
         || one.blend() != Default::default()
         || match one {
