@@ -22,6 +22,7 @@ use std::sync::{Arc, Weak};
 use craft_geom::{Affine, BezPath, Point, Vec2};
 use vectorcraft_doc::live::{GradientMesh, MeshQuad};
 use vectorcraft_doc::placed_document::ReadDocument;
+use vectorcraft_doc::swatches::{node_paints, override_paints};
 use vectorcraft_doc::{Node, NodeKind, SymbolBoxes};
 use vello_cpu::RenderContext;
 use vello_cpu::peniko;
@@ -185,10 +186,10 @@ struct Shown {
 }
 
 /// Hash into `h` what the evaluation of `n` reads from the document and from placed files: the
-/// tilings ([`crate::pattern::hash_tiling`]) of the patterns in the fills and strokes of its
-/// objects and of type's characters, the address of the art of each symbol that an instance or an
-/// inline graphic of type shows with its 9-slice guides and natural size, and the address of
-/// the read of each placed file that [`vectorcraft_doc::PlacedDocument::art_in`] shows (none before
+/// tilings ([`crate::pattern::hash_tiling`]) of the patterns in the paints of its objects
+/// ([`node_paints`]) and in those dynamic symbol instances keep ([`override_paints`]), the address
+/// of the art of each symbol that an instance or an inline graphic of type shows with its 9-slice
+/// guides and natural size, and the address of the read of each placed file that [`vectorcraft_doc::PlacedDocument::art_in`] shows (none before
 /// the file is read), the mounted reads of its nested files, its brush scope, and whether that art is the crossed box
 /// ([`vectorcraft_doc::placed_document::Crossed`]), and the address of the document's pixels for each image whose
 /// own fills or strokes follow them ([`crate::effects::follows_image_pixels`]). It walks `n` and
@@ -208,8 +209,7 @@ fn hash_resources<'a>(symbols: &SymbolBoxes<'a>, n: &'a Node, shown: &mut Shown,
                 NodeKind::Text(t) => t.runs.as_slice(),
                 _ => &[],
             };
-            let paints = c.appearance.items.iter().map(|i| i.paint()).chain(runs.iter().flat_map(|r| [&r.style.fill, &r.style.stroke]));
-            for paint in paints {
+            for paint in node_paints(c).chain(override_paints(c)) {
                 if let vectorcraft_color::Paint::Pattern { pattern, .. } = paint
                     && let Some(def) = doc.pattern(pattern)
                     && first_seen(&mut shown.seen, std::ptr::from_ref(def) as usize)
@@ -625,8 +625,9 @@ impl Renderer {
         let enclosing = std::mem::replace(&mut self.knockout, knockout);
         if !f.opts.outline && (opacity < 1.0 || blend != vectorcraft_color::BlendMode::Normal || a.isolate || knockout) {
             let blends = self.blends_through(a);
-            let bounds = if blends { self.frame_bounds_of(f, a) } else { None };
-            let comp = crate::group::Composite { blend, opacity, isolated: a.isolate, blends, bounds, ..Default::default() };
+            let editor_marks = f.editor_probe.is_some() && !f.neutral_editor_marks && crate::proof::raster_can_hold_editor_marks(f, a);
+            let bounds = if blends || editor_marks { self.frame_bounds_of(f, a) } else { None };
+            let comp = crate::group::Composite { blend, editor_marks, opacity, isolated: a.isolate, blends, bounds, ..Default::default() };
             self.group(ctx, f, comp, &mut |r, c, fr| r.draw_live_body(c, fr, a, true));
         } else {
             self.draw_live_body(ctx, f, a, true);

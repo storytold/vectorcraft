@@ -19,8 +19,8 @@ use egui::{Rect, Stroke, pos2};
 use serde_json::{Map, Value};
 
 use super::effect_params::{EffectCx, FILM_GRAIN_FIELDS, GLASS, SHADES, choices, generic, glass_textures, texturizer_textures};
-use super::form;
 use super::transform_each::{self, ScaleLink};
+use super::{duotone, effect_adjust, form};
 
 /// A translated label; the literal stays visible to the string catalog.
 macro_rules! lbl {
@@ -66,11 +66,14 @@ pub(super) fn is_relative(fields: &DialogFields) -> bool {
     fields.text("relative").is_none_or(|id| id == "true")
 }
 
+/// The key of the row that holds Transform's Scale, Move and Rotate groups.
+const TRANSFORM_ROW: &str = "transform";
+
 /// Transform: Transform Each's rows, the options, Copies, the reflections and the reference point.
 pub(super) fn transform(cx: &EffectCx, _fields: &DialogFields) -> Vec<Param> {
     let lengths = cx.lengths;
     vec![
-        Param::custom("transform", lbl!("Transform"), move |ui, fields, _| {
+        Param::custom(TRANSFORM_ROW, lbl!("Transform"), move |ui, fields, _| {
             transform_each::rows(ui, fields, lengths, ScaleLink::None, transform_each::STANDARD_MOVE_LIMIT)
         })
         .companions(["scaleH", "scaleV", "moveH", "moveV", "rotate"])
@@ -302,9 +305,30 @@ fn blur_pattern(cx: &ContentPainterCx, rect: Rect, center: [f64; 2], zoom: bool)
     }
 }
 
+/// The key of Radial Blur's Blur Center row.
+const BLUR_CENTER_ROW: &str = "__blurCenter";
+
+/// The labels of the fields beside the Blur Center box.
+fn blur_center_labels() -> [&'static str; 2] {
+    [tl!("Horizontal"), tl!("Vertical")]
+}
+
+/// The labels of the settings in the custom row `key`, in the current language, where one row holds more than its own
+/// label names: the sides and angle of Transform, the fields of Radial Blur's Blur Center, the tones of Duotone and the
+/// graph and points of a curve.
+pub(super) fn labels_inside(key: &str) -> Option<Vec<String>> {
+    match key {
+        effect_adjust::CURVE_ROW | duotone::TONE => Some(effect_adjust::curve_labels().map(str::to_owned).to_vec()),
+        TRANSFORM_ROW => Some(transform_each::setting_labels()),
+        duotone::TONES_ROW => Some(duotone::tone_labels().map(str::to_owned).to_vec()),
+        BLUR_CENTER_ROW => Some(std::iter::once(tl!("Blur Center")).chain(blur_center_labels()).map(str::to_owned).collect()),
+        _ => None,
+    }
+}
+
 /// Radial Blur: Amount, Blur Method and Quality, then the Blur Center box with its Horizontal and Vertical fields.
 pub(super) fn radial_blur(cx: &EffectCx, fields: &DialogFields) -> Vec<Param> {
-    let center = Param::custom("__blurCenter", lbl!("Blur Center"), |ui, fields, _| {
+    let center = Param::custom(BLUR_CENTER_ROW, lbl!("Blur Center"), |ui, fields, _| {
         let c = [fields.number("centerX").unwrap_or(0.5).clamp(0.0, 1.0), fields.number("centerY").unwrap_or(0.5).clamp(0.0, 1.0)];
         let zoom = fields.text("method").is_some_and(|m| m.eq_ignore_ascii_case("zoom"));
         let mut next = c;
@@ -322,7 +346,7 @@ pub(super) fn radial_blur(cx: &EffectCx, fields: &DialogFields) -> Vec<Param> {
                 next = [x, y];
             }
             Stack::new().show(ui, |ui, _| {
-                for (axis, label) in [lbl!("Horizontal"), lbl!("Vertical")].into_iter().enumerate() {
+                for (axis, label) in blur_center_labels().into_iter().enumerate() {
                     let shown = NumberField::new(label, Bind::given(Some(c[axis] * 100.0)))
                         .unit("%")
                         .range(0.0..=100.0)

@@ -1,0 +1,1 @@
+With the Select by Path tool active and nothing selected, the Properties panel's Tool Options section shows an Ignore Fill Areas checkbox. Clicking it sets the option that the Control bar and Select by Path Tool Options also set, and the setting is saved with the preferences.

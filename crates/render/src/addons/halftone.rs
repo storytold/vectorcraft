@@ -14,6 +14,7 @@ use vectorcraft_effects::addons::halftone::{Halftone, Samples, art_outline, dot_
 
 use crate::effects::stroke::{note_lobe_fallback, trim_key, with_lobe_fallback};
 use crate::live::Found;
+use crate::pattern::{nesting_grays, note_nesting_gray, serves_depth, tile_depth};
 use crate::{RenderOptions, Renderer, region_pixels};
 
 /// How many halftone arts are kept, the most recently used first.
@@ -22,7 +23,9 @@ const KEPT: usize = 8;
 /// A halftone art kept: the object it was made for, what that read from the document, whether its
 /// 3D effects were sampled at Low quality ([`RenderOptions::three_d_draft`]), and the art (`None`:
 /// the object draws as it is), with the trimming key and whether sampling reported a stroke lobe fallback.
-type Kept = (Node, Found, bool, Option<Node>, u64, bool);
+/// Art sampled around the gray of a pattern nested too deep also has the number of pattern tiles it
+/// was sampled inside ([`crate::pattern::serves_depth`]).
+type Kept = (Node, Found, bool, Option<Node>, u64, bool, Option<u32>);
 
 static CACHE: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
 
@@ -79,26 +82,32 @@ pub(crate) fn drafted_art(doc: &Document, n: &Node, draft: bool) -> Option<Node>
     let found = Renderer::new().live_found(&doc.symbol_boxes(), &Arc::new(n.clone()));
     let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
     let trim = trim_key();
-    if let Some(at) = cache.iter().position(|(node, was, drafted, _, key, _)| was.0 == found.0 && *drafted == draft && *key == trim && node == n) {
+    let depth = tile_depth();
+    if let Some(at) = cache.iter().position(|(node, was, drafted, _, key, _, nested_at)| {
+        was.0 == found.0 && *drafted == draft && *key == trim && serves_depth(*nested_at, depth) && node == n
+    }) {
         let kept = cache.remove(at);
         let art = kept.3.clone();
         if kept.5 {
             note_lobe_fallback();
         }
+        note_nesting_gray(kept.6.is_some());
         cache.insert(0, kept);
         return art;
     }
     // Sampling draws other objects that may have the effect: not under the lock.
     drop(cache);
     let stills = crate::pattern::stills_in_draft();
+    let grays = nesting_grays();
     let (art, fallback) = with_lobe_fallback(|| make(doc, n, &ht, draft));
     // Dots sampled around a pattern tile kept at stored quality, or grey, are not what later
     // drafts sample: they are not kept.
     if crate::pattern::stills_in_draft() != stills {
         return art;
     }
+    let nested_at = (nesting_grays() != grays).then_some(depth);
     let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-    cache.insert(0, (n.clone(), found, draft, art.clone(), trim, fallback));
+    cache.insert(0, (n.clone(), found, draft, art.clone(), trim, fallback, nested_at));
     cache.truncate(KEPT);
     art
 }

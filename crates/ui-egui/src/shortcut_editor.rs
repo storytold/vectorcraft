@@ -189,6 +189,7 @@ fn build_snapshot(revision: u64, lang: &'static str) -> Arc<Snapshot> {
     let mut entries: Vec<Entry> = head
         .iter()
         .cloned()
+        .chain(vectorcraft_tools::catalog::plugin_tools().into_iter().map(tool_entry))
         .chain(effects.iter().map(|e| Entry {
             key: format!("effect:{}", e.effect),
             label: e.label.clone(),
@@ -257,21 +258,17 @@ pub fn entries() -> Arc<[Entry]> {
     snapshot().entries.clone()
 }
 
-/// The entries no plug-in changes: (tools, commands and panels; UI commands). The Effect menu's
-/// items, Object › Plug-ins' filters and the plug-in commands go between them.
+/// The entry of tool `t`.
+fn tool_entry(t: &vectorcraft_tools::ToolInfo) -> Entry {
+    Entry { key: format!("tool:{}", t.id), label: t.label.to_string(), group: "Tools".into(), is_tool: true, shows_key: false, english: None }
+}
+
+/// The entries no plug-in changes: (tools, commands and panels; UI commands). The plug-ins' tools,
+/// the Effect menu's items, Object › Plug-ins' filters and the plug-in commands go between them.
 fn fixed_entries() -> &'static (Vec<Entry>, Vec<Entry>) {
     static E: OnceLock<(Vec<Entry>, Vec<Entry>)> = OnceLock::new();
     E.get_or_init(|| {
-        let mut v: Vec<Entry> = vectorcraft_tools::catalog::all_tools()
-            .map(|t| Entry {
-                key: format!("tool:{}", t.id),
-                label: t.label.to_string(),
-                group: "Tools".into(),
-                is_tool: true,
-                shows_key: false,
-                english: None,
-            })
-            .collect();
+        let mut v: Vec<Entry> = vectorcraft_tools::catalog::all_tools().map(tool_entry).collect();
         let mut seen = HashSet::new();
         // The commands listed only because an item of the menu bar runs them as a key press would
         // (Set Corners…).
@@ -738,8 +735,9 @@ fn runs_without_params(params: &str) -> bool {
     params.starts_with('{') && !names_a_required_field(params)
 }
 
-/// Does the editor list `e` under `overrides`? An entry that [`needs_a_value`] is listed only while
-/// the user has given it a shortcut (a hold alone is none).
+/// Do `shortcuts.list` and [`export_sections`] list `e` under `overrides`? An entry that
+/// [`needs_a_value`] is listed only while the user has given it a shortcut (a hold alone is none).
+/// The dialog's table lists it without one too.
 fn listed(overrides: &Overrides, e: &Entry) -> bool {
     !needs_a_value(&e.key)
         || overrides.get(&stored_key(&e.key)).is_some_and(|texts| texts.iter().any(|t| Trigger::parse(t).is_ok_and(|t| !t.is_hold())))
@@ -760,10 +758,11 @@ fn listed(overrides: &Overrides, e: &Entry) -> bool {
 /// Color Table does the same, as does Save Metadata Template without a `path` or `name`), the
 /// undo group's begin and end, and the commands that need a point, a value or a name
 /// (Create Dimension, Edit Freeform Point, Select by Color, Move Brush, Paintbrush, Map Art, Quick
-/// Pen, Automatic Plane Positioning, which changes nothing without `at` or `clear`, and Apply
-/// Repeater Geometry, which fails without a `name` or `data`). New Symbol is left out because the
-/// Symbols panel runs it through the Symbol Options dialog.
-const NEEDS_A_PARAM: [&str; 87] = [
+/// Pen, Automatic Plane Positioning, which changes nothing without `at` or `clear`, Apply
+/// Repeater Geometry, which fails without a `name` or `data`, and Select Slices and Highlight
+/// Variable, which clear the choice without one). New Symbol is left out because the Symbols panel
+/// runs it through the Symbol Options dialog.
+const NEEDS_A_PARAM: [&str; 88] = [
     "transparency.set",
     "transparency.setOpacityMask",
     "stroke.set",
@@ -851,6 +850,7 @@ const NEEDS_A_PARAM: [&str; 87] = [
     "text.setStyle",
     "threeD.mapArt",
     "type.ruby",
+    "variable.highlight",
 ];
 
 /// UI commands with no default key, no menu bar item and a params doc whose fields are all optional
@@ -875,6 +875,73 @@ pub(crate) const KEY_ONLY_UI: [&str; 15] = [
     "ui.missingFontsDialog",
     "ui.findFontsInFolder",
 ];
+
+/// The command that asks for the values that command `id` needs and a key press does not give,
+/// as the item in the menu bar, a panel's menu or a tool's options for the same job does.
+/// Returns `None` for a command without one. The four Save … Library commands open their
+/// dialogs; the four Other Library… commands, Import Data Sets…, Load Variable Library…, the text
+/// style loaders and Import SVG Filter… ask for a file; Unembed asks where to write the selected
+/// embedded images; Export for Screens, Save for Web, Export PDF
+/// (the Save PDF dialog), Document Setup, Package, Print Setup (Print), Placement Options, Gap
+/// Options, Define Perspective Grid, Move Plane (Perspective Plane Options), Layer Options…, Spot
+/// Colors, Adjust Color Balance… and Export Cut File (Cut…) open their dialogs; Symbol Options…
+/// opens on the Symbols panel's current symbol; Export Document, Export DXF and Export EPS open
+/// Export As, the last two on their format; Export CSS asks where to write the CSS; Save Document
+/// runs File › Save; and Eyedropper Options opens the Eyedropper tool's options.
+pub(crate) fn stand_in(id: &str) -> Option<craft::keymap::CommandRef> {
+    let (command, params) = match id {
+        "swatch.library.save" => ("ui.saveSwatchLibrary", Value::Null),
+        "graphicStyle.saveLibrary" => ("ui.saveGraphicStyleLibrary", Value::Null),
+        "brush.saveLibrary" => ("ui.saveBrushLibrary", Value::Null),
+        "symbol.saveLibrary" => ("ui.saveSymbolLibrary", Value::Null),
+        "swatch.library.load" => ("window.swatchLibrary.other", Value::Null),
+        "graphicStyle.loadLibrary" => ("window.graphicStyleLibrary.other", Value::Null),
+        "symbol.loadLibrary" => ("window.symbolLibrary.other", Value::Null),
+        "brush.loadLibrary" => ("window.brushLibrary.other", Value::Null),
+        "dataset.import" => ("ui.variables.importDataSets", Value::Null),
+        "variable.loadLibrary" => ("ui.variables.loadLibrary", Value::Null),
+        "charStyle.load" => ("ui.loadCharStyles", Value::Null),
+        "paraStyle.load" => ("ui.loadParaStyles", Value::Null),
+        "textStyle.loadAll" => ("ui.loadAllStyles", Value::Null),
+        "svgFilter.import" => ("ui.importSvgFilter", Value::Null),
+        "document.exportForScreens" => ("file.exportForScreens", Value::Null),
+        "document.exportForWeb" => ("file.saveForWeb", Value::Null),
+        "document.exportPdf" => ("file.export.pdf", Value::Null),
+        "document.setup" => ("file.documentSetup", Value::Null),
+        "file.package" => ("ui.packageDialog", Value::Null),
+        "print.setup" => ("file.print", Value::Null),
+        "links.placementOptions" => ("ui.placementOptionsDialog", Value::Null),
+        "links.unembed" => ("ui.links.unembed", Value::Null),
+        "livePaint.gapOptions" => ("ui.livePaintGapOptions", Value::Null),
+        "perspective.grid.define" => ("ui.perspectiveGridDialog", Value::Null),
+        "perspective.plane.move" => ("ui.perspectivePlane", Value::Null),
+        "layer.setProps" => ("ui.layerOptions", Value::Null),
+        "swatch.spotOptions" => ("ui.spotColors", Value::Null),
+        "edit.colors.adjustBalance" => ("ui.colorBalanceDialog", Value::Null),
+        "cut.export" => ("ui.cutDialog", Value::Null),
+        "symbol.options" => ("ui.symbolOptions", json!({"edit": true})),
+        "document.export" => ("file.exportAs", Value::Null),
+        "document.exportDxf" => ("file.exportAs", json!({"format": "dxf"})),
+        "document.exportEps" => ("file.exportAs", json!({"format": "eps"})),
+        "css.export" => ("css.exportFile", Value::Null),
+        "document.save" => ("file.save", Value::Null),
+        "eyedropper.setOptions" => ("tool.options", json!({"tool": "eyedropper"})),
+        _ => return None,
+    };
+    Some(craft::keymap::CommandRef::with_params(command, params))
+}
+
+/// What a key press that gives no params runs for command `id`: its [`stand_in`], or, for another
+/// command of [`NEEDS_A_PARAM`], the reason the press runs nothing. `None` for any other command,
+/// and for one that a Command Palette pick runs with no params ([`crate::palette::PICK_RUNS`]),
+/// which the press runs as it is.
+pub(crate) fn key_press_target(id: &str) -> Option<Result<craft::keymap::CommandRef, String>> {
+    if let Some(command) = stand_in(id) {
+        return Some(Ok(command));
+    }
+    (NEEDS_A_PARAM.contains(&id) && !crate::palette::PICK_RUNS.contains(&id))
+        .then(|| Err(format!("command `{id}` needs values, which a shortcut does not give")))
+}
 
 /// The (label, params) of each menu bar item, by command id.
 fn menu_bar_items() -> &'static HashMap<String, Vec<(String, Value)>> {
@@ -1184,8 +1251,8 @@ fn shown_bindings(keymap: &Keymap, key: &str) -> String {
 
 /// Export Text's rows in sections, for the shortcut sheet and the CSV file: Tools, then one section
 /// per top-level menu in the order the dialog first lists a command of it, with the names and
-/// shortcuts of `keymap` as the dialog shows them, each name without its top-level menu. Every row
-/// the dialog lists is there, with an empty shortcut when it has none.
+/// shortcuts of `keymap` as the dialog shows them, each name without its top-level menu. A row
+/// without a shortcut is there with an empty one, unless its command needs a value.
 pub fn export_sections(keymap: &Keymap) -> Vec<crate::shortcut_sheet::Section> {
     use crate::shortcut_sheet::{Row, Section};
     let snapshot = snapshot();

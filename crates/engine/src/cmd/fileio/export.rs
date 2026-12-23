@@ -97,6 +97,9 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(path) = path {
         super::check_not_lossy_overwrite(s.doc()?, path, p, "document.export")?;
     }
+    // The file the document was read from, when reading it left things out: the files named
+    // after the artboards, the linked images and the image maps written beside `path` may be it too.
+    let lossy = if path.is_some() { super::lossy_source(s.doc()?, p) } else { None };
     let f = writable("document.export", text_param(p, "format", "document.export")?, path)?;
     let unused = unused_option_notes("document.export", f, p);
     let expanded = expand_export_presets(s, "document.export", f, p)?;
@@ -112,6 +115,11 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut enc = super::encode::encode_all_with_base(doc, f.id, &q, crate::cmd::links::LinkBase::of(s.doc()?))?;
     enc.add_setting_notes(unused);
+    if let (Some(source), Some(path)) = (&lossy, path) {
+        // Every file this writes, resolved before any is written.
+        let files = enc.named(doc, path);
+        super::check_files_not_lossy_overwrite(source, files.iter().map(|(name, _)| name.as_str()), "document.export")?;
+    }
     write_encoded(path, &default_name(doc, f.extensions[0]), doc, &enc, json!({ "format": f.id, "warnings": enc.notes() }))
 }
 
@@ -310,47 +318,94 @@ pub(super) fn without_unused_resources(doc: &Document, hidden: HiddenArtwork) ->
 }
 
 /// Whether preparing the raster effects of the artwork that reaches any of `regions`, with only
-/// the symbols and patterns that artwork uses, draws a Rasterize image at the resolution of the
-/// drawing around it. An empty region list checks the whole document.
+/// the symbols and patterns that artwork uses, makes an image over `regions` that holds a
+/// Rasterize image drawn at the resolution of the drawing around it ([`band_fallback_over`]). An
+/// empty region list checks the whole document.
 pub(crate) fn rasterize_band_fallback_over(doc: &Document, regions: &[craft_geom::Rect]) -> bool {
-    band_fallback_over(doc, regions, HiddenArtwork::Omitted, None, |artwork| {
-        let _ = crate::cmd::rasterfx::flatten_raster_effects(artwork);
-    })
+    band_fallback_over(doc, regions, regions, HiddenArtwork::Omitted, None, crate::cmd::rasterfx::flatten_raster_effects)
 }
 
-/// Whether `prepare` draws a Rasterize image at the resolution of the drawing around it when it
-/// is given the artwork of `doc` that reaches any of `regions`, with only the symbols and
-/// patterns that artwork uses. Its fallbacks are not added to the thread's count. An empty region
-/// list gives it the whole document. When that artwork is `drew_fallback`, a document whose
+/// Whether `prepare`, given the artwork of `doc` that reaches any of `prepare_regions` with only the
+/// symbols and patterns that artwork uses, draws a Rasterize image at the resolution of the
+/// drawing around it that the export writes. `prepare` returns the prepared document, `None` when
+/// it changes nothing. A fallback counts when an image that holds it
+/// ([`vectorcraft_render::holds_band_fallback`]) is in the art of that document over `regions`
+/// ([`art_over_any`]) that `hidden` lets the file hold, in its layers or in the symbols and
+/// patterns that art uses, and also when it was drawn outside the images that preparation makes.
+/// Its fallbacks are not added to the thread's count. Each empty region list means the whole
+/// document. When `regions` is empty and that artwork is `drew_fallback`, a document whose
 /// preparation already drew one, the answer is yes without preparing it again.
-fn band_fallback_over(
+pub(super) fn band_fallback_over(
     doc: &Document,
+    prepare_regions: &[craft_geom::Rect],
     regions: &[craft_geom::Rect],
     hidden: HiddenArtwork,
     drew_fallback: Option<&Document>,
-    prepare: impl FnOnce(&Document),
+    prepare: impl FnOnce(&Document) -> Option<Document>,
 ) -> bool {
-    let artwork = raster_art_over_any(doc, regions);
+    let artwork = raster_art_over_any(doc, prepare_regions);
     let used = without_unused_resources(&artwork, hidden);
     let artwork = used.as_ref().unwrap_or(&*artwork);
-    if drew_fallback.is_some_and(|d| d.layers == artwork.layers && d.symbols == artwork.symbols && d.patterns == artwork.patterns) {
+    if regions.is_empty()
+        && drew_fallback.is_some_and(|d| d.layers == artwork.layers && d.symbols == artwork.symbols && d.patterns == artwork.patterns)
+    {
         return true;
     }
-    vectorcraft_render::without_rasterize_band_fallbacks(|| {
-        let before = vectorcraft_render::rasterize_band_fallbacks();
-        without_lobe_fallback(|| prepare(artwork));
-        vectorcraft_render::rasterize_band_fallbacks() != before
+    vectorcraft_render::with_band_fallback_images(|| {
+        vectorcraft_render::without_rasterize_band_fallbacks(|| {
+            let before = vectorcraft_render::rasterize_band_fallbacks();
+            let prepared = without_lobe_fallback(|| prepare(artwork));
+            let drawn = vectorcraft_render::rasterize_band_fallbacks().wrapping_sub(before);
+            drawn != 0 && (drawn != vectorcraft_render::band_fallbacks_given() || prepared.is_none_or(|p| writes_band_fallback(&p, regions, hidden)))
+        })
     })
+}
+
+/// Whether the art of `prepared` over `regions` (all of it when there is none) that `hidden` lets
+/// the file hold, or a symbol or pattern that art uses, holds an image with a Rasterize band
+/// fallback ([`vectorcraft_render::holds_band_fallback`]). Also yes when such an image is absent
+/// from all layers, symbols and patterns of `prepared` and was not drawn into another image
+/// ([`vectorcraft_render::band_fallback_image_lost`]).
+fn writes_band_fallback(prepared: &Document, regions: &[craft_geom::Rect], hidden: HiddenArtwork) -> bool {
+    if vectorcraft_render::band_fallback_image_lost(&image_bytes(prepared).iter().map(Arc::as_ptr).collect()) {
+        return true;
+    }
+    let mut over = if regions.is_empty() { prepared.clone() } else { art_over_any(prepared, regions) };
+    over.layers = over.layers.iter().filter_map(|node| resource_reference_art(node, hidden)).collect();
+    let used = without_unused_resources(&over, hidden);
+    image_bytes(used.as_ref().unwrap_or(&over)).iter().any(vectorcraft_render::holds_band_fallback)
+}
+
+/// The encoded bytes of the images in the layers, symbols and patterns of `doc`, opacity masks
+/// included.
+pub(super) fn image_bytes(doc: &Document) -> Vec<Arc<Vec<u8>>> {
+    let mut bytes = vec![];
+    let mut look = |n: &Node| {
+        vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
+            if let NodeKind::Image(im) = &n.kind
+                && let Some(blob) = doc.image_blob(im)
+            {
+                bytes.push(blob.bytes.clone());
+            }
+        });
+    };
+    doc.layers.iter().for_each(|l| look(l));
+    doc.symbols.iter().for_each(|s| look(&s.art));
+    doc.patterns.iter().flat_map(|p| &p.art).for_each(|n| look(n));
+    bytes
 }
 
 /// Runs `prepare`, which prepares the raster effects of `prepared`, without adding its Rasterize
 /// band fallbacks to the thread's count, and returns its result with
 /// [`RASTERIZE_BAND_FALLBACK`](crate::cmd::rasterfx::RASTERIZE_BAND_FALLBACK) when it drew one and
-/// `check`, given the art of `written` that its files hold ([`band_fallback_over`]), draws one too.
+/// `check`, given the art of `written` that its files hold, draws one in an image they write
+/// ([`band_fallback_over`]). `check` returns the document it prepared, as the files would hold it.
 /// `written` is the art before preparation that the files can show and `regions` the areas they
-/// show. When that art is all of `prepared`, `check` does not run. When `shared` returns the
-/// flattener's lowest resolution (the flattener draws overlapping objects into one image, with one
-/// work allowance), `check` is given the art over [`with_overlapping_art`]'s areas instead.
+/// show. When there is no region and that art is all of `prepared`, `check` does not run. When
+/// `shared` returns the flattener's lowest resolution (the flattener draws overlapping objects
+/// into one image, with one work allowance), `check` is given the art over
+/// [`with_overlapping_art`]'s areas instead (the whole document if that list is empty), and its
+/// prepared images are checked over `regions`.
 /// Writers that prepare the raster effects of more art than they write use it to warn only about
 /// the art they write.
 pub(super) fn with_band_warning_over<R>(
@@ -360,7 +415,7 @@ pub(super) fn with_band_warning_over<R>(
     hidden: HiddenArtwork,
     prepare: impl FnOnce() -> R,
     shared: impl FnOnce(&R) -> Option<f64>,
-    check: impl FnOnce(&Document),
+    check: impl FnOnce(&Document) -> Option<Document>,
 ) -> (R, Option<&'static str>) {
     let (out, drew) = vectorcraft_render::without_rasterize_band_fallbacks(|| {
         let before = vectorcraft_render::rasterize_band_fallbacks();
@@ -368,8 +423,8 @@ pub(super) fn with_band_warning_over<R>(
         (out, vectorcraft_render::rasterize_band_fallbacks() != before)
     });
     let written_drew = drew && {
-        let regions = shared(&out).map_or_else(|| regions.to_vec(), |ppi| with_overlapping_art(written, regions, ppi));
-        band_fallback_over(written, &regions, hidden, Some(prepared), check)
+        let prepare_regions = shared(&out).map_or_else(|| regions.to_vec(), |ppi| with_overlapping_art(written, regions, ppi));
+        band_fallback_over(written, &prepare_regions, regions, hidden, Some(prepared), check)
     };
     (out, written_drew.then_some(crate::cmd::rasterfx::RASTERIZE_BAND_FALLBACK))
 }
@@ -588,9 +643,9 @@ fn source<'a>(s: &'a Session, f: &Format, p: &Value, cmd: &str) -> Result<(Cow<'
 }
 
 /// Returns the selected artwork in its original layers and groups (see [`isolated`]) with one
-/// artboard sized to its crop. The output excludes template layers. With `text`, the output holds
-/// the selected objects on one layer and omits enclosing clipping paths. `cmd` names the command
-/// in the error when the selection contains no exportable artwork.
+/// artboard sized to its crop. Objects on template layers are not selected artwork. With `text`, the
+/// output holds the selected objects on one layer and omits enclosing clipping paths. `cmd` names
+/// the command in the error when the selection contains no exportable artwork.
 pub fn selection_doc(st: &DocState, cmd: &str, text: bool) -> Result<(Document, craft_geom::Rect)> {
     let ids = artwork_of(st);
     let doc = &st.doc;
@@ -624,28 +679,49 @@ fn artwork_of(st: &DocState) -> Vec<NodeId> {
 /// The crop of an export of objects `ids` of `doc` alone ([`isolated`]): the bounds the renderer
 /// measures for what it draws for them, their effects included ([`vectorcraft_render::effect_bounds`];
 /// symbol instances are measured by their art), with what the layers and groups that hold them
-/// apply (a clipping group or layer is measured by its clip), `None` when they have none.
+/// apply (a clipping group or layer is measured by its clip) and without the template sublayers in
+/// them ([`Document::without_template_sublayers`]), `None` when they have none.
 pub(crate) fn export_crop(doc: &Document, ids: &[NodeId]) -> Option<craft_geom::Rect> {
     isolated_art(doc, ids).1
 }
 
-/// The layers of [`isolated`] and their crop.
+/// The layers of [`isolated`] and their crop. A template layer that holds one of `ids` shows it, so
+/// the crop empties template sublayers once the objects are in their layers.
 fn isolated_art(doc: &Document, ids: &[NodeId]) -> (Vec<Arc<Node>>, Option<craft_geom::Rect>) {
     let keep: HashSet<NodeId> = ids.iter().copied().collect();
     let layers = enclosed(doc, &keep, true);
-    let symbols = doc.symbol_boxes();
-    let bounds = layers.iter().filter_map(|l| vectorcraft_render::effect_bounds(&symbols, l)).reduce(|a, b| a.union(b));
+    let mut drawn = layers.clone();
+    Document::empty_template_sublayers(&mut drawn);
+    let filtered = doc.without_template_sublayers();
+    let symbols = filtered.symbol_boxes();
+    let bounds = drawn.iter().filter_map(|l| vectorcraft_render::effect_bounds(&symbols, l)).reduce(|a, b| a.union(b));
     (layers, bounds)
 }
 
 /// Objects `ids` of `doc` alone, each in the layers and groups that hold it ([`enclosed`], made
 /// visible), with one artboard named `name`: their [`export_crop`] (`None` when they have none).
+/// The template sublayers that the crop leaves out keep their art here, for the editing data of the
+/// file: the writers leave them out of what they draw, except the legacy `.ai` one ([`for_format`]).
 pub(crate) fn isolated(doc: &Document, ids: &[NodeId], name: &str) -> Option<(Document, craft_geom::Rect)> {
     let (layers, bounds) = isolated_art(doc, ids);
     let bounds = bounds?;
     let mut d = single_artboard(doc, bounds, name);
     d.layers = layers;
     Some((d, bounds))
+}
+
+/// `doc`, objects alone ([`isolated`]), without the template sublayers that the crop leaves out, when
+/// the file that command `cmd` writes in format `f` with options `p` is a legacy version 7 `.ai`
+/// file: it draws the art of template layers and has no editing data. `None` when `doc` is written as
+/// it is.
+pub fn for_format(cmd: &str, f: &Format, p: &Value, doc: &Document) -> Option<Document> {
+    if !super::save::legacy_file(cmd, f, p) {
+        return None;
+    }
+    match doc.without_template_sublayers() {
+        Cow::Owned(d) => Some(d),
+        Cow::Borrowed(_) => None,
+    }
 }
 
 /// File → Export Selection: the selected objects alone, cropped to the bounds the renderer
@@ -673,7 +749,7 @@ pub(super) fn export_selection(s: &mut Session, p: &Value) -> Result<Value> {
     check_images_in(C, f.id, &d, crate::cmd::links::LinkBase::of(s.doc()?), &without_artboards(&p))?;
     // The encoder's warnings (options accepted but not applied, features approximated or left
     // out), as document.export reports them.
-    let (bytes, mut warnings) = encode_with_warnings(&d, f.id, &without_artboards(&p))?;
+    let (bytes, mut warnings) = encode_with_warnings(&for_format(C, f, &p, &d).unwrap_or(d), f.id, &without_artboards(&p))?;
     if fallback && !warnings.iter().any(|w| w == STROKE_OUTLINE_LOBES) {
         warnings.push(STROKE_OUTLINE_LOBES.into());
     }
