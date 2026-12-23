@@ -3457,10 +3457,11 @@ document, such as `Black 2`, because another swatch or a color group has its nam
 method mixes is stored in the working RGB space, so it shows as the mix under any working profile wide enough to hold it. SVG exports
 write a Perceptual gradient as an image at the Document Raster Effects resolution (a dithered Perceptual fill with
 its noise). PDF exports write it the same way, except for a linear, radial, conic or diamond gradient with spot color
-stops whose other stops are all paper white or written in CMYK or gray, that is not a dithered fill and whose curve
-does not have too many stops (a diamond as four such shadings). An export that converts colors to a CMYK destination profile writes RGB and Lab stops in CMYK, and so does a
-CMYK document unless the export converts colors to an RGB destination profile. PDF writes tints of one spot ink as a Separation shading in that ink, and spot inks mixed with other spot, CMYK
-or gray inks as a DeviceN shading. A legacy `.ai` file gets the colors between a Perceptual gradient's stops as stops
+stops that is not a dithered fill and whose curve does not have too many stops (a diamond as four such shadings). PDF
+writes tints of one spot ink (and paper white) as a Separation shading in that ink, and spot inks mixed with each other
+or with other colors as a DeviceN shading of the spot and process inks, RGB and Lab stops in their CMYK amounts. A
+PDF/A export writes no DeviceN shadings, so there such a mix is an image in process colors, and so is one with a stop
+the file writes in RGB or Lab in opacity mask art and in a composite print job. A legacy `.ai` file gets the colors between a Perceptual gradient's stops as stops
 of their own, in process colors (at most 256, with a warning).
 `hue-clockwise` and `hue-counterclockwise` (VectorCraft's own methods) mix a linear, radial, conic or diamond
 gradient's colors around the hue wheel: hue, saturation and brightness each change evenly from one stop to the next.
@@ -11962,10 +11963,13 @@ highlights it; new stops drop the link). A gradient stop can link to a global or
 give it `swatch` (and `tint` %, default 100 or a tint swatch's own) instead of `color` in `paint.editGradient
 {stops}` or a `gradient` paint's stops. Editing or deleting the swatch then recolours or unlinks the stop, in art and
 in gradient swatches. A spot stop separates on its plate. A linear or radial gradient whose stops are all tints of one spot ink (or
-paper white, 0 %) exports to PDF as a Separation shading, and one that mixes spot inks with other spot, CMYK or gray
-inks exports as a DeviceN shading. A gradient that mixes a spot ink with colors written in RGB or Lab is written in
-process colors, with a warning; an export that converts colors to a CMYK destination profile writes RGB and Lab stops
-in CMYK, and so does a CMYK document unless the export converts colors to an RGB destination profile. Freeform gradients and dithered fills export to PDF as images in process colors, and Method
+paper white, 0 %) exports to PDF as a Separation shading, and one that mixes spot inks with each other or with other
+colors exports as a DeviceN shading of the spot and process inks. RGB and Lab stops of such a gradient are written in
+their CMYK amounts, with a warning where the export writes other colors in RGB or Lab. In opacity mask art, in a
+gradient along or across a stroke and in a composite print job, a gradient with a stop that the file writes in RGB or
+Lab keeps the colors it shows and is written without the spot ink, with a warning. Along or across a stroke, the parts
+of a gradient that lie between its stops are written in process colors. A PDF/A export writes no DeviceN shadings: there
+a gradient or gradient mesh that mixes a spot ink with other colors is written in process colors, with a warning. Freeform gradients and dithered fills export to PDF as images in process colors, and Method
 above covers Perceptual gradients and gradients mixed around the hue wheel.
 
 ```json
@@ -23804,7 +23808,9 @@ by `swatch` instead of `color`, at `tint` % of a global or spot one; a swatch th
 points, or by `object.mesh.create` on an object filled with it) stay linked to it: an edit of the swatch recolors them
 at their tint, separations print a spot ink's tints on its plate, and new lines between them take the tint between.
 Smooth PDF shadings preserve spot inks in a supported Separation or DeviceN space; a DeviceN shading supports at most
-32 total colorants, including process inks. PDF export warns when inks cannot share that space or when expansion of a
+32 total colorants, including process inks, and writes RGB and Lab points in their CMYK amounts. A mesh that mixes a
+spot ink with other colors is written in process colors in a PDF/A export, and so is one with a point that the file
+writes in RGB or Lab in opacity mask art or a composite print job. PDF export warns when inks cannot share that space or when expansion of a
 translucent mesh, or another mesh that cannot be written as a smooth shading, drops spot ink from mixed areas. A plain color drops the link. An index out of range, an index that is not a whole number ≥ 0, or a
 move past the coordinate range fails and changes nothing. A call that changes no point (no points named, a move by
 (0, 0), the colour a point already has) changes nothing and records no undo step.

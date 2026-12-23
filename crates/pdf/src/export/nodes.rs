@@ -191,7 +191,10 @@ impl Exporter<'_> {
         let image_left_out = self.image_left_out.replace(false);
         let brush_plate = self.brush_plate.take();
         let shared_masks = std::mem::take(&mut self.shared_masks);
+        // What the mask hides is the luminance of its colors as they show.
+        let shown_colors = std::mem::replace(&mut self.shown_colors, true);
         self.node(&mut ms, &m.art, page, true);
+        self.shown_colors = shown_colors;
         self.tagging = tagging;
         self.shared_masks = shared_masks;
         self.brush_plate = brush_plate;
@@ -1174,7 +1177,7 @@ impl Exporter<'_> {
         match p {
             Paint::Pattern { pattern, .. } => self.doc.pattern(pattern).is_some(),
             Paint::Gradient(g) => {
-                let sweep_unwritable = || !self.sweeps || g.gradient.expanded().nth(super::paint::MAX_SWEEP_STOPS).is_some();
+                let sweep_unwritable = || !self.calculators || g.gradient.expanded().nth(super::paint::MAX_SWEEP_STOPS).is_some();
                 (g.draws_as_pixels(fill) && !self.perceptual_spot(g, fill))
                     || (g.gradient.kind == GradientKind::Conic && sweep_unwritable())
                     || g.gradient.kind == GradientKind::Diamond
@@ -1390,7 +1393,12 @@ impl Exporter<'_> {
             self.stroke_area(s, bp, r, st, bounds, overprint);
             return;
         }
-        let Some(paint) = self.paint(s, &st.paint, st.paint_bounds(bounds)) else { return };
+        // The slices of a gradient along or across the stroke meet at colors that are no ink's.
+        let outer = self.shown_colors;
+        self.shown_colors |= st.path_gradient().is_some();
+        let paint = self.paint(s, &st.paint, st.paint_bounds(bounds));
+        self.shown_colors = outer;
+        let Some(paint) = paint else { return };
         let w = stroke::for_writer(bp, r, st);
         // A stroke whose width, caps or miter spikes reach beyond [`MAX_COORD`] is left out.
         if !writable(s, Affine::IDENTITY, w.reach(st, bp.control_box()).inflate(1.0, 1.0)) {
@@ -1465,6 +1473,7 @@ impl Exporter<'_> {
                     }
                     s.push_clip_path(&clip, &krilla::paint::FillRule::NonZero);
                     s.set_stroke(None);
+                    let outer = std::mem::replace(&mut self.shown_colors, true);
                     for (shape, paint) in &ws.slices {
                         let b = shape.bounding_box();
                         if let (Some(paint), Some(p)) = (self.paint(s, paint, b), to_path(s, shape)) {
@@ -1472,6 +1481,7 @@ impl Exporter<'_> {
                             s.draw_path(&p);
                         }
                     }
+                    self.shown_colors = outer;
                     s.set_fill(None);
                     s.pop();
                 }

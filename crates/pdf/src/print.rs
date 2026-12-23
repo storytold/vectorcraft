@@ -1186,6 +1186,8 @@ fn print_inner(doc: &Document, opts: &PrintOptions, left_out: &mut HashSet<Strin
         ex.overprint = !separations && pdf.advanced.overprint == Overprint::Preserve;
         // Draw overprinting characters with the same blend as their appearance rows.
         ex.darken_overprints = separations || opts.settings.advanced.overprints == PrintOverprints::Simulate;
+        // Composite output shows the RGB and Lab stops of a spot gradient as they are.
+        ex.shown_colors = !separations;
         ex.left_out = left_out.clone();
     }
     for &i in &plan.order {

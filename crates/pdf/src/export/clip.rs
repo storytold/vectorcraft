@@ -118,7 +118,7 @@ impl Exporter<'_> {
         let Some(parts) = parts(&outlines, on_page, shown, limits) else { return false };
         // The lines between parts are at fractions of a point, which PDF 1.3, PDF 1.4 and PDF/A files
         // hold only so far from the origin.
-        let limited = !self.sixteen_bit || !self.sweeps;
+        let limited = !self.sixteen_bit || !self.calculators;
         let to_sheet = ctm(s);
         let far = |b: Rect| {
             let b = to_sheet.transform_rect_bbox(b);
