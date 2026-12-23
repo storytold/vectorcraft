@@ -16186,6 +16186,9 @@ redefines that style (`charStyle.setAttrs {name: "[Normal Character Style]", att
 the document `file.newProfiles.edit` opens, then save), type made in the profile's documents takes its font, style, size
 and fill. A `font`, `style`, `size` or `color` given to `text.create` still wins
 ([Change the default font](https://helpx.adobe.com/illustrator/desktop/design-with-text/fonts-and-scripts/change-the-default-font-in-illustrator.html)).
+Once `text.setStyle` or `text.setRangeStyle` sets a font, style or size in a document, its Type, Area Type and Type on a
+Path tools give the type they make next the one last set; this lasts while the document is open. `text.create` and
+`text.createInPath` run without them still take the style above.
 
 The profiles are `.vectorcraft` files named after their category in the `New Document Profiles` folder next to the
 preferences (VectorCraft's own place and form). A category without a file has the shipped profile, which holds the

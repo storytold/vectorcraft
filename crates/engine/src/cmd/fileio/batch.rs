@@ -367,6 +367,8 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
                     st.doc = back;
                 }
                 st.selection.clone_from(&before.selection);
+                // The live preview's font never reached new type either.
+                st.type_defaults.clone_from(&before.type_defaults);
                 st.history = before.history.clone();
                 // Keeping the steps' interaction moved the open undo group's baseline; the live preview never did.
                 st.undo_group.clone_from(&before.undo_group);

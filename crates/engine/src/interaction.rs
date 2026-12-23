@@ -90,6 +90,9 @@ pub struct Interaction {
     pub(crate) last_preview_paint: Option<(vectorcraft_tools::PaintDefaults, vectorcraft_tools::PaintDefaults)>,
     /// An accepted batch preview uses these final paints after changing the document color mode.
     pub(crate) preview_paint: Option<vectorcraft_tools::PaintDefaults>,
+    /// The font, style and size the preview set on type: new type takes them once it is accepted
+    /// ([`crate::Session::remember_type`]).
+    pub(crate) preview_type: vectorcraft_tools::TypeDefaults,
     /// Conversion of new-art paints waits until a color-mode preview is accepted.
     pub(crate) deferred_color_mode: Option<crate::cmd::colormgmt::DeferredColorMode>,
     pub(crate) color_mode_paints: Option<(vectorcraft_tools::PaintDefaults, vectorcraft_tools::PaintDefaults)>,

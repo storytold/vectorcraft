@@ -198,6 +198,9 @@ pub struct DocState {
     /// Check Spelling's Ignore All: the words (as craft-proof keys them, lower case) a spelling
     /// check of this document skips. Kept while the document is open: not saved, not undoable.
     pub spelling_ignored: std::collections::BTreeSet<String>,
+    /// The font, style and size last set on type of this document, which the Type tools give the
+    /// type they make next in it (#1655). Kept while the document is open: not saved, not undoable.
+    pub(crate) type_defaults: vectorcraft_tools::TypeDefaults,
     /// View → Show Transparency Grid, per document (saved view state, not undoable).
     pub transparency_grid: bool,
     /// View → Show Missing Links: transient canvas decoration, never document artwork.
@@ -692,6 +695,7 @@ impl DocState {
             opened_as_tab: true,
             mask_view: None,
             spelling_ignored: Default::default(),
+            type_defaults: Default::default(),
             transparency_grid,
             show_missing_links: false,
             missing_link_markers: None,
@@ -936,6 +940,7 @@ impl DocState {
     }
     /// Keep what interaction `it` (taken from this document) changed, as one undo step.
     pub(crate) fn keep_interaction(&mut self, it: Interaction) {
+        self.type_defaults.merge(it.preview_type);
         if !Arc::ptr_eq(&it.doc, &self.doc) {
             let rows = |d: &Document, id| d.node_uncached(id).map(|n| n.appearance.items.len());
             let changed = it.appearance_rows_changed || it.selection.subjects().first().is_some_and(|id| rows(&it.doc, *id) != rows(&self.doc, *id));
