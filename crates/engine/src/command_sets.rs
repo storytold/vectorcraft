@@ -63,9 +63,9 @@ pub const DRAWS_NEW_ART: [&str; 13] = [
 /// tool chosen; the matched artwork an Artboard tool drag carried; the view's center the app
 /// passes to Edit Symbol; the source box inferred by Free Distort; the characters the Type tool had
 /// selected for Change Case; the open drawings a font collection export lists by index; and the flag
-/// that keeps a screen export from writing a second time); an action leaves them out
-/// ([`Session::journal_for_action`]).
-const REPLAY_ONLY: [(&str, &str); 48] = [
+/// that keeps a screen export from writing a second time), and the library New Swatch also added to,
+/// which a replay passes over; an action leaves them out ([`Session::journal_for_action`]).
+const REPLAY_ONLY: [(&str, &str); 50] = [
     ("action.batch", "resolvedBatchSteps"),
     ("command.batch", crate::cmd::fileio::REPEAT_COMMITTED_TRANSFORM),
     ("edit.copy", "artboard"),
@@ -114,6 +114,8 @@ const REPLAY_ONLY: [(&str, &str); 48] = [
     ("type.changeCase", "selectedText"),
     ("document.exportFontCollection", "documents"),
     ("document.exportForScreens", crate::cmd::fileio::SCREEN_EXPORT_REMEMBER_ONLY),
+    ("swatch.new", "addToLibrary"),
+    ("swatch.new", "newLibrary"),
 ];
 
 pub(crate) fn svg_source_unchanged(id: &str, result: &Value) -> bool {

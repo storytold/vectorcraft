@@ -505,6 +505,174 @@ fn a_pattern_item_paints_its_pattern_over_a_color_swatch_of_its_name() {
     assert!(matches!(paint, vectorcraft_color::Paint::Pattern { ref pattern, .. } if *pattern == used), "{paint:?}");
 }
 
+/// The colors of a `library.get` result, as (name, spot ink, tint).
+fn colors_of(got: &Value) -> Vec<(String, Option<String>, f64)> {
+    let text = |v: &Value| v.as_str().map(str::to_string);
+    got["colors"].as_array().unwrap().iter().map(|c| (text(&c["name"]).unwrap(), text(&c["spot"]), c["tint"].as_f64().unwrap())).collect()
+}
+
+/// `swatch.new` with `addToLibrary` puts each new swatch in the library named, under the swatch's
+/// name: process colors as they are, a spot swatch and a tint of it with the ink, a gradient
+/// without its placement and a pattern with its art. The same contents again are the item there.
+#[test]
+fn a_new_swatch_is_added_to_a_library_under_its_name() {
+    let mut s = session();
+    run(&mut s, "library.create", json!({"name": "Client"}));
+    let brand = run(&mut s, "library.create", json!({"name": "Brand"}))["id"].clone();
+
+    let r = run(&mut s, "swatch.new", json!({"name": "Sky", "color": "#336699", "addToLibrary": true}));
+    assert_eq!(r["library"], json!({"id": brand, "items": [{"kind": "color", "name": "Sky", "existing": false}]}), "the current library");
+    let r = run(&mut s, "swatch.new", json!({"name": "Sky", "color": "#336699", "addToLibrary": "brand"}));
+    assert_eq!((r["name"].as_str(), &r["library"]["items"][0]["name"]), (Some("Sky 2"), &json!("Sky")), "the same color is one item");
+    assert_eq!(r["library"]["items"][0]["existing"], true);
+    run(&mut s, "swatch.new", json!({"name": "Ink", "color": "#cc0066", "spot": true, "addToLibrary": brand}));
+    run(&mut s, "swatch.new", json!({"paint": {"swatch": "Ink", "tint": 40}, "addToLibrary": brand}));
+    run(&mut s, "swatch.new", json!({"name": "Base", "color": "#000000", "global": true}));
+    run(&mut s, "swatch.new", json!({"paint": {"swatch": "Base", "tint": 50}, "addToLibrary": brand}));
+    let ramp = json!({"stops": [{"offset": 0, "color": "#ffcc00"}, {"offset": 1, "color": "#cc3300"}], "start": [0, 0], "end": [40, 20]});
+    run(&mut s, "swatch.new", json!({"name": "Sunset", "gradient": ramp, "addToLibrary": brand}));
+    let dot = run(&mut s, "shape.ellipse", json!({"x": 0, "y": 0, "width": 10, "height": 10}))["id"].clone();
+    make_pattern(&mut s, &dot, "Dots");
+    run(&mut s, "swatch.new", json!({"name": "Spots", "pattern": "Dots", "addToLibrary": brand}));
+
+    let got = run(&mut s, "library.get", json!({"library": brand}));
+    let colors = colors_of(&got);
+    let named: Vec<(&str, Option<&str>)> = colors.iter().map(|(n, ink, _)| (n.as_str(), ink.as_deref())).collect();
+    assert_eq!(named, [("Sky", None), ("Ink", Some("Ink")), ("Ink 40%", Some("Ink")), ("Base 50%", None)]);
+    assert!((colors[2].2 - 0.4).abs() < 1e-4, "{colors:?}");
+    assert_eq!(colors[3].2, 1.0, "a tint of a process color is the color it shows");
+    let shown = s.doc().unwrap().doc.swatch("Base 50%").unwrap().paint.color().unwrap();
+    assert_eq!(got["colors"][3]["hex"], json!(shown.to_hex()));
+    let lib = s.libraries.get(brand.as_str().unwrap()).unwrap();
+    assert_eq!((lib.gradients.len(), lib.gradients[0].name.as_str(), lib.gradients[0].gradient.geom), (1, "Sunset", None));
+    assert_eq!((lib.patterns.len(), lib.patterns[0].name.as_str(), lib.patterns[0].pattern.as_str()), (1, "Spots", "Dots"));
+    assert_eq!(run(&mut s, "library.get", json!({"library": "Client"}))["colors"], json!([]));
+}
+
+/// Several colors go into the library with the one undo step that makes their swatches. Undoing it
+/// leaves the library as it is.
+#[test]
+fn undoing_new_swatches_leaves_their_library_items() {
+    let mut s = session();
+    let undo = s.doc().unwrap().history.undo.len();
+    let r = run(&mut s, "swatch.new", json!({"colors": ["#112233", "#445566"], "addToLibrary": true}));
+    assert_eq!(r["library"]["items"].as_array().map(Vec::len), Some(2));
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+    let got = run(&mut s, "library.get", json!({}));
+    assert_eq!(got["name"], "My Library", "made when there is none");
+    let names: Vec<String> = colors_of(&got).into_iter().map(|(n, ..)| n).collect();
+    assert_eq!(json!(names), r["names"]);
+    run(&mut s, "edit.undo", json!({}));
+    let doc = &s.doc().unwrap().doc;
+    for name in &names {
+        assert!(doc.swatch(name).is_none(), "{name}");
+    }
+    assert_eq!(run(&mut s, "library.get", json!({}))["colors"].as_array().map(Vec::len), Some(2));
+}
+
+/// `newLibrary` makes a library with the swatch in it and makes it current; a blank name is
+/// "My Library".
+#[test]
+fn a_new_swatch_can_make_its_library() {
+    let mut s = session();
+    run(&mut s, "library.create", json!({"name": "Brand"}));
+    let r = run(&mut s, "swatch.new", json!({"name": "Sky", "color": "#336699", "newLibrary": " Client "}));
+    let list = run(&mut s, "library.list", json!({}));
+    assert_eq!(list["current"], r["library"]["id"]);
+    let got = run(&mut s, "library.get", json!({}));
+    assert_eq!((got["name"].as_str(), colors_of(&got)), (Some("Client"), vec![("Sky".to_string(), None, 1.0)]));
+    run(&mut s, "swatch.new", json!({"name": "Sky", "color": "#336699", "newLibrary": " "}));
+    assert_eq!(run(&mut s, "library.get", json!({}))["name"], "My Library");
+}
+
+/// A library that isn't there, a bad value, a missing color group and both params are errors that
+/// make no swatch, no undo step and no library; `false` and null add to none.
+#[test]
+fn a_new_swatch_with_a_bad_library_makes_nothing() {
+    let mut s = session();
+    let undo = s.doc().unwrap().history.undo.len();
+    let count = s.doc().unwrap().doc.swatches_iter().count();
+    for (bad, why) in [
+        (json!({"addToLibrary": "Nope"}), "no library `Nope`"),
+        (json!({"addToLibrary": 1}), "`addToLibrary` must be"),
+        (json!({"newLibrary": true}), "`newLibrary` must be a string"),
+        (json!({"addToLibrary": true, "newLibrary": "Brand"}), "not both"),
+        (json!({"newLibrary": "Brand", "group": "Nope"}), "no colour group `Nope`"),
+    ] {
+        let mut p = bad.clone();
+        p["color"] = json!("#336699");
+        let e = s.execute("swatch.new", &p).map(|_| ()).unwrap_err().to_string();
+        assert!(e.contains(why), "{bad}: {e}");
+        assert_eq!(s.doc().unwrap().doc.swatches_iter().count(), count, "{bad}");
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo, "{bad}");
+        assert!(s.libraries.all().is_empty(), "{bad}");
+    }
+    let r = run(&mut s, "swatch.new", json!({"color": "#336699", "addToLibrary": false, "newLibrary": null}));
+    assert!(r.get("library").is_none(), "{r}");
+    assert!(s.libraries.all().is_empty());
+}
+
+/// When the library's file can't be written, the command is an error that makes no swatch and no
+/// undo step, and the library keeps the items it had.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_library_that_cannot_be_saved_makes_no_swatch() {
+    let dir = vectorcraft_testkit::TempDir::new("library-new-swatch-unsaved");
+    let mut s = session();
+    s.libraries.set_dir(Some(dir.to_string_lossy().to_string()));
+    let lib = run(&mut s, "library.create", json!({"name": "Kept"}))["id"].as_str().unwrap().to_string();
+    run(&mut s, "library.add", json!({"kind": "fillColor", "color": "#808080", "name": "Gray"}));
+    // A folder stands where the file goes.
+    let file = dir.join(format!("{lib}.vclibrary"));
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    let undo = s.doc().unwrap().history.undo.len();
+    assert!(s.execute("swatch.new", &json!({"name": "Sky", "color": "#336699", "addToLibrary": lib})).is_err());
+    assert!(s.doc().unwrap().doc.swatch("Sky").is_none());
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+    let names: Vec<String> = colors_of(&run(&mut s, "library.get", json!({"library": lib}))).into_iter().map(|(n, ..)| n).collect();
+    assert_eq!(names, ["Gray"]);
+}
+
+/// Saved steps make the swatch without the library: an action records neither param, also in a
+/// batch, and a journal entry that has one plays where the library is missing and adds to none.
+#[test]
+fn a_saved_new_swatch_step_makes_the_swatch_without_the_library() {
+    let mut s = session();
+    let start = s.journal.len();
+    run(&mut s, "swatch.new", json!({"name": "Sky", "color": "#336699", "newLibrary": "Brand"}));
+    run(&mut s, "swatch.new", json!({"name": "Sea", "color": "#003366", "addToLibrary": "Brand"}));
+    let batch = json!({"commands": [{"command": "swatch.new", "params": {"name": "Sun", "color": "#ffcc00", "addToLibrary": true}}]});
+    run(&mut s, "command.batch", batch);
+    let action = s.journal_for_action(start);
+    assert_eq!(action.len(), 3, "{action:?}");
+    assert_eq!(action[0].1, json!({"name": "Sky", "color": "#336699"}));
+    assert_eq!(action[1].1, json!({"name": "Sea", "color": "#003366"}));
+    assert_eq!(action[2].1["commands"][0]["params"], json!({"name": "Sun", "color": "#ffcc00"}));
+
+    let mut other = session();
+    for (id, params) in s.journal.since(start) {
+        other.replay(id, params).unwrap();
+    }
+    for name in ["Sky", "Sea", "Sun"] {
+        assert!(other.doc().unwrap().doc.swatch(name).is_some(), "{name}");
+    }
+    assert!(other.libraries.all().is_empty());
+}
+
+/// A script makes swatches but can't put them in a library, as it can't run the `library.`
+/// commands.
+#[test]
+fn a_script_cannot_add_a_new_swatch_to_a_library() {
+    let mut s = session();
+    for p in ["addToLibrary: true", "newLibrary: 'Brand'"] {
+        let source = format!("var m = ''; try {{ vc.run('swatch.new', {{color: '#336699', {p}}}); }} catch (e) {{ m = e.message; }} vc.log(m);");
+        let r = run(&mut s, "script.run", json!({"source": source, "name": "t.js"}));
+        assert!(r["log"][0].as_str().is_some_and(|m| m.contains("a script cannot change a library")), "{p}: {r}");
+    }
+    assert!(s.libraries.all().is_empty());
+}
+
 /// A pattern used in a document that holds it without a swatch (as an imported SVG can) gets its
 /// swatch, in the same undo step as the paint.
 #[test]

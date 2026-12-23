@@ -2419,7 +2419,9 @@ takes; giving both is an error, as is a `paint` that gives no paint, and with ne
 where `swatch` names a global or spot swatch (a process color takes no tint), saves a tint swatch below 100% in
 `swatch.new` (without `mode`, `global` and `spot`), and gives its color alone in `swatch.edit`. Both refuse `paint`
 next to another param that names a paint, and a `tint` in a `paint` that names no swatch. In both
-commands a `keepModel` inside `paint` goes before the command's own; `swatch.newGroup {fromArtwork: true, toGlobal?, includeTints?}` makes a colour group of the selected
+commands a `keepModel` inside `paint` goes before the command's own. `swatch.new` with `addToLibrary` (`true` for the
+current library, or a library's id or name) or `newLibrary: name` also adds each new swatch to that library of the
+Libraries panel (see Libraries). `swatch.newGroup {fromArtwork: true, toGlobal?, includeTints?}` makes a colour group of the selected
 art's colours (by default as global swatches the art links to).
 `swatch.move {names, to?, group?}` reorders swatches or moves them into or out of a colour group (as dragging
 them in the Swatches panel does); give colour group names instead to reorder the groups. Dropping a swatch on art
@@ -6156,7 +6158,8 @@ change anything outside the documents: `script.*` except `script.check`, `plugin
 `text.rescanFonts`, `links.findFiles`, `file.place.queue`, `color.loadProfile`, `color.removeProfile`, `file.print`,
 `view.proofSetup`, `view.proofSetup.save`, `view.proofSetup.load`, `view.proofColors`, `view.overprintPreview` and
 `view.separationsPreview`. It also cannot run
-`edit.clearHistory`: a run keeps each document's undo steps from before it and adds one. Calling one of these throws
+`edit.clearHistory`: a run keeps each document's undo steps from before it and adds one. It cannot give `swatch.new`
+`addToLibrary` or `newLibrary`, which change a library. Calling one of these throws
 an error. With Data Recovery off for complex documents, a run in the web build does not start while a complex document
 has unsaved changes.
 
@@ -10882,6 +10885,19 @@ color the pattern's art links to keeps the item's color, as with `swatch.library
 another color, it comes in under a numbered name ("Ink 2"), or as the document's numbered copy of the same color, and
 the pattern links to it. A pattern the document holds with its art linked to the document's own color of that name is
 reused. `library.get` lists them as `gradients: [{name, gradient}]` and `patterns: [{name, pattern, thumbnail}]`.
+
+`swatch.new` with `addToLibrary` or `newLibrary` adds the swatches it makes to a library too, as Add To My Library in the
+New Swatch dialog does ([help page](https://helpx.adobe.com/illustrator/using/creative-cloud-libraries-sync-share-assets.html)).
+`addToLibrary: true` takes the current library (a new "My Library" when there is none), and an id or a name takes that
+one; `newLibrary: name` makes a library and makes it the current one. Giving both, or a library that isn't there, is an
+error. Each item is named after its swatch: a spot swatch and a tint of one keep the ink's name, a tint of a process
+color is added as the color it shows, a gradient has no placement, freeform points or swatch links, and a pattern
+brings the resources its art uses. The result's `library: {id, items: [{kind, name, existing}]}` lists them, `existing` marking an item with
+the same contents that was already there. The library is saved before the swatches are made: when it can't be saved, the
+command is an error, no swatch is made and there is no undo step. The undo step of the swatches doesn't take the items
+out of the library, nor does a `command.batch` that rolls back after a later step fails. An action records and plays the
+swatches without the library. Scripts and plug-ins can't give either param. The dialog's check box is off each time it
+opens, and its new library name starts as "My Library", with a number when a library has that name.
 
 Items can be put in user-named groups, which the panel shows as collapsible sections after the ungrouped items (its
 search field filters every item by name; `library.get` lists them all to filter). `library.createGroup {library?,
