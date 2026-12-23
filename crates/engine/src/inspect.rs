@@ -512,8 +512,16 @@ pub(crate) fn proxy_text_strokes(t: &TextObject) -> impl Iterator<Item = StrokeL
     scaled_text_strokes(t, t.proxy_styles())
 }
 
+/// Document points per text-space point of `t`'s character strokes, for the commands that read and
+/// set their lengths in document points: the scale `text.getRange {effective: true}` reports them
+/// at. 1 for type with a collapsed transform.
+pub(crate) fn char_stroke_scale(t: &TextObject) -> f64 {
+    let mean = || vectorcraft_doc::Scaling::factor(t.xf).filter(|k| k.is_finite() && *k > 1e-12);
+    t.stroke_scale().filter(|k| k.is_finite() && *k > 0.0).or_else(mean).unwrap_or(1.0)
+}
+
 fn scaled_text_strokes<'a>(t: &TextObject, styles: impl Iterator<Item = &'a CharStyle>) -> impl Iterator<Item = StrokeLayer> {
-    let scale = vectorcraft_doc::Scaling::factor(t.xf).filter(|k| k.is_finite());
+    let scale = t.stroke_scale().or_else(|| vectorcraft_doc::Scaling::factor(t.xf)).filter(|k| k.is_finite());
     styles.map(move |style| {
         let mut st = style.stroke_layer();
         if let Some(k) = scale {

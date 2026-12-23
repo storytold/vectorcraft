@@ -171,13 +171,22 @@ fn matching_indices<T: Serialize + PartialEq>(own: impl Iterator<Item = T>, copi
 }
 
 impl TextObject {
-    /// The square root of the absolute determinant, with orthogonal axes kept exact.
+    /// The square root of the absolute determinant, with orthogonal axes kept exact. It is exactly 1
+    /// within 1e-9 of it, as in [`crate::Scaling::factor`]: a shear leaves the lengths as they are.
     fn fragment_stroke_scale(&self, scale: TextStyleScale) -> f64 {
         let [a, b, c, d, ..] = self.xf.as_coeffs();
         let (sx, sy) = (a.hypot(b), c.hypot(d));
         let determinant = ((a / sx) * (d / sy) - (b / sx) * (c / sy)).abs();
         let angle_factor = if (determinant - 1.0).abs() <= 1e-12 { 1.0 } else { determinant.sqrt() };
-        scale.points * scale.horizontal.sqrt() * angle_factor
+        let k = scale.points * scale.horizontal.sqrt() * angle_factor;
+        if (k - 1.0).abs() <= 1e-9 { 1.0 } else { k }
+    }
+
+    /// Document points per text-space point of the character strokes, which
+    /// [`Self::fragment_to_document`] multiplies them by: the square root of the transform's
+    /// absolute determinant. `None` when [`Self::style_scale`] is.
+    pub fn stroke_scale(&self) -> Option<f64> {
+        self.style_scale().map(|s| self.fragment_stroke_scale(s))
     }
 
     /// `f`, copied from this object, at the size it has in the document: the object's scale is

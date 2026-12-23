@@ -1425,6 +1425,21 @@ fn fragment_append_ignores_invalid_ruby_ranges() {
     assert_eq!(first.ruby, [first_reading, RubySpan { start: "漢".len(), end: "漢字".len(), ..next_reading }]);
 }
 
+/// A shear keeps the lengths of character strokes exactly, so type with and without one shows the
+/// same weight.
+#[test]
+fn a_shear_does_not_scale_character_strokes() {
+    let mut t = TextObject::point(Point::ZERO, "a", CharStyle::default());
+    for degrees in 0..=60 {
+        t.xf = Affine::new([1.0, 0.0, f64::from(degrees).to_radians().tan(), 1.0, 0.0, 0.0]);
+        assert_eq!(t.stroke_scale(), Some(1.0), "{degrees} degrees");
+    }
+    t.xf = Affine::scale_non_uniform(3.0, 1.0);
+    assert_eq!(t.stroke_scale(), Some(3f64.sqrt()));
+    t.xf = Affine::scale(0.0);
+    assert_eq!(t.stroke_scale(), None);
+}
+
 /// Nested lists scale their effective indent and keep identity and same-object conversions.
 #[test]
 fn fragment_scaling_keeps_nested_list_indent() {

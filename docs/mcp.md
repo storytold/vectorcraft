@@ -10924,10 +10924,14 @@ points too. The 1 pt default of both commands is in the type's own units, so on 
 `text.getRange {effective: true}` reports the runs at the size the type's scale draws them: `size`, `leading`,
 `baseline_shift`, `stroke_width`, the `stroke_dash` lengths, a contour gradient's distance and an inline graphic's
 `baseline_shift` are in document points, and pattern tiles and placed gradients are scaled with them. Under an uneven
-scale strokes, dashes and contour distances take the mean of the two scales. Characters with a collapsed transform are
+scale strokes, dashes and contour distances take the square root of the transform's absolute determinant, also when the
+type is sheared; without shear that is the geometric mean of the two scales (√3 for 300% and 100%), and
+`text.setRangeStyle` takes them at the same scale. Characters with a collapsed transform are
 an error, and so is a length too large for a number at that size; a range without characters gives no runs. A
 `stroke_width` over 1,000 pt is reported as drawn, but the `strokeWidth` and `weight` of `text.setRangeStyle` are
-limited to 0 to 1,000 pt, so giving it back makes the stroke 1,000 pt wide. Without `effective` the runs are as stored, in the type's own units, which `text.editRange` takes as `runs`.
+limited to 0 to 1,000 pt, so giving it back makes the stroke 1,000 pt wide. On type so small that a weight or dash
+length given to `text.setRangeStyle`, `text.setStyle` or `stroke.set` would be over 4,000,000 pt in the type's own
+units, that is an error. Without `effective` the runs are as stored, in the type's own units, which `text.editRange` takes as `runs`.
 `align: "inside"|"outside"` keeps the characters' stroke on that side of the
 glyph outlines, drawn at twice the weight and clipped, while the type stays editable (beyond Illustrator); SVG export
 writes the text live and that stroke as glyph outlines over it. `inspect_document` reports each object's stroke as `strokeOptions` (type: its first

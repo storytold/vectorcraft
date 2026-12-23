@@ -249,6 +249,96 @@ fn an_effective_stroke_given_back_is_no_undo_step() {
     }
 }
 
+/// An edit of 1 pt of a dash offset of 1e15 pt is made, on type at 100% and at 150%: it moves the
+/// dashes by its remainder. The offset read with `effective` and given back is no undo step.
+#[test]
+fn a_large_dash_offset_takes_an_edit_of_one_point() {
+    use craft_geom::Affine;
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::Dash;
+
+    for scale in [1.0, 1.5] {
+        let mut s = session();
+        let id = create(&mut s, 12.0);
+        let node = Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap();
+        let NodeKind::Text(t) = &mut node.kind else { panic!("expected text") };
+        t.xf = Affine::scale(scale);
+        let style = &mut t.runs[0].style;
+        style.stroke = Paint::solid(Color::BLACK);
+        style.stroke_dash = Some(Dash { pattern: vec![4.0, 2.0], offset: 1e15, align_corners: false });
+        s.execute("text.setRangeStyle", &json!({"id": id.0, "strokeOptions": {"cap": "round"}})).unwrap();
+        let stored = text(&s, id).runs;
+
+        let shown = s.execute("text.getRange", &json!({"id": id.0, "effective": true})).unwrap()["runs"][0]["style"]["stroke_dash"]["offset"].clone();
+        let shown = shown.as_f64().unwrap();
+        let steps = s.doc().unwrap().history.undo.len();
+        s.execute("text.setRangeStyle", &json!({"id": id.0, "strokeOptions": {"dashOffset": shown}})).unwrap();
+        assert_eq!(text(&s, id).runs, stored, "scale {scale}");
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps, "scale {scale}: the offset it already has");
+
+        s.execute("text.setRangeStyle", &json!({"id": id.0, "strokeOptions": {"dashOffset": shown + 1.0}})).unwrap();
+        let offset = text(&s, id).runs[0].style.stroke_dash.as_ref().unwrap().offset;
+        assert_eq!(offset, (shown + 1.0) / scale, "scale {scale}: 1 pt more");
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1, "scale {scale}: the edit is one step");
+    }
+}
+
+/// `text.setRangeStyle` and `stroke.set` take stroke lengths at the scale `effective` reports them
+/// at, also on type so small that the determinant of its transform is 0 as a number. A weight or
+/// dash length too large in the type's own units is an error.
+#[test]
+fn a_stroke_on_very_small_type_is_read_and_set_at_one_scale() {
+    use craft_geom::Affine;
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::Dash;
+
+    for scale in [1e-13, 1e-306] {
+        let mut s = session();
+        let id = create(&mut s, 12.0);
+        let node = Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap();
+        let NodeKind::Text(t) = &mut node.kind else { panic!("expected text") };
+        t.xf = Affine::scale(scale);
+        let style = &mut t.runs[0].style;
+        (style.stroke, style.stroke_width) = (Paint::solid(Color::BLACK), 10.0);
+        style.stroke_dash = Some(Dash { pattern: vec![4.0, 2.0], offset: 1.0, align_corners: false });
+        s.execute("text.setRangeStyle", &json!({"id": id.0, "strokeOptions": {"cap": "round"}})).unwrap();
+        let stored = text(&s, id).runs;
+        assert_eq!(stored[0].style.stroke_width, 10.0, "scale {scale}: a cap alone keeps the weight");
+
+        let shown = s.execute("text.getRange", &json!({"id": id.0, "effective": true})).unwrap()["runs"][0]["style"].clone();
+        assert_eq!(shown["stroke_width"], json!(10.0 * scale));
+        let dash = &shown["stroke_dash"];
+        let options = json!({"weight": shown["stroke_width"], "dash": dash["pattern"], "dashOffset": dash["offset"]});
+        let steps = s.doc().unwrap().history.undo.len();
+        s.execute("text.setRangeStyle", &json!({"id": id.0, "strokeOptions": options})).unwrap();
+        assert_eq!(text(&s, id).runs, stored, "scale {scale}: text.setRangeStyle");
+        let mut p = options;
+        p["ids"] = json!([id.0]);
+        s.execute("stroke.set", &p).unwrap();
+        assert_eq!(text(&s, id).runs, stored, "scale {scale}: stroke.set");
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps, "scale {scale}: the stroke it already has is no undo step");
+    }
+
+    for scale in [1e-13, 1e-306] {
+        let mut s = session();
+        let id = create(&mut s, 12.0);
+        let node = Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap();
+        let NodeKind::Text(t) = &mut node.kind else { panic!("expected text") };
+        t.xf = Affine::scale(scale);
+        let before = text(&s, id);
+        for (command, p) in [
+            ("text.setRangeStyle", json!({"id": id.0, "strokeOptions": {"weight": 1000}})),
+            ("text.setStyle", json!({"ids": [id.0], "strokeWidth": 1000})),
+            ("stroke.set", json!({"ids": [id.0], "weight": 1000})),
+            ("stroke.set", json!({"ids": [id.0], "dash": [3, 1]})),
+        ] {
+            let error = s.execute(command, &p).unwrap_err();
+            assert!(error.to_string().contains("cannot be represented"), "scale {scale}: {command} {p}: {error}");
+            assert_eq!(text(&s, id), before, "scale {scale}: {command} {p}");
+        }
+    }
+}
+
 /// With `story`, each frame's runs take that frame's own scale, and one frame with a collapsed
 /// transform makes the query an error.
 #[test]

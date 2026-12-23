@@ -8,8 +8,8 @@ use craft_geom::PathData;
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{
-    ArrowAlign, Arrowhead, CharStyle, CustomArrowhead, Dash, LineCap, LineJoin, Node, NodeKind, SavedProfile, Scaling, StrokeAlign,
-    StrokeGradientMode, StrokeLayer, Unit, WidthProfile,
+    ArrowAlign, Arrowhead, CharStyle, CustomArrowhead, Dash, LineCap, LineJoin, Node, NodeKind, SavedProfile, StrokeAlign, StrokeGradientMode,
+    StrokeLayer, TextObject, Unit, WidthProfile,
 };
 use vectorcraft_tools::builder::is_live_paint;
 
@@ -20,7 +20,7 @@ use super::{
     str_param, switch_or, text_param,
 };
 use crate::DocState;
-use crate::inspect::{ALIGNS, CAPS, JOINS, StrokeMixed, node_stroke, proxy_text_strokes, scale_layer, text_strokes};
+use crate::inspect::{ALIGNS, CAPS, JOINS, StrokeMixed, char_stroke_scale, node_stroke, proxy_text_strokes, scale_layer, text_strokes};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -221,30 +221,62 @@ impl StrokeChange {
         style.set_stroke_layer(&st);
     }
 
-    /// [`Self::apply_char`] to type drawn at mean scale `k` (its `xf`'s): the weight and dash
-    /// lengths are document-space, the character stroke is drawn in text space. A weight or dash
-    /// length that comes back within rounding of the stored one stays the stored one.
-    pub(crate) fn apply_char_scaled(&self, style: &mut CharStyle, k: f64) {
-        let mut st = style.stroke_layer();
-        scale_layer(&mut st, k);
-        self.apply(&mut st);
-        scale_layer(&mut st, 1.0 / k);
-        // `text.getRange {effective: true}` rounds a length by up to 1e-9 of it. The limit in document
-        // points keeps an edit of a very large dash offset, which moves the dashes by its remainder, and
-        // the last term is the rounding of the scale and its inverse.
-        let keep = |v: &mut f64, stored: f64| {
-            let size = stored.abs();
-            if (*v - stored).abs() <= (size * 2e-9).min(1e-6 / k).max(size * 8.0 * f64::EPSILON) {
-                *v = stored;
-            }
+    /// The scale [`Self::apply_char_scaled`] takes for `t` ([`char_stroke_scale`]). An error when a
+    /// length is too large in the type's own units ([`Self::check_char_lengths`]).
+    pub(crate) fn char_scale(&self, t: &TextObject, cmd: &str) -> Result<f64> {
+        let k = char_stroke_scale(t);
+        self.check_char_lengths(k, || char_length_limit(t), cmd)?;
+        Ok(k)
+    }
+
+    /// An error when type drawn at scale `k` would store a weight or dash length over `limit` that is
+    /// larger than the one given, or a dash offset that is no number: layout and bounds can't hold them.
+    /// `limit` reads every run, so it is asked only for a length over [`crate::MAX_COORD`].
+    fn check_char_lengths(&self, k: f64, limit: impl Fn() -> f64, cmd: &str) -> Result<()> {
+        let too_large = |v: &f64| {
+            let local = (v / k).abs();
+            !local.is_finite() || (local > crate::MAX_COORD.max(v.abs()) && local > limit())
         };
-        keep(&mut st.width, style.stroke_width);
-        if let (Some(dash), Some(stored)) = (&mut st.dash, &style.stroke_dash) {
-            dash.pattern.iter_mut().zip(&stored.pattern).for_each(|(v, stored)| keep(v, *stored));
-            keep(&mut dash.offset, stored.offset);
+        let dash = self.dash.iter().flatten().flatten();
+        if self.weight.iter().chain(dash).any(too_large) || self.dash_offset.is_some_and(|v| !(v / k).is_finite()) {
+            return Err(bad(cmd, "a stroke weight or dash length cannot be represented with this text transform"));
+        }
+        Ok(())
+    }
+
+    /// [`Self::apply_char`] to type drawn at mean scale `k` ([`Self::char_scale`]): the weight and
+    /// dash lengths are document-space, the character stroke is drawn in text space. A weight or
+    /// dash length equal to the one drawn, within its rounding, leaves the stored one as it is.
+    pub(crate) fn apply_char_scaled(&self, style: &mut CharStyle, k: f64) {
+        let stored = style.stroke_layer();
+        let mut drawn = stored.clone();
+        scale_layer(&mut drawn, k);
+        let mut st = drawn.clone();
+        self.apply(&mut st);
+        // `text.getRange {effective: true}` rounds a length by up to 1e-9 of it. The limit in points
+        // keeps an edit of a very large dash offset, which moves the dashes by its remainder. The
+        // lengths are equal when both are infinite.
+        let local = |v: f64, drawn: f64, stored: f64| {
+            if v == drawn || (v - drawn).abs() <= (drawn.abs() * 2e-9).min(1e-6) { stored } else { v / k }
+        };
+        st.width = local(st.width, drawn.width, stored.width);
+        if let Some(dash) = &mut st.dash {
+            let (drawn, stored) = (drawn.dash.unwrap_or_default(), stored.dash.unwrap_or_default());
+            let mut own = drawn.pattern.iter().zip(&stored.pattern);
+            for v in &mut dash.pattern {
+                *v = own.next().map_or(*v / k, |(drawn, stored)| local(*v, *drawn, *stored));
+            }
+            dash.offset = local(dash.offset, drawn.offset, stored.offset);
         }
         style.set_stroke_layer(&st);
     }
+}
+
+/// The largest weight or dash length the characters of `t` take in text space: [`crate::MAX_COORD`],
+/// or the largest one they already have, with room for its rounding.
+fn char_length_limit(t: &TextObject) -> f64 {
+    let lengths = t.runs.iter().flat_map(|r| r.style.stroke_dash.iter().flat_map(|d| d.pattern.iter().copied()).chain([r.style.stroke_width]));
+    lengths.fold(crate::MAX_COORD, f64::max) * (1.0 + 1e-8)
 }
 
 /// Does a Stroke panel edit find nothing selected (and no `ids`)? It then sets up new art.
@@ -419,7 +451,7 @@ fn stroke_set(s: &mut Session, p: &Value) -> Result<Value> {
             && let NodeKind::Text(t) = &mut n.kind
         {
             // Character strokes are drawn in text space, scaled by the type's transform.
-            let k = Scaling::factor(t.xf).filter(|k| k.is_finite() && *k > 1e-12).unwrap_or(1.0);
+            let k = change.char_scale(t, C)?;
             t.runs.iter_mut().for_each(|r| change.apply_char_scaled(&mut r.style, k));
             return Ok(());
         }
@@ -509,9 +541,10 @@ fn stroke_step(s: &mut Session, p: &Value, up: bool) -> Result<Value> {
             && let NodeKind::Text(t) = &mut n.kind
         {
             // Character strokes are drawn in text space, scaled by the type's transform.
-            let k = Scaling::factor(t.xf).filter(|k| k.is_finite() && *k > 1e-12).unwrap_or(1.0);
+            let (k, limit) = (char_stroke_scale(t), char_length_limit(t));
             for r in t.runs.iter_mut().filter(|r| !matches!(r.style.stroke, Paint::None)) {
                 let change = StrokeChange { weight: Some(step_weight(r.style.stroke_width * k, unit, up)), ..StrokeChange::default() };
+                change.check_char_lengths(k, || limit, c)?;
                 change.apply_char_scaled(&mut r.style, k);
             }
             return Ok(());
