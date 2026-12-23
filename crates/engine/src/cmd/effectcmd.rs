@@ -2482,9 +2482,10 @@ fn clip_region_holds_plugin_effect(
     let cut = effects::cuts_members(clip);
     // A Shaper group's first member holds its original shapes, which the operation leaves out.
     let shaper = usize::from(is_container(clip) && clip.extras().shaper.is_some());
+    let blended = matches!(clip.kind, NodeKind::Blend { .. });
     region_takes_plugin_effect(clip, items, false)
         || ((cut || (bakes_region && vectorcraft_doc::live::is_live(clip)))
-            && clip.children().into_iter().flatten().skip(shaper).any(|c| baked_art_holds_plugin_effect(c, true, cut, !cut)))
+            && clip.children().into_iter().flatten().skip(shaper).any(|c| baked_art_holds_plugin_effect(c, true, cut, !cut, blended)))
         || (is_container(clip) && geometry && !clip.clips_by_overlap() && holds_plugin_effect(d, clip, true, seen, keep))
         || effects::clip_members(clip).any(|(_, c)| clip_region_holds_plugin_effect(d, c, items && !compound, bakes_region, seen, keep))
 }
@@ -2506,11 +2507,18 @@ fn region_takes_plugin_effect(n: &Node, items: bool, operand: bool) -> bool {
 /// have a plug-in effect ([`region_takes_plugin_effect`])? A clip group adds its clipping path, and
 /// as an `operand` of a Pathfinder operation the art it clips too. Hidden art counts only with
 /// `hidden`: the steps of a blend can show a hidden key, and a geometry effect on a group measures
-/// its hidden members.
-fn baked_art_holds_plugin_effect(n: &Node, items: bool, operand: bool, hidden: bool) -> bool {
-    if !(hidden || n.visible) || matches!(n.kind, NodeKind::Path { guide: true, .. }) {
+/// its hidden members. A guide counts only in the key of a blend (`blended`), whose steps can be
+/// paths with the effects of the guide. The keys are not paired here, so a guide that stays one in
+/// the steps counts too.
+fn baked_art_holds_plugin_effect(n: &Node, items: bool, operand: bool, hidden: bool, blended: bool) -> bool {
+    if !(hidden || n.visible) || (matches!(n.kind, NodeKind::Path { guide: true, .. }) && !blended) {
         return false;
     }
+    let blended = match n.kind {
+        NodeKind::Blend { .. } => true,
+        NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::Compound { .. } => blended,
+        _ => false,
+    };
     let hidden = hidden || vectorcraft_doc::live::is_live(n) || (is_container(n) && effects::has_geometry(&n.appearance.effects));
     let takes_all = operand || effects::cuts_members(n);
     let members = match &n.kind {
@@ -2518,7 +2526,8 @@ fn baked_art_holds_plugin_effect(n: &Node, items: bool, operand: bool, hidden: b
         _ => n.children().map_or(&[][..], Vec::as_slice),
     };
     let items_of_members = items && !matches!(n.kind, NodeKind::Compound { .. });
-    region_takes_plugin_effect(n, items, operand) || members.iter().any(|c| baked_art_holds_plugin_effect(c, items_of_members, takes_all, hidden))
+    region_takes_plugin_effect(n, items, operand)
+        || members.iter().any(|c| baked_art_holds_plugin_effect(c, items_of_members, takes_all, hidden, blended))
 }
 
 /// Does `n` or its drawable type path have a visible plug-in effect of its own, or on a visible fill or stroke?

@@ -1763,8 +1763,28 @@ fn safe_mode_preflight_checks_live_sources_in_an_overlap_mask() {
     assert!(holds(&taken));
 
     // A live object's own geometry effect also bakes its source region.
-    blend.appearance.effects.push(geometry);
+    blend.appearance.effects.push(geometry.clone());
     assert!(holds(&blend));
+
+    // The steps from a guide are paths with its effects. A guide in a repeat stays a guide.
+    let mut guide = source;
+    let NodeKind::Path { guide: is_guide, .. } = &mut guide.kind else { panic!("expected a path") };
+    *is_guide = true;
+    let steps = |key: Node| {
+        let other = Arc::new(Node::path(NodeId(102), shape(), Appearance::default_art()));
+        let mut n = Node::new(NodeId(103), NodeKind::Blend { children: vec![Arc::new(key), other], spec: Box::default() });
+        n.appearance.effects.push(geometry.clone());
+        n
+    };
+    assert!(holds(&steps(guide.clone())), "a guide that is a key of a blend");
+    assert!(holds(&steps(Node::group(NodeId(113), vec![Arc::new(guide.clone())]))), "a guide in a key of a blend");
+    let unpaired = Node::new(NodeId(115), NodeKind::Group { children: vec![Arc::new(guide.clone())], clip: true });
+    assert!(holds(&steps(unpaired)), "a guide in a key that does not pair with the other");
+    let repeat = NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(guide)], 60.0, 60.0));
+    let mut repeat = Node::new(NodeId(114), repeat);
+    assert!(!holds(&steps(repeat.clone())), "a guide in a repeat in a blend");
+    repeat.appearance.effects.push(geometry);
+    assert!(!holds(&repeat), "a guide in a repeat");
 }
 
 /// A partial expansion must not change a random frame effect's seed when its image is over budget.
