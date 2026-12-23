@@ -352,6 +352,12 @@ impl ActionStudio {
         match group.children.len() {
             0 => {}
             1 => {
+                // A locked last child stays put: promoting it to the top level
+                // would move a locked entry, so the group keeps it.
+                if group.children[0].lock.survives_limit() {
+                    self.nodes.insert(index.min(self.nodes.len()), LiveNode::Group(group));
+                    return;
+                }
                 let only = group.children.remove(0);
                 self.nodes.insert(index.min(self.nodes.len()), LiveNode::Entry(only));
             }
@@ -411,7 +417,12 @@ impl ActionStudio {
             _ => None,
         }) {
             Some(group) => {
+                // A group's lock covers its entries: locking or unlocking the group
+                // locks or unlocks every child with it.
                 group.lock = lock;
+                for child in &mut group.children {
+                    child.lock = lock;
+                }
                 true
             }
             None => false,
@@ -426,6 +437,28 @@ impl ActionStudio {
                 true
             }
             None => false,
+        }
+    }
+
+    /// Replace an entry's recorded params (what playing it replays). Groups hold no
+    /// params, and a locked entry stays as it is, as does one in a locked group.
+    pub fn set_params(&mut self, id: u64, params: serde_json::Value) -> bool {
+        if self.find_entry(id).is_none() {
+            return false;
+        }
+        let parent_locked = self.nodes.iter().any(|node| match node {
+            LiveNode::Group(g) if g.children.iter().any(|e| e.id == id) => g.lock.survives_limit(),
+            _ => false,
+        });
+        if parent_locked {
+            return false;
+        }
+        match self.find_entry_mut(id) {
+            Some(entry) if !entry.lock.survives_limit() => {
+                entry.params = params;
+                true
+            }
+            _ => false,
         }
     }
 
@@ -1057,5 +1090,28 @@ mod tests {
         live.persist_locked = true;
         let saved = live.saved_form();
         assert_eq!(commands(&saved), ["a"]);
+    }
+
+    #[test]
+    fn locking_a_group_locks_its_children_and_unlocking_unlocks_them() {
+        let mut live = recorded(&["a", "b", "c"]);
+        let (a, b) = (live.nodes[0].id(), live.nodes[1].id());
+        let group = live.group_onto(b, a).expect("grouped");
+        assert!(live.set_lock(group, Lock::Full));
+        assert!(live.find_group(group).is_some_and(|g| g.lock == Lock::Full));
+        assert!(live.find_group(group).is_some_and(|g| g.children.iter().all(|e| e.lock == Lock::Full)));
+        assert!(live.set_lock(group, Lock::None));
+        assert!(live.find_group(group).is_some_and(|g| g.children.iter().all(|e| e.lock == Lock::None)));
+    }
+
+    #[test]
+    fn moving_the_last_unlocked_child_out_keeps_a_locked_single_in_its_group() {
+        let mut live = recorded(&["a", "b"]);
+        let (a, b) = (live.nodes[0].id(), live.nodes[1].id());
+        let group = live.group_onto(b, a).expect("grouped");
+        live.set_lock(b, Lock::Full);
+        assert!(live.move_to(a, None, 0));
+        assert!(live.find_group(group).is_some(), "the locked single stays grouped");
+        assert_eq!(live.find_group(group).map(|g| g.children.len()), Some(1));
     }
 }

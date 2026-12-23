@@ -36,6 +36,7 @@ pub static ICONS: &[(&str, &[u8])] = &[
     ("dc-artboard", include_bytes!("../../../assets/icons/dc-artboard.svg")),
     ("dc-artboard-options", include_bytes!("../../../assets/icons/dc-artboard-options.svg")),
     ("dc-artboards", include_bytes!("../../../assets/icons/dc-artboards.svg")),
+    ("dc-blank", include_bytes!("../../../assets/icons/dc-blank.svg")),
     ("dc-blend", include_bytes!("../../../assets/icons/dc-blend.svg")),
     // PLAN: the two blend-align files are object-panels-w4's; the rows wait for them.
     ("dc-blend-align-page", include_bytes!("../../../assets/icons/dc-blend-align-page.svg")),
@@ -289,6 +290,7 @@ pub static LUCIDE_ICONS: &[(&str, &[u8])] = &[
     ("external-link", include_bytes!("../../../assets/icons/external-link.svg")),
     ("git-branch", include_bytes!("../../../assets/icons/git-branch.svg")),
     ("message-circle", include_bytes!("../../../assets/icons/message-circle.svg")),
+    ("link", include_bytes!("../../../assets/icons/link.svg")),
     ("link-2-off", include_bytes!("../../../assets/icons/link-2-off.svg")),
     ("lock-open", include_bytes!("../../../assets/icons/lock-open.svg")),
     ("map", include_bytes!("../../../assets/icons/map.svg")),

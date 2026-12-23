@@ -183,6 +183,7 @@ impl Session {
             defaults_only_ran: None,
             explicit_undo_group: None,
             batch_stash: None,
+            rotate_pivot_rel: None,
             batch_step_prefix: None,
             restoring_selection: false,
             batch_steps: None,
@@ -696,6 +697,7 @@ impl Session {
         let mut st = DocState::new(doc, path);
         st.history.limit = self.prefs.history_states as usize;
         st.opened_as_tab = self.prefs.open_documents_as_tabs;
+        st.action_studio.recording_paused = !self.prefs.action_studio_auto_record;
         self.docs.push(st);
         let i = self.docs.len() - 1;
         self.active = Some(i);

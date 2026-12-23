@@ -61,6 +61,8 @@ pub(crate) enum Target {
     /// the run's active document is in CMYK; `profiles`: the RGB and CMYK profiles that document is
     /// assigned, which the pick converts through.
     Script { color: Color, cmyk: bool, profiles: (Option<String>, Option<String>) },
+    /// An Action Studio paint entry updated in place via `actionStudio.setParams` (no canvas preview).
+    ActionStudio { document: u64, reverts: u64, entry: u64 },
 }
 
 impl Target {
@@ -74,7 +76,7 @@ impl Target {
             | Self::Stroke { document, reverts }
             | Self::GradientStop { document, reverts, .. }
             | Self::FreeformPoint { document, reverts, .. } => (*document, *reverts),
-            Self::Artboard { document, reverts, .. } => (Some(*document), *reverts),
+            Self::Artboard { document, reverts, .. } | Self::ActionStudio { document, reverts, .. } => (Some(*document), *reverts),
             // A script's picker answers the run whichever document is active.
             Self::Answer { .. } | Self::Script { .. } => return None,
         };
@@ -527,6 +529,43 @@ pub(super) fn open_on(app: &mut VectorcraftApp, p: &Value, paint: Option<Paint>)
     Ok(Value::Null)
 }
 
+/// Opens the Color Picker (matching the Swatches and Fill/Stroke pickers) to update an Action
+/// Studio paint entry's recorded color in place.
+pub(crate) fn open_for_action_studio(app: &mut VectorcraftApp, entry: u64, color: Color) -> Result<Value, String> {
+    let (document, reverts) = app.session.active().map(|st| (st.uid, st.reverts)).ok_or("no document open")?;
+    let target = Target::ActionStudio { document, reverts, entry };
+    let unchanged = Unchanged::Keep(color);
+    let cmyk = app.session.active().is_some_and(|s| s.doc.color_mode == ColorMode::Cmyk);
+    let dialogs = app.dialogs().ok_or("no window")?;
+    let mut dialog = picker(app, "actionStudio", &color, cmyk, None);
+    let start = opened_on(&dialog, &color);
+    dialog = dialog.instance((document, entry));
+    let canvas = CanvasSample::opening(app);
+    if let Some(canvas) = &canvas {
+        dialog = dialog.canvas(canvas.id);
+    }
+    let id = dialogs.with(|h| h.open(dialog));
+    if let Some(at) = app.color_dialogs.pickers.iter().position(|open| open.id == id) {
+        let retired = app.color_dialogs.pickers.remove(at);
+        if retired.target.in_active_document(app) {
+            let _ = app.session.cancel_interaction();
+        }
+    }
+    app.color_dialogs.pickers.push(Open {
+        id,
+        target,
+        start,
+        unchanged,
+        swatch_deleted: None,
+        start_model: None,
+        preview: LivePreview::default(),
+        view: Vec::new(),
+        row: None,
+        canvas,
+    });
+    Ok(Value::Null)
+}
+
 /// The Color Picker with `key` on `color`, with the eyedropper, the gamut warning, the document's
 /// swatches and libraries, and with `cmyk` (a CMYK document) the CMYK inks. `inks`: the profiles of the
 /// document the picker edits when that is not the front document; it shows a CMYK color, tests the
@@ -927,7 +966,9 @@ fn paint_command(app: &VectorcraftApp, target: &Target, c: Color) -> (&'static s
     match target {
         Target::Artboard { index, .. } => ("artboard.setProps", json!({ "index": index, "color": color_json(&c) })),
         Target::Stroke { .. } => ("paint.setStroke", json!({ "color": color_json(&c) })),
-        Target::Fill { .. } | Target::Answer { .. } | Target::Script { .. } => ("paint.setFill", json!({ "color": color_json(&c) })),
+        Target::Fill { .. } | Target::Answer { .. } | Target::Script { .. } | Target::ActionStudio { .. } => {
+            ("paint.setFill", json!({ "color": color_json(&c) }))
+        }
         Target::GradientStop { stroke, owner, defaults_only, index, .. } => {
             let mut updated = current_gradient_stops(app, *stroke, *owner).unwrap_or_default();
             if let Some(s) = updated.get_mut(*index) {
@@ -969,8 +1010,10 @@ fn in_model(cmyk: bool, c: Color) -> Color {
 fn preview(app: &mut VectorcraftApp, open: &mut Open, picked: &PickedColor) {
     // A picker over a command dialog only fills a row; the dialog previews it. A script's picker
     // only answers the script.
-    if matches!(open.target, Target::Answer { .. } | Target::Script { .. } | Target::GradientStop { defaults_only: true, .. })
-        || !open.target.in_active_document(app)
+    if matches!(
+        open.target,
+        Target::Answer { .. } | Target::Script { .. } | Target::ActionStudio { .. } | Target::GradientStop { defaults_only: true, .. }
+    ) || !open.target.in_active_document(app)
         || open.target.paint_row_problem(app).is_some()
     {
         return;
@@ -1008,6 +1051,9 @@ fn current_paint(app: &VectorcraftApp, paint: &Paint, deleted: bool) -> Paint {
 /// OK: apply the color to the target, keeping the live preview as one undo step. With the color
 /// it opened with, see [`Unchanged`]: a shown preview is rolled back as by Cancel.
 fn commit(app: &mut VectorcraftApp, open: &Open, preview: LivePreview, picked: &PickedColor) -> Result<(), String> {
+    if matches!(open.target, Target::ActionStudio { .. }) && open.keeps(picked) {
+        return Ok(());
+    }
     if open.keeps(picked) {
         if matches!(open.unchanged, Unchanged::Keep(_)) && !app.session.in_interaction() {
             return Ok(());
@@ -1029,6 +1075,24 @@ fn commit(app: &mut VectorcraftApp, open: &Open, preview: LivePreview, picked: &
         if keeps {
             return Ok(());
         }
+    }
+    if let Target::ActionStudio { entry, .. } = open.target {
+        let c = picked_color(picked);
+        let [r, g, b] = c.to_rgb();
+        let ch = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let hex = format!("#{:02X}{:02X}{:02X}", ch(r), ch(g), ch(b));
+        let mut params = app
+            .session
+            .active()
+            .and_then(|st| st.action_studio.find_entry(entry))
+            .and_then(|e| e.params.as_object().cloned())
+            .ok_or_else(|| tl!("The Action Studio entry is no longer available").to_string())?;
+        params.remove("swatch");
+        params.remove("tint");
+        params.remove("none");
+        params.insert("color".to_string(), Value::String(hex));
+        app.run("actionStudio.setParams", json!({ "id": entry, "params": Value::Object(params) }))?;
+        return Ok(());
     }
     let c = in_document_model(app, picked_color(picked));
     let (cmd, params) = paint_command(app, &open.target, c);

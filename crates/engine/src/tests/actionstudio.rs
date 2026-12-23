@@ -365,11 +365,12 @@ fn setting_a_hotkey_clears_the_previous_owner_and_normalizes_on_load() {
 #[test]
 fn played_rotations_use_the_targets_own_pivot() {
     let mut s = session_with_doc();
-    // A wide rectangle rotated 90° about a faraway point: the entry keeps that origin.
+    // An 80x20 rectangle at (60, 60) rotated 90° about its own center (100, 70):
+    // Action Studio omits originRel for centered rotations.
     s.execute("shape.rectangle", &json!({ "x": 60, "y": 60, "width": 80, "height": 20 })).unwrap();
-    s.execute("object.rotate", &json!({ "angle": 90, "origin": [0, 0] })).unwrap();
+    s.execute("object.rotate", &json!({ "angle": 90, "origin": [100, 70] })).unwrap();
     let id = entry_id(&mut s, "object.rotate");
-    // A second rectangle elsewhere, played on: it must turn about its own center, not [0, 0].
+    // A second rectangle elsewhere, played on: it turns about its own center, not [100, 70].
     let second = s.execute("shape.rectangle", &json!({ "x": 140, "y": 140, "width": 40, "height": 10 })).unwrap()["id"].as_u64().unwrap();
     s.execute("select.set", &json!({ "ids": [second] })).unwrap();
     let before = s.doc().unwrap().doc.bounds_of(&[NodeId(second)], false).unwrap();
@@ -378,4 +379,168 @@ fn played_rotations_use_the_targets_own_pivot() {
     // Turned about its own center: the center stays put, width and height swap.
     assert!(after.center().distance(before.center()) < 1e-6, "{before:?} -> {after:?}");
     assert!((after.width() - before.height()).abs() < 1e-6 && (after.height() - before.width()).abs() < 1e-6, "{before:?} -> {after:?}");
+}
+
+#[test]
+fn parameter_settings_commands_stay_out_of_the_list() {
+    for id in ["brush.options", "brush.objectOptions", "pattern.options", "symbol.options", "magicWand.options", "webExport.settings"] {
+        assert!(Session::action_studio_silent(id), "{id} stays silent");
+    }
+    // Toggles, selection flutters and keystroke text edits flood the list, so they
+    // stay silent too.
+    for id in ["paint.toggleActive", "select.toggle", "text.editRange"] {
+        assert!(Session::action_studio_silent(id), "{id} stays silent");
+    }
+    // Anchor picks, Pen add-anchor, Curvature tool, Split Path, and live-shape property edits
+    // are not recorded in Action Studio.
+    for id in
+        ["select.anchors", "select.anchorsMany", "object.setLiveShape", "path.appendAnchor", "path.curvature", "path.curvatureEdit", "path.split"]
+    {
+        assert!(Session::action_studio_silent(id), "{id} stays silent");
+    }
+    for id in ["shape.rectangle", "paint.setFill", "object.rotate"] {
+        assert!(!Session::action_studio_silent(id), "{id} still records");
+    }
+}
+
+#[test]
+fn setting_entry_params_replays_the_new_params() {
+    let mut s = session_with_doc();
+    s.execute("shape.rectangle", &json!({ "x": 20, "y": 20, "width": 60, "height": 60 })).unwrap();
+    s.execute("paint.setFill", &json!({ "color": "#ff0000" })).unwrap();
+    let fill = entry_id(&mut s, "paint.setFill");
+    s.execute("actionStudio.setParams", &json!({ "id": fill, "params": { "color": "#00ff00" } })).unwrap();
+    let steps = s.execute("actionStudio.steps", &json!({ "id": fill })).unwrap();
+    assert_eq!(steps["steps"][0]["params"], json!({ "color": "#00ff00" }), "playing the entry replays the new params");
+    // Unknown ids, missing or non-object params, and locked entries are errors that change nothing.
+    assert!(s.execute("actionStudio.setParams", &json!({ "id": 9999, "params": {} })).is_err());
+    assert!(s.execute("actionStudio.setParams", &json!({ "id": fill })).is_err());
+    assert!(s.execute("actionStudio.setParams", &json!({ "id": fill, "params": 5 })).is_err());
+    s.execute("actionStudio.setLock", &json!({ "id": fill, "lock": "full" })).unwrap();
+    assert!(s.execute("actionStudio.setParams", &json!({ "id": fill, "params": { "color": "#0000ff" } })).is_err());
+    let steps = s.execute("actionStudio.steps", &json!({ "id": fill })).unwrap();
+    assert_eq!(steps["steps"][0]["params"], json!({ "color": "#00ff00" }), "a refused edit keeps the old params");
+}
+
+#[test]
+fn pdf_place_password_is_never_recorded_or_set_via_params() {
+    let mut s = session_with_doc();
+    let before = commands(&mut s).len();
+    assert!(s.record_action_studio("file.place", &json!({ "path": "x.pdf", "password": "secret" })).is_none());
+    assert_eq!(commands(&mut s).len(), before);
+    s.execute("shape.rectangle", &json!({ "x": 10, "y": 10, "width": 20, "height": 20 })).unwrap();
+    let rect = entry_id(&mut s, "shape.rectangle");
+    assert!(s.execute("actionStudio.setParams", &json!({ "id": rect, "params": { "password": "secret" } })).is_err());
+}
+
+#[test]
+fn actions_keep_rotation_origin_while_action_studio_records_relative_pivot() {
+    let mut s = session_with_doc();
+    // 20x40 rect at (10, 20): center (20, 40), top-left corner (10, 20) -> rel (-0.5, -0.5).
+    s.execute("shape.rectangle", &json!({ "x": 10, "y": 20, "width": 20, "height": 40 })).unwrap();
+    let start = s.journal.len();
+    s.execute("object.rotate", &json!({ "angle": 90, "origin": [10, 20] })).unwrap();
+    let recorded = s.journal_for_action(start);
+    assert_eq!(recorded.last().and_then(|(_, p)| p.get("origin")), Some(&json!([10, 20])), "ordinary actions keep origin");
+    let rot = entry_id(&mut s, "object.rotate");
+    let steps = s.execute("actionStudio.steps", &json!({ "id": rot })).unwrap();
+    let params = &steps["steps"][0]["params"];
+    assert!(params.get("origin").is_none(), "Action Studio drops absolute origin: {params}");
+    let rel = params["originRel"].as_array().expect("Action Studio stores originRel");
+    assert!((rel[0].as_f64().unwrap() - (-0.5)).abs() < 1e-6 && (rel[1].as_f64().unwrap() - (-0.5)).abs() < 1e-6, "rel={rel:?}");
+
+    // Play the same rotation on a larger 40x80 rect at (100, 50): its top-left corner (100, 50)
+    // must stay fixed! Rotating 90° CCW (y-down) about (100, 50) maps (100, 50) -> (100, 50) and
+    // (140, 130) -> (180, 10), so new bounds are [100..180, 10..50].
+    let second = s.execute("shape.rectangle", &json!({ "x": 100, "y": 50, "width": 40, "height": 80 })).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({ "ids": [second] })).unwrap();
+    s.execute("actionStudio.play", &json!({ "id": rot })).unwrap();
+    let after = s.doc().unwrap().doc.bounds_of(&[NodeId(second)], false).unwrap();
+    assert!((after.x0 - 100.0).abs() < 1e-6 && (after.y1 - 50.0).abs() < 1e-6, "rotated about target's own top-left corner: {after:?}");
+    assert!((after.width() - 80.0).abs() < 1e-6 && (after.height() - 40.0).abs() < 1e-6, "{after:?}");
+}
+
+#[test]
+fn record_on_start_pref_starts_new_documents_recording() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({ "width": 200, "height": 200 })).unwrap();
+    assert!(s.active().unwrap().action_studio.recording_paused, "recording starts paused by default");
+    s.execute("prefs.set", &json!({ "key": "actionStudioAutoRecord", "value": true })).unwrap();
+    s.execute("file.new", &json!({ "width": 200, "height": 200 })).unwrap();
+    assert!(!s.active().unwrap().action_studio.recording_paused, "new documents start recording when Record on Start is enabled");
+}
+
+#[test]
+fn action_studio_playback_is_never_recorded_as_a_new_entry() {
+    let mut s = session_with_doc();
+    s.execute("shape.rectangle", &json!({ "x": 10, "y": 10, "width": 20, "height": 20 })).unwrap();
+    let before = commands(&mut s).len();
+    let rect = entry_id(&mut s, "shape.rectangle");
+    s.execute("actionStudio.play", &json!({ "id": rect })).unwrap();
+    assert_eq!(commands(&mut s).len(), before, "playing an entry does not record the playback");
+}
+
+#[test]
+fn transform_matrix_rotation_converts_to_relative_rotate() {
+    let mut s = session_with_doc();
+    // 20x40 rect at (10, 20): center (20, 40), top-left corner (10, 20) -> rel (-0.5, -0.5).
+    s.execute("shape.rectangle", &json!({ "x": 10, "y": 20, "width": 20, "height": 40 })).unwrap();
+    // 90° CCW (y-down) about (10, 20): exactly what the Rotate tool emits via object.transform.
+    let xf = craft_geom::Affine::translate((10.0, 20.0))
+        * craft_geom::Affine::rotate(-90.0_f64.to_radians())
+        * craft_geom::Affine::translate((-10.0, -20.0));
+    let m = xf.as_coeffs();
+    s.execute("object.transform", &json!({ "matrix": [m[0], m[1], m[2], m[3], m[4], m[5]] })).unwrap();
+    let rot = entry_id(&mut s, "object.rotate");
+    let steps = s.execute("actionStudio.steps", &json!({ "id": rot })).unwrap();
+    let params = &steps["steps"][0]["params"];
+    assert!((params["angle"].as_f64().unwrap() - 90.0).abs() < 1e-6, "{params}");
+    let rel = params["originRel"].as_array().expect("originRel recorded from matrix rotation");
+    assert!((rel[0].as_f64().unwrap() - (-0.5)).abs() < 1e-6 && (rel[1].as_f64().unwrap() - (-0.5)).abs() < 1e-6, "rel={rel:?}");
+    // Play on a larger 40x80 rect at (100, 50): its top-left corner (100, 50) must stay fixed.
+    let second = s.execute("shape.rectangle", &json!({ "x": 100, "y": 50, "width": 40, "height": 80 })).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({ "ids": [second] })).unwrap();
+    s.execute("actionStudio.play", &json!({ "id": rot })).unwrap();
+    let after = s.doc().unwrap().doc.bounds_of(&[NodeId(second)], false).unwrap();
+    assert!((after.x0 - 100.0).abs() < 1e-6 && (after.y1 - 50.0).abs() < 1e-6, "rotated about target's own top-left corner: {after:?}");
+}
+
+#[test]
+fn played_effects_target_selection_and_resolve_relative_origin() {
+    let mut s = session_with_doc();
+    let first = s.execute("shape.rectangle", &json!({ "x": 10, "y": 20, "width": 20, "height": 40 })).unwrap()["id"].as_u64().unwrap();
+    s.execute("effect.apply", &json!({ "ids": [first], "effect": "stylize.dropShadow", "params": { "x": 5.0, "y": 5.0 } })).unwrap();
+    let fx_id = entry_id(&mut s, "effect.apply");
+    let second = s.execute("shape.rectangle", &json!({ "x": 100, "y": 50, "width": 40, "height": 80 })).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({ "ids": [second] })).unwrap();
+    let before_first = s.doc().unwrap().doc.node(NodeId(first)).unwrap().appearance.effects.len();
+    let before_second = s.doc().unwrap().doc.node(NodeId(second)).unwrap().appearance.effects.len();
+    s.execute("actionStudio.play", &json!({ "id": fx_id })).unwrap();
+    let after_first = s.doc().unwrap().doc.node(NodeId(first)).unwrap().appearance.effects.len();
+    let after_second = s.doc().unwrap().doc.node(NodeId(second)).unwrap().appearance.effects.len();
+    assert_eq!(after_first, before_first, "playing an effect does not re-apply to the old object id");
+    assert_eq!(after_second, before_second + 1, "playing an effect applies to the selected object");
+
+    // Verify SVG filter `params.origin` is converted to `originRel` on record and resolved on play.
+    s.execute("select.set", &json!({ "ids": [first] })).unwrap();
+    let rec = s.record_action_studio("effect.apply", &json!({ "ids": [first], "effect": "svg.filter", "params": { "origin": [10.0, 20.0] } }));
+    let svg_entry = rec.unwrap().recorded.id.unwrap();
+    let stored = s.active().unwrap().action_studio.find_entry(svg_entry).unwrap().params.clone();
+    assert!(stored["params"].get("origin").is_none(), "absolute origin replaced: {stored}");
+    let rel = stored["params"]["originRel"].as_array().expect("originRel stored");
+    assert!((rel[0].as_f64().unwrap() - (-0.5)).abs() < 1e-6 && (rel[1].as_f64().unwrap() - (-0.5)).abs() < 1e-6);
+    s.execute("select.set", &json!({ "ids": [second] })).unwrap();
+    let steps = s.execute("actionStudio.steps", &json!({ "id": svg_entry })).unwrap();
+    let origin = steps["steps"][0]["params"]["params"]["origin"].as_array().expect("origin resolved for target");
+    assert!((origin[0].as_f64().unwrap() - 100.0).abs() < 1e-6 && (origin[1].as_f64().unwrap() - 50.0).abs() < 1e-6, "origin={origin:?}");
+}
+
+#[test]
+fn playing_inside_a_batch_is_refused_and_direct_batches_are_recorded() {
+    let mut s = session_with_doc();
+    s.execute("shape.rectangle", &json!({ "x": 10, "y": 10, "width": 20, "height": 20 })).unwrap();
+    let rect = entry_id(&mut s, "shape.rectangle");
+    assert!(s.execute("command.batch", &json!({ "commands": [{ "command": "actionStudio.play", "params": { "id": rect } }] })).is_err());
+    s.execute("command.batch", &json!({ "commands": [{ "command": "paint.setFill", "params": { "color": "#ff0000" } }] })).unwrap();
+    assert!(commands(&mut s).contains(&"command.batch".to_string()));
 }

@@ -156,6 +156,15 @@ pub fn specs() -> Vec<CommandSpec> {
             has_doc,
             set_hotkey
         ),
+        cmd!(
+            query "actionStudio.setParams",
+            "Set Action Studio Entry Params",
+            [],
+            None,
+            "{id: an entry's id, params: an object of params} replace what playing the entry replays with `params`. A group id, an unknown id, missing or non-object params, or a locked entry (or one in a locked group) is an error → {id}",
+            has_doc,
+            set_params
+        ),
     ]
 }
 
@@ -290,6 +299,94 @@ struct Carry {
     artboard: Option<u64>,
 }
 
+/// Convert a pure-rotation `object.transform` parameter object into `object.rotate`'s params
+/// (dropping the artboard-space matrix translation). Leaves commands with explicit `ids` or
+/// `anchors: true` unchanged.
+pub(crate) fn rotate_params_from_transform(params: &Value, origin_rel: Option<[f64; 2]>) -> Option<Value> {
+    if params.get("ids").is_some_and(|v| !v.is_null()) || params.get("anchors").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
+    let coeffs: Vec<f64> = params.get("matrix")?.as_array()?.iter().filter_map(Value::as_f64).collect();
+    let [a, b, c, d, e, f] = coeffs[..] else { return None };
+    let (angle, _) = crate::cmd::object::rotation_from_matrix(craft_geom::Affine::new([a, b, c, d, e, f]))?;
+    let mut out = serde_json::Map::new();
+    out.insert("angle".to_string(), serde_json::json!(angle));
+    if let Some([rx, ry]) = origin_rel
+        && (rx.abs() > 1e-9 || ry.abs() > 1e-9)
+    {
+        out.insert("originRel".to_string(), serde_json::json!([rx, ry]));
+    }
+    if let Some(src) = params.as_object() {
+        for key in crate::cmd::object::ROTATE_TRANSFORM_SWITCHES {
+            if let Some(v) = src.get(key) {
+                out.insert(key.to_string(), v.clone());
+            }
+        }
+    }
+    Some(Value::Object(out))
+}
+
+/// Effect commands whose explicit `ids`/`id` target the recorded object at its old artboard
+/// position; Action Studio playback strips those targets so the effect applies to the current
+/// selection instead.
+const EFFECT_TARGET_COMMANDS: [&str; 7] =
+    ["effect.apply", "appearance.addEffect", "effect.setParams", "effect.remove", "effect.move", "effect.duplicate", "svgFilter.apply"];
+
+/// Convert an effect step's artboard-space `params.origin: [x, y]` into `params.originRel`
+/// normalized to the target object's oriented bounding box.
+pub(crate) fn relativize_effect_origin(s: &Session, params: &Value) -> Option<Value> {
+    let origin = params.get("params")?.get("origin")?.as_array()?;
+    if origin.len() != 2 {
+        return None;
+    }
+    let (ox, oy) = (origin[0].as_f64()?, origin[1].as_f64()?);
+    if !ox.is_finite() || !oy.is_finite() {
+        return None;
+    }
+    let ids: Vec<vectorcraft_doc::NodeId> = if let Some(arr) = params.get("ids").and_then(Value::as_array) {
+        arr.iter().filter_map(Value::as_u64).map(vectorcraft_doc::NodeId).collect()
+    } else if let Some(id) = params.get("id").and_then(Value::as_u64) {
+        vec![vectorcraft_doc::NodeId(id)]
+    } else {
+        s.active()?.selection.objects.clone()
+    };
+    let b = s.transform_box(&ids)?;
+    let local_o = b.to_local(craft_geom::Point::new(ox, oy));
+    let local_c = b.rect.center();
+    let (w, h) = (b.rect.width(), b.rect.height());
+    let rx = if w.abs() > 1e-9 { (local_o.x - local_c.x) / w } else { 0.0 };
+    let ry = if h.abs() > 1e-9 { (local_o.y - local_c.y) / h } else { 0.0 };
+    if !rx.is_finite() || !ry.is_finite() {
+        return None;
+    }
+    let mut out = params.clone();
+    if let Some(inner) = out.get_mut("params").and_then(Value::as_object_mut) {
+        inner.remove("origin");
+        inner.insert("originRel".to_string(), json!([rx, ry]));
+    }
+    Some(out)
+}
+
+/// Resolve an effect step's `params.originRel` back to `params.origin` relative to the currently
+/// selected object's oriented bounding box. Always drops any stale absolute `origin` / `originRel`.
+fn resolve_effect_origin(s: &Session, params: &mut Value) {
+    let Some(inner) = params.get_mut("params").and_then(Value::as_object_mut) else { return };
+    inner.remove("origin");
+    let Some((rx, ry)) = inner.remove("originRel").and_then(|v| {
+        let a = v.as_array()?;
+        if a.len() == 2 { Some((a[0].as_f64()?, a[1].as_f64()?)) } else { None }
+    }) else {
+        return;
+    };
+    let Some(ids) = s.active().map(|st| &st.selection.objects).filter(|ids| !ids.is_empty()) else { return };
+    let Some(b) = s.transform_box(ids) else { return };
+    let local_c = b.rect.center();
+    let p = b.to_doc() * craft_geom::Point::new(local_c.x + rx * b.rect.width(), local_c.y + ry * b.rect.height());
+    if p.x.is_finite() && p.y.is_finite() {
+        inner.insert("origin".to_string(), json!([p.x, p.y]));
+    }
+}
+
 /// Expand `steps` into flat batch steps: a recorded `command.batch` entry cannot nest
 /// inside the playback batch, so its own steps take its place. The recorded params are
 /// the journal's; replay takes the replay-only values out, as an action's steps do. `s`
@@ -299,8 +396,29 @@ fn flattened_steps(s: &Session, steps: Vec<(String, Value)>) -> Vec<Value> {
     fn expand(s: &Session, step: Value, carry: &Carry, out: &mut Vec<Value>) {
         let Some(command) = step.get("command").and_then(Value::as_str).map(str::to_string) else { return };
         if command != "command.batch" {
+            let mut command = command;
             let mut params = step.get("params").filter(|v| !v.is_null()).cloned().unwrap_or_else(|| json!({}));
             crate::command_sets::strip_replay_only(&command, &mut params);
+            // Played rotations turn about the target's own pivot rather than the recorded origin
+            // or a baked artboard-space matrix translation.
+            if command == "object.rotate"
+                && let Some(obj) = params.as_object_mut()
+            {
+                obj.remove("origin");
+            } else if command == "object.transform"
+                && let Some(rotated) = rotate_params_from_transform(&params, None)
+            {
+                command = "object.rotate".to_string();
+                params = rotated;
+            } else if EFFECT_TARGET_COMMANDS.contains(&command.as_str()) {
+                // Played effects target the current selection and use object-relative origins
+                // rather than the recorded object id or artboard coordinates.
+                if let Some(obj) = params.as_object_mut() {
+                    obj.remove("ids");
+                    obj.remove("id");
+                }
+                resolve_effect_origin(s, &mut params);
+            }
             let mut flat = json!({ "command": command, "params": params });
             for key in STEP_FLAGS {
                 if let Some(v) = step.get(key).filter(|v| !v.is_null()) {
@@ -388,6 +506,9 @@ fn resolve_artboard(s: &Session, command: &str, params: &mut Value, artboard: u6
 
 fn play(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "actionStudio.play";
+    if s.batch_stash.is_some() {
+        return Err(bad(C, "cannot run actionStudio.play inside command.batch"));
+    }
     let id = u64_req(p, "id", C)?;
     let live = &s.doc()?.action_studio;
     let (name, steps) = if let Some(entry) = live.find_entry(id) {
@@ -401,7 +522,7 @@ fn play(s: &mut Session, p: &Value) -> Result<Value> {
     if commands.is_empty() {
         return Err(bad(C, "nothing to play"));
     }
-    s.execute("command.batch", &json!({ "label": name, "commands": commands }))
+    s.replay("command.batch", &json!({ "label": name, "commands": commands }))
 }
 
 fn steps(s: &mut Session, p: &Value) -> Result<Value> {
@@ -453,4 +574,20 @@ fn set_hotkey(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, format!("no Action Studio item {id}")));
     }
     Ok(json!({ "id": id, "hotkey": hotkey }))
+}
+
+fn set_params(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "actionStudio.setParams";
+    let id = u64_req(p, "id", C)?;
+    let Some(params) = p.get("params") else { return Err(bad(C, "`params` is required")) };
+    if !params.is_object() {
+        return Err(bad(C, "`params` must be an object"));
+    }
+    if Session::has_pdf_password(params) {
+        return Err(bad(C, "PDF passwords cannot be stored in Action Studio"));
+    }
+    if !live(s, C)?.set_params(id, params.clone()) {
+        return Err(bad(C, format!("no unlocked Action Studio entry {id}")));
+    }
+    Ok(json!({ "id": id }))
 }

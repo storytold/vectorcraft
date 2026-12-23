@@ -65,7 +65,7 @@ pub const DRAWS_NEW_ART: [&str; 12] = [
 /// ([`Session::journal_for_action`]). A played rotation also leaves out its `origin`, so the
 /// replay turns the new targets about their own pivot (a single live shape about the center it
 /// was drawn about, several targets about their shared box center) instead of the old point.
-const REPLAY_ONLY: [(&str, &str); 47] = [
+const REPLAY_ONLY: [(&str, &str); 46] = [
     ("action.batch", "resolvedBatchSteps"),
     ("edit.copy", "artboard"),
     ("edit.cut", "artboard"),
@@ -83,7 +83,6 @@ const REPLAY_ONLY: [(&str, &str); 47] = [
     ("object.align", "artboard"),
     ("object.distribute", "artboard"),
     ("object.distributeSpacing", "artboard"),
-    ("object.rotate", "origin"),
     ("object.distort", "resolvedFrom"),
     ("artboard.fitToArt", "index"),
     ("artboard.fitToArt", "indices"),

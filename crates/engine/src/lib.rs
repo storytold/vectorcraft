@@ -404,6 +404,10 @@ pub struct Session {
     /// While `command.batch` runs: the documents its steps closed or replaced (Revert) and the
     /// journal before they canceled an undo group, which an error brings back; `None` otherwise.
     pub(crate) batch_stash: Option<interaction::BatchStash>,
+    /// Pre-rotation pivot of the last `object.rotate` with an explicit `origin`, normalized to
+    /// the target's oriented bounding box center and size: Action Studio records this as
+    /// `originRel` instead of the artboard-space `origin`.
+    pub(crate) rotate_pivot_rel: Option<[f64; 2]>,
     /// Selection commands to replay before a batch step switches documents. Present only
     /// while running that step. The optional document UID identifies the departing undo group.
     pub(crate) batch_step_prefix: Option<Vec<(Option<u64>, journal::JournalEntry)>>,

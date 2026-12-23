@@ -740,18 +740,43 @@ impl Session {
         r
     }
 
-    /// Commands the Action Studio list never records: selection changes, new documents,
-    /// undo and redo, and printing. They journal (and so undo and replay) as usual; they
-    /// just leave no entry behind.
-    const ACTION_STUDIO_SILENT: [&str; 8] =
-        ["select.all", "select.none", "select.set", "file.new", "edit.undo", "edit.redo", "print.setup", "file.print"];
+    /// Commands the Action Studio list never records: selection changes (including
+    /// anchor picks), new documents, live-shape property edits, undo and redo, printing,
+    /// text edits, proxy toggles, and tool and export parameter settings. They journal (and
+    /// so undo and replay) as usual; they just leave no entry behind.
+    const ACTION_STUDIO_SILENT: [&str; 18] = [
+        "select.all",
+        "select.none",
+        "select.set",
+        "select.toggle",
+        "select.anchors",
+        "select.anchorsMany",
+        "object.setLiveShape",
+        "path.appendAnchor",
+        "path.curvature",
+        "path.curvatureEdit",
+        "path.split",
+        "file.new",
+        "edit.undo",
+        "edit.redo",
+        "print.setup",
+        "file.print",
+        "paint.toggleActive",
+        "text.editRange",
+    ];
+
+    /// Whether a command id stays out of the Action Studio list: a silenced id, or a
+    /// parameter-settings command (`brush.options`, `pattern.options` and the like).
+    pub(crate) fn action_studio_silent(id: &str) -> bool {
+        Self::ACTION_STUDIO_SILENT.contains(&id) || id.ends_with(".options") || id.ends_with(".objectOptions") || id.ends_with(".settings")
+    }
 
     /// Record a journaled command in the active document's Action Studio list, named by its
     /// command's label: what the journal block above and the preview commit both do.
     /// Nothing is recorded while saved steps play, or for the Action Studio commands, which
     /// are not journaled anyway. Returns the take-back target bound to the journal slot.
     pub(crate) fn record_action_studio(&mut self, id: &str, params: &Value) -> Option<crate::journal::LiveTakeBack> {
-        if self.replaying || id.starts_with("actionStudio.") || Self::ACTION_STUDIO_SILENT.contains(&id) {
+        if self.replaying || id.starts_with("actionStudio.") || Self::action_studio_silent(id) {
             return None;
         }
         // A PDF password is never recorded: a locked entry is saved with the
@@ -759,19 +784,44 @@ impl Session {
         if Self::has_pdf_password(params) {
             return None;
         }
-        let label = crate::cmd::find_command(id).map(|spec| spec.label)?;
+        let rotate_rel = if matches!(id, "object.rotate" | "object.transform") { self.rotate_pivot_rel.take() } else { None };
+        let (rec_id, recorded_params) = if id == "object.transform"
+            && let Some(rotated) = crate::cmd::actionstudio::rotate_params_from_transform(params, rotate_rel)
+        {
+            ("object.rotate", rotated)
+        } else {
+            let mut recorded_params = params.clone();
+            // Record `object.rotate`'s pivot relative to the object instead of artboard coordinates,
+            // so playing it on another object turns about the equivalent relative pivot.
+            if id == "object.rotate"
+                && let Some(obj) = recorded_params.as_object_mut()
+                && obj.remove("origin").is_some()
+                && let Some([rx, ry]) = rotate_rel
+                && (rx.abs() > 1e-9 || ry.abs() > 1e-9)
+            {
+                obj.insert("originRel".to_string(), serde_json::json!([rx, ry]));
+            } else if matches!(id, "effect.apply" | "appearance.addEffect")
+                && let Some(rel) = crate::cmd::actionstudio::relativize_effect_origin(self, &recorded_params)
+            {
+                recorded_params = rel;
+            }
+            (id, recorded_params)
+        };
+        let label = crate::cmd::find_command(rec_id).map(|spec| spec.label)?;
         let st = self.active_mut()?;
         let (doc_uid, reverts) = (st.uid, st.reverts);
-        let recorded = st.action_studio.record_tracked(label.to_string(), id.to_string(), params.clone())?;
+        let recorded = st.action_studio.record_tracked(label.to_string(), rec_id.to_string(), recorded_params)?;
         Some(crate::journal::LiveTakeBack { doc_uid, reverts, recorded })
     }
 
-    /// Whether `params` hold a non-empty PDF password anywhere in them.
-    fn has_pdf_password(params: &Value) -> bool {
+    /// Whether `params` hold a non-empty PDF password anywhere in them (`openPassword`,
+    /// `permissionsPassword` from export, or `password` from `file.place`).
+    pub(crate) fn has_pdf_password(params: &Value) -> bool {
         match params {
             Value::Object(m) => {
-                m.iter().any(|(k, v)| matches!(k.as_str(), "openPassword" | "permissionsPassword") && v.as_str().is_some_and(|p| !p.is_empty()))
-                    || m.values().any(Self::has_pdf_password)
+                m.iter().any(|(k, v)| {
+                    matches!(k.as_str(), "openPassword" | "permissionsPassword" | "password") && v.as_str().is_some_and(|p| !p.is_empty())
+                }) || m.values().any(Self::has_pdf_password)
             }
             Value::Array(items) => items.iter().any(Self::has_pdf_password),
             _ => false,

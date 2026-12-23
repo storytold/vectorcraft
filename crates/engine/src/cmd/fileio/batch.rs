@@ -371,7 +371,11 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
     } else if !keep_shape_selection {
         // The shape-trail command journals itself as one action rather than a generic batch.
         s.note_shape_drawn("command.batch", &entry);
-        s.journal.push(("command.batch".into(), entry));
+        s.journal.push(("command.batch".into(), entry.clone()));
+        let live = s.record_action_studio("command.batch", &entry);
+        if let Some(slot) = s.journal.len().checked_sub(1) {
+            s.journal.set_live(slot, live);
+        }
     }
     Ok(json!({ "results": results }))
 }
@@ -516,7 +520,11 @@ fn discard_batch(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(e);
         }
     };
-    s.journal.push(("command.batch".into(), entry));
+    s.journal.push(("command.batch".into(), entry.clone()));
+    let live = s.record_action_studio("command.batch", &entry);
+    if let Some(slot) = s.journal.len().checked_sub(1) {
+        s.journal.set_live(slot, live);
+    }
     Ok(json!({ "results": results }))
 }
 
