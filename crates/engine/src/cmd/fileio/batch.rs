@@ -139,7 +139,7 @@ pub(crate) fn draw_shape_trail(s: &mut Session, p: &Value) -> Result<Value> {
     let mut commands = steps.to_vec();
     let label = str_param(p, "label").unwrap_or("Draw Shape Trail");
     let options = StepOptions { keep_shape_selection: true, ..StepOptions::default() };
-    let results = run_steps(s, label, options, &mut commands, &mut vec![], |_| {})?;
+    let results = run_steps(s, label, options, &mut commands, &mut vec![], None, |_| {})?;
     s.note_journal("commands", Value::Array(commands));
     Ok(json!({ "results": results }))
 }
@@ -237,11 +237,13 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
     let opens = s.plugin_events_mark();
     s.batch_stash = Some(BatchStash::default());
     let mut grouped = Vec::new();
+    let mut live_cmds = (!s.previewing && !keep_shape_selection && !s.replaying()).then(Vec::new);
     // The Type tool keeps what the steps' Undo and Redo change in it, to put back on a rollback.
     s.notify_text_tool("batch.begin");
     let options = StepOptions { artboard, require_save_path, keep_shape_selection };
-    let (r, panic) =
-        run_unwinding(s, |s| crate::file_access::confine(no_files.as_ref(), || run_steps(s, &label, options, &mut cmds, &mut grouped, hook)));
+    let (r, panic) = run_unwinding(s, |s| {
+        crate::file_access::confine(no_files.as_ref(), || run_steps(s, &label, options, &mut cmds, &mut grouped, live_cmds.as_mut(), hook))
+    });
     let stash = s.batch_stash.take().unwrap_or_default();
     let results = match r {
         Ok(results) => {
@@ -391,7 +393,16 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
         }
         s.note_shape_drawn("command.batch", &entry);
         s.journal.push(("command.batch".into(), entry.clone()));
-        let live = s.record_action_studio("command.batch", &entry);
+        let live_entry = if let Some(live_cmds) = live_cmds {
+            let mut e = entry.clone();
+            if let Some(o) = e.as_object_mut() {
+                o.insert("commands".into(), Value::Array(live_cmds));
+            }
+            e
+        } else {
+            entry
+        };
+        let live = s.record_action_studio("command.batch", &live_entry);
         if let Some(slot) = s.journal.len().checked_sub(1) {
             s.journal.set_live(slot, live);
         }
@@ -568,11 +579,7 @@ fn discard_batch(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(e);
         }
     };
-    s.journal.push(("command.batch".into(), entry.clone()));
-    let live = s.record_action_studio("command.batch", &entry);
-    if let Some(slot) = s.journal.len().checked_sub(1) {
-        s.journal.set_live(slot, live);
-    }
+    s.journal.push(("command.batch".into(), entry));
     Ok(json!({ "results": results }))
 }
 
@@ -709,6 +716,7 @@ fn run_steps(
     options: StepOptions,
     cmds: &mut Vec<Value>,
     grouped: &mut Vec<BatchStepGroups>,
+    mut live_cmds: Option<&mut Vec<Value>>,
     mut hook: impl FnMut(Step<'_>),
 ) -> Result<Vec<Value>> {
     let StepOptions { artboard, require_save_path, keep_shape_selection } = options;
@@ -796,6 +804,11 @@ fn run_steps(
         // Record restoration before a tab switch when the step can run after the departing
         // selection is restored. New Document from State reads art and history, but no selection.
         s.batch_step_prefix = opens_or_activates(&id).then(Vec::new);
+        let pre_effect_rel = if live_cmds.is_some() && matches!(id.as_str(), "effect.apply" | "appearance.addEffect") {
+            crate::cmd::actionstudio::relativize_effect_origin(s, &params)
+        } else {
+            None
+        };
         s.restoring_selection = restored;
         let step = crate::file_access::confine(no_files.as_ref(), || {
             if s.replaying() && c[PREVIEW_OUTPUT_RECORDED] == true {
@@ -804,6 +817,8 @@ fn run_steps(
             s.execute_step(&id, &params)
         });
         s.restoring_selection = false;
+        let rotate_rel =
+            if live_cmds.is_some() && matches!(id.as_str(), "object.rotate" | "object.transform") { s.rotate_pivot_rel.take() } else { None };
         let prefix = s.batch_step_prefix.take().unwrap_or_default();
         let (v, noted) = match step {
             Ok(done) => {
@@ -853,6 +868,9 @@ fn run_steps(
         for (group, (command, params)) in prefix {
             let groups = selection_step_group(&command, group);
             let step = json!({ "command": command, "params": params, (RESTORED_SELECTION): true });
+            if let Some(live) = live_cmds.as_deref_mut() {
+                live.push(step.clone());
+            }
             resolved.push((step, groups));
         }
         if crate::command_sets::svg_source_unchanged(&id, &v) {
@@ -874,6 +892,32 @@ fn run_steps(
             && let Some(c) = c.as_object_mut()
         {
             c.insert("params".into(), noted);
+        }
+        if let Some(live) = live_cmds.as_deref_mut() {
+            let mut live_step = c.clone();
+            let step_params = live_step.get("params").filter(|v| !v.is_null()).cloned().unwrap_or_else(|| json!({}));
+            if id == "object.transform"
+                && let Some(rotated) = crate::cmd::actionstudio::rotate_params_from_transform(&step_params, rotate_rel)
+                && let Some(obj) = live_step.as_object_mut()
+            {
+                obj.insert("command".into(), Value::String("object.rotate".into()));
+                obj.insert("params".into(), rotated);
+            } else if id == "object.rotate"
+                && let Some(obj) = live_step.get_mut("params").and_then(Value::as_object_mut)
+                && obj.remove("origin").is_some()
+                && let Some([rx, ry]) = rotate_rel
+                && (rx.abs() > 1e-9 || ry.abs() > 1e-9)
+            {
+                obj.insert("originRel".into(), json!([rx, ry]));
+            } else if matches!(id.as_str(), "effect.apply" | "appearance.addEffect")
+                && let Some(rel) = pre_effect_rel
+                && let Some(rel_val) = rel.get("params").and_then(|p| p.get("originRel")).cloned()
+                && let Some(inner) = live_step.get_mut("params").and_then(|p| p.get_mut("params")).and_then(Value::as_object_mut)
+            {
+                inner.remove("origin");
+                inner.insert("originRel".into(), rel_val);
+            }
+            live.push(live_step);
         }
         resolved.push((c, groups));
         results.push(v);

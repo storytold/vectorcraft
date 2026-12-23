@@ -1115,7 +1115,7 @@ pub use repeater::last::{RepeaterStartKey, repeater_start_key};
 pub use pathops::{PATHFINDER_PRECISION_RANGE, PathfinderOptions};
 
 /// The Pathfinder Options a new Pathfinder effect takes (`effect.apply`).
-pub use effectcmd::pathfinder_effect_options;
+pub use effectcmd::{pathfinder_effect_options, validate_effect_params};
 
 /// The Attributes panel's state ([`Session::attributes_info`]) and how many recent URLs it keeps.
 pub use attributes::RECENT_URLS;

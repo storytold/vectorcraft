@@ -524,7 +524,8 @@ fn played_effects_target_selection_and_resolve_relative_origin() {
     assert_eq!(after_first, before_first, "playing an effect does not re-apply to the old object id");
     assert_eq!(after_second, before_second + 1, "playing an effect applies to the selected object");
 
-    // Verify SVG filter `params.origin` is converted to `originRel` on record and resolved on play.
+    // Verify SVG filter `params.origin` is converted to `originRel` on record, preserved in
+    // `actionStudio.steps`, and resolved at step execution time (reflecting earlier moves).
     s.execute("select.set", &json!({ "ids": [first] })).unwrap();
     let rec = s.record_action_studio("effect.apply", &json!({ "ids": [first], "effect": "svg.filter", "params": { "origin": [10.0, 20.0] } }));
     let svg_entry = rec.unwrap().recorded.id.unwrap();
@@ -534,8 +535,14 @@ fn played_effects_target_selection_and_resolve_relative_origin() {
     assert!((rel[0].as_f64().unwrap() - (-0.5)).abs() < 1e-6 && (rel[1].as_f64().unwrap() - (-0.5)).abs() < 1e-6);
     s.execute("select.set", &json!({ "ids": [second] })).unwrap();
     let steps = s.execute("actionStudio.steps", &json!({ "id": svg_entry })).unwrap();
-    let origin = steps["steps"][0]["params"]["params"]["origin"].as_array().expect("origin resolved for target");
-    assert!((origin[0].as_f64().unwrap() - 100.0).abs() < 1e-6 && (origin[1].as_f64().unwrap() - 50.0).abs() < 1e-6, "origin={origin:?}");
+    assert!(steps["steps"][0]["params"]["params"].get("origin").is_none(), "steps leave origin unresolved");
+    let step_rel = steps["steps"][0]["params"]["params"]["originRel"].as_array().expect("steps keep originRel");
+    assert!((step_rel[0].as_f64().unwrap() - (-0.5)).abs() < 1e-6 && (step_rel[1].as_f64().unwrap() - (-0.5)).abs() < 1e-6);
+    let mut resolved_step = steps["steps"][0]["params"].clone();
+    s.execute("object.move", &json!({ "ids": [second], "dx": 25.0, "dy": 15.0 })).unwrap();
+    crate::cmd::actionstudio::resolve_effect_origin(&s, &mut resolved_step);
+    let origin = resolved_step["params"]["origin"].as_array().expect("origin resolved after move");
+    assert!((origin[0].as_f64().unwrap() - 125.0).abs() < 1e-6 && (origin[1].as_f64().unwrap() - 65.0).abs() < 1e-6, "origin={origin:?}");
 }
 
 #[test]
@@ -544,6 +551,10 @@ fn playing_inside_a_batch_is_refused_and_direct_batches_are_recorded() {
     s.execute("shape.rectangle", &json!({ "x": 10, "y": 10, "width": 20, "height": 20 })).unwrap();
     let rect = entry_id(&mut s, "shape.rectangle");
     assert!(s.execute("command.batch", &json!({ "commands": [{ "command": "actionStudio.play", "params": { "id": rect } }] })).is_err());
-    s.execute("command.batch", &json!({ "commands": [{ "command": "paint.setFill", "params": { "color": "#ff0000" } }] })).unwrap();
+    s.execute("command.batch", &json!({ "commands": [{ "command": "object.rotate", "params": { "angle": 15, "origin": [10, 10] } }] })).unwrap();
     assert!(commands(&mut s).contains(&"command.batch".to_string()));
+    let batch_id = entry_id(&mut s, "command.batch");
+    let stored = s.active().unwrap().action_studio.find_entry(batch_id).unwrap().params.clone();
+    assert!(stored["commands"][0]["params"].get("origin").is_none(), "direct batch drops absolute origin: {stored}");
+    assert!(stored["commands"][0]["params"].get("originRel").is_some(), "direct batch keeps originRel: {stored}");
 }

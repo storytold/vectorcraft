@@ -329,7 +329,7 @@ pub(crate) fn rotate_params_from_transform(params: &Value, origin_rel: Option<[f
 /// Effect commands whose explicit `ids`/`id` target the recorded object at its old artboard
 /// position; Action Studio playback strips those targets so the effect applies to the current
 /// selection instead.
-const EFFECT_TARGET_COMMANDS: [&str; 7] =
+pub(crate) const EFFECT_TARGET_COMMANDS: [&str; 7] =
     ["effect.apply", "appearance.addEffect", "effect.setParams", "effect.remove", "effect.move", "effect.duplicate", "svgFilter.apply"];
 
 /// Convert an effect step's artboard-space `params.origin: [x, y]` into `params.originRel`
@@ -369,7 +369,7 @@ pub(crate) fn relativize_effect_origin(s: &Session, params: &Value) -> Option<Va
 
 /// Resolve an effect step's `params.originRel` back to `params.origin` relative to the currently
 /// selected object's oriented bounding box. Always drops any stale absolute `origin` / `originRel`.
-fn resolve_effect_origin(s: &Session, params: &mut Value) {
+pub(crate) fn resolve_effect_origin(s: &Session, params: &mut Value) {
     let Some(inner) = params.get_mut("params").and_then(Value::as_object_mut) else { return };
     inner.remove("origin");
     let Some((rx, ry)) = inner.remove("originRel").and_then(|v| {
@@ -411,13 +411,15 @@ fn flattened_steps(s: &Session, steps: Vec<(String, Value)>) -> Vec<Value> {
                 command = "object.rotate".to_string();
                 params = rotated;
             } else if EFFECT_TARGET_COMMANDS.contains(&command.as_str()) {
-                // Played effects target the current selection and use object-relative origins
-                // rather than the recorded object id or artboard coordinates.
+                // Played effects target the current selection and resolve `originRel` right when
+                // the step runs, so earlier steps (move/scale) are reflected in the target bounds.
                 if let Some(obj) = params.as_object_mut() {
                     obj.remove("ids");
                     obj.remove("id");
                 }
-                resolve_effect_origin(s, &mut params);
+                if let Some(inner) = params.get_mut("params").and_then(Value::as_object_mut) {
+                    inner.remove("origin");
+                }
             }
             let mut flat = json!({ "command": command, "params": params });
             for key in STEP_FLAGS {

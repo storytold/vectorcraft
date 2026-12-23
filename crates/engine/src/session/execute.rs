@@ -722,7 +722,19 @@ impl Session {
     pub(crate) fn execute_step(&mut self, id: &str, params: &Value) -> Result<(Value, Value)> {
         let outer = (std::mem::take(&mut self.journal_note), self.note_depth);
         self.note_depth = self.depth + 1;
-        let r = self.execute(id, params);
+        let resolved;
+        let run_params = if self.replaying
+            && crate::cmd::actionstudio::EFFECT_TARGET_COMMANDS.contains(&id)
+            && params.get("params").and_then(|p| p.get("originRel")).is_some()
+        {
+            let mut p = params.clone();
+            crate::cmd::actionstudio::resolve_effect_origin(self, &mut p);
+            resolved = p;
+            &resolved
+        } else {
+            params
+        };
+        let r = self.execute(id, run_params);
         let noted = self.noted(params);
         (self.journal_note, self.note_depth) = outer;
         Ok((r?, noted))
@@ -797,7 +809,7 @@ impl Session {
         if Self::has_pdf_password(params) {
             return None;
         }
-        let rotate_rel = if matches!(id, "object.rotate" | "object.transform") { self.rotate_pivot_rel.take() } else { None };
+        let rotate_rel = if matches!(id, "object.rotate" | "object.transform" | "command.batch") { self.rotate_pivot_rel.take() } else { None };
         let (rec_id, recorded_params) = if id == "object.transform"
             && let Some(rotated) = crate::cmd::actionstudio::rotate_params_from_transform(params, rotate_rel)
         {
@@ -813,6 +825,42 @@ impl Session {
                 && (rx.abs() > 1e-9 || ry.abs() > 1e-9)
             {
                 obj.insert("originRel".to_string(), serde_json::json!([rx, ry]));
+            } else if id == "command.batch"
+                && let Some([rx, ry]) = rotate_rel
+                && (rx.abs() > 1e-9 || ry.abs() > 1e-9)
+                && let Some(steps) = recorded_params.get_mut("commands").and_then(Value::as_array_mut)
+            {
+                // Committed preview batches keep the pivot on the single rotation step they ran.
+                let mut rot_indices = steps.iter().enumerate().filter_map(|(i, step)| {
+                    let cmd = step.get("command").and_then(Value::as_str)?;
+                    let step_p = step.get("params").filter(|v| !v.is_null())?;
+                    if cmd == "object.rotate"
+                        || (cmd == "object.transform" && crate::cmd::actionstudio::rotate_params_from_transform(step_p, None).is_some())
+                    {
+                        Some(i)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(idx) = rot_indices.next()
+                    && rot_indices.next().is_none()
+                    && let Some(step) = steps.get_mut(idx)
+                {
+                    let cmd = step.get("command").and_then(Value::as_str).unwrap_or("");
+                    let step_p = step.get("params").filter(|v| !v.is_null()).cloned().unwrap_or_else(|| serde_json::json!({}));
+                    if cmd == "object.transform"
+                        && let Some(rotated) = crate::cmd::actionstudio::rotate_params_from_transform(&step_p, Some([rx, ry]))
+                        && let Some(obj) = step.as_object_mut()
+                    {
+                        obj.insert("command".to_string(), Value::String("object.rotate".to_string()));
+                        obj.insert("params".to_string(), rotated);
+                    } else if cmd == "object.rotate"
+                        && let Some(obj) = step.get_mut("params").and_then(Value::as_object_mut)
+                        && obj.remove("origin").is_some()
+                    {
+                        obj.insert("originRel".to_string(), serde_json::json!([rx, ry]));
+                    }
+                }
             } else if matches!(id, "effect.apply" | "appearance.addEffect")
                 && let Some(rel) = crate::cmd::actionstudio::relativize_effect_origin(self, &recorded_params)
             {

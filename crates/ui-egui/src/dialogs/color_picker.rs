@@ -1683,9 +1683,6 @@ fn commit(app: &mut VectorcraftApp, open: &Open, preview: LivePreview, picked: &
     }
     if let Target::ActionStudio { entry, .. } = open.target {
         let c = picked_color(picked);
-        let [r, g, b] = c.to_rgb();
-        let ch = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
-        let hex = format!("#{:02X}{:02X}{:02X}", ch(r), ch(g), ch(b));
         let mut params = app
             .session
             .active()
@@ -1695,7 +1692,7 @@ fn commit(app: &mut VectorcraftApp, open: &Open, preview: LivePreview, picked: &
         params.remove("swatch");
         params.remove("tint");
         params.remove("none");
-        params.insert("color".to_string(), Value::String(hex));
+        params.insert("color".to_string(), color_json(&c));
         app.run("actionStudio.setParams", json!({ "id": entry, "params": Value::Object(params) }))?;
         return Ok(());
     }

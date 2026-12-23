@@ -410,7 +410,7 @@ pub(crate) fn rotation_from_matrix(m: Affine) -> Option<(f64, Point)> {
 
 /// The `object.rotate` switches that `object.transform` shares, kept when Action Studio converts
 /// a pure-rotation `object.transform` matrix into `object.rotate`.
-pub(crate) const ROTATE_TRANSFORM_SWITCHES: [&str; 9] = TRANSFORM_SWITCHES;
+pub(crate) const ROTATE_TRANSFORM_SWITCHES: [&str; 11] = TRANSFORM_SWITCHES;
 
 /// The on/off params of the transform commands that [`apply_transform`], [`scaling`],
 /// [`transform_patterns`], [`transforms_objects`] and [`is_drawn`] read. The transform commands in
@@ -986,6 +986,7 @@ pub(crate) fn transform_with_snap_warning(s: &mut Session, p: &Value, warn_on_sn
     // An object selected in a symbol instance's art stays where the symbol puts it: the selection
     // is left as it is, and the reply's warning goes to the status bar.
     if p.get("ids").is_none() && crate::cmd::brushsym::selected_part(s)?.is_some() {
+        s.rotate_pivot_rel = None;
         return Ok(json!({ "warning": crate::cmd::brushsym::part_only().to_string() }));
     }
     let (ids, anchors) = match ids_param(p, "ids", "object.transform")? {

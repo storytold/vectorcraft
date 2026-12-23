@@ -201,8 +201,17 @@ impl ActionStudio {
         let mut assign_id = |id: &mut u64| {
             if *id == 0 || !used_ids.insert(*id) {
                 while next_id == 0 || seen_ids.contains(&next_id) || used_ids.contains(&next_id) {
-                    let Some(n) = next_id.checked_add(1) else { return };
-                    next_id = n;
+                    if let Some(n) = next_id.checked_add(1) {
+                        next_id = n;
+                    } else {
+                        // Counter hit u64::MAX: find the first unused non-zero id below it.
+                        next_id = 1;
+                        while seen_ids.contains(&next_id) || used_ids.contains(&next_id) {
+                            let Some(n) = next_id.checked_add(1) else { return };
+                            next_id = n;
+                        }
+                        break;
+                    }
                 }
                 *id = next_id;
                 used_ids.insert(next_id);
@@ -316,12 +325,17 @@ impl ActionStudio {
                     }
                 }
                 EvictedItem::DisbandedGroup { index, group } => {
-                    // Replace the promoted sibling entry back with the original group.
-                    let at = (*index).min(self.nodes.len());
-                    if at < self.nodes.len() && group.children.iter().any(|c| c.id == self.nodes[at].id()) {
-                        self.nodes[at] = LiveNode::Group(group.clone());
+                    // Replace either the retained singleton group (same group id) or the promoted
+                    // sibling entry back with the original group.
+                    if let Some(existing) = self.nodes.iter().position(|n| n.id() == group.id) {
+                        self.nodes[existing] = LiveNode::Group(group.clone());
                     } else {
-                        self.nodes.insert(at, LiveNode::Group(group.clone()));
+                        let at = (*index).min(self.nodes.len());
+                        if at < self.nodes.len() && group.children.iter().any(|c| c.id == self.nodes[at].id()) {
+                            self.nodes[at] = LiveNode::Group(group.clone());
+                        } else {
+                            self.nodes.insert(at, LiveNode::Group(group.clone()));
+                        }
                     }
                 }
             }
@@ -389,9 +403,9 @@ impl ActionStudio {
         match group.children.len() {
             0 => {}
             1 => {
-                // A locked last child stays put: promoting it to the top level
+                // A fully locked last child stays put: promoting it to the top level
                 // would move a locked entry, so the group keeps it.
-                if group.children[0].lock.survives_limit() {
+                if group.children[0].lock.survives_clear() {
                     self.nodes.insert(index.min(self.nodes.len()), LiveNode::Group(group));
                     return;
                 }
@@ -406,6 +420,13 @@ impl ActionStudio {
         self.nodes.iter().find_map(|node| match node {
             LiveNode::Entry(e) if e.id == id => Some(e),
             LiveNode::Group(g) => g.children.iter().find(|e| e.id == id),
+            _ => None,
+        })
+    }
+
+    pub(crate) fn find_group_mut(&mut self, id: u64) -> Option<&mut LiveGroup> {
+        self.nodes.iter_mut().find_map(|node| match node {
+            LiveNode::Group(g) if g.id == id => Some(g),
             _ => None,
         })
     }

@@ -324,9 +324,22 @@ fn color_detail(command: &str, params: &serde_json::Value, doc: &Document) -> Op
     if params.get("none").is_some_and(|none| none.as_bool().unwrap_or(false)) || params.get("swatch").is_some_and(serde_json::Value::is_null) {
         return Some(tl!("none").to_string());
     }
+    hex_string(&color_value_of(command, params, doc)?)
+}
+
+/// Resolve a fill or stroke entry's recorded solid colour in its native colour model
+/// (swatch link/tint, hex string, RGB array, CMYK, gray, or Lab object) without
+/// round-tripping through display sRGB hex.
+fn color_value_of(command: &str, params: &serde_json::Value, doc: &Document) -> Option<vectorcraft_color::Color> {
+    if !matches!(command, "paint.setFill" | "paint.setStroke") {
+        return None;
+    }
+    if params.get("none").is_some_and(|none| none.as_bool().unwrap_or(false)) || params.get("swatch").is_some_and(serde_json::Value::is_null) {
+        return None;
+    }
     if let Some(name) = params.get("swatch").and_then(serde_json::Value::as_str) {
         let tint = params.get("tint").and_then(serde_json::Value::as_f64).map(|t| (t / 100.0) as f32);
-        return swatch_hex(doc, name, tint);
+        return swatch_color(doc, name, tint);
     }
     let color = match params.get("color")? {
         serde_json::Value::String(s) => vectorcraft_color::Color::from_hex(s)?,
@@ -362,14 +375,14 @@ fn color_detail(command: &str, params: &serde_json::Value, doc: &Document) -> Op
         }
         _ => return None,
     };
-    hex_string(&color)
+    Some(color)
 }
 
-/// A swatch's colour as an uppercase `#rrggbb`, resolved the way the commands apply
-/// it: a tint swatch links to its base at its tint, a global or spot colour takes an
-/// explicit `tint`, and a process colour is just its colour (a tinted one was refused
-/// when recorded). `None` for swatches with no solid colour.
-fn swatch_hex(doc: &Document, name: &str, tint: Option<f32>) -> Option<String> {
+/// A swatch's native solid colour, resolved the way the commands apply it: a tint swatch
+/// links to its base at its tint, a global or spot colour takes an explicit `tint`, and a
+/// process colour is just its colour (a tinted one was refused when recorded). `None` for
+/// swatches with no solid colour.
+fn swatch_color(doc: &Document, name: &str, tint: Option<f32>) -> Option<vectorcraft_color::Color> {
     let swatch = doc.swatch(name)?;
     if swatch.paint.color().is_none() {
         return None;
@@ -380,7 +393,7 @@ fn swatch_hex(doc: &Document, name: &str, tint: Option<f32>) -> Option<String> {
         (None, Some(_)) => return None,
     };
     match paint {
-        vectorcraft_color::Paint::Solid { color, .. } => hex_string(&color),
+        vectorcraft_color::Paint::Solid { color, .. } => Some(color),
         _ => None,
     }
 }
@@ -495,12 +508,11 @@ fn wire_swatch_clicks(ui: &mut Ui, document: u64, swatch_rects: &[(u64, Rect, bo
 
 /// Open the Color Picker used by Swatches for an entry's recorded colour, when it resolves to one.
 fn open_color_editor(app: &mut VectorcraftApp, id: u64) {
-    let hex = app.session.active().and_then(|st| st.action_studio.find_entry(id).and_then(|e| color_detail(&e.command, &e.params, &st.doc)));
-    let Some(color) = hex.as_deref().and_then(parse_hex_color) else {
+    let color = app.session.active().and_then(|st| st.action_studio.find_entry(id).and_then(|e| color_value_of(&e.command, &e.params, &st.doc)));
+    let Some(c) = color else {
         app.status(tl!("The entry has no single color to edit"));
         return;
     };
-    let c = vectorcraft_color::Color::rgb(f32::from(color.r()) / 255.0, f32::from(color.g()) / 255.0, f32::from(color.b()) / 255.0);
     if let Err(e) = crate::dialogs::color_picker::open_for_action_studio(app, id, c) {
         app.status(e);
     }
@@ -511,6 +523,7 @@ enum Act {
     Play(u64),
     Delete(u64),
     Hotkey(u64, Option<String>),
+    SetLock(u64, Lock),
     Save(u64),
     /// Copy an entry's shown hex code to the clipboard.
     CopyColor(String),
@@ -778,6 +791,13 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                             }
                         }
                     });
+                    let _ = Menu::submenu_row(ui, tl!("Lock"), |ui, _| {
+                        for (label, value) in [(tl!("None"), Lock::None), (tl!("History"), Lock::History), (tl!("Full"), Lock::Full)] {
+                            if MenuItem::new(label).show(ui).ran {
+                                acts.push(Act::SetLock(key, value));
+                            }
+                        }
+                    });
                     if MenuItem::new(tl!("Delete")).enabled(!locked).show(ui).ran {
                         acts.push(Act::Delete(key));
                     }
@@ -869,6 +889,16 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             }
             Act::Hotkey(id, hotkey) => {
                 let _ = app.run("actionStudio.setHotkey", json!({ "id": id, "hotkey": hotkey }));
+            }
+            Act::SetLock(id, lock) => {
+                let name = match lock {
+                    Lock::None => "none",
+                    Lock::History => "history",
+                    Lock::Full => "full",
+                };
+                if let Err(e) = app.run("actionStudio.setLock", json!({ "id": id, "lock": name })) {
+                    app.status(e);
+                }
             }
             Act::Save(id) => save_as_action(app, id),
             Act::CopyColor(hex) => {
@@ -1096,7 +1126,7 @@ fn lock_selected(app: &mut VectorcraftApp, rows: &[Row], ids: &[u64]) {
 fn group_or_ungroup(app: &mut VectorcraftApp, live: &ActionStudio, selected: &[u64], selection: &mut Selection<u64>) {
     let groups: Vec<u64> = selected.iter().copied().filter(|id| live.find_group(*id).is_some()).collect();
     if !groups.is_empty() {
-        ungroup_groups(app, live, &groups);
+        ungroup_groups(app, &groups);
         return;
     }
     let entries: Vec<u64> = selected.iter().copied().filter(|id| live.find_entry(*id).is_some()).collect();
@@ -1124,17 +1154,25 @@ fn group_or_ungroup(app: &mut VectorcraftApp, live: &ActionStudio, selected: &[u
 }
 
 /// Move every child of each selected group back to the top level, in place, so the
-/// groups disband. Groups with any lock on them or their children stay grouped.
-fn ungroup_groups(app: &mut VectorcraftApp, live: &ActionStudio, groups: &[u64]) {
+/// groups disband. Groups protected by a full lock (or holding a full-locked child) stay grouped.
+fn ungroup_groups(app: &mut VectorcraftApp, groups: &[u64]) {
     for id in groups {
-        let Some(group) = live.find_group(*id) else { continue };
-        if group.lock != Lock::None || group.children.iter().any(|e| e.lock != Lock::None) {
+        let Some((locked, at, children)) = app.session.active().and_then(|st| {
+            let live = &st.action_studio;
+            let group = live.find_group(*id)?;
+            let locked = group.lock == Lock::Full || group.children.iter().any(|e| e.lock == Lock::Full);
+            let at = live.nodes.iter().position(|n| n.id() == *id)?;
+            let children: Vec<u64> = group.children.iter().rev().map(|e| e.id).collect();
+            Some((locked, at, children))
+        }) else {
+            continue;
+        };
+        if locked {
             app.status(tl!("Locked groups stay grouped"));
             continue;
         }
-        let Some(at) = live.nodes.iter().position(|n| n.id() == *id) else { continue };
-        for child in group.children.iter().rev() {
-            if app.run("actionStudio.move", json!({ "id": child.id, "index": at })).is_err() {
+        for child_id in children {
+            if app.run("actionStudio.move", json!({ "id": child_id, "index": at })).is_err() {
                 break;
             }
         }
@@ -1289,6 +1327,7 @@ pub(crate) fn menu_rows(_app: &VectorcraftApp) -> Vec<PanelRow> {
         PanelRow::Separator,
         PanelRow::Command(CommandRef::new("ui.actionStudio.pauseRecording")),
         PanelRow::Command(CommandRef::new("ui.actionStudio.recordOnStart")),
+        PanelRow::Command(CommandRef::new("ui.actionStudio.persistLocked")),
         PanelRow::Command(CommandRef::new("ui.actionStudio.playSelected")),
     ]
 }
@@ -1306,6 +1345,10 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     states.set(
         CommandRef::new("ui.actionStudio.recordOnStart"),
         state(tl!("Record on Start"), true).checked(app.session.prefs.action_studio_auto_record),
+    );
+    states.set(
+        CommandRef::new("ui.actionStudio.persistLocked"),
+        state(tl!("Persist Locked Entries"), live.is_some()).checked(live.is_some_and(|l| l.persist_locked)),
     );
     states.set(
         CommandRef::new("ui.actionStudio.playSelected"),
@@ -1328,6 +1371,10 @@ pub(crate) fn run(app: &mut VectorcraftApp, id: &str, _params: &Value) -> Option
         "ui.actionStudio.recordOnStart" => {
             let on = app.session.prefs.action_studio_auto_record;
             Some(app.run("prefs.set", json!({ "key": "actionStudioAutoRecord", "value": !on })))
+        }
+        "ui.actionStudio.persistLocked" => {
+            let on = app.session.active().is_some_and(|st| st.action_studio.persist_locked);
+            Some(app.run("actionStudio.setPersistLocked", json!({ "persist": !on })))
         }
         "ui.actionStudio.playSelected" => {
             let active = app.session.active()?;
@@ -1836,7 +1883,7 @@ mod tests {
         crate::dialogs::color_picker::pump(&mut app, &ctx);
         assert!(crate::dialogs::color_picker::open_picker(&app).is_none(), "confirming closes the picker");
         let params = app.session.active().unwrap().action_studio.find_entry(fill_id).unwrap().params.clone();
-        assert_eq!(params, json!({ "color": "#00FF00" }), "confirming writes the picked colour back");
+        assert_eq!(params, json!({ "color": [0.0, 1.0, 0.0] }), "confirming writes the picked colour in its native model");
         assert_eq!(entry_ids(&app, "paint.setFill").len(), 1, "no duplicate fill entry is recorded");
     }
 

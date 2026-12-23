@@ -338,7 +338,10 @@ pub(super) fn update_action_studio_effect(
     }
     let mut inner = outer.get("params").and_then(Value::as_object).cloned().unwrap_or_default();
     inner.extend(edited);
-    outer.insert("params".to_string(), Value::Object(inner));
+    let inner_val = Value::Object(inner);
+    let validated_id = outer.get("effect").and_then(Value::as_str).unwrap_or(effect_id);
+    vectorcraft_engine::cmd::validate_effect_params("effect.apply", validated_id, &inner_val).map_err(|e| e.to_string())?;
+    outer.insert("params".to_string(), inner_val);
     app.run("actionStudio.setParams", json!({ "id": entry_id, "params": Value::Object(outer) })).map(|_| ())
 }
 

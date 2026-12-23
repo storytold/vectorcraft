@@ -25,6 +25,9 @@ const KEY: &str = "actionStudioLimit";
 pub struct LimitFields {
     /// Entries kept at most.
     pub limit: u32,
+    /// The `(uid, reverts)` identity of the document the dialog opened for.
+    #[serde(skip)]
+    pub document: Option<(u64, u64)>,
 }
 
 /// OK is always on; the command refuses a limit that is not a count.
@@ -40,8 +43,10 @@ pub struct LiveLimitDialog {
 
 /// Open History Limit with the active document's limit now.
 pub fn open(app: &mut VectorcraftApp) -> Result<(), String> {
-    let limit = app.session.active().map_or(0, |st| u32::try_from(st.action_studio.limit).unwrap_or(ActionStudio::MAX_LIMIT as u32));
-    let dialog = LiveLimitDialog { id: dialog_id(KEY), form: Form::new(LimitFields { limit }, check) };
+    let active = app.session.active();
+    let limit = active.map_or(0, |st| u32::try_from(st.action_studio.limit).unwrap_or(ActionStudio::MAX_LIMIT as u32));
+    let document = active.map(|st| (st.uid, st.reverts));
+    let dialog = LiveLimitDialog { id: dialog_id(KEY), form: Form::new(LimitFields { limit, document }, check) };
     open_dialog(app, dialog)
 }
 
@@ -57,6 +62,10 @@ impl ActionDialog for LiveLimitDialog {
     }
 
     fn run(app: &mut VectorcraftApp, fields: LimitFields) -> Result<(), String> {
+        let now = app.session.active().map(|st| (st.uid, st.reverts));
+        if now != fields.document {
+            return Err("The document changed while History Limit was open".to_string());
+        }
         app.run("actionStudio.setLimit", serde_json::json!({ "limit": fields.limit })).map(|_| ())
     }
 }
