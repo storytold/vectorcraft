@@ -5444,6 +5444,30 @@ fn an_opaque_reshaped_stroke_of_a_clipping_layer_keeps_flattened_art_as_paths() 
     assert!(images == 0 && paths > 0, "{images} images and {paths} paths");
 }
 
+/// A see-through stroke without a width on the clipping path of a clipping layer paints nothing, so
+/// see-through art in the layer is still flattened as paths.
+#[test]
+fn an_empty_see_through_stroke_of_a_clipping_layer_keeps_flattened_art_as_paths() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = session();
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let mut strokes = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0);
+    let mut empty = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 0.0).stroke().unwrap().clone();
+    empty.opacity = 0.5;
+    strokes.items.push(vectorcraft_doc::AppearanceItem::Stroke(empty));
+    let mut clip = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(100.0, 100.0, 300.0, 200.0)), strokes);
+    clip.set_clipping_path(true);
+    let mut clipped = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 400.0, 300.0)), look(BLUE));
+    clipped.opacity = 0.5;
+    let l = Arc::make_mut(&mut d.layers[0]);
+    *l.children_mut().unwrap() = vec![Arc::new(clip), Arc::new(clipped)];
+    l.set_clips(true);
+    let v = s.execute("document.exportPdf", &json!({"compatibility": "1.3", "preserveEditing": false})).unwrap();
+    assert!(warns_flattened(&v), "{:?}", v["warnings"]);
+    let (images, paths) = pdf_contents(&decode(&v));
+    assert!(images == 0 && paths > 0, "{images} images and {paths} paths");
+}
+
 /// Flatten Transparency and the Flattener Preview count the see-through brush of a clip group's
 /// clipping path, and the result keeps the part of the brush art outside the path. A clip group that
 /// is a clipping path itself paints nothing.

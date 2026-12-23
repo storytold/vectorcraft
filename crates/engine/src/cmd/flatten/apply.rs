@@ -3043,11 +3043,25 @@ fn clip_paint_may_flatten(d: &Document, clip: &Node, o: &FlattenOptions, brushes
             }
     };
     let paint = clip.clip_paint();
-    [paint.background, paint.fill, paint.stroke].iter().flatten().any(|part| {
+    [paint.background, paint.fill, paint.stroke].into_iter().flatten().any(|mut part| {
+        remove_empty_strokes(&mut part);
         let mut found = false;
         part.walk(&mut |n| found = found || (n.visible && n.appearance.items.iter().any(may)));
-        found || baked_art_shows_transparency(d, part, o)
+        found || baked_art_shows_transparency(d, &part, o)
     })
+}
+
+/// Remove the strokes of `n` and of the art in it that have no width and no effects. They paint
+/// nothing, but their opacity counts as transparency.
+fn remove_empty_strokes(n: &mut Node) {
+    for i in (0..n.appearance.items.len()).rev() {
+        if matches!(&n.appearance.items[i], AppearanceItem::Stroke(s) if s.width <= 0.0 && s.effects.is_empty()) {
+            n.appearance.remove_item(i);
+        }
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        remove_empty_strokes(Arc::make_mut(c));
+    }
 }
 
 /// Whether `n`, art of `d`, still shows transparency that `o` flattens once the effects that become
