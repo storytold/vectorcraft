@@ -163,7 +163,8 @@ pub type OutlineHook<'a> = &'a dyn Fn(&Node) -> Option<Node>;
 /// the art it draws, a group, layer or compound shape with a Pathfinder effect as the shapes the
 /// operation leaves, and type and symbol instances as their art through `hook`. Each path of a group
 /// or layer has the fills and strokes of the groups around it, as [`member_shapes`] paints them:
-/// not on the art of a symbol instance. Past
+/// not on the art of a symbol instance, unless the instance is in an envelope or a Pathfinder effect
+/// made pieces of that art. Past
 /// [`SYMBOL_ART_MAX_NODES`](crate::SYMBOL_ART_MAX_NODES) objects of symbol art, further
 /// instances add nothing. The swatches and patterns that live-effect plug-ins painting their
 /// pieces name are looked up in `doc` ([`shape_art`]).
@@ -201,18 +202,18 @@ fn leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &S
     leaves_in(doc, n, hook, nodes, out, &mut vec![]);
 }
 
-/// [`leaves`], with the indices in `out` of the shapes that symbol instances give added to
-/// `instances`, in order: the fills and strokes of the groups around an instance do not paint it.
+/// [`leaves`], with the indices in `out` of the shapes that the symbol instances among the members
+/// of `n` give ([`is_instance`]) added to `instances`, in order: the fills and strokes of the groups
+/// around an instance do not paint it.
 fn leaves_in(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes, out: &mut Vec<Node>, instances: &mut Vec<usize>) {
-    let is_instance = matches!(n.kind, NodeKind::SymbolInstance { .. });
     if !n.visible {
         return;
     }
     // A blend, an envelope, an object with a warp, or a group or compound shape with a Pathfinder
     // effect takes part as the art it draws.
     if let Some(art) = shape_art_in(doc, n, hook, nodes) {
-        let first = out.len();
-        leaves(doc, &art, hook, nodes, out);
+        let (first, held) = (out.len(), instances.len());
+        leaves_in(doc, &art, hook, nodes, out, instances);
         // Visible geometry that a Pathfinder or geometry effect removes still takes part.
         let drawn = out.get(first..).unwrap_or_default();
         if !nodes.spent()
@@ -220,6 +221,7 @@ fn leaves_in(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes:
             && ((!drawn.is_empty() && has_visible_geometry(doc, n, hook, nodes, false)) || holds_operation(doc, n, hook, nodes))
         {
             out.truncate(first);
+            instances.truncate(held);
             out.push(empty_operand(n));
         }
         // Every path of a live object's, type's or symbol instance's art, every piece of a path
@@ -231,9 +233,6 @@ fn leaves_in(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes:
             for l in out.iter_mut().skip(first) {
                 within(l, n);
             }
-        }
-        if is_instance {
-            instances.extend(first..out.len());
         }
         return;
     }
@@ -247,7 +246,13 @@ fn leaves_in(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes:
             None => {
                 let first = out.len();
                 for c in children {
+                    let (from, held) = (out.len(), instances.len());
                     leaves_in(doc, c, hook, nodes, out, instances);
+                    if is_instance(c) {
+                        // All its shapes, those of the instances in its art included.
+                        instances.truncate(held);
+                        instances.extend(from..out.len());
+                    }
                 }
                 if has_own_paint(n) {
                     let mut own = Appearance { items: n.appearance.items.clone(), contents_index: n.appearance.contents_index, ..Default::default() };
@@ -284,25 +289,38 @@ fn leaves_in(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes:
                     _ => art,
                 };
                 let first = out.len();
-                leaves(doc, &art, None, nodes, out);
+                leaves_in(doc, &art, None, nodes, out, instances);
                 for l in out.iter_mut().skip(first) {
                     within(l, n);
-                }
-                if is_instance {
-                    instances.extend(first..out.len());
                 }
             }
         }
     }
 }
 
+/// Is `n` a symbol instance, or the art that [`outline_marked`] gave for one?
+fn is_instance(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::SymbolInstance { .. }) || n.extras().instance_art
+}
+
+/// The art `hook` gives for `n`, marked as that of a symbol instance when `n` is one
+/// ([`vectorcraft_doc::NodeExtras::instance_art`]).
+fn outline_marked(hook: OutlineHook, n: &Node) -> Option<Node> {
+    let mut art = hook(n)?;
+    if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+        art.extras_mut().instance_art = true;
+    }
+    Some(art)
+}
+
 /// `art`, the art `hook` gave an instance of the symbol named `symbol`, with the live objects and
 /// the instances of other symbols inside it given as their art
-/// ([`crate::reshape::symbol_art_with`]). The art of each of those instances carries the geometry
-/// effects of its own active fill and stroke ([`crate::reshape::add_instance_row_effects`]).
+/// ([`crate::reshape::symbol_art_with`]). The art of each of those instances is marked
+/// ([`outline_marked`]) and carries the geometry effects of its own active fill and stroke
+/// ([`crate::reshape::add_instance_row_effects`]).
 fn instance_art(doc: Option<&Document>, art: &Node, hook: OutlineHook, nodes: &SymbolNodes, symbol: &str) -> Node {
     let drawn = |m: &Node| {
-        let mut a = hook(m)?;
+        let mut a = outline_marked(hook, m)?;
         crate::reshape::add_instance_row_effects(doc, m, &mut a);
         Some(a)
     };
@@ -664,7 +682,8 @@ fn shape_art_in(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nod
 /// [`shape_art_in`] before the groups inside the art pass on their transparency.
 fn reshaped_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes) -> Option<Node> {
     let fx = crate::reshape::geometry_effects(n);
-    let outline = hook.unwrap_or(&crate::outline_text);
+    let marked = |m: &Node| outline_marked(hook.unwrap_or(&crate::outline_text), m);
+    let outline: OutlineHook = &marked;
     // A Pathfinder operation runs before the geometry effects of its group, as on the canvas.
     if let Some(mut m) = operated(doc, n, hook, nodes) {
         if !fx.is_empty() {
@@ -1286,11 +1305,12 @@ pub fn has_container_appearance(n: &Node) -> bool {
 /// objects evaluated; a compound shape as its area, with the symbol instances among its members
 /// as their symbols' art from `doc`; a clip group or clipping layer (`n` itself or one among its
 /// members) as the region its clipping path clips to ([`crate::clip::clip_outline`]), so members
-/// it hides add nothing. Images, other symbol instances and guides add nothing. A Repeat counts the
+/// it hides add nothing. Images, other symbol instances, the art marked as that of an instance
+/// ([`vectorcraft_doc::NodeExtras::instance_art`]) and guides add nothing. A Repeat counts the
 /// Repeats in the art of `doc`'s symbols that its instances show toward its instance budget.
 pub fn member_shapes(doc: Option<&Document>, n: &Node) -> Vec<(PathData, FillRule)> {
     fn push(doc: Option<&Document>, n: &Node, out: &mut Vec<(PathData, FillRule)>) {
-        if !n.visible {
+        if !n.visible || n.extras().instance_art {
             return;
         }
         match &n.kind {

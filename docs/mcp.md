@@ -11316,7 +11316,8 @@ painted with the compound shape's fills and strokes: one with Crop, which has no
 part without area, and one with Outline as the outlines of its area. When the compound shape has a fill, those outlines
 take part filled, a hole in the area included, as on the canvas.
 The own fills and strokes of a nested group or layer go on each of its paths, below or above the path's own as the
-group's Contents row says, but not on the art of a symbol instance in it. With `removeUnpainted`, Divide and Outline
+group's Contents row says, but not on the art of a symbol instance in it, at any depth. An instance in an envelope and
+the pieces that a nested Pathfinder effect makes of an instance do take them. With `removeUnpainted`, Divide and Outline
 therefore keep the pieces that such a fill paints. An unplaced gradient spans the whole nested group.
 
 ```json

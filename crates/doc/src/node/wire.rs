@@ -558,6 +558,7 @@ impl From<NodeWire> for Node {
             graph_design_art: w.graph_design_art,
             type_outlines: w.type_outlines,
             inline_art: false,
+            instance_art: false,
             outlined_text_stroke: false,
             converted_type: false,
             repeater_copies: false,

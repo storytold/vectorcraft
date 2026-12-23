@@ -2662,6 +2662,66 @@ fn a_nested_groups_own_fill_leaves_symbol_instances_as_they_are() {
     }
 }
 
+/// Gives an instance of the symbol "holder" as [`filled_group_with_instance`] and one of any
+/// other symbol as the red square 7.
+fn holder_hook(n: &Node) -> Option<Node> {
+    let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return None };
+    let art = if symbol == "holder" { filled_group_with_instance() } else { sq(7, 20.0, Color::rgb(1.0, 0.0, 0.0)) };
+    Some(Node::group(n.id, vec![art]))
+}
+
+/// A group with a green fill of its own over the black square 6 and an instance of "square".
+fn filled_group_with_instance() -> Arc<Node> {
+    let instance = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "square".into(), xf: craft_geom::Affine::IDENTITY });
+    Arc::new(with_green_fill(Node::group(NodeId(11), vec![sq(6, 0.0, Color::BLACK), Arc::new(instance)])))
+}
+
+/// The id of each path that `n` takes part as and the number of fills and strokes that paint it.
+fn painted_leaves(n: &Node) -> Vec<(NodeId, usize)> {
+    member_leaves(None, n, Some(&holder_hook)).iter().map(|l| (l.id, l.appearance.items.iter().filter(|i| paints(i)).count())).collect()
+}
+
+/// The own fill of a group inside a symbol's art, a blend or a group with a geometry effect does not
+/// paint the instance of another symbol in that group: the canvas leaves it out ([`member_shapes`]).
+#[test]
+fn a_filled_group_in_a_symbol_or_a_live_object_leaves_the_instances_in_it_as_they_are() {
+    let moved = || effect("distort.transform", serde_json::json!({"moveH": 5}));
+    let filled = filled_group_with_instance();
+    assert_eq!(member_shapes(None, &filled).len(), 1, "the canvas paints the square");
+    let holder = Node::new(NodeId(2), NodeKind::SymbolInstance { symbol: "holder".into(), xf: craft_geom::Affine::IDENTITY });
+    let blend = Node::new(NodeId(4), NodeKind::Blend { children: vec![filled.clone()], spec: Default::default() });
+    for (name, n) in [
+        ("an instance", holder.clone()),
+        ("an instance with an effect", with_effect(holder, moved())),
+        ("a blend", blend),
+        ("a group with an effect", with_effect((*filled).clone(), moved())),
+    ] {
+        let n = Node::group(NodeId(12), vec![Arc::new(n)]);
+        assert_eq!(painted_leaves(&n), [(NodeId(6), 2), (NodeId(7), 1)], "{name}");
+    }
+    // Inside another group with an effect, the fill is art of its own, over the square alone.
+    let inner = with_effect((*filled).clone(), moved());
+    let outer = with_effect(Node::group(NodeId(12), vec![Arc::new(inner)]), moved());
+    assert_eq!(painted_leaves(&outer), [(NodeId(6), 1), (NodeId(7), 1), (NodeId(11), 1)]);
+}
+
+/// An envelope distorts the art of the instances in it, so the own fill of a group in the envelope
+/// paints that art too, as on the canvas.
+#[test]
+fn a_filled_group_in_an_envelope_paints_the_instances_in_it() {
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
+    let kind = EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 };
+    let envelope = NodeKind::Envelope {
+        content: vec![filled_group_with_instance()],
+        kind: Box::new(kind),
+        frame: Box::new(craft_geom::Affine::IDENTITY),
+        options: EnvelopeOptions::default(),
+        fidelity: 50.0,
+        editing: false,
+    };
+    assert_eq!(painted_leaves(&Node::new(NodeId(4), envelope)), [(NodeId(6), 2), (NodeId(7), 2)]);
+}
+
 /// An unplaced gradient in a nested group's own fill spans the whole group.
 #[test]
 fn a_nested_groups_own_gradient_spans_its_members() {
