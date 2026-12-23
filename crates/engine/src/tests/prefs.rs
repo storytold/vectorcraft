@@ -1328,6 +1328,43 @@ fn marked_size_reference_snaps_selection_resize_only_when_enabled() {
     assert_eq!(resize(&mut s), 62.0);
 }
 
+/// Snap to Slices: a moved object lines up with a user slice's edge only while the preference and
+/// Smart Guides are on, snapping is allowed and the slices are shown (locked ones count), and with
+/// Snap Only to the Active Artboard on, only while the slice touches that artboard.
+#[test]
+fn a_move_lines_up_with_a_slice_only_with_snap_to_slices_on() {
+    use vectorcraft_tools::PointerKind::{Down, Drag, Up};
+
+    let mut s = new_doc();
+    let id = square(&mut s, 100.0, 300.0);
+    s.execute("object.slice.create", &json!({"x": 260, "y": 20, "width": 30, "height": 60})).unwrap();
+    s.execute("select.set", &json!({ "ids": [id.0] })).unwrap();
+    let on = ViewInfo { smart_guides: true, snap_to_point: false, ..ViewInfo::default() };
+    s.select_tool("selection", on).unwrap();
+    // Grabbed by its center, clear of the corner widgets. The right edge, dragged to 257, is 3 pt left of the slice.
+    let moved = |s: &mut Session, v: ViewInfo| {
+        gesture(s, v, &[(Down, 125.0, 325.0), (Drag, 190.0, 325.0), (Drag, 232.0, 325.0), (Up, 232.0, 325.0)]);
+        let x = top_left(s, id).0;
+        s.execute("edit.undo", &json!({})).unwrap();
+        x
+    };
+    assert_eq!(moved(&mut s, on), 207.0, "off by default");
+    set_pref(&mut s, "snapToSlices", json!(true));
+    assert_eq!(moved(&mut s, on), 210.0);
+    assert_eq!(moved(&mut s, ViewInfo { smart_guides: false, ..on }), 207.0, "Smart Guides off");
+    s.execute("view.slices.lock", &json!({"locked": true})).unwrap();
+    assert_eq!(moved(&mut s, on), 210.0, "a locked slice is still shown");
+    s.execute("view.slices.hide", &json!({"hidden": true})).unwrap();
+    assert_eq!(moved(&mut s, on), 207.0, "hidden slices");
+    s.execute("view.slices.hide", &json!({"hidden": false})).unwrap();
+    s.execute("artboard.new", &json!({"x": 500, "y": 0, "width": 400, "height": 400})).unwrap();
+    set_pref(&mut s, "snapActiveArtboardOnly", json!(true));
+    assert_eq!(moved(&mut s, on), 210.0, "the slice lies on the active artboard");
+    assert_eq!(moved(&mut s, ViewInfo { artboard: 1, ..on }), 207.0, "the other artboard is the active one");
+    set_pref(&mut s, "allowSnapping", json!(false));
+    assert_eq!(moved(&mut s, on), 207.0, "snapping suspended");
+}
+
 /// View › Snap to Point with Selection & Anchor Display › Snap to Point's distance (#394): with
 /// Smart Guides off, the point a selection is dragged by lands on an anchor within 2 px.
 #[test]
@@ -2659,6 +2696,48 @@ fn highlight_substituted_fonts_preference_is_on_by_default_and_saved() {
     // Preferences saved before the key existed read it as on.
     let old: Prefs = serde_json::from_value(json!({"highlightAlternateGlyphs": true})).unwrap();
     assert!(old.highlight_substituted_fonts);
+}
+
+/// Preferences › Type › Invert Colors Under Selected Text: off by default and in preferences saved without it, listed in
+/// the Type category, saved with the other preferences, and only ever a boolean.
+#[test]
+fn invert_text_selection_preference_is_off_by_default_and_saved() {
+    let mut s = Session::new();
+    assert!(!s.prefs.invert_text_selection, "off by default");
+    let spec = crate::cmd::prefscmds::PREF_SPECS.iter().find(|p| p.key == "invertTextSelection").expect("listed");
+    assert_eq!((spec.category, spec.label), ("Type", "Invert Colors Under Selected Text"));
+    assert!(s.execute("prefs.set", &json!({"key": "invertTextSelection", "value": "yes"})).is_err());
+    assert!(!s.prefs.invert_text_selection, "a refused value changes nothing");
+    set_pref(&mut s, "invertTextSelection", json!(true));
+    let saved: Prefs = serde_json::from_value(serde_json::to_value(&s.prefs).unwrap()).unwrap();
+    assert!(saved.invert_text_selection);
+    let old: Prefs = serde_json::from_value(json!({"highlightAlternateGlyphs": true})).unwrap();
+    assert!(!old.invert_text_selection);
+}
+
+/// Turned on without a window that can invert colors, Invert Colors Under Selected Text is stored, and `prefs.set`,
+/// `prefs.list` and `prefs.import` say that it is inactive. Turned off, or with such a window, nothing warns.
+#[test]
+fn inverted_text_selection_warns_without_a_window_that_can_invert() {
+    let key = "invertTextSelection";
+    for (value, can_invert) in [(true, false), (true, true), (false, false)] {
+        let mut s = Session::new();
+        s.can_invert_text_selection = can_invert;
+        let warned = |reply: &Value| reply["warnings"].as_array().is_some_and(|w| w.iter().any(|w| w.as_str().unwrap().contains(key)));
+        let expected = value && !can_invert;
+        let set = s.execute("prefs.set", &json!({"key": key, "value": value})).unwrap();
+        assert_eq!((&set[key], warned(&set)), (&json!(value), expected), "{set}");
+        let list = s.execute("prefs.list", &json!({})).unwrap();
+        let row = list.as_array().unwrap().iter().find(|row| row["key"] == key).unwrap();
+        assert_eq!(warned(row), expected, "{row}");
+        for imported_value in [json!(value), json!(value.to_string())] {
+            s.prefs.invert_text_selection = !value;
+            let file = json!({"format": PREFS_FORMAT, "version": 1, "prefs": {key: imported_value}}).to_string();
+            let import = s.execute("prefs.import", &json!({"data": file})).unwrap();
+            assert_eq!((&import["imported"], warned(&import)), (&json!(1), expected), "{import}");
+            assert_eq!(s.prefs.invert_text_selection, value);
+        }
+    }
 }
 
 /// Preferences › Performance › Real-time Drawing and Editing (#394): off, the document isn't

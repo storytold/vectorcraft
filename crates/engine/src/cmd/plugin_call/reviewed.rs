@@ -766,6 +766,7 @@ pub(super) const ALLOWED: &[&str] = &[
     "type.resetTracking",
     "type.retype",
     "type.retypeFonts",
+    "type.retypeSimilar",
     "type.ruby",
     "type.scaleTextAttributes",
     "type.size.decrease",
