@@ -3297,9 +3297,12 @@ fn shows_clip(n: &Node) -> bool {
 ///
 /// Where fills or strokes of a sublayer or group paint its members, or those of one around it do
 /// (`painted` for the members of `layer`), the members whose clipping paths show ([`shows_clip`]) go
-/// in copies of their own, without these fills and strokes, which would paint the outlines of the
-/// clipping paths with nothing else shown. Each run of members in paint order has one copy, with the
-/// opacity, blend mode, mask and effects of the sublayer or group.
+/// apart from the others, without these fills and strokes, which would paint the outlines of the
+/// clipping paths with nothing else shown. Each run of members in paint order has a copy of the
+/// sublayer or group, with its opacity, blend mode, mask and effects. A sublayer or group with an
+/// opacity, blend mode or mask has one copy for all runs instead, and its fills and strokes are on a
+/// group around each run that they paint. It keeps a copy for each run when a sublayer or group
+/// around it paints them too, when it has effects, or when the runs would nest too deep.
 fn take_unflattened(d: &mut Document, layer: &mut Node, painted: bool) -> Vec<Arc<Node>> {
     let painted = painted && !layer.clips();
     let clip = layer.children().filter(|_| layer.clips()).and_then(|c| c.first().cloned());
@@ -3313,15 +3316,47 @@ fn take_unflattened(d: &mut Document, layer: &mut Node, painted: bool) -> Vec<Ar
             let inner = Arc::make_mut(&mut c);
             // Its gradients keep the place they have on all of its art.
             let look = effects::pinned_container_appearance(d, inner).map_or_else(|| inner.appearance.clone(), Into::into);
-            let painted = painted || look.items.iter().any(effects::paints);
-            let members = take_unflattened(d, inner, painted);
+            let paints = painted || look.items.iter().any(effects::paints);
+            let members = take_unflattened(d, inner, paints);
             if !members.is_empty() {
                 let shown = inner.children_mut().map(std::mem::take).unwrap_or_default();
-                let runs: Vec<Vec<Arc<Node>>> = if painted && !inner.clips() {
+                let mut runs: Vec<Vec<Arc<Node>>> = if paints && !inner.clips() {
                     members.chunk_by(|a, b| shows_clip(a) == shows_clip(b)).map(<[_]>::to_vec).collect()
                 } else {
                     vec![members]
                 };
+                // One copy composites all runs together. Its fills and strokes move into it, to a group
+                // around each run they paint. Effects can draw differently without the paint next to
+                // them: Pathfinder leaves it out, and copies of Transform stack with it.
+                if runs.len() > 1 && !painted && !inner.has_default_transparency() && !inner.appearance.effects.iter().any(|e| e.visible) {
+                    use vectorcraft_doc::depth::{DrawnHeights, MAX_DEPTH, MAX_DRAWN_DEPTH};
+
+                    let mut members = vec![];
+                    for run in &runs {
+                        if run.iter().any(|c| shows_clip(c)) {
+                            members.extend(run.iter().cloned());
+                            continue;
+                        }
+                        let id = d.alloc_id();
+                        let mut part = if run.iter().any(|c| c.is_layer()) { Node::new(id, inner.kind.clone()) } else { Node::group(id, vec![]) };
+                        if part.is_layer() {
+                            part.name = inner.name.clone();
+                        }
+                        part.appearance.items = look.items.clone();
+                        part.appearance.contents_index = look.contents_index;
+                        if let Some(children) = part.children_mut() {
+                            *children = run.clone();
+                        }
+                        members.push(Arc::new(part));
+                    }
+                    // `members` are two levels deeper than `inner`: in the clip group that
+                    // [`group_clip_layers`] adds and in the copy.
+                    let depth = d.ancestry(inner.id).map_or(0, |a| a.len()) + 2;
+                    let (nested, drawn) = (DrawnHeights::default(), DrawnHeights::of(d));
+                    if members.iter().all(|m| nested.deepest(m, depth) <= MAX_DEPTH && drawn.deepest(m, depth) <= MAX_DRAWN_DEPTH) {
+                        runs = vec![members];
+                    }
+                }
                 for members in runs {
                     let mut copy = d.reid(inner);
                     if let Some(children) = copy.children_mut() {

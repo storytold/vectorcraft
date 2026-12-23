@@ -5876,6 +5876,127 @@ fn flattening_a_clipping_layer_keeps_the_stroke_of_a_group_on_its_hidden_objects
     }
 }
 
+/// A clipping layer with a see-through stroke on its clipping path that holds a group with a black
+/// stroke at 50% opacity, as `edit` changes it. The group holds a green box, a clip group that shows
+/// a red box and holds a hidden one, and a second green box that overlaps the first one. Both green
+/// boxes are hidden → the layer and the green boxes.
+fn stroked_group_around_a_clip_group(
+    edit: impl FnOnce(&mut Document, Node) -> Node,
+) -> (Session, vectorcraft_doc::NodeId, [vectorcraft_doc::NodeId; 2]) {
+    let mut s = session();
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let red = Paint::solid(Color::rgb8(RED[0], RED[1], RED[2]));
+    let mut clip = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(100.0, 100.0, 300.0, 200.0)), Appearance::basic(Paint::None, red, 20.0));
+    clip.appearance.stroke_mut().unwrap().opacity = 0.5;
+    clip.set_clipping_path(true);
+    let green = [0, 160, 64];
+    let boxed = |d: &mut Document, rect, color| Node::path(d.alloc_id(), shapes::rectangle(rect), look(color));
+    let art = boxed(d, Rect::new(0.0, 0.0, 400.0, 300.0), BLUE);
+    let mut below = boxed(d, Rect::new(120.0, 130.0, 180.0, 170.0), green);
+    let mut above = boxed(d, Rect::new(140.0, 130.0, 200.0, 170.0), green);
+    let mut clipped = boxed(d, Rect::new(220.0, 120.0, 280.0, 180.0), green);
+    (below.visible, above.visible, clipped.visible) = (false, false, false);
+    let hidden = [below.id, above.id];
+    let mut inner_clip = boxed(d, Rect::new(230.0, 130.0, 270.0, 170.0), green);
+    inner_clip.appearance = Appearance::default().into();
+    inner_clip.set_clipping_path(true);
+    let shown = boxed(d, Rect::new(220.0, 120.0, 280.0, 180.0), RED);
+    let mut clip_group = Node::group(d.alloc_id(), vec![Arc::new(inner_clip), Arc::new(shown), Arc::new(clipped)]);
+    clip_group.set_clips(true);
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(below), Arc::new(clip_group), Arc::new(above)]);
+    group.opacity = 0.5;
+    group.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 10.0).into();
+    let group = edit(d, group);
+    let l = Arc::make_mut(&mut d.layers[0]);
+    let layer = l.id;
+    *l.children_mut().unwrap() = vec![Arc::new(clip), Arc::new(art), Arc::new(group)];
+    l.set_clips(true);
+    (s, layer, hidden)
+}
+
+/// Hidden objects below and above a clip group in a stroked group at 50% opacity, in a flattened
+/// clipping layer, still composite together: where they overlap once shown, the art below shows
+/// through the opacity of the group once.
+#[test]
+fn flattening_a_clipping_layer_composites_the_hidden_objects_of_a_stroked_group_together() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let green = [0, 160, 64];
+    let (mut s, layer, hidden) = stroked_group_around_a_clip_group(|_, group| group);
+    let with_hidden = |s: &mut Session| {
+        let show = |s: &mut Session, visible| {
+            let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            for id in hidden {
+                d.node_mut(id).unwrap().visible = visible;
+            }
+        };
+        show(s, true);
+        let shown = picture(s);
+        show(s, false);
+        shown
+    };
+    let before = with_hidden(&mut s);
+    let r = s.execute("object.flattenTransparency", &json!({"ids": [layer.0]})).unwrap();
+    assert!(r["vector"].as_u64().unwrap() + r["rasterized"].as_u64().unwrap() > 0, "{r}");
+    let after = with_hidden(&mut s);
+    // On the stroke around the lower object, in the overlap, and in the upper object alone.
+    let half = |color: [u8; 3]| [0, 1, 2].map(|i| BLUE[i].midpoint(color[i]));
+    for (picture, image) in [("before", &before), ("after", &after)] {
+        for ((x, y), expected) in [((117, 150), half([0; 3])), ((160, 150), half(green)), ((190, 150), half(green))] {
+            let shown = picture_at(image, x, y);
+            assert!(near(shown, expected), "{picture}: {shown:?} at {x}, {y}");
+        }
+    }
+    vectorcraft_testkit::invariants::check_document(&s.doc().unwrap().doc).unwrap();
+}
+
+/// The hidden objects of a stroked group with a Pathfinder effect, or a Transform effect that makes a
+/// copy, in a flattened clipping layer, stay in a group that has both the stroke and the effect.
+/// Pathfinder leaves out the strokes of the groups in its group, and the copies of Transform hide
+/// parts of them.
+#[test]
+fn flattening_a_clipping_layer_keeps_the_stroke_of_a_group_next_to_its_effects() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    for (effect, params) in [("pathfinder.add", json!({})), ("distort.transform", json!({"moveH": 20, "copies": 1}))] {
+        let (mut s, layer, hidden) = stroked_group_around_a_clip_group(|_, mut group| {
+            group.appearance.effects.push(vectorcraft_doc::Effect { id: effect.into(), params, visible: true });
+            group
+        });
+        let r = s.execute("object.flattenTransparency", &json!({"ids": [layer.0]})).unwrap();
+        assert!(r["vector"].as_u64().unwrap() + r["rasterized"].as_u64().unwrap() > 0, "{effect}: {r}");
+        let d = &s.doc().unwrap().doc;
+        for id in hidden {
+            let holder = &d.node(d.parent_of(id).unwrap()).unwrap().appearance;
+            let strokes = holder.items.iter().filter(|i| !i.is_fill()).count();
+            assert_eq!((strokes, holder.effects.len()), (1, 1), "{effect}: the group around {id:?}");
+        }
+    }
+}
+
+/// Hidden objects nested almost as deep as a document allows do not stop a clipping layer from being
+/// flattened, and the deepest one ends at the limit.
+#[test]
+fn flattening_a_clipping_layer_keeps_deep_hidden_objects_of_a_stroked_group() {
+    use vectorcraft_doc::depth::MAX_DEPTH;
+
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut s, layer, [below, _]) = stroked_group_around_a_clip_group(|d, mut group| {
+        // The first box goes into a hidden group.
+        let members = group.children_mut().unwrap();
+        let mut holder = Node::group(d.alloc_id(), vec![members[0].clone()]);
+        holder.visible = false;
+        members[0] = Arc::new(holder);
+        // The box is two levels deeper than the group, and the layer is the first level.
+        for _ in 0..MAX_DEPTH - 5 {
+            group = Node::group(d.alloc_id(), vec![Arc::new(group)]);
+        }
+        group
+    });
+    assert_eq!(s.doc().unwrap().doc.ancestry(below).unwrap().len(), MAX_DEPTH - 1);
+    let r = s.execute("object.flattenTransparency", &json!({"ids": [layer.0]})).unwrap();
+    assert!(r["vector"].as_u64().unwrap() + r["rasterized"].as_u64().unwrap() > 0, "{r}");
+    assert_eq!(s.doc().unwrap().doc.ancestry(below).unwrap().len(), MAX_DEPTH);
+}
+
 /// The gradient that a group in a flattened clipping layer fills its art with keeps its place on a
 /// hidden object of the group.
 #[test]
