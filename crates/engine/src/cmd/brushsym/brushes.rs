@@ -1024,12 +1024,16 @@ fn compound_brush_below_paint(n: &Node) -> Result<bool> {
 
 /// `n`, a compound shape's evaluated art, whose paths each paint one fill or stroke, with each
 /// brushed path in it, at any depth, replaced by its brush art. Paths whose fill or stroke is hidden
-/// stay, hidden ([`keeps_hidden_row`]); the other paths that paint nothing are left out.
-fn expand_brushes_within(d: &Document, n: &Node) -> Node {
+/// stay, hidden ([`keeps_hidden_row`]); the other paths that paint nothing are left out. A path whose
+/// fill or stroke has a random Transform effect becomes the art it draws ([`random_row_art`]).
+fn expand_brushes_within(d: &Document, n: &Node) -> Result<Node> {
     if brush::has_brush(n)
         && let Some(g) = brush::expand(d, n)
     {
-        return g;
+        return Ok(g);
+    }
+    if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
+        return random_row_art(d, n);
     }
     let mut out = n.clone();
     if let NodeKind::Group { children, .. } = &mut out.kind {
@@ -1038,10 +1042,28 @@ fn expand_brushes_within(d: &Document, n: &Node) -> Node {
                 || c.appearance.items.iter().any(|item| vectorcraft_render::effects::paints(item) || keeps_hidden_row(item))
         });
         for c in children {
-            *c = Arc::new(expand_brushes_within(d, c));
+            *c = Arc::new(expand_brushes_within(d, c)?);
         }
     }
-    out
+    Ok(out)
+}
+
+/// `n`, a path with one fill or stroke, as the art it draws when that row paints with a Transform
+/// effect with Random on: the object's id seeds Random, and each expanded path gets an id of its
+/// own. An error when the row's effects cannot be applied in full. Any other path stays as it is, a
+/// hidden row's included.
+fn random_row_art(d: &Document, n: &Node) -> Result<Node> {
+    use crate::cmd::expand;
+    use vectorcraft_render::effects;
+
+    if !n.appearance.items.iter().any(effects::paints) || !expand::has_seeded(n) {
+        return Ok(n.clone());
+    }
+    effects::try_whole_effects(|| expand::bake_seeded(d, n)).ok().flatten().ok_or_else(|| {
+        EngineError::Other(
+            "a fill or stroke of the compound shape has a random Transform effect that cannot be expanded in full; turn off its Random first".into(),
+        )
+    })
 }
 
 /// Is `item` a hidden fill or stroke without a brush that paints when it is shown? Expanding the
@@ -1061,13 +1083,14 @@ fn with_hidden_rows(d: &Document, n: &Node, evaluated: &Node) -> Result<Node> {
         return Ok(evaluated.clone());
     }
     let evaluate = || effects::evaluate_container_rows(Some(d), n, |item| effects::paints(item) || keeps_hidden_row(item));
-    let all = match effects::try_whole_effects(evaluate) {
-        Ok(all) => all,
-        Err(_) if effects::try_whole_effects(|| effects::evaluate_container(Some(d), n)).is_ok() => None,
+    let (all, whole) = match effects::try_whole_effects(evaluate) {
+        Ok(all) => (all, true),
+        Err(_) if effects::try_whole_effects(|| effects::evaluate_container(Some(d), n)).is_ok() => (None, true),
         // An effect of the shape is left incomplete on the canvas too, such as a missing plug-in's.
-        Err(_) => evaluate(),
+        // The hidden paths can leave out more effects, which the visible paths then show.
+        Err(_) => (evaluate(), false),
     };
-    all.and_then(|all| with_hidden_paths(evaluated, &all)).ok_or_else(|| {
+    all.and_then(|all| with_hidden_paths(evaluated, &all, whole)).ok_or_else(|| {
         EngineError::Other(
             "the compound shape's effects cannot be applied in full with its hidden fills and strokes; delete its hidden rows first".into(),
         )
@@ -1076,8 +1099,9 @@ fn with_hidden_rows(d: &Document, n: &Node, evaluated: &Node) -> Result<Node> {
 
 /// `drawn` with the hidden paths of `all`, the same art evaluated with its hidden rows, at their
 /// place in the paint order. The rest stays as `drawn` has it: a hidden path can widen the bounds
-/// that an effect measures. `None` when the two are not built alike apart from the hidden paths.
-fn with_hidden_paths(drawn: &Node, all: &Node) -> Option<Node> {
+/// that an effect measures. `None` when the two are not built alike apart from the hidden paths, or,
+/// unless every effect ran in full in both (`whole`), when a visible path differs between them.
+fn with_hidden_paths(drawn: &Node, all: &Node, whole: bool) -> Option<Node> {
     /// Is `n` a hidden row's path, or the group of its paths?
     fn hidden(n: &Node) -> bool {
         match &n.kind {
@@ -1088,12 +1112,12 @@ fn with_hidden_paths(drawn: &Node, all: &Node) -> Option<Node> {
     let (members, others) = match (&drawn.kind, &all.kind) {
         (NodeKind::Group { children, .. }, NodeKind::Group { children: others, .. }) => (children, others),
         (NodeKind::Group { .. }, _) | (_, NodeKind::Group { .. }) => return None,
-        _ => return Some(drawn.clone()),
+        _ => return (whole || drawn.kind == all.kind).then(|| drawn.clone()),
     };
     let mut members = members.iter();
     let mut merged = vec![];
     for other in others {
-        merged.push(if hidden(other) { other.clone() } else { Arc::new(with_hidden_paths(members.next()?, other)?) });
+        merged.push(if hidden(other) { other.clone() } else { Arc::new(with_hidden_paths(members.next()?, other, whole)?) });
     }
     if members.next().is_some() {
         return None;
@@ -1161,7 +1185,7 @@ fn expand_compound_brush(d: &Document, n: &Node) -> Result<Option<Node>> {
     // paths, the hidden ones included, and their brush art.
     if nested_brush {
         let copies = with_hidden_rows(d, n, &evaluated)?;
-        let copies = copies.children().into_iter().flatten().map(|c| Arc::new(expand_brushes_within(d, c))).collect();
+        let copies = copies.children().into_iter().flatten().map(|c| expand_brushes_within(d, c).map(Arc::new)).collect::<Result<_>>()?;
         let mut group = Node::group(NodeId(0), copies);
         group.visible = n.visible;
         group.name = n.name.clone();
@@ -1278,6 +1302,24 @@ mod tests {
     fn add(d: &mut Document, node: Node) -> NodeId {
         let layer = d.layers.first().map(|l| l.id);
         d.insert(layer, usize::MAX, node).unwrap()
+    }
+
+    /// Hidden paths join the visible art they were evaluated with. When effects were left incomplete,
+    /// they join only art whose visible paths are the same without them.
+    #[test]
+    fn hidden_paths_join_incomplete_art_only_when_its_visible_paths_match() {
+        let square = |width: f64, visible: bool| {
+            let mut fill = vectorcraft_doc::FillLayer::new(Paint::solid(Color::BLACK));
+            fill.visible = visible;
+            let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, width, 10.0));
+            Arc::new(Node::path(NodeId(1), path, Appearance { items: vec![AppearanceItem::Fill(fill)], ..Default::default() }))
+        };
+        let drawn = Node::group(NodeId(2), vec![square(10.0, true)]);
+        for (width, whole, joins) in [(10.0, true, true), (10.0, false, true), (20.0, true, true), (20.0, false, false)] {
+            let all = Node::group(NodeId(2), vec![square(width, false), square(width, true)]);
+            let want = joins.then(|| Node::group(NodeId(2), vec![square(width, false), square(10.0, true)]));
+            assert_eq!(with_hidden_paths(&drawn, &all, whole), want, "{width}, whole {whole}");
+        }
     }
 
     #[test]
