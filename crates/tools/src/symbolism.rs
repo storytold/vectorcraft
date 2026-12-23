@@ -427,7 +427,7 @@ impl BrushPaintTool {
         {
             // Changing the brush clears the continued path's options. New art keeps its template's options.
             if continued.is_some() {
-                stroke.brush_options.clear();
+                stroke.clear_brush_options();
             }
             stroke.brush = Some(chosen.name.clone());
         }

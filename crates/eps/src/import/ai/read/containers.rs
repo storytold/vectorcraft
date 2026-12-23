@@ -1,4 +1,5 @@
 use super::document::slot_of;
+use super::legacy_object::{LEGACY_TEXT, holds_art, is_legacy_text, last_kept, only_kept};
 use super::ops::{paints_apart, path_rule};
 use super::types::{Frame, GState, Kind, MAX_DEPTH, MAX_NODES, PendingEnvelope};
 use super::{
@@ -34,6 +35,8 @@ impl<'a> Reader<'a> {
             after: self.after_object,
             group_ended: self.group_ended,
             plugin_group: self.plugin_group,
+            legacy_apart: self.legacy_apart,
+            legacy_clip: self.legacy_clip,
             mesh_ended: self.mesh_ended,
             gs: self.gs.clone(),
             pending_unread_fill: self.pending_unread_fill,
@@ -50,9 +53,9 @@ impl<'a> Reader<'a> {
     }
 
     /// Close the innermost frame, which must be of the kind `is` accepts.
-    fn close(&mut self, what: &str, is: impl Fn(&Kind) -> bool) -> Result<Frame, String> {
+    pub(super) fn close(&mut self, what: &str, is: impl Fn(&Kind) -> bool) -> Result<Frame, String> {
         match self.frames.last() {
-            Some(f) if is(&f.kind) => self.frames.pop().ok_or_else(|| format!("`{what}` closes nothing")),
+            Some(f) if is(&f.kind) => self.pop_frame().ok_or_else(|| format!("`{what}` closes nothing")),
             _ => Err(format!("`{what}` closes something it didn't open")),
         }
     }
@@ -67,7 +70,13 @@ impl<'a> Reader<'a> {
             self.hidden_ids.insert(node.id);
         }
         match self.frames.last_mut() {
-            Some(f) => f.children.push(node),
+            Some(f) => {
+                // The layer's art goes on: an `Xy` right after its last object was that object's.
+                if matches!(f.kind, Kind::Layer(_)) && self.mesh_undo.take().is_some() {
+                    self.layer_state = None;
+                }
+                f.children.push(node);
+            }
             None => return Err("it has art outside its layers".into()),
         }
         self.after_object = true;
@@ -143,7 +152,7 @@ impl<'a> Reader<'a> {
             && unread.is_empty()
             && !clips.is_empty()
             && clips.len() == kids.len()
-            && (matches!(self.frames.last(), Some(Frame { kind: Kind::Clip, .. })) || self.in_compound())
+            && (self.frames.iter().rev().find(|f| !is_legacy_text(f)).is_some_and(|f| matches!(f.kind, Kind::Clip)) || self.in_compound())
         {
             for kid in kids {
                 if let Some(parent) = self.frames.last_mut() {
@@ -153,9 +162,21 @@ impl<'a> Reader<'a> {
             }
             return Ok(());
         }
+        // A legacy text slot used as the clipping text must be a direct child.
+        if matches!(kind, Kind::Clip)
+            && clips.is_empty()
+            && let Some(last) = kids.last_mut()
+            && self.legacy_slot_groups.remove(&last.id)
+            && let NodeKind::Group { children, .. } = &last.kind
+            && let [slot] = children.as_slice()
+            && slot_of(slot.name.as_deref()).is_some()
+            && !super::is_look_slot(slot.name.as_deref())
+        {
+            *last = self.legacy_clipping_slot(last, slot.as_ref().clone());
+        }
         // A clipping group (`q` … `Q`) with no clipping path whose last object is type: that type is
-        // its clipping path, as Illustrator writes a clipping mask of type made from the text
-        // document (`/AI11Text`), which has no `W`. The slot is filled later ([`clip_by_type`]).
+        // its clipping path: a clipping mask of type made from the text document (`/AI11Text`)
+        // has no `W`. The slot is filled later ([`clip_by_type`]).
         let type_clip = match kids.last() {
             Some(last) if matches!(kind, Kind::Clip) && clips.is_empty() && !super::is_look_slot(last.name.as_deref()) => {
                 slot_of(last.name.as_deref()).map(|_| last.id)
@@ -228,9 +249,10 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
-    /// Is the innermost open frame a compound path (`*u`), or a group in one with only groups between them?
+    /// Is the innermost open frame a compound path (`*u`), or a group in one, looking past the
+    /// frames of text that was never updated?
     fn in_compound(&self) -> bool {
-        for f in self.frames.iter().rev() {
+        for f in self.frames.iter().rev().filter(|f| !is_legacy_text(f)) {
             match f.kind {
                 Kind::Group => {}
                 Kind::Compound => return true,
@@ -504,13 +526,20 @@ impl<'a> Reader<'a> {
     }
 
     /// An `Xy` right after the layer's last mesh, blend or plug-in group, then the layer's `7 () XW`
-    /// or `LB`: the layer's, not theirs, so they go back to the state they had.
+    /// or `LB`: the layer's, not theirs, so they go back to the state they had. When a multi-layer
+    /// mask ended after the `Xy`, the object is the last one in the mask's clipping group.
     pub(super) fn last_object_before_layer_state(&mut self) {
-        let plugin_group = self.plugin_group;
-        if let (Some(_), Some(before)) = (self.layer_state, self.mesh_undo.take())
+        if let (Some(_), Some((id, before))) = (self.layer_state, self.mesh_undo.take())
             && let Some(Frame { kind: Kind::Layer(_), children, .. }) = self.frames.last_mut()
-            && let Some(last) =
-                children.last_mut().filter(|n| matches!(n.kind, NodeKind::Mesh(_) | NodeKind::Blend { .. }) || plugin_group == Some(n.id))
+            && let Some(last) = children.iter_mut().rev().find_map(|n| {
+                if n.id == id {
+                    return Some(n);
+                }
+                match &mut n.kind {
+                    NodeKind::Group { children, clip: true } => children.last_mut().filter(|c| c.id == id).map(Arc::make_mut),
+                    _ => None,
+                }
+            })
         {
             (last.opacity, last.blend, last.isolate, last.knockout, last.knockout_shape) = before;
         }
@@ -619,7 +648,7 @@ impl<'a> Reader<'a> {
         if !matches!(self.frames.last(), Some(Frame { kind: Kind::Obj(_), .. })) {
             return Ok(());
         }
-        let Some(f) = self.frames.pop() else { return Ok(()) };
+        let Some(f) = self.pop_frame() else { return Ok(()) };
         let depth = self.frames.len();
         // A block left open ends with its dictionary, and envelopes still waiting in it keep their
         // drawn art: nothing after the dictionary is theirs.
@@ -630,6 +659,7 @@ impl<'a> Reader<'a> {
         let Frame {
             kind,
             children,
+            clips,
             base,
             start,
             hidden,
@@ -639,6 +669,8 @@ impl<'a> Reader<'a> {
             after,
             group_ended,
             plugin_group,
+            legacy_apart,
+            legacy_clip,
             mesh_ended,
             state,
             ..
@@ -648,6 +680,7 @@ impl<'a> Reader<'a> {
         self.obj_hidden = hidden;
         // Art made inside a dictionary (type's paths, a mask's art) isn't kept, and doesn't end what
         // follows the object the dictionary is about: a mesh's or a group's state comes after its mask.
+        // The art of text that was never updated is an object of its own ([`Self::legacy_text`]).
         self.gs = gs;
         self.pending_unread_fill = pending_unread_fill;
         self.pending_unread_stroke = pending_unread_stroke;
@@ -656,6 +689,8 @@ impl<'a> Reader<'a> {
         }
         self.after_object = after;
         self.plugin_group = plugin_group;
+        self.legacy_apart = legacy_apart;
+        self.legacy_clip = legacy_clip;
         self.mesh_ended = mesh_ended;
         // Other dictionaries (a text object's) are objects of their own, after the group.
         if o.ty == "ArtDictionary" {
@@ -663,7 +698,8 @@ impl<'a> Reader<'a> {
         }
         // An object's dictionary in an envelope's `AIDeformArtKey` block is about the art before it
         // there, as it is in a container: an envelope there is one of the outer envelope's contents.
-        let in_block = o.ty == "ArtDictionary" && self.envelope_blocks.last() == Some(&depth);
+        // So is the art of text that was never updated.
+        let in_block = matches!(o.ty.as_str(), "ArtDictionary" | LEGACY_TEXT) && self.envelope_blocks.last() == Some(&depth);
         if !in_block && matches!(self.frames.last(), Some(Frame { kind: Kind::Obj(_), .. })) {
             return self.push(V::Obj(Rc::new(*o)));
         }
@@ -702,6 +738,14 @@ impl<'a> Reader<'a> {
             "AI11Text" => self.text_slot(&o, start)?,
             "SymbolInstance" => self.symbol_instance(&o)?,
             "ForeignObject" => self.foreign_art(&o)?,
+            LEGACY_TEXT => self.legacy_text(children, clips)?,
+            // A dictionary of another type that holds art: left out, but not silently.
+            ty if children.iter().any(holds_art) => {
+                let what = art_left_out(ty);
+                if !self.definition_art_left_out(&what, hidden) && !hidden && !self.gs.hidden && self.containers_show() {
+                    self.warn(&format!("{what} was left out"));
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -733,6 +777,18 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// Mark omitted art in a definition that needs complete artwork.
+    pub(super) fn definition_art_left_out(&mut self, what: &str, hidden: bool) -> bool {
+        if self.symbol.is_some() {
+            self.left_out_of_symbol();
+        } else if self.pattern.is_some() || self.in_mask() {
+            self.unreadable(what, hidden);
+        } else {
+            return false;
+        }
+        true
+    }
+
     /// Note something the data has that isn't read: an error on a layer that shows, left out of a
     /// layer that doesn't.
     pub(super) fn unreadable(&mut self, what: &str, hidden: bool) {
@@ -759,8 +815,8 @@ impl<'a> Reader<'a> {
 
     /// Mark the first object container below the innermost layer.
     pub(super) fn mark_unread(&mut self, what: String) -> bool {
-        let Some(layer) = self.frames.iter().rposition(|f| matches!(f.kind, Kind::Layer(_))) else { return false };
-        let Some(frame) = self.frames.get_mut(layer + 1).filter(|f| matches!(f.kind, Kind::Group | Kind::Wrap | Kind::Compound | Kind::Clip)) else {
+        let Some(top) = self.top_object() else { return false };
+        let Some(frame) = self.frames.get_mut(top).filter(|f| matches!(f.kind, Kind::Group | Kind::Wrap | Kind::Compound | Kind::Clip)) else {
             return false;
         };
         if !frame.unread.contains(&what) {
@@ -780,9 +836,10 @@ impl<'a> Reader<'a> {
             self.unreadable(what, false);
             return Ok(None);
         }
-        let in_container = self.frames.iter().rposition(|f| matches!(f.kind, Kind::Layer(_))).is_some_and(|layer| {
-            self.frames.get(layer + 1).is_some_and(|f| matches!(f.kind, Kind::Group | Kind::Wrap | Kind::Compound | Kind::Clip))
-        });
+        let in_container = self
+            .top_object()
+            .and_then(|top| self.frames.get(top))
+            .is_some_and(|f| matches!(f.kind, Kind::Group | Kind::Wrap | Kind::Compound | Kind::Clip));
         if !super::art::sane(bounds) || bounds.area() <= 0.0 {
             self.unsupported.insert(what.into());
             return Ok(None);
@@ -976,9 +1033,13 @@ impl<'a> Reader<'a> {
         true
     }
 
-    /// Do the layers being read show?
+    /// Do the layers being read show, and the text that was never updated whose art is being read?
     pub(super) fn shown(&self) -> bool {
-        self.frames.iter().all(|f| !matches!(&f.kind, Kind::Layer(a) if !a.visible))
+        self.frames.iter().all(|f| match &f.kind {
+            Kind::Layer(a) => a.visible,
+            Kind::LegacyText => !f.gs.hidden,
+            _ => true,
+        })
     }
 
     /// Is the art being read an opacity mask's? It is on `%_` lines and still shapes what shows.
@@ -994,8 +1055,10 @@ impl<'a> Reader<'a> {
         let record = crate::import::ai::blend::hex_bytes(&hex).as_deref().and_then(crate::import::ai::blend::record);
         let roles = &self.blend_roles;
         let Some(f) = self.frames.last_mut() else { return };
-        let n = f.children.len();
-        let (Some(at), Some(drawn)) = (n.checked_sub(2), n.checked_sub(1)) else { return };
+        // Text of an older format version with no art is neither: it leaves the document.
+        let before = |end: usize| f.children.get(..end).and_then(|c| last_kept(c, &self.legacy_left_out));
+        let Some(drawn) = before(f.children.len()) else { return };
+        let Some(at) = before(drawn) else { return };
         let part_of_blend = |node: &Node| node.children().is_some_and(|c| c.iter().any(|k| roles.contains_key(&k.id)));
         let (Some(edit), Some(steps)) = (f.children.get(at), f.children.get(drawn)) else { return };
         if !part_of_blend(edit) {
@@ -1011,8 +1074,8 @@ impl<'a> Reader<'a> {
         let mut budget = self.blend_budget;
         let live = record.and_then(|record| crate::import::ai::blend::live_blend(edit, steps, &record, roles, &mut budget));
         self.blend_budget = budget;
-        let Some(mut steps) = f.children.pop() else { return };
-        let Some(_edit) = f.children.pop() else { return };
+        let mut steps = f.children.remove(drawn);
+        f.children.remove(at);
         match live {
             Some(kind) => {
                 // The steps the blend lays out count as the objects they draw, as its drawn steps
@@ -1037,11 +1100,15 @@ impl<'a> Reader<'a> {
 
     /// A plug-in group's `XP` right after its drawn art: the dictionary and the state block that
     /// follow are the plug-in group's, as a group's follow its end. They go to its drawn group, or
-    /// the live envelope that took that group's place.
+    /// the live envelope that took that group's place. Text of an older format version with no art
+    /// after it goes here, as it would when the container closes ([`Self::pop_frame`]), so that the
+    /// group is the last object.
     pub(super) fn plugin_group_ended(&mut self) {
-        let last = self.frames.last().and_then(|f| f.children.last());
-        if let Some(n) = last.filter(|n| matches!(n.kind, NodeKind::Group { .. } | NodeKind::Envelope { .. })) {
+        let Some(f) = self.frames.last_mut() else { return };
+        let Some(at) = last_kept(&f.children, &self.legacy_left_out) else { return };
+        if let Some(n) = f.children.get(at).filter(|n| matches!(n.kind, NodeKind::Group { .. } | NodeKind::Envelope { .. })) {
             self.plugin_group = Some(n.id);
+            f.children.truncate(at + 1);
             self.after_object = true;
             self.group_ended = true;
         }
@@ -1062,13 +1129,16 @@ impl<'a> Reader<'a> {
         let Some(p) = self.envelopes.pop() else { return };
         let scale = self.space_scale();
         let pages = self.pages_in_doc();
-        let drawn = self.frames.last().filter(|f| f.children.len() == p.siblings + 1).and_then(|f| f.children.last());
-        let Some(drawn) = drawn else {
+        let drawn = self.frames.last().and_then(|f| {
+            let at = only_kept(&f.children, p.siblings, &self.legacy_left_out)?;
+            Some((at, f.children.get(at)?))
+        });
+        let Some((at, drawn)) = drawn else {
             self.warn(crate::import::ai::envelope::drawn_note(p.typed));
             return;
         };
         if p.typed {
-            self.wait_for_type(p);
+            self.wait_for_type(p, at);
             return;
         }
         let live = (self.envelope_checks > 0).then(|| crate::import::ai::envelope::live(&p.obj, p.before, p.inner, scale)).flatten();
@@ -1128,7 +1198,7 @@ impl<'a> Reader<'a> {
         }
         forget(&envelope, &mut self.hidden_ids);
         if let Some(f) = self.frames.last_mut()
-            && let Some(slot) = f.children.last_mut()
+            && let Some(slot) = f.children.get_mut(at)
         {
             let id = envelope.id;
             let drawn = std::mem::replace(slot, envelope);
@@ -1138,12 +1208,12 @@ impl<'a> Reader<'a> {
 }
 
 impl Reader<'_> {
-    /// An envelope of type `p` whose drawn art was just read (the last object of this container):
+    /// An envelope of type `p` whose drawn art was just read (the object at `at` in this container):
     /// it waits for its type to be laid out ([`crate::import::ai::envelope::TypedEnvelope`]), unless
     /// objects the reader couldn't read are in it, or too many already wait. Then it keeps its
     /// drawn art and its type, hidden.
-    fn wait_for_type(&mut self, p: PendingEnvelope) {
-        let Some(drawn) = self.frames.last().and_then(|f| f.children.last()) else { return };
+    fn wait_for_type(&mut self, p: PendingEnvelope, at: usize) {
+        let Some(drawn) = self.frames.last().and_then(|f| f.children.get(at)) else { return };
         let mut ids = HashSet::new();
         fn collect(n: &Node, ids: &mut HashSet<NodeId>) {
             ids.insert(n.id);
@@ -1261,6 +1331,12 @@ pub(super) fn drop_commented_copies(nodes: &mut Vec<Arc<Node>>, hidden: &HashSet
 /// A node and its index among its siblings.
 type Indexed = (usize, Node);
 
+/// The kind of art left out with its dictionary, whose type `ty` the reader doesn't know.
+fn art_left_out(ty: &str) -> String {
+    let ty: String = ty.chars().take(24).collect();
+    format!("art in a part of the file that VectorCraft doesn't know (`{ty}`)")
+}
+
 /// The note for clipping paths too many to nest that were read as one ([`Reader::clip_intersection`]).
 pub(super) const CLIPS_COMBINED: &str =
     "clipping masks with more clipping paths than objects can be nested were each read as one clipping path, the area the paths all cover";
@@ -1354,7 +1430,7 @@ pub(super) fn close(bp: &mut BezPath) {
 }
 
 /// How many levels of nodes `n` holds, itself included, its opacity masks' art included.
-fn depth(n: &Node) -> usize {
+pub(super) fn depth(n: &Node) -> usize {
     let mut deepest = 0;
     let mut todo = vec![(n, 1)];
     while let Some((n, d)) = todo.pop() {

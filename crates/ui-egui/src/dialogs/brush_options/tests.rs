@@ -1007,6 +1007,52 @@ fn pattern_options_tiles_open_empty_and_show_the_brushs_own_tile() {
     assert_eq!(brush_art_options::tile_choice(&d, "outerCornerTile"), "original");
 }
 
+/// Whether the pictures the next frames upload hold each of the two `colors`.
+fn uploads_hold(panel: &mut crate::tests::panel_harness::Panel, colors: [[u8; 4]; 2]) -> [bool; 2] {
+    let uploads: Vec<_> = (0..3).flat_map(|_| panel.paint_at(1.0).1).collect();
+    colors.map(|[r, g, b, _]| {
+        uploads.iter().any(|(_, delta)| {
+            let egui::ImageData::Color(image) = &delta.image;
+            image
+                .pixels
+                .iter()
+                .any(|pixel| pixel.a() == 255 && pixel.r().abs_diff(r) <= 2 && pixel.g().abs_diff(g) <= 2 && pixel.b().abs_diff(b) <= 2)
+        })
+    })
+}
+
+/// The stroke preview is drawn again in the colors of the profile its drawing is assigned while the dialog is open.
+#[test]
+fn the_stroke_preview_follows_its_own_drawings_profile() {
+    use crate::tests::panel_harness::Panel;
+    use vectorcraft_color::{Color, cms};
+
+    if !crate::testing::in_own_process("dialogs::brush_options::tests::the_stroke_preview_follows_its_own_drawings_profile") {
+        return;
+    }
+    let mut app = app();
+    app.run("edit.assignProfile", json!({"rgb": cms::DISPLAY_P3})).unwrap();
+    app.run("paint.setFill", json!({"color": "#2a7b9d"})).unwrap();
+    app.run("paint.setStroke", json!({"none": true})).unwrap();
+    let id = app.run("shape.rectangle", json!({"x": 40, "y": 40, "width": 70, "height": 20})).unwrap()["id"].clone();
+    // A new art brush tints its art with the stroke's color, black in the preview: None keeps the art's own color.
+    app.run("brush.new", json!({"name": "Wide blue", "type": "art", "ids": [id], "params": {"colorization": {"method": "none"}}})).unwrap();
+    let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+    panel.room(vec2(1200.0, 1200.0));
+    open(&mut panel.app(), "Wide blue");
+    // The art holds these numbers of whichever space the drawing has.
+    let art = Color::from_hex("#2a7b9d").unwrap();
+    let shown_in = |profile: &str| {
+        let profiles = cms::for_document(Some(profile), None);
+        cms::with_active(profiles, || art.to_rgba8(1.0))
+    };
+    let colors = [cms::DISPLAY_P3, cms::SRGB].map(shown_in);
+    assert_ne!(colors[0], colors[1], "the two profiles show the art differently");
+    assert_eq!(uploads_hold(&mut panel, colors), [true, false], "drawn in Display P3");
+    panel.app().run("edit.assignProfile", json!({"rgb": cms::SRGB})).unwrap();
+    assert_eq!(uploads_hold(&mut panel, colors), [false, true], "drawn again in sRGB");
+}
+
 /// The pictures of a Pattern brush's tiles keep the colors of the drawing the dialog opened on while another one is in
 /// front, and are drawn again when that drawing's profile changes.
 #[test]
@@ -1031,20 +1077,6 @@ fn pattern_tiles_follow_their_own_drawings_profile() {
         panel.room(vec2(1200.0, 1200.0));
         open(&mut panel.app(), "Blue Tiles");
         panel
-    }
-
-    /// Whether the pictures the next frames upload hold each of the two `colors`.
-    fn uploads_hold(panel: &mut Panel, colors: [[u8; 4]; 2]) -> [bool; 2] {
-        let uploads: Vec<_> = (0..3).flat_map(|_| panel.paint_at(1.0).1).collect();
-        colors.map(|[r, g, b, _]| {
-            uploads.iter().any(|(_, delta)| {
-                let egui::ImageData::Color(image) = &delta.image;
-                image
-                    .pixels
-                    .iter()
-                    .any(|pixel| pixel.a() == 255 && pixel.r().abs_diff(r) <= 2 && pixel.g().abs_diff(g) <= 2 && pixel.b().abs_diff(b) <= 2)
-            })
-        })
     }
 
     let stored = Color::from_hex(FILL).unwrap();
