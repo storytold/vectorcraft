@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use crate::limits::FORMAT_VERSION;
 use crate::style_libs::StyleLibrary;
-use crate::{Appearance, Document, Effect, Node, NodeKind};
+use crate::{Appearance, Document, Effect, Node, NodeKind, RepeatKind};
 
 /// The first document version whose Color Halftone radii are in pixels.
 const PIXEL_RADII_SINCE: u32 = 3;
@@ -136,8 +136,8 @@ fn appearance(a: &mut Appearance, id: &str, fix: &mut dyn FnMut(&mut Effect)) {
     }
 }
 
-/// Fix the effects `id` of `n`'s subtree, its type paths' own fills and strokes, its opacity masks
-/// and its Shaper edits (copying only what changes).
+/// Fix the effects `id` of `n`'s subtree, its type paths' own fills and strokes, its Repeaters'
+/// stored boundary effects, its opacity masks and its Shaper edits (copying only what changes).
 fn node(n: &mut Arc<Node>, id: &str, fix: &mut dyn FnMut(&mut Effect)) {
     let n = Arc::make_mut(n);
     if has_effect(&n.appearance, id) {
@@ -148,6 +148,13 @@ fn node(n: &mut Arc<Node>, id: &str, fix: &mut dyn FnMut(&mut Effect)) {
         && let Some(a) = t.type_path_paint.as_deref_mut()
     {
         appearance(a, id, fix);
+    }
+    // A Repeater keeps its boundary's effects apart from the boundary's own.
+    if let NodeKind::Repeat(r) = &mut n.kind
+        && let RepeatKind::Repeater(grid) = &mut r.kind
+        && let Some(b) = grid.boundary_distortion.as_deref_mut()
+    {
+        b.effects.iter_mut().filter(|e| e.id == id).for_each(&mut *fix);
     }
     if let Some(x) = n.extras_if_any() {
         if let Some(m) = x.mask.as_mut() {

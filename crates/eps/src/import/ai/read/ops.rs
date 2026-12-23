@@ -1727,15 +1727,18 @@ fn leaf_outline(n: &Node) -> Option<PathData> {
 }
 
 /// The outlines `object` draws with `appearance`'s effects, each with whether its drawn look must
-/// show it: a path's or compound path's own, or those of a group's shown members, reshaped with the
-/// whole group, which the look must show where they paint. `None` for any other object.
+/// show it, which it must where the outline paints: a path's or compound path's own, or those of a
+/// group's shown members, reshaped with the whole group. `None` for any other object.
 fn live_outlines(object: &Node, appearance: &Appearance) -> Option<Vec<(PathData, bool)>> {
+    fn paints(a: &Appearance) -> bool {
+        a.items.iter().any(|i| i.visible() && !i.paint().is_none())
+    }
     fn members(n: &Node, out: &mut Vec<(PathData, bool)>, depth: usize) -> bool {
         if !n.visible || n.is_guide() {
             return true;
         }
         if let Some(path) = leaf_outline(n) {
-            out.push((path, n.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none())));
+            out.push((path, paints(&n.appearance)));
             return true;
         }
         matches!(n.kind, NodeKind::Group { clip: false, .. })
@@ -1745,7 +1748,7 @@ fn live_outlines(object: &Node, appearance: &Appearance) -> Option<Vec<(PathData
     if let Some(path) = leaf_outline(object) {
         // Its effects work from its own bounds.
         let bounds = path.bounds().unwrap_or_default();
-        return Some(vec![(vectorcraft_effects::apply_geometry(&appearance.effects, &path, bounds), false)]);
+        return Some(vec![(vectorcraft_effects::apply_geometry(&appearance.effects, &path, bounds), paints(appearance))]);
     }
     let mut live = object.clone();
     live.appearance = appearance.clone().into();
@@ -2316,6 +2319,24 @@ mod tests {
         let (drawn, many) = check(&look(5_000));
         assert!(many <= u64::try_from(MAX_OUTLINE_PAIRS).unwrap(), "5,000 copies: {many} distances; 2 copies: {two}");
         assert!(!drawn);
+    }
+
+    /// A look that draws nothing stands for a path or a compound path only when that paints nothing.
+    #[test]
+    fn an_empty_look_is_not_the_outline_of_a_path_that_paints() {
+        let bloat = vectorcraft_doc::Effect { id: "distort.puckerBloat".into(), params: serde_json::json!({"amount": -50.0}), visible: true };
+        let blue = Paint::solid(vectorcraft_doc::color::Color::rgb(0.0, 0.0, 1.0));
+        let square = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 60.0));
+        let empty = Node::group(NodeId(9), vec![]);
+        for (paint, stands) in [(blue, false), (Paint::None, true)] {
+            let appearance = Appearance { effects: vec![bloat.clone()], ..Appearance::basic(paint, Paint::None, 0.0) };
+            let path = Node::path(NodeId(1), square.clone(), appearance.clone());
+            let kind = NodeKind::Compound { children: vec![Arc::new(path.clone())], rule: FillRule::NonZero };
+            let compound = Node::new(NodeId(2), kind);
+            for object in [path, compound] {
+                assert_eq!(draws_look_outline(&object, &appearance, &empty), stands);
+            }
+        }
     }
 
     /// A group's members and its look share one number of flattened segments: a group of many large

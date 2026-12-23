@@ -140,6 +140,32 @@ mod tests {
         assert_eq!(amount(&d), Some(50.0), "halved when it opens here");
     }
 
+    /// A Repeater keeps a list of its boundary's effects besides the boundary's own.
+    #[test]
+    fn a_repeaters_stored_boundary_effects_are_converted_both_ways() {
+        let square = |id, side| {
+            let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, side, side));
+            std::sync::Arc::new(Node::path(crate::NodeId(id), path, Appearance::default_art()))
+        };
+        let mut d = Document::new(100.0, 100.0);
+        let [id, tile, boundary] = [d.alloc_id(), d.alloc_id(), d.alloc_id()];
+        let mut spec = crate::RepeatSpec::repeater(vec![square(tile.0, 10.0)], square(boundary.0, 100.0));
+        let crate::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+        let effects = vec![effect(json!({"amount": 50.0}))];
+        grid.boundary_distortion = Some(Box::new(crate::repeater::BoundaryDistortion { outline: None, effects }));
+        let l = d.layers[0].id;
+        d.insert(Some(l), 0, Node::new(id, crate::NodeKind::Repeat(spec))).unwrap();
+        let amount = |d: &Document| {
+            let crate::NodeKind::Repeat(r) = &d.node(id).unwrap().kind else { panic!("the Repeater") };
+            let crate::RepeatKind::Repeater(grid) = &r.kind else { panic!("a Repeater") };
+            grid.boundary_distortion.as_ref().unwrap().effects[0].params[AMOUNT].as_f64()
+        };
+        d.store_legacy_pucker_bloat();
+        assert_eq!(amount(&d), Some(100.0), "doubled for an earlier app");
+        d.migrate_pucker_bloat();
+        assert_eq!(amount(&d), Some(50.0), "halved when it opens here");
+    }
+
     #[test]
     fn style_libraries_before_version_3_have_their_amounts_halved() {
         let mut look = Appearance::default_art();
