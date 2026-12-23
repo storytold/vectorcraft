@@ -801,7 +801,7 @@ impl Writer<'_> {
         for p in self.patterns.list.iter().filter(|p| p.used) {
             s.push_str(&p.text);
         }
-        for (text, _) in self.design_definitions.values().filter(|(_, used)| *used) {
+        for text in self.design_definitions.values() {
             s.push_str(text);
         }
         if self.patterns.list.iter().any(|p| !p.used) {

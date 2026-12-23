@@ -150,6 +150,15 @@ fn blend_code(b: BlendMode) -> u8 {
     }
 }
 
+/// A graph to write live when its art and the definitions of its graph designs have room
+/// ([`Writer::graph_end`]).
+struct LiveGraph {
+    records: crate::ai_graph::Records,
+    /// The definitions its designs still need, each with its design's name, and the objects they count as.
+    definitions: Vec<(String, String)>,
+    objects: usize,
+}
+
 /// What the writer had charged when a part of the art started ([`Writer::charges`]).
 #[derive(Clone, Copy)]
 struct Charges {
@@ -391,10 +400,10 @@ pub(super) struct Writer<'a> {
     series_tag: Option<String>,
     /// Where the `Go` lines of the graph being written start in [`Self::body`].
     graph_tags: Vec<usize>,
-    /// The document's graph designs, and the definitions made of them so far by name, each with
-    /// whether a graph written with its records uses it.
+    /// The document's graph designs, and by name the definitions of those the graphs written with
+    /// their records so far use.
     designs: crate::ai_graph::Designs<'a>,
-    design_definitions: BTreeMap<String, (String, bool)>,
+    design_definitions: BTreeMap<String, String>,
     /// Graphs with graph designs may be written live; false on a large canvas, where a definition would
     /// hold the design's art at another scale than its copies.
     pub(super) designs_live: bool,
@@ -894,7 +903,7 @@ impl<'a> Writer<'a> {
                 if self.open_group("u") {
                     self.in_graph |= graph.is_some();
                     for c in children {
-                        self.series_tag = graph.as_ref().and_then(|g| g.tags.get(&c.id).cloned());
+                        self.series_tag = graph.as_ref().and_then(|g| g.records.tags.get(&c.id).cloned());
                         self.node(c);
                     }
                     self.in_graph &= graph.is_none();
@@ -1036,8 +1045,8 @@ impl<'a> Writer<'a> {
     /// The records of graph `n` ([`crate::ai_graph::records`]) when it is written as a graph: on the
     /// layers, outside art cut to a clipping object, symbols' art, live objects' art and another
     /// graph, and without an art style anywhere in it. `None` when it is written as its art.
-    /// Its graph designs are defined ([`Self::define_designs`]).
-    fn graph_records(&mut self, n: &Node) -> Option<crate::ai_graph::Records> {
+    /// They come with the definitions of its graph designs ([`Self::design_texts`]).
+    fn graph_records(&mut self, n: &Node) -> Option<LiveGraph> {
         fn has_style(n: &Node, styled: &HashMap<NodeId, Arc<Node>>) -> bool {
             styled.contains_key(&n.id) || n.children().is_some_and(|c| c.iter().any(|c| has_style(c, styled)))
         }
@@ -1046,15 +1055,18 @@ impl<'a> Writer<'a> {
             return None;
         }
         let records = crate::ai_graph::records(n, self.to_art, &mut self.designs)?;
-        self.define_designs(&records.designs)?;
-        Some(records)
+        let Some((definitions, objects)) = self.design_texts(&records.designs) else {
+            self.designs.give_back(&records);
+            return None;
+        };
+        Some(LiveGraph { records, definitions, objects })
     }
 
-    /// Make the definitions ([`crate::ai_graph::definition`]) of the graph designs `names` that have none.
-    /// `None`, making none, on a large canvas, when a pattern of the document has the name of one, or
-    /// when a design can't be defined or has no room within the object limit: the reader counts the
-    /// objects of a definition, and those of the design it makes of them, which has two more.
-    fn define_designs(&mut self, names: &[String]) -> Option<()> {
+    /// The definitions ([`crate::ai_graph::definition`]) of the graph designs `names` that have none yet,
+    /// each with its name, and the objects they count as: the reader counts the objects of a definition,
+    /// and those of the design it makes of them, which has two more. `None` on a large canvas, when a
+    /// pattern of the document has the name of one, or when a design can't be defined.
+    fn design_texts(&mut self, names: &[String]) -> Option<(Vec<(String, String)>, usize)> {
         (names.is_empty() || self.designs_live).then_some(())?;
         let mut made = vec![];
         let mut objects = 0usize;
@@ -1070,34 +1082,33 @@ impl<'a> Writer<'a> {
                 std::mem::replace(&mut self.body, body)
             })?;
             objects = objects.saturating_add((art.objects() + 1) * 2);
-            made.push((name.clone(), (text, false)));
+            made.push((name.clone(), text));
         }
-        (self.objects.saturating_add(objects) <= self.max_objects).then_some(())?;
-        let before = self.charges();
-        self.take_objects(objects).then_some(())?;
-        self.keep_since(before);
-        self.design_definitions.extend(made);
-        Some(())
+        Some((made, objects))
     }
 
     /// The graph whose art was written from `start` on, charged from `charged`, ends: its records go
-    /// before the art and `%_GS` after it, or, when art in it was left out ([`Self::take_objects`]),
-    /// its `Go` lines are taken out and it stays its art, with a warning.
-    fn graph_end(&mut self, records: crate::ai_graph::Records, start: usize, charged: Charges) {
+    /// before the art and `%_GS` after it, and its designs are defined. When art in it was left out
+    /// ([`Self::take_objects`]), or the definitions have no room beside the art, its `Go` lines are taken
+    /// out and it stays its art, with a warning. The definitions are charged after the art, so none of it
+    /// is left out to make room for them.
+    fn graph_end(&mut self, graph: LiveGraph, start: usize, charged: Charges) {
+        let LiveGraph { records, definitions, objects } = graph;
         let tags = std::mem::take(&mut self.graph_tags);
-        if self.body.len() > start && !self.left_out_since(charged) {
+        let room = self.objects.saturating_add(objects) <= self.max_objects;
+        if self.body.len() > start && !self.left_out_since(charged) && room {
+            let before = self.charges();
+            self.objects += objects;
+            self.keep_since(before);
+            self.design_definitions.extend(definitions);
             self.body.insert_str(start, &records.head);
             self.line(crate::ai_graph::END);
-            for name in &records.designs {
-                if let Some((_, used)) = self.design_definitions.get_mut(name) {
-                    *used = true;
-                }
-            }
             if records.paint_left_out {
                 self.warn(SERIES_PAINT);
             }
             return;
         }
+        self.designs.give_back(&records);
         for at in tags.into_iter().rev() {
             if let Some(len) = self.body.get(at..).and_then(|rest| rest.find('\n')) {
                 self.body.replace_range(at..=at + len, "");

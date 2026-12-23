@@ -7746,8 +7746,7 @@ fn a_designs_opacity_mask_art_counts_towards_the_objects_its_copies_add() {
         }
         drawn
     };
-    // One marker for each value: 151 copies of 1,501 objects with the legend's, which the graph counts too, are past
-    // 200,000.
+    // One marker for each value: 150 copies of 1,501 objects are past 200,000.
     let line = |values: usize| GraphSpec {
         kind: GraphKind::Line,
         rows: vec![vec![1.0]; values],
@@ -7756,6 +7755,14 @@ fn a_designs_opacity_mask_art_counts_towards_the_objects_its_copies_add() {
     };
     assert_eq!(copies(line(3), 1_500, false), 3, "markers within the budget");
     assert_eq!(copies(line(150), 1_500, false), 0, "markers past it");
+    // 100 copies of 1,990 objects are within the budget; the legend's swatch, when the graph draws one, is a copy more
+    // and takes them past it.
+    let named = |label: &str, legend: bool| GraphSpec { series: vec![label.into()], legend, ..line(100) };
+    assert_eq!(copies(line(100), 1_989, false), 100, "no labels, so no legend");
+    assert_eq!(copies(named("A", false), 1_989, false), 100, "the legend is off");
+    assert_eq!(copies(named("", true), 1_989, false), 100, "a blank label has no swatch");
+    assert_eq!(copies(named("A", true), 1_989, false), 0, "a swatch past the budget");
+    assert_eq!(copies(named("A", true), 1_979, false), 101, "a swatch within it");
     let column = |value: f64, series: Vec<String>| GraphSpec {
         rows: vec![vec![value]],
         axis_min: Some(0.0),

@@ -494,8 +494,22 @@ impl<'a> Writer<'a> {
     /// ([`crate::ai_graph::definition`]). `None` when it is written as its art.
     fn graph_records(&mut self, n: &Node) -> Option<crate::ai_graph::Records> {
         let records = crate::ai_graph::records(n, self.to_art, &mut self.designs)?;
+        let Some(made) = self.design_texts(&records.designs) else {
+            self.designs.give_back(&records);
+            return None;
+        };
+        self.design_definitions.extend(made);
+        if records.paint_left_out {
+            self.warn(SERIES_PAINT);
+        }
+        Some(records)
+    }
+
+    /// The definitions of the graph designs `names` that have none yet, each with its name; `None` when
+    /// one can't be made.
+    fn design_texts(&mut self, names: &[String]) -> Option<Vec<(String, String)>> {
         let mut made = vec![];
-        for name in &records.designs {
+        for name in names {
             if self.design_definitions.contains_key(name) {
                 continue;
             }
@@ -507,11 +521,7 @@ impl<'a> Writer<'a> {
             })?;
             made.push((name.clone(), text));
         }
-        self.design_definitions.extend(made);
-        if records.paint_left_out {
-            self.warn(SERIES_PAINT);
-        }
-        Some(records)
+        Some(made)
     }
 
     /// A graph's group (`u` … `U`) between its records (§17): `%_Gs` and its functional records
