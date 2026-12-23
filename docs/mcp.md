@@ -12939,14 +12939,17 @@ the dialog on those settings next time.
 (`"5 mm"`). `joins` must be `miter`, `round` or `bevel`. Omitting a param or giving null keeps its default.
 
 `object.path.offsetPath` puts one new object above each selected path or group and returns their ids; a group gives a
-group of its paths' offsets. Clipping paths and hidden and locked members of a group get no offset. When a selected
-group clips, or has opacity, a blend mode, an opacity mask, isolated blending, knockout, fills, strokes or effects of
-its own, or holds such a group, the offsets go inside it instead, each directly above its original, so the group's
-clipping path and look apply to them. The returned ids are then those of the objects inside the group. A plain group in
-there gets a group of offsets above it. A compound shape, a graph, other live or generated art, a group used as a
-clipping path and a group with a Pathfinder effect keep their members: a group of offsets goes above each one, with its
-opacity, blend mode, isolated blending, knockout and opacity mask, and with an unpainted copy of its clipping path if it
-clips.
+group of its paths' offsets. A path that an inset leaves nothing of gives no object and no id, so `ids` can be shorter
+than the selection; when nothing is left of any of them, the command gives an error and changes nothing. Clipping paths,
+hidden and locked members of a group and the source shapes of a Shaper Group get no offset. When a selected group clips,
+or has opacity, a blend mode, an opacity mask, isolated blending, knockout, fills, strokes or effects of its own, or
+holds such a group, the offsets go inside it instead, each directly above its original, so the group's clipping path and
+look apply to them. The returned ids are then those of the objects inside the group. A plain group in there gets a group
+of offsets above it. A compound shape, a graph, other live or generated art, a group used as a clipping path and a group
+other than a clip group with a Pathfinder effect keep their members: a group of offsets goes above each one, with its
+opacity, blend mode, isolated blending, knockout and opacity mask. A clip group in one of these gives a clip group of
+offsets with an unpainted copy of its clipping path, except in a compound shape and in a group whose Pathfinder effect
+combines or divides its members, which use the paths of the groups in them without those groups' clipping and look.
 
 `object.path.cleanUp` with `hairlineSlivers: true` also removes hairline slivers: closed paths and compound paths with
 a visible fill, no visible stroke and no effect, so thin that no circle `sliverWidth` across fits inside their fill

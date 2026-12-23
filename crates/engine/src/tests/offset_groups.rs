@@ -182,31 +182,40 @@ fn a_group_with_knockout_off_is_a_plain_group() {
     assert_eq!(members(&s, group), [paths[0], new[0], paths[1], new[1]]);
 }
 
-/// A clip group with a Pathfinder effect keeps its members, and the group of offsets above it is
-/// clipped by a copy of its clipping path. With the effect hidden, it is a clip group like others.
+/// A Pathfinder effect does not change what a clip group draws, so the offsets go inside it, as
+/// they do in a group that has its Pathfinder effect hidden and is see-through.
 #[test]
-fn a_clip_group_with_a_pathfinder_effect_clips_its_offsets() {
-    for visible in [true, false] {
-        let mut s = session();
-        let [art, mask, group] = clipped(&mut s);
-        change(&mut s, group, |g| {
-            g.appearance.effects.push(Effect { id: "pathfinder.add".into(), params: json!({}), visible });
-        });
-        let new = offset(&mut s, &[group], 20.0);
-        if visible {
-            assert_eq!(members(&s, group), [mask, art]);
-            assert_eq!(top(&s), [group, new[0]]);
-            let offsets = node(&s, new[0]);
-            assert!(offsets.clips());
-            let copy = &offsets.children().unwrap()[0];
-            assert!(copy.is_clipping_path() && copy.id != mask);
-        } else {
-            assert_eq!(members(&s, group), [mask, art, new[0]]);
-        }
-        let shown = render(&s);
-        assert_eq!(shown.pixel(25, 50)[3], 0, "visible {visible}: the offset is clipped");
-        assert_eq!(shown.pixel(35, 50)[3], 255, "visible {visible}");
-    }
+fn a_pathfinder_effect_that_draws_nothing_leaves_the_offsets_inside() {
+    let mut s = session();
+    let [art, mask, group] = clipped(&mut s);
+    let effect = |visible| Effect { id: "pathfinder.add".into(), params: json!({}), visible };
+    change(&mut s, group, |g| g.appearance.effects.push(effect(true)));
+    let new = offset(&mut s, &[group], 20.0);
+    assert_eq!(members(&s, group), [mask, art, new[0]]);
+    assert_eq!(render(&s).pixel(25, 50)[3], 0, "the offset is clipped");
+
+    let paths = [square(&mut s, 0.0, 5.0), square(&mut s, 10.0, 5.0)];
+    let hidden = made(&mut s, "object.group", &paths);
+    change(&mut s, hidden, |g| {
+        g.opacity = 0.5;
+        g.appearance.effects.push(effect(false));
+    });
+    let new = offset(&mut s, &[hidden], 1.0);
+    assert_eq!(members(&s, hidden), [paths[0], new[0], paths[1], new[1]]);
+}
+
+/// The source shapes of a Shaper Group are not drawn and get no offset.
+#[test]
+fn the_sources_of_a_shaper_group_get_no_offset() {
+    let mut s = session();
+    let sources = [square(&mut s, 30.0, 20.0), square(&mut s, 40.0, 20.0)];
+    select(&mut s, &sources);
+    let shaper = id_of(&s.execute("shaper.scribble", &json!({"points": [[35, 35], [45, 45]]})).unwrap());
+    let unseen = |s: &Session, id| node(s, id).children().unwrap().iter().filter(|c| c.opacity == 0.0).count();
+    assert_eq!(unseen(&s, shaper), 1, "the group of source shapes");
+    let new = offset(&mut s, &[shaper], 2.0);
+    assert_eq!(top(&s), [shaper, new[0]]);
+    assert_eq!(unseen(&s, new[0]), 0);
 }
 
 /// A see-through compound shape in a plain group gets its offsets beside it, as see-through.
@@ -239,27 +248,65 @@ fn the_opacity_of_a_compound_shape_applies_once_to_its_offsets() {
     assert_eq!(render(&s).pixel(40, 40), before.pixel(40, 40));
 }
 
-/// The clipping path of a clip group with a Pathfinder effect is copied as the region it clips to,
-/// with an effect on its fill, and the copy paints nothing.
+/// A Pathfinder operation takes the paths of a see-through group in it without that group's
+/// opacity, and so are their offsets drawn.
+#[test]
+fn offsets_of_a_pathfinder_group_leave_out_the_looks_of_groups_in_it() {
+    let mut s = session();
+    let paths = [square(&mut s, 30.0, 20.0), square(&mut s, 40.0, 20.0)];
+    let inner = made(&mut s, "object.group", &paths);
+    let beside = square(&mut s, 50.0, 20.0);
+    let outer = made(&mut s, "object.group", &[inner, beside]);
+    change(&mut s, inner, |g| g.opacity = 0.5);
+    change(&mut s, outer, |g| {
+        g.appearance.effects.push(Effect { id: "pathfinder.add".into(), params: json!({}), visible: true });
+    });
+    let new = offset(&mut s, &[outer], 2.0);
+    let offsets = node(&s, new[0]).children().unwrap();
+    assert_eq!(offsets.len(), 3);
+    assert_eq!(offsets.iter().filter(|c| c.opacity < 1.0 || c.children().is_some()).count(), 0);
+}
+
+/// Glyph outlines are paths like others: a see-through group of them takes the offsets inside it.
+#[test]
+fn a_see_through_group_of_glyph_outlines_takes_its_offsets() {
+    let mut s = session();
+    let glyphs = [square(&mut s, 30.0, 10.0), square(&mut s, 50.0, 10.0)];
+    let group = made(&mut s, "object.group", &glyphs);
+    change(&mut s, group, |g| {
+        g.opacity = 0.5;
+        g.extras_mut().type_outlines = true;
+    });
+    let new = offset(&mut s, &[group], 2.0);
+    assert_eq!(members(&s, group), [glyphs[0], new[0], glyphs[1], new[1]]);
+}
+
+/// The clipping path of a clip group in a group with a Trap effect is copied as the region it clips
+/// to, with an effect on its fill, and the copy paints nothing.
 #[test]
 fn the_copied_clipping_path_clips_as_the_original_and_paints_nothing() {
     let mut s = session();
     let [_, mask, group] = clipped(&mut s);
     s.execute("paint.setFill", &json!({"color": "#0000ff", "ids": [mask.0]})).unwrap();
     s.execute("effect.apply", &json!({"ids": [mask.0], "effect": "path.offsetPath", "params": {"offset": 5}, "item": 0})).unwrap();
-    change(&mut s, group, |g| {
-        g.appearance.effects.push(Effect { id: "pathfinder.add".into(), params: json!({}), visible: true });
+    let beside = square(&mut s, 0.0, 10.0);
+    let outer = made(&mut s, "object.group", &[group, beside]);
+    change(&mut s, outer, |g| {
+        g.appearance.effects.push(Effect { id: "pathfinder.trap".into(), params: json!({}), visible: true });
     });
-    let new = offset(&mut s, &[group], 20.0);
+    let new = offset(&mut s, &[outer], 20.0);
+    assert_eq!(members(&s, outer), [group, beside]);
+    let inner = members(&s, new[0])[0];
+    assert!(node(&s, inner).clips());
     let region = |id: NodeId| {
         let clip = &node(&s, id).children().unwrap()[0];
         let (path, _) = vectorcraft_render::effects::clip_outline(clip).unwrap();
         craft_geom::Shape::bounding_box(&path)
     };
-    let (own, copy) = (region(group), region(new[0]));
+    let (own, copy) = (region(group), region(inner));
     assert!((own.x0 - copy.x0).abs() < 0.1 && (own.x1 - copy.x1).abs() < 0.1, "{own:?} {copy:?}");
     assert!(own.width() > 45.0, "the effect on the fill enlarges the region: {own:?}");
-    assert!(!vectorcraft_render::effects::clip_paints(&node(&s, new[0]).children().unwrap()[0]));
+    assert!(!vectorcraft_render::effects::clip_paints(&node(&s, inner).children().unwrap()[0]));
 }
 
 /// A group with knockout off, in a group with it on, gets a group of offsets with it off too, so
@@ -276,6 +323,27 @@ fn a_group_of_offsets_keeps_the_knockout_of_its_original() {
     let new = offset(&mut s, &[outer], 2.0);
     assert_eq!(members(&s, outer), [inner, new[0], beside, new[1]]);
     assert_eq!(node(&s, new[0]).knockout, Knockout::Off);
+}
+
+/// A group with knockout off keeps a group of its own when another plain group is between it and
+/// the group that knocks out.
+#[test]
+fn knockout_off_deeper_in_a_plain_group_is_kept() {
+    let mut s = session();
+    let paths = [square(&mut s, 35.0, 20.0), square(&mut s, 45.0, 20.0)];
+    let off = made(&mut s, "object.group", &paths);
+    let beside = square(&mut s, 0.0, 10.0);
+    let plain = made(&mut s, "object.group", &[off, beside]);
+    let last = square(&mut s, 80.0, 10.0);
+    let outer = made(&mut s, "object.group", &[plain, last]);
+    change(&mut s, off, |g| g.knockout = Knockout::Off);
+    change(&mut s, outer, |g| g.knockout = Knockout::On);
+    let new = offset(&mut s, &[outer], 2.0);
+    assert_eq!(members(&s, outer), [plain, new[0], last, new[1]]);
+    let kept = members(&s, new[0]);
+    assert_eq!(kept.len(), 2, "the group with knockout off and the path beside it");
+    assert_eq!(node(&s, kept[0]).knockout, Knockout::Off);
+    assert_eq!(members(&s, kept[0]).len(), 2);
 }
 
 /// A hidden path in a plain group in a clip group gets no offset either.

@@ -149,7 +149,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Offset Path…",
             ["Object", "Path"],
             None,
-            "{offset: pt (negative insets), joins?: \"miter\"|\"round\"|\"bevel\", miterLimit?: 4} → {ids} (new objects above the originals: a path for a path, and for a group a group of its paths' offsets, without its clipping paths and hidden and locked members; in a selected group that clips, or has opacity, a blend mode, an opacity mask, isolated blending, knockout, fills, strokes or effects, or that holds such a group, each offset goes inside the group, above its original; live or generated art, such as a compound shape or a graph, and a group that clips other art or has a Pathfinder effect get a group of offsets above them with their clipping path, opacity, blending and opacity mask)",
+            "{offset: pt (negative insets), joins?: \"miter\"|\"round\"|\"bevel\", miterLimit?: 4} → {ids} (new objects above the originals: a path for a path, and for a group a group of its paths' offsets, without its clipping paths and hidden and locked members, and without what an inset leaves nothing of; in a selected group that clips, or has opacity, a blend mode, an opacity mask, isolated blending, knockout, fills, strokes or effects, or that holds such a group, each offset goes inside the group, above its original; live or generated art, such as a compound shape or a graph, and a group that is a clipping path or, unless it is a clip group, has a Pathfinder effect get a group of offsets above them with their opacity, blending, knockout and opacity mask)",
             can_offset_path,
             offset_path
         ),
@@ -1778,9 +1778,9 @@ impl<'a> OffsetTargets<'a> {
 }
 
 /// Whether Offset Path works on member `c`, at index `i`, of group `n`: not on a hidden or locked
-/// one, nor on a clipping path.
+/// one, nor on a clipping path or the source shapes of a Shaper Group, which are not drawn.
 fn takes_offsets(n: &Node, i: usize, c: &Node) -> bool {
-    c.visible && !c.locked && !c.is_clipping_path() && !(i == 0 && n.clips())
+    c.visible && !c.locked && !c.is_clipping_path() && !(i == 0 && (n.clips() || n.extras().shaper.is_some()))
 }
 
 /// Whether `n` is a path that Offset Path works on, or a group with one ([`takes_offsets`]).
@@ -1808,11 +1808,7 @@ fn changes_members_look(n: &Node) -> bool {
 /// Would a path added to group `n` be lost at its next redraw, or change the shape it draws or clips
 /// to: live or generated art, a group that is a clipping path, and one with a Pathfinder effect?
 fn offsets_stay_outside(n: &Node) -> bool {
-    let a = &n.appearance;
-    n.is_clipping_path()
-        || holds_generated_art(n)
-        || n.extras().generated.is_some()
-        || a.effects.iter().chain(a.items.iter().flat_map(|i| i.effects())).any(|e| e.visible && vectorcraft_render::effects::is_pathfinder(&e.id))
+    n.is_clipping_path() || holds_live_art(n) || n.extras().generated.is_some() || vectorcraft_render::effects::has_pathfinder(n)
 }
 
 /// A path to offset: its outline and fill rule, and whether it is a compound path.
@@ -1838,6 +1834,8 @@ struct OffsetGroup {
     mask: Option<Box<OpacityMask>>,
     /// The clipping path, for a clip group.
     clip: Option<Arc<Node>>,
+    /// Whether the group it stands for is a compound shape.
+    compound_shape: bool,
 }
 
 impl OffsetPlan {
@@ -1853,7 +1851,8 @@ impl OffsetPlan {
         let mut members = vec![];
         for (_, c) in children.iter().enumerate().filter(|(i, c)| takes_offsets(n, *i, c)) {
             match OffsetPlan::of(c, sources) {
-                Some(OffsetPlan::Group(_, inner)) if !changes_members_look(c) => members.extend(inner),
+                // Knockout off matters inside a knockout group, which can be further out.
+                Some(OffsetPlan::Group(_, inner)) if !changes_members_look(c) && c.knockout == Knockout::Neutral => members.extend(inner),
                 Some(plan) => members.push(plan),
                 None => {}
             }
@@ -1866,11 +1865,25 @@ impl OffsetPlan {
             knockout_shape: n.knockout_shape,
             mask: n.extras().mask.clone(),
             clip: children.first().filter(|_| n.clips()).cloned(),
+            compound_shape: n.is_compound_shape(),
         };
+        // A Pathfinder operation takes the paths in the groups inside it, without those groups' looks.
+        let cuts = |e: &Effect| e.visible && vectorcraft_render::effects::takes_pathfinder_options(&e.id);
+        if n.is_compound_shape() || (vectorcraft_render::effects::has_pathfinder(n) && n.appearance.effects.iter().any(cuts)) {
+            members = members.into_iter().flat_map(OffsetPlan::into_shapes).collect();
+        }
         if n.is_compound_shape() {
             members.iter_mut().for_each(OffsetPlan::make_opaque);
         }
         (!members.is_empty()).then_some(OffsetPlan::Group(group, members))
+    }
+
+    /// The paths and compound shapes in the plan, in order, out of their groups.
+    fn into_shapes(self) -> Vec<Self> {
+        match self {
+            OffsetPlan::Group(group, members) if !group.compound_shape => members.into_iter().flat_map(OffsetPlan::into_shapes).collect(),
+            shape => vec![shape],
+        }
     }
 
     /// Takes away the opacity, blending and opacity mask of the object and of those in it: a compound
@@ -2894,9 +2907,13 @@ fn draws_beyond_its_fill(a: &Appearance) -> bool {
 /// path paints and the like), as Artwork Cleanup's checks find most of them: Hairline Slivers
 /// leaves its members alone.
 fn holds_generated_art(n: &Node) -> bool {
+    n.extras().type_outlines || holds_live_art(n)
+}
+
+/// [`holds_generated_art`] without type's glyph outlines, which nothing makes again.
+fn holds_live_art(n: &Node) -> bool {
     let e = n.extras();
     vectorcraft_tools::builder::is_live_paint(n)
-        || e.type_outlines
         || e.clip_pieces
         || e.graph.is_some()
         || e.shaper.is_some()
