@@ -10974,7 +10974,9 @@ the panel shows) is meant.
 `graphic` (a copy of the objects with the images, symbols, patterns, swatches, styles and brushes they use, as Copy
 takes them), `fillColor` / `strokeColor` (the first selected object's solid color, else the default one, or `color`;
 named after its swatch, else by its values: hex for RGB, `C=10 M=20 Y=30 K=0` for CMYK, `Gray K=40`, `L=52 a=70 b=-30`),
-`charStyle` / `paraStyle` (the selected text's attributes). The new item goes into `group` (by default into none) and,
+`charStyle` / `paraStyle` (the selected text's attributes). For every kind, `name` is trimmed, an item's name is cut to
+256 characters, and a name another item of its kind has gets a number (`Label 2`): refer to the item by the `name` in
+the reply. The new item goes into `group` (by default into none) and,
 with `before` or `after` (another item of its kind), just before or after that item, as `library.moveItem` places one;
 art and swatches dropped among the panel's items are added this way (a swatch dragged before File › Revert of its
 drawing is not added). An item the library already has is reported as
@@ -11014,7 +11016,7 @@ reused only under the item's name, the pattern's name in the item, or a numbered
 A color theme is a color group of one to five colors ([help page](https://helpx.adobe.com/illustrator/using/creative-cloud-libraries-sync-share-assets.html)).
 `library.add {kind: "colorTheme", colorGroup, name?}` adds color group `colorGroup` of the document as one, named `name`,
 or after the group without it: Add to Library in the group's context menu and in the Swatches panel menu (with that group
-alone selected) runs it. Each color keeps its swatch's name and its own color model, and a spot swatch or a tint of one keeps its ink and tint,
+alone selected) runs it. A taken name gets a number, and the reply's `name` is the theme's. Each color keeps its swatch's name and its own color model, and a spot swatch or a tint of one keeps its ink and tint,
 as a spot color item does. A tint of Registration keeps its link, with `[Registration]` as its `spot`. A group with no
 color or with more than five is an error, and a theme with the same colors, inks and tints in the same order is reported
 as `existing`, whatever its swatches are named. `library.get` lists them as `colorThemes: [{name, colors}]`, each color
@@ -11042,6 +11044,7 @@ first frame. Anything else, and type without characters, is an error. The object
 (opacity, blend mode, added fills and strokes, the paint of a type path) are not kept, and the reply's `warning` says
 when it had any: add it as a graphic to keep them.
 The item is named `name`; without it, after the object, else after the first line that shows something, up to 32 characters, else `Text`.
+A taken name gets a number, so give `library.use` the `name` in the reply.
 `library.get` lists them as `texts: [{name, thumbnail}]`.
 `library.use {kind: "text", item, place?, center?}` places one. `place: "copy"` (the default) places it on `center` with
 its formatting and styles, as a graphic is placed. `"withoutStyles"` places its text with the default character and
