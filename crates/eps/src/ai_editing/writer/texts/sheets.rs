@@ -1,8 +1,8 @@
 //! The style sheets of the text document (`/0 /5` character styles, `/0 /6` paragraph styles), as the
 //! reader's `style_names` reads them: a sheet for the Normal style, then one for each named style of
 //! the document. A sheet holds its name (`/0`), the attributes its style sets and, for a paragraph
-//! style, the sheet it is based on (Normal). A run names its style's sheet by its place in the list and keeps the
-//! attributes that differ from it.
+//! style, the sheet it is based on (Normal). A run names its style's sheet by its place in the list
+//! and keeps the attributes that differ from it.
 
 use std::collections::HashMap;
 

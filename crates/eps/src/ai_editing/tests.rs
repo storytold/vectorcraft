@@ -7588,11 +7588,20 @@ fn character_styles_the_reader_would_not_take_are_reported() {
         (json!({"fill": lab}), vec!["fill"]),
         (json!({"size": 1e9}), vec![]),
         (json!({"size": "large", "tracking": 5.0}), vec!["tracking"]),
+        (json!({"tracking": 5.0, "no_such_attribute": 1}), vec!["tracking"]),
     ] {
         let doc = in_character_styles((200.0, 100.0), &[("Body", attrs.clone())], vec![]);
         assert_eq!(warnings(&doc), [writer::CHARACTER_STYLES], "{attrs}");
         assert_eq!(character_style_attributes(&read_back(&doc), "Body"), set, "{attrs}");
     }
+
+    // Attributes the sheets don't hold, set to the values type has without them, are left out without
+    // a warning: type in the style looks the same.
+    let attrs = json!({"tracking": 5.0, "leading": null, "stroke_dash": null, "features": [], "warichuLines": 2, "noBreak": false});
+    let doc = in_character_styles((200.0, 100.0), &[("Body", attrs)], vec![]);
+    let warned = warnings(&doc);
+    assert!(warned.is_empty(), "{warned:?}");
+    assert_eq!(character_style_attributes(&read_back(&doc), "Body"), ["tracking"]);
 }
 
 /// A character style that sets a font of its own keeps it where Normal's font is one that isn't

@@ -267,8 +267,9 @@ private editing data. VectorCraft:
   tracking, baseline shift, solid fill and solid stroke with its weight are written, the colors with their links to
   spot colors, global process colors and Registration. A style without a name, with the name of an earlier one, with a
   name longer than 256 bytes or past the 4,095th, and attributes of a style that its sheet doesn't hold are left out
-  with a warning. A character style opens setting the attributes it sets, and a paragraph style opens setting every
-  attribute, Normal's for those it doesn't set. A paragraph style aligned Auto opens aligned Left, and type scaled by
+  with a warning; an attribute that a character style sets to the value type has without it, such as No Break off, is
+  left out without one. A character style opens setting the attributes its sheet holds, and a paragraph style opens
+  setting every attribute, Normal's for those it doesn't set. A paragraph style aligned Auto opens aligned Left, and type scaled by
   its transform keeps the lengths its styles set as its own. A font of the text document's font set that is a variable font
   also names where in its design space the type is set (each `fvar` axis in the font's order, as 16.16 fixed: the named
   instance's setting, or the run's own Variable Font setting) and its version string, so the type doesn't open at the

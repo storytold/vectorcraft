@@ -3,7 +3,7 @@
 //! character run's are.
 
 use craft_geom::Point;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{CharStyle, Document, TextObject, TextRun, TextStyleDef};
 
@@ -104,6 +104,7 @@ impl TextDoc {
         if !held {
             attrs.retain(|k, v| read(base, &Map::from_iter([(k.clone(), v.clone())])).1);
         }
+        held = held && all_known(&attrs);
         // Another font than `base`'s has none of its versions or Variable Font settings.
         if (&style.font_family, &style.font_style) != (&base.font_family, &base.font_style) {
             if !attrs.contains_key("font_version") {
@@ -185,6 +186,17 @@ fn read(base: &CharStyle, attrs: &Map<String, Value>) -> (CharStyle, bool) {
         Ok(Value::Object(all)) => overlaid(base, &all, attrs, |v| serde_json::from_value(v).ok()),
         _ => (base.clone(), false),
     }
+}
+
+/// Whether every one of `attrs` is an attribute characters have. Reading passes over a name it
+/// doesn't know whatever its value, and no attribute can be read from lists in lists.
+fn all_known(attrs: &Map<String, Value>) -> bool {
+    let Ok(Value::Object(all)) = serde_json::to_value(CharStyle::default()) else { return false };
+    attrs.keys().filter(|k| !all.contains_key(*k)).all(|k| {
+        let mut unreadable = all.clone();
+        unreadable.insert(k.clone(), json!([[[]]]));
+        serde_json::from_value::<CharStyle>(Value::Object(unreadable)).is_err()
+    })
 }
 
 /// The Normal style's sheet, whose type has the attributes it writes.
