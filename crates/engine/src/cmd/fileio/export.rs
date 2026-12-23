@@ -320,47 +320,19 @@ pub(super) fn without_unused_resources(doc: &Document, hidden: HiddenArtwork) ->
     Some(rest)
 }
 
-/// Take what clipping path `n` paints out of it, and what its members paint: fills and strokes,
-/// opacity masks, the effects that do not shape the region (a 3D effect can map symbols), and the
-/// graphic style and graph settings, which name more art. An image or a placed document becomes its
-/// frame. A symbol instance, which supplies no outline, becomes an empty group, and an inline
-/// graphic keeps its place in the type without its symbol. A file that leaves out a hidden clipping
-/// path still clips by its outline.
+/// Replace clipping path `n` with a plain path of the region it clips to, which paints nothing and
+/// names no other art. One that clips to nothing becomes an empty group, which hides the clipped art
+/// too. A file that leaves out a hidden clipping path still clips by its outline.
 pub(crate) fn keep_clip_outline(n: &mut Node) {
-    use vectorcraft_render::effects;
-
-    match &n.kind {
-        NodeKind::Image(_) | NodeKind::PlacedDocument(_) => {
-            if let Some((outline, rule)) = effects::geometric_clip_outline(n) {
-                let path = craft_geom::PathData::from_bezpath(&outline);
-                n.kind = NodeKind::Path { path, rule, live: None, clipping: false, guide: false };
-                n.drop_marks_of_other_kinds();
-            }
+    let kind = match without_lobe_fallback(|| vectorcraft_render::effects::clip_outline(n)) {
+        Some((outline, rule)) => {
+            NodeKind::Path { path: craft_geom::PathData::from_bezpath(&outline), rule, live: None, clipping: true, guide: false }
         }
-        NodeKind::SymbolInstance { .. } => {
-            n.kind = NodeKind::Group { children: vec![], clip: false };
-            n.drop_marks_of_other_kinds();
-        }
-        _ => {}
-    }
-    n.appearance.items.clear();
-    n.appearance.contents_index = None;
-    n.appearance.effects.retain(|e| effects::is_geometry(&e.id) || effects::is_pathfinder(&e.id));
-    let extras = n.extras();
-    if extras.mask.is_some() || extras.graph.is_some() || extras.graphic_style.is_some() {
-        let mut extras = n.extras_mut();
-        (extras.mask, extras.graph, extras.graphic_style) = (None, None, None);
-    }
-    if let NodeKind::Text(t) = &mut n.kind {
-        t.type_path_paint = None;
-        for run in &mut t.runs {
-            (run.style.fill, run.style.stroke) = (vectorcraft_color::Paint::None, vectorcraft_color::Paint::None);
-            if let Some(graphic) = &mut run.inline {
-                graphic.symbol.clear();
-            }
-        }
-    }
-    n.children_mut().into_iter().flatten().for_each(|c| keep_clip_outline(Arc::make_mut(c)));
+        None => NodeKind::Group { children: vec![], clip: false },
+    };
+    let mut kept = Node::new(n.id, kind);
+    kept.visible = n.visible;
+    *n = kept;
 }
 
 /// `doc` without the disabled opacity masks in its layers, symbols and patterns, which draw nothing.

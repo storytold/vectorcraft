@@ -357,29 +357,40 @@ fn exports_ignore_white_strokes_in_the_inline_graphics_of_hidden_clipping_type()
 }
 
 #[test]
-fn a_kept_clip_outline_holds_no_image_or_symbol() {
-    use craft_geom::{Affine, Shape};
-    use vectorcraft_doc::{Effect, ImageObject, NodeKind};
-    use vectorcraft_render::effects::geometric_clip_outline;
+fn a_kept_clip_outline_is_a_plain_path_of_the_region() {
+    use craft_geom::{Affine, Rect, Shape, shapes};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Effect, ImageObject, NodeKind, StrokeLayer};
+    use vectorcraft_render::effects::clip_outline;
 
-    let xf = Affine::translate((20.0, 30.0));
+    // The stroke's own effect makes the region wider than the square.
+    let mut stroke = AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::WHITE), 1.0));
+    stroke.effects_mut().push(Effect { id: "path.offsetPath".into(), params: json!({"offset": 5}), visible: true });
+    let mut square = Node::path(NodeId(1), shapes::rectangle(Rect::new(20.0, 20.0, 40.0, 40.0)), Appearance::default());
+    square.appearance.items.push(stroke);
+    let xf = Affine::translate((25.0, 25.0));
     let image = ImageObject { key: "photo".into(), width: 10, height: 5, xf, link: None, placement: Default::default(), pixels: None };
-    let image = Node::new(NodeId(1), NodeKind::Image(Box::new(image)));
-    let instance = Node::new(NodeId(2), NodeKind::SymbolInstance { symbol: "Dots".into(), xf });
-    let mut clip = Node::group(NodeId(3), vec![std::sync::Arc::new(image), std::sync::Arc::new(instance)]);
-    // The 3D effect draws a symbol on its front and leaves the region as it is. Transform shapes it.
-    for (id, params) in [("threeD.extrude", json!({"graphics": [{"symbol": "Dots", "face": "front"}]})), ("distort.transform", json!({}))] {
-        clip.appearance.effects.push(Effect { id: id.into(), params, visible: true });
-    }
-    clip.extras_mut().graphic_style = Some(1);
-    let bounds = |n: &Node| geometric_clip_outline(n).map(|(outline, _)| outline.bounding_box());
+    let image = Node::new(NodeId(2), NodeKind::Image(Box::new(image)));
+    let instance = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "Dots".into(), xf });
+    let mut clip = Node::group(NodeId(4), [square, image, instance.clone()].map(std::sync::Arc::new).to_vec());
+    // The 3D effect draws a symbol on its front and leaves the region as it is.
+    let graphics = json!({"graphics": [{"symbol": "Dots", "face": "front"}]});
+    clip.appearance.effects.push(Effect { id: "threeD.extrude".into(), params: graphics, visible: true });
+    clip.visible = false;
+
+    let bounds = |n: &Node| clip_outline(n).unwrap().0.bounding_box();
     let before = bounds(&clip);
-    assert_eq!(before, Some(craft_geom::Rect::new(20.0, 30.0, 30.0, 35.0)));
+    assert!(before.width() > 21.0, "{before:?}");
     crate::cmd::fileio::keep_clip_outline(&mut clip);
-    assert_eq!(bounds(&clip), before);
-    assert_eq!(clip.appearance.effects.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["distort.transform"]);
-    assert_eq!(clip.extras().graphic_style, None);
-    clip.walk(&mut |n| assert!(!matches!(n.kind, NodeKind::Image(_) | NodeKind::SymbolInstance { .. }), "{:?}", n.kind));
+    let after = bounds(&clip);
+    assert!((after.x0 - before.x0).abs() + (after.y0 - before.y0).abs() + (after.x1 - before.x1).abs() + (after.y1 - before.y1).abs() < 1e-6);
+    assert!(matches!(clip.kind, NodeKind::Path { .. }) && !clip.visible, "{:?}", clip.kind);
+    assert!(clip.appearance.items.is_empty() && clip.appearance.effects.is_empty());
+
+    // A symbol instance clips to nothing.
+    let mut nothing = instance;
+    crate::cmd::fileio::keep_clip_outline(&mut nothing);
+    assert!(nothing.children().is_some_and(|c| c.is_empty()), "{:?}", nothing.kind);
 }
 
 #[test]
