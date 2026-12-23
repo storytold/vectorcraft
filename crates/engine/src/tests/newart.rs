@@ -165,6 +165,31 @@ fn turning_basic_appearance_on_drops_the_inherited_stroke_options_at_once() {
     }
 }
 
+/// Stroke options set with nothing selected on top of an inherited look go with that look: none of
+/// it is left once the option is on, except the fill, the stroke and the weight.
+#[test]
+fn turning_basic_appearance_on_drops_an_inherited_look_edited_since() {
+    let mut s = session();
+    run(&mut s, "appearance.setNewArtBasic", json!({"on": false}));
+    fancy(&mut s);
+    run(&mut s, "stroke.set", json!({"profile": "lens"}));
+    run(&mut s, "select.none", json!({}));
+    run(&mut s, "stroke.set", json!({"weight": 6, "cap": "round"}));
+    let edited = s.new_art();
+    let st = edited.stroke().unwrap();
+    assert_eq!((st.cap, st.width, st.profile.is_some(), edited.effects.len()), (LineCap::Round, 6.0, true, 1), "off: the look with the edit");
+
+    run(&mut s, "appearance.setNewArtBasic", json!({"on": true}));
+    let id = rect(&mut s, 120.0);
+    let n = node(&s, id);
+    assert_eq!(n.appearance, Appearance::basic(edited.fill_paint(), edited.stroke_paint(), 6.0));
+    assert_eq!(n.opacity, 1.0);
+
+    run(&mut s, "select.none", json!({}));
+    run(&mut s, "appearance.setNewArtBasic", json!({"on": false}));
+    assert_eq!(s.new_art(), edited, "off again");
+}
+
 /// With the option on, a Stroke panel edit for new art starts from the plain stroke, not from one
 /// inherited while the option was off.
 #[test]

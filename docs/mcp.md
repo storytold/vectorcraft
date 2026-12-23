@@ -15819,8 +15819,9 @@ the link to the style; `add: true` stacks it) set that template instead of editi
 Appearance on (the default), a `select.*` command or `layer.target` that changes the selection loads the proxies and
 the weight from it: only a paint or weight the selected objects share, and art without paint (a placed image that isn't
 colorized) changes nothing. Turning the option on applies to the next object at once: an appearance taken from a selection while
-the option was off gives new art none of its stroke options (cap, join, dashes, arrowheads, profile, brush). It applies again
-when the option goes off, unless a stroke option was set or a graphic style picked for new art meanwhile. With the option off (`appearance.setNewArtBasic {on: false}`, the preference `newArtBasic`) new art takes the
+the option was off gives new art none of its stroke options (cap, join, dashes, arrowheads, profile, brush), nor those set on top
+of it with nothing selected. It applies again when the option goes off, unless a stroke option was set or a graphic style picked
+for new art while the option was on. With the option off (`appearance.setNewArtBasic {on: false}`, the preference `newArtBasic`) new art takes the
 whole appearance of the first selected object (the first id of `select.set`), except when that object is a dot (a path of one open zero-length segment
 without handles and with a round or square cap and a plain stroke, as `path.freehand` with `dot: true` draws), which leaves it as it was; a dot later in
 the selection does not count, so after `select.set {ids: [rectangle, dot]}` new art takes the rectangle's appearance. `appearance.newArt` reports what the next object gets; `paint.default`

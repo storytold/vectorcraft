@@ -57,7 +57,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "New Art Appearance",
             [],
             None,
-            "{} what the next object drawn gets → {basic: New Art Has Basic Appearance, appearance: {items, effects} (the model's JSON; placed gradients relative to the unit box), opacity: 0..100, blend, graphicStyle: the style it is linked to or null, inherited: whether the whole appearance is the last selection's (false while basic is true)}",
+            "{} what the next object drawn gets → {basic: New Art Has Basic Appearance, appearance: {items, effects} (the model's JSON; placed gradients relative to the unit box), opacity: 0..100, blend, graphicStyle: the style it is linked to or null, inherited: whether the whole appearance was taken from the last selection, with any stroke options set for new art since (false while basic is true)}",
             always,
             describe
         ),
@@ -464,15 +464,15 @@ impl Session {
         st
     }
 
-    /// The template for an edit (`stroke.set`): it becomes the user's own (an inherited one as new
-    /// art takes it now), with a stroke to edit.
+    /// The template for an edit (`stroke.set`), with a stroke to edit. One inherited from a selection
+    /// stays inherited, so New Art Has Basic Appearance still keeps all of it from new art; while the
+    /// option is on, a plain template of new art's own replaces it.
     fn new_art_template_mut(&mut self) -> &mut Appearance {
-        let own = self.template().cloned();
         if self.basic_only() {
-            (self.paint.opacity, self.paint.blend, self.paint.style) = (1.0, BlendMode::Normal, None);
+            let p = &mut self.paint;
+            (p.appearance, p.opacity, p.blend, p.style, p.inherited) = (None, 1.0, BlendMode::Normal, None, false);
         }
-        self.paint.inherited = false;
-        let t = self.paint.appearance.insert(own.unwrap_or_else(|| Appearance::basic(Paint::None, Paint::None, 0.0)));
+        let t = self.paint.appearance.get_or_insert_with(|| Appearance::basic(Paint::None, Paint::None, 0.0));
         if t.stroke().is_none() {
             t.set_stroke(Paint::None);
         }
