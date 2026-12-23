@@ -2295,20 +2295,24 @@ fn expanded_live_objects_share_the_allowance() {
 }
 
 /// An envelope of an instance whose symbol's art has an effect, when an export places it, is baked as
-/// the envelope of that art is.
+/// the canvas draws it. An envelope measures an instance as the 20 pt square around its symbol's
+/// origin, so for art that fills this square it is also baked as the envelope of that art is.
 #[test]
 fn an_envelope_places_a_symbols_art_before_its_effects_bake() {
-    let layers = WrittenLayers::default();
+    let mut art = Node::path(NodeId(900), shapes::rectangle(Rect::new(-10.0, -10.0, 10.0, 10.0)), Appearance::default_art());
+    art.appearance.effects.push(fx("distort.transform", json!({"scaleH": 200})));
+    let plain = doc_with(envelope(art.clone(), false));
     let mut placed = doc_with(envelope(shows("Wide"), false));
-    placed.symbols.push(symbol("Wide", widened_square(900)));
-    let drawn = |d: &Document| {
-        let baked = bake_document_placing_symbols(d, true, layers).unwrap();
+    placed.symbols.push(symbol("Wide", art));
+    let exported = |d: &Document| {
+        let baked = bake_document_placing_symbols(d, true, WrittenLayers::default()).unwrap();
         assert!(!is_live(&baked, 870));
-        baked.node(NodeId(870)).unwrap().geometric_bounds().unwrap()
+        bounds(&baked, 870)
     };
-    let (instance, art) = (drawn(&placed), drawn(&doc_with(envelope(widened_square(900), false))));
-    let off = (instance.x0 - art.x0).abs().max((instance.y0 - art.y0).abs()).max((instance.x1 - art.x1).abs()).max((instance.y1 - art.y1).abs());
-    assert!(off < 1e-6, "{instance:?}, not {art:?}");
+    let canvas = crate::expanded_live_group_for_drawing(Some(&placed), placed.node(NodeId(870)).unwrap()).geometric_bounds().unwrap();
+    let (instance, art) = (exported(&placed), exported(&plain));
+    assert!(near_rect(instance, canvas), "{instance:?}, not {canvas:?} as on the canvas");
+    assert!(near_rect(instance, art), "{instance:?}, not {art:?} as the art itself");
 }
 
 /// An envelope of a stretched instance of a symbol with 9-slice guides holds clipped cells for a
