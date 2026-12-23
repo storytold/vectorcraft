@@ -1641,6 +1641,31 @@ fn raster_pixel_size_clamping_reports_the_requested_and_written_size() {
 }
 
 #[test]
+fn a_ppi_or_scale_over_the_limit_reports_the_written_size() {
+    let mut s = session(8.0, 4.0, 1);
+    s.paint.stroke = vectorcraft_color::Paint::None;
+    s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 8, "height": 4})).unwrap();
+    s.execute("select.all", &json!({})).unwrap();
+    for command in ["document.export", "document.serialize", "document.exportSelection"] {
+        for (extra, key, requested) in
+            [(json!({"ppi": 10000}), "ppi", 10000), (json!({"scale": 100}), "scale", 100), (json!({"ppi": 10000, "scale": 1}), "ppi", 10000)]
+        {
+            let mut p = json!({"format": "png"});
+            p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            let r = s.execute(command, &p).unwrap();
+            assert_eq!(rgba(&b64(&r)).dimensions(), (512, 256), "{command} {p}");
+            let note = format!("{key} {requested} needs more than 64 pixels per point: artboard 1 was written 512 × 256 px");
+            assert!(r["warnings"].as_array().unwrap().iter().any(|w| w.as_str() == Some(note.as_str())), "{command} {p}: {r}");
+        }
+    }
+    // At the limit, or when `width` wins over them, nothing is said about `ppi` or `scale`.
+    for p in [json!({"format": "png", "scale": 64}), json!({"format": "png", "ppi": 4608}), json!({"format": "png", "width": 16, "ppi": 10000})] {
+        let r = s.execute("document.export", &p).unwrap();
+        assert!(!r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().is_some_and(|w| w.contains("pixels per point"))), "{p}: {r}");
+    }
+}
+
+#[test]
 fn a_width_or_height_that_is_not_a_positive_number_is_refused() {
     let mut s = session(200.0, 100.0, 1);
     for (p, msg) in [

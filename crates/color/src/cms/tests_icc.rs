@@ -1138,9 +1138,8 @@ fn a_table_whose_parts_do_not_fit_is_refused() {
     let black = read(false, 2).unwrap().to_srgb(&[0.0, 0.0, 0.0, 1.0], Intent::RelativeColorimetric).unwrap();
     assert_eq!(black.map(|v| v < 0.01), [true; 3], "{black:?}");
     // As is one with a single point for the black ink, which it would then ignore.
-    for (matrix, points, part) in [(true, 2, "matrix on 4 channels"), (false, 1, "1 grid points")] {
-        let error = read(matrix, points).unwrap_err();
-        assert!(matches!(&error, CmsError::BadProfile(why) if why.contains(part)), "{error}");
+    for (error, reason) in [(read(true, 2).unwrap_err(), "matrix on 4 channels"), (read(false, 1).unwrap_err(), "1 grid points in dimension 3")] {
+        assert!(error.to_string().contains(reason), "{error}");
     }
 }
 
@@ -1161,7 +1160,7 @@ fn a_tone_curve_without_a_positive_gamma_is_refused() {
         read(kind, 2).unwrap();
         for gamma in [0, -1] {
             let error = read(kind, gamma).unwrap_err();
-            assert!(matches!(&error, CmsError::BadProfile(why) if why.contains(&format!("gamma {gamma}"))), "{error}");
+            assert!(error.to_string().contains(&format!("curve with gamma {gamma}")), "{error}");
         }
     }
 }
