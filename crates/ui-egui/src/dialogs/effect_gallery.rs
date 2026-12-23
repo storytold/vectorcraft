@@ -3,14 +3,14 @@
 //!
 //! Each filter has a thumbnail, and the dialog has its own preview, as the
 //! [Filter Gallery](https://helpx.adobe.com/photoshop/desktop/effects-filters/get-started-with-filters/filter-gallery.html)
-//! describes. Both are an original drawing made for VectorCraft (a small landscape), passed through
-//! the filter. The thumbnails use each filter's defaults. The preview uses the visible layers of the
-//! stack. The canvas preview and the one-undo OK are the same batch: [`pump`] previews it through
+//! describes. Both are one original picture made for VectorCraft (a tropical bird on a branch), passed
+//! through the filter. The thumbnails use each filter's defaults. The preview uses the visible layers of
+//! the stack. The canvas preview and the one-undo OK are the same batch: [`pump`] previews it through
 //! the dialog's [`LivePreview`] and OK commits it there.
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 use craft::imaging::ui::filter_gallery::{
     EffectChange, EffectLayer, EffectParameters, EffectStack, FilterCatalog, FilterCategory, FilterGallerySession, FilterIndex, FilterTree,
@@ -27,7 +27,7 @@ use craft::ui::display::{Picture, PictureSize};
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::notices::{Notice, NoticeLayout};
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, ParamKind, set_color_field};
-use craft::ui::primitives::textures::{Revision, ThumbRender, ThumbRequest, ThumbSource, ThumbnailOptions, Thumbnails};
+use craft::ui::primitives::textures::{LoadFailure, LoadedPicture, Revision, ThumbRender, ThumbRequest, ThumbSource, ThumbnailOptions, Thumbnails};
 use craft::ui::runtime::env::{Env, Label};
 use craft::ui::runtime::overlay::CloseReason;
 use craft::ui::runtime::requests::ColorRequest;
@@ -47,10 +47,26 @@ use super::preview::LivePreview;
 use crate::VectorcraftApp;
 use crate::file_asks::Owner;
 
-/// Thumbnail of one filter, in pixels at most. The drawing is original; the filter is this app's.
-const THUMB: usize = 36;
-/// The preview's height over its width.
-const PREVIEW_ASPECT: (usize, usize) = (10, 7);
+/// The least width most filters run at for a thumbnail, in document points and pixels: twice the gallery's 48 point tile.
+/// At the tile's own size many filters' default features hide the picture.
+const THUMB_WIDTH: usize = 96;
+/// The filters whose texture is about a point across. They run at the thumbnail's own width, since reducing the result
+/// would average the texture away.
+const FINE: [&str; 3] = ["artistic.filmGrain", "texture.grain", "texture.texturizer"];
+/// The width the filters of [`COARSE`] run at, and the widest thumbnail.
+const COARSE_WIDTH: usize = 160;
+/// The filters whose default features are so large that they hide the picture at [`THUMB_WIDTH`] too.
+const COARSE: [&str; 4] = ["sketch.chrome", "sketch.graphicPen", "stylize.glowingEdges", "texture.stainedGlass"];
+/// The width over the height of the picture, the preview and the thumbnails.
+const PICTURE_ASPECT: (usize, usize) = (10, 7);
+/// The gallery's picture: original artwork, large enough for the preview at every common screen density.
+const SAMPLE_WEBP: &[u8] = include_bytes!("../../../../assets/effect-gallery-sample.webp");
+
+/// The height of the gallery's picture at `width`, at least one pixel.
+fn picture_height(width: usize) -> usize {
+    let (wide, high) = PICTURE_ASPECT;
+    (width * high / wide).max(1)
+}
 
 /// The preview's raster: `width` points wide at the screen's density, one device pixel to a texel, with `px`
 /// document points to a pixel so the filters draw the same at every density.
@@ -67,8 +83,7 @@ impl PreviewSample {
         let ppp = if pixels_per_point.is_finite() && pixels_per_point > 0.0 { pixels_per_point } else { 1.0 };
         let pixels = f64::from(points * ppp);
         let width = if pixels.is_finite() { pixels.round().max(1.0) as usize } else { 1 };
-        let (wide, high) = PREVIEW_ASPECT;
-        PreviewSample { width, height: (width * high / wide).max(1), px: 1.0 / f64::from(ppp) }
+        PreviewSample { width, height: picture_height(width), px: 1.0 / f64::from(ppp) }
     }
 }
 
@@ -331,19 +346,53 @@ impl FilterCatalog for Catalog {
     }
 }
 
-/// The filter thumbnails: each filter at its defaults over the gallery's drawing.
+/// The filter thumbnails: each filter at its defaults over the gallery's picture, rendered as background jobs.
 struct Thumbs;
 
 impl ThumbSource<GalleryThumb> for Thumbs {
     fn revision(&self, _: &GalleryThumb, _: &ThumbRequest) -> Revision {
-        // The filter at its defaults over the fixed drawing never changes.
+        // The filter at its defaults over the fixed picture never changes.
         Revision::default()
     }
 
     fn render(&self, key: &GalleryThumb, request: &ThumbRequest) -> ThumbRender {
-        let side = (request.side as usize).clamp(1, THUMB);
-        ThumbRender::Ready(color_image(&filtered(&key.filter, &default_params(&key.filter), side, side), side, side))
+        let (filter, side) = (key.filter.clone(), request.side);
+        ThumbRender::Later(Box::new(move |cancel| {
+            if cancel.is_cancelled() {
+                return Err(LoadFailure::Message("cancelled".to_owned()));
+            }
+            Ok(LoadedPicture::Image(thumbnail(&filter, side)))
+        }))
     }
+}
+
+/// The width the filter `id` runs at for a thumbnail `width` pixels wide.
+fn filter_width(id: &str, width: usize) -> usize {
+    if COARSE.contains(&id) {
+        COARSE_WIDTH
+    } else if FINE.contains(&id) {
+        width
+    } else {
+        width.max(THUMB_WIDTH)
+    }
+}
+
+/// The thumbnail of the filter `id`: the whole picture `side` pixels wide, at most [`COARSE_WIDTH`], filtered at
+/// [`filter_width`] and reduced.
+fn thumbnail(id: &str, side: u32) -> egui::ColorImage {
+    let width = (side as usize).clamp(1, COARSE_WIDTH);
+    let w = filter_width(id, width);
+    let h = picture_height(w);
+    let full = filtered(id, &default_params(id), w, h);
+    if width == w {
+        return color_image(&full, w, h);
+    }
+    let height = picture_height(width);
+    // The pixels are premultiplied, so the clear gaps of a filter do not darken the art beside them.
+    let small = image::RgbaImage::from_raw(w as u32, h as u32, full)
+        .map(|full| image::imageops::resize(&full, width as u32, height as u32, image::imageops::FilterType::Triangle).into_raw())
+        .unwrap_or_default();
+    color_image(&small, width, height)
 }
 
 /// The layers as the engine's batch takes them, bottom first; with `visible_only` the hidden layers are left out.
@@ -750,53 +799,78 @@ fn preview_space(w: usize, h: usize, px: f64) -> PixelSpace {
     }
 }
 
-fn byte(v: f32) -> u8 {
-    if !v.is_finite() {
-        return 0;
-    }
-    v.round().clamp(0.0, 255.0) as u8
+/// The pixels of a WebP picture, or [`plain_drawing`] if it cannot be decoded.
+fn decode_sample(webp: &[u8]) -> image::RgbaImage {
+    craft_image_codecs::decode_as(craft_image_codecs::Format::WebP, webp)
+        .ok()
+        .and_then(|img| image::RgbaImage::from_raw(img.width(), img.height(), img.to_rgba8()))
+        .unwrap_or_else(plain_drawing)
 }
 
-/// An original landscape for the gallery (sky, sun, hills, a house, a river). Not a copied picture.
-fn sample_drawing(w: usize, h: usize) -> Vec<u8> {
-    let mut out = vec![0u8; w.saturating_mul(h).saturating_mul(4)];
-    if w == 0 || h == 0 || out.len() != w * h * 4 {
-        return out;
-    }
-    for y in 0..h {
-        for x in 0..w {
-            let xf = x as f32 / w as f32;
-            let yf = y as f32 / h as f32;
-            let mut rgb = [90.0 + 90.0 * (1.0 - yf), 150.0 + 50.0 * (1.0 - yf), 200.0 + 40.0 * yf];
-            let (dx, dy) = (xf - 0.78, yf - 0.22);
-            if dx * dx + dy * dy < 0.012 {
-                rgb = [252.0, 206.0, 64.0];
-            }
-            let hill = 0.58 + 0.08 * (xf * std::f32::consts::TAU).sin();
-            if yf > hill {
-                rgb = [46.0, 110.0 + 40.0 * (1.0 - (yf - hill).clamp(0.0, 1.0)), 52.0];
-            }
-            if (0.16..0.40).contains(&xf) && (0.46..0.70).contains(&yf) {
-                rgb = [196.0, 64.0, 48.0];
-            }
-            let roof = 0.46 - (xf - 0.28).abs() * 1.15;
-            if (0.12..0.44).contains(&xf) && yf > roof && yf < 0.48 {
-                rgb = [92.0, 48.0, 36.0];
-            }
-            if (0.22..0.32).contains(&xf) && (0.52..0.62).contains(&yf) {
-                rgb = [255.0, 236.0, 150.0];
-            }
-            if yf > 0.80 && (yf * 18.0 + xf * 9.0).sin() > -0.15 {
-                rgb = [36.0, 78.0, 196.0];
-            }
-            let i = (y * w + x) * 4;
-            out[i] = byte(rgb[0]);
-            out[i + 1] = byte(rgb[1]);
-            out[i + 2] = byte(rgb[2]);
-            out[i + 3] = 255;
+/// A yellow disc on a blue to green gradient, shown when the gallery's picture cannot be decoded.
+fn plain_drawing() -> image::RgbaImage {
+    let (w, h) = (COARSE_WIDTH as u32, picture_height(COARSE_WIDTH) as u32);
+    let radius = h / 4;
+    image::RgbaImage::from_fn(w, h, |x, y| {
+        let (dx, dy) = (x.abs_diff(w / 2), y.abs_diff(h / 2));
+        if dx * dx + dy * dy < radius * radius {
+            return image::Rgba([252, 206, 64, 255]);
         }
+        let down = (y * 160 / h) as u8;
+        image::Rgba([40, 90 + down / 2, 200 - down, 255])
+    })
+}
+
+/// The gallery's picture, decoded on first use. Every pixel is opaque.
+fn sample() -> &'static image::RgbaImage {
+    static SAMPLE: OnceLock<image::RgbaImage> = OnceLock::new();
+    SAMPLE.get_or_init(|| decode_sample(SAMPLE_WEBP))
+}
+
+/// The gallery's picture at the last few sizes asked for, so a settings drag or a folder of thumbnails scales it once.
+struct ScaledSample(Mutex<Vec<Scaled>>);
+
+/// The picture's pixels at a width and a height.
+type Scaled = ((usize, usize), Arc<[u8]>);
+
+impl ScaledSample {
+    /// The sizes kept: the three the thumbnails are filtered at, and the preview's.
+    const KEPT: usize = 4;
+
+    const fn new() -> Self {
+        ScaledSample(Mutex::new(Vec::new()))
     }
-    out
+
+    /// The picture at `w` by `h` pixels, RGBA. The size used longest ago is dropped. The picture is scaled outside the
+    /// lock, so the preview does not wait while a thumbnail job scales it; two jobs that miss together both scale it.
+    fn at(&self, w: usize, h: usize) -> Arc<[u8]> {
+        if let Some(pixels) = self.kept(w, h) {
+            return pixels;
+        }
+        let scaled = image::imageops::resize(sample(), w as u32, h as u32, image::imageops::FilterType::CatmullRom);
+        let pixels: Arc<[u8]> = Arc::from(scaled.into_raw());
+        let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        kept.retain(|(size, _)| *size != (w, h));
+        kept.insert(0, ((w, h), Arc::clone(&pixels)));
+        kept.truncate(Self::KEPT);
+        pixels
+    }
+
+    /// The picture at `w` by `h` pixels if it is kept, which makes it the size used last.
+    fn kept(&self, w: usize, h: usize) -> Option<Arc<[u8]>> {
+        let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let at = kept.iter().position(|(size, _)| *size == (w, h))?;
+        let entry = kept.remove(at);
+        let pixels = Arc::clone(&entry.1);
+        kept.insert(0, entry);
+        Some(pixels)
+    }
+}
+
+/// The gallery's picture at `w` by `h` pixels, for a filter to write over.
+fn sample_picture(w: usize, h: usize) -> Vec<u8> {
+    static SCALED: ScaledSample = ScaledSample::new();
+    SCALED.at(w, h).to_vec()
 }
 
 /// Run one raster filter on a premultiplied RGBA buffer of `px` document points to a pixel. Leaves it unchanged when
@@ -813,16 +887,16 @@ fn apply_pixel(id: &str, params: &Map<String, Value>, data: &mut [u8], w: usize,
     fx.apply(data, w, h, &preview_space(w, h, px));
 }
 
-/// A filter's thumbnail: the drawing at one point to a pixel with the filter applied.
+/// The picture at one point to a pixel with one filter applied.
 fn filtered(id: &str, params: &Map<String, Value>, w: usize, h: usize) -> Vec<u8> {
-    let mut data = sample_drawing(w, h);
+    let mut data = sample_picture(w, h);
     apply_pixel(id, params, &mut data, w, h, 1.0);
     data
 }
 
-/// The drawing at `px` document points to a pixel with `layers` applied in order.
+/// The picture at `px` document points to a pixel with `layers` applied in order.
 fn preview_rgba(layers: &[StackEntry], w: usize, h: usize, px: f64) -> Vec<u8> {
-    let mut data = sample_drawing(w, h);
+    let mut data = sample_picture(w, h);
     for layer in layers {
         apply_pixel(&layer.effect, &layer.params, &mut data, w, h, px);
     }
@@ -1135,6 +1209,112 @@ mod tests {
         }
         let empty = PreviewSample::new(0.0, 1.0);
         assert!(empty.width >= 1 && empty.height >= 1, "{empty:?}");
+    }
+
+    /// The thumbnail of `filter` for a request `side` pixels wide, from the job the gallery queues.
+    fn thumbnail_of(filter: &str, side: u32) -> egui::ColorImage {
+        use craft::ui::primitives::textures::{LoadedPicture, ThumbRender, ThumbRequest, ThumbSource as _};
+        let key = craft::imaging::ui::filter_gallery::GalleryThumb::new(filter);
+        let ThumbRender::Later(job) = super::Thumbs.render(&key, &ThumbRequest::exact(side as f32, 1.0)) else { panic!("expected a background job") };
+        let Ok(LoadedPicture::Image(image)) = job(&craft::host::queue::Cancel::new()) else { panic!("expected the thumbnail") };
+        image
+    }
+
+    /// The mean brightness step between horizontal neighbors: near zero for a picture blurred away.
+    fn detail(image: &egui::ColorImage) -> f64 {
+        let gray = |c: egui::Color32| (f64::from(c.r()) + f64::from(c.g()) + f64::from(c.b())) / 3.0;
+        let steps: Vec<f64> = image.pixels.chunks(image.size[0]).flat_map(|row| row.windows(2).map(|p| (gray(p[0]) - gray(p[1])).abs())).collect();
+        steps.iter().sum::<f64>() / steps.len() as f64
+    }
+
+    /// The embedded picture decodes, has the preview's shape and is larger than the preview at twice the density.
+    #[test]
+    fn the_embedded_picture_decodes_at_the_previews_shape() {
+        let picture = super::sample();
+        assert_ne!(*picture, super::plain_drawing(), "the picture, not the drawing that stands in for it");
+        assert_eq!(picture.height() as usize, super::picture_height(picture.width() as usize));
+        let ctx = crate::testing::ui_context();
+        let mut points = 0.0;
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            use craft::ui::contract::LeastWidth;
+            points = LeastWidth::SideMenu.points(craft::ui::runtime::env::Env::of(ui).tokens.tokens());
+        });
+        out.textures_delta.clear();
+        let preview = super::PreviewSample::new(points, 2.0);
+        assert!(points > 0.0 && picture.width() as usize >= preview.width, "{} {preview:?}", picture.width());
+        let clear = picture.pixels().filter(|p| p[3] != 255).count();
+        assert_eq!(clear, 0, "the filters read the pixels as premultiplied");
+    }
+
+    /// Bytes that are not a picture, and a picture cut short, give the plain drawing in the same shape.
+    #[test]
+    fn a_picture_that_cannot_be_decoded_gives_the_plain_drawing() {
+        for bytes in [&b"not a picture"[..], &[], &super::SAMPLE_WEBP[..64]] {
+            let drawn = super::decode_sample(bytes);
+            assert_eq!(drawn, super::plain_drawing(), "{} bytes", bytes.len());
+        }
+        let plain = super::plain_drawing();
+        assert_eq!(plain.height() as usize, super::picture_height(plain.width() as usize));
+        assert!(plain.pixels().any(|p| p != plain.get_pixel(0, 0)), "something for a filter to change");
+    }
+
+    /// A thumbnail shows the whole picture in its own shape, as wide as asked for up to the widest thumbnail.
+    #[test]
+    fn thumbnails_keep_the_pictures_shape() {
+        for filter in ["texture.stainedGlass", "texture.grain"] {
+            for side in [48, 96, 144, 240] {
+                let [w, h] = thumbnail_of(filter, side).size;
+                assert_eq!(w, (side as usize).min(super::COARSE_WIDTH), "{filter} {side}: {w} by {h}");
+                assert_eq!(h, super::picture_height(w), "{filter} {side}: {w} by {h}");
+            }
+        }
+    }
+
+    /// A filter with large features changes the picture and still shows more of it than the filter run at the tile's
+    /// own size does.
+    #[test]
+    fn a_coarse_filters_thumbnail_keeps_detail() {
+        let shown = thumbnail_of("sketch.chrome", 48);
+        let [w, h] = shown.size;
+        assert_ne!(shown, super::color_image(&super::sample_picture(w, h), w, h), "the filter changes the picture");
+        let small = super::color_image(&super::filtered("sketch.chrome", &super::default_params("sketch.chrome"), w, h), w, h);
+        assert!(detail(&shown) > detail(&small), "{} {}", detail(&shown), detail(&small));
+    }
+
+    /// Fine grain is still there in the thumbnail: it is rougher than the picture without the filter.
+    #[test]
+    fn a_fine_filters_thumbnail_keeps_its_grain() {
+        for side in [48, 96] {
+            let shown = thumbnail_of("texture.grain", side);
+            let [w, h] = shown.size;
+            let plain = super::color_image(&super::sample_picture(w, h), w, h);
+            assert!(detail(&shown) > 1.1 * detail(&plain), "{side}: {} {}", detail(&shown), detail(&plain));
+        }
+    }
+
+    /// Asking for a size again scales nothing, and a size is dropped once enough others were asked for.
+    #[test]
+    fn the_picture_is_scaled_once_for_a_size() {
+        use std::sync::Arc;
+        let scaled = super::ScaledSample::new();
+        let first = scaled.at(20, 14);
+        assert_eq!(first.len(), 20 * 14 * 4);
+        assert!(Arc::ptr_eq(&first, &scaled.at(20, 14)));
+        for n in 1..=super::ScaledSample::KEPT {
+            assert_eq!(scaled.at(20 + n, 14).len(), (20 + n) * 14 * 4);
+        }
+        assert!(!Arc::ptr_eq(&first, &scaled.at(20, 14)), "the oldest size was dropped");
+    }
+
+    /// A canceled thumbnail job renders nothing.
+    #[test]
+    fn a_canceled_thumbnail_job_stops() {
+        use craft::ui::primitives::textures::{ThumbRender, ThumbRequest, ThumbSource as _};
+        let key = craft::imaging::ui::filter_gallery::GalleryThumb::new("sketch.chrome");
+        let ThumbRender::Later(job) = super::Thumbs.render(&key, &ThumbRequest::exact(80.0, 1.0)) else { panic!("expected a background job") };
+        let cancel = craft::host::queue::Cancel::new();
+        cancel.cancel();
+        assert!(job(&cancel).is_err());
     }
 
     #[test]
