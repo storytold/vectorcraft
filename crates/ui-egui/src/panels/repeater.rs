@@ -1,9 +1,9 @@
 //! Repeater panel (Window › Repeater): the Grid layout of the selected Repeater. Every control runs
 //! `object.repeater.options`, so a change shows on the canvas at once as one undo step: Extent
 //! (the cell's width and height, linked by the Constrain Width and Height Proportions link),
-//! Space, Shift, Content, Angle, Fixed Tile Count, Vertical First, Clipped Content and the four
-//! buttons that flip every other row or column. The footer runs Make (`object.repeater.make`, on
-//! the selected shapes and a path for them to fill), Release (`object.repeat.release`), Options…
+//! Space, Shift, Content, Angle, Fixed Tile Count, Vertical First, the four buttons that flip every
+//! other row or column, Copy Rotation (every layout) and Clipped Content. The footer runs Make
+//! (`object.repeater.make`, on the selected shapes and a path for them to fill), Release (`object.repeat.release`), Options…
 //! (the Repeater Style dialog) and Expand (`object.repeat.expand`): icon buttons that stay on the
 //! panel whether or not a Repeater is selected. Release, Options… and Expand act on the Repeater
 //! the panel shows. Make is dimmed when Make Repeater would refuse the selection. A Repeater that
@@ -12,7 +12,10 @@
 //! tooltip gives the reason. During an interaction with something selected, the panel skips the
 //! check, so Make keeps its last result for the active document or is dimmed with
 //! "Finish the active edit first." if there is no result. With no Repeater selected the panel
-//! shows how to make one, with the Repeater tool (`object.repeater.tool`). The panel menu saves the Repeater's geometry as a
+//! shows how to make one, with the Repeater tool (`object.repeater.tool`). The panel lists
+//! the same rows for every setting of the chosen geometry, so changing an option does not move
+//! them. A row that the current settings turn off is dimmed, with a tooltip that says what turns
+//! it on. The panel menu saves the Repeater's geometry as a
 //! style in the document or as a preset (`object.repeater.geometry.save`), applies a saved one
 //! (`object.repeater.geometry.apply`), and copies and pastes it (`object.repeater.geometry.copy`
 //! and `object.repeater.geometry.paste`).
@@ -21,7 +24,7 @@ use craft::behavior::IconId;
 use craft::keymap::CommandRef;
 use craft::ui::buttons::{Button, IconButton, ToggleButton};
 use craft::ui::choice::Checkbox;
-use craft::ui::contract::{Bind, Bracket, Entry, Props as _, Show as _, ShowContainer as _, TooltipSpec};
+use craft::ui::contract::{Bind, Bracket, Entry, Props, Show as _, ShowContainer as _, TooltipSpec};
 use craft::ui::display::{Divider, Shade, Text};
 use craft::ui::form::{Field, FieldGroup};
 use craft::ui::layout_components::{Row, Stack};
@@ -166,14 +169,50 @@ fn command(app: &mut VectorcraftApp, id: &str, params: Value) {
 }
 
 /// A labeled row: `label` (a catalog string with its colon) names the row and its control.
-fn row(ui: &mut Ui, label: &str, mut body: impl FnMut(&mut Ui, &str)) {
+fn row(ui: &mut Ui, label: &str, body: impl FnMut(&mut Ui, &str)) {
+    row_unless(ui, label, None, body);
+}
+
+/// A [`row`] whose label is dimmed while `off` gives a reason. The body dims its control with [`dimmed_for`].
+fn row_unless(ui: &mut Ui, label: &str, off: Option<&'static str>, mut body: impl FnMut(&mut Ui, &str)) {
     let name = side_name(label);
-    Field::new(name.clone()).show(ui, |ui, _| body(ui, &name));
+    Field::new(name.clone()).enabled(off.is_none()).show(ui, |ui, _| body(ui, &name));
+}
+
+/// `control`, named `name`, as it is with no reason in `off`. With one, the control is dimmed and takes no edits, and
+/// its tooltip and accessible description give the reason.
+pub(crate) fn dimmed_for<P: Props>(control: P, name: &str, off: Option<&'static str>) -> P {
+    match off {
+        Some(reason) => control.enabled(false).description(reason).tooltip(TooltipSpec::new(name.to_owned()).disabled_text(reason)),
+        None => control,
+    }
 }
 
 /// A percentage or angle field: the number committed this pass.
 fn number(ui: &mut Ui, name: &str, value: f64, unit: &'static str, range: std::ops::RangeInclusive<f64>) -> Option<f64> {
-    NumberField::new(name.to_owned(), Bind::given(Some(value))).unit(unit).range(range).show(ui).events.committed().copied().flatten()
+    number_unless(ui, name, value, unit, range, None)
+}
+
+/// A [`number`] field, dimmed while `off` gives a reason.
+fn number_unless(
+    ui: &mut Ui,
+    name: &str,
+    value: f64,
+    unit: &'static str,
+    range: std::ops::RangeInclusive<f64>,
+    off: Option<&'static str>,
+) -> Option<f64> {
+    let field = NumberField::new(name.to_owned(), Bind::given(Some(value))).unit(unit).range(range);
+    dimmed_for(field, name, off).show(ui).events.committed().copied().flatten()
+}
+
+/// The reason Scaled Path and Rotation give while [`follows_boundary_path`] is true.
+const OWN_PATH_NOTE: &str = tl_later!("Set Shape to Line, Ellipse or Rectangle to use this option.");
+
+/// Whether the copies follow the boundary's own path: Along Path with the Default shape. In Along Path,
+/// Scaled Path and Rotation are enabled for the other shapes.
+fn follows_boundary_path(layout: &str, path: &Value) -> bool {
+    layout == "alongPath" && path["shape"].as_str().unwrap_or("default") == "default"
 }
 
 fn show_path_options(ui: &mut Ui, layout: &str, radial: bool, options: &Value, lengths: LengthUnits, edits: &mut Vec<Value>) {
@@ -214,18 +253,22 @@ fn show_path_options(ui: &mut Ui, layout: &str, radial: bool, options: &Value, l
     let along = layout == "alongPath";
     // ZigZag and Waves read Gap as the fixed segment gap only while Fixed Segments is 0 (automatic).
     let min_gap = if wave && value("fixedSegments") == 0.0 && options["fixedSegmentGap"] == true { MIN_FIXED_SEGMENT_GAP } else { 0.0 };
+    // Sunflower does not read Mode.
+    let by_nodes = (mode != "distance" && !sunflower).then(|| tl!("Set Mode to Distance to use this option."));
+    let counted = (value("fixedCount") != 0.0).then(|| tl!("Set Fixed Count to 0 to use this option."));
     let distance_fields = [
-        ("shift", tl!("Shift:"), mode == "distance" && !sunflower, -1e6..=1e6),
-        ("spacing", tl!("Spacing:"), (mode == "distance" || sunflower) && value("fixedCount") == 0.0, 0.001..=1e6),
-        ("gap", tl!("Gap:"), !along && !radial, min_gap..=1e6),
-        ("amplitude", tl!("Amplitude:"), wave, 0.0..=1e6),
+        ("shift", tl!("Shift:"), !sunflower, by_nodes, -1e6..=1e6),
+        ("spacing", tl!("Spacing:"), true, by_nodes.or(counted), 0.001..=1e6),
+        ("gap", tl!("Gap:"), !along && !radial, None, min_gap..=1e6),
+        ("amplitude", tl!("Amplitude:"), wave, None, 0.0..=1e6),
     ];
     // A Gap typed in the same pass as a Fixed Segment Gap click is committed first.
     let mut typed_gap = None;
-    for (key, heading, show, range) in distance_fields {
+    for (key, heading, show, off, range) in distance_fields {
         if show {
-            row(ui, heading, |ui, name| {
-                let out = NumberField::length(name.to_owned(), Bind::given(Some(value(key))), lengths).range(range.clone()).show(ui);
+            row_unless(ui, heading, off, |ui, name| {
+                let field = NumberField::length(name.to_owned(), Bind::given(Some(value(key))), lengths).range(range.clone());
+                let out = dimmed_for(field, name, off).show(ui);
                 if let Some(v) = out.events.committed().copied().flatten() {
                     if key == "gap" {
                         typed_gap = Some(v);
@@ -249,14 +292,14 @@ fn show_path_options(ui: &mut Ui, layout: &str, radial: bool, options: &Value, l
     }
     // A Fixed Segments count typed in the same pass as a Fixed Segment Gap click is committed first.
     let mut typed_segments = None;
-    for (key, heading, show, max) in [
-        ("fixedCount", tl!("Fixed Count (0 = Auto):"), mode == "distance" || sunflower, 10_000.0),
-        ("fixedStripes", tl!("Fixed Stripes (0 = Auto):"), layout == "offsetPath", 1024.0),
-        ("fixedSegments", tl!("Fixed Segments (0 = Auto):"), wave, 1024.0),
+    for (key, heading, show, off, max) in [
+        ("fixedCount", tl!("Fixed Count (0 = Auto):"), true, by_nodes, 10_000.0),
+        ("fixedStripes", tl!("Fixed Stripes (0 = Auto):"), layout == "offsetPath", None, 1024.0),
+        ("fixedSegments", tl!("Fixed Segments (0 = Auto):"), wave, None, 1024.0),
     ] {
         if show {
-            row(ui, heading, |ui, name| {
-                if let Some(v) = number(ui, name, value(key), "", 0.0..=max) {
+            row_unless(ui, heading, off, |ui, name| {
+                if let Some(v) = number_unless(ui, name, value(key), "", 0.0..=max, off) {
                     let count = v.round() as u32;
                     if key == "fixedSegments" {
                         typed_segments = Some(count);
@@ -272,14 +315,17 @@ fn show_path_options(ui: &mut Ui, layout: &str, radial: bool, options: &Value, l
             });
         }
     }
-    for (key, heading, show) in [
-        ("rotateByPath", tl!("Rotate by Path"), true),
-        ("scaledPath", tl!("Scaled Path"), !radial && !wave && (!along || shape != "default")),
-        ("proportionalScaling", tl!("Proportional Scaling"), !radial && !wave && matches!(shape, "ellipse" | "rectangle")),
-        ("fixedSegmentGap", tl!("Fixed Segment Gap"), wave || (radial && !sunflower && !matches!(layout, "shapes" | "swirlingLines"))),
+    let own_path = follows_boundary_path(layout, options).then(|| tl!(OWN_PATH_NOTE));
+    let unsized_shape = (!matches!(shape, "ellipse" | "rectangle")).then(|| tl!("Set Shape to Ellipse or Rectangle to use this option."));
+    for (key, heading, show, off) in [
+        ("rotateByPath", tl!("Rotate by Path"), true, None),
+        ("scaledPath", tl!("Scaled Path"), !radial && !wave, own_path),
+        ("proportionalScaling", tl!("Proportional Scaling"), !radial && !wave, unsized_shape),
+        ("fixedSegmentGap", tl!("Fixed Segment Gap"), wave || (radial && !sunflower && !matches!(layout, "shapes" | "swirlingLines")), None),
     ] {
         if show {
-            let check = Checkbox::new(Bind::given(options[key] == true)).label(heading).id_salt(key).show(ui);
+            let check = Checkbox::new(Bind::given(options[key] == true)).label(heading).id_salt(key);
+            let check = dimmed_for(check, heading, off).show(ui);
             if let Some(&on) = check.events.committed() {
                 // In ZigZag and Waves with automatic segments a fixed segment gap needs a positive
                 // path gap, so turning it on raises a zero gap with it. Radial layouts read the
@@ -345,20 +391,21 @@ fn show_radial_options(ui: &mut Ui, layout: &str, options: &Value, lengths: Leng
             });
         }
     }
-    for (key, heading, show, unit, range) in [
-        ("ringShift", tl!("Ring Shift:"), rings, "°", -360.0..=360.0),
-        ("innerTurns", tl!("Inner Turns:"), offset, "", 0.0..=1000.0),
-        ("decay", tl!("Decay:"), polygonal || offset || layout == "spiral", "", -4.0..=4.0),
-        ("bending", tl!("Bending:"), polygonal && options["sideShape"] == "curved", "%", -100.0..=100.0),
-        ("spinning", tl!("Spinning:"), polygonal, "°", -360.0..=360.0),
-        ("corner", tl!("Corner:"), polygonal, "%", 0.0..=50.0),
-        ("twirl", tl!("Twirl:"), swirling, "°", -23040.0..=23040.0),
-        ("stretch", tl!("Stretch:"), swirling, "", -4.0..=4.0),
-        ("density", tl!("Density:"), sunflower, "", 0.125..=8.0),
+    let straight = (options["sideShape"] != "curved").then(|| tl!("Set Side Shape to Curved to use this option."));
+    for (key, heading, show, off, unit, range) in [
+        ("ringShift", tl!("Ring Shift:"), rings, None, "°", -360.0..=360.0),
+        ("innerTurns", tl!("Inner Turns:"), offset, None, "", 0.0..=1000.0),
+        ("decay", tl!("Decay:"), polygonal || offset || layout == "spiral", None, "", -4.0..=4.0),
+        ("bending", tl!("Bending:"), polygonal, straight, "%", -100.0..=100.0),
+        ("spinning", tl!("Spinning:"), polygonal, None, "°", -360.0..=360.0),
+        ("corner", tl!("Corner:"), polygonal, None, "%", 0.0..=50.0),
+        ("twirl", tl!("Twirl:"), swirling, None, "°", -23040.0..=23040.0),
+        ("stretch", tl!("Stretch:"), swirling, None, "", -4.0..=4.0),
+        ("density", tl!("Density:"), sunflower, None, "", 0.125..=8.0),
     ] {
         if show {
-            row(ui, heading, |ui, name| {
-                if let Some(v) = number(ui, name, value(key), unit, range.clone()) {
+            row_unless(ui, heading, off, |ui, name| {
+                if let Some(v) = number_unless(ui, name, value(key), unit, range.clone(), off) {
                     edit(key, json!(v));
                 }
             });
@@ -626,8 +673,10 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             } else if layout == "recursion" {
                 show_recursion_options(ui, &r, lengths, &mut edits);
             } else if layout == "template" {
-                if let Some(id) = template
-                    && Button::new(tl!("Use Selected Template Group")).show(ui).clicked()
+                let label = tl!("Use Selected Template Group");
+                let off = template.is_none().then(|| tl!("Select one group that has named template areas."));
+                if dimmed_for(Button::new(label), label, off).show(ui).clicked()
+                    && let Some(id) = template
                 {
                     edits.push(json!({ "templateId": id }));
                 }
@@ -640,12 +689,14 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                     show_radial_options(ui, layout, &r["radialOptions"], lengths, &mut edits);
                 }
             }
-            if layout != "alongPath" || r["pathOptions"]["shape"] != "default" {
-                row(ui, tl!("Rotation:"), |ui, name| {
-                    edits.extend(number(ui, name, num("angle"), "°", -360.0..=360.0).map(|v| json!({ "angle": v })));
-                });
-            }
+            let own_path = follows_boundary_path(layout, &r["pathOptions"]).then(|| tl!(OWN_PATH_NOTE));
+            row_unless(ui, tl!("Rotation:"), own_path, |ui, name| {
+                edits.extend(number_unless(ui, name, num("angle"), "°", -360.0..=360.0, own_path).map(|v| json!({ "angle": v })));
+            });
         }
+        row(ui, tl!("Copy Rotation:"), |ui, name| {
+            edits.extend(number(ui, name, num("copyRotation"), "°", -360.0..=360.0).map(|v| json!({ "copyRotation": v })));
+        });
         let clip = Checkbox::new(Bind::given(flag("clipped"))).label(tl!("Clipped Content")).id_salt("clipped").show(ui);
         edits.extend(clip.events.committed().map(|on| json!({ "clipped": on })));
         let modes = [Entry::new("none", tl!("None")), Entry::new("backdropContent", tl!("Backdrop Content"))];
@@ -656,21 +707,19 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                 edits.extend(selected.map(|v| json!({ key: v })));
             });
         }
-        if r["scaling"] == "backdropContent" {
-            for (key, heading) in [("scaleMin", tl!("Scale Min:")), ("scaleMax", tl!("Scale Max:"))] {
-                row(ui, heading, |ui, name| {
-                    edits.extend(number(ui, name, num(key), "%", 0.0..=1000.0).map(|v| json!({ key: v })));
-                });
-            }
+        let unscaled = (r["scaling"] != "backdropContent").then(|| tl!("Set Scaling to Backdrop Content to use this option."));
+        for (key, heading) in [("scaleMin", tl!("Scale Min:")), ("scaleMax", tl!("Scale Max:"))] {
+            row_unless(ui, heading, unscaled, |ui, name| {
+                edits.extend(number_unless(ui, name, num(key), "%", 0.0..=1000.0, unscaled).map(|v| json!({ key: v })));
+            });
         }
         let rotate = flag("rotateByTone");
         let out = Checkbox::new(Bind::given(rotate)).label(tl!("Rotate by Tone")).show(ui);
         edits.extend(out.events.committed().map(|on| json!({ "rotateByTone": on })));
-        if rotate {
-            row(ui, tl!("Tone Rotation:"), |ui, name| {
-                edits.extend(number(ui, name, num("toneRotation"), "°", -360.0..=360.0).map(|v| json!({ "toneRotation": v })));
-            });
-        }
+        let unturned = (!rotate).then(|| tl!("Turn on Rotate by Tone to use this option."));
+        row_unless(ui, tl!("Tone Rotation:"), unturned, |ui, name| {
+            edits.extend(number_unless(ui, name, num("toneRotation"), "°", -360.0..=360.0, unturned).map(|v| json!({ "toneRotation": v })));
+        });
         let copies = r["copies"].as_u64().unwrap_or(0);
         Text::new(if copies == 1 { tl!("1 copy").to_owned() } else { format!("{copies} {}", tl!("copies")) }).shade(Shade::Muted).show(ui);
         Divider::horizontal().show(ui);
@@ -751,12 +800,12 @@ fn actions_enabled(app: &mut VectorcraftApp, shown: bool) -> ([bool; 4], Option<
 #[cfg(test)]
 thread_local! { static MAKE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
-/// The key [`make_eligible`] keeps its result for: document uid, revision, full selection and
-/// plug-in revision.
-pub(crate) type MakeKey = (u64, u64, vectorcraft_doc::Selection, u64);
+/// The key [`make_eligible`] keeps its result for: document uid, revision, full selection,
+/// plug-in revision and the settings the make starts from.
+pub(crate) type MakeKey = (u64, u64, vectorcraft_doc::Selection, u64, vectorcraft_engine::cmd::RepeaterStartKey);
 
 /// [`vectorcraft_engine::cmd::can_make_repeater`] for the active document's selection, kept for
-/// (document uid, revision, full selection, plug-in revision). During an interaction the check
+/// its [`MakeKey`]. During an interaction the check
 /// does not run and the result kept for the active document stands. `None` with no document open,
 /// or during an interaction with no result kept for the active document. The latter case leaves
 /// Make dimmed until the edit finishes.
@@ -765,7 +814,8 @@ fn make_eligible(app: &mut VectorcraftApp) -> Option<&Result<(), String>> {
     if app.session.in_interaction() {
         return app.canvas.repeater_make.as_ref().filter(|(cached, _)| cached.0 == st.uid).map(|(_, value)| value);
     }
-    let key: MakeKey = (st.uid, st.revision, st.selection.clone(), vectorcraft_render::effects::plugin_revision());
+    let start = vectorcraft_engine::cmd::repeater_start_key(&app.session);
+    let key: MakeKey = (st.uid, st.revision, st.selection.clone(), vectorcraft_render::effects::plugin_revision(), start);
     if app.canvas.repeater_make.as_ref().is_none_or(|(cached, _)| *cached != key) {
         #[cfg(test)]
         MAKE_READS.with(|n| n.set(n.get() + 1));
@@ -937,6 +987,7 @@ pub(crate) fn run(app: &mut VectorcraftApp, id: &str, params: &Value) -> Option<
 mod tests {
     use super::*;
     use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
     use vectorcraft_engine::Session;
 
     /// A panel over a non-square source and a 100 point boundary made into a Repeater.
@@ -1585,6 +1636,43 @@ mod tests {
         assert!(tip(&mut panel, "Make").contains("Finish the active edit first."));
     }
 
+    /// With Start New Repeaters From the Last Settings on, Make follows the settings the make would start from: a
+    /// change to the last Repeater in another document dims it, and turning the preference off enables it again.
+    #[test]
+    fn make_eligibility_cache_tracks_the_last_settings() {
+        let _steady = vectorcraft_plugins::steady::steady_plugins();
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        for (boundary, side) in [(1000, 10), (50, 5)] {
+            app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+            app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": boundary, "height": boundary})).unwrap();
+            app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": side, "height": side})).unwrap();
+            app.run("select.all", json!({})).unwrap();
+        }
+        app.run("object.repeater.make", json!({})).unwrap();
+        app.run("prefs.set", json!({"key": "repeaterLastSettings", "value": true})).unwrap();
+        assert!(app.session.set_active(0));
+        let mut panel = Panel::new(app, show);
+        assert!(panel.enabled("Make"), "the last Repeater's Grid settings fit the selection");
+
+        {
+            let mut app = panel.app();
+            assert!(app.session.set_active(1));
+            // 1 pt tiles fit the 50 pt boundary, and are over the tile limit in the 1000 pt one.
+            app.run("object.repeater.options", json!({"geometry": "recursion", "recursionOptions": {"minSize": 1}})).unwrap();
+            assert!(app.session.set_active(0));
+        }
+        panel.frame();
+        assert!(!panel.enabled("Make"), "the last Repeater's Recursion settings do not");
+        let reads = MAKE_READS.with(|n| n.get());
+        panel.frame();
+        MAKE_READS.with(|n| assert_eq!(n.get(), reads, "unchanged draws share one check"));
+        assert!(panel.app().run("object.repeater.make", json!({})).is_err(), "Make Repeater refuses the selection");
+
+        panel.app().run("prefs.set", json!({"key": "repeaterLastSettings", "value": false})).unwrap();
+        panel.frame();
+        assert!(panel.enabled("Make"), "the default settings fit the selection");
+    }
+
     #[test]
     fn a_field_sets_the_selected_repeaters_option_as_one_undo_step() {
         let mut panel = panel();
@@ -2030,6 +2118,177 @@ mod tests {
         panel.app().run("edit.undo", json!({})).unwrap();
         assert_eq!(option(&panel, "toneRotation"), json!(45.0));
         assert_eq!(option(&panel, "rotateByTone"), json!(true));
+    }
+
+    /// Shows the panel twice and gives the rects of `controls`, each a name and a role.
+    fn rects(panel: &mut Panel, controls: &[(&'static str, Role)]) -> Vec<(&'static str, egui::Rect)> {
+        panel.frame();
+        panel.frame();
+        controls.iter().map(|&(name, role)| (name, panel.rect_role(name, role))).collect()
+    }
+
+    /// An option that another option of the same geometry turns off keeps its row, dimmed: turning it on or off moves
+    /// no control of the panel (#13885).
+    #[test]
+    fn turning_an_option_on_keeps_every_row_in_place() {
+        let field = Role::SPIN_BUTTON;
+        let check = Role::CHECK_BOX;
+        for (start, change, off_before, off_after, off_stays) in [
+            (json!({}), json!({"rotateByTone": true}), vec![("Tone Rotation", field)], vec![], vec![]),
+            (json!({}), json!({"scaling": "backdropContent"}), vec![("Scale Min", field), ("Scale Max", field)], vec![], vec![]),
+            (
+                json!({"geometry": "offsetPath"}),
+                json!({"pathOptions": {"mode": "nodes"}}),
+                vec![],
+                vec![("Shift", field), ("Spacing", field), ("Fixed Count (0 = Auto)", field)],
+                vec![],
+            ),
+            (json!({"geometry": "offsetPath"}), json!({"pathOptions": {"fixedCount": 5}}), vec![], vec![("Spacing", field)], vec![]),
+            (
+                json!({"geometry": "alongPath"}),
+                json!({"pathOptions": {"shape": "ellipse"}}),
+                vec![("Scaled Path", check), ("Proportional Scaling", check), ("Rotation", field)],
+                vec![],
+                vec![],
+            ),
+            (
+                json!({"geometry": "alongPath", "pathOptions": {"shape": "default"}}),
+                json!({"pathOptions": {"shape": "line"}}),
+                vec![("Scaled Path", check), ("Rotation", field)],
+                vec![],
+                vec![("Proportional Scaling", check)],
+            ),
+            (json!({"geometry": "polygonalSpiral"}), json!({"radialOptions": {"sideShape": "curved"}}), vec![("Bending", field)], vec![], vec![]),
+        ] {
+            let mut panel = panel();
+            panel.app().run("object.repeater.options", start).unwrap();
+            // Tone Rotation's field starts where the label column ends, and Release is below every row.
+            let mut controls = vec![("Clipped Content", check), ("Rotate by Tone", check), ("Tone Rotation", field), ("Release", Role::BUTTON)];
+            controls.extend(off_before.iter().chain(&off_after).chain(&off_stays).filter(|(name, _)| *name != "Tone Rotation"));
+            let before = rects(&mut panel, &controls);
+            let enabled = |panel: &Panel, options: &[(&str, Role)], on: bool| {
+                for &(name, role) in options {
+                    assert_eq!(panel.enabled_role(name, role), on, "{change}: {name}");
+                }
+            };
+            let try_dimmed = |panel: &mut Panel, options: &[(&str, Role)]| {
+                for &(name, role) in options {
+                    let info = panel.app().session.execute("object.repeater.info", &json!({})).unwrap();
+                    let steps = panel.app().session.active().unwrap().history.undo.len();
+                    if role == field {
+                        panel.type_into(name, "17");
+                    } else {
+                        panel.click_role(name, check);
+                    }
+                    assert_eq!(panel.app().session.execute("object.repeater.info", &json!({})).unwrap(), info, "{change}: {name}");
+                    assert_eq!(panel.app().session.active().unwrap().history.undo.len(), steps, "{change}: {name}");
+                }
+            };
+            enabled(&panel, &off_before, false);
+            enabled(&panel, &off_after, true);
+            enabled(&panel, &off_stays, false);
+            try_dimmed(&mut panel, &off_before);
+            try_dimmed(&mut panel, &off_stays);
+            panel.app().run("object.repeater.options", change.clone()).unwrap();
+            assert_eq!(rects(&mut panel, &controls), before, "{change}: no control moves");
+            enabled(&panel, &off_before, true);
+            enabled(&panel, &off_after, false);
+            enabled(&panel, &off_stays, false);
+            try_dimmed(&mut panel, &off_after);
+            try_dimmed(&mut panel, &off_stays);
+        }
+    }
+
+    #[test]
+    fn sunflower_uses_spacing_and_fixed_count_with_path_nodes_mode() {
+        let mut panel = panel();
+        panel.app().run("object.repeater.options", json!({"geometry": "sunflower", "pathOptions": {"mode": "nodes", "fixedCount": 0}})).unwrap();
+        panel.frame();
+        assert_eq!(option(&panel, "pathOptions")["mode"], json!("nodes"));
+        assert!(panel.enabled_role("Spacing", Role::SPIN_BUTTON));
+        assert!(panel.enabled_role("Fixed Count (0 = Auto)", Role::SPIN_BUTTON));
+    }
+
+    /// A dimmed option takes no edit and records no undo step, and says which option turns it on.
+    #[test]
+    fn a_dimmed_option_takes_no_edit_and_names_the_option_that_turns_it_on() {
+        let mut panel = panel();
+        panel.frame();
+        let steps = panel.app().session.active().unwrap().history.undo.len();
+        let before = option(&panel, "toneRotation");
+        panel.type_into("Tone Rotation", "90");
+        assert_eq!(option(&panel, "toneRotation"), before);
+        assert_eq!(panel.app().session.active().unwrap().history.undo.len(), steps);
+
+        let at = panel.rect_role("Tone Rotation", Role::SPIN_BUTTON).center();
+        panel.frame_with(vec![egui::Event::PointerMoved(at)]);
+        panel.advance(2.0);
+        panel.frame();
+        panel.frame();
+        let shown: Vec<String> = panel.texts().into_iter().map(|(text, _)| text).collect();
+        assert!(shown.iter().any(|text| text.contains("Turn on Rotate by Tone")), "{shown:?}");
+    }
+
+    /// Use Selected Template Group keeps its place, dimmed until one group of named areas is selected with the Repeater.
+    #[test]
+    fn the_template_group_button_stays_and_dims_without_a_template_group() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        fn rectangle(app: &mut VectorcraftApp, x: i32, side: i32, name: Option<&str>) -> u64 {
+            let id = app.run("shape.rectangle", json!({"x": x, "y": 0, "width": side, "height": side})).unwrap()["id"].as_u64().unwrap();
+            let node = vectorcraft_doc::NodeId(id);
+            app.session
+                .edit("Name", |doc, _| {
+                    doc.node_mut(node).unwrap().name = name.map(str::to_owned);
+                    Ok(())
+                })
+                .unwrap();
+            id
+        }
+        let boundary = rectangle(&mut app, 0, 100, None);
+        let source = rectangle(&mut app, 150, 10, Some("Tile"));
+        let area = rectangle(&mut app, 170, 20, Some("Tile"));
+        let group = app.run("object.group", json!({"ids": [area]})).unwrap()["id"].as_u64().unwrap();
+        let areas = [rectangle(&mut app, 100, 10, Some("Tile")), rectangle(&mut app, 120, 10, Some("Other"))];
+        let next = app.run("object.group", json!({"ids": areas})).unwrap()["id"].as_u64().unwrap();
+        let made = json!({"ids": [boundary, source, group], "boundary": boundary, "geometry": "template", "templateId": group});
+        let repeater = app.run("object.repeater.make", made).unwrap()["id"].as_u64().unwrap();
+        app.run("select.set", json!({"ids": [repeater]})).unwrap();
+        let mut panel = Panel::new(app, show);
+        let controls = [("Use Selected Template Group", Role::BUTTON), ("Release", Role::BUTTON)];
+        let before = rects(&mut panel, &controls);
+        assert!(!panel.enabled_role("Use Selected Template Group", Role::BUTTON), "no group is selected");
+        let steps = panel.app().session.active().unwrap().history.undo.len();
+        panel.click_role("Use Selected Template Group", Role::BUTTON);
+        assert_eq!(panel.app().session.active().unwrap().history.undo.len(), steps);
+        panel.app().run("select.set", json!({"ids": [repeater, next]})).unwrap();
+        assert_eq!(rects(&mut panel, &controls), before);
+        assert!(panel.enabled_role("Use Selected Template Group", Role::BUTTON), "the group has named areas");
+        assert_eq!(option(&panel, "templateAreas"), json!(1));
+        panel.click_role("Use Selected Template Group", Role::BUTTON);
+        assert_eq!(option(&panel, "templateAreas"), json!(2), "the Repeater takes the selected group's areas");
+        assert_eq!(panel.app().session.active().unwrap().history.undo.len(), steps + 1);
+    }
+
+    #[test]
+    fn copy_rotation_is_offered_in_every_layout() {
+        let mut panel = panel();
+        panel.frame();
+        let steps = panel.app().session.active().unwrap().history.undo.len();
+        panel.type_into("Copy Rotation", "30");
+        assert_eq!(option(&panel, "copyRotation"), json!(30.0));
+        assert_eq!(option(&panel, "angle"), json!(0.0), "the grid's angle stays as it was");
+        assert_eq!(panel.app().session.active().unwrap().history.undo.len(), steps + 1);
+        panel.app().run("object.repeater.options", json!({"geometry": "alongPath"})).unwrap();
+        panel.frame();
+        panel.type_into("Copy Rotation", "-15");
+        assert_eq!(option(&panel, "copyRotation"), json!(-15.0));
+        panel.app().run("edit.undo", json!({})).unwrap();
+        assert_eq!(option(&panel, "copyRotation"), json!(30.0));
+        panel.app().run("object.repeater.options", json!({"geometry": "recursion"})).unwrap();
+        panel.frame();
+        panel.type_into("Copy Rotation", "45");
+        assert_eq!(option(&panel, "copyRotation"), json!(45.0));
     }
 
     #[test]
