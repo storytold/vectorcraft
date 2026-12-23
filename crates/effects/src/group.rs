@@ -290,6 +290,11 @@ fn reshapes(items: &[AppearanceItem]) -> bool {
     items.iter().any(|i| i.effects().iter().any(|e| e.visible && crate::is_geometry(&e.id)))
 }
 
+/// The visible geometry effects of the fill or stroke `item`.
+fn item_geometry(item: &AppearanceItem) -> Vec<Effect> {
+    item.effects().iter().filter(|e| e.visible && crate::is_geometry(&e.id)).cloned().collect()
+}
+
 /// What [`leaves`] keeps while it gives the paths of one member of an operation the own fills and
 /// strokes of the groups they are in.
 #[derive(Default)]
@@ -328,9 +333,12 @@ struct OwnShape {
 /// Pathfinder effects. A leaf that is one of those shapes takes them, below and above its own paint
 /// as the contents slot says ([`add_paint`]). A shape that no leaf is, because an effect gives the
 /// member another shape, takes part as a path of its own with a fill of `n`, and so does every shape
-/// when a fill of `n`, or a stroke on the same side of the contents, has geometry effects itself.
+/// when a fill of `n` has geometry effects itself: such a fill takes part where they draw it.
 /// The strokes of `n` are only on leaves and with its fills: without either they add no area, which
-/// would hide the fill of an object behind it.
+/// would hide the fill of an object behind it. A stroke that would hold back the effects of a fill
+/// or a leaf is left out there: a stroke is with a fill that has effects only when it has the same
+/// ones, and a stroke with effects is only on leaves that have a fill without any. When `n` has no
+/// fill, a stroke with effects takes no part.
 ///
 /// The operation shows one style where shapes overlap, that of the front one, so the shapes are
 /// stacked by what they show: those that nothing paints are at the back, then those that only strokes
@@ -401,37 +409,76 @@ fn add_own_paint(doc: Option<&Document>, n: &Node, members: Vec<(usize, Node)>, 
         let place = l.appearance.items.iter().any(paints).then(|| (top_painting_fill(&l.appearance).is_some(), CONTENTS));
         stack.push(Stacked { place, order, shape: l });
     }
-    // Items with geometry effects draw another shape than the leaf, which they must not hold back
-    // ([`shaped_by_paint`]).
-    let (below_apart, above_apart) = (reshapes(&below), reshapes(&above));
-    // The strokes of a side without a fill go with the fill of the other side on an added path.
-    let fills = |items: &[AppearanceItem]| items.iter().any(AppearanceItem::is_fill);
-    let both: Option<Vec<AppearanceItem>> =
-        (!below_apart && !above_apart && fills(&below) != fills(&above)).then(|| below.iter().chain(&above).cloned().collect());
+    // Each fill and stroke of `n`, bottom to top, with its side and its geometry effects.
+    let rows: Vec<(&AppearanceItem, u8, Vec<Effect>)> =
+        below.iter().map(|i| (i, BELOW)).chain(above.iter().map(|i| (i, ABOVE))).map(|(i, side)| (i, side, item_geometry(i))).collect();
+    let fills_of = |side: u8| rows.iter().filter(move |(i, at, _)| i.is_fill() && *at == side).map(|(_, _, fx)| fx);
+    // The fills of a side are together on leaves, or on paths of their own when one has effects.
+    let on_leaves = |side: u8| fills_of(side).all(Vec::is_empty);
+    // The effects that make one shape of the fills of a side: these take part as that shape.
+    let shared = |side: u8| fills_of(side).next().filter(|fx| !fx.is_empty() && fills_of(side).all(|f| f == *fx));
+    // The side of the fills that a stroke with the effects `fx` goes with: its own side first, and the
+    // first one whose fills it does not hold back, if any.
+    let goes_with = |side: u8, fx: &Vec<Effect>| {
+        let sides = || [side, ABOVE - side].into_iter().filter(|&at| fills_of(at).next().is_some());
+        sides().find(|&at| shared(at).is_none_or(|f| f == fx)).or_else(|| sides().next())
+    };
     for s in shapes {
-        for (items, apart, side) in [(&below, below_apart, BELOW), (&above, above_apart, ABOVE)] {
-            if items.is_empty() {
-                continue;
+        // With more leaves of the shape than the group has, the items below the contents go on the
+        // backmost ones and those above them on the frontmost ones.
+        let pick = |mut from: Vec<usize>, side: u8| {
+            let taken = s.times.min(from.len());
+            if side == ABOVE {
+                from.drain(..from.len() - taken);
+            } else {
+                from.truncate(taken);
             }
-            let place = Some((fills(items), side));
-            // With more leaves of the shape than the group has, the items below the contents go on the
-            // backmost ones and those above them on the frontmost ones.
-            let taken = if apart { 0 } else { s.times.min(s.leaves.len()) };
-            for &i in s.leaves.iter().skip(if side == ABOVE { s.leaves.len() - taken } else { 0 }).take(taken) {
-                let l = &mut stack[i];
-                l.place = l.place.max(place);
-                if side == ABOVE {
-                    add_paint(&mut l.shape, &[], items);
-                } else {
-                    add_paint(&mut l.shape, items, &[]);
-                }
+            from
+        };
+        // The leaves that each row is on, in order: first the fills, since a stroke with effects is only
+        // on a leaf that has a fill without any. It would hold back the effects of another
+        // ([`shaped_by_paint`]).
+        let has = |on: &Vec<usize>, l: usize| on.binary_search(&l).is_ok();
+        let mut on: Vec<Vec<usize>> =
+            rows.iter().map(|(i, side, _)| if i.is_fill() && on_leaves(*side) { pick(s.leaves.clone(), *side) } else { vec![] }).collect();
+        let plain = |i: &AppearanceItem| i.is_fill() && paints(i) && !reshapes(std::slice::from_ref(i));
+        let held: Vec<usize> =
+            s.leaves.iter().copied().filter(|&l| on.iter().any(|on| has(on, l)) || stack[l].shape.appearance.items.iter().any(plain)).collect();
+        for ((_, side, fx), on) in rows.iter().zip(&mut on).filter(|((i, ..), _)| !i.is_fill()) {
+            *on = match goes_with(*side, fx) {
+                _ if fx.is_empty() => pick(s.leaves.clone(), *side),
+                // It makes one shape with the fills.
+                Some(fill) if shared(fill) != Some(fx) => pick(held.clone(), *side),
+                _ => vec![],
+            };
+        }
+        for &l in &s.leaves {
+            let of = |side: u8| -> Vec<AppearanceItem> {
+                rows.iter().zip(&on).filter(|((_, at, _), on)| *at == side && has(on, l)).map(|((i, ..), _)| (*i).clone()).collect()
+            };
+            let (below, above) = (of(BELOW), of(ABOVE));
+            let place = |items: &[AppearanceItem], side: u8| (!items.is_empty()).then(|| (items.iter().any(AppearanceItem::is_fill), side));
+            let l = &mut stack[l];
+            l.place = l.place.max(place(&below, BELOW)).max(place(&above, ABOVE));
+            if !below.is_empty() || !above.is_empty() {
+                add_group_paint(&mut l.shape, &below, &above);
             }
-            if !fills(items) {
-                continue;
-            }
-            for _ in taken..s.times {
-                let ap = Appearance { items: both.as_ref().unwrap_or(items).clone(), ..Default::default() };
-                stack.push(Stacked { place, order: 0, shape: shape_node(n.id, s.path.clone(), s.rule, ap) });
+        }
+        for side in [BELOW, ABOVE].into_iter().filter(|&side| fills_of(side).next().is_some()) {
+            // The fills on paths of their own, with the strokes that no leaf has. A stroke without the
+            // effects that the fills share would hold them back.
+            for at in if on_leaves(side) { s.times.min(s.leaves.len()) } else { 0 }..s.times {
+                let strokes = |of: u8, fx: &Vec<Effect>, on: &[usize]| {
+                    at >= on.len() && goes_with(of, fx) == Some(side) && shared(side).is_none_or(|f| f == fx)
+                };
+                let items: Vec<AppearanceItem> = rows
+                    .iter()
+                    .zip(&on)
+                    .filter(|((i, of, fx), on)| if i.is_fill() { *of == side } else { strokes(*of, fx, on) })
+                    .map(|((i, ..), _)| (*i).clone())
+                    .collect();
+                let shape = shape_node(n.id, s.path.clone(), s.rule, Appearance { items, ..Default::default() });
+                stack.push(Stacked { place: Some((true, side)), order: 0, shape });
             }
         }
     }
@@ -501,6 +548,17 @@ fn add_paint(l: &mut Node, below: &[AppearanceItem], above: &[AppearanceItem]) {
     }
     (l.opacity, l.blend) = (1.0, BlendMode::Normal);
     l.appearance.items = below.iter().cloned().chain(own).chain(above.iter().cloned()).collect();
+}
+
+/// [`add_paint`] with the fills and strokes `below` and `above` of a nested group. For a mix
+/// ([`Mixing`]), the opacity and blend mode of `l` stay on `l`: they are those of the faces it is in
+/// front of.
+fn add_group_paint(l: &mut Node, below: &[AppearanceItem], above: &[AppearanceItem]) {
+    let kept = MIXING.get().then(|| (std::mem::replace(&mut l.opacity, 1.0), std::mem::take(&mut l.blend)));
+    add_paint(l, below, above);
+    if let Some(kept) = kept {
+        (l.opacity, l.blend) = kept;
+    }
 }
 
 /// Is `n` a group, layer or compound shape with a visible Pathfinder effect that gives its members,
@@ -671,11 +729,10 @@ fn close_outline(sp: &mut SubPath) {
 /// shapes the operation leaves keep the effects. So it does with a live-effect plug-in that paints
 /// its pieces.
 fn shaped_by_paint(doc: Option<&Document>, mut l: Node) -> Node {
-    let of = |i: &AppearanceItem| -> Vec<Effect> { i.effects().iter().filter(|e| e.visible && crate::is_geometry(&e.id)).cloned().collect() };
     let items = &l.appearance.items;
     let mut painting = items.iter().filter(|i| paints(i));
-    let Some(fx) = painting.next().map(of).filter(|fx| !fx.is_empty()) else { return l };
-    if painting.any(|i| of(i) != fx) || crate::has_painted_effects(&l) {
+    let Some(fx) = painting.next().map(item_geometry).filter(|fx| !fx.is_empty()) else { return l };
+    if painting.any(|i| item_geometry(i) != fx) || crate::has_painted_effects(&l) {
         return l;
     }
     let Some((path, rule)) = geometry(&l) else { return l };
@@ -1153,6 +1210,28 @@ pub fn pathfinder_children(doc: Option<&Document>, group: &Node, hook: Option<Ou
     Some(pathfinder_pieces(doc, group, area, hook, None).unwrap_or_else(|_| source.to_vec()))
 }
 
+thread_local! {
+    /// Is the art evaluated now for a Hard Mix or Soft Mix ([`Mixing`])?
+    static MIXING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// While it lives, the art evaluated is for a Hard Mix or Soft Mix when `enter` was given `true` or
+/// when that around it is. A mix gives each face the color of the fills there and the opacity and
+/// blend mode of the front object, so an object keeps its own then ([`add_group_paint`]).
+struct Mixing(bool);
+
+impl Mixing {
+    fn enter(mix: bool) -> Self {
+        Mixing(MIXING.replace(mix || MIXING.get()))
+    }
+}
+
+impl Drop for Mixing {
+    fn drop(&mut self) {
+        MIXING.set(self.0);
+    }
+}
+
 /// The shapes the visible Pathfinder effects of `group` leave ([`pathfinder_children`]), or past the
 /// budget the shapes its members take part as ([`leaves`]), so that an operation around it does not
 /// work them out again. `area` is the area of a compound shape ([`compound_shape_area`]), whose
@@ -1168,8 +1247,19 @@ fn pathfinder_pieces(
     // The members' shapes, kept for a later effect that passes the budget.
     let mut members: Option<Vec<Node>> = None;
     let several = shared.is_some() && group.appearance.effects.iter().filter(|e| e.visible && op_of(&e.id).is_some()).count() > 1;
-    let past_budget = |shapes: Vec<Node>, members: Option<Vec<Node>>| {
+    let for_mix = MIXING.get();
+    let past_budget = |shapes: Vec<Node>, members: Option<Vec<Node>>, nodes: &SymbolNodes| {
         crate::note_incomplete_effect();
+        // The shapes of a mix are not for an operation around it that is none: that one takes them
+        // with their transparency on their own fills and strokes ([`add_group_paint`]).
+        if shared.is_some() && MIXING.get() && !for_mix && !nodes.spent() && !group.is_compound_shape() {
+            let _drawn = Mixing(MIXING.replace(false));
+            let (mut lv, nodes, paint) = (vec![], SymbolNodes::default(), OwnPaint::default());
+            for c in group.children().into_iter().flatten() {
+                leaves(doc, c, hook, &nodes, Some(&paint), &mut lv);
+            }
+            return Err(shaped_leaves(doc, lv, &mut 0));
+        }
         Err(members.unwrap_or(shapes))
     };
     // When the group has a visible fill of its own, that fill paints its members' geometry, a
@@ -1196,7 +1286,9 @@ fn pathfinder_pieces(
         Some(area) => vec![Arc::new(Node::path(group.id, area, Appearance::default()))],
         None => group.children().cloned().unwrap_or_default(),
     };
-    for e in group.appearance.effects.iter().filter(|e| e.visible) {
+    for (at, e) in group.appearance.effects.iter().enumerate().filter(|(_, e)| e.visible) {
+        let mixes = |e: &Effect| e.visible && matches!(op_of(&e.id), Some(PathfinderOp::HardMix | PathfinderOp::SoftMix));
+        let _mixing = Mixing::enter(group.appearance.effects.iter().skip(at).any(mixes));
         if e.id == crate::trap::TRAP {
             let (mut lv, own) = (vec![], SymbolNodes::default());
             let nodes = shared.unwrap_or(&own);
@@ -1206,7 +1298,7 @@ fn pathfinder_pieces(
             }
             let lv = shaped_leaves(doc, lv, &mut 0);
             if nodes.spent() || !within_budget(&lv) {
-                return past_budget(lv, members);
+                return past_budget(lv, members, nodes);
             }
             let (ids, srcs): (Vec<NodeId>, Vec<crate::trap::TrapSource>) = lv
                 .iter()
@@ -1239,7 +1331,7 @@ fn pathfinder_pieces(
             all.push(shaped_leaves(doc, lv, &mut segments));
         }
         if nodes.spent() || !within_budget(all.iter().flatten()) {
-            return past_budget(all.into_iter().flatten().collect(), members);
+            return past_budget(all.into_iter().flatten().collect(), members, nodes);
         }
         if several && members.is_none() {
             members = Some(all.iter().flatten().cloned().collect());
@@ -1405,10 +1497,6 @@ fn soft_mix_styled(path: PathData, covering: &[usize], shapes: &[po::Shape], sou
     if let Some(src) = top {
         n.opacity = src.opacity;
         n.blend = src.blend;
-        // The face has a new fill, so the transparency of the fill it stands for goes on the face.
-        if let Some(i) = shown_item(&src.appearance) {
-            drawn_in(&mut n, i.opacity(), i.blend());
-        }
     }
     n
 }
@@ -1542,7 +1630,8 @@ pub(crate) fn shape_node(id: NodeId, path: PathData, rule: FillRule, ap: Appeara
 
 /// One of a container's own fills or strokes as art: `item` painting every shape of `shapes`, an
 /// unplaced gradient placed across `bounds` (the whole group). Several shapes share the item's
-/// opacity and blend mode as one layer, as one fill would. `None` when it paints nothing.
+/// opacity and blend mode as one layer, as one fill would, and each has them on its own item for a
+/// mix ([`Mixing`]), whose faces do not take them. `None` when it paints nothing.
 fn item_art(id: NodeId, item: &AppearanceItem, shapes: &[(PathData, FillRule)], bounds: Option<Rect>) -> Option<Node> {
     if !paints(item) || shapes.is_empty() {
         return None;
@@ -1554,14 +1643,18 @@ fn item_art(id: NodeId, item: &AppearanceItem, shapes: &[(PathData, FillRule)], 
     if let [(path, rule)] = shapes {
         return Some(shape_node(id, path.clone(), *rule, ap));
     }
-    let (opacity, blend) = (item.opacity(), item.blend());
-    match &mut ap.items[0] {
-        AppearanceItem::Fill(f) => (f.opacity, f.blend) = (1.0, Default::default()),
-        AppearanceItem::Stroke(s) => (s.opacity, s.blend) = (1.0, Default::default()),
+    let mixing = MIXING.get();
+    if !mixing {
+        match &mut ap.items[0] {
+            AppearanceItem::Fill(f) => (f.opacity, f.blend) = (1.0, Default::default()),
+            AppearanceItem::Stroke(s) => (s.opacity, s.blend) = (1.0, Default::default()),
+        }
     }
     let children = shapes.iter().map(|(p, r)| Arc::new(shape_node(id, p.clone(), *r, ap.clone()))).collect();
     let mut g = Node::group(id, children);
-    (g.opacity, g.blend) = (opacity, blend);
+    if !mixing {
+        (g.opacity, g.blend) = (item.opacity(), item.blend());
+    }
     Some(g)
 }
 

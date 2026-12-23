@@ -11320,12 +11320,18 @@ the members as the group's Contents row says. With `removeUnpainted`, Divide and
 such a fill paints. They paint each member's own path. When a geometry effect of the member or of its fills and strokes,
 or a Pathfinder effect of a group inside, gives the member another shape, that shape takes part with the member's paint
 and the member's own path takes part with the nested group's fill. A stroke of the nested group takes part only on a
-member's shape or with that fill, so a stroke alone adds no area to the operation. In a nested group with fills or
-strokes of its own, the shapes without a fill are behind those with one, so that a stroke does not replace the fill of a
-member. Crop still cuts to the frontmost member. A nested clipping group is painted in its clipping path, and the art of
+member's shape or with that fill, so a stroke alone adds no area to the operation, and one with a geometry effect takes
+part only when the nested group has a fill. When that fill has a geometry effect, it takes part where the effect draws
+it, and a stroke without the same effect is not with it. In a nested group with fills or strokes of its own, the shapes
+without a fill are behind those with one, so that a stroke does not replace the fill of a member. Hard Mix and Soft Mix
+take the color of the nested group's fill, not its opacity and blend mode: a face has those of the object in front,
+and is opaque in Normal mode where that fill is in front on a shape of its own, which an effect gives it as above.
+Trap also traps the shapes that such a fill paints.
+Crop still cuts to the frontmost member. A nested clipping group is painted in its clipping path, and the art of
 a symbol instance is not painted. An unplaced gradient spans the whole nested group. The area of a compound shape takes
 only the paths of a member group without a Pathfinder effect, not where such a fill paints. The region that a clipping
-path with a Pathfinder effect clips to takes only the members' shapes too.
+path with a Pathfinder effect clips to takes only the members' shapes too, so with `removeUnpainted` it leaves out the
+pieces that only a nested group's fill paints.
 
 ```json
 {"name":"run_command","arguments":{"command":"effect.setParams","params":{"index":0,"params":{"precision":1,"removeRedundantPoints":true}}}}
