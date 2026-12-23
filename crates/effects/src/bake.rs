@@ -160,6 +160,78 @@ thread_local! {
     static GROUP_EFFECTS_LOST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Whether the art that [`bake_object`] is baking shows.
     static SHOWS: std::cell::Cell<Shows> = const { std::cell::Cell::new(Shows::Visible) };
+    /// Where the object that [`bake_object`] bakes next is.
+    static PLACE: std::cell::Cell<Place> = const { std::cell::Cell::new(Place::Outside) };
+}
+
+/// Whether a blend's steps can show an object that is hidden or at 0% opacity, as in
+/// [`shown_instances`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Place {
+    /// The object is not in a blend, or in one that the export leaves out.
+    Outside,
+    /// The object is a key of a blend that draws, or in a group that is one.
+    InBlend,
+    /// The object is in another object that a blend's steps can show, such as an envelope that is a
+    /// key. The steps show it when it is itself neither hidden nor at 0% opacity.
+    InKey,
+    /// The object is in one that draws nothing, so no blend in it draws either.
+    Undrawn,
+}
+
+/// Sets [`PLACE`] until it is dropped. Holds the place around.
+struct AtPlace(Place);
+
+impl AtPlace {
+    fn at(place: Place) -> Self {
+        Self(PLACE.with(|c| c.replace(place)))
+    }
+
+    /// The place of the members of object `n`.
+    fn enter(n: &Node) -> Self {
+        let around = PLACE.with(std::cell::Cell::get);
+        // While symbols are placed, [`UNWRITTEN`] tells the hidden objects that are left out.
+        let undrawn = n.opacity <= 0.0 || !(n.visible || PLACING.with(|p| p.borrow().is_some()));
+        Self::at(match (around, &n.kind) {
+            (Place::Undrawn, _) => Place::Undrawn,
+            (Place::InBlend, NodeKind::Blend { .. } | NodeKind::Group { .. }) => Place::InBlend,
+            (Place::InBlend, _) => Place::InKey,
+            (Place::InKey, _) if undrawn || unwritten(n) => Place::Undrawn,
+            (Place::InKey, NodeKind::Blend { .. }) => Place::InBlend,
+            (Place::InKey, _) => Place::InKey,
+            (Place::Outside, _) if undrawn => Place::Undrawn,
+            (Place::Outside, NodeKind::Blend { .. }) if !UNWRITTEN.with(std::cell::Cell::get) => Place::InBlend,
+            (Place::Outside, _) => Place::Outside,
+        })
+    }
+
+    /// The place of the art of `n`'s opacity mask. A blend's steps do not show what is hidden there.
+    fn enter_mask(n: &Node) -> Self {
+        let around = Self::enter(n);
+        PLACE.with(|c| c.set(if c.get() == Place::Undrawn { Place::Undrawn } else { Place::Outside }));
+        around
+    }
+}
+
+impl Drop for AtPlace {
+    fn drop(&mut self) {
+        PLACE.with(|c| c.set(self.0));
+    }
+}
+
+/// Clears [`UNWRITTEN`] until it is dropped.
+struct Written(bool);
+
+impl Written {
+    fn enter() -> Self {
+        Self(UNWRITTEN.with(|c| c.replace(false)))
+    }
+}
+
+impl Drop for Written {
+    fn drop(&mut self) {
+        UNWRITTEN.with(|c| c.set(self.0));
+    }
 }
 
 /// Whether art shows, for the count of [`group_effects_left_out`].
@@ -906,6 +978,7 @@ fn bake_node_inner(d: &mut Document, n: &Node) -> Option<Node> {
     let Some(slot) = out.extras_if_any().and_then(|e| e.mask.as_mut()).filter(|s| Arc::ptr_eq(&s.art, &mask.art)) else {
         return changed.then_some(out);
     };
+    let _place = AtPlace::enter_mask(n);
     let Some(art) = one_deeper(|| bake_node(d, &mask.art)) else { return changed.then_some(out) };
     slot.art = Arc::new(art);
     Some(out)
@@ -922,6 +995,7 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
         UNWRITTEN.with(|c| c.set(false));
         return out;
     }
+    let place = AtPlace::enter(n);
     // A cancelled export leaves the rest of the document as it is: the caller drops the result.
     // A ruler guide draws nothing and stays as it is, last in its layer.
     // An object whose own mask's art alone holds placed instances stays as it is here.
@@ -953,6 +1027,9 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
     }
     // Crop marks: the object and its marks.
     if let Some(m) = crop_marks_art(n) {
+        // The group of the two takes the place of the object.
+        let _around = AtPlace::at(place.0);
+        let _members = AtPlace::enter(&m);
         return Some(bake_pieces(d, m));
     }
     // Vector Halftone: the object as its dots.
@@ -1004,8 +1081,11 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
         // with effects on its fill or stroke, is not charged here: its art cannot have them with the
         // Repeaters in it live. One at 0% opacity is not either, nor a hidden one unless the export
         // writes hidden objects: [`unwritten`] tells while [`bake_document_placing_symbols`] bakes.
-        let written = n.visible || PLACING.with(|p| p.borrow().is_some());
-        let charged = !instance || (written && n.opacity > 0.0 && n.projection().is_none() && !has_item_geometry(n) && !has_instance_row_raster(n));
+        // Both are charged in a blend, whose steps can show them, and baked as written art.
+        let in_blend = instance && (place.0 == Place::InBlend || (place.0 == Place::InKey && n.visible && n.opacity > 0.0));
+        let _written = in_blend.then(Written::enter);
+        let shown = in_blend || (n.opacity > 0.0 && (n.visible || PLACING.with(|p| p.borrow().is_some())));
+        let charged = !instance || (shown && n.projection().is_none() && !has_item_geometry(n) && !has_instance_row_raster(n));
         let reshaped = if charged {
             with_repeaters_charged(d, symbol.as_ref().unwrap_or(n), || reshape(Some(d), n, symbol.as_ref()))
         } else {
@@ -1028,22 +1108,30 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
             let art = if clip { d.place_symbol_art(name, art, *xf) } else { d.place_symbol_art_unclipped(name, art, *xf) };
             Some(group_of_placed(n, art?))
         };
-        let Some(m) = reshaped.unwrap_or_else(|_| placed()) else {
+        let Some(mut m) = reshaped.unwrap_or_else(|_| placed()) else {
             if nested {
                 NESTED_NODES.with(|c| c.set(before));
             }
             return None;
         };
+        // Hidden art would bake as art that is left out ([`unwritten`]).
+        if in_blend {
+            (m.visible, m.opacity) = (true, 1.0);
+        }
         if instance {
             INSTANCE_DEPTH.with(|c| c.set(c.get() + 1));
         }
         // The Repeaters in the opacity mask of refused art can still fit: the caller bakes the mask
-        // ([`bake_node_inner`]).
-        let baked = if refused { baked_with_lobes(|| bake_object(d, &m)) } else { bake_node(d, &m) };
+        // ([`bake_node_inner`]). A hidden instance keeps its mask as it is, as other hidden objects
+        // that are left out do.
+        let baked = if refused || (in_blend && !n.visible) { baked_with_lobes(|| bake_object(d, &m)) } else { bake_node(d, &m) };
         if instance {
             INSTANCE_DEPTH.with(|c| c.set(c.get() - 1));
         }
         let mut baked = baked.unwrap_or(m);
+        if in_blend {
+            (baked.visible, baked.opacity) = (n.visible, n.opacity);
+        }
         if nested {
             let spent = before.saturating_add(baked.count() as u64);
             if spent.saturating_add(NESTED_DROPPED.with(|c| c.get())) > crate::SYMBOL_ART_MAX_NODES {

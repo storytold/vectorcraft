@@ -2239,6 +2239,68 @@ fn the_repeater_in_an_instance_that_draws_nothing_costs_nothing() {
     }
 }
 
+/// The steps of a blend can show a key that is hidden or at 0% opacity, so an instance that is such a
+/// key, or is in a group that is one, leaves no room for the instance after the blend. In a blend that
+/// draws nothing, or in the opacity mask of a key, it takes nothing.
+#[test]
+fn the_repeater_in_an_instance_that_a_blend_can_show_is_charged() {
+    let (_, holder) = holders()[0];
+    let hidden = Node { visible: false, ..offset_instance(900, "Copies") };
+    let clear = Node { opacity: 0.0, ..offset_instance(900, "Copies") };
+    let group = |n: &Node| Node::group(NodeId(820), vec![Arc::new(n.clone())]);
+    let blend = |n: &Node| Node::new(NodeId(810), NodeKind::Blend { children: vec![Arc::new(n.clone())], spec: Default::default() });
+    let mut masked = Node::path(NodeId(840), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+    // The export bakes the mask because it shows an instance of a symbol with an effect in its art.
+    let mask = Node::group(NodeId(830), vec![Arc::new(shows("Moved")), Arc::new(hidden.clone())]);
+    masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask, true)));
+    let shown = offset_instance(910, "Copies");
+    for (what, n, charged) in [
+        ("a hidden key", blend(&hidden), true),
+        ("a key at 0% opacity", blend(&clear), true),
+        ("in a hidden group that is a key", blend(&Node { visible: false, ..group(&hidden) }), true),
+        ("in a hidden envelope that is a key", blend(&Node { visible: false, ..envelope(offset_instance(900, "Copies"), false) }), true),
+        ("hidden in an envelope that is a key", blend(&envelope(hidden.clone(), false)), false),
+        ("a hidden key with crop marks", blend(&with_effects(hidden.clone(), &[("cropMarks", json!({}))])), true),
+        ("in a hidden blend", Node { visible: false, ..blend(&hidden) }, false),
+        ("in a blend at 0% opacity", Node { opacity: 0.0, ..blend(&clear) }, false),
+        ("in a blend in a hidden group", Node { visible: false, ..group(&blend(&hidden)) }, false),
+        ("in the mask of a key", blend(&masked), false),
+    ] {
+        let mut d = doc_with(n);
+        d.symbols.push(symbol("Copies", holder(700)));
+        let square = Node::path(NodeId(760), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        d.symbols.push(symbol("Moved", with_effects(square, &[("path.offsetPath", json!({"offset": 1.0}))])));
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 1, shown.clone()).unwrap();
+        // The copies in the first instance get new ids, which must not include 910.
+        d.fix_next_id();
+        let cost = repeater_cost(&d, &shown);
+        assert!(cost > 0);
+        for placing in [None, Some((true, u64::MAX, WrittenLayers::default()))] {
+            let out = with_repeater_allowance(cost, || bake(&d, placing)).unwrap();
+            assert_eq!(holds_live(out.node(NodeId(910)).unwrap()), charged, "{what}, symbols placed: {}", placing.is_some());
+        }
+    }
+}
+
+/// When the Repeaters of an instance that is a hidden key of a blend do not fit, the key keeps its
+/// effect and stays hidden, and a writer finds the live Repeater in the blend.
+#[test]
+fn a_hidden_key_whose_repeater_does_not_fit_keeps_it_live() {
+    let (_, holder) = holders()[0];
+    let hidden = Node { visible: false, ..offset_instance(900, "Copies") };
+    let mut d = doc_with(Node::new(NodeId(810), NodeKind::Blend { children: vec![Arc::new(hidden.clone())], spec: Default::default() }));
+    d.symbols.push(symbol("Copies", holder(700)));
+    for placing in [None, Some((true, u64::MAX, WrittenLayers::default()))] {
+        let out = with_repeater_allowance(0, || bake(&d, placing)).unwrap();
+        let key = out.node(NodeId(900)).unwrap();
+        assert!(baked(Some(key)) && holds_live(key), "{key:?}");
+        assert!(!key.visible);
+        assert_eq!(key.appearance.effects, hidden.appearance.effects);
+        assert!(found(&out, out.node(NodeId(810)).unwrap()), "a writer finds the Repeater");
+    }
+}
+
 /// The objects beside a distorted Repeater that does not fit, in the art of an instance with an
 /// effect, are baked with their own effects.
 #[test]
