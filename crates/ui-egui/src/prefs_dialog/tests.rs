@@ -183,13 +183,10 @@ fn apply_refreshes_untouched_rows_from_current_preferences() {
 /// One row per kind is saved by OK: the model's value conversion reaches `prefs.set` for each.
 #[test]
 fn ok_saves_every_row_kind() {
-    struct Clear;
-    impl Drop for Clear {
-        fn drop(&mut self) {
-            vectorcraft_text::set_hyphenation_exceptions("");
-        }
+    // The hyphenation exceptions are the whole process's: other tests lay out type through them.
+    if !crate::testing::in_own_process("prefs_dialog::tests::ok_saves_every_row_kind") {
+        return;
     }
-    let _clear = Clear;
     let rows = [
         ("marqueeSelection", json!("directional")),
         ("typedLists", json!(false)),

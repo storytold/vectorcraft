@@ -92,21 +92,29 @@ fn patched(r: &mut Renderer, before: &Rendered, new: &Document, change: Changed,
                     let drawn = &part.pixels[from..from + n];
                     let expected = (y * (W - x0) * 4) as usize;
                     assert!(drawn == &whole.pixels[expected..expected + n], "{change:?}: row {y} differs from the whole drawn from its corner");
-                    for (i, got) in drawn.as_chunks::<4>().0.iter().enumerate() {
-                        let (x, y) = (x0 + i as u32, y0 + y);
-                        let at = |x: u32, y: u32| &after.pixels[((y * W + x) * 4) as usize..][..4];
-                        let want = at(x, y);
-                        let around = [(x.saturating_sub(1), y), ((x + 1).min(W - 1), y), (x, y.saturating_sub(1)), (x, (y + 1).min(H - 1))];
-                        let level = u8::from(around.iter().any(|&(x, y)| at(x, y) != want));
-                        let near = got.iter().zip(want).all(|(a, b)| a.abs_diff(*b) <= level);
-                        assert!(near, "{change:?}: drawn again only there, ({x}, {y}) is {got:?} instead of {want:?}");
-                    }
+                    assert_drawn_alike(drawn, after, [x0, y0 + y], &format!("{change:?}: drawn again only there"));
                     patched.pixels[to..to + n].copy_from_slice(&after.pixels[to..to + n]);
                 }
             }
         }
     }
     assert!(patched.pixels == after.pixels, "{change:?}: drawn again only there, it differs from drawing it all");
+}
+
+/// Checks `row`, pixels of a part of a view drawn from an origin of its own, against the pixels of
+/// `whole` from (`x0`, `y`) on: to within one level where a pixel of `whole` differs from its
+/// neighbors (an edge or a ramp), which the part's coordinates can round differently, and exactly
+/// elsewhere.
+pub(super) fn assert_drawn_alike(row: &[u8], whole: &Rendered, [x0, y]: [u32; 2], what: &str) {
+    let at = |x: u32, y: u32| &whole.pixels[((y * whole.width + x) * 4) as usize..][..4];
+    for (i, got) in row.as_chunks::<4>().0.iter().enumerate() {
+        let x = x0 + i as u32;
+        let want = at(x, y);
+        let around = [(x.saturating_sub(1), y), ((x + 1).min(whole.width - 1), y), (x, y.saturating_sub(1)), (x, (y + 1).min(whole.height - 1))];
+        let level = u8::from(around.iter().any(|&(x, y)| at(x, y) != want));
+        let near = got.iter().zip(want).all(|(a, b)| a.abs_diff(*b) <= level);
+        assert!(near, "{what}, ({x}, {y}) is {got:?} instead of {want:?}");
+    }
 }
 
 fn area(c: Changed) -> Rect {
@@ -340,8 +348,8 @@ fn adding_removing_and_restacking_change_those_objects() {
 }
 
 /// A blur too wide for a raster of all of it is cropped to the frame. A part of the frame drawn
-/// again, during a drag too, draws it from that raster: the same pixels, and no preview at the
-/// drag's lower resolution.
+/// again, during a drag too, draws it from that raster: the same pixels, to within one level where
+/// they change, and no preview at the drag's lower resolution.
 #[test]
 fn a_part_of_a_frame_draws_a_cropped_blur_from_the_frames_raster() {
     let (mut d, _) = document();
@@ -356,10 +364,10 @@ fn a_part_of_a_frame_draws_a_cropped_blur_from_the_frames_raster() {
     let dragging = RenderOptions { interacting: true, dragging: true, ..Default::default() };
     let part = r.render(&d, x1 - x0, y1 - y0, Affine::translate((-f64::from(x0), -f64::from(y0))) * view, &dragging);
     assert_eq!(r.stats.previewed, 0, "drawn from the frame's raster");
+    let n = ((x1 - x0) * 4) as usize;
     for y in 0..y1 - y0 {
-        for x in 0..x1 - x0 {
-            assert_eq!(part.pixel(x, y), whole.pixel(x0 + x, y0 + y), "at {x}, {y}");
-        }
+        let from = y as usize * n;
+        assert_drawn_alike(&part.pixels[from..from + n], &whole, [x0, y0 + y], "drawn from the frame's raster");
     }
 }
 

@@ -147,6 +147,14 @@
 //!   the process it shares with the crate's other tests ([`shared_process`]).
 //! - `document-date`: a comparison of two whole documents that `file.new` dates from the clock, which
 //!   differ when a second passes between them ([`document_date`]).
+//! - `export-date`: a comparison of two whole PDF, EPS or legacy AI exports that hold the clock's
+//!   date ([`export_date`]).
+//! - `font-scan`: a test that counts the app's builds without a wait for the scan of the installed
+//!   fonts, whose end adds one ([`font_scan`]).
+//! - `shared-state`: a test that changes a setting of the whole process, other than the color
+//!   settings, without a lock or a process of its own ([`shared_state`]).
+//! - `render-origin`: a part of a view drawn from an origin of its own, compared exactly with the
+//!   whole view ([`render_origin`]).
 //!
 //! Test code is a test file (`tests.rs`, `tests_*.rs`, `*_tests.rs`, a file in a `tests` or
 //! `benches` folder, `crates/testkit`), an item under `#[cfg(test)]` or `#[cfg(all(test, …))]`,
@@ -177,8 +185,12 @@ use std::process::{Command, Stdio};
 
 mod clock_step;
 mod document_date;
+mod export_date;
+mod font_scan;
 mod os_paths;
+mod render_origin;
 mod shared_process;
+mod shared_state;
 
 /// Test files that read Rust source on purpose: they audit the source tree.
 pub const SOURCE_AUDITS: &[&str] = &[
@@ -251,10 +263,14 @@ pub enum Rule {
     SharedFolder,
     SharedColor,
     DocumentDate,
+    ExportDate,
+    FontScan,
+    SharedState,
+    RenderOrigin,
 }
 
 impl Rule {
-    pub const ALL: [Rule; 25] = [
+    pub const ALL: [Rule; 29] = [
         Rule::AllUnguarded,
         Rule::OnlyWeak,
         Rule::SelfCompare,
@@ -280,6 +296,10 @@ impl Rule {
         Rule::SharedFolder,
         Rule::SharedColor,
         Rule::DocumentDate,
+        Rule::ExportDate,
+        Rule::FontScan,
+        Rule::SharedState,
+        Rule::RenderOrigin,
     ];
 
     pub fn id(self) -> &'static str {
@@ -309,6 +329,10 @@ impl Rule {
             Rule::SharedFolder => "shared-folder",
             Rule::SharedColor => "shared-color",
             Rule::DocumentDate => "document-date",
+            Rule::ExportDate => "export-date",
+            Rule::FontScan => "font-scan",
+            Rule::SharedState => "shared-state",
+            Rule::RenderOrigin => "render-origin",
         }
     }
 
@@ -352,6 +376,18 @@ impl Rule {
             }
             Rule::DocumentDate => {
                 "pass `\"created\": null` (or one number for both) to `file.new` where the test makes the documents: without it each document takes the current second"
+            }
+            Rule::ExportDate => {
+                "compare what the test is about (the page content, the objects read back), or write both PDF files with `PdfOptions { created: Some(0), .. }`: page information and Preserve Editing still hold the time of writing"
+            }
+            Rule::FontScan => {
+                "call `vectorcraft_text::FontDb::global().family_list()` before the first count: it waits until the installed fonts are read"
+            }
+            Rule::SharedState => {
+                "start the test with `if !in_own_process(\"path::of::the_test\") { return; }`, or hold a lock that every test reading the setting takes: `cargo test` runs the tests of a binary side by side in one process"
+            }
+            Rule::RenderOrigin => {
+                "compare within one level where a pixel differs from its neighbors, or draw both views from one origin: coordinates round differently from another origin"
             }
         }
     }
@@ -2677,6 +2713,10 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(clock_step::hits(&file, inherited_cfgs));
     hits.extend(shared_process::hits(&file, inherited_cfgs));
     hits.extend(document_date::hits(&file));
+    hits.extend(export_date::hits(&file));
+    hits.extend(font_scan::hits(&file));
+    hits.extend(shared_state::hits(&file));
+    hits.extend(render_origin::hits(&file));
     let allows = allows(src, &file.m);
     hits.retain(|h| {
         let first = if h.rule == Rule::AllUnguarded { h.line } else { h.first };
