@@ -2583,18 +2583,24 @@ fn art_hides_what_is_below_it_as_the_canvas_draws_it() {
     let member = knockout(&|art, held| (art.blend, held.opacity) = (BlendMode::Multiply, 0.5));
     check("a member that multiplies in a faded element", &member, true);
     check("a faded member of an element", &knockout(&|art, _| art.opacity = 0.5), false);
-    // The own fill of an element that a geometry effect moves, over two members without a fill.
-    for (opacity, hides) in [(1.0, true), (0.5, false)] {
+    // The own fill of an element that a geometry effect moves, over two members without a fill. An
+    // opaque fill that its own effect moves off the point does not make up for a faded one.
+    for (opacity, beside, hides) in [(1.0, false, true), (0.5, false, false), (0.5, true, false)] {
         let moved = knockout(&|art, held| {
             art.appearance = Appearance::basic(Paint::None, Paint::None, 1.0).into();
             if let NodeKind::Group { children, .. } = &mut held.kind {
                 children.push(Arc::new(Node { id: mask, ..art.clone() }));
             }
             own_fill(held, opacity);
-            let params = json!({"moveH": 2});
-            held.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+            let shift = |by| vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"moveH": by}), visible: true };
+            if beside {
+                let mut fill = vectorcraft_doc::FillLayer::new(Paint::solid(Color::BLACK));
+                fill.effects.push(shift(60));
+                held.appearance.insert_item(0, vectorcraft_doc::AppearanceItem::Fill(fill));
+            }
+            held.appearance.effects.push(shift(2));
         });
-        check(&format!("an element's own fill with a geometry effect, at {opacity}"), &moved, hides);
+        check(&format!("an element's own fill with a geometry effect, at {opacity}, beside another: {beside}"), &moved, hides);
     }
     let shaped = |defines| {
         knockout(&|_, held| {
