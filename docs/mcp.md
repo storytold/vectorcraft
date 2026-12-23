@@ -2227,6 +2227,12 @@ gradient commands with a fill or stroke `item`, which is a row of the group's ow
 same way. `paint.setFill`, `paint.setStroke` and the recolor commands given the Axes group store the line rows, as
 described below. The Appearance panel and `appearance.setActiveItem` read the selected group's own rows.
 
+The opacity masks in a graph's copies of its marker and column designs follow the copies when the graph, or an object
+around it, is moved, turned, scaled, warped with Free Distort, put in an envelope or reshaped by a geometry effect,
+whether the masks are linked or not, and unlinked ones stay unlinked. As with any linked mask, art keeps its shape
+under a geometry effect that one of these masks can't take with it, such as Warp on an image. A copy changed
+on its own, or in an ungrouped graph, leaves an unlinked mask in place. This rule is VectorCraft's own.
+
 When a graph is drawn again (a change to its data, its type, or its column or marker designs), it draws the art of a
 column or marker design in a series again from the design, and an edit made to that art is lost. The art is any object
 inside a series group other than a path directly in it, a legend swatch's included, whether given by id, selected, or
@@ -8374,6 +8380,9 @@ already walks Image Trace. Short agent entry points:
   brush art keeps that order around one editable compound shape. Interleaved paint is refused before
   any artwork, selection or history changes because preserving it would require splitting the editable
   shape. Hidden and unpainted rows do not affect this order check.
+  A linked opacity mask in the art of a brush follows the art along the path. An image, type or symbol
+  instance in the mask's art can't bend: it is moved, turned and scaled as the art at its center is.
+  So is an envelope, blend, Repeat or Intertwine object there, and the strokes in it scale with it.
   A target that names a brush missing from the document library is refused before any artwork,
   selection or undo history changes; the error names the missing brush. Hidden objects stay hidden
   after expansion. Object transparency and the opacity mask apply once to the whole replacement group.
@@ -13642,10 +13651,12 @@ turned box, so after a rotation they start from the corners the canvas shows.
 
 After the warp, each warped object's bounding box stands at the angle the warp turns the object's own x axis to at
 the object's center, as measured before the warp. This covers the objects inside a warped group, compound path or clip
-group, each at its own center, and the art of a linked opacity mask; an unlinked mask's art keeps its angle. A warp
+group, each at its own center, and the art of a linked opacity mask; an unlinked mask's art keeps its angle, except
+in a graph's copies of its marker and column designs, whose unlinked masks are warped with the graph. A warp
 that mirrors the object keeps the angle nearer the old one, and an object whose x axis the warp collapses keeps its
-angle. `object.resetBoundingBox` squares the boxes to the page again. Corners that equal the corners of the box being
-warped (`from`, or the selection's bounds) change nothing and add no undo step. This angle rule is VectorCraft's own.
+angle. `object.resetBoundingBox` squares the boxes to the page again, except those in the art of an unlinked mask, a
+design copy's included. Corners that equal the corners of the box being warped (`from`, or the selection's bounds)
+change nothing and add no undo step. This angle rule is VectorCraft's own.
 
 ```json
 {"name":"run_command","arguments":{"command":"object.distort","params":{"from":[-100,0,0,100],"angle":90,"corners":[[0,100],[0,0],[120,-20],[100,100]]}}}
