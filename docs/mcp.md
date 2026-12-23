@@ -2436,6 +2436,18 @@ those outlines. On paths, compound paths and images it does not change what is d
 it gives the outline of the image's opaque area, or the image's frame, as described under images' fills and strokes
 below.
 
+`pixelate.pointillize`, `pixelate.mezzotint`, `texture.craquelure`, `texture.mosaicTiles` and `texture.patchwork` keep the
+object's outline and transparency. Their sizes are points: Pointillize's dots are about 0.9 × `cellSize` across, Mosaic
+Tiles' grout is about `groutWidth` wide, and Patchwork's squares are `squareSize` + 5 across. Scaling an object with its
+effects scales these sizes. A size outside its documented range is drawn at the nearest end of that range, scaled sizes
+of `cellSize` and `crackSpacing` included. Mosaic Tiles and Patchwork store the `tileSize`, `groutWidth` or `squareSize`
+that scaling took past its range in the object `_scaled`, and draw that parameter up to there; Patchwork's squares stop at
+0.5 and 45 points across. Keep this key when reapplying parameters returned by `effect.list`. Craquelure, Mosaic Tiles
+and Patchwork are lit from the top of the page, with light colours standing higher than dark ones. Grout is a darker
+tone of the art, so black art shows none, and Patchwork's squares at the outline take in the white around the object.
+`crackBrightness` and `lightenGrout` set how light the cracks and the grout are, and `crackDepth` 0 leaves the object as
+it is.
+
 Errors (unknown tool, bad arguments, a disabled or failing command) come back as a normal result with
 `isError: true` and a message. The model can read the message and retry.
 
