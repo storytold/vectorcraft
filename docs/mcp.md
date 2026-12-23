@@ -2775,9 +2775,11 @@ way. `document.exportPdf {useArtboards: false}` writes that one page as well, an
 (unless `includeNonPrinting` or `createLayers` keeps them; a `.ai` file keeps layers by default). An HP-GL plot of the
 art's bounds is measured without what the plot leaves out: non-printing layers, objects at 0% opacity, placed images,
 gradient meshes whose every point is at 0% opacity, and paths and type without effects whose fills and strokes paint nothing.
-A gradient whose every stop, or every point of its own in a freeform gradient, is at 0% opacity paints nothing, except on
-a stroke with a scatter, art or pattern brush. A layer or group whose own fill or stroke paints is measured with the paths
-and type in it that paint nothing, because that fill or stroke draws along them. One with a geometry, Pathfinder, 3D, Crop
+A gradient whose every stop is at 0% opacity paints nothing. In a freeform gradient with points of its own, the opacity of
+the points decides instead, whatever its stops are: one point above 0% opacity makes it paint, and with every point at 0%
+opacity it paints nothing. A stroke with a scatter, art or pattern brush paints under any gradient. A layer or group whose
+own fill or stroke paints is measured with the paths and type in it that paint nothing, because that fill or stroke draws
+along them. One with a geometry, Pathfinder, 3D, Crop
 Marks or Vector Halftone effect is measured with all it holds except non-printing sublayers and sublayers at 0% opacity,
 so the page can be larger than the plot. A Pathfinder, 3D or Vector Halftone effect, and a compound shape that paints,
 also take in the whole art of the symbol instances they hold. An instance with a geometry, Pathfinder, 3D, Crop Marks
@@ -2794,7 +2796,9 @@ boundary's effects, colors its copies so that they draw, or is in a layer or gro
 symbol whose own fill or stroke paints, or that has an effect, is measured with all it holds. In the art of a dynamic
 symbol, an object that an instance's fill, stroke or opacity makes the plot draw is measured. The art of an instance
 that goes through 9-slice guides is placed through them first, and
-such objects are then left out of the placed art.
+such objects are then left out of the placed art. In the cases above where the whole art of a symbol is taken in, a
+symbol with 9-slice guides, and one whose instances are in its art, is measured with its non-printing layers and
+layers at 0% opacity too, so the page can be larger than the plot.
 A document whose only visible art is left out is refused, and Export As refuses an HP-GL plot of it before the save
 dialog. A PDF of that page, from either command, carries no Preserve Editing data; when Preserve Editing is on (as it
 is in VectorCraft Default), the export comes back with a warning that says so. A `.ai` export with
