@@ -146,7 +146,8 @@ fn a_saved_preset_holds_the_output_settings() {
     assert_eq!((preset.name.as_str(), preset.settings.output_settings.images_folder.as_str()), ("Site", "art"));
 }
 
-/// `ui.inspect` leaves out a page background the request may not read: remembered, in a preset and in the open dialog.
+/// `ui.inspect` leaves out a page background the request may not read, remembered, in a preset and in the open dialog, and
+/// `ui.dialog.set` leaves it out of the dialog it answers with.
 #[test]
 fn inspect_leaves_out_a_background_outside_the_read_roots() {
     use vectorcraft_engine::file_access::{AutomationRoots, confine};
@@ -170,6 +171,11 @@ fn inspect_leaves_out_a_background_outside_the_read_roots() {
         let inspected = confine(roots.as_ref(), || crate::testing::control_reply(&mut app, "ui.inspect", json!({})));
         assert_eq!(inspected["ok"], true, "{inspected}");
         assert_eq!(inspected.to_string().matches("backdrop.png").count(), shown);
+        // A set of another field answers with the whole dialog.
+        let reply = confine(roots.as_ref(), || crate::testing::control_reply(&mut app, "ui.dialog.set", json!({"field": "comments", "value": true})));
+        assert_eq!((reply["ok"].clone(), reply.to_string().contains("backdrop.png")), (json!(true), shown > 0), "{reply}");
+        let kept = fields(&app).expect("the dialog is open")["backgroundImage"].clone();
+        assert_eq!(kept, o["backgroundImage"], "the dialog keeps the file");
     }
 }
 

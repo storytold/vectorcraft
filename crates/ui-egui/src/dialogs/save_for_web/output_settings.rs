@@ -104,8 +104,8 @@ fn tabs(web: bool) -> Vec<ParamTab> {
     ]
 }
 
-/// Empties the background image of an open Output Settings in `ui.inspect`'s list of open `dialogs` when the request may
-/// not see it ([`background_hidden`]).
+/// Empties the background image of an open Output Settings in the list of open `dialogs` a reply shows (`ui.inspect`,
+/// `ui.dialog.set`) when the request may not see it ([`background_hidden`]).
 pub(crate) fn show_background(dialogs: &mut Value) {
     for dialog in dialogs.as_array_mut().into_iter().flatten().filter(|d| d["key"] == KIND) {
         if let Some(Value::String(image)) = dialog.pointer_mut("/fields/backgroundImage")

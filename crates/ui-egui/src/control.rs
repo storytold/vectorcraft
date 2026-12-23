@@ -144,7 +144,8 @@ fn wrap(r: Result<Value, String>) -> Reply {
 fn set_dialog(host: &craft::ui::dialog::DialogHost, params: &Value) -> Value {
     let Ok(id) = craft::automation::dialogs::dialog_id(host, params) else { return Value::Null };
     let id = id.value().to_string();
-    let open = craft::automation::dialogs::inspect(host);
+    let mut open = craft::automation::dialogs::inspect(host);
+    crate::dialogs::save_for_web::output_settings::show_background(&mut open);
     open.as_array().and_then(|list| list.iter().find(|d| d["id"] == id.as_str())).cloned().unwrap_or(Value::Null)
 }
 

@@ -1134,6 +1134,8 @@ fn crop(r: &WebRender, [x0, y0, x1, y1]: [u32; 4]) -> Vec<u8> {
 
 /// What an export writes, by name relative to its folder.
 pub struct WebFile {
+    /// The whole image, rather than a slice's, the page or a background.
+    pub whole: bool,
     pub name: String,
     pub bytes: Vec<u8>,
 }
@@ -1163,7 +1165,7 @@ pub fn export_files(
     let mut placed: Vec<(Option<&Cell>, Option<String>)> = vec![];
     if cells.is_empty() {
         let name = if html { names.image(stem) } else { format!("{stem}.{}", s.format.ext()) };
-        images.push(WebFile { name: name.clone(), bytes: optimize(doc, &r.rgba, r.width, r.height, s)?.bytes });
+        images.push(WebFile { whole: true, name: name.clone(), bytes: optimize(doc, &r.rgba, r.width, r.height, s)?.bytes });
         placed.push((None, Some(name)));
     } else {
         for c in &cells {
@@ -1177,7 +1179,7 @@ pub fn export_files(
             }
             let name = names.slice(doc, c);
             let [x0, y0, x1, y1] = c.px;
-            images.push(WebFile { name: name.clone(), bytes: optimize(doc, &crop(&r, c.px), x1 - x0, y1 - y0, s)?.bytes });
+            images.push(WebFile { whole: false, name: name.clone(), bytes: optimize(doc, &crop(&r, c.px), x1 - x0, y1 - y0, s)?.bytes });
             placed.push((Some(c), Some(name)));
         }
     }
@@ -1185,11 +1187,11 @@ pub fn export_files(
     if html {
         let copied = background.map(|(name, bytes)| {
             let name = names.background(&name);
-            images.push(WebFile { name: name.clone(), bytes });
+            images.push(WebFile { whole: false, name: name.clone(), bytes });
             name
         });
         let page = Page { stem, size: (r.width, r.height), placed: &placed, background: copied.as_deref() };
-        files.push(WebFile { name: format!("{stem}.html"), bytes: page.bytes(doc, s) });
+        files.push(WebFile { whole: false, name: format!("{stem}.html"), bytes: page.bytes(doc, s) });
     }
     files.extend(images);
     Ok((files, (r.width, r.height)))
@@ -1234,6 +1236,11 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         None => super::fileio::safe_file_name(&super::fileio::file_stem(&st.doc.title)),
     };
     let stem = if stem.trim().is_empty() { "Untitled".to_string() } else { stem };
+    // Siblings keep the path's own separators.
+    let dir = path.map_or("", |path| &path[..path.rfind(['/', '\\']).map_or(0, |i| i + 1)]);
+    if settings.output == WebOutput::Html {
+        settings.output_settings.check_reference(dir).map_err(|e| bad(C, e))?;
+    }
     let ((files, (width, height)), warnings) =
         render_with_warnings(|| export_files(&st.doc, &selected, &settings, rich, &stem, when)).map_err(|e| bad(C, e))?;
     let total: usize = files.iter().map(|f| f.bytes.len()).sum();
@@ -1241,10 +1248,8 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         let rows: Vec<Value> = files.iter().map(|f| json!({ "name": f.name, "dataBase64": vectorcraft_format::base64_encode(&f.bytes) })).collect();
         return Ok(json!({ "files": rows, "bytes": total, "width": width, "height": height, "warnings": warnings }));
     };
-    // Siblings keep the path's own separators.
-    let dir = &path[..path.rfind(['/', '\\']).map_or(0, |i| i + 1)];
     // The whole image without a page goes where it was asked to; a lone slice's image keeps the name its settings give.
-    let whole = files.len() == 1 && files.first().is_some_and(|f| f.name == format!("{stem}.{}", settings.format.ext()));
+    let whole = files.len() == 1 && files.first().is_some_and(|f| f.whole);
     let targets: Vec<String> = if whole { vec![path.to_string()] } else { files.iter().map(|f| format!("{dir}{}", f.name)).collect() };
     if settings.output == WebOutput::Html {
         settings.output_settings.keep_background(dir, &targets).map_err(|e| bad(C, e))?;

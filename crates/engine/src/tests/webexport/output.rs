@@ -233,6 +233,9 @@ fn a_background_file_is_copied_or_referred_to() {
         let html = String::from_utf8(files[0].1.clone()).unwrap();
         assert!(html.contains(&format!("background: url(\"{url}\");")), "{image}: {html}");
     }
+    // A backslash is a character of a Unix file name.
+    #[cfg(unix)]
+    assert!(page(&mut s, json!({"backgroundImage": "/art/logo\\red.png", "copyBackground": false})).contains("url(\"file:///art/logo%5Cred.png\")"));
     // A URL is never copied.
     assert_eq!(page_files(&mut s, json!({"backgroundImage": "https://example.com/tile"})).len(), 2);
 }
@@ -260,6 +263,10 @@ fn a_lone_slices_image_keeps_its_name_beside_the_path() {
     let o = json!({"imagesFolder": "", "fileName": "<name>-web"});
     run(&mut s, "document.exportForWeb", json!({"path": path, "slices": "selected", "outputSettings": o}));
     assert!(dir.join("logo-web.gif").exists() && !dir.join("page.gif").exists());
+    // Also when the name is the path's own with another ending.
+    let other = dir.join("logo-web.jpg").to_string_lossy().into_owned();
+    run(&mut s, "document.exportForWeb", json!({"path": other, "slices": "selected", "outputSettings": o}));
+    assert!(!dir.join("logo-web.jpg").exists());
     run(&mut two_colours(), "document.exportForWeb", json!({"path": path, "outputSettings": o}));
     assert!(dir.join("page.gif").exists());
 }
@@ -272,7 +279,8 @@ fn an_export_does_not_replace_its_background_file() {
     let tile = dir.join("tile.gif");
     std::fs::write(&tile, b"GIF89a tile").unwrap();
     let whole = tile.to_string_lossy().into_owned();
-    for (image, copy) in [(whole.as_str(), true), (whole.as_str(), false), ("tile.gif", false)] {
+    let url = format!("file:///{}", whole.replace('\\', "/").trim_start_matches('/'));
+    for (image, copy) in [(whole.as_str(), true), (whole.as_str(), false), ("tile.gif", false), (url.as_str(), false), (url.as_str(), true)] {
         let o = json!({"imagesFolder": "", "backgroundImage": image, "copyBackground": copy});
         let p = json!({"path": path, "output": "html", "outputSettings": o});
         let mut s = two_colours();
@@ -302,8 +310,15 @@ fn a_background_file_outside_the_read_roots_is_not_shown() {
     let roots = AutomationRoots::new(&[inside.as_path()], &[inside.as_path()]).unwrap();
     let mut s = two_colours();
     let path = |folder: &std::path::Path| folder.join("tile.gif").to_string_lossy().into_owned();
-    let url = format!("File://{}", path(&outside));
-    for (tile, shown) in [(path(&outside), false), (url, false), ("../clients/tile.gif".into(), false), (path(&inside), true)] {
+    let url = |folder| format!("File:///{}", path(folder).replace('\\', "/").trim_start_matches('/'));
+    for (tile, shown) in [
+        (path(&outside), false),
+        (url(&outside), false),
+        ("../clients/tile.gif".into(), false),
+        ("clients/tile.gif".into(), false),
+        (path(&inside), true),
+        (url(&inside), true),
+    ] {
         run(&mut s, "webExport.settings", json!({"outputSettings": {"backgroundImage": tile, "copyBackground": false}}));
         let mut preset = s.last_web_settings().to_json();
         preset["name"] = json!("Tiled");
@@ -321,6 +336,12 @@ fn a_background_file_outside_the_read_roots_is_not_shown() {
             }
         }
         assert_eq!(s.last_web_settings().to_json()["outputSettings"]["backgroundImage"], json!(tile), "the setting stays");
+    }
+    // A page in a read root refers to a file beside it.
+    let page = inside.join("page.html").to_string_lossy().into_owned();
+    for (image, readable) in [("./tile.gif", true), ("../clients/tile.gif", false)] {
+        let p = json!({"path": page, "output": "html", "outputSettings": {"backgroundImage": image, "copyBackground": false}});
+        assert_eq!(confine(roots.as_ref(), || s.execute("document.exportForWeb", &p)).is_ok(), readable, "{image}");
     }
 }
 

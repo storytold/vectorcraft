@@ -350,7 +350,7 @@ fn library_value(el: &craft_xml::El, kind: VariableKind, set: &str, cmd: &str) -
 /// `file://localhost/…` or `file:/…`), its `%XX` escapes decoded (a URL with a host names a share,
 /// `//host/…`), or `text` itself. `None` unless that is an absolute path: one starting with `/` or
 /// `\\`, or a drive's path from its root (`C:\…`, `C:/…`).
-fn library_path(text: &str) -> Option<String> {
+pub(crate) fn library_path(text: &str) -> Option<String> {
     let drive = |p: &str| matches!(p.as_bytes(), [l, b':', b'\\' | b'/', ..] if l.is_ascii_alphabetic());
     let url = match (text.strip_prefix("file://"), text.strip_prefix("file:")) {
         (Some(rest), _) => Some(rest.strip_prefix("localhost").filter(|r| r.starts_with('/')).unwrap_or(rest)),
