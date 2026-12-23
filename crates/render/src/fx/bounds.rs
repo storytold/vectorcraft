@@ -1498,32 +1498,74 @@ fn is_blend_on_spine(n: &Node) -> bool {
         if (spec.spine.is_some() && !spec.no_spine) || spec.orientation == vectorcraft_doc::BlendOrientation::AlignToPath)
 }
 
-/// How far the steps of blend `n` draw past its visual bounds, on the farthest side, when a key
-/// holds both a stroke and an effect: a step can take the weight of one key's stroke and the corners
-/// of another, and draw a longer miter spike than either, with the effect around it. `type_art` is
-/// how the art around `n` draws the type in it. A blend on a spine ([`is_blend_on_spine`]) that is
-/// `nested` in the live object being measured counts without a stroke too, as the spine moves its
-/// steps; [`placed_drawn_bounds`] measures those of one that is not. 0 for any other object.
-fn blend_steps_reach(symbols: &SymbolBoxes, n: &Node, type_art: TypeArt, nested: bool) -> f64 {
-    let on_spine = is_blend_on_spine(n);
-    if !matches!(n.kind, NodeKind::Blend { .. }) || (on_spine && !nested) {
+/// How far the art that live object `n` draws reaches past its visual bounds, on the farthest side,
+/// when `n` is or holds a blend whose steps can draw past its keys ([`steps_pass_keys`]): the keys,
+/// steps and copies where `n` places them, bent as an envelope bends them, each measured with its
+/// own effects ([`evaluated_bounds`]). `type_art` is how the art around `n` draws the type in it. A
+/// Grid Repeat is measured by one of its copies, which all reach as far. 0 for a blend on a spine
+/// ([`is_blend_on_spine`]) and the other repeats, whose steps and copies [`placed_drawn_bounds`]
+/// measures, and for any other object.
+fn blend_steps_reach(symbols: &SymbolBoxes, n: &Node, type_art: TypeArt) -> f64 {
+    let mut passes = false;
+    n.walk_art(&mut |c| passes = passes || steps_pass_keys(c));
+    if !passes || is_blend_on_spine(n) {
         return 0.0;
     }
-    let (mut stroked, mut effected) = (false, false);
+    let mut one = None;
+    if let NodeKind::Repeat(r) = &n.kind {
+        if let vectorcraft_doc::RepeatKind::Grid { .. } = r.kind {
+            let mut copy = n.clone();
+            if let NodeKind::Repeat(vectorcraft_doc::RepeatSpec { kind: vectorcraft_doc::RepeatKind::Grid { rows, cols, .. }, .. }) = &mut copy.kind {
+                (*rows, *cols) = (1, 1);
+            }
+            one = Some(copy);
+        } else if holds_effects(symbols, n) {
+            return 0.0;
+        }
+    }
+    let n = one.as_ref().unwrap_or(n);
+    let type_art = type_art.within(n);
+    let drawn = effects::measuring_effects(|| {
+        let pieces = effects::expand_live(Some(symbols.document()), n);
+        pieces.iter().filter(|c| c.visible).fold(None, |acc, c| craft_geom::union_opt(acc, evaluated_bounds(symbols, c, type_art)))
+    });
+    past_box(drawn, n.visual_bounds_with(symbols))
+}
+
+/// [`piece_bounds`] of `n`, with the blends, envelopes and repeats in it measured by the art they
+/// draw, not by their own boxes, which leave room for the longest miter spikes that their strokes
+/// could have. An object with effects of its own is measured whole, and so is a Shaper group, whose
+/// first member is not drawn.
+fn evaluated_bounds(symbols: &SymbolBoxes, n: &Node, type_art: TypeArt) -> Option<Rect> {
+    let inner = type_art.within(n);
+    let shown = |c: &Node| if c.visible { evaluated_bounds(symbols, c, inner) } else { None };
+    match &n.kind {
+        _ if has_visible_effects(n) || n.is_compound_shape() || n.extras().shaper.is_some() => piece_bounds(symbols, n, type_art),
+        NodeKind::Group { children, clip: false } | NodeKind::Layer { children, clip: false, .. } => {
+            children.iter().fold(None, |acc, c| craft_geom::union_opt(acc, shown(c)))
+        }
+        NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) => {
+            effects::expand_live(Some(symbols.document()), n).iter().fold(None, |acc, c| craft_geom::union_opt(acc, shown(c)))
+        }
+        _ => piece_bounds(symbols, n, type_art),
+    }
+}
+
+/// Is `n` a blend that holds both a stroke and an effect? A step can take the weight of one key's
+/// stroke and the corners of another, and draw a longer miter spike than either, with the effect
+/// around it. A blend on a spine ([`is_blend_on_spine`]) needs no stroke, as the spine moves its
+/// steps.
+fn steps_pass_keys(n: &Node) -> bool {
+    if !matches!(n.kind, NodeKind::Blend { .. }) {
+        return false;
+    }
+    let (mut stroked, mut effected) = (is_blend_on_spine(n), false);
     n.walk_art(&mut |c| {
         stroked |=
             c.appearance.painted_strokes().next().is_some() || matches!(&c.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.style.has_stroke()));
         effected |= !std::ptr::eq(c, n) && (has_fx(c) || has_visible_effects(c) || has_row_raster(c));
     });
-    if !effected || !(stroked || on_spine) {
-        return 0.0;
-    }
-    let type_art = type_art.within(n);
-    let steps = effects::measuring_effects(|| {
-        let steps = effects::expand_live(Some(symbols.document()), n);
-        steps.iter().filter(|c| c.visible).fold(None, |acc, c| craft_geom::union_opt(acc, piece_bounds(symbols, c, type_art)))
-    });
-    past_box(steps, n.visual_bounds_with(symbols))
+    stroked && effected
 }
 
 /// A radial, mirror or Repeater layout's copies or a spine-aligned blend's steps, each measured by
@@ -1560,9 +1602,18 @@ fn placed_effect_bounds(symbols: &SymbolBoxes, n: &Node, measure: &dyn Fn(&Node)
             ) => {}
         _ => return None,
     }
-    let mut has_effects = distorted;
+    if !distorted && !holds_effects(symbols, n) {
+        return None;
+    }
+    effects::expand_live(Some(symbols.document()), n).iter().fold(None, |acc, c| craft_geom::union_opt(acc, measure(c)))
+}
+
+/// Does an object in live object `n`, or the art of a symbol instance in it, have effects that
+/// [`placed_effect_bounds`] measures on the copies or steps that `n` places?
+fn holds_effects(symbols: &SymbolBoxes, n: &Node) -> bool {
+    let mut holds = false;
     n.walk_art(&mut |c| {
-        has_effects |= !std::ptr::eq(c, n)
+        holds |= !std::ptr::eq(c, n)
             && (has_fx(c)
                 || has_object_fx(c)
                 || match &c.kind {
@@ -1570,10 +1621,7 @@ fn placed_effect_bounds(symbols: &SymbolBoxes, n: &Node, measure: &dyn Fn(&Node)
                     _ => false,
                 });
     });
-    if !has_effects {
-        return None;
-    }
-    effects::expand_live(Some(symbols.document()), n).iter().fold(None, |acc, c| craft_geom::union_opt(acc, measure(c)))
+    holds
 }
 
 /// The box of type `t`'s glyphs as laid out (its layout bounds, else laid out now), grown by its
@@ -1679,7 +1727,14 @@ fn placed_type_reach_in(symbols: &SymbolBoxes, n: &Node, culls: bool) -> f64 {
                 // Override paths step through groups and layers only, so they cannot change type inside a live object or nested instance.
                 symbols
                     .measure_art(symbol, |art| {
-                        changed_parts(art, overrides)
+                        let parts = overrides.iter().flat_map(|o| {
+                            changed_parts(art, std::slice::from_ref(o)).map(|mut part| {
+                                // The instance draws the art itself also when it is hidden.
+                                part.visible |= o.path.is_empty();
+                                part
+                            })
+                        });
+                        parts
                             .filter(|part| matches!(part.kind, NodeKind::Text(_)))
                             .map(|part| placed_type_reach_in(symbols, &part, culls))
                             .fold(reach, f64::max)
@@ -1713,17 +1768,17 @@ fn placed_type_reach_in(symbols: &SymbolBoxes, n: &Node, culls: bool) -> f64 {
 /// How far the content of live object `n` (a blend, envelope or repeat) can paint past its visual
 /// bounds: for each object in it, how far the effects in a symbol instance's art paint past that
 /// art ([`art_effects_reach`]), how far brush art can paint ([`crate::brush_fx::pad`]) and how far
-/// the object's own effects paint past it ([`path_effects_reach`], [`member_effects_reach`],
-/// without `culls` also [`blend_steps_reach`]), on the farthest side; for a path whose live-effect
-/// plug-ins paint their pieces, how far its pieces and their brush art reach past it
-/// ([`painted_cull_bounds`]). 0 for a clipped Repeater, whose source effects cannot escape its
-/// boundary, and for any other kind of object. An envelope with
-/// Distort Appearance bakes the effects in its symbols' art into the paths it draws, in Outline
-/// view too, so when `n` holds one, the effects in symbol art are measured as Preview draws them
-/// ([`art_effects_reach_in`]). With `culls`, for bounds that leave room rather than measure what is
-/// drawn, type counts as far as it can paint past its box as `n` places it ([`placed_type_reach`]),
-/// in symbol art too, and objects with effects count with the room culling leaves them. `type_art`
-/// is how the art around `n` draws the type in it.
+/// the object's own effects paint past it ([`path_effects_reach`], [`member_effects_reach`]), on the
+/// farthest side; for a path whose live-effect plug-ins paint their pieces, how far its pieces and
+/// their brush art reach past it ([`painted_cull_bounds`]). Without `culls`, the steps of the blends
+/// in it count too ([`blend_steps_reach`]). 0 for a clipped Repeater, whose source effects cannot
+/// escape its boundary, and for any other kind of object. An envelope with Distort Appearance bakes
+/// the effects in its symbols' art into the paths it draws, in Outline view too, so when `n` holds
+/// one, the effects in symbol art are measured as Preview draws them ([`art_effects_reach_in`]).
+/// With `culls`, for bounds that leave room rather than measure what is drawn, type counts as far as
+/// it can paint past its box as `n` places it ([`placed_type_reach`]), in symbol art too, and objects
+/// with effects count with the room culling leaves them. `type_art` is how the art around `n` draws
+/// the type in it.
 fn live_content_reach(symbols: &SymbolBoxes, n: &Node, culls: bool, type_art: TypeArt) -> f64 {
     if !vectorcraft_doc::live::is_live(n)
         || matches!(&n.kind, NodeKind::Repeat(r) if matches!(&r.kind, vectorcraft_doc::RepeatKind::Repeater(g) if g.clipped))
@@ -1741,10 +1796,10 @@ fn live_content_reach(symbols: &SymbolBoxes, n: &Node, culls: bool, type_art: Ty
             },
             None => art_effects_reach_in(symbols, c, culls, baked).max(path_effects_reach(symbols, c, culls)) + crate::brush_fx::pad(symbols, c),
         };
-        let steps = if culls { 0.0 } else { blend_steps_reach(symbols, c, type_art.within(n), !std::ptr::eq(c, n)) };
-        reach = reach.max(own).max(steps);
+        reach = reach.max(own);
     });
-    reach.max(member_effects_reach(symbols, n, culls, type_art))
+    let steps = if culls { 0.0 } else { blend_steps_reach(symbols, n, type_art) };
+    reach.max(steps).max(member_effects_reach(symbols, n, culls, type_art))
 }
 
 /// How the object around some art draws the type in that art. Outlines paint the raster effects on
@@ -2731,35 +2786,74 @@ mod tests {
 
     /// A step between a triangle with a wide stroke, whose tip is too sharp for its miter limit, and one
     /// with a thin stroke and a blunter tip draws a longer spike than either. A blend of the two is
-    /// measured with that spike and the shadow around it, alone and in an envelope.
+    /// measured with that spike and the shadow around it. In an envelope or a repeat, whose own box
+    /// leaves room for the longest spike a key's stroke could have, the steps count only as far as
+    /// they pass that room: by less than the keys' shadows with the keys' equal miter limits, and by
+    /// more when the wide stroke has the lower limit.
     #[test]
     fn the_miter_spikes_of_a_blends_steps_are_measured_with_their_shadows() {
         use vectorcraft_color::{Color, Paint};
-        let triangle = |id: u64, x: f64, half: f64, weight: f64| {
+        let triangle = |id: u64, x: f64, half: f64, weight: f64, limit: f64| {
             let points = [(x - half, 150.0), (x, 50.0), (x + half, 150.0)].map(|(x, y)| craft_geom::Point::new(x, y));
             let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&points, true));
             let mut n = Node::path(NodeId(id), path, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), weight));
+            n.appearance.stroke_mut().unwrap().miter_limit = limit;
             n.appearance.effects.push(shadow(20.0));
             n
         };
-        // The tips are 10° and 30° wide.
-        let keys = [triangle(1, 50.0, 8.75, 20.0), triangle(2, 150.0, 26.8, 1.0)];
         let doc = Document::new(200.0, 200.0);
         let symbols = doc.symbol_boxes();
         let top = |n: &Node| painted_reach(&symbols, n).unwrap().y0;
-        let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(9), ..Default::default() };
-        let highest_key = keys.iter().map(top).fold(f64::INFINITY, f64::min);
-        let blend = Node::new(NodeId(3), NodeKind::Blend { children: keys.map(Arc::new).to_vec(), spec: Box::new(spec) });
-        let highest_step = effects::expand_live(Some(&doc), &blend).iter().map(top).fold(f64::INFINITY, f64::min);
-        assert!(highest_step < highest_key - 30.0, "a step's spike ends at {highest_step}, those of the keys at {highest_key}");
-        assert!(top(&blend) <= highest_step + 1e-6, "the blend is measured from {}, a step from {highest_step}", top(&blend));
-        // The same blend on a spine along the line between the keys' centers.
-        let mut on_spine = blend.clone();
-        let NodeKind::Blend { spec, .. } = &mut on_spine.kind else { panic!("a blend") };
-        spec.orientation = vectorcraft_doc::BlendOrientation::AlignToPath;
-        for (what, blend) in [("a blend", blend), ("a blend that aligns to its path", on_spine)] {
-            let [(_, envelope), ..] = live_holders(&blend);
-            assert!(top(&envelope) <= highest_step + 1e-6, "{what} in an envelope is measured from {}, not {highest_step}", top(&envelope));
+        // The tips are 10° and 30° wide. The room is half a key's weight times its miter limit, the
+        // larger of the two.
+        for (limits, room, passes) in [([10.0, 10.0], 100.0, false), ([2.0, 20.0], 20.0, true)] {
+            let keys = [triangle(1, 50.0, 8.75, 20.0, limits[0]), triangle(2, 150.0, 26.8, 1.0, limits[1])];
+            let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(9), ..Default::default() };
+            let highest_key = keys.iter().map(top).fold(f64::INFINITY, f64::min);
+            let blend = Node::new(NodeId(3), NodeKind::Blend { children: keys.map(Arc::new).to_vec(), spec: Box::new(spec) });
+            let highest_step = effects::expand_live(Some(&doc), &blend).iter().map(top).fold(f64::INFINITY, f64::min);
+            assert!(highest_step < highest_key - 30.0, "{limits:?}: a step's spike ends at {highest_step}, those of the keys at {highest_key}");
+            assert!(top(&blend) <= highest_step + 1e-6, "{limits:?}: measured from {}, a step from {highest_step}", top(&blend));
+            // The box of a blend whose steps can have a longer spike than either key's stroke leaves
+            // room for it.
+            assert!(passes || top(&blend) >= highest_step - 1e-6, "{limits:?}: measured from {}, a step from {highest_step}", top(&blend));
+            // How far the steps draw past the tips at y 50 and the room, or the keys' shadows alone.
+            let past = 50.0 - highest_step - room;
+            assert_eq!(past > 20.0, passes, "{limits:?}: the steps pass the room by {past}");
+            let want = past.max(20.0);
+            // The same blend on a spine along the line between the keys' centers.
+            let mut on_spine = blend.clone();
+            let NodeKind::Blend { spec, .. } = &mut on_spine.kind else { panic!("a blend") };
+            spec.orientation = vectorcraft_doc::BlendOrientation::AlignToPath;
+            for (what, blend) in [("a blend", blend), ("a blend that aligns to its path", on_spine)] {
+                let grid = NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(blend.clone())], 10.0, 10.0));
+                let [envelope, ..] = live_holders(&blend);
+                for (holder, live) in [envelope, ("grid repeat", Node::new(NodeId(94), grid))] {
+                    let (drawn, _) = reaches(&symbols, &live);
+                    assert!((drawn - want).abs() < 0.5, "{limits:?}: {what} in a {holder} reaches {drawn} past its box, not {want}");
+                    let measured = top(&live);
+                    assert!(measured <= highest_step + 0.5, "{limits:?}: {what} in a {holder} is measured from {measured}, not {highest_step}");
+                }
+                let [(_, mut distorted), ..] = live_holders(&blend);
+                let NodeKind::Envelope { options, .. } = &mut distorted.kind else { panic!("an envelope") };
+                options.distort_appearance = true;
+                let measured = top(&distorted);
+                assert!(measured <= highest_step + 0.5, "{limits:?}: {what} with Distort Appearance is measured from {measured}, not {highest_step}");
+                // The tips turned 45 degrees, in a radial repeat whose copies turn them every way, in an
+                // envelope: the box holds the spikes of the copy that points up.
+                let mut turned = blend.clone();
+                turned.transform(Affine::rotate_about(std::f64::consts::FRAC_PI_4, craft_geom::Point::new(100.0, 300.0)), false);
+                let radial = Node::new(NodeId(95), NodeKind::Repeat(RepeatSpec::radial(vec![Arc::new(turned)], 8, Some(200.0))));
+                // Each copy is a group that holds the turned blend.
+                let copies = effects::expand_live(Some(&doc), &radial);
+                let blends = copies.iter().flat_map(|c| c.children().unwrap());
+                let tops: Vec<f64> = blends.flat_map(|b| effects::expand_live(Some(&doc), b)).map(|c| top(&c)).collect();
+                assert!(tops.len() >= 8 * 9, "{limits:?}: 8 copies of {what} with 9 steps draw {} paths", tops.len());
+                let highest = tops.into_iter().fold(f64::INFINITY, f64::min);
+                let [(_, envelope), ..] = live_holders(&radial);
+                let measured = top(&envelope);
+                assert!(measured <= highest + 0.5, "{limits:?}: copies of {what} are measured from {measured}, a step from {highest}");
+            }
         }
     }
 
@@ -2786,6 +2880,44 @@ mod tests {
         };
         assert!(reach(true) > 20.0, "capital letters at 40 pt are more than 20 pt tall: {}", reach(true));
         assert_eq!(reach(false), reach(true));
+    }
+
+    /// The box of type on a path holds the 40 pt stroke of its path, 20 pt to either side. An instance
+    /// that paints the 20 pt stroke of the letters takes them 10 pt farther past that box, also when
+    /// the symbol's art itself is hidden.
+    #[test]
+    fn letters_that_an_instance_strokes_in_hidden_symbol_art_are_measured() {
+        use vectorcraft_color::{Color, Paint};
+        let _fonts = fonts_steady();
+        let mut letter = stroked_type(1, "I");
+        let NodeKind::Text(t) = &mut letter.kind else { panic!("type") };
+        for run in &mut t.runs {
+            run.style.stroke = Paint::None;
+            run.style.stroke_width = 20.0;
+        }
+        let line = [craft_geom::Point::new(20.0, 60.0), craft_geom::Point::new(220.0, 60.0)];
+        let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&line, false));
+        t.kind = vectorcraft_doc::TextKind::OnPath { path, start: 0.0, end: None };
+        t.xf = Affine::IDENTITY;
+        let mut path_look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 40.0);
+        path_look.stroke_mut().unwrap().join = vectorcraft_doc::LineJoin::Round;
+        t.type_path_paint = Some(Box::new(path_look));
+        t.cached_bounds = Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).bounds);
+        let reach = |visible: bool, stroked: bool| {
+            let mut doc = Document::new(300.0, 200.0);
+            let mut art = letter.clone();
+            art.visible = visible;
+            doc.symbols.push(vectorcraft_doc::Symbol { name: "Letter".into(), dynamic: true, art: Arc::new(art) });
+            let mut instance = Node::new(NodeId(2), NodeKind::SymbolInstance { symbol: "Letter".into(), xf: Affine::IDENTITY });
+            if stroked {
+                let stroke = vectorcraft_doc::SymbolOverride { stroke: Some(Paint::solid(Color::BLACK)), ..Default::default() };
+                instance.extras_mut().symbol_overrides.push(stroke);
+            }
+            with_fonts_unchanged(|| placed_type_reach_in(&doc.symbol_boxes(), &instance, false))
+        };
+        let (plain, stroked) = (reach(true, false), reach(true, true));
+        assert!(stroked > plain + 5.0, "the letters reach {stroked} with their stroke, {plain} without it");
+        assert_eq!(reach(false, true), stroked);
     }
 
     /// An outward contour gradient of 30 pt on a fill that Offset Path grows by 10 pt paints 40 pt past
