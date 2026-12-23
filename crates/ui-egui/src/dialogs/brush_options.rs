@@ -526,14 +526,7 @@ fn params(d: &DialogFields) -> Value {
 /// The rows of Brush Options for brush type `ty`: the Name (not for Options of Selected Object, which
 /// sets a path's settings, not the brush) and the type's own rows. `source` gives the previews the
 /// resources (patterns, symbols…) the art uses, and `profiles` shows its colors.
-fn rows(
-    ty: &str,
-    object: bool,
-    size_source: Option<(&str, bool)>,
-    source: &ArtSource,
-    profiles: &OwnerProfiles,
-    unit: UnitKind,
-) -> Vec<Param> {
+fn rows(ty: &str, object: bool, size_source: Option<(&str, bool)>, source: &ArtSource, profiles: &OwnerProfiles, unit: UnitKind) -> Vec<Param> {
     let doc = Some(source.doc.clone());
     let mut rows = Vec::new();
     if !object {
