@@ -25,6 +25,7 @@ use std::sync::Arc;
 use craft_geom::{Affine, FillRule, PathData, Rect, Vec2};
 use vectorcraft_doc::color::Paint;
 use vectorcraft_doc::live::MAX_HOOK_DEPTH;
+use vectorcraft_doc::pattern::MaskScope;
 use vectorcraft_doc::symbol_overrides;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, FillLayer, Knockout, Node, NodeId, NodeKind, PlacedDocument, StrokeLayer};
 
@@ -226,11 +227,11 @@ impl Default for WrittenArt {
 ///
 /// Only the art that the expansion uses up counts: `n`, the live objects and placed documents in it,
 /// and what an envelope bends into its own art, which also takes in symbols, opacity masks that are
-/// linked and, with Distort Pattern Fills, the tiles of fills and of strokes that it outlines (not
-/// brushed ones or those of type, except the characters' in type scaled unevenly or sheared). The
-/// symbols, masks and tiles that the expansion leaves in the art do not: the writer comes to each of
-/// them itself, bakes or places it or leaves it out within its own limits, and looks through the live
-/// objects in it then.
+/// linked or in a graph's copy of a design ([`MaskScope`]) and, with Distort Pattern Fills, the tiles
+/// of fills and of strokes that it outlines (not brushed ones or those of type, except the
+/// characters' in type scaled unevenly or sheared). The symbols, masks and tiles that the expansion
+/// leaves in the art do not: the writer comes to each of them itself, bakes or places it or leaves it
+/// out within its own limits, and looks through the live objects in it then.
 ///
 /// Members that are hidden or at 0% opacity count when the writer writes them (`written`), and in a
 /// blend, whose steps can show them. Of another Repeater's boundary only the opacity mask counts, when
@@ -248,6 +249,8 @@ pub fn holds_distorted_repeater(doc: &Document, n: &Node, written: WrittenArt) -
         /// What places the object, which decides whether an envelope takes the strokes of characters
         /// in as fills, and whether a Repeat makes copies.
         scale: Scale,
+        /// Which opacity masks the envelopes take in.
+        masks: MaskScope,
     }
     /// How the transforms around an object, put together, scale it.
     #[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -325,6 +328,7 @@ pub fn holds_distorted_repeater(doc: &Document, n: &Node, written: WrittenArt) -
             Self {
                 depth: (self.deeper().depth + MAX_HOOK_DEPTH).min(Self::ENVELOPES * MAX_HOOK_DEPTH),
                 tiles: (self.tiles + u32::from(tiles)).min(Self::ENVELOPES),
+                masks: if self.bends() { self.masks } else { MaskScope::default() },
                 ..self
             }
         }
@@ -381,6 +385,7 @@ pub fn holds_distorted_repeater(doc: &Document, n: &Node, written: WrittenArt) -
             if !(shown || self.written.clear || n.opacity > 0.0) {
                 return false;
             }
+            let bent = Bent { masks: bent.masks.at(n), ..bent };
             let doc = within.map_or(self.doc, |(_, read)| read);
             // A Repeat that makes no copies draws nothing of its source either.
             if matches!(n.kind, NodeKind::Repeat(_)) && !bent.makes_copies(n, doc) {
@@ -434,7 +439,9 @@ pub fn holds_distorted_repeater(doc: &Document, n: &Node, written: WrittenArt) -
                 }
                 _ => (Cow::Borrowed(n.children().map_or(&[][..], Vec::as_slice)), None),
             };
-            let mut masks = std::iter::once(n).chain(clip.map(|c| &**c)).filter_map(|n| n.extras().mask.as_ref()).filter(|m| m.linked && !m.disabled);
+            let mut masks =
+                std::iter::once(n).chain(clip.map(|c| &**c)).filter_map(|n| n.extras().mask.as_ref()).filter(|m| bent.masks.moves(m) && !m.disabled);
+            let in_mask = Bent { masks: bent.masks.mask_art(), ..bent };
             of_kind
                 || members.iter().any(|c| (c.visible || hidden) && !c.is_template() && self.holds(c, blend, inner, within))
                 || (bent.depth > 0
@@ -444,7 +451,7 @@ pub fn holds_distorted_repeater(doc: &Document, n: &Node, written: WrittenArt) -
                         .map(AppearanceItem::paint)
                         .chain(characters)
                         .any(|paint| matches!(paint, Paint::Pattern { pattern, xf } if self.pattern(pattern, *xf, bent, within))))
-                || (bent.bends() && self.written.masks && masks.any(|m| self.holds(&m.art, false, bent, within)))
+                || (bent.bends() && self.written.masks && masks.any(|m| self.holds(&m.art, false, in_mask, within)))
         }
     }
     let walk = &mut Walk { doc, written, files: HashSet::new(), symbols: HashSet::new(), patterns: HashSet::new() };
@@ -1254,6 +1261,9 @@ fn moved_type_group(n: &Node) -> Option<Node> {
     g.knockout = Knockout::Off;
     g.knockout_shape = n.knockout_shape;
     g.extras_mut().mask = n.extras().mask.clone();
+    if n.extras().graph_design_art {
+        g.extras_mut().graph_design_art = true;
+    }
     g.appearance.effects = crate::raster::without_geometry(&n.appearance.effects);
     Some(g)
 }

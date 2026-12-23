@@ -675,6 +675,8 @@ fn members_not_built_yet_throw_after_the_stale_check() {
 fn text_fonts_list_and_assign_fonts_by_name() {
     // The last font in the menu that draws "abc", so Missing Glyph Protection keeps no character.
     let db = vectorcraft_text::FontDb::global();
+    // The document has no composite fonts; the database can hold those of other tests.
+    let _fonts = db.lend_document_composite_fonts(&[]);
     let listed: Vec<(String, String)> = db.menu_family_list().iter().flat_map(|f| db.styles(f).into_iter().map(move |st| (f.clone(), st))).collect();
     let covers = |(f, st): &&(String, String)| db.face(f, st).is_some_and(|face| "abc".chars().all(|c| face.covers(c)));
     let Some((position, (family, style))) = listed.iter().enumerate().rev().find(|(_, face)| covers(face)) else {
