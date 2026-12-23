@@ -655,6 +655,71 @@ fn a_page_of_the_arts_bounds_has_no_artboards_section_and_takes_the_options() {
     assert!(url.ends_with("/tmp/art.pdf"), "{url}");
 }
 
+/// Whether the last file written is a tagged PDF.
+fn last_has_tags(written: &Log) -> bool {
+    String::from_utf8_lossy(&written.borrow().last().expect("a written file").1).contains("/StructTreeRoot")
+}
+
+/// The dialog, which has no control for `tagged`, writes the tags it is opened with, a page of the art's bounds
+/// included. Once a version without tags is chosen, the Summary and OK are refused and the dialog stays open.
+#[test]
+fn a_dialog_opened_with_tagged_writes_a_tagged_pdf() {
+    let (mut app, written) = app();
+    for (given, tags) in [
+        (json!({"path": "/tmp/t.pdf", "tagged": true}), true),
+        (json!({"path": "/tmp/t.pdf", "tagged": true, "useArtboards": false}), true),
+        (json!({"path": "/tmp/t.pdf", "tagged": false}), false),
+        (json!({"path": "/tmp/t.pdf"}), false),
+    ] {
+        let files = written.borrow().len();
+        app.run("ui.savePdfDialog", given.clone()).unwrap();
+        confirm(&mut app);
+        assert!(!is_open(&app), "{given}: closes after saving");
+        assert_eq!(written.borrow().len(), files + 1, "{given}: writes one file");
+        assert_eq!(last_has_tags(&written), tags, "{given}");
+    }
+    app.run("ui.savePdfDialog", json!({"path": "/tmp/t.pdf", "tagged": true})).unwrap();
+    let files = written.borrow().len();
+    set_field(&app, "compatibility", json!("1.3"));
+    let e = app.run(SAVE_SUMMARY, json!({"path": "/tmp/t.txt"})).unwrap_err();
+    assert!(e.contains("PDF 1.4 or later"), "{e}");
+    confirm(&mut app);
+    assert!(is_open(&app), "OK is refused");
+    assert_eq!(written.borrow().len(), files, "nothing is written without the tags asked for");
+    set_field(&app, "compatibility", json!("1.4"));
+    confirm(&mut app);
+    assert_eq!(written.borrow().len(), files + 1);
+    assert!(last_has_tags(&written), "PDF 1.4 has them");
+}
+
+/// Save As of a document last saved as a tagged PDF writes the tags again.
+#[test]
+fn save_as_keeps_the_tags_of_the_last_save() {
+    let (mut app, written) = app();
+    app.run("file.saveAs", json!({"path": "/tmp/a.pdf", "options": {"tagged": true}})).unwrap();
+    assert!(last_has_tags(&written), "the first save");
+    io::ask_pdf_options(&mut app, SaveMode::SaveAs, "/tmp/b.pdf").unwrap();
+    confirm(&mut app);
+    assert_eq!(written.borrow().last().unwrap().0, "/tmp/b.pdf");
+    assert!(last_has_tags(&written), "Save As through the dialog");
+}
+
+/// `tagged` that is not true or false, or that the file's version can't have, is refused, as
+/// `document.exportPdf` refuses it, and no dialog opens.
+#[test]
+fn a_dialog_refuses_a_tagged_the_export_refuses() {
+    let (mut app, _) = app();
+    for (given, message) in [
+        (json!({"tagged": null}), "tagged must be true or false"),
+        (json!({"tagged": "true"}), "tagged must be true or false"),
+        (json!({"tagged": true, "compatibility": "1.3"}), "PDF 1.4 or later"),
+    ] {
+        let e = app.run("ui.savePdfDialog", given.clone()).unwrap_err();
+        assert!(e.contains(message), "{given}: {e}");
+        assert!(!is_open(&app), "{given}: no dialog opens");
+    }
+}
+
 /// `useArtboards` other than true, false or null is refused, as `document.exportPdf` refuses it,
 /// and no dialog opens.
 #[test]

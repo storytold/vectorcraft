@@ -1,0 +1,140 @@
+//! Burst: an example VectorCraft tool plug-in (plug-in ABI v1, see `docs/plugins.md`).
+//!
+//! Its tool joins the Rectangle tool's group. A drag from the center draws a burst of rays out to
+//! the pointer, the first one pointing at it; Shift turns the burst by steps of 45 degrees, and the
+//! Up and Down arrow keys add and take away a ray while the button is held. Dashed guides show the
+//! circle the rays reach and the one between them. A click draws nothing. It asks for `doc.write`
+//! and `ui.tool` only, so it is given no objects of the document. Only `serde_json` is used: no
+//! imports, no WASI.
+
+use std::f64::consts::{FRAC_PI_4, TAU};
+
+use serde_json::{Value, json};
+
+const MANIFEST: &str = r#"{
+  "id": "org.vectorcraft.example.burst",
+  "name": "Burst",
+  "version": "1.0.0",
+  "kind": "tool",
+  "api": 8,
+  "permissions": ["doc.write", "ui.tool"],
+  "toolGroup": "rectangle",
+  "icon": "sparkles",
+  "author": "VectorCraft contributors",
+  "description": "Draws a burst of rays from the center out; an example of a tool plug-in.",
+  "params": {
+    "rays": {"type": "int", "label": "Rays", "min": 3, "max": 200, "default": 12},
+    "depth": {"type": "number", "label": "Depth", "min": 1, "max": 99, "default": 50}
+  }
+}"#;
+
+#[unsafe(no_mangle)]
+pub extern "C" fn vc_abi_version() -> u32 {
+    1
+}
+
+/// `len << 32 | ptr` of the UTF-8 manifest JSON.
+#[unsafe(no_mangle)]
+pub extern "C" fn vc_manifest() -> u64 {
+    pack(MANIFEST.as_bytes())
+}
+
+/// A block of `size` bytes the host writes the input and the parameters into. Never freed: every
+/// event gets a fresh instance.
+#[unsafe(no_mangle)]
+pub extern "C" fn vc_alloc(size: u32) -> u32 {
+    let mut block = Vec::<u8>::with_capacity(size as usize);
+    let ptr = block.as_mut_ptr();
+    std::mem::forget(block);
+    ptr as u32
+}
+
+/// Answers one event of a gesture: `{"event", "state", "objects", "objectsOmitted"}` in,
+/// `{"objects", "guides"}` out.
+///
+/// # Safety
+/// The host guarantees both blocks came from `vc_alloc` and hold `*_len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vc_run(input: *const u8, input_len: u32, params: *const u8, params_len: u32) -> i64 {
+    // SAFETY: see the function's contract.
+    let (input, params) = unsafe { (std::slice::from_raw_parts(input, input_len as usize), std::slice::from_raw_parts(params, params_len as usize)) };
+    let (Ok(input), Ok(params)) = (serde_json::from_slice::<Value>(input), serde_json::from_slice::<Value>(params)) else { return -1 };
+    output(&burst(&input["event"], &params))
+}
+
+/// What the tool draws and shows for `event`: the whole burst as it is now, each time.
+fn burst(event: &Value, params: &Value) -> Value {
+    // `moved` stays false for a click, which draws nothing.
+    if event["moved"] != true {
+        return json!({});
+    }
+    let at = |v: &Value| (v[0].as_f64().unwrap_or(0.0), v[1].as_f64().unwrap_or(0.0));
+    let ((cx, cy), (x, y)) = (at(&event["press"]), at(&event["pos"]));
+    let radius = (x - cx).hypot(y - cy);
+    let mut angle = (y - cy).atan2(x - cx);
+    if event["modifiers"]["shift"] == true {
+        angle = (angle / FRAC_PI_4).round() * FRAC_PI_4;
+    }
+    // Up less Down since the press.
+    let added = event["steps"][1].as_i64().unwrap_or(0);
+    let rays = (params["rays"].as_i64().unwrap_or(12).saturating_add(added)).clamp(3, 200);
+    let inner = radius * (1.0 - params["depth"].as_f64().unwrap_or(50.0) / 100.0);
+    let point = |r: f64, turn: f64| json!([cx + r * (angle + turn).cos(), cy + r * (angle + turn).sin()]);
+    let anchors: Vec<Value> = (0..rays * 2)
+        .map(|i| {
+            let r = if i % 2 == 0 { radius } else { inner };
+            json!({"p": point(r, TAU * i as f64 / (rays * 2) as f64)})
+        })
+        .collect();
+    let circle = |r: f64| {
+        let points: Vec<Value> = (0..48).map(|i| point(r, TAU * f64::from(i) / 48.0)).collect();
+        json!({"points": points, "closed": true, "dashed": true})
+    };
+    // Without `fills` and `strokes`, it takes the current fill and stroke.
+    json!({
+        "objects": [{"name": "Burst", "path": {"subpaths": [{"closed": true, "anchors": anchors}]}}],
+        "guides": [circle(radius), circle(inner), {"points": [[cx, cy], point(radius, 0.0)]}],
+    })
+}
+
+fn output(v: &Value) -> i64 {
+    let Ok(bytes) = serde_json::to_vec(v) else { return -1 };
+    pack(bytes.leak()) as i64
+}
+
+fn pack(bytes: &[u8]) -> u64 {
+    ((bytes.len() as u64) << 32) | bytes.as_ptr() as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn event(pos: [f64; 2], shift: bool, up: i64) -> Value {
+        json!({"type": "drag", "press": [10, 20], "pos": pos, "modifiers": {"shift": shift}, "steps": [0, up], "moved": true})
+    }
+
+    fn anchors(out: &Value) -> Vec<[f64; 2]> {
+        let list = out["objects"][0]["path"]["subpaths"][0]["anchors"].as_array().unwrap();
+        list.iter().map(|a| [a["p"][0].as_f64().unwrap(), a["p"][1].as_f64().unwrap()]).collect()
+    }
+
+    #[test]
+    fn a_drag_draws_the_rays_out_to_the_pointer() {
+        let params = json!({"rays": 5, "depth": 40});
+        let drawn = anchors(&burst(&event([40.0, 60.0], false, 0), &params));
+        assert_eq!(drawn.len(), 10);
+        assert!((drawn[0][0] - 40.0).hypot(drawn[0][1] - 60.0) < 1e-9, "the first ray points at the pointer");
+        let reach = |p: &[f64; 2]| (p[0] - 10.0).hypot(p[1] - 20.0);
+        assert!(drawn.iter().step_by(2).all(|p| (reach(p) - 50.0).abs() < 1e-9));
+        assert!(drawn.iter().skip(1).step_by(2).all(|p| (reach(p) - 30.0).abs() < 1e-9));
+        assert_eq!(anchors(&burst(&event([40.0, 60.0], false, 2), &params)).len(), 14, "Up adds rays");
+        let turned = anchors(&burst(&event([40.0, 60.0], true, 0), &params));
+        assert!((turned[0][0] - 10.0 - (turned[0][1] - 20.0)).abs() < 1e-9, "Shift turns by 45 degrees");
+    }
+
+    #[test]
+    fn a_click_draws_nothing() {
+        assert_eq!(burst(&json!({"type": "up", "press": [1, 1], "pos": [1, 1], "moved": false}), &json!({})), json!({}));
+    }
+}

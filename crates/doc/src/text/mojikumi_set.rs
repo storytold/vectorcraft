@@ -1,0 +1,181 @@
+//! Custom Mojikumi sets describe the spacing between neighboring character classes.
+//!
+//! Spacing values are stored in thousandths of an em. See the settings described at
+//! <https://helpx.adobe.com/illustrator/desktop/design-with-text/fonts-and-scripts/mojikumi-and-kinsoku-settings.html>.
+
+use std::collections::BTreeMap;
+use std::mem::size_of;
+
+use serde::{Deserialize, Serialize};
+
+use super::Mojikumi;
+
+/// A character or a line boundary in a custom Japanese composition rule.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MojikumiClass {
+    LineStart,
+    OpeningBracket,
+    ClosingBracket,
+    FullStop,
+    Comma,
+    MiddleDot,
+    Hiragana,
+    Katakana,
+    Ideographic,
+    WesternLetter,
+    WesternDigit,
+    WordSpace,
+    LineEnd,
+}
+
+/// The allowed spacing for a pair, and when to adjust it relative to other pairs.
+/// A lower priority number is adjusted before a higher one.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "SpacingValues", into = "SpacingValues")]
+pub struct MojikumiSpacing(SpacingValues);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+struct SpacingValues {
+    minimum: u16,
+    desired: u16,
+    maximum: u16,
+    priority: u8,
+}
+
+impl MojikumiSpacing {
+    /// Creates a rule if its preferred gap is within the permitted range.
+    pub fn new(minimum: u16, desired: u16, maximum: u16, priority: u8) -> Option<Self> {
+        let values = SpacingValues { minimum, desired, maximum, priority };
+        Self::try_from(values).ok()
+    }
+
+    /// Returns minimum, desired, and maximum spacing, in ems.
+    pub fn ems(self) -> [f64; 3] {
+        [self.0.minimum, self.0.desired, self.0.maximum].map(|value| f64::from(value) / 1000.0)
+    }
+
+    pub fn priority(self) -> u8 {
+        self.0.priority
+    }
+}
+
+impl From<MojikumiSpacing> for SpacingValues {
+    fn from(spacing: MojikumiSpacing) -> Self {
+        spacing.0
+    }
+}
+
+impl TryFrom<SpacingValues> for MojikumiSpacing {
+    type Error = &'static str;
+
+    fn try_from(spacing: SpacingValues) -> Result<Self, Self::Error> {
+        if (spacing.minimum..=spacing.maximum).contains(&spacing.desired) {
+            Ok(Self(spacing))
+        } else {
+            Err("Mojikumi spacing must satisfy minimum <= desired <= maximum")
+        }
+    }
+}
+
+/// A document's named custom set. Pairs without a rule take the spacing of its base preset.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MojikumiSet {
+    pub name: String,
+    pub base: Mojikumi,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    rules: BTreeMap<MojikumiClass, BTreeMap<MojikumiClass, MojikumiSpacing>>,
+}
+
+impl MojikumiSet {
+    pub fn new(name: String, base: Mojikumi) -> Self {
+        Self { name, base, rules: BTreeMap::new() }
+    }
+
+    pub fn spacing(&self, before: MojikumiClass, after: MojikumiClass) -> Option<MojikumiSpacing> {
+        self.rules.get(&before)?.get(&after).copied()
+    }
+
+    pub fn set_spacing(&mut self, before: MojikumiClass, after: MojikumiClass, spacing: MojikumiSpacing) {
+        self.rules.entry(before).or_default().insert(after, spacing);
+    }
+
+    /// Whether a rule names a line's end as its first class or a line's start as its second: no text
+    /// has such a pair.
+    pub fn has_misplaced_line_edge(&self) -> bool {
+        self.rules.contains_key(&MojikumiClass::LineEnd) || self.rules.values().any(|next| next.contains_key(&MojikumiClass::LineStart))
+    }
+
+    /// Approximate the storage used by the name and the entries in the two levels of maps.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let entry = 2 * size_of::<usize>();
+        self.name.capacity()
+            + self.rules.len() * (entry + size_of::<BTreeMap<MojikumiClass, MojikumiSpacing>>())
+            + self.rules.values().map(|next| next.len() * (entry + size_of::<MojikumiSpacing>())).sum::<usize>()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::text::ParaStyle;
+    use std::sync::Arc;
+
+    #[test]
+    fn custom_mojikumi_spacing_round_trips_by_ordered_pair() {
+        use MojikumiClass::{ClosingBracket, Hiragana, LineEnd};
+
+        let mut set = MojikumiSet::new("Editorial".into(), Mojikumi::LineEndHalf);
+        let spacing = MojikumiSpacing::new(0, 250, 500, 3).unwrap();
+        let fixed = MojikumiSpacing::new(100, 100, 100, 1).unwrap();
+        set.set_spacing(Hiragana, ClosingBracket, spacing);
+        set.set_spacing(ClosingBracket, LineEnd, fixed);
+
+        let saved = serde_json::to_string(&set).unwrap();
+        let loaded: MojikumiSet = serde_json::from_str(&saved).unwrap();
+        assert_eq!(loaded, set);
+        assert_eq!(loaded.spacing(Hiragana, ClosingBracket).unwrap().ems(), [0.0, 0.25, 0.5]);
+        assert_eq!(loaded.spacing(ClosingBracket, LineEnd).unwrap().priority(), 1);
+        assert_eq!(loaded.spacing(ClosingBracket, Hiragana), None);
+    }
+
+    #[test]
+    fn custom_mojikumi_spacing_rejects_an_inverted_range() {
+        assert_eq!(MojikumiSpacing::new(500, 250, 1000, 1), None);
+        assert_eq!(MojikumiSpacing::new(0, 250, 100, 1), None);
+        let spacing = serde_json::json!({"minimum": 500, "desired": 300, "maximum": 200, "priority": 1});
+        assert!(serde_json::from_value::<MojikumiSpacing>(spacing).is_err());
+    }
+
+    #[test]
+    fn a_paragraph_saves_custom_mojikumi_with_a_compatible_builtin_fallback() {
+        let mut set = MojikumiSet::new("Editorial".into(), Mojikumi::LineEndHalf);
+        set.set_spacing(MojikumiClass::Ideographic, MojikumiClass::Comma, MojikumiSpacing::new(0, 200, 350, 2).unwrap());
+        let set = Arc::new(set);
+        let paragraph = ParaStyle { mojikumi: Mojikumi::LineEndHalf, mojikumi_set: Some(set.clone()), ..ParaStyle::default() };
+
+        let mut saved = serde_json::to_value(&paragraph).unwrap();
+        assert_eq!(saved["mojikumi"], "lineEndHalf");
+        let loaded: ParaStyle = serde_json::from_value(saved.clone()).unwrap();
+        assert_eq!(loaded, paragraph);
+
+        saved.as_object_mut().unwrap().remove("mojikumi_set");
+        let preset_only: ParaStyle = serde_json::from_value(saved).unwrap();
+        assert_eq!(preset_only.mojikumi, set.base);
+        assert!(preset_only.mojikumi_set.is_none());
+    }
+
+    #[test]
+    fn a_document_saves_unused_custom_mojikumi_sets() {
+        let mut document = crate::Document::new(200.0, 100.0);
+        assert!(serde_json::to_value(&document).unwrap().get("mojikumi_sets").is_none());
+        let mut set = MojikumiSet::new("Editorial".into(), Mojikumi::YakumonoHankaku);
+        set.set_spacing(MojikumiClass::Comma, MojikumiClass::LineEnd, MojikumiSpacing::new(50, 150, 200, 1).unwrap());
+        document.mojikumi_sets.push(set.clone());
+
+        let saved = serde_json::to_value(&document).unwrap();
+        let loaded: crate::Document = serde_json::from_value(saved).unwrap();
+        assert_eq!(loaded.mojikumi_sets.as_slice(), &[set]);
+    }
+}
