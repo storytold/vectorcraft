@@ -175,9 +175,10 @@ impl Node {
     }
 
     /// Whether this object supplies a shape to the region it clips to ([`Self::clip_shapes`]).
-    /// Guides and symbol instances supply none. Live objects can also supply generated shapes.
+    /// Guides, symbol instances and the hidden objects in a live object supply none. Live objects
+    /// can also supply generated shapes.
     pub fn has_clip_shapes(&self) -> bool {
-        let any = |nodes: &[Arc<Node>]| nodes.iter().any(|c| c.has_clip_shapes());
+        let any = |nodes: &[Arc<Node>]| nodes.iter().any(|c| c.visible && c.has_clip_shapes());
         match &self.kind {
             NodeKind::Path { guide: true, .. } | NodeKind::RulerGuide { .. } | NodeKind::SymbolInstance { .. } => false,
             NodeKind::Group { .. } | NodeKind::Layer { .. } => self.clip_members().any(|c| c.has_clip_shapes()),

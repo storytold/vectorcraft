@@ -23,7 +23,7 @@ pub(crate) const TURNED_OFF: &str = "Font downloads are turned off";
 /// Why nothing downloads when the choice to download was removed after the person last saw it.
 pub(crate) const NOT_ON_NOW: &str = "Font downloads are no longer on. Press Download again to turn them on and download";
 const NO_STORE: &str = "Fonts can't be downloaded here: there is no font store folder for this user";
-const BUSY: &str = "Another font download is still running";
+pub(crate) const BUSY: &str = "Another font download is still running";
 const NOT_READ: &str = "The list of fonts to download isn't read yet";
 const NOTHING_ASKED: &str = "Name the fonts to download";
 const ENDED: &str = "the download ended unexpectedly";
@@ -188,9 +188,13 @@ fn weight_name(weight: u16) -> Option<&'static str> {
 
 /// The plain style that a PostScript name gives a file of the plain `family`, from the name's parts before and after the
 /// hyphen. A slant or weight after the family belongs to the style: `AlbertSansItalic-Regular` is Italic,
-/// `AlbertSansItalic-Bold` is Bold Italic and `FiraSansLight-Italic` is Light Italic.
+/// `AlbertSansItalic-Bold` is Bold Italic and `FiraSansLight-Italic` is Light Italic. A family's name can also hold the
+/// hyphen: `PTSans-NarrowBold` is PT Sans Narrow Bold.
 fn suffix_style(family: &str, prefix: &str, suffix: &str) -> String {
     let (prefix, suffix) = (plain(prefix), plain(suffix));
+    if let Some(style) = family.strip_prefix(&prefix).and_then(|rest| suffix.strip_prefix(rest)) {
+        return style.to_string();
+    }
     let qualifier = prefix.strip_prefix(family).unwrap_or_default();
     // `RobotoSerifNormalItalic-Bold` is Bold Italic.
     let qualifier = ["normal", "regular", "roman"].iter().find_map(|upright| qualifier.strip_prefix(upright)).unwrap_or(qualifier);
@@ -208,7 +212,8 @@ fn suffix_style(family: &str, prefix: &str, suffix: &str) -> String {
 }
 
 /// Matches a PostScript style suffix or a named instance. For static files of normal width without a PostScript
-/// style suffix, matches the conventional style name for the file's weight and italic flag.
+/// style suffix, matches the conventional style name for the file's weight and italic flag. A file whose PostScript
+/// name is the family's name can have any width, as `PTSans-Narrow` does.
 fn names_style(family: &Family, file: &FontFile, style: &str) -> bool {
     let wanted = if style.trim().is_empty() { "regular".to_string() } else { plain(style) };
     if wanted.is_empty() {
@@ -217,6 +222,7 @@ fn names_style(family: &Family, file: &FontFile, style: &str) -> bool {
     let mut has_style_suffix = false;
     // A PostScript name that is the whole family name (`Fjord-One` of Fjord One) has no style suffix.
     let family = plain(&family.family);
+    let named_as_family = file.postscript.iter().any(|name| plain(name) == family);
     let styled = file.postscript.iter().filter(|name| plain(name) != family);
     for name in styled {
         // Prefer a separator after the entire family, including any internal hyphens.
@@ -236,7 +242,7 @@ fn names_style(family: &Family, file: &FontFile, style: &str) -> bool {
     if file.instances.iter().any(|instance| plain(&instance.name) == wanted) {
         return true;
     }
-    if has_style_suffix || file.is_variable() || !file.has_normal_width() {
+    if has_style_suffix || file.is_variable() || !(named_as_family || file.has_normal_width()) {
         return false;
     }
     let Some((weight, italic)) = parse_style(style) else { return false };
@@ -397,6 +403,7 @@ pub(crate) struct End {
 pub struct Runtime {
     /// The store, opened when first needed; `Some(None)` when there is none.
     store: Option<Option<Arc<dyn Store>>>,
+    last_access: Option<Access>,
     list: List,
     job: Option<Job>,
     last_id: u64,
@@ -419,7 +426,13 @@ impl Runtime {
 
     /// Whether downloads are allowed; `None` without a store.
     pub(crate) fn access(&mut self) -> Option<Access> {
-        self.store().map(|store| store.access())
+        self.last_access = self.store().map(|store| store.access());
+        self.last_access
+    }
+
+    /// The last observed setting, shared by the dialog and the panel.
+    pub(crate) fn last_access(&self) -> Option<Access> {
+        self.last_access
     }
 
     /// The font list and its PostScript lookup table. The first call starts preparing them on a worker.
@@ -465,7 +478,9 @@ impl Runtime {
             return Err(ONLY_THE_PERSON.to_string());
         }
         let store = self.store().ok_or(NO_STORE)?;
-        store.turn_on(caller).map_err(|e| failure(&e))
+        store.turn_on(caller).map_err(|e| failure(&e))?;
+        self.last_access = Some(Access::On);
+        Ok(())
     }
 
     fn ready_store(&self) -> Result<&Arc<dyn Store>, String> {
