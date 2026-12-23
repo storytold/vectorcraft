@@ -1029,7 +1029,7 @@ const OTHER_PREVIEWS: usize = 4;
 
 struct Entry {
     e: Arc<ReadDocument>,
-    /// The previews of the same file read before `e`, which other documents store, the oldest first.
+    /// The previews of the same file used before `e`, which other documents store, the oldest first.
     others: Vec<Arc<ReadDocument>>,
     used: u64,
 }
@@ -1056,7 +1056,8 @@ static READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0
 /// so that [`read_cached`] and [`PlacedDocument::art`] can give art they did not give before: what
 /// is measured from placed documents' art is measured again once it changes. It changes as well when
 /// the bytes of a file read again are kept or let go ([`full_bytes`]), which decide what a document
-/// that stores only the file's preview shows.
+/// that stores only the file's preview shows. It stays as it is when a preview kept already becomes
+/// the latest: documents that store different previews take turns at that in each frame.
 pub fn reads_revision() -> u64 {
     READS.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -1092,6 +1093,15 @@ impl Cache {
         let Some(e) = self.entries.get_mut(&(key.to_string(), true)) else { return vec![] };
         e.used = self.clock;
         std::iter::once(&e.e).chain(e.others.iter().rev()).cloned().collect()
+    }
+
+    /// Make `read`, one of the previews kept of its file, the latest, which [`read_cached`] gives.
+    fn use_preview(&mut self, read: &Arc<ReadDocument>) {
+        let Some(e) = self.entries.get_mut(&(read.key.clone(), true)) else { return };
+        if let Some(at) = e.others.iter().position(|other| Arc::ptr_eq(other, read)) {
+            let read = e.others.remove(at);
+            e.others.push(std::mem::replace(&mut e.e, read));
+        }
     }
 
     fn insert(&mut self, e: Arc<ReadDocument>) {
@@ -1166,6 +1176,7 @@ fn saved_preview(blob: &ImageBlob) -> Option<&Arc<Vec<u8>>> {
 fn read_preview(key: &str, frame: Rect, bytes: &Arc<Vec<u8>>) -> Option<Arc<ReadDocument>> {
     let cached = cache().previews(key);
     if let Some(e) = cached.into_iter().find(|e| same_bytes(&e.bytes, bytes)) {
+        cache().use_preview(&e);
         return Some(e);
     }
     let (w, h) = image_size(bytes).filter(|(w, h)| *w > 0 && *h > 0)?;
@@ -2085,7 +2096,7 @@ mod tests {
     }
 
     /// Documents that store different previews of one file each keep the read of their own while the
-    /// other's is shown.
+    /// other's is shown, and the one used last is what a lookup without a document gives.
     #[test]
     fn previews_of_one_file_are_kept_side_by_side() {
         let p = placed("previews-side-by-side");
@@ -2093,8 +2104,10 @@ mod tests {
         let first = read_saved_preview(&p, &green).unwrap();
         let second = read_saved_preview(&p, &red).unwrap();
         assert!(first.bytes == green.bytes && second.bytes == red.bytes);
-        assert!(Arc::ptr_eq(&first, &read_saved_preview(&p, &green).unwrap()));
-        assert!(Arc::ptr_eq(&second, &read_saved_preview(&p, &red).unwrap()));
+        for (read, blob) in [(&first, &green), (&second, &red), (&first, &green)] {
+            assert!(Arc::ptr_eq(read, &read_saved_preview(&p, blob).unwrap()));
+            assert!(Arc::ptr_eq(read, &read_cached(&p).unwrap()), "the preview used last");
+        }
     }
 
     /// The preview shown is the one saved in the document, not another document's of the same file.
