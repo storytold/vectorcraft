@@ -107,6 +107,43 @@ fn a_value_named_like_a_reference_has_a_field() {
     assert_eq!(dialogs(&app, 0), [BTreeSet::from([0, 1])]);
 }
 
+/// A color recorded as its components, as the Color panel records it, has a field, and a color picked in its place keeps
+/// the recorded color model.
+#[test]
+fn a_color_recorded_as_components_can_be_changed() {
+    use vectorcraft_color::Color;
+    let (mut app, _) = app_with_three_moves();
+    app.ui.actions = ActionList::new();
+    let fill = json!({"color": {"c": 0.0, "m": 1.0, "y": 0.5, "k": 0.0}, "keepModel": true});
+    push_set(&mut app, "Set", vec![action("A", &[("paint.setFill", fill)])]);
+    step_dialog(&mut app, 0, true);
+    let color = |app: &VectorcraftApp| crate::panels::current_paints(app).0.color();
+    play_first(&mut app);
+    confirm_dialog::<HostedParamDialog>(&mut app).unwrap();
+    assert_eq!(color(&app), Some(Color::cmyk(0.0, 1.0, 0.5, 0.0)), "an unchanged color stays exact");
+    play_first(&mut app);
+    set_dialog::<HostedParamDialog>(&mut app, "color", json!([0.0, 0.0, 1.0]));
+    confirm_dialog::<HostedParamDialog>(&mut app).unwrap();
+    let Some(Color::Cmyk { c, y, .. }) = color(&app) else { panic!("a CMYK fill: {:?}", color(&app)) };
+    assert!(c > y, "the picked blue has more cyan than yellow: {:?}", color(&app));
+}
+
+/// A count takes whole numbers only, so OK runs the step with the count that the dialog shows.
+#[test]
+fn a_count_in_a_steps_dialog_takes_no_fraction() {
+    let (mut app, _) = app_with_three_moves();
+    app.ui.actions = ActionList::new();
+    push_set(&mut app, "Set", vec![action("A", &[("object.path.splitIntoGrid", json!({"rows": 3, "gutter": 4}))])]);
+    step_dialog(&mut app, 0, true);
+    play_first(&mut app);
+    let ctx = app.ui_ctx.clone().unwrap();
+    let set = |field: &str| {
+        let write = |dialog: &mut HostedParamDialog| dialog.set_json_field(&ctx, field, json!(2.5)).is_ok();
+        app.dialogs().unwrap().with(|host| host.get_mut::<HostedParamDialog>().map(write))
+    };
+    assert_eq!((set("rows"), set("gutter")), (Some(false), Some(true)));
+}
+
 /// Text Flow of Area Type Options has its two choices in the step's dialog, also in a step that sets nothing else.
 #[test]
 fn a_step_that_sets_the_text_flow_has_a_dialog() {

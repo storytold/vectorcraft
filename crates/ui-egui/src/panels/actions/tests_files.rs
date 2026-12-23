@@ -479,7 +479,7 @@ fn load_actions_refuses_a_file_that_is_not_an_action_set() {
         (json!(long.to_string()), "an action in the action set file has more than 10,000 steps"),
         (json!(" ".repeat(files::MAX_SET_FILE + 1)), "the action set file is larger than 8 MiB"),
         (
-            json!("{\"format\": \"vcactions\", \"version\": 11, \"name\": \"S\", \"actions\": []}"),
+            json!("{\"format\": \"vcactions\", \"version\": 12, \"name\": \"S\", \"actions\": []}"),
             "the action set file needs a later version of VectorCraft",
         ),
     ] {

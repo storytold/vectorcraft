@@ -8812,7 +8812,8 @@ already walks Image Trace. Short agent entry points:
   objects, show in the General unit, a stroke's weight in the Stroke unit, and a type size, leading and baseline shift
   in the Type unit. A distance that the command's own dialog shows in a unit, such as the gutters of `text.areaOptions`,
   the sliver width of `object.path.cleanUp` or the dash of `addon.pathtools.divideDashes`, shows in that unit here too;
-  other numbers show as recorded, to three decimals. OK runs the step with the values shown, as its own undo
+  other numbers show as recorded, to three decimals, and counts take whole numbers only. A color picked in place of one
+  recorded as its components keeps the recorded color model. OK runs the step with the values shown, as its own undo
   step, and plays on; a value that the step refuses, or another active document than the action's, keeps the dialog
   open with the reason. Cancel ends the playback, and the steps already played stay. The recorded step keeps its
   values. A param that is not in the dialog plays as it was recorded. Batch… and scripts play the included steps with

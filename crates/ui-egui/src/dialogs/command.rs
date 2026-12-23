@@ -2,7 +2,7 @@
 //! fixed ones (`__params`, not shown) added. One row per parameter the command takes, its kind from the value the
 //! dialog opens with; the tables below say which are distances, choices and in what order.
 
-use std::{ops::Range, sync::Arc};
+use std::{borrow::Cow, ops::Range, sync::Arc};
 
 use craft::ui::dialog::DialogId;
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind};
@@ -557,6 +557,10 @@ pub(super) fn step_rows(command: &str, params: &Map<String, Value>, setting: Set
     });
     let units_of = |key: &str| step_units(command, key, params, setting).filter(|_| params.get(key).is_some_and(Value::is_number));
     let in_units = |mut row: Param| {
+        if let Some(count) = params.get(&row.key).and_then(Value::as_i64).filter(|_| STEP_COUNTS.contains(&row.key.as_str())) {
+            row.kind = ParamKind::int(None, None, count);
+            return row;
+        }
         // A step records 45 for 45.0, and the person can type a fraction in its place.
         if let ParamKind::Number { decimals, .. } = &mut row.kind {
             *decimals = (*decimals).max(3);
@@ -569,6 +573,23 @@ pub(super) fn step_rows(command: &str, params: &Map<String, Value>, setting: Set
     rows.into_iter().map(in_units).collect()
 }
 
+/// The params of a recorded step as its dialog reads them: a color recorded as its components is its `#rrggbb`.
+pub(super) fn step_params(params: &Map<String, Value>) -> Cow<'_, Map<String, Value>> {
+    let recorded = params.get("color").filter(|color| !color.is_string()).and_then(vectorcraft_engine::cmd::color_value);
+    let Some(color) = recorded else { return Cow::Borrowed(params) };
+    let mut params = params.clone();
+    params.insert("color".into(), Value::String(color.to_hex()));
+    Cow::Owned(params)
+}
+
+/// The `#rrggbb` `picked` in the color model of the color `recorded` as its components; `None` for one that was
+/// recorded as text.
+pub(super) fn in_recorded_model(recorded: &Value, picked: &Value) -> Option<Value> {
+    let recorded = Some(recorded).filter(|color| !color.is_string()).and_then(vectorcraft_engine::cmd::color_value)?;
+    let picked = vectorcraft_color::Color::from_display_rgb_in(hex_rgb(picked.as_str()?)?, recorded.model());
+    Some(crate::panels::color_json(&picked))
+}
+
 /// The units of distance `key` of a recorded step of `command` with `params`, for the distances that [`lengths`] does
 /// not list: no menu item opens this dialog on them. Each is in the unit that the command's own dialog or panel shows
 /// it in. The place and size of what a step draws, moves or spaces are in the General unit, a stroke's weight in the
@@ -579,8 +600,12 @@ fn step_units(command: &str, key: &str, params: &Map<String, Value>, setting: Se
         "shape.polygon" | "shape.star" | "shape.spiral" => &["cx", "cy", "radius", "radius1", "radius2", "edgeLength"],
         "shape.line" | "shape.arc" => &["x1", "y1", "x2", "y2", "x", "y", "lengthX", "lengthY"],
         "shape.flare" => &["cx", "cy", "x2", "y2"],
+        "shape.editFlare" => &["cx", "cy", "x2", "y2", "diameter", "pathLength"],
+        "pattern.options" => &["width", "height", "hSpacing", "vSpacing"],
         "object.move" | "edit.duplicate" | "artboard.move" | "path.moveAnchors" | "path.moveHandles" => &["dx", "dy"],
-        "object.slice.move" | "object.slice.duplicate" | "text.touchType" => &["dx", "dy"],
+        "object.slice.move" | "object.slice.duplicate" | "text.touchType" | "text.reshapeArea" => &["dx", "dy"],
+        "edit.paste" | "edit.pasteWithoutFormatting" | "symbol.duplicateLinked" => &["dx", "dy"],
+        "path.reshapeSegment" | "object.mesh.movePoint" | "object.mesh.movePoints" => &["dx", "dy"],
         "object.slice.create" | "object.slice.setRect" => &["x", "y", "width", "height"],
         "guide.add" | "guide.move" => &["pos", "dx", "dy"],
         "object.setBounds" | "artboard.new" | "artboard.setProps" | "addon.arrange.size" => &["x", "y", "width", "height"],
@@ -750,6 +775,26 @@ const STEP_REFERENCES: &[&str] = &[
     "typePath",
     "uid",
     "version",
+];
+
+/// The params that count things ([`step_rows`]): their fields take whole numbers only.
+const STEP_COUNTS: &[&str] = &[
+    "cols",
+    "columns",
+    "concentric",
+    "copies",
+    "count",
+    "instances",
+    "points",
+    "radial",
+    "rays",
+    "repeats",
+    "rings",
+    "rows",
+    "seed",
+    "segments",
+    "sides",
+    "steps",
 ];
 
 /// The params that hold text a person writes ([`step_rows`]).

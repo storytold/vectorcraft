@@ -37,7 +37,7 @@ impl Rows {
             let id = effect_of(step)?;
             return Some(Self::Effect(Box::new(EffectCx::new(app, id, false))));
         }
-        let params = step.params.as_object()?.clone();
+        let params = command::step_params(step.params.as_object()?).into_owned();
         Some(Self::Command { id: step.command.clone(), params, setting: Setting::of(app) })
     }
 
@@ -90,7 +90,14 @@ impl Rows {
         changed.retain(|key, value| opened.get(key) != Some(value));
         let mut params = step.params.as_object().cloned().unwrap_or_default();
         match self {
-            Self::Command { .. } => params.extend(changed),
+            Self::Command { .. } => {
+                if let (Some(recorded), Some(picked)) = (params.get("color"), changed.get_mut("color"))
+                    && let Some(color) = command::in_recorded_model(recorded, picked)
+                {
+                    *picked = color;
+                }
+                params.extend(changed);
+            }
             Self::Effect(cx) => {
                 if let Some(style) = effect::take_warp_style(&cx.id, fields, &mut changed) {
                     params.insert("effect".into(), Value::String(format!("warp.{style}")));
@@ -150,7 +157,7 @@ pub(crate) fn steps_with_dialog(app: &VectorcraftApp, list: &ActionList) -> Hash
             vectorcraft_engine::find_command(command).is_some()
                 && !BATCHES.contains(&command)
                 && !crate::menus::plays_in_app(command)
-                && step.params.as_object().is_some_and(|params| !command::step_rows(command, params, setting).is_empty())
+                && step.params.as_object().is_some_and(|params| !command::step_rows(command, &command::step_params(params), setting).is_empty())
         };
         if has_dialog {
             found.insert(at);
