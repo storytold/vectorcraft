@@ -47,6 +47,122 @@ fn an_object_slice_follows_its_object_and_numbers_run_by_rows() {
     assert!(d.slice_layout().is_empty());
 }
 
+/// Insert an empty layer in `parent` (`None`: the top level).
+fn layer(d: &mut Document, parent: Option<crate::NodeId>) -> crate::NodeId {
+    let id = d.alloc_id();
+    d.insert(parent, usize::MAX, Node::layer(id, "L", crate::LayerColor::Preset(0))).unwrap()
+}
+
+fn rect_in(d: &mut Document, parent: crate::NodeId, r: Rect) -> crate::NodeId {
+    let id = d.alloc_id();
+    let paint = Appearance::basic(crate::color::Paint::None, crate::color::Paint::None, 0.0);
+    d.insert(Some(parent), usize::MAX, Node::path(id, shapes::rectangle(r), paint)).unwrap()
+}
+
+fn set_template(d: &mut Document, id: crate::NodeId, on: bool) {
+    let crate::NodeKind::Layer { template, .. } = &mut d.node_mut(id).unwrap().kind else { panic!("not a layer") };
+    *template = on;
+}
+
+#[test]
+fn a_layer_slice_covers_the_art_the_layer_and_its_sublayers_show() {
+    let mut d = Document::new(300.0, 200.0);
+    let l = layer(&mut d, None);
+    let sub = layer(&mut d, Some(l));
+    let nested = layer(&mut d, Some(sub));
+    let a = rect_in(&mut d, l, Rect::new(100.0, 50.0, 120.0, 70.0));
+    let b = rect_in(&mut d, sub, Rect::new(150.0, 50.0, 170.0, 90.0));
+    let c = rect_in(&mut d, nested, Rect::new(200.0, 100.0, 210.0, 110.0));
+    d.node_mut(l).unwrap().extras_mut().slice = Some(Box::default());
+    let own = |d: &Document| {
+        let laid_out = d.slice_layout().into_iter().find(|s| s.id == Some(l)).map(|s| s.rect);
+        assert_eq!(laid_out, d.slice_bounds(l), "the layout and the bounds agree");
+        laid_out
+    };
+    assert_eq!(own(&d), Some(Rect::new(100.0, 50.0, 210.0, 110.0)));
+    // It follows its art.
+    d.node_mut(a).unwrap().transform(craft_geom::Affine::translate((-50.0, 0.0)), crate::Scaling::default());
+    assert_eq!(own(&d), Some(Rect::new(50.0, 50.0, 210.0, 110.0)));
+    // Hidden objects, template sublayers and guides, at any depth in sublayers, add nothing.
+    d.node_mut(a).unwrap().visible = false;
+    assert_eq!(own(&d), Some(Rect::new(150.0, 50.0, 210.0, 110.0)));
+    set_template(&mut d, nested, true);
+    assert_eq!(own(&d), Some(Rect::new(150.0, 50.0, 170.0, 90.0)));
+    set_template(&mut d, nested, false);
+    let crate::NodeKind::Path { guide, .. } = &mut d.node_mut(c).unwrap().kind else { panic!("not a path") };
+    *guide = true;
+    assert_eq!(own(&d), Some(Rect::new(150.0, 50.0, 170.0, 90.0)));
+    // A layer that shows no art has no slice area.
+    d.node_mut(b).unwrap().visible = false;
+    assert_eq!(own(&d), None);
+    assert!(d.slice_layout().is_empty());
+    assert!(d.is_slice(l), "the layer keeps its slice options");
+}
+
+/// Hidden objects and guides in a group or an Intertwine group in the layer add nothing to its slice
+/// either.
+#[test]
+fn a_layer_slice_leaves_out_hidden_objects_and_guides_in_groups() {
+    for intertwined in [false, true] {
+        let mut d = Document::new(300.0, 200.0);
+        let l = layer(&mut d, None);
+        let group = d.alloc_id();
+        let kind =
+            if intertwined { crate::NodeKind::Intertwine { children: vec![] } } else { crate::NodeKind::Group { children: vec![], clip: false } };
+        d.insert(Some(l), usize::MAX, Node::new(group, kind)).unwrap();
+        let a = rect_in(&mut d, group, Rect::new(10.0, 10.0, 60.0, 60.0));
+        let hidden = rect_in(&mut d, group, Rect::new(200.0, 10.0, 220.0, 60.0));
+        let guide = rect_in(&mut d, group, Rect::new(10.0, 150.0, 60.0, 160.0));
+        d.node_mut(hidden).unwrap().visible = false;
+        let crate::NodeKind::Path { guide: on, .. } = &mut d.node_mut(guide).unwrap().kind else { panic!("not a path") };
+        *on = true;
+        d.node_mut(l).unwrap().extras_mut().slice = Some(Box::default());
+        assert_eq!(d.slice_bounds(l), Some(Rect::new(10.0, 10.0, 60.0, 60.0)), "intertwined: {intertwined}");
+        d.node_mut(a).unwrap().visible = false;
+        assert_eq!((d.slice_bounds(l), d.object_slices()), (None, vec![]), "intertwined: {intertwined}");
+    }
+}
+
+/// The slice of a symbol instance, and of the layer it is in, covers the symbol's art.
+#[test]
+fn an_object_slice_measures_a_symbol_instance_by_its_art() {
+    let mut d = Document::new(300.0, 200.0);
+    let l = layer(&mut d, None);
+    let paint = Appearance::basic(crate::color::Paint::None, crate::color::Paint::None, 0.0);
+    let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0)), paint);
+    d.symbols.push(crate::Symbol { dynamic: false, name: "Box".into(), art: std::sync::Arc::new(art) });
+    let id = d.alloc_id();
+    let xf = craft_geom::Affine::translate((20.0, 30.0));
+    d.insert(Some(l), usize::MAX, Node::new(id, crate::NodeKind::SymbolInstance { symbol: "Box".into(), xf })).unwrap();
+    for n in [id, l] {
+        d.node_mut(n).unwrap().extras_mut().slice = Some(Box::default());
+    }
+    let shown = Rect::new(20.0, 30.0, 120.0, 80.0);
+    assert_eq!(d.object_slices(), [(l, shown), (id, shown)]);
+    assert_eq!((d.slice_bounds(id), d.slice_bounds(l)), (Some(shown), Some(shown)));
+}
+
+#[test]
+fn a_hidden_or_template_layer_has_no_slice_area() {
+    let mut d = Document::new(300.0, 200.0);
+    let l = layer(&mut d, None);
+    let sub = layer(&mut d, Some(l));
+    rect_in(&mut d, sub, Rect::new(100.0, 50.0, 120.0, 70.0));
+    d.node_mut(sub).unwrap().extras_mut().slice = Some(Box::default());
+    let shown = Rect::new(100.0, 50.0, 120.0, 70.0);
+    assert_eq!(d.slice_bounds(sub), Some(shown));
+    // The layer itself, then the layer it is in.
+    for id in [sub, l] {
+        d.node_mut(id).unwrap().visible = false;
+        assert_eq!((d.slice_bounds(sub), d.object_slices()), (None, vec![]));
+        d.node_mut(id).unwrap().visible = true;
+        set_template(&mut d, id, true);
+        assert_eq!((d.slice_bounds(sub), d.object_slices()), (None, vec![]));
+        set_template(&mut d, id, false);
+        assert_eq!((d.slice_bounds(sub), d.object_slices()), (Some(shown), vec![(sub, shown)]));
+    }
+}
+
 #[test]
 fn clip_to_artboard_clips_slices_and_off_covers_the_art() {
     let mut d = Document::new(100.0, 100.0);
