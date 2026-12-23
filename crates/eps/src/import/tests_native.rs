@@ -1828,7 +1828,7 @@ fn page_pictures_are_made_once_and_stop_at_a_limit() {
 /// for them.
 #[test]
 fn layers_with_only_a_placed_page_dont_wait_on_the_page() {
-    let Some(family) = installed_family() else { return };
+    let family = installed_family();
     let doc = text_document(&[("Note\r", 0, (8170.0, 8220.0), (0.0, 0.0), 0.0)]).replace("(Helvetica)", &format!("({family})"));
     let doc = if ascii85(doc.as_bytes()).len() % 60 == 1 { doc + "\n" } else { doc };
     let place = |of: String| of.replace("-7970 8070] 8000 8000 8040 8040", "-8111.5 8311.5] 8141.5 8241.5 8181.5 8281.5");
@@ -1856,7 +1856,7 @@ fn layers_with_only_a_placed_page_dont_wait_on_the_page() {
 /// images linked, when they don't draw as the page.
 #[test]
 fn layers_with_a_missing_linked_picture_open_alone_when_the_page_differs() {
-    let Some(family) = installed_family() else { return };
+    let family = installed_family();
     let doc = text_document(&[("Note\r", 0, (8170.0, 8220.0), (0.0, 0.0), 0.0)]).replace("(Helvetica)", &format!("({family})"));
     // [`native_with_text`] writes 60 characters a line: the end of the data, `~>`, isn't split.
     let doc = if ascii85(doc.as_bytes()).len() % 60 == 1 { doc + "\n" } else { doc };
