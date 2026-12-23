@@ -407,20 +407,22 @@ fn a_preview_that_a_canceled_scope_ends_leaves_no_settings() {
 /// holds them. Settings previewed in it do not.
 #[test]
 fn settings_chosen_while_typing_outlast_its_cancel() {
-    for previewed in [false, true] {
+    // The last case chooses what the preview already shows.
+    for (previewed, ran) in [(false, true), (true, false), (true, true)] {
         let mut s = session();
         let id = run(&mut s, "text.create", json!({"x": 40, "y": 60, "text": "A"}))["id"].clone();
         s.begin_interaction("Typing").unwrap();
         s.preview("text.setText", &json!({"id": id, "text": "AB"})).unwrap();
         if previewed {
             s.preview(ID, &json!({"size": 30})).unwrap();
-        } else {
+        }
+        if ran {
             run(&mut s, ID, json!({"size": 30}));
         }
         assert!(s.in_interaction());
         s.cancel_interaction().unwrap();
-        assert_eq!(chosen(&mut s), if previewed { json!({}) } else { json!({"size": 30.0}) });
-        assert_eq!(s.journal.iter().filter(|(id, _)| id == ID).count(), usize::from(!previewed));
+        assert_eq!(chosen(&mut s), if ran { json!({"size": 30.0}) } else { json!({}) }, "previewed {previewed}");
+        assert_eq!(s.journal.iter().filter(|(id, _)| id == ID).count(), usize::from(ran), "previewed {previewed}");
     }
 }
 
