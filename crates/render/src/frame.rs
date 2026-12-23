@@ -35,7 +35,8 @@ impl std::hash::Hasher for PtrHasher {
 
 pub(crate) type PtrMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<PtrHasher>>;
 
-/// Source node, effect slot, ink plane, neutral editor marks, Bitmap ink passes and coverage opacity.
+/// Source node, effect slot, ink plane, neutral editor marks, Bitmap ink passes and whether Rasterize
+/// bands are planned for coverage.
 pub(crate) type RasterKey = (usize, usize, Ink, bool, bool, bool);
 
 /// The key of a cached stroke outline: ([`Renderer::stroke_owner`] of what owns the stroke, the
@@ -110,6 +111,9 @@ pub(crate) struct GeomEntry {
     pub(crate) path: Option<Arc<BezPath>>,
     /// The bits of the raster effects resolution ([`Document::raster_ppi`]) `bounds` was measured at.
     pub(crate) raster_ppi: u64,
+    /// The bits of a frame's points per output pixel and how far the strokes drawn wider at that
+    /// zoom can paint past `bounds` (`changed::widened_past_bounds`), once measured.
+    pub(crate) widened: Option<(u64, f64)>,
     pub(crate) stamp: u64,
 }
 
@@ -367,7 +371,8 @@ pub(crate) struct Frame<'a> {
     pub(crate) brush_plate: Option<&'a vectorcraft_doc::BrushPlate>,
     /// Original resources while drawing separated art, including opacity-mask luminance.
     pub(crate) unseparated: Option<&'a SymbolBoxes<'a>>,
-    /// Original colors prepared for overprinting inside a transparent Bitmap effect.
+    /// Original colors prepared for overprinting inside an effect that reads whole colors, such as
+    /// a transparent Bitmap.
     pub(crate) bitmap_source: Option<&'a SymbolBoxes<'a>>,
     /// Original resources for opacity masks, also while drawing a Bitmap source.
     pub(crate) mask_source: Option<&'a SymbolBoxes<'a>>,
