@@ -191,7 +191,8 @@ fn tile_indices(region: (f64, f64), origin: f64, step: f64, reached: impl Fn(f64
     Some(tiles)
 }
 
-fn positive(bounds: Rect) -> bool {
+/// Whether a template can place art or an area with `bounds`: finite, with positive width and height.
+pub(crate) fn positive(bounds: Rect) -> bool {
     bounds.is_finite() && bounds.width().is_finite() && bounds.height().is_finite() && bounds.width() > 0.0 && bounds.height() > 0.0
 }
 

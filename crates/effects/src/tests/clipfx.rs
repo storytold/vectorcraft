@@ -322,6 +322,115 @@ fn nested_effects_apply_before_the_clip_groups() {
     assert!(close(b, Rect::new(100.0, 50.0, 220.0, 170.0)), "compound: {b:?}");
 }
 
+/// An arched envelope of a square with `appearance`, with Distort Appearance and Distort Pattern Fills on.
+fn arched_square(id: u64, appearance: Appearance) -> Node {
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
+    let square = Node::path(NodeId(id + 1), shapes::rectangle(Rect::new(50.0, 50.0, 150.0, 150.0)), appearance);
+    Node::new(
+        NodeId(id),
+        NodeKind::Envelope {
+            content: vec![Arc::new(square)],
+            kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+            frame: Box::new(craft_geom::Affine::IDENTITY),
+            options: EnvelopeOptions { distort_appearance: true, distort_pattern_fills: true, ..Default::default() },
+            fidelity: 50.0,
+            editing: false,
+        },
+    )
+}
+
+/// A grid of copies of `clip`'s clip group, and a blend of two of those groups.
+fn repeat_and_blend(clip: &Node) -> [Node; 2] {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, RepeatSpec};
+    let key = |id| Arc::new(clip_group(id, clip.clone()));
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
+    [
+        Node::new(NodeId(1), NodeKind::Repeat(RepeatSpec::grid(vec![key(2)], 20.0, 20.0))),
+        Node::new(NodeId(1), NodeKind::Blend { children: vec![key(2), key(3)], spec }),
+    ]
+}
+
+/// The clipping paths of the clip groups in `art`, in order.
+fn clips_in<'a>(art: impl IntoIterator<Item = &'a Node>) -> Vec<Arc<Node>> {
+    fn collect(n: &Node, out: &mut Vec<Arc<Node>>) {
+        match &n.kind {
+            NodeKind::Group { children, clip: true } => out.extend(children.first().cloned()),
+            _ => n.children().into_iter().flatten().for_each(|c| collect(c, out)),
+        }
+    }
+    let mut out = vec![];
+    art.into_iter().for_each(|n| collect(n, &mut out));
+    out
+}
+
+#[test]
+fn an_envelope_clipping_in_a_repeat_or_blend_exports_the_region_the_canvas_clips_to() {
+    let red = || Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+    for appearance in [Appearance::basic(Paint::None, red(), 20.0), Appearance::basic(red(), red(), 20.0)] {
+        let envelope = arched_square(10, appearance);
+        // The envelope as the clipping path, and a group that holds it.
+        for clip in [envelope.clone(), Node::group(NodeId(20), vec![Arc::new(envelope)])] {
+            for live in repeat_and_blend(&clip) {
+                // The canvas evaluates one level and clips by the live envelopes in the copies.
+                let canvas = clips_in(&crate::expand_live(None, &live));
+                let exported = clips_in([&crate::expand_live_deep(None, &live)]);
+                assert!(canvas.len() > 1);
+                assert_eq!(canvas.len(), exported.len());
+                for (live, written) in canvas.iter().zip(&exported) {
+                    let region = clip_outline(live);
+                    assert!(region.is_some());
+                    assert_eq!(clip_outline(written), region, "the stroke does not widen the region");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn an_envelope_clipping_in_a_repeat_or_blend_applies_effects_and_keeps_its_pattern_fill() {
+    use vectorcraft_doc::{PatternDef, pattern::pattern_paint};
+    let offset_path = || fx("path.offsetPath", json!({"offset": 10}));
+    // `marked`: the contents are a path that Make Clipping Mask marked as a clipping path.
+    let exported = |marked: bool, effects: Vec<Effect>| {
+        let mut appearance = Appearance::basic(Paint::None, Paint::None, 0.0);
+        appearance.effects = effects;
+        let mut envelope = arched_square(10, appearance);
+        for shape in envelope.children_mut().unwrap() {
+            Arc::make_mut(shape).set_clipping_path(marked);
+        }
+        repeat_and_blend(&envelope).map(|live| clips_in([&crate::expand_live_deep(None, &live)]))
+    };
+    let region = |clip: &Node| clip_outline(clip).expect("an unpainted clipping path clips");
+    for marked in [false, true] {
+        for (plain, offset) in exported(marked, vec![]).iter().zip(&exported(marked, vec![offset_path()])) {
+            assert!(plain.len() > 1 && plain.len() == offset.len());
+            for (plain, offset) in plain.iter().zip(offset) {
+                assert_ne!(region(offset), region(plain), "Offset Path reshapes the region, marked {marked}");
+                // The effect on the shape the envelope has already bent.
+                let mut late = Node::clone(plain);
+                for shape in late.children_mut().unwrap() {
+                    Arc::make_mut(shape).appearance.effects.push(offset_path());
+                }
+                assert_ne!(region(&late), region(plain));
+                assert_ne!(region(offset), region(&late), "Offset Path applies before the envelope bends the contents, marked {marked}");
+            }
+        }
+    }
+
+    let mut doc = Document::new(400.0, 400.0);
+    let tile =
+        Node::path(NodeId(90), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    doc.patterns.push(PatternDef::new("Tiles", vec![Arc::new(tile)]));
+    for live in repeat_and_blend(&arched_square(10, Appearance::basic(pattern_paint("Tiles"), Paint::None, 0.0))) {
+        let clips = clips_in([&crate::expand_live_deep(Some(&doc), &live)]);
+        assert!(clips.len() > 1);
+        for clip in clips {
+            let [shape] = clip.children().unwrap().as_slice() else { panic!("not one shape: {clip:?}") };
+            assert!(matches!(shape.appearance.fill_paint(), Paint::Pattern { .. }), "the pattern fill stays paint: {shape:?}");
+        }
+    }
+}
+
 #[test]
 fn clipping_type_keeps_its_effect_where_other_type_stays_type() {
     // Type moved 30 pt right by its Transform clips a red square, beside other type, in a group
@@ -991,6 +1100,51 @@ fn a_clip_groups_placed_gradient_follows_free_distort_by_the_clip_when_its_clipp
         plain.start.distance(stroked.start) < 0.5 && plain.end.distance(stroked.end) < 0.5,
         "the gradient {stroked:?} follows the clip as {plain:?} does"
     );
+}
+
+/// A linked opacity mask on a clipping path in an envelope bends as it does on other art: Distort
+/// Appearance outlines its stroke, and Distort Pattern Fills lays its tiles.
+#[test]
+fn an_envelope_bends_the_linked_mask_of_a_clipping_path_as_painted_art() {
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
+    use vectorcraft_doc::{OpacityMask, PatternDef, pattern::pattern_paint};
+
+    let white = || Paint::solid(Color::WHITE);
+    let square = |id, inset: f64, appearance| {
+        let r = Rect::new(50.0 + inset, 50.0 + inset, 150.0 - inset, 150.0 - inset);
+        Node::path(NodeId(id), shapes::rectangle(r), appearance)
+    };
+    let mut doc = Document::new(400.0, 400.0);
+    let tile = Node::path(NodeId(90), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(white(), Paint::None, 0.0));
+    doc.patterns.push(PatternDef::new("Tiles", vec![Arc::new(tile)]));
+
+    let stroked = Appearance::basic(Paint::None, white(), 5.0);
+    let tiled = Appearance::basic(pattern_paint("Tiles"), Paint::None, 0.0);
+    for (case, appearance) in [("stroke", stroked), ("pattern", tiled)] {
+        let mut masked = square(3, 0.0, Appearance::basic(white(), Paint::None, 0.0));
+        masked.extras_mut().mask = Some(Box::new(OpacityMask::new(square(5, 10.0, appearance), true)));
+        let [plain, clipped] = [false, true].map(|clip| {
+            let mut masked = masked.clone();
+            masked.set_clipping_path(clip);
+            let shown = square(4, 20.0, Appearance::basic(white(), Paint::None, 0.0));
+            let group = Node::new(NodeId(2), NodeKind::Group { children: vec![Arc::new(masked), Arc::new(shown)], clip });
+            let envelope = Node::new(
+                NodeId(1),
+                NodeKind::Envelope {
+                    content: vec![Arc::new(group)],
+                    kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+                    frame: Box::new(craft_geom::Affine::IDENTITY),
+                    options: EnvelopeOptions { distort_appearance: true, distort_pattern_fills: true, ..Default::default() },
+                    fidelity: 50.0,
+                    editing: false,
+                },
+            );
+            let bent = crate::expand_live(Some(&doc), &envelope);
+            bent[0].children().unwrap()[0].extras().mask.as_ref().expect("the path keeps its mask").art.clone()
+        });
+        assert!(matches!(plain.kind, NodeKind::Group { .. }), "{case}: the mask expands into painted art: {plain:?}");
+        assert_eq!(clipped, plain, "{case}: the mask of a clipping path bends as other masks do");
+    }
 }
 
 /// The box and the area of the region `clip` clips to.
