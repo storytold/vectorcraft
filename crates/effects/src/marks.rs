@@ -33,6 +33,7 @@ pub fn crop_marks_art(n: &Node) -> Option<Node> {
     g.blend = std::mem::take(&mut object.blend);
     g.isolate = std::mem::take(&mut object.isolate);
     g.extras_mut().mask = object.extras_mut().mask.take();
+    g.extras_mut().design_mask_link = object.extras_mut().design_mask_link.take();
     g.extras_mut().attrs = object.extras_mut().attrs.take();
     if let Some(ch) = g.children_mut() {
         *ch = vec![Arc::new(object), Arc::new(marks)];

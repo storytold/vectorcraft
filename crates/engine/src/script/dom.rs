@@ -1308,7 +1308,7 @@ const TOOL_NAMES: &[(&str, &str)] = &[
 /// The id of the tool `name` names: a tool's id (`pen`), its label (`Pen Tool`), or a name of the
 /// list [`TOOL_NAME_PREFIX`] cites.
 fn tool_named(name: &str) -> Option<&'static str> {
-    let tools = || vectorcraft_tools::catalog::all_tools();
+    let tools = || vectorcraft_tools::catalog::tools();
     if let Some(t) = tools().find(|t| t.id == name || t.label == name) {
         return Some(t.id);
     }
