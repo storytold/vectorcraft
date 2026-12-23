@@ -105,6 +105,11 @@ fn type_in_symbols_blends_and_clips_is_measured_by_its_letters() {
     let n = Node::new(d.alloc_id(), NodeKind::Blend { children: keys.to_vec(), spec: Default::default() });
     ends_with_the_paint(&holding(d, n), "a blend");
 
+    let mut d = page();
+    let words = [("HO", 60.0), ("ME", 110.0)].map(|(text, x)| Arc::new(type_at(&mut d, x, text, style.clone())));
+    let n = Node::new(d.alloc_id(), NodeKind::Intertwine { children: words.to_vec() });
+    ends_with_the_paint(&holding(d, n), "an Intertwine group");
+
     // The letters clip a rectangle that covers the page, and their stroke paints outside the clip.
     let mut d = page();
     let clip = type_at(&mut d, 60.0, "HOME", style);
@@ -165,6 +170,39 @@ fn a_shadow_on_type_reaches_past_its_letters() {
     assert!(b.inflate(pixel, pixel).contains_rect(ink), "{b:?} holds the paint {ink:?}");
     let loose = crate::effect_bounds(&d.symbol_boxes(), &d.layers[0]).unwrap();
     assert!(b.height() < loose.height(), "without the room for the longest miters: {b:?}, {loose:?}");
+}
+
+/// The shadow of a brushed line falls from its brush art, which is three times as wide as its stroke.
+#[test]
+fn the_shadow_of_a_brushed_path_beside_type_reaches_past_its_brush_art() {
+    let _fonts = fonts_steady();
+    let mut d = page();
+    let word = type_at(&mut d, 60.0, "HOME", letters(None));
+    let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 10.0);
+    look.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+    look.effects.push(Effect { id: "stylize.dropShadow".into(), params: serde_json::json!({"x": 0, "y": 20, "blur": 0}), visible: true });
+    let line = Node::path(d.alloc_id(), shapes::line(Point::new(100.0, 230.0), Point::new(200.0, 230.0)), look);
+    let n = Node::new(d.alloc_id(), NodeKind::Intertwine { children: vec![Arc::new(word), Arc::new(line)] });
+    let d = holding(d, n);
+    let (b, ink) = with_fonts_unchanged(|| (art_bounds(&d).unwrap(), painted(&d)));
+    let pixel = 1.0 / SCALE;
+    assert!(b.inflate(pixel, pixel).contains_rect(ink), "{b:?} holds the shadow of the brush art: {ink:?}");
+}
+
+/// A placed file's art is scaled from its frame to the size stored when it was placed, so the frame
+/// keeps measuring type by its layout box.
+#[test]
+fn the_frame_of_a_placed_file_measures_type_by_its_layout_box() {
+    let _fonts = fonts_steady();
+    let mut d = page();
+    let n = type_at(&mut d, 60.0, "HOME", letters(Some(LineJoin::Miter)));
+    let group = Node::group(d.alloc_id(), vec![Arc::new(n)]);
+    let symbols = d.symbol_boxes();
+    let (frame, layout, letters) = with_fonts_unchanged(|| {
+        (super::drawn_layout_bounds(&symbols, &group), crate::effect_bounds(&symbols, &group), super::drawn_bounds(&symbols, &group))
+    });
+    assert_eq!(frame, layout);
+    assert!(frame.unwrap().height() > letters.unwrap().height(), "{frame:?} is taller than the letters: {letters:?}");
 }
 
 #[test]

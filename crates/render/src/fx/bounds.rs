@@ -1188,17 +1188,19 @@ fn measured_cull_bounds_in(
 /// What type, or a live object that draws some, paints, when `work` asks for its letters: the union
 /// of the outlines of its glyphs, underlines and strikethroughs, each with the joins, caps and miter
 /// limit of its strokes, of its inline graphics and color glyphs, and of its painted type path. A
-/// blend, envelope or repeat is measured by the art it draws. Unpainted letters count by their
-/// outlines, as unpainted paths do, and blank type paints nothing (`Some(None)`). `None` for other
-/// objects, without `work.letters`, and when a limit leaves some of the art out.
+/// blend, envelope or repeat is measured by the art it draws, and an Intertwine group by its
+/// members. Unpainted letters count by their outlines, as unpainted paths do, and blank type paints
+/// nothing (`Some(None)`). `None` for other objects, without `work.letters`, and when a limit leaves
+/// some of the art out.
 fn letters_bounds(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, painted_results: bool, work: &OutputWork) -> Option<Option<Rect>> {
     if !work.letters.get() {
         return None;
     }
     let doc = symbols.document();
     // Room for brush art is kept in groups and live objects; a brushed path is measured by its art.
+    // One with effects keeps the room, since its effects also draw around the brush art.
     let piece = |c: &Node| {
-        if vectorcraft_brush::has_brush(c) && painted_cull_bounds(symbols, c).is_none() {
+        if vectorcraft_brush::has_brush(c) && !has_fx(c) && painted_cull_bounds(symbols, c).is_none() {
             let brushed = vectorcraft_brush::expand(doc, c).and_then(|art| art.visual_bounds_with(symbols));
             craft_geom::union_opt(cull_bounds_in(symbols, c, after_reshape, false, painted_results, work), brushed)
         } else {
@@ -1216,6 +1218,8 @@ fn letters_bounds(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, painted_
             let art = effects::expand_live_for_drawing(Some(doc), n);
             (!art.is_empty()).then(|| art.iter().fold(None, add))
         }
+        // The copies drawn over other members lie inside the members.
+        NodeKind::Intertwine { children } if draws_type(symbols, n) => Some(children.iter().fold(None, |acc, c| add(acc, c))),
         _ => None,
     }
 }

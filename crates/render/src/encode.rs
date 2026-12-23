@@ -680,9 +680,29 @@ pub fn drawn_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     drawn_bounds_with(symbols, n, None, None)
 }
 
+/// [`drawn_bounds`] of `n` with type measured by its layout box, with room for the miters of its
+/// strokes: the frame of a placed file. A placed file keeps the size it had when it was placed, and
+/// its art is scaled from this frame to that size each time it is read.
+pub fn drawn_layout_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    drawn_bounds_as(symbols, n, None, None, false)
+}
+
 /// [`drawn_bounds`] of `n` (`held`: `n` as held in its document, which `renderer` keeps what it
 /// measures by).
-fn drawn_bounds_with(symbols: &SymbolBoxes, n: &Node, held: Option<&Arc<Node>>, mut renderer: Option<&mut crate::Renderer>) -> Option<Rect> {
+fn drawn_bounds_with(symbols: &SymbolBoxes, n: &Node, held: Option<&Arc<Node>>, renderer: Option<&mut crate::Renderer>) -> Option<Rect> {
+    drawn_bounds_as(symbols, n, held, renderer, true)
+}
+
+/// [`drawn_bounds_with`], with type measured by its letters or else by its layout box.
+fn drawn_bounds_as(
+    symbols: &SymbolBoxes,
+    n: &Node,
+    held: Option<&Arc<Node>>,
+    mut renderer: Option<&mut crate::Renderer>,
+    letters: bool,
+) -> Option<Rect> {
+    let piece = |c: &Node| if letters { fx::export_cull_bounds(symbols, c) } else { fx::effect_cull_bounds(symbols, c) };
+    let clip = || if letters { fx::export_clip_bounds(symbols, n) } else { fx::plain_cull_bounds(symbols, n) };
     if !n.visible {
         return None;
     }
@@ -692,7 +712,7 @@ fn drawn_bounds_with(symbols: &SymbolBoxes, n: &Node, held: Option<&Arc<Node>>, 
             let members = children
                 .iter()
                 .skip(usize::from(n.extras().shaper.is_some()))
-                .fold(None, |acc, c| craft_geom::union_opt(acc, drawn_bounds_with(symbols, c, Some(c), renderer.as_deref_mut())));
+                .fold(None, |acc, c| craft_geom::union_opt(acc, drawn_bounds_as(symbols, c, Some(c), renderer.as_deref_mut(), letters)));
             // A Pathfinder result can draw past the visible members.
             if crate::effects::has_pathfinder(n) {
                 let items = match (renderer.as_deref_mut(), held) {
@@ -703,7 +723,7 @@ fn drawn_bounds_with(symbols: &SymbolBoxes, n: &Node, held: Option<&Arc<Node>>, 
                     },
                 };
                 crate::bounds::container_result_pieces(n, &items).filter(|c| crate::bounds::result_piece_paints(c)).fold(members, |acc, c| {
-                    craft_geom::union_opt(acc, fx::export_cull_bounds(symbols, &crate::bounds::painted_result_art(symbols.document(), c)))
+                    craft_geom::union_opt(acc, piece(&crate::bounds::painted_result_art(symbols.document(), c)))
                 })
             } else {
                 members
@@ -714,19 +734,19 @@ fn drawn_bounds_with(symbols: &SymbolBoxes, n: &Node, held: Option<&Arc<Node>>, 
                 (Some(r), Some(a)) => r.live_expanded(symbols, a, true),
                 _ => match crate::bounds::container_result_members(symbols.document(), n) {
                     Some(items) => Arc::new(items),
-                    None => return fx::export_clip_bounds(symbols, n),
+                    None => return clip(),
                 },
             };
-            crate::bounds::clipping_result_bounds_with(symbols, n, &items, fx::export_clip_bounds(symbols, n), |c| {
+            crate::bounds::clipping_result_bounds_with(symbols, n, &items, clip(), |c| {
                 let painted = crate::bounds::painted_result_held(symbols.document(), c, renderer.as_deref_mut());
-                drawn_bounds_with(symbols, &painted, Some(&painted), renderer.as_deref_mut())
+                drawn_bounds_as(symbols, &painted, Some(&painted), renderer.as_deref_mut(), letters)
             })
         }
         _ => {
             let kept = without_undrawn(n);
             // The renderer keeps the room it leaves for type to cull by. An export's box ends where the
             // letters and their strokes do.
-            let letters = fx::export_measures_letters(symbols, kept.as_ref().unwrap_or(n));
+            let letters = letters && fx::export_measures_letters(symbols, kept.as_ref().unwrap_or(n));
             let measure = |kept: Option<&Node>, held: Option<&Arc<Node>>, renderer: Option<&mut crate::Renderer>| match kept.unwrap_or(n) {
                 drawn if letters => fx::export_cull_bounds(symbols, drawn),
                 drawn => crate::bounds::effect_bounds_with(symbols, drawn, held.filter(|_| kept.is_none()), renderer),
