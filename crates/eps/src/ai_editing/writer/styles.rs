@@ -818,8 +818,9 @@ impl Writer<'_> {
         self.styles.waiting = Some(waiting);
     }
 
-    /// The panel's styles that wait ([`Self::panel_styles`]), once the art is written: the tiles of
-    /// their patterns then name the styles written before, and take the room the art leaves.
+    /// The panel's styles that wait ([`Self::panel_styles`]), once the art and the palette are written:
+    /// the tiles of their patterns then name the styles written before, and take the room the art and
+    /// the pattern swatches leave.
     pub(in crate::ai_editing) fn patterned_panel_styles(&mut self) {
         let doc = self.doc;
         // None: the panel isn't written.
@@ -906,10 +907,17 @@ impl Writer<'_> {
             f.paint = match &f.paint {
                 Paint::Gradient(p) => {
                     let Some(gradient) = unplaced_gradient(&p.gradient) else { return false };
+                    // A stop's process inks beside its spot ink have no place in a definition.
+                    if gradient.stops.iter().any(|s| s.plates.is_some()) {
+                        return false;
+                    }
                     Paint::Gradient(Box::new(GradientPaint { geom: p.geom, angle: p.angle, ..GradientPaint::new(gradient) }))
                 }
                 Paint::Pattern { pattern, xf } => {
                     let (Some(def), Some(written)) = (self.doc.pattern(pattern), self.patterns.written_name(pattern)) else { return false };
+                    if !self.patterns.is_read(pattern) {
+                        return false;
+                    }
                     tiles.insert(written.to_owned(), def.tile);
                     Paint::Pattern { pattern: written.to_owned(), xf: *xf }
                 }

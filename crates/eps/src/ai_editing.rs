@@ -432,11 +432,11 @@ fn export_held_inner(
     w.symbols();
     // The brushes, once the layers have said whether an object is written with one.
     let (brush_art, brush_objects) = w.brush_blocks();
-    // The panel's styles with pattern fills: their patterns add definitions.
-    w.patterned_panel_styles();
     // The palette first: its gradient and pattern swatches add definitions.
     let mut palette = String::new();
     w.palette(&mut palette);
+    // The panel's styles with pattern fills: their patterns add definitions.
+    w.patterned_panel_styles();
     // Once every definition is written: their opacity masks' art keeps links too.
     if scale == 1.0 {
         w.lost_links(links);

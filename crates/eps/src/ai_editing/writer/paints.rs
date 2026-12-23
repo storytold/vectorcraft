@@ -193,6 +193,13 @@ impl PatternDefs {
         self.find(name).and_then(|i| self.list.get(i)).map(|p| p.written.as_str())
     }
 
+    /// Is pattern `name`'s definition one of those the reader reads, the first
+    /// [`crate::import::MAX_PATTERNS`]? For a pattern defined after the art's: the definitions are
+    /// then written in the order of `list`.
+    pub(super) fn is_read(&self, name: &str) -> bool {
+        self.find(name).is_some_and(|i| i < crate::import::MAX_PATTERNS)
+    }
+
     /// The place of pattern `name`'s definition.
     fn find(&self, name: &str) -> Option<usize> {
         #[cfg(test)]
