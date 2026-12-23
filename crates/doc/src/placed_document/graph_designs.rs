@@ -16,10 +16,10 @@ pub(super) struct PlacedDesigns(BTreeMap<String, Names>);
 
 impl PlacedDesigns {
     /// Copy the designs that the graphs of the files read for `d` name into `d`, which
-    /// [`Document::with_placed_art`] prepared, and rename those that the graphs in the files' symbols
-    /// and patterns name. A design that differs from the one `d` has under its name gets a free name
-    /// (`Coin 2`), as does one whose name a graph of `d` gives for a design that `d` lacks. A graph lets
-    /// go of a design that is not copied when `d` has another under its name.
+    /// [`Document::with_editable_placed_art`] prepared, and rename those that the graphs in the files'
+    /// symbols and patterns name. A design that differs from the one `d` has under its name gets a free
+    /// name (`Coin 2`), as does one whose name a graph of `d` gives for a design that `d` lacks. A graph
+    /// lets go of a design that is not copied when `d` has another under its name.
     pub(super) fn join(d: &mut Document) -> Self {
         let files = d.placed_reads.files.clone();
         let reads = || files.iter().filter_map(|(key, read)| Some((key, read.as_deref()?)));
@@ -266,7 +266,7 @@ mod tests {
         for (i, n) in nodes.into_iter().enumerate() {
             d.insert(Some(layer), i, n).unwrap();
         }
-        let mut d = d.with_placed_art().into_owned();
+        let mut d = d.with_editable_placed_art().into_owned();
         d.placed_as_groups();
         assert!(!d.has_placed());
         d
