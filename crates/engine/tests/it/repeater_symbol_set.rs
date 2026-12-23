@@ -304,6 +304,37 @@ fn unlinked_masks_go_with_the_copies() {
     assert!(draw_alike(&pixels(&s), &drawn));
 }
 
+/// A shape that is a turned Repeater, wider than it is high, keeps its layout in its symbol.
+#[test]
+fn a_turned_repeater_keeps_its_layout_in_its_symbol() {
+    let mut s = session();
+    let boundary = rect(&mut s, 0.0, 0.0, 60.0, 20.0);
+    let shape = rect(&mut s, 0.0, 0.0, 4.0, 4.0);
+    s.execute("paint.setFill", &json!({"ids": [shape.0], "color": "#000000"})).unwrap();
+    let params = json!({"ids": [boundary.0, shape.0], "boundary": boundary.0, "angle": 45});
+    let inner = id_of(&s.execute("object.repeater.make", &params).unwrap());
+    let around = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    s.execute("object.repeater.make", &json!({"ids": [inner.0, around.0], "boundary": around.0})).unwrap();
+    let drawn = pixels(&s);
+    convert(&mut s);
+    assert!(draw_alike(&pixels(&s), &drawn));
+}
+
+/// Shapes without a name become symbols numbered past the names that symbols have.
+#[test]
+fn unnamed_shapes_are_numbered_past_the_symbols() {
+    let mut s = session();
+    let first = rect(&mut s, 120.0, 0.0, 5.0, 5.0);
+    s.execute("select.set", &json!({"ids": [first.0]})).unwrap();
+    s.execute("symbol.new", &json!({"name": "New Symbol 3"})).unwrap();
+    let boundary = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    let shapes = [10.0, 11.0, 12.0].map(|width| rect(&mut s, 0.0, 0.0, width, 8.0).0);
+    let ids: Vec<u64> = shapes.into_iter().chain([boundary.0]).collect();
+    s.execute("object.repeater.make", &json!({"ids": ids, "boundary": boundary.0})).unwrap();
+    let made = s.execute(CONVERT, &json!({})).unwrap();
+    assert_eq!(made["symbols"], json!(["New Symbol", "New Symbol 2", "New Symbol 4"]));
+}
+
 /// A hidden or locked shape gives hidden or locked instances of a symbol whose art is neither, so other instances of it show.
 #[test]
 fn a_hidden_or_locked_shape_gives_hidden_or_locked_instances() {

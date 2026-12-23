@@ -1,14 +1,15 @@
 //! Convert to Symbol Set: a Repeater as a symbol set, a group of symbol instances that the
 //! symbolism tools change.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
+use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{AppearanceItem, Document, FillLayer, Node, NodeId, NodeKind, SymbolRegistration};
 
-use super::super::brushsym::{DEFAULT_SPRAY_DENSITY, SYMBOL_SET, normalize, place_xf, record_set_density, store_symbol};
+use super::super::brushsym::{DEFAULT_SPRAY_DENSITY, SYMBOL_SET, normalize, normalize_evenly, place_xf, record_set_density, store_symbol};
 use super::super::pathops::Beside;
 use super::super::patterncmds::{RepeatExpansion, editable_repeats, has_repeat, is_repeater, selected_repeats};
 use super::super::threads;
@@ -49,7 +50,7 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
     let (sets, symbols) = s.edit_with_placed_backdrops(LABEL, |d, sel, placed| {
         let threaded = threads::frames(d);
         let mut work = RepeatExpansion::new(placed);
-        let mut symbols = vec![];
+        let mut symbols = SymbolNames::new(d);
         let mut sets = vec![];
         let mut boundaries: Vec<(NodeId, Vec<Node>)> = vec![];
         let mut converted = Beside::replacing(d, &ids);
@@ -69,7 +70,7 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
         threads::leave_threads(d, &threaded);
         record_set_density(d, &sets, DEFAULT_SPRAY_DENSITY);
         sel.set(sets.iter().copied());
-        Ok((sets, symbols))
+        Ok((sets, symbols.made))
     })?;
     Ok(json!({ "ids": sets.iter().map(|id| id.0).collect::<Vec<_>>(), "symbols": symbols }))
 }
@@ -77,8 +78,8 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
 /// What Repeater `id` becomes: the id of the symbol set, the object that goes in the Repeater's place
 /// (the set, or the group around it) and, unless that object holds it, the boundary. The
 /// Repeater did not draw its boundary, so it is hidden. The names of the symbols the shapes become
-/// are pushed onto `symbols`.
-fn symbol_set(d: &mut Document, id: NodeId, work: &mut RepeatExpansion, symbols: &mut Vec<String>) -> Result<(NodeId, Node, Option<Node>)> {
+/// are added to `symbols`.
+fn symbol_set(d: &mut Document, id: NodeId, work: &mut RepeatExpansion, symbols: &mut SymbolNames) -> Result<(NodeId, Node, Option<Node>)> {
     let spec = read(d, id, CONVERT)?;
     let repeater = d.node(id).cloned().ok_or(EngineError::NoNode(id))?;
     let mut drawn = vec![];
@@ -135,7 +136,7 @@ fn outermost(d: &Document, id: NodeId) -> NodeId {
 /// What each copy of `source` draws in the set: a symbol instance as it is, and other art as an
 /// instance, where the art is, of a new symbol of it. Art without bounds draws nothing, so it gives
 /// an empty group, which the set leaves out.
-fn symbol_source(d: &mut Document, source: &Arc<Node>, work: &mut RepeatExpansion, symbols: &mut Vec<String>) -> Result<Arc<Node>> {
+fn symbol_source(d: &mut Document, source: &Arc<Node>, work: &mut RepeatExpansion, symbols: &mut SymbolNames) -> Result<Arc<Node>> {
     if is_instance(source) {
         return Ok(source.clone());
     }
@@ -147,9 +148,9 @@ fn symbol_source(d: &mut Document, source: &Arc<Node>, work: &mut RepeatExpansio
     link_masks(&mut art);
     // The instance is hidden or locked in place of the art, which other instances draw too.
     let (visible, locked) = (std::mem::replace(&mut art.visible, true), std::mem::replace(&mut art.locked, false));
-    let (art, size, center) = normalize(art)?;
+    let (art, size, center) = if holds_repeat(&art) { normalize_evenly(art)? } else { normalize(art)? };
     let base = source.name.as_deref().map(str::trim).filter(|name| !name.is_empty()).unwrap_or("New Symbol");
-    let name = d.unique_symbol_name(base);
+    let name = symbols.unique(base);
     store_symbol(d, &art, &name, size);
     if let Some(stored) = d.symbols.last() {
         work.mark_samples(&stored.art);
@@ -157,8 +158,44 @@ fn symbol_source(d: &mut Document, source: &Arc<Node>, work: &mut RepeatExpansio
     let xf = place_xf(center, size, SymbolRegistration::CENTER);
     let mut instance = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: name.clone(), xf });
     (instance.visible, instance.locked) = (visible, locked);
-    symbols.push(name);
+    symbols.made.push(name);
     Ok(Arc::new(instance))
+}
+
+/// The names of the new symbols, given as [`Document::unique_symbol_name`] gives them, without
+/// looking at every symbol for each number.
+struct SymbolNames {
+    made: Vec<String>,
+    taken: HashSet<String>,
+    /// The next number to try after each name that was taken.
+    next: HashMap<String, usize>,
+}
+
+impl SymbolNames {
+    fn new(d: &Document) -> Self {
+        Self { made: vec![], taken: d.symbols.iter().map(|s| s.name.clone()).collect(), next: HashMap::new() }
+    }
+
+    /// `base`, or the first free "`base` N" (N from 2) when a symbol already has that name.
+    fn unique(&mut self, base: &str) -> String {
+        let mut name = base.to_string();
+        if self.taken.contains(&name) {
+            let next = self.next.entry(name.clone()).or_insert(2);
+            while self.taken.contains(&name) {
+                name = format!("{base} {next}");
+                *next += 1;
+            }
+        }
+        self.taken.insert(name.clone());
+        name
+    }
+}
+
+/// Whether `n` is or holds a Repeat, the art of opacity masks included.
+fn holds_repeat(n: &Node) -> bool {
+    let mut found = false;
+    walk_with_masks(n, &mut |n| found |= matches!(n.kind, NodeKind::Repeat(_)));
+    found
 }
 
 fn is_instance(n: &Node) -> bool {
