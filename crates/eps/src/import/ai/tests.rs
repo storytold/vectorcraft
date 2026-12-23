@@ -4024,42 +4024,16 @@ fn an_image_on_hidden_lines_keeps_its_ink_and_color_space() {
 
 /// An image with hex samples on `%_` lines is the copy of a styled object, as one with binary
 /// samples there is: with a style the file doesn't define, the object's drawn look stands for it
-/// alone. So it does for an image past the hard limits, which gets no box beside the look.
+/// alone.
 #[test]
 fn an_image_with_hex_samples_on_hidden_lines_does_not_come_in_beside_its_look() {
-    // GUARDS: the image, or its box, came in as a second, visible object.
+    // GUARDS: the image came in as a second, visible object.
     let look = format!("0 Ae\nu\n{RED}{}f\nU\n", rect_path(0.0, 0.0, 10.0, 10.0));
-    let styled = |size| {
-        let copy = raster7("() 1 XG\n/DeviceRGB XN\n", "[ 1 0 0 1 20 20 ]", size, "XI", "%FF0000\n");
-        stream(&layer(&format!("{look}{}1 (Gone style) XW\n", on_hidden_lines(&format!("{copy}N\n")))))
-    };
-    let r = read(styled((1, 1)).as_bytes()).unwrap();
+    let copy = raster7("() 1 XG\n/DeviceRGB XN\n", "[ 1 0 0 1 20 20 ]", (1, 1), "XI", "%FF0000\n");
+    let r = read_ok(&layer(&format!("{look}{}1 (Gone style) XW\n", on_hidden_lines(&format!("{copy}N\n")))));
     let a = art(&r.doc);
     assert_eq!(a.len(), 1, "{a:#?}");
     assert!(matches!(a[0].kind, NodeKind::Group { .. }), "the drawn look: {:?}", a[0].kind);
-
-    let data = styled((4, 4));
-    let r = with_image_limits(20, 15, 512 << 20, || read_over_page(data.as_bytes(), false, NameEncoding::default()).unwrap());
-    let a = art(&r.doc);
-    assert_eq!(a.len(), 1, "{a:#?}");
-    assert!(matches!(a[0].kind, NodeKind::Group { .. }), "the drawn look: {:?}", a[0].kind);
-    assert!(r.unread.is_empty() && r.hidden_unread.contains("very large images"), "{:?} {:?}", r.unread, r.hidden_unread);
-}
-
-/// A group with a style that is read takes its drawn look's place, so an image past the hard limits
-/// in it leaves the group unread: the page's art stands for the group, the image with it.
-#[test]
-fn a_styled_group_with_an_image_past_the_limits_is_left_to_the_page() {
-    let square = format!("{RED}{}f\n", rect_path(0.0, 0.0, 10.0, 10.0));
-    let raster = raster7("() 1 XG\n/DeviceRGB XN\n", "[ 1 0 0 1 20 20 ]", (4, 4), "XI", "%FF0000\n");
-    let own = on_hidden_lines(&format!("u\n{square}{raster}N\nU\n"));
-    let styles = styles_and_list(&[shadow_style("Shadow")], &["Shadow"]);
-    let data = stream(&format!("{styles}{}", layer(&format!("0 Ae\nu\n{square}U\n{own}1 (Shadow) XW\n"))));
-    let r = with_image_limits(20, 15, 512 << 20, || read_over_page(data.as_bytes(), false, NameEncoding::default()).unwrap());
-    let a = art(&r.doc);
-    let [group] = a.as_slice() else { panic!("{a:#?}") };
-    assert_eq!(group.appearance.effects.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["stylize.dropShadow"]);
-    assert_eq!(r.unread, [(group.id, vec!["very large images".to_string()])]);
 }
 
 /// A Separation image reduced to fit the limits keeps its ink, and its alpha channel becomes its

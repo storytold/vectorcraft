@@ -955,9 +955,7 @@ impl<'a> Reader<'a> {
 
     /// An image of `w` × `h` pixels past the hard limits, which matrix `m` maps into art space: a
     /// box for the page's art to replace ([`Reader::unread_box`]), or, without page art, left out
-    /// with a note. One on `%_` lines directly in a layer is the copy of a styled object, whose drawn
-    /// look stays: it gets no box beside that look. One in a container there leaves the container
-    /// unread, since the container can take its look's place.
+    /// with a note.
     fn too_large_image(&mut self, m: &[f64], w: u64, h: u64) -> Result<(), String> {
         if !self.page_art {
             self.image_left_out(IMAGE_TOO_LARGE);
@@ -969,8 +967,7 @@ impl<'a> Reader<'a> {
         };
         let xf = self.space() * Affine::new([*a, *b, *c, *d, *tx, *ty]) * FLIP;
         let bounds = xf.transform_rect_bbox(Rect::new(0.0, 0.0, w as f64, h as f64));
-        let copy = self.image_hidden && self.top_object().is_none();
-        self.unread_box(LARGE_IMAGES, bounds, copy).map(|_| ())
+        self.unread_box(LARGE_IMAGES, bounds, false).map(|_| ())
     }
 
     /// Add the image `blob` (`w` × `h` pixels), which the matrix `m` maps into art space, with
