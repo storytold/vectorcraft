@@ -2445,7 +2445,9 @@ global or spot swatch follow its colour and name, as one undo step, in the art, 
 designs, pattern tiles, graphic styles and the art of brushes). A replacement colour, gradient or pattern given as
 `paint` (`{color}`, `{gradient}`, `{swatch}` or `{pattern: name}`) is stored as `swatch.new` stores it;
 `swatch.delete {names, unlink?}` deletes
-swatches and colour groups in one undo step (art using a deleted global swatch keeps its colour, unlinked).
+swatches and colour groups in one undo step (art using a deleted global swatch keeps its colour, unlinked). When an
+opened file has several swatches of one name, art is linked to the first: it stays linked when a color group that is
+deleted, edited (`swatch.editGroup`) or recolored (`recolor.apply`) holds only a later one.
 `swatch.new {color?, mode?, spot?, global?, group?, paint?}` saves a colour (into a colour group with `group`), gradient
 or pattern (a gradient swatch keeps the gradient's aspect, with or without `start` and `end`, and holds no link to
 the swatch its gradient came from, and a pattern swatch holds the pattern untransformed). It takes the paint from its
@@ -5742,7 +5744,9 @@ through `$`:
   it was when the script started, the swatches of a selected color group included, in the order `swatches` lists them.
   A selected swatch the script renames is still listed, and one it deletes is not, also after `app.undo()` brings it
   back. The swatch the panel only lights for the current paint is not selected. The array is empty when nothing is
-  selected, for a document that was not the active one when the script started, and in a run without a window.
+  selected, for a document that was not the active one when the script started, and in a run without a window. A
+  `Swatch` object finds its swatch by name. When several swatches of an opened file have one name, selecting any of
+  them, or a color group that holds one, gives the first of that name in the order of `swatches`.
   None and Registration cannot change or be removed,
   and `removeAll()` keeps them; the Default Graphic Style cannot be renamed or removed, and
   `graphicStyles.removeAll()` keeps it. A color group takes solid
