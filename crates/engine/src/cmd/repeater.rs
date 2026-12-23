@@ -224,7 +224,7 @@ fn validate_template_sources(spec: &RepeatSpec, doc: &Document, cmd: &str) -> Re
 /// Check the Template Repeaters that hold the `edited` ones in `staged`, the document `doc` after
 /// the edit: each one that had a source to place in `doc` still has one. [`layouts_valid`] checks
 /// that every Repeater around the edited ones lays out.
-fn validate_containing(doc: &Document, staged: &Document, edited: &[NodeId], cmd: &str) -> Result<()> {
+pub(crate) fn validate_containing(doc: &Document, staged: &Document, edited: &[NodeId], cmd: &str) -> Result<()> {
     let mut seen = HashSet::new();
     for id in edited.iter().flat_map(|id| staged.ancestry(*id).unwrap_or_default()) {
         if !seen.insert(id) {
@@ -1196,6 +1196,15 @@ fn grid_of(s: &Session, id: NodeId) -> Option<RepeaterGrid> {
     match &s.active()?.doc.node(id)?.kind {
         NodeKind::Repeat(RepeatSpec { kind: RepeatKind::Repeater(g), .. }) => Some(g.as_ref().clone()),
         _ => None,
+    }
+}
+
+/// Save the outline that the effects of the boundary of `spec` give it now, as
+/// [`refresh_backdrops`] does after an edit. A transform moves the saved outline with the boundary.
+pub(crate) fn rebuild_boundary_outline(spec: &mut RepeatSpec) {
+    let outline = spec.boundary().and_then(|boundary| boundary_distortion(boundary));
+    if let RepeatKind::Repeater(grid) = &mut spec.kind {
+        grid.boundary_distortion = outline;
     }
 }
 

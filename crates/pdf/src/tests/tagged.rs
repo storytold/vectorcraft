@@ -388,9 +388,9 @@ fn a_stroked_type_clip_with_an_empty_fill_has_one_paragraph() {
 
 #[test]
 fn type_in_knockout_masks_does_not_add_paragraphs() {
+    // Its opacity does not define its knockout shape, so the type below it is drawn through a mask.
     let mut upper = type_at(60.0, "Upper");
     upper.opacity = 0.5;
-    upper.knockout_shape = true;
     let mut group = Node::group(NodeId(0), vec![Arc::new(type_at(60.0, "Lower")), Arc::new(upper)]);
     group.knockout = vectorcraft_doc::Knockout::On;
     let pdf = tagged(&doc(vec![group]), json!({"advanced": {"outlineText": true}}));

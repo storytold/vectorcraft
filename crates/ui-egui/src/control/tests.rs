@@ -610,6 +610,29 @@ fn deferred_pointer_reply_uses_the_gesture_document_after_file_new() {
     assert_eq!(result["result"]["tool"], "rectangle");
 }
 
+#[test]
+fn preferences_keep_their_draft_when_a_field_is_refused() {
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+    crate::prefs_dialog::open(&mut app, Some("General"));
+    let before = crate::prefs_dialog::fields(&app).unwrap();
+    let tips = before["showToolTips"].as_bool().unwrap();
+    for (field, error) in [("unknownPreference", "unknown preference"), ("invertTextSelection", "cannot invert")] {
+        let reply = input_request(
+            &mut app,
+            "ui.dialog.set",
+            json!({"dialog": "preferences", "fields": [
+                {"field": "showToolTips", "value": !tips},
+                {"field": "__category", "value": "Type"},
+                {"field": "__search", "value": "text"},
+                {"field": field, "value": true}
+            ]}),
+        );
+        assert_eq!(reply["ok"], false, "{reply}");
+        assert!(reply["error"].as_str().unwrap().contains(error), "{reply}");
+        assert_eq!(crate::prefs_dialog::fields(&app).unwrap(), before);
+    }
+}
+
 /// `ui.dialog.set {fields, action}` confirms or cancels the dialog it set the fields in, within the
 /// same request. A bad `action` or a refused field sets nothing and leaves the dialog open.
 #[test]
