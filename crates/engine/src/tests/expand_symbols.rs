@@ -315,10 +315,11 @@ fn a_mapped_graphic_in_an_envelope_in_a_clipping_path_keeps_its_art() {
     assert!(paths.0 > 0 && paths.1 > paths.0, "the graphic's art stays: {paths:?}");
 }
 
-/// An envelope that is not in a clipping path draws the art of an instance that is the clipping path
-/// of a clip group in it, so Expand gives that art and its Stroke option counts the strokes in it.
+/// An instance that is the clipping path of a clip group in an envelope adds nothing to the region
+/// there either, so the clipped art stays hidden after Expand, and the Stroke option does not count
+/// the strokes in the instance's art.
 #[test]
-fn an_instance_that_clips_inside_an_envelope_expands() {
+fn an_instance_that_clips_inside_an_envelope_stays_an_instance() {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
     stroked_square(&mut s);
@@ -340,11 +341,42 @@ fn an_instance_that_clips_inside_an_envelope_expands() {
     assert!(is_instance(&s, clipping));
     s.select(|_, sel| sel.set([envelope])).unwrap();
     let info = s.execute("object.expand.info", &json!({})).unwrap();
-    assert_eq!(info["stroke"], json!(true), "{info}");
+    assert_eq!(info["stroke"], json!(false), "{info}");
+    let before = s.doc().unwrap().doc.clone();
+    let drawn = vectorcraft_render::effects::expand_live_deep(Some(&before), before.node(envelope).unwrap());
+    assert_eq!(instances_under(&drawn), 1, "the canvas leaves the instance out of the region");
     s.execute("object.expand", &json!({"fill": false, "stroke": false})).unwrap();
     let expanded = s.doc().unwrap().doc.node(envelope).unwrap();
     assert!(matches!(expanded.kind, NodeKind::Group { .. }));
-    assert_eq!(instances_under(expanded), 0);
+    assert_eq!(instances_under(expanded), 1);
+}
+
+/// An envelope that is the clipping path of a clip group in another envelope keeps its instance too.
+#[test]
+fn an_instance_in_a_clipping_envelope_in_an_envelope_stays_an_instance() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    stroked_square(&mut s);
+    let ring = NodeId(s.execute("symbol.new", &json!({"name": "Ring"})).unwrap()["id"].as_u64().unwrap());
+    s.select(|_, sel| sel.set([ring])).unwrap();
+    let inner = NodeId(s.execute("object.envelope.makeWithWarp", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.edit("Clip", |d, sel| {
+        let layer = d.layers[0].id;
+        let clipping = d.remove(inner)?;
+        let art = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Default::default());
+        let mut group = Node::group(d.alloc_id(), vec![clipping, art.into()]);
+        group.set_clips(true);
+        let id = d.insert(Some(layer), 0, group)?;
+        sel.set([id]);
+        Ok(())
+    })
+    .unwrap();
+    s.execute("object.envelope.makeWithWarp", &json!({})).unwrap();
+    s.select(|_, sel| sel.set([inner])).unwrap();
+    s.execute("object.envelope.expand", &json!({})).unwrap();
+    let expanded = s.doc().unwrap().doc.node(inner).unwrap();
+    assert!(matches!(expanded.kind, NodeKind::Group { .. }));
+    assert_eq!(instances_under(expanded), 1);
 }
 
 /// An instance of a dynamic symbol keeps its own appearance changes when Object › Expand turns it

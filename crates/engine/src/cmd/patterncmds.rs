@@ -1651,7 +1651,7 @@ mod expansion_tests {
     }
 
     /// The clipping path of a clip group among the copies keeps its sampled instance, and the art it
-    /// clips does not. An envelope draws the art of both.
+    /// clips does not, also in an envelope. In an envelope that is a clipping path both stay.
     #[test]
     fn a_sampled_instance_that_clips_among_the_copies_stays_linked() {
         let mut doc = Document::new(100.0, 100.0);
@@ -1684,7 +1684,7 @@ mod expansion_tests {
         }
         let stays = |group: &Node| [0, 1].map(|i| matches!(group.children().unwrap()[i].kind, NodeKind::SymbolInstance { .. }));
         assert_eq!(stays(&group), [true, false]);
-        assert_eq!(stays(&envelope.children().unwrap()[0]), [false, false]);
+        assert_eq!(stays(&envelope.children().unwrap()[0]), [true, false]);
 
         let envelope_id = clipping_envelope.id;
         let art = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());

@@ -741,14 +741,12 @@ pub(crate) fn expandable_instances(d: &Document, roots: &[NodeId]) -> Vec<NodeId
 
 /// An instance that is a clipping path or in one adds nothing to the clipping region
 /// ([`Node::clip_shapes`]). The art that a clip group in a clipping path clips is not in the
-/// clipping path. Every instance in an envelope that is a clipping path or in one adds nothing.
-/// Any other envelope draws the art of all its instances, so once expansion enters it, every
-/// instance contributes art. The outermost envelope decides.
+/// clipping path, except in an envelope, which bends everything in a clipping path as part of the
+/// region ([`vectorcraft_doc::live::Hooks::clipping`]).
 #[derive(Clone, Copy, Default)]
 pub(crate) struct InstanceClip {
     pub(crate) adds_nothing: bool,
     in_envelope: bool,
-    above: Option<bool>,
 }
 
 impl InstanceClip {
@@ -759,11 +757,7 @@ impl InstanceClip {
         let Some((&layer, rest)) = path.split_first() else { return clip };
         let Some(mut n) = d.layers.get(layer) else { return clip };
         for &index in rest {
-            if matches!(n.kind, NodeKind::Envelope { .. }) && clip.above.is_none() {
-                clip.above = Some(clip.adds_nothing);
-                clip.in_envelope = clip.adds_nothing;
-            }
-            clip = clip.clip_child(n, index);
+            clip = clip.child(n, index);
             let Some(child) = n.children().and_then(|children| children.get(index)) else { return Self::default() };
             n = child;
         }
@@ -772,17 +766,13 @@ impl InstanceClip {
 
     /// The place of child `index` of `n`, which is at this place.
     pub(crate) fn child(self, n: &Node, index: usize) -> Self {
-        if self.in_envelope {
-            return self;
-        }
         if matches!(n.kind, NodeKind::Envelope { .. }) {
-            return Self { in_envelope: true, adds_nothing: self.above.unwrap_or(self.adds_nothing), ..self };
+            Self { in_envelope: true, ..self }
+        } else if n.clips() {
+            Self { adds_nothing: index == 0 || (self.in_envelope && self.adds_nothing), ..self }
+        } else {
+            self
         }
-        self.clip_child(n, index)
-    }
-
-    fn clip_child(self, n: &Node, index: usize) -> Self {
-        if !self.in_envelope && n.clips() { Self { adds_nothing: index == 0, ..self } } else { self }
     }
 }
 
