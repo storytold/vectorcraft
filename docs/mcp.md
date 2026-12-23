@@ -22388,6 +22388,11 @@ access ([plugins.md](plugins.md#javascript-filters)). `plugin.run {id, params, i
 When `ids` is omitted, an API 7 filter uses its declared `inputScope`. The `activeLayer` and `document` scopes can include
 unselected artwork. Pass explicit `ids` to limit the run to specific objects.
 With `params` present and `ids` omitted, set `useSelection: true` to run on the current selection.
+A parameter of type `file` (API level 8, permission `files.read`) takes only `[]`: a person chooses the files in the
+plug-in's dialog, so `plugin.run` and plug-in commands sent here read none. In the dialog that `plugin.dialog {id}` opens,
+`ui.dialog.set` clears such a field with `[]` and refuses any other value, and a confirm or injected input can neither
+choose files nor press OK while a field that is shown has files ([plug-ins](plugins.md#chosen-files-api-level-8)).
+`plugin.capabilities {}` gives each host import's lowest API level as `minApi`.
 Older saved steps without target IDs and saved steps with `ids: null` use the current selection. A newly recorded broad run keeps its scope.
 Every scope excludes artwork on locked artboards. A selection run, including one with explicit IDs, can include newly drawn artwork
 while it remains selected on a locked artboard. The default scope is the selection. A run is one
@@ -22608,7 +22613,7 @@ returning `{background: true, status}`, and `ui.installPlugin` returns `{pending
 bytes that no worker has checked yet ([plug-ins](plugins.md#the-web-build)). With a desktop app connected, `plugin.applyLastFilter {}` (Object › Plug-ins › Apply
 Last Filter) runs the object filter whose `plugin.run` last succeeded in the app's session again on the selection, with
 the same parameters and without a dialog, and returns `plugin.run`'s result, or `{background: true, status}` for a
-filter that runs in the background. `plugin.lastFilter {}` (Last Filter…) opens its dialog with those parameters
+filter that runs in the background. For a filter with a `file` parameter it opens the dialog, as `plugin.lastFilter` does, and returns `null`. `plugin.lastFilter {}` (Last Filter…) opens its dialog with those parameters
 and filters the current selection. Switching to a different document closes the dialog. Both return an error with no document open, before a filter ran and once that filter was removed, installed
 again (the same module too) or no longer takes the parameters as they are; `plugin.dialog {id}` opens a filter's dialog with the
 parameters it last ran with. Switching documents closes a layer- or document-scoped filter dialog. A filter a script ran, a plug-in's own commands and live effects don't change what they run or the parameters `plugin.dialog` opens with. A plug-in that
