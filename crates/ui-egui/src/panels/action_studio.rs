@@ -563,7 +563,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     if notice_display.is_none() {
         app.ui.action_studio_ui.played_notice = None;
     }
-    let active = app.session.active().expect("checked above");
+    let Some(active) = app.session.active() else { return };
     let recording_paused = active.action_studio.recording_paused;
     let group_links: Vec<(u64, Vec<u64>)> = active
         .action_studio

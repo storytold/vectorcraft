@@ -850,13 +850,11 @@ impl Session {
                 && params.get("ids").is_none_or(Value::is_null)
                 && params.get("anchors").and_then(Value::as_bool) != Some(true)
                 && let Some([rx, ry]) = rotate_rel
-                && (rx.abs() > 1e-9 || ry.abs() > 1e-9)
                 && let Some(obj) = recorded_params.as_object_mut()
             {
                 obj.insert("originRel".to_string(), serde_json::json!([rx, ry]));
             } else if id == "command.batch"
                 && let Some([rx, ry]) = rotate_rel
-                && (rx.abs() > 1e-9 || ry.abs() > 1e-9)
                 && let Some(steps) = recorded_params.get_mut("commands").and_then(Value::as_array_mut)
             {
                 // Committed preview batches keep the pivot on the single transform step they ran.
@@ -884,6 +882,7 @@ impl Session {
                     {
                         obj.insert("originRel".to_string(), serde_json::json!([rx, ry]));
                     } else if matches!(cmd.as_str(), "object.rotate" | "object.scale" | "object.reflect" | "object.shear")
+                        && (rx.abs() > 1e-9 || ry.abs() > 1e-9)
                         && let Some(obj) = step.get_mut("params").and_then(Value::as_object_mut)
                         && obj.remove("origin").is_some()
                     {
@@ -911,7 +910,11 @@ impl Session {
                 return None;
             }
             let (prev_cmd, prev_params) = self.journal.get(prev_slot)?;
-            if prev_cmd != rec_id || !Self::same_object_keys(prev_params, &recorded_params) {
+            if prev_cmd != rec_id
+                || !Self::same_object_keys(prev_params, &recorded_params)
+                || prev_params.get("id") != recorded_params.get("id")
+                || prev_params.get("ids") != recorded_params.get("ids")
+            {
                 return None;
             }
             if rec_id == "effect.setParams"

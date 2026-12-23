@@ -910,7 +910,6 @@ fn run_steps(
                 && step_params.get("ids").is_none_or(Value::is_null)
                 && step_params.get("anchors").and_then(Value::as_bool) != Some(true)
                 && let Some([rx, ry]) = rotate_rel
-                && (rx.abs() > 1e-9 || ry.abs() > 1e-9)
                 && let Some(obj) = live_step.get_mut("params").and_then(Value::as_object_mut)
             {
                 obj.insert("originRel".into(), json!([rx, ry]));

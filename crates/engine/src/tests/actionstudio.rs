@@ -641,6 +641,42 @@ fn played_corner_scale_keeps_second_objects_fixed_corner_in_place() {
 }
 
 #[test]
+fn played_center_scale_matrix_keeps_second_objects_center_in_place() {
+    let mut s = session_with_doc();
+    // 40x20 rect centered at (30, 30).
+    let first = s.execute("shape.rectangle", &json!({ "x": 10, "y": 20, "width": 40, "height": 20 })).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({ "ids": [first] })).unwrap();
+    let xf =
+        craft_geom::Affine::translate((30.0, 30.0)) * craft_geom::Affine::scale_non_uniform(2.0, 1.5) * craft_geom::Affine::translate((-30.0, -30.0));
+    let m = xf.as_coeffs();
+    s.execute("object.transform", &json!({ "matrix": [m[0], m[1], m[2], m[3], m[4], m[5]] })).unwrap();
+    let xf_id = entry_id(&mut s, "object.transform");
+    let steps = s.execute("actionStudio.steps", &json!({ "id": xf_id })).unwrap();
+    assert_eq!(steps["steps"][0]["params"]["originRel"], json!([0.0, 0.0]), "records [0, 0] originRel for center transform: {steps}");
+
+    // Play on a 60x40 rect centered at (530, 520): its center must stay at (530, 520).
+    let second = s.execute("shape.rectangle", &json!({ "x": 500, "y": 500, "width": 60, "height": 40 })).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({ "ids": [second] })).unwrap();
+    s.execute("actionStudio.play", &json!({ "id": xf_id })).unwrap();
+    let after = s.doc().unwrap().doc.bounds_of(&[NodeId(second)], false).unwrap();
+    assert!((after.center().x - 530.0).abs() < 1e-6 && (after.center().y - 520.0).abs() < 1e-6, "center stayed at (530, 520): {after:?}");
+    assert!((after.width() - 120.0).abs() < 1e-6 && (after.height() - 60.0).abs() < 1e-6, "{after:?}");
+}
+
+#[test]
+fn undo_scope_does_not_coalesce_edits_to_different_objects() {
+    let mut s = session_with_doc();
+    let a = s.execute("shape.rectangle", &json!({ "x": 10, "y": 10, "width": 20, "height": 20 })).unwrap()["id"].as_u64().unwrap();
+    let b = s.execute("shape.rectangle", &json!({ "x": 50, "y": 10, "width": 20, "height": 20 })).unwrap()["id"].as_u64().unwrap();
+    let before = commands(&mut s).len();
+    let scope = s.begin_undo_scope().unwrap();
+    s.execute("object.setProps", &json!({ "ids": [a], "opacity": 50.0 })).unwrap();
+    s.execute("object.setProps", &json!({ "ids": [b], "opacity": 20.0 })).unwrap();
+    s.end_undo_scope(scope, false);
+    assert_eq!(commands(&mut s).len(), before + 2, "edits to different ids stay separate entries");
+}
+
+#[test]
 fn played_object_command_strips_recorded_selection_ids() {
     let mut s = session_with_doc();
     let first = s.execute("shape.rectangle", &json!({ "x": 10.5, "y": 10.5, "width": 20, "height": 20 })).unwrap()["id"].as_u64().unwrap();
