@@ -17,6 +17,7 @@
 //! The panel also shows in pop-ups ([`Place::Popup`]), which keep their own Hide Options and Show
 //! Recent Colors. The mode and the RGB units are the same in every place.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
@@ -37,6 +38,7 @@ use egui::Ui;
 use serde_json::{Map, Value, json};
 use vectorcraft_color::cms;
 use vectorcraft_color::{Color, GradientPaint, Paint};
+use vectorcraft_doc::inks::shown_gradient_paint;
 
 use super::{Live, active_paint, color_json, proxy_events, try_live_run};
 use crate::VectorcraftApp;
@@ -137,32 +139,6 @@ impl ColorModel for WorkingRgb {
     }
 }
 
-pub(crate) struct DocumentRgb(pub Arc<cms::Cms>);
-
-impl ColorModel for DocumentRgb {
-    fn id(&self) -> &'static str {
-        WorkingRgb.id()
-    }
-    fn name(&self) -> &'static str {
-        WorkingRgb.name()
-    }
-    fn channels(&self) -> &[Channel] {
-        static RGB: RgbModel = RgbModel;
-        RGB.channels()
-    }
-    fn from_srgb(&self, c: Srgba) -> ModelValues {
-        let rgb = self.0.srgb_to_rgb([c.r, c.g, c.b]);
-        ModelValues::new("rgb", &rgb.map(|value| (value * 255.0).clamp(0.0, 255.0)))
-    }
-    fn to_srgb(&self, v: &[f32; MAX_CHANNELS]) -> Srgba {
-        let [r, g, b] = self.0.display_rgb(&Color::rgb(v[0] / 255.0, v[1] / 255.0, v[2] / 255.0));
-        Srgba::rgb(r, g, b)
-    }
-    fn default_on(&self) -> DefaultOn {
-        WorkingRgb.default_on()
-    }
-}
-
 /// The colour's values in its own model (working RGB 0 to 255, CMYK %, K %, Lab L*a*b*), which the
 /// framework's rows show and edit.
 pub fn model_values(c: &Color) -> ModelValues {
@@ -236,16 +212,19 @@ pub(crate) fn gamut(_app: &VectorcraftApp) -> Gamut<'static> {
 
 /// [`gamut`] for a painter without the app.
 fn active_gamut() -> Gamut<'static> {
-    Gamut::new(|c: Srgba| {
-        let cms = cms::active();
-        // The panel tests display sRGB: the same color in the working RGB space.
-        let color = crate::screen_color::sampled(&cms, [c.r, c.g, c.b]);
-        if !cms.out_of_gamut(&color) {
-            return c;
-        }
-        let [r, g, b] = cms.convert(&color, cms::Model::Cmyk, cms.settings().intent).to_rgb();
-        Srgba::new(r, g, b, c.a)
-    })
+    Gamut::new(active_printable)
+}
+
+/// `c`, or its reproduction in the active CMYK space when it is out of that gamut.
+pub(crate) fn active_printable(c: Srgba) -> Srgba {
+    let cms = cms::active();
+    // The panel tests display sRGB: the same color in the working RGB space.
+    let color = crate::screen_color::sampled(&cms, [c.r, c.g, c.b]);
+    if !cms.out_of_gamut(&color) {
+        return c;
+    }
+    let [r, g, b] = cms.convert(&color, cms::Model::Cmyk, cms.settings().intent).to_rgb();
+    Srgba::new(r, g, b, c.a)
 }
 
 /// The printable test of [`gamut`] in the CMYK space of `inks` instead of the active one, for a
@@ -358,13 +337,15 @@ fn map_to_gamut(c: Color) -> Color {
     Color::lab(lab.l, lab.a, lab.b)
 }
 
-/// A gradient shown in a CMYK document's colour indicators: each stop and freeform point shows
-/// the nearest CMYK reproduction, while the stored gradient keeps its colours.
+/// A gradient as the active document's colour indicators show it: two spot inks side by side print
+/// over each other ([`shown_gradient_paint`]), and in a CMYK document each stop and freeform point
+/// shows the nearest CMYK reproduction. The stored gradient keeps its colours.
 pub(crate) fn indicator_gradient(app: &VectorcraftApp, gradient: &GradientPaint) -> GradientPaint {
-    printable_gradient(cmyk_document(app), gradient)
+    let shown = app.session.active().map_or(Cow::Borrowed(gradient), |st| shown_gradient_paint(&st.doc, gradient));
+    printable_gradient(cmyk_document(app), &shown)
 }
 
-/// [`indicator_gradient`] for a painter without the app, with `cmyk` as [`printable_color`] takes it.
+/// [`indicator_gradient`]'s CMYK reproduction for a painter without the app, with `cmyk` as [`printable_color`] takes it.
 fn printable_gradient(cmyk: bool, gradient: &GradientPaint) -> GradientPaint {
     let mut gradient = gradient.clone();
     for stop in &mut gradient.gradient.stops {
@@ -379,13 +360,16 @@ fn printable_gradient(cmyk: bool, gradient: &GradientPaint) -> GradientPaint {
 }
 
 /// The paint a Fill/Stroke colour indicator shows in `app`'s document: a solid RGB colour in a
-/// CMYK document shows its nearest CMYK reproduction, gradients map each stop or point, and the
-/// stored paint stays as it is.
+/// CMYK document shows its nearest CMYK reproduction, a gradient shows as [`indicator_gradient`]
+/// gives it, and the stored paint stays as it is.
 pub(crate) fn indicator_paint(app: &VectorcraftApp, paint: &Paint) -> Paint {
-    printable_paint(cmyk_document(app), paint)
+    match paint {
+        Paint::Gradient(gradient) => Paint::Gradient(Box::new(indicator_gradient(app, gradient))),
+        _ => printable_paint(cmyk_document(app), paint),
+    }
 }
 
-/// [`indicator_paint`] for a painter without the app, with `cmyk` as [`printable_color`] takes it.
+/// [`indicator_paint`]'s CMYK reproduction for a painter without the app, with `cmyk` as [`printable_color`] takes it.
 pub(crate) fn printable_paint(cmyk: bool, paint: &Paint) -> Paint {
     match paint {
         Paint::Solid { color, .. } => Paint::solid(printable_color(cmyk, *color)),

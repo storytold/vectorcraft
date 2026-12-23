@@ -185,6 +185,49 @@ fn raw_other_endpoint_wins_before_snapped_active_first_endpoint() {
     assert!(pen.pointer(&cx, &PointerEvent::new(PointerKind::Up, raw.x, raw.y)).is_empty());
 }
 
+/// A press too far from an open path to pick it, but within the snapping tolerance of its end, lands
+/// on the end: with nothing drawn yet the Pen goes on from it, and a path being drawn joins the
+/// other there. With Smart Guides and Snap to Point off, the press places an anchor where it is.
+#[test]
+fn a_press_smart_guides_land_on_another_paths_end_continues_or_joins_it() {
+    let end = Point::new(300.0, 400.0);
+    let line = |a: Point, b: Point| craft_geom::PathData::single(craft_geom::SubPath::polyline(&[a, b], false));
+    let (mut d, id, drawn) = drawing(craft_geom::SubPath::polyline(&[Point::new(10.0, 300.0), Point::new(60.0, 340.0)], false));
+    let other = d.alloc_id();
+    d.insert(
+        Some(d.layers[0].id),
+        2,
+        vectorcraft_doc::Node::path(other, line(end, Point::new(380.0, 340.0)), vectorcraft_doc::Appearance::default_art()),
+    )
+    .unwrap();
+    // 1 pt along the path from its end and 3.75 pt to the side of it.
+    let raw = end + Vec2::new(0.8, -0.6) + Vec2::new(-0.6, -0.8) * 3.75;
+    let none = Selection::default();
+    let p = paint();
+    let c = cx(&d, &none, &p);
+    assert!(open_end_at(&c, raw, c.tol(5.0).max(c.point_tol()), None).is_none(), "the press itself picks no path");
+    assert_eq!(DrawSnap::default().press(&c, raw, &[], None), end, "it snaps to the end, not to the path 1 pt along it");
+
+    let press = |cx: &ToolContext| PenTool::default().pointer(cx, &PointerEvent::new(PointerKind::Down, raw.x, raw.y));
+    let off = |cx| ToolContext { smart_guides: false, snap_to_point: false, ..cx };
+    assert_eq!(
+        press(&c),
+        vec![
+            Action::Exec("select.set".into(), json!({"ids": [other.0]})),
+            Action::Exec("path.reverse".into(), json!({"ids": [other.0], "subpath": 0}))
+        ]
+    );
+    let new = json!({"anchors": [{"x": raw.x, "y": raw.y}]});
+    assert_eq!(press(&off(c)), vec![Action::Begin("Pen".into()), Action::Preview("path.create".into(), new)]);
+
+    let press = |cx: &ToolContext| PenTool { drawing: true, ..PenTool::default() }.pointer(cx, &PointerEvent::new(PointerKind::Down, raw.x, raw.y));
+    let c = cx(&d, &drawn, &p);
+    let join = json!({"ids": [id.0, other.0], "ends": ["last", "first"], "subpaths": [0, 0]});
+    assert_eq!(press(&c), vec![Action::Exec("path.join".into(), join)]);
+    let next = json!({"id": id.0, "x": raw.x, "y": raw.y, "subpath": 0});
+    assert_eq!(press(&off(c)), vec![Action::Begin("Pen".into()), Action::Preview("path.appendAnchor".into(), next)]);
+}
+
 #[test]
 fn first_click_creates_path() {
     let (d, _) = doc_with_rect();

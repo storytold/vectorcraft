@@ -4,11 +4,10 @@ use std::sync::Arc;
 
 use craft_geom::Point;
 use serde_json::{Value, json};
-use vectorcraft_engine::cmd::rasterfx::with_png_export_warnings;
+use vectorcraft_engine::cmd::rasterfx::{png_export_render_options, with_png_export_warnings};
 use vectorcraft_engine::file_access::{self, AutomationRoots};
 use vectorcraft_engine::{Session, UiRequest, ViewInfo};
 use vectorcraft_render::Renderer;
-use vectorcraft_render::encode::{RasterExportOptions, RasterFormat};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind, TOOL_GROUPS, ToolKey};
 
 use crate::backend::Backend;
@@ -49,7 +48,11 @@ const HOST_COMMANDS: &[(&str, &str, &str)] = &[
         "Export for Screens…",
         "{folder?, zip?, artboards? | range? | fullDocument? | assets?, includeBleed?, includeArtboardFill?, subfolders?, preset?, formats?, settings?, prefix?} = document.exportForScreens (no folder → the files, or one zip, as dataBase64)",
     ),
-    ("tool.select", "Select Tool", "{tool} e.g. selection, directSelection, pen, rectangle, ellipse, polygon, star, lineSegment"),
+    (
+        "tool.select",
+        "Select Tool",
+        "{tool} e.g. selection, directSelection, pen, rectangle, ellipse, polygon, star, lineSegment, or an installed tool plug-in's `tool` in plugin.list",
+    ),
     (
         "tool.selectLastSelection",
         "Select Last Selection Tool",
@@ -395,11 +398,12 @@ impl Headless {
         vectorcraft_render::raster_size(r, scale)?;
         // Rendered with the options of a PNG export on white, so its pixels are the exported file's.
         // `traceViews: true` draws Image Trace objects as their View shows them, as the canvas does.
-        let mut opts = RasterExportOptions { background: Some([255; 3]), ..Default::default() }.render_options(RasterFormat::Png);
+        let mut opts = png_export_render_options(&self.session, [255; 3]);
         opts.trace_views = trace_views;
-        // Linked images and placed documents are drawn from their files, as a PNG export draws them.
+        // Linked images and placed documents are drawn from their files, the artboard's background
+        // color behind the art, and no symbol or opacity mask editing layer, as in a PNG export.
         let renderer = &mut self.renderer;
-        let (img, warnings) = with_png_export_warnings(&doc, r, |full| renderer.render_region_with(full, r, scale, &opts));
+        let (img, warnings) = with_png_export_warnings(&doc, idx, |full| renderer.render_region_with(full, r, scale, &opts));
         // A cancelled render stops drawing: the picture is not whole and is not written.
         vectorcraft_engine::cancel::check().map_err(|e| e.to_string())?;
         let png = img.to_png()?;
@@ -489,10 +493,7 @@ impl Headless {
             "document.node" => self.exec("document.node", p),
             "document.json" => self.exec("document.json", &json!({})),
             "ui.tool.select" => self.select_tool(p),
-            "ui.tool.list" => {
-                let groups: Vec<_> = TOOL_GROUPS.iter().chain(vectorcraft_tools::addons::GROUPS).copied().collect();
-                Ok(serde_json::to_value(groups).unwrap_or_default())
-            }
+            "ui.tool.list" => Ok(serde_json::to_value(vectorcraft_tools::catalog::groups()).unwrap_or_default()),
             "ui.pointer" => self.pointer(p),
             "ui.key" => self.key(p),
             "ui.render" | "ui.screenshot" => self.render(p),

@@ -416,30 +416,36 @@ fn encode_document_inner(doc: &Document, p: &Value, saving: bool) -> Result<Enco
     // a page on the first artboard because no art shows has that artboard's color.
     let fills = pages.iter().filter_map(|(b, ..)| *b).chain(blank.then_some(0));
     let filled = super::export::with_artboard_fills(doc, p, fills).map_err(|e| bad(C, e))?;
-    let doc = &*filled;
+    // The page is drawn without template sublayers; the editing data keeps them.
+    let art = filled.without_template_sublayers();
+    let doc = &*art;
     let regions: Vec<Rect> = pages.iter().map(|(_, region, _)| *region).collect();
     let expanded = expand_transparent_tile_images(doc, &set.flatten)?;
     let source = expanded.as_ref().unwrap_or(doc);
     let transparent = source.layers.iter().any(|l| set.flatten.shows_transparency(source, l))
         || placed_art_shows_transparency(source, &set.flatten)
         || symbol_art_shows_transparency(source, &set.flatten);
+    let trim_regions = if pages.iter().any(|(b, _, _)| b.is_some()) { regions.as_slice() } else { &[] };
+    // The EPS pages write the objects within 1 pt of their area when the art is not cropped.
+    let shown: Vec<_> = if trim_regions.is_empty() || !vectorcraft_render::effects::stroke::trims_inner_lobes() {
+        regions.iter().map(|r| r.inflate(1.0, 1.0)).collect()
+    } else {
+        regions.clone()
+    };
     // The flattener prepares the raster effects of all the art; the band warning covers the art
     // over the pages.
     let (flat, band) = super::export::with_band_warning_over(
         source,
         source,
-        &regions,
+        &shown,
         super::export::HiddenArtwork::Omitted,
         || flatten_expanded_noting_in(source, &set.flatten, &regions),
         |_| transparent.then_some(set.flatten.line_art_ppi.min(set.flatten.gradient_ppi)),
-        |art| {
-            let _ = flatten_expanded_noting_in(art, &set.flatten, &regions);
-        },
+        |art| flatten_expanded_noting_in(art, &set.flatten, &regions).ok().and_then(|(flat, _)| flat),
     );
     let (flat, flat_notes) = flat?;
     // Raster fringes can reach the page. Level 2 also writes otherwise clear pixels as paper.
-    let drawn =
-        super::export::trim_export_source(flat.as_ref().unwrap_or(source), if pages.iter().any(|(b, _, _)| b.is_some()) { &regions } else { &[] });
+    let drawn = super::export::trim_export_source(flat.as_ref().unwrap_or(source), trim_regions);
     let mut enc = Encoded { warnings, joiner: Some("_"), ..Encoded::default() };
     if transparent && (flat.is_some() || expanded.is_some()) {
         enc.warnings.push("transparency is flattened into opaque art and images (EPS has none): see the flattener preset".into());
@@ -457,7 +463,7 @@ fn encode_document_inner(doc: &Document, p: &Value, saving: bool) -> Result<Enco
     for (board, region, origin) in pages {
         let editable = if set.editable {
             let options = vectorcraft_eps::AiEditingOptions { title: doc.info_title().to_owned(), created: doc.metadata.created.or(created) };
-            let (editing, warnings) = vectorcraft_eps::eps_editing_data(&doc.without_edit_modes(), &options, region).map_err(|e| bad(C, e))?;
+            let (editing, warnings) = vectorcraft_eps::eps_editing_data(&filled.without_edit_modes(), &options, region).map_err(|e| bad(C, e))?;
             for w in warnings {
                 if !enc.warnings.contains(&w) {
                     enc.warnings.push(w);

@@ -22,6 +22,15 @@ pub(super) fn clear_contour(g: &vectorcraft_color::GradientPaint, opacity: f32) 
     opacity <= 0.0 || g.has_only_transparent_stops()
 }
 
+/// Whether pattern `def`, placed by `at` and drawn under `depth` other patterns, is written as a
+/// PDF tiling pattern. One nested deeper than [`MAX_PATTERN_DEPTH`], with a period or placement
+/// beyond [`super::exporter::MAX_COORD`], or with a placement that flattens the tiles, is written
+/// as its tile instances.
+pub(super) fn writes_tiling(def: &vectorcraft_doc::PatternDef, at: Affine, depth: u32) -> bool {
+    let (pw, ph) = def.period();
+    depth < MAX_PATTERN_DEPTH && in_range(&[pw, ph]) && in_range(&at.as_coeffs()) && at.determinant().abs() > 1e-12
+}
+
 /// The average of the display colors of `g`'s stops, as an RGB color in the working RGB space.
 fn average_color(g: &vectorcraft_color::Gradient) -> Color {
     let n = g.stops.len().max(1) as f32;
@@ -57,18 +66,22 @@ impl Exporter<'_> {
         c
     }
 
-    /// The Separation colour space of spot swatch `name` (its CMYK equivalent is the alternate
-    /// space; a Lab spot colour also gets a Lab one, [`crate::lab_spot`], unless the Spot Colors
-    /// options use CMYK values); `None` when `name` isn't a spot colour.
+    /// The Separation color space of spot swatch `name`. Its alternate is the RGB color of an ink
+    /// with an RGB alternate ([`ColorOut::rgb_alternate`](crate::output::ColorOut::rgb_alternate)),
+    /// else its CMYK equivalent (a Lab spot color also gets a Lab one, [`crate::lab_spot`], unless
+    /// the Spot Colors options use CMYK values); `None` when `name` isn't a spot color.
     fn separation(&mut self, name: &str) -> Option<SeparationSpace> {
         let (ink, full) = self.spot_ink(name)?;
-        let alt = krilla::color::RegularColor::Cmyk(cmyk::Color::new_f32(full[0], full[1], full[2], full[3]));
+        let alt = match self.rgb_spots.iter().find(|(n, _)| *n == ink) {
+            Some(&(_, [r, g, b])) => krilla::color::RegularColor::Rgb(rgb::Color::new(r, g, b)),
+            None => krilla::color::RegularColor::Cmyk(cmyk::Color::new_f32(full[0], full[1], full[2], full[3])),
+        };
         Some(SeparationSpace::new(SeparationColorant::Custom(ink), alt))
     }
 
     /// The ink name of spot swatch `name` ([`Self::colorant_name`]) and its CMYK equivalent at
-    /// 100% (a Lab spot color is noted for [`crate::lab_spot`]); `None` when `name` isn't a spot
-    /// color.
+    /// 100% (a Lab spot color is noted for [`crate::lab_spot`], and one with an RGB alternate for
+    /// [`crate::rgb_spot`]); `None` when `name` isn't a spot color.
     pub(super) fn spot_ink(&mut self, name: &str) -> Option<(String, [f32; 4])> {
         let doc = self.doc;
         let sw = doc.swatch(name).filter(|s| s.spot)?;
@@ -78,6 +91,17 @@ impl Exporter<'_> {
             && !self.lab_spots.iter().any(|(n, _)| *n == ink)
         {
             self.lab_spots.push((ink.clone(), vectorcraft_color::cms::Lab::new(l, a, b)));
+        }
+        // An ink named as a process plate prints on it, and process art uses that name too.
+        let process = vectorcraft_color::cms::PROCESS_PLATES.contains(&ink.as_str());
+        if !process
+            && !self.rgb_spots.iter().any(|(n, _)| *n == ink)
+            && let Some(alternate) = self.out.rgb_alternate(&color, self.intent, doc.color_mode == vectorcraft_doc::ColorMode::Cmyk)
+        {
+            self.rgb_spots.push((ink.clone(), alternate.map(q)));
+            if let Some(note) = self.out.srgb_note.clone() {
+                self.warn(note);
+            }
         }
         Some((ink, self.out.cmyk(&color, self.intent)))
     }
@@ -464,15 +488,14 @@ impl Exporter<'_> {
     /// pattern (ISO 32000-1, 8.7.3.1): one period of the tiling ([`vectorcraft_doc::PatternDef::period`],
     /// what the canvas repeats too) with every tile instance reaching into it, in paint order, so
     /// brick and hex tilings and overlapping tiles repeat as they are; clipped to the period when
-    /// art reaches out of it. `None` for a pattern nested deeper than [`MAX_PATTERN_DEPTH`], a period
-    /// or placement beyond [`MAX_COORD`] or a placement that flattens the tiles.
+    /// art reaches out of it. `None` for a missing pattern, or where [`writes_tiling`] is false.
     pub(super) fn tiling(&mut self, s: &mut Surface, name: &str, at: Affine) -> Option<krilla::paint::Paint> {
         let doc = self.doc;
         let def = doc.pattern(name)?;
-        let (pw, ph) = def.period();
-        if self.pattern_depth >= MAX_PATTERN_DEPTH || !in_range(&[pw, ph]) || !in_range(&at.as_coeffs()) || at.determinant().abs() <= 1e-12 {
+        if !writes_tiling(def, at, self.pattern_depth) {
             return None;
         }
+        let (pw, ph) = def.period();
         let cell = Rect::new(0.0, 0.0, pw, ph);
         let tiles = def.instances_in(Affine::IDENTITY, cell);
         let mut sb = s.stream_builder();
@@ -485,11 +508,13 @@ impl Exporter<'_> {
         // Pattern art is a picture of its own: it takes no part in a knockout group around the object.
         let knockout = std::mem::take(&mut self.knockout);
         let mounted_origin = std::mem::replace(&mut self.mounted_origin, craft_geom::Vec2::ZERO);
+        let tagging = std::mem::take(&mut self.tagging);
         self.pattern_depth += 1;
         for t in &tiles {
             self.node(&mut cs, t, cell, true);
         }
         self.pattern_depth -= 1;
+        self.tagging = tagging;
         self.mounted_origin = mounted_origin;
         self.knockout = knockout;
         if clip.is_some() {
@@ -696,6 +721,7 @@ impl Exporter<'_> {
 
     /// Draw a contour in its path's space, using the first stop when the image cannot be written.
     /// In an opacity mask, a failed image makes the mask art incomplete.
+    #[inline(never)]
     pub(super) fn contour_image(
         &mut self,
         s: &mut Surface,

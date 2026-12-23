@@ -226,18 +226,35 @@ fn append_story_targets(doc: &Document, story: &[NodeId], targets: &mut Vec<Inde
 /// selects the whole story, its locked and hidden frames included. Each paragraph of a threaded
 /// story is listed once, in story order ([`append_story_targets`]).
 fn indent_targets(app: &VectorcraftApp, node: &Node) -> Vec<IndentTarget> {
+    let Some(st) = app.session.active() else { return vec![] };
+    let editing = super::character::text_editing_shown(app).map(|(_, a, b)| (node, a, b));
+    indent_targets_in(app, &st.doc, &st.selection, editing)
+}
+
+/// [`indent_targets`] in the document a command changes ([`super::character::command_text_doc`]), with `editing`, the
+/// Type tool's frame and range in that document.
+fn command_indent_targets(app: &VectorcraftApp, editing: Option<(NodeId, usize, usize)>) -> Vec<IndentTarget> {
+    let Some(st) = app.session.active() else { return vec![] };
+    let doc = super::character::command_text_doc(st);
+    let editing = editing.and_then(|(id, a, b)| Some((doc.node(id)?, a, b)));
+    indent_targets_in(app, doc, &st.selection, editing)
+}
+
+/// [`indent_targets`] in `doc`, for the Type tool's text object and range `editing`, else for the objects of
+/// `selection`.
+fn indent_targets_in(app: &VectorcraftApp, doc: &Document, selection: &Selection, editing: Option<(&Node, usize, usize)>) -> Vec<IndentTarget> {
     let mut targets = Vec::new();
-    if let Some((_, a, b)) = super::character::text_editing_shown(app) {
-        if let (Some(story), Some(st)) = (super::character::text_story(app), app.session.active()) {
-            append_story_targets(&st.doc, &story, &mut targets);
+    if let Some((node, a, b)) = editing {
+        if let Some(story) = super::character::text_story(app) {
+            append_story_targets(doc, &story, &mut targets);
         } else if let NodeKind::Text(text) = &node.kind {
             append_indent_targets(node, text.paragraphs_in(a, b), &mut targets);
         }
-    } else if let Some(st) = app.session.active() {
+    } else {
         // The selected text objects and the text in selected groups, each once.
         let mut frames = Vec::new();
         let mut taken = HashSet::new();
-        for selected in st.selection.objects.iter().filter_map(|id| st.doc.node(*id)) {
+        for selected in selection.objects.iter().filter_map(|id| doc.node(*id)) {
             selected.walk(&mut |child| {
                 if matches!(child.kind, NodeKind::Text(_)) && taken.insert(child.id) {
                     frames.push(child.id);
@@ -249,9 +266,9 @@ fn indent_targets(app: &VectorcraftApp, node: &Node) -> Vec<IndentTarget> {
             if done.contains(&id) {
                 continue;
             }
-            let story = st.doc.story_of(id);
+            let story = doc.story_of(id);
             done.extend(story.iter().copied());
-            append_story_targets(&st.doc, &story, &mut targets);
+            append_story_targets(doc, &story, &mut targets);
         }
     }
     targets
@@ -390,9 +407,6 @@ fn indent_entries(changes: Vec<IndentChange<'_>>, all: bool) -> Vec<Value> {
 fn set_each_indent(app: &mut VectorcraftApp, label: &str, changes: Vec<IndentChange<'_>>) {
     let entries = indent_entries(changes, false);
     if entries.is_empty() {
-        return;
-    }
-    if super::character::text_editing_kept(app).is_err() {
         return;
     }
     let command = json!({"command": "text.setFormat", "params": {"paragraphIndents": entries}});
@@ -851,7 +865,8 @@ pub(crate) fn apply_ruler_edit(
     if before.stops != after.stops {
         apply_ruler_stops(app, node, para, &after.stops, move_all);
     }
-    let targets = indent_targets(app, node);
+    let Ok(editing) = super::character::text_editing_kept(app) else { return };
+    let targets = command_indent_targets(app, editing);
     if after.left_indent == before.left_indent && after.first_line_indent != before.first_line_indent {
         let target = para.left_indent + f64::from(after.first_line_indent);
         set_marker(app, IndentMarker::Upper, target, para, span, &targets, false);
@@ -981,12 +996,26 @@ pub(crate) fn retire_replaced_pick(app: &mut VectorcraftApp) {
 
 /// What the X field's next value moves, with the Type tool's typing kept first. `None` with no text,
 /// or when the typing cannot be kept or the text is absent from the preview's original document.
+/// The field's live run takes a dialog's live preview over and previews on the document without it
+/// ([`super::character::preview_base`]), so the Type tool's range and the paragraphs are read in that
+/// document, as a Character field's gesture reads them.
 fn position_start(app: &mut VectorcraftApp) -> Option<PositionStart> {
     super::character::text_editing_kept(app).ok()?;
+    app.text_preview = true;
+    let start = position_start_in_preview(app);
+    app.text_preview = false;
+    start
+}
+
+/// [`position_start`] after the typing is kept, while `app.text_preview` is set.
+fn position_start_in_preview(app: &mut VectorcraftApp) -> Option<PositionStart> {
+    let editing = super::character::text_editing_kept(app).ok()?;
     let (node, para, span) = current_para(app)?;
+    let (doc, selection) = super::character::preview_base_with_selection(app.session.active()?);
     // A text created only by another interaction's preview cannot be edited from that interaction's base.
-    super::character::preview_base(app)?.node(node.id)?;
-    let targets = indent_targets(app, &node);
+    doc.node(node.id)?;
+    let editing = editing.and_then(|(id, a, b)| Some((doc.node(id)?, a, b)));
+    let targets = indent_targets_in(app, doc, selection, editing);
     let panel = &app.ui.tabs_panel;
     let (stop, marker, align) = (panel.stop_for(shown_stop_target(app, &node), &para.tabs), panel.marker, panel.align);
     let mut aim = json!({});
@@ -1127,7 +1156,11 @@ fn committed_position_pick(app: &VectorcraftApp, edit: &PositionEdit, preview: &
         return None;
     }
     let (doc, selection) = super::character::preview_base_with_selection(state);
-    let (node, text, paragraph) = stop_paragraph_in(doc, selection, super::character::editing_in(app, doc))?;
+    let editing = super::character::editing_in(app, doc);
+    if editing.is_none() && super::character::text_editing_shown(app).is_some() {
+        return None;
+    }
+    let (node, text, paragraph) = stop_paragraph_in(doc, selection, editing)?;
     let stops = &text.para_at(paragraph).tabs;
     let target = stop_target(app, node.id, paragraph);
     let same_paragraph = target.paragraph == edit.shown_target.paragraph && target.history_restores == edit.shown_target.history_restores;

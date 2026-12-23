@@ -754,6 +754,15 @@ fn a_move_grabbed_by_an_anchor_lands_it_on_another_path() {
     assert!(off_line(corner) < 1e-9, "the corner lands at {corner:?}, {} off the line", off_line(corner));
     assert!((corner.x - 430.0).abs() < 0.5, "{corner:?}");
     assert_eq!(label.as_deref(), Some("path"));
+    // Near the middle of a segment, the corner lands on that point. The line's other segment keeps it
+    // off the center of the line's bounds.
+    let mut bent = d.clone();
+    let (l, n) = (bent.layers[0].id, bent.alloc_id());
+    let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&[Point::new(300.0, 480.0), Point::new(400.0, 440.0), b], false));
+    bent.insert(Some(l), 1, vectorcraft_doc::Node::path(n, path, vectorcraft_doc::Appearance::default_art())).unwrap();
+    let (corner, label) = grabbed_and_dragged(&bent, id, true, (201.0, 201.0), (351.5, 461.5));
+    assert!(corner.distance(Point::new(350.0, 460.0)) < 1e-9, "the corner lands at {corner:?}");
+    assert_eq!(label.as_deref(), Some("midpoint"));
     // Grabbed by its fill instead, the pointer stays half a point beside the line.
     let (grip, _) = grabbed_and_dragged(&d, id, true, (150.0, 170.0), (430.0, 335.5));
     assert!(off_line(grip) > 0.4, "the grip lands at {grip:?}");
@@ -858,6 +867,29 @@ fn a_move_held_by_an_edge_on_a_straight_path_still_lines_its_bounds_up_along_it(
     let (edge, label) = pressed_and_dragged(&d, id, (130.0, 100.0), top, (351.0, 300.5), false);
     assert!(edge.distance(Point::new(350.0, 300.0)) < 1e-9, "the edge lands at {edge:?}");
     assert_eq!(label.as_deref(), Some("path"));
+}
+
+/// A selection held by its edge lands that point on the middle of a curve, and on the middle of a
+/// straight segment when its bounds have nothing in line to slide to.
+#[test]
+fn a_move_held_by_an_edge_lands_it_on_the_middle_of_a_segment() {
+    let mut straight = craft_geom::BezPath::new();
+    straight.move_to((280.0, 420.0));
+    straight.line_to((400.0, 380.0));
+    let mut curved = craft_geom::BezPath::new();
+    curved.move_to((280.0, 420.0));
+    curved.curve_to((320.0, 360.0), (360.0, 360.0), (400.0, 420.0));
+    for (name, mut path, middle) in [("straight", straight, Point::new(340.0, 400.0)), ("curved", curved, Point::new(340.0, 375.0))] {
+        path.line_to((480.0, 250.0));
+        let (mut d, id) = doc_with_rect();
+        let (l, n) = (d.layers[0].id, d.alloc_id());
+        let path = craft_geom::PathData::from_bezpath(&path);
+        d.insert(Some(l), 1, vectorcraft_doc::Node::path(n, path, vectorcraft_doc::Appearance::default_art())).unwrap();
+        let bottom = Point::new(150.0, 200.0);
+        let (edge, label) = pressed_and_dragged(&d, id, (150.0, 200.0), bottom, (middle.x + 1.0, middle.y + 1.5), false);
+        assert!(edge.distance(middle) < 1e-4, "{name}: the edge lands at {edge:?}");
+        assert_eq!(label.as_deref(), Some("midpoint"), "{name}");
+    }
 }
 
 /// #8568: near the end of a steep straight path, the bounds of a selection held by its edge line
@@ -1925,6 +1957,33 @@ fn a_move_reaches_ruler_guides_within_the_snapping_tolerance() {
     let off = ToolContext { smart_guides: false, ..cx(&d, &s, &p) };
     assert_eq!(dx(&off, 338.5), 190.0);
     assert_eq!(dx(&off, 337.0), 187.0);
+}
+
+/// With Snap to Slices on, the right edge of a moved, copied or resized selection lands on a user
+/// slice's left edge.
+#[test]
+fn a_selection_snaps_to_slices_with_snap_to_slices_on() {
+    let (mut d, id) = doc_with_rect();
+    let slice = d.alloc_id();
+    d.slices.push(vectorcraft_doc::Slice { id: slice, rect: Rect::new(260.0, 20.0, 290.0, 60.0), options: Default::default() });
+    let mut s = Selection::default();
+    s.add(id);
+    let p = paint();
+    let alt = Mods { alt: true, ..Mods::default() };
+    for on in [false, true] {
+        let c = ToolContext { snap_to_slices: on, ..cx(&d, &s, &p) };
+        // Each takes the edge to x = 257, 3 pt left of the slice.
+        for (name, press, mods, entry, snapped, raw) in
+            [("move", 150.0, Mods::default(), 4, 60.0, 57.0), ("copy", 150.0, alt, 4, 60.0, 57.0), ("resize", 200.0, Mods::default(), 0, 1.6, 1.57)]
+        {
+            let mut t = SelectionTool::default();
+            t.pointer(&c, &ev(PointerKind::Down, press, 150.0));
+            let a = t.pointer(&c, &ev(PointerKind::Drag, press + 57.0, 150.0).with_mods(mods));
+            let Some(Action::Preview(_, v)) = a.last() else { panic!("{name}: {a:?}") };
+            let expected = if on { snapped } else { raw };
+            assert!((v["matrix"][entry].as_f64().unwrap() - expected).abs() < 1e-9, "{name}, {on}: {v}");
+        }
+    }
 }
 
 /// Alt pressed during a move makes a copy, which snaps to the original it leaves behind (as
@@ -4038,6 +4097,30 @@ fn a_double_click_on_a_symbol_instance_edits_its_symbol() {
     assert_eq!(double(&d, Some(l), 450.0, 50.0), vec![Action::Exec("object.exitIsolation".into(), json!({}))]);
 }
 
+/// With Select Blends and Envelopes by Artwork on, a double-click between the keys of a blend acts
+/// on the art underneath, as a press there does.
+#[test]
+fn a_double_click_in_a_blends_gap_acts_on_the_art_underneath() {
+    use vectorcraft_doc::{Appearance, Node, NodeKind, live};
+    let (mut d, rect) = doc_with_rect();
+    let mut key = |x: f64| {
+        let square = craft_geom::shapes::rectangle(Rect::new(x, 140.0, x + 10.0, 160.0));
+        std::sync::Arc::new(Node::path(d.alloc_id(), square, Appearance::default_art()))
+    };
+    let children = vec![key(0.0), key(290.0)];
+    // Its one step is drawn from x = 145 to 155.
+    let spec = live::BlendSpec { spacing: live::BlendSpacing::Steps(1), ..Default::default() };
+    let (l, blend) = (d.layers[0].id, d.alloc_id());
+    d.insert(Some(l), usize::MAX, Node::new(blend, NodeKind::Blend { children, spec: Box::new(spec) })).unwrap();
+    let (s, p) = (Selection::default(), paint());
+    let double = |by_art| {
+        let c = ToolContext { painted_live_art_only: by_art, ..cx(&d, &s, &p) };
+        SelectionTool::default().pointer(&c, &ev(PointerKind::DoubleClick, 120.0, 150.0))
+    };
+    assert_eq!(double(false), vec![], "the blend's bounds take it");
+    assert_eq!(double(true), vec![Action::Exec("object.isolate".into(), json!({"id": rect.0}))]);
+}
+
 #[test]
 fn a_double_click_on_repeated_art_opens_its_style() {
     use std::sync::Arc;
@@ -5155,4 +5238,88 @@ fn select_behind_reaches_the_drawn_bounds_of_an_isolated_turned_blend_key() {
     let c = ToolContext { isolation: Some(key), select_behind: true, behind_armed: true, ..cx(&d, &selected, &paint) };
     assert_eq!(object_behind(&c, at), Some(back), "the drawn stack contains the back path");
     assert!(selects_behind_at(&c, at), "the bounds admission must reach the drawn key, outside its stored bounds");
+}
+
+#[test]
+fn preferred_snap_targets_fall_back_to_grid_after_a_fractional_miss() {
+    let (mut doc, id) = doc_with_rect();
+    doc.grid = vectorcraft_doc::GridPrefs { spacing: 20.0, subdivisions: 1 };
+    let mut selection = Selection::default();
+    selection.add(id);
+    let paint = paint();
+    let c = ToolContext { snap_to_grid: true, smart_guides: false, prefer_snap_targets_over_grid: true, ..cx(&doc, &selection, &paint) };
+    let start = Point::new(150.0, 150.0);
+    let delta = Vec2::new(13.1, 0.0);
+    let mut snap = MoveSnap::new(&c);
+    let (moved, _) = snap.snap(&c, start, delta, false);
+    assert!(moved_by(moved, (20.0, 0.0)), "{moved:?}");
+    let (moved, _) = snap.snap_along(&c, start, delta, false);
+    assert!(moved_by(moved, (20.0, 0.0)), "{moved:?}");
+}
+
+#[test]
+fn preferred_snap_targets_keep_exact_shift_alignment_with_guides_hidden() {
+    let (mut doc, id) = doc_with_rect();
+    doc.grid = vectorcraft_doc::GridPrefs { spacing: 20.0, subdivisions: 1 };
+    let other = doc.alloc_id();
+    let other_path = craft_geom::shapes::rectangle(Rect::new(113.0, 300.0, 213.0, 400.0));
+    doc.insert(Some(doc.layers[0].id), 1, vectorcraft_doc::Node::path(other, other_path, vectorcraft_doc::Appearance::default_art())).unwrap();
+    let mut selection = Selection::default();
+    selection.add(id);
+    let paint = paint();
+    let c = ToolContext {
+        snap_to_grid: true,
+        smart_guides: true,
+        alignment_guides: false,
+        prefer_snap_targets_over_grid: true,
+        ..cx(&doc, &selection, &paint)
+    };
+    let (moved, guides) = MoveSnap::new(&c).snap_along(&c, Point::new(150.0, 150.0), Vec2::new(13.0, 0.0), false);
+    assert_eq!(moved, Vec2::new(13.0, 0.0));
+    assert!(guides.is_empty(), "{guides:?}");
+}
+
+/// A Shift-move with an anchor and a ruler guide in reach goes to the ruler guide, with the grid on
+/// as with it off.
+#[test]
+fn preferred_snap_targets_order_an_anchor_and_a_ruler_guide_as_without_the_grid() {
+    let (mut doc, id) = doc_with_rect();
+    doc.grid = vectorcraft_doc::GridPrefs { spacing: 20.0, subdivisions: 1 };
+    doc.add_ruler_guide(&vectorcraft_doc::Guide::new(true, 166.0));
+    let other = doc.alloc_id();
+    let other_path = craft_geom::shapes::rectangle(Rect::new(163.0, 151.0, 260.0, 300.0));
+    doc.insert(Some(doc.layers[0].id), 1, vectorcraft_doc::Node::path(other, other_path, vectorcraft_doc::Appearance::default_art())).unwrap();
+    let mut selection = Selection::default();
+    selection.add(id);
+    let paint = paint();
+    let c = ToolContext { smart_guides: true, snap_to_point: true, prefer_snap_targets_over_grid: true, ..cx(&doc, &selection, &paint) };
+    for snap_to_grid in [false, true] {
+        let c = ToolContext { snap_to_grid, ..c };
+        let (moved, _) = MoveSnap::new(&c).snap_along(&c, Point::new(150.0, 150.0), Vec2::new(13.2, 0.0), false);
+        assert!(moved_by(moved, (16.0, 0.0)), "grid {snap_to_grid}: {moved:?}");
+    }
+}
+
+/// With Smart Guides off, Snap to Point holds a Shift-move whose grabbed point is exactly on a
+/// ruler guide there, instead of handing it to the grid.
+#[test]
+fn preferred_snap_targets_keep_a_shift_move_exactly_on_a_ruler_guide() {
+    let (mut doc, id) = doc_with_rect();
+    doc.grid = vectorcraft_doc::GridPrefs { spacing: 20.0, subdivisions: 1 };
+    doc.add_ruler_guide(&vectorcraft_doc::Guide::new(true, 163.0));
+    let mut selection = Selection::default();
+    selection.add(id);
+    let paint = paint();
+    let c = ToolContext {
+        snap_to_grid: true,
+        smart_guides: false,
+        snap_to_point: true,
+        prefer_snap_targets_over_grid: true,
+        ..cx(&doc, &selection, &paint)
+    };
+    let start = Point::new(150.0, 150.0);
+    let (moved, _) = MoveSnap::new(&c).snap_along(&c, start, Vec2::new(13.0, 0.0), false);
+    assert!(moved_by(moved, (13.0, 0.0)), "exactly on the guide: {moved:?}");
+    let (moved, _) = MoveSnap::new(&c).snap_along(&c, start, Vec2::new(13.1, 0.0), false);
+    assert!(moved_by(moved, (13.0, 0.0)), "near the guide: {moved:?}");
 }

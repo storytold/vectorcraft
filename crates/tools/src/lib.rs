@@ -38,6 +38,7 @@ pub mod pathtype;
 pub mod pen;
 pub mod pie;
 pub mod place;
+pub mod plugin_tool;
 pub mod printtiling;
 pub mod quickpen;
 pub mod repeat_grid;
@@ -113,8 +114,10 @@ pub enum Overlay {
     Outlines { paths: std::sync::Arc<[BezPath]>, color: [u8; 3], revision: u64 },
     /// A line segment (smart guide, handle line).
     Line { a: Point, b: Point, color: [u8; 3], dashed: bool },
-    /// An insertion caret or its direction tick, drawn in the canvas theme.
-    TextCaret { a: Point, b: Point, dashed: bool },
+    /// An insertion caret or its direction tick, drawn in the canvas theme and blinked by the canvas.
+    /// `at` is the caret's byte offset in the text: carets among overflowing text that is not shown
+    /// share one place and differ only there.
+    TextCaret { a: Point, b: Point, dashed: bool, at: usize },
     /// An anchor square: filled = selected.
     Anchor { p: Point, color: [u8; 3], filled: bool, size: f32 },
     /// A Curvature tool point, drawn as a circle; filled = the last touched point.
@@ -132,8 +135,10 @@ pub enum Overlay {
     /// A Distance Guides measurement: a line from `a` to `b` with a tick across each end, and
     /// `text` (its length) in a pill of `color` on its middle.
     Distance { a: Point, b: Point, text: String, color: [u8; 3] },
-    /// Translucent filled quad (text selection highlight), RGBA.
+    /// Translucent filled quad, RGBA.
     Highlight { quad: [Point; 4], color: [u8; 4] },
+    /// A quad over selected text, highlighted as the preferences ask: tinted, or with the colors under it inverted.
+    TextSelection { quad: [Point; 4] },
     /// A colour chip of fixed screen size (a gradient stop), RGBA; ringed when selected.
     Swatch { p: Point, color: [u8; 4], selected: bool },
     /// A hairline in a translucent colour (perspective gridlines), RGBA.
@@ -494,6 +499,7 @@ pub fn create(id: &str) -> Box<dyn Tool> {
             .or_else(|| objects_on_path::create(other))
             .or_else(|| touchtype::create(other))
             .or_else(|| addons::create(other))
+            .or_else(|| plugin_tool::create(other))
             .unwrap_or_else(|| Box::new(NoopTool(tool_info(other).map(|t| t.id).unwrap_or("selection")))),
     }
 }
@@ -939,11 +945,14 @@ pub(crate) mod testutil {
             paint: p,
             outline: false,
             smart_guides: true,
+            snap_size_reference: None,
+            snap_to_slices: false,
             guides: true,
             guides_visible: true,
             hide_templates: false,
             snap_to_grid: false,
             force_snap_to_grid: true,
+            prefer_snap_targets_over_grid: false,
             show_bbox: true,
             snap_to_pixel: false,
             pixel_snap: crate::PixelSnap::default(),
@@ -965,6 +974,7 @@ pub(crate) mod testutil {
             raster_sample: 1,
             preview_bounds: false,
             scale_strokes: false,
+            scale_symbol_art_strokes: false,
             glyph_bounds: false,
             preview_memo: None,
             unit: Unit::Points,
@@ -976,12 +986,14 @@ pub(crate) mod testutil {
             slices_locked: false,
             auto_add_delete: true,
             select_new_art: true,
+            scissors_cut_width_profile: false,
             select_width_edited_paths: false,
             width_start_arrow: false,
             selection_tolerance: 3.0,
             anchor_size: 3,
             theme_handle_side: DEFAULT_THEME_HANDLE_SIDE,
             path_only: false,
+            painted_live_art_only: false,
             unfilled_interiors: false,
             type_path_only: false,
             double_click_isolate: true,
@@ -1003,6 +1015,8 @@ pub(crate) mod testutil {
             alignment_guides: true,
             anchor_path_labels: true,
             measurement_labels: true,
+            measure_curve_normals: false,
+            measure_curve_normal_divisions: 20,
             transform_tools_guides: true,
             spacing_guides: true,
             drawing_spacing_guides: false,
@@ -1010,6 +1024,7 @@ pub(crate) mod testutil {
             rotation_angle_ticks: false,
             rotation_level_guides: false,
             snap_to_last_location: false,
+            snap_scope: Default::default(),
             snapping_tolerance: 4.0,
             construction_angles: guides::construction_angles(guides::DEFAULT_CONSTRUCTION_ANGLES),
             type_path_angle_ticks: false,

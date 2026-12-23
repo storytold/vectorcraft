@@ -1737,7 +1737,10 @@ pub(super) fn set_item(s: &mut Session, p: &Value) -> Result<Value> {
     check_numbers(p, &["weight", "opacity"], "appearance.setItem")?;
     check_switches(p, &["visible"], "appearance.setItem")?;
     let paint = paint_from(s, p)?;
-    let type_paths = super::typepath::targets(s, p)?;
+    let type_paths = match super::typepath::recorded_targets(s, p, "appearance.setItem")? {
+        Some(ids) => ids,
+        None => super::typepath::targets(s, p)?,
+    };
     let blend = match p.get("blend") {
         None | Some(Value::Null) => None,
         Some(b) => Some(b.as_str().and_then(BlendMode::parse).ok_or_else(|| bad("appearance.setItem", format!("unknown blend mode {b}")))?),
@@ -1747,6 +1750,9 @@ pub(super) fn set_item(s: &mut Session, p: &Value) -> Result<Value> {
         aligned(p, "appearance.setItem")?;
         targets_contents(p)?;
         let rows = super::typepath::rows(s, &type_paths, idx, "appearance.setItem")?;
+        if super::typepath::replayable_frames(s).is_some() {
+            s.note_journal("recordedTypePath", Value::Bool(true));
+        }
         super::typepath::edit(s, &type_paths, "Appearance", |ap, id, bounds| {
             let Some(&idx) = rows.get(&id) else { return Ok(()) };
             if p.get("weight").and_then(Value::as_f64).is_none()

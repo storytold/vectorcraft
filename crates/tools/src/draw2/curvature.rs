@@ -579,7 +579,7 @@ fn open_end(sp: &SubPath, ai: usize) -> bool {
 /// pulls).
 fn hold_targets(snap: &mut DrawSnap, cx: &ToolContext, id: NodeId, si: usize, anchors: &[usize]) {
     let sel = Selection { objects: vec![id], anchors: [(id, anchors.iter().map(|&ai| (si, ai)).collect())].into(), ..Selection::default() };
-    snap.hold(cx, || Targets::for_anchor_drag(cx.doc, &sel));
+    snap.hold(cx, || Targets::for_anchor_drag(cx.snap_art(), &sel));
 }
 
 /// How near a press picks a point.
@@ -709,6 +709,12 @@ impl Tool for CurvatureTool {
     fn busy(&self) -> bool {
         self.drag.is_some()
     }
+    fn hover_ended(&mut self, _cx: &ToolContext) {
+        if self.drag.is_none() {
+            self.hover = None;
+            self.snap.clear();
+        }
+    }
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         let p = ev.pos;
         let active = self.active(cx);
@@ -791,6 +797,7 @@ impl Tool for CurvatureTool {
             }
             PointerKind::Up => {
                 self.snap.clear();
+                self.hover = None;
                 match self.drag.take() {
                     Some((_, _, true)) => vec![Action::Commit],
                     _ => vec![],
