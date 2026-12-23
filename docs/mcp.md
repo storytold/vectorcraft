@@ -62,7 +62,7 @@ With the `AI-MCP` flag, Preferences › AI Integrations shows the switch's state
 Control Port (0: any free port), the two folders and the closed-app choice. Without the flag it shows *Let AI
 agents use this window*, Allow Agent Control and Control Port under a line saying how they let agents in; the folders and the closed-app
 choice keep their saved values (by default the folder above, and opening VectorCraft). The same settings are
-the UI command `prefs.agents {connectAgents?, allowAgentControl?, controlPort?, readRoot?, writeRoot?, whenAppClosed?}`, which agents' own requests and `--control` clients can read but not change: an agent can't grant or keep its own access. Once input injected through
+the UI command `prefs.agents {connectAgents?, allowAgentControl?, controlPort?, readRoot?, writeRoot?, whenAppClosed?}`, which agents' own requests and `--control` clients can read but not change: an agent can't grant or keep its own access. While the connection starts, the answer's `status` has `starting: true` and `port` is null. Once input injected through
 the control channel has reached the open Preferences window, OK and Apply in that window put the agent
 settings back as they were read and save none of them; the person changes them in a Preferences window
 they open again. An OK or Apply sent by a control request is refused when it would change an agent setting,
@@ -10984,7 +10984,8 @@ different padding colors and spread gradients whose runs or stops exceed the out
 A region whose composited colors do not change along the gradient becomes a flat color.
 A region and the image extend up to 1 pt under the opaque regions painted over them, which covers the pixels along
 the edges they share in viewers that antialias. A region stops 0.25 pt inside the outer edge of those over it, and the
-image stops one of its pixels inside when that is more.
+image stops one of its pixels inside when that is more. Where two objects meet inside a pixel of the image, on an
+edge it shares with an opaque region, the pixel holds none of the paper that antialiasing each of them leaves.
 Where nothing is extended, such a viewer can still draw a light line along a shared edge. Nothing is extended under
 regions that overprint or keep alpha, into that margin, or from one line of type under another. With
 `clipComplexRegions: false`, the image is extended only when no path painted over it overprints or keeps alpha. An
@@ -23072,16 +23073,23 @@ opacity mask and object attributes (text wrap included). `object.envelope.expand
 the group, and `object.expand` expands them, except those that Expand Appearance cannot expand, which stay live on the
 group. Both fail and change nothing when an envelope with `distortAppearance` on needs the outline of a stroke
 that is too complex to outline, or when a geometry effect that the distorted content replaces can't be applied in full.
-A placed document inside the envelope becomes its file's art, and so does a document placed in that file. When the
-placed document's file cannot be read, `object.envelope.expand` gives its preview, and `object.expand` fails and changes
-nothing. When only the file of a document placed in it cannot be read, both commands give that document's preview,
-except that `object.expand` fails and changes nothing when it also expands symbol instances in the selection. The
-images, symbols, patterns, swatches, brushes, graph designs and composite fonts that the art uses join the
-document. Where the document has a different one of the same name, the new one gets a free name (`Star 2`), and a color
-linked to a swatch that the document defines differently keeps its color without the link. Both commands fail and change nothing when
-these resources can't join the document, when placed documents in the envelope contain each other or are placed in one
-another more than 8 files deep (`object.expand` counts from the files inside the placed one), or when more than 256
-nested placed documents need to be read.
+A placed document inside the envelope becomes its file's art. When the file cannot be read, `object.envelope.expand`
+gives its saved preview, or no art when there is no readable one, and `object.expand` fails and changes nothing. A file
+placed inside the placed one becomes its art
+too. When that file cannot be read, both commands give its saved preview if there is a readable one, but `object.expand`
+can fail instead, changing nothing, when it also expands symbol instances. The images, symbols, patterns, swatches,
+brushes, graph designs and composite fonts that the art uses join the document. Where the document has a different
+image, symbol, pattern, brush, graph design or composite font of the same name, the new one gets a free name
+(`Star 2`). A swatch that the document defines differently is not copied, and a color linked to it keeps its color
+without the link. The spot swatch of an embedded image's plate is the exception: the plate and the colors linked to that
+swatch use a swatch with a numbered name, which is added when the document has no matching one. Both commands fail and
+change nothing when these resources can't join the document, when placed documents in the envelope contain each other or
+are placed in one another more than 8 files deep, or when more than 256 nested placed documents need to be read.
+`object.expand` replaces the placed documents directly in the envelope first, and when it also expands symbol instances,
+then those that are in the envelope after that. It counts the 8 files from the ones placed directly in the art that
+replaces them, and those files do not count toward the 256. Transform effects that stay live on the art have the move of
+the placed art in their `moveH` and `moveV`. A move over 10,000,000 pt on either axis is shortened to that limit in the
+same direction, and with `random` on the effect takes new random shares of these values.
 Type inside an envelope distorts as its glyph outlines, run by run in each run's paint, on the canvas and in every
 export (SVG, PDF, EPS, EMF/WMF, DXF).
 An envelope maps type from the bounds of its glyph outlines, underlines and strikethroughs instead of its laid-out

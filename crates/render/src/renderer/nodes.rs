@@ -1600,6 +1600,9 @@ impl Renderer {
             }
         }
         elements(f, children, &mut |c| {
+            // The pieces of a mesh-warped image reach past their triangles, so no seams show.
+            let widened = self.widened_piece(f, c);
+            let c = widened.as_ref().unwrap_or(c);
             if self.skipped(f, c) {
                 return;
             }
