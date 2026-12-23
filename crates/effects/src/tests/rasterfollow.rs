@@ -8,8 +8,8 @@ use serde_json::{Value, json};
 use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::repeater::BackdropMode;
 use vectorcraft_doc::{
-    Appearance, BlendEase, BlendEaseType, BlendOrientation, BlendSpacing, BlendSpec, Document, Effect, Node, NodeId, NodeKind, PatternDef,
-    RepeatKind, RepeatSpec, StrokeLayer, Symbol,
+    Appearance, AppearanceItem, BlendEase, BlendEaseType, BlendOrientation, BlendSpacing, BlendSpec, Document, Effect, FillLayer, Node, NodeId,
+    NodeKind, PatternDef, RepeatKind, RepeatSpec, StrokeLayer, Symbol,
 };
 
 use crate::geometry::{Budget, MAX_EFFECT_LINES, apply_geometry_carrying_within};
@@ -1520,6 +1520,47 @@ fn the_evaluated_art_of_a_shaper_group_draws_every_member() {
     assert_eq!(shaper_leftovers(&art, 270), 0);
     let want = [Rect::new(0.0, 0.0, 175.0, 50.0), Rect::new(0.0, 0.0, 25.0, 50.0), Rect::new(50.0, 0.0, 75.0, 50.0)];
     assert_eq!(copy_bounds(&art), want, "the fill, then the two faces");
+}
+
+/// `evaluate_container_rows` makes hidden paths of a hidden fill even when the group or Shaper group
+/// has no visible fill or stroke: with no effect, a moving Transform effect, and one whose copies
+/// carry a shadow. The Shaper group's hidden fill covers its original shapes too. `evaluate_container`
+/// leaves the hidden fill out.
+#[test]
+fn a_groups_only_fill_makes_hidden_paths_when_it_is_hidden() {
+    /// How many paths with a hidden fill `art` holds, and their bounds together.
+    fn hidden_in(art: &Node) -> (usize, Option<Rect>) {
+        let (mut count, mut bounds) = (0, None);
+        art.walk(&mut |c| {
+            if matches!(c.kind, NodeKind::Path { .. }) && c.appearance.items.iter().any(|i| !i.visible()) {
+                count += 1;
+                bounds = craft_geom::union_opt(bounds, c.geometric_bounds());
+            }
+        });
+        (count, bounds)
+    }
+    let moved = || transform(json!({"moveH": 100}));
+    let copied = || vec![shadow(10.0, 0.0, 4.0), transform(json!({"moveH": 100, "copies": 1}))];
+    // The effects, how many times the hidden paths are made, and how far their left and right ends
+    // lie right of those of the group's shapes.
+    let cases = [("no effect", vec![], 1, 0.0, 0.0), ("moved", vec![moved()], 1, 100.0, 100.0), ("copied", copied(), 2, 0.0, 100.0)];
+    for (what, effects, copies, left, right) in cases {
+        // One square 50 pt across; two faces and two original shapes, 175 pt across together.
+        for (kind, mut g, paths, width) in
+            [("group", group(410, vec![square(411, vec![])], effects.clone()), 1, 50.0), ("Shaper group", shaper(420, effects.clone()), 4, 175.0)]
+        {
+            let mut fill = FillLayer::new(Paint::solid(Color::rgb(0.0, 0.0, 1.0)));
+            fill.visible = false;
+            g.appearance.items = vec![AppearanceItem::Fill(fill)];
+            let art = crate::evaluate_container_rows(None, &g, crate::paints_when_shown);
+            let (count, bounds) = art.as_ref().map(hidden_in).unwrap_or_default();
+            assert_eq!(count, paths * copies, "{kind}, {what}");
+            let want = Rect::new(left, 0.0, width + right, 50.0);
+            assert!(rects_close(bounds.as_slice(), &[want]), "{kind}, {what}: {bounds:?}");
+            let drawn = crate::evaluate_container(None, &g);
+            assert_eq!(drawn.as_ref().map(hidden_in).unwrap_or_default().0, 0, "{kind}, {what}: only visible rows");
+        }
+    }
 }
 
 /// The copies of a Shaper group with a fill of its own are placed about the faces, with a shadow
