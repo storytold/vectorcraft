@@ -2761,6 +2761,10 @@ impl<'a> SymbolScan<'a> {
                 }
             }
         }
+        // A Repeater does not paint its boundary.
+        if let NodeKind::Repeat(r) = &n.kind {
+            return r.repeated().iter().any(|c| self.draws_transparent_symbol(c));
+        }
         let NodeKind::SymbolInstance { symbol: name, xf } = &n.kind else {
             return n.children().into_iter().flatten().enumerate().any(|(i, c)| self.draws_transparent_symbol_at(c, i == 0 && n.clips()));
         };
