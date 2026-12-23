@@ -799,7 +799,7 @@ impl Session {
         st.imported_from = old.imported_from.clone();
         st.import_losses = old.import_losses.clone();
         st.view = old.view.clone();
-        st.new_type_attrs.clone_from(old.interaction.as_ref().map_or(&old.new_type_attrs, |it| &it.new_type_attrs));
+        st.new_type_attrs.clone_from(old.chosen_new_type_attrs());
         st.layers_open = old.layers_open.clone();
         let old = std::mem::replace(&mut self.docs[index], st);
         if let Some(stash) = &mut self.batch_stash {

@@ -84,7 +84,7 @@ impl Session {
                 isolation,
                 isolation_changes,
                 transform_again,
-                new_type_attrs: st.new_type_attrs.clone(),
+                new_type_attrs: st.chosen_new_type_attrs().clone(),
             });
         }
     }
@@ -122,7 +122,7 @@ impl Session {
                     isolation,
                     isolation_changes,
                     transform_again,
-                    new_type_attrs: st.new_type_attrs.clone(),
+                    new_type_attrs: st.chosen_new_type_attrs().clone(),
                 });
             }
         }
@@ -506,7 +506,7 @@ impl Session {
         let isolation = st.isolation;
         let isolation_changes = st.isolation_changes;
         let symbol_edit_return = st.history.symbol_edit_return.clone();
-        let new_type_attrs = st.new_type_attrs.clone();
+        let new_type_attrs = st.chosen_new_type_attrs().clone();
         let transform_again = RepeatBaseline::capture(st);
         let group_transform_again = st.undo_group.as_ref().map(|g| g.transform_again.clone());
         let step_selections = match &st.undo_group {
@@ -686,16 +686,39 @@ impl Session {
         }
     }
 
-    /// Puts back the character settings for new type `attrs` in document `uid` and removes the entries
-    /// that only chose others, batches included, from its undo group's part of the journal, from entry
-    /// `from` on.
+    /// Puts back the character settings for new type `attrs` in document `uid`, ends an open preview of
+    /// others, and removes the entries and batch steps that chose others from its undo group's part of
+    /// the journal, from entry `from` on.
     fn restore_new_type_attrs(&mut self, uid: u64, from: usize, attrs: &Arc<serde_json::Map<String, Value>>) {
-        let Some(st) = self.document_mut(uid) else { return };
+        let Some(st) = self.docs.iter_mut().find(|d| d.uid == uid) else { return };
+        // A preview over a step of the group, or with commands run in it, is left to the group's cancel
+        // or its own.
+        let stepped = st.undo_group.as_ref().is_some_and(|g| g.has_undo_step(&st.history));
+        let alone = |it: &crate::Interaction| it.previews_new_type() && it.preview_commands.is_empty() && Arc::ptr_eq(&it.doc, &st.doc);
+        if !stepped && st.interaction.as_ref().is_some_and(alone) {
+            st.discard_interaction();
+        }
         st.new_type_attrs.clone_from(attrs);
-        let entries = st.undo_group.as_ref().map(|g| g.journal.clone()).unwrap_or_default();
-        let chose = |n: usize| n >= from && self.journal.get(n).is_some_and(|(id, p)| cmd::newtype::only_chooses(id, p));
-        let entries = entries.into_iter().filter(|&(n, _)| chose(n)).collect();
-        self.remove_undo_group_journal(entries, &[], None);
+        // The next preview and a cancel start from the interaction's own.
+        if let Some(it) = &mut st.interaction {
+            it.new_type_attrs.clone_from(attrs);
+        }
+        let Some(g) = &st.undo_group else { return };
+        let (mut entries, mut steps) = (vec![], vec![]);
+        for &(n, index) in g.journal.iter().filter(|&&(n, _)| n >= from) {
+            let Some((id, params)) = self.journal.get(n) else { continue };
+            let chose = cmd::newtype::choosing_steps(id, params);
+            // The steps of a batch that a kept preview made are not noted: they are all the group's.
+            let own: Vec<_> = match g.steps.iter().find(|(e, _)| *e == n) {
+                Some((_, own)) => own.iter().copied().filter(|(i, _)| chose.contains(i)).collect(),
+                None => chose.into_iter().map(|i| (i, BatchUndoStep::Command(None))).collect(),
+            };
+            if id == cmd::newtype::ID || !own.is_empty() {
+                entries.push((n, index));
+                steps.push((n, own));
+            }
+        }
+        self.remove_undo_group_journal(entries, &steps, None);
     }
 
     /// [`Session::end_undo_scope`] for a scope that joined the open undo group: `joined` is its

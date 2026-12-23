@@ -15561,8 +15561,8 @@ Guides off, this drag leaves a 70 × 50 and a 90 × 50 copy and the 110 × 70 re
   search field focused; each replies `{field: "kerning" | "tracking" | "fontName"}`. With no type selected the
   fields set new type (`text.newTypeStyle`); without a document the panel shows and the command fails. Type › Size › Other… runs `type.highlightFontSize` (`{}`, no
   default key), which gives the Character panel's Font Size field the keyboard focus the same way (blank when the
-  selected sizes differ; the size typed and Enter apply through `text.setStyle {size}` as one undo step) and replies
-  `{field: "fontSize"}`; the menu item is dimmed without a document.
+  selected sizes differ; the size typed and Enter apply through `text.setStyle {size}` as one undo step, or with no type
+  selected through `text.newTypeStyle {size}` without an undo step) and replies `{field: "fontSize"}`; the menu item is dimmed without a document.
   The UI command `type.underline` (Cmd+Shift+U,
   in remote mode `press_key {key: "U", mods: {cmd: true, shift: true}}` or `invoke_menu`) does what the Character
   panel's Underline button does: it underlines the Type tool's selected text or the selected type objects, or removes
@@ -21726,18 +21726,20 @@ Type tools make next: point type, area type and type on a path
 ([Line and character spacing](https://helpx.adobe.com/illustrator/using/line-character-spacing.html)). They do so through
 `text.newTypeStyle {reset?, …}`, which takes the character settings of `text.setRangeStyle` (`font`, `style`, `size`,
 `leading`, `tracking`, `kerning`, `baselineShift`, `hScale`, `vScale`, `rotation`, `features`, `featureChanges`,
-`language` and the others). A setting left out stays as chosen. `reset: true` first goes back to
-`[Normal Character Style]`. With no setting given, the command changes nothing and returns the settings chosen. `id`,
+`language` and the others). A setting left out stays as chosen, except that a new font or style clears
+`fontAxes`. While an object of a symbol instance's art is selected, the controls set nothing. `reset: true` first goes
+back to `[Normal Character Style]`. With no setting given, the command changes nothing and returns the settings chosen. `id`,
 `start`, `end`, `story`, `keepLineGap`, `fill`, `stroke`, `keepModel`, `strokeWidth`, `strokeOptions`, `kerningBefore` and
 `glyphAlternate` are refused, naming the key.
 
 It returns `{attrs, warning?}`: `attrs` holds the settings that differ from `[Normal Character Style]`, by the names
 `charStyle.new` takes, and `warning` names a font or style that is not available. Each document keeps its own settings
-until it closes. They are not saved and record no undo step.
+until it closes. They are not saved and record no undo step. A plug-in may not call the command.
 
 `text.create` and `text.createInPath` take such an object as `attrs`, checked as `charStyle.new` checks its own; `size`,
 `font`, `style` and `color` win over it. The Type tools fill it with the settings chosen. Without `attrs`, the two
-commands do not use the settings chosen.
+commands do not use the settings chosen: to make such type with a command, pass the `attrs` that `text.newTypeStyle {}`
+returns. The second call below gives its own settings instead.
 
 ```json
 {"name":"run_command","arguments":{"command":"text.newTypeStyle","params":{"font":"Source Sans 3","size":24,"hScale":80,"features":["ordn","frac"]}}}

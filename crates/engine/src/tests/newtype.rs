@@ -242,14 +242,101 @@ fn canceling_an_undo_group_puts_the_settings_back() {
     }
 }
 
-/// File › Revert keeps the settings, as the document stays open.
+/// A cancel takes the choice out of a batch in the journal and keeps the batch's other steps, for an
+/// undo group and for a scope in one.
+#[test]
+fn a_cancel_takes_the_choice_out_of_a_mixed_batch() {
+    for scoped in [false, true] {
+        let mut s = session();
+        run(&mut s, "variable.define", json!({"name": "A", "kind": "text"}));
+        let highlight = json!({"command": "variable.highlight", "params": {"variable": "A"}});
+        run(&mut s, "edit.undoGroup.begin", json!({}));
+        let scope = scoped.then(|| s.begin_undo_scope().unwrap());
+        run(&mut s, "command.batch", json!({"commands": [{"command": ID, "params": {"size": 40}}, highlight.clone()]}));
+        match scope {
+            Some(scope) => s.end_undo_scope(scope, true),
+            None => drop(run(&mut s, "edit.undoGroup.end", json!({"cancel": true}))),
+        }
+        assert_eq!(chosen(&mut s), json!({}), "scoped {scoped}");
+        let batch = s.journal.iter().find(|(id, _)| id == "command.batch").unwrap_or_else(|| panic!("scoped {scoped}: the batch is gone"));
+        let left: Vec<&Value> = batch.1["commands"].as_array().unwrap().iter().map(|c| &c["command"]).collect();
+        assert_eq!(left, ["variable.highlight"], "scoped {scoped}");
+    }
+}
+
+/// A cancel takes the settings that a kept preview and a command run in it chose out of the journal,
+/// where they are one batch.
+#[test]
+fn a_cancel_takes_a_kept_preview_out_of_the_journal() {
+    let mut s = session();
+    run(&mut s, "edit.undoGroup.begin", json!({}));
+    s.begin_interaction("Font").unwrap();
+    s.preview(ID, &json!({"tracking": 50})).unwrap();
+    run(&mut s, ID, json!({"size": 40}));
+    s.commit_interaction().unwrap();
+    run(&mut s, "edit.undoGroup.end", json!({"cancel": true}));
+    assert_eq!(chosen(&mut s), json!({}));
+    assert!(!s.journal.iter().any(|(_, p)| p.to_string().contains(ID)), "{:?}", s.journal);
+    assert!(!s.journal.iter().any(|(id, _)| id == ID), "{:?}", s.journal);
+}
+
+/// Settings chosen while something else is previewed are from before a scope begun after them.
+#[test]
+fn a_canceled_scope_keeps_settings_chosen_before_it_in_a_preview() {
+    let mut s = session();
+    run(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50}));
+    s.begin_interaction("Opacity").unwrap();
+    s.preview("object.setBounds", &json!({"width": 150})).unwrap();
+    run(&mut s, ID, json!({"size": 30}));
+    let scope = s.begin_undo_scope().unwrap();
+    s.end_undo_scope(scope, true);
+    assert_eq!(Value::Object((*s.doc().unwrap().new_type_attrs).clone()), json!({"size": 30.0}));
+}
+
+/// Settings that a canceled scope chose do not come back with an interaction begun in it: not with a
+/// preview of others, not with its cancel, and a preview of settings on show ends.
+#[test]
+fn a_canceled_scope_takes_its_settings_from_an_open_interaction() {
+    let shown = |s: &Session| Value::Object((*s.doc().unwrap().new_type_attrs).clone());
+    for previewed in [false, true] {
+        let mut s = session();
+        run(&mut s, ID, json!({"size": 30}));
+        let scope = s.begin_undo_scope().unwrap();
+        run(&mut s, ID, json!({"size": 40}));
+        s.begin_interaction("Font").unwrap();
+        if previewed {
+            s.preview(ID, &json!({"tracking": 50})).unwrap();
+        }
+        s.end_undo_scope(scope, true);
+        assert_eq!(shown(&s), json!({"size": 30.0}), "previewed {previewed}");
+        assert_eq!(s.in_interaction(), !previewed);
+        if !previewed {
+            s.preview(ID, &json!({"tracking": 50})).unwrap();
+            assert_eq!(shown(&s), json!({"size": 30.0, "tracking": 50.0}));
+            s.cancel_interaction().unwrap();
+            assert_eq!(shown(&s), json!({"size": 30.0}));
+        }
+    }
+}
+
+/// File › Revert keeps the settings, as the document stays open, also those chosen by an earlier step
+/// of its batch.
 #[test]
 fn a_revert_keeps_the_settings() {
+    let dir = vectorcraft_testkit::TempDir::new("new-type-revert");
+    let path = dir.join("revert.vectorcraft").to_string_lossy().into_owned();
     let mut s = session();
+    run(&mut s, "document.save", json!({ "path": path }));
     run(&mut s, ID, json!({"size": 30}));
-    let doc = (*s.doc().unwrap().doc).clone();
-    assert!(s.replace_document(0, doc));
-    assert_eq!(chosen(&mut s), json!({"size": 30.0}));
+    for size in [30.0, 40.0] {
+        run(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50}));
+        if size == 30.0 {
+            run(&mut s, "file.revert", json!({}));
+        } else {
+            run(&mut s, "command.batch", json!({"commands": [{"command": ID, "params": {"size": size}}, {"command": "file.revert"}]}));
+        }
+        assert_eq!(chosen(&mut s), json!({ "size": size }));
+    }
 }
 
 /// A command run while a dialog previews other settings adds to those from before the preview, so

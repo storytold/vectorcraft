@@ -104,11 +104,11 @@ pub(crate) fn only_reads(p: &Value) -> bool {
     p.as_object().is_none_or(|p| p.values().all(Value::is_null))
 }
 
-/// Whether the journal entry `(id, p)` does nothing but choose settings: `text.newTypeStyle`, or a
-/// batch of it alone.
-pub(crate) fn only_chooses(id: &str, p: &Value) -> bool {
-    let steps = || p.get("commands").and_then(Value::as_array).filter(|steps| !steps.is_empty());
-    id == ID || (id == "command.batch" && steps().is_some_and(|steps| steps.iter().all(|step| step.get("command").is_some_and(|c| c == ID))))
+/// The steps of the journal entry `(id, p)`, a batch, that run `text.newTypeStyle`.
+pub(crate) fn choosing_steps(id: &str, p: &Value) -> Vec<usize> {
+    let steps = p.get("commands").and_then(Value::as_array).filter(|_| id == "command.batch");
+    let steps = steps.into_iter().flatten().enumerate();
+    steps.filter(|(_, step)| step.get("command").is_some_and(|c| c == ID)).map(|(i, _)| i).collect()
 }
 
 /// The attributes of `style` that differ from `plain`'s, with the whole face when any of it does.

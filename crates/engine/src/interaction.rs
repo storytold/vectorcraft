@@ -148,6 +148,11 @@ pub struct Interaction {
 pub(crate) type TextPlace = (NodeId, usize, usize);
 
 impl Interaction {
+    /// Whether the preview on show is of character settings for new type.
+    pub(crate) fn previews_new_type(&self) -> bool {
+        self.preview.as_ref().is_some_and(|(id, _)| id == crate::cmd::newtype::ID)
+    }
+
     pub(crate) fn clear_preview_commands(&mut self) {
         self.preview_commands.clear();
         self.screen_exports_written.clear();
