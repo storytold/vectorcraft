@@ -1107,11 +1107,12 @@ impl TypeTool {
     /// The text a press at `p` on a port of selected type loads. The characters come first: the ports
     /// of area type reach into its frame, and those of type on a closed path lie on the path along the
     /// characters. A press on a character there, more than [`PORT_INSIDE_PX`] from the frame's side
-    /// or the path, edits the text (None), and so does one on a character of other type drawn there.
+    /// or the path, edits the text (None), and so does one on a character of other type: the type being
+    /// edited, or the type a click there edits ([`Self::type_under`]).
     fn port_text(&self, cx: &ToolContext, p: Point) -> Option<LoadedText> {
         let text = LoadedText::at_port(cx, p)?;
         let id = text.source();
-        let under = hit_test(cx.doc, p, vectorcraft_doc::hit::HitOptions { tol: 0.0, ..cx.hit_options() }).map(|h| h.leaf);
+        let under = Self::type_under(cx, p).map(|(under, _)| under);
         if [self.editing, under].into_iter().flatten().any(|other| other != id && self.on_character(cx, other, p)) {
             return None;
         }

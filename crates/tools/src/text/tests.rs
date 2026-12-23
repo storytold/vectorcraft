@@ -2219,7 +2219,7 @@ fn a_drag_from_a_port_after_a_click_in_the_text_there_selects() {
 }
 
 /// A character of one frame comes before the port of another selected frame that touches it, whether
-/// or not that text is being edited.
+/// or not that text is being edited, and with Type Object Selection by Path Only on too.
 #[test]
 fn a_press_on_a_character_beside_the_port_of_another_frame_edits_the_text() {
     let (mut d, ids) = area_frames(&["HHH", ""]);
@@ -2228,17 +2228,47 @@ fn a_press_on_a_character_beside_the_port_of_another_frame_edits_the_text() {
     text_mut(&mut d, ids[1]).xf = craft_geom::Affine::translate((90.0, 50.0));
     let (mut sel, p) = (Selection::default(), paint());
     sel.set(ids.clone());
-    let c = cx(&d, &sel, &p);
+    let mut c = cx(&d, &sel, &p);
     let at = Point::new(90.0, 50.0 + PORT_RISE_PX);
     assert_eq!(port_at(&c, at), Some((ids[1], Port::In)));
-    for editing in [false, true] {
+    for (editing, type_path_only) in [(false, false), (false, true), (true, false), (true, true)] {
+        let case = format!("editing {editing}, by path only {type_path_only}");
+        c.type_path_only = type_path_only;
         let mut tool = TypeTool::new("type");
         if editing {
             tool.start_editing(ids[0], 0);
         }
         click(&mut tool, &c, at.x, at.y);
-        assert_eq!(tool.editing, Some(ids[0]), "editing {editing}");
-        assert!(tool.loaded.is_none() && tool.caret > 0, "editing {editing}");
+        assert_eq!(tool.editing, Some(ids[0]), "{case}");
+        assert!(tool.loaded.is_none() && tool.caret > 0, "{case}");
+    }
+}
+
+/// The port of an empty frame in front of another frame's letters takes the press there, as the
+/// letters behind the frame are not what a click edits.
+#[test]
+fn a_press_on_the_port_of_a_frame_in_front_of_other_type_loads_its_text() {
+    let (mut d, ids) = area_frames(&["", "HHH"]);
+    let front = text_mut(&mut d, ids[0]);
+    front.xf = craft_geom::Affine::translate((90.0, 50.0));
+    // Laid out, with no lines: the inside of the frame is blank.
+    front.cached_bounds = Some(Rect::ZERO);
+    let behind = text_mut(&mut d, ids[1]);
+    behind.xf = craft_geom::Affine::translate((50.0, 50.0));
+    behind.runs = vec![TextRun::new("HHH", CharStyle { size: 30.0, ..Default::default() })];
+    let (mut sel, p) = (Selection::default(), paint());
+    sel.set(ids.clone());
+    let mut c = cx(&d, &sel, &p);
+    // Inside the front frame, beside its left side.
+    let at = Point::new(93.0, 50.0 + PORT_RISE_PX);
+    assert_eq!(port_at(&c, at), Some((ids[0], Port::In)));
+    for type_path_only in [false, true] {
+        c.type_path_only = type_path_only;
+        let mut tool = TypeTool::new("type");
+        assert!(tool.on_character(&c, ids[1], at), "the letters behind reach there");
+        click(&mut tool, &c, at.x, at.y);
+        assert_eq!(tool.loaded.map(LoadedText::source), Some(ids[0]), "by path only {type_path_only}");
+        assert_eq!(tool.editing, None, "by path only {type_path_only}");
     }
 }
 
