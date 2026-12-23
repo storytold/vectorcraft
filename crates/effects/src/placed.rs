@@ -562,9 +562,10 @@ fn follow_look(look: &mut Appearance, a: Affine, up: Later) -> Later {
     below
 }
 
-/// Gives the Transform effects in `n`, art of a placed document that joins a document, only the
-/// parameters that the effect's dialog and commands show ([`plain_transform`]), in its opacity masks
-/// too.
+/// Gives the Transform effects in `n`, art of a placed document that joins a document, their moves
+/// and scales in the parameters that the effect's dialog shows ([`plain_transform`]), in its opacity
+/// masks too. An effect in turned or skewed art keeps its [`crate::distort::REFERENCE_MAP`], since the
+/// bounds of the art do not have its reference point.
 pub fn plain_transforms(n: &mut Node) {
     if !holds_placed_transform(n) {
         return;

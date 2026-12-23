@@ -895,7 +895,7 @@ enum Side {
 
 /// The members of a group or layer whose members draw each on their own: no clipping mask, no
 /// effects of its own, no Pathfinder effect and no pieces of a mesh-warped image, which draw past
-/// their own bounds ([`crate::Renderer::widened_piece`]).
+/// their own bounds ([`crate::Renderer::draw_warp_pieces`]).
 fn members(n: &Node) -> Option<&[Arc<Node>]> {
     match &n.kind {
         NodeKind::Layer { children, clip: false, .. } | NodeKind::Group { children, clip: false }
