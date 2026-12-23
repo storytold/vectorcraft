@@ -171,6 +171,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "artboardUpdateWhileDragging",
         "With Fade Region Outside Artboard on, the area outside the artboards stays dark while you drag with the Artboard tool.",
     ),
+    (
+        "rearrangeColumnOrder",
+        "Rearrange All Artboards offers Top to Bottom and Bottom to Top as the Layout Order for Arrange by Column; off, it is disabled there.",
+    ),
     // Type
     (
         "typeSizeIncrement",

@@ -1,8 +1,9 @@
 //! Object → Artboards → Rearrange All Artboards (also the Artboards panel's button and menu, and
 //! the Properties panel's Rearrange All): Layout (a grid by row or by column, one row or one
-//! column), Layout Order (left to right or right to left; for one column, top to bottom or bottom to
-//! top, #14244), Columns (Rows for a grid by column), Spacing and Move Artwork with Artboard, with
-//! the document's artboard count. OK runs `artboard.rearrange` as one undo step (#681).
+//! column), Layout Order (left to right or right to left; for one column disabled, or, with
+//! Preferences › General › Vertical Order for Arrange by Column on, top to bottom or bottom to top,
+//! #14244), Columns (Rows for a grid by column), Spacing and Move Artwork with Artboard, with the
+//! document's artboard count. OK runs `artboard.rearrange` as one undo step (#681).
 //!
 //! Rearrange (the Artboard tool's canvas menu and Contextual Task Bar, and the Artboards panel
 //! menu's Rearrange…) is the same dialog for the selected artboards (field `indices`), with their
@@ -14,8 +15,8 @@
 //! (https://helpx.adobe.com/illustrator/desktop/create-manage-artboards/organize-manage-artboards/rearrange-artboards.html).
 //!
 //! Fields: `layout` (`gridByRow` | `gridByColumn` | `row` | `column`), `order` (`leftToRight` |
-//! `rightToLeft`, or `topToBottom` | `bottomToTop` for `column`), `columns` (the rows of a grid by
-//! column), `spacing` (pt), `moveArtwork` and, for Rearrange, `indices`.
+//! `rightToLeft`, or `topToBottom` | `bottomToTop` for `column` with that preference), `columns` (the
+//! rows of a grid by column), `spacing` (pt), `moveArtwork` and, for Rearrange, `indices`.
 
 use craft::ui::choice::Segmented;
 use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _};
@@ -91,6 +92,9 @@ pub(crate) struct RearrangeValues {
     rtl: bool,
     /// Layout Order of one column is bottom to top.
     bottom_up: bool,
+    /// One column has a Layout Order: Preferences › General › Vertical Order for Arrange by Column
+    /// (`rearrangeColumnOrder`) as the dialog opened.
+    column_order: bool,
     columns: f64,
     spacing: f64,
     move_artwork: bool,
@@ -98,7 +102,15 @@ pub(crate) struct RearrangeValues {
 
 impl Default for RearrangeValues {
     fn default() -> Self {
-        RearrangeValues { layout: ArtboardLayout::GridByRow, rtl: false, bottom_up: false, columns: 2.0, spacing: 20.0, move_artwork: true }
+        RearrangeValues {
+            layout: ArtboardLayout::GridByRow,
+            rtl: false,
+            bottom_up: false,
+            column_order: false,
+            columns: 2.0,
+            spacing: 20.0,
+            move_artwork: true,
+        }
     }
 }
 
@@ -111,9 +123,14 @@ impl RearrangeValues {
         })
     }
 
+    /// Whether Layout Order is a choice: from left or right, one column reads the same either way.
+    fn has_order(&self) -> bool {
+        self.layout != ArtboardLayout::Column || self.column_order
+    }
+
     /// Whether Layout Order runs along a column for `layout`.
     fn is_vertical(&self, layout: ArtboardLayout) -> bool {
-        layout == ArtboardLayout::Column
+        self.column_order && layout == ArtboardLayout::Column
     }
 
     /// The orders Layout Order offers for the layout, the default one first.
@@ -196,7 +213,11 @@ fn open_with(app: &mut VectorcraftApp, indices: Option<Vec<usize>>) -> Result<Va
             indices.into_iter().map(|i| st.doc.artboards.get(i).map(|a| (i, a.id)).ok_or("no such artboard")).collect::<Result<Vec<_>, _>>()
         })
         .transpose()?;
-    let values = RearrangeValues { spacing: app.ui.rearrange_artboards_spacing.as_f64().unwrap_or(20.0), ..RearrangeValues::default() };
+    let values = RearrangeValues {
+        spacing: app.ui.rearrange_artboards_spacing.as_f64().unwrap_or(20.0),
+        column_order: app.session.prefs.rearrange_column_order,
+        ..RearrangeValues::default()
+    };
     let document = (st.uid, st.reverts);
     let lengths = LengthUnits::new(UnitKind::Points, length_kind(app.session.general_unit()), 72.0);
     let lengths = crate::fields::bare_points(lengths, app.session.prefs.numbers_without_units_are_points);
@@ -247,7 +268,11 @@ fn body(ui: &mut egui::Ui, v: &mut RearrangeValues, artboards: usize, selected: 
         let entries: Vec<Entry<ArtboardLayout>> = ArtboardLayout::ALL
             .into_iter()
             .map(|l| {
-                let reversed = matches!(v.order(l), ArtboardOrder::RightToLeft | ArtboardOrder::BottomToTop);
+                // From right to left, one column looks as it does from left to right.
+                let reversed = match v.order(l) {
+                    ArtboardOrder::RightToLeft => l != ArtboardLayout::Column,
+                    order => order == ArtboardOrder::BottomToTop,
+                };
                 let (tip, glyph) = layout_glyph(l, reversed);
                 Entry::new(l, tip).icon(IconSpec::glyph(glyph))
             })
@@ -256,7 +281,7 @@ fn body(ui: &mut egui::Ui, v: &mut RearrangeValues, artboards: usize, selected: 
             v.layout = l;
         }
     });
-    Field::new(tl!("Layout Order:")).id_salt("order").show(ui, |ui, _| {
+    Field::new(tl!("Layout Order:")).id_salt("order").enabled(v.has_order()).show(ui, |ui, _| {
         let entries = v.orders().map(|order| {
             let (tip, glyph) = order_glyph(order);
             Entry::new(order, tip).icon(IconSpec::glyph(glyph))
@@ -352,7 +377,13 @@ impl StackDialog for RearrangeArtboardsDialog {
         match field {
             "layout" => v.layout = value.as_str().and_then(ArtboardLayout::parse).ok_or_else(rejects)?,
             "order" => {
-                let order = value.as_str().and_then(ArtboardOrder::parse).filter(|o| v.orders().contains(o)).ok_or_else(rejects)?;
+                let order = value.as_str().and_then(ArtboardOrder::parse).ok_or_else(rejects)?;
+                if !v.has_order() {
+                    return Err(inactive());
+                }
+                if !v.orders().contains(&order) {
+                    return Err(rejects());
+                }
                 v.set_order(order);
             }
             "columns" => {
@@ -787,6 +818,34 @@ mod tests {
         assert_eq!(starts, [Point::new(500.0, 300.0), Point::new(610.0, 300.0)]);
     }
 
+    /// #14244: Layout Order stays disabled for Arrange by Column until Vertical Order for Arrange by
+    /// Column is on in Preferences, and OK lays the column out from the top.
+    #[test]
+    fn arrange_by_column_has_no_order_until_the_preference_is_on() {
+        use crate::tests::panel_harness::Panel;
+        use craft::ui::contract::Role;
+
+        let mut panel = Panel::new(app(3), crate::tests::picks::dialogs);
+        panel.room(egui::vec2(900.0, 900.0));
+        open_from_menu(&mut panel.app());
+        panel.frame();
+        assert!(panel.enabled_role("Change to Right-to-Left Layout", Role::RADIO_BUTTON));
+        panel.click_role("Arrange by Column", Role::RADIO_BUTTON);
+        assert!(!panel.enabled_role("Change to Right-to-Left Layout", Role::RADIO_BUTTON));
+        for order in ["leftToRight", "topToBottom", "bottomToTop"] {
+            assert!(set(&panel.app(), &[("order", json!(order))]).is_err(), "{order}");
+        }
+        ok(&mut panel.app());
+        assert_eq!(origins(&panel.app()), [(0.0, 0.0), (0.0, 70.0), (0.0, 140.0)]);
+    }
+
+    /// `app` with Vertical Order for Arrange by Column on in Preferences.
+    fn column_order_app(artboards: u32) -> VectorcraftApp {
+        let mut app = app(artboards);
+        app.session.execute("prefs.set", &json!({"key": "rearrangeColumnOrder", "value": true})).unwrap();
+        app
+    }
+
     /// #14244: with Arrange by Column, Layout Order offers Top to Bottom, chosen first, and Bottom to Top,
     /// which puts the first artboard at the bottom. The other layouts keep their own order.
     #[test]
@@ -794,7 +853,7 @@ mod tests {
         use crate::tests::panel_harness::Panel;
         use craft::ui::contract::Role;
 
-        let mut panel = Panel::new(app(3), crate::tests::picks::dialogs);
+        let mut panel = Panel::new(column_order_app(3), crate::tests::picks::dialogs);
         panel.room(egui::vec2(900.0, 900.0));
         open_from_menu(&mut panel.app());
         panel.frame();
@@ -818,7 +877,7 @@ mod tests {
     /// A list of fields with one refused leaves every setting as it was, those the layout does not show included.
     #[test]
     fn refused_fields_leave_the_orders_of_the_other_layouts() {
-        let mut app = app(3);
+        let mut app = column_order_app(3);
         open_from_menu(&mut app);
         let before = fields(&app);
         let edits = [("layout", json!("column")), ("order", json!("bottomToTop")), ("spacing", json!("wide"))].map(|(k, v)| (k.to_string(), v));
@@ -832,7 +891,7 @@ mod tests {
     /// The outlines of a column from bottom to top are where the click then puts the artboards.
     #[test]
     fn the_placement_outline_of_a_column_from_bottom_to_top_is_where_the_artboards_land() {
-        let mut app = app(3);
+        let mut app = column_order_app(3);
         app.session.execute("artboard.setProps", &json!({"index": 1, "height": 80})).unwrap();
         app.select_tool("artboard");
         open_selected(&mut app, &[0, 1, 2]);
