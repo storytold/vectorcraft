@@ -275,10 +275,11 @@ fn state_colors(doc: &Document) -> Arc<vectorcraft_color::cms::Cms> {
     vectorcraft_color::cms::for_document(doc.color_profiles.rgb.as_deref(), doc.color_profiles.cmyk.as_deref())
 }
 
-/// The part of `doc` a bookmark's picture shows: its artboards, or the art where it has none.
+/// The part of `doc` a bookmark's picture shows: its artboards, or where it has none, the art
+/// without the template layers the picture leaves out.
 fn picture_region(doc: &Document) -> DRect {
     let artboards = doc.artboards.iter().map(|a| a.rect).reduce(|a, b| a.union(b));
-    artboards.or_else(|| doc.art_bounds()).unwrap_or(DRect::new(0.0, 0.0, 612.0, 792.0))
+    artboards.or_else(|| doc.art_bounds_without_template_layers()).unwrap_or(DRect::new(0.0, 0.0, 612.0, 792.0))
 }
 
 /// The picture of `doc` with its longest side `side` pixels: the artboards and the art inside
@@ -290,7 +291,8 @@ fn render_state(doc: &Document, side: u32) -> vectorcraft_render::Rendered<Vec<u
     let region = picture_region(doc);
     let scale = f64::from(side) / region.width().max(region.height()).max(f64::EPSILON);
     let options = vectorcraft_render::RenderOptions { skip_templates: true, image_mips: true, trim: true, ..Default::default() };
-    RENDERER.with(|r| r.borrow_mut().render_region_with_words(doc, region, scale, &options))
+    let doc = doc.without_template_sublayers();
+    RENDERER.with(|r| r.borrow_mut().render_region_with_words(&doc, region, scale, &options))
 }
 
 /// The store of the bookmarks' pictures, for every document: each is at most
@@ -1687,6 +1689,32 @@ mod tests {
         let changed = source.revision(&key, &request);
         assert_ne!(before, changed);
         assert_eq!(changed, source.revision(&key, &request));
+    }
+
+    /// A bookmark's picture leaves template sublayers out of a layer's own fill, as an export does.
+    #[test]
+    fn a_bookmarks_picture_leaves_template_sublayers_out_of_a_layers_fill() {
+        let ink = |template| {
+            let picture = render_state(&crate::testing::filled_layer_with_sublayer(template), 64);
+            picture.pixels.iter().filter(|p| **p >> 24 != 0).count()
+        };
+        let blank = render_state(&Document::new(100.0, 100.0), 64).pixels.iter().filter(|p| **p >> 24 != 0).count();
+        assert_eq!(ink(true), blank);
+        assert!(ink(false) > blank, "an ordinary sublayer is drawn");
+    }
+
+    /// The bookmark picture of a document without artboards fits the art it draws, not the template
+    /// layers it leaves out.
+    #[test]
+    fn a_bookmarks_picture_without_artboards_is_measured_without_template_layers() {
+        let filled = |template| {
+            let mut doc = crate::testing::art_with_far_layers(template);
+            doc.artboards.clear();
+            let picture = render_state(&doc, 64);
+            picture.pixels.iter().filter(|p| **p >> 24 != 0).count() * 10 > picture.pixels.len() * 9
+        };
+        assert!(filled(true), "the square fills the picture");
+        assert!(!filled(false), "ordinary layers are measured");
     }
 
     /// A bookmark's picture is drawn from the state it marks, at the size asked, and changes with

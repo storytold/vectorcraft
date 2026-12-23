@@ -990,9 +990,7 @@ fn reduced_opaque(doc: &Document, im: &vectorcraft_doc::ImageObject, embedded: b
         let pm = match crate::paint::decode_reduced_tinted(&blob.bytes, tint) {
             Ok(pm) => pm,
             Err(why) => {
-                if why == crate::paint::Undecoded::Unreadable {
-                    images::store().set_undecodable(key.content.clone());
-                }
+                crate::paint::note_undecoded(&key.content, why);
                 return None;
             }
         };

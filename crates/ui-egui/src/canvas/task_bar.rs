@@ -492,33 +492,31 @@ pub(crate) fn pressed_layer(ctx: &egui::Context) -> Option<egui::LayerId> {
     ctx.layer_id_at(at)
 }
 
-/// Raises every other visible layer of the bar's order above a newly visible bar in their relative order. The window in
-/// `pressed` ([`pressed_layer`]) goes above the others, and a press on the bar leaves the bar in front.
-pub(crate) fn keep_windows_above(ctx: &egui::Context, bar: egui::LayerId, appeared: bool, pressed: Option<egui::LayerId>) {
-    let id = egui::Id::unique(("vectorcraft-task-bar-raise-until", ctx.viewport_id()));
-    let frame = ctx.cumulative_frame_nr();
-    if !appeared && ctx.data(|data| data.get_temp::<u64>(id)).is_none_or(|until| frame > until) {
-        return;
-    }
-    let pressed = pressed.filter(|layer| layer.order == bar.order);
-    if pressed == Some(bar) {
-        ctx.data_mut(|data| data.remove::<u64>(id));
-        return;
-    }
-    // The new bar also moves to the top in its first frame, so raise the windows again in the next one. Layers raised in
-    // one frame keep their relative order, so a pressed window goes up alone and the others follow in the next frame.
-    if appeared || pressed.is_some() {
-        ctx.data_mut(|data| data.insert_temp(id, frame + 1));
-        ctx.request_repaint();
-    }
-    if let Some(window) = pressed {
+/// Places the bar's layer among the other layers of its order, in each pass that shows it. A bar whose canvas is drawn in
+/// one of them, the `host` (a floating document window), stays right above it. Any other bar goes below all of them in the
+/// pass it `appeared` in, for the first time or again. The other layers keep the order that presses and the app's own
+/// raises give them in this pass. The window in `pressed` ([`pressed_layer`]) goes to the front although the bar that
+/// appeared covers the press.
+pub(crate) fn place_among_windows(ctx: &egui::Context, bar: egui::LayerId, host: egui::LayerId, appeared: bool, pressed: Option<egui::LayerId>) {
+    if appeared
+        && let Some(window) = pressed.filter(|&layer| layer.order == bar.order && layer != bar)
+        && pressed_layer(ctx) == Some(bar)
+    {
         ctx.move_to_top(window);
+    }
+    // egui puts the sublayers set in a pass right above their parent once it has sorted that pass's raises. Raising the
+    // windows here instead would undo the raise of a single one, and would show one that closes in this pass again.
+    if host.order == bar.order {
+        ctx.set_sublayer(host, bar);
         return;
     }
-    let layers: Vec<_> =
-        ctx.memory(|m| m.layer_ids().filter(|&layer| layer != bar && layer.order == bar.order && m.areas().visible_last_frame(&layer)).collect());
-    for layer in layers {
-        ctx.move_to_top(layer);
+    if !appeared {
+        return;
+    }
+    let windows: Vec<_> =
+        ctx.memory(|m| m.layer_ids().filter(|&layer| layer != bar && layer.order == bar.order && m.areas().parent_layer(layer).is_none()).collect());
+    for window in windows {
+        ctx.set_sublayer(bar, window);
     }
 }
 
@@ -567,7 +565,7 @@ fn shown_task_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace, ap
             members::show(app, ui, &offer, &members, &mut picked);
         });
     if let Some(layer) = layer {
-        keep_windows_above(ui.ctx(), layer, appeared, pressed);
+        place_among_windows(ui.ctx(), layer, ui.layer_id(), appeared, pressed);
     }
     let mut run: Option<(&'static str, serde_json::Value)> = None;
     // Whether Alt was held for the click that set `run`.

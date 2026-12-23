@@ -1870,9 +1870,26 @@ fn window_and_bar_order(panel: &crate::tests::panel_harness::Panel) -> Vec<egui:
 
 /// Two floating windows, the second in front, and a bar over parts of both that shows once the cell is set.
 fn windows_and_bar() -> (crate::tests::panel_harness::Panel, Rc<std::cell::Cell<bool>>) {
+    let WindowsAndBar { panel, visible, .. } = windows_and_bar_in(None);
+    (panel, visible)
+}
+
+/// The windows and the bar of [`windows_and_bar_in`].
+struct WindowsAndBar {
+    panel: crate::tests::panel_harness::Panel,
+    /// Whether the bar shows.
+    visible: Rc<std::cell::Cell<bool>>,
+    /// Whether the second window shows.
+    second_open: Rc<std::cell::Cell<bool>>,
+}
+
+/// [`windows_and_bar`] with the layer the bar's canvas is drawn in (none: the main window's).
+fn windows_and_bar_in(host: Option<egui::LayerId>) -> WindowsAndBar {
     let [first, second, bar] = window_and_bar_layers();
     let visible = Rc::new(std::cell::Cell::new(false));
     let show_bar = visible.clone();
+    let second_open = Rc::new(std::cell::Cell::new(true));
+    let show_second = second_open.clone();
     let mut was_visible = false;
     let mut panel = crate::tests::panel_harness::Panel::showing(app(), move |_, ui| {
         if show_bar.get() {
@@ -1880,10 +1897,14 @@ fn windows_and_bar() -> (crate::tests::panel_harness::Panel, Rc<std::cell::Cell<
             let shown = egui::Area::new(bar.id).order(bar.order).fixed_pos(egui::pos2(250., 200.)).show(ui.ctx(), |ui| {
                 ui.allocate_exact_size(vec2(300., 80.), egui::Sense::click());
             });
-            canvas::task_bar::keep_windows_above(ui.ctx(), shown.response.layer_id, !was_visible, pressed);
+            let host = host.unwrap_or(ui.layer_id());
+            canvas::task_bar::place_among_windows(ui.ctx(), shown.response.layer_id, host, !was_visible, pressed);
         }
         was_visible = show_bar.get();
         for (name, layer, at) in [("First", first, egui::pos2(50., 50.)), ("Second", second, egui::pos2(150., 100.))] {
+            if layer == second && !show_second.get() {
+                continue;
+            }
             egui::Window::new(name).id(layer.id).fixed_pos(at).fixed_size(vec2(250., 180.)).show(ui.ctx(), |ui| {
                 ui.label(format!("{name} body"));
             });
@@ -1892,7 +1913,7 @@ fn windows_and_bar() -> (crate::tests::panel_harness::Panel, Rc<std::cell::Cell<
     panel.room(CANVAS_ROOM).frame();
     panel.frame();
     assert_eq!(window_and_bar_order(&panel), vec![first, second]);
-    (panel, visible)
+    WindowsAndBar { panel, visible, second_open }
 }
 
 /// A newly visible bar stays below the floating windows in the order the user left them.
@@ -1958,6 +1979,62 @@ fn a_press_where_the_task_bar_returns_goes_to_the_window() {
         panel.frame();
     }
     assert_eq!(window_and_bar_order(&panel), vec![bar, first, second]);
+}
+
+/// A window the app brings to the front in the frame the bar appears, or in the next one, goes above the other window.
+#[test]
+fn a_window_raised_while_the_task_bar_appears_comes_to_the_front() {
+    let [first, second, bar] = window_and_bar_layers();
+    for frames_before in [0, 1] {
+        let (mut panel, visible) = windows_and_bar();
+        visible.set(true);
+        for _ in 0..frames_before {
+            panel.frame();
+        }
+        // The raise counts for the frame that runs next, as one made while it runs does.
+        panel.ctx().move_to_top(first);
+        panel.frame();
+        assert_eq!(window_and_bar_order(&panel), vec![bar, second, first], "raised after {frames_before} frames of the bar");
+    }
+}
+
+/// The bar of a document in a floating window stays right above that window: it goes below the windows in front, and a
+/// press that brings its window to the front leaves the bar over it.
+#[test]
+fn the_task_bar_of_a_floating_window_stays_right_above_that_window() {
+    let [first, second, bar] = window_and_bar_layers();
+    for (host, expected) in [(first, vec![first, bar, second]), (second, vec![first, second, bar])] {
+        let WindowsAndBar { mut panel, visible, .. } = windows_and_bar_in(Some(host));
+        visible.set(true);
+        for frame in 0..3 {
+            panel.frame();
+            assert_eq!(window_and_bar_order(&panel), expected, "frame {frame} of the bar over {host:?}");
+        }
+        // Only the first window covers this point.
+        panel.click_at(egui::pos2(80., 80.));
+        panel.frame();
+        let pressed = if host == first { vec![second, first, bar] } else { vec![second, bar, first] };
+        assert_eq!(window_and_bar_order(&panel), pressed, "the first window pressed, the bar over {host:?}");
+    }
+}
+
+/// A window that closes in the frame the bar appears, or in the next one, takes no more presses after that frame.
+#[test]
+fn a_window_that_closes_while_the_task_bar_appears_stays_closed() {
+    let [_, second, _] = window_and_bar_layers();
+    // Only the second window covers this point.
+    let at = egui::pos2(380., 120.);
+    for frames_before in [0, 1] {
+        let WindowsAndBar { mut panel, visible, second_open } = windows_and_bar_in(None);
+        assert_eq!(panel.ctx().layer_id_at(at), Some(second));
+        visible.set(true);
+        for _ in 0..frames_before {
+            panel.frame();
+        }
+        second_open.set(false);
+        panel.frame();
+        assert_ne!(panel.ctx().layer_id_at(at), Some(second), "closed after {frames_before} frames of the bar");
+    }
 }
 
 /// A bar that comes back when the canvas grows goes below the floating windows, as a bar that first appears does.
