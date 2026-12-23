@@ -1172,9 +1172,9 @@ mod tests {
 
     /// The ICC file of built-in profile `builtin` described as `name`.
     fn described(builtin: &str, name: &str) -> Vec<u8> {
-        let mut p = moxcms::ColorProfile::new_from_slice(&icc_bytes(builtin).unwrap()).unwrap();
-        p.description = Some(moxcms::ProfileText::Localizable(vec![moxcms::LocalizableString::new("en".into(), "US".into(), name.into())]));
-        super::super::icc::encode(&p).unwrap()
+        let mut p = craft_cms::Profile::parse(&icc_bytes(builtin).unwrap()).unwrap();
+        p.description = name.into();
+        super::super::icc::encode(&p.with_encoded_bytes())
     }
 
     #[test]
@@ -1285,9 +1285,9 @@ mod tests {
             return;
         }
         let f = Folders::new("stem");
-        let mut p = moxcms::ColorProfile::new_from_slice(&icc_bytes(cms::DISPLAY_P3).unwrap()).unwrap();
-        p.description = None;
-        std::fs::write(f.dir.join("Studio Monitor.icc"), super::super::icc::encode(&p).unwrap()).unwrap();
+        let mut p = craft_cms::Profile::parse(&icc_bytes(cms::DISPLAY_P3).unwrap()).unwrap();
+        p.description.clear();
+        std::fs::write(f.dir.join("Studio Monitor.icc"), super::super::icc::encode(&p.with_encoded_bytes())).unwrap();
         use_folders(vec![f.dir.clone()]);
         assert_eq!(names(&rescan()), [("Studio Monitor", ProfileKind::Rgb)]);
     }
@@ -2359,9 +2359,9 @@ mod tests {
         read(&mut st, Limits { files: 2, ..LIMITS });
         assert_eq!(st.parsed, 2, "aliased profiles reuse their unchanged files");
         std::fs::hard_link(&path, f.dir.join("a.icm")).unwrap();
-        let mut profile = moxcms::ColorProfile::new_from_slice(&icc_bytes(cms::DISPLAY_P3).unwrap()).unwrap();
-        profile.description = None;
-        std::fs::write(&path, super::super::icc::encode(&profile).unwrap()).unwrap();
+        let mut profile = craft_cms::Profile::parse(&icc_bytes(cms::DISPLAY_P3).unwrap()).unwrap();
+        profile.description.clear();
+        std::fs::write(&path, super::super::icc::encode(&profile.with_encoded_bytes())).unwrap();
         st.seen.clear();
         st.parsed = 0;
         read(&mut st, Limits { files: 3, ..LIMITS });
@@ -2503,9 +2503,9 @@ mod tests {
 
         // With no descriptions, the same precedence applies to equal stems of aliased files.
         for (path, builtin) in [(&last, cms::DISPLAY_P3), (&other, cms::WIDE_GAMUT_RGB)] {
-            let mut profile = moxcms::ColorProfile::new_from_slice(&icc_bytes(builtin).unwrap()).unwrap();
-            profile.description = None;
-            std::fs::write(path, super::super::icc::encode(&profile).unwrap()).unwrap();
+            let mut profile = craft_cms::Profile::parse(&icc_bytes(builtin).unwrap()).unwrap();
+            profile.description.clear();
+            std::fs::write(path, super::super::icc::encode(&profile.with_encoded_bytes())).unwrap();
         }
         assert_eq!(rescan().iter().find(|p| p.name == "press").unwrap().path, first);
     }
@@ -2519,9 +2519,9 @@ mod tests {
         let f = Folders::new("alias-repair");
         let original = f.dir.join("first.icc");
         let alias = f.dir.join("screen.icc");
-        let mut profile = moxcms::ColorProfile::new_from_slice(&icc_bytes(cms::DISPLAY_P3).unwrap()).unwrap();
-        profile.description = None;
-        let bytes = super::super::icc::encode(&profile).unwrap();
+        let mut profile = craft_cms::Profile::parse(&icc_bytes(cms::DISPLAY_P3).unwrap()).unwrap();
+        profile.description.clear();
+        let bytes = super::super::icc::encode(&profile.with_encoded_bytes());
         std::fs::write(&original, &bytes).unwrap();
         std::fs::hard_link(&original, &alias).unwrap();
         let modified = std::fs::metadata(&alias).unwrap().modified().unwrap();
