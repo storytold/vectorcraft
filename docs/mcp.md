@@ -13460,9 +13460,14 @@ the piece up to that end and joins the two paths there, as one undo step (`conne
 cursor shows the join badge there, and the preview ends on that point. A click that only the snapping puts on the first
 point or on an end of another open path closes or joins it too. The path closes or joins when the click is let go. A
 press there that drags off the end adds a piece to where it is let go instead, and a dragged piece let go there neither closes nor
-joins. Of several
+joins. While the snapping keeps a dragged pointer on the end, the press has not left it, however far the pointer moves, so
+letting go there closes or joins. An arc to the end that would reach past the canvas neither closes nor joins: it adds nothing, and the
+drawing goes on. Of several
 ends within reach the click takes the nearest, and it passes over an end of an unselected path that a fill, type, an
-image, a symbol or a placed file above it covers, locked art included, or that a clipping mask cuts off. Art that shows
+image, a symbol or a placed file above it covers, locked art included, or that a clipping mask cuts off. An image covers
+by its whole frame, also where its pixels are transparent. A gradient fill or a gradient mesh covers no end when one of
+its stops or points has an opacity below 100%. A group or a layer that holds both the end and the art above it fades
+the two together, so its own opacity and blend mode do not uncover the end. Art that shows
 what is below it covers no end: an object, a group, a layer or a fill with an opacity below 100% or a blend mode other
 than Normal. In a group with Knockout Group on, such an object or group still covers the ends of the paths below it in
 that group, unless Opacity & Mask Define Knockout Shape is on for it and its opacity is below 100% or it has an opacity

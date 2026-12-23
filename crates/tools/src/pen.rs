@@ -38,7 +38,7 @@ use serde_json::json;
 use vectorcraft_doc::hit::{HitOptions, ancestor_clips_show_anchor, click_reaches, hit_test, hit_test_hiding_art, still_hides, walk_drawn};
 use vectorcraft_doc::{AnchorRef, Node, NodeId, NodeKind, Selection};
 
-use crate::direct::{above, hit_handle_over};
+use crate::direct::{above, hit_handle_over, paint_order};
 use crate::draw2::{AnchorTool, editable_anchor_owners, shown_anchor_owners, shown_paths};
 use crate::drawn::on_canvas;
 use crate::guides::{DrawSnap, Leave};
@@ -210,26 +210,29 @@ pub(crate) fn open_end_at(cx: &ToolContext, p: Point, tol: f64, except: Option<(
 /// The end of an open path that the subpath `drawn` joins at `p`: the nearest within `tol` that a click
 /// there reaches and that nothing hides, whatever lies above its path. An end of a path that shows its
 /// anchors ([`shown_paths`]) needs neither, and one of another member of the compound path being drawn on
-/// needs no click on it. Where two are equally near, a shown path comes first, then the topmost.
+/// needs no click on it. Where two are equally near, a shown path comes first, then the one drawn on top
+/// ([`paint_order`]).
 ///
 /// An end is hidden where a clipping mask that holds its path cuts it off, or where art above the path
 /// covers it ([`hit_test_hiding_art`]), locked art included. Strokes do not cover: an end often lies on a
 /// line that crosses it. Nor does art with an opacity below 100% or a blend mode other than Normal, which
-/// shows the end, except in a knockout group that holds the end too. A template layer covers while the view
-/// shows it. The path being drawn and its compound path do not count, nor does art outside the isolated
-/// object or the pattern being edited. Outline view hides nothing.
+/// shows the end, except in a knockout group that holds the end too. A gradient with a stop or a point below
+/// 100% opacity never covers. A template layer covers while the view shows it. The path being drawn and its
+/// compound path do not count, nor does art outside the isolated object or the pattern being edited. Outline
+/// view hides nothing.
 fn end_to_join(cx: &ToolContext, p: Point, tol: f64, drawn: (NodeId, usize)) -> Option<(NodeId, usize, bool)> {
     let scope = cx.isolation.or_else(|| cx.doc.pattern_edit.as_ref().map(|edit| edit.layer));
     let open = |n: &Node| matches!(&n.kind, NodeKind::Path { path, guide: false, .. } if path.subpaths.iter().any(|sp| !sp.closed));
-    let mut ends: Vec<(f64, Point, (NodeId, usize, bool))> = vec![];
-    walk_drawn(cx.doc, scope, open, |n, at_drawn, _| {
+    // Each end with its distance, where it is drawn and where a blend that moves its path stores it.
+    let mut ends: Vec<(f64, Point, Point, (NodeId, usize, bool))> = vec![];
+    walk_drawn(cx.doc, scope, open, |n, at_drawn, moved| {
         for (si, sp) in at_drawn.path_data().into_iter().flat_map(|pd| pd.subpaths.iter().enumerate().rev()) {
             if sp.closed || (n.id, si) == drawn {
                 continue;
             }
             for (anchor, first) in [(sp.anchors.first(), true), (sp.anchors.last(), false)] {
                 if let Some((at, d)) = anchor.map(|a| (a.p, p.distance(a.p))).filter(|(_, d)| *d <= tol) {
-                    ends.push((d, at, (n.id, si, first)));
+                    ends.push((d, at, moved.inverse() * at, (n.id, si, first)));
                 }
             }
         }
@@ -239,8 +242,12 @@ fn end_to_join(cx: &ToolContext, p: Point, tol: f64, drawn: (NodeId, usize)) -> 
         return None;
     }
     let shown: HashSet<NodeId> = shown_paths(cx).into_iter().collect();
-    ends.reverse();
-    ends.sort_by(|(d, _, (id, ..)), (e, _, (other, ..))| d.total_cmp(e).then_with(|| shown.contains(other).cmp(&shown.contains(id))));
+    // Ends at one place in the paint order (of one path) keep the order of the walk, the last first.
+    // The tiers of an Intertwine group are stored with its members, so they are looked up where the end is.
+    let keyed =
+        |(d, at, stored, end): (f64, Point, Point, (NodeId, usize, bool))| (d, shown.contains(&end.0), paint_order(cx.doc, stored, end.0), at, end);
+    let mut ends: Vec<_> = ends.into_iter().rev().map(keyed).collect();
+    ends.sort_by(|(d, on, order, ..), (e, other_on, other, ..)| d.total_cmp(e).then_with(|| other_on.cmp(on)).then_with(|| other.cmp(order)));
 
     let editable = cx.doc.editable();
     let compound = |id: NodeId| cx.doc.parent_of(id).filter(|up| matches!(cx.doc.node(*up).map(|n| &n.kind), Some(NodeKind::Compound { .. })));
@@ -269,7 +276,7 @@ fn end_to_join(cx: &ToolContext, p: Point, tol: f64, drawn: (NodeId, usize)) -> 
         covers.extend(over.filter(|cover| !covers.contains(cover)));
         over.is_some()
     };
-    let found = ends.into_iter().find(|&(_, at, (id, ..))| {
+    let found = ends.into_iter().find(|&(_, _, _, at, (id, ..))| {
         if !editable(id) {
             return false;
         }
