@@ -193,7 +193,7 @@
 //! `%AI3_TemplateBox` holds the canvas's center in art space. What the form above can't hold is written as plain filled and stroked paths, each such
 //! loss a warning: type the text document can't hold (in opacity masks, pattern tiles, symbols and
 //! art cut to a clipping object, mirrored, turned or unevenly scaled area type and type on a path, inline graphics, ruby,
-//! gradient or pattern paint, an opacity mask, an appearance of its own that no art style holds or
+//! gradient or pattern paint, an appearance of its own that no art style holds or
 //! that is on type in perspective, a thread, a graph, an envelope or a symbol or on a large canvas) as its outlines and its inline graphics' art, the character and paragraph attributes the text document doesn't hold, freeform gradients, gradients
 //! along or across a stroke and gradients without stops, with more than 256 stops or without extent
 //! as their average color
@@ -362,8 +362,11 @@ fn export_held_inner(
     // The objects that may keep their effects in an art style, as they are before baking (not on
     // a large canvas, whose scale the styles' strokes and effects would need; there only the styles
     // that link type's colors to their swatches are written, which hold no lengths).
-    let styled = writer::styled_objects(doc);
-    let (symbol_styled, pattern_styled) = writer::styled_definitions(doc);
+    let mut styled = writer::styled_objects(doc);
+    let (mut symbol_styled, mut pattern_styled) = writer::styled_definitions(doc);
+    if scale == 1.0 {
+        bake_styled_masks(doc, std::iter::once(&mut styled).chain(symbol_styled.values_mut()).chain(pattern_styled.values_mut()));
+    }
     let own_styles = doc.graphic_styles != Document::new(1.0, 1.0).graphic_styles;
     let links = writer::style_links(doc);
     // Before baking, which leaves the wrap objects that may be written as they are unchanged.
@@ -777,6 +780,54 @@ fn baked_masks(doc: &Document) -> Option<Document> {
         out = Some(next);
     }
     out
+}
+
+/// Bakes the art of the opacity masks of the objects in `styled` ([`baked_masks`]), which are
+/// otherwise as they are before baking: an object written with an art style has its mask where it
+/// was before the object's own effects, which can move a linked mask, and that mask draws its art's
+/// effects even when no art style holds them.
+fn bake_styled_masks<'a>(doc: &Document, styled: impl Iterator<Item = &'a mut writer::StyledMap>) {
+    let mut held: Vec<&mut Arc<Node>> = styled.flat_map(|m| m.values_mut()).filter(|n| n.extras().mask.is_some()).collect();
+    // The order of the ids, as a map's own order changes from one save to the next.
+    held.sort_by_key(|n| n.id.0);
+    let nothing_done = HashSet::new();
+    let changes = |n: &Node| {
+        let mut arts = vec![];
+        mask_arts(n, &nothing_done, &mut arts);
+        !arts.is_empty()
+    };
+    // Each mask on an empty group in the place of its object.
+    let carrier = |n: &Node| {
+        let mut g = Node::group(n.id, vec![]);
+        g.extras_mut().mask = n.extras().mask.clone();
+        g
+    };
+    held.retain(|n| changes(&carrier(n)));
+    // Baking tells masks' art apart by id, and the mask of an object in another's mask is in both:
+    // each round takes objects whose masks share no art, one round for each level of nesting.
+    while !held.is_empty() {
+        let (mut round, mut later, mut taken) = (vec![], vec![], HashSet::new());
+        for n in held {
+            let mut ids = vec![];
+            if let Some(m) = n.extras().mask.as_ref() {
+                vectorcraft_doc::swatches::walk_with_masks(&m.art, &mut |a| ids.push(a.id));
+            }
+            if ids.iter().any(|id| taken.contains(id)) {
+                later.push(n);
+            } else {
+                taken.extend(ids);
+                round.push(n);
+            }
+        }
+        let mut copy = doc.clone();
+        copy.layers = round.iter().map(|n| Arc::new(carrier(n))).collect();
+        if let Some(baked) = baked_masks(&copy) {
+            for (n, g) in round.into_iter().zip(&baked.layers) {
+                Arc::make_mut(n).extras_mut().mask = g.extras().mask.clone();
+            }
+        }
+        held = later;
+    }
 }
 
 /// Does [`baked_masks`] bake the art of mask `m` in this round?

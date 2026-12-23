@@ -7992,22 +7992,134 @@ fn type_in_opacity_masks_is_written_as_its_outlines() {
     assert_eq!(text.matches("/AI11Text :").count(), 1);
 }
 
-/// Type with an opacity mask of its own is written as its outlines, which keep the mask.
+/// Gives each text object on `doc`'s layers an opacity mask of a white rectangle: each its own
+/// rectangle, with Clip, Invert Mask, disabled and linked on or off by its place. Returns how many.
+fn mask_each_type(doc: &mut Document) -> usize {
+    let mut all = vec![];
+    paths(&doc.layers, &mut all);
+    let ids: Vec<_> = all.iter().filter(|n| matches!(n.kind, NodeKind::Text(_))).map(|n| n.id).collect();
+    for (i, id) in ids.iter().enumerate() {
+        let r = Rect::new(5.0 * i as f64, 10.0, 5.0 * i as f64 + 120.0, 150.0);
+        let art = square(doc, r, Color::WHITE);
+        let mask = OpacityMask { art: Arc::new(art), clip: i & 1 != 0, invert: i & 2 != 0, disabled: i & 4 != 0, linked: i % 3 != 0 };
+        doc.node_mut(*id).unwrap().extras_mut().mask = Some(Box::new(mask));
+    }
+    ids.len()
+}
+
+/// Of each object on `doc`'s layers, its type and its opacity mask: the options, the art's box and
+/// the art's fill.
+fn type_mask_lines(doc: &Document) -> Vec<String> {
+    let mut all = vec![];
+    paths(&doc.layers, &mut all);
+    all.iter()
+        .map(|n| {
+            let NodeKind::Text(t) = &n.kind else { return format!("not type: {:?}", n.name) };
+            let mask = n.extras().mask.as_ref().map(|m| {
+                let bounds = m.art.geometric_bounds().map(|b| [b.x0, b.y0, b.x1, b.y1].map(r3));
+                format!("{} {} {} {} {bounds:?} {}", m.clip, m.invert, m.disabled, m.linked, paint(&m.art.appearance.fill_paint()))
+            });
+            format!("{:?}: {mask:?}", t.plain_text())
+        })
+        .collect()
+}
+
+/// Point type, area type, type on a path, vertical type, hidden type and the frames of a thread, each
+/// with an opacity mask, are written as type without a warning and come back as the same type with
+/// the same masks.
 #[test]
-fn type_with_an_opacity_mask_is_written_as_its_outlines() {
-    let mut doc = Document::new(200.0, 100.0);
-    let layer = doc.layers[0].id;
-    let t = vectorcraft_doc::TextObject::point(craft_geom::Point::new(10.0, 70.0), "Masked", style(18.0, Color::BLACK));
-    let mut t = text_node(&mut doc, t);
-    let art = square(&mut doc, Rect::new(0.0, 0.0, 100.0, 100.0), Color::rgb(1.0, 1.0, 1.0));
-    t.extras_mut().mask = Some(Box::new(OpacityMask::new(art, false)));
-    doc.insert(Some(layer), usize::MAX, t).unwrap();
-    assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, [writer::TYPE]);
-    assert_eq!(program(&doc).matches("/AI11Text :").count(), 0);
+fn type_with_an_opacity_mask_stays_type() {
+    let mut doc = typed();
+    let count = mask_each_type(&mut doc);
+    assert_eq!(count, 8);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    let text = program(&doc);
+    assert_eq!((text.matches("/AI11Text :").count(), text.matches("(AI9_Mask)").count()), (count, count), "{text}");
     let back = read_back(&doc);
-    let top = &back.layers[0].children().unwrap()[0];
-    assert!(!matches!(top.kind, NodeKind::Text(_)));
-    assert!(top.extras().mask.is_some());
+    same_lines(&type_lines(&back), &type_lines(&doc));
+    same_lines(&type_mask_lines(&back), &type_mask_lines(&doc));
+    assert_eq!(back.text_threads.len(), 1, "the thread comes back");
+}
+
+/// Type with fills, strokes and live effects of its own and an opacity mask is written with its art
+/// style, its mask on the type and not on its drawn look, and comes back with both.
+#[test]
+fn type_with_an_appearance_and_an_opacity_mask_keeps_both() {
+    let mut doc = type_with_appearances();
+    let count = mask_each_type(&mut doc);
+    assert_eq!(count, 5);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    let text = program(&doc);
+    assert_eq!((text.matches("/AI11Text :").count(), text.matches("(AI9_Mask)").count()), (count, count), "{text}");
+    let back = read_back(&doc);
+    same_lines(&type_lines(&back), &type_lines(&doc));
+    same_lines(&type_mask_lines(&back), &type_mask_lines(&doc));
+    let (got, want) = (back.layers[0].children().unwrap(), doc.layers[0].children().unwrap());
+    assert_eq!(got.len(), want.len());
+    for (got, want) in got.iter().zip(want) {
+        assert!(writer::same_appearance(&got.appearance, &want.appearance), "{:?}\n{:?}\n{:?}", want.name, got.appearance, want.appearance);
+    }
+}
+
+/// Type with an opacity mask keeps its opacity, blending mode, isolation and knockout, which the
+/// data writes after the mask.
+#[test]
+fn masked_type_keeps_its_transparency() {
+    let (got, warnings, program) = read_one(|doc| {
+        let mut n = see_through(label(doc, 10.0, 60.0, "Faded"), 0.5, BlendMode::Multiply);
+        (n.isolate, n.knockout) = (true, Knockout::On);
+        let art = square(doc, Rect::new(0.0, 0.0, 60.0, 100.0), Color::WHITE);
+        with_mask(n, art)
+    });
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert!(matches!(got.kind, NodeKind::Text(_)), "{program}");
+    assert_eq!((got.opacity, got.blend, got.isolate, got.knockout), (0.5, BlendMode::Multiply, true, Knockout::On));
+    assert!(got.extras().mask.is_some(), "{program}");
+}
+
+/// Type with an opacity mask in a symbol's art stays type with its mask there.
+#[test]
+fn masked_type_in_a_symbols_art_stays_type() {
+    let mut doc = Document::new(200.0, 100.0);
+    let n = label(&mut doc, 0.0, 20.0, "Tag");
+    let art = square(&mut doc, Rect::new(0.0, 0.0, 20.0, 30.0), Color::WHITE);
+    let n = with_mask(n, art);
+    doc.symbols.push(Symbol { dynamic: false, name: "Tag".into(), art: Arc::new(n) });
+    let one = instance(&mut doc, "Tag", Affine::translate((20.0, 20.0)));
+    put(&mut doc, one);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    let back = read_back(&doc);
+    assert_eq!(back.symbols.len(), 1);
+    let tag = &back.symbols[0].art;
+    let NodeKind::Text(t) = &tag.kind else { panic!("{:?}", tag.kind) };
+    assert_eq!(t.plain_text(), "Tag");
+    let bounds = |n: &Node| n.extras().mask.as_ref().and_then(|m| m.art.geometric_bounds()).map(|b| [b.x0, b.y0, b.x1, b.y1].map(r3));
+    assert_eq!(bounds(tag), bounds(&doc.symbols[0].art));
+    assert!(bounds(tag).is_some());
+}
+
+/// Type whose opacity mask doesn't fit within the object limit stays type without the mask, with a
+/// warning; with room for the mask it keeps it.
+#[test]
+fn type_whose_mask_passes_the_object_limit_stays_type() {
+    let mut doc = Document::new(200.0, 100.0);
+    let n = label(&mut doc, 10.0, 60.0, "Masked");
+    let squares = [0.0, 40.0].map(|x| square(&mut doc, Rect::new(x, 0.0, x + 30.0, 100.0), Color::WHITE));
+    let art = group(&mut doc, squares.into(), false);
+    put(&mut doc, with_mask(n, art));
+    let read = crate::import::objects_read(&export_ai_editing(&doc, &opts()).unwrap().program).unwrap();
+    for (max, masked) in [(read, true), (read - 1, false)] {
+        let out = export_within(&doc, &opts(), max).unwrap();
+        assert_eq!(out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT), !masked, "{:?}", out.warnings);
+        assert!(!out.warnings.iter().any(|w| w == writer::TYPE), "{:?}", out.warnings);
+        let (back, notes) = crate::ai_alone(&out.program).unwrap();
+        let [got] = back.layers[0].children().unwrap().as_slice() else { panic!("{notes:?}") };
+        assert!(matches!(got.kind, NodeKind::Text(_)), "{got:?}");
+        assert_eq!(got.extras().mask.is_some(), masked);
+    }
 }
 
 /// Point type `text` at `(x, y)`, 18 pt in black, named after its characters.
@@ -8125,10 +8237,10 @@ fn type_with_an_effect_keeps_its_variable() {
 }
 
 /// Type is still written as its outlines, with the warning, where its appearance is one the reader
-/// wouldn't read back (a gradient fill, a pattern fill, a Warp, a brush, dashes aligned to corners,
-/// an opacity mask), its story leaves out what it paints (an underline, its type path's fill) or it is
-/// somewhere a style isn't written on type (in perspective, a thread, an opacity mask's art, a symbol,
-/// a large canvas, a clipping object). Neither its story nor a style of its own is left behind.
+/// wouldn't read back (a gradient fill, a pattern fill, a Warp, a brush, dashes aligned to corners),
+/// its story leaves out what it paints (an underline, its type path's fill) or it is somewhere a
+/// style isn't written on type (in perspective, a thread, an opacity mask's art, a symbol, a large
+/// canvas, a clipping object). Neither its story nor a style of its own is left behind.
 #[test]
 fn type_whose_appearance_a_style_cant_hold_is_written_as_its_outlines() {
     type Make = fn(&mut Document);
@@ -8137,7 +8249,7 @@ fn type_whose_appearance_a_style_cant_hold_is_written_as_its_outlines() {
         n.appearance = Appearance { items, effects, contents_index: None }.into();
         n
     }
-    let cases: [(&str, Make); 14] = [
+    let cases: [(&str, Make); 13] = [
         ("an underline", |doc| {
             let mut n = with(doc, vec![], vec![drop_shadow()]);
             let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
@@ -8191,12 +8303,6 @@ fn type_whose_appearance_a_style_cant_hold_is_written_as_its_outlines() {
             let dash = Dash { pattern: vec![4.0, 2.0], offset: 0.0, align_corners: true };
             let stroke = StrokeLayer { dash: Some(dash), ..StrokeLayer::new(black_fill(), 1.0) };
             let n = with(doc, vec![AppearanceItem::Stroke(stroke)], vec![]);
-            put(doc, n);
-        }),
-        ("an opacity mask", |doc| {
-            let mut n = with(doc, vec![], vec![drop_shadow()]);
-            let art = square(doc, Rect::new(0.0, 0.0, 200.0, 100.0), Color::WHITE);
-            n.extras_mut().mask = Some(Box::new(OpacityMask::new(art, false)));
             put(doc, n);
         }),
         ("a thread", |doc| {
@@ -10405,6 +10511,61 @@ fn a_masks_art_with_an_effect_no_style_holds_is_written_as_it_draws() {
     assert!(image_mask_art(&back).appearance.effects.is_empty());
     let apart = pixels_apart(&doc, &back);
     assert!(apart <= 4, "{apart} pixels differ");
+}
+
+/// The opacity mask of type and of a path that are written with an art style has a geometry effect
+/// that no art style holds (Roughen) applied to its art, and the mask's art is the path it draws.
+#[test]
+fn a_styled_objects_mask_is_written_as_it_draws() {
+    let rough = fx("distort.roughen", serde_json::json!({"size": 6.0, "relative": false, "points": "corner"}));
+    for is_type in [true, false] {
+        let (got, warnings, program) = read_one(|doc| {
+            let mut n = if is_type { label(doc, 10.0, 60.0, "Masked") } else { square(doc, Rect::new(10.0, 20.0, 90.0, 80.0), Color::BLACK) };
+            n.appearance.effects = vec![drop_shadow()];
+            let art = styled_rect(doc, "Rough", Rect::new(0.0, 0.0, 60.0, 90.0), solid(Color::BLACK), Paint::None, vec![rough.clone()]);
+            with_mask(n, art)
+        });
+        assert_eq!(matches!(got.kind, NodeKind::Text(_)), is_type, "{program}");
+        assert_eq!(got.appearance.effects.len(), 1, "{program}");
+        assert!(!warnings.iter().any(|w| w == writer::EFFECTS), "{warnings:?}");
+        let art = mask_art_in(&got).unwrap();
+        assert!(art.appearance.effects.is_empty(), "{:?}", art.appearance.effects);
+        let mut drawn = vec![];
+        paths(std::slice::from_ref(&art), &mut drawn);
+        let anchors: usize = drawn
+            .iter()
+            .map(|n| if let NodeKind::Path { path, .. } = &n.kind { path.subpaths.iter().map(|sp| sp.anchors.len()).sum() } else { 0 })
+            .sum();
+        assert!(anchors > 4, "the rectangle without its effect: {drawn:?}");
+    }
+}
+
+/// Masks nested in a styled object's mask have their art's geometry effects applied at each level,
+/// when the masked art of the outer mask has an effect no art style holds of its own.
+#[test]
+fn the_nested_mask_of_a_styled_object_is_written_as_it_draws() {
+    let rough = fx("distort.roughen", serde_json::json!({"size": 6.0, "relative": false, "points": "corner"}));
+    let (got, warnings, program) = read_one(|doc| {
+        let mut n = label(doc, 10.0, 60.0, "Masked");
+        n.appearance.effects = vec![drop_shadow()];
+        let mut rect = |w: f64| styled_rect(doc, "Rough", Rect::new(0.0, 0.0, w, 90.0), solid(Color::BLACK), Paint::None, vec![rough.clone()]);
+        let (outer, inner) = (rect(60.0), rect(40.0));
+        let mut outer = with_mask(outer, inner);
+        outer.extras_mut().mask.as_mut().unwrap().linked = false;
+        with_mask(n, outer)
+    });
+    assert!(matches!(got.kind, NodeKind::Text(_)), "{program}");
+    assert!(!warnings.iter().any(|w| w == writer::EFFECTS), "{warnings:?}");
+    let mut anchors = vec![];
+    vectorcraft_doc::swatches::walk_with_masks(&got, &mut |n| {
+        if let NodeKind::Path { path, .. } = &n.kind {
+            anchors.push(path.subpaths.iter().map(|sp| sp.anchors.len()).sum::<usize>());
+        }
+    });
+    assert_eq!(anchors.len(), 2, "{program}");
+    for count in anchors {
+        assert!(count > 4, "a rectangle without its effect: {program}");
+    }
 }
 
 /// On a large canvas no art style of an object is written (the reader scales the styles of a large
@@ -15584,6 +15745,26 @@ fn an_envelope_of_type_is_read_back_live_with_its_type() {
                 envelope = (**back).clone();
             }
         }
+    }
+}
+
+/// Type with an opacity mask in an envelope's contents stays type with its mask there: the envelope
+/// is written live, with Edit Contents off and on, and opens live again.
+#[test]
+fn masked_type_in_an_envelope_keeps_its_mask() {
+    for editing in [false, true] {
+        let mut doc = Document::new(200.0, 100.0);
+        let mut envelope = typed_envelope_node(&mut doc, live_envelope_kinds()[0].1.clone(), editing);
+        let cover = square(&mut doc, Rect::new(0.0, 0.0, 200.0, 100.0), Color::WHITE);
+        let NodeKind::Envelope { content, .. } = &mut envelope.kind else { unreachable_envelope() };
+        let text = content.pop().unwrap();
+        content.push(Arc::new(with_mask((*text).clone(), cover)));
+        let (top, warnings, notes) = read_with_page(&alone(envelope));
+        assert!(!warnings.iter().any(|w| w == writer::ENVELOPES || w == writer::TYPE), "editing {editing}: {warnings:?}");
+        let [back] = top.as_slice() else { panic!("editing {editing}: {top:#?} {notes:?}") };
+        let NodeKind::Envelope { content, .. } = &back.kind else { panic!("editing {editing}: {back:#?} {notes:?}") };
+        let masks: Vec<bool> = content.iter().filter(|c| matches!(c.kind, NodeKind::Text(_))).map(|c| c.extras().mask.is_some()).collect();
+        assert_eq!(masks, [true], "editing {editing}: {content:#?} {notes:?}");
     }
 }
 

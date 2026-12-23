@@ -142,9 +142,8 @@ fn painted_type(n: &Node) -> bool {
 }
 
 /// Does the reader give type `n` an art style of its appearance without weighing it against the drawn
-/// look: without an opacity mask, a Warp, a brush on a stroke that paints, or dashes aligned to
-/// corners and path ends (such type may come in as its drawn look)? Not type in perspective: its text
-/// object is flat.
+/// look: without a Warp, a brush on a stroke that paints, or dashes aligned to corners and path ends
+/// (such type may come in as its drawn look)? Not type in perspective: its text object is flat.
 fn type_style_reads(n: &Node) -> bool {
     let ap = &n.appearance;
     let warp = |e: &Effect| e.id.starts_with("warp.");
@@ -152,10 +151,7 @@ fn type_style_reads(n: &Node) -> bool {
         AppearanceItem::Stroke(s) if !s.paint.is_none() => s.brush.is_none() && !s.dash.as_ref().is_some_and(|d| d.align_corners && d.is_dashed()),
         _ => true,
     };
-    n.extras().mask.is_none()
-        && n.projection().is_none()
-        && !ap.effects.iter().any(warp)
-        && ap.items.iter().all(|i| plain_line(i) && !i.effects().iter().any(warp))
+    n.projection().is_none() && !ap.effects.iter().any(warp) && ap.items.iter().all(|i| plain_line(i) && !i.effects().iter().any(warp))
 }
 
 /// Is `n` an image, embedded or linked, without an opacity mask whose appearance is one Warp, with
