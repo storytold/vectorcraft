@@ -30,7 +30,7 @@ pub(super) enum Kind {
 }
 
 impl Kind {
-    fn label(self) -> &'static str {
+    pub(super) fn label(self) -> &'static str {
         match self {
             Kind::Anchor => "anchor",
             Kind::Center => "center",
@@ -95,9 +95,12 @@ pub struct Targets {
     pub(super) ys: Vec<(f64, Point, Kind)>,
     /// Path segments and their control bounds, which a point lands on ("path"): gathered only for
     /// dragged anchors ([`Self::for_anchor_drag`]), drawn points ([`Self::for_drawing`]), selections
-    /// moved by an anchor ([`Self::for_move_by_anchor`]) and a transform tool's reference point
-    /// ([`Self::near`], [`Self::for_reference_point`]).
+    /// moved by an anchor or landing by their nearest one ([`Self::for_move_by_anchor`]) and a
+    /// transform tool's reference point ([`Self::near`], [`Self::for_reference_point`]).
     pub(super) segments: Vec<(Rect, PathSeg)>,
+    /// The corners of boxes that are not turned ([`box_corners`]), which only moved art lands on
+    /// ([`Self::snap_moved_art`]), at most [`BUDGET`]: any other snap lines up with their edges.
+    pub(super) upright_corners: Vec<Point>,
     /// Segments whose middle alone is a target ([`Self::midpoint`]), with their control bounds: the
     /// sides of a turned box ([`box_corners`]), and the path segments for a measurement and a
     /// dragged direction handle ([`Gather::Midpoints`]).
@@ -162,7 +165,7 @@ enum Gather {
 
 /// The entries of `sorted` (ascending by `key`) whose key is within `tol` of `v`, found by
 /// bisection.
-fn within<T>(sorted: &[T], key: impl Fn(&T) -> f64, v: f64, tol: f64) -> &[T] {
+pub(super) fn within<T>(sorted: &[T], key: impl Fn(&T) -> f64, v: f64, tol: f64) -> &[T] {
     let lo = sorted.partition_point(|e| key(e) < v - tol);
     let hi = sorted.partition_point(|e| key(e) <= v + tol);
     sorted.get(lo..hi).unwrap_or_default()
@@ -239,7 +242,7 @@ pub(super) fn line_visible(line: Line, rect: Rect) -> bool {
 /// Pass the children of `n` to `f` where the canvas draws them when `n` is drawn where it stands:
 /// the keys of a blend where the blend draws them ([`placed_keys`]). A Shaper Group's original
 /// shapes, its first child, are not shown and are left out. Nothing for a node without children.
-fn with_drawn_children(n: &Node, f: impl FnOnce(&[Arc<Node>])) {
+pub(super) fn with_drawn_children(n: &Node, f: impl FnOnce(&[Arc<Node>])) {
     let placed = placed_keys(n);
     if let Some(ch) = placed.as_deref().unwrap_or(n).children() {
         f(ch.get(usize::from(n.extras().shaper.is_some())..).unwrap_or_default());
@@ -306,7 +309,7 @@ fn parallel(a: Vec2, b: Vec2) -> bool {
 /// `seg` as a line from its start to its end when it runs straight: a line, or a curve whose
 /// control points lie on that line and that stays between its ends (a straight path with its
 /// handles drawn out along it).
-fn straight(seg: PathSeg) -> Option<Line> {
+pub(super) fn straight(seg: PathSeg) -> Option<Line> {
     use craft_geom::kurbo::ParamCurveExtrema;
     let (l, ctrl) = match seg {
         PathSeg::Line(l) => return Some(l),
@@ -339,7 +342,7 @@ fn halfway(seg: &PathSeg) -> Option<Point> {
 /// The corners of the box that an image, a placed file, type or a symbol instance is drawn in, in
 /// order round it: the box turns, slants and takes perspective with the object. `None` for other
 /// objects and for a box that is not finite.
-fn box_corners(n: &Node, symbols: &SymbolBoxes) -> Option<[Point; 4]> {
+pub(super) fn box_corners(n: &Node, symbols: &SymbolBoxes) -> Option<[Point; 4]> {
     let corners = match &n.kind {
         NodeKind::Image(_) => n.image_corners()?,
         NodeKind::PlacedDocument(p) => p.corners(),
@@ -682,7 +685,7 @@ fn glyph_box(g: &vectorcraft_text::PositionedGlyph, bb: &Rect) -> [Point; 4] {
 
 /// Segment `seg` of `sp` as a target ([`Targets::segments`]): its control bounds, and a straight
 /// one as a line, so a point lands on it exactly.
-fn segment_target(sp: &SubPath, seg: usize) -> (Rect, PathSeg) {
+pub(super) fn segment_target(sp: &SubPath, seg: usize) -> (Rect, PathSeg) {
     let c = sp.segment(seg);
     let bounds = Rect::from_points(c.p0, c.p1).union_pt(c.p2).union_pt(c.p3);
     (bounds, if sp.segment_is_line(seg) { PathSeg::Line(Line::new(c.p0, c.p3)) } else { PathSeg::Cubic(c) })
@@ -705,7 +708,8 @@ impl Targets {
     /// [`Self::for_move`]'s targets for a selection moved by one of its anchors (#7411) or by a
     /// point of a path's stroke or outline (#8568): the path segments of the art but `exclude` too,
     /// which that point lands on ([`Self::snap_onto_path`]), as a dragged anchor does with Direct
-    /// Selection.
+    /// Selection. With Smart Guides › Snap Moved Objects by Nearest Point, also for a selection
+    /// grabbed inside its art ([`Self::snap_moved_art`]).
     pub fn for_move_by_anchor(cx: &ToolContext, exclude: &[NodeId]) -> Self {
         Self::moving(cx, exclude, Gather::Segments)
     }
@@ -1201,7 +1205,8 @@ impl Targets {
                 return;
             }
             let Some(b) = leaf_bounds(n, &symbols).filter(|b| art.keeps(*b)) else { return };
-            let corners = boxes.then(|| box_corners(n, &symbols)).flatten().filter(|c| turned(*c));
+            let all_corners = boxes.then(|| box_corners(n, &symbols)).flatten();
+            let corners = all_corners.filter(|c| turned(*c));
             if !anchors_left && corners.is_none() {
                 return;
             }
@@ -1257,6 +1262,11 @@ impl Targets {
                 if matches!(gather, Gather::Midpoints | Gather::Segments | Gather::Drawing) {
                     t.push_box_sides(corners);
                 }
+            } else if let Some(corners) = all_corners
+                && gather == Gather::Segments
+                && t.upright_corners.len() < BUDGET
+            {
+                t.upright_corners.extend(corners);
             }
             if anchors_left {
                 t.push_rect(b, Kind::Edge);
@@ -1839,10 +1849,8 @@ impl Targets {
     /// [`Self::snap_onto_path`] for a selection held by a point `p` of a path's edge, its bounds
     /// now `r` (#8568). Where paths cross, or on a curved segment, the point lands as
     /// `snap_onto_path` lands it. On a straight segment, the selection then slides along that
-    /// segment, so the point stays on it, until its bounds line up with the other art or are spaced
-    /// evenly with it ([`Self::snap_rects_along`]), else until they line up with a ruler guide of
-    /// `rulers` ([`Self::snap_moved_along_to_rulers`]). A slide goes at most twice `tol` and not
-    /// past the segment's ends. With nothing in line to slide to, the point lands on the segment's
+    /// segment, so the point stays on it, into line ([`Self::slide_into_line`]), at most twice `tol`
+    /// and not past the segment's ends. With nothing in line to slide to, the point lands on the segment's
     /// middle when that is in reach. Returns where the point goes and the guides.
     pub(crate) fn snap_held_onto_path(&self, p: Point, r: Rect, tol: f64, rulers: Option<&Targets>) -> Option<(Point, Vec<Overlay>)> {
         let straight_at = self.nearest_segment(p, tol).and_then(|(seg, q)| {
@@ -1854,19 +1862,34 @@ impl Targets {
             return self.snap_onto_path(p, tol, rulers);
         };
         let u = (l.p1 - l.p0) / len;
-        let moved = r + (q - p);
         // How far the point may slide each way: twice `tol`, and not past the segment's ends.
         let at = (q - l.p0).dot(u);
         let within = ((-at).max(-2.0 * tol), (len - at).min(2.0 * tol));
-        let slide = Some(self.slide_rects_along(&[moved], u, tol, within))
-            .filter(|(.., hit)| *hit)
-            .or_else(|| rulers.map(|t| t.slide_moved_along_to_rulers(q, moved, u, tol, within)).filter(|(.., hit)| *hit));
-        let Some((s, mut ov, _)) = slide else { return self.snap_onto_path(p, tol, rulers) };
+        let Some((s, mut ov)) = self.slide_into_line(q, r + (q - p), u, tol, within, rulers) else { return self.snap_onto_path(p, tol, rulers) };
         let q = q + s;
-        // The point's label is "path", the label a ruler guide's slide puts there too.
-        ov.retain(|o| !matches!(o, Overlay::Label { .. }));
         ov.extend(self.label(q, Kind::Edge.label()));
         Some((q, ov))
+    }
+
+    /// Slide a selection that touches a straight segment at `q`, its bounds now `r`, along the
+    /// segment's unit direction `u` by a way of `within` (the least and the most), until its bounds
+    /// line up with the other art or are spaced evenly with it ([`Self::snap_rects_along`]), else until
+    /// they line up with a ruler guide of `rulers` ([`Self::snap_moved_along_to_rulers`]). Returns the
+    /// slide and its lines, without a label, or None with nothing in line to slide to.
+    pub(super) fn slide_into_line(
+        &self,
+        q: Point,
+        r: Rect,
+        u: Vec2,
+        tol: f64,
+        within: (f64, f64),
+        rulers: Option<&Targets>,
+    ) -> Option<(Vec2, Vec<Overlay>)> {
+        let (s, mut ov, _) = Some(self.slide_rects_along(&[r], u, tol, within))
+            .filter(|(.., hit)| *hit)
+            .or_else(|| rulers.map(|t| t.slide_moved_along_to_rulers(q, r, u, tol, within)).filter(|(.., hit)| *hit))?;
+        ov.retain(|o| !matches!(o, Overlay::Label { .. }));
+        Some((s, ov))
     }
 
     /// The middle of a target segment ([`halfway`]) nearest `p`, within `tol`. Of the path segments a
@@ -2369,17 +2392,17 @@ impl Targets {
     /// `tol` of it, else onto an angled guide within `tol` of it, and on an axis where none does
     /// and that is not `taken` (x, y) already, the edge or centre of `r` nearest a guide running
     /// past it within `tol` goes onto it (#5746). Returns the shift, the guides (none when nothing
-    /// lines up) and whether a guide held the grabbed point.
-    pub(crate) fn snap_moved_to_rulers(&self, p: Point, r: Option<Rect>, tol: f64, taken: [bool; 2]) -> (Vec2, Vec<Overlay>, bool, bool) {
+    /// lines up), whether a guide held the grabbed point, and the axes (x, y) a guide put in line.
+    pub(crate) fn snap_moved_to_rulers(&self, p: Point, r: Option<Rect>, tol: f64, taken: [bool; 2]) -> (Vec2, Vec<Overlay>, bool, [bool; 2]) {
         let (q, mut ov, held) = self.snap_line_up(p, tol, &[], &[]);
         // The grabbed point near an angled ruler guide lands on it.
         if !held.contains(&true)
             && let Some(q) = self.on_ruler_line(p, tol)
         {
-            return (q - p, self.label(q, Kind::Guide.label()).into_iter().collect(), true, true);
+            return (q - p, self.label(q, Kind::Guide.label()).into_iter().collect(), true, [true; 2]);
         }
         let mut d = q - p;
-        let Some(r) = r.map(|r| r + d) else { return (d, ov, held.contains(&true), held.contains(&true)) };
+        let Some(r) = r.map(|r| r + d) else { return (d, ov, held.contains(&true), held) };
         // The guide upright (`vertical`) or level nearest one of `vs`, running past `r` across.
         let nearest = |vertical: bool, vs: [f64; 3]| {
             let (c, half) =
@@ -2406,7 +2429,7 @@ impl Targets {
         if lined && !held.contains(&true) {
             ov.extend(self.label(p + d, "align"));
         }
-        (d, ov, held.contains(&true), lined || held.contains(&true))
+        (d, ov, held.contains(&true), [held[0] || hx.is_some(), held[1] || hy.is_some()])
     }
 
     /// [`Self::snap_moved_to_rulers`] for a selection a move Shift keeps to its line (through the
