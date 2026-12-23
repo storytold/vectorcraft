@@ -15,7 +15,7 @@ use super::compose::{
 use super::options::FlattenOptions;
 use super::underlap::{image_underlap, underlap};
 use super::{
-    Affine, Appearance, AppearanceItem, Arc, BTreeSet, BlendMode, Color, ColorMode, Document, EngineError, FillLayer, FillRule, ImageBlob,
+    Affine, Appearance, AppearanceItem, Arc, BTreeSet, BlendMode, Color, ColorMode, Document, Effect, EngineError, FillLayer, FillRule, ImageBlob,
     ImageObject, Inks, Knockout, MAX_PIXELS, Node, NodeId, NodeKind, Paint, PathData, Rect, Result, Swatch, composite, effects, isolated_doc, leaves,
     planes_cmyk, po, separate, shape_node, shapes, try_outline_strokes_with_retry, unique_key,
 };
@@ -297,7 +297,8 @@ fn plan_keeping(
     vectorcraft_doc::cancel::check()?;
     let groups = groups(src, roots, &plain, &reaches, &see_through, o)?;
     let mut queue = if preserve_source_order {
-        split_placed_source_groups(src, roots, &reaches, groups)?
+        let blending: Vec<bool> = plain.iter().map(reads_backdrop).collect();
+        split_placed_source_groups(src, roots, &reaches, &blending, groups)?
     } else {
         groups.into_iter().map(|group| (group, false)).collect()
     };
@@ -500,14 +501,41 @@ impl LayerBounds {
         vectorcraft_doc::cancel::check()?;
         Ok(children[0].overlaps_earlier(run, extent)? || children[1].overlaps_earlier(run, extent)?)
     }
+
+    /// The first run from `floor` on and before `run` that overlaps `extent`, or `run`.
+    fn first_overlap(&self, floor: usize, run: usize, extent: Rect) -> Result<usize> {
+        if self.first_run >= run || self.bounds.intersect(extent).area() <= 0.0 {
+            return Ok(run);
+        }
+        let Some(children) = &self.children else { return Ok(if self.first_run >= floor { self.first_run } else { run }) };
+        vectorcraft_doc::cancel::check()?;
+        let run = children[0].first_overlap(floor, run, extent)?;
+        children[1].first_overlap(floor, run, extent)
+    }
+}
+
+/// Whether `n` paints something in a blend mode other than Normal over the art below it, its
+/// shadows and outer glows included.
+fn reads_backdrop(n: &Node) -> bool {
+    let blends = |fx: &[Effect]| effects::raster_effects(fx).iter().any(|fx| fx.is_below() && fx.mode().is_some_and(|m| m != BlendMode::Normal));
+    // The pieces of a compound path don't paint.
+    let members = n.children().filter(|_| !matches!(n.kind, NodeKind::Compound { .. })).into_iter().flatten();
+    n.visible
+        && (n.blend != BlendMode::Normal
+            || blends(&n.appearance.effects)
+            || n.appearance.items.iter().any(|i| effects::draws_effects(n, i) && blends(i.effects()))
+            || (!n.isolate && (n.blends_through_with(&mut |_| false) || members.into_iter().any(|c| reads_backdrop(c)))))
 }
 
 /// Consecutive selected roots can be combined across containers. Unselected artwork in
-/// between them must retain its paint order.
+/// between them must retain its paint order. Art in several layers stays in its layers, but for art
+/// that blends with art under it (`blending`): that is flattened with it, in the upper layer, when
+/// the layers of both and of the art in between print, show and are templates alike.
 fn split_placed_source_groups(
     src: &Document,
     roots: &[NodeId],
     reaches: &[Option<Rect>],
+    blending: &[bool],
     groups: Vec<Vec<usize>>,
 ) -> Result<Vec<(Vec<usize>, bool)>> {
     #[derive(Clone, Copy, Default)]
@@ -571,17 +599,39 @@ fn split_placed_source_groups(
                     indexes.insert(state, index);
                 }
             }
-            for (index, (run, state)) in replacements.into_iter().enumerate() {
+            // The runs that flatten together: those from the first one that a run blends with to it.
+            let mut merged: Vec<std::ops::Range<usize>> = vec![];
+            // Where the runs in layers of the same kind as the current one start.
+            let mut alike = 0;
+            for (index, (run, state)) in replacements.iter().enumerate() {
+                if replacements[alike].1 != *state {
+                    alike = index;
+                }
+                let (mut first, mut start) = (index, index);
+                if let Some(bounds) = state.and_then(|state| indexes.get(&state)) {
+                    for extent in run.iter().filter(|i| blending[**i]).filter_map(|&i| reaches[i].filter(finite)) {
+                        first = bounds.first_overlap(alike, first, extent)?;
+                    }
+                }
+                while let Some(last) = merged.pop_if(|last| last.end > first) {
+                    start = last.start;
+                }
+                merged.push(start..index + 1);
+            }
+            for range in merged {
+                let start = range.start;
+                let state = replacements[start].1;
+                let run: Vec<usize> = replacements[range].iter().flat_map(|(run, _)| run.iter().copied()).collect();
                 let mut keep_alpha = false;
                 if let Some(bounds) = state.and_then(|state| indexes.get(&state)) {
                     for extent in run.iter().filter_map(|&i| reaches[i].filter(finite)) {
-                        if bounds.overlaps_earlier(index, extent)? {
+                        if bounds.overlaps_earlier(start, extent)? {
                             keep_alpha = true;
                             break;
                         }
                     }
                 }
-                split.push((run.to_vec(), keep_alpha));
+                split.push((run, keep_alpha));
             }
         }
     }
@@ -3022,13 +3072,13 @@ pub(super) fn group_flattened_layers(d: &mut Document, plan: &mut Plan) -> Resul
 }
 
 /// Put the visible art of layer `id` in one group with the layer's clipping, transparency and
-/// appearance, which the layer loses. → the group. The guides in the layer and its sublayers stay
-/// in the layer. Hidden art goes above the group, in a hidden sublayer that keeps the layer's look
-/// ([`take_hidden`]).
+/// appearance, which the layer loses. → the group. The guides in the layer and in its sublayers and
+/// groups stay in the layer. Hidden art goes above the group, in hidden sublayers that keep the
+/// layer's look ([`take_hidden`]).
 fn group_layer_art(d: &mut Document, id: NodeId) -> Result<NodeId> {
     let mut layer = d.node(id).cloned().ok_or(EngineError::NoNode(id))?;
     let mut guides = vec![];
-    let hidden = take_hidden(d, &mut layer, &mut guides).map(|mut h| {
+    let hidden = take_hidden(d, &mut layer, false, &mut guides).into_iter().map(|mut h| {
         h.visible = false;
         Arc::new(h)
     });
@@ -3044,13 +3094,36 @@ fn group_layer_art(d: &mut Document, id: NodeId) -> Result<NodeId> {
     Ok(group)
 }
 
-/// Take the hidden objects of `layer` and its visible sublayers out of it, and their guides into
-/// `guides`. → a copy of the layer that holds the hidden objects alone, with an unpainted copy of
-/// the clipping path of a clipping layer; `None` without hidden objects.
-fn take_hidden(d: &mut Document, layer: &mut Node, guides: &mut Vec<Arc<Node>>) -> Option<Node> {
+/// Whether the members of group `n` are parts of one live object, which can keep hidden parts such
+/// as the source image of an Image Trace object.
+fn is_live_group(n: &Node) -> bool {
+    let x = n.extras();
+    n.is_compound_shape()
+        || x.trace.is_some()
+        || crate::cmd::buildcmds::is_trace_group(n)
+        || x.shaper.is_some()
+        || x.graph.is_some()
+        || x.dimension.is_some()
+        || x.flare.is_some()
+        || x.objects_on_path.is_some()
+        || x.generated.is_some()
+        || x.live_paint_gaps.is_some()
+        || x.clip_pieces
+        || vectorcraft_tools::builder::is_live_paint(n)
+}
+
+/// Take the hidden objects of `layer`, a layer or group, and of its visible sublayers and groups out
+/// of it, and their guides into `guides`. Live objects ([`is_live_group`]) keep all their parts.
+/// → a copy of the layer that holds the hidden objects alone, with an unpainted copy of the
+/// clipping path of a clipping layer or clip group; nothing without hidden objects. The fills and
+/// strokes of a layer paint the region of its clipping path, and of those of the clip groups in it,
+/// which the flat art already shows: a copy that clips has none, and the clip groups in a layer that
+/// has some, or that is in one that has some (`painted`), go in a second copy without them.
+fn take_hidden(d: &mut Document, layer: &mut Node, painted: bool, guides: &mut Vec<Arc<Node>>) -> Vec<Node> {
     let clips = layer.clips();
+    let painted = !clips && (painted || !layer.appearance.items.is_empty());
     let children = layer.children_mut().map(std::mem::take).unwrap_or_default();
-    let (mut shown, mut hidden) = (vec![], vec![]);
+    let (mut shown, mut hidden, mut clipped) = (vec![], vec![], vec![]);
     for (i, mut c) in children.into_iter().enumerate() {
         if i == 0 && clips {
             shown.push(c);
@@ -3059,34 +3132,51 @@ fn take_hidden(d: &mut Document, layer: &mut Node, guides: &mut Vec<Arc<Node>>) 
         } else if !c.visible {
             hidden.push(c);
         } else {
-            if c.is_layer() {
-                hidden.extend(take_hidden(d, Arc::make_mut(&mut c), guides).map(Arc::new));
+            if c.is_layer() || (matches!(c.kind, NodeKind::Group { .. }) && !is_live_group(&c)) {
+                for copy in take_hidden(d, Arc::make_mut(&mut c), painted, guides) {
+                    let to = if painted && shows_clip(&copy) { &mut clipped } else { &mut hidden };
+                    to.push(Arc::new(copy));
+                }
             }
             shown.push(c);
         }
     }
-    let copy = (!hidden.is_empty()).then(|| {
+    let mut copies = vec![];
+    for (mut members, paints) in [(hidden, !clips), (clipped, false)] {
+        if members.is_empty() {
+            continue;
+        }
         // The layer holds nothing here.
         let mut copy = d.reid(layer);
-        let outline = shown.first().filter(|_| clips).and_then(|c| effects::clip_outline(c));
-        copy.set_clips(outline.is_some());
-        if let Some((path, fill_rule)) = outline {
-            let mut clip = shape_node(d, PathData::from_bezpath(&path), None);
+        if let Some(clip) = shown.first().filter(|_| clips) {
+            // Nothing to clip by hides the clipped art, as in the compositor.
+            let (path, fill_rule) =
+                effects::clip_outline(clip).map_or((PathData::default(), FillRule::NonZero), |(path, rule)| (PathData::from_bezpath(&path), rule));
+            let mut clip = shape_node(d, path, None);
             if let NodeKind::Path { rule, .. } | NodeKind::Compound { rule, .. } = &mut clip.kind {
                 *rule = fill_rule;
             }
             clip.set_clipping_path(true);
-            hidden.insert(0, Arc::new(clip));
+            members.insert(0, Arc::new(clip));
+        }
+        if !paints {
+            copy.appearance.items.clear();
+            copy.appearance.contents_index = None;
         }
         if let Some(ch) = copy.children_mut() {
-            *ch = hidden;
+            *ch = members;
         }
-        copy
-    });
+        copies.push(copy);
+    }
     if let Some(ch) = layer.children_mut() {
         *ch = shown;
     }
-    copy
+    copies
+}
+
+/// Whether `n` is or shows a clip group or clipping layer.
+fn shows_clip(n: &Node) -> bool {
+    n.visible && (n.clips() || n.children().into_iter().flatten().any(|c| shows_clip(c)))
 }
 
 fn sanitize_container_transparency(n: &mut Node) {
@@ -5301,12 +5391,15 @@ mod tests {
         assert_ne!(parents[0], parents[1]);
         let empty_group = Node::group(independent.alloc_id(), vec![]);
         independent.insert(Some(parents[0]), 1, empty_group).unwrap();
-        assert_eq!(split_placed_source_groups(&independent, &root_ids, &[None, None], vec![vec![0, 1]]).unwrap(), vec![(vec![0, 1], false)]);
+        assert_eq!(
+            split_placed_source_groups(&independent, &root_ids, &[None, None], &[false, false], vec![vec![0, 1]]).unwrap(),
+            vec![(vec![0, 1], false)]
+        );
         for parent in parents {
             independent.node_mut(parent).unwrap().opacity = 0.5;
         }
         assert_eq!(
-            split_placed_source_groups(&independent, &root_ids, &[None, None], vec![vec![0, 1]]).unwrap(),
+            split_placed_source_groups(&independent, &root_ids, &[None, None], &[false, false], vec![vec![0, 1]]).unwrap(),
             vec![(vec![0], false), (vec![1], false)]
         );
         let params = json!({"ids": copies, "textToOutlines": true, "highlight": "outlinedText"});
@@ -5377,6 +5470,77 @@ mod tests {
         let planned = plan_placed_sources(&doc, &[bottom, top], &FlattenOptions::default(), false).unwrap();
         let roots: Vec<_> = planned.flat.iter().map(|f| f.roots.clone()).collect();
         assert_eq!(roots, [vec![bottom], vec![top]], "each layer keeps its own flat art");
+    }
+
+    /// Art that blends with art of a lower layer, through its own or its layer's blend mode or its
+    /// shadow's, is flattened with it, and with the art in the layers between them. It stays apart
+    /// from art it doesn't overlap and from art in a layer that doesn't print.
+    #[test]
+    fn placed_source_flattening_blends_across_layers() {
+        // Red and blue squares from `x`, each in a layer of its own, bottom first.
+        let layers = |xs: &[f64]| {
+            let mut doc = Document::new(200.0, 100.0);
+            let mut out = vec![];
+            for (i, &x) in xs.iter().enumerate() {
+                let layer = if i == 0 { doc.default_layer().unwrap() } else { doc.add_layer(None) };
+                let (id, color) = (doc.alloc_id(), if i % 2 == 0 { Color::rgb(0.0, 0.0, 1.0) } else { Color::rgb(1.0, 0.0, 0.0) });
+                let look = Appearance::basic(Paint::solid(color), Paint::None, 0.0);
+                doc.insert(Some(layer), 0, Node::path(id, shapes::rectangle(Rect::new(x, 0.0, x + 40.0, 40.0)), look)).unwrap();
+                out.push((layer, id));
+            }
+            (doc, out)
+        };
+        let flat = |doc: &Document, roots: &[NodeId]| -> Vec<Vec<NodeId>> {
+            let planned = plan_placed_sources(doc, roots, &FlattenOptions::default(), false).unwrap();
+            planned.flat.iter().map(|f| f.roots.clone()).collect()
+        };
+
+        let (mut doc, ids) = layers(&[0.0, 20.0]);
+        let [(lower, below), (upper, above)] = ids[..] else { panic!("two layers") };
+        for layer in [lower, upper] {
+            doc.node_mut(layer).unwrap().blend = BlendMode::Multiply;
+        }
+        let planned = plan_placed_sources(&doc, &[lower, upper], &FlattenOptions::default(), false).unwrap();
+        assert_eq!(planned.flat.len(), 1, "the layers flatten together");
+        assert_eq!(planned.flat[0].roots, [lower, upper]);
+        let overlap = planned.flat[0].regions.iter().find(|(path, _)| path.bounds().is_some_and(|b| b.contains(craft_geom::Point::new(30.0, 20.0))));
+        let (_, fill) = overlap.expect("a region where the squares overlap");
+        assert!(matches!(&fill.paint, Paint::Solid { color, .. } if color.to_rgba8(1.0)[..3] == [0, 0, 0]), "red over blue in Multiply is black");
+
+        for layer in [lower, upper] {
+            doc.node_mut(layer).unwrap().blend = BlendMode::Normal;
+        }
+        doc.node_mut(above).unwrap().blend = BlendMode::Multiply;
+        assert_eq!(flat(&doc, &[below, above]), [vec![below, above]], "the blend mode of an object");
+        let NodeKind::Layer { printable, .. } = &mut doc.node_mut(lower).unwrap().kind else { panic!("a layer") };
+        *printable = false;
+        assert_eq!(flat(&doc, &[below, above]), [vec![above]], "the lower layer doesn't print");
+
+        let (mut doc, ids) = layers(&[0.0, 20.0]);
+        let [(_, below), (_, above)] = ids[..] else { panic!("two layers") };
+        let shadow = Effect { id: "stylize.dropShadow".into(), params: json!({"mode": "multiply"}), visible: true };
+        doc.node_mut(above).unwrap().appearance.effects.push(shadow);
+        assert_eq!(flat(&doc, &[below, above]), [vec![below, above]], "the blend mode of a shadow");
+
+        // The top square overlaps the bottom one alone, under a layer that doesn't print.
+        let (mut doc, ids) = layers(&[0.0, 10.0, 45.0, -20.0]);
+        for (_, id) in &ids {
+            doc.node_mut(*id).unwrap().opacity = 0.5;
+        }
+        doc.node_mut(ids[3].1).unwrap().blend = BlendMode::Multiply;
+        let NodeKind::Layer { printable, .. } = &mut doc.node_mut(ids[1].0).unwrap().kind else { panic!("a layer") };
+        *printable = false;
+        let ids: Vec<NodeId> = ids.into_iter().map(|(_, id)| id).collect();
+        assert_eq!(flat(&doc, &ids), ids.iter().map(|id| vec![*id]).collect::<Vec<_>>(), "each square stays in its layer");
+
+        // The third square overlaps the bottom one, but not the one between them.
+        let (mut doc, ids) = layers(&[0.0, 30.0, -20.0, 100.0]);
+        for (_, id) in &ids {
+            doc.node_mut(*id).unwrap().opacity = 0.5;
+        }
+        let ids: Vec<NodeId> = ids.into_iter().map(|(_, id)| id).collect();
+        doc.node_mut(ids[2]).unwrap().blend = BlendMode::Multiply;
+        assert_eq!(flat(&doc, &ids), [ids[..3].to_vec(), vec![ids[3]]], "the art between them too, and no art elsewhere");
     }
 
     #[test]

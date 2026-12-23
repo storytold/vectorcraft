@@ -68,16 +68,19 @@ pub(super) fn target_roots(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
 
 /// Whether layer `n` of `d` flattens as one object, with its own opacity, blend mode, opacity mask
 /// and raster effects: it has such transparency, it paints, it is not a template, and its visible
-/// art and that of its sublayers is unlocked and in sublayers that print as it does and are not
-/// templates. Guides don't count. The art of a layer at 0% opacity stays: flattened with the
+/// art and that of its sublayers and groups is unlocked and in sublayers that print as it does and
+/// are not templates. Guides don't count. The art of a layer at 0% opacity stays: flattened with the
 /// layer, nothing of it would be left.
 fn flattens_whole(d: &Document, n: &Node) -> bool {
+    fn art(n: &Node) -> impl Iterator<Item = &Node> {
+        n.children().into_iter().flatten().map(|c| &**c).filter(|c| c.visible && !c.is_guide())
+    }
     fn unlocked(n: &Node, editable: &dyn Fn(NodeId) -> bool) -> bool {
-        n.children()
-            .into_iter()
-            .flatten()
-            .filter(|c| c.visible && !c.is_guide())
-            .all(|c| editable(c.id) && (!c.is_layer() || (output(c) == output(n) && unlocked(c, editable))))
+        art(n).all(|c| editable(c.id) && if c.is_layer() { output(c) == output(n) && unlocked(c, editable) } else { !holds_locked(c) })
+    }
+    // Whether a group or other object holds visible locked art, at any depth.
+    fn holds_locked(n: &Node) -> bool {
+        art(n).any(|c| c.locked || holds_locked(c))
     }
     // Whether a layer prints and is a template.
     fn output(n: &Node) -> Option<(bool, bool)> {

@@ -10961,15 +10961,21 @@ one undo step. A layer or sublayer in `ids` with opacity, a blend mode, an opaci
 fills or strokes of its own is flattened with them as one object: the flat art stays in the layer, unless it takes the
 place of an object in another layer that it is flattened with (see below), and the layer goes
 back to full opacity, Normal mode and no mask or appearance. Its guides stay in it, and its hidden objects go in a hidden
-sublayer above the flat art that keeps the layer's look. The command fails and changes nothing when that sublayer would
-nest hidden objects more than 32 deep. A template layer, a layer at 0% opacity, and a layer that holds visible locked art
-or a visible sublayer that differs from it in Print or Template keep their own transparency. They, and layers without
-transparency of their own, stand for the art in them and in their sublayers. Without `ids`, a layer with transparency of
+sublayer above the flat art that keeps the layer's look, those of its visible sublayers and groups in copies of them.
+A copy that clips has no fills or strokes of its own. When a layer or group has some, the copies of the clip groups in
+it go in a second copy without them, so a layer can leave two hidden sublayers. Hidden parts of a live object, such as the source image of an Image Trace object, are removed with it. The command fails and
+changes nothing when that sublayer would nest hidden objects more than 32 deep. A template layer, a layer at 0% opacity,
+and a layer that holds visible locked art (at any depth, in groups too) or a visible sublayer that differs from it in
+Print or Template keep their own transparency. They, and layers without transparency of their own, stand for the art in them and in their sublayers. Without `ids`, a layer with transparency of
 its own that is targeted in the Layers panel counts with the selection while all of its art is selected. Hidden and
 locked objects in `ids` or directly in the layers and sublayers that stand for their art stay as they are. A group or
 other object is flattened as a whole:
 `textToOutlines` and `strokesToOutlines` can also outline hidden and locked art inside it, `preserveOverprints: false`
-clears the overprints of that art too, and when regions or an image replace the object, its hidden art is removed.
+clears the overprints of that art too, and when regions or an image replace the object, its locked art goes with it. So
+does its hidden art, unless the object is replaced as part of a layer.
+When `textToOutlines` places the copies of a Repeat, art in different layers stays in its layers, but for art that blends
+in a mode other than Normal, or has a shadow or outer glow that does: it is flattened with the art it overlaps in lower
+layers, in the upper layer, when those layers print, show and are templates alike.
 The targets split into groups. A group holds each object with transparency and every object it
 overlaps, counting 1 pt around each object for antialiasing. It also holds each object without transparency that
 overlaps a member in the same way and lies above that member but below the group's topmost object, whose place the
