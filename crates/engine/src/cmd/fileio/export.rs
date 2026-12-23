@@ -1,8 +1,9 @@
 //! `document.export`, `document.serialize`, `document.exportSelection`, `document.exportForOffice`.
 
 use std::borrow::Cow;
-use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::cell::{OnceCell, RefCell};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -11,7 +12,7 @@ use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobe
 
 use crate::DocState;
 
-use super::super::place::document::with_placed_files;
+use super::super::place::document::{PlacedLinks, placed_links, with_placed_files};
 use super::super::{Result, Session, bad, check_switches, edit, number_or, switch_or, text_param};
 use super::encode::{page_uses_paths, with_single_artboard};
 use super::{
@@ -865,15 +866,89 @@ impl<'a> ObjectCrops<'a> {
 /// files back ([`with_placed_files`]), once for every object measured, and read.
 pub(crate) struct OutputCrops {
     doc: Document,
-    /// `doc` with the placed files of the objects measured back.
+    /// `doc` with those placed files of the objects measured back that they all link to in one way.
+    shared: Document,
+    /// `shared` with the files in `links` back too.
     full: Document,
+    /// The links to the files that the objects measured link to in more than one way. For the crops
+    /// that [`Self::own`] makes, the links that their objects have to those files.
+    links: PlacedLinks,
+    /// The crops made for objects with other links ([`Self::own`]), by those links.
+    apart: RefCell<BTreeMap<PlacedLinks, Rc<OutputCrops>>>,
+    /// Do the layers and groups met show a file with more than one link by themselves, without the
+    /// objects they hold ([`Self::shows_relinked`])?
+    holders: RefCell<HashMap<NodeId, bool>>,
+    /// Do the symbols, patterns and graph designs of `doc` link to the files they show in all the
+    /// ways of `links`? They count in the crop of every object.
+    resources_agree: OnceCell<bool>,
 }
 
 impl OutputCrops {
     /// For the crops of objects `ids` of `doc`, each alone or some together: the files that just
     /// other objects show are not opened ([`all_crops`]).
     pub(crate) fn of(doc: &Document, ids: &[NodeId]) -> Self {
-        Self { doc: doc.clone(), full: with_placed_files(doc, &all_crops(doc, ids)).into_owned() }
+        let part = all_crops(doc, ids);
+        let (relinked, once): (PlacedLinks, PlacedLinks) = placed_links(&part).into_iter().partition(|(_, links)| links.len() > 1);
+        let shared = with_placed_files(doc, &part, &once).into_owned();
+        Self::over(doc.clone(), shared, &part, relinked)
+    }
+
+    /// The crops of the objects in `part` of `doc`, with the files in `links` put back in `shared`.
+    fn over(doc: Document, shared: Document, part: &Document, links: PlacedLinks) -> Self {
+        let full = with_placed_files(&shared, part, &links).into_owned();
+        Self { doc, shared, full, links, apart: Default::default(), holders: Default::default(), resources_agree: OnceCell::new() }
+    }
+
+    /// Does `n`, with everything in it and the art of its brushes, show a placed file that the
+    /// objects measured here link to in more than one way?
+    fn shows_relinked(&self, n: &Node) -> bool {
+        let mut found = false;
+        vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| {
+            found |= matches!(&c.kind, NodeKind::PlacedDocument(p) if self.links.contains_key(&p.key));
+        });
+        found || vectorcraft_brush::brush_dependencies(&self.doc, &[n]).iter().any(|p| self.links.contains_key(&p.key))
+    }
+
+    /// Can object `id` link to the files in `links` in other ways than those? Only when it, or what
+    /// the layers and groups that hold it apply to it, shows such a file. The other objects in those
+    /// are not looked at.
+    fn may_differ(&self, id: NodeId) -> bool {
+        let Some(path) = self.doc.ancestry(id) else { return false };
+        self.doc.node(id).is_some_and(|n| self.shows_relinked(n))
+            || path
+                .iter()
+                .rev()
+                .skip(1)
+                .filter_map(|holder| self.doc.node(*holder))
+                .any(|n| *self.holders.borrow_mut().entry(n.id).or_insert_with(|| self.shows_relinked(&holder_part(n, vec![], false))))
+    }
+
+    /// The crops of objects `ids` alone, when other objects measured here link to a file they show in
+    /// another way: a file found just through such a link is not theirs, as when they are exported
+    /// alone. `None` when the links are the same. Objects with the same links share one read of
+    /// those files, and the files linked in one way are not read again.
+    pub(crate) fn own(&self, ids: &[NodeId]) -> Option<Rc<Self>> {
+        if self.links.values().all(|links| links.len() < 2) {
+            return None;
+        }
+        let links_in = |part: &Document| {
+            let mut links = placed_links(part);
+            links.retain(|key, _| self.links.contains_key(key));
+            links
+        };
+        let agree = |links: &PlacedLinks| links.iter().all(|(key, links)| self.links.get(key) == Some(links));
+        let resources_agree = || *self.resources_agree.get_or_init(|| agree(&links_in(&all_crops(&self.doc, &[]))));
+        if !ids.iter().any(|id| self.may_differ(*id)) && resources_agree() {
+            return None;
+        }
+        let part = all_crops(&self.doc, ids);
+        let links = links_in(&part);
+        if agree(&links) {
+            return None;
+        }
+        let mut apart = self.apart.borrow_mut();
+        let own = apart.entry(links.clone()).or_insert_with(|| Rc::new(Self::over(self.doc.clone(), self.shared.clone(), &part, links)));
+        Some(own.clone())
     }
 
     /// What `measure` finds of the document with its files back, those that the crops of any of `ids`
@@ -891,8 +966,12 @@ impl OutputCrops {
         measure(&self.full)
     }
 
-    /// The [`export_crop`] of objects `ids`.
+    /// The [`export_crop`] of objects `ids`, with the files found through their own links
+    /// ([`Self::own`]).
     pub(crate) fn crop(&self, ids: &[NodeId]) -> Option<craft_geom::Rect> {
+        if let Some(own) = self.own(ids) {
+            return own.crop(ids);
+        }
         self.measure_reading(alone(&self.full, ids), |full| export_crop(full, ids))
     }
 

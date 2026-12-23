@@ -360,8 +360,12 @@ fn a_draft_tries_a_file_it_cannot_read_once() {
 /// How many times the draft tests tried to read `draft-3d-missing` again.
 static MISSING_READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// The files the draft tests read again; `draft-3d-missing` cannot be read.
+/// The files the draft tests read again; `draft-3d-missing` cannot be read. `read-drawn-files-links`
+/// is read again only at `/art/moved.vectorcraft`.
 fn read_draft_files_again(p: &PlacedDocument) -> Option<Vec<u8>> {
+    if p.key == "read-drawn-files-links" {
+        return (p.link.path == "/art/moved.vectorcraft").then(|| b"nib".to_vec());
+    }
     if p.key == "draft-3d-missing" {
         MISSING_READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         return None;
@@ -1321,6 +1325,33 @@ fn read_drawn_files_reads_the_files_of_brush_art_and_leaves_out_hidden_ones() {
     placed_document::read_drawn_files(&d);
     assert!(read(brushed), "the brush draws it");
     assert!(!read(hidden), "nothing draws it");
+}
+
+/// A placed file that shows one file twice, first through a link it can't be read by: the second link
+/// is tried too.
+#[test]
+fn read_drawn_files_tries_each_link_to_a_nested_file() {
+    let _serial = serial();
+    vectorcraft_doc::placed_document::set_loader(gated_blue_page);
+    vectorcraft_doc::placed_document::set_file_reader(read_draft_files_again);
+    let (outer, nested) = ("read-drawn-files-outer", "read-drawn-files-links");
+    let broken = placed_node(2, nested, 40.0, 20.0, Affine::IDENTITY);
+    let mut moved = placed_node(3, nested, 40.0, 20.0, Affine::IDENTITY);
+    let NodeKind::PlacedDocument(p) = &mut moved.kind else { panic!("a placed document") };
+    p.link.path = "/art/moved.vectorcraft".into();
+    let p = p.clone();
+    let mut file = Document::new(40.0, 20.0);
+    file.images.insert(nested.into(), preview_only_doc(nested).images[nested].clone());
+    let art = Node::group(NodeId(4), vec![Arc::new(broken), Arc::new(moved)]);
+
+    let mut d = doc_with(outer, b"outer");
+    let bytes = d.images[outer].bytes.clone();
+    let NodeKind::PlacedDocument(shown) = placed_node(50, outer, 40.0, 20.0, Affine::IDENTITY).kind else { panic!("a placed document") };
+    d.keep_placed_read(&shown, bytes, (file, art, Rect::new(0.0, 0.0, 40.0, 20.0)));
+    let _reads = d.use_prepared_placed_reads();
+    assert!(vectorcraft_doc::placed_document::read_cached(&p).is_none(), "nothing is read yet");
+    placed_document::read_drawn_files(&d);
+    assert!(vectorcraft_doc::placed_document::read_cached(&p).is_some(), "the link that works is not tried");
 }
 
 /// Files in the art of brushes that only a hidden path, a path in a hidden group or one in a template

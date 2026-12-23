@@ -62,7 +62,10 @@ fn sheet(s: &Session, p: &Value, ids: Vec<NodeId>, cmd: &str) -> Result<(CssShee
     let sheet = output.measure(&pictures, |full| {
         let drawn = full.without_template_sublayers();
         let crops = ObjectCrops::new(full, &drawn);
-        css_rules_with(d, &ids, &opts, &|n| crops.get(n.id))
+        css_rules_with(d, &ids, &opts, &|n| match output.own(&[n.id]) {
+            Some(own) => own.crop(&[n.id]),
+            None => crops.get(n.id),
+        })
     });
     Ok((sheet, Some(output)))
 }

@@ -591,10 +591,33 @@ fn full_placed_documents(d: &Document) -> Cow<'_, Document> {
     with_placed_files_of(d, d, &vectorcraft_render::encode::measured_placed_keys(d))
 }
 
-/// `d` with the files back that the objects of `part` hold, which has some of its objects. Only the
-/// links in `part` are looked through, as when `part` is exported.
-pub(crate) fn with_placed_files<'a>(d: &'a Document, part: &Document) -> Cow<'a, Document> {
-    with_placed_files_of(d, part, &vectorcraft_render::encode::held_placed_keys(part))
+/// `d` with the files of `links` back, some of those that the objects of `part` hold
+/// ([`placed_links`]); `part` has some of the objects of `d`. Only the links in `part` are looked
+/// through, as when `part` is exported.
+pub(crate) fn with_placed_files<'a>(d: &'a Document, part: &Document, links: &PlacedLinks) -> Cow<'a, Document> {
+    with_placed_files_of(d, part, &links.keys().cloned().collect())
+}
+
+/// The path, relative path and hash of the links to each placed document, by its key.
+pub(crate) type PlacedLinks = BTreeMap<String, BTreeSet<(String, Option<String>, Option<String>)>>;
+
+/// The links [`with_placed_files`] looks through for the files that the objects of `part` hold. No
+/// file is opened.
+pub(crate) fn placed_links(part: &Document) -> PlacedLinks {
+    let keys = vectorcraft_render::encode::held_placed_keys(part);
+    let mut links = PlacedLinks::new();
+    if keys.is_empty() {
+        return links;
+    }
+    super::super::links::with_brush_art(part).visit_stored(|n, _| {
+        if let NodeKind::PlacedDocument(p) = &n.kind
+            && keys.contains(&p.key)
+        {
+            let link = (p.link.path.clone(), p.link.relative.clone(), p.link.hash.clone());
+            links.entry(p.key.clone()).or_default().insert(link);
+        }
+    });
+    links
 }
 
 /// `d` with the files of its placed documents of `keys` back, found through the links in `part`.

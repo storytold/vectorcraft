@@ -746,9 +746,15 @@ pub fn exact_placed_art(p: &PlacedDocument, blob: &ImageBlob, depth: usize) -> O
 /// them all ([`vectorcraft_doc::placed_document::read_cached`]). Hidden objects and template layers
 /// are left out. Every symbol, pattern and graph design of `doc` counts as drawn.
 pub fn read_drawn_files(doc: &Document) {
-    fn read(doc: &Document, art: Option<&Node>, depth: usize, seen: &mut HashSet<(String, usize)>) {
+    /// A file tried at a depth: its key, the path it is linked by, whether just its preview is stored,
+    /// and the depth. When it can't be read, another link to it or a copy of its bytes may give it.
+    type Tried = (String, String, bool, usize);
+    fn read(doc: &Document, art: Option<&Node>, depth: usize, seen: &mut HashSet<Tried>) {
         for p in &drawn_placements(doc, art, false) {
-            let Some(blob) = doc.images.get(&p.key).filter(|_| seen.insert((p.key.clone(), depth))) else { continue };
+            let Some(blob) = doc.images.get(&p.key) else { continue };
+            if !seen.insert((p.key.clone(), p.link.path.clone(), blob.is_proxy(), depth)) {
+                continue;
+            }
             if let Some(ExactPlacedArt::Document { read: file, saved_preview: false }) = exact_placed_art(p, blob, depth) {
                 let _reads = file.doc.use_prepared_placed_reads();
                 read(&file.doc, Some(&file.art), depth + 1, seen);

@@ -340,7 +340,40 @@ fn a_crop_looks_for_files_through_the_links_of_its_own_objects() {
     export::isolated(doc, &[broken], "Broken").unwrap();
     assert_eq!(OUTPUT_LOADS.take(), [""; 0], "the other object's file is opened");
     export::isolated(doc, &[linked], "Linked").unwrap();
-    assert_eq!(OUTPUT_LOADS.take(), [shared]);
+    assert_eq!(OUTPUT_LOADS.take(), [shared.as_str()]);
+
+    // Measured together, each object still has the size it has alone: the one with the broken link
+    // has the size of its preview, the box of the 1 pt line.
+    let sized = |[of_broken, of_linked]: [f64; 2], what: &str| {
+        assert!(of_broken < 5.0, "{what}: the other object's file counts: {of_broken}");
+        assert!((of_linked - PLACED_NIB.width()).abs() <= 1.0, "{what}: {of_linked}");
+    };
+    let assets = [broken, linked].map(|id| s.execute("assets.add", &json!({"ids": [id]})).unwrap()["assets"][0].clone());
+    let mut other = Session::new();
+    other.execute("file.new", &json!({"width": 40, "height": 40})).unwrap();
+    other.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap();
+    let path = dir.join("other.vectorcraft");
+    std::fs::write(&path, vectorcraft_format::save_file(&other.doc().unwrap().doc)).unwrap();
+    let r = s.execute("file.place", &json!({"path": path.to_string_lossy(), "at": [100, 150], "crop": "bounding"})).unwrap();
+    let beside = r["ids"][0].clone();
+    let around = s.execute("object.group", &json!({"ids": [linked, beside]})).unwrap()["id"].clone();
+    s.execute("assets.add", &json!({"ids": [around]})).unwrap();
+    OUTPUT_LOADS.take();
+    let listed = s.execute("assets.list", &json!({})).unwrap();
+    sized([0, 1].map(|i| listed["assets"][i]["bounds"][2].as_f64().unwrap()), "listed assets");
+    let (again, once): (Vec<_>, Vec<_>) = OUTPUT_LOADS.take().into_iter().partition(|key| *key == shared);
+    assert_eq!(again.len(), 2, "opened for all the assets, and once more for the two with the same link");
+    assert_eq!(once.len(), 1, "a file with one link is opened once: {once:?}");
+    let r = s.execute("document.exportForScreens", &json!({"assets": assets, "formats": [{"format": "png"}]})).unwrap();
+    sized([0, 1].map(|i| png_size(&b64(&r["files"][i])).0), "exported assets");
+    let r = s.execute("css.selection", &json!({"ids": [broken, linked], "rasterize": true, "unnamed": true})).unwrap();
+    let width = |id: NodeId| -> f64 {
+        let rule = r["rules"].as_array().unwrap().iter().find(|rule| rule["id"].as_u64() == Some(id.0)).unwrap();
+        let css = rule["css"].as_str().unwrap();
+        let value = css.lines().find_map(|l| l.trim().strip_prefix("width: ")).unwrap_or_else(|| panic!("a width in {css}"));
+        value.trim_end_matches("px;").parse().unwrap()
+    };
+    sized([broken, linked].map(width), "CSS rules");
 }
 
 /// The slices and the saved image hold the brush art of a placed file that has not been read yet, as
