@@ -296,6 +296,8 @@ impl VectorcraftApp {
             language_packs: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             font_downloads: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            similar_fonts: Default::default(),
             autosave: Default::default(),
             recovery: Default::default(),
             closing: None,
@@ -494,6 +496,7 @@ impl VectorcraftApp {
         crate::panels::three_d::poll_material_source(self);
         placing::poll(self);
         retype_runs::poll(self);
+        crate::panels::retype::similar::poll(self);
         // The handlers' time counts toward the frame-time sample, as the delivery after the UI
         // pass does.
         let t0 = monotonic_ms();
@@ -747,8 +750,11 @@ impl VectorcraftApp {
         }
         crate::script_runs::poll(self);
         // Apply the work that waited for the script in the frame it ended in.
-        if script_was_running && !self.session.script_running() && self.poll_finished_work() {
-            ctx.request_repaint();
+        if script_was_running && !self.session.script_running() {
+            self.follow_fonts();
+            if self.poll_finished_work() {
+                ctx.request_repaint();
+            }
         }
         // A panel's, a dialog's or the text input's commit journaled in the frame before.
         crate::panels::actions::after_journaled_edit(self);
@@ -798,6 +804,7 @@ impl VectorcraftApp {
             || !self.trace_runs.running.is_empty()
             || self.retype_runs.running.is_some()
             || self.concept_runs.busy()
+            || crate::panels::retype::similar::busy(self)
         {
             // Keep the status bar's progress moving and pick the result up when it arrives.
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
