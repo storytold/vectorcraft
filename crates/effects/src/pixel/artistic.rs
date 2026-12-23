@@ -382,7 +382,10 @@ pub(super) fn paint_daubs(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelS
         return;
     }
     let (Some(place), Some(mut art)) = (Place::new(space, w, h), Canvas::new(px, w, h, space)) else { return };
-    art.colour = art.ranked(paint_daub_window(size, kind), DAUB_SHARE);
+    // Wide dabs lie across the document: along the raster's columns in a view turned on its side.
+    let (across, down) = paint_daub_window(size, kind);
+    let [a, b, ..] = space.to_doc.as_coeffs();
+    art.colour = art.ranked(if b.abs() > a.abs() { (down, across) } else { (across, down) }, DAUB_SHARE);
     let sharpness = sharpness.clamp(0.0, 40.0);
     let size = size.clamp(1.0, 50.0);
     match kind {
@@ -398,13 +401,10 @@ pub(super) fn paint_daubs(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelS
     let noise = |k: usize, size: f64| smooth_noise(SALT_DAUB, place.at(k % w, k / w), size) as f32;
     let bristle = |k: usize| (2.0 * noise(k, 1.5 + 0.1 * size)).clamp(0.0, 1.0);
     match kind {
-        PaintDaubBrush::LightRough => art.set_tone(|k| own(k) + (255.0 - own(k)) * 0.35 * bristle(k)),
+        PaintDaubBrush::LightRough => art.whiten(|k| 0.35 * bristle(k)),
         PaintDaubBrush::DarkRough => art.set_tone(|k| own(k) * (1.0 - 0.35 * bristle(k))),
         // Bright specks on the lighter dabs.
-        PaintDaubBrush::Sparkle => art.set_tone(|k| {
-            let speck = (8.0 * (noise(k, 4.0) - 0.45)).clamp(0.0, 1.0) * ((own(k) - 100.0) / 60.0).clamp(0.0, 1.0);
-            own(k) + (255.0 - own(k)) * speck
-        }),
+        PaintDaubBrush::Sparkle => art.whiten(|k| (8.0 * (noise(k, 4.0) - 0.45)).clamp(0.0, 1.0) * ((own(k) - 100.0) / 60.0).clamp(0.0, 1.0)),
         PaintDaubBrush::Simple | PaintDaubBrush::WideSharp | PaintDaubBrush::WideBlurry => {}
     }
     art.paint(px);

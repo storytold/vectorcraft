@@ -52,7 +52,8 @@ fn an_object_of_one_colour_keeps_it() {
         assert!(off <= 1, "{id} {p}: off by {off}");
     }
     let flat = run("artistic.sponge", json!({"definition": 0}), &src, w, h);
-    assert!(flat.iter().zip(&src).all(|(a, b)| a.abs_diff(*b) <= 1), "no Definition, no blobs");
+    let off = flat.iter().zip(&src).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+    assert!(off <= 1, "no Definition, no blobs: off by {off}");
 }
 
 #[test]
@@ -69,9 +70,11 @@ fn coverage_is_kept_and_a_faint_fringe_is_not_read() {
     let (dull, bright) = (art([5, 5, 5, 12]), art([12, 0, 0, 12]));
     for (id, p) in cases() {
         let (a, b) = (run(id, p.clone(), &dull, w, h), run(id, p.clone(), &bright, w, h));
+        assert_eq!(a.len(), dull.len());
         assert!(a.as_chunks::<4>().0.iter().zip(dull.as_chunks::<4>().0).all(|(o, s)| o[3] == s[3]), "{id} {p}: coverage");
         assert!(a.as_chunks::<4>().0.iter().all(|p| p[3] > 0 || *p == [0; 4]), "{id} {p}: nothing painted outside");
-        assert!(changed(&a, &b).into_iter().all(|k| k % w == 6), "{id} {p}: the fringe shows inside");
+        let inside: Vec<usize> = changed(&a, &b).into_iter().filter(|k| k % w != 6).collect();
+        assert_eq!(inside, [0; 0], "{id} {p}: the fringe shows inside");
     }
 }
 
@@ -90,7 +93,7 @@ fn solid_art_elsewhere_leaves_faint_art_filtered() {
     for (id, p) in [("artistic.dryBrush", json!({})), ("artistic.paintDaubs", json!({})), ("artistic.paletteKnife", json!({"strokeSize": 10}))] {
         let (a, b) = (run(id, p.clone(), &alone, w, h), run(id, p, &beside, w, h));
         assert_ne!(a, alone, "{id}: the stripes are painted over");
-        assert!(changed(&a, &b).into_iter().all(|k| k % w >= 100), "{id}");
+        assert_eq!(changed(&a, &b).into_iter().filter(|k| k % w < 100).count(), 0, "{id}");
     }
 }
 
@@ -101,7 +104,66 @@ fn a_mostly_light_object_stays_light() {
     let src = image(w, h, |x, _| grey(if x < 4 { 40 } else { 200 }));
     for id in ["artistic.fresco", "artistic.watercolor"] {
         let out = run(id, json!({"shadowIntensity": 4}), &src, w, h);
-        assert!((20..w).all(|x| tone(&out, w, x) == 200), "{id}: {}", tone(&out, w, 50));
+        let light: Vec<u8> = (20..w).map(|x| tone(&out, w, x)).collect();
+        assert_eq!(light, vec![200; w - 20], "{id}");
+    }
+}
+
+#[test]
+fn a_translucent_fill_beside_a_dark_detail_is_not_speckled() {
+    // One tone fading out, its straight colours a few tones apart, and a dark corner.
+    let (w, h) = (80, 40);
+    let src = image(w, h, |x, y| {
+        let corner = x < 4 && y < 4;
+        let a = if corner { 255.0 } else { 252.0 - 2.5 * (x as f64) + (y % 3) as f64 };
+        let v = if corner { 40.0 } else { 201.0 };
+        [v, v, v, 255.0].map(|v: f64| (v * a / 255.0).round() as u8)
+    });
+    for id in ["artistic.fresco", "artistic.watercolor"] {
+        let out = run(id, json!({}), &src, w, h);
+        for (k, (o, s)) in out.as_chunks::<4>().0.iter().zip(src.as_chunks::<4>().0).enumerate().filter(|(k, _)| k % w >= 12) {
+            assert!(o[0].abs_diff(s[0]) <= 8, "{id} at {}, {}: {} from {}", k % w, k / w, o[0], s[0]);
+        }
+    }
+}
+
+#[test]
+fn light_black_ink_does_not_turn_solid() {
+    // The black plate of a CMYK object: none on most of it and 30% on the rest.
+    let (w, h) = (64, 32);
+    let src = image(w, h, |x, _| grey(if x < 44 { 255 } else { 178 }));
+    let plate = PixelSpace { channels: Channels::KPlane, ..space(w, h) };
+    for id in ["artistic.fresco", "artistic.watercolor"] {
+        let mut out = src.clone();
+        fx(id, json!({})).apply(&mut out, w, h, &plate);
+        assert_eq!([20, 58].map(|x| tone(&out, w, x)), [255, 178], "{id}");
+    }
+}
+
+#[test]
+fn wide_dabs_lie_across_the_document_in_a_turned_view() {
+    // A gap that a wide dab closes across the document, seen in a view turned by 90 degrees.
+    let (w, h) = (64, 48);
+    let src = image(w, h, |_, y| grey(if (20..26).contains(&y) { 40 } else { 200 }));
+    let daubs = fx("artistic.paintDaubs", json!({"brushSize": 12, "sharpness": 0, "brushType": "wideSharp"}));
+    let dark = |space: &PixelSpace| {
+        let mut out = src.clone();
+        daubs.apply(&mut out, w, h, space);
+        out.as_chunks::<4>().0.iter().filter(|p| p[0] < 120).count()
+    };
+    assert!(dark(&space(w, h)) >= w);
+    let turned = PixelSpace { to_doc: Affine::rotate(std::f64::consts::FRAC_PI_2), ..space(w, h) };
+    assert_eq!(dark(&turned), 0);
+}
+
+#[test]
+fn light_marks_show_on_pure_colours() {
+    let (w, h) = (64, 48);
+    let red = image(w, h, |_, _| [255, 0, 0, 255]);
+    for kind in ["lightRough", "sparkle"] {
+        let out = run("artistic.paintDaubs", json!({ "brushType": kind }), &red, w, h);
+        let lightest = out.as_chunks::<4>().0.iter().map(|p| p[1]).max().unwrap();
+        assert!(lightest > 40, "{kind}: {lightest}");
     }
 }
 
@@ -121,7 +183,7 @@ fn nothing_beyond_the_reach_changes_a_pixel() {
         let other: Vec<u8> =
             (0..w * h).flat_map(|k| if k % w >= cut { [255 - (k % 251) as u8, 30, 10, 255] } else { base.as_chunks::<4>().0[k] }).collect();
         let (a, b) = (run(id, p.clone(), &base, w, h), run(id, p.clone(), &other, w, h));
-        assert!(changed(&a, &b).into_iter().all(|k| k % w >= 20), "{id} {p}: reach {reach}");
+        assert_eq!(changed(&a, &b).into_iter().filter(|k| k % w < 20).count(), 0, "{id} {p}: reach {reach}");
     }
     // These two spread the tones of the whole object.
     assert_eq!(whole, ["artistic.fresco", "artistic.fresco", "artistic.watercolor", "artistic.watercolor"]);

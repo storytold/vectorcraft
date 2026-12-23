@@ -7,8 +7,8 @@
 //! outside the object or the raster enters the result. Window sizes are in document units
 //! ([`PixelSpace::px`]) and at least a pixel; the time per pixel hardly depends on them.
 
-use super::PixelSpace;
 use super::texture::{premultiply, straight};
+use super::{Channels, PixelSpace};
 
 /// How much wider (points) than a dab the window is whose median decides its colour
 /// ([`Canvas::dab`]).
@@ -40,6 +40,8 @@ pub(super) struct Canvas {
     covered: Vec<bool>,
     /// The smallest alpha (1..255) of those pixels.
     least: u8,
+    /// Whether the colours are the black ink of a CMYK object, whose other inks are painted apart.
+    black_ink: bool,
 }
 
 impl Canvas {
@@ -51,7 +53,8 @@ impl Canvas {
         }
         let colours: Vec<[u8; 3]> = px.iter().map(|p| straight(*p).map(|v| (v * 255.0).round() as u8)).collect();
         let colour = [0, 1, 2].map(|c| colours.iter().map(|p| p[c]).collect());
-        let mut art = Canvas { w, h, unit: space.px, colour, covered: vec![true; w * h], least: 255 };
+        let black_ink = space.channels == Channels::KPlane;
+        let mut art = Canvas { w, h, unit: space.px, colour, covered: vec![true; w * h], least: 255, black_ink };
         let alpha: Plane = px.iter().map(|p| p[3]).collect();
         // An outline runs where the coverage falls steeply around a pixel that covers less than a
         // neighbour does.
@@ -123,6 +126,17 @@ impl Canvas {
             for plane in &mut self.colour {
                 let scaled = f32::from(plane[k]) * v / own.max(1.0);
                 plane[k] = (v + (scaled - v) * hue).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+
+    /// Mix white into each pixel, as much as `share` (0..1 for its index) says.
+    pub(super) fn whiten(&mut self, share: impl Fn(usize) -> f32) {
+        for k in 0..self.w * self.h {
+            let share = share(k).clamp(0.0, 1.0);
+            for plane in &mut self.colour {
+                let own = f32::from(plane[k]);
+                plane[k] = (own + (255.0 - own) * share).round() as u8;
             }
         }
     }
@@ -342,9 +356,13 @@ impl Canvas {
     }
 
     /// A table that spreads the object's tones over the whole range: the darkest `dark` (0..1) of
-    /// them turn black, the lightest `light` white. A tone that fills all between keeps its place,
-    /// and so does each tone of an object of nearly one.
+    /// them turn black, the lightest `light` white. A tone that fills all between stays, as do those
+    /// no farther from it than rounding sets them. The black ink of a CMYK object stays too: its
+    /// tones say nothing of how light the object is.
     pub(super) fn stretch(&self, tone: &[u8], dark: f64, light: f64) -> [f32; 256] {
+        if self.black_ink {
+            return std::array::from_fn(|v| v as f32);
+        }
         let mut counts = [0u64; 256];
         for (v, covered) in tone.iter().zip(&self.covered) {
             counts[usize::from(*v)] += u64::from(*covered);
@@ -364,20 +382,17 @@ impl Canvas {
         let (lo, hi) = (at(dark), at(1.0 - light));
         // Rounding alone sets the tones of a single colour up to this far apart.
         let rounding = 2.0 * 255.0 / f32::from(self.least);
-        let strength = ((at(1.0) - at(0.0) - rounding) / 32.0).clamp(0.0, 1.0);
+        let strength = |range: f32| ((range - rounding) / 32.0).clamp(0.0, 1.0);
+        let between = strength(hi - lo);
         std::array::from_fn(|v| {
             let v = v as f32;
-            let spread = if hi > lo {
-                ((v - lo) * 255.0 / (hi - lo)).clamp(0.0, 255.0)
-            } else if v < lo {
-                0.0
-            } else if v > lo {
-                255.0
+            if v < lo {
+                v * (1.0 - between.max(strength(lo - v)))
+            } else if v > hi {
+                v + (255.0 - v) * between.max(strength(v - hi))
             } else {
-                // One tone fills nearly the whole object.
-                v
-            };
-            v + (spread - v) * strength
+                v + ((v - lo) * 255.0 / (hi - lo).max(1.0) - v) * between
+            }
         })
     }
 }

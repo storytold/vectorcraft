@@ -102,6 +102,9 @@ Dry Brush, Fresco, Paint Daubs and Palette Knife (`artistic.dryBrush`, `artistic
 `artistic.paintDaubs`, `artistic.paletteKnife`) repaint the object in flat patches, with original
 algorithms and ranges and defaults chosen for VectorCraft. They keep coverage and read only pixels the object
 covers. Art below about 6% opacity is too faint to repaint and stays as it is, unless other art lies beside it.
+The tone of a color is its largest channel, so Fresco and Watercolor draw no dark border between white and a
+pure color. Both spread the tones of the whole object, so a zoomed-in view draws them from a raster of all of
+it, as with Cutout. In a CMYK document they leave the tones of the black ink unspread.
 - Dry Brush (Brush Size 1–10, default 2; Brush Detail 0–10, default 8; Texture 1–3, default 1): small dabs
   that meet at crisp borders, wider with Brush Size and narrower with Brush Detail. Texture strengthens their
   colours.
