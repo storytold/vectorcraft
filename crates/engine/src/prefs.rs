@@ -190,8 +190,8 @@ pub struct Prefs {
     /// Off (the default), Undo and Redo leave it as the last transformation made.
     pub transform_again_follows_history: bool,
     /// General › Expand as Wireframes Traces Strokes as Single Lines: on, a stroked shape gives its
-    /// own path with Rotate and the solid inside its path with Extrude & Bevel and Inflate, where every
-    /// subpath bounds an area ([`vectorcraft_render::effects::WireStrokes::SingleLines`]). Off (the
+    /// own path with Rotate and the solid inside its path with Extrude & Bevel and Inflate, with the
+    /// exceptions of [`vectorcraft_render::effects::WireStrokes::SingleLines`]. Off (the
     /// default), it gives the edges of the band each stroke is outlined to. Revolve does not use it.
     pub wireframes_trace_strokes_as_lines: bool,
     pub zoom_with_mouse_wheel: bool,

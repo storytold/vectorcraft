@@ -9979,11 +9979,16 @@ has a visible 3D effect, when an object's solid can't be built or the canvas dra
 
 Rotate, Extrude & Bevel, their 3D (Classic) forms and Inflate outline a stroke before they turn or extrude it, so by
 default a stroked shape gives the edges of both sides of its stroke. `singleLineStrokes: true` uses the path each
-stroke follows instead, whatever the stroke's weight, alignment, dashes, width profile or brush. Rotate and Rotate
-(Classic) then give the shape's own path, once, as it is turned: open where the shape is open and has no fill. Extrude & Bevel, Extrude & Bevel (Classic) and Inflate
-give the edges of the solid of the area inside the path; a shape with an open or a straight subpath, which encloses no
-area, keeps the edges of its outlined strokes. Revolve sweeps the path itself, so its edges are the same either way.
-The object keeps the center it turns about on the canvas. The default is General › Expand as Wireframes Traces Strokes
+stroke follows instead, whatever the stroke's weight, alignment, dashes, width profile or brush, and leaves out its
+arrowheads. Rotate and Rotate (Classic) then give the shape's own path, once, as it is turned: open where the shape is
+open and has no fill. Extrude & Bevel, Extrude & Bevel (Classic) and Inflate give the edges of the solid of the area
+inside the path. A shape keeps the edges of its outlined strokes there when it has an open or a straight subpath,
+which encloses no area, or when parts of its path run along each other, as two squares that share a side do. A stroke
+in a clipping group also keeps both sides, with any effect, as the clip cuts its outline. Revolve sweeps the path
+itself, so its edges are the same either way. The object keeps the center it turns about on the canvas, and geometry
+effects after the 3D effect measure the art with its outlined strokes. With Perspective, Inflate moves the viewpoint
+back for a high puff, and the area inside a path puffs higher than its stroke, so all the object's edges can then lie
+a little off the drawn ones. The default is General › Expand as Wireframes Traces Strokes
 as Single Lines (`wireframesTraceStrokesAsLines`, off by default). The value used is recorded in the journal, and a
 played-back entry without it acts as `false`. Any value but true or false is an error, and nothing changes.
 
@@ -15052,8 +15057,8 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
 - `wireframesTraceStrokesAsLines` (General › Expand as Wireframes Traces Strokes as Single Lines, off by default): the
   default of the `singleLineStrokes` param of `effect.expandAsWireframes` (see
   [Expand as Wireframes](#expand-as-wireframes)). On, a stroked shape gives its own path with Rotate and the solid
-  inside its path with Extrude & Bevel and Inflate, except where an open or a straight subpath encloses no area; off,
-  it gives both sides of the stroke. Revolve gives the same edges either way.
+  inside its path with Extrude & Bevel and Inflate, with the exceptions listed there; off, it gives both sides of the
+  stroke. Revolve gives the same edges either way.
 - `selectSameTintPercent` (off by default): `select.same.fillColor`, `strokeColor` and `fillAndStroke` take every tint
   of a global or spot swatch; on, only the same tint.
 

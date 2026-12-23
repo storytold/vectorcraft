@@ -748,6 +748,85 @@ fn a_solid_of_a_path_without_an_area_keeps_the_stroke_s_band() {
     }
 }
 
+/// Parts of a path that run along each other cancel in the area inside it, so its strokes keep
+/// their bands: squares that share a side, a square drawn twice and a line that comes back along
+/// itself. Shapes that only cross lose no edge.
+#[test]
+fn a_solid_that_would_lose_an_edge_keeps_the_stroke_s_band() {
+    let two = |x: f64, y: f64| {
+        let mut path = square(100.0, 100.0, 100.0);
+        path.subpaths.extend(square(x, y, 100.0).subpaths);
+        path
+    };
+    let corners = [(100.0, 100.0), (200.0, 100.0), (200.0, 200.0), (200.0, 100.0)].map(Point::from);
+    let back = PathData::single(SubPath::polyline(&corners, true));
+    for id in [super::super::EXTRUDE, super::super::INFLATE] {
+        for path in [two(200.0, 100.0), two(100.0, 100.0), back.clone()] {
+            let n = stroked(id, path, Paint::None, &json!({}));
+            assert_eq!(single(&n), three_d_wireframe_in(None, &n).unwrap(), "{id}");
+        }
+        let n = stroked(id, two(150.0, 150.0), Paint::None, &json!({}));
+        assert_ne!(single(&n), three_d_wireframe_in(None, &n).unwrap(), "{id}: crossing");
+    }
+}
+
+/// A subpath of one anchor draws nothing, so it does not stand in the way of the solid.
+#[test]
+fn a_stray_anchor_does_not_keep_the_stroke_s_band() {
+    let mut path = square(100.0, 100.0, 100.0);
+    path.subpaths.push(SubPath::polyline(&[Point::new(150.0, 150.0)], false));
+    assert_eq!(segments(&single(&stroked(super::super::EXTRUDE, path, Paint::None, &json!({})))).len(), 9);
+}
+
+/// An Offset Path that takes the whole band away leaves the path, which the next effect still
+/// scales.
+#[test]
+fn an_effect_that_empties_the_band_does_not_stop_the_next_one() {
+    let flat = json!({"rotationX": 0.0, "rotationY": 0.0, "rotationZ": 0.0});
+    let mut n = stroked(ROTATE, square(100.0, 100.0, 100.0), Paint::None, &flat);
+    n.appearance.effects.push(crate::new_effect("path.offsetPath", &json!({"offset": -6.0})).unwrap());
+    let offset = bounds(&single(&n));
+    assert!(offset.width() < 99.0, "{offset:?}");
+    n.appearance.effects.push(crate::new_effect("distort.transform", &json!({"scaleH": 50.0, "scaleV": 50.0})).unwrap());
+    let half = bounds(&single(&n));
+    assert!((half.width() * 2.0 - offset.width()).abs() < 0.01, "{offset:?} {half:?}");
+}
+
+/// A Transform effect after the 3D effect scales the lines about the center of the drawn art, whose
+/// wider stroke moves it to the left.
+#[test]
+fn a_later_transform_measures_the_strokes_that_single_lines_leave_out() {
+    let member = |key, x, width| Arc::new(Node::path(NodeId(key), square(x, 100.0, 100.0), Appearance::basic(Paint::None, black(), width)));
+    let mut g = Node::group(NodeId(1), vec![member(2, 100.0, 40.0), member(3, 300.0, 1.0)]);
+    let flat = json!({"rotationX": 0.0, "rotationY": 0.0, "rotationZ": 0.0});
+    g.appearance.effects.push(crate::new_effect(ROTATE, &flat).unwrap());
+    g.appearance.effects.push(crate::new_effect("distort.transform", &json!({"scaleH": 50.0, "scaleV": 50.0})).unwrap());
+    let wire = bounds(&single(&g));
+    // The strokes reach from x = 80 to 400.5.
+    let center = (80.0 + 400.5) / 2.0;
+    for (x, from) in [(wire.x0, 100.0), (wire.x1, 400.0)] {
+        assert!((x - (center + (from - center) / 2.0)).abs() < 0.01, "{wire:?}");
+    }
+}
+
+/// The puff of the area inside a stroked path reaches past the drawn band once it is turned: two
+/// Transform effects still scale the edges about the centers of the drawn art, before and after the
+/// first one.
+#[test]
+fn later_transforms_measure_the_drawn_band_and_not_the_puff() {
+    let half = |n: &mut Node| n.appearance.effects.push(crate::new_effect("distort.transform", &json!({"scaleH": 50.0, "scaleV": 50.0})).unwrap());
+    let mut n = stroked(super::super::INFLATE, square(100.0, 100.0, 300.0), Paint::None, &json!({"volume": 100.0, "rotationY": 45.0}));
+    let (plain, band) = (bounds(&single(&n)), bounds(&three_d_wireframe_in(None, &n).unwrap()));
+    assert!((plain.center().x - band.center().x).abs() > 10.0, "the puff reaches to one side: {plain:?} {band:?}");
+    half(&mut n);
+    half(&mut n);
+    let wire = bounds(&single(&n));
+    let c = band.center();
+    for (x, from) in [(wire.x0, plain.x0), (wire.x1, plain.x1)] {
+        assert!((x - (c.x + (from - c.x) / 4.0)).abs() < 0.01, "{wire:?}");
+    }
+}
+
 /// An inner contour that runs the same way as the outer one is a stroke of its own.
 #[test]
 fn nested_contours_of_one_direction_both_give_edges_with_single_lines() {

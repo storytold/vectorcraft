@@ -167,10 +167,11 @@ pages describe it.
   own choice. Rotate, Extrude & Bevel, their 3D (Classic) forms and Inflate outline a stroke before they turn or
   extrude it, so a stroked shape gives the edges of both sides of its stroke. With VectorCraft's own preference
   General › Expand as Wireframes Traces Strokes as Single Lines (`wireframesTraceStrokesAsLines`, off by default),
-  Rotate gives a stroked shape's own path, once, and Extrude & Bevel and Inflate give the edges of the solid inside
-  the path, so a stroked box gives the same nine edges as a filled one. An Extrude & Bevel or Inflate shape with an
-  open or a straight subpath keeps both sides of its stroke, as that subpath encloses no area. Revolve sweeps the path
-  itself, so its edges are the same with the preference on or off.
+  Rotate gives a stroked shape's own path, once and without arrowheads, and Extrude & Bevel and Inflate give the edges
+  of the solid inside the path, so a stroked box gives the same nine edges as a filled one. An Extrude & Bevel or
+  Inflate shape keeps both sides of its stroke when it has an open or a straight subpath, which encloses no area, or
+  when parts of its path run along each other. A stroke in a clipping group keeps both sides too. Revolve sweeps the
+  path itself, so its edges are the same with the preference on or off.
   The group keeps the object's place, id, name, opacity, blending mode, opacity mask, attributes
   and text wrap and is selected; objects without a visible 3D effect do not change. It is one undo step, and an error changes nothing
   when no selected object has a visible 3D effect.

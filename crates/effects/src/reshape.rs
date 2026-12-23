@@ -3057,6 +3057,29 @@ pub(crate) fn reshape_leaves(art: &mut Node, fx: &[&Effect], owner: &[Effect], d
     reshape_leaves_apart(art, fx, owner, Budget::EFFECTS, (false, false), doc);
 }
 
+/// [`reshape_leaves`] of `art`, plain paths that stand for `drawn`: each effect takes its reference
+/// box from `drawn`, which the effects before it reshaped the same way, on a budget of its own, or
+/// from `art` once those left nothing of `drawn`.
+pub(crate) fn reshape_leaves_as(art: &mut Node, mut drawn: Node, fx: &[&Effect], owner: &[Effect], doc: Option<&Document>) {
+    let copy_whole = copies_whole(art);
+    let mut used = art_cost(art);
+    let max = Budget::EFFECTS.at_least(used);
+    let wholes = HashMap::new();
+    let strict = crate::requires_whole_effects();
+    for (i, e) in fx.iter().enumerate() {
+        let Some(bounds) = WarpedImages::new().bounds(&drawn).or_else(|| WarpedImages::new().bounds(art)) else { break };
+        let params = merged_params(&e.id, &e.params);
+        let effect = owner.iter().position(|x| std::ptr::eq(x, *e));
+        let step = Step { e, params: &params, bounds, seed: art.id.0, effect, apart: false, rows: false, doc, wholes: &wholes, held: false, strict };
+        if !step.run(art, max, &mut used, copy_whole, None, false, 0).complete() && strict {
+            crate::note_incomplete_effect();
+        }
+        if i + 1 < fx.len() {
+            reshape_leaves(&mut drawn, &[e], owner, doc);
+        }
+    }
+}
+
 /// [`reshape_leaves`], and how gradients that paint the art as a whole (a group's own fills and
 /// strokes) follow the effects ([`crate::Carry`]).
 pub(crate) fn reshape_leaves_carrying(art: &mut Node, fx: &[&Effect], owner: &[Effect], doc: Option<&Document>) -> crate::Carry {

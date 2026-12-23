@@ -4,6 +4,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
+use craft_geom::kurbo::ParamCurveArclen;
 use craft_geom::{Anchor, CubicBez, FillRule, PathData, Point, SubPath};
 use serde_json::Value;
 use vectorcraft_doc::color::{Color, Paint};
@@ -185,10 +186,14 @@ pub enum WireStrokes {
     #[default]
     Outlined,
     /// The path each stroke follows, once, whatever the stroke's weight, alignment, dashes, width
-    /// profile or brush: Rotate and Rotate (Classic) turn the path itself, and the other effects
-    /// build the solid of the area inside it. A shape with a subpath that bounds no area (an open
-    /// or a straight one) keeps its strokes' bands in those solids. The object turns about the
-    /// center it is drawn about, its strokes' bands included.
+    /// profile or brush, and without its arrowheads: Rotate and Rotate (Classic) turn the path
+    /// itself, and the other effects build the solid of the area inside it. A shape keeps its
+    /// strokes' bands in those solids when a subpath bounds no area (an open or a straight one) or
+    /// when parts of its path run along each other, as the solid would lose the edges there. A
+    /// stroke in a clipping group keeps its band too: the clip cuts it to an area first. The object
+    /// turns about the center it is drawn about, its strokes' bands included, and later geometry
+    /// effects measure the art with the bands. With Perspective, Inflate's one eye allows for the
+    /// puffs of the areas built, which can be higher than the bands'.
     SingleLines,
 }
 
@@ -227,8 +232,9 @@ pub fn three_d_wireframe_with(doc: Option<&Document>, n: &Node, strokes: WireStr
     // Revolve's art is cut for Revolve whatever other 3D effect the object carries, as the canvas
     // cuts it ([`crate::revolve_art_in`]).
     let n = &*if revolve { resolve_for(doc, n, label, false)? } else { resolve(doc, n, label)? };
-    let (faces, shadow) = if revolve { crate::revolve::revolve_face_paths(doc, n)? } else { solid_face_paths(doc, n, strokes)? };
-    let faces: Vec<PathData> = after_geometry(doc, n, faces, shadow, revolve).into_iter().map(|f| f.path).collect();
+    let ((faces, shadow), outlined) =
+        if revolve { (crate::revolve::revolve_face_paths(doc, n)?, vec![]) } else { solid_face_paths(doc, n, strokes)? };
+    let faces: Vec<PathData> = after_geometry(doc, n, faces, shadow, outlined, revolve).into_iter().map(|f| f.path).collect();
     let wire = edges(&faces)?;
     if wire.is_empty() {
         return Err(format!("{label} draws no faces for this object"));
@@ -239,12 +245,20 @@ pub fn three_d_wireframe_with(doc: Option<&Document>, n: &Node, strokes: WireStr
 /// `faces` reshaped by the visible geometry effects after the 3D effect of `n`'s own that drew them
 /// ([`reshaped_beside`]): its first visible Revolve when `revolve` is set, else its first visible
 /// Extrude & Bevel, Inflate or Rotate. The effects measure the faces together with `shadow`, the
-/// shadow the canvas draws behind them, as they measure the drawn art.
-fn after_geometry(doc: Option<&Document>, n: &Node, faces: Vec<WireFace>, shadow: Vec<Arc<Node>>, revolve: bool) -> Vec<WireFace> {
+/// shadow the canvas draws behind them, as they measure the drawn art; `outlined`, when there are
+/// any, are measured in place of `faces`, which stand for them.
+fn after_geometry(
+    doc: Option<&Document>,
+    n: &Node,
+    faces: Vec<WireFace>,
+    shadow: Vec<Arc<Node>>,
+    outlined: Vec<WireFace>,
+    revolve: bool,
+) -> Vec<WireFace> {
     let fx = &n.appearance.effects;
     let drawn = if revolve { fx.iter().position(|e| e.visible && crate::revolve::is_revolve(&e.id)) } else { solid(fx).map(|(i, _)| i) };
     let Some(index) = drawn else { return faces };
-    reshaped_beside(faces, shadow, fx.get(index + 1..).unwrap_or_default(), &GeomContext { doc, ..GeomContext::of(n) })
+    reshaped_beside(faces, shadow, outlined, fx.get(index + 1..).unwrap_or_default(), &GeomContext { doc, ..GeomContext::of(n) })
 }
 
 /// One face of a drawn 3D surface: its outline and the width of the stroke the canvas draws around
@@ -261,15 +275,17 @@ pub(crate) struct WireFace {
 /// the canvas, so an Outline Stroke outlines that stroke. `ctx` gives the object's id, the seed of a
 /// random Transform, and the document.
 pub(crate) fn reshaped(faces: Vec<WireFace>, later: &[Effect], ctx: &GeomContext) -> Vec<WireFace> {
-    reshaped_beside(faces, vec![], later, ctx)
+    reshaped_beside(faces, vec![], vec![], later, ctx)
 }
 
 /// The name the faces carry through [`reshaped_beside`], which tells them from the shadow.
 const FACE: &str = "face";
 
 /// [`reshaped`] with `shadow`, the shadow drawn behind the faces, in the art the effects reshape:
-/// each effect measures the faces and the shadow together, and only the faces are returned.
-fn reshaped_beside(faces: Vec<WireFace>, shadow: Vec<Arc<Node>>, later: &[Effect], ctx: &GeomContext) -> Vec<WireFace> {
+/// each effect measures the faces and the shadow together, and only the faces are returned. With
+/// `outlined`, the drawn faces that `faces` stand for ([`drawn_faces`]), it measures those and the
+/// shadow instead.
+fn reshaped_beside(faces: Vec<WireFace>, shadow: Vec<Arc<Node>>, outlined: Vec<WireFace>, later: &[Effect], ctx: &GeomContext) -> Vec<WireFace> {
     let after: Vec<&Effect> = later.iter().filter(|e| e.visible && is_geometry(&e.id)).collect();
     if after.is_empty() {
         return faces;
@@ -283,11 +299,31 @@ fn reshaped_beside(faces: Vec<WireFace>, shadow: Vec<Arc<Node>>, later: &[Effect
         face.name = Some(FACE.into());
         Arc::new(face)
     };
-    let mut art = Node::group(id, shadow.into_iter().chain(faces.into_iter().map(face)).collect());
-    crate::reshape::reshape_leaves(&mut art, &after, later, ctx.doc);
+    let behind = |shadow: Vec<Arc<Node>>, faces: Vec<WireFace>| Node::group(id, shadow.into_iter().chain(faces.into_iter().map(face)).collect());
+    let art = if outlined.is_empty() {
+        let mut art = behind(shadow, faces);
+        crate::reshape::reshape_leaves(&mut art, &after, later, ctx.doc);
+        art
+    } else {
+        let mut art = behind(vec![], faces);
+        crate::reshape::reshape_leaves_as(&mut art, behind(shadow, outlined), &after, later, ctx.doc);
+        art
+    };
     let mut out = vec![];
     face_paths(&art, false, &mut out);
     out
+}
+
+/// The faces `fx` draws for `shapes`, which the geometry effects in `later` measure in place of the
+/// ones that stand for them when `strokes` leaves the strokes' bands out, so that they reshape the
+/// wireframe about the bounds of the drawn art. None when nothing in `later` measures them, or no
+/// band is left out.
+fn drawn_faces(fx: &Effect, shapes: &[Profile], strokes: WireStrokes, later: &[Effect]) -> Result<Vec<WireFace>, String> {
+    let banded = || shapes.iter().any(|s| s.items.iter().any(is_band));
+    if strokes == WireStrokes::Outlined || !later.iter().any(|e| e.visible && is_geometry(&e.id)) || !banded() {
+        return Ok(vec![]);
+    }
+    facet_paths(fx, shapes, WireStrokes::Outlined)
 }
 
 /// The faces in `n` ([`FACE`]), `inside` one or not, each with the width of its stroke: a face that
@@ -311,13 +347,20 @@ pub(crate) type FacesAndShadow = (Vec<WireFace>, Vec<Arc<Node>>);
 /// the solids of its members, about one shared axis. With the effect on the object, group or layer,
 /// also the shadow drawn behind them. The swatches and patterns named by a live-effect plug-in after
 /// a fill's or stroke's 3D effect are looked up in `doc`. `strokes` tells what the strokes give
-/// ([`facet_paths`]).
-fn solid_face_paths(doc: Option<&Document>, n: &Node, strokes: WireStrokes) -> Result<FacesAndShadow, String> {
+/// ([`facet_paths`]); the faces after them are the ones a later effect on the object, group or
+/// layer measures in their place ([`drawn_faces`]).
+fn solid_face_paths(doc: Option<&Document>, n: &Node, strokes: WireStrokes) -> Result<(FacesAndShadow, Vec<WireFace>), String> {
+    let with_shadow = |index: usize, fx: &Effect, shapes: &[Profile]| -> Result<(FacesAndShadow, Vec<WireFace>), String> {
+        let faces = facet_paths(fx, shapes, strokes)?;
+        let shadow = super::shadow_for(n.id, fx, shapes)?;
+        let later = n.appearance.effects.get(index + 1..).unwrap_or_default();
+        Ok(((faces, shadow), drawn_faces(fx, shapes, strokes, later)?))
+    };
     if is_container(n) {
         let (index, fx) = solid(&n.appearance.effects).ok_or("a 3D effect on a group's fill or stroke draws nothing")?;
         let mut shapes = members(n, label_of(&fx.id))?;
         reshape_members(n, n.appearance.effects.get(..index).unwrap_or_default(), &mut shapes);
-        return Ok((facet_paths(fx, &shapes, strokes)?, super::shadow_for(n.id, fx, &shapes)?));
+        return with_shadow(index, fx, &shapes);
     }
     let label = n.appearance.effects.iter().find(|e| e.visible && is_three_d(&e.id)).map_or("This effect", |e| label_of(&e.id));
     let (path, rule) = object_profile(n, label)?;
@@ -325,19 +368,20 @@ fn solid_face_paths(doc: Option<&Document>, n: &Node, strokes: WireStrokes) -> R
     let (sources, paints) = solid_paint_sources(n);
     if let Some((index, fx)) = solid(&n.appearance.effects) {
         let path = geometry(&path, n.appearance.effects.get(..index).unwrap_or_default(), &ctx);
-        let shapes = [Profile { path, rule, items: paints, opacity: 1.0, scopes: vec![] }];
-        return Ok((facet_paths(fx, &shapes, strokes)?, super::shadow_for(n.id, fx, &shapes)?));
+        return with_shadow(index, fx, &[Profile { path, rule, items: paints, opacity: 1.0, scopes: vec![] }]);
     }
     let path = geometry(&path, &n.appearance.effects, &ctx);
     let mut out = vec![];
     for (source, item) in sources.into_iter().zip(&paints) {
         if let Some((index, fx)) = solid(item.effects()) {
             let p = geometry(&path, item.effects().get(..index).unwrap_or_default(), &ctx.item(source.unwrap_or(item)));
-            let faces = facet_paths(fx, &[Profile { path: p, rule, items: vec![item.clone()], opacity: 1.0, scopes: vec![] }], strokes)?;
-            out.extend(reshaped(faces, item.effects().get(index + 1..).unwrap_or_default(), &GeomContext { doc, ..ctx }));
+            let shapes = [Profile { path: p, rule, items: vec![item.clone()], opacity: 1.0, scopes: vec![] }];
+            let later = item.effects().get(index + 1..).unwrap_or_default();
+            let outlined = drawn_faces(fx, &shapes, strokes, later)?;
+            out.extend(reshaped_beside(facet_paths(fx, &shapes, strokes)?, vec![], outlined, later, &GeomContext { doc, ..ctx }));
         }
     }
-    Ok((out, vec![]))
+    Ok(((out, vec![]), vec![]))
 }
 
 /// The outlines of the facets effect `fx` builds from `shapes`, as `art_for` builds them: Rotate and
@@ -404,28 +448,57 @@ fn is_band(item: &AppearanceItem) -> bool {
 }
 
 /// Give the strokes in `parts` (the solids of `shapes`) the area inside their shape's path in place
-/// of their band, where every subpath bounds one, and keep one stroke for each such shape: its other
-/// strokes follow the same path. The even-odd rule makes every subpath an edge of that area, one
-/// inside another that runs the same way too.
+/// of their band, where every subpath bounds one ([`bounds_areas`]) and no edge is lost
+/// ([`keeps_edges`]), and keep one stroke for each such shape: its other strokes follow the same
+/// path. The even-odd rule makes every subpath an edge of that area, one inside another that runs
+/// the same way too.
 fn trace_strokes(shapes: &[Profile], parts: &mut Vec<Part<'_>>) {
-    let mut traced = HashSet::new();
+    // Whether each shape's path is taken, worked out at its first stroke.
+    let mut taken: HashMap<usize, bool> = HashMap::new();
     parts.retain_mut(|(item, _, area, rule, _, member)| {
-        let Some(shape) = shapes.get(*member).filter(|s| is_band(item) && bounds_areas(&s.path)) else { return true };
-        (*area, *rule) = (shape.path.clone(), FillRule::EvenOdd);
-        traced.insert(*member)
+        let Some(shape) = shapes.get(*member).filter(|_| is_band(item)) else { return true };
+        if let Some(taken) = taken.get(member) {
+            return !taken;
+        }
+        let takes = bounds_areas(&shape.path) && keeps_edges(&shape.path);
+        if takes {
+            (*area, *rule) = (shape.path.clone(), FillRule::EvenOdd);
+        }
+        taken.insert(*member, takes);
+        true
     });
 }
 
-/// Does every subpath of `path` bound an area: is each closed, with its anchors and handles not all
-/// on one line?
+/// Does the area inside `path` under the even-odd rule have all of `path` as its edge? Parts of it
+/// that run along each other cancel there: two shapes that share a side, or one drawn twice. The
+/// area is worked out as the solids work it out for a path whose parts meet, and one the boolean
+/// refuses is built from the path as it is.
+fn keeps_edges(path: &PathData) -> bool {
+    let length = |p: &PathData| -> f64 {
+        let drawn = p.subpaths.iter().filter(|sp| sp.anchors.len() >= 2);
+        drawn.flat_map(|sp| (0..sp.segment_count()).map(|i| sp.segment(i).arclen(1e-3))).sum()
+    };
+    match craft_pathops::try_unite_all_with(&[(path, FillRule::EvenOdd)], 1e-6) {
+        Ok(area) => {
+            let whole = length(path);
+            whole - length(&area) <= 0.05 + whole * 1e-6
+        }
+        Err(_) => true,
+    }
+}
+
+/// Does every subpath of `path` that draws anything (one with two anchors or more) bound an area:
+/// is each closed, with its anchors and handles not all on one line?
 fn bounds_areas(path: &PathData) -> bool {
-    path.subpaths.iter().all(|sp| {
-        let points = || sp.anchors.iter().flat_map(|a| [a.p, a.h_in, a.h_out]);
-        let Some(a) = points().next() else { return false };
-        let Some(b) = points().max_by(|p, q| a.distance(*p).total_cmp(&a.distance(*q))) else { return false };
-        let length = a.distance(b);
-        sp.closed && length > 1e-9 && points().any(|p| ((b - a).cross(p - a) / length).abs() > 1e-9)
-    })
+    let mut drawn = path.subpaths.iter().filter(|sp| sp.anchors.len() >= 2).peekable();
+    drawn.peek().is_some()
+        && drawn.all(|sp| {
+            let points = || sp.anchors.iter().flat_map(|a| [a.p, a.h_in, a.h_out]);
+            let Some(a) = points().next() else { return false };
+            let Some(b) = points().max_by(|p, q| a.distance(*p).total_cmp(&a.distance(*q))) else { return false };
+            let length = a.distance(b);
+            sp.closed && length > 1e-9 && points().any(|p| ((b - a).cross(p - a) / length).abs() > 1e-9)
+        })
 }
 
 /// A point on the [`GRID`].
