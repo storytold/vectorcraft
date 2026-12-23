@@ -616,6 +616,9 @@ fn type_a_type_layer_cant_draw_stays_pixels() {
     // Drawn partly with a fallback font: the bundled fonts have no 縦.
     let fallback = type_node(&mut b, (40.0, 58.0), "A縦", |_| {});
     b.add(fallback);
+    // Drawn wholly with a fallback font: its own isn't available.
+    let missing = type_node(&mut b, (70.0, 20.0), "Ab", |t| t.runs[0].style.font_family = "Nonexistent Sans Probe".into());
+    b.add(missing);
     let mut doc = b.build();
     let with = |o: PsdOptions| export(&doc, &opts(o));
     assert_eq!(with(PsdOptions { preserve_text: true, ..PsdOptions::default() }), with(PsdOptions::default()), "one pixel layer either way");
@@ -759,8 +762,8 @@ fn rows(file: &[u8]) -> Vec<(String, [u8; 4], Option<usize>)> {
 
 /// The PSD of `doc`'s first artboard, and the names of the objects whose blending it lost.
 fn export_lost(doc: &Document, psd: PsdOptions) -> (Vec<u8>, Vec<String>) {
-    let (file, lost) = Renderer::new().export_psd(doc, doc.artboards[0].rect, &opts(psd)).unwrap();
-    (file, lost.into_iter().map(|l| l.name).collect())
+    let (file, report) = Renderer::new().export_psd(doc, doc.artboards[0].rect, &opts(psd)).unwrap();
+    (file, report.lost.into_iter().map(|l| l.name).collect())
 }
 
 fn named(n: Node, name: &str) -> Node {
@@ -923,11 +926,13 @@ fn layers_split_for_blend_modes_past_the_limit_stay_whole() {
     let held = |file: &[u8]| -> u64 { parse(file).records.iter().map(|r| r.data as u64).sum() };
     let split = export(&doc, &o);
     assert_eq!(rows(&split).last(), Some(&("Artwork".to_string(), *b"norm", Some(1))));
-    assert_eq!(within(held(&split)), Ok((split.clone(), vec![])), "what fits is written as before");
-    let (whole, lost) = within(held(&split) - 1).unwrap();
+    let (fits, report) = within(held(&split)).unwrap();
+    assert_eq!((fits, report.lost), (split.clone(), vec![]), "what fits is written as before");
+    let (whole, report) = within(held(&split) - 1).unwrap();
     let names: Vec<String> = rows(&whole).into_iter().map(|r| r.0).collect();
     assert_eq!(names, ["Background", "Layer 1", "Shading"]);
-    assert_eq!(lost.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["Shading"]);
+    assert_eq!(report.art.iter().map(|n| n.display_name()).collect::<Vec<_>>(), ["Layer 1", "Shading"], "the art of the written layers only");
+    assert_eq!(report.lost.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["Shading"]);
     // Whole layers that don't fit are an error.
     let e = within(held(&whole) - 1).err().unwrap_or_default();
     assert!(e.contains("4 GB"), "{e}");

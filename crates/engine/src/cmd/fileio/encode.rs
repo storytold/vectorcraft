@@ -2,7 +2,7 @@
 //! (unknown keys are ignored, so one params object can carry the options of several formats).
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::Rect;
@@ -92,6 +92,9 @@ pub struct Encoded {
     /// What joins the file's stem and the artboard name when there is a file per artboard
     /// (default `-`; EPS uses `_`, as the reference app names them).
     pub joiner: Option<&'static str>,
+    /// The areas of the document the files show, for the check of their type's fonts; `None`: the
+    /// whole of it.
+    pub(super) areas: Option<Vec<Rect>>,
 }
 
 /// What a note an export gives with its file is about.
@@ -1172,10 +1175,10 @@ fn encode_all_of(doc: &Document, format: &str, p: &Value, base: LinkBase<'_>) ->
     {
         enc.warnings.push(w.into());
     }
-    // Formats that draw type: missing fonts come out in the fallback font (PDF and SVG say so
-    // themselves: SVG only when it outlines or embeds fonts).
-    if (f.raster || matches!(f.id, "eps" | "emf" | "wmf" | "pict" | "hpgl" | "cmx"))
-        && let Some(w) = crate::cmd::fonts::substitution_warning(doc)
+    // Formats that draw type: missing fonts come out in the fallback font. PSD, PDF and SVG
+    // check their own layer options (SVG warns only when it outlines or embeds fonts).
+    if ((f.raster && f.id != "psd") || matches!(f.id, "eps" | "emf" | "wmf" | "pict" | "hpgl" | "cmx"))
+        && let Some(w) = crate::cmd::fonts::substitution_warning(doc, &doc.layers, enc.areas.as_deref(), super::export::HiddenArtwork::Omitted)
     {
         enc.warnings.push(w);
     }
@@ -1274,7 +1277,7 @@ mod seconds_tests {
     }
 }
 
-/// [`encode_all`] without the font substitution warning.
+/// [`encode_all`], with format-specific font substitution warnings.
 fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Result<Encoded> {
     let doc = &*doc.without_edit_modes();
     // Formats that only draw the art leave out template sublayers before any layer's own fills,
@@ -1378,6 +1381,8 @@ fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Re
             let mut renderer = vectorcraft_render::Renderer::new();
             // The objects whose blending with the art below the PSD layers don't keep, once each.
             let (mut lost_blends, mut seen_blends) = (vec![], HashSet::new());
+            // The fonts of the type in the PSD files.
+            let mut psd_fonts = BTreeSet::new();
             let total = chosen.len() as u64;
             // `ppi`, else `scale`, asking for more than the limit (`width` and `height` win over both).
             let over_limit = match (size, o.ppi, o.scale) {
@@ -1421,8 +1426,9 @@ fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Re
                 }
                 enc.maps.extend(imagemap::build(doc, region, scale, map, enc.files.len()));
                 let bytes = if format == RasterFormat::Psd {
-                    let (bytes, lost) = renderer.export_psd(doc, region, &settings).map_err(EngineError::Other)?;
-                    lost_blends.extend(lost.into_iter().filter(|l| seen_blends.insert(l.id)).map(|l| l.name));
+                    let (bytes, report) = renderer.export_psd(doc, region, &settings).map_err(EngineError::Other)?;
+                    psd_fonts.extend(crate::cmd::fonts::psd_fonts(doc, region, &report.art));
+                    lost_blends.extend(report.lost.into_iter().filter(|l| seen_blends.insert(l.id)).map(|l| l.name));
                     bytes
                 } else {
                     renderer.export_region(doc, region, format, &settings).map_err(EngineError::Other)?
@@ -1459,6 +1465,8 @@ fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Re
                 let what = super::losses_summary(&names);
                 enc.warnings.push(format!("blend modes were lost in the PSD layers: art in {what} no longer blends with the layers below it"));
             }
+            enc.warnings.extend(crate::cmd::fonts::substitution_warning_of(psd_fonts));
+            enc.areas = Some(regions);
             return Ok(enc);
         }
         _ => return Err(bad(C, format!("no encoder for {} yet", f.label))),

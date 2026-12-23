@@ -425,9 +425,9 @@ pub fn encode(img: &Rendered, ppi: f64, o: &PsdOptions) -> Result<Vec<u8>, Strin
 /// `region` of `doc` as a PSD with `opts` (see [`PsdOptions`]). The merged image is the export's
 /// render; with Write Layers each part is also drawn alone as its own layer, cropped to what it
 /// paints, its opacity and blend mode in the layer's record. The user and object slices that reach
-/// into `region` are written with or without layers ([`slices`]). Returned with the file: the
-/// objects whose pixels no longer blend with the layers below them.
-pub(crate) fn export(r: &mut Renderer, doc: &Document, region: Rect, opts: &RasterExportOptions) -> Result<(Vec<u8>, Vec<LostBlend>), String> {
+/// into `region` are written with or without layers ([`slices`]). Returned with the file: what its
+/// layers hold and lose.
+pub(crate) fn export(r: &mut Renderer, doc: &Document, region: Rect, opts: &RasterExportOptions) -> Result<(Vec<u8>, LayerReport), String> {
     export_within(r, doc, region, opts, MAX_LAYER_BYTES)
 }
 
@@ -443,7 +443,7 @@ pub(crate) fn export_within(
     region: Rect,
     opts: &RasterExportOptions,
     layer_bytes: u64,
-) -> Result<(Vec<u8>, Vec<LostBlend>), String> {
+) -> Result<(Vec<u8>, LayerReport), String> {
     let o = &opts.psd;
     let scale = opts.scale();
     let (width, height) = crate::region_pixels(region, scale);
@@ -457,7 +457,7 @@ pub(crate) fn export_within(
         let alpha = px.as_chunks::<4>().0.iter().any(|p| p[3] < 255);
         (planes(o.color_model, &px, inks.as_deref(), true, alpha), alpha)
     };
-    let (mut records, mut lost) = (vec![], vec![]);
+    let (mut records, mut report) = (vec![], LayerReport::default());
     if o.layers {
         let mut base = doc.clone();
         base.layers.clear();
@@ -481,6 +481,7 @@ pub(crate) fn export_within(
             symbols,
             placed: RefCell::default(),
             lost: vec![],
+            art: vec![],
         };
         let mut written = parts.add_all(doc, opts.background);
         if written.is_err() && parts.split {
@@ -488,11 +489,12 @@ pub(crate) fn export_within(
             parts.records.clear();
             parts.below.clear();
             parts.lost.clear();
+            parts.art.clear();
             (parts.budget, parts.apart, parts.most_apart) = (layer_bytes, 0, 0);
             written = parts.add_all(doc, opts.background);
         }
         written?;
-        (records, lost) = (parts.records, parts.lost);
+        (records, report) = (parts.records, LayerReport { lost: parts.lost, art: parts.art });
     }
     // Without layers an alpha plane would be read as an extra channel: the colours, on white, stay.
     if records.is_empty() && alpha {
@@ -500,7 +502,7 @@ pub(crate) fn export_within(
         alpha = false;
     }
     let file = File { width, height, model: o.color_model, merged, alpha, records, ppi: opts.ppi, icc: icc(o)?, slices }.write()?;
-    Ok((file, lost))
+    Ok((file, report))
 }
 
 /// The image resource that holds the slices.
@@ -682,6 +684,19 @@ struct Parts<'a> {
     placed: RefCell<PlacedInlines>,
     /// Objects written as pixels that no longer blend with the art below.
     lost: Vec<LostBlend>,
+    /// What the parts drawn so far show ([`LayerReport::art`]).
+    art: Vec<Arc<Node>>,
+}
+
+/// What the layer records of an exported PSD hold and lose.
+#[derive(Clone, Debug, Default)]
+pub struct LayerReport {
+    /// The objects whose pixels no longer blend with the layers below them.
+    pub lost: Vec<LostBlend>,
+    /// The art that the records draw, bottom first, each part visible as its record draws it (a
+    /// hidden layer's record holds its pixels) and holding the hidden objects its pixels leave out.
+    /// The merged image draws the visible art of the document besides.
+    pub art: Vec<Arc<Node>>,
 }
 
 /// The most objects ([`Inner::count`]) that Write Layers writes apart because they blend with the
@@ -914,6 +929,7 @@ impl Parts<'_> {
     fn draw(&mut self, n: &Node) -> Record {
         let name = n.display_name();
         let mut part = n.clone();
+        self.art.push(Arc::new(Node { visible: true, ..n.clone() }));
         (part.visible, part.opacity, part.blend) = (true, 1.0, BlendMode::Normal);
         let layer = if part.is_layer() {
             part

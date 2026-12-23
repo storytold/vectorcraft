@@ -659,7 +659,7 @@ Free Transform, Perspective Distort and Free Distort. The buttons set the tool's
 options, as `tool.setOption {key: "mode", value: "free"|"perspective"|"distort"}` and `{key: "constrain", value}` do:
 Constrain acts as Shift held (proportional scaling, moves and rotations by 45°) and does nothing in the distort modes,
 where it is greyed. The modifier keys still work while dragging (Cmd on a corner distorts it freely, Cmd+Alt+Shift in
-perspective, Cmd on a side shears).
+perspective, Cmd on a side shears). With something selected, the Contextual Task Bar shows the same buttons.
 
 Ruler guides are layer objects: `guide.add` puts a guide on the current layer (or `layer`), where it shows, hides,
 locks and is deleted with its layer and is listed in the Layers panel (a click on its row selects it, a drag onto

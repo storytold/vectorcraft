@@ -159,9 +159,9 @@ impl RasterExportOptions {
 }
 
 impl Renderer {
-    /// [`Self::export_region`] as PSD, with the objects whose blending with the layers below them
-    /// the PSD layers don't keep.
-    pub fn export_psd(&mut self, doc: &Document, region: Rect, opts: &RasterExportOptions) -> Result<(Vec<u8>, Vec<psd::LostBlend>), String> {
+    /// [`Self::export_region`] as PSD, with the art its layers hold and the objects whose blending
+    /// with the layers below them the PSD layers don't keep.
+    pub fn export_psd(&mut self, doc: &Document, region: Rect, opts: &RasterExportOptions) -> Result<(Vec<u8>, psd::LayerReport), String> {
         psd::export(self, doc, region, opts)
     }
 
