@@ -71,9 +71,9 @@ removed elsewhere while they loaded are not listed.
 same permission and budget checks. A folder file's row in the folder report then moves to `loaded`, or keeps its new
 error. Each row of the reply says whether this retry installed the file. Under automation read roots, a file outside
 them is not read again and stays listed, and its row says why, naming the file and its folder by their names.
-On Linux, Android, Apple platforms and Windows a file is checked again by its real path once it is open, so a link put
-in its place is not read where it leads outside them. `plugin.list` then lists a file of the `Plug-ins` folder with a
-reason that names no path. On other systems, such as FreeBSD, only the file's path is checked, before it is opened.
+A file is checked again by its real path once it is open, so a link put in its place is not read where it leads outside
+them. `plugin.list` then lists a file of the `Plug-ins` folder with a reason that names no path. FreeBSD does not give
+the path of an open file, so there the path is looked up again and must lead to the open file, or the file is not read.
 Installing or removing a plug-in whose module is stored in a file that didn't load, or a later load that installs it,
 takes that file off the list. In Safe Mode `plugin.retry` returns an error. Object › Plug-ins › Plug-ins That Didn't
 Load… lists the files by name with why, and its Retry All loads them again under the read roots the list opened
@@ -305,7 +305,8 @@ the web build installs from bytes). On the desktop, Browse… beside the field p
 picked or typed folder whose contents can't be listed, and `prefs.set` refuses such a folder too. A folder load reads at
 most 1,000 `.wasm` files, the first ones by file name (VectorCraft's own limit); its report counts the files left out
 (`leftOut`). An entry that is not a regular file, such as a subfolder or a named pipe with a `.wasm` name, is listed in
-the report and skipped, and the load does not wait on a named pipe.
+the report and skipped, and the load does not wait on a named pipe. When an automation client confined to folders set the
+preference, a file that is a link out of the folder is refused, in later sessions too.
 
 **Loading.** On the desktop, the plug-ins in the `Plug-ins` folder and the Additional Plug-ins Folder load on up to four
 worker threads and install in file-name order, whatever order their loads finish in; at most eight loaded modules wait

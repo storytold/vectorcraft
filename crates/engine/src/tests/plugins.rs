@@ -2343,18 +2343,18 @@ fn an_opened_plugin_file_is_checked_in_the_scope_the_load_began_in() {
     assert_eq!(std::thread::spawn(move || unconfined(None)).join().unwrap(), Ok(()));
 }
 
-/// The system names an open plug-in file by the real path `std::fs::canonicalize` gives its path,
-/// the form the automation roots are kept in, on Linux, Android, Apple platforms and Windows.
-#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple", windows))]
+/// An open plug-in file is named by the real path `std::fs::canonicalize` gives its path, the form
+/// the automation roots are kept in.
+#[cfg(any(unix, windows))]
 #[test]
 fn an_open_plugin_file_is_named_by_its_real_path() {
     let base = crate::tests_links::Folder::new("plugin-opened-path");
     let file = base.0.join("a.wasm");
     std::fs::write(&file, b"\0asm").unwrap();
     let open = std::fs::File::open(&file).unwrap();
-    let named = vectorcraft_plugins::registry::opened_path(&open).ok();
+    let named = vectorcraft_plugins::registry::opened_path(&open, &file).ok();
     drop(open);
-    assert_eq!(named, Some(Some(std::fs::canonicalize(&file).unwrap())));
+    assert_eq!(named, Some(std::fs::canonicalize(&file).unwrap()));
 }
 
 /// Under automation read roots, a plug-in file inside them installs by its path, as the real path
@@ -2583,7 +2583,7 @@ fn a_stored_plugin_whose_load_panicked_is_listed_and_loads_on_retry() {
 /// the file names no path or read root, also when the link changed the file's stamp. When the file
 /// goes away after its module loaded, the retry reports that it changed or went away, not a
 /// refusal. The file itself installs.
-#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+#[cfg(unix)]
 #[test]
 fn a_retried_stored_plugin_is_checked_where_a_link_put_in_its_place_leads() {
     use crate::file_access::{AutomationRoots, confine};

@@ -1002,7 +1002,19 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "retype.list",
         "List Matching Fonts",
         "",
-        "{} what the Retype panel shows: {searched (a search ran since the last reset), fonts: [{family, style, matched (shapes it matches)}], shapes (shapes the last search compared), more (more fonts match than the list holds), truncated (the last search left out shapes past type.retype's limits), size: small|medium|large, text (the samples' text; empty for a generic sample)}",
+        "{} what the Retype panel shows: {searched (a search ran since the last reset), fonts: [{family, style, matched (shapes it matches)}], shapes (shapes the last search compared), more (more fonts match than the list holds), truncated (the last search left out shapes past type.retype's limits), size: small|medium|large, text (the samples' text; empty for a generic sample), similar (when no font matches every shape: up to ten fonts that look like the selection and can be downloaded, found by type.retypeSimilar in the background; similar, not identified; empty on the web): {searching (finding fonts or waiting for the font list), truncated (the similar search left out shapes past its limits), fonts: [{family, style, likeness (0 to 1), source, license, size (the file's bytes), state: offered|installed|failed, error (why its last download failed, or null)}], downloadAccess: on|notChosen|off (empty before a search, after a reset, when a font matches every shape and where fonts can't be downloaded), downloading, downloadProgress: {done, total} in bytes or null, error (why the search failed, the last download did not start or the font list can't be read, or null; an error retype.downloadFont itself returned is not repeated here)}}",
+    ),
+    (
+        "retype.downloadFont",
+        "Download Similar Font",
+        "",
+        "{family: string, style: string} download a font that retype.list has under similar and install it for every Craft app, as its Download button does; it runs in the background: retype.list shows its progress and then the font as installed or failed, and one font downloads at a time; an error, with nothing requested, for a font not listed, while another font download runs, while font downloads are off or the person has not turned them on (only the person can), when automation is limited to its roots, and on the web; a font installed since it was listed is not downloaded again; returns what retype.list returns",
+    ),
+    (
+        "retype.stopDownload",
+        "Stop Similar Font Download",
+        "",
+        "{} stop the download retype.downloadFont or a Download button of the Retype panel started; nothing happens when none runs; on the web an error, even when none runs; returns what retype.list returns",
     ),
     (
         "retype.preview",
@@ -1811,7 +1823,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "ui.savePdfDialog",
         "Save PDF Dialog",
         "",
-        "{path?, preset?, range?, useArtboards?, …document.exportPdf options} open the Save PDF dialog with these options (fields = the options, sections are objects; Custom… sets `flattener`, which setting flattenerPreset drops; OK writes path, else asks); useArtboards: false: one page of the visible art's bounds, with no Artboards section",
+        "{path?, preset?, range?, useArtboards?, …document.exportPdf options} open the Save PDF dialog with these options (fields = the options, sections are objects; Custom… sets `flattener`, which setting flattenerPreset drops; tagged has no field: the file has the tags the dialog is opened with; OK writes path, else asks); useArtboards: false: one page of the visible art's bounds, with no Artboards section",
     ),
     (
         "ui.pdfSummary.save",
@@ -2152,7 +2164,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "file.saveForWeb",
         "Save for Web (Legacy)…",
         "Cmd+Alt+Shift+S",
-        "{} open Save for Web (dialog `save-for-web`: fields = the export settings under the names and values ui.inspect lists (they differ from document.exportForWeb's in places, such as format: jpeg and size: {width, height}; includeArtboardFill is read-only, set it with webExport.settings before opening); `preset` loads a preset, view: original|optimized|twoUp|fourUp, zoom: fit|scale, kbps, colorSelection, path (the file Save… writes; set it to save without a panel on desktop), choice: save|done; Save… remembers the settings and writes the files, Done (choice: done then OK) only remembers them); with settings = document.exportForWeb, written to path, else a picked file (the web downloads the files); both save paths scale proportionally from width, or height when width is absent; on desktop, it asks before replacing existing output files except the file confirmed by the save panel → {path, files, bytes} (asking: {pending: \"replaceFiles\"})",
+        "{} open Save for Web (dialog `save-for-web`: fields = the export settings under the names and values ui.inspect lists (they differ from document.exportForWeb's in places, such as format: jpeg and size: {width, height}); `preset` loads a preset, view: original|optimized|twoUp|fourUp, zoom: fit|scale, kbps, colorSelection, path (the file Save… writes; set it to save without a panel on desktop), choice: save|done; Save… remembers the settings and writes the files, Done (choice: done then OK) only remembers them); with settings = document.exportForWeb, written to path, else a picked file (the web downloads the files); both save paths scale proportionally from width, or height when width is absent; on desktop, it asks before replacing existing output files except the file confirmed by the save panel → {path, files, bytes} (asking: {pending: \"replaceFiles\"})",
     ),
     (
         "file.saveForWeb.browser",
