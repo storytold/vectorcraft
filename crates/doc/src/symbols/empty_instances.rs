@@ -1,6 +1,8 @@
 //! Symbol instances that draw nothing, because the art of their symbol is hidden, missing or made
 //! only of such instances: [`EmptyInstances`] hides them, so that a measurement of the art that
-//! shows leaves them out ([`super::without_hidden_members`]).
+//! shows leaves them out ([`super::without_hidden_members`]). An instance whose overrides take a
+//! paint away can draw less than its symbol does: it gets a symbol of its own, whose art has the
+//! overrides.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -19,31 +21,89 @@ pub struct EmptyInstances<'a> {
     arts: HashMap<String, Arc<Node>>,
     /// Whether the symbol draws something, by symbol name and the paints overridden in it.
     shows: HashMap<(String, PaintKey), bool>,
+    /// The name of the symbol made for the instances whose overrides take a paint away, by symbol
+    /// name and the paints overridden in it. Its art is in `arts`.
+    own: HashMap<(String, PaintKey), String>,
+    /// The number tried last for the name of such a symbol.
+    named: usize,
 }
 
 impl<'a> EmptyInstances<'a> {
     pub fn new(doc: &'a Document) -> Self {
-        Self { boxes: doc.symbol_boxes(), arts: HashMap::new(), shows: HashMap::new() }
+        Self { boxes: doc.symbol_boxes(), arts: HashMap::new(), shows: HashMap::new(), own: HashMap::new(), named: 0 }
     }
 
     /// `n` hidden when it is an empty instance, or a blend, envelope or repeat of such instances
     /// only; otherwise with the ones among its members hidden, at any depth of its groups. Members
-    /// keep their places, which instance overrides name them by.
+    /// keep their places, which instance overrides name them by. An instance whose overrides take a
+    /// paint away becomes one of the symbol made for it ([`Self::into_symbols`]). The sources of
+    /// blends, envelopes and repeats stay as they are.
     pub fn hidden_in<'n>(&mut self, n: &'n Node) -> Cow<'n, Node> {
         if self.is_empty(n) { Cow::Owned(hidden(n)) } else { self.with_hidden_members(n).map_or(Cow::Borrowed(n), Cow::Owned) }
     }
 
-    /// The symbols of the document, with the empty instances and the guides in their art hidden.
-    pub fn into_symbols(mut self) -> Vec<Symbol> {
+    /// The symbols of the document, with the empty instances and the guides in their art hidden, and
+    /// after them the symbols made for instances. The second list names each of those with the symbol
+    /// it was made from, whose options it needs.
+    pub fn into_symbols(mut self) -> (Vec<Symbol>, Vec<(String, String)>) {
         let doc = self.boxes.document();
-        let symbols = doc.symbols.iter();
-        symbols.map(|s| Symbol { name: s.name.clone(), art: self.art(&s.name).unwrap_or_else(|| s.art.clone()), dynamic: s.dynamic }).collect()
+        let mut symbols: Vec<Symbol> = doc
+            .symbols
+            .iter()
+            .map(|s| Symbol { name: s.name.clone(), art: self.art(&s.name).unwrap_or_else(|| s.art.clone()), dynamic: s.dynamic })
+            .collect();
+        let mut made = vec![];
+        for ((of, _), name) in self.own {
+            let Some(art) = self.arts.remove(&name) else { continue };
+            symbols.push(Symbol { name: name.clone(), art, dynamic: false });
+            made.push((name, of));
+        }
+        (symbols, made)
     }
 
-    /// `n`, a group, layer or intertwine, with its empty members and guides hidden. A clipping path,
-    /// and the stored shape or source image of a live object, stay as they are. `None` when nothing
-    /// changes.
+    /// Instance `inst` of the symbol named `name` as an instance without overrides of a symbol whose
+    /// art has them, made once for each symbol and [`PaintKey`]. All of the art stays in it, so the
+    /// symbol's 9-slice guides cut the same box. `None` when no override takes a paint away, and
+    /// when the symbol's art can't be measured.
+    fn with_own_symbol(&mut self, inst: &Node, name: &str) -> Option<Node> {
+        let overrides = &inst.extras().symbol_overrides;
+        if !takes_paint(overrides) {
+            return None;
+        }
+        let key = (name.to_string(), paint_key(overrides));
+        let own = match self.own.get(&key) {
+            Some(own) => own.clone(),
+            None => {
+                let mut art = Arc::unwrap_or_clone(self.art(name)?);
+                crate::symbol_overrides::apply(&mut art, overrides);
+                let own = loop {
+                    self.named += 1;
+                    let own = format!("{name} {}", self.named);
+                    if self.boxes.symbol(&own).is_none() {
+                        break own;
+                    }
+                };
+                self.arts.insert(own.clone(), Arc::new(art));
+                self.own.insert(key, own.clone());
+                own
+            }
+        };
+        let mut n = inst.clone();
+        n.extras_mut().symbol_overrides.clear();
+        if let NodeKind::SymbolInstance { symbol, .. } = &mut n.kind {
+            *symbol = own;
+        }
+        Some(n)
+    }
+
+    /// `n`, a group, layer or intertwine, with its empty members and guides hidden, and the
+    /// instances in it, or `n` itself when it is one, given symbols of their own
+    /// ([`Self::with_own_symbol`]). A clipping path, and the stored shape or source image of a live
+    /// object, stay as they are. `None` when nothing changes.
     fn with_hidden_members(&mut self, n: &Node) -> Option<Node> {
+        if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
+            return self.with_own_symbol(n, symbol);
+        }
         if !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::Intertwine { .. }) {
             return None;
         }
@@ -89,8 +149,7 @@ impl<'a> EmptyInstances<'a> {
     fn instance_shows(&mut self, inst: &Node, name: &str) -> bool {
         let overrides = &inst.extras().symbol_overrides;
         // Only an override that takes a paint away can hide art that shows without overrides.
-        let takes_paint = overrides.iter().any(|o| [&o.fill, &o.stroke].into_iter().flatten().any(Paint::is_none));
-        if !overrides.is_empty() && !takes_paint && self.symbol_shows(name, &[]) {
+        if !overrides.is_empty() && !takes_paint(overrides) && self.symbol_shows(name, &[]) {
             return true;
         }
         self.symbol_shows(name, overrides)
@@ -134,6 +193,11 @@ impl<'a> EmptyInstances<'a> {
         self.arts.insert(name.to_string(), Arc::clone(&art));
         Some(art)
     }
+}
+
+/// Whether an override of `overrides` takes a fill or stroke away.
+fn takes_paint(overrides: &[SymbolOverride]) -> bool {
+    overrides.iter().any(|o| [&o.fill, &o.stroke].into_iter().flatten().any(Paint::is_none))
 }
 
 fn hidden(n: &Node) -> Node {
@@ -228,7 +292,7 @@ mod tests {
         let out = empty.hidden_in(&group);
         let inner = out.children().unwrap()[0].children().unwrap();
         assert_eq!(inner.iter().map(|n| n.visible).collect::<Vec<_>>(), [false, true, true]);
-        let nested = empty.into_symbols().into_iter().find(|s| s.name == "Nested").unwrap();
+        let nested = empty.into_symbols().0.into_iter().find(|s| s.name == "Nested").unwrap();
         assert!(!nested.art.children().unwrap()[0].visible);
     }
 }

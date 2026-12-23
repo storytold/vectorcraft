@@ -615,6 +615,61 @@ fn a_library_graphic_of_a_sliced_instance_is_as_wide_as_it_draws() {
     assert!((width - 10.0).abs() < 1e-6 && (height - 10.0).abs() < 1e-6, "{width} x {height}");
 }
 
+/// Paint that an instance's overrides take away does not count in a library graphic's size: not the
+/// clipping path of a clip group left without art to show, nor a stroke. The 9-slice guides still
+/// cut the box of the whole art, and an instance in another symbol's art is measured the same way.
+#[test]
+fn paint_an_instance_takes_away_does_not_count_in_a_library_graphic() {
+    let (mut s, _) = far_on_artboard_2();
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let rect = |d: &mut Document, x: f64, stroke: f64, visible: bool| {
+        let ink = |on: bool| if on { Paint::solid(Color::BLACK) } else { Paint::None };
+        let shape = shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0));
+        let mut n = Node::path(d.alloc_id(), shape, Appearance::basic(ink(true), ink(stroke > 0.0), stroke));
+        n.visible = visible;
+        Arc::new(n)
+    };
+    let symbol = |d: &mut Document, name: &str, art: Vec<Arc<Node>>| {
+        let art = Arc::new(Node::group(d.alloc_id(), art));
+        d.symbols.push(Symbol { dynamic: true, name: name.into(), art });
+    };
+    let clipped = vec![rect(d, 100.0, 0.0, true), rect(d, 100.0, 0.0, false)];
+    let clipped = Arc::new(Node::new(d.alloc_id(), NodeKind::Group { children: clipped, clip: true }));
+    let near = rect(d, 0.0, 0.0, true);
+    for name in ["Clipped", "Sliced"] {
+        symbol(d, name, vec![near.clone(), clipped.clone()]);
+    }
+    d.set_symbol_nine_slice("Sliced", Some(vectorcraft_doc::SymbolNineSlice::default()));
+    let stroked = rect(d, 0.0, 4.0, true);
+    symbol(d, "Stroked", vec![stroked]);
+    let instance = |d: &mut Document, symbol: &str, xf: Affine, own: Option<vectorcraft_doc::SymbolOverride>| {
+        let mut n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: symbol.into(), xf });
+        n.extras_mut().symbol_overrides = own.into_iter().collect();
+        n
+    };
+    let no_fill = || vectorcraft_doc::SymbolOverride { path: vec![1, 0], fill: Some(Paint::None), ..Default::default() };
+    let no_stroke = vectorcraft_doc::SymbolOverride { path: vec![0], stroke: Some(Paint::None), ..Default::default() };
+    let held = instance(d, "Clipped", Affine::IDENTITY, Some(no_fill()));
+    symbol(d, "Holder", vec![Arc::new(held)]);
+    let wide = Affine::scale_non_uniform(2.0, 1.0);
+    let cases = [
+        ("the whole symbol", instance(d, "Clipped", Affine::IDENTITY, None), (110.0, 10.0)),
+        ("without the clipping path's fill", instance(d, "Clipped", Affine::IDENTITY, Some(no_fill())), (10.0, 10.0)),
+        ("in another symbol", instance(d, "Holder", Affine::IDENTITY, None), (10.0, 10.0)),
+        // The square lies in the left column of the guides, which keeps its width.
+        ("through 9-slice guides", instance(d, "Sliced", wide, Some(no_fill())), (10.0, 10.0)),
+        ("without the stroke", instance(d, "Stroked", Affine::IDENTITY, Some(no_stroke)), (10.0, 10.0)),
+    ];
+    let layer = d.layers[0].id;
+    for (_, n, _) in &cases {
+        d.insert(Some(layer), 0, n.clone()).unwrap();
+    }
+    for (what, n, (width, height)) in cases {
+        let (w, h) = graphic_size(&mut s, &[n.id]).unwrap();
+        assert!((w - width).abs() < 1e-6 && (h - height).abs() < 1e-6, "{what}: {w} x {h}");
+    }
+}
+
 #[test]
 fn a_groups_shadow_image_covers_the_art_of_the_instance_in_it() {
     let (mut s, far) = open(FAR);

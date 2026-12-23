@@ -1547,24 +1547,26 @@ pub fn saves_library_graphic(s: &Session, mode: SaveMode, p: &Value) -> bool {
 }
 
 /// Put the active document's confirmed drawing back into the library graphic it was opened from, and
-/// count it as saved. A document without unsaved changes leaves the library as it is.
+/// count it as saved. A drawing without unsaved changes leaves the library as it is, also while a
+/// dialog previews a change of it.
 fn save_to_library(s: &mut Session) -> Result<Value> {
     s.finish_tool_edit_later()?;
     let st = s.doc()?;
     let uid = st.uid;
     let source = save_source(st).clone();
     let graphic = s.libraries.edited_in(st).cloned().ok_or_else(|| bad("document.save", "the document was not opened from a library"))?;
-    let changed = st.is_dirty();
+    let changed = !st.is_saved(&source);
     let reply = crate::cmd::library::save_graphic(s, &graphic, &source, changed)?;
+    let st = s.doc_mut()?;
+    if changed && st.same_content(&source) {
+        st.by_script = None;
+    }
+    // Also without changes: the saved document can be a later one with the content of `source`.
+    st.mark_saved_as(&source);
+    if !st.is_dirty() {
+        crate::cmd::recovery::forget(s, uid);
+    }
     if changed {
-        let st = s.doc_mut()?;
-        if st.same_content(&source) {
-            st.by_script = None;
-        }
-        st.mark_saved_as(&source);
-        if !st.is_dirty() {
-            crate::cmd::recovery::forget(s, uid);
-        }
         s.note_plugin_event(vectorcraft_plugins::Event::DocumentSaved, uid);
     }
     Ok(reply)

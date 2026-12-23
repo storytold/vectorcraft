@@ -10991,7 +10991,9 @@ place (→ `{library, kind: "graphic", item, name, warnings}`). A document witho
 without art is an error that leaves the graphic as it was. The graphic keeps the document's color mode. Layers come back
 as their contents; a hidden or clipping layer, or one with opacity, a mask or an appearance of its own, comes back as an
 unlocked group, and template layers and ruler guides are left out. Hidden art, paths made into guides and instances of
-symbols that draw nothing are kept but do not count in the size, and a save with nothing else is an error.
+symbols that draw nothing are kept but do not count in the size, and a save with nothing else is an error. A stroke
+that an instance's own changes remove does not count either, nor does a clip group left without art to show because they
+remove its clipping path's paint. Other art without paint counts by its shape.
 Of the rest of the document, the graphic keeps the swatches, styles, symbols and other resources its art uses. `warnings` names a template layer left out, a
 layer that does not print, whose art prints in the graphic, and what the graphic does not keep: Page Isolated Blending
 or Page Knockout Group, changed Document Raster Effects Settings, variables and data sets. `library.use` centers the

@@ -1093,6 +1093,38 @@ fn save_waits_for_the_open_save_panel_of_a_graphics_document() {
     assert_eq!(picker.requests().len(), 1);
 }
 
+/// A Save As to a given path writes in the background without a save flow. Save waits for it and
+/// then writes the document's new file, not the library.
+#[test]
+fn save_waits_for_a_background_save_as_of_a_graphics_document() {
+    let mut app = app();
+    app.run("library.create", json!({"name": "Brand"})).unwrap();
+    art(&mut app, 0.0, Some("Logo"));
+    let gate = crate::tests::background::Gate::default();
+    let (files, written) = (crate::tests::background::Files::default(), gate.clone());
+    let sink = files.clone();
+    app.services.write_shared = Some(std::sync::Arc::new(move |path: &str, bytes: &[u8]| {
+        written.wait();
+        sink.lock().unwrap().push((path.to_string(), bytes.to_vec()));
+        Ok(())
+    }));
+    crate::tests::background::threaded(&mut app);
+    app.session.prefs.background_save = true;
+    app.run(EDIT_GRAPHIC, json!({"item": "Logo"})).unwrap();
+    app.run("shape.rectangle", json!({"x": 50, "y": 0, "width": 9, "height": 9})).unwrap();
+    let data = |app: &VectorcraftApp| app.session.libraries.get("Brand").unwrap().graphics[0].data.clone();
+    let before = data(&app);
+    assert_eq!(app.run("file.saveAs", json!({"path": "/docs/logo.vectorcraft"})).unwrap()["background"], true);
+    assert!(app.session.active().unwrap().path.is_none(), "the file is not written yet");
+    let waited = gate.open_on_wait();
+    let r = app.run("file.save", json!({})).unwrap();
+    assert!(waited.get(), "Save waits for the file: {r}");
+    assert_eq!(r["path"], "/docs/logo.vectorcraft");
+    crate::background::wait_all(&mut app);
+    assert_eq!(crate::tests::background::written(&files), ["/docs/logo.vectorcraft"; 2]);
+    assert_eq!(data(&app), before, "the library keeps the graphic as it was");
+}
+
 #[test]
 fn a_graphics_menu_edits_or_places_it() {
     let mut panel = with_logo();

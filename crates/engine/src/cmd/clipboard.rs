@@ -508,7 +508,8 @@ impl Clipboard {
     }
 
     /// [`Self::bounds`] without the hidden objects, the guides, the symbol instances whose symbols
-    /// draw nothing and the clip groups that show no art, those in groups and symbols too. `None`
+    /// draw nothing and the clip groups that show no art, those in groups and symbols too. An
+    /// instance whose overrides take a paint away is measured by its art without that paint. `None`
     /// when nothing else is left.
     pub(crate) fn shown_bounds(&self) -> Option<Rect> {
         let mut d = self.symbols_document();
@@ -522,7 +523,11 @@ impl Clipboard {
                 n.without_guides().unwrap_or_else(|| n.into_owned())
             })
             .collect();
-        d.symbols = empty.into_symbols();
+        let (symbols, made) = empty.into_symbols();
+        d.symbols = symbols;
+        for (name, of) in made {
+            SymbolOptions::of(&d, &of).give(&mut d, &name);
+        }
         let symbols = d.symbol_boxes();
         art.into_iter()
             .filter_map(|n| {

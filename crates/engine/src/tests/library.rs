@@ -1361,6 +1361,47 @@ fn a_library_graphic_is_edited_and_saved_back() {
     assert_eq!((s.documents().len(), objects(&s)), (2, 2));
 }
 
+/// Saving while a dialog previews a change writes the drawing without the preview, and writes nothing
+/// when that drawing has no unsaved changes.
+#[test]
+fn a_dialog_preview_is_no_change_to_a_library_graphic() {
+    let (mut s, g, ..) = brand();
+    run(&mut s, "library.editGraphic", json!({"item": g}));
+    let preview = |s: &mut Session| {
+        let id = s.doc().unwrap().doc.layers[0].children().unwrap()[0].id;
+        s.begin_interaction("Transform").unwrap();
+        let it = s.doc_mut().unwrap().interaction.as_mut().unwrap();
+        (it.dialog, it.dialog_preview) = (false, true);
+        s.preview("object.move", &json!({"ids": [id.0], "dx": 500, "dy": 0})).unwrap();
+    };
+    let (before, saves) = (graphic(&s, "Brand"), s.libraries.saves());
+    preview(&mut s);
+    run(&mut s, "document.save", json!({}));
+    assert_eq!((s.libraries.saves(), graphic(&s, "Brand")), (saves, before), "the previewed drawing has no unsaved changes");
+    assert!(s.in_interaction() && s.doc().unwrap().is_dirty(), "the preview goes on, unsaved");
+    s.cancel_interaction().unwrap();
+    assert!(!s.doc().unwrap().is_dirty());
+
+    run(&mut s, "shape.rectangle", json!({"x": 100, "y": 0, "width": 20, "height": 20}));
+    preview(&mut s);
+    run(&mut s, "document.save", json!({}));
+    let after = graphic(&s, "Brand");
+    assert_eq!(s.libraries.saves(), saves + 1);
+    assert!(after.width > 100.0 && after.width < 200.0, "{}: the graphic has the rectangle, not the preview", after.width);
+    run(&mut s, "document.save", json!({}));
+    assert_eq!(s.libraries.saves(), saves + 1, "the drawing is saved");
+    s.cancel_interaction().unwrap();
+    assert!(!s.doc().unwrap().is_dirty());
+
+    // A change that is no edit, made during the interaction, goes with it when it is canceled.
+    s.begin_interaction("Transform").unwrap();
+    s.active_mut().unwrap().change_unsaved(|d| std::sync::Arc::make_mut(d).raise_next_id(1));
+    s.cancel_interaction().unwrap();
+    run(&mut s, "document.save", json!({}));
+    assert!(!s.doc().unwrap().is_dirty(), "the document counts as saved");
+    assert_eq!(s.libraries.saves(), saves + 1, "with nothing to write");
+}
+
 /// A graphic opens in the color mode of the document its art came from, and keeps the mode its
 /// document has when it is saved.
 #[test]

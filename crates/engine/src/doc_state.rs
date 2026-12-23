@@ -591,6 +591,13 @@ impl SameContent {
             std::ptr::eq(last.as_ptr(), Arc::as_ptr(now)) && replaced.iter().any(|d| std::ptr::eq(d.as_ptr(), Arc::as_ptr(doc)))
         })
     }
+    /// Whether `a` and `b` are in one chain, wherever each is in it.
+    fn joins(&self, a: &Arc<Document>, b: &Arc<Document>) -> bool {
+        self.chains.iter().any(|(last, replaced)| {
+            let has = |doc| std::iter::once(last).chain(replaced).any(|d| std::ptr::eq(d.as_ptr(), Arc::as_ptr(doc)));
+            has(a) && has(b)
+        })
+    }
 }
 
 impl DocState {
@@ -880,6 +887,11 @@ impl DocState {
     /// are not edits to save don't count, [`DocState::same_content`]).
     pub fn is_dirty(&self) -> bool {
         !self.same_content(&self.saved_doc)
+    }
+    /// Whether `doc`, the document now or the one a preview on show started from, has the content of
+    /// the saved one.
+    pub(crate) fn is_saved(&self, doc: &Arc<Document>) -> bool {
+        Arc::ptr_eq(&self.saved_doc, doc) || self.unsaved_changes.joins(&self.saved_doc, doc)
     }
     /// Record the current document as saved.
     pub fn mark_saved(&mut self) {
