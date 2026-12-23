@@ -826,6 +826,7 @@ impl Files {
         self.set_spent(spent.add(cost));
         let mut edits = Edits::default();
         self.take_data_urls(&xml, &mut edits);
+        super::server_transform::write_inherited(text, &xml, &mut edits);
         let keyed = edits.apply(text);
         self.depth.store(used + height, Ordering::Relaxed);
         let within = self.within.lock().ok().map(|mut w| w.push(file)).is_some();

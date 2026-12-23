@@ -165,7 +165,7 @@ const ELEMENTS: [&str; 53] = [
 
 /// The name of element `n` when usvg reads it: in the SVG namespace or none, and one of
 /// [`ELEMENTS`].
-fn svg_name<'a>(n: XNode<'a, '_>) -> Option<&'a str> {
+pub(super) fn svg_name<'a>(n: XNode<'a, '_>) -> Option<&'a str> {
     let name = n.tag_name();
     (n.is_element() && matches!(name.namespace(), None | Some(SVG_NS)) && ELEMENTS.contains(&name.name())).then(|| name.name())
 }

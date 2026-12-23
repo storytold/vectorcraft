@@ -2,7 +2,7 @@ use super::convert::{MADE_UP_ID, href};
 use super::layers::{INKSCAPE, marked_layer};
 use super::{
     Cow, ForeignAttribute, HashMap, HashSet, ImportOptions, MAX_SVG_SCRIPTS, Node, SVG_EVENTS, XNode, css, css_transform, files, roxmltree,
-    symbol_units, vector_effect,
+    server_transform, symbol_units, vector_effect,
 };
 
 mod id_styles;
@@ -190,6 +190,8 @@ fn named_made_up_ids(xml: &roxmltree::Document) -> HashSet<usize> {
 /// * linked files are read, and the data URLs of `<image>` and `<feImage>` elements are each
 ///   changed to a key that the resolver decodes once ([`files`]);
 /// * percentage lengths in a `<symbol>` with a `viewBox` become numbers ([`symbol_units`]);
+/// * a gradient or pattern that takes its transform over from the one it links to gets it as its own
+///   ([`server_transform`]);
 /// * what style sheet rules with a `:not()` set goes in `style` attributes ([`not_rules`]).
 ///
 /// Whether each is there at all is read from `markers`: `svg` with its data URLs left out
@@ -205,6 +207,7 @@ pub(super) fn prepass<'s>(
     // (`:` for prefixed elements such as `<svg:image>`.)
     let css_transform = has_css_transform(markers);
     let not = markers.contains(":not(");
+    let server_transforms = ["gradientTransform", "patternTransform"].iter().any(|t| markers.contains(t));
     let events = SVG_EVENTS.iter().any(|e| markers.contains(e));
     let foreign_attrs = markers.contains("xmlns:") && has_foreign_attributes(xml);
     let attribute_selectors =
@@ -212,6 +215,7 @@ pub(super) fn prepass<'s>(
     let ellipses = !attribute_selectors && ["<circle", ":circle", "<ellipse", ":ellipse"].iter().any(|t| markers.contains(t));
     if !css_transform
         && !not
+        && !server_transforms
         && !events
         && !foreign_attrs
         && !ellipses
@@ -298,6 +302,9 @@ pub(super) fn prepass<'s>(
     found.files = files::Files::read(svg, xml, opts, &mut edits, &mut found.warnings);
     if !symbols.is_empty() && markers.contains('%') {
         edits.list.extend(symbol_units::rewrites(xml));
+    }
+    if server_transforms {
+        server_transform::write_inherited(svg, xml, &mut edits);
     }
     if css_transform {
         edits.list.extend(css_transform::rewrites(svg, xml));

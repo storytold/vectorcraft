@@ -58,6 +58,7 @@ mod depth;
 mod files;
 mod fx;
 mod linear_rgb;
+mod server_transform;
 mod symbol_units;
 mod text;
 mod vector_effect;
