@@ -118,7 +118,7 @@ fn command(h: &mut Rig, id: &str, params: serde_json::Value) {
 }
 
 /// Embed Image and Break Link say in the status bar why Color Settings' policy did not change an
-/// image.
+/// image, and so does `links.embed` from a menu, run as a command and as a step of a batch.
 #[test]
 fn embedding_shows_what_the_color_policy_could_not_change() {
     use image::ImageEncoder as _;
@@ -142,6 +142,17 @@ fn embedding_shows_what_the_color_policy_could_not_change() {
             let id = app.run("file.place", json!({"path": path})).unwrap()["ids"][0].as_u64().unwrap();
             embed(&mut app, vec![id]);
             assert!(app.ui.status.starts_with(line) && app.ui.status.contains("RGB profile"), "{}", app.ui.status);
+        }
+        for way in ["menu", "command", "batch"] {
+            let id = app.run("file.place", json!({"path": path})).unwrap()["ids"][0].as_u64().unwrap();
+            app.status("");
+            let params = json!({"ids": [id]});
+            match way {
+                "menu" => crate::menus::invoke(&mut app, "links.embed", params),
+                "command" => drop(app.run("links.embed", params).unwrap()),
+                _ => drop(app.run("command.batch", json!({"commands": [{"command": "links.embed", "params": params}]})).unwrap()),
+            }
+            assert!(app.ui.status.contains("RGB profile"), "{way}: {}", app.ui.status);
         }
     });
 }

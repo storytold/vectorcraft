@@ -425,26 +425,18 @@ pub(crate) fn update_reply_status(reply: &Value) -> String {
 
 /// The status bar's line `status` with the `warnings` of a command's reply after it.
 fn with_warnings(status: String, reply: &Value) -> String {
-    let warnings = joined_warnings(reply);
+    // Some warnings end with a period of their own.
+    let warnings = reply["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str);
+    let warnings = warnings.map(|w| w.strip_suffix('.').unwrap_or(w)).collect::<Vec<_>>().join(". ");
     if warnings.is_empty() { status } else { format!("{status}. {warnings}") }
 }
 
-/// The `warnings` of a command's reply on one line. Some end with a period of their own.
-fn joined_warnings(reply: &Value) -> String {
-    let warnings = reply["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str);
-    warnings.map(|w| w.strip_suffix('.').unwrap_or(w)).collect::<Vec<_>>().join(". ")
-}
-
-/// `links.embed` with `p` from a menu, a shortcut or a toolbar: Embed Image without the counts, with
-/// what the command warned of in the status bar.
+/// `links.embed` with `p` from a menu, a shortcut or a toolbar: Embed Image without the counts. The
+/// command shows what it warns of in the status bar.
 pub(crate) fn embed_from_menu(app: &mut VectorcraftApp, p: Value) {
-    crate::placing::embed(app, p, |app, p| match app.run("links.embed", p) {
-        Err(e) => app.status(e),
-        Ok(v) => {
-            let warnings = joined_warnings(&v);
-            if !warnings.is_empty() {
-                app.status(warnings);
-            }
+    crate::placing::embed(app, p, |app, p| {
+        if let Err(e) = app.run("links.embed", p) {
+            app.status(e);
         }
     });
 }
