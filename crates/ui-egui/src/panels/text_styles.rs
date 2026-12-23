@@ -232,7 +232,8 @@ fn has_overrides(app: &VectorcraftApp, kind: Kind, style: &textstyles::StyleAttr
     let styles = app.session.active().map(|st| TypeStyles::of(&st.doc)).filter(TypeStyles::holds_chars);
     if let Some(styles) = &styles {
         // The looks, with the attributes of them to compare, by the paragraph style and the character
-        // style. A paragraph style has those of the Normal one under its own.
+        // style. A paragraph style has those of the Normal one under its own, and the Normal character
+        // style those the paragraph's style lays over it too.
         type Look = (Vec<String>, Map<String, Value>);
         let mut looks: HashMap<[Option<String>; 2], Look> = HashMap::new();
         super::character::each_style(app, |_, para, cur, _| {
@@ -241,7 +242,10 @@ fn has_overrides(app: &VectorcraftApp, kind: Kind, style: &textstyles::StyleAttr
             }
             let (keys, look) = looks.entry([para.style_name.clone(), cur.style_name.clone()]).or_insert_with(|| {
                 let (para, name) = (para.style_name.as_deref(), cur.style_name.as_deref());
-                let keys = if kind == Kind::Para { styles.para_attrs(para).keys().cloned().collect() } else { attrs.keys().cloned().collect() };
+                let mut keys: Vec<String> = styles.para_attrs(para).keys().cloned().collect();
+                if kind == Kind::Char {
+                    keys.extend(attrs.keys().cloned());
+                }
                 (keys, textstyles::char_run_attrs(&styles.layered(para, name)))
             });
             if keys.is_empty() {

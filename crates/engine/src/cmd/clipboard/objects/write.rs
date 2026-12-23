@@ -12,6 +12,7 @@ use craft_objects::{Payload, model::Paint as CoPaint};
 use serde_json::json;
 use vectorcraft_color::{BlendMode, Color, GradientKind, GradientPaint, Paint, cms};
 use vectorcraft_doc::appearance::{AppearanceItem, LineCap, LineJoin, StrokeAlign, StrokeGradientMode, StrokeLayer};
+use vectorcraft_doc::text::TypeStyles;
 use vectorcraft_doc::{Appearance, Document, Knockout, Node, NodeKind, Scaling};
 
 use super::super::Clipboard;
@@ -87,6 +88,8 @@ pub(super) struct Writer<'a> {
     pub(super) clip: &'a Clipboard,
     /// The objects' resources (swatches, symbols, patterns, images, brushes) as a document.
     pub(super) doc: Document,
+    /// The objects' text styles, over the Normal ones they were copied with.
+    pub(super) styles: TypeStyles,
     pub(super) payload: Payload,
     next_id: u32,
     text_frames: HashMap<vectorcraft_doc::NodeId, (co::NodeId, co::StoryId)>,
@@ -111,6 +114,7 @@ impl<'a> Writer<'a> {
         let mut w = Self {
             clip,
             doc: clip.to_document(),
+            styles: text::type_styles(clip),
             payload: Payload::new(generator),
             next_id: 0,
             text_frames: HashMap::new(),

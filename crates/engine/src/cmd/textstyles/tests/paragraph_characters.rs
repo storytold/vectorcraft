@@ -193,6 +193,23 @@ fn split_and_joined_paragraphs_follow_their_paragraph_style() {
     assert_eq!(names, [None, Some("Body".to_string()), Some("Body".to_string())]);
 }
 
+/// Type whose text is all taken out while its paragraph goes to another style is typed again in the
+/// look of that style.
+#[test]
+fn emptied_type_is_typed_again_in_its_new_paragraph_style() {
+    for runs in [Value::Null, json!([])] {
+        let (mut s, id) = styled_session();
+        let mut p = json!({"id": id, "start": 0, "end": 13, "insert": "", "paras": [{"style_name": "Body"}]});
+        if !runs.is_null() {
+            p["runs"] = runs.clone();
+        }
+        s.execute("charStyle.apply", &json!({"name": NORMAL_CHAR, "id": id, "clearOverrides": true})).unwrap();
+        s.execute("text.editRange", &p).unwrap();
+        s.execute("text.editRange", &json!({"id": id, "start": 0, "end": 0, "insert": "New"})).unwrap();
+        assert_eq!(looks(&s, id), look(&[("New", 24.0, 20.0)]), "runs: {runs}");
+    }
+}
+
 /// The characters of a paragraph that two threaded frames share take the paragraph style given to
 /// the part in the second frame, in both frames.
 #[test]
@@ -324,6 +341,30 @@ fn a_redefined_normal_paragraph_style_leaves_out_what_new_type_gets_without_a_st
     assert_eq!(given(&s, "Body")["language"], json!("de"));
 }
 
+/// Type in a character style that sets a language and a Character Alignment gives a paragraph style
+/// what new type has without that style, from the preferences and the interface too, unless a
+/// paragraph style sets them.
+#[test]
+fn a_paragraph_style_made_from_styled_type_takes_the_preferences_language() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+    s.prefs.hyphenation_language = "German".into();
+    s.ui_language = Some("ja".into());
+    let id = s.execute("text.create", &json!({"x": 10, "y": 50, "text": "One two"})).unwrap()["id"].as_u64().unwrap();
+    s.execute("charStyle.new", &json!({"name": "French", "attrs": {"language": "fr", "charAlign": "romanBaseline"}})).unwrap();
+    s.execute("charStyle.apply", &json!({"name": "French", "id": id})).unwrap();
+    s.execute("paraStyle.redefine", &json!({"name": NORMAL_PARA, "id": id})).unwrap();
+    assert_eq!(given(&s, NORMAL_PARA), json!({}));
+    s.execute("paraStyle.new", &json!({"name": "Body", "id": id})).unwrap();
+    assert_eq!(given(&s, "Body")["language"], json!("de"));
+    assert_eq!(given(&s, "Body")["charAlign"], json!("emBoxCenter"));
+    // The default language that a paragraph style sets is that style's.
+    s.execute("paraStyle.setAttrs", &json!({"name": "Body", "charAttrs": {"language": null}})).unwrap();
+    s.execute("paraStyle.apply", &json!({"name": "Body", "id": id})).unwrap();
+    s.execute("paraStyle.new", &json!({"name": "Copy", "id": id})).unwrap();
+    assert_eq!(given(&s, "Copy")["language"], Value::Null);
+}
+
 /// The Eyedropper, picking paragraph attributes only, puts type in the picked paragraph style with
 /// its character attributes; overrides stay.
 #[test]
@@ -373,6 +414,71 @@ fn text_back_in_its_paragraph_styles_font_has_that_fonts_settings() {
     assert_eq!(fonts(&s), of(&[("One", "Paragraph Sans", 0), (" two", "Paragraph Sans", 0)]));
     s.execute("charStyle.setAttrs", &json!({"name": NORMAL_CHAR, "attrs": {"fontAxes": {"wght": 300.0}}})).unwrap();
     assert_eq!(fonts(&s), of(&[("One", "Paragraph Sans", 0), (" two", "Paragraph Sans", 0)]));
+}
+
+/// The Variable Font settings of [Normal Paragraph Style] are for the font [Normal Character Style]
+/// gives: a paragraph style that names a font itself has them while the two are the same, also when
+/// a new definition of the Normal character style changes that. Without the change to the settings
+/// in `update_users` the type keeps those it had.
+#[test]
+fn redefining_the_normal_font_moves_the_settings_of_paragraph_styles_that_name_it() {
+    let (mut s, id) = session_with_text("One");
+    let normal = |s: &mut Session, family: &str| {
+        s.execute("charStyle.setAttrs", &json!({"name": NORMAL_CHAR, "attrs": {"font_family": family}})).unwrap();
+        runs(s, id)[0].style.font_axes.get("wght").copied()
+    };
+    normal(&mut s, "Lead");
+    s.execute("paraStyle.setAttrs", &json!({"name": NORMAL_PARA, "charAttrs": {"fontAxes": {"wght": 500.0}}})).unwrap();
+    s.execute("paraStyle.new", &json!({"name": "Same", "attrs": {}, "charAttrs": {"font_family": "Lead"}})).unwrap();
+    s.execute("paraStyle.apply", &json!({"name": "Same", "id": id})).unwrap();
+    assert_eq!(runs(&s, id)[0].style.font_axes.get("wght"), Some(&500.0));
+    s.execute("text.setRangeStyle", &json!({"id": id, "start": 1, "end": 3, "font": "Third"})).unwrap();
+    let third = runs(&s, id)[1].style.clone();
+    assert_eq!(third.font_family, "Third");
+    assert_eq!(normal(&mut s, "Other"), None);
+    assert_eq!(normal(&mut s, "Lead"), Some(500.0));
+    assert_eq!(runs(&s, id)[1].style, third, "type in a font of its own keeps what it has");
+}
+
+/// A character style that names the font of the paragraph style, or of the Normal character style
+/// where no paragraph style sets a font, brings text set in another font back to it with that
+/// font's Variable Font settings, version and PostScript name, without Clear Overrides too. Settings
+/// it sets itself and those of text already in the font stay.
+#[test]
+fn a_character_style_brings_text_back_to_the_font_under_it_with_its_settings() {
+    let font = json!({"font_family": "Under Sans", "fontAxes": {"wght": 300.0}, "font_version": "1.0", "font_postscript": "UnderSans-Custom"});
+    for paragraph in [false, true] {
+        for clear in [false, true] {
+            let (mut s, id) = session_with_text("One two");
+            if paragraph {
+                s.execute("paraStyle.setAttrs", &json!({"name": NORMAL_PARA, "charAttrs": font})).unwrap();
+            } else {
+                s.execute("charStyle.setAttrs", &json!({"name": NORMAL_CHAR, "attrs": font})).unwrap();
+            }
+            s.execute("charStyle.new", &json!({"name": "Back", "attrs": {"font_family": "Under Sans"}})).unwrap();
+            s.execute("charStyle.new", &json!({"name": "Heavy", "attrs": {"font_family": "Under Sans", "fontAxes": {"wght": 800.0}}})).unwrap();
+            let mut apply = |name: &str, family: &str| {
+                let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+                let Some(NodeKind::Text(t)) = doc.node_mut(NodeId(id)).map(|n| &mut n.kind) else { panic!("text") };
+                for r in &mut t.runs {
+                    r.style.font_family = family.into();
+                    r.style.font_axes = [("wght".to_string(), 650.0)].into();
+                    (r.style.font_version, r.style.font_postscript) = (Some("9.0".into()), None);
+                }
+                s.execute("charStyle.apply", &json!({"name": name, "id": id, "clearOverrides": clear})).unwrap();
+                let st = runs(&s, id)[0].style.clone();
+                (st.font_family, st.font_axes.get("wght").copied(), st.font_version, st.font_postscript)
+            };
+            let of =
+                |wght, version: &str, name: Option<&str>| ("Under Sans".to_string(), Some(wght), Some(version.to_string()), name.map(str::to_string));
+            let case = format!("paragraph: {paragraph}, clear: {clear}");
+            assert_eq!(apply("Back", "Other Serif"), of(300.0, "1.0", Some("UnderSans-Custom")), "{case}");
+            assert_eq!(apply("Heavy", "Other Serif"), of(800.0, "1.0", Some("UnderSans-Custom")), "{case}");
+            if !clear {
+                assert_eq!(apply("Back", "Under Sans"), of(650.0, "9.0", None), "{case}");
+            }
+        }
+    }
 }
 
 /// Applying the Normal style brings text to its paragraph style's font with that font's settings,
