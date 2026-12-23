@@ -408,6 +408,7 @@ fn export_held_inner(
     w.blends_live = scale == 1.0;
     w.unbaked_blends = unbaked_blends;
     w.symbol_doc = symbol_doc;
+    w.texts.canvas_scale = scale;
     w.max_objects = max_objects;
     w.wraps_held = wraps_held;
     w.reserve_swatch_gradients();
