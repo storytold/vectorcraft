@@ -61,7 +61,7 @@ impl Placement {
         })
     }
 
-    fn up(&self) -> Vec2 {
+    pub fn up(&self) -> Vec2 {
         Vec2::new(self.dir.y, -self.dir.x)
     }
 
@@ -183,24 +183,40 @@ fn common_gap(gaps: &[Gap]) -> f64 {
     if *common > 0.5 { 0.0 } else { common.max(0.0) }
 }
 
-/// A mapped glyph, authored logical text, or a glyph whose replacement was already placed.
+/// What a glyph adds to its line.
 #[derive(Clone, Copy)]
 pub(crate) enum TextContent<'a> {
+    /// The characters the glyph itself stands for.
     Mapped(&'a str),
+    /// Replacement text in logical order, or the first part of it.
     Actual(&'a str),
+    /// A later part of replacement text: no space is read from the gap before it, since the
+    /// replacement holds its own.
+    Divided(&'a str),
+    /// No text: a glyph whose characters another glyph of its span took.
     Pen,
 }
 
 impl<'a> TextContent<'a> {
     fn text(self) -> &'a str {
         match self {
-            Self::Mapped(text) | Self::Actual(text) => text,
+            Self::Mapped(text) | Self::Actual(text) | Self::Divided(text) => text,
             Self::Pen => "",
         }
     }
 
     fn authored(self) -> bool {
         !matches!(self, Self::Mapped(_))
+    }
+
+    /// Replacement text, which starts a run of its own.
+    fn replaces(self) -> bool {
+        matches!(self, Self::Actual(_) | Self::Divided(_))
+    }
+
+    /// A gap before the glyph may read as a space.
+    fn reads_gap(self) -> bool {
+        matches!(self, Self::Mapped(_) | Self::Actual(_))
     }
 }
 
@@ -281,6 +297,11 @@ pub(crate) struct TextLine {
     /// A glyph of the line is drawn in a font the file carries for a family that isn't available
     /// ([`keep_file_fonts`]).
     pub file_font: bool,
+    /// The last glyph of an ActualText span added is a space, so whitespace the line's text ends
+    /// with is drawn.
+    pub space_ends: bool,
+    /// The line's text ends in a part of an ActualText that another line or style goes on with.
+    pub runs_on: bool,
     /// Whether this line holds Type 3 font glyphs.
     pub has_type3: bool,
     /// A glyph of the line differs from the one its font keeps for the same character ([`crate::import_fonts::FileFontGlyphs::conflicts`]).
@@ -300,7 +321,7 @@ struct Slot {
 
 /// A glyph filled without a stroke: its font and placement, and where its text is in the line's
 /// runs (the run's index, the text's byte offset in it and its length). A glyph of an ActualText
-/// span has `actual`: `Some(true)` for the glyph whose run holds the replacement text,
+/// span has `actual`: `Some(true)` for a glyph whose run holds a part of the replacement text,
 /// `Some(false)` for the glyphs after it, which add no text (`len` 0 for both).
 #[derive(Clone, Copy, Debug)]
 struct Filled {
@@ -381,8 +402,12 @@ struct PendingStroke {
 pub(crate) struct LineFacts {
     /// [`TextLine::ink`].
     pub ink: Vec<Rect>,
-    /// Horizontal point type: it ended in a space (as a line an editor wrapped in a frame does).
+    /// Horizontal point type: it ended in a space (as a line an editor wrapped in a frame does), or
+    /// it [runs on](Self::runs_on).
     pub wraps: bool,
+    /// Horizontal point type: the next line goes on with the ActualText it ends in, which holds
+    /// what is between them and has no line break there.
+    pub runs_on: bool,
     /// Horizontal point type: how long the file set it, from its first glyph's origin to the end
     /// of its last glyph that isn't a space (points, along the baseline).
     pub length: f64,
@@ -426,10 +451,50 @@ impl TextLine {
             drawn_space: None,
             held: vec![],
             file_font: false,
+            space_ends: false,
+            runs_on: false,
             has_type3: false,
             file_conflict: false,
             has_painted_ink: false,
         }
+    }
+
+    /// A line that takes and refuses the glyphs drawn next as this one would
+    /// ([`probe_glyph`](Self::probe_glyph)), without its text or what the glyphs before drew.
+    pub fn probe(&self) -> Self {
+        Self {
+            next: self.next,
+            last: self.last,
+            visible: self.visible,
+            last_dir: self.last_dir,
+            last_size: self.last_size,
+            baseline: self.baseline.last().copied().into_iter().collect(),
+            runs: self.runs.last().map(|(look, shift, _)| (look.clone(), *shift, String::new())).into_iter().collect(),
+            text_bytes: self.text_bytes,
+            authored: self.authored.last().copied().into_iter().collect(),
+            last_at: self.last_at,
+            upright: self.upright,
+            column: self.column,
+            ..Self::new(self.at, self.opacity)
+        }
+    }
+
+    /// Add a glyph of an ActualText span to a [`probe`](Self::probe): whether it is drawn unlike
+    /// the glyphs before it (another look, or raised differently). `None`: it starts another line.
+    /// A `blank` glyph, which shows no look, is never unlike them.
+    pub fn probe_glyph(&mut self, look: &Look, at: Placement, opacity: f32, advance: f64, upright: Option<Upright>, blank: bool) -> Option<bool> {
+        let before = self.runs.len();
+        // The first character of a line that has none yet places the line.
+        let content = if blank || !self.authored.is_empty() { TextContent::Pen } else { TextContent::Actual("x") };
+        let taken = match upright {
+            Some(upright) => self.push_upright_content(look, at, opacity, upright, content),
+            None => self.push_content(look, at, opacity, advance, content),
+        };
+        let unlike = before > 0 && self.runs.len() > before;
+        if unlike && blank {
+            self.runs.pop();
+        }
+        taken.then_some(unlike && !blank)
     }
 
     /// The glyph just added draws the character at `index` (counted in characters) of the last
@@ -478,6 +543,11 @@ impl TextLine {
         }
     }
 
+    /// Whether the line holds any characters: without, its first one places it.
+    pub fn has_text(&self) -> bool {
+        !self.authored.is_empty()
+    }
+
     /// Whether the line holds replacement characters from an ActualText span.
     pub fn has_actual_text(&self) -> bool {
         self.authored.contains(&true)
@@ -505,8 +575,6 @@ impl TextLine {
             self.runs.clear();
             self.baseline.clear();
             self.slots.clear();
-            self.filled.clear();
-            self.stroked = 0;
             self.column = false;
         }
         let down = -self.at.up();
@@ -537,15 +605,12 @@ impl TextLine {
         self.column = true;
         // Letter-spaced Japanese is common: a gap reads as a space only when a whole em is left
         // out (the tracking set in `finish` keeps narrower gaps).
-        if !matches!(content, TextContent::Pen) && step > size * 0.9 && !run.is_empty() && !run.ends_with(is_space) && !text.starts_with(is_space) {
+        if content.reads_gap() && step > size * 0.9 && !run.is_empty() && !run.ends_with(is_space) && !text.starts_with(is_space) {
             run.push(' ');
             self.slots.push(None);
             self.authored.push(false);
         }
-        if last.takes(look)
-            && (matches!(content, TextContent::Pen)
-                || (!matches!(content, TextContent::Actual(_)) && !self.authored.last().copied().unwrap_or(false)))
-        {
+        if last.takes(look) && (matches!(content, TextContent::Pen) || (!content.replaces() && !self.authored.last().copied().unwrap_or(false))) {
             self.last_start = run.len();
             run.push_str(text);
         } else {
@@ -590,7 +655,8 @@ impl TextLine {
         }
         if !pen && self.text_bytes == 0 && !self.baseline.is_empty() {
             // A line containing only suppressed glyphs has no text anchor yet. Its first
-            // real character starts at its own origin, including after a line flush.
+            // real character starts at its own origin, including after a line flush. The strokes
+            // of the suppressed glyphs still go over them (`filled`).
             self.at = at;
             self.opacity = opacity;
             self.next = at.origin;
@@ -599,8 +665,6 @@ impl TextLine {
             self.last_size = at.size;
             self.baseline.clear();
             self.runs.clear();
-            self.filled.clear();
-            self.stroked = 0;
         }
         let bytes = self.text_bytes;
         let glyph = self.baseline.len();
@@ -640,7 +704,7 @@ impl TextLine {
             if !on_line && !on_curve {
                 return false;
             }
-            if !pen && !run.is_empty() && !run.ends_with(is_space) && !text.starts_with(is_space) {
+            if content.reads_gap() && !run.is_empty() && !run.ends_with(is_space) && !text.starts_with(is_space) {
                 self.gaps.push(Gap { at: bytes, width: gap, em: self.last_size.min(at.size), on_line });
             }
             // A space the file draws between two glyphs spans the gaps on both sides of it.
@@ -655,7 +719,7 @@ impl TextLine {
             }
             if last.takes(look)
                 && (*last_shift - shift).abs() < 1e-3
-                && (pen || (!matches!(content, TextContent::Actual(_)) && !self.authored.last().copied().unwrap_or(false)))
+                && (pen || (!content.replaces() && !self.authored.last().copied().unwrap_or(false)))
             {
                 self.last_start = run.len();
                 run.push_str(text);
@@ -670,7 +734,7 @@ impl TextLine {
         self.record_filled(look, at, content);
         self.text_bytes = self.text_bytes.saturating_add(text.len());
         if !pen {
-            if matches!(content, TextContent::Actual(_)) {
+            if content.replaces() {
                 self.actual_slot = Some(self.slots.len());
             }
             let characters = text.chars().count();
@@ -695,8 +759,8 @@ impl TextLine {
     }
 
     /// Note glyph `content` just added to the last run, filled without a stroke, for a stroke
-    /// drawn over it later: a glyph of an ActualText span too, whose text is the replacement's
-    /// (the first glyph's) or none.
+    /// drawn over it later: a glyph of an ActualText span too, whose text is a part of the
+    /// replacement or none.
     fn record_filled(&mut self, look: &Look, at: Placement, content: TextContent<'_>) {
         if look.fill.is_none() || look.stroke.is_some() {
             return;
@@ -705,15 +769,15 @@ impl TextLine {
         let (start, len, actual) = match content {
             TextContent::Mapped(text) if !text.is_empty() => (start, text.len(), None),
             TextContent::Mapped(_) => return,
-            TextContent::Actual(_) => (0, 0, Some(true)),
+            TextContent::Actual(_) | TextContent::Divided(_) => (0, 0, Some(true)),
             TextContent::Pen => (0, 0, Some(false)),
         };
         self.filled.push(Filled { font: look.font, at, run, start, len, actual });
     }
 
     /// The reader fills a whole Tj/TJ before replaying its glyphs as strokes. A replay
-    /// must neither consume the replacement nor rewind the pen. Only the first glyph's
-    /// style belongs to the replacement; suppressed glyphs have no text to restyle. The stroke
+    /// must neither consume the replacement nor rewind the pen. Only the style of a glyph that took
+    /// a part of the replacement belongs to it; suppressed glyphs have no text to restyle. The stroke
     /// goes over the next glyph of the span filled in `font` at `at`, not stroked yet
     /// ([`stroke_filled_at`](Self::stroke_filled_at)).
     pub fn stroke_actual(&mut self, font: u128, at: Placement, stroke: TypeStroke, overprint: bool) -> bool {
@@ -1002,7 +1066,13 @@ impl TextLine {
         // Turned along a curve: type on a path through the glyphs.
         let path = if self.curved() { self.baseline_path() } else { None };
         let actual_advance = if path.is_none() && self.upright.is_none() { self.apply_actual_starts() } else { 0.0 };
-        facts.wraps = path.is_none() && self.upright.is_none() && self.runs.last().is_some_and(|(.., t)| t.ends_with(' '));
+        if path.is_none()
+            && self.upright.is_none()
+            && let Some((.., last)) = self.runs.last()
+        {
+            facts.runs_on = self.runs_on && !last.ends_with('\n');
+            facts.wraps = facts.runs_on || last.ends_with(' ');
+        }
         if !self.authored.last().copied().unwrap_or(false)
             && let Some((.., last)) = self.runs.last_mut()
         {
@@ -1151,7 +1221,13 @@ impl TextLine {
         let total: usize = t.runs.iter().map(|r| r.text.len()).sum();
         let gaps: Vec<(usize, f64)> =
             if path.is_none() && t.para.direction.is_none() { gaps.into_iter().filter(|(b, _)| *b < total).collect() } else { vec![] };
+        let undrawn = if self.authored.last().copied().unwrap_or(false) && !self.space_ends {
+            t.plain_text().chars().rev().take_while(|c| c.is_whitespace()).count()
+        } else {
+            0
+        };
         let s = Spacing {
+            undrawn,
             runs: t.runs.clone(),
             slots: std::mem::take(&mut self.slots),
             along: t.para.direction.is_none().then_some(along),
@@ -1175,6 +1251,9 @@ impl TextLine {
 /// measured again against that font once it is kept with the document ([`keep_file_fonts`]).
 #[derive(Clone, Debug)]
 pub(crate) struct Spacing {
+    /// How many characters of whitespace the line's text ends with that no glyph drew, as a part of
+    /// an ActualText may: they take none of its length.
+    undrawn: usize,
     /// The line's runs, unspaced.
     runs: Vec<TextRun>,
     /// Where the file put each character ([`TextLine::slots`]).
@@ -1226,12 +1305,14 @@ fn space_line(t: &mut TextObject, s: &Spacing) {
         t.cached_bounds = Some(placed.bounds);
         return;
     }
-    let natural: f64 = laid.glyphs.iter().map(|g| g.advance).sum();
+    let plain = t.plain_text();
+    let undrawn = s.undrawn.checked_sub(1).and_then(|last| plain.char_indices().rev().nth(last)).map_or(plain.len(), |(byte, _)| byte);
+    let natural: f64 = laid.glyphs.iter().filter(|g| g.byte < undrawn).map(|g| g.advance).sum();
     // A retained vertical ligature takes one tracking step for its entire cluster.
     let positions = if t.vertical && t.file_fonts.is_some() {
-        laid.glyphs.chunk_by(|a, b| a.byte == b.byte).count()
+        laid.glyphs.chunk_by(|a, b| a.byte == b.byte).filter(|cluster| cluster[0].byte < undrawn).count()
     } else {
-        t.runs.iter().map(|r| r.text.chars().count()).sum()
+        plain.chars().count().saturating_sub(s.undrawn)
     };
     let mut bounds = (!on_path).then_some(laid.bounds);
     if positions > 1 && s.length.is_finite() && (s.length - natural).abs() > s.size * 0.01 {

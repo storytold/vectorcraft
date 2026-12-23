@@ -3052,8 +3052,11 @@ files saved with only a placeholder page are excluded from the comparison.
 
 When a PDF uses `ActualText` to specify replacement text, editable import keeps a line as outlines and reports a glyph
 conflict if a retained embedded font cannot draw the glyphs shown in that line. This includes a painted ligature that
-the retained font can draw only as separate letters. A glyph with ink in a retained embedded font stays as outlines
-on a later line of an `ActualText` span when its replacement text went to an earlier line. If the conflicting line has
+the retained font can draw only as separate letters. The replacement of a span that covers several lines or styles is
+divided over them by VectorCraft's own rule: where the glyphs draw its characters, each line and style takes those its
+glyphs draw, and otherwise each takes a share of its whole words, or lines alone take whole characters when there are
+fewer words than lines. A replacement that can't be divided goes to the first line or style. A glyph with ink in a
+retained embedded font stays as outlines on a line that doesn't hold its characters. If the conflicting line has
 no painted ink, the importer reports the conflict and adds no artwork for the line. A line that also contains a Type 3
 glyph keeps its existing text import behavior and does not report a retained-font glyph conflict.
 

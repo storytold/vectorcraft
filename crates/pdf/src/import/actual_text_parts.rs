@@ -1,0 +1,425 @@
+//! Dividing a replacement text over the lines and styles its glyphs cover. ISO 32000-1, 14.9.4 gives
+//! one replacement for all of a span's content and no rule for dividing it: these rules are
+//! VectorCraft's own.
+//!
+//! - Where the glyphs of the span draw the characters of the replacement in order (letter case,
+//!   ligature characters, undrawn whitespace and soft hyphens, and a hyphen at the end of a line
+//!   aside), each line and style takes the characters its glyphs draw. Characters after those go with
+//!   the last.
+//! - Else the lines share the replacement by how many characters they draw, cut between words, or
+//!   between grapheme clusters when it has fewer words than lines. The styles and separate pieces of
+//!   type on a line share its part between words the same way when it has a word for each of them.
+//! - Every part is contiguous and they follow each other, so no character is lost or repeated, and
+//!   none starts inside a grapheme cluster.
+//! - The replacement stays whole with one glyph where neither applies, as with fewer clusters than
+//!   lines. A baseline whose glyphs go back along it, or that holds right-to-left text, takes its
+//!   part whole.
+
+use std::ops::Range;
+
+/// Where a glyph of a span stands next to the glyph before it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Start {
+    /// On the same line, in the same style.
+    No,
+    /// Along the same baseline, in another style or as type of its own.
+    Along,
+    /// Back along the same baseline, as type of its own.
+    Back,
+    /// On another baseline.
+    Line,
+}
+
+/// What dividing the replacement needs of a glyph of the span.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Mark<'a> {
+    /// The characters the glyph itself stands for, which may be none. Those of a `blank` glyph are
+    /// whitespace or none.
+    pub(super) own: &'a str,
+    pub(super) start: Start,
+    /// The glyph shows nothing (a space), or strokes a glyph filled before it.
+    pub(super) blank: bool,
+}
+
+/// A place in the replacement between two grapheme clusters: its byte offset and how many
+/// characters are before it.
+type Boundary = (usize, usize);
+
+/// The part of `text` (a byte range) each line and style of the span whose glyphs are `marks`
+/// takes, with the index of the glyph that takes it, in order. The parts make up `text`.
+pub(super) fn divide(text: &str, marks: &[Mark<'_>]) -> Vec<(usize, Range<usize>)> {
+    let whole = || vec![(0, 0..text.len())];
+    if marks.iter().skip(1).all(|m| m.start == Start::No) {
+        return whole();
+    }
+    let starts = readable_starts(marks, vectorcraft_text::logical_order(text).is_some());
+    if starts.iter().skip(1).all(|s| *s == Start::No) {
+        return whole();
+    }
+    let clusters = clusters(text);
+    // With no division, the first glyph that shows something takes all of it.
+    let cuts = drawn_cuts(text, marks, &starts)
+        .or_else(|| shared_cuts(text, marks, &starts, &clusters))
+        .unwrap_or_else(|| vec![(marks.iter().position(|m| !m.blank).unwrap_or(0), 0)]);
+    // A cut inside a cluster goes after it.
+    let after = |byte: usize| clusters.get(clusters.partition_point(|c| c.0 < byte)).map_or(text.len(), |c| c.0);
+    let ends = cuts.iter().skip(1).map(|&(_, byte)| after(byte)).chain(std::iter::once(text.len()));
+    let mut from = 0;
+    let mut parts = Vec::with_capacity(cuts.len());
+    for (&(glyph, _), end) in cuts.iter().zip(ends) {
+        if from < end {
+            parts.push((glyph, from..end));
+            from = end;
+        }
+    }
+    parts
+}
+
+/// The start of each of `marks`, without those on a baseline whose drawing order is not its reading
+/// order: one with glyphs that go back along it, or any of `rtl` text.
+fn readable_starts(marks: &[Mark<'_>], rtl: bool) -> Vec<Start> {
+    let mut starts: Vec<Start> = marks.iter().map(|m| m.start).collect();
+    let mut row = 0;
+    for i in 1..=starts.len() {
+        if starts.get(i).is_none_or(|s| *s == Start::Line) {
+            if let Some(rest) = starts.get_mut(row + 1..i)
+                && (rtl || rest.contains(&Start::Back))
+            {
+                rest.fill(Start::No);
+            }
+            row = i;
+        }
+    }
+    starts
+}
+
+/// The boundaries between the grapheme clusters of `text`, its start and end included.
+fn clusters(text: &str) -> Vec<Boundary> {
+    let mut at = (0, 0);
+    let mut out = vec![at];
+    for next in vectorcraft_text::edit::cluster_starts(text).skip(1).chain(std::iter::once(text.len())) {
+        at = (next, at.1 + text.get(at.0..next).unwrap_or_default().chars().count());
+        out.push(at);
+    }
+    out
+}
+
+/// How long the start of `text` that `own` draws is (bytes): letter case aside, a ligature character
+/// draws its letters too, and any hyphen a soft one.
+fn drawn_by(text: &str, own: &str) -> Option<usize> {
+    let mut rest = text;
+    for c in own.chars() {
+        let next = rest.chars().next()?;
+        let alike = next == c || next.to_lowercase().eq(c.to_lowercase()) || (is_hyphen(next) && is_hyphen(c));
+        rest = if alike { rest.get(next.len_utf8()..)? } else { rest.strip_prefix(ligature(c)?)? };
+    }
+    Some(text.len() - rest.len()).filter(|len| *len > 0)
+}
+
+fn is_hyphen(c: char) -> bool {
+    matches!(c, '-' | '\u{ad}' | '\u{2010}')
+}
+
+/// The letters of a Latin ligature character.
+fn ligature(c: char) -> Option<&'static str> {
+    Some(match c {
+        '\u{fb00}' => "ff",
+        '\u{fb01}' => "fi",
+        '\u{fb02}' => "fl",
+        '\u{fb03}' => "ffi",
+        '\u{fb04}' => "ffl",
+        '\u{fb05}' | '\u{fb06}' => "st",
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The bytes of whitespace and soft hyphens no glyph draws that [`drawn_cuts`] has looked
+    /// through on this thread.
+    static SCANNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Where the glyphs draw the replacement: the first glyph with a character on each line and style,
+/// and the byte offset of that character. `None` when one of them draws something else than the next
+/// characters of `text`.
+fn drawn_cuts(text: &str, marks: &[Mark<'_>], starts: &[Start]) -> Option<Vec<(usize, usize)>> {
+    let ink_end = text.trim_end().len();
+    let mut cuts: Vec<(usize, usize)> = vec![];
+    let mut at = 0;
+    // The glyph starts a line or style; a hyphen the replacement doesn't have was drawn last on this
+    // line.
+    let (mut opens, mut hyphen) = (true, false);
+    for (i, (mark, start)) in marks.iter().zip(starts).enumerate() {
+        if at >= ink_end {
+            break;
+        }
+        if i > 0 && *start != Start::No {
+            opens = true;
+            hyphen &= *start != Start::Line;
+        }
+        let rest = text.get(at..)?;
+        if mark.blank {
+            if !mark.own.is_empty() && rest.starts_with(mark.own) {
+                // Whitespace the replacement starts with goes where a glyph draws it.
+                if cuts.is_empty() {
+                    cuts.push((i, at));
+                    opens = false;
+                }
+                at += mark.own.len();
+            }
+            continue;
+        }
+        if hyphen {
+            return None;
+        }
+        let mut drawn = drawn_by(rest, mark.own);
+        if drawn.is_none() {
+            // Past whitespace and soft hyphens no glyph draws.
+            let ink = rest.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{ad}');
+            at += rest.len() - ink.len();
+            #[cfg(test)]
+            SCANNED.set(SCANNED.get().saturating_add(rest.len() - ink.len()));
+            drawn = drawn_by(ink, mark.own);
+        }
+        match drawn {
+            Some(len) => {
+                if std::mem::take(&mut opens) {
+                    cuts.push((i, at));
+                }
+                at += len;
+            }
+            None if !mark.own.is_empty() && mark.own.chars().all(is_hyphen) => hyphen = true,
+            None => return None,
+        }
+    }
+    (!cuts.is_empty()).then_some(cuts)
+}
+
+/// The glyphs of a line in one style: the first of them that shows something, which takes their part
+/// of the replacement, and how many characters they draw.
+type Stretch = (usize, usize);
+
+/// The stretches of each line that shows something.
+fn stretches(marks: &[Mark<'_>], starts: &[Start]) -> Vec<Vec<Stretch>> {
+    let mut lines: Vec<Vec<Stretch>> = vec![];
+    let (mut line, mut style) = (true, true);
+    for (i, (mark, start)) in marks.iter().zip(starts).enumerate() {
+        if i > 0 && *start != Start::No {
+            style = true;
+            line |= *start == Start::Line;
+        }
+        if mark.blank {
+            continue;
+        }
+        let characters = mark.own.chars().count().max(1);
+        match lines.last_mut() {
+            Some(styles) if !line => match styles.last_mut() {
+                Some((_, n)) if !style => *n += characters,
+                _ => styles.push((i, characters)),
+            },
+            _ => lines.push(vec![(i, characters)]),
+        }
+        (line, style) = (false, false);
+    }
+    lines
+}
+
+/// Where each line and style starts in `text` when they share it by how many characters they draw:
+/// the glyph that takes the part and a byte offset. `None` when `text` has fewer clusters than
+/// there are lines, or nothing shows.
+fn shared_cuts(text: &str, marks: &[Mark<'_>], starts: &[Start], clusters: &[Boundary]) -> Option<Vec<(usize, usize)>> {
+    let lines = stretches(marks, starts);
+    let breaks: Vec<usize> = vectorcraft_text::line_breaks(text).collect();
+    let words: Vec<Boundary> = clusters.iter().copied().filter(|c| c.0 == 0 || c.0 == text.len() || breaks.binary_search(&c.0).is_ok()).collect();
+    let weights: Vec<usize> = lines.iter().map(|styles| styles.iter().map(|s| s.1).sum()).collect();
+    let bounds = share(&words, &weights).or_else(|| share(clusters, &weights))?;
+    let mut cuts = vec![];
+    for (styles, part) in lines.iter().zip(bounds.windows(2)) {
+        let &[from, to] = part else { continue };
+        let within = words.partition_point(|w| *w < from)..words.partition_point(|w| *w <= to);
+        let weights: Vec<usize> = styles.iter().map(|s| s.1).collect();
+        // A line cut inside a word has no word boundary at that end, so its first or last word
+        // counts for none of its styles.
+        match words.get(within).and_then(|words| share(words, &weights)) {
+            Some(at) if at.first() == Some(&from) && at.last() == Some(&to) => {
+                cuts.extend(styles.iter().zip(at).map(|(&(glyph, _), (byte, _))| (glyph, byte)));
+            }
+            _ => cuts.extend(styles.first().map(|&(glyph, _)| (glyph, from.0))),
+        }
+    }
+    (!cuts.is_empty()).then_some(cuts)
+}
+
+/// Divide the text between the first and last of `units` in proportion to `weights`, each share
+/// ending at the unit nearest to where it would and holding one at least: where each share starts,
+/// then where the last ends. `None` with fewer stretches between units than weights, or no weights.
+fn share(units: &[Boundary], weights: &[usize]) -> Option<Vec<Boundary>> {
+    let (first, last) = (*units.first()?, *units.last()?);
+    let count = weights.len();
+    if count == 0 || units.len() <= count {
+        return None;
+    }
+    let total = weights.iter().sum::<usize>().max(1) as f64;
+    let characters = (last.1 - first.1) as f64;
+    let mut out = Vec::with_capacity(count + 1);
+    out.push(first);
+    let (mut unit, mut before) = (0, 0usize);
+    for (i, weight) in weights.iter().enumerate().take(count - 1) {
+        before += weight;
+        let target = first.1 as f64 + characters * before as f64 / total;
+        let next = units.partition_point(|u| (u.1 as f64) < target);
+        let off = |k: usize| units.get(k).map_or(f64::INFINITY, |u| (u.1 as f64 - target).abs());
+        let nearest = if next > 0 && off(next - 1) <= off(next) { next - 1 } else { next };
+        unit = nearest.clamp(unit + 1, units.len() - count + i);
+        out.push(*units.get(unit)?);
+    }
+    out.push(last);
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Start::{self, Along, Back, Line, No};
+    use super::{Mark, divide};
+
+    /// The parts of `text` over glyphs given as what starts at each and its characters (whitespace
+    /// shows nothing), checked to make up `text` in order.
+    fn parts<'t>(text: &'t str, glyphs: &[(Start, &str)]) -> Vec<(usize, &'t str)> {
+        let marks: Vec<Mark<'_>> = glyphs.iter().map(|&(start, own)| Mark { own, start, blank: !own.is_empty() && own.trim().is_empty() }).collect();
+        let parts = divide(text, &marks);
+        let (mut at, mut last) = (0, None);
+        for (glyph, part) in &parts {
+            assert_eq!(part.start, at, "{text:?}: each part starts where the one before it ends");
+            assert!(part.end > part.start, "{text:?}: no part is empty");
+            assert!(last < Some(*glyph), "{text:?}: the glyphs are in order");
+            (at, last) = (part.end, Some(*glyph));
+        }
+        assert_eq!(at, text.len(), "{text:?}: the parts end with the text");
+        parts.into_iter().map(|(glyph, part)| (glyph, &text[part])).collect()
+    }
+
+    /// Glyphs that draw the replacement's characters give each line and style those it draws, the
+    /// whitespace between two of them going with the earlier one.
+    #[test]
+    fn glyphs_that_draw_the_replacement_divide_it_where_they_do() {
+        assert_eq!(parts("ab cd", &[(Line, "a"), (No, "b"), (Line, "c"), (No, "d")]), [(0, "ab "), (2, "cd")]);
+        assert_eq!(parts("abc", &[(Line, "a"), (Along, "b"), (Along, "c")]), [(0, "a"), (1, "b"), (2, "c")]);
+        // The space a line starts with isn't drawn by the glyph that takes the line's part.
+        assert_eq!(parts("a b", &[(Line, "a"), (Line, " "), (No, "b")]), [(0, "a "), (2, "b")]);
+        assert_eq!(parts("ab c", &[(Line, " "), (Line, "a"), (No, "b"), (Line, "c")]), [(1, "ab "), (3, "c")]);
+        // The space the replacement starts with is.
+        assert_eq!(parts(" ab", &[(Line, "\u{a0}"), (Along, " "), (No, "a"), (Line, "b")]), [(1, " a"), (3, "b")]);
+        // Small capitals, and a ligature drawn by one glyph.
+        assert_eq!(parts("office", &[(Line, "O"), (Along, "FFI"), (Line, "C"), (No, "E")]), [(0, "o"), (1, "ffi"), (2, "ce")]);
+        assert_eq!(
+            parts("fi fi fi ab", &[(Line, "\u{fb01}"), (No, "\u{fb01}"), (No, "\u{fb01}"), (Line, "a"), (No, "b")]),
+            [(0, "fi fi fi "), (3, "ab")]
+        );
+        // Characters no glyph draws go with the last line.
+        assert_eq!(parts("ab cd ef", &[(Line, "a"), (No, "b"), (Line, "c"), (No, "d")]), [(0, "ab "), (2, "cd ef")]);
+    }
+
+    /// A hyphen that only breaks a word at the end of a line is none of the replacement's
+    /// characters; one inside a line is a glyph that draws something else.
+    #[test]
+    fn a_hyphen_at_a_line_end_is_not_part_of_the_replacement() {
+        for hyphen in ["-", "\u{ad}", "\u{2010}"] {
+            let glyphs = [(Line, "l"), (No, "o"), (No, "n"), (No, hyphen), (Line, "g")];
+            assert_eq!(parts("long", &glyphs), [(0, "lon"), (4, "g")], "{hyphen:?}");
+            // The replacement's own soft hyphen there is the one drawn.
+            assert_eq!(parts("lon\u{ad}g", &glyphs), [(0, "lon\u{ad}"), (4, "g")], "{hyphen:?}");
+        }
+        // A soft hyphen where no line ends isn't drawn.
+        assert_eq!(parts("a\u{ad}bc", &[(Line, "a"), (No, "b"), (Line, "c")]), [(0, "a\u{ad}b"), (2, "c")]);
+        // The glyphs draw `l-on` and `g`, which share the text by their number.
+        assert_eq!(parts("long", &[(Line, "l"), (No, "-"), (No, "o"), (No, "n"), (Line, "g"), (No, "g")]), [(0, "lon"), (4, "g")]);
+    }
+
+    /// Glyphs that draw something else share the replacement by how much each line draws, in whole
+    /// words, or in clusters when there are fewer words than lines.
+    #[test]
+    fn other_glyphs_share_the_replacement_in_whole_words() {
+        let line = [(Line, "x"), (No, "x"), (No, "x"), (No, "x")];
+        let two: Vec<_> = line.iter().chain(&line).copied().collect();
+        assert_eq!(parts("one three four", &two), [(0, "one "), (4, "three four")]);
+        assert_eq!(parts("abcd", &two), [(0, "ab"), (4, "cd")]);
+        let uneven: Vec<_> = line.iter().copied().chain([(Line, "x")]).collect();
+        assert_eq!(parts("aa bb cc dd ee", &uneven), [(0, "aa bb cc dd "), (4, "ee")]);
+        // Glyphs that name no character count as one each.
+        assert_eq!(parts("abc", &[(Line, ""), (No, ""), (Line, "")]), [(0, "ab"), (2, "c")]);
+    }
+
+    /// The styles of a line share its part only between words, and only with a word for each.
+    #[test]
+    fn other_glyphs_in_several_styles_share_whole_words_only() {
+        assert_eq!(parts("one two", &[(Line, "x"), (Along, "x")]), [(0, "one "), (1, "two")]);
+        assert_eq!(parts("word", &[(Line, "x"), (Along, "x")]), [(0, "word")]);
+        let glyphs = [(Line, "x"), (Along, "x"), (Line, "x"), (Along, "x")];
+        assert_eq!(parts("aa bb cc dd", &glyphs), [(0, "aa "), (1, "bb "), (2, "cc "), (3, "dd")]);
+        assert_eq!(parts("abcd", &glyphs), [(0, "ab"), (2, "cd")]);
+    }
+
+    /// Combining marks, joined emoji and characters outside the basic plane are never cut in two.
+    #[test]
+    fn clusters_are_never_divided() {
+        assert_eq!(parts("e\u{301}x", &[(Line, "x"), (Line, "x")]), [(0, "e\u{301}"), (1, "x")]);
+        // The accent drawn as a glyph in a style of its own stays with its letter.
+        assert_eq!(parts("e\u{301}x", &[(Line, "e"), (Along, "\u{301}"), (Along, "x")]), [(0, "e\u{301}"), (2, "x")]);
+        assert_eq!(parts("\u{1d400}\u{1d401}", &[(Line, ""), (Line, "")]), [(0, "\u{1d400}"), (1, "\u{1d401}")]);
+        let family = "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}";
+        assert_eq!(parts(family, &[(Line, ""), (Line, "")]), [(0, family)]);
+    }
+
+    /// The replacement stays whole where no division is sensible.
+    #[test]
+    fn a_replacement_with_no_sensible_division_stays_whole() {
+        // Fewer characters than lines.
+        assert_eq!(parts("ab", &[(Line, "x"), (Line, "x"), (Line, "x")]), [(0, "ab")]);
+        assert_eq!(parts("a", &[(Line, " "), (Line, "x"), (Line, "x")]), [(1, "a")]);
+        // Drawn back along the baseline.
+        assert_eq!(parts("aba", &[(Line, "a"), (Along, "b"), (Back, "a")]), [(0, "aba")]);
+        // One line and style, or lines that show nothing.
+        assert_eq!(parts("ab", &[(Line, "x"), (No, "x")]), [(0, "ab")]);
+        assert_eq!(parts("ab", &[(Line, "a"), (Line, " ")]), [(0, "ab")]);
+        assert_eq!(parts("ab", &[(Line, " "), (Line, " ")]), [(0, "ab")]);
+    }
+
+    /// Right-to-left text is divided over lines, not over the styles of a line, whose drawing order
+    /// is not its reading order.
+    #[test]
+    fn right_to_left_text_is_divided_over_lines_only() {
+        let text = "\u{5d0}\u{5d1} \u{5d2}\u{5d3}";
+        assert_eq!(parts(text, &[(Line, ""), (Along, "")]), [(0, text)]);
+        assert_eq!(parts(text, &[(Line, ""), (Along, ""), (Line, ""), (Back, "")]), [(0, "\u{5d0}\u{5d1} "), (2, "\u{5d2}\u{5d3}")]);
+    }
+
+    /// Whitespace and soft hyphens in the replacement are looked through once at most, and not at all
+    /// where glyphs draw them. A long run of flags is cut between two of them.
+    #[test]
+    fn long_runs_are_looked_through_once() {
+        let half = [(Line, "\u{ad}")].into_iter().chain(vec![(No, "\u{ad}"); 7_999]);
+        let glyphs: Vec<_> = half.clone().chain(half).collect();
+        let text = "\u{ad}".repeat(glyphs.len());
+        super::SCANNED.set(0);
+        let parts_of = parts(&text, &glyphs);
+        assert_eq!(parts_of.iter().map(|(glyph, part)| (*glyph, part.chars().count())).collect::<Vec<_>>(), [(0, 8_000), (8_000, 8_000)]);
+        assert_eq!(super::SCANNED.get(), 0);
+        let text = format!("a{}b", "\u{ad}".repeat(16_000));
+        let glyphs: Vec<_> = [(Line, "a"), (Line, "b")].into_iter().chain(vec![(No, "c"); 8_000]).collect();
+        assert_eq!(parts(&text, &glyphs).len(), 2);
+        assert_eq!(super::SCANNED.get(), text.len() - 2);
+        let flags = "\u{1f1e6}\u{1f1e8}".repeat(8_000);
+        assert_eq!(parts(&flags, &[(Line, ""), (Line, "")]), [(0, &flags[..flags.len() / 2]), (1, &flags[flags.len() / 2..])]);
+    }
+
+    /// The longest replacement over as many lines as a span is divided over keeps every character.
+    #[test]
+    fn a_long_replacement_over_many_lines_keeps_every_character() {
+        let text = "ab cd ".repeat(5_000);
+        let glyphs = vec![(Line, "x"); 8_000];
+        assert_eq!(parts(&text, &glyphs).len(), 8_000);
+        let glyphs = vec![(Line, "-"); 8_000];
+        assert_eq!(parts(&text, &glyphs).len(), 8_000);
+    }
+}

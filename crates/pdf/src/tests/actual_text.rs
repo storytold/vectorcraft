@@ -163,14 +163,133 @@ fn actual_text_decodes_pdf_strings_and_preserves_authored_order() {
 
 #[test]
 fn actual_text_across_operations_styles_and_line_flushes() {
+    // One word over two styles stays whole, in the first glyph's style.
     let report = open_positioned("/Span << /ActualText (AB) >> BDC (x) Tj [(y) -400 (z)] TJ 1 0 0 rg /F 24 Tf (w) Tj EMC (C) Tj");
-    assert_eq!(plain(&report), "ABC");
-    let report = open_positioned("/Span << /ActualText (AB) >> BDC (x) Tj 0 -40 Td (y) Tj EMC (C) Tj");
-    assert_eq!(plain(&report), "ABC");
-    let ordinary = open_positioned("(x) Tj 0 -40 Td (yC) Tj");
+    assert_eq!(lines(&report), ["ABC"]);
+    let styles = by_fill(&report);
+    assert_eq!(styles.iter().map(|(text, _)| text.as_str()).collect::<Vec<_>>(), ["AB", "C"]);
+    // Over two lines, each line takes a character.
+    let report = open_positioned("/Span << /ActualText (AB) >> BDC (x) Tj 0 -100 Td (y) Tj EMC (C) Tj");
+    assert_eq!(lines(&report), ["A", "BC"]);
+    let ordinary = open_positioned("(x) Tj 0 -100 Td (yC) Tj");
     assert!((character_origin(&report, 'C') - character_origin(&ordinary, 'C')).hypot() < 0.05);
-    // The replacement belongs to the first placed glyph's style and line.
-    assert_eq!(texts(&report)[0].plain_text(), "AB");
+}
+
+/// The text of each type object `report` imported, in order. The lines of the tests that use it are
+/// five times their type's size apart, too far to come in as one object.
+fn lines(report: &ImportReport) -> Vec<String> {
+    texts(report).iter().map(TextObject::plain_text).collect()
+}
+
+/// The text of `report` in stretches of one fill.
+fn by_fill(report: &ImportReport) -> Vec<(String, vectorcraft_color::Paint)> {
+    let mut stretches: Vec<(String, vectorcraft_color::Paint)> = vec![];
+    for run in texts(report).into_iter().flat_map(|t| t.runs) {
+        match stretches.last_mut() {
+            Some((text, fill)) if *fill == run.style.fill => text.push_str(&run.text),
+            _ => stretches.push((run.text, run.style.fill)),
+        }
+    }
+    stretches
+}
+
+/// Glyphs that draw the characters their ActualText names give each line those it draws, where the
+/// file draws them. The space at the end of a line, which no glyph draws, stays with that line, and a
+/// hyphen that breaks a word there is none of the text.
+#[test]
+fn actual_text_is_divided_over_lines_where_its_glyphs_draw_it() {
+    let report = open_positioned("/Span << /ActualText (ab cd) >> BDC (ab) Tj 0 -100 Td (cd) Tj EMC (e) Tj");
+    assert_eq!(lines(&report), ["ab ", "cde"]);
+    let ordinary = open_positioned("(ab) Tj 0 -100 Td (cde) Tj");
+    for c in ['a', 'c', 'e'] {
+        let moved = (character_origin(&report, c) - character_origin(&ordinary, c)).hypot();
+        assert!(moved < 0.05, "{c} is {moved} pt from where the file draws it");
+    }
+    let report = open_positioned("/Span << /ActualText (wonder) >> BDC (won-) Tj 0 -100 Td (der) Tj EMC");
+    assert_eq!(lines(&report), ["won", "der"]);
+}
+
+/// Lines of a divided ActualText that make one object come in with the one space or line break their
+/// text has between them.
+#[test]
+fn lines_of_a_divided_actual_text_join_with_the_space_or_break_between_them() {
+    for (text, want) in [("ab cd", "ab cd"), ("ab\\ncd", "ab\ncd")] {
+        let report = open_positioned(&format!("/Span << /ActualText ({text}) >> BDC (ab) Tj 0 -24 Td (cd) Tj EMC"));
+        assert_eq!(lines(&report), [want]);
+    }
+    // A word broken over the lines gets no space or break.
+    let report = open_positioned("/Span << /ActualText (wonder) >> BDC (won-) Tj 0 -24 Td (der) Tj EMC");
+    assert_eq!(plain(&report), "wonder");
+}
+
+/// A space drawn first, on a line of its own or in another style, takes none of the text: it goes
+/// where the glyphs that show it are.
+#[test]
+fn a_space_before_an_actual_texts_glyphs_does_not_place_it() {
+    let report = open_positioned("/Span << /ActualText (ab cd) >> BDC ( ) Tj 0 -100 Td (ab) Tj 0 -100 Td (cd) Tj EMC");
+    assert_eq!(lines(&report), ["ab ", "cd"]);
+    let ordinary = open_positioned("0 -100 Td (ab) Tj 0 -100 Td (cd) Tj");
+    for c in ['a', 'c'] {
+        let moved = (character_origin(&report, c) - character_origin(&ordinary, c)).hypot();
+        assert!(moved < 0.05, "{c} is {moved} pt from where the file draws it");
+    }
+}
+
+/// Glyphs in several styles give each style the characters they draw, and no space is read from a gap
+/// between two parts of the text, which holds its own spaces.
+#[test]
+fn actual_text_is_divided_over_styles_where_its_glyphs_draw_it() {
+    for (content, want) in [
+        ("/Span << /ActualText (ab cd) >> BDC (ab ) Tj 1 0 0 rg (cd) Tj EMC", ["ab ", "cd"]),
+        ("/Span << /ActualText (abcd) >> BDC (ab) Tj 1 0 0 rg [-400 (cd)] TJ EMC", ["ab", "cd"]),
+    ] {
+        let report = open_positioned(content);
+        assert_eq!(lines(&report), [want.concat()], "{content}: one line");
+        let styles = by_fill(&report);
+        assert_eq!(styles.iter().map(|(text, _)| text.as_str()).collect::<Vec<_>>(), want, "{content}");
+    }
+}
+
+/// Glyphs that draw other characters than their ActualText names share it over their lines: whole
+/// words where there are enough, else whole characters (a letter with its accent, a character of two
+/// UTF-16 units). Right-to-left text keeps its order.
+#[test]
+fn actual_text_other_glyphs_draw_is_shared_over_their_lines() {
+    for (text, first, second, want) in [
+        ("one three four", "xxxx", "xxxx", ["one ", "three four"]),
+        ("e\u{301}\u{1d400}", "x", "y", ["e\u{301}", "\u{1d400}"]),
+        ("\u{5d0}\u{5d1} \u{5d2}\u{5d3}", "xy", "xy", ["\u{5d0}\u{5d1} ", "\u{5d2}\u{5d3}"]),
+    ] {
+        let report = open(&format!("/Span << /ActualText {} >> BDC ({first}) Tj 0 -100 Td ({second}) Tj EMC", utf16(text)));
+        assert_eq!(lines(&report), want, "{text:?}");
+    }
+}
+
+/// A span whose clip ends after its last glyph, before the span does, is divided too.
+#[test]
+fn actual_text_is_divided_where_a_clip_ends_before_the_span() {
+    let content = "ET /Span << /ActualText (one two) >> BDC q 0 0 600 800 re W n BT /F 20 Tf 1 0 0 1 20 700 Tm (x) Tj 0 -100 Td (y) Tj ET Q EMC BT";
+    assert_eq!(lines(&open(content)), ["one ", "two"]);
+}
+
+/// An ActualText with fewer characters than its glyphs have lines goes whole to the first line. One
+/// with art drawn between its glyphs goes to the glyphs before the art.
+#[test]
+fn actual_text_with_no_sensible_division_goes_to_the_first_line() {
+    for (content, want) in [
+        ("/Span << /ActualText (AB) >> BDC (x) Tj 0 -100 Td (y) Tj 0 -100 Td (z) Tj EMC", "AB"),
+        ("/Span << /ActualText (one two) >> BDC (x) Tj ET 0 0 10 10 re f BT /F 20 Tf 1 0 0 1 20 600 Tm (y) Tj EMC", "one two"),
+    ] {
+        assert_eq!(lines(&open(content)), [want], "{content}");
+    }
+}
+
+/// A span of more glyphs than are kept for its end is divided over those kept only: its ActualText
+/// goes whole to their one line, not to the line after them too.
+#[test]
+fn actual_text_over_more_glyphs_than_are_kept_comes_in_once() {
+    let content = format!("/Span << /ActualText (one two) >> BDC {} 0 -100 Td (y) Tj EMC", "(x) Tj 0 0 Td ".repeat(17_000));
+    assert_eq!(lines(&open(&content)), ["one two"]);
 }
 
 #[test]
@@ -333,6 +452,18 @@ fn actual_text_vertical_column_keeps_replacement_once() {
         assert_eq!(plain(&report), expected);
         assert!(texts(&report).iter().all(|text| text.vertical));
     }
+    // Two columns take a word each.
+    let content = "/Span << /ActualText (one two) >> BDC <00010002> Tj 100 0 Td <00010002> Tj EMC";
+    let report = import_with_report(&custom_pdf(content, font, "", &extra), &ImportOptions::default()).unwrap();
+    let columns: Vec<_> = texts(&report).iter().map(|text| (text.plain_text(), text.vertical)).collect();
+    assert_eq!(columns, [("one ".to_string(), true), ("two".to_string(), true)]);
+    // Columns as long, of the same letters, are spaced alike: the space the first one ends with,
+    // which no glyph draws, takes none of its length.
+    let content = "/Span << /ActualText (AB AB) >> BDC <00010002> Tj 100 0 Td <00010002> Tj EMC";
+    let report = import_with_report(&custom_pdf(content, font, "", &extra), &ImportOptions::default()).unwrap();
+    assert_eq!(lines(&report), ["AB ", "AB"]);
+    let tracking: Vec<f64> = texts(&report).iter().map(|text| text.first_style().tracking).collect();
+    assert!((tracking[0] - tracking[1]).abs() < 1e-6, "{tracking:?}");
 }
 
 /// The glyph id of `c` in Source Serif 4 and its advance in thousandths of an em. The fixtures
@@ -403,12 +534,26 @@ fn assert_kept_as_outlines(bytes: &[u8]) {
     assert!(off < 0.25, "{got:?} is {off} pt from the file's {want:?}");
 }
 
+/// In a font kept with the document, each line of a span whose glyphs draw its ActualText holds the
+/// characters they draw, so all of them stay type in that font.
+#[test]
+fn a_span_over_two_lines_stays_type_in_a_kept_font() {
+    let bytes = kept_pdf("/Span << /ActualText (ab) >> BDC (a) Tj 0 -100 Td (b) Tj EMC (c) Tj");
+    let report = import_with_report(&bytes, &ImportOptions::default()).unwrap();
+    assert_eq!(lines(&report), ["a", "bc"]);
+    for text in texts(&report) {
+        assert!(text.file_fonts.is_some(), "{:?} in the kept font", text.plain_text());
+    }
+    assert!(!report.warnings.iter().any(|w| w == crate::CONFLICTING_GLYPHS_NOTE), "{:?}", report.warnings);
+}
+
 /// In a font kept with the document, a glyph of a span drawn on a line after the one its
-/// ActualText went to draws characters that are on that earlier line: type on its own line
-/// couldn't draw it, so that line comes in as outlines, type after the span included.
+/// ActualText went to (it goes to the glyphs before art drawn within the span) draws characters on
+/// that earlier line: type on its own line couldn't draw it, so that line comes in as outlines, type
+/// after the span included.
 #[test]
 fn a_spans_glyph_on_a_later_line_keeps_its_outline_in_a_kept_font() {
-    assert_kept_as_outlines(&kept_pdf("/Span << /ActualText (ab) >> BDC (a) Tj 0 -40 Td (b) Tj EMC (c) Tj"));
+    assert_kept_as_outlines(&kept_pdf("/Span << /ActualText (ab) >> BDC (a) Tj ET 20 650 5 5 re f BT /F 20 Tf 1 0 0 1 20 600 Tm (b) Tj EMC (c) Tj"));
 }
 
 #[test]
