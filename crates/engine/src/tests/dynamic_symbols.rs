@@ -2067,6 +2067,23 @@ fn a_changed_instance_fills_the_template_area_of_its_symbol() {
         }
     });
     assert_eq!(sources, [copies]);
+
+    // So does one in the art of a copied pattern.
+    let mut src = (*s.doc().unwrap().doc).clone();
+    src.patterns.push(vectorcraft_doc::PatternDef::new("Tiles", vec![std::sync::Arc::new(node(&s, repeater))]));
+    let fill = Paint::Pattern { pattern: "Tiles".into(), xf: Default::default() };
+    let path = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0));
+    let filled = Node::path(NodeId(9_000), path, vectorcraft_doc::Appearance::basic(fill, Paint::None, 0.0));
+    let clip = Clipboard::gather(&src, vec![filled]);
+    let d = clip.to_document();
+    let NodeKind::Repeat(spec) = &d.pattern("Tiles").unwrap().art[0].kind else { panic!("the pattern's Repeater") };
+    assert_eq!(spec.transforms(Some(&d)).len(), copies);
+
+    // A paste into another copy of the document uses the pattern and the symbols it has.
+    let count = src.symbols.len();
+    clip.import_into(&mut src, &Default::default(), false).unwrap();
+    assert_eq!(src.patterns.iter().filter(|p| p.name.starts_with("Tiles")).count(), 1);
+    assert_eq!(src.symbols.len(), count);
 }
 
 /// A graphic on a 3D object that draws a variant follows the variant's name when a symbol of it is

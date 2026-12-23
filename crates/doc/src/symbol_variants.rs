@@ -83,58 +83,72 @@ impl Document {
         let swap_at = |path: &[u32], i: usize| {
             v.swaps.iter().find(|s| s.path.split_last().is_some_and(|(last, parents)| *last as usize == i && parents == path))
         };
+        // Does `swap` put `copy` where `own` stands? The art itself is replaced at an empty path.
+        let replaced = |own: &Node, copy: &Node, swap: &SymbolSwap| match (&own.kind, &copy.kind) {
+            (NodeKind::SymbolInstance { symbol: own, xf }, NodeKind::SymbolInstance { symbol: copy, xf: placed }) => {
+                // [`Self::art_with_swaps`] leaves an instance of the new symbol as it is.
+                let [sx, sy] = if own == copy { [1.0, 1.0] } else { swap.scale };
+                let moved = (*xf * Affine::scale_non_uniform(sx, sy)).as_coeffs();
+                moved.iter().zip(placed.as_coeffs()).all(|(a, b)| (a - b).abs() < 1e-6)
+            }
+            _ => false,
+        };
         let alike = |own: &Node, copy: &Node, path: &[u32], i: usize| match (&own.kind, &copy.kind) {
-            (NodeKind::SymbolInstance { symbol: own, xf }, NodeKind::SymbolInstance { symbol: copy, xf: placed }) => match swap_at(path, i) {
-                Some(swap) => {
-                    // [`Self::art_with_swaps`] leaves an instance of the new symbol as it is.
-                    let [sx, sy] = if own == copy { [1.0, 1.0] } else { swap.scale };
-                    let moved = (*xf * Affine::scale_non_uniform(sx, sy)).as_coeffs();
-                    moved.iter().zip(placed.as_coeffs()).all(|(a, b)| (a - b).abs() < 1e-6)
-                }
-                None => own == copy,
-            },
+            _ if swap_at(path, i).is_some() => true,
+            (NodeKind::SymbolInstance { symbol: own, .. }, NodeKind::SymbolInstance { symbol: copy, .. }) => own == copy,
             (own, copy) => std::mem::discriminant(own) == std::mem::discriminant(copy),
         };
         v.swaps.iter().all(|swap| {
-            (0..swap.path.len()).all(|depth| {
-                let path = &swap.path[..depth];
-                let children = |art| part(art, path).and_then(Node::children);
-                let (Some(own), Some(copy)) = (children(&base.art), children(art)) else { return false };
-                own.len() == copy.len() && own.iter().zip(copy).enumerate().all(|(i, (own, copy))| alike(own, copy, path, i))
-            })
+            let (Some(own), Some(copy)) = (part(&base.art, &swap.path), part(art, &swap.path)) else { return false };
+            replaced(own, copy, swap)
+                && (0..swap.path.len()).all(|depth| {
+                    let path = &swap.path[..depth];
+                    let children = |art| part(art, path).and_then(Node::children);
+                    let (Some(own), Some(copy)) = (children(&base.art), children(art)) else { return false };
+                    own.len() == copy.len() && own.iter().zip(copy).enumerate().all(|(i, (own, copy))| alike(own, copy, path, i))
+                })
         })
     }
 
     /// Name each unnamed source of the Template Repeaters in art `n` that draws a variant after its
     /// base symbol, so that it matches its area in a document without the variant's link.
     pub fn name_template_sources(&self, n: &mut Node) {
-        fn unnamed<'a>(d: &'a Document, n: &Node) -> Option<&'a str> {
-            let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return None };
-            let base = d.variant_base(symbol)?;
-            n.name.as_deref().is_none_or(str::is_empty).then(|| d.symbols.iter().find(|s| s.name == base).map_or("", |s| s.name.as_str()))
-        }
-        fn holds(d: &Document, n: &Node) -> bool {
-            matches!(&n.kind, NodeKind::Repeat(r) if r.template_layout() && r.source.iter().any(|s| unnamed(d, s).is_some()))
-                || n.extras().mask.as_ref().is_some_and(|m| holds(d, &m.art))
-                || n.children().into_iter().flatten().any(|c| holds(d, c))
-        }
         if let NodeKind::Repeat(r) = &mut n.kind
             && r.template_layout()
         {
             for source in &mut r.source {
-                if let Some(base) = unnamed(self, source) {
+                if let Some(base) = self.unnamed_source_base(source) {
                     Arc::make_mut(source).name = Some(base.to_string());
                 }
             }
         }
-        if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_deref_mut())
-            && holds(self, &mask.art)
-        {
-            self.name_template_sources(Arc::make_mut(&mut mask.art));
+        if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_deref_mut()) {
+            self.name_template_sources_in(&mut mask.art);
         }
-        for c in n.children_mut().into_iter().flatten().filter(|c| holds(self, c)) {
-            self.name_template_sources(Arc::make_mut(c));
+        for c in n.children_mut().into_iter().flatten() {
+            self.name_template_sources_in(c);
         }
+    }
+
+    /// [`Self::name_template_sources`] of shared art, which stays shared when it holds no such source.
+    pub fn name_template_sources_in(&self, art: &mut Arc<Node>) {
+        if self.has_unnamed_template_source(art) {
+            self.name_template_sources(Arc::make_mut(art));
+        }
+    }
+
+    /// The base symbol's name of the variant that unnamed instance `n` draws; `None` for any other object.
+    fn unnamed_source_base(&self, n: &Node) -> Option<&str> {
+        let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return None };
+        let base = self.variant_base(symbol)?;
+        n.name.as_deref().is_none_or(str::is_empty).then(|| self.symbols.iter().find(|s| s.name == base).map_or("", |s| s.name.as_str()))
+    }
+
+    /// Does art `n` hold a Template Repeater with a source [`Self::name_template_sources`] names?
+    fn has_unnamed_template_source(&self, n: &Node) -> bool {
+        matches!(&n.kind, NodeKind::Repeat(r) if r.template_layout() && r.source.iter().any(|s| self.unnamed_source_base(s).is_some()))
+            || n.extras().mask.as_ref().is_some_and(|m| self.has_unnamed_template_source(&m.art))
+            || n.children().into_iter().flatten().any(|c| self.has_unnamed_template_source(c))
     }
 
     /// The document's variants with their names, in name order (empty for most documents).
@@ -319,6 +333,20 @@ mod tests {
         }
         d.symbols[0].art = Arc::new(turned);
         assert!(!d.variant_paths_hold(&art, &v), "another Dot, elsewhere");
+    }
+
+    /// A symbol whose art is one instance has it replaced at an empty path, which holds while that
+    /// art is an instance in the same place.
+    #[test]
+    fn an_empty_path_holds_while_the_art_is_an_instance() {
+        let mut d = doc();
+        d.symbols[0].art = instance(2, "Dot");
+        let v = SymbolVariant { of: d.symbols[0].name.clone(), swaps: vec![SymbolSwap { path: vec![], symbol: "Star".into(), scale: [1.0, 1.0] }] };
+        let art = d.art_with_swaps(&d.symbols[0].art, &v.swaps);
+        assert!(matches!(&art.kind, NodeKind::SymbolInstance { symbol, .. } if symbol == "Star"));
+        assert!(d.variant_paths_hold(&art, &v));
+        d.symbols[0].art = Arc::new(Node::group(NodeId(1), vec![instance(2, "Dot")]));
+        assert!(!d.variant_paths_hold(&art, &v), "a group holds the instance");
     }
 
     /// The new symbol takes the nested instance's place at its own natural size; a path that names no

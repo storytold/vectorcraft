@@ -154,7 +154,8 @@ impl Thumbs {
         use std::hash::{Hash, Hasher};
         let mut keys = HashMap::new();
         let mut kept = vec![];
-        for s in doc.listed_symbols() {
+        // The variants too, which a 3D object's mapped graphic can draw.
+        for s in &doc.symbols {
             #[cfg(test)]
             counters::KEYED.with(|c| c.set(c.get() + 1));
             let deps = art_resources(doc, [&*s.art]);

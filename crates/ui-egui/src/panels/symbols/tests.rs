@@ -73,6 +73,22 @@ fn thumbnails_show_the_symbols_a_symbol_nests() {
     }
 }
 
+/// A symbol with a nested symbol replaced for one instance is not listed, and has a picture key for
+/// the preview of a 3D object's surface that draws it.
+#[test]
+fn a_variant_has_a_picture_key() {
+    use vectorcraft_doc::{Appearance, Symbol, SymbolVariant};
+    let mut d = Document::new(100.0, 100.0);
+    let shape = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+    for name in ["Card", "Card [0: Star]"] {
+        let art = Node::path(d.alloc_id(), shape.clone(), Appearance::default_art());
+        d.symbols.push(Symbol { name: name.into(), art: Arc::new(art), dynamic: true });
+    }
+    d.set_symbol_variant("Card [0: Star]", Some(&SymbolVariant { of: "Card".into(), swaps: vec![] }));
+    assert_eq!(d.listed_symbols().count(), 1);
+    assert!(Thumbs::of(&d).key("Card [0: Star]").is_some());
+}
+
 /// A document put in CMYK draws its symbols' previews through ink planes: an unchanged symbol (a
 /// Gray fill keeps its color) gets a new thumbnail key, and its thumbnail shows the Gray fill as
 /// the CMYK page does.
