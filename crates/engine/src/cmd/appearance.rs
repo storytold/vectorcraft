@@ -2792,7 +2792,7 @@ struct Picked {
 
 impl Picked {
     fn of(n: &Node) -> Self {
-        let (appearance, bounds, text) = match &n.kind {
+        let (mut appearance, bounds, text) = match &n.kind {
             NodeKind::Text(t) if !t.runs.is_empty() => {
                 let st = &t.runs[0].style;
                 let own = |fill: bool| n.appearance.items.iter().any(|it| it.is_fill() == fill);
@@ -2818,6 +2818,7 @@ impl Picked {
             }
             _ => ((*n.appearance).clone(), n.geometric_bounds(), None),
         };
+        vectorcraft_render::effects::forget_reference_maps(&mut appearance);
         Self { appearance, bounds, opacity: n.opacity, blend: n.blend, text }
     }
 

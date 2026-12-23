@@ -3279,6 +3279,38 @@ fn transform_turns_in_live_art_of_a_placed_document_follow_the_placement() {
     }
 }
 
+/// A Transform effect that turns the art of a placed document by 180 degrees about its top left
+/// corner turns it about that corner of the art in a document placed at an angle, reflected or
+/// skewed: the art ends beside the corner, where the file has it.
+#[test]
+fn a_transform_in_live_art_of_a_turned_placed_document_keeps_its_reference_point() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Folder::new("placed-live-pivot");
+    let mut d = Document::new(100.0, 50.0);
+    let mut art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 40.0)), look(RED));
+    let params = json!({"rotate": 180, "reference": 0});
+    art.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+    let src = dir.file("pivot.vectorcraft");
+    write_with_effect(&src, d, art, "path");
+    let turn = craft_geom::Affine::rotate(std::f64::consts::FRAC_PI_4);
+    for xf in [
+        turn,
+        turn * craft_geom::Affine::scale_non_uniform(-1.6, 1.6),
+        craft_geom::Affine::new([1.0, 0.0, 0.5, 1.0, 20.0, 0.0]),
+        turn * craft_geom::Affine::scale_non_uniform(2.0, 1.0),
+    ] {
+        let mut found = vec![];
+        live_art_placed_by(&src, xf).walk(&mut |n| {
+            if let Some(path) = n.path_data().filter(|_| !n.appearance.effects.is_empty()) {
+                found.extend(vectorcraft_render::effects::apply_geometry(&n.appearance.effects, path, path.bounds().unwrap()).bounds());
+            }
+        });
+        let want = xf.transform_rect_bbox(Rect::new(-70.0, -20.0, 10.0, 10.0));
+        let near = |b: &Rect| [b.x0 - want.x0, b.y0 - want.y0, b.x1 - want.x1, b.y1 - want.y1].iter().all(|d| d.abs() < 1e-6);
+        assert!(found.len() == 1 && found.iter().all(near), "{xf:?}: {found:?}, expected {want:?}");
+    }
+}
+
 /// The move of a Transform effect in a group that another one turns ends where the placement takes
 /// it: after a quarter turn, which follows a horizontal stretch by swapping it to the other axis,
 /// and after an eighth of a turn, which cannot follow it.

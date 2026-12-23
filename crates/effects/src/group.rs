@@ -1175,12 +1175,13 @@ fn copied_container(doc: Option<&Document>, n: &Node, t: usize) -> Node {
     piece.extras_mut().mask = None;
     // The copies are made about the piece's bounds, measured first: a layer leaves its hidden
     // members out of them, and a group does not.
-    let bounds = piece.geometric_bounds();
+    let copying = n.appearance.effects.get(t);
+    let about = piece.geometric_bounds().zip(copying.map(|e| crate::reshape::params_on(e, &piece, Node::geometric_bounds)));
     // A layer's copies are groups in it.
     if let NodeKind::Layer { children, clip, .. } = &mut piece.kind {
         piece.kind = NodeKind::Group { children: std::mem::take(children), clip: *clip };
     }
-    let (art, effects) = crate::reshape::copied_container_art(doc, n, t, piece, bounds);
+    let (art, effects) = crate::reshape::copied_container_art(doc, n, t, piece, about);
     let copies = art.children().cloned().unwrap_or_default();
     if let NodeKind::Group { children, clip } | NodeKind::Layer { children, clip, .. } = &mut m.kind {
         *children = copies;

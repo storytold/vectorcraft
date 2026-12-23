@@ -283,7 +283,8 @@ fn set_params<const N: usize>(e: &mut Effect, values: [(&str, f64); N]) {
 
 /// Makes Transform effect `e` follow `a`, the linear part of the placement: it scales, turns and
 /// reflects the placed art as it did the art of the file ([`Turn::placed`]), about the point that
-/// its reference point is placed at, and its move takes `moves`. A random move that turns, and one
+/// its reference point is placed at ([`crate::distort::REFERENCE_MAP`] where the bounds of the
+/// placed art do not have that point), and its move takes `moves`. A random move that turns, and one
 /// longer than the effect takes once placed, keep the file's values and take `moves` as their
 /// [`crate::distort::MOVE_MAP`]. A move that the file's own map takes past the largest reach
 /// follows as the file draws it, except a random one, whose limit then applies once placed.
@@ -336,16 +337,26 @@ fn follow_transform_effect(e: &mut Effect, a: Affine, moves: Affine) {
         e.params["reflectX"] = serde_json::json!(placed.reflect[0]);
         e.params["reflectY"] = serde_json::json!(placed.reflect[1]);
     }
-    // The bounds of the art keep their corners under reflections and quarter turns only.
-    if keeps_axes(a) || swaps_axes(a) {
-        let at = num("reference", 4.0).clamp(0.0, 8.0) as usize;
-        let to = a * Point::new((at % 3) as f64 - 1.0, (at / 3) as f64 - 1.0);
-        let near = SAME * largest(a);
+    // The bounds of the art keep their corners under reflections and quarter turns only. Under any
+    // other placement the effect finds its point on the bounds that the art has in its file. A move
+    // alone is the same about every point, but Random can take a part of a full turn.
+    let whole = crate::distort::reference_map(&p).map_or(a, |inner| a * inner);
+    if keeps_axes(whole) || swaps_axes(whole) {
+        let at = crate::distort::reference(&p);
+        let to = whole * Point::new((at % 3) as f64 - 1.0, (at / 3) as f64 - 1.0);
+        let near = SAME * largest(whole);
         let step = |v: f64| if v.abs() <= near { 1 } else { usize::from(v > 0.0) * 2 };
         let placed = step(to.y) * 3 + step(to.x);
         if placed != at {
             e.params["reference"] = serde_json::json!(placed);
         }
+        if let Some(p) = e.params.as_object_mut() {
+            p.remove(crate::distort::REFERENCE_MAP);
+        }
+    } else if whole.is_finite() && turn != Turn::NONE {
+        let [xx, xy, yx, yy, _, _] = whole.as_coeffs();
+        set_params(e, []);
+        e.params[crate::distort::REFERENCE_MAP] = serde_json::json!([xx, xy, yx, yy]);
     }
 }
 
@@ -359,6 +370,8 @@ struct Turn {
 }
 
 impl Turn {
+    const NONE: Self = Self { rotate: 0.0, scale: [100.0, 100.0], reflect: [false, false] };
+
     fn linear(self) -> Affine {
         let [x, y] = self.signed();
         Affine::rotate(-self.rotate.to_radians()) * Affine::scale_non_uniform(x, y)
