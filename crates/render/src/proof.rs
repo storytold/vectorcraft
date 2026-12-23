@@ -39,6 +39,7 @@ use vectorcraft_color::{Color, Paint, Swatch, SwatchGroup};
 pub use vectorcraft_doc::inks::{Inks, Link, Plate, inks, map_document_colors, map_node_colors, plates, spot_color};
 use vectorcraft_doc::inks::{StopPlates, map_node_inks, stop_inks};
 use vectorcraft_doc::overprint::{DiscardWhite, darken_overprints};
+use vectorcraft_doc::symbol_overrides::changed_parts;
 use vectorcraft_doc::{AppearanceItem, Document, ImageBlob, Node, NodeId, NodeKind, Shared};
 use vello_cpu::Pixmap;
 use vello_cpu::color::PremulRgba8;
@@ -153,15 +154,27 @@ fn node_holds_marks(f: &crate::frame::Frame, node: &Node, seen: &mut MarkScan) -
         NodeKind::Image(_) if f.opts.mark_undecoded_images || f.opts.kept_images_only => true,
         NodeKind::PlacedDocument(_) => true,
         NodeKind::Text(_) if f.opts.highlight_substitutions => true,
-        NodeKind::SymbolInstance { symbol: name, .. } => symbol_holds_marks(f, name, seen),
+        NodeKind::SymbolInstance { symbol: name, .. } => symbol_holds_marks(f, name, seen) || overrides_hold_marks(f, name, node, seen),
         _ => f.opts.trace_views && node.extras().trace.is_some() || node.drawn_children().any(|child| member_holds_marks(f, child, seen)),
     };
+    own || paints_hold_marks(f, node, seen)
+}
+
+/// Whether the objects of symbol `name` that instance `inst` gives paints of its own hold marks in
+/// those paints. The symbol's art as other instances show it is read by [`symbol_holds_marks`].
+fn overrides_hold_marks(f: &crate::frame::Frame, name: &str, inst: &Node, seen: &mut MarkScan) -> bool {
+    let overrides = &inst.extras().symbol_overrides;
+    !overrides.is_empty() && f.symbols.symbol(name).is_some_and(|s| changed_parts(&s.art, overrides).any(|part| paints_hold_marks(f, &part, seen)))
+}
+
+/// Whether the fills, strokes and characters of `node` itself hold marks, without its members.
+fn paints_hold_marks(f: &crate::frame::Frame, node: &Node, seen: &mut MarkScan) -> bool {
     // Type in perspective does not draw its type path ([`Node::type_path_shape`]).
     let type_path = match &node.kind {
         NodeKind::Text(t) if node.extras().perspective.is_none() => t.type_path_appearance(),
         _ => None,
     };
-    own || appearance_holds_marks(f, &node.appearance, seen)
+    appearance_holds_marks(f, &node.appearance, seen)
         || type_path.is_some_and(|appearance| appearance_holds_marks(f, appearance, seen))
         || matches!(&node.kind, NodeKind::Text(t) if t.runs.iter().any(|r| {
             paint_holds_marks(f, &r.style.fill, seen) || paint_holds_marks(f, &r.style.stroke, seen)
