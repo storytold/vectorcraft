@@ -903,7 +903,78 @@ fn a_shadow_warns_only_when_it_can_fall_on_the_artboard() {
         }
         d
     };
+    // The document of `near`, with its layer or its line changed.
+    let near_with = |x: f64, change: &dyn Fn(&mut Node)| {
+        let mut d = near(x);
+        change(Arc::make_mut(&mut d.layers[0]));
+        d
+    };
+    let in_line = |layer: &mut Node, change: &dyn Fn(&mut Node)| change(Arc::make_mut(&mut layer.children_mut().unwrap()[0]));
+    let shadowed_line = near_with(-22.0, &|layer| in_line(layer, &|n| shadow(n, 10.0)));
+    let brushed_line = near_with(-30.0, &|layer| in_line(layer, &|n| n.appearance.stroke_mut().unwrap().brush = Some("3 pt. Round".into())));
+    let hidden_shadow = near_with(-60.0, &|layer| {
+        let mut items = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).items;
+        for item in &mut items {
+            if let AppearanceItem::Fill(f) = item {
+                f.visible = false;
+                let params = serde_json::json!({ "x": 100.0, "y": 0.0, "blur": 0.0 });
+                f.effects.push(vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params, visible: true });
+            }
+        }
+        layer.appearance.items = items;
+    });
+    let unpainted = {
+        let mut d = doc_with(|d| {
+            let path = Node::path(d.alloc_id(), line((-28.0, 50.0), (-8.0, 50.0)), Appearance::default());
+            vec![Node::group(d.alloc_id(), vec![Arc::new(path)])]
+        });
+        shadow(Arc::make_mut(&mut d.layers[0]), 10.0);
+        d
+    };
+    // The line with a shadow of its own in a symbol, whose instance is in the layer.
+    let shadowed_symbol = {
+        let mut art = stroked(&mut Document::new(200.0, 100.0), line((-42.0, 50.0), (-22.0, 50.0)), Color::BLACK);
+        shadow(&mut art, 10.0);
+        let mut d = symbol_doc(art, |_| {});
+        shadow(Arc::make_mut(&mut d.layers[0]), 10.0);
+        d
+    };
+    let filled_type = |fill: Paint| {
+        let style = CharStyle { size: 20.0, fill, ..CharStyle::default() };
+        let text = TextObject::point(Point::new(205.0, 50.0), "Plan A", style);
+        let mut d = doc_with(|d| vec![Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)))]);
+        shadow(Arc::make_mut(&mut d.layers[0]), -20.0);
+        d
+    };
+    // A frame that starts 10 pt right of the artboard, with type that starts 60 pt inside it. The
+    // frame has no fill, a hidden one or a shown one.
+    let framed = |fill: Option<bool>| {
+        let frame = shapes::rectangle(Rect::new(210.0, 10.0, 400.0, 60.0));
+        let mut d = type_in("type", vectorcraft_doc::TextKind::Area { frame }, 60.0);
+        let layer = Arc::make_mut(&mut d.layers[0]);
+        if let NodeKind::Text(t) = &mut Arc::make_mut(&mut layer.children_mut().unwrap()[0]).kind
+            && let Some(shown) = fill
+        {
+            let mut paint = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+            paint.fill_mut().unwrap().visible = shown;
+            t.type_path_paint = Some(Box::new(paint));
+        }
+        shadow(layer, -20.0);
+        d
+    };
     for (what, d, warned) in [
+        ("a line with a shadow of its own under the layer's", shadowed_line, true),
+        ("a line with a brush", brushed_line, true),
+        ("a layer whose longer shadow is on a hidden fill", hidden_shadow, false),
+        ("a group of a path without paint", unpainted, false),
+        ("a symbol of a line with a shadow", shadowed_symbol, true),
+        ("two shadows on the layer", near_with(-22.0, &|layer| shadow(layer, 10.0)), true),
+        ("one shadow on the layer", near(-22.0), false),
+        ("type in a filled frame near the artboard", framed(Some(true)), true),
+        ("type in a frame with a hidden fill", framed(Some(false)), false),
+        ("type in an unpainted frame near the artboard", framed(None), false),
+        ("painted type near the artboard", filled_type(Paint::solid(Color::BLACK)), true),
+        ("type without paint near the artboard", filled_type(Paint::None), false),
         ("a layer near the artboard", near(-8.0), true),
         ("a layer far off", near(-500.0), false),
         ("type that hangs near the artboard", hanging(-50.0), true),
