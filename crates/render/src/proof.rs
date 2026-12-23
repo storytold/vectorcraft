@@ -80,48 +80,94 @@ pub(crate) fn colored_plate(opts: &RenderOptions) -> Option<&str> {
 
 /// Whether an effect raster can reuse editing marks without painting them in the current frame.
 pub(crate) fn raster_can_hold_editor_marks(f: &crate::frame::Frame, node: &Node) -> bool {
-    // None is a definition being visited. A cycle can draw a placeholder; completed results
-    // are reused so shared symbol and pattern graphs are scanned only once.
-    type Definitions = HashMap<String, Option<bool>>;
-    fn definition(key: String, seen: &mut Definitions, scan: impl FnOnce(&mut Definitions) -> bool) -> bool {
-        if let Some(marks) = seen.get(&key) {
+    f.opts.outline || node_holds_marks(f, node, &mut MarkScan::new())
+}
+
+/// Whether the tiles of a pattern `paint` can hold editor marks, read with the options frame `f`
+/// draws tiles with: those that show separated plates leave out guides and templates.
+pub(crate) fn paint_can_hold_editor_marks(f: &crate::frame::Frame, paint: &Paint) -> bool {
+    let separated = f.plates.is_some_and(|plates| plates.separation_proof().is_some());
+    let opts = RenderOptions { mark_undecoded_images: f.opts.mark_undecoded_images, skip_templates: separated, ..Default::default() };
+    paint_holds_marks(&crate::frame::Frame { opts: &opts, ..*f }, paint, &mut MarkScan::new())
+}
+
+/// An editor mark scan of art and the definitions it uses.
+struct MarkScan {
+    /// The symbols and patterns read, by the depth of pattern tiles around them. None is a
+    /// definition being visited. A cycle can draw a placeholder; completed results are reused so
+    /// shared symbol and pattern graphs are scanned only once at each depth.
+    definitions: HashMap<(String, u32), Option<bool>>,
+    /// The pattern tiles around the art being read, those the frame is drawn in included.
+    tiles: u32,
+}
+
+impl MarkScan {
+    fn new() -> Self {
+        Self { definitions: HashMap::new(), tiles: crate::pattern::tile_depth() }
+    }
+
+    fn definition(&mut self, name: String, scan: impl FnOnce(&mut Self) -> bool) -> bool {
+        let key = (name, self.tiles);
+        if let Some(marks) = self.definitions.get(&key) {
             return marks.unwrap_or(true);
         }
-        seen.insert(key.clone(), None);
-        let marks = scan(seen);
-        seen.insert(key, Some(marks));
+        self.definitions.insert(key.clone(), None);
+        let marks = scan(self);
+        self.definitions.insert(key, Some(marks));
         marks
     }
-    fn symbol(f: &crate::frame::Frame, name: &str, seen: &mut Definitions) -> bool {
-        definition(format!("symbol:{name}"), seen, |seen| f.symbols.symbol(name).is_some_and(|s| holds(f, &s.art, seen)))
+}
+
+fn symbol_holds_marks(f: &crate::frame::Frame, name: &str, seen: &mut MarkScan) -> bool {
+    seen.definition(format!("symbol:{name}"), |seen| f.symbols.symbol(name).is_some_and(|s| node_holds_marks(f, &s.art, seen)))
+}
+
+/// A missing pattern, and one nested too deep to draw, paint a gray placeholder.
+fn paint_holds_marks(f: &crate::frame::Frame, paint: &Paint, seen: &mut MarkScan) -> bool {
+    let Paint::Pattern { pattern, .. } = paint else { return false };
+    let Some(def) = f.doc.pattern(pattern) else { return true };
+    if seen.tiles >= crate::pattern::MAX_TILE_DEPTH {
+        return !def.art.is_empty();
     }
-    fn paint(f: &crate::frame::Frame, paint: &Paint, seen: &mut Definitions) -> bool {
-        let Paint::Pattern { pattern, .. } = paint else { return false };
-        definition(format!("pattern:{pattern}"), seen, |seen| f.doc.pattern(pattern).is_none_or(|p| p.art.iter().any(|art| holds(f, art, seen))))
+    seen.definition(format!("pattern:{pattern}"), |seen| {
+        seen.tiles += 1;
+        let marks = def.art.iter().any(|art| node_holds_marks(f, art, seen));
+        seen.tiles -= 1;
+        marks
+    })
+}
+
+fn node_holds_marks(f: &crate::frame::Frame, node: &Node, seen: &mut MarkScan) -> bool {
+    if crate::node_checks::left_out(f.opts, f.doc, node) {
+        return false;
     }
-    fn holds(f: &crate::frame::Frame, node: &Node, seen: &mut Definitions) -> bool {
-        if crate::node_checks::left_out(f.opts, f.doc, node) {
-            return false;
-        }
-        let own = match &node.kind {
-            NodeKind::Path { guide: true, .. } => f.opts.guide.0 != [255; 3],
-            NodeKind::Layer { preview: false, template: false, .. } if f.opts.dim_templates && !f.opts.skip_templates => true,
-            NodeKind::Image(_) if f.opts.mark_undecoded_images || f.opts.kept_images_only => true,
-            NodeKind::PlacedDocument(_) => true,
-            NodeKind::Text(_) if f.opts.highlight_substitutions => true,
-            NodeKind::SymbolInstance { symbol: name, .. } => symbol(f, name, seen),
-            _ => f.opts.trace_views && node.extras().trace.is_some() || node.drawn_children().any(|child| holds(f, child, seen)),
-        };
-        // Brush pieces are generated after this scan. Their definitions can carry guides or
-        // other editing marks, so reserve separate reference rasters for brushed strokes.
-        own || node.appearance.painted_strokes().any(|stroke| stroke.brush.is_some())
-            || node.appearance.items.iter().filter(|i| i.visible()).any(|i| paint(f, i.paint(), seen))
-            || matches!(&node.kind, NodeKind::Text(t) if t.runs.iter().any(|r| {
-                paint(f, &r.style.fill, seen) || paint(f, &r.style.stroke, seen)
-                    || r.inline.as_ref().is_some_and(|inline| symbol(f, &inline.symbol, seen))
-            }))
-    }
-    f.opts.outline || holds(f, node, &mut HashMap::new())
+    let own = match &node.kind {
+        NodeKind::Path { guide: true, .. } => f.opts.guide.0 != [255; 3],
+        NodeKind::Layer { preview: false, template: false, .. } if f.opts.dim_templates && !f.opts.skip_templates => true,
+        NodeKind::Image(_) if f.opts.mark_undecoded_images || f.opts.kept_images_only => true,
+        NodeKind::PlacedDocument(_) => true,
+        NodeKind::Text(_) if f.opts.highlight_substitutions => true,
+        NodeKind::SymbolInstance { symbol: name, .. } => symbol_holds_marks(f, name, seen),
+        _ => f.opts.trace_views && node.extras().trace.is_some() || node.drawn_children().any(|child| node_holds_marks(f, child, seen)),
+    };
+    // Type in perspective does not draw its type path ([`Node::type_path_shape`]).
+    let type_path = match &node.kind {
+        NodeKind::Text(t) if node.extras().perspective.is_none() => t.type_path_appearance(),
+        _ => None,
+    };
+    own || appearance_holds_marks(f, &node.appearance, seen)
+        || type_path.is_some_and(|appearance| appearance_holds_marks(f, appearance, seen))
+        || matches!(&node.kind, NodeKind::Text(t) if t.runs.iter().any(|r| {
+            paint_holds_marks(f, &r.style.fill, seen) || paint_holds_marks(f, &r.style.stroke, seen)
+                || r.inline.as_ref().is_some_and(|inline| symbol_holds_marks(f, &inline.symbol, seen))
+        }))
+}
+
+/// Brush pieces are generated after this scan. Their definitions can carry guides or other editing
+/// marks, so a brushed stroke counts as holding marks.
+fn appearance_holds_marks(f: &crate::frame::Frame, appearance: &vectorcraft_doc::Appearance, seen: &mut MarkScan) -> bool {
+    appearance.painted_strokes().any(|stroke| stroke.brush.is_some())
+        || appearance.items.iter().filter(|i| i.visible()).any(|i| paint_holds_marks(f, i.paint(), seen))
 }
 
 /// Whether Proof Colors sends the colors' own numbers to the device it simulates (Preserve CMYK
@@ -868,6 +914,33 @@ fn prepare_node(n: &Arc<Node>, earlier: Option<(&Arc<Node>, &Arc<Node>)>, how: &
         *ch = m;
     }
     a
+}
+
+/// Center of the one-point document cell that contains `at`, using the last cell at the far edge.
+pub fn plate_sample_center(doc: &Document, at: craft_geom::Point) -> Option<craft_geom::Point> {
+    if !doc.within_limit(at) {
+        return None;
+    }
+    let edge = doc.coord_limit() - 0.5;
+    let center = |axis: f64| (axis.floor() + 0.5).min(edge);
+    Some(craft_geom::Point::new(center(at.x), center(at.y)))
+}
+
+/// Sample the composited coverage of one ink where the preview would draw it. The grayscale
+/// plate uses white for no ink, including empty paper, and does not include editor marks.
+pub fn sample_plate(renderer: &mut crate::Renderer, doc: &Document, setup: &ProofSetup, plate: &str, at: craft_geom::Point) -> Option<f64> {
+    let at = plate_sample_center(doc, at)?;
+    let region = craft_geom::Rect::new(at.x - 0.5, at.y - 0.5, at.x + 0.5, at.y + 0.5);
+    let opts = RenderOptions {
+        background: Some([255; 4]),
+        artboards: false,
+        skip_templates: true,
+        proof: Some(ProofSetup { separations: Some(vec![plate.to_string()]), ..setup.clone() }),
+        ..Default::default()
+    };
+    let sample = renderer.render_region_with(doc, region, 1.0, &opts);
+    let [gray, _, _, _] = *sample.pixels.as_chunks::<4>().0.first()?;
+    Some(f64::from(255 - gray) * 100.0 / 255.0)
 }
 
 /// The sRGB color of a full-coverage process or spot ink.
