@@ -10958,7 +10958,8 @@ without the graphics, or from the graphics when the type has neither letters nor
 
 `object.flattenTransparency {ids?, preset?, …options}` turns transparent art into opaque art that looks the same, in
 one undo step. A layer or sublayer in `ids` with opacity, a blend mode, an opacity mask, raster effects or see-through
-fills or strokes of its own is flattened with them as one object: the flat art stays in the layer, and the layer goes
+fills or strokes of its own is flattened with them as one object: the flat art stays in the layer, unless it takes the
+place of an object in another layer that it is flattened with (see below), and the layer goes
 back to full opacity, Normal mode and no mask or appearance. Its guides stay in it, and its hidden objects go in a hidden
 sublayer above the flat art that keeps the layer's look. The command fails and changes nothing when that sublayer would
 nest hidden objects more than 32 deep. A template layer, a layer at 0% opacity, and a layer that holds visible locked art

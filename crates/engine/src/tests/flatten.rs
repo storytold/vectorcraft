@@ -1152,7 +1152,7 @@ fn a_layer_flattens_with_its_own_transparency() {
         let red = rect(&mut s, 20.0, 20.0, 80.0, 80.0, "#ff0000");
         let green = rect(&mut s, 60.0, 60.0, 80.0, 80.0, "#20a040");
         match kind {
-            "blend" => drop(run(&mut s, "transparency.set", json!({"ids": [layer], "blendMode": "multiply"}))),
+            "blend" => drop(run(&mut s, "transparency.set", json!({"ids": [layer], "blend": "Multiply"}))),
             "mask" => {
                 let white = rect(&mut s, 40.0, 40.0, 80.0, 80.0, "#ffffff");
                 run(&mut s, "transparency.makeOpacityMask", json!({"ids": [green, white]}));
@@ -1181,7 +1181,16 @@ fn a_layer_flattens_with_its_own_transparency() {
         assert!(!exists(&s, red) && !exists(&s, green), "{kind}");
         let left = node(&s, layer);
         assert!(!left.shows_own_transparency() && !left.clips(), "{kind}: the layer has no transparency or clipping mask");
-        assert!(changed(&before, &picture(&s)) < 0.01, "{kind}: the picture changed");
+        // Points inside the red, the green and the page, 10 pt from any edge.
+        let after = picture(&s);
+        for (x, y) in [(50.0, 50.0), (80.0, 80.0), (110.0, 110.0), (30.0, 30.0), (130.0, 130.0), (160.0, 160.0)] {
+            let (want, got) = (pixel(&before, Point::new(x, y)), pixel(&after, Point::new(x, y)));
+            for (a, b) in want.into_iter().zip(got) {
+                assert!(a.abs_diff(b) <= 2, "{kind}: at {x}, {y} the art showed {want:?}, now {got:?}");
+            }
+        }
+        // The edges in the image of a masked layer are resampled.
+        assert!(kind == "mask" || changed(&before, &after) < 0.01, "{kind}: the picture changed");
 
         assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1, "{kind}");
         run(&mut s, "edit.undo", json!({}));

@@ -91,7 +91,7 @@ fn a_layer_flattens_the_art_in_its_sublayers() {
 /// layer that only reshapes its art does not count.
 #[test]
 fn a_layer_with_its_own_transparency_counts_as_one_object() {
-    for look in [json!({"opacity": 50}), json!({"blendMode": "multiply"})] {
+    for look in [json!({"opacity": 50}), json!({"blend": "Multiply"})] {
         let mut s = session();
         let layer = s.doc().unwrap().doc.layers[0].id.0;
         rect(&mut s, 10.0, 10.0, 40.0, 40.0, "#ff0000");
