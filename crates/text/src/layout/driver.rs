@@ -413,9 +413,8 @@ pub fn scaled(t: &TextObject, f: f64) -> TextObject {
     s
 }
 
-/// `t` with the runs a font its file carried draws ([`FontDb::file_faces`]) set in that font;
-/// `None` when none is.
-fn in_file_fonts(db: &FontDb, t: &TextObject) -> Option<(TextObject, Vec<Option<std::sync::Arc<crate::FontFace>>>)> {
+/// Applies embedded font faces to the runs that use them and keeps those faces alive.
+pub fn in_file_fonts(db: &FontDb, t: &TextObject) -> Option<(TextObject, Vec<Option<std::sync::Arc<crate::FontFace>>>)> {
     let faces = db.file_faces(t);
     if faces.is_empty() {
         return None;

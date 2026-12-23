@@ -91,6 +91,12 @@ pub struct Prefs {
     /// Radial, Grid and Mirror open Repeat Options after making a repeat. Cancel can undo
     /// a standalone make only while it is still the document's last edit.
     pub repeat_options_on_make: bool,
+    /// General › Repeat › Start New Repeaters From the Last Settings (off by default).
+    /// With this on, `object.repeater.make` starts from the last Repeater made, changed or
+    /// released in the session. Given `data` always takes precedence. Without `data`, saved
+    /// steps and calls from a running filter plug-in use defaults. Other calls use defaults
+    /// with this off. Call options apply over any starting settings.
+    pub repeater_last_settings: bool,
     /// General › Repeat › Preview in Radial and Mirror Repeat Options (off by default).
     /// Adds the Preview checkbox to Radial and Mirror Repeat Options.
     pub repeat_preview_radial_mirror: bool,
@@ -99,6 +105,8 @@ pub struct Prefs {
     /// General › Show Tool Cards: with tool tips on, a tool button's tool tip is a card with what the
     /// tool does and its keys, for tools that have a description.
     pub show_tool_cards: bool,
+    /// Help › Search Commands… also finds the settings inside panels, dialogs and Preferences pages.
+    pub search_finds_settings: bool,
     /// Other Script… warns before it runs a chosen script.
     pub show_external_script_warning: bool,
     /// General › Run Startup Scripts: the `.jsx` files of the Startup Scripts folder run when the
@@ -339,6 +347,8 @@ pub struct Prefs {
     pub allow_snapping: bool,
     /// Snap selection resizes to a size marked in the current document.
     pub snap_to_size_reference: bool,
+    /// With Smart Guides on, snap to the edges and centers of the shown user slices.
+    pub snap_to_slices: bool,
     pub smart_guide_color: String,
     pub alignment_guides: bool,
     pub object_highlighting: bool,
@@ -359,6 +369,10 @@ pub struct Prefs {
     pub rotation_angle_ticks: bool,
     pub rotation_level_guides: bool,
     pub snap_to_last_location: bool,
+    pub snap_active_artboard_only: bool,
+    pub snap_isolated_group_only: bool,
+    /// With Snap to Grid enabled, a plain arrow key moves artwork to the next gridline.
+    pub snap_keyboard_nudges_to_grid: bool,
     pub force_snap_to_grid: bool,
     /// Prefer nearby artwork and Smart Guide targets when grid snapping is enabled.
     pub prefer_snap_targets_over_grid: bool,
@@ -377,8 +391,19 @@ pub struct Prefs {
     /// Type › Options › Additional Fonts Folder: a folder (read with its subfolders) whose fonts
     /// are listed and used as if installed (#683); empty for none.
     pub fonts_folder: String,
+    /// Set once a caller confined to automation roots chose the folder in `fonts_folder`.
+    /// Not a preference a caller sets or sees: [`Session::apply_prefs`](crate::Session::apply_prefs)
+    /// keeps it with the folder.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fonts_folder_confined: Option<ConfinedFolder>,
     // Plug-ins & Scratch Disks
     pub plugins_folder: String,
+    /// `fonts_folder_confined` for `plugins_folder`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plugins_folder_confined: Option<ConfinedFolder>,
+    /// Look Inside ZIP Archives: Install Plug-in… also offers `.zip` files, and `plugin.install`
+    /// and `plugin.inspect` read the `.wasm` or `.vcplugin` plug-in an archive holds. Off by default.
+    pub plugin_zip_archives: bool,
     pub show_centerline_command: bool,
     /// Plug-in Instruction Budget: the instructions each object filter run gets, from
     /// `plugin.run`, a plug-in command and the app alike. Live effects, exporters and importers
@@ -402,6 +427,12 @@ pub struct Prefs {
     pub auto_collapse_icon_panels: bool,
     /// User Interface › Panels and Tools: open the Contextual Task Bar's Fill and Stroke palette at the chip.
     pub task_bar_paint_popover: bool,
+    /// User Interface › Panels and Tools › Hide Snapping Controls in the Status Bar (off by default): the status bar
+    /// leaves out its Smart Guides, Snap to Point and Snap to Grid buttons and its Snapping menu.
+    pub hide_status_bar_snapping: bool,
+    /// User Interface › Panels and Tools › Hide Snap Options in the Properties Panel (off by default): the Properties
+    /// panel leaves out the Snap Options section it shows with nothing selected.
+    pub hide_properties_snap_options: bool,
     /// User Interface › Panels and Tools › Open Swatch Color Groups as Folders (off by default): the Swatches panel
     /// and the Fill and Stroke Swatches popovers show each color group as a folder that a click or Enter opens, with
     /// Back to return. Off, every color group shows its folder row followed by its swatches, all groups at once.
@@ -474,6 +505,8 @@ pub struct Prefs {
     // File Handling
     pub background_save: bool,
     pub background_export: bool,
+    /// File Handling › Show Raster Options in Export As. Off by default.
+    pub export_as_raster_options: bool,
     /// File Handling › Export for Screens: Show Extended Options: the dialog also shows Export
     /// Preset with Save and Delete buttons, Folders (all five folder modes, in place of Create
     /// Sub-folders), Insert for the filename pattern's tokens, Start at, an Example of the first
@@ -713,6 +746,94 @@ pub struct Prefs {
     pub script_preferences: std::collections::BTreeMap<String, ScriptPreference>,
 }
 
+/// A folder preference's value chosen by a caller confined to automation roots, saved with the
+/// preferences: after a restart too, the app reads only what is inside the folder, not what links
+/// in it lead to elsewhere.
+///
+/// Once a preference has had such a value it keeps a record, which names the folder it is about. A
+/// saved record about another folder than the saved preference (two windows saved one each) shows
+/// that who chose the folder isn't known, and the folder is not read until it is set again.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ConfinedFolder {
+    /// The preference's value, trimmed.
+    folder: String,
+    /// Where the folder was when it was chosen, its links followed. Empty when that is not known.
+    real: String,
+    /// The folder was set without roots after a confined caller had set one: it isn't confined.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    lifted: bool,
+}
+
+impl ConfinedFolder {
+    /// `folder`, trimmed, as a confined caller chooses it; `real`: where the check of its roots
+    /// found it.
+    pub(crate) fn chosen(folder: &str, real: Option<&std::path::Path>) -> Self {
+        let real = real.and_then(|p| p.to_str()).unwrap_or_default();
+        Self { folder: folder.to_string(), real: real.to_string(), lifted: false }
+    }
+
+    /// `folder`, trimmed, set without roots in place of a folder a confined caller chose.
+    pub(crate) fn lifted(folder: &str) -> Self {
+        Self { folder: folder.to_string(), real: String::new(), lifted: true }
+    }
+
+    /// Whether this is about the preference value `folder`, trimmed.
+    pub(crate) fn is_for(&self, folder: &str) -> bool {
+        std::path::Path::new(&self.folder) == std::path::Path::new(folder)
+    }
+
+    /// The roots to read the folder with: they refuse the folder itself once a link leads it
+    /// elsewhere, and when where it was is not known. `None`: it isn't confined, or no folder is
+    /// set.
+    pub(crate) fn roots(&self) -> Option<std::sync::Arc<crate::file_access::AutomationRoots>> {
+        (!self.lifted && !self.folder.is_empty()).then(|| crate::file_access::AutomationRoots::reading(std::path::Path::new(&self.real)))
+    }
+
+    /// [`ConfinedFolder::roots`] when `folder` is this folder, however its path is written: with
+    /// `..` parts, through a link, or in other letter case where that names the same folder. A path
+    /// that can't be looked up may be this folder, so it gets the roots too.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn roots_for(&self, folder: &str) -> Option<std::sync::Arc<crate::file_access::AutomationRoots>> {
+        use crate::file_access::{resolve, same_folder};
+        let roots = self.roots()?;
+        let same = |given: std::path::PathBuf| {
+            same_folder(&given, std::path::Path::new(&self.real)) || resolve(&self.folder).is_ok_and(|now| same_folder(&given, &now))
+        };
+        let other = !self.is_for(folder) && resolve(folder).is_ok_and(|given| !same(given));
+        (!other).then_some(roots)
+    }
+
+    /// [`ConfinedFolder::roots_for`] for a caller confined to `here`, whose roots found `folder` at
+    /// `given`, its links followed. The saved folder is compared as text, then looked up only where
+    /// `here` allows it. When it can't be compared, the roots hold `given` alone: the folder may be
+    /// this one, so links in it lead nowhere else.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn roots_within(
+        &self,
+        folder: &str,
+        given: &std::path::Path,
+        here: &crate::file_access::AutomationRoots,
+    ) -> Option<std::sync::Arc<crate::file_access::AutomationRoots>> {
+        use crate::file_access::{Access, AutomationRoots, same_folder, same_path};
+        let roots = self.roots()?;
+        let real = std::path::Path::new(&self.real);
+        if self.is_for(folder) || same_path(given, real) {
+            return Some(roots);
+        }
+        let mut compared = true;
+        // A place that was not known when the folder was set has nothing to compare.
+        for saved in [real, std::path::Path::new(&self.folder)].into_iter().filter(|p| !p.as_os_str().is_empty()) {
+            match here.locate_saved(saved, Access::Read) {
+                Some(now) if same_folder(given, &now) => return Some(roots),
+                Some(_) => {}
+                None => compared = false,
+            }
+        }
+        (!compared).then(|| AutomationRoots::reading(given))
+    }
+}
+
 /// A value a script stored with `app.preferences`, with the type it was stored as. Two real
 /// values are equal when their bits are, so 0 and -0 differ.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -832,10 +953,12 @@ impl Default for Prefs {
             keep_ellipse_anchors_live: false,
             paintbrush_click_draws_dot: false,
             repeat_options_on_make: false,
+            repeater_last_settings: false,
             repeat_preview_radial_mirror: false,
             use_precise_cursors: false,
             show_tool_tips: true,
             show_tool_cards: false,
+            search_finds_settings: false,
             show_external_script_warning: true,
             run_startup_scripts: false,
             anti_aliased_artwork: true,
@@ -958,8 +1081,12 @@ impl Default for Prefs {
             rotation_angle_ticks: false,
             rotation_level_guides: false,
             snap_to_last_location: false,
+            snap_active_artboard_only: false,
+            snap_isolated_group_only: false,
+            snap_keyboard_nudges_to_grid: false,
             allow_snapping: true,
             snap_to_size_reference: false,
+            snap_to_slices: false,
             force_snap_to_grid: true,
             prefer_snap_targets_over_grid: false,
             snapping_tolerance: 4.0,
@@ -970,7 +1097,10 @@ impl Default for Prefs {
             hyphenation_language: s("en-US"),
             hyphenation_exceptions: String::new(),
             fonts_folder: String::new(),
+            fonts_folder_confined: None,
             plugins_folder: String::new(),
+            plugins_folder_confined: None,
+            plugin_zip_archives: false,
             show_centerline_command: false,
             plugin_instruction_budget: PluginBudget::Normal,
             scratch_primary: s("Startup"),
@@ -983,6 +1113,8 @@ impl Default for Prefs {
             show_artboard_shadows: true,
             auto_collapse_icon_panels: false,
             task_bar_paint_popover: false,
+            hide_status_bar_snapping: false,
+            hide_properties_snap_options: false,
             swatch_group_folders: false,
             tool_group_labels: false,
             tool_strips_in_row: false,
@@ -1009,6 +1141,7 @@ impl Default for Prefs {
             monitor_profile_display: true,
             background_save: true,
             background_export: true,
+            export_as_raster_options: false,
             export_for_screens_extended: false,
             export_selection_per_object: false,
             autosave_recovery: true,

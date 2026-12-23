@@ -34,28 +34,29 @@ struct EditChecks<U, V> {
     keep_peer_profiles: bool,
 }
 
-/// Restore each Global Edit peer's own stroke `profile` and `profile_start` from `before`
-/// when a geometry-dependent cut rewrote the selected path's profile.
+/// Restore each Global Edit peer's own stroke `profile`, `profile_start` and
+/// `brush_uses_width_profile` from `before` when a geometry-dependent cut rewrote the selected path's profile.
 fn restore_peer_profiles(before: &Document, doc: &mut Document, edited: &[NodeId]) {
     use vectorcraft_doc::AppearanceItem;
     for &id in edited {
         let (Some(orig), Some(node)) = (before.node(id), doc.node_mut(id)) else { continue };
-        let strokes: Vec<(Option<vectorcraft_doc::WidthProfile>, f64)> = orig
+        let strokes: Vec<(Option<vectorcraft_doc::WidthProfile>, f64, bool)> = orig
             .appearance
             .items
             .iter()
             .filter_map(|it| match it {
-                AppearanceItem::Stroke(st) => Some((st.profile.clone(), st.profile_start)),
+                AppearanceItem::Stroke(st) => Some((st.profile.clone(), st.profile_start, st.brush_uses_width_profile)),
                 _ => None,
             })
             .collect();
         let mut s_idx = 0;
         for it in &mut node.appearance.items {
             if let AppearanceItem::Stroke(st) = it
-                && let Some((profile, profile_start)) = strokes.get(s_idx)
+                && let Some((profile, profile_start, brush_uses_width_profile)) = strokes.get(s_idx)
             {
                 st.profile = profile.clone();
                 st.profile_start = *profile_start;
+                st.brush_uses_width_profile = *brush_uses_width_profile;
                 s_idx += 1;
             }
         }
@@ -809,7 +810,9 @@ impl Session {
         let mut placed_backdrops = HashSet::new();
         // Checks made without the document use its limit (an infinite canvas reaches further).
         let _limit = vectorcraft_doc::canvas::CoordLimit::set(before.coord_limit());
-        let edited = f(Arc::make_mut(&mut st.doc), &mut st.selection, &mut placed_backdrops);
+        let doc = Arc::make_mut(&mut st.doc);
+        doc.clear_checked_templates();
+        let edited = f(doc, &mut st.selection, &mut placed_backdrops);
         let result = edited.and_then(|v| {
             let doc = Arc::make_mut(&mut st.doc);
             // An edit that makes the canvas infinite is laid out with its limit; one that makes it
@@ -832,6 +835,8 @@ impl Session {
             let (resolved, refreshed_snap) =
                 refresh_after_edit(&before, &before_sel, &mut st.doc, &mut st.selection, st.inline_resolved.as_ref(), &placed_backdrops)?;
             snapped = refreshed_snap;
+            // Art made again above can leave a Template Repeater without the source the edit kept.
+            st.doc.recheck_template_sources()?;
             if st.doc.too_deep(Some(&before)) {
                 // Deeper trees overflow the stack of what walks them.
                 return Err(EngineError::Other(TOO_DEEP.into()));
@@ -842,6 +847,7 @@ impl Session {
                 || !objects_in_range(&st.doc, &held_ids)
                 || !objects_in_range(&st.doc, trimmed.unwrap_or_default())
                 || !unselected(&v).is_none_or(|id| objects_in_range(&st.doc, &[id]))
+                || st.doc.breaks_pattern_placement(&before)
             {
                 return Err(EngineError::Other("result would exceed the canvas (coordinates out of range)".into()));
             }
@@ -1546,6 +1552,7 @@ impl Session {
         let began = std::mem::replace(&mut it.doc, st.doc.clone());
         it.swatch_edits.clear();
         it.delivered_swatch_edits.clear();
+        it.repeater_last = None;
         it.suppress_subject = false;
         it.gradient_marks = gradient_marks;
         it.appearance_item_baseline = baseline_item;
@@ -1859,6 +1866,7 @@ impl Session {
             isolation_changes: st.isolation_changes,
             perspective_again: None,
             plane_placed: None,
+            repeater_last: None,
             copies: None,
             move_box: std::sync::OnceLock::new(),
             keep_on_switch: false,
@@ -1964,6 +1972,7 @@ impl Session {
             it.color_mode_paints = None;
             it.deferred_color_mode = None;
             it.plane_placed = None;
+            it.repeater_last = None;
             // The effect, row remaps and subject suppression belong to this preview, not the discarded one.
             it.effect = None;
             it.suppress_subject = false;
@@ -2222,6 +2231,7 @@ impl Session {
         let uid = st.uid;
         let perspective_again = it.perspective_again.take();
         let plane_placed = it.plane_placed;
+        let repeater_last = it.repeater_last.take();
         let copy = preview.0 == "object.transform" && preview.1.get("copy").and_then(Value::as_bool).unwrap_or(false);
         // Alt pressed or released during a move drag turns it into a copy or back: name it for
         // what it did in the end.
@@ -2275,6 +2285,9 @@ impl Session {
         let repeat_preview_transform = preview.0 == "object.transform" && transform.is_some();
         if transform.is_some() || perspective_again.is_some() {
             crate::history::TransformAgain::record(st, changed, transform, perspective_again);
+        }
+        if changed && repeater_last.is_some() {
+            self.repeater_last = repeater_last;
         }
         self.deliver_swatch_changes(uid, &swatch_edits, Delivery::Commit);
         let (doc, journal, grouped) = (self.active().map(|d| d.uid), self.journal.len(), self.undo_group_docs());

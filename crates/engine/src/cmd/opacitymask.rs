@@ -293,27 +293,32 @@ fn make(s: &mut Session, p: &Value) -> Result<Value> {
         art
     };
     drop(editable);
+    let taken: Vec<NodeId> = art.iter().copied().chain(mask_id).collect();
     let (id, layer) = s.edit("Make Opacity Mask", |d, sel| {
-        let mask_art = match mask_id {
-            Some(m) => (*d.remove(m)?).clone(),
-            None => mask_group(vec![]),
-        };
-        // Several objects are grouped so they share one mask.
-        let target = if let [one] = art {
-            *one
-        } else if separate(d, art) {
-            let gid = d.alloc_id();
-            d.wrap(art, |children| Node::group(gid, children))?
-        } else {
-            let last = art[art.len() - 1];
-            let (par, idx, _) = d.position(last).ok_or(EngineError::NoNode(last))?;
-            let gid = d.alloc_id();
-            d.insert(par, idx + 1, Node::group(gid, vec![]))?;
-            for id in art {
-                d.move_node(*id, Some(gid), usize::MAX)?;
-            }
-            gid
-        };
+        // The mask object leaves its place too, so it counts as a source a Template Repeater loses.
+        let (mask_art, target) = d.keep_template_sources(&taken, |d| -> Result<_> {
+            let mask_art = match mask_id {
+                Some(m) => (*d.remove(m)?).clone(),
+                None => mask_group(vec![]),
+            };
+            // Several objects are grouped so they share one mask.
+            let target = if let [one] = art {
+                *one
+            } else if separate(d, art) {
+                let gid = d.alloc_id();
+                d.wrap(art, |children| Node::group(gid, children))?
+            } else {
+                let last = art[art.len() - 1];
+                let (par, idx, _) = d.position(last).ok_or(EngineError::NoNode(last))?;
+                let gid = d.alloc_id();
+                d.insert(par, idx + 1, Node::group(gid, vec![]))?;
+                for id in art {
+                    d.move_node(*id, Some(gid), usize::MAX)?;
+                }
+                gid
+            };
+            Ok((mask_art, target))
+        })?;
         let n = d.node_mut(target).ok_or(EngineError::NoNode(target))?;
         if n.extras().mask.is_some() {
             return Err(EngineError::Other("the object already has an opacity mask".into()));

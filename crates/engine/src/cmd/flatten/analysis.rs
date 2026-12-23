@@ -1,3 +1,5 @@
+use vectorcraft_doc::placed_document::PlacedSwatchLinks;
+
 use super::apply::expand_transparent_tile_images;
 use super::options::FlattenOptions;
 use super::{
@@ -92,6 +94,16 @@ fn outline_bounds_in(doc: &Document, parent: &Node, child: NodeId, mut bounds: V
         translate_outline_bounds(&mut bounds, delta, copies);
     }
     bounds
+}
+
+/// Whether `n` has visible effects that do more than change colors or move the whole art, so that
+/// where one member of `n` is does not tell where it shows. The copies of a Transform count: a copy
+/// of a clipping path can show art that the original hides.
+fn effects_mix_members(n: &Node) -> bool {
+    let changes_reach = |e: &Effect| e.visible && !effects::is_adjustment(&e.id);
+    let moves = |e: &Effect| effects::transform_translation(e).is_some_and(|(_, copies)| copies == 0);
+    n.appearance.items.iter().any(|i| effects::draws_effects(n, i) && i.effects().iter().any(changes_reach))
+        || n.appearance.effects.iter().any(|e| changes_reach(e) && !moves(e))
 }
 
 fn translate_outline_bounds(bounds: &mut Vec<Rect>, delta: craft_geom::Vec2, copies: usize) {
@@ -412,10 +424,10 @@ impl Scratch {
                 place(&mut placed);
                 let enclosing = output.enclosing();
                 let output = OutlineOutput { enclosing: Some(&enclosing), ..output };
-                // Effects around the art can move any of it.
+                // Effects around the art, other than color changes and moves, can draw any of it anywhere they reach.
                 let mut outer = std::iter::successors(output.parent, |p| p.outer).map(|p| p.node).chain(enclosing.iter().map(|(n, _)| *n));
                 let mut found = BTreeSet::new();
-                if !outer.any(has_effects) {
+                if !outer.any(effects_mix_members) {
                     self.masks_in_output(&placed, Some(output), &mut vec![], &mut found);
                 } else if !output.misses(&self.doc, &placed) {
                     self.masks_in_output(&placed, None, &mut vec![], &mut found);
@@ -429,11 +441,11 @@ impl Scratch {
 
     /// Add to `found` where in the art the objects of `n` with an opacity mask that reach `output` are,
     /// all of them without `output`: `at` is where `n` is, as the index of a member at each level. A
-    /// live object or an object with effects can draw its members elsewhere, so they count wherever it
-    /// reaches.
+    /// live object or an object with effects ([`effects_mix_members`]) can draw its members elsewhere,
+    /// so they count wherever it reaches.
     fn masks_in_output(&self, n: &Node, output: Option<OutlineOutput<'_>>, at: &mut Vec<usize>, found: &mut BTreeSet<Vec<usize>>) {
         let output = match output {
-            Some(o) if vectorcraft_doc::live::is_live(n) || has_effects(n) => {
+            Some(o) if vectorcraft_doc::live::is_live(n) || effects_mix_members(n) => {
                 let mut any = false;
                 n.walk(&mut |c| any |= masked(c));
                 if !any || o.misses(&self.doc, n) {
@@ -743,65 +755,20 @@ impl Scratch {
             }
         }
         let prepare = self.prepared_placements.insert(p.key.clone());
-        let clashing: BTreeSet<&str> =
-            read.doc.swatches_iter().filter(|w| self.doc.swatch(&w.name).is_some_and(|ours| ours != *w)).map(|w| w.name.as_str()).collect();
-        let aliases: std::collections::BTreeMap<String, String> = if self.alias_swatches {
-            read.doc
-                .swatches_iter()
-                .filter(|w| self.doc.swatch(&w.name).is_none())
-                .map(|w| {
-                    let alias = format!("{prefix}swatch/{}", w.name);
-                    (w.name.clone(), alias)
-                })
-                .collect()
-        } else {
-            Default::default()
-        };
-        let alias_swatches = self.alias_swatches;
-        let defined: BTreeSet<&str> = if alias_swatches {
-            read.doc.swatches_iter().map(|w| w.name.as_str()).chain(std::iter::once(vectorcraft_color::swatch::REGISTRATION)).collect()
-        } else {
-            BTreeSet::new()
-        };
-        if alias_swatches || !clashing.is_empty() {
-            let mut relink = |_: &mut Color, link: &mut Option<String>, _: &mut f32| {
-                if link.as_ref().is_some_and(|k| clashing.contains(k.as_str()) || (alias_swatches && !defined.contains(k.as_str()))) {
-                    *link = None;
-                    true
-                } else if let Some(alias) = link.as_ref().and_then(|k| aliases.get(k)) {
-                    *link = Some(alias.clone());
-                    true
-                } else {
-                    false
-                }
-            };
+        let links = PlacedSwatchLinks::new(&read.doc, &p.key, &self.doc, self.alias_swatches, |w| self.doc.swatch(&w.name).map(|ours| ours == w));
+        if links.changes() {
+            let mut relink = |_: &mut Color, link: &mut Option<String>, _: &mut f32| links.relink(link);
             // Dependencies use this file's aliases and conflict policy too, never the mounted
             // table's definitions from an unrelated placement.
-            for source in read.doc.swatches_iter() {
-                if let Some(alias) = aliases.get(&source.name) {
-                    let mut swatch = source.clone();
-                    swatch.paint.map_links(&mut relink);
-                    self.placed_swatches.insert(alias.clone(), swatch);
-                }
-            }
+            self.placed_swatches.extend(links.private_swatches(&read.doc));
             // The placement's own opacity mask names the swatches of the document that holds it.
             let own_mask = g.extras_mut().mask.take();
             vectorcraft_doc::swatches::map_node_solid_paints(&mut g, &mut relink);
             g.extras_mut().mask = own_mask;
             if prepare {
-                // The symbols its art places are the document's under this prefix.
-                for s in self.doc.symbols.iter_mut().filter(|s| s.name.starts_with(&prefix)) {
-                    vectorcraft_doc::swatches::map_node_solid_paints(Arc::make_mut(&mut s.art), &mut relink);
-                }
-                // Pattern tiles belong to this file; nested placements check their own definitions.
-                for source in &read.doc.patterns {
-                    let name = format!("{prefix}{}", source.name);
-                    if let Some(p) = self.doc.patterns.iter_mut().find(|p| p.name == name) {
-                        for a in &mut p.art {
-                            vectorcraft_doc::swatches::map_node_solid_paints(Arc::make_mut(a), &mut relink);
-                        }
-                    }
-                }
+                // The symbols and pattern tiles its art uses are the document's under this prefix;
+                // nested placements check their own definitions.
+                vectorcraft_doc::placed_document::relink_resources(&mut self.doc, &prefix, &links);
             }
             for b in &mut self.brushes {
                 for a in b.art_mut() {
@@ -2861,6 +2828,74 @@ mod tests {
                         }
                     });
                     assert!(matches!(&left[..], [name] if name.ends_with("Many")), "only the mask off the page stays as it is in {what}: {left:?}");
+                }
+            }
+        }
+    }
+
+    /// A color adjustment leaves the placement's masks where they are and a Transform moves them, so
+    /// only the masks that the page shows count. A Drop Shadow, and a Transform with copies, can draw
+    /// any of them where it reaches.
+    #[test]
+    fn effects_on_or_around_a_placement_count_the_masks_the_page_can_show() {
+        use crate::tests_links::{Folder, place, session, write};
+        use serde_json::json;
+        use vectorcraft_doc::{OpacityMask, Symbol};
+
+        let dir = Folder::new("flatten-placed-mask-effects");
+        let mut source = Document::new(100.0, 100.0);
+        let masked = [("Many", 50, 58.0), ("Few", 1, 30.0)].map(|(name, squares, x)| {
+            let rect = Rect::new(x, 45.0, x + 12.0, 55.0);
+            let squares = (0..squares).map(|_| Arc::new(black_square(&mut source, rect))).collect();
+            let art = Node::group(source.alloc_id(), squares);
+            source.symbols.push(Symbol { name: name.into(), art: Arc::new(art), dynamic: false });
+            let mask = OpacityMask::new(instance(&mut source, name), true);
+            let mut square = black_square(&mut source, rect);
+            square.extras_mut().mask = Some(Box::new(OpacityMask { linked: false, ..mask }));
+            Arc::new(square)
+        });
+        let art = Node::group(source.alloc_id(), masked.to_vec());
+        source.insert(Some(source.layers[0].id), 0, art).unwrap();
+        let path = dir.file("masks.vectorcraft");
+        write(&path, &vectorcraft_format::save_file(&source));
+
+        // The placed page is centered on (200, 150), so the mask with 50 squares is on the right page.
+        let mut s = session();
+        let id = place(&mut s, &path);
+        let placed = s.doc().unwrap().doc.with_placed_art().into_owned();
+        let pages = [Rect::new(100.0, 50.0, 200.0, 250.0), Rect::new(200.0, 50.0, 300.0, 250.0)];
+        for (effect, params, refused) in [
+            ("adjust.temperatureTint", json!({"temperature": 100}), [false, true]),
+            ("distort.transform", json!({"moveH": -40}), [true, false]),
+            ("distort.transform", json!({"moveH": 5, "copies": 1}), [true, true]),
+            ("stylize.dropShadow", json!({"x": 2, "y": 2, "blur": 0}), [true, true]),
+        ] {
+            for around in [false, true] {
+                let effect = Effect { id: effect.into(), params: params.clone(), visible: true };
+                let mut d = placed.clone();
+                if around {
+                    let n = Arc::unwrap_or_clone(d.remove(id).unwrap());
+                    let mut group = Node::group(d.alloc_id(), vec![Arc::new(n)]);
+                    group.appearance.effects.push(effect.clone());
+                    d.insert(Some(d.layers[0].id), 0, group).unwrap();
+                } else {
+                    d.node_mut(id).unwrap().appearance.effects.push(effect.clone());
+                }
+                let n = d.node(id).unwrap().clone();
+                let mut sc = Scratch::new(d.clone(), Default::default());
+                let budget = sc.symbol_nodes_left;
+                sc.plain(&n);
+                let used = budget - sc.symbol_nodes_left;
+                assert!(used > 50 && !sc.live_refused, "{}: {used} objects", effect.id);
+
+                for (page, refused) in pages.iter().zip(refused) {
+                    let mut sc = Scratch::new(d.clone(), Default::default());
+                    // Room for all but the mask with 50 squares.
+                    sc.symbol_nodes_left = used - 40;
+
+                    sc.plain_in(&n, Some(OutlineOutput::new(std::slice::from_ref(page), &d, id)));
+
+                    assert_eq!(sc.live_refused, refused, "{} around the placement: {around}, page {page:?}", effect.id);
                 }
             }
         }
