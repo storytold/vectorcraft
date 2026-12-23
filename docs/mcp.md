@@ -14662,8 +14662,9 @@ Fit to Artwork Bounds and the crop of Export Selection and exported assets measu
 inner lobes, so a crop can have empty space where a lobe was left out. The crop of an export also holds the brush art
 of a brushed stroke, except in HP-GL, DXF and DWG. One measurement evaluates the brush art of up to 4,096 symbol
 instances, inline graphics, placed files, blends, envelopes and repeats. It estimates the brush art of the rest from
-their sources, so a brush with random variation can paint past the crop there. Fit to Artwork Bounds measures a
-brushed stroke by its width.
+the farthest their brushes can draw, so the crop can have empty space there. An envelope, a blend step nearer to the
+other key, or an effect that lengthens the paths of an instance can still draw past that estimate. Fit to Artwork
+Bounds measures a brushed stroke by its width.
 When Direct Selection includes both anchors and whole objects, the selection bounds combine the anchor positions
 with the bounds of the whole objects, measured according to this preference.
 
