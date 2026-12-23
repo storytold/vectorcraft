@@ -490,7 +490,7 @@ fn validate_solid_for(doc: Option<&Document>, n: &Node, id: &str, p: &Value, at:
     // With its shadow on, the shadow of the object's solids (or of the item's) must fit too.
     let (path, items) = match at.0.and_then(|i| Some((n.appearance.items.get(i)?, at.1.unwrap_or(usize::MAX)))) {
         Some((item, index)) => {
-            let path = geometry(&path, effects, &ctx);
+            let (path, ctx, _) = own_geometry(&path, effects, ctx);
             (geometry(&path, item.effects().get(..index).unwrap_or(item.effects()), &ctx.item(item)), vec![item.clone()])
         }
         None => (geometry(&path, before, &ctx), solid_paints(n)),
@@ -2898,6 +2898,16 @@ fn geometry(path: &PathData, fx: &[Effect], ctx: &GeomContext) -> PathData {
     apply_geometry_with(fx, path, path.bounds().unwrap_or(Rect::ZERO), ctx)
 }
 
+/// `path` with the object's own effects `fx` applied, the context of the effects on its fills and
+/// strokes after them ([`GeomContext::after`]), and `fx` with the Transform effects that did not
+/// run hidden ([`crate::Carry::hide_skipped`]).
+pub(crate) fn own_geometry<'a>(path: &PathData, fx: &[Effect], ctx: GeomContext<'a>) -> (PathData, GeomContext<'a>, Vec<Effect>) {
+    let (path, carry) = crate::apply_geometry_carrying(fx, path, path.bounds().unwrap_or(Rect::ZERO), &ctx);
+    let mut ran = fx.to_vec();
+    carry.hide_skipped(&mut ran);
+    (path, ctx.after(&carry), ran)
+}
+
 /// `n` drawn with its Extrude & Bevel, Inflate or Rotate effect: a group of shaded faces keeping
 /// the object's id and transparency, the source path untouched. `None` without such an effect.
 /// On a group or layer the effect builds a solid from each path, compound path and type in it,
@@ -2983,12 +2993,12 @@ pub(crate) fn solid_art_reporting(doc: Option<&Document>, n: &Node, build: Build
         // Later geometry effects act on the projected art as a whole.
         remaining = past_effect(&n.appearance.effects, index);
     } else {
-        let path = geometry(&path, &n.appearance.effects, &ctx);
-        remaining = crate::without_geometry(&n.appearance.effects);
+        let (path, ctx, ran) = own_geometry(&path, &n.appearance.effects, ctx);
+        remaining = crate::without_geometry(&ran);
         // The object's Transform effects, applied to the path above, transform the items' raster
         // effects too.
         let mut paints = paints;
-        crate::raster::follow_paints(&mut paints, &n.appearance.effects);
+        crate::raster::follow_paints(&mut paints, &ran);
         // Every item's shadow goes behind every item's art.
         let mut shadows = vec![];
         for (source, item) in sources.into_iter().zip(&paints) {
@@ -3373,7 +3383,8 @@ fn picked<'n>(n: &'n Node, item: Option<usize>, pick: &Pick<'_>) -> Option<(&'n 
             Some(k) => {
                 let it = n.appearance.items.get(k)?;
                 let (index, fx) = pick(it.effects())?;
-                let path = geometry(&geometry(&path, &n.appearance.effects, &ctx), it.effects().get(..index)?, &ctx.item(it));
+                let (path, ctx, _) = own_geometry(&path, &n.appearance.effects, ctx);
+                let path = geometry(&path, it.effects().get(..index)?, &ctx.item(it));
                 (fx, vec![Profile { path, rule, items: vec![it.clone()], opacity: 1.0, scopes: vec![] }])
             }
         }
@@ -3662,7 +3673,7 @@ fn meshes_within(doc: Option<&Document>, n: &Node, total: &mut usize, limit: usi
             let path = geometry(&path, n.appearance.effects.get(..index).unwrap_or_default(), &ctx);
             meshes_for(fx, &[Profile { path, rule, items: paints, opacity: 1.0, scopes: vec![] }], total, limit, false)?
         } else {
-            let path = geometry(&path, &n.appearance.effects, &ctx);
+            let (path, ctx, _) = own_geometry(&path, &n.appearance.effects, ctx);
             let mut out = vec![];
             for (source, item) in sources.into_iter().zip(&paints) {
                 if let Some((index, fx)) = solid(item.effects()) {

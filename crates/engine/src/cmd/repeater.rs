@@ -27,7 +27,9 @@ use vectorcraft_doc::repeater_shapes::RepeaterShapes;
 use vectorcraft_doc::repeater_template::{RepeaterTemplate, TemplateArea, template_name};
 use vectorcraft_doc::swatches::{node_paints, override_paints};
 use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind, PatternDef, RepeatKind, RepeatSpec, Shared};
-use vectorcraft_render::effects::{appearance_graphic_symbols, graphic_symbols, has_plugin_effect, is_geometry, pin_transforms, reshaped_clip_outline};
+use vectorcraft_render::effects::{
+    appearance_graphic_symbols, graphic_symbols, has_plugin_effect, is_geometry, pin_transforms, reshaped_clip_outline,
+};
 
 use super::textwrap::WrapRefreshBudget;
 

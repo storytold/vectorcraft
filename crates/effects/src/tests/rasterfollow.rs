@@ -1914,6 +1914,107 @@ fn only_transforms_that_ran_move_a_preceding_shadow() {
     assert!(turned.0.abs() < 1e-9 && (turned.1 + 10.0).abs() < 1e-9 && (turned.2 - 4.0).abs() < 1e-9, "{turned:?}");
 }
 
+/// A Transform effect left out past the budget does not move the reference point of the one after
+/// it: the shadow before both counts at its own offset, whether it is listed or stored on the
+/// Transform effects ([`crate::pin_transforms`]).
+#[test]
+fn a_skipped_transform_leaves_the_next_ones_reference_point() {
+    let circle = shapes::ellipse(Rect::new(0.0, 0.0, 100.0, 100.0));
+    let b = circle.bounds().unwrap();
+    let doubled_lines = Budget::of(&circle.transformed(Affine::scale(2.0))).lines;
+    let run = |effects: &[Effect], lines: usize| {
+        let budget = Budget { anchors: 1000, lines };
+        crate::geometry::apply_geometry_within(effects, &circle, b, &GeomContext::default(), budget).bounds().unwrap()
+    };
+    let mut n = path_node(43, circle.clone(), vec![shadow(10.0, 0.0, 0.0), doubled(), transform(json!({"reflectX": true}))]);
+    let listed = n.appearance.effects.clone();
+    crate::pin_transforms(&mut n);
+    let stored: Vec<Effect> = n.appearance.effects.iter().filter(|e| crate::is_geometry(&e.id)).cloned().collect();
+    assert_eq!((listed.len(), stored.len()), (3, 2));
+    for (what, effects) in [("listed", listed), ("stored", stored)] {
+        // Left out, the first leaves 0..100 and a shadow to 110: reflected about 55.
+        let left = run(&effects, doubled_lines - 1);
+        assert!(rects_near(&[left], &[Rect::new(10.0, 0.0, 110.0, 100.0)]), "{what}: {left:?}");
+        // Doubled about (55, 50), -55..145 and a shadow to 165: reflected about 55 again.
+        let both = run(&effects, doubled_lines);
+        assert!(rects_near(&[both], &[Rect::new(-35.0, -50.0, 165.0, 150.0)]), "{what}: {both:?}");
+    }
+}
+
+/// The same in each pass that applies the effects of an object, a fill, a group or a 3D effect's
+/// art: reflected left to right about the art and its shadow 10 pt to the right, the art moves 10
+/// pt to the right.
+#[test]
+fn a_skipped_transform_leaves_the_next_ones_reference_point_in_every_pass() {
+    let path = wavy(30_000);
+    let b = path.bounds().unwrap();
+    let moved = b + Vec2::new(10.0, 0.0);
+    let after = |t: Effect, last: Value| vec![shadow(10.0, 0.0, 0.0), t, transform(last)];
+    let fill = |effects: Vec<Effect>| {
+        let mut n = path_node(44, path.clone(), vec![]);
+        *n.appearance.items[0].effects_mut() = effects;
+        n
+    };
+    let first_patterns = |t: Effect| [vec![transform(json!({"patterns": true}))], after(t, json!({"reflectX": true}))].concat();
+    let large_patterns = transform(json!({"scaleH": 100000, "scaleV": 100000, "patterns": true}));
+    let member = || path_node(45, path.clone(), vec![]);
+    let reflected = || after(thousandfold(), json!({"reflectX": true}));
+    let copied = || after(thousandfold(), json!({"reflectX": true, "copies": 1}));
+    let reshaped = |n: Node| crate::reshape(None, &n, None).unwrap();
+    let pinned = |mut n: Node| {
+        crate::pin_transforms(&mut n);
+        n
+    };
+    let evaluated = |effects: Vec<Effect>| crate::evaluate_container(None, &group(46, vec![member()], effects)).unwrap();
+    let transforms_last = || vec![transform(json!({"scaleH": 100000, "scaleV": 100000, "patterns": true})), transform(json!({"reflectX": true}))];
+    // Its own Transform effect left out, the fill's measures the fill's shadow at its own distance.
+    let owned = {
+        let mut n = fill(vec![shadow(10.0, 0.0, 0.0), transform(json!({"reflectX": true}))]);
+        n.appearance.effects = vec![thousandfold()];
+        n
+    };
+    let as_drawn = {
+        let (effects, mut art) = (reflected(), group(46, vec![member()], vec![]));
+        let fx: Vec<&Effect> = effects.iter().filter(|e| crate::is_geometry(&e.id)).collect();
+        let drawn = art.clone();
+        crate::reshape::reshape_leaves_as(&mut art, drawn, &fx, &effects, None);
+        art
+    };
+    let cases = [
+        ("a path", baked(path_node(44, path.clone(), reflected())), vec![moved]),
+        ("a fill", baked(fill(reflected())), vec![moved]),
+        (
+            "a fill's last effect with Transform Patterns",
+            reshaped(fill(after(thousandfold(), json!({"reflectX": true, "patterns": true})))),
+            vec![moved],
+        ),
+        ("a fill's first effect with Transform Patterns", reshaped(fill(first_patterns(thousandfold()))), vec![moved]),
+        ("a fill's first two effects with Transform Patterns", reshaped(fill(first_patterns(large_patterns))), vec![moved]),
+        (
+            "a fill's left out effect with Transform Patterns before the last",
+            reshaped(fill([vec![shadow(10.0, 0.0, 0.0)], transforms_last()].concat())),
+            vec![moved],
+        ),
+        ("a fill's stored list", reshaped(pinned(fill([vec![shadow(10.0, 0.0, 0.0)], transforms_last()].concat()))), vec![moved]),
+        ("a fill of an object whose own effect is left out", baked(owned), vec![moved]),
+        ("a group", evaluated(reflected()), vec![moved]),
+        ("a 3D effect's art", as_drawn, vec![moved]),
+        // The copy is the lowest.
+        ("a path's copies", reshaped(path_node(44, path.clone(), copied())), vec![moved, b]),
+        ("a group's copies", evaluated(copied()), vec![moved, b]),
+        ("a path's copies, stored", reshaped(pinned(path_node(44, path.clone(), copied()))), vec![moved, b]),
+    ];
+    for (what, art, want) in cases {
+        let mut got = vec![];
+        art.walk(&mut |n| {
+            if matches!(n.kind, NodeKind::Path { .. }) {
+                got.extend(n.geometric_bounds());
+            }
+        });
+        assert!(rects_near(&got, &want), "{what}: {got:?}, not {want:?}");
+    }
+}
+
 /// A fill's own Transform effect left out past the budget, after a Transform effect of that fill
 /// that makes it a piece of its own (Transform Patterns), leaves the piece and the shadow before it
 /// as they were. One within the budget scales both.

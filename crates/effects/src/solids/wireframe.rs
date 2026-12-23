@@ -371,7 +371,7 @@ fn solid_face_paths(doc: Option<&Document>, n: &Node, strokes: WireStrokes) -> R
         let path = geometry(&path, n.appearance.effects.get(..index).unwrap_or_default(), &ctx);
         return with_shadow(index, fx, &[Profile { path, rule, items: paints, opacity: 1.0, scopes: vec![] }]);
     }
-    let path = geometry(&path, &n.appearance.effects, &ctx);
+    let (path, ctx, _) = super::own_geometry(&path, &n.appearance.effects, ctx);
     let mut out = vec![];
     for (source, item) in sources.into_iter().zip(&paints) {
         if let Some((index, fx)) = solid(item.effects()) {

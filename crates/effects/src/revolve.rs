@@ -282,7 +282,7 @@ pub(crate) fn validate_item_of(doc: Option<&Document>, n: &Node, id: &str, p: &V
         return Err(EMPTY.into());
     }
     let ctx = GeomContext::of(n);
-    let path = geometry(&path, &n.appearance.effects, &ctx);
+    let (path, ctx, _) = crate::solids::own_geometry(&path, &n.appearance.effects, ctx);
     let (mut copies, mut graphic_copies) = (0, 0);
     for (i, item) in n.appearance.items.iter().enumerate() {
         let effects = item.effects();
@@ -888,7 +888,7 @@ pub(crate) fn revolve_meshes(n: &Node, total: &mut usize, limit: usize) -> Resul
         keep(&mut out, &path, fx, item)?;
         return Ok(out);
     }
-    let path = geometry(&path, &n.appearance.effects, &ctx);
+    let (path, ctx, _) = crate::solids::own_geometry(&path, &n.appearance.effects, ctx);
     let mut out = vec![];
     for item in n.appearance.items.iter().filter(|i| crate::paints(i)) {
         if let Some(index) = item.effects().iter().position(|e| e.visible && is_revolve(&e.id))
@@ -1024,7 +1024,7 @@ pub(crate) fn revolve_face_paths(doc: Option<&Document>, n: &Node) -> Result<cra
         let shadow = if crate::solids::renders_wireframe(fx) { None } else { shadow_of(n.id, fx, &path, item, b, rule_options(fx, rule), None)? };
         return Ok((surface, shadow.into_iter().map(Arc::new).collect()));
     }
-    let path = geometry(&path, &n.appearance.effects, &ctx);
+    let (path, ctx, _) = crate::solids::own_geometry(&path, &n.appearance.effects, ctx);
     let mut out = vec![];
     for item in n.appearance.items.iter().filter(|i| crate::paints(i)) {
         if let Some(index) = item.effects().iter().position(|e| e.visible && is_revolve(&e.id))
@@ -1147,7 +1147,7 @@ pub(crate) fn art_reporting(doc: Option<&Document>, n: &Node, expand: bool, buil
     let ctx = GeomContext::of(n);
     let mut children = vec![];
     let mut copies = Copies::default();
-    let mut remaining = n.appearance.effects.clone();
+    let mut remaining;
     if let Some(index) = n.appearance.effects.iter().position(|e| e.visible && is_revolve(&e.id)) {
         let fx = n.appearance.effects.get(index)?;
         let path = geometry(&path, n.appearance.effects.get(..index)?, &ctx);
@@ -1179,14 +1179,14 @@ pub(crate) fn art_reporting(doc: Option<&Document>, n: &Node, expand: bool, buil
         remaining = past_effect(&n.appearance.effects, index);
         remaining.retain(|e| !is_revolve(&e.id));
     } else {
-        let path = geometry(&path, &n.appearance.effects, &ctx);
-        remaining = crate::without_geometry(&remaining);
+        let (path, ctx, ran) = crate::solids::own_geometry(&path, &n.appearance.effects, ctx);
+        remaining = crate::without_geometry(&ran);
         // The object's Transform effects, applied to the path above, transform the items' raster
         // effects too. Each copy keeps its item beside it, which plug-in effects are told they sit
         // on.
         let originals: Vec<&AppearanceItem> = n.appearance.items.iter().filter(|i| crate::paints(i)).collect();
         let mut items: Vec<AppearanceItem> = originals.iter().map(|i| (*i).clone()).collect();
-        crate::raster::follow_paints(&mut items, &n.appearance.effects);
+        crate::raster::follow_paints(&mut items, &ran);
         // Every item's shadow goes behind every item's art.
         let mut shadows = vec![];
         for (original, item) in originals.into_iter().zip(&items) {

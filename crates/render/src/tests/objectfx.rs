@@ -1402,6 +1402,33 @@ fn a_shadow_before_a_skipped_transform_reaches_as_far_as_it_is_drawn() {
     }
 }
 
+/// A group's drop shadow before a Transform effect of the group left out past the effect budget is
+/// drawn at its own offset, 40 pt to the right of the red square (10..30), and a Rasterize image is
+/// reflected about the art and its shadow as that Transform effect leaves them, 30 pt to the right.
+#[test]
+fn a_skipped_transform_moves_neither_a_groups_shadow_nor_a_rasterize_image() {
+    let shadow = |x: f64| fx("stylize.dropShadow", json!({"x": x, "y": 0, "blur": 0, "opacity": 100, "mode": "normal", "color": "#00ff00"}));
+    let big = || fx("distort.transform", json!({"scaleH": 100000, "scaleV": 100000}));
+    let mut path = shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0));
+    path.subpaths.extend(wavy().transformed(craft_geom::Affine::translate((0.0, 1000.0))).subpaths);
+    let red = Node::path(NodeId(1), path, Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0));
+    let mut group = Node::group(NodeId(2), vec![std::sync::Arc::new(red.clone())]);
+    group.appearance.effects = vec![shadow(40.0), big()];
+    let img = render(&doc_with(Document::new(100.0, 100.0), group));
+    assert_eq!(img.pixel(20, 20), [255, 0, 0, 255], "the square");
+    assert_eq!(img.pixel(60, 20), [0, 255, 0, 255], "its shadow");
+
+    let mut image = red;
+    let reflect = fx("distort.transform", json!({"reflectX": true}));
+    image.appearance.effects = vec![shadow(30.0), big(), fx("rasterize", json!({})), reflect];
+    let d = Document::new(100.0, 100.0);
+    let art = image.path_data().and_then(craft_geom::PathData::bounds).unwrap();
+    let (_, maps) = crate::fx::rasterize_stage(&d, &image).unwrap();
+    let [map] = maps.as_slice() else { panic!("{maps:?}") };
+    let b = map.transform_rect_bbox(art);
+    assert!((b.x0 - art.x0 - 30.0).abs() < 1e-6 && (b.x1 - art.x1 - 30.0).abs() < 1e-6, "{b:?} for {art:?}");
+}
+
 /// Each copy of a Transform effect draws the drop shadow listed before the effect under itself,
 /// scaled with it: the red square (10..30) and its copy scaled 200 % about the center of the square
 /// with its shadow and moved 60 pt down (-10..30 across, 60..100 down) each have a green shadow to

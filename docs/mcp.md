@@ -17316,8 +17316,10 @@ and form a basis with a finite inverse. Keep this key when reapplying parameters
 A Transform effect (`distort.transform`) scales, rotates and reflects about the `reference` point of a box: the bounds
 of the art, grown by what the visible raster effects listed before it in the same list paint past the art. Rasterize,
 SVG filters and Radial Blur do not grow it, and after a Transform effect that makes copies the earlier effects count at
-their own distances. A command that takes raster effects out of the list stores them, with the Transform effects between
-them, on the Transform effect as `_rasterEffects: [{id, params, visible}, …]`. The box then takes in what the stored
+their own distances. `effect.remove` and hiding a raster effect take it out of the box, so the art can move. Where export,
+Object › Expand Appearance or another command keeps what a raster effect paints and takes only the effect out of the list,
+it stores the effect, with the Transform effects between the two, on the Transform effect as
+`_rasterEffects: [{id, params, visible}, …]`, and the art keeps its place. The box then takes in what the stored
 effects paint in place of what the raster effects still listed paint. Keep this key when reapplying parameters returned
 by `effect.list`.
 

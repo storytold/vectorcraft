@@ -930,6 +930,63 @@ pub(crate) fn geometry_params(effects: &[Effect], e: &Effect, owner: Option<Affi
     p
 }
 
+/// Hide the Transform effect at `i` of `effects`, which moves the art once and which the geometry
+/// pass left out (its result past the budget): the raster effects before it do not follow it
+/// ([`followed`]), nor do those stored on the Transform effects after it ([`leave_out_of_stored`]).
+pub(crate) fn leave_out(effects: &mut [Effect], i: usize) {
+    leave_out_of_stored(effects, i);
+    if let Some(e) = effects.get_mut(i).filter(|e| e.id == "distort.transform") {
+        e.visible = false;
+    }
+}
+
+/// Hide the Transform effect at `i` of `effects`, which moves the art once and was left out, in the
+/// lists that the Transform effects after it store ([`RASTER_BEFORE`]). A stored list ends with the
+/// visible Transform effects listed before the one that stores it, so its place from the end tells
+/// it; when the list changed since, the last one stored that does the same to the art is taken.
+pub(crate) fn leave_out_of_stored(effects: &mut [Effect], i: usize) {
+    let transforms = |e: &Effect| e.visible && e.id == "distort.transform";
+    let Some(step) = effects.get(i).filter(|e| transforms(e)).and_then(transform_step) else { return };
+    // The visible Transform effects between it and the effect at hand.
+    let mut between = 0;
+    for e in effects.iter_mut().skip(i + 1) {
+        if let Some(mut stored) = stored_before(e) {
+            let same = |s: &Effect| transform_step(s) == Some(step);
+            let mut at: Vec<usize> = (0..stored.len()).rev().filter(|&k| stored.get(k).is_some_and(transforms)).collect();
+            if let Some(k) = at.get(between).copied() {
+                at.insert(0, k);
+            }
+            if let Some(k) = at.into_iter().find(|&k| stored.get(k).is_some_and(same))
+                && let Some(left) = stored.get_mut(k)
+            {
+                left.visible = false;
+                store_before(e, &stored);
+            }
+        }
+        between += usize::from(transforms(e));
+    }
+}
+
+/// [`geometry_params`] of the Transform effect at `t` of `effects`, which makes copies of the art
+/// that the effects before it made. `made` holds the raster effects that art carries
+/// ([`without_geometry`]): they followed only the Transform effects that ran, so the room is
+/// measured on them. Those that a Transform effect before `t` holds back count at their own distances.
+/// When `t` stores the effects that are still listed before it, those are measured the same way.
+pub(crate) fn copying_params(effects: &[Effect], t: usize, made: &[Effect]) -> Option<Value> {
+    let e = effects.get(t)?;
+    let before = effects.get(..t)?;
+    let listed = if has_stored(e) && stored_before(e) == counted_before(before) { without_stored(e) } else { e.clone() };
+    let held = before.iter().rposition(holds_back).map_or(0, |i| i + 1);
+    let (held, free) = before.split_at_checked(held)?;
+    let free: Vec<&Effect> = free.iter().filter(|e| !crate::is_geometry(&e.id)).collect();
+    let ran = made.len().checked_sub(free.len()).and_then(|at| made.get(at..));
+    let Some(ran) = ran.filter(|ran| ran.iter().zip(&free).all(|(a, b)| a.id == b.id)) else {
+        return Some(geometry_params(effects, e, None));
+    };
+    let list = [held, ran, &[listed]].concat();
+    list.last().map(|e| geometry_params(&list, e, None))
+}
+
 /// Store on each Transform effect of `n`, its own and those of its fills and strokes, the raster
 /// effects listed before it ([`RASTER_BEFORE`]), so that it keeps its reference point when they are
 /// then taken out of the list. A Transform effect that stores some already keeps them. Those stored

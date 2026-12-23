@@ -318,6 +318,7 @@ fn reshaped_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nod
                 if carry.moves(&m.appearance) {
                     carry.apply(&mut m.appearance);
                 }
+                carry.hide_skipped(&mut m.appearance.effects);
                 without_geometry_effects(&mut m);
                 Some(m)
             }
@@ -339,6 +340,7 @@ fn reshaped_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nod
             }
             (art.opacity, art.blend, art.isolate) = (n.opacity, n.blend, n.isolate);
             art.appearance.effects = n.appearance.effects.clone();
+            carry.hide_skipped(&mut art.appearance.effects);
             without_geometry_effects(&mut art);
             Some(art)
         }
@@ -1060,6 +1062,8 @@ fn prepare_container(doc: Option<&Document>, n: &Node) -> Option<PreparedContain
         if paint && carry.moves(&m.appearance) {
             carry.apply(&mut m.appearance);
         }
+        // Its raster effects follow only the Transform effects that ran.
+        carry.hide_skipped(&mut m.appearance.effects);
     }
     m.appearance.effects = crate::raster::without_geometry(&m.appearance.effects);
     m.appearance.effects.retain(|e| !is_pathfinder(&e.id));

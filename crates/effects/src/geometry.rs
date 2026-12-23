@@ -3,6 +3,7 @@ use super::{
     Appearance, AppearanceItem, BezPath, Effect, FillRule, Node, NodeKind, PathData, Rect, StrokeLayer, Value, WarpStyle, distort, stroke, stylize,
     util, warp,
 };
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use vectorcraft_doc::Document;
@@ -38,6 +39,9 @@ pub struct GeomContext<'a> {
     /// ([`vectorcraft_plugins::deferred`]). When `None`, it is the object `seed` names, `item` and
     /// the effect's index in the list being applied.
     pub stage: Option<vectorcraft_plugins::deferred::Stage>,
+    /// For the effects of a fill or stroke, what the object's own Transform effects that ran do to
+    /// its raster effects, once the pass left one of them out ([`Self::after`]). `None`: they all ran.
+    pub ran: Option<craft_geom::Affine>,
 }
 
 impl<'a> GeomContext<'a> {
@@ -54,7 +58,17 @@ impl<'a> GeomContext<'a> {
             _ => FillRule::NonZero,
         };
         let stroke = n.appearance.stroke().filter(|s| !s.paint.is_none() && s.width > 0.0);
-        Self { stroke, rule, seed: n.id.0, appearance: Some(&n.appearance), item: None, doc: None, stage: None }
+        Self { stroke, rule, seed: n.id.0, appearance: Some(&n.appearance), item: None, doc: None, stage: None, ran: None }
+    }
+
+    /// The context of the effects on the object's fills and strokes, once `carry`'s pass applied
+    /// the object's own: they measure their raster effects as the Transform effects that ran left
+    /// them ([`Carry::hide_skipped`]).
+    pub fn after(self, carry: &Carry) -> Self {
+        let Some(appearance) = self.appearance.filter(|_| carry.skipped()) else { return self };
+        let mut effects = appearance.effects.clone();
+        carry.hide_skipped(&mut effects);
+        Self { ran: Some(crate::raster::contents_step(&effects).unwrap_or(craft_geom::Affine::IDENTITY)), ..self }
     }
 
     /// The context of effect `e`, one of `list`: unless [`Self::stage`] is set, a live-effect
@@ -374,12 +388,11 @@ impl Carry {
 
     /// Hide each Transform effect of `effects`, the list the pass was given, that it left out (its
     /// result past the budget): the art stays where it was, so the raster effects listed before it
-    /// do not follow it ([`crate::raster::followed`]). Other effects stay as they are.
+    /// do not follow it ([`crate::raster::followed`]), and neither do those stored on the Transform
+    /// effects after it. Other effects stay as they are.
     pub fn hide_skipped(&self, effects: &mut [Effect]) {
         for &i in &self.1 {
-            if let Some(e) = effects.get_mut(i).filter(|e| e.id == "distort.transform") {
-                e.visible = false;
-            }
+            crate::raster::leave_out(effects, i);
         }
     }
 
@@ -499,11 +512,14 @@ pub(crate) fn chain(
     let visible_fx: Vec<&Effect> = effects.iter().filter(|e| e.visible && is_geometry(&e.id)).collect();
     let fx = optimize_geometry_effects(&visible_fx, style_safe);
     // What the object's own Transform effects do to the raster effects of the fill or stroke.
-    let owner = ctx.item.and(ctx.appearance).and_then(|a| crate::raster::contents_step(&a.effects));
+    let owner = ctx.item.and(ctx.appearance).and_then(|a| ctx.ran.or_else(|| crate::raster::contents_step(&a.effects)));
     let mut limit = None;
     let mut cur = path.clone();
     let mut b = bounds;
     let mut first = true;
+    // `effects` with the Transform effects left out so far hidden: a later one's reference point
+    // counts the raster effects as they are then drawn.
+    let mut ran = Cow::Borrowed(effects);
     for (at, e) in fx.into_iter().enumerate() {
         if !first {
             b = cur.bounds().unwrap_or(b);
@@ -512,7 +528,8 @@ pub(crate) fn chain(
         if cur.is_empty() {
             break;
         }
-        let p = crate::raster::geometry_params(effects, e, owner);
+        let index = effects.iter().position(|x| std::ptr::eq(x, e));
+        let p = crate::raster::geometry_params(&ran, index.and_then(|i| ran.get(i)).unwrap_or(e), owner);
         let limit = *limit.get_or_insert_with(|| budget.at_least(Budget::of(path)));
         let next = match (showing.as_mut(), vectorcraft_plugins::effect::plugin_id(&e.id)) {
             (Some((out, _)), Some(plugin)) => {
@@ -536,13 +553,15 @@ pub(crate) fn chain(
                 c.push(Carry::of(&e.id, &p, b, cur.bounds(), next.bounds(), ctx.seed));
             }
             cur = next;
-        } else if let Some(c) = carry.as_deref_mut()
-            && e.id == "distort.transform"
+        } else if e.id == "distort.transform"
             && !crate::raster::holds_back(e)
-            && let Some(i) = effects.iter().position(|x| std::ptr::eq(x, e))
+            && let Some(i) = index
         {
             // The raster effects before it stay as the art does.
-            c.skip(i);
+            crate::raster::leave_out(ran.to_mut(), i);
+            if let Some(c) = carry.as_deref_mut() {
+                c.skip(i);
+            }
         }
     }
     Some(cur)
