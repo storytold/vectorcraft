@@ -465,11 +465,11 @@ fn view_can_change(doc: &Document, art: &[Arc<Node>]) -> bool {
             }
             _ => false,
         };
+        let shows_art = |n: &Node| effects::has_revolve(n) || effects::has_solid(n) || effects::has_plugin_effect(n);
         if own
             || n.extras().colorize_clear_on_screen
-            || effects::has_revolve(n)
-            || effects::has_solid(n)
-            || effects::has_plugin_effect(n)
+            || shows_art(n)
+            || n.type_path_shape().is_some_and(|path| shows_art(&path))
             || n.appearance.items.iter().any(|item| matches!(item, AppearanceItem::Stroke(s) if s.brush.is_some()))
         {
             return true;

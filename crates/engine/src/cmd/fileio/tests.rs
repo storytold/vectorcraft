@@ -1160,13 +1160,28 @@ fn an_instance_of_template_art_alone_has_no_crop() {
             if clipped {
                 let region = craft_geom::shapes::rectangle(craft_geom::Rect::new(50.0, 30.0, 90.0, 70.0));
                 let path = Arc::new(Node::path(doc.alloc_id(), region, Appearance::default()));
-                let group = doc.alloc_id();
+                let (group, clip) = (doc.alloc_id(), path.id);
                 let members = Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap();
                 let instance = members.remove(0);
                 members.push(Arc::new(Node::new(group, NodeKind::Group { children: vec![path, instance], clip: true })));
+                // The clipping path itself has the box of its region, also when it is one of a group.
+                let box_of_clip = Some(craft_geom::Rect::new(50.0, 30.0, 90.0, 70.0));
+                assert_eq!(super::export::export_crop(&doc, &[clip]), box_of_clip, "{sublayer:?}: the clipping path");
+                assert_eq!(super::export::export_crop(&doc, &[clip, id]), box_of_clip, "{sublayer:?}: the clipping path and the instance");
+                let mut grouped = doc.clone();
+                let mask = grouped.alloc_id();
+                let first = grouped.node_mut(group).unwrap().children_mut().unwrap().first_mut().unwrap();
+                *first = Arc::new(Node::group(mask, vec![first.clone()]));
+                assert_eq!(super::export::export_crop(&grouped, &[clip]), box_of_clip, "{sublayer:?}: a path of the clipping group");
             }
             let what = format!("{sublayer:?}, with a fill: {dressed}, in a clipping group: {clipped}");
             assert_eq!(super::isolated(&doc, &[id], "Part").is_some(), exported, "{what}");
+
+            // The CSS of the whole document has a rule for the instance or its group only when it draws.
+            let mut s = session_of(&doc);
+            s.execute("shape.rectangle", &json!({"x": 5, "y": 5, "width": 10, "height": 10})).unwrap();
+            let css = s.execute("css.export", &json!({"scope": "all", "rasterize": true, "unnamed": true})).unwrap();
+            assert_eq!(css["rules"], 1 + usize::from(exported), "{what}: css.export");
         }
     }
 }
@@ -1230,17 +1245,25 @@ fn the_bleed_check_places_9_slice_art_by_the_box_with_the_template_art() {
 /// Type in a missing font on a template sublayer, which no page draws, gives no substitution warning.
 #[test]
 fn template_type_in_a_missing_font_gives_no_substitution_warning() {
-    use vectorcraft_doc::{CharStyle, Node, TextObject};
+    use vectorcraft_doc::{CharStyle, Node, RepeatKind, RepeatSpec, TextObject};
 
-    for look in ["none", "fill"] {
+    for look in ["none", "fill", "repeat"] {
         for (sublayer, warned) in [(Sublayer::Art, true), (Sublayer::Template, false)] {
             let (mut doc, layer, blue) = dressed_layer("fill", sublayer);
-            if look == "none" {
+            if look != "fill" {
                 doc.node_mut(layer).unwrap().appearance = Default::default();
             }
             let style = CharStyle { font_family: "No Such Font Family".into(), ..Default::default() };
             let text = TextObject::point(craft_geom::Point::new(40.0, 40.0), "x", style);
             *doc.node_mut(blue).unwrap() = Node::new(blue, NodeKind::Text(Box::new(text)));
+            if look == "repeat" {
+                // Its box places the copies of the square, so the repeat keeps the template layer.
+                let source = std::mem::take(doc.node_mut(layer).unwrap().children_mut().unwrap());
+                let center = craft_geom::Point::new(50.0, 40.0);
+                let kind = RepeatKind::Radial { instances: 3, radius: 20.0, center, reverse_overlap: false, start_angle: 0.0, end_angle: 360.0 };
+                let repeat = Node::new(doc.alloc_id(), NodeKind::Repeat(RepeatSpec { kind, source }));
+                doc.insert(Some(layer), 0, repeat).unwrap();
+            }
             let named = |warnings: &[String]| warnings.iter().any(|w| w.contains("No Such Font Family"));
             for (format, params) in [("png", json!({})), ("pdf", json!({"preserveEditing": false})), ("eps", json!({}))] {
                 let (_, warnings) = super::encode::encode_with_warnings(&doc, format, &params).unwrap();

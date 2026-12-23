@@ -13507,10 +13507,11 @@ layer by the art inside the clipping path's geometric bounds and by the fill and
 itself. It leaves out hidden objects, guides, objects at 0% opacity and paths with no fill or stroke. It does not
 measure objects with brushed strokes or an opacity mask, area type, type on a path, or groups that hold one of them.
 It leaves out template layers (those in groups and symbol art too), layers with an opacity mask, and layers that don't
-print unless `includeNonPrinting` is on. The export writes the art and the page boxes unchanged. A page of the
-art's bounds (`useArtboards: false`) does not warn. Export for Screens warns for a PDF row of an artboard, with or
-without Include Bleed. With Include Bleed the page's trim is the artboard and the bleed lies around it. It does not
-warn for a page of assets, layers or a selection. `.ai` saves do not warn. When OK in File ›
+print unless `includeNonPrinting` is on. A blend, envelope or repeat that also holds other art is measured with its
+template layers, because the boxes of all its objects place what it draws. The export writes the art and the page boxes
+unchanged. A page of the art's bounds (`useArtboards: false`) does not warn. Export for Screens warns for a PDF row of
+an artboard, with or without Include Bleed. With Include Bleed the page's trim is the artboard and the bleed lies
+around it. It does not warn for a page of assets, layers or a selection. `.ai` saves do not warn. When OK in File ›
 Document Setup raises the bleed on a side, the status bar counts the objects that stop short of the new bleed on the
 sides OK raised, on every artboard.
 
@@ -19044,7 +19045,9 @@ says when CSS can't describe the art exactly (`unsupported`: other shapes, image
 written as its box, or with `rasterize: true` as `background-image: url(<class>.png)`. `units` is `px` (1 px per
 point, as in SVG export), `pt`, `mm`, `cm` or `in`; `unnamed: false` leaves out unnamed objects (counted in
 `skipped`). `css.generate` does the same for the whole document, and `css.export {path?, scope?: selection|all}`
-writes the `.css` file with the PNGs of rasterized art next to it (no path: `data` and `images` as base64). A left-out
+writes the `.css` file with the PNGs of rasterized art next to it (no path: `data` and `images` as base64). Rasterized art
+that draws nothing, such as an instance of a symbol with only template art, is an error in a selection and gets no rule
+with `scope: "all"`. A left-out
 `scope` exports the selection; a `path` or `scope` given as anything but a string, `null` included, is an error, and
 nothing is written. `css.generate` and `css.export {scope: "all"}` do not use `ids` or `id`, but a malformed one is still
 an error. Its `warnings` add the PNGs' notes to the CSS's, each once (an image that couldn't be decoded,

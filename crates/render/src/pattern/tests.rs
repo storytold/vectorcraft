@@ -936,6 +936,55 @@ fn tiles_leave_out_the_templates_and_guides_the_frame_does() {
     }
 }
 
+/// The tiles of patterns whose art holds nothing that a view or an export leaves out are drawn once
+/// for all of them. A template layer in the art of a symbol that the inner pattern shows makes each
+/// view that leaves it out draw its own tiles, which are kept as well.
+#[test]
+fn a_tile_that_leaving_templates_out_does_not_change_serves_every_view() {
+    use vectorcraft_doc::{LayerColor, Symbol};
+    let doc = |template: bool| {
+        let mut d = doc_with_pattern(TileType::Grid);
+        let mut layer = Node::layer(NodeId(950), "Art", LayerColor::Preset(1));
+        if let NodeKind::Layer { template: is, children, .. } = &mut layer.kind {
+            *is = template;
+            children.append(&mut d.patterns[0].art);
+        }
+        d.symbols.push(Symbol { name: "Dot".into(), art: Arc::new(Node::group(NodeId(951), vec![Arc::new(layer)])), dynamic: false });
+        let shown = Node::new(NodeId(952), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: Affine::IDENTITY });
+        d.patterns[0].art = vec![Arc::new(shown)];
+        let checks = Appearance::basic(pattern_paint("Checks"), Paint::None, 0.0);
+        let cover = Node::path(NodeId(953), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), checks);
+        d.patterns.push(PatternDef::new("Outer", vec![Arc::new(cover)]));
+        let filled = d.layers[0].children().unwrap()[0].id;
+        d.node_mut(filled).unwrap().appearance = Appearance::basic(pattern_paint("Outer"), Paint::None, 0.0).into();
+        d
+    };
+    let screen = RenderOptions { background: Some([255; 4]), ..Default::default() };
+    let views = [
+        screen.clone(),
+        RenderOptions { skip_templates: true, ..screen.clone() },
+        RenderOptions { hide_templates: true, ..screen.clone() },
+        RenderOptions { hide_guides: true, ..screen },
+    ];
+    for template in [false, true] {
+        let (d, mut r) = (doc(template), Renderer::new());
+        let mut draws = || {
+            views.each_ref().map(|opts| {
+                let drawn = DRAWN.get();
+                let red = is_red(r.render(&d, 80, 80, Affine::scale(2.0), opts).pixel(5, 5));
+                (red, DRAWN.get() - drawn)
+            })
+        };
+        let first = draws();
+        let shown = first.map(|(red, _)| red);
+        assert_eq!(shown, if template { [true, false, false, true] } else { [true; 4] }, "template {template}");
+        let drawn = first.map(|(_, drawn)| drawn);
+        assert_eq!(drawn, if template { [2; 4] } else { [2, 0, 0, 0] }, "template {template}: the outer and the inner tile");
+        let again = draws();
+        assert_eq!(again, shown.map(|red| (red, 0)), "template {template}: every tile is kept");
+    }
+}
+
 /// A black-and-white colorized image (a 1-bit image mask) in a pattern's tile is drawn as the
 /// frame draws such images ([`RenderOptions::hard_image_masks`]): magnified, hard with the option
 /// on, smoothed with it off, as the import's page check draws it, the same as a plain RGBA image of

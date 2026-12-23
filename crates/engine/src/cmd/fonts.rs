@@ -510,8 +510,28 @@ pub(super) fn art_fonts(d: &Document, art: &[Node]) -> BTreeSet<UsedFont> {
     fonts_of(d, art, false)
 }
 
-/// [`art_fonts`]; `drawn`: only those the type is drawn in, not the fonts of runs drawn in a font
-/// their file carried ([`in_file_fonts`]).
+/// `n` and its subtree as [`vectorcraft_doc::swatches::walk_with_masks`] visits them, without the
+/// template layers in it. The clipping path of a clipping layer or group is visited whatever it is.
+fn walk_out_of_templates<'a>(n: &'a Node, f: &mut dyn FnMut(&'a Node)) {
+    if n.is_template() {
+        return;
+    }
+    f(n);
+    if let Some(mask) = n.extras().mask.as_deref() {
+        walk_out_of_templates(&mask.art, f);
+    }
+    let children = n.children().map_or(&[][..], |c| c.as_slice());
+    let (clip, members) = children.split_at(usize::from(n.clips() && !children.is_empty()));
+    for c in clip {
+        vectorcraft_doc::swatches::walk_with_masks(c, f);
+    }
+    for c in members {
+        walk_out_of_templates(c, f);
+    }
+}
+
+/// [`art_fonts`]; `drawn`: only those the type is drawn in on output, not the fonts of runs drawn in
+/// a font their file carried ([`in_file_fonts`]) or of type on template layers, which no output draws.
 fn fonts_of(d: &Document, art: &[Node], drawn: bool) -> BTreeSet<UsedFont> {
     let mut fonts = BTreeSet::new();
     let mut add = |n: &Node| {
@@ -522,7 +542,11 @@ fn fonts_of(d: &Document, art: &[Node], drawn: bool) -> BTreeSet<UsedFont> {
     };
     let patterns = d.patterns.iter().filter(|p| !pattern_being_edited(d, &p.name)).flat_map(|p| p.art.iter().map(|a| &**a));
     for n in d.layers.iter().map(|l| &**l).chain(d.symbols.iter().map(|s| &*s.art)).chain(patterns).chain(art) {
-        vectorcraft_doc::swatches::walk_with_masks(n, &mut add);
+        if drawn {
+            walk_out_of_templates(n, &mut add);
+        } else {
+            vectorcraft_doc::swatches::walk_with_masks(n, &mut add);
+        }
     }
     fonts
 }
@@ -1295,7 +1319,7 @@ fn drawn_runs(t: &vectorcraft_doc::TextObject, check_ruby: bool) -> (Vec<&TextRu
 /// font its file carried isn't substituted. The type of template layers, which exports leave out,
 /// doesn't count.
 pub(super) fn substitution_warning(d: &Document) -> Option<String> {
-    substitution_warning_of(fonts_of(&d.without_template_layers(), &[], true))
+    substitution_warning_of(fonts_of(d, &[], true))
 }
 
 /// The families and styles of the runs of `t` drawn in a font its file carried
