@@ -189,7 +189,8 @@ fn cleared_files_are_not_read() {
     panel.click("Clear");
     assert_eq!(shown(&panel), json!([]));
     panel.click("OK");
-    assert_eq!((kind(&panel.app()), steps(&panel)), (None, before));
+    assert_eq!(kind(&panel.app()), None);
+    assert_eq!(steps(&panel), before);
 
     open(&mut panel, id);
     choose(&mut panel, &picker, "Choose File…", &[&files.path("art.json")]);
@@ -207,7 +208,8 @@ fn cleared_files_are_not_read() {
     panel.frame();
     assert!(!panel.shows("art.json"));
     panel.click("OK");
-    assert_eq!((kind(&panel.app()), steps(&panel)), (None, before));
+    assert_eq!(kind(&panel.app()), None);
+    assert_eq!(steps(&panel), before);
     panel.app().run("plugin.remove", json!({"id": id})).unwrap();
 }
 
@@ -223,7 +225,8 @@ fn a_hidden_rows_files_are_not_read() {
     panel.click("Load");
     assert!(!panel.shows("Choose File…"));
     panel.click("OK");
-    assert_eq!((kind(&panel.app()), steps(&panel)), (None, before));
+    assert_eq!(kind(&panel.app()), None);
+    assert_eq!(steps(&panel), before);
     panel.app().run("plugin.remove", json!({"id": id})).unwrap();
 }
 
