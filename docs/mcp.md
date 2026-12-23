@@ -14932,7 +14932,8 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
 - `rearrangeArtboardsPreview` (General › Artboards › Preview in Rearrange All Artboards, off by default): on, the
   Rearrange All Artboards dialog (key `artboard.rearrange`) has a Preview checkbox, field `preview`, off when the dialog
   opens. While it is on, the artboards, and their art with `moveArtwork`, follow the fields on the canvas. Cancel or
-  turning it off puts them back without a history step, and OK keeps them as one undo step. Another document in front or
+  turning it off puts them back without a history step, and OK keeps them as one undo step, or records none when nothing
+  moved. Another document in front or
   File › Revert ends the preview. It starts again when the document the dialog opened on is in front; after a revert it
   does not, and OK asks for the dialog to be reopened. Rearrange for the selected artboards has no Preview checkbox. Off,
   the fields apply on OK only. The checkbox and the preference are VectorCraft's own.
