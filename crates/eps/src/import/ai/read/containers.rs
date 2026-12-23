@@ -122,33 +122,7 @@ impl<'a> Reader<'a> {
             ..
         } = f;
         if matches!(kind, Kind::Clip) {
-            // `Q` restores the colors, not the stroke settings, the transparency or the fill rule: the
-            // writer sets each only when the next object's differs from the last one written, wherever
-            // that was, so one set inside a clipping group stays after it (a glow set to Screen, then
-            // a clipping path set back to Normal: the type after the group has no `Xy` and is Normal;
-            // round joins, then a miter `j` in the group: the next outline has no `j` and miter joins).
-            // The fill rule stays too: PostScript keeps none in its graphics state, and `XR` is
-            // written only when it changes (an even-odd clipping path, then a ring with no `XR`:
-            // even-odd, not a disc). A color set for the clipping path stays as well: the page paints
-            // the next object with it. Whether one set for other art in the group does isn't known,
-            // as the files write the color again after those. One the clipping path of a nested group sets
-            // is taken to stay after the outer group too: no file shows it either way.
-            let kept = std::mem::replace(&mut self.gs, gs.clone());
-            self.gs.used_by_art();
-            let now = &mut self.gs;
-            (now.width, now.cap, now.join, now.miter, now.dash) = (kept.width, kept.cap, kept.join, kept.miter, kept.dash);
-            (now.opacity, now.blend, now.isolate) = (kept.opacity, kept.blend, kept.isolate);
-            (now.knockout, now.knockout_shape, now.rule) = (kept.knockout, kept.knockout_shape, kept.rule);
-            if kept.fill_for == SetFor::ClippingPath {
-                (now.fill, now.fill_for) = (kept.fill, kept.fill_for);
-            } else {
-                self.pending_unread_fill = pending_unread_fill;
-            }
-            if kept.stroke_for == SetFor::ClippingPath {
-                (now.stroke, now.stroke_for) = (kept.stroke, kept.stroke_for);
-            } else {
-                self.pending_unread_stroke = pending_unread_stroke;
-            }
+            self.restore_colors(&gs, pending_unread_fill, pending_unread_stroke);
         }
         // Wraparound text: every object in it other than type is a wrap object, before the text or
         // after it, with no offset (the format gives none) unless its dictionary gives its options.
@@ -272,6 +246,39 @@ impl<'a> Reader<'a> {
             self.add(p, opened_hidden || hidden)?;
         }
         Ok(())
+    }
+
+    /// The state after the end (`Q`) of a clipping group that `gs` was in force before, with whether that
+    /// fill and stroke were ones that weren't read.
+    ///
+    /// `Q` restores the colors, not the stroke settings, the transparency or the fill rule: the
+    /// writer sets each only when the next object's differs from the last one written, wherever
+    /// that was, so one set inside a clipping group stays after it (a glow set to Screen, then
+    /// a clipping path set back to Normal: the type after the group has no `Xy` and is Normal;
+    /// round joins, then a miter `j` in the group: the next outline has no `j` and miter joins).
+    /// The fill rule stays too: PostScript keeps none in its graphics state, and `XR` is
+    /// written only when it changes (an even-odd clipping path, then a ring with no `XR`:
+    /// even-odd, not a disc). A color set for the clipping path stays as well: the page paints
+    /// the next object with it. Whether one set for other art in the group does isn't known,
+    /// as the files write the color again after those. One the clipping path of a nested group sets
+    /// is taken to stay after the outer group too: no file shows it either way.
+    fn restore_colors(&mut self, gs: &GState, pending_unread_fill: bool, pending_unread_stroke: bool) {
+        let kept = std::mem::replace(&mut self.gs, gs.clone());
+        self.gs.used_by_art();
+        let now = &mut self.gs;
+        (now.width, now.cap, now.join, now.miter, now.dash) = (kept.width, kept.cap, kept.join, kept.miter, kept.dash);
+        (now.opacity, now.blend, now.isolate) = (kept.opacity, kept.blend, kept.isolate);
+        (now.knockout, now.knockout_shape, now.rule) = (kept.knockout, kept.knockout_shape, kept.rule);
+        if kept.fill_for == SetFor::ClippingPath {
+            (now.fill, now.fill_for) = (kept.fill, kept.fill_for);
+        } else {
+            self.pending_unread_fill = pending_unread_fill;
+        }
+        if kept.stroke_for == SetFor::ClippingPath {
+            (now.stroke, now.stroke_for) = (kept.stroke, kept.stroke_for);
+        } else {
+            self.pending_unread_stroke = pending_unread_stroke;
+        }
     }
 
     /// The text slot that is alone in `group`, a group of [`Reader::type_groups`], or in groups nested
