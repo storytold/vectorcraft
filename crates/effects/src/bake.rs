@@ -560,7 +560,7 @@ pub(crate) fn baking_clipping_path() -> bool {
 }
 
 /// `f` run with [`CLIPPING_PATH`] set to `clipping`.
-fn with_clipping_path<T>(clipping: bool, f: impl FnOnce() -> T) -> T {
+pub(crate) fn with_clipping_path<T>(clipping: bool, f: impl FnOnce() -> T) -> T {
     let around = CLIPPING_PATH.with(|c| c.replace(clipping));
     let out = f();
     CLIPPING_PATH.with(|c| c.set(around));
