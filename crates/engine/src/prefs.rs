@@ -100,6 +100,13 @@ pub struct Prefs {
     /// General › Repeat › Preview in Radial and Mirror Repeat Options (off by default).
     /// Adds the Preview checkbox to Radial and Mirror Repeat Options.
     pub repeat_preview_radial_mirror: bool,
+    /// General › Repeat › Resize Repeater Grids by Changing the Copy Count (off by default). On,
+    /// stretching a Repeater with Grid geometry and no template (with its bounding box, turned or
+    /// not, the Scale tool or the Transform panel's W and H) resizes only its boundary: the cells
+    /// keep their size and spacing, so more or fewer copies fit, and Fixed Tile Count fits the steps
+    /// to the new boundary ([`vectorcraft_doc::Scaling::repeater_extent`]). Off, the whole Repeater
+    /// scales, copies included.
+    pub repeater_resize_changes_count: bool,
     pub use_precise_cursors: bool,
     pub show_tool_tips: bool,
     /// General › Show Tool Cards: with tool tips on, a tool button's tool tip is a card with what the
@@ -314,6 +321,10 @@ pub struct Prefs {
     /// Type › Highlight Substituted Fonts: on screen, text drawn in a substitute for a missing
     /// font is highlighted, in every document (on by default).
     pub highlight_substituted_fonts: bool,
+    /// Type › Invert Colors Under Selected Text: text selected with a Type tool is highlighted by
+    /// inverting the colors under it instead of a tint, where the window's renderer can (off by
+    /// default).
+    pub invert_text_selection: bool,
     pub placeholder_text: bool,
     /// Type › Start Lists From Typed Markers: a list marker and a space typed at the start of a
     /// paragraph start a list (on by default). Off, they stay as typed text.
@@ -955,6 +966,7 @@ impl Default for Prefs {
             repeat_options_on_make: false,
             repeater_last_settings: false,
             repeat_preview_radial_mirror: false,
+            repeater_resize_changes_count: false,
             use_precise_cursors: false,
             show_tool_tips: true,
             show_tool_cards: false,
@@ -1045,6 +1057,7 @@ impl Default for Prefs {
             highlight_alternate_glyphs: false,
             show_character_alternates: true,
             highlight_substituted_fonts: true,
+            invert_text_selection: false,
             placeholder_text: true,
             typed_lists: true,
             units_general: s("points"),

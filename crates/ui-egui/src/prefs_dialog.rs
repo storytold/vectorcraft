@@ -538,15 +538,17 @@ pub(crate) fn set_field(app: &mut VectorcraftApp, key: &str, value: Value) -> Re
     set_fields(app, &[(key.to_string(), value)])
 }
 
-/// Checks every field before changing the window, including its navigation state.
+/// Checks every field before changing the window, including its navigation state. `invertTextSelection` also takes
+/// `"true"` and `"false"`, and cannot be turned on in a window that cannot invert colors.
 pub(crate) fn set_fields(app: &mut VectorcraftApp, fields: &[(String, Value)]) -> Result<(), String> {
     if fields.is_empty() {
         return Ok(());
     }
     let w = app.prefs.as_ref().ok_or("no dialog open")?;
     let mut draft = w.draft.clone();
-    let mut navigation = Vec::with_capacity(fields.len());
+    let mut checked = Vec::with_capacity(fields.len());
     for (key, value) in fields {
+        let mut parsed = None;
         let text = match key.as_str() {
             "__category" => {
                 let name = value.as_str().ok_or("`__category` takes text")?;
@@ -554,19 +556,27 @@ pub(crate) fn set_fields(app: &mut VectorcraftApp, fields: &[(String, Value)]) -
             }
             "__search" => Some(value.as_str().ok_or("`__search` takes text")?),
             _ => {
+                if key == "invertTextSelection" {
+                    let on = vectorcraft_engine::cmd::prefscmds::validate(key, value)?;
+                    if on == Value::Bool(true) && app.services.invert_triangles.is_none() {
+                        return Err(tl!("This window cannot invert the colors under selected text.").to_string());
+                    }
+                    parsed = Some(on);
+                }
+                let value = parsed.as_ref().unwrap_or(value);
                 PrefsWindow::validate_put(&draft, key, value)?;
                 draft.set(key, value);
                 None
             }
         };
-        navigation.push(text);
+        checked.push((text, parsed));
     }
     let w = app.prefs.as_mut().ok_or("no dialog open")?;
-    for ((key, value), text) in fields.iter().zip(navigation) {
+    for ((key, value), (text, parsed)) in fields.iter().zip(checked) {
         match (key.as_str(), text) {
             ("__category", Some(category)) => w.state.selected = category.to_string(),
             ("__search", Some(search)) => w.state.search = search.to_string(),
-            _ => w.put_validated(key, value),
+            _ => w.put_validated(key, parsed.as_ref().unwrap_or(value)),
         }
     }
     Ok(())
