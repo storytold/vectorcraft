@@ -16455,7 +16455,17 @@ of its art, as one clipped group. A PDF, `.ai` or `.ait` page read from `path` (
 `textAs: "outlines"`) is a placed document the same way, showing page `page` clipped to its `crop` box (or its
 art's bounds); with `link: false` it is placed as one clipped group. An EPS file, a PostScript file or a PostScript `.ai` read from `path` is a placed document
 too, showing the art `link: false` places (clipped to its bounding box, or its art's bounds with `crop: "bounding"`);
-with `link: false` or from `dataBase64` it is one group. `at` centres it, `rect` fits it, `replace`
+with `link: false` or from `dataBase64` it is one group. A placed document's art and symbols draw, on the canvas and in
+every output, without the template sublayers inside a layer, group, blend, envelope, repeat or Intertwine object with a
+fill, stroke or effect of its own; the art of an opacity mask is read on its own, also on a clipping path. The saved
+preview is the exception: the canvas can show it until the file is read again, and output draws it, with a warning, when
+the file can't be read; a preview saved by a version that drew these sublayers still shows them. Break Link
+(`links.embed`) and Object › Expand give an editable copy that keeps the sublayers. Both use the
+file's contents as the object was made from them, stored in the document or read earlier in the session, else read from
+the file again. When those can't be had, because the file is missing or changed since, `links.embed` returns no error:
+the object stays linked and its id is in `missing`, so check `missing`. Object › Expand returns an error. A native save with
+`version: 3` or older writes each placed document as a group of its art, sublayers included, or as an image of its saved
+preview when the file can't be read. `at` centres it, `rect` fits it, `replace`
 swaps the selected object (keeping its place and transform), `template` puts it on a new template layer.
 When placed editable art names a font family it does not define as a composite font, and the document defines a
 composite font of that name, the placed type names its font another way so it does not take that composite font's look.
