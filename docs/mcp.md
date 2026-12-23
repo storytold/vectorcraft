@@ -18542,9 +18542,10 @@ or in `options` (`file.formatOptions {format}` lists them with their values):
   theirs. An object with a new id can show another result of a Transform effect with Random on, which its id seeds. A
   connector or dimension in the art that is linked to an object of its file outside the art is unlinked. Opening a file
   in which objects have the same id, or no id, does the same: one object keeps the id, the document's own before one in
-  placed art, and the others and those without an id get new ones. A connector or dimension in the layers stays linked
-  to the first object in the layers that had the id. Such art saved by an earlier version is unlinked from objects
-  outside it.
+  placed art, and the others and those without an id get new ones. A connector or dimension of the document in the
+  layers stays linked to the first of the document's own objects there that had the id, also when placed art with that
+  id comes before it. One in placed art stays linked to the object of that art. Placed art saved by an earlier version
+  is unlinked from objects outside it.
 - `embedProfiles` (default true) carries the ICC profiles the document is tagged with that were loaded from files;
   opening the file installs them where they are missing (a warning names one that can't be used).
 - `pdfCompatible`: native files (default true) also carry a PDF of every artboard (`pdf` in the file). This makes saves

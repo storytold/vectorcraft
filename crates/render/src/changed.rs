@@ -156,9 +156,11 @@ fn changed_with(old: &Document, new: &Document, renderer: Option<&mut crate::Ren
 }
 
 /// The pixels of a `w`×`h` render through `view` that drawing `area` again covers, as x0, y0, x1,
-/// y1: its box in the view, grown by a pixel for the anti-aliased edges. None when it covers none.
+/// y1: its box in the view, grown by two pixels: for the anti-aliased edges, and for the pieces of a
+/// mesh-warped image, which are drawn up to 2^(1/4) pixels wider along both axes of the page
+/// (`Renderer::widened_piece`). None when it covers none.
 pub fn view_pixels(area: Rect, view: Affine, w: u32, h: u32) -> Option<[u32; 4]> {
-    let r = view.transform_rect_bbox(area).inflate(1.0, 1.0);
+    let r = view.transform_rect_bbox(area).inflate(2.0, 2.0);
     if ![r.x0, r.y0, r.x1, r.y1].iter().all(|c| c.is_finite()) {
         return None;
     }
