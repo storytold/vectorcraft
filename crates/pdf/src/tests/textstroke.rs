@@ -190,10 +190,20 @@ fn imported_stroked_type_keeps_the_files_dash_pattern() {
         ("[0 0] 0 d", None),
         ("[-4 2] 0 d", None),
         ("[4 2] 10000000000000000000000000000000000000000 d", None),
-        // Kept within the range a character's stroke takes: a phase as where it falls in the
-        // pattern, a dash as long as the largest one.
+        // Kept within the range a character's stroke takes. A phase beyond it is the equal one
+        // nearest 0, in an odd pattern (dashes and gaps swap on each repeat) as well.
         ("[4 2] 6000003 d", Some((vec![4000, 2000], 3000))),
+        ("[3] 6000004 d", Some((vec![3000], -2000))),
+        ("[3000000 3000000] 5000000 d", Some((vec![3_000_000_000, 3_000_000_000], -1_000_000_000))),
+        ("[3000000 3000000] -5000000 d", Some((vec![3_000_000_000, 3_000_000_000], 1_000_000_000))),
+        // A longer dash is cut, and the stroke starts as far from its end as in the file: 5000000
+        // is more than the cut dash holds, 2000010 and 1 are not.
         ("[6000000 2] 0 d", Some((vec![4_000_000_000, 2000], 0))),
+        ("[10000000 1000] 5000000 d", Some((vec![4_000_000_000, 1_000_000], 0))),
+        ("[6000000 1000] 3999990 d", Some((vec![4_000_000_000, 1_000_000], 1_999_990_000))),
+        ("[6000000 2] 5999999 d", Some((vec![4_000_000_000, 2000], -3000))),
+        // No equal phase is within the range.
+        ("[4000000 4000000 4000000 4000000] 8000000 d", None),
     ];
     for (settings, want) in cases {
         for mode in ["1", "2", "5", "6"] {
@@ -216,6 +226,31 @@ fn imported_stroked_type_keeps_the_files_dash_pattern() {
         ("NN".to_string(), None, None),
     ];
     assert_eq!(stretches(content), want, "{content}");
+}
+
+/// A path's dashes and phase are kept within the range a character's stroke takes, as those of
+/// type are; a phase too large to read as a finite number strokes it solid.
+#[test]
+fn imported_paths_keep_dashes_and_phase_in_range() {
+    use vectorcraft_testkit::pdf::{PdfPage, pdf};
+    let cases = [
+        ("[4 2] 1 d", Some((vec![4.0, 2.0], 1.0))),
+        // 1000000 from the end of the dash, which is 3000000 into the cut one.
+        ("[6000000 2] 5000000 d", Some((vec![4_000_000.0, 2.0], -1_000_002.0))),
+        ("[4 2] 10000000000000000000000000000000000000000 d", None),
+    ];
+    for (settings, want) in cases {
+        let content = format!("0 0 0 RG 2 w {settings} 20 100 m 280 100 l S");
+        let bytes = pdf(&[PdfPage::new(300.0, 200.0, content.as_str())], None);
+        let mut dashes = vec![];
+        import(&bytes).unwrap().walk(|n| {
+            dashes.extend(n.appearance.items.iter().filter_map(|i| {
+                let AppearanceItem::Stroke(s) = i else { return None };
+                Some(s.dash.as_ref().map(|d| (d.pattern.clone(), d.offset)))
+            }));
+        });
+        assert_eq!(dashes, [want], "{content}");
+    }
 }
 
 /// Text imported as outlines gathers the glyphs drawn alike in one path: glyphs stroked with

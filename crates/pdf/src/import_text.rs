@@ -755,9 +755,10 @@ impl TextLine {
         Some(bp)
     }
 
-    /// A stroke (`stroke`: paint, width, cap, join and miter limit) over glyph `text` drawn at
-    /// `at` in `font` at `opacity`, which `overprint`s or not, after the glyph was filled (fill
-    /// and stroke rendering): that glyph is stroked. `false`: no glyph on the line was filled so.
+    /// A stroke (`stroke`: paint, width, cap, join, miter limit and dashes) over glyph `text`
+    /// drawn at `at` in `font` at `opacity`, which `overprint`s or not, after the glyph was filled
+    /// (fill and stroke rendering): that glyph is stroked. `false`: no glyph on the line was
+    /// filled so.
     ///
     /// The reader fills all the glyphs a text-showing operator (`Tj`, `TJ`, `'`, `"`) draws
     /// before it strokes them (#8015), or fills and strokes glyph by glyph: either way each

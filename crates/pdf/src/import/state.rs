@@ -319,20 +319,46 @@ pub(super) fn stroke_layer(paint: Paint, opacity: f32, p: &StrokeProps, scale: f
     };
     st.miter_limit = p.miter_limit as f64;
     // (Every stroke keeps its own copy: a dash array has a few entries, and one with thousands is cut.)
-    let mut dash = Dash {
-        pattern: p.dash_array.iter().take(MAX_DASH_ENTRIES).map(|v| (*v as f64 * scale).min(MAX_COORD)).collect(),
+    let dash = Dash {
+        pattern: p.dash_array.iter().take(MAX_DASH_ENTRIES).map(|v| *v as f64 * scale).collect(),
         offset: p.dash_offset as f64 * scale,
         align_corners: false,
     };
-    // A phase beyond [`MAX_COORD`] is its remainder after whole repeats of the pattern: twice its
-    // length, as an odd one repeats with dashes and gaps swapped.
-    if dash.offset.abs() > MAX_COORD {
-        dash.offset = dash.offset.rem_euclid(2.0 * dash.pattern.iter().sum::<f64>());
-    }
     // An invalid dash array (a negative value, or all zeros) strokes solid, and so does a phase
     // too large for the reader's numbers: a document can't save an infinite one.
-    st.dash = (dash.offset.is_finite() && dash.is_dashed()).then_some(dash);
+    st.dash = (dash.offset.is_finite() && dash.is_dashed()).then_some(dash).and_then(dash_in_range);
     st
+}
+
+/// `dash` (a valid one) with its dashes, gaps and phase within [`MAX_COORD`], the most a
+/// character's stroke takes (a path's stroke can be given to type, too). A longer dash or gap is
+/// cut to it, and the stroke starts as far from the end of the same dash or gap as in the file, at
+/// most the cut length. A phase beyond the range becomes the equal one nearest 0. `None`, a solid
+/// stroke, when that one is beyond the range too, which takes a pattern longer than twice
+/// [`MAX_COORD`].
+fn dash_in_range(dash: Dash) -> Option<Dash> {
+    let in_range = |v: &f64| v.abs() <= MAX_COORD;
+    if in_range(&dash.offset) && dash.pattern.iter().all(in_range) {
+        return Some(dash);
+    }
+    // An odd number of entries repeats with dashes and gaps swapped.
+    let period = |pattern: &[f64]| pattern.iter().sum::<f64>() * if pattern.len().is_multiple_of(2) { 1.0 } else { 2.0 };
+    let pattern: Vec<f64> = dash.pattern.iter().map(|v| v.min(MAX_COORD)).collect();
+    let mut rest = dash.offset.rem_euclid(period(&dash.pattern));
+    let mut offset = 0.0;
+    for (full, cut) in dash.pattern.iter().zip(&pattern).cycle().take(2 * pattern.len()) {
+        if rest < *full {
+            offset += (cut - (full - rest)).max(0.0);
+            break;
+        }
+        rest -= full;
+        offset += cut;
+    }
+    let period = period(&pattern);
+    if offset > period / 2.0 {
+        offset -= period;
+    }
+    in_range(&offset).then_some(Dash { pattern, offset, ..dash })
 }
 
 /// The stroke `p` draws type with in `paint` at `scale`: width, cap, join, miter limit and dashes
