@@ -10986,7 +10986,8 @@ different padding colors and spread gradients whose runs or stops exceed the out
 A region whose composited colors do not change along the gradient becomes a flat color.
 A region and the image extend up to 1 pt under the opaque regions painted over them, which covers the pixels along
 the edges they share in viewers that antialias. A region stops 0.25 pt inside the outer edge of those over it, and the
-image stops one of its pixels inside when that is more.
+image stops one of its pixels inside when that is more. Where two objects meet inside a pixel of the image, on an
+edge it shares with an opaque region, the pixel holds none of the paper that antialiasing each of them leaves.
 Where nothing is extended, such a viewer can still draw a light line along a shared edge. Nothing is extended under
 regions that overprint or keep alpha, into that margin, or from one line of type under another. With
 `clipComplexRegions: false`, the image is extended only when no path painted over it overprints or keeps alpha. An
