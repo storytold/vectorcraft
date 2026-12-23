@@ -101,6 +101,16 @@ fn uncompressed(d: &Document) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
+/// A font with Hebrew letters: Noto Sans Hebrew where craft-fonts is built in, or an installed one.
+/// `None` where there is none, and an error where craft-fonts is required.
+fn hebrew_face() -> Option<Arc<vectorcraft_text::FontFace>> {
+    let db = vectorcraft_text::FontDb::global();
+    let families = ["Arial", "Noto Sans Hebrew", "DejaVu Sans", "Liberation Sans"];
+    let face = families.into_iter().filter_map(|f| db.face(f, "Regular")).find(|f| f.covers('ש'));
+    assert!(face.is_some() || std::env::var("CRAFT_FONTS_REQUIRED").as_deref() != Ok("1"), "Noto Sans Hebrew is required");
+    face
+}
+
 fn page_count(bytes: &[u8]) -> usize {
     craft::pdf::syntax::Pdf::new(bytes.to_vec()).expect("parse").pages().len()
 }
@@ -307,9 +317,15 @@ fn an_instance_whose_brush_art_reaches_the_page_is_written() {
 #[test]
 fn an_instance_whose_character_strokes_reach_the_page_is_written() {
     // Type with 2 pt character strokes, scaled 10 times by its instance: the strokes draw 10 pt
-    // past the glyphs. The type's box ends 6 pt left of the page.
+    // past the glyphs. Their joins are round, as a miter could draw farther. The type's box ends
+    // 6 pt left of the page.
     let mut d = doc(200.0, 100.0);
-    let style = vectorcraft_doc::CharStyle { stroke: Paint::solid(Color::BLACK), stroke_width: 2.0, ..Default::default() };
+    let style = vectorcraft_doc::CharStyle {
+        stroke: Paint::solid(Color::BLACK),
+        stroke_width: 2.0,
+        stroke_join: vectorcraft_doc::LineJoin::Round,
+        ..Default::default()
+    };
     let text = Node::new(NodeId(0), NodeKind::Text(Box::new(vectorcraft_doc::TextObject::point(Point::ZERO, "I", style))));
     d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Type".into(), art: Arc::new(text) });
     let right = d.symbol_boxes().art_bounds("Type").unwrap().x1;
