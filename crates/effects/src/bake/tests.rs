@@ -2014,7 +2014,17 @@ fn a_writer_finds_distorted_repeaters_in_the_tiles_and_masks_that_an_envelope_be
         assert!(!found(&symbols, &grid(masked.clone())), "in an opacity mask of the copies, {what}");
         assert_eq!(found(&symbols, &envelope(masked.clone(), false)), linked && !disabled, "in an opacity mask that bends, {what}");
         let unmasked = WrittenArt { masks: false, ..Default::default() };
-        assert!(!holds_distorted_repeater(&symbols, &envelope(masked, false), unmasked), "in a mask that is left out, {what}");
+        assert!(!holds_distorted_repeater(&symbols, &envelope(masked.clone(), false), unmasked), "in a mask that is left out, {what}");
+        // An envelope around a graph bends the unlinked masks of its copies of designs too.
+        for design in [false, true] {
+            masked.extras_mut().graph_design_art = design;
+            let mut graph = Node::group(NodeId(870), vec![Arc::new(masked.clone())]);
+            assert_eq!(found(&symbols, &envelope(graph.clone(), false)), linked && !disabled, "in a plain group, {what}");
+            graph.extras_mut().graph = Some(Default::default());
+            let bends = (linked || design) && !disabled;
+            assert_eq!(found(&symbols, &envelope(graph.clone(), false)), bends, "in a graph, design: {design}, {what}");
+            assert!(!found(&symbols, &grid(graph)), "in the copies of a graph, design: {design}, {what}");
+        }
     }
 }
 
