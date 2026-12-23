@@ -23072,7 +23072,8 @@ the group, and `object.expand` expands them, except those that Expand Appearance
 group. Both fail and change nothing when an envelope with `distortAppearance` on needs the outline of a stroke
 that is too complex to outline, or when a geometry effect that the distorted content replaces can't be applied in full.
 A placed document inside the envelope becomes its file's art. When the file cannot be read, `object.envelope.expand`
-gives its preview, and `object.expand` fails and changes nothing. A file placed inside the placed one becomes its art
+gives its saved preview, or no art when there is no readable one, and `object.expand` fails and changes nothing. A file
+placed inside the placed one becomes its art
 too. When that file cannot be read, both commands give its saved preview if there is a readable one, but `object.expand`
 can fail instead, changing nothing, when it also expands symbol instances. The images, symbols, patterns, swatches,
 brushes, graph designs and composite fonts that the art uses join the document. Where the document has a different
