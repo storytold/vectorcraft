@@ -10,7 +10,9 @@ use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
 use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, Node, NodeId, NodeKind, OpacityMask};
 
-use crate::{bake_document, evaluate_container, expand_live_deep, member_shapes, project_leaves, project_leaves_reserving, reshape, shape_art};
+use crate::{
+    bake_document, evaluate_container, expand_live_deep, member_leaves, member_shapes, project_leaves, project_leaves_reserving, reshape, shape_art,
+};
 
 fn fx(id: &str, params: Value) -> Effect {
     Effect { id: id.into(), params, visible: true }
@@ -112,6 +114,18 @@ fn an_envelope_gives_other_shapes_its_paths_without_stroke_outlines() {
     assert_eq!(member_shapes(None, &group).len(), 1);
     let strokes: Vec<bool> = painted(&shape_art(None, &envelope, None).unwrap()).into_iter().map(|(_, stroke)| stroke).collect();
     assert_eq!(strokes, [false, true], "the path keeps its fill and its stroke");
+}
+
+/// So does one in the art of a symbol instance that takes part in a compound shape or a Pathfinder
+/// operation.
+#[test]
+fn an_envelope_in_a_symbol_gives_other_shapes_its_path_without_a_stroke_outline() {
+    let art = Node::group(NodeId(107), vec![Arc::new(squeezed(stroked(), bending()))]);
+    let instance = Node::new(NodeId(108), NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::IDENTITY });
+    let hook = |n: &Node| matches!(n.kind, NodeKind::SymbolInstance { .. }).then(|| art.clone());
+    let leaves = member_leaves(None, &instance, Some(&hook));
+    let strokes: Vec<bool> = leaves.iter().flat_map(painted).map(|(_, stroke)| stroke).collect();
+    assert_eq!((leaves.len(), strokes), (1, vec![false, true]), "one path, which keeps its fill and its stroke");
 }
 
 /// So does one in a group that takes the shapes of its members, when an effect is on that group or
