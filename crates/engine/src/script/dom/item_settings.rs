@@ -27,7 +27,8 @@
 //!   with that value.
 //! - A changed `artworkKnockout`, `pixelAligned`, `wrapped`, `wrapInside` or `wrapOffset` throws
 //!   `Cannot edit` for an object in a hidden or locked layer or on a locked artboard. `uRL` still
-//!   changes there.
+//!   changes there. A changed `pixelAligned` also throws `Cannot select` for an object that cannot
+//!   be selected, such as one that is itself hidden or locked or is outside the isolated object.
 
 use serde_json::json;
 use vectorcraft_js::{Data, HostError, MemberInfo};
@@ -124,9 +125,8 @@ fn pixel_aligned(h: &Host, a: &[Data]) -> Answer {
 fn set_pixel_aligned(h: &Host, a: &[Data]) -> Answer {
     let item = this_item(h, a)?;
     let on = boolean(arg(a, 1), "pixelAligned")?;
-    let (same, in_compound) = with_doc(h, item.doc, |_, st| {
-        st.doc.node(item.id).map_or((false, false), |n| (aligned(st, n) == on, compound_of(st, n).is_some()))
-    });
+    let (same, in_compound) =
+        with_doc(h, item.doc, |_, st| st.doc.node(item.id).map_or((false, false), |n| (aligned(st, n) == on, compound_of(st, n).is_some())));
     if same {
         return Ok(Data::Undefined);
     }

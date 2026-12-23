@@ -316,7 +316,10 @@ fn bring_in_perspective_refuses_a_bad_call_and_leaves_the_object() {
     ];
     for (call, part) in &calls {
         // The error is caught in the script, so the run keeps what the call left.
-        let out = log(&mut s, &format!("var e = ''; try {{ app.activeDocument.pageItems[0].bringInPerspective{call}; }} catch (x) {{ e = String(x); }} vc.log(e);"));
+        let out = log(
+            &mut s,
+            &format!("var e = ''; try {{ app.activeDocument.pageItems[0].bringInPerspective{call}; }} catch (x) {{ e = String(x); }} vc.log(e);"),
+        );
         let e = out[0].as_str().unwrap_or_default();
         assert!(e.contains(part), "{call}: {e}");
         assert_eq!(s.active().unwrap().doc.node(id), Some(&before), "{call}");
@@ -328,6 +331,11 @@ fn bring_in_perspective_refuses_a_bad_call_and_leaves_the_object() {
     let e = failure(&mut s, &bring([100.0, 100.0], "GRIDLEFTPLANETYPE"));
     assert!(e.contains("Cannot edit"), "{e}");
     s.execute("object.setProps", &json!({"ids": [layer], "locked": false})).unwrap();
+    // Nor is an object that is locked itself.
+    s.execute("object.setProps", &json!({"ids": [id.0], "locked": true})).unwrap();
+    let e = failure(&mut s, &bring([100.0, 100.0], "GRIDLEFTPLANETYPE"));
+    assert!(e.contains("Cannot select"), "{e}");
+    s.execute("object.setProps", &json!({"ids": [id.0], "locked": false})).unwrap();
     s.execute("perspective.grid.preset", &json!({"kind": 1})).unwrap();
     let e = failure(&mut s, &bring([100.0, 100.0], "GRIDRIGHTPLANETYPE"));
     assert!(e.contains("one-point grid"), "{e}");

@@ -28,8 +28,10 @@
 //!   corner it has on the plane is at the position, and the same call again changes nothing. An
 //!   image keeps straight, parallel sides in perspective, so the corner it shows can lie off the
 //!   position, and Align to Pixel Grid can snap an object up to half a point from it on each axis.
-//!   A call that is refused moves nothing. `INVALIDGRIDPLANETYPE` and the right plane of a one-point
-//!   grid throw a `RangeError`.
+//!   An object with Align to Pixel Grid that is on the plane already does not slide when that corner
+//!   is within about 0.71 pt of the position. A call that is refused moves nothing.
+//!   `INVALIDGRIDPLANETYPE` and the right plane of a one-point grid throw a `RangeError`, and an
+//!   object that cannot be selected throws `Cannot select`.
 //! - `getPresetSettings(preset)` takes the names `documents.addDocument` takes, and gives a new
 //!   `DocumentPreset` with the settings a new document from that preset starts with, which
 //!   `addDocument` takes back unchanged. Settings it cannot take are left out: units other than

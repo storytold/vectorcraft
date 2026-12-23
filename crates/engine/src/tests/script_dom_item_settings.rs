@@ -90,7 +90,8 @@ fn artwork_knockout_of_a_series_group_replaces_the_state_the_graph_keeps() {
     let st = s.doc_mut().unwrap();
     std::sync::Arc::make_mut(&mut st.doc).node_mut(group).unwrap().knockout = Knockout::On;
     let steps = undo_steps(&s);
-    let source = format!("var g = app.activeDocument.getPageItemFromUuid('{}'); vc.log(g.artworkKnockout); g.artworkKnockout = g.artworkKnockout;", group.0);
+    let source =
+        format!("var g = app.activeDocument.getPageItemFromUuid('{}'); vc.log(g.artworkKnockout); g.artworkKnockout = g.artworkKnockout;", group.0);
     assert_eq!(log(&mut s, &source), vec![json!("KnockoutState.ENABLED")]);
     assert_eq!(undo_steps(&s), steps + 1, "the graph takes the state");
     assert_eq!(log(&mut s, &source), vec![json!("KnockoutState.ENABLED")]);
@@ -276,7 +277,9 @@ fn a_uuid_names_one_page_item_of_the_document() {
     let layer = s.active().unwrap().doc.layers[0].id.0;
     let deleted = b.0;
     log(&mut s, "app.activeDocument.pageItems[0].remove();");
-    for uuid in [format!("'{layer}'"), format!("'{deleted}'"), format!("'0{}'", a.0), format!("' {}'", a.0), format!("'+{}'", a.0), "''".into(), "'x'".into()] {
+    for uuid in
+        [format!("'{layer}'"), format!("'{deleted}'"), format!("'0{}'", a.0), format!("' {}'", a.0), format!("'+{}'", a.0), "''".into(), "'x'".into()]
+    {
         let e = failure(&mut s, &format!("app.activeDocument.getPageItemFromUuid({uuid});"));
         assert!(e.contains("Not found"), "{uuid}: {e}");
     }
@@ -346,9 +349,7 @@ fn settings_that_change_the_look_are_refused_in_a_hidden_or_locked_layer() {
     for (on, off) in closed_layer(&s) {
         s.execute("object.setProps", &on).unwrap();
         let (steps, before) = (undo_steps(&s), node(&s, a).clone());
-        for set in
-            ["artworkKnockout = KnockoutState.ENABLED", "pixelAligned = true", "wrapped = true", "wrapOffset = 3", "wrapInside = true"]
-        {
+        for set in ["artworkKnockout = KnockoutState.ENABLED", "pixelAligned = true", "wrapped = true", "wrapOffset = 3", "wrapInside = true"] {
             let e = failure(&mut s, &format!("app.activeDocument.pageItems[1].{set};"));
             assert!(e.contains("Cannot edit"), "{on} {set}: {e}");
         }
@@ -359,6 +360,32 @@ fn settings_that_change_the_look_are_refused_in_a_hidden_or_locked_layer() {
         );
         assert_eq!(node(&s, a), &before, "{on}");
         assert_eq!(undo_steps(&s), steps, "{on}");
+        s.execute("object.setProps", &off).unwrap();
+    }
+}
+
+/// `pixelAligned` takes a new value only on an object that can be selected.
+#[test]
+fn pixel_aligned_is_refused_for_an_object_that_cannot_be_selected() {
+    let (mut s, a, _) = doc();
+    let before = node(&s, a).clone();
+    // Outside the isolated object.
+    log(&mut s, "app.activeDocument.pageItems[0].isIsolated = true;");
+    let steps = undo_steps(&s);
+    let e = failure(&mut s, "app.activeDocument.pageItems[1].pixelAligned = true;");
+    assert!(e.contains("Cannot select"), "{e}");
+    assert_eq!((node(&s, a), undo_steps(&s)), (&before, steps));
+    log(&mut s, "app.activeDocument.pageItems[0].isIsolated = false;");
+    // Hidden or locked itself.
+    for (on, off) in [
+        (json!({"ids": [a.0], "visible": false}), json!({"ids": [a.0], "visible": true})),
+        (json!({"ids": [a.0], "locked": true}), json!({"ids": [a.0], "locked": false})),
+    ] {
+        s.execute("object.setProps", &on).unwrap();
+        let (steps, closed) = (undo_steps(&s), node(&s, a).clone());
+        let e = failure(&mut s, "app.activeDocument.pageItems[1].pixelAligned = true;");
+        assert!(e.contains("Cannot select"), "{on}: {e}");
+        assert_eq!((node(&s, a), undo_steps(&s)), (&closed, steps), "{on}");
         s.execute("object.setProps", &off).unwrap();
     }
 }

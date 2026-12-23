@@ -5098,13 +5098,16 @@ through `$`:
   along it with `perspective.move`, without snapping to the grid, until the top-left corner it has on the plane is at
   the position, so the same call again changes nothing. An image keeps straight, parallel sides in perspective, so the
   corner it shows can lie off the position, and Align to Pixel Grid can snap an object up to half a point from it on
-  each axis. `INVALIDGRIDPLANETYPE`, the right plane of a
+  each axis. An object with Align to Pixel Grid that is on the plane already does not slide when that corner is within
+  about 0.71 pt of the position. `INVALIDGRIDPLANETYPE`, the right plane of a
   one-point grid, a position the plane does not reach and an object with nothing in it throw an error, and the object
   stays where it was. Except for `isIsolated`, each change is part of the run's undo step. Assigning the value a
   member reads changes nothing and does not throw. Assigning another `artworkKnockout`, `pixelAligned`, `wrapped`,
   `wrapInside` or `wrapOffset` to an object in a hidden or locked layer or on a locked artboard, and
-  `bringInPerspective` on one, throw `Cannot edit`; `uRL` still changes there. `PageItem.sliced` throws an error that
-  says it is not available yet.
+  `bringInPerspective` on one, throw `Cannot edit`; `uRL` still changes there. Another `pixelAligned` value and
+  `bringInPerspective` also throw `Cannot select` for an object that cannot be selected, such as one that is itself
+  hidden or locked or is outside the isolated object. `PageItem.sliced` throws an error that says it is not available
+  yet.
 - A document also has `showPerspectiveGrid()`, `hidePerspectiveGrid()`, `getPerspectiveActivePlane()`,
   `setActivePlane(gridPlane)` and `selectPerspectivePreset(gridType, presetName)`
   (https://ai-scripting.docsforadobe.dev/jsobjref/Document/), and `app` has `getPresetSettings(preset)` and
