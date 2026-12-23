@@ -1,5 +1,6 @@
 use super::designs::{bring_in_for, design_names, from_library, libraries_json};
 use super::edit::{regenerate, spec_of, target};
+use super::generate::has_swatch;
 use super::series::{picked_series, reselect_series};
 use super::{Affine, Arc, Document, GraphDesign, GraphSpec, Node, Rect, Result, Session, Value, bad, json};
 
@@ -17,11 +18,12 @@ pub(super) fn marker_designs(d: &Document, g: &GraphSpec) -> Vec<Option<Arc<Node
         .collect()
 }
 
-/// How many objects the marker designs `designs` add to graph `g`: a copy per data point and legend swatch, each with
-/// the art of its opacity masks.
+/// How many objects the marker designs `designs` of graph `g`'s series add to it: a copy per row and one for the swatch
+/// of a series the legend shows, each with the art of its opacity masks.
 pub(super) fn marker_cost(g: &GraphSpec, designs: &[Option<Arc<Node>>]) -> usize {
-    let points = g.rows.len().min(vectorcraft_doc::MAX_GRAPH_CATEGORIES) + 1;
-    designs.iter().flatten().map(|a| a.count_with_masks().saturating_mul(points)).fold(0, usize::saturating_add)
+    let points = g.rows.len().min(vectorcraft_doc::MAX_GRAPH_CATEGORIES);
+    let copies = |s: usize| points + usize::from(has_swatch(g, designs.len(), s));
+    designs.iter().enumerate().filter_map(|(s, a)| Some(a.as_ref()?.count_with_masks().saturating_mul(copies(s)))).fold(0, usize::saturating_add)
 }
 
 /// Graph design `art` scaled into `cell` (Object › Graph › Marker): its backmost object, the rectangle a design is

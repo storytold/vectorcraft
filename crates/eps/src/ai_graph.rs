@@ -88,6 +88,8 @@ pub(crate) struct Records {
     /// The paint and weight of the axis lines and tick marks of a graph that keeps one for them, and
     /// whether its bottom axis is a value axis: [`Self::paint_axes`] adds its customizations.
     axis_line: Option<(Paint, f64, bool)>,
+    /// The copies the file's graphs had taken before this one took its own ([`Designs::give_back`]).
+    copies_before: Copies,
 }
 
 impl Records {
@@ -125,7 +127,8 @@ pub(crate) const END: &str = "%_GS";
 
 /// The records of graph `n` (a group holding [`vectorcraft_doc::NodeExtras::graph`]), its art written
 /// through `to_art` and its graph designs those of `designs`; `None` when the reader would not read
-/// them back as the same graph.
+/// them back as the same graph. They take the graph's copies of its designs from what the file's graphs
+/// may draw: a writer that doesn't use them gives those back ([`Designs::give_back`]).
 pub(crate) fn records(n: &Node, to_art: Affine, designs: &mut Designs) -> Option<Records> {
     let g = n.extras().graph.as_deref()?;
     let NodeKind::Group { children, clip: false } = &n.kind else { return None };
@@ -180,6 +183,7 @@ pub(crate) fn records(n: &Node, to_art: Affine, designs: &mut Designs) -> Option
             Some((paint, width, g.kind == GraphKind::Scatter))
         }
     };
+    let copies_before = designs.copies();
     let (designed, designs) = designs::customizations(g, width, designs)?;
 
     let mut head = String::from("%_Gs\n");
@@ -272,7 +276,7 @@ pub(crate) fn records(n: &Node, to_art: Affine, designs: &mut Designs) -> Option
     if !styled.is_empty() || !designed.is_empty() {
         let _ = write!(head, "%_2 Gt\n{styled}{designed}{END_CUSTOM}");
     }
-    Some(Records { head, tags, designs, paint_left_out, axis_line })
+    Some(Records { head, tags, designs, paint_left_out, axis_line, copies_before })
 }
 
 /// Whether each of the `series` series of graph `g` is measured against the right axis: none with the
@@ -1190,6 +1194,33 @@ pub(crate) mod sample {
             ("copies past the limit", designed(GraphKind::Column, &|g| g.series_columns = vec![Some(column(ColumnType::Repeating, 1e-6)); 2], &star)),
             ("plain columns in a series with a design", squares),
         ]
+    }
+
+    /// Five graphs whose design has a path too long for a string of its definition, then one drawn with
+    /// [`STAR`]. The copies of each come to about 180,000 objects, so those of all six are past what a
+    /// file's graphs may draw.
+    pub(crate) fn refused_before_a_kept_graph() -> Document {
+        const ZIGZAG: &str = "Zigzag";
+        // The first series' values, 5, 7 and 4, in copies of 7 objects.
+        let mut doc = designed(GraphKind::Column, &|g| g.series_columns = vec![Some(column(ColumnType::Repeating, 16.0 / 25_700.0))], &star);
+        let zigzag = star_with(2, |n| {
+            let mut bp = kurbo::BezPath::new();
+            bp.move_to((40.0, 50.0));
+            (1..10_000).for_each(|i| bp.line_to((40.0 + 20.0 * f64::from(i % 2), 50.0 + 0.003 * f64::from(i))));
+            if let vectorcraft_doc::NodeKind::Path { path, .. } = &mut n.kind {
+                *path = PathData::from_bezpath(&bp);
+            }
+        });
+        let art = Arc::new(zigzag(&mut doc));
+        doc.graph_designs.push(GraphDesign { name: ZIGZAG.into(), art });
+        let layer = doc.layers[0].id;
+        let kept = doc.layers[0].children().unwrap()[0].clone();
+        for _ in 0..5 {
+            let mut refused = doc.reid(&kept);
+            refused.extras_mut().graph.as_mut().unwrap().series_columns[0].as_mut().unwrap().design = ZIGZAG.into();
+            doc.insert(Some(layer), 0, refused).unwrap();
+        }
+        doc
     }
 
     /// Changes the settings of the graphs on the layers of `doc` by `f`.

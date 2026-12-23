@@ -16748,6 +16748,34 @@ fn a_graph_designs_definition_counts_towards_the_object_limit() {
     assert!(plain >= 8, "below the count there is no room: {plain}");
 }
 
+/// A graph whose art has room but not the definition of its design beside it is written as all of its
+/// art: near the object limit, art is left out of it only when the limit leaves art out of the same
+/// drawing without a graph.
+#[test]
+fn a_graph_loses_no_art_to_the_definition_of_its_design() {
+    let doc = sample_graph("vertically scaled columns");
+    let mut drawing = doc.clone();
+    Arc::make_mut(&mut Arc::make_mut(&mut drawing.layers[0]).children_mut().unwrap()[0]).extras_mut().graph = None;
+    let read = |doc: &Document| crate::import::objects_read(&export_ai_editing(doc, &opts()).unwrap().program).unwrap();
+    let (all, art) = (read(&doc), read(&drawing));
+    let mut whole_art = 0;
+    for max in art - 2..=all {
+        let out = export_within(&doc, &opts(), max).unwrap();
+        let cut = |warnings: &[String]| warnings.iter().any(|w| w == writer::OBJECT_LIMIT);
+        assert_eq!(cut(&out.warnings), cut(&export_within(&drawing, &opts(), max).unwrap().warnings), "{max}: {:?}", out.warnings);
+        whole_art += usize::from(!cut(&out.warnings) && out.warnings.iter().any(|w| w == writer::GRAPHS));
+    }
+    assert!(whole_art > 0, "some limits have room for the art alone: {art} to {all}");
+}
+
+/// A graph written as its art, because a string of its design's definition would be too long, takes none
+/// of the copies a file's graphs may draw: a graph after it is still written live.
+#[test]
+fn a_graph_written_as_its_art_takes_no_copies() {
+    let out = program(&crate::ai_graph::sample::refused_before_a_kept_graph());
+    assert_eq!(out.matches("%_Gs").count(), 1);
+}
+
 /// Adds a pattern `name`, a black dot, to `doc`, and a rectangle filled with it at the bottom of its layer.
 fn fill_with_pattern(doc: &mut Document, name: &str) {
     let dot = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(1.0, 1.0, 5.0, 5.0)), Appearance::basic(solid(Color::BLACK), Paint::None, 0.0));

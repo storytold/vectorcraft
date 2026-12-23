@@ -3516,6 +3516,14 @@ fn a_graph_design_past_the_readers_pattern_count_is_written_as_art() {
     }
 }
 
+/// A graph written as its art, because a string of its design's definition would be too long, takes none
+/// of the copies a file's graphs may draw: a graph after it is still written live.
+#[test]
+fn a_graph_written_as_its_art_takes_no_copies() {
+    let out = write(&crate::ai_graph::sample::refused_before_a_kept_graph());
+    assert_eq!(String::from_utf8_lossy(&out.bytes).matches("%_Gs").count(), 1, "{:?}", out.warnings);
+}
+
 /// A graph inside a group is written with its records too, and opens on its own group.
 #[test]
 fn a_graph_in_a_group_is_written_with_its_records() {

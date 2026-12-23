@@ -12,7 +12,7 @@ use vectorcraft_doc::{
     Appearance, ColumnDesign, ColumnType, Document, FillLayer, Fractions, GraphDesign, GraphKind, GraphSpec, Node, NodeKind, StrokeLayer,
 };
 
-use super::{as_drawn, columns_per_series, draws_lines, plain_layers, real};
+use super::{Records, as_drawn, columns_per_series, draws_lines, plain_layers, real};
 use crate::{ai_ops, ps};
 
 /// Longest design name, in bytes, that a definition is written under.
@@ -170,6 +170,17 @@ pub(crate) struct Designs<'a> {
 impl<'a> Designs<'a> {
     pub(crate) fn new(doc: &'a Document) -> Self {
         Self { doc, read: HashMap::new(), copies: Copies::default() }
+    }
+
+    /// The copies the graphs written so far have taken.
+    pub(super) fn copies(&self) -> Copies {
+        self.copies
+    }
+
+    /// The graph whose records are `records`, the last made, is written as its art: the copies it took
+    /// are free again.
+    pub(crate) fn give_back(&mut self, records: &Records) {
+        self.copies = records.copies_before;
     }
 
     /// The art of design `name`; `None` when the document has no such design, or a definition can't
