@@ -47,14 +47,15 @@ fn a_frame_with_its_files_lines_takes_the_share_it_shows() {
         t
     };
     let last = |t: &TextObject| layout(db, t).lines.last().map_or(0, |l| l.end);
-    // A frame whose file's lines, a little wider, show more of the text than its own.
+    // A frame whose file's lines, a little wider, show more of the text than fits once it is composed.
     let kept = (240..480)
         .map(|w| f64::from(w) / 2.0)
         .find_map(|w| {
             let mut t = made(w, 60.0);
-            let own = last(&t);
             t.keep_source_lines(layout(db, &made(w * 1.008, 900.0)).lines.iter().map(|l| l.end).collect(), vec![]);
-            (last(&t) > own).then_some(t)
+            let mut shown = t.clone();
+            shown.runs[0].text.truncate(last(&t));
+            layout(db, &shown).overflow.then_some(t)
         })
         .expect("a width whose file's lines show more");
     let next = frame(300.0);

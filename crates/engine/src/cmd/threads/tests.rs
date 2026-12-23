@@ -2576,10 +2576,12 @@ fn threading_a_frame_with_its_files_lines_composes_the_story() {
         t.keep_source_lines(ends(&boxed(0.0, text, w * 1.008, 2000.0)), vec![]);
         t
     };
-    // A frame whose file's lines, a little wider, show more of the text than its own.
+    // A frame whose file's lines, a little wider, show more of the text than fits once it is composed.
     let width = (240..480)
         .map(|w| f64::from(w) / 2.0)
-        .find(|&w| ends(&from_file(&long, w, 60.0)).last() > ends(&boxed(0.0, &long, w, 60.0)).last())
+        .find(|&w| {
+            ends(&from_file(&long, w, 60.0)).last().is_some_and(|&end| vectorcraft_text::layout(db, &boxed(0.0, &long[..end], w, 60.0)).overflow)
+        })
         .expect("a width whose file's lines show more");
     for (text, height) in [(long.as_str(), 60.0), (long.as_str(), 2000.0)] {
         let mut doc = Document::new(900.0, 2000.0);
