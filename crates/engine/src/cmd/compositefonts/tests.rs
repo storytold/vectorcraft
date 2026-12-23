@@ -1063,8 +1063,146 @@ fn type_pasted_back_brings_back_a_removed_composite_font() {
     assert_eq!((steps(&s), names(&s).len()), (start, 0));
 }
 
+/// Type pasted back into the document it was copied from is measured in the composite font the
+/// document has now, also when it was copied in a missing font of that name, and the type of an
+/// opacity mask is too.
+#[test]
+fn type_pasted_back_is_measured_in_the_composite_font_defined_since_the_copy() {
+    const NAME: &str = "CF Defined Since";
+    let mut s = session();
+    let create = |s: &mut Session, y: f64| {
+        let r = s.execute("text.create", &json!({"x": 10, "y": y, "text": "Ab12", "size": 20, "font": NAME})).unwrap();
+        r["id"].as_u64().unwrap()
+    };
+    let id = create(&mut s, 50.0);
+    let before = text(&s, id).cached_bounds.unwrap();
+    // The opacity mask of a rectangle holds the same type.
+    let owner = s.execute("shape.rectangle", &json!({"x": 0, "y": 80, "width": 90, "height": 40})).unwrap()["id"].as_u64().unwrap();
+    let masked = create(&mut s, 100.0);
+    s.edit("Mask", |d, _| {
+        let art = d.remove(NodeId(masked))?;
+        d.node_mut(NodeId(owner)).unwrap().extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new((*art).clone(), true)));
+        Ok(())
+    })
+    .unwrap();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    let type_clip = s.clipboard.clone();
+    s.execute("select.set", &json!({"ids": [owner]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.execute("type.compositeFonts.set", &json!({"fonts": [font(NAME)]})).unwrap();
+    let now = text(&s, id).cached_bounds.unwrap();
+    assert!((now.width() - before.width()).abs() > 1e-6, "CONTROL: the composite font sets it otherwise");
+    let pasted = |s: &mut Session| NodeId(s.execute("edit.paste", &json!({})).unwrap()["ids"][0].as_u64().unwrap());
+    let copy = pasted(&mut s);
+    let art = s.doc().unwrap().doc.node(copy).unwrap().extras().mask.as_ref().unwrap().art.clone();
+    let NodeKind::Text(t) = &art.kind else { panic!("the mask holds the type") };
+    assert_eq!(t.cached_bounds, Some(now), "the type of the opacity mask");
+    s.clipboard = type_clip;
+    let copy = pasted(&mut s);
+    assert_eq!(text(&s, copy.0).cached_bounds, Some(now));
+}
+
+/// The font lists hold the composite fonts of the session's own document only, while another
+/// session of the process has its own registered: a font of the other session is not listed, and
+/// an installed font of its name is.
+#[test]
+fn font_lists_leave_out_the_composite_fonts_of_other_sessions() {
+    const OWN: &str = "CF Listed Own";
+    const OTHER: &str = "CF Listed Elsewhere";
+    const HIDING: &str = "CF Listed Hiding";
+    let (bytes, _, _) = full_roman_file(HIDING);
+    install(HIDING);
+    let mut others = [session(), session()];
+    others[0].execute("type.compositeFonts.set", &json!({"fonts": [font(OTHER)]})).unwrap();
+    open_bytes(&mut others[1], &bytes);
+    let db = vectorcraft_text::FontDb::global();
+    assert!(db.composite_font(OTHER).is_some() && db.composite_font(HIDING).is_some(), "CONTROL: the database holds them");
+    let mut s = session();
+    s.execute("type.compositeFonts.set", &json!({"fonts": [font(OWN)]})).unwrap();
+    let list = s.execute("text.fontList", &json!({})).unwrap()["families"].clone();
+    let families: Vec<&str> = list.as_array().unwrap().iter().map(|f| f.as_str().unwrap()).collect();
+    assert_eq!(families[0], OWN, "its composite font comes first");
+    assert!(!families.contains(&OTHER));
+    assert_eq!(families.iter().filter(|f| **f == HIDING).count(), 1);
+    assert_eq!(s.execute("text.fontList", &json!({"family": HIDING})).unwrap()["styles"], json!(["Regular"]), "the installed font");
+    assert!(s.execute("text.fontList", &json!({"family": OTHER})).is_err());
+    let similar = s.execute("text.similarFonts", &json!({"family": "Inter"})).unwrap()["families"].clone();
+    let similar: Vec<&str> = similar.as_array().unwrap().iter().map(|f| f.as_str().unwrap()).collect();
+    assert!(similar.contains(&OWN) && !similar.contains(&OTHER));
+    assert!(s.execute("text.glyphCategories", &json!({"family": OTHER})).is_err());
+    assert_eq!(s.execute("text.glyphCategories", &json!({"family": HIDING})).unwrap()["family"], HIDING, "the installed font");
+    {
+        // Fonts that tests running alongside add wait, so the count and the list are of the same fonts.
+        let _steady = vectorcraft_text::test_fonts::steady_fonts(db);
+        let count = s.execute("text.rescanFonts", &json!({})).unwrap()["families"].clone();
+        let list = s.execute("text.fontList", &json!({})).unwrap()["families"].clone();
+        assert_eq!(count, json!(list.as_array().unwrap().len()));
+    }
+    // A script lists the installed font, under its own PostScript name, without `getByName` adding it.
+    let source = format!(
+        "var f = app.textFonts, n = f.length, k = f.getByName('{HIDING} Regular');\
+         vc.log([k.family, k.style, k.name, f.length === n]);"
+    );
+    let ran = s.execute("script.run", &json!({"source": source, "name": "t.js"})).unwrap();
+    assert_eq!(ran["log"], json!([[HIDING, "Regular", HIDING.replace(' ', ""), true]]));
+    // Create Font Sheet refuses the other session's font, and lists, checks and lays out the installed one.
+    let start = steps(&s);
+    assert!(s.execute("addon.type.fontSheet", &json!({"families": [OTHER]})).is_err());
+    assert_eq!(steps(&s), start);
+    let sheet = s.execute("addon.type.fontSheet", &json!({"families": [HIDING], "allStyles": true, "labels": false, "text": "Ab12"})).unwrap();
+    assert_eq!((&sheet["count"], &sheet["skipped"]), (&json!(1), &json!([])), "{sheet}");
+    let entry = {
+        let group = s.doc().unwrap().doc.node(NodeId(sheet["id"].as_u64().unwrap())).unwrap();
+        group.children().unwrap()[0].clone()
+    };
+    assert_eq!(entry.name.as_deref(), Some(format!("{HIDING} Regular").as_str()));
+    let sample = text(&s, entry.id.0);
+    let elsewhere = vectorcraft_text::layout(db, &sample).bounds;
+    let installed = {
+        let _fonts = db.lend_document_composite_fonts(&[]);
+        vectorcraft_text::layout(db, &sample).bounds
+    };
+    assert!((elsewhere.width() - installed.width()).abs() > 1e-6, "CONTROL: the other session's font sets it otherwise");
+    assert_eq!(sample.cached_bounds, Some(installed));
+    // Without a document, no composite font is listed.
+    let list = Session::new().execute("text.fontList", &json!({})).unwrap()["families"].clone();
+    let families: Vec<&str> = list.as_array().unwrap().iter().map(|f| f.as_str().unwrap()).collect();
+    assert!(families.contains(&"Inter") && !families.contains(&OWN) && !families.contains(&OTHER));
+}
+
+/// A part can be set in a font that only another session of the process has as a composite font. One
+/// of the document's own is refused, also when the same command takes it out.
+#[test]
+fn parts_can_name_the_composite_fonts_of_other_sessions() {
+    const OWN: &str = "CF Part Own";
+    const OTHER: &str = "CF Part Elsewhere";
+    let mut other = session();
+    other.execute("type.compositeFonts.set", &json!({"fonts": [font(OTHER)]})).unwrap();
+    let db = vectorcraft_text::FontDb::global();
+    assert!(db.composite_font(OTHER).is_some(), "CONTROL: the database holds it");
+    let mut s = session();
+    s.execute("type.compositeFonts.set", &json!({"fonts": [font(OWN)]})).unwrap();
+    let with_part = |name: &str, family: &str| {
+        let mut f = font(name);
+        f["parts"]["roman"]["font"] = json!(family);
+        f
+    };
+    let start = steps(&s);
+    let refused = s.execute("type.compositeFonts.set", &json!({"fonts": [with_part("CF Part Holder", OWN)]})).unwrap_err();
+    assert!(refused.to_string().contains("a composite font"), "{refused}");
+    assert_eq!(names(&s), [OWN]);
+    assert_eq!(steps(&s), start);
+    let holder = with_part("CF Part Holder", OTHER);
+    let file = json!({"compositeFonts": [holder]}).to_string();
+    s.execute("type.compositeFonts.import", &json!({"data": file, "apply": false})).unwrap();
+    s.execute("type.compositeFonts.export", &json!({"fonts": [holder]})).unwrap();
+    s.execute("type.compositeFonts.set", &json!({"fonts": [font(OWN), holder]})).unwrap();
+    assert_eq!(names(&s), [OWN, "CF Part Holder"]);
+}
+
 /// A removed composite font comes back with a part in a font that the document has made a composite
-/// font since the copy: the part takes another name, and type pasted in that font draws in the
+/// font since the copy:the part takes another name, and type pasted in that font draws in the
 /// document's composite font.
 #[test]
 fn a_part_of_a_font_brought_back_does_not_rename_pasted_type() {
