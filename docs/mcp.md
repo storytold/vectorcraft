@@ -20079,14 +20079,16 @@ least a tenth of the image is transparent and no opaque pixel is darker. The dar
   as a page of dark text is.
 - In a dark image, one light part with a hole, at least three quarters inked, holds all the other light ink within its
   box (specks of a hundredth of its pixels in all aside), as a label with a dark letter on it does.
-- The image is colorized and not opaque, so its white pixels are clear.
+- The image is colorized, and its white pixels are clear on the canvas with Overprint Preview off. The view in use does
+  not change this: light text that only Overprint Preview shows stays in the image.
 
 One image is read one way, chosen before any letter is matched. These stay in the image: light text on a dark banner in
-a light image, or on a dark badge with a transparent margin; and in a dark image, one or two dark letters on each of
-several light labels, dark letters so heavy that they cover more than a quarter of their label or half of their page,
-one heavy light letter alone (a bold A), and heavy light characters with three or more holes (田). When the background
-and the lettering are both darker than `threshold`, a lower `threshold` between the two tones reads the lettering. These
-rules are VectorCraft's own.
+a light image, or on a dark badge with a transparent margin; light text on a transparent background when less than a
+tenth of the image is transparent (a heavy letter cropped to its edges) or any opaque pixel is dark (a shadow); and in a
+dark image, one or two dark letters on each of several light labels, dark letters so heavy that they cover more than a
+quarter of their label or half of their page, one heavy light letter alone (a bold A), and heavy light characters with
+three or more holes (田). When the background and the lettering are both darker than `threshold`, a lower `threshold`
+between the two tones reads the lettering. These rules are VectorCraft's own.
 
 The ink parts are then grouped into letters:
 

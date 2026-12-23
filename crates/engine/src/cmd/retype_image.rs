@@ -251,9 +251,11 @@ pub(super) fn letters(
     };
     // A colorized image shows its ink in the colorize color, unless its pixels do not take it (a
     // linked image showing a preview that is not grayscale), as the renderer draws it. Its white
-    // pixels are clear unless it is opaque, so light letters have no color of their own then.
+    // pixels are clear unless it is opaque on the canvas with Overprint Preview off (whether or not
+    // that view is on), so light letters have no color of their own then.
     let colorize = n.extras().colorize.as_deref().filter(|paint| paint.color().is_some() && blob.takes_colorize());
-    let (traced, ink) = ink_parts(&raster, threshold, colorize.is_none() || n.colorize_opaque())?;
+    let paints_light = colorize.is_none() || (n.colorize_opaque() && !n.colorize_clear_on_screen());
+    let (traced, ink) = ink_parts(&raster, threshold, paints_light)?;
     let (parts, cut) = kept_parts(traced.iter().map(|tp| tp.path.to_bezpath()).collect(), MAX_PARTS)?;
     drop(traced);
     *truncated |= cut;

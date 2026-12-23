@@ -3012,12 +3012,14 @@ fn light_type_from_a_colorized_image_takes_a_tint_of_its_paint() {
     use vectorcraft_color::{Color, Paint};
     let mut s = session();
     let img = light_lettering(&mut s);
-    // The fill of each letter read from the image while it is colorized with `paint`.
-    let mut fills = |paint: &Paint, opaque: bool| -> Vec<Paint> {
+    // The fill of each letter read from the image while it is colorized with `paint`, opaque or not,
+    // overprinting with its white pixels clear on the canvas or not.
+    let mut fills = |paint: &Paint, opaque: bool, clear_on_screen: bool| -> Vec<Paint> {
         s.edit("test", |d, _| {
             let mut extras = d.node_mut(NodeId(img)).unwrap().extras_mut();
             extras.colorize = Some(Box::new(paint.clone()));
             extras.colorize_opaque = opaque;
+            (extras.colorize_overprint, extras.colorize_clear_on_screen) = (clear_on_screen, clear_on_screen);
             Ok(())
         })
         .unwrap();
@@ -3027,7 +3029,7 @@ fn light_type_from_a_colorized_image_takes_a_tint_of_its_paint() {
     let blue = Color::rgb8(20, 40, 200);
     for swatch in [None, Some("Bay Ink".to_string())] {
         // The blue shows on the black background, and the white letters stay white.
-        let opaque = fills(&Paint::Solid { color: blue, swatch: swatch.clone(), tint: 1.0 }, true);
+        let opaque = fills(&Paint::Solid { color: blue, swatch: swatch.clone(), tint: 1.0 }, true, false);
         assert_eq!(opaque.len(), 4, "T, y, p and e");
         for fill in opaque {
             let Paint::Solid { color, swatch: linked, tint } = fill else { panic!("a solid fill") };
@@ -3036,13 +3038,15 @@ fn light_type_from_a_colorized_image_takes_a_tint_of_its_paint() {
             assert!(if swatch.is_some() { tint < 0.05 } else { tint == 1.0 }, "{tint}");
         }
     }
-    // An image that is not opaque leaves its white pixels clear: the letters have no color, and
-    // the blue parts are read.
+    // An image that is not opaque, or not on the canvas, leaves its white pixels clear: the letters
+    // have no color, and the blue parts are read.
     let paint = Paint::solid(blue);
-    let clear = fills(&paint, false);
-    assert!(!clear.is_empty());
-    for fill in clear {
-        assert_eq!(fill, paint);
+    for (opaque, clear_on_screen) in [(false, false), (true, true)] {
+        let clear = fills(&paint, opaque, clear_on_screen);
+        assert!(!clear.is_empty(), "opaque: {opaque}");
+        for fill in clear {
+            assert_eq!(fill, paint, "opaque: {opaque}");
+        }
     }
 }
 
@@ -3088,6 +3092,13 @@ fn lettering_is_light_on_a_mostly_dark_or_a_clear_background() {
         _ => CLEAR,
     });
     assert_eq!(light_ink(&badge, 128).unwrap(), Some(Backdrop::Dark));
+    // One with a clear margin all around: most of the image is dark, and none of its border.
+    let inset = vectorcraft_trace::Raster::from_fn(20, 20, |x, y| match (within(x, y, 7), within(x, y, 2)) {
+        (true, _) => LIGHT,
+        (_, true) => DARK,
+        _ => CLEAR,
+    });
+    assert_eq!(light_ink(&inset, 128).unwrap(), None);
     // A heavy dark E cropped to its edges: its two gaps leave a sixth of the border light. A light
     // one on a clear background covers most of the border.
     let e = |ink: [u8; 4], gap: [u8; 4]| {
@@ -3142,6 +3153,19 @@ fn dark_lettering_on_a_light_panel_in_a_dark_image_is_read_as_dark() {
         letter(30) || letter(66)
     };
     let framed: Shape = &|x, y| within(x, y, 10..110, 10..70) && !within(x, y, 13..107, 13..67) || bar(x, y, 3);
+    // Cards with three such bars, too far apart for either to hold the other.
+    let page =
+        |x: u32, y: u32, left: u32| within(x, y, left..left + 45, 20..60) && !((30..50).contains(&y) && x >= left + 6 && (x - left - 6) % 15 < 6);
+    let two_pages: Shape = &|x, y| page(x, y, 10) || page(x, y, 65);
+    let page_and_block: Shape = &|x, y| page(x, y, 10) || within(x, y, 65..110, 20..60);
+    // The card with holes across `holes` and down `down`.
+    let pierced = |x: u32, y: u32, holes: &[std::ops::Range<u32>], down: std::ops::Range<u32>| {
+        card(x, y) && !(down.contains(&y) && holes.iter().any(|hole| hole.contains(&x)))
+    };
+    // 58% inked with three holes and with two, and 40% inked with three.
+    let heavy_page: Shape = &|x, y| pierced(x, y, &[34..48, 53..67, 72..86], 28..52);
+    let two_heavy_bars: Shape = &|x, y| pierced(x, y, &[34..55, 65..86], 28..52);
+    let grid: Shape = &|x, y| pierced(x, y, &[33..48, 52..67, 71..86], 24..56);
     // The light shape on black, how many dark bars it carries, whether its image paints its light
     // pixels, and how many parts of which ink are read.
     for (name, shape, bars, paints_light, count, ink) in [
@@ -3153,6 +3177,15 @@ fn dark_lettering_on_a_light_panel_in_a_dark_image_is_read_as_dark() {
         ("disc and speck", disc_and_speck, 1, true, 2, Ink::dark(128)),
         ("disc", disc, 3, true, 4, Ink::dark(128)),
         ("turned card", turned_card, 3, true, 4, Ink::dark(128)),
+        // Three holes make a page of a part that is under three quarters inked or has other light
+        // ink beside it.
+        ("two pages", two_pages, 0, true, 7, Ink::dark(128)),
+        ("heavy page", heavy_page, 0, true, 4, Ink::dark(128)),
+        // Two holes do not, nor do three in a part under half inked, nor a page with less light ink
+        // than the rest of the image.
+        ("two heavy bars", two_heavy_bars, 0, true, 1, Ink::light(128)),
+        ("grid", grid, 0, true, 1, Ink::light(128)),
+        ("page and block", page_and_block, 0, true, 2, Ink::light(128)),
         // A solid shape, letters with counters, and letters in a frame are light ink.
         ("heavy letters", heavy_letters, 0, true, 2, Ink::light(128)),
         ("card", card, 0, true, 1, Ink::light(128)),
