@@ -126,6 +126,21 @@ fn tile_art_far_from_the_origin_keeps_its_place_and_patterns() {
     }
 }
 
+/// Tiles that a PDF's numbers can't place are left out, and the export says so.
+#[test]
+fn tiles_scaled_past_the_number_limits_are_reported() {
+    for (scale, reported) in [(1e10, true), (1.0, false)] {
+        let mut d = Document::new(40.0, 40.0);
+        let tile = Rect::new(0.0, 0.0, 0.004, 0.004);
+        let mut def = PatternDef::new("Tiny", vec![Arc::new(filled(tile, Paint::solid(Color::BLACK)))]);
+        def.tile = if reported { tile } else { Rect::new(0.0, 0.0, 40.0, 40.0) };
+        d.patterns.push(def);
+        add(&mut d, filled(Rect::new(0.0, 0.0, 40.0, 40.0), Paint::Pattern { pattern: "Tiny".into(), xf: Affine::scale(scale) }));
+        let warnings = export_with_report(&d, &PdfOptions::default()).unwrap().warnings;
+        assert_eq!(warnings.iter().any(|w| w.contains("beyond the PDF number limits")), reported, "{scale}: {warnings:?}");
+    }
+}
+
 /// The Compression settings resample an image in a pattern written as tile instances for its size
 /// under the pattern's transform: half an inch here, at 150 ppi.
 #[test]

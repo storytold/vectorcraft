@@ -1268,32 +1268,30 @@ impl Exporter<'_> {
 
     /// Draw the instances of `def`'s tile, placed by `at`, that reach `area`. Each is drawn in the
     /// space its art is stored in, as the canvas draws it: the patterns in that art, and in the
-    /// symbol, brush and live art it draws, are placed there. Tiles whose placement or art PDF
-    /// can't hold ([`super::exporter::MAX_COORD`]) are drawn already placed.
+    /// symbol, brush and live art it draws, are placed there. Art whose placement PDF can't hold
+    /// ([`super::exporter::MAX_COORD`]) is left out, with a warning where it reaches `area`.
     #[inline(never)]
     fn tile_instances(&mut self, s: &mut Surface, def: &vectorcraft_doc::PatternDef, at: Affine, area: Rect) {
         let runs = super::paint::tile_art(def);
         let offsets = def.offsets_covering(at.inverse().transform_rect_bbox(area));
-        let place = |o, run: &super::paint::TileRun| at * def.instance_xf(o) * Affine::translate(run.origin);
-        let boxes: Vec<_> = runs.iter().map(|run| (run, run.boxes().reduce(|a, b| a.union(b)).unwrap_or_default())).collect();
         let (mounted_origin, placement) = (self.mounted_origin, self.tile_placement);
-        if offsets.iter().all(|&o| boxes.iter().all(|&(run, b)| writable(s, place(o, run), b))) {
-            for o in offsets {
-                for run in &runs {
-                    let placed = place(o, run);
-                    let local_area = placed.inverse().transform_rect_bbox(area);
-                    (self.mounted_origin, self.tile_placement) = (run.origin, placement * placed);
-                    s.push_transform(&xf(placed));
-                    for n in &run.art {
-                        self.node(s, n, local_area, true);
+        for o in offsets {
+            for run in &runs {
+                let placed = at * def.instance_xf(o) * Affine::translate(run.origin);
+                if !writable(s, placed, Rect::ZERO) {
+                    let reaches = |b: Rect| placed.transform_rect_bbox(b).intersect(area).area() > 0.0;
+                    if run.art.iter().filter_map(|n| n.visual_bounds_with(&self.symbols)).any(reaches) {
+                        self.warn("pattern tiles placed beyond the PDF number limits are left out");
                     }
-                    s.pop();
+                    continue;
                 }
-            }
-        } else {
-            self.mounted_origin = craft_geom::Vec2::ZERO;
-            for n in def.instances_in(at, area) {
-                self.node(s, &n, area, true);
+                let local_area = placed.inverse().transform_rect_bbox(area);
+                (self.mounted_origin, self.tile_placement) = (run.origin, placement * placed);
+                s.push_transform(&xf(placed));
+                for n in &run.art {
+                    self.node(s, n, local_area, true);
+                }
+                s.pop();
             }
         }
         (self.mounted_origin, self.tile_placement) = (mounted_origin, placement);
