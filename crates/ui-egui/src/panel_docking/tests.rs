@@ -805,6 +805,53 @@ fn window_menu_panels_without_a_place_open_in_their_icon_group_or_float() {
     assert!(h.tab("openType").is_some());
 }
 
+/// A tool rail with no place to go back to docks in a column of its own at the start edge, one step wide: a strip that
+/// was never open, one closed beside a toolbar that is gone since, whichever way it is shown again, one that floats and
+/// was never docked, and one in a window with no other docked panel.
+#[test]
+fn a_tool_rail_without_a_place_docks_in_a_column_of_its_own() {
+    let mut h = Harness::new();
+    let strip = crate::toolbar::strip_id(&crate::toolbar::Owner::Tools, "rectangle");
+    let alone = |h: &Harness| {
+        let layout = h.layout();
+        let (slot, column) = column_of(&layout, &strip).expect("the strip is open");
+        assert_eq!(column.panels().collect::<Vec<_>>(), [&strip]);
+        assert_eq!((slot.map(|(edge, _)| edge), column.steps), (Some(DockEdge::Start), Some(1)));
+    };
+    h.app.run("window.panel.dock", json!({"panel": strip})).unwrap();
+    alone(&h);
+    for dock in [true, false] {
+        h.app.run("window.panel.close", json!({"panel": strip})).unwrap();
+        let ws = &h.app.ui.dock_workspace;
+        let mut hidden = ws.hidden().to_vec();
+        let (_, place) = hidden.iter_mut().find(|(panel, _)| *panel == strip).expect("the strip's place is recorded");
+        place.anchor = Some("toolbar:99".into());
+        let next = Workspace::from_parts(ws.layout().clone(), hidden, ws.floated().to_vec());
+        Arc::make_mut(&mut h.app.ui.dock_workspace).replace(next);
+        if dock {
+            h.app.run("window.panel.dock", json!({"panel": strip})).unwrap();
+        } else {
+            reveal_panel(&mut h.app, &strip).unwrap();
+        }
+        alone(&h);
+    }
+    for group in [false, true] {
+        let mut h = Harness::new();
+        h.app.run("window.floatTools", json!({"tool": "rectangle", "floating": true})).unwrap();
+        assert!(floating_window(&h.layout(), &strip).is_some());
+        h.app.run("window.panel.dock", json!({"panel": strip, "group": group})).unwrap();
+        alone(&h);
+    }
+    let mut h = Harness::new();
+    let layout = h.layout();
+    for panel in layout.panels().into_iter().filter(|panel| *panel != CANVAS) {
+        h.app.run("window.panel.close", json!({"panel": panel})).unwrap();
+    }
+    assert_eq!(h.layout().panels(), [CANVAS]);
+    h.app.run("window.panel.dock", json!({"panel": strip})).unwrap();
+    alone(&h);
+}
+
 /// The rect and the clip rect of the first text painted in the last frame that `matches`.
 fn painted_text(h: &Harness, matches: impl Fn(&str) -> bool) -> Option<(Rect, Rect)> {
     crate::tests_labels::painted_shapes(&h.shapes).into_iter().find_map(|(shape, transform, clip)| match shape {
