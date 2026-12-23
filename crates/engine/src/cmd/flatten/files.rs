@@ -275,7 +275,8 @@ mod tests {
 
     use craft_geom::{Affine, Rect, shapes};
     use serde_json::json;
-    use vectorcraft_doc::{Appearance, Symbol};
+    use vectorcraft_color::Paint;
+    use vectorcraft_doc::{Appearance, Effect, Symbol};
 
     use super::*;
     use crate::tests_links::{Folder, session, write};
@@ -315,6 +316,35 @@ mod tests {
             assert!(files.left < 100, "the art counts: {id:?}");
             d = before.clone();
         }
+    }
+
+    /// The art drawn for a symbol instance with an effect on its fill holds the copies of a Repeat
+    /// in the symbol, and each copy counts toward the limit.
+    #[test]
+    fn the_drawn_copies_of_a_repeat_in_a_symbol_count_toward_the_limit() {
+        let mut s = session();
+        let tile = s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 9, "height": 9})).unwrap()["id"].clone();
+        let repeat = s.execute("object.repeat.grid", &json!({"ids": [tile], "rows": 3, "cols": 3})).unwrap()["id"].as_u64().unwrap();
+        let mut d = Document::clone(&s.doc().unwrap().doc);
+        let art = d.remove(NodeId(repeat)).unwrap();
+        d.symbols.push(Symbol { dynamic: false, name: "Tiles".into(), art });
+        let id = d.alloc_id();
+        let mut n = Node::new(id, NodeKind::SymbolInstance { symbol: "Tiles".into(), xf: Affine::IDENTITY });
+        *n.appearance = Appearance::basic(Paint::None, Paint::None, 0.0);
+        n.appearance.items[0].effects_mut().push(Effect { id: "path.offsetPath".into(), params: json!({"offset": 3}), visible: true });
+        d.insert(Some(d.layers[0].id), 0, n).unwrap();
+
+        let before = d.clone();
+        let mut files = Files { left: 100, ..Files::new() };
+        files.open_symbol(&mut d, id).unwrap();
+        let made = d.node(id).unwrap().count_with_masks() as u64;
+        assert!(made > 9, "nine copies: {made}");
+        assert_eq!(files.left, 100 - made);
+
+        d = before.clone();
+        let mut files = Files { left: made - 1, ..Files::new() };
+        assert!(files.open_symbol(&mut d, id).unwrap_err().to_string().contains("too many objects"));
+        assert!(d == before, "a refused symbol changes nothing");
     }
 
     /// A file looked at as the deepest one read is looked into again when it is placed directly.

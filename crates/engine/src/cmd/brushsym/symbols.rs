@@ -705,15 +705,19 @@ pub(crate) fn expands_as_drawn(inst: &Node) -> bool {
 /// visibility and lock: editable art ([`expanded_instance`]), or, for an instance on a perspective
 /// plane or with effects on its fills and strokes, the art drawn for it
 /// ([`crate::cmd::flatten::instance_group_as_drawn`]). The estimate of what it makes
-/// ([`expanded_bound`]) comes off `left`. → whether it was replaced; `None` when it does not fit.
+/// ([`expanded_bound`]) comes off `left`, and so do the objects drawn art has past it: the copies of
+/// a Repeat and the outlines of type. → whether it was replaced; `None` when it does not fit.
 pub(crate) fn expand_drawn_instance(d: &mut Document, id: NodeId, left: &mut u64) -> Result<Option<bool>> {
     let Some(inst) = d.node(id).cloned() else { return Ok(Some(false)) };
-    let Some(rest) = left.checked_sub(expanded_bound(d, &inst)) else { return Ok(None) };
+    let bound = expanded_bound(d, &inst);
+    let Some(rest) = left.checked_sub(bound) else { return Ok(None) };
     *left = rest;
     if !expands_as_drawn(&inst) {
         return expand_in_place(d, id).map(Some);
     }
     let Some(art) = crate::cmd::flatten::instance_group_as_drawn(d, &inst) else { return Ok(Some(false)) };
+    let Some(rest) = left.checked_sub((art.count_with_masks() as u64).saturating_sub(bound)) else { return Ok(None) };
+    *left = rest;
     let art = Node { id, visible: inst.visible, locked: inst.locked, ..d.reid(&art) };
     *d.node_mut(id).ok_or(EngineError::NoNode(id))? = art;
     Ok(Some(true))
