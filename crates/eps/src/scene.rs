@@ -193,11 +193,13 @@ impl Space {
 
 /// The color space a gradient's stops are written in: a process space, or one defined in the
 /// setup (a spot color's Separation space or a DeviceN space of spot and process inks) by name,
-/// with its number of components.
+/// with its number of components. At Level 2 it can be the tints of spot inks of these RGB colors
+/// at 100%, written in RGB as the inks printed over each other ([`overprinted`]).
 #[derive(Clone, Debug, PartialEq)]
 enum GradientSpace {
     Process(Space),
     Inks(String, usize),
+    Overprint(Vec<[f32; 3]>),
 }
 
 impl GradientSpace {
@@ -205,6 +207,7 @@ impl GradientSpace {
         match self {
             GradientSpace::Process(s) => s.n(),
             GradientSpace::Inks(_, n) => *n,
+            GradientSpace::Overprint(inks) => inks.len(),
         }
     }
 
@@ -212,7 +215,7 @@ impl GradientSpace {
     fn paper(&self, c: &[f32]) -> bool {
         match self {
             GradientSpace::Process(space) => space.paper(c),
-            GradientSpace::Inks(..) => c.iter().all(|v| *v <= 0.0),
+            GradientSpace::Inks(..) | GradientSpace::Overprint(_) => c.iter().all(|v| *v <= 0.0),
         }
     }
 }
@@ -259,6 +262,13 @@ impl SpotInk {
 /// How much of the light of an RGB component an ink of component `v` takes away at 100%.
 fn light_taken(v: f32) -> f64 {
     1.0 - f64::from(v)
+}
+
+/// The RGB color of `tints` of the spot inks `inks` (their RGB colors at 100%) printed over each
+/// other: each component is the product of the light each ink leaves of it, as the tint transform
+/// of [`Scene::device_n_space`] works it out.
+fn overprinted(inks: &[[f32; 3]], tints: &[f32]) -> [f32; 3] {
+    inks.iter().zip(tints).fold([1.0; 3], |left, (ink, tint)| std::array::from_fn(|j| left[j] * (1.0 - tint * (1.0 - ink[j]))))
 }
 
 /// One drawing of an overprinting colorized image: the name of the color space it is drawn in
@@ -570,6 +580,16 @@ impl<'a> Scene<'a> {
             Ink::Process(Space::Rgb, [r, g, b, _]) => Some([r, g, b]),
             _ => None,
         }
+    }
+
+    /// The RGB alternate of spot swatch `name` ([`Self::rgb_alternate`]), without defining its
+    /// Separation space; `None` when it has a CMYK one or `name` isn't a spot swatch.
+    fn spot_rgb(&self, name: &str) -> Option<[f32; 3]> {
+        if name == vectorcraft_color::swatch::REGISTRATION {
+            return None;
+        }
+        let sw = self.doc.swatch(name).filter(|s| s.spot)?;
+        self.rgb_alternate(&self.doc.linked_color(sw.paint.color()?, true), &self.colorant_name(name))
     }
 
     /// The colorant name spot swatch `name` is written under: its own name, except that `All`
@@ -1345,7 +1365,9 @@ impl<'a> Scene<'a> {
     /// color a stretch ([`vectorcraft_color::Gradient::reached_stops`]) name the inks, a spot ink
     /// only above a tint of 0 or with process plates; the others are written with no ink. `None` for a gradient without a
     /// spot ink, and, with a warning, for one whose inks can't be kept or that is mixed by the
-    /// Perceptual method or around the hue wheel; it is then written in process colors.
+    /// Perceptual method or around the hue wheel; it is then written in process colors. At Level 2,
+    /// also with a warning, spot inks that would share an RGB alternate at Level 3 give their tints
+    /// to be written in RGB ([`GradientSpace::Overprint`]), so both levels have the same colors.
     fn ink_stops(&mut self, g: &vectorcraft_color::Gradient) -> Option<(GradientSpace, RawStops)> {
         let doc = self.doc;
         let spot_of = |s: &vectorcraft_color::GradientStop| -> Option<String> {
@@ -1418,7 +1440,10 @@ impl<'a> Scene<'a> {
             GradientSpace::Inks(format!("VCsp{i}"), 1)
         } else if self.o.level != Level::Three {
             self.warn(SPOT_GRADIENTS_L2);
-            return None;
+            if !process.is_empty() {
+                return None;
+            }
+            GradientSpace::Overprint(names.iter().map(|n| self.spot_rgb(n)).collect::<Option<_>>()?)
         } else {
             let Some(space) = self.device_n_space(&process, &names) else {
                 self.warn(SPOT_GRADIENTS_SHARED);
@@ -1838,6 +1863,8 @@ impl<'a> Scene<'a> {
         let name = match space {
             GradientSpace::Process(s) => s.name(),
             GradientSpace::Inks(name, _) => name,
+            // Level 2 only, which has no smooth shadings.
+            GradientSpace::Overprint(_) => return,
         };
         ps::push_shading(&mut self.body, kind, name, coords, space.n(), stops);
     }
@@ -1864,6 +1891,10 @@ impl<'a> Scene<'a> {
                 let _ = write!(self.body, "{name} setcolorspace ");
                 push_nums(&mut self.body, &c.iter().map(|v| f64::from(*v)).collect::<Vec<_>>());
                 self.line("setcolor");
+            }
+            GradientSpace::Overprint(inks) => {
+                let [r, g, b] = overprinted(inks, c);
+                self.set_ink(Ink::Process(Space::Rgb, [r, g, b, 0.0].map(unit)));
             }
         }
     }

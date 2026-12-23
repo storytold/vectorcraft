@@ -1403,6 +1403,44 @@ fn a_gradient_between_two_spot_inks_defined_in_rgb_opens_with_its_colors_between
     assert_eq!(g.stops.len(), 2, "{:?}", g.stops);
 }
 
+/// Level 2 writes a gradient between two spot inks in process colors, and Level 3 in a DeviceN
+/// space. Halfway both show what the document shows in RGB, the inks printed over each other, and
+/// the even mix of the inks' amounts in CMYK.
+#[test]
+fn a_gradient_between_two_spot_inks_has_the_same_middle_at_both_levels() {
+    let (navy, moss) = (Color::rgb(0.0, 0.0, 0.3), Color::rgb(0.0, 0.3, 0.0));
+    let channels = |c: &Color| match *c {
+        Color::Rgb { r, g, b } => vec![r, g, b],
+        Color::Cmyk { c, m, y, k } => vec![c, m, y, k],
+        _ => vec![],
+    };
+    let holds = |colors: &[Color], want: &[f32]| {
+        let near = |c: Vec<f32>| c.len() == want.len() && c.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-2);
+        colors.iter().any(|c| near(channels(c)))
+    };
+    for kind in [GradientKind::Linear, GradientKind::Radial, GradientKind::Conic] {
+        for level in [Level::Two, Level::Three] {
+            let bands = |stops: Vec<GradientStop>| {
+                let mut d = spot_gradient_doc_of(Gradient::new(kind, stops));
+                d.swatches.extend([spot_swatch("Navy Ink", navy), spot_swatch("Moss Ink", moss)]);
+                let out = export(&d, &EpsOptions { level, compatible_gradients: true, ..opts(&d) }, None, None).unwrap();
+                assert_eq!(text(&out).contains("/DeviceN ["), level == Level::Three, "{kind:?} at {level:?}");
+                (fill_colors(&import(&out.bytes).unwrap().document), d)
+            };
+            let (colors, d) = bands(vec![spot_stop(0.0, "Navy Ink", navy, 1.0), spot_stop(1.0, "Moss Ink", moss, 1.0)]);
+            let Some(Paint::Gradient(g)) = fill_paints(&d).pop() else { panic!("the document has the gradient") };
+            let shown = vectorcraft_doc::inks::shown_gradient(&d, &g.gradient).unwrap().sample(0.5).0;
+            assert!(is_rgb(shown, [0.25, 0.325, 0.325]), "the document's middle: {shown:?}");
+            assert!(holds(&colors, &channels(&shown)), "{kind:?} at {level:?}: {colors:?}");
+            assert!(!holds(&colors, &[0.0, 0.15, 0.15]), "{kind:?} at {level:?} mixes the display colors: {colors:?}");
+            assert!(holds(&colors, &[0.0, 0.0, 0.3]) && holds(&colors, &[0.0, 0.3, 0.0]), "{kind:?} at {level:?}, the ends: {colors:?}");
+
+            let (colors, _) = bands(vec![spot_stop(0.0, "Gold Ink", GOLD, 1.0), spot_stop(1.0, "Leaf Ink", LEAF, 1.0)]);
+            assert!(holds(&colors, &[0.5, 0.1, 0.9, 0.05]), "{kind:?} at {level:?} in CMYK: {colors:?}");
+        }
+    }
+}
+
 #[test]
 fn an_image_colorized_with_a_spot_ink_defined_in_rgb_has_the_color_of_a_plain_one() {
     let image = |paint: Paint, level: Level| {
