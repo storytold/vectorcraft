@@ -31,25 +31,15 @@ pub struct PaintDefaults {
     /// the option on again, new art takes only its basic fill and stroke.
     pub inherited: bool,
     /// The patterns taken out of these paints while the document in front lacks them
-    /// ([`PaintDefaults::settle_patterns`]); every value equals every other.
+    /// ([`PaintDefaults::settle_patterns`]), and whether the fill and stroke are untouched defaults
+    /// ([`PaintDefaults::follow_color_mode`]); every value equals every other.
     pub patterns: super::KeptPatterns,
 }
 
 impl Default for PaintDefaults {
-    /// White fill, 1 pt black stroke, nothing else.
+    /// White fill, 1 pt black stroke, nothing else, in RGB ([`PaintDefaults::for_mode`]).
     fn default() -> Self {
-        Self {
-            fill: Paint::solid(vectorcraft_color::Color::WHITE),
-            stroke: Paint::solid(vectorcraft_color::Color::BLACK),
-            stroke_width: 1.0,
-            appearance: None,
-            opacity: 1.0,
-            blend: Default::default(),
-            style: None,
-            style_doc: None,
-            inherited: false,
-            patterns: Default::default(),
-        }
+        Self::for_mode(vectorcraft_doc::ColorMode::Rgb)
     }
 }
 
@@ -414,6 +404,10 @@ pub struct ToolContext<'a> {
     /// Selection & Anchor Display → Show handles when multiple anchors are selected: off, Direct
     /// Selection shows and drags handles only while a single anchor is selected.
     pub handles_multiple: bool,
+    /// Selection & Anchor Display → Cmd/Ctrl-Drag Scales Both Handles in Proportion (off by
+    /// default): on, a Direct Selection Cmd/Ctrl-drag of a direction handle scales both of its
+    /// anchor's handles by one factor, each on its own line, instead of mirroring the opposite one.
+    pub cmd_drag_scales_handles: bool,
     /// Selection & Anchor Display → Hide Corner Widget for angles greater than (degrees): corners
     /// wider than this show no Live Corners widget.
     pub corner_widget_max_angle: f64,
@@ -465,6 +459,10 @@ pub struct ToolContext<'a> {
     /// Smart Guides → Snap to Last Location: a selection moved by dragging goes back to where the
     /// move began while it is within Snapping Tolerance of it ([`guides::Targets::snap_back`]).
     pub snap_to_last_location: bool,
+    /// Smart Guides → Snap Moved Objects by Nearest Point: a selection dragged from inside its art
+    /// lands its nearest anchor or edge on the other art's paths
+    /// ([`guides::Targets::snap_moved_art`]).
+    pub snap_moved_nearest: bool,
     /// Smart Guides → Snapping Scope: the art whose anchors, edges, centres, gaps and glyphs give
     /// snap targets ([`Self::snap_art`]); the whole document by default.
     pub snap_scope: guides::SnapScope,
@@ -645,6 +643,7 @@ impl ToolContext<'_> {
             painted_live_art_only: false,
             fill_only: false,
             painted_coverage: false,
+            hides_below: false,
             hide_templates: false,
             type_path_only: self.type_path_only,
             scope: self.isolation,

@@ -382,6 +382,26 @@ fn text_in_a_style_its_family_lacks_is_named_in_a_warning() {
     }
 }
 
+/// Type in an installed font without a glyph for one of its characters is named in one warning,
+/// however many objects are set in it. The same type in a font that has them all gives none (#13858).
+#[test]
+fn text_in_a_font_without_some_of_its_characters_is_named_in_a_warning() {
+    for (family, name, characters) in [("Pdffew Sans", "PdffewSans-Regular", "Hambur"), ("Pdffull Sans", "PdffullSans-Regular", "Hamburg")] {
+        let font = vectorcraft_text::test_fonts::limited_font(family, name, characters).unwrap();
+        assert_eq!(vectorcraft_text::FontDb::global().add_font(font), 1);
+        let font = format!("<< /Type /Font /Subtype /Type1 /BaseFont /{name} >>");
+        // 20 pt lines 100 pt apart: up to 40 pt (two ems) apart they become one type object.
+        let bytes = super::actual_text::custom_pdf("(Hamburg) Tj 0 -100 Td (Hamburg) Tj", font.as_bytes(), "", &[]);
+        let r = import_with_report(&bytes, &ImportOptions::default()).unwrap();
+        let t = texts(&r.document);
+        assert_eq!(t.iter().map(TextObject::plain_text).collect::<Vec<_>>(), ["Hamburg", "Hamburg"], "{name}");
+        assert_eq!(t[0].first_style().font_family, family);
+        let notes: Vec<&String> = r.warnings.iter().filter(|w| vectorcraft_text::UnavailableFonts::is_note(w)).collect();
+        let want = (family == "Pdffew Sans").then(|| format!("{}: Pdffew Sans Regular", vectorcraft_text::LACKING_GLYPHS_NOTE));
+        assert_eq!(notes, want.iter().collect::<Vec<_>>(), "{name}");
+    }
+}
+
 #[test]
 fn a_single_upright_glyph_comes_in_as_vertical_type_and_takes_no_horizontal_glyphs() {
     use crate::import_text::{Look, Placement, TextLine, Upright};
