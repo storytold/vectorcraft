@@ -344,7 +344,28 @@ fn break_link_of_sheared_symbol_keeps_nested_box_angle() {
     assert_eq!(angle(&s, inst), 0.0);
     expand_instance(&mut s, "symbol.breakLink", inst);
     let angles = art_angles(&s);
+    assert!(
+        angles.iter().all(|a| near(*a, 0.0) || near(*a, 90.0)),
+        "every nested box keeps its definition angle after vertical shear + breakLink: {angles:?}"
+    );
     assert!(angles.iter().any(|a| near(*a, 90.0)), "nested 90° box must stay 90° after breakLink: {angles:?}");
+}
+
+#[test]
+fn break_link_of_rotated_stretched_reset_symbol_keeps_reset_box_angle() {
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 0.0, 80.0, 40.0);
+    let b = rect(&mut s, 100.0, 0.0, 40.0, 40.0);
+    sel(&mut s, &[a, b]);
+    let inst = id_of(&s.execute("symbol.new", &json!({"name": "ObliqueReset"})).unwrap());
+    sel(&mut s, &[inst]);
+    s.execute("object.rotate", &json!({"angle": 45})).unwrap();
+    s.execute("object.scale", &json!({"sx": 200, "sy": 100, "basis": "page"})).unwrap();
+    s.execute("object.resetBoundingBox", &json!({})).unwrap();
+    assert_eq!(angle(&s, inst), 0.0);
+    expand_instance(&mut s, "symbol.breakLink", inst);
+    let angles = art_angles(&s);
+    assert!(angles.iter().all(|a| near(*a, 0.0)), "every nested box keeps the reset 0° angle after breakLink: {angles:?}");
 }
 
 #[test]
