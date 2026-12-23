@@ -210,6 +210,45 @@ fn effective_range_query_reports_strokes_and_paints_as_drawn() {
     }
 }
 
+/// A stroke read with `effective` and given back is no undo step, also when the scale and its inverse
+/// don't give the stored lengths back exactly. A length too large for a number as drawn is an error.
+#[test]
+fn an_effective_stroke_given_back_is_no_undo_step() {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::Dash;
+
+    let mut s = session();
+    let id = create(&mut s, 12.0);
+    s.execute("object.scale", &json!({"ids": [id.0], "sx": 150, "sy": 150})).unwrap();
+    let set_dash = |s: &mut Session, length: f64| {
+        let node = Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap();
+        let NodeKind::Text(t) = &mut node.kind else { panic!("expected text") };
+        let style = &mut t.runs[0].style;
+        (style.stroke, style.stroke_width) = (Paint::solid(Color::BLACK), 0.1);
+        style.stroke_dash = Some(Dash { pattern: vec![length, 0.3], offset: 0.1, align_corners: false });
+    };
+    set_dash(&mut s, 0.1);
+    // Options alone leave the lengths as they are.
+    s.execute("text.setRangeStyle", &json!({"id": id.0, "strokeOptions": {"cap": "round"}})).unwrap();
+    let stored = text(&s, id).runs;
+    assert_eq!(stored[0].style.stroke_width, 0.1);
+
+    let shown = s.execute("text.getRange", &json!({"id": id.0, "effective": true})).unwrap()["runs"][0]["style"].clone();
+    let dash = &shown["stroke_dash"];
+    let options = json!({"weight": shown["stroke_width"], "dash": dash["pattern"], "dashOffset": dash["offset"]});
+    near(shown["stroke_width"].as_f64().unwrap(), 0.15);
+    let steps = s.doc().unwrap().history.undo.len();
+    s.execute("text.setRangeStyle", &json!({"id": id.0, "strokeOptions": options})).unwrap();
+    assert_eq!(text(&s, id).runs, stored);
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps, "the stroke it already has is no undo step");
+
+    set_dash(&mut s, f64::MAX);
+    assert!(s.execute("text.getRange", &json!({"id": id.0})).is_ok());
+    for story in [false, true] {
+        assert!(s.execute("text.getRange", &json!({"id": id.0, "effective": true, "story": story})).is_err(), "story: {story}");
+    }
+}
+
 /// With `story`, each frame's runs take that frame's own scale, and one frame with a collapsed
 /// transform makes the query an error.
 #[test]

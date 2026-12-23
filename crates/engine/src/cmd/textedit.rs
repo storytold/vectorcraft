@@ -78,7 +78,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Get Text Range",
             [],
             None,
-            "{id, start?, end?, effective?: bool = false, story?: bool = false (the whole text of the threaded story `id` is a frame of, its frames in thread order; no `start` or `end`)} → {text, runs: [{text, style, inline?}], length}; effective takes the type's scale into the runs: size, leading, baseline shift, stroke weight, dashes, contour gradient distance and the raise of an inline graphic are in document points, pattern tiles and placed gradients have the size they are drawn at, and the horizontal scale is the transformed one (under an uneven scale strokes and contour distances take the mean scale, as text.setRangeStyle takes them), and characters with a collapsed transform are an error; default returns stored local styles for rich-text copying",
+            "{id, start?, end?, effective?: bool = false, story?: bool = false (the whole text of the threaded story `id` is a frame of, its frames in thread order; no `start` or `end`)} → {text, runs: [{text, style, inline?}], length}; effective takes the type's scale into the runs: size, leading, baseline shift, stroke weight, dashes, contour gradient distance and the raise of an inline graphic are in document points, pattern tiles and placed gradients have the size they are drawn at, and the horizontal scale is the transformed one (under an uneven scale strokes and contour distances take the mean scale, as text.setRangeStyle takes them), and characters with a collapsed transform, or with a length too large for a number at that size, are an error; default returns stored local styles for rich-text copying",
             has_doc,
             get_range
         ),
@@ -426,7 +426,30 @@ fn effective_runs(t: &TextObject, runs: Vec<TextRun>) -> Result<Vec<TextRun>> {
     if runs.iter().any(|r| t.effective_char_style(&r.style).is_none()) {
         return Err(bad("text.getRange", "text transform is collapsed or unrepresentable"));
     }
-    Ok(t.fragment_to_document(TypeFragment { runs, ..Default::default() }).runs)
+    let shown = t.fragment_to_document(TypeFragment { runs, ..Default::default() }).runs;
+    if !shown.iter().all(lengths_finite) {
+        return Err(bad("text.getRange", "a stroke, dash, gradient or pattern length is too large at the size it is drawn at"));
+    }
+    Ok(shown)
+}
+
+/// Whether the lengths and placements of `run`'s strokes, paints and inline graphic are finite:
+/// JSON has no other numbers.
+fn lengths_finite(run: &TextRun) -> bool {
+    let paint_finite = |paint: &Paint| match paint {
+        Paint::Pattern { xf, .. } => xf.is_finite(),
+        Paint::Gradient(g) => {
+            g.geom.as_ref().is_none_or(|v| [Some(v.start), Some(v.end), v.focal].iter().flatten().all(|p| p.is_finite()) && v.aspect.is_finite())
+                && g.freeform.as_ref().is_none_or(|f| f.points.iter().all(|p| p.at.is_finite()))
+                && g.contour().is_none_or(|c| c.distance.is_finite())
+        }
+        Paint::None | Paint::Solid { .. } => true,
+    };
+    let st = &run.style;
+    st.stroke_width.is_finite()
+        && st.stroke_dash.as_ref().is_none_or(|d| d.offset.is_finite() && d.pattern.iter().all(|v| v.is_finite()))
+        && [&st.fill, &st.stroke].into_iter().all(paint_finite)
+        && run.inline.as_ref().is_none_or(|i| i.baseline_shift.is_finite())
 }
 
 /// `text.getRange {id, story: true}`: the whole text of the story `id` is a frame of, its thread's

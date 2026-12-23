@@ -222,12 +222,24 @@ impl StrokeChange {
     }
 
     /// [`Self::apply_char`] to type drawn at mean scale `k` (its `xf`'s): the weight and dash
-    /// lengths are document-space, the character stroke is drawn in text space.
+    /// lengths are document-space, the character stroke is drawn in text space. A weight or dash
+    /// length that comes back within rounding of the stored one stays the stored one.
     pub(crate) fn apply_char_scaled(&self, style: &mut CharStyle, k: f64) {
         let mut st = style.stroke_layer();
         scale_layer(&mut st, k);
         self.apply(&mut st);
         scale_layer(&mut st, 1.0 / k);
+        // `text.getRange {effective: true}` rounds a length by up to 1e-9 of it.
+        let keep = |v: &mut f64, stored: f64| {
+            if (*v - stored).abs() <= stored.abs() * 2e-9 {
+                *v = stored;
+            }
+        };
+        keep(&mut st.width, style.stroke_width);
+        if let (Some(dash), Some(stored)) = (&mut st.dash, &style.stroke_dash) {
+            dash.pattern.iter_mut().zip(&stored.pattern).for_each(|(v, stored)| keep(v, *stored));
+            keep(&mut dash.offset, stored.offset);
+        }
         style.set_stroke_layer(&st);
     }
 }
