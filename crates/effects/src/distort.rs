@@ -3,7 +3,8 @@
 use craft_geom::kurbo::ParamCurveArclen;
 use craft_geom::{Affine, Anchor, ParamCurve, PathData, Point, Rect, SubPath, Vec2};
 use craft_pathops::addons::pathtools::insert_at;
-use serde_json::Value;
+use serde_json::{Map, Value};
+use vectorcraft_doc::Appearance;
 
 use crate::util::{
     catmull_rom, fit_piece, flag, map_handles_within, map_nonlinear_within, mean_size, noise, normal_at, num, pieces, seed, seg_cubic, smooth_points,
@@ -193,7 +194,7 @@ pub(crate) fn transform_offsets(ps: &[Value], path: &PathData) -> Option<Vec<Vec
 pub(crate) const MAX_SCALE: f64 = 100_000.0;
 pub(crate) const MAX_MOVE: f64 = 1.0e7;
 /// The Transform effect's copies stop before one reaches further than this (pt) from the origin.
-const MAX_REACH: f64 = 1.0e9;
+pub(crate) const MAX_REACH: f64 = 1.0e9;
 /// Most anchors a Transform effect's copies make of a path, the original included: 1000 copies of
 /// a 2000-anchor path. Stacked Transform effects multiply their copies (three of 1000 copies make
 /// a thousand million of one square), so the limit is on the result, not on each effect's count.
@@ -287,20 +288,19 @@ pub(crate) fn transform_map(b: Rect, p: &Value, seed: u64) -> (Affine, usize) {
 }
 
 /// The one transformation of the Transform effect with params `p` on an object of bounds `b`
-/// (the reference point lies on them; `seed` for Random), whatever Transform Objects says. Each
-/// copy applies it once more to the last.
+/// (the reference point lies on them, unless [`pin_reference`] found it; `seed` for Random),
+/// whatever Transform Objects says. Each copy applies it once more to the last.
 pub(crate) fn transform_affine(b: Rect, p: &Value, seed: u64) -> Affine {
     let random = flag(p, "random", false);
     // The share (0..1) of value `k` applied.
     let share = |k: u64| if random { (noise(seed, k, 0, 0) + 1.0) / 2.0 } else { 1.0 };
     let scale = |key: &str, k: u64| 1.0 + (num(p, key, 100.0).clamp(-MAX_SCALE, MAX_SCALE) / 100.0 - 1.0) * share(k);
     let reflect = |key: &str| if flag(p, key, false) { -1.0 } else { 1.0 };
-    let o = craft_geom::reference_point(b, num(p, "reference", 4.0).clamp(0.0, 8.0) as usize).to_vec2();
+    let o = pinned_reference(p).unwrap_or_else(|| craft_geom::reference_point(b, reference(p))).to_vec2();
     let m = move_values(p);
     let mut moved = Vec2::new(m.x * share(2), m.y * share(3));
     if let Some(map) = move_map(p) {
-        let to = map * moved.to_point();
-        moved = Vec2::new(to.x.clamp(-MAX_REACH, MAX_REACH), to.y.clamp(-MAX_REACH, MAX_REACH));
+        moved = mapped_move(map, moved);
     }
     let (h, v) = if flag(p, SCALE_SHARES_SWAPPED, false) { (1, 0) } else { (0, 1) };
     // Reflect X flips the x coordinates (left to right), Reflect Y the y coordinates.
@@ -326,10 +326,104 @@ pub(crate) fn move_values(p: &Value) -> Vec2 {
 /// The [`MOVE_MAP`] of params `p`, its coefficients small enough that what it gives of a move
 /// within [`MAX_MOVE`] is finite. `None` when there is none or it is not four numbers.
 pub(crate) fn move_map(p: &Value) -> Option<Affine> {
+    let [a, b, c, d] = numbers(p.get(MOVE_MAP)?)?;
+    Some(Affine::new([a, b, c, d, 0.0, 0.0]))
+}
+
+/// The `N` numbers of `v`, each at most 1e290 from 0. `None` when it is not `N` numbers.
+fn numbers<const N: usize>(v: &Value) -> Option<[f64; N]> {
     const LARGEST: f64 = 1.0e290;
-    let [a, b, c, d] = p.get(MOVE_MAP)?.as_array()?.as_slice() else { return None };
-    let within = |v: &Value| Some(v.as_f64()?.clamp(-LARGEST, LARGEST));
-    Some(Affine::new([within(a)?, within(b)?, within(c)?, within(d)?, 0.0, 0.0]))
+    let v: &[Value; N] = v.as_array()?.as_slice().try_into().ok()?;
+    let mut out = [0.0; N];
+    for (out, v) in out.iter_mut().zip(v) {
+        *out = v.as_f64()?.clamp(-LARGEST, LARGEST);
+    }
+    Some(out)
+}
+
+/// The parameter of a Transform effect in placed art that holds the linear map `[a, b, c, d]` of a
+/// placement that does not keep the corners of the art's bounds: a turn by other than a quarter, or
+/// a skew. The effect's `reference` is then one of the nine points on the bounds of the art as its
+/// file has it ([`pin_reference`]).
+pub(crate) const REFERENCE_MAP: &str = "referenceMap";
+/// The parameter in which [`pin_reference`] keeps the point `[x, y]` it finds. It is only in the
+/// params an effect runs with.
+const REFERENCE_POINT: &str = "referencePoint";
+
+/// Which of the nine reference points the Transform effect with params `p` is about.
+pub(crate) fn reference(p: &Value) -> usize {
+    num(p, "reference", 4.0).clamp(0.0, 8.0) as usize
+}
+
+/// The [`REFERENCE_MAP`] of params `p`, scaled so that its largest coefficient is 1: the point it
+/// gives does not depend on its scale. `None` when there is none, or it has no inverse.
+pub(crate) fn reference_map(p: &Value) -> Option<Affine> {
+    let m: [f64; 4] = numbers(p.get(REFERENCE_MAP)?)?;
+    let largest = m.iter().fold(0.0, |most: f64, v| most.max(v.abs()));
+    let [a, b, c, d] = m.map(|v| v / largest);
+    let map = Affine::new([a, b, c, d, 0.0, 0.0]);
+    (map.is_finite() && map.determinant().abs() > 1e-9).then_some(map)
+}
+
+/// Finds the reference point of effect `id` with merged params `p` when it is a Transform effect in
+/// art that a placement turned or skewed ([`REFERENCE_MAP`]). `measure` gives the reference box of
+/// the geometry the effect takes, moved by the map it is given, which turns the geometry back to
+/// how its file has it. The point goes in `p` in place of the map, and [`transform_affine`] uses it.
+pub(crate) fn pin_reference(id: &str, p: &mut Value, measure: impl FnOnce(Affine) -> Option<Rect>) {
+    if id != "distort.transform" {
+        return;
+    }
+    let Some(map) = reference_map(p) else { return };
+    let Some(b) = measure(map.inverse()) else { return };
+    let at = map * craft_geom::reference_point(b, reference(p));
+    if at.is_finite()
+        && let Some(p) = p.as_object_mut()
+    {
+        p.remove(REFERENCE_MAP);
+        p.insert(REFERENCE_POINT.into(), serde_json::json!([at.x, at.y]));
+    }
+}
+
+/// The point [`pin_reference`] found for params `p`, at most [`MAX_REACH`] along each axis.
+fn pinned_reference(p: &Value) -> Option<Point> {
+    let [x, y] = numbers(p.get(REFERENCE_POINT)?)?.map(|v| v.clamp(-MAX_REACH, MAX_REACH));
+    Some(Point::new(x, y))
+}
+
+/// Prepares the stored params `cur` of effect `id` for the values `new`: another reference point for
+/// a Transform effect is one of the nine on the object's own bounds, so the map that a placement
+/// gave the effect ([`REFERENCE_MAP`]) goes, unless `new` gives another map.
+pub fn pick_reference(id: &str, cur: &mut Map<String, Value>, new: &mut Map<String, Value>) {
+    let at = |p: &Map<String, Value>| p.get("reference").and_then(Value::as_f64);
+    if id == "distort.transform" && at(new).is_some_and(|at_new| at_new != at(cur).unwrap_or(4.0)) {
+        if new.get(REFERENCE_MAP) == cur.get(REFERENCE_MAP) {
+            new.remove(REFERENCE_MAP);
+        }
+        cur.remove(REFERENCE_MAP);
+    }
+}
+
+/// Leaves out of `look`, copied from one object for others, the maps that a placement gave the
+/// object's Transform effects ([`REFERENCE_MAP`]): the others were not placed with it.
+pub fn forget_reference_maps(look: &mut Appearance) {
+    let items = look.items.iter_mut().flat_map(|i| i.effects_mut().iter_mut());
+    for e in look.effects.iter_mut().chain(items).filter(|e| e.id == "distort.transform") {
+        if let Some(p) = e.params.as_object_mut() {
+            p.remove(REFERENCE_MAP);
+        }
+    }
+}
+
+/// Can a Transform effect read `v` as the map of a placement (`moveMap`, `referenceMap`): four
+/// finite numbers?
+pub fn valid_placement_map(v: &Value) -> bool {
+    v.as_array().is_some_and(|m| m.len() == 4 && m.iter().all(|c| c.as_f64().is_some_and(f64::is_finite)))
+}
+
+/// Move `v` through the [`MOVE_MAP`] `map`, at most [`MAX_REACH`] along each axis.
+pub(crate) fn mapped_move(map: Affine, v: Vec2) -> Vec2 {
+    let to = map * v.to_point();
+    Vec2::new(to.x.clamp(-MAX_REACH, MAX_REACH), to.y.clamp(-MAX_REACH, MAX_REACH))
 }
 
 /// Tweak: random displacement of anchors and/or control points.

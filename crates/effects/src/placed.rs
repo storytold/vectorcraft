@@ -282,17 +282,30 @@ fn set_params<const N: usize>(e: &mut Effect, values: [(&str, f64); N]) {
 
 /// Makes Transform effect `e` follow `a`, the linear part of the placement: it scales, turns and
 /// reflects the placed art as it did the art of the file ([`Turn::placed`]), about the point that
-/// its reference point is placed at, and its move takes `moves`. A random move that turns, and one
+/// its reference point is placed at ([`crate::distort::REFERENCE_MAP`] where the bounds of the
+/// placed art do not have that point), and its move takes `moves`. A random move that turns, and one
 /// longer than the effect takes once placed, keep the file's values and take `moves` as their
-/// [`crate::distort::MOVE_MAP`].
+/// [`crate::distort::MOVE_MAP`]. A move that the file's own map takes past the largest reach
+/// follows as the file draws it, except a random one, whose limit then applies once placed.
 fn follow_transform_effect(e: &mut Effect, a: Affine, moves: Affine) {
     let p = crate::merged_params(&e.id, &e.params);
     let num = |key, default| crate::util::num(&p, key, default);
     let flag = |key| crate::util::flag(&p, key, false);
     let random = flag("random");
-    let offset = crate::distort::move_values(&p);
+    let mut offset = crate::distort::move_values(&p);
+    let mut map = moves;
     // Art placed in a file that is itself placed can have a map already.
-    let map = crate::distort::move_map(&p).map_or(moves, |inner| moves * inner);
+    if let Some(inner) = crate::distort::move_map(&p) {
+        let drawn = crate::distort::mapped_move(inner, offset);
+        if random || drawn.to_point() == inner * offset.to_point() {
+            map = moves * inner;
+        } else {
+            // The file draws the move at the largest reach: the placement takes that move.
+            let long = crate::distort::MAX_REACH / crate::distort::MAX_MOVE;
+            offset = drawn / long;
+            map = moves * Affine::scale(long);
+        }
+    }
     let to = map * offset.to_point();
     let fits = to.x.abs().max(to.y.abs()) <= crate::distort::MAX_MOVE;
     let [xx, xy, yx, yy, _, _] = map.as_coeffs();
@@ -323,16 +336,26 @@ fn follow_transform_effect(e: &mut Effect, a: Affine, moves: Affine) {
         e.params["reflectX"] = serde_json::json!(placed.reflect[0]);
         e.params["reflectY"] = serde_json::json!(placed.reflect[1]);
     }
-    // The bounds of the art keep their corners under reflections and quarter turns only.
-    if keeps_axes(a) || swaps_axes(a) {
-        let at = num("reference", 4.0).clamp(0.0, 8.0) as usize;
-        let to = a * Point::new((at % 3) as f64 - 1.0, (at / 3) as f64 - 1.0);
-        let near = SAME * largest(a);
+    // The bounds of the art keep their corners under reflections and quarter turns only. Under any
+    // other placement the effect finds its point on the bounds that the art has in its file. A move
+    // alone is the same about every point, but Random can take a part of a full turn.
+    let whole = crate::distort::reference_map(&p).map_or(a, |inner| a * inner);
+    if keeps_axes(whole) || swaps_axes(whole) {
+        let at = crate::distort::reference(&p);
+        let to = whole * Point::new((at % 3) as f64 - 1.0, (at / 3) as f64 - 1.0);
+        let near = SAME * largest(whole);
         let step = |v: f64| if v.abs() <= near { 1 } else { usize::from(v > 0.0) * 2 };
         let placed = step(to.y) * 3 + step(to.x);
         if placed != at {
             e.params["reference"] = serde_json::json!(placed);
         }
+        if let Some(p) = e.params.as_object_mut() {
+            p.remove(crate::distort::REFERENCE_MAP);
+        }
+    } else if whole.is_finite() && turn != Turn::NONE {
+        let [xx, xy, yx, yy, _, _] = whole.as_coeffs();
+        set_params(e, []);
+        e.params[crate::distort::REFERENCE_MAP] = serde_json::json!([xx, xy, yx, yy]);
     }
 }
 
@@ -346,6 +369,8 @@ struct Turn {
 }
 
 impl Turn {
+    const NONE: Self = Self { rotate: 0.0, scale: [100.0, 100.0], reflect: [false, false] };
+
     fn linear(self) -> Affine {
         let [x, y] = self.signed();
         Affine::rotate(-self.rotate.to_radians()) * Affine::scale_non_uniform(x, y)
@@ -451,6 +476,73 @@ fn follow_look(look: &mut Appearance, a: Affine, up: Later) -> Later {
         follow_effects(item.effects_mut(), a, below);
     }
     below
+}
+
+/// Gives the Transform effects in `n`, art of a placed document that joins a document, only the
+/// parameters that the effect's dialog and commands show ([`plain_transform`]), in its opacity masks
+/// too.
+pub fn plain_transforms(n: &mut Node) {
+    if !holds_placed_transform(n) {
+        return;
+    }
+    let plain = |look: &mut Appearance| {
+        look.effects.iter_mut().for_each(plain_transform);
+        look.items.iter_mut().flat_map(|item| item.effects_mut()).for_each(plain_transform);
+    };
+    if look_holds(&n.appearance, is_placed_transform) {
+        plain(&mut n.appearance);
+    }
+    if let NodeKind::Text(t) = &mut n.kind
+        && let Some(path) = t.type_path_paint.as_deref_mut()
+    {
+        plain(path);
+    }
+    if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
+        plain_transforms(Arc::make_mut(&mut mask.art));
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        plain_transforms(Arc::make_mut(c));
+    }
+}
+
+/// Puts the [`crate::distort::MOVE_MAP`] of Transform effect `e` into its move and drops
+/// [`crate::distort::SCALE_SHARES_SWAPPED`]. A move over the longest one the effect takes becomes
+/// that long in its own direction. With Random on, the move and scales then take shares of the
+/// values they show.
+fn plain_transform(e: &mut Effect) {
+    if !is_placed_transform(e) {
+        return;
+    }
+    if let Some(map) = crate::distort::move_map(&e.params) {
+        let most = crate::distort::MAX_MOVE;
+        let to = crate::distort::mapped_move(map, crate::distort::move_values(&e.params));
+        let fit = most / to.x.abs().max(to.y.abs()).max(most);
+        set_params(e, [("moveH", (to.x * fit).clamp(-most, most)), ("moveV", (to.y * fit).clamp(-most, most))]);
+    }
+    if let Some(p) = e.params.as_object_mut() {
+        p.remove(crate::distort::MOVE_MAP);
+        p.remove(crate::distort::SCALE_SHARES_SWAPPED);
+    }
+}
+
+/// Whether `e` is a Transform effect with parameters that [`follow_transform_effect`] adds.
+fn is_placed_transform(e: &Effect) -> bool {
+    e.id == TRANSFORM && [crate::distort::MOVE_MAP, crate::distort::SCALE_SHARES_SWAPPED].iter().any(|key| e.params.get(*key).is_some())
+}
+
+/// Whether an effect of `look`, on the object or on a fill or stroke, is one that `is` finds.
+fn look_holds(look: &Appearance, is: impl Fn(&Effect) -> bool) -> bool {
+    look.effects.iter().chain(look.items.iter().flat_map(|item| item.effects())).any(is)
+}
+
+/// Whether `n`, its opacity masks included, holds an effect that [`plain_transform`] changes.
+fn holds_placed_transform(n: &Node) -> bool {
+    let mut found = false;
+    walk_with_masks(n, &mut |n| {
+        found |= look_holds(&n.appearance, is_placed_transform)
+            || matches!(&n.kind, NodeKind::Text(t) if t.type_path_paint.as_deref().is_some_and(|path| look_holds(path, is_placed_transform)));
+    });
+    found
 }
 
 /// Whether the placement does more than move the file's art.

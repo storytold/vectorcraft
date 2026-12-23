@@ -358,7 +358,7 @@ pub(in super::super) const ENVELOPE_EFFECT_INCOMPLETE: &str = "Expand Envelope: 
 /// outline completely, when a geometry effect that the distorted content replaces could not be
 /// applied in full, or when the resources of a placed document can't join `d`.
 fn expand_envelope(d: &mut Document, id: NodeId) -> Result<()> {
-    use vectorcraft_render::effects::{expanded_live_group, fresh_ids_with, try_live_outlines, try_whole_effects};
+    use vectorcraft_render::effects::{expanded_live_group, fresh_ids_with, plain_transforms, try_live_outlines, try_whole_effects};
     let n = d.node(id).cloned().ok_or(EngineError::NoNode(id))?;
     // The ids of the envelope's objects, those in mask art included, and 0, of generated objects.
     let mut own = HashSet::from([NodeId(0)]);
@@ -381,6 +381,8 @@ fn expand_envelope(d: &mut Document, id: NodeId) -> Result<()> {
     // The ids that the objects of placed documents and symbols have in their files and symbols.
     let mut foreign = HashSet::new();
     if let Some(placed) = &placed {
+        // The Transform effects left on the art can be edited now.
+        plain_transforms(&mut g);
         super::super::place::adopt::copy_added(d, placed, &mut g);
         vectorcraft_doc::swatches::walk_with_masks(&g, &mut |n| {
             if !own.contains(&n.id) {

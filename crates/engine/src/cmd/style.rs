@@ -216,9 +216,11 @@ fn unitized(mut ap: Appearance, from: Option<Rect>) -> Appearance {
 /// The appearance a new or redefined style takes from `n`: its own. A group without fills or
 /// strokes of its own lends those of its topmost painted object, and type its characters' fill
 /// and stroke. Placed gradients come relative to the unit box (from the bounds of the object
-/// they're on). The pen pressure of strokes stays with their own path.
+/// they're on). The pen pressure of strokes stays with their own path, and what a placement gave the
+/// reference points of Transform effects with their own object.
 pub(crate) fn captured(n: &Node) -> Appearance {
     let mut ap = (*n.appearance).clone().without_pressure();
+    vectorcraft_render::effects::forget_reference_maps(&mut ap);
     if !ap.items.is_empty() {
         return unitized(ap, n.geometric_bounds());
     }

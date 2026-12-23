@@ -2198,10 +2198,13 @@ fn placed_eps_files_included_300_deep_open() {
     let dir = Folder::new("placed-eps-300-deep");
     let path = dir.file("deep.eps");
     write(&path, vectorcraft_testkit::ai::nested_included_eps(300).as_bytes());
-    let mut s = session();
-    open(&mut s, &path);
-    let mut placed = 0;
-    s.doc().unwrap().doc.visit_placed(|_, _| placed += 1);
+    let placed = vectorcraft_testkit::with_stack(2 << 20, || {
+        let mut s = session();
+        open(&mut s, &path);
+        let mut placed = 0;
+        s.doc().unwrap().doc.visit_placed(|_, _| placed += 1);
+        placed
+    });
     assert_eq!(placed, 1);
 }
 
@@ -3386,12 +3389,15 @@ fn an_effect_on_a_placed_document_keeps_the_scale_of_its_symbols_strokes() {
 fn live_art_of_a_placed_document_takes_its_scale() {
     use vectorcraft_render::effects;
 
-    /// The stroke widths and the horizontal shadow offsets in `n`, the art of its symbols included.
+    /// The widths of the painted strokes and the horizontal shadow offsets in `n`, the art of its
+    /// symbols included. The page's rectangle, which clips the file's art, paints no stroke.
     fn measure(doc: &Document, n: &Node, out: &mut (Vec<f64>, Vec<f64>)) {
         out.1.extend(n.appearance.effects.iter().filter(|e| e.id == "stylize.dropShadow").filter_map(|e| e.params["x"].as_f64()));
         match &n.kind {
             NodeKind::SymbolInstance { .. } => measure(doc, &effects::outline_object(Some(doc), n).unwrap(), out),
-            NodeKind::Path { .. } | NodeKind::Compound { .. } => out.0.extend(n.appearance.stroke().map(|s| s.width)),
+            NodeKind::Path { .. } | NodeKind::Compound { .. } => {
+                out.0.extend(n.appearance.stroke().filter(|s| !s.paint.is_none()).map(|s| s.width));
+            }
             _ => n.children().into_iter().flatten().for_each(|c| measure(doc, c, out)),
         }
     }
@@ -3543,6 +3549,38 @@ fn transform_turns_in_live_art_of_a_placed_document_follow_the_placement() {
         let mut found = vec![];
         live_art_placed_by(&src, xf).walk(&mut |n| found.extend(n.appearance.effects.iter().map(|e| keys.map(|k| e.params[k].as_f64().unwrap()))));
         assert_eq!(found, [want], "{xf:?}");
+    }
+}
+
+/// A Transform effect that turns the art of a placed document by 180 degrees about its top left
+/// corner turns it about that corner of the art in a document placed at an angle, reflected or
+/// skewed: the art ends beside the corner, where the file has it.
+#[test]
+fn a_transform_in_live_art_of_a_turned_placed_document_keeps_its_reference_point() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Folder::new("placed-live-pivot");
+    let mut d = Document::new(100.0, 50.0);
+    let mut art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 40.0)), look(RED));
+    let params = json!({"rotate": 180, "reference": 0});
+    art.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+    let src = dir.file("pivot.vectorcraft");
+    write_with_effect(&src, d, art, "path");
+    let turn = craft_geom::Affine::rotate(std::f64::consts::FRAC_PI_4);
+    for xf in [
+        turn,
+        turn * craft_geom::Affine::scale_non_uniform(-1.6, 1.6),
+        craft_geom::Affine::new([1.0, 0.0, 0.5, 1.0, 20.0, 0.0]),
+        turn * craft_geom::Affine::scale_non_uniform(2.0, 1.0),
+    ] {
+        let mut found = vec![];
+        live_art_placed_by(&src, xf).walk(&mut |n| {
+            if let Some(path) = n.path_data().filter(|_| !n.appearance.effects.is_empty()) {
+                found.extend(vectorcraft_render::effects::apply_geometry(&n.appearance.effects, path, path.bounds().unwrap()).bounds());
+            }
+        });
+        let want = xf.transform_rect_bbox(Rect::new(-70.0, -20.0, 10.0, 10.0));
+        let near = |b: &Rect| [b.x0 - want.x0, b.y0 - want.y0, b.x1 - want.x1, b.y1 - want.y1].iter().all(|d| d.abs() < 1e-6);
+        assert!(found.len() == 1 && found.iter().all(near), "{xf:?}: {found:?}, expected {want:?}");
     }
 }
 
@@ -3739,6 +3777,83 @@ fn symbols_given_as_their_art_in_live_art_combine_as_their_instances_do() {
             assert_eq!(pieces, [0.5], "{faded}");
         }
         assert!(shadows.len() == 1 && (shadows[0] - 8.0).abs() < 1e-6, "{faded}: {shadows:?}");
+    }
+}
+
+/// Expand Envelope stores the art given in place of a symbol instance. Under a Pathfinder effect
+/// its pieces keep the instance's opacity after the document is saved and opened again.
+#[test]
+fn expanded_symbol_art_keeps_the_opacity_of_its_pieces_in_a_saved_file() {
+    use vectorcraft_render::effects;
+
+    fn pieces(doc: &Document) -> Vec<f32> {
+        let mut out = vec![];
+        doc.walk(|n| out.extend(effects::pathfinder_children(None, n, None).into_iter().flatten().map(|c| c.opacity)));
+        out
+    }
+
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Folder::new("placed-expanded-symbol-art");
+    let mut d = Document::new(100.0, 50.0);
+    let mut instance = shaded_instance(&mut d);
+    instance.opacity = 0.5;
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(instance)]);
+    group.appearance.effects.push(vectorcraft_doc::Effect { id: "pathfinder.add".into(), params: json!({}), visible: true });
+    let src = dir.file("pathfinder.vectorcraft");
+    write_with_effect(&src, d, group, "path");
+
+    let mut s = session();
+    let id = place(&mut s, &src);
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("object.scale", &json!({"sx": 160})).unwrap();
+    s.execute("object.envelope.makeWithMesh", &json!({"rows": 1, "cols": 1})).unwrap();
+    // The Pathfinder effect stays on the bent art.
+    s.execute("object.envelope.options", &json!({"distortAppearance": false})).unwrap();
+    s.execute("object.envelope.expand", &json!({})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    assert!(!doc.has_placed());
+    assert_eq!(pieces(doc), [0.5], "expanded");
+    let saved = vectorcraft_format::load(&vectorcraft_format::save_file(doc)).unwrap();
+    assert_eq!(pieces(&saved), [0.5], "saved and opened again");
+}
+
+/// A Transform effect that Expand Envelope leaves live on the art of a turned placed document shows
+/// its move in the values that can be edited, with Random on and for a move over the longest one.
+#[test]
+fn expanded_placed_art_shows_the_moves_of_its_transform_effects() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Folder::new("placed-expanded-transform");
+    let (random, long) = (json!({"moveH": 80, "scaleH": 150, "random": true}), json!({"moveH": 1.0e7}));
+    for (i, params) in [random, long].into_iter().enumerate() {
+        for (angle, scale) in [(30.0_f64, 200), (90.0, 200)] {
+            let mut d = Document::new(100.0, 50.0);
+            let mut art = rect(502, 0.0, 10.0, look(RED));
+            art.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params: params.clone(), visible: true });
+            d.raise_next_id(1000);
+            let src = dir.file(&format!("move{i}.vectorcraft"));
+            write_with_effect(&src, d, art, "path");
+
+            let mut s = session();
+            let id = place(&mut s, &src);
+            s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+            s.execute("object.scale", &json!({"sx": scale})).unwrap();
+            s.execute("object.rotate", &json!({"angle": angle})).unwrap();
+            s.execute("object.envelope.makeWithMesh", &json!({"rows": 1, "cols": 1})).unwrap();
+            s.execute("object.envelope.options", &json!({"distortAppearance": false})).unwrap();
+            s.execute("object.envelope.expand", &json!({})).unwrap();
+            let doc = &s.doc().unwrap().doc;
+            assert!(!doc.has_placed());
+            let mut effects = vec![];
+            doc.walk(|n| effects.extend(n.appearance.effects.iter().map(|e| e.params.clone())));
+            let [e] = effects.as_slice() else { panic!("one effect stays: {effects:?}") };
+            for hidden in ["moveMap", "scaleSharesSwapped"] {
+                assert!(e.get(hidden).is_none(), "turned by {angle}: {e} has {hidden}");
+            }
+            let (h, v) = (e["moveH"].as_f64().unwrap().abs(), e["moveV"].as_f64().unwrap().abs());
+            let (sin, cos) = angle.to_radians().sin_cos();
+            let across = (h * sin - v * cos).abs();
+            assert!(h.max(v) > 0.0 && across < 1e-6 * h.max(v), "turned by {angle}: {e} does not move along the turned axis");
+        }
     }
 }
 
