@@ -194,6 +194,26 @@ pub const STORAGE_IMPORTS: &str = r#"(import "env" "vc_settings_get" (func $vc_s
   (import "env" "vc_cache_write" (func $vc_cache_write (param i32 i32 i32 i32) (result i32)))
   (import "env" "vc_cache_clear" (func $vc_cache_clear (param i32 i32) (result i32)))"#;
 
+/// The file import of plug-in API level 8 ([`crate::host::IMPORTS`]), as `$vc_file_read`; a manifest
+/// that uses it lists `files.read`.
+pub const FILE_IMPORT: &str = r#"(import "env" "vc_file_read" (func $vc_file_read (param i32 i64 i32 i32) (result i32)))"#;
+
+/// A plug-in of API level 8 whose `vc_run` runs `first`, which may call the file import
+/// ([`FILE_IMPORT`]), then returns at most `cap` bytes of the run's first picked file, or `none`
+/// when it can't read the file with handle 1.
+pub fn returning_file(manifest: &str, first: &str, cap: usize, none: &str) -> String {
+    let run = format!(
+        r#"(local $got i32) {first}
+    (local.set $got (call $vc_file_read (i32.const 1) (i64.const 0) (i32.const {OUTPUT_AT}) (i32.const {cap})))
+    (if (i32.lt_s (local.get $got) (i32.const 0))
+      (then (return (i64.or (i64.shl (i64.const {len}) (i64.const 32)) (i64.const {STOPPED_AT})))))
+    (i64.or (i64.shl (i64.extend_i32_u (local.get $got)) (i64.const 32)) (i64.const {OUTPUT_AT}))"#,
+        len = none.len(),
+    );
+    let extra = format!(r#"{FILE_IMPORT} (data (i32.const {STOPPED_AT}) "{}")"#, string(none));
+    module(manifest, &run, &extra, (OUTPUT_AT + cap).div_ceil(0x1_0000) as u32 + 1)
+}
+
 /// A plug-in of API level 2 (its manifest gives `api` 2 and lists `progress`) that imports the
 /// host functions ([`HOST_IMPORTS`]) and whose `vc_run` runs `first`, which may call them, then
 /// returns `output`.
@@ -219,7 +239,8 @@ pub fn cooperating(manifest: &str, steps: u64, stopped: &str, output: &str) -> S
     with_imports(manifest, &imports, &first, output)
 }
 
-/// Where [`cooperating`] keeps what it returns when it is cancelled.
+/// Where [`cooperating`] keeps what it returns when it is cancelled, and [`returning_file`] what it
+/// returns when it can't read its file.
 const STOPPED_AT: usize = 0x8000;
 
 /// A plug-in that counts `steps` down before it returns `output`. Each step costs a few
