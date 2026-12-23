@@ -44,7 +44,7 @@ pub fn outline_object(doc: Option<&Document>, n: &Node) -> Option<Node> {
             })?;
             // The instance draws the definition's root even when the definition is hidden.
             art.visible = true;
-            let turn = vectorcraft_doc::orient::placed_turn(n.bbox_angle, *xf);
+            let turn = if vectorcraft_doc::orient::has_shear(*xf) { 0.0 } else { vectorcraft_doc::orient::placed_turn(n.bbox_angle, *xf) };
             if turn != 0.0 {
                 art.turn_boxes(turn);
             }

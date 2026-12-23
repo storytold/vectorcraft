@@ -305,6 +305,58 @@ fn saved_shears_without_keep_box_angle_replay_with_the_old_tracking() {
     assert!(!same(old, kept), "{old:?} vs {kept:?}");
 }
 
+#[test]
+fn vertical_shear_of_graph_keeps_graph_angle_on_data_edit() {
+    let mut s = session();
+    let g =
+        id_of(&s.execute("graph.create", &json!({"type": "column", "x": 100, "y": 100, "width": 200, "height": 120, "rows": [[1], [2]]})).unwrap());
+    sel(&mut s, &[g]);
+    s.execute("object.shear", &json!({"axis": "vertical", "angle": 20})).unwrap();
+    let graph_angle = s.doc().unwrap().doc.node(g).unwrap().extras().graph.as_ref().unwrap().angle;
+    assert_eq!(graph_angle, 0.0, "graph angle stays unchanged after vertical shear");
+    assert_eq!(angle(&s, g), 0.0, "graph box angle stays unchanged after vertical shear");
+    s.execute("graph.setData", &json!({"id": g.0, "rows": [[2], [3]]})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.node(g).unwrap().extras().graph.as_ref().unwrap().angle, 0.0);
+    assert_eq!(angle(&s, g), 0.0);
+}
+
+#[test]
+fn vertical_shear_of_guide_path_keeps_box_angle() {
+    let mut s = session();
+    s.execute("guide.add", &json!({"vertical": false, "pos": 100})).unwrap();
+    s.execute("guide.select", &json!({"indexes": [0]})).unwrap();
+    let r = s.execute("object.shear", &json!({"axis": "vertical", "angle": 20, "guideLines": false})).unwrap();
+    let path = NodeId(r["ids"][0].as_u64().unwrap());
+    assert_eq!(angle(&s, path), 0.0, "guide path created by a shear keeps an upright box");
+}
+
+#[test]
+fn break_link_of_sheared_symbol_keeps_nested_box_angle() {
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 0.0, 80.0, 40.0);
+    sel(&mut s, &[a]);
+    s.execute("object.rotate", &json!({"angle": 90})).unwrap();
+    let b = rect(&mut s, 120.0, 0.0, 40.0, 40.0);
+    sel(&mut s, &[a, b]);
+    let inst = id_of(&s.execute("symbol.new", &json!({"name": "Sheared"})).unwrap());
+    sel(&mut s, &[inst]);
+    s.execute("object.shear", &json!({"axis": "vertical", "angle": 20})).unwrap();
+    assert_eq!(angle(&s, inst), 0.0);
+    expand_instance(&mut s, "symbol.breakLink", inst);
+    let angles = art_angles(&s);
+    assert!(angles.iter().any(|a| near(*a, 90.0)), "nested 90° box must stay 90° after breakLink: {angles:?}");
+}
+
+#[test]
+fn object_shear_rejects_non_object_params() {
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 0.0, 50.0, 50.0);
+    sel(&mut s, &[a]);
+    for bad in [json!([]), json!("shear"), json!(15), json!(true), json!(null)] {
+        assert!(s.execute("object.shear", &bad).is_err(), "{bad} must return an error instead of panicking");
+    }
+}
+
 /// A non-uniform scale along rotated axes tracks the x-axis image, as before: only a shear
 /// opts out and keeps the box angle. A group turned 45° with a child reset to 0° takes the
 /// child to atan(1/3) under the scale a scale tool commits along the turned box.

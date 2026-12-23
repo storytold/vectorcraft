@@ -104,6 +104,14 @@ pub fn transformed_angle(angle: f64, a: Affine) -> f64 {
     }
 }
 
+/// Whether `xf` tilts its axes out of perpendicular (a shear / skew).
+pub fn has_shear(xf: Affine) -> bool {
+    let [a, b, c, d, _, _] = xf.as_coeffs();
+    let lx = a.hypot(b);
+    let ly = c.hypot(d);
+    lx > 1e-9 && ly > 1e-9 && (a * c + b * d).abs() > 1e-6 * lx * ly
+}
+
 /// The turn (counter-clockwise degrees) from the boxes of art placed by a symbol instance's
 /// transform `xf` to the instance's own box at `angle`: 0 while the box turns with the transform,
 /// otherwise the change Reset Bounding Box made to it. Under a mirroring `xf` the instance's box can

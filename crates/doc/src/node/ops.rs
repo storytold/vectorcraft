@@ -814,7 +814,9 @@ impl Node {
     /// a graph's art is drawn square to.
     fn transform_extras(&mut self, a: Affine, sc: &Scaling) {
         let Some(e) = self.extras_if_any() else { return };
-        if let Some(graph) = &mut e.graph {
+        if let Some(graph) = &mut e.graph
+            && !sc.keep_box_angle
+        {
             graph.angle = crate::orient::transformed_angle(graph.angle, a);
         }
         if let Some(dimension) = &mut e.dimension {

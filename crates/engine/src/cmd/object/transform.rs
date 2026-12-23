@@ -591,7 +591,8 @@ fn apply_transform_moving_guides(
     let objects = transforms_objects(p);
     let drawn = is_drawn(p);
     let (turn_box, guide_lines) = guide_options(s, p);
-    let angled = angled_guides(turn_box, guide_lines);
+    let keep_box_angle = bool_or(p, "keepBoxAngle", false);
+    let angled = angled_guides(turn_box && !keep_box_angle, guide_lines);
     let mut sc = if Scaling::factor(xf).is_some() { scaling(s, p) } else { Scaling::default() };
     // The places of `ids`, found in one walk for Transform Patterns and for the edit below.
     let paths = s.doc()?.doc.index_paths(ids.iter().copied());
@@ -600,7 +601,7 @@ fn apply_transform_moving_guides(
     let is_translation = is_translation(xf);
     sc.repeater_extent = can_resize_repeater_extent(xf) && repeater_extent(s, p);
     // Shear operations keep the boxes' angles (a shear slants the axes instead of turning them).
-    sc.keep_box_angle = bool_or(p, "keepBoxAngle", false);
+    sc.keep_box_angle = keep_box_angle;
     if sc.repeater_extent {
         s.note_journal("repeaterExtent", json!(true));
     }
@@ -1200,6 +1201,9 @@ pub fn shear_tangent(angle: f64) -> std::result::Result<f64, String> {
 }
 
 pub(super) fn shear(s: &mut Session, p: &Value) -> Result<Value> {
+    if !p.is_object() {
+        return Err(bad("object.shear", "params must be an object"));
+    }
     check_numbers(p, &["angle"], "object.shear")?;
     check_switches(p, &TRANSFORM_SWITCHES, "object.shear")?;
     check_origin(p, "object.shear")?;

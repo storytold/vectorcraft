@@ -673,7 +673,7 @@ impl<'a> CharacterOutlines<'a> {
             (painted, Vec::new())
         };
         placed.visible = true;
-        let turn = vectorcraft_doc::orient::placed_turn(node.bbox_angle, xf);
+        let turn = if vectorcraft_doc::orient::has_shear(xf) { 0.0 } else { vectorcraft_doc::orient::placed_turn(node.bbox_angle, xf) };
         if turn != 0.0 {
             placed.turn_boxes(turn);
         }

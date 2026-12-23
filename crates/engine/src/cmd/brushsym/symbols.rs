@@ -560,7 +560,7 @@ fn expanded_instance(d: &mut Document, inst: &Node) -> Option<Node> {
     let sym = d.symbols.iter().find(|s| &s.name == symbol)?;
     let art = vectorcraft_doc::symbol_overrides::instance_art(&sym.art, inst);
     let mut art = d.place_symbol_art(symbol, &art, *xf)?;
-    let turn = vectorcraft_doc::orient::placed_turn(inst.bbox_angle, *xf);
+    let turn = if vectorcraft_doc::orient::has_shear(*xf) { 0.0 } else { vectorcraft_doc::orient::placed_turn(inst.bbox_angle, *xf) };
     if turn != 0.0 {
         art.turn_boxes(turn);
     }
