@@ -828,8 +828,8 @@ struct Reader<'a> {
     symbols_own_size: bool,
     /// The header's `%%Creator` names Illustrator.
     illustrator_creator: bool,
-    /// The header's `%%Creator` names a version whose crop areas aren't its artboards.
-    crops_before_artboards: bool,
+    /// The header's `%%Creator` names a version whose crop areas are its artboards.
+    crops_are_artboards: bool,
     /// The header has [`crate::ai_editing::PATTERN_RASTER_CANVAS`].
     pattern_raster_canvas: bool,
     /// This reader reads a pattern's definition whose images are written about the canvas point of
@@ -1075,7 +1075,7 @@ impl<'a> Reader<'a> {
             canvas_scale: 1.0,
             symbols_own_size: false,
             illustrator_creator: false,
-            crops_before_artboards: false,
+            crops_are_artboards: false,
             pattern_raster_canvas: false,
             tile_images_about_canvas: false,
             ruler_units: None,

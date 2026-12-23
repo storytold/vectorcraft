@@ -132,11 +132,11 @@ fn crop_area(entry: &[V], i: usize) -> Option<AiArtboard> {
     Some(board)
 }
 
-/// Does the creator line `creator` name a version before 14, whose crop areas are not its
-/// artboards?
-pub(super) fn crops_before_artboards(creator: &[u8]) -> bool {
+/// Does the creator line `creator` name a version whose crop areas are its artboards: 14 or later?
+/// The crop areas of an earlier or an unnamed version aren't.
+pub(super) fn crops_are_artboards(creator: &[u8]) -> bool {
     let last = creator.rsplit(|b| *b == b' ').next().and_then(|v| std::str::from_utf8(v).ok());
-    last.and_then(|v| v.split('.').next()?.parse::<u32>().ok()).is_some_and(|major| major < 14)
+    last.and_then(|v| v.split('.').next()?.parse::<u32>().ok()).is_some_and(|major| major >= 14)
 }
 
 /// The `AI Auto Rasterize` dictionary of the `/Document` (Document Raster Effects Settings) into
@@ -253,14 +253,14 @@ const ARTBOARD_ARRAY: &[u8] = b"%_; (ArtboardArray) ,";
 const CROP_AREA_ARRAY: &[u8] = b"%_; (CropAreaArray) ,";
 
 /// Where the entry of `data` that holds the artboards ends: the `ArtboardArray`'s key, else the
-/// `CropAreaArray`'s in a file whose crop areas are its artboards ([`crops_before_artboards`], from
+/// `CropAreaArray`'s in a file whose crop areas are its artboards ([`crops_are_artboards`], from
 /// the creator line in the header comments).
 fn artboards_end(data: &[u8]) -> Option<usize> {
     let end = |key: &[u8]| Some(data.windows(key.len()).rposition(|w| w == key)? + key.len());
     end(ARTBOARD_ARRAY).or_else(|| {
         let mut header = data.split(|b| matches!(b, b'\n' | b'\r')).take_while(|line| !line.starts_with(b"%%EndComments"));
         let creator = header.find_map(|line| line.strip_prefix(b"%%Creator:"));
-        if creator.is_some_and(|c| crops_before_artboards(c.trim_ascii())) { None } else { end(CROP_AREA_ARRAY) }
+        if creator.is_some_and(|c| crops_are_artboards(c.trim_ascii())) { end(CROP_AREA_ARRAY) } else { None }
     })
 }
 
@@ -1138,7 +1138,7 @@ impl<'a> Reader<'a> {
             raster_settings(r, &mut self.doc);
         }
         let Some(holder) = find_holder(o, "ArtboardArray", 0) else {
-            if !self.crops_before_artboards {
+            if self.crops_are_artboards {
                 self.crop_areas(o);
             }
             return;
@@ -2438,14 +2438,12 @@ mod tests {
         assert!(crop_area(&[], 0).is_none());
     }
 
-    /// Crop areas are the artboards from version 14 on: an earlier version's creator line says they
-    /// aren't, and one without a version number doesn't.
+    /// Crop areas are the artboards from version 14 on, not in an earlier version's file or one
+    /// whose creator line has no version number.
     #[test]
     fn crop_areas_are_artboards_from_version_14() {
-        assert!(crops_before_artboards(b"Some App 13.0"));
-        assert!(crops_before_artboards(b"Some App 13.0.2"));
-        assert!(!crops_before_artboards(b"Some App 14.0"));
-        assert!(!crops_before_artboards(b"Some App"));
+        assert!(!crops_are_artboards(b"Some App 13.0.2"));
+        assert!(crops_are_artboards(b"Some App 14.0.2"));
         // Read from the array alone, the creator is found after a long comment too.
         let data = |version: &str| {
             format!(
@@ -2455,6 +2453,7 @@ mod tests {
             )
         };
         assert_eq!(active_artboard(data("13.0").as_bytes()), None);
+        assert_eq!(active_artboard(data("without a version").as_bytes()), None);
         assert_eq!(active_artboard(data("14.0").as_bytes()), Some(0));
     }
 
