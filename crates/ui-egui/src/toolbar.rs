@@ -238,20 +238,37 @@ pub(crate) fn tip(ctx: &egui::Context, t: &ToolInfo) -> String {
 /// Slots of the current layout, as Edit Toolbar left it: (category label for the first slot of a
 /// category, tool ids).
 pub(crate) fn slots(app: &VectorcraftApp) -> Vec<(Option<&'static str>, Vec<&'static str>)> {
-    if let Some(edited) = crate::edit_toolbar::edited_slots(app) {
-        edited
-    } else if app.ui.toolbar_advanced {
+    crate::edit_toolbar::edited_slots(app).unwrap_or_else(|| shipped_slots(app.ui.toolbar_advanced))
+}
+
+/// The slots of the Basic toolbar, or of the Advanced one, nobody edited: the tools of the installed
+/// plug-ins end the slot of the tool whose group they join, and a toolbar without that tool has them
+/// in its All Tools drawer only.
+pub(crate) fn shipped_slots(advanced: bool) -> Vec<(Option<&'static str>, Vec<&'static str>)> {
+    let mut slots: Vec<(Option<&'static str>, Vec<&'static str>)> = if advanced {
         TOOL_GROUPS.iter().map(|g| (None, g.iter().map(|t| t.id).collect())).collect()
     } else {
         BASIC.iter().flat_map(|(cat, ss)| ss.iter().enumerate().map(move |(i, s)| (if i == 0 { Some(*cat) } else { None }, s.to_vec()))).collect()
+    };
+    for (group, tool) in vectorcraft_tools::plugin_tool::joining() {
+        if let Some((_, slot)) = slots.iter_mut().find(|(_, s)| s.contains(&group)) {
+            slot.push(tool);
+        }
     }
+    slots
 }
 
 /// The slot a group of tools is in the rail's last-used memory: the index of its first tool in the
 /// catalog, which stays put while the user edits the toolbar. The Circle tool's group counts as
 /// coming right after the Ellipse tool, where its tools were before they had a group of their own,
-/// so that saved slots keep their tools. `None` for an id that names no tool.
+/// so that saved slots keep their tools. A slot a plug-in's tool leads has an id made from the tool's
+/// id, past the catalog's, installed or not. `None` for an id that names no tool.
 pub(crate) fn saved_slot_id(first: &str) -> Option<SlotId> {
+    if vectorcraft_tools::plugin_tool::plugin_id(first).is_some() {
+        // FNV-1a, written out because the ids are saved and so must not change with the toolchain.
+        let hash = first.bytes().fold(0x811c_9dc5_u32, |h, b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193));
+        return Some((hash | 1 << 31).min(SlotId::MAX - 1));
+    }
     static IDS: std::sync::OnceLock<std::collections::HashMap<&'static str, SlotId>> = std::sync::OnceLock::new();
     let ids = IDS.get_or_init(|| {
         let circles = vectorcraft_tools::catalog::group_of(vectorcraft_tools::circle::ID).map_or(&[][..], |g| vectorcraft_tools::TOOL_GROUPS[g]);
@@ -333,7 +350,9 @@ fn groups_of(app: &VectorcraftApp, owner: &Owner) -> Vec<Vec<&'static str>> {
     match owner {
         Owner::Tools => slots(app).into_iter().map(|(_, s)| s).collect(),
         Owner::Toolbar(id) => bar_of(&app.ui, *id)
-            .map(|bar| bar.slots.iter().map(|s| s.iter().filter_map(|id| tool_info(id).map(|t| t.id)).collect()).collect())
+            .map(|bar| bar.slots.iter().map(|s| s.iter().filter_map(|id| tool_info(id).map(|t| t.id)).collect::<Vec<_>>()))
+            // A slot that held only the tool of a plug-in that isn't installed now has none to show.
+            .map(|slots| slots.filter(|s| !s.is_empty()).collect())
             .unwrap_or_default(),
         Owner::Strip(parent, _) => groups_of(app, parent),
     }
@@ -916,9 +935,17 @@ pub fn open_options(app: &mut VectorcraftApp, tool: &str) -> Result<serde_json::
         }
         vectorcraft_tools::addons::parametric_shape::ID => crate::panel_docking::reveal_panel(app, crate::addons::pathtools::shape::ID),
         vectorcraft_tools::addons::smart_pen::ID => crate::panel_docking::reveal_panel(app, crate::addons::pen::ID),
+        // A plug-in's tool: the parameters its manifest declares.
+        _ if plugin_options(tool) => crate::dialogs::plugin::open_tool(app, tool),
         _ if vectorcraft_tools::tool_info(tool).is_none() => Err(format!("unknown tool `{tool}`")),
         _ => Err(no_options(tool)),
     }
+}
+
+/// Whether `tool` is an installed plug-in's tool that declares parameters.
+fn plugin_options(tool: &str) -> bool {
+    let id = vectorcraft_tools::plugin_tool::plugin_id(tool);
+    id.and_then(|id| vectorcraft_plugins::tool::named(id).ok()).is_some_and(|p| !p.manifest().params.is_empty())
 }
 
 /// The error [`open_options`] gives for a tool without options.
@@ -939,15 +966,16 @@ pub(crate) fn double_click_options(app: &mut VectorcraftApp, tool: &str) {
 /// Whether [`open_options`] opens a dialog of `tool`'s own options that needs no selection: the Liquify, freehand,
 /// Symbolism, Line Segment, Arc and grid tools' Tool Options, and those of the Circle, Curvature Circle, Three-Point
 /// Arc, Flare, Eyedropper, Blend, Perspective Grid, Dimension, Select by Path, Live Paint, Shape Builder, Fill Area and
-/// Objects on Path tools and of the add-on tools that have them. The tools whose options are a panel, a view command,
-/// an Object › Transform dialog or a dialog of the selection are left out, as is the Artboard tool, whose Artboard
-/// Options button is in the Properties panel's own Artboards section.
+/// Objects on Path tools, of the add-on tools that have them and of the plug-ins' tools that declare parameters. The
+/// tools whose options are a panel, a view command, an Object › Transform dialog or a dialog of the selection are left
+/// out, as is the Artboard tool, whose Artboard Options button is in the Properties panel's own Artboards section.
 pub fn has_options_dialog(tool: &str) -> bool {
     vectorcraft_tools::settings::LIQUIFY.contains(&tool)
         || vectorcraft_tools::settings::SYMBOLISM.contains(&tool)
         || crate::dialogs::freehand::TOOLS.contains(&tool)
         || crate::dialogs::shapes::OPTION_TOOLS.contains(&tool)
         || crate::addons::pathtools::has_options(tool)
+        || plugin_options(tool)
         || [
             vectorcraft_tools::circle::ID,
             vectorcraft_tools::curvature_circle::ID,

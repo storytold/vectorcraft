@@ -76,18 +76,18 @@ impl Place {
 
 // ---------- the model ----------
 
-/// A toolbar as it ships: the Basic toolbar's categories, or the Advanced toolbar's tool groups.
+/// A toolbar as it ships, with the tools of the installed plug-ins ([`crate::toolbar::shipped_slots`]):
+/// the Basic toolbar's categories, or the Advanced toolbar's tool groups.
 fn shipped(advanced: bool) -> Vec<ToolbarCategory> {
-    let strings = |s: &[&str]| s.iter().map(|id| id.to_string()).collect::<Vec<_>>();
-    if advanced {
-        let slots = TOOL_GROUPS.iter().map(|g| g.iter().map(|t| t.id.to_string()).collect()).collect();
-        vec![ToolbarCategory { name: None, slots }]
-    } else {
-        crate::toolbar::BASIC
-            .iter()
-            .map(|(cat, slots)| ToolbarCategory { name: Some(cat.to_string()), slots: slots.iter().map(|s| strings(s)).collect() })
-            .collect()
+    let mut out: Vec<ToolbarCategory> = vec![];
+    for (name, slot) in crate::toolbar::shipped_slots(advanced) {
+        let slot: Vec<String> = slot.into_iter().map(str::to_string).collect();
+        match out.last_mut() {
+            Some(cat) if name.is_none() => cat.slots.push(slot),
+            _ => out.push(ToolbarCategory { name: name.map(str::to_string), slots: vec![slot] }),
+        }
     }
+    out
 }
 
 fn current(edits: &mut ToolbarEdits, advanced: bool) -> &mut Option<Vec<ToolbarCategory>> {
@@ -254,11 +254,11 @@ pub(crate) fn copy_circle_choice(memory: &mut LastUsed<String>, edits: &ToolbarE
     }
 }
 
-/// Bring older layouts up to date ([`upgrade`]), then keep known tools, each once, and known
-/// category names. The flags report whether each older toolbar split an Ellipse-led group,
-/// Basic first and Advanced second. Without saved Basic edits, the flag covers the change
-/// to the old shipped Basic toolbar, which grouped Circle under Ellipse. The flags let
-/// [`move_circle_strip`] check the resulting groups before renaming a strip.
+/// Bring older layouts up to date ([`upgrade`]), then keep known tools and those of plug-ins that
+/// aren't installed now, each once, and known category names. The flags report whether each older
+/// toolbar split an Ellipse-led group, Basic first and Advanced second. Without saved Basic edits,
+/// the flag covers the change to the old shipped Basic toolbar, which grouped Circle under Ellipse.
+/// The flags let [`move_circle_strip`] check the resulting groups before renaming a strip.
 pub(crate) fn sanitize(edits: &mut ToolbarEdits) -> [bool; 2] {
     let split = [(false, edits.basic.as_deref()), (true, edits.advanced.as_deref())].map(|(advanced, cats)| {
         // In version 0, shipped Basic grouped Circle under Ellipse and shipped Advanced grouped it under Rectangle.
@@ -272,7 +272,7 @@ pub(crate) fn sanitize(edits: &mut ToolbarEdits) -> [bool; 2] {
         for c in cats.iter_mut() {
             c.name = c.name.as_deref().and_then(category).map(str::to_string);
             for s in &mut c.slots {
-                s.retain(|id| tool_info(id).is_some() && seen.insert(id.clone()));
+                s.retain(|id| vectorcraft_tools::plugin_tool::kept_in_toolbars(id) && seen.insert(id.clone()));
             }
         }
         prune(cats);
@@ -306,9 +306,21 @@ fn edit_custom(app: &mut VectorcraftApp, name: &str, f: impl FnOnce(&mut Vec<Too
     f(&mut cats)?;
     prune(&mut cats);
     bar.slots = cats.into_iter().flat_map(|c| c.slots).collect();
-    let (id, slots) = (bar.id, json!(bar.slots));
+    let (id, slots) = (bar.id, json!(known_slots(&bar.slots)));
     crate::custom_toolbars::keep_strips(app, id);
     Ok(slots)
+}
+
+/// Whether a toolbar shows `slot`: it holds a tool there is now. One with only the tools of plug-ins
+/// that aren't installed is kept and not shown.
+fn is_shown(slot: &[String]) -> bool {
+    slot.iter().any(|id| tool_info(id).is_some())
+}
+
+/// The slots of `slots` a toolbar shows ([`is_shown`]), with the tools there are now, as the `slot`
+/// param of `toolbar.addTool` counts them.
+pub(crate) fn known_slots(slots: &[Vec<String>]) -> Vec<Vec<&'static str>> {
+    slots.iter().filter(|s| is_shown(s)).map(|s| s.iter().filter_map(|id| tool_info(id).map(|t| t.id)).collect()).collect()
 }
 
 /// Change the toolbar the `toolbar` param names (none: the current Basic or Advanced toolbar).
@@ -332,17 +344,20 @@ fn slots_json(app: &VectorcraftApp) -> Value {
 fn target_slots(app: &VectorcraftApp) -> Vec<Vec<&'static str>> {
     let slots: Vec<Vec<&'static str>> =
         match crate::custom_toolbars::drawer_target(&app.ui).and_then(|name| crate::custom_toolbars::find(&app.ui, name)) {
-            Some(bar) => bar.slots.iter().map(|s| s.iter().filter_map(|id| tool_info(id).map(|t| t.id)).collect()).collect(),
+            Some(bar) => known_slots(&bar.slots),
             None => crate::toolbar::slots(app).into_iter().map(|(_, s)| s).collect(),
         };
     slots.into_iter().filter(|s| !s.is_empty()).collect()
 }
 
-/// Put `tool` by the slot numbered `slot` (over the toolbar's slots, 0 = the first; none or null:
-/// at the end), moving it if it is in the toolbar already. A tool appended to a toolbar left without
-/// categories starts one (`named`: under its own heading).
+/// Put `tool` by the slot numbered `slot` (over the slots the toolbar shows, 0 = the first; none or
+/// null: at the end), moving it if it is in the toolbar already. A tool appended to a toolbar left
+/// without categories starts one (`named`: under its own heading).
 fn add(cats: &mut Vec<ToolbarCategory>, tool: &str, slot: Option<&Value>, place: Place, named: bool) -> Result<(), String> {
-    let at: Vec<(usize, usize)> = cats.iter().enumerate().flat_map(|(c, cat)| (0..cat.slots.len()).map(move |s| (c, s))).collect();
+    let shown = |(c, cat): (usize, &ToolbarCategory)| {
+        cat.slots.iter().enumerate().filter(|(_, slot)| is_shown(slot)).map(|(s, _)| (c, s)).collect::<Vec<_>>()
+    };
+    let at: Vec<(usize, usize)> = cats.iter().enumerate().flat_map(shown).collect();
     let bad_slot = || {
         let (key, min, max, x) = ("slot", 0, at.len().saturating_sub(1), slot.unwrap_or(&Value::Null));
         format!("`{key}` must be a whole number between {min} and {max} (got {x})")
@@ -486,6 +501,7 @@ fn heading(id: &str) -> &'static str {
         return addon;
     }
     match id {
+        _ if vectorcraft_tools::plugin_tool::plugin_id(id).is_some() => PLUGINS,
         _ if id.starts_with("symbol") => "Symbols",
         _ if id.ends_with("Graph") => "Graph",
         _ if id.starts_with("perspective") => "Perspective",
@@ -496,8 +512,19 @@ fn heading(id: &str) -> &'static str {
     }
 }
 
-/// The headings in order, each with its tools in the toolbar's order.
-pub(crate) fn sections() -> &'static [(&'static str, Vec<&'static ToolInfo>)] {
+/// The heading of the installed plug-ins' tools, the last one.
+const PLUGINS: &str = "Plug-ins";
+
+/// The headings in order, each with its tools in the toolbar's order, the installed plug-ins' last.
+pub(crate) fn sections() -> Vec<(&'static str, Vec<&'static ToolInfo>)> {
+    let plugins = vectorcraft_tools::catalog::plugin_tools();
+    let mut out = built_in_sections().to_vec();
+    out.extend((!plugins.is_empty()).then_some((PLUGINS, plugins)));
+    out
+}
+
+/// [`sections`] without the plug-ins' tools.
+fn built_in_sections() -> &'static [(&'static str, Vec<&'static ToolInfo>)] {
     static SECTIONS: OnceLock<Vec<(&'static str, Vec<&'static ToolInfo>)>> = OnceLock::new();
     SECTIONS.get_or_init(|| {
         let mut out: Vec<(&'static str, Vec<&'static ToolInfo>)> = crate::toolbar::BASIC.iter().map(|(cat, _)| (*cat, vec![])).collect();
@@ -518,11 +545,19 @@ type Heading = (&'static str, Vec<&'static [ToolInfo]>);
 
 /// The headings in order, each with the flyout groups listed under it (a group under the heading
 /// most of its tools have, the first tool's on a tie), each in its tools' order: what the drawer
-/// frames together.
-fn groups() -> &'static [Heading] {
+/// frames together. The installed plug-ins' tools come last, each by itself.
+fn groups() -> Vec<Heading> {
+    let plugins: Vec<&'static [ToolInfo]> = vectorcraft_tools::catalog::plugin_tools().into_iter().map(std::slice::from_ref).collect();
+    let mut out = built_in_groups().to_vec();
+    out.extend((!plugins.is_empty()).then_some((PLUGINS, plugins)));
+    out
+}
+
+/// [`groups`] without the plug-ins' tools.
+fn built_in_groups() -> &'static [Heading] {
     static GROUPS: OnceLock<Vec<Heading>> = OnceLock::new();
     GROUPS.get_or_init(|| {
-        let mut out: Vec<Heading> = sections().iter().map(|(cat, _)| (*cat, vec![])).collect();
+        let mut out: Vec<Heading> = built_in_sections().iter().map(|(cat, _)| (*cat, vec![])).collect();
         for g in TOOL_GROUPS.iter().chain(vectorcraft_tools::addons::GROUPS) {
             let Some(first) = g.first() else { continue };
             let count = |h: &str| g.iter().filter(|t| heading(t.id) == h).count();

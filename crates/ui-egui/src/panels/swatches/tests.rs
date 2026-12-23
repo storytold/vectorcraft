@@ -2990,6 +2990,11 @@ fn a_library_panels_gradient_tile_mixes_evenly_between_two_names_of_one_ink() {
         panel.frame();
         assert_eq!(duotones_overprint(&mut panel), [overprints], "Warm 2 is another ink than the library's Warm: {overprints}");
     }
+    panel.app().run("swatch.library.add", json!({"library": id, "names": ["Duotone"]})).unwrap();
+    let added = Arc::clone(&panel.app().session.active().unwrap().doc);
+    let Some(Paint::Gradient(g)) = added.swatch("Duotone").map(|w| &w.paint) else { panic!("the gradient is added") };
+    let links: Vec<_> = g.gradient.stops.iter().map(|s| s.swatch.as_deref()).collect();
+    assert_eq!(links, [Some("Warm 2"), Some("Warm 2")], "both ends of the added gradient link to the document's copy");
 }
 
 /// The Swatches panel keeps a pattern swatch's image across idle frames and renders it again when the document's
@@ -3100,6 +3105,14 @@ fn a_pattern_swatch_is_keyed_by_what_its_art_uses() {
     let mut redrawn = d.clone();
     redrawn.symbols.iter_mut().filter(|s| s.name == "Badge").for_each(|s| s.art = square(905, Paint::solid(Color::BLACK)));
     assert_eq!(changed(&redrawn), ["Badges"], "a symbol's new art");
+
+    let mut sliced = d.clone();
+    sliced.set_symbol_nine_slice("Badge", Some(vectorcraft_doc::SymbolNineSlice::default()));
+    assert_eq!(changed(&sliced), ["Badges"], "a symbol's 9-slice guides");
+
+    let mut resized = d.clone();
+    resized.unknown.insert(vectorcraft_doc::SYMBOL_SIZES.into(), json!({"Badge": [40.0, 10.0]}));
+    assert_eq!(changed(&resized), ["Badges"], "a symbol's natural size");
 
     let mut version = Arc::new(d);
     let uses = |d: &Arc<Document>| pattern_key(d, &cms, "Fade", 24).expect("a key").1;
