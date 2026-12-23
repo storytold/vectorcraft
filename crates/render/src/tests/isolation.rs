@@ -540,6 +540,24 @@ fn nested_isolated_blending_groups_stay_within_the_offscreen_budget() {
     assert_eq!(r.stats.view_sized, 0, "a group within the budget");
 }
 
+/// Nested groups that fill a tile of a picture blend with the art below them as they do in the
+/// picture drawn whole.
+#[test]
+fn nested_groups_blend_alike_in_a_tile_and_in_the_whole_picture() {
+    let d = doc(|d| {
+        let n = multiply(d);
+        let inner = group(d, vec![n], 0.9, Blend::Normal, false);
+        group(d, vec![inner], 0.9, Blend::Normal, false)
+    });
+    let opts = RenderOptions { supersample: false, ..Default::default() };
+    let page = Rect::new(0.0, 0.0, 100.0, 100.0);
+    let whole = Renderer::new().render_region_with(&d, page, 1.0, &opts);
+    let tile = crate::renderer::PixelRect { x: 40, y: 40, width: 20, height: 20 };
+    let part = Renderer::new().render_region_part(&d, page, 1.0, &opts, tile, 20);
+    let (tiled, drawn) = (part.pixel(10, 10), whole.pixel(50, 50));
+    assert!(tiled.iter().zip(drawn).all(|(a, b)| a.abs_diff(b) <= 1), "{tiled:?} in the tile, {drawn:?} in the whole picture");
+}
+
 /// An isolated type frame composites its stroke blend within the text object before the backdrop.
 #[test]
 fn isolated_type_frame_strokes_keep_their_own_backdrop() {

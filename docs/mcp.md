@@ -18744,7 +18744,21 @@ white. TIFF, BMP and Targa files open again (a 16-bit RGB Targa file with its on
 8-bit alpha); `document.formats` lists
 every option.
 
+A raster export has at most 32,768 pixels a side and between 268 and 805 megapixels, depending on the computer's
+memory (268 on the web). A `gray` TIFF can be larger, for an imagesetter or platesetter: past
+32,768 pixels a side or 268 megapixels it is drawn in tiles and written as they are drawn, so the memory holds the file
+and a few tiles instead of the whole picture. Its sides have no limit of their own. It can have as many pixels as fit in
+three quarters of the memory at 3 bytes a pixel, up to the 4 GB a TIFF file holds (268 megapixels on the web): an A4
+page at 4000 ppi, 1547 megapixels, is allowed on a computer with 8 GB. The other artboards of the same export count
+against that memory at a byte a pixel. Canceling the export stops it between tiles. A raster effect that reaches further
+than about 400 pixels is drawn at a lower resolution, the same in every tile. These limits are VectorCraft's own. A
+larger image is refused before any artboard is drawn, with an error that names its size. Give a large raster export a
+`path`: without one its files come back as base64, and files of more than 268 MB that don't fit in the memory that way
+are refused. `document.exportForScreens` refuses the same without a `folder`, and refuses files of more than 268 MB
+that don't fit in the memory beside their ZIP.
+
 ```json
+{"name":"export","arguments":{"path":"/tmp/plate.tif","options":{"ppi":4000,"colorModel":"gray"}}}
 {"name":"export","arguments":{"path":"/tmp/print.tif","options":{"ppi":300,"colorModel":"cmyk","byteOrder":"big"}}}
 {"name":"run_command","arguments":{"command":"document.export","params":{"format":"bmp","depth":8,"rle":true}}}
 {"name":"export","arguments":{"path":"/tmp/sprite.tga","options":{"depth":32}}}

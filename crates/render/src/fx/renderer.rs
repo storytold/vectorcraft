@@ -11,7 +11,7 @@ use super::predicates::{evaluates_live, is_container, rasterize_bounds, reads_ou
 use super::raster::{
     BandRasterRequest, DRAG_PIXEL_BUDGET, MAX_RASTERIZE, PIXEL_BUDGET, ViewCrop, add_rasterize_band_fallbacks, band_work_fallbacks, content_changing,
     doc_raster_ppi, effect_paint, effect_rgb, image_size, linear_key, note_band_work_fallback, pan_margin, rasterize_band_fallbacks, shade_filter,
-    shadow_filter, silhouette, transparent_bitmap,
+    shadow_filter, silhouette, tile_raster_side, tile_scale, transparent_bitmap,
 };
 use super::work::ShortShadow;
 use super::{
@@ -186,11 +186,12 @@ impl Renderer {
                 let spread = (blur.max(0.0) * 1.5 + grow) / f.px + 2.0;
                 let reach = reach + Vec2::new(dx, dy);
                 let whole = f.view.transform_rect_bbox(reach).inflate(spread, spread);
-                // The raster's region and scale within `budget` pixels: `None` when over the limits.
-                let region = |r: Rect, coarser: bool, budget: f64| {
+                // The raster's region and scale within `budget` pixels, coarser than 1 only with `coarser`,
+                // the least it may be: `None` when over the limits.
+                let region = |r: Rect, coarser: Option<f64>, budget: f64| {
                     let (x0, y0) = (r.x0.floor(), r.y0.floor());
                     let (w, h) = (r.x1.ceil() - x0, r.y1.ceil() - y0);
-                    let scale = if coarser { (w * h / budget).sqrt().ceil().max(1.0) } else { 1.0 };
+                    let scale = coarser.map_or(1.0, |least| (w * h / budget).sqrt().ceil().max(least));
                     if !scale.is_finite() || scale > 1.0 && blur / 2.0 / f.px / scale < 2.0 {
                         return None;
                     }
@@ -203,7 +204,8 @@ impl Renderer {
                 let budget = SHADOW_PIXEL_BUDGET.get();
                 #[cfg(not(test))]
                 let budget = PIXEL_BUDGET;
-                let full = region(whole, matches!(fx, RasterFx::OuterGlow { .. }), 4.0e6_f64.min(budget)).filter(|_| over.is_none());
+                let coarser = matches!(fx, RasterFx::OuterGlow { .. }).then_some(1.0);
+                let full = region(whole, coarser, 4.0e6_f64.min(budget)).filter(|_| over.is_none());
                 // Else it is cropped to what can show in the view, within the budget of the filter
                 // layer it would otherwise be drawn through, and made coarser in the same way. Made
                 // again at this zoom and rotation (after a pan), it covers a margin around the view
@@ -213,14 +215,21 @@ impl Renderer {
                     Some(r) => (r, None),
                     None => {
                         let m = spread + around / f.px;
-                        let again = band_request.is_none() && self.shadows.get(&key).is_some_and(|e| e.linear == linear) && !f.opts.dragging;
+                        let again = band_request.is_none()
+                            && self.shadows.get(&key).is_some_and(|e| e.linear == linear)
+                            && !f.opts.dragging
+                            && self.tile_side.is_none();
                         let e = if again { pan_margin((screen.width(), screen.height()), m, budget, 8192.0) } else { 0.0 };
                         let room = over.map_or(screen.inflate(e, e), |o| screen.inflate(e, e).intersect(o));
                         let r = whole.intersect(room.inflate(m, m));
                         if r.width() <= 0.0 || r.height() <= 0.0 {
                             return None;
                         }
-                        let (x0, y0, w, h, scale) = region(r, true, budget)?;
+                        // The same grid size in every tile of a picture drawn in tiles.
+                        let least = (1.0 / tile_scale(self.tile_side, m, whole, budget)).ceil();
+                        let (x0, y0, w, h, scale) = region(r, Some(least), budget)?;
+                        #[cfg(test)]
+                        super::raster::note_tile_scale(self.tile_side, 1.0 / scale);
                         // The padded crop can fit at a different scale in another band.
                         if self.rejects_reduced_band_effect(1.0 / scale) {
                             return None;
@@ -256,7 +265,10 @@ impl Renderer {
                 #[cfg(test)]
                 note_silhouette();
                 let work = self.start_raster_work(content);
+                let side = tile_raster_side(self.tile_side, cropped.map(|_| spread + around / f.px), whole, 1.0 / scale);
+                let tile = std::mem::replace(&mut self.tile_side, side);
                 let ((), lobe_fallback) = with_lobe_fallback(|| self.inside_layer(|r| paint(r, &mut off, &shifted(&crop, dx, dy))));
+                self.tile_side = tile;
                 let charge = self.end_raster_work(content, work);
                 left_out_at = charge.left_out_at();
                 // A draft silhouette around a pattern tile kept at stored quality, or grey, is not

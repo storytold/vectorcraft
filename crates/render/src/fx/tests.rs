@@ -309,16 +309,62 @@ fn a_wide_blur_at_a_high_zoom_is_filtered_within_the_pixel_budget() {
     // A 100 pt square at 3200 % and at 6400 %, blurred by 1000 pt, in a 1600 × 1000 view.
     for zoom in [32.0, 64.0] {
         let reach = Rect::new(0.0, 0.0, 100.0 * zoom, 100.0 * zoom);
-        let (x0, y0, w, h, k) = filter_region(reach, (1600, 1000), 1000.0 * zoom).unwrap();
+        let (x0, y0, w, h, k) = filter_region(reach, (1600, 1000), 1000.0 * zoom, None).unwrap();
         assert!(f64::from(w) * f64::from(h) <= PIXEL_BUDGET, "{w} × {h}");
         assert!(k < 1.0 && x0 < 0.0 && y0 < 0.0);
         // It still covers the view and the blur's spread around it, at that scale.
         assert!(f64::from(w) / k >= 1600.0 + 1500.0 * zoom && f64::from(h) / k >= 1000.0 + 1500.0 * zoom);
     }
     // A small blur is filtered at full size, cropped to what can show.
-    assert_eq!(filter_region(Rect::new(10.0, 20.0, 110.0, 70.0), (1600, 1000), 4.0), Some((2.0, 12.0, 116, 66, 1.0)));
-    assert_eq!(filter_region(Rect::new(5000.0, 0.0, 5100.0, 100.0), (1600, 1000), 4.0), None, "off the view");
-    assert_eq!(filter_region(Rect::new(0.0, 0.0, 100.0, 100.0), (1600, 1000), f64::NAN).map(|r| r.4), Some(1.0));
+    assert_eq!(filter_region(Rect::new(10.0, 20.0, 110.0, 70.0), (1600, 1000), 4.0, None), Some((2.0, 12.0, 116, 66, 1.0)));
+    assert_eq!(filter_region(Rect::new(5000.0, 0.0, 5100.0, 100.0), (1600, 1000), 4.0, None), None, "off the view");
+    assert_eq!(filter_region(Rect::new(0.0, 0.0, 100.0, 100.0), (1600, 1000), f64::NAN, None).map(|r| r.4), Some(1.0));
+}
+
+/// The tiles of a picture draw an effect at one scale, also those that hold only an edge of it and
+/// so fewer of its pixels: else the art would change sharpness where the tiles meet.
+#[test]
+fn the_tiles_of_a_picture_draw_an_effect_at_one_scale() {
+    use super::pixels::PIXEL_CONTENT_BUDGET;
+    use super::raster::{FILTER_PIXEL_BUDGET, TILE_SCALES};
+    use super::renderer::SHADOW_PIXEL_BUDGET;
+    use crate::renderer::PixelRect;
+
+    let square = Rect::new(10.0, 10.0, 90.0, 90.0);
+    let opts = RenderOptions { supersample: false, ..Default::default() };
+    // The budgets hold the pixels around a corner tile at full resolution, not those around an inner one.
+    let scales = |d: &Document, (content, shadow, filter): (f64, f64, f64)| {
+        let kept = (PIXEL_CONTENT_BUDGET.replace(content), SHADOW_PIXEL_BUDGET.replace(shadow), FILTER_PIXEL_BUDGET.replace(filter));
+        TILE_SCALES.take();
+        let mut r = Renderer::new();
+        let tiles = [(0, 0), (40, 40), (80, 40), (80, 80)].map(|(x, y)| {
+            let tile = PixelRect { x, y, width: 20, height: 20 };
+            r.render_region_part(d, Rect::new(0.0, 0.0, 100.0, 100.0), 1.0, &opts, tile, 20);
+            TILE_SCALES.take()
+        });
+        PIXEL_CONTENT_BUDGET.set(kept.0);
+        SHADOW_PIXEL_BUDGET.set(kept.1);
+        FILTER_PIXEL_BUDGET.set(kept.2);
+        tiles
+    };
+    let doc = |id: &str, params: serde_json::Value| doc_with(square, Color::BLACK, vec![(id, params)]);
+    let shadow = |blur: f64| doc("stylize.dropShadow", json!({"x": 0, "y": 0, "blur": blur}));
+    // A shadow inside a blurred group: the blur's raster of a tile is wider than the tile.
+    let mut nested = shadow(16.0);
+    let (layer, caster) = (nested.layers[0].id, nested.layers[0].children().unwrap()[0].id);
+    let caster = nested.remove(caster).unwrap();
+    let mut group = Node::group(nested.alloc_id(), vec![caster]);
+    group.appearance.effects = vec![Effect { id: "blur.gaussian".into(), params: json!({"radius": 4}), visible: true }];
+    nested.insert(Some(layer), 0, group).unwrap();
+    for (name, tiles) in [
+        ("feather", scales(&doc("stylize.feather", json!({"radius": 4})), (1000.0, PIXEL_BUDGET, PIXEL_BUDGET))),
+        ("a shadow's raster", scales(&shadow(16.0), (PIXEL_BUDGET, 4500.0, PIXEL_BUDGET))),
+        ("a shadow's filter", scales(&shadow(3.0), (PIXEL_BUDGET, 100.0, 700.0))),
+        ("a shadow in a blurred group", scales(&nested, (3000.0, 7000.0, PIXEL_BUDGET))),
+    ] {
+        assert!(tiles[0].iter().any(|k| *k < 1.0), "{name}: {tiles:?}");
+        assert!(tiles[1..].iter().all(|scales| *scales == tiles[0]), "{name}: {tiles:?}");
+    }
 }
 
 /// The raster a shadow or glow is filtered in is at most `MAX_CONTEXT_SIDE` pixels a side, the
@@ -632,11 +678,11 @@ fn a_drag_lowers_the_scale_of_rasters_over_its_budget() {
     let (x0, y0, w, h, k) = filter_region_within(reach, (1600, 1000), 20.0, DRAG_PIXEL_BUDGET).unwrap();
     assert!(f64::from(w) * f64::from(h) <= DRAG_PIXEL_BUDGET && k < 1.0, "{w} × {h} at {k}");
     // It covers the same pixels as the full-size region, at that scale.
-    let full = filter_region(reach, (1600, 1000), 20.0).unwrap();
+    let full = filter_region(reach, (1600, 1000), 20.0, None).unwrap();
     assert_eq!((x0, y0, full.4), (full.0, full.1, 1.0));
     assert!((f64::from(w) / k - f64::from(full.2)).abs() <= 1.0 / k && (f64::from(h) / k - f64::from(full.3)).abs() <= 1.0 / k);
     let small = Rect::new(10.0, 20.0, 110.0, 70.0);
-    assert_eq!(filter_region_within(small, (1600, 1000), 4.0, DRAG_PIXEL_BUDGET), filter_region(small, (1600, 1000), 4.0));
+    assert_eq!(filter_region_within(small, (1600, 1000), 4.0, DRAG_PIXEL_BUDGET), filter_region(small, (1600, 1000), 4.0, None));
 }
 
 #[test]

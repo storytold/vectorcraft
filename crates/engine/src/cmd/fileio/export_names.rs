@@ -72,6 +72,50 @@ pub(super) fn distinct_names_by(names: impl IntoIterator<Item = String>, key: im
         .collect()
 }
 
+/// Bytes of files that are always kept, whatever the computer's memory.
+const REPLY_BYTES: u64 = 1 << 28;
+
+/// An error when a raster export's `files` don't fit in this computer's memory beside a reply that
+/// holds them as base64.
+pub(super) fn check_reply<'a>(files: impl IntoIterator<Item = &'a Vec<u8>>) -> Result<()> {
+    let sizes: Vec<u64> = files.into_iter().map(|bytes| bytes.len() as u64).collect();
+    if sizes.iter().sum::<u64>() <= REPLY_BYTES {
+        return Ok(());
+    }
+    reply_fits(&sizes, vectorcraft_render::installed_memory())
+}
+
+/// An error when `files` bytes kept to pack into one ZIP file don't fit in this computer's memory
+/// beside the ZIP.
+pub(super) fn check_zip(files: u64) -> Result<()> {
+    if files <= REPLY_BYTES {
+        return Ok(());
+    }
+    zip_fits(files, vectorcraft_render::installed_memory())
+}
+
+/// [`check_zip`] on a computer with `memory` bytes, three quarters of which may be used. Where the
+/// memory isn't known, every size is allowed.
+fn zip_fits(files: u64, memory: Option<u64>) -> Result<()> {
+    if files <= REPLY_BYTES || memory.is_none_or(|m| 2 * files <= m / 4 * 3) {
+        return Ok(());
+    }
+    Err(EngineError::Other(format!("the files are {} MB, too large to pack into a ZIP on this computer: export them without one", files / 1_000_000)))
+}
+
+/// [`check_reply`] for files of `sizes` bytes on a computer with `memory` bytes, three quarters of
+/// which may be used. The reply holds the first of several files twice, and is written out once
+/// more as text. Where the memory isn't known, every reply is allowed.
+fn reply_fits(sizes: &[u64], memory: Option<u64>) -> Result<()> {
+    let files: u64 = sizes.iter().sum();
+    let again = sizes.first().filter(|_| sizes.len() > 1).copied().unwrap_or(0);
+    let base64 = (files + again).div_ceil(3) * 4;
+    if files <= REPLY_BYTES || memory.is_none_or(|m| files + 2 * base64 <= m / 4 * 3) {
+        return Ok(());
+    }
+    Err(EngineError::Other(format!("the export is {} MB, too large to return in a reply on this computer: export it to a file", files / 1_000_000)))
+}
+
 /// Write an export's files for the destination `path` → `{path, bytes, files?, linked?, …extra}`
 /// (`files`: every file when there are several; `linked`: the images it links to); with no path
 /// → the same with `dataBase64` and `{name, dataBase64}` rows, named after `name`. Every path is
@@ -303,6 +347,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d)?;
         Ok(d)
+    }
+
+    /// A reply holds base64 copies beside the files, so files that fit in the memory can be too
+    /// large to return.
+    #[test]
+    fn files_too_large_to_return_or_zip_are_refused() {
+        const GIB: u64 = 1 << 30;
+        let file = 3 * GIB / 2;
+        assert!(reply_fits(&[file], Some(8 * GIB)).is_ok());
+        let e = reply_fits(&[file, file], Some(8 * GIB)).unwrap_err().to_string();
+        assert!(e.contains("export it to a file"), "{e}");
+        assert!(reply_fits(&[file, file], Some(32 * GIB)).is_ok());
+        assert!(reply_fits(&[file, file], None).is_ok(), "unknown memory");
+        assert!(reply_fits(&[1 << 20], Some(1 << 20)).is_ok(), "a small file is always returned");
+        // A ZIP is made beside the files alone.
+        assert!(zip_fits(2 * file, Some(8 * GIB)).is_ok());
+        assert!(zip_fits(3 * file, Some(8 * GIB)).unwrap_err().to_string().contains("ZIP"));
+        assert!(zip_fits(3 * file, None).is_ok(), "unknown memory");
+        assert!(zip_fits(1 << 20, Some(1 << 20)).is_ok(), "small files are always packed");
     }
 
     #[test]

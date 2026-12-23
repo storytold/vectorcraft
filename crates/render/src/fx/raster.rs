@@ -856,19 +856,70 @@ pub(super) fn drag_scale(dragging: bool, (rw, rh): (f64, f64), k: f64) -> Option
 /// included, at `scale` raster pixels a device pixel: 1, or less to stay within
 /// [`PIXEL_BUDGET`] and [`crate::options::MAX_CONTEXT_SIDE`] pixels a side. At a high zoom the
 /// spread of a wide blur is tens of thousands of pixels a side, whatever the size of the view
-/// (#1706). `None`: nothing to draw.
-pub(super) fn filter_region(reach: Rect, screen: (u16, u16), blur: f64) -> Option<(f64, f64, u16, u16, f64)> {
+/// (#1706). In a picture drawn in tiles of `tile` pixels a side, the scale is that of all its tiles
+/// ([`tile_scale`]). `None`: nothing to draw.
+pub(super) fn filter_region(reach: Rect, screen: (u16, u16), blur: f64, tile: Option<u32>) -> Option<(f64, f64, u16, u16, f64)> {
     #[cfg(test)]
     let budget = FILTER_PIXEL_BUDGET.get();
     #[cfg(not(test))]
     let budget = PIXEL_BUDGET;
-    filter_region_within(reach, screen, blur, budget)
+    let spread = filter_spread(blur);
+    filter_region_up_to(reach, screen, blur, budget, tile_scale(tile, spread, reach.inflate(spread, spread), budget))
 }
 
 /// The region [`filter_region`] returns, within `budget` pixels instead of [`PIXEL_BUDGET`].
 pub(super) fn filter_region_within(reach: Rect, screen: (u16, u16), blur: f64, budget: f64) -> Option<(f64, f64, u16, u16, f64)> {
-    // 3σ of the Gaussian (σ = blur / 2) in pixels, plus a pixel of antialiasing.
-    let spread = blur.max(0.0) * 1.5 + 2.0;
+    filter_region_up_to(reach, screen, blur, budget, 1.0)
+}
+
+/// The scale all the tiles of a picture draw an effect at, for one that looks `margin` pixels
+/// around, reaches `whole` and is drawn within `budget` pixels: what the largest tile and its
+/// margins fit at, or all of `whole` when that is more. A tile at the edge of the effect fits at
+/// more, and would be sharper than the ones beside it. 1 when the picture isn't drawn in tiles
+/// (`side`: the pixels of a tile's longer side).
+pub(super) fn tile_scale(side: Option<u32>, margin: f64, whole: Rect, budget: f64) -> f64 {
+    let Some(side) = side else { return 1.0 };
+    let most = f64::from(crate::MAX_RASTER_SIDE);
+    let fit = |w: f64, h: f64| (budget / (w * h)).sqrt().min(most / w).min(most / h).min(1.0);
+    // The regions start and end on whole pixels.
+    let tile = f64::from(side) + 2.0 * margin + 4.0;
+    fit(tile, tile).max(fit(whole.width() + 2.0, whole.height() + 2.0))
+}
+
+/// The longer side, at most, of the rasters that all the tiles of a picture draw an effect in at
+/// scale `k` ([`tile_scale`]): of a tile with `margin` pixels around it, or of all of `whole` when
+/// that is less or `margin` is `None`. What the raster's own art draws effects in is sized by it.
+/// `None` when the picture isn't drawn in tiles.
+pub(super) fn tile_raster_side(side: Option<u32>, margin: Option<f64>, whole: Rect, k: f64) -> Option<u32> {
+    let side = f64::from(side?);
+    let all = whole.width().max(whole.height()) + 2.0;
+    let longest = margin.map_or(all, |m| all.min(side + 2.0 * m + 4.0));
+    Some((longest * k).ceil().max(1.0) as u32)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The scales the effects of the tiles of a picture were drawn at.
+    pub(super) static TILE_SCALES: std::cell::RefCell<Vec<f64>> = const { std::cell::RefCell::new(vec![]) };
+}
+
+/// Adds `scale` to [`TILE_SCALES`] when the picture is drawn in tiles.
+#[cfg(test)]
+pub(super) fn note_tile_scale(tile: Option<u32>, scale: f64) {
+    if tile.is_some() {
+        TILE_SCALES.with_borrow_mut(|scales| scales.push(scale));
+    }
+}
+
+/// How far a blur of `blur` pixels spreads: 3σ of the Gaussian (σ = blur / 2), plus a pixel of
+/// antialiasing.
+pub(super) fn filter_spread(blur: f64) -> f64 {
+    blur.max(0.0) * 1.5 + 2.0
+}
+
+/// [`filter_region_within`] at a scale of at most `most`.
+fn filter_region_up_to(reach: Rect, screen: (u16, u16), blur: f64, budget: f64, most: f64) -> Option<(f64, f64, u16, u16, f64)> {
+    let spread = filter_spread(blur);
     let screen = Rect::new(0.0, 0.0, f64::from(screen.0), f64::from(screen.1)).inflate(spread, spread);
     let r = reach.inflate(spread, spread).intersect(screen);
     let (x0, y0) = (r.x0.floor(), r.y0.floor());
@@ -878,7 +929,7 @@ pub(super) fn filter_region_within(reach: Rect, screen: (u16, u16), blur: f64, b
         return None;
     }
     let side = f64::from(crate::options::MAX_CONTEXT_SIDE);
-    let k = (budget / (rw * rh)).sqrt().min(side / rw).min(side / rh).min(1.0);
+    let k = (budget / (rw * rh)).sqrt().min(side / rw).min(side / rh).min(most);
     let (w, h) = ((rw * k).floor().clamp(1.0, side), (rh * k).floor().clamp(1.0, side));
     Some((x0, y0, w as u16, h as u16, k))
 }

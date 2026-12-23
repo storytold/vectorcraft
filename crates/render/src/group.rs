@@ -167,17 +167,26 @@ impl Renderer {
     }
 
     /// Whether a group drawn offscreen over region `r` keeps the offscreen pixels alive within
-    /// [`OFFSCREEN_FRAMES`] times the frame `ctx` (the frame's own context when none is alive).
+    /// what the frame `ctx` allows (the frame's own context when none is alive).
     fn offscreen_fits(&self, ctx: &RenderContext, r: Region, isolated: bool) -> bool {
-        let budget =
-            if self.offscreen_live == 0 { OFFSCREEN_FRAMES * u64::from(ctx.width()) * u64::from(ctx.height()) } else { self.offscreen_budget };
+        let budget = if self.offscreen_live == 0 { self.offscreen_allowance(ctx) } else { self.offscreen_budget };
         self.offscreen_live.saturating_add(offscreen_cost(r, isolated)) <= budget
+    }
+
+    /// The offscreen pixels groups may keep alive in the frame `ctx`: [`OFFSCREEN_FRAMES`] times
+    /// its own, or [`OFFSCREEN_TILES`] times a tile's in a picture drawn in tiles, so that its
+    /// groups draw alike in every tile.
+    fn offscreen_allowance(&self, ctx: &RenderContext) -> u64 {
+        match self.tile_side {
+            Some(side) => OFFSCREEN_TILES * u64::from(side) * u64::from(side),
+            None => OFFSCREEN_FRAMES * u64::from(ctx.width()) * u64::from(ctx.height()),
+        }
     }
 
     /// Charge the pixels kept alive by an offscreen drawing and return its cost.
     fn begin_offscreen(&mut self, ctx: &RenderContext, r: Region, isolated: bool) -> u64 {
         if self.offscreen_live == 0 {
-            self.offscreen_budget = OFFSCREEN_FRAMES * u64::from(ctx.width()) * u64::from(ctx.height());
+            self.offscreen_budget = self.offscreen_allowance(ctx);
         }
         let cost = offscreen_cost(r, isolated);
         self.offscreen_live = self.offscreen_live.saturating_add(cost);
@@ -629,6 +638,10 @@ thread_local! {
 /// The offscreen pixels that groups drawn offscreen may keep alive at once, in frames: deeper
 /// nested blending groups are drawn as layers instead (#3581).
 const OFFSCREEN_FRAMES: u64 = 4;
+
+/// [`OFFSCREEN_FRAMES`] in tiles, for a picture drawn in tiles. A group that is a small part of
+/// the picture can fill a tile, so more of them fit: ten nested ones that aren't isolated.
+const OFFSCREEN_TILES: u64 = 32;
 
 /// The pixels a group drawn offscreen over `r` keeps alive: its content, and when it isn't
 /// isolated the backdrop copy and the content drawn alone.
