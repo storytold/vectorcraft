@@ -76,7 +76,7 @@ pub use read::{
 pub(crate) use style::ART_STYLE_PARSES;
 
 pub(crate) use read::{clip_by_type, is_look_slot};
-pub(crate) use style::{MAX_LISTED, MAX_LISTED_NAME, affine as affine_corners, warp_number};
+pub(crate) use style::{MAX_LISTED, MAX_LISTED_NAME, affine as affine_corners, pathfinder_command, warp_number};
 
 #[cfg(test)]
 mod tests;
