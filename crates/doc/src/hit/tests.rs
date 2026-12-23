@@ -3368,8 +3368,17 @@ fn a_marquee_follows_the_letters_of_turned_type() {
     assert!(marquee(&d, around(corner), None, true).is_empty(), "beside them");
 }
 
-/// The letters outside a frame take clicks as far as their strokes paint. Where the ink was not
-/// measured the laid-out line stands for it, and type that draws nothing takes no clicks there.
+/// A contour gradient that paints `distance` past the outline it fills.
+fn outward_contour(distance: f64) -> Paint {
+    use vectorcraft_color::{ContourDirection, ContourGradient, Gradient, GradientKind, GradientPaint, GradientStop};
+    let ramp = Gradient::new(GradientKind::Contour, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)]);
+    let contour = Some(ContourGradient { distance, direction: ContourDirection::Outward });
+    Paint::Gradient(Box::new(GradientPaint { contour, ..GradientPaint::new(ramp) }))
+}
+
+/// The letters outside a frame take clicks as far as their strokes and contour fills paint. Where the
+/// ink was not measured the laid-out line stands for it, and type that draws nothing takes no clicks
+/// there.
 #[test]
 fn letters_outside_the_frame_follow_their_strokes_and_the_measured_ink() {
     let place = craft_geom::Affine::translate((200.0, 200.0));
@@ -3384,6 +3393,9 @@ fn letters_outside_the_frame_follow_their_strokes_and_the_measured_ink() {
     let on_stroke = Point::new(30.0, -28.0);
     assert!(!picked(plain.clone(), on_stroke), "no stroke");
     assert!(picked(stroked.clone(), on_stroke), "on the stroke above the letters");
+    let mut halo = plain.clone();
+    halo.runs[0].style.fill = outward_contour(10.0);
+    assert!(picked(halo, on_stroke), "on the contour fill above the letters");
 
     // Type three times as tall: its strokes are 30 pt high above the letters and 10 pt wide beside them.
     let stretch = craft_geom::Affine::scale_non_uniform(1.0, 3.0);

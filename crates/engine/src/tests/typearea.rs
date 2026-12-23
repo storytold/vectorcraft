@@ -632,6 +632,87 @@ fn letters_above_the_frame_are_picked_on_their_own_stroke() {
     }
 }
 
+/// A letter above the frame is picked on an outward contour gradient that fills it, and not past its
+/// edge because of such a fill on another line.
+#[test]
+fn letters_above_the_frame_are_picked_on_their_own_contour_fill() {
+    use vectorcraft_color::{Color, ContourDirection, ContourGradient, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+    let mut s = session();
+    let at = json!({"x": 100, "y": 200, "size": 40, "area": {"width": 400, "height": 300}, "text": "H\nHHHHHH"});
+    let id = id_of(&s.execute("text.create", &at).unwrap());
+    s.execute("text.setStyle", &json!({"ids": [id.0], "leading": 150})).unwrap();
+    s.execute("text.areaOptions", &json!({"ids": [id.0], "firstBaseline": "fixed", "firstBaselineMin": 0})).unwrap();
+    let mut plain = text(&s, id);
+    let style = plain.runs[0].style.clone();
+    plain.runs = vec![vectorcraft_doc::TextRun::new("H\n", style.clone()), vectorcraft_doc::TextRun::new("HHHHHH", style)];
+    let letter = glyph_box(&plain, 0);
+    let beside = Point::new(letter.x1 + 20.0, letter.center().y);
+    let ramp = Gradient::new(GradientKind::Contour, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)]);
+    let contour = Some(ContourGradient { distance: 30.0, direction: ContourDirection::Outward });
+    let fill = Paint::Gradient(Box::new(GradientPaint { contour, ..GradientPaint::new(ramp) }));
+    for (filled_run, on_fill) in [(0, true), (1, false)] {
+        let mut t = plain.clone();
+        t.runs[filled_run].style.fill = fill.clone();
+        let mut d = Document::new(800.0, 800.0);
+        let type_id = d.alloc_id();
+        d.insert(Some(d.layers[0].id), 0, Node::new(type_id, NodeKind::Text(Box::new(t)))).unwrap();
+        assert_eq!(picked(&d, beside), on_fill.then_some(type_id), "contour fill on run {filled_run}");
+    }
+}
+
+/// The miter spike at an acute corner of a letter above the frame, which reaches past the box of the
+/// letter and its stroke, is picked by a click, a marquee and a loop, also in turned type and on type
+/// placed by an uneven scale. The blank canvas as far out below the spike is not.
+#[test]
+fn miter_spikes_of_letters_above_the_frame_are_picked_where_they_paint() {
+    use craft_geom::kurbo::{self, Shape};
+    use vectorcraft_color::{Color, Paint};
+    let mut s = session();
+    let at = json!({"x": 300, "y": 300, "size": 40, "area": {"width": 400, "height": 200}, "text": "V"});
+    let id = id_of(&s.execute("text.create", &at).unwrap());
+    s.execute("text.areaOptions", &json!({"ids": [id.0], "firstBaseline": "fixed", "firstBaselineMin": 0})).unwrap();
+    let mut t = text(&s, id);
+    let style = &mut t.runs[0].style;
+    (style.stroke, style.stroke_width) = (Paint::solid(Color::BLACK), 100.0);
+
+    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
+    let outline = &layout.glyphs[0].outline;
+    let letter = outline.bounding_box();
+    let pen = kurbo::Stroke::new(100.0).with_join(kurbo::Join::Miter).with_miter_limit(10.0);
+    let painted = kurbo::stroke(outline.iter(), &pen, &kurbo::StrokeOpts::default(), 0.01);
+    let spike = Point::new(letter.x0 - 60.0, letter.y0 - 48.0);
+    let below = Point::new(spike.x, letter.y1 - 2.0);
+    assert_ne!(painted.winding(spike), 0, "setup: the spike paints 60 pt left of the letter");
+    assert_eq!(painted.winding(below), 0, "setup: blank below it");
+
+    let origin = t.xf.translation();
+    let quarter_turn = Affine::rotate(std::f64::consts::FRAC_PI_2);
+    for (turn, what) in [(Affine::IDENTITY, "upright"), (quarter_turn, "turned"), (Affine::scale_non_uniform(1.0, 2.0), "stretched")] {
+        let xf = Affine::translate(origin) * turn;
+        let mut d = Document::new(800.0, 800.0);
+        let type_id = d.alloc_id();
+        d.insert(Some(d.layers[0].id), 0, Node::new(type_id, NodeKind::Text(Box::new(TextObject { xf, ..t.clone() })))).unwrap();
+        assert_eq!(picked(&d, xf * spike), Some(type_id), "{what}: on the spike");
+        assert_eq!(picked(&d, xf * below), None, "{what}: below it");
+        let around = [(-1.0, -1.0), (1.0, -1.0), (0.0, 1.0)].map(|(x, y)| xf * (spike + craft_geom::Vec2::new(x, y)));
+        let strokes_only = vectorcraft_doc::hit::PathTouchOptions { ignore_fills: true, ..Default::default() };
+        assert_eq!(vectorcraft_doc::hit::touched_by_loop(&d, &around, strokes_only), [type_id], "{what}: a loop that leaves out fills");
+    }
+
+    // The fill of the frame is not a stroke of the letters: by path only a click on it passes.
+    t.type_path_paint = Some(Box::new(vectorcraft_doc::Appearance::default_art()));
+    let on_frame = t.xf * Point::new(letter.x1 + 150.0, 50.0);
+    let mut d = Document::new(800.0, 800.0);
+    let type_id = d.alloc_id();
+    d.insert(Some(d.layers[0].id), 0, Node::new(type_id, NodeKind::Text(Box::new(t)))).unwrap();
+    let hit = |path_only| {
+        let opt = vectorcraft_doc::hit::HitOptions { path_only, ..Default::default() };
+        vectorcraft_doc::hit::hit_test(&d, on_frame, opt).map(|h| h.leaf)
+    };
+    assert_eq!(hit(false), Some(type_id), "on the fill of the frame");
+    assert_eq!(hit(true), None, "on that fill by path only");
+}
+
 /// Letters on an arch are picked where they stand above it, and the blank corner of the box around
 /// them all is not.
 #[test]

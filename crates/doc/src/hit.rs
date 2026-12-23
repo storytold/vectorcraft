@@ -167,9 +167,9 @@ pub fn set_text_outline(f: TextOutline) {
     let _ = TEXT_OUTLINE.set(f);
 }
 
-/// The boxes of the letters of area type or type on a path with their strokes, in its text space,
-/// between which the canvas is blank. Type is laid out above this crate, so the engine registers one with
-/// [`set_letter_boxes`].
+/// The boxes of the letters of area type or type on a path with their strokes and outward contour
+/// fills, in its text space, between which the canvas is blank. Type is laid out above this crate, so
+/// the engine registers one with [`set_letter_boxes`].
 pub type LetterBoxes = fn(&crate::TextObject) -> Vec<Rect>;
 
 static LETTER_BOXES: OnceLock<LetterBoxes> = OnceLock::new();
@@ -3396,12 +3396,12 @@ fn hit_type_or_placed_document(n: &Node, p: Point, opt: HitOptions, symbols: &Sy
                 !opt.outline && !opt.fill_only && n.projection().is_none() && (t.char_stroke_reach() > 0.0 || on_letters(n, t, p, opt.tol));
             return if outlined { hit_outlined_type(n, p, opt, symbols, false) } else { None };
         }
-        return on_letters(n, t, p, opt.tol).then_some(HitKind::Bounds);
+        return (on_letters(n, t, p, opt.tol) || on_letter_spike(n, t, p, opt, symbols)).then_some(HitKind::Bounds);
     }
     match &n.kind {
         NodeKind::Text(t) if matches!(t.kind, crate::TextKind::Point) => within_point_type(n, t, p, opt.tol).then_some(HitKind::Bounds),
         NodeKind::Text(t) if !opt.area_type_interior => {
-            if in_area_type_art(n, t, p, opt.tol).unwrap_or(true) {
+            if in_area_type_art(n, t, p, opt.tol).unwrap_or(true) || on_letter_spike(n, t, p, opt, symbols) {
                 return Some(HitKind::Bounds);
             }
             // In a symbol's art, the ink past the laid-out lines is hit where it paints, as above.
@@ -3646,13 +3646,15 @@ fn stroked_type_box(t: &crate::TextObject, b: Rect) -> Rect {
 }
 
 /// The box around all the letters of area type or type on a path `t`
-/// ([`crate::TextObject::letters_box`]), with the characters' strokes.
+/// ([`crate::TextObject::letters_box`]), with the characters' strokes and outward contour fills.
 fn letters_box(t: &crate::TextObject) -> Option<Rect> {
-    t.letters_box().map(|b| stroked_type_box(t, b))
+    let o = t.char_paint_outset_local();
+    t.letters_box().map(|b| b.inflate(o, o))
 }
 
-/// The boxes of the letters of area type or type on a path `t`, each with its own strokes
-/// ([`set_letter_boxes`]), or without the hook the one box around them all ([`letters_box`]).
+/// The boxes of the letters of area type or type on a path `t`, each with its own strokes and
+/// outward contour fill ([`set_letter_boxes`]), or without the hook the one box around them all
+/// ([`letters_box`]).
 fn letter_boxes(t: &crate::TextObject) -> Vec<Rect> {
     LETTER_BOXES.get().map_or_else(|| letters_box(t).into_iter().collect(), |boxes| boxes(t))
 }
@@ -3662,9 +3664,56 @@ fn letter_boxes(t: &crate::TextObject) -> Vec<Rect> {
 /// Never for point type, whose bounds hold its letters, or for type in perspective, which is hit
 /// within its bounds.
 fn on_letters(n: &Node, t: &crate::TextObject, p: Point, tol: f64) -> bool {
+    letters_meet(n, t, 0.0, |b| in_type_box(t, b, p, tol))
+}
+
+/// Does `meets` hold for one of the boxes of the letters of `t` (in `n`), grown by `past` in its text
+/// space? It is asked about the box around them all first.
+fn letters_meet(n: &Node, t: &crate::TextObject, past: f64, meets: impl Fn(Rect) -> bool) -> bool {
     n.projection().is_none()
-        && letters_box(t).is_some_and(|b| in_type_box(t, b, p, tol))
-        && letter_boxes(t).into_iter().any(|b| in_type_box(t, b, p, tol))
+        && letters_box(t).is_some_and(|b| meets(b.inflate(past, past)))
+        && letter_boxes(t).into_iter().any(|b| meets(b.inflate(past, past)))
+}
+
+/// Does `meets` hold for one of those boxes grown by as far as the miter spikes and cap corners of
+/// the character strokes can reach past them ([`crate::TextObject::char_stroke_spike_local`])? Most
+/// of that area is blank, so what paints there is then tested on the outlined letters.
+fn letter_spikes_meet(n: &Node, t: &crate::TextObject, meets: impl Fn(Rect) -> bool) -> bool {
+    let spike = t.char_stroke_spike_local();
+    spike > 0.0 && letters_meet(n, t, spike, meets)
+}
+
+/// Is `p` on a miter spike or a cap corner of the character strokes of area type or type on a path
+/// `t` (in `n`) that reaches past the boxes [`on_letters`] tests? Not in outline, which draws no
+/// strokes.
+fn on_letter_spike(n: &Node, t: &crate::TextObject, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> bool {
+    !opt.outline
+        && !opt.fill_only
+        && letter_spikes_meet(n, t, |b| in_type_box(t, b, p, opt.tol))
+        && outlined_strokes(n, t, symbols)
+            .is_some_and(|art| hit_any(&art, p, HitOptions { path_only: false, unfilled_interiors: false, ..opt }, symbols).is_some())
+}
+
+/// The character strokes alone of type `t` (in `n`) as outlined paths ([`set_text_outline`]), without
+/// the letters' fills, the paint of its frame or path, and its inline graphics. Uneven placement makes
+/// filled paths of the strokes. The latest few are kept on this thread ([`Evaluated`]), as a pointer
+/// near the letters asks for them at each move.
+fn outlined_strokes(n: &Node, t: &crate::TextObject, symbols: &SymbolBoxes) -> Option<Rc<Node>> {
+    thread_local! {
+        static OUTLINED: RefCell<Vec<Evaluated<Node>>> = const { RefCell::new(Vec::new()) };
+    }
+    let (doc, inputs) = (symbols.document(), live_inputs());
+    if let Some(art) = kept(&OUTLINED, doc, n, inputs) {
+        return Some(art);
+    }
+    let mut strokes = t.clone();
+    strokes.type_path_paint = None;
+    for run in &mut strokes.runs {
+        run.style.fill = vectorcraft_color::Paint::None;
+    }
+    let art = Rc::new(painted_letters(&Node::new(n.id, NodeKind::Text(Box::new(strokes))), symbols)?);
+    keep(&OUTLINED, doc, n, inputs, &art, art_size(std::slice::from_ref(&*art)), LIVE_KEPT);
+    Some(art)
 }
 
 /// Box `b` in the text space of `t`, where the document places it. An uneven scale or a shear
@@ -3686,9 +3735,12 @@ fn in_type_box(t: &crate::TextObject, b: Rect, p: Point, tol: f64) -> bool {
 /// Does `probe` touch the letters of area type or type on a path `t` (in `n`), which can stand out
 /// of the frame or away from the path, where [`on_letters`] finds them?
 fn letters_touch(n: &Node, t: &crate::TextObject, probe: &Probe) -> bool {
-    n.projection().is_none()
-        && letters_box(t).is_some_and(|b| probe.meets_box(t.xf.transform_rect_bbox(b)))
-        && letter_boxes(t).into_iter().any(|b| type_box_touches(t, b, probe))
+    letters_meet(n, t, 0.0, |b| letter_box_touches(t, b, probe))
+}
+
+/// [`type_box_touches`] for a box of letters, after the quick test of its upright box.
+fn letter_box_touches(t: &crate::TextObject, b: Rect, probe: &Probe) -> bool {
+    probe.meets_box(t.xf.transform_rect_bbox(b)) && type_box_touches(t, b, probe)
 }
 
 /// Type `n` as its painted glyph paths ([`set_text_outline`]), without its inline graphics. They
@@ -5628,14 +5680,19 @@ fn marquee_with(doc: &Document, probe: Probe, scope: Option<NodeId>, leaves: boo
                         Probe::Rect(_) | Probe::ClippedRect { .. } => box_touches(n, s, probe),
                         Probe::Path { .. } => path_touches_text(n, t, s, probe, rules),
                     }
-                    || !rules.type_path_only
-                        && letters_touch(n, t, probe)
+                    || !rules.type_path_only && {
+                        let painted = Rules { painted_rects: true, ..rules };
                         // In a symbol's art outside the instance's box, where the letters paint, as
                         // clicks hit them there.
-                        && (!ArtOnly::on()
+                        letters_touch(n, t, probe)
+                            && (!ArtOnly::on() || !outline && painted_letters(n, s).is_some_and(|art| touches(&art, s, probe, None, painted, false)))
+                            // Past the letters' boxes, on the miter spikes of their strokes, some of
+                            // which are outlined as fills.
                             || !outline
-                                && painted_letters(n, s)
-                                    .is_some_and(|art| touches(&art, s, probe, None, Rules { painted_rects: true, ..rules }, false)))
+                                && letter_spikes_meet(n, t, |b| letter_box_touches(t, b, probe))
+                                && outlined_strokes(n, t, s)
+                                    .is_some_and(|art| touches(&art, s, probe, None, Rules { ignore_fills: false, ..painted }, false))
+                    }
             }
             NodeKind::Mesh(m) => match probe {
                 Probe::Path { segs, bounds } => {
