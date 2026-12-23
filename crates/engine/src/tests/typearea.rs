@@ -603,6 +603,35 @@ fn letters_above_the_frame_are_picked_as_far_as_their_line_goes() {
     }
 }
 
+/// A letter above the frame is picked on its own stroke, the mitered corner included, and not past
+/// its edge because of a wide stroke on another line.
+#[test]
+fn letters_above_the_frame_are_picked_on_their_own_stroke() {
+    use vectorcraft_color::{Color, Paint};
+    let mut s = session();
+    let at = json!({"x": 100, "y": 200, "size": 40, "area": {"width": 400, "height": 300}, "text": "H\nHHHHHH"});
+    let id = id_of(&s.execute("text.create", &at).unwrap());
+    s.execute("text.setStyle", &json!({"ids": [id.0], "leading": 150})).unwrap();
+    s.execute("text.areaOptions", &json!({"ids": [id.0], "firstBaseline": "fixed", "firstBaselineMin": 0})).unwrap();
+    let mut plain = text(&s, id);
+    let style = plain.runs[0].style.clone();
+    plain.runs = vec![vectorcraft_doc::TextRun::new("H\n", style.clone()), vectorcraft_doc::TextRun::new("HHHHHH", style)];
+    let letter = glyph_box(&plain, 0);
+    let beside = Point::new(letter.x1 + 20.0, letter.center().y);
+    let corner = Point::new(letter.x0 - 25.0, letter.y0 - 25.0);
+    assert!(beside.y < plain.bounds().unwrap().y0 - 5.0, "setup: above the frame");
+    for (stroked_run, on_stroke) in [(0, true), (1, false)] {
+        let mut t = plain.clone();
+        t.runs[stroked_run].style.stroke = Paint::solid(Color::BLACK);
+        t.runs[stroked_run].style.stroke_width = 60.0;
+        let mut d = Document::new(800.0, 800.0);
+        let type_id = d.alloc_id();
+        d.insert(Some(d.layers[0].id), 0, Node::new(type_id, NodeKind::Text(Box::new(t)))).unwrap();
+        assert_eq!(picked(&d, beside), on_stroke.then_some(type_id), "beside the letter, stroke on run {stroked_run}");
+        assert_eq!(picked(&d, corner), on_stroke.then_some(type_id), "off its corner, stroke on run {stroked_run}");
+    }
+}
+
 /// Letters on an arch are picked where they stand above it, and the blank corner of the box around
 /// them all is not.
 #[test]

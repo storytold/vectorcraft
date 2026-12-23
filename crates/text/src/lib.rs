@@ -575,13 +575,16 @@ impl TextLayout {
     /// The ink that [`Self::ink_bounds`] measures as smaller boxes in text space, between which the
     /// canvas is blank: one for the glyphs of each line, or on a path one for each two glyphs that
     /// follow each other (for a lone glyph, its own), and one for each ruby glyph and inline
-    /// graphic. What a click on letters outside a type area or off a type path tests.
-    pub fn ink_boxes(&self) -> Vec<Rect> {
+    /// graphic. The ink of each glyph is grown first by `paint_reach` of its run, how far the paint of
+    /// its characters reaches past it. What a click on letters outside a type area or off a type path
+    /// tests.
+    pub fn ink_boxes(&self, paint_reach: impl Fn(usize) -> f64) -> Vec<Rect> {
+        let painted = |run: usize, ink: Rect| ink.inflate(paint_reach(run), paint_reach(run));
         let mut out: Vec<Rect> = vec![];
         // The line and the box of the last glyph with ink, and whether that box is in `out` alone.
         let mut last: Option<(usize, Rect, bool)> = None;
         for g in &self.glyphs {
-            let Some(ink) = glyph_ink(g).reduce(|a, b| a.union(b)) else { continue };
+            let Some(ink) = glyph_ink(g).reduce(|a, b| a.union(b)).map(|ink| painted(g.run, ink)) else { continue };
             last = Some(match (last, out.last_mut()) {
                 (Some((line, before, alone)), Some(open)) if line == g.line => {
                     if alone || !self.on_path {
@@ -597,7 +600,7 @@ impl TextLayout {
                 }
             });
         }
-        out.extend(self.ruby.iter().filter_map(outline_ink));
+        out.extend(self.ruby.iter().filter_map(|g| Some(painted(g.run, outline_ink(g)?))));
         out.extend(self.inlines.iter().map(|i| i.bounds));
         out
     }
@@ -857,13 +860,15 @@ fn line_ink_at(layout: &TextLayout, li: usize, p: Point, paint_reach: &impl Fn(u
     let to_logical = |r: Rect| if layout.vertical { layout.line_xf.inverse().transform_rect_bbox(r) } else { r };
     let letter = |g: &PositionedGlyph| {
         let reach = paint_reach(g.run);
-        // An outline that starts farther from `p` than two line heights is not measured.
-        if let Some(kurbo::PathEl::MoveTo(start)) = g.outline.elements().first()
-            && (layout.logical_point(*start).y - p.y).abs() > 2.0 * (line.ascent + line.descent) + reach
-        {
-            return None;
-        }
-        let ink = glyph_ink(g).map(to_logical).reduce(|a, b| a.union(b))?;
+        // The box of the outline's points holds the outline: one wholly above or below `p` needs no
+        // closer measure.
+        let points = (!g.outline.elements().is_empty()).then(|| to_logical(g.outline.control_box()));
+        let clear = |b: &Rect| p.y < b.y0 - reach || p.y > b.y1 + reach;
+        let plain = g.image.is_none() && g.colour.is_none();
+        let ink = match points.filter(clear) {
+            Some(b) if plain => b,
+            _ => glyph_ink(g).map(to_logical).reduce(|a, b| a.union(b))?,
+        };
         let x = layout.logical_point(g.origin).x;
         let (left, right) = (x.min(x + g.advance), x.max(x + g.advance));
         Some(Rect::new(ink.x0.min(left), ink.y0, ink.x1.max(right), ink.y1).inflate(reach, reach))

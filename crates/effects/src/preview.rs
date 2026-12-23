@@ -284,8 +284,9 @@ pub fn laid_out_ink(layout: &vectorcraft_text::TextLayout, t: &vectorcraft_doc::
 }
 
 /// What [`laid_out_ink`] measures for type `t` as smaller boxes with blank canvas between them
-/// ([`vectorcraft_text::TextLayout::ink_boxes`], and one for each bar), for clicks and marquees on
-/// the letters outside its frame or off its path. The boxes of the last type asked for on this
+/// ([`vectorcraft_text::TextLayout::ink_boxes`], and one for each bar), each letter and bar grown by
+/// the stroke of its characters, for clicks and marquees on the letters outside its frame or off its
+/// path. The boxes of the last type asked for on this
 /// thread are kept: the pointer asks for the same type at each move over its letters.
 pub fn letter_boxes(t: &vectorcraft_doc::TextObject) -> Vec<Rect> {
     thread_local! {
@@ -298,8 +299,10 @@ pub fn letter_boxes(t: &vectorcraft_doc::TextObject) -> Vec<Rect> {
     }
     let db = vectorcraft_text::FontDb::global();
     let layout = vectorcraft_text::shared_layout(t).unwrap_or_else(|| Arc::new(vectorcraft_text::layout(db, t)));
-    let mut boxes = layout.ink_boxes();
-    boxes.extend(vectorcraft_text::decorations(&layout, db, t).into_iter().map(|(_, bar)| bar.bounding_box()));
+    let stroke = |run: usize| t.runs.get(run).map_or(0.0, |r| r.style.stroke_outset());
+    let mut boxes = layout.ink_boxes(stroke);
+    let bars = vectorcraft_text::decorations(&layout, db, t);
+    boxes.extend(bars.into_iter().map(|(run, bar)| bar.bounding_box().inflate(stroke(run), stroke(run))));
     // Boxes measured while the fonts changed, as when the layout loads one, are not kept.
     if vectorcraft_text::layout_inputs() == inputs {
         LAST.set(Some((inputs, t.clone(), boxes.clone())));

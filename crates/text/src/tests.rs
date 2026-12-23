@@ -943,6 +943,22 @@ fn a_click_on_a_letter_raised_over_other_lines_goes_to_it() {
     assert_eq!(l.line_of(hit_byte(&l, on)), 2);
 }
 
+/// A wide letter turned upright by Character Rotation, far taller than its line, takes the clicks
+/// near its top and near its bottom.
+#[test]
+fn a_click_near_either_end_of_a_tall_turned_letter_goes_to_it() {
+    let st = CharStyle { leading: Some(20.0), ..style(20.0) };
+    let mut t = area("", st.clone(), Rect::new(0.0, 0.0, 400.0, 200.0), Justify::Left);
+    let turned = CharStyle { h_scale: 1000.0, rotation: -90.0, ..st.clone() };
+    t.runs = vec![TextRun::new("H\nH\nHH", st.clone()), TextRun::new("H", turned), TextRun::new("\nH", st)];
+    let l = layout(db(), &t);
+    let ink = l.glyphs.iter().find(|g| g.byte == 6).unwrap().outline.bounding_box();
+    assert!(ink.height() > 100.0 && ink.x0 > l.lines[0].x1, "setup: tall, past the ends of the other lines: {ink:?}");
+    for y in [ink.y0 + 2.0, ink.y1 - 2.0] {
+        assert_eq!(l.line_of(hit_byte(&l, Point::new(ink.center().x, y))), 2, "at {y}");
+    }
+}
+
 /// Where lines overlap, the stroke painted above a letter counts as the letter.
 #[test]
 fn a_click_on_a_stroke_where_lines_overlap_goes_to_its_letter() {
@@ -3508,17 +3524,24 @@ fn layout_and_ink_reuses_the_glyph_measurement_and_includes_bars() {
 fn ink_boxes_follow_the_lines_and_the_path() {
     let union = |boxes: &[Rect]| boxes.iter().copied().reduce(|a, b| a.union(b));
     let laid = layout(db(), &area("H\n\nHH HH", style(20.0), Rect::new(0.0, 0.0, 300.0, 200.0), Justify::Left));
-    let boxes = laid.ink_boxes();
+    let boxes = laid.ink_boxes(|_| 0.0);
     let [short, long] = boxes[..] else { panic!("one box for each line with letters: {boxes:?}") };
     assert!(short.x1 < long.x1 && short.y1 < long.y0, "{boxes:?}");
     assert_eq!(union(&boxes), laid.ink_bounds());
+
+    // The paint of a run grows the boxes of its own letters alone.
+    let mut two_runs = area("H\n", style(20.0), Rect::new(0.0, 0.0, 300.0, 200.0), Justify::Left);
+    two_runs.runs.push(TextRun::new("HH", style(20.0)));
+    let laid = layout(db(), &two_runs);
+    let (plain, painted) = (laid.ink_boxes(|_| 0.0), laid.ink_boxes(|run| if run == 1 { 5.0 } else { 0.0 }));
+    assert_eq!(painted, [plain[0], plain[1].inflate(5.0, 5.0)]);
 
     let circle = PathData::from_bezpath(&kurbo::Circle::new((0.0, 0.0), 100.0).to_path(0.1));
     for (text, count) in [("H", 1), ("HHHHHHHH", 7), ("  ", 0)] {
         let mut t = point(text, style(20.0));
         t.kind = TextKind::OnPath { path: circle.clone(), start: 0.0, end: None };
         let laid = layout(db(), &t);
-        let boxes = laid.ink_boxes();
+        let boxes = laid.ink_boxes(|_| 0.0);
         assert_eq!(boxes.len(), count, "{text:?}");
         assert_eq!(union(&boxes), laid.ink_bounds(), "{text:?}");
     }

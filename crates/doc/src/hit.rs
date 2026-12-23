@@ -167,8 +167,8 @@ pub fn set_text_outline(f: TextOutline) {
     let _ = TEXT_OUTLINE.set(f);
 }
 
-/// The boxes of the letters of area type or type on a path, in its text space, between which the
-/// canvas is blank. Type is laid out above this crate, so the engine registers one with
+/// The boxes of the letters of area type or type on a path with their strokes, in its text space,
+/// between which the canvas is blank. Type is laid out above this crate, so the engine registers one with
 /// [`set_letter_boxes`].
 pub type LetterBoxes = fn(&crate::TextObject) -> Vec<Rect>;
 
@@ -3635,37 +3635,49 @@ fn in_area_type_art(n: &Node, t: &crate::TextObject, p: Point, tol: f64) -> Opti
     if lines.width() <= 0.0 && lines.height() <= 0.0 {
         return Some(false);
     }
-    Some(in_type_box(t, lines, p, tol) || !ArtOnly::on() && on_letters(n, t, p, tol))
+    Some(in_type_box(t, stroked_type_box(t, lines), p, tol) || !ArtOnly::on() && on_letters(n, t, p, tol))
 }
 
-/// The boxes of the letters of area type or type on a path `t` ([`set_letter_boxes`]), or without
-/// the hook the one box around them all ([`crate::TextObject::letters_box`]).
+/// Box `b` in the text space of `t`, grown by the widest of the characters' strokes. Its corners
+/// stay square, as a mitered stroke paints them.
+fn stroked_type_box(t: &crate::TextObject, b: Rect) -> Rect {
+    let o = t.char_stroke_outset_local();
+    b.inflate(o, o)
+}
+
+/// The box around all the letters of area type or type on a path `t`
+/// ([`crate::TextObject::letters_box`]), with the characters' strokes.
+fn letters_box(t: &crate::TextObject) -> Option<Rect> {
+    t.letters_box().map(|b| stroked_type_box(t, b))
+}
+
+/// The boxes of the letters of area type or type on a path `t`, each with its own strokes
+/// ([`set_letter_boxes`]), or without the hook the one box around them all ([`letters_box`]).
 fn letter_boxes(t: &crate::TextObject) -> Vec<Rect> {
-    LETTER_BOXES.get().map_or_else(|| t.letters_box().into_iter().collect(), |boxes| boxes(t))
+    LETTER_BOXES.get().map_or_else(|| letters_box(t).into_iter().collect(), |boxes| boxes(t))
 }
 
 /// Is `p` on the letters of area type or type on a path `t` (in `n`), which can stand out of the
-/// frame or away from the path: inside one of their boxes ([`letter_boxes`]), with the characters'
-/// strokes, or within `tol` of it? Never for point type, whose bounds hold its letters, or for type
-/// in perspective, which is hit within its bounds.
+/// frame or away from the path: inside one of their boxes ([`letter_boxes`]) or within `tol` of it?
+/// Never for point type, whose bounds hold its letters, or for type in perspective, which is hit
+/// within its bounds.
 fn on_letters(n: &Node, t: &crate::TextObject, p: Point, tol: f64) -> bool {
     n.projection().is_none()
-        && t.letters_box().is_some_and(|b| in_type_box(t, b, p, tol))
+        && letters_box(t).is_some_and(|b| in_type_box(t, b, p, tol))
         && letter_boxes(t).into_iter().any(|b| in_type_box(t, b, p, tol))
 }
 
-/// Box `b` in the text space of `t`, grown by the characters' strokes with round corners, where the
-/// document places it. An uneven scale or a shear stretches the strokes with the type.
+/// Box `b` in the text space of `t`, where the document places it. An uneven scale or a shear
+/// stretches it, with the strokes in it, as it does the type.
 fn placed_type_box(t: &crate::TextObject, b: Rect) -> BezPath {
     use craft_geom::kurbo::Shape;
-    let o = t.char_stroke_outset_local();
-    let mut placed = if o > 0.0 { b.inflate(o, o).to_rounded_rect(o).to_path(0.01) } else { b.to_path(0.1) };
+    let mut placed = b.to_path(0.1);
     placed.apply_affine(t.xf);
     placed
 }
 
-/// Is `p` inside `b`, a box in the text space of `t`, with the characters' strokes, where the
-/// document places it ([`placed_type_box`]), or within `tol` of its edge?
+/// Is `p` inside `b`, a box in the text space of `t`, where the document places it
+/// ([`placed_type_box`]), or within `tol` of its edge?
 fn in_type_box(t: &crate::TextObject, b: Rect, p: Point, tol: f64) -> bool {
     let placed = placed_type_box(t, b);
     fill_contains(&placed, FillRule::NonZero, p) || stroke_contains(&placed, 0.0, tol, p)
@@ -3674,9 +3686,8 @@ fn in_type_box(t: &crate::TextObject, b: Rect, p: Point, tol: f64) -> bool {
 /// Does `probe` touch the letters of area type or type on a path `t` (in `n`), which can stand out
 /// of the frame or away from the path, where [`on_letters`] finds them?
 fn letters_touch(n: &Node, t: &crate::TextObject, probe: &Probe) -> bool {
-    let o = t.char_stroke_outset_local();
     n.projection().is_none()
-        && t.letters_box().is_some_and(|b| probe.meets_box(t.xf.transform_rect_bbox(b.inflate(o, o))))
+        && letters_box(t).is_some_and(|b| probe.meets_box(t.xf.transform_rect_bbox(b)))
         && letter_boxes(t).into_iter().any(|b| type_box_touches(t, b, probe))
 }
 
@@ -3686,8 +3697,8 @@ fn painted_letters(n: &Node, symbols: &SymbolBoxes) -> Option<Node> {
     TEXT_OUTLINE.get()?(symbols, n, &|count| ArtWalk::take(count as u64), &|_, _| None)
 }
 
-/// Does `probe` touch `b`, a box in the text space of `t`, with the characters' strokes, where the
-/// document places it ([`placed_type_box`])?
+/// Does `probe` touch `b`, a box in the text space of `t`, where the document places it
+/// ([`placed_type_box`])?
 fn type_box_touches(t: &crate::TextObject, b: Rect, probe: &Probe) -> bool {
     shape_touches(&placed_type_box(t, b), Some(FillRule::NonZero), StrokeTest::None, probe)
 }
@@ -4926,7 +4937,7 @@ fn path_touches_text(n: &Node, t: &crate::TextObject, s: &SymbolBoxes, probe: &P
         if lines.width() <= 0.0 && lines.height() <= 0.0 {
             return false;
         }
-        return type_box_touches(t, lines, probe);
+        return type_box_touches(t, stroked_type_box(t, lines), probe);
     }
     true
 }
