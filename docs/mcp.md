@@ -2646,7 +2646,8 @@ describes, and the command goes ahead. It is in the `warnings` of `document.save
 it. How the strokes are counted is VectorCraft's own rule. Every stroke with paint and a width above 0 counts, so an
 object with two bristle strokes counts as two. Hidden strokes count, and so do the strokes of hidden and locked objects,
 of the frames and paths of type and of the art of opacity masks. The art of a symbol, a pattern or a graph design counts
-once, however often the document uses it. A compound path or compound shape counts by its own strokes and not by its
+once, however often the document uses it. A blend counts by the objects it blends and not by its steps, and a repeat by
+the art it repeats and not by its copies. A compound path or compound shape counts by its own strokes and not by its
 members', and a Live Paint or Shaper group by the pieces it draws and not by the original paths it keeps. Guides and the
 strokes inside a placed file do not count.
 

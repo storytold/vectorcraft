@@ -218,6 +218,9 @@ fn saves_and_print_jobs_return_the_warning_and_go_ahead() {
         for (command, format) in [("print.preview", "pdf"), ("file.print", "pdf"), ("file.print", "postscript")] {
             let r = s.execute(command, &json!({"format": format})).unwrap();
             assert_eq!(listed(&r, "warnings"), warns, "{command} {format}, {count} strokes: {}", r["warnings"]);
+            if command == "file.print" {
+                assert!(r["dataBase64"].as_str().is_some_and(|data| !data.is_empty()), "{format}, {count} strokes");
+            }
         }
     }
 }
