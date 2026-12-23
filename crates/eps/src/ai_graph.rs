@@ -8,8 +8,9 @@
 //! back as the same graph: one of the six graph types it reads (grouped and stacked column, line,
 //! pie, scatter, area), the settings it keeps, a table it holds, and drawn art it attaches the graph
 //! to (each series' group a direct member of the graph's, of paths painted with one solid fill and one
-//! plain line, and the plot's left and bottom edges drawn as stroked lines or, for a pie graph, the
-//! wedges of its pies). Any other graph is written as its art, with a warning.
+//! plain line, or for a line or scatter graph with the line it draws by default beside marks without
+//! one, and the plot's left and bottom edges drawn as stroked lines or, for a pie graph, the wedges of
+//! its pies). Any other graph is written as its art, with a warning.
 
 use std::collections::HashMap;
 use std::f64::consts::{FRAC_PI_2, TAU};
@@ -19,11 +20,13 @@ use craft_geom::{Affine, Rect};
 use kurbo::{ParamCurve, PathSeg, Point, Vec2};
 use vectorcraft_color::{BlendMode, Paint};
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, DEFAULT_FILLED_LINE_WIDTH, FILLED_LINE_OUTLINE_WIDTH, GraphKind, GraphSpec, LabelStyles, MAX_GRAPH_CATEGORIES,
-    MAX_GRAPH_SERIES, MIN_FILLED_LINE_WIDTH, Node, NodeId, NodeKind, PiePosition, PieSort, TickLength, ValueAxisSide, graph::graph_art_without_type,
+    Appearance, AppearanceItem, DEFAULT_FILLED_LINE_WIDTH, FILLED_LINE_OUTLINE_WIDTH, GraphKind, GraphSpec, LabelStyles, LineCap, LineJoin,
+    MAX_GRAPH_CATEGORIES, MAX_GRAPH_SERIES, MIN_FILLED_LINE_WIDTH, Node, NodeId, NodeKind, PiePosition, PieSort, SERIES_LINE_WIDTH, TickLength,
+    ValueAxisSide, default_series_color, graph::graph_art_without_type,
 };
 use vectorcraft_effects::stroke;
 
+use crate::ai_ops::as_written;
 use crate::ps;
 
 /// Most cells of a graph's table, its label row and column included.
@@ -366,12 +369,13 @@ fn plain_paint(p: &Node) -> Option<(Option<Paint>, Option<(Paint, f64)>)> {
 
 /// The `Go` line of each series' group among `children`: a group whose series index is one of the
 /// `series` the table has, each once, of paths [`as_drawn`] with one fill and one line alike
-/// ([`plain_paint`]), every path filled unless the graph draws lines (`line`). With filled lines
-/// (`bands`), a filled path outlined as [`band_outline`] says is a band, any other filled path is a
-/// [`square`] marker or swatch, and the line of the paths that are not bands is the series' line,
-/// as the reader reads it. Its column is the table's: the first of the `step` columns the series
-/// takes ([`columns_per_series`]), after the label column when there is one (`first_col`). `None`
-/// when a series has no such group.
+/// ([`plain_paint`]), every path filled unless the graph draws lines (`line`), whose lines and
+/// markers may instead have the strokes of a series that keeps none ([`default_strokes`]). With
+/// filled lines (`bands`), a filled path outlined as [`band_outline`] says is a band, any other
+/// filled path is a [`square`] marker or swatch, and the line of the paths that are not bands is the
+/// series' line, as the reader reads it. Its column is the table's: the first of the `step` columns
+/// the series takes ([`columns_per_series`]), after the label column when there is one (`first_col`).
+/// `None` when a series has no such group.
 fn series_groups(
     children: &[std::sync::Arc<Node>],
     (series, step): (usize, usize),
@@ -389,7 +393,7 @@ fn series_groups(
         *slot = true;
         let NodeKind::Group { children: paths, clip: false } = &c.kind else { return None };
         (as_drawn(c) && *c.appearance == Appearance::default() && !paths.is_empty()).then_some(())?;
-        let (mut paints, mut strokes) = (vec![], vec![]);
+        let (mut paints, mut lines, mut marks) = (vec![], vec![], vec![]);
         for p in paths {
             as_drawn(p).then_some(())?;
             let (fill, outline) = plain_paint(p)?;
@@ -397,19 +401,51 @@ fn series_groups(
                 // A band, or a mark outlined as one, which the reader reads as a band.
             } else if bands && fill.is_some() && !square(p) {
                 return None;
+            } else if fill.is_some() {
+                marks.push(outline);
             } else {
-                strokes.push(outline);
+                lines.push(outline);
             }
             paints.push(fill);
         }
         let fill = paints.iter().find_map(Clone::clone);
         paints.iter().all(|f| f.is_none() || *f == fill).then_some(())?;
         (line || paints.iter().all(Option::is_some)).then_some(())?;
-        let stroke = strokes.first().cloned().flatten();
-        strokes.iter().all(|s| *s == stroke).then_some(())?;
+        let default = line && paths.iter().all(|p| default_line_style(p)) && default_strokes(s, &lines, &marks);
+        (default || one_stroke(&lines, &marks).is_some()).then_some(())?;
         tags.insert(c.id, format!("%_2 {} 0 0 Go", s * step + first_col));
     }
     seen.iter().all(|s| *s).then_some(tags)
+}
+
+/// Whether series `series` of a line or scatter graph has the strokes the graph draws when the series
+/// keeps none: each of its `lines` (the strokes of its paths without a fill) in the series' default
+/// color, as written, and 1 pt wide, and no stroke on its `marks` (those of its filled paths).
+pub(crate) fn default_strokes(series: usize, lines: &[Option<(Paint, f64)>], marks: &[Option<(Paint, f64)>]) -> bool {
+    let color = as_written(default_series_color(series));
+    lines.iter().all(|line| {
+        line.as_ref().is_some_and(|(paint, width)| {
+            matches!(paint, Paint::Solid { color: c, swatch: None, .. } if as_written(*c) == color) && (width - SERIES_LINE_WIDTH).abs() < 5e-5
+        })
+    }) && marks.iter().all(Option::is_none)
+}
+
+/// Whether path `p`'s strokes have butt caps, miter joins and no dashes, as the lines a graph draws.
+pub(crate) fn default_line_style(p: &Node) -> bool {
+    p.appearance.items.iter().all(|item| match item {
+        AppearanceItem::Stroke(s) if s.visible && !s.paint.is_none() => {
+            s.cap == LineCap::Butt && s.join == LineJoin::Miter && s.dash.as_ref().is_none_or(|d| !d.is_dashed())
+        }
+        _ => true,
+    })
+}
+
+/// The stroke a series' `lines` and `marks` ([`default_strokes`]) all have, `Some(None)` when none has
+/// one; `None` when they differ.
+pub(crate) fn one_stroke(lines: &[Option<(Paint, f64)>], marks: &[Option<(Paint, f64)>]) -> Option<Option<(Paint, f64)>> {
+    let mut strokes = lines.iter().chain(marks);
+    let stroke = strokes.next().cloned().flatten();
+    strokes.all(|s| *s == stroke).then_some(stroke)
 }
 
 /// Whether `stroke`, a path's line and its weight, is the thin black outline Draw Filled Lines
@@ -656,7 +692,7 @@ pub(crate) mod sample {
     use vectorcraft_color::{Color, Paint};
     use vectorcraft_doc::{Document, GraphKind, GraphSpec, Node, PiePosition, PieSort, TickLength, ValueAxisSide};
 
-    use super::{Appearance, columns_per_series, draws_lines};
+    use super::{Appearance, columns_per_series, default_series_color, draws_lines};
 
     /// A graph of kind `kind`: series East and West, categories Q1 to Q3, West blank in Q2, on the
     /// plot 100 100 300 250.
@@ -791,11 +827,32 @@ pub(crate) mod sample {
         doc
     }
 
+    /// A line or scatter graph (`kind`) as the graph tools draw it by default: each series' line 1 pt
+    /// wide, here in the color `color` gives it, with a marker that has no stroke.
+    fn with_markers(kind: GraphKind, color: &dyn Fn(usize) -> Color) -> Document {
+        let mut doc = Document::new(400.0, 300.0);
+        let mut n = graph(&mut doc, spec(kind));
+        for c in n.children_mut().into_iter().flatten() {
+            let Some(s) = c.extras().series_index.and_then(|s| usize::try_from(s).ok()) else { continue };
+            let fill = Paint::solid(default_series_color(s));
+            let marker = path(&mut doc, shapes::rectangle(Rect::new(150.0, 150.0, 155.0, 155.0)), fill, Paint::None);
+            if let Some(marks) = Arc::make_mut(c).children_mut() {
+                for m in marks.iter_mut() {
+                    Arc::make_mut(m).appearance = Appearance::basic(Paint::None, Paint::solid(color(s)), 1.0).into();
+                }
+                marks.push(marker);
+            }
+        }
+        let layer = doc.layers[0].id;
+        doc.insert(Some(layer), usize::MAX, n).unwrap();
+        doc
+    }
+
     /// Graphs whose records read back whole: each type the records give, every setting they keep
     /// changed, labels with parentheses, backslashes and non-ASCII characters, a label of 255 bytes,
     /// a table without labels, line graphs with filled lines and Line Widths the records give, pie
-    /// graphs with each legend and size of pies the records and the art give, and scatter graphs of
-    /// one and two series.
+    /// graphs with each legend and size of pies the records and the art give, line and scatter graphs
+    /// with markers, and scatter graphs of one and two series.
     pub(crate) fn kept() -> Vec<(&'static str, Document)> {
         let mut cases = vec![
             ("column", document(spec(GraphKind::Column))),
@@ -862,6 +919,8 @@ pub(crate) mod sample {
                 "a pie of a row of zeros",
                 of(GraphKind::Pie, &|g| g.set_cells(vec![vec![Some(5.0), Some(3.0)], vec![Some(0.0), None], vec![Some(4.0), Some(6.0)]])),
             ),
+            ("line with markers", with_markers(GraphKind::Line, &default_series_color)),
+            ("scatter with markers", with_markers(GraphKind::Scatter, &default_series_color)),
             ("scatter", of(GraphKind::Scatter, &|_| {})),
             ("scatter with filled lines", of(GraphKind::Scatter, &|g| (g.filled_lines, g.line_width) = (true, Some(8.0)))),
             (
@@ -920,6 +979,8 @@ pub(crate) mod sample {
             ("a turned pie graph", with(&|g| (g.kind, g.angle) = (GraphKind::Pie, 90.0))),
             ("a scatter graph with category ticks", with(&|g| (g.kind, g.category_tick_length) = (GraphKind::Scatter, TickLength::Short))),
             ("a scatter graph with category tick marks", with(&|g| (g.kind, g.category_tick_marks) = (GraphKind::Scatter, 3))),
+            ("red lines beside markers without a stroke", with_markers(GraphKind::Line, &|_| Color::rgb(1.0, 0.0, 0.0))),
+            ("lines in another series' color beside markers", with_markers(GraphKind::Line, &|s| default_series_color(s + 1))),
             ("a manual axis without its values", with(&|g| g.ticks = 4)),
             ("values without a tick count", with(&|g| (g.axis_min, g.axis_max) = (Some(0.0), Some(10.0)))),
             ("101 divisions", with(&|g| (g.ticks, g.axis_min, g.axis_max) = (101, Some(0.0), Some(101.0)))),

@@ -11739,12 +11739,13 @@ fn a_graph_opened_from_ai_keeps_its_data_for_editing() {
     }
 }
 
-/// Pie graphs with each legend, of one size or sized by their totals, or sorted, and scatter graphs of
-/// points or with filled lines, saved as `.ai` in either form, open again with their settings, without
-/// a warning about graphs, and take new data in place. Stacked pies, pies with a Sort that doesn't show
-/// in their wedges, and pies moved since they were drawn, are saved as their art, with the warning.
+/// Pie graphs with each legend, of one size or sized by their totals, or sorted, scatter graphs with
+/// points joined by lines or by filled lines or not joined, and a line graph, saved as `.ai` in either
+/// form, open again with their settings, without a warning about graphs, and take new data in place.
+/// Stacked pies, pies with a Sort that doesn't show in their wedges, and pies moved since they were
+/// drawn, are saved as their art, with the warning.
 #[test]
-fn drawn_pie_and_scatter_graphs_saved_as_ai_open_with_their_settings() {
+fn drawn_pie_scatter_and_line_graphs_saved_as_ai_open_with_their_settings() {
     let dir = vectorcraft_testkit::temp_dir("graph-ai-pie-scatter");
     let cases = [
         ("pie", json!({"pieLegend": "standard"}), true),
@@ -11755,8 +11756,10 @@ fn drawn_pie_and_scatter_graphs_saved_as_ai_open_with_their_settings() {
         ("pie", json!({"pieSort": "all"}), true),
         // In the first row's order, the wedges of these pies are in the table's order.
         ("pie", json!({"pieSort": "first"}), false),
+        ("scatter", json!({"connectPoints": true}), true),
         ("scatter", json!({"connectPoints": false}), true),
         ("scatter", json!({"filledLines": true, "lineWidth": 8.0}), true),
+        ("line", json!({"connectPoints": true}), true),
     ];
     for (i, (ty, options, live)) in cases.into_iter().enumerate() {
         let mut s = Session::new();
@@ -11796,6 +11799,21 @@ fn drawn_pie_and_scatter_graphs_saved_as_ai_open_with_their_settings() {
             let after = spec(&again, gid);
             assert_eq!((after.kind, after.rows.as_slice()), (written.kind, &[vec![8.0, 1.0], vec![2.0, 7.0]][..]), "{ty} {options} {name}");
             assert!((after.rect.width() - written.rect.width()).abs() < 0.01, "{ty} {options} {name}: {:?}", after.rect);
+            if ty != "pie" && g.connect_points && !g.filled_lines {
+                // Drawn again, each series has its 1 pt line in its default color, and markers without a stroke.
+                for series in 0..if ty == "line" { 2 } else { 1 } {
+                    let (lines, marks): (Vec<_>, Vec<_>) =
+                        series_parts(&again, gid, series).into_iter().partition(|p| p.appearance.fill_paint().is_none());
+                    assert_eq!(lines.len(), 1, "{ty} {name}: series {series}");
+                    assert_eq!(lines[0].appearance.stroke_paint().color(), Some(super::default_series_color(series as usize)), "{ty} {name}");
+                    assert_eq!(lines[0].appearance.stroke_width(), 1.0, "{ty} {name}: series {series}");
+                    // Two data points and the legend swatch.
+                    assert_eq!(marks.len(), 3, "{ty} {name}: series {series}");
+                    for mark in &marks {
+                        assert!(mark.appearance.stroke_paint().is_none(), "{ty} {name}: series {series}: {:?}", mark.appearance);
+                    }
+                }
+            }
         }
     }
     // A pie graph moved since it was drawn: its records would give the plot where it was.
@@ -11811,7 +11829,8 @@ fn drawn_pie_and_scatter_graphs_saved_as_ai_open_with_their_settings() {
 }
 
 /// A graph the graph tools draw, of each type, saved as `.ai` in either form, opens again as the same
-/// graph exactly when the save gives no warning about graphs; a column graph does.
+/// graph exactly when the save gives no warning about graphs; column, stacked column, line, area,
+/// scatter and pie graphs do.
 #[test]
 fn a_drawn_graph_saved_as_ai_opens_as_a_graph_unless_the_save_warns() {
     let dir = vectorcraft_testkit::temp_dir("graph-ai-save");
@@ -11845,7 +11864,7 @@ fn a_drawn_graph_saved_as_ai_opens_as_a_graph_unless_the_save_warns() {
             }
         }
     }
-    for ty in ["column", "stackedColumn", "area", "pie"] {
+    for ty in ["column", "stackedColumn", "line", "area", "scatter", "pie"] {
         assert!(live.contains(&format!("{ty} v7.ai")) && live.contains(&format!("{ty} pdf.ai")), "{ty}: {live:?}");
     }
 }

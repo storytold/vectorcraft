@@ -1,5 +1,6 @@
 use craft_geom::Shape;
 use vectorcraft_color::BlendMode;
+pub(super) use vectorcraft_doc::default_series_color;
 use vectorcraft_doc::swatches::walk_with_masks;
 
 use super::axis::radar_axis;
@@ -11,13 +12,6 @@ use super::{
 };
 
 // ---------- generation ----------
-
-/// Series colours: black, then greys (graphs start in greyscale).
-pub(super) fn default_series_color(i: usize) -> Color {
-    const LEVELS: [f32; 8] = [0.0, 0.55, 0.8, 0.3, 0.68, 0.15, 0.9, 0.42];
-    let l = LEVELS[i % LEVELS.len()];
-    Color::rgb(l, l, l)
-}
 
 pub(super) fn default_series_paint(i: usize) -> Paint {
     Paint::solid(default_series_color(i))

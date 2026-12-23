@@ -371,8 +371,10 @@ private editing data. VectorCraft:
   ([the specification](https://13thmonkey.org/documentation/fonts/AI7FileFormat.pdf), printed pp. 109–112
   and 146–158), its table holds at least one number, its art draws the plot's left and bottom edges, and each series'
   group is tagged once and paints its marks with one fill and one stroke, which the graph keeps as that series'
-  paint; Graph Data then edits it. A pie graph has no axes: its wedges must make one pie in the plot for each row with
-  a value above 0, clockwise from the top, each wedge as large as its value, and no value may be negative. The records
+  paint; Graph Data then edits it. A series of a line or scatter graph may also have the strokes VectorCraft draws by
+  default: a solid 1 pt line in the series' default black or RGB gray beside markers without a stroke. Any other line
+  beside such markers, such as a dashed one or one converted to CMYK with the document, keeps the graph plain. A pie
+  graph has no axes: its wedges must make one pie in the plot for each row with a value above 0, clockwise from the top, each wedge as large as its value, and no value may be negative. The records
   give a pie graph's legend (beside the pies, in the wedges or none) but not its position or sort, which VectorCraft
   takes from the art: Even when the pies are one size, Ratio when a larger total has a larger pie, and the first of
   None, All and First whose order the wedges are in. A scatter graph's series are pairs of a y and an x column, and
@@ -381,8 +383,8 @@ private editing data. VectorCraft:
   as plain groups, paths and type, with a note. Saving a graph to
   `.ai`, in either form, writes these records around its art when the reader above reads them back as the same graph,
   so the file opens again with its data and settings; any other graph is written as its art, with a warning. A
-  legend swatch the graph tools draw has the stroke of its series' marks, so a drawn stacked column, area or
-  pie graph is written with its records.
+  legend swatch the graph tools draw has the stroke of its series' marks, so a drawn stacked column, line, area,
+  scatter or pie graph is written with its records.
   Legacy `.ai` patterns in the version 7 form (a list of `@` and `&` layers, `_ &` for the tile's background)
   open as pattern swatches, with a fill's offset, scale, rotation, reflection and shear applied before its
   matrix. Legacy `.ai` linked images in

@@ -7,7 +7,8 @@
 //! record has the shape and values appendix A gives and the model holds each setting, the table
 //! has data, the art draws the plot's left and bottom edges (a pie graph's, the wedges of its pies in
 //! the plot), and each series' group is tagged, is one of the graph's own groups and paints its paths
-//! with one fill and one stroke, which the graph keeps as the series' paint.
+//! with one fill and one stroke, which the graph keeps as the series' paint. A line or scatter graph's
+//! series may instead have the line the graph draws by default beside marks without a stroke.
 //! Any other graph stays plain art, with a note.
 
 use std::collections::{HashMap, HashSet};
@@ -22,7 +23,7 @@ use vectorcraft_doc::{
 use super::legacy_object::only_kept;
 use super::types::{GRAPH_OPS, GRAPH_PLAIN, GRAPH_UNENDED, Kind};
 use super::{Affine, AppearanceItem, BlendMode, Node, NodeId, NodeKind, Paint, Reader, Rect, V, obj};
-use crate::ai_graph::{band_outline, columns_per_series, draws_lines, pie_layout, square};
+use crate::ai_graph::{band_outline, columns_per_series, default_line_style, default_strokes, draws_lines, one_stroke, pie_layout, square};
 
 /// Most cells of a graph's table, its label row and column included.
 const MAX_CELLS: usize = 2_600_000;
@@ -500,11 +501,12 @@ fn as_drawn(n: &Node) -> bool {
 /// scatter graph (`line`) has paths without a fill: its lines. With filled lines (`bands`), a filled path
 /// outlined as [`band_outline`] says is a band or a mark drawn like one and gives no stroke; any
 /// other filled path but a [`square`] marker or legend swatch is a band outlined otherwise. The
-/// other paths give the series' stroke, and without them the series has none. A series with a band
-/// and no stroke on its other paths keeps no stroke at all, so with filled lines turned off its thin
-/// line is drawn in the series color at 1 pt, as for a graph drawn here. `None` when they
-/// differ, a band has another outline, or the group, its own appearance or a path is drawn
-/// otherwise than [`as_drawn`].
+/// other paths give the series' stroke, and without them the series has none. A line or scatter
+/// graph's series whose lines and marks have the strokes the graph draws by default
+/// ([`default_strokes`], [`default_line_style`]), and a series with a band and no stroke on its other
+/// paths, keep no stroke at all: the graph draws their lines in its own color and 1 pt wide, and
+/// their marks without a stroke. `None` when the strokes differ otherwise, a band has another
+/// outline, or the group, its own appearance or a path is drawn otherwise than [`as_drawn`].
 fn series_paints(art: &Node, tags: &HashMap<NodeId, u32>, line: bool, bands: bool) -> Option<Vec<SeriesPaint>> {
     let mut paints = vec![SeriesPaint::default(); tags.len()];
     for group in art.children().into_iter().flatten() {
@@ -512,7 +514,7 @@ fn series_paints(art: &Node, tags: &HashMap<NodeId, u32>, line: bool, bands: boo
         (as_drawn(group) && *group.appearance == Appearance::default()).then_some(())?;
         let paths: Vec<&Arc<Node>> = group.children().into_iter().flatten().collect();
         (!paths.is_empty() && paths.iter().all(|p| matches!(p.kind, NodeKind::Path { .. }))).then_some(())?;
-        let (mut fills, mut strokes, mut banded) = (vec![], vec![], false);
+        let (mut fills, mut lines, mut marks, mut banded) = (vec![], vec![], vec![], false);
         for p in &paths {
             as_drawn(p).then_some(())?;
             let filled = shown(p, true).ok()?;
@@ -523,18 +525,21 @@ fn series_paints(art: &Node, tags: &HashMap<NodeId, u32>, line: bool, bands: boo
             } else if bands && filled.is_some() && !square(p) {
                 // A band outlined otherwise: the graph draws it again with the thin black outline only.
                 return None;
+            } else if filled.is_some() {
+                marks.push(outline);
             } else {
-                strokes.push(outline);
+                lines.push(outline);
             }
             fills.extend(filled);
         }
         let fill = fills.first().map(|(paint, _)| paint.clone());
         fills.iter().all(|(paint, _)| Some(paint) == fill.as_ref()).then_some(())?;
         (line || fills.len() == paths.len()).then_some(())?;
-        let stroke = strokes.first().cloned().flatten();
-        strokes.iter().all(|s| *s == stroke).then_some(())?;
         slot.fill = fill;
-        (slot.stroke, slot.stroke_width) = match stroke {
+        if line && paths.iter().all(|p| default_line_style(p)) && default_strokes(usize::try_from(*tags.get(&group.id)?).ok()?, &lines, &marks) {
+            continue;
+        }
+        (slot.stroke, slot.stroke_width) = match one_stroke(&lines, &marks)? {
             Some((paint, width)) => (Some(paint), Some(width)),
             None if banded => (None, None),
             None => (Some(Paint::None), None),
@@ -699,7 +704,7 @@ mod tests {
     use super::*;
     use craft_geom::shapes;
     use vectorcraft_color::Color;
-    use vectorcraft_doc::FILLED_LINE_OUTLINE_WIDTH;
+    use vectorcraft_doc::{FILLED_LINE_OUTLINE_WIDTH, default_series_color};
 
     /// A graph's art: one series group (id 2) holding one mark painted `ap`, the group changed by
     /// `group`.
@@ -765,6 +770,42 @@ mod tests {
         assert!(series_paints(&series(thick, marker), &tags, true, true).is_none(), "a 1 pt outline");
         // A band outlined as its markers are stroked is drawn again with the thin black outline.
         assert!(series_paints(&series(stroked_like(&blue), stroked_like(&blue)), &tags, true, true).is_none(), "a band outlined in blue");
+    }
+
+    /// A line graph's series whose lines are in the series' default color and 1 pt wide, beside
+    /// markers without a stroke, keeps no stroke: the graph draws both so by default. A line of
+    /// another color or weight, or a marker with a stroke of its own, has no one stroke.
+    #[test]
+    fn a_default_line_beside_unstroked_markers_keeps_no_stroke() {
+        let blue = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
+        let marker = Appearance::basic(blue.clone(), Paint::None, 0.0);
+        // The second series of two: its default color isn't black.
+        let kept = |line: Appearance, marker: &Appearance| {
+            let series = |group: u64, line: &Appearance| {
+                let line = Node::path(NodeId(group + 1), shapes::line(Point::new(0.0, 0.0), Point::new(50.0, 20.0)), line.clone());
+                let marker = Node::path(NodeId(group + 2), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), marker.clone());
+                Arc::new(Node::group(NodeId(group), vec![Arc::new(line), Arc::new(marker)]))
+            };
+            let first = Appearance::basic(Paint::None, Paint::solid(default_series_color(0)), 1.0);
+            let marks = Node::group(NodeId(1), vec![series(10, &first), series(20, &line)]);
+            series_paints(&marks, &HashMap::from([(NodeId(10), 0), (NodeId(20), 1)]), true, false)
+        };
+        let line = |color: Color, width: f64| Appearance::basic(Paint::None, Paint::solid(color), width);
+        let paints = kept(line(default_series_color(1), 1.0), &marker).expect("a default line");
+        assert_eq!(paints.len(), 2);
+        for p in &paints {
+            assert_eq!((p.fill.as_ref(), p.stroke.as_ref(), p.stroke_width), (Some(&blue), None, None));
+        }
+        assert!(kept(line(default_series_color(0), 1.0), &marker).is_none(), "the first series' color");
+        assert!(kept(line(default_series_color(1), 2.0), &marker).is_none(), "2 pt wide");
+        let mut dashed = line(default_series_color(1), 1.0);
+        dashed.stroke_mut().expect("a stroke").dash = Some(vectorcraft_doc::Dash { pattern: vec![4.0, 2.0], offset: 0.0, align_corners: false });
+        assert!(kept(dashed, &marker).is_none(), "dashed");
+        let mut round = line(default_series_color(1), 1.0);
+        round.stroke_mut().expect("a stroke").cap = vectorcraft_doc::LineCap::Round;
+        assert!(kept(round, &marker).is_none(), "round caps");
+        let stroked = Appearance::basic(blue.clone(), blue.clone(), 1.0);
+        assert!(kept(line(default_series_color(1), 1.0), &stroked).is_none(), "a stroked marker");
     }
 
     /// A red mark stroked 2 pt in `paint`.

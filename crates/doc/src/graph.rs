@@ -608,6 +608,16 @@ pub const MAX_FILLED_LINE_WIDTH: f64 = 1000.0;
 /// The weight of the black outline Draw Filled Lines draws around each band, in points.
 pub const FILLED_LINE_OUTLINE_WIDTH: f64 = 0.25;
 
+/// The weight of the line joining a series' data points when the series keeps no stroke of its own, in points.
+pub const SERIES_LINE_WIDTH: f64 = 1.0;
+
+/// The color of series `i` when it keeps no paint of its own: black, then grays (graphs start in grayscale).
+pub fn default_series_color(i: usize) -> vectorcraft_color::Color {
+    const LEVELS: [f32; 8] = [0.0, 0.55, 0.8, 0.3, 0.68, 0.15, 0.9, 0.42];
+    let l = LEVELS[i % LEVELS.len()];
+    vectorcraft_color::Color::rgb(l, l, l)
+}
+
 impl GraphSpec {
     /// The number of series drawn from the rows, bounded by the supported graph size.
     pub fn series_count(&self) -> usize {

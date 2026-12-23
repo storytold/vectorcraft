@@ -246,7 +246,7 @@ impl Gen<'_> {
                 slot.and_then(|p| p.fill.clone().or_else(|| p.stroke.clone().filter(|st| !st.is_none()))).unwrap_or_else(|| default_series_paint(s));
             return self.path(band, fill, Paint::solid(Color::BLACK), vectorcraft_doc::FILLED_LINE_OUTLINE_WIDTH);
         }
-        let (fill, stroke, w) = series_marks(g, s, false, default_series_paint(s), 1.0);
+        let (fill, stroke, w) = series_marks(g, s, false, default_series_paint(s), vectorcraft_doc::SERIES_LINE_WIDTH);
         self.path(pd, fill, stroke, w)
     }
     /// A data point's marker filling `cell`: the series' marker design, else the default square in the series' paint.
