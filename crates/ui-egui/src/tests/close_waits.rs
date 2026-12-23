@@ -708,6 +708,29 @@ fn a_copy_behind_a_queued_save_holds_the_document_as_it_was() {
     assert_eq!(nodes(&files)[at], asked);
 }
 
+/// So does a copy asked for with Background Save turned off while an earlier save is still written.
+#[test]
+fn a_copy_written_at_once_holds_the_document_as_it_was_when_it_waited() {
+    const C: &str = "/docs/c.vectorcraft";
+    let (mut app, held, files, _) = modified();
+    app.run("file.save", json!({})).unwrap();
+    app.session.prefs.background_save = false;
+    let recorded = files.clone();
+    app.services.write = Some(Box::new(move |p: &str, b: &[u8]| {
+        recorded.lock().unwrap().push((p.to_string(), b.to_vec()));
+        Ok(())
+    }));
+    let asked = app.session.active().unwrap().doc.node_count();
+    let r = at_once(&mut app, &held, |app| app.run("file.saveCopy", json!({"path": C})).unwrap());
+    assert_eq!((&r["queued"], &r["path"]), (&json!(true), &json!(C)));
+    rect(&mut app);
+    held.open();
+    background::wait_all(&mut app);
+    assert_eq!(written(&files), [A, A, C], "{}", app.ui.status);
+    assert_eq!(nodes(&files)[2], asked);
+    assert!(app.session.active().unwrap().is_dirty(), "the copy leaves the later edit unsaved");
+}
+
 /// A copy asked for while the document's save in place waits in the queue follows that save and is not taken for it.
 #[test]
 fn a_copy_leaves_a_queued_save_in_place_its_result() {

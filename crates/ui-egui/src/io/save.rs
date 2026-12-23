@@ -2502,9 +2502,9 @@ fn write_plan(
         return Err(NO_FILE_TO_SAVE.into());
     }
     // Saves of one document finish in order: this one starts once the document's jobs are done. A copy
-    // written in the background follows them there, or the saves and exports in the queue, from the
-    // document as it is now.
-    let copies = !plan.retargets() && app.session.prefs.background_save && app.ui.recording.is_none() && !background::answers_client(app);
+    // holds the document as it is now: one written in the background follows the jobs there, or the saves
+    // and exports in the queue, and one written at once waits in the queue for both.
+    let copies = !plan.retargets() && app.ui.recording.is_none() && !background::answers_client(app);
     if !copies && background::queues(app, Waits::Document) {
         let label = format!("Saving {}", plan.path.as_deref().map_or_else(|| plan.name.clone(), fileio::file_name));
         #[cfg(not(target_arch = "wasm32"))]
@@ -2772,7 +2772,7 @@ fn write_plan(
         Ok(r)
     };
     #[cfg(not(target_arch = "wasm32"))]
-    let behind = copies && app.background.queued_for(uid);
+    let behind = copies && (app.background.queued_for(uid) || !enabled && background::queues(app, Waits::Document));
     #[cfg(target_arch = "wasm32")]
     let behind = false;
     let mut r = if behind {
