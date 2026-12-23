@@ -164,8 +164,25 @@ impl FontDb {
         map.get(&name.to_lowercase()).cloned()
     }
 
+    /// The names of the composite fonts [`FontDb::composite_font`] finds on this thread, sorted:
+    /// those the latest guard of this thread lends, else those the database holds.
+    pub(super) fn composite_names_in_use(&self) -> Vec<String> {
+        if !self.lends() {
+            return self.composite_font_names();
+        }
+        let mut v: Vec<String> = LENT
+            .try_with(|l| {
+                let loans = l.borrow();
+                let latest = loans.iter().rev().find(|loan| loan.db == self.id);
+                latest.into_iter().flat_map(|loan| loan.fonts.values()).map(|f| f.name.clone()).collect()
+            })
+            .unwrap_or_default();
+        v.sort_by_key(|n| n.to_lowercase());
+        v
+    }
+
     /// Whether a guard of this thread lends composite fonts of this database.
-    fn lends(&self) -> bool {
+    pub(super) fn lends(&self) -> bool {
         LENT.try_with(|l| l.borrow().iter().any(|loan| loan.db == self.id)).unwrap_or(false)
     }
 
