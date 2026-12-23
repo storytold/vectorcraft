@@ -596,17 +596,25 @@ pub(crate) fn transform_anchors(
         whole.iter().any(|id| ancestors.contains(id)).then(|| (by(), sc))
     };
     let mesh_effect = super::globaledit::MeshEffect::Transform(&transform_mesh);
+    let extent_check = super::object::RepeaterExtentCheck::default();
     let edit = |doc: &mut Document, live: &mut Selection| {
+        let before_extent = sc.repeater_extent.then(|| Document::clone(doc));
         let mut snapped = false;
         for (by, part) in &parts {
             let motion = SelectionTransform { stored: *by, canvas: xf, frames: &frames };
             snapped |= transform_selected_in_frame(doc, part, live, &BTreeSet::new(), motion, sc, interpolate)?;
         }
+        if let Some(before) = before_extent {
+            let mut extent_targets = super::edit::outermost(&before, sel.objects.clone());
+            extent_targets.retain(|id| !sel.anchors.contains_key(id));
+            extent_check.record(before, extent_targets);
+        }
         let guides = if is_translation { vec![] } else { doc.transform_ruler_guides(live, xf, angled) };
         Ok((guides, snapped))
     };
     let held = if drawn { sel.objects.clone() } else { vec![] };
-    let ((guides, snapped), refreshed) = holding(s, held, |s| s.edit_reporting_snap(label, mesh_effect, edit))?;
+    let ((guides, snapped), refreshed) =
+        holding(s, held, |s| s.edit_reporting_snap_validated(label, mesh_effect, edit, |stage| extent_check.validate(stage, label)))?;
     Ok((guides, snapped || refreshed))
 }
 
@@ -628,6 +636,20 @@ pub(super) fn transform_selected(
 ) -> Result<bool> {
     let motion = SelectionTransform { stored: xf, canvas: xf, frames: &HashMap::new() };
     transform_selected_in_frame(doc, sel, live_sel, plain, motion, sc, interpolate)
+}
+
+/// Move the selection `live_sel` of `doc` by `d` on the canvas, as an arrow nudge does without segments
+/// selected: its direct-selected anchors with their handles, and the objects selected whole.
+/// `live_sel` follows the anchors of recut Live Corners.
+pub(super) fn move_drawn(doc: &mut Document, live_sel: &mut Selection, d: Vec2, interpolate: bool) -> Result<()> {
+    let sel = live_sel.clone();
+    let parts = by_offset(doc, &sel, d, |doc, id| stored_offset(doc, id, d));
+    let frames: HashMap<_, _> = drawn_transforms(doc, sel.whole()).into_iter().collect();
+    for (by, part) in &parts {
+        let motion = SelectionTransform { stored: Affine::translate(*by), canvas: Affine::translate(d), frames: &frames };
+        transform_selected_in_frame(doc, part, live_sel, &BTreeSet::new(), motion, Scaling::default(), interpolate)?;
+    }
+    Ok(())
 }
 
 struct SelectionTransform<'a> {

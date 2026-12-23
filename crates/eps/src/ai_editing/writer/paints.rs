@@ -1,6 +1,7 @@
 //! Gradients and patterns: their definitions in the setup, gradient instances on paths and the
 //! pattern operators (see [`crate::ai_editing`] for the form).
 
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
@@ -8,7 +9,7 @@ use craft_geom::{Affine, BezPath, Rect, Shape, Vec2};
 use vectorcraft_color::gradient::GradientGeom;
 use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
-use vectorcraft_doc::{AppearanceItem, FillLayer, PatternDef, StrokeLayer, TileType};
+use vectorcraft_doc::{AppearanceItem, Document, FillLayer, Node, NodeKind, PatternDef, StrokeLayer, SymbolBoxes, TileType};
 
 use super::{MAX_NEST, Writer, Xy};
 use crate::ai_ops::{self, average, unit};
@@ -644,7 +645,14 @@ impl Writer<'_> {
         if self.patterns.find(name).is_some() {
             return true;
         }
-        self.doc.pattern(name).is_some_and(tile_holds_art)
+        let mut checked = self.pattern_tiles_fit.borrow_mut();
+        let tiles = checked.entry(std::ptr::from_ref(self.doc)).or_default();
+        if let Some(&fits) = tiles.get(name) {
+            return fits;
+        }
+        let fits = self.doc.pattern(name).is_some_and(|def| tile_holds_art(def, self.doc));
+        tiles.insert(name.to_string(), fits);
+        fits
     }
 
     /// Write pattern `name`'s definition, once, under its written name ([`written_name`]):
@@ -909,17 +917,108 @@ fn placement(geom: &GradientGeom, radial: bool, path: &BezPath, canvas: Affine) 
     Placement { bg, transform: m, focal }
 }
 
-/// Do `def`'s tiles make a grid, with its art (something) within the tile? Art past the tile would
-/// be cut off at the tile's edge.
-fn tile_holds_art(def: &PatternDef) -> bool {
+/// The most objects of symbol and brush art, including opacity mask art, placed to see whether a pattern's art is within its tile.
+const MAX_TILE_CHECKS: u64 = 20_000;
+
+/// Do `def`'s tiles make a grid, with its art (something) within the tile, symbol instances and
+/// brushed strokes measured by the art of `doc` they show? Art past the tile would be cut off at
+/// the tile's edge. False too for a tile whose instances and brushed strokes together place more
+/// than [`MAX_TILE_CHECKS`] objects.
+fn tile_holds_art(def: &PatternDef, doc: &Document) -> bool {
     let t = def.tile;
     let tile_ok = [t.x0, t.y0, t.x1, t.y1].iter().all(|v| v.is_finite()) && t.width() > 0.0 && t.height() > 0.0;
-    tile_ok
-        && def.tile_type == TileType::Grid
-        && def.art_bounds().is_some_and(|b| {
-            let room = t.inflate(1e-6, 1e-6);
-            b.x0 >= room.x0 && b.y0 >= room.y0 && b.x1 <= room.x1 && b.y1 <= room.y1
-        })
+    if !tile_ok || def.tile_type != TileType::Grid {
+        return false;
+    }
+    let symbols = doc.symbol_boxes();
+    let symbol_brushes = doc.symbol_boxes().with_brush_art();
+    let check = TileCheck { doc, symbols: &symbols, symbol_brushes: &symbol_brushes, room: t.inflate(1e-6, 1e-6), brushes: OnceCell::new() };
+    let mut left = MAX_TILE_CHECKS;
+    def.art.iter().any(|n| n.visual_bounds_with(&symbols).is_some()) && def.art.iter().all(|n| check.holds(n, &mut left, 0))
+}
+
+/// What [`tile_holds_art`] measures a pattern's art with: the document, its symbols' boxes with
+/// and without brush art, and the tile, with the brush library read on demand.
+struct TileCheck<'a, 'b> {
+    doc: &'a Document,
+    symbols: &'b SymbolBoxes<'a>,
+    symbol_brushes: &'b SymbolBoxes<'a>,
+    room: Rect,
+    brushes: OnceCell<Vec<vectorcraft_brush::Brush>>,
+}
+
+impl TileCheck<'_, '_> {
+    /// Is what `n` draws within the tile, including hidden objects when shown? `left` is how many
+    /// more objects of symbol and brush art may be placed, and `nest` how many symbols and brushes
+    /// `n` is in. Live art other than symbol instances, and a group with brushed strokes of its own,
+    /// count as reaching as far as their brush art can ([`vectorcraft_brush::reach_within`]).
+    /// Live art also accounts for brush art in nested symbols and is rejected if a stroke
+    /// override could add paint beyond the measured bounds.
+    fn holds(&self, n: &Node, left: &mut u64, nest: u32) -> bool {
+        let Some(b) = n.visual_bounds_with(self.symbols) else { return true };
+        let fits = |o: f64| b.x0 - o >= self.room.x0 && b.y0 - o >= self.room.y0 && b.x1 + o <= self.room.x1 && b.y1 + o <= self.room.y1;
+        match &n.kind {
+            NodeKind::Group { children, clip } | NodeKind::Layer { children, clip, .. } => {
+                // The clip keeps the other members within the clipping path.
+                let drawn = if *clip { children.get(..1).unwrap_or_default() } else { &children[..] };
+                fits(vectorcraft_brush::reach(n)) && drawn.iter().filter(|c| !c.is_guide()).all(|c| self.holds(c, left, nest))
+            }
+            NodeKind::SymbolInstance { symbol, xf } => {
+                let Some(sym) = self.doc.symbols.iter().find(|s| &s.name == symbol) else { return fits(0.0) };
+                let mut take = |count: u64| left.checked_sub(count).map(|rest| *left = rest).is_some();
+                if !fits(0.0) || nest >= MAX_NEST || !take(sym.art.count_with_masks() as u64) {
+                    return false;
+                }
+                let shown = vectorcraft_brush::instance_art(&sym.art, n);
+                let placed = self.doc.place_symbol_art_reserving(symbol, &shown, *xf, &mut take);
+                placed.is_some_and(|art| self.holds(&art, left, nest + 1))
+            }
+            NodeKind::Path { .. } | NodeKind::Compound { .. } => {
+                if !fits(0.0) {
+                    return false;
+                }
+                let mut strokes = n.appearance.painted_strokes().filter_map(|st| Some((st, st.brush.as_deref()?))).peekable();
+                if nest >= MAX_NEST || strokes.peek().is_none() {
+                    return true;
+                }
+                let Some(bp) = vectorcraft_brush::node_bezpath(n) else { return true };
+                let brushes = self.brushes.get_or_init(|| vectorcraft_brush::library(self.doc));
+                strokes.all(|(st, name)| {
+                    let Some(brush) = brushes.iter().find(|b| b.name == name) else { return true };
+                    let pieces = vectorcraft_brush::stroke_pieces(self.doc, brush, &bp, st);
+                    let Some(rest) = left.checked_sub(pieces.iter().map(|p| p.count_with_masks() as u64).sum()) else { return false };
+                    *left = rest;
+                    pieces.iter().all(|p| self.holds(p, left, nest + 1))
+                })
+            }
+            _ => {
+                if !fits(vectorcraft_brush::reach_within(n)) || !n.visual_bounds_with(self.symbol_brushes).is_some_and(|b| self.room.contains_rect(b))
+                {
+                    return false;
+                }
+                // Symbol brush padding measures definition strokes; overrides can paint additional
+                // strokes. Reject those conservatively, including overrides inside definitions.
+                let mut pending = vec![n];
+                let mut seen = HashSet::new();
+                while let Some(part) = pending.pop() {
+                    if let NodeKind::SymbolInstance { symbol, .. } = &part.kind {
+                        if part.extras().symbol_overrides.iter().any(|o| o.stroke.as_ref().is_some_and(|p| !p.is_none())) {
+                            return false;
+                        }
+                        if seen.insert(symbol)
+                            && let Some(sym) = self.doc.symbols.iter().find(|s| &s.name == symbol)
+                        {
+                            pending.push(&sym.art);
+                        }
+                    }
+                    if let Some(children) = part.children() {
+                        pending.extend(children.iter().map(|c| c.as_ref()));
+                    }
+                }
+                true
+            }
+        }
+    }
 }
 
 #[cfg(test)]

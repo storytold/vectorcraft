@@ -1549,8 +1549,8 @@ fn every_category_renders_fields() {
 }
 
 /// Another page opens at the top: after General is scrolled down, a click on Selection & Anchor Display shows that page
-/// unscrolled, and so does General when `ui.dialog.set` sets the page back to it. A search for "grid" typed while
-/// General is scrolled down shows the Guides & Grid page unscrolled, and clearing the search after that page was
+/// unscrolled, and so does General when `ui.dialog.set` sets the page back to it. A search for "guides & grid"
+/// typed while General is scrolled down shows that page unscrolled, and clearing the search after that page was
 /// scrolled shows General unscrolled. Each check compares a reference row's position with where that row sits before
 /// anything is scrolled.
 #[test]
@@ -1586,7 +1586,7 @@ fn another_page_opens_scrolled_to_the_top() {
     let increment_top = panel.rect("Keyboard Increment").top();
     panel.click("Selection & Anchor Display");
     let tolerance_top = panel.rect("Tolerance").top();
-    search(&mut panel, "grid");
+    search(&mut panel, "guides & grid");
     assert!(panel.in_view("Snap to Grid"), "the search opens Guides & Grid");
     let snap_top = panel.rect("Snap to Grid").top();
     set_field(&mut panel.app(), "__search", json!("")).unwrap();
@@ -1613,8 +1613,8 @@ fn another_page_opens_scrolled_to_the_top() {
 
     // A search that matches the title of Guides & Grid shows that page unscrolled.
     scroll_down(&mut panel, "Keyboard Increment");
-    search(&mut panel, "grid");
-    assert_eq!(field(&panel.app(), "__search"), json!("grid"));
+    search(&mut panel, "guides & grid");
+    assert_eq!(field(&panel.app(), "__search"), json!("guides & grid"));
     assert!(panel.in_view("Snap to Grid"), "the search shows Guides & Grid");
     assert!(at_top(&panel, "Snap to Grid", snap_top), "the search shows Guides & Grid with no scroll");
 

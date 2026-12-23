@@ -242,6 +242,9 @@ pub struct ToolContext<'a> {
     pub smart_guides: bool,
     /// A marked width and height used by selection resize snapping.
     pub snap_size_reference: Option<[f64; 2]>,
+    /// Smart Guides › Snap to Slices while the slices are shown (View → Show Slices): with Smart
+    /// Guides on, the edges and centers of the user slices are snap targets too.
+    pub snap_to_slices: bool,
     /// View → Show Guides with Lock Guides off: the selection tools pick and drag ruler guides.
     pub guides: bool,
     /// Whether guide paths are drawn, including locked guides.

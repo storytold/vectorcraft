@@ -22,6 +22,21 @@ fn keep_drawing_tool_during_selection_hold_defaults_off_and_round_trips() {
     assert_eq!(s.execute("prefs.get", &json!({"key": key})).unwrap(), json!(false));
 }
 
+/// The two settings that hide snapping controls are off in new and older saved preferences. Each is set on its own,
+/// and saved preferences keep it.
+#[test]
+fn settings_that_hide_snapping_controls_default_off_and_are_kept_apart() {
+    let (bar, properties) = ("hideStatusBarSnapping", "hidePropertiesSnapOptions");
+    let legacy: Prefs = serde_json::from_value(json!({"taskBarPaintPopover": true})).unwrap();
+    assert_eq!((&legacy.to_json()[bar], &legacy.to_json()[properties]), (&json!(false), &json!(false)));
+    for (on, off) in [(bar, properties), (properties, bar)] {
+        let mut s = Session::new();
+        set_pref(&mut s, on, json!(true));
+        let saved: Prefs = serde_json::from_value(s.prefs.to_json()).unwrap();
+        assert_eq!((&saved.to_json()[on], &saved.to_json()[off]), (&json!(true), &json!(false)), "only {on} is saved as on");
+    }
+}
+
 #[test]
 fn transparency_grid_appearance_preserves_document_setup_and_export() {
     let mut s = Session::new();
@@ -1311,6 +1326,43 @@ fn marked_size_reference_snaps_selection_resize_only_when_enabled() {
     set_pref(&mut s, "allowSnapping", json!(true));
     s.execute("select.clearSizeReference", &json!({})).unwrap();
     assert_eq!(resize(&mut s), 62.0);
+}
+
+/// Snap to Slices: a moved object lines up with a user slice's edge only while the preference and
+/// Smart Guides are on, snapping is allowed and the slices are shown (locked ones count), and with
+/// Snap Only to the Active Artboard on, only while the slice touches that artboard.
+#[test]
+fn a_move_lines_up_with_a_slice_only_with_snap_to_slices_on() {
+    use vectorcraft_tools::PointerKind::{Down, Drag, Up};
+
+    let mut s = new_doc();
+    let id = square(&mut s, 100.0, 300.0);
+    s.execute("object.slice.create", &json!({"x": 260, "y": 20, "width": 30, "height": 60})).unwrap();
+    s.execute("select.set", &json!({ "ids": [id.0] })).unwrap();
+    let on = ViewInfo { smart_guides: true, snap_to_point: false, ..ViewInfo::default() };
+    s.select_tool("selection", on).unwrap();
+    // Grabbed by its center, clear of the corner widgets. The right edge, dragged to 257, is 3 pt left of the slice.
+    let moved = |s: &mut Session, v: ViewInfo| {
+        gesture(s, v, &[(Down, 125.0, 325.0), (Drag, 190.0, 325.0), (Drag, 232.0, 325.0), (Up, 232.0, 325.0)]);
+        let x = top_left(s, id).0;
+        s.execute("edit.undo", &json!({})).unwrap();
+        x
+    };
+    assert_eq!(moved(&mut s, on), 207.0, "off by default");
+    set_pref(&mut s, "snapToSlices", json!(true));
+    assert_eq!(moved(&mut s, on), 210.0);
+    assert_eq!(moved(&mut s, ViewInfo { smart_guides: false, ..on }), 207.0, "Smart Guides off");
+    s.execute("view.slices.lock", &json!({"locked": true})).unwrap();
+    assert_eq!(moved(&mut s, on), 210.0, "a locked slice is still shown");
+    s.execute("view.slices.hide", &json!({"hidden": true})).unwrap();
+    assert_eq!(moved(&mut s, on), 207.0, "hidden slices");
+    s.execute("view.slices.hide", &json!({"hidden": false})).unwrap();
+    s.execute("artboard.new", &json!({"x": 500, "y": 0, "width": 400, "height": 400})).unwrap();
+    set_pref(&mut s, "snapActiveArtboardOnly", json!(true));
+    assert_eq!(moved(&mut s, on), 210.0, "the slice lies on the active artboard");
+    assert_eq!(moved(&mut s, ViewInfo { artboard: 1, ..on }), 207.0, "the other artboard is the active one");
+    set_pref(&mut s, "allowSnapping", json!(false));
+    assert_eq!(moved(&mut s, on), 207.0, "snapping suspended");
 }
 
 /// View › Snap to Point with Selection & Anchor Display › Snap to Point's distance (#394): with
