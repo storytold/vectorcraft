@@ -1924,9 +1924,7 @@ fn imported_items_with_one_long_name_keep_their_group_when_reordered() {
         "colorThemes": [{"name": long, "colors": color(0)}, {"name": long, "colors": color(1)}],
         "charStyles": [{"name": long, "attrs": {"size": 31.0}}, {"name": long, "attrs": {"size": 32.0}}]
     });
-    for (kind, list, second) in
-        [("colorTheme", "colorThemes", format!("{} 2", "n".repeat(254))), ("charStyle", "charStyles", format!("{long} 2"))]
-    {
+    for (kind, list, second) in [("colorTheme", "colorThemes", format!("{} 2", "n".repeat(254))), ("charStyle", "charStyles", format!("{long} 2"))] {
         let mut s = session();
         run(&mut s, "library.import", json!({"data": data.to_string()}));
         let item = run(&mut s, "library.get", json!({}))[list][1].clone();

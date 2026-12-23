@@ -298,8 +298,7 @@ pub(super) fn own_value(color: &Color) -> String {
 /// The colors of a theme in words, in order: each by the first 256 characters of its swatch's name, or
 /// its values without one.
 fn theme_value(colors: &[LibraryColor]) -> String {
-    let word =
-        |c: &LibraryColor| if c.name.trim().is_empty() { own_value(&c.color.tinted(c.tint)) } else { c.name.chars().take(256).collect() };
+    let word = |c: &LibraryColor| if c.name.trim().is_empty() { own_value(&c.color.tinted(c.tint)) } else { c.name.chars().take(256).collect() };
     colors.iter().map(word).collect::<Vec<_>>().join(", ")
 }
 
