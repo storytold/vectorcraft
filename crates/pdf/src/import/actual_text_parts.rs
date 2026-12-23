@@ -12,8 +12,10 @@
 //! - Every part is contiguous and they follow each other, so no character is lost or repeated, and
 //!   none starts inside a grapheme cluster.
 //! - The replacement stays whole with one glyph where neither applies, as with fewer clusters than
-//!   lines. A baseline whose glyphs go back along it, or that holds right-to-left text, takes its
-//!   part whole.
+//!   lines: the first that shows something. A baseline whose glyphs go back along it, or that holds
+//!   right-to-left text, takes its part whole.
+//! - Whitespace the replacement starts with goes to the spaces drawn before the first glyph that shows
+//!   something, if there are any ([`give_leading_spaces`]).
 
 use std::ops::Range;
 
@@ -48,19 +50,10 @@ type Boundary = (usize, usize);
 /// The part of `text` (a byte range) each line and style of the span whose glyphs are `marks`
 /// takes, with the index of the glyph that takes it, in order. The parts make up `text`.
 pub(super) fn divide(text: &str, marks: &[Mark<'_>]) -> Vec<(usize, Range<usize>)> {
-    let whole = || vec![(0, 0..text.len())];
-    if marks.iter().skip(1).all(|m| m.start == Start::No) {
-        return whole();
-    }
-    let starts = readable_starts(marks, vectorcraft_text::logical_order(text).is_some());
-    if starts.iter().skip(1).all(|s| *s == Start::No) {
-        return whole();
-    }
     let clusters = clusters(text);
     // With no division, the first glyph that shows something takes all of it.
-    let cuts = drawn_cuts(text, marks, &starts)
-        .or_else(|| shared_cuts(text, marks, &starts, &clusters))
-        .unwrap_or_else(|| vec![(marks.iter().position(|m| !m.blank).unwrap_or(0), 0)]);
+    let mut cuts = divided_cuts(text, marks, &clusters).unwrap_or_else(|| vec![(marks.iter().position(|m| !m.blank).unwrap_or(0), 0)]);
+    give_leading_spaces(text, marks, &mut cuts);
     // A cut inside a cluster goes after it.
     let after = |byte: usize| clusters.get(clusters.partition_point(|c| c.0 < byte)).map_or(text.len(), |c| c.0);
     let ends = cuts.iter().skip(1).map(|&(_, byte)| after(byte)).chain(std::iter::once(text.len()));
@@ -73,6 +66,56 @@ pub(super) fn divide(text: &str, marks: &[Mark<'_>]) -> Vec<(usize, Range<usize>
         }
     }
     parts
+}
+
+/// Where each line and style starts in `text`, as [`drawn_cuts`] or else [`shared_cuts`] has it.
+/// `None` where the glyphs make one line in one style or neither applies.
+fn divided_cuts(text: &str, marks: &[Mark<'_>], clusters: &[Boundary]) -> Option<Vec<(usize, usize)>> {
+    if marks.iter().skip(1).all(|m| m.start == Start::No) {
+        return None;
+    }
+    let starts = readable_starts(marks, vectorcraft_text::logical_order(text).is_some());
+    if starts.iter().skip(1).all(|s| *s == Start::No) {
+        return None;
+    }
+    drawn_cuts(text, marks, &starts).or_else(|| shared_cuts(text, marks, &starts, clusters))
+}
+
+/// Move the first of `cuts`, which is at a glyph that shows something, back to the spaces drawn right
+/// before that glyph that draw the whitespace `text` starts with, the last of them its last. Each
+/// line and style of those spaces takes its own.
+fn give_leading_spaces(text: &str, marks: &[Mark<'_>], cuts: &mut Vec<(usize, usize)>) {
+    let Some(&(shown, _)) = cuts.first().filter(|cut| cut.0 > 0) else { return };
+    // Right-to-left text is drawn from its end: the spaces before it are its last ones, which stay
+    // with the rest of it on their line and in their style.
+    let rtl = vectorcraft_text::logical_order(text).is_some_and(|(_, rtl)| rtl);
+    if rtl && cuts.len() > 1 {
+        return;
+    }
+    let edge = if rtl { text.get(text.trim_end().len()..).unwrap_or_default() } else { text };
+    let mut spaces: Vec<usize> = edge.char_indices().take_while(|(_, c)| c.is_whitespace()).map(|(i, _)| i).collect();
+    let (mut first, mut at) = (shown, text.len() - text.trim_start().len());
+    let (mut lead, mut style) = (vec![], false);
+    for (i, pair) in marks.windows(2).enumerate().take(shown).rev() {
+        let [mark, next] = pair else { break };
+        style |= next.start != Start::No;
+        if !mark.blank || (rtl && style) {
+            break;
+        }
+        if mark.own.is_empty() {
+            continue;
+        }
+        let left = spaces.len().checked_sub(mark.own.chars().count());
+        let Some((left, &from)) = left.and_then(|left| Some((left, spaces.get(left)?))) else { break };
+        if std::mem::take(&mut style) {
+            lead.push((first, at));
+        }
+        (first, at) = (i, from);
+        spaces.truncate(left);
+    }
+    lead.push((first, 0));
+    lead.reverse();
+    cuts.splice(..1, lead);
 }
 
 /// The start of each of `marks`, without those on a baseline whose drawing order is not its reading
@@ -160,12 +203,7 @@ fn drawn_cuts(text: &str, marks: &[Mark<'_>], starts: &[Start]) -> Option<Vec<(u
         }
         let rest = text.get(at..)?;
         if mark.blank {
-            if !mark.own.is_empty() && rest.starts_with(mark.own) {
-                // Whitespace the replacement starts with goes where a glyph draws it.
-                if cuts.is_empty() {
-                    cuts.push((i, at));
-                    opens = false;
-                }
+            if rest.starts_with(mark.own) {
                 at += mark.own.len();
             }
             continue;
@@ -383,6 +421,35 @@ mod tests {
         assert_eq!(parts("ab", &[(Line, "x"), (No, "x")]), [(0, "ab")]);
         assert_eq!(parts("ab", &[(Line, "a"), (Line, " ")]), [(0, "ab")]);
         assert_eq!(parts("ab", &[(Line, " "), (Line, " ")]), [(0, "ab")]);
+    }
+
+    /// The first glyph that shows something takes the replacement, or its first part, but for the
+    /// whitespace it starts with, which the spaces drawn before that glyph take, each style its own.
+    #[test]
+    fn only_leading_whitespace_goes_to_the_spaces_drawn_first() {
+        let glyphs = [(Line, " "), (No, "a"), (No, "b")];
+        assert_eq!(parts("ab", &glyphs), [(1, "ab")]);
+        assert_eq!(parts(" ab", &glyphs), [(0, " ab")]);
+        // Any space draws any whitespace.
+        assert_eq!(parts(" ab", &[(Line, "\u{a0}"), (No, "a"), (No, "b")]), [(0, " ab")]);
+        // Spaces in styles of their own, before glyphs that draw the text or others.
+        let glyphs = [(Line, " "), (Along, " "), (No, "a"), (No, "b")];
+        assert_eq!(parts("  ab", &glyphs), [(0, " "), (1, " ab")]);
+        assert_eq!(parts(" ab", &glyphs), [(1, " ab")]);
+        assert_eq!(parts(" one", &[(Line, " "), (Along, "x"), (No, "y")]), [(0, " "), (1, "one")]);
+        assert_eq!(parts(" ab", &[(Line, " "), (Line, "a"), (No, "b")]), [(0, " "), (1, "ab")]);
+        assert_eq!(parts(" ab", &[(Line, " "), (No, " "), (No, "a"), (No, "b")]), [(1, " ab")]);
+        // A glyph that stands for nothing between them, as a stroke over the space is.
+        let marks = [(" ", true), ("", true), ("a", false)].map(|(own, blank)| Mark { own, start: No, blank });
+        assert_eq!(divide(" a", &marks), [(0, 0..2)]);
+        assert_eq!(divide("a", &marks), [(2, 0..1)]);
+        // Where the rest goes back over itself too.
+        assert_eq!(parts(" ab", &[(Line, " "), (Along, "a"), (Back, "b")]), [(0, " "), (1, "ab")]);
+        // Right-to-left text is drawn from its end, and its spaces there stay with it.
+        assert_eq!(parts("\u{5d0} ", &[(Line, " "), (Along, "\u{5d0}")]), [(1, "\u{5d0} ")]);
+        let glyphs = [(Line, " "), (No, "\u{5d1}"), (No, "\u{5d0}")];
+        assert_eq!(parts("\u{5d0}\u{5d1} ", &glyphs), [(0, "\u{5d0}\u{5d1} ")]);
+        assert_eq!(parts(" \u{5d0}\u{5d1}", &glyphs), [(1, " \u{5d0}\u{5d1}")]);
     }
 
     /// Right-to-left text is divided over lines, not over the styles of a line, whose drawing order

@@ -50,6 +50,11 @@ fn open(content: &str) -> ImportReport {
 // Helvetica is not installed on every platform; missing-font layout fits the overall
 // line length, so removing characters changes even an ordinary suffix's position.
 fn open_positioned(content: &str) -> ImportReport {
+    open_mapped(content, None)
+}
+
+/// [`open_positioned`], with a `ToUnicode` map in the font.
+fn open_mapped(content: &str, map: Option<&str>) -> ImportReport {
     let data = include_bytes!("../../../../assets/fonts/SourceSans3-Regular.ttf");
     let face = vectorcraft_text::FontDb::global().find_postscript("SourceSans3-Regular").unwrap();
     assert_eq!(face.file_data(), data);
@@ -61,12 +66,24 @@ fn open_positioned(content: &str) -> ImportReport {
         })
         .collect::<Vec<_>>()
         .join(" ");
+    let to_unicode = if map.is_some() { "/ToUnicode 8 0 R" } else { "" };
     let font = format!(
-        "<< /Type /Font /Subtype /TrueType /BaseFont /SourceSans3-Regular /Encoding /WinAnsiEncoding /FontDescriptor 6 0 R /FirstChar 32 /LastChar 126 /Widths [{widths}] >>"
+        "<< /Type /Font /Subtype /TrueType /BaseFont /SourceSans3-Regular /Encoding /WinAnsiEncoding /FontDescriptor 6 0 R /FirstChar 32 /LastChar 126 /Widths [{widths}] {to_unicode} >>"
     );
     let descriptor = b"<< /Type /FontDescriptor /FontName /SourceSans3-Regular /Flags 32 /FontBBox [-500 -300 1500 1000] /ItalicAngle 0 /Ascent 1000 /Descent -300 /CapHeight 700 /StemV 80 /FontFile2 7 0 R >>".to_vec();
-    let bytes = custom_pdf(content, font.as_bytes(), "", &[descriptor, stream("", data)]);
+    let mut objects = vec![descriptor, stream("", data)];
+    objects.extend(map.map(|map| stream("", map.as_bytes())));
+    let bytes = custom_pdf(content, font.as_bytes(), "", &objects);
     import_with_report(&bytes, &ImportOptions::default()).unwrap()
+}
+
+/// A `ToUnicode` map of one-byte codes with these `bfchar` entries.
+fn to_unicode(entries: &[(&str, &str)]) -> String {
+    let rows: String = entries.iter().map(|(code, text)| format!("<{code}> <{text}> ")).collect();
+    let count = entries.len();
+    format!(
+        "/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapType 2 def 1 begincodespacerange <00> <FF> endcodespacerange {count} beginbfchar {rows}endbfchar endcmap end end"
+    )
 }
 
 fn texts(report: &ImportReport) -> Vec<TextObject> {
@@ -235,15 +252,59 @@ fn a_space_before_an_actual_texts_glyphs_does_not_place_it() {
     }
 }
 
+/// A space in another color drawn first on the same line takes only a space the text starts with: the
+/// characters after it come in where, and in the color, the file draws them.
+#[test]
+fn a_space_in_another_color_before_an_actual_texts_glyphs_does_not_color_it() {
+    let one = "1 0 0 rg ( ) Tj 0 g (ab) Tj";
+    let two = "1 0 0 rg ( ) Tj 0 g ( ab) Tj";
+    for (before, text, glyphs, want) in [
+        ("", "ab", one, &["ab"][..]),
+        ("", " ab", one, &[" ", "ab"][..]),
+        ("", "  ab", two, &[" ", " ab"][..]),
+        ("", " ab", two, &[" ab"][..]),
+        ("0 g (P) Tj ", "ab", one, &["Pab"][..]),
+    ] {
+        let report = open_positioned(&format!("{before}/Span << /ActualText ({text}) >> BDC {glyphs} EMC"));
+        let ordinary = open_positioned(&format!("{before}{glyphs}"));
+        let styles = by_fill(&report);
+        assert_eq!(styles.iter().map(|(text, _)| text.as_str()).collect::<Vec<_>>(), want, "{before}{text:?}");
+        assert_eq!(styles.last().map(|s| &s.1), by_fill(&ordinary).last().map(|s| &s.1), "{before}{text:?}: the fill of `ab`");
+        let moved = |c| (character_origin(&report, c) - character_origin(&ordinary, c)).hypot();
+        assert!(moved('a') < 0.05, "{before}{text:?}: `a` is {} pt from where the file draws it", moved('a'));
+        assert!(moved('b') < 0.5, "{before}{text:?}: `b`, set after `a`, is {} pt from where the file draws it", moved('b'));
+    }
+}
+
+/// A blank glyph drawn first takes the space the text starts with when its font names it a control
+/// character, so the characters after it stay where the file draws them.
+#[test]
+fn a_leading_space_the_font_does_not_name_a_space_takes_the_actual_texts() {
+    let map = to_unicode(&[("20", "0003"), ("61", "0061"), ("62", "0062")]);
+    // The first line has a glyph that tells which installed face the font is.
+    let report = open_mapped("(b) Tj 0 -100 Td /Span << /ActualText ( ab) >> BDC ( ab) Tj EMC", Some(&map));
+    assert_eq!(lines(&report), ["b", " ab"]);
+    let moved = (character_origin(&report, 'a') - character_origin(&open_positioned("(b) Tj 0 -100 Td ( ab) Tj"), 'a')).hypot();
+    assert!(moved < 0.5, "`a` is {moved} pt from where the file draws it");
+}
+
 /// Glyphs in several styles give each style the characters they draw, and no space is read from a gap
-/// between two parts of the text, which holds its own spaces.
+/// between two parts of the text, which holds its own spaces. The gap is not the spacing of the
+/// characters after it.
 #[test]
 fn actual_text_is_divided_over_styles_where_its_glyphs_draw_it() {
-    for (content, want) in [
-        ("/Span << /ActualText (ab cd) >> BDC (ab ) Tj 1 0 0 rg (cd) Tj EMC", ["ab ", "cd"]),
-        ("/Span << /ActualText (abcd) >> BDC (ab) Tj 1 0 0 rg [-400 (cd)] TJ EMC", ["ab", "cd"]),
+    for (text, glyphs, want) in [
+        ("ab cd", "(ab ) Tj 1 0 0 rg (cd) Tj", ["ab ", "cd"]),
+        ("abcd", "(ab) Tj 1 0 0 rg [-400 (cd)] TJ", ["ab", "cd"]),
+        ("acd", "(a) Tj 1 0 0 rg [-400 (cd)] TJ", ["a", "cd"]),
     ] {
+        let content = &format!("/Span << /ActualText ({text}) >> BDC {glyphs} EMC");
         let report = open_positioned(content);
+        let ordinary = open_positioned(glyphs);
+        for c in ['c', 'd'] {
+            let moved = (character_origin(&report, c) - character_origin(&ordinary, c)).hypot();
+            assert!(moved < 0.5, "{content}: {c} is {moved} pt from where the file draws it");
+        }
         assert_eq!(lines(&report), [want.concat()], "{content}: one line");
         let styles = by_fill(&report);
         assert_eq!(styles.iter().map(|(text, _)| text.as_str()).collect::<Vec<_>>(), want, "{content}");
@@ -290,6 +351,21 @@ fn actual_text_with_no_sensible_division_goes_to_the_first_line() {
 fn actual_text_over_more_glyphs_than_are_kept_comes_in_once() {
     let content = format!("/Span << /ActualText (one two) >> BDC {} 0 -100 Td (y) Tj EMC", "(x) Tj 0 0 Td ".repeat(17_000));
     assert_eq!(lines(&open(&content)), ["one two"]);
+}
+
+/// So is a span whose few glyphs each stand for a very long text: past the bytes kept for its end, its
+/// ActualText goes whole to the line of the glyphs kept, not to the line after them too. Glyphs in one
+/// look share its names, however long.
+#[test]
+fn actual_text_over_glyphs_that_stand_for_very_long_texts_comes_in_once() {
+    let content = format!("/Span << /ActualText (one two) >> BDC {} 0 -100 Td (y) Tj EMC", "(x) Tj 0 0 Td ".repeat(200));
+    for (text, name, want) in [(2, 1, &["one ", "two"][..]), (60_000, 1, &["one two"][..]), (2, 60_000, &["one ", "two"][..])] {
+        let map = to_unicode(&[("78", &"0078".repeat(text)), ("79", "0079")]);
+        let font = format!("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica{} /ToUnicode 6 0 R >>", "x".repeat(name));
+        let bytes = custom_pdf(&content, font.as_bytes(), "", &[stream("", map.as_bytes())]);
+        let report = import_with_report(&bytes, &ImportOptions::default()).unwrap();
+        assert_eq!(lines(&report), want, "each glyph stands for {text} characters, in a font whose name ends in {name} more");
+    }
 }
 
 #[test]

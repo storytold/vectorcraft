@@ -1656,7 +1656,8 @@ impl<'p> Builder<'p> {
             stroke,
         };
         if authored {
-            self.actual_glyph(o, m, at, look, opacity, ActualGlyph { own: text, drawn, scale, overprint, upright });
+            let stroke = drawn.and_then(|(_, stroke)| stroke);
+            self.actual_glyph(o, m, at, look, opacity, ActualGlyph { own: text, stroke, scale, overprint, upright });
             return true;
         }
         let advance = width.map_or(at.size * 0.5, |w| w as f64 / 1000.0 * at.size * at.h_scale / 100.0);

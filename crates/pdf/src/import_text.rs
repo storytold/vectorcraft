@@ -121,7 +121,7 @@ impl Look {
     /// alike (fill and stroke rendering draws each glyph twice), and a glyph filled only after
     /// one filled and stroked stays unstroked (#8300). Invisible text (neither fill nor stroke)
     /// joins only invisible text.
-    fn takes(&self, other: &Look) -> bool {
+    pub fn takes(&self, other: &Look) -> bool {
         self.font == other.font
             && (self.size - other.size).abs() <= self.size * 0.01
             && (self.h_scale - other.h_scale).abs() < 0.5
@@ -1488,6 +1488,12 @@ fn place_each(t: &TextObject, slots: &[Option<Slot>], along: &[f64], slant: f64,
         return None;
     }
     let db = vectorcraft_text::FontDb::global();
+    // Character `b` comes right after `a`, and so do their glyphs: the glyphs of an ActualText span
+    // that took no text may be between them.
+    let next = |a: usize, b: usize| {
+        let glyph = |i: usize| slots.get(i).copied().flatten().map(|s| s.glyph);
+        b == a + 1 && glyph(a).zip(glyph(b)).is_some_and(|(a, b)| b == a + 1)
+    };
     // The spacing each character takes after it, laid out with `pens`: whatever puts the next one
     // the file placed where it did. Characters between two the file placed (a space read from a
     // gap, the rest of a ligature) take the line's spacing, the last of them the rest.
@@ -1495,16 +1501,25 @@ fn place_each(t: &TextObject, slots: &[Option<Slot>], along: &[f64], slant: f64,
         // How far each character the file placed is from where the layout puts it.
         let placed: Vec<(usize, f64)> =
             target.iter().zip(pens).enumerate().filter_map(|(i, (t, p))| Some((i, t.as_ref()?.0 - p.as_ref()?.0))).collect();
-        let steps: Vec<f64> = placed.windows(2).filter(|w| w[1].0 == w[0].0 + 1).map(|w| w[1].1 - w[0].1).collect();
+        // The last character the file placed, and whether more of an ActualText comes after it. The
+        // space before it is then the line's spacing or a gap, which the rest doesn't take.
+        let last = placed.last()?.0;
+        let more = slots.get(last).copied().flatten().is_some_and(|s| last + s.characters < chars.len());
+        let mut steps: Vec<f64> = placed.windows(2).filter(|w| next(w[0].0, w[1].0)).map(|w| w[1].1 - w[0].1).collect();
+        if more && last.checked_sub(1).is_some_and(|before| next(before, last)) {
+            let step = steps.pop();
+            // With no other to compare it with, one too wide for a word's letters is a gap.
+            steps.extend(step.filter(|step| steps.is_empty() && step.abs() <= size * 0.2));
+        }
         let line = median(steps).unwrap_or(0.0);
         let mut own = vec![line; chars.len()];
         for w in placed.windows(2) {
             let ((a, da), (b, db)) = (w[0], w[1]);
             *own.get_mut(b.checked_sub(1)?)? = db - da - line * (b - a - 1) as f64;
         }
-        // After the last character the file placed, spacing changes nothing: the line's.
-        let last = placed.last()?.0;
-        let tail = if last > 0 { own.get(last - 1).copied().unwrap_or(line) } else { line };
+        // After the last character the file placed, spacing changes nothing but the rest of an
+        // ActualText: the line's.
+        let tail = if last > 0 && !more { own.get(last - 1).copied().unwrap_or(line) } else { line };
         for e in own.get_mut(last..).into_iter().flatten() {
             *e = tail;
         }
