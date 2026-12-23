@@ -615,6 +615,64 @@ fn a_mask_region_covers_a_blend_as_written() {
     assert!(x <= 0.0 && y <= 0.0 && x + w >= 95.0 && y + h >= 35.0 && w < 200.0 && h < 200.0, "{x} {y} {w} {h} in {svg}");
 }
 
+/// The region of a mask over a symbol instance has room for the brush art of a stroke that only the
+/// instance paints, also for an instance inside another symbol's art and next to a drop shadow in
+/// the art, as when the art has the paint itself.
+#[test]
+fn a_mask_region_covers_a_brushed_stroke_that_only_the_instance_paints() {
+    use vectorcraft_brush::{Brush, BrushKind, Calligraphic};
+    use vectorcraft_doc::symbol_overrides::SymbolOverride;
+    let region = |in_art: bool, by_instance: bool, nested: bool, shadowed: bool| {
+        let mut d = Document::new(300.0, 300.0);
+        // The nib paints 50 to each side of the 1 pt line.
+        let nib = Calligraphic { size: 100.0, ..Default::default() };
+        vectorcraft_brush::store(&mut d, &[Brush { name: "Wide".into(), kind: BrushKind::Calligraphic(nib) }]);
+        let black = Paint::solid(Color::rgb8(0, 0, 0));
+        let mut appearance = Appearance::basic(Paint::None, if in_art { black.clone() } else { Paint::None }, 1.0);
+        appearance.stroke_mut().unwrap().brush = Some("Wide".into());
+        if shadowed {
+            appearance.effects.push(vectorcraft_doc::Effect {
+                id: "stylize.dropShadow".into(),
+                params: serde_json::json!({"x": 30, "y": 30, "blur": 0, "opacity": 100}),
+                visible: true,
+            });
+        }
+        let line = Node::path(d.alloc_id(), shapes::line(Point::new(100.0, 150.0), Point::new(200.0, 150.0)), appearance);
+        let mut symbol = |name: &str, art: Node| {
+            d.symbols.push(vectorcraft_doc::Symbol { dynamic: true, name: name.into(), art: std::sync::Arc::new(art) });
+            Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: name.into(), xf: craft_geom::Affine::IDENTITY })
+        };
+        let mut instance = symbol("Line", line);
+        if by_instance {
+            instance.extras_mut().symbol_overrides.push(SymbolOverride { stroke: Some(black), ..Default::default() });
+        }
+        if nested {
+            instance = symbol("Holder", instance);
+        }
+        // The mask art lies on the line, so only the instance decides the region.
+        let art = rect(&mut d, Rect::new(148.0, 148.0, 152.0, 152.0), [255, 255, 255]);
+        instance.extras_mut().mask = Some(Box::new(OpacityMask::new(art, false)));
+        add(&mut d, instance);
+        let svg = export(&d, &ExportOptions::default());
+        let xml = roxmltree::Document::parse_with_options(&svg, roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() }).unwrap();
+        let mask = xml.descendants().find(|n| n.has_tag_name("mask")).unwrap();
+        ["x", "y", "width", "height"].map(|a| mask.attribute(a).and_then(|v| v.parse::<f64>().ok()).unwrap_or(f64::NAN))
+    };
+    for (nested, shadowed) in [(false, false), (true, false), (false, true), (true, true)] {
+        let what = format!("nested {nested}, shadowed {shadowed}");
+        let [x, y, w, h] = region(false, true, nested, shadowed);
+        let past = if shadowed { 80.0 } else { 50.0 };
+        assert!(x <= 50.0 && y <= 100.0 && x + w >= 200.0 + past && y + h >= 150.0 + past, "{what}: {x} {y} {w} {h}");
+        // The room for the brush counts once: the region is about as large as over painted art.
+        let painted = region(true, false, nested, shadowed);
+        let apart: f64 = [x, y, w, h].iter().zip(&painted).map(|(a, b)| (a - b).abs()).sum();
+        assert!(apart < 40.0, "{what}: {x} {y} {w} {h}, painted {painted:?}");
+    }
+    // A brushed stroke that nothing paints draws no brush art, so it is left no room.
+    let [_, y, _, h] = region(false, false, false, false);
+    assert!(y > 120.0 && h < 60.0, "{y} {h}");
+}
+
 /// A knockout group of `n` red, green and blue squares at 50% opacity that all overlap, over an
 /// opaque backdrop. `knockout_shape`: their opacity defines their knockout shape.
 fn knockout_squares(n: usize, knockout_shape: bool) -> Document {
