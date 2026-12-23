@@ -84,6 +84,23 @@ fn the_reach_of_type_holds_its_miter_spikes_in_every_object() {
     }
 }
 
+/// A clip group in a symbol or a repeat counts only the type it clips by, as one on its own does.
+#[test]
+fn a_clip_group_in_other_art_counts_only_the_type_it_clips_by() {
+    let text = wedge(Point::new(40.0, 100.0), true);
+    for (by_type, members) in [(true, vec![text.clone(), square()]), (false, vec![square(), text.clone()])] {
+        let mut d = Document::new(200.0, 200.0);
+        let group = Arc::new(clip_group(members));
+        d.symbols.push(Symbol { dynamic: false, name: "Clipped".into(), art: group.clone() });
+        let instance = Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: "Clipped".into(), xf: Affine::IDENTITY });
+        let repeat = Node::new(NodeId(6), NodeKind::Repeat(RepeatSpec::grid(vec![group], 10.0, 10.0)));
+        for (what, n) in [("symbol", &instance), ("repeat", &repeat)] {
+            let reach = type_reach_within(&d.symbol_boxes(), n);
+            assert_eq!(reach > 0.0, by_type, "{what}: {reach}");
+        }
+    }
+}
+
 /// The perspective of a symbol instance enlarges what hangs past a type area in it, so the room for
 /// it grows too. One that makes the art smaller leaves the room, as strokes keep their weight.
 #[test]
