@@ -1947,11 +1947,15 @@ mod tests {
     #[test]
     fn path_text_without_a_path_keeps_a_stored_frame() {
         let file = path_text_file(line_through(&[], false));
-        let mut builder = Builder::new(&file, &Limits::default());
-        let framed = on_line(vec![Prop { kind: 0, id: 0x134C, num: 30 << 16 }, Prop { kind: 0, id: 0x13DC, num: 70 << 16 }]);
-        let Some(Item::Text(t)) = builder.text_item(5, &framed, IDENTITY).unwrap() else { panic!("text") };
-        assert_eq!([t.x, t.y], [30.0, 70.0]);
-        assert!(builder.notes.contains_key("text whose path could not be read was placed at its stored frame"), "{:?}", builder.notes);
+        let left = || Prop { kind: 0, id: 0x134C, num: 30 << 16 };
+        let top = || Prop { kind: 0, id: 0x13DC, num: 70 << 16 };
+        for (props, corner) in [(vec![left(), top()], [30.0, 70.0]), (vec![left()], [30.0, 0.0]), (vec![top()], [0.0, 70.0])] {
+            let mut builder = Builder::new(&file, &Limits::default());
+            builder.corner = [300.0, 50.0];
+            let Some(Item::Text(t)) = builder.text_item(5, &on_line(props), IDENTITY).unwrap() else { panic!("text at {corner:?}") };
+            assert_eq!([t.x, t.y], corner);
+            assert!(builder.notes.contains_key("text whose path could not be read was placed at its stored frame"), "{:?}", builder.notes);
+        }
     }
 
     #[test]

@@ -114,8 +114,9 @@ fn freehand_text_on_a_path_opens_as_type_on_that_path() {
     let [text] = texts.as_slice() else { panic!("one text, got {}", texts.len()) };
     assert!(matches!(text.kind, TextKind::OnPath { start: 0.0, end: None, .. }), "{:?}", text.kind);
     let line = text.type_path().unwrap().bounds().unwrap();
-    let ends = [line.x0, line.y0, line.x1, line.y1];
-    assert!(ends.iter().zip([50.0, 110.0, 150.0, 110.0]).all(|(got, want)| (got - want).abs() < 1e-3), "{line:?}");
+    for (got, want) in [(line.x0, 50.0), (line.y0, 110.0), (line.x1, 150.0), (line.y1, 110.0)] {
+        assert!((got - want).abs() < 1e-3, "{line:?}");
+    }
     let ink = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), text)
         .glyphs
         .iter()
