@@ -634,7 +634,17 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
     let keep = !vectorcraft_effects::requires_complete_outlines();
     let depth = tile_depth();
     let charged = &r.band_pixels;
-    let lookup = |key: &TileKey| {
+    let current = |e: &TileEntry| {
+        e.brush_plate.as_ref() == f.brush_plate
+            && e.params == params
+            && same_art(&e.art, &def.art)
+            && std::ptr::eq(e.cms.as_ptr(), Arc::as_ptr(&cms))
+            && serves_depth(e.nested_at, depth)
+            && e.deps.as_ref().is_none_or(|d| d.current(doc))
+            && !e.failed.has_more_room()
+    };
+    // The band pixels of a kept tile, whether or not the pass has room for them.
+    let kept_charge = |key: &TileKey| {
         if !keep {
             return None;
         }
@@ -643,31 +653,36 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
             c.check_plugins();
             let tiles = &mut c.tiles[ink.index()];
             let t = tiles.tick();
+            tiles.get(key, t).filter(|e| current(e)).map(|e| e.band_pixels.clone())
+        })
+    };
+    let lookup = |key: &TileKey| {
+        if !keep {
+            return None;
+        }
+        // In a coverage pass, a kept coverage tile stands for the live tile that is kept now, or else for
+        // one that the live pass drew.
+        let live = (rasterize_bands && charged.in_coverage_pass() && f.opts.plans_coverage()).then(|| {
+            let mut key = key.clone();
+            key.4.5 = (false, false);
+            kept_charge(&key).unwrap_or_else(|| charged.live_pass())
+        });
+        CACHE.with(|c| {
+            let mut c = c.borrow_mut();
+            c.check_plugins();
+            let tiles = &mut c.tiles[ink.index()];
+            let t = tiles.tick();
             tiles
                 .get(key, t)
-                .filter(|e| {
-                    e.brush_plate.as_ref() == f.brush_plate
-                        && e.params == params
-                        && same_art(&e.art, &def.art)
-                        && std::ptr::eq(e.cms.as_ptr(), Arc::as_ptr(&cms))
-                        && serves_depth(e.nested_at, depth)
-                        && if e.band_work_fallback { charged.holds(&e.band_pixels) } else { charged.admits(&e.band_pixels) }
-                        && e.deps.as_ref().is_none_or(|d| d.current(doc))
-                        && !e.failed.has_more_room()
-                })
-                .map(|e| {
+                .filter(|e| current(e))
+                .map(|e| (e, live.map_or_else(|| e.band_pixels.clone(), |live| e.band_pixels.standing_for(&live))))
+                .filter(|(e, band_pixels)| if e.band_work_fallback { charged.holds(band_pixels) } else { charged.admits(band_pixels) })
+                .map(|(e, band_pixels)| {
                     (
                         e.pixmap.clone(),
                         e.sx,
                         e.sy,
-                        (
-                            e.failed.clone(),
-                            e.contour_fallbacks,
-                            e.rasterize_band_fallbacks,
-                            e.band_work_fallback,
-                            e.band_pixels.clone(),
-                            e.uncut_strokes,
-                        ),
+                        (e.failed.clone(), e.contour_fallbacks, e.rasterize_band_fallbacks, e.band_work_fallback, band_pixels, e.uncut_strokes),
                         e.image_left_out,
                         e.draft_sensitive,
                         e.editor_marks,
@@ -735,17 +750,21 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
                 hash_tiling(def, &mut h);
                 TileId { art: h.finish(), coverage: f.opts.plans_coverage() }
             };
-            let waived = rasterize_bands && charged.drew_other_mode(tile_id, |_| true) && {
-                let mut key = key_for(images.3, None);
+            // The charge of the tile kept in the other opacity mode.
+            let other_mode = |bitmap_depth: Option<u8>| {
+                let mut key = key_for(images.3, bitmap_depth);
                 key.4.5 = charged.other_mode(key.4.5);
-                lookup(&key)
-                    .or_else(|| {
-                        key.8 = Some(bitmap_depth);
-                        lookup(&key)
-                    })
-                    .is_some()
+                kept_charge(&key)
             };
-            let charged = rasterize_bands.then(|| if waived { r.band_pixels.tile_start(tile_id) } else { r.band_pixels.clone() });
+            let in_coverage_pass = rasterize_bands && charged.in_coverage_pass();
+            // The one that this draw repeats, or else any that can hold Rasterize images it repeats.
+            let other = in_coverage_pass.then(|| [None, Some(bitmap_depth)].into_iter().filter_map(other_mode)).and_then(|kept| {
+                let kept: Vec<_> = kept.collect();
+                let at = kept.iter().position(|other| charged.repeats_tile(tile_id, other)).unwrap_or(0);
+                kept.into_iter().nth(at)
+            });
+            let charged =
+                rasterize_bands.then(|| other.as_ref().map_or_else(|| r.band_pixels.clone(), |other| r.band_pixels.tile_start(tile_id, other)));
             let (tile, lobe_fallback) =
                 with_lobe_fallback(|| with_tile_renderer(|r| rasterize(r, f, def, Rect::new(0.0, 0.0, pw, ph), (w, h), images, charged)));
             let Some((pm, image_left_out, editor_marks, fallbacks, band_pixels, repeats)) = tile else {
@@ -769,8 +788,14 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
             keep_marks(editor_marks);
             r.stats.contour_fallbacks += fallbacks;
             let band_work_fallback = crate::fx::band_work_fallbacks() != work_fallbacks;
-            let key = key_for(images.3, band_work_fallback.then_some(bitmap_depth));
-            let band_pixels = r.charge_tile_draw(band_pixels, tile_id, band_work_fallback, waived, &repeats);
+            let kept_depth = band_work_fallback.then_some(bitmap_depth);
+            let key = key_for(images.3, kept_depth);
+            let other = if in_coverage_pass && tile_id.coverage {
+                other_mode(kept_depth).or(other).or_else(|| Some(r.band_pixels.live_pass()))
+            } else {
+                other
+            };
+            let band_pixels = r.charge_tile_draw(band_pixels, tile_id, band_work_fallback, other.as_ref(), &repeats);
             let failed = crate::paint::DecodeFailures::since(before).in_raster(raster_room);
             if image_left_out {
                 IMAGES_LEFT_OUT.with(|n| n.set(n.get().saturating_add(1)));

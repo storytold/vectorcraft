@@ -1,7 +1,7 @@
 use super::bounds::{apply_carrying, item_effects, item_raster};
 use super::entries::{Content, DocInputs, Drawn, FX_RASTER_BUDGET, Inputs, ItemGeom, KeptImage, Made, Reads, feather_outline, raster_bytes};
 use super::raster::{
-    BandPixels, BandRasterRequest, BitmapPasses, DRAG_PIXEL_BUDGET, MAX_RASTERIZE, PIXEL_BUDGET, PixelEntry, SharedCharges, ViewCrop,
+    BandPixels, BandRasterRequest, BitmapPasses, DRAG_PIXEL_BUDGET, MAX_RASTERIZE, PIXEL_BUDGET, PixelEntry, SharedCharges, TileId, ViewCrop,
     add_rasterize_band_fallbacks, band_work_fallbacks, bitmap_plane, content_changing, doc_raster_ppi, drag_scale, draw_placed, draw_scaled,
     draws_in_bands, filter_region, filter_region_within, hard_edged, image_bands, image_size, linear_key, looks_around, note_band_work_fallback,
     pan_margin, rasterize_band_fallbacks, rasterize_budget, restore_band_work_fallbacks, restore_rasterize_band_fallbacks, separate_bitmap,
@@ -501,8 +501,10 @@ impl Renderer {
         let size = content.object.size().to_vec2();
         let space = effects::PixelSpace { to_doc, px, center, size, channels, line, extent };
         let draw = PixelDraw { plan: f, output: &frame, size: (wu, hu), space: &space };
+        // The node can be a copy made by each renderer ([`Renderer::draw_staged`]), with the same id.
+        let image = TileId { art: content.node.id.0, coverage: f.opts.plans_coverage() };
         let ((mut pm, grid), lobe_fallback) =
-            with_lobe_fallback(|| self.charge_image_once(content.kept, f.opts.plans_coverage(), |r| r.pixel_source(&draw, content, &chain, paint)));
+            with_lobe_fallback(|| self.charge_image_once(content.kept, image, |r| r.pixel_source(&draw, content, &chain, paint)));
         let charge = self.end_raster_work(content, work);
         let failed = crate::paint::DecodeFailures::since(decoded).in_raster(raster_room);
         let band_fallbacks = rasterize_band_fallbacks().wrapping_sub(band_fallbacks);
@@ -1304,6 +1306,9 @@ impl Renderer {
         self.rasterize_band = band;
         let (coverage, coverage_charge) = self.bitmap_coverage_pass(&band_pixels, |r| {
             r.band_pixels.coverage_bands = opts.coverage_bands;
+            if !band_pixels.in_coverage_pass() {
+                r.band_pixels.set_live_draws(&live_charge);
+            }
             draw(r, opts)
         });
         self.charge_bitmap_passes(&band_pixels, BitmapPasses::Coverage, [live_charge, coverage_charge]);

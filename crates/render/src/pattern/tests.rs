@@ -439,6 +439,44 @@ fn bitmap_live_and_coverage_draws_make_the_same_choice_around_a_nested_bitmap() 
     }
 }
 
+/// The live and coverage draws of a transparent Bitmap make the same choice for a tile when the tile
+/// cache dropped the tiles of an effect raster that the renderer still keeps.
+#[test]
+fn bitmap_draws_make_the_same_choice_after_the_tile_cache_drops_the_tiles_of_a_kept_raster() {
+    let fills = [
+        ("Checks", Rect::new(0.0, 0.0, 60.0, 200.0)),
+        ("Checks", Rect::new(70.0, 0.0, 130.0, 200.0)),
+        ("Other", Rect::new(140.0, 0.0, 200.0, 200.0)),
+    ];
+    let mut d = doc_with_two_rasterized_patterns(&fills);
+    put_in_transparent_bitmap(&mut d, 1, fills[1].1, 72, vec![]);
+    let layer = Some(d.layers[0].id);
+    let children = std::mem::take(d.children_mut(layer).unwrap());
+    let mut outer = Node::group(d.alloc_id(), children);
+    let params = serde_json::json!({"colorModel": "bitmap", "background": "transparent", "useDocumentResolution": false, "resolution": 288});
+    outer.appearance.effects.push(vectorcraft_doc::Effect { id: "rasterize".into(), params, visible: true });
+    d.insert(layer, 0, outer).unwrap();
+
+    // The outer Bitmap's image needs about 640,000 pixels, so it falls back and both draws run. A tile
+    // takes about 112,000.
+    let mut r = Renderer::new();
+    let mut render = || {
+        let (_, fallbacks) = with_band_budgets(250_000, |opts| {
+            let opts = RenderOptions { coverage_opacity: true, ..opts.clone() };
+            r.render(&d, 200, 200, Affine::IDENTITY, &opts)
+        });
+        fallbacks
+    };
+    let cold = render();
+    CACHE.with(|c| c.borrow_mut().tiles.iter_mut().for_each(FrameCache::clear));
+    let drawn = DRAWN.get();
+    let warm = render();
+
+    assert_eq!(cold, 1, "only the outer Bitmap falls back while the nested one shares the tile");
+    assert!(DRAWN.get() > drawn, "the second render draws the tiles again");
+    assert_eq!(warm % 2, 1, "apart from the outer Bitmap, the last tile falls back in both draws or in neither");
+}
+
 /// A region's art and coverage make the same choice for a tile after a pattern that is painted both
 /// directly and in a transparent Bitmap on its own grid, which the coverage draws as two tiles.
 #[test]
