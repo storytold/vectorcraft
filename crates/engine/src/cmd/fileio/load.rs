@@ -2432,13 +2432,56 @@ pub(crate) fn same_file(a: &str, b: &str) -> bool {
     }
 }
 
+/// Some files that are there, resolved once so that many others can be compared with them as
+/// [`same_file`] does.
+pub(crate) struct KnownFiles {
+    paths: std::collections::HashSet<std::path::PathBuf>,
+    /// The device and inode of each.
+    #[cfg(unix)]
+    ids: std::collections::HashSet<(u64, u64)>,
+}
+
+impl KnownFiles {
+    pub(crate) fn new<'a>(files: impl IntoIterator<Item = &'a str>) -> Self {
+        let paths: std::collections::HashSet<_> = files.into_iter().filter_map(|f| std::fs::canonicalize(f).ok()).collect();
+        #[cfg(unix)]
+        let ids = paths.iter().filter_map(|p| unix_id(p)).collect();
+        Self {
+            paths,
+            #[cfg(unix)]
+            ids,
+        }
+    }
+
+    /// Whether the file `path`, when it is there, is one of them.
+    pub(crate) fn contains(&self, path: &std::path::Path) -> bool {
+        let Ok(path) = std::fs::canonicalize(path) else { return false };
+        if self.paths.contains(&path) {
+            return true;
+        }
+        #[cfg(unix)]
+        {
+            unix_id(&path).is_some_and(|id| self.ids.contains(&id))
+        }
+        #[cfg(not(unix))]
+        {
+            self.paths.iter().any(|known| same_identity(known, &path))
+        }
+    }
+}
+
+#[cfg(unix)]
+fn unix_id(path: &std::path::Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+}
+
 /// Are the existing files `a` and `b` one file under two names (hard links)? On Unix by device
 /// and inode, on Windows by volume and file index.
 fn same_identity(a: &std::path::Path, b: &std::path::Path) -> bool {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
-        matches!((std::fs::metadata(a), std::fs::metadata(b)), (Ok(a), Ok(b)) if (a.dev(), a.ino()) == (b.dev(), b.ino()))
+        matches!((unix_id(a), unix_id(b)), (Some(a), Some(b)) if a == b)
     }
     #[cfg(windows)]
     {

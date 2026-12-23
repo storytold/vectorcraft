@@ -187,6 +187,36 @@ fn a_file_that_became_the_source_while_asked_about_asks_again() {
     }
 }
 
+/// A request that acknowledges the loss is asked only about the other files that are there, and the
+/// OK of that question writes the source file too.
+#[test]
+fn an_acknowledged_loss_stays_acknowledged_through_the_question() {
+    for (id, mut p, file) in [
+        ("file.exportForScreens", json!({"formats": [{"format": "svg"}]}), None),
+        ("css.exportFile", json!({"scope": "all", "rasterize": true}), Some("a.css")),
+        ("file.exportAs", json!({"format": "png", "useArtboards": true}), Some("Art.png")),
+    ] {
+        let dir = TempDir::new("lossy-exports-acknowledged");
+        let out = dir.join("out");
+        std::fs::create_dir(&out).unwrap();
+        match file {
+            Some(file) => p["path"] = json!(out.join(file).to_string_lossy()),
+            None => p["folder"] = json!(out.to_string_lossy().replace('\\', "/")),
+        }
+        let mut app = app(false);
+        export(&mut app, id, &p);
+        let source = files_under(&out).pop().unwrap_or_else(|| panic!("{id}: {}", app.ui.status));
+        std::fs::write(&source, b"the original").unwrap();
+        opened_with_losses(&mut app, &source);
+        p["acknowledgeLoss"] = json!(true);
+        export(&mut app, id, &p);
+        assert!(!names_the_loss(&app, &source), "{id}");
+        answer_replace(&mut app, true);
+        assert!(open_replace_files(&app).is_none(), "{id}: {:?}", open_replace_note(&app));
+        assert_ne!(std::fs::read(&source).unwrap(), b"the original", "{id}: {}", app.ui.status);
+    }
+}
+
 /// A host that can't say which files are there asks about the source file.
 #[test]
 fn a_host_without_a_file_check_asks_about_the_source() {
@@ -202,11 +232,15 @@ fn a_host_without_a_file_check_asks_about_the_source() {
         let source = files_under(&dir).pop().unwrap_or_else(|| panic!("{id}: {}", app.ui.status));
         std::fs::write(&source, b"the original").unwrap();
         app.services.exists = None;
+        app.services.write_new = None;
+        // An export elsewhere needs nothing of the host but its writer.
+        opened_with_losses(&mut app, &dir.join("elsewhere.eps"));
+        export(&mut app, id, &p);
+        assert!(open_replace_files(&app).is_none(), "{id}: {:?}", open_replace_files(&app));
+        assert_ne!(std::fs::read(&source).unwrap(), b"the original", "{id}: {}", app.ui.status);
+
+        std::fs::write(&source, b"the original").unwrap();
         opened_with_losses(&mut app, &source);
-        // The other files were written by the export before.
-        for other in files_under(&dir).iter().filter(|f| **f != source) {
-            std::fs::remove_file(other).unwrap();
-        }
         export(&mut app, id, &p);
         assert!(asks_about(&app, &source) && names_the_loss(&app, &source), "{id}: {:?}", open_replace_note(&app));
         assert_eq!(std::fs::read(&source).unwrap(), b"the original", "{id}");

@@ -4,9 +4,9 @@ use vectorcraft_engine::cmd::fileio::ScreenExport;
 use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobes, with_lobe_fallback, with_trim_inner_lobes};
 
 use super::save::{
-    Losing, ReplaceAsk, WriteContext, ask_before_losing_with, checks_replaced, export_path, is_web, notes_of, remember_active_artboard, report_saved,
-    report_write_error, saved_status, show_with_notes, target_path, target_path_keeping, view_file, with_path, write_encoded, write_named_for,
-    write_reporting,
+    Losing, ReplaceAsk, ReplaceRules, WriteContext, ask_before_losing_with, checks_replaced, export_path, is_web, notes_of, remember_active_artboard,
+    report_saved, report_write_error, saved_status, show_with_notes, target_path, target_path_keeping, view_file, with_path, write_encoded,
+    write_named_for, write_reporting,
 };
 use super::{EngineError, Progress, Value, VectorcraftApp, Writer, background, cancel, fileio, json, progress};
 use crate::file_asks::Owner;
@@ -220,7 +220,7 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
     // The question about a file per artboard says what is lost when one is the file the document
     // was read from.
     let source = app.session.document_mut(uid).and_then(|st| fileio::lossy_source(st, &again));
-    let losing = Losing::new(app, source);
+    let losing = Losing::new(app, source, &again);
     let asks = losing.clone();
     let allowed_before = allowed.clone();
     let rerun = with_path(&again, &path);
@@ -937,16 +937,10 @@ fn write_prepared(
     // The progress dialog counts the files, and its Cancel stops the export before the next one.
     let progress = Progress::of_files();
     let (reporting, asked) = (progress.clone(), progress.clone());
-    let (prepared, check) = (export.clone(), asking.check());
-    let (allowed, losing_allowed) = (asking.allowed().to_vec(), asking.losing_allowed().to_vec());
+    let (prepared, rules, losing_allowed) = (export.clone(), asking.rules(), asking.losing_allowed().to_vec());
     let (new_file, engine_writer) = export_writers(app, true);
-    let replaces = export
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .export
-        .as_ref()
-        .map(|export| export.replaced(asking.check().as_ref()))
-        .unwrap_or_default();
+    let replaces =
+        export.lock().unwrap_or_else(PoisonError::into_inner).export.as_ref().map(|export| export.replaced(asking.check())).unwrap_or_default();
     if !replaces.is_empty() {
         return asking.ask(
             app,
@@ -961,7 +955,7 @@ fn write_prepared(
     let work = move |write: Writer| {
         progress::scope(&reporting, || {
             let mut prepared = prepared.lock().unwrap_or_else(PoisonError::into_inner);
-            let replaced = prepared.export.as_ref().map(|export| export.replaced(check.as_ref())).unwrap_or_default();
+            let replaced = prepared.export.as_ref().map(|export| export.replaced(rules.check())).unwrap_or_default();
             if !replaced.is_empty() {
                 return Ok(json!({ "replaces": replaced }));
             }
@@ -976,7 +970,7 @@ fn write_prepared(
             let paths: Vec<String> = prepared.files.entries.iter().map(|(path, _, _)| path.clone()).collect();
             validate_destinations(&paths, tl!("Export outputs would write the same file: {path}. Choose a different destination."))?;
             // Check all encoded outputs before committing the first one.
-            let replaced = fileio::replaced(check.as_ref(), prepared.files.entries[prepared.written..].iter().map(|(p, _, _)| p.as_str()));
+            let replaced = fileio::replaced(rules.check(), prepared.files.entries[prepared.written..].iter().map(|(p, _, _)| p.as_str()));
             if !replaced.is_empty() {
                 return Ok(json!({ "replaces": replaced }));
             }
@@ -985,13 +979,15 @@ fn write_prepared(
                 let index = prepared.written;
                 let bytes = prepared.files.read(index)?;
                 let path = &prepared.files.entries[index].0;
-                if check.is_some() && !allowed.contains(path) {
+                if rules.creates(path) {
                     // Hosts without exclusive creation cannot safely commit an unapproved file.
                     let new_file = new_file.as_ref().ok_or("the export writer cannot create files without replacing them")?;
                     vectorcraft_engine::file_access::check_write(path)?;
                     if !new_file(path, &bytes).map_err(|e| export_write_error(path, e))? {
                         return Ok(json!({ "replaces": [path] }));
                     }
+                } else if rules.asks(path) {
+                    return Ok(json!({ "replaces": [path] }));
                 } else if engine_writer {
                     fileio::write_file_with(path, &mut |file| std::io::Write::write_all(file, &bytes)).map_err(|error| error.to_string())?;
                 } else {
@@ -1122,7 +1118,7 @@ impl JointAssets {
     pub(crate) fn replaced(&self, asking: &ReplaceAsk) -> Vec<String> {
         let mut files = asking.files(&self.files.entries.iter().map(|(p, _, _)| p.clone()).collect::<Vec<_>>());
         if let Some(export) = &self.export {
-            files.extend(export.replaced(asking.check().as_ref()));
+            files.extend(export.replaced(asking.check()));
         }
         files
     }
@@ -1154,7 +1150,7 @@ impl JointAssets {
         let progress = Progress::of_files();
         let reporting = progress.clone();
         let asked = progress.clone();
-        let (check, allowed, losing_allowed) = (asking.check(), asking.allowed().to_vec(), asking.losing_allowed().to_vec());
+        let (rules, losing_allowed) = (asking.rules(), asking.losing_allowed().to_vec());
         let new_file = app.services.write_new.clone();
         let label = format!("Exporting {}", fileio::file_name(&self.folder));
         let state = Arc::new(Mutex::new(Some(self)));
@@ -1172,9 +1168,9 @@ impl JointAssets {
                     let batch = state.as_mut().ok_or("nothing to export")?;
                     // A resumed initial question checks newly conflicting paths before encoding.
                     // Keep the unencoded request subject to asset validation until it can proceed.
-                    if !allowed.is_empty() && batch.export.is_some() {
-                        let mut replaced = fileio::replaced(check.as_ref(), batch.files.entries.iter().map(|(path, _, _)| path.as_str()));
-                        replaced.extend(batch.export.as_ref().map(|export| export.replaced(check.as_ref())).unwrap_or_default());
+                    if rules.allows_any() && batch.export.is_some() {
+                        let mut replaced = fileio::replaced(rules.check(), batch.files.entries.iter().map(|(path, _, _)| path.as_str()));
+                        replaced.extend(batch.export.as_ref().map(|export| export.replaced(rules.check())).unwrap_or_default());
                         if !replaced.is_empty() {
                             return Ok(json!({ "replaces": replaced }));
                         }
@@ -1195,7 +1191,7 @@ impl JointAssets {
                             ));
                         }
                     }
-                    let replaced = fileio::replaced(check.as_ref(), batch.files.entries[batch.written..].iter().map(|(p, _, _)| p.as_str()));
+                    let replaced = fileio::replaced(rules.check(), batch.files.entries[batch.written..].iter().map(|(p, _, _)| p.as_str()));
                     if !replaced.is_empty() {
                         return Ok(json!({"replaces": replaced}));
                     }
@@ -1203,12 +1199,14 @@ impl JointAssets {
                         cancel::check().map_err(|e| e.to_string())?;
                         let bytes = batch.files.read(batch.written)?;
                         let path = &batch.files.entries[batch.written].0;
-                        if check.is_some() && !allowed.contains(path) {
+                        if rules.creates(path) {
                             let create = new_file.as_ref().ok_or("the export writer cannot create files without replacing them")?;
                             vectorcraft_engine::file_access::check_write(path)?;
                             if !create(path, &bytes).map_err(|e| export_write_error(path, e))? {
                                 return Ok(json!({"replaces": [path]}));
                             }
+                        } else if rules.asks(path) {
+                            return Ok(json!({"replaces": [path]}));
                         } else {
                             fileio::write_file_with(path, &mut |f| std::io::Write::write_all(f, &bytes)).map_err(|e| e.to_string())?;
                         }
@@ -1317,16 +1315,10 @@ impl OutputBatch {
         self.reply = reply;
     }
 
-    pub(crate) fn commit(
-        &mut self,
-        check: Option<&fileio::ReplaceCheck>,
-        allowed: &[String],
-        create: Option<&crate::services::WriteNewFn>,
-        write: Writer,
-    ) -> Result<Value, String> {
+    pub(crate) fn commit(&mut self, rules: &ReplaceRules, create: Option<&crate::services::WriteNewFn>, write: Writer) -> Result<Value, String> {
         let paths: Vec<String> = self.files.entries.iter().map(|(p, _, _)| p.clone()).collect();
         validate_destinations(&paths, tl!("Export outputs would write the same file: {path}. Choose a different destination."))?;
-        let replaces = fileio::replaced(check, paths[self.written..].iter().map(String::as_str));
+        let replaces = fileio::replaced(rules.check(), paths[self.written..].iter().map(String::as_str));
         if !replaces.is_empty() {
             return Ok(json!({"replaces": replaces}));
         }
@@ -1335,11 +1327,13 @@ impl OutputBatch {
             let path = &paths[self.written];
             vectorcraft_engine::file_access::check_write(path)?;
             let bytes = self.files.read(self.written)?;
-            if check.is_some() && !allowed.contains(path) {
+            if rules.creates(path) {
                 let create = create.ok_or("the export writer cannot create files without replacing them")?;
                 if !create(path, &bytes).map_err(|e| export_write_error(path, e))? {
                     return Ok(json!({"replaces": [path]}));
                 }
+            } else if rules.asks(path) {
+                return Ok(json!({"replaces": [path]}));
             } else {
                 write(path, &bytes).map_err(|e| export_write_error(path, e))?;
             }
@@ -1351,7 +1345,7 @@ impl OutputBatch {
     /// Resume these exact bytes, leaving every completed output alone.
     pub(crate) fn write(mut self, app: &mut VectorcraftApp, asking: ReplaceAsk, then: crate::dialogs::confirm::Then) -> Result<Value, String> {
         let (create, engine_writer) = export_writers(app, self.engine_fallback);
-        let result = self.commit(asking.check().as_ref(), asking.allowed(), create.as_ref(), &mut |path, bytes| {
+        let result = self.commit(&asking.rules(), create.as_ref(), &mut |path, bytes| {
             if engine_writer {
                 fileio::write_file_with(path, &mut |file| std::io::Write::write_all(file, bytes)).map_err(|error| error.to_string())
             } else {

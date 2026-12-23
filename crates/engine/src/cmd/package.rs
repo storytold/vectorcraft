@@ -748,13 +748,11 @@ impl PackageDestinations {
     /// Refuse remaining destinations resolving to the original document, the file it was read from
     /// when reading it left things out, or a collected source, as a hard link does too.
     pub fn check_remaining(&self, completed: usize) -> Result<()> {
-        for path in self.paths.iter().skip(completed).filter(|path| path.exists()) {
-            let dest = path.to_string_lossy();
-            if self.sources.iter().any(|source| super::fileio::same_file(source, &dest)) {
-                return Err(bad(C, format!("`{}` would be overwritten by the package: choose a different folder or name", path.display())));
-            }
+        let sources = super::fileio::KnownFiles::new(self.sources.iter().map(String::as_str));
+        match self.paths.iter().skip(completed).find(|path| sources.contains(path)) {
+            Some(path) => Err(bad(C, format!("`{}` would be overwritten by the package: choose a different folder or name", path.display()))),
+            None => Ok(()),
         }
-        Ok(())
     }
 }
 

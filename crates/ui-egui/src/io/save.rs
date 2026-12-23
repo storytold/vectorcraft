@@ -253,8 +253,8 @@ pub(crate) struct Saves {
     pub(crate) written_beside: HashMap<u64, Vec<String>>,
     /// The files the OK of the replace question allows the save it runs again to replace.
     pub(crate) replace_files_ok: Vec<String>,
-    /// Those of them whose question said what replacing the file the document was read from loses.
-    replace_losing_ok: Vec<String>,
+    /// What that OK lets it lose of the file the document was read from.
+    replace_losing_ok: LosingOk,
     /// The original snapshot for the export command a confirmation runs again.
     pub(super) export_retry: Option<WriteSnapshot>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -291,7 +291,7 @@ impl Saves {
             waker,
             written_beside: HashMap::new(),
             replace_files_ok: Vec::new(),
-            replace_losing_ok: Vec::new(),
+            replace_losing_ok: LosingOk::default(),
             export_retry: None,
             #[cfg(not(target_arch = "wasm32"))]
             done: HashMap::new(),
@@ -1789,10 +1789,7 @@ pub(super) fn replacement_window(app: &VectorcraftApp) -> Result<(), String> {
 /// How an export of the active document asks before it replaces files that are there: the question
 /// a save or Export As asks, about every file it writes but the one a save panel asked about.
 pub(crate) struct ReplaceAsk {
-    /// Whether to ask about a file.
-    check: Option<fileio::ReplaceCheck>,
-    /// The files the save panel or an earlier OK allowed.
-    allowed: Vec<String>,
+    rules: ReplaceRules,
     /// The document's uid and revert count.
     doc: Option<(u64, u64)>,
     /// The file-access scope of the request that started the export.
@@ -1803,6 +1800,40 @@ pub(crate) struct ReplaceAsk {
     losing: Losing,
 }
 
+/// Which files an export may write without asking ([`ReplaceAsk`]).
+#[derive(Clone)]
+pub(crate) struct ReplaceRules {
+    /// Whether to ask about a file.
+    check: Option<fileio::ReplaceCheck>,
+    /// The files the save panel or an earlier OK allowed.
+    allowed: Vec<String>,
+    /// The host says which files are there, so the others are written only while they are not.
+    creates: bool,
+}
+
+impl ReplaceRules {
+    /// Whether to ask about a file.
+    pub(crate) fn check(&self) -> Option<&fileio::ReplaceCheck> {
+        self.check.as_ref()
+    }
+
+    /// Whether `path` is written only while no file is there.
+    pub(crate) fn creates(&self, path: &str) -> bool {
+        self.creates && !self.allowed.iter().any(|a| a == path)
+    }
+
+    /// Whether to ask about `path` right before writing over it: it may have come to lead to the
+    /// file the document was read from since the files were checked.
+    pub(crate) fn asks(&self, path: &str) -> bool {
+        self.check.as_ref().is_some_and(|check| check(path))
+    }
+
+    /// Whether a file was allowed.
+    pub(crate) fn allows_any(&self) -> bool {
+        !self.allowed.is_empty()
+    }
+}
+
 /// How an export asks about the file the document was read from, when reading it left things out.
 #[derive(Clone, Default)]
 pub(super) struct Losing {
@@ -1811,14 +1842,26 @@ pub(super) struct Losing {
     /// The paths whose question said what replacing that file loses, and got OK. The OK of a
     /// question about another file that was there doesn't count: the path may lead to the source since.
     allowed: Vec<String>,
+    /// The request's `acknowledgeLoss`: `source` is none, also when a question's OK runs it again.
+    acknowledged: bool,
+}
+
+/// What the OK of a question lets the export it runs again lose ([`Losing`]).
+#[derive(Default)]
+struct LosingOk {
+    files: Vec<String>,
+    /// The request acknowledged the loss itself.
+    any: bool,
 }
 
 impl Losing {
-    /// For an export of a document whose [`fileio::lossy_source`] is `source`, with what the OK that
-    /// runs the export again allowed.
-    pub(super) fn new(app: &mut VectorcraftApp, source: Option<(String, Vec<String>)>) -> Self {
-        let source = source.filter(|_| !is_web(app));
-        Self { source, allowed: std::mem::take(&mut app.saves.replace_losing_ok) }
+    /// For an export with params `p` of a document whose [`fileio::lossy_source`] is `source`, with
+    /// what the OK that runs the export again allowed.
+    pub(super) fn new(app: &mut VectorcraftApp, source: Option<(String, Vec<String>)>, p: &Value) -> Self {
+        let ok = std::mem::take(&mut app.saves.replace_losing_ok);
+        let acknowledged = ok.any || p["acknowledgeLoss"] == json!(true);
+        let source = source.filter(|_| !acknowledged && !is_web(app));
+        Self { source, allowed: ok.files, acknowledged }
     }
 
     /// Whether to ask before the export writes `p`: the source file until a question said what that
@@ -1834,13 +1877,15 @@ impl Losing {
     /// What the question about replacing `files` says of the source file (nothing when it is none of
     /// them), and `again`, which its OK runs with that file allowed.
     pub(super) fn asking(self, files: &[String], again: dialogs::confirm::Then) -> (String, dialogs::confirm::Then) {
-        let Self { source, mut allowed } = self;
-        let note = losing_note(source.as_ref(), files);
-        allowed.extend(files.iter().filter(|f| source.as_ref().is_some_and(|s| fileio::source_overwrite_losses(s, f).is_some())).cloned());
+        let Self { source, mut allowed, acknowledged } = self;
+        // Resolved once: the OK allows exactly the files the note is about.
+        let lost: Vec<&String> = files.iter().filter(|f| source.as_ref().is_some_and(|s| fileio::source_overwrite_losses(s, f).is_some())).collect();
+        let note = source.as_ref().zip(lost.first()).map(|((_, losses), file)| losing_note(file, losses)).unwrap_or_default();
+        allowed.extend(lost.into_iter().cloned());
         let again = Box::new(move |app: &mut VectorcraftApp| {
-            app.saves.replace_losing_ok = allowed;
+            app.saves.replace_losing_ok = LosingOk { files: allowed, any: acknowledged };
             let r = again(app);
-            app.saves.replace_losing_ok.clear();
+            app.saves.replace_losing_ok = LosingOk::default();
             r
         });
         (note, again)
@@ -1863,13 +1908,19 @@ impl ReplaceAsk {
             allowed.push(path.to_string());
         }
         let source = app.session.active().and_then(|st| fileio::lossy_source(st, p));
-        let losing = Losing::new(app, source);
-        let (path, asks) = (path.to_string(), losing.clone());
+        let losing = Losing::new(app, source, p);
+        let (path, asks, creates) = (path.to_string(), losing.clone(), exists.is_some());
         // The source file is asked about without an `exists` service too.
         let check = (exists.is_some() || losing.source.is_some())
             .then(|| -> fileio::ReplaceCheck { Arc::new(move |p: &str| asks.asks(exists.as_ref(), &path, &known, p)) });
         let doc = app.session.active().map(|st| (st.uid, st.reverts));
-        Self { check, allowed, doc, scope: ScopeHandle::capture(), automated: app.automation_asked(), losing }
+        let rules = ReplaceRules { check, allowed, creates };
+        Self { rules, doc, scope: ScopeHandle::capture(), automated: app.automation_asked(), losing }
+    }
+
+    /// Which files the export may write without asking, for a writer on another thread.
+    pub(crate) fn rules(&self) -> ReplaceRules {
+        self.rules.clone()
     }
 
     /// The paths an earlier confirmation allowed this export to replace although they are the file
@@ -1878,25 +1929,20 @@ impl ReplaceAsk {
         &self.losing.allowed
     }
 
-    /// Files the save panel or an earlier confirmation allowed this export to replace.
-    pub(crate) fn allowed(&self) -> &[String] {
-        &self.allowed
-    }
-
     /// Whether to ask about a file, for an export that checks its files itself.
-    pub(crate) fn check(&self) -> Option<fileio::ReplaceCheck> {
-        self.check.clone()
+    pub(crate) fn check(&self) -> Option<&fileio::ReplaceCheck> {
+        self.rules.check()
     }
 
     /// The files among `paths` to ask about.
     pub(crate) fn files(&self, paths: &[String]) -> Vec<String> {
-        fileio::replaced(self.check.as_ref(), paths.iter().map(String::as_str))
+        fileio::replaced(self.check(), paths.iter().map(String::as_str))
     }
 
     /// Runs `export` on the app with the engine's exports checking the files they write
     /// ([`vectorcraft_engine::Session::replace_check`]).
     pub(crate) fn checking<T>(&self, app: &mut VectorcraftApp, export: impl FnOnce(&mut VectorcraftApp) -> T) -> T {
-        let outer = std::mem::replace(&mut app.session.replace_check, self.check.clone());
+        let outer = std::mem::replace(&mut app.session.replace_check, self.check().cloned());
         let r = export(app);
         app.session.replace_check = outer;
         r
@@ -1917,7 +1963,7 @@ impl ReplaceAsk {
     /// is lost when one of `files` is the file the document was read from.
     pub(crate) fn ask_noting(self, app: &mut VectorcraftApp, files: &[String], note: &str, again: dialogs::confirm::Then) -> Result<Value, String> {
         replacement_window(app)?;
-        let Self { allowed, doc, scope, automated, losing, .. } = self;
+        let Self { rules: ReplaceRules { allowed, .. }, doc, scope, automated, losing } = self;
         let (losing_note, again) = losing.asking(files, again);
         let note = [note, &losing_note].into_iter().filter(|n| !n.is_empty()).collect::<Vec<_>>().join("\n");
         let (uid, reverts) = doc.unwrap_or_default();
@@ -2026,11 +2072,9 @@ fn losing_question(path: &str, what: &str) -> (String, String) {
     (message, detail)
 }
 
-/// What replacing `files` loses for good, for the question about them: a note naming the one that
-/// is the `source` a document was read from ([`fileio::lossy_source`]), empty when none is.
-fn losing_note(source: Option<&(String, Vec<String>)>, files: &[String]) -> String {
-    let lost = source.and_then(|source| files.iter().find_map(|f| Some((f, fileio::source_overwrite_losses(source, f)?))));
-    let Some((file, losses)) = lost else { return String::new() };
+/// What replacing `file`, which a document was read from with these `losses`
+/// ([`fileio::lossy_source`]), loses for good, for the question about replacing files.
+fn losing_note(file: &str, losses: &[String]) -> String {
     crate::i18n::fmt(
         tl!(
             "Opening “{name}” left out what VectorCraft can't read yet ({what}), so replacing it loses that for good. Export to another folder to keep it."
