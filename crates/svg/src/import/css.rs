@@ -1,7 +1,7 @@
 //! The style cascade for the `<text>` pre-pass: `<style>` rules, the `style` attribute and
 //! presentation attributes.
 //!
-//! Selectors: type, `*`, `#id`, any number of `.class`es, `[attr]` / `[attr=value]` and `:not()` of a
+//! Selectors: type, `*`, `#id`, any number of `.class`es, `[attr]` / `[attr=value]`, `:root` and `:not()` of a
 //! list of those, combined by descendant (space) and child (`>`) combinators. Rules with other
 //! selectors (other pseudo-classes, sibling combinators, namespaces) never match, and at-rule blocks (`@media`, `@font-face`…) are
 //! skipped. Precedence: `!important`, then the `style` attribute, then specificity, then source
@@ -12,6 +12,8 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use craft_svg::tree::usvg::roxmltree;
+
+use super::variables;
 
 pub(super) type XNode<'a, 'i> = roxmltree::Node<'a, 'i>;
 
@@ -30,17 +32,21 @@ pub(super) fn parse_decls(s: &str) -> Vec<(String, String, bool)> {
                 Some(v) => (v.trim_end(), true),
                 None => (v, false),
             };
-            Some((k.trim().to_ascii_lowercase(), v.to_string(), important))
+            let k = k.trim();
+            // The names of custom properties are case-sensitive.
+            let k = if k.starts_with("--") { k.to_string() } else { k.to_ascii_lowercase() };
+            Some((k, v.to_string(), important))
         })
+        .filter(|(_, v, _)| variables::is_valid(v))
         .flat_map(|(k, v, important)| match k.as_str() {
-            "font" => font_longhands(&v).into_iter().map(|(k, v)| (k.to_string(), v, important)).collect(),
+            "font" if !variables::has_var(&v) => font_longhands(&v).into_iter().map(|(k, v)| (k.to_string(), v, important)).collect(),
             _ => vec![(k, v, important)],
         })
         .collect()
 }
 
 /// Splits on the `;`s that are outside quoted strings and parentheses (`url(data:…;base64,…)`).
-fn split_decls(s: &str) -> Vec<&str> {
+pub(super) fn split_decls(s: &str) -> Vec<&str> {
     let mut parts = Vec::new();
     let (mut start, mut depth, mut quote, mut escaped) = (0, 0usize, None::<char>, false);
     for (i, c) in s.char_indices() {
@@ -91,6 +97,8 @@ struct Compound {
     id: Option<String>,
     classes: Vec<String>,
     attrs: Vec<(String, Option<String>)>,
+    /// `:root`.
+    root: bool,
     /// The compounds of `:not()`s: the element must match none of them.
     nots: Vec<Compound>,
 }
@@ -101,6 +109,7 @@ impl Compound {
             && self.id.as_deref().is_none_or(|id| n.attribute("id") == Some(id))
             && (self.classes.is_empty() || n.attribute("class").is_some_and(|c| self.classes.iter().all(|k| c.split_whitespace().any(|x| x == k))))
             && self.attrs.iter().all(|(a, v)| n.attribute(a.as_str()).is_some_and(|x| v.as_deref().is_none_or(|v| x == v)))
+            && (!self.root || n.parent_element().is_none())
             && !self.nots.iter().any(|c| c.matches(n))
     }
 
@@ -221,7 +230,12 @@ impl Selector {
                 }
                 ':' => {
                     chars.next();
-                    if nesting >= MAX_NOT_NESTING || !ident(&mut chars)?.eq_ignore_ascii_case("not") || chars.next() != Some('(') {
+                    let class = ident(&mut chars)?;
+                    if class.eq_ignore_ascii_case("root") {
+                        comp.root = true;
+                        continue;
+                    }
+                    if nesting >= MAX_NOT_NESTING || !class.eq_ignore_ascii_case("not") || chars.next() != Some('(') {
                         return None;
                     }
                     let mut depth = 1;
@@ -265,7 +279,7 @@ impl Selector {
         let mut specificity = not_specificity;
         for c in &comps {
             specificity.0 += c.id.is_some() as u32;
-            specificity.1 += (c.classes.len() + c.attrs.len()) as u32;
+            specificity.1 += (c.classes.len() + c.attrs.len()) as u32 + c.root as u32;
             specificity.2 += c.tag.is_some() as u32;
         }
         // Rightmost first, each with its link to the compound on its left.
@@ -273,8 +287,9 @@ impl Selector {
         Some(Self { parts, specificity })
     }
 
+    /// Does it have a `:not()`, or a `:root`, which usvg drops too?
     fn has_not(&self) -> bool {
-        self.parts.iter().any(|(c, _)| !c.nots.is_empty())
+        self.parts.iter().any(|(c, _)| !c.nots.is_empty() || c.root)
     }
 
     fn matches(&self, n: XNode) -> bool {
@@ -393,7 +408,7 @@ fn top_level_commas(list: &str) -> impl Iterator<Item = &str> {
 }
 
 /// `css` without its `/* … */` comments (those inside quoted strings stay).
-fn strip_comments(css: &str) -> String {
+pub(super) fn strip_comments(css: &str) -> String {
     let mut text = String::with_capacity(css.len());
     let mut chars = css.chars().peekable();
     let mut quote = None;
@@ -550,12 +565,12 @@ impl Styles {
         Some(bytes)
     }
 
-    /// Are there rules with a `:not()` (which usvg's style sheets drop)?
+    /// Are there rules with a `:not()` or a `:root` (which usvg's style sheets drop)?
     pub(super) fn has_not_rules(&self) -> bool {
         self.rules.iter().any(|r| r.selector.has_not())
     }
 
-    /// The properties rules with a `:not()` set on `n`, each with its value after the cascade.
+    /// The properties rules with a `:not()` or a `:root` set on `n`, each with its value after the cascade.
     /// Only the rules [`Index::candidates`] gives for `n` are tested, as in [`Styles::matched_bytes`].
     pub(super) fn set_by_not_rules(&self, n: XNode) -> Vec<(String, String)> {
         let declared = self.declared(n);

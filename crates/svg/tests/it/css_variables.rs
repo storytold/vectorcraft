@@ -1,0 +1,185 @@
+//! CSS custom properties and `var()` (#14049). The colors expected are those Chromium and Firefox
+//! draw for the same SVGs.
+
+use vectorcraft_svg::{import_with_report, svg_filters};
+use vectorcraft_testkit::raster::render_artboard;
+
+fn svg(sheet: &str, body: &str) -> String {
+    format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><style>{sheet}</style>{body}</svg>"#)
+}
+
+/// The color in the middle of the SVG with `sheet` and `body`, and the import's warnings.
+fn drawn(sheet: &str, body: &str) -> (&'static str, Vec<String>) {
+    let (doc, warnings) = import_with_report(&svg(sheet, body)).unwrap();
+    let color = match render_artboard(&doc).pixel(20, 20) {
+        [255, 0, 0, _] => "red",
+        [0, 255, 0, _] => "lime",
+        [0, 0, 255, _] => "blue",
+        [0, 0, 0, _] => "black",
+        [255, 255, 255, _] => "nothing",
+        [255, 126..=129, 126..=129, _] => "half red",
+        _ => "another color",
+    };
+    (color, warnings)
+}
+
+const RECT: &str = r#"<rect width="40" height="40""#;
+
+#[test]
+fn a_variable_has_the_value_of_the_nearest_element_that_sets_it() {
+    let cases = [
+        (":root{--c:red}", format!(r#"{RECT} fill="var(--c)"/>"#)),
+        (":ROOT , .none { --c : red }", format!(r#"{RECT} style="fill: VAR( --c )"/>"#)),
+        ("svg{--c:blue}#g{--c:red}", format!(r#"<g id="g"><g>{RECT} fill="var(--c)"/></g></g>"#)),
+        ("rect{--c:red;fill:var(--c)}", format!(r#"<g style="--c:blue">{RECT}/></g>"#)),
+        ("rect{--c:blue}", format!(r#"{RECT} style="--c:red;fill:var(--c)"/>"#)),
+        ("rect{--c:red!important;fill:var(--c)!important}", format!(r#"{RECT} style="--c:blue;fill:blue"/>"#)),
+        // Set in a group before, not in this one.
+        ("", format!(r#"<g style="--c:blue"/><g>{RECT} fill="var(--c, red)"/></g>"#)),
+        // One given by another, by the parent's, in a function, and with a keyword of its own.
+        (":root{--a:var(--b);--b:var(--c);--c:red}", format!(r#"{RECT} fill="var(--a)"/>"#)),
+        ("", format!(r#"<g style="--c:255, 0, 0">{RECT} style="--d:rgb(var(--c));fill:var(--d)"/></g>"#)),
+        ("", format!(r#"<g style="--c:red">{RECT} style="--c:inherit;fill:var(--c,blue)"/></g>"#)),
+        ("", format!(r#"<g style="--c:blue">{RECT} style="--c:initial;fill:var(--c,red)"/></g>"#)),
+        // The fallback, which may have another.
+        ("", format!(r#"{RECT} fill="var(--c, var(--d, rgb(255, 0, 0)))"/>"#)),
+        ("", format!(r#"<g fill="red">{RECT} fill="var(--c, inherit)"/></g>"#)),
+        // Names are case-sensitive.
+        ("", format!(r#"{RECT} style="--C:blue;fill:var(--c,red)"/>"#)),
+        // A declaration that isn't one leaves the one before it.
+        ("", format!(r#"<g fill="blue">{RECT} style="fill:red;fill:var(c)"/></g>"#)),
+        // `currentColor` is the color of the element that is painted.
+        ("", format!(r#"<g color="blue" style="--c:currentColor">{RECT} color="red" fill="var(--c)"/></g>"#)),
+        ("", format!(r#"<g style="--c:red;color:var(--c)">{RECT} fill="currentColor"/></g>"#)),
+        ("<![CDATA[ svg > rect { --c:red; fill:var(--c) } ]]>", format!("{RECT}/>")),
+        ("", format!(r#"<linearGradient id="g" style="--c:red"><stop stop-color="var(--c)"/></linearGradient>{RECT} fill="url(#g)"/>"#)),
+        ("", r#"<path d="M0 20h40" style="--w:30;stroke:var(--s,red);stroke-width:var(--w)"/>"#.to_string()),
+    ];
+    for (sheet, body) in cases {
+        assert_eq!(drawn(sheet, &body), ("red", vec![]), "{sheet} {body}");
+    }
+    assert_eq!(drawn("", &format!(r#"{RECT} fill="red" style="opacity:var(--o,.5)"/>"#)).0, "half red");
+}
+
+/// Such a property is inherited or has its initial value: what it would have without the `var()`
+/// doesn't come back.
+#[test]
+fn a_property_without_a_value_counts_as_not_set() {
+    let cases = [
+        ("", r#"fill="var(--no)""#, "--no"),
+        ("rect{fill:red}", r#"fill="red" style="fill:var(--no)""#, "--no"),
+        ("", r#"style="--a:var(--b);--b:var(--a);fill:var(--a)""#, "--a"),
+        ("", r#"style="--a:initial;fill:var(--a)""#, "--a"),
+        ("", r#"style="--a:lime;fill:var(--a);stroke:red;stroke-width:var(--n)px""#, "--n"),
+    ];
+    for (sheet, rect, named) in cases {
+        let (color, warnings) = drawn(sheet, &format!(r#"<g fill="lime" stroke-width="0">{RECT} {rect}/></g>"#));
+        assert_eq!(color, "lime", "{rect}");
+        assert_eq!(warnings, [format!("CSS variables without a usable value were left out: {named}")], "{rect}");
+    }
+    // A gradient stop doesn't inherit its color.
+    let stop = r#"<linearGradient id="g" stop-color="red"><stop stop-color="red" style="stop-color:var(--no)"/></linearGradient>"#;
+    assert_eq!(drawn("", &format!(r#"{stop}{RECT} fill="url(#g)"/>"#)).0, "black");
+    // An empty value is one, so there is no fallback and nothing to name.
+    let empty = drawn("", &format!(r#"<g fill="lime">{RECT} style="--e: ;fill:var(--e, red)"/></g>"#));
+    assert_eq!(empty, ("lime", vec![]));
+}
+
+/// A property in a cycle has no value. One that refers to it, or lies between two cycles, does.
+#[test]
+fn only_the_variables_of_a_cycle_have_no_value() {
+    for (vars, color) in [
+        ("--a:var(--a, blue)", "red"),
+        ("--b:var(--c);--c:var(--b);--a:var(--b, lime)", "lime"),
+        ("--b:var(--c);--c:var(--b, blue);--a:var(--b);", "red"),
+        ("--b:var(--b);--d:var(--b, lime);--a:var(--d) var(--d2,);--d2: ;", "lime"),
+        ("--a:var(--b);--b:var(--a) var(--c);--c:var(--b)", "red"),
+        ("--x:var(--x);--a:var(--x, lime);--y:var(--a) var(--y)", "lime"),
+    ] {
+        assert_eq!(drawn("", &format!(r#"{RECT} style="{vars};fill:var(--a, red)"/>"#)).0, color, "{vars}");
+    }
+    // The parent's value doesn't come back either.
+    assert_eq!(drawn("", &format!(r#"<g style="--a:blue">{RECT} style="--a:var(--a);fill:var(--a, red)"/></g>"#)).0, "red");
+}
+
+/// usvg stops reading a block at a custom property, and at a function in a `var()`.
+#[test]
+fn the_declarations_beside_a_variable_apply() {
+    assert_eq!(drawn(".a{--c:1px;fill:red}", &format!(r#"{RECT} class="a"/>"#)).0, "red");
+    assert_eq!(drawn("", &format!(r#"{RECT} style="--c:url(a(b));fill:red"/>"#)).0, "red");
+    assert_eq!(drawn("rect{stroke:var(--no, rgb(1, 2, 3));stroke-width:0;fill:red}", &format!("{RECT}/>")).0, "red");
+    assert_eq!(drawn("rect{fill:var(--no);;fill:red;--c:1px;}", &format!("{RECT}/>")).0, "red");
+    // An element that an entity repeats can't be given a `style`: the file still opens.
+    let entity = format!(r#"<!DOCTYPE svg [<!ENTITY r "<path d='M0 0h1v1z'/>">]>{}"#, svg("path{fill:var(--c,red)}", "&r;&r;"));
+    assert_eq!(import_with_report(&entity).unwrap().1, ["CSS variables couldn't be worked out"]);
+    // Text that only looks like either.
+    assert_eq!(drawn(".a--b{fill:red}", &format!(r#"{RECT} class="a--b" style="font-family:'var(--x)'"/>"#)), ("red", vec![]));
+}
+
+/// `:root`, where style sheets set variables, can set other properties, which usvg drops.
+#[test]
+fn a_root_rule_sets_its_other_properties() {
+    assert_eq!(drawn("svg{fill:blue}:root{fill:red}", &format!("{RECT}/>")).0, "red");
+    assert_eq!(drawn(":root{fill:red}", &format!(r#"<svg fill="blue">{RECT}/></svg>"#)).0, "blue", "only the outermost element is the root");
+}
+
+#[test]
+fn type_svg_images_and_filters_have_the_variables_too() {
+    let (doc, warnings) = import_with_report(&svg(
+        ":root{--c:red;--s:30px}",
+        r#"<text y="30" style="fill:var(--c);font-size:var(--s)">HHH<tspan fill="var(--d, blue)">H</tspan></text>"#,
+    ))
+    .unwrap();
+    let mut runs = vec![];
+    doc.walk(|n| {
+        if let vectorcraft_doc::NodeKind::Text(t) = &n.kind {
+            runs.extend(t.runs.iter().map(|r| (r.style.fill.clone(), r.style.size)));
+        }
+    });
+    let solid = |r, g, b| vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb8(r, g, b));
+    assert_eq!(runs, [(solid(255, 0, 0), 30.0), (solid(0, 0, 255), 30.0)]);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    // The size after a shorthand applies.
+    let (doc, _) = import_with_report(&svg("", r#"<text y="30" style="--f:bold 40px sans-serif;font:var(--f);font-size:20px">H</text>"#)).unwrap();
+    let mut sizes = vec![];
+    doc.walk(|n| {
+        if let vectorcraft_doc::NodeKind::Text(t) = &n.kind {
+            sizes.extend(t.runs.iter().map(|r| r.style.size));
+        }
+    });
+    assert_eq!(sizes, [20.0]);
+
+    let image = |rect: &str| {
+        let inner = svg(":root{--c:red}", &format!("{RECT} {rect}/>"));
+        let url: String = inner.bytes().map(|b| format!("%{b:02x}")).collect();
+        drawn("", &format!(r#"<image width="40" height="40" href="data:image/svg+xml,{url}"/>"#))
+    };
+    assert_eq!(image(r#"fill="var(--c)""#), ("red", vec![]));
+    assert_eq!(image(r#"fill="var(--no)""#).1.len(), 1, "named from inside an image");
+
+    let filter = svg(":root{--c:red}", r#"<filter id="f"><feFlood flood-color="var(--c)"/></filter>"#);
+    let (filters, _) = svg_filters(&filter, 10, |_| false).unwrap();
+    assert!(filters[0].1.contains("red") && !filters[0].1.contains("var("), "{filters:?}");
+}
+
+/// What a `<use>` shows would inherit from the `<use>`: named when that would change it.
+#[test]
+fn variables_a_use_would_change_are_named() {
+    let shown = |sheet: &str, symbol: &str, around: &str, u: &str| {
+        let body = format!(r##"<symbol id="s"><rect {symbol} width="40" height="40"/></symbol><g {around}><use href="#s" {u}/></g>"##);
+        drawn(sheet, &body).1
+    };
+    let fill = r#"fill="var(--c, blue)""#;
+    let named = ["CSS variables set on or around a <use> don't change what it shows: --c"];
+    assert_eq!(shown("", fill, "", r#"style="--c:red""#), named);
+    assert_eq!(shown("svg{--c:lime}", fill, r#"style="--c:red""#, ""), named);
+    // Set the same there, set again inside, or not used there.
+    assert!(shown(":root{--c:red}", fill, r#"style="--c:red""#, "").is_empty());
+    assert!(shown("*{--c:red}", fill, "", "").is_empty());
+    assert!(shown("", r#"style="--c:lime;fill:var(--c)""#, "", r#"style="--c:red""#).is_empty());
+    assert!(shown("", r#"fill="blue""#, "", r#"style="--c:red""#).is_empty());
+    // Two `<use>`s: the one with the variable shows something else.
+    let other = r##"<rect id="a" width="1" height="1"/><g style="--c:blue"><use href="#a"/></g>"##;
+    let body = format!(r##"<defs>{RECT} id="b" fill="var(--c, red)"/></defs>{other}<use href="#b"/>"##);
+    assert_eq!(drawn("", &body), ("red", vec![]));
+}

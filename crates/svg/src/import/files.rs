@@ -27,7 +27,7 @@ use usvg::{ImageHrefResolver, ImageKind, roxmltree};
 use vectorcraft_doc::LinkInfo;
 use vectorcraft_doc::links::missing_placeholder;
 
-use super::{Edits, budget, depth, href};
+use super::{Edits, budget, depth, href, variables};
 use crate::{ImportOptions, MAX_ELEMENT_DEPTH, MAX_SVGZ, SvgError};
 
 /// Most nested SVG images an imported SVG may decode (#3564).
@@ -99,6 +99,8 @@ pub(in crate::import) struct Files {
     /// Why an SVG image refused the whole SVG: what usvg would make of it is past [`budget`]'s
     /// limits. The first one.
     refused: Mutex<Option<SvgError>>,
+    /// The warnings about the custom properties of SVG images ([`variables`]).
+    variables: Mutex<Vec<String>>,
 }
 
 /// The hrefs changed to keys, by number: an href's key is [`DATA_URL_KEY`] and its number.
@@ -562,7 +564,7 @@ impl Files {
         self.text.load(Ordering::Relaxed)
     }
 
-    /// The warnings of the SVG images left out.
+    /// The warnings about the SVG images: those left out, and what others couldn't keep.
     pub(in crate::import) fn left_out(&self) -> Vec<String> {
         let mut notes = vec![];
         if self.too_deep.load(Ordering::Relaxed) {
@@ -588,6 +590,9 @@ impl Files {
         }
         if self.too_much_data.load(Ordering::Relaxed) {
             notes.push(format!("images were left out: together their data URLs decode to more than {} MB", MAX_DATA_URL_BYTES >> 20));
+        }
+        if let Ok(warnings) = self.variables.lock() {
+            notes.extend(warnings.iter().cloned());
         }
         notes
     }
@@ -789,6 +794,28 @@ impl Files {
         tree
     }
 
+    /// What was spent before SVG image `xml`, nested up to `left` deep, and what usvg would make of
+    /// it ([`budget::check_spending`]). The selector tests made count from here on. `None` when it
+    /// is past a limit: the image is noted as too deep, or the whole SVG as refused.
+    fn measured(&self, xml: &roxmltree::Document, left: usize) -> Option<(budget::Cost, budget::Cost)> {
+        let spent = self.spent();
+        let (result, tests) = budget::check_spending(xml, budget::Cost::limits().less(spent), left);
+        self.set_spent(spent.add(tests));
+        match result {
+            Ok(cost) => Some((spent, cost)),
+            Err(SvgError::TooDeep(_)) => {
+                self.too_deep.store(true, Ordering::Relaxed);
+                None
+            }
+            Err(e) => {
+                if let Ok(mut refused) = self.refused.lock() {
+                    refused.get_or_insert(e);
+                }
+                None
+            }
+        }
+    }
+
     /// [`Files::svg`]'s image once it is counted.
     fn svg_tree(&self, text: &str, file: Option<Arc<SvgFile>>, opts: &usvg::Options) -> Option<ImageKind> {
         // The SVG holding it is refused already: no more images are read.
@@ -807,18 +834,25 @@ impl Files {
         // it and stay counted when it decodes. An image that is too deep is left out. An image
         // past the other limits causes the whole SVG to be refused. Selector tests count whether
         // or not the image is shown.
-        let spent = self.spent();
-        let (result, tests) = budget::check_spending(&xml, budget::Cost::limits().less(spent), left);
-        self.set_spent(spent.add(tests));
-        let cost = match result {
-            Ok(cost) => cost,
-            Err(SvgError::TooDeep(_)) => return leave_out(&self.too_deep, true),
-            Err(e) => {
-                if let Ok(mut refused) = self.refused.lock() {
-                    refused.get_or_insert(e);
-                }
-                return None;
+        let (spent, cost) = self.measured(&xml, left)?;
+        let resolved = variables::resolve(text, text, &xml);
+        let read = resolved.as_ref().map(|r| super::parse(&r.svg));
+        if let (Some(resolved), Some(read)) = (&resolved, &read)
+            && let Ok(mut warnings) = self.variables.lock()
+        {
+            match read {
+                Ok(_) => warnings.extend(resolved.warnings.iter().cloned()),
+                Err(_) => warnings.push(variables::UNRESOLVED.into()),
             }
+        }
+        let (text, xml, spent, cost) = match (&resolved, read) {
+            (Some(resolved), Some(Ok(read))) => {
+                // The image counts once.
+                self.set_spent(spent);
+                let (spent, cost) = self.measured(&read, left)?;
+                (resolved.svg.as_str(), read, spent, cost)
+            }
+            _ => (text, xml, spent, cost),
         };
         let Some(height) = depth::height(&xml, left) else { return leave_out(&self.too_deep, true) };
         // usvg's parser would overflow on it, as on the SVG holding it (`import`).
