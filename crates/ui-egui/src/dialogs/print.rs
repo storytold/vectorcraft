@@ -166,6 +166,9 @@ struct Open {
     media: Vec<String>,
     /// The unit the lengths show in, as the Units row beside Size last chose it ([`paper_unit`] when it opens).
     unit: Unit,
+    /// The unit the Summary's lengths were last written in (`None`: not written yet). It falls behind `unit` while
+    /// another drawing is active, and the Summary is written again on the return to this one.
+    summary_unit: Option<Unit>,
     /// The printer discovery still running on a background job. The dialog takes its list once it has arrived, so
     /// PDF File stays available while the system's printers are looked up.
     discovery: Option<mpsc::Receiver<Vec<Printer>>>,
@@ -644,6 +647,7 @@ fn start(
     app.print_dialog.open = Some(Open {
         id,
         unit,
+        summary_unit: None,
         mode,
         document,
         preset,
@@ -1151,23 +1155,44 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
         }
         p.set_message(message.map(Into::into));
     });
-    if changed || unit_changed {
-        let inks = pv.as_ref().ok().and_then(|v| v.get("documentInks")).cloned().unwrap_or(Value::Null);
-        let [pages, options, warnings] = summary_texts(pv, &d.settings, has_doc, open.unit);
-        on(dialogs, |p| {
-            p.set_field("__summary.pages", pages.into());
-            p.set_field("__summary.options", options.into());
-            p.set_field("__summary.warnings", warnings.into());
-            p.set_field("__inks", FieldValue::Json(inks));
-            for (key, on) in bitmap_companions(&d.settings) {
-                p.set_field(key, on.into());
-            }
-        });
-    }
+    write_summary(ctx, dialogs, open, pv, &d.settings, has_doc, changed);
     let refreshed_ppd = ppd_changed || shown_ppd != open.ppd_stamp;
     let shown = if shown_linked || open.preview_art.watches_links() || refreshed_ppd { shown } else { Some(current.clone()) };
     finish_dialog(app, ctx, dialogs, open, d, (shown, current, links_changed), discovery_pending);
     true
+}
+
+/// Writes the Summary, the inks and the bitmap companions of the preview `pv` of `settings`, when the preview `changed`
+/// or the Summary's lengths are in another unit than the fields.
+fn write_summary(
+    ctx: &egui::Context,
+    dialogs: &WindowDialogs,
+    open: &mut Open,
+    pv: Result<&Value, &String>,
+    settings: &Value,
+    has_doc: bool,
+    changed: bool,
+) {
+    let unit_changed = open.summary_unit != Some(open.unit);
+    if !changed && !unit_changed {
+        return;
+    }
+    if unit_changed {
+        open.summary_unit = Some(open.unit);
+        // The dialog was drawn before this pass, so the next frame shows the new text.
+        ctx.request_repaint();
+    }
+    let inks = pv.ok().and_then(|v| v.get("documentInks")).cloned().unwrap_or(Value::Null);
+    let [pages, options, warnings] = summary_texts(pv, settings, has_doc, open.unit);
+    on(dialogs, |p| {
+        p.set_field("__summary.pages", pages.into());
+        p.set_field("__summary.options", options.into());
+        p.set_field("__summary.warnings", warnings.into());
+        p.set_field("__inks", FieldValue::Json(inks));
+        for (key, on) in bitmap_companions(settings) {
+            p.set_field(key, on.into());
+        }
+    });
 }
 
 fn finish_dialog(

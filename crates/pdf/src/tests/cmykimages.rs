@@ -826,6 +826,35 @@ fn a_cmyk_image_that_keeps_its_numbers_carries_its_cmyk_profile() {
     assert!(!String::from_utf8_lossy(&bytes).contains("/S/Luminosity"), "no luminosity soft mask");
 }
 
+/// Built-in press `icc` as another version of the app might write it: the same tables in a file
+/// that differs.
+fn by_another_version(icc: &[u8]) -> Vec<u8> {
+    let mut icc = icc.to_vec();
+    // The creator signature, in the header.
+    icc[80] ^= 1;
+    icc
+}
+
+/// An image in the output intent's press is DeviceCMYK in PDF/X-1a and PDF/X-3 with its inks as
+/// they were, whichever version of the app wrote the press's profile. Black must stay K alone.
+#[test]
+fn an_image_in_the_output_intents_press_is_device_cmyk_whichever_version_tagged_it() {
+    let black = [0, 0, 0, 255];
+    let icc = cms::icc_bytes(cms::FOGRA51_CMYK).unwrap();
+    for standard in ["pdfX1a", "pdfX3"] {
+        for icc in [icc.to_vec(), by_another_version(&icc)] {
+            let mut d = image_doc(cmyk_tiff_with(black, 4, 4, &icc), 4, 4);
+            d.color_profiles.cmyk = Some(cms::FOGRA51_CMYK.into());
+            let s = opts(json!({"standard": standard, "output": {"outputIntent": cms::FOGRA51_CMYK}}));
+            let out = export_with_report(&d, &s).unwrap();
+            let images = written(&out.bytes);
+            assert_eq!(images.len(), 1, "{standard}");
+            assert_eq!(images[0].space, "DeviceCMYK", "{standard}");
+            assert_eq!(all_images(&import(&out.bytes).unwrap())[0].cmyk().unwrap().data, flat(black, 16), "{standard}");
+        }
+    }
+}
+
 /// With Preserve Numbers to a CMYK destination, a CMYK image that carries a CMYK profile other than
 /// the destination's is converted from that profile to the destination, masked or not, and is not
 /// tagged with the profile its old numbers were in. An untagged image and one that carries the
@@ -873,7 +902,8 @@ fn preserve_numbers_converts_a_cmyk_image_that_carries_another_profile() {
         assert_eq!(inks.len(), 16, "{profiles}");
         assert!(inks.as_chunks::<4>().0.iter().all(|p| close(p, &want, 3)), "{profiles}, masked: {inks:?} vs {want:?}");
         // Untagged, or in the destination's profile: the numbers as they were.
-        for blob in [ImageBlob::cmyk_tiff(&Inks::new(4, 4, flat(ink, 16)).unwrap()).unwrap(), cmyk_tiff_with(ink, 4, 4, &dest)] {
+        let untagged = ImageBlob::cmyk_tiff(&Inks::new(4, 4, flat(ink, 16)).unwrap()).unwrap();
+        for blob in [untagged, cmyk_tiff_with(ink, 4, 4, &dest), cmyk_tiff_with(ink, 4, 4, &by_another_version(&dest))] {
             let (_, inks, _) = export(&image_doc(blob, 4, 4), profiles);
             assert_eq!(inks, flat(ink, 16), "{profiles}");
         }
@@ -2026,6 +2056,35 @@ fn dithered_and_perceptual_gradients_of_cmyk_stops_are_written_as_cmyk_images() 
     let w = written(&export_with_report(&d, &opts(json!({"output": {"conversion": "destination", "destination": SRGB}}))).unwrap().bytes);
     assert_eq!(w.len(), 1, "{w:?}");
     assert_ne!(w[0].space, "DeviceCMYK", "converted to RGB");
+}
+
+/// The image of a dithered or contour gradient between two spot inks shows them printed over each
+/// other, as the canvas draws it; with a process color at one end the two mix evenly.
+#[test]
+fn an_image_of_a_gradient_between_two_spot_inks_prints_them_over_each_other() {
+    let colors = [("Warm", Color::rgb(1.0, 0.3, 0.0)), ("Ink", Color::BLACK)];
+    let halfway = |kind: GradientKind, spot: bool| {
+        let stops = colors.iter().zip([0.0, 1.0]).map(|((name, c), at)| GradientStop { swatch: Some((*name).into()), ..GradientStop::new(at, *c) });
+        let mut d = gradient_doc(ColorMode::Rgb, Gradient { dither: kind == GradientKind::Linear, ..Gradient::new(kind, stops.collect()) });
+        d.raster_effects_ppi = 144.0;
+        for (name, color) in colors {
+            d.swatches.push(Swatch { name: name.into(), paint: Paint::solid(color), global: true, spot: spot || name == "Warm" });
+        }
+        let back = import(&export_with_report(&d, &opts(json!({}))).unwrap().bytes).unwrap();
+        let image = craft_image_codecs::decode(&all_images(&back)[0].bytes).unwrap();
+        let (w, h) = (image.width() as usize, image.height() as usize);
+        assert_eq!((w, h), (200, 200), "{kind:?}");
+        // Halfway across, or halfway from the edge to the contour's 12 points.
+        let x = if kind == GradientKind::Contour { 12 } else { w / 2 };
+        image.to_rgba8()[(h / 2 * w + x) * 4..][..3].to_vec()
+    };
+    for kind in [GradientKind::Linear, GradientKind::Contour] {
+        // Half of each ink lets half of the red through, 0.65 × 0.5 of the green and 0.5 × 0.5 of
+        // the blue.
+        let (over, even) = (halfway(kind, true), halfway(kind, false));
+        assert!(close(&over, &[128, 83, 64], 8), "{kind:?} between spot inks: {over:?}");
+        assert!(close(&even, &[128, 38, 0], 8), "{kind:?} to a process color: {even:?}");
+    }
 }
 
 /// The colors between two stops mixed around the hue wheel are not mixes of the stops' inks: a
