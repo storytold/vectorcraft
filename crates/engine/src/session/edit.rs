@@ -588,6 +588,9 @@ impl Session {
             }
             it.delivered_swatch_edits.extend_from_slice(&edits);
         }
+        if let Some(st) = self.document_mut(document) {
+            edits.iter().for_each(|edit| st.follow_swatch_edit(edit));
+        }
         let history = !matches!(delivery, Delivery::Commit);
         for edit in edits {
             self.swatch_renames.push(crate::swatch_state::SwatchChange { document, edit, history });

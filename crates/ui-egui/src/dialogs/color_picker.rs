@@ -246,7 +246,8 @@ impl Open {
 }
 
 /// Forward committed swatch changes before either dialog consumes a picker answer. Only the
-/// link changes: the captured color still decides whether the user changed the opening color.
+/// link changes: the captured color still decides whether the user changed the opening color. The
+/// Swatches panel's selection follows the renames and deletions too.
 pub(crate) fn follow_swatch_renames(app: &mut VectorcraftApp) {
     let (changes, lost) = app.session.take_swatch_notifications();
     if lost {
@@ -259,9 +260,11 @@ pub(crate) fn follow_swatch_renames(app: &mut VectorcraftApp) {
             }
         }
         super::gradient_stop::forget_swatch_pick(app);
+        crate::panels::swatches::forget_selected_swatches(app);
     }
     for change in changes {
         let uid = change.document;
+        crate::panels::swatches::follow_swatch_edit(app, uid, &change.edit);
         for open in &mut app.color_dialogs.pickers {
             if matches!(&open.target, Target::Fill { document: Some(document), .. } | Target::Stroke { document: Some(document), .. } if *document == uid)
                 && let Unchanged::Paint(Paint::Solid { swatch: Some(name), .. }) = &mut open.unchanged

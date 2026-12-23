@@ -5719,7 +5719,7 @@ through `$`:
   `getByName(name)`; all but `brushes` have `removeAll()`. `swatches.add()` and `spots.add()` run `swatch.new`,
   `swatchGroups.add()` runs `swatch.newGroup`, `symbols.add(sourceArt, registrationPoint?)` runs `symbol.new` with
   `keepArt: true` (the default point is `SymbolRegistrationPoint.SYMBOLCENTERPOINT`), and `symbolItems.add(symbol)`
-  runs `symbol.place`. `swatches.getSelected()` throws that it is not available yet. A `Swatch` (https://ai-scripting.docsforadobe.dev/jsobjref/Swatch/)
+  runs `symbol.place`. `swatches.getSelected()` gives an array of the `Swatch` objects selected in the Swatches panel. A `Swatch` (https://ai-scripting.docsforadobe.dev/jsobjref/Swatch/)
   has `name` and `color` (`swatch.edit`) and `remove()` (`swatch.delete`); the `color` of a spot swatch or of Registration reads as a
   `SpotColor` with its `spot` and a `tint` of 100, and a tint of a spot as that `spot` at its `tint`. A `Spot` (https://ai-scripting.docsforadobe.dev/jsobjref/Spot/) has
   `name`, `color`, `colorType`, `spotKind`, `getInternalColor()` and `remove()`. A `SwatchGroup`
@@ -5738,7 +5738,12 @@ through `$`:
   VectorCraft's own rules: `swatches` lists None, Registration, the other ungrouped swatches and then each color
   group's, and `swatchGroups` lists the color groups. `swatches.add()` saves the current fill (a color, gradient or
   pattern) or black when the fill is None, and `spots.add()` the current fill, converted to the document's color
-  space unless it is Lab, or black when it is not a solid color. None and Registration cannot change or be removed,
+  space unless it is Lab, or black when it is not a solid color. `swatches.getSelected()` reads the panel's selection as
+  it was when the script started, the swatches of a selected color group included, in the order `swatches` lists them.
+  A selected swatch the script renames is still listed, and one it deletes is not, also after `app.undo()` brings it
+  back. The swatch the panel only lights for the current paint is not selected. The array is empty when nothing is
+  selected, for a document that was not the active one when the script started, and in a run without a window.
+  None and Registration cannot change or be removed,
   and `removeAll()` keeps them; the Default Graphic Style cannot be renamed or removed, and
   `graphicStyles.removeAll()` keeps it. A color group takes solid
   colors only; `SwatchGroup.remove()` deletes the group with its swatches, and its `removeAll()` deletes the swatches

@@ -55,7 +55,7 @@ fn swatches_are_live_and_keep_reserved_entries() {
         &mut s,
         "var w = app.activeDocument.swatches; vc.log(w.length); vc.log(w.typename); vc.log(w.parent.typename);\
          vc.log(w[0].name); vc.log(w[1].name); vc.log(w[1].typename); vc.log(w[w.length] === undefined);\
-         vc.log(w.getByName('Black').color.typename); try { w.getSelected(); } catch (e) { vc.log(e.message); }",
+         vc.log(w.getByName('Black').color.typename);",
     );
     assert_eq!(
         out,
@@ -67,8 +67,7 @@ fn swatches_are_live_and_keep_reserved_entries() {
             json!("[Registration]"),
             json!("Swatch"),
             json!(true),
-            json!("RGBColor"),
-            json!("Swatches.getSelected is not available yet")
+            json!("RGBColor")
         ]
     );
     let out = log(
@@ -90,6 +89,46 @@ fn swatches_are_live_and_keep_reserved_entries() {
     let steps = undo_steps(&s);
     log(&mut s, "app.activeDocument.swatches.removeAll();");
     assert_eq!(undo_steps(&s), steps, "a removeAll with nothing to remove records no step");
+}
+
+/// Logs the names `getSelected()` gives, joined, with each call of `list()`.
+const LIST_SELECTED: &str = "var w = app.activeDocument.swatches;\
+    function list() { vc.log(w.getSelected().map(function (s) { return s.name; }).join('|')); }";
+
+fn select_swatches(s: &mut Session, names: &[&str]) {
+    s.active_mut().unwrap().selected_swatches = names.iter().map(|n| n.to_string()).collect();
+}
+
+#[test]
+fn get_selected_gives_the_selected_swatches_in_panel_order() {
+    let (mut s, _) = doc();
+    let empty = "var e = app.activeDocument.swatches.getSelected(); vc.log(e instanceof Array); vc.log(e.length);";
+    assert_eq!(log(&mut s, empty), vec![json!(true), json!(0)], "a run without a window has no selection");
+    // The set holds the names in alphabetical order; one is no swatch's.
+    select_swatches(&mut s, &["Bright Red", "Black", "White", "[None]", "No Such Swatch"]);
+    let steps = undo_steps(&s);
+    let out = log(&mut s, &format!("{LIST_SELECTED} list(); vc.log(w.getSelected()[1].typename);"));
+    assert_eq!(out, vec![json!("[None]|White|Black|Bright Red"), json!("Swatch")]);
+    assert_eq!(undo_steps(&s), steps, "reading the selection is no step");
+}
+
+#[test]
+fn get_selected_follows_what_the_script_does_to_the_swatches() {
+    let (mut s, _) = doc();
+    select_swatches(&mut s, &["White", "Black"]);
+    let out = log(
+        &mut s,
+        &format!(
+            "{LIST_SELECTED} w.getSelected()[0].name = 'Paper'; list(); app.undo(); list();\
+             w.getByName('White').remove(); list(); app.undo(); vc.log(w.getByName('White').name); list();\
+             w.getByName('Black').remove(); vc.run('swatch.new', {{name: 'Black', color: '#ff0000'}}); list();"
+        ),
+    );
+    assert_eq!(
+        out,
+        vec![json!("Paper|Black"), json!("White|Black"), json!("Black"), json!("White"), json!("Black"), json!("")],
+        "a rename keeps a swatch selected; a deletion ends it, also when Undo or a new swatch brings the name back"
+    );
 }
 
 #[test]
