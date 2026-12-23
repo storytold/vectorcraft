@@ -382,6 +382,13 @@ enum Held {
     Exact,
 }
 
+/// The guides of a selection in line, without their labels, and those where its art meets other art.
+fn with_touch(mut lined_up: Vec<Overlay>, met: Vec<Overlay>) -> Vec<Overlay> {
+    lined_up.retain(|o| !matches!(o, Overlay::Label { .. }));
+    lined_up.extend(met);
+    lined_up
+}
+
 /// Do Smart Guides snap moved art tangent to other paths? Snap to Tangent and Snap Moved Objects
 /// Tangent to Paths are both on.
 fn moves_touch(cx: &ToolContext) -> bool {
@@ -439,11 +446,12 @@ impl MoveSnap {
     /// The moved art and how it lands on other art: by its nearest anchor or edge when it was grabbed
     /// inside and Snap Moved Objects by Nearest Point is on, and tangent when Snap Moved Objects Tangent
     /// to Paths is on ([`moves_touch`]) and the point it was grabbed by is not `held` exactly. None when
-    /// neither applies, and with Snap to Pixel, which puts moves on whole pixels instead.
+    /// neither applies, with guide objects in the art hidden since the move began, and with Snap to
+    /// Pixel, which puts moves on whole pixels instead.
     fn landing_art(&self, cx: &ToolContext, held: Held) -> Option<(&MovedArt, Landing)> {
         let landing = Landing { nearest: self.grip == Grip::Point && cx.snap_moved_nearest, tangent: moves_touch(cx) && held != Held::Exact };
         let applies = (landing.nearest || landing.tangent) && !cx.snaps_to_pixel(PixelOp::Moving);
-        self.moved.as_ref().filter(|_| applies).map(|art| (art, landing))
+        self.moved.as_ref().filter(|art| applies && art.is_shown(cx)).map(|art| (art, landing))
     }
 
     /// The move by `d` of the selection grabbed at `start`, put in line by the point it is held by, its
@@ -513,7 +521,9 @@ impl MoveSnap {
     /// guides, given where [`Self::line_up`] puts it (the move, its guides, the axes in line and what
     /// the held point sits on). The nearer of the two wins, and lining up does when they are as near,
     /// but a point of an edge held somewhere along a path gives way to the art landing tangent: which
-    /// point of the edge was pressed means less than an anchor does. When lining up puts one axis in
+    /// point of the edge was pressed means less than an anchor does. When lining up puts both axes in
+    /// line where the art is tangent to other art, it goes there however near another place is: two
+    /// circles side by side end up level with each other. When lining up puts one axis in
     /// line, the art also slides along the other until it meets other art. None when the move stays
     /// where it lined up.
     fn land_art(
@@ -527,6 +537,13 @@ impl MoveSnap {
     ) -> Option<(Vec2, Vec<Overlay>)> {
         let ((art, landing), t, b) = (self.landing_art(cx, held)?, targets?, self.edges?);
         let mut search = Search::new(cx.snap_tol(), landing);
+        if landing.tangent
+            && held == Held::Free
+            && axes == [true; 2]
+            && let Some(met) = t.moved_art_touching(art, to, &mut search)
+        {
+            return Some((to, with_touch(guides.to_vec(), met)));
+        }
         let lined_up = axes.contains(&true) && (held, self.grip) != (Held::Path, Grip::Edge);
         let reach = search.reach(lined_up.then(|| (to - d).hypot()));
         if let Some((way, ov)) = t.snap_moved_art(art, d, b + d, reach, rulers, &mut search) {
@@ -541,10 +558,8 @@ impl MoveSnap {
         let landed = to + way;
         // The guides reach to where the selection ends up, unless it would line up elsewhere from there.
         let (again, ov, ..) = self.line_up(cx, targets, rulers, start, landed);
-        let mut ov = if (again - landed).hypot() <= 1e-9 { ov } else { guides.to_vec() };
-        ov.retain(|o| !matches!(o, Overlay::Label { .. }));
-        ov.extend(met);
-        Some((landed, ov))
+        let ov = if (again - landed).hypot() <= 1e-9 { ov } else { guides.to_vec() };
+        Some((landed, with_touch(ov, met)))
     }
 
     /// The move (`copy`: the copy) by `d` of the selection grabbed at `start`, snapped, and its

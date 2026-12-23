@@ -1452,6 +1452,22 @@ fn a_moved_circle_lines_up_or_touches_whichever_is_nearer() {
     }
 }
 
+/// Snap Moved Objects Tangent to Paths: where lining up on both axes also makes the outlines touch, the
+/// circle goes there, though it is farther than the nearest touch.
+#[test]
+fn a_moved_circle_lines_up_beside_what_it_touches() {
+    // An equal circle: 1.8 pt apart and 1 pt off level.
+    let (beside, id) = doc_with_circles(&[(150.0, 150.0, 50.0), (400.0, 300.0, 50.0)]);
+    // A level path 1.5 pt below, and an upright one off by itself 2 pt to the side of the center.
+    let (alone, _) = doc_with_circles(&TWO_CIRCLES[..1]);
+    let on_level = with_lines(alone, &[((300.0, 400.0), (500.0, 400.0)), ((361.0, 900.0), (361.0, 950.0))]);
+    for (d, by, want) in [(&beside, (148.2, 151.0), (150.0, 150.0)), (&on_level, (209.0, 198.5), (211.0, 200.0))] {
+        let (m, label) = circle_moved(d, id, (130.0, 160.0), by, Mods::default(), |_| {});
+        assert!((m - Vec2::from(want)).hypot() < 1e-6, "{m:?} for {want:?}");
+        assert_eq!(label.as_deref(), Some("tangent"), "for {want:?}");
+    }
+}
+
 /// Snap Moved Objects Tangent to Paths: the grabbed point stays on an anchor or a crossing it comes
 /// near. A grabbed anchor also stays on a path nearer than the touch, and a point of the edge does not.
 #[test]

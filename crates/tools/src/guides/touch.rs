@@ -411,6 +411,8 @@ impl Targets {
         let guide = GUIDE * search.tolerance();
         let measured = tracks(art, near, d, reach, search.pass(WORK)).into_iter().map(|track| {
             let touches = match line {
+                // Along the straight segment itself, the art touches it throughout or not at all.
+                Some(u) if matches!(track.kind, Pairing::Straight(angle) if Vec2::from_angle(angle).cross(u).abs() < APART) => vec![],
                 Some(u) => track.zeros(|t| t.way.cross(u)),
                 None => track.shortest(),
             };
@@ -519,6 +521,8 @@ mod tests {
         assert!((way.x + 3.0).abs() < 0.05 && way.y == 0.0, "{way:?}");
         assert_eq!(places, 1);
         assert!(touch(&circle(83.0, 60.0, 50.0), &circle(0.0, 0.0, 50.0), Some(Vec2::new(1.0, 0.0)), 2.5).0.is_none());
+        // On a level segment, 2 pt from its end, it touches wherever it goes.
+        assert!(touch(&circle(98.0, 20.0, 20.0), &[line((0.0, 0.0), (100.0, 0.0))], Some(Vec2::new(1.0, 0.0)), 4.0).0.is_none());
     }
 
     /// A circle near two others goes to where it touches both, from outside or inside, rather than to

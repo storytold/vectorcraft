@@ -15434,9 +15434,11 @@ lands on:
   this off: whichever of the two is nearer happens, measured to where the art meets the other art before it slides
   along it or goes to a crossing or a midpoint there, and it lines up when both are as near. Lined up on one axis alone,
   it also slides along the other onto the other art. With Shift it slides along the drag's own line until they meet,
-  unless it lines up sooner. An Alt copy also lands on the original. With `false` it lines up as described and its art
-  does not land. A selection grabbed by an anchor or by its edge lands that point, with this on or off. The contents of
-  an envelope and, while the guides are hidden, guide objects do not count as anchors or edges of the selection. The
+  unless it lines up sooner. An Alt copy also lands on the original. With `false` it lines up as described and its
+  anchors and edges do not land; its outline still lands tangent with `snapMovedTangent` on. A selection grabbed by an
+  anchor or by its edge lands that point, with this on or off, unless `snapMovedTangent` lands the outline instead. The
+  contents of an envelope and, while the guides are hidden, guide objects do not count as anchors or edges of the
+  selection. When guides hide during a drag of a selection that holds guide objects, the rest of that drag only lines up. The
   search is limited, so in very dense art the selection may land on the nearest contact found by then, not the nearest
   of all. With View › Snap to Grid on (unless Prioritize Snap Targets Over Grid is on), or with Snap to Pixel on and its
   `moving` option on, the move snaps to the grid or to whole pixels instead. A value other than `true` or `false` (a
@@ -15449,10 +15451,12 @@ lands on:
   touch shows a line along the tangent and the label "tangent". Going back with `snapToLastLocation` comes first. A
   grabbed point that comes near an anchor, corner or center, or that lands where paths or ruler guides cross or in the
   middle of a segment, stays there. When the bounds or a ruler guide line up as near or nearer, the selection lines up;
-  in line on one axis alone, it also slides along the other until it touches. A grabbed anchor that lands elsewhere on
+  in line on one axis alone, it also slides along the other until it touches. Where lining up on both axes also makes it
+  touch, as with two circles side by side, it goes there even when another touch is nearer. A grabbed anchor that lands elsewhere on
   a path stays there when that is as near or nearer; a point of the edge does not. With `snapMovedNearest` on, an anchor
   of the selection landing on an anchor comes before touching, and its other landings come after. With Shift the
-  selection slides along the drag's own line until it touches in one place. An Alt copy also lands tangent to the
+  selection slides along the drag's own line until it touches in one place; sliding along a straight segment it touches
+  already, it only lines up. An Alt copy also lands tangent to the
   original. Straight edges against straight segments, images, type and the contents of an envelope do not count. The
   search is limited, as for `snapMovedNearest`. With `false` the outline does not land tangent. With View › Snap to Grid
   or Snap to Pixel the move snaps as described for `snapMovedNearest`. A value other than `true` or `false` (a boolean or

@@ -14,7 +14,8 @@ use crate::drawn::shown_selection;
 /// with a point or with a segment's bounds. A pointer move makes at most eight passes: points with
 /// points, outlines with outlines, points with segments and segments with points, for landing anywhere
 /// ([`Targets::snap_moved_art`]) and then along the axis that lining up leaves free
-/// ([`Targets::snap_moved_art_along`]).
+/// ([`Targets::snap_moved_art_along`]). One in line on both axes makes a pass of outlines with outlines
+/// where it lined up ([`Targets::moved_art_touching`]) instead of those along an axis.
 pub(super) const WORK: usize = 200_000;
 
 /// What measuring from a point to a segment costs of [`WORK`].
@@ -37,6 +38,8 @@ pub(crate) struct MovedArt {
     outline: Outline,
     /// The box round the points and segments; None without any.
     bounds: Option<Rect>,
+    /// Whether guide objects are among the art.
+    guides: bool,
 }
 
 impl MovedArt {
@@ -56,6 +59,12 @@ impl MovedArt {
         art.index()
     }
 
+    /// Does `cx` show all of this art? Not when it holds guide objects that were hidden since the move
+    /// began.
+    pub(crate) fn is_shown(&self, cx: &ToolContext) -> bool {
+        cx.guides_visible || !self.guides
+    }
+
     /// Sort the points for searching, and measure the box round everything.
     fn index(mut self) -> Self {
         self.points.sort_by(|a, b| a.0.x.total_cmp(&b.0.x));
@@ -69,6 +78,7 @@ impl MovedArt {
         if n.is_container() {
             return;
         }
+        self.guides |= n.is_guide();
         let left = BUDGET.saturating_sub(self.points.len());
         if let NodeKind::Path { path, .. } = &n.kind {
             self.points.extend(path.anchors().map(|(_, _, a)| (a.p, Kind::Anchor)).filter(|(p, _)| p.is_finite()).take(left));
@@ -367,6 +377,13 @@ impl Targets {
         Some((way, ov))
     }
 
+    /// The guides where the outline of `art`, carried by `d`, is tangent to these targets already
+    /// ([`Self::touch_moved`]). None when it is not.
+    pub(crate) fn moved_art_touching(&self, art: &MovedArt, d: Vec2, search: &mut Search) -> Option<Vec<Overlay>> {
+        let near = Nearby::of(self, art.bounds? + d, TIE)?;
+        self.touch_moved(&art.outline, &near.segments, d, None, TIE, search).map(|(_, guides)| guides)
+    }
+
     /// [`Self::snap_moved_art`] for a move kept to a line along the unit direction `u`, such as one Shift
     /// keeps to its own: the art slides at most `reach` along it until one of its anchors or corners
     /// meets an anchor or corner, else until its outline is tangent to a path, else until an anchor or
@@ -475,7 +492,10 @@ mod tests {
         s.add(id);
         let shown = MovedArt::of(&cx(&d, &s, &p), false);
         assert_eq!((shown.points.len(), shown.segments.len()), (16, 12), "the guide object too");
-        let art = MovedArt::of(&ToolContext { guides_visible: false, ..cx(&d, &s, &p) }, false);
+        let without_guides = ToolContext { guides_visible: false, ..cx(&d, &s, &p) };
+        assert!(shown.is_shown(&cx(&d, &s, &p)) && !shown.is_shown(&without_guides), "the guide object hidden since");
+        let art = MovedArt::of(&without_guides, false);
+        assert!(art.is_shown(&without_guides));
         let mut points: Vec<_> = art.points.iter().map(|(p, k)| (p.x, p.y, k.label())).collect();
         points.sort_by(|a, b| a.partial_cmp(b).unwrap());
         let (a, c) = ("anchor", "corner");
@@ -554,7 +574,7 @@ mod tests {
 
     fn art((points, segments): (Points, Segments)) -> MovedArt {
         let outline = Outline::of(&segments);
-        MovedArt { points, segments, outline, bounds: None }.index()
+        MovedArt { points, segments, outline, ..MovedArt::default() }.index()
     }
 
     fn targets((mut points, segments): (Points, Segments)) -> Targets {
