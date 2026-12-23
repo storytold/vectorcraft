@@ -1126,8 +1126,9 @@ answering, ends only once the system answers.
 - **What can't be chosen.** A folder, a link, a device, and VectorCraft's own data: its settings folder, its plug-in
   store, and the recovery copies in its default recovery folder and in the one Preferences names, also under another
   name of the same file. Copies left in a folder that Preferences named before are ordinary files. A file is refused
-  when the system can't tell which file was opened or can't look into those folders, and in a session with automation
-  read roots when it is outside them. The row says why, and the files chosen before stay.
+  when the system can't tell which file was opened, which folders those are or whether the file has other names. One
+  with other names is also refused when those folders can't be searched for them in full. In a session with automation
+  read roots, a file outside them is refused. The row says why, and the files chosen before stay.
 - The file is opened when it is chosen, for reading only. A file that takes its place on disk afterward is not read. A
   file that is changed in place is read as it is during the run, up to the size it had when it was chosen.
 - The web build has no chosen files: the row says so, and a run is given `[]`. Exporters, importers, generators, tools,

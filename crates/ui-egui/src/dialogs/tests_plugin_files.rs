@@ -129,7 +129,8 @@ fn a_chosen_file_is_read_by_the_run_ok_starts() {
     panel.app().run("select.none", json!({})).unwrap();
     panel.app().run("plugin.run", json!({"id": id})).unwrap();
     assert_eq!(steps(&panel), before + 1, "a run nobody chose files for is given none");
-    panel.app().run(plugin::APPLY_LAST, json!({})).unwrap();
+    let answer = panel.app().run(plugin::APPLY_LAST, json!({})).unwrap();
+    assert_eq!(answer, Value::Null, "it opened the dialog and ran nothing");
     panel.frame();
     assert_eq!(kind(&panel.app()).as_deref(), Some(plugin::KIND), "Apply Last Filter asks for the files again");
     assert_eq!(shown(&panel), json!([]));
