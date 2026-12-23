@@ -5041,7 +5041,8 @@ through `$`:
   `clipped`, `pageItems`, `groupItems`, `compoundPathItems` and `pathItems`, and a `CompoundPathItem`
   (https://ai-scripting.docsforadobe.dev/jsobjref/CompoundPathItem/) has `pathItems`. `groupItems`
   (https://ai-scripting.docsforadobe.dev/jsobjref/GroupItems/) and `compoundPathItems` have `length`, `[i]`,
-  `index(key)`, `getByName(name)`, `add()` and `removeAll()`. `groupItems.add()` runs `object.newGroup`.
+  `index(key)`, `getByName(name)`, `add()` and `removeAll()`. `groupItems.add()` runs `object.newGroup`,
+  and `groupItems.createFromFile(imageFile)` runs `file.place` with `link` false and `parent`, and returns the new group.
   `clipped` runs `layer.clippingMask.toggle`. `artboards` (https://ai-scripting.docsforadobe.dev/jsobjref/Artboards/)
   has `length`, `[i]`, `index(key)`, `getByName(name)`, `add(artboardRect)` (runs `artboard.new` and returns
   the new artboard), `insert(artboardRect, index)` (runs `artboard.new`, then `artboard.reorder` when `index` is not
@@ -5081,7 +5082,14 @@ through `$`:
   layer's or group's contents, or of the current layer's for the document's collection, and `compoundPathItems.add()`
   makes an empty compound path in the same place
   (https://ai-scripting.docsforadobe.dev/jsobjref/CompoundPathItems/). In a Shaper group, `groupItems.add()`,
-  `compoundPathItems.add()` and `clipped = true` throw and change nothing. A path that `move` or `duplicate` puts into a
+  `compoundPathItems.add()` and `clipped = true` throw and change nothing.
+  `groupItems.createFromFile(imageFile)` takes a `File` and embeds its vector art as one group in the same place as
+  `groupItems.add()`. The art keeps the size and position `file.place` gives it by default: its own size, centered on
+  the first artboard (a CAD drawing is laid out on that artboard), with the first page of a multi-page file, clipped
+  to the page. The group is named after the file, the swatches, symbols, patterns and brushes the art uses join the
+  document, and warnings go to the Script Console. The selection, the current layer and isolation mode stay as they are.
+  The file, at most 256 MiB, must be one the script may read. A missing file, an image, a text file, a file without art, a hidden
+  or locked layer or group, and a group that `file.place` refuses as `parent` (see Place) throw and change nothing. A path that `move` or `duplicate` puts into a
   compound path becomes one of its paths and gives up its own paint, as Make Compound Path leaves its paths. The
   compound path becomes pixel-aligned when the path was, or when the compound path it leaves was. A path moved
   into an already pixel-aligned compound path is snapped to the pixel grid. An empty
@@ -5106,9 +5114,9 @@ through `$`:
   the list. Reading an index past the last artboard gives `undefined` from `artboards[i]` and throws `Not found` from
   `artboards.index(i)`. `layers.index(n)` and `artboards.index(n)` on a collection whose document or layer is stale
   throw its stale error for any number, a negative or fractional one included, before `Not found`. A layer that was deleted throws `Stale layer`, and an artboard that was deleted throws
-  `Stale artboard`. `Layer.blendingMode`, `artworkKnockout` and `sliced` and `GroupItems.createFromFile` throw an
-  error that says they are not available yet. `GroupItems.createFromFile` on a collection whose document, layer or
-  group was deleted throws `Stale page item` or `Stale document` first.
+  `Stale artboard`. `Layer.blendingMode`, `artworkKnockout` and `sliced` throw an
+  error that says they are not available yet. `groupItems.createFromFile` on a collection whose document, layer or
+  group was deleted throws `Stale page item` or `Stale document` before it looks at the file.
 - A document also has `showPerspectiveGrid()`, `hidePerspectiveGrid()`, `getPerspectiveActivePlane()`,
   `setActivePlane(gridPlane)` and `selectPerspectivePreset(gridType, presetName)`
   (https://ai-scripting.docsforadobe.dev/jsobjref/Document/), and `app` has `getPresetSettings(preset)` and
@@ -16292,6 +16300,11 @@ art's bounds); with `link: false` it is placed as one clipped group. An EPS file
 too, showing the art `link: false` places (clipped to its bounding box, or its art's bounds with `crop: "bounding"`);
 with `link: false` or from `dataBase64` it is one group. `at` centres it, `rect` fits it, `replace`
 swaps the selected object (keeping its place and transform), `template` puts it on a new template layer.
+`parent`, a shown, unlocked layer or group, puts the art on top of that layer's or group's contents in every drawing
+mode. A Shaper group, a Live Paint group, a compound shape, an Image Trace object, a dimension, a flare, an Objects on
+Path group and a plug-in's generated art are refused as `parent`, and so are a group inside one of them or inside a
+graph, `parent` with `replace` or `template`, and an image that would go first in an ordinary group named
+`Image Trace`, which would make the group a tracing.
 When placed editable art names a font family it does not define as a composite font, and the document defines a
 composite font of that name, the placed type names its font another way so it does not take that composite font's look.
 When an installed font has the name, the type takes another spelling of it that still names the installed font, without its

@@ -23,6 +23,10 @@
 //! - A layer's `color` is an `RGBColor` object with values from 0 to 255.
 //! - `CompoundPathItems.add()` makes an empty compound path. The first path a script moves into it
 //!   gives it its paint, as Make Compound Path takes the paint of a path it joins.
+//! - `groupItems.createFromFile()` places the file as `file.place` does by default without a link: at its
+//!   own size, centered on the first artboard (a CAD drawing: laid out on it), and a multi-page file
+//!   by its first page. The group goes on top of the layer's or group's contents, and the document's on
+//!   top of the current layer. An image file or a text file is refused.
 //! - `artboards.add` and `artboards.insert` stop at [`super::MAX_ARTBOARDS`] artboards in a
 //!   document, the limit `Documents.add` uses. Two artboards may have the same name.
 //! - A layer's or artboard's `name` takes a number or a boolean as `String()` writes it.
@@ -1031,6 +1035,37 @@ fn compounds_add(h: &Host, a: &[Data]) -> Answer {
     container_add(h, a, Kind::Compound)
 }
 
+/// The error of a file that `groupItems.createFromFile` reads but that places no group of art: an
+/// image, or text.
+pub const NOT_VECTOR_ART: &str = "The file is not vector art";
+
+/// `groupItems.createFromFile(imageFile)`: the vector art in the file, embedded with `file.place`, as
+/// a group on top of the layer's or group's contents (the document's: the current layer's), whatever
+/// is isolated. The script must be allowed to read the file, and its size limit is a placed image's
+/// ([`super::images::image_path`]). A file that gives no group of art is refused
+/// ([`NOT_VECTOR_ART`]). The selection, the current layer and the paint for new art stay as they are,
+/// and an error leaves the document unchanged. → the new group.
+fn groups_create_from_file(h: &Host, a: &[Data]) -> Answer {
+    let (doc, c) = art_scope(h, arg(a, 0), Kind::Group.class())?;
+    let parent = with_doc(h, doc, |_, st| c.or_else(|| st.current_layer()).or_else(|| st.doc.default_layer()));
+    let parent = parent.ok_or_else(|| HostError::Error("the document has no layer".into()))?;
+    let path = super::images::image_path(h, arg(a, 1), "imageFile")?;
+    let params = json!({"path": path, "link": false, "parent": parent.0});
+    let (group, result) = super::paths::keeping_paint(h, || {
+        on_doc(h, doc.uid, true, |h| {
+            let (result, placed) = super::save_open::exactly(h, || command_value(h, "file.place", &params))?;
+            // An image clipped by its own clipping path is a group too, and its result names the image.
+            let group = placed["ids"][0]
+                .as_u64()
+                .map(NodeId)
+                .filter(|id| placed.get("image").is_none() && with_doc(h, doc, |_, st| st.doc.node(*id).and_then(typename) == Some("GroupItem")));
+            Ok((group.ok_or_else(|| HostError::Error(NOT_VECTOR_ART.into()))?, result))
+        })
+    })?;
+    super::save_open::command_warnings(h, "createFromFile", &result);
+    with_doc(h, doc, |_, st| Ok(item_ref(h, st, group)))
+}
+
 // ---- The art collections of a document, a layer, a group and a compound path ----
 
 /// The collection of `kind` the object `this` holds: a document's (`Document`), a layer's
@@ -1727,20 +1762,17 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
         class(
             "GroupItems",
             None,
-            {
-                let mut m = named(vec![
-                    ("typename", get(l, groups_typename), typed("string")),
-                    ("length", get(l, groups_length), typed("number")),
-                    ("parent", get(l, groups_parent), typed("*")),
-                    ("index", method(l, groups_index), returns("GroupItem", &[("itemKey", "*")])),
-                    ("getByName", method(l, groups_by_name), returns("GroupItem", &[("name", "string")])),
-                    ("add", method(l, groups_add), returns("GroupItem", &[])),
-                    ("removeAll", method(l, groups_remove_all), returns("undefined", &[])),
-                    ("toString", method(l, groups_to_string), returns("string", &[])),
-                ]);
-                m.push(later(l, "GroupItems", "createFromFile"));
-                m
-            },
+            named(vec![
+                ("typename", get(l, groups_typename), typed("string")),
+                ("length", get(l, groups_length), typed("number")),
+                ("parent", get(l, groups_parent), typed("*")),
+                ("index", method(l, groups_index), returns("GroupItem", &[("itemKey", "*")])),
+                ("getByName", method(l, groups_by_name), returns("GroupItem", &[("name", "string")])),
+                ("add", method(l, groups_add), returns("GroupItem", &[])),
+                ("createFromFile", method(l, groups_create_from_file), returns("GroupItem", &[("imageFile", "File")])),
+                ("removeAll", method(l, groups_remove_all), returns("undefined", &[])),
+                ("toString", method(l, groups_to_string), returns("string", &[])),
+            ]),
             Some(super::function(l, groups_at)),
         ),
         class(

@@ -189,6 +189,255 @@ fn placed_file_refuses_bad_values_without_changing_the_document() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// An SVG of two filled rectangles whose art spans 40 × 20 pt.
+const TWO_RECTS: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"><rect width="10" height="20" fill="#0000ff"/><rect x="30" width="10" height="20" fill="#ff0000"/></svg>"##;
+
+/// The id a command's result gives under `id`.
+fn made(s: &mut Session, id: &str, params: Value) -> NodeId {
+    NodeId(s.execute(id, &params).unwrap()["id"].as_u64().unwrap())
+}
+
+fn rect(s: &mut Session, x: f64) -> NodeId {
+    made(s, "shape.rectangle", json!({"x": x, "y": 10, "width": 20, "height": 20}))
+}
+
+/// The children of `id`, bottom first, each with its name.
+fn children(s: &Session, id: NodeId) -> Vec<(NodeId, Option<String>)> {
+    let doc = &s.active().unwrap().doc;
+    doc.node(id).unwrap().children().unwrap().iter().map(|n| (n.id, n.name.clone())).collect()
+}
+
+/// `createFromFile` on the document's, a layer's and a group's `groupItems` puts a group of the file's
+/// art on top of the current layer, of that layer and of that group, in one undo step for the run,
+/// with the selection and the current layer kept.
+#[test]
+fn create_from_file_places_a_vector_file_on_top_of_the_collections_container() {
+    let base = folder("group-from-file");
+    let svg = base.join("main/art.svg");
+    std::fs::write(&svg, TWO_RECTS).unwrap();
+    let mut s = session();
+    let back = s.active().unwrap().doc.layers[0].id;
+    let inner = rect(&mut s, 10.0);
+    s.execute("select.set", &json!({"ids": [inner.0]})).unwrap();
+    let holder = made(&mut s, "object.group", json!({}));
+    let above_holder = rect(&mut s, 40.0);
+    let front = made(&mut s, "layer.new", json!({}));
+    let chosen = rect(&mut s, 70.0);
+    s.execute("select.set", &json!({"ids": [chosen.0]})).unwrap();
+    assert_eq!(s.active().unwrap().active_layer, Some(front));
+    let before = undo_steps(&s);
+    let out = log(
+        &mut s,
+        &base,
+        &format!(
+            "var d = app.activeDocument, f = new File('{}'), l = d.layers[1], g = l.groupItems[0];\
+             var made = [d.groupItems.createFromFile(f), l.groupItems.createFromFile(f), g.groupItems.createFromFile(f)];\
+             for (var i = 0; i < made.length; i++) vc.log([made[i].typename, made[i].name, made[i].pathItems.length, made[i].parent.typename]);\
+             vc.log(l.groupItems.length);",
+            js_path(&svg)
+        ),
+    );
+    let row = |parent: &str| json!(["GroupItem", "art.svg", 2, parent]);
+    assert_eq!(out, vec![row("Layer"), row("Layer"), row("GroupItem"), json!(2)]);
+    let art = Some("art.svg".to_string());
+    for (container, first) in [(front, vec![chosen]), (back, vec![holder, above_holder]), (holder, vec![inner])] {
+        let kids = children(&s, container);
+        assert_eq!(kids[..kids.len() - 1].iter().map(|(id, _)| *id).collect::<Vec<_>>(), first, "{container:?}");
+        let (top, name) = kids.last().unwrap();
+        assert_eq!(*name, art, "{container:?}");
+        // Centered on the 400 × 300 pt artboard at the file's own size.
+        let b = s.active().unwrap().doc.node(*top).unwrap().geometric_bounds().unwrap();
+        assert!((b.x0 - 180.0).abs() < 1e-6 && (b.y0 - 140.0).abs() < 1e-6, "{b:?}");
+        assert!((b.width() - 40.0).abs() < 1e-6 && (b.height() - 20.0).abs() < 1e-6, "{b:?}");
+    }
+    let st = s.active().unwrap();
+    assert_eq!(st.selection.objects, vec![chosen]);
+    assert_eq!(st.active_layer, Some(front));
+    assert_eq!(undo_steps(&s), before + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(children(&s, front).len(), 1);
+    assert_eq!(children(&s, back).len(), 2);
+    assert_eq!(children(&s, holder).len(), 1);
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// A native document's first artboard comes in clipped to it, with the swatch and the symbol its art
+/// uses, as File › Place embeds one.
+#[test]
+fn create_from_file_takes_the_first_artboard_with_its_swatches_and_symbols() {
+    let base = folder("group-from-native");
+    let mut src = Session::new();
+    src.execute("file.new", &json!({"width": 100, "height": 50, "artboards": 2})).unwrap();
+    src.execute("swatch.new", &json!({"name": "Brand", "color": "#ff0000", "global": true})).unwrap();
+    rect(&mut src, 10.0);
+    src.execute("paint.setFill", &json!({"swatch": "Brand"})).unwrap();
+    rect(&mut src, 40.0);
+    src.execute("symbol.new", &json!({"name": "Star"})).unwrap();
+    let second = src.active().unwrap().doc.artboards[1].rect;
+    rect(&mut src, second.x0 + 5.0);
+    let native = src.execute("document.serialize", &json!({"format": "vectorcraft"})).unwrap();
+    let file = base.join("main/two.vectorcraft");
+    std::fs::write(&file, vectorcraft_format::base64_decode(native["dataBase64"].as_str().unwrap()).unwrap()).unwrap();
+    let mut s = session();
+    let out = log(
+        &mut s,
+        &base,
+        &format!("var g = app.activeDocument.groupItems.createFromFile(new File('{}')); vc.log([g.typename, g.clipped]);", js_path(&file)),
+    );
+    assert_eq!(out, vec![json!(["GroupItem", true])]);
+    let st = s.active().unwrap();
+    let group = st.doc.layers[0].children().unwrap().last().unwrap();
+    // The clipping path, then the first artboard's two objects.
+    assert_eq!(group.children().unwrap().len(), 3);
+    let frame = group.children().unwrap()[0].geometric_bounds().unwrap();
+    assert!((frame.width() - 100.0).abs() < 1e-6 && (frame.height() - 50.0).abs() < 1e-6, "{frame:?}");
+    assert!(st.doc.swatch("Brand").is_some());
+    assert!(st.doc.symbols.iter().any(|x| x.name == "Star"));
+    assert_eq!(undo_steps(&s), 1);
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn create_from_file_refuses_a_file_without_vector_art_and_leaves_the_document_unchanged() {
+    let base = folder("group-refused");
+    let main = base.join("main");
+    std::fs::write(main.join("a.png"), gray_png(4, 4)).unwrap();
+    std::fs::write(main.join("notes.txt"), "hello").unwrap();
+    std::fs::write(main.join("empty.svg"), r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"/>"#).unwrap();
+    std::fs::write(base.join("outside/b.svg"), TWO_RECTS).unwrap();
+    let mut s = session();
+    let keep = rect(&mut s, 10.0);
+    s.execute("select.set", &json!({"ids": [keep.0]})).unwrap();
+    let (doc, steps) = (s.active().unwrap().doc.clone(), undo_steps(&s));
+    let file = |p: PathBuf| format!("new File('{}')", js_path(&p));
+    let cases = [
+        ("'a.svg'".to_string(), "imageFile must be a File"),
+        (String::new(), "imageFile must be a File"),
+        (file(main.join("none.svg")), "does not exist"),
+        (file(base.join("outside/b.svg")), "Script file access denied"),
+        (file(main.join("a.png")), "The file is not vector art"),
+        (file(main.join("notes.txt")), "The file is not vector art"),
+        (file(main.join("empty.svg")), "has no art to place"),
+    ];
+    for (value, message) in cases {
+        let text = format!("try {{ app.activeDocument.groupItems.createFromFile({value}); vc.log('made'); }} catch (e) {{ vc.log(e.message); }}");
+        let out = log(&mut s, &base, &text);
+        assert_eq!(out.len(), 1, "{value}: {out:?}");
+        assert!(out[0].as_str().unwrap().contains(message), "{value}: {out:?}");
+        let st = s.active().unwrap();
+        assert!(st.doc == doc, "{value}: the document changed");
+        assert_eq!(st.selection.objects, vec![keep], "{value}");
+        assert_eq!(undo_steps(&s), steps, "{value}");
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// A group on a locked artboard takes no group, as with `groupItems.add()`.
+#[test]
+fn create_from_file_refuses_a_group_on_a_locked_artboard() {
+    let base = folder("group-locked-artboard");
+    let svg = base.join("main/art.svg");
+    std::fs::write(&svg, TWO_RECTS).unwrap();
+    let mut s = session();
+    let inner = rect(&mut s, 10.0);
+    s.execute("select.set", &json!({"ids": [inner.0]})).unwrap();
+    s.execute("object.group", &json!({})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    s.execute("artboard.setProps", &json!({"index": 0, "locked": true})).unwrap();
+    let doc = s.active().unwrap().doc.clone();
+    let out = log(
+        &mut s,
+        &base,
+        &format!(
+            "var g = app.activeDocument.groupItems[0].groupItems;\
+             try {{ g.createFromFile(new File('{}')); vc.log('made'); }} catch (e) {{ vc.log(e.message); }}",
+            js_path(&svg)
+        ),
+    );
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert!(out[0].as_str().unwrap().contains("the layer or group is hidden or locked"), "{out:?}");
+    assert!(s.active().unwrap().doc == doc, "the document changed");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// A locked layer and a Live Paint group take no group, and the document stays as it was.
+#[test]
+fn create_from_file_refuses_a_container_that_takes_no_groups() {
+    let base = folder("group-container");
+    let svg = base.join("main/art.svg");
+    std::fs::write(&svg, TWO_RECTS).unwrap();
+    let mut s = session();
+    let back = s.active().unwrap().doc.layers[0].id;
+    let line = made(&mut s, "shape.line", json!({"x1": 0, "y1": 0, "x2": 100, "y2": 0}));
+    s.execute("livePaint.make", &json!({"ids": [line.0]})).unwrap();
+    let locked = made(&mut s, "layer.new", json!({}));
+    s.execute("layer.setProps", &json!({"id": locked.0, "locked": true})).unwrap();
+    s.execute("layer.setCurrent", &json!({"id": back.0})).unwrap();
+    let (doc, steps) = (s.active().unwrap().doc.clone(), undo_steps(&s));
+    for (collection, message) in [
+        ("d.layers[0].groupItems", "the layer or group is hidden or locked"),
+        ("d.layers[1].groupItems[0].groupItems", "a Live Paint group, which takes paths only"),
+    ] {
+        let out = log(
+            &mut s,
+            &base,
+            &format!(
+                "var d = app.activeDocument; try {{ {collection}.createFromFile(new File('{}')); vc.log('made'); }} catch (e) {{ vc.log(e.message); }}",
+                js_path(&svg)
+            ),
+        );
+        assert_eq!(out.len(), 1, "{collection}: {out:?}");
+        assert!(out[0].as_str().unwrap().contains(message), "{collection}: {out:?}");
+        assert!(s.active().unwrap().doc == doc, "{collection}: the document changed");
+        assert_eq!(undo_steps(&s), steps, "{collection}");
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// While an Objects on Path group is isolated, the art a script places on a layer does not join the
+/// group's path, the group stays isolated, and the run's commands give the same document again. A
+/// script can catch the error of a file that is refused.
+#[test]
+fn create_from_file_places_on_the_layer_while_a_group_is_isolated() {
+    let base = folder("group-isolated");
+    let (svg, png) = (base.join("main/art.svg"), base.join("main/a.png"));
+    std::fs::write(&svg, TWO_RECTS).unwrap();
+    std::fs::write(&png, gray_png(4, 4)).unwrap();
+    let setup = || {
+        let mut s = session();
+        let path = made(&mut s, "shape.ellipse", json!({"x": 10, "y": 10, "width": 100, "height": 60}));
+        let (a, b) = (rect(&mut s, 20.0), rect(&mut s, 50.0));
+        let on_path = made(&mut s, "object.objectsOnPath.attach", json!({"path": path.0, "ids": [a.0, b.0]}));
+        s.execute("object.isolate", &json!({"id": on_path.0})).unwrap();
+        (s, on_path)
+    };
+    let (mut s, on_path) = setup();
+    let layer = s.active().unwrap().doc.layers[0].id;
+    let members = s.active().unwrap().doc.node(on_path).unwrap().clone();
+    let refused = format!(
+        "try {{ app.activeDocument.groupItems.createFromFile(new File('{}')); vc.log('made'); }} catch (e) {{ vc.log(e.message); }}",
+        js_path(&png)
+    );
+    assert_eq!(log(&mut s, &base, &refused), vec![json!("The file is not vector art")]);
+    let start = s.journal.len();
+    log(&mut s, &base, &format!("app.activeDocument.groupItems.createFromFile(new File('{}'));", js_path(&svg)));
+    let st = s.active().unwrap();
+    assert_eq!(st.isolation, Some(on_path));
+    assert!(*st.doc.node(on_path).unwrap() == members, "the isolated group changed");
+    let (group, name) = children(&s, layer).pop().unwrap();
+    assert_eq!(name.as_deref(), Some("art.svg"));
+    let b = st.doc.node(group).unwrap().geometric_bounds().unwrap();
+    assert!((b.x0 - 180.0).abs() < 1e-6 && (b.y0 - 140.0).abs() < 1e-6, "{b:?}");
+    assert!((b.width() - 40.0).abs() < 1e-6 && (b.height() - 20.0).abs() < 1e-6, "{b:?}");
+    let (mut replay, _) = setup();
+    for (id, params) in s.journal.since(start) {
+        replay.replay(id, params).unwrap();
+    }
+    assert_eq!(format!("{:?}", replay.active().unwrap().doc.layers), format!("{:?}", st.doc.layers));
+    assert_eq!(replay.active().unwrap().isolation, st.isolation);
+    let _ = std::fs::remove_dir_all(base);
+}
+
 #[test]
 fn a_plain_object_shaped_like_a_file_is_not_one() {
     let base = folder("forged");

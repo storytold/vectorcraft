@@ -173,7 +173,7 @@ const INSIDE: &[(&str, &str)] = &[
          rasterItems rasterItems= symbolItems symbolItems= textFrames",
     ),
     ("GroupItems.", "prototype"),
-    ("GroupItems.prototype.", "add constructor createFromFile createFromFile= getByName index length parent removeAll toString typename"),
+    ("GroupItems.prototype.", "add constructor createFromFile getByName index length parent removeAll toString typename"),
     ("CompoundPathItem.", "prototype"),
     ("CompoundPathItem.prototype.", "constructor pathItems"),
     ("CompoundPathItems.", "prototype"),
