@@ -38,6 +38,7 @@ pub mod pathtype;
 pub mod pen;
 pub mod pie;
 pub mod place;
+pub mod plugin_tool;
 pub mod printtiling;
 pub mod quickpen;
 pub mod repeat_grid;
@@ -496,6 +497,7 @@ pub fn create(id: &str) -> Box<dyn Tool> {
             .or_else(|| objects_on_path::create(other))
             .or_else(|| touchtype::create(other))
             .or_else(|| addons::create(other))
+            .or_else(|| plugin_tool::create(other))
             .unwrap_or_else(|| Box::new(NoopTool(tool_info(other).map(|t| t.id).unwrap_or("selection")))),
     }
 }
