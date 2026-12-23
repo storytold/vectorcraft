@@ -321,13 +321,13 @@ impl Cost {
 
 /// What a `<use>` shows: nothing, the element it refers to with all it holds, or only that
 /// element (a `<use>` whose own reference leads back to the `<use>` showing it).
-enum Shows<'a, 'i> {
+pub(super) enum Shows<'a, 'i> {
     Nothing,
     All(XNode<'a, 'i>),
     Bare(XNode<'a, 'i>),
 }
 
-struct Measure<'a, 'i> {
+pub(super) struct Measure<'a, 'i> {
     /// The first element of each id.
     ids: HashMap<&'a str, XNode<'a, 'i>>,
     sheet: simplecss::StyleSheet<'a>,
@@ -337,7 +337,7 @@ struct Measure<'a, 'i> {
     /// The selector tests the import's own cascade made ([`Measure::cascade`]).
     cascade_tests: Cell<u64>,
     /// The import's own style cascade of the same style sheets.
-    cascade: css::Styles,
+    pub(super) cascade: css::Styles,
     /// The elements that hold a `<use>` of themselves.
     holds_use_of_itself: HashSet<roxmltree::NodeId>,
     /// The `<use>`s of each element, by the element.
@@ -350,7 +350,7 @@ struct Measure<'a, 'i> {
 }
 
 impl<'a, 'i> Measure<'a, 'i> {
-    fn new(xml: &'a roxmltree::Document<'i>) -> Self {
+    pub(super) fn new(xml: &'a roxmltree::Document<'i>) -> Self {
         #[cfg(test)]
         USVG_TESTS.set((0, 0));
         let mut ids = HashMap::new();
@@ -391,7 +391,7 @@ impl<'a, 'i> Measure<'a, 'i> {
     }
 
     /// The element `<use>` `u` refers to, as usvg resolves it.
-    fn target(&self, u: XNode<'a, 'i>) -> Option<XNode<'a, 'i>> {
+    pub(super) fn target(&self, u: XNode<'a, 'i>) -> Option<XNode<'a, 'i>> {
         let link = u
             .attributes()
             .find(|a| a.name() == "href" && a.namespace().is_none())
@@ -401,7 +401,7 @@ impl<'a, 'i> Measure<'a, 'i> {
     }
 
     /// What `<use>` `u` shows: see the module docs.
-    fn shows(&self, u: XNode<'a, 'i>) -> Shows<'a, 'i> {
+    pub(super) fn shows(&self, u: XNode<'a, 'i>) -> Shows<'a, 'i> {
         let Some(link) = self.target(u) else { return Shows::Nothing };
         if link == u || svg_name(link).is_none() {
             return Shows::Nothing;

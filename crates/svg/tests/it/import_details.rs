@@ -1096,7 +1096,20 @@ fn html_content_left_out_is_reported() {
         (label.clone(), 1),
         (format!("<g>{label}</g>{label}"), 2),
         // What Figma writes for the gradients SVG doesn't have.
-        (div("background:conic-gradient(red, blue)"), 1),
+        (div("background:conic-gradient(red, blue);height:100%;width:100%"), 1),
+        (div("height:9px;background:0 0 / cover url(a.png)"), 1),
+        (div("box-shadow:0 4px 8px rgba(0,0,0,.4)"), 1),
+        (div("border:1px solid rgb(255 0 0)"), 1),
+        (foreign("", r#"<progress xmlns="http://www.w3.org/1999/xhtml" value="1" max="2"/>"#), 1),
+        (
+            foreign(
+                r#"requiredExtensions="http://www.w3.org/1998/Math/MathML""#,
+                r#"<math xmlns="http://www.w3.org/1998/Math/MathML"><mi>x</mi></math>"#,
+            ),
+            1,
+        ),
+        // Browsers no longer read `requiredFeatures`; usvg does, and leaves the group out.
+        (format!(r#"<g requiredFeatures="http://www.w3.org/TR/SVG11/feature#Extensibility">{label}</g>"#), 1),
         (foreign("", r#"<img xmlns="http://www.w3.org/1999/xhtml" src="a.png"/>"#), 1),
         // In a used symbol, once.
         (format!(r##"<symbol id="s">{label}</symbol><use href="#s"/><use href="#s" y="50"/>"##), 1),
@@ -1105,7 +1118,21 @@ fn html_content_left_out_is_reported() {
         (format!("<switch>{}<g/></switch>", foreign(r#"requiredExtensions="http://www.w3.org/1999/xhtml""#, LABEL)), 1),
         (format!(r#"<switch>{label}<text x="20" y="50" visibility="hidden">Label</text></switch>"#), 1),
         (format!(r#"<switch>{label}<g display="none"><text x="20" y="50">Label</text></g></switch>"#), 1),
-        // The other art leads back to the switch.
+        // Other art that usvg leaves out, or that draws nothing.
+        (format!(r#"<switch>{label}<text x="20" y="50" requiredFeatures="http://www.w3.org/TR/SVG11/feature#Font">Label</text></switch>"#), 1),
+        (format!(r#"<switch>{label}<text x="20" y="50"><tspan display="none">Label</tspan></text></switch>"#), 1),
+        (
+            format!(
+                r#"<switch>{label}<g><rect width="0" height="10"/><rect width="9" height="9" fill="none"/><path/><image width="9" height="9"/></g></switch>"#
+            ),
+            1,
+        ),
+        // Its own `visibility` shows it where the `<use>` that shows the group hides the rest.
+        (format!(r##"<defs><g id="d"><g visibility="visible">{label}</g></g></defs><use href="#d" visibility="hidden"/>"##), 1),
+        // usvg leaves out a `<use>` of a group that holds a `<use>` of it.
+        (format!(r##"<defs><g id="d"><rect width="9" height="9"/><use href="#u"/></g></defs><switch>{label}<use id="u" href="#d"/></switch>"##), 1),
+        // The other art leads back to the switch, or to the group around it.
+        (format!(r##"<g id="around"><rect width="9" height="9"/><switch>{label}<use href="#around"/></switch></g>"##), 1),
         (format!(r##"<switch id="loop">{label}<use href="#loop"/></switch>"##), 1),
         // Import draws the group, not the text a browser without `<foreignObject>` never gets to.
         (format!(r#"<switch><g>{label}</g><text x="20" y="50">Label</text></switch>"#), 1),
@@ -1132,12 +1159,20 @@ fn html_content_with_other_art_or_nothing_to_show_is_not_reported() {
         // Empty.
         foreign("", ""),
         html(" \n <span> </span><!-- none --><style>p { color: red }</style>"),
-        html(r#"<p style="background: none; border: 0">&#160;</p>"#),
+        html(
+            r#"<p style="background: none; border: 0">&#160;</p><p style="background: red"/><p style="height: 9px; background: 0"/>
+            <p style="border: 1px solid transparent"/><p style="border: solid 0 red"/><p style="border: 1px solid rgba(0, 0, 0, 0)"/>"#,
+        ),
+        html(r#"<dialog>Label</dialog><input type="hidden"/>"#),
+        // Not HTML without its namespace.
+        foreign("", "<div>Label</div>"),
         // Hidden.
         format!(r#"<g display="none">{label}</g>"#),
         format!("<style>.off {{ display: none }}</style>{}", foreign(r#"class="off""#, LABEL)),
         format!(r#"<g visibility="hidden">{label}</g>"#),
         foreign(r#"opacity="0""#, LABEL),
+        format!(r##"<defs><g id="d">{label}</g></defs><use href="#d" visibility="hidden"/>"##),
+        format!(r##"<symbol id="s" opacity="0">{label}</symbol><use href="#s"/>"##),
         html(r#"<p style="display: none">Label</p><p style="visibility: hidden">Label</p>"#),
         format!(r#"<foreignObject width="0" height="40">{LABEL}</foreignObject><foreignObject>{LABEL}</foreignObject>"#),
         // Not drawn.
