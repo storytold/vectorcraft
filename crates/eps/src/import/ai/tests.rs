@@ -10695,10 +10695,10 @@ fn opacity_masks_that_move_with_the_outline_keep_the_effect_live() {
     }
 }
 
-#[test]
-fn a_moved_masked_object_is_held_to_the_widths_of_its_drawn_stroke() {
-    // GUARDS: the differences were counted against all that the object paints, and widths unlike the
-    // look's differ over about 5% of that.
+/// Art styles and an object with style `Bent`: a yellow square with an opacity mask that hides none
+/// of it and a 2 pt blue stroke with one centered width array, which Transform moves 20 pt to the
+/// right. In its drawn look, the stroke reaches `half` points to each side of the outline.
+pub(super) fn moved_tapered(half: f64) -> (String, String) {
     let tapered = width_profile_style(&[(0.0, 1.0), (1.0, 0.99)]).replace(" 4 w ", " 2 w ");
     let stroke = tapered.split_once("/StrokeStyle").and_then(|(_, rest)| rest.split_once("; /Dict ;")).expect("the stroke's entries").0;
     let unpainted = " : 0 1 0 0 0 Xy\n0 0 Xd\n/Def ;\n (StrokeStyle) ,\n";
@@ -10706,14 +10706,20 @@ fn a_moved_masked_object_is_held_to_the_widths_of_its_drawn_stroke() {
     assert!(styles.contains(unpainted));
     let styles = styles.replace(unpainted, stroke);
     let object = format!("{BLUE}0 0 m\n0 100 L\n100 100 L\n100 0 L\nf\n{}", mask_of([-100.0, -100.0, 400.0, 300.0]));
-    // A yellow square with a blue stroke that reaches `half` to each side of its outline.
-    let look = |half: f64| {
-        let (outer, inner) = (rect_path(20.0 - half, -half, 120.0 + half, 100.0 + half), rect_path(20.0 + half, half, 120.0 - half, 100.0 - half));
-        format!("{BLUE}{outer}f\n0 0 1 0 1 1 0 Xa\n{inner}f\n")
-    };
-    let n = read_bent("the look's widths", &styles, &bent(&look(1.0), &object), Some("distort.transform"));
+    let (outer, inner) = (rect_path(20.0 - half, -half, 120.0 + half, 100.0 + half), rect_path(20.0 + half, half, 120.0 - half, 100.0 - half));
+    let look = format!("{BLUE}{outer}f\n0 0 1 0 1 1 0 Xa\n{inner}f\n");
+    (styles, bent(&look, &object))
+}
+
+#[test]
+fn a_moved_masked_object_is_held_to_the_widths_of_its_drawn_stroke() {
+    // GUARDS: the differences were counted against all that the object paints, and widths unlike the
+    // look's differ over about 5% of that.
+    let (styles, object) = moved_tapered(1.0);
+    let n = read_bent("the look's widths", &styles, &object, Some("distort.transform"));
     assert!(n.appearance.stroke().is_some_and(|s| s.profile.is_some()) && n.extras().mask.is_some(), "{n:#?}");
-    read_bent("a thinner stroke", &styles, &bent(&look(0.7), &object), None);
+    let (styles, object) = moved_tapered(0.7);
+    read_bent("a thinner stroke", &styles, &object, None);
 }
 
 #[test]
@@ -10730,6 +10736,13 @@ fn members_with_effects_of_their_own_keep_the_groups_effect_live_where_both_draw
     assert_eq!(members[0].appearance.effects[0].params["moveH"].as_f64(), Some(5.0), "{n:#?}");
     // A look without the member's own move.
     read_bent("the group's alone", &styles, &bent_group(&rect(40.0), &member), None);
+    // In an Art brush's art the look stays, which the brush can bend; it bends no art with effects.
+    let object = bent_group(&rect(45.0), &member);
+    let brush = format!("%AI8_BeginBrushPattern\n(Ribbon art)\n0 A\n{object}%AI8_EndBrushPattern\n{}", plugin_object(ART_BRUSH, "Ribbon", RIBBON));
+    let r = read_ok(&format!("{styles}{brush}{}", layer(&object)));
+    let lib = vectorcraft_brush::library(&r.doc);
+    let vectorcraft_brush::BrushKind::Art(ribbon) = brush_named(&lib, "Ribbon") else { panic!("art") };
+    assert!(brush::art_bends(&ribbon.art), "{:#?}", ribbon.art);
 }
 
 #[test]

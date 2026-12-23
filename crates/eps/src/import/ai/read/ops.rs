@@ -910,9 +910,11 @@ impl<'a> Reader<'a> {
         };
         // A stroke whose widths are one centered array, on an object other than type whose look draws
         // something: the look is checked below. The look stays without a check on anything but a path
-        // or a compound path, in a brush's art, and once no check is left.
+        // or a compound path, in a brush's art, and once no check is left of those the object takes.
         let centered = self.styles.get(&style).is_some_and(|st| centered_with_look(object, look, st));
-        let unchecked = centered && !can_check_widths(object, self.in_brush_art, self.dash_checks);
+        let moving = self.styles.get(&style).is_some_and(|st| st.moves_outline() && !moves_plainly(object, paints_gradient(st)));
+        let checks = if moving { self.move_checks } else { self.dash_checks };
+        let unchecked = centered && !can_check_widths(object, self.in_brush_art, checks);
         let appearance = self.styles.get(&style).filter(|st| !unchecked && !(sampled && follows_pen(st))).and_then(|st| {
             styled(
                 object,
@@ -950,12 +952,13 @@ impl<'a> Reader<'a> {
         // comparison is fine enough to show its widths ([`varied_stroke`]). An object whose effect
         // moves an opacity mask, gradients, patterns or other effects along with its outline is
         // compared too, its dashes and centered widths included, within checks of its own
-        // ([`crate::import::ai::MAX_MOVE_CHECKS`]).
+        // ([`crate::import::ai::MAX_MOVE_CHECKS`]). In a brush's art it keeps its drawn look, which
+        // the brush may bend: it bends no art with a mask or effects ([`super::super::brush::art_bends`]).
         let appearance = match appearance {
             Some(ap) if aligns_dashes(&ap) && slot_of(object.name.as_deref()).is_some() => None,
             Some(ap) if moves_more(object, &ap) => {
                 let varied = if centered { varied_stroke(object, &ap) } else { None };
-                let alike = self.move_checks > 0 && varied.is_some() == centered && {
+                let alike = !self.in_brush_art && self.move_checks > 0 && varied.is_some() == centered && {
                     let layer = self.doc.alloc_id();
                     let shared = crate::import::ai::envelope::Shared { patterns: &self.doc.patterns, images: &self.doc.images };
                     let (live, plain) = to_compare(object, &ap, look, (&self.hidden_ids, &self.kept_type), hidden);

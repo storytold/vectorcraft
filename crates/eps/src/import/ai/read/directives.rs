@@ -1432,23 +1432,25 @@ mod tests {
     /// the import's one count of checks.
     #[test]
     fn moved_objects_in_symbol_definitions_spend_the_imports_checks() {
-        use crate::import::ai::tests::{moved_masked, moved_style};
-        // Whether symbol `One` holds a live Transform when it is read with `checks` left, and what
-        // is left after it.
-        let read = |checks: usize| {
+        use crate::import::ai::tests::{moved_masked, moved_style, moved_tapered};
+        // Whether symbol `One` holds a live Transform when `object`, in `styles`, is read in it with
+        // `checks` left and none for dashes and centered widths, and what is left after it.
+        let read_in = |(styles, object): (String, String), checks: usize| {
             let mut reader = Reader::new(b"");
-            let styles = moved_style().replace("%AI9_BeginArtStyles\n", "").replace("%AI9_EndArtStyles\n", "");
+            let styles = styles.replace("%AI9_BeginArtStyles\n", "").replace("%AI9_EndArtStyles\n", "");
             reader.styles = crate::import::ai::style::art_styles(styles.as_bytes());
-            reader.move_checks = checks;
-            reader.define_symbol(symbol_section("One", &moved_masked()).as_bytes());
+            (reader.move_checks, reader.dash_checks) = (checks, 0);
+            reader.define_symbol(symbol_section("One", &object).as_bytes());
             let mut live = false;
             for s in &reader.doc.symbols {
                 s.art.walk(&mut |n| live |= n.appearance.effects.iter().any(|e| e.id == "distort.transform"));
             }
             (live, reader.move_checks)
         };
+        let read = |checks: usize| read_in((moved_style(), moved_masked()), checks);
         assert_eq!(read(3), (true, 1), "one check for the group and one for its masked member");
         assert_eq!(read(1), (false, 0), "with too few left, it keeps its look");
+        assert_eq!(read_in(moved_tapered(1.0), 2), (true, 1), "one check for a masked path, its centered widths included");
     }
 
     /// Envelopes in symbols' definitions are checked within the import's one count of checks.
