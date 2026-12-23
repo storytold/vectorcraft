@@ -11030,6 +11030,16 @@ With `strokesToOutlines` off, compositing ignores an outline failure when the ob
 parent is not a knockout group, or when an enclosing group or layer has 0% opacity and its own parent is not
 a knockout group. Failures inside a group or layer at 0% opacity directly inside a knockout group are
 reported. The rule is the same when only an object inside a group is selected.
+Blends, envelopes, repeats and symbol instances share one limit on the objects they make. When a blend, envelope or
+repeat that shows does not fit in it, the command fails without changes: "Flatten Transparency: the blends, envelopes
+and repeats make too many objects". The symbol art in the opacity masks of a placed file counts too. In EPS, PDF and
+print output that flattens transparency, only the masks of objects in the exported area count. Where the placed file
+or a group around it has an effect that does more than change colors or move the art, such as a Drop Shadow or a
+Transform with copies, and the file reaches that area, the masks of all its objects count. The same goes for the
+objects in a blend, envelope or repeat or under such an effect inside the file.
+The Repeats that `textToOutlines` replaces with placed copies have their own limit
+of 4,000,000 objects in all. Past it, the command fails without changes: "Expand Repeat: generated artwork exceeds the
+expansion limit".
 The result reports `{ids, vector, rasterized, options}`. When an image in the art
 can't be decoded, the image that replaces the art does not show it, and the result also carries `warning`: "an image
 couldn't be decoded and is missing from the picture", the note raster exports give. The result also warns when a
