@@ -22,6 +22,27 @@ fn keep_drawing_tool_during_selection_hold_defaults_off_and_round_trips() {
     assert_eq!(s.execute("prefs.get", &json!({"key": key})).unwrap(), json!(false));
 }
 
+/// The Convert to Artboards Offset is 0 in new and older saved preferences, takes a length on either side of 0 and is
+/// saved. A value out of range or that is no length is refused.
+#[test]
+fn convert_to_artboards_offset_defaults_to_zero_and_is_saved() {
+    let key = "convertToArtboardsOffset";
+    let older: Prefs = serde_json::from_value(json!({"artboardUpdateWhileDragging": false})).unwrap();
+    assert_eq!(older.convert_to_artboards_offset, 0.0);
+
+    let mut s = Session::new();
+    set_pref(&mut s, key, json!("-0.5 in"));
+    let saved: Prefs = serde_json::from_value(s.prefs.to_json()).unwrap();
+    assert_eq!(saved.convert_to_artboards_offset, -36.0);
+    let (least, most) = CONVERT_TO_ARTBOARDS_OFFSET_RANGE;
+    for bad in [json!(least - 1.0), json!(most + 1.0), json!("wide"), json!(null)] {
+        assert!(s.execute("prefs.set", &json!({"key": key, "value": bad})).is_err(), "{bad}");
+        assert_eq!(s.prefs.convert_to_artboards_offset, -36.0, "{bad}");
+    }
+    s.execute("prefs.reset", &json!({"category": "General"})).unwrap();
+    assert_eq!(s.prefs.convert_to_artboards_offset, 0.0);
+}
+
 /// The two settings that hide snapping controls are off in new and older saved preferences. Each is set on its own,
 /// and saved preferences keep it.
 #[test]
