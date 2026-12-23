@@ -971,6 +971,40 @@ fn a_placed_files_images_patterns_and_symbols_show_in_the_art_made_of_it() {
     }
 }
 
+/// Halftone dots made of a live object that holds a placed document and a white stroke take the
+/// colors of the file's image, pattern fill and symbol, though taking the stroke out replaces the
+/// placed document with its file's art.
+#[test]
+fn halftone_dots_of_a_live_object_with_a_white_stroke_show_a_placed_files_resources() {
+    use vectorcraft_effects::addons::halftone::Halftone;
+    let _serial = serial();
+    let mut d = doc_with("halftone-tiles", b"tiles halftone");
+    d.with_placed_art();
+    let placed = d.remove(NodeId(50)).unwrap();
+    let white = Appearance::basic(Paint::None, Paint::solid(Color::WHITE), 1.0);
+    let stroked = Arc::new(Node::path(NodeId(51), shapes::rectangle(Rect::new(14.0, 14.0, 20.0, 20.0)), white));
+    let mut spec = vectorcraft_doc::RepeatSpec::grid(vec![placed, stroked], 0.0, 0.0);
+    if let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut spec.kind {
+        (*rows, *cols) = (1, 1);
+    }
+    let repeat = Node::new(NodeId(60), NodeKind::Repeat(spec));
+    let ht = Halftone::from_params(&serde_json::json!({"frequency": 18, "angle": 0, "fromArt": true, "clip": false}));
+    let bounds = Rect::new(10.0, 10.0, 90.0, 50.0);
+    let (region, scale) = ht.plan(bounds).unwrap();
+    let read = crate::addons::halftone::read(&d, vec![repeat], &ht, region, scale, false).unwrap();
+    assert_eq!((read.below.len() + read.above.len(), read.uncut), (1, false), "the white stroke is taken out");
+    let (layers, _) = read.layers(&ht, bounds);
+    let across = |red: bool| {
+        let shown = layers.iter().filter(|(_, color)| {
+            let [r, g, b] = color.to_rgb();
+            (r > 0.8, g > 0.8) == (red, !red) && r.min(g) < 0.2 && b < 0.2
+        });
+        shown.filter_map(|(path, _)| path.bounds()).reduce(|a, b| a.union(b))
+    };
+    assert!(across(true).is_some_and(|b| b.x0 < 20.0 && b.x1 > 40.0), "the image: {:?}", across(true));
+    assert!(across(false).is_some_and(|b| b.x0 < 60.0 && b.x1 > 80.0), "the pattern fill and the symbol: {:?}", across(false));
+}
+
 /// In Separations Preview, the pattern fills of a placed file, those in its symbols included, show
 /// the same plates in the art that a geometry effect makes of it as in the placed document alone.
 #[test]
