@@ -243,9 +243,12 @@ impl Source<'_> {
             way.borrow_mut().read.push((from, to));
             evaluate(&norm(&m[from..to]), &|name| self.named(name, at, fuel, way))
         };
-        // The nearest one before `at` whose block holds it.
-        let bound = |p: &usize| super::enclosing_open(m, *p).is_none_or(|open| matching(m, open).is_some_and(|close| at < close));
-        for p in words(m, name.as_bytes(), 0, at).into_iter().rev() {
+        // The nearest one before `at` whose block holds it. A parameter hides the ones outside its
+        // function.
+        let holds = |open: usize| open < at && matching(m, open).is_some_and(|close| at < close);
+        let bound = |p: &usize| super::enclosing_open(m, *p).is_none_or(holds);
+        let function = self.functions.around(at).filter(|f| f.params.iter().any(|param| param == name));
+        for p in words(m, name.as_bytes(), function.map_or(0, |f| f.body.0), at).into_iter().rev() {
             let before = m[..p].trim_ascii_end();
             let keyword = |word: &[u8]| before.ends_with(word) && !before[..before.len() - word.len()].last().is_some_and(|&c| is_ident(c));
             let after = skip_ws(m, p + name.len());
@@ -256,26 +259,38 @@ impl Source<'_> {
                 }
                 return value(eq + 1, statement_end(m, eq), p);
             }
+            // One that changes has no single value.
+            if keyword(b"mut") && words(before, b"let", before.len().saturating_sub("let mut".len()), before.len()).len() == 1 && bound(&p) {
+                return None;
+            }
             if keyword(b"for") && m[after..].starts_with(b"in ") {
                 let list = skip_ws(m, after + 2);
-                let Some(end) = matching(m, list).filter(|_| m[list] == b'[') else { continue };
-                let open = skip_ws(m, end + 1);
-                if m.get(open) == Some(&b'{') && open < at && matching(m, open).is_some_and(|close| at < close) {
+                let array = matching(m, list).filter(|_| m[list] == b'[');
+                let mut open = array.unwrap_or(list);
+                while m.get(open).is_some_and(|&c| c != b'{') {
+                    open = matching(m, open).filter(|_| matches!(m[open], b'(' | b'[')).unwrap_or(open) + 1;
+                }
+                if holds(open) {
+                    // What another list gives (`0..n`, `sizes.iter()`) is not known.
+                    let end = array.filter(|&end| skip_ws(m, end + 1) == open)?;
                     let elements = super::split_args(m, list + 1, end);
                     let &(a, b) = elements.get(way.borrow_mut().element(list, elements.len()))?;
                     return value(a, b, p);
                 }
             }
         }
-        if self.functions.around(at).is_some_and(|f| f.params.iter().any(|param| param == name)) {
+        if function.is_some() {
             return None;
         }
-        words(m, b"const", 0, m.len()).into_iter().find_map(|p| {
+        // The constant of the innermost block that holds `at`.
+        let constants = words(m, b"const", 0, m.len()).into_iter().filter(bound).filter_map(|p| {
             let start = skip_ws(m, p + "const".len());
             let end = start + m[start..].iter().take_while(|&&c| is_ident(c)).count();
             let eq = let_pattern_end(m, end);
-            (&m[start..end] == name.as_bytes() && m.get(eq) == Some(&b'=')).then(|| value(eq + 1, statement_end(m, eq), eq))?
-        })
+            (&m[start..end] == name.as_bytes() && m.get(eq) == Some(&b'=')).then(|| (super::enclosing_open(m, p), eq))
+        });
+        let (_, eq) = constants.max_by_key(|&(block, _)| block)?;
+        value(eq + 1, statement_end(m, eq), eq)
     }
 
     /// `at` when a test holds it, else the calls in tests that lead to the function it is in.
@@ -371,6 +386,7 @@ mod tests {
             "for a in [1, 100] {\n    for b in [2, 1000] {\n        read(\"[\".repeat(a * b) + &\"]\".repeat(a * b));\n    }\n}",
             "let nest = |n: usize| \"[[\".repeat(n) + &\"]]\".repeat(n);\nfor n in [100, 10_000] {\n    read(nest(n));\n}",
             "let nest = |n: usize| \"[\".repeat(n) + &\"]\".repeat(n);\nread(nest(10));\nread(nest(300));",
+            "const N: usize = 300;\nread(\"[\".repeat(N) + &\"]\".repeat(N));\n}\nconst N: usize = 10;\nfn other() {",
             // The closure never runs, so it gives no thread a stack.
             "let _unused = || std::thread::Builder::new().stack_size(1 << 20);\nread(&deep(300));",
             "fn _unused() {\n    on_a_small_stack(walk);\n}\nread(&deep(300));",
@@ -400,6 +416,12 @@ mod tests {
             "deepen(300);",
             "for n in [10, 20] {\n    read(\"[\".repeat(n * n - 210) + &\"]\".repeat(n * n - 210));\n}",
             "let _unused = || read(&deep(300));",
+            // Another binding of the name is nearer than the one that is 300.
+            "let n = 300;\nlet nest = |n: usize| \"[\".repeat(n) + &\"]\".repeat(n);\nread(nest(10));",
+            "let n = 300;\nfor n in 0..5 {\n    read(\"[\".repeat(n) + &\"]\".repeat(n));\n}",
+            "let n = 300;\nlet mut n = n / 100;\nread(\"[\".repeat(n) + &\"]\".repeat(n));",
+            "const N: usize = 10;\nread(\"[\".repeat(N) + &\"]\".repeat(N));\n}\nfn other() {\n    const N: usize = 300;",
+            "read(\"[\".repeat(N) + &\"]\".repeat(N));\n}\nconst N: usize = 10;\nfn other() {\n    const N: usize = 300;",
             "let small = || std::thread::Builder::new().stack_size(1 << 20);\nsmall().spawn(|| read(&deep(300)));",
             "let n: usize;\nn = 10;\nread(\"[\".repeat(n) + &\"]\".repeat(n));",
         ] {

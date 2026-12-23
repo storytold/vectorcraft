@@ -15,7 +15,7 @@
 //!   holds. Negated, it checks that the text gives no path away, and passes.
 
 use super::reach::{Functions, run_code};
-use super::{File, Hit, Rule, contains, is_ident, literals_in, macro_calls};
+use super::{File, Hit, Rule, contains, enclosing_open, is_ident, literals_in, macro_calls, matching, skip_ws};
 
 /// The calls that make a temporary folder, by function name, and by type for `new`.
 const FOLDERS: [&str; 2] = ["temp_dir", "tempdir"];
@@ -83,22 +83,29 @@ const MESSAGES: [&str; 7] = ["status", "message", "msg", "error", "err", "e", "w
 fn receiver(m: &[u8], at: usize) -> Option<(&str, bool)> {
     let mut end = m[..at].trim_ascii_end().strip_suffix(b".")?.trim_ascii_end().len();
     for view in [&b".to_string()"[..], b".as_str()", b".clone()", b"()"] {
-        end -= if m[..end].ends_with(view) { view.len() } else { 0 };
+        end = m[..end].strip_suffix(view).unwrap_or(&m[..end]).trim_ascii_end().len();
     }
-    let start = m[..end].iter().rposition(|&c| !is_ident(c)).map_or(0, |p| p + 1);
-    // Back through `rig.app().ui.`.
+    let word = |end: usize| m[..end].iter().rposition(|&c| !is_ident(c)).map_or(0, |p| p + 1);
+    let start = word(end);
+    // Back through `rig.app(0).ui.`, on one line or several.
     let mut path = start;
-    loop {
-        if m[..path].ends_with(b"()") {
-            path -= 2;
-        } else if m[..path].last().is_some_and(|&c| is_ident(c) || c == b'.') {
-            path -= 1;
-        } else {
-            break;
+    while let Some(before) = m[..path].trim_ascii_end().strip_suffix(b".") {
+        let mut end = before.trim_ascii_end().len();
+        while end > 0 && matches!(m[end - 1], b')' | b']' | b'?') {
+            end = if m[end - 1] == b'?' { end - 1 } else { enclosing_open(m, end - 1)? };
         }
+        path = word(end);
     }
     let name = std::str::from_utf8(&m[start..end]).ok().filter(|name| !name.is_empty())?;
-    Some((name, m[..path].ends_with(b"!")))
+    // The `!` of a macro (`assert!(`) follows its name.
+    let not = |before: &[u8]| before.strip_suffix(b"!").is_some_and(|before| !before.last().is_some_and(|&c| is_ident(c)));
+    let before = m[..path].trim_ascii_end();
+    // `!(status.contains("note"))`
+    let group = before.strip_suffix(b"(").filter(|group| {
+        let call = matching(m, skip_ws(m, at + "contains".len()));
+        call.is_some_and(|call| matching(m, group.len()) == Some(skip_ws(m, call + 1)))
+    });
+    Some((name, not(before) != group.is_some_and(|group| not(group.trim_ascii_end()))))
 }
 
 #[cfg(test)]
@@ -121,10 +128,16 @@ mod tests {
     fn a_word_that_the_temporary_path_can_hold_is_found() {
         let note = "fails when the path in `status` holds `note`, such as in the name of the temporary folder";
         assert_eq!(found(&saved("assert!(!desktop.ui.status.contains(\"note\"), \"{}\", desktop.ui.status);")), [(5, note.to_owned())]);
-        for bad in ["assert!(ok && !status.contains(\"note\"));", "assert!(!app().ui.status.as_str().contains(\"skipped\"));"] {
+        for bad in [
+            "assert!(ok && !status.contains(\"note\"));",
+            "assert!(!app().ui.status.as_str().contains(\"skipped\"));",
+            "assert!(!(status.contains(\"note\")));",
+            "assert!(\n!rig\n.app(0)\n.ui\n.status\n.as_str()\n.contains(\"note\")\n);",
+        ] {
             assert_eq!(found(&saved(bad)).len(), 1, "{bad}");
         }
         for fine in [
+            "assert!(!(err.contains(\"sfw\")));",
             "assert!(!app.ui.status.contains(\"with 1 note\"));",
             "assert!(!app.ui.status.contains(\"note:\"));",
             "assert!(!app.ui.status.contains(word));",

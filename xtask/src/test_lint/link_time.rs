@@ -86,8 +86,25 @@ fn comparisons(m: &[u8], (from, to): Span) -> Vec<(usize, Span, Span)> {
             _ => {}
         }
     }
-    out.retain(|&(_, a, b)| differ_in_one_name(&names(&m[a.0..a.1]), &names(&m[b.0..b.1])));
+    out.retain(|&(at, a, b)| {
+        let (a, b) = (names(&m[a.0..a.1]), names(&m[b.0..b.1]));
+        differ_in_one_name(&a, &b) && !a.iter().zip(&b).any(|(x, y)| x != y && read_from_one_value(m, (from, at), x, y))
+    });
     out
+}
+
+/// Whether the locals `x` and `y` are read from one value in the same way, such as the `s` of
+/// `let before = s.doc().unwrap().clone()` and `let after = s.doc().unwrap().clone()`.
+fn read_from_one_value(m: &[u8], (from, to): Span, x: &str, y: &str) -> bool {
+    let value = |name: &str| {
+        let at = words(m, name.as_bytes(), from, to).into_iter().rfind(|&at| is_bound(m, at))?;
+        let eq = let_pattern_end(m, at);
+        (m.get(eq) == Some(&b'=')).then(|| norm(&m[eq + 1..statement_end(m, eq)]))
+    };
+    // A call (`app(true)`) makes a value of its own each time.
+    let read =
+        |value: &String| value.trim_start_matches(['*', '&', '(']).trim_start_matches(|c: char| c.is_alphanumeric() || c == '_').starts_with('.');
+    value(x).filter(read).is_some_and(|value_x| value(y) == Some(value_x))
 }
 
 /// The identifiers of `text` and the runs of other characters between them.
@@ -282,6 +299,9 @@ mod tests {
         for apart in [
             "assert_eq!(state(&app), state(&at_once));",
             "assert!(ready && *app.doc == *at_once.doc);",
+            "assert!(ready &&&app.doc == &at_once.doc);",
+            "let a = app.doc().unwrap().clone();\nlet b = at_once.doc().unwrap().clone();\nassert!(*a.doc == *b.doc);",
+            "let a = placed(&p);\nlet b = placed(&p);\nassert!(*a.doc == *b.doc);",
             "assert_eq!(app.doc().unwrap().doc, at_once.doc().unwrap().doc, \"{name}\");",
             "let undated = |d: &Document| {\nlet mut d = d.clone();\nd.metadata.created = None;\nd\n};\nassert!(undated(&a.doc) == undated(&b.doc));",
         ] {
@@ -290,6 +310,7 @@ mod tests {
         for fine in [
             // One session's document: Undo gives the time back with the link.
             "let before = state(&app);\napp.run(\"edit.undo\");\nassert!(state(&app) == before);",
+            "let before = app.doc().unwrap().clone();\napp.run(\"edit.undo\");\nlet after = app.doc().unwrap().clone();\nassert!(*after.doc == *before.doc);",
             "assert_eq!(state(&app), state(&app));",
             "assert_eq!(app.doc.layers, at_once.doc.layers);",
             "assert_eq!(names(&app), names(&at_once));",

@@ -5941,13 +5941,14 @@ fn top_level_contains(s: &str, pat: &str) -> bool {
     !top_level_at(s, pat).is_empty()
 }
 
-/// The byte offsets where `pat` starts in `s` outside every bracket.
+/// The byte offsets where `pat` starts in `s` outside every bracket, without overlaps (`a &&&b` holds
+/// one `&&`).
 fn top_level_at(s: &str, pat: &str) -> Vec<usize> {
     let (s, pat) = (s.as_bytes(), pat.as_bytes());
     let mut depth = 0i32;
-    let mut found = vec![];
+    let mut found: Vec<usize> = vec![];
     for (i, c) in s.iter().enumerate() {
-        if depth == 0 && s[i..].starts_with(pat) {
+        if depth == 0 && s[i..].starts_with(pat) && found.last().is_none_or(|last| last + pat.len() <= i) {
             found.push(i);
         }
         depth += match c {
