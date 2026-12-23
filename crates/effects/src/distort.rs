@@ -198,10 +198,10 @@ const MAX_REACH: f64 = 1.0e9;
 /// a 2000-anchor path. Stacked Transform effects multiply their copies (three of 1000 copies make
 /// a thousand million of one square), so the limit is on the result, not on each effect's count.
 pub(crate) const MAX_COPY_ANCHORS: usize = 2_000_000;
-/// Most image and symbol instance nodes a Transform effect's copies make of an art, the originals
-/// included: 1000 copies of a 2000-image art. Stacked Transform effects multiply their copies
-/// (three of 1000 copies make a thousand million of one image), so the limit is on the result,
-/// not on each effect's count.
+/// Most nodes a Transform effect's copies of objects make of an art, the originals, the art of
+/// opacity masks and the groups that hold the copies included: about 1000 copies of 2000 images.
+/// Stacked Transform effects multiply their copies (three of 1000 copies make a thousand million of
+/// one image), so the limit is on the result, not on each effect's count.
 pub(crate) const MAX_COPY_OBJECTS: usize = 2_000_000;
 
 /// Does `r` stay within [`MAX_REACH`] of the origin? A Transform effect's copies stop before one

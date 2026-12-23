@@ -373,7 +373,8 @@ fn stacked_transform_copies_stay_within_the_image_budget() {
         crate::reshape::transform_placed_within(&mut art, m, 1000, 100);
         counts.push(count(&art));
     }
-    assert_eq!(counts, [100, 100, 100], "99 copies, then no room for a copy of them");
+    // The art's group, the group of the copies and 98 images.
+    assert_eq!(counts, [98, 98, 98], "97 copies, then no room for a copy of them");
     // Within the budget every copy is made, and the effect's own budget takes a thousand copies.
     let mut art = Node::group(id, vec![Arc::new(image())]);
     crate::reshape::transform_placed_within(&mut art, m, 24, 100);
@@ -1581,8 +1582,9 @@ fn images_and_symbol_instances_share_the_copy_budget() {
     let (mut images, mut instances) = (vec![], vec![]);
     image_xs(&art, &mut images);
     instance_xs(&art, &mut instances);
-    // The image takes the 98 copies there is room for; none is left for the instance.
-    assert_eq!((images.len(), instances.len()), (99, 1));
+    // Beside the art's group, the instance and the group of the copies, there is room for the image
+    // and 96 copies of it; none is left for the instance.
+    assert_eq!((images.len(), instances.len()), (97, 1));
 }
 
 /// As a path's do, a Transform effect's copies of an image stop before one reaches further than

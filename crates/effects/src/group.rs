@@ -1228,9 +1228,11 @@ pub fn pinned_container_appearance(doc: &Document, n: &Node) -> Option<Appearanc
 /// art included), stop at [`vectorcraft_doc::depth::MAX_DEPTH`] deep, and together they replace at
 /// most [`crate::SYMBOL_ART_MAX_NODES`] members: past either limit, members stay as they are. The
 /// art of the images among them keeps to a total of its own ([`DrawnImages`]), and an image it has
-/// no room for keeps its effects and those in its mask. One
-/// left with an effect this applies ([`is_undrawn`]) in an inline graphic makes that graphic
-/// incomplete ([`crate::reshape::note_inline_art_left`]).
+/// no room for keeps its effects and those in its mask. A member that a limit leaves with an effect
+/// this applies ([`is_undrawn`]) in an inline graphic makes that graphic incomplete
+/// ([`crate::reshape::note_inline_art_left`]). An image that stays by rule, without `doc` or for its
+/// mask or a symbol instance's effects ([`DrawnImages::stays`]), does not: its effects run after
+/// those of `n`, as those of a symbol instance do.
 pub(crate) fn members_as_drawn(doc: Option<&Document>, n: &mut Node) {
     let Some(_frame) = DrawnFrame::enter() else {
         crate::reshape::note_inline_art_left(|| holds_undrawn(n));

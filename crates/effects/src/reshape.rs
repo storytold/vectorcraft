@@ -4083,7 +4083,6 @@ impl Step<'_> {
                 short |= counts(object.id) && count < copies;
             });
         }
-        let nodes = if objects { art.count_with_masks() } else { 0 };
         // The triangles that a drawn image's own Warp cut it into move with a Transform effect, and
         // with a Warp effect below ([`mark_warped_images`]). Other effects reshape its frame alone.
         let moves_pixels = transform.map_or(warp.is_some() && warped.is_some(), |(_, copies, options, _)| copies == 0 && options.objects);
@@ -4111,10 +4110,12 @@ impl Step<'_> {
                         || leaf.appearance.has_placed_gradient()
                         || paints_copies_apart(&leaf.appearance, rule)
                         || leaf.extras().mask.as_ref().is_some_and(|m| m.linked));
-                // The copies of a path replace it by a group of them, the path included.
-                let copied = |leaf: &Node| leaf.children().map_or(0, Vec::len);
+                // The copies of a path replace it by a group of them, the path included. A compound
+                // path left as it is has members, not copies.
+                let copied = |leaf: &Node| if matches!(leaf.kind, NodeKind::Group { .. }) { leaf.children().map_or(0, Vec::len) } else { 0 };
                 if options.reach_appearance() {
-                    let (made, moved) = transform_leaf(leaf, &path, map, copies, options, room, raster_map.is_some() || rows, None);
+                    let follows = raster_map.is_some() || rows;
+                    let (made, moved) = transform_leaf(leaf, &path, map, copies, options, (room, &self.room), follows, None);
                     *used = used.minus(before).plus(made);
                     took |= moved;
                     if moved && rows {
@@ -4136,7 +4137,7 @@ impl Step<'_> {
                 }
                 if separate {
                     let scaling = vectorcraft_doc::Scaling { keep_fit_when_flat: true, ..Default::default() };
-                    let made = copy_leaf(leaf, &path, m, copies, scaling, room, None);
+                    let made = copy_leaf(leaf, &path, m, copies, scaling, (room, &self.room), None);
                     if rows {
                         follow_copies(leaf, m, None);
                     }
@@ -4173,6 +4174,13 @@ impl Step<'_> {
                 if carry.moves(&leaf.appearance) {
                     carry.apply(&mut leaf.appearance);
                 }
+            }
+            // Copies that are subpaths of the path make it a compound path with a member for each. As
+            // for the other copies of a path without a mask ([`copy_leaf`]), the budget alone limits
+            // them, and they leave less room to the objects copied after it.
+            if objects {
+                let grown = compound_members(&out).saturating_add(1).saturating_sub(leaf.count());
+                self.room.set(self.room.get().saturating_sub(grown));
             }
             set_geometry(leaf, out, rule);
         });
@@ -4230,10 +4238,6 @@ impl Step<'_> {
             let mut scaling = copy_scaling(options);
             if raster_map.is_some() {
                 scaling.effects = options.strokes.then_some(scale_unfollowed as fn(&mut Effect, f64));
-            }
-            // The copies of images and symbol instances keep to what those of the paths leave.
-            if objects {
-                self.room.set(self.room.get().saturating_sub(art.count_with_masks().saturating_sub(nodes)));
             }
             transform_placed(art, m, copies, scaling, &self.room);
             if self.strict || watch {
@@ -4704,8 +4708,8 @@ fn contents_raster(effects: &[Effect]) -> bool {
 /// › Transform with those options transforms an object (#885): the strokes' weights and dashes
 /// and the distances of the effects on its fills and strokes scale by `m`'s mean scale, and its
 /// pattern paints transform by `m`. With copies, the original keeps them and copy `k` takes them
-/// `k` times, each copy an object of its own ([`copy_leaf`], within `budget`). With Transform
-/// Objects off the geometry stays and the options apply once. With `follows`, Scale Strokes &
+/// `k` times, each copy an object of its own ([`copy_leaf`], within `budget` and `room`). With
+/// Transform Objects off the geometry stays and the options apply once. With `follows`, Scale Strokes &
 /// Effects leaves the raster effects that follow the Transform effect ([`follow_art`]) to the
 /// caller. The effects `kept` names keep their values on the leaf and on each copy
 /// ([`keep_listed`]), whether Scale Strokes & Effects scaled them or left them to the caller.
@@ -4719,7 +4723,7 @@ fn transform_leaf(
     m: Affine,
     copies: usize,
     options: crate::distort::TransformOptions,
-    budget: Budget,
+    (budget, room): (Budget, &Cell<usize>),
     follows: bool,
     kept: Kept,
 ) -> (Budget, bool) {
@@ -4751,7 +4755,7 @@ fn transform_leaf(
         keep_listed(leaf, kept);
         return (Budget::of(&moved), true);
     }
-    (copy_leaf(leaf, path, m, copies, scaling, budget, kept), true)
+    (copy_leaf(leaf, path, m, copies, scaling, (budget, room), kept), true)
 }
 
 /// Does a Transform effect's copies of `art` copy it whole ([`copy_art`])? They do when `art` is a
@@ -4854,9 +4858,10 @@ fn without_guides(n: &mut Node) {
 /// Replace the members of `art` by groups of them: the original on top and `copies` more below it,
 /// each mapped once more by `m` than the last (with `scaling`), as a Transform effect copies a
 /// group, without its guides. The copies stop where [`copy_leaf`]'s would, before they pass `budget` or
-/// add more nodes than `room` holds, the art of opacity masks counted, and what they add is taken off
-/// `room` ([`copy_room`]). Fewer copies than asked of art that has bounds fail an evaluation that
-/// requires whole effects ([`crate::try_whole_effects`]). Returns what the art costs after.
+/// add more nodes than `room` holds, the art of opacity masks counted, and what they and the group
+/// around the original add is taken off `room` ([`copy_room`]). Fewer copies than asked of art that
+/// has bounds fail an evaluation that requires whole effects ([`crate::try_whole_effects`]). Returns
+/// what the art costs after.
 fn copy_art(art: &mut Node, m: Affine, copies: usize, scaling: vectorcraft_doc::Scaling, budget: Budget, room: &Cell<usize>) -> Budget {
     let Some(mut members) = art.children().cloned() else { return art_cost(art) };
     // A layer's ruler guides are not copied: they stay above the copies, once.
@@ -4870,6 +4875,8 @@ fn copy_art(art: &mut Node, m: Affine, copies: usize, scaling: vectorcraft_doc::
         crate::note_incomplete_effect();
         return made;
     }
+    // The group around the original is a node more.
+    room.set(room.get().saturating_sub(1));
     let mut drawn = original.clone();
     without_guides(&mut drawn);
     let one = drawn.count_with_masks();
@@ -4921,8 +4928,8 @@ fn copy_object(
     budget: Budget,
     room: &Cell<usize>,
 ) -> (Budget, usize) {
-    // The first copy comes with the group that holds the copies.
-    if object.count_with_masks() >= room.get() {
+    // [`copy_art`] counts the group that holds the copies and a group around each copy.
+    if object.count_with_masks().saturating_add(2) > room.get() {
         crate::note_incomplete_effect();
         return (copy_cost(object), 0);
     }
@@ -4942,6 +4949,8 @@ fn copy_object(
             *c = one;
         }
     }
+    // The groups around the copies are gone.
+    room.set(room.get().saturating_add(count));
     (made, count)
 }
 
@@ -4957,16 +4966,38 @@ fn copy_room(art: &Node) -> Cell<usize> {
 /// moves with it) rather than spanning every copy, and its strokes and patterns can differ from the
 /// others'. The copies stop where [`crate::distort::transform_within`]'s would, before they pass
 /// `budget` with what each copy's own geometry effects make ([`effects_cost`]), and before one's
-/// strokes would scale past [`MAX_STROKE_SCALE`]. The effects `kept` names keep their values on
-/// each copy, before its cost is counted ([`keep_listed`]). Fewer copies than asked of a path that
-/// is not empty fail an evaluation that requires whole effects ([`crate::try_whole_effects`]).
-/// Returns what the copies cost, the original included.
-fn copy_leaf(leaf: &mut Node, path: &PathData, m: Affine, copies: usize, scaling: vectorcraft_doc::Scaling, budget: Budget, kept: Kept) -> Budget {
+/// strokes would scale past [`MAX_STROKE_SCALE`]. With an opacity mask they also stop before they
+/// add more nodes than `room` holds, the art of the mask counted, and `leaf` stays as it is when
+/// `room` holds no copy of it. The nodes of the copies and of the group that holds them are taken
+/// off `room` ([`copy_room`]) with a mask or without. The effects
+/// `kept` names keep their values on each copy, before its cost is counted ([`keep_listed`]). Fewer
+/// copies than asked of a path that is not empty fail an evaluation that requires whole effects
+/// ([`crate::try_whole_effects`]). Returns what the copies cost, the original included.
+fn copy_leaf(
+    leaf: &mut Node,
+    path: &PathData,
+    m: Affine,
+    copies: usize,
+    scaling: vectorcraft_doc::Scaling,
+    (budget, room): (Budget, &Cell<usize>),
+    kept: Kept,
+) -> Budget {
     let mut made = Budget::of(path);
-    if !vectorcraft_doc::live::reserve_placement_work(|| leaf.count_with_masks().saturating_add(1)) {
+    let one = leaf.count_with_masks();
+    // `budget` bounds the nodes of a leaf's own copies, but not the art of its mask.
+    let masked = leaf.extras().mask.is_some();
+    // The first copy comes with the group that holds the copies.
+    if masked && one >= room.get() {
+        if !path.is_empty() {
+            crate::note_incomplete_effect();
+        }
+        return made;
+    }
+    if !vectorcraft_doc::live::reserve_placement_work(|| one.saturating_add(1)) {
         crate::note_incomplete_effect();
         return made;
     }
+    room.set(room.get().saturating_sub(1));
     made = made.plus(effects_cost(leaf, path));
     let mut placements: Vec<Arc<Node>> = vec![Arc::new(leaf.clone())];
     let mut xf = Affine::IDENTITY;
@@ -4975,7 +5006,7 @@ fn copy_leaf(leaf: &mut Node, path: &PathData, m: Affine, copies: usize, scaling
         if scaling.strokes && vectorcraft_doc::Scaling::factor(xf).is_some_and(|k| !(k.is_finite() && k <= MAX_STROKE_SCALE)) {
             break;
         }
-        if !vectorcraft_doc::live::reserve_placement_work(|| leaf.count_with_masks()) {
+        if masked && one > room.get() || !vectorcraft_doc::live::reserve_placement_work(|| one) {
             break;
         }
         // A copy scaled up is drawn with more lines.
@@ -4992,6 +5023,7 @@ fn copy_leaf(leaf: &mut Node, path: &PathData, m: Affine, copies: usize, scaling
         }
         placements.push(Arc::new(copy));
         made = made.plus(cost);
+        room.set(room.get().saturating_sub(one));
     }
     if placements.len() <= copies && !path.is_empty() {
         crate::note_incomplete_effect();
@@ -5439,7 +5471,8 @@ fn transform_item_leaf(leaf: &mut Node, max: Budget, used: &mut Budget, doc: Opt
         // Each copy carries the raster effects before the Transform effect, following that copy's
         // map, unless a Transform effect before or after it holds them back.
         let copied = copies > 0 && !held_later && from == 0;
-        let (made, moved) = transform_leaf(&mut p, &g, map, copies, options, room, copied, Some((&rest, &keep)));
+        let nodes = copy_room(&p);
+        let (made, moved) = transform_leaf(&mut p, &g, map, copies, options, (room, &nodes), copied, Some((&rest, &keep)));
         *used = used.plus(made);
         if moved && copied {
             follow_copies(&mut p, map, Some(0..after));
@@ -5822,7 +5855,8 @@ fn piece_stage(leaf: &mut Node, e: &Effect, at: &PieceStage, (appearance, index)
         let map = crate::distort::transform_affine(at.bounds, &params, at.seed);
         let j = at.j;
         let keep = |k: usize| k > j || (k < j && !options.objects);
-        let (made, moved) = transform_leaf(leaf, &path, map, copies, options, room, copied, Some((item.effects(), &keep)));
+        let nodes = copy_room(leaf);
+        let (made, moved) = transform_leaf(leaf, &path, map, copies, options, (room, &nodes), copied, Some((item.effects(), &keep)));
         if moved && copied {
             // Each copy's raster effects before the Transform effect follow that copy's map. The
             // Transform effects before it have already moved them, so each run between two of
@@ -5972,10 +6006,11 @@ fn follow_piece(leaf: &mut Node, was: &[Effect], from: usize, t: &Effect) {
 /// and strokes of each copy [`copy_leaf`] made of `leaf` with map `m` follow that copy's map: the
 /// copy `k` places below the original takes the linear part of `m` `k` times
 /// ([`crate::raster::follow_contents`]), and the original, on top, keeps its effects. `range`, when
-/// given, is which of each fill's or stroke's effects follow; the others keep their values.
+/// given, is which of each fill's or stroke's effects follow; the others keep their values. A path
+/// or compound path that [`copy_leaf`] left as it is has no copies.
 fn follow_copies(leaf: &mut Node, m: Affine, range: Option<std::ops::Range<usize>>) {
     let step = m.with_translation(craft_geom::Vec2::ZERO);
-    let Some(children) = leaf.children_mut() else { return };
+    let NodeKind::Group { children, .. } = &mut leaf.kind else { return };
     let mut a = Affine::IDENTITY;
     for c in children.iter_mut().rev().skip(1) {
         a *= step;
@@ -6267,12 +6302,12 @@ fn transform_placed(n: &mut Node, m: Affine, copies: usize, scaling: vectorcraft
     copy_placed(n, m, copies, scaling, room);
 }
 
-/// [`transform_placed`] whose copies make at most `max` image and symbol instance nodes of the art,
-/// the originals included: each copy adds the object once more, and a Transform after this one
-/// copies the lot again, so copies stop where the result would pass `max` (#2042).
+/// [`transform_placed`] whose copies make at most `max` nodes of the art, the originals and the
+/// groups that hold the copies included: each copy adds the object once more, and a Transform after
+/// this one copies the lot again, so copies stop where the result would pass `max` (#2042).
 #[cfg(test)]
 pub(crate) fn transform_placed_within(n: &mut Node, m: Affine, copies: usize, max: usize) {
-    let room = Cell::new(max.saturating_sub(placed_count(n)));
+    let room = Cell::new(max.saturating_sub(n.count_with_masks()));
     transform_placed(n, m, copies, vectorcraft_doc::Scaling::default(), &room);
 }
 
@@ -6532,8 +6567,9 @@ fn is_placed(n: &Node) -> bool {
 
 /// The walk of [`transform_placed`]: the map and its copies go to each image and symbol instance in
 /// document order, each copy taking its nodes, the art of its masks counted, from `room` (what the
-/// art can still grow by), until one does not fit. As with a path, the copies stop before one reaches
-/// past [`crate::distort::within_reach`]. An object that `room` holds no copy of stays as it is.
+/// art can still grow by), and the group that holds them one more, until one does not fit. As with a
+/// path, the copies stop before one reaches past [`crate::distort::within_reach`]. An object that
+/// `room` holds no copy of stays as it is.
 fn copy_placed(n: &mut Node, m: Affine, copies: usize, scaling: vectorcraft_doc::Scaling, room: &Cell<usize>) {
     let Some(children) = n.children_mut() else { return };
     for c in children.iter_mut().filter(|c| copies == 0 || !is_whole_object(c)) {
@@ -6542,7 +6578,8 @@ fn copy_placed(n: &mut Node, m: Affine, copies: usize, scaling: vectorcraft_doc:
             continue;
         }
         let one = c.count_with_masks();
-        if copies > 0 && one > room.get() {
+        // The first copy comes with the group that holds the copies.
+        if copies > 0 && one >= room.get() {
             continue;
         }
         if !vectorcraft_doc::live::reserve_placement_work(|| one.saturating_add(usize::from(copies > 0))) {
@@ -6586,6 +6623,7 @@ fn copy_placed(n: &mut Node, m: Affine, copies: usize, scaling: vectorcraft_doc:
         // in the art (as the runs an outlined text gets).
         let mut placements: Vec<Arc<Node>> = vec![Arc::new(placed(Affine::IDENTITY))];
         let mut xf = Affine::IDENTITY;
+        room.set(room.get() - 1);
         for _ in 0..copies.min(room.get() / one.max(1)) {
             if !vectorcraft_doc::live::reserve_placement_work(|| one) {
                 break;
@@ -6852,9 +6890,11 @@ mod review11_marks {
         }
     }
 
-    /// The copies that a Transform effect makes of images drawn with their own effects, of an image
-    /// without effects and of the images in an opacity mask keep to one total of nodes, also when the
-    /// effects are stacked.
+    /// The copies that a Transform effect makes of images drawn with their own effects, of images
+    /// without effects, of the images in an opacity mask and of a path whose mask holds images keep to
+    /// one total of nodes, the groups that hold the copies included, also when the effects are
+    /// stacked. The copies of a path without a mask before them take from the total too. Each node
+    /// counts once: a path's copies leave room for those of the image beside it.
     #[test]
     fn the_copies_of_drawn_images_keep_to_one_total_of_nodes() {
         let image = |id| {
@@ -6869,22 +6909,51 @@ mod review11_marks {
         };
         let mut masked = Node::group(NodeId(4), vec![Arc::new(image(5))]);
         masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(drawn(6), true)));
-        let e = Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 1, "copies": 1000}), visible: true };
-        let params = merged_params(&e.id, &e.params);
+        let images = |n: u64| (20..20 + n).map(image);
+        // A path of `n` and 2 nodes: itself and the group of `n` images in its mask.
+        let masked_path = |n| {
+            let mut path = Node::path(NodeId(7), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+            let mask = Node::group(NodeId(8), images(n).map(Arc::new).collect());
+            path.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask, true)));
+            path
+        };
+        let copies = |n: usize| serde_json::json!({"moveH": 1, "copies": n});
+        let scaled = serde_json::json!({"moveH": 1, "copies": 1000, "strokes": true});
         let (max, wholes, doc) = (100, HashMap::new(), None);
-        for (what, members) in
-            [("drawn", vec![drawn(1), drawn(2)]), ("drawn and plain", vec![drawn(1), image(3)]), ("masked", vec![masked, drawn(1)])]
-        {
-            let mut art = Node::group(NodeId(10), members.into_iter().map(Arc::new).collect());
+        // How many nodes the first effect leaves at least.
+        let half = max / 2;
+        // 34 nodes, 33 for the copy of the path and its group, and 2 for those of the image.
+        let both = 69;
+        // 12 nodes, 51 for the 50 copies of the plain path, and 11 for a copy of the path with the
+        // mask and its group.
+        let beside = 74;
+        // A Transform effect's copies of a path are subpaths of it when it paints nothing, and
+        // objects when it has a fill and a stroke.
+        let plain = |appearance| Node::path(NodeId(9), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), appearance);
+        // The copies of a path without a mask have no limit on nodes, so only one effect runs on them.
+        for (what, effects, params, least, objects) in [
+            ("drawn", 3, copies(1000), half, vec![drawn(1), drawn(2)]),
+            ("drawn and plain", 3, copies(1000), half, vec![drawn(1), image(3)]),
+            ("masked", 3, copies(1000), half, vec![masked, drawn(1)]),
+            ("many plain", 3, copies(1), half, images(45).collect()),
+            ("path with a mask", 3, copies(1000), half, vec![masked_path(8)]),
+            ("path with a mask and scaled strokes", 3, scaled, half, vec![masked_path(8)]),
+            ("path with a mask and image", 3, copies(1), both, vec![masked_path(30), image(3)]),
+            ("plain path and path with a mask", 1, copies(50), beside, vec![plain(Appearance::default()), masked_path(8)]),
+            ("painted path and path with a mask", 1, copies(50), beside, vec![plain(Appearance::default_art()), masked_path(8)]),
+        ] {
+            let e = Effect { id: "distort.transform".into(), params, visible: true };
+            let params = merged_params(&e.id, &e.params);
+            let mut art = Node::group(NodeId(10), objects.into_iter().map(Arc::new).collect());
             let mut counts = vec![];
-            for _ in 0..3 {
+            for _ in 0..effects {
                 let (bounds, room) = (Rect::new(0.0, 0.0, 10.0, 10.0), Cell::new(max - art.count_with_masks()));
                 let (e, params, wholes, effect, no) = (&e, &params, &wholes, None, false);
                 let step = Step { e, params, bounds, seed: 10, effect, apart: no, rows: no, doc, wholes, held: no, strict: no, room };
                 step.run(&mut art, Budget::EFFECTS, &mut Budget { anchors: 0, lines: 0 }, false, None, false, 0);
                 counts.push(art.count_with_masks());
             }
-            assert!(counts[0] > max / 2, "{what}: {counts:?}");
+            assert!(counts[0] >= least, "{what}: {counts:?}");
             for n in &counts {
                 assert!(*n <= max, "{what}: {counts:?}");
             }
