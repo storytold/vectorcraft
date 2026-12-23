@@ -467,7 +467,8 @@ fn check_member_keys(id: &str, params: &Value) -> Result<()> {
 /// the effect reads ([`check_effect_types`]), a `color` the effect can draw ([`check_effect_color`])
 /// a Levels or Curves `channel` the effect has ([`check_effect_channel`]) and a Drop Shadow's or
 /// glow's `mode` that names a blend mode ([`check_effect_blend`]). A stored `_textureBasis`
-/// for Angled Strokes or Texturizer must have four finite coefficients and a finite inverse.
+/// for Angled Strokes or Texturizer must have four finite coefficients and a finite inverse, and a
+/// Transform effect's stored `moveMap` and `referenceMap` four finite coefficients.
 /// Except for Halftone's `minDot`, `spread` and `seed`, numbers out of range pass: the effect clamps
 /// them when it draws. An installed effect plug-in's parameters are checked against its manifest,
 /// and an unknown effect is the command's to report.
@@ -493,6 +494,12 @@ pub fn check_effect_params(id: &str, effect: &str, params: &Value) -> Result<()>
         && vectorcraft_render::effects::pixel::valid_texture_basis(basis).is_none()
     {
         return Err(bad(id, "`_textureBasis` must be four finite coefficients [a, b, c, d] with a finite inverse"));
+    }
+    if effect == "distort.transform"
+        && let Some(key) =
+            ["moveMap", "referenceMap"].into_iter().find(|k| given.get(*k).is_some_and(|m| !vectorcraft_render::effects::valid_placement_map(m)))
+    {
+        return Err(bad(id, format!("`{key}` must be four finite coefficients [a, b, c, d]")));
     }
     check_effect_blend(id, effect, params)?;
     check_effect_types(id, effect, params)?;
@@ -652,6 +659,7 @@ pub(crate) fn undefaulted_type(effect: &str, key: &str) -> Option<Value> {
         "variation" if effect == "stylize.scribble" => number(),
         "width" if effect == "path.outlineStroke" => number(),
         "linear" if effect == "blur.gaussian" => Some(Value::Bool(false)),
+        "scaleSharesSwapped" if effect == "distort.transform" => Some(Value::Bool(false)),
         "precision" if effects::takes_pathfinder_options(effect) => number(),
         "removeRedundantPoints" | "removeUnpainted" if effects::takes_pathfinder_options(effect) => Some(Value::Bool(false)),
         _ => None,

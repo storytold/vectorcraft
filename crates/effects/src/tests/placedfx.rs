@@ -1,8 +1,11 @@
 //! Effects in the art of placed documents follow the placement ([`follow_effects`]).
 
-use craft_geom::{Affine, Point, Rect};
+use std::sync::Arc;
+
+use craft_geom::{Affine, BezPath, PathData, Point, Rect, Vec2, shapes};
 use serde_json::{Value, json};
-use vectorcraft_doc::Effect;
+use vectorcraft_doc::color::{Color, Paint};
+use vectorcraft_doc::{Appearance, Effect, Node, NodeId};
 
 use crate::distort::transform_affine;
 use crate::placed::{Later, follow_effects};
@@ -48,6 +51,202 @@ fn a_transform_effect_follows_reflections_and_quarter_turns_of_its_art() {
             let got = transform_affine(a.transform_rect_bbox(file), &placed(params, a), 0);
             assert_same(got, want, &format!("{a:?}, rotate {rotate}, reference {reference}"));
         }
+    }
+}
+
+fn transform(params: Value) -> Effect {
+    fx("distort.transform", params)
+}
+
+/// A triangle: the center of its bounds moves in it when it turns.
+fn triangle(at: f64) -> PathData {
+    let mut path = BezPath::new();
+    path.move_to((at, 20.0));
+    path.line_to((at + 60.0, 30.0));
+    path.line_to((at + 10.0, 70.0));
+    path.close_path();
+    PathData::from_bezpath(&path)
+}
+
+/// Placements that do not keep the corners of the art's bounds: turned by 45 degrees with a scale
+/// and with a reflection, and with `skewed`, skewed and stretched at an angle too.
+fn turned_placements(skewed: bool) -> Vec<Affine> {
+    let turn = Affine::translate((30.0, -12.0)) * Affine::rotate(std::f64::consts::FRAC_PI_4);
+    let mut all = vec![turn * Affine::scale(1.6), turn * Affine::scale_non_uniform(-1.0, 1.0)];
+    if skewed {
+        all.extend([Affine::new([1.0, 0.0, 0.7, 1.0, 5.0, 0.0]), turn * Affine::scale_non_uniform(3.0, 1.0)]);
+    }
+    all
+}
+
+/// Placements with the options of a Transform effect that follows each of them without a skew.
+fn turned_transforms() -> Vec<(Affine, Value)> {
+    let even = turned_placements(true).into_iter().map(|a| (a, json!({"scaleH": 150, "scaleV": 150, "moveV": 4})));
+    let turning = json!({"rotate": 30, "scaleH": 120, "scaleV": 120, "reflectX": true, "moveH": 7});
+    even.chain(turned_placements(false).into_iter().map(|a| (a, turning.clone()))).collect()
+}
+
+fn with_reference(params: &Value, reference: usize) -> Value {
+    let mut params = params.clone();
+    params["reference"] = json!(reference);
+    params
+}
+
+fn follow(effects: &mut [Effect], a: Affine) {
+    follow_effects(effects, a.with_translation(Vec2::ZERO), Later::NONE);
+}
+
+fn assert_same_paths(got: &[PathData], want: &[PathData], what: &str) {
+    let points = |paths: &[PathData]| paths.iter().flat_map(|p| &p.subpaths).flat_map(|s| &s.anchors).map(|a| a.p).collect::<Vec<Point>>();
+    let (got, want) = (points(got), points(want));
+    assert!(!want.is_empty(), "{what}: no art");
+    let close = got.len() == want.len() && got.iter().zip(&want).all(|(g, w)| (*g - *w).hypot() < 1e-6);
+    assert!(close, "{what}: {got:?}, expected {want:?}");
+}
+
+/// In art turned by any angle or skewed, a Transform effect that needs no skew draws what it draws
+/// in the file, placed: about each of its nine reference points, with copies, and after another
+/// Transform effect.
+#[test]
+fn a_transform_effect_keeps_its_reference_point_in_turned_art() {
+    let file = triangle(10.0);
+    let draw = |effects: &[Effect], path: &PathData| crate::apply_geometry(effects, path, path.bounds().unwrap());
+    for (a, params) in turned_transforms() {
+        for reference in 0..9 {
+            let mut copies = with_reference(&params, reference);
+            copies["copies"] = json!(2);
+            for effects in [
+                vec![transform(with_reference(&params, reference))],
+                vec![transform(copies)],
+                vec![transform(with_reference(&params, 0)), transform(with_reference(&params, reference))],
+            ] {
+                let want = draw(&effects, &file).transformed(a);
+                let mut placed = effects.clone();
+                follow(&mut placed, a);
+                let got = draw(&placed, &file.transformed(a));
+                assert_same_paths(&[got], &[want], &format!("{a:?}, {effects:?}"));
+            }
+        }
+    }
+}
+
+/// Art placed in a file that is itself placed keeps the point through both placements, and has a
+/// plain reference point again where the two together turn it by 90 degrees.
+#[test]
+fn a_reference_point_follows_two_placements() {
+    let file = triangle(10.0);
+    let params = json!({"rotate": 30, "scaleH": 120, "scaleV": 120, "reference": 0});
+    let draw = |params: &Value, path: &PathData| crate::apply_geometry(&[transform(params.clone())], path, path.bounds().unwrap());
+    let eighth = Affine::rotate(std::f64::consts::FRAC_PI_4);
+    for outer in [Affine::rotate(0.3) * Affine::scale(2.0), eighth] {
+        let both = placed(placed(params.clone(), eighth), outer);
+        let a = outer * eighth;
+        assert_same_paths(&[draw(&both, &file.transformed(a))], &[draw(&params, &file).transformed(a)], &format!("{outer:?}"));
+    }
+    let quarter = placed(placed(params, eighth), eighth);
+    assert_eq!((quarter["reference"].as_u64(), quarter.get("referenceMap")), (Some(2), None));
+}
+
+/// With Random on, an effect that turns its art by a part of 360 degrees turns it about the same
+/// point in turned art.
+#[test]
+fn a_random_part_of_a_full_turn_keeps_its_reference_point() {
+    let file = triangle(10.0);
+    let effects = [transform(json!({"rotate": 360, "random": true, "reference": 0}))];
+    let ctx = crate::GeomContext { seed: 1, ..Default::default() };
+    let draw = |effects: &[Effect], path: &PathData| crate::apply_geometry_with(effects, path, path.bounds().unwrap(), &ctx);
+    for a in turned_placements(false) {
+        let mut placed = effects.clone();
+        follow(&mut placed, a);
+        assert_same_paths(&[draw(&placed, &file.transformed(a))], &[draw(&effects, &file).transformed(a)], &format!("{a:?}"));
+    }
+}
+
+/// A map for the reference point that a file brings and that has no inverse is left out.
+#[test]
+fn a_reference_map_without_an_inverse_is_left_out() {
+    let file = triangle(10.0);
+    let draw = |params: Value| crate::apply_geometry(&[transform(params)], &file, file.bounds().unwrap());
+    let want = draw(json!({"rotate": 30, "reference": 0}));
+    for map in [json!([1, 1, 1, 1]), json!([0, 0, 0, 0]), json!([1, 2]), json!("x")] {
+        let got = draw(json!({"rotate": 30, "reference": 0, "referenceMap": map}));
+        assert_same_paths(&[got], std::slice::from_ref(&want), &map.to_string());
+    }
+}
+
+/// The art `n` draws, its geometry effects applied, as the paths in it.
+fn drawn(n: &Node) -> Vec<PathData> {
+    let mut art = Node::group(NodeId(0), vec![Arc::new(n.clone())]);
+    crate::group::members_as_drawn(None, &mut art);
+    let mut paths = vec![];
+    art.walk(&mut |n| paths.extend(n.path_data().cloned()));
+    paths
+}
+
+/// A Transform effect keeps its reference point in turned art wherever the effect is: on a group,
+/// before a drop shadow that its copies carry, and on a fill, with Scale Strokes & Effects and a
+/// second Transform effect after its copies.
+#[test]
+fn a_transform_effect_keeps_its_reference_point_on_groups_and_fills() {
+    let look = || Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let path = |id: u64, at: f64| Node::path(NodeId(id), triangle(at), look());
+    let group = || Node::group(NodeId(9), vec![Arc::new(path(1, 10.0)), Arc::new(path(2, 90.0))]);
+    let shadow = || fx("stylize.dropShadow", json!({"x": 5, "y": 3, "blur": 4}));
+    for (a, params) in turned_transforms() {
+        for reference in [0, 4, 5] {
+            let params = with_reference(&params, reference);
+            let mut copies = params.clone();
+            copies["copies"] = json!(2);
+            let mut scaling = copies.clone();
+            scaling["strokes"] = json!(true);
+            let on_object = |mut n: Node, effects: Vec<Effect>| {
+                n.appearance.effects = effects;
+                n
+            };
+            let mut filled = path(1, 10.0);
+            *filled.appearance.items[0].effects_mut() = vec![transform(scaling), transform(params.clone()), transform(copies.clone())];
+            for (what, n) in [
+                ("a group", on_object(group(), vec![transform(params.clone())])),
+                ("a group's copies", on_object(group(), vec![shadow(), transform(copies.clone())])),
+                ("a path's copies", on_object(path(1, 10.0), vec![shadow(), transform(copies.clone())])),
+                ("a fill", filled),
+            ] {
+                let want: Vec<PathData> = drawn(&n).iter().map(|p| p.transformed(a)).collect();
+                let mut placed = n;
+                placed.transform(a, false);
+                follow(&mut placed.appearance.effects, a);
+                for item in &mut placed.appearance.items {
+                    follow(item.effects_mut(), a);
+                }
+                assert_same_paths(&drawn(&placed), &want, &format!("{what}, {a:?}, reference {reference}"));
+            }
+        }
+    }
+}
+
+/// The members that a 3D effect builds from, and the image of a Rasterize effect, take a Transform
+/// effect before or after it about the same point in turned art.
+#[test]
+fn a_reference_point_stays_for_solids_and_images() {
+    let file = [shapes::rectangle(Rect::new(10.0, 20.0, 60.0, 40.0)), triangle(80.0)];
+    for (a, params) in turned_transforms() {
+        let effect = transform(with_reference(&params, 0));
+        let mut followed = [effect.clone()];
+        follow(&mut followed, a);
+
+        let reshaped = |effects: &[Effect], a: Affine| {
+            let look = || Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+            let member = |(i, p): (usize, &PathData)| Arc::new(Node::path(NodeId(i as u64 + 1), p.transformed(a), look()));
+            let n = Node::group(NodeId(9), file.iter().enumerate().map(member).collect());
+            let mut shapes = crate::solids::members(&n, "").unwrap();
+            crate::solids::reshape_members(&n, effects, &mut shapes);
+            shapes.into_iter().map(|s| s.path).collect::<Vec<_>>()
+        };
+        let want: Vec<PathData> = reshaped(std::slice::from_ref(&effect), Affine::IDENTITY).iter().map(|p| p.transformed(a)).collect();
+        assert_same_paths(&reshaped(&followed, a), &want, &format!("members, {a:?}"));
+
+        let maps = |e: &Effect, a: Affine| crate::stage_maps(&[fx(crate::RASTERIZE, json!({})), e.clone()], &[1], &file[1].transformed(a)).unwrap();
+        assert_same(maps(&followed[0], a)[0], a * maps(&effect, Affine::IDENTITY)[0] * a.inverse(), &format!("image, {a:?}"));
     }
 }
 
