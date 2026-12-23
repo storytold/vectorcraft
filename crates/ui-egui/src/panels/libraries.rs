@@ -169,15 +169,22 @@ struct Pick {
     change: SelectionChange<String>,
     /// The picks in the other collections stay (a Shift or Ctrl/Cmd pick).
     adds: bool,
+    /// A Shift pick: the anchor stays, for the next one to go on from.
+    extends: bool,
 }
 
 impl Pick {
     /// Make the change to `selection`, the panel's.
     fn apply(self, selection: &mut Selection<ItemKey>) {
-        let Pick { kind, keys, change, adds } = self;
+        let Pick { kind, keys, change, adds, extends } = self;
         let mine = |(k, key): &ItemKey| *k == kind && keys.contains(key);
         let mut here = within(selection, mine);
+        let anchor = here.anchor.clone().filter(|_| extends);
         here.apply(change);
+        // `Set` makes its first key the anchor, which a range added to other picks need not start with.
+        if let Some(anchor) = anchor.filter(|anchor| here.items.contains(anchor)) {
+            here.anchor = Some(anchor);
+        }
         if adds {
             selection.items.retain(|item| !mine(item));
         } else {
@@ -799,7 +806,8 @@ impl<'a> View<'a> {
             let act = match event {
                 CollectionEvent::Selection { change, mods, .. } => {
                     let adds = mods.shift || mods.cmd || matches!(change, SelectionChange::Toggle(_));
-                    Some(Act::Pick(Pick { kind, keys: keys.iter().map(|key| key.to_string()).collect(), change, adds }))
+                    let keys = keys.iter().map(|key| key.to_string()).collect();
+                    Some(Act::Pick(Pick { kind, keys, change, adds, extends: mods.shift }))
                 }
                 CollectionEvent::Reorder(EditEvent::Set { after, .. } | EditEvent::Commit { after, .. }) => {
                     let moving: HashSet<&str> = after.keys.iter().map(String::as_str).collect();
@@ -812,7 +820,7 @@ impl<'a> View<'a> {
                 // A click that leaves the collection's selection as it was: the picks in the others go.
                 CollectionEvent::Picked { key, .. } => {
                     let keys = keys.iter().map(|key| key.to_string()).collect();
-                    Some(Act::Pick(Pick { kind, keys, change: SelectionChange::Set(vec![key]), adds: false }))
+                    Some(Act::Pick(Pick { kind, keys, change: SelectionChange::Set(vec![key]), adds: false, extends: false }))
                 }
                 CollectionEvent::Activate(key) => Some(Act::Run("library.use", self.use_params(kind, &key))),
                 CollectionEvent::ContextMenu(request) => {

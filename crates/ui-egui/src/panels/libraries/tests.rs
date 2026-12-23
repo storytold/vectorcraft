@@ -1192,6 +1192,40 @@ fn a_click_on_a_rows_picture_selects_or_uses_the_item() {
     assert_eq!(fill_of(&panel, id), Some("#00ff00".to_string()));
 }
 
+/// Ctrl/Cmd+Shift adds a range to the picks and keeps its anchor, also when the range is the anchor
+/// alone or the anchor was not selected: the next Shift-click selects from there.
+#[test]
+fn a_range_added_to_the_picks_keeps_its_anchor() {
+    let selected = |panel: &Harness| ["Red", "Green", "Blue"].into_iter().filter(|name| panel.selected(name)).collect::<Vec<_>>();
+    // The Ctrl/Cmd clicks, the last of which leaves Green the anchor (selected, then not), the
+    // Ctrl/Cmd+Shift click and what is selected after it.
+    type Row<'a> = (&'a [&'a str], &'a str, &'a [&'a str]);
+    let rows: [Row<'_>; 2] = [(&["Red", "Green"], "Green", &["Red", "Green"]), (&["Red", "Green", "Green"], "Blue", &["Red", "Green", "Blue"])];
+    for (list, on_picture) in [(true, true), (true, false), (false, false)] {
+        let case = format!("list: {list}, on the picture: {on_picture}");
+        let click = |panel: &mut Harness, name: &str, mods: Modifiers| {
+            if on_picture {
+                panel.click_part(name, ThumbTarget::First.part(), mods);
+            } else {
+                panel.click_with(name, mods);
+            }
+            panel.frame();
+        };
+        for (toggled, to, added) in rows {
+            let (mut panel, _) = color_rows();
+            panel.app().ui.libraries_list_view = list;
+            panel.frame();
+            for name in toggled {
+                click(&mut panel, name, Modifiers::COMMAND);
+            }
+            click(&mut panel, to, Modifiers::COMMAND | Modifiers::SHIFT);
+            assert_eq!(selected(&panel), added, "{case}, to {to}");
+            click(&mut panel, "Blue", Modifiers::SHIFT);
+            assert_eq!(selected(&panel), ["Green", "Blue"], "{case}, to {to}");
+        }
+    }
+}
+
 /// The menu of a selected item acts on every selected one, whichever group it is in; the menu of
 /// another item acts on that one.
 #[test]
