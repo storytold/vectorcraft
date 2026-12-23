@@ -530,6 +530,10 @@ fn a_western_page_refuses_other_characters_in_a_slices_script_or_style_sheet() {
         ("<STYLE>p::before { content: \"→\" }</STYLE>", "style"),
         ("<b>→</b><script>alert('→')", "script"),
         ("<script data-a=\"a>b\">const s = \"</scripture>→\";</script>", "script"),
+        // Tags in a comment, an attribute or a text field are none.
+        ("<!--<script x='--><script>\"→\"</script>", "script"),
+        ("<p title=\"<style x='\"></p><style>/* → */</style>", "style"),
+        ("<textarea><script x='</textarea><script>\"→\"</script>", "script"),
     ] {
         let mut s = sliced(json!({"kind": "noImage", "text": text}));
         let e = refused(&mut s, json!({"encoding": "latin1"}));

@@ -18798,7 +18798,7 @@ numbered. A name a pattern makes is cut to 200 bytes. `sliceName`, `fileName` an
 images without a page; the rest applies to the page. A key that is not in this list, a pattern or folder name over 100
 characters, a folder that is not one safe folder name or has the page's own name, a color or file type that cannot be used, a background file
 to copy that cannot be read, a background file that an exported image would replace, and characters in a slice's own
-script or style sheet that `latin1` cannot hold are errors, and nothing is written. Automation confined to read roots
+script or style sheet (or its `xmp`, `iframe`, `noembed` or `noframes` text) that `latin1` cannot hold are errors, and nothing is written. Automation confined to read roots
 gets settings without a `backgroundImage` file outside them, and an export that uses one is refused. The settings show a
 relative path unless it leads out of the page's folder, and an export checks the file it names from the page's folder.
 `webExport.settings` remembers the keys given and keeps the others. A preset saved in the dialog holds the output

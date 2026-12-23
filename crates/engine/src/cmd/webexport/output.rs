@@ -281,23 +281,35 @@ impl OutputSettings {
         }
     }
 
-    /// Refuse a cell's own HTML with characters the page's encoding has no byte for in a script or a style sheet, where a
-    /// numeric reference does not stand for its character.
+    /// Refuse a cell's own HTML with characters the page's encoding has no byte for in a script, a style sheet or another
+    /// of the [`RAW_ELEMENTS`], where a numeric reference does not stand for its character.
     pub(super) fn check_html(&self, html: &str) -> Result<(), String> {
         if self.encoding == PageEncoding::Utf8 {
             return Ok(());
         }
         let html = html.to_ascii_lowercase();
-        for element in ["script", "style"] {
-            let (start, end) = (format!("<{element}"), format!("</{element}"));
-            let mut rest = html.as_str();
-            while let Some(inside) = split_tag(rest, &start).and_then(|(_, after)| after_attributes(after)) {
-                let (text, next) = split_tag(inside, &end).unwrap_or((inside, ""));
-                if let Some(c) = text.chars().find(|c| latin1(*c).is_none()) {
-                    return Err(format!("a slice's {element} has `{c}`, which ISO 8859-1 cannot hold: set outputSettings.encoding to utf8"));
-                }
-                rest = next;
+        let mut rest = html.as_str();
+        while let Some((_, after)) = rest.split_once('<') {
+            rest = after;
+            if let Some(comment) = after.strip_prefix("!--") {
+                rest = after_comment(comment);
+                continue;
             }
+            if !after.trim_start_matches('/').starts_with(|c: char| c.is_ascii_alphabetic()) {
+                continue;
+            }
+            let name = after.split(ends_tag_name).next().unwrap_or(after);
+            let Some(inside) = after_attributes(&after[name.len()..]) else { break };
+            rest = inside;
+            let as_written = RAW_ELEMENTS.contains(&name);
+            if !as_written && !["textarea", "title"].contains(&name) {
+                continue;
+            }
+            let (text, next) = split_tag(inside, &format!("</{name}")).unwrap_or((inside, ""));
+            if let Some(c) = text.chars().find(|c| as_written && latin1(*c).is_none()) {
+                return Err(format!("a slice's {name} has `{c}`, which ISO 8859-1 cannot hold: set outputSettings.encoding to utf8"));
+            }
+            rest = next;
         }
         Ok(())
     }
@@ -307,10 +319,26 @@ impl OutputSettings {
     }
 }
 
-/// `html` before and after its first `tag` (`<script`, `</script`) whose name ends there: `</scripture>` ends no script.
+/// The elements whose text a browser takes as it is written: a numeric reference in them stands for no character.
+const RAW_ELEMENTS: [&str; 6] = ["script", "style", "xmp", "iframe", "noembed", "noframes"];
+
+/// Whether `c` ends the name of a tag.
+fn ends_tag_name(c: char) -> bool {
+    c.is_ascii_whitespace() || matches!(c, '/' | '>')
+}
+
+/// `html` before and after its first `tag` (`</script`) whose name ends there: `</scripture>` ends no script.
 fn split_tag<'a>(html: &'a str, tag: &str) -> Option<(&'a str, &'a str)> {
-    let ends = |rest: &str| rest.starts_with(|c: char| c.is_ascii_whitespace() || matches!(c, '/' | '>'));
-    html.match_indices(tag).map(|(at, _)| (&html[..at], &html[at + tag.len()..])).find(|(_, rest)| ends(rest))
+    html.match_indices(tag).map(|(at, _)| (&html[..at], &html[at + tag.len()..])).find(|(_, rest)| rest.starts_with(ends_tag_name))
+}
+
+/// What follows the comment whose text `html` starts with. Without its end it takes all of `html`.
+fn after_comment(html: &str) -> &str {
+    if let Some(after) = html.strip_prefix('>').or_else(|| html.strip_prefix("->")) {
+        return after;
+    }
+    let ends = ["-->", "--!>"].into_iter().filter_map(|end| html.find(end).map(|at| at + end.len()));
+    ends.min().map_or("", |at| &html[at..])
 }
 
 /// What follows the tag whose attributes `html` starts with. A `>` in a quoted value does not end the tag.
