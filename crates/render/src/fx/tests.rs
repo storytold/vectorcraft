@@ -7074,19 +7074,71 @@ fn a_zoomed_out_view_of_crosshatch_matches_the_whole_object() {
 }
 
 /// The content drawn for the Brush Strokes filters after it holds the colors they carry into view,
-/// some pixels more than the strokes are long, and a raster over its budget has wider pixels.
+/// some pixels more than the strokes are long.
 #[test]
 fn the_window_before_a_brush_stroke_filter_grows_by_its_pixels() {
-    use super::raster::{carried_window, widest_pixel};
+    use super::raster::carried_window;
     let view = Rect::new(0.0, 0.0, 10.0, 10.0);
     let crosshatch = Effect { id: "brushStrokes.crosshatch".into(), params: json!({"strength": 3}), visible: true };
     let after = vectorcraft_effects::raster_effects(&[crosshatch]);
     let past = |px: f64| carried_window(view, view, &after, 1.0, px).x1 - view.x1;
     let (small, wide) = (past(1.0), past(8.0));
     assert!(wide - small >= 7.0 * 8.0, "{small} with pixels a point wide, {wide} with 8 points");
-    assert_eq!(widest_pixel(false, PIXEL_BUDGET, PIXEL_BUDGET), 1.0);
-    assert_eq!(widest_pixel(false, 4.0 * PIXEL_BUDGET, PIXEL_BUDGET), 2.0);
-    assert_eq!(widest_pixel(true, 2.0 * DRAG_PIXEL_BUDGET, PIXEL_BUDGET), 2.0);
+}
+
+/// A raster cropped to a view holds the pixels its effects look across, as wide as they are in the
+/// raster that goes that far around the view: after many effects, and past a wide blur zoomed far
+/// in, where they are over 64 device pixels wide. When no raster can hold them, the content is not
+/// cropped.
+#[test]
+fn a_raster_cropped_to_the_view_holds_the_pixels_its_effects_look_across() {
+    use super::pixels::crop_budget;
+    use super::raster::{looks_around, view_margin};
+    let crosshatch = Effect { id: "brushStrokes.crosshatch".into(), params: json!({"strength": 3}), visible: true };
+    let blur = Effect { id: "blur.gaussian".into(), params: json!({"radius": 1000}), visible: true };
+    let after_blur = vec![blur, crosshatch.clone()];
+    let side = f64::from(crate::MAX_RASTER_SIDE);
+    let (w, h) = (2000.0, 1000.0);
+    for (name, effects, px, dragging, at_least) in [
+        ("one", vec![crosshatch.clone()], 8.0, false, 1.0),
+        ("a hundred", vec![crosshatch.clone(); 100], 8.0, false, 2.0),
+        ("a blur zoomed in", after_blur.clone(), 1.0 / 640.0, false, 65.0),
+        ("ten in a drag", vec![crosshatch.clone(); 10], 8.0, true, 2.0),
+        ("a blur in a drag", after_blur, 1.0 / 640.0, true, 65.0),
+    ] {
+        let chain = vectorcraft_effects::raster_effects(&effects);
+        assert_eq!(chain.len(), effects.len(), "{name}");
+        let (margin, widest) = view_margin(&chain, 1.0, px, (w, h), crop_budget(dragging)).expect(name);
+        // The raster around the view, its edges on whole pixels, and a pixel of it at the scale that fits.
+        let (rw, rh) = (w + 2.0 * margin + 1.0, h + 2.0 * margin + 1.0);
+        let wide = (rw * rh / crop_budget(dragging)).sqrt().max(rw / side).max(rh / side).max(1.0);
+        let looks: f64 = chain.iter().map(|fx| looks_around(fx, 1.0).unwrap() / px).sum();
+        let pixels: f64 = chain.iter().map(|fx| fx.pixels_around()).sum();
+        assert!(margin >= looks + pixels * wide, "{name}: {margin} px around the view for {looks} px and {pixels} pixels {wide} px wide");
+        assert!(widest >= wide && widest >= at_least, "{name}: pixels {wide} px wide, {widest} at most");
+    }
+    let many = vectorcraft_effects::raster_effects(&vec![crosshatch; 110]);
+    assert_eq!(view_margin(&many, 1.0, 8.0, (w, h), crop_budget(false)), None, "their pixels alone take up the budget");
+}
+
+/// The content drawn for a Brush Strokes filter after it reaches as far as the pixels of the
+/// filter's own raster are wide, which goes past the view: over its budget when the view alone is
+/// within it.
+#[test]
+fn the_window_before_a_brush_stroke_filter_counts_the_raster_past_the_view() {
+    use super::raster::{split_window, view_margin};
+    let crosshatch = Effect { id: "brushStrokes.crosshatch".into(), params: json!({"strength": 3}), visible: true };
+    let after = vectorcraft_effects::raster_effects(&[crosshatch]);
+    let (px, size, budget) = (8.0, (200.0, 200.0), 40_001.0);
+    let visible = Rect::new(0.0, 0.0, 1600.0, 1600.0);
+    let whole = visible.inflate(9000.0, 9000.0);
+    let (margin, widest) = view_margin(&after, 1.0, px, size, budget).unwrap();
+    assert!(widest > 1.1, "{widest}");
+    // Two device pixels of the margin are the raster's own.
+    let past = split_window(visible, whole, &after, 1.0, px, size, budget).x1 - visible.x1;
+    assert!(past >= (margin - 2.0) * px - 1e-6, "{past} pt around the view, where the filter's raster looks at {margin} px of {px} pt");
+    let many = vec![after[0].clone(); 10];
+    assert_eq!(split_window(visible, whole, &many, 1.0, px, size, budget), whole, "no raster within the budget holds their pixels");
 }
 
 /// The content drawn for the effects after it holds what they look at past the view, and all of the
@@ -7143,6 +7195,9 @@ fn dark_strokes_after_a_large_rasterize_image_takes_its_shares_from_the_whole_ob
     let part = Renderer::new().render(&d, 10, 10, Affine::translate((-25.0, -25.0)) * scale, &RenderOptions::default());
     RASTERIZE_BUDGET.set(budgets.0);
     PIXEL_CONTENT_BUDGET.set(budgets.1);
+    // Both show the darker rectangle, which is opaque.
+    assert_eq!(whole.pixel(30, 30)[3], 255, "in the whole object: {:?}", whole.pixel(30, 30));
+    assert_eq!(part.pixel(5, 5)[3], 255, "in a view of part of it: {:?}", part.pixel(5, 5));
     // The darker tone, 50 of 255 a channel, turns black.
     assert!(lum(whole.pixel(30, 30)) < 30, "in the whole object: {:?}", whole.pixel(30, 30));
     assert!(lum(part.pixel(5, 5)) < 30, "in a view of part of it: {:?}", part.pixel(5, 5));
