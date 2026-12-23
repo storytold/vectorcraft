@@ -3991,8 +3991,8 @@ fn status_rank(status: &str) -> usize {
 /// holds them) or overlap an object that is, as Show DCS Transparency Interactions marks them.
 fn dcs_transparency(d: &Document) -> BTreeSet<NodeId> {
     /// Each visible DCS image's id, bounds and whether it is transparent, and the bounds of each
-    /// other visible object with its own transparency; bounds are cut to `clip`, the bounds of the
-    /// clipping paths of the clip groups and layers holding the object.
+    /// other visible object with its own transparency; bounds are cut to `clip`, the box that the
+    /// clipping paths of the clip groups and layers holding the object clip to ([`Node::clip_box`]).
     fn walk(d: &Document, n: &Node, held: bool, clip: Option<Rect>, images: &mut Vec<(NodeId, Rect, bool)>, see_through: &mut Vec<Rect>) {
         if !n.visible {
             return;
@@ -4018,13 +4018,13 @@ fn dcs_transparency(d: &Document) -> BTreeSet<NodeId> {
             _ => {}
         }
         let Some(children) = n.children() else { return };
-        // A clip group's or clipping layer's first child clips the others.
-        let clip = match &n.kind {
-            NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. } => match children.first().and_then(|c| c.geometric_bounds()) {
-                Some(c) => Some(clip.map_or(c, |o| o.intersect(c))),
-                None => clip,
-            },
-            _ => clip,
+        // A clip group's or clipping layer's first child clips the others, and hides them all when
+        // nothing in it clips.
+        let clip = if n.clips() {
+            let Some(c) = children.first().and_then(|c| c.clip_box(None)) else { return };
+            Some(clip.map_or(c, |o| o.intersect(c)))
+        } else {
+            clip
         };
         for c in children {
             walk(d, c, held || own, clip, images, see_through);
