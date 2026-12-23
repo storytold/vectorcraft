@@ -594,6 +594,69 @@ fn a_plot_of_the_arts_bounds_keeps_what_a_group_paints_in_9_slice_symbol_art() {
     assert!(exact, "{b:?}");
 }
 
+/// A symbol instance in the clipping path of a clip group or a clipping layer, with 9-slice guides
+/// or without, clips nothing, so the plot is as large as the square that clips. The square paints
+/// nothing and still clips.
+#[test]
+fn a_plot_of_the_arts_bounds_leaves_out_instances_in_a_clipping_path() {
+    use craft_geom::{Affine, Rect};
+    use std::sync::Arc;
+    use vectorcraft_doc::{LayerColor, Node};
+    for (sliced, layer) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut d = vectorcraft_doc::Document::new(400.0, 400.0);
+        let panel = plot_rect(&mut d, Rect::new(0.0, 0.0, 100.0, 100.0), true);
+        plot_symbol(&mut d, "Panel", vec![panel], false);
+        if sliced {
+            d.set_symbol_nine_slice("Panel", Some(vectorcraft_doc::SymbolNineSlice::default()));
+        }
+        let square = plot_rect(&mut d, Rect::new(10.0, 20.0, 60.0, 80.0), false);
+        let wide = Arc::new(plot_instance(&mut d, "Panel", Affine::scale_non_uniform(3.0, 1.0)));
+        let mask = Arc::new(Node::group(d.alloc_id(), vec![square, wide]));
+        let art = plot_rect(&mut d, Rect::new(0.0, 0.0, 400.0, 400.0), true);
+        if layer {
+            let mut clip = Node::layer(d.alloc_id(), "Clipped", LayerColor::Preset(2));
+            *clip.children_mut().unwrap() = vec![mask, art];
+            clip.set_clips(true);
+            d.layers.push(Arc::new(clip));
+        } else {
+            let clip = Node::new(d.alloc_id(), NodeKind::Group { children: vec![mask, art], clip: true });
+            plot_on_layer(&mut d, clip);
+        }
+        let b = super::export_art_bounds(&d, "hpgl").unwrap();
+        let exact = [(b.x0, 10.0), (b.y0, 20.0), (b.x1, 60.0), (b.y1, 80.0)].iter().all(|(a, e)| (a - e).abs() < 1e-6);
+        assert!(exact, "9-slice guides: {sliced}, clipping layer: {layer}, {b:?}");
+    }
+}
+
+/// A non-printing sublayer in the clipping path of a clipping layer does not clip the plot, so the
+/// plot is as large as the square beside it, which paints nothing and still clips.
+#[test]
+fn a_plot_of_the_arts_bounds_leaves_non_printing_layers_in_a_clipping_path_out() {
+    use craft_geom::Rect;
+    use std::sync::Arc;
+    use vectorcraft_doc::{LayerColor, Node};
+    let mut d = vectorcraft_doc::Document::new(400.0, 400.0);
+    let layer = |d: &mut vectorcraft_doc::Document, members: Vec<Arc<Node>>| {
+        let mut l = Node::layer(d.alloc_id(), "Layer", LayerColor::Preset(2));
+        *l.children_mut().unwrap() = members;
+        l
+    };
+    let wide = plot_rect(&mut d, Rect::new(0.0, 0.0, 300.0, 100.0), true);
+    let mut unprinted = layer(&mut d, vec![wide]);
+    if let NodeKind::Layer { printable, .. } = &mut unprinted.kind {
+        *printable = false;
+    }
+    let square = plot_rect(&mut d, Rect::new(10.0, 20.0, 60.0, 80.0), false);
+    let mask = Arc::new(layer(&mut d, vec![square, Arc::new(unprinted)]));
+    let art = plot_rect(&mut d, Rect::new(0.0, 0.0, 400.0, 400.0), true);
+    let mut clip = layer(&mut d, vec![mask, art]);
+    clip.set_clips(true);
+    d.layers.push(Arc::new(clip));
+    let b = super::export_art_bounds(&d, "hpgl").expect("the square clips the art");
+    let exact = [(b.x0, 10.0), (b.y0, 20.0), (b.x1, 60.0), (b.y1, 80.0)].iter().all(|(a, e)| (a - e).abs() < 1e-6);
+    assert!(exact, "{b:?}");
+}
+
 /// A symbol without guides in the art of a symbol with 9-slice guides is measured without what the
 /// plot leaves out, in the placed art and in an instance of its own.
 #[test]
