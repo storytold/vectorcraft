@@ -179,7 +179,8 @@ pub enum Method {
     /// as it is.
     ScaleTints,
     /// The colour of average lightness becomes the new colour; lighter and darker ones become tints
-    /// and shades of it.
+    /// and shades of it. While the new color is the row's key color, that color's lightness is
+    /// measured from in place of the average.
     TintsShades,
     /// The row's most saturated colour becomes the new colour; the others turn by the same hue and
     /// keep their saturation and brightness.
@@ -358,7 +359,8 @@ fn clamped(c: Color) -> Color {
     }
 }
 
-/// How far (in Lab L) a color can be from a row's average lightness and still count as having it:
+/// How far (in Lab L) a color can be from the lightness Tints and Shades measures from and still
+/// count as having it:
 /// a color and its [`ColorKey`], which rounds, differ by less.
 const MEAN_L_SLACK: f32 = 0.05;
 
@@ -370,6 +372,8 @@ pub struct RowMap {
     method: Method,
     to: Color,
     key: Color,
+    /// The Lab L that Tints and Shades measures from: the row's average, or the key color's while
+    /// that is the new color, which leaves the key color as it is.
     mean_l: f32,
     /// Hue turn from the key colour to the new colour (Hue Shift).
     turn: f32,
@@ -382,6 +386,7 @@ impl RowMap {
     pub fn new(method: Method, row: &[Color], to: Color) -> Self {
         let key = method.key_color(row).unwrap_or(to);
         let mean_l = match method {
+            Method::TintsShades if same_color(key, to) => key.to_lab().l,
             Method::TintsShades => mean_l(&row.iter().map(|c| (*c, c.to_lab())).collect::<Vec<_>>()),
             _ => 0.0,
         };
@@ -435,11 +440,11 @@ impl RowMap {
         if same_color(c, self.key) { 1.0 } else { tint_of(c, self.key) }
     }
 
-    /// How much lighter (in Lab L) `c` is than the row's average, below 0 when it is darker. The key
-    /// color counts as the average while it is the new color, which leaves it as it is.
+    /// How much lighter (in Lab L) `c` is than the lightness Tints and Shades measures from, below 0
+    /// when it is darker.
     fn lighter(&self, c: Color) -> f32 {
         let d = c.to_lab().l - self.mean_l;
-        if d.abs() <= MEAN_L_SLACK || (same_color(c, self.key) && same_color(self.key, self.to)) { 0.0 } else { d }
+        if d.abs() <= MEAN_L_SLACK { 0.0 } else { d }
     }
 
     /// `c` as it is, in the new color's model when the row's colors take that.
@@ -1001,11 +1006,19 @@ mod tests {
         for method in [Method::PreserveTints, Method::ScaleTints] {
             assert!(same_color(RowMap::new(method, &[red, close_by], red).map(close_by), red), "{}", method.label());
         }
-        // Tints and Shades measures from the row's average lightness, which is not the key color's.
+        // Tints and Shades measures from the key color's lightness, not from the row's average.
         let (mid, light) = (Color::lab(60.0, 0.0, 0.0), Color::lab(60.6, 0.0, 0.0));
         let m = RowMap::new(Method::TintsShades, &[mid, light], mid);
         assert_eq!((m.map(mid), m.tint(mid)), (mid, Some(1.0)), "the key color is not shaded");
         assert!(m.map(light).to_lab().l > 60.0, "the lighter color still becomes a tint: {:?}", m.map(light));
+        // A color close to the key color stays close to it, however far off the average is.
+        let row = [20.0, 20.2, 80.0].map(|l| Color::lab(l, 0.0, 0.0));
+        let m = RowMap::new(Method::TintsShades, &row, row[1]);
+        assert_eq!(m.key(), row[1]);
+        for c in row {
+            assert!((m.map(c).to_lab().l - c.to_lab().l).abs() < 0.05, "{c:?} keeps its lightness: {:?}", m.map(c));
+        }
+        // With another new color, the average is measured from again.
         let darker = RowMap::new(Method::TintsShades, &[mid, light], Color::lab(40.0, 0.0, 0.0));
         assert!(darker.map(mid).to_lab().l < 40.0, "a new color is still shaded for the key color: {:?}", darker.map(mid));
         // The model the row asks for still applies.
@@ -1061,7 +1074,8 @@ mod tests {
         // At full brightness already: the way through HSB and back only rounds it.
         let bright = Color::rgb(1.0, 65.0 / 255.0, 35.0 / 255.0);
         assert_eq!(adjust(0.0, 0.5, 0.0, 0.0).apply(bright), bright);
-        assert_eq!(adjust(0.0, 0.5, 0.0, 0.0).apply(Color::rgb(1.2, 1.0, 1.0)), Color::rgb(1.0, 1.0, 1.0), "still clamped");
+        // A component out of range has the color key of its clamped value, and is still clamped.
+        assert_eq!(adjust(0.0, 0.5, 0.0, 0.0).apply(Color::rgb(1.2, 0.0, 0.0)), Color::rgb(1.0, 0.0, 0.0));
     }
 
     #[test]

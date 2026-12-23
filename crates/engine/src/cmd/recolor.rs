@@ -1959,9 +1959,11 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
                 Value::Null => Ok(None),
                 // Past the group's color swatches it adds nothing.
                 Value::String(k) if k == "keep" => Ok(own.get(i).copied()),
+                // In the order a row's new color takes them, so the same color given to both stays
+                // the same: the library's nearest color, the document's model, the adjustment.
                 v => color_value(v)
-                    .map(|c| adjust.apply(c))
-                    .map(|c| Some(in_doc_model(palette.as_ref().map_or(c, |pl| pl.nearest(c)))))
+                    .map(|c| palette.as_ref().map_or(c, |pl| pl.nearest(adjust.apply(c))))
+                    .map(|c| Some(mapped_adjust.apply(in_doc_model(c))))
                     .ok_or_else(|| bad(C, format!("bad colour {v} in groupColors"))),
             })
             .collect::<Result<_>>()?,

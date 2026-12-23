@@ -1202,6 +1202,23 @@ fn a_global_adjust_with_no_effect_keeps_the_link_to_the_groups_swatch() {
     assert_eq!(undo_steps(&s), undo);
 }
 
+/// With `model` "document" and a Global Adjust, one new color given to a row and to the group's
+/// swatch comes out the same in both, so the row's art stays linked to the swatch.
+#[test]
+fn a_group_color_is_converted_and_adjusted_as_its_rows_new_color() {
+    let mut s = session();
+    run(&mut s, "file.new", json!({"width": 400, "height": 200, "colorMode": "cmyk"}));
+    let [full, _] = inked(&mut s, Color::cmyk(0.0, 0.0, 0.0, 0.4), "global", 43.0);
+    run(&mut s, "swatch.newGroup", json!({"name": "Inks", "swatches": ["Ink"]}));
+    run(&mut s, "select.set", json!({"ids": [full.0]}));
+    let map = json!([{"from": ["cmyk 0 0 0 40"], "to": "#3366cc"}]);
+    let adjust = json!({"saturation": -50, "luminosity": 20});
+    run(&mut s, "recolor.apply", json!({"map": map, "group": "Inks", "groupColors": ["#3366cc"], "model": "document", "globalAdjust": adjust}));
+    let ink = s.doc().unwrap().doc.swatch("Ink").unwrap().paint.color().unwrap();
+    assert_eq!(ink.model(), vectorcraft_color::cms::Model::Cmyk);
+    assert_eq!(solid(&s, full), (ink, Some("Ink".into()), 1.0));
+}
+
 /// A row's `swatch` that is a global swatch of the group being rewritten with another color links
 /// nothing: the row's art takes the row's new color as with no swatch, in its own model and without
 /// the row's tint of the swatch. A swatch of the group that keeps its color still links the art.
