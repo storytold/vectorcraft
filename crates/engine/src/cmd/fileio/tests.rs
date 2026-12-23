@@ -507,18 +507,19 @@ fn by_name(filters: &[DialogFilter]) -> bool {
 fn open_filters_list_vectorcraft_first_and_the_others_by_name() {
     let others = |filter: &DialogFilter| filter.0 == "3D materials" || filter.1.iter().any(|e| opens_as_other(e));
     let materials: DialogFilter = ("3D materials", &["mtlx"]);
-    for (filters, all) in [
-        (open_filters_with([materials]).collect::<Vec<_>>(), "All readable files"),
-        (builtin_open_filters().collect(), "All readable files"),
-        (place_filters().collect(), "All placeable files"),
-        (place_dialog_filters().collect(), "All placeable files"),
+    for (filters, all, lists_others) in [
+        (open_filters_with([materials]).collect::<Vec<_>>(), "All readable files", true),
+        (builtin_open_filters().collect(), "All readable files", true),
+        (place_filters().collect(), "All placeable files", false),
+        (place_dialog_filters().collect(), "All placeable files", false),
     ] {
         let labels: Vec<_> = filters.iter().map(|f| f.0).collect();
         assert_eq!(labels[..2], [all, "VectorCraft"], "{labels:?}");
         let documents = filters[2..].iter().take_while(|f| !others(f)).count();
         let (documents, rest) = filters[2..].split_at(documents);
         assert!(by_name(documents) && by_name(rest), "{labels:?}");
-        assert!(rest.iter().all(others), "the documents come before the other files: {labels:?}");
+        assert_eq!(!rest.is_empty(), lists_others, "{labels:?}");
+        assert_eq!(rest.iter().find(|f| !others(f)), None, "the documents come before the other files: {labels:?}");
         // Formats added to `FORMATS` late are sorted in among the early ones, and case is ignored.
         let at = |label: &str| labels.iter().position(|l| *l == label).unwrap_or_else(|| panic!("no {label} filter: {labels:?}"));
         assert!(at("Affinity") < at("BMP") && at("PCX") < at("PDF") && at("Pixar") < at("PNG") && at("WebP") < at("WMF"), "{labels:?}");
