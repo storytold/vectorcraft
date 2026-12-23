@@ -942,6 +942,58 @@ fn a_brushed_strokes_paint_counts_for_the_cmyk_page_group_where_the_brush_uses_i
 }
 
 #[test]
+fn a_brushed_stroke_without_a_paint_on_type_does_not_count_for_the_cmyk_page_group() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter, store};
+    let mut art = rect(Rect::new(0.0, 0.0, 4.0, 4.0), Color::cmyk(1.0, 0.0, 0.0, 0.0));
+    art.appearance.fill_mut().unwrap().blend = BlendMode::Multiply;
+    let kind = BrushKind::Scatter(Scatter { art, ..Default::default() });
+    // A page the letters do not reach has no group, whether or not the object itself blends.
+    for (paint, blend, groups) in [
+        (Paint::solid(Color::BLACK), BlendMode::Normal, ["open", "none"]),
+        (Paint::None, BlendMode::Normal, ["none", "none"]),
+        (Paint::None, BlendMode::Multiply, ["open", "none"]),
+    ] {
+        let mut d = magenta(ColorMode::Cmyk);
+        store(&mut d, &[Brush { name: "Brush".into(), kind: kind.clone() }]);
+        let mut artboard = d.artboards[0].clone();
+        artboard.id += 1;
+        artboard.rect = Rect::new(100.0, 0.0, 200.0, 100.0);
+        d.artboards.push(artboard);
+        let style = CharStyle { size: 40.0, ..Default::default() };
+        let mut t = TextObject::point(Point::new(0.0, 0.0), "A", style);
+        t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(10.0, 10.0, 190.0, 90.0)) };
+        let mut n = Node::new(NodeId(0), NodeKind::Text(Box::new(t)));
+        let name = format!("painted: {}, {blend:?}", !paint.is_none());
+        let mut look = Appearance::basic(Paint::None, paint, 1.0);
+        look.stroke_mut().unwrap().brush = Some("Brush".into());
+        (n.appearance, n.blend) = (look.into(), blend);
+        add(&mut d, n);
+        assert_eq!([page_group(&d, 0), page_group(&d, 1)], groups, "{name}");
+    }
+}
+
+#[test]
+fn the_blend_mode_of_a_stroke_without_a_paint_leaves_the_cmyk_page_group_isolated() {
+    let line = || Node::path(NodeId(0), shapes::line((10.0, 50.0).into(), (90.0, 50.0).into()), Appearance::default());
+    let letters = || {
+        let style = CharStyle { size: 40.0, ..Default::default() };
+        Node::new(NodeId(0), NodeKind::Text(Box::new(TextObject::point(Point::new(20.0, 60.0), "A", style))))
+    };
+    for (name, object) in [("path", line()), ("type", letters())] {
+        for (paint, group) in [(Paint::solid(Color::BLACK), "open"), (Paint::None, "isolated")] {
+            let mut d = magenta(ColorMode::Cmyk);
+            add(&mut d, filled(0.5, BlendMode::Normal));
+            let mut look = Appearance::basic(Paint::None, paint, 1.0);
+            look.stroke_mut().unwrap().blend = BlendMode::Multiply;
+            let mut n = object.clone();
+            n.appearance = look.into();
+            add(&mut d, n);
+            assert_eq!(page_group(&d, 0), group, "{name}");
+        }
+    }
+}
+
+#[test]
 fn see_through_images_put_a_cmyk_page_in_a_group() {
     use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, SampleType, encode};
     let with_image = |png: Vec<u8>| {

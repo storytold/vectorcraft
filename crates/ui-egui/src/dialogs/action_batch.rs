@@ -399,26 +399,26 @@ impl StackDialog for BatchDialog {
         let shown = self.form.show(ui, label("Batch"), None, |ui, fields| {
             FieldGroup::new(label("Batch")).show(ui, |ui, _| {
                 Text::new(Label::from(name.clone())).show(ui);
-                select_row(ui, "Play:", &mut fields.source, &sources);
+                select_row(ui, tl_later!("Play:"), &mut fields.source, &sources);
                 if fields.source == BatchSource::Folder {
-                    folder_row(ui, "Source Folder:", &mut fields.folder, Folder::Source, &mut asked);
-                    Checkbox::new(Bind::bound(&mut fields.include_subdirs)).label(label("Include All Subdirectories")).show(ui);
+                    folder_row(ui, tl_later!("Source Folder:"), &mut fields.folder, Folder::Source, &mut asked);
+                    Checkbox::new(Bind::bound(&mut fields.include_subdirs)).label(label(tl_later!("Include All Subdirectories"))).show(ui);
                 } else {
                     Text::new(label("Uses every data set of the open document.")).shade(Shade::Muted).show(ui);
                 }
-                select_row(ui, "Destination:", &mut fields.destination, &destinations);
+                select_row(ui, tl_later!("Destination:"), &mut fields.destination, &destinations);
                 if fields.destination == BatchDestination::Folder {
-                    folder_row(ui, "Destination Folder:", &mut fields.destination_folder, Folder::Destination, &mut asked);
+                    folder_row(ui, tl_later!("Destination Folder:"), &mut fields.destination_folder, Folder::Destination, &mut asked);
                 }
                 if names_data_set_files(fields) {
                     select_row(ui, "File Name:", &mut fields.dataset_file_naming, &namings);
                 }
             });
             FieldGroup::new(label("Overrides")).show(ui, |ui, _| {
-                Checkbox::new(Bind::bound(&mut fields.override_open)).label(label("Override Action \"Open\" Commands")).show(ui);
-                Checkbox::new(Bind::bound(&mut fields.override_save)).label(label("Override Action \"Save\" Commands")).show(ui);
-                Checkbox::new(Bind::bound(&mut fields.override_export)).label(label("Override Action \"Export\" Commands")).show(ui);
-                Checkbox::new(Bind::bound(&mut fields.stop_on_error)).label(label("Stop on Errors")).show(ui);
+                Checkbox::new(Bind::bound(&mut fields.override_open)).label(label(tl_later!("Override Action \"Open\" Commands"))).show(ui);
+                Checkbox::new(Bind::bound(&mut fields.override_save)).label(label(tl_later!("Override Action \"Save\" Commands"))).show(ui);
+                Checkbox::new(Bind::bound(&mut fields.override_export)).label(label(tl_later!("Override Action \"Export\" Commands"))).show(ui);
+                Checkbox::new(Bind::bound(&mut fields.stop_on_error)).label(label(tl_later!("Stop on Errors"))).show(ui);
             });
             if warn {
                 Text::new(label("Each data set saves over the same file, which keeps only the last data set.")).shade(Shade::Muted).show(ui);

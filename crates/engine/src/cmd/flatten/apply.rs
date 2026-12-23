@@ -246,14 +246,15 @@ fn plan_keeping(
     let mut sc = Scratch::new(resources, o.clone());
     sc.alias_swatches = true;
     sc.placed_swatches = placed_swatches;
-    let (plain, mut outline_errors): (Vec<_>, Vec<_>) = art
+    let (plain, diagnostics): (Vec<_>, Vec<_>) = art
         .iter()
         .zip(roots)
         .map(|(n, &id)| {
             let plain = sc.plain_root(n, src, id, regions.map(|rs| OutlineOutput::new(rs, src, id)));
-            (plain, sc.outline_error.take())
+            (plain, (sc.outline_error.take(), std::mem::take(&mut sc.live_refused)))
         })
         .unzip();
+    let (mut outline_errors, live_refused): (Vec<_>, Vec<_>) = diagnostics.into_iter().unzip();
     sc.prepare_patterns();
     drop(reads);
     sc.refresh_image_alpha();
@@ -261,9 +262,12 @@ fn plan_keeping(
     // Each object as its clip groups and clipping layers show it.
     let clipped: Vec<Node> = plain.iter().zip(roots).map(|(n, id)| clipped_by_ancestors(src, *id, n, None)).collect();
     let reaches: Vec<Option<Rect>> = plain.iter().zip(&clipped).map(|(n, c)| reach(n).zip(reach(c)).map(|(a, b)| a.intersect(b))).collect();
-    // Baking the art placed documents show can have added images.
-    let see_through: Vec<bool> =
-        plain.iter().map(|n| o.shows_transparency(&sc.doc, n) || o.draws_see_through_image(n) || shows_transparent_tiles(&sc.doc, n, o)).collect();
+    // Baking the art placed documents show can have added images. Unexpanded live art has unknown transparency.
+    let see_through: Vec<bool> = plain
+        .iter()
+        .zip(live_refused)
+        .map(|(n, refused)| refused || o.shows_transparency(&sc.doc, n) || o.draws_see_through_image(n) || shows_transparent_tiles(&sc.doc, n, o))
+        .collect();
     let cmyk = src.color_mode == ColorMode::Cmyk;
     // The Flattener Preview's transparent objects include the colorized images kept in their ink.
     let source = FlattenOptions { overprinting_colorize: Default::default(), ..o.clone() };

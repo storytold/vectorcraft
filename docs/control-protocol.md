@@ -107,7 +107,14 @@ What is confined: the requests themselves, the frames that carry input they inje
 and window captures. The person at the keyboard is not: files opened from the command line, Finder or a
 file dialog, and everything done with the mouse and keyboard, work as usual. The preferences that move
 folders the app reads or writes on its own (Additional Fonts Folder, Additional Plug-ins Folder, Data
-Recovery's folder, the Templates folder) can only be pointed inside the roots by automation. The app's own folders
+Recovery's folder, the Templates folder) can only be pointed inside the roots by automation. An Additional
+Fonts Folder or Additional Plug-ins Folder that automation chose under roots stays confined after a restart: the app
+reads only what is inside it, not what links lead to outside it, until the person clears the field in Preferences,
+chooses OK and sets the folder again. A client without roots can lift the limit with the same steps; when a
+client under roots takes them, the folder it sets is confined again. When the record saved with such a folder names a
+different folder, for example after two open windows or an earlier version saved different folders, the app does not
+read it until it is cleared and set again. A folder saved without a record, as earlier versions saved it, is read as
+before. The app's own folders
 (preferences, Data Recovery, the library folders, VectorCraft's Fonts folder) are not confined, since no
 agent names a path there. A path is checked, then opened: another program that swaps in a link between
 the two can still win that race. The font files that `text.findFontFiles` and `text.addFontFiles` read are
@@ -503,7 +510,8 @@ space and the 5 pt window edges move and resize the window. Preferences › User
 Interface › System Title Bar (`systemTitleBar`, read when the app starts) gives the window its OS decorations back
 instead: the OS title then shows the active document (`*name — VectorCraft` with unsaved changes) and the app bar
 drops its brand mark. On Linux the app bar also drops its brand mark whenever the desktop draws the window's frame, with
-System Title Bar on or off. On macOS the window buttons are centred on the app bar; the web build is unchanged.
+System Title Bar on or off. The ArtCraft mark left of Home stays in every frame; a click on it opens About
+VectorCraft (`help.about`). On macOS the window buttons are centred on the app bar; the web build is unchanged.
 
 On Linux and the BSDs, Preferences › User Interface › VectorCraft Title Bar on Every Desktop (`appTitleBar`, read
 when the app starts, off by default) turns off the desktop's frame and uses the app bar as the title bar in the
