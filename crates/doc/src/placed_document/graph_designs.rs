@@ -384,4 +384,64 @@ mod tests {
         assert_eq!(GraphDesign::clean_name(new).as_ref(), Some(new));
         assert_eq!(designs(&d.layers[0]), [new.as_str(), new.as_str()]);
     }
+
+    /// A design of the document or of a placed file that would pass the objects a design holds with
+    /// the art of the file placed in it shows that file's preview, so opening the save keeps the
+    /// design. One that fits shows the art.
+    #[test]
+    fn designs_too_large_with_their_placed_art_are_saved_with_its_preview() {
+        let mut png = vec![];
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([0, 200, 0, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let png = Arc::new(png);
+        let mut file = Document::new(40.0, 20.0);
+        file.graph_designs.push(design("Coin", placed_node(20, "inner")));
+        let many = || vec![square(Color::BLACK); GraphDesign::MAX_NODES];
+        give(&mut file, ["inner", "placed:older-large/inner"], Document::new(40.0, 20.0), many());
+        file.images.get_mut("inner").unwrap().proxy = Some(png.clone());
+        let mut d = Document::new(200.0, 200.0);
+        d.graph_designs = vec![
+            design("Own", placed_node(21, "own-large")),
+            design("Small", placed_node(22, "own-small")),
+            design("Outer", placed_node(23, "own-outer")),
+        ];
+        // A file without a preview, which holds one that is too large and has one.
+        let mut outer = Document::new(40.0, 20.0);
+        give(&mut outer, ["inner", "placed:own-outer/inner"], Document::new(40.0, 20.0), many());
+        outer.images.get_mut("inner").unwrap().proxy = Some(png.clone());
+        give(&mut d, ["own-outer"; 2], outer, vec![placed_node(24, "inner")]);
+        give(&mut d, ["own-large"; 2], Document::new(40.0, 20.0), many());
+        give(&mut d, ["own-small"; 2], Document::new(40.0, 20.0), vec![square(Color::BLACK)]);
+        for key in ["own-large", "own-small"] {
+            d.images.get_mut(key).unwrap().proxy = Some(png.clone());
+        }
+        give(&mut d, ["older-large"; 2], file, vec![graph("Coin", "Coin")]);
+        // An image of the document that has the key the preview would take, with other bytes.
+        let other = ImageBlob::new("image/png", vec![1]);
+        let taken = ImageBlob::new("image/png", png.to_vec()).content_key();
+        d.images.insert(taken.clone(), other.clone());
+        let mut d = older(d, vec![placed_node(10, "older-large")]);
+        assert_eq!(d.images[&taken], other);
+        // What opening the save and saving it again do.
+        d.tidy_graph_designs();
+        d.drop_placed_resources();
+        assert_eq!(held(&d), ["Own", "Small", "Outer", "Coin"]);
+        for i in [0, 3] {
+            let NodeKind::Image(image) = &d.graph_designs[i].art.kind else { panic!("{} shows an image", d.graph_designs[i].name) };
+            assert_eq!((image.width, image.height, image.xf), (2, 2, Affine::scale_non_uniform(20.0, 10.0)));
+            assert_eq!(d.images[&image.key].bytes, png);
+        }
+        let [small, outer] = [1, 2].map(|i| {
+            let (mut paths, mut images) = (0, vec![]);
+            walk_all(&d.graph_designs[i].art, &mut |n| match &n.kind {
+                NodeKind::Path { .. } => paths += 1,
+                NodeKind::Image(image) => images.push(d.images[&image.key].bytes.clone()),
+                _ => {}
+            });
+            (paths, images)
+        });
+        assert_eq!(small, (1, vec![]), "a design that fits keeps the art");
+        assert_eq!(outer, (0, vec![png]), "a file in a file without a preview shows its own");
+    }
 }

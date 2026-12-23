@@ -1238,6 +1238,11 @@ pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd:
     if !new_designs.is_empty() && dst.graph_designs.len() + new_designs.len() > GraphDesign::MAX {
         return Err(super::super::bad(cmd, format!("a document keeps at most {} graph designs", GraphDesign::MAX)));
     }
+    // The graphs of a file can name any number of designs that it lacks, whose names are not free.
+    if let Some((name, _)) = new_designs.iter().find(|(_, new)| new.chars().count() > GraphDesign::MAX_NAME) {
+        let message = format!("no name of at most {} characters is free for the graph design {name:?}", GraphDesign::MAX_NAME);
+        return Err(super::super::bad(cmd, message));
+    }
 
     // Nothing below fails.
     if let Some(plan) = plan {
@@ -2036,6 +2041,35 @@ mod reference_tests {
             assert_eq!(target.graph_designs.len(), 2);
             assert_eq!(target.graph_designs[1].name, marker);
         }
+    }
+
+    /// Placing fails and leaves the document as it was when the graphs name every numbered variant
+    /// of a long name that fits, as designs their file lacks.
+    #[test]
+    fn placement_refuses_a_design_without_a_free_name_that_fits() {
+        let name = "C".repeat(GraphDesign::MAX_NAME);
+        let (mut source, mut target) = (Document::new(10.0, 10.0), Document::new(10.0, 10.0));
+        source.graph_designs.push(design(&name, square(900, Color::WHITE)));
+        target.graph_designs.push(design(&name, square(900, Color::BLACK)));
+        let stem = GraphDesign::numbered_stem(&name);
+        let naming = |last: usize| {
+            let mut named = graph(&name, &name);
+            named.extras_mut().graph.as_mut().unwrap().series_markers.extend((2..=last).map(|i| Some(format!("{stem} {i}"))));
+            named
+        };
+        let mut art = [naming(9_998)];
+        adopt(&mut target.clone(), &source, &mut art, "file.place").unwrap();
+        assert_eq!(designs_in(&art[0]), [format!("{stem} 9999"), format!("{stem} 9999")]);
+
+        let mut art = [naming(9_999)];
+        assert!(adopt(&mut target, &source, &mut art, "file.place").is_err());
+        assert_eq!((target.graph_designs.len(), designs_in(&art[0])), (1, [name.clone(), name.clone()]));
+
+        // The same design under a numbered name, which no graph names for another, is used.
+        target.graph_designs.push(design(&format!("{stem} 10"), square(900, Color::WHITE)));
+        art[0].extras_mut().graph.as_mut().unwrap().series_markers.retain(|marker| marker.as_deref() != Some(target.graph_designs[1].name.as_str()));
+        adopt(&mut target, &source, &mut art, "file.place").unwrap();
+        assert_eq!((target.graph_designs.len(), designs_in(&art[0])), (2, [format!("{stem} 10"), format!("{stem} 10")]));
     }
 
     /// Two designs that look the same, whose long names are cut to the same start, get a free name

@@ -18111,7 +18111,9 @@ or in `options` (`file.formatOptions {format}` lists them with their values):
   art it shows. The designs that the art's graphs name for their columns, bars and markers are saved with it. A design
   that differs from the document's of that name gets a free name (`Coin 2`), and the graphs name it so. A graph drops
   the name of a design that its file does not hold, or that would pass the 1,000 designs a document keeps, when the
-  document has a design under that name.
+  document has a design under that name. In a design that would hold more than 2,000 objects, the most a design can have,
+  with the art of the documents placed in it, those documents are saved as images of their previews. When it would hold
+  more all the same, for example because a preview is missing, opening the saved file drops the design.
 - `embedProfiles` (default true) carries the ICC profiles the document is tagged with that were loaded from files;
   opening the file installs them where they are missing (a warning names one that can't be used).
 - `pdfCompatible`: native files (default true) also carry a PDF of every artboard (`pdf` in the file). This makes saves
