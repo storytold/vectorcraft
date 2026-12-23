@@ -237,10 +237,8 @@ fn type_is_a_paragraph_in_stacking_order_and_the_rest_is_an_artifact() {
 
 #[test]
 fn mixed_direction_text_has_actual_text() {
-    let db = vectorcraft_text::FontDb::global();
-    let Some(face) =
-        ["Arial", "Noto Sans Hebrew", "DejaVu Sans", "Liberation Sans"].into_iter().filter_map(|f| db.face(f, "Regular")).find(|f| f.covers('ש'))
-    else {
+    let Some(face) = super::hebrew_face() else {
+        eprintln!("SKIPPED: mixed_direction_text_has_actual_text; no font covers Hebrew");
         return;
     };
     let text = "Latin שלום end";
@@ -254,9 +252,8 @@ fn mixed_direction_text_has_actual_text() {
 #[test]
 fn mixed_direction_text_starting_before_a_path_has_actual_text() {
     let db = vectorcraft_text::FontDb::global();
-    let Some(face) =
-        ["Arial", "Noto Sans Hebrew", "DejaVu Sans", "Liberation Sans"].into_iter().filter_map(|f| db.face(f, "Regular")).find(|f| f.covers('ש'))
-    else {
+    let Some(face) = super::hebrew_face() else {
+        eprintln!("SKIPPED: mixed_direction_text_starting_before_a_path_has_actual_text; no font covers Hebrew");
         return;
     };
     let text = "Latin שלום end";
@@ -323,7 +320,8 @@ fn bent_text_on_a_path_has_actual_text() {
     assert!(layout.glyphs.iter().filter(|g| !g.off_path && g.len > 0).map(|g| g.byte).is_sorted());
     let pdf = tagged(&doc(vec![Node::new(NodeId(0), NodeKind::Text(Box::new(t)))]), json!({}));
     let [p] = &read(&pdf)[..] else { panic!("one paragraph") };
-    assert!(p.content.contains("TJ") && p.content.contains(" Do"), "{p:?}");
+    // Each glyph on the path is placed on its own, so it is shown by `Tj`, with no spacing array.
+    assert!(p.content.contains("Tj") && p.content.contains(" Do"), "{p:?}");
     assert_eq!(p.actual.as_deref(), Some(text));
 }
 
@@ -388,9 +386,9 @@ fn a_stroked_type_clip_with_an_empty_fill_has_one_paragraph() {
 
 #[test]
 fn type_in_knockout_masks_does_not_add_paragraphs() {
+    // Its opacity does not define its knockout shape, so the type below it is drawn through a mask.
     let mut upper = type_at(60.0, "Upper");
     upper.opacity = 0.5;
-    upper.knockout_shape = true;
     let mut group = Node::group(NodeId(0), vec![Arc::new(type_at(60.0, "Lower")), Arc::new(upper)]);
     group.knockout = vectorcraft_doc::Knockout::On;
     let pdf = tagged(&doc(vec![group]), json!({"advanced": {"outlineText": true}}));

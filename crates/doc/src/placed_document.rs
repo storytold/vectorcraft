@@ -28,7 +28,9 @@ use serde::{Deserialize, Serialize};
 use vectorcraft_color::swatch::{REGISTRATION, registration};
 use vectorcraft_color::{Color, Paint, Swatch};
 
-use crate::{Appearance, AppearanceItem, Document, ImageBlob, ImageObject, LinkInfo, Node, NodeKind, PatternDef, PlacementOptions, Symbol};
+use crate::{
+    Appearance, AppearanceItem, Document, GraphDesign, ImageBlob, ImageObject, LinkInfo, Node, NodeKind, PatternDef, PlacementOptions, Symbol,
+};
 
 mod graph_designs;
 use graph_designs::PlacedDesigns;
@@ -230,6 +232,18 @@ impl PlacedDocument {
         let px = Affine::scale_non_uniform(self.width / w as f64, self.height / h as f64);
         Some(ImageObject { key: self.key.clone(), width: w, height: h, xf: self.xf * px, link: None, placement: Default::default(), pixels: None })
     }
+
+    /// The preview saved in `blob`, this object's, as [`Self::preview_image`] shows it, with the
+    /// image it shows: one of its own, under its content key, with a number when `held` gives other
+    /// bytes for that.
+    fn own_preview<'a>(&self, blob: &ImageBlob, held: impl Fn(&str) -> Option<&'a ImageBlob>) -> Option<(ImageObject, ImageBlob)> {
+        let bytes = preview_bytes(blob)?;
+        let blob = preview_blob(bytes);
+        let content = blob.content_key();
+        let numbered = (2..).map(|i| format!("{content}-{i}"));
+        let key = std::iter::once(content.clone()).chain(numbered).find(|key| held(key).is_none_or(|b| b.bytes == blob.bytes))?;
+        Some((ImageObject { key, ..self.preview_image(bytes)? }, blob))
+    }
 }
 
 /// The art of a placed document as its file holds it, for a [`FileArtHook`].
@@ -406,37 +420,62 @@ impl Document {
 
     /// Every placed document (those in the art they show too) replaced by a plain group of that
     /// art, for apps that don't know them: call it on [`Self::with_placed_art`]'s copy. The designs
-    /// that the art's graphs name join the document's. Only the subtrees holding one are copied.
+    /// that the art's graphs name join the document's. In a graph design that would hold more than
+    /// [`GraphDesign::MAX_NODES`] objects with that art, which opening the file would remove, a placed
+    /// document with a preview becomes an image of it. Only the subtrees holding one are copied.
     pub fn placed_as_groups(&mut self) {
         fn holds(n: &Node) -> bool {
             let mut hit = false;
             walk_all(n, &mut |c| hit |= matches!(c.kind, NodeKind::PlacedDocument(_)));
             hit
         }
-        fn update(n: &mut Arc<Node>, doc: &Document, designs: &PlacedDesigns) {
+        // With `previews`, a placed document that has a preview becomes an image of it, which joins them.
+        fn update(n: &mut Arc<Node>, doc: &Document, designs: &PlacedDesigns, previews: &mut Option<BTreeMap<String, ImageBlob>>) {
             if !holds(n) {
                 return;
             }
             if let NodeKind::PlacedDocument(p) = &n.kind {
-                let mut g = crate::live::expanded_group_hooks(n, crate::live::Hooks { symbols: Some(doc), ..Default::default() });
-                g.appearance = n.appearance.clone();
-                designs.rename_in(&mut g, &p.key);
-                *n = Arc::new(g);
+                if let Some(images) = previews
+                    && let Some((image, blob)) =
+                        doc.images.get(&p.key).and_then(|blob| p.own_preview(blob, |key| doc.images.get(key).or_else(|| images.get(key))))
+                {
+                    images.insert(image.key.clone(), blob);
+                    Arc::make_mut(n).kind = NodeKind::Image(Box::new(image));
+                } else {
+                    let mut g = crate::live::expanded_group_hooks(n, crate::live::Hooks { symbols: Some(doc), ..Default::default() });
+                    g.appearance = n.appearance.clone();
+                    designs.rename_in(&mut g, &p.key);
+                    *n = Arc::new(g);
+                }
             }
             // The art shown may hold placed documents too.
             let n = Arc::make_mut(n);
             if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
-                update(&mut m.art, doc, designs);
+                update(&mut m.art, doc, designs, previews);
             }
             for c in n.children_mut().into_iter().flatten() {
-                update(c, doc, designs);
+                update(c, doc, designs, previews);
             }
         }
         if self.has_placed() {
             let designs = PlacedDesigns::join(self);
             let doc = self.clone();
             for root in roots_mut(self) {
-                update(root, &doc, &designs);
+                update(root, &doc, &designs, &mut None);
+            }
+            let mut previews = Some(BTreeMap::new());
+            for (design, before) in self.graph_designs.iter_mut().zip(&doc.graph_designs) {
+                if design.art.count_with_masks() <= GraphDesign::MAX_NODES || !holds(&before.art) {
+                    continue;
+                }
+                let mut art = before.art.clone();
+                update(&mut art, &doc, &designs, &mut previews);
+                if art.count_with_masks() <= GraphDesign::MAX_NODES {
+                    design.art = art;
+                }
+            }
+            for (key, blob) in previews.into_iter().flatten() {
+                self.images.entry(key).or_insert(blob);
             }
             // The groups use the resources and swatches that were mounted, so they are the document's own.
             self.placed_reads.mounted = Default::default();
@@ -1002,8 +1041,18 @@ pub fn read(p: &PlacedDocument, bytes: &Arc<Vec<u8>>) -> Option<Arc<ReadDocument
 
 /// Read the saved preview, whether its bytes are stored directly or beside the full file.
 pub fn read_saved_preview(p: &PlacedDocument, blob: &ImageBlob) -> Option<Arc<ReadDocument>> {
-    let preview = if blob.is_proxy() { &blob.bytes } else { blob.proxy.as_ref()? };
-    read_preview(p, preview)
+    read_preview(p, preview_bytes(blob)?)
+}
+
+/// The preview saved in a placed document's `blob`.
+fn preview_bytes(blob: &ImageBlob) -> Option<&Arc<Vec<u8>>> {
+    if blob.is_proxy() { Some(&blob.bytes) } else { blob.proxy.as_ref() }
+}
+
+/// Preview `bytes` as an image of its own.
+fn preview_blob(bytes: &Arc<Vec<u8>>) -> ImageBlob {
+    let mime = if bytes.starts_with(&[0xff, 0xd8]) { "image/jpeg" } else { "image/png" };
+    ImageBlob { mime: mime.into(), bytes: bytes.clone(), proxy: None, file_font: Default::default() }
 }
 
 /// `p`'s preview (`bytes`) read as art: one image filling the box.
@@ -1016,8 +1065,7 @@ fn read_preview(p: &PlacedDocument, bytes: &Arc<Vec<u8>>) -> Option<Arc<ReadDocu
     let mut doc = Document::new(frame.width().max(1.0), frame.height().max(1.0));
     doc.layers.clear();
     doc.swatches.clear();
-    let mime = if bytes.starts_with(&[0xff, 0xd8]) { "image/jpeg" } else { "image/png" };
-    doc.images.insert("preview".into(), ImageBlob { mime: mime.into(), bytes: bytes.clone(), proxy: None, file_font: Default::default() });
+    doc.images.insert("preview".into(), preview_blob(bytes));
     doc.placed_preview_keys.insert("preview".into());
     let xf = Affine::scale_non_uniform(frame.width() / w as f64, frame.height() / h as f64);
     let im = ImageObject { key: "preview".into(), width: w, height: h, xf, link: None, placement: Default::default(), pixels: None };
@@ -1509,12 +1557,15 @@ fn relinked(read: Arc<ReadDocument>, links: &PlacedSwatchLinks) -> Arc<ReadDocum
     }
 }
 
-/// The colors of the symbols and patterns `d` holds under `prefix` linked by `links`. Those of a
-/// document placed in that file are under `placed:<prefix><key>/`, which does not start with
-/// `prefix`: they take the links of their own file.
+/// The colors of the symbols and patterns that mounting added to `d` under `prefix` linked by
+/// `links`. Those of a document placed in that file are under `placed:<prefix><key>/`, which does
+/// not start with `prefix`: they take the links of their own file. The document's own resources
+/// keep their links, those under such names included.
 pub fn relink_resources(d: &mut Document, prefix: &str, links: &PlacedSwatchLinks) {
-    let symbols = d.symbols.iter_mut().filter(|s| s.name.starts_with(prefix)).map(|s| &mut s.art);
-    let tiles = d.patterns.iter_mut().filter(|p| p.name.starts_with(prefix)).flat_map(|p| &mut p.art);
+    let mounted = d.placed_reads.mounted.clone();
+    let added = |names: &BTreeSet<String>, name: &String| name.starts_with(prefix) && names.contains(name);
+    let symbols = d.symbols.iter_mut().filter(|s| added(&mounted.symbols, &s.name)).map(|s| &mut s.art);
+    let tiles = d.patterns.iter_mut().filter(|p| added(&mounted.patterns, &p.name)).flat_map(|p| &mut p.art);
     for art in symbols.chain(tiles) {
         crate::swatches::map_shared_solid_paints(art, &mut |_, link, _| links.relink(link));
     }
@@ -1702,6 +1753,10 @@ mod tests {
         prime(&p, blob.bytes.clone(), (file, art, frame));
         let mut host = Document::new(200.0, 200.0);
         host.swatches.extend([spot("Clash", white), spot("Same", black), spot("Lost", white)]);
+        // Resources of the document, under names that the file's could have.
+        let kept = "placed:separated-swatches/Kept";
+        host.symbols.push(Symbol { name: kept.into(), art: filled("Clash"), dynamic: false });
+        host.patterns.push(PatternDef::new(kept, vec![filled("Clash")]));
         host.images.insert(p.key.clone(), blob);
         let n = Node::new(NodeId(7), NodeKind::PlacedDocument(Box::new(p.clone())));
         host.insert(Some(host.layers[0].id), 0, n.clone()).unwrap();
@@ -1727,6 +1782,10 @@ mod tests {
             assert_eq!(links(&badge.art), [Some(own.to_owned())]);
             let ghost = d.symbols.iter().find(|s| s.name == "placed:separated-swatches/Ghost").unwrap();
             assert_eq!(links(&ghost.art), [None]);
+            let symbol = d.symbols.iter().find(|s| s.name == kept).unwrap();
+            for art in [&symbol.art, &d.pattern(kept).unwrap().art[0]] {
+                assert_eq!(links(art), [Some("Clash".to_owned())], "the document's own keeps its link");
+            }
             let private: Vec<_> = d.private_placed_swatches().iter().map(|(key, w)| (key.as_str(), w.name.as_str())).collect();
             assert_eq!(private, [(own, "Own")]);
             assert_eq!(d.swatch(own), Some(&spot(own, black)));

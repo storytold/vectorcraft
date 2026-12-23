@@ -246,8 +246,8 @@ pub struct NodeExtras {
     /// save it.
     pub repeater_copies: bool,
     /// The group holds the art given in place of a symbol instance. Pathfinder operations draw
-    /// its paths with the group's opacity and blend mode, as they do an instance's. Documents do
-    /// not save it.
+    /// its paths with the group's opacity and blend mode, as they do an instance's. Expand Envelope
+    /// keeps such groups in the document, so files save it.
     pub instance_art: bool,
 }
 

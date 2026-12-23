@@ -1,3 +1,8 @@
+#[cfg(not(target_arch = "wasm32"))]
+use craft::font_catalog::{Catalog, FaceInfo, FontFileError};
+
+#[cfg(not(target_arch = "wasm32"))]
+use super::PathBuf;
 use super::build::{style_italic, style_weight};
 #[cfg(not(target_arch = "wasm32"))]
 use super::dirs::sfnt_of;
@@ -131,14 +136,106 @@ pub(super) fn enumerate_faces_with_status(data: &[u8]) -> (Vec<(u32, FaceStyle)>
     (styles, unreadable)
 }
 
-/// The font files held by the file at `path`: its contents, or for a suitcase font the fonts in
-/// its resource fork ([`crate::suitcase`]). None when it can't be read.
+/// What [`cataloged_fonts`] read of a cataloged font file.
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) fn font_files(path: &Path) -> Vec<Vec<u8>> {
+#[derive(Default)]
+pub(super) struct CatalogedFonts {
+    /// The font files it holds: its contents, or for a suitcase font the fonts in its resource
+    /// fork ([`crate::suitcase`]). None when it can't be read.
+    pub(super) fonts: Vec<Vec<u8>>,
+    /// The bytes read, those of a file longer than the limit included (at most one past it). A
+    /// suitcase font's fork counts once for each font looked for in it.
+    pub(super) bytes: u64,
+    /// The file, or the fork read once for each font, is longer than the limit: no font is given.
+    pub(super) too_long: bool,
+}
+
+/// Reads the font file that holds `faces`, faces of `catalog` with one path, no further than one
+/// byte past `max_len`. The file is opened as the catalog opens it ([`FaceInfo::open_file`]): one
+/// found in a confined folder ([`Catalog::set_confined_dirs`]) that a link now leads out of that
+/// folder is not read, and neither is a path that no longer names a regular file. Of a suitcase
+/// font, only the fonts `faces` are in are read.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn cataloged_fonts(catalog: &Catalog, faces: &[FaceInfo], max_len: u64) -> CatalogedFonts {
+    use std::io::Read;
+    let Some((face, path)) = faces.iter().find_map(|f| Some((f, f.path.as_deref()?))) else { return CatalogedFonts::default() };
     if crate::suitcase::is_suitcase(path) {
-        return crate::suitcase::read_fonts(path);
+        let mut fonts: Vec<&FaceInfo> = faces.iter().collect();
+        fonts.sort_by_key(|f| f.index);
+        fonts.dedup_by_key(|f| f.index);
+        let load = |font: &&FaceInfo, most: u64| catalog.load_within(font, most).map(|data| data.bytes.to_vec());
+        return suitcase_fonts(&fonts, max_len, || crate::suitcase::fork_len(path), load);
     }
-    std::fs::read(path).into_iter().collect()
+    let Ok(file) = face.open_file() else { return CatalogedFonts::default() };
+    let most = max_len.saturating_add(1);
+    let len = file.metadata().map_or(0, |m| m.len()).min(most);
+    let mut data = Vec::new();
+    if data.try_reserve_exact(usize::try_from(len).unwrap_or(usize::MAX)).is_err() || file.take(most).read_to_end(&mut data).is_err() {
+        return CatalogedFonts::default();
+    }
+    let bytes = data.len() as u64;
+    if bytes > max_len {
+        return CatalogedFonts { bytes, too_long: true, ..Default::default() };
+    }
+    CatalogedFonts { fonts: vec![data], bytes, too_long: false }
+}
+
+/// [`cataloged_fonts`] of a suitcase font. `load` reads one of `fonts`, and for each of them the
+/// whole resource fork again, no further than one byte past the length it is given. `fork_len` gives
+/// the fork's length now. All those reads together are within `max_len`, or none is made; when the
+/// fork grows meanwhile, the read that passes what is left of `max_len` is the last one.
+#[cfg(not(target_arch = "wasm32"))]
+fn suitcase_fonts<T>(
+    fonts: &[T],
+    max_len: u64,
+    fork_len: impl Fn() -> u64,
+    mut load: impl FnMut(&T, u64) -> Result<Vec<u8>, FontFileError>,
+) -> CatalogedFonts {
+    let mut len = fork_len();
+    if fonts.len() > 1 && len.saturating_mul(fonts.len() as u64) > max_len {
+        return CatalogedFonts { too_long: true, ..Default::default() };
+    }
+    let mut out = CatalogedFonts::default();
+    for font in fonts {
+        // Without a limit, the catalog reads the start of a fork longer than it reads whole.
+        let left = if max_len == u64::MAX { max_len } else { max_len.saturating_sub(out.bytes) };
+        let read = load(font, left);
+        // The catalog doesn't tell how much it read: the longer of the fork's lengths before and
+        // after the read counts, as the fork may have been written meanwhile.
+        let before = std::mem::replace(&mut len, fork_len());
+        let fork_read = before.max(len).min(left);
+        match read {
+            Ok(data) => {
+                out.bytes = out.bytes.saturating_add(fork_read.max(data.len() as u64));
+                out.fonts.push(data);
+            }
+            // The fork was read, and holds the font no more.
+            Err(FontFileError::NotAFont) => out.bytes = out.bytes.saturating_add(fork_read),
+            Err(FontFileError::TooLarge { size, .. }) => {
+                return CatalogedFonts { bytes: out.bytes.saturating_add(size), too_long: true, ..Default::default() };
+            }
+            // The read failed, perhaps part way. The catalog doesn't tell how much was read: the
+            // fork counts whole, so the reads keep to the limit.
+            Err(FontFileError::Io(e)) if !matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied) => {
+                out.bytes = out.bytes.saturating_add(fork_read);
+            }
+            // Removed, no longer readable, or outside its confined folder: nothing was read.
+            Err(_) => {}
+        }
+    }
+    out
+}
+
+/// `faces` with a file, those of one file together, the files in path order.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn faces_by_file(faces: impl IntoIterator<Item = FaceInfo>) -> std::collections::BTreeMap<PathBuf, Vec<FaceInfo>> {
+    let mut files = std::collections::BTreeMap::<PathBuf, Vec<FaceInfo>>::new();
+    for face in faces {
+        if let Some(path) = face.path.clone() {
+            files.entry(path).or_default().push(face);
+        }
+    }
+    files
 }
 
 /// The tables holding glyphs the font engine draws: TrueType, CFF, CFF2 and VARC outlines, and
@@ -147,40 +244,44 @@ pub(super) fn font_files(path: &Path) -> Vec<Vec<u8>> {
 #[cfg(not(target_arch = "wasm32"))]
 const OUTLINE_TABLES: [&[u8; 4]; 6] = [b"glyf", b"CFF ", b"CFF2", b"VARC", b"sbix", b"CBDT"];
 
-/// The styles of every face in the font file at `path` ([`face_styles`]), reading only its table
-/// directories and `name`, `fvar` and `OS/2` tables (and the `cmap` table of a face that may set
-/// Thai, [`may_set_thai`]): a scan opens hundreds of font files, many of
-/// them megabytes long. Faces without outlines the font engine draws (no [`OUTLINE_TABLES`] table)
-/// are left out.
+/// The styles of every face in the font file that holds `face`, a face of `catalog`
+/// ([`face_styles`]), reading only its table directories and `name`, `fvar` and `OS/2` tables (and
+/// the `cmap` table of a face that may set Thai, [`may_set_thai`]): a font menu reads hundreds of
+/// font files, many of them megabytes long. Faces without outlines the font engine draws (no
+/// [`OUTLINE_TABLES`] table) are left out. The file is opened as [`cataloged_fonts`] opens it; of a
+/// suitcase font, only the font `face` is in is read.
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) fn file_face_names(path: &Path) -> Vec<FaceStyle> {
-    file_face_names_reading(path, MAX_FACES, u64::MAX, true)
+pub(super) fn cataloged_face_names(catalog: &Catalog, face: &FaceInfo) -> Vec<FaceStyle> {
+    if face.path.as_deref().is_some_and(crate::suitcase::is_suitcase) {
+        return match catalog.load(face) {
+            Ok(data) => reader_face_names_within(std::io::Cursor::new(data.bytes), MAX_FACES, u64::MAX, true),
+            Err(_) => vec![],
+        };
+    }
+    match face.open_file() {
+        Ok(file) => reader_face_names_within(file, MAX_FACES, u64::MAX, true),
+        Err(_) => vec![],
+    }
 }
 
-/// [`file_face_names`], reading at most `max_faces` faces and `max_read` bytes of the file in all,
-/// and no `cmap` table: a face's [`FontTraits::thai`] is false. A suitcase font's resource fork is
-/// read whole when it is at most `max_read` bytes long, and the limits then apply to each of its
-/// fonts; a longer fork gives none.
+/// The styles of the faces in the font file at `path`, a file the user picked rather than one the
+/// scan cataloged ([`cataloged_face_names`]), reading at most `max_faces` faces and `max_read`
+/// bytes of the file in all, and no `cmap` table: a face's [`FontTraits::thai`] is false. A suitcase
+/// font's resource fork is read whole when it is at most `max_read` bytes long, and the limits then
+/// apply to each of its fonts; a longer fork gives none.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn file_face_names_within(path: &Path, max_faces: u32, max_read: u64) -> Vec<FaceStyle> {
-    file_face_names_reading(path, max_faces, max_read, false)
-}
-
-/// [`file_face_names_within`], reading the `cmap` table of a face that may set Thai when
-/// `read_cmap` is true.
-#[cfg(not(target_arch = "wasm32"))]
-fn file_face_names_reading(path: &Path, max_faces: u32, max_read: u64, read_cmap: bool) -> Vec<FaceStyle> {
     if crate::suitcase::is_suitcase(path) {
         if crate::suitcase::fork_len(path) > max_read {
             return vec![];
         }
         return crate::suitcase::read_fonts(path)
             .into_iter()
-            .flat_map(|font| reader_face_names_within(std::io::Cursor::new(font), max_faces, max_read, read_cmap))
+            .flat_map(|font| reader_face_names_within(std::io::Cursor::new(font), max_faces, max_read, false))
             .collect();
     }
     match std::fs::File::open(path) {
-        Ok(file) => reader_face_names_within(file, max_faces, max_read, read_cmap),
+        Ok(file) => reader_face_names_within(file, max_faces, max_read, false),
         Err(_) => vec![],
     }
 }
@@ -193,13 +294,13 @@ pub(super) fn opened_face_names(font: &super::OpenedFont, max_faces: u32, max_re
         return vec![];
     }
     crate::suitcase::fonts_within(fork, max_read)
-        .0
         .into_iter()
         .flat_map(|font| reader_face_names_within(std::io::Cursor::new(font), max_faces, max_read, false))
         .collect()
 }
 
-/// [`file_face_names_reading`] for the font file `file` reads.
+/// The styles of at most `max_faces` faces in the font file `file` reads, reading at most
+/// `max_read` bytes of it, and the `cmap` table of a face that may set Thai when `read_cmap` is true.
 #[cfg(not(target_arch = "wasm32"))]
 fn reader_face_names_within(mut file: impl std::io::Read + std::io::Seek, max_faces: u32, max_read: u64, read_cmap: bool) -> Vec<FaceStyle> {
     use std::io::SeekFrom;
@@ -295,5 +396,76 @@ pub fn is_suitcase(path: &Path) -> bool {
     {
         let _ = path;
         false
+    }
+}
+
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod tests {
+    use std::cell::{Cell, RefCell};
+
+    use super::*;
+
+    /// Each read of a suitcase font's fork counts, one that finds no font in it too, and each is
+    /// given what the reads before it left of the limit.
+    #[test]
+    fn every_read_of_a_suitcase_fork_counts_towards_the_limit() {
+        let limits = RefCell::new(vec![]);
+        let read = suitcase_fonts(
+            &[0, 1, 2],
+            300,
+            || 100,
+            |font, most| {
+                limits.borrow_mut().push(most);
+                if *font == 1 { Err(FontFileError::NotAFont) } else { Ok(vec![0; 40]) }
+            },
+        );
+        assert_eq!((read.fonts.len(), read.bytes, read.too_long), (2, 300, false));
+        assert_eq!(*limits.borrow(), [300, 200, 100]);
+
+        // A file that can't be opened, or is outside its confined folder, is not read.
+        let failing = |kind: std::io::ErrorKind| suitcase_fonts(&[0, 1], 300, || 100, |_, _| Err(FontFileError::Io(kind.into())));
+        let refused = failing(std::io::ErrorKind::PermissionDenied);
+        assert_eq!((refused.fonts.len(), refused.bytes, refused.too_long), (0, 0, false));
+        // One that fails part way counts whole.
+        let failed = failing(std::io::ErrorKind::UnexpectedEof);
+        assert_eq!((failed.fonts.len(), failed.bytes, failed.too_long), (0, 200, false));
+    }
+
+    /// A fork that grows between two reads is read no further than the limit for both, and the bytes
+    /// of the first read count with those of the second.
+    #[test]
+    fn a_suitcase_fork_that_grows_between_reads_keeps_to_the_limit() {
+        let len = Cell::new(100);
+        let read = suitcase_fonts(
+            &[0, 1],
+            250,
+            || len.get(),
+            |font, most| {
+                if *font == 0 {
+                    return Ok(vec![0; 40]);
+                }
+                len.set(200);
+                assert_eq!(most, 150);
+                Err(FontFileError::TooLarge { size: most + 1, max: most })
+            },
+        );
+        assert_eq!((read.fonts.len(), read.bytes, read.too_long), (0, 251, true));
+    }
+
+    /// The read of a fork that is shortened right after it counts at the length the fork had.
+    #[test]
+    fn a_suitcase_fork_that_shrinks_after_a_read_counts_at_its_earlier_length() {
+        let len = Cell::new(100);
+        let read = suitcase_fonts(
+            &[0, 1],
+            250,
+            || len.get(),
+            |_, _| {
+                len.set(50);
+                Ok(vec![0; 40])
+            },
+        );
+        assert_eq!((read.fonts.len(), read.bytes, read.too_long), (2, 150, false));
     }
 }

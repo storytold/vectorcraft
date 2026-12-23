@@ -785,7 +785,8 @@ pub fn stage_maps(effects: &[Effect], at: &[usize], staged: &craft_geom::PathDat
     let mut maps = vec![Affine::IDENTITY];
     for &i in at {
         let e = effects.get(i)?;
-        let p = merged_params(&e.id, &e.params);
+        let mut p = merged_params(&e.id, &e.params);
+        crate::distort::pin_reference(&e.id, &mut p, |back| cur.transformed(back).bounds());
         let (m, copies) = crate::distort::transform_map(b, &p, 0);
         if copies == 0 {
             maps.iter_mut().for_each(|x| *x = m * *x);

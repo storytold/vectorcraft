@@ -11,7 +11,7 @@ use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 use vectorcraft_render::effects::{has_random, settle_random};
 
 use super::super::{Result, bad};
-use super::adopt::{adopt_in_turn, each_mut, placed_documents};
+use super::adopt::{adopt_beside, each_mut, placed_documents};
 
 /// A copy of `d` in which the placed documents that the objects in `n`, a live object of `d`, show
 /// give art that names the copy's resources; `None` when they show no placed document. The files
@@ -34,7 +34,6 @@ pub(crate) fn with_placed_art(d: &Document, n: &Node, own: &HashSet<NodeId>, cmd
     let mut doc = d.clone();
     let mut shown: BTreeMap<String, Shown> = BTreeMap::new();
     let mut nested = 0;
-    let mut missing = None;
     // Files are read in the order of how deep they are, so a file that is placed at several depths
     // is read for the least of them.
     while let Some((p, depth)) = waiting.pop_front() {
@@ -60,7 +59,8 @@ pub(crate) fn with_placed_art(d: &Document, n: &Node, own: &HashSet<NodeId>, cmd
                 settle_symbols(source.get_or_insert_with(|| Document::clone(&file.doc)));
             }
             settle_random(&mut art[0]);
-            adopt_in_turn(&mut doc, source.as_ref().unwrap_or(&file.doc), &mut art, &mut missing, cmd)?;
+            let beside: Vec<&Node> = shown.values().filter_map(|entry| Some(&entry.art.as_ref()?.1)).collect();
+            adopt_beside(&mut doc, source.as_ref().unwrap_or(&file.doc), &mut art, &beside, cmd)?;
             for q in placed_documents(&doc, &art) {
                 entry.inner.push(q.key.clone());
                 waiting.push_back((q, depth + 1));
@@ -165,37 +165,73 @@ fn previews_by_content(d: &Document, art: &mut Node) -> Option<Document> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vectorcraft_doc::{EnvelopeKind, LinkInfo, OpacityMask, PageBox, PlacedDocument};
+    use vectorcraft_doc::{EnvelopeKind, GraphDesign, GraphSpec, ImageBlob, LinkInfo, OpacityMask, PageBox, PlacedDocument};
+
+    /// Object `id`: the file stored under `key`.
+    fn file(id: u64, key: &str) -> Node {
+        let file = PlacedDocument {
+            link: LinkInfo::new(format!("{key}.vectorcraft")),
+            key: key.into(),
+            bounding: false,
+            page_box: PageBox::Crop,
+            width: 10.0,
+            height: 10.0,
+            xf: craft_geom::Affine::IDENTITY,
+            placement: Default::default(),
+        };
+        Node::new(NodeId(id), NodeKind::PlacedDocument(Box::new(file)))
+    }
+
+    fn envelope(content: Node) -> Node {
+        let warp = EnvelopeKind::Warp { style: "arc".into(), bend: 0.0, h: 0.0, v: 0.0, horizontal: true, version: 0 };
+        let kind = NodeKind::Envelope {
+            content: vec![Arc::new(content)],
+            kind: Box::new(warp),
+            fidelity: 100.0,
+            editing: false,
+            options: Default::default(),
+            frame: Box::new(craft_geom::Affine::IDENTITY),
+        };
+        Node::new(NodeId(100), kind)
+    }
+
+    /// The design of one file does not come in under the name that a graph of a file before it
+    /// gives for a design it lacks. A file after it lets go of that name.
+    #[test]
+    fn the_design_of_a_file_does_not_draw_the_graphs_of_another() {
+        // Sets the reader of placed files.
+        let _session = crate::Session::new();
+        let square = |id: u64| Node::path(NodeId(id), craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0)), Default::default());
+        let bytes = |design: bool| {
+            let mut d = Document::new(10.0, 10.0);
+            if design {
+                d.graph_designs.push(GraphDesign { name: "Coin".into(), art: Arc::new(square(900)) });
+            }
+            let mut graph = Node::group(NodeId(200), vec![Arc::new(square(201))]);
+            graph.extras_mut().graph = Some(Box::new(GraphSpec { series_markers: vec![Some("Coin".into())], ..Default::default() }));
+            d.insert(d.default_layer(), 0, graph).unwrap();
+            vectorcraft_format::save_file(&d)
+        };
+        for (first, design) in [(false, "Coin 2"), (true, "Coin")] {
+            let mut d = Document::new(10.0, 10.0);
+            let keys = [("graphs-of-another-a", first), ("graphs-of-another-b", !first)];
+            for (key, design) in keys {
+                d.images.insert(key.into(), ImageBlob::new("application/json", bytes(design)));
+            }
+            let both = Node::group(NodeId(101), vec![Arc::new(file(102, keys[0].0)), Arc::new(file(103, keys[1].0))]);
+            let live = envelope(both);
+            d.insert(d.default_layer(), 0, live.clone()).unwrap();
+            let shown = with_placed_art(&d, &live, &HashSet::new(), "object.envelope.expand").unwrap().unwrap();
+            let names: Vec<_> = shown.graph_designs.iter().map(|g| g.name.as_str()).collect();
+            assert_eq!(names, [design], "the file with the design is first: {first}");
+        }
+    }
 
     /// The files in an envelope's own opacity mask, which stays live when the envelope expands,
     /// are left out; those in its content are not.
     #[test]
     fn the_files_in_an_envelopes_own_mask_are_left_out() {
-        let placed = |id: u64| {
-            let file = PlacedDocument {
-                link: LinkInfo::new("card.vectorcraft"),
-                key: "card".into(),
-                bounding: false,
-                page_box: PageBox::Crop,
-                width: 10.0,
-                height: 10.0,
-                xf: craft_geom::Affine::IDENTITY,
-                placement: Default::default(),
-            };
-            Node::new(NodeId(id), NodeKind::PlacedDocument(Box::new(file)))
-        };
-        let envelope = |content: Node| {
-            let warp = EnvelopeKind::Warp { style: "arc".into(), bend: 0.0, h: 0.0, v: 0.0, horizontal: true, version: 0 };
-            let kind = NodeKind::Envelope {
-                content: vec![Arc::new(content)],
-                kind: Box::new(warp),
-                fidelity: 100.0,
-                editing: false,
-                options: Default::default(),
-                frame: Box::new(craft_geom::Affine::IDENTITY),
-            };
-            Node::new(NodeId(100), kind)
-        };
+        let placed = |id: u64| file(id, "card");
         let mut d = Document::new(10.0, 10.0);
         d.insert(d.default_layer(), 0, placed(101)).unwrap();
         let reads = |n: &Node| with_placed_art(&d, n, &HashSet::new(), "object.envelope.expand").unwrap().is_some();

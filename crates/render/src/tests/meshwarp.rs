@@ -111,6 +111,110 @@ fn a_half_transparent_image_is_half_transparent_where_its_warp_pieces_overlap() 
     }
 }
 
+/// `d` drawn 120 × 120 px over transparency at `scale` px a point, turned by `angle` radians, the
+/// point (50, 50) in the middle at (60, 60) plus `off` px each way: the pixels that lie inside
+/// `area` (points) by more than 1.5 px whose alpha is more than 4 off `want`, with that alpha (the
+/// first few), and how many pixels lie there.
+fn uneven_at(d: &Document, (scale, angle, off): (f64, f64, f64), area: Rect, want: u8) -> (Vec<(u32, u32, u8)>, usize) {
+    let view = Affine::translate((60.0 + off, 60.0 + off)) * Affine::rotate(angle) * Affine::scale(scale) * Affine::translate((-50.0, -50.0));
+    let r = Renderer::new().render(d, 120, 120, view, &RenderOptions { background: None, ..Default::default() });
+    // A pixel's corners are 0.71 px from its center.
+    let area = area.inflate(-2.3 / scale, -2.3 / scale);
+    let (mut out, mut looked) = (vec![], 0);
+    for y in 0..120 {
+        for x in 0..120 {
+            if !area.contains(view.inverse() * Point::new(f64::from(x) + 0.5, f64::from(y) + 0.5)) {
+                continue;
+            }
+            looked += 1;
+            let a = r.pixel(x, y)[3];
+            if a.abs_diff(want) > 4 && out.len() < 8 {
+                out.push((x, y, a));
+            }
+        }
+    }
+    (out, looked)
+}
+
+/// Where the edges between the pieces cross pixels, the image keeps its own alpha: the pieces'
+/// stored overlap is less than a pixel at these scales.
+#[test]
+fn no_seams_show_between_the_warp_pieces_at_a_pixel_a_point_or_less() {
+    // GUARDS: a pixel on the edge between two pieces, whole in neither, let the page show through.
+    let same = |p: Point| p;
+    for masked in [false, true] {
+        let d = warped(&same, masked, false, |_| {});
+        for view in [(1.0, 0.0, 0.5), (1.0, 0.4, 0.0), (0.25, 0.0, 0.0), (0.25, 0.7, 0.3), (0.1, 0.0, 0.5)] {
+            let (off, looked) = uneven_at(&d, view, Rect::new(10.0, 10.0, 90.0, 90.0), 128);
+            assert_eq!(off, vec![], "masked {masked}, view {view:?}");
+            assert!(looked >= 9, "masked {masked}, view {view:?}: {looked} pixels");
+        }
+    }
+}
+
+/// The canvas draws an envelope around an opaque image without seams before Object › Expand cuts it.
+#[test]
+fn no_seams_show_in_an_image_a_live_envelope_bends() {
+    use vectorcraft_doc::live::{EnvelopeKind, WARP_NET};
+    // GUARDS: the 16 × 16 cells of an 80 pt image overlapped by a tenth of a point.
+    let mut d = Document::new(100.0, 100.0);
+    d.images.insert("pic".into(), ImageBlob::png(png(255)));
+    let im = ImageObject {
+        key: "pic".into(),
+        width: 4,
+        height: 4,
+        xf: Affine::translate((10.0, 10.0)) * Affine::scale(20.0),
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let content = vec![Arc::new(Node::new(d.alloc_id(), NodeKind::Image(Box::new(im))))];
+    let kind = EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: WARP_NET };
+    let envelope = NodeKind::Envelope {
+        content,
+        kind: Box::new(kind),
+        fidelity: 100.0,
+        editing: false,
+        options: Default::default(),
+        frame: Box::new(Affine::IDENTITY),
+    };
+    let envelope = Node::new(d.alloc_id(), envelope);
+    d.insert(Some(d.layers[0].id), 0, envelope).unwrap();
+    let (off, looked) = uneven_at(&d, (1.0, 0.0, 0.0), Rect::new(35.0, 40.0, 65.0, 60.0), 255);
+    assert_eq!(off, vec![]);
+    assert!(looked > 300, "{looked} pixels");
+}
+
+/// The pieces reach into each other and not past the image's own edges.
+#[test]
+fn the_warp_pieces_do_not_widen_the_image() {
+    let same = |p: Point| p;
+    for masked in [false, true] {
+        let d = warped(&same, masked, false, |_| {});
+        // The image covers (2.5, 2.5) to (22.5, 22.5).
+        let r = Renderer::new().render(&d, 25, 25, Affine::scale(0.25), &RenderOptions { background: None, ..Default::default() });
+        for i in 0..25 {
+            for (x, y) in [(1, i), (23, i), (i, 1), (i, 23)] {
+                assert_eq!(r.pixel(x, y)[3], 0, "masked {masked}: ({x}, {y})");
+            }
+        }
+        assert!(r.pixel(12, 12)[3] > 120, "masked {masked}: the image draws");
+    }
+}
+
+/// A piece draws past its own bounds, over its neighbors: an edit of one piece draws the whole image
+/// again.
+#[test]
+fn a_changed_warp_piece_draws_the_whole_image_again() {
+    let same = |p: Point| p;
+    let old = warped(&same, false, false, |_| {});
+    let mut new = old.clone();
+    let group = old.layers[0].children().unwrap()[0].id;
+    new.node_mut(group).unwrap().children_mut().unwrap().remove(9);
+    let Changed::Area(area) = changed(&old, &new) else { panic!("an area") };
+    assert!(area.x0 <= 10.0 && area.y0 <= 10.0 && area.x1 >= 90.0 && area.y1 >= 90.0, "{area:?}");
+}
+
 #[test]
 fn the_images_opacity_applies_once_over_the_warp_pieces() {
     let same = |p: Point| p;

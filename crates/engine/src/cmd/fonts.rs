@@ -49,7 +49,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Font List",
             [],
             None,
-            "{family?, style?} → {families: [names]} sorted: the bundled fonts, fonts added and the fonts installed on the system (none on the web), each the family's English (canonical) name for `text.setStyle` and documents (without the system's hidden families, whose names start with a dot, nor on macOS the installed families the system does not list as available; they still resolve by name). Preferences › Type › Show Font Names in English only changes the UI menu labels, not this list; with family: {family, styles: [names] (upright styles by weight, then italics; an error that includes any font folder problems when the family isn't available), axes: [{tag, name, min, default, max, value, hidden}] (a variable font's variation axes, the Character panel's Variable Font sliders, with `value` the setting of `style`, else of the first style; empty for a static font; `hidden`: the font asks for the axis not to be shown)}; either form adds `warnings: [lines]` when the `fonts` folder a desktop build reads most fonts from has problems (not found, written for another build, a font file missing, of another size or not a readable font)",
+            "{family?, style?} → {families: [names]}: the active document's composite fonts by name, then, sorted together, the bundled fonts, fonts added and the fonts installed on the system (none on the web), each the family's English (canonical) name for `text.setStyle` and documents (without the system's hidden families, whose names start with a dot, nor on macOS the installed families the system does not list as available; they still resolve by name). Preferences › Type › Show Font Names in English only changes the UI menu labels, not this list; with family: {family, styles: [names] (upright styles by weight, then italics; an error that includes any font folder problems when the family isn't available), axes: [{tag, name, min, default, max, value, hidden}] (a variable font's variation axes, the Character panel's Variable Font sliders, with `value` the setting of `style`, else of the first style; empty for a static font; `hidden`: the font asks for the axis not to be shown)}; either form adds `warnings: [lines]` when the `fonts` folder a desktop build reads most fonts from has problems (not found, written for another build, a font file missing, of another size or not a readable font)",
             always,
             font_list
         ),
@@ -1787,8 +1787,9 @@ impl FontScope {
     }
 }
 
-fn font_list(_: &mut Session, p: &Value) -> Result<Value> {
+fn font_list(s: &mut Session, p: &Value) -> Result<Value> {
     let db = vectorcraft_text::FontDb::global();
+    let _fonts = super::compositefonts::lend_active(s, db);
     let result = match str_param(p, "family") {
         Some(family) => {
             if !db.has_family(family) {
@@ -1848,9 +1849,10 @@ pub(crate) fn font_unavailable(command: &str, message: impl Into<String>) -> sup
 /// The most families `text.similarFonts` takes as its `limit`.
 const MAX_SIMILAR: u64 = 100_000;
 
-fn similar_fonts(_: &mut Session, p: &Value) -> Result<Value> {
+fn similar_fonts(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "text.similarFonts";
     let db = vectorcraft_text::FontDb::global();
+    let _fonts = super::compositefonts::lend_active(s, db);
     let family = match p.get("family") {
         Some(Value::String(f)) if !f.trim().is_empty() => f.as_str(),
         Some(Value::String(_)) | None => return Err(bad(C, "`family` is required")),
@@ -1877,7 +1879,7 @@ fn similar_fonts(_: &mut Session, p: &Value) -> Result<Value> {
 
 /// `text.glyphCategories`: the OpenType categories of a font's glyphs
 /// ([`vectorcraft_text::FontFace::glyph_categories`]).
-fn glyph_categories(_: &mut Session, p: &Value) -> Result<Value> {
+fn glyph_categories(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "text.glyphCategories";
     let text = |key: &str| match p.get(key) {
         None | Some(Value::Null) => Ok(None),
@@ -1886,6 +1888,7 @@ fn glyph_categories(_: &mut Session, p: &Value) -> Result<Value> {
     };
     let family = text("family")?.ok_or_else(|| bad(C, "missing `family`"))?;
     let db = vectorcraft_text::FontDb::global();
+    let _fonts = super::compositefonts::lend_active(s, db);
     if !db.has_family(family) {
         return Err(font_unavailable(C, format!("font family `{family}` is not available")));
     }
@@ -1949,6 +1952,7 @@ pub(crate) fn rescan(s: &mut Session, _: &Value) -> Result<Value> {
     } else {
         false
     };
+    let _fonts = super::compositefonts::lend_active(s, db);
     let mut report = json!({ "families": db.menu_family_list().len(), "faces": faces });
     if selection_lost {
         report["warning"] = json!(super::FONT_REFLOW_SELECTION_WARNING);

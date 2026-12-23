@@ -334,17 +334,30 @@ fn set_params<const N: usize>(e: &mut Effect, values: [(&str, f64); N]) {
 
 /// Makes Transform effect `e` follow `a`, the linear part of the placement: it scales, turns and
 /// reflects the placed art as it did the art of the file ([`Turn::placed`]), about the point that
-/// its reference point is placed at, and its move takes `moves`. A random move that turns, and one
+/// its reference point is placed at ([`crate::distort::REFERENCE_MAP`] where the bounds of the
+/// placed art do not have that point), and its move takes `moves`. A random move that turns, and one
 /// longer than the effect takes once placed, keep the file's values and take `moves` as their
-/// [`crate::distort::MOVE_MAP`].
+/// [`crate::distort::MOVE_MAP`]. A move that the file's own map takes past the largest reach
+/// follows as the file draws it, except a random one, whose limit then applies once placed.
 fn follow_transform_effect(e: &mut Effect, a: Affine, moves: Affine) {
     let p = crate::merged_params(&e.id, &e.params);
     let num = |key, default| crate::util::num(&p, key, default);
     let flag = |key| crate::util::flag(&p, key, false);
     let random = flag("random");
-    let offset = crate::distort::move_values(&p);
+    let mut offset = crate::distort::move_values(&p);
+    let mut map = moves;
     // Art placed in a file that is itself placed can have a map already.
-    let map = crate::distort::move_map(&p).map_or(moves, |inner| moves * inner);
+    if let Some(inner) = crate::distort::move_map(&p) {
+        let drawn = crate::distort::mapped_move(inner, offset);
+        if random || drawn.to_point() == inner * offset.to_point() {
+            map = moves * inner;
+        } else {
+            // The file draws the move at the largest reach: the placement takes that move.
+            let long = crate::distort::MAX_REACH / crate::distort::MAX_MOVE;
+            offset = drawn / long;
+            map = moves * Affine::scale(long);
+        }
+    }
     let to = map * offset.to_point();
     let fits = to.x.abs().max(to.y.abs()) <= crate::distort::MAX_MOVE;
     let [xx, xy, yx, yy, _, _] = map.as_coeffs();
@@ -375,16 +388,26 @@ fn follow_transform_effect(e: &mut Effect, a: Affine, moves: Affine) {
         e.params["reflectX"] = serde_json::json!(placed.reflect[0]);
         e.params["reflectY"] = serde_json::json!(placed.reflect[1]);
     }
-    // The bounds of the art keep their corners under reflections and quarter turns only.
-    if keeps_axes(a) || swaps_axes(a) {
-        let at = num("reference", 4.0).clamp(0.0, 8.0) as usize;
-        let to = a * Point::new((at % 3) as f64 - 1.0, (at / 3) as f64 - 1.0);
-        let near = SAME * largest(a);
+    // The bounds of the art keep their corners under reflections and quarter turns only. Under any
+    // other placement the effect finds its point on the bounds that the art has in its file. A move
+    // alone is the same about every point, but Random can take a part of a full turn.
+    let whole = crate::distort::reference_map(&p).map_or(a, |inner| a * inner);
+    if keeps_axes(whole) || swaps_axes(whole) {
+        let at = crate::distort::reference(&p);
+        let to = whole * Point::new((at % 3) as f64 - 1.0, (at / 3) as f64 - 1.0);
+        let near = SAME * largest(whole);
         let step = |v: f64| if v.abs() <= near { 1 } else { usize::from(v > 0.0) * 2 };
         let placed = step(to.y) * 3 + step(to.x);
         if placed != at {
             e.params["reference"] = serde_json::json!(placed);
         }
+        if let Some(p) = e.params.as_object_mut() {
+            p.remove(crate::distort::REFERENCE_MAP);
+        }
+    } else if whole.is_finite() && turn != Turn::NONE {
+        let [xx, xy, yx, yy, _, _] = whole.as_coeffs();
+        set_params(e, []);
+        e.params[crate::distort::REFERENCE_MAP] = serde_json::json!([xx, xy, yx, yy]);
     }
 }
 
@@ -398,6 +421,8 @@ struct Turn {
 }
 
 impl Turn {
+    const NONE: Self = Self { rotate: 0.0, scale: [100.0, 100.0], reflect: [false, false] };
+
     fn linear(self) -> Affine {
         let [x, y] = self.signed();
         Affine::rotate(-self.rotate.to_radians()) * Affine::scale_non_uniform(x, y)
@@ -505,6 +530,73 @@ fn follow_look(look: &mut Appearance, a: Affine, up: Later) -> Later {
     below
 }
 
+/// Gives the Transform effects in `n`, art of a placed document that joins a document, only the
+/// parameters that the effect's dialog and commands show ([`plain_transform`]), in its opacity masks
+/// too.
+pub fn plain_transforms(n: &mut Node) {
+    if !holds_placed_transform(n) {
+        return;
+    }
+    let plain = |look: &mut Appearance| {
+        look.effects.iter_mut().for_each(plain_transform);
+        look.items.iter_mut().flat_map(|item| item.effects_mut()).for_each(plain_transform);
+    };
+    if look_holds(&n.appearance, is_placed_transform) {
+        plain(&mut n.appearance);
+    }
+    if let NodeKind::Text(t) = &mut n.kind
+        && let Some(path) = t.type_path_paint.as_deref_mut()
+    {
+        plain(path);
+    }
+    if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
+        plain_transforms(Arc::make_mut(&mut mask.art));
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        plain_transforms(Arc::make_mut(c));
+    }
+}
+
+/// Puts the [`crate::distort::MOVE_MAP`] of Transform effect `e` into its move and drops
+/// [`crate::distort::SCALE_SHARES_SWAPPED`]. A move over the longest one the effect takes becomes
+/// that long in its own direction. With Random on, the move and scales then take shares of the
+/// values they show.
+fn plain_transform(e: &mut Effect) {
+    if !is_placed_transform(e) {
+        return;
+    }
+    if let Some(map) = crate::distort::move_map(&e.params) {
+        let most = crate::distort::MAX_MOVE;
+        let to = crate::distort::mapped_move(map, crate::distort::move_values(&e.params));
+        let fit = most / to.x.abs().max(to.y.abs()).max(most);
+        set_params(e, [("moveH", (to.x * fit).clamp(-most, most)), ("moveV", (to.y * fit).clamp(-most, most))]);
+    }
+    if let Some(p) = e.params.as_object_mut() {
+        p.remove(crate::distort::MOVE_MAP);
+        p.remove(crate::distort::SCALE_SHARES_SWAPPED);
+    }
+}
+
+/// Whether `e` is a Transform effect with parameters that [`follow_transform_effect`] adds.
+fn is_placed_transform(e: &Effect) -> bool {
+    e.id == TRANSFORM && [crate::distort::MOVE_MAP, crate::distort::SCALE_SHARES_SWAPPED].iter().any(|key| e.params.get(*key).is_some())
+}
+
+/// Whether an effect of `look`, on the object or on a fill or stroke, is one that `is` finds.
+fn look_holds(look: &Appearance, is: impl Fn(&Effect) -> bool) -> bool {
+    look.effects.iter().chain(look.items.iter().flat_map(|item| item.effects())).any(is)
+}
+
+/// Whether `n`, its opacity masks included, holds an effect that [`plain_transform`] changes.
+fn holds_placed_transform(n: &Node) -> bool {
+    let mut found = false;
+    walk_with_masks(n, &mut |n| {
+        found |= look_holds(&n.appearance, is_placed_transform)
+            || matches!(&n.kind, NodeKind::Text(t) if t.type_path_paint.as_deref().is_some_and(|path| look_holds(path, is_placed_transform)));
+    });
+    found
+}
+
 /// Whether the placement does more than move the file's art.
 fn resized(file: &FileArt<'_>) -> bool {
     file.xf.with_translation(Vec2::ZERO) != Affine::IDENTITY
@@ -513,8 +605,9 @@ fn resized(file: &FileArt<'_>) -> bool {
 /// Applies the geometry effects of the objects in the opacity masks of `n` before replacing their
 /// symbol instances by the art they draw, in the coordinates of the symbols' stored art, so that
 /// placing `n` places what the masks show. Takes the objects of symbol and live art it adds,
-/// opacity masks included, from `left`, up to the symbol art limit. Replacements stop when the
-/// budget refuses art. → `false` then: some of the masks still hold objects this leaves as they are.
+/// opacity masks included, from `left`, or the objects a mask gains where its effects make more. The
+/// symbol art limit applies to the mask of each object on its own. Replacements stop at the first mask
+/// past either limit. → `false` then: that mask and those after it stay as they are.
 /// Objects at 0% opacity, and their masks, stay as they are and take nothing from `left` where they
 /// draw nothing: outside a knockout group. `parent_knockout` is whether `n` is in one. The masks of
 /// paths without paint and effects, and of clipping paths without paint, stay as they are too, and so
@@ -525,12 +618,10 @@ pub fn draw_mask_art(doc: &Document, n: &mut Node, left: &mut u64, parent_knocko
         return true;
     }
     let symbols = doc.symbol_boxes();
-    let nodes = SymbolNodes::with_left(*left);
-    let available = nodes.left();
     let drawn = |n: &Node| drawn_instance(&symbols, n);
-    masks_as_art(doc, n, &drawn, &nodes, &mut MaskOwner { place: vec![], shown }, (0, Some(parent_knockout)));
-    *left -= available - nodes.left();
-    !nodes.spent()
+    let mut owner = MaskOwner { place: vec![], shown, left: Some(left), fits: true };
+    masks_as_art(doc, n, &drawn, &SymbolNodes::default(), &mut owner, (0, Some(parent_knockout)));
+    owner.fits
 }
 
 /// The object that [`masks_as_art`] looks at, and which objects it draws the masks of.
@@ -538,12 +629,17 @@ struct MaskOwner<'a> {
     /// The index of a member at each level from the art's root to the object.
     place: Vec<usize>,
     shown: &'a dyn Fn(&[usize]) -> bool,
+    /// The objects that all the masks can still gain, with a count of the symbol art for each mask
+    /// from the start. With `None`, one count of the symbol art limits all of them.
+    left: Option<&'a mut u64>,
+    /// No mask has passed `left` or the symbol art limit yet.
+    fits: bool,
 }
 
 impl MaskOwner<'_> {
     /// The root of art whose masks are all drawn.
     fn any() -> Self {
-        Self { place: vec![], shown: &|_| true }
+        Self { place: vec![], shown: &|_| true, left: None, fits: true }
     }
 }
 
@@ -587,17 +683,30 @@ fn masks_as_art(
     (depth, knockout): (usize, Option<bool>),
 ) {
     // A symbol whose art is masked by an instance of itself gives masks in masks without end.
-    if depth >= vectorcraft_doc::depth::MAX_DEPTH || !masks_change(n, knockout) {
+    if depth >= vectorcraft_doc::depth::MAX_DEPTH || !owner.fits || !masks_change(n, knockout) {
         return;
     }
     let inside = member_knockout(n, knockout);
     if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()).filter(|m| !m.disabled && (owner.shown)(&owner.place)) {
+        if let Some(left) = owner.left.as_deref() {
+            nodes.restart_with(*left);
+        }
+        let available = nodes.left();
         let mut art = Node::group(NodeId(0), vec![mask.art.clone()]);
         crate::group::members_as_drawn(Some(doc), &mut art);
         members_as_art(doc, &mut art, outline, nodes, &[], (0, IN_MASK));
         masks_as_art(doc, &mut art, outline, nodes, &mut MaskOwner::any(), (depth + 1, IN_MASK));
         if let Some(art) = art.children_mut().and_then(Vec::pop) {
-            mask.art = art;
+            if let Some(left) = owner.left.as_deref_mut() {
+                // `nodes` does not count the objects that geometry effects make, such as copies.
+                let gained = art.count_with_masks().saturating_sub(mask.art.count_with_masks()) as u64;
+                let used = (available - nodes.left()).max(gained);
+                owner.fits = !nodes.spent() && used <= *left;
+                *left = left.saturating_sub(used);
+            }
+            if owner.fits {
+                mask.art = art;
+            }
         }
     }
     let clips = knockout.is_some() && n.clips();
@@ -730,4 +839,75 @@ fn holds_sized_effect(n: &Node) -> bool {
             appearance_sized(&n.appearance) || matches!(&n.kind, NodeKind::Text(t) if t.type_path_paint.as_deref().is_some_and(appearance_sized));
     });
     found
+}
+
+#[cfg(test)]
+mod mask_tests {
+    use super::*;
+    use craft_geom::{Rect, shapes};
+    use serde_json::json;
+    use vectorcraft_doc::{Appearance, MAX_SYMBOL_NODES, OpacityMask, Symbol};
+
+    fn square(id: u64) -> Node {
+        Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art())
+    }
+
+    /// Three squares, each with an unlinked opacity mask that shows `art`.
+    fn masked(art: &Node) -> Node {
+        let member = |id| {
+            let mut n = square(id);
+            n.extras_mut().mask = Some(Box::new(OpacityMask { linked: false, ..OpacityMask::new(art.clone(), true) }));
+            Arc::new(n)
+        };
+        Node::group(NodeId(1), vec![member(2), member(3), member(4)])
+    }
+
+    /// Masks that each fit the symbol art limit are drawn when together they are past it, as long as
+    /// `left` has room for all of them.
+    #[test]
+    fn the_symbol_art_limit_applies_to_each_mask() {
+        let each = crate::SYMBOL_ART_MAX_NODES / 3 + 1;
+        let mut doc = Document::new(100.0, 100.0);
+        let member = Arc::new(square(11));
+        let many = Node::group(NodeId(10), vec![member; each as usize]);
+        doc.symbols.push(Symbol { name: "Many".into(), art: Arc::new(many), dynamic: false });
+        let instance = Node::new(NodeId(12), NodeKind::SymbolInstance { symbol: "Many".into(), xf: Affine::IDENTITY });
+        let mut art = masked(&instance);
+        let mut left = MAX_SYMBOL_NODES;
+
+        assert!(draw_mask_art(&doc, &mut art, &mut left, false, &|_| true));
+
+        assert!(!holds_instance(&art), "every mask holds the art of the symbol");
+        assert!(MAX_SYMBOL_NODES - left >= 3 * each, "all of it counts: {left} left");
+    }
+
+    /// A geometry effect on a path gives a group that holds the reshaped path. The objects that
+    /// effects add to the masks count, and the mask that passes the limit stays as it is.
+    #[test]
+    fn the_objects_that_effects_make_in_masks_count() {
+        let doc = Document::new(100.0, 100.0);
+        let moved = |id| {
+            let mut n = square(id);
+            n.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 5}), visible: true });
+            Arc::new(n)
+        };
+        let source = masked(&Node::group(NodeId(10), (11..21).map(moved).collect()));
+        let objects = |n: &Node| n.count_with_masks() as u64;
+        let mut art = source.clone();
+        let mut left = MAX_SYMBOL_NODES;
+
+        assert!(draw_mask_art(&doc, &mut art, &mut left, false, &|_| true));
+
+        let made = objects(&art) - objects(&source);
+        assert!(made >= 30, "{made} objects");
+        assert_eq!(MAX_SYMBOL_NODES - left, made);
+
+        let (mut exact, mut left) = (source.clone(), made);
+        assert!(draw_mask_art(&doc, &mut exact, &mut left, false, &|_| true));
+        assert_eq!((objects(&exact), left), (objects(&art), 0));
+
+        let (mut short, mut left) = (source.clone(), made - 1);
+        assert!(!draw_mask_art(&doc, &mut short, &mut left, false, &|_| true));
+        assert_eq!((objects(&short), left), (objects(&source) + made / 3 * 2, 0), "the last mask stays as it is");
+    }
 }
