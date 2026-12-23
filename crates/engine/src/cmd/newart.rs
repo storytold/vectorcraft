@@ -12,7 +12,9 @@
 //! A document whose Default Graphic Style no longer has the shipped look (a New Document profile
 //! redefined it) gives the reset that style's fills, strokes and effects instead. `file.new` and
 //! `file.newFromTemplate` reset new art too, so the documents they make start with their own default
-//! look. Opening a file, switching documents and `edit.newDocumentFromState` keep the current look.
+//! look. Opening a file, switching documents and `edit.newDocumentFromState` keep the current look,
+//! except that the default white fill and black stroke, while no other paint has been chosen since
+//! the last reset, take the color mode of the document that comes to the front.
 //!
 //! The proxies and the template keep no paint of a pattern that the document in front lacks
 //! ([`Session::settle_new_art_patterns`]).
@@ -383,7 +385,9 @@ impl NewArt {
 impl Session {
     /// Leave new art no paint of a pattern that the document in front lacks, after Undo, a switch to
     /// another document or a selection may have left it one ([`PaintDefaults::settle_patterns`]).
-    /// `redone`: Redo or the restoration of a live preview just brought the document back.
+    /// `redone`: Redo or the restoration of a live preview just brought the document back. The
+    /// untouched default fill and stroke also take the color mode of a document that just came to
+    /// the front.
     pub(crate) fn settle_new_art_patterns(&mut self, redone: bool) {
         if let Some(st) = self.active.and_then(|i| self.docs.get(i)) {
             self.paint.settle_patterns(&st.doc, st.uid, redone);
@@ -511,6 +515,7 @@ impl Session {
             stacked.items.extend(ap.items);
             stacked.effects.extend(ap.effects);
             let (opacity, blend, _) = self.new_art_transparency();
+            self.paint.patterns.look_taken(true, true);
             self.take_new_art(stacked, opacity, blend, None, false);
             return;
         }
@@ -555,6 +560,7 @@ impl Session {
         let NewArtSource { appearance, opacity, blend, style, .. } = source;
         let kept_fill = fill.then(|| self.paint.fill.clone());
         let kept_stroke = stroke.then(|| (self.paint.stroke.clone(), self.paint.stroke_width));
+        self.paint.patterns.look_taken(!fill, !stroke);
         self.take_new_art(appearance, opacity, blend, style, true);
         let p = &mut self.paint;
         // New art whose kept paint differs from the selection's is not linked to its graphic style.
@@ -606,6 +612,7 @@ impl Session {
     /// it. A paint the selected objects don't share (a "?" proxy) stays as it was, and art without
     /// paint (a placed image that isn't colorized, whose None would make new art invisible) changes
     /// nothing. The template is left alone, and without a stroke to show the weight stays too.
+    /// Untouched default paints that the selection shows too are not a choice of those colors.
     /// With the option off, a selection that gives new art its look counts as choosing that look again.
     pub(crate) fn load_selection_paints(&mut self) {
         if !self.prefs.new_art_basic {
@@ -630,10 +637,10 @@ impl Session {
         let weight = self.proxy_stroke().filter(|st| st.paint != Paint::None && !weight_mixed).map(|st| st.width);
         // A proxy that shows the color the active tool paints with (the Shape Builder's fill) keeps it.
         if !fill_mixed && !self.tool_paints(false) {
-            self.paint.choose(true, unplaced(&fill));
+            self.paint.choose_shown(true, unplaced(&fill));
         }
         if !stroke_mixed && !self.tool_paints(true) {
-            self.paint.choose(false, unplaced(&stroke));
+            self.paint.choose_shown(false, unplaced(&stroke));
         }
         if let Some(width) = weight.filter(|_| !self.tool_paints(true)) {
             self.paint.stroke_width = width;
@@ -688,13 +695,14 @@ fn describe(s: &mut Session, _: &Value) -> Result<Value> {
 /// The defaults for new art reset (`paint.default`, `file.new`, `file.newFromTemplate` and Use
 /// Profile Defaults): white fill and 1 pt black stroke in the document's color mode, no template,
 /// full opacity; in a document whose Default Graphic Style was redefined, that style's fills,
-/// strokes and effects at full opacity, not linked to the style.
+/// strokes and effects at full opacity, not linked to the style. The shipped white and black then
+/// follow the color mode of the document in front until another paint is chosen.
 pub(crate) fn reset(s: &mut Session) {
     let mode = s.active().map_or(ColorMode::Rgb, |st| st.doc.color_mode);
-    s.paint.patterns.all_chosen();
-    s.paint = PaintDefaults { patterns: std::mem::take(&mut s.paint.patterns), ..default_paints(mode) };
+    s.paint.reset(mode);
     let style = s.doc().ok().and_then(|st| redefined_default_style(&st.doc)).cloned();
     if let Some(g) = style {
+        s.paint.patterns.look_taken(true, true);
         s.take_new_art(style_look(&g), 1.0, BlendMode::Normal, None, false);
     }
 }
@@ -705,12 +713,6 @@ pub(crate) fn default_black(mode: ColorMode) -> Color {
         ColorMode::Rgb => Color::BLACK,
         ColorMode::Cmyk => Color::cmyk(0.0, 0.0, 0.0, 1.0),
     }
-}
-
-/// The shipped fill and stroke in the document's color mode.
-pub(crate) fn default_paints(mode: ColorMode) -> PaintDefaults {
-    let appearance = Appearance::default_art_for_mode(mode);
-    PaintDefaults { fill: appearance.fill_paint(), stroke: appearance.stroke_paint(), ..Default::default() }
 }
 
 /// `d`'s Default Graphic Style when its fills, strokes, effects or transparency differ from the

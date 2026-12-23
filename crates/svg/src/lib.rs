@@ -66,9 +66,10 @@
 //!   none).
 //! * `<mask>` imports as a luminance opacity mask; a mask we exported keeps its options and art
 //!   (its `data-vectorcraft-mask="noclip invert"` lists the options that differ from clipping and
-//!   not inverted). A group our export marked as a knockout group is one again, without the groups
-//!   that draw its elements through masks (`knockout` in the same attribute), unless another app
-//!   changed the file. Nested clip paths (`<clipPath clip-path>`) are clip groups in clip groups.
+//!   not inverted). A mask's filter that only makes its art white (how cairo writes a group's opacity)
+//!   becomes white art. A group our export marked as a knockout group is one again, without the
+//!   groups that draw its elements through masks (`knockout` in the same attribute), unless another
+//!   app changed the file. Nested clip paths (`<clipPath clip-path>`) are clip groups in clip groups.
 //! * Filters that are a Gaussian blur, a drop shadow (`feDropShadow` or the usual chains of offset,
 //!   blur, flood or colour matrix, composite and merge), a glow or a feather (as we export them)
 //!   become those live effects; other filters are ignored (reported as warnings).
@@ -77,7 +78,7 @@
 //! * `<symbol>` with `<use>` becomes a symbol and its instances. A `<use>` that shows the symbol
 //!   differently (inherited paint, a viewport that cuts it) or that the canvas would paint
 //!   differently (see the export's symbol rules) becomes plain art, as do `<use>`s of other
-//!   elements.
+//!   elements. Symbols nothing uses are left out (those with art are reported in a warning).
 //! * A `<g id>` layer (top-level, or inside one) that isn't displayed (`display: none`) comes back
 //!   as a hidden layer; other undisplayed objects as hidden objects, unless a `<use>` refers to
 //!   them.
@@ -85,6 +86,8 @@
 //!   running once along the vector.
 //! * `<image>` files are read through [`ImportOptions`]: rasters stay linked, SVG files (and SVG
 //!   `data:` URLs) become art (without their text), missing ones a placeholder keeping the link.
+//! * `<foreignObject>` content (HTML) is left out, with a warning when a browser would show it and
+//!   the file has no other art for it.
 //! * Text lines after the first start at the first line's x; absolute positions inside type on a
 //!   path are ignored; vertical text sets every glyph sideways.
 //! * A `<text>` in a `<clipPath>`, or a `<use>` there that shows one, clips by its glyph outlines.

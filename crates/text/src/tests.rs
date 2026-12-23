@@ -655,7 +655,8 @@ fn an_aligned_line_leaves_out_its_last_tracking_as_glyph_scaling_sets_it() {
 }
 
 /// The factor tracking and manual kerning take from the Horizontal Scale: the scale in horizontal
-/// type, 1 in vertical type and for a scale that isn't a positive number.
+/// type, 1 in vertical type and for a scale that isn't a positive number. A character standing
+/// upright in vertical type takes the Vertical Scale instead.
 #[test]
 fn spacing_scale_is_the_horizontal_scale_of_horizontal_type() {
     let at = |h_scale: f64, vertical: bool| spacing_scale(&CharStyle { h_scale, ..style(20.0) }, vertical);
@@ -664,7 +665,9 @@ fn spacing_scale_is_the_horizontal_scale_of_horizontal_type() {
     assert_eq!(at(50.0, true), 1.0, "vertical type keeps the em");
     for junk in [0.0, -50.0, f64::NAN, f64::INFINITY] {
         assert_eq!(at(junk, false), 1.0, "{junk}");
+        assert_eq!(upright_spacing_scale(&CharStyle { v_scale: junk, ..style(20.0) }), 1.0, "{junk}");
     }
+    assert_eq!(upright_spacing_scale(&CharStyle { h_scale: 50.0, v_scale: 250.0, ..style(20.0) }), 2.5);
 }
 
 #[test]
@@ -2429,7 +2432,9 @@ fn character_alignment_on_the_icf_lines_small_characters_up_with_the_largest_fac
     // No ideographs: the ICF is the em box.
     assert_eq!(db().face("Source Sans 3", "Regular").unwrap().icf_margins(), crate::IcfMargins::default());
     let Some(face) = db().face("Shippori Mincho", "Regular").filter(|f| f.family == "Shippori Mincho") else {
-        return; // no Japanese font here
+        assert!(std::env::var("CRAFT_FONTS_REQUIRED").as_deref() != Ok("1"), "Shippori Mincho is required");
+        eprintln!("SKIPPED: character_alignment_on_the_icf_lines_small_characters_up_with_the_largest_face; needs Shippori Mincho");
+        return;
     };
     let m = face.icf_margins();
     assert!([m.top, m.bottom, m.right, m.left].iter().all(|x| *x > 0.01 && *x < 0.2), "{m:?}");
