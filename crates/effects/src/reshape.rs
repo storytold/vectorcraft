@@ -4915,10 +4915,20 @@ fn transform_item_leaf(leaf: &mut Node, max: Budget, used: &mut Budget, doc: Opt
         let room = limit.minus(*used);
         // The fill's or stroke's gradient follows the geometry effects before the Transform effect.
         let mut carry = crate::Carry::default();
-        let g = if crate::has_geometry(before) && !path.is_empty() {
-            crate::geometry::apply_geometry_carrying_within(before, &path, bounds, &ctx.item(item), room, Some(&mut carry))
-        } else {
-            path.clone()
+        let reshaped = crate::has_geometry(before) && !path.is_empty();
+        // A limit on the work takes the copies in the geometry as they are made. The members it
+        // becomes are charged with them, not again below.
+        let charged = reshaped && vectorcraft_doc::live::counts_work();
+        let mut geometry = || {
+            if reshaped {
+                crate::geometry::apply_geometry_carrying_within(before, &path, bounds, &ctx.item(item), room, Some(&mut carry))
+            } else {
+                path.clone()
+            }
+        };
+        let Some(g) = (if charged { charging_members(|| Some(geometry())) } else { Some(geometry()) }) else {
+            *used = used_before;
+            return;
         };
         let Some(tb) = g.bounds() else { continue };
         let params = merged_params(&fx[at].id, &fx[at].params);
@@ -4984,7 +4994,7 @@ fn transform_item_leaf(leaf: &mut Node, max: Budget, used: &mut Budget, doc: Opt
                 built
             } else {
                 crate::note_incomplete_effect();
-                if !vectorcraft_doc::live::reserve_placement_work(|| compound_members(&g)) {
+                if !charged && !vectorcraft_doc::live::reserve_placement_work(|| compound_members(&g)) {
                     *used = used_before;
                     return;
                 }
@@ -4998,7 +5008,7 @@ fn transform_item_leaf(leaf: &mut Node, max: Budget, used: &mut Budget, doc: Opt
             pieces.push(Arc::new(p));
             continue;
         }
-        if !vectorcraft_doc::live::reserve_placement_work(|| compound_members(&g)) {
+        if !charged && !vectorcraft_doc::live::reserve_placement_work(|| compound_members(&g)) {
             *used = used_before;
             return;
         }

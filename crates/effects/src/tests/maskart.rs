@@ -163,6 +163,24 @@ fn copies_in_masks_count_for_each_mask_and_for_all_of_them() {
     assert_eq!(left, 0, "a refused mask ends the budget");
 }
 
+/// The copies in a fill count once when a later Transform effect of the fill, which also scales
+/// strokes, makes an object of them.
+#[test]
+fn copies_that_a_later_transform_scales_count_once() {
+    let d = Document::new(100.0, 100.0);
+    let mut art =
+        Node::path(NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    for params in [json!({"moveH": 1, "copies": 100}), json!({"scaleH": 50, "scaleV": 50, "strokes": true})] {
+        art.appearance.items[0].effects_mut().push(fx("distort.transform", params));
+    }
+    let mut n = masked(1, art);
+    let mut left = 1000;
+    assert!(draw_masks(&d, &mut n, &mut left));
+    assert!(mask_count(&n) > 100, "the mask holds the copies");
+    let used = 1000 - left;
+    assert!((100..150).contains(&used), "{used} objects");
+}
+
 /// Objects that a Pathfinder effect takes away do not pay for those that another effect makes in the
 /// same mask.
 #[test]
