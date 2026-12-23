@@ -11543,10 +11543,11 @@ member's shape or with that fill, so a stroke alone adds no area to the operatio
 part only when the nested group has a fill. When that fill has a geometry effect, it takes part where the effect draws
 it, and a stroke without the same effect is not with it. In a nested group with fills or strokes of its own, the shapes
 without a fill are behind those with one, so that a stroke does not replace the fill of a member. When a nested
-group has fills or strokes of its own, its opacity and blend mode apply to them and to its members. Hard Mix and Soft
-Mix take the color of the nested group's fill, not its opacity and blend mode: a face has those of the object in front,
-combined with those of the painted groups that hold it, and is opaque in Normal mode where that fill is in front on a
-shape of its own, which an effect gives it as above. Trap also traps the shapes that such a fill paints.
+group has fills or strokes of its own, its opacity and blend mode apply to them and to its members together. Hard Mix
+and Soft Mix take the color of that fill, not the fill's own opacity and blend mode: a face has the opacity and blend
+mode of the object in front, combined with those of the painted groups that hold it. Where that fill is in front on a
+shape of its own, which an effect gives it as above, the face has only those of the painted groups. Trap also traps the
+shapes that such a fill paints.
 Crop still cuts to the frontmost member that has a shape: it skips one that its effects leave nothing of. The own paint of
 a nested clipping group is in its clipping path only, while its members take part as whole shapes, also outside that
 path. The art of a symbol instance is not painted, except where an envelope holds the nested group with the instance. An

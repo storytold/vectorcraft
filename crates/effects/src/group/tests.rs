@@ -3021,7 +3021,7 @@ fn add_takes_a_nested_groups_own_fill_in_its_order() {
 }
 
 /// A member's opacity and blend mode stay on its own fill, and those of a group inside a reshaped
-/// one apply to that group's fill too.
+/// one are on the path with that group's fill.
 #[test]
 fn a_nested_groups_own_fill_has_the_transparency_it_is_drawn_with() {
     let seen = |i: &AppearanceItem| (i.opacity(), i.blend());
@@ -3043,9 +3043,60 @@ fn a_nested_groups_own_fill_has_the_transparency_it_is_drawn_with() {
     let out = operands(&moved, None);
     assert_eq!(out.len(), 1);
     assert!((out[0].geometric_bounds().unwrap().x0 - 10.0).abs() < 0.01);
-    assert_eq!((out[0].opacity, out[0].blend), (1.0, BlendMode::Normal));
+    assert_eq!((out[0].opacity, out[0].blend), (0.5, BlendMode::Multiply));
     let got: Vec<_> = out[0].appearance.items.iter().map(seen).collect();
-    assert_eq!(got, [(0.5, BlendMode::Multiply)], "the group's fill");
+    assert_eq!(got, [(1.0, BlendMode::Normal)], "the group's fill");
+}
+
+/// The opacity and blend mode of a nested group or layer with a fill of its own apply once to the
+/// paths that it takes part as, over all the fills of a path together: a member's shape and a path
+/// of the group's fill. So they do with a Transform effect on the group or around it, in a group
+/// like it, whose fill does not take them, when the group is the art of an instance, and in a mix.
+#[test]
+fn a_nested_groups_own_transparency_is_once_on_each_of_its_paths() {
+    let half = |mut n: Node| {
+        (n.opacity, n.blend) = (0.5, BlendMode::Multiply);
+        n
+    };
+    type Look = (f32, BlendMode);
+    // The transparency of each path and of each of its fills.
+    let look = |n: &Node, hook: Option<OutlineHook>| -> Vec<(NodeId, Look, Vec<Look>)> {
+        let fills = |l: &Node| l.appearance.items.iter().filter(|i| paints(i)).map(|i| (i.opacity(), i.blend())).collect();
+        operands(n, hook).iter().map(|l| (l.id, (l.opacity, l.blend), fills(l))).collect()
+    };
+    let moved = || effect("distort.transform", serde_json::json!({"moveH": 20}));
+    let (plain, once) = ((1.0, BlendMode::Normal), (0.5, BlendMode::Multiply));
+    let filled = |member: Arc<Node>| half(with_green_fill(Node::group(NodeId(11), vec![member])));
+    let mut layer = half(with_green_fill(Node::layer(NodeId(11), "Layer", vectorcraft_doc::LayerColor::Preset(0))));
+    layer.children_mut().unwrap().push(bare_sq(1, 0.0));
+    let away = Arc::new(with_effect((*sq(1, 0.0, Color::BLACK)).clone(), moved()));
+    let around = |member: Arc<Node>| half(with_green_fill(Node::group(NodeId(12), vec![Arc::new(filled(member))])));
+    let in_moved = with_effect(Node::group(NodeId(12), vec![Arc::new(filled(sq(1, 0.0, Color::BLACK)))]), moved());
+    for (name, n, want) in [
+        ("an unfilled member", filled(bare_sq(1, 0.0)), vec![(NodeId(1), once, vec![plain])]),
+        ("a filled member", filled(sq(1, 0.0, Color::BLACK)), vec![(NodeId(1), once, vec![plain, plain])]),
+        ("a layer", layer, vec![(NodeId(1), once, vec![plain])]),
+        ("a member that an effect moves", filled(away), vec![(NodeId(1), once, vec![plain]), (NodeId(11), once, vec![plain])]),
+        ("a group that an effect moves", with_effect(filled(bare_sq(1, 0.0)), moved()), vec![(NodeId(1), once, vec![plain])]),
+        ("a group in one that an effect moves", in_moved, vec![(NodeId(1), once, vec![plain, plain])]),
+        ("a group like it around", around(bare_sq(1, 0.0)), vec![(NodeId(1), once, vec![once, plain])]),
+        // The fill of the inner group hides that of the member, which must not show through it.
+        ("a filled member with a group like it around", around(sq(1, 0.0, Color::BLACK)), vec![(NodeId(1), once, vec![once, plain])]),
+    ] {
+        assert_eq!(look(&n, None), want, "{name}");
+    }
+
+    let hook = |n: &Node| matches!(n.kind, NodeKind::SymbolInstance { .. }).then(|| filled(bare_sq(1, 0.0)));
+    let instance = half(Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "s".into(), xf: craft_geom::Affine::IDENTITY }));
+    for n in [instance.clone(), with_effect(instance, moved())] {
+        assert_eq!(look(&n, Some(&hook)), [(NodeId(1), once, vec![plain])], "the art of an instance");
+    }
+
+    // A face of a mix has it too where the group's fill is in front on a path of its own.
+    let member = Arc::new(with_effect((*bare_sq(2, 0.0)).clone(), moved()));
+    for id in ["pathfinder.hardMix", "pathfinder.softMix"] {
+        assert_eq!(mixed_faces(id, filled(member.clone())), [(NodeId(2), 0.5, BlendMode::Multiply), (NodeId(11), 0.5, BlendMode::Multiply)], "{id}");
+    }
 }
 
 /// A group's own fill does not paint the art of a symbol instance in it, at any depth of plain
@@ -3685,7 +3736,8 @@ fn nested_compound_shapes_in_filled_groups_count_toward_the_budget() {
         })
     };
     for (levels, spent) in [(2, false), (6, true)] {
-        let nodes = SymbolNodes::with_left(100);
+        let nodes = SymbolNodes::default();
+        nodes.restart_with(100);
         leaves(None, &nested(levels), None, &nodes, Some(&OwnPaint::default()), &mut vec![]);
         assert_eq!(nodes.spent(), spent, "{levels} levels");
     }
