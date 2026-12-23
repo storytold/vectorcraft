@@ -237,6 +237,9 @@ pub(crate) struct SelectGesture {
     moved: bool,
     /// That change was to more than the fill, stroke and weight ([`same_template`]).
     template_moved: bool,
+    /// New Art Has Basic Appearance was on when the gesture began, which keeps a stroke inherited from a selection out
+    /// of new art ([`PaintDefaults::template`]).
+    basic: bool,
     /// What [`brush_keeps_size`] answered when the gesture began.
     brushed: Option<bool>,
 }
@@ -258,12 +261,11 @@ fn same_template(a: &PaintDefaults, b: &PaintDefaults) -> bool {
 
 /// Puts back the new-art defaults that the canceled `gesture` changed: all of them while they are still as the gesture
 /// left them; all but the fill, stroke and weight while only those changed otherwise, so a look inherited from a
-/// selection comes back; else only the select's own field of the new-art stroke, and that only while it still holds the
-/// gesture's value. `basic`: New Art Has Basic Appearance is on, which keeps a stroke inherited from a selection out of
-/// new art ([`PaintDefaults::template`]).
-fn restore_defaults(paint: &mut PaintDefaults, gesture: &SelectGesture, basic: bool) {
+/// selection comes back; else only the select's own field of the new-art stroke, as new art took it when the gesture
+/// began, and that only while it still holds the gesture's value.
+fn restore_defaults(paint: &mut PaintDefaults, gesture: &SelectGesture) {
     let Some(applied) = &gesture.applied else { return };
-    let before = &gesture.before;
+    let (before, basic) = (&gesture.before, gesture.basic);
     if !gesture.moved && *paint == *applied {
         *paint = before.clone();
         return;
@@ -277,7 +279,7 @@ fn restore_defaults(paint: &mut PaintDefaults, gesture: &SelectGesture, basic: b
             patterns: std::mem::take(&mut paint.patterns),
             ..before.clone()
         };
-        // A look that new art does not take now keeps its own weight.
+        // A look that new art did not take when the gesture began keeps its own weight.
         if before.template(basic).is_some()
             && let (Some(st), Some(weight)) = (template_stroke_mut(paint), weight)
         {
@@ -309,8 +311,9 @@ fn apply_select<V: Clone>(app: &mut VectorcraftApp, select: &'static str, out: &
                 let shown = current_stroke(app);
                 let brushed = brush_keeps_size(app, shown.as_ref());
                 let before = app.session.paint.clone();
+                let basic = app.session.prefs.new_art_basic;
                 app.ui.stroke_panel.select_gesture =
-                    Some(SelectGesture { id: *id, select, before, applied: None, moved: false, template_moved: false, brushed });
+                    Some(SelectGesture { id: *id, select, before, applied: None, moved: false, template_moved: false, basic, brushed });
             }
             EditEvent::Commit { .. } => app.ui.stroke_panel.select_gesture = None,
             _ => {}
@@ -334,8 +337,7 @@ fn apply_select<V: Clone>(app: &mut VectorcraftApp, select: &'static str, out: &
             && let Some(gesture) = app.ui.stroke_panel.select_gesture.take_if(|gesture| gesture.id == *id)
             && !reason.document_moved()
         {
-            let basic = app.session.prefs.new_art_basic;
-            restore_defaults(&mut app.session.paint, &gesture, basic);
+            restore_defaults(&mut app.session.paint, &gesture);
         }
     }
 }
@@ -1750,11 +1752,9 @@ mod tests {
         assert_eq!(panel.app().session.new_art_stroke().profile, before, "Escape restores the profile");
     }
 
-    /// With New Art Has Basic Appearance turned on after new art took a selection's profile, Escape after a Profile
-    /// preview shows no profile, and turning the option off brings the selection's back, also when another command
-    /// changed the new-art fill or weight during the preview. A dash set meanwhile stays, and the profile is still taken back.
-    #[test]
-    fn escape_after_a_keyboard_preview_keeps_the_inherited_look_for_later() {
+    /// Nothing selected and New Art Has Basic Appearance on, after new art took a selection's profile with it off. The
+    /// profile is the second value.
+    fn kept_profile() -> (VectorcraftApp, Option<WidthProfile>) {
         let (mut app, path) = profiled_line(None);
         app.run("appearance.setNewArtBasic", json!({"on": false})).unwrap();
         app.run("stroke.set", json!({"ids": [path["id"]], "profile": "lens"})).unwrap();
@@ -1762,6 +1762,32 @@ mod tests {
         let inherited = app.session.new_art_stroke().profile;
         assert!(inherited.is_some(), "new art takes the selection's profile");
         app.run("appearance.setNewArtBasic", json!({"on": true})).unwrap();
+        (app, inherited)
+    }
+
+    /// A dash set during a Profile preview replaces the appearance kept from a selection, so Escape brings back none of
+    /// it when New Art Has Basic Appearance went off during the preview too.
+    #[test]
+    fn escape_after_the_basic_option_went_off_brings_back_no_replaced_profile() {
+        let (app, _) = kept_profile();
+        let mut panel = Panel::new(app, show);
+        panel.focus(tl!("Profile"));
+        panel.key(egui::Key::ArrowDown, egui::Modifiers::ALT);
+        panel.key(egui::Key::ArrowDown, egui::Modifiers::NONE);
+        assert!(panel.app().session.new_art_stroke().profile.is_some(), "the keys preview a profile");
+        panel.app().run("stroke.set", json!({"dash": [4, 2]})).unwrap();
+        panel.app().run("appearance.setNewArtBasic", json!({"on": false})).unwrap();
+        panel.key(egui::Key::Escape, egui::Modifiers::NONE);
+        let st = panel.app().session.new_art_stroke();
+        assert_eq!((st.profile, st.dash.is_some()), (None, true));
+    }
+
+    /// With New Art Has Basic Appearance turned on after new art took a selection's profile, Escape after a Profile
+    /// preview shows no profile, and turning the option off brings the selection's back, also when another command
+    /// changed the new-art fill or weight during the preview. A dash set meanwhile stays, and the profile is still taken back.
+    #[test]
+    fn escape_after_a_keyboard_preview_keeps_the_inherited_look_for_later() {
+        let (app, inherited) = kept_profile();
         let mut panel = Panel::new(app, show);
         // Escape after two previews with `command` run between them.
         let preview_around = |panel: &mut Panel, command: &str, params: Value| {
