@@ -853,7 +853,7 @@ impl Files {
         let Ok(tree) = tree else {
             // Restore the element and copied-style counts and keep the selector tests of this
             // image and the images inside it.
-            self.set_spent(budget::Cost { elements: spent.elements, bytes: spent.bytes, ..self.spent() });
+            self.set_spent(budget::Cost { elements: spent.elements, bytes: spent.bytes, geometry: spent.geometry, ..self.spent() });
             return None;
         };
         self.note_text(text);

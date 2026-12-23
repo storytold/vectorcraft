@@ -79,6 +79,13 @@ fn too_many_elements() -> SvgError {
 /// shows, all together: VectorCraft's own limit.
 pub(crate) const MAX_COPIED_STYLES: u64 = 64 << 20;
 
+/// Most bytes of path data (`d`, `points`) the elements an SVG and the SVG images it shows expand
+/// to may hold, all together: VectorCraft's own limit. usvg turns each copy a `<use>` shows into
+/// geometry of its own, so a long path used again and again takes memory in proportion to both. A
+/// file's own path data is far below it (a 1 MB map is ordinary; this is 256 of them), and a path
+/// used a hundred times is still within it.
+pub(crate) const MAX_PATH_DATA: u64 = 256 << 20;
+
 /// Most tests in the step part an SVG and the SVG images it shows may take, all together:
 /// VectorCraft's own limit. It counts each step to a parent or sibling, found or not (the
 /// `:first-child` lookup included), the tests of the elements stepped to, the tests past the first
@@ -282,6 +289,8 @@ fn copied(declaration: &simplecss::Declaration) -> u64 {
 pub(crate) struct Cost {
     pub(crate) elements: u64,
     pub(crate) bytes: u64,
+    /// Bytes of path data ([`MAX_PATH_DATA`]).
+    pub(crate) geometry: u64,
     /// The tests in the step part ([`MAX_SELECTOR_TESTS`]), the import's own cascade's included.
     pub(crate) tests: u64,
     /// The tests of each rule against the element it is tested on.
@@ -291,13 +300,14 @@ pub(crate) struct Cost {
 impl Cost {
     /// The most an SVG and the SVG images it shows may cost together.
     pub(crate) fn limits() -> Cost {
-        Cost { elements: max_elements(), bytes: MAX_COPIED_STYLES, tests: MAX_SELECTOR_TESTS, rule_tests: MAX_RULE_TESTS }
+        Cost { elements: max_elements(), bytes: MAX_COPIED_STYLES, geometry: MAX_PATH_DATA, tests: MAX_SELECTOR_TESTS, rule_tests: MAX_RULE_TESTS }
     }
 
     pub(crate) fn add(self, other: Cost) -> Cost {
         Cost {
             elements: self.elements.saturating_add(other.elements),
             bytes: self.bytes.saturating_add(other.bytes),
+            geometry: self.geometry.saturating_add(other.geometry),
             tests: self.tests.saturating_add(other.tests),
             rule_tests: self.rule_tests.saturating_add(other.rule_tests),
         }
@@ -308,6 +318,7 @@ impl Cost {
         Cost {
             elements: self.elements.saturating_sub(spent.elements),
             bytes: self.bytes.saturating_sub(spent.bytes),
+            geometry: self.geometry.saturating_sub(spent.geometry),
             tests: self.tests.saturating_sub(spent.tests),
             rule_tests: self.rule_tests.saturating_sub(spent.rule_tests),
         }
@@ -436,7 +447,15 @@ impl<'a, 'i> Measure<'a, 'i> {
         if let Some(style) = n.attribute("style") {
             bytes = simplecss::DeclarationTokenizer::from(style).map(|d| copied(&d)).fold(bytes, u64::saturating_add);
         }
-        Cost { elements: 1, bytes, tests: self.tests.steps.get().saturating_sub(steps), rule_tests: self.tests.rules.get().saturating_sub(rules) }
+        // The geometry usvg builds from the element's path data, once for each copy.
+        let geometry = ["d", "points"].iter().filter_map(|a| n.attribute(*a)).map(|v| v.len() as u64).sum();
+        Cost {
+            elements: 1,
+            bytes,
+            geometry,
+            tests: self.tests.steps.get().saturating_sub(steps),
+            rule_tests: self.tests.rules.get().saturating_sub(rules),
+        }
     }
 
     /// What the import's own style cascade keeps for the elements of `xml`, each once, up to
@@ -506,6 +525,7 @@ pub(super) fn check_spending(xml: &roxmltree::Document, left: Cost, depth: usize
     let result = result.map_err(|past| match past {
         Past::Elements => too_many_elements(),
         Past::Bytes => SvgError::StylesTooLarge((MAX_COPIED_STYLES >> 20) as usize),
+        Past::Geometry => SvgError::PathDataTooLarge((MAX_PATH_DATA >> 20) as usize),
         Past::Tests => SvgError::StylesTooComplex,
         Past::Depth => SvgError::TooDeep(MAX_ELEMENT_DEPTH),
     });
@@ -517,6 +537,7 @@ pub(super) fn check_spending(xml: &roxmltree::Document, left: Cost, depth: usize
 enum Past {
     Elements,
     Bytes,
+    Geometry,
     Tests,
     Depth,
 }
@@ -571,7 +592,7 @@ fn walk<'a, 'i>(m: &mut Measure<'a, 'i>, xml: &'a roxmltree::Document<'i>, left:
     // none of the other limits passed (a nested SVG image too deep is left out, not refused).
     let past_rules = !m.sheet.rules.is_empty() && (reached(xml.root_element()) as u64).saturating_mul(m.sheet.rules.len() as u64) > left.rule_tests;
     m.matching = !past_rules;
-    let (elements, bytes) = (left.elements, left.bytes);
+    let (elements, bytes, geometry) = (left.elements, left.bytes, left.geometry);
     let mut costs: HashMap<roxmltree::NodeId, Cost> = HashMap::new();
     // The elements entered and not yet left: one entered again is a loop.
     let mut open: HashSet<roxmltree::NodeId> = HashSet::new();
@@ -627,6 +648,9 @@ fn walk<'a, 'i>(m: &mut Measure<'a, 'i>, xml: &'a roxmltree::Document<'i>, left:
                 if cost.bytes > bytes {
                     return Err(Past::Bytes);
                 }
+                if cost.geometry > geometry {
+                    return Err(Past::Geometry);
+                }
                 if m.tests.past() || cost.tests_past(left) {
                     return Err(Past::Tests);
                 }
@@ -649,13 +673,27 @@ mod tests {
         format!(r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="10" height="10">{body}</svg>"#)
     }
 
-    const NO_LIMITS: Cost = Cost { elements: u64::MAX, bytes: u64::MAX, tests: u64::MAX, rule_tests: u64::MAX };
+    const NO_LIMITS: Cost = Cost { elements: u64::MAX, bytes: u64::MAX, geometry: u64::MAX, tests: u64::MAX, rule_tests: u64::MAX };
 
     /// What [`measure`] makes of `text` with no limits, as (elements, bytes).
     fn cost(text: &str) -> (u64, u64) {
         let xml = roxmltree::Document::parse(text).unwrap();
         let c = measure(&xml, NO_LIMITS, usize::MAX).unwrap_or_else(|p| panic!("{p:?}"));
         (c.elements, c.bytes)
+    }
+
+    /// A path used again and again through `<use>` is geometry once for each copy: the path data
+    /// counts for every one, so the limit holds without a path of the limit's size being written.
+    #[test]
+    fn a_long_path_used_over_and_over_counts_for_each_copy() {
+        let d = "M0 0h1v1z".repeat(100);
+        let uses = "<use href='#p'/>".repeat(50);
+        let text = svg(&format!("<defs><path id='p' d='{d}'/></defs>{uses}"));
+        let xml = roxmltree::Document::parse(&text).unwrap();
+        let whole = measure(&xml, NO_LIMITS, usize::MAX).unwrap().geometry;
+        assert!(whole >= 51 * d.len() as u64, "the path and its fifty copies: {whole}");
+        assert_eq!(measure(&xml, Cost { geometry: whole - 1, ..NO_LIMITS }, usize::MAX).err(), Some(Past::Geometry));
+        assert!(measure(&xml, Cost { geometry: whole, ..NO_LIMITS }, usize::MAX).is_ok());
     }
 
     fn past(text: &str, elements: u64, bytes: u64) -> Option<Past> {

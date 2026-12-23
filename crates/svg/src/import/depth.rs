@@ -74,6 +74,92 @@ fn references<'a, 'i>(n: XNode<'a, 'i>, ids: &HashMap<&str, XNode<'a, 'i>>, css:
     }
 }
 
+/// The properties that make a clip path, mask or filter convert another one while it is converted.
+const RESOURCE_PROPERTIES: [&str; 3] = ["clip-path", "mask", "filter"];
+
+/// Do three or more clip paths, masks and filters refer to one another in a loop, each through
+/// itself or what it holds? usvg takes out a loop of one or of two, and converts a longer one
+/// again and again until its stack is gone (an abort, not an error); such a file is refused as
+/// nested without end. Without recursion.
+fn resource_loop<'a, 'i>(xml: &'a roxmltree::Document<'i>, ids: &HashMap<&str, XNode<'a, 'i>>, css: &Styles) -> bool {
+    let is_resource = |n: XNode| n.is_element() && matches!(n.tag_name().name(), "clipPath" | "mask" | "filter");
+    let resources: Vec<XNode<'a, 'i>> = xml.descendants().filter(|n| is_resource(*n)).collect();
+    if resources.len() < 3 {
+        return false;
+    }
+    let index: HashMap<roxmltree::NodeId, usize> = resources.iter().enumerate().map(|(i, n)| (n.id(), i)).collect();
+    // What each resource refers to, by what it holds or is.
+    let mut edges: Vec<Vec<usize>> = vec![vec![]; resources.len()];
+    for (from, r) in resources.iter().enumerate() {
+        for n in r.descendants().filter(XNode::is_element) {
+            let mut add = |name: &str, value: &str| {
+                if RESOURCE_PROPERTIES.contains(&name) {
+                    edges[from].extend(urls(value).filter_map(|id| ids.get(id)).filter_map(|t| index.get(&t.id()).copied()));
+                }
+            };
+            for a in n.attributes() {
+                match a.name() {
+                    "style" if css.has_rules() => {}
+                    "style" => parse_decls(a.value()).iter().for_each(|(k, v, _)| add(k, v)),
+                    name => add(name, a.value()),
+                }
+            }
+            if css.has_rules() {
+                css.declared(n).iter().for_each(|(k, v)| add(k, v));
+            }
+        }
+    }
+    // Strongly connected parts (Tarjan, without recursion): one of three resources or more is a
+    // loop that usvg doesn't take out.
+    const UNSEEN: usize = usize::MAX;
+    let n = resources.len();
+    let (mut order, mut low, mut on_stack) = (vec![UNSEEN; n], vec![0usize; n], vec![false; n]);
+    let (mut stack, mut counter) = (vec![], 0usize);
+    for root in 0..n {
+        if order[root] != UNSEEN {
+            continue;
+        }
+        let mut frames = vec![(root, 0usize)];
+        (order[root], low[root], counter) = (counter, counter, counter + 1);
+        stack.push(root);
+        on_stack[root] = true;
+        while let Some(&(f, i)) = frames.last() {
+            if let Some(&to) = edges[f].get(i) {
+                if let Some(top) = frames.last_mut() {
+                    top.1 += 1;
+                }
+                if order[to] == UNSEEN {
+                    (order[to], low[to], counter) = (counter, counter, counter + 1);
+                    stack.push(to);
+                    on_stack[to] = true;
+                    frames.push((to, 0));
+                } else if on_stack[to] {
+                    low[f] = low[f].min(order[to]);
+                }
+                continue;
+            }
+            frames.pop();
+            if let Some(&(parent, _)) = frames.last() {
+                low[parent] = low[parent].min(low[f]);
+            }
+            if low[f] == order[f] {
+                let mut size = 0;
+                while let Some(g) = stack.pop() {
+                    on_stack[g] = false;
+                    size += 1;
+                    if g == f {
+                        break;
+                    }
+                }
+                if size >= 3 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// What one pass over the XML text `svg` finds before any XML reader: whether its elements nest
 /// deeper than [`MAX_ELEMENT_DEPTH`] (roxmltree, ours and usvg's, reads elements by recursion
 /// too), and the text the prepass searches for its markers, with the data URLs in its elements'
@@ -229,6 +315,9 @@ pub(super) fn height(xml: &roxmltree::Document, most: usize) -> Option<usize> {
         }
     }
     let css = Styles::new(xml);
+    if resource_loop(xml, &ids, &css) {
+        return None;
+    }
     // How deep each element's own tree goes, itself included; 0 while it is being worked out: a
     // reference back to it then is a loop, which usvg leaves out.
     let mut heights: HashMap<roxmltree::NodeId, usize> = HashMap::new();
@@ -409,6 +498,26 @@ mod tests {
         let shallow: String = (1..MAX_ELEMENT_DEPTH).map(|i| format!("<g id='a{i}'/>")).collect();
         let top = format!("<use href='#a{}'/>", MAX_ELEMENT_DEPTH - 1);
         assert!(deep(&svg(&format!("<defs><g id='a0'><rect width='1' height='1'/></g>{chain}{shallow}</defs>{top}"))));
+    }
+
+    #[test]
+    fn a_loop_of_three_clip_paths_masks_or_filters_is_refused_as_without_end() {
+        let ring = |tag: &str, property: &str| {
+            let one = |me: &str, next: &str| format!("<{tag} id='{me}' {property}='url(#{next})'><rect width='1' height='1'/></{tag}>");
+            format!("<defs>{}{}{}</defs><rect width='5' height='5' {property}='url(#a)'/>", one("a", "b"), one("b", "c"), one("c", "a"))
+        };
+        for (tag, property) in [("clipPath", "clip-path"), ("mask", "mask"), ("filter", "filter")] {
+            assert!(deep(&svg(&ring(tag, property))), "{tag}");
+        }
+        // Through what a clip path holds, and mixed.
+        let held = "<defs><clipPath id='a'><rect clip-path='url(#b)' width='1' height='1'/></clipPath><mask id='b'><g mask='url(#c)'/></mask>\
+                    <filter id='c'><feFlood/><rect filter='url(#a)'/></filter></defs><rect clip-path='url(#a)' width='5' height='5'/>";
+        assert!(deep(&svg(held)));
+        // A loop of one or two is left out by usvg, and one that is not a loop is fine.
+        let two = "<defs><clipPath id='a' clip-path='url(#b)'><rect width='1' height='1'/></clipPath><clipPath id='b' clip-path='url(#a)'><rect width='1' height='1'/></clipPath></defs><rect clip-path='url(#a)' width='5' height='5'/>";
+        assert!(!deep(&svg(two)));
+        let chain = "<defs><clipPath id='a' clip-path='url(#b)'><rect width='1' height='1'/></clipPath><clipPath id='b' clip-path='url(#c)'><rect width='1' height='1'/></clipPath><clipPath id='c'><rect width='1' height='1'/></clipPath></defs><rect clip-path='url(#a)' width='5' height='5'/>";
+        assert!(!deep(&svg(chain)));
     }
 
     #[test]
