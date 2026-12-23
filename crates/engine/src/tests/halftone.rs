@@ -265,11 +265,12 @@ fn an_svg_warns_about_white_strokes_in_a_symbol_only_when_it_is_placed() {
         let mut s = halftone_over_the_stroke_cut_limit();
         let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
         let id = doc.layers[0].children().unwrap()[0].id;
-        let mut art = doc.remove(id).unwrap();
-        // The blur makes an image of the dots.
-        let art_node = std::sync::Arc::make_mut(&mut art);
-        art_node.appearance.effects.push(Effect { id: "blur.radial".into(), params: json!({"amount": 4, "quality": "draft"}), visible: true });
-        doc.symbols.push(Symbol { name: "Dots".into(), art, dynamic: false });
+        // The blur makes an image of the dots. It is on a group around them: on the object itself it
+        // would be part of the art that the dots are made from, whose white strokes are never cut out.
+        let dots = doc.remove(id).unwrap();
+        let mut art = Node::new(doc.alloc_id(), NodeKind::Group { children: vec![dots], clip: false });
+        art.appearance.effects.push(Effect { id: "blur.radial".into(), params: json!({"amount": 4, "quality": "draft"}), visible: true });
+        doc.symbols.push(Symbol { name: "Dots".into(), art: std::sync::Arc::new(art), dynamic: false });
         if placed {
             let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Dots".into(), xf: craft_geom::Affine::IDENTITY });
             doc.insert(Some(doc.layers[0].id), 0, instance).unwrap();
@@ -328,6 +329,50 @@ fn exports_ignore_white_strokes_in_the_dots_of_a_hidden_clipping_path() {
     doc.insert(Some(doc.layers[0].id), 0, group).unwrap();
     assert!(!warns_uncut(&mut s, "document.export", json!({"format": "svg", "hiddenLayers": false})), "svg");
     assert!(!warns_uncut(&mut s, "file.saveCopy", json!({"format": "ai", "aiVersion": "7", "hiddenObjects": "omit"})), "ai");
+}
+
+#[test]
+fn exports_ignore_white_strokes_in_the_inline_graphics_of_hidden_clipping_type() {
+    use vectorcraft_doc::{NodeKind, Symbol};
+
+    let (mut s, id) = halftone_beside_a_blur();
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let dots = std::sync::Arc::new(doc.node(id).unwrap().clone());
+    doc.symbols.push(Symbol { name: "Dots".into(), art: dots, dynamic: false });
+    // The dots of this hidden object are made for every export and written by none.
+    doc.node_mut(id).unwrap().visible = false;
+    let text = NodeId(s.execute("text.create", &json!({"x": 20, "y": 60, "text": "Clip", "size": 20})).unwrap()["id"].as_u64().unwrap());
+    s.execute("text.insertInline", &json!({"id": text.0, "at": 0, "symbol": "Dots"})).unwrap();
+    let square = NodeId(s.execute("shape.rectangle", &json!({"x": 20, "y": 40, "width": 40, "height": 20})).unwrap()["id"].as_u64().unwrap());
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let members = vec![doc.remove(text).unwrap(), doc.remove(square).unwrap()];
+    let group = Node::new(doc.alloc_id(), NodeKind::Group { children: members, clip: true });
+    doc.insert(Some(doc.layers[0].id), 0, group).unwrap();
+    for visible in [true, false] {
+        std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(text).unwrap().visible = visible;
+        assert_eq!(warns_uncut(&mut s, "document.export", json!({"format": "svg", "hiddenLayers": false})), visible, "svg, visible {visible}");
+        let ai = json!({"format": "ai", "aiVersion": "7", "hiddenObjects": "omit"});
+        assert_eq!(warns_uncut(&mut s, "file.saveCopy", ai), visible, "ai, visible {visible}");
+    }
+}
+
+#[test]
+fn a_kept_clip_outline_holds_no_image_or_symbol() {
+    use craft_geom::{Affine, Shape};
+    use vectorcraft_doc::{ImageObject, NodeKind};
+    use vectorcraft_render::effects::geometric_clip_outline;
+
+    let xf = Affine::translate((20.0, 30.0));
+    let image = ImageObject { key: "photo".into(), width: 10, height: 5, xf, link: None, placement: Default::default(), pixels: None };
+    let image = Node::new(NodeId(1), NodeKind::Image(Box::new(image)));
+    let instance = Node::new(NodeId(2), NodeKind::SymbolInstance { symbol: "Dots".into(), xf });
+    let mut clip = Node::group(NodeId(3), vec![std::sync::Arc::new(image), std::sync::Arc::new(instance)]);
+    let bounds = |n: &Node| geometric_clip_outline(n).map(|(outline, _)| outline.bounding_box());
+    let before = bounds(&clip);
+    assert_eq!(before, Some(craft_geom::Rect::new(20.0, 30.0, 30.0, 35.0)));
+    crate::cmd::fileio::keep_clip_outline(&mut clip);
+    assert_eq!(bounds(&clip), before);
+    clip.walk(&mut |n| assert!(!matches!(n.kind, NodeKind::Image(_) | NodeKind::SymbolInstance { .. }), "{:?}", n.kind));
 }
 
 #[test]

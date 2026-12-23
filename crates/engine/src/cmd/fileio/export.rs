@@ -321,11 +321,27 @@ pub(super) fn without_unused_resources(doc: &Document, hidden: HiddenArtwork) ->
 }
 
 /// Take what clipping path `n` paints out of it: its fills and strokes, its opacity mask and its
-/// Vector Halftone, and those of its members. A file that leaves out a hidden clipping path still
+/// Vector Halftone, and those of its members. An image or a placed document becomes its frame. A
+/// symbol instance, which supplies no outline, becomes an empty group, and an inline graphic keeps
+/// its place in the type without its symbol. A file that leaves out a hidden clipping path still
 /// clips by its outline.
 pub(crate) fn keep_clip_outline(n: &mut Node) {
     use vectorcraft_render::effects::addons::halftone::HALFTONE;
 
+    match &n.kind {
+        NodeKind::Image(_) | NodeKind::PlacedDocument(_) => {
+            if let Some((outline, rule)) = vectorcraft_render::effects::geometric_clip_outline(n) {
+                let path = craft_geom::PathData::from_bezpath(&outline);
+                n.kind = NodeKind::Path { path, rule, live: None, clipping: false, guide: false };
+                n.drop_marks_of_other_kinds();
+            }
+        }
+        NodeKind::SymbolInstance { .. } => {
+            n.kind = NodeKind::Group { children: vec![], clip: false };
+            n.drop_marks_of_other_kinds();
+        }
+        _ => {}
+    }
     n.appearance.items.clear();
     n.appearance.contents_index = None;
     n.appearance.effects.retain(|e| e.id != HALFTONE);
@@ -336,6 +352,9 @@ pub(crate) fn keep_clip_outline(n: &mut Node) {
         t.type_path_paint = None;
         for run in &mut t.runs {
             (run.style.fill, run.style.stroke) = (vectorcraft_color::Paint::None, vectorcraft_color::Paint::None);
+            if let Some(graphic) = &mut run.inline {
+                graphic.symbol.clear();
+            }
         }
     }
     n.children_mut().into_iter().flatten().for_each(|c| keep_clip_outline(Arc::make_mut(c)));
@@ -399,11 +418,11 @@ pub(crate) fn uncut_strokes_warning_over(doc: &Document, regions: &[craft_geom::
         if !(n.visible || shown || written) {
             return false;
         }
-        // Placed documents, inline graphics and type frames can bring in a halftone that is not
-        // looked for here.
+        // Placed documents and type frames can bring in a halftone that is not looked for here. An
+        // inline graphic draws a symbol, whose art is looked at with the other symbols.
         let brings_art = match &n.kind {
             NodeKind::PlacedDocument(_) => true,
-            NodeKind::Text(t) => t.type_path_appearance().is_some() || t.runs.iter().any(|r| r.inline.is_some()),
+            NodeKind::Text(t) => t.type_path_appearance().is_some(),
             _ => false,
         };
         let effects = n.appearance.effects.iter().chain(n.appearance.items.iter().flat_map(|i| i.effects()));
