@@ -453,7 +453,7 @@ fn series_groups(children: &[std::sync::Arc<Node>], g: &GraphSpec, series: usize
         left_out |=
             design && g.series_paints.get(s).is_some_and(|p| (p.fill.is_some() && fill.is_none()) || (p.stroke.is_some() && paints.is_empty()));
         // A design's copies are groups, which have no line of their own.
-        let default = line && paths.iter().all(|p| default_line_style(p)) && default_strokes(s, &lines, &marks);
+        let default = line && paths.iter().all(|p| drawn_line_style(p)) && default_strokes(s, &lines, &marks);
         (default || one_stroke(&lines, &marks).is_some()).then_some(())?;
         tags.insert(c.id, format!("%_2 {} 0 0 Go", s * step + first_col));
     }
@@ -480,6 +480,32 @@ pub(crate) fn default_line_style(p: &Node) -> bool {
         }
         _ => true,
     })
+}
+
+/// Whether path `p`'s strokes are drawn as a graph draws them: as [`default_line_style`] says, with
+/// [`default_corners`].
+pub(crate) fn drawn_line_style(p: &Node) -> bool {
+    let corners = |item: &AppearanceItem| match item {
+        AppearanceItem::Stroke(s) if s.visible && !s.paint.is_none() => default_corners(p, s),
+        _ => true,
+    };
+    default_line_style(p) && p.appearance.items.iter().all(corners)
+}
+
+/// Whether stroke `s` cuts off the same corners of path `p` as with the miter limit of the lines a graph
+/// draws. Files give other limits to lines without a corner sharp enough for it to matter.
+fn default_corners(p: &Node, s: &StrokeLayer) -> bool {
+    let drawn = StrokeLayer { miter_limit: StrokeLayer::new(Paint::None, s.width).miter_limit, ..s.clone() };
+    let NodeKind::Path { path, .. } = &p.kind else { return true };
+    s.miter_limit == drawn.miter_limit
+        || path.subpaths.iter().all(|sp| {
+            let mut bp = kurbo::BezPath::new();
+            sp.to_bezpath_into(&mut bp);
+            let segs: Vec<PathSeg> = bp.segments().filter(|seg| !matches!(seg, PathSeg::Line(l) if l.p0 == l.p1)).collect();
+            let alike = |a: &PathSeg, b: &PathSeg| s.miter_tip(sp.closed, a, b).is_some() == drawn.miter_tip(sp.closed, a, b).is_some();
+            let closing = segs.first().zip(segs.last()).filter(|_| sp.closed && segs.len() > 1);
+            segs.iter().zip(segs.iter().skip(1)).all(|(a, b)| alike(a, b)) && closing.is_none_or(|(first, last)| alike(last, first))
+        })
 }
 
 /// The stroke a series' `lines` and `marks` ([`default_strokes`]) all have, `Some(None)` when none has
@@ -700,8 +726,9 @@ fn wedge(p: &Node, series: usize) -> Result<Option<Wedge>, ()> {
         }
         _ => return Err(()),
     };
-    // The middle of each curve is on the circle, as its ends are.
-    let on_circle = curves.iter().all(|s| ((s.eval(0.5) - center).hypot() - radius).abs() <= slack(radius));
+    // Each curve stays on the circle from end to end. A cubic's squared distance from the center is of
+    // degree 6, so it can't stray far between this many points without straying at one of them.
+    let on_circle = curves.iter().all(|s| (0..=16).all(|i| ((s.eval(f64::from(i) / 16.0) - center).hypot() - radius).abs() <= slack(radius)));
     if on_circle { Ok(Some(Wedge { center, radius, series, ends, through })) } else { Err(()) }
 }
 
@@ -884,6 +911,11 @@ pub(crate) mod sample {
     /// A line or scatter graph (`kind`) as the graph tools draw it by default: each series' line 1 pt
     /// wide, here in the color `color` gives it, with a marker that has no stroke.
     fn with_markers(kind: GraphKind, color: &dyn Fn(usize) -> Color) -> Document {
+        with_markers_mitered(kind, color, None)
+    }
+
+    /// [`with_markers`], its lines with the miter limit `miter_limit`, or the one graphs draw.
+    fn with_markers_mitered(kind: GraphKind, color: &dyn Fn(usize) -> Color, miter_limit: Option<f64>) -> Document {
         let mut doc = Document::new(400.0, 300.0);
         let mut n = graph(&mut doc, spec(kind));
         for c in n.children_mut().into_iter().flatten() {
@@ -892,7 +924,11 @@ pub(crate) mod sample {
             let marker = path(&mut doc, shapes::rectangle(Rect::new(150.0, 150.0, 155.0, 155.0)), fill, Paint::None);
             if let Some(marks) = Arc::make_mut(c).children_mut() {
                 for m in marks.iter_mut() {
-                    Arc::make_mut(m).appearance = Appearance::basic(Paint::None, Paint::solid(color(s)), 1.0).into();
+                    let mut line = Appearance::basic(Paint::None, Paint::solid(color(s)), 1.0);
+                    if let Some((stroke, limit)) = line.stroke_mut().zip(miter_limit) {
+                        stroke.miter_limit = limit;
+                    }
+                    Arc::make_mut(m).appearance = line.into();
                 }
                 marks.push(marker);
             }
@@ -1183,6 +1219,7 @@ pub(crate) mod sample {
             ),
             ("line with markers", with_markers(GraphKind::Line, &default_series_color)),
             ("scatter with markers", with_markers(GraphKind::Scatter, &default_series_color)),
+            ("a miter limit that cuts off no corner", with_markers_mitered(GraphKind::Line, &default_series_color, Some(4.0))),
             ("scatter", of(GraphKind::Scatter, &|_| {})),
             ("scatter with filled lines", of(GraphKind::Scatter, &|g| (g.filled_lines, g.line_width) = (true, Some(8.0)))),
             (
@@ -1244,6 +1281,8 @@ pub(crate) mod sample {
             ("a scatter graph with category tick marks", with(&|g| (g.kind, g.category_tick_marks) = (GraphKind::Scatter, 3))),
             ("red lines beside markers without a stroke", with_markers(GraphKind::Line, &|_| Color::rgb(1.0, 0.0, 0.0))),
             ("lines in another series' color beside markers", with_markers(GraphKind::Line, &|s| default_series_color(s + 1))),
+            // East's line turns at its second point.
+            ("default lines with their corners cut off", with_markers_mitered(GraphKind::Line, &default_series_color, Some(1.0))),
             ("a manual axis without its values", with(&|g| g.ticks = 4)),
             ("values without a tick count", with(&|g| (g.axis_min, g.axis_max) = (Some(0.0), Some(10.0)))),
             ("101 divisions", with(&|g| (g.ticks, g.axis_min, g.axis_max) = (101, Some(0.0), Some(101.0)))),
