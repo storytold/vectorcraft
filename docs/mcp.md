@@ -11300,7 +11300,15 @@ or `preset` for preferences. Saved geometry keeps its settings and samples the t
 Paste and Apply record the resolved geometry as `data`, so replay uses the same settings without the
 clipboard or the named style or preset. Apply accepts `data` in place of a name. Paste, Apply,
 `object.repeater.options` and `object.repeater.editSources` refuse a change that leaves a Template Repeater around
-the changed one without a source to place.
+the changed one without a source to place. `object.repeater.make`, `object.repeat.grid`,
+`object.repeat.radial`, `object.repeat.mirror`, `object.group`, and commands such as `transparency.makeOpacityMask`,
+`object.envelope.makeWithTopObject`, `object.maskImage`, `object.arrange.sendToCurrentLayer`, `layer.collectInNew`,
+`layer.move`, `layer.merge`, `layer.releaseToLayers`, `node.move` and `addon.arrange.match` with `stacking` are refused
+when they take the last source of a Template Repeater around the objects into another object or layer. So is drawing or
+pasting inside that source. The last original shape of a Shaper Group that is the source counts too, also for
+`shaper.releaseSource`; `object.transform` with `releaseOutside` then moves that shape, leaves it in the group and
+gives the reason in the reply's `warning`. A source has the name of one of the Repeater's areas, and positive width and height measured along the Repeater's own axes. A Repeater that keeps a source
+for any of its areas, or had none before the command, does not refuse it.
 While a script or a plug-in that calls commands is running, `object.repeater.geometry.copy` from outside the run is
 refused, as the `clipboard.import*` commands are. When a `command.batch` fails, the copied geometry, the styles and
 the presets go back to what they were before the batch.
@@ -14888,7 +14896,8 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   `object.repeater.make` without `data` starts from the settings of the Repeater made, changed or released last in the
   session, in any open document. When those settings have the Template geometry and the call gives no `geometry` or
   `templateId`, the make falls back to Grid with the other settings if no shape with positive width and height has a
-  name that matches a template area. The settings are those Copy Repeater Geometry copies. A Repeater counts as
+  name that matches a template area. The width and height are measured along the Repeater's own axes, at the call's
+  `angle` when it gives one. The settings are those Copy Repeater Geometry copies. A Repeater counts as
   made or changed when `object.repeater.make`, `object.repeater.options`, `object.repeater.geometry.paste` or
   `object.repeater.geometry.apply` makes or changes it, and as released when `object.repeat.release` takes it apart.
   A command that runs as a preview, or inside a preview or drag that is open, counts once the preview or drag is
