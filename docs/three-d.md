@@ -662,8 +662,8 @@ These rules are VectorCraft's own:
   0.0284 and 0.0118.
 - Export 3D Object writes the material's roughness and metallic factors into glTF (`roughnessFactor`,
   `metallicFactor`) and USD (`inputs:roughness`, and `inputs:metallic` when it is not 0). When the object uses a library
-  material, USD has `inputs:metallic` at 0 too, and the MTL file of an OBJ has the factors as `Pr` and `Pm`
-  ([Material library](#material-library)).
+  material that is lit, USD has `inputs:metallic` at 0 too, and the MTL file of an OBJ has the factors as `Pr` and `Pm`
+  ([Material library](#material-library), also for unlit materials).
 - Without Shading (`shade` false) the scalar material has no effect. Library textures remain visible without lighting. In Wireframe mode the material does not change the
   drawn edges, and Export 3D Object still writes its factors.
 
@@ -700,6 +700,10 @@ glTF embeds the textures, USDZ stores them after the layer, and USDA and OBJ wri
   (<https://openusd.org/release/spec_usdpreviewsurface.html>). The normal map's strength is drawn into its picture, and
   an unlit material becomes emitted light, which the export result reports. A see-through material has
   `opacityMode` `presence`, so its opacity fades its highlights and emitted light too, as glTF's alpha does.
+- The base color picture, the roughness and metallic picture and a normal map made of a height map are at most 4096
+  pixels along a side; larger maps are scaled down with a warning, which is VectorCraft's own rule.
+- An unlit material keeps its roughness and metallic factors in glTF only. USD writes `inputs:metallic` as 1 and no
+  roughness, so that the surface reflects no light, and the MTL file writes `illum 0` without `Pr` and `Pm`.
 - OBJ writes `Kd`, `d` and `illum` with `map_Kd` and `map_d` (<http://paulbourke.net/dataformats/mtl/>), and `Pr`, `Pm`
   and `Ke` with `map_Pr`, `map_Pm`, `map_Ke` and `norm` from the format's PBR extension
   (<https://ben3d.ca/blog/extended-wavefront-obj-mtl-for-pbr>). `Kd` and `Ke` are in sRGB like the pictures, and the

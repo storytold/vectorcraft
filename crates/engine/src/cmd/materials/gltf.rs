@@ -73,6 +73,19 @@ impl Export<'_> {
         })
     }
 
+    /// The size one picture of all of `images` has ([`dimensions`]), with a warning once when that is
+    /// smaller than the largest of them.
+    fn size(&mut self, images: &[Option<&RgbaImage>]) -> (u32, u32) {
+        let (w, h) = dimensions(images);
+        if images.iter().flatten().any(|image| image.width() > w || image.height() > h) {
+            let warning = format!("The {} material has pictures of at most 4096 pixels along a side; larger maps were made smaller.", self.format);
+            if !self.warnings.contains(&warning) {
+                self.warnings.push(warning);
+            }
+        }
+        (w, h)
+    }
+
     fn single(&mut self, name: &str, role: Role) -> ReadResult<Option<TextureRef>> {
         self.load(role)?.map(|image| self.texture(name, image)).transpose()
     }
@@ -83,7 +96,7 @@ impl Export<'_> {
         if color.is_none() && opacity.is_none() {
             return Ok((None, false));
         }
-        let (w, h) = dimensions(&[color.as_ref(), opacity.as_ref()]);
+        let (w, h) = self.size(&[color.as_ref(), opacity.as_ref()]);
         let mut color = resize(color, w, h, [255; 4], &self.preset.surface, Role::BaseColor)?;
         if let Some(opacity) = opacity {
             let opacity = resize(Some(opacity), w, h, [255; 4], &self.preset.surface, Role::Opacity)?;
@@ -106,7 +119,7 @@ impl Export<'_> {
         if rough.is_none() && metal.is_none() {
             return Ok(None);
         }
-        let (w, h) = dimensions(&[rough.as_ref(), metal.as_ref()]);
+        let (w, h) = self.size(&[rough.as_ref(), metal.as_ref()]);
         let rough = resize(rough, w, h, [255; 4], &self.preset.surface, Role::Roughness)?;
         let metal = resize(metal, w, h, [255; 4], &self.preset.surface, Role::Metallic)?;
         let packed = RgbaImage::from_fn(w, h, |x, y| image::Rgba([255, rough.get_pixel(x, y).0[0], metal.get_pixel(x, y).0[0], 255]));
@@ -122,7 +135,7 @@ impl Export<'_> {
             return Ok(Some(self.texture("Normal", image)?));
         }
         let Some(height) = self.load(Role::Height)? else { return Ok(None) };
-        let (w, h) = dimensions(&[Some(&height)]);
+        let (w, h) = self.size(&[Some(&height)]);
         let height = resize(Some(height), w, h, [0; 4], &self.preset.surface, Role::Height)?;
         let mut limits = craft_texture::Limits::default();
         limits.max_side = 4096;
