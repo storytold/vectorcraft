@@ -1930,6 +1930,9 @@ edited kind from the active type path row. Repainting a type path stroke cleared
 weight with `paint.setStroke`, `paint.editGradient` or `paint.setGradientGeom`, keeping its other stroke options.
 `paint.setGradientGeom` also accepts `typePath: objectId` to edit only that selected type path, as a Gradient tool
 click does. It requires a type path selection and no `ids` or `id`; an invalid or unselected id is refused.
+`paint.setFill`, `paint.setStroke`, `stroke.set` and `object.setOverprint` accept `typePaths: true` with `ids` or `id`:
+they then paint the type paths of the named area type and type on a path instead of the characters, whatever is
+selected, and without `item` they edit the topmost row of the kind. An id that has no type path is refused.
 In Outline view (`view.outline`), an area type frame or a type on a path's path draws as a black hairline whether or
 not it has paint of its own; type in perspective draws neither.
 The Gradient tool skips art regenerated from a graph design. Editable series paths can still show their gradients.
@@ -5611,8 +5614,11 @@ through `$`:
   selected anchors and segments that the path no longer has are deselected, and the path is deselected when none of
   its selected anchors is left or it has no points. `path.setAnchors` does the same, run on its own or played again
   from an action, and refuses new geometry whose bounds reach past the document's coordinate limit (4000000 points
-  from the origin on either axis, 1000000000 on an infinite canvas), whether or not the path is selected. With Global Edit on, the change is passed on to the other
-  members from what is still selected after the lost points are deselected.
+  from the origin on either axis, 1000000000 on an infinite canvas), whether or not the path is selected. It takes area
+  type and type on a path outside perspective too, and replaces their type path: each subpath then needs at least two
+  anchors, a new height turns Auto Size off, and subpaths equal to the ones the type has record no undo step. With
+  Global Edit on, the change is passed on to the other members from what is still selected after the lost points are
+  deselected.
   `PathPoint.remove()` keeps the rest of the direct selection: selected anchors after the removed point are renumbered and stay
   selected, except that a selected segment that starts or ends at the removed point is deselected, and so is its other
   anchor unless another selected segment still uses it. When every anchor left is selected and no segment is, the
@@ -5811,7 +5817,28 @@ through `$`:
 
   The area members throw for a frame that is not area type, the path members for one that is not type on a path, and
   `anchor` for one that is not point type, read or set. A bad value throws and changes nothing. These ranges, the meaning
-  of a T value and the errors are VectorCraft's own rules. A `TextRange`
+  of a T value and the errors are VectorCraft's own rules.
+
+  `TextFrame.textPath` is read-only: the `TextPath` (https://ai-scripting.docsforadobe.dev/jsobjref/TextPath/) of area
+  type or type on a path. It has:
+  - `pathPoints`, `closed`, `area` and `setEntirePath()`, which work as a `PathItem`'s do and are written with
+    `path.setAnchors`;
+  - `position`, `left`, `top`, `width` and `height`, the box of the path without its stroke. Setting one moves or scales
+    the path alone, and the characters keep their size;
+  - the fill, stroke and overprint members of a `PathItem`, which are the type path's own paint; the characters keep
+    theirs;
+  - `parent` (the frame's), `editable` and `typename`.
+
+  These are VectorCraft's own rules: `textPath` of point type and of type in perspective throws. A width or height is more
+  than 0 and at most the canvas width, and one the path does not have, such as the height of a level line, cannot be
+  set. Setting `height` turns Auto Size off. A type path keeps at least two points in each subpath: `setEntirePath()`
+  with fewer throws, and so does writing the points of a path left with fewer, which keeps the points it had. Opening a
+  closed path removes an end bracket at or before the start. A `TextPath` stops working (`Stale page item`) when its
+  frame is deleted or becomes point type. A hidden or locked frame can be read, and a change to its path throws
+  `Cannot edit`. `blendingMode`, `clipping`, `evenodd`, `guides`, `note`, `opacity`, `polarity`, `resolution` and `selectedPathPoints` throw an error that says they are not available yet, and so
+  does `selected` of a point of a type path.
+
+  A `TextRange`
   (https://ai-scripting.docsforadobe.dev/jsobjref/TextRange/) has
   `contents`, `start`, `end`, `characterOffset` (the same as `start`), `length`, `parent` (its frame), `characters`,
   `words`, `paragraphs`, `characterAttributes`, `paragraphAttributes`, `getParagraphLength()`, `getTextRunLength()` and
@@ -5862,9 +5889,8 @@ through `$`:
   `addBefore` before its first; with one, a text range or the text frame of the same frame, `PLACEBEFORE` and
   `PLACEATBEGINNING` insert at its start and `PLACEAFTER`, `PLACEATEND` or no location at its end. An added word is
   kept apart from the characters next to it by a space, and an added paragraph by a paragraph break; adding an empty
-  string runs no command. Members the help pages list that are not here, such as `TextFrame.lines`,
-  `TextFrame.textPath` and `TextRange.changeCaseTo`, throw an error that says they are not available yet, and `start`,
-  `end`, `characterOffset` and `orientation` cannot be set yet.
+  string runs no command. Members the help pages list that are not here, such as `TextFrame.lines` and
+  `TextRange.changeCaseTo`, throw an error that says they are not available yet, and `start`, `end`, `characterOffset` and `orientation` cannot be set yet.
 - `Document.characterStyles` and `Document.paragraphStyles`
   (https://ai-scripting.docsforadobe.dev/jsobjref/CharacterStyles/,
   https://ai-scripting.docsforadobe.dev/jsobjref/ParagraphStyles/) list the document's styles with `length`, `[i]`,

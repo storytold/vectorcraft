@@ -21,7 +21,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Overprint",
             [],
             None,
-            "{fill?: bool, stroke?: bool, item?: appearance item index|null, ids?|id?, target?: \"object\"|\"contents\"} make fills and/or strokes overprint (Overprint Preview, Separations Preview) or knock out: item's, else every fill or stroke of the painted objects (groups: their contents; type: its characters too; a grayscale or 1-bit image colorized by paint.setFill: without item, the fill flags set whether its color overprints). Without item and ids, the Appearance panel's active item stands in when it is of that kind. A whole Live Paint group (also its contents with `item`) takes the fill flags on its faces and the stroke flags on its edges, and its hidden source paths keep theirs → {changed: objects}",
+            "{fill?: bool, stroke?: bool, item?: appearance item index|null, ids?|id?, target?: \"object\"|\"contents\"} make fills and/or strokes overprint (Overprint Preview, Separations Preview) or knock out: item's, else every fill or stroke of the painted objects (groups: their contents; type: its characters too; a grayscale or 1-bit image colorized by paint.setFill: without item, the fill flags set whether its color overprints). Without item and ids, the Appearance panel's active item stands in when it is of that kind. A whole Live Paint group (also its contents with `item`) takes the fill flags on its faces and the stroke flags on its edges, and its hidden source paths keep theirs. typePaths?: bool (requires ids or id: the fills and strokes of the type paths of that area type or type on a path, not its characters'; item is then a row of the type path) → {changed: objects}",
             has_doc,
             set_overprint
         ),
@@ -216,6 +216,9 @@ pub(super) fn apply_overprint(d: &mut Document, jobs: &[OverprintJob], cmd: &str
 
 fn set_overprint(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.setOverprint";
+    if super::typepath::names_type_paths(p)? {
+        return set_type_path_overprint(s, p, C);
+    }
     let jobs = overprint_jobs(s, p, C, ["fill", "stroke"])?;
     if jobs.is_empty() {
         return Err(bad(C, "give `fill` and/or `stroke`"));
@@ -224,6 +227,30 @@ fn set_overprint(s: &mut Session, p: &Value) -> Result<Value> {
         let mut changed = BTreeSet::new();
         apply_overprint(d, &jobs, C, &mut changed)?;
         Ok(changed.len())
+    })?;
+    Ok(json!({ "changed": changed }))
+}
+
+/// `object.setOverprint` with `typePaths: true`: the fills and strokes of the type paths of the type
+/// in `ids` or `id`, the `item` one or every one of each kind given.
+fn set_type_path_overprint(s: &mut Session, p: &Value, cmd: &str) -> Result<Value> {
+    let ids = super::typepath::targets(s, p)?;
+    let rows = kinds(p, cmd, ["fill", "stroke"])?
+        .into_iter()
+        .map(|(fill, on)| Ok((fill, on, super::typepath::item(s, p, &ids, fill, cmd)?)))
+        .collect::<Result<Vec<_>>>()?;
+    if rows.is_empty() {
+        return Err(bad(cmd, "give `fill` and/or `stroke`"));
+    }
+    let changed = super::typepath::edit(s, &ids, "Overprint", |ap, _, _| {
+        for (fill, on, index) in &rows {
+            for (i, item) in ap.items.iter_mut().enumerate() {
+                if index.map_or(item.is_fill() == *fill, |x| x == i) {
+                    *item.overprint_mut() = *on;
+                }
+            }
+        }
+        Ok(())
     })?;
     Ok(json!({ "changed": changed }))
 }

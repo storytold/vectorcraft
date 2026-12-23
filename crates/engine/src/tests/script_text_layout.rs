@@ -490,10 +490,3 @@ fn anchor_of_type_in_perspective_is_where_it_is_drawn() {
     assert!(read.len() == 2 && near(read[0], 200.0) && near(read[1], 150.0), "{read:?}");
     refused(&mut s, &format!("{FRAME} t.matrix;"), "the type is in perspective and has no matrix");
 }
-
-#[test]
-fn text_path_is_not_available_yet() {
-    let mut s = new_doc();
-    path_type(&mut s, false);
-    refused(&mut s, &format!("{FRAME} t.textPath;"), "TextFrame.textPath is not available yet");
-}

@@ -1766,14 +1766,38 @@ pub(crate) fn reshape_area_with(t: &mut TextObject, f: impl FnOnce(&mut TextObje
     true
 }
 
-/// Recover an axis-aligned affine only when it maps every frame anchor and handle.
+/// Replace type on a path's path with `path`, given in document space. A path that is the old one
+/// moved or scaled along the page's axes takes the gradients of the type path's paint with it. A
+/// path that opens loses an end bracket at or before its start, where only a closed path has room
+/// for text. False, changing nothing, when the path cannot be replaced.
+pub(crate) fn replace_on_path(t: &mut TextObject, path: &craft_geom::PathData) -> bool {
+    let Some(old) = t.type_path_outline() else { return false };
+    let mut changed = t.clone();
+    if let Some(a) = area_frame_affine(&old, path).filter(|a| a.determinant().abs() > 1e-12) {
+        changed.transform_type_path_paint(a, &vectorcraft_doc::Scaling::default());
+    }
+    if !changed.set_type_path(path) {
+        return false;
+    }
+    if let vectorcraft_doc::TextKind::OnPath { path, start, end } = &mut changed.kind
+        && old.is_closed()
+        && !path.is_closed()
+        && end.is_some_and(|e| e <= *start)
+    {
+        *end = None;
+    }
+    refresh_bounds(&mut changed);
+    *t = changed;
+    true
+}
+
+/// Recover an axis-aligned affine only when it maps every anchor and handle of a type path. A side
+/// with no length keeps its scale.
 fn area_frame_affine(old: &craft_geom::PathData, new: &craft_geom::PathData) -> Option<Affine> {
     let (a, b) = (old.bounds()?, new.bounds()?);
-    if a.width() <= 1e-9 || a.height() <= 1e-9 {
-        return None;
-    }
+    let scale = |old: f64, new: f64| if old <= 1e-9 { 1.0 } else { new / old };
     let xf = Affine::translate(b.origin().to_vec2())
-        * Affine::scale_non_uniform(b.width() / a.width(), b.height() / a.height())
+        * Affine::scale_non_uniform(scale(a.width(), b.width()), scale(a.height(), b.height()))
         * Affine::translate(-a.origin().to_vec2());
     let mapped = old.transformed(xf);
     let left: Vec<_> = mapped.anchors().collect();
