@@ -367,8 +367,12 @@ impl Scratch {
             if failed_bakes.borrow().contains(&c.id) {
                 return None;
             }
-            let baked = effects::try_bake_appearance(Some(doc), c).or_else(|error| match crate::cmd::pathops::without_transparent_strokes(c) {
-                std::borrow::Cow::Owned(shown) => effects::try_bake_appearance(Some(doc), &shown),
+            let try_bake = |c: &Node| match effects::try_bake_appearance(Some(doc), c)? {
+                None => effects::try_live_outlines(|| effects::bake_container_appearance(Some(doc), c)),
+                baked => Ok(baked),
+            };
+            let baked = try_bake(c).or_else(|error| match crate::cmd::pathops::without_transparent_strokes(c) {
+                std::borrow::Cow::Owned(shown) => try_bake(&shown),
                 std::borrow::Cow::Borrowed(_) => Err(error),
             });
             match baked {
@@ -635,6 +639,11 @@ impl Scratch {
                         }
                     }
                 }
+            }
+            // A group whose appearance could not be baked before an envelope bent it.
+            NodeKind::Group { .. } | NodeKind::Layer { .. } if !self.preserve_strokes && !self.preparing && self.failed_bakes.contains(&n.id) => {
+                self.report(n, output, EngineError::Other(crate::cmd::pathops::OUTLINE_TOO_COMPLEX.into()));
+                None
             }
             _ => None,
         };
@@ -3076,6 +3085,30 @@ mod tests {
         let clip = &plain.children().unwrap()[1].children().unwrap()[0];
         assert!(matches!(clip.kind, NodeKind::Path { .. }));
         assert!(clip.appearance.items.iter().any(|i| matches!(i.paint(), Paint::Pattern { .. })));
+    }
+
+    /// The effect of a group in an envelope with Distort Appearance moves the art before the envelope
+    /// bends it, as on the canvas.
+    #[test]
+    fn plain_envelopes_bend_the_effects_of_groups_with_the_art() {
+        use vectorcraft_doc::live::EnvelopeOptions;
+
+        let mut d = Document::new(40.0, 40.0);
+        let square = black_square(&mut d, Rect::new(2.0, 2.0, 10.0, 10.0));
+        let mut group = Node::group(d.alloc_id(), vec![Arc::new(square)]);
+        let options = EnvelopeOptions { distort_appearance: true, ..Default::default() };
+        let unmoved = arched(&mut d, vec![group.clone()], options);
+        let effect = vectorcraft_doc::Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 6.0}), visible: true };
+        group.appearance.effects.push(effect);
+        let envelope = arched(&mut d, vec![group], options);
+        let canvas = effects::try_live_outlines(|| effects::expanded_live_group_for_drawing(Some(&d), &envelope)).unwrap();
+
+        let mut sc = Scratch::new(d, Default::default());
+        let plain = sc.plain(&envelope);
+
+        assert_eq!(drawn_paths(&plain), drawn_paths(&canvas), "the canvas draws the same paths");
+        assert_ne!(drawn_paths(&plain), drawn_paths(&sc.plain(&unmoved)), "the effect is in the paths");
+        plain.walk(&mut |n| assert!(n.appearance.effects.is_empty(), "no effect is left to apply again"));
     }
 
     #[test]

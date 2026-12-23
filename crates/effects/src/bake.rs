@@ -1568,6 +1568,30 @@ pub fn bake_type_appearance(doc: Option<&Document>, n: &Node) -> Option<Node> {
     bake_appearance_as(doc, n, None).ok().flatten()
 }
 
+/// [`bake_appearance`] for group or layer `n` in an envelope with Distort Appearance, such as the
+/// group an envelope makes of type, a symbol instance, a live object or a placed document, which has
+/// that object's effects: its Pathfinder and geometry effects and its own fills and strokes made
+/// into art ([`evaluate_container`]) before the envelope bends it, as an export bakes them. The
+/// strokes in that art stay strokes, and [`bake_appearance`] then bakes them path by path. `None`
+/// for other objects, for a group or layer with none of these, and for the group of a distorted
+/// Repeater's copies in art marked for a writer that leaves the boundary's effects out
+/// ([`expand_with_undistorted_copies`]).
+pub fn bake_container_appearance(doc: Option<&Document>, n: &Node) -> Option<Node> {
+    use vectorcraft_doc::live::reserve_placement_work;
+
+    let container = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
+    if !container || is_undistorted_group(n) || !reserve_placement_work(|| 0) {
+        return None;
+    }
+    // The effects, fills and strokes of `n` take what an envelope in `n` draws with its own Distort
+    // Appearance and Distort Pattern Fills.
+    let mut envelopes = false;
+    n.walk(&mut |c| envelopes |= matches!(c.kind, NodeKind::Envelope { .. }));
+    let bakes = || crate::has_pathfinder(n) || crate::group::has_own_paint(n) || !crate::reshape::geometry_effects(n).is_empty();
+    let drawn = (envelopes && bakes()).then(|| crate::expand_live_deep_for_drawing(doc, n));
+    evaluate_container(doc, drawn.as_ref().unwrap_or(n)).filter(|_| reserve_placement_work(|| 0))
+}
+
 type OutlineStroke = fn(&PathData, FillRule, &StrokeLayer) -> Result<PathData, TooComplex>;
 
 /// Bake path appearance using `outline` for unbrushed strokes, or preserve the strokes if it is `None`.

@@ -339,6 +339,39 @@ fn arched_square(id: u64, appearance: Appearance) -> Node {
     )
 }
 
+/// With Distort Appearance on, the Transform effect of a group or of type that is a clipping path
+/// moves the region before the envelope bends it: the region is that of the same clipping path moved
+/// there by itself.
+#[test]
+fn an_envelope_bends_the_region_that_the_effects_of_a_clipping_group_or_type_make() {
+    use craft_geom::{Affine, Point};
+    use vectorcraft_doc::{CharStyle, TextObject};
+
+    let style = CharStyle { size: 100.0, fill: Paint::solid(Color::BLACK), ..Default::default() };
+    let text = Node::new(NodeId(2), NodeKind::Text(Box::new(TextObject::point(Point::new(50.0, 150.0), "H", style))));
+    let group = Node::group(NodeId(2), vec![Arc::new(clipping_path(3, vec![]))]);
+    for (name, clip) in [("group", group), ("type", text)] {
+        let region = |clip: Node| {
+            let mut envelope = arched_square(10, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+            let NodeKind::Envelope { content, .. } = &mut envelope.kind else { panic!("an envelope") };
+            // The square at 0 to 400 points gives every envelope the same box.
+            let square = Node::path(NodeId(11), shapes::rectangle(Rect::new(0.0, 0.0, 400.0, 400.0)), Appearance::default());
+            *content = vec![Arc::new(square), Arc::new(clip_group(1, clip))];
+            let clips = clips_in([&crate::expand_live_deep(None, &envelope)]);
+            assert_eq!(clips.len(), 1, "{name}");
+            bounds(&clips[0])
+        };
+        let mut moved = clip.clone();
+        moved.transform(Affine::translate((150.0, 0.0)), false);
+        let mut effect = clip.clone();
+        effect.appearance.effects.push(fx("distort.transform", json!({"moveH": 150})));
+        let (plain, moved, effect) = (region(clip), region(moved), region(effect));
+        let differs = |a: Rect, b: Rect| (a.x0 - b.x0).abs().max((a.y0 - b.y0).abs()).max((a.x1 - b.x1).abs()).max((a.y1 - b.y1).abs());
+        assert!(differs(moved, effect) < 0.5, "{name}: {effect:?}, moved by itself: {moved:?}");
+        assert!(differs(moved, plain + craft_geom::Vec2::new(150.0, 0.0)) > 1.0, "{name}: the bent region moved is another one");
+    }
+}
+
 /// A grid of copies of `clip`'s clip group, and a blend of two of those groups.
 fn repeat_and_blend(clip: &Node) -> [Node; 2] {
     use vectorcraft_doc::{BlendSpacing, BlendSpec, RepeatSpec};

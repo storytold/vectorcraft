@@ -23050,7 +23050,10 @@ laid-out box, and so does type inside any other object, such as a blend, a repea
 VectorCraft's own rule, and envelopes of type in saved files redraw by it.
 Everything inside bends with the envelope: images as a raster mesh warp (cut into pieces by Fidelity, each a clipped
 image under its own affine map; SVG shares the pixels between the pieces), symbol instances as their symbol's art,
-and with Distort Appearance the strokes of paths (as their filled outlines) and geometry effects; with it, Distort
+and with Distort Appearance the strokes of paths (as their filled outlines) and the geometry effects of paths,
+groups, type, symbol instances, blends, envelopes, repeats, Intertwine objects and placed documents, and a group's own
+fills and strokes. Without Distort Appearance these effects, fills and strokes apply to the bent art, and so do the
+effects of images and gradient meshes with it on. With Distort Appearance, Distort
 Linear Gradients bends linear gradients and Distort Pattern Fills the pattern tiles. Type's strokes (its characters'
 and those on its own appearance) don't bend, with Distort Appearance or without: they paint along the bent glyph
 outlines at their own weight, as `.ai` files draw type in an envelope, so a squeezed or stretched envelope keeps them

@@ -2,9 +2,10 @@
 //! every exporter, with what the pure evaluation in [`vectorcraft_doc::live`] can't do itself
 //! ([`Hooks`]): type inside an envelope distorts as its glyph outlines, run by run
 //! ([`outline_text`]); symbol instances as their symbol's art; with Distort Appearance strokes and
-//! geometry effects bend with the art ([`bake_appearance`]), except type's strokes, which paint
-//! along its bent outlines at their own weight ([`bake_type_appearance`], #6644); with Distort
-//! Pattern Fills the pattern tiles do.
+//! geometry effects bend with the art ([`bake_appearance`], and [`bake_container_appearance`] for
+//! groups and for the art of type, symbol instances, live objects and placed documents), except
+//! type's strokes, which paint along its bent outlines at their own weight
+//! ([`bake_type_appearance`], #6644); with Distort Pattern Fills the pattern tiles do.
 
 use std::sync::Arc;
 
@@ -13,7 +14,7 @@ use vectorcraft_doc::live::{self, Hooks, Outliner};
 use vectorcraft_doc::placed_document::rebase_materialized_art;
 use vectorcraft_doc::{Document, Node, NodeKind};
 
-use crate::{bake_appearance, bake_type_appearance, outline_text};
+use crate::{bake_appearance, bake_container_appearance, bake_type_appearance, outline_text};
 
 /// The text outliner live evaluation uses: type as its glyph outlines, one path per run in the
 /// run's paint ([`outline_text`]).
@@ -57,10 +58,13 @@ pub fn outline_object(doc: Option<&Document>, n: &Node) -> Option<Node> {
 }
 
 /// Bake the geometry effects of a clipping member, marked as a clipping path or not, while keeping
-/// its paints and clipping geometry.
+/// a path's paints and clipping geometry. A group or layer keeps its members, and type becomes the
+/// glyph outlines its effects reshape.
 pub(crate) fn bake_clip_appearance(n: &Node) -> Option<Node> {
     match n.kind {
-        NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => crate::clip::with_clip_effects_applied(n),
+        NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } | NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::Text(_) => {
+            crate::clip::with_clip_effects_applied(n)
+        }
         _ => None,
     }
 }
@@ -78,8 +82,9 @@ fn with_hooks<R>(doc: Option<&Document>, origin: Vec2, f: impl FnOnce(Hooks) -> 
         Some(placed)
     };
     let tiles = |name: &str, xf: Affine, region: Rect| doc?.pattern(name)?.instances_in_for_warp(xf, region);
-    let appearance = |n: &Node| bake_appearance(doc, n);
-    let type_appearance = |n: &Node| bake_type_appearance(doc, n);
+    let container = |n: &Node| bake_container_appearance(doc, n);
+    let appearance = |n: &Node| bake_appearance(doc, n).or_else(|| container(n));
+    let type_appearance = |n: &Node| bake_type_appearance(doc, n).or_else(|| container(n));
     f(Hooks {
         outline: Some(&outline),
         appearance: Some(&appearance),
@@ -120,8 +125,9 @@ pub fn expanded_live_group_charged(doc: Option<&Document>, n: &Node, left: &mut 
     with_hooks(doc, Vec2::ZERO, |h| live::expanded_group_charged(n, h, left))
 }
 
-/// [`expanded_live_group_charged`] with `appearance` in place of [`bake_appearance`] for the paths
-/// that an envelope with Distort Appearance bends, retaining hidden members without expanding their art.
+/// [`expanded_live_group_charged`] with `appearance` in place of [`bake_appearance`] and
+/// [`bake_container_appearance`] for the paths, groups and layers that an envelope with Distort
+/// Appearance bends, retaining hidden members without expanding their art.
 pub fn expanded_live_group_charged_with(
     doc: Option<&Document>,
     n: &Node,

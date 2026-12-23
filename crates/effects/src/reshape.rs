@@ -558,8 +558,10 @@ fn evaluate_row_art(n: &Node, transfer: RowTransfer<'_>) -> Option<Node> {
     let outline = |node: &Node, level, clipping| outline(node, transfer.level + level, transfer.slice_levels, clipping);
     // Distort Appearance bakes strokes and geometry effects as ordinary evaluation does. The
     // envelope charges each baked or separated node before it maps it.
-    let appearance = |node: &Node| charge(0).then(|| crate::bake::bake_appearance(transfer.doc, node)).flatten();
-    let type_appearance = |node: &Node| charge(0).then(|| crate::bake::bake_type_appearance(transfer.doc, node)).flatten();
+    let container = |node: &Node| crate::bake::bake_container_appearance(transfer.doc, node);
+    let appearance = |node: &Node| charge(0).then(|| crate::bake::bake_appearance(transfer.doc, node).or_else(|| container(node))).flatten();
+    let type_appearance =
+        |node: &Node| charge(0).then(|| crate::bake::bake_type_appearance(transfer.doc, node).or_else(|| container(node))).flatten();
     let clip_appearance = |node: &Node| charge(0).then(|| crate::live::bake_clip_appearance(node)).flatten();
     // The envelope charges what the split returns, so the split itself charges nothing; it only
     // stops at a refusal and leaves out the contents of a glyph clip that reveals nothing.
