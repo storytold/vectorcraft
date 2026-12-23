@@ -381,7 +381,9 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
             ),
         ));
     }
-    check_library_tiles(&lib, C, "Save the drawing to keep the tile artwork.")?;
+    const RECOVERY: &str = "Save the drawing to keep the tile artwork.";
+    check_tile_brushes(&lib, C, RECOVERY)?;
+    check_library_tiles(&lib, C, RECOVERY)?;
     let mut out = json!({ "count": lib.len() });
     s.style_libraries.write(p, &lib.name, STYLES_EXT, FileData::Text(style_libs::write(&lib)), &mut out, C)?;
     Ok(out)
@@ -419,20 +421,29 @@ fn look_needs_document(look: &Appearance) -> bool {
         || look.items.iter().any(|item| matches!(item, AppearanceItem::Stroke(stroke) if stroke.brush.is_some() && stroke.brush_placement.is_some()))
 }
 
-/// A style library stores vector tiles without separate artwork and paint resources. The tiles'
-/// objects, their Shaper recipe looks and the paints their graphs keep are all checked for them.
-/// The imported document still owns those resources; refuse a library that would lose them.
-fn check_library_tiles(lib: &StyleLibrary, cmd: &str, recovery: &str) -> Result<()> {
-    // A tile stroke can use a brush the library holds.
+/// Refuse to save a library whose pattern tiles stroke with a brush it doesn't hold. A file loaded
+/// as a library keeps such a tile: adding its style warns that the brush is missing.
+fn check_tile_brushes(lib: &StyleLibrary, cmd: &str, recovery: &str) -> Result<()> {
     let held: Vec<&str> = lib.brushes.iter().filter_map(|b| b.get("name").and_then(Value::as_str)).collect();
     for tile in &lib.patterns {
-        let Some(style) = lib.styles.iter().find(|style| style.patterns().any(|pattern| pattern == tile.name)) else { continue };
-        if let Some(brush) = brushes::missing_tile_brush(&tile.art, &held) {
+        if let Some(brush) = brushes::missing_tile_brush(&tile.art, &held)
+            && let Some(style) = lib.styles.iter().find(|style| style.patterns().any(|pattern| pattern == tile.name))
+        {
             return Err(bad(
                 cmd,
                 format!("graphic style `{}` uses pattern tile `{}` with missing brush `{brush}`. {recovery}", style.name, tile.name),
             ));
         }
+    }
+    Ok(())
+}
+
+/// A style library stores vector tiles without separate artwork and paint resources. The tiles'
+/// objects, their Shaper recipe looks and the paints their graphs keep are all checked for them.
+/// The imported document still owns those resources; refuse a library that would lose them.
+fn check_library_tiles(lib: &StyleLibrary, cmd: &str, recovery: &str) -> Result<()> {
+    for tile in &lib.patterns {
+        let Some(style) = lib.styles.iter().find(|style| style.patterns().any(|pattern| pattern == tile.name)) else { continue };
         let mut unsupported = false;
         for node in &tile.art {
             vectorcraft_doc::swatches::walk_with_masks(node, &mut |part| {
@@ -475,7 +486,8 @@ fn load(s: &mut Session, p: &Value) -> Result<Value> {
                     return Err(bad(C, format!("no graphic styles could be read from `{file}`: {}", loaded.warnings.join("; "))));
                 }
                 let mut library = StyleLibrary::from_document(&loaded.doc, &[], stem(file).to_string()).map_err(|e| bad(C, e))?;
-                // A style whose brush is left out still loads; adding it warns that the brush is missing.
+                // A style whose brush, or whose tile's brush, is left out still loads; adding it warns
+                // that the brush is missing.
                 brushes::fill_in(&mut library, &loaded.doc);
                 if check_tiles {
                     check_library_tiles(&library, C, "Open the source file as a document to use this style.")?;
@@ -489,10 +501,13 @@ fn load(s: &mut Session, p: &Value) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Brushes, matches_plain_style, matching_pattern, styles_unread};
+    use super::{Brushes, check_library_tiles, check_tile_brushes, matches_plain_style, matching_pattern, styles_unread};
     use craft_geom::{Point, Rect};
     use std::sync::Arc;
-    use vectorcraft_doc::{Appearance, CharStyle, Document, GraphicStyle, Node, NodeId, NodeKind, PatternDef, StyleLibrary, TextObject};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{
+        Appearance, AppearanceItem, CharStyle, Document, GraphicStyle, Node, NodeId, NodeKind, PatternDef, StrokeLayer, StyleLibrary, TextObject,
+    };
     use vectorcraft_eps::STYLES_UNREAD;
 
     #[test]
@@ -523,6 +538,33 @@ mod tests {
         let brushes = Brushes::new(&d, &lib);
         assert!(matching_pattern(&d, &lib.patterns[0], &brushes).is_none());
         assert!(!matches_plain_style(&d, &lib, &brushes, &have, &wanted));
+    }
+
+    /// A tile that strokes with a brush the library doesn't hold stops only the save: the check a
+    /// loaded `.ai` or EPS file's tiles get lets it through, and still refuses art a library can't keep.
+    #[test]
+    fn a_missing_tile_brush_stops_the_save_and_not_the_load() {
+        let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
+        stroke.brush = Some("Absent Nib".into());
+        let look = Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Default::default() };
+        let square = Node::path(NodeId(1), craft_geom::shapes::rectangle(Rect::new(2.0, 2.0, 18.0, 18.0)), look);
+        let mut appearance = Appearance::default();
+        appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Hatch"));
+        let mut lib = StyleLibrary {
+            styles: vec![GraphicStyle::new("Hatched", appearance)],
+            patterns: vec![PatternDef::new("Hatch", vec![Arc::new(square)])],
+            ..Default::default()
+        };
+        let refusal = |result: super::Result<()>| result.unwrap_err().to_string();
+
+        check_library_tiles(&lib, "graphicStyle.loadLibrary", "").expect("the file loads without the tile's brush");
+        let error = refusal(check_tile_brushes(&lib, "graphicStyle.saveLibrary", ""));
+        assert!(error.contains("`Hatched` uses pattern tile `Hatch` with missing brush `Absent Nib`"), "{error}");
+
+        let text = TextObject::point(Point::ZERO, "Hi", CharStyle::default());
+        lib.patterns[0].art.push(Arc::new(Node::new(NodeId(2), NodeKind::Text(Box::new(text)))));
+        let error = refusal(check_library_tiles(&lib, "graphicStyle.loadLibrary", ""));
+        assert!(error.contains("`Hatch` with artwork the library cannot keep"), "{error}");
     }
 
     #[test]

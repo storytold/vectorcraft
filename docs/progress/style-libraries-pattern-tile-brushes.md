@@ -3,7 +3,7 @@
 - `graphicStyle.saveLibrary` and a document loaded as a library keep the brushes that the strokes in a style's pattern tiles use, as well as those its own strokes use. The save refuses such a brush on the same terms as a brush the style's own stroke uses, and names the style.
 - `graphicStyle.addFromLibrary` brings those brushes along in the same undo step. A tile that comes in names each brush as the document does, so a brush that gets a number is the one its tile strokes draw with.
 - Tiles and styles the document already has are reused when the brushes their tiles use draw the same as the library's under any name, or are missing so that the add restores them. A tile brush the library doesn't hold matches only by name. The missing brush warning also names brushes that pattern tiles use.
-- A tile stroke that uses a brush the document doesn't have still stops the save.
+- A tile stroke that uses a brush the document doesn't have still stops the save. A `.ai` or EPS file with such a tile loads as a library, and adding its style gives the missing brush warning.
 - A pattern tile whose Shaper edits or graph colors use a swatch or another pattern stops the save, as one whose own paints do. A symbol or image in a 3D effect of a pattern tile stops it too, and so does an image in a 3D effect of brush art.
 - The thumbnails of a style whose only brushed strokes are in its pattern tiles draw with the library's or the document's brushes, and change when those brushes change.
 - These rules are VectorCraft's own.
