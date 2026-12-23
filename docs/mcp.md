@@ -7494,6 +7494,13 @@ A paint command on a face of a Shaper Group, such as `paint.setFill {color, ids}
 merged face takes its opacity and blend mode from the same original shape as the face its merge started in, which can be
 the shape of an earlier merge, also after an original shape has moved.
 
+When a Shaper Group's own Transform effect makes copies, each copy holds the faces and strokes the group draws and
+carries the raster effects listed before that effect, such as Drop Shadow. A group with a fill or stroke of its own and a
+geometry effect listed after the copies keeps one set of raster effects around all of them instead. The group's
+Pathfinder effects combine those faces and strokes and leave the original shapes out. `effect.expandAppearance` on a
+group with a geometry or Pathfinder effect, or with a painted fill or stroke of its own, turns it into an ordinary group
+without its original shapes.
+
 ## Intertwine
 
 `object.intertwine.arrange {id?, at?|area?, order?, member?}` changes the order the objects of an Intertwine group are

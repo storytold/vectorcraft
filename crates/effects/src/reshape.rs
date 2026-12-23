@@ -227,9 +227,11 @@ pub(crate) fn copied_raster_at(n: &Node) -> Option<usize> {
 /// copies, when a visible raster effect that follows a Transform effect is listed before it and
 /// every other visible effect before it is a geometry effect, a Pathfinder effect or such a raster
 /// effect. A compound shape's operation and Pathfinder effects combine the members before every
-/// other effect, wherever they are listed. `None` otherwise, and for a Shaper group, a linked
-/// opacity mask, a 3D effect, Crop Marks, Vector Halftone, a live-effect plug-in that paints what it
-/// returns, a perspective, or a fill or stroke that paints with geometry effects of its own.
+/// other effect, wherever they are listed. `None` otherwise, and for a linked opacity mask, a 3D
+/// effect, Crop Marks, Vector Halftone, a live-effect plug-in that paints what it returns, a
+/// perspective, a fill or stroke that paints with geometry effects of its own, or a Shaper group
+/// with a fill or stroke of its own that paints and a geometry effect after the copies: that effect
+/// works about the shapes the group draws, and the fill or stroke paints its original shapes too.
 pub(crate) fn copied_container_raster_at(n: &Node) -> Option<usize> {
     if !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
         return None;
@@ -245,8 +247,9 @@ pub(crate) fn copied_container_raster_at(n: &Node) -> Option<usize> {
     let before = effects.get(..t)?;
     let carried = before.iter().any(|e| e.visible && crate::raster::follows(&e.id))
         && before.iter().all(|e| !e.visible || is_geometry(&e.id) || crate::is_pathfinder(&e.id) || crate::raster::follows(&e.id));
-    let excluded = n.extras().shaper.is_some()
-        || n.extras().mask.as_ref().is_some_and(|m| m.linked)
+    let later = effects.iter().skip(t + 1).any(|e| e.visible && is_geometry(&e.id));
+    let excluded = n.extras().mask.as_ref().is_some_and(|m| m.linked)
+        || (later && n.extras().shaper.is_some() && crate::group::has_own_paint(n))
         || crate::has_solid(n)
         || crate::has_revolve(n)
         || crate::has_crop_marks(n)
@@ -892,10 +895,9 @@ fn painted_in(doc: Option<&Document>, n: &Node, depth: usize, budget: &mut u64, 
             if g.clips() {
                 return;
             }
-            // A Shaper group's first member holds its original shapes, which are not drawn. The
-            // group's own fills and strokes can be painted before it, so it is found by its id.
-            let sources = n.extras().shaper.is_some().then(|| n.children().and_then(|c| c.first()).map(|c| c.id)).flatten();
-            for c in g.children().into_iter().flatten().filter(|c| Some(c.id) != sources) {
+            // A Shaper group's first member holds its original shapes, which are not drawn. Its
+            // evaluated art does not hold them ([`crate::evaluate_container`]).
+            for c in g.children().into_iter().flatten().skip(usize::from(g.extras().shaper.is_some())) {
                 painted_in(doc, c, depth, budget, out);
             }
         }
@@ -4469,8 +4471,10 @@ fn without_guides(n: &mut Node) {
 /// group, without its guides. The copies stop where [`copy_leaf`]'s would, before they pass `budget` or
 /// [`crate::distort::MAX_COPY_OBJECTS`] nodes in all, the art of opacity masks counted. Fewer copies
 /// than asked of art that has bounds fail an evaluation that requires whole effects
-/// ([`crate::try_whole_effects`]). Returns what the art costs after.
+/// ([`crate::try_whole_effects`]). A Shaper group's original shapes are not copied, and its art is no
+/// Shaper group ([`crate::group::drop_shaper_sources`]). Returns what the art costs after.
 fn copy_art(art: &mut Node, m: Affine, copies: usize, scaling: vectorcraft_doc::Scaling, budget: Budget) -> Budget {
+    crate::group::drop_shaper_sources(art);
     let Some(mut members) = art.children().cloned() else { return art_cost(art) };
     // A layer's ruler guides are not copied: they stay above the copies, once.
     let guides = members.split_off(Node::guide_run_start(&members));

@@ -188,7 +188,8 @@ fn leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &S
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => match compound_shape_art_in(doc, n, hook, nodes) {
             Some(art) => out.push(art),
             None => {
-                for c in children {
+                // The original shapes of a Shaper group are not drawn, so they take no part.
+                for c in children.iter().skip(usize::from(n.extras().shaper.is_some() && !n.clips())) {
                     leaves(doc, c, hook, nodes, out);
                 }
             }
@@ -310,7 +311,11 @@ fn reshaped_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nod
         NodeKind::Group { .. } | NodeKind::Layer { .. } if !fx.is_empty() => match compound_shape_art_in(doc, n, hook, nodes) {
             Some(area) => Some(reshaped(&area, n, doc)),
             None => {
-                let mut m = crate::reshape::outlined_members_with(None, doc, n, outline, nodes);
+                let mut shown = std::borrow::Cow::Borrowed(n);
+                if n.extras().shaper.is_some() {
+                    drop_shaper_sources(shown.to_mut());
+                }
+                let mut m = crate::reshape::outlined_members_with(None, doc, &shown, outline, nodes);
                 // The members' own effects run first, as on the canvas.
                 members_as_drawn(doc, &mut m);
                 let carry = crate::reshape::reshape_leaves_carrying(&mut m, &fx, &n.appearance.effects, doc);
@@ -577,6 +582,12 @@ fn within_budget<'a>(leaves: impl IntoIterator<Item = &'a Node>) -> bool {
 pub fn pathfinder_children(doc: Option<&Document>, group: &Node, hook: Option<OutlineHook>) -> Option<Vec<Arc<Node>>> {
     if !has_pathfinder(group) {
         return None;
+    }
+    // The original shapes of a Shaper group are not drawn, so the operation leaves them out.
+    if group.extras().shaper.is_some() {
+        let mut shown = group.clone();
+        drop_shaper_sources(&mut shown);
+        return pathfinder_children(doc, &shown, hook);
     }
     let source: &[Arc<Node>] = group.children()?;
     let past_budget = || {
@@ -1007,6 +1018,23 @@ fn take_sublayer_guides(n: &mut Node, out: &mut Vec<Arc<Node>>, is_guide: &impl 
     take_held_guides(n, held, out, false, false);
 }
 
+/// Take the original shapes that a Shaper group keeps as its first member out of `art`, that group
+/// or art made from it: they are not drawn. `art` then holds only what the group draws and is no
+/// Shaper group. Other art stays as it is, the Shaper groups among its members included.
+pub(crate) fn drop_shaper_sources(art: &mut Node) {
+    if art.extras().shaper.is_none() {
+        return;
+    }
+    art.extras_mut().shaper = None;
+    if !art.clips()
+        && let Some(ch) = art.children_mut().filter(|ch| !ch.is_empty())
+    {
+        ch.remove(0);
+    }
+}
+
+/// What [`prepare_container`] makes of a container: `m`, its art, in which a Shaper group whose own
+/// fills or strokes paint (`paint`) still has its original shapes, whose geometry they paint too.
 struct PreparedContainer {
     m: Node,
     guides: Vec<Arc<Node>>,
@@ -1027,6 +1055,9 @@ fn prepare_container(doc: Option<&Document>, n: &Node) -> Option<PreparedContain
         return None;
     }
     let mut m = n.clone();
+    if !paint {
+        drop_shaper_sources(&mut m);
+    }
     let mut carry = crate::Carry::default();
     // Its ruler guides take no part: they go back above the evaluated art at the end. With effects
     // that replace or copy the art, so do its guides among the art and those in its sublayers and
@@ -1069,7 +1100,10 @@ fn prepare_container(doc: Option<&Document>, n: &Node) -> Option<PreparedContain
 /// objects among the members are evaluated with the symbols of `doc` (see [`member_shapes`]), and
 /// a Pathfinder operation or compound shape takes the symbol instances among its members as their
 /// symbols' art from `doc`. A Transform effect that makes copies with raster effects listed before
-/// it gives each copy those raster effects ([`copied_container`]).
+/// it gives each copy those raster effects ([`copied_container`]). The original shapes that a Shaper
+/// group keeps take part only in what its own fills and strokes paint, and with a Pathfinder effect,
+/// whose result those paint, not there either: the art holds the shapes the group draws and is no
+/// Shaper group.
 pub fn evaluate_container(doc: Option<&Document>, n: &Node) -> Option<Node> {
     if !is_container(n) {
         return None;
@@ -1083,7 +1117,9 @@ pub fn evaluate_container(doc: Option<&Document>, n: &Node) -> Option<Node> {
         // strokes ([`crate::reshape::paint_type_clip`]): its own fills and strokes paint inside
         // that clip group. Such groups among the members are measured as their clip groups.
         let wrapped = n.clips() && crate::reshape::painted_clip_inner(&m).is_some();
-        let (shapes, bounds) = (member_shapes(doc, &m), crate::reshape::clip_bounds(&m));
+        let shapes = member_shapes(doc, &m);
+        drop_shaper_sources(&mut m);
+        let bounds = crate::reshape::clip_bounds(&m);
         let art =
             |items: &[AppearanceItem]| -> Vec<Arc<Node>> { items.iter().filter_map(|i| item_art(n.id, i, &shapes, bounds)).map(Arc::new).collect() };
         let (below, above) = m.appearance.split_contents();
@@ -1111,8 +1147,10 @@ pub fn evaluate_container(doc: Option<&Document>, n: &Node) -> Option<Node> {
 
 /// Replace the members of `m`, a compound shape or a group or layer with a Pathfinder effect, by
 /// what its Pathfinder effects make of them ([`pathfinder_children`]). The area of a compound shape
-/// is art then: drawn again, `m` is no compound shape of its own.
+/// is art then: drawn again, `m` is no compound shape of its own. The original shapes of a Shaper
+/// group take no part, and `m` is no Shaper group after.
 fn combine_members(doc: Option<&Document>, m: &mut Node) {
+    drop_shaper_sources(m);
     let hook = |c: &Node| crate::outline_object(doc, c);
     let result = pathfinder_children(doc, m, Some(&hook)).unwrap_or_default();
     if let Some(ch) = m.children_mut() {
@@ -1126,6 +1164,9 @@ fn combine_members(doc: Option<&Document>, m: &mut Node) {
 /// its members, as they do before the other effects of a group or layer without copies.
 fn copied_container_source(doc: Option<&Document>, n: &Node, t: usize) -> (Node, Vec<Arc<Node>>, Node) {
     let mut m = n.clone();
+    if !has_own_paint(n) {
+        drop_shaper_sources(&mut m);
+    }
     let mut guides = vec![];
     take_sublayer_guides(&mut m, &mut guides, &Node::is_ruler_guide);
     if has_pathfinder(&m) {
@@ -1147,6 +1188,20 @@ fn copied_container_source(doc: Option<&Document>, n: &Node, t: usize) -> (Node,
         members_as_drawn(doc, &mut source);
     }
     (m, guides, source)
+}
+
+/// The bounds of the shapes that a Shaper group draws in `piece`, the evaluated art of the group
+/// `source`, whose own fills or strokes paint: without the art of those, which has the group's id,
+/// in the art itself or in each copy that an earlier Transform effect made
+/// ([`crate::reshape::copied_container_art`]).
+fn faces_bounds(source: &Node, piece: &Node) -> Option<Rect> {
+    let members = piece.children()?;
+    if let Some(t) = crate::reshape::copied_container_raster_at(source) {
+        let mut before = source.clone();
+        before.appearance.effects.truncate(t);
+        return members.iter().fold(None, |b, copy| craft_geom::union_opt(b, faces_bounds(&before, copy)));
+    }
+    Node::group(source.id, members.iter().filter(|c| c.id != source.id).cloned().collect()).geometric_bounds()
 }
 
 /// `n`, a group or layer whose own effects split at `t` ([`crate::reshape::copied_container_raster_at`]),
@@ -1174,14 +1229,17 @@ fn copied_container(doc: Option<&Document>, n: &Node, t: usize) -> Node {
     (piece.opacity, piece.blend, piece.isolate) = (1.0, Default::default(), false);
     piece.extras_mut().mask = None;
     // The copies are made about the piece's bounds, measured first: a layer leaves its hidden
-    // members out of them, and a group does not.
-    let bounds = piece.geometric_bounds();
+    // members out of them, and a group does not. A Shaper group's are those of the shapes it draws,
+    // without the art of its own fills and strokes, which paint its original shapes too.
+    let bounds = if source.extras().shaper.is_some() { faces_bounds(&source, &piece) } else { piece.geometric_bounds() };
     // A layer's copies are groups in it.
     if let NodeKind::Layer { children, clip, .. } = &mut piece.kind {
         piece.kind = NodeKind::Group { children: std::mem::take(children), clip: *clip };
     }
     let (art, effects) = crate::reshape::copied_container_art(doc, n, t, piece, bounds);
     let copies = art.children().cloned().unwrap_or_default();
+    // The copies take the place of the members and of a Shaper group's original shapes.
+    drop_shaper_sources(&mut m);
     if let NodeKind::Group { children, clip } | NodeKind::Layer { children, clip, .. } = &mut m.kind {
         *children = copies;
         *clip = false;
@@ -1210,7 +1268,8 @@ pub fn pinned_container_appearance(doc: &Document, n: &Node) -> Option<Appearanc
         out.items = pinned.items;
         return Some(out);
     }
-    let PreparedContainer { m, carry, .. } = prepare_container(Some(doc), n)?;
+    let PreparedContainer { mut m, carry, .. } = prepare_container(Some(doc), n)?;
+    drop_shaper_sources(&mut m);
     let bounds = crate::reshape::clip_bounds(&m)?;
     let mut out = (*n.appearance).clone();
     let mut changed = false;

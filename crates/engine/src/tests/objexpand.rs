@@ -392,6 +392,63 @@ fn each_copys_shadow_on_an_intersection_expands_as_the_canvas_draws_it() {
     }
 }
 
+/// Expand Appearance and Flatten Transparency of a Shaper group keep the shadow that each copy of
+/// its Transform effect carries. The scribble leaves the face 0..50 across, 50..150 down, of two
+/// squares; its shadow is 60 pt to its right, and the copy scaled 40 % and moved 120 pt right
+/// (135..155 across, 80..120 down) has its own shadow 24 pt to its right. The result is no Shaper
+/// group and holds none of the original shapes, and each object has an id of its own.
+#[test]
+fn each_copys_shadow_on_a_shaper_group_expands_as_the_canvas_draws_it() {
+    for command in ["effect.expandAppearance", "object.flattenTransparency"] {
+        let mut s = session();
+        let originals = [0, 50].map(|x| {
+            let id = run(&mut s, "shape.rectangle", json!({"x": x, "y": 50, "width": 100, "height": 100}))["id"].as_u64().unwrap();
+            run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
+            run(&mut s, "paint.setStroke", json!({"none": true}));
+            NodeId(id)
+        });
+        run(&mut s, "select.set", json!({"ids": originals.map(|id| id.0)}));
+        let scribble = json!({"points": [[65, 70], [85, 90], [65, 110], [85, 130]]});
+        let g = run(&mut s, "shaper.scribble", scribble)["id"].as_u64().unwrap();
+        assert!(node(&s, NodeId(g)).extras().shaper.is_some());
+        let shadow = json!({"x": 60, "y": 0, "blur": 0, "opacity": 100, "mode": "normal", "color": "#00ff00"});
+        run(&mut s, "effect.apply", json!({"effect": "stylize.dropShadow", "params": shadow, "ids": [g], "item": null}));
+        let copies = json!({"scaleH": 40, "scaleV": 40, "moveH": 120, "copies": 1});
+        run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": copies, "ids": [g], "item": null}));
+        run(&mut s, "select.set", json!({"ids": [g]}));
+        let (red, green, white) = ([255, 0, 0, 255], [0, 255, 0, 255], [255, 255, 255, 255]);
+        // The face, its shadow, an original shape beside the copy, the copy and its shadow.
+        let want = [(25, red), (85, green), (125, white), (145, red), (170, green)];
+        let before = render(&s);
+        for (x, color) in want {
+            assert_eq!(before.pixel(x, 100), color, "{command}, before, at {x}");
+        }
+        run(&mut s, command, json!({"ids": [g]}));
+        let after = render(&s);
+        for (x, color) in want {
+            let got = after.pixel(x, 100);
+            for (a, b) in got.iter().zip(color) {
+                assert!(a.abs_diff(b) < 32, "{command}, after, at {x}: {got:?}");
+            }
+        }
+        let doc = &s.doc().unwrap().doc;
+        let (mut seen, mut count, mut shapers, mut effects) = (std::collections::HashSet::new(), 0, 0, 0);
+        for l in &doc.layers {
+            l.walk(&mut |n| {
+                seen.insert(n.id);
+                count += 1;
+                shapers += usize::from(n.extras().shaper.is_some());
+                effects += n.appearance.effects.len();
+            });
+        }
+        assert_eq!(seen.len(), count, "{command}: each object has an id of its own");
+        assert_eq!((shapers, effects), (0, 0), "{command}: no Shaper group and no effects are left");
+        for id in originals {
+            assert!(doc.node(id).is_none(), "{command}: an original shape is left");
+        }
+    }
+}
+
 /// A member's random Transform effect takes its seed from the member's id, and the canvas draws
 /// every copy of the group with that id: Expand Appearance of a group with a stroke of its own, a
 /// shadow and a copying Transform effect gives each copy's symbol instance the same random move, so

@@ -1526,6 +1526,8 @@ fn group_art(doc: Option<&Document>, n: &Node, expand: bool, build: Build, warni
     }
     if let Some(image) = image {
         let mut art = n.clone();
+        // The first piece of the art is drawn, unlike a Shaper group's first member.
+        art.extras_mut().shaper = None;
         art.kind = NodeKind::Group { children: vec![image], clip: false };
         art.appearance = Appearance { effects: past_effect(&n.appearance.effects, index), ..Default::default() }.into();
         return Some(art);
@@ -1535,6 +1537,7 @@ fn group_art(doc: Option<&Document>, n: &Node, expand: bool, build: Build, warni
         let paths =
             shapes.iter().filter(|s| surface_item(&s.items).is_some() && !s.scopes.iter().any(|s| s.exclude_effect_paint)).map(|s| (&s.path, s.rule));
         let mut art = n.clone();
+        art.extras_mut().shaper = None;
         art.kind = NodeKind::Group { children: vec![wire_art(n.id, paths, b, fx, options)?], clip: false };
         art.appearance = Appearance { effects: past_effect(&n.appearance.effects, index), ..Default::default() }.into();
         return Some(art);
@@ -1721,6 +1724,7 @@ fn group_art(doc: Option<&Document>, n: &Node, expand: bool, build: Build, warni
     children.splice(0..0, group_shadow(n.id, fx, &shapes, b, options, kept).ok()?);
     let remaining = past_effect(&n.appearance.effects, index);
     let mut art = n.clone();
+    art.extras_mut().shaper = None;
     art.kind = NodeKind::Group { children, clip: false };
     art.appearance = Appearance { effects: remaining, ..Default::default() }.into();
     Some(art)
