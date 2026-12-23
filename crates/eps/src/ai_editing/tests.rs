@@ -12,8 +12,10 @@ use vectorcraft_doc::{
 
 use super::*;
 
+mod v14;
+
 fn opts() -> AiEditingOptions {
-    AiEditingOptions { title: "Sample".into(), created: Some(0) }
+    AiEditingOptions { title: "Sample".into(), created: Some(0), ..Default::default() }
 }
 
 /// The program written from `doc`, as text with its CR LF line ends read as LF.
@@ -1387,7 +1389,7 @@ fn brushed_strokes_are_written_as_their_brush_art() {
 fn type_is_written_as_create_outlines_makes_it() {
     let mut doc = Document::new(200.0, 100.0);
     let layer = doc.layers[0].id;
-    // A pattern fill: type the text document can't hold.
+    // The document has no pattern `Dots`, so no art style can hold the fill.
     let pattern = Paint::Pattern { pattern: "Dots".into(), xf: Affine::IDENTITY };
     let style = vectorcraft_doc::CharStyle { size: 18.0, fill: pattern, underline: true, ..vectorcraft_doc::CharStyle::default() };
     let t = vectorcraft_doc::TextObject::point(craft_geom::Point::new(10.0, 70.0), "Under", style);
@@ -6662,6 +6664,249 @@ fn type_written_as_outlines_leaves_no_style_for_its_colors() {
     assert!(!text.contains("/SimpleStyle"), "{text}");
 }
 
+/// Pattern `name`, placed by `xf` in the space of what it paints.
+fn patterned(name: &str, xf: Affine) -> Paint {
+    Paint::Pattern { pattern: name.into(), xf }
+}
+
+/// A letter of type with its fill's and stroke's pattern and the matrix that places it in the
+/// document, `None` for other paint.
+type PatternedLetter = (char, [Option<(String, Affine)>; 2]);
+
+/// The letters of `doc`'s type, in order.
+fn patterned_letters(doc: &Document) -> Vec<PatternedLetter> {
+    let mut all = vec![];
+    paths(&doc.layers, &mut all);
+    let mut out = vec![];
+    for n in &all {
+        let NodeKind::Text(t) = &n.kind else { continue };
+        let placed = |p: &Paint| match p {
+            Paint::Pattern { pattern, xf } => Some((pattern.clone(), t.xf * *xf)),
+            _ => None,
+        };
+        for r in &t.runs {
+            let paints = [placed(&r.style.fill), placed(&r.style.stroke)];
+            out.extend(r.text.chars().filter(|c| c.is_alphabetic()).map(|c| (c, paints.clone())));
+        }
+    }
+    out
+}
+
+/// `got`'s type has the letters `want`'s has, each with the same patterns placed within a hundredth
+/// of a point of where `want` places them.
+fn assert_same_patterns(got: &Document, want: &Document) {
+    let (got, want) = (patterned_letters(got), patterned_letters(want));
+    let letters = |l: &[PatternedLetter]| l.iter().map(|(c, _)| *c).collect::<String>();
+    assert_eq!(letters(&got), letters(&want));
+    for ((c, got), (_, want)) in got.iter().zip(&want) {
+        for (got, want) in got.iter().zip(want) {
+            match (got, want) {
+                (None, None) => {}
+                (Some((a, at)), Some((b, to))) => {
+                    assert_eq!(a, b, "{c}");
+                    let apart = at.as_coeffs().iter().zip(to.as_coeffs()).map(|(x, y)| (x - y).abs()).fold(0.0, f64::max);
+                    assert!(apart < 0.01, "{c}: {at:?} for {to:?}");
+                }
+                _ => panic!("{c}: {got:?} for {want:?}"),
+            }
+        }
+    }
+}
+
+/// Point type painted with the pattern `Dots`: a run filled with it, a run filled with it turned and
+/// stroked with it, and a run in black; and, filled with it, point type turned and scaled, and area
+/// type and type on a path that are moved and scaled.
+fn patterned_type() -> Document {
+    use craft_geom::Point;
+    use vectorcraft_doc::{CharStyle, TextKind, TextObject, TextRun};
+    let mut doc = named_patterns(&["Dots"], vec![]);
+    let turned = Affine::translate((3.0, 7.0)) * Affine::rotate(30f64.to_radians()) * Affine::scale(0.5);
+    let filled = CharStyle { fill: patterned("Dots", Affine::IDENTITY), ..style(24.0, Color::BLACK) };
+    let mut t = TextObject::point(Point::new(20.0, 80.0), "", style(24.0, Color::BLACK));
+    t.runs = vec![
+        TextRun::new("DOTS ", filled.clone()),
+        TextRun::new(
+            "TURNED ",
+            CharStyle { fill: patterned("Dots", turned), stroke: patterned("Dots", Affine::IDENTITY), stroke_width: 1.0, ..filled.clone() },
+        ),
+        TextRun::new("PLAIN", style(24.0, Color::BLACK)),
+    ];
+    let mut moved = TextObject::point(Point::ZERO, "Moved", filled.clone());
+    moved.xf = Affine::translate((150.0, 150.0)) * Affine::rotate(-std::f64::consts::FRAC_PI_6) * Affine::scale(2.0);
+    let mut area = TextObject::point(Point::ZERO, "Area", filled.clone());
+    area.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 30.0)) };
+    area.xf = Affine::translate((13.0, 107.0)) * Affine::scale(2.0);
+    let mut on_path = TextObject::point(Point::ZERO, "Path", filled);
+    on_path.kind = TextKind::OnPath { path: shapes::line(Point::new(0.0, 0.0), Point::new(80.0, 10.0)), start: 0.0, end: None };
+    on_path.xf = Affine::translate((160.0, 60.0)) * Affine::scale(1.5);
+    for t in [t, moved, area, on_path] {
+        let n = text_node(&mut doc, t);
+        put(&mut doc, n);
+    }
+    doc
+}
+
+/// Type filled and stroked with a pattern is written as type and reads back with the pattern where
+/// it was in the document, turned and scaled type too, with no warning: key 5 of a run's paint names
+/// an art style of one paint that holds the pattern, one style for each placement.
+#[test]
+fn type_painted_with_a_pattern_reads_back_with_the_pattern_in_place() {
+    let doc = patterned_type();
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    let text = program(&doc);
+    assert_eq!(text.matches("/AI11Text :").count(), 4);
+    // `Dots` as the first object places it, turned there, and as each of the others places it.
+    assert_eq!(text.matches("/SimpleStyle").count(), 5, "{text}");
+    let letters = patterned_letters(&doc);
+    assert_eq!(letters.iter().filter(|(_, [fill, _])| fill.is_some()).count(), "DOTSTURNEDMovedAreaPath".len());
+    assert_eq!(letters.iter().filter(|(_, [_, stroke])| stroke.is_some()).count(), "TURNED".len());
+    assert_same_patterns(&read_back(&doc), &doc);
+}
+
+/// On a large canvas, whose art is written at a tenth of its size, type keeps its patterns where
+/// they were.
+#[test]
+fn type_painted_with_a_pattern_on_a_large_canvas_keeps_the_pattern_in_place() {
+    let doc = on_large_canvas(patterned_type());
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(!out.warnings.iter().any(|w| w == writer::TYPE), "{:?}", out.warnings);
+    assert_same_patterns(&read_back(&doc), &doc);
+}
+
+/// Threaded area type painted with a pattern keeps the pattern where each frame has it: the frames'
+/// matrices differ, so the same placement in their own spaces is two places in the document.
+#[test]
+fn threaded_type_painted_with_a_pattern_keeps_each_frames_placement() {
+    use craft_geom::Point;
+    use vectorcraft_doc::{CharStyle, TextKind, TextObject};
+    let mut doc = named_patterns(&["Dots"], vec![]);
+    let filled = CharStyle { fill: patterned("Dots", Affine::IDENTITY), ..style(12.0, Color::BLACK) };
+    let mut frame = |text: &str, at: (f64, f64)| {
+        let mut t = TextObject::point(Point::ZERO, text, filled.clone());
+        t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 60.0)) };
+        t.xf = Affine::translate(at);
+        text_node(&mut doc, t)
+    };
+    let (first, second) = (frame("First\n", (20.0, 60.0)), frame("Second", (163.0, 67.0)));
+    doc.text_threads.push(vec![first.id, second.id]);
+    put(&mut doc, first);
+    put(&mut doc, second);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(!out.warnings.iter().any(|w| w == writer::TYPE), "{:?}", out.warnings);
+    assert_eq!(program(&doc).matches("/SimpleStyle").count(), 2);
+    assert_same_patterns(&read_back(&doc), &doc);
+}
+
+/// Threaded type with one frame whose pattern can't be written as a pattern is written as the
+/// outlines of all its frames.
+#[test]
+fn threaded_type_with_a_pattern_the_data_cant_hold_in_one_frame_is_all_outlines() {
+    use craft_geom::Point;
+    use vectorcraft_doc::{CharStyle, TextKind, TextObject};
+    let mut doc = named_patterns(&["Dots", "Bricks"], vec![]);
+    for def in doc.patterns.iter_mut().filter(|p| p.name == "Bricks") {
+        def.tile_type = vectorcraft_doc::TileType::BrickByRow { offset: 0.5 };
+    }
+    let mut frame = |text: &str, pattern: &str, x: f64| {
+        let filled = CharStyle { fill: patterned(pattern, Affine::IDENTITY), ..style(12.0, Color::BLACK) };
+        let mut t = TextObject::point(Point::ZERO, text, filled);
+        t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 60.0)) };
+        t.xf = Affine::translate((x, 60.0));
+        text_node(&mut doc, t)
+    };
+    let (first, second) = (frame("First\n", "Dots", 20.0), frame("Second", "Bricks", 160.0));
+    doc.text_threads.push(vec![first.id, second.id]);
+    put(&mut doc, first);
+    put(&mut doc, second);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::TYPE), "{:?}", out.warnings);
+    let text = program(&doc);
+    assert!(!text.contains("/AI11Text :"), "{text}");
+    assert!(!text.contains("/SimpleStyle"), "{text}");
+}
+
+/// Type painted with a pattern whose name is written cut to 31 bytes reads back painted with the
+/// pattern under that name, which the document defines.
+#[test]
+fn type_painted_with_a_long_named_pattern_reads_back_under_its_cut_name() {
+    let name = "ian_symbols_648e0e624a074074cd57a71a629a9338";
+    let mut doc = named_patterns(&[name], vec![]);
+    let filled = vectorcraft_doc::CharStyle { fill: patterned(name, Affine::IDENTITY), ..style(24.0, Color::BLACK) };
+    let t = vectorcraft_doc::TextObject::point(craft_geom::Point::new(20.0, 80.0), "Dots", filled);
+    let n = text_node(&mut doc, t);
+    put(&mut doc, n);
+    let back = read_back(&doc);
+    let cut = &name[..writer::MAX_NAME];
+    let names: Vec<String> = patterned_letters(&back).into_iter().filter_map(|(_, [fill, _])| fill).map(|(name, _)| name).collect();
+    assert_eq!(names, [cut; 4]);
+    assert!(back.pattern(cut).is_some_and(|p| !p.art.is_empty()));
+}
+
+/// Type painted with a pattern that can't be written as a pattern (its tiles in rows like bricks),
+/// and patterned type in an envelope's contents, is written as its outlines and leaves no style for
+/// its pattern behind.
+#[test]
+fn patterned_type_the_data_cant_hold_is_written_as_its_outlines() {
+    let filled = vectorcraft_doc::CharStyle { fill: patterned("Dots", Affine::IDENTITY), ..style(24.0, Color::BLACK) };
+    let label = |doc: &mut Document| {
+        let t = vectorcraft_doc::TextObject::point(craft_geom::Point::new(20.0, 80.0), "Dots", filled.clone());
+        text_node(doc, t)
+    };
+    let mut bricks = named_patterns(&["Dots"], vec![]);
+    for def in bricks.patterns.iter_mut() {
+        def.tile_type = vectorcraft_doc::TileType::BrickByRow { offset: 0.5 };
+    }
+    let n = label(&mut bricks);
+    put(&mut bricks, n);
+
+    let mut in_envelope = named_patterns(&["Dots"], vec![]);
+    let (_, kind) = live_envelope_kinds().remove(0);
+    let mut envelope = envelope_node(&mut in_envelope, kind, 50.0, false, vectorcraft_doc::live::EnvelopeOptions::NEW);
+    let t = label(&mut in_envelope);
+    let NodeKind::Envelope { content, .. } = &mut envelope.kind else { unreachable_envelope() };
+    content.push(Arc::new(t));
+    put(&mut in_envelope, envelope);
+
+    for (what, doc, warning) in [("bricks", bricks, writer::TYPE), ("an envelope", in_envelope, writer::ENVELOPES)] {
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(out.warnings.iter().any(|w| w == warning), "{what}: {:?}", out.warnings);
+        let text = program(&doc);
+        assert!(!text.contains("/AI11Text :"), "{what}: {text}");
+        assert!(!text.contains("/SimpleStyle"), "{what}: {text}");
+    }
+}
+
+/// Patterned type in a symbol's art is written as its outlines in the symbol's definition, with a
+/// warning. An instance of a symbol with pattern paint is written as its art, and the type of that
+/// art is type with the pattern where the instance shows it.
+#[test]
+fn patterned_type_in_a_symbols_art_is_outlined_in_its_definition() {
+    let filled = vectorcraft_doc::CharStyle { fill: patterned("Dots", Affine::IDENTITY), ..style(24.0, Color::BLACK) };
+    let mut doc = named_patterns(&["Dots"], vec![]);
+    let mut shown = doc.clone();
+    let label = vectorcraft_doc::TextObject::point(craft_geom::Point::new(20.0, 80.0), "Dots", filled);
+    let place = Affine::translate((23.0, 27.0));
+    let art = text_node(&mut doc, label.clone());
+    doc.symbols.push(Symbol { dynamic: false, name: "Tag".into(), art: Arc::new(art) });
+    let one = instance(&mut doc, "Tag", place);
+    put(&mut doc, one);
+    let mut label = label;
+    label.transform(place);
+    let label = text_node(&mut shown, label);
+    put(&mut shown, label);
+
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::TYPE), "{:?}", out.warnings);
+    let back = read_back(&doc);
+    assert_eq!(back.symbols.len(), 1);
+    let mut definition = vec![];
+    paths(&[back.symbols[0].art.clone()], &mut definition);
+    assert!(!definition.is_empty());
+    assert!(!definition.iter().any(|n| matches!(n.kind, NodeKind::Text(_))), "{definition:?}");
+    assert_same_patterns(&back, &shown);
+}
+
 /// The text document holds no type path paint: area type whose type path has a fill is written
 /// as type with the warning that some of its attributes are left out; without one, nothing is
 /// reported.
@@ -10346,8 +10591,8 @@ fn a_masks_art_with_an_effect_no_style_holds_is_written_as_it_draws() {
 
 /// On a large canvas no art style of an object is written (the reader scales the styles of a large
 /// canvas): objects with effects are written as their vector art with their geometry effects
-/// applied, with a warning. Type's colors keep their swatch links there: their styles hold no
-/// lengths.
+/// applied, with a warning. Type's colors keep their swatch links there: the styles of swatch links
+/// hold no lengths.
 #[test]
 fn a_large_canvas_writes_only_the_art_styles_of_type_colors() {
     let mut doc = Document::new(20000.0, 100.0);
