@@ -148,17 +148,19 @@ impl Exporter<'_> {
     }
 
     /// Whether paint of `opacity`, whose colors are opaque when `opaque`, covers what is below it on `s`,
-    /// so that painting an area twice shows the same as painting it once. In a file without transparency
-    /// every paint does.
+    /// so that painting an area twice shows the same as painting it once. In a file or on a page without
+    /// transparency every paint does.
     pub(super) fn covers(&self, s: &Surface, opaque: bool, opacity: NormalizedF32) -> bool {
-        (opaque || self.pdf13) && opacity == NormalizedF32::ONE && !s.compositing().blends
+        (opaque || self.pdf13 || self.flattened) && opacity == NormalizedF32::ONE && !s.compositing().blends
     }
 
-    /// Whether art can be drawn on `s` through a mask of parts: the file can hold soft masks, its document
-    /// was not flattened, and the art is in no PDF knockout group, where it would knock out what the mask
-    /// hides of it too.
+    /// Whether art can be drawn on `s` through a mask of parts: the file can hold soft masks, the flattener
+    /// didn't leave the page without transparency (unless the art blends all the same, as overprinting
+    /// characters on plates do), and the art is in no PDF knockout group, where it would knock out what the
+    /// mask hides of it too.
     pub(super) fn masks_parts(&self, s: &Surface) -> bool {
-        !self.pdf13 && !self.flattened && !s.compositing().knocks_out
+        let compositing = s.compositing();
+        !self.pdf13 && (!self.flattened || compositing.blends) && !compositing.knocks_out
     }
 
     /// Paints `fill` through `mask`, over what `page` shows of `area`.

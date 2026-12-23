@@ -2958,10 +2958,12 @@ fills and strokes (with opacity, a blend mode, see-through gradient stops, a pat
 repeating or reflecting gradient) and other art in a clipping path are drawn once through a soft mask of the parts. In a
 CMYK document, a page with such a mask is in a group that blends in CMYK, as a page with other transparency is. A PDF
 1.3 file has no soft masks, and `file.print` with a preset in `settings.advanced.flattenerPreset` writes none for a long
-path: opaque images and paths with plain fills and strokes are drawn again there for each part of a clipping path, up to
-16,384 objects in all, and a clipping path that has a fill or holds other art stays whole, as does a path with one of
-those gradients. A path also stays whole when it needs more than 128 parts, when its detail is too dense to divide or a
-stroked contour has no segment to cut, when it is millions of points from the document's origin, when it would need a
+path, except on a page where the flattener leaves transparency (images with see-through pixels, overprints on plates).
+Without masks, other fills and strokes are painted once for each part too, except those with one of the gradients just
+named, which stay whole. Opaque images and paths with plain fills and strokes are then drawn again for each part of a
+clipping path, up to 16,384 objects in all, and a clipping path that has a fill or holds other art stays whole.
+A path also stays whole when it needs more than 128 parts, when its detail is too dense to divide or a stroked contour
+has no segment to cut, when it is millions of points from the document's origin, when it would need a
 mask inside a knockout group, and when a part is more than 32,767 of the page's units along or up it in a PDF 1.3, PDF
 1.4 or PDF/A file (a unit is a point, or the page's `UserUnit` where it has one). Layers the file leaves out (non-printing ones, unless
 `includeNonPrinting` or `createLayers` is set) are left out of the flattening. A file that would still have transparency fails the

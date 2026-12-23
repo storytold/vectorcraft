@@ -42,17 +42,30 @@ impl Dash {
         self.array.iter().sum()
     }
 
-    /// How far into a dash a stroke is `along` it, and how much of the dash is left. `None` in a gap.
-    fn at(&self, along: f64) -> Option<(f64, f64)> {
+    /// The dash a stroke is in `along` it. `None` in a gap.
+    fn at(&self, along: f64) -> Option<InDash> {
         let mut into = (self.offset + along).rem_euclid(self.period());
         for (i, length) in self.array.iter().enumerate() {
             if into < *length {
-                return i.is_multiple_of(2).then_some((into, length - into));
+                // The gaps are next to the dash, also from one period to the next.
+                let gap = |i: usize| self.array.get(i % self.array.len()).copied().unwrap_or(0.0);
+                let gaps = (gap(i + self.array.len() - 1), gap(i + 1));
+                return i.is_multiple_of(2).then_some(InDash { into, left: length - into, gaps });
             }
             into -= length;
         }
         None
     }
+}
+
+/// A place in a dash.
+struct InDash {
+    /// How much of the dash is before it.
+    into: f64,
+    /// How much of the dash is after it.
+    left: f64,
+    /// The lengths of the gaps before and after the dash.
+    gaps: (f64, f64),
 }
 
 impl Style {
@@ -299,12 +312,13 @@ fn tangents(seg: &PathSeg) -> (Vec2, Vec2) {
 
 /// The contours to cut `contour` in, with the style of each. A dash that runs on through the start of a
 /// closed contour has a join there and no caps: it is a contour of its own, without dashes, and what is
-/// between its ends is the other one.
+/// between the gaps around it is the other one.
 fn at_dashes(contour: Contour, style: &Style) -> Vec<(Contour, Style)> {
     let total: f64 = contour.segs.iter().map(|seg| seg.arclen(1e-6)).sum();
-    let ends = style.dash.as_ref().filter(|_| contour.closed).and_then(|d| Some((d, d.at(0.0)?.1, d.at(total)?.0)));
+    let ends = style.dash.as_ref().filter(|_| contour.closed).and_then(|d| Some((d, d.at(0.0)?, d.at(total)?)));
+    let Some((dash, first, last)) = ends else { return vec![(contour, style.clone())] };
     // `left` of the dash at the start is after it, and `run` of the dash at the end before it.
-    let Some((dash, left, run)) = ends else { return vec![(contour, style.clone())] };
+    let (left, run) = (first.left, last.into);
     let solid = Style { dash: None, ..style.clone() };
     if left >= total {
         return vec![(contour, solid)];
@@ -316,8 +330,15 @@ fn at_dashes(contour: Contour, style: &Style) -> Vec<(Contour, Style)> {
     let open = |segs: Vec<PathSeg>| Contour { elements: vec![], segs, closed: false };
     let mut joined = between(&contour.segs, total - run, total);
     joined.extend(between(&contour.segs, 0.0, left));
-    let rest = Style { dash: Some(Dash { offset: dash.offset + left, ..dash.clone() }), ..style.clone() };
-    vec![(open(joined), solid), (open(between(&contour.segs, left, total - run)), rest)]
+    let joined = (open(joined), solid);
+    // From the middle of one gap to the middle of the other: at the ends of the dash, the rounding of the
+    // file could leave a sliver of it here, with caps of its own.
+    let (start, end) = (left + first.gaps.1 / 2.0, total - run - last.gaps.0 / 2.0);
+    if end - start < 1e-4 {
+        return vec![joined];
+    }
+    let rest = Style { dash: Some(Dash { offset: dash.offset + start, ..dash.clone() }), ..style.clone() };
+    vec![joined, (open(between(&contour.segs, start, end)), rest)]
 }
 
 /// What of `segs`, which are joined, is from the length `from` to the length `to` along them.
@@ -648,10 +669,16 @@ mod tests {
         assert_eq!((joined.dashes, joined.cap), (Dashes::Solid, LineCap::Round));
         let (start, end) = ends(joined);
         assert!(start.distance(Point::new(35.0, -5.0)) < 1e-6 && end.distance(Point::new(0.0, 60.0)) < 1e-6, "{start:?}, {end:?}");
-        // The gap after it is next.
-        assert_eq!(first.dashes, Dashes::From(100.0));
-        assert!(ends(first).0.distance(end) < 1e-6);
-        assert!(ends(&found[found.len() - 1]).1.distance(start) < 1e-6);
+        // The rest goes from the middle of the gap after it to the middle of the gap before it, away from
+        // its ends: a sliver of it there would have caps.
+        assert_eq!(first.dashes, Dashes::From(115.0));
+        let (from, to) = (ends(first).0, ends(&found[found.len() - 1]).1);
+        assert!(from.distance(Point::new(0.0, 75.0)) < 1e-6 && to.distance(Point::new(50.0, -5.0)) < 1e-6, "{from:?}, {to:?}");
+
+        // One gap has nothing between its middle and its middle.
+        let one_gap = Style { dash: Some(Dash { array: vec![4780.0, 30.0], offset: 40.0 }), ..PLAIN };
+        let found = pieces(&path, &one_gap, 6000.0, PAGE).unwrap();
+        assert!(!found.is_empty() && found.iter().all(|p| p.dashes == Dashes::Solid));
     }
 
     #[test]

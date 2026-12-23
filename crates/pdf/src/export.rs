@@ -102,7 +102,8 @@ pub(crate) struct Exporter<'a> {
     /// PDF 1.3 page images must be opaque. Raster edge coverage uses a clipping path.
     pdf13: bool,
     /// The transparency flattener ran on the document: a long path is not written through a soft mask of
-    /// its parts, which would put transparency back in the file ([`Self::masks_parts`]).
+    /// its parts, which would put transparency back in the file ([`Self::masks_parts`]). While
+    /// [`Writer::page`] draws art, this is false on a page the flattener left some transparency on.
     pub flattened: bool,
     /// Whether a long path was drawn through a soft mask of its parts since [`Writer::page`] started
     /// drawing the art of a page.

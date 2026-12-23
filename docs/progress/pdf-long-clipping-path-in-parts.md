@@ -14,7 +14,7 @@ The image can be in one more clipping path inside the first one, as when Flatten
 
 A soft mask is transparency, so in a CMYK document a page with one is put in a page group that blends in CMYK, as a page with other transparency is.
 
-A PDF 1.3 file has no soft masks, and a job printed with a transparency flattener preset gets none for its long paths. Every fill and stroke is opaque there and is painted in parts, except where its gradient is drawn as art in a clipping path, which stays whole. In a clipping path, opaque images and paths that are filled and stroked with colors and plain linear or radial gradients are drawn again for each part. The clipping path stays whole when it has a fill, or when it holds other gradients, patterns, type, meshes, symbols, effects or brushes, or when more than 16,384 objects would be drawn over all the parts.
+A PDF 1.3 file has no soft masks. A job printed with a transparency flattener preset gets none for its long paths either, except on a page where the flattener leaves transparency, such as an image with see-through pixels or an overprint on a plate. Without masks, every fill and stroke is opaque there and is painted in parts, except where its gradient is drawn as art in a clipping path, which stays whole. In a clipping path, opaque images and paths that are filled and stroked with colors and plain linear or radial gradients are drawn again for each part. The clipping path stays whole when it has a fill, or when it holds other gradients, patterns, type, meshes, symbols, effects or brushes, or when more than 16,384 objects would be drawn over all the parts.
 
 In every file, a path stays whole:
 

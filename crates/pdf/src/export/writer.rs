@@ -176,8 +176,13 @@ impl Writer {
         let index = self.pages;
         self.pages += 1;
         let groups_cmyk = fits && !self.pdf13 && self.cmyk && !page_group;
-        let cmyk_page_group = groups_cmyk && (self.masked_pages.contains(&index) || ex.shows_transparency(r, share));
+        let flattened = ex.flattened;
+        let shows_transparency = fits && (groups_cmyk || flattened) && ex.shows_transparency(r, share);
+        let cmyk_page_group = groups_cmyk && (shows_transparency || self.masked_pages.contains(&index));
         let isolated = page_group || (cmyk_page_group && !ex.blends_with_paper(r, share));
+        // What the flattener leaves see-through, as overprints on plates and images with alpha, is written
+        // live, so a page with some may hold masks too.
+        ex.flattened = flattened && !shows_transparency;
         ex.masked = false;
         for m in moves {
             ex.symbol_limit = ex.symbol_nodes.saturating_add(share);
@@ -212,6 +217,7 @@ impl Writer {
             }
         }
         ex.symbol_limit = limit;
+        ex.flattened = flattened;
         if groups_cmyk && !cmyk_page_group && ex.masked {
             self.masked_pages.insert(index);
         }

@@ -340,10 +340,32 @@ fn a_job_with_a_flattener_preset_prints_without_masks() {
     assert_eq!(outlines(&pdf).too_long(), 0);
     assert!(draws(&pdf) > 1, "the image is drawn part by part");
 
+    // A pattern is opaque there.
+    let patterned = painted(grid(300), fill(pattern_paint("Tile"), |_| {}));
+    let pdf = printed(&patterned, flattened.clone());
+    assert!(!is_masked(&pdf), "a mask in a flattened job");
+    assert_eq!(outlines(&pdf).too_long(), 0, "the pattern is painted part by part");
+
     // Art that can't be drawn over itself keeps the path whole.
-    let pdf = printed(&painted(grid(300), fill(pattern_paint("Tile"), |_| {})), flattened);
+    let mut shaded = shaded_squares(|shade| shade.appearance.set_fill(pattern_paint("Tile")));
+    shaded.patterns.push(PatternDef::new("Tile", vec![Arc::new(tile())]));
+    let pdf = printed(&shaded, flattened);
     assert!(!is_masked(&pdf), "a mask in a flattened job");
     assert_eq!(outlines(&pdf).too_long(), 1);
+}
+
+/// The flattener leaves images with alpha and the overprints of plates, which are written live. Long
+/// paths can have masks on a page with such art.
+#[test]
+fn a_flattened_job_masks_long_paths_where_transparency_is_left() {
+    let image = squares(300, 128, |_, _| {});
+    let mut overprint = painted(grid(300), fill(Paint::solid(Color::BLACK), |f| f.overprint = true));
+    overprint.color_mode = ColorMode::Cmyk;
+    let cases = [("a see-through image", image, "composite"), ("an overprint on a plate", overprint, "separations")];
+    for (name, document, mode) in cases {
+        let settings = json!({"output": {"mode": mode}, "advanced": {"flattenerPreset": "high"}});
+        assert_masked(&printed(&document, settings), name);
+    }
 }
 
 /// A gray rectangle over the document.
