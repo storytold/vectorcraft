@@ -4825,12 +4825,16 @@ impl Session {
         Some(ids_json(&embed_ids(st, &with_brush_art(&st.doc), p).ok()?))
     }
 
-    /// Those of `ids` that are images or placed documents of the active document as it is now.
-    pub fn still_embeddable(&self, ids: &[u64]) -> Vec<u64> {
+    /// Those of `ids` that are linked images or placed documents of the active document as it is now.
+    pub fn still_linked(&self, ids: &[u64]) -> Vec<u64> {
         let Some(st) = self.active() else { return vec![] };
         let doc = with_brush_art(&st.doc);
-        let embeddable = |id: &u64| stored(&doc, NodeId(*id)).is_some_and(|n| matches!(n.kind, NodeKind::Image(_) | NodeKind::PlacedDocument(_)));
-        ids.iter().copied().filter(embeddable).collect()
+        let linked = |id: &u64| match stored(&doc, NodeId(*id)).map(|n| &n.kind) {
+            Some(NodeKind::Image(im)) => im.link.is_some(),
+            Some(NodeKind::PlacedDocument(_)) => true,
+            _ => false,
+        };
+        ids.iter().copied().filter(linked).collect()
     }
 
     /// Give the next `links.embed` the images an [`EmbedJob`] read, which it then neither reads nor

@@ -631,6 +631,17 @@ fn images_the_color_policies_change_are_converted_off_the_ui_thread_when_embedde
     assert!(app.ui.status.starts_with("Embedded 1 image"), "{}", app.ui.status);
     assert!(!links_keep_times(&app), "the first image is embedded");
 
+    // Embed Image given again before the first one is done leaves that one's result as it is.
+    let (mut app, id) = converting_app(true);
+    let undo = state(&app).2;
+    for _ in 0..2 {
+        crate::panels::links::embed_images(&mut app, vec![id]);
+    }
+    assert_eq!(app.placing.pending.len(), 2);
+    placed(&mut app);
+    assert!(app.ui.status.starts_with("Embedded 1 image"), "{}", app.ui.status);
+    assert_eq!(state(&app).2, undo + 1, "one undo step");
+
     // The Links panel's own command says that the image is embedded later.
     let (mut app, id) = converting_app(true);
     app.run("select.set", json!({"ids": [id]})).unwrap();

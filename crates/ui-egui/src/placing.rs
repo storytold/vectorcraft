@@ -436,13 +436,15 @@ pub(crate) fn embed(app: &mut VectorcraftApp, p: Value, run: impl FnOnce(&mut Ve
     let read = move || {
         let read = job.read().map_err(|e| e.to_string())?;
         // While `p` still names the same objects, a recorded action takes the command as it was given.
-        // Otherwise the objects that are left are embedded; with none left the command reports that.
+        // Otherwise the links that are left are embedded. Nothing runs with none left: they were
+        // deleted, or an embed started earlier took them.
         let run = move |app: &mut VectorcraftApp| {
-            if app.session.embed_targets(&p).as_ref() == Some(&ids) {
-                return run(app, p);
+            let left = app.session.still_linked(&ids);
+            if left.is_empty() {
+                return;
             }
-            let left = app.session.still_embeddable(&ids);
-            run(app, json!({ "ids": if left.is_empty() { ids } else { left } }));
+            let same = app.session.embed_targets(&p).as_ref() == Some(&ids);
+            run(app, if same { p } else { json!({ "ids": left }) });
         };
         Ok(Read::Embed(Box::new(read), Box::new(run)))
     };
