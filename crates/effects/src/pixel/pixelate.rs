@@ -104,8 +104,9 @@ pub(super) struct Place {
     pub(super) to_px: Affine,
     /// A pixel's size in document units.
     pub(super) px: f64,
-    w: usize,
-    h: usize,
+    /// The raster's size in pixels.
+    pub(super) w: usize,
+    pub(super) h: usize,
 }
 
 impl Place {

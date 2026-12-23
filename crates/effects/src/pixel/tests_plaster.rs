@@ -281,6 +281,21 @@ fn pure_colours_get_no_black_ink() {
     }
 }
 
+/// Nor does art without black ink take any from the relief of black ink next to it or around it.
+#[test]
+fn relief_adds_no_black_ink_beside_black_ink() {
+    let (x, y) = (20, 70);
+    let src = image(|i, j| grey(if j < W / 2 || (i, j) == (x, y) { 255 } else { 128 }));
+    for id in ["texture.craquelure", "texture.mosaicTiles", "texture.patchwork"] {
+        let mut d = src.clone();
+        fx(id, json!({})).apply(&mut d, W, W, &PixelSpace { channels: Channels::KPlane, ..space() });
+        // Patchwork's squares above the edge take in a little of the ink below it.
+        let darkest = (0..W * W / 2).map(|i| at(&d, i % W, i / W)[0]).min();
+        assert!(darkest >= Some(250), "{id}: {darkest:?}");
+        assert!(id == "texture.patchwork" || at(&d, x, y) == grey(255), "{id}: {:?} in the grey", at(&d, x, y));
+    }
+}
+
 #[test]
 fn craquelure_fills_in_specks_and_thin_lines() {
     let src = image(|x, y| if y == 40 || (x, y) == (20, 60) { grey(0) } else { grey(255) });
@@ -431,6 +446,22 @@ fn mosaic_grout_keeps_its_share_zoomed_out() {
         let far = mean(px, 100);
         assert!((far / close - 1.0).abs() < 0.15, "{close} up close, {far} at {px} points a pixel");
     }
+}
+
+/// Pixels that span several grout lines hold nearly the same share of grout: they average the lines.
+#[test]
+fn mosaic_grout_is_even_where_pixels_span_several_lines() {
+    let (tile, grout) = (12.0, 3.0);
+    // How far the pixels' shares lie from their mean, as a share of it.
+    let uneven = |lines: f64| {
+        let px = lines * (tile + grout);
+        let shares: Vec<f64> =
+            (0..400).map(|k| plaster::grout_along(88, 7.0 + px * f64::from(k % 20), px * f64::from(k / 20), tile, grout, px)).collect();
+        let mean = shares.iter().sum::<f64>() / shares.len() as f64;
+        shares.iter().map(|s| (s - mean).abs()).sum::<f64>() / shares.len() as f64 / mean
+    };
+    let (one, several) = (uneven(1.0), uneven(6.5));
+    assert!(several < 0.6 * one, "{several} over several lines, {one} over one");
 }
 
 /// Thin grout is ragged too, but its lines run on without a gap, drawn finer than a pixel or not.

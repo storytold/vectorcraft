@@ -181,8 +181,10 @@ fn whole_means(src: &[f32], out: &mut [f32], len: usize, r: usize) {
 /// Light a surface `high` over the pixels (0..1 each, as high as white where there is no art) from
 /// the top of the page as strongly as `gain` says, and give each pixel the value it shows in its
 /// own hue. Alpha stays. `point` is how long a point of the light's reach is: less than 1 for a
-/// pattern scaled below the smallest the dialog offers.
-fn light_from_above(px: &mut [[u8; 4]], w: usize, h: usize, place: &Place, value: &[f32], high: &[f32], (gain, point): (f64, f64)) {
+/// pattern scaled below the smallest the dialog offers. The light changes a tone as much as
+/// [`takes`] says.
+fn light_from_above(px: &mut [[u8; 4]], space: &PixelSpace, place: &Place, value: &[f32], high: &[f32], (gain, point): (f64, f64)) {
+    let (w, h) = (place.w, place.h);
     let (across, step) = (ACROSS * point, STEP * point);
     // The box each side of the slope covers: `across` along the page's x, `step` along its y.
     let [a, b, c, d, _, _] = place.to_px.as_coeffs();
@@ -206,7 +208,7 @@ fn light_from_above(px: &mut [[u8; 4]], w: usize, h: usize, place: &Place, value
         }
         let (x, y) = (x as i64, y as i64);
         let slope = at(x + dx, y + dy) - at(x - dx, y - dy);
-        let shown = (f64::from(*own) + gain * slope).clamp(0.0, 1.0) as f32;
+        let shown = (f64::from(*own) + gain * slope * takes(space, f64::from(*v))).clamp(0.0, 1.0) as f32;
         // Near black a colour has no hue to speak of: the light added to it is white.
         let added = (shown - v).max(0.0) * (1.0 - v / 0.12).max(0.0);
         let c = straight(*p).map(|c| if *v > 0.0 { c / v * (shown - added) + added } else { shown });
@@ -283,7 +285,7 @@ pub(super) fn craquelure(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSp
             if px.get(i).is_none_or(|p| p[3] == 0) {
                 return 1.0;
             }
-            let m = f64::from(*v) + relief * f64::from(m - v);
+            let m = f64::from(*v) + relief * f64::from(m - v) * takes(space, f64::from(*v));
             let q = place.at(i % w, i / w);
             let detail = f64::from(near.get(i).copied().unwrap_or(0.0) - far.get(i).copied().unwrap_or(0.0));
             let shift = (CRACK_FOLLOW * detail).clamp(-CRACK_SHIFT, CRACK_SHIFT);
@@ -292,7 +294,7 @@ pub(super) fn craquelure(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSp
             (m + (top * m.powf(power) - m) * crack * takes(space, m)) as f32
         })
         .collect();
-    light_from_above(px, w, h, &place, &value, &high, (relief, 1.0));
+    light_from_above(px, space, &place, &value, &high, (relief, 1.0));
 }
 
 /// How long a point of the grout's raggedness and of the tiles' light is: tiles or grout scaled
@@ -302,8 +304,18 @@ fn tile_point(tile: f64, grout: f64) -> f64 {
 }
 
 /// How much of the pixel at `b` across and `a` along the grout lines of pattern `salt` is grout:
-/// lines `grout` wide between tiles `tile` wide, eaten into the tiles unevenly on both sides.
+/// lines `grout` wide between tiles `tile` wide, eaten into the tiles unevenly on both sides. A
+/// pixel that spans several lines takes the mean of as many parts of it, up to 8.
 pub(super) fn grout_along(salt: u64, a: f64, b: f64, tile: f64, grout: f64, px: f64) -> f64 {
+    let parts = (px / (tile + grout)).ceil().clamp(1.0, 8.0);
+    let part = px / parts;
+    let from = 0.5 * (part - px);
+    let covers = (0..parts as u32).map(|k| from + f64::from(k) * part).map(|t| grout_part(salt, a + t, b + t, tile, grout, part));
+    covers.sum::<f64>() / parts
+}
+
+/// [`grout_along`] for a pixel, or a part of one, that spans about one line at most.
+fn grout_part(salt: u64, a: f64, b: f64, tile: f64, grout: f64, px: f64) -> f64 {
     let pitch = tile + grout;
     let Some(j0) = cell(b / pitch + 0.5) else { return 0.0 };
     // The raggedness leaves a fifth of thin grout at least, so its lines don't break off.
@@ -358,7 +370,7 @@ pub(super) fn mosaic_tiles(px: &mut [[u8; 4]], w: usize, h: usize, space: &Pixel
             (v + (top * v.powf(1.45) - v) * sunk * takes(space, v)) as f32
         })
         .collect();
-    light_from_above(px, w, h, &place, &value, &high, (1.0, tile_point(tile, grout)));
+    light_from_above(px, space, &place, &value, &high, (1.0, tile_point(tile, grout)));
 }
 
 /// One of Patchwork's squares: its colour (0..1) and how high it stands (0 black..1 white, a little
@@ -491,8 +503,6 @@ pub(super) fn patchwork(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpa
         let mut light = relief * (PATCH_TOP[0] * first + PATCH_TOP[1] * second - PATCH_BOTTOM[0] * outer - PATCH_BOTTOM[1] * inner);
         // Lumps in the paint, faint next to the edges.
         light += relief * PATCH_LUMPS * (value_noise(SALT_PATCH + 2, q.x / (2.5 * point), q.y / (2.0 * point)) - 0.5);
-        let shade = takes(space, height(own.colour));
-        light *= shade;
         // A lower square below lies in the shadow of the one above it; a higher one catches light.
         let step = |lower: f64, upper: f64| PATCH_STEP * relief * (lower - upper);
         if outer + inner > 0.0
@@ -505,6 +515,8 @@ pub(super) fn patchwork(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpa
         {
             light += step(own.height, above.height) * (first + 0.5 * second);
         }
+        let shade = takes(space, height(own.colour));
+        light *= shade;
         let seam = band(fx, 0.0, 1.0).max(band(side - fx, 0.0, 1.0)) * PATCH_SEAM * shade;
         let brightest = own.colour.into_iter().fold(0.0, f32::max).max(0.05);
         // Brighter up to the point where a channel is full: the hue stays.
