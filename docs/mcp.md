@@ -11492,6 +11492,23 @@ counts as an operand for Intersect and for the base object in Minus Front and Mi
 empty result and leave the art unchanged. When a group of lines causes the empty result, the error names Outline Stroke.
 A preliminary group union that exceeds the budget reports a complexity error without the "select fewer objects"
 suffix and leaves the art unchanged.
+
+A group, layer or compound shape with a live Pathfinder effect takes part in the Shape Modes, the Pathfinder
+operations and Trap as the shapes that effect leaves, whether it is selected or inside a selected object. The shapes of
+a compound shape have its own fills, strokes, opacity and blend mode; those of a group or layer itself do not take part,
+with or without an effect. An object whose effect leaves nothing (such as
+Crop on a compound shape) is an operand without area: Intersect with it gives an empty result. When no other shape is
+left, the error says that the effects leave nothing. A hidden effect is ignored, and so is a Trap effect with no other
+Pathfinder effect after it; the traps of an earlier one are among the shapes the next effect combines. Past the limits
+of a live Pathfinder the canvas draws the members without the effect, and they take part without it: hidden ones too in
+the Shape Modes and Pathfinder operations, as in any group, but not in Trap. In a clipping layer
+inside a group, the clipping path is one of the shapes the effect combines and does not clip the result, as on the
+canvas; past those limits it clips the members that take part. Trap also takes a compound shape as its area in its own
+paint. The open lines that Outline leaves of a group take part as open paths: the Shape Modes close each one with a
+straight line, as they do with a result of the panel's own Outline, and warn when one encloses no area. Trim, Merge and
+Crop remove their strokes, as they do for any object, which leaves shapes without paint. The result of a Shape Mode
+takes the name of the member whose shape the effect leaves. These are VectorCraft's own rules.
+
 ```json
 {"name":"run_command","arguments":{"command":"object.pathfinder.options","params":{"precision":0.1,"removeUnpainted":true}}}
 ```
@@ -15136,7 +15153,7 @@ left out. The canvas, Outline Stroke and the PDF, EPS, SVG and metafile exports 
 stroke with such a curve is written as its filled outline, and a stroke with a width profile leaves out the same
 lobes. Outline Stroke, Expand, Expand Appearance, Flatten Transparency, Create Outlines, Expand Envelope,
 Expand Compound Shape, Expand Brush Strokes, Rasterize, Arrange Intertwine Area, Fill Area, Weed Box and Lines,
-Fix All Issues and the Pathfinder operations from Unite through Minus Back accept a `trimInnerStrokeLobes` override, and the value used joins each command's journal entry.
+Stencil Bridges, Fix All Issues, the Pathfinder operations from Unite through Minus Back and Trap accept a `trimInnerStrokeLobes` override, and the value used joins each command's journal entry.
 When a trimmed stroke outline is too complex to unite, it falls back to a simpler outline that keeps the lobes.
 These commands report the fallback in `warning` alongside any existing warning.
 A stroke that names a brush keeps its whole area for clicks and selection. Native `.ai` editing data keeps the
@@ -24724,9 +24741,10 @@ away. A bridge is a strip of the sheet left uncut across the art, which keeps th
 ([stencil islands and bridges](https://en.wikipedia.org/wiki/Stencil)). The rules below are VectorCraft's own.
 
 - The art is measured by the area its outlines enclose, whatever their paint: paths and compound paths with their fill
-  rule (open paths closed as a fill closes them), groups by their members, and type by its glyph outlines. Hidden
-  objects, and the members of hidden groups, are left out. The type object itself is not converted. An outline that
-  encloses less than the square of the curve tolerance (below) counts as part of the area around it.
+  rule (open paths closed as a fill closes them), groups by their members, or by the shapes a live Pathfinder effect
+  on the group leaves, and type by its glyph outlines. Hidden objects, and the members of hidden groups, are left out.
+  The type object itself is not converted. An outline that encloses less than the square of the curve tolerance (below)
+  counts as part of the area around it.
 - Every island is joined to the area around the art, directly or through another island, by the shortest crossings
   that fit (among crossings of about the same length, the one nearest the middle of the island). Then each island gets
   more bridges, up to `count`: each at least two widths from the island's other bridges and no longer than twice the
@@ -24755,6 +24773,7 @@ away. A bridge is a strip of the sheet left uncut across the art, which keeps th
 | `count` | the bridges each island gets, a whole number from 1 to 16; fewer where it has no room, and more where other islands are joined to the sheet through it (1) |
 | `direction` | `vertical`, `horizontal`, or `shortest` (the shortest crossing among 12 directions 15° apart) (`vertical`) |
 | `keepOriginal` | true; false replaces the selected art |
+| `trimInnerStrokeLobes` | true or false, for the strokes that live effects outline (the General preference) |
 
 → `{id (the new path, or null), islands, bridges, unbridged, original (the hidden layer's id, or null), warning?}`.
 Stencil Bridges… opens the command dialog (`ui.paramDialog`) on Width, Count, Direction (Vertical, Horizontal, Shortest
