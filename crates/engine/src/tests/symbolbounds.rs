@@ -564,6 +564,57 @@ fn a_library_graphic_of_an_instance_is_measured_by_its_art() {
     assert!(close(bounds(&s, &placed), Rect::new(130.0, 90.0, 170.0, 110.0)), "{:?}", bounds(&s, &placed));
 }
 
+/// Adds a symbol named `name` of one black rectangle for each of `rects`, hidden unless it says so,
+/// and an instance of it placed by `xf`.
+fn rects_instance(s: &mut Session, name: &str, rects: &[(Rect, bool)], xf: Affine) -> NodeId {
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let art = rects
+        .iter()
+        .map(|&(rect, visible)| {
+            let paint = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+            let mut n = Node::path(d.alloc_id(), shapes::rectangle(rect), paint);
+            n.visible = visible;
+            Arc::new(n)
+        })
+        .collect();
+    let art = Arc::new(Node::group(d.alloc_id(), art));
+    d.symbols.push(Symbol { dynamic: false, name: name.into(), art });
+    let (layer, id) = (d.layers[0].id, d.alloc_id());
+    d.insert(Some(layer), 0, Node::new(id, NodeKind::SymbolInstance { symbol: name.into(), xf })).unwrap();
+    id
+}
+
+/// The size of a library graphic made of `ids`.
+fn graphic_size(s: &mut Session, ids: &[NodeId]) -> Result<(f64, f64)> {
+    let ids: Vec<u64> = ids.iter().map(|id| id.0).collect();
+    let library = s.execute("library.add", &json!({"kind": "graphic", "ids": ids}))?["library"].clone();
+    let got = run(s, "library.get", json!({"library": library}));
+    let g = got["graphics"].as_array().and_then(|g| g.last()).expect("the graphic");
+    Ok((g["width"].as_f64().unwrap(), g["height"].as_f64().unwrap()))
+}
+
+#[test]
+fn an_instance_of_hidden_art_does_not_count_in_a_library_graphic() {
+    let (mut s, far) = far_on_artboard_2();
+    let empty = rects_instance(&mut s, "Empty", &[(Rect::new(0.0, 0.0, 10.0, 10.0), false)], Affine::translate((300.0, 300.0)));
+    assert_eq!(graphic_size(&mut s, &[far, empty]).unwrap(), (40.0, 20.0));
+    let e = graphic_size(&mut s, &[empty]).unwrap_err().to_string();
+    assert!(e.contains("the selection draws nothing"), "{e}");
+}
+
+#[test]
+fn a_library_graphic_of_a_sliced_instance_is_as_wide_as_it_draws() {
+    let (mut s, _) = far_on_artboard_2();
+    // The guides lie 10 pt in from the sides of the whole art, so the square in the left column
+    // keeps its width while the instance is three times as wide.
+    let art = [(Rect::new(0.0, 0.0, 10.0, 10.0), true), (Rect::new(30.0, 0.0, 40.0, 10.0), false)];
+    let sliced = rects_instance(&mut s, "Sliced", &art, Affine::scale_non_uniform(3.0, 1.0));
+    let guides = Some(vectorcraft_doc::SymbolNineSlice::default());
+    Arc::make_mut(&mut s.doc_mut().unwrap().doc).set_symbol_nine_slice("Sliced", guides);
+    let (width, height) = graphic_size(&mut s, &[sliced]).unwrap();
+    assert!((width - 10.0).abs() < 1e-6 && (height - 10.0).abs() < 1e-6, "{width} x {height}");
+}
+
 #[test]
 fn a_groups_shadow_image_covers_the_art_of_the_instance_in_it() {
     let (mut s, far) = open(FAR);

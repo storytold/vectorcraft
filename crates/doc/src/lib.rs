@@ -103,7 +103,7 @@ mod symbols;
 #[cfg(any(test, feature = "symbol-read-count"))]
 #[doc(hidden)]
 pub use symbols::symbols_read;
-pub use symbols::{SymbolBoxes, without_hidden_members};
+pub use symbols::{EmptyInstances, SymbolBoxes, without_hidden_members};
 pub mod text;
 pub mod trace;
 pub mod twist;

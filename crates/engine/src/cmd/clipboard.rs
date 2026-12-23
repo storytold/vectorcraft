@@ -24,8 +24,8 @@ use serde_json::{Value, json};
 use vectorcraft_brush::Brush;
 use vectorcraft_color::Swatch;
 use vectorcraft_doc::{
-    ColorMode, Document, GraphDesign, GraphicStyle, ImageBlob, Node, NodeId, NodeKind, PatternDef, Selection, Symbol, TextObject, TextStyleDef,
-    TypeFragment,
+    ColorMode, Document, EmptyInstances, GraphDesign, GraphicStyle, ImageBlob, Node, NodeId, NodeKind, PatternDef, Selection, Symbol, TextObject,
+    TextStyleDef, TypeFragment,
 };
 
 #[cfg(feature = "craft-objects")]
@@ -502,30 +502,48 @@ impl Clipboard {
     /// Union of the objects' visual bounds, with symbol instances measured by the art of the
     /// symbols the clipboard holds.
     pub fn bounds(&self) -> Option<Rect> {
-        self.bounds_of(|n, symbols| n.visual_bounds_with(symbols))
+        let d = self.symbols_document();
+        let symbols = d.symbol_boxes();
+        self.nodes.iter().filter_map(|n| n.visual_bounds_with(&symbols)).reduce(|a, b| a.union(b))
     }
 
-    /// [`Self::bounds`] without the hidden objects, the guides and the clip groups that show no art,
-    /// those in groups too. `None` when nothing else is left.
+    /// [`Self::bounds`] without the hidden objects, the guides, the symbol instances whose symbols
+    /// draw nothing and the clip groups that show no art, those in groups and symbols too. `None`
+    /// when nothing else is left.
     pub(crate) fn shown_bounds(&self) -> Option<Rect> {
-        self.bounds_of(|n, symbols| {
-            if n.is_guide() {
-                return None;
-            }
-            // Pruned as the member of a plain group, so that the object itself is left out when it
-            // is hidden or shows no art.
-            let art = n.without_guides().unwrap_or_else(|| n.clone());
-            let group = Node::new(NodeId(0), NodeKind::Group { children: vec![Arc::new(art)], clip: false });
-            let shown = vectorcraft_doc::without_hidden_members(&group, false).unwrap_or(group);
-            shown.children()?.first()?.visual_bounds_with(symbols)
-        })
+        let mut d = self.symbols_document();
+        let mut empty = EmptyInstances::new(&d);
+        let art: Vec<Node> = self
+            .nodes
+            .iter()
+            .filter(|n| !n.is_guide())
+            .map(|n| {
+                let n = empty.hidden_in(n);
+                n.without_guides().unwrap_or_else(|| n.into_owned())
+            })
+            .collect();
+        d.symbols = empty.into_symbols();
+        let symbols = d.symbol_boxes();
+        art.into_iter()
+            .filter_map(|n| {
+                // Pruned as the member of a plain group, so that the object itself is left out when it
+                // is hidden or shows no art.
+                let group = Node::group(NodeId(0), vec![Arc::new(n)]);
+                let shown = vectorcraft_doc::without_hidden_members(&group, false).unwrap_or(group);
+                shown.children()?.first()?.visual_bounds_with(&symbols)
+            })
+            .reduce(|a, b| a.union(b))
     }
 
-    fn bounds_of(&self, measure: impl Fn(&Node, &vectorcraft_doc::SymbolBoxes) -> Option<Rect>) -> Option<Rect> {
+    /// A document that holds only the clipboard's symbols, with their Symbol Options, to measure
+    /// their instances with.
+    fn symbols_document(&self) -> Document {
         let mut d = Document::new(100.0, 100.0);
         d.symbols = self.symbols.clone();
-        let symbols = d.symbol_boxes();
-        self.nodes.iter().filter_map(|n| measure(n, &symbols)).reduce(|a, b| a.union(b))
+        for (name, options) in &self.symbol_options {
+            options.give(&mut d, name);
+        }
+        d
     }
 
     /// The swatch name conflicts pasting into `st` raises, as (pasted, document) swatches: none

@@ -1228,6 +1228,29 @@ fn a_failed_batch_leaves_a_graphics_document_saving_to_it() {
     assert_eq!(run(&mut s, "document.save", json!({}))["item"], json!(g));
 }
 
+/// A document without unsaved changes, put back by a failed `command.batch` that closed it and
+/// saved other art to its graphic from a second document, counts as not saved: Save puts its art
+/// back into the library.
+#[test]
+fn a_failed_batch_that_saved_a_graphic_from_a_reopened_document_leaves_the_first_not_saved() {
+    let (mut s, g, ..) = brand();
+    run(&mut s, "library.editGraphic", json!({"item": g}));
+    let width = graphic(&s, "Brand").width;
+    assert!(!s.doc().unwrap().is_dirty());
+    let steps = json!([
+        {"command": "file.close", "params": {}},
+        {"command": "library.editGraphic", "params": {"item": g}},
+        {"command": "shape.rectangle", "params": {"x": 500, "y": 0, "width": 10, "height": 10}},
+        {"command": "document.save", "params": {}},
+        {"command": "library.removeItem", "params": {"kind": "graphic", "item": "Nothing"}},
+    ]);
+    assert!(s.execute("command.batch", &json!({"commands": steps})).is_err());
+    assert!(graphic(&s, "Brand").width > width, "the step's save stays in the library");
+    assert!(s.doc().unwrap().is_dirty());
+    run(&mut s, "document.save", json!({}));
+    assert_eq!(graphic(&s, "Brand").width, width);
+}
+
 /// Hidden art and guides stay in a graphic without making it larger, and are refused as all of it.
 #[test]
 fn hidden_art_and_guides_do_not_count_in_a_graphics_size() {

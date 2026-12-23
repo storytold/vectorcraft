@@ -1570,6 +1570,18 @@ fn save_library_graphic(app: &mut VectorcraftApp, p: &Value) -> Result<Value, St
     Ok(r)
 }
 
+/// Whether the save flow of the active document is at a step the user has to answer, once a write of
+/// the document in the background is done.
+#[cfg(not(target_arch = "wasm32"))]
+fn save_in_progress(app: &mut VectorcraftApp) -> bool {
+    let Some(uid) = app.session.active().map(|st| st.uid) else { return false };
+    let busy = |app: &VectorcraftApp| app.saves.flows.get(&uid).is_some_and(SaveFlow::is_busy);
+    if busy(app) && app.background.busy_with(uid) {
+        background::wait_all(app);
+    }
+    busy(app)
+}
+
 /// Reuse Save As with a captured name and folder (`suggestion`), without changing the document
 /// before writing.
 pub(super) fn save_suggesting(
@@ -1581,7 +1593,15 @@ pub(super) fn save_suggesting(
 ) -> Result<Value, String> {
     remember_view(app);
     if suggestion.is_none() && fileio::saves_library_graphic(&app.session, mode, p) {
-        return save_library_graphic(app, p);
+        // A save of the document in progress is waited for or refuses this one, as in `start_flow`.
+        #[cfg(not(target_arch = "wasm32"))]
+        if save_in_progress(app) {
+            return Err(SAVE_IN_PROGRESS.english.into());
+        }
+        // A Save As that was still being written gave the document a file of its own.
+        if fileio::saves_library_graphic(&app.session, mode, p) {
+            return save_library_graphic(app, p);
+        }
     }
     // Writing over the file the document was read from is asked about here, not refused.
     let first = plan(app, mode, &acknowledged(p))?;

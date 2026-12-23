@@ -154,7 +154,7 @@ pub struct LibraryGraphic {
 }
 
 /// A graphic of a library, by the ids of both.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct GraphicRef {
     library: String,
     graphic: String,
@@ -195,6 +195,10 @@ pub struct Libraries {
     /// back, but not the libraries: a graphic deleted in it, whose id a new one may take, stays
     /// deleted here. A closed document keeps its entry, since that batch may open it again.
     edits: HashMap<u64, Option<GraphicRef>>,
+    /// How many times `document.save` has changed a graphic.
+    saves: u64,
+    /// The value of `saves` after the last save of each graphic.
+    saved_at: HashMap<GraphicRef, u64>,
 }
 
 impl Libraries {
@@ -255,6 +259,17 @@ impl Libraries {
     /// graphic is still there.
     pub(crate) fn opened(&self, st: &DocState) -> bool {
         st.path.is_none() && self.edits.contains_key(&st.uid)
+    }
+
+    /// How many times `document.save` has changed a graphic, for [`Self::holds_art_of`].
+    pub(crate) fn saves(&self) -> u64 {
+        self.saves
+    }
+
+    /// Whether the graphic `st` was opened from is still there with the art it had after `saves`
+    /// saves ([`Self::saves`]): no document of that graphic, `st` or another one, has saved to it since.
+    pub(crate) fn holds_art_of(&self, st: &DocState, saves: u64) -> bool {
+        self.edited_in(st).is_some_and(|at| self.saved_at.get(at).is_none_or(|n| *n <= saves))
     }
 
     /// Library `key` by id, else by name (ignoring case).
@@ -760,7 +775,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Library Graphic",
             [],
             None,
-            "{library?: id or name (default: the current library), item: the graphic's id or name} open the graphic's art as a document named after it, without a file, or bring the document it is open in already to the front. document.save without a path or options puts the document's art back into the library, in place of the graphic's art, size and thumbnail, with warnings for what the graphic does not keep (template layers, layers that do not print, Page Isolated Blending and Page Knockout Group); hidden art and guides made from paths are kept without adding to the size; copies placed before stay as they are. The document stops saving to the library once it is saved to a file of its own (file.saveAs, document.save with a path) or the graphic or its library is deleted, which leaves the document not saved; a copy Data Recovery brings back is an ordinary document → {library, item: the graphic's id, index, title, warnings, missingLinks?, modifiedLinks?: as document.open gives them, unless the document was open already}",
+            "{library?: id or name (default: the current library), item: the graphic's id or name} open the graphic's art as a document named after it, without a file, or bring the document it is open in already to the front. document.save without a path or options puts the document's art back into the library, in place of the graphic's art, size and thumbnail, with warnings for what the graphic does not keep (template layers, layers that do not print, Page Isolated Blending and Page Knockout Group); hidden art, guides made from paths and instances of symbols that draw nothing are kept without adding to the size; copies placed before stay as they are. The document stops saving to the library once it is saved to a file of its own (file.saveAs, document.save with a path) or the graphic or its library is deleted, which leaves the document not saved; a copy Data Recovery brings back is an ordinary document → {library, item: the graphic's id, index, title, warnings, missingLinks?, modifiedLinks?: as document.open gives them, unless the document was open already}",
             always,
             edit_graphic
         ),
@@ -1081,8 +1096,8 @@ fn graphic_of(s: &Session, p: &Value, cmd: &str) -> Result<LibraryGraphic> {
 }
 
 /// The art of `clip`, from a document in `mode`, as a library graphic called `name` (its id set by
-/// the caller), with its document, size and thumbnail. Hidden art and guides are kept without
-/// adding to the size. Art that draws nothing is the error `nothing`.
+/// the caller), with its document, size and thumbnail. Hidden art, guides and instances of
+/// symbols that draw nothing are kept without adding to the size. Art that draws nothing is the error `nothing`.
 fn stored_graphic(clip: &Clipboard, mode: ColorMode, name: String, nothing: &str, cmd: &str) -> Result<LibraryGraphic> {
     let bounds = clip.shown_bounds().ok_or_else(|| bad(cmd, nothing))?;
     let mut doc = clip.document_in(mode);
@@ -1173,6 +1188,8 @@ pub(crate) fn save_graphic(s: &mut Session, at: &GraphicRef, doc: &Document, cha
             *g = LibraryGraphic { id: g.id.clone(), ..new };
             Ok(())
         })?;
+        s.libraries.saves += 1;
+        s.libraries.saved_at.insert(at.clone(), s.libraries.saves);
     }
     Ok(json!({ "library": at.library, "kind": "graphic", "item": at.graphic, "name": name, "warnings": warnings }))
 }

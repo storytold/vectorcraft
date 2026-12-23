@@ -1855,7 +1855,8 @@ fn libraries(what: &str, data: &str) -> Result<(), TestCaseError> {
                 if kind == "graphic" && no_panic(s.execute("library.editGraphic", &json!({"library": lib, "item": item[key]}))).is_ok() {
                     let _ = no_panic(s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 5, "height": 5})));
                     let _ = no_panic(s.execute("document.save", &json!({})));
-                    let _ = no_panic(s.execute("document.close", &json!({"force": true})));
+                    let closed = no_panic(s.execute("file.close", &json!({})));
+                    assert!(closed.is_ok(), "the graphic's document closes: {closed:?}");
                 }
                 let to = json!({"library": lib, "kind": kind, "item": item[key], "group": got["groups"][0]["name"]});
                 let _ = no_panic(s.execute("library.moveItem", &to));

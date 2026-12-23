@@ -10865,17 +10865,17 @@ document's art back into the library: the graphic gets the new art, size and thu
 place (→ `{library, kind: "graphic", item, name, warnings}`). A document without unsaved changes writes nothing, and one
 without art is an error that leaves the graphic as it was. The graphic keeps the document's color mode. Layers come back
 as their contents; a hidden or clipping layer, or one with opacity, a mask or an appearance of its own, comes back as an
-unlocked group, and template layers and ruler guides are left out. Hidden art and paths made into guides are
-kept but do not count in the size, and a save with nothing else is an error. Of the rest of the document, the graphic
-keeps the swatches, styles, symbols and other resources its art uses. `warnings` names a template layer left out, a
+unlocked group, and template layers and ruler guides are left out. Hidden art, paths made into guides and instances of
+symbols that draw nothing are kept but do not count in the size, and a save with nothing else is an error.
+Of the rest of the document, the graphic keeps the swatches, styles, symbols and other resources its art uses. `warnings` names a template layer left out, a
 layer that does not print, whose art prints in the graphic, and what the graphic does not keep: Page Isolated Blending
 or Page Knockout Group, changed Document Raster Effects Settings, variables and data sets. `library.use` centers the
 art that shows, which the size measures. Copies placed before stay as they are. Once the document is saved to a file of
 its own, or the graphic or its library is deleted (the document then counts as not saved), Save works as in any other
 document; scripts and plug-ins can't run the command, and a script's `document.save` never writes to a library. A
-`command.batch` that fails puts the document back, not the library: what a step saved there stays, and the document
-counts as not saved. A double click on a graphic in the panel, or Edit in its context menu, runs it; dragging the
-graphic to the canvas or Place places a copy
+`command.batch` that fails puts the document back, not the library: what a step saved there stays, also from a second
+document opened from the same graphic, and the document counts as not saved. A double click on a graphic in the panel,
+or Edit in its context menu, runs it; dragging the graphic to the canvas or Place places a copy
 ([help page](https://helpx.adobe.com/illustrator/using/creative-cloud-libraries-sync-share-assets.html)).
 `library.removeItem {library?, kind, item}` removes
 one. `library.addToCharacterStyles {library?, item}` adds a character style to the document's character styles without
