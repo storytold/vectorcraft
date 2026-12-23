@@ -390,7 +390,7 @@ impl IccProfile {
 
     /// Whether this is the file written for the built-in RGB space `name`.
     pub(super) fn is_file_of_builtin(&self, name: &str) -> bool {
-        super::BUILTIN_RGB.contains(&name) && super::builtin_icc_bytes(name).is_ok_and(|file| self.matches_source_bytes(&file))
+        super::BUILTIN_RGB.contains(&name) && super::builtin_icc_bytes(name).is_ok_and(|file| self.bytes().is_ok_and(|own| own[..] == file[..]))
     }
 
     pub(super) fn identity(&self) -> &str {
