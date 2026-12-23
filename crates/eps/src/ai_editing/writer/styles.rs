@@ -130,8 +130,9 @@ fn front_splits(members: &[Arc<Node>]) -> bool {
 }
 
 /// Whether `n` may be written with an art style ([`styled_objects`]). `wrapping`: it has text wrap
-/// options, or is in an object with them. Area type stays type only around objects without an art
-/// style ([`super::wraps_held`]), so such an object that shows one fill or stroke at most has no
+/// options, or is in an object with them. Area type stays type around an object that is one path in
+/// its drawn look, and around one with an art style only where the style holds solid colors
+/// ([`super::wraps_held`]), so such an object that shows one fill or stroke at most has no
 /// style for its fills' and strokes' own transparency, which its one path holds.
 fn candidate(n: &Node, wrapping: bool) -> bool {
     let brushed = brushed(n) && matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
@@ -854,7 +855,7 @@ impl Writer<'_> {
     /// else a style of its own; `None` when the reader wouldn't read the object as it is with
     /// either. A gradient fill is placed on `n`'s outline, as the object draws it. A style of its own
     /// that isn't written leaves no gradient definition or warning behind.
-    pub(super) fn object_style(&mut self, n: &Node, orig: &Node) -> Option<String> {
+    pub(in crate::ai_editing) fn object_style(&mut self, n: &Node, orig: &Node) -> Option<String> {
         if let NodeKind::Group { children, .. } = &orig.kind
             && bakes_members(orig)
         {
