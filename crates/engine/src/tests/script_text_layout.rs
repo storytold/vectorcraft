@@ -142,7 +142,7 @@ fn area_members_refuse_bad_values_other_type_and_locked_frames() {
         ("t.rowCount = '2';", "rowCount must be a finite number"),
         ("t.rowGutter = -1;", "rowGutter must be 0 to 10000"),
         ("t.columnGutter = 10001;", "columnGutter must be 0 to 10000"),
-        ("t.columnGutter = NaN;", "columnGutter must be a finite number"),
+        ("t.columnGutter = NaN;", "is not a finite number"),
         ("t.locked = true; t.rowCount = 2;", "Cannot edit TextFrame"),
         ("t.startTValue;", "TextFrame.startTValue is for type on a path only"),
         ("t.endTValue = 1;", "TextFrame.endTValue is for type on a path only"),
@@ -393,7 +393,7 @@ fn path_text_that_cannot_be_threaded_leaves_the_path() {
         // A thread that lists the id the new type gets, so the type is in a thread once it is made.
         let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
         doc.text_threads = vec![vec![other, NodeId(doc.peek_next_id())]];
-        let (before, doc) = (undo_steps(&s), s.active().unwrap().doc.clone());
+        let (before, mut doc) = (undo_steps(&s), s.active().unwrap().doc.clone());
         let source = format!(
             "var d = app.activeDocument, p = d.pathItems[0], m = '';\
              try {{ d.textFrames.pathText(p, {ends}, undefined, d.textFrames[1]); }} catch (e) {{ m = e.message; }}\
@@ -403,7 +403,11 @@ fn path_text_that_cannot_be_threaded_leaves_the_path() {
         assert!(out[0].as_str().is_some_and(|m| m.contains("already threaded")), "{ends}: {out:?}");
         assert_eq!(out[1], json!(["PathItem", 1, 2]), "{ends}");
         assert_eq!(undo_steps(&s), before, "{ends}");
-        assert_eq!(s.active().unwrap().doc, doc, "{ends}");
+        // The id the refused type had is not given out again.
+        let after = s.active().unwrap().doc.clone();
+        assert_eq!(after.peek_next_id(), doc.peek_next_id() + 1, "{ends}");
+        std::sync::Arc::make_mut(&mut doc).raise_next_id(after.peek_next_id());
+        assert_eq!(after, doc, "{ends}");
     }
 }
 
