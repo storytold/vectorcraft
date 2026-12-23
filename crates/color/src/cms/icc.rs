@@ -1,23 +1,22 @@
-//! ICC profiles through `moxcms` (pure Rust): built-in RGB spaces and user-supplied `.icc` files,
-//! and the profiles exports embed ([`encode_builtin`]), written in code from the CMS.
+//! ICC profiles through `craft-cms` (pure Rust): built-in RGB spaces and user-supplied `.icc` files,
+//! and the profiles exports embed ([`super::icc_bytes`]), written in code from the CMS.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use moxcms::{
-    ColorProfile, DataColorSpace, Layout, LocalizableString, LutMultidimensionalType, LutStore, LutWarehouse, Matrix3d, ProfileClass, ProfileText,
-    RenderingIntent, ToneReprCurve, TransformF32Executor, TransformOptions, Vector3d,
-};
+use craft_cms::pipeline::Stage;
+use craft_cms::profile::Lut;
+use craft_cms::{Builtin, ColorSpace, Curve, Intent as CmsIntent, Profile, ProfileClass, Transform, TransformOptions, synth};
 use sha2::{Digest, Sha256};
 
 use super::{CmsError, Intent, ProfileKind, lab, profiles_generation};
 
-fn moxcms_intent(i: Intent) -> RenderingIntent {
+fn cms_intent(i: Intent) -> CmsIntent {
     match i {
-        Intent::Perceptual => RenderingIntent::Perceptual,
-        Intent::RelativeColorimetric => RenderingIntent::RelativeColorimetric,
-        Intent::Saturation => RenderingIntent::Saturation,
-        Intent::AbsoluteColorimetric => RenderingIntent::AbsoluteColorimetric,
+        Intent::Perceptual => CmsIntent::Perceptual,
+        Intent::RelativeColorimetric => CmsIntent::RelativeColorimetric,
+        Intent::Saturation => CmsIntent::Saturation,
+        Intent::AbsoluteColorimetric => CmsIntent::AbsoluteColorimetric,
     }
 }
 
@@ -27,7 +26,28 @@ fn intent_index(i: Intent) -> usize {
     INTENTS.iter().position(|x| *x == i).unwrap_or(1)
 }
 
-type Xf = Option<Arc<TransformF32Executor>>;
+type Xf = Option<Arc<Transform>>;
+
+/// The transform from `src` to `dst` without black-point compensation, which this module applies
+/// itself. Matrix profiles convert through sampled curves, unless theirs are sampled finer. Tables
+/// are evaluated exactly: a lookup table over the whole transform gives neighbouring shadows the
+/// same result next to a linear-light connection space, and is off by several 8-bit steps where a
+/// channel is near 0. `None` when either profile has no table for `intent`, where craft-cms would use the
+/// perceptual one.
+fn transform(src: &Profile, dst: &Profile, intent: Intent) -> Xf {
+    let intent = cms_intent(intent);
+    if !src.supports_intent(intent, true) || !dst.supports_intent(intent, false) {
+        return None;
+    }
+    let options = TransformOptions { intent, bpc: false, precise_float: false };
+    // craft-cms samples curves at 4,096 steps.
+    let coarse = |curve: &Curve| !matches!(curve, Curve::Table(samples) if samples.len() > 4097);
+    let matrix = |p: &Profile| p.is_matrix_shaper() && p.b2a.iter().all(Option::is_none) && p.trc.iter().flatten().chain(&p.gray_trc).all(coarse);
+    let xf = if matrix(src) && matrix(dst) { Transform::with_options(src, dst, options) } else { Transform::exact_with_options(src, dst, options) }
+        .ok()?;
+    // A malformed table can give another number of channels than its profile has.
+    (xf.inputs() == src.channels() && xf.outputs() == dst.channels()).then(|| Arc::new(xf))
+}
 
 /// A direct transform's cache key: destination [`IccProfile::id`], [`profiles_generation`] it was
 /// built in, intent index, black-point compensation. The id tells a reloaded profile from the old
@@ -39,8 +59,8 @@ type DirectKey = (u64, u64, usize, bool);
 /// tone curves, where black-point compensation is a linear remap, and from there into the
 /// destination.
 struct SameModel {
-    into: Arc<TransformF32Executor>,
-    out_of: Arc<TransformF32Executor>,
+    into: Arc<Transform>,
+    out_of: Arc<Transform>,
     /// Black-point luminances in the linear space. Both are zero when BPC is disabled.
     /// None means BPC was requested but a black point could not be measured.
     black: Option<[f32; 2]>,
@@ -63,18 +83,17 @@ pub struct IccProfile {
     /// Unique to this instance: never reused, unlike its name or address.
     id: u64,
     pub kind: ProfileKind,
-    /// The file it was loaded from (empty for profiles made in code).
-    source: Vec<u8>,
+    /// The file it was loaded from (`None` for profiles made in code). Shared with `profile`.
+    source: Option<Arc<Vec<u8>>>,
     identity: OnceLock<String>,
     /// The built-in CMYK space whose name is this CMYK profile's description.
     described_cmyk: Option<&'static str>,
-    /// Whether the profile matches the one generated for that space byte for byte.
+    /// Whether it holds that space's paper and tables.
     generated_cmyk: OnceLock<bool>,
     /// The source black in linear ProPhoto, measured with each intent's transform.
     source_black: [OnceLock<Option<f32>>; 4],
     catalog_lifetime: CatalogLifetime,
-    profile: ColorProfile,
-    srgb: ColorProfile,
+    profile: Profile,
     to_srgb: [OnceLock<Xf>; 4],
     from_srgb: [OnceLock<Xf>; 4],
     /// sRGB → this profile through the linear connection with black-point compensation, by intent.
@@ -93,10 +112,10 @@ pub struct IccProfile {
 /// destination's primaries with linear tone curves, where black-point compensation is a linear
 /// remap, then onto its own curves.
 struct Direct {
-    to_linear: Arc<TransformF32Executor>,
+    to_linear: Arc<Transform>,
     /// Linear → the destination's curves; `None` when the destination isn't a matrix profile
     /// (the first transform goes straight into it, without compensation).
-    to_dest: Option<Arc<TransformF32Executor>>,
+    to_dest: Option<Arc<Transform>>,
     /// The source black's luminance in the linear destination (0: no compensation).
     black: f32,
 }
@@ -107,20 +126,173 @@ impl std::fmt::Debug for IccProfile {
     }
 }
 
-#[cfg(test)]
-std::thread_local! {
-    /// How many times this thread compared a whole profile with other bytes.
-    pub(super) static SOURCE_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+/// The profile's description, if it has one.
+fn description(p: &Profile) -> Option<&str> {
+    Some(p.description.trim_matches(char::from(0)).trim()).filter(|s| !s.is_empty())
 }
 
-fn text(t: &Option<ProfileText>) -> Option<String> {
-    match t.as_ref()? {
-        ProfileText::PlainString(s) => Some(s.clone()),
-        ProfileText::Localizable(v) => v.iter().find(|l| l.language == "en").or(v.first()).map(|l| l.value.clone()),
-        ProfileText::Description(d) => Some(if d.ascii_string.is_empty() { d.unicode_string.clone() } else { d.ascii_string.clone() }),
+/// `x` limited to 0..1. A value that is not a number, which a malformed curve or an input that
+/// isn't one gives, is 0.
+fn unit(x: f32) -> f32 {
+    if x.is_nan() { 0.0 } else { x.clamp(0.0, 1.0) }
+}
+
+/// `xf` of the color `v`, whose values are limited to 0..1 first.
+fn eval(xf: &Transform, v: &[f32], out: &mut [f32]) -> Option<()> {
+    let mut input = [0.0f32; 4];
+    let input = input.get_mut(..v.len())?;
+    input.iter_mut().zip(v).for_each(|(to, from)| *to = unit(*from));
+    xf.eval_fast(input, out).ok()
+}
+
+/// The SHA-256 of the RGB and gray files that versions up to 0.27 wrote for the built-in spaces,
+/// whose primaries they rounded otherwise.
+const EARLIER_FILES: [(&str, &str); 12] = [
+    (super::SRGB, "b4bbf9c90f5a08f889a91bda159d1c01b0745cc6f13fff741f059c2f810ae26d"),
+    (super::DISPLAY_P3, "b7100c7bea0f970d4386d6741671465db37514ccc3e3747c6a698ca21b4e026e"),
+    (super::PROPHOTO_RGB, "89a933fef549685db89f091f20f2d6ef1829bd1ce4a99ca5eeac3d71dd7d1077"),
+    (super::WIDE_GAMUT_RGB, "b739a490d0682377c025555899c705f345fbf4db907928082af940ed0318d2ca"),
+    (super::GRAY, "747a189cd1fe4d83294c77926219cc2eed3ac8a6b9f000d065652e128b5d6420"),
+    // Those of versions up to 0.10 that didn't start every tag on a 4-byte boundary (#1584).
+    (super::SRGB, "148b020e86e5e9fdf513456d19584cae7d3dd9a7e92a3b71eaee1866abe28bf9"),
+    (super::PROPHOTO_RGB, "924d5e15866695437bf6adcfe02e65d98dbf1aa77bb69356447d90f4b79f2b73"),
+    (super::WIDE_GAMUT_RGB, "c46923a68e1e79f471facd106ce49ec0666d8de6495196a7f9631fcb4e9b9d74"),
+    // The RGB working spaces as versions up to 0.27 held them, some under other names.
+    (super::SRGB, "2340f9a7ead5f4a59e9b9ec07a818ec96a0f5148b14a5afaae91a2ae4d827623"),
+    (super::DISPLAY_P3, "8c264a232145ba78dcec227b0798b51038264126c7aeaae5b968b5b2a01a809b"),
+    (super::PROPHOTO_RGB, "be34c720fce1b0932ce8930dd94ba9ba6eecd3252b9f6a56f62d7f6dfb8ec619"),
+    (super::WIDE_GAMUT_RGB, "f04d47a1e8f203b5cc0156b8cab0a35137256730aad930f49330fe2ae76393a4"),
+];
+
+/// The present file of the built-in space that ICC `bytes`, written by an earlier version, are of.
+/// Read as that, they convert as the space does now: an image tagged sRGB is in sRGB.
+fn present_file(bytes: &[u8]) -> Option<Arc<[u8]>> {
+    // They take under 700 bytes: a larger file is not digested.
+    if bytes.len() >= 1024 {
+        return None;
     }
-    .map(|s| s.trim_matches(char::from(0)).trim().to_string())
-    .filter(|s| !s.is_empty())
+    let digest = format!("{:x}", Sha256::digest(bytes));
+    let (name, _) = EARLIER_FILES.iter().find(|(_, earlier)| *earlier == digest)?;
+    super::builtin_icc_bytes(name).ok()
+}
+
+/// Most bytes an ICC file may take.
+const MAX_PROFILE: usize = 10 << 20;
+/// Most values the lookup tables of a profile may hold together, one that several intents share
+/// counted for each. Measured press profiles have about two million; each transform built from the
+/// profile copies the tables it uses.
+const MAX_TABLE_VALUES: usize = 16 << 20;
+
+/// Whether each stage of `lut` takes as many channels as the one before gives. craft-cms runs one
+/// that doesn't, and reads 0 for a channel it lacks: a press would lose its black.
+fn stages_fit(lut: &Lut) -> bool {
+    let end = lut.stages.iter().try_fold(lut.inputs, |channels, stage| {
+        let takes = match stage {
+            Stage::Curves(curves) | Stage::InvCurves(curves) if curves.iter().all(rises) => curves.len(),
+            Stage::Curves(_) | Stage::InvCurves(_) => return None,
+            Stage::Matrix { cols, .. } => *cols,
+            // One point along a channel, where ICC asks for two, would leave the channel out.
+            Stage::Clut(table) if table.grid().iter().all(|points| *points > 1) => table.inputs(),
+            Stage::Clut(_) => return None,
+            _ => channels,
+        };
+        (takes == channels).then(|| stage.outputs(channels))
+    });
+    end == Some(lut.outputs)
+}
+
+/// Whether the gamma of `curve` is positive, as craft-cms has it for curves made in code. Of
+/// another, black is infinite.
+fn rises(curve: &Curve) -> bool {
+    match curve {
+        Curve::Gamma(gamma) | Curve::Parametric { p: [gamma, ..], .. } => *gamma > 0.0,
+        Curve::Identity | Curve::Table(_) => true,
+    }
+}
+
+/// Refuse a file whose header says it is something this module can't convert with: craft-cms reads
+/// an unknown connection space as XYZ, and keeps unknown classes and versions.
+fn check_header(bytes: &[u8]) -> Result<(), CmsError> {
+    let bad = |what: &str| Err(CmsError::BadProfile(format!("its {what} isn't supported")));
+    if bytes.len() >= MAX_PROFILE {
+        return Err(CmsError::BadProfile(format!("it takes {} MB or more", MAX_PROFILE >> 20)));
+    }
+    if !bytes.get(8).is_some_and(|major| (2..=4).contains(major)) {
+        return bad("ICC version");
+    }
+    if !matches!(bytes.get(12..16), Some(b"scnr" | b"mntr" | b"prtr" | b"spac" | b"link" | b"abst" | b"nmcl")) {
+        return bad("profile class");
+    }
+    // A device link names its destination there, and is refused later.
+    if bytes.get(12..16) != Some(b"link") && !matches!(bytes.get(20..24), Some(b"XYZ " | b"Lab ")) {
+        return bad("connection space");
+    }
+    Ok(())
+}
+
+/// The data of tag `sig` in ICC `bytes`, within the size the file declares, as the parser reads it.
+fn tag_data<'a>(bytes: &'a [u8], sig: &[u8; 4]) -> Option<&'a [u8]> {
+    let declared = be32(bytes, 0).filter(|size| *size >= 132);
+    let bytes = declared.and_then(|size| bytes.get(..size)).unwrap_or(bytes);
+    let (entries, _) = bytes.get(132..)?.as_chunks::<12>();
+    let entry = entries.iter().take(be32(bytes, 128)?).find(|e| e.starts_with(sig))?;
+    let offset = be32(entry, 4)?;
+    bytes.get(offset..offset.checked_add(be32(entry, 8)?)?)
+}
+
+fn digest(file: &[u8]) -> String {
+    format!("icc:{:x}", Sha256::digest(file))
+}
+
+fn be32(b: &[u8], at: usize) -> Option<usize> {
+    b.get(at..at.checked_add(4)?).map(|v| u32::from_be_bytes([v[0], v[1], v[2], v[3]]) as usize)
+}
+
+/// The Unicode name of an ICC v2 `desc` tag, which craft-cms doesn't read. A file may leave the
+/// ASCII one empty.
+fn unicode_description(bytes: &[u8]) -> Option<String> {
+    let tag = tag_data(bytes, b"desc").filter(|t| t.starts_with(b"desc"))?;
+    // After the ASCII name: a language code, the length in UTF-16 units, and the text.
+    let at = be32(tag, 8)?.checked_add(12)?;
+    let start = at.checked_add(8)?;
+    let text = tag.get(start..start.checked_add(be32(tag, at.checked_add(4)?)?.checked_mul(2)?)?)?;
+    let units: Vec<u16> = text.as_chunks::<2>().0.iter().map(|c| u16::from_be_bytes(*c)).collect();
+    Some(String::from_utf16_lossy(&units))
+}
+
+/// The tone curve the `cicp` tag of an input or display RGB profile names, which takes the place of
+/// the file's own curves. `None` for a transfer craft-cms has no curve for, which leaves the file's
+/// own in place. PQ and HLG are among them: their light goes past white, and a file that names one
+/// carries curves that bring it within range.
+fn cicp_curves(bytes: &[u8], p: &Profile) -> Option<[Curve; 3]> {
+    if p.color_space != ColorSpace::Rgb || !matches!(p.class, ProfileClass::Input | ProfileClass::Display) {
+        return None;
+    }
+    let tag = tag_data(bytes, b"cicp").filter(|t| t.starts_with(b"cicp") && t.len() >= 12)?;
+    craft_cms::builtin::cicp_rgb(1, u16::from(*tag.get(9)?), false)?.trc
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// How many times this thread compared a whole profile with a built-in press.
+    pub(super) static PRESS_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether two CMYK profiles have the same paper and convert through the same tables. Curves that
+/// change nothing don't count.
+fn same_tables(a: &Profile, b: &Profile) -> bool {
+    let same = |a: &Option<Lut>, b: &Option<Lut>| match (a, b) {
+        (Some(a), Some(b)) => {
+            let working = |s: &&Stage| !matches!(s, Stage::Curves(curves) if curves.iter().all(Curve::is_identity));
+            a.kind == b.kind && a.stages.iter().filter(working).eq(b.stages.iter().filter(working))
+        }
+        (None, None) => true,
+        _ => false,
+    };
+    a.pcs == b.pcs
+        && a.class == b.class
+        && a.white_point == b.white_point
+        && a.a2b.iter().zip(&b.a2b).chain(a.b2a.iter().zip(&b.b2a)).all(|(a, b)| same(a, b))
 }
 
 impl IccProfile {
@@ -129,30 +301,35 @@ impl IccProfile {
         self.id
     }
 
-    pub fn from_profile(name: Option<String>, profile: ColorProfile) -> Result<Self, CmsError> {
+    /// `profile` as made in code. One changed since it was made must have been encoded again
+    /// ([`Profile::with_encoded_bytes`]): its file is what gets embedded.
+    pub(super) fn from_profile(name: Option<String>, mut profile: Profile) -> Result<Self, CmsError> {
         let kind = match profile.color_space {
-            DataColorSpace::Rgb => ProfileKind::Rgb,
-            DataColorSpace::Cmyk => ProfileKind::Cmyk,
-            DataColorSpace::Gray => ProfileKind::Gray,
+            ColorSpace::Rgb => ProfileKind::Rgb,
+            ColorSpace::Cmyk => ProfileKind::Cmyk,
+            ColorSpace::Gray => ProfileKind::Gray,
             other => return Err(CmsError::Unsupported(format!("profile colour space {other:?} is not RGB, CMYK or Gray"))),
         };
-        let description = text(&profile.description);
+        // A display's white is the connection space's. ICC v4 has its media white say so, but some
+        // files, such as those earlier versions wrote, name D65 there.
+        if profile.class == ProfileClass::Display && profile.white_point.iter().all(|v| *v > 0.0) {
+            profile.white_point = Builtin::Srgb.profile().white_point;
+        }
         let described_cmyk =
-            description.as_deref().filter(|_| kind == ProfileKind::Cmyk).and_then(|d| super::BUILTIN_CMYK.into_iter().find(|name| *name == d));
-        let name = name.or(description).unwrap_or_else(|| format!("Untitled {kind:?} profile"));
+            description(&profile).filter(|_| kind == ProfileKind::Cmyk).and_then(|own| super::BUILTIN_CMYK.into_iter().find(|name| *name == own));
+        let name = name.or_else(|| description(&profile).map(str::to_string)).unwrap_or_else(|| format!("Untitled {kind:?} profile"));
         static NEXT_ID: AtomicU64 = AtomicU64::new(0);
         Ok(Self {
             name,
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             kind,
-            source: Vec::new(),
+            source: None,
             identity: OnceLock::new(),
             described_cmyk,
             generated_cmyk: OnceLock::new(),
             source_black: Default::default(),
             catalog_lifetime: CatalogLifetime(false),
             profile,
-            srgb: ColorProfile::new_srgb(),
             to_srgb: Default::default(),
             from_srgb: Default::default(),
             from_srgb_bpc: Default::default(),
@@ -162,6 +339,11 @@ impl IccProfile {
     }
 
     pub fn from_bytes(name: Option<String>, bytes: &[u8]) -> Result<Self, CmsError> {
+        if let Some(present) = present_file(bytes) {
+            let name = name.or_else(|| description(&Profile::parse(bytes).ok()?).map(str::to_string));
+            return Ok(Self { source: Some(Arc::new(bytes.to_vec())), identity: digest(&present).into(), ..Self::from_bytes(name, &present)? });
+        }
+        check_header(bytes)?;
         if !localized_text_fits(bytes) {
             return Err(CmsError::BadProfile(format!("its localized names take more than {} KB", MAX_LOCALIZED_TEXT >> 10)));
         }
@@ -171,8 +353,29 @@ impl IccProfile {
                 String::from_utf8_lossy(&tag.to_be_bytes())
             )));
         }
-        let p = ColorProfile::new_from_slice(bytes).map_err(|e| CmsError::BadProfile(format!("{e:?}")))?;
-        Ok(Self { source: bytes.to_vec(), ..Self::from_profile(name, p)? })
+        let mut p = Profile::parse(bytes).map_err(|e| CmsError::BadProfile(e.to_string()))?;
+        let stages = p.a2b.iter().chain(&p.b2a).flatten().flat_map(|lut| &lut.stages);
+        let values: usize = stages.map(|s| if let Stage::Clut(table) = s { table.data().len() } else { 0 }).sum();
+        if values > MAX_TABLE_VALUES {
+            return Err(CmsError::BadProfile("its lookup tables are too large".into()));
+        }
+        if !p.a2b.iter().chain(&p.b2a).flatten().all(stages_fit) {
+            return Err(CmsError::BadProfile("a lookup table's parts don't fit together".into()));
+        }
+        if p.trc.iter().flatten().chain(&p.gray_trc).any(|curve| !rises(curve)) {
+            return Err(CmsError::BadProfile("a tone curve's gamma isn't positive".into()));
+        }
+        // The file, which the changes below leave as it is.
+        let source = p.to_bytes();
+        if description(&p).is_none()
+            && let Some(name) = unicode_description(bytes)
+        {
+            p.description = name;
+        }
+        if let Some(curves) = cicp_curves(bytes, &p) {
+            p.trc = Some(curves);
+        }
+        Ok(Self { source: Some(source), ..Self::from_profile(name, p)? })
     }
 
     pub(super) fn with_document_lifetime(mut self) -> Self {
@@ -182,56 +385,41 @@ impl IccProfile {
 
     /// The profile as an ICC file: the bytes it was loaded from, else encoded.
     pub fn bytes(&self) -> Result<Vec<u8>, CmsError> {
-        if self.source.is_empty() { encode(&self.profile) } else { Ok(self.source.clone()) }
-    }
-
-    fn matches_source_bytes(&self, bytes: &[u8]) -> bool {
-        #[cfg(test)]
-        SOURCE_COMPARISONS.with(|count| count.set(count.get() + 1));
-        if self.source.is_empty() { self.bytes().is_ok_and(|encoded| encoded == bytes) } else { self.source == bytes }
+        Ok(self.source.as_ref().map_or_else(|| encode(&self.profile), |file| file.to_vec()))
     }
 
     /// Whether this is the file written for the built-in RGB space `name`.
     pub(super) fn is_file_of_builtin(&self, name: &str) -> bool {
-        super::BUILTIN_RGB.contains(&name) && super::builtin_icc_bytes(name).is_ok_and(|file| self.matches_source_bytes(&file))
+        super::BUILTIN_RGB.contains(&name) && super::builtin_icc_bytes(name).is_ok_and(|file| self.bytes().is_ok_and(|own| own[..] == file[..]))
     }
 
     pub(super) fn identity(&self) -> &str {
-        self.identity.get_or_init(|| {
-            let digest = if self.source.is_empty() { encode(&self.profile).map(Sha256::digest) } else { Ok(Sha256::digest(&self.source)) };
-            match digest {
-                Ok(digest) => format!("icc:{digest:x}"),
-                Err(_) => format!("instance:{}", self.id),
-            }
-        })
+        self.identity.get_or_init(|| self.source.as_ref().map_or_else(|| digest(&encode(&self.profile)), |file| digest(file)))
     }
 
-    /// Whether this is the profile generated for the built-in CMYK space `name`, byte for byte. A
-    /// generated profile's description is the name of its space, so one with another description
-    /// is never compared.
+    /// The built-in CMYK space whose generated profile this is: the one it is named after, when it
+    /// holds that space's paper and tables. Not its bytes: files of earlier versions pack the same
+    /// tables differently. They are compared once for each profile.
+    pub(super) fn builtin_cmyk(&self) -> Option<&'static str> {
+        let name = self.described_cmyk?;
+        let same = *self.generated_cmyk.get_or_init(|| {
+            #[cfg(test)]
+            PRESS_COMPARISONS.with(|count| count.set(count.get() + 1));
+            let generated = super::builtin_icc_bytes(name).ok().and_then(|file| Profile::parse(&file).ok());
+            generated.is_some_and(|generated| same_tables(&self.profile, &generated))
+        });
+        same.then_some(name)
+    }
+
+    /// Whether this is the profile generated for the built-in CMYK space `name`. One with another
+    /// description isn't compared.
     pub(super) fn is_builtin_cmyk(&self, name: &str) -> bool {
-        self.described_cmyk == Some(name) && self.matches_generated_cmyk()
-    }
-
-    /// Whether the bytes are those generated for the built-in CMYK space the description names.
-    /// They are compared once for each profile.
-    fn matches_generated_cmyk(&self) -> bool {
-        *self.generated_cmyk.get_or_init(|| {
-            self.described_cmyk.is_some_and(|name| super::builtin_icc_bytes(name).is_ok_and(|generated| self.matches_source_bytes(&generated)))
-        })
+        self.described_cmyk == Some(name) && self.builtin_cmyk() == Some(name)
     }
 
     /// The generated perceptual and saturation tables already map zero to press black.
     fn has_generated_cmyk_tables(&self) -> bool {
-        !self.source.is_empty() && self.matches_generated_cmyk()
-    }
-
-    fn layout(&self) -> Layout {
-        match self.kind {
-            ProfileKind::Cmyk => Layout::Rgba, // 4 channels
-            ProfileKind::Gray => Layout::Gray,
-            ProfileKind::Rgb => Layout::Rgb,
-        }
+        self.source.is_some() && self.builtin_cmyk().is_some()
     }
 
     fn channels(&self) -> usize {
@@ -242,20 +430,12 @@ impl IccProfile {
         }
     }
 
-    fn opts(intent: Intent) -> TransformOptions {
-        TransformOptions { rendering_intent: moxcms_intent(intent), ..Default::default() }
-    }
-
     fn to_xf(&self, intent: Intent) -> Xf {
-        self.to_srgb[intent_index(intent)]
-            .get_or_init(|| self.profile.create_transform_f32(self.layout(), &self.srgb, Layout::Rgb, Self::opts(intent)).ok())
-            .clone()
+        self.to_srgb[intent_index(intent)].get_or_init(|| transform(&self.profile, Builtin::Srgb.profile(), intent)).clone()
     }
 
     fn inverse_xf(&self, intent: Intent) -> Xf {
-        self.from_srgb[intent_index(intent)]
-            .get_or_init(|| self.srgb.create_transform_f32(Layout::Rgb, &self.profile, self.layout(), Self::opts(intent)).ok())
-            .clone()
+        self.from_srgb[intent_index(intent)].get_or_init(|| transform(Builtin::Srgb.profile(), &self.profile, intent)).clone()
     }
 
     /// Device values (RGB / CMYK / Gray, 0..1) → sRGB.
@@ -273,8 +453,8 @@ impl IccProfile {
         }
         let xf = self.to_xf(intent)?;
         let mut dst = [0.0f32; 3];
-        xf.transform(v, &mut dst).ok()?;
-        Some(dst.map(|x| x.clamp(0.0, 1.0)))
+        eval(&xf, v, &mut dst)?;
+        Some(dst.map(unit))
     }
 
     /// Device pixels `v` (RGB / CMYK / Gray, 0..1, the profile's channels a pixel, any number of
@@ -287,8 +467,16 @@ impl IccProfile {
             return None;
         }
         let xf = self.to_xf(intent)?;
-        xf.transform(v, dst).ok()?;
-        dst.iter_mut().for_each(|x| *x = x.clamp(0.0, 1.0));
+        let within = |v: &f32| (0.0..=1.0).contains(v);
+        let limited: Vec<f32>;
+        let v = if v.iter().all(within) {
+            v
+        } else {
+            limited = v.iter().map(|v| unit(*v)).collect();
+            &limited
+        };
+        xf.convert_f32(v, n, dst, 3, false).ok()?;
+        dst.iter_mut().for_each(|x| *x = unit(*x));
         Some(())
     }
 
@@ -296,8 +484,20 @@ impl IccProfile {
     pub fn from_srgb(&self, rgb: [f32; 3], intent: Intent) -> Option<Vec<f32>> {
         let xf = self.inverse_xf(intent)?;
         let mut dst = vec![0.0f32; self.channels()];
-        xf.transform(&rgb, &mut dst).ok()?;
-        Some(dst.into_iter().map(|x| x.clamp(0.0, 1.0)).collect())
+        eval(&xf, &rgb, &mut dst)?;
+        Some(dst.into_iter().map(unit).collect())
+    }
+
+    /// The device values of black, to measure the profile's black with. `None` when they can't be
+    /// told: a malformed table gives values that aren't numbers, which aren't limited to 0 here.
+    fn black_device(&self) -> Option<Vec<f32>> {
+        let mut dst = vec![0.0f32; self.channels()];
+        // Exactly: sampled curves limit what isn't a number as well.
+        let options = TransformOptions { intent: CmsIntent::RelativeColorimetric, bpc: false, precise_float: false };
+        let measured = self.inverse_xf(Intent::RelativeColorimetric).is_some();
+        let xf = measured.then(|| Transform::exact_with_options(Builtin::Srgb.profile(), &self.profile, options).ok())??;
+        eval(&xf, &[0.0; 3], &mut dst)?;
+        dst.iter().all(|v| v.is_finite()).then(|| dst.into_iter().map(unit).collect())
     }
 
     /// sRGB → device values with black-point compensation when `bpc` asks for it and the intent is
@@ -314,12 +514,12 @@ impl IccProfile {
             })
             .clone()?;
         let mut linear = [0.0f32; 3];
-        transform.into.transform(&rgb, &mut linear).ok()?;
+        eval(&transform.into, &rgb, &mut linear)?;
         let [from, to] = transform.black.unwrap_or_default();
-        let linear = remap_black(linear, from, to).map(|x| x.clamp(0.0, 1.0));
+        let linear = remap_black(linear, from, to).map(unit);
         let mut out = vec![0.0f32; self.channels()];
-        transform.out_of.transform(&linear, &mut out).ok()?;
-        Some(out.into_iter().map(|x| x.clamp(0.0, 1.0)).collect())
+        eval(&transform.out_of, &linear, &mut out)?;
+        Some(out.into_iter().map(unit).collect())
     }
 
     /// Device values (RGB / CMYK / Gray, 0..1) → `dest`'s RGB, converted directly with `intent`:
@@ -332,15 +532,15 @@ impl IccProfile {
         let mut src = v.to_vec();
         src.resize(self.channels(), 0.0);
         let mut lin = [0.0f32; 3];
-        t.to_linear.transform(&src, &mut lin).ok()?;
-        let Some(to_dest) = &t.to_dest else { return Some(lin.map(|x| x.clamp(0.0, 1.0))) };
+        eval(&t.to_linear, &src, &mut lin)?;
+        let Some(to_dest) = &t.to_dest else { return Some(lin.map(unit)) };
         if t.black > 0.0 {
             lin = lin.map(|x| (x - t.black) / (1.0 - t.black));
         }
-        let lin = lin.map(|x| x.clamp(0.0, 1.0));
+        let lin = lin.map(unit);
         let mut out = [0.0f32; 3];
-        to_dest.transform(&lin, &mut out).ok()?;
-        Some(out.map(|x| x.clamp(0.0, 1.0)))
+        eval(to_dest, &lin, &mut out)?;
+        Some(out.map(unit))
     }
 
     /// Convert a device pixel to D50 Lab through the linear transform into ProPhoto RGB.
@@ -352,7 +552,7 @@ impl IccProfile {
         // Normalize the source before the press separator maps zero to printable black.
         let xf = self.direct_xf(&prophoto, intent, false)?;
         let mut linear = [0.0f32; 3];
-        xf.to_linear.transform(v, &mut linear).ok()?;
+        eval(&xf.to_linear, v, &mut linear)?;
         if !linear.iter().all(|v| v.is_finite()) {
             return None;
         }
@@ -365,10 +565,8 @@ impl IccProfile {
             }
         }
         let [r, g, b] = linear.map(f64::from);
-        let xyz = |component: fn(&moxcms::Xyzd) -> f64| {
-            (r * component(&p.red_colorant) + g * component(&p.green_colorant) + b * component(&p.blue_colorant)) as f32
-        };
-        Some((lab::xyz_to_lab([xyz(|c| c.x), xyz(|c| c.y), xyz(|c| c.z)]), bpc_skipped))
+        let xyz = p.matrix?.map(|[mr, mg, mb]| (r * mr + g * mg + b * mb) as f32);
+        Some((lab::xyz_to_lab(xyz), bpc_skipped))
     }
 
     fn direct_xf(&self, dest: &IccProfile, intent: Intent, bpc: bool) -> Option<Arc<Direct>> {
@@ -390,29 +588,16 @@ impl IccProfile {
 
     fn build_direct(&self, dest: &IccProfile, intent: Intent, bpc: bool) -> Option<Direct> {
         let d = &dest.profile;
-        let matrix = d.red_trc.is_some() && d.green_trc.is_some() && d.blue_trc.is_some();
-        if !matrix {
-            let xf = self.profile.create_transform_f32(self.layout(), d, Layout::Rgb, Self::opts(intent)).ok()?;
-            return Some(Direct { to_linear: xf, to_dest: None, black: 0.0 });
-        }
-        let mut linear = d.clone();
-        for trc in [&mut linear.red_trc, &mut linear.green_trc, &mut linear.blue_trc] {
-            *trc = Some(ToneReprCurve::Parametric(vec![1.0]));
-        }
-        // A coding-independent code point names the transfer curve outright (moxcms's sRGB has
-        // one) and would override the linear curves.
-        linear.cicp = None;
-        let to_linear = self.profile.create_transform_f32(self.layout(), &linear, Layout::Rgb, Self::opts(intent)).ok()?;
-        let to_dest = linear.create_transform_f32(Layout::Rgb, d, Layout::Rgb, Self::opts(Intent::RelativeColorimetric)).ok()?;
+        let Some(linear) = linear_rgb(d) else {
+            return Some(Direct { to_linear: transform(&self.profile, d, intent)?, to_dest: None, black: 0.0 });
+        };
+        let to_linear = transform(&self.profile, &linear, intent)?;
+        let to_dest = transform(&linear, d, Intent::RelativeColorimetric)?;
         // The source black: the darkest colour the profile reproduces, found as lcms does for an
-        // output profile (black sent into the profile and read back), made neutral.
+        // output profile (black sent into the profile and read back), made neutral. Without a
+        // measurement, colors convert with `intent` all the same, uncompensated.
         let black = if bpc && self.kind == ProfileKind::Cmyk {
-            let inks = self.from_srgb([0.0; 3], Intent::RelativeColorimetric)?;
-            let mut lin = [0.0f32; 3];
-            to_linear.transform(&inks, &mut lin).ok()?;
-            let y = |c: &moxcms::Xyzd| c.y as f32;
-            let lum = lin[0] * y(&d.red_colorant) + lin[1] * y(&d.green_colorant) + lin[2] * y(&d.blue_colorant);
-            lum.clamp(0.0, 0.5)
+            self.black_device().and_then(|inks| black_luminance(&inks, &linear, &to_linear)).unwrap_or(0.0)
         } else {
             0.0
         };
@@ -465,27 +650,23 @@ impl IccProfile {
             }
         }?;
         let mut lin = [0.0f32; 3];
-        t.into.transform(v, &mut lin).ok()?;
+        eval(&t.into, v, &mut lin)?;
         let [from, to] = t.black.unwrap_or_default();
-        let lin = remap_black(lin, from, to).map(|x| x.clamp(0.0, 1.0));
+        let lin = remap_black(lin, from, to).map(unit);
         let mut out = vec![0.0f32; dest.channels()];
-        t.out_of.transform(&lin, &mut out).ok()?;
-        Some((out.into_iter().map(|x| x.clamp(0.0, 1.0)).collect(), t.black.is_none()))
+        eval(&t.out_of, &lin, &mut out)?;
+        Some((out.into_iter().map(unit).collect(), t.black.is_none()))
     }
 
     fn build_model_transform(&self, dest: &IccProfile, intent: Intent, bpc: bool) -> Option<SameModel> {
-        let mut linear = rgb_space(super::PROPHOTO_RGB)?;
-        for trc in [&mut linear.red_trc, &mut linear.green_trc, &mut linear.blue_trc] {
-            *trc = Some(ToneReprCurve::Parametric(vec![1.0]));
-        }
-        linear.cicp = None;
-        let into = self.profile.create_transform_f32(self.layout(), &linear, Layout::Rgb, Self::opts(intent)).ok()?;
-        let out_of = linear.create_transform_f32(Layout::Rgb, &dest.profile, dest.layout(), Self::opts(intent)).ok()?;
+        let linear = linear_rgb(&rgb_space(super::PROPHOTO_RGB)?)?;
+        let into = transform(&self.profile, &linear, intent)?;
+        let out_of = transform(&linear, &dest.profile, intent)?;
         let black = if bpc { self.model_black_points(dest, &linear, into.as_ref(), intent) } else { Some([0.0; 2]) };
         Some(SameModel { into, out_of, black })
     }
 
-    fn model_black_points(&self, dest: &IccProfile, linear: &ColorProfile, into: &TransformF32Executor, intent: Intent) -> Option<[f32; 2]> {
+    fn model_black_points(&self, dest: &IccProfile, linear: &Profile, into: &Transform, intent: Intent) -> Option<[f32; 2]> {
         let source_black = self.source_black_luminance(linear, into)?;
         if self.kind != ProfileKind::Cmyk
             && dest.kind == ProfileKind::Cmyk
@@ -495,14 +676,14 @@ impl IccProfile {
             // The generated table expects zero at the source endpoint. Keep the source normalization.
             return Some([source_black, 0.0]);
         }
-        let dest_black = dest.from_srgb([0.0; 3], Intent::RelativeColorimetric)?;
-        let back = dest.profile.create_transform_f32(dest.layout(), linear, Layout::Rgb, Self::opts(intent)).ok()?;
+        let dest_black = dest.black_device()?;
+        let back = transform(&dest.profile, linear, intent)?;
         Some([source_black, black_luminance(&dest_black, linear, back.as_ref())?])
     }
 
-    fn source_black_luminance(&self, linear: &ColorProfile, into: &TransformF32Executor) -> Option<f32> {
+    fn source_black_luminance(&self, linear: &Profile, into: &Transform) -> Option<f32> {
         let rel = Intent::RelativeColorimetric;
-        let source_black = self.from_srgb([0.0; 3], rel);
+        let source_black = self.black_device();
         let zero = [0.0; 3];
         let values = match source_black.as_deref() {
             Some(values) => values,
@@ -521,24 +702,33 @@ impl IccProfile {
     /// Whether it is an input, display, output or color space profile. Device link, abstract and
     /// named color profiles are not.
     pub fn device_or_color_space(&self) -> bool {
-        matches!(
-            self.profile.profile_class,
-            ProfileClass::InputDevice | ProfileClass::DisplayDevice | ProfileClass::OutputDevice | ProfileClass::ColorSpace
-        )
+        matches!(self.profile.class, ProfileClass::Input | ProfileClass::Display | ProfileClass::Output | ProfileClass::ColorSpace)
     }
 
     /// Whether the file carries a description, which names the profile when no name is given.
     pub(super) fn described(&self) -> bool {
-        text(&self.profile.description).is_some()
+        description(&self.profile).is_some()
     }
 }
 
-fn black_luminance(values: &[f32], linear: &ColorProfile, xf: &TransformF32Executor) -> Option<f32> {
+fn black_luminance(values: &[f32], linear: &Profile, xf: &Transform) -> Option<f32> {
     let mut lin = [0.0f32; 3];
-    xf.transform(values, &mut lin).ok()?;
-    let y = |c: &moxcms::Xyzd| c.y as f32;
-    let lum = lin[0] * y(&linear.red_colorant) + lin[1] * y(&linear.green_colorant) + lin[2] * y(&linear.blue_colorant);
+    eval(xf, values, &mut lin)?;
+    let [_, [r, g, b], _] = linear.matrix?.map(|row| row.map(|v| v as f32));
+    let lum = lin[0] * r + lin[1] * g + lin[2] * b;
     lum.is_finite().then(|| lum.clamp(0.0, 0.5))
+}
+
+/// The colorants of RGB profile `p` with linear tone curves; `None` when colors don't convert into
+/// `p` through its colorants and tone curves, but through tables, or not at all.
+fn linear_rgb(p: &Profile) -> Option<Profile> {
+    if p.color_space != ColorSpace::Rgb || p.matrix.is_none() || p.trc.is_none() || p.b2a.iter().any(Option::is_some) {
+        return None;
+    }
+    let mut linear = p.clone();
+    linear.trc = Some([Curve::Identity, Curve::Identity, Curve::Identity]);
+    linear.a2b = Default::default();
+    Some(linear.with_encoded_bytes())
 }
 
 fn remap_black(linear: [f32; 3], from: f32, to: f32) -> [f32; 3] {
@@ -563,118 +753,53 @@ fn generic_cmyk_separates_when_a_cached_source_black_measurement_failed() {
     assert!(!cms.profile_to_cmyk_with_status(&source, &sample, Intent::Saturation).unwrap().1);
 }
 
-/// The primaries and tone curves of built-in RGB space `name`.
-fn rgb_space(name: &str) -> Option<ColorProfile> {
-    Some(match name {
-        super::WIDE_GAMUT_RGB => ColorProfile::new_adobe_rgb(),
-        super::DISPLAY_P3 => ColorProfile::new_display_p3(),
-        super::PROPHOTO_RGB => ColorProfile::new_pro_photo_rgb(),
-        super::SRGB => ColorProfile::new_srgb(),
+/// The primaries and tone curves of built-in RGB space `name`. Read back from its file, whose
+/// numbers are rounded, so the space converts as a copy of it loaded from disk does.
+fn rgb_space(name: &str) -> Option<Profile> {
+    let space = match name {
+        super::WIDE_GAMUT_RGB => Builtin::AdobeRgbCompat,
+        super::DISPLAY_P3 => Builtin::DisplayP3,
+        super::PROPHOTO_RGB => Builtin::ProPhotoCompat,
+        super::SRGB => Builtin::Srgb,
         _ => return None,
-    })
+    };
+    Profile::parse(&space.profile().to_bytes()).ok()
 }
 
-/// Built-in RGB working spaces from `moxcms`'s standard primaries.
+/// Built-in RGB working spaces from `craft-cms`'s standard primaries. Each is the profile
+/// [`builtin_rgb_bytes`] writes, so an image tagged with that file is in the working space.
 pub fn builtin_rgb(name: &str) -> Option<IccProfile> {
-    IccProfile::from_profile(Some(name.to_string()), rgb_space(name)?).ok()
+    IccProfile::from_profile(Some(name.to_string()), labelled(rgb_space(name)?, name)).ok()
 }
 
 /// Built-in RGB space `name` as an ICC file, under its name here.
 pub(super) fn builtin_rgb_bytes(name: &str) -> Result<Vec<u8>, CmsError> {
-    encode(&labelled(rgb_space(name).ok_or_else(|| CmsError::UnknownProfile(name.into()))?, name))
+    Ok(encode(&labelled(rgb_space(name).ok_or_else(|| CmsError::UnknownProfile(name.into()))?, name)))
 }
 
-/// Encode `p` as an ICC file. The creation date is fixed so exports are reproducible.
-pub(super) fn encode(p: &ColorProfile) -> Result<Vec<u8>, CmsError> {
-    let mut bytes = aligned(p.encode().map_err(|e| CmsError::BadProfile(format!("{e:?}")))?);
-    // Header bytes 24..36: year, month, day, hours, minutes, seconds (u16 each).
-    if let Some(date) = bytes.get_mut(24..36) {
-        date.copy_from_slice(&[2026u16, 1, 1, 0, 0, 0].map(u16::to_be_bytes).concat());
-    }
-    Ok(bytes)
-}
-
-/// `icc` with every tagged element starting on a 4-byte boundary, padded with zeros, as ICC.1
-/// §7.1.2 requires (moxcms packs them, so a 62-byte `desc` left the next tag unaligned, #1584).
-/// Tags that share data keep sharing it. A profile whose tag table doesn't read is returned as it is.
-fn aligned(icc: Vec<u8>) -> Vec<u8> {
-    const TABLE: usize = 128;
-    let be = |b: &[u8], at: usize| b.get(at..at + 4).map(|v| u32::from_be_bytes([v[0], v[1], v[2], v[3]]) as usize);
-    let Some(n) = be(&icc, TABLE).filter(|n| *n <= 1000) else { return icc };
-    let data_start = TABLE + 4 + 12 * n;
-    let mut entries = Vec::with_capacity(n);
-    for i in 0..n {
-        let e = TABLE + 4 + 12 * i;
-        let (Some(off), Some(size)) = (be(&icc, e + 4), be(&icc, e + 8)) else { return icc };
-        if off < data_start || off.checked_add(size).is_none_or(|end| end > icc.len()) {
-            return icc;
-        }
-        entries.push((off, size));
-    }
-    if entries.iter().all(|(off, _)| off.is_multiple_of(4)) && icc.len().is_multiple_of(4) {
-        return icc;
-    }
-    let mut out = icc.get(..data_start).map(<[u8]>::to_vec).unwrap_or_default();
-    let mut moved: Vec<((usize, usize), usize)> = Vec::new();
-    let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by_key(|&i| entries[i].0);
-    for i in order {
-        let (off, size) = entries[i];
-        let at = match moved.iter().find(|(k, _)| *k == (off, size)) {
-            Some((_, at)) => *at,
-            None => {
-                out.resize(out.len().next_multiple_of(4), 0);
-                let at = out.len();
-                out.extend_from_slice(&icc[off..off + size]);
-                moved.push(((off, size), at));
-                at
-            }
-        };
-        let e = TABLE + 4 + 12 * i + 4;
-        out[e..e + 4].copy_from_slice(&(at as u32).to_be_bytes());
-    }
-    out.resize(out.len().next_multiple_of(4), 0);
-    let len = out.len() as u32;
-    out[0..4].copy_from_slice(&len.to_be_bytes());
-    // The profile ID (an MD5 of the old bytes) no longer matches: zero is "not computed".
-    if let Some(id) = out.get_mut(84..100) {
-        id.fill(0);
-    }
-    out
-}
-
-fn text_tag(s: &str) -> Option<ProfileText> {
-    Some(ProfileText::Localizable(vec![LocalizableString::new("en".into(), "US".into(), s.into())]))
+/// Encode `p` as an ICC file. craft-cms fixes the creation date, so exports are reproducible, and
+/// starts every tag on a 4-byte boundary (#1584).
+pub(super) fn encode(p: &Profile) -> Vec<u8> {
+    p.to_bytes().to_vec()
 }
 
 /// The copyright text of profiles made here: they carry no copyright claim.
 pub(super) const NO_COPYRIGHT: &str = "No copyright, use freely";
 
 /// Profiles made here carry their name and no copyright claim.
-fn labelled(p: ColorProfile, name: &str) -> ColorProfile {
-    with_copyright(p, name, NO_COPYRIGHT)
+fn labelled(mut p: Profile, name: &str) -> Profile {
+    p.description = name.into();
+    p.copyright = NO_COPYRIGHT.into();
+    p.with_encoded_bytes()
 }
 
-fn with_copyright(mut p: ColorProfile, name: &str, copyright: &str) -> ColorProfile {
-    p.description = text_tag(name);
-    p.copyright = text_tag(copyright);
-    p
-}
-
-/// Grid points per input channel of the CMYK → Lab table and of the Lab → CMYK table.
-const A2B_GRID: usize = 9;
-const B2A_GRID: usize = 17;
-/// Grid points per Lab channel of the gamut table.
-const GAMUT_GRID: usize = 9;
-
-/// A CMYK output profile sampled from a conversion: `to_lab` (CMYK → media-relative Lab) in a
-/// 9⁴ table, and Lab → CMYK in 17³ tables, Lab PCS (ICC v4 encoding): `mapped` (gamut-mapped,
-/// with black-point compensation) for the perceptual and saturation intents, `colorimetric` (the
-/// colorimetric inverse of `to_lab`) for the colorimetric intents and the gamut tag.
-/// It carries every tag ICC.1 requires of an output profile: the tables for all three intents
-/// and the gamut tag (Windows rejects a CMYK profile without them, so Photos couldn't show a CMYK
-/// TIFF that embedded one, #2707). The media white point is `paper` (absolute XYZ, D50), which
-/// the ICC-absolute colorimetric intent reproduces; the copyright tag holds `copyright`.
+/// A CMYK output profile sampled from a conversion: `to_lab` (CMYK → media-relative Lab), and
+/// Lab → CMYK as `mapped` (gamut-mapped, with black-point compensation) for the perceptual and
+/// saturation intents and `colorimetric` (the colorimetric inverse of `to_lab`) for the
+/// colorimetric intents and the gamut tag. It carries every tag ICC.1 requires of an output
+/// profile (Windows rejects a CMYK profile without them, so Photos couldn't show a CMYK TIFF that
+/// embedded one, #2707). The media white point is `paper` (absolute XYZ, D50), which the
+/// ICC-absolute colorimetric intent reproduces.
 pub(super) fn cmyk_profile(
     name: &str,
     paper: [f32; 3],
@@ -682,87 +807,29 @@ pub(super) fn cmyk_profile(
     to_lab: impl Fn([f32; 4]) -> lab::Lab,
     mapped: impl Fn(lab::Lab) -> [f32; 4],
     colorimetric: impl Fn(lab::Lab) -> [f32; 4],
-) -> ColorProfile {
-    let unit = |i: usize, n: usize| i as f32 / (n - 1) as f32;
-    let q = |v: f32| (v.clamp(0.0, 1.0) * 65535.0).round() as u16;
-    let mut a2b = Vec::with_capacity(A2B_GRID.pow(4) * 3);
-    for i in 0..A2B_GRID.pow(4) {
-        let cmyk = [3, 2, 1, 0].map(|d| unit(i / A2B_GRID.pow(d) % A2B_GRID, A2B_GRID));
-        let l = to_lab(cmyk);
-        a2b.extend([l.l / 100.0, (l.a + 128.0) / 255.0, (l.b + 128.0) / 255.0].map(q));
-    }
-    let b2a_of = |from_lab: &dyn Fn(lab::Lab) -> [f32; 4]| {
-        let mut b2a = Vec::with_capacity(B2A_GRID.pow(3) * 4);
-        for i in 0..B2A_GRID.pow(3) {
-            let [l, a, b] = [2, 1, 0].map(|d| unit(i / B2A_GRID.pow(d) % B2A_GRID, B2A_GRID));
-            b2a.extend(from_lab(lab::Lab::new(l * 100.0, a * 255.0 - 128.0, b * 255.0 - 128.0)).map(q));
-        }
-        b2a
+) -> Result<Profile, CmsError> {
+    let lab_of = |[l, a, b]: [f32; 3]| lab::Lab::new(l, a, b);
+    let to_lab = |inks| {
+        let lab = to_lab(inks);
+        [lab.l, lab.a, lab.b]
     };
-    let (b2a_mapped, b2a) = (b2a_of(&mapped), b2a_of(&colorimetric));
-    // Gamut: 0 where a colour separates and comes back within a ΔE of 3, else out of gamut.
-    let mut gamut = Vec::with_capacity(GAMUT_GRID.pow(3));
-    for i in 0..GAMUT_GRID.pow(3) {
-        let [l, a, b] = [2, 1, 0].map(|d| unit(i / GAMUT_GRID.pow(d) % GAMUT_GRID, GAMUT_GRID));
-        let want = lab::Lab::new(l * 100.0, a * 255.0 - 128.0, b * 255.0 - 128.0);
-        gamut.push(if lab::delta_e2000(want, to_lab(colorimetric(want))) <= 3.0 { 0 } else { u16::MAX });
-    }
-    let identity = |n: usize| vec![ToneReprCurve::Parametric(vec![1.0]); n];
-    let table = |inputs: usize, outputs: usize, grid: usize, clut: Vec<u16>| {
-        let mut grid_points = [0u8; 16];
-        grid_points[..inputs].fill(grid as u8);
-        LutWarehouse::Multidimensional(LutMultidimensionalType {
-            num_input_channels: inputs as u8,
-            num_output_channels: outputs as u8,
-            grid_points,
-            clut: Some(LutStore::Store16(clut)),
-            // A curves sit on the device side (the gamut tag's is its one output), B curves on the
-            // PCS side.
-            a_curves: identity(inputs + outputs - 3),
-            b_curves: identity(3),
-            m_curves: vec![],
-            matrix: Matrix3d::IDENTITY,
-            bias: Vector3d::default(),
-        })
-    };
-    let a2b = table(4, 3, A2B_GRID, a2b);
-    let b2a_mapped = table(3, 4, B2A_GRID, b2a_mapped);
-    let b2a = table(3, 4, B2A_GRID, b2a);
-    let gamut = table(3, 1, GAMUT_GRID, gamut);
-    let mut p = ColorProfile::default();
-    p.profile_class = ProfileClass::OutputDevice;
-    p.color_space = DataColorSpace::Cmyk;
-    p.pcs = DataColorSpace::Lab;
-    p.rendering_intent = RenderingIntent::RelativeColorimetric;
-    p.white_point = moxcms::WHITE_POINT_D50.to_xyzd();
-    p.media_white_point = Some(moxcms::Xyzd::new(f64::from(paper[0]), f64::from(paper[1]), f64::from(paper[2])));
-    p.lut_a_to_b_perceptual = Some(a2b.clone());
-    p.lut_a_to_b_saturation = Some(a2b.clone());
-    p.lut_a_to_b_colorimetric = Some(a2b);
-    p.lut_b_to_a_perceptual = Some(b2a_mapped.clone());
-    p.lut_b_to_a_saturation = Some(b2a_mapped);
-    p.lut_b_to_a_colorimetric = Some(b2a);
-    p.gamut = Some(gamut);
-    with_copyright(p, name, copyright)
+    synth::cmyk_output_profile(name, copyright, paper.map(f64::from), to_lab, |l| mapped(lab_of(l)), |l| colorimetric(lab_of(l)))
+        .map_err(|e| CmsError::BadProfile(e.to_string()))
 }
 
 /// The grey space of greyscale exports: sRGB's tone curve, D50 white.
-pub(super) fn gray_profile(name: &str) -> ColorProfile {
-    let mut p = ColorProfile::new_gray_with_gamma(2.2);
-    p.gray_trc = ColorProfile::new_srgb().red_trc;
-    labelled(p, name)
+pub(super) fn gray_profile(name: &str) -> Profile {
+    labelled(Builtin::SGray.profile().clone(), name)
 }
 
 /// The first tag signature the tag table of ICC `bytes` lists twice, which the ICC
-/// specification forbids. moxcms parses every entry of the table, so a profile listing one
-/// description, copyright or table tag thousands of times, each pointing at the same large data,
-/// would decode and copy that data once per entry. A table it can't read is left to moxcms.
+/// specification forbids: which of them counts depends on the parser. A table it can't read is
+/// left to the parser.
 pub(crate) fn repeated_tag(bytes: &[u8]) -> Option<u32> {
-    let be32 = |at: usize| bytes.get(at..at.checked_add(4)?).map(|v| u32::from_be_bytes([v[0], v[1], v[2], v[3]]));
-    let tags = be32(128)? as usize;
+    let tags = be32(bytes, 128)?;
     let mut seen = std::collections::HashSet::new();
     for i in 0..tags {
-        let sig = be32(i.checked_mul(12)?.checked_add(132)?)?;
+        let sig = u32::try_from(be32(bytes, i.checked_mul(12)?.checked_add(132)?)?).ok()?;
         if !seen.insert(sig) {
             return Some(sig);
         }
@@ -774,11 +841,10 @@ pub(crate) fn repeated_tag(bytes: &[u8]) -> Option<u32> {
 const MAX_LOCALIZED_TEXT: usize = 1 << 20;
 
 /// Whether the localized-name records of the `mluc` tags in ICC `bytes` take at most
-/// [`MAX_LOCALIZED_TEXT`] together. moxcms copies each record into a string of its own, and records
-/// may all point at the same bytes, so a profile under a megabyte could make it allocate
-/// gigabytes. A table it can't read is left to moxcms to refuse.
+/// [`MAX_LOCALIZED_TEXT`] together. Records may all point at the same bytes, so a reader that copies
+/// each, as those that open an export may, could need gigabytes for a profile under a megabyte. A
+/// table it can't read is left to the parser to refuse.
 pub(crate) fn localized_text_fits(bytes: &[u8]) -> bool {
-    let be32 = |b: &[u8], at: usize| b.get(at..at.checked_add(4)?).map(|v| u32::from_be_bytes([v[0], v[1], v[2], v[3]]) as usize);
     let Some(tags) = be32(bytes, 128) else { return true };
     let mut total = 0usize;
     for i in 0..tags {

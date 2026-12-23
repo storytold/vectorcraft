@@ -8,7 +8,7 @@ use std::cmp::Reverse;
 
 use super::apply::{RegionFill, Regions, spread_fits};
 use super::compose::grown_clip;
-use super::{FillRule, Paint, PathData, Rect, po, shapes};
+use super::{Appearance, Color, Document, FillRule, Node, Paint, PathData, Rect, isolated_doc, po, shapes};
 
 /// How far an area goes under the regions over it, in points: a pixel at 72 ppi.
 const REACH: f64 = 1.0;
@@ -94,6 +94,159 @@ pub(super) fn image_underlap(rect: Rect, clip: Option<PathData>, regions: &Regio
     (rect, clip.map(|_| wide))
 }
 
+/// The pixels of a group's image that lie across the edges it shares with the opaque regions over it.
+///
+/// The image is drawn from the art itself, whose objects each antialias the edge where they meet, so
+/// those pixels hold some of the paper, and the part of them beside the region shows it.
+pub(super) struct SharedEdges {
+    /// The outline of the image's own area.
+    own: PathData,
+    /// The opaque regions near it, which share no area.
+    over: PathData,
+}
+
+impl SharedEdges {
+    /// The edges between `own`, the area of an image, and the opaque ones of `regions`. `None` when
+    /// none of them is near it.
+    pub(super) fn new(own: PathData, regions: &Regions) -> Option<Self> {
+        let reach = own.bounds()?.inflate(REACH, REACH);
+        let near = regions.iter().filter(|(path, fill)| fill.covers() && path.bounds().is_some_and(|b| meet(reach, b)));
+        let over = PathData::new(near.flat_map(|(path, _)| path.subpaths.iter().cloned()).collect());
+        (!over.is_empty()).then_some(Self { own, over })
+    }
+
+    /// Which pixels of an image of `region` at `scale` pixels per point the edges cross, `None` when
+    /// they cross none. An edge is shared where the two areas fill the pixel between them.
+    pub(super) fn pixels(&self, region: Rect, scale: f64) -> Option<SharedPixels> {
+        // Only the pixels around where the two areas meet are looked at.
+        let (width, height) = vectorcraft_render::region_pixels(region, scale);
+        let near = self.own.bounds()?.intersect(self.over.bounds()?);
+        let span = |lo: f64, hi: f64, start: f64, len: u32| {
+            let pixel = |v: f64| (v - start) * scale;
+            (((pixel(lo) - 2.0).floor().max(0.0)) as usize, ((pixel(hi) + 2.0).ceil().max(0.0) as usize).min(len as usize))
+        };
+        let (left, right) = span(near.x0, near.x1, region.x0, width);
+        let (top, bottom) = span(near.y0, near.y1, region.y0, height);
+        if left >= right || top >= bottom {
+            return None;
+        }
+        let (x, y) = (|x: usize| region.x0 + x as f64 / scale, |y: usize| region.y0 + y as f64 / scale);
+        let area = Rect::new(x(left), y(top), x(right), y(bottom));
+        let coverage = |path: &PathData| -> Vec<u8> {
+            let mut d = Document::new(1.0, 1.0);
+            let id = d.alloc_id();
+            let n = Node::path(id, path.clone(), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+            let opts = vectorcraft_render::RenderOptions { background: None, ..Default::default() };
+            alphas(&vectorcraft_render::Renderer::new().render_region_with(&isolated_doc(&d, vec![n]), area, scale, &opts).pixels).collect()
+        };
+        // What gaps that count as closed leave open of a pixel, and the rounding of the two.
+        let open = (2.0 * CLOSE * scale * 255.0).min(127.0) as u16 + 2;
+        let (over, own) = (coverage(&self.over), coverage(&self.own));
+        let sides = over.iter().zip(&own).map(|(over, own)| match (*over, *own) {
+            (0, 255) => Side::Clear,
+            (255, _) => Side::Under,
+            (over @ 1..=254, own @ 1..) if u16::from(over) + u16::from(own) + open >= 255 => Side::Shared { own: own.min(255 - over), over },
+            _ => Side::Elsewhere,
+        });
+        let sides: Vec<Side> = sides.collect();
+        let crosses = sides.iter().any(|side| matches!(side, Side::Shared { .. }));
+        crosses.then(|| SharedPixels { area, sides, width: right - left, origin: (left, top), image_width: width as usize })
+    }
+}
+
+/// The alpha of each pixel of `image`, which has it in the last of four channels.
+pub(super) fn alphas(image: &[u8]) -> impl Iterator<Item = u8> {
+    image.as_chunks::<4>().0.iter().map(|p| p[3])
+}
+
+/// Where a pixel of an image lies ([`SharedEdges`]).
+#[derive(Clone, Copy, PartialEq)]
+enum Side {
+    /// Wholly in the image's area.
+    Clear,
+    /// Wholly under the regions over the image.
+    Under,
+    /// Partly in the image's area, with the regions over it covering the rest: how much of 255 is
+    /// in each.
+    Shared { own: u8, over: u8 },
+    /// On an outer edge or a gap.
+    Elsewhere,
+}
+
+/// What [`SharedEdges::pixels`] finds: the part of the image around the shared edges.
+pub(super) struct SharedPixels {
+    /// That part, in document space.
+    pub(super) area: Rect,
+    /// Its pixels, in rows of `width`.
+    sides: Vec<Side>,
+    width: usize,
+    /// The column and row of the image it starts at.
+    origin: (usize, usize),
+    image_width: usize,
+}
+
+impl SharedPixels {
+    /// Takes the paper that shows between two objects out of the shared pixels of `image`, whose
+    /// four channels a pixel are all `paper` where nothing is drawn. `alpha` holds how much its art
+    /// hides of the paper in each pixel of [`Self::area`].
+    ///
+    /// Objects that hide `a` and `b` of it and cover the parts `c` and `k` of a pixel hide
+    /// `c * a + k * b` between them. Drawn one over the other, each antialiased, they hide
+    /// `c * k * a * b` less. A pixel that lacks no more than that takes the colors the art gives it
+    /// up to the full amount. Where more is missing, the art has a gap or a hole, which stays.
+    pub(super) fn mend(&self, image: &mut [u8], paper: u8, alpha: &[u8]) {
+        // How far the amounts can be off, each being rounded.
+        const ROUNDING: f64 = 3.0;
+        let paper = f64::from(paper);
+        let pixels = image.as_chunks_mut::<4>().0;
+        for (i, (side, drawn)) in self.sides.iter().zip(alpha).enumerate() {
+            let Side::Shared { own, over } = side else { continue };
+            let Some(pixel) = pixels.get_mut(self.in_image(i)) else { continue };
+            let Some(a) = self.beside(i, Side::Clear, alpha) else { continue };
+            let b = self.beside(i, Side::Under, alpha).unwrap_or(a);
+            let (c, k, drawn) = (f64::from(*own) / 255.0, f64::from(*over) / 255.0, f64::from(*drawn));
+            let whole = c * a + k * b;
+            let lost = whole - drawn;
+            if drawn > 0.0 && lost > 0.0 && lost <= c * k * a * b / 255.0 + ROUNDING {
+                *pixel = pixel.map(|v| (paper + (f64::from(v) - paper) * whole / drawn).round() as u8);
+            }
+        }
+    }
+
+    /// The alpha of the pixels of [`Self::area`] in the whole `image`.
+    pub(super) fn alpha_in(&self, image: &[u8]) -> Vec<u8> {
+        let pixels = image.as_chunks::<4>().0;
+        (0..self.sides.len()).map(|i| pixels.get(self.in_image(i)).map_or(0, |p| p[3])).collect()
+    }
+
+    /// Where pixel `i` of [`Self::area`] is in the image.
+    fn in_image(&self, i: usize) -> usize {
+        (self.origin.1 + i / self.width) * self.image_width + self.origin.0 + i % self.width
+    }
+
+    /// How much the art on `side` hides in pixel `i`: the mean of what it hides, by `alpha`, in the
+    /// pixels beside, above and below it, or in those at its corners when there are none.
+    fn beside(&self, i: usize, side: Side, alpha: &[u8]) -> Option<f64> {
+        let at = |dx: isize, dy: isize| {
+            let x = (i % self.width).checked_add_signed(dx).filter(|x| *x < self.width)?;
+            let j = (i / self.width).checked_add_signed(dy)? * self.width + x;
+            alpha.get(j).filter(|_| self.sides.get(j) == Some(&side)).map(|a| f64::from(*a))
+        };
+        let mean = |places: [(isize, isize); 4]| {
+            let (mut sum, mut n) = (0.0, 0.0);
+            for (dx, dy) in places {
+                let Some(a) = at(dx, dy) else { continue };
+                // Art that fades toward pixel `i` hides less there.
+                let fade = at(2 * dx, 2 * dy).map_or(0.0, |before| (before - a).max(0.0));
+                sum += (a - fade).max(0.0);
+                n += 1.0;
+            }
+            (n > 0.0).then(|| sum / n)
+        };
+        mean([(-1, 0), (1, 0), (0, -1), (0, 1)]).or_else(|| mean([(-1, -1), (1, -1), (-1, 1), (1, 1)]))
+    }
+}
+
 /// Whether `a` and `b` overlap or touch. Either can be a line or a point.
 fn meet(a: Rect, b: Rect) -> bool {
     a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1
@@ -147,8 +300,6 @@ fn extended<'a>(path: &PathData, over: impl Iterator<Item = (&'a PathData, Rect)
 
 #[cfg(test)]
 mod tests {
-    use vectorcraft_color::Color;
-
     use super::*;
 
     fn fill() -> RegionFill {
@@ -245,6 +396,63 @@ mod tests {
             assert!(is(&regions[0].0, [0.0, 0.0, 100.0, 100.0], 10_000.0 - 18.0 * 18.0), "{:?}", regions[0].0);
             assert!(is(&regions[1].0, [40.0, 40.0, 60.0, 60.0], 400.0), "{:?}", regions[1].0);
         }
+    }
+
+    /// A pixel across an edge shared with an opaque region loses the paper that antialiasing leaves
+    /// in it, and keeps its own colors. It stays where the art has a gap, where the art hides the
+    /// paper whole, across a gap between the two areas and where the area is narrower than a pixel.
+    /// A see-through region shares no edge.
+    #[test]
+    fn a_pixel_across_a_shared_edge_holds_no_paper() {
+        let region = Rect::new(0.0, 0.0, 6.0, 3.0);
+        let over = |f: RegionFill| vec![(rect(3.4, 0.0, 6.0, 3.0), f)];
+        let shared = |own: PathData| SharedEdges::new(own, &over(fill())).unwrap().pixels(region, 1.0);
+        // The fourth pixel of the middle row after mending an image of the color 100. The region
+        // covers 0.6 of it. The art hides `clear` of the paper before it, `edge` in it and `under`
+        // after it.
+        let mended = |own: PathData, [clear, edge, under]: [u8; 3], paper: u8| {
+            let art: Vec<u8> = [[clear, clear, clear, edge, under, under]; 3].as_flattened().iter().flat_map(|a| [*a; 4]).collect();
+            let mut image = vec![100; 6 * 3 * 4];
+            let shared = shared(own).unwrap();
+            shared.mend(&mut image, paper, &shared.alpha_in(&art));
+            for (i, p) in image.as_chunks::<4>().0.iter().enumerate() {
+                assert!(i % 6 == 3 || *p == [100; 4], "only the pixels on the edge change");
+            }
+            image[9 * 4]
+        };
+        let own = || rect(0.0, 0.0, 3.4, 3.0);
+        // Two objects at 50% hide 128 and leave 0.4 * 0.6 of 64 open, so 113 is drawn.
+        assert_eq!(mended(own(), [128, 113, 128], 0), 113, "inks");
+        assert_eq!(mended(own(), [128, 113, 128], 255), 79, "over white");
+        // 0.4 * 200 + 0.6 * 50 is 110, less 0.24 * 200 * 50 / 255.
+        assert_eq!(mended(own(), [200, 101, 50], 0), 109, "objects that differ");
+        for (alpha, what) in [
+            ([255; 3], "an opaque picture"),
+            ([128, 104, 128], "a gap in the art"),
+            ([20, 10, 20], "a gap in faint art"),
+            ([0, 65, 128], "a hole beside it"),
+        ] {
+            assert_eq!(mended(own(), alpha, 0), 100, "{what}");
+        }
+        // Where the image's area ends 0.9 into the last row, what is open below it stays: the two
+        // objects hide 0.36 * 128 + 0.6 * 128, or 123, and 109 is drawn.
+        let mut image = vec![100; 6 * 3 * 4];
+        let corner = shared(rect(0.0, 0.0, 3.4, 2.9)).unwrap();
+        let art: Vec<u8> = [128, 128, 128, 109, 128, 128].repeat(3).iter().flat_map(|a| [*a; 4]).collect();
+        corner.mend(&mut image, 0, &corner.alpha_in(&art));
+        assert_eq!(image[15 * 4], 113, "the end of an edge");
+        // Art that fades from 230 to 200 to 170 under an opaque object: 0.4 * 170 + 0.6 * 255 is 221.
+        let mut image = vec![100; 6 * 3 * 4];
+        let fading = shared(own()).unwrap();
+        let art: Vec<u8> = [255, 230, 200, 221, 255, 255].repeat(3).iter().flat_map(|a| [*a; 4]).collect();
+        fading.mend(&mut image, 0, &fading.alpha_in(&art));
+        assert_eq!(image, vec![100; 6 * 3 * 4], "fading art");
+        assert_eq!(mended(rect(3.0, 0.0, 3.4, 3.0), [128, 113, 128], 0), 100, "an area narrower than a pixel");
+        assert!(shared(rect(0.0, 0.0, 3.0, 3.0)).is_none(), "a gap between the areas");
+        for f in [RegionFill { alpha: 0.5, ..fill() }, RegionFill { overprint: true, ..fill() }] {
+            assert!(SharedEdges::new(rect(0.0, 0.0, 3.4, 3.0), &over(f)).is_none());
+        }
+        assert!(SharedEdges::new(rect(0.0, 10.0, 3.0, 12.0), &over(fill())).is_none(), "away from the region");
     }
 
     /// An image's outline grows under an opaque region beside it, and its rectangle with it. Beside
