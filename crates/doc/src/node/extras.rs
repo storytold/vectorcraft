@@ -65,8 +65,9 @@ pub struct NodeExtras {
     /// Copies keep it. Documents do not save it.
     pub mask_copied_whole: Option<bool>,
     /// While an effect runs on the art of a group: this group is what one path draws with its own
-    /// geometry effects. A Transform effect treats it as that path: it copies it whole with its
-    /// linked opacity mask and scales its raster effects. Copies keep it. Documents do not save it.
+    /// geometry effects. A Transform effect treats it as that path: it copies one with a linked
+    /// opacity mask whole, mask included, and without copies it scales its raster effects and moves
+    /// its SVG filters. Copies keep it. Documents do not save it.
     pub drawn_object: bool,
     /// The shared Global Edit grid token and this mesh's current linear frame.
     /// Undo snapshots keep them until the grid changes or loses its affine frame. Files omit them.

@@ -1266,25 +1266,88 @@ fn copies_of_a_mask_with_its_own_effect_each_carry_the_mask_on_it() {
     }
 }
 
-/// A group's Transform effect that only scales strokes and effects scales the Feather of a member
-/// with an effect of its own, as it scales that of a member without one.
+/// The 10 pt length `key` of raster effect `id` on a member of a group whose Transform effect scales
+/// by 200% with Scale Strokes & Effects on and `options`, after that effect. With `own` the member
+/// has an Offset Path of its own, and with `masked` a linked opacity mask.
+fn raster_length_in_a_scaled_group(own: bool, masked: bool, id: &str, key: &str, options: serde_json::Value) -> f64 {
+    let mut member = square_at_100();
+    if own {
+        member = with_effect(member, offset_10());
+    }
+    member = with_effect(member, effect(id, serde_json::json!({key: 10})));
+    if masked {
+        member = masked_at_100(member, true);
+    }
+    let mut params = serde_json::json!({"scaleH": 200, "scaleV": 200, "strokes": true});
+    params.as_object_mut().unwrap().extend(options.as_object().unwrap().clone());
+    let g = with_effect(Node::group(NodeId(10), vec![Arc::new(member)]), effect("distort.transform", params));
+    let art = evaluate_container(None, &g).unwrap();
+    let effects = &art.children().unwrap()[0].appearance.effects;
+    effects.iter().find(|e| e.id == id).unwrap().params[key].as_f64().unwrap()
+}
+
+/// A group's Transform effect with Scale Strokes & Effects on and no copies scales the raster effects
+/// of a member with an effect of its own once, as it scales those of a member without one: with
+/// Transform Objects on or off, and also a Rasterize effect, which does not follow the Transform.
 #[test]
-fn a_groups_transform_scales_the_feather_of_a_member_with_its_own_effect() {
+fn a_groups_transform_scales_the_raster_effects_of_a_member_with_its_own_effect() {
     for (own, masked) in [(false, false), (true, false), (true, true)] {
-        let mut member = square_at_100();
-        if own {
-            member = with_effect(member, offset_10());
+        for (id, key) in [("stylize.feather", "radius"), (crate::RASTERIZE, "addAround")] {
+            for objects in [true, false] {
+                let length = raster_length_in_a_scaled_group(own, masked, id, key, serde_json::json!({"objects": objects}));
+                assert!((length - 20.0).abs() < 1e-9, "own: {own}, masked: {masked}, {id}, objects: {objects}: {length}");
+            }
         }
-        member = with_effect(member, effect("stylize.feather", serde_json::json!({"radius": 10})));
-        if masked {
-            member = masked_at_100(member, true);
+    }
+}
+
+/// The user space of an SVG Filter on a member moves with it under a group's Transform effect that
+/// scales strokes or moves patterns, also when the member has an effect of its own: doubled about
+/// (150, 150) and moved by 300 pt, an origin at (100, 100) goes to (350, 50). With Transform Objects
+/// off it stays, and only Scale Strokes & Effects scales the filter.
+#[test]
+fn a_groups_transform_moves_the_svg_filter_of_a_member_with_its_own_effect() {
+    for (own, masked) in [(false, false), (true, false), (true, true)] {
+        for (options, scale, origin) in [
+            (serde_json::json!({"strokes": true}), 2.0, [350.0, 50.0]),
+            (serde_json::json!({"patterns": true}), 1.0, [350.0, 50.0]),
+            (serde_json::json!({"strokes": true, "objects": false}), 2.0, [100.0, 100.0]),
+        ] {
+            let mut member = square_at_100();
+            if own {
+                member = with_effect(member, offset_10());
+            }
+            member = with_effect(member, effect(crate::SVG_FILTER, serde_json::json!({"scale": 1.0, "origin": [100.0, 100.0]})));
+            if masked {
+                member = masked_at_100(member, true);
+            }
+            let mut params = serde_json::json!({"scaleH": 200, "scaleV": 200, "moveH": 300});
+            params.as_object_mut().unwrap().extend(options.as_object().unwrap().clone());
+            let g = with_effect(Node::group(NodeId(10), vec![Arc::new(member)]), effect("distort.transform", params));
+            let art = evaluate_container(None, &g).unwrap();
+            let effects = &art.children().unwrap()[0].appearance.effects;
+            let filter = &effects.iter().find(|e| e.id == crate::SVG_FILTER).unwrap().params;
+            let what = format!("own: {own}, masked: {masked}, {options}: {filter}");
+            assert!((filter["scale"].as_f64().unwrap() - scale).abs() < 1e-9, "{what}");
+            for (i, want) in origin.into_iter().enumerate() {
+                assert!((filter["origin"][i].as_f64().unwrap() - want).abs() < 1e-6, "{what}");
+            }
         }
-        let params = serde_json::json!({"scaleH": 200, "scaleV": 200, "objects": false, "strokes": true});
-        let g = with_effect(Node::group(NodeId(10), vec![Arc::new(member)]), effect("distort.transform", params));
-        let art = evaluate_container(None, &g).unwrap();
-        let effects = &art.children().unwrap()[0].appearance.effects;
-        let feather = effects.iter().find(|e| e.id == "stylize.feather").unwrap();
-        assert_eq!(feather.params["radius"].as_f64(), Some(20.0), "own: {own}, masked: {masked}");
+    }
+}
+
+/// With Random on, that Transform scales the raster effects of a member with an effect of its own by
+/// the same random share as those of a member without one.
+#[test]
+fn a_groups_random_transform_scales_the_raster_effects_of_a_member_with_its_own_effect() {
+    for (id, key) in [("stylize.feather", "radius"), (crate::RASTERIZE, "addAround")] {
+        let length = |own, masked| raster_length_in_a_scaled_group(own, masked, id, key, serde_json::json!({"random": true}));
+        let plain = length(false, false);
+        assert!(plain > 10.0 && plain < 20.0, "{id}: {plain}");
+        for masked in [false, true] {
+            let own = length(true, masked);
+            assert!((own - plain).abs() < 1e-9, "{id}, masked: {masked}: {own}, not {plain}");
+        }
     }
 }
 

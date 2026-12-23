@@ -2816,26 +2816,25 @@ pub(crate) fn own_effects_art(doc: Option<&Document>, n: &Node) -> Option<Node> 
     Some(art)
 }
 
-/// Scale the raster effects of each object under `n` that [`own_effects_art`] made (and of `n`
-/// with `own`), those of the copies in it included, by `k` through `scale`, as Scale Strokes &
-/// Effects scales a path's. The effects of the paths in it are left to [`transform_leaf`], and so
-/// are the objects whose ids are in `kept`, which kept their shape.
-fn scale_drawn_objects(n: &mut Node, own: bool, k: f64, scale: fn(&mut Effect, f64), kept: &HashSet<NodeId>) {
-    fn walk(n: &mut Node, inside: bool, k: f64, scale: fn(&mut Effect, f64), kept: &HashSet<NodeId>) {
+/// Run `f` on the appearance of each object with raster effects under `n` that [`own_effects_art`]
+/// made (and of `n` with `own`), and of the copies in it. The paths in it are left to
+/// [`transform_leaf`]. The objects whose ids are in `kept`, which kept their shape, are left out.
+fn each_drawn_object(n: &mut Node, own: bool, kept: &HashSet<NodeId>, f: &mut dyn FnMut(&mut vectorcraft_doc::Appearance)) {
+    fn walk(n: &mut Node, inside: bool, kept: &HashSet<NodeId>, f: &mut dyn FnMut(&mut vectorcraft_doc::Appearance)) {
         let inside = inside || n.extras().drawn_object;
         let (NodeKind::Group { children, .. } | NodeKind::Layer { children, .. }) = &mut n.kind else { return };
         for c in children.iter_mut() {
-            walk(Arc::make_mut(c), inside, k, scale, kept);
+            walk(Arc::make_mut(c), inside, kept, f);
         }
         if inside && !n.appearance.effects.is_empty() && !kept.contains(&n.id) {
-            n.appearance.scale_effects(k, scale);
+            f(&mut n.appearance);
         }
     }
     if own {
-        walk(n, false, k, scale, kept);
+        walk(n, false, kept, f);
     } else {
         for c in n.children_mut().into_iter().flatten() {
-            walk(Arc::make_mut(c), false, k, scale, kept);
+            walk(Arc::make_mut(c), false, kept, f);
         }
     }
 }
@@ -3973,14 +3972,22 @@ impl Step<'_> {
             }
             set_geometry(leaf, out, rule);
         });
-        // Scale Strokes & Effects scales the raster effects around a member's drawn paths as it
-        // scales those of a path; [`follow_art`] moves the ones that follow the effect.
+        // Without copies, the raster effects around a member's drawn paths change as [`transform_leaf`]
+        // changes those of a path: Scale Strokes & Effects scales them, and the user space of an SVG
+        // filter moves with the paths. [`follow_art`] moves the ones that follow the effect.
         if let Some((_, 0, options, map)) = transform
-            && options.strokes
-            && let Some(k) = vectorcraft_doc::Scaling::factor(map).filter(|k| k.is_finite() && *k > 0.0)
+            && options.reach_appearance()
         {
+            let k = vectorcraft_doc::Scaling::factor(map).filter(|k| options.strokes && k.is_finite() && *k > 0.0);
             let scale = if raster_map.is_some() { scale_unfollowed } else { crate::scale_effect };
-            scale_drawn_objects(art, own, k, scale, &kept_ids);
+            each_drawn_object(art, own, &kept_ids, &mut |appearance| {
+                if let Some(k) = k {
+                    appearance.scale_effects(k, scale);
+                }
+                if options.objects && appearance.has_svg_filter() {
+                    appearance.transform_svg_filters(map);
+                }
+            });
         }
         if boxes {
             rebase_leaves(art, &mut leaves.into_iter());
