@@ -608,6 +608,8 @@ fn import_text(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let style = super::super::create::new_type_style(s, &Value::Null, C)?;
     let system_layout = s.doc()?.doc.setup.system_layout;
+    let type_measured = vectorcraft_doc::TypeMeasured::default();
+    type_measured.set(super::super::fonts::generation());
     let layout = |t: &mut TextObject| {
         t.system_layout = system_layout;
         crate::cmd::typecmd::refresh_bounds(t);
@@ -619,13 +621,13 @@ fn import_text(s: &mut Session, p: &Value) -> Result<Value> {
     // Cells copied from a spreadsheet paste as a table of type over gridlines.
     if let Some(rows) = table.then(|| super::table::parse(text)).flatten() {
         let n = super::table::table(&rows, &style, layout);
-        let count = s.load_clipboard(Clipboard { nodes: vec![n], ..Default::default() }, p)?;
+        let count = s.load_clipboard(Clipboard { nodes: vec![n], type_measured, ..Default::default() }, p)?;
         return Ok(json!({ "count": count, "rows": rows.len(), "columns": rows.first().map_or(0, Vec::len) }));
     }
     let mut t = TextObject::point(Point::ZERO, text, style);
     layout(&mut t);
     let n = Node::new(NodeId(1), NodeKind::Text(Box::new(t)));
-    let count = s.load_clipboard(Clipboard { nodes: vec![n], ..Default::default() }, p)?;
+    let count = s.load_clipboard(Clipboard { nodes: vec![n], type_measured, ..Default::default() }, p)?;
     Ok(json!({ "count": count }))
 }
 
@@ -667,7 +669,9 @@ fn import_cad(s: &mut Session, p: &Value) -> Result<Value> {
 /// Replace the clipboard with the objects of the picture `bytes`, read as the file `name` is
 /// opened (command `cmd`).
 fn import_picture(s: &mut Session, p: &Value, cmd: &str, name: &str, bytes: &[u8]) -> Result<Value> {
+    let fonts = super::super::fonts::generation();
     let loaded = fileio::load(name, bytes).map_err(|e| bad(cmd, e.to_string()))?;
+    loaded.doc.type_measured.set(fonts);
     import_loaded(s, p, cmd, loaded)
 }
 
@@ -700,11 +704,15 @@ fn import_pdf(s: &mut Session, p: &Value) -> Result<Value> {
         Some(v) => v.as_bool().ok_or_else(|| bad(C, "editingData must be true or false"))?,
     };
     let opts = fileio::LoadOptions { password: str_param(p, "password").map(str::to_string), ..Default::default() };
+    let fonts = super::super::fonts::generation();
     // A copied .ai file pastes every object of its editing data, as document.open reads the file.
     // When document.open would not use that copy, the file pastes its page, as a PDF does.
     if editing {
         match vectorcraft_doc::cancel::quiet(|| fileio::load_with("Clipboard.ai", &bytes, &opts)) {
-            Ok(loaded) if loaded.editing_data || loaded.restored => return import_loaded(s, p, C, loaded),
+            Ok(loaded) if loaded.editing_data || loaded.restored => {
+                loaded.doc.type_measured.set(fonts);
+                return import_loaded(s, p, C, loaded);
+            }
             Err(EngineError::Cancelled) => return Err(EngineError::Cancelled),
             _ => {}
         }
@@ -718,10 +726,12 @@ fn import_pdf(s: &mut Session, p: &Value) -> Result<Value> {
         // editing data, as document.open reads it.
         Err(e) if fileio::is_placeholder(&e) => {
             let loaded = fileio::load_with("Clipboard.ai", &bytes, &opts).map_err(import_error)?;
+            loaded.doc.type_measured.set(fonts);
             return import_loaded(s, p, C, loaded);
         }
         read => read.map_err(import_error)?,
     };
+    doc.type_measured.set(fonts);
     doc.drop_edit_modes();
     let clip = Clipboard::from_document(&doc);
     if clip.is_empty() {
