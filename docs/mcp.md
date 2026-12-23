@@ -12012,8 +12012,9 @@ layers. The command returns `counts` of transparent objects, all affected object
 complex regions (areas the raster/vector balance rasterizes whole), all rasterized areas and flat-colour regions, plus
 `regions` with bounds for the requested `highlight`. Regions for objects in the live document also include an
 `id`. Generated Repeat copies include bounds alone. For `transparentObjects` and `allAffected`, a clipping layer that
-flattens with the paint of its clipping path is one object, with the `id` of the layer. The other highlights list the
-stroked, type and patterned objects in it with their own ids. `overprints: "discard"` or `"simulate"` flatten without preserving overprints.
+flattens with the paint of its clipping path is one object, with the `id` of the layer. `outlinedStrokes`,
+`outlinedText` and `expandedPatterns` list the stroked, type and patterned objects in it with their own ids.
+`rasterizedRegions` and `allRasterized` list areas, with their bounds alone. `overprints: "discard"` or `"simulate"` flatten without preserving overprints.
 `trimInnerStrokeLobes` overrides the General preference for this preview. The result includes `warning` if an outline
 was too complex to trim and kept its inner stroke lobes.
 

@@ -3195,7 +3195,7 @@ pub(super) fn group_clip_layers(d: &mut Document, roots: Vec<NodeId>, layers: &[
     let mut groups = vec![];
     for &id in layers {
         let Some(mut layer) = d.node(id).cloned() else { continue };
-        let unflattened = take_unflattened(d, &mut layer);
+        let unflattened = take_unflattened(d, &mut layer, false);
         let (guides, art): (Vec<_>, Vec<_>) =
             layer.children_mut().map(std::mem::take).unwrap_or_default().into_iter().partition(|c| c.is_ruler_guide());
         let clip_group = |id: NodeId, members: Vec<Arc<Node>>| {
@@ -3257,12 +3257,25 @@ fn is_live_group(n: &Node) -> bool {
         || vectorcraft_tools::builder::is_live_paint(n)
 }
 
+/// Whether `n`, a member of what [`take_unflattened`] takes, clips or shows a sublayer or group that
+/// does. A hidden object draws nothing, so what it holds does not count.
+fn shows_clip(n: &Node) -> bool {
+    n.visible && (n.clips() || (n.is_container() && n.children().into_iter().flatten().any(|c| shows_clip(c))))
+}
+
 /// Take the hidden objects and the paths made into guides, which would leave no flat art, out of
 /// `layer`, a layer or group of `d`, and out of its visible sublayers and groups → them, those of a
 /// sublayer or group in a copy of it. Live objects ([`is_live_group`]) keep all their parts. What
 /// clips the objects taken comes first: the unpainted outline of the clipping path of a clipping
 /// layer or clip group. Clipping paths and ruler guides stay.
-fn take_unflattened(d: &mut Document, layer: &mut Node) -> Vec<Arc<Node>> {
+///
+/// Where fills or strokes of a sublayer or group paint its members, or those of one around it do
+/// (`painted` for the members of `layer`), the members whose clipping paths show ([`shows_clip`]) go
+/// in copies of their own, without these fills and strokes, which would paint the outlines of the
+/// clipping paths with nothing else shown. Each run of members in paint order has one copy, with the
+/// opacity, blend mode, mask and effects of the sublayer or group.
+fn take_unflattened(d: &mut Document, layer: &mut Node, painted: bool) -> Vec<Arc<Node>> {
+    let painted = painted && !layer.clips();
     let clip = layer.children().filter(|_| layer.clips()).and_then(|c| c.first().cloned());
     let (mut kept, mut unflattened) = (vec![], vec![]);
     for mut c in layer.children_mut().map(std::mem::take).unwrap_or_default() {
@@ -3272,22 +3285,32 @@ fn take_unflattened(d: &mut Document, layer: &mut Node) -> Vec<Arc<Node>> {
         }
         if c.visible && (c.is_layer() || (matches!(c.kind, NodeKind::Group { .. }) && !is_live_group(&c))) {
             let inner = Arc::make_mut(&mut c);
-            let members = take_unflattened(d, inner);
+            // Its gradients keep the place they have on all of its art.
+            let look = effects::pinned_container_appearance(d, inner).map_or_else(|| inner.appearance.clone(), Into::into);
+            let painted = painted || look.items.iter().any(effects::paints);
+            let members = take_unflattened(d, inner, painted);
             if !members.is_empty() {
                 let shown = inner.children_mut().map(std::mem::take).unwrap_or_default();
-                let mut copy = d.reid(inner);
-                for (n, children) in [(&mut copy, members), (inner, shown)] {
-                    if let Some(c) = n.children_mut() {
-                        *c = children;
+                let runs: Vec<Vec<Arc<Node>>> = if painted && !inner.clips() {
+                    members.chunk_by(|a, b| shows_clip(a) == shows_clip(b)).map(<[_]>::to_vec).collect()
+                } else {
+                    vec![members]
+                };
+                for members in runs {
+                    let mut copy = d.reid(inner);
+                    if let Some(children) = copy.children_mut() {
+                        *children = members;
                     }
+                    copy.appearance = look.clone();
+                    if shows_clip(&copy) {
+                        copy.appearance.items.clear();
+                        copy.appearance.contents_index = None;
+                    }
+                    unflattened.push(Arc::new(copy));
                 }
-                // The container's own fills and strokes would paint the outline of a clipping path in it.
-                let mut clips = false;
-                copy.walk(&mut |n| clips |= n.clips());
-                if clips {
-                    copy.appearance.items.clear();
+                if let Some(children) = inner.children_mut() {
+                    *children = shown;
                 }
-                unflattened.push(Arc::new(copy));
             }
         }
         kept.push(c);
