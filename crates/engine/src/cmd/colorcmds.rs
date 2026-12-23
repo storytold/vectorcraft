@@ -296,23 +296,27 @@ struct InkImages<'a> {
 }
 
 impl InkImages<'_> {
-    /// The CMYK copy of `blob`, `None` when it stays as it is.
-    fn convert(self, blob: &ImageBlob, use_embedded_profile: bool) -> Option<ImageBlob> {
-        let new = blob.map_colors(use_embedded_profile, self.pixel);
-        let stays = match &new {
+    /// The CMYK copy of `blob`, `Ok(None)` when it prints no black already and `Err` when it stays
+    /// as it is because it can't be stored without black.
+    fn convert(self, blob: &ImageBlob, use_embedded_profile: bool) -> std::result::Result<Option<ImageBlob>, ()> {
+        match blob.map_colors(use_embedded_profile, self.pixel) {
+            Some(new) if new.is_cmyk() => Ok(Some(new)),
             // Transparent pixels made it an RGB copy.
-            Some(new) => !new.is_cmyk(),
-            // No copy: the image prints no black already, or it can't be read or written.
-            None => match extra_samples_tiff_inks(&blob.bytes) {
-                Ok(Some((inks, alpha))) => inks.data.as_chunks::<4>().0.iter().zip(alpha).any(|(px, a)| px[3] > 0 && a > 0),
-                Ok(None) => blob.cmyk().is_none_or(|inks| inks.data.as_chunks::<4>().0.iter().any(|px| px[3] > 0)),
-                Err(_) => true,
-            },
-        };
-        if stays {
-            self.keep();
+            Some(_) => Err(()),
+            None if blob.has_black() == Some(false) => Ok(None),
+            None => Self::without_faint_black(blob).map(Some).ok_or(()),
         }
-        new.filter(|_| !stays)
+    }
+
+    /// The copy of an opaque 16-bit CMYK image whose black is too faint for 8-bit inks, which have
+    /// none of it. `None` for other images.
+    fn without_faint_black(blob: &ImageBlob) -> Option<ImageBlob> {
+        let inks = match extra_samples_tiff_inks(&blob.bytes).ok()? {
+            Some((inks, alpha)) => alpha.iter().all(|&a| a == 255).then_some(inks),
+            None => blob.cmyk(),
+        }?;
+        let black = inks.data.as_chunks::<4>().0.iter().any(|px| px[3] > 0);
+        if black { None } else { ImageBlob::cmyk_tiff_with_icc(&inks, blob.cmyk_icc_profile().as_deref()) }
     }
 
     /// Count an image that stays as it is.
@@ -376,8 +380,8 @@ pub(crate) struct Recolor<'a> {
     /// Stores embedded images only as CMYK images, mapped in place of `f`.
     ink_images: Option<InkImages<'a>>,
     /// Image key, embedded-profile policy and whether a color mask hides pixels → the key of its
-    /// recolored copy (`None`: unchanged).
-    images: HashMap<(String, bool, bool), Option<String>>,
+    /// recolored copy (`None`: unchanged), and whether `ink_images` counts it as kept.
+    images: HashMap<(String, bool, bool), (Option<String>, bool)>,
     /// Pattern name → the name of its recoloured copy (`None`: unchanged, or being recoloured).
     patterns: HashMap<String, Option<String>>,
     new_images: Vec<(String, ImageBlob)>,
@@ -534,20 +538,24 @@ impl<'a> Recolor<'a> {
     fn image(&mut self, d: &Document, key: &str, embedded_profile: bool, masked: bool) -> Option<String> {
         let use_embedded_profile = embedded_profile && self.remake.is_none() && !self.gray_images;
         let cache_key = (key.to_owned(), use_embedded_profile, masked);
-        if let Some(done) = self.images.get(&cache_key) {
+        if let Some((done, stays)) = self.images.get(&cache_key) {
+            if *stays && let Some(images) = self.ink_images {
+                images.keep();
+            }
             return done.clone();
         }
         let f = self.f;
         let blob = d.images.get(key)?;
+        let mut stays = false;
         let new = if let Some(remake) = self.remake {
             remake(blob)
         } else if let Some(images) = self.ink_images {
-            if masked {
+            let new = if masked { Err(()) } else { images.convert(blob, use_embedded_profile) };
+            stays = new.is_err();
+            if stays {
                 images.keep();
-                None
-            } else {
-                images.convert(blob, use_embedded_profile)
             }
+            new.unwrap_or_default()
         } else if self.gray_images {
             // The pass makes grays, so it takes each pixel as the gray of the display color it is.
             blob.map_gray(|rgb| f(Color::from_display_rgb_in(rgb.map(|v| f32::from(v) / 255.0), Model::Gray)).to_rgba8(1.0)[0])
@@ -562,7 +570,7 @@ impl<'a> Recolor<'a> {
             self.new_images.push((k.clone(), blob));
             k
         });
-        self.images.insert(cache_key, new.clone());
+        self.images.insert(cache_key, (new.clone(), stays));
         new
     }
 

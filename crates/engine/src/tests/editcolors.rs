@@ -968,6 +968,41 @@ fn convert_to_cmy_lists_each_warning() {
     assert_eq!(r["warning"], format!("{}. {}", objects.as_str().unwrap(), images.as_str().unwrap()));
 }
 
+/// Convert to CMY takes out black too faint for 8-bit inks from a 16-bit CMYK image, and leaves one
+/// without black as it is.
+#[test]
+fn convert_to_cmy_takes_faint_black_out_of_a_16_bit_image() {
+    let cmyk16 = |black: u16| {
+        let mut file = std::io::Cursor::new(Vec::new());
+        let px = [25700, 0, 5140, black, 0, 0, 0, 0];
+        tiff::encoder::TiffEncoder::new(&mut file).unwrap().write_image::<tiff::encoder::colortype::CMYK16>(2, 1, &px).unwrap();
+        vectorcraft_doc::ImageBlob::new("image/tiff", file.into_inner())
+    };
+    for (black, changed) in [(100, 1), (0, 0)] {
+        let blob = cmyk16(black);
+        assert_eq!(blob.has_black(), Some(black > 0));
+        let mut s = session();
+        let id = place_blob(&mut s, blob);
+        let r = s.execute("edit.colors.toCMY", &json!({})).unwrap();
+        assert_eq!(r["changed"], changed, "{black}: {r}");
+        assert!(r.get("warning").is_none(), "{black}: {r}");
+        let d = &s.doc().unwrap().doc;
+        let NodeKind::Image(im) = &d.node(id).unwrap().kind else { panic!("an image") };
+        assert_eq!(d.images[&im.key].has_black(), Some(false));
+        assert_eq!(inks_of(&s, id).unwrap(), [100, 0, 20, 0, 0, 0, 0, 0]);
+    }
+}
+
+/// The warning counts every image that stayed, also two that share their pixels.
+#[test]
+fn convert_to_cmy_counts_each_image_it_leaves() {
+    let mut s = session();
+    let a = image_node(&mut s);
+    let b = image_node(&mut s);
+    let r = s.execute("edit.colors.toCMY", &json!({"ids": [a.0, b.0]})).unwrap();
+    assert!(r["warning"].as_str().is_some_and(|w| w.starts_with("2 images that can't be stored as CMYK")), "{r}");
+}
+
 /// A color mask that hides pixels of an opaque image keeps hiding them: Convert to CMY leaves the
 /// image as it is and says so, and a pass that gives CMYK colors stores it as an RGB image. With a
 /// mask that hides nothing the image becomes a CMYK image.
