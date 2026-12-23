@@ -666,6 +666,9 @@ impl Scratch {
         {
             let previous_failed_bakes = failed_bakes.map(|failures| std::mem::replace(&mut self.failed_bakes, failures));
             let (ancestor_opacity, parent_knockout) = (self.ancestor_opacity, self.parent_knockout);
+            // A clip container with nothing visible in it does not need its region, unless it is in a
+            // clipping path itself.
+            let region_used = clipping || ch.iter().any(|c| c.visible);
             let children = ch
                 .iter()
                 .enumerate()
@@ -693,8 +696,14 @@ impl Scratch {
                         // The clipping path stays intact.
                         (**c).clone()
                     } else if clips && i == 0 && !c.visible && vectorcraft_doc::live::subtree_has_live(c) {
-                        // A hidden clipping path supplies only the geometry it clips by.
-                        match clip_outline_path(c, &mut self.symbol_nodes_left) {
+                        // A hidden clipping path supplies only the geometry it clips by. Unused, it is an
+                        // empty path, so nothing evaluates it later either.
+                        let outline = if region_used {
+                            clip_outline_path(c, &mut self.symbol_nodes_left)
+                        } else {
+                            Ok(Some(Arc::new(Node::path(c.id, PathData::default(), Appearance::default()))))
+                        };
+                        match outline {
                             Ok(Some(path)) => {
                                 let mut path = Arc::unwrap_or_clone(path);
                                 path.visible = false;
@@ -714,8 +723,7 @@ impl Scratch {
                     self.clipping = clipping;
                     (self.ancestor_opacity, self.parent_knockout) = (ancestor_opacity, parent_knockout);
                     // Report against the outermost clip container before visiting its other children.
-                    // One with nothing visible in it does not need its region.
-                    if !self.clipping && std::mem::take(&mut self.clip_refused) && ch.iter().any(|c| c.visible) {
+                    if !self.clipping && std::mem::take(&mut self.clip_refused) {
                         self.live_refused |= self.report(n, output, EngineError::Other(TOO_MANY_LIVE_OBJECTS.into()));
                     }
                     Arc::new(child)
@@ -3206,10 +3214,15 @@ mod tests {
         // Without visible art in the group, the region is not needed.
         let mut empty = group.clone();
         Arc::make_mut(&mut empty.children_mut().unwrap()[1]).visible = false;
-        sc.symbol_nodes_left = 1;
-        sc.live_refused = false;
-        sc.plain(&empty);
-        assert!(!sc.live_refused && sc.outline_error.is_none(), "a clip group that shows nothing is not refused");
+        for left in [1, MAX_SYMBOL_NODES] {
+            sc.symbol_nodes_left = left;
+            sc.live_refused = false;
+            let plain = sc.plain(&empty);
+            assert!(!sc.live_refused && sc.outline_error.is_none(), "a clip group that shows nothing is not refused");
+            assert_eq!(sc.symbol_nodes_left, left, "a clip group that shows nothing leaves the budget to the art after it");
+            let unused = &plain.children().unwrap()[0];
+            assert!(!unused.visible && unused.path_data().is_some_and(|p| p.subpaths.is_empty()), "nothing evaluates it later");
+        }
 
         // A hidden member of an ordinary group that clips gives no region.
         let clip = group.children().unwrap()[0].clone();

@@ -906,11 +906,12 @@ fn clipped_by_ancestors(
 
 /// [`clipped_by_ancestors`] for each of `roots`, whose plain art is `plain`. The clipping paths
 /// around art at 0% opacity that knocks nothing out are evaluated last, so they take nothing from
-/// the budget that the others need.
+/// the budget that the others need. Art that shows nothing needs no region and stays as it is.
 fn clipped_roots(src: &Document, roots: &[NodeId], plain: &[Node], outlines: &mut ClipOutlines, left: &mut u64) -> (Vec<Node>, Vec<bool>) {
     let mut order: Vec<_> = plain.iter().zip(roots).enumerate().collect();
     order.sort_by_cached_key(|(_, (_, id))| fully_transparent(src, **id));
-    let mut clipped: Vec<_> = order.into_iter().map(|(i, (n, id))| (i, clipped_by_ancestors(src, *id, n, None, outlines, left))).collect();
+    let mut clip = |n: &Node, id| if reach(n).is_some() { clipped_by_ancestors(src, id, n, None, outlines, left) } else { (n.clone(), false) };
+    let mut clipped: Vec<_> = order.into_iter().map(|(i, (n, id))| (i, clip(n, *id))).collect();
     clipped.sort_by_key(|(i, _)| *i);
     clipped.into_iter().map(|(_, clipped)| clipped).unzip()
 }
@@ -5049,6 +5050,11 @@ mod tests {
         assert_eq!(refused, [true, false], "the budget for one clipping path goes to the painted art");
         assert_eq!(all[1], clipped);
         assert_eq!(all[0], plain[0], "the results keep the order of the roots");
+
+        let hidden = Node { visible: false, ..plain[1].clone() };
+        let mut left = one;
+        let (_, refused) = clipped_roots(&d, &roots[1..], &[hidden], &mut ClipOutlines::new(), &mut left);
+        assert_eq!((refused, left), (vec![false], one), "a hidden object needs no region");
     }
 
     #[test]
