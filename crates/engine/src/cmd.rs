@@ -88,7 +88,7 @@ mod path;
 pub use path::can_join_selection;
 pub(crate) use path::forget_lost_points;
 pub(crate) mod pathops;
-mod patterncmds;
+pub(crate) mod patterncmds;
 pub mod patternlib;
 pub mod pdfcmds;
 pub mod perspgrid;

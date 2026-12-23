@@ -429,8 +429,9 @@ pub(crate) struct Settled {
 
 /// Settles `doc` after `edit`: Global Edit passes it on to the other members, checking each outline
 /// with `check_outline`, and what follows other art follows it ([`refresh_after_edit`]). Refuses a
-/// result too deep or off the canvas. For [`Session::edit`], and for `document.patch` beneath an
-/// interaction, which edits the interaction's documents itself.
+/// result too deep or off the canvas, or a pattern being edited whose tile art comes to paint the
+/// pattern itself. For [`Session::edit`], and for `document.patch` beneath an interaction, which
+/// edits the interaction's documents itself.
 pub(crate) fn settle(
     doc: &mut Arc<Document>,
     selection: &mut Selection,
@@ -462,6 +463,7 @@ pub(crate) fn settle(
         // Deeper trees overflow the stack of what walks them.
         return Err(EngineError::Other(TOO_DEEP.into()));
     }
+    cmd::patterncmds::check_edited_tile(before, doc)?;
     spread.created_meshes = select_created_meshes(before, doc, selection, mesh_effect);
     if !doc_sane(doc, selection)
         || !objects_in_range(doc, &spread.edited)

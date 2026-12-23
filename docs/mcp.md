@@ -11279,6 +11279,13 @@ In pattern editing mode the tile edge (`pattern.options {showTileEdge}`) and the
 `patternTileEdgeColor`. There `object.exitIsolation` (the Exit Isolation Mode item of the canvas context menu and of the
 Layers panel menu) saves the tile art into the pattern and leaves the mode, as `object.pattern.done` does.
 
+An edit that would make the tile art paint the pattern being edited is refused with "a pattern can't paint its own
+tile" and changes nothing: `paint.setFill {swatch}` with the pattern's own swatch, for example, or art that uses the
+pattern through another pattern, a symbol (an inline graphic in type or a graphic on a 3D object included), a graph
+design or a brush. New art in the tile is refused the same way while the fill or stroke for new art is the pattern; pick
+another paint first. Art outside the tile can take the pattern. A tile that already paints its own pattern when it is
+opened can still be edited, so the paint can be taken out.
+
 `object.pattern.make {name?}`, `object.pattern.saveCopy {name?}` and `pattern.options {newName?}` trim the white space
 around the name they are given. The first two number a name that a pattern, a swatch or a color group has ("Dots 2"),
 and `pattern.options` refuses a name that another pattern, a swatch or a color group has. It takes a name that only the
