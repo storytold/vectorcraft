@@ -425,7 +425,7 @@ impl<'p> Builder<'p> {
                 }
             }
             FrameKind::Group { opacity, blend, mask, isolate, knockout } => {
-                let children = f.children;
+                let mut children = f.children;
                 // A constant alpha mask is opacity (of a group that isn't isolated).
                 let (opacity, mask) = match mask.as_deref() {
                     Some(MaskSpec::Opacity(a)) => (opacity * a, None),
@@ -436,6 +436,9 @@ impl<'p> Builder<'p> {
                 // objects.
                 let isolate = isolate && (Node::children_blend(&children, &mut |c| c.blends_through()) || children_overprint(&children));
                 let knockout = knockout && children.len() > 1;
+                if knockout {
+                    children.iter_mut().for_each(|c| lift_opacity(Arc::make_mut(c)));
+                }
                 let plain = opacity >= 0.999 && blend == BlendMode::Normal && mask.is_none() && !isolate && !knockout;
                 if children.is_empty() {
                     None
@@ -1794,6 +1797,34 @@ fn visual_glyph_text(text: String) -> String {
     let Some((order, _)) = vectorcraft_text::logical_order(&text) else { return text };
     let chars: Vec<char> = text.chars().collect();
     order.iter().filter_map(|&i| chars.get(i)).collect()
+}
+
+/// Moves the opacity that all the fills and strokes of `n`, or all the art in a clip group, share to
+/// the object. An element of a PDF knockout group knocks out all of the area it paints, whatever its
+/// constant alpha (ISO 32000-1, 11.6.4.4; the reader does not report `/AIS`). An object's opacity does
+/// not lessen what it knocks out, and that of its fills, strokes and contents does. Different opacities
+/// stay where they are.
+fn lift_opacity(n: &mut Node) {
+    fn shared(mut opacities: impl Iterator<Item = f32>) -> Option<f32> {
+        let first = opacities.next().filter(|o| *o < 1.0)?;
+        opacities.all(|o| o == first).then_some(first)
+    }
+    if let NodeKind::Group { children, clip: true } = &mut n.kind {
+        let Some((_, art)) = children.split_first_mut() else { return };
+        art.iter_mut().for_each(|c| lift_opacity(Arc::make_mut(c)));
+        if let Some(opacity) = shared(art.iter().map(|c| c.opacity)) {
+            art.iter_mut().for_each(|c| Arc::make_mut(c).opacity = 1.0);
+            n.opacity *= opacity;
+        }
+    } else if let Some(opacity) = shared(n.appearance.items.iter().map(AppearanceItem::opacity)) {
+        for item in &mut n.appearance.items {
+            match item {
+                AppearanceItem::Fill(f) => f.opacity = 1.0,
+                AppearanceItem::Stroke(st) => st.opacity = 1.0,
+            }
+        }
+        n.opacity *= opacity;
+    }
 }
 
 /// Whether a visible fill or stroke among `children` overprints, characters' and colorized
