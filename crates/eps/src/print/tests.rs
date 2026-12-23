@@ -1395,3 +1395,43 @@ fn brush_art_on_an_in_rip_page_is_converted_from_the_paint_the_stroke_was_given(
     let ps = text(&print(&[page(&d, None)], &[0], &job).unwrap());
     assert!(ps.contains("\n1 0 0 0 k\n") && !ps.contains("0 1 0 0 k"), "{ps}");
 }
+
+#[test]
+fn an_overprinting_brushed_stroke_on_an_in_rip_page_overprints_with_its_art() {
+    let brushed = |color: Color| {
+        let mut d = over(Some(Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0))), &[]);
+        let brush = vectorcraft_brush::find(&d, "3 pt. Round").unwrap();
+        let mut look = Appearance::basic(Paint::None, Paint::solid(color), 1.0);
+        let stroke = look.stroke_mut().unwrap();
+        stroke.brush = Some(brush.name.clone());
+        stroke.overprint = true;
+        vectorcraft_brush::store(&mut d, &[brush]);
+        let line = Node::path(d.alloc_id(), shapes::line((20.0, 50.0).into(), (180.0, 50.0).into()), look);
+        d.insert(d.default_layer(), usize::MAX, line).unwrap();
+        text(&in_rip(&d, serde_json::json!({}), Level::Three))
+    };
+    let ps = brushed(Color::cmyk(0.0, 0.0, 0.0, 1.0));
+    assert!(ps.contains("true op\nVCdn0 setcolorspace 1 setcolor\n") && !ps.contains("\n0 0 0 1 k\n"), "{ps}");
+    // White art knocks out with Discard White Overprint, on by default.
+    let ps = brushed(Color::cmyk(0.0, 0.0, 0.0, 0.0));
+    assert!(ps.contains("\n0 0 0 0 k\n") && !ps.contains("true op"), "{ps}");
+}
+
+#[test]
+fn white_art_in_an_overprinting_pattern_on_an_in_rip_page_knocks_out_with_discard_white_overprint() {
+    let square = |size: f64, color: Color| {
+        let look = Appearance::basic(Paint::solid(color), Paint::None, 0.0);
+        std::sync::Arc::new(Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, size, size)), look))
+    };
+    let tile = vec![square(10.0, Color::cmyk(0.0, 1.0, 0.0, 0.0)), square(4.0, Color::cmyk(0.0, 0.0, 0.0, 0.0))];
+    let mut d = over_cyan(Paint::Pattern { pattern: "Dots".into(), xf: Affine::IDENTITY });
+    d.patterns.push(vectorcraft_doc::PatternDef::new("Dots", tile));
+    let magenta = "VCdn0 setcolorspace 1 setcolor\n";
+    let ps = text(&in_rip(&d, serde_json::json!({}), Level::Three));
+    assert!(ps.contains(magenta) && ps.contains("false op\n0 0 0 0 k\n"), "{ps}");
+    // Overprinting is on again for the next tile.
+    assert!(ps.contains(&format!("true op\n{magenta}")), "{ps}");
+    d.setup.discard_white_overprint = false;
+    let ps = text(&in_rip(&d, serde_json::json!({}), Level::Three));
+    assert!(overprinted(&ps).contains(magenta) && !ps.contains("\n0 0 0 0 k\n"), "{ps}");
+}

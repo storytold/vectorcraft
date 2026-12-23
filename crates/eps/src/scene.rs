@@ -350,6 +350,9 @@ pub(crate) struct Scene<'a> {
     keep_below: bool,
     /// Overprinting is on in the page's graphics state ([`Self::overprint_on`]).
     overprinting: bool,
+    /// The art being drawn is the brush art of a stroke that overprints, on a page that the output
+    /// device separates: every paint in it overprints ([`Self::brush_art`]).
+    brush_overprints: bool,
     /// The print job's fonts: type in a solid fill is shown through them (`None`: drawn as
     /// outlines).
     fonts: Option<&'a RefCell<FontJob>>,
@@ -395,6 +398,7 @@ impl<'a> Scene<'a> {
             in_rip: false,
             keep_below: false,
             overprinting: false,
+            brush_overprints: false,
             fonts: None,
             used: UsedGlyphs::new(),
             used_order: vec![],
@@ -582,9 +586,18 @@ impl<'a> Scene<'a> {
 
     /// Draw with `draw` in solid paint `p`: once in its color, or, for a process color overprinting
     /// on a page that the output device separates, once in each color space of the inks it puts
-    /// down ([`Self::overprint_passes`]), not at all when it puts none down.
+    /// down ([`Self::overprint_passes`]), not at all when it puts none down. White that Discard
+    /// White Overprint knocks out does so in the tiles of an overprinting pattern too.
     fn draw_solid(&mut self, p: &Paint, draw: impl Fn(&mut Self)) {
         let Paint::Solid { color, swatch, tint } = p else { return };
+        if self.in_rip && self.overprinting && !self.overprints(true, p) {
+            let ink = self.solid(color, swatch.as_deref(), *tint);
+            self.knocked_out(|s| {
+                s.set_ink(ink);
+                draw(s);
+            });
+            return;
+        }
         if let Some(passes) = (self.in_rip && self.overprinting).then(|| self.overprint_passes(p)).flatten() {
             for InkPass { space, values, .. } in passes {
                 let n = values.len();
@@ -617,14 +630,23 @@ impl<'a> Scene<'a> {
         }
     }
 
-    /// Whether a fill or stroke of `paint` marked to overprint (`overprint`) does: not when it is
-    /// paper white with Discard White Overprint in Output (Document Setup); a spot white still
-    /// overprints ([`Self::spot_ink`]). On a plate the colors are already the plate's coverage, and
-    /// the plate's document has already turned overprinting off for each white the setting knocks
-    /// out, so white is not checked there.
+    /// Draw with `draw` while overprinting, which is on, is off.
+    fn knocked_out(&mut self, draw: impl FnOnce(&mut Self)) {
+        self.overprint_off(true);
+        draw(self);
+        self.line("true op");
+        self.overprinting = true;
+    }
+
+    /// Whether a fill or stroke of `paint` marked to overprint (`overprint`), or in the brush art of
+    /// a stroke that is ([`Self::brush_overprints`]), does: not when it is paper white with Discard
+    /// White Overprint in Output (Document Setup); a spot white still overprints
+    /// ([`Self::spot_ink`]). On a plate the colors are already the plate's coverage, and the plate's
+    /// document has already turned overprinting off for each white the setting knocks out, so white
+    /// is not checked there.
     fn overprints(&self, overprint: bool, paint: &Paint) -> bool {
         let discarded = !self.plate && self.doc.setup.discard_white_overprint && vectorcraft_doc::overprint::is_white(paint) && !self.spot_ink(paint);
-        overprint && !discarded
+        (overprint || self.brush_overprints) && !discarded
     }
 
     /// Whether `paint` is a tint above 0% of a spot swatch with a solid color, which the page writes
@@ -719,11 +741,15 @@ impl<'a> Scene<'a> {
                         let discarded = !self.plate
                             && vectorcraft_doc::overprint::is_white(p)
                             && vectorcraft_doc::overprint::DiscardWhite::of(self.doc).discards(p);
-                        let on = self.overprint_on(n.colorize_overprints() && !discarded);
-                        // Inside an overprinting pattern fill the image overprints with its tiles.
-                        let overprinting = self.overprinting;
-                        self.colorized_image(im, blob, p, overprinting, n.colorize_opaque());
-                        self.overprint_off(on);
+                        if self.in_rip && self.overprinting && discarded {
+                            self.knocked_out(|s| s.colorized_image(im, blob, p, false, n.colorize_opaque()));
+                        } else {
+                            let on = self.overprint_on((n.colorize_overprints() || self.brush_overprints) && !discarded);
+                            // Inside an overprinting pattern fill the image overprints with its tiles.
+                            let overprinting = self.overprinting;
+                            self.colorized_image(im, blob, p, overprinting, n.colorize_opaque());
+                            self.overprint_off(on);
+                        }
                     }
                     _ => self.image(&im.key, blob, im.width, im.height, im.xf),
                 }
@@ -1135,7 +1161,7 @@ impl<'a> Scene<'a> {
         let mut budget = vectorcraft_brush::BrushSymbolBudget::new(&mut used, vectorcraft_doc::MAX_SYMBOL_NODES);
         budget.depth_limit = (MAX_NEST - self.nest - 1) as usize;
         // On a page that the output device separates, brush colors separate as the art's do, once,
-        // from the paint the stroke was given.
+        // from the paint the stroke was given, and all of an overprinting stroke's art overprints.
         let convert = doc.brush_plate.as_ref().filter(|_| self.in_rip);
         let given = convert.and(st.plate_source.as_deref()).map(|p| StrokeLayer { paint: p.clone(), ..st.clone() });
         let source = given.as_ref().unwrap_or(st);
@@ -1145,12 +1171,14 @@ impl<'a> Scene<'a> {
         }
         self.note_item(st.opacity, st.blend);
         self.nest += 1;
+        let overprints = std::mem::replace(&mut self.brush_overprints, self.in_rip && st.overprint);
         for mut piece in art {
             if let Some(convert) = convert {
                 convert.convert(&mut piece);
             }
             self.node(&piece, false);
         }
+        self.brush_overprints = overprints;
         self.nest -= 1;
         true
     }
