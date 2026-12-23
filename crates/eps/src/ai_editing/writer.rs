@@ -823,6 +823,13 @@ impl<'a> Writer<'a> {
         }
     }
 
+    /// Member `c` of a group, a piece of an opaque mesh-warped image ([`opaque_warp_pieces`])
+    /// reaching [`PIECE_REACH`] past its triangle.
+    fn member(&mut self, c: &Node, opaque_piece: bool) {
+        let wide = if opaque_piece { vectorcraft_effects::widened_warp_piece(c, PIECE_REACH) } else { None };
+        self.node(wide.as_ref().unwrap_or(c));
+    }
+
     /// One object: its state before it, its transparency, and its name and opacity mask after it.
     fn node(&mut self, n: &Node) {
         let tag = self.series_tag.take();
@@ -881,9 +888,10 @@ impl<'a> Writer<'a> {
             NodeKind::Group { children, clip: false } => {
                 if self.open_group("u") {
                     self.in_graph |= graph.is_some();
+                    let opaque_pieces = opaque_warp_pieces(self.doc, n);
                     for c in children {
                         self.series_tag = graph.as_ref().and_then(|g| g.tags.get(&c.id).cloned());
-                        self.node(c);
+                        self.member(c, opaque_pieces);
                     }
                     self.in_graph &= graph.is_none();
                     self.end_group("U", xy);
@@ -2208,6 +2216,22 @@ fn masked_warp_pieces(n: &Node) -> bool {
     n.knockout == Knockout::On
         && matches!(&n.kind, NodeKind::Group { children, clip: false }
             if !children.is_empty() && children.iter().all(|c| c.extras().warp_piece && c.extras().mask.is_some()))
+}
+
+/// How far (in points) each piece of an opaque mesh-warped image is written past its triangle: no
+/// seams show between them in the file drawn at a pixel a point or larger.
+const PIECE_REACH: f64 = vectorcraft_doc::image_quad::Density::PAGE.overlap;
+
+/// Is `n` a knockout group of the pieces of a mesh-warped image that is opaque in `doc`? What is
+/// read from the data draws each piece over the ones below it, so a wider overlap of partly
+/// transparent pieces would show.
+fn opaque_warp_pieces(doc: &Document, n: &Node) -> bool {
+    let NodeKind::Group { children, clip: false } = &n.kind else { return false };
+    if n.knockout != Knockout::On || children.is_empty() || !children.iter().all(|c| c.extras().warp_piece) {
+        return false;
+    }
+    let pieces: Vec<&Node> = children.iter().map(|c| &**c).collect();
+    !vectorcraft_effects::warp_pieces_translucent(doc, &pieces)
 }
 
 /// `text`'s lines on `%_` lines, as a part of the data that readers of the printed form skip (an

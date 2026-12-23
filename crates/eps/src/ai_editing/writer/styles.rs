@@ -18,7 +18,7 @@ use serde_json::Value;
 use vectorcraft_color::{BlendMode, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, FillLayer, GraphicStyle, Knockout, Node, NodeId, NodeKind, StrokeLayer};
 
-use super::{Writer, Xy, blend_code, compound_path, hide};
+use super::{Writer, Xy, blend_code, compound_path, hide, opaque_warp_pieces};
 use crate::ai_ops;
 use crate::ps;
 
@@ -939,8 +939,9 @@ impl Writer<'_> {
         }
         match &look.kind {
             NodeKind::Group { children, clip: false } => {
+                let opaque_pieces = opaque_warp_pieces(self.doc, n);
                 for c in children.clone() {
-                    self.node(&c);
+                    self.member(&c, opaque_pieces);
                 }
             }
             _ => self.node(&look),

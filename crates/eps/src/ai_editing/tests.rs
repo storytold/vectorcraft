@@ -11128,6 +11128,32 @@ fn masked_pieces_of_a_warped_image_are_written_as_the_parts_they_show() {
     assert!((st.bad_pixels as f64) < 0.005 * st.pixels as f64, "{} of {} pixels differ", st.bad_pixels, st.pixels);
 }
 
+/// The pieces of an opaque warped image are written reaching past their triangles into each other:
+/// the page doesn't show through between them in what is read back, drawn at a pixel a point.
+#[test]
+fn the_pieces_of_an_opaque_warped_image_read_back_without_seams() {
+    // GUARDS: a black image whose cells meet inside pixels read back with gray lines between them.
+    for masked in [false, true] {
+        let doc = photo_doc(|d| {
+            let black = image::RgbImage::from_pixel(64, 64, image::Rgb([0, 0, 0]));
+            let photo = image_node(d, ImageBlob::png(png_of(black.into())), (64, 64), Affine::new([2.0, 0.0, 0.0, 2.0, 20.5, 10.5]), None);
+            let NodeKind::Image(im) = &photo.kind else { panic!("not an image") };
+            vectorcraft_doc::live::mesh_warp_image(&photo, im, &|p| p, 16, false, masked)
+        });
+        let drawn = vectorcraft_testkit::raster::render_artboard(&read_back(&doc));
+        let mut light = vec![];
+        for y in 13..80 {
+            for x in 23..140 {
+                let [r, ..] = drawn.over_white(x, y);
+                if r > 24 && light.len() < 8 {
+                    light.push((x, y, r));
+                }
+            }
+        }
+        assert_eq!(light, vec![], "masked {masked}");
+    }
+}
+
 /// The masked pieces of a warped image whose pixels are half transparent read back drawing as they
 /// did, except where neighboring pieces overlap: there the image's alpha draws twice.
 #[test]
