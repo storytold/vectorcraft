@@ -204,12 +204,13 @@ fn set_geometry(s: &mut Session, id: NodeId, mut geometry: RepeaterGrid, command
     geometry.boundary_distortion = spec.boundary().and_then(|boundary| boundary_distortion(boundary)).or_else(|| target.boundary_distortion.clone());
     geometry.backdrop.sample =
         if geometry.needs_backdrop() { spec.boundary().and_then(|boundary| sample_backdrop(doc, boundary)).map(std::sync::Arc::new) } else { None };
-    validate_template_sources(&spec, &geometry, doc, command)?;
     let kind = RepeatKind::Repeater(Box::new(geometry));
-    if spec.kind == kind {
+    let changed = spec.kind != kind;
+    spec.kind = kind;
+    validate_template_sources(&spec, doc, command)?;
+    if !changed {
         return Ok(json!({ "changed": false }));
     }
-    spec.kind = kind;
     let staged = replacing(doc, id, &spec);
     validate_containing(doc, &staged, &[id], command)?;
     if !layouts_valid(&staged, &[id]) {

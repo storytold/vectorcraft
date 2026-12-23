@@ -6642,6 +6642,94 @@ fn start_typing(app: &mut VectorcraftApp, ctx: &egui::Context) -> u64 {
     app.session.active().unwrap().selection.objects[0].0
 }
 
+/// Selected text is tinted. With Preferences › Type › Invert Colors Under Selected Text on, a window that can invert
+/// colors inverts them under the text and outlines the selection before painting the scroll bars.
+/// Every halo segment paints before the thin outline segments. Other windows keep the tint.
+/// A caret inverts nothing.
+#[test]
+fn selected_text_is_inverted_with_the_preference_on_where_the_window_can() {
+    const TINT: Color32 = Color32::from_rgba_unmultiplied_const(60, 120, 255, 90);
+    const INVERTED: Color32 = Color32::from_rgb(1, 254, 3);
+    let painted = |out: &egui::FullOutput| crate::tests_labels::flat_painted_shapes(&out.shapes);
+    let position = |shapes: &[Shape], color: Color32| {
+        shapes.iter().position(|shape| match shape {
+            Shape::Mesh(mesh) => mesh.vertices.iter().any(|v| v.color == color),
+            Shape::Rect(rect) => rect.fill == color,
+            _ => false,
+        })
+    };
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.prefs.placeholder_text = false;
+    app.ui.screen_mode = 0;
+    let ctx = crate::testing::ui_context();
+    let mut outline_colors = None;
+    ctx.run_ui(Default::default(), |ui| {
+        let env = craft::ui::runtime::env::Env::of(ui);
+        let overlay = &env.tokens.tokens().color.overlay;
+        outline_colors = Some([overlay.halo, overlay.marquee].map(craft::ui::style::rgba_color));
+    })
+    .textures_delta
+    .clear();
+    let [halo_color, line_color] = outline_colors.unwrap();
+    start_typing(&mut app, &ctx);
+    typing_frame(&mut app, &ctx, vec![egui::Event::Text("abc".into())]);
+    // Stands in for the GPU's drawing: the triangles' bounds in a color nothing else has.
+    let invert: InvertTriangles = std::sync::Arc::new(|rect, triangles| {
+        let bounds = egui::Rect::from_points(triangles.as_flattened());
+        assert!(!triangles.is_empty() && rect.intersects(bounds));
+        Shape::rect_filled(bounds, 0.0, INVERTED)
+    });
+    for (preference, can_invert) in [(false, false), (false, true), (true, false), (true, true)] {
+        app.session.execute("prefs.set", &json!({"key": "invertTextSelection", "value": preference})).unwrap();
+        app.services.invert_triangles = can_invert.then(|| invert.clone());
+        app.session.set_tool_option("select", &json!({"start": 0, "end": 2}));
+        let shapes = painted(&typing_frame(&mut app, &ctx, vec![]));
+        let inverted = preference && can_invert;
+        let inversion = position(&shapes, INVERTED);
+        assert_eq!(
+            (position(&shapes, TINT).is_some(), inversion.is_some()),
+            (!inverted, inverted),
+            "preference {preference}, can invert {can_invert}"
+        );
+        if let Some(inversion) = inversion {
+            let canvas = app.canvas_view().unwrap().rect;
+            // The vertical track is a narrow rectangle that runs along the right edge of the canvas.
+            let scrollbar = shapes.iter().position(|shape| {
+                let Shape::Rect(track) = shape else { return false };
+                let track = track.rect;
+                canvas.contains_rect(track)
+                    && track.height() > canvas.height() / 2.0
+                    && track.width() < track.height()
+                    && canvas.right() - track.right() < track.width()
+            });
+            let scrollbar = scrollbar.expect("the canvas paints its vertical scroll bar");
+            assert!(inversion < scrollbar, "inversion paints below the scroll bar");
+
+            let near = shapes[inversion].visual_bounding_rect().expand(1.0);
+            let strokes: Vec<_> = shapes[inversion + 1..scrollbar]
+                .iter()
+                .filter_map(|shape| {
+                    let Shape::Path(path) = shape else { return None };
+                    (path.points.len() == 2 && path.points.iter().all(|&point| near.contains(point))).then_some(path)
+                })
+                .collect();
+            let (halos, lines) = strokes.split_at(strokes.len() / 2);
+            assert!(halos.len() > 1, "the outline spans multiple segments");
+            assert_eq!(halos.len(), lines.len(), "each segment has two strokes");
+            for (halo, line) in halos.iter().zip(lines) {
+                assert_eq!(halo.stroke.color, egui::epaint::ColorMode::Solid(halo_color));
+                assert_eq!(line.stroke.color, egui::epaint::ColorMode::Solid(line_color));
+                assert_eq!(halo.points, line.points, "both strokes follow the same segment");
+                assert!(halo.stroke.width > line.stroke.width, "the halo extends beyond the light stroke");
+            }
+        }
+        app.session.set_tool_option("select", &json!({"start": 2, "end": 2}));
+        let shapes = painted(&typing_frame(&mut app, &ctx, vec![]));
+        assert!(position(&shapes, TINT).is_none() && position(&shapes, INVERTED).is_none(), "a caret");
+        assert_eq!(app.session.can_invert_text_selection, can_invert, "automation hears whether the window can");
+    }
+}
+
 /// With every pass taking 0.3 s, T tapped once chooses the Type tool for good: its release reaches the app in
 /// the pass after its press. A click on the canvas then starts point type and the keys type into it, also when
 /// T's release and the click's press come in one pass.

@@ -907,7 +907,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "window.panel.dock",
         "Dock Panel",
         "",
-        "{panel: id or \"tools\", anchor?: id, zone?: tab|center|left|right|top|bottom|above|below, before?: id, group?: bool, column?: bool or n, side?: Start|End, onto?: id, above?: id, below?: id, icon?: bool, collapsed?: bool} dock a panel (with `group`, its whole group): with no destination a floating panel goes back where it floated from (else joins the first dock group) and a hidden one shows where it was; with `anchor` (or `onto`) in the group holding that panel, `zone` as for window.panel.move; with `side`, as a new innermost column of that dock (`column: true` then moves its whole dock column or floating window); `column: n` with no other destination docks its group, or the whole floating window it floats in, as a new dock column at that place (1: next to the icon column, counting inwards; `true`: innermost); `icon: true` puts it in a row of its own at the end of the icon column; `above` / `below` as a group of its own above or below the group holding that panel. `collapsed` then minimizes or restores its group. \"tools\" docks the Tools panel at the left edge of the window; with side: right (or End) on the right, between the canvas and the panels, as dropping it there or on the window's right edge does (default: the side it docked at last; left or Start docks it on the left), returning {panel, floating, pos, side}. Returns {layout, closed, floating}",
+        "{panel: id or \"tools\", anchor?: id, zone?: tab|center|left|right|top|bottom|above|below, before?: id, group?: bool, column?: bool or n, side?: Start|End, onto?: id, above?: id, below?: id, icon?: bool, collapsed?: bool} dock a panel (with `group`, its whole group): with no destination a floating panel goes back where it floated from (else joins the first dock group) and a hidden one shows where it was (a toolbar or a torn-off tool strip with no place to go back to gets a dock column of its own on the left); with `anchor` (or `onto`) in the group holding that panel, `zone` as for window.panel.move; with `side`, as a new innermost column of that dock (`column: true` then moves its whole dock column or floating window); `column: n` with no other destination docks its group, or the whole floating window it floats in, as a new dock column at that place (1: next to the icon column, counting inwards; `true`: innermost); `icon: true` puts it in a row of its own at the end of the icon column; `above` / `below` as a group of its own above or below the group holding that panel. `collapsed` then minimizes or restores its group. \"tools\" docks the Tools panel at the left edge of the window; with side: right (or End) on the right, between the canvas and the panels, as dropping it there or on the window's right edge does (default: the side it docked at last; left or Start docks it on the left), returning {panel, floating, pos, side}. Returns {layout, closed, floating}",
     ),
     (
         "window.collapseDock",
@@ -1003,7 +1003,19 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "retype.list",
         "List Matching Fonts",
         "",
-        "{} what the Retype panel shows: {searched (a search ran since the last reset), fonts: [{family, style, matched (shapes it matches)}], shapes (shapes the last search compared), more (more fonts match than the list holds), truncated (the last search left out shapes past type.retype's limits), size: small|medium|large, text (the samples' text; empty for a generic sample)}",
+        "{} what the Retype panel shows: {searched (a search ran since the last reset), fonts: [{family, style, matched (shapes it matches)}], shapes (shapes the last search compared), more (more fonts match than the list holds), truncated (the last search left out shapes past type.retype's limits), size: small|medium|large, text (the samples' text; empty for a generic sample), similar (when no font matches every shape: up to ten fonts that look like the selection and can be downloaded, found by type.retypeSimilar in the background; similar, not identified; empty on the web): {searching (finding fonts or waiting for the font list), truncated (the similar search left out shapes past its limits), fonts: [{family, style, likeness (0 to 1), source, license, size (the file's bytes), state: offered|installed|failed, error (why its last download failed, or null)}], downloadAccess: on|notChosen|off (empty before a search, after a reset, when a font matches every shape and where fonts can't be downloaded), downloading, downloadProgress: {done, total} in bytes or null, error (why the search failed, the last download did not start or the font list can't be read, or null; an error retype.downloadFont itself returned is not repeated here)}}",
+    ),
+    (
+        "retype.downloadFont",
+        "Download Similar Font",
+        "",
+        "{family: string, style: string} download a font that retype.list has under similar and install it for every Craft app, as its Download button does; it runs in the background: retype.list shows its progress and then the font as installed or failed, and one font downloads at a time; an error, with nothing requested, for a font not listed, while another font download runs, while font downloads are off or the person has not turned them on (only the person can), when automation is limited to its roots, and on the web; a font installed since it was listed is not downloaded again; returns what retype.list returns",
+    ),
+    (
+        "retype.stopDownload",
+        "Stop Similar Font Download",
+        "",
+        "{} stop the download retype.downloadFont or a Download button of the Retype panel started; nothing happens when none runs; on the web an error, even when none runs; returns what retype.list returns",
     ),
     (
         "retype.preview",
@@ -1812,7 +1824,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "ui.savePdfDialog",
         "Save PDF Dialog",
         "",
-        "{path?, preset?, range?, useArtboards?, …document.exportPdf options} open the Save PDF dialog with these options (fields = the options, sections are objects; Custom… sets `flattener`, which setting flattenerPreset drops; OK writes path, else asks); useArtboards: false: one page of the visible art's bounds, with no Artboards section",
+        "{path?, preset?, range?, useArtboards?, …document.exportPdf options} open the Save PDF dialog with these options (fields = the options, sections are objects; Custom… sets `flattener`, which setting flattenerPreset drops; tagged has no field: the file has the tags the dialog is opened with; OK writes path, else asks); useArtboards: false: one page of the visible art's bounds, with no Artboards section",
     ),
     (
         "ui.pdfSummary.save",

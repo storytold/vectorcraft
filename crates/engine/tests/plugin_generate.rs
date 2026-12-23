@@ -239,6 +239,27 @@ fn a_pattern_transform_of_generated_art_without_a_pattern_is_one_undo_step() {
     }
 }
 
+/// A `pattern.transform` that would give the transform generated art keeps a number too large to
+/// store is refused, so the art saved and opened again can still be drawn again.
+#[test]
+fn a_pattern_transform_too_large_to_store_leaves_generated_art_redrawable() {
+    let mut s = Session::new();
+    install(&mut s, &tpl::returning(&tpl::generator("test.gen.huge", PARAMS), STROKED), false);
+    let id = generated(&mut s, "test.gen.huge");
+    let kept = |s: &Session, id: u64| node(s, id).extras().generated.as_ref().unwrap().pattern_transform.as_coeffs();
+    let huge = json!({"ids": [id], "matrix": [1e200, 0, 0, 1e200, 0, 0]});
+    s.execute("pattern.transform", &huge).unwrap();
+    let steps = s.doc().unwrap().history.undo.len();
+    let e = s.execute("pattern.transform", &huge).unwrap_err().to_string();
+    assert!(e.contains("coordinates out of range"), "{e}");
+    assert_eq!((kept(&s, id), s.doc().unwrap().history.undo.len()), ([1e200, 0.0, 0.0, 1e200, 0.0, 0.0], steps));
+    reopen(&mut s);
+    let id = the_generated(&s);
+    assert_eq!(s.execute("plugin.generatedInfo", &json!({"id": id})).unwrap()["state"], json!("intact"));
+    s.execute("plugin.editGenerated", &json!({"id": id, "params": {"label": "b"}})).unwrap();
+    assert_eq!(kept(&s, id), [1e200, 0.0, 0.0, 1e200, 0.0, 0.0]);
+}
+
 #[test]
 fn a_plug_in_of_another_kind_in_place_of_the_generator_is_named_on_open() {
     let mut s = Session::new();
