@@ -262,6 +262,37 @@ fn axes_the_effect_cannot_measure_are_not_drawn() {
     assert_eq!(valid_axes(&json!([0, 1, -1, 0])), Some(Affine::new([0.0, 1.0, -1.0, 0.0, 0.0, 0.0])));
 }
 
+/// The middle of the opacity of `data` (`w` wide), in pixels, and all of it, in opaque pixels.
+fn middle(data: &[u8], w: usize) -> (Point, f64) {
+    let (mut x, mut y, mut sum) = (0.0, 0.0, 0.0);
+    for (i, p) in data.as_chunks::<4>().0.iter().enumerate() {
+        let a = f64::from(p[3]) / 255.0;
+        (x, y, sum) = (x + a * ((i % w) as f64 + 0.5), y + a * ((i / w) as f64 + 0.5), sum + a);
+    }
+    (Point::new(x / sum, y / sum), sum)
+}
+
+/// #14051: in a user space that is turned, skewed or scaled unevenly, a filter that runs on pixels
+/// ten times as coarse as the view's leaves the art in its place and as large as it was, wherever
+/// the art's edges fall between them.
+#[test]
+fn a_coarse_filter_in_a_stretched_user_space_leaves_the_art_in_place() {
+    let w = 200;
+    let keep = r#"<filter id="Keep" x="-1" y="-1" width="3" height="3"><feOffset/></filter>"#;
+    let (sin, cos) = 0.5f64.sin_cos();
+    for axes in [[1.0, 0.0, 0.0, 1.25], [0.5, 0.0, 0.0, 1.0], [cos, sin, -sin, cos], [1.0, 0.0, 0.4, 1.0]] {
+        for at in 60..70 {
+            let mut data = image(w, w, |x, y| if (at..at + 40).contains(&x) && (at + 3..at + 53).contains(&y) { [0, 0, 255, 255] } else { [0; 4] });
+            let (before, area) = middle(&data, w);
+            filter(json!({ "xml": keep, "axes": axes })).apply(&mut data, w, w, &space(w, w, 0.1, 1.0));
+            let (after, drawn) = middle(&data, w);
+            // A coarse pixel is ten of these.
+            assert!(after.distance(before) < 1.0, "{axes:?}, edge at {at}: {before:?} drawn at {after:?}");
+            assert!((drawn / area - 1.0).abs() < 0.05, "{axes:?}, edge at {at}: {area} pixels drawn as {drawn}");
+        }
+    }
+}
+
 /// A region measured against the object's box is measured against its box in the turned user
 /// space: a diamond turned an eighth of a turn is a square there, and a flood over 0..100% of it
 /// covers the diamond alone.
