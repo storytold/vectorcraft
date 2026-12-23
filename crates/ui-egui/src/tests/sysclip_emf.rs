@@ -1,24 +1,31 @@
 //! Windows metafiles another app copied paste as vector art (M4.95, through the system clipboard
-//! service of M4.57), and so do copied EPS, `.ai` and CAD drawing files.
+//! service of M4.57), and so do copied EPS, `.ai` and CAD drawing files. The cells a spreadsheet
+//! copies beside such a picture paste in its place.
 
-use craft::platform::clipboard::Flavor;
+use craft::platform::clipboard::{ClipboardError, Flavor};
 use serde_json::json;
 use vectorcraft_doc::NodeKind;
 use vectorcraft_engine::Session;
-use vectorcraft_engine::cmd::clipboard::{AI, DWG, DXF, EMF, EPS, Flavour, HPGL, PASTE_ORDER, PDF, PNG, TEXT, file_flavour};
+use vectorcraft_engine::cmd::clipboard::{AI, DWG, DXF, EMF, EPS, Flavour, HPGL, OBJECTS, PASTE_ORDER, PDF, PNG, SVG, TEXT, file_flavour};
 use vectorcraft_testkit::ai;
 
+use crate::VectorcraftApp;
 use crate::sysclip::{engine_flavour, import_command, imports_as_image};
-use crate::tests_sysclip::{app, blue_png, copy_elsewhere, host_paste, pasted, run};
+use crate::tests_sysclip::{app, blue_png, copy_elsewhere, host_paste, pasted, run, set_busy, system_read};
+
+/// A 30 pt ellipse, exported as `format`: the picture another app copied.
+fn ellipse(format: &str) -> Vec<u8> {
+    let mut other = Session::new();
+    other.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    other.execute("shape.ellipse", &json!({"x": 10, "y": 10, "width": 30, "height": 30})).unwrap();
+    let file = other.execute("document.export", &json!({ "format": format })).unwrap();
+    vectorcraft_format::base64_decode(file["dataBase64"].as_str().unwrap()).unwrap()
+}
 
 #[test]
 fn an_emf_from_another_app_pastes_as_vectors_ahead_of_its_bitmap() {
     let (mut app, board) = app();
-    let mut other = Session::new();
-    other.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
-    other.execute("shape.ellipse", &json!({"x": 10, "y": 10, "width": 30, "height": 30})).unwrap();
-    let emf = other.execute("document.export", &json!({"format": "emf"})).unwrap();
-    let emf = vectorcraft_format::base64_decode(emf["dataBase64"].as_str().unwrap()).unwrap();
+    let emf = ellipse("emf");
     let flavour = Flavour { mime: EMF, data: emf.clone() };
     assert_eq!(import_command(&flavour, None).0, "clipboard.importEmf");
     copy_elsewhere(&board, vec![(PNG, blue_png()), (EMF, emf)]);
@@ -92,4 +99,129 @@ fn a_copied_cad_file_pastes_as_its_drawing() {
     assert!(!p.is_empty() && p.iter().all(|n| matches!(n.kind, NodeKind::Path { .. } | NodeKind::Group { .. })), "{p:?}");
     let b = p[0].geometric_bounds().unwrap();
     assert!((b.width() - 72.0).abs() < 0.5, "an inch wide: {b:?}");
+}
+
+/// The ways Paste reads what another app copied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Route {
+    /// A script's paste reads every format at once.
+    AtOnce,
+    /// A Paste the user gives reads art and text at once and leaves a bitmap to the worker.
+    ArtAtOnce,
+    /// The worker reads the other formats after a copy that doesn't decode.
+    AfterACopy,
+    /// The worker reads everything from the offer (Windows).
+    Worker,
+}
+
+const ROUTES: [Route; 4] = [Route::AtOnce, Route::ArtAtOnce, Route::AfterACopy, Route::Worker];
+
+/// An app that pasted `flavours`, which another app copied, by `route`; `busy`: the clipboard's
+/// text can't be read, as another app holds it.
+fn paste_by(route: Route, mut flavours: Vec<(&'static str, Vec<u8>)>, busy: bool) -> VectorcraftApp {
+    let (mut app, board) = app();
+    if route == Route::AfterACopy {
+        flavours.push((OBJECTS, b"not a bundle".to_vec()));
+    }
+    let offered: Vec<Flavor> = flavours.iter().map(|(mime, data)| Flavor::new(*mime, data.clone())).collect();
+    copy_elsewhere(&board, flavours);
+    set_busy(&board, busy);
+    if route == Route::Worker {
+        app.services.clipboard_read_later = Some(Box::new(move |_| {
+            let offered = offered.clone();
+            Some(Box::new(move |mimes: &[&str]| {
+                if busy && mimes == [TEXT] {
+                    return Err(ClipboardError::Busy.into());
+                }
+                Ok(mimes.iter().find_map(|m| offered.iter().find(|f| *f.mime == **m).cloned()))
+            }))
+        }));
+    }
+    if let Some(flavour) = system_read(&mut app, route != Route::AtOnce).unwrap() {
+        app.adopt_flavour(&flavour, None).unwrap();
+    }
+    app.session.execute("edit.paste", &json!({})).unwrap();
+    app
+}
+
+/// The pasted type objects' text, in order.
+fn pasted_type(app: &VectorcraftApp) -> Vec<String> {
+    let mut texts = vec![];
+    for n in pasted(app) {
+        n.walk(&mut |c| {
+            if let NodeKind::Text(t) = &c.kind {
+                texts.push(t.plain_text());
+            }
+        });
+    }
+    texts
+}
+
+/// What pasted is the 30 pt vector picture: not the bitmap or the text beside it.
+fn assert_pasted_the_picture(app: &VectorcraftApp, at: &str) {
+    let p = pasted(app);
+    let (mut others, mut drawn) = (0, false);
+    for n in &p {
+        n.walk(&mut |c| match &c.kind {
+            NodeKind::Image(_) | NodeKind::Text(_) => others += 1,
+            NodeKind::Path { .. } => {
+                drawn |= c.geometric_bounds().is_some_and(|b| (b.width() - 30.0).abs() < 0.05 && (b.height() - 30.0).abs() < 0.05);
+            }
+            _ => {}
+        });
+    }
+    assert!(others == 0 && drawn, "{at}: {p:?}");
+}
+
+/// Cells copied from a desktop spreadsheet are tab-separated text beside a vector picture and a
+/// bitmap of the cells: the text wins and pastes as a table.
+#[test]
+fn cells_from_a_desktop_spreadsheet_paste_as_a_table_ahead_of_their_picture() {
+    for (mime, picture) in [(EMF, ellipse("emf")), (PDF, ellipse("pdf")), (EPS, SQUARE_EPS.as_bytes().to_vec())] {
+        for route in ROUTES {
+            let cells = b"Item\tQty\r\nApples\t3\r\nPears\t5\r\n".to_vec();
+            let app = paste_by(route, vec![(PNG, blue_png()), (mime, picture.clone()), (TEXT, cells)], false);
+            assert_eq!(pasted_type(&app), ["Item", "Qty", "Apples", "3", "Pears", "5"], "{mime}, {route:?}");
+        }
+    }
+}
+
+/// A vector picture with no text, or with text that is not a table, beside it (a drawing app's
+/// copy) pastes the picture. Neither SVG markup nor a picture's markup is a table, though each has
+/// a tab that would split it into columns.
+#[test]
+fn a_vector_picture_beside_text_that_is_not_a_table_pastes_as_the_picture() {
+    let emf = ellipse("emf");
+    for text in
+        [None, Some("Ellipse 30 x 30"), Some("one\ntwo"), Some("\tindented\n\tlines"), Some("<svg\tQty\nItem\t2"), Some("<img\tsrc=\"a.png\">")]
+    {
+        for route in ROUTES {
+            let mut flavours = vec![(PNG, blue_png()), (EMF, emf.clone())];
+            flavours.extend(text.map(|t| (TEXT, t.as_bytes().to_vec())));
+            let app = paste_by(route, flavours, false);
+            assert_pasted_the_picture(&app, &format!("{text:?}, {route:?}"));
+        }
+    }
+}
+
+/// SVG stays ahead of a table beside it.
+#[test]
+fn an_svg_beside_cells_pastes_as_the_svg() {
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="30" height="30"><rect width="30" height="30"/></svg>"#;
+    for route in ROUTES {
+        let app = paste_by(route, vec![(SVG, svg.as_bytes().to_vec()), (TEXT, b"a\tb".to_vec())], false);
+        let p = pasted(&app);
+        assert!(!p.is_empty() && p.iter().all(|n| matches!(n.kind, NodeKind::Path { .. })), "{route:?}: {p:?}");
+    }
+}
+
+/// When another app keeps the text beside a vector picture from being read, the picture, which is
+/// read already, pastes.
+#[test]
+fn a_vector_picture_whose_text_is_busy_pastes() {
+    let emf = ellipse("emf");
+    for route in ROUTES {
+        let app = paste_by(route, vec![(EMF, emf.clone()), (TEXT, b"a\tb".to_vec())], true);
+        assert_pasted_the_picture(&app, &format!("{route:?}"));
+    }
 }

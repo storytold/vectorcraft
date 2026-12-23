@@ -20,7 +20,7 @@ use vectorcraft_engine::cmd::clipboard::Clipboard as InternalClipboard;
 use vectorcraft_engine::cmd::clipboard::objects::{Requirement, requirement};
 use vectorcraft_engine::cmd::clipboard::{
     AI, BITMAP, COPIES, DWG, DXF, EMF, EPS, Feature, Flavour, HPGL, ImageRead, OBJECTS, PASTE_ORDER, PDF, PNG, PRIVATE, PUBLIC_ORDER, Report, SVG,
-    TEXT, looks_like_svg, names_a_picture, read_image, read_pixels,
+    TEXT, looks_like_svg, names_a_picture, pastes_as_table, read_image, read_pixels,
 };
 
 use crate::VectorcraftApp;
@@ -216,6 +216,29 @@ fn read_first<E>(order: &[&str], read: &mut impl FnMut(&[&str]) -> Result<Option
             None if undecodable => return Ok(Got::Undecodable),
             other => return Ok(Got::Other(other)),
         }
+    }
+}
+
+/// Whether `f` is the text of cells copied from a spreadsheet, which pastes as a table
+/// ([`pastes_as_table`]). Text that would load as SVG ([`import_command`]) or that stands in for a
+/// picture ([`stands_in_for_a_picture`]) is not cells, even with a tab in it.
+fn is_cells(f: &Flavor) -> bool {
+    if f.mime != TEXT {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&f.data);
+    pastes_as_table(&text) && !looks_like_svg(&text) && !stands_in_for_a_picture(&text)
+}
+
+/// `first`, the first flavor a paste found, or the text beside it when `first` is a PDF, an EPS or
+/// an EMF and that text is cells copied from a spreadsheet ([`is_cells`]): a desktop spreadsheet
+/// puts a picture of the cells beside their text. `text` reads the clipboard's text, only for such
+/// a picture. Text that can't be read, as while another app holds the clipboard, leaves the picture:
+/// it is read already.
+fn cells_before_picture<E>(first: Option<Flavor>, text: impl FnOnce() -> Result<Option<Flavor>, E>) -> Option<Flavor> {
+    match first {
+        Some(picture) if [PDF, EPS, EMF].contains(&&*picture.mime) => text().ok().flatten().filter(is_cells).or(Some(picture)),
+        first => first,
     }
 }
 
@@ -637,8 +660,9 @@ fn deferred_picture(picture: Flavor) -> Option<Flavour> {
     deferred_flavour(picture).filter(|p| p.mime != RGBA8 || rgba8_fits(&p.data))
 }
 
-/// Checks saved text, reads a copy ([`COPIES`]), art or text in paste order, and reads the bitmap if
-/// text stands in for it.
+/// Checks saved text, reads a copy ([`COPIES`]), art or text in paste order (a spreadsheet's cells
+/// before the picture of them, [`cells_before_picture`]), and reads the bitmap if text stands in for
+/// it.
 fn defer_system_flavour(mut read: DeferredClipboardRead, held: Option<Held>, destination: Arc<Cms>) -> MakeFlavour {
     Box::new(move || {
         let mut forget = false;
@@ -667,10 +691,20 @@ fn defer_system_flavour(mut read: DeferredClipboardRead, held: Option<Held>, des
             let mut matched_saved_text = false;
             let mut undecodable = false;
             let at_once = non_bitmap_paste_order();
-            match read_first(&at_once, &mut read, &destination) {
+            let first = read_first(&at_once, &mut read, &destination).map(|got| match got {
+                Got::Other(first) => Got::Other(cells_before_picture(first, || read(&[TEXT]))),
+                got => got,
+            });
+            match first {
                 Ok(Got::Copy(copy)) => return Ok(Some(SystemPaste::Copy(copy))),
                 Ok(Got::Undecodable) => undecodable = true,
-                Ok(Got::Other(Some(f))) if check_recovered_text(&f) => matched_saved_text = true,
+                Ok(Got::Other(Some(f))) if check_recovered_text(&f) => {
+                    // A bitmap beside the saved cells is a picture of them, as old as they are.
+                    if is_cells(&f) {
+                        return Ok(None);
+                    }
+                    matched_saved_text = true;
+                }
                 Ok(Got::Other(first)) => {
                     if let Some(f) = first.and_then(engine_flavour).filter(|f| !is_picture_stand_in(f)) {
                         return Ok(Some(SystemPaste::Flavour(f)));
@@ -681,9 +715,13 @@ fn defer_system_flavour(mut read: DeferredClipboardRead, held: Option<Held>, des
                     first_error.get_or_insert(error);
                 }
             }
-            let selected = read(PUBLIC_ORDER).and_then(|first| {
+            let first = read(PUBLIC_ORDER).map(|first| cells_before_picture(first, || read(&[TEXT])));
+            let selected = first.and_then(|first| {
                 if first.as_ref().is_some_and(check_recovered_text) {
                     matched_saved_text = true;
+                    if first.as_ref().is_some_and(is_cells) {
+                        return Ok(None);
+                    }
                     read(&[BITMAP]).map(|picture| picture.and_then(deferred_picture))
                 } else {
                     choose_paste_flavour(first, |_| match read(&[BITMAP]) {
@@ -719,8 +757,8 @@ mod deferred_tests {
     use vectorcraft_engine::Session;
 
     use super::{
-        BITMAP, BUSY, ClipboardError, ClipboardReadError, Flavor, Flavour, MakeFlavour, OBJECTS, OFFER_CHANGED, PNG, PUBLIC_ORDER, SVG, SystemPaste,
-        TEXT, UNREADABLE, VectorcraftApp, channel, defer_system_flavour, non_bitmap_paste_order,
+        BITMAP, BUSY, ClipboardError, ClipboardReadError, EMF, Flavor, Flavour, MakeFlavour, OBJECTS, OFFER_CHANGED, PNG, PUBLIC_ORDER, SVG,
+        SystemPaste, TEXT, UNREADABLE, VectorcraftApp, channel, defer_system_flavour, non_bitmap_paste_order,
     };
 
     /// Like an X11 owner offering a Craft Objects clipboard while a read of its other formats fails at preparation.
@@ -961,6 +999,46 @@ mod deferred_tests {
         let (result, forget) = saved_text_probe(Some("old text"), vec![Err("TEXT read failed".into()), Ok(None), Ok(Some(address)), Ok(Some(png))]);
         assert_eq!(result.unwrap().unwrap().mime, PNG);
         assert!(forget);
+    }
+
+    /// Text saved after a failed Copy whose first check fails, then found as the cells beside an EMF
+    /// and a PNG, on the first read or the read of the public formats: the saved cells keep the
+    /// internal copy, not the PNG of them, and other cells replace it.
+    #[test]
+    fn recovered_cells_beside_a_picture_are_checked_against_the_saved_text() {
+        for (cells, replaced) in [("a\tb", false), ("c\td", true)] {
+            for first_read_fails in [false, true] {
+                let mut probed = false;
+                let read = Box::new(move |mimes: &[&str]| {
+                    if mimes == [TEXT] {
+                        return if std::mem::replace(&mut probed, true) { Ok(Some(Flavor::text(cells))) } else { Err("TEXT read failed".into()) };
+                    }
+                    if mimes == [BITMAP] {
+                        return Ok(Some(Flavor::new(PNG, crate::tests::sysclip::blue_png())));
+                    }
+                    if first_read_fails && mimes != PUBLIC_ORDER {
+                        return Err("the first read failed".into());
+                    }
+                    Ok(Some(Flavor::new(EMF, b"picture".to_vec())))
+                });
+                let (result, forget) = run(defer_system_flavour(read, Some(Some(b"a\tb".to_vec())), cms::working()));
+                let pasted = result.unwrap().map(|f| (f.mime, f.data));
+                let expected = replaced.then(|| (TEXT, cells.as_bytes().to_vec()));
+                assert_eq!((pasted, forget), (expected, replaced), "{cells:?}, first read fails: {first_read_fails}");
+            }
+        }
+    }
+
+    /// Text beside a picture that can't be read leaves the picture, also when the error would end a
+    /// paste that has read nothing yet.
+    #[test]
+    fn a_picture_whose_text_cant_be_read_is_kept() {
+        for error in ["TEXT read failed".into(), ClipboardReadError::OfferChanged, ClipboardError::Busy.into()] {
+            let failure = error.clone();
+            let read = Box::new(move |mimes: &[&str]| if mimes == [TEXT] { Err(failure.clone()) } else { Ok(Some(Flavor::new(EMF, vec![1]))) });
+            let (result, _) = run(defer_system_flavour(read, None, cms::working()));
+            assert_eq!(result.unwrap().unwrap().mime, EMF, "{error}");
+        }
     }
 
     #[test]
@@ -1667,6 +1745,7 @@ impl VectorcraftApp {
                     // picture is read off the UI thread.
                     let at_once: Vec<&str> = non_bitmap_paste_order().into_iter().filter(|m| !COPIES.contains(m)).collect();
                     let now = unless_busy(self.clipboard.read(&at_once)).map_err(|e| format!("Couldn't paste from the clipboard: {e}"))?;
+                    let now = cells_before_picture(now, || self.clipboard.read(&[TEXT]));
                     now.and_then(engine_flavour).filter(|f| !is_picture_stand_in(f)).map(SystemPaste::Flavour)
                 } else {
                     self.read_system_flavour().map_err(|e| format!("Couldn't paste from the clipboard: {e}"))?
@@ -1774,18 +1853,19 @@ impl VectorcraftApp {
         })))
     }
 
-    /// Reads the first paste format: a copy decoded ([`read_first`]), or a picture in place of text
-    /// that only names it.
+    /// Reads the first paste format: a copy decoded ([`read_first`]), a spreadsheet's cells in place
+    /// of the picture of them ([`cells_before_picture`]), or a picture in place of text that only
+    /// names it.
     fn read_system_flavour(&mut self) -> Result<Option<SystemPaste>, String> {
         let before = self.clipboard_change_count();
         let destination = self.clipboard_destination();
         let first = read_first(&PASTE_ORDER, &mut |mimes: &[&str]| self.clipboard.read(mimes), &destination).map_err(read_failed)?;
-        let f = match first {
+        let first = match first {
             Got::Copy(copy) => return Ok(Some(SystemPaste::Copy(copy))),
             Got::Undecodable => return Err(unreadable("no copy on offer decodes")),
-            Got::Other(None) => return Ok(None),
-            Got::Other(Some(f)) => f,
+            Got::Other(first) => first,
         };
+        let Some(f) = cells_before_picture(first, || self.clipboard.read(&[TEXT])) else { return Ok(None) };
         let Some(f) = pasted_flavour(f)? else { return Ok(None) };
         if !is_picture_stand_in(&f) {
             return Ok(Some(SystemPaste::Flavour(f)));
@@ -1838,6 +1918,7 @@ impl VectorcraftApp {
             Err(ClipboardError::Busy) => true,
             _ => false,
         };
+        let cells = text.as_ref().ok().and_then(Option::as_ref).filter(|f| is_cells(f)).cloned();
         let asking = self.clipboard_change_count();
         let picture = if asked { self.clipboard.try_read_later_with_text(&[BITMAP]) } else { Ok(None) };
         // Hosts with a counter capture the bitmap bytes during the request. Other hosts can
@@ -1856,6 +1937,7 @@ impl VectorcraftApp {
         };
         Ok(Some(Box::new(move || {
             let result = first().map_err(read_failed).and_then(|first| {
+                let first = cells_before_picture(first, || Ok::<_, String>(cells));
                 if first.is_none() && matches!(picture, Err(ClipboardError::Busy)) {
                     return Err(BUSY.to_string());
                 }

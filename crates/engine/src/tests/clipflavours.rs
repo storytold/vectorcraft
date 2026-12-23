@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::{NodeKind, TextObject};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
 
-use crate::cmd::clipboard::{AI, BITMAP, EMF, EPS, FILE_HEAD, PASTE_ORDER, PDF, PNG, SVG, TEXT, file_flavour};
+use crate::cmd::clipboard::{AI, BITMAP, EMF, EPS, FILE_HEAD, PASTE_ORDER, PDF, PNG, SVG, TEXT, file_flavour, pastes_as_table};
 use crate::*;
 
 fn session() -> Session {
@@ -485,6 +485,32 @@ fn spreadsheet_cells_paste_as_a_table_of_type_over_gridlines() {
         assert_eq!((p.len(), text_of(&p[0]).plain_text()), (1, text.to_string()), "{text:?}");
     }
     assert!(s.execute("clipboard.importText", &json!({"text": "a\tb", "table": "yes"})).is_err());
+}
+
+/// The check Paste makes before it takes text in place of a picture agrees with what
+/// `clipboard.importText` makes of the text.
+#[test]
+fn pastes_as_table_says_what_import_text_makes_of_the_text() {
+    let mut s = session();
+    let over_the_cell_limit = vec![vec!["c"; 100].join("\t"); 201].join("\n");
+    for (text, table) in [
+        ("Fruit\tQty\r\nApples\t3\r\n", true),
+        ("Fruit\tQty\rApples\t3\r\r", true),
+        ("\"Two\r\nlines\"\t2", true),
+        ("one\r\ntwo\r\n", false),
+        ("\tindented\r\n\tcode", false),
+        ("a\tb\r\nc", false),
+        (over_the_cell_limit.as_str(), false),
+    ] {
+        let imported = run(&mut s, "clipboard.importText", json!({ "text": text }));
+        assert_eq!(imported.get("rows").is_some(), table, "importText: {:?}", text.get(..20));
+        assert_eq!(pastes_as_table(text), table, "pastes_as_table: {:?}", text.get(..20));
+    }
+    // Text importText refuses is no table either: nothing in it, or more than it takes.
+    for text in ["\t\r\n\t".to_string(), format!("a\t{}", "x".repeat(1 << 20))] {
+        assert!(s.execute("clipboard.importText", &json!({ "text": text })).is_err());
+        assert!(!pastes_as_table(&text));
+    }
 }
 
 #[test]

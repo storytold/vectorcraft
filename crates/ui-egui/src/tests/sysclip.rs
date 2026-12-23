@@ -1769,7 +1769,7 @@ fn an_image_copied_in_a_browser_pastes_as_the_picture_not_its_address() {
 
 /// The flavour Paste reads from the system clipboard, at once or (`defer`) through the work that
 /// finishes the read off the UI thread.
-fn system_read(app: &mut VectorcraftApp, defer: bool) -> Result<Option<Flavour>, String> {
+pub(super) fn system_read(app: &mut VectorcraftApp, defer: bool) -> Result<Option<Flavour>, String> {
     match app.adopt_system_clipboard_or_defer(defer)? {
         Some(make) => make().0.map(|f| f.map(SystemPaste::into_flavour)),
         None => Ok(None),
