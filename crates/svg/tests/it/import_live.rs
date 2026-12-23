@@ -195,6 +195,42 @@ fn uses_the_symbol_cant_stand_for_stay_art() {
     assert_similar(&render_artboard(&d), &resvg_render(&svg(body), 200, 120), 24.0, 0.003);
 }
 
+/// #14053: symbols no `<use>` shows are counted in a warning, in a file with nothing else (an icon
+/// sprite) and in one that also draws.
+#[test]
+fn unused_symbols_are_reported() {
+    let sprite = r#"<symbol id="a" viewBox="0 0 20 20"><circle cx="10" cy="10" r="8"/></symbol><symbol id="b"><g><path d="M2 2H9V9Z"/></g></symbol>"#;
+    let one = format!(r##"<use href="#a"/>{sprite}"##);
+    // Only `c` shows `b`, and nothing shows `c`.
+    let nested = format!(r##"<defs>{sprite}<symbol id="c"><use href="#b"/></symbol></defs><use xlink:href="#a"/>"##);
+    // A sprite put in a page is often not displayed.
+    let hidden = format!(r#"<g display="none">{sprite}</g>"#);
+    // The second symbol of an id can't be used.
+    let twice = format!(r##"<use href="#a"/><symbol id="a"><rect width="5" height="5"/></symbol>{}"##, sprite.replace("\"b\"", "\"a\""));
+    for (body, left_out) in [(sprite, 2), (one.as_str(), 1), (&nested, 2), (&hidden, 2), (&twice, 2)] {
+        let (_, w) = open(body);
+        assert!(matches!(w.as_slice(), [w] if w.contains("unused symbol") && w.starts_with(&left_out.to_string())), "{body}: {w:?}");
+    }
+}
+
+#[test]
+fn used_and_empty_symbols_are_not_reported() {
+    let dot = r#"<symbol id="dot"><circle cx="5" cy="5" r="4"/></symbol>"#;
+    for body in [
+        format!(r##"{dot}<symbol id="pair"><use href="#dot"/><use href="#dot" x="20"/></symbol><use href="#pair"/>"##),
+        format!(r##"{dot}<g display="none"><use href="#dot"/></g>"##),
+        format!(r##"{dot}<defs><g id="g"><use href="#dot"/></g></defs><use href="#g"/>"##),
+        format!(
+            r##"{dot}<pattern id="p" width="10" height="10" patternUnits="userSpaceOnUse"><use href="#dot"/></pattern><rect width="50" height="50" fill="url(#p)"/>"##
+        ),
+        r#"<symbol id="none"/><symbol id="defs"><title>Colors</title><defs><clipPath id="c"><rect width="5" height="5"/></clipPath></defs></symbol>"#
+            .into(),
+    ] {
+        let (_, w) = open(&body);
+        assert!(w.is_empty(), "{body}: {w:?}");
+    }
+}
+
 #[test]
 fn symbols_round_trip_through_export() {
     let (d, _) = open(&format!(r##"{SYMBOL}<use href="#Star" x="20" y="30"/><use href="#Star" x="120" y="60"/>"##));
