@@ -348,7 +348,20 @@ impl Importer {
             xf *= aff(s.transform());
             inner = s;
         }
+        let kept = self.uneven.kept();
+        let n = self.instance_of(&sym, g, inner, ts, xf);
+        if n.is_none() {
+            self.uneven.forget_after(kept);
+        }
+        n
+    }
+
+    /// [`Self::instance`] of the symbol `sym` for the `<use>` group `g`, mapped by `ts`: `inner` holds
+    /// the symbol's art, placed by `xf`.
+    fn instance_of(&mut self, sym: &str, g: &usvg::Group, inner: &usvg::Group, ts: Affine, xf: Affine) -> Option<Node> {
+        let outer = self.uneven.enter_symbol(xf);
         let mut kids = self.shared_children(inner, Affine::IDENTITY);
+        self.uneven.leave(outer);
         let art = match kids.len() {
             0 => return None,
             1 => Arc::unwrap_or_clone(kids.pop()?),
@@ -356,11 +369,11 @@ impl Importer {
         };
         // usvg clips a `<use>` of a symbol to its viewport: that only counts when it cuts the art.
         let whole = g.clip_path().is_none_or(|cp| uncut(cp, ts, &art, xf, &|p, m| self.clip_text(p, m)));
-        let name = match self.symbols.get(&sym) {
+        let name = match self.symbols.get(sym) {
             Some(made) if whole && made.art == without_ids(&art) && made.reuse.allows(xf) => made.name.clone(),
             Some(_) => return None,
             None => {
-                let base = self.name_of(&sym).to_string();
+                let base = self.name_of(sym).to_string();
                 let names = &self.symbol_names;
                 let name = unique_name(&base, &mut self.symbol_suffixes, |n| names.contains_key(n));
                 let doc = &self.doc;
@@ -369,7 +382,7 @@ impl Importer {
                 self.symbol_names.insert(name.clone(), self.doc.symbols.len());
                 let made = SymbolMade { name: name.clone(), art: without_ids(&art), reuse };
                 self.doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: name.clone(), art: Arc::new(art) });
-                self.symbols.insert(sym, made);
+                self.symbols.insert(sym.to_string(), made);
                 if !whole || !reuse.allows(xf) {
                     return None;
                 }
@@ -437,8 +450,7 @@ impl Importer {
                 }
                 let mut ap = Appearance { items: vec![AppearanceItem::Stroke(sl)], ..Default::default() };
                 if !non_scaling && let Some(st) = ap.stroke() {
-                    let dash = st.dash.iter().flat_map(|d| &d.pattern).fold(0.0, |longest, d| d.max(longest));
-                    off = off.max(uneven_stroke::off_by(obj.xf, st.width, dash));
+                    off = off.max(uneven_stroke::off_by(obj.xf, st.width, 0.0));
                 }
                 ap.scale_strokes(if non_scaling { self.screen } else { obj.xf.determinant().abs().sqrt() });
                 ap.set_contents_at(1);
@@ -451,7 +463,7 @@ impl Importer {
             }
             nodes.push(Arc::new(n));
         }
-        self.note_uneven(off, std::ptr::from_ref(g) as usize, &name);
+        self.note_uneven(off, &name);
         if skewed {
             let label = if name.is_empty() || made_up(&name) { "a text".to_string() } else { format!("text '{name}'") };
             self.warn(format!("non-scaling stroke on {label} approximated: the text is stretched or skewed"));
@@ -872,11 +884,14 @@ impl Importer {
         let r = pt.rect();
         let xf = m * aff(pt.transform()) * Affine::translate((r.x() as f64, r.y() as f64));
         let key = Arc::as_ptr(pt) as usize;
+        self.uneven.place_pattern(key, xf);
         if let Some(name) = self.patterns.get(&key) {
             return Paint::Pattern { pattern: name.clone(), xf };
         }
         let tile = Rect::new(0.0, 0.0, r.width() as f64, r.height() as f64);
+        let outer = self.uneven.enter_pattern(key);
         let content = self.shared_children(pt.root(), aff(pt.root().transform()));
+        self.uneven.leave(outer);
         if content.is_empty() {
             return Paint::None;
         }
@@ -897,12 +912,11 @@ impl Importer {
         Paint::Pattern { pattern: name, xf }
     }
 
-    /// Count a stroke that its mean width puts `off` from where SVG draws it ([`uneven_stroke`]): that
-    /// of the object at address `at` in the usvg tree, with element id `id`.
-    fn note_uneven(&mut self, off: f64, at: usize, id: &str) {
-        let size = self.doc.artboards.first().map_or(f64::INFINITY, |board| board.rect.width().max(board.rect.height()));
+    /// Keep a stroke that its mean width puts `off` from where SVG draws it ([`uneven_stroke`]), of the
+    /// object with element id `id`.
+    fn note_uneven(&mut self, off: f64, id: &str) {
         let name = Some(id).filter(|id| !id.is_empty() && !made_up(id)).map(|id| self.name_of(id).to_string());
-        self.uneven.note(off, size, at, name.as_deref());
+        self.uneven.note(off, name);
     }
 
     /// The fill and stroke of `p` mapped by `m`.
@@ -923,11 +937,12 @@ impl Importer {
             let scale = if self.non_scaling.contains(p.id()) {
                 self.screen
             } else {
-                // One that asked not to scale has a warning of its own ([`vector_effect::find`]).
-                let lost = self.non_scaling_lost.contains(p.id());
-                let dash = s.dasharray().into_iter().flatten().fold(0.0f32, |longest, d| longest.max(*d));
-                let off = if lost { 0.0 } else { uneven_stroke::off_by(m, s.width().get().into(), dash.into()) };
-                self.note_uneven(off, std::ptr::from_ref(p) as usize, p.id());
+                // One that asked not to scale has a warning of its own ([`vector_effect::find`]). Rounding
+                // alone makes no scale uneven.
+                if !self.non_scaling_lost.contains(p.id()) && uneven_stroke::off_by(m, 2.0, 0.0) > 1e-6 * uneven_stroke::mean(m) {
+                    let dash = if s.dasharray().is_some() { uneven_stroke::longest_dash(s, &bezpath(p.data(), Affine::IDENTITY)) } else { 0.0 };
+                    self.note_uneven(uneven_stroke::off_by(m, s.width().get().into(), dash), p.id());
+                }
                 m.determinant().abs().sqrt()
             };
             let paint = self.paint(s.paint(), m);

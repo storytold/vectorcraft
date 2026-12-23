@@ -394,7 +394,8 @@ pub(crate) fn import_finding(
     if let Some(err) = im.error {
         return Err(err);
     }
-    im.warnings.extend(im.uneven.warning());
+    let size = im.doc.artboards.first().map_or(f64::INFINITY, |board| board.rect.width().max(board.rect.height()));
+    im.warnings.extend(im.uneven.warning(size));
     if !im.sublayer_groups.is_empty() {
         for l in &mut im.doc.layers {
             promote_sublayers(Arc::make_mut(l), &im.sublayer_groups);

@@ -57,6 +57,14 @@ fn strokes_that_come_in_as_drawn_are_not_noted() {
             ring("a", "", r#"stroke-width="20" vector-effect="non-scaling-stroke""#)
         ),
         ring("a", "scale(1 .3)", r#"stroke-width="0""#),
+        // A dash longer than its path: the line is whole, or left out, under either scale.
+        ring("a", "scale(1 .99)", r#"stroke-width="2" stroke-dasharray="1000""#),
+        r#"<path transform="scale(1 .99)" d="M10 10H110" stroke="red" stroke-dasharray="1000" stroke-dashoffset="1000"/>"#.to_string(),
+        // Uneven inside a symbol, and evened out where it is placed.
+        format!(
+            r##"<symbol id="s" overflow="visible"><g opacity=".9">{}</g></symbol><use href="#s" transform="scale(1 4)"/>"##,
+            ring("a", "scale(1 .25)", wide)
+        ),
         // A difference too small to see: in the scale, and in a thin stroke.
         ring("a", "scale(1 .99)", wide),
         ring("a", "scale(1 .7)", r#"stroke-width=".5""#),
@@ -80,4 +88,64 @@ fn an_uneven_stroke_shows_at_the_size_of_the_drawing() {
     assert_eq!(notes(4000.0, &thin).len(), 1, "a stroke 10 pt wide");
     // Dashes come in longer or shorter than they are drawn, however thin the stroke is.
     assert_eq!(notes(200.0, &ring("a", "scale(1 .7)", r#"stroke-width=".5" stroke-dasharray="30 10""#)).len(), 1);
+}
+
+/// One that starts or ends on its path shows, wherever the pattern starts.
+#[test]
+fn a_dash_that_ends_on_its_path_is_measured() {
+    let line = |dashes: &str| format!(r#"<path transform="scale(1 .7)" d="M10 10H110" stroke="red" stroke-width=".5" {dashes}/>"#);
+    for (dashes, noted) in [
+        (r#"stroke-dasharray="1000""#, false),
+        (r#"stroke-dasharray="1000" stroke-dashoffset="950""#, true),
+        (r#"stroke-dasharray="1000" stroke-dashoffset="-50""#, true),
+        (r#"stroke-dasharray="60 20""#, true),
+    ] {
+        assert_eq!(!notes(200.0, &line(dashes)).is_empty(), noted, "{dashes}");
+    }
+    // Dashes start again on each subpath: two whole lines, together longer than the dash.
+    let two =
+        |dash: f64| format!(r#"<path transform="scale(1 .7)" d="M10 10H70M10 20H70" stroke="red" stroke-width=".5" stroke-dasharray="{dash}"/>"#);
+    assert_eq!((notes(200.0, &two(100.0)).len(), notes(200.0, &two(50.0)).len()), (0, 1));
+}
+
+/// A shape that can't keep its non-scaling stroke has a warning of its own, and hides no other.
+#[test]
+fn a_reused_non_scaling_stroke_hides_no_uneven_one() {
+    let reused = r##"<defs><path id="tick" d="M0 0H20" stroke="#000" stroke-width="20" vector-effect="non-scaling-stroke"/></defs><use href="#tick" transform="scale(1 .3)"/>"##;
+    assert!(notes(200.0, reused).is_empty());
+    let found = notes(200.0, &format!(r#"{reused}<path transform="scale(1 .3)" d="M10 10H110V80" fill="none" stroke="red" stroke-width="20"/>"#));
+    assert!(found.len() == 1 && found[0].starts_with("a stroke") && !found[0].contains('\''), "{found:?}");
+    // A shape in an entity gets no id, which would end the entity.
+    let svg = format!(
+        r#"<!DOCTYPE svg [<!ENTITY r "<rect width='5' height='5'/>">]><svg xmlns="http://www.w3.org/2000/svg" width="200" height="200">{reused}&r;&r;</svg>"#
+    );
+    assert!(import_with_report(&svg).is_ok());
+    let tile = r#"<!ENTITY p "<pattern id='a' width='4' height='4'><path d='M0 0H3' stroke='red' vector-effect='non-scaling-stroke'/></pattern>">"#;
+    assert!(
+        import_with_report(&format!(r#"<!DOCTYPE svg [{tile}]><svg xmlns="http://www.w3.org/2000/svg" width="200" height="200">&p;</svg>"#)).is_ok()
+    );
+}
+
+/// Strokes in a pattern or symbol are measured at the size they are placed at, the largest one for a
+/// pattern used several times.
+#[test]
+fn uneven_strokes_in_patterns_and_symbols_are_measured_where_they_are_placed() {
+    let fine = r#"<path id="p" transform="scale(1 .3)" d="M0 0H3V9" fill="none" stroke="red" stroke-width=".05"/>"#;
+    let pattern = |xf: &str| {
+        let tile = |id: &str, rest: &str| format!(r#"<pattern id="{id}" patternUnits="userSpaceOnUse" width="4" height="4" {rest}</pattern>"#);
+        format!(r##"{}<rect width="200" height="200" fill="url(#a)"/>"##, tile("a", &format!(r#"patternTransform="{xf}">{fine}"#)))
+    };
+    let symbol = |xf: &str| format!(r##"<symbol id="s" overflow="visible">{fine}</symbol><use href="#s" transform="{xf}"/>"##);
+    for (placed, large) in [("scale(1)", 0), ("scale(100)", 1)] {
+        assert_eq!(notes(200.0, &pattern(placed)).len(), large, "pattern {placed}");
+        assert_eq!(notes(200.0, &symbol(placed)).len(), large, "symbol {placed}");
+    }
+    // A small and then a large shape with one pattern in their own space.
+    let twice = |size: &str| {
+        let shape = |xf: &str| format!(r##"<g transform="{xf}"><rect width="2" height="2" fill="url(#a)"/></g>"##);
+        let tile = format!(r#"<pattern id="a" patternUnits="userSpaceOnUse" width="4" height="4">{fine}</pattern>"#);
+        notes(200.0, &format!("{tile}{}{}", shape("scale(1)"), shape(size)))
+    };
+    assert!(twice("scale(2)").is_empty());
+    assert_eq!(twice("scale(100)").len(), 1);
 }
