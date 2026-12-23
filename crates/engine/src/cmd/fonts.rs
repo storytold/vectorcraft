@@ -511,22 +511,18 @@ pub(super) fn art_fonts(d: &Document, art: &[Node]) -> BTreeSet<UsedFont> {
 }
 
 /// `n` and its subtree as [`vectorcraft_doc::swatches::walk_with_masks`] visits them, without the
-/// template layers in it. The clipping path of a clipping layer or group is visited whatever it is.
-fn walk_out_of_templates<'a>(n: &'a Node, f: &mut dyn FnMut(&'a Node)) {
-    if n.is_template() {
+/// template layers in it. In a clipping path (`clips`), whose members all shape its region, only the
+/// art of the opacity masks is visited without them.
+fn walk_out_of_templates<'a>(n: &'a Node, clips: bool, f: &mut dyn FnMut(&'a Node)) {
+    if n.is_template() && !clips {
         return;
     }
     f(n);
     if let Some(mask) = n.extras().mask.as_deref() {
-        walk_out_of_templates(&mask.art, f);
+        walk_out_of_templates(&mask.art, false, f);
     }
-    let children = n.children().map_or(&[][..], |c| c.as_slice());
-    let (clip, members) = children.split_at(usize::from(n.clips() && !children.is_empty()));
-    for c in clip {
-        vectorcraft_doc::swatches::walk_with_masks(c, f);
-    }
-    for c in members {
-        walk_out_of_templates(c, f);
+    for (i, c) in n.children().into_iter().flatten().enumerate() {
+        walk_out_of_templates(c, clips || (i == 0 && n.clips()), f);
     }
 }
 
@@ -543,7 +539,7 @@ fn fonts_of(d: &Document, art: &[Node], drawn: bool) -> BTreeSet<UsedFont> {
     let patterns = d.patterns.iter().filter(|p| !pattern_being_edited(d, &p.name)).flat_map(|p| p.art.iter().map(|a| &**a));
     for n in d.layers.iter().map(|l| &**l).chain(d.symbols.iter().map(|s| &*s.art)).chain(patterns).chain(art) {
         if drawn {
-            walk_out_of_templates(n, &mut add);
+            walk_out_of_templates(n, false, &mut add);
         } else {
             vectorcraft_doc::swatches::walk_with_masks(n, &mut add);
         }
