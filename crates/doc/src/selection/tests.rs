@@ -93,10 +93,18 @@ fn picks_go_when_two_subpaths_trade_places() {
     let squares = |at: [f64; 3]| {
         PathData::new(at.iter().flat_map(|&x| craft_geom::shapes::rectangle(craft_geom::Rect::new(x, 0.0, x + 10.0, 10.0)).subpaths).collect())
     };
-    let mut before = Document::new(100.0, 100.0);
-    let id = before.alloc_id();
-    let id = before.insert(before.default_layer(), 0, Node::path(id, squares([0.0, 20.0, 40.0]), crate::Appearance::default())).unwrap();
-    for (at, kept) in [([20.0, 0.0, 40.0], false), ([20.0, 0.0, 41.0], false), ([20.0, 40.0, 0.0], false), ([20.0, 40.0, 60.0], true)] {
+    for (was, at, kept) in [
+        ([0.0, 20.0, 40.0], [20.0, 0.0, 40.0], false),
+        ([0.0, 20.0, 40.0], [20.0, 0.0, 41.0], false),
+        ([0.0, 20.0, 40.0], [20.0, 40.0, 0.0], false),
+        ([0.0, 20.0, 40.0], [20.0, 40.0, 60.0], true),
+        // Two subpaths with the same points.
+        ([0.0, 0.0, 40.0], [40.0, 0.0, 0.0], false),
+        ([0.0, 0.0, 40.0], [40.0, 0.0, 60.0], true),
+    ] {
+        let mut before = Document::new(100.0, 100.0);
+        let id = before.alloc_id();
+        let id = before.insert(before.default_layer(), 0, Node::path(id, squares(was), crate::Appearance::default())).unwrap();
         let mut after = before.clone();
         let NodeKind::Path { path, .. } = &mut after.node_mut(id).unwrap().kind else { panic!("a path") };
         *path = squares(at);
@@ -104,7 +112,7 @@ fn picks_go_when_two_subpaths_trade_places() {
         s.set([id]);
         s.anchors.insert(id, BTreeSet::from([(0, 1)]));
         s.set_keeping_picks([id], &before, &after);
-        assert_eq!((s.objects, s.anchors.contains_key(&id)), (vec![id], kept), "{at:?}");
+        assert_eq!((s.objects, s.anchors.contains_key(&id)), (vec![id], kept), "{was:?} to {at:?}");
     }
 }
 

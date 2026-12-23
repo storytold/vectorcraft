@@ -839,22 +839,28 @@ fn keeps_numbers(before: &[&SubPath], after: &[&SubPath]) -> bool {
     if (0..was.len()).any(|i| was[i] == is[i] && points(&before[i]) != points(&after[i])) {
         return false;
     }
-    // Subpaths traded places when following each to the one whose old place it took comes back to
-    // the first. A row of them that all moved one place along does not.
-    let places: HashMap<_, usize> = was.iter().enumerate().map(|(i, points)| (points, i)).collect();
-    let took = |i: usize| if was[i] == is[i] { None } else { places.get(&is[i]).copied() };
-    let mut walk = vec![None; was.len()];
-    (0..was.len()).all(|start| {
-        let mut at = Some(start);
-        while let Some(i) = at {
-            if walk[i].is_some() {
-                return walk[i] != Some(start);
+    // Subpaths traded places when the steps from old points to new ones form a ring. A row of
+    // subpaths that all moved one place along has an end: taking the steps to points no step leaves,
+    // again and again, takes them all. Two subpaths may have the same points.
+    let mut leaving: HashMap<_, usize> = HashMap::new();
+    let mut from: HashMap<_, Vec<_>> = HashMap::new();
+    for (was, is) in was.iter().zip(&is).filter(|(was, is)| was != is) {
+        *leaving.entry(was).or_default() += 1;
+        from.entry(is).or_default().push(was);
+    }
+    let mut ends: Vec<_> = from.keys().copied().filter(|points| !leaving.contains_key(points)).collect();
+    while let Some(end) = ends.pop() {
+        for was in from.remove(end).into_iter().flatten() {
+            if let Some(steps) = leaving.get_mut(was) {
+                *steps -= 1;
+                if *steps == 0 {
+                    leaving.remove(was);
+                    ends.push(was);
+                }
             }
-            walk[i] = Some(start);
-            at = took(i);
         }
-        true
-    })
+    }
+    leaving.is_empty()
 }
 
 #[cfg(test)]
