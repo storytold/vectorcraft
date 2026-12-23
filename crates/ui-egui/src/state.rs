@@ -974,6 +974,12 @@ pub struct UiState {
     /// Inclusion flags saved while an Alt sweep is held in the Actions panel.
     #[serde(skip)]
     pub(crate) action_include_preview: Option<crate::panels::actions::IncludePreview>,
+    /// The marks from before the press that is held on the Actions panel's include or dialog cells.
+    #[serde(skip)]
+    pub(crate) action_flipped: Option<crate::panels::actions::FlippedMarks>,
+    /// Which steps of the actions have a dialog, for the list as it was last read.
+    #[serde(skip)]
+    pub(crate) action_dialog_steps: Option<crate::panels::actions::DialogStepsCache>,
     /// The Script Console's selected entries. Not saved.
     #[serde(skip)]
     pub script_console_selection: Selection<u64>,
@@ -1870,6 +1876,8 @@ impl Default for UiState {
             action_set: None,
             actions_panel: Default::default(),
             action_include_preview: None,
+            action_flipped: None,
+            action_dialog_steps: None,
             script_console_selection: Selection::default(),
             recording: None,
             recording_id: 0,

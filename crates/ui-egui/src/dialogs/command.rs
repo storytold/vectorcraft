@@ -90,7 +90,7 @@ struct Open {
 
 /// What the rows are built against: the document's colour model and its length units.
 #[derive(Clone, Copy)]
-struct Setting {
+pub(super) struct Setting {
     cmyk: bool,
     units: LengthUnits,
     /// Hairline Slivers' widths: the stroke unit (Preferences › Units › Stroke), or points when
@@ -99,7 +99,7 @@ struct Setting {
 }
 
 impl Setting {
-    fn of(app: &VectorcraftApp) -> Self {
+    pub(super) fn of(app: &VectorcraftApp) -> Self {
         Self {
             cmyk: app.session.active().is_some_and(|s| s.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk),
             // PLAN: assumed `canvas::rulers::general_lengths(&VectorcraftApp) -> LengthUnits` (cv.B5)
@@ -533,6 +533,35 @@ fn command_params(command: &str, opening: &Map<String, Value>, setting: Setting)
     keys.into_iter().filter_map(|key| row(command, key, opening.get(key)?, setting)).collect()
 }
 
+/// The rows of the dialog that playback shows for a recorded step of `command` with `params`: one for each switch,
+/// number, color, listed choice and text in them. A param that names an object, a place in the document or the order
+/// ([`STEP_REFERENCES`]) and a word of the command's own have none, and stay as recorded.
+pub(super) fn step_rows(command: &str, params: &Map<String, Value>, setting: Setting) -> Vec<Param> {
+    let mut rows = command_params(command, params, setting);
+    rows.retain(|row| match params.get(&row.key) {
+        Some(Value::Bool(_) | Value::Number(_)) => !STEP_REFERENCES.contains(&row.key.as_str()),
+        Some(Value::String(text)) => {
+            STEP_TEXTS.contains(&row.key.as_str())
+                || hex_rgb(text).is_some()
+                || choices(command, &row.key).is_some()
+                || rasterize_color_models(command, &row.key, setting.cmyk).is_some()
+        }
+        _ => false,
+    });
+    rows
+}
+
+/// The params of a recorded step that say which object, item or place it acts on ([`step_rows`]).
+const STEP_REFERENCES: &[&str] = &[
+    "action", "after", "aligned", "anchor", "artboard", "asset", "at", "before", "boundary", "byte", "caret", "child", "contour", "doc", "effect",
+    "end", "from", "glyph", "graphic", "group", "guide", "id", "image", "imageId", "index", "item", "layer", "line", "member", "node", "object",
+    "onLayer", "page", "palette", "parent", "path", "revision", "row", "segment", "set", "slice", "source", "start", "step", "stop", "subpath",
+    "target", "to", "typePath", "uid", "version",
+];
+
+/// The params of a recorded step that hold text a person writes ([`step_rows`]).
+const STEP_TEXTS: &[&str] = &["find", "message", "note", "replace", "text", "title"];
+
 /// The names of the rows of `command`'s dialog opened on `opening` (a menu item's own values), in their order, for a
 /// search: each as [`row_name`] gives it.
 pub(crate) fn row_names(app: &VectorcraftApp, lang: Lang, command: &str, opening: &Map<String, Value>) -> Vec<(String, String)> {
@@ -690,7 +719,7 @@ pub(crate) fn takes(command: &str, key: &str) -> bool {
     params.is_some_and(|params| vectorcraft_engine::check_keys(command, params, &serde_json::json!({ key: null })).is_ok())
 }
 
-/// The parameters of the commands this dialog edits that are distances.
+/// The parameters of the commands this dialog and a step's dialog ([`step_rows`]) edit that are distances.
 fn lengths(command: &str) -> &'static [&'static str] {
     match command {
         crate::addons::pathtools::CENTERLINE => &["tolerance", "minimumBranchLength"],
@@ -706,6 +735,7 @@ fn lengths(command: &str) -> &'static [&'static str] {
         "object.pathfinder.trap" => &["thickness"],
         crate::addons::cutting::BRIDGES => &["width"],
         "object.textWrap.options" => &["offset"],
+        "object.move" => &["dx", "dy"],
         crate::addons::pathtools::BOUNDING_RECTANGLE | crate::addons::pathtools::BOUNDING_CIRCLE => &["offset"],
         "object.path.cleanUp" => &["sliverWidth"],
         "select.object.hairlineSlivers" => &["width"],
