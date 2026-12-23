@@ -6,8 +6,11 @@
 //!   another, each starting where the last one ended, with the same pen and clip, join into one
 //!   path. Other strokes stay apart, each with its own caps and its own dashes. A path that is
 //!   only filled comes in with every figure closed.
-//! - A path filled with a pattern or hatched brush is filled with the average color of the
-//!   brush's tile.
+//! - A path filled with a pattern, hatched, texture or gradient brush is filled with a pattern
+//!   whose art is one image, the brush's tile, repeating from where the file starts it. Brushes
+//!   with the same tile at the same size share a pattern. A tile of one color is a solid fill, and
+//!   past [`MAX_PATTERNS`] patterns or [`MAX_TILE_PIXELS`] pixels of tiles in one file a brush
+//!   fills with the average color of its tile.
 //! - A bitmap becomes an image (its pixels as PNG) placed where the picture draws it, turned or
 //!   skewed with it.
 //! - Text becomes point type in the font the file names, underlined or struck through as the font
@@ -40,14 +43,22 @@ use vectorcraft_color::Paint;
 use vectorcraft_doc::clipnest::{Clip, Drawn, MAX_NEST, deep_clips, nest};
 use vectorcraft_doc::{
     Appearance, AppearanceItem, CharStyle, Dash, Document, FillLayer, ImageBlob, ImageObject, Justify, LayerColor, LineCap, LineJoin, Node, NodeId,
-    NodeKind, StrokeLayer, TextObject, TextRun,
+    NodeKind, PatternDef, StrokeLayer, TextObject, TextRun,
 };
 
 use super::{BAD_IMAGE, FAR_AWAY, HAIRLINE, LIMIT, MAX_NODES, around, rgb, sane};
 use crate::dib::Rgba;
 use crate::{Imported, Kind};
 
-const PATTERNS: &str = "hatched and pattern brushes are filled with their average color";
+/// Most patterns made for one file. An object finds its pattern by name among all of them.
+const MAX_PATTERNS: usize = 1000;
+/// Most pixels of brush tiles read into patterns in one file, tiles that share a pattern included.
+const MAX_TILE_PIXELS: usize = 1 << 24;
+/// Most colors of a tile whose pixels keep hard edges: a hatch or a bitmap of a few colors. One of
+/// more colors, such as a shade or a photo, is smoothed as images are.
+const HARD_COLORS: usize = 16;
+
+const PATTERNS: &str = "pattern brushes that can't be kept as patterns are filled with their average color";
 const ENDS_EARLY: &str = "the file ends early: what it held was imported";
 const TOO_MANY: &str = "objects past the most one file may hold were left out";
 const AT_LIMIT: &str = "the file or a picture inside it reached a limit on what one file may hold: what came after the limit was not read";
@@ -122,7 +133,7 @@ struct Lost {
     images: u32,
     /// Clip changes it didn't apply as the file sets them.
     clips: u32,
-    /// Raster operations drawn as a plain copy or left out.
+    /// Raster operations drawn another way or left out.
     rops: u32,
 }
 
@@ -131,10 +142,10 @@ struct Lost {
 type MadeClips = HashMap<*const ClipPath, (Arc<ClipPath>, Option<Arc<Clip>>)>;
 /// The last clip region and the clip made for it.
 type MadeRegion = (Vec<[f32; 4]>, Option<Arc<Clip>>);
-/// Brush tiles already averaged, by address: items filled with the same brush share its tile. The
-/// `Weak` keeps the address from being reused, and the tile's pixels are freed once the last item
-/// that uses it has been read.
-type Averaged = HashMap<*const craft_metafile::Tile, (Weak<craft_metafile::Tile>, Option<[u8; 4]>)>;
+/// The fills made of brush tiles, by address: items filled with the same brush share its tile. None
+/// for a clear tile. The `Weak` keeps the address from being reused, and the tile's pixels are freed
+/// once the last item that uses it has been read.
+type TileFills = HashMap<*const craft_metafile::Tile, (Weak<craft_metafile::Tile>, Option<FillLayer>)>;
 
 struct Mapper {
     /// Picture units → points.
@@ -149,11 +160,36 @@ struct Mapper {
     paths: MadeClips,
     region: Option<MadeRegion>,
     pending: Option<Pending>,
-    averaged: Averaged,
+    fills: TileFills,
+    /// The names of the patterns made, by the key of their image and the size of its pixels (the
+    /// bits of the width and height in points).
+    patterns: HashMap<(String, [u64; 2]), String>,
+    /// Pixels of brush tiles that may still be read into patterns.
+    tile_pixels: usize,
 }
 
 fn color(c: [u8; 4]) -> Paint {
     rgb([c[0], c[1], c[2]])
+}
+
+/// A fill of one color; None for a clear one.
+fn solid(c: [u8; 4]) -> Option<FillLayer> {
+    let mut f = FillLayer::new(color(c));
+    f.opacity = f32::from(c[3]) / 255.0;
+    (c[3] > 0).then_some(f)
+}
+
+/// Whether a tile has at most [`HARD_COLORS`] colors.
+fn few_colors(rgba: &[u8]) -> bool {
+    let mut seen: Vec<[u8; 4]> = Vec::with_capacity(HARD_COLORS);
+    rgba.as_chunks::<4>().0.iter().all(|p| {
+        let known = seen.contains(p);
+        if !known && seen.len() < HARD_COLORS {
+            seen.push(*p);
+            return true;
+        }
+        known
+    })
 }
 
 /// The average color of a tile's pixels, weighted by their alpha, and their average alpha; None
@@ -191,7 +227,9 @@ impl Mapper {
             paths: HashMap::new(),
             region: None,
             pending: None,
-            averaged: HashMap::new(),
+            fills: HashMap::new(),
+            patterns: HashMap::new(),
+            tile_pixels: MAX_TILE_PIXELS,
         }
     }
 
@@ -231,6 +269,7 @@ impl Mapper {
                         bp.extend(shapes::rectangle(Rect::new(f64::from(*x0), f64::from(*y0), f64::from(*x1), f64::from(*y1))).to_bezpath());
                     }
                     bp.apply_affine(self.xf);
+                    craft_metafile::pull_in_boxes(&mut bp, LIMIT);
                     if !sane(bp.bounding_box()) {
                         self.warn(FAR_AWAY);
                         return None;
@@ -247,7 +286,9 @@ impl Mapper {
             let made = match self.paths.get(&key) {
                 Some((_, made)) => made.clone(),
                 None => {
-                    let bp = self.path(&c.segs);
+                    let mut bp = self.path(&c.segs);
+                    // A clip to the outside of a shape has a rectangle around the whole drawing.
+                    craft_metafile::pull_in_boxes(&mut bp, LIMIT);
                     if !sane(bp.bounding_box()) {
                         self.warn(FAR_AWAY);
                         return None;
@@ -313,17 +354,12 @@ impl Mapper {
     /// A path node painted with `fill` and `stroke`; None when neither shows. A path that is only
     /// filled has every figure closed, as a fill closes it: a figure a file fills without closing
     /// it (FILLPATH without CLOSEFIGURE) comes in as a closed path.
-    fn path_node(&self, bp: BezPath, fill: Option<[u8; 4]>, stroke: Option<([u8; 4], f32, &LineStyle)>, even_odd: bool) -> Option<Node> {
+    fn path_node(&self, bp: BezPath, fill: Option<FillLayer>, stroke: Option<([u8; 4], f32, &LineStyle)>, even_odd: bool) -> Option<Node> {
         if bp.elements().is_empty() {
             return None;
         }
         let bp = if stroke.is_none() { closed_figures(&bp) } else { bp };
-        let mut items = vec![];
-        if let Some(c) = fill.filter(|c| c[3] > 0) {
-            let mut f = FillLayer::new(color(c));
-            f.opacity = f32::from(c[3]) / 255.0;
-            items.push(AppearanceItem::Fill(f));
-        }
+        let mut items: Vec<_> = fill.map(AppearanceItem::Fill).into_iter().collect();
         if let Some((c, w, line)) = stroke.filter(|s| s.0[3] > 0) {
             items.push(AppearanceItem::Stroke(self.stroke_layer(c, w, line)));
         }
@@ -379,19 +415,16 @@ impl Mapper {
                 }
                 self.flush();
                 let stroke = stroke.map(|(c, w)| (c, w, &line));
-                if let Some(n) = self.path_node(bp, fill, stroke, even_odd) {
+                if let Some(n) = self.path_node(bp, fill.and_then(solid), stroke, even_odd) {
                     self.push(chain, n);
                 }
             }
             Item::Pattern { segs, even_odd, tile, region, clips } => {
                 self.flush();
                 let Some(chain) = self.chain(region, &clips) else { return };
-                let Some(c) = self.averaged.entry(Arc::as_ptr(&tile)).or_insert_with(|| (Arc::downgrade(&tile), average(&tile.rgba))).1 else {
-                    return;
-                };
-                self.warn(PATTERNS);
+                let Some(fill) = self.tile_fill(&tile) else { return };
                 let bp = self.path(&segs);
-                if let Some(n) = self.path_node(bp, Some(c), None, even_odd) {
+                if let Some(n) = self.path_node(bp, Some(fill), None, even_odd) {
                     self.push(chain, n);
                 }
             }
@@ -422,6 +455,68 @@ impl Mapper {
                 self.text(&t, chain);
             }
         }
+    }
+
+    /// The fill of a brush tile: a solid color, a pattern, or the tile's average color when no more
+    /// patterns fit. None for a clear tile.
+    fn tile_fill(&mut self, tile: &Arc<craft_metafile::Tile>) -> Option<FillLayer> {
+        if let Some((_, fill)) = self.fills.get(&Arc::as_ptr(tile)) {
+            return fill.clone();
+        }
+        let average = average(&tile.rgba);
+        let one = tile.rgba.as_chunks::<4>().0.windows(2).all(|w| w[0] == w[1]);
+        let fill = average.and_then(|c| {
+            if one {
+                return solid(c);
+            }
+            let pattern = self.pattern(tile).map(FillLayer::new);
+            if pattern.is_none() {
+                self.warn(PATTERNS);
+            }
+            pattern.or_else(|| solid(c))
+        });
+        self.fills.insert(Arc::as_ptr(tile), (Arc::downgrade(tile), fill.clone()));
+        fill
+    }
+
+    /// A pattern paint that repeats `tile` as the file places it. None past the limits, and for a
+    /// tile whose size or place no pattern can have.
+    fn pattern(&mut self, tile: &craft_metafile::Tile) -> Option<Paint> {
+        let (width, height) = (tile.width, tile.height);
+        // The size of one pixel and the tile's first corner, in points.
+        let [kx, _, _, ky, ..] = self.xf.as_coeffs();
+        let (x, y) = (f64::from(tile.cell[0]) * kx, f64::from(tile.cell[1]) * ky);
+        let size = Rect::new(0.0, 0.0, x * f64::from(width), y * f64::from(height));
+        let at = self.xf * Point::new(f64::from(tile.origin[0]), f64::from(tile.origin[1]));
+        // A pattern's sides are at least a thousandth of a point.
+        if !sane(size) || size.width() < 1e-3 || size.height() < 1e-3 || !sane(size + at.to_vec2()) {
+            return None;
+        }
+        let pixels = (width as usize).checked_mul(height as usize).filter(|n| *n <= self.tile_pixels)?;
+        self.tile_pixels -= pixels;
+        let blob = ImageBlob::new("image/png", Rgba { width, height, pixels: tile.rgba.clone() }.to_png().ok()?);
+        let key = blob.content_key();
+        let shared = (key.clone(), [x.to_bits(), y.to_bits()]);
+        let xf = Affine::translate(at.to_vec2());
+        if let Some(name) = self.patterns.get(&shared) {
+            return Some(Paint::Pattern { pattern: name.clone(), xf });
+        }
+        if self.patterns.len() >= MAX_PATTERNS {
+            return None;
+        }
+        self.doc.images.entry(key.clone()).or_insert(blob);
+        let scale = Affine::scale_non_uniform(x, y);
+        let im = ImageObject { key, width, height, xf: scale, link: None, placement: Default::default(), pixels: None };
+        let mut art = Node::new(self.doc.alloc_id(), NodeKind::Image(Box::new(im)));
+        if few_colors(&tile.rgba) {
+            art.extras_mut().pixelated = true;
+        }
+        let name = format!("Pattern {}", self.patterns.len() + 1);
+        let mut def = PatternDef::new(&name, vec![Arc::new(art)]);
+        def.tile = size;
+        self.doc.patterns.push(def);
+        self.patterns.insert(shared, name.clone());
+        Some(Paint::Pattern { pattern: name, xf })
     }
 
     /// An image whose unit square `unit` places in the picture.
@@ -673,7 +768,7 @@ impl Mapper {
             return None;
         }
         cells.apply_affine(xf);
-        self.path_node(cells, Some(bg), None, false)
+        self.path_node(cells, solid(bg), None, false)
     }
 
     /// One line of text with advances `adv` (points along the baseline) for its characters
@@ -744,7 +839,7 @@ impl Mapper {
             if !gap.elements().is_empty() {
                 let mut gap = gap;
                 gap.apply_affine(text.xf);
-                if let Some(n) = self.path_node(gap, Some(line.color), None, false) {
+                if let Some(n) = self.path_node(gap, solid(line.color), None, false) {
                     out.texts.push(n);
                 }
             }
@@ -786,7 +881,7 @@ impl Mapper {
         let n = lost.rops;
         if n > 0 {
             self.warnings.push(format!(
-                "{n} raster operation{} other than a plain copy (masks, inversions) {} drawn as a plain copy or left out",
+                "{n} raster operation{} VectorCraft doesn't play (such as inverting what is below) {} drawn another way or left out",
                 s(n),
                 was(n)
             ));
@@ -1134,4 +1229,80 @@ pub(crate) fn convert(pic: craft_metafile::Picture) -> crate::Picture {
         p.warnings.push("the picture draws nothing VectorCraft reads".to_string());
     }
     p
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RED: [u8; 4] = [255, 0, 0, 255];
+    const BLUE: [u8; 4] = [0, 0, 255, 255];
+
+    fn tile(px: &[[u8; 4]], width: u32, origin: [f32; 2]) -> Arc<craft_metafile::Tile> {
+        let height = px.len() as u32 / width;
+        Arc::new(craft_metafile::Tile { width, height, rgba: px.concat(), cell: [0.5, 0.25], origin, sampled: false })
+    }
+
+    fn placed(m: &mut Mapper, tile: &Arc<craft_metafile::Tile>) -> (String, Affine) {
+        let Some(Paint::Pattern { pattern, xf }) = m.tile_fill(tile).map(|f| f.paint) else { panic!("a pattern") };
+        (pattern, xf)
+    }
+
+    #[test]
+    fn a_tile_is_placed_where_the_file_starts_it_and_shared_by_its_look() {
+        // Two points a unit across, four down.
+        let mut m = Mapper::new(100.0, 100.0, (2.0, 4.0));
+        let (first, xf) = placed(&mut m, &tile(&[RED, BLUE], 2, [-3.0, 5.0]));
+        assert_eq!(xf, Affine::translate((-6.0, 20.0)));
+        assert_eq!(m.doc.pattern(&first).map(|p| p.tile), Some(Rect::new(0.0, 0.0, 2.0, 1.0)));
+        // The same tile started elsewhere is the same pattern; another tile, or the same one at
+        // another size, is not.
+        let (again, xf) = placed(&mut m, &tile(&[RED, BLUE], 2, [0.0, 0.0]));
+        assert_eq!((again, xf), (first.clone(), Affine::IDENTITY));
+        assert_ne!(placed(&mut m, &tile(&[RED, BLUE], 1, [0.0, 0.0])).0, first);
+        let mut large = tile(&[RED, BLUE], 2, [0.0, 0.0]);
+        Arc::make_mut(&mut large).cell = [1.0, 1.0];
+        assert_ne!(placed(&mut m, &large).0, first);
+        assert_eq!(m.doc.patterns.len(), 3);
+        assert_eq!(m.doc.images.len(), 2);
+        assert!(m.warnings.is_empty(), "{:?}", m.warnings);
+        // A clear tile paints nothing.
+        assert!(m.tile_fill(&tile(&[[0; 4]; 4], 2, [0.0, 0.0])).is_none());
+    }
+
+    #[test]
+    fn tiles_of_many_colors_are_smoothed_as_images_are() {
+        let shade = |n: u8| -> Vec<[u8; 4]> { (0..n).map(|i| [i, i, i, 255]).collect() };
+        let mut m = Mapper::new(100.0, 100.0, (1.0, 1.0));
+        for (colors, hard) in [(16, true), (17, false)] {
+            let (name, _) = placed(&mut m, &tile(&shade(colors), u32::from(colors), [0.0, 0.0]));
+            assert_eq!(m.doc.pattern(&name).map(|p| p.art[0].extras().pixelated), Some(hard), "{colors} colors");
+        }
+    }
+
+    #[test]
+    fn tile_pixels_past_the_limit_fill_with_the_average_color() {
+        let mut m = Mapper::new(100.0, 100.0, (1.0, 1.0));
+        m.tile_pixels = 5;
+        let four = tile(&[RED, BLUE, BLUE, RED], 2, [0.0, 0.0]);
+        let (name, _) = placed(&mut m, &four);
+        // Used again, a tile is not read again.
+        assert_eq!(placed(&mut m, &four).0, name);
+        assert_eq!((m.tile_pixels, m.warnings.len()), (1, 0));
+        let fill = m.tile_fill(&tile(&[RED, RED, BLUE, BLUE], 2, [0.0, 0.0])).unwrap();
+        assert_eq!(fill.paint.color().map(|c| c.to_rgba8(1.0)), Some([128, 0, 128, 255]));
+        assert_eq!(m.warnings, [PATTERNS]);
+        assert_eq!((m.tile_pixels, m.doc.patterns.len()), (1, 1));
+    }
+
+    #[test]
+    fn a_tile_no_pattern_can_have_fills_with_its_average_color() {
+        for (cell, origin) in [([1.0e-6, 1.0], [0.0, 0.0]), ([1.0, 1.0], [1.0e9, 0.0]), ([f32::MAX, 1.0], [0.0, 0.0]), ([-1.0, 1.0], [0.0, 0.0])] {
+            let mut m = Mapper::new(100.0, 100.0, (1.0, 1.0));
+            let mut t = tile(&[RED, BLUE], 2, origin);
+            Arc::make_mut(&mut t).cell = cell;
+            let fill = m.tile_fill(&t).unwrap();
+            assert!(fill.paint.color().is_some() && m.doc.patterns.is_empty(), "{cell:?} {origin:?}");
+        }
+    }
 }
