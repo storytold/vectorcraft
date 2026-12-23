@@ -324,10 +324,43 @@ fn a_package_never_replaces_the_file_an_import_left_things_out_of() {
     let e = s.execute("file.package", &package).unwrap_err().to_string();
     assert!(e.contains("would be overwritten"), "{e}");
     assert_eq!(std::fs::read(&original).unwrap(), b"the original");
+    // So is a path to it through a folder that the package would make first.
+    let through = json!({"folder": dir.0.join("new").join(".."), "name": "handoff"});
+    let e = s.execute("file.package", &through).unwrap_err().to_string();
+    assert!(e.contains("would be overwritten"), "{e}");
+    assert_eq!(std::fs::read(&source).unwrap(), b"the original");
+    assert!(!dir.0.join("new").exists(), "no folder is made before the check");
     // Read whole, the file is replaced as any other file there.
     s.doc_mut().unwrap().import_losses.clear();
     run(&mut s, "file.package", package);
     assert_ne!(std::fs::read(&source).unwrap(), b"the original");
+}
+
+/// A path that comes to lead to a kept file while the package is written is refused when its turn
+/// comes.
+#[test]
+fn a_package_checks_each_file_right_before_writing_it() {
+    let dir = Folder::new("package-late-link");
+    let mut s = poster(&dir);
+    let original = dir.file("original.vectorcraft");
+    write(&original, b"the original");
+    s.doc_mut().unwrap().imported_from = Some(original.clone());
+    s.doc_mut().unwrap().import_losses = vec!["hidden layers".into()];
+    let report = dir.0.join("handoff").join("poster Report.txt");
+    let package = s.prepare_package(&json!({"folder": dir.0, "name": "handoff"})).unwrap();
+    let mut written = vec![];
+    let e = package
+        .write(&mut |path, _| {
+            if written.is_empty() {
+                std::fs::hard_link(&original, &report).unwrap();
+            }
+            written.push(std::path::PathBuf::from(path));
+            Ok(())
+        })
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("poster Report.txt") && e.contains("would be overwritten"), "{e}");
+    assert!(!written.is_empty() && !written.contains(&report), "{written:?}");
 }
 
 #[test]

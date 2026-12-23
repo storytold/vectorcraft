@@ -102,6 +102,24 @@ fn an_export_that_names_its_files_does_not_replace_a_lossy_source_unacknowledged
     }
 }
 
+/// A folder that is not there yet, followed by `..`, does not hide the source file: the export
+/// would make that folder, and its files would then land on the source.
+#[test]
+fn a_folder_still_to_be_made_does_not_hide_a_lossy_source() {
+    let dir = TempDir::new("lossy-exports-through");
+    let mut s = session();
+    let mut p = json!({"folder": dir.to_string_lossy(), "formats": [{"format": "svg"}]});
+    let source = last_file(&run(&mut s, SCREENS, &p));
+    std::fs::write(&source, b"the original").unwrap();
+    read_with_losses(&mut s, &source);
+    p["folder"] = json!(dir.join("new").join("deeper").join("..").join("..").to_string_lossy());
+    let e = s.execute(SCREENS, &p).unwrap_err().to_string();
+    assert!(e.contains("left things out"), "{e}");
+    assert_eq!(files_under(&dir), [source.as_path()]);
+    assert_eq!(std::fs::read(&source).unwrap(), b"the original");
+    assert!(!dir.join("new").exists(), "no folder is made before the check");
+}
+
 /// `acknowledgeLoss` holds for the export it is given to: the settings Export for Screens remembers
 /// leave it out, and the next export is refused again.
 #[test]

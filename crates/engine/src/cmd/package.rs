@@ -713,6 +713,7 @@ fn collect_and_write(
             let paths: Vec<String> = entries.iter().map(|(rel, _)| root.join(rel).to_string_lossy().into_owned()).collect();
             let guard = PackageDestinations { paths: paths.iter().map(PathBuf::from).collect(), sources };
             guard.check_remaining(0)?;
+            let check = guard.checking();
             *destinations = Some(guard);
             let replaced = replaced(replace_check.as_ref(), paths.iter().map(String::as_str));
             if !replaced.is_empty() {
@@ -723,6 +724,8 @@ fn collect_and_write(
                 if let Some(dir) = path.parent() {
                     create_dir(&dir.to_string_lossy())?;
                 }
+                // Again right before the write: the path may lead to one of those files by now.
+                check(&path)?;
                 write(&path.to_string_lossy(), bytes)?;
             }
             out["folder"] = json!(root.to_string_lossy());
@@ -748,10 +751,19 @@ impl PackageDestinations {
     /// Refuse remaining destinations resolving to the original document, the file it was read from
     /// when reading it left things out, or a collected source, as a hard link does too.
     pub fn check_remaining(&self, completed: usize) -> Result<()> {
+        let check = self.checking();
+        self.paths.iter().skip(completed).try_for_each(|path| check(path))
+    }
+
+    /// The check of [`PackageDestinations::check_remaining`] for one destination, to run right
+    /// before each write. The files to keep are resolved once, here.
+    pub fn checking(&self) -> impl Fn(&Path) -> Result<()> + use<> {
         let sources = super::fileio::KnownFiles::new(self.sources.iter().map(String::as_str));
-        match self.paths.iter().skip(completed).find(|path| sources.contains(path)) {
-            Some(path) => Err(bad(C, format!("`{}` would be overwritten by the package: choose a different folder or name", path.display()))),
-            None => Ok(()),
+        move |path| {
+            if sources.contains(path) {
+                return Err(bad(C, format!("`{}` would be overwritten by the package: choose a different folder or name", path.display())));
+            }
+            Ok(())
         }
     }
 }

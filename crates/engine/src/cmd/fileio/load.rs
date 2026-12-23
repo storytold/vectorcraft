@@ -2424,10 +2424,40 @@ pub fn losses_summary(losses: &[String]) -> String {
     what
 }
 
+/// The real path of the file at `path` when it is there. An export makes the folders its files go
+/// in, so a `..` after a folder that is not there yet leads back out of it: that folder and its `..`
+/// are left out.
+fn real_file(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    use std::path::Component;
+
+    if let Ok(real) = std::fs::canonicalize(path) {
+        return Some(real);
+    }
+    if !path.components().any(|c| c == Component::ParentDir) {
+        return None;
+    }
+    let mut at = std::path::PathBuf::new();
+    // How many of the last names of `at` are not there.
+    let mut missing = 0_usize;
+    for component in path.components() {
+        if component == Component::ParentDir && missing > 0 {
+            at.pop();
+            missing -= 1;
+            continue;
+        }
+        at.push(component);
+        let gone = || std::fs::symlink_metadata(&at).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+        if missing > 0 || gone() {
+            missing += 1;
+        }
+    }
+    std::fs::canonicalize(at).ok()
+}
+
 /// Do `a` and `b` name one file (spelled differently, or through a symbolic or hard link)?
 pub(crate) fn same_file(a: &str, b: &str) -> bool {
-    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        (Ok(a), Ok(b)) => a == b || same_identity(&a, &b),
+    match (real_file(a.as_ref()), real_file(b.as_ref())) {
+        (Some(a), Some(b)) => a == b || same_identity(&a, &b),
         _ => a == b,
     }
 }
@@ -2436,60 +2466,48 @@ pub(crate) fn same_file(a: &str, b: &str) -> bool {
 /// [`same_file`] does.
 pub(crate) struct KnownFiles {
     paths: std::collections::HashSet<std::path::PathBuf>,
-    /// The device and inode of each.
-    #[cfg(unix)]
+    /// The [`file_id`] of each.
     ids: std::collections::HashSet<(u64, u64)>,
 }
 
 impl KnownFiles {
     pub(crate) fn new<'a>(files: impl IntoIterator<Item = &'a str>) -> Self {
         let paths: std::collections::HashSet<_> = files.into_iter().filter_map(|f| std::fs::canonicalize(f).ok()).collect();
-        #[cfg(unix)]
-        let ids = paths.iter().filter_map(|p| unix_id(p)).collect();
-        Self {
-            paths,
-            #[cfg(unix)]
-            ids,
-        }
+        let ids = paths.iter().filter_map(|p| file_id(p)).collect();
+        Self { paths, ids }
     }
 
     /// Whether the file `path`, when it is there, is one of them.
     pub(crate) fn contains(&self, path: &std::path::Path) -> bool {
-        let Ok(path) = std::fs::canonicalize(path) else { return false };
-        if self.paths.contains(&path) {
-            return true;
-        }
-        #[cfg(unix)]
-        {
-            unix_id(&path).is_some_and(|id| self.ids.contains(&id))
-        }
-        #[cfg(not(unix))]
-        {
-            self.paths.iter().any(|known| same_identity(known, &path))
-        }
+        let Some(path) = real_file(path) else { return false };
+        self.paths.contains(&path) || file_id(&path).is_some_and(|id| self.ids.contains(&id))
     }
 }
 
-#[cfg(unix)]
-fn unix_id(path: &std::path::Path) -> Option<(u64, u64)> {
-    use std::os::unix::fs::MetadataExt;
-    std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
-}
-
-/// Are the existing files `a` and `b` one file under two names (hard links)? On Unix by device
-/// and inode, on Windows by volume and file index.
-fn same_identity(a: &std::path::Path, b: &std::path::Path) -> bool {
+/// What the names of the file at `path` (hard links) have in common: its device and inode on Unix,
+/// its volume serial number and file index on Windows, where it is opened for them with no read or
+/// write access. None where the system gives none.
+fn file_id(path: &std::path::Path) -> Option<(u64, u64)> {
     #[cfg(unix)]
     {
-        matches!((unix_id(a), unix_id(b)), (Some(a), Some(b)) if a == b)
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
     }
     #[cfg(windows)]
     {
-        ::same_file::is_same_file(a, b).unwrap_or(false)
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let file = std::fs::OpenOptions::new().access_mode(0).open(path).ok()?;
+        let info = winapi_util::file::information(&file).ok()?;
+        Some((info.volume_serial_number(), info.file_index()))
     }
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = (a, b);
-        false
+        let _ = path;
+        None
     }
+}
+
+/// Are the existing files `a` and `b` one file under two names (hard links)?
+fn same_identity(a: &std::path::Path, b: &std::path::Path) -> bool {
+    matches!((file_id(a), file_id(b)), (Some(a), Some(b)) if a == b)
 }
