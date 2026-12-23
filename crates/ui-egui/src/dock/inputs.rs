@@ -238,6 +238,7 @@ pub(super) fn panel(app: &VectorcraftApp, ctx: &Context, id: &str) -> u64 {
                     prefs.override_char_color,
                     prefs.fade_region_outside_artboard,
                     prefs.artboard_update_while_dragging,
+                    prefs.convert_to_artboards_offset,
                     (session.tool_id() == "eyedropper").then_some(prefs.eyedropper),
                 ),
                 (character(app, ctx), stroke_profiles(app, ctx), length_format(app)),
@@ -271,6 +272,7 @@ pub(super) fn panel(app: &VectorcraftApp, ctx: &Context, id: &str) -> u64 {
 pub(super) fn pending(app: &VectorcraftApp, ctx: &Context, id: &str) -> bool {
     let ui = &app.ui;
     match id {
+        "anchorInspector" => app.addon_panels.options_focus.is_some(),
         "appearance" => ui.appearance_panel.memo_pending(ctx),
         "assetExport" => app
             .session

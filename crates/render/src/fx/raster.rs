@@ -1,6 +1,9 @@
 use super::entries::{Drawn, Inputs, Made, raster_bytes};
 use super::work::RasterCharge;
-use super::{Affine, Document, EdgeMode, Filter, FilterPrimitive, Frame, RasterFx, Rect, RenderContext, Renderer, Vec2, effects, peniko};
+use super::{
+    Affine, Document, EdgeMode, Filter, FilterPrimitive, Frame, PixelFx, RasterFx, Rect, RenderContext, Renderer, SmartBlurMode, Vec2, effects,
+    peniko,
+};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -557,12 +560,58 @@ pub(super) fn hard_edged(chain: &[&RasterFx], px: f64) -> bool {
     matches!(chain.first(), Some(RasterFx::Rasterize(r)) if !r.anti_alias && r.cell(72.0) >= px)
 }
 
-/// The destination ink plane or black coverage when `chain` holds a transparent Bitmap Rasterize.
-/// The effects run in screen colors using a source that may be blended in both ink planes.
-/// The finished raster is converted into the destination plane.
-pub(super) fn bitmap_plane(ink: super::Ink, chain: &[&RasterFx]) -> Option<super::Ink> {
-    let clears = |fx: &&RasterFx| matches!(fx, RasterFx::Rasterize(r) if transparent_bitmap(r));
-    ((ink.is_plane() || ink.base() == super::Ink::BlackCoverage) && chain.iter().any(clears)).then_some(ink)
+/// The destination ink plane or black coverage when `chain` holds an effect that reads whole
+/// colors ([`reads_whole_color`]). The effects run in screen colors using a source that may be
+/// blended in both ink planes. The finished raster is converted into the destination plane.
+pub(super) fn separated_plane(ink: super::Ink, chain: &[&RasterFx]) -> Option<super::Ink> {
+    ((ink.is_plane() || ink.base() == super::Ink::BlackCoverage) && chain.iter().any(|fx| reads_whole_color(fx))).then_some(ink)
+}
+
+/// Whether `fx` decides its pixels from the art's whole color, which one ink plane or one plate
+/// alone does not show: a Rasterize to a transparent Bitmap, and the filters that draw the art
+/// again from its tones ([`redraws_tones`]).
+pub(super) fn reads_whole_color(fx: &RasterFx) -> bool {
+    match fx {
+        RasterFx::Rasterize(r) => transparent_bitmap(r),
+        RasterFx::Pixel(p) => redraws_tones(p),
+        _ => false,
+    }
+}
+
+/// Whether `fx` draws the art again from its tones instead of adjusting its colors: the Sketch
+/// filters except Plaster and Water Paper, which keep the art's colors, Neon Glow, and Glowing
+/// Edges and Smart Blur's Edge Only mode, which draw bright lines on black. On each ink plane
+/// alone they would take the ink the plane lacks for white and paint the finished picture once
+/// per plane.
+pub(super) fn redraws_tones(fx: &PixelFx) -> bool {
+    match fx {
+        // Without pressure or without either area, the art stays as it is.
+        PixelFx::ChalkCharcoal { chalk, charcoal, pressure } => *pressure > 0.0 && (*chalk > 0.0 || *charcoal > 0.0),
+        PixelFx::BasRelief { .. }
+        | PixelFx::Charcoal { .. }
+        | PixelFx::Chrome { .. }
+        | PixelFx::ConteCrayon { .. }
+        | PixelFx::GraphicPen { .. }
+        | PixelFx::HalftonePattern { .. }
+        | PixelFx::NotePaper { .. }
+        | PixelFx::Photocopy { .. }
+        | PixelFx::Reticulation { .. }
+        | PixelFx::Stamp { .. }
+        | PixelFx::TornEdges { .. }
+        | PixelFx::NeonGlow { .. }
+        | PixelFx::GlowingEdges { .. }
+        | PixelFx::SmartBlur { mode: SmartBlurMode::EdgeOnly, .. } => true,
+        _ => false,
+    }
+}
+
+/// Whether a visible effect among those of `effects` that [`Renderer::raster_fx`] draws reads the
+/// art's whole color ([`reads_whole_color`]), so that Separations Preview gives it the art in its
+/// own colors and shows the finished pixels on the visible plates.
+pub(crate) fn draws_from_whole_color(effects: &[vectorcraft_doc::Effect]) -> bool {
+    draws_transparent_bitmap(effects)
+        || (effects.iter().any(|e| e.visible && crate::effects::PIXEL_EFFECTS.contains(&e.id.as_str()))
+            && crate::effects::raster_effects(effects).iter().any(|fx| matches!(fx, RasterFx::Pixel(p) if redraws_tones(p))))
 }
 
 /// Whether a Rasterize to a Bitmap on a transparent background is among the visible Rasterize
@@ -588,8 +637,8 @@ pub(super) fn transparent_bitmap(r: &crate::effects::Rasterize) -> bool {
 }
 
 /// Separate `pixels`, premultiplied RGBA8 in screen colors, into `plane` when there is one
-/// ([`bitmap_plane`]).
-pub(super) fn separate_bitmap(plane: Option<super::Ink>, pixels: &mut [u8]) {
+/// ([`separated_plane`]).
+pub(super) fn separate_pixels(plane: Option<super::Ink>, pixels: &mut [u8]) {
     if let Some(plane) = plane {
         plane.separate(pixels);
     }
