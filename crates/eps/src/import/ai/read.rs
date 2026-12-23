@@ -726,6 +726,16 @@ struct Reader<'a> {
     clip_fills: HashSet<NodeId>,
     /// Groups closed as an object's drawn look (`9 () XW`).
     looks: HashSet<NodeId>,
+    /// How many times, so far, the art had something that didn't come in with its own outline, shown
+    /// or not: something that isn't read, an object that kept its drawn look, a placed file, a blend,
+    /// an envelope or another plug-in's group.
+    skipped: usize,
+    /// The groups (compound paths, clipping groups and text that was never updated too) with
+    /// something [`Self::skipped`] in them, at any depth, and those that are such a thing
+    /// themselves (a placed PDF's art, the drawn art of a blend or an envelope) or that type will
+    /// clip ([`Self::type_clips`]). A group's own fills and strokes paint its members' outlines, so
+    /// one of these keeps its drawn look when its style has any ([`Self::style_marker`]).
+    partly_read: HashSet<NodeId>,
     /// Straight `(N) *` guide paths painted directly on a layer, by id: their two points in art
     /// space. [`Reader::finish`] makes the ruler guides among them guides of their layer.
     ruler_guides: HashMap<NodeId, (Point, Point)>,
@@ -1045,6 +1055,8 @@ impl<'a> Reader<'a> {
             envelopes_drawn: Vec::new(),
             clip_fills: HashSet::new(),
             looks: HashSet::new(),
+            skipped: 0,
+            partly_read: HashSet::new(),
             ruler_guides: HashMap::new(),
             compound_groups: HashSet::new(),
             text_looks: HashMap::new(),

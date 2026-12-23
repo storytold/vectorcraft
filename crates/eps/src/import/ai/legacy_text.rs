@@ -1074,6 +1074,7 @@ impl Reader<'_> {
                 f.clips.push(f.children.len());
             }
             self.add(node, t.hidden || hidden)?;
+            self.skipped += usize::from(unread);
             // A type path fill or stroke whose pattern isn't read is left out with a warning; the
             // type is kept rather than replaced by page art, which would match only its frame or
             // path and drop the characters.

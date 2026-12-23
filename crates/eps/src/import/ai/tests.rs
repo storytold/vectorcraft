@@ -9667,6 +9667,90 @@ fn a_group_with_its_own_fill_comes_in_as_the_group_with_that_fill() {
     let style = fill_style("Shade", "1 (A) 0 0 0 1 1 0 0 1 0 0 Bg\n");
     let r = read_ok(&format!("%AI9_BeginArtStyles\n{style}%AI9_EndArtStyles\n{defs}{}", layer(&group("Shade"))));
     assert!(r.warnings.iter().any(|w| w.contains("drawn look")), "{:?}", r.warnings);
+    assert_two_blue_squares(&r.doc, "a gradient");
+}
+
+/// The art of `doc` is one drawn look: a group of two blue squares, with no paint of its own.
+fn assert_two_blue_squares(doc: &Document, what: &str) {
+    let a = art(doc);
+    let [look] = a.as_slice() else { panic!("{what}: {a:#?}") };
+    assert!(look.appearance.items.is_empty(), "{what}: {look:#?}");
+    let fills: Vec<_> = look.children().unwrap().iter().map(|c| fill(c).color()).collect();
+    assert_eq!(fills, [Some(Color::rgb(0.0, 0.0, 1.0)); 2], "{what}: {look:#?}");
+}
+
+/// A group's own fill paints its members' outlines, so the group keeps its drawn look when a member
+/// has no outline to paint (a symbol instance), isn't read, or came in as its own drawn look.
+#[test]
+fn a_group_with_its_own_fill_keeps_its_look_over_a_member_without_its_own_outline() {
+    let square = |x: f64| format!("{RED}{}f\n", rect_path(x, 0.0, x + 10.0, 10.0));
+    let look = format!("0 0 0 0 0 0 1 Xa\n{}f\n{}f\n", rect_path(0.0, 0.0, 10.0, 10.0), rect_path(20.0, 0.0, 30.0, 10.0));
+    let at = [1.0, 0.0, 0.0, -1.0, 25.0, 5.0];
+    let group = |member: String| format!("u\n{}{member}U\n", square(0.0));
+    // Text that was never updated, whose art stands for it as a group.
+    let text = |member: String| format!("/ArtLegacyText :\nX=\n{}{}{member}X+\n /AI11TextFrameGroup ,\n;\n", square(0.0), square(20.0));
+    let styled = format!("0 Ae\nu\n{0}U\n{0}1 (Absent) XW\n", square(20.0));
+    // An image that names no file, so that it is left out.
+    let image = raster7("", "[ 1 0 0 1 0 0 ]", (2, 2), "XF", "");
+    // Type whose area's fill is a pattern the file doesn't have.
+    let area = format!(
+        "1 To\n1 0 0 1 20 10 0 Tp\n(Absent) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n{}f\nTP\n0 Tr\n0 0 0 1 k\n/_Helvetica 12 Tf\n(a) Tx\nTO\n",
+        rect_path(20.0, 0.0, 30.0, 10.0)
+    );
+    // A blend whose record can't be read, so that its drawn steps stay.
+    let garbled = "(Adobe Path Blends) 1 0 16 XP\n%00112233445566778899AABBCCDDEEFF\n";
+    let blend = blend_file("%_10 50 m\n%_110 50 L\n", [Some("A"), Some("B")], garbled);
+    // A placed PDF of one square.
+    let pdf = vectorcraft_testkit::pdf::pdf(&[vectorcraft_testkit::pdf::PdfPage::new(10.0, 10.0, "0 0 1 rg 1 2 4 3 re f")], None);
+    let placed = format!(
+        "/ForeignObject :\n1 /Version ,\n1 0 0 1 0 0  /RTransform ,\n0 10  /Origin ,\n20 0 30 10  /Bounds ,\n/Data ,\n{};\n",
+        ascii85_comment_lines(&pdf)
+    );
+    // The file's data stays in comment lines, which start with one `%`.
+    let hide =
+        |own: &str| own.lines().map(|l| if l.starts_with('%') && own == placed { format!("{l}\n") } else { hidden_once(l) }).collect::<String>();
+    for (what, own, live) in [
+        ("a path", group(square(20.0)), true),
+        ("a group", group(format!("u\n{}U\n", square(20.0))), true),
+        ("a symbol instance", group(instance("Dot", at)), false),
+        ("a symbol instance in a group", group(format!("u\n{}U\n", instance("Dot", at))), false),
+        ("an instance of a symbol the file doesn't have", group(instance("Absent", at)), false),
+        ("one in a group", group(format!("u\n{}{}U\n", square(20.0), instance("Absent", at))), false),
+        ("an image that isn't read", group(square(20.0) + &image), false),
+        ("a dictionary with art that isn't read", group(format!("{0}/Unknown :\n{0};\n", square(20.0))), false),
+        ("a member with a style that isn't read", group(styled.clone()), false),
+        ("one in a compound path", group(format!("*u\n{styled}*U\n")), false),
+        ("an envelope left as its drawn art", group(format!("/ArtDictionary :\n{ENVELOPE_KEYS};\n{}", square(20.0))), false),
+        ("text that was never updated", text(String::new()), true),
+        ("such text with an instance that isn't read", text(instance("Absent", at)), false),
+        ("type whose area has a pattern that isn't read", group(area), false),
+        ("a blend left as its drawn steps", group(blend.clone()), false),
+        ("such a blend by itself", blend, false),
+        ("a placed PDF by itself", placed.clone(), false),
+        ("another plug-in's group", group(format!("u\n{}U\n(Adobe Planar Group) 1 0 0 XP\n", square(20.0))), false),
+        ("type with no story", group("/AI11Text :\n0 /FreeUndo ,\n;\n".into()), false),
+        ("a group that type clips", format!("q\n{}{}Q\n", square(0.0), slot_object(4)), false),
+    ] {
+        let own = format!("%_0 Ae\n{}", hide(&own));
+        let styles = format!("%AI9_BeginArtStyles\n{}%AI9_EndArtStyles\n", fill_style("Blue", "0 0 0 0 0 0 1 Xa\n"));
+        let r = read_ok(&(symbols(&symbol("Dot", &dot(), 5)) + &styles + &layer(&format!("0 Ae\nu\n{look}U\n{own}1 (Blue) XW\n"))));
+        assert_eq!(r.warnings.iter().any(|w| w.contains("drawn look")), !live, "{what}: {:?}", r.warnings);
+        if live {
+            let a = art(&r.doc);
+            assert_eq!(a.len(), 1, "{what}: {a:#?}");
+            assert_eq!(a[0].children().map(|c| c.len()), Some(2), "{what}: {a:#?}");
+            assert_eq!(fill(&a[0]).color(), Some(Color::rgb(0.0, 0.0, 1.0)), "{what}");
+        } else {
+            assert_two_blue_squares(&r.doc, what);
+        }
+    }
+    // What isn't read in the look alone doesn't matter: the group itself is whole.
+    let own = on_hidden_lines(&group(square(20.0)));
+    let styles = format!("%AI9_BeginArtStyles\n{}%AI9_EndArtStyles\n", fill_style("Blue", "0 0 0 0 0 0 1 Xa\n"));
+    let r = read_ok(&(styles + &layer(&format!("0 Ae\nu\n{look}{image}U\n%_0 Ae\n{own}1 (Blue) XW\n"))));
+    let a = art(&r.doc);
+    assert_eq!(a.len(), 1, "{a:#?}");
+    assert_eq!(fill(&a[0]).color(), Some(Color::rgb(0.0, 0.0, 1.0)), "{a:#?}");
 }
 
 /// A group's own stroke, and its own fill and stroke, come in live too, above or below the members
@@ -9682,7 +9766,7 @@ fn a_group_with_its_own_stroke_or_fill_and_stroke_comes_in_with_them_where_the_s
             "stroke" => "/BasicFilter :\n(Stroke Style Filter) 0 0 /Filter ,\n1 /Visible ,\n2 /FillOrStroke ,\n/Dictionary : /NotRecorded ,\n\
                          /StrokeStyle : 0 R\n1 0 1 0 0 1 0 XA\n0 J 0 j 2 w 10 M []0 d\n0 XR\n1 0 Xd\n/Def ;\n (StrokeStyle) ,\n; /Dict ;\n /Part ,\n"
                 .to_string(),
-            _ => "/BasicFilter :\n(Conduit Filter) 0 0 /Filter ,\n1 /Visible ,\n;\n /Part ,\n".to_string(),
+            row => format!("/BasicFilter :\n(Conduit Filter) 0 0 /Filter ,\n{} /Visible ,\n;\n /Part ,\n", u8::from(row == "contents")),
         };
         format!(
             "/KnownStyle :\n({name}) /Name ,\n/ActiveStyle :\n/CompoundFilter :\n(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n\
@@ -9724,6 +9808,10 @@ fn a_group_with_its_own_stroke_or_fill_and_stroke_comes_in_with_them_where_the_s
         assert_eq!(got, want, "{rows:?}");
         assert_eq!(a[0].appearance.contents_index, below, "{rows:?}");
     }
+    // Hidden contents: a group shows its members under or over its own paint, so the drawn look stays.
+    let r = read_ok(&format!("%AI9_BeginArtStyles\n{}%AI9_EndArtStyles\n{}", style("Own", &["fill", "hidden contents"]), layer(&group("Own"))));
+    assert!(r.warnings.iter().any(|w| w.contains("drawn look")), "{:?}", r.warnings);
+    assert_two_blue_squares(&r.doc, "hidden contents");
 }
 
 #[test]

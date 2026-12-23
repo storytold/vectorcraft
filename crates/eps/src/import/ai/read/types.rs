@@ -259,6 +259,8 @@ pub(super) struct Frame {
     pub(super) compound_members: bool,
     /// Unread kinds belonging to this top-level object.
     pub(super) unread: Vec<String>,
+    /// [`Reader::skipped`] when it opened.
+    pub(super) skipped: usize,
     /// A dictionary in the art: the transparency (`Xy`) its art set last, which stays after it.
     pub(super) state: Option<(f32, BlendMode, bool, Knockout, bool)>,
 }

@@ -55,6 +55,7 @@ impl<'a> Reader<'a> {
             clips: Vec::new(),
             compound_members: false,
             unread: Vec::new(),
+            skipped: self.skipped,
             state: None,
         });
         self.after_object = false;
@@ -117,6 +118,7 @@ impl<'a> Reader<'a> {
             hidden: opened_hidden,
             compound_members,
             unread,
+            skipped,
             pending_unread_fill,
             pending_unread_stroke,
             ..
@@ -224,15 +226,13 @@ impl<'a> Reader<'a> {
         if clipping && let Some(f) = self.frames.last_mut() {
             f.clips.push(f.children.len());
         }
-        if let Some(slot) = type_clip {
-            self.type_clips.insert(node.id, slot);
-        }
         if type_alone {
             self.type_groups.insert(node.id);
         }
         if compound_members {
             self.compound_groups.insert(node.id);
         }
+        self.note_partly_read(node.id, skipped, type_clip);
         if !unread.is_empty() {
             if !node.visible || !self.shown() {
                 self.hidden_unread.extend(unread);
@@ -246,6 +246,35 @@ impl<'a> Reader<'a> {
             self.add(p, opened_hidden || hidden)?;
         }
         Ok(())
+    }
+
+    /// Note the group `id` that ends in [`Self::partly_read`] when it is one: [`Self::skipped`] was
+    /// `skipped` when it opened, and the type `type_clip` clips it once its slot is filled
+    /// ([`Self::type_clips`]).
+    fn note_partly_read(&mut self, id: NodeId, skipped: usize, type_clip: Option<NodeId>) {
+        if let Some(slot) = type_clip {
+            self.type_clips.insert(id, slot);
+        }
+        // A placed file that nothing ended in the group is noted only later, and is in it too.
+        if self.skipped > skipped || self.place.is_some() || type_clip.is_some() {
+            self.partly_read.insert(id);
+        }
+    }
+
+    /// `XP` (operands `vals`), the end of a plug-in's group: a blend's record follows on `%` lines,
+    /// and an envelope's drawn art is before it. What another plug-in draws from its group isn't
+    /// read, so that group counts as [`Self::skipped`].
+    pub(super) fn end_plugin_group(&mut self, vals: &[V]) {
+        use crate::import::ai::{blend, envelope};
+        let name = vals.iter().find_map(V::text).unwrap_or_default();
+        let len = Self::nums(vals).last().copied().unwrap_or(0.0);
+        if name == blend::PLUGIN && len.is_finite() && len > 0.0 && len <= blend::MAX_RECORD as f64 {
+            self.blend_record = Some((len as usize, vec![]));
+        } else if name == envelope::PLUGIN {
+            self.end_envelope();
+        } else {
+            self.skipped += 1;
+        }
     }
 
     /// The state after the end (`Q`) of a clipping group that `gs` was in force before, with whether that
@@ -732,6 +761,7 @@ impl<'a> Reader<'a> {
         if w == "An" && self.frames.iter().any(|f| matches!(&f.kind, Kind::Obj(o) if o.ty == "AI11Text")) {
             return;
         }
+        self.skipped += 1;
         let op: String = w.chars().take(24).collect();
         // A pattern definition or an owning mask can be on `%_` lines while still
         // determining visible art. Unknown operators there must remain unread.
@@ -816,6 +846,7 @@ impl<'a> Reader<'a> {
             legacy_apart,
             legacy_clip,
             mesh_ended,
+            skipped,
             state,
             ..
         } = f;
@@ -848,6 +879,8 @@ impl<'a> Reader<'a> {
                 self.art_dictionary(&o);
                 let before = self.envelope_art.take();
                 if envelope {
+                    // Live, waiting for its type or left as its drawn art.
+                    self.skipped += 1;
                     let mut slots = vec![];
                     for child in &children {
                         envelope_text_slots(child, &mut slots);
@@ -877,9 +910,17 @@ impl<'a> Reader<'a> {
             "AI11Text" => self.text_slot(&o, start)?,
             "SymbolInstance" => self.symbol_instance(&o)?,
             "ForeignObject" => self.foreign_art(&o)?,
-            LEGACY_TEXT => self.legacy_text(children, clips)?,
+            LEGACY_TEXT => {
+                self.legacy_text(children, clips)?;
+                if self.skipped > skipped
+                    && let Some(id) = self.last_object().map(|n| n.id)
+                {
+                    self.partly_read.insert(id);
+                }
+            }
             // A dictionary of another type that holds art: left out, but not silently.
             ty if children.iter().any(holds_art) => {
+                self.skipped += 1;
                 let what = art_left_out(ty);
                 if !self.definition_art_left_out(&what, hidden) && !hidden && !self.gs.hidden && self.containers_show() {
                     self.warn(&format!("{what} was left out"));
@@ -931,6 +972,7 @@ impl<'a> Reader<'a> {
     /// Note something the data has that isn't read: an error on a layer that shows, left out of a
     /// layer that doesn't.
     pub(super) fn unreadable(&mut self, what: &str, hidden: bool) {
+        self.skipped += 1;
         if (!hidden || self.in_mask()) && !self.gs.hidden && self.shown() {
             if !self.defer_to_mask(what) && !self.mark_unread(what.to_string()) {
                 self.unsupported.insert(what.into());
@@ -966,6 +1008,7 @@ impl<'a> Reader<'a> {
 
     /// Stand in for one unread object with a box that the page can match.
     pub(super) fn unread_box(&mut self, what: &str, bounds: super::Rect, hidden: bool) -> Result<Option<NodeId>, String> {
+        self.skipped += 1;
         if (hidden && !self.in_mask()) || self.gs.hidden || !self.shown() {
             self.hidden_unread.insert(what.into());
             return Ok(None);
@@ -1202,6 +1245,8 @@ impl<'a> Reader<'a> {
         if !part_of_blend(edit) {
             return;
         }
+        // Live or left as its drawn steps.
+        self.skipped += 1;
         if !matches!(steps.kind, NodeKind::Group { clip: false, .. }) {
             // The steps aren't a group of drawn steps: the blend's own art goes all the same, so
             // its keys and spine aren't drawn over what the file draws.
@@ -1227,6 +1272,7 @@ impl<'a> Reader<'a> {
                 f.children.push(blend);
             }
             None => {
+                self.partly_read.insert(steps.id);
                 f.children.push(steps);
                 self.warn(crate::import::ai::blend::DRAWN);
             }
@@ -1258,6 +1304,8 @@ impl<'a> Reader<'a> {
             self.warn(crate::import::ai::envelope::drawn_note(p.typed));
             return;
         };
+        // While it is the envelope's drawn art: a live envelope gets an id of its own.
+        self.partly_read.insert(drawn.id);
         if p.typed {
             self.wait_for_type(p, at);
             return;

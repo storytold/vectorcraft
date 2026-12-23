@@ -510,15 +510,7 @@ impl<'a> Reader<'a> {
             // it, which has `XI`'s operands and no samples.
             "XG" | "XF" => self.image_link_op(w, vals, hidden)?,
             // A plugin group ends; a blend's record follows on `%` lines.
-            "XP" => {
-                let name = vals.iter().find_map(V::text).unwrap_or_default();
-                let len = Self::nums(&vals).last().copied().unwrap_or(0.0);
-                if name == crate::import::ai::blend::PLUGIN && len.is_finite() && len > 0.0 && len <= crate::import::ai::blend::MAX_RECORD as f64 {
-                    self.blend_record = Some((len as usize, vec![]));
-                } else if name == crate::import::ai::envelope::PLUGIN {
-                    self.end_envelope();
-                }
-            }
+            "XP" => self.end_plugin_group(&vals),
             "XD" => self.pen_samples_op(),
             _ if IGNORED.contains(&w) => {}
             // Before the art, the setup runs procedures of the printing format.
@@ -913,7 +905,8 @@ impl<'a> Reader<'a> {
         // or a compound path, in a brush's art, and once no check is left.
         let centered = self.styles.get(&style).is_some_and(|st| centered_with_look(object, look, st));
         let unchecked = centered && !can_check_widths(object, self.in_brush_art, self.dash_checks);
-        let appearance = self.styles.get(&style).filter(|st| !unchecked && !(sampled && follows_pen(st))).and_then(|st| {
+        let read = |st: &&ArtStyle| !unchecked && !(sampled && follows_pen(st)) && !paints_partly(object, st, &self.partly_read);
+        let appearance = self.styles.get(&style).filter(read).and_then(|st| {
             styled(
                 object,
                 look,
@@ -1018,6 +1011,7 @@ impl<'a> Reader<'a> {
         let is_text = slot_of(object.name.as_deref()).is_some();
         let Some(mut object) = f.children.pop() else { return };
         let Some(look) = f.children.last_mut() else { return };
+        self.skipped += 1;
         // Inside a copy on `%_` lines everything is, so nothing tells the look's own copies apart.
         if !hidden {
             strip(look, &self.hidden_ids, &self.kept_type);
@@ -1532,37 +1526,64 @@ pub(super) fn show_members(n: &mut Node) {
     }
 }
 
-/// Can group `object` take style `st`'s own fills and strokes? A group (not a clipping group or a
-/// compound shape) whose style is one fill and one stroke at most in solid colours: they paint
-/// every member's outline, below or above the members as the style's contents row says, as a
-/// group's own fills and strokes do here (`vectorcraft_effects::group`). A gradient or a pattern on a group lies across the
-/// group in a way its drawn look doesn't say, so such a group keeps its drawn look. So does one
-/// with a member reshaped by a live effect of its own ([`reshaped`]): the group's fills and strokes
-/// paint its members' outlines as they are, not as the effect draws them.
-fn group_paints(object: &Node, st: &crate::import::ai::style::ArtStyle) -> bool {
-    use crate::import::ai::style::StyleItem;
-    st.simple
-        && matches!(object.kind, NodeKind::Group { clip: false, .. })
-        && !object.is_compound_shape()
-        && st.items.iter().all(|i| matches!(i, StyleItem::Fill(_) | StyleItem::Stroke { brush: None, .. }))
-        && !object.children().into_iter().flatten().any(|c| reshaped(c, 1))
+/// Is `object` a group of `partly_read` ([`Reader::partly_read`]) whose style `st` has fills or
+/// strokes? They paint the members' outlines, which not all that is in it came in with, so it keeps
+/// its drawn look.
+fn paints_partly(object: &Node, st: &crate::import::ai::style::ArtStyle, partly_read: &HashSet<NodeId>) -> bool {
+    matches!(object.kind, NodeKind::Group { .. })
+        && slot_of(object.name.as_deref()).is_none()
+        && !st.items.is_empty()
+        && partly_read.contains(&object.id)
 }
 
-/// Does `n` or anything in it (to [`MAX_DEPTH`]) have a visible effect that reshapes its outline
-/// (a geometry effect, or Pathfinder, which draws its result instead of the members)? Deeper than
-/// that counts as yes.
-fn reshaped(n: &Node, depth: usize) -> bool {
-    depth > MAX_DEPTH
-        || n.appearance.effects.iter().any(|e| e.visible && (vectorcraft_effects::is_geometry(&e.id) || vectorcraft_effects::is_pathfinder(&e.id)))
-        || n.children().into_iter().flatten().any(|c| reshaped(c, depth + 1))
+/// Can group `object` take style `st`'s own fills and strokes? A group (not a clipping group or a
+/// compound shape) whose style is one fill and one stroke at most in solid colors, the stroke
+/// without a brush: they paint every member's outline, below or above the members as the style's
+/// contents row says, as a group's own fills and strokes do here
+/// ([`vectorcraft_effects::member_shapes`]). A gradient or a pattern on a group lies across
+/// the group in a way its drawn look doesn't say, so such a group keeps its drawn look. So does one
+/// with a member that draws other than the outline those paints take ([`draws_outline`]), and one
+/// whose style hides its contents, which a group here always shows.
+fn group_paints(object: &Node, st: &crate::import::ai::style::ArtStyle) -> bool {
+    use crate::import::ai::style::StyleItem;
+    let solid = |p: &Paint| matches!(p, Paint::None | Paint::Solid { .. });
+    st.simple
+        && !st.contents_hidden
+        && matches!(object.kind, NodeKind::Group { clip: false, .. })
+        && !object.is_compound_shape()
+        && st.items.iter().all(|i| matches!(i, StyleItem::Fill(p) | StyleItem::Stroke { brush: None, pattern: None, paint: p, .. } if solid(p)))
+        && outlined(object).all(|c| draws_outline(c, 1))
+}
+
+/// The members of `n` whose outlines a group around it paints: a clipping group is painted along its
+/// clipping path alone, and any other object along all its members.
+fn outlined(n: &Node) -> impl Iterator<Item = &Arc<Node>> {
+    n.children().into_iter().flatten().take(if n.clips() { 1 } else { usize::MAX })
+}
+
+/// Does `n`, a member of a group, draw along the outline that the group's own fills and strokes
+/// paint? It is a path, a compound path, type or a group (a text object's slot is one), with no
+/// opacity mask that is on and no visible effect that reshapes it, on itself or on one fill or
+/// stroke, and so is all that is [`outlined`] in it, to [`MAX_DEPTH`]. A symbol instance and an
+/// image have no outline of their own there, and a blend, an envelope or a mesh has those of its
+/// pieces. A hidden member is neither drawn nor painted.
+fn draws_outline(n: &Node, depth: usize) -> bool {
+    let flat = |e: &vectorcraft_doc::Effect| !e.visible || vectorcraft_effects::is_raster(&e.id) || vectorcraft_effects::is_adjustment(&e.id);
+    let itself = || {
+        matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_) | NodeKind::Group { .. })
+            && n.extras().mask.as_ref().is_none_or(|m| m.disabled)
+            && n.appearance.effects.iter().chain(n.appearance.items.iter().flat_map(|i| i.effects())).all(flat)
+    };
+    !n.visible || (depth <= MAX_DEPTH && itself() && outlined(n).all(|c| draws_outline(c, depth + 1)))
 }
 
 /// What [`placed_paints`] keys a pattern's name with, apart from the gradients' names.
 const PATTERN_KEY: &str = "\u{1}pattern ";
 
 /// `object`'s appearance with style `st`, its drawn look `look`: `None` when the style isn't one
-/// this reads, asks a group for fills or strokes it doesn't take ([`group_paints`]), has Pathfinder effects on anything but a group
-/// with no fills or strokes, or moves the outline of an object it isn't read on ([`moves_with`]).
+/// this reads, asks a group for fills or strokes it doesn't take ([`group_paints`]), has Pathfinder
+/// effects on anything but a group with no fills or strokes, or moves the outline of an object it
+/// isn't read on ([`moves_with`]).
 fn styled(object: &Node, look: &Node, st: &crate::import::ai::style::ArtStyle, paints: &StylePaints) -> Option<Appearance> {
     use crate::import::ai::style::StyleItem;
     // A text object's slot (an empty group standing for it) takes the style as the type will.
@@ -2398,7 +2419,8 @@ mod tests {
         assert!(group_paints(&Node::group(NodeId(3), vec![Arc::new(merged)]), &st));
     }
 
-    /// A clipping group, and a compound shape, don't take a fill of their own: they keep their drawn look.
+    /// A clipping group, and a compound shape, don't take a fill of their own: they keep their
+    /// drawn look.
     #[test]
     fn a_clipping_group_or_a_compound_shape_takes_no_fill_of_its_own() {
         use crate::import::ai::style::{ArtStyle, StyleItem};
@@ -2415,6 +2437,67 @@ mod tests {
         compound.extras_mut().compound_shape = true;
         assert!(compound.is_compound_shape());
         assert!(!group_paints(&compound, &st));
+    }
+
+    /// A group's fill paints its members' outlines, so a group takes one only where every member
+    /// draws along its own: not a symbol instance, an image, a blend, a member with an opacity mask
+    /// or one whose fill is moved on its own. A clipping group is painted along its clipping path
+    /// alone, so what it clips doesn't matter.
+    #[test]
+    fn a_group_takes_a_fill_only_over_members_that_draw_their_outline() {
+        use crate::import::ai::style::{ArtStyle, StyleItem};
+        use vectorcraft_color::Color;
+        let (red, blue) = (|| Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::solid(Color::rgb(0.0, 0.0, 1.0)));
+        let st = ArtStyle { simple: true, items: vec![StyleItem::Fill(blue)], ..ArtStyle::default() };
+        let instance = || Arc::new(Node::new(NodeId(5), NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::IDENTITY }));
+        let image =
+            ImageObject { key: "a".into(), width: 1, height: 1, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+        let blend = NodeKind::Blend { children: vec![square(6, red()), square(7, red())], spec: Default::default() };
+        let masked = |disabled: bool| {
+            let mut mask = vectorcraft_doc::OpacityMask::new(Node::group(NodeId(6), vec![]), true);
+            mask.disabled = disabled;
+            let mut n = Node::clone(&square(5, red()));
+            n.extras_mut().mask = Some(Box::new(mask));
+            Arc::new(n)
+        };
+        let mut unseen = Node::clone(&instance());
+        unseen.visible = false;
+        let with_effect = |id: &str, params: serde_json::Value| {
+            let mut n = Node::clone(&square(5, red()));
+            n.appearance.items[0].effects_mut().push(vectorcraft_effects::new_effect(id, &params).unwrap());
+            Arc::new(n)
+        };
+        let clipped = |first: Arc<Node>, art: Arc<Node>| {
+            let mut g = Node::group(NodeId(8), vec![first, art]);
+            if let NodeKind::Group { clip, .. } = &mut g.kind {
+                *clip = true;
+            }
+            Arc::new(g)
+        };
+        for (what, member, takes) in [
+            ("a symbol instance", instance(), false),
+            ("an image", Arc::new(Node::new(NodeId(5), NodeKind::Image(Box::new(image)))), false),
+            ("a blend", Arc::new(Node::new(NodeId(5), blend)), false),
+            ("a hidden symbol instance", Arc::new(unseen), true),
+            ("an opacity mask", masked(false), false),
+            ("a disabled opacity mask", masked(true), true),
+            ("a fill moved on its own", with_effect("distort.transform", serde_json::json!({ "moveH": 5.0 })), false),
+            ("a fill with a shadow", with_effect("stylize.dropShadow", serde_json::json!({})), true),
+            ("art in a clipping group", clipped(square(5, Paint::None), instance()), true),
+            ("a clipping path that is a symbol instance", clipped(instance(), square(5, red())), false),
+        ] {
+            // In the group itself and in a group in it.
+            assert_eq!(group_paints(&Node::group(NodeId(3), vec![square(4, red()), member.clone()]), &st), takes, "{what}");
+            let inner = Arc::new(Node::group(NodeId(9), vec![member]));
+            assert_eq!(group_paints(&Node::group(NodeId(3), vec![square(4, red()), inner]), &st), takes, "{what}, in a group");
+        }
+        // Members nested past the reader's limit count as ones that don't.
+        let deep = (0..=MAX_DEPTH).fold(square(4, red()), |n, _| Arc::new(Node::group(NodeId(3), vec![n])));
+        assert!(!group_paints(&deep, &st));
+        // A gradient's place across the group isn't read, whichever way the style gives it.
+        let gradient = vectorcraft_color::gradient::GradientPaint::new(vectorcraft_color::gradient::Gradient::default());
+        let shaded = ArtStyle { simple: true, items: vec![StyleItem::Fill(Paint::Gradient(Box::new(gradient)))], ..ArtStyle::default() };
+        assert!(!group_paints(&Node::group(NodeId(3), vec![square(4, red())]), &shaded));
     }
 
     /// An image draws no stroke, so an image with a brush in its art style keeps its drawn look.
