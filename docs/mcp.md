@@ -12370,7 +12370,7 @@ The Attributes panel (`window.panel {panel: "attributes"}`, Cmd+F11) reads `attr
 objects differ), `recentUrls` and `symbolPart` (true while an object of a dynamic symbol instance's art is selected:
 the values are then the instance's image map, URL and note and the selected object's own overprint values, and the rest
 are null). `overprintFill` and `overprintStroke` are also null where nothing has a fill or a stroke; the panel shows a
-dash in a box only where the objects differ, and an unchecked box where there is nothing to overprint. `attributes.set {overprintFill?,
+dash in a box only where the overprint values of the targeted fills or strokes differ (also within one object), and an unchecked box where there is nothing to overprint. `attributes.set {overprintFill?,
 overprintStroke?, showCenter?, imageMap?, url?, note?, ids?}` sets them in one undo step; `path.setFillRule {rule: "nonZero"|"evenOdd"}` sets the fill rule of the
 paths and compound paths, and `path.reverse {reversed?}` makes subpaths run counter-clockwise (true) or clockwise
 (false). When every subpath of a path or compound path turns alike, its strokes' width profiles (left and right swapped) and pen
