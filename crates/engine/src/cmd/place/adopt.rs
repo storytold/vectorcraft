@@ -105,23 +105,31 @@ fn appearance_graphic_refs(appearance: &mut vectorcraft_doc::Appearance, f: &mut
     }
 }
 
-/// Every resource reference in `n` and its descendants.
-fn refs(n: &mut Node, f: &mut impl FnMut(Ref)) {
-    each_mut(n, &mut |n| {
-        appearance_graphic_refs(&mut n.appearance, f);
-        for it in &mut n.appearance.items {
-            match it {
-                AppearanceItem::Fill(fl) => paint_refs(&mut fl.paint, f),
-                AppearanceItem::Stroke(st) => {
-                    paint_refs(&mut st.paint, f);
-                    if let Some(brush) = &mut st.brush {
-                        f(Ref::Brush(brush));
-                    }
+/// Every resource reference held by `appearance`: an object's own or its type path's.
+fn appearance_refs(appearance: &mut vectorcraft_doc::Appearance, f: &mut impl FnMut(Ref)) {
+    appearance_graphic_refs(appearance, f);
+    for it in &mut appearance.items {
+        match it {
+            AppearanceItem::Fill(fl) => paint_refs(&mut fl.paint, f),
+            AppearanceItem::Stroke(st) => {
+                paint_refs(&mut st.paint, f);
+                if let Some(brush) = &mut st.brush {
+                    f(Ref::Brush(brush));
                 }
             }
         }
+    }
+}
+
+/// Every resource reference in `n` and its descendants.
+fn refs(n: &mut Node, f: &mut impl FnMut(Ref)) {
+    each_mut(n, &mut |n| {
+        appearance_refs(&mut n.appearance, f);
         match &mut n.kind {
             NodeKind::Text(t) => {
+                if let Some(appearance) = t.type_path_paint.as_deref_mut() {
+                    appearance_refs(appearance, f);
+                }
                 for r in &mut t.runs {
                     paint_refs(&mut r.style.fill, f);
                     paint_refs(&mut r.style.stroke, f);

@@ -148,7 +148,11 @@ fn a_symbol_renamed_to_another_areas_name_keeps_the_art_of_both_template_areas()
     let right = rect(&mut s, 160.0, 0.0, 10.0, 20.0);
     name(&mut s, right, "Badge");
     let template = id_of(&s.execute("object.group", &json!({"ids": [left.0, right.0]})).unwrap());
-    let params = json!({"ids": [boundary.0, symbol.0, badge.0], "boundary": boundary.0, "geometry": "template", "templateId": template.0});
+    // Unclipped: a clipped Repeater expands to one clip group instead of a group per copy.
+    let params = json!({
+        "ids": [boundary.0, symbol.0, badge.0],
+        "boundary": boundary.0, "geometry": "template", "templateId": template.0, "clipped": false
+    });
     let id = id_of(&s.execute("object.repeater.make", &params).unwrap());
     // Whether each copy shows the symbol, and where.
     let copies = |s: &Session| -> Vec<(bool, Rect)> {
