@@ -1863,6 +1863,28 @@ fn profile_names_are_checked_and_editing_needs_the_folder() {
 }
 
 #[test]
+fn a_new_document_keeps_the_cmyk_profile_its_profile_document_carried() {
+    // Opening it registers a profile, which changes the generation other tests read.
+    if !super::in_own_process("tests::newdoc::a_new_document_keeps_the_cmyk_profile_its_profile_document_carried") {
+        return;
+    }
+    // GUARDS: a New Document profile tagged with a profile its file carried passes the profile's
+    // bytes on to the new document, not only its name.
+    use vectorcraft_color::cms;
+    let icc = vectorcraft_testkit::pdf::made_up_cmyk_profile("Profile CMY");
+    let (info, owner) = cms::register_document_icc(&icc, "Profile CMY").unwrap();
+    let settings = crate::cmd::newdoc::DocSettings::default();
+    let mut profile = settings.document();
+    profile.color_profiles.cmyk = Some(info.name.clone());
+    profile.profile_owners.extend(owner);
+    let d = settings.document_from_profile(profile);
+    assert_eq!(d.color_profiles.cmyk.as_deref(), Some(info.name.as_str()));
+    assert_eq!(cms::icc_bytes(&info.name).unwrap().as_ref(), icc.as_slice(), "the new document keeps the profile");
+    drop(d);
+    assert!(cms::profile(&info.name).is_none(), "nothing else keeps it");
+}
+
+#[test]
 fn the_new_layer_takes_an_id_no_profile_art_has() {
     // A damaged profile whose symbol art has the id the new layer would otherwise take.
     let settings = crate::cmd::newdoc::DocSettings::default();
