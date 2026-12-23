@@ -650,6 +650,31 @@ fn a_plot_of_the_arts_bounds_keeps_what_a_group_strokes() {
     }
 }
 
+/// An instance of a symbol whose art's root is hidden is measured as it is plotted, static or
+/// dynamic, without the art the plot leaves out, and in the art of another symbol too.
+#[test]
+fn a_plot_of_the_arts_bounds_measures_symbol_art_whose_root_is_hidden() {
+    use craft_geom::{Affine, Rect};
+    for dynamic in [false, true] {
+        for nested in [false, true] {
+            let mut d = vectorcraft_doc::Document::new(400.0, 400.0);
+            let bare = plot_rect(&mut d, Rect::new(0.0, -500.0, 10.0, -480.0), false);
+            let square = plot_rect(&mut d, Rect::new(40.0, 40.0, 60.0, 60.0), true);
+            plot_symbol(&mut d, "Dot", vec![bare, square], dynamic);
+            std::sync::Arc::make_mut(&mut d.symbols[0].art).visible = false;
+            let mut inst = plot_instance(&mut d, "Dot", Affine::translate((100.0, 0.0)));
+            if nested {
+                plot_symbol(&mut d, "Holder", vec![std::sync::Arc::new(inst)], dynamic);
+                inst = plot_instance(&mut d, "Holder", Affine::IDENTITY);
+            }
+            plot_on_layer(&mut d, inst);
+            let b = super::export_art_bounds(&d, "hpgl").expect("the instance is plotted");
+            let exact = [(b.x0, 140.0), (b.y0, 40.0), (b.x1, 160.0), (b.y1, 60.0)].iter().all(|(a, e)| (a - e).abs() < 1e-6);
+            assert!(exact, "dynamic: {dynamic}, nested: {nested}, {b:?}");
+        }
+    }
+}
+
 /// A Repeater color makes a clear gradient in symbol art plottable.
 #[test]
 fn a_plot_of_the_arts_bounds_keeps_symbol_art_painted_by_a_repeater_color() {
@@ -832,15 +857,15 @@ fn a_plot_of_the_arts_bounds_measures_a_layers_effect_by_all_its_members() {
 }
 
 /// An instance's own geometry effect works by the box of its symbol's whole art, including paths
-/// that paint nothing, whether the instance is on a layer or in symbol art. An instance of the same
-/// symbol without an effect is measured without those paths.
+/// that paint nothing, whether the instance is on a layer or in symbol art, the art of a hidden
+/// root included. An instance of the same symbol without an effect is measured without those paths.
 #[test]
 fn a_plot_of_the_arts_bounds_measures_an_instances_effect_by_its_whole_art() {
     use craft_geom::{Affine, Rect};
     use std::sync::Arc;
     use vectorcraft_doc::{Document, Effect};
 
-    for nested in [false, true] {
+    for (nested, hidden_root) in [(false, false), (true, false), (true, true)] {
         let mut d = Document::new(400.0, 400.0);
         let square = plot_rect(&mut d, Rect::new(10.0, 10.0, 30.0, 30.0), true);
         let far = plot_rect(&mut d, Rect::new(300.0, 10.0, 320.0, 30.0), false);
@@ -849,12 +874,13 @@ fn a_plot_of_the_arts_bounds_measures_an_instances_effect_by_its_whole_art() {
         instance.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"scaleH": 200.0}), visible: true });
         if nested {
             plot_symbol(&mut d, "Holder", vec![Arc::new(instance)], false);
+            Arc::make_mut(&mut d.symbols[1].art).visible = !hidden_root;
             instance = plot_instance(&mut d, "Holder", Affine::IDENTITY);
         }
         plot_on_layer(&mut d, instance);
         // The whole art's box runs from x 10 to 320, so x maps to 2x - 165 and the square starts at -145.
         let b = super::export_art_bounds(&d, "hpgl").unwrap();
-        assert!((b.x0 + 145.0).abs() < 1e-6, "nested: {nested}, {b:?}");
+        assert!((b.x0 + 145.0).abs() < 1e-6, "nested: {nested}, hidden root: {hidden_root}, {b:?}");
 
         // The square of a plain instance ends at x 5030, and the path that paints nothing at 5320.
         let plain = plot_instance(&mut d, "Mixed", Affine::translate((5000.0, 0.0)));
@@ -1013,6 +1039,69 @@ fn a_plot_of_the_arts_bounds_keeps_what_a_group_paints_in_9_slice_symbol_art() {
     plot_on_layer(&mut d, wide);
     let b = super::export_art_bounds(&d, "hpgl").expect("the group's path is plotted");
     let exact = [(b.x0, 70.0), (b.y0, 40.0), (b.x1, 130.0), (b.y1, 60.0)].iter().all(|(a, e)| (a - e).abs() < 1e-6);
+    assert!(exact, "{b:?}");
+}
+
+/// A symbol instance in the clipping path of a clip group or a clipping layer, with 9-slice guides
+/// or without, clips nothing, so the plot is as large as the square that clips. The square paints
+/// nothing and still clips.
+#[test]
+fn a_plot_of_the_arts_bounds_leaves_out_instances_in_a_clipping_path() {
+    use craft_geom::{Affine, Rect};
+    use std::sync::Arc;
+    use vectorcraft_doc::{LayerColor, Node};
+    for (sliced, layer) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut d = vectorcraft_doc::Document::new(400.0, 400.0);
+        let panel = plot_rect(&mut d, Rect::new(0.0, 0.0, 100.0, 100.0), true);
+        plot_symbol(&mut d, "Panel", vec![panel], false);
+        if sliced {
+            d.set_symbol_nine_slice("Panel", Some(vectorcraft_doc::SymbolNineSlice::default()));
+        }
+        let square = plot_rect(&mut d, Rect::new(10.0, 20.0, 60.0, 80.0), false);
+        let wide = Arc::new(plot_instance(&mut d, "Panel", Affine::scale_non_uniform(3.0, 1.0)));
+        let mask = Arc::new(Node::group(d.alloc_id(), vec![square, wide]));
+        let art = plot_rect(&mut d, Rect::new(0.0, 0.0, 400.0, 400.0), true);
+        if layer {
+            let mut clip = Node::layer(d.alloc_id(), "Clipped", LayerColor::Preset(2));
+            *clip.children_mut().unwrap() = vec![mask, art];
+            clip.set_clips(true);
+            d.layers.push(Arc::new(clip));
+        } else {
+            let clip = Node::new(d.alloc_id(), NodeKind::Group { children: vec![mask, art], clip: true });
+            plot_on_layer(&mut d, clip);
+        }
+        let b = super::export_art_bounds(&d, "hpgl").unwrap();
+        let exact = [(b.x0, 10.0), (b.y0, 20.0), (b.x1, 60.0), (b.y1, 80.0)].iter().all(|(a, e)| (a - e).abs() < 1e-6);
+        assert!(exact, "9-slice guides: {sliced}, clipping layer: {layer}, {b:?}");
+    }
+}
+
+/// A non-printing sublayer in the clipping path of a clipping layer does not clip the plot, so the
+/// plot is as large as the square beside it, which paints nothing and still clips.
+#[test]
+fn a_plot_of_the_arts_bounds_leaves_non_printing_layers_in_a_clipping_path_out() {
+    use craft_geom::Rect;
+    use std::sync::Arc;
+    use vectorcraft_doc::{LayerColor, Node};
+    let mut d = vectorcraft_doc::Document::new(400.0, 400.0);
+    let layer = |d: &mut vectorcraft_doc::Document, members: Vec<Arc<Node>>| {
+        let mut l = Node::layer(d.alloc_id(), "Layer", LayerColor::Preset(2));
+        *l.children_mut().unwrap() = members;
+        l
+    };
+    let wide = plot_rect(&mut d, Rect::new(0.0, 0.0, 300.0, 100.0), true);
+    let mut unprinted = layer(&mut d, vec![wide]);
+    if let NodeKind::Layer { printable, .. } = &mut unprinted.kind {
+        *printable = false;
+    }
+    let square = plot_rect(&mut d, Rect::new(10.0, 20.0, 60.0, 80.0), false);
+    let mask = Arc::new(layer(&mut d, vec![square, Arc::new(unprinted)]));
+    let art = plot_rect(&mut d, Rect::new(0.0, 0.0, 400.0, 400.0), true);
+    let mut clip = layer(&mut d, vec![mask, art]);
+    clip.set_clips(true);
+    d.layers.push(Arc::new(clip));
+    let b = super::export_art_bounds(&d, "hpgl").expect("the square clips the art");
+    let exact = [(b.x0, 10.0), (b.y0, 20.0), (b.x1, 60.0), (b.y1, 80.0)].iter().all(|(a, e)| (a - e).abs() < 1e-6);
     assert!(exact, "{b:?}");
 }
 

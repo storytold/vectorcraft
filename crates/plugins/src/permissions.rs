@@ -9,7 +9,8 @@
 //! which let a plug-in use the host imports of API level 2 ([`crate::host`]), are never implied: a
 //! manifest lists them. Nor is `events`, which lets a plug-in of any kind react to the events its
 //! manifest names ([`crate::events`]). A panel's manifest always lists its permissions, `ui.panel`
-//! among them, so installing a panel always asks the user ([`crate::panel`]).
+//! among them, so installing a panel always asks the user ([`crate::panel`]). So does a tool's, with
+//! `ui.tool`; a tool lists nothing besides it but `doc.read` and `doc.write` ([`crate::tool`]).
 
 use serde::{Deserialize, Serialize};
 
@@ -21,12 +22,15 @@ use crate::{Error, Kind, Result};
 /// `appearanceOutput` ([`APPEARANCE_API`]) and a manifest's `context` ([`CONTEXT_API`]). Level 4
 /// adds an importer's `outputKinds` ([`OUTPUT_KINDS_API`]); level 5 a live effect's `overlay`
 /// ([`OVERLAY_API`]); level 6 adds numeric panel sliders ([`crate::panel::numeric_slider`]);
-/// level 7 adds a filter's input scope ([`SCOPE_API`]); level 9 adds explicit deletion of typed
-/// filter inputs ([`DELETE_INPUTS_API`]).
+/// level 7 adds a filter's input scope ([`SCOPE_API`]); level 8 tools ([`TOOL_API`]); level 9 adds explicit deletion
+/// of typed filter inputs ([`DELETE_INPUTS_API`]).
 pub const API_LEVEL: u32 = 9;
 
 /// The API level for a filter's `deleteInputs` declaration. Earlier hosts refuse the manifest.
 pub const DELETE_INPUTS_API: u32 = 9;
+
+/// The API level that adds plug-ins of kind `tool` and the permission `ui.tool` ([`crate::tool`]).
+pub const TOOL_API: u32 = 8;
 
 /// The API level that reads `inputScope` ([`crate::InputScope`]). Earlier hosts refuse the
 /// manifest rather than approve the same bytes while silently ignoring its broader input.
@@ -70,10 +74,6 @@ pub const MAX_SHOWN_NAME: usize = 64;
 
 /// Longest version or id a prompt shows, in characters.
 pub const MAX_SHOWN_FIELD: usize = 64;
-
-/// Names kept for host calls a later plug-in API adds. This host grants none of them, so a
-/// manifest that lists one is refused when it is installed.
-pub const RESERVED: &[&str] = &["ui.tool"];
 
 /// One thing a plug-in may do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -120,10 +120,14 @@ pub enum Permission {
     /// manifest's `commandAllowlist` names ([`crate::panel`]): a panel only, which always lists it.
     #[serde(rename = "ui.panel")]
     UiPanel,
+    /// Be a tool in the toolbar and get the presses, drags and step keys made on the canvas while it
+    /// is chosen ([`crate::tool`]): a tool only, which always lists it.
+    #[serde(rename = "ui.tool")]
+    UiTool,
 }
 
 /// Every permission this host grants, in the order prompts list them.
-pub const ALL: [Permission; 12] = [
+pub const ALL: [Permission; 13] = [
     Permission::DocRead,
     Permission::DocWrite,
     Permission::State,
@@ -136,9 +140,10 @@ pub const ALL: [Permission; 12] = [
     Permission::Commands,
     Permission::Events,
     Permission::UiPanel,
+    Permission::UiTool,
 ];
 
-/// The permissions of the host imports, which any kind may list and none implies; each needs plug-in
+/// The permissions of the host imports, which any kind but a tool may list and none implies; each needs plug-in
 /// API level [`PROGRESS_API`]. Only a filter or a panel with a `commandAllowlist` may list `commands`
 /// ([`crate::manifest::Manifest::command_allowlist`]).
 pub const HOST: [Permission; 4] = [Permission::Progress, Permission::Settings, Permission::Cache, Permission::Commands];
@@ -159,6 +164,7 @@ impl Permission {
             Permission::Commands => "commands",
             Permission::Events => "events",
             Permission::UiPanel => "ui.panel",
+            Permission::UiTool => "ui.tool",
         }
     }
 
@@ -182,13 +188,15 @@ impl Permission {
             Permission::Commands => "Run these commands",
             Permission::Events => "Run on its own when the selection, a document or a layer changes",
             Permission::UiPanel => "Show a panel of its own in Window › Plug-ins",
+            Permission::UiTool => "Add a tool to the toolbar and follow your clicks and drags on the canvas while it is chosen",
         }
     }
 
     /// May a plug-in of `kind` that declares `commands` or not list it: one [`Permission::allowed`]
-    /// gives it, one of the host imports' ([`HOST`]) or `events`, which any kind may list.
+    /// gives it, one of the host imports' ([`HOST`]) or `events`, which any kind but a tool may list.
     pub fn applies(self, kind: Kind, commands: bool) -> bool {
-        self == Permission::Events || HOST.contains(&self) || Permission::allowed(kind, commands).contains(&self)
+        let host = kind != Kind::Tool && (self == Permission::Events || HOST.contains(&self));
+        host || Permission::allowed(kind, commands).contains(&self)
     }
 
     /// The permissions a manifest of `kind` without `permissions` gets. A manifest may also list
@@ -201,6 +209,7 @@ impl Permission {
             Kind::Importer => &[Permission::ImportRead],
             Kind::Generator => &[Permission::DocWrite],
             Kind::Panel => &[Permission::DocRead, Permission::State, Permission::UiPanel],
+            Kind::Tool => &[Permission::DocRead, Permission::DocWrite, Permission::UiTool],
         }
     }
 
@@ -218,20 +227,22 @@ impl Permission {
     /// The permissions a plug-in of `kind` can't work without, which its list must hold: a live
     /// effect and an exporter are always handed objects, and only draw or write; an importer is
     /// always handed the file being opened; a generator always adds its art to the document; a
-    /// panel always shows its panel. A filter may leave any of its permissions out.
+    /// panel always shows its panel, and a tool is always in the toolbar. A filter may leave any of
+    /// its permissions out.
     fn required(kind: Kind) -> &'static [Permission] {
         match kind {
             Kind::Filter => &[],
             Kind::Panel => &[Permission::UiPanel],
+            Kind::Tool => &[Permission::UiTool],
             Kind::Effect | Kind::Exporter | Kind::Importer | Kind::Generator => Permission::implied(kind),
         }
     }
 }
 
 /// Checks the `permissions` a manifest of `kind` lists → them, in the order [`ALL`] has; `commands`
-/// is whether it declares commands ([`Permission::allowed`]). A name that is not a permission, a
-/// reserved one, one that doesn't apply to the kind, one listed twice and a list without what the
-/// kind needs are errors that name it.
+/// is whether it declares commands ([`Permission::allowed`]). A name that is not a permission, one
+/// that doesn't apply to the kind, one listed twice and a list without what the kind needs are
+/// errors that name it.
 pub(crate) fn validate(kind: Kind, commands: bool, names: &[String]) -> Result<Vec<Permission>> {
     if names.len() > MAX_PERMISSIONS {
         return Err(Error::Manifest(format!("at most {MAX_PERMISSIONS} `permissions`")));
@@ -240,9 +251,6 @@ pub(crate) fn validate(kind: Kind, commands: bool, names: &[String]) -> Result<V
     for name in names {
         let shown = display_text(name, MAX_SHOWN_FIELD);
         let Some(p) = Permission::parse(name) else {
-            if RESERVED.contains(&name.as_str()) {
-                return Err(Error::Manifest(format!("permission `{shown}` is reserved for a later plug-in API; this host doesn't grant it")));
-            }
             return Err(Error::Manifest(format!("unknown permission `{shown}`")));
         };
         if !p.applies(kind, commands) {
@@ -391,7 +399,6 @@ mod tests {
         assert_eq!(serde_json::to_value(ALL).unwrap(), serde_json::json!(names(&ALL)), "saved names are the names");
         assert_eq!(Permission::parse("doc.write"), Some(Permission::DocWrite));
         assert_eq!(Permission::parse("document.read"), None);
-        assert!(!RESERVED.is_empty() && RESERVED.iter().all(|r| Permission::parse(r).is_none()), "reserved names are not granted");
     }
 
     #[test]
@@ -408,7 +415,13 @@ mod tests {
             validate(Kind::Panel, false, &list(&["commands", "ui.panel", "doc.read"])).unwrap(),
             [Permission::DocRead, Permission::Commands, Permission::UiPanel]
         );
-        // Any kind may list `progress`, which no kind implies.
+        // A tool lists `ui.tool`, and nothing besides it but reading and changing the document.
+        assert_eq!(
+            validate(Kind::Tool, false, &list(&["ui.tool", "doc.write", "doc.read"])).unwrap(),
+            [Permission::DocRead, Permission::DocWrite, Permission::UiTool]
+        );
+        assert_eq!(validate(Kind::Tool, false, &list(&["ui.tool"])).unwrap(), [Permission::UiTool]);
+        // Any kind but a tool may list `progress`, which no kind implies.
         assert_eq!(validate(Kind::Filter, false, &list(&["progress", "doc.read"])).unwrap(), [Permission::DocRead, Permission::Progress]);
         assert!(validate(Kind::Effect, false, &list(&["doc.read", "effect.render", "progress"])).is_ok());
         assert!(validate(Kind::Effect, true, &list(&["doc.read", "effect.render", "progress"])).is_ok());
@@ -438,7 +451,16 @@ mod tests {
         assert_eq!(Permission::allowed(Kind::Filter, true), Permission::implied(Kind::Filter));
         for (kind, commands, names, says) in [
             (Kind::Filter, false, &["doc.read", "clipboard"][..], "unknown permission `clipboard`"),
-            (Kind::Filter, false, &["ui.tool"], "`ui.tool` is reserved"),
+            (Kind::Filter, false, &["ui.tool"], "`ui.tool` doesn't apply to a plug-in of kind `filter`"),
+            (Kind::Panel, false, &["ui.panel", "ui.tool"], "`ui.tool` doesn't apply to a plug-in of kind `panel`"),
+            (Kind::Tool, false, &["doc.read", "doc.write"], "needs the permission `ui.tool`"),
+            (Kind::Tool, false, &["ui.tool", "state"], "`state` doesn't apply to a plug-in of kind `tool`"),
+            (Kind::Tool, false, &["ui.tool", "commands"], "`commands` doesn't apply to a plug-in of kind `tool`"),
+            (Kind::Tool, false, &["ui.tool", "settings"], "`settings` doesn't apply to a plug-in of kind `tool`"),
+            (Kind::Tool, false, &["ui.tool", "cache"], "`cache` doesn't apply to a plug-in of kind `tool`"),
+            (Kind::Tool, false, &["ui.tool", "progress"], "`progress` doesn't apply to a plug-in of kind `tool`"),
+            (Kind::Tool, false, &["ui.tool", "events"], "`events` doesn't apply to a plug-in of kind `tool`"),
+            (Kind::Tool, false, &["ui.tool", "ui.panel"], "`ui.panel` doesn't apply to a plug-in of kind `tool`"),
             (Kind::Filter, false, &["ui.panel"], "`ui.panel` doesn't apply to a plug-in of kind `filter`"),
             (Kind::Panel, false, &["doc.read"], "needs the permission `ui.panel`"),
             (Kind::Panel, false, &["ui.panel", "doc.write"], "`doc.write` doesn't apply to a plug-in of kind `panel`"),

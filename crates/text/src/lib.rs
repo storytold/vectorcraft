@@ -30,6 +30,7 @@ mod justify;
 mod kashida;
 mod kept;
 mod layout;
+pub mod letter_shapes;
 pub mod retype;
 mod shape;
 #[cfg(not(target_arch = "wasm32"))]
@@ -364,10 +365,13 @@ pub struct LineInfo {
     /// The tracking after the line's last character (in `x1` and in its glyph's advance) that the
     /// line's alignment leaves out: the line is aligned as if it ended this much before `x1` (a
     /// centred line is centred and a right-aligned one, or the text after the last tab of
-    /// right-aligned area type, ends there; a left-aligned line starts where it would anyway). 0
-    /// when spaces or a tab typed before a paragraph's end or a forced line break end the line,
-    /// when a hyphen ends it or its last character hangs, in justified lines and lines that push
-    /// characters in, in vertical and right-to-left lines, and in type on a path.
+    /// right-aligned area type, ends there; a left-aligned line starts where it would anyway).
+    /// When spaces typed before a paragraph's end or a forced line break end the line, they count
+    /// less the tracking after the last one (in area type, as far as the frame has room), so this
+    /// is that tracking less their width: usually negative, the line is aligned as if it ended past
+    /// `x1`. 0 when a tab is among those spaces, on a line of only spaces, when a hyphen ends the
+    /// line or its last character hangs, in justified lines and lines that push characters in, in
+    /// vertical and right-to-left lines, and in type on a path.
     pub trailing: f64,
     pub ascent: f64,
     pub descent: f64,

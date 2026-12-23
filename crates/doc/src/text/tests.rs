@@ -749,6 +749,65 @@ fn area_type() -> TextObject {
     t
 }
 
+/// Text wraps around a clip group by the objects in its clipping path that clip, not by a symbol
+/// instance, a guide or a hidden member there.
+#[test]
+fn a_clip_group_wraps_by_what_clips_in_its_clipping_path() {
+    use crate::{Appearance, Node, NodeId, NodeKind};
+    use std::sync::Arc;
+
+    let square = |id: u64, x: f64| Node::path(NodeId(id), craft_geom::shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), Appearance::default());
+    let shape = Arc::new(square(1, 0.0));
+    let instance = Node::new(NodeId(2), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: Affine::translate((200.0, 0.0)) });
+    let mut guide = square(3, 200.0);
+    if let NodeKind::Path { guide, .. } = &mut guide.kind {
+        *guide = true;
+    }
+    let mut hidden = square(4, 200.0);
+    hidden.visible = false;
+    for other in [instance, guide, hidden] {
+        let mask = Arc::new(Node::group(NodeId(5), vec![shape.clone(), Arc::new(other)]));
+        let clip = Node::new(NodeId(6), NodeKind::Group { children: vec![mask, Arc::new(square(7, 0.0))], clip: true });
+        assert_eq!(wrap_outline(&clip).subpaths, shape.path_data().unwrap().subpaths);
+    }
+}
+
+/// Each object that clips in a clip group's clipping path is a member of the wrap shape of its own,
+/// so where two overlap no hole is left for text. The clip group can be nested in a group or be the
+/// clipping path of another clip group.
+#[test]
+fn overlapping_objects_in_a_clip_groups_clipping_path_wrap_as_members() {
+    use crate::{Appearance, Document, LayerColor, Node, NodeId, NodeKind};
+    use std::sync::Arc;
+
+    let square = |id: u64, x: f64| {
+        let path = craft_geom::shapes::rectangle(Rect::new(x, 40.0, x + 20.0, 60.0));
+        Arc::new(Node::path(NodeId(id), path, Appearance::default()))
+    };
+    let mask = |group: bool| {
+        let children = vec![square(101, 60.0), square(102, 70.0)];
+        let mut mask = if group { Node::group(NodeId(103), vec![]) } else { Node::layer(NodeId(103), "Mask", LayerColor::Preset(0)) };
+        *mask.children_mut().unwrap() = children;
+        Arc::new(mask)
+    };
+    let clip = |id: u64, path: Arc<Node>| Node::new(NodeId(id), NodeKind::Group { children: vec![path, square(id + 1, 60.0)], clip: true });
+    let nested = clip(106, Arc::new(clip(104, mask(true))));
+    let grouped = Node::group(NodeId(106), vec![Arc::new(clip(104, mask(true)))]);
+    for (case, mut source) in [("group", clip(104, mask(true))), ("layer", clip(104, mask(false))), ("nested", nested), ("grouped", grouped)] {
+        source.extras_mut().wrap = Some(TextWrap::default());
+        let mut d = Document::new(300.0, 300.0);
+        let layer = d.default_layer();
+        let frame = d.alloc_id();
+        d.insert(layer, usize::MAX, Node::new(frame, NodeKind::Text(Box::new(area_type())))).unwrap();
+        d.insert(layer, usize::MAX, source).unwrap();
+        assert_eq!(resolve_wrap(None, &mut d), vec![frame], "{case}");
+        let NodeKind::Text(t) = &d.node(frame).unwrap().kind else { panic!("the frame is area type") };
+        assert_eq!((t.wrap[0].path.subpaths.len(), t.wrap[0].member_ends.as_slice()), (2, [1].as_slice()), "{case}");
+        // Eight anchors, two subpaths, two possible member boundaries and the shape.
+        assert_eq!(wrap_copy_units(&d), 13, "{case}");
+    }
+}
+
 #[test]
 fn repainting_a_wrap_path_keeps_cached_shapes_at_the_work_limit() {
     use crate::{Appearance, Document, Node, NodeKind};
@@ -1487,6 +1546,35 @@ fn baking_non_uniform_text_scale_keeps_clear_character_contour_paint() {
         let baked = &text.runs[0].style;
         assert_eq!((baked.size, baked.h_scale), (expected.size, expected.h_scale));
         assert_eq!((&baked.fill, &baked.stroke), (&style.fill, &style.stroke));
+    }
+}
+
+/// A radial gradient far thinner across than along keeps its extent across when type is copied
+/// from or pasted into scaled type, and when Scale Text Attributes bakes the scale.
+#[test]
+fn text_scale_keeps_thin_radial_gradients() {
+    use crate::color::{Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint};
+
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+    let mut thin = GradientPaint::new(Gradient::new(GradientKind::Radial, stops));
+    thin.geom = Some(GradientGeom { start: Point::new(2.0, -8.0), end: Point::new(30.0, -8.0), aspect: 1e-9, focal: None });
+    let style = CharStyle { fill: Paint::Gradient(Box::new(thin)), ..Default::default() };
+    let copied = TypeFragment { runs: vec![TextRun::new("a", style.clone())], ..Default::default() };
+    // `ratio` is the vertical scale over the horizontal one.
+    let check = |style: &CharStyle, ratio: f64, step: &str| {
+        let Paint::Gradient(g) = &style.fill else { panic!("expected a gradient") };
+        let aspect = g.geom.unwrap().aspect;
+        assert!((aspect / (1e-9 * ratio) - 1.0).abs() < 1e-9, "{step}: {aspect} at ratio {ratio}");
+    };
+    for (sx, sy) in [(2.0, 2.0), (3.0, 0.5)] {
+        let mut t = TextObject::point(Point::ZERO, "a", style.clone());
+        t.xf = Affine::scale_non_uniform(sx, sy);
+        check(&t.fragment_to_document(copied.clone()).runs[0].style, sy / sx, "copied");
+        let mut destination = TextObject::point(Point::ZERO, "", CharStyle::default());
+        destination.xf = t.xf;
+        check(&destination.fragment_from_document(copied.clone()).runs[0].style, sx / sy, "pasted");
+        assert_eq!(t.try_scale_text_attributes(), Ok(true));
+        check(&t.runs[0].style, sy / sx, "baked");
     }
 }
 

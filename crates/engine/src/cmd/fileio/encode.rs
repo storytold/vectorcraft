@@ -9,6 +9,7 @@ use craft_geom::Rect;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
+use vectorcraft_doc::symbol_overrides::root_shown;
 use vectorcraft_doc::{Artboard, CanvasKind, Document, Node, NodeKind, SYMBOL_SIZES, SymbolOverride};
 use vectorcraft_render::AntiAlias;
 use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
@@ -525,7 +526,7 @@ pub fn export_art_bounds(doc: &Document, format: &str) -> Option<Rect> {
 /// The bounds of the visible art of `doc` with the objects that `left_out` picks hidden
 /// ([`hidden_nodes`]) and the ones in the art of the symbols that instances show taken out
 /// ([`without_nodes`]: symbol art is measured with its hidden objects). An instance of a symbol
-/// whose art is all picked or hidden is hidden too. The drawn instances of a dynamic symbol that
+/// whose art is all picked or hidden inside its root is hidden too. The drawn instances of a dynamic symbol that
 /// make the same appearance changes to its art are measured on a copy of the symbol of their own,
 /// in which each object is judged with those changes ([`as_drawn`]); the objects taken out of
 /// a dynamic symbol's art leave empty groups in their places, by which instances find the objects
@@ -598,11 +599,13 @@ fn bounds_without(doc: &Document, left_out: &dyn Fn(&Node) -> bool) -> Option<Re
         .chain(copies.iter().map(|(i, c)| (*i, Some(*c))))
         .collect();
     // The symbols whose art `left_out` leaves nothing of, those that only hold instances of such
-    // symbols included.
+    // symbols included. An instance draws the art whatever the visibility of its root.
     let mut empty: HashSet<&str> = HashSet::new();
     while let Some(s) = entries.iter().find_map(|(i, c)| {
         src.symbols.get(*i).filter(|s| {
-            !is_used(&s.name) && !empty.contains(s.name.as_str()) && all_left_out(src, &brushes, &s.art, left_out, &empty, *c, &mut Vec::new())
+            !is_used(&s.name)
+                && !empty.contains(s.name.as_str())
+                && all_left_out(src, &brushes, &root_shown(&s.art), left_out, &empty, *c, &mut Vec::new())
         })
     }) {
         empty.insert(&s.name);
@@ -725,7 +728,8 @@ fn with_used_symbols(doc: &Document, brushes: &vectorcraft_brush::BrushLookup) -
         .map(|s| {
             // An override can paint any compound shape in dynamic symbol art.
             let around = if s.dynamic { MemberUse::Shapes } else { MemberUse::Nothing };
-            used_instances(doc, brushes, &s.art, around, &copy, &mut used)
+            // An instance draws the art whatever the visibility of its root.
+            used_instances(doc, brushes, &root_shown(&s.art), around, &copy, &mut used)
         })
         .collect();
     if used.is_empty() {
@@ -852,9 +856,10 @@ const MAX_PLACED_DEPTH: usize = 32;
 /// stain) as `doc` places it, through the symbol's 9-slice guides when it has them, without the
 /// objects `picked` picks ([`without_nodes`]; hidden when it picks the whole art); `None` when `n`
 /// holds no such instance, or is hidden. An instance on a perspective grid, one
-/// [`MAX_PLACED_DEPTH`] instances deep, one in another kind of object (a blend, for example), and
-/// one whose art would take the objects placed in all (`budget`) past
-/// [`vectorcraft_doc::MAX_SYMBOL_NODES`] stay instances.
+/// [`MAX_PLACED_DEPTH`] instances deep, one in another kind of object (a blend, for example), one in
+/// a clipping path, where instances add nothing to the region ([`Node::clip_shapes`]), and one whose
+/// art would take the objects placed in all (`budget`) past [`vectorcraft_doc::MAX_SYMBOL_NODES`]
+/// stay instances.
 /// Their symbols' art is measured whole, as taking objects out of it would change the box the
 /// guides cut, and the page can come out larger than the plot.
 fn placed_instances(
@@ -897,7 +902,7 @@ fn placed_instances(
         }
         NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => {
             let mut out: Option<Vec<Arc<Node>>> = None;
-            for (i, c) in children.iter().enumerate() {
+            for (i, c) in children.iter().enumerate().skip(usize::from(n.clips())) {
                 if let Some(new) = placed_instances(doc, brushes, c, placing, picked, budget, depth)
                     && let Some(slot) = out.get_or_insert_with(|| children.clone()).get_mut(i)
                 {
@@ -1077,11 +1082,12 @@ fn has_effects(doc: &Document, brushes: &vectorcraft_brush::BrushLookup, n: &Nod
 
 /// `n` without the objects that `left_out` picks in it, when it is a layer or a group, and in the
 /// layers and groups in it at any depth; `None` when it picks none of them. A clipping layer or
-/// group keeps its clipping path, its first object, and a Shaper group and a layer or group with
-/// an effect or a fill or stroke that draws with its members ([`has_effects`]) keep all they hold.
-/// In the art of a dynamic symbol (`changed`, the changes an instance makes to it, as for
-/// [`all_left_out`]; `n` is at place `at`), each object is judged with those changes
-/// ([`as_drawn`]), and an object taken out leaves an empty group in its place.
+/// group keeps its clipping path, its first object, with all but the sublayers `left_out` picks in
+/// it, and a Shaper group and a layer or group with an effect or a fill or stroke that draws with
+/// its members ([`has_effects`]) keep all they hold. In the art of a dynamic symbol (`changed`, the
+/// changes an instance makes to it, as for [`all_left_out`]; `n` is at place `at`), each object is
+/// judged with those changes ([`as_drawn`]), and an object taken out leaves an empty group in its
+/// place.
 fn without_nodes(
     doc: &Document,
     brushes: &vectorcraft_brush::BrushLookup,
@@ -1099,8 +1105,13 @@ fn without_nodes(
         .iter()
         .enumerate()
         .filter_map(|(i, c)| {
+            let clipping = *clip && i == 0;
             at.push(i as u32);
-            let out = if left_out(&as_drawn(c, changed, at)) && !(*clip && i == 0) {
+            let out = if clipping {
+                // An object that paints nothing still shapes the region.
+                let sublayers = |n: &Node| n.is_layer() && left_out(n);
+                Some(without_nodes(doc, brushes, c, &sublayers, changed, at).inspect(|_| taken = true).unwrap_or_else(|| c.clone()))
+            } else if left_out(&as_drawn(c, changed, at)) {
                 taken = true;
                 changed.map(|_| Arc::new(Node::group(c.id, Vec::new())))
             } else {
@@ -1198,10 +1209,12 @@ pub(crate) fn with_single_artboard(mut d: Document, rect: Rect, name: &str) -> D
 
 /// `nodes` with the visible objects that `left_out` picks hidden, in layers, sublayers and groups
 /// that don't clip, at any depth (what an object it picks holds is not looked at); `None` when it
-/// picks none of them. Clipping layers are looked in too, as their sublayers can be picked. What
-/// the layers and groups around `nodes` draw with (`around`) stays: only picked sublayers, images
-/// and symbol instances are hidden in one that paints its members' shapes, and only picked
-/// sublayers in one that takes more of them.
+/// picks none of them. Clipping layers are looked in too, as their sublayers can be picked. In
+/// their clipping paths only layers are hidden: a hidden member does not shape the region
+/// ([`Node::clip_shapes`]), and an object that paints nothing does. What the layers and groups
+/// around `nodes` draw with (`around`) stays: only picked sublayers, images and symbol instances
+/// are hidden in one that paints its members' shapes, and only picked sublayers in one that takes
+/// more of them.
 fn hidden_nodes(
     doc: &Document,
     brushes: &vectorcraft_brush::BrushLookup,
@@ -1224,10 +1237,15 @@ fn hidden_nodes(
             })
         } else {
             let (NodeKind::Layer { children, .. } | NodeKind::Group { children, clip: false }) = &l.kind else { continue };
-            hidden_nodes(doc, brushes, children, left_out, around.inside(doc, brushes, l)).map(|c| {
+            let around = around.inside(doc, brushes, l);
+            let (clip, members) = children.split_at(usize::from(l.clips()).min(children.len()));
+            let shown_clip = hidden_nodes(doc, brushes, clip, &|n| n.is_layer() && left_out(n), around);
+            let shown = hidden_nodes(doc, brushes, members, left_out, around);
+            (shown_clip.is_some() || shown.is_some()).then(|| {
+                let (clip, members) = (shown_clip.as_deref().unwrap_or(clip), shown.as_deref().unwrap_or(members));
                 let mut n = (**l).clone();
                 if let NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } = &mut n.kind {
-                    *children = c;
+                    *children = clip.iter().chain(members).cloned().collect();
                 }
                 Arc::new(n)
             })
