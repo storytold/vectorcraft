@@ -862,6 +862,117 @@ fn caret_mapping_round_trip() {
     assert_eq!(hit_byte(&l, Point::new(-50.0, -100.0)), 0);
 }
 
+/// Area type of 40 pt set with `leading`, tight enough that the bands of its lines overlap.
+fn overlapping_lines(text: &str, leading: f64) -> TextLayout {
+    let st = CharStyle { leading: Some(leading), ..style(40.0) };
+    layout(db(), &area(text, st, Rect::new(0.0, 0.0, 400.0, 200.0), Justify::Left))
+}
+
+/// The top and the bottom of a line's band.
+fn band(l: &LineInfo) -> (f64, f64) {
+    (l.baseline - l.ascent, l.baseline + l.descent)
+}
+
+/// Where the bands of two lines overlap, a click on a letter goes to that letter's line, and one on
+/// the blank canvas past the end of the shorter line above goes to that line's end.
+#[test]
+fn a_click_where_lines_overlap_goes_to_the_letter_under_it() {
+    let l = overlapping_lines("H\nHHHHHH", 20.0);
+    let below = l.glyphs.iter().find(|g| g.byte == 4).unwrap();
+    let ink = below.outline.bounding_box();
+    let (top, bottom) = (band(&l.lines[0]), band(&l.lines[1]));
+    assert!(ink.x0 > l.lines[0].x1 && ink.y0 + 1.0 < top.1, "setup: past the first line's end, in its band");
+
+    let blank = (bottom.0.max(top.0) + ink.y0) * 0.5;
+    assert!(bottom.0 < blank && blank < ink.y0, "setup: in the second line's band, above its letters");
+    assert_eq!(hit_byte(&l, Point::new(ink.center().x, blank)), 1, "past the end of the short line");
+
+    let on_letters = ink.y0 + 1.0;
+    assert_eq!(hit_byte(&l, Point::new(below.origin.x + below.advance * 0.25, on_letters)), 4, "on a letter of the second line");
+    assert_eq!(hit_byte(&l, Point::new(below.origin.x + 0.01, on_letters)), 4, "in the gap before that letter");
+
+    let first = l.glyphs[0].outline.bounding_box();
+    assert!(on_letters < first.y1, "setup: the letters of both lines overlap");
+    assert_eq!(hit_byte(&l, Point::new(l.glyphs[0].origin.x + l.glyphs[0].advance * 0.25, on_letters)), 0, "on letters of both lines");
+}
+
+/// Where lines overlap, a click on the space between two words, or on the spaces a line starts with,
+/// goes to their line, not to the end of a shorter line above it.
+#[test]
+fn a_click_on_a_space_where_lines_overlap_stays_on_its_line() {
+    for (text, at) in [("H\nHH HH", 4), ("H\n        HH", 8)] {
+        let l = overlapping_lines(text, 20.0);
+        let space = l.glyphs.iter().find(|g| g.byte == at).unwrap();
+        let letter = l.glyphs.last().unwrap().outline.bounding_box();
+        let p = Point::new(space.origin.x + space.advance * 0.25, letter.y0 + 1.0);
+        assert!(space.outline.elements().is_empty() && p.x > l.lines[0].x1, "setup: a space past the first line's end");
+        assert!(p.y < band(&l.lines[0]).1, "setup: in the first line's band");
+        assert_eq!(hit_byte(&l, p), at, "{text:?}");
+    }
+}
+
+/// Where a line of small letters that ends in a tall one overlaps the line above, a click under the
+/// line above and over the small letters goes to the line above.
+#[test]
+fn a_tall_letter_takes_no_clicks_over_the_small_letters_of_its_line() {
+    let st = |size| CharStyle { leading: Some(20.0), ..style(size) };
+    let mut t = area("", st(40.0), Rect::new(0.0, 0.0, 400.0, 200.0), Justify::Left);
+    t.runs = vec![TextRun::new("HHHHHH\n", st(40.0)), TextRun::new("HHHH", st(8.0)), TextRun::new("H", st(40.0))];
+    let l = layout(db(), &t);
+    let ink = |byte| l.glyphs.iter().find(|g| g.byte == byte).unwrap().outline.bounding_box();
+    let tall = ink(11);
+    for (byte, what) in [(8, "between small letters"), (10, "beside the tall letter")] {
+        let small = ink(byte);
+        let p = Point::new(small.center().x, l.lines[0].baseline + 3.0);
+        assert!(p.y < band(&l.lines[0]).1, "setup: in the first line's band, below its letters");
+        assert!(tall.y0 < p.y && p.y < small.y0, "setup: above the small letters, at the tall letter's height");
+        assert_eq!(l.line_of(hit_byte(&l, p)), 0, "{what}");
+    }
+}
+
+/// A letter raised by Baseline Shift into the bands of the lines above it takes the clicks on it.
+#[test]
+fn a_click_on_a_letter_raised_over_other_lines_goes_to_it() {
+    let st = CharStyle { leading: Some(12.0), ..style(10.0) };
+    let mut t = area("", st.clone(), Rect::new(0.0, 0.0, 400.0, 200.0), Justify::Left);
+    t.runs = vec![TextRun::new("H\nH\nHHHH", st.clone()), TextRun::new("H", CharStyle { baseline_shift: 20.0, ..st })];
+    let l = layout(db(), &t);
+    let raised = l.glyphs.last().unwrap();
+    let on = raised.outline.bounding_box().center();
+    assert!(raised.byte == 8 && on.x > l.lines[0].x1 && on.y < band(&l.lines[2]).0, "setup: above the band of its line");
+    assert_eq!(l.line_of(hit_byte(&l, on)), 2);
+}
+
+/// Where lines overlap, the stroke painted above a letter counts as the letter.
+#[test]
+fn a_click_on_a_stroke_where_lines_overlap_goes_to_its_letter() {
+    use vectorcraft_doc::color::{Color, Paint};
+    let black = Paint::solid(Color::BLACK);
+    let st = CharStyle { leading: Some(20.0), stroke: black, stroke_width: 6.0, ..style(40.0) };
+    let mut t = area("H\nHHHHHH", st, Rect::new(0.0, 0.0, 400.0, 200.0), Justify::Left);
+    let l = layout(db(), &t);
+    let letter = l.glyphs.iter().find(|g| g.byte == 4).unwrap();
+    let p = Point::new(letter.origin.x + letter.advance * 0.25, letter.outline.bounding_box().y0 - 2.0);
+    assert!(p.x > l.lines[0].x1 && p.y > band(&l.lines[1]).0, "setup: past the first line's end, in both bands");
+    assert_eq!(hit_byte_of(&t, &l, p), 4, "on the stroke");
+    t.runs[0].style.stroke = Paint::None;
+    assert_eq!(hit_byte_of(&t, &l, p), 1, "without a stroke, past the end of the short line");
+}
+
+/// A click on an empty line between two lines of type goes to the empty line, though the band of the
+/// line below reaches there, down to the letters of that line.
+#[test]
+fn a_click_on_an_empty_line_goes_to_it_down_to_the_letters_below() {
+    let l = overlapping_lines("HHHH\n\nHHHH", 30.0);
+    let below = l.glyphs.iter().find(|g| g.byte == 7).unwrap();
+    let ink = below.outline.bounding_box();
+    let from = band(&l.lines[0]).1.max(band(&l.lines[2]).0);
+    assert!(from < ink.y0 && ink.y0 + 1.0 < band(&l.lines[1]).1, "setup: the empty line's band meets the letters below");
+    let x = below.origin.x + below.advance * 0.25;
+    assert_eq!(hit_byte(&l, Point::new(x, (from + ink.y0) * 0.5)), 5, "on the empty line");
+    assert_eq!(hit_byte(&l, Point::new(x, ink.y0 + 1.0)), 7, "on a letter below it");
+}
+
 #[test]
 fn opposite_text_directions_have_two_caret_positions_at_their_boundary() {
     let text = "abc שלום";

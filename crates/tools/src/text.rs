@@ -983,7 +983,7 @@ impl TypeTool {
             _ => within(lay.bounds),
         };
         let inside = inside || !matches!(t.kind, TextKind::Point) && Self::type_under(cx, p).is_some_and(|(id, _)| id == editing);
-        inside.then(|| vectorcraft_text::hit_byte(&lay, local))
+        inside.then(|| vectorcraft_text::hit_byte_of(&t, &lay, local))
     }
 
     fn select_word_or_para(&mut self, cx: &ToolContext, para: bool) {
@@ -1056,14 +1056,14 @@ impl TypeTool {
         if !same_story {
             let fonts = missing::unavailable_fonts(cx.doc, id);
             if !fonts.0.is_empty() {
-                let byte = vectorcraft_text::hit_byte(&vectorcraft_text::layout(FontDb::global(), t), local);
+                let byte = vectorcraft_text::hit_byte_of(t, &vectorcraft_text::layout(FontDb::global(), t), local);
                 let token = next_edit_session();
                 self.pending_edit = Some(PendingEdit { token, revision: cx.revision, id, byte, accepted: false });
                 self.clicks = (None, 0);
                 return Some(vec![Action::Dialog(MISSING_FONT_EDIT.into(), missing::question(token, id, &fonts))]);
             }
         }
-        let byte = vectorcraft_text::hit_byte(&self.layout(t), local);
+        let byte = vectorcraft_text::hit_byte_of(t, &self.layout(t), local);
         Some(self.begin_edit(cx, id, byte, p))
     }
 

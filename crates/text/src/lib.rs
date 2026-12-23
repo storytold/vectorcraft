@@ -763,8 +763,21 @@ pub fn alternate_caret_position(layout: &TextLayout, byte: usize) -> Option<(Poi
     Some((top, bottom, after.rtl))
 }
 
-/// Byte offset nearest to the text-space point `p` (for clicking/dragging with the Type tool).
+/// Byte offset nearest to the text-space point `p`, without regard to character strokes
+/// ([`hit_byte_of`]).
 pub fn hit_byte(layout: &TextLayout, p: Point) -> usize {
+    hit_byte_with(layout, p, |_| 0.0)
+}
+
+/// Byte offset nearest to the text-space point `p` in `t`, laid out as `layout` (for clicking and
+/// dragging with the Type tool). Where lines overlap, a letter's stroke, or its fill when that is a
+/// gradient reaching past its outline, counts as the letter.
+pub fn hit_byte_of(t: &TextObject, layout: &TextLayout, p: Point) -> usize {
+    hit_byte_with(layout, p, |run| t.runs.get(run).map_or(0.0, |r| r.style.stroke_outset().max(r.style.fill.contour_outset())))
+}
+
+/// [`hit_byte`], with `paint_reach` the distance the paint of a run's characters reaches past them.
+fn hit_byte_with(layout: &TextLayout, p: Point, paint_reach: impl Fn(usize) -> f64) -> usize {
     if layout.on_path {
         // The distance from `p` to a glyph's middle, or to one of its inner ligature caret stops
         // when that is nearer (a stop can lie past the glyph's advance).
@@ -816,17 +829,67 @@ pub fn hit_byte(layout: &TextLayout, p: Point) -> usize {
         } else {
             0.0
         };
-        // Vertical distance first (to 1/100 pt), then the nearest column, then, where the bands of
-        // lines overlap, a line with type at `p` before one that ends short of it.
-        ((dy * 100.0).round(), dx, !(l.x0..=l.x1).contains(&p.x))
+        // Vertical distance first (to 1/100 pt), then the nearest column.
+        ((dy * 100.0).round(), dx)
     };
-    let Some(li) = (0..layout.lines.len()).min_by(|&a, &b| {
-        let (da, db) = (dist(&layout.lines[a]), dist(&layout.lines[b]));
-        da.0.total_cmp(&db.0).then(da.1.total_cmp(&db.1)).then(da.2.cmp(&db.2))
-    }) else {
-        return 0;
+    // With a tight leading the bands of lines overlap: a click on a letter goes to its line, and one
+    // between the letters of a line (on a space) to that line, before the nearest band.
+    let lines = layout.lines.iter().enumerate().map(|(li, l)| (li, line_ink_at(layout, li, p, &paint_reach), dist(l)));
+    let nearest = lines.min_by(|(_, ink_a, a), (_, ink_b, b)| ink_a.cmp(ink_b).then(a.0.total_cmp(&b.0)).then(a.1.total_cmp(&b.1)));
+    nearest.map_or(0, |(li, ..)| byte_near(layout, li, p.x, Some(p.y)))
+}
+
+/// What of a line's letters a point is on, nearest first.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum LineInk {
+    /// A letter, a ruby letter or an inline graphic.
+    Letter,
+    /// Between two of these, or on the spaces before the first, at the height of one beside the point.
+    Between,
+    Outside,
+}
+
+/// Where `p` (inline/block coordinates, [`TextLayout::logical_point`]) lies on line `li` of type that
+/// is not on a path. A letter counts between the top and the bottom of its ink, and across its ink
+/// and its advance, grown by how far the paint of its run reaches past it (`paint_reach`).
+fn line_ink_at(layout: &TextLayout, li: usize, p: Point, paint_reach: &impl Fn(usize) -> f64) -> LineInk {
+    let Some(line) = layout.lines.get(li) else { return LineInk::Outside };
+    let to_logical = |r: Rect| if layout.vertical { layout.line_xf.inverse().transform_rect_bbox(r) } else { r };
+    let letter = |g: &PositionedGlyph| {
+        let reach = paint_reach(g.run);
+        // An outline that starts farther from `p` than two line heights is not measured.
+        if let Some(kurbo::PathEl::MoveTo(start)) = g.outline.elements().first()
+            && (layout.logical_point(*start).y - p.y).abs() > 2.0 * (line.ascent + line.descent) + reach
+        {
+            return None;
+        }
+        let ink = glyph_ink(g).map(to_logical).reduce(|a, b| a.union(b))?;
+        let x = layout.logical_point(g.origin).x;
+        let (left, right) = (x.min(x + g.advance), x.max(x + g.advance));
+        Some(Rect::new(ink.x0.min(left), ink.y0, ink.x1.max(right), ink.y1).inflate(reach, reach))
     };
-    byte_near(layout, li, p.x, Some(p.y))
+    if layout.ruby.iter().filter(|g| g.line == li).filter_map(letter).any(|ink| ink.contains(p)) {
+        return LineInk::Letter;
+    }
+    let range = line.glyph_start..line.glyph_end;
+    let letters = layout.glyphs[range.clone()].iter().filter_map(letter);
+    let inlines = layout.inlines.iter().filter(|i| range.contains(&i.glyph)).map(|i| to_logical(i.bounds));
+    // The letters nearest `p` on its left and on its right, and whether one lies above or below it.
+    let (mut left, mut right, mut over): (Option<Rect>, Option<Rect>, bool) = (None, None, false);
+    for ink in letters.chain(inlines) {
+        if ink.contains(p) {
+            return LineInk::Letter;
+        }
+        if ink.x1 <= p.x {
+            left = left.filter(|l| l.x1 >= ink.x1).or(Some(ink));
+        } else if ink.x0 >= p.x {
+            right = right.filter(|r| r.x0 <= ink.x0).or(Some(ink));
+        } else {
+            over = true;
+        }
+    }
+    let beside = [left, right].into_iter().flatten().any(|ink| (ink.y0..=ink.y1).contains(&p.y));
+    if beside && !over && (line.x0..=line.x1).contains(&p.x) { LineInk::Between } else { LineInk::Outside }
 }
 
 /// Byte offset nearest to `x` on line `li`.
