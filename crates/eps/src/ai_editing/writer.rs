@@ -2219,6 +2219,12 @@ fn splits(n: &Node) -> bool {
     }
 }
 
+/// Does `n`'s drawn look have its one shown fill or stroke on a path in a group ([`splits`])? The
+/// group, not the path, has `n`'s text wrap options.
+fn one_in_group(n: &Node) -> bool {
+    visible_items(n).len() == 1 && splits(n)
+}
+
 /// `n`'s fills and strokes that paint.
 fn visible_items(n: &Node) -> Vec<&AppearanceItem> {
     n.appearance

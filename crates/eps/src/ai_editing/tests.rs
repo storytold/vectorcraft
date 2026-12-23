@@ -3567,6 +3567,124 @@ fn a_merged_group_with_a_front_member_written_as_a_group_is_its_drawn_look() {
     }
 }
 
+/// A group with a Pathfinder effect is written as its drawn look when a member whose paint the effect
+/// uses is written as a group: the back one for Subtract, the front one for Add, Intersect, Exclude and
+/// Minus Back, and any for the others. In a member that is a group, that is its front path for the
+/// first five. With such an object elsewhere, or opaque ones only, the effect stays live, unless
+/// the members have more overlapping paths than the effect takes in only in the data.
+#[test]
+fn a_pathfinder_effect_that_uses_the_paint_of_a_member_written_as_a_group_is_its_drawn_look() {
+    /// A half opaque fill on an object of 80% opacity, which is an object in a group in the data.
+    fn split(doc: &mut Document, r: Rect) -> Node {
+        let n = painted(doc, shapes::rectangle(r), vec![clear_fill(solid(Color::rgb(1.0, 0.0, 0.0)), 0.5, BlendMode::Normal)]);
+        see_through(n, 0.8, BlendMode::Normal)
+    }
+    /// A red fill at `opacity` and an opaque stroke, two paths in the data when `opacity` is below 1.
+    fn half_and_line(opacity: f32) -> Vec<AppearanceItem> {
+        let fill = clear_fill(solid(Color::rgb(1.0, 0.0, 0.0)), opacity, BlendMode::Normal);
+        vec![fill, clear_stroke(solid(Color::BLACK), 1.0, BlendMode::Normal)]
+    }
+    let (back, front) = (Rect::new(10.0, 10.0, 50.0, 50.0), Rect::new(30.0, 30.0, 70.0, 70.0));
+    let live = |id: &str, make: &dyn Fn(&mut Document) -> Vec<Node>| {
+        let (n, _, p) = read_one(|doc| {
+            let members = make(doc);
+            let mut g = group(doc, members, false);
+            g.appearance = Appearance { effects: vec![fx(id, serde_json::json!({}))], ..Appearance::default() }.into();
+            g
+        });
+        let live = p.contains("(Adobe Pathfinder)");
+        assert_eq!(n.appearance.effects.len(), usize::from(live), "{id}: {p}");
+        live
+    };
+    let gray = |doc: &mut Document, r: Rect| square(doc, r, Color::gray(0.5));
+    for (id, ..) in vectorcraft_effects::PATHFINDER_EFFECTS {
+        let (uses_back, uses_front) = match id {
+            "pathfinder.subtract" => (true, false),
+            "pathfinder.add" | "pathfinder.intersect" | "pathfinder.exclude" | "pathfinder.minusBack" => (false, true),
+            _ => (true, true),
+        };
+        assert!(live(id, &|doc| vec![gray(doc, back), gray(doc, front)]), "{id}: opaque members");
+        assert_eq!(live(id, &|doc| vec![split(doc, back), gray(doc, front)]), !uses_back, "{id}: at the back");
+        assert_eq!(live(id, &|doc| vec![gray(doc, back), split(doc, front)]), !uses_front, "{id}: at the front");
+    }
+    // A back member with a half opaque fill and a stroke, which are two paths in the data.
+    let two = |doc: &mut Document| vec![painted(doc, shapes::rectangle(back), half_and_line(0.5)), gray(doc, front)];
+    assert!(!live("pathfinder.subtract", &two));
+    // The effect takes in 16,384 overlapping pairs of paths. 131 overlapping paths have 8,515, and 130
+    // of them written as two paths each have 33,930 in the data. 201 paths have 20,100 here already:
+    // the effect draws neither here nor when the file is opened, and the group keeps it.
+    for (fronts, opacity, stays) in [(130, 0.5, false), (130, 1.0, true), (10, 0.5, true), (200, 0.5, true)] {
+        let many = |doc: &mut Document| {
+            let mut members = vec![gray(doc, back)];
+            members.extend((0..fronts).map(|_| painted(doc, shapes::rectangle(front), half_and_line(opacity))));
+            members
+        };
+        assert_eq!(live("pathfinder.subtract", &many), stays, "{fronts} in front, opacity {opacity}");
+    }
+    // A back member that is a group: its front path gives the paint.
+    for split_in_front in [false, true] {
+        let grouped = |doc: &mut Document| {
+            let right = Rect::new(20.0, 10.0, 60.0, 50.0);
+            let pair = if split_in_front { vec![gray(doc, back), split(doc, right)] } else { vec![split(doc, back), gray(doc, right)] };
+            vec![group(doc, pair, false), gray(doc, front)]
+        };
+        assert_eq!(live("pathfinder.subtract", &grouped), !split_in_front, "split in front: {split_in_front}");
+    }
+    // A path without points gives its paint here, and isn't in the data.
+    let empty = |doc: &mut Document| {
+        let none = painted(doc, PathData::default(), vec![clear_fill(solid(Color::BLACK), 0.5, BlendMode::Normal)]);
+        let pair = vec![gray(doc, front), none];
+        vec![gray(doc, back), group(doc, pair, false)]
+    };
+    assert!(!live("pathfinder.add", &empty));
+    // A group of paths without points is an empty shape here, which leaves nothing of the others, and
+    // isn't in the data.
+    let hollow = |doc: &mut Document| {
+        let pair = (0..2).map(|_| painted(doc, PathData::default(), half_and_line(1.0))).collect();
+        group(doc, pair, false)
+    };
+    for (id, at) in [("pathfinder.subtract", 0), ("pathfinder.minusBack", 2), ("pathfinder.intersect", 0), ("pathfinder.intersect", 2)] {
+        let mut doc = Document::new(200.0, 100.0);
+        let mut members = vec![gray(&mut doc, back), gray(&mut doc, front)];
+        members.insert(at, hollow(&mut doc));
+        let mut g = group(&mut doc, members, false);
+        g.appearance = Appearance { effects: vec![fx(id, serde_json::json!({}))], ..Appearance::default() }.into();
+        put(&mut doc, g);
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(!shown(&out.program).contains("(Adobe Pathfinder)"), "{id}: an empty group at {at}");
+    }
+    // A half opaque fill alone is on its path in the data, as the path's own opacity, which Hard Mix
+    // and Soft Mix take and the fill's they don't.
+    let clear = |doc: &mut Document| {
+        let fill = clear_fill(solid(Color::rgb(1.0, 0.0, 0.0)), 0.5, BlendMode::Normal);
+        vec![gray(doc, back), painted(doc, shapes::rectangle(front), vec![fill])]
+    };
+    for (id, stays) in [("pathfinder.hardMix", false), ("pathfinder.softMix", false), ("pathfinder.divide", true), ("pathfinder.add", true)] {
+        assert_eq!(live(id, &clear), stays, "{id}");
+    }
+    // Also when they come after another effect.
+    for (later, stays) in [("pathfinder.hardMix", false), ("pathfinder.softMix", false), ("pathfinder.divide", true)] {
+        let (_, _, p) = read_one(|doc| {
+            let members = clear(doc);
+            let mut g = group(doc, members, false);
+            let effects = ["pathfinder.add", later].map(|id| fx(id, serde_json::json!({}))).to_vec();
+            g.appearance = Appearance { effects, ..Appearance::default() }.into();
+            g
+        });
+        assert_eq!(p.contains("(Adobe Pathfinder)"), stays, "Add, then {later}");
+    }
+    // A clipping path's stroke of its own goes over the clipped art, whose paint the effect takes.
+    for (opacity, stays) in [(0.5, false), (1.0, true)] {
+        let clipped = |doc: &mut Document| {
+            let mut clip = clipping(doc, shapes::rectangle(front));
+            clip.appearance = Appearance { items: half_and_line(opacity), ..Appearance::default() }.into();
+            let art = gray(doc, front);
+            vec![gray(doc, back), group(doc, vec![clip, art], true)]
+        };
+        assert_eq!(live("pathfinder.add", &clipped), stays, "clipping path of opacity {opacity}");
+    }
+}
+
 /// An instance of a dynamic symbol that changes the opacity and blending mode of a part written as
 /// two objects stays live with its changes, which reach the group of the two; a change whose path goes
 /// on past the part, which would name one of the two, is written as the instance's art.
@@ -3614,7 +3732,7 @@ fn a_dynamic_instance_that_changes_a_translucent_part_is_written_as_its_art() {
         let (fills, opacities) = dynamic_instance_as_art(&doc);
         let fills: Vec<_> = fills.iter().filter(|f| !f.is_none()).collect();
         assert_eq!(fills.len(), 1, "{fills:?}");
-        assert_ne!(*fills[0], solid(LEAF), "the part keeps its changed fill");
+        assert_eq!(*fills[0], red, "the part keeps its changed fill");
         assert!(opacities.iter().any(|o| (o - 0.5).abs() < 1e-3), "{opacities:?}");
     }
 }
@@ -3643,7 +3761,8 @@ fn a_dynamic_instance_that_changes_clipped_art_under_a_fill_of_its_own_is_writte
     let back = read_back(&doc);
     assert!(matches!(back.layers[0].children().unwrap()[0].kind, NodeKind::SymbolInstance { .. }));
     let (fills, _) = dynamic_instance_as_art(&make(0.5));
-    assert_eq!(fills.iter().filter(|f| **f == solid(LEAF)).count(), 1, "one square has the changed fill: {fills:?}");
+    let count = |color: Color| fills.iter().filter(|f| **f == solid(color)).count();
+    assert_eq!((count(LEAF), count(Color::rgb(1.0, 0.0, 0.0))), (1, 1), "one square has the changed fill: {fills:?}");
 }
 
 // ---------- gradients and patterns ----------
@@ -17124,6 +17243,39 @@ fn area_type_wrapped_past_the_reader_limit_stays_outlines() {
     }
     assert!(vectorcraft_doc::text::wrap_work(&doc) > crate::import::MAX_WRAP_WORK);
     assert!(writer::wraps_held(&doc, &std::collections::HashMap::new()).is_empty());
+}
+
+/// The limit on wrap shapes counts what the reader counts in the written file: a compound path of
+/// 10,000 triangles with a half opaque fill is a path in a group there when it has an opacity of its
+/// own, which counts one more for each triangle. 60 frames under it are past the limit, which 40
+/// such frames, and 60 under it as an opaque object, are not.
+#[test]
+fn area_type_wrapped_by_a_path_written_in_a_group_counts_the_group_toward_the_reader_limit() {
+    use vectorcraft_doc::{TextKind, TextObject};
+    let triangles = (0..10_000).map(|i| {
+        let (x, y) = (f64::from(i % 100), f64::from(i / 100));
+        craft_geom::SubPath::polyline(&[(x, y).into(), (x + 0.5, y).into(), (x, y + 0.5).into()], true)
+    });
+    let path = PathData::new(triangles.collect());
+    for (frames, opacity, typed) in [(60, 0.8, false), (40, 0.8, true), (60, 1.0, true)] {
+        let mut doc = Document::new(100.0, 100.0);
+        let layer = doc.layers[0].id;
+        for _ in 0..frames {
+            let mut t = TextObject::point(craft_geom::Point::ZERO, "Wrapped", style(10.0, Color::BLACK));
+            t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)) };
+            t.xf = Affine::IDENTITY;
+            let n = text_node(&mut doc, t);
+            doc.insert(Some(layer), usize::MAX, n).unwrap();
+        }
+        let part = Node::path(doc.alloc_id(), path.clone(), Appearance::default());
+        let mut over = Node::new(doc.alloc_id(), NodeKind::Compound { children: vec![Arc::new(part)], rule: FillRule::NonZero });
+        over.appearance = Appearance { items: vec![clear_fill(solid(Color::BLACK), 0.5, BlendMode::Normal)], ..Appearance::default() }.into();
+        doc.insert(Some(layer), usize::MAX, wrapped(see_through(over, opacity, BlendMode::Normal), 0.0, false)).unwrap();
+        vectorcraft_doc::text::resolve_wrap(None, &mut doc);
+        assert!(vectorcraft_doc::text::wrap_work(&doc) <= crate::import::MAX_WRAP_WORK);
+        let held = writer::wraps_held(&doc, &writer::styled_objects(&doc));
+        assert_eq!(held.len(), if typed { frames } else { 0 }, "{frames} frames, opacity {opacity}");
+    }
 }
 
 /// Wrapped area type stays type with room for every object, and is written as outlines when art is
