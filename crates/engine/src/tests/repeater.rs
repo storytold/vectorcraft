@@ -1873,6 +1873,7 @@ fn a_repeater_listed_twice_resizes_its_boundary_once_and_keeps_its_copy_rotation
             let id = NodeId(id.as_u64().unwrap());
             let (wider, resized) = layout(&s, id);
             assert!((wider - 2.0 * width).abs() < 1e-9, "copy {copy}: {wider} from {width}");
+            assert!(resized.len() > turns.len(), "copy {copy}: {} copies from {}", resized.len(), turns.len());
             assert!(resized.iter().flat_map(|m| m.iter().zip(&turns[0])).all(|(a, b)| (a - b).abs() < 1e-9), "copy {copy}: {resized:?}");
             select(&mut s, &[id]);
             assert_eq!(info(&mut s)["copyRotation"], json!(30.0));
