@@ -811,7 +811,7 @@ impl Writer<'_> {
             if before != 0.0 && before.is_finite() {
                 a.push_str(&format!(" dx=\"{}\"", self.num(before)));
             }
-            let text = xml_text(&run.text.replace('\n', " "));
+            let text = xml_text(&shown_text(&run.text.replace('\n', " "), &run.style));
             // As for straight text, only a run with characters in the file carries its shift.
             if !text.is_empty() {
                 a.push_str(&self.shift_dy(&mut shift, &run.style));
@@ -834,6 +834,13 @@ fn uses_retained_boundaries(db: &FontDb, text: &TextObject, layout: &vectorcraft
     let svg = vectorcraft_text::layout(db, &svg_text);
     let geometry = |g: &vectorcraft_text::PositionedGlyph| (g.font_id, g.gid, g.byte, g.len, g.origin, g.advance);
     !layout.glyphs.iter().map(geometry).eq(svg.glyphs.iter().map(geometry))
+}
+
+/// The characters `text` is drawn as in style `st`: the style's Digits, capitals for All Caps, and no
+/// soft hyphens.
+fn shown_text(text: &str, st: &CharStyle) -> String {
+    let shown: String = text.chars().filter(|c| *c != '\u{ad}').map(|c| st.digits.map(c)).collect();
+    if st.all_caps { shown.to_uppercase() } else { shown }
 }
 
 /// Does a character style scale its glyphs by different amounts across and up? The font size carries
@@ -1137,10 +1144,10 @@ fn text_lines(t: &TextObject, lay: &vectorcraft_text::TextLayout, fewer: bool) -
             let repeat = shown_repeat(lay, line.glyph_start + k, g);
             let src: String = match repeat {
                 Some(c) => c.to_string(),
-                None => source(line.glyph_start + k, g).chars().filter(|c| *c != '\u{ad}').map(|c| run.style.digits.map(c)).collect(),
+                None => source(line.glyph_start + k, g).to_string(),
             };
             let widen = if repeat.is_some() { repeat_widen(g, source(line.glyph_start + k, g)) } else { 0.0 };
-            let piece = if run.style.all_caps { src.to_uppercase() } else { src };
+            let piece = shown_text(&src, &run.style);
             // The character a repeat mark is drawn as takes the mark's width on the canvas, which a
             // reader does not know: the text after it is placed anew.
             let brk = piece == "\t" || (split_words && !piece.is_empty() && piece.chars().all(char::is_whitespace)) || repeat.is_some();

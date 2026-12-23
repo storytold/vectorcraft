@@ -674,6 +674,21 @@ fn digits_are_written_as_drawn() {
     assert!(!text.contains("page 4") && !text.contains("page ٥"), "{svg}");
 }
 
+/// Type on a path is written as drawn too: capitals for All Caps, the style's Digits and no soft
+/// hyphens. A run of soft hyphens alone writes no character, so it carries no `dy`.
+#[test]
+fn type_on_a_path_is_written_as_drawn() {
+    let caps = CharStyle { all_caps: true, ..style(12.0) };
+    let hindi = CharStyle { digits: vectorcraft_doc::Digits::Hindi, ..style(12.0) };
+    let up = CharStyle { baseline_shift: 5.0, ..style(12.0) };
+    let runs = vec![run("page ", style(12.0)), run("stra\u{ad}ße ", caps), run("\u{ad}", up), run("& 4", hindi)];
+    let out = vectorcraft_svg::export_full(&path_doc(runs, &level_path()), &ExportOptions::default(), None);
+    assert!(out.svg.contains("<textPath"), "{}", out.svg);
+    let written: Vec<&str> = out.svg.split("<tspan").skip(1).filter_map(|s| s.split_once('>')?.1.split_once("</tspan>").map(|(t, _)| t)).collect();
+    assert_eq!(written, ["page ", "STRASSE ", "", "&amp; ٤"], "{}", out.svg);
+    assert!(tspans(&out.svg).iter().all(|t| attr(t, "dy").is_none()), "{}", out.svg);
+}
+
 /// A character drawn with a chosen glyph is written as outlines: a reader's `<text>` would draw the
 /// default glyph.
 #[test]
