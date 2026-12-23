@@ -567,13 +567,20 @@ fn item_drawn_in(item: &mut AppearanceItem, opacity: f32, blend: BlendMode) {
 
 /// Give `l`, one of the shapes a group or compound shape takes part as, the group's fills and
 /// strokes `below` and `above` the ones `l` has of its own that paint. The opacity and blend mode of
-/// `l` move onto its own fills and strokes, since the group's are not drawn with them. When `l`
-/// isolates its blending, its own get Normal mode where art below `l` can show through, since one
-/// path cannot isolate them alone: only a fill above an opaque solid fill of `l`, both without
-/// effects, keeps its mode. Their raster effects keep the blend modes of their own.
+/// `l` move onto its own fills and strokes, since the group's are not drawn with them, and a fill
+/// that another one hides goes, so that it does not show through. When `l` isolates its blending,
+/// its own get Normal mode where art below `l` can show through, since one path cannot isolate them
+/// alone: only a fill above an opaque solid fill of `l`, both without effects, keeps its mode. Their
+/// raster effects keep the blend modes of their own.
 fn add_paint(l: &mut Node, below: &[AppearanceItem], above: &[AppearanceItem]) {
     let mut own = std::mem::take(&mut l.appearance.items);
     own.retain(paints);
+    if (l.opacity < 1.0 || l.blend != BlendMode::Normal)
+        && let Some(top) = own.iter().rposition(hides_fills)
+    {
+        let mut at = 0..;
+        own.retain(|i| at.next() >= Some(top) || !i.is_fill() || !i.effects().is_empty());
+    }
     let isolated = std::mem::take(&mut l.isolate);
     let mut covered = false;
     for i in &mut own {
@@ -584,7 +591,7 @@ fn add_paint(l: &mut Node, below: &[AppearanceItem], above: &[AppearanceItem]) {
                     if !(covered && whole) {
                         f.blend = BlendMode::Normal;
                     }
-                    covered |= whole && l.opacity >= 1.0 && f.opacity >= 1.0 && matches!(f.paint, Paint::Solid { .. });
+                    covered |= l.opacity >= 1.0 && hides_fills(i);
                 }
                 AppearanceItem::Stroke(s) => s.blend = BlendMode::Normal,
             }
@@ -593,6 +600,16 @@ fn add_paint(l: &mut Node, below: &[AppearanceItem], above: &[AppearanceItem]) {
     }
     (l.opacity, l.blend) = (1.0, BlendMode::Normal);
     l.appearance.items = below.iter().cloned().chain(own).chain(above.iter().cloned()).collect();
+}
+
+/// Is `item` an opaque solid fill in Normal mode, without effects or overprint? It hides the fills
+/// without effects below it on the same path.
+fn hides_fills(item: &AppearanceItem) -> bool {
+    matches!(item, AppearanceItem::Fill(f) if f.effects.is_empty()
+        && f.opacity >= 1.0
+        && f.blend == BlendMode::Normal
+        && !f.overprint
+        && matches!(f.paint, Paint::Solid { .. }))
 }
 
 /// [`add_paint`] with the fills and strokes `below` and `above` of a nested group. For a mix

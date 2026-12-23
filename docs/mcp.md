@@ -11334,8 +11334,9 @@ opacity mask of the nested group is not on the results.
 The blend modes inside a member with Isolate Blending do not reach the art below the results. This applies to those of
 the fills and strokes of a path, compound path or compound shape and of their shadows and glows, and to those inside a
 nested group, type, a symbol instance or a live object. When a group around the isolated object also paints on the same
-path, the object's fills and strokes are in Normal mode, except a fill above an opaque solid fill of the object when
-neither has effects, and their shadows and glows still blend with the art below.
+path, the object's fills and strokes are in Normal mode, except a fill without effects above an opaque solid fill
+without effects or overprint. Their shadows and glows still blend with the art below, and so do the edges that Outline
+makes of an object whose top fill keeps its mode.
 Crop still cuts to the frontmost member. A nested clipping group is painted in its clipping path, and the art of
 a symbol instance is not painted. An unplaced gradient spans the whole nested group. The area of a compound shape takes
 only the paths of a member group without a Pathfinder effect, not where such a fill paints. The region that a clipping

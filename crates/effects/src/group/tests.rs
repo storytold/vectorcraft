@@ -2663,6 +2663,22 @@ fn a_nested_groups_own_fill_has_the_transparency_it_is_drawn_with() {
     assert_eq!(got, [(1.0, BlendMode::Normal)], "the group's fill");
 }
 
+/// Where a group further out paints the same path, the opacity and blend mode of a nested group are on
+/// each fill inside it. A fill that an opaque one hides does not show through that one.
+#[test]
+fn a_fill_hidden_inside_a_nested_group_does_not_show_through_its_transparency() {
+    let (multiply, outer) = (BlendMode::Multiply, (1.0, BlendMode::Normal));
+    for (fill_opacity, want) in [(1.0, vec![(0.5, multiply), outer]), (0.5, vec![(0.5, multiply), (0.25, multiply), outer])] {
+        let mut inner = with_green_fill(Node::group(NodeId(11), vec![sq(1, 0.0, Color::BLACK)]));
+        inner.appearance.items.iter_mut().for_each(|i| item_drawn_in(i, fill_opacity, BlendMode::Normal));
+        let around = with_green_fill(Node::group(NodeId(12), vec![Arc::new(half(inner))]));
+        let out = operands(&around, None);
+        assert_eq!(out.len(), 1);
+        let got: Vec<_> = out[0].appearance.items.iter().map(|i| (i.opacity(), i.blend())).collect();
+        assert_eq!(got, want, "the fills inside, then the fill of the group around");
+    }
+}
+
 /// `n` at 50% opacity in Multiply.
 fn half(mut n: Node) -> Node {
     (n.opacity, n.blend) = (0.5, BlendMode::Multiply);
