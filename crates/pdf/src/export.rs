@@ -30,6 +30,7 @@ use crate::output::ColorOut;
 use crate::surface::Surface;
 use crate::{Compatibility, ExportReport, PdfError, PdfOptions, Standard};
 
+mod clip;
 mod entry;
 mod exporter;
 mod images;
@@ -47,7 +48,7 @@ use exporter::{MAX_COORD, writable, xf};
 #[cfg(test)]
 use images::png_16_bit;
 #[cfg(test)]
-pub(crate) use nodes::{GENERATION_LIMIT, KNOCKOUT_BRUSHES, KNOCKOUT_SHAPES, MASKS_DRAWN, MAX_KNOCKOUT_MASK_OBJECTS, MEASURES};
+pub(crate) use nodes::{GENERATION_LIMIT, KNOCKOUT_BRUSHES, KNOCKOUT_HIDES, KNOCKOUT_SHAPES, MASKS_DRAWN, MAX_KNOCKOUT_MASK_OBJECTS, MEASURES};
 #[cfg(test)]
 pub(crate) use paint::INK_COVERAGE;
 pub(crate) use writer::{Sheet, Writer};
@@ -115,6 +116,9 @@ pub(crate) struct Exporter<'a> {
     /// Whether each image looked at for [`Self::shows_transparency`] has see-through pixels, by the
     /// address of its bytes, which the kept image holds, and whether it is written at 16 bits.
     see_through: HashMap<(usize, bool), (vectorcraft_doc::ImageBlob, bool)>,
+    /// Whether each image looked at for [`Self::clipped_in_parts`] is opaque, by the address of its
+    /// bytes, which the kept image holds.
+    opaque_images: HashMap<usize, (vectorcraft_doc::ImageBlob, bool)>,
     /// How colours are written (the Output settings; print writes them as they are).
     pub out: Arc<ColorOut>,
     /// Colours are converted to the destination (printer's marks aren't).
@@ -136,6 +140,10 @@ pub(crate) struct Exporter<'a> {
     /// The paper of the page being drawn, in its drawing space: the box of each layer's form
     /// covers it ([`crate::forms::layer_form`]).
     paper: Rect,
+    /// The size in points of a unit of the page being drawn ([`writer::Sheet::unit`]).
+    page_unit: f64,
+    /// The height of the page being drawn, in its units.
+    page_height: f64,
     /// Overprinting fills and strokes are drawn as forms marked to overprint.
     pub overprint: bool,
     /// Overprinting characters' fills and strokes are drawn with Darken, as a separation's plate
@@ -173,7 +181,11 @@ pub(crate) struct Exporter<'a> {
     /// Whether a knockout mask is being drawn: [`Self::symbol_nodes`] then counts
     /// [`Self::mask_symbol_nodes`].
     in_knockout_mask: bool,
-    /// Whether a knockout mask left out symbol art because the objects its copies may hold ran out.
+    /// Objects the masks of the knockout group being drawn hold, those of the knockout groups
+    /// inside the art they draw included.
+    mask_objects: usize,
+    /// Whether a knockout mask left out symbol art, or drew a knockout group without its masks,
+    /// because the objects its copies may hold ran out.
     mask_art_left_out: bool,
 }
 

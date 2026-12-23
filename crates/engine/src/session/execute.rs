@@ -421,6 +421,10 @@ impl Session {
         {
             self.drop_gesture_after_history(gesture);
         }
+        // An edit from outside a plug-in's tool ends the tool's gesture at once.
+        if self.depth == 0 && self.plugin_tool_gesture_outdated() {
+            self.drop_plugin_tool_gesture();
+        }
         if self.depth == 0 {
             self.plugin_events_after_command();
         }
