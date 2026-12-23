@@ -71,8 +71,11 @@ pub(super) mod fonts;
 mod image;
 #[path = "retype_installed.rs"]
 mod installed;
+#[path = "retype_similar.rs"]
+pub(super) mod similar;
 
 pub use installed::{RetypeFound, RetypeRun, RetypeSearch};
+pub use similar::{SimilarFont, SimilarResult, SimilarSearch};
 
 /// A shape to match: a path or compound path, in document space.
 struct Piece {
@@ -1518,14 +1521,26 @@ const MAX_SPLIT_ELEMENTS: usize = 16 * vectorcraft_text::retype::MAX_ELEMENTS;
 /// path elements, and for more contours than `budget` holds. A path of two or more contours takes
 /// them from `budget` when it is grouped.
 fn split_groups(path: &BezPath, budget: &mut usize) -> Vec<BezPath> {
+    split_groups_with_limit(path, budget).0
+}
+
+/// The groups and whether a compound path was left whole because of a splitting limit.
+fn split_groups_with_limit(path: &BezPath, budget: &mut usize) -> (Vec<BezPath>, bool) {
     // Grouping copies the contours and compares every contour with every other: count first.
     let n = path.elements().iter().filter(|e| matches!(e, kurbo::PathEl::MoveTo(_))).count();
-    if !(2..=MAX_SPLIT_CONTOURS).contains(&n) || n > *budget || path.elements().len() > MAX_SPLIT_ELEMENTS {
-        return vec![];
+    if n < 2 {
+        return (vec![], false);
+    }
+    if n > MAX_SPLIT_CONTOURS || n > *budget || path.elements().len() > MAX_SPLIT_ELEMENTS {
+        return (vec![], true);
     }
     *budget -= n;
     let groups = vectorcraft_text::retype::clusters(path);
-    if (2..=MAX_SPLIT_GROUPS).contains(&groups.len()) { groups } else { vec![] }
+    match groups.len() {
+        0 | 1 => (vec![], false),
+        n if n > MAX_SPLIT_GROUPS => (vec![], true),
+        _ => (groups, false),
+    }
 }
 
 /// The parts of shape `path` to match: the whole shape, or, when it is no glyph and holds several

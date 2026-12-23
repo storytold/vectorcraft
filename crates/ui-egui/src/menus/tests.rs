@@ -982,6 +982,26 @@ fn discover_leaves_out_menus_the_window_does_not_show() {
     }
 }
 
+/// Help finds a tool and a tutorial by its own id, first among its kind, and not by the id of the command that
+/// locates every tool or shows every tutorial.
+#[test]
+fn discover_finds_tools_and_tutorials_by_their_own_ids() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    let mut hits = |kind: &str, query: &str| -> Vec<String> {
+        let found = app.run("help.discover.search", json!({"query": query})).unwrap();
+        let hits = found["results"].as_array().unwrap().iter().filter(|hit| hit["kind"] == kind);
+        hits.map(|hit| hit["id"].as_str().unwrap().to_owned()).collect()
+    };
+    for tool in ["pen", "rectangle", "roundedRectangle"] {
+        assert_eq!(hits("tool", tool).first().map(String::as_str), Some(tool));
+    }
+    for tutorial in crate::panels::learn::catalog::SKILLS.iter().flat_map(|skill| skill.tutorials) {
+        assert_eq!(hits("tutorial", tutorial.id).first().map(String::as_str), Some(tutorial.id));
+    }
+    assert_eq!(hits("tool", "learn.locateTool"), [""; 0]);
+    assert_eq!(hits("tutorial", "learn.show"), [""; 0]);
+}
+
 /// Help finds a command by the label its menu shows in the UI language, also where the menu names
 /// an effect by its own id (Effect › Pathfinder › Add reads Réunion in French).
 #[test]

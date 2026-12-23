@@ -64,6 +64,8 @@ craft-fonts-build = { workspace = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }
+# Packs the table of letter shapes that `examples/letter_shapes.rs` writes.
+flate2 = { workspace = true }
 
 [features]
 default = ["bundled-fonts"]
