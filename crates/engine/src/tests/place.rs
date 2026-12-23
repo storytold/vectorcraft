@@ -1089,8 +1089,18 @@ fn placed_type_paths_use_the_resources_their_file_brings() {
     // A document that defines the three names differently.
     let mut s = session();
     define(&mut s, 30.0);
+    // A field and an entry that this version does not read stay in the stored brush library.
+    let entries = |s: &Session| s.doc().unwrap().doc.unknown[vectorcraft_brush::DOC_KEY].as_array().unwrap().clone();
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let stored = d.unknown.get_mut(vectorcraft_brush::DOC_KEY).unwrap().as_array_mut().unwrap();
+    stored[0]["extra"] = json!(7);
+    stored.push(json!({"name": "Later", "type": "later"}));
+    let before = entries(&s);
     let placed = place(&mut s, "label.vectorcraft", &bytes, json!({"crop": "bounding"}));
     assert_eq!(used(&s, &placed), ("Dots 2".into(), "Nib 2".into(), vec!["Star 2".to_string()]));
+    let after = entries(&s);
+    assert_eq!(after[..before.len()], before[..], "the stored brushes stay as they were");
+    assert_eq!(after[before.len()..].iter().map(|b| &b["name"]).collect::<Vec<_>>(), ["Nib 2"]);
     // A document without them gets the definitions.
     let mut fresh = session();
     let placed = place(&mut fresh, "label.vectorcraft", &bytes, json!({"crop": "bounding"}));

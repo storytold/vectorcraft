@@ -3362,16 +3362,23 @@ fn a_rename_reaches_everything_that_shows_the_symbol() {
     t.type_path_paint = Some(Box::new(extruded));
     let objects = [instance, text, solid].map(|id| std::sync::Arc::new(d.node(id).unwrap().clone()));
     let group = Node::group(d.alloc_id(), Vec::from(objects));
-    let [symbol, tile, design, scatter, mask] = std::array::from_fn(|_| d.reid(&group));
+    let [symbol, tile, design, mut scatter, mask] = std::array::from_fn(|_| d.reid(&group));
+    scatter.extras_mut().auto_layer_name = Some(1);
     d.symbols.push(vectorcraft_doc::Symbol { name: "Holder".into(), art: std::sync::Arc::new(symbol), dynamic: false });
     d.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![std::sync::Arc::new(tile)]));
     d.graph_designs.push(vectorcraft_doc::GraphDesign { name: "Bars".into(), art: std::sync::Arc::new(design) });
     let mut lib = vectorcraft_brush::library(d);
     *lib.iter_mut().find(|b| b.has_art()).unwrap().art_mut()[0] = scatter;
     vectorcraft_brush::store(d, &lib);
+    let stored = d.unknown.get_mut(vectorcraft_brush::DOC_KEY).unwrap().as_array_mut().unwrap();
+    // The brush's art has its automatic layer name under the key that older files use.
+    let art = stored.iter_mut().flat_map(|b| b.as_object_mut().unwrap().values_mut()).find(|v| v["auto_layer_name"] == json!(1));
+    let art = art.unwrap().as_object_mut().unwrap();
+    let number = art.remove("auto_layer_name").unwrap();
+    art.insert("eps_page_layer".into(), number);
     // An entry that no brush can be read from stays in the stored library.
     let unread = json!({"name": "Later", "type": "later"});
-    d.unknown.get_mut(vectorcraft_brush::DOC_KEY).unwrap().as_array_mut().unwrap().push(unread.clone());
+    stored.push(unread.clone());
     d.node_mut(solid).unwrap().extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask, true)));
 
     let check = |s: &Session, name: &str| {
