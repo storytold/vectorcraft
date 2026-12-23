@@ -91,11 +91,11 @@ impl MemberLooks {
         }
     }
 
-    /// The object around the members whose looks are kept has been read: the looks go.
+    /// The object around the members whose looks are kept has been read: the looks go, and the room
+    /// they took, which clearing the maps would go over again for each later object.
     pub(super) fn clear(&mut self) {
         if !self.looks.is_empty() {
-            self.looks.clear();
-            self.put.clear();
+            (self.looks, self.put) = (HashMap::new(), HashSet::new());
         }
     }
 

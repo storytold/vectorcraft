@@ -11431,8 +11431,15 @@ fn tapered_outline() -> kurbo::BezPath {
 
 /// A group under the style `Bent` that holds [`tapered_object`] alone, its drawn look `drawn` in black.
 fn bent_group(drawn: &kurbo::BezPath) -> String {
-    let look = drawn_as_operators(drawn).replace("0 1 1 0 1 0 0 Xa", "0 0 0 1 0 0 0 Xa");
-    let group = format!("0 Ae\nu\n{}U\n", tapered_object(&tapered_look(8.0, &TAPER)));
+    let none = kurbo::BezPath::new();
+    bent_group_over(&none, &none, drawn)
+}
+
+/// [`bent_group`] with a red filled member `under` the other, which the group's look draws as
+/// `under_drawn`.
+fn bent_group_over(under: &kurbo::BezPath, under_drawn: &kurbo::BezPath, drawn: &kurbo::BezPath) -> String {
+    let look = drawn_as_operators(under_drawn) + &drawn_as_operators(drawn).replace("0 1 1 0 1 0 0 Xa", "0 0 0 1 0 0 0 Xa");
+    let group = format!("0 Ae\nu\n{}{}U\n", drawn_as_operators(under), tapered_object(&tapered_look(8.0, &TAPER)));
     let group: String = group.lines().map(|l| format!("%_{}\n", l.trim_start_matches("%_"))).collect();
     format!("0 Ae\nu\n{look}U\n9 () XW\n{group}1 (Bent) XW\n")
 }
@@ -11499,6 +11506,30 @@ fn a_group_whose_effect_draws_apart_from_its_look_keeps_the_look() {
         let (b, want) = (look.geometric_bounds().unwrap(), kurbo::Shape::bounding_box(&drawn));
         assert!((b.origin() - want.origin()).hypot() < 0.01 && (b.width() - want.width()).abs() < 0.01, "{keys}: {b:?} {want:?}");
         assert!(notes.iter().any(|w| w.contains("came in as their drawn look (1)")), "{keys}: {notes:?}");
+    }
+}
+
+/// The differences are weighed against the look put back alone: over a much larger filled member,
+/// a look unlike the file's is a small share of all that the group draws, and the group keeps its
+/// own look.
+#[test]
+fn a_look_put_back_over_much_other_paint_is_still_told_apart() {
+    // GUARDS: the reversed taper is about 4% of what this group draws, and its solid part about 2%,
+    // both within the comparison's limits.
+    let keys = "0.5 /Real (scaleH_Factor) ,\n0.5 /Real (scaleV_Factor) ,\n1 /Bool (scaleLines) ,\n0 /Bool (transformPatterns) ,\n";
+    let under = kurbo::Shape::to_path(&kurbo::Rect::new(0.0, 0.0, 100.0, 100.0), 0.1);
+    // The group's bounds are the filled member's, so all of it scales about that member's center.
+    let half = |path: &kurbo::BezPath| about_center(path, &under, 0.5, 0.0);
+    for (look, live) in [(TAPER, true), ([(0.0, 0.2), (1.0, 1.0)], false)] {
+        let outline = vectorcraft_effects::stroke::line_outline(&aligned_dash_path(), &tapered_stroke(8.0, &look), 8.0, 0.01);
+        let group = bent_group_over(&under, &half(&under), &half(&outline));
+        let file = native(&(tapered_and_bent_styles("Adobe Transform", keys) + &layer("Art", true, &group)));
+        let (d, notes) = crate::ai_alone(&private(&file)).unwrap();
+        let [group] = d.layers[0].children().unwrap().as_slice() else { panic!("{look:?}: {:#?}", d.layers) };
+        assert_eq!(group.appearance.effects.len(), usize::from(live), "{look:?}: {notes:?} {group:#?}");
+        // Live, the filled member is at full size; in the look it is half as large.
+        let (b, want) = (group.children().unwrap()[0].geometric_bounds().unwrap(), if live { 100.0 } else { 50.0 });
+        assert!((b.width() - want).abs() < 0.01 && (b.height() - want).abs() < 0.01, "{look:?}: {b:?}");
     }
 }
 

@@ -917,10 +917,8 @@ impl<'a> Reader<'a> {
         // or a compound path, in a brush's art, and once no check is left.
         let centered = self.styles.get(&style).is_some_and(|st| centered_with_look(object, look, st));
         let unchecked = centered && !can_check_widths(object, self.in_brush_art, self.dash_checks);
-        // A group with drawn looks put back in it is checked against its own look below. In a brush's
-        // art the group keeps its look, outlines that the brush can bend.
-        let put_back =
-            self.styles.get(&style).filter(|_| !self.in_brush_art).and_then(|st| with_member_looks(&mut self.member_looks, object, look, st));
+        // A group with drawn looks put back in it is checked against its own look below.
+        let put_back = self.styles.get(&style).and_then(|st| with_member_looks(&mut self.member_looks, object, look, st, self.in_brush_art));
         let object = put_back.as_ref().map_or(object, |p| &p.group);
         let appearance = self.styles.get(&style).filter(|st| !unchecked && !(sampled && follows_pen(st))).and_then(|st| {
             styled(
@@ -1503,10 +1501,17 @@ fn look_alike(
 /// Group `object` with the drawn looks of members read live back in their places, when style `st`
 /// has only effects, one of which moves the outline, and is read on the group with those looks but
 /// not on the group itself ([`moves_with`]). `None` also when no work is left to check the group
-/// against `look`, its drawn look.
-fn with_member_looks(looks: &mut MemberLooks, object: &Node, look: &Node, st: &crate::import::ai::style::ArtStyle) -> Option<PutBack> {
+/// against `look`, its drawn look, and in a brush's art, where the group keeps its look, outlines
+/// that the brush can bend.
+fn with_member_looks(
+    looks: &mut MemberLooks,
+    object: &Node,
+    look: &Node,
+    st: &crate::import::ai::style::ArtStyle,
+    in_brush_art: bool,
+) -> Option<PutBack> {
     let moved = st.simple && st.items.is_empty() && st.moves_outline() && matches!(object.kind, NodeKind::Group { .. });
-    if !moved || moves_with(object, st) {
+    if in_brush_art || !moved || moves_with(object, st) {
         return None;
     }
     looks.put_back(object, moves_of(st), !look.visible).filter(|p| moves_with(&p.group, st) && looks.can_check(look))
@@ -2574,6 +2579,73 @@ mod tests {
         let unread = |id: u64| vec![(NodeId(9), vec![]), (NodeId(id), vec!["`Zz`".to_string()])];
         assert_eq!([1, 2, 3, 4].map(|id| holds_unread(&look, &unread(id))), [true, true, true, false]);
         assert!(!holds_unread(&look, &[]));
+    }
+
+    /// A style of `effects`, each its id and params, over no fills or strokes.
+    fn moving_style(effects: &[(&str, serde_json::Value)]) -> crate::import::ai::style::ArtStyle {
+        let effects = effects.iter().map(|(id, params)| vectorcraft_doc::Effect { id: (*id).into(), params: params.clone(), visible: true });
+        crate::import::ai::style::ArtStyle { simple: true, effects: effects.collect(), ..Default::default() }
+    }
+
+    /// A Transform's params as they are read from a file, with Scale Strokes & Effects `strokes`.
+    fn transform(scale_h: f64, scale_v: f64, rotate: f64, strokes: bool) -> (&'static str, serde_json::Value) {
+        let params = serde_json::json!({
+            "scaleH": scale_h, "scaleV": scale_v, "moveH": 5.0, "moveV": 0.0, "rotate": rotate, "copies": 0, "reflectX": false,
+            "reflectY": false, "reference": 4, "objects": true, "patterns": false, "strokes": strokes,
+        });
+        ("distort.transform", params)
+    }
+
+    /// A stroke's outlines stand for it only where the effects scale the stroke as they scale the
+    /// outlines, however little the scale is.
+    #[test]
+    fn outlines_follow_effects_that_scale_strokes_as_the_art() {
+        let twist = ("distort.twist", serde_json::json!({"angle": 45.0}));
+        let corners = serde_json::json!([[0.1, 0.0], [1.1, 0.0], [1.0, 1.0], [0.0, 1.0]]);
+        // The effects, then whether they are read over a live stroke, and over a stroke's outlines.
+        for (effects, strokes, outlines) in [
+            (vec![transform(95.0, 95.0, 0.0, false)], false, false),
+            (vec![transform(95.0, 95.0, 0.0, true)], false, true),
+            (vec![transform(95.0, 90.0, 0.0, true)], false, false),
+            (vec![transform(100.0, 95.0, 0.0, true)], false, false),
+            (vec![transform(-50.0, -50.0, 0.0, true)], false, true),
+            (vec![transform(-50.0, 50.0, 0.0, true)], false, true),
+            // At full size the width stays as it is either way.
+            (vec![transform(100.0, 100.0, 30.0, false)], false, true),
+            (vec![transform(-100.0, 100.0, 0.0, false)], false, true),
+            (vec![transform(100.0, 100.0, 0.0, false)], true, true),
+            (vec![twist.clone()], false, true),
+            (vec![("distort.freeDistort", serde_json::json!({"corners": corners}))], true, true),
+            // One of several effects is enough.
+            (vec![transform(50.0, 50.0, 0.0, true), transform(95.0, 95.0, 0.0, false)], false, false),
+            (vec![twist.clone(), transform(95.0, 95.0, 0.0, false)], false, false),
+            (vec![transform(100.0, 100.0, 0.0, false), twist], false, true),
+        ] {
+            let moves = moves_of(&moving_style(&effects));
+            assert_eq!((moves.strokes, moves.stroke_outlines), (strokes, outlines), "{effects:?}");
+        }
+    }
+
+    /// A stroked member's look goes back in a group under a Transform that scales strokes, not under
+    /// one that leaves them as wide, not in a brush's art, and not where the group's own drawn look
+    /// has more than solid colors.
+    #[test]
+    fn member_looks_go_back_only_where_the_group_can_be_read_with_them() {
+        let blue = || square(11, Paint::solid(vectorcraft_color::Color::rgb(0.0, 0.0, 1.0)));
+        let stroke = Appearance::basic(Paint::None, Paint::solid(vectorcraft_color::Color::BLACK), 2.0);
+        let member = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), stroke);
+        let group = Node::group(NodeId(2), vec![Arc::new(member.clone())]);
+        let gradient = square(12, Paint::Gradient(Box::new(vectorcraft_color::gradient::GradientPaint::new(Gradient::default()))));
+        let (plain, graded) = (Node::group(NodeId(20), vec![blue()]), Node::group(NodeId(21), vec![blue(), gradient]));
+        for (look, strokes, in_brush_art, back) in
+            [(&plain, true, false, true), (&plain, false, false, false), (&plain, true, true, false), (&graded, true, false, false)]
+        {
+            let mut looks = MemberLooks::new(super::super::member_looks::MAX_WORK);
+            looks.keep(&member, Node::group(NodeId(10), vec![blue()]));
+            let put_back = with_member_looks(&mut looks, &group, look, &moving_style(&[transform(95.0, 95.0, 0.0, strokes)]), in_brush_art);
+            let ids: Option<Vec<u64>> = put_back.map(|p| p.group.children().into_iter().flatten().map(|c| c.id.0).collect());
+            assert_eq!(ids, back.then(|| vec![10]), "look {}, strokes {strokes}, brush art {in_brush_art}", look.id.0);
+        }
     }
 
     #[test]
