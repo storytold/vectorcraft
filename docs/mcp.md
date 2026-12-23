@@ -8310,10 +8310,10 @@ already walks Image Trace. Short agent entry points:
 ```
 - The Symbols panel menu's Select All Unused: `symbol.unused` (a query) lists the symbols nothing places, in panel
   order, and the panel shows them selected; its Delete Symbol then deletes them all, asked once, in one undo step.
-  Instances, inline graphics (`text.insertInline`) and the graphics on 3D effects (a type path's included) in the art
-  (opacity masks included), graph designs, pattern tiles (with the tiles that pattern editing's Cancel puts back) and
-  the art of the document's brushes count, and so do those in the art of a symbol that is used; a symbol placed only
-  inside an unused symbol is unused too.
+  Instances, inline graphics in type (`text.insertInline`), and graphics and Map Art maps on 3D effects (a type path's
+  included) count, in the art (opacity masks included), graph designs, pattern tiles (with the tiles that pattern
+  editing's Cancel puts back), the art of the document's brushes and the art of a symbol that is used. The graphics in
+  a graphic style's 3D effects count too. A symbol placed only inside an unused symbol is unused.
 - The Symbols panel menu's Sort by Name: `symbol.sortByName` (`{}`) puts the document's symbols in name order,
   ignoring case, as one undo step; symbols whose names differ only in case keep their order. `symbol.list` and the
   panel list the symbols in the new order, the current symbol stays current, and instances are

@@ -354,7 +354,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Select All Unused",
             [],
             None,
-            "{} → {names: [the symbols nothing places, in panel order]} (the Symbols panel selects them): instances in the art (opacity masks included), inline graphics in type (text.insertInline), graphics and Map Art maps on 3D objects (threeD.mapGraphic, threeD.mapArt) and on a type path's 3D effects, graph designs, pattern tiles (with the tiles that pattern editing's Cancel puts back) and brush art count, and so do instances and graphics in the art of a symbol that is used",
+            "{} → {names: [the symbols nothing places, in panel order]} (the Symbols panel selects them): instances in the art (opacity masks included), inline graphics in type (text.insertInline), graphics and Map Art maps on 3D objects (threeD.mapGraphic, threeD.mapArt), on a type path's 3D effects and in graphic styles, graph designs, pattern tiles (with the tiles that pattern editing's Cancel puts back) and brush art count, and so do instances and graphics in the art of a symbol that is used",
             has_doc,
             symbol_unused
         ),

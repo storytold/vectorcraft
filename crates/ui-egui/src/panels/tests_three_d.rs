@@ -998,6 +998,24 @@ fn delete_graphic_deletes_the_selected_graphic_in_one_undo_step() {
     assert!(!panel.enabled("Delete Graphic"));
 }
 
+/// The Delete key in the thumbnails asks about the selected graphic, and art added later under its
+/// name starts unselected.
+#[test]
+fn the_delete_key_deletes_the_selected_graphic() {
+    let mut app = app();
+    app.run("threeD.addGraphic", json!({"name": "Logo"})).unwrap();
+    let mut panel = crate::tests::panel_harness::Panel::new(app, show);
+    panel.room(egui::vec2(400.0, 2400.0));
+    panel.frame();
+    panel.click("Logo");
+    panel.key(egui::Key::Delete, egui::Modifiers::NONE);
+    answer_yes(&mut panel);
+    assert_eq!(symbols(&panel.app()), Vec::<String>::new());
+    panel.app().run("threeD.addGraphic", json!({"name": "Logo"})).unwrap();
+    panel.frame();
+    assert!(!panel.enabled("Delete Graphic"));
+}
+
 #[test]
 fn a_right_click_deletes_a_graphic_without_mapping_it() {
     let (mut app, _) = materials_app();

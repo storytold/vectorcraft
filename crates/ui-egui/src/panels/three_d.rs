@@ -594,6 +594,10 @@ pub(crate) fn opened_material(app: &mut VectorcraftApp, name: &str) -> Result<Va
 
 /// The 3D and Materials panel.
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
+    // A graphic added later under the name of a deleted one starts unselected.
+    if picked_graphic(app).is_empty() {
+        app.three_d.picked = None;
+    }
     let target = target(app);
     let selected = app.session.active().is_some_and(|st| !st.selection.objects.is_empty());
     let current = target.as_ref().and_then(|t| type_of(&t.effect));
