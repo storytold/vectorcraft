@@ -11,7 +11,7 @@ use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::{AppearanceItem, Document, FillLayer, Node, NodeKind, PatternDef, StrokeLayer, SymbolBoxes, TileType};
 
-use super::{MAX_NEST, Writer, Xy};
+use super::{Charges, MAX_NEST, OBJECT_LIMIT, Writer, Xy};
 use crate::ai_ops::{self, average, unit};
 use crate::gradient_key::gradient_key;
 use crate::ps;
@@ -215,6 +215,31 @@ impl PatternDefs {
         self.written.insert(p.written.clone());
         self.list.push(p);
     }
+
+    /// Keep the first `len` definitions; the names of those removed are free again. The text of those
+    /// removed.
+    fn truncate(&mut self, len: usize) -> String {
+        let mut text = String::new();
+        for p in self.list.drain(len.min(self.list.len())..) {
+            self.names.remove(&p.name);
+            self.written.remove(&p.written);
+            text.push_str(&p.text);
+        }
+        text
+    }
+}
+
+/// The definitions written, and what was counted for them, when a graphic style started
+/// ([`Writer::definitions_mark`]).
+pub(super) struct DefinitionsMark {
+    gradients: (usize, Vec<bool>, u64),
+    patterns: usize,
+    charges: Charges,
+    bound: usize,
+    assets: usize,
+    checks_left: usize,
+    styles: usize,
+    warnings: usize,
 }
 
 pub(in crate::ai_editing) const DIAMOND: &str =
@@ -334,6 +359,43 @@ impl Writer<'_> {
             d.used = u;
         }
         self.next_gradient = next;
+    }
+
+    /// The gradient and pattern definitions' state, for [`Self::definitions_rollback`].
+    pub(super) fn definitions_mark(&self) -> DefinitionsMark {
+        DefinitionsMark {
+            gradients: self.gradient_mark(),
+            patterns: self.patterns.list.len(),
+            charges: self.charges(),
+            bound: self.bound.len(),
+            assets: self.asset_order.len(),
+            checks_left: self.checks_left,
+            styles: self.styles.written(),
+            warnings: self.warnings.len(),
+        }
+    }
+
+    /// The gradient and pattern definitions as they were at `mark` ([`Self::definitions_mark`]): those
+    /// written since are taken back with the objects counted for them, the art styles their tiles'
+    /// masks name and the warnings given since, apart from the object limit's when it left art out.
+    pub(super) fn definitions_rollback(&mut self, mark: DefinitionsMark) {
+        let limited = self.left_out_since(mark.charges);
+        let removed = self.patterns.truncate(mark.patterns);
+        // No definition written since `mark` stays: nothing it was charged is kept.
+        self.definition_objects = mark.charges.kept_objects;
+        self.definition_symbol_nodes = mark.charges.kept_symbol_nodes;
+        self.definition_links = mark.charges.kept_links;
+        self.definition_undistorted = mark.charges.kept_undistorted;
+        self.give_back(mark.charges, &removed);
+        self.bound.truncate(mark.bound);
+        self.assets_back(mark.assets);
+        self.checks_left = mark.checks_left;
+        self.styles.truncate(mark.styles);
+        self.gradient_rollback(mark.gradients);
+        self.warnings.truncate(mark.warnings);
+        if limited {
+            self.warn(OBJECT_LIMIT);
+        }
     }
 
     /// `p` as the paint of a fill or stroke whose gradient is placed on `bounds`: a gradient is

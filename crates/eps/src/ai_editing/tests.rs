@@ -10851,6 +10851,95 @@ fn a_graphic_style_with_a_pattern_past_those_read_is_left_out() {
         let names: Vec<String> = read_back(&doc).graphic_styles.iter().map(|g| g.name.clone()).collect();
         assert_eq!(names, if kept { vec!["Plain", "Styled"] } else { vec!["Plain"] }, "{n}");
     }
+    // A style left out for its second pattern doesn't take the place of the last one read.
+    doc.swatches = swatches(max - 1).into();
+    let mut both = Appearance::basic(pattern(format!("Tile {}", max - 1)), Paint::None, 0.0);
+    both.items.insert(0, AppearanceItem::Fill(FillLayer::new(pattern("Styled".into()))));
+    doc.graphic_styles.insert(1, vectorcraft_doc::GraphicStyle::new("Both", both));
+    let names: Vec<String> = read_back(&doc).graphic_styles.iter().map(|g| g.name.clone()).collect();
+    assert_eq!(names, ["Plain", "Styled"]);
+}
+
+/// A graphic style left out because its second pattern has no room within the object limit leaves
+/// neither its first pattern's definition nor that one's objects behind: a later style whose pattern
+/// fits in that room is written.
+#[test]
+fn a_graphic_style_left_out_for_its_second_pattern_gives_back_the_room_of_its_first() {
+    let mut doc = Document::new(200.0, 100.0);
+    let patterns = [dots(&mut doc, "First"), dots(&mut doc, "Second"), dots(&mut doc, "Later")];
+    doc.patterns.extend(patterns);
+    let pattern = |name: &str| Paint::Pattern { pattern: name.into(), xf: Affine::IDENTITY };
+    let filled = |paint: Paint| Appearance::basic(paint, Paint::None, 0.0);
+    let style = |name: &str, ap: Appearance| vectorcraft_doc::GraphicStyle::new(name, ap);
+    *doc.graphic_styles = vec![style("Plain", filled(black_fill())), style("Later", filled(pattern("Later")))];
+    let room = crate::import::objects_read(&export_ai_editing(&doc, &opts()).unwrap().program).unwrap();
+    // The fill on top is written first.
+    let mut both = filled(pattern("First"));
+    both.items.insert(0, AppearanceItem::Fill(FillLayer::new(pattern("Second"))));
+    doc.graphic_styles.insert(1, style("Both", both));
+    let out = export_within(&doc, &opts(), room).unwrap();
+    let warned = |what: &str| out.warnings.iter().any(|w| w == what);
+    assert!(warned(writer::PANEL_STYLES) && warned(writer::OBJECT_LIMIT), "{:?}", out.warnings);
+    let text = shown(&out.program);
+    let written = |name: &str| text.contains(&format!("%AI3_BeginPattern: ({name})"));
+    assert_eq!(["First", "Second", "Later"].map(written), [false, false, true], "{text}");
+    let (back, _) = crate::ai_alone(&out.program).unwrap();
+    let names: Vec<String> = back.graphic_styles.iter().map(|g| g.name.clone()).collect();
+    assert_eq!(names, ["Plain", "Later"]);
+}
+
+/// A graphic style written because the pattern-filled one of its name before it has no room keeps the
+/// links of its objects, also when their links then take the room of another style's pattern; a style
+/// whose pattern still has room keeps it. Without room for the links, the objects are written without
+/// them.
+#[test]
+fn a_style_written_in_the_place_of_a_pattern_filled_one_keeps_its_links() {
+    let mut doc = Document::new(200.0, 100.0);
+    for name in ["Dots A", "Dots B", "Dots C"] {
+        // The tile's box and five squares: more objects than a link adds.
+        let art = (0..5).map(|i| Arc::new(square(&mut doc, Rect::new(f64::from(i), 2.0, f64::from(i) + 1.0, 4.0), Color::BLACK))).collect();
+        let tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+        doc.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new(name, art) });
+    }
+    let filled = |paint: Paint| Appearance::basic(paint, Paint::None, 0.0);
+    let twins = |name: &str, dots: &str, id: u32| {
+        let pattern = Paint::Pattern { pattern: dots.into(), xf: Affine::IDENTITY };
+        [
+            vectorcraft_doc::GraphicStyle::new(name, filled(pattern)),
+            vectorcraft_doc::GraphicStyle { id, ..vectorcraft_doc::GraphicStyle::new(name, filled(black_fill())) },
+        ]
+    };
+    for (x, id) in [(10.0, 9), (60.0, 10), (110.0, 11)] {
+        let mut n = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(x, 10.0, x + 40.0, 40.0)), filled(black_fill()));
+        n.extras_mut().graphic_style = Some(id);
+        put(&mut doc, n);
+    }
+    // Room for the three objects without their links (one object each) and the patterns of A and B
+    // (six each). A link adds two objects.
+    *doc.graphic_styles = [twins("A", "Dots A", 9), twins("B", "Dots B", 10)].concat();
+    let two = crate::import::objects_read(&export_ai_editing(&doc, &opts()).unwrap().program).unwrap();
+    doc.graphic_styles.extend(twins("C", "Dots C", 11));
+    for (room, patterned, linked) in [
+        (two + 2, [true, true, false], [false, false, true]),
+        (two, [true, false, false], [false, true, true]),
+        (two - 6, [false; 3], [true; 3]),
+        (two - 11, [false; 3], [false; 3]),
+    ] {
+        let out = export_within(&doc, &opts(), room).unwrap();
+        let warned = |what: &str| out.warnings.iter().any(|w| w == what);
+        assert!(warned(writer::PANEL_STYLES) && warned(writer::OBJECT_LIMIT), "{room}: {:?}", out.warnings);
+        assert_eq!(warned(writer::STYLE_LINKS), linked != [true; 3], "{room}: {:?}", out.warnings);
+        let (back, _) = crate::ai_alone(&out.program).unwrap();
+        let styles: Vec<(String, bool)> = back
+            .graphic_styles
+            .iter()
+            .map(|g| (g.name.clone(), matches!(g.appearance.fill().map(|f| &f.paint), Some(Paint::Pattern { .. }))))
+            .collect();
+        let expected = [("A", patterned[0]), ("B", patterned[1]), ("C", patterned[2])];
+        assert_eq!(styles, expected.map(|(name, p)| (name.to_owned(), p)), "{room}");
+        let links: Vec<bool> = back.layers[0].children().unwrap().iter().map(|n| n.extras().graphic_style.is_some()).collect();
+        assert_eq!(links, linked, "{room}");
+    }
 }
 
 /// Of two styles of one name, the first in the panel's order that can be written is, whether the

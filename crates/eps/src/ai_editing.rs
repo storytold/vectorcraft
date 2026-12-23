@@ -336,22 +336,40 @@ fn export_held(
 ) -> Result<AiEditingOutput, String> {
     use vectorcraft_effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 
-    let (out, fallback) = with_lobe_fallback(|| export_held_inner(source, o, max_objects, keep_wraps, eps_page));
-    let mut out = out?;
+    let (out, fallback) = with_lobe_fallback(|| export_held_inner(source, o, max_objects, keep_wraps, eps_page, &Refused::default()));
+    let (mut out, _) = out?;
     if fallback {
         out.warnings.push(STROKE_OUTLINE_LOBES.into());
     }
     Ok(out)
 }
 
-/// Bake and write the editing data, retrying with type outlined if needed.
+/// The names whose graphic styles with pattern fills are left out ([`export_held_inner`]), and how
+/// many times names were added.
+#[derive(Default)]
+struct Refused {
+    names: HashSet<String>,
+    times: usize,
+}
+
+/// The most times the data is written again for objects' links to graphic styles
+/// ([`export_held_inner`]).
+const MAX_LINK_RETRIES: usize = 8;
+
+/// Bake and write the editing data, retrying with type outlined if needed. Whether no art was left
+/// out for the object limit comes with it, apart from the patterns only graphic styles use. Graphic
+/// styles with pattern fills whose names are in `refused` are left out. When such a style has no
+/// room and a later one of its name that an object is linked to is written in its place, the data is
+/// written again with the name refused, so that the object keeps its link: up to
+/// [`MAX_LINK_RETRIES`] times, and only while the objects written with their links leave no art out.
 fn export_held_inner(
     source: &Document,
     o: &AiEditingOptions,
     max_objects: usize,
     keep_wraps: bool,
     eps_page: Option<Rect>,
-) -> Result<AiEditingOutput, String> {
+    refused: &Refused,
+) -> Result<(AiEditingOutput, bool), String> {
     let doc = source;
     let board = doc.artboards.first().ok_or("the document has no artboard")?.rect;
     if !(board.is_finite() && board.width() > 0.0 && board.height() > 0.0) {
@@ -416,7 +434,7 @@ fn export_held_inner(
     if scale == 1.0 {
         w.styled = styled;
         (w.symbol_styled, w.pattern_styled) = (symbol_styled, pattern_styled);
-        w.panel_styles();
+        w.panel_styles(&refused.names);
     } else if !styled.is_empty() || !symbol_styled.is_empty() || !pattern_styled.is_empty() || own_styles || links > 0 {
         w.warnings.push(writer::LARGE_CANVAS_STYLES.to_string());
     }
@@ -426,7 +444,7 @@ fn export_held_inner(
     }
     w.mask_canvas_scale = 1.0;
     if w.wrapped_type_cut() {
-        return export_held_inner(source, o, max_objects, false, eps_page);
+        return export_held_inner(source, o, max_objects, false, eps_page, refused).map(|(out, _)| (out, false));
     }
     // The symbols no instance uses too; their art adds definitions.
     w.symbols();
@@ -435,8 +453,20 @@ fn export_held_inner(
     // The palette first: its gradient and pattern swatches add definitions.
     let mut palette = String::new();
     w.palette(&mut palette);
+    let whole = !w.art_left_out();
     // The panel's styles with pattern fills: their patterns add definitions.
-    w.patterned_panel_styles();
+    let late = w.patterned_panel_styles();
+    if whole && !late.is_empty() && refused.times < MAX_LINK_RETRIES {
+        let refused = Refused { names: refused.names.union(&late).cloned().collect(), times: refused.times + 1 };
+        let (mut out, linked_whole) = export_held_inner(source, o, max_objects, keep_wraps, eps_page, &refused)?;
+        if linked_whole {
+            // Why the styles are left out.
+            if w.warnings.iter().any(|x| x == writer::OBJECT_LIMIT) && !out.warnings.iter().any(|x| x == writer::OBJECT_LIMIT) {
+                out.warnings.push(writer::OBJECT_LIMIT.to_string());
+            }
+            return Ok((out, true));
+        }
+    }
     // Once every definition is written: their opacity masks' art keeps links too.
     if scale == 1.0 {
         w.lost_links(links);
@@ -476,7 +506,7 @@ fn export_held_inner(
     s.push_str("%%PageTrailer\ngsave annotatepage grestore showpage\n%%Trailer\n%%EOF\n");
     // Lines end in CR LF, as in the files users sent; line breaks inside strings are escaped.
     let program = splice(&crlf(&s), &w.payloads);
-    Ok(AiEditingOutput { program, header: crlf(&header), warnings: w.warnings })
+    Ok((AiEditingOutput { program, header: crlf(&header), warnings: w.warnings }, whole))
 }
 
 /// `s` with each line ending in CR LF.

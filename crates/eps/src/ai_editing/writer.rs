@@ -516,6 +516,11 @@ impl<'a> Writer<'a> {
         self.wrapped_typed && self.left_out > 0
     }
 
+    /// Was art left out at the object limit so far ([`Self::take_objects`])?
+    pub(super) fn art_left_out(&self) -> bool {
+        self.left_out > 0
+    }
+
     /// Whether `count` more objects may be written: the objects written so far, counted as the
     /// reader counts them ([`object_count`]), stay within [`Self::max_objects`]. Past it the art is
     /// left out, with a warning.
