@@ -14816,8 +14816,8 @@ fn graphs_the_model_cant_keep_stay_plain_art() {
         ("eleven dialog values", live_graph().replace(LIVE_DIALOG, "%_10 2 0 0 90 80 0 0 0 0 0 Gd\n")),
         ("a fourth axis", live_graph().replace(LIVE_AXES, &format!("{LIVE_AXES}%_8 () Ga\n%_0 14 0 0 0 0 0 () GA\n"))),
         ("ten axis values", live_graph().replace("%_0 14 0 0 0 0 0 () GA", "%_0 14 0 0 0 0 0 () 0 0 GA")),
-        ("a pie graph", live_graph().replace("%_5 0 0 14", "%_8 0 0 14")),
-        ("a scatter graph", live_graph().replace("%_5 0 0 14", "%_9 0 0 14")),
+        ("a pie graph without wedges", live_graph().replace("%_5 0 0 14", "%_8 0 0 14")),
+        ("a scatter graph with a series for each column", live_graph().replace("%_5 0 0 14", "%_9 0 0 14").replace("%_0 13 0", "%_0 14 0")),
         ("type 11", live_graph().replace("%_5 0 0 14", "%_11 0 0 14")),
         ("legends in wedges", live_graph().replace("%_5 0 0 14", "%_5 0 0 15")),
         ("the right axis", live_graph().replace("6 44 Gy", "6 45 Gy")),
@@ -14870,6 +14870,221 @@ fn graphs_the_model_cant_keep_stay_plain_art() {
         let mut kept = false;
         r.doc.walk(|n| kept |= n.children().is_some_and(|c| c.len() == 3));
         assert!(kept, "{what}: the drawn art is kept");
+    }
+}
+
+/// The arc of `quarters` quarter circles of radius `r` around `x` 150, clockwise from quarter `from`
+/// (0 is the top): the point it starts at, and its curves.
+fn arc_ops(x: f64, r: f64, from: usize, quarters: usize) -> (String, String) {
+    let dir = |q: usize| [(0.0, 1.0), (1.0, 0.0), (0.0, -1.0), (-1.0, 0.0)][q % 4];
+    let at = |(ax, ay): (f64, f64), (bx, by): (f64, f64)| format!("{:.4} {:.4}", x + r * (ax + 0.5523 * bx), 150.0 + r * (ay + 0.5523 * by));
+    let curves = (from..from + quarters)
+        .map(|q| format!("{} {} {} C\n", at(dir(q), dir(q + 1)), at(dir(q + 1), dir(q)), at(dir(q + 1), (0.0, 0.0))))
+        .collect();
+    (at(dir(from), (0.0, 0.0)), curves)
+}
+
+/// A pie's wedge, from its center out, along its arc ([`arc_ops`]) and back.
+fn wedge_ops(x: f64, r: f64, from: usize, quarters: usize) -> String {
+    let (start, curves) = arc_ops(x, r, from, quarters);
+    format!("{x} 150 m\n{start} L\n{curves}{x} 150 L\nf\n")
+}
+
+/// A pie graph on the plot 100 100 300 200 with style record `style`, of the table rows `rows` (Q1 to
+/// Q3), whose series East and West are drawn as the paths `east` and `west`.
+fn pie_graph(style: &str, rows: [&str; 3], east: &str, west: &str) -> String {
+    let [a, b, c] = rows;
+    format!(
+        "%_Gs\n%_100 200 300 100 Gb\n{style}{LIVE_DIALOG}{LIVE_AXES}%_4 3 1 1 Gz\n%_() Gc (East) Gc (West) Gc\n\
+         %_(Q1) Gc {a} (Q2) Gc {b} (Q3) Gc {c} Gc GC\n\
+         u\nu\n0.5 0 0 0 k\n{east}U\n%_2 1 0 0 Go\nu\n0 0.5 0 0 k\n{west}U\n%_2 2 0 0 Go\nU\n%_GS\n"
+    )
+}
+
+/// A pie graph's style record: a legend beside the pies.
+const PIE_STYLE: &str = "%_8 0 0 14 0 1 0 0 6 44 Gy\n";
+
+/// [`pie_graph`] of three pies of radius 30: a quarter and three, two halves, and a whole circle.
+fn even_pies(style: &str) -> String {
+    let east = [wedge_ops(135.0, 30.0, 0, 1), wedge_ops(200.0, 30.0, 0, 2), wedge_ops(265.0, 30.0, 0, 4)].concat();
+    let west = [wedge_ops(135.0, 30.0, 1, 3), wedge_ops(200.0, 30.0, 2, 2)].concat();
+    pie_graph(style, ["1 3", "2 2", "4 0"], &east, &west)
+}
+
+/// A pie graph (type 8) keeps its table, its legend's place (`pieLegendStyle` 14 beside it, 15 in the
+/// wedges, 16 none) and each series' paint. Its pies are the wedges around one center each: of one
+/// size they are Even, of different sizes sized by their totals, and their order gives the sort. A pie
+/// of one value is a circle, with or without the line to its center.
+#[test]
+fn a_pie_graph_whose_records_read_whole_keeps_its_data_and_settings() {
+    use vectorcraft_doc::{PiePosition, PieSort};
+    let live = |text: &str| {
+        let r = read(stream7(&layer7("Graph", text)).as_bytes()).unwrap();
+        assert!(r.warnings.is_empty(), "{text}: {:?}", r.warnings);
+        let a = art(&r.doc);
+        assert_eq!(a.len(), 1, "{text}");
+        let index: Vec<_> = a[0].children().unwrap().iter().map(|k| k.extras().series_index).collect();
+        assert_eq!(index, [Some(0), Some(1)], "{text}");
+        a[0].extras().graph.clone().unwrap_or_else(|| panic!("{text}: a live graph"))
+    };
+    for (legend, shown, wedges) in [(14, true, false), (15, true, true), (16, false, false)] {
+        let g = live(&even_pies(&PIE_STYLE.replace(" 14 ", &format!(" {legend} "))));
+        assert_eq!((g.kind, g.legend, g.pie_legend_in_wedges), (GraphKind::Pie, shown, wedges), "legend {legend}");
+        assert_eq!(g.pie_position, PiePosition::Even, "legend {legend}");
+        assert_eq!((g.series.as_slice(), g.categories.len()), (&["East".to_string(), "West".to_string()][..], 3));
+        assert_eq!(g.cells(), [[Some(1.0), Some(3.0)], [Some(2.0), Some(2.0)], [Some(4.0), Some(0.0)]]);
+        let fills: Vec<_> = g.series_paints.iter().map(|p| p.fill.clone()).collect();
+        assert_eq!(fills, [Some(Paint::solid(Color::cmyk(0.5, 0.0, 0.0, 0.0))), Some(Paint::solid(Color::cmyk(0.0, 0.5, 0.0, 0.0)))]);
+        assert!((g.rect.width() - 200.0).abs() < 1e-9 && (g.rect.height() - 100.0).abs() < 1e-9, "{:?}", g.rect);
+    }
+    // Pie percentages that are not shown.
+    assert_eq!(live(&even_pies(&PIE_STYLE.replace(" 44 ", " 44 0 2 "))).kind, GraphKind::Pie);
+    // The whole circle without the line to its center.
+    let (start, curves) = arc_ops(265.0, 30.0, 0, 4);
+    let circle = even_pies(PIE_STYLE).replace(&wedge_ops(265.0, 30.0, 0, 4), &format!("{start} m\n{curves}f\n"));
+    assert_eq!(live(&circle).pie_position, PiePosition::Even);
+    // Totals 4, 4 and 16.
+    let east = [wedge_ops(135.0, 15.0, 0, 1), wedge_ops(200.0, 15.0, 0, 4), wedge_ops(265.0, 30.0, 0, 2)].concat();
+    let west = [wedge_ops(135.0, 15.0, 1, 3), wedge_ops(265.0, 30.0, 2, 2)].concat();
+    assert_eq!(live(&pie_graph(PIE_STYLE, ["1 3", "4 0", "8 8"], &east, &west)).pie_position, PiePosition::Ratio);
+    // West's wedge first in the first pie, where it is the largest, and in the second, where the two are
+    // equal: the first pie's order. With East's first in the second pie, each pie is in its own order.
+    assert_eq!(live(&even_pies(PIE_STYLE)).pie_sort, PieSort::None);
+    for (second, sort) in [(2, PieSort::First), (0, PieSort::All)] {
+        let east = [wedge_ops(135.0, 30.0, 3, 1), wedge_ops(200.0, 30.0, second, 2), wedge_ops(265.0, 30.0, 0, 4)].concat();
+        let west = [wedge_ops(135.0, 30.0, 0, 3), wedge_ops(200.0, 30.0, 2 - second, 2)].concat();
+        assert_eq!(live(&pie_graph(PIE_STYLE, ["1 3", "2 2", "4 0"], &east, &west)).pie_sort, sort);
+    }
+    // A legend swatch in its series' group is no wedge.
+    let swatch = format!("{}f\nU\n%_2 1 0 0 Go", rect_path(310.0, 180.0, 318.0, 188.0));
+    assert_eq!(live(&even_pies(PIE_STYLE).replace("U\n%_2 1 0 0 Go", &swatch)).pie_position, PiePosition::Even);
+}
+
+/// A pie graph that shows percentages, holds a negative value, or whose wedges are not one pie for
+/// each row in the plot keeps its drawn art as plain objects, with one note.
+#[test]
+fn pie_graphs_the_model_cant_keep_stay_plain_art() {
+    let pies = even_pies(PIE_STYLE);
+    let half = wedge_ops(200.0, 30.0, 0, 2);
+    // East's or West's wedges, the first pie's a quarter turn on.
+    let turned = |series: usize| match series {
+        0 => [wedge_ops(135.0, 30.0, 1, 1), wedge_ops(200.0, 30.0, 0, 2), wedge_ops(265.0, 30.0, 0, 4)].concat(),
+        _ => [wedge_ops(135.0, 30.0, 2, 3), wedge_ops(200.0, 30.0, 2, 2)].concat(),
+    };
+    // The pies of `even_pies` with the radii `r`.
+    let sized = |r: [f64; 3], rows: [&str; 3]| {
+        let east = [wedge_ops(135.0, r[0], 0, 1), wedge_ops(200.0, r[1], 0, 2), wedge_ops(265.0, r[2], 0, 4)].concat();
+        let west = [wedge_ops(135.0, r[0], 1, 3), wedge_ops(200.0, r[1], 2, 2)].concat();
+        pie_graph(PIE_STYLE, rows, &east, &west)
+    };
+    // Two pies of different sizes on one center.
+    let east = [wedge_ops(200.0, 30.0, 0, 1), wedge_ops(200.0, 20.0, 0, 2), wedge_ops(265.0, 30.0, 0, 4)].concat();
+    let west = [wedge_ops(200.0, 30.0, 1, 3), wedge_ops(200.0, 20.0, 2, 2)].concat();
+    let cases = [
+        ("percentages", even_pies(&PIE_STYLE.replace(" 44 ", " 44 1 2 "))),
+        ("legend style 17", even_pies(&PIE_STYLE.replace(" 14 ", " 17 "))),
+        ("a negative value", pies.replace("Gc 1 3 (Q2)", "Gc 1 -3 (Q2)")),
+        ("a pie past the plot", pies.replace(&wedge_ops(265.0, 30.0, 0, 4), &wedge_ops(290.0, 30.0, 0, 4))),
+        ("a row without its pie", pies.replace(&wedge_ops(265.0, 30.0, 0, 4), "")),
+        ("a pie without its row", pies.replace("Gc 4 0 Gc", "Gc 0 0 Gc")),
+        ("pies on one center", pie_graph(PIE_STYLE, ["1 3", "2 2", "4 0"], &east, &west)),
+        ("the largest total with the smallest pie", sized([30.0, 30.0, 15.0], ["1 3", "2 2", "16 0"])),
+        ("equal totals with pies of two sizes", sized([15.0, 30.0, 30.0], ["1 3", "2 2", "16 0"])),
+        ("a pie turned from the top", pie_graph(PIE_STYLE, ["1 3", "2 2", "4 0"], &turned(0), &turned(1))),
+        ("wedges that aren't their values", pies.replace("Gc 1 3 (Q2)", "Gc 2 3 (Q2)")),
+        ("a value without its wedge", pies.replace(&wedge_ops(200.0, 30.0, 2, 2), "")),
+        ("a value with two wedges", pies.replace(&half, &half.repeat(2))),
+        ("a wedge of another size than its pie", pies.replace(&half, &wedge_ops(200.0, 28.0, 0, 2))),
+        ("a wedge of three sides", pies.replace(&half, &half.replacen("200 150 m\n", "200 150 m\n205 160 L\n", 1))),
+        ("a wedge of two paths", pies.replace(&half, &half.replacen("200 150 m\n", "190 140 m\n195 145 L\n200 150 m\n", 1))),
+    ];
+    for (what, text) in cases {
+        let r = read(stream7(&layer7("Graph", &text)).as_bytes()).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(r.warnings, [GRAPH_PLAIN], "{what}");
+        assert_eq!(live_graphs(&r.doc), (vec![], 0), "{what}");
+        let kids = art(&r.doc)[0].children().map(Vec::len);
+        assert_eq!(kids, Some(2), "{what}: the drawn art is kept");
+    }
+}
+
+/// A scatter graph's bottom axis in [`LIVE_AXES`]' place: a value axis with a short tick mark at each
+/// value.
+fn scatter_axes() -> String {
+    LIVE_AXES.replace("%_0 13 0 0 0 0 1 () GA", "%_0 14 0 0 0 0 0 () GA")
+}
+
+/// `text`, [`live_graph`] or a graph of its shape, as a scatter graph with style record `style`: series
+/// East and West, a pair of y and x columns each, tagged by the columns `tags`.
+fn as_scatter(text: &str, style: &str, tags: [usize; 2]) -> String {
+    let table = "%_3 5 1 1 Gz\n%_() Gc (East) Gc () Gc (West) Gc () Gc\n%_(Q1) Gc 5 3 1 2 (Q2) Gc 7 8 4 () Gc GC\n";
+    // The first series' tag is the first one left once the second's is replaced.
+    text.replace(LIVE_STYLE, style)
+        .replace(LIVE_AXES, &scatter_axes())
+        .replace(LIVE_TABLE, table)
+        .replace("%_2 2 0 0 Go", &format!("%_2 {} 0 0 Go", tags[1]))
+        .replacen("%_2 1 0 0 Go", &format!("%_2 {} 0 0 Go", tags[0]), 1)
+}
+
+/// A scatter graph's style record: marks joined by lines.
+const SCATTER_STYLE: &str = "%_9 0 0 14 1 1 0 0 6 44 Gy\n";
+
+/// A scatter graph (type 9) keeps its table, a pair of y and x columns for each series, and a paint
+/// for each pair. Its series are tagged by the first column of their pair or by their number, with or
+/// without the label column counted. Its bottom axis' ticks are not kept as category ticks.
+#[test]
+fn a_scatter_graph_whose_records_read_whole_keeps_its_data_and_settings() {
+    let live = |text: &str| {
+        let r = read(stream7(&layer7("Graph", text)).as_bytes()).unwrap();
+        assert!(r.warnings.is_empty(), "{text}: {:?}", r.warnings);
+        let a = art(&r.doc);
+        let index: Vec<_> = a[0].children().unwrap().iter().map(|k| k.extras().series_index).collect();
+        assert_eq!(index, [Some(0), Some(1), None], "{text}");
+        a[0].extras().graph.clone().unwrap_or_else(|| panic!("{text}: a live graph"))
+    };
+    for tags in [[1, 3], [0, 2], [1, 2], [0, 1]] {
+        let g = live(&as_scatter(&live_graph(), SCATTER_STYLE, tags));
+        assert_eq!((g.kind, g.mark_points, g.connect_points), (GraphKind::Scatter, true, true), "{tags:?}");
+        assert_eq!(g.series, ["East", "", "West", ""], "{tags:?}");
+        assert_eq!(g.cells(), [[Some(5.0), Some(3.0), Some(1.0), Some(2.0)], [Some(7.0), Some(8.0), Some(4.0), None]], "{tags:?}");
+        assert_eq!(g.series_paints.len(), 2, "{tags:?}");
+        assert_eq!((g.category_tick_length, g.category_tick_marks), (TickLength::None, 1), "{tags:?}");
+    }
+    // A series draws its line unfilled beside its filled marks.
+    let text = live_graph().replacen(&series_mark(), &series_mark_and_outline(), 1);
+    assert_eq!(live(&as_scatter(&text, SCATTER_STYLE, [1, 3])).kind, GraphKind::Scatter);
+    // Lines drawn as shapes, whose thin black outline is not the series' stroke.
+    let style = "%_9 0 0 14 1 1 1 0 8 44 Gy\n";
+    let g = live(&as_scatter(&band_graph(LIVE_STYLE), style, [1, 3]));
+    assert_eq!((g.filled_lines, g.line_width), (true, Some(8.0)));
+    let strokes: Vec<_> = g.series_paints.iter().map(|p| (p.stroke.clone(), p.stroke_width)).collect();
+    assert_eq!(strokes, [(None, None), (None, None)]);
+}
+
+/// A scatter graph whose series are not tagged one for each pair, or whose bottom axis has set values,
+/// text or tick marks the model draws otherwise, keeps its drawn art as plain objects, with one note.
+#[test]
+fn scatter_graphs_the_model_cant_keep_stay_plain_art() {
+    let graph = |tags| as_scatter(&live_graph(), SCATTER_STYLE, tags);
+    let bottom = |before: &str, end: &str| graph([1, 3]).replacen("%_1 () Ga\n%_0 14 0 0 0 0 0 () GA", &format!("%_1 ({before}) Ga\n%_{end} GA"), 1);
+    let cases = [
+        ("tagged by an x column", graph([1, 4])),
+        ("tagged past the pairs", graph([1, 5])),
+        ("tagged twice", graph([1, 1])),
+        ("set values", bottom("", "1 14 0 10 5 0 0 ()")),
+        ("text before its values", bottom("$", "0 14 0 0 0 0 0 ()")),
+        ("text after its values", bottom("", "0 14 0 0 0 0 0 (m)")),
+        ("no tick marks", bottom("", "0 13 0 0 0 0 0 ()")),
+        ("tick marks across the plot", bottom("", "0 15 0 0 0 0 0 ()")),
+        ("three tick marks a value", bottom("", "0 14 0 0 0 3 0 ()")),
+        ("legends in wedges", graph([1, 3]).replace("%_9 0 0 14", "%_9 0 0 15")),
+        ("a plot the axes aren't on", graph([1, 3]).replace("%_100 200 300 100 Gb", "%_50 200 300 100 Gb")),
+    ];
+    for (what, text) in cases {
+        let r = read(stream7(&layer7("Graph", &text)).as_bytes()).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(r.warnings, [GRAPH_PLAIN], "{what}");
+        assert_eq!(live_graphs(&r.doc), (vec![], 0), "{what}");
+        let kids = art(&r.doc)[0].children().map(Vec::len);
+        assert_eq!(kids, Some(3), "{what}: the drawn art is kept");
     }
 }
 

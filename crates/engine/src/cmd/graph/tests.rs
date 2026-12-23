@@ -11739,6 +11739,77 @@ fn a_graph_opened_from_ai_keeps_its_data_for_editing() {
     }
 }
 
+/// Pie graphs with each legend, of one size or sized by their totals, or sorted, and scatter graphs of
+/// points or with filled lines, saved as `.ai` in either form, open again with their settings, without
+/// a warning about graphs, and take new data in place. Stacked pies, pies with a Sort that doesn't show
+/// in their wedges, and pies moved since they were drawn, are saved as their art, with the warning.
+#[test]
+fn drawn_pie_and_scatter_graphs_saved_as_ai_open_with_their_settings() {
+    let dir = vectorcraft_testkit::temp_dir("graph-ai-pie-scatter");
+    let cases = [
+        ("pie", json!({"pieLegend": "standard"}), true),
+        ("pie", json!({"pieLegend": "wedges"}), true),
+        ("pie", json!({"pieLegend": "none"}), true),
+        ("pie", json!({"piePosition": "ratio"}), true),
+        ("pie", json!({"piePosition": "stacked"}), false),
+        ("pie", json!({"pieSort": "all"}), true),
+        // In the first row's order, the wedges of these pies are in the table's order.
+        ("pie", json!({"pieSort": "first"}), false),
+        ("scatter", json!({"connectPoints": false}), true),
+        ("scatter", json!({"filledLines": true, "lineWidth": 8.0}), true),
+    ];
+    for (i, (ty, options, live)) in cases.into_iter().enumerate() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+        let csv = ",2024,2025\nQ1,3,2\nQ2,5,4\nQ3,1,6";
+        let id = s.execute("graph.create", &json!({"type": ty, "x": 100, "y": 100, "width": 300, "height": 200, "csv": csv})).unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        let mut params = options.clone();
+        params["id"] = json!(id);
+        s.execute("graph.setType", &params).unwrap();
+        let written = spec(&s, NodeId(id));
+        for (name, version) in [("v7.ai", Some("7")), ("pdf.ai", None)] {
+            let path = dir.join(format!("{i}-{name}"));
+            let mut p = json!({"path": path, "format": "ai"});
+            if let Some(v) = version {
+                p["aiVersion"] = json!(v);
+            }
+            let r = s.execute("file.saveAs", &p).unwrap();
+            let notes = r["warnings"].as_array().cloned().unwrap_or_default();
+            let warned = notes.iter().any(|w| w.as_str().is_some_and(|w| w.starts_with("graphs are written as their art")));
+            assert_eq!(warned, !live, "{ty} {options} {name}: {r}");
+            let mut again = Session::new();
+            again.execute("document.open", &json!({"path": path})).unwrap();
+            let mut found = vec![];
+            again.doc().unwrap().doc.walk(|n| found.extend(n.extras().graph.is_some().then_some(n.id)));
+            assert_eq!(found.len(), usize::from(live), "{ty} {options} {name}");
+            let Some(&gid) = found.first() else { continue };
+            let g = spec(&again, gid);
+            let settings = |g: &GraphSpec| {
+                let lines = (g.connect_points, g.filled_lines, g.line_width);
+                (g.kind, g.legend, g.pie_legend_in_wedges, g.pie_position, g.pie_sort, lines, g.series.clone(), g.cells())
+            };
+            assert_eq!(settings(&g), settings(&written), "{ty} {options} {name}");
+            again.execute("select.set", &json!({"ids": [gid.0]})).unwrap();
+            again.execute("graph.setData", &json!({"id": gid.0, "csv": ",2024,2025\nQ1,8,1\nQ2,2,7"})).unwrap();
+            let after = spec(&again, gid);
+            assert_eq!((after.kind, after.rows.as_slice()), (written.kind, &[vec![8.0, 1.0], vec![2.0, 7.0]][..]), "{ty} {options} {name}");
+            assert!((after.rect.width() - written.rect.width()).abs() < 0.01, "{ty} {options} {name}: {:?}", after.rect);
+        }
+    }
+    // A pie graph moved since it was drawn: its records would give the plot where it was.
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let pie = json!({"type": "pie", "x": 100, "y": 100, "width": 300, "height": 200, "csv": ",2024,2025\nQ1,3,2"});
+    let id = s.execute("graph.create", &pie).unwrap()["id"].clone();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    s.execute("object.move", &json!({"dx": 20, "dy": 0})).unwrap();
+    let r = s.execute("file.saveAs", &json!({"path": dir.join("moved.ai"), "format": "ai", "aiVersion": "7"})).unwrap();
+    let notes = r["warnings"].as_array().cloned().unwrap_or_default();
+    assert!(notes.iter().any(|w| w.as_str().is_some_and(|w| w.starts_with("graphs are written as their art"))), "{r}");
+}
+
 /// A graph the graph tools draw, of each type, saved as `.ai` in either form, opens again as the same
 /// graph exactly when the save gives no warning about graphs; a column graph does.
 #[test]
@@ -11774,7 +11845,7 @@ fn a_drawn_graph_saved_as_ai_opens_as_a_graph_unless_the_save_warns() {
             }
         }
     }
-    for ty in ["column", "stackedColumn", "area"] {
+    for ty in ["column", "stackedColumn", "area", "pie"] {
         assert!(live.contains(&format!("{ty} v7.ai")) && live.contains(&format!("{ty} pdf.ai")), "{ty}: {live:?}");
     }
 }

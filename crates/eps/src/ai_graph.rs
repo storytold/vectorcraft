@@ -5,21 +5,22 @@
 //! with each series' group followed by `%_2 column 0 0 Go`, then `%_GS`.
 //!
 //! A graph is written so only when the `.ai` reader (`import::ai::read::graph`) reads every record
-//! back as the same graph: one of the four graph types it reads (grouped and stacked column, line,
-//! area), the settings it keeps, a table it holds, and drawn art it attaches the graph to (each
-//! series' group a direct member of the graph's, of paths painted with one solid fill and one plain
-//! line, and the plot's left and bottom edges drawn as stroked lines). Any other graph is written as
-//! its art, with a warning.
+//! back as the same graph: one of the six graph types it reads (grouped and stacked column, line,
+//! pie, scatter, area), the settings it keeps, a table it holds, and drawn art it attaches the graph
+//! to (each series' group a direct member of the graph's, of paths painted with one solid fill and one
+//! plain line, and the plot's left and bottom edges drawn as stroked lines or, for a pie graph, the
+//! wedges of its pies). Any other graph is written as its art, with a warning.
 
 use std::collections::HashMap;
+use std::f64::consts::{FRAC_PI_2, TAU};
 use std::fmt::Write;
 
 use craft_geom::{Affine, Rect};
-use kurbo::{PathSeg, Point};
+use kurbo::{ParamCurve, PathSeg, Point, Vec2};
 use vectorcraft_color::{BlendMode, Paint};
 use vectorcraft_doc::{
     Appearance, AppearanceItem, DEFAULT_FILLED_LINE_WIDTH, FILLED_LINE_OUTLINE_WIDTH, GraphKind, GraphSpec, LabelStyles, MAX_GRAPH_CATEGORIES,
-    MAX_GRAPH_SERIES, MIN_FILLED_LINE_WIDTH, Node, NodeId, NodeKind, PiePosition, PieSort, TickLength, ValueAxisSide,
+    MAX_GRAPH_SERIES, MIN_FILLED_LINE_WIDTH, Node, NodeId, NodeKind, PiePosition, PieSort, TickLength, ValueAxisSide, graph::graph_art_without_type,
 };
 use vectorcraft_effects::stroke;
 
@@ -42,6 +43,10 @@ const MAX_DIVISIONS: usize = 100;
 
 /// How far an axis line may be from the plot's edge, in points.
 const EDGE: f64 = 0.01;
+
+/// How far apart the centers, or the radii, of one pie's wedges may be, in points: the coordinates of
+/// a file's paths are rounded.
+const SAME_PIE: f64 = 0.05;
 
 /// Most values one `Gc` takes.
 const CELLS_PER_RECORD: usize = 15;
@@ -92,19 +97,30 @@ pub(crate) fn records(n: &Node, to_art: Affine) -> Option<Records> {
     (r.is_finite() && r.width() > 0.0 && r.height() > 0.0).then_some(())?;
     let plot = to_art.transform_rect_bbox(r);
     (plot.is_finite() && plot.width() > 0.0 && plot.height() > 0.0).then_some(())?;
-    let line = g.kind == GraphKind::Line;
-    let tags = series_groups(children, width, first_col, line, line && g.filled_lines)?;
-    draws_axes(n, r).then_some(())?;
-    let placed = n.geometric_bounds()?;
-    (r.x0 >= placed.x0 - EDGE && r.y0 >= placed.y0 - EDGE && r.x1 <= placed.x1 + EDGE && r.y1 <= placed.y1 + EDGE).then_some(())?;
+    let (line, step) = (draws_lines(g.kind), columns_per_series(g.kind));
+    let tags = series_groups(children, (width.div_ceil(step), step), first_col, line, line && g.filled_lines)?;
+    if g.kind == GraphKind::Pie {
+        let series = children.iter().filter_map(|c| Some((usize::try_from(c.extras().series_index?).ok()?, &**c)));
+        (unmoved(n, g) && pie_layout(series, g)? == (g.pie_position, g.pie_sort)).then_some(())?;
+    } else {
+        draws_axes(n, r).then_some(())?;
+        let placed = n.geometric_bounds()?;
+        (r.x0 >= placed.x0 - EDGE && r.y0 >= placed.y0 - EDGE && r.x1 <= placed.x1 + EDGE && r.y1 <= placed.y1 + EDGE).then_some(())?;
+    }
 
     let mut head = String::from("%_Gs\n");
     let _ = writeln!(head, "%_{} {} {} {} Gb", real(plot.x0), real(plot.y1), real(plot.x1), real(plot.y0));
     let flag = |b: bool| u8::from(b);
     // `lineShapeWidth`: the width filled lines are drawn at, the graph's default included.
+    // `pieLegendStyle`: 14 beside or across the top, 15 in the wedges, 16 none.
+    let legend = match (g.legend, g.pie_legend_in_wedges) {
+        (true, false) => 14,
+        (true, true) => 15,
+        (false, _) => 16,
+    };
     let _ = writeln!(
         head,
-        "%_{ty} {} {} 14 {} {} {} {} {} 44 Gy",
+        "%_{ty} {} {} {legend} {} {} {} {} {} 44 Gy",
         flag(g.drop_shadow),
         flag(g.first_row_in_front),
         flag(g.mark_points),
@@ -117,7 +133,9 @@ pub(crate) fn records(n: &Node, to_art: Affine) -> Option<Records> {
         writeln!(head, "%_10 2 {} 0 {} {} {} Gd", flag(g.first_column_in_front), real(g.column_width), real(g.cluster_width), flag(g.edge_to_edge));
     // Tick marks per division: 0 and 1 both mean one, at the labels, and the reader reads 0 as 1.
     let (category_marks, left_marks, right_marks) = (g.category_tick_marks.max(1), g.tick_marks.max(1), g.right_tick_marks.max(1));
-    let _ = writeln!(head, "%_1 () Ga\n%_0 {} 0 0 0 {category_marks} {} () GA", tick(g.category_tick_length), flag(g.ticks_between_labels));
+    // A scatter graph's bottom axis is a value axis, which it always draws with short tick marks.
+    let bottom_tick = if g.kind == GraphKind::Scatter { TickLength::Short } else { g.category_tick_length };
+    let _ = writeln!(head, "%_1 () Ga\n%_0 {} 0 0 0 {category_marks} {} () GA", tick(bottom_tick), flag(g.ticks_between_labels));
     let _ = writeln!(head, "%_2 {} Ga", ps::bytes(g.prefix.as_bytes()));
     let _ = writeln!(
         head,
@@ -219,15 +237,29 @@ fn real(v: f64) -> String {
     }
 }
 
-/// `graphType`: 5 grouped column, 6 stacked column, 7 line, 10 area; the reader reads no other type.
+/// `graphType`: 5 grouped column, 6 stacked column, 7 line, 8 pie, 9 scatter, 10 area; the reader
+/// reads no other type.
 fn kind_code(k: GraphKind) -> Option<u8> {
     match k {
         GraphKind::Column => Some(5),
         GraphKind::StackedColumn => Some(6),
         GraphKind::Line => Some(7),
+        GraphKind::Pie => Some(8),
+        GraphKind::Scatter => Some(9),
         GraphKind::Area => Some(10),
         _ => None,
     }
+}
+
+/// Whether a graph of type `k` draws its series as lines and markers.
+pub(crate) fn draws_lines(k: GraphKind) -> bool {
+    matches!(k, GraphKind::Line | GraphKind::Scatter)
+}
+
+/// How many columns of its table a series of a graph of type `k` takes: a scatter graph's series are
+/// pairs of a y and an x column.
+pub(crate) fn columns_per_series(k: GraphKind) -> usize {
+    if k == GraphKind::Scatter { 2 } else { 1 }
 }
 
 /// `tickMarkType`: 13 none, 14 short, 15 the length of the plot.
@@ -240,27 +272,32 @@ fn tick(t: TickLength) -> u8 {
 }
 
 /// Whether `g`'s settings are ones the records give and the reader keeps: a legend beside or across
-/// the top, every series of the graph's type, one value axis on the left, lines filled only where
-/// they connect the points (the records ignore the setting otherwise), a Line Width of 0.01 to
-/// [`MAX_LINE_WIDTH`] points, with filled lines no series stroked as the bands' outline
-/// ([`band_outline`]), which the reader reads as bands, no graph designs, label formatting or pie settings, column and
-/// cluster widths of 1% to 1000%, and at most [`MAX_TICK_MARKS`] tick marks a division.
+/// the top (a pie graph's also in its wedges, or none), every series of the graph's type, one value
+/// axis on the left, lines filled only where they connect the points (the records ignore the setting
+/// otherwise), a Line Width of 0.01 to [`MAX_LINE_WIDTH`] points, with filled lines no series stroked
+/// as the bands' outline ([`band_outline`]), which the reader reads as bands, no graph designs or label
+/// formatting, a pie position and sort only on a pie graph (where the art gives them,
+/// [`pie_layout`]), column and cluster widths of 1% to 1000%, at most [`MAX_TICK_MARKS`] tick marks a
+/// division, and no category tick marks on a scatter graph, which draws none.
 fn settings_kept(g: &GraphSpec) -> bool {
     let percent = |p: f64| (1.0..=1000.0).contains(&p);
-    g.legend
+    let pie = if g.kind == GraphKind::Pie {
+        g.legend || !g.pie_legend_in_wedges
+    } else {
+        g.legend && !g.pie_legend_in_wedges && g.pie_position == PiePosition::Even && g.pie_sort == PieSort::None
+    };
+    let category_ticks = g.category_tick_length == TickLength::None && g.category_tick_marks <= 1;
+    pie && (g.kind != GraphKind::Scatter || category_ticks)
         && g.series_kinds.iter().all(|k| k.is_none_or(|k| k == g.kind))
         && g.value_axis == ValueAxisSide::Left
         && !g.separate_scales
         && g.right_series.is_empty()
         && (g.connect_points || !g.filled_lines)
         && g.line_width.is_none_or(|w| (MIN_FILLED_LINE_WIDTH..=MAX_LINE_WIDTH).contains(&w))
-        && !(g.kind == GraphKind::Line && g.filled_lines && g.series_paints.iter().any(|p| band_outline(&p.stroke.clone().zip(p.stroke_width))))
+        && !(draws_lines(g.kind) && g.filled_lines && g.series_paints.iter().any(|p| band_outline(&p.stroke.clone().zip(p.stroke_width))))
         && g.series_markers.iter().all(Option::is_none)
         && g.series_columns.iter().all(Option::is_none)
         && g.label_styles == LabelStyles::default()
-        && !g.pie_legend_in_wedges
-        && g.pie_position == PiePosition::Even
-        && g.pie_sort == PieSort::None
         && percent(g.column_width)
         && percent(g.cluster_width)
         && [g.tick_marks, g.right_tick_marks, g.category_tick_marks].iter().all(|m| *m <= MAX_TICK_MARKS)
@@ -332,10 +369,16 @@ fn plain_paint(p: &Node) -> Option<(Option<Paint>, Option<(Paint, f64)>)> {
 /// ([`plain_paint`]), every path filled unless the graph draws lines (`line`). With filled lines
 /// (`bands`), a filled path outlined as [`band_outline`] says is a band, any other filled path is a
 /// [`square`] marker or swatch, and the line of the paths that are not bands is the series' line,
-/// as the reader reads it. Its column is the
-/// table's: after the label column when there is one (`first_col`). `None` when a series has no
-/// such group.
-fn series_groups(children: &[std::sync::Arc<Node>], series: usize, first_col: usize, line: bool, bands: bool) -> Option<HashMap<NodeId, String>> {
+/// as the reader reads it. Its column is the table's: the first of the `step` columns the series
+/// takes ([`columns_per_series`]), after the label column when there is one (`first_col`). `None`
+/// when a series has no such group.
+fn series_groups(
+    children: &[std::sync::Arc<Node>],
+    (series, step): (usize, usize),
+    first_col: usize,
+    line: bool,
+    bands: bool,
+) -> Option<HashMap<NodeId, String>> {
     let mut tags = HashMap::new();
     let mut seen = vec![false; series];
     for c in children {
@@ -364,7 +407,7 @@ fn series_groups(children: &[std::sync::Arc<Node>], series: usize, first_col: us
         (line || paints.iter().all(Option::is_some)).then_some(())?;
         let stroke = strokes.first().cloned().flatten();
         strokes.iter().all(|s| *s == stroke).then_some(())?;
-        tags.insert(c.id, format!("%_2 {} 0 0 Go", s + first_col));
+        tags.insert(c.id, format!("%_2 {} 0 0 Go", s * step + first_col));
     }
     seen.iter().all(|s| *s).then_some(tags)
 }
@@ -401,6 +444,177 @@ pub(crate) fn square(p: &Node) -> bool {
         && sides.iter().all(|l| near(l.p0.x, l.p1.x) || near(l.p0.y, l.p1.y))
         && x1 - x0 > EDGE
         && near(x1 - x0, y1 - y0)
+}
+
+/// Whether graph `n`'s art is where it was drawn from `g`, neither turned nor moved nor scaled since,
+/// so that `g`'s plot is the plot of the art. The pies of a pie graph don't show the plot's edges.
+fn unmoved(n: &Node, g: &GraphSpec) -> bool {
+    let near = |a: Rect, b: Rect| [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].iter().all(|d| d.abs() <= EDGE);
+    let now = match g.placed_art {
+        Some(_) => n.children().and_then(|c| graph_art_without_type(c)),
+        None => n.geometric_bounds(),
+    };
+    g.angle == 0.0 && g.placed_art.or(g.placed).is_none_or(|drawn| now.is_some_and(|now| near(drawn, now)))
+}
+
+/// The position and the sort of pie graph `g`, which the records don't give, from the wedges drawn in
+/// its series' groups, `groups` with each one's series: [`PiePosition::Even`] when all pies are the
+/// same size, else [`PiePosition::Ratio`] when their sizes follow the rows' totals, and the first
+/// [`PieSort`] whose order the wedges are in. `None` when neither fits, when a value is negative, which
+/// the graph draws as no wedge, or when the wedges aren't those of the graph's table: from left to
+/// right one pie for each row with a value above 0, each around a center of its own and inside the
+/// plot, its wedges clockwise from the top, each as large as its value. The pies of a stacked graph
+/// share a center.
+pub(crate) fn pie_layout<'a>(groups: impl Iterator<Item = (usize, &'a Node)>, g: &GraphSpec) -> Option<(PiePosition, PieSort)> {
+    g.rows.iter().flatten().all(|v| *v >= 0.0).then_some(())?;
+    let mut wedges = vec![];
+    for (series, group) in groups {
+        for p in group.children().into_iter().flatten() {
+            wedges.extend(wedge(p, series).ok()?);
+        }
+    }
+    wedges.sort_by(|a, b| a.center.x.total_cmp(&b.center.x).then(a.center.y.total_cmp(&b.center.y)));
+    let pies: Vec<&[Wedge]> = wedges.chunk_by(|a, b| (a.center - b.center).hypot() <= SAME_PIE).collect();
+    let rows: Vec<&[f64]> = g.rows.iter().map(Vec::as_slice).filter(|row| row.iter().any(|v| *v > 0.0)).collect();
+    let first = pies.first()?.first()?.radius;
+    let plot = g.rect.inflate(SAME_PIE, SAME_PIE);
+    let whole = |pie: &&[Wedge]| {
+        pie.first().is_some_and(|Wedge { center: c, radius: r, .. }| {
+            let inside = c.x - r >= plot.x0 && c.y - r >= plot.y0 && c.x + r <= plot.x1 && c.y + r <= plot.y1;
+            inside && pie.iter().all(|w| (w.radius - r).abs() <= SAME_PIE)
+        })
+    };
+    (pies.len() == rows.len() && pies.iter().all(whole)).then_some(())?;
+    let sort = [PieSort::None, PieSort::All, PieSort::First].into_iter().find(|sort| {
+        pies.iter().zip(&rows).all(|(pie, row)| {
+            let by = match sort {
+                PieSort::None => None,
+                PieSort::All => Some(*row),
+                PieSort::First => g.rows.first().map(Vec::as_slice),
+            };
+            drawn_in_order(pie, row, by)
+        })
+    })?;
+    if wedges.iter().all(|w| (w.radius - first).abs() <= SAME_PIE) {
+        return Some((PiePosition::Even, sort));
+    }
+    // The pies by their rows' totals: a larger total never has a smaller pie, equal totals have equal pies.
+    let mut sizes: Vec<(f64, f64)> = pies.iter().zip(&rows).filter_map(|(pie, row)| Some((row.iter().sum(), pie.first()?.radius))).collect();
+    sizes.sort_by(|(a, _), (b, _)| a.total_cmp(b));
+    let by_total = sizes.windows(2).all(|w| match *w {
+        [(a, ra), (b, rb)] => rb >= ra - SAME_PIE && (a < b || rb <= ra + SAME_PIE),
+        _ => true,
+    });
+    by_total.then_some((PiePosition::Ratio, sort))
+}
+
+/// Whether the wedges of `pie` are where the graph draws those of the table's row `row`: clockwise
+/// from the top (the document's y runs down), each over its share of the row, in the order of the
+/// series or, with `by`, from the series with the largest value in `by` to the smallest; one wedge for
+/// each value large enough to see.
+fn drawn_in_order(pie: &[Wedge], row: &[f64], by: Option<&[f64]>) -> bool {
+    let value = |of: &[f64], s: usize| of.get(s).copied().unwrap_or(0.0);
+    let mut order: Vec<usize> = (0..row.len()).collect();
+    if let Some(by) = by {
+        order.sort_by(|a, b| value(by, *b).total_cmp(&value(by, *a)));
+    }
+    let total: f64 = row.iter().sum();
+    let mut arcs = vec![(0.0, 0.0); row.len()];
+    let mut from = -FRAC_PI_2;
+    for s in order {
+        let sweep = value(row, s) / total * TAU;
+        if let Some(arc) = arcs.get_mut(s) {
+            *arc = (from, sweep);
+        }
+        from += sweep;
+    }
+    let mut drawn = vec![false; row.len()];
+    let placed = pie.iter().all(|w| {
+        let (Some(&(from, sweep)), Some(drawn)) = (arcs.get(w.series), drawn.get_mut(w.series)) else { return false };
+        if std::mem::replace(drawn, true) {
+            return false;
+        }
+        let slack = slack(w.radius);
+        let at = |angle: f64, p: Point| (w.center + Vec2::from_angle(angle) * w.radius - p).hypot() <= slack;
+        match w.ends {
+            Some((a, b)) => {
+                // Of the two arcs between the ends, the one the wedge's own arc goes through.
+                let past = ((w.through - w.center).atan2() - from).rem_euclid(TAU);
+                let ends = (at(from, a) && at(from + sweep, b)) || (at(from, b) && at(from + sweep, a));
+                ends && (past * w.radius <= sweep * w.radius + slack || (TAU - past) * w.radius <= slack)
+            }
+            None => (TAU - sweep) * w.radius <= slack,
+        }
+    });
+    // A value without a wedge is one too small to see.
+    let radius = pie.first().map_or(0.0, |w| w.radius);
+    placed && arcs.iter().zip(&drawn).all(|((_, sweep), drawn)| *drawn || sweep * radius <= slack(radius))
+}
+
+/// How far a point of a pie of radius `radius` may be from where the graph draws it: an arc's curves
+/// only come close to a circle, and other programs round its share of the pie.
+fn slack(radius: f64) -> f64 {
+    SAME_PIE.max(radius * 0.01)
+}
+
+/// A wedge of a pie, as measured in the art.
+struct Wedge {
+    center: Point,
+    radius: f64,
+    series: usize,
+    /// Where its arc meets its two sides; `None` for a whole circle.
+    ends: Option<(Point, Point)>,
+    /// A point of its arc between the ends.
+    through: Point,
+}
+
+/// The wedge of series `series` that path `p` draws: two straight sides of one length from the pie's
+/// center, joined by an arc, or a whole circle, with or without a line to its center. `Ok(None)` for a
+/// path without curves, such as a legend swatch, and for a wedge too thin to measure. `Err` for any
+/// other shape.
+fn wedge(p: &Node, series: usize) -> Result<Option<Wedge>, ()> {
+    let NodeKind::Path { path, .. } = &p.kind else { return Err(()) };
+    if path.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).count() != 1 {
+        return Err(());
+    }
+    let near = |a: Point, b: Point| (a - b).hypot() <= EDGE;
+    let (mut sides, mut curves) = (vec![], vec![]);
+    for s in path.to_bezpath().segments() {
+        match s {
+            PathSeg::Line(l) if near(l.p0, l.p1) => {}
+            PathSeg::Line(l) => sides.push(l),
+            _ => curves.push(s),
+        }
+    }
+    let chord = |s: &PathSeg| (s.end() - s.start()).hypot();
+    let Some(through) = curves.iter().max_by(|a, b| chord(a).total_cmp(&chord(b))).map(|s| s.eval(0.5)) else { return Ok(None) };
+    let b = p.geometric_bounds().ok_or(())?;
+    // Whether the path's bounds are those of a circle of radius `r`.
+    let round = |r: f64| b.width() > EDGE && (b.width() - r * 2.0).abs() <= slack(r) && (b.height() - r * 2.0).abs() <= slack(r);
+    let (center, radius, ends) = match sides.as_slice() {
+        [] if round(b.width() / 2.0) => (b.center(), b.width() / 2.0, None),
+        [one, other] => {
+            let radius = (one.p1 - one.p0).hypot();
+            let corners = [(one.p0, one.p1), (one.p1, one.p0)].into_iter().flat_map(|c| [(c, other.p0, other.p1), (c, other.p1, other.p0)]);
+            let shared: Vec<_> = corners.filter(|((center, _), same, _)| near(*center, *same)).map(|((c, a), _, b)| (c, a, b)).collect();
+            match shared.as_slice() {
+                _ if (radius - (other.p1 - other.p0).hypot()).abs() > SAME_PIE => return Err(()),
+                [(center, one, other)] => (*center, radius, Some((*one, *other))),
+                // Both ends of the sides meet: a whole circle, with the center in the middle of its
+                // bounds, or a wedge with next to no arc.
+                [(p, ..), (q, ..)] if round(radius) => {
+                    let off = |p: &Point| (*p - b.center()).hypot();
+                    (if off(p) < off(q) { *p } else { *q }, radius, None)
+                }
+                [_, _] => return Ok(None),
+                _ => return Err(()),
+            }
+        }
+        _ => return Err(()),
+    };
+    // The middle of each curve is on the circle, as its ends are.
+    let on_circle = curves.iter().all(|s| ((s.eval(0.5) - center).hypot() - radius).abs() <= slack(radius));
+    if on_circle { Ok(Some(Wedge { center, radius, series, ends, through })) } else { Err(()) }
 }
 
 /// Whether `art` draws plot `plot`'s left edge and its bottom edge (the document's y runs down) as
@@ -440,9 +654,9 @@ pub(crate) mod sample {
 
     use craft_geom::{PathData, Point, Rect, shapes};
     use vectorcraft_color::{Color, Paint};
-    use vectorcraft_doc::{Document, GraphKind, GraphSpec, Node, PieSort, TickLength, ValueAxisSide};
+    use vectorcraft_doc::{Document, GraphKind, GraphSpec, Node, PiePosition, PieSort, TickLength, ValueAxisSide};
 
-    use super::Appearance;
+    use super::{Appearance, columns_per_series, draws_lines};
 
     /// A graph of kind `kind`: series East and West, categories Q1 to Q3, West blank in Q2, on the
     /// plot 100 100 300 250.
@@ -462,30 +676,62 @@ pub(crate) mod sample {
         Arc::new(Node::path(doc.alloc_id(), p, Appearance::basic(fill, stroke, 1.0)))
     }
 
-    /// Graph `g` drawn as a group: a group of each series' marks (a line graph's series as an unfilled
-    /// line, or with filled lines as an outlined band and its markers, the others' as filled
-    /// columns), its axes on the plot's left and bottom edges, and a
-    /// legend of a swatch for each series; its series groups named after the series.
+    /// The wedges of series `s` of pie graph `g`, one pie for each row, clockwise from the top: side by
+    /// side, of one size or sized by their totals, or all on the plot's center.
+    fn wedges(g: &GraphSpec, s: usize) -> Vec<PathData> {
+        let r = g.rect;
+        let total = |row: &[f64]| row.iter().map(|v| v.max(0.0)).sum::<f64>();
+        let biggest = g.rows.iter().map(|row| total(row)).fold(0.0, f64::max);
+        let across = r.width() / g.rows.len() as f64;
+        let mut out = vec![];
+        for (c, row) in g.rows.iter().enumerate() {
+            let Some(v) = row.get(s).copied().filter(|v| *v > 0.0) else { continue };
+            let size = if g.pie_position == PiePosition::Even { 1.0 } else { (total(row) / biggest).sqrt() };
+            let radius = across.min(r.height()) / 2.0 * 0.9 * size;
+            let center = if g.pie_position == PiePosition::Stacked { r.center() } else { Point::new(r.x0 + across * (c as f64 + 0.5), r.center().y) };
+            let turn = |v: f64| v / total(row) * std::f64::consts::TAU;
+            let start = turn(total(&row[..s])) - std::f64::consts::FRAC_PI_2;
+            let mut bp = kurbo::BezPath::new();
+            bp.move_to(center);
+            bp.line_to(center + kurbo::Vec2::from_angle(start) * radius);
+            kurbo::Arc::new(center, (radius, radius), start, turn(v), 0.0).to_cubic_beziers(0.01, |a, b, p| bp.curve_to(a, b, p));
+            bp.close_path();
+            out.push(PathData::from_bezpath(&bp));
+        }
+        out
+    }
+
+    /// Graph `g` drawn as a group: a group of each series' marks (a line or scatter graph's series as an
+    /// unfilled line, or with filled lines as an outlined band and its markers, a pie graph's as
+    /// [`wedges`], the others' as filled columns), its axes on the plot's left and bottom edges but for
+    /// a pie graph, and a legend of a swatch for each series; its series groups named after the series.
     pub(crate) fn graph(doc: &mut Document, g: GraphSpec) -> Node {
         let r = g.rect;
         let cells = g.cells();
-        let width = cells.first().map_or(0, Vec::len);
+        let step = columns_per_series(g.kind);
+        let width = cells.first().map_or(0, Vec::len).div_ceil(step);
         let mut members = vec![];
-        let axes = vec![
-            path(doc, shapes::line(Point::new(r.x0, r.y0), Point::new(r.x0, r.y1)), Paint::None, Paint::solid(Color::BLACK)),
-            path(doc, shapes::line(Point::new(r.x0, r.y1), Point::new(r.x1, r.y1)), Paint::None, Paint::solid(Color::BLACK)),
-        ];
-        members.push(Arc::new(Node::group(doc.alloc_id(), axes)));
+        if g.kind != GraphKind::Pie {
+            let axes = vec![
+                path(doc, shapes::line(Point::new(r.x0, r.y0), Point::new(r.x0, r.y1)), Paint::None, Paint::solid(Color::BLACK)),
+                path(doc, shapes::line(Point::new(r.x0, r.y1), Point::new(r.x1, r.y1)), Paint::None, Paint::solid(Color::BLACK)),
+            ];
+            members.push(Arc::new(Node::group(doc.alloc_id(), axes)));
+        }
         for s in 0..width {
             let gray = Paint::solid(Color::gray(0.2 + 0.3 * s as f32));
             let points: Vec<Point> = cells
                 .iter()
                 .enumerate()
                 .filter_map(|(c, row)| {
-                    row.get(s).copied().flatten().map(|v| Point::new(r.x0 + 20.0 + 60.0 * c as f64 + 15.0 * s as f64, r.y1 - v * 10.0))
+                    let y = r.y1 - row.get(s * step).copied().flatten()? * 10.0;
+                    let x = if step == 2 { row.get(s * step + 1).copied().flatten()? * 10.0 } else { 20.0 + 60.0 * c as f64 + 15.0 * s as f64 };
+                    Some(Point::new(r.x0 + x, y))
                 })
                 .collect();
-            let marks: Vec<Arc<Node>> = if g.kind == GraphKind::Line && g.filled_lines {
+            let marks: Vec<Arc<Node>> = if g.kind == GraphKind::Pie {
+                wedges(&g, s).into_iter().map(|w| path(doc, w, gray.clone(), Paint::solid(Color::WHITE))).collect()
+            } else if draws_lines(g.kind) && g.filled_lines {
                 // A band around the line, as wide as the Line Width, with the thin black outline, and a
                 // marker on each point.
                 let half = g.filled_line_width() / 2.0;
@@ -505,7 +751,7 @@ pub(crate) mod sample {
                 let mut marks = vec![Arc::new(band)];
                 marks.extend(points.iter().map(|p| path(doc, shapes::rectangle(Rect::from_center_size(*p, (5.0, 5.0))), gray.clone(), Paint::None)));
                 marks
-            } else if g.kind == GraphKind::Line {
+            } else if draws_lines(g.kind) {
                 let mut bp = kurbo::BezPath::new();
                 for (i, p) in points.iter().enumerate() {
                     if i == 0 { bp.move_to(*p) } else { bp.line_to(*p) }
@@ -515,7 +761,7 @@ pub(crate) mod sample {
                 points.iter().map(|p| path(doc, shapes::rectangle(Rect::new(p.x, p.y, p.x + 10.0, r.y1)), gray.clone(), Paint::None)).collect()
             };
             let mut series = Node::group(doc.alloc_id(), marks);
-            series.name = Some(g.series.get(s).cloned().unwrap_or_else(|| format!("Series {}", s + 1)));
+            series.name = Some(g.series.get(s * step).cloned().unwrap_or_else(|| format!("Series {}", s + 1)));
             series.extras_mut().series_index = Some(s as u32);
             members.push(Arc::new(series));
         }
@@ -547,7 +793,9 @@ pub(crate) mod sample {
 
     /// Graphs whose records read back whole: each type the records give, every setting they keep
     /// changed, labels with parentheses, backslashes and non-ASCII characters, a label of 255 bytes,
-    /// a table without labels, and line graphs with filled lines and Line Widths the records give.
+    /// a table without labels, line graphs with filled lines and Line Widths the records give, pie
+    /// graphs with each legend and size of pies the records and the art give, and scatter graphs of
+    /// one and two series.
     pub(crate) fn kept() -> Vec<(&'static str, Document)> {
         let mut cases = vec![
             ("column", document(spec(GraphKind::Column))),
@@ -584,10 +832,51 @@ pub(crate) mod sample {
             ("filled lines 0.01 pt wide", line(&|g| (g.filled_lines, g.line_width) = (true, Some(0.01)))),
             ("a Line Width without filled lines", line(&|g| g.line_width = Some(8.0))),
         ]);
+        let of = |kind: GraphKind, f: &dyn Fn(&mut GraphSpec)| {
+            let mut g = spec(kind);
+            f(&mut g);
+            document(g)
+        };
+        cases.extend([
+            ("pie", of(GraphKind::Pie, &|_| {})),
+            ("pies sized by their totals", of(GraphKind::Pie, &|g| g.pie_position = PiePosition::Ratio)),
+            ("a pie with its legend in its wedges", of(GraphKind::Pie, &|g| g.pie_legend_in_wedges = true)),
+            ("a pie without a legend", of(GraphKind::Pie, &|g| g.legend = false)),
+            (
+                "one pie",
+                of(GraphKind::Pie, &|g| {
+                    g.categories.truncate(1);
+                    g.set_cells(vec![vec![Some(5.0), Some(3.0)]]);
+                }),
+            ),
+            (
+                // Its circle is drawn as curves a little off a true circle.
+                "one pie of one value, 1,800 pt across",
+                of(GraphKind::Pie, &|g| {
+                    g.rect = Rect::new(0.0, 0.0, 2000.0, 2000.0);
+                    g.categories.truncate(1);
+                    g.set_cells(vec![vec![Some(5.0), Some(1e-7)]]);
+                }),
+            ),
+            (
+                "a pie of a row of zeros",
+                of(GraphKind::Pie, &|g| g.set_cells(vec![vec![Some(5.0), Some(3.0)], vec![Some(0.0), None], vec![Some(4.0), Some(6.0)]])),
+            ),
+            ("scatter", of(GraphKind::Scatter, &|_| {})),
+            ("scatter with filled lines", of(GraphKind::Scatter, &|g| (g.filled_lines, g.line_width) = (true, Some(8.0)))),
+            (
+                "scatter of two series",
+                of(GraphKind::Scatter, &|g| {
+                    g.series = vec!["East".into(), String::new(), "West".into(), String::new()];
+                    g.set_cells(vec![vec![Some(5.0), Some(3.0), Some(1.0), Some(2.0)], vec![Some(7.0), Some(8.0), Some(4.0), Some(9.0)]]);
+                    g.categories.truncate(2);
+                }),
+            ),
+        ]);
         cases
     }
 
-    /// Graphs the records can't give as they are, which are written as their art: the five other
+    /// Graphs the records can't give as they are, which are written as their art: the three other
     /// types, settings the reader doesn't keep, a table it can't hold, and art it can't attach the
     /// graph to.
     pub(crate) fn unkept() -> Vec<(&'static str, Document)> {
@@ -596,10 +885,8 @@ pub(crate) mod sample {
             f(&mut g);
             document(g)
         };
-        let mut cases: Vec<(&'static str, Document)> = [GraphKind::Bar, GraphKind::StackedBar, GraphKind::Scatter, GraphKind::Pie, GraphKind::Radar]
-            .into_iter()
-            .map(|k| (k.id(), document(spec(k))))
-            .collect();
+        let mut cases: Vec<(&'static str, Document)> =
+            [GraphKind::Bar, GraphKind::StackedBar, GraphKind::Radar].into_iter().map(|k| (k.id(), document(spec(k)))).collect();
         cases.extend([
             ("no legend", with(&|g| g.legend = false)),
             ("a Line Width past 100 pt", with(&|g| (g.kind, g.filled_lines, g.line_width) = (GraphKind::Line, true, Some(150.0)))),
@@ -623,6 +910,16 @@ pub(crate) mod sample {
             ("a value axis on both sides", with(&|g| g.value_axis = ValueAxisSide::Both)),
             ("a series on the right axis", with(&|g| g.right_series = vec![1])),
             ("pie settings", with(&|g| g.pie_sort = PieSort::All)),
+            ("a pie position on a column graph", with(&|g| g.pie_position = PiePosition::Ratio)),
+            ("legends in wedges on a column graph", with(&|g| g.pie_legend_in_wedges = true)),
+            ("a Sort the pies aren't drawn in", with(&|g| (g.kind, g.pie_sort) = (GraphKind::Pie, PieSort::All))),
+            ("stacked pies", with(&|g| (g.kind, g.pie_position) = (GraphKind::Pie, PiePosition::Stacked))),
+            ("no legend, in wedges", with(&|g| (g.kind, g.legend, g.pie_legend_in_wedges) = (GraphKind::Pie, false, true))),
+            ("a pie with a negative value", with(&|g| (g.kind, g.rows[0][0]) = (GraphKind::Pie, -5.0))),
+            ("a pie graph moved since it was drawn", with(&|g| (g.kind, g.placed) = (GraphKind::Pie, Some(Rect::new(0.0, 0.0, 200.0, 150.0))))),
+            ("a turned pie graph", with(&|g| (g.kind, g.angle) = (GraphKind::Pie, 90.0))),
+            ("a scatter graph with category ticks", with(&|g| (g.kind, g.category_tick_length) = (GraphKind::Scatter, TickLength::Short))),
+            ("a scatter graph with category tick marks", with(&|g| (g.kind, g.category_tick_marks) = (GraphKind::Scatter, 3))),
             ("a manual axis without its values", with(&|g| g.ticks = 4)),
             ("values without a tick count", with(&|g| (g.axis_min, g.axis_max) = (Some(0.0), Some(10.0)))),
             ("101 divisions", with(&|g| (g.ticks, g.axis_min, g.axis_max) = (101, Some(0.0), Some(101.0)))),

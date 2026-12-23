@@ -5,9 +5,9 @@
 //! drawn art in one group (objects followed by `%_… Go`), then `%_GS`. The drawn art is always
 //! read as it is. The group also keeps the graph's data and settings ([`GraphSpec`]) when every
 //! record has the shape and values appendix A gives and the model holds each setting, the table
-//! has data, the art draws the plot's left and bottom edges, and each series' group is tagged, is
-//! one of the graph's own groups and paints its paths with one fill and one stroke, which the
-//! graph keeps as the series' paint.
+//! has data, the art draws the plot's left and bottom edges (a pie graph's, the wedges of its pies in
+//! the plot), and each series' group is tagged, is one of the graph's own groups and paints its paths
+//! with one fill and one stroke, which the graph keeps as the series' paint.
 //! Any other graph stays plain art, with a note.
 
 use std::collections::{HashMap, HashSet};
@@ -22,7 +22,7 @@ use vectorcraft_doc::{
 use super::legacy_object::only_kept;
 use super::types::{GRAPH_OPS, GRAPH_PLAIN, GRAPH_UNENDED, Kind};
 use super::{Affine, AppearanceItem, BlendMode, Node, NodeId, NodeKind, Paint, Reader, Rect, V, obj};
-use crate::ai_graph::{band_outline, square};
+use crate::ai_graph::{band_outline, columns_per_series, draws_lines, pie_layout, square};
 
 /// Most cells of a graph's table, its label row and column included.
 const MAX_CELLS: usize = 2_600_000;
@@ -157,13 +157,15 @@ fn tick(v: &V) -> Option<TickLength> {
     }
 }
 
-/// `graphType`: 5 grouped column, 6 stacked column, 7 line, 10 area. Pie (8) and scatter (9) graphs
-/// keep settings the records don't give the model, and other values are not graph types.
+/// `graphType`: 5 grouped column, 6 stacked column, 7 line, 8 pie, 9 scatter, 10 area. Other values
+/// are not graph types.
 fn kind(v: &V) -> Option<GraphKind> {
     match int(v)? {
         5 => Some(GraphKind::Column),
         6 => Some(GraphKind::StackedColumn),
         7 => Some(GraphKind::Line),
+        8 => Some(GraphKind::Pie),
+        9 => Some(GraphKind::Scatter),
         10 => Some(GraphKind::Area),
         _ => None,
     }
@@ -294,8 +296,12 @@ impl Records {
         self.spec.drop_shadow = flag(shadow)?;
         self.spec.first_row_in_front = flag(order)?;
         // 14: legends as in bar and line graphs; 15 (in wedges) and 16 (none) are pie styles.
-        (int(legend)? == 14).then_some(())?;
-        self.spec.legend = true;
+        (self.spec.legend, self.spec.pie_legend_in_wedges) = match int(legend)? {
+            14 => (true, false),
+            15 if self.spec.kind == GraphKind::Pie => (true, true),
+            16 if self.spec.kind == GraphKind::Pie => (false, false),
+            _ => return None,
+        };
         self.spec.mark_points = flag(marks)?;
         self.spec.connect_points = flag(lines)?;
         // Lines drawn as shapes (Draw Filled Lines); without connected points the flag is ignored.
@@ -336,7 +342,13 @@ impl Records {
         let [bottom, left, right] = &self.axes;
         (bottom.before.is_empty() && bottom.after.is_empty() && !bottom.manual).then_some(())?;
         (!left.between_labels && !right.between_labels).then_some(())?;
-        (spec.category_tick_length, spec.category_tick_marks) = (bottom.tick, bottom.small.max(1));
+        if spec.kind == GraphKind::Scatter {
+            // A scatter graph's bottom axis is a value axis, which the graph draws with one short tick
+            // mark at each value.
+            (bottom.tick == TickLength::Short && bottom.small <= 1).then_some(())?;
+        } else {
+            (spec.category_tick_length, spec.category_tick_marks) = (bottom.tick, bottom.small.max(1));
+        }
         spec.ticks_between_labels = bottom.between_labels;
         (spec.tick_length, spec.tick_marks) = (left.tick, left.small.max(1));
         (spec.right_tick_length, spec.right_tick_marks) = (right.tick, right.small.max(1));
@@ -383,32 +395,32 @@ impl Records {
     }
 
     /// The series index of each group `Go` tagged as one series, by id: every series once, its
-    /// columns counted in the table or among the series alike. `None` when the tags are missing,
-    /// repeated or out of range: the series' paint is read from its group.
+    /// columns counted in the table or among the series alike. A scatter graph's series, a pair of
+    /// columns each, are tagged by the first column of the pair or by their number. `None` when the
+    /// tags are missing, repeated or out of range: the series' paint is read from its group.
     fn series_tags(&self) -> Option<HashMap<NodeId, u32>> {
         let [_, cols, _, first_col] = self.size?;
-        let n = cols - first_col;
+        let pair = columns_per_series(self.spec.kind);
+        let n = (cols - first_col).div_ceil(pair);
         let ids: HashSet<NodeId> = self.series.iter().map(|(id, _)| *id).collect();
         (ids.len() == self.series.len() && self.series.len() == n).then_some(())?;
-        let indexes = |offset: usize| -> Option<HashMap<NodeId, u32>> {
+        let indexes = |(offset, step): (usize, usize)| -> Option<HashMap<NodeId, u32>> {
             let mut seen = HashSet::new();
             let tags: HashMap<NodeId, u32> = self
                 .series
                 .iter()
                 .map(|(id, col)| {
-                    let s = col.checked_sub(offset).filter(|s| *s < n && seen.insert(*s))?;
+                    let s = col.checked_sub(offset).filter(|c| c % step == 0).map(|c| c / step).filter(|s| *s < n && seen.insert(*s))?;
                     Some((*id, u32::try_from(s).ok()?))
                 })
                 .collect::<Option<_>>()?;
             Some(tags)
         };
         // With a label column, the columns read as the table's or as the series' are told apart by the
-        // set they make; without one, they are the same.
-        match (indexes(0), indexes(first_col)) {
-            (Some(a), Some(b)) if a == b => Some(a),
-            (Some(a), None) | (None, Some(a)) => Some(a),
-            _ => None,
-        }
+        // set they make; without one, they are the same. So are a pair's first column and its number.
+        let mut read = [(0, 1), (first_col, 1), (0, pair), (first_col, pair)].into_iter().filter_map(indexes);
+        let tags = read.next()?;
+        read.all(|other| other == tags).then_some(tags)
     }
 }
 
@@ -484,8 +496,8 @@ fn as_drawn(n: &Node) -> bool {
 }
 
 /// Each series' fill and stroke, read from its group (`tags`), which holds paths only, one at
-/// least: the paths with a fill share it, and every path has the same stroke or none. Only a line
-/// graph (`line`) has paths without a fill: its lines. With filled lines (`bands`), a filled path
+/// least: the paths with a fill share it, and every path has the same stroke or none. Only a line or
+/// scatter graph (`line`) has paths without a fill: its lines. With filled lines (`bands`), a filled path
 /// outlined as [`band_outline`] says is a band or a mark drawn like one and gives no stroke; any
 /// other filled path but a [`square`] marker or legend swatch is a band outlined otherwise. The
 /// other paths give the series' stroke, and without them the series has none. A series with a band
@@ -651,15 +663,23 @@ impl<'a> Reader<'a> {
             let Some(f) = self.frames.last_mut() else { return false };
             let at = only_kept(&f.children, g.siblings, &self.legacy_left_out);
             let Some(art) = at.and_then(|at| f.children.get_mut(at)) else { return false };
-            if !matches!(art.kind, NodeKind::Group { clip: false, .. }) || !tags_groups(art, &tags) || !draws_axes(art, spec.rect) {
+            if !matches!(art.kind, NodeKind::Group { clip: false, .. }) || !tags_groups(art, &tags) {
                 return false;
             }
             let Some(placed) = art.geometric_bounds().filter(|b| b.width() > 0.0 && b.height() > 0.0) else { return false };
-            let r = spec.rect;
-            if r.x0 < placed.x0 - EDGE || r.y0 < placed.y0 - EDGE || r.x1 > placed.x1 + EDGE || r.y1 > placed.y1 + EDGE {
-                return false;
+            if spec.kind == GraphKind::Pie {
+                // A pie graph draws no axes: its pies are in the plot, and show their position and sort.
+                let series = art.children().into_iter().flatten().filter_map(|c| Some((usize::try_from(*tags.get(&c.id)?).ok()?, &**c)));
+                let Some(layout) = pie_layout(series, &spec) else { return false };
+                (spec.pie_position, spec.pie_sort) = layout;
+            } else {
+                let r = spec.rect;
+                let within = r.x0 >= placed.x0 - EDGE && r.y0 >= placed.y0 - EDGE && r.x1 <= placed.x1 + EDGE && r.y1 <= placed.y1 + EDGE;
+                if !within || !draws_axes(art, r) {
+                    return false;
+                }
             }
-            let line = spec.kind == GraphKind::Line;
+            let line = draws_lines(spec.kind);
             let Some(paints) = series_paints(art, &tags, line, line && spec.filled_lines) else { return false };
             spec.series_paints = paints;
             spec.placed = Some(placed);

@@ -9509,6 +9509,22 @@ fn live_graph_text(rows: &str, cols: &str) -> String {
     )
 }
 
+/// [`live_graph_text`] as a pie graph with its legend in its wedge, a whole circle.
+fn live_pie_text() -> String {
+    live_graph_text("2", "2").replace("%_5 0 0 14", "%_8 0 0 15").replace(
+        "20 10 m\n20 50 L\n40 50 L\n40 10 L\n",
+        "60 50 m\n60 80 L\n76.57 80 90 66.57 90 50 C\n90 33.43 76.57 20 60 20 C\n43.43 20 30 33.43 30 50 C\n30 66.57 43.43 80 60 80 C\n60 50 L\n",
+    )
+}
+
+/// [`live_graph_text`] as a scatter graph of one point: a y column and an x column.
+fn live_scatter_text() -> String {
+    live_graph_text("2", "3")
+        .replace("%_5 0 0 14", "%_9 0 0 14")
+        .replace("%_0 13", "%_0 14")
+        .replace("(East) Gc (Q1) Gc 5", "(East) Gc () Gc (Q1) Gc 5 4")
+}
+
 proptest! {
     #![proptest_config(config())]
 
@@ -9524,6 +9540,37 @@ proptest! {
         let mut paths = 0;
         doc.walk(|n| paths += usize::from(matches!(n.kind, vectorcraft_doc::NodeKind::Path { .. })));
         prop_assert_eq!(paths, 2, "{:?}", notes);
+    }
+
+    /// A `.ai` pie or scatter graph that reads whole, then cut or damaged, with any numbers for its
+    /// wedge's center, its table's size and its series' column, never panics.
+    #[test]
+    fn ai_live_pie_and_scatter_graphs_never_panic(cut in 0usize..800, edits in prop::collection::vec((0usize..800, prop::sample::select(vec!['0', '9', '-', '.', ' ', '\n', '(', ')', '%', '_', 'G', 'C', 'L', 'm', 'o', 's', 'S', 'u', 'U'])), 0..12), numbers in prop::array::uniform4(arb_num())) {
+        let [x, y, cols, column] = &numbers;
+        let (pie, scatter) = (live_pie_text(), live_scatter_text());
+        let hostile = [
+            pie.replace("60 50 m", &format!("{x} {y} m")).replace("60 50 L", &format!("{x} {y} L")),
+            pie.replace("Gc 5 Gc", &format!("Gc {x} Gc")),
+            scatter.replace("%_2 3 1 1 Gz", &format!("%_2 {cols} 1 1 Gz")),
+            scatter.replace("%_2 1 0 0 Go", &format!("%_2 {column} 0 0 Go")),
+        ];
+        for text in [mutate_text(&pie, cut, &edits), mutate_text(&scatter, cut, &edits)].into_iter().chain(hostile) {
+            survive("pie or scatter .ai graph", || Some(vectorcraft_eps::layered_ai(&ai_private(&text), Document::new(100.0, 100.0), vec![], false, true, 1.0).unwrap().0))?;
+        }
+    }
+}
+
+/// The pie and scatter graphs the fuzz test above starts from read whole.
+#[test]
+fn the_fuzzed_pie_and_scatter_graphs_are_live() {
+    let pie = live_pie_text();
+    let scatter = live_scatter_text();
+    for (what, text) in [("pie", pie), ("scatter", scatter)] {
+        let (doc, notes, read) = vectorcraft_eps::layered_ai(&ai_private(&text), Document::new(4000.0, 200.0), vec![], false, true, 1.0).unwrap();
+        assert!(read, "{what}: {notes:?}");
+        let mut kinds = vec![];
+        doc.walk(|n| kinds.extend(n.extras().graph.as_deref().map(|g| g.kind.id())));
+        assert_eq!(kinds, [what], "{notes:?}");
     }
 }
 
