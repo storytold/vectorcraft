@@ -7,7 +7,7 @@ use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::Duration;
 
 use craft::font_catalog::Catalog;
-use craft::font_marks::{FaceId, FaceIndex, LibraryData, LibraryReader, MarkId};
+use craft::font_marks::{FaceId, FaceIndex, LibraryData, LibraryReader, LibraryState, MarkId};
 use craft::ui::runtime::overlay;
 use vectorcraft_text::FontDb;
 
@@ -46,7 +46,8 @@ impl Reader {
         Reader { place, library: None, index: FaceIndex::new() }
     }
 
-    /// Looks at the library and at the fonts of `catalog`; `None` when neither changed since the last look.
+    /// Looks at the library and at the fonts of `catalog`; `None` when neither changed since the last look, and while
+    /// the library's file can't be opened.
     fn read(&mut self, catalog: &Catalog) -> Option<LibraryFonts> {
         let mut changed = self.library.is_none();
         let place = &self.place;
@@ -56,13 +57,19 @@ impl Reader {
             Place::Folder(folder) => LibraryReader::open_at(folder),
         });
         changed |= library.refresh();
+        // Another program can hold the file for a moment: the next look tries it again.
+        if matches!(library.library().state, LibraryState::Unreadable(_)) {
+            return None;
+        }
         let data = &library.library().data;
-        // The index reads every installed font, which only a library that names faces needs.
+        // The index reads every installed font, which only a library that names faces needs. A file that is blank
+        // while another program writes it has nothing either, so an empty library does not count as whole.
         if data.favourites.is_empty() && data.collections.is_empty() && data.tags.is_empty() {
             return changed.then(LibraryFonts::default);
         }
+        let whole = library.library().state == LibraryState::Loaded;
         changed |= self.index.update(catalog);
-        changed.then(|| shown(data, &self.index, &catalog.listed_families()))
+        changed.then(|| shown(data, whole, &self.index, &catalog.listed_families()))
     }
 
     /// How often the library's file was read.
@@ -73,8 +80,9 @@ impl Reader {
 }
 
 /// What the font menu shows of `data`, with the members `index` finds installed. A family that is not among the
-/// `listed` ones, such as one the user turned off in the system, is left out: the font list does not show it.
-fn shown(data: &LibraryData, index: &FaceIndex, listed: &[String]) -> LibraryFonts {
+/// `listed` ones, such as one the user turned off in the system, is left out: the font list does not show it. Of a
+/// library that is not `whole`, a mark without members may have lost them, so it does not count as empty.
+fn shown(data: &LibraryData, whole: bool, index: &FaceIndex, listed: &[String]) -> LibraryFonts {
     let listed: HashSet<String> = listed.iter().map(|family| family.to_ascii_lowercase()).collect();
     let families = |members: &[FaceId]| {
         let found = index.resolve(members);
@@ -85,6 +93,7 @@ fn shown(data: &LibraryData, index: &FaceIndex, listed: &[String]) -> LibraryFon
         // One line, whatever the file holds.
         name: name.split_whitespace().collect::<Vec<_>>().join(" ").into(),
         color,
+        empty: whole && members.is_empty(),
         families: families(members),
     };
     // A file edited by hand can repeat an id: the first entry has it.
@@ -93,7 +102,8 @@ fn shown(data: &LibraryData, index: &FaceIndex, listed: &[String]) -> LibraryFon
         data.collections.iter().filter(|c| seen.insert(c.id)).map(|c| mark("collection", c.id, &c.name, c.colour, &c.members)).collect();
     let mut seen = HashSet::new();
     let tags = data.tags.iter().filter(|t| seen.insert(t.id)).map(|t| mark("tag", t.id, &t.name, t.colour, &t.members)).collect();
-    LibraryFonts { favorites: (!data.favourites.is_empty()).then(|| families(&data.favourites)), collections, tags }
+    let favorites = (!data.favourites.is_empty()).then(|| families(&data.favourites));
+    LibraryFonts { favorites, collections, tags, whole }
 }
 
 /// What a look leaves: the reader, and the library when it changed.

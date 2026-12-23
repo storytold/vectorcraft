@@ -99,6 +99,7 @@ fn the_filters_hold_the_installed_families_of_the_librarys_marks() {
         key: format!("library-{key}"),
         name: name.into(),
         color,
+        empty: false,
         families: families.iter().map(|family| (*family).to_owned()).collect(),
     };
     let fonts = rig.runtime.current();
@@ -130,7 +131,83 @@ fn a_family_the_font_list_leaves_out_is_no_member() {
     assert_eq!(fonts.collections[0].families, Vec::<String>::new());
 }
 
-/// Without a library, with an empty one and with one that can't be read, the menu has no filters of it.
+/// A collection the library holds no font in is told apart from one whose fonts are not installed and from one whose
+/// fonts could not be read.
+#[test]
+fn a_collection_without_fonts_is_not_one_with_missing_fonts() {
+    let mut rig = Rig::new();
+    let empty = |rig: &Rig| rig.runtime.current().collections.iter().map(|mark| mark.empty).collect::<Vec<_>>();
+    let text = library(&[], &[("collections", 1, "New", 0, &[]), ("collections", 2, "Lost", 0, &[MISSING])]);
+    rig.write(&text);
+    rig.frame(0.0, false);
+    assert_eq!(empty(&rig), [true, false]);
+    rig.write(&text.replace("members = [", "members = [\"damaged\", "));
+    rig.frame(CHECK_EVERY, false);
+    assert_eq!(empty(&rig), [false, false], "the members could not be read");
+}
+
+/// While the library's file can't be opened, the filters stay as last read. A file that is gone takes them away.
+#[test]
+fn a_library_that_cannot_be_opened_keeps_the_filters() {
+    let mut rig = Rig::new();
+    rig.write(&library(&[], &[("collections", 1, "Headings", 0, &[MISSING])]));
+    rig.frame(0.0, false);
+    assert_eq!(rig.collections(), ["Headings"]);
+    let file = rig.folder.path().join("config.toml");
+    std::fs::remove_file(&file).unwrap();
+    // A folder in its place can't be read as a file.
+    std::fs::create_dir(&file).unwrap();
+    rig.frame(CHECK_EVERY, false);
+    assert_eq!(rig.collections(), ["Headings"], "kept");
+    std::fs::remove_dir(&file).unwrap();
+    rig.frame(CHECK_EVERY, false);
+    assert_eq!(rig.collections(), Vec::<String>::new(), "the library is gone");
+}
+
+/// Only a library read in full turns off the filters it lacks: a damaged or missing one can be back at the next look.
+#[test]
+fn a_damaged_or_missing_library_keeps_the_chosen_filters() {
+    let mut rig = Rig::new();
+    let chosen = [format!("library-collection:{}", mark_id(1))];
+    let kept = |rig: &Rig| {
+        let mut keys = chosen.to_vec();
+        rig.runtime.current().keep_known_sets(&mut keys);
+        keys == chosen
+    };
+    rig.write(&library(&[], &[("collections", 1, "Headings", 0, &[MISSING])]));
+    rig.frame(0.0, false);
+    assert!(kept(&rig), "the library has it");
+    rig.write("not [valid");
+    rig.frame(CHECK_EVERY, false);
+    assert!(kept(&rig), "damaged");
+    std::fs::remove_file(rig.folder.path().join("config.toml")).unwrap();
+    rig.frame(CHECK_EVERY, false);
+    assert!(kept(&rig), "missing");
+    rig.write("");
+    rig.frame(CHECK_EVERY, false);
+    assert!(kept(&rig), "blank");
+    rig.write(&library(&[], &[("collections", 2, "Another", 0, &[MISSING])]));
+    rig.frame(CHECK_EVERY, false);
+    assert!(!kept(&rig), "removed from the library");
+}
+
+/// A filter of the library that it no longer has is turned off when a font picker is shown, and the other filters stay.
+#[test]
+fn the_filter_of_a_deleted_collection_is_turned_off() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+    let shown = |app: &mut VectorcraftApp, fonts: LibraryFonts| {
+        app.font_library.set_fonts(fonts);
+        crate::font_menu::hold(app).filters.sets
+    };
+    let on = ["document", FAVORITES_SET, "library-collection:0"].map(str::to_owned);
+    app.ui.font_filters.sets = on.to_vec();
+    assert_eq!(shown(&mut app, library_of(Some(&["Inter"]), &[("Headings", &["Inter"])], &[])), on);
+    assert_eq!(shown(&mut app, library_of(Some(&["Inter"]), &[], &[("Client", &["Inter"])])), on[..2]);
+    assert_eq!(shown(&mut app, library_of(None, &[], &[])), on[..1]);
+    assert_eq!(app.ui.font_filters.sets, on[..1], "off for every font picker");
+}
+
+/// Without a library, with an empty one and with a damaged one, the menu has no filters of it.
 #[test]
 fn a_missing_empty_or_damaged_library_gives_no_filters() {
     let mut rig = Rig::new();

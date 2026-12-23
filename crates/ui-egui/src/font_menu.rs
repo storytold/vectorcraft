@@ -182,14 +182,15 @@ pub(crate) struct PickerHold {
 }
 
 /// The picker's inputs now. The Document and Recently Added families are found only while their filter is on;
-/// otherwise their set is empty.
+/// otherwise their set is empty. A filter of the font library that the library no longer has is turned off.
 pub(crate) fn hold(app: &mut VectorcraftApp) -> PickerHold {
+    let library = crate::font_library::fonts(app);
+    library.keep_known_sets(&mut app.ui.font_filters.sets);
     let filters = app.ui.font_filters.clone();
     let on = |key: &str| filters.sets.iter().any(|k| k == key);
     let (document_on, added_on) = (on(DOCUMENT_SET), on(ADDED_SET));
     let document = app.session.active().is_some().then(|| if document_on { document_family_set(app) } else { Arc::from(Vec::new()) });
     let recently_added = if added_on { recently_added_set(app, added_clock()) } else { Arc::from(Vec::new()) };
-    let library = crate::font_library::fonts(app);
     PickerHold { settings: picker_settings(app), filters, document, recently_added, library }
 }
 

@@ -512,6 +512,20 @@ fn the_font_list_is_filtered_by_a_collection_of_the_font_library() {
     assert!(panel.app().ui.favorite_fonts.is_empty(), "the library's favorites are not the app's stars");
 }
 
+/// In the Font Library dropdown, a collection the library holds no font in gives another reason than favorites whose
+/// fonts are not installed.
+#[test]
+fn an_empty_collection_of_the_font_library_gives_its_own_reason() {
+    use super::panel_harness::Panel;
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.font_library.set_fonts(crate::font_library::library_of(Some(&[]), &[("New", &[])], &[]));
+    let mut panel = Panel::new(app, pick_only);
+    panel.click("Font");
+    panel.click("Font Library");
+    assert_eq!(panel.description("New").as_deref(), Some("It has no fonts"));
+    assert_eq!(panel.description("Library Favorites").as_deref(), Some("None of its fonts are installed"));
+}
+
 /// The font lists of Compare Fonts and of the Dimension Tool Options offer the library's filters too, also those of a
 /// library that was read after the dialog opened.
 #[test]

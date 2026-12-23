@@ -3,7 +3,8 @@
 //!
 //! The library is read on a thread of its own, from the first font picker shown on ([`fonts`]), and looked at again
 //! at most every [`CHECK_EVERY`] seconds and when the app becomes the active one ([`poll`]), so a change shows
-//! without a restart. No library, or one that can't be read, gives no filters and no message.
+//! without a restart. No library, or a damaged one, gives no filters and no message. A file that can't be opened keeps
+//! the filters as last read.
 
 use std::sync::Arc;
 
@@ -27,7 +28,10 @@ mod tests;
 #[cfg(not(target_arch = "wasm32"))]
 const CHECK_EVERY: f64 = 2.0;
 
-/// The key of the favorites' set in [`craft::font_manager::picker::FontFilters::sets`].
+/// What the key of each of the library's sets in [`craft::font_manager::picker::FontFilters::sets`] begins with.
+const LIBRARY_SETS: &str = "library-";
+
+/// The key of the favorites' set, which begins with [`LIBRARY_SETS`].
 const FAVORITES_SET: &str = "library-favorites";
 
 /// A collection or a tag of the library.
@@ -40,6 +44,8 @@ struct Mark {
     name: Arc<str>,
     /// Its place among the interface's data colors.
     color: u8,
+    /// Whether the library holds no font in it, installed or not. False when its members could not be read.
+    empty: bool,
     /// The installed families its members are in.
     families: Vec<String>,
 }
@@ -51,14 +57,30 @@ pub(crate) struct LibraryFonts {
     favorites: Option<Vec<String>>,
     collections: Vec<Mark>,
     tags: Vec<Mark>,
+    /// Whether the library was read in full, so what is not here was removed from it. False for a missing, damaged or
+    /// empty library, which can be back at the next look.
+    whole: bool,
 }
 
 impl LibraryFonts {
     /// The filters of the font menu's Font Library dropdown: the favorites, the collections and the tags. One without
     /// an installed font is listed and can't be chosen. None without a library.
     pub(crate) fn family_sets(&self) -> impl Iterator<Item = FamilySet<'_>> {
-        let favorites = self.favorites.iter().map(|families| filter(FAVORITES_SET, tl!("Library Favorites").into(), families));
+        let favorites = self.favorites.iter().map(|families| filter(FAVORITES_SET, tl!("Library Favorites").into(), families, false));
         favorites.chain(mark_filters(&self.collections, tl!("Collections"))).chain(mark_filters(&self.tags, tl!("Tags")))
+    }
+
+    /// Removes the keys of this library's filters that it no longer has, such as a deleted collection's, from `keys`.
+    /// The keys of other filters stay, and so does every key while the library is missing, damaged or empty.
+    pub(crate) fn keep_known_sets(&self, keys: &mut Vec<String>) {
+        if !self.whole {
+            return;
+        }
+        let known = |key: &str| match key {
+            FAVORITES_SET => self.favorites.is_some(),
+            _ => self.collections.iter().chain(&self.tags).any(|mark| mark.key == key),
+        };
+        keys.retain(|key| !key.starts_with(LIBRARY_SETS) || known(key));
     }
 }
 
@@ -66,14 +88,18 @@ impl LibraryFonts {
 fn mark_filters<'a>(marks: &'a [Mark], section: &'static str) -> impl Iterator<Item = FamilySet<'a>> {
     marks.iter().map(move |mark| {
         let name = if mark.name.is_empty() { tl!("Untitled").into() } else { Label::from(Arc::clone(&mark.name)) };
-        filter(&mark.key, name, &mark.families).section(section).series(mark.color)
+        filter(&mark.key, name, &mark.families, mark.empty).section(section).series(mark.color)
     })
 }
 
-/// The filter `key` of the Font Library dropdown over `families`.
-fn filter<'a>(key: &'a str, name: Label, families: &'a [String]) -> FamilySet<'a> {
+/// The filter `key` of the Font Library dropdown over `families`. Without one it can't be chosen, and the reason says
+/// whether the library holds no font in it (`empty`) or none that is installed.
+fn filter<'a>(key: &'a str, name: Label, families: &'a [String], empty: bool) -> FamilySet<'a> {
     let set = FamilySet::new(key, name, families).menu(tl!("Font Library"));
-    if families.is_empty() { set.enabled(false).hint(tl!("None of its fonts are installed")) } else { set }
+    if !families.is_empty() {
+        return set;
+    }
+    set.enabled(false).hint(if empty { tl!("It has no fonts") } else { tl!("None of its fonts are installed") })
 }
 
 /// The library as last read, and its reading.
@@ -118,9 +144,10 @@ pub(crate) fn library_of(favorites: Option<&[&str]>, collections: &[(&str, &[&st
             key: format!("library-{kind}:{at}"),
             name: Arc::from(*name),
             color,
+            empty: families.is_empty(),
             families: owned(families),
         };
         (0..=u8::MAX).cycle().zip(marks.iter().enumerate()).map(mark).collect()
     };
-    LibraryFonts { favorites: favorites.map(owned), collections: marks("collection", collections), tags: marks("tag", tags) }
+    LibraryFonts { favorites: favorites.map(owned), collections: marks("collection", collections), tags: marks("tag", tags), whole: true }
 }
