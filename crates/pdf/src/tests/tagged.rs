@@ -1,0 +1,671 @@
+//! Tagged PDF ([`PdfOptions::tagged`]): a structure tree with a paragraph per type object in
+//! reading order, and everything else an artifact.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use craft_geom::{Affine, Point, Rect, shapes};
+use serde_json::{Value, json};
+use vectorcraft_color::{Color, Paint};
+use vectorcraft_doc::text::{Bullet, ParaList};
+use vectorcraft_doc::{
+    Appearance, AppearanceItem, CharStyle, Document, FillLayer, InlineArt, Node, NodeId, NodeKind, OpacityMask, RubySpan, StrokeLayer, Symbol,
+    TextKind, TextObject, TextRun,
+};
+
+use crate::encrypt::{Lexer, Obj, Tok};
+use crate::forms::{Object, objects, resources};
+use crate::patch::Xref;
+use crate::*;
+
+fn style() -> CharStyle {
+    CharStyle { size: 12.0, fill: Paint::solid(Color::BLACK), ..Default::default() }
+}
+
+fn type_at(y: f64, text: &str) -> Node {
+    Node::new(NodeId(0), NodeKind::Text(Box::new(TextObject::point(Point::new(20.0, y), text, style()))))
+}
+
+fn rect(x: f64) -> Node {
+    let red = Color::Rgb { r: 1.0, g: 0.0, b: 0.0 };
+    Node::path(NodeId(0), shapes::rectangle(Rect::new(x, 10.0, x + 30.0, 40.0)), Appearance::basic(Paint::solid(red), Paint::None, 0.0))
+}
+
+/// A document holding `nodes`, bottom first.
+fn doc(nodes: Vec<Node>) -> Document {
+    let mut d = Document::new(400.0, 300.0);
+    for mut n in nodes {
+        n.id = d.alloc_id();
+        d.insert(d.default_layer(), usize::MAX, n).unwrap();
+    }
+    d
+}
+
+/// The tagged export of `d` with the settings `v`, content streams left readable.
+fn tagged(d: &Document, mut v: Value) -> Vec<u8> {
+    v["compression"] = json!({"compressText": false});
+    let settings: PdfSettings = serde_json::from_value(v).unwrap();
+    export(d, &PdfOptions { settings, tagged: true, created: Some(1_700_000_000), ..Default::default() }).unwrap()
+}
+
+/// A paragraph of the structure tree.
+#[derive(Debug)]
+struct Paragraph {
+    page: u32,
+    /// At least one of its kids is in a form XObject.
+    in_form: bool,
+    actual: Option<String>,
+    places: usize,
+    /// The combined content of its marked-content sequences.
+    content: String,
+}
+
+struct File<'a> {
+    pdf: &'a [u8],
+    objects: HashMap<u32, Object<'a>>,
+}
+
+impl<'a> File<'a> {
+    fn new(pdf: &'a [u8]) -> Self {
+        let objects = objects(pdf, &Xref::read(pdf).unwrap());
+        Self { pdf, objects }
+    }
+
+    fn catalog(&self) -> &Obj<'a> {
+        &self.objects.values().find(|o| o.dict.name(b"Type") == Some(b"Catalog")).unwrap().dict
+    }
+
+    fn refer(&self, o: &Obj<'_>, key: &[u8]) -> u32 {
+        let Some(Obj::Ref(n, _)) = o.get(key) else { panic!("no reference {}", String::from_utf8_lossy(key)) };
+        *n
+    }
+
+    fn content(&self, n: u32) -> String {
+        String::from_utf8_lossy(&self.objects[&n].data(self.pdf, u64::MAX).unwrap()).into_owned()
+    }
+
+    /// The paragraphs in reading order. Each one's content is in the stream it names, whose
+    /// parent tree entry leads back to it.
+    fn paragraphs(&self) -> Vec<Paragraph> {
+        let catalog = self.catalog();
+        assert!(catalog.get(b"MarkInfo").is_some());
+        let root = &self.objects[&self.refer(catalog, b"StructTreeRoot")].dict;
+        let document = self.refer(root, b"K");
+        assert_eq!(self.objects[&document].dict.name(b"S"), Some(&b"Document"[..]));
+        let Some(Obj::Array(nums)) = root.get(b"ParentTree").and_then(|t| t.get(b"Nums")) else { panic!("no parent tree") };
+        let Some(Obj::Array(kids)) = self.objects[&document].dict.get(b"K") else { panic!("no paragraphs") };
+        let paragraph = |kid: &Obj<'_>| {
+            let Obj::Ref(number, _) = kid else { panic!("{kid:?}") };
+            let p = &self.objects[number].dict;
+            assert_eq!((p.name(b"S"), self.refer(p, b"P")), (Some(&b"P"[..]), document));
+            let Some(Obj::Array(places)) = p.get(b"K") else { panic!("no content") };
+            assert!(!places.is_empty());
+            let page = self.refer(p, b"Pg");
+            assert_eq!(self.objects[&page].dict.name(b"Type"), Some(&b"Page"[..]));
+            let mut in_form = false;
+            let mut content = String::new();
+            for place in places {
+                assert_eq!(place.name(b"Type"), Some(&b"MCR"[..]));
+                assert_eq!(self.refer(place, b"Pg"), page);
+                let id = place.int(b"MCID").unwrap();
+                let (holder, stream) = if place.get(b"Stm").is_some() {
+                    in_form = true;
+                    let form = self.refer(place, b"Stm");
+                    assert_eq!(self.objects[&form].dict.name(b"Subtype"), Some(&b"Form"[..]));
+                    (form, form)
+                } else {
+                    (page, self.refer(&self.objects[&page].dict, b"Contents"))
+                };
+                let key = self.objects[&holder].dict.int(b"StructParents").unwrap();
+                let at = 2 * usize::try_from(key).unwrap();
+                let [Obj::Int { value, .. }, Obj::Array(parents)] = &nums[at..at + 2] else { panic!("{nums:?}") };
+                assert_eq!(*value, key, "the parent tree entry has the holder's key");
+                assert!(matches!(parents[usize::try_from(id).unwrap()], Obj::Ref(n, _) if n == *number));
+                let all = self.content(stream);
+                let start = format!("/P <</MCID {id}>> BDC\n");
+                content.push_str(all.split_once(&start).unwrap().1.split_once("\nEMC\n").unwrap().0);
+                content.push('\n');
+            }
+            let actual = p.get(b"ActualText").map(|t| {
+                let Obj::Str { bytes, .. } = t else { panic!("{t:?}") };
+                match bytes.strip_prefix(b"\xFE\xFF") {
+                    Some(units) => String::from_utf16(&units.chunks(2).map(|u| u16::from_be_bytes([u[0], u[1]])).collect::<Vec<_>>()).unwrap(),
+                    None => String::from_utf8(bytes.clone()).unwrap(),
+                }
+            });
+            Paragraph { page, in_form, actual, places: places.len(), content }
+        };
+        kids.iter().map(paragraph).collect()
+    }
+
+    /// Check what the pages draw: every painting operator is in a paragraph or an artifact, the
+    /// two don't nest, marked content ends in the stream it starts in and no mark is left.
+    fn check_content(&self) {
+        for page in self.objects.values().filter(|o| o.dict.name(b"Type") == Some(b"Page")) {
+            self.check_stream(page, self.refer(&page.dict, b"Contents"), false);
+        }
+        for o in self.objects.values().filter(|o| o.dict.name(b"Subtype") == Some(b"Form") || o.dict.int(b"PatternType") == Some(1)) {
+            let content = String::from_utf8_lossy(&o.data(self.pdf, u64::MAX).unwrap()).into_owned();
+            assert!(!content.contains("-32100") && !content.contains("-32099"), "{content}");
+        }
+    }
+
+    fn check_stream(&self, holder: &Object<'_>, stream: u32, inside: bool) {
+        let content = self.content(stream);
+        assert!(!content.contains("-32100") && !content.contains("-32099"), "{content}");
+        let mut lx = Lexer::at(content.as_bytes(), 0);
+        // Whether each open sequence is a paragraph or an artifact.
+        let (mut open, mut names, mut text) = (vec![], vec![], false);
+        while let Some((tok, ..)) = lx.next() {
+            let word = match tok {
+                Tok::Name(n) => {
+                    names.push(n);
+                    continue;
+                }
+                Tok::Word(w) if w[0].is_ascii_alphabetic() || matches!(w, b"'" | b"\"") => w,
+                _ => continue,
+            };
+            let tags = usize::from(inside) + open.iter().filter(|tag| **tag).count();
+            assert!(tags <= 1, "nested: {content}");
+            match word {
+                b"BT" | b"ET" => text = word == b"BT",
+                b"BDC" | b"BMC" => open.push(matches!(names.first(), Some(&b"P") | Some(&b"Artifact"))),
+                b"EMC" => assert!(open.pop().is_some(), "{content}"),
+                b"Do" => {
+                    let forms = resources(&self.objects, holder).and_then(|r| r.get(b"XObject")).unwrap();
+                    let Some(Obj::Ref(form, _)) = forms.get(names[0]) else { panic!("{content}") };
+                    if self.objects[form].dict.name(b"Subtype") == Some(b"Form") {
+                        self.check_stream(&self.objects[form], *form, tags == 1);
+                    } else {
+                        assert_eq!(tags, 1, "an untagged image: {content}");
+                    }
+                }
+                b"S" | b"s" | b"f" | b"f*" | b"B" | b"B*" | b"b" | b"b*" | b"sh" | b"Tj" | b"TJ" => assert_eq!(tags, 1, "untagged: {content}"),
+                _ => {}
+            }
+            names.clear();
+        }
+        assert!(open.is_empty() && !text, "{content}");
+    }
+}
+
+/// The paragraphs of `pdf`, its content checked.
+fn read(pdf: &[u8]) -> Vec<Paragraph> {
+    let file = File::new(pdf);
+    file.check_content();
+    file.paragraphs()
+}
+
+/// The type of an import of `pdf`.
+fn imported(pdf: &[u8]) -> Vec<String> {
+    let opts = ImportOptions { text_as: TextAs::Text, ..Default::default() };
+    let mut out = vec![];
+    import_with_report(pdf, &opts).unwrap().document.walk(|n| {
+        if let NodeKind::Text(t) = &n.kind {
+            out.push(t.plain_text());
+        }
+    });
+    out
+}
+
+#[test]
+fn a_file_is_tagged_only_when_asked() {
+    let d = doc(vec![type_at(60.0, "Hello")]);
+    let bytes = export(&d, &PdfOptions { created: Some(0), ..PdfOptions::uncompressed() }).unwrap();
+    let text = String::from_utf8_lossy(&bytes);
+    for tag in ["/StructTreeRoot", "/MarkInfo", "/StructParents", "/MCID", "/Artifact", "-32100", "-32099"] {
+        assert!(!text.contains(tag), "{tag}");
+    }
+}
+
+#[test]
+fn type_is_a_paragraph_in_stacking_order_and_the_rest_is_an_artifact() {
+    let d = doc(vec![type_at(200.0, "Lower"), rect(10.0), type_at(60.0, "Upper"), rect(50.0)]);
+    let pdf = tagged(&d, json!({}));
+    let paragraphs = read(&pdf);
+    assert_eq!(paragraphs.len(), 2);
+    for p in &paragraphs {
+        assert!(p.content.contains("TJ") && !p.in_form && p.actual.is_none(), "{p:?}");
+    }
+    let file = File::new(&pdf);
+    let contents = file.refer(&file.objects[&paragraphs[0].page].dict, b"Contents");
+    assert_eq!(file.content(contents).matches("/Artifact BMC").count(), 2, "one for each rectangle");
+    assert_eq!(imported(&pdf), ["Lower", "Upper"]);
+    let paragraphs = read(&tagged(&d, json!({"advanced": {"outlineText": true}})));
+    assert_eq!(paragraphs.iter().map(|p| p.actual.as_deref()).collect::<Vec<_>>(), [Some("Lower"), Some("Upper")]);
+}
+
+#[test]
+fn mixed_direction_text_has_actual_text() {
+    let db = vectorcraft_text::FontDb::global();
+    let Some(face) =
+        ["Arial", "Noto Sans Hebrew", "DejaVu Sans", "Liberation Sans"].into_iter().filter_map(|f| db.face(f, "Regular")).find(|f| f.covers('ש'))
+    else {
+        return;
+    };
+    let text = "Latin שלום end";
+    let t = TextObject::point(Point::new(20.0, 60.0), text, CharStyle { font_family: face.family.clone(), ..style() });
+    let pdf = tagged(&doc(vec![Node::new(NodeId(0), NodeKind::Text(Box::new(t)))]), json!({}));
+    let [p] = &read(&pdf)[..] else { panic!("one paragraph") };
+    assert!(p.content.contains("TJ"), "{p:?}");
+    assert_eq!(p.actual.as_deref(), Some(text));
+}
+
+#[test]
+fn mixed_direction_text_starting_before_a_path_has_actual_text() {
+    let db = vectorcraft_text::FontDb::global();
+    let Some(face) =
+        ["Arial", "Noto Sans Hebrew", "DejaVu Sans", "Liberation Sans"].into_iter().filter_map(|f| db.face(f, "Regular")).find(|f| f.covers('ש'))
+    else {
+        return;
+    };
+    let text = "Latin שלום end";
+    let mut t = TextObject::point(Point::ZERO, text, CharStyle { font_family: face.family.clone(), ..style() });
+    let mut line = kurbo::BezPath::new();
+    line.move_to((20.0, 150.0));
+    line.line_to((380.0, 150.0));
+    t.kind = TextKind::OnPath { path: craft_geom::PathData::from_bezpath(&line), start: 0.0, end: None };
+    let layout = vectorcraft_text::layout(db, &t);
+    let last = text.find('ם').unwrap();
+    let at = layout.glyphs.iter().position(|g| g.byte == last).unwrap();
+    let lead: f64 = layout.glyphs.iter().take(at + 1).map(|g| g.advance).sum();
+    t.kind = TextKind::OnPath { path: craft_geom::PathData::from_bezpath(&line), start: -lead / 360.0, end: None };
+    let layout = vectorcraft_text::layout(db, &t);
+    assert!(layout.glyphs.iter().any(|g| g.byte == last && g.off_path));
+    assert!(layout.glyphs.iter().any(|g| g.byte < last && !g.off_path));
+    assert!(layout.glyphs.iter().any(|g| g.byte > last && !g.off_path));
+    let pdf = tagged(&doc(vec![Node::new(NodeId(0), NodeKind::Text(Box::new(t)))]), json!({}));
+    let [p] = &read(&pdf)[..] else { panic!("one paragraph") };
+    assert!(p.content.contains("TJ"), "{p:?}");
+    assert_eq!(p.actual.as_deref(), Some("שלו end"));
+}
+
+/// The craft-fonts face of Noto Sans Arabic; `None` when it isn't in a build that may lack it.
+fn arabic() -> Option<String> {
+    let bundled = vectorcraft_text::CRAFT_FONTS.iter().any(|f| f.family == "Noto Sans Arabic" && f.style == "Regular");
+    let face = vectorcraft_text::FontDb::global().face("Noto Sans Arabic", "Regular").filter(|f| bundled && f.family == "Noto Sans Arabic");
+    if face.is_none() {
+        assert!(std::env::var("CRAFT_FONTS_REQUIRED").as_deref() != Ok("1"), "Noto Sans Arabic is required");
+    }
+    face.map(|f| f.family.clone())
+}
+
+#[test]
+fn a_mark_painted_apart_from_its_letter_is_read_once() {
+    let Some(family) = arabic() else {
+        eprintln!("SKIPPED: a mark painted apart from its letter needs Noto Sans Arabic");
+        return;
+    };
+    let st = CharStyle { font_family: family, size: 24.0, ..style() };
+    let mut t = TextObject::point(Point::new(60.0, 60.0), "\u{628}", st.clone());
+    t.runs.push(TextRun::new("\u{64E}", CharStyle { fill: Paint::solid(Color::Rgb { r: 1.0, g: 0.0, b: 0.0 }), ..st }));
+    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
+    assert!(layout.glyphs.windows(2).any(|g| g[0].byte == g[1].byte && g[0].run != g[1].run), "the letter and its mark share a cluster");
+    let paragraphs = read(&tagged(&doc(vec![Node::new(NodeId(0), NodeKind::Text(Box::new(t)))]), json!({})));
+    assert_eq!(paragraphs.iter().map(|p| p.actual.as_deref()).collect::<Vec<_>>(), [Some("\u{628}\u{64E}")]);
+}
+
+#[test]
+fn bent_text_on_a_path_has_actual_text() {
+    let db = vectorcraft_text::FontDb::global();
+    let Some(family) = arabic() else {
+        eprintln!("SKIPPED: bent text needs Noto Sans Arabic");
+        return;
+    };
+    let text = "AبB";
+    let mut t = TextObject::point(Point::ZERO, text, CharStyle { font_family: family, size: 24.0, ..style() });
+    let mut arc = kurbo::BezPath::new();
+    arc.move_to((40.0, 200.0));
+    arc.curve_to((100.0, 80.0), (260.0, 80.0), (320.0, 200.0));
+    t.kind = TextKind::OnPath { path: craft_geom::PathData::from_bezpath(&arc), start: 0.0, end: None };
+    let layout = vectorcraft_text::layout(db, &t);
+    assert!(layout.glyphs.iter().any(|g| !g.off_path && g.bend.is_some()));
+    assert!(layout.glyphs.iter().filter(|g| !g.off_path && g.len > 0).map(|g| g.byte).is_sorted());
+    let pdf = tagged(&doc(vec![Node::new(NodeId(0), NodeKind::Text(Box::new(t)))]), json!({}));
+    let [p] = &read(&pdf)[..] else { panic!("one paragraph") };
+    assert!(p.content.contains("TJ") && p.content.contains(" Do"), "{p:?}");
+    assert_eq!(p.actual.as_deref(), Some(text));
+}
+
+#[test]
+fn a_document_without_type_has_an_empty_tree() {
+    assert!(read(&tagged(&doc(vec![rect(10.0)]), json!({}))).is_empty());
+}
+
+#[test]
+fn type_in_groups_and_layers_is_tagged_in_its_form() {
+    let mut see_through = Node::group(NodeId(0), vec![Arc::new(rect(10.0)), Arc::new(type_at(60.0, "Group"))]);
+    see_through.opacity = 0.5;
+    let d = doc(vec![rect(60.0), see_through, type_at(100.0, "Plain")]);
+    for (settings, plain_in_form) in [(json!({}), false), (json!({"createLayers": true}), true)] {
+        let pdf = tagged(&d, settings.clone());
+        let places: Vec<bool> = read(&pdf).iter().map(|p| p.in_form).collect();
+        assert_eq!(places, [true, plain_in_form], "{settings}");
+        assert_eq!(imported(&pdf), ["Group", "Plain"], "{settings}");
+    }
+}
+
+#[test]
+fn a_cmyk_page_group_holds_its_tags() {
+    let mut half = type_at(60.0, "Half");
+    half.opacity = 0.5;
+    let mut d = doc(vec![rect(10.0), half]);
+    d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    assert_eq!(read(&tagged(&d, json!({}))).len(), 1);
+}
+
+#[test]
+fn a_filled_and_stroked_type_clip_has_one_paragraph() {
+    let mut clip = type_at(30.0, "Clip");
+    let NodeKind::Text(t) = &mut clip.kind else { panic!("type") };
+    t.runs[0].style.stroke = Paint::solid(Color::BLACK);
+    t.runs[0].style.stroke_width = 1.0;
+    let group = Node::new(NodeId(0), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(rect(10.0))], clip: true });
+    let paragraphs = read(&tagged(&doc(vec![group]), json!({"advanced": {"outlineText": true}})));
+    assert_eq!(paragraphs.iter().map(|p| p.actual.as_deref()).collect::<Vec<_>>(), [Some("Clip")]);
+    assert_eq!(paragraphs[0].places, 2);
+}
+
+#[test]
+fn a_type_clip_whose_passes_both_write_text_is_read_once() {
+    let mut clip = type_at(30.0, "Clip");
+    clip.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0).into();
+    let group = Node::new(NodeId(0), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(rect(10.0))], clip: true });
+    let paragraphs = read(&tagged(&doc(vec![group]), json!({})));
+    assert_eq!(paragraphs.iter().map(|p| p.actual.as_deref()).collect::<Vec<_>>(), [Some("Clip")]);
+}
+
+#[test]
+fn a_stroked_type_clip_with_an_empty_fill_has_one_paragraph() {
+    let mut clip = type_at(30.0, "  ");
+    let NodeKind::Text(t) = &mut clip.kind else { panic!("type") };
+    t.runs.push(TextRun::new("Clip", CharStyle { fill: Paint::None, stroke: Paint::solid(Color::BLACK), stroke_width: 1.0, ..style() }));
+    let group = Node::new(NodeId(0), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(rect(10.0))], clip: true });
+    let paragraphs = read(&tagged(&doc(vec![group]), json!({"advanced": {"outlineText": true}})));
+    assert_eq!(paragraphs.iter().map(|p| p.actual.as_deref()).collect::<Vec<_>>(), [Some("  Clip")]);
+    assert_eq!(paragraphs[0].places, 1);
+}
+
+#[test]
+fn type_in_knockout_masks_does_not_add_paragraphs() {
+    // Its opacity does not define its knockout shape, so the type below it is drawn through a mask.
+    let mut upper = type_at(60.0, "Upper");
+    upper.opacity = 0.5;
+    let mut group = Node::group(NodeId(0), vec![Arc::new(type_at(60.0, "Lower")), Arc::new(upper)]);
+    group.knockout = vectorcraft_doc::Knockout::On;
+    let pdf = tagged(&doc(vec![group]), json!({"advanced": {"outlineText": true}}));
+    assert!(String::from_utf8_lossy(&pdf).contains("/SMask"));
+    let paragraphs = read(&pdf);
+    assert_eq!(paragraphs.iter().map(|p| p.actual.as_deref()).collect::<Vec<_>>(), [Some("Lower"), Some("Upper")]);
+}
+
+#[test]
+fn type_in_masks_and_patterns_is_not_read() {
+    let mut masked = rect(10.0);
+    masked.extras_mut().mask = Some(Box::new(OpacityMask::new(type_at(30.0, "Mask"), true)));
+    let mut filled = rect(60.0);
+    filled.appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Words"));
+    let mut d = doc(vec![masked, filled, type_at(100.0, "Read")]);
+    d.patterns.push(vectorcraft_doc::PatternDef::new("Words", vec![Arc::new(rect(10.0)), Arc::new(type_at(30.0, "Tile"))]));
+    let pdf = tagged(&d, json!({}));
+    assert!(String::from_utf8_lossy(&pdf).matches("TJ").count() >= 3, "the mask, the tile and the page draw text");
+    let paragraphs = read(&pdf);
+    assert_eq!(paragraphs.len(), 1, "{paragraphs:?}");
+}
+
+#[test]
+fn type_in_large_pattern_tiles_is_an_artifact() {
+    let mut filled = rect(10.0);
+    filled.appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Words"));
+    let mut d = doc(vec![filled, type_at(100.0, "Read")]);
+    let mut pattern = vectorcraft_doc::PatternDef::new("Words", vec![Arc::new(type_at(30.0, "Tile"))]);
+    pattern.tile = Rect::new(0.0, 0.0, 2.0e9, 2.0e9);
+    d.patterns.push(pattern);
+    let pdf = tagged(&d, json!({}));
+    let file = File::new(&pdf);
+    assert!(!file.objects.values().any(|o| o.dict.int(b"PatternType") == Some(1)));
+    assert!(String::from_utf8_lossy(&pdf).matches("TJ").count() >= 2, "the tile and the page draw text");
+    let paragraphs = read(&pdf);
+    assert_eq!(paragraphs.len(), 1, "{paragraphs:?}");
+}
+
+#[test]
+fn type_in_brush_art_is_an_artifact() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+
+    let mut stroke = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    stroke.stroke_mut().unwrap().brush = Some("Words".into());
+    let line = Node::path(NodeId(0), shapes::line(Point::new(20.0, 60.0), Point::new(300.0, 60.0)), stroke);
+    let mut d = doc(vec![line, type_at(100.0, "Read")]);
+    let brush = Brush { name: "Words".into(), kind: BrushKind::Scatter(Scatter { art: type_at(30.0, "Stamp"), ..Default::default() }) };
+    vectorcraft_brush::store(&mut d, &[brush]);
+    let pdf = tagged(&d, json!({}));
+    assert!(String::from_utf8_lossy(&pdf).matches("TJ").count() >= 2, "the brush and the page draw text");
+    let paragraphs = read(&pdf);
+    assert_eq!(paragraphs.len(), 1, "{paragraphs:?}");
+}
+
+/// Type in the brush art or the large pattern tiles that paint a type object is written inside its
+/// paragraph, which spells out the type object's own characters.
+#[test]
+fn type_painted_with_art_that_holds_type_spells_only_itself_out() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+
+    let mut brushed = StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
+    brushed.brush = Some("Words".into());
+    let tiled = FillLayer::new(vectorcraft_doc::pattern::pattern_paint("Words"));
+    for item in [AppearanceItem::Stroke(brushed), AppearanceItem::Fill(tiled)] {
+        let mut host = type_at(100.0, "Read");
+        host.appearance.items.push(item.clone());
+        let mut d = doc(vec![host, type_at(200.0, "Plain")]);
+        let brush = Brush { name: "Words".into(), kind: BrushKind::Scatter(Scatter { art: type_at(30.0, "Stamp"), ..Default::default() }) };
+        vectorcraft_brush::store(&mut d, &[brush]);
+        let mut pattern = vectorcraft_doc::PatternDef::new("Words", vec![Arc::new(type_at(100.0, "Tile"))]);
+        pattern.tile = Rect::new(0.0, 0.0, 2.0e9, 2.0e9);
+        d.patterns.push(pattern);
+        let paragraphs = read(&tagged(&d, json!({})));
+        let [host, plain] = &paragraphs[..] else { panic!("two paragraphs: {paragraphs:?}") };
+        assert!(host.content.matches("TJ").count() >= 2, "{item:?}: the art and the characters are text: {host:?}");
+        assert_eq!((host.actual.as_deref(), plain.actual.as_deref()), (Some("Read"), None), "{item:?}");
+    }
+}
+
+#[test]
+fn type_placed_where_the_page_is_turned_and_moved_is_tagged() {
+    let mut d = Document::new(400.0, 300.0);
+    d.artboards[0].rect = Rect::new(-5000.0, 7000.0, -4600.0, 7300.0);
+    let mut turned = type_at(0.0, "Turned");
+    turned.transform(Affine::translate((-4900.0, 7100.0)) * Affine::rotate(0.7) * Affine::scale_non_uniform(0.1, 3.0), true);
+    turned.id = d.alloc_id();
+    d.insert(d.default_layer(), 0, turned).unwrap();
+    assert_eq!(read(&tagged(&d, json!({}))).len(), 1);
+}
+
+#[test]
+fn text_that_cannot_be_marked_is_reported_once() {
+    // This far from the origin, a scaled page's transform and its inverse are 8 units apart.
+    let x = 120_005_000.0;
+    let mut nodes = vec![type_at(60.0, "First"), type_at(120.0, "Second")];
+    for n in &mut nodes {
+        n.transform(Affine::translate((x, 0.0)), true);
+    }
+    let mut d = doc(nodes);
+    d.artboards[0].rect = Rect::new(x, 0.0, x + 20_000.0, 300.0);
+    let settings = PdfSettings { long_pages_in_points: false, ..Default::default() };
+    for tagged in [false, true] {
+        let report = export_with_report(&d, &PdfOptions { settings: settings.clone(), tagged, ..Default::default() }).unwrap();
+        assert_eq!(report.warnings.iter().filter(|w| w.contains("left out of the structure tree")).count(), usize::from(tagged));
+    }
+}
+
+#[test]
+fn glyphs_too_large_to_write_as_text_have_actual_text() {
+    let mut t = TextObject::point(Point::ZERO, "Large", CharStyle { size: 200_000.0, ..style() });
+    // Scale the large glyphs down to fit on the page.
+    t.xf = Affine::translate((20.0, 60.0)) * Affine::scale(0.0001);
+    let d = doc(vec![Node::new(NodeId(0), NodeKind::Text(Box::new(t)))]);
+    let pdf = tagged(&d, json!({}));
+    let [p] = &read(&pdf)[..] else { panic!("one paragraph") };
+    assert_eq!(p.actual.as_deref(), Some("Large"));
+    assert!(!p.content.contains("TJ"), "{p:?}");
+}
+
+#[test]
+fn printers_marks_are_artifacts() {
+    let pdf = tagged(&doc(vec![type_at(60.0, "Art")]), json!({"marks": {"trim": true, "pageInfo": true}}));
+    assert_eq!(read(&pdf).len(), 1);
+}
+
+#[test]
+fn type_without_characters_in_the_file_spells_them_out() {
+    let outlined = json!({"advanced": {"outlineText": true}});
+    let mut list = TextObject::point(Point::new(20.0, 60.0), "One\nTwo \u{4E2D}", style());
+    list.para.list = Some(ParaList::bulleted(Bullet::Dot));
+    let list = Node::new(NodeId(0), NodeKind::Text(Box::new(list)));
+    let paragraphs = read(&tagged(&doc(vec![list]), outlined));
+    assert_eq!(paragraphs.iter().map(|p| p.actual.as_deref()).collect::<Vec<_>>(), [Some("\u{2022} One\n\u{2022} Two \u{4E2D}")]);
+    assert!(!paragraphs[0].content.contains("TJ"));
+
+    // Ruby is drawn with its base text as outlines; the reading isn't part of the text.
+    let mut ruby = TextObject::point(Point::new(20.0, 60.0), "Base", style());
+    ruby.ruby = vec![RubySpan::new(0, 4, "reading")];
+    // Characters with a stroke alone are drawn as outlines too.
+    let mut stroked = TextObject::point(Point::new(20.0, 90.0), "Lines", style());
+    stroked.runs[0].style.fill = Paint::None;
+    stroked.runs[0].style.stroke = Paint::solid(Color::BLACK);
+    stroked.runs[0].style.stroke_width = 1.0;
+    let nodes = [ruby, stroked].map(|t| Node::new(NodeId(0), NodeKind::Text(Box::new(t))));
+    let paragraphs = read(&tagged(&doc(nodes.into()), json!({})));
+    assert_eq!(paragraphs.iter().map(|p| p.actual.as_deref()).collect::<Vec<_>>(), [Some("Base"), Some("Lines")]);
+}
+
+#[test]
+fn characters_with_neither_fill_nor_stroke_are_tagged_as_text() {
+    let mut unpainted = TextObject::point(Point::new(20.0, 60.0), "Scanned", style());
+    unpainted.runs[0].style.fill = Paint::None;
+    let pdf = tagged(&doc(vec![Node::new(NodeId(0), NodeKind::Text(Box::new(unpainted)))]), json!({}));
+    let [p] = &read(&pdf)[..] else { panic!("one paragraph") };
+    assert!(p.actual.is_none() && p.content.contains(" Do"), "{p:?}");
+    assert_eq!(imported(&pdf), ["Scanned"]);
+}
+
+#[test]
+fn color_glyphs_drawn_as_art_have_actual_text() {
+    use vectorcraft_text::test_fonts::{COLOUR_CHAR, colour_bitmap_family, colour_bitmap_font, colr_family, colr_font};
+
+    for (font, family) in [(colour_bitmap_font(true), colour_bitmap_family(true)), (colr_font(false), colr_family(false))] {
+        vectorcraft_text::FontDb::global().add_font(font.unwrap());
+        let text = format!("{COLOUR_CHAR} F");
+        for (fill, actual) in [
+            (Paint::solid(Color::BLACK), None),
+            (Paint::None, Some(text.as_str())),
+            (vectorcraft_doc::pattern::pattern_paint("Tile"), Some(text.as_str())),
+        ] {
+            let st = CharStyle { font_family: family.into(), fill, ..style() };
+            let t = TextObject::point(Point::new(20.0, 60.0), &text, st);
+            let mut d = doc(vec![Node::new(NodeId(0), NodeKind::Text(Box::new(t)))]);
+            d.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(rect(10.0))]));
+            let pdf = tagged(&d, json!({}));
+            let [p] = &read(&pdf)[..] else { panic!("one paragraph") };
+            assert_eq!(p.actual.as_deref(), actual, "{family}: {p:?}");
+        }
+    }
+}
+
+#[test]
+fn type_in_an_inline_graphic_belongs_to_the_text_around_it() {
+    let mut text = TextObject::point(Point::new(20.0, 60.0), "Before ", style());
+    text.runs.push(TextRun::inline(InlineArt::new("Art"), style()));
+    text.runs.push(TextRun::new(" after", style()));
+    let mut d = doc(vec![Node::new(NodeId(0), NodeKind::Text(Box::new(text))), type_at(120.0, "Next")]);
+    let mut inner = type_at(10.0, "Inner");
+    inner.id = d.alloc_id();
+    d.symbols.push(Symbol { dynamic: false, name: "Art".into(), art: Arc::new(inner) });
+    // The graphic is drawn after all the text around it: the paragraph gives the reading order.
+    for (outlined, next) in [(false, None), (true, Some("Next"))] {
+        let paragraphs = read(&tagged(&d, json!({"advanced": {"outlineText": outlined}})));
+        assert_eq!(paragraphs.iter().map(|p| p.actual.as_deref()).collect::<Vec<_>>(), [Some("Before Inner after"), next]);
+    }
+}
+
+#[test]
+fn each_page_has_its_own_paragraphs() {
+    let mut d = doc(vec![type_at(60.0, "First")]);
+    let mut second = d.artboards[0].clone();
+    second.id = 2;
+    second.rect = Rect::new(500.0, 0.0, 900.0, 300.0);
+    d.artboards.push(second);
+    let mut n = type_at(60.0, "Second");
+    n.transform(Affine::translate((500.0, 0.0)), true);
+    n.id = d.alloc_id();
+    d.insert(d.default_layer(), 0, n).unwrap();
+    let pdf = tagged(&d, json!({"advanced": {"outlineText": true}}));
+    let paragraphs = read(&pdf);
+    assert_eq!(paragraphs.iter().map(|p| p.actual.as_deref()).collect::<Vec<_>>(), [Some("First"), Some("Second")]);
+    let file = File::new(&pdf);
+    let pages = &file.objects[&file.refer(file.catalog(), b"Pages")].dict;
+    let Some(Obj::Array(kids)) = pages.get(b"Kids") else { panic!("no pages") };
+    assert_eq!(kids.len(), 2);
+    for (paragraph, kid) in paragraphs.iter().zip(kids) {
+        assert!(matches!(kid, Obj::Ref(n, _) if *n == paragraph.page));
+    }
+}
+
+#[test]
+fn threaded_frames_are_read_in_thread_order() {
+    let frame = |y: f64, text: &str| {
+        let mut t = TextObject::point(Point::ZERO, text, style());
+        t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(20.0, y, 200.0, y + 40.0)) };
+        t.xf = Affine::IDENTITY;
+        Node::new(NodeId(0), NodeKind::Text(Box::new(t)))
+    };
+    // The second frame of the story lies under the first one, with other type between them.
+    let mut d = doc(vec![frame(100.0, "Second"), type_at(200.0, "Between"), frame(20.0, "First")]);
+    let ids: Vec<NodeId> = d.layers[0].children().unwrap().iter().map(|n| n.id).collect();
+    d.text_threads = vec![vec![ids[2], ids[0]]];
+    let paragraphs = read(&tagged(&d, json!({"advanced": {"outlineText": true}})));
+    assert_eq!(paragraphs.iter().map(|p| p.actual.as_deref().unwrap()).collect::<Vec<_>>(), ["First", "Second", "Between"]);
+}
+
+#[test]
+fn standards_that_allow_tags_are_written_with_them_and_pdf13_is_refused() {
+    let d = doc(vec![rect(10.0), type_at(60.0, "Standard")]);
+    for standard in ["pdfA2b", "pdfX4"] {
+        assert_eq!(read(&tagged(&d, json!({"standard": standard, "compatibility": "1.6"}))).len(), 1, "{standard}");
+    }
+    for settings in [json!({"compatibility": "1.3"}), json!({"standard": "pdfX3", "compatibility": "1.3"})] {
+        let settings: PdfSettings = serde_json::from_value(settings).unwrap();
+        let e = export(&d, &PdfOptions { settings, tagged: true, created: Some(0), ..Default::default() }).unwrap_err();
+        assert!(matches!(&e, PdfError::BadSetting(why) if why.contains("PDF 1.4 or later")), "{e}");
+    }
+}
+
+/// Fast Web View rearranges the objects and a password encrypts the strings after the file is
+/// tagged: it still opens, with its text and its tree.
+#[test]
+fn a_tagged_file_can_be_linearized_and_encrypted() {
+    let d = doc(vec![rect(10.0), type_at(60.0, "Kept")]);
+    for password in [None, Some("secret")] {
+        let mut v = json!({"fastWebView": true, "advanced": {"outlineText": false}});
+        if let Some(p) = password {
+            v["security"] = json!({"openPassword": p});
+        }
+        let settings: PdfSettings = serde_json::from_value(v).unwrap();
+        let pdf = export(&d, &PdfOptions { settings, tagged: true, ..Default::default() }).unwrap();
+        assert!(String::from_utf8_lossy(&pdf).contains("/Linearized"));
+        let opts = ImportOptions { password: password.map(str::to_string), text_as: TextAs::Text, ..Default::default() };
+        let back = import_with_report(&pdf, &opts).unwrap().document;
+        let mut text = vec![];
+        back.walk(|n| {
+            if let NodeKind::Text(t) = &n.kind {
+                text.push(t.plain_text());
+            }
+        });
+        assert_eq!(text, ["Kept"], "password {password:?}");
+        let file = crate::pages::open(&pdf, password).unwrap();
+        let xref = file.xref();
+        let catalog = xref.get::<craft::pdf::syntax::object::Dict<'_>>(xref.root_id()).unwrap();
+        let root = catalog.get::<craft::pdf::syntax::object::Dict<'_>>(b"StructTreeRoot").expect("a structure tree");
+        assert!(root.get::<craft::pdf::syntax::object::Dict<'_>>(b"K").is_some());
+    }
+}

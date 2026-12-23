@@ -444,6 +444,19 @@ impl ColorOut {
         }
     }
 
+    /// The color a spot ink of color `c` has as its RGB alternate: `c` as a plain fill is written.
+    /// `None` when its alternate is CMYK: `c` isn't RGB, the document is CMYK (`cmyk_doc`), colors
+    /// are converted to a CMYK destination, or the file is PDF/X, which is made for a press.
+    pub(crate) fn rgb_alternate(&self, c: &Color, intent: Intent, cmyk_doc: bool) -> Option<[f32; 3]> {
+        if cmyk_doc || self.standard.is_pdfx() || !matches!(c, Color::Rgb { .. }) {
+            return None;
+        }
+        match self.color(c, intent, cmyk_doc, true) {
+            Color::Rgb { r, g, b } => Some([r, g, b]),
+            _ => None,
+        }
+    }
+
     /// How colour images' pixels are converted; `None` when they are written as they are.
     pub(crate) fn pixels(&self) -> Option<&Pixels> {
         self.pixels

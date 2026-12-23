@@ -2663,7 +2663,9 @@ pub(crate) fn svg_names_hidden_image(d: &Document, base: LinkBase, link: bool, h
     names_hidden_image(&svg_written_art(d, hidden, tiny).to_document(), base, link)
 }
 
-/// The art and resources an SVG writes, from a document with its placed files already mounted.
+/// The art and resources an SVG writes, from a document with its placed files already mounted. A
+/// symbol's art is written whatever the visibility of its root
+/// ([`vectorcraft_doc::symbol_overrides::root_shown`]).
 pub(crate) fn svg_written_art(d: &Document, hidden: bool, tiny: bool) -> super::clipboard::Clipboard {
     let art = d.layers.iter().filter_map(|l| svg_written(d, l, hidden, tiny)).collect();
     let mut out = super::clipboard::Clipboard::gather(d, art);
@@ -2672,7 +2674,7 @@ pub(crate) fn svg_written_art(d: &Document, hidden: bool, tiny: bool) -> super::
         std::sync::Arc::new(svg_written(d, n, hidden, tiny).unwrap_or_else(empty))
     };
     for s in &mut out.symbols {
-        s.art = written(&s.art);
+        s.art = written(&vectorcraft_doc::symbol_overrides::root_shown(&s.art));
     }
     for g in &mut out.graph_designs {
         g.art = written(&g.art);
@@ -2680,7 +2682,13 @@ pub(crate) fn svg_written_art(d: &Document, hidden: bool, tiny: bool) -> super::
     for p in &mut out.patterns {
         p.art = p.art.iter().filter_map(|n| svg_written(d, n, hidden, tiny)).map(std::sync::Arc::new).collect();
     }
-    out
+    // Followed again in the written art: the SVG leaves out a definition that only left out objects
+    // use.
+    let mut src = d.clone();
+    src.symbols = out.symbols;
+    src.graph_designs = out.graph_designs;
+    src.patterns = out.patterns;
+    super::clipboard::Clipboard::gather(&src, out.nodes)
 }
 
 /// `n` (an object of `d`) as the SVG writer writes it, or `None` when it writes none of it: a
@@ -3983,8 +3991,8 @@ fn status_rank(status: &str) -> usize {
 /// holds them) or overlap an object that is, as Show DCS Transparency Interactions marks them.
 fn dcs_transparency(d: &Document) -> BTreeSet<NodeId> {
     /// Each visible DCS image's id, bounds and whether it is transparent, and the bounds of each
-    /// other visible object with its own transparency; bounds are cut to `clip`, the bounds of the
-    /// clipping paths of the clip groups and layers holding the object.
+    /// other visible object with its own transparency; bounds are cut to `clip`, the box that the
+    /// clipping paths of the clip groups and layers holding the object clip to ([`Node::clip_box`]).
     fn walk(d: &Document, n: &Node, held: bool, clip: Option<Rect>, images: &mut Vec<(NodeId, Rect, bool)>, see_through: &mut Vec<Rect>) {
         if !n.visible {
             return;
@@ -4010,13 +4018,13 @@ fn dcs_transparency(d: &Document) -> BTreeSet<NodeId> {
             _ => {}
         }
         let Some(children) = n.children() else { return };
-        // A clip group's or clipping layer's first child clips the others.
-        let clip = match &n.kind {
-            NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. } => match children.first().and_then(|c| c.geometric_bounds()) {
-                Some(c) => Some(clip.map_or(c, |o| o.intersect(c))),
-                None => clip,
-            },
-            _ => clip,
+        // A clip group's or clipping layer's first child clips the others, and hides them all when
+        // nothing in it clips.
+        let clip = if n.clips() {
+            let Some(c) = children.first().and_then(|c| c.clip_box(None)) else { return };
+            Some(clip.map_or(c, |o| o.intersect(c)))
+        } else {
+            clip
         };
         for c in children {
             walk(d, c, held || own, clip, images, see_through);
