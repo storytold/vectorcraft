@@ -10894,7 +10894,8 @@ as in `colors`.
 `library.addToSwatches {library?, item}` adds theme `item` to the document's swatches as a new color group, in one undo
 step: Add to Swatches in the theme's context menu in the Libraries panel, or a double click on it, runs it. It returns
 `{group, swatches, inks}`. A name the document's swatches and color groups have gets a number, and the colors keep their
-models in a CMYK document too. A spot color comes in as the spot swatch of its ink. When the document has that ink in the
+models in a CMYK document too. A process color, a global one included, comes in as a process swatch that is not global. A
+spot color comes in as the spot swatch of its ink. When the document has that ink in the
 same color (under its name, or under a numbered copy of it when something else has the name), the group gets a swatch
 linked to it at 100% (`Ink 100%`, or the swatch's own name in the theme), so the document keeps one swatch for the ink.
 A tint links to the ink's swatch, which is added outside the group and listed in `inks` when neither the document

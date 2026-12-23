@@ -1,4 +1,5 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 
 use egui::{Key, Modifiers, Pos2, pos2};
 use serde_json::json;
@@ -940,9 +941,15 @@ fn a_color_theme_thumbnail_shows_its_colors_in_order() {
         let [r, g, b, _] = c.to_rgba8(1.0);
         Color32::from_rgb(r, g, b)
     });
+    let thumbnail = Rc::new(Cell::new(Rect::NOTHING));
+    let given = thumbnail.clone();
     let mut fixture = Fixture::new(move |ui| {
-        let colors = colors.clone();
-        Picture::painter("", ThumbAspect::new(1, 1), move |cx, rect| Look::Theme(&colors).paint(cx, rect)).show(ui);
+        let (colors, given) = (colors.clone(), given.clone());
+        let paint = move |cx: &ContentPainterCx, rect: Rect| {
+            given.set(rect);
+            Look::Theme(&colors).paint(cx, rect);
+        };
+        Picture::painter("", ThumbAspect::new(1, 1), paint).show(ui);
     });
     fixture.frame(vec![]);
     let mut found = Vec::new();
@@ -952,6 +959,9 @@ fn a_color_theme_thumbnail_shows_its_colors_in_order() {
     for (a, b) in found.iter().zip(&found[1..]) {
         assert!((a.1.right() - b.1.left()).abs() < 0.01 && (a.1.width() - b.1.width()).abs() < 0.01, "{found:?}");
     }
+    let (filled, thumbnail) = (found[0].1.union(found[1].1).union(found[2].1), thumbnail.get());
+    assert!(thumbnail.is_positive(), "{thumbnail:?}");
+    assert!((filled.min - thumbnail.min).length() < 0.01 && (filled.max - thumbnail.max).length() < 0.01, "{filled:?} in {thumbnail:?}");
 }
 
 /// The middle of the box around `vertices`.

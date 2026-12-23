@@ -817,7 +817,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add to Swatches",
             [],
             None,
-            "{library?, item: a color theme's name, recorded?: the theme as it was when added (recorded in the journal so a replay matches)} add a library color theme to the document's swatches as a new color group named after it, holding its 1 to 5 colors in order, each in its own color model (in a CMYK document too): a name the document's swatches and color groups have gets a number; a process color comes in as a process swatch; a spot color as the spot swatch of its ink, or as a tint of the document's spot swatch when the document has the ink in that color (100% for the full ink, named \"Ink 100%\" unless the theme's swatch has a name of its own); a tint of an ink as a tint swatch, the ink's own swatch added ungrouped when neither the document nor the theme holds it; one undo step → {group: its name, swatches: [the group's swatch names], inks: [names of the spot swatches added ungrouped]}",
+            "{library?, item: a color theme's name, recorded?: the theme as it was when added (recorded in the journal so a replay matches)} add a library color theme to the document's swatches as a new color group named after it, holding its 1 to 5 colors in order, each in its own color model (in a CMYK document too): a name the document's swatches and color groups have gets a number; a process color, a global one included, comes in as a process swatch that is not global; a spot color as the spot swatch of its ink, or as a tint of the document's spot swatch when the document has the ink in that color (100% for the full ink, named \"Ink 100%\" unless the theme's swatch has a name of its own); a tint of an ink as a tint swatch, the ink's own swatch added ungrouped when neither the document nor the theme holds it; one undo step → {group: its name, swatches: [the group's swatch names], inks: [names of the spot swatches added ungrouped]}",
             has_doc,
             add_to_swatches
         ),
@@ -1674,11 +1674,11 @@ fn add_to_swatches(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         spots.sort_by_key(|(numbered, ..)| *numbered);
-        for (_, ink, c) in spots {
+        for (numbered, ink, c) in spots {
             if inks.iter().any(|(n, color, ..)| *n == ink && *color == c.color) {
                 continue;
             }
-            if let Some(have) = ink_in(d, ink, c.color, &theme) {
+            if let Some(have) = ink_in(d, ink, c.color, numbered, &theme) {
                 inks.push((ink, c.color, have, None));
                 continue;
             }
@@ -1732,21 +1732,21 @@ fn spot_swatch(name: String, color: Color) -> Swatch {
 }
 
 /// The name of the document's swatch of ink `ink` of `theme` with full-strength color `color`: the
-/// spot swatch of that name, else, when something else in the document has the name, a numbered copy
-/// of it ("Ink 2") that is not another ink of the theme. Registration is in every document.
-fn ink_in(d: &vectorcraft_doc::Document, ink: &str, color: Color, theme: &LibraryTheme) -> Option<String> {
+/// spot swatch of that name, else, when the ink is `numbered` because the document or another color
+/// of the theme has the name, a numbered copy of it ("Ink 2") that is not another ink of the theme.
+/// Registration is in every document.
+fn ink_in(d: &vectorcraft_doc::Document, ink: &str, color: Color, numbered: bool, theme: &LibraryTheme) -> Option<String> {
     let same = |w: &&Swatch| w.spot && w.tint_of().is_none() && w.paint.color() == Some(color);
-    let there = d.swatch(ink);
-    if ink == REGISTRATION || there.as_ref().is_some_and(same) {
+    if ink == REGISTRATION || d.swatch(ink).as_ref().is_some_and(same) {
         return Some(ink.to_string());
     }
-    if there.is_none() && !d.swatch_groups.iter().any(|g| g.name == ink) {
+    if !numbered {
         return None;
     }
-    let numbered =
+    let copy =
         |name: &str| name.strip_prefix(ink).and_then(|n| n.strip_prefix(' ')).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
     let other = |name: &str| theme.colors.iter().any(|c| c.spot.as_deref() == Some(name));
-    d.swatches_iter().filter(|w| numbered(&w.name) && !other(&w.name)).find(same).map(|w| w.name.clone())
+    d.swatches_iter().filter(|w| copy(&w.name) && !other(&w.name)).find(same).map(|w| w.name.clone())
 }
 
 /// Unlink a library character style's `fill` and `stroke` colors (solid, and each gradient stop)

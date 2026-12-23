@@ -1357,12 +1357,12 @@ fn a_library_of_one_repeated_name_imports_numbered() {
 const KISS_CUT: vectorcraft_color::Color = vectorcraft_color::Color::Cmyk { c: 0.0, m: 1.0, y: 0.0, k: 0.0 };
 
 /// A session with library `Inks` holding the color theme `Job` of a document's color group: the spot
-/// swatch `Kiss-cut`, the RGB swatch `Sky` and `Kiss-cut 40%`, a tint of the spot swatch.
+/// swatch `Kiss-cut`, the global RGB swatch `Sky` and `Kiss-cut 40%`, a tint of the spot swatch.
 fn job_theme() -> Session {
     let mut s = session();
     run(&mut s, "library.create", json!({"name": "Inks"}));
     run(&mut s, "swatch.new", json!({"name": "Kiss-cut", "color": KISS_CUT, "spot": true}));
-    run(&mut s, "swatch.new", json!({"name": "Sky", "color": "#3366cc"}));
+    run(&mut s, "swatch.new", json!({"name": "Sky", "color": "#3366cc", "global": true}));
     let group = json!({"name": "Job", "swatches": ["Kiss-cut", "Sky"], "colors": [{"swatch": "Kiss-cut", "tint": 40}]});
     assert_eq!(run(&mut s, "swatch.newGroup", group)["swatches"], json!(["Kiss-cut", "Sky", "Kiss-cut 40%"]));
     let r = run(&mut s, "library.add", json!({"kind": "colorTheme", "colorGroup": "Job"}));
@@ -1410,7 +1410,8 @@ fn a_color_group_is_kept_as_a_color_theme_and_added_to_another_document() {
     assert_eq!(g.swatches.len(), 3);
     assert_eq!((g.swatches[0].spot, g.swatches[0].global, g.swatches[0].paint.color()), (true, true, Some(KISS_CUT)));
     let sky = vectorcraft_color::Color::from_hex("#3366cc").unwrap();
-    assert_eq!((g.swatches[1].spot, g.swatches[1].paint.color()), (false, Some(sky)), "an RGB color stays RGB");
+    let w = &g.swatches[1];
+    assert_eq!((w.spot, w.global, w.paint.color()), (false, false, Some(sky)), "an RGB color stays RGB, as a process swatch");
     let (base, tint) = g.swatches[2].tint_of().unwrap();
     assert!(base == "Kiss-cut" && (tint - 0.4).abs() < 1e-4, "{base} {tint}");
     assert_eq!(spot_swatches(&s), ["Kiss-cut"]);
@@ -1467,6 +1468,7 @@ fn a_color_theme_keeps_its_inks_apart() {
         {"name": "Tints", "colors": [ink("A", "Varnish 2", 0.4), ink("B", "Varnish", 0.4)]},
         {"name": "Swap", "colors": [ink("B", "Varnish", 0.4), ink("A", "Varnish 2", 0.4)]},
         {"name": "Twice", "colors": [ink("A", "Varnish", 0.4), other, ink("C", "Varnish 2", 0.4)]},
+        {"name": "Coated", "colors": [ink("Varnish", "Varnish", 1.0), other]},
         {"name": "Lines", "colors": [ink("Cut line", "Varnish", 1.0), ink("Varnish", "Varnish", 1.0)]}
     ]});
     run(&mut s, "library.import", json!({"data": data.to_string()}));
@@ -1492,6 +1494,15 @@ fn a_color_theme_keeps_its_inks_apart() {
     let r = run(&mut s, "library.addToSwatches", json!({"item": "Twice"}));
     assert_eq!(r, json!({"group": "Twice", "swatches": ["A", "B", "C"], "inks": ["Varnish", "Varnish 2", "Varnish 3"]}));
     assert_eq!((base(&s, "Twice", 1).as_deref(), base(&s, "Twice", 2).as_deref()), (Some("Varnish 3"), Some("Varnish 2")));
+    // Its numbered ink is found again when the group with the other one is gone.
+    run(&mut s, "file.new", json!({"width": 100, "height": 100}));
+    let r = run(&mut s, "library.addToSwatches", json!({"item": "Coated"}));
+    assert_eq!(r, json!({"group": "Coated", "swatches": ["Varnish", "B"], "inks": ["Varnish 2"]}));
+    run(&mut s, "swatch.delete", json!({"name": "Coated"}));
+    assert_eq!(spot_swatches(&s), ["Varnish 2"]);
+    let r = run(&mut s, "library.addToSwatches", json!({"item": "Coated"}));
+    assert_eq!(r, json!({"group": "Coated", "swatches": ["Varnish", "B"], "inks": []}));
+    assert_eq!(base(&s, "Coated", 1).as_deref(), Some("Varnish 2"));
     // The ink's swatch is the color named after it.
     run(&mut s, "file.new", json!({"width": 100, "height": 100}));
     let r = run(&mut s, "library.addToSwatches", json!({"item": "Lines"}));
