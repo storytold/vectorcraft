@@ -2557,7 +2557,7 @@ identify it, and a style that isn't installed whose name says more than a weight
 `embedFonts: true` leaves these warnings out, also for a font whose licence forbids embedding, which gets the licence
 warning. Import reads these names back to the face's family and style. When the face isn't installed, the
 `data-vc-face` attribute that export writes next to the names gives them while the list's first name, weight and slant
-are the ones written. `variableData: true` (SVG Options ›
+are the ones written and the family is still one of the list's first three names. `variableData: true` (SVG Options ›
 Include Variable Data) writes the document's text variables and data sets as a `variableSets` element in the layout
 `variable.loadLibrary` reads, so the SVG works as a data merge
 template ([help](https://helpx.adobe.com/illustrator/desktop/automate-visualize-data/automate-actions/merge-data.html)).

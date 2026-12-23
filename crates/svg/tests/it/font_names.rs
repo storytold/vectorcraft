@@ -231,7 +231,9 @@ fn what_export_says_of_a_face_goes_with_its_list() {
         );
         assert_eq!(read_back(&svg), [(family.to_string(), style.to_string())], "{list}");
     }
+    let too_long = format!(", 400 normal{}", " ".repeat(4096));
     for (declared, recorded, family, style) in [
+        ("", too_long.as_str(), "Edited Names", "Regular"),
         (r#"font-weight="bold" font-style="italic""#, ", 700 italic", "Edited Sans", "Skinny Cut"),
         (r#"style="font-weight:700; font-style:italic""#, ", 700 italic", "Edited Sans", "Skinny Cut"),
         (r#"font-weight="400" font-style="italic""#, ", 700 italic", "Edited Names", "Italic"),

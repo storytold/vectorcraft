@@ -110,8 +110,15 @@ struct ExportedFace {
     italic: bool,
 }
 
-/// Reads a [`FACE`] attribute with three nonempty strings, a valid weight and a slant.
+/// Longest [`FACE`] attribute read, in bytes: every element that inherits its list reads it again.
+const MAX_FACE_LEN: usize = 4096;
+
+/// Reads a [`FACE`] attribute with three nonempty strings, a valid weight and a slant. `None` for
+/// one longer than [`MAX_FACE_LEN`].
 fn exported_face(v: &str) -> Option<ExportedFace> {
+    if v.len() > MAX_FACE_LEN {
+        return None;
+    }
     let (first, rest) = quoted_family(v.trim_start())?;
     let (family, rest) = quoted_family(rest.trim_start().strip_prefix(',')?.trim_start())?;
     let (style, rest) = quoted_family(rest.trim_start().strip_prefix(',')?.trim_start())?;
