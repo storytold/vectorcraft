@@ -215,6 +215,7 @@ impl Renderer {
             hairline: 1.0,
             stacks: None,
             stacked: None,
+            piece_clip: None,
             stacked_page: 0,
             bilevel: HashMap::new(),
             stack_work: 0,

@@ -135,6 +135,11 @@ fn flat_layer_path(n: &Node) -> bool {
         })
 }
 
+/// Whether image `n` draws its pixels and nothing else: it has no paint or effects of its own.
+fn only_pixels(n: &Node) -> bool {
+    n.appearance.items.is_empty() && n.appearance.effects.is_empty()
+}
+
 impl Renderer {
     /// Cached cull bounds of a node (containers union their cached children), symbol instances
     /// measured by their art box from `symbols`.
@@ -723,12 +728,18 @@ impl Renderer {
         let Some((r, sub)) = group::area(ctx, f, bounds) else { return true };
         let Some(mask) = self.object_mask_values(&sub, m, r.w, r.h) else { return true };
         let blends = self.object_composite(f, a).1 != vectorcraft_color::BlendMode::Normal || (!a.isolate && self.blends_through(a));
+        // A piece of a mesh-warped image that isn't painted straight into its mask's shape, as those
+        // at the image's edge aren't: only the pixels under the shape show.
+        let piece = matches!(a.kind, NodeKind::Image(_)) && a.extras().warp_piece && only_pixels(a) && white_shape_mask(m);
+        let clip = if piece { self.clip_of(&m.art) } else { None };
         self.group(ctx, f, Composite { mask: Some(group::Mask::Scale(mask)), blends, bounds, ..Default::default() }, &mut |r, c, fr| {
+            r.piece_clip = clip.as_ref().map(|region| region.0.clone());
             if force {
                 r.draw_node(c, fr, a, true);
             } else {
                 r.draw_arc_body(c, fr, a);
             }
+            r.piece_clip = None;
         });
         true
     }
@@ -1110,11 +1121,17 @@ impl Renderer {
                     let blends = self.blends_through(n);
                     let bounds = if blends { Some(region.0.bounding_box()) } else { None };
                     let comp = Composite { clip: Some((&region.0, region.1)), blends, bounds, ..Default::default() };
+                    // A piece at the edge of a mesh-warped image reaches past the image's frame, so it
+                    // is no [`plain_image`]. Only the pixels under its clip are taken, when nothing
+                    // but the image itself draws in it.
+                    let piece = rest.len() == 1 && n.warp_piece_image().is_some_and(|image| image.has_default_transparency() && only_pixels(image));
                     self.group(ctx, f, comp, &mut |r, c, fr| {
                         if let Some(fill) = &fill {
                             r.draw_clip_part(c, fr, fill, &mut shared);
                         }
-                        r.draw_children(c, fr, rest, knockout)
+                        r.piece_clip = piece.then(|| region.0.clone());
+                        r.draw_children(c, fr, rest, knockout);
+                        r.piece_clip = None;
                     });
                     if let Some(stroke) = &stroke {
                         self.draw_clip_part(ctx, f, stroke, &mut shared);
