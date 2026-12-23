@@ -107,13 +107,13 @@ fn draws(n: &Node, knockout: Option<bool>) -> bool {
 
 /// The `knockout` of [`draws`] for the member of `n` at an index. It is `None` where a member at 0%
 /// opacity or without paint still gives shape or paint: in a clipping path, a compound path, a live
-/// object, a compound shape, and a group with effects.
+/// object, a compound shape, and a group with effects or with a fill or stroke of its own.
 fn member_knockout(n: &Node, knockout: Option<bool>) -> impl Fn(usize) -> Option<bool> + use<> {
     let effects = |fx: &[Effect]| fx.iter().any(|e| e.visible);
     let plain = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. })
         && !n.is_compound_shape()
         && !effects(&n.appearance.effects)
-        && !n.appearance.items.iter().any(|i| effects(i.effects()));
+        && !n.appearance.items.iter().any(|i| crate::paints(i) || effects(i.effects()));
     let (clips, inside) = (n.clips(), knockout.filter(|_| plain).map(|k| n.knocks_out(k)));
     move |i| inside.filter(|_| !(clips && i == 0))
 }
