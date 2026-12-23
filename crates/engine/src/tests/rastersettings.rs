@@ -942,6 +942,30 @@ fn rasterize_to_grayscale_or_bitmap_makes_a_grayscale_image() {
     }
 }
 
+/// An instance in a group is checked for spot inks through its symbol's art, whatever the
+/// visibility of the art's root: art that blends each ink alike keeps its ink, and art in it that
+/// blends in Screen makes one process image.
+#[test]
+fn symbol_art_whose_root_is_hidden_is_checked_ink_by_ink() {
+    use vectorcraft_color::BlendMode;
+    let images = |visible: bool, mode: BlendMode| {
+        let (s, r) = inked("rgb", 100);
+        let mut d = (*s.doc().unwrap().doc).clone();
+        let mut art = d.node(r).unwrap().clone();
+        (art.visible, art.blend) = (visible, mode);
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Inked".into(), art: Arc::new(art) });
+        let xf = craft_geom::Affine::IDENTITY;
+        let inst = vectorcraft_doc::Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Inked".into(), xf });
+        let mut group = vectorcraft_doc::Node::group(d.alloc_id(), vec![Arc::new(inst)]);
+        group.appearance.effects.push(vectorcraft_doc::Effect { id: "stylize.feather".into(), params: json!({"radius": 2}), visible: true });
+        crate::cmd::rasterfx::raster_images(&d, &group, false, true)
+    };
+    assert_eq!(images(false, BlendMode::Screen), 1, "one process image");
+    assert_eq!(images(false, BlendMode::Screen), images(true, BlendMode::Screen));
+    assert!(images(false, BlendMode::Normal) > 1, "an image for the ink");
+    assert_eq!(images(false, BlendMode::Normal), images(true, BlendMode::Normal));
+}
+
 #[test]
 fn blending_that_changes_white_uses_a_process_image_without_changing_the_art() {
     use vectorcraft_color::BlendMode;

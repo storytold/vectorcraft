@@ -150,6 +150,8 @@ impl Writer {
         if let Some(clip) = &window {
             s.push_clip_path(clip, &krilla::paint::FillRule::NonZero);
         }
+        ex.page_unit = sheet.unit;
+        ex.page_height = h;
         let r = sheet.area;
         // Page Isolated Blending / Page Knockout Group: the page content is one group (the PDF
         // writer has no page group attributes; a flat PDF 1.3 file has none). In CMYK, transparency
@@ -158,11 +160,12 @@ impl Writer {
         // readers (CoreGraphics) drop most of a page in a non-isolated group (#2156).
         let doc = ex.doc;
         let page_group = fits && !self.pdf13 && (doc.page_isolate || doc.page_knockout);
-        let cmyk_page_group = fits && !self.pdf13 && self.cmyk && !page_group && ex.shows_transparency();
         // Each copy draws within an equal share of the symbol objects the export has left
         // ([`vectorcraft_doc::MAX_SYMBOL_NODES`]), so every copy leaves out the same instances.
         let limit = ex.symbol_limit;
         let share = limit.saturating_sub(ex.symbol_nodes) / moves.len() as u64;
+        let cmyk_page_group = fits && !self.pdf13 && self.cmyk && !page_group && ex.shows_transparency(r, share);
+        let isolated = page_group || (cmyk_page_group && !ex.blends_with_paper(r, share));
         for m in moves {
             ex.symbol_limit = ex.symbol_nodes.saturating_add(share);
             let place = place_at(*m);
@@ -174,7 +177,7 @@ impl Writer {
             if let Some(clip) = &clip {
                 s.push_clip_path(clip, &krilla::paint::FillRule::NonZero);
             }
-            if page_group || (cmyk_page_group && !ex.blends_with_paper()) {
+            if isolated {
                 s.push_isolated();
             } else if cmyk_page_group {
                 let all = constant_mask(&mut s, r, 1.0);
@@ -205,6 +208,8 @@ impl Writer {
             // information is drawn as glyph shapes, like the other marks, not as text.
             let convert = std::mem::replace(&mut ex.convert, false);
             let outline = std::mem::replace(&mut ex.outline_text, true);
+            // Nor is it in the structure tree: printer's marks are artifacts.
+            let tagging = std::mem::take(&mut ex.tagging);
             for m in moves {
                 let moved = *m != Vec2::ZERO;
                 if moved {
@@ -215,7 +220,7 @@ impl Writer {
                     s.pop();
                 }
             }
-            (ex.knockout, ex.convert, ex.outline_text) = (knockout, convert, outline);
+            (ex.knockout, ex.convert, ex.outline_text, ex.tagging) = (knockout, convert, outline, tagging);
         }
         if window.is_some() {
             s.pop();
