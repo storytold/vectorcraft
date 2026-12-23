@@ -214,11 +214,17 @@ fn solid(p: &Paint) -> Option<Option<Color>> {
     }
 }
 
-/// Can the text document hold type `t` of object `n` as it is: point type that isn't mirrored, or
-/// area type or type on a path that is only moved ([`shape`]); characters other than inline graphics
-/// and ruby; solid fills and strokes; no fills, strokes, effects or opacity mask of the object's
-/// own; some text. Area type with wrap shapes only when `wrap_held` ([`wraps_held`]).
+/// Can the text document hold type `t` of object `n` as it is: type it holds ([`holds_type`]) with
+/// no fills, strokes, effects or opacity mask of the object's own?
 pub(in crate::ai_editing) fn holds(n: &Node, t: &TextObject, wrap_held: bool) -> bool {
+    plain(n) && holds_type(t, wrap_held)
+}
+
+/// Can the text document hold type `t`, whatever the appearance of its object: point type that isn't
+/// mirrored, or area type or type on a path that is only moved ([`shape`]); characters other than
+/// inline graphics and ruby; solid fills and strokes; some text? Area type with wrap shapes only when
+/// `wrap_held` ([`wraps_held`]).
+pub(in crate::ai_editing) fn holds_type(t: &TextObject, wrap_held: bool) -> bool {
     let xf = t.xf.as_coeffs();
     let shape_ok = match &t.kind {
         TextKind::Point => xf.iter().all(|v| v.is_finite()) && t.xf.determinant() > 1e-12,
@@ -237,7 +243,6 @@ pub(in crate::ai_editing) fn holds(n: &Node, t: &TextObject, wrap_held: bool) ->
         && !t.stacks_warichu()
         && t.runs.iter().any(|r| r.text.chars().any(|c| !c.is_whitespace()))
         && runs_held(t)
-        && plain(n)
         && within_reader(t, story_scale(t))
 }
 

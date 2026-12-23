@@ -201,9 +201,12 @@ private editing data. VectorCraft:
   group's effects change its members' outlines, a member's strokes are plain lines, and its fills are not pattern
   fills written as tiles or gradients that fit their object. The look holds the object's vector art, without the shadow, glow or feather.
   This holds for objects on the layers and in opacity masks' art, the masks' art in a symbol's art and in a pattern's tile
-  included; a symbol's or a pattern's other objects are written as described next. Other objects with
+  included; a symbol's or a pattern's other objects are written as described next. Type on the layers with fills, strokes
+  or live effects of its own, above or below its characters, is written the same way and stays type: its outlines are the drawn look, and its text
+  object names the style, which holds solid fills and strokes with their opacity, blending mode and effects, and the effects
+  above and Transform, Free Distort, Pucker & Bloat, Twist, Zig Zag and Gaussian Blur. Other objects with
   live effects are written as their vector art with their geometry effects applied, and their other effects, such as
-  Drop Shadow, the glows and Feather, are left out with a warning. A path, compound path or group linked to a graphic style names it when it has the style's
+  Drop Shadow, the glows and Feather, are left out with a warning. A path, compound path, group or type object linked to a graphic style names it when it has the style's
   appearance and the style is written; other links to graphic styles, those on a styled group's members included, are
   left out with a warning. The Graphic Styles panel's styles are written in its order, with their fills, strokes, transparency and effects (Warp,
   Transform, Free Distort, Pucker & Bloat, Twist, Zig Zag and Gaussian Blur too). Styles with gradient or pattern fills,
@@ -262,7 +265,10 @@ private editing data. VectorCraft:
   clipping object, mirrored type, turned or unevenly scaled area type and type on a path, area type in an open frame,
   type on an open path whose ends meet, area type whose wrap cannot be reconstructed from plain saved paths, compound paths or groups, type of only white space, threads of
   type on a path, threads whose frames differ in orientation, type and stories past the sizes VectorCraft's reader reads, and
-  type with inline graphics, ruby, gradient or pattern paint or an appearance or opacity mask of its own, other patterns, other clipping objects and other live
+  type with inline graphics, ruby, gradient or pattern paint or an opacity mask of its own, type with fills, strokes or effects of its own that
+  is in perspective, a thread, a graph, an envelope, a symbol or on a large canvas or whose fills, strokes or effects an art style doesn't hold (gradients, patterns,
+  brushes, dashes aligned to corners and Warps among them) or that has attributes the text document leaves out (underlines and a painted
+  type path among them), other patterns, other clipping objects and other live
   objects (placed documents included) are written as plain filled and stroked paths, and freeform gradients, gradients along
   or across a stroke and gradients without stops, with more than 256 stops or without extent as their average
   color, each with a warning. Gradients that dither are written without dither's noise, Perceptual gradients and
