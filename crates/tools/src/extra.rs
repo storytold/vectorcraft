@@ -5,7 +5,8 @@
 //! drag sizes the halo; click without dragging opens the Flare Tool Options, and Alt-click (Option
 //! on macOS) draws a flare there with them at once), then a click sets the
 //! end point of the rings (↑/↓ add or remove rings and ~ places them anew); Space held during
-//! either drag moves the flare. The rest comes
+//! either drag moves the flare. A new flare's rays start, and its options' ring direction is
+//! measured, from the axes General › Constrain Angle turns. The rest comes
 //! from the tool's options (the Flare Tool Options, which last). With one flare selected, the tool
 //! shows its center and end handles, and dragging either changes the flare's length and direction
 //! (`shape.editFlare`). Reshape: a click on a selected
@@ -78,8 +79,11 @@ pub struct FlareTool {
     held: Option<(f64, f64, f64)>,
     /// The Halo growth (%) the drag set while Ctrl/Cmd held the center (None = the options').
     growth: Option<f64>,
-    /// The rays' turn (`shape.flare`'s `rotation`, degrees) the center drag set.
+    /// The rays' turn (`shape.flare`'s `rotation`, degrees): General › Constrain Angle's at the
+    /// press, then what the center drag adds.
     turn: f64,
+    /// General › Constrain Angle when the center was pressed.
+    constrain: f64,
     /// The options' values, in [`FLARE_OPTIONS`] order.
     values: [f64; 12],
     /// Whether the flare has rays and rings (the options' Rays and Rings checkboxes).
@@ -137,6 +141,7 @@ impl Default for FlareTool {
             held: None,
             growth: None,
             turn: 0.0,
+            constrain: 0.0,
             values: FLARE_OPTIONS.map(|(_, default, _, _)| default),
             rays_on: true,
             rings_on: true,
@@ -156,8 +161,10 @@ fn option_json(key: &str, x: f64) -> Value {
 }
 
 /// `shape.flare`'s params for a flare at `c` drawn with the Flare Tool Options `o` (as the tool
-/// reports them, [`Tool::options`]): with Rays or Rings off it has none.
-pub fn flare_params(o: &Value, c: Point) -> Value {
+/// reports them, [`Tool::options`]): with Rays or Rings off it has none. Its rays and its rings'
+/// direction are turned by General › Constrain Angle `constrain` (degrees counter-clockwise); at 0°
+/// and whole turns they are the options' as they are, without a `rotation`.
+pub fn flare_params(o: &Value, c: Point, constrain: f64) -> Value {
     let mut v = json!({ "cx": c.x, "cy": c.y });
     for (key, default, ..) in FLARE_OPTIONS {
         v[key] = o.get(key).cloned().unwrap_or_else(|| option_json(key, default));
@@ -165,6 +172,13 @@ pub fn flare_params(o: &Value, c: Point) -> Value {
     for (on, key) in [("raysOn", "rays"), ("ringsOn", "rings")] {
         if o.get(on).and_then(Value::as_bool) == Some(false) {
             v[key] = json!(0);
+        }
+    }
+    if let Some(rotation) = craft_geom::constrain_rotation(constrain) {
+        v["rotation"] = json!(rotation);
+        // `direction` is counter-clockwise and `rotation` clockwise.
+        if let Some(direction) = v["direction"].as_f64() {
+            v["direction"] = json!((direction - rotation).rem_euclid(360.0));
         }
     }
     v
@@ -205,7 +219,7 @@ impl FlareTool {
     /// the ray and ring counts ↑/↓ chose, the Halo growth Ctrl/Cmd set, the ring placement ~ chose
     /// and the rings' end point once placed.
     fn params(&self, c: Point, diameter: f64, end: Option<Point>) -> Value {
-        let mut v = flare_params(&self.options(), c);
+        let mut v = flare_params(&self.options(), c, self.constrain);
         v["diameter"] = json!(diameter.max(1.0));
         v["rotation"] = json!(self.turn);
         if let Some(r) = self.rays.filter(|_| self.rays_on) {
@@ -288,11 +302,13 @@ impl FlareTool {
     /// Alt-click (Option-click on macOS) at `c`: one flare drawn with the options as they are, as one
     /// command, so a refusal (a click beyond the plane's horizon) reaches the caller as an error.
     /// While the perspective grid shows with an active plane, the flare goes on that plane with its
-    /// sizes in plane units from the click, as the Flare Tool Options opened by a click draw it.
+    /// sizes in plane units from the click, as the Flare Tool Options opened by a click draw it;
+    /// else it is turned by General › Constrain Angle.
     fn click_flare(&self, cx: &ToolContext, c: Point) -> Vec<Action> {
-        let params = flare_params(&self.options(), c);
         let grid = crate::distort::perspective::PerspectiveGrid::current(cx.doc);
-        if grid.visible && grid.plane != crate::distort::perspective::Plane::None {
+        let on_plane = grid.visible && grid.plane != crate::distort::perspective::Plane::None;
+        let params = flare_params(&self.options(), c, if on_plane { 0.0 } else { cx.constrain_angle });
+        if on_plane {
             vec![Action::Exec("perspective.draw".into(), json!({ "command": "shape.flare", "params": params, "at": [c.x, c.y] }))]
         } else {
             vec![Action::Exec("shape.flare".into(), params)]
@@ -359,7 +375,8 @@ impl Tool for FlareTool {
                     self.ring_seed = None;
                     self.held = None;
                     self.growth = None;
-                    self.turn = 0.0;
+                    self.constrain = cx.constrain_angle;
+                    self.turn = craft_geom::constrain_rotation(self.constrain).unwrap_or(0.0);
                     self.alt_press = ev.mods.alt;
                 }
                 self.last = ev.pos;
@@ -1004,7 +1021,7 @@ mod tests {
         let options = t.options();
         let a = click(&mut t, alt, alt);
         let c = Point::new(120.0, 140.0);
-        let v = flare_params(&options, c);
+        let v = flare_params(&options, c, 0.0);
         assert_eq!(a, vec![Action::Exec("shape.flare".into(), v.clone())]);
         assert_eq!(
             (v["cx"].as_f64(), v["cy"].as_f64(), v["diameter"].as_f64(), v["rays"].as_u64(), v["growth"].as_f64(), v["rings"].as_u64()),
@@ -1033,7 +1050,8 @@ mod tests {
     }
 
     /// With the perspective grid showing and a plane active, an Alt-click draws the flare on that
-    /// plane from the click (`perspective.draw` with `at`), as the click-opened dialog does.
+    /// plane from the click (`perspective.draw` with `at`), as the click-opened dialog does, along
+    /// the plane's own axes; drawn flat it is turned by General › Constrain Angle.
     #[test]
     fn alt_click_draws_on_the_active_perspective_plane() {
         use crate::distort::perspective::{PerspectiveGrid, Plane};
@@ -1047,21 +1065,58 @@ mod tests {
         let mut t = FlareTool::default();
         PerspectiveGrid { visible: true, plane: Plane::Left, ..PerspectiveGrid::current(&d) }.store(&mut d);
         let mut alt_click = |d: &vectorcraft_doc::Document| {
-            let cx = cx(d, &s, &p);
+            let mut cx = cx(d, &s, &p);
+            cx.constrain_angle = 30.0;
             t.pointer(&cx, &PointerEvent::new(PointerKind::Down, c.x, c.y).with_mods(alt));
             t.pointer(&cx, &PointerEvent::new(PointerKind::Up, c.x, c.y).with_mods(alt))
         };
-        let params = flare_params(&FlareTool::default().options(), c);
+        let params = flare_params(&FlareTool::default().options(), c, 0.0);
         let on_plane = json!({ "command": "shape.flare", "params": params, "at": [c.x, c.y] });
         assert_eq!(alt_click(&d), vec![Action::Exec("perspective.draw".into(), on_plane)]);
         // With no active plane, or the grid hidden, the flare is drawn flat.
+        let flat = flare_params(&FlareTool::default().options(), c, 30.0);
+        assert_eq!((flat["rotation"].as_f64(), flat["direction"].as_f64()), (Some(-30.0), Some(75.0)));
         for g in [
             PerspectiveGrid { plane: Plane::None, ..PerspectiveGrid::current(&d) },
             PerspectiveGrid { visible: false, ..PerspectiveGrid::current(&d) },
         ] {
             let mut d = d.clone();
             g.store(&mut d);
-            assert_eq!(alt_click(&d), vec![Action::Exec("shape.flare".into(), params.clone())]);
+            assert_eq!(alt_click(&d), vec![Action::Exec("shape.flare".into(), flat.clone())]);
+        }
+    }
+
+    /// General › Constrain Angle turns a new flare: its rays start at that angle, the drag turns
+    /// them on from there and Shift holds them, and its options' ring direction is measured from it.
+    /// The rings' end point stays at the pointer. At 0° and a whole turn nothing is turned.
+    #[test]
+    fn flares_follow_the_constrain_angle() {
+        use crate::testutil::*;
+        use vectorcraft_doc::Selection;
+        let (d, _) = doc_with_rect();
+        let s = Selection::default();
+        let p = paint();
+        let shift = Mods { shift: true, ..Default::default() };
+        // (Constrain Angle, the options' direction, the rays' first turn, the rings' direction).
+        for (angle, option, turn, direction) in
+            [(0.0, 45.0, 0.0, 45.0), (360.0, 45.0, 0.0, 45.0), (90.0, 45.0, -90.0, 135.0), (30.0, 350.0, -30.0, 20.0), (-90.0, 45.0, 90.0, 315.0)]
+        {
+            let mut cx = cx(&d, &s, &p);
+            cx.constrain_angle = angle;
+            let mut t = FlareTool::default();
+            t.set_option("direction", &json!(option));
+            let options = t.options();
+            t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 100.0, 100.0).with_mods(shift));
+            let v = flare_preview(&t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 130.0, 140.0).with_mods(shift)));
+            assert_eq!((v["rotation"].as_f64(), v["direction"].as_f64()), (Some(turn), Some(direction)), "{angle}°");
+            // Without Shift, 10 points down turn them 10° clockwise.
+            let v = flare_preview(&t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 130.0, 150.0)));
+            assert_eq!(v["rotation"].as_f64(), Some((turn + 10.0f64).rem_euclid(360.0)), "{angle}°");
+            t.pointer(&cx, &PointerEvent::new(PointerKind::Up, 130.0, 150.0));
+            t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 300.0, 200.0));
+            let v = flare_preview(&t.pointer(&cx, &PointerEvent::new(PointerKind::Up, 300.0, 200.0)));
+            assert_eq!((v["x2"].as_f64(), v["y2"].as_f64()), (Some(300.0), Some(200.0)), "{angle}°");
+            assert_eq!(t.options(), options, "{angle}°: the options keep no turn");
         }
     }
 
@@ -1161,7 +1216,7 @@ mod tests {
         let alt = Mods { alt: true, ..Default::default() };
         t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 310.0, 121.0).with_mods(alt));
         let a = t.pointer(&cx, &PointerEvent::new(PointerKind::Up, 310.0, 121.0).with_mods(alt));
-        assert_eq!(a, vec![Action::Exec("shape.flare".into(), flare_params(&t.options(), Point::new(310.0, 121.0)))]);
+        assert_eq!(a, vec![Action::Exec("shape.flare".into(), flare_params(&t.options(), Point::new(310.0, 121.0), 0.0))]);
         assert!(!t.busy());
         // Away from the handles a drag draws a new flare.
         t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 200.0, 300.0));

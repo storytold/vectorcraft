@@ -454,7 +454,7 @@ struct Writer<'a> {
     linked: Vec<LinkedImage>,
     observe_image: Option<&'a ImageSourceObserver<'a>>,
     /// The transform of the symbol instances written out as their own art around the object
-    /// being written (document space; identity outside them and in symbol defs).
+    /// being written (document space; identity outside them, in symbol defs and in pattern tiles).
     instance_xf: Affine,
     /// The full instance placement, including inline graphics, relative to the current definition.
     stroke_instance_xf: Affine,
