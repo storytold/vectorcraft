@@ -505,16 +505,19 @@ impl Clipboard {
         self.bounds_of(|n, symbols| n.visual_bounds_with(symbols))
     }
 
-    /// [`Self::bounds`] without the hidden objects and the guides, those in groups too. `None` when
-    /// nothing else is left.
+    /// [`Self::bounds`] without the hidden objects, the guides and the clip groups that show no art,
+    /// those in groups too. `None` when nothing else is left.
     pub(crate) fn shown_bounds(&self) -> Option<Rect> {
         self.bounds_of(|n, symbols| {
-            if !n.visible || n.is_guide() {
+            if n.is_guide() {
                 return None;
             }
-            let art = n.without_guides();
-            let art = art.as_ref().unwrap_or(n);
-            vectorcraft_doc::without_hidden_members(art, false).as_ref().unwrap_or(art).visual_bounds_with(symbols)
+            // Pruned as the member of a plain group, so that the object itself is left out when it
+            // is hidden or shows no art.
+            let art = n.without_guides().unwrap_or_else(|| n.clone());
+            let group = Node::new(NodeId(0), NodeKind::Group { children: vec![Arc::new(art)], clip: false });
+            let shown = vectorcraft_doc::without_hidden_members(&group, false).unwrap_or(group);
+            shown.children()?.first()?.visual_bounds_with(symbols)
         })
     }
 

@@ -1159,6 +1159,13 @@ pub(crate) fn save_graphic(s: &mut Session, at: &GraphicRef, doc: &Document, cha
         if doc.page_isolate || doc.page_knockout {
             warnings.push("the graphic does not keep Page Isolated Blending and Page Knockout Group".into());
         }
+        let new = Document::new_with_mode(1.0, 1.0, doc.color_mode);
+        if doc.raster_effects_ppi != new.raster_effects_ppi || doc.raster_effects != new.raster_effects {
+            warnings.push("the graphic does not keep the Document Raster Effects Settings".into());
+        }
+        if !doc.variables.variables.is_empty() || !doc.variables.datasets.is_empty() {
+            warnings.push("the graphic does not keep the variables and data sets".into());
+        }
         let nothing = "the graphic has no art: draw or show something before saving it";
         let new = stored_graphic(&Clipboard::from_layers(&doc), doc.color_mode, name.clone(), nothing, C)?;
         s.libraries.change(&at.library, |lib| {

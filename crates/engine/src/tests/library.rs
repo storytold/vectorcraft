@@ -1243,11 +1243,52 @@ fn hidden_art_and_guides_do_not_count_in_a_graphics_size() {
     let after = graphic(&s, "Brand");
     assert_eq!((after.width, after.height), (before.width, before.height));
     assert_eq!(objects(&s), stored(&after).layers[0].children().unwrap().len(), "both are kept");
+    // Placed, the art that shows is what goes where the graphic is dropped.
+    s.set_active(0);
+    let placed = run(&mut s, "library.use", json!({"kind": "graphic", "item": g, "center": [100, 100]}))["ids"][0].as_u64().unwrap();
+    let center = s.doc().unwrap().doc.node(NodeId(placed)).unwrap().geometric_bounds().unwrap().center();
+    assert!((center.x - 100.0).abs() < 1e-6 && (center.y - 100.0).abs() < 1e-6, "{center:?}");
+    s.set_active(1);
     run(&mut s, "select.all", json!({}));
     run(&mut s, "object.hide", json!({}));
     let e = s.execute("document.save", &json!({})).unwrap_err().to_string();
     assert!(e.contains("the graphic has no art"), "{e}");
     assert_eq!(graphic(&s, "Brand"), after);
+}
+
+/// A clip group whose clipped art is hidden shows nothing: it does not make a graphic larger, and
+/// is refused as all of it.
+#[test]
+fn a_clip_group_without_shown_art_does_not_count_in_a_graphics_size() {
+    let (mut s, g, ..) = brand();
+    let before = graphic(&s, "Brand");
+    run(&mut s, "library.editGraphic", json!({"item": g}));
+    let logo = s.doc().unwrap().doc.layers[0].children().unwrap()[0].id.0;
+    let art = run(&mut s, "shape.ellipse", json!({"x": 500, "y": 0, "width": 10, "height": 10}))["id"].clone();
+    let clip = run(&mut s, "shape.rectangle", json!({"x": 500, "y": 0, "width": 30, "height": 30}))["id"].clone();
+    run(&mut s, "object.clippingMask.make", json!({"ids": [art, clip]}));
+    run(&mut s, "object.hide", json!({"ids": [art]}));
+    run(&mut s, "document.save", json!({}));
+    let after = graphic(&s, "Brand");
+    assert_eq!((after.width, after.height), (before.width, before.height));
+    assert_eq!(stored(&after).layers[0].children().unwrap().len(), 2, "the clip group is kept");
+    run(&mut s, "object.hide", json!({"ids": [logo]}));
+    let e = s.execute("document.save", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("the graphic has no art"), "{e}");
+    assert_eq!(graphic(&s, "Brand"), after);
+}
+
+/// Saving names the document's settings and data that the graphic does not keep.
+#[test]
+fn saving_an_edited_graphic_names_the_settings_and_data_left_out() {
+    let (mut s, g, ..) = brand();
+    run(&mut s, "library.editGraphic", json!({"item": g}));
+    run(&mut s, "shape.ellipse", json!({"x": 0, "y": 0, "width": 9, "height": 9}));
+    assert_eq!(run(&mut s, "document.save", json!({}))["warnings"], json!([]));
+    run(&mut s, "document.rasterEffectsSettings", json!({"resolution": "high"}));
+    run(&mut s, "dataset.new", json!({"name": "A"}));
+    let notes = ["the graphic does not keep the Document Raster Effects Settings", "the graphic does not keep the variables and data sets"];
+    assert_eq!(run(&mut s, "document.save", json!({}))["warnings"], json!(notes));
 }
 
 /// A layer with a look of its own goes back into the library as a group that keeps it, a plain one
