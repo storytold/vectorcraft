@@ -189,7 +189,7 @@ fn members_that_draw_nothing_keep_their_effects_and_take_nothing() {
     let mut shape = group(5, vec![clear.clone()]);
     shape.extras_mut().compound_shape = true;
     let mut filled = group(5, vec![clear.clone()]);
-    filled.appearance = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0);
+    filled.appearance = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0).into();
     let cases = [
         ("a member", clear.clone(), Knockout::Neutral, true),
         ("a member of a group", Arc::new(group(5, vec![clear.clone()])), Knockout::Neutral, true),
