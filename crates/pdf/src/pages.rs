@@ -554,6 +554,12 @@ pub(crate) fn frame(page: &Page<'_>, which: CropTo) -> (Affine, Rect) {
     (init, if b.is_finite() && b.area() > 0.0 { b } else { Rect::new(0.0, 0.0, w as f64, h as f64) })
 }
 
+/// The boxes of `page` that say how large it is, in the space `xf` maps PDF user space to. Its art
+/// box isn't one: that is the extent of its art (ISO 32000-1 §14.11.2), which can be a clip's.
+pub(crate) fn boxes(page: &Page<'_>, xf: Affine) -> [Rect; 4] {
+    [CropTo::Media, CropTo::Crop, CropTo::Bleed, CropTo::Trim].map(|which| xf.transform_rect_bbox(page_box(page, which)))
+}
+
 /// How far `page`'s bleed box reaches past its trim box as the page shows (rotated): the bleed
 /// `[top, bottom, left, right]` in points, kept to 0–[`MAX_BLEED`].
 pub(crate) fn bleed(page: &Page<'_>) -> [f64; 4] {
