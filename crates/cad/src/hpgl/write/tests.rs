@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use craft_geom::{PathData, Point, Rect, shapes};
-use kurbo::{PathEl, Shape as _};
+use kurbo::PathEl;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, CharStyle, Document, LayerColor, Node, NodeKind, TextObject};
 
@@ -931,14 +931,90 @@ fn a_shadow_warns_only_when_it_can_fall_on_the_artboard() {
         shadow(Arc::make_mut(&mut d.layers[0]), 10.0);
         d
     };
-    // The line with a shadow of its own in a symbol, whose instance is in the layer.
-    let shadowed_symbol = {
-        let mut art = stroked(&mut Document::new(200.0, 100.0), line((-42.0, 50.0), (-22.0, 50.0)), Color::BLACK);
-        shadow(&mut art, 10.0);
+    // `art` in a symbol, whose instance is in a layer with a shadow.
+    let in_symbol = |art: Node| {
         let mut d = symbol_doc(art, |_| {});
         shadow(Arc::make_mut(&mut d.layers[0]), 10.0);
         d
     };
+    // Symbol art is measured to the end of its line, so either shadow alone ends 8 pt short.
+    let shadowed_symbol = {
+        let mut art = stroked(&mut Document::new(200.0, 100.0), line((-38.0, 50.0), (-18.0, 50.0)), Color::BLACK);
+        shadow(&mut art, 10.0);
+        in_symbol(art)
+    };
+    // A group right of the artboard that clips a line with a shadow of its own, from `from` on, to a
+    // rectangle from `left` on, which has the look `paint` and a shadow of its own.
+    let (no_paint, fill, stroke) = (
+        Appearance::default(),
+        Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+        Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0),
+    );
+    let clip_group = |left: f64, from: f64, paint: &Appearance| {
+        let mut d = Document::new(200.0, 100.0);
+        let mut clip = Node::path(d.alloc_id(), rect(left, 0.0, 400.0, 100.0), paint.clone());
+        shadow(&mut clip, 10.0);
+        let mut art = stroked(&mut d, line((from, 50.0), (400.0, 50.0)), Color::BLACK);
+        shadow(&mut art, 10.0);
+        let mut group = Node::group(d.alloc_id(), vec![Arc::new(clip), Arc::new(art)]);
+        group.set_clips(true);
+        group
+    };
+    let in_layer = |group: Node| {
+        let mut d = doc_with(|_| vec![group]);
+        shadow(Arc::make_mut(&mut d.layers[0]), 10.0);
+        d
+    };
+    // The document of `clipped`, whose layer's clipping path has the look `paint` and a shadow.
+    let clipped_by = |paint: &Appearance| {
+        let mut d = clipped(215.0, true);
+        let clip = Arc::make_mut(&mut Arc::make_mut(&mut d.layers[0]).children_mut().unwrap()[0]);
+        clip.appearance = paint.clone().into();
+        shadow(clip, 10.0);
+        d
+    };
+    // Type in a symbol that hangs 50 pt left of its frame, which starts 80 pt right of the artboard,
+    // with a shadow of its own.
+    let hanging_symbol = {
+        let frame = shapes::rectangle(Rect::new(280.0, 10.0, 370.0, 60.0));
+        let mut d = type_in("symbol", vectorcraft_doc::TextKind::Area { frame }, -50.0);
+        shadow(Arc::make_mut(&mut d.symbols[0].art), -20.0);
+        shadow(Arc::make_mut(&mut d.layers[0]), -20.0);
+        d
+    };
+    // A path of a compound path has a shadow, which nothing draws.
+    let compound = in_layer({
+        let mut d = Document::new(200.0, 100.0);
+        let mut part = filled(&mut d, rect(-40.0, 10.0, -18.0, 40.0), Color::BLACK);
+        let look = part.appearance.clone();
+        shadow(&mut part, 10.0);
+        let mut n = Node::new(d.alloc_id(), NodeKind::Compound { children: vec![Arc::new(part)], rule: Default::default() });
+        n.appearance = look;
+        n
+    });
+    // The path without paint has a white background of its own.
+    let white_background = {
+        let mut d = unpainted.clone();
+        let group = Arc::make_mut(&mut Arc::make_mut(&mut d.layers[0]).children_mut().unwrap()[0]);
+        let params = serde_json::json!({ "background": "white" });
+        let effect = vectorcraft_doc::Effect { id: vectorcraft_effects::RASTERIZE.into(), params, visible: true };
+        Arc::make_mut(&mut group.children_mut().unwrap()[0]).appearance.effects.push(effect);
+        d
+    };
+    // The line has a fill at 0% opacity with a longer shadow.
+    let clear_fill = near_with(-60.0, &|layer| {
+        in_line(layer, &|n| {
+            let mut items = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).items;
+            for item in &mut items {
+                if let AppearanceItem::Fill(f) = item {
+                    f.opacity = 0.0;
+                    let params = serde_json::json!({ "x": 100.0, "y": 0.0, "blur": 0.0 });
+                    f.effects.push(vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params, visible: true });
+                }
+            }
+            n.appearance.items.extend(items);
+        });
+    });
     let filled_type = |fill: Paint| {
         let style = CharStyle { size: 20.0, fill, ..CharStyle::default() };
         let text = TextObject::point(Point::new(205.0, 50.0), "Plan A", style);
@@ -967,7 +1043,23 @@ fn a_shadow_warns_only_when_it_can_fall_on_the_artboard() {
         ("a line with a brush", brushed_line, true),
         ("a layer whose longer shadow is on a hidden fill", hidden_shadow, false),
         ("a group of a path without paint", unpainted, false),
+        ("a path without paint that has a white background", white_background, true),
+        ("a line whose longer shadow is on a clear fill", clear_fill, false),
         ("a symbol of a line with a shadow", shadowed_symbol, true),
+        ("a clip group near the artboard", in_layer(clip_group(205.0, 100.0, &no_paint)), true),
+        ("a clip group that cuts the shadow of its line", in_layer(clip_group(215.0, 100.0, &no_paint)), false),
+        ("a clip group whose line lies far inside", in_layer(clip_group(205.0, 300.0, &no_paint)), false),
+        ("a clip group that cuts the shadow of its fill", in_layer(clip_group(215.0, 300.0, &fill)), false),
+        ("a clip group whose filled clipping path is near the artboard", in_layer(clip_group(205.0, 300.0, &fill)), true),
+        ("a clip group whose stroked clipping path has a shadow", in_layer(clip_group(215.0, 300.0, &stroke)), true),
+        ("a symbol of a clip group near the artboard", in_symbol(clip_group(205.0, 100.0, &no_paint)), true),
+        ("a symbol of a clip group that cuts the shadow of its line", in_symbol(clip_group(215.0, 100.0, &no_paint)), false),
+        ("a symbol of a clip group that cuts the shadow of its fill", in_symbol(clip_group(215.0, 100.0, &fill)), false),
+        ("a symbol of a clip group whose stroked clipping path has a shadow", in_symbol(clip_group(215.0, 100.0, &stroke)), true),
+        ("a layer that clips the shadow of its clipping path's fill", clipped_by(&fill), false),
+        ("a layer whose stroked clipping path has a shadow", clipped_by(&stroke), true),
+        ("a symbol of hanging type with a shadow", hanging_symbol, true),
+        ("a compound path with a shadow on one of its paths", compound, false),
         ("two shadows on the layer", near_with(-22.0, &|layer| shadow(layer, 10.0)), true),
         ("one shadow on the layer", near(-22.0), false),
         ("type in a filled frame near the artboard", framed(Some(true)), true),
@@ -989,6 +1081,30 @@ fn a_shadow_warns_only_when_it_can_fall_on_the_artboard() {
         assert_eq!(text(&out), "IN;PU;SP0;", "{what}");
         assert_warnings(&out, if warned { &[RASTER_FX] } else { &[] }, what);
     }
+}
+
+/// Looking at whether the shadow of a stroke off the artboard draws, to measure how far a shadow around
+/// it can fall, takes nothing from what the plot may look at.
+#[test]
+fn measuring_a_shadow_off_the_artboard_takes_nothing_from_what_the_plot_may_look_at() {
+    let shadow = || vectorcraft_doc::Effect {
+        id: "stylize.dropShadow".into(),
+        params: serde_json::json!({ "x": 10.0, "y": 0.0, "blur": 0.0 }),
+        visible: true,
+    };
+    let mut d = doc_with(|d| {
+        let mut n = stroked(d, line((-320.0, 50.0), (-300.0, 50.0)), Color::BLACK);
+        let stroke = n.appearance.stroke_mut().unwrap();
+        stroke.brush = Some("3 pt. Round".into());
+        stroke.effects.push(shadow());
+        vec![n]
+    });
+    Arc::make_mut(&mut d.layers[0]).appearance.effects.push(shadow());
+    let mut walk = Walk::new(&d, d.artboards[0].rect, 0.1);
+    walk.node(&d.layers[0], false);
+    assert_eq!(walk.look_left, vectorcraft_effects::MAX_LOOKED_AT);
+    assert!(walk.measured.3 < vectorcraft_effects::MAX_LOOKED_AT, "the brushed stroke was looked at");
+    assert!(walk.warnings.is_empty(), "{:?}", walk.warnings);
 }
 
 /// The opacity mask and the blur of an instance off the artboard, whose symbol's art a Transform

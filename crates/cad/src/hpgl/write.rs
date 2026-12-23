@@ -35,9 +35,10 @@ use std::collections::{BinaryHeap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{Affine, BezPath, FillRule, Point, Rect};
-use kurbo::PathEl;
+use kurbo::{PathEl, Shape as _};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::coverage::draws_color;
+use vectorcraft_doc::node::ClipPaint;
 use vectorcraft_doc::{AppearanceItem, Document, Node, NodeKind, StrokeLayer, SymbolBoxes, TextObject};
 
 use crate::MAX_NEST;
@@ -572,6 +573,9 @@ struct Walk<'a> {
     /// the region ([`Walk::shows`]), outermost first: how far those effects paint past its art, and
     /// how many of `clips` lie around it.
     spreads: Vec<(f64, usize)>,
+    /// While the fill of a clipping path is drawn: how many of `spreads` lie around it, and the box of
+    /// that path, which clips what the fill and its effects paint.
+    fill_clip: Option<(usize, Rect)>,
     /// The counts of `symbol_nodes`, `generated`, `clip_tests` and `look_left` for what is only
     /// measured ([`Walk::type_inside_reaches`], [`Walk::measured_effects_draw`]).
     measured: (u64, u64, u64, usize),
@@ -610,6 +614,7 @@ impl<'a> Walk<'a> {
             symbol_nodes: 0,
             generated: 0,
             spreads: vec![],
+            fill_clip: None,
             measured: (0, 0, 0, vectorcraft_effects::MAX_LOOKED_AT),
             measuring: false,
             scratch: None,
@@ -648,12 +653,11 @@ impl<'a> Walk<'a> {
     /// The box round all `n` can paint ([`Node::reach_bounds_with`]). The members of a layer or group
     /// without a clipping path that are hidden or at 0% opacity are left out of it.
     fn reach(&self, n: &Node) -> Option<Rect> {
-        let (NodeKind::Layer { children, clip: false, .. } | NodeKind::Group { children, clip: false }) = &n.kind else {
+        let (NodeKind::Layer { clip: false, .. } | NodeKind::Group { clip: false, .. }) = &n.kind else {
             return n.reach_bounds_with(&self.symbols);
         };
         let o = n.appearance.outset();
-        let members = children.iter().skip(usize::from(n.extras().shaper.is_some())).filter(|c| c.visible && c.opacity > 0.0);
-        members.filter_map(|c| self.reach(c)).reduce(|a, b| a.union(b)).map(|b| b.inflate(o, o))
+        shown(n.editing_children()).filter_map(|c| self.reach(c)).reduce(|a, b| a.union(b)).map(|b| b.inflate(o, o))
     }
 
     /// Can art in the box `b` show on the region through the clipping masks around it?
@@ -739,10 +743,17 @@ impl<'a> Walk<'a> {
         }
         let mut art = self.painted_box(n, own);
         let mut inside = self.clips.as_slice();
-        for &(by, around) in self.spreads.iter().rev() {
+        let mut fill_clip = self.fill_clip;
+        for (i, &(by, around)) in self.spreads.iter().enumerate().rev() {
+            if let Some((_, clip)) = fill_clip.take_if(|(outside, _)| i < *outside) {
+                art = art.and_then(|a| common(a, clip));
+            }
             let (outer, inner) = inside.split_at(around.min(inside.len()));
             art = art.and_then(|a| cut_box(a, inner)).map(|a| a.inflate(by, by));
             inside = outer;
+        }
+        if let Some((_, clip)) = fill_clip {
+            art = art.and_then(|a| common(a, clip));
         }
         if art.and_then(|a| cut_box(a, inside)).is_some_and(|a| overlaps(a, self.region)) {
             self.warn(RASTER_FX);
@@ -750,17 +761,28 @@ impl<'a> Walk<'a> {
     }
 
     /// The box of what the canvas paints of `n`, which raster effects around it are measured from: type
-    /// by its characters and its painted frame or type path, strokes with their brush art, and with
-    /// `own` what the raster effects of `n` paint past it. `None` when it paints nothing.
+    /// by its characters and its painted frame or type path, strokes with their brush art, clipped art
+    /// inside its clipping path with what that path paints, and with `own` what the raster effects of
+    /// `n` paint past it. `None` when it paints nothing.
     fn painted_box(&mut self, n: &Node, own: bool) -> Option<Rect> {
         if n.is_guide() || n.is_template() {
             return None;
         }
         let b = match &n.kind {
-            NodeKind::Layer { children, clip: false, .. } | NodeKind::Group { children, clip: false } => {
+            NodeKind::Layer { clip: false, .. } | NodeKind::Group { clip: false, .. } => {
                 let o = n.appearance.outset();
-                let members = children.iter().skip(usize::from(n.extras().shaper.is_some())).filter(|c| c.visible && c.opacity > 0.0);
-                members.filter_map(|c| self.painted_box(c, true)).reduce(|a, b| a.union(b))?.inflate(o, o)
+                shown(n.editing_children()).filter_map(|c| self.painted_box(c, true)).reduce(|a, b| a.union(b))?.inflate(o, o)
+            }
+            NodeKind::Layer { children, clip: true, .. } | NodeKind::Group { children, clip: true } => {
+                let (first, rest) = children.split_at_checked(1)?;
+                let past = vectorcraft_effects::type_reach_within(&self.symbols, n);
+                let region = self.reach(n).map(|b| b.inflate(past, past));
+                // The fill of the clipping path is clipped too, and the rest of what it paints is not.
+                let ClipPaint { background, fill, stroke } = shown(first).next().map(|c| c.clip_paint()).unwrap_or_default();
+                let inside = shown(rest).map(|c| &**c).chain(&fill).filter_map(|c| self.painted_box(c, true)).reduce(|a, b| a.union(b));
+                let inside = region.zip(inside).and_then(|(r, a)| common(r, a));
+                let outside = [background, stroke].into_iter().flatten().filter_map(|c| self.painted_box(&c, true));
+                inside.into_iter().chain(outside).reduce(|a, b| a.union(b))?
             }
             // Without paint, only an effect that draws by itself, such as Rasterize's white
             // background, shows.
@@ -776,12 +798,13 @@ impl<'a> Walk<'a> {
                 characters.into_iter().chain(frame).reduce(|a, b| a.union(b))?
             }
             _ => {
-                let past = vectorcraft_effects::type_reach_within(&self.symbols, n).max(self.inner_effects_reach(n, 0));
+                // Effects paint around the type that hangs past the box too, so the two add up.
+                let past = vectorcraft_effects::type_reach_within(&self.symbols, n) + self.inner_effects_reach(n, 0);
                 self.reach(n)?.inflate(past, past)
             }
         };
         let brush = match &n.kind {
-            NodeKind::Layer { clip: false, .. } | NodeKind::Group { clip: false, .. } => vectorcraft_brush::reach(n),
+            NodeKind::Layer { .. } | NodeKind::Group { .. } => vectorcraft_brush::reach(n),
             // The room the renderer leaves for the brush art in a symbol.
             NodeKind::SymbolInstance { symbol, .. } => {
                 self.symbols.instance_brush_width(n, symbol).map_or(0.0, |w| 16.0 * w.max(1.0) + 8.0).max(vectorcraft_brush::reach(n))
@@ -812,7 +835,10 @@ impl<'a> Walk<'a> {
     }
 
     /// How far the raster effects of the objects in symbol instance or live object `n` can paint past
-    /// their art, `nest` symbols deep. Those of the instance's art are stretched as it places them.
+    /// their art, `nest` symbols deep. Those of the instance's art are stretched as it places them. Of
+    /// a group or layer with a clipping path only the stroke and type frame of that path count, as the
+    /// clip cuts what the effects of its fill and of the members paint. The paths of a compound path
+    /// have no look of their own.
     fn inner_effects_reach(&self, n: &Node, nest: u32) -> f64 {
         let with_own = |c: &Node, nest: u32| {
             let inner = self.inner_effects_reach(c, nest);
@@ -826,8 +852,13 @@ impl<'a> Walk<'a> {
                 let art = || self.doc.symbols.iter().find(|s| s.name == *symbol).map(|s| with_own(&s.art, nest + 1));
                 self.symbols.measured_width("raster effects reach", symbol, art).unwrap_or(0.0) * self.symbols.placed_stretch(symbol, *xf)
             }
-            NodeKind::SymbolInstance { .. } => 0.0,
-            _ => n.children().into_iter().flatten().filter(|c| c.visible && c.opacity > 0.0).map(|c| with_own(c, nest)).fold(0.0, f64::max),
+            NodeKind::SymbolInstance { .. } | NodeKind::Compound { .. } => 0.0,
+            NodeKind::Layer { children, clip: true, .. } | NodeKind::Group { children, clip: true } => {
+                let ClipPaint { background, stroke, .. } =
+                    shown(children.get(..1).unwrap_or_default()).next().map(|c| c.clip_paint()).unwrap_or_default();
+                [background, stroke].iter().flatten().map(|c| with_own(c, nest)).fold(0.0, f64::max)
+            }
+            _ => shown(n.editing_children()).map(|c| with_own(c, nest)).fold(0.0, f64::max),
         }
     }
 
@@ -1056,12 +1087,17 @@ impl<'a> Walk<'a> {
         // which effects around it may have put in groups of their own.
         let (doc, brushes) = (self.doc, &self.brushes);
         paint.stroke = paint.stroke.filter(|s| top_stroke(doc, brushes, s).is_some() || type_stroke(s) || strokes_in_pieces(doc, brushes, s));
+        let outline = vectorcraft_effects::clip_outline(first);
         if paint.stroke.is_none()
             && let Some(fill) = &paint.fill
         {
+            // The canvas clips the fill, with its effects, to the clipping path as well.
+            let clip = outline.as_ref().map(|(bp, _)| (self.spreads.len(), bp.bounding_box()));
+            let outer = std::mem::replace(&mut self.fill_clip, clip);
             self.node(fill, false);
+            self.fill_clip = outer;
         }
-        match vectorcraft_effects::clip_outline(first).map(|(bp, rule)| (self.rings(&bp), rule)) {
+        match outline.map(|(bp, rule)| (self.rings(&bp), rule)) {
             Some((Some(rings), rule)) => {
                 let held: usize = rings.iter().map(Vec::len).sum();
                 if let Some(region) = Region::new(rings, rule) {
@@ -1275,6 +1311,16 @@ fn chained_reach(effects: &[vectorcraft_doc::Effect], b: Rect) -> f64 {
 /// The part of the box `b` that the boxes of all `clips` hold; `None` when there is none.
 fn cut_box(b: Rect, clips: &[Region]) -> Option<Rect> {
     clips.iter().try_fold(b, |b, c| c.cut_box(b))
+}
+
+/// The objects of `nodes` that are not hidden or at 0% opacity.
+fn shown(nodes: &[Arc<Node>]) -> impl Iterator<Item = &Arc<Node>> {
+    nodes.iter().filter(|n| n.visible && n.opacity > 0.0)
+}
+
+/// The box that `a` and `b` share, if any.
+fn common(a: Rect, b: Rect) -> Option<Rect> {
+    overlaps(a, b).then(|| a.intersect(b))
 }
 
 /// Has `n` an opacity mask that applies?
