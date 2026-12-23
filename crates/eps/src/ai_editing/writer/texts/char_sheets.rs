@@ -8,7 +8,7 @@ use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{CharStyle, Document, TextObject, TextRun, TextStyleDef};
 
 use super::sheets::{Attributes, Sheets, StyleScales, copy, over, overlaid};
-use super::{TextDoc, V, dict, link_key, solid, within_reader};
+use super::{TextDoc, V, dict, link_key, within_reader};
 use crate::import::NORMAL_CHAR_STYLE;
 
 /// What the text document leaves out of the document's character styles.
@@ -117,11 +117,11 @@ impl TextDoc {
                 style.font_axes.clear();
             }
         }
-        if solid(&style.fill).is_none() {
+        if !plain(&style.fill) {
             attrs.remove("fill");
             (style.fill, held) = (base.fill.clone(), false);
         }
-        if solid(&style.stroke).is_none() {
+        if !plain(&style.stroke) {
             attrs.remove("stroke");
             (style.stroke, held) = (base.stroke.clone(), false);
         }
@@ -168,11 +168,26 @@ impl TextDoc {
     }
 }
 
+/// Can a style's sheet hold paint `p`: a solid color or none? A pattern is placed in the document by
+/// the type it paints, and a style has no place of its own (the reader takes none from a sheet).
+fn plain(p: &Paint) -> bool {
+    matches!(p, Paint::Solid { .. } | Paint::None)
+}
+
 /// A type object with a run in each of the styles `defs`: the colors whose swatch links are looked
-/// at for them.
+/// at for them. Paint a sheet doesn't hold ([`plain`]) is left out, so that no pattern is defined for it.
 pub(in crate::ai_editing) fn in_styles(defs: &[TextStyleDef]) -> TextObject {
+    let run = |d: &TextStyleDef| {
+        let mut style = read(&CharStyle::default(), &d.attrs).0;
+        for p in [&mut style.fill, &mut style.stroke] {
+            if !plain(p) {
+                *p = Paint::None;
+            }
+        }
+        TextRun::new(" ", style)
+    };
     let mut t = in_style(CharStyle::default());
-    t.runs = defs.iter().map(|d| TextRun::new(" ", read(&CharStyle::default(), &d.attrs).0)).collect();
+    t.runs = defs.iter().map(run).collect();
     t
 }
 
