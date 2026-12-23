@@ -267,6 +267,8 @@ pub struct Structure {
     /// The data's symbols are at their own size, whatever its scale: VectorCraft wrote it (its
     /// `%%Creator` is [`crate::ai_editing::CREATOR_TEXT`]).
     pub symbols_own_size: bool,
+    /// The header has [`crate::ai_editing::TEMPLATE_LAYERS_FLAGGED`].
+    pub template_layers_flagged: bool,
     /// The objects by their XML id (`AI10_ArtUID`), a text object by its slot's id, and the slot of
     /// a story's first frame by the story's XML id (`AI11_StoryUID`): `None` for an id two objects
     /// have.
@@ -590,8 +592,9 @@ struct Reader<'a> {
     raster: Option<Raster>,
     /// An image was dropped or replaced before it finished.
     images_incomplete: bool,
-    /// The samples of the image being read are on `%_` lines (`%_%%BeginData`): it is the copy of
-    /// a styled object there, as the other objects on those lines are.
+    /// The samples of the image being read are on `%_` lines (`%_%%BeginData`, or hex digits up to
+    /// `%_%AI5_EndRaster`): it is the copy of a styled object there, as the other objects on those
+    /// lines are.
     image_hidden: bool,
     /// The file `XG` names for the image after it (`XF`), until an image is read.
     image_link: Option<String>,
@@ -782,10 +785,21 @@ struct Reader<'a> {
     painted_frame: Option<(Node, bool)>,
     /// [`Self::painted_frame`] of each text object, by its slot's id.
     painted_frames: HashMap<NodeId, (Node, bool)>,
+    /// The transparency (opacity, blending mode, isolation and knockout shape) that each text object of
+    /// `painted_frames` had before it took on its groups' ([`Self::ungrouped_type`]), by its slot's id.
+    ungrouped_looks: HashMap<NodeId, (f32, BlendMode, bool, bool)>,
     /// [`Structure::slot_frames`].
     slot_frames: HashMap<NodeId, Option<BezPath>>,
     /// [`Structure::type_clips`].
     type_clips: HashMap<NodeId, NodeId>,
+    /// The groups (`u` … `U`) whose only object is a text object, or another such group.
+    type_groups: HashSet<NodeId>,
+    /// The groups whose type took their place, each with that type's slot id
+    /// ([`Self::ungrouped_type`]).
+    ungrouped: HashMap<NodeId, NodeId>,
+    /// The joined objects (groups and type) that were individually hidden before their visibility
+    /// was combined, by the type's slot id ([`Self::ungrouped_type`]).
+    ungrouped_hidden: HashMap<NodeId, Vec<NodeId>>,
     /// Groups made around one legacy text slot with its own state.
     legacy_slot_groups: HashSet<NodeId>,
     /// Groups replaced by their clipping text slots, for remapping XML ids in one pass.
@@ -830,6 +844,8 @@ struct Reader<'a> {
     illustrator_creator: bool,
     /// The header has [`crate::ai_editing::PATTERN_RASTER_CANVAS`].
     pattern_raster_canvas: bool,
+    /// [`Structure::template_layers_flagged`].
+    template_layers_flagged: bool,
     /// This reader reads a pattern's definition whose images are written about the canvas point of
     /// art space's origin ([`Reader::image_space`]): Illustrator's data, and VectorCraft's that says so.
     tile_images_about_canvas: bool,
@@ -1053,8 +1069,12 @@ impl<'a> Reader<'a> {
             slot_names: HashMap::new(),
             painted_frame: None,
             painted_frames: HashMap::new(),
+            ungrouped_looks: HashMap::new(),
             slot_frames: HashMap::new(),
             type_clips: HashMap::new(),
+            type_groups: HashSet::new(),
+            ungrouped: HashMap::new(),
+            ungrouped_hidden: HashMap::new(),
             legacy_slot_groups: HashSet::new(),
             legacy_slot_ids: HashMap::new(),
             legacy_left_out: HashSet::new(),
@@ -1074,6 +1094,7 @@ impl<'a> Reader<'a> {
             symbols_own_size: false,
             illustrator_creator: false,
             pattern_raster_canvas: false,
+            template_layers_flagged: false,
             tile_images_about_canvas: false,
             ruler_units: None,
             pattern: None,
