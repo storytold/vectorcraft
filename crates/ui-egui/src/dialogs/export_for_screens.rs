@@ -419,10 +419,13 @@ pub(super) fn params(app: &VectorcraftApp, fields: &Map<String, Value>) -> Resul
     Ok(Exports { meshes, pictures })
 }
 
-/// Runs the exports the dialog's `fields` describe. 3D assets alone leave the document's remembered export settings as
-/// they are: none of them applies to a mesh file.
+/// Runs the exports the dialog's `fields` describe. After 3D assets alone the document remembers the folder and Open
+/// Location, and its other export settings, which do not apply to a mesh file, stay as they were.
 fn export(app: &mut VectorcraftApp, fields: &Map<String, Value>) -> Result<(), String> {
     let Exports { meshes, pictures } = params(app, fields)?;
+    if let (Some(meshes), None, false) = (&meshes, &pictures, io::is_web(app)) {
+        return io::export::export_screen_meshes(app, meshes.clone()).map(drop);
+    }
     asset_export::write_assets(app, meshes, pictures.map(|p| ("document.exportForScreens", p)))
 }
 
@@ -978,6 +981,7 @@ impl ExportForScreensDialog {
         } else {
             self.artboard_items(ui, fields);
         }
+        let names_off = self.only_3d(fields).then(asset_export::only_3d_names_reason);
         Row::new().show(ui, |ui, _| {
             let views = [
                 Entry::new("grid".to_string(), tl!("Grid View")).icon(IconId::new("layout-grid")),
@@ -993,9 +997,8 @@ impl ExportForScreensDialog {
             }
             Text::new(tl!("Prefix:")).shade(Shade::Muted).show(ui);
             let prefix = text(fields, "prefix").to_string();
-            if let Some(p) =
-                TextField::new(tl!("Prefix:"), Bind::given(prefix.clone())).id_salt("efs-prefix").show(ui).value().filter(|p| **p != prefix)
-            {
+            let field = TextField::new(tl!("Prefix:"), Bind::given(prefix.clone())).id_salt("efs-prefix");
+            if let Some(p) = screen_formats::off_for(field, names_off).show(ui).value().filter(|p| **p != prefix) {
                 fields.insert("prefix".into(), json!(p));
             }
         });
@@ -1003,7 +1006,8 @@ impl ExportForScreensDialog {
             let label = tl!("Filename Pattern");
             Text::new(label).shade(Shade::Muted).show(ui);
             let pattern = text(fields, "name").to_owned();
-            let edited = TextField::new(label, Bind::given(pattern.clone())).id_salt("efs-name").placeholder("<name>-####").show(ui);
+            let field = TextField::new(label, Bind::given(pattern.clone())).id_salt("efs-name").placeholder("<name>-####");
+            let edited = screen_formats::off_for(field, names_off).show(ui);
             if let Some(pattern) = edited.value().filter(|value| **value != pattern) {
                 fields.insert("name".into(), json!(pattern));
             }
@@ -1011,7 +1015,7 @@ impl ExportForScreensDialog {
         if self.extended {
             // A measuring run announces nothing, so it leaves the change for the run that draws.
             let changed = !measure::active(ui.ctx()) && std::mem::take(&mut self.example_changed);
-            screen_extended::naming_row(ui, fields, self.example.as_deref().unwrap_or_default(), changed);
+            screen_extended::naming_row(ui, fields, self.example.as_deref().unwrap_or_default(), changed, names_off);
         }
     }
 
@@ -1120,14 +1124,19 @@ impl ExportForScreensDialog {
         }
     }
 
+    /// Whether the Assets tab would export 3D assets alone: every checked asset is one or, with nothing checked, every
+    /// asset listed. The settings of pictures (format rows, names and sub-folders) then apply to nothing and are off.
+    fn only_3d(&self, fields: &Map<String, Value>) -> bool {
+        let doc = self.doc.as_ref().map(|s| &*s.doc).filter(|_| text(fields, "tab") == "assets");
+        doc.is_some_and(|doc| asset_export::only_3d(doc, &checked_assets(Some(doc), fields)))
+    }
+
     /// The right column: Select, Export to, Export PDFs As, the format rows and Save Preset's name; or
     /// the Format Settings while `__settings` names a format. The settings close when only 3D assets are left checked.
     fn options_pane(&mut self, ui: &mut Ui, fields: &mut Map<String, Value>) {
-        // The format rows do not apply to 3D assets. They are off when every checked asset is one, or, with nothing
-        // checked, every asset listed.
-        let doc = self.doc.as_ref().map(|s| &*s.doc).filter(|_| text(fields, "tab") == "assets");
-        let off = doc.filter(|doc| asset_export::only_3d(doc, &checked_assets(Some(doc), fields))).map(|_| asset_export::only_3d_reason());
-        if off.is_some() && !text(fields, "__settings").is_empty() {
+        let only_3d = self.only_3d(fields);
+        let off = only_3d.then(asset_export::only_3d_reason);
+        if only_3d && !text(fields, "__settings").is_empty() {
             fields.insert("__settings".into(), json!(""));
         }
         let wanted = text(fields, "__settings");
@@ -1147,7 +1156,9 @@ impl ExportForScreensDialog {
             crate::panels::section(tl!("Select:")).show(ui, |ui, _| select_options(ui, fields, n));
         }
         let web = self.web;
-        crate::panels::section(tl!("Export to:")).show(ui, |ui, _| destination(ui, fields, web, extended));
+        crate::panels::section(tl!("Export to:")).show(ui, |ui, _| {
+            destination(ui, fields, web, extended, only_3d.then(asset_export::only_3d_names_reason));
+        });
         pdf_mode(ui, fields);
         if extended {
             screen_extended::platform_row(ui, fields, off);
@@ -1338,8 +1349,8 @@ fn select_options(ui: &mut Ui, fields: &mut Map<String, Value>, n: usize) {
                 range = typed.value().filter(|r| **r != shown).cloned();
             });
             Row::new().show(ui, |ui, _| {
-                check(ui, fields, "includeBleed", tl!("Include Bleed"));
-                check(ui, fields, "includeArtboardFill", tl!("Include Artboard Fill"));
+                check(ui, fields, "includeBleed", tl!("Include Bleed"), None);
+                check(ui, fields, "includeArtboardFill", tl!("Include Artboard Fill"), None);
             });
             Radio::new("full".to_string()).label(tl!("Full Document")).show(ui);
         });
@@ -1359,10 +1370,10 @@ fn select_options(ui: &mut Ui, fields: &mut Map<String, Value>, n: usize) {
     }
 }
 
-/// A check box over flag `key`.
-fn check(ui: &mut Ui, fields: &mut Map<String, Value>, key: &str, label: &'static str) {
+/// A check box over flag `key`, disabled for the reason in `off`.
+fn check(ui: &mut Ui, fields: &mut Map<String, Value>, key: &str, label: &'static str, off: Option<&'static str>) {
     let mut on = flag(fields, key);
-    Checkbox::new(Bind::bound(&mut on)).label(label).show(ui);
+    screen_formats::off_for(Checkbox::new(Bind::bound(&mut on)).label(label), off).show(ui);
     if on != flag(fields, key) {
         fields.insert(key.into(), json!(on));
     }
@@ -1370,8 +1381,9 @@ fn check(ui: &mut Ui, fields: &mut Map<String, Value>, key: &str, label: &'stati
 
 /// Export to: the folder (typed or picked), Open Location after Export, and Create Sub-folders,
 /// a folder per scale or per format; the web downloads instead. With the `extended` options, the
-/// Folders list of every folder mode takes the place of Create Sub-folders.
-fn destination(ui: &mut Ui, fields: &mut Map<String, Value>, web: bool, extended: bool) {
+/// Folders list of every folder mode takes the place of Create Sub-folders. With `off` the sub-folder
+/// controls are disabled for that reason.
+fn destination(ui: &mut Ui, fields: &mut Map<String, Value>, web: bool, extended: bool, off: Option<&'static str>) {
     if web {
         Text::new(tl!("Your browser downloads the files (several as one .zip).")).shade(Shade::Muted).show(ui);
     } else {
@@ -1383,16 +1395,17 @@ fn destination(ui: &mut Ui, fields: &mut Map<String, Value>, web: bool, extended
         if folder != text(fields, "folder") {
             fields.insert("folder".into(), json!(folder));
         }
-        check(ui, fields, "openLocation", tl!("Open Location after Export"));
+        check(ui, fields, "openLocation", tl!("Open Location after Export"), None);
     }
     if extended {
-        screen_extended::folders_row(ui, fields);
+        screen_extended::folders_row(ui, fields, off);
         return;
     }
     let before = (flag(fields, "subfolders"), text(fields, "subfolderBy").to_string());
-    check(ui, fields, "subfolders", tl!("Create Sub-folders"));
+    check(ui, fields, "subfolders", tl!("Create Sub-folders"), off);
     let mut by = if before.1 == "format" { "format" } else { "scale" }.to_string();
-    RadioGroup::new(tl!("Create Sub-folders"), Bind::bound(&mut by)).enabled(flag(fields, "subfolders")).show(ui, |ui, _| {
+    let choice = RadioGroup::new(tl!("Create Sub-folders"), Bind::bound(&mut by)).enabled(flag(fields, "subfolders"));
+    screen_formats::off_for(choice, off).show(ui, |ui, _| {
         Row::new().show(ui, |ui, _| {
             Radio::new("scale".to_string()).label(tl!("Scale")).show(ui);
             Radio::new("format".to_string()).label(tl!("Format")).show(ui);

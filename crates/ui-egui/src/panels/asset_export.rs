@@ -297,6 +297,11 @@ pub(crate) fn only_3d_reason() -> &'static str {
     tl!("3D assets are written in the 3D Format set in the Asset Export panel.")
 }
 
+/// Why the settings that name and sort the pictures' files are off for 3D assets alone.
+pub(crate) fn only_3d_names_reason() -> &'static str {
+    tl!("3D assets keep their own names and go into the export folder itself.")
+}
+
 /// The `assets.export3D` params that write 3D assets `ids` of `doc` beside pictures: into `folder` with Open Location
 /// as given or, without one, as the web's downloads (several files as one ZIP).
 pub(crate) fn mesh_params(doc: &Document, ids: &[u64], folder: Option<(&str, bool)>) -> Value {
@@ -379,47 +384,24 @@ fn export_now(app: &mut VectorcraftApp, ids: Vec<u64>, folder: Option<String>) {
 }
 
 /// Runs `assets.export3D` with `meshes`, then the `pictures` command with its params. With both, the
-/// files there that either would replace are asked about at once, before the first is written.
+/// files there that either would replace are asked about at once, before the first is written; on the
+/// web, neither downloads when the other fails.
 pub(crate) fn write_assets(app: &mut VectorcraftApp, meshes: Option<Value>, pictures: Option<PictureExport>) -> Result<(), String> {
-    if let (Some(m), Some(p), false) = (&meshes, &pictures, io::is_web(app)) {
-        // The files of the exports and saves started before are there by then.
-        crate::background::wait_all(app);
-        let asking = io::ReplaceAsk::new(app, "");
-        let staged = io::export::stage_joint_assets(app, m.clone(), p.clone())?;
-        staged.validate_destinations()?;
-        let files = staged.replaced(&asking);
-        if !files.is_empty() {
-            return staged.ask(app, asking, files);
+    match (meshes, pictures) {
+        (Some(meshes), Some(pictures)) if io::is_web(app) => io::export::download_joint_assets(app, meshes, pictures),
+        (Some(meshes), Some(pictures)) => {
+            // The files of the exports and saves started before are there by then.
+            crate::background::wait_all(app);
+            let asking = io::ReplaceAsk::new(app, "");
+            let staged = io::export::stage_joint_assets(app, meshes, pictures)?;
+            staged.validate_destinations()?;
+            let files = staged.replaced(&asking);
+            if files.is_empty() { staged.write(app, asking) } else { staged.ask(app, asking, files) }
         }
-        return staged.write(app, asking);
+        (Some(meshes), None) => io::export_files(app, EXPORT_3D, meshes).map(drop),
+        (None, Some((command, pictures))) => io::export_files(app, command, pictures).map(drop),
+        (None, None) => Ok(()),
     }
-    write_both(app, meshes, pictures, &[])
-}
-
-/// Writes the `meshes` at once, before the `pictures` start on the background thread; each may
-/// replace the files in `allowed`. The pictures wait through mesh confirmation and do not run
-/// when the mesh export fails or is canceled.
-fn write_both(app: &mut VectorcraftApp, meshes: Option<Value>, pictures: Option<PictureExport>, allowed: &[String]) -> Result<(), String> {
-    if let Some(meshes) = meshes {
-        let allowed = allowed.to_vec();
-        io::save::allow_replacing(app, &allowed);
-        let (again_meshes, again_pictures) = (meshes.clone(), pictures.clone());
-        let retry: Option<crate::dialogs::confirm::Then> = pictures.as_ref().map(|_| {
-            Box::new(move |app: &mut VectorcraftApp| write_assets(app, Some(again_meshes), again_pictures).map(|()| Value::Null))
-                as crate::dialogs::confirm::Then
-        });
-        io::export_files_then(
-            app,
-            EXPORT_3D,
-            meshes,
-            Some(Box::new(move |app| write_both(app, None, pictures, &allowed).map(|()| Value::Null))),
-            retry,
-        )?;
-    } else if let Some((command, pictures)) = pictures {
-        io::save::allow_replacing(app, allowed);
-        io::export_files(app, command, pictures)?;
-    }
-    Ok(())
 }
 
 /// Create Sub-folders for the remembered settings `saved`, as Export for Screens opens on it: off

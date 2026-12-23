@@ -1515,6 +1515,19 @@ impl ScreenExportSettings {
         Some(Self { uid: st.uid, reverts: st.reverts, order: st.exports_started, settings })
     }
 
+    /// The settings of the active document with `folder` and Open Location after Export changed alone, for an export of 3D
+    /// assets without pictures. Create Sub-folders stays on in a document without settings, as it is there by default.
+    pub fn with_folder(s: &mut Session, folder: &str, open_location: bool) -> Option<Self> {
+        let mut settings = s.active()?.doc.export_settings.clone();
+        if settings.is_empty() {
+            settings.insert("subfolders".into(), json!(true));
+            settings.insert("folders".into(), json!("rows"));
+        }
+        settings.insert("folder".into(), json!(folder));
+        settings.insert("openLocation".into(), json!(open_location));
+        Self::prepare(s, &Value::Object(settings))
+    }
+
     /// Remember for the owning document unless it was closed, reverted, or a newer export completed.
     pub fn remember(self, s: &mut Session) {
         let Some(st) = s.document_mut(self.uid) else { return };

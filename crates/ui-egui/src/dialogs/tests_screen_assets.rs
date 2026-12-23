@@ -186,23 +186,32 @@ fn the_assets_tab_exports_meshes_beside_pictures() {
     assert_eq!((&saved["folders"], &saved["openLocation"]), (&json!("rows"), &json!(false)), "{saved}");
 }
 
-/// With 3D assets alone checked, the format rows are off, the presets menu stays on, and the export writes the mesh files
-/// without remembering picture settings. Checking a picture turns the rows on again.
+/// With 3D assets alone checked, the format rows and the pictures' names and sub-folders are off, the presets menu stays
+/// on, and the export writes the mesh files without remembering picture settings. Checking a picture turns them on again.
 #[test]
-fn only_3d_assets_turn_the_format_rows_off() {
-    let (app, _, [solid, flat]) = solid_and_flat(false, "usda");
+fn only_3d_assets_turn_the_picture_settings_off() {
+    let (mut app, _, [solid, flat]) = solid_and_flat(false, "usda");
     let dir = vectorcraft_testkit::TempDir::new("screens-only-3d");
+    set(&mut app, "subfolders", json!(true));
     let mut panel = dialog_panel(app);
+    let text = craft::ui::contract::Role::TEXT_INPUT;
     let rows = ["iOS", "Android", "Format Settings", "+ Add Scale"];
+    let names = |panel: &Panel| {
+        let check = panel.enabled_role("Create Sub-folders", craft::ui::contract::Role::CHECK_BOX);
+        [panel.enabled_role("Prefix:", text), panel.enabled_role("Filename Pattern", text), check]
+    };
     assert!(rows.iter().all(|name| panel.enabled(name)));
+    assert_eq!(names(&panel), [true; 3]);
     set(&mut panel.app(), "assets", json!([solid]));
     panel.frame();
     assert!(rows.iter().all(|name| !panel.enabled(name)));
+    assert_eq!(names(&panel), [false; 3]);
     assert!(!panel.enabled_role("Format", craft::ui::contract::Role::COMBO_BOX));
     assert!(panel.enabled("Format Presets"));
     set(&mut panel.app(), "assets", json!([solid, flat]));
     panel.frame();
     assert!(rows.iter().all(|name| panel.enabled(name)));
+    assert_eq!(names(&panel), [true; 3]);
     // Open Format Settings close once no picture is left checked.
     set(&mut panel.app(), "__settings", json!("jpg"));
     panel.frame();
@@ -216,10 +225,18 @@ fn only_3d_assets_turn_the_format_rows_off() {
     set(&mut panel.app(), "folder", json!(""));
     try_confirm(&mut panel.app()).unwrap_err();
     assert_eq!(kind(&panel.app()).as_deref(), Some(export_for_screens::KIND), "a folder is still needed");
-    set(&mut panel.app(), "folder", json!(dir.to_string_lossy().replace('\\', "/")));
+    let field_folder = json!(dir.to_string_lossy().replace('\\', "/"));
+    set(&mut panel.app(), "folder", field_folder.clone());
+    set(&mut panel.app(), "openLocation", json!(false));
     try_confirm(&mut panel.app()).unwrap();
     assert_eq!(files_under(&dir), ["Solid.usda"], "{}", panel.app().ui.status);
-    assert_eq!(panel.app().run("document.exportSettings", json!({})).unwrap()["settings"], json!({}));
+    // The document remembers where the files went, and nothing about pictures.
+    let saved = panel.app().run("document.exportSettings", json!({})).unwrap()["settings"].clone();
+    assert_eq!((&saved["folder"], &saved["openLocation"]), (&field_folder, &json!(false)), "{saved}");
+    assert!(saved.get("formats").is_none() && saved.get("prefix").is_none(), "{saved}");
+    panel.app().run("file.exportForScreens", json!({})).unwrap();
+    let opened = ["folder", "openLocation", "subfolders"].map(|key| field(&panel.app(), key));
+    assert_eq!(opened, [field_folder, json!(false), json!(true)]);
 }
 
 /// The web downloads the mesh file and the picture, each as itself.
@@ -228,6 +245,19 @@ fn the_web_downloads_meshes_and_pictures() {
     let (mut app, log, _) = solid_and_flat(true, "usda");
     try_confirm(&mut app).unwrap();
     assert_eq!(log.borrow().iter().map(|(name, _)| name.clone()).collect::<Vec<_>>(), ["Solid.usda", "Flat.png"]);
+    assert_eq!((kind(&app), app.ui.status.as_str()), (None, "Downloaded 2 files"));
+}
+
+/// On the web, pictures that cannot be made keep the mesh files from downloading too.
+#[test]
+fn a_web_export_downloads_nothing_when_a_half_fails() {
+    let (mut app, log, [solid, flat]) = solid_and_flat(true, "usda");
+    let pictures = |format: &str| ("document.exportForScreens", json!({"assets": [flat], "formats": [{"format": format}]}));
+    let mut write = |format| crate::panels::asset_export::write_assets(&mut app, Some(json!({"assets": [solid]})), Some(pictures(format)));
+    write("nope").unwrap_err();
+    assert!(log.borrow().is_empty(), "nothing downloaded");
+    write("png").unwrap();
+    assert_eq!(log.borrow().len(), 2);
 }
 
 /// Without assets the tab says where to collect them.

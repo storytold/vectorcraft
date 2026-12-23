@@ -1729,6 +1729,8 @@ fn joint_exports_encode_pictures_on_the_background_lane() {
             "failure" => {
                 assert!(!mesh.exists() && !picture.exists());
                 assert!(app.ui.status.contains("disk full"), "{}", app.ui.status);
+                let (message, detail) = crate::dialogs::confirm::open_message(&app).expect("a dialog says the export failed");
+                assert!(message.starts_with("Can't export") && detail.contains("disk full"), "{message} {detail}");
             }
             _ => {
                 assert!(std::fs::read(mesh).unwrap().starts_with(b"#usda"));
