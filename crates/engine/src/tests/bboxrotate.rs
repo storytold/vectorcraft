@@ -203,7 +203,7 @@ fn oblique_scale_tracks_the_x_axis_image() {
     assert!(near(angle(&s, g), 45.0));
     sel(&mut s, &[g]);
     s.execute("object.transform", &json!({"matrix": [1.5, -0.5, -0.5, 1.5, 0.0, 0.0]})).unwrap();
-    assert!(near(angle(&s, a).abs(), (1.0 / 3.0f64).atan().to_degrees()), "{} vs 18.43", angle(&s, a));
+    assert!(near(angle(&s, a), (1.0 / 3.0f64).atan().to_degrees()), "{} vs +18.43", angle(&s, a));
 }
 
 #[test]
