@@ -2429,7 +2429,9 @@ fn character_alignment_on_the_icf_lines_small_characters_up_with_the_largest_fac
     // No ideographs: the ICF is the em box.
     assert_eq!(db().face("Source Sans 3", "Regular").unwrap().icf_margins(), crate::IcfMargins::default());
     let Some(face) = db().face("Shippori Mincho", "Regular").filter(|f| f.family == "Shippori Mincho") else {
-        return; // no Japanese font here
+        assert!(std::env::var("CRAFT_FONTS_REQUIRED").as_deref() != Ok("1"), "Shippori Mincho is required");
+        eprintln!("SKIPPED: character_alignment_on_the_icf_lines_small_characters_up_with_the_largest_face; needs Shippori Mincho");
+        return;
     };
     let m = face.icf_margins();
     assert!([m.top, m.bottom, m.right, m.left].iter().all(|x| *x > 0.01 && *x < 0.2), "{m:?}");
