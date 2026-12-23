@@ -542,8 +542,8 @@ fn bounds_without(doc: &Document, left_out: &dyn Fn(&Node) -> bool) -> Option<Re
     let brushes = vectorcraft_brush::BrushLookup::default();
     let (with_used, used) = with_used_symbols(doc, &brushes).unzip();
     let (doc, used) = (with_used.as_ref().unwrap_or(doc), used.unwrap_or_default());
-    let is_used =
-        |name: &str| used.contains(name) || name.rsplit_once('\0').is_some_and(|(base, k)| used.contains(base) && k.parse::<usize>().is_ok());
+    let separator = free_separator(doc);
+    let is_used = |name: &str| used.contains(name) || name.rsplit_once(separator.as_str()).is_some_and(|(base, _)| used.contains(base));
     // The symbols instances show (the first of each name).
     let mut names = HashSet::new();
     let shown: Vec<usize> = doc.symbols.iter().enumerate().filter(|(_, s)| names.insert(s.name.as_str())).map(|(i, _)| i).collect();
@@ -561,7 +561,7 @@ fn bounds_without(doc: &Document, left_out: &dyn Fn(&Node) -> bool) -> Option<Re
     // that make those changes show instead.
     let variant = |symbol: &str, n: &Node| -> Option<String> {
         let k = sets.get(symbol)?.as_ref()?.iter().position(|c| *c == own_changes(n))?;
-        Some(format!("{symbol}\u{0}{k}"))
+        Some(format!("{symbol}{separator}{k}"))
     };
     let mut copies: Vec<(usize, &[&SymbolOverride])> = Vec::new();
     let remapped_doc = sets.values().flatten().any(|v| !v.is_empty()).then(|| {
@@ -580,7 +580,7 @@ fn bounds_without(doc: &Document, left_out: &dyn Fn(&Node) -> bool) -> Option<Re
             let Some(s) = d.symbols.get(*i).cloned() else { continue };
             for (k, c) in sets.get(s.name.as_str()).into_iter().flatten().flatten().enumerate() {
                 copies.push((d.symbols.len(), c.as_slice()));
-                let name = format!("{}\u{0}{k}", s.name);
+                let name = format!("{}{separator}{k}", s.name);
                 copy_placement(&mut d, &s.name, &name);
                 d.symbols.push(vectorcraft_doc::Symbol { name, ..s.clone() });
             }
@@ -654,6 +654,13 @@ fn bounds_without(doc: &Document, left_out: &dyn Fn(&Node) -> bool) -> Option<Re
     vectorcraft_render::encode::art_bounds_as_held(&d)
 }
 
+/// The shortest run of NUL characters that no symbol name of `doc` holds: a symbol's name followed
+/// by it and a suffix is a name that no symbol of `doc` has.
+fn free_separator(doc: &Document) -> String {
+    let longest = |name: &str| name.split(|c| c != '\0').map(str::len).max().unwrap_or(0);
+    "\0".repeat(doc.symbols.iter().map(|s| longest(&s.name)).max().unwrap_or(0) + 1)
+}
+
 /// Give symbol `to` of `d` the 9-slice guides and the natural size that symbol `from` has.
 fn copy_placement(d: &mut Document, from: &str, to: &str) {
     if let Some(guides) = d.symbol_nine_slice(from) {
@@ -719,7 +726,8 @@ impl MemberUse {
 /// override can give them paint.
 /// `None` when there is no such instance.
 fn with_used_symbols(doc: &Document, brushes: &vectorcraft_brush::BrushLookup) -> Option<(Document, HashSet<String>)> {
-    let copy = |symbol: &str| format!("{symbol}\u{0}used");
+    let separator = free_separator(doc);
+    let copy = |symbol: &str| format!("{symbol}{separator}used");
     let mut used = HashSet::new();
     let layers: Vec<_> = doc.layers.iter().map(|l| used_instances(doc, brushes, l, MemberUse::Nothing, &copy, &mut used)).collect();
     let arts: Vec<_> = doc

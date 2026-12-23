@@ -890,6 +890,32 @@ fn a_plot_of_the_arts_bounds_measures_an_instances_effect_by_its_whole_art() {
     }
 }
 
+/// The copies of a symbol that the bounds are measured on, for an instance's own effect and for the
+/// changes an instance makes to a dynamic symbol's art, never take the name of a symbol of the
+/// document, whatever characters its name holds.
+#[test]
+fn a_plot_of_the_arts_bounds_tells_its_symbol_copies_from_the_documents_symbols() {
+    use craft_geom::{Affine, Rect};
+    use vectorcraft_doc::{Document, Effect, SymbolOverride};
+
+    for (dynamic, taken) in [(false, "Dot\0used"), (true, "Dot\u{0}0")] {
+        let mut d = Document::new(400.0, 400.0);
+        let square = plot_rect(&mut d, Rect::new(10.0, 10.0, 30.0, 30.0), true);
+        let other = plot_rect(&mut d, Rect::new(1000.0, 10.0, 1020.0, 30.0), true);
+        plot_symbol(&mut d, "Dot", vec![square], dynamic);
+        plot_symbol(&mut d, taken, vec![other], false);
+        let mut instance = plot_instance(&mut d, "Dot", Affine::IDENTITY);
+        if dynamic {
+            instance.extras_mut().symbol_overrides = vec![SymbolOverride { path: vec![0], opacity: Some(0.5), ..Default::default() }];
+        } else {
+            instance.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 0.0}), visible: true });
+        }
+        plot_on_layer(&mut d, instance);
+        let b = super::export_art_bounds(&d, "hpgl").unwrap();
+        assert!((b.x0 - 10.0).abs() < 1e-6 && (b.x1 - 30.0).abs() < 1e-6, "{taken:?}: {b:?}");
+    }
+}
+
 /// A transparent layer stays out of the art used by an instance's own effect unless its opacity
 /// override shows the layer.
 #[test]
