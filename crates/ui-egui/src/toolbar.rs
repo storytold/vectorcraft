@@ -14,7 +14,7 @@ use craft::behavior::overlay::Side;
 use craft::behavior::{EditEvent, IconId, Mixed};
 use craft::color_ui::ui::{PaintChip, PaintChipSize};
 use craft::draw::ui::transform::{SizeUnit, TransformField, TransformFields, TransformGroups, TransformRow, TransformSource};
-use craft::ui::buttons::{ActiveLook, Button, ControlPlace, IconButton, RibbonLook};
+use craft::ui::buttons::{Button, ControlPlace, IconButton, RibbonLook};
 use craft::ui::choice::Checkbox;
 use craft::ui::contract::{Bind, BodyCx, Entry, Gap, MemoKey, MemoProps, MemoView, Outbox, Props as _, Show as _, ShowContainer as _, Tracked};
 use craft::ui::display::Divider;
@@ -734,12 +734,12 @@ fn show_rail(app: &mut VectorcraftApp, ui: &mut Ui, owner: Owner, at: GroupAt, m
     // that shows the rail.
     let measuring = craft::ui::runtime::measure::active(ui.ctx());
     let reveal = (matches!(at, GroupAt::Show(_)) && !measuring).then(|| locate::take_reveal(&mut app.ui, &home, holds)).flatten();
-    // The current tool in production's pressed fill, with no accent edge. A rail too short for its tools shows its
-    // scroll bar with the pointer away too, so the hidden tools can be found.
+    // The current tool shows on as every other icon button does. A rail too short for its tools shows its scroll bar
+    // with the pointer away too, so the hidden tools can be found.
     let mut rail = ToolRail::new(name, &model.slots, &current, &model.last_used)
         .opens(opens)
         .tips(&cards)
-        .active_look(ActiveLook::Pressed)
+        .active_look(crate::theme::active_look(&app.session.prefs))
         .density(density)
         .bar_at_rest();
     if let Some(tool) = &located {
