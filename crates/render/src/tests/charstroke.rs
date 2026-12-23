@@ -600,3 +600,47 @@ fn a_symbols_character_stroke_keeps_its_miter_spike_in_views_and_groups() {
     assert!(body[0] < 200, "the group draws the wedge at half strength: {body:?}");
     assert_eq!(spike, body, "the group keeps the spike");
 }
+
+/// Area type whose line starts 20 pt left of its frame, with a 1 pt red stroke painted by a 44 pt
+/// round nib, is drawn in a view that holds only the brush art along the first letter: alone, in a
+/// group, as a symbol's art and in a repeat.
+#[test]
+fn a_view_of_only_the_brush_art_along_hanging_glyphs_draws_it() {
+    use vectorcraft_doc::{Appearance, RepeatKind, RepeatSpec, Symbol, TileType};
+    let mut d = Document::new(400.0, 100.0);
+    let mut lib = vectorcraft_brush::library(&d);
+    let Some(vectorcraft_brush::BrushKind::Calligraphic(c)) = lib.iter_mut().find(|b| b.name == "3 pt. Round").map(|b| &mut b.kind) else {
+        panic!("the 3 pt. Round brush")
+    };
+    c.size = 44.0;
+    vectorcraft_brush::store(&mut d, &lib);
+    let mut t = TextObject::point(Point::new(0.0, 0.0), "Plan A", CharStyle { size: 20.0, ..Default::default() });
+    t.xf = Affine::IDENTITY;
+    t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(300.0, 10.0, 390.0, 60.0)) };
+    t.para.left_indent = -20.0;
+    t.cached_bounds = None;
+    let mut text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+    let mut stroke = Appearance::basic(Paint::None, Paint::solid(Color::rgb(1.0, 0.0, 0.0)), 1.0);
+    stroke.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+    text.appearance = stroke.into();
+    let text = Arc::new(text);
+    let kind = RepeatKind::Grid { h_spacing: 0.0, v_spacing: 0.0, rows: 1, cols: 1, grid_type: TileType::Grid, flip_rows: false, flip_cols: false };
+    d.symbols.push(Symbol { dynamic: false, name: "Type".into(), art: text.clone() });
+    let objects = [
+        ("type", (*text).clone()),
+        ("group", Node::group(d.alloc_id(), vec![text.clone()])),
+        ("symbol", Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Type".into(), xf: Affine::IDENTITY })),
+        ("repeat", Node::new(d.alloc_id(), NodeKind::Repeat(RepeatSpec { kind, source: vec![text] }))),
+    ];
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let layer = d.layers[0].id;
+    for (what, n) in objects {
+        let mut d = d.clone();
+        d.insert(Some(layer), 0, n).unwrap();
+        // The letters start about 18 pt left of the frame and the nib paints 22 pt past them. The
+        // view ends 34 pt left of the frame.
+        let view = Renderer::new().render(&d, 10, 20, Affine::translate((-256.0, -10.0)), &opts);
+        let p = view.pixel(7, 10);
+        assert!(p[0] > 200 && p[1] < 100, "{what}: {p:?}");
+    }
+}

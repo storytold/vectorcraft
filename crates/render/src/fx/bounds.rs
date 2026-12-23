@@ -1377,7 +1377,8 @@ fn placed_type_reach(symbols: &SymbolBoxes, n: &Node) -> f64 {
 /// effects in its symbols' art into the paths it draws, in Outline view too, so when `n` holds one,
 /// the effects in symbol art are measured as Preview draws them ([`art_effects_reach_in`]). With
 /// `culls`, for bounds that leave room rather than measure what is drawn, type counts as far as it
-/// can paint past its box as `n` places it ([`placed_type_reach`]), in symbol art too.
+/// can paint past its box as `n` places it ([`placed_type_reach`]), in symbol art too. Brush art
+/// along glyphs starts where they end, so the room of brushed type is the two together.
 fn live_content_reach(symbols: &SymbolBoxes, n: &Node, culls: bool) -> f64 {
     if !vectorcraft_doc::live::is_live(n)
         || matches!(&n.kind, NodeKind::Repeat(r) if matches!(&r.kind, vectorcraft_doc::RepeatKind::Repeater(g) if g.clipped))
@@ -1386,14 +1387,16 @@ fn live_content_reach(symbols: &SymbolBoxes, n: &Node, culls: bool) -> f64 {
     }
     let mut baked = false;
     n.walk(&mut |c| baked |= matches!(&c.kind, NodeKind::Envelope { options, .. } if options.distort_appearance));
-    let mut reach = if culls { placed_type_reach(symbols, n) } else { 0.0 };
+    let type_reach = if culls { placed_type_reach(symbols, n) } else { 0.0 };
+    let mut reach = type_reach;
     n.walk_art(&mut |c| {
+        let glyphs = if matches!(c.kind, NodeKind::Text(_) | NodeKind::SymbolInstance { .. }) { type_reach } else { 0.0 };
         let own = match painted_cull_bounds(symbols, c) {
             Some(b) => match (b, c.visual_bounds_with(symbols)) {
                 (Some(b), Some(v)) => [v.x0 - b.x0, v.y0 - b.y0, b.x1 - v.x1, b.y1 - v.y1].into_iter().fold(0.0, f64::max),
                 _ => 0.0,
             },
-            None => art_effects_reach_in(symbols, c, baked).max(path_effects_reach(symbols, c)) + crate::brush_fx::pad(symbols, c),
+            None => art_effects_reach_in(symbols, c, baked).max(path_effects_reach(symbols, c)).max(glyphs) + crate::brush_fx::pad(symbols, c),
         };
         reach = reach.max(own);
     });
