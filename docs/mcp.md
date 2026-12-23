@@ -8310,9 +8310,10 @@ already walks Image Trace. Short agent entry points:
 ```
 - The Symbols panel menu's Select All Unused: `symbol.unused` (a query) lists the symbols nothing places, in panel
   order, and the panel shows them selected; its Delete Symbol then deletes them all, asked once, in one undo step.
-  Instances in the art (opacity masks included), graph designs, pattern tiles (with the tiles that pattern editing's
-  Cancel puts back) and the art of the document's brushes count, and so do the instances in the art of a symbol that
-  is used; a symbol placed only inside an unused symbol is unused too.
+  Instances, inline graphics (`text.insertInline`) and the graphics on 3D effects (a type path's included) in the art
+  (opacity masks included), graph designs, pattern tiles (with the tiles that pattern editing's Cancel puts back) and
+  the art of the document's brushes count, and so do those in the art of a symbol that is used; a symbol placed only
+  inside an unused symbol is unused too.
 - The Symbols panel menu's Sort by Name: `symbol.sortByName` (`{}`) puts the document's symbols in name order,
   ignoring case, as one undo step; symbols whose names differ only in case keep their order. `symbol.list` and the
   panel list the symbols in the new order, the current symbol stays current, and instances are
@@ -9919,9 +9920,9 @@ checked as that effect's. It is one undo step. Any other `threeDType` value, or 
 
 `threeD.addGraphic {name?, ids?|id?}` keeps the selected art as a new document symbol and leaves the art as it is: the
 3D and Materials panel's Add as Single Graphic. A given `name` is made unique among the symbols. Without one the name is
-`Graphic`, or the first `Graphic N` that no symbol has and nothing in the document still names after its symbol was
-deleted: 3D objects and instances in the art, in the art of symbols, patterns, graph designs, brushes and opacity
-masks, and graphic styles.
+`Graphic`, or the first `Graphic N` (`N` from 2) that no symbol has and nothing in the document still names after its
+symbol was deleted: 3D effects (a type path's included), instances and inline graphics in the art, in the art of
+symbols, patterns, graph designs, brushes and opacity masks, and graphic styles.
 It returns `{name}`; `symbol.delete` with that name deletes the graphic, as the panel's Delete Graphic does. Several
 objects are taken as `symbol.new` takes them, in stacking order and each once. An id that names no object, a
 `name` that is not a string or is empty, or any other key, is refused.

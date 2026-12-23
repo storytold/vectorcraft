@@ -168,20 +168,27 @@ fn instances_in<'a>(nodes: impl IntoIterator<Item = &'a Node>) -> Vec<NodeId> {
     v
 }
 
-/// The symbols an instance in `n` (its opacity masks included) places, pushed onto `out`.
+/// The symbols the instances, inline graphics and 3D graphics in `n` (its opacity masks included)
+/// place, pushed onto `out`.
 fn art_symbols(n: &Node, out: &mut Vec<String>) {
     vectorcraft_doc::swatches::walk_with_masks(n, &mut |m| {
-        if let NodeKind::SymbolInstance { symbol, .. } = &m.kind {
-            out.push(symbol.clone());
+        match &m.kind {
+            NodeKind::SymbolInstance { symbol, .. } => out.push(symbol.clone()),
+            NodeKind::Text(t) => {
+                out.extend(t.runs.iter().filter_map(|r| r.inline.as_ref()).map(|inline| inline.symbol.clone()));
+                // The type path has effects of its own.
+                out.extend(t.type_path_paint.as_deref().into_iter().flat_map(vectorcraft_render::effects::appearance_graphic_symbols));
+            }
+            _ => {}
         }
         // A graphic on a 3D object draws its symbol's art too.
         out.extend(vectorcraft_render::effects::graphic_symbols(m));
     });
 }
 
-/// The symbols that instances and 3D graphics outside the symbols' own art name: in the art (opacity
-/// masks included), graph designs, pattern tiles and the tiles that pattern editing's Cancel puts
-/// back, the art of the document's brushes, and graphic styles.
+/// The symbols that instances, inline graphics and 3D graphics outside the symbols' own art name: in
+/// the art (opacity masks included), graph designs, pattern tiles and the tiles that pattern
+/// editing's Cancel puts back, the art of the document's brushes, and graphic styles.
 fn placed_symbols(d: &Document) -> Vec<String> {
     let mut out = vec![];
     let lib = brush::library(d);
