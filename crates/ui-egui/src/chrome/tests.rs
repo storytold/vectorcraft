@@ -2115,13 +2115,7 @@ fn the_gear_tool_s_control_bar_sets_the_teeth_of_the_tool_and_the_selected_gear(
     };
     let steps = bar.app().session.active().unwrap().history.undo.len();
     bar.click("Teeth");
-    let select_all = egui::Event::Key {
-        key: egui::Key::A,
-        physical_key: None,
-        pressed: true,
-        repeat: false,
-        modifiers: egui::Modifiers::COMMAND,
-    };
+    let select_all = egui::Event::Key { key: egui::Key::A, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND };
     bar.frame(vec![select_all]).frame(vec![egui::Event::Text("20".into())]).key(egui::Key::Enter).settle();
     assert_eq!(bar.app().session.tool_options()["teeth"], json!(20));
     assert!(matches!(teeth(&bar), Some(vectorcraft_doc::Figure::Gear { teeth: 20, .. })), "{:?}", teeth(&bar));
