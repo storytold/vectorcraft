@@ -379,7 +379,9 @@ fn import_variables_takes_only_a_file_the_script_may_read() {
 #[test]
 fn import_variables_refuses_hostile_libraries_before_any_edit() {
     // One of them is nested 300 deep.
-    vectorcraft_testkit::with_stack(2 << 20, || refuse_hostile_libraries());
+    vectorcraft_testkit::with_stack(2 << 20, || {
+        refuse_hostile_libraries();
+    });
 }
 
 fn refuse_hostile_libraries() {

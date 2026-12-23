@@ -2961,7 +2961,9 @@ fn a_variable_library_keeps_bound_variables_of_every_kind() {
 #[test]
 fn malformed_variable_libraries_are_refused() {
     // Two of them are nested 300 deep.
-    vectorcraft_testkit::with_stack(2 << 20, || refuse_malformed_libraries());
+    vectorcraft_testkit::with_stack(2 << 20, || {
+        refuse_malformed_libraries();
+    });
 }
 
 fn refuse_malformed_libraries() {
