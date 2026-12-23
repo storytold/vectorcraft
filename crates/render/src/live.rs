@@ -119,6 +119,48 @@ fn fills_triangle(c: &Node) -> bool {
     if c.extras().mask.is_some() { shape_masked_image(c, im, Some(&triangle)) } else { plain_image(image, im, Some(&triangle)) }
 }
 
+/// Pieces of mesh-warped images as a file holds them so that they draw as on the canvas: those of
+/// one image that follow each other in a group that `outlines` of that image clips.
+pub struct JoinedPieces {
+    /// For each piece, its image (an index into [`Self::outlines`]) and the piece reaching past its
+    /// triangle. `None` for a piece drawn on its own.
+    pub pieces: Vec<Option<(usize, Node)>>,
+    /// The area that the pieces of each image show together.
+    pub outlines: Vec<BezPath>,
+}
+
+/// The pieces of mesh-warped images `pieces`, a group's members in paint order, each reaching
+/// `reach` points past its triangle ([`crate::effects::spread_warp_piece`]). An image is joined only
+/// when each of its pieces, clipped by its shape alone, paints that shape whole: pieces that opacity
+/// masks cut and those of an image whose pixels are small beside `reach` stop at the image's frame,
+/// and an outline over them would draw the image's outer edge too light. A piece the warp squeezed
+/// to a line stays with the pieces around it, and a hidden one is no part of the outline.
+pub fn joined_warp_pieces(pieces: &[Arc<Node>], reach: f64) -> JoinedPieces {
+    let WarpImages { pieces: shown, image_of, outlines } = WarpImages::new(pieces.iter().filter(|c| c.visible).cloned().collect());
+    let within = crate::effects::warp_pieces_edge_over(&shown, &image_of, reach);
+    let mut whole = vec![true; outlines.len()];
+    let mut before = None;
+    let mut joined: Vec<Option<(usize, Node)>> = Vec::with_capacity(shown.len());
+    for ((c, image), within) in shown.iter().zip(&image_of).zip(within) {
+        if crate::effects::collapsed_warp_piece(c) {
+            joined.push(before.map(|image| (image, Node::clone(c))));
+            continue;
+        }
+        let wide = image.filter(|_| painted_straight(c)).zip(crate::effects::spread_warp_piece(c, reach, within));
+        if let Some((image, wide)) = &wide
+            && !fills_triangle(wide)
+            && let Some(whole) = whole.get_mut(*image)
+        {
+            *whole = false;
+        }
+        before = wide.as_ref().map(|(image, _)| *image);
+        joined.push(wide);
+    }
+    let mut joined = joined.into_iter().map(|piece| piece.filter(|(image, _)| whole.get(*image).is_some_and(|whole| *whole)));
+    let pieces = pieces.iter().map(|c| if c.visible { joined.next().flatten() } else { None }).collect();
+    JoinedPieces { pieces, outlines }
+}
+
 /// Per-renderer cache of evaluated live objects: (live node, its evaluation, [`Found`], whether a
 /// trimmed stroke fell back to keeping its lobes), a
 /// [`MeshEntry`] per mesh node and subdivision level, and a [`Walk`] per node whose key
