@@ -775,6 +775,7 @@ impl Renderer {
             proof: if original.is_some() { None } else { f.opts.proof.clone().filter(|p| p.separations.is_none()) },
             overprint_preview: original.is_none() && f.opts.overprint_preview,
             coverage_opacity: false,
+            coverage_bands: false,
             ..f.opts.clone()
         };
         let frame = Frame {
