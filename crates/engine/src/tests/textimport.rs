@@ -564,8 +564,14 @@ fn malformed_docx_fails_cleanly() {
     };
     let r = place(&mut s, "a.docx", &nested(100)).unwrap();
     assert_eq!(placed(&s, &r).0, "shallow");
-    let e = place(&mut s, "a.docx", &nested(5000)).unwrap_err();
+    let (e, steps) = vectorcraft_testkit::with_stack(1 << 20, || {
+        let mut s = session();
+        place(&mut s, "a.docx", &nested(100)).unwrap();
+        let e = place(&mut s, "a.docx", &nested(5000)).unwrap_err();
+        (e, s.doc().unwrap().history.undo.len())
+    });
     assert!(e.contains("nests elements more than 256 deep"), "{e}");
+    assert_eq!(steps, 1, "only the placed file's undo step");
     // A font name is cut to 256 bytes.
     let long = format!(r#"<w:p><w:r><w:rPr><w:rFonts w:ascii="{}"/></w:rPr><w:t>font</w:t></w:r></w:p>"#, "é".repeat(1000));
     let r = place(&mut s, "a.docx", &store(&[("word/document.xml", document(&long).as_bytes())])).unwrap();

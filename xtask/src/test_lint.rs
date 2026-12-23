@@ -141,6 +141,12 @@
 //!   cover those imports and every line of the function that rewrites the file.
 //! - `clock-step`: test code that moves a `SystemTime` by a duration that is not a whole number of
 //!   100 ns steps, which Windows rounds down ([`clock_step`]).
+//! - `deep-stack`: a test that nests its input 200 levels deep or more on the stack its thread
+//!   happens to have ([`deep_stack`]).
+//! - `link-time`: a comparison of two whole documents that each link a file the test has just
+//!   written: a link read within 2 s of the write keeps no file time ([`link_time`]).
+//! - `path-word`: an assertion that looks for a word in a status or an error, when the path of the
+//!   test's temporary folder can hold that word ([`path_word`]).
 //! - `shared-folder`: two tests of a file that use one folder under the system temporary folder,
 //!   when one of them removes it ([`shared_process`]).
 //! - `shared-color`: a unit test that assigns a document color profile or changes Color Settings in
@@ -176,8 +182,12 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 mod clock_step;
+mod deep_stack;
 mod document_date;
+mod link_time;
 mod os_paths;
+mod path_word;
+mod reach;
 mod shared_process;
 
 /// Test files that read Rust source on purpose: they audit the source tree.
@@ -248,13 +258,16 @@ pub enum Rule {
     VerbatimPath,
     StampRace,
     ClockStep,
+    DeepStack,
+    LinkTime,
+    PathWord,
     SharedFolder,
     SharedColor,
     DocumentDate,
 }
 
 impl Rule {
-    pub const ALL: [Rule; 25] = [
+    pub const ALL: [Rule; 28] = [
         Rule::AllUnguarded,
         Rule::OnlyWeak,
         Rule::SelfCompare,
@@ -277,6 +290,9 @@ impl Rule {
         Rule::VerbatimPath,
         Rule::StampRace,
         Rule::ClockStep,
+        Rule::DeepStack,
+        Rule::LinkTime,
+        Rule::PathWord,
         Rule::SharedFolder,
         Rule::SharedColor,
         Rule::DocumentDate,
@@ -306,6 +322,9 @@ impl Rule {
             Rule::VerbatimPath => "verbatim-path",
             Rule::StampRace => "stamp-race",
             Rule::ClockStep => "clock-step",
+            Rule::DeepStack => "deep-stack",
+            Rule::LinkTime => "link-time",
+            Rule::PathWord => "path-word",
             Rule::SharedFolder => "shared-folder",
             Rule::SharedColor => "shared-color",
             Rule::DocumentDate => "document-date",
@@ -344,6 +363,13 @@ impl Rule {
             Rule::ClockStep => {
                 "step a `SystemTime` by a whole multiple of 100 ns (`Duration::from_nanos(100)`): Windows counts it in 100 ns steps and drops the rest"
             }
+            Rule::DeepStack => {
+                "run the walk on a thread with an explicit `stack_size`: the runner sets a test thread's stack, and frames are larger on Windows"
+            }
+            Rule::LinkTime => {
+                "give each file an old modification time (`set_modified`) before the test links it: a link read within 2 s of the write keeps no time"
+            }
+            Rule::PathWord => "compare the whole text, or look for a phrase of the message that the folder's path does not hold",
             Rule::SharedFolder => {
                 "give each test a folder of its own (`vectorcraft_testkit::TempDir`, or another name): `cargo test` runs the tests of a crate side by side"
             }
@@ -2675,6 +2701,9 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(stamp_race_hits(&file, inherited_cfgs));
     hits.extend(os_paths::hits(&file, inherited_cfgs));
     hits.extend(clock_step::hits(&file, inherited_cfgs));
+    hits.extend(deep_stack::hits(&file));
+    hits.extend(link_time::hits(&file));
+    hits.extend(path_word::hits(&file));
     hits.extend(shared_process::hits(&file, inherited_cfgs));
     hits.extend(document_date::hits(&file));
     let allows = allows(src, &file.m);
