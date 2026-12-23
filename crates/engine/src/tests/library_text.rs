@@ -317,6 +317,41 @@ fn the_selected_characters_are_added() {
     assert_eq!(names(&mut s), ["Sale now", "now"]);
 }
 
+/// Some of the characters of area type become point type; all of them are the object, which keeps its
+/// frame.
+#[test]
+fn area_type_keeps_its_frame_when_all_its_characters_are_selected() {
+    let mut s = session();
+    let id =
+        run(&mut s, "text.create", json!({"x": 10, "y": 10, "text": "Sale now", "size": 12, "area": {"width": 150, "height": 60}}))["id"].clone();
+    let id = NodeId(id.as_u64().unwrap());
+    run(&mut s, "library.create", json!({"name": "Copy"}));
+    for (start, name) in [(0, "Whole"), (5, "Part")] {
+        edit(&mut s, id, start, 8);
+        run(&mut s, "library.add", json!({"kind": "text", "name": name}));
+    }
+    run(&mut s, "file.new", json!({"width": 400, "height": 400}));
+    let whole = placed(&run(&mut s, "library.use", json!({"kind": "text", "item": "Whole"})));
+    assert_eq!(frame_size(&obj(&s, whole)), (150, 60));
+    let part = placed(&run(&mut s, "library.use", json!({"kind": "text", "item": "Part"})));
+    assert!(matches!(obj(&s, part).kind, TextKind::Point));
+}
+
+/// A text that a full library holds is reported as there already; another one is refused.
+#[test]
+fn a_full_library_still_finds_the_text_it_holds() {
+    let (mut s, id) = sale();
+    let other = text(&mut s, "Other");
+    let file: Value = serde_json::from_str(run(&mut s, "library.export", json!({}))["data"].as_str().unwrap()).unwrap();
+    let texts: Vec<Value> =
+        std::iter::once(file["texts"][0].clone()).chain((1..10_000).map(|i| json!({"name": format!("T{i}"), "data": "AAAA"}))).collect();
+    run(&mut s, "library.import", json!({"data": json!({"name": "Full", "texts": texts}).to_string()}));
+    let r = run(&mut s, "library.add", json!({"kind": "text", "ids": [id.0]}));
+    assert_eq!((&r["name"], &r["existing"]), (&json!("Sale now"), &json!(true)));
+    let e = s.execute("library.add", &json!({"kind": "text", "ids": [other.0]})).unwrap_err().to_string();
+    assert!(e.contains("10000 items"), "{e}");
+}
+
 /// Two threaded area type frames holding `story`.
 fn threaded(s: &mut Session, story: &str) -> (NodeId, NodeId) {
     let a = run(s, "text.create", json!({"x": 10, "y": 10, "text": story, "size": 12, "area": {"width": 150, "height": 60}}))["id"].clone();
@@ -366,13 +401,20 @@ fn the_caret_follows_text_placed_inline_into_the_next_frame() {
     let (a, b) = threaded(&mut s, &story);
     let at = obj(&s, a).plain_text().len() - 1;
     edit(&mut s, a, at, at);
-    run(&mut s, "library.use", json!({"kind": "text", "item": "Long", "place": "inline"}));
+    let r = run(&mut s, "library.use", json!({"kind": "text", "item": "Long", "place": "inline"}));
     let (first, second) = (obj(&s, a).plain_text().len(), obj(&s, b).plain_text());
     let o = s.tool_options();
     let caret = o["start"].as_u64().unwrap() as usize;
     assert_eq!((&o["editing"], &o["end"]), (&json!(b.0), &o["start"]));
     assert_eq!(first + caret, at + "many more words ".len() * 12);
     assert!(second[..caret].ends_with("many more words "), "{second}");
+    assert_eq!(r, json!({"kind": "text", "id": b.0, "caret": caret}), "the reply names the caret's frame");
+
+    // The same without the Type tool, into the frame named.
+    run(&mut s, "edit.undo", json!({}));
+    s.select_tool("selection", ViewInfo::default()).unwrap();
+    let named = run(&mut s, "library.use", json!({"kind": "text", "item": "Long", "place": "inline", "id": a.0, "start": at}));
+    assert_eq!(named, r);
 }
 
 /// After Select All in threaded text the item takes the place of the whole text.
@@ -384,8 +426,10 @@ fn text_placed_inline_replaces_the_whole_story_selected() {
     edit(&mut s, b, 0, 0);
     run(&mut s, "select.all", json!({}));
     assert_eq!(s.tool_options()["story"], json!([a.0, b.0]));
-    run(&mut s, "library.use", json!({"kind": "text", "item": "Sale now", "place": "inline"}));
+    let r = run(&mut s, "library.use", json!({"kind": "text", "item": "Sale now", "place": "inline"}));
     assert_eq!((obj(&s, a).plain_text().as_str(), obj(&s, b).plain_text().as_str()), ("Sale now", ""));
+    let o = s.tool_options();
+    assert_eq!((&r["id"], &r["caret"]), (&o["editing"], &o["start"]), "the reply names the caret's frame");
     assert_eq!(last_use(&s)["selectedText"]["clear"], json!([b.0]), "a replay replaces the whole text too");
 }
 

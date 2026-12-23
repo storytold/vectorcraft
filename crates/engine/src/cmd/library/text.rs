@@ -217,14 +217,30 @@ fn place_inline(s: &mut Session, p: &Value, kept: &Clipboard) -> Result<Value> {
         refresh_bounds(t);
         Ok(at)
     })?;
+    // Threaded text flows on in the edit: the caret goes to the frame its place is in.
+    let at = story_start + at;
+    let (frame, local) = story_place(s, id, at);
     if caret.is_some() {
-        // Threaded text flows on in the edit: the caret goes to the frame its place is in.
-        super::super::panelcmds::select_story_range(s, id, story_start + at, story_start + at)?;
+        super::super::panelcmds::select_story_range(s, id, at, at)?;
     } else if recorded.is_some() {
         // A replay selects the frame the caret went to.
-        super::super::panelcmds::keep_changed_selection(s, id, (story_start + at).saturating_sub(1), 1, false)?;
+        super::super::panelcmds::keep_changed_selection(s, id, at.saturating_sub(1), 1, false)?;
     }
-    Ok(json!({ "id": id.0, "caret": at }))
+    Ok(json!({ "id": frame.0, "caret": local }))
+}
+
+/// The frame that holds byte `at` of the story of type object `id`, and the byte's place in it. A
+/// byte between two frames is in `id` when that is one of them, else in the first, as
+/// [`select_story_range`](super::super::panelcmds::select_story_range) puts the caret.
+fn story_place(s: &Session, id: NodeId, at: usize) -> (NodeId, usize) {
+    let (mut start, mut found) = (0, None);
+    for (frame, len) in super::super::panelcmds::story_frames(s, id) {
+        if (start..=start + len).contains(&at) && (found.is_none() || frame == id) {
+            found = Some((frame, at - start));
+        }
+        start += len;
+    }
+    found.unwrap_or((id, at))
 }
 
 /// The type object `id` of `d`; `None` when it is another object, an error when there is none.

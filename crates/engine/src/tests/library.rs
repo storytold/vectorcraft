@@ -804,6 +804,26 @@ fn run_size(s: &Session, id: &Value) -> f64 {
     }
 }
 
+/// A style whose name is over 256 characters, as an imported file's second style of a 256-character
+/// name is, keeps it in the document, so using the style again finds it there.
+#[test]
+fn a_library_style_with_a_long_name_is_added_to_the_document_once() {
+    let mut s = session();
+    let long = "n".repeat(256);
+    let two = |a: Value, b: Value| json!([{"name": long, "attrs": a}, {"name": long, "attrs": b}]);
+    let char_styles = two(json!({"size": 31.0}), json!({"size": 32.0}));
+    let para_styles = two(json!({"left_indent": 4.0}), json!({"left_indent": 5.0}));
+    let data = json!({"name": "Long", "charStyles": char_styles, "paraStyles": para_styles});
+    run(&mut s, "library.import", json!({"data": data.to_string()}));
+    let t = run(&mut s, "text.create", json!({"x": 10, "y": 50, "text": "Body", "size": 9}))["id"].clone();
+    run(&mut s, "select.set", json!({"ids": [t]}));
+    let second = format!("{long} 2");
+    for time in ["first", "second"] {
+        assert_eq!(run(&mut s, "library.use", json!({"kind": "paraStyle", "item": second}))["style"], second, "{time}");
+        assert_eq!(run(&mut s, "library.addToCharacterStyles", json!({"item": second}))["style"], second, "{time}");
+    }
+}
+
 /// Add to Character Styles puts a library character style into the document's character styles
 /// without applying it, with or without type selected, in one undo step; the same style there is
 /// reused without a step, and a name taken by other attributes gets a number. A bad call changes
@@ -1619,6 +1639,37 @@ fn color_themes_are_organized_like_other_items() {
     run(&mut s, "library.removeItem", json!({"kind": "colorTheme", "item": "Order"}));
     assert_eq!(names(&mut s), ["Brights"]);
     assert_eq!(groups(&mut s), [("Set".into(), refs(&[("colorTheme", "Brights")]))]);
+}
+
+/// A name longer than a library file keeps is cut when the theme is added, its number included, so
+/// the theme is in its group after the file is read again.
+#[test]
+fn a_long_theme_name_is_cut_when_the_theme_is_added() {
+    let mut s = job_theme();
+    run(&mut s, "swatch.newGroup", json!({"name": "Pale", "colors": [{"swatch": "Kiss-cut", "tint": 20}]}));
+    run(&mut s, "library.createGroup", json!({"name": "Set"}));
+    let kept = ["n".repeat(256), format!("{} 2", "n".repeat(254))];
+    for (from, name) in ["Brights", "Pale"].into_iter().zip(&kept) {
+        let r = run(&mut s, "library.add", json!({"kind": "colorTheme", "colorGroup": from, "name": "n".repeat(300), "group": "Set"}));
+        assert_eq!((&r["name"], &r["existing"]), (&json!(name), &json!(false)), "{from}");
+    }
+    let data = run(&mut s, "library.export", json!({}))["data"].clone();
+    run(&mut s, "library.import", json!({"data": data}));
+    assert_eq!(groups(&mut s), [("Set".into(), refs(&[("colorTheme", &kept[0]), ("colorTheme", &kept[1])]))]);
+}
+
+/// A theme that a full library holds is reported as there already; another one is refused.
+#[test]
+fn a_full_library_still_finds_the_theme_it_holds() {
+    let mut s = job_theme();
+    let theme = run(&mut s, "library.get", json!({}))["colorThemes"][0].clone();
+    let other = |i: usize| json!({"name": format!("T{i}"), "colors": [{"name": "Red", "color": {"model": "rgb", "r": 1, "g": 0, "b": 0}}]});
+    let themes: Vec<Value> = std::iter::once(theme).chain((1..10_000).map(other)).collect();
+    run(&mut s, "library.import", json!({"data": json!({"name": "Full", "colorThemes": themes}).to_string()}));
+    let r = run(&mut s, "library.add", json!({"kind": "colorTheme", "colorGroup": "Job"}));
+    assert_eq!((&r["name"], &r["existing"]), (&json!("Job"), &json!(true)));
+    let e = s.execute("library.add", &json!({"kind": "colorTheme", "colorGroup": "Brights"})).unwrap_err().to_string();
+    assert!(e.contains("10000 items"), "{e}");
 }
 
 /// A file written before color themes loads without any, and a library without themes writes no list

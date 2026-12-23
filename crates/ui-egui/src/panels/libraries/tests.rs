@@ -1001,6 +1001,29 @@ fn graphic_thumbnails_decode_a_few_a_frame_and_once() {
     assert_eq!(decoded(&mut panel), 0, "a shown thumbnail is not decoded again");
 }
 
+/// An item that takes the name another one had shows its own thumbnail, also when the two are of the
+/// same length.
+#[test]
+fn an_item_renamed_to_an_earlier_name_shows_its_own_thumbnail() {
+    let (red, blue) = (
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC",
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYPgPAAEDAQAIicLsAAAAAElFTkSuQmCC",
+    );
+    assert_eq!(red.len(), blue.len());
+    let mut app = app();
+    let file = json!({"name": "Brand", "texts": [{"name": "A", "data": "AAAA", "thumbnail": red}, {"name": "B", "data": "AAAB", "thumbnail": blue}]});
+    app.run("library.import", json!({"data": file.to_string()})).unwrap();
+    let mut panel = Harness::new(app, show);
+    panel.frame();
+    assert_eq!(decoded(&mut panel), 0, "both show");
+    for (item, name) in [("A", "Old"), ("B", "A")] {
+        panel.app().run("library.renameItem", json!({"kind": "text", "item": item, "name": name})).unwrap();
+    }
+    let again: usize = (0..4).map(|_| decoded(&mut panel)).sum();
+    assert!(panel.shows("Old") && panel.shows("A") && !panel.shows("B"));
+    assert_eq!(again, 2, "each is decoded under its new name");
+}
+
 /// The kinds of the shapes the frame paints, in the order they are drawn.
 type Drawn = Vec<std::mem::Discriminant<Shape>>;
 

@@ -10884,9 +10884,9 @@ the pattern links to it. A pattern the document holds with its art linked to the
 reused. `library.get` lists them as `gradients: [{name, gradient}]` and `patterns: [{name, pattern, thumbnail}]`.
 
 A color theme is a color group of one to five colors ([help page](https://helpx.adobe.com/illustrator/using/creative-cloud-libraries-sync-share-assets.html)).
-`library.add {kind: "colorTheme", colorGroup, name?}` adds color group `colorGroup` of the document as one, named after
-the group: Add to Library in the group's context menu and in the Swatches panel menu (with that group alone selected) runs
-it. Each color keeps its swatch's name and its own color model, and a spot swatch or a tint of one keeps its ink and tint,
+`library.add {kind: "colorTheme", colorGroup, name?}` adds color group `colorGroup` of the document as one, named `name`,
+or after the group without it: Add to Library in the group's context menu and in the Swatches panel menu (with that group
+alone selected) runs it. Each color keeps its swatch's name and its own color model, and a spot swatch or a tint of one keeps its ink and tint,
 as a spot color item does. A tint of Registration keeps its link, with `[Registration]` as its `spot`. A group with no
 color or with more than five is an error, and a theme with the same colors, inks and tints in the same order is reported
 as `existing`, whatever its swatches are named. `library.get` lists them as `colorThemes: [{name, colors}]`, each color
@@ -10906,20 +10906,24 @@ library that holds some and shows its other items; when it changes and saves tha
 A text item keeps the characters of one type object with their formatting, their character and paragraph styles and the
 resources they use ([help page](https://helpx.adobe.com/illustrator/desktop/design-with-text/fonts-and-scripts/add-and-use-text-and-character-styles-in-libraries.html)).
 `library.add {kind: "text", ids?, name?}` adds the type object that `ids` or the selection names, or, while the Type tool
-edits type and `ids` is left out, its selected characters as point type (at a caret: the whole object). Text in the
+edits type and `ids` is left out, its selected characters as point type (at a caret, or with
+all its characters selected: the whole object, in its own shape). Text in the
 panel's + menu runs it, and so does dropping one type object on the panel's items; with Ctrl (Command on a Mac) held at
 the drop, the object is added as a graphic. Several frames of one threaded text add all of its text in the shape of its
 first frame. Anything else, and type without characters, is an error. The object's effects and its own appearance
 (opacity, blend mode, added fills and strokes, the paint of a type path) are not kept, and the reply's `warning` says
 when it had any: add it as a graphic to keep them.
-The item is named after the object, else after the first line that shows something, up to 32 characters, else `Text`.
+The item is named `name`; without it, after the object, else after the first line that shows something, up to 32 characters, else `Text`.
 `library.get` lists them as `texts: [{name, thumbnail}]`.
 `library.use {kind: "text", item, place?, center?}` places one. `place: "copy"` (the default) places it on `center` with
 its formatting and styles, as a graphic is placed. `"withoutStyles"` places its text with the default character and
 paragraph attributes, no styles and Dynamic Text off; line breaks, inline symbols, ruby and the shape of the type stay. `"inline"` puts its
 text with its formatting into the type the Type tool edits, over the selected characters or at the caret, or into type
-object `id` over the bytes `start`..`end` (one of them alone is a caret; without them, the end of its text), and returns
-`{id, caret}`. `clear` names other frames whose text goes, as in `text.editRange`. The journal records the
+object `id` over the bytes `start`..`end` (one of them alone is a caret; without them, the end of its text). When `id` is the
+type the Type tool edits and both are left out, the text replaces the selected characters or goes in at the caret: give the
+length of its text in bytes as `start` to append. It returns `{id, caret}`, the type object and the byte in it where the
+caret goes, after the text put in. In threaded text that can be another frame than the one the text was put into; at the
+boundary of two frames it is the one the text was put into. `clear` names other frames whose text goes, as in `text.editRange`. The journal records the
 Type tool's place as `selectedText` (`{id, start, end, clear?}`), which a replay reads and a recorded action leaves out.
 Each is one undo step. Any other `place` is an error. In the panel these are Place Copy, Place Without Styles and Place Inline (enabled while the Type tool
 edits type) in the item's context menu; a double click, or a drop on the canvas, places a copy. The name, the point type
