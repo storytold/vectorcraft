@@ -977,13 +977,14 @@ impl<'a> Reader<'a> {
     }
 
     /// Lend `sub`, a reader of a definition, what this import may still spend on laying out blends
-    /// and checking envelopes and aligned dashes ([`Reader::take_back_budgets`] takes back what is
-    /// left).
+    /// and checking envelopes, aligned dashes and moved objects ([`Reader::take_back_budgets`] takes
+    /// back what is left).
     fn lend_budgets(&mut self, sub: &mut Reader<'_>) {
         sub.blend_budget = self.blend_budget;
         sub.envelope_checks = self.envelope_checks;
         sub.envelope_spent = std::mem::take(&mut self.envelope_spent);
         sub.dash_checks = self.dash_checks;
+        sub.move_checks = self.move_checks;
     }
 
     /// Take back from `sub` what [`Self::lend_budgets`] lent it, less what it spent.
@@ -992,6 +993,7 @@ impl<'a> Reader<'a> {
         self.envelope_checks = sub.envelope_checks;
         self.envelope_spent = std::mem::take(&mut sub.envelope_spent);
         self.dash_checks = sub.dash_checks;
+        self.move_checks = sub.move_checks;
     }
 
     /// In a pattern's definition, the operands of its first operator start with its head,
@@ -1420,6 +1422,29 @@ mod tests {
         let mut reader = Reader::new(b"");
         reader.define_brush_art(format!("(A)\n0 A\n{}", blend()).as_bytes());
         assert!(reader.blend_budget < super::super::types::BLEND_BUDGET, "a brush's blend");
+    }
+
+    /// Objects in symbols' definitions whose effect moves more than their outline are checked within
+    /// the import's one count of checks.
+    #[test]
+    fn moved_objects_in_symbol_definitions_spend_the_imports_checks() {
+        use crate::import::ai::tests::{moved_masked, moved_style};
+        // Whether symbol `One` holds a live Transform when it is read with `checks` left, and what
+        // is left after it.
+        let read = |checks: usize| {
+            let mut reader = Reader::new(b"");
+            let styles = moved_style().replace("%AI9_BeginArtStyles\n", "").replace("%AI9_EndArtStyles\n", "");
+            reader.styles = crate::import::ai::style::art_styles(styles.as_bytes());
+            reader.move_checks = checks;
+            reader.define_symbol(symbol_section("One", &moved_masked()).as_bytes());
+            let mut live = false;
+            for s in &reader.doc.symbols {
+                s.art.walk(&mut |n| live |= n.appearance.effects.iter().any(|e| e.id == "distort.transform"));
+            }
+            (live, reader.move_checks)
+        };
+        assert_eq!(read(3), (true, 1), "one check for the group and one for its masked member");
+        assert_eq!(read(1), (false, 0), "with too few left, it keeps its look");
     }
 
     /// Envelopes in symbols' definitions are checked within the import's one count of checks.

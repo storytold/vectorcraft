@@ -10417,8 +10417,8 @@ const GRADIENT_G: &str = "%AI5_BeginGradient: (G)\n(G) 0 2 Bd\n[\n%_1 0 50 0 Bs\
 
 #[test]
 fn an_object_whose_outline_moves_away_from_its_gradient_keeps_its_drawn_look() {
-    // GUARDS: a gradient stays where it is placed while Transform, Twist or Free Distort moves the
-    // outline, so the live object lost the gradient its drawn look shows.
+    // GUARDS: an object with a gradient took an effect that moves the outline whatever its drawn look
+    // shows. The looks here show no gradient.
     let gradient = Some("Bb\n0 0 0 0 Bh\n1 (G) 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB\n");
     let hidden_rect = rect_path(20.0, 20.0, 60.0, 50.0).replace('\n', "\n%_");
     let object = format!(
@@ -10449,6 +10449,186 @@ fn an_object_whose_outline_moves_away_from_its_gradient_keeps_its_drawn_look() {
     let a = art(&r.doc);
     assert!(matches!(a[0].kind, NodeKind::Path { .. }), "{a:#?}");
     assert!(matches!(fill(&a[0]), Paint::Gradient(_)), "{:?}", fill(&a[0]));
+}
+
+/// `object` with style `Bent` after its drawn look `look`.
+fn bent(look: &str, object: &str) -> String {
+    format!("0 Ae\nu\n{look}U\n%_{}\n1 (Bent) XW\n", object.trim_end().replace('\n', "\n%_"))
+}
+
+/// [`bent`] on a group of `members`.
+fn bent_group(look: &str, members: &str) -> String {
+    bent(look, &format!("0 Ae\nu\n{members}U\n"))
+}
+
+/// The rectangle from (`x`, `y`) to (`x` + `w`, `y` + `h`) filled with gradient `G` from its left
+/// edge plus `from` over `length` points, at `angle` degrees.
+fn shaded_rect([x, y, w, h]: [f64; 4], from: f64, angle: f64, length: f64) -> String {
+    let start = x + from;
+    format!("Bb\n1 (G) {start} {y} {angle} {length} 1 0 0 1 0 0 Bg\n{}f\n0 BB\n", rect_path(x, y, x + w, y + h))
+}
+
+/// The dictionary of the object before it with a linked, clipping opacity mask: a white rectangle
+/// from (`x`, `y`) to (`x` + `w`, `y` + `h`).
+fn mask_of([x, y, w, h]: [f64; 4]) -> String {
+    format!(
+        "/ArtDictionary :\n/Mask :\n1 /Bool (Linked) ,\nX=\n1 g\n{}f\nX+\n(Art) ,\n1 /Bool (Clipping) ,\n; (AI9_Mask) ,\n;\n",
+        rect_path(x, y, x + w, y + h)
+    )
+}
+
+/// A blue rectangle 40 × 30 pt with its left edge at `x`, and an opacity mask that shows the 20 pt
+/// of it from `mask`.
+fn masked_rect(x: f64, mask: f64) -> String {
+    format!("{BLUE}{}f\n{}", rect_path(x, 20.0, x + 40.0, 50.0), mask_of([mask, 20.0, 20.0, 30.0]))
+}
+
+/// The art styles section of [`moved_masked`]: Transform moves the group 20 pt to the right.
+pub(super) fn moved_style() -> String {
+    distort_styles("Adobe Transform", MOVE_20, None)
+}
+
+/// A group with style `Bent` that holds a [`masked_rect`], and its drawn look.
+pub(super) fn moved_masked() -> String {
+    bent_group(&masked_rect(40.0, 40.0), &masked_rect(20.0, 20.0))
+}
+
+/// Transform's entries for a move of 20 pt to the right that leaves patterns where they are.
+const MOVE_20: &str = "20 /Real (moveH_Pts) ,\n0 /Bool (transformPatterns) ,\n";
+
+/// Read `art_` with `styles`, and check that its one object is live with effect `id`, or its drawn
+/// look when `id` is `None`.
+fn read_bent(what: &str, styles: &str, art_: &str, id: Option<&str>) -> Arc<Node> {
+    let r = read_ok(&format!("{DOTS}{GRADIENT_G}{styles}{}", layer(art_)));
+    let a = art(&r.doc);
+    let [object] = a.as_slice() else { panic!("{what}: {a:#?}") };
+    let ids: Vec<_> = object.appearance.effects.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(ids, id.into_iter().collect::<Vec<_>>(), "{what}: {:?}", r.warnings);
+    assert_eq!(r.warnings.iter().any(|w| w.contains("drawn look")), id.is_none(), "{what}: {:?}", r.warnings);
+    object.clone()
+}
+
+#[test]
+fn a_gradient_that_moves_with_the_outline_as_in_the_drawn_look_keeps_the_effect_live() {
+    // GUARDS: an object with a gradient came in as its drawn look whatever its Transform or Free
+    // Distort did with it.
+    let gradient = Some("Bb\n0 0 0 0 Bh\n1 (G) 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB\n");
+    let object = shaded_rect([20.0, 20.0, 40.0, 30.0], 0.0, 0.0, 40.0);
+    let shifted = free_distort_keys([[40.0, 50.0], [80.0, 50.0], [40.0, 20.0], [80.0, 20.0]]);
+    for (name, keys, id) in [("Adobe Transform", MOVE_20, "distort.transform"), ("Adobe Free Distort", shifted.as_str(), "distort.freeDistort")] {
+        let styles = distort_styles(name, keys, gradient);
+        let moved = shaded_rect([40.0, 20.0, 40.0, 30.0], 0.0, 0.0, 40.0);
+        let n = read_bent(name, &styles, &bent(&moved, &object), Some(id));
+        assert!(matches!(n.kind, NodeKind::Path { .. }) && matches!(fill(&n), Paint::Gradient(_)), "{name}: {n:#?}");
+        // A look whose gradient starts where the object has it, 20 pt to the left of the moved outline.
+        let left = shaded_rect([40.0, 20.0, 40.0, 30.0], -20.0, 0.0, 40.0);
+        read_bent(name, &styles, &bent(&left, &object), None);
+    }
+    // A long gradient left behind by a small part of its length, and the same object hidden.
+    let styles = distort_styles("Adobe Transform", MOVE_20, gradient);
+    let long = |x: f64, from: f64| shaded_rect([x, 0.0, 400.0, 100.0], from, 0.0, 400.0);
+    read_bent("a long gradient", &styles, &bent(&long(20.0, 0.0), &long(0.0, 0.0)), Some("distort.transform"));
+    read_bent("a long gradient left behind", &styles, &bent(&long(20.0, -20.0), &long(0.0, 0.0)), None);
+    let styles = distort_styles("Adobe Transform", MOVE_20, None);
+    let hidden = format!("1 Xw\n{}0 Xw\n", bent_group(&long(20.0, 0.0), &long(0.0, 0.0)));
+    assert!(!read_bent("a hidden group", &styles, &hidden, Some("distort.transform")).visible);
+}
+
+#[test]
+fn members_with_gradients_and_patterns_that_move_as_in_the_drawn_look_keep_the_effect_live() {
+    // GUARDS: a group with a gradient or a pattern in it came in as its drawn look whatever its
+    // Transform did with it.
+    let styles = distort_styles("Adobe Transform", MOVE_20, None);
+    let shaded = |x: f64| shaded_rect([x, 20.0, 40.0, 30.0], 0.0, 0.0, 40.0);
+    let n = read_bent("a gradient", &styles, &bent_group(&shaded(40.0), &shaded(20.0)), Some("distort.transform"));
+    assert!(matches!(fill(&n.children().unwrap()[0]), Paint::Gradient(_)), "{n:#?}");
+    // The dots are 8 pt apart, so tiles 20 pt to the right draw between where they were.
+    let dotted = |x: f64, tile: f64| format!("(Dots) 0 0 1 1 0 0 0 0 0 [1 0 0 1 {tile} 0] p\n{}f\n", rect_path(x, 20.0, x + 40.0, 50.0));
+    let along = distort_styles("Adobe Transform", &MOVE_20.replace("0 /Bool", "1 /Bool"), None);
+    for (what, styles, tile) in [("patterns that stay", &styles, 0.0), ("patterns that move", &along, 20.0)] {
+        let n = read_bent(what, styles, &bent_group(&dotted(40.0, tile), &dotted(20.0, 0.0)), Some("distort.transform"));
+        assert!(matches!(fill(&n.children().unwrap()[0]), Paint::Pattern { .. }), "{what}: {n:#?}");
+        read_bent(what, styles, &bent_group(&dotted(40.0, 20.0 - tile), &dotted(20.0, 0.0)), None);
+    }
+}
+
+#[test]
+fn opacity_masks_that_move_with_the_outline_keep_the_effect_live() {
+    // GUARDS: an object with an opacity mask, or a group with one in it, came in as its drawn look
+    // whatever its Transform did with it.
+    let styles = distort_styles("Adobe Transform", MOVE_20, BLUE_FILL);
+    let object = |mask: [f64; 4]| format!("{BLUE}{}f\n{}", rect_path(20.0, 20.0, 60.0, 50.0), mask_of(mask));
+    let look = format!("{BLUE}{}f\n", rect_path(40.0, 20.0, 80.0, 50.0));
+    // The object's own mask, which its drawn look doesn't have: one that shows all of the object
+    // wherever it is, and one that hides part of what the look draws.
+    let n = read_bent("a mask that hides nothing", &styles, &bent(&look, &object([-100.0, -100.0, 300.0, 300.0])), Some("distort.transform"));
+    assert!(n.extras().mask.is_some(), "the object keeps its mask: {n:#?}");
+    read_bent("a mask that hides a part", &styles, &bent(&look, &object([20.0, 20.0, 20.0, 30.0])), None);
+    // A masked member, whose look has its mask too, moved with it or left where it was.
+    let turn = distort_styles("Adobe Twirl", "0 /Real (angle) ,\n", None);
+    for (what, styles, x, id) in [("moved", &moved_style(), 40.0, "distort.transform"), ("twisted", &turn, 20.0, "distort.twist")] {
+        let member = masked_rect(20.0, 20.0);
+        let n = read_bent(what, styles, &bent_group(&masked_rect(x, x), &member), Some(id));
+        assert!(n.children().unwrap()[0].extras().mask.is_some(), "{what}: {n:#?}");
+        read_bent(what, styles, &bent_group(&masked_rect(x, x + 20.0), &member), None);
+    }
+}
+
+#[test]
+fn members_with_effects_of_their_own_keep_the_groups_effect_live_where_both_draw_as_the_look() {
+    // GUARDS: a group with an effect on a member came in as its drawn look whatever both effects do.
+    let own = distort_styles("Adobe Transform", "5 /Real (moveH_Pts) ,\n0 /Bool (transformPatterns) ,\n", BLUE_FILL).replace("(Bent)", "(Inner)");
+    let styles = distort_styles("Adobe Transform", MOVE_20, None).replace("%AI9_EndArtStyles\n", own.strip_prefix("%AI9_BeginArtStyles\n").unwrap());
+    let rect = |x: f64| format!("{BLUE}{}f\n", rect_path(x, 20.0, x + 40.0, 50.0));
+    // The member moved 5 pt by its own effect, and the group 20 pt more.
+    let member = format!("0 Ae\nu\n{}U\n{}1 (Inner) XW\n", rect(25.0), rect(20.0));
+    let n = read_bent("both", &styles, &bent_group(&rect(45.0), &member), Some("distort.transform"));
+    let members = n.children().unwrap();
+    assert_eq!(members.len(), 1, "{n:#?}");
+    assert_eq!(members[0].appearance.effects[0].params["moveH"].as_f64(), Some(5.0), "{n:#?}");
+    // A look without the member's own move.
+    read_bent("the group's alone", &styles, &bent_group(&rect(40.0), &member), None);
+}
+
+#[test]
+fn a_small_member_drawn_another_way_keeps_a_large_groups_drawn_look() {
+    // GUARDS: the difference was counted against the whole group, where a small member's gradient
+    // that runs the other way is within what may differ.
+    let styles = distort_styles("Adobe Transform", MOVE_20, None);
+    let group = |x: f64, from: f64, angle: f64| {
+        format!("{BLUE}{}f\n{}", rect_path(x, 0.0, x + 100.0, 100.0), shaded_rect([x + 110.0, 0.0, 8.0, 8.0], from, angle, 8.0))
+    };
+    let members = group(0.0, 0.0, 0.0);
+    read_bent("the same gradient", &styles, &bent_group(&group(20.0, 0.0, 0.0), &members), Some("distort.transform"));
+    read_bent("a gradient turned round", &styles, &bent_group(&group(20.0, 8.0, 180.0), &members), None);
+    // A member as large as the rest whose opacity mask shows a small part of it, the mask left where
+    // it was in the look.
+    let group = |x: f64, mask: f64| {
+        let far = rect_path(x + 110.0, 0.0, x + 210.0, 100.0);
+        format!("{BLUE}{}f\n{far}f\n{}", rect_path(x, 0.0, x + 100.0, 100.0), mask_of([mask, 40.0, 8.0, 8.0]))
+    };
+    let members = group(0.0, 150.0);
+    read_bent("the mask moved", &styles, &bent_group(&group(20.0, 170.0), &members), Some("distort.transform"));
+    read_bent("the mask left behind", &styles, &bent_group(&group(20.0, 150.0), &members), None);
+    // The group's own opacity mask, which its look doesn't have, hides a small member.
+    let two = |x: f64| format!("{BLUE}{}f\n{}f\n", rect_path(x, 0.0, x + 100.0, 100.0), rect_path(x + 110.0, 0.0, x + 118.0, 8.0));
+    let masked = |w: f64| bent(&two(20.0), &format!("0 Ae\nu\n{}U\n{}", two(0.0), mask_of([-100.0, -100.0, w, 300.0])));
+    read_bent("a mask that shows both", &styles, &masked(400.0), Some("distort.transform"));
+    read_bent("a mask that hides the small one", &styles, &masked(225.0), None);
+    // The opacity mask of a group in the group shows all of one member and a small part of another,
+    // which the look has elsewhere.
+    let squares = |x: f64| format!("{BLUE}{}f\n{}f\n", rect_path(x, 0.0, x + 100.0, 100.0), rect_path(x + 110.0, 0.0, x + 210.0, 100.0));
+    let part = |x: f64, y: f64| {
+        let shown = rect_path(x, 0.0, x + 100.0, 100.0) + "f\n" + &rect_path(x + 150.0, y, x + 158.0, y + 8.0);
+        let mask =
+            format!("/ArtDictionary :\n/Mask :\n1 /Bool (Linked) ,\nX=\nu\n1 g\n{shown}f\nU\nX+\n(Art) ,\n1 /Bool (Clipping) ,\n; (AI9_Mask) ,\n;\n");
+        format!("u\n{}U\n{mask}", squares(x))
+    };
+    read_bent("the same part", &styles, &bent_group(&part(20.0, 40.0), &part(0.0, 40.0)), Some("distort.transform"));
+    read_bent("another part", &styles, &bent_group(&part(20.0, 70.0), &part(0.0, 40.0)), None);
+    // A member too small for the comparison to show.
+    let group = |x: f64| format!("{BLUE}{}f\n{}", rect_path(x, 0.0, x + 1000.0, 1000.0), shaded_rect([x + 1010.0, 0.0, 3.0, 3.0], 0.0, 0.0, 3.0));
+    read_bent("a speck", &styles, &bent_group(&group(20.0), &group(0.0)), None);
 }
 
 /// A group with style `Bent`, its drawn look one path, holding a red and a blue square.
