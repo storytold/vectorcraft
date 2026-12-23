@@ -274,15 +274,6 @@ impl Tones {
         let (x, y) = (x.min(self.w.saturating_sub(1)), y.min(self.h.saturating_sub(1)));
         self.v.get(y * self.w + x).map_or(0.0, |v| f64::from(*v))
     }
-
-    /// The tone at pixel (`x`, `y`) and its slope per document unit along the document's axes.
-    pub(super) fn slope(&self, x: usize, y: usize, place: &Place) -> (f64, Vec2) {
-        let gx = 0.5 * (self.get(x + 1, y) - self.get(x.saturating_sub(1), y));
-        let gy = 0.5 * (self.get(x, y + 1) - self.get(x, y.saturating_sub(1)));
-        // Per pixel → per document unit: through the transpose of the document → pixel map.
-        let [a, b, c, d, _, _] = place.to_px.as_coeffs();
-        (self.get(x, y), Vec2::new(gx * a + gy * b, gx * c + gy * d))
-    }
 }
 
 /// A random value in [-1, 1) for the `size`-point cell holding `q`; `k` picks one of several.
