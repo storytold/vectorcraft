@@ -1318,13 +1318,13 @@ mod tests {
     }
 
     /// A pick of a "…" command whose menu bar item gives params opens that item's dialog, Smart
-    /// Punctuation opens its dialog and Smooth opens its slider; nothing changes until the dialog
-    /// is confirmed.
+    /// Punctuation opens its dialog, Smooth opens its slider and Cut… opens Cut; nothing changes
+    /// until the dialog is confirmed.
     #[test]
     fn a_pick_opens_the_dialog_its_menu_item_opens() {
         type Opened = fn(&VectorcraftApp) -> bool;
         let any: Opened = |app| app.any_dialog_open();
-        let expected: [(&str, Opened); 6] = [
+        let expected: [(&str, Opened); 7] = [
             ("object.path.cleanUp", any),
             ("object.mesh.create", any),
             ("type.smartPunctuation", |app| {
@@ -1337,6 +1337,10 @@ mod tests {
             ("view.snapToPixel.options", |app| {
                 app.dialogs()
                     .is_some_and(|d| d.with(|h| h.open_dialogs().iter().any(|d| d.key.as_deref() == Some(crate::dialogs::pixel_snap_options::KIND))))
+            }),
+            // File › Cut… stands in for Export Cut File, which is no result: its OK asks where to save.
+            ("ui.cutDialog", |app| {
+                app.dialogs().is_some_and(|d| d.with(|h| h.open_dialogs().iter().any(|d| d.key.as_deref() == Some(crate::dialogs::cut::KIND))))
             }),
         ];
         for (id, opened) in expected {
@@ -1967,12 +1971,12 @@ mod tests {
     }
 
     /// The commands that write nothing when they run with no params (the library saves, Export for
-    /// Screens, Save Metadata Template, and Save Color Table), the ones that change
+    /// Screens, Save Metadata Template, Save Color Table and Export Cut File), the ones that change
     /// nothing (Automatic Plane Positioning without `at` or `clear`, Set New Art Appearance without
     /// a setting), and Apply Repeater Geometry (which fails without a `name` or `data`) are no
     /// results, and Add Command cannot add a toolbar button for them. The UI commands that open
-    /// the dialogs of the four library saves and of Export for Screens stay results, and toolbars
-    /// hold them.
+    /// the dialogs of the four library saves, of Export for Screens and of Cut stay results, and
+    /// toolbars hold them.
     #[test]
     fn commands_that_need_a_path_or_a_name_are_no_results() {
         let listed: std::collections::HashSet<String> = items().into_iter().map(|(_, id)| id).collect();
@@ -1987,12 +1991,20 @@ mod tests {
             "document.exportForWeb.saveColorTable",
             "perspective.plane.infer",
             "object.repeater.geometry.apply",
+            "cut.export",
         ] {
             assert!(crate::shortcut_editor::needs_a_value(id), "{id} needs a value");
             assert!(!listed.contains(id), "{id} is no result");
             assert!(!crate::custom_toolbars::items::can_hold(id), "a toolbar holds no {id} button");
         }
-        for id in ["ui.saveSymbolLibrary", "ui.saveBrushLibrary", "ui.saveSwatchLibrary", "ui.saveGraphicStyleLibrary", "file.exportForScreens"] {
+        for id in [
+            "ui.saveSymbolLibrary",
+            "ui.saveBrushLibrary",
+            "ui.saveSwatchLibrary",
+            "ui.saveGraphicStyleLibrary",
+            "file.exportForScreens",
+            "ui.cutDialog",
+        ] {
             assert!(listed.contains(id), "{id} stays");
             assert!(crate::custom_toolbars::items::can_hold(id), "a toolbar holds {id}");
         }
