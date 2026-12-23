@@ -1383,14 +1383,21 @@ pub(super) fn painted(n: &Node) -> Option<Rect> {
     craft_geom::union_opt(Some(b), vectorcraft_render::effect_bounds(&no_symbols.symbol_boxes(), n))
 }
 
+/// Where the effects `fx` on art over `bounds` paint: each around what the ones before it painted.
+fn effects_spread(fx: &[effects::RasterFx], bounds: Rect) -> Rect {
+    fx.iter().fold(bounds, |b, fx| {
+        let o = fx.outset(b);
+        b.inflate(o, o)
+    })
+}
+
 /// The largest pixels that the effects `fx` on art over `bounds` run on when it is drawn on `grid`:
 /// larger ones than its own on a large object.
 fn effects_pixels(fx: &[effects::RasterFx], bounds: Rect, grid: effects::PixelGrid) -> effects::PixelGrid {
     if fx.is_empty() {
         return grid;
     }
-    let around = fx.iter().map(|fx| fx.outset(bounds)).sum::<f64>();
-    effects::PixelGrid { px: vectorcraft_render::effect_pixel(bounds.inflate(around, around), grid.px), ..grid }
+    effects::PixelGrid { px: vectorcraft_render::effect_pixel(effects_spread(fx, bounds), grid.px), ..grid }
 }
 
 /// The largest pixels that art over `bounds` with the effects `fx` is drawn in on `grid`: a
@@ -1403,7 +1410,7 @@ pub(super) fn effects_grid(fx: &[effects::RasterFx], bounds: Rect, grid: effects
 /// ([`effects::RasterFx::carries`]).
 pub(super) fn effects_carry(fx: &[effects::RasterFx], bounds: Rect, grid: effects::PixelGrid) -> Vec<f64> {
     let grid = effects_pixels(fx, bounds, grid);
-    fx.iter().enumerate().map(|(i, one)| one.carries(bounds, grid.before(&fx[i + 1..]))).collect()
+    fx.iter().enumerate().map(|(i, one)| one.carries(effects_spread(&fx[..i], bounds), grid.before(&fx[i + 1..]))).collect()
 }
 
 /// Where art in `n` can lie that `n` or its effects and those of its fills and strokes paint on
@@ -1837,6 +1844,23 @@ mod tests {
         let source = effects_source(&n, page, page, effects::PixelGrid { px: 3.0, line: 1.0 });
         let far = 7.0 + 7.5 * std::f64::consts::SQRT_2;
         assert!((source.x0 + far).abs() < 1e-9 && (source.y1 - 10.0 - far).abs() < 1e-9, "{source:?}");
+    }
+
+    /// A zoomed Radial Blur of 100 paints half the diagonal of what it runs on past it, so each one
+    /// makes a square 1 + √2 times as wide, and the next one paints that much farther.
+    #[test]
+    fn effects_are_measured_around_what_the_ones_before_them_paint() {
+        let zoom = Effect { id: "blur.radial".into(), params: serde_json::json!({"amount": 100, "method": "zoom"}), visible: true };
+        let fx = effects::raster_effects(&[zoom.clone(), zoom]);
+        let (side, grid) = (4000.0, effects::PixelGrid { px: 1.0, line: 1.0 });
+        let square = |side: f64| Rect::new(0.0, 0.0, side, side);
+        let wider = 1.0 + std::f64::consts::SQRT_2;
+        let carries = effects_carry(&fx, square(side), grid);
+        let first = side * std::f64::consts::FRAC_1_SQRT_2;
+        assert!((carries[0] - first).abs() < 1e-6 && (carries[1] - first * wider).abs() < 1e-6, "{carries:?}");
+        let px = vectorcraft_render::effect_pixel(square(side * wider * wider), grid.px);
+        assert!(px > grid.px, "the art is drawn in larger pixels");
+        assert!((effects_pixels(&fx, square(side), grid).px - px).abs() < 1e-9, "the pixels of what both paint: {px}");
     }
 
     #[test]

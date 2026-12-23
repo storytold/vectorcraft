@@ -620,6 +620,36 @@ pub(super) fn looks_around(fx: &RasterFx, line: f64, px: f64) -> Option<f64> {
     }
 }
 
+/// The smallest scale (raster pixels a device pixel) that a raster of content cropped to `w` × `h`
+/// device pixels, the reach of its effects included, is drawn at within `budget` pixels and
+/// [`crate::MAX_RASTER_SIDE`] a side. The raster a drag keeps covers up to twice that area within
+/// [`DRAG_PIXEL_BUDGET`].
+pub(super) fn crop_scale((w, h): (f64, f64), budget: f64, dragging: bool) -> f64 {
+    let budget = if dragging { budget.min(0.5 * DRAG_PIXEL_BUDGET) } else { budget };
+    (budget / (w * h)).sqrt().min(f64::from(crate::MAX_RASTER_SIDE) / w.max(h)).min(1.0)
+}
+
+/// How far (device pixels) from a pixel the content deciding it after the effects of `chain` lies
+/// ([`looks_around`]) in a `w` × `h` view with pixels `px` across, and two pixels more; `None` when
+/// anywhere in the object. Some effects look a few pixels of their raster around, and those are
+/// larger where the view and what lies that far around it are drawn at a lower scale
+/// ([`crop_scale`]).
+pub(super) fn chain_margin(chain: &[&RasterFx], line: f64, px: f64, (w, h): (f64, f64), budget: f64, dragging: bool) -> Option<f64> {
+    let around = |drawn: f64| chain.iter().try_fold(2.0, |m, fx| looks_around(fx, line, drawn).map(|d| m + d / px));
+    let mut m = around(px)?;
+    // A wider margin lowers the scale a little more. A few rounds settle it.
+    for _ in 0..16 {
+        let k = crop_scale((w + 2.0 * m, h + 2.0 * m), budget, dragging);
+        let wider = if k < 1.0 { around(px / k)? } else { m };
+        let grown = wider - m;
+        m = m.max(wider);
+        if grown.is_nan() || grown < 0.01 {
+            break;
+        }
+    }
+    Some(m)
+}
+
 /// The part of the content (document units) that the effects `after` it need to draw `visible`: an
 /// effect paints past the content, and may take colors from farther away than it paints.
 pub(super) fn read_window(visible: Rect, after: &[RasterFx], line: f64, px: f64) -> Rect {

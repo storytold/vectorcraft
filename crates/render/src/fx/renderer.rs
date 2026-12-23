@@ -9,9 +9,9 @@ use super::entries::{Content, Drawn, FX_RASTER_BUDGET, FxGeom, Inputs, Kept, Mad
 use super::pixels::FilterReach;
 use super::predicates::{evaluates_live, is_container, rasterize_bounds, reads_outside, shifted};
 use super::raster::{
-    BandRasterRequest, DRAG_PIXEL_BUDGET, MAX_RASTERIZE, PIXEL_BUDGET, ViewCrop, add_rasterize_band_fallbacks, band_work_fallbacks, content_changing,
-    doc_raster_ppi, effect_paint, effect_rgb, image_size, linear_key, note_band_work_fallback, pan_margin, rasterize_band_fallbacks, read_window,
-    shade_filter, shadow_filter, silhouette, transparent_bitmap,
+    BandRasterRequest, DRAG_PIXEL_BUDGET, MAX_RASTERIZE, PIXEL_BUDGET, ViewCrop, add_rasterize_band_fallbacks, band_work_fallbacks, chain_margin,
+    content_changing, crop_scale, doc_raster_ppi, effect_paint, effect_rgb, image_size, linear_key, note_band_work_fallback, pan_margin,
+    rasterize_band_fallbacks, read_window, shade_filter, shadow_filter, silhouette, transparent_bitmap,
 };
 use super::work::ShortShadow;
 use super::{
@@ -1268,7 +1268,14 @@ impl Renderer {
                 // When the split comes after the Rasterize, the shadows and glows after it and the
                 // content each draw the content before the split. The first draw makes the image,
                 // and the others draw the one it keeps.
-                let window = read_window(f.visible, after, line, f.px);
+                // Where `pixel_content` draws the view and the margin around it at a lower scale, the
+                // effects look a few of its larger pixels around.
+                let shown = f.view.transform_rect_bbox(f.visible);
+                let (w, h) = (shown.width(), shown.height());
+                let chain: Vec<&RasterFx> = after.iter().filter(content_changing).collect();
+                let k = chain_margin(&chain, line, f.px, (w, h), PIXEL_BUDGET, f.opts.dragging)
+                    .map_or(1.0, |m| crop_scale((w + 2.0 * m, h + 2.0 * m), PIXEL_BUDGET, f.opts.dragging));
+                let window = read_window(f.visible, after, line, f.px / k);
                 let frame = last_over.then_some((f.view, f.px));
                 // One of several placements of a path's Rasterize image ([`Self::draw_staged`])
                 // starts from the image on its own grid that the placements share.

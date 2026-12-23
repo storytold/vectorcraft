@@ -7093,6 +7093,27 @@ fn a_view_keeps_the_content_that_glass_after_it_shifts_in() {
     assert!((window(&edges, 3.0).x1 - view.x1 - far).abs() < 1e-9, "{:?}", window(&edges, 3.0));
 }
 
+/// A raster cropped to the view and drawn at a lower scale has larger pixels than the view's. The
+/// margin around it holds the few of them that Glowing Edges and Glass look around.
+#[test]
+fn a_coarse_raster_holds_what_the_effects_look_around_in_its_own_pixels() {
+    use super::raster::{chain_margin, crop_scale, looks_around};
+    let fx = |id: &str, params: serde_json::Value| vectorcraft_effects::raster_effects(&[Effect { id: id.into(), params, visible: true }]);
+    let edges = fx("stylize.glowingEdges", json!({"edgeWidth": 1, "smoothness": 1}));
+    // Several look farther together, and the margin for that lowers the scale again.
+    let chain = [vec![edges; 6].concat(), fx("distort.glass", json!({}))].concat();
+    let (chain, px) = (chain.iter().collect::<Vec<_>>(), 0.5);
+    let looks = |px_drawn: f64| chain.iter().map(|fx| looks_around(fx, 1.0, px_drawn).unwrap() / px).sum::<f64>();
+    for ((w, h), dragging, coarse) in [((4000.0, 2500.0), true, true), ((8000.0, 5000.0), false, true), ((800.0, 500.0), false, false)] {
+        let m = chain_margin(&chain, 1.0, px, (w, h), PIXEL_BUDGET, dragging).unwrap();
+        let k = crop_scale((w + 2.0 * m, h + 2.0 * m), PIXEL_BUDGET, dragging);
+        assert_eq!(k < 1.0, coarse, "{w} × {h} drawn at {k}");
+        let needed = looks(px / k);
+        assert!(m >= needed, "{w} × {h}: the effects look {needed} device pixels around, past a margin of {m}");
+        assert!(m <= needed + 2.0 + 1e-9, "{w} × {h}: a margin of {m} for {needed} device pixels");
+    }
+}
+
 /// Glowing Edges draws an edge as bright as the change across it, so a zoomed-in frame draws a
 /// point's glow as the whole object draws it. The object is a light gray 4 × 80 pt bar beside
 /// stripes 0.5 pt wide and 1 pt apart. At 400 % the whole object fits the pixel budget; at 6400 % a

@@ -2,8 +2,8 @@ use super::bounds::{apply_carrying, item_effects, item_raster};
 use super::entries::{Content, DocInputs, Drawn, FX_RASTER_BUDGET, Inputs, ItemGeom, KeptImage, Made, Reads, feather_outline, raster_bytes};
 use super::raster::{
     BandPixels, BandRasterRequest, BitmapPasses, DRAG_PIXEL_BUDGET, MAX_RASTERIZE, PIXEL_BUDGET, PixelEntry, SharedCharges, ViewCrop,
-    add_rasterize_band_fallbacks, band_work_fallbacks, bitmap_plane, content_changing, doc_raster_ppi, drag_scale, draw_placed, draw_scaled,
-    draws_in_bands, filter_region, filter_region_within, hard_edged, image_bands, image_size, linear_key, looks_around, note_band_work_fallback,
+    add_rasterize_band_fallbacks, band_work_fallbacks, bitmap_plane, chain_margin, content_changing, doc_raster_ppi, drag_scale, draw_placed,
+    draw_scaled, draws_in_bands, filter_region, filter_region_within, hard_edged, image_bands, image_size, linear_key, note_band_work_fallback,
     pan_margin, rasterize_band_fallbacks, rasterize_budget, restore_band_work_fallbacks, restore_rasterize_band_fallbacks, separate_bitmap,
     transparent_bitmap,
 };
@@ -326,7 +326,7 @@ impl Renderer {
         // raster grid (1 to 2400 ppi).
         let ppi = doc_raster_ppi(f.doc);
         let line = 72.0 / ppi;
-        let margin = chain.iter().try_fold(2.0, |m, fx| looks_around(fx, line, f.px).map(|d| m + d / f.px));
+        let margin = chain_margin(&chain, line, f.px, (screen.width(), screen.height()), budget, f.opts.dragging);
         let linear = linear_key(f.view);
         let key = content.cache.map(|slot| self.raster_key(f, content.node, slot, ink));
         let band_request = BandRasterRequest::new(f, screen).filter(|_| self.rasterize_band.is_none());
