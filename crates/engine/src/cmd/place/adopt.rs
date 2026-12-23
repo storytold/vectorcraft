@@ -2487,8 +2487,9 @@ mod naming_tests {
             }
             (d, art)
         };
-        let files: [(&str, &dyn Fn(u8) -> (Document, Vec<Node>)); 2] = [("designs", &designs), ("images", &images)];
-        for (kind, file) in files {
+        type SourceFile<'a> = &'a dyn Fn(u8) -> (Document, Vec<Node>);
+        let sources: [(&str, SourceFile<'_>); 2] = [("designs", &designs), ("images", &images)];
+        for (kind, file) in sources {
             let mut target = Document::new(10.0, 10.0);
             // The look of the file, the looks placed so far, and the number that a clashing `Star`, and
             // any other clashing name, gets.
