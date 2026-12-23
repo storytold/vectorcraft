@@ -1134,7 +1134,7 @@ fn a_four_color_image_over_a_tall_tiles_upper_half_keeps_its_place_and_rows() {
     let (about_canvas, in_tile) = ("[ 10 0 0 -10 -7941 7901 ]", "[ 10 0 0 10 0 40 ]");
     // The samples, rows from the top: `zAA` `AzA` / `AAz` `zzA`.
     let (red, green, blue, yellow) = ([122, 65, 65, 255], [65, 122, 65, 255], [65, 65, 122, 255], [122, 122, 65, 255]);
-    let opts = crate::ai_editing::AiEditingOptions { title: "Tall".into(), created: Some(0) };
+    let opts = crate::ai_editing::AiEditingOptions { title: "Tall".into(), created: Some(0), ..Default::default() };
     for (creator, marker, m) in [("Adobe Illustrator(R) 24.0", "", about_canvas), (own, marker.as_str(), about_canvas), (own, "", in_tile)] {
         let who = format!("{creator} {marker:?}");
         let pattern = format!(
@@ -1276,7 +1276,7 @@ fn a_definitions_art_past_its_tile_is_not_drawn_over_the_next_tile() {
     let black = "%_0 0 0 1 k\n%_40 0 m\n%_80 0 L\n%_80 40 L\n%_40 40 L\n%_f\n";
     let black_7 = "(0 O 0 R 0 0 0 1 k 0 0 0 1 K) @\n(\r20 0 m\r40 0 L\r40 20 L\r20 20 L\rf\r) &\n";
     let forms = [("operators", operators(""), operators(black), (60, 80)), ("version 7", version_7(""), version_7(black_7), (30, 90))];
-    let opts = crate::ai_editing::AiEditingOptions { title: "Dots".into(), created: Some(0) };
+    let opts = crate::ai_editing::AiEditingOptions { title: "Dots".into(), created: Some(0), ..Default::default() };
     for (form, plain, past, (x, y)) in forms {
         let plain_art = &plain.pattern("Dots").unwrap().art;
         assert!(plain_art.iter().all(|n| matches!(n.kind, NodeKind::Path { .. })), "{form}: {plain_art:#?}");
@@ -3103,6 +3103,29 @@ fn the_active_artboard_is_the_one_crop_area_active_names() {
     }
 }
 
+/// Editing data kept apart from its program takes the version that makes its crop areas artboards
+/// from the program's header, unless it has a creator line of its own.
+#[test]
+fn crop_areas_beside_a_program_go_by_its_version() {
+    let crops = "%_/Document :\n%_/Dictionary :\n%_/Array :\n%_(0 0 0 0 0 1 0 100 100 0) /String ,\n\
+                 %_(0 0 0 0 0 1 150 80 200 0) /String ,\n%_; (CropAreaArray) ,\n%_1 /Int (CropAreaActive) ,\n%_; /Recorded ,\n%_;\n";
+    let data = stream(&format!("{crops}{}", layer(&format!("{RED}{}f\n", rect_path(0.0, 0.0, 10.0, 10.0)))));
+    let boards = |own: &str, program: &str| {
+        let ps = format!("%!PS-Adobe-3.0\n{program}%%EndComments\n");
+        let data = data.replacen("%%Creator: test\n", own, 1);
+        let doc = super::read_beside(data.as_bytes(), true, ps.as_bytes(), false, NameEncoding::default()).unwrap().doc;
+        (doc.artboards.len(), doc.opened_artboard.and_then(|id| doc.artboards.iter().position(|a| a.id == id)))
+    };
+    let (v13, v14) = ("%%Creator: Some App 13.0\n", "%%Creator: Some App 14.0\n");
+    assert_eq!(boards("", v14), (2, Some(1)));
+    assert_eq!(boards("", v13), (1, None));
+    assert_eq!(boards("", ""), (1, None));
+    // The editing data's own creator line comes first, one that names no version too.
+    assert_eq!(boards(v14, v13), (2, Some(1)));
+    assert_eq!(boards(v13, v14), (1, None));
+    assert_eq!(boards("%%Creator: test\n", v14), (1, None));
+}
+
 /// The document data of artboards side by side, 100 points wide, each with the entries `extra`.
 fn boards_with(extra: &[&str]) -> String {
     let boards: String = extra
@@ -4114,6 +4137,62 @@ fn a_separation_image_with_hex_comment_lines_keeps_its_ink() {
     );
     let img = pixels(&r.doc).0;
     assert_eq!((0..3).map(|x| img.get_pixel(x, 0).0[0]).collect::<Vec<_>>(), [255, 127, 0]);
+}
+
+/// An image in an opacity mask's art, whose markers are on `%_` lines with the rest of it, keeps
+/// what the operators between them say: the ink of `XC`, by which its samples are tints, and the
+/// color space of `XN`, whatever the type number after it says.
+#[test]
+fn an_image_on_hidden_lines_keeps_its_ink_and_color_space() {
+    // GUARDS: `%_%AI5_BeginRaster` started no image, so the ink and the color space were dropped.
+    let square = format!("{RED}{}f\n", rect_path(0.0, 0.0, 10.0, 10.0));
+    let masked = |raster: &str| {
+        let mask = on_hidden_lines(&format!("/ArtDictionary :\n/Mask :\n0 /Bool (Disabled) ,\nX=\n{raster}N\nX+\n (Art) ,\n; (AI9_Mask) ,\n;\n"));
+        let r = read_ok(&layer(&format!("{square}{mask}")));
+        let a = art(&r.doc);
+        let mut images = vec![];
+        a[0].extras().mask.as_ref().expect("the opacity mask").art.walk(&mut |n| {
+            if let NodeKind::Image(im) = &n.kind {
+                images.push((r.doc.images[&im.key].clone(), n.extras().colorize.as_deref().cloned()));
+            }
+        });
+        let [image] = images.as_slice() else { panic!("{images:?}: {:?}", r.warnings) };
+        image.clone()
+    };
+    let m = "[ 1 0 0 1 0 100 ]";
+    let ink = "() 1 XG\n1 [0 0 0 1 /DeviceCMYK (Black Ink) /Separation] XC\n";
+    let (image, colorize) = masked(&raster7(ink, m, (3, 1), "XI", "%0080FF\n").replace(" 8 3 0 0 0 0 XI", " 8 1 0 0 0 3 XI"));
+    assert!(matches!(&colorize, Some(Paint::Solid { swatch: Some(s), .. }) if s == "Black Ink"), "{colorize:?}");
+    let levels: Vec<u8> = image.rgba().unwrap().2.chunks(4).map(|p| p[0]).collect();
+    assert_eq!(levels, [255, 127, 0], "no ink, half, 100 % ink");
+    let cmyk = raster7("() 1 XG\n/DeviceCMYK XN\n", m, (1, 1), "XI", "%FF008000\n");
+    let (image, colorize) = masked(&cmyk);
+    assert_eq!((image.cmyk().map(|i| i.data), colorize), (Some(vec![255, 0, 128, 0]), None));
+    // So does one on plain lines.
+    let r = read_ok(&layer(&format!("{cmyk}N\n")));
+    let NodeKind::Image(im) = &art(&r.doc)[0].kind else { panic!("{:?}", r.warnings) };
+    assert_eq!(r.doc.images[&im.key].cmyk().map(|i| i.data), Some(vec![255, 0, 128, 0]));
+}
+
+/// An image with hex samples on `%_` lines is the copy of a styled object, as one with binary
+/// samples there is: with a style the file doesn't define, the object's drawn look stands for it
+/// alone.
+#[test]
+fn an_image_with_hex_samples_on_hidden_lines_does_not_come_in_beside_its_look() {
+    // GUARDS: the image came in as a second, visible object.
+    let look = format!("0 Ae\nu\n{RED}{}f\nU\n", rect_path(0.0, 0.0, 10.0, 10.0));
+    let copy = raster7("() 1 XG\n/DeviceRGB XN\n", "[ 1 0 0 1 20 20 ]", (1, 1), "XI", "%FF0000\n");
+    let r = read_ok(&layer(&format!("{look}{}1 (Gone style) XW\n", on_hidden_lines(&format!("{copy}N\n")))));
+    let a = art(&r.doc);
+    assert_eq!(a.len(), 1, "{a:#?}");
+    assert!(matches!(a[0].kind, NodeKind::Group { .. }), "the drawn look: {:?}", a[0].kind);
+    let mut fills = vec![];
+    a[0].walk(&mut |n| {
+        if let NodeKind::Path { .. } = &n.kind {
+            fills.push(fill(n).color());
+        }
+    });
+    assert_eq!(fills, [Some(Color::rgb(1.0, 0.0, 0.0))], "the look's red square: {a:#?}");
 }
 
 /// A Separation image reduced to fit the limits keeps its ink, and its alpha channel becomes its
@@ -9063,6 +9142,30 @@ fn a_strokes_arrowhead_symbols_are_its_arrowheads() {
     assert!(matches!(&style.end_arrow, Some(Arrowhead::Custom(h)) if h == head), "{:?}", style.end_arrow);
 }
 
+/// A level stroke with a width profile in an arrowhead symbol's art is part of the head, whatever
+/// its weight: the sample of the line is the plain one.
+#[test]
+fn a_tapered_stroke_in_an_arrowhead_symbol_is_part_of_the_head() {
+    // GUARDS: it was taken for a second sample of the line, or one not 1 pt wide, and no head was read.
+    use craft_geom::PathData;
+    use vectorcraft_doc::{Appearance, StrokeLayer, WidthProfile};
+    let line = |id: u64, end: Point, stroke: StrokeLayer| {
+        let path = kurbo::BezPath::from_vec(vec![kurbo::PathEl::MoveTo(Point::new(-9.0, end.y)), kurbo::PathEl::LineTo(end)]);
+        let appearance = Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Appearance::default() };
+        Arc::new(Node::path(vectorcraft_doc::NodeId(id), PathData::from_bezpath(&path), appearance))
+    };
+    for width in [1.0, 3.0] {
+        let sample = StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
+        let mut tapered = StrokeLayer::new(Paint::solid(Color::BLACK), width);
+        tapered.profile = Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 0.2, 0.2)] });
+        let art = Node::group(vectorcraft_doc::NodeId(3), vec![line(1, Point::new(4.0, 0.0), sample), line(2, Point::new(8.0, 2.0), tapered)]);
+        let head = arrowhead::head("Wedge", &art).unwrap_or_else(|| panic!("{width}: a head"));
+        // 17 long, as the tapered stroke is.
+        let b = head.path.bounds().expect("an outline");
+        assert!((b.width() - 17.0).abs() < 1e-3, "{width}: {b:?}");
+    }
+}
+
 #[test]
 fn a_strokes_start_arrowhead_points_back_and_keeps_its_side() {
     use vectorcraft_doc::Arrowhead;
@@ -9939,7 +10042,25 @@ fn a_variable_width_stroke_comes_in_as_its_drawn_outline() {
     assert!(!r.warnings.iter().any(|w| w.contains("drawn look")), "{:?}", r.warnings);
 }
 
-/// Only a Stroke Style filter's widths written as one centered array come in as the drawn look.
+/// A stroke whose widths are one centered array stays its drawn look in a brush's art, an outline
+/// the brush can bend, though the same path on the page comes in live.
+#[test]
+fn centered_widths_in_a_brushs_art_stay_the_drawn_outline() {
+    // GUARDS: a live stroke in an Art brush's art leaves the brush unable to bend it.
+    let line = "0 5 m\n40 5 L\n".replace('\n', "\n%_");
+    let tapered = format!("0 A\nu\n0 0 0 0 0 0 1 Xa\n{}f\nU\n%_{line}S\n1 (Tapered) XW\n", rect_path(0.0, 3.0, 40.0, 7.0));
+    let brush = format!("%AI8_BeginBrushPattern\n(Ribbon art)\n{tapered}%AI8_EndBrushPattern\n{}", plugin_object(ART_BRUSH, "Ribbon", RIBBON));
+    let r = read_ok(&format!("{}{brush}{}", width_profile_style(&[(0.0, 1.0), (1.0, 0.99)]), layer(&tapered)));
+    let a = art(&r.doc);
+    let [object] = a.as_slice() else { panic!("{a:#?}") };
+    assert!(object.appearance.stroke().is_some_and(|s| s.profile.is_some()), "{object:#?}");
+    let lib = vectorcraft_brush::library(&r.doc);
+    let vectorcraft_brush::BrushKind::Art(ribbon) = brush_named(&lib, "Ribbon") else { panic!("art") };
+    assert!(brush::art_bends(&ribbon.art), "{:#?}", ribbon.art);
+}
+
+/// Only a Stroke Style filter's widths written as one centered array are held to the drawn look, and
+/// come in as it where it draws something else.
 /// A Stroke Offset stroke and widths written for each side, as VectorCraft saves them, stay live.
 #[test]
 fn only_centered_widths_on_a_plain_stroke_come_in_as_the_drawn_outline() {
@@ -10572,6 +10693,27 @@ fn opacity_masks_that_move_with_the_outline_keep_the_effect_live() {
         assert!(n.children().unwrap()[0].extras().mask.is_some(), "{what}: {n:#?}");
         read_bent(what, styles, &bent_group(&masked_rect(x, x + 20.0), &member), None);
     }
+}
+
+#[test]
+fn a_moved_masked_object_is_held_to_the_widths_of_its_drawn_stroke() {
+    // GUARDS: the differences were counted against all that the object paints, and widths unlike the
+    // look's differ over about 5% of that.
+    let tapered = width_profile_style(&[(0.0, 1.0), (1.0, 0.99)]).replace(" 4 w ", " 2 w ");
+    let stroke = tapered.split_once("/StrokeStyle").and_then(|(_, rest)| rest.split_once("; /Dict ;")).expect("the stroke's entries").0;
+    let unpainted = " : 0 1 0 0 0 Xy\n0 0 Xd\n/Def ;\n (StrokeStyle) ,\n";
+    let styles = distort_styles("Adobe Transform", MOVE_20, Some("0 0 1 0 1 1 0 Xa\n"));
+    assert!(styles.contains(unpainted));
+    let styles = styles.replace(unpainted, stroke);
+    let object = format!("{BLUE}0 0 m\n0 100 L\n100 100 L\n100 0 L\nf\n{}", mask_of([-100.0, -100.0, 400.0, 300.0]));
+    // A yellow square with a blue stroke that reaches `half` to each side of its outline.
+    let look = |half: f64| {
+        let (outer, inner) = (rect_path(20.0 - half, -half, 120.0 + half, 100.0 + half), rect_path(20.0 + half, half, 120.0 - half, 100.0 - half));
+        format!("{BLUE}{outer}f\n0 0 1 0 1 1 0 Xa\n{inner}f\n")
+    };
+    let n = read_bent("the look's widths", &styles, &bent(&look(1.0), &object), Some("distort.transform"));
+    assert!(n.appearance.stroke().is_some_and(|s| s.profile.is_some()) && n.extras().mask.is_some(), "{n:#?}");
+    read_bent("a thinner stroke", &styles, &bent(&look(0.7), &object), None);
 }
 
 #[test]

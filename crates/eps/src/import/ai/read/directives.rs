@@ -87,7 +87,8 @@ impl<'a> Reader<'a> {
             }
             if let Some(v) = bytes.strip_prefix(b"%Creator:") {
                 let creator = v.trim_ascii();
-                self.symbols_own_size = creator == crate::ai_editing::CREATOR_TEXT.as_bytes();
+                self.symbols_own_size = crate::ai_editing::own_creator(creator);
+                self.crops_are_artboards = super::document::crops_are_artboards(creator);
                 // `Adobe Illustrator(R) 24.0` and the like.
                 const ILLUSTRATOR: &[u8] = b"Adobe Illustrator"; // brand-ok: the creator line the files have
                 self.illustrator_creator = creator.strip_prefix(ILLUSTRATOR).is_some_and(|rest| matches!(rest, [] | [b' ' | b'(', ..]));
@@ -208,11 +209,13 @@ impl<'a> Reader<'a> {
             self.image_link = None;
             let raster = self.raster.take();
             self.images_incomplete |= raster.as_ref().is_some_and(|r| r.operands.is_none() && !r.header_read);
-            if let Some(Raster { operands: Some(vals), mut samples, half, max, ink, .. }) = raster {
+            if let Some(Raster { operands: Some(vals), mut samples, half, max, space, ink, .. }) = raster {
                 end_hex(&mut samples, half, max);
-                // The image's ink (`XC`) stays for `image_from` to read.
-                self.raster = Some(Raster { ink, ..Raster::default() });
+                // The image's color space (`XN`) and ink (`XC`) stay for `image_from` to read.
+                self.raster = Some(Raster { space, ink, ..Raster::default() });
+                self.image_hidden = hidden;
                 let read = self.image_from(vals, &samples, true);
+                self.image_hidden = false;
                 self.raster = None;
                 return read;
             }
@@ -920,6 +923,7 @@ impl<'a> Reader<'a> {
         sub.names = obj::Names::new(self.names.encoding);
         // In a space of its own (y down), with no head to take.
         sub.pattern = Some(PatternHead { taken: true, ..PatternHead::default() });
+        sub.in_brush_art = true;
         sub.subreader_depth = self.subreader_depth + 1;
         // The gradients, art styles and patterns defined so far, and which patterns are in the
         // version 7 form, lent.
