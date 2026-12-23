@@ -319,11 +319,24 @@ fn apply_with_plate_strokes(art: &mut Node, overrides: &[SymbolOverride], plate_
     }
 }
 
-/// Symbol art `art` as instance `inst` shows it: a copy with the instance's overrides applied and
-/// its strokes scaled by the instance's [`Node::art_stroke_scale`]. Character strokes are left
-/// alone because they already scale with the instance's transform.
+/// Symbol art `art` as every instance draws it: its root is visible, whatever the root's own
+/// visibility, and the objects inside keep theirs. Art whose root is visible is shared.
+pub fn root_shown(art: &Arc<Node>) -> Arc<Node> {
+    if art.visible {
+        return art.clone();
+    }
+    let mut a = Node::clone(art);
+    a.visible = true;
+    Arc::new(a)
+}
+
+/// Symbol art `art` as instance `inst` shows it: a copy with a visible root ([`root_shown`]), the
+/// instance's overrides applied and its strokes scaled by the instance's
+/// [`Node::art_stroke_scale`]. Character strokes are left alone because they already scale with
+/// the instance's transform.
 pub fn dynamic_art(art: &Node, inst: &Node) -> Node {
     let mut a = art.clone();
+    a.visible = true;
     let extras = inst.extras();
     apply_with_plate_strokes(&mut a, &extras.symbol_overrides, extras.plate_override_strokes.as_deref().unwrap_or_default());
     let k = inst.art_stroke_scale();
@@ -562,6 +575,26 @@ mod tests {
         let failed = std::panic::catch_unwind(|| with_source_inks(|| panic!("end export")));
         assert!(failed.is_err());
         assert!(instance_art(&leaf, &inst).appearance.fill().unwrap().source_inks.is_none());
+    }
+
+    /// An instance shows its symbol's art whatever the root's visibility, and a hidden object
+    /// inside the art stays hidden. Art whose root is visible is shared, not copied.
+    #[test]
+    fn an_instance_shows_art_whose_root_is_hidden() {
+        let mut hidden = art();
+        hidden.visible = false;
+        if let Some(first) = hidden.children_mut().and_then(|c| c.first_mut()) {
+            Arc::make_mut(first).visible = false;
+        }
+        let inst = Node::new(NodeId(9), NodeKind::SymbolInstance { symbol: "S".into(), xf: craft_geom::Affine::IDENTITY });
+        let hidden = Arc::new(hidden);
+        for shown in [dynamic_art(&hidden, &inst), instance_art(&hidden, &inst), Node::clone(&root_shown(&hidden))] {
+            assert!(shown.visible);
+            assert_eq!(shown.children().unwrap().iter().map(|c| c.visible).collect::<Vec<_>>(), [false, true]);
+        }
+        assert!(!hidden.visible, "the symbol's own art is unchanged");
+        let visible = Arc::new(art());
+        assert!(Arc::ptr_eq(&root_shown(&visible), &visible));
     }
 
     #[test]

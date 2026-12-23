@@ -150,6 +150,8 @@ impl Writer {
         if let Some(clip) = &window {
             s.push_clip_path(clip, &krilla::paint::FillRule::NonZero);
         }
+        ex.page_unit = sheet.unit;
+        ex.page_height = h;
         let r = sheet.area;
         // Page Isolated Blending / Page Knockout Group: the page content is one group (the PDF
         // writer has no page group attributes; a flat PDF 1.3 file has none). In CMYK, transparency
