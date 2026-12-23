@@ -10981,7 +10981,8 @@ Gradient regions stay in the image when visible art in the region contributes in
 Multiply, Screen or Exclusion, when more than 256 stops would be needed, or where two gradients, a dithered, conic,
 diamond or freeform gradient or a mesh meet. Knockout groups do not exempt sharp blends beneath them from
 rasterization. Painted clipping groups and layers also stay in the image, unless the clipping path is type or has a
-brush stroke: what such a path paints is flattened as art of the group. Hard endpoint jumps with
+brush stroke: what such a path paints is flattened as art of the group. When a target is a clipping layer, its own
+clipping path and what that path paints stay as they are; exports without transparency flatten that paint too. Hard endpoint jumps with
 different padding colors and spread gradients whose runs or stops exceed the output limits also stay in the image.
 A region whose composited colors do not change along the gradient becomes a flat color.
 A region and the image extend up to 1 pt under the opaque regions painted over them, which covers the pixels along

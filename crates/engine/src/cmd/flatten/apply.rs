@@ -1675,9 +1675,7 @@ struct BitmapReach {
     symbols: HashSet<String>,
     brushes: HashSet<(Option<Arc<str>>, String)>,
     placements: HashSet<String>,
-    /// The art being walked is drawn by a brush.
-    in_brush: bool,
-    /// A brush draws art with transparency.
+    /// One of the brushes can paint see-through art ([`can_paint_see_through`]).
     see_through_brush: bool,
 }
 
@@ -1737,7 +1735,6 @@ fn walk_bitmap_nodes<'a>(
         if draws_bitmap_itself(n) {
             return true;
         }
-        seen.see_through_brush |= seen.in_brush && n.shows_own_transparency();
         if !seen.all_resources && can_paint_new_resources(n) {
             seen.all_resources = true;
             for p in &doc.patterns {
@@ -1830,9 +1827,8 @@ fn reaches_transparent_bitmap<'a>(
         return true;
     }
     // Keep each brush alive while its art is on the node worklist.
-    seen.in_brush = true;
     while let Some(brush) = brushes.pop() {
-        seen.see_through_brush |= matches!(brush.kind, vectorcraft_brush::BrushKind::Bristle(_));
+        seen.see_through_brush = seen.see_through_brush || can_paint_see_through(doc, &FlattenOptions::default(), &brush);
         if walk_bitmap_nodes(doc, namespace, brush.art().into_iter(), seen, lookup, &mut brushes, &mut placements) {
             return true;
         }
@@ -2598,7 +2594,9 @@ fn can_paint_see_through(doc: &Document, o: &FlattenOptions, brush: &Brush) -> b
                     || matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.inline.is_some()))
                     || vectorcraft_doc::swatches::node_paints(n).any(|p| matches!(p, Paint::Pattern { .. }));
             });
-            named || o.shows_transparency(doc, art) || o.draws_see_through_image(art)
+            // The canvas draws the art of a brush even when its root is hidden.
+            let shown = Node { visible: true, ..art.clone() };
+            named || o.shows_transparency(doc, &shown) || o.draws_see_through_image(&shown)
         }),
     }
 }
@@ -4438,6 +4436,93 @@ mod tests {
             assert_eq!(png.get_pixel(14, 4).0[3], 0, "{ppi} ppi: the Bitmap in the brush tip clears its mark");
             brush.art_mut()[0].appearance.effects.clear();
         }
+    }
+
+    /// Check that a stroke with a scatter brush covers as much when `tip`, given the opacity of its
+    /// art, makes art at 40% as when it makes opaque art, in an image without alpha. The document can
+    /// hold more art, which is drawn with the stroke.
+    fn assert_brush_art_covers_fully(case: &str, tip: &dyn Fn(f32) -> (Document, Node, Vec<Node>)) {
+        use vectorcraft_brush::{Brush, BrushKind, Scatter};
+
+        let cover = |opacity| {
+            let (mut doc, art, mut drawn) = tip(opacity);
+            vectorcraft_brush::store(&mut doc, &[Brush { name: "Tip".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
+            let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+            look.stroke_mut().unwrap().brush = Some("Tip".into());
+            drawn.push(Node::path(doc.alloc_id(), shapes::line((50.0, 50.0).into(), (150.0, 50.0).into()), look));
+            let doc = crate::cmd::links::with_brush_art(&doc).with_placed_art().into_owned();
+            flatten_coverage_png(&doc, &drawn, Rect::new(0.0, 0.0, 200.0, 100.0))
+        };
+        let (pale, opaque) = (cover(0.4), cover(1.0));
+        // More than the 1 pt line that the stroke draws without its brush.
+        let covered = opaque.pixels().filter(|p| p.0[3] == 255).count();
+        assert!(covered > 1000, "{case}: the brush paints its art, {covered} pixels covered");
+        let differs = pale.enumerate_pixels().find(|(x, y, p)| p.0[3].abs_diff(opaque.get_pixel(*x, *y).0[3]) > 2);
+        assert_eq!(differs, None, "{case}: the see-through brush art covers its area fully");
+    }
+
+    /// The opacity of a symbol in brush art leaves the coverage when a hidden object or an opacity
+    /// mask, which draw apart from the brush, use the same symbol.
+    #[test]
+    fn flatten_coverage_normalizes_brush_symbols_that_hidden_or_mask_art_shares() {
+        for masked in [false, true] {
+            assert_brush_art_covers_fully(if masked { "opacity mask" } else { "hidden object" }, &|opacity| {
+                let mut doc = Document::new(200.0, 100.0);
+                let square = |doc: &mut Document, x| {
+                    let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+                    Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(x, 0.0, x + 40.0, 40.0)), look)
+                };
+                let mut art = square(&mut doc, 0.0);
+                art.opacity = opacity;
+                doc.symbols.push(Symbol { name: "Dot".into(), art: Arc::new(art), dynamic: false });
+                let mut instance = || Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: Default::default() });
+                let (tip, mut other) = (instance(), instance());
+                if masked {
+                    // Outside the image.
+                    other = square(&mut doc, 300.0).with_mask(Some(Box::new(vectorcraft_doc::OpacityMask::new(other, false))));
+                } else {
+                    other.visible = false;
+                }
+                (doc, tip, vec![other])
+            });
+        }
+    }
+
+    /// The opacity of brush art leaves the coverage when the root of that art is hidden: the canvas
+    /// draws it all the same.
+    #[test]
+    fn flatten_coverage_normalizes_brush_art_with_a_hidden_root() {
+        assert_brush_art_covers_fully("hidden root", &|opacity| {
+            let mut doc = Document::new(200.0, 100.0);
+            let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+            let mut art = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), look);
+            art.opacity = opacity;
+            let mut tip = Node::group(doc.alloc_id(), vec![Arc::new(art)]);
+            tip.visible = false;
+            (doc, tip, vec![])
+        });
+    }
+
+    /// The opacity of the art in a document placed in brush art leaves the coverage.
+    #[test]
+    fn flatten_coverage_normalizes_documents_placed_in_brush_art() {
+        use crate::tests_links::{Folder, place, session, write};
+
+        let dir = Folder::new("flatten-coverage-brush-placed");
+        assert_brush_art_covers_fully("placed document", &|opacity| {
+            let path = dir.file(&format!("tip-{opacity}.vectorcraft"));
+            let mut file = Document::new(40.0, 40.0);
+            let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+            let mut art = Node::path(file.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), look);
+            art.opacity = opacity;
+            file.insert(Some(file.layers[0].id), 0, art).unwrap();
+            write(&path, &vectorcraft_format::save_file(&file));
+            let mut s = session();
+            let id = place(&mut s, &path);
+            let doc = s.doc().unwrap().doc.as_ref().clone();
+            let tip = doc.node(id).unwrap().clone();
+            (doc, tip, vec![])
+        });
     }
 
     /// A plug-in can paint with a translucent pattern beside a Bitmap that clears its own input.
