@@ -143,7 +143,7 @@ fn tiles_past_the_number_limits_are_drawn_already_placed() {
 
 /// Art that reaches past a PDF's number limits where it is stored, but not where one of the tiles in
 /// a tiling pattern's cell puts it, is written there. So is art that shows within the limits, but
-/// has control points or clipped members past them.
+/// has control points, clipped members or mask art past them.
 #[test]
 fn oversized_art_that_a_tile_brings_within_the_limits_is_written_in_a_cell() {
     let look = || Paint::solid(Color::rgb8(255, 0, 0));
@@ -156,12 +156,18 @@ fn oversized_art_that_a_tile_brings_within_the_limits_is_written_in_a_cell() {
     arc.close_path();
     let curve = Node::path(NodeId(0), craft_geom::PathData::from_bezpath(&arc), Appearance::basic(look(), Paint::None, 0.0));
     // The tile to the right of the first shows it from x = 0 to 1e8.
-    let mask = filled(Rect::new(-5e8, 0.0, -4e8, 20.0), Paint::None);
-    let children = vec![Arc::new(mask), Arc::new(filled(Rect::new(-1.45e9, 0.0, 10.0, 20.0), look()))];
+    let (shown, past) = (Rect::new(-5e8, 0.0, -4e8, 20.0), Rect::new(-1.45e9, 0.0, 10.0, 20.0));
+    let children = vec![Arc::new(filled(shown, Paint::None)), Arc::new(filled(past, look()))];
     let clipped = Node::new(NodeId(0), NodeKind::Group { children, clip: true });
-    for (name, art, width, shows) in
-        [("wide", wide, 5e8, [true, true]), ("curve", curve, 2e8, [true, true]), ("clipped", clipped, 5e8, [true, false])]
-    {
+    // So does this one, whose mask hides nothing of it.
+    let mut masked = filled(shown, look());
+    masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(filled(past, Paint::solid(Color::WHITE)), true)));
+    for (name, art, width, shows) in [
+        ("wide", wide, 5e8, [true, true]),
+        ("curve", curve, 2e8, [true, true]),
+        ("clipped", clipped, 5e8, [true, false]),
+        ("masked", masked, 5e8, [true, false]),
+    ] {
         let mut d = Document::new(40.0, 40.0);
         let mut def = PatternDef::new("Tile", vec![Arc::new(art)]);
         def.tile = Rect::new(0.0, 0.0, width, 20.0);

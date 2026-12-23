@@ -82,14 +82,16 @@ pub(super) struct TileRun {
 }
 
 /// A box round the coordinates object `n` is written with, which can lie far outside the box it
-/// shows in: the members a clipping path hides are written, and so are the control points of
-/// curves. On each axis those of a cubic lie within 5 times half its box's side from the box's
-/// center. Art hidden inside a symbol is not counted.
+/// shows in: the members a clipping path hides and the art of opacity masks are written, and so are
+/// the control points of curves. On each axis those of a cubic lie within 5 times half its box's
+/// side from the box's center. Art hidden inside a symbol is not counted.
 fn written_box(n: &vectorcraft_doc::Node, symbols: &SymbolBoxes) -> Rect {
     let mut b = n.visual_bounds_with(symbols);
-    n.walk(&mut |group| {
-        for member in group.children().into_iter().flatten().filter(|_| group.clips()) {
-            b = craft_geom::union_opt(b, member.visual_bounds_with(symbols));
+    vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
+        let mask = n.extras().mask.as_deref().filter(|m| !m.disabled).map(|m| &m.art);
+        let members = n.children().into_iter().flatten().filter(|_| n.clips());
+        for hidden in members.chain(mask) {
+            b = craft_geom::union_opt(b, hidden.visual_bounds_with(symbols));
         }
     });
     let b = b.unwrap_or_default();
