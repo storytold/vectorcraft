@@ -608,6 +608,82 @@ fn expanded_with_repeated_offsets_samples_midpoints() {
     assert_eq!(many.expanded().count(), 2 * 200_000 - 1);
 }
 
+/// Midpoints a file can store outside the range sampling holds them to.
+const FAR_MIDPOINTS: [f32; 4] = [0.0, 1.0, -0.5, 2.0];
+
+/// A stored midpoint outside 0.01..=0.99 still gives stops in order between its two stops, the one
+/// that stands for it where [`Gradient::sample`] mixes the two half and half.
+#[test]
+fn expanded_stops_stay_in_order_for_a_midpoint_out_of_range() {
+    let (red, blue) = (Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
+    for method in [GradientMethod::Classic, GradientMethod::Perceptual, GradientMethod::HueClockwise, GradientMethod::HueCounterclockwise] {
+        for midpoint in FAR_MIDPOINTS {
+            let mut g = two_stops(red, blue, method);
+            (g.stops[0].midpoint, g.stops[1].opacity) = (midpoint, 0.0);
+            let stops: Vec<_> = g.expanded().collect();
+            assert!(stops.len() > 2, "{method:?}, midpoint {midpoint}: {stops:?}");
+            assert!(stops.windows(2).all(|w| w[0].0 < w[1].0), "{method:?}, midpoint {midpoint}: out of order: {stops:?}");
+            let half = stops.iter().find(|s| s.3.is_some()).expect("a stop for the midpoint");
+            assert_eq!(half.0, midpoint.clamp(0.01, 0.99), "{method:?}, midpoint {midpoint}");
+            assert_eq!((half.1, half.2), (method.mix(&red, &blue, 0.5), 0.5), "{method:?}, midpoint {midpoint}");
+            assert_eq!(midpoint_pos(&g.stops, 0), Some(half.0), "{method:?}, midpoint {midpoint}: the diamond");
+        }
+    }
+}
+
+/// A stored midpoint that is not a number draws as a centered one, in samples and in stops.
+#[test]
+fn a_midpoint_that_is_not_a_number_is_centered() {
+    let (red, blue) = (Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
+    for method in [GradientMethod::Classic, GradientMethod::Perceptual, GradientMethod::HueClockwise, GradientMethod::HueCounterclockwise] {
+        let mut centered = two_stops(red, blue, method);
+        centered.stops[1].opacity = 0.0;
+        let mut g = centered.clone();
+        g.stops[0].midpoint = f32::NAN;
+        for t in [0.25, 0.5, 0.75] {
+            assert_eq!(g.sample(t), centered.sample(t), "{method:?} at {t}");
+        }
+        assert_eq!(g.expanded().collect::<Vec<_>>(), centered.expanded().collect::<Vec<_>>(), "{method:?}");
+        assert_eq!(midpoint_pos(&g.stops, 0), Some(0.5), "{method:?}: the diamond");
+    }
+}
+
+/// The curves in inks keep their stops in order too.
+#[test]
+fn ink_curves_stay_in_order_for_a_midpoint_out_of_range() {
+    let ink = Color::cmyk(0.0, 1.0, 0.0, 0.0);
+    for midpoint in FAR_MIDPOINTS {
+        let mut classic = two_stops(ink, ink.tinted(0.0), GradientMethod::Classic);
+        classic.stops[0].midpoint = midpoint;
+        let tints = classic.ink_tints(&ink, &[]).expect("tints of the ink");
+        assert_eq!(tints.iter().map(|t| t.0).collect::<Vec<_>>(), [0.0, midpoint.clamp(0.01, 0.99), 1.0], "Classic, midpoint {midpoint}");
+
+        let mut g = two_stops(ink, ink.tinted(0.0), GradientMethod::Perceptual);
+        g.stops[0].midpoint = midpoint;
+        let tints = g.ink_tints(&ink, &[]).expect("tints of the ink");
+        let mixes = g.ink_mixes().expect("mixes of the stops' inks");
+        assert!(tints.len() > 1 && mixes.len() > 1, "midpoint {midpoint}: {tints:?}, {mixes:?}");
+        assert!(tints.windows(2).all(|w| w[0].0 < w[1].0), "midpoint {midpoint}: {tints:?}");
+        assert!(mixes.windows(2).all(|w| w[0].0 < w[1].0), "midpoint {midpoint}: {mixes:?}");
+    }
+}
+
+/// A Classic gradient's inks reach half and half at the midpoint sampling uses, so the spans on
+/// both sides of it mix as [`Gradient::sample_keep_model`] mixes them.
+#[test]
+fn ink_ramps_mix_on_both_sides_of_a_midpoint_out_of_range() {
+    for midpoint in FAR_MIDPOINTS {
+        let mut g = two_stops(Color::cmyk(1.0, 0.0, 0.0, 0.0), Color::cmyk(0.0, 0.0, 0.0, 1.0), GradientMethod::Classic);
+        g.stops[0].midpoint = midpoint;
+        let ramp = g.ink_ramp().expect("CMYK stops");
+        for t in [0.005, 0.5, 0.995] {
+            let [c, m, y, k, _] = ramp.at(t);
+            let want = g.sample_keep_model(t).0.to_cmyk();
+            assert!(apart([c, m, y, k], want) < 1e-3, "midpoint {midpoint} at {t}: {:?}, not {want:?}", [c, m, y, k]);
+        }
+    }
+}
+
 #[test]
 fn midpoint_shifts() {
     let mut g = Gradient::default();
