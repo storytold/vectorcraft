@@ -476,11 +476,12 @@ fn with_the_preference_on_only_fonts_that_are_not_there_are_asked_about() {
 fn the_button_is_drawn_where_the_folder_was_not_looked_in() {
     for offered in [true, false] {
         let mut shown = false;
-        let _ = crate::testing::ui_context().run_ui(Default::default(), |ui| {
+        let mut out = crate::testing::ui_context().run_ui(Default::default(), |ui| {
             let before = ui.min_rect();
             Part { offered, asked: None }.button(ui, true);
             shown = ui.min_rect() != before;
         });
+        out.textures_delta.clear();
         assert_eq!(shown, offered);
     }
 }
