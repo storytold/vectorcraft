@@ -92,6 +92,45 @@ fn a_path_effect_draws_live_and_leaves_the_document_path() {
     assert_eq!(picture(&s), solid);
 }
 
+/// An edit that picks another reference point for a Transform effect that came with art placed at an
+/// angle drops the placement's map, so the point is on the object's own bounds; other edits keep it.
+#[test]
+fn picking_a_reference_point_drops_the_map_of_a_placement() {
+    let (mut s, id) = stroked(json!([{"x": 10, "y": 50}, {"x": 190, "y": 50}]), false);
+    let map = json!([0.8, 0.6, -0.6, 0.8]);
+    s.execute("effect.apply", &json!({"effect": "distort.transform", "item": null, "params": {"rotate": 30, "reference": 0}})).unwrap();
+    s.edit("Placed", |d, _| {
+        if let Some(n) = d.node_mut(id) {
+            n.appearance.effects[0].params["referenceMap"] = map.clone();
+        }
+        Ok(())
+    })
+    .unwrap();
+    s.execute("effect.setParams", &json!({"index": 0, "item": null, "params": {"rotate": 40, "reference": 0}})).unwrap();
+    assert_eq!(node(&s, id).appearance.effects[0].params["referenceMap"], map, "the same point");
+    s.execute("effect.setParams", &json!({"index": 0, "item": null, "params": {"reference": 8, "referenceMap": map}})).unwrap();
+    let params = node(&s, id).appearance.effects[0].params.clone();
+    assert_eq!((params["reference"].as_u64(), params.get("referenceMap")), (Some(8), None), "another point");
+}
+
+/// The look of an object placed at an angle, copied to another object or kept as a graphic style,
+/// leaves the map of the placement out: the reference point is on the other object's own bounds.
+#[test]
+fn a_copied_look_leaves_out_the_map_of_a_placement() {
+    let (mut s, id) = stroked(json!([{"x": 10, "y": 50}, {"x": 190, "y": 50}]), false);
+    let effect = |map| json!({"effect": "distort.transform", "item": null, "params": {"rotate": 30, "reference": 0, "referenceMap": map}});
+    s.execute("effect.apply", &effect(json!([0.8, 0.6, -0.6, 0.8]))).unwrap();
+    let to = NodeId(s.execute("shape.rectangle", &json!({"x": 20, "y": 90, "width": 60, "height": 40})).unwrap()["id"].as_u64().unwrap());
+    s.execute("appearance.copyFrom", &json!({"source": id.0, "ids": [to.0]})).unwrap();
+    s.execute("graphicStyle.new", &json!({"name": "Turned", "id": id.0})).unwrap();
+    assert!(node(&s, id).appearance.effects[0].params.get("referenceMap").is_some(), "the object keeps it");
+    let style = s.doc().unwrap().doc.graphic_styles.iter().find(|g| g.name == "Turned").unwrap().appearance.clone();
+    for (what, effects) in [("the other object", node(&s, to).appearance.effects.clone()), ("the style", style.effects.clone())] {
+        let found: Vec<_> = effects.iter().map(|e| (e.id.as_str(), e.params["rotate"].as_f64(), e.params.get("referenceMap"))).collect();
+        assert_eq!(found, [("distort.transform", Some(30.0), None)], "{what}");
+    }
+}
+
 #[test]
 fn a_path_effect_moves_the_bounds_the_object_is_measured_by() {
     let (mut s, id) = stroked(json!([{"x": 50, "y": 50}, {"x": 150, "y": 50}]), false);
