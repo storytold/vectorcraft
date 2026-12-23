@@ -161,7 +161,8 @@ impl Ink {
         matches!(self, Self::Darkened(..))
     }
 
-    fn darkness(self) -> Option<f32> {
+    /// How much this ink darkens the source colors, if it does.
+    pub(crate) fn darkness(self) -> Option<f32> {
         match self {
             Self::Darkened(_, bits, _) => Some(f32::from_bits(bits)),
             _ => None,

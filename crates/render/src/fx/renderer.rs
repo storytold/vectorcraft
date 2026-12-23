@@ -1312,15 +1312,20 @@ impl Renderer {
                 // The image holds the colors of the draw that made it. A shadow with Darkness draws the
                 // content darkened, and an effect that reads whole colors draws it in both ink planes,
                 // or in its own colors instead of the visible plates': the draws in each other color
-                // share an image of their own. Inside a draw that is darkened already, a further
-                // Darkness shares the image, so stacked shadows don't double the images each time.
-                let shaded = f.ink != f.ink.base();
-                let colors = |r: &Self, fr: &Frame| (if shaded { fr.ink.base() } else { fr.ink }, fr.plates.is_some(), r.bitmap_ink_pass);
+                // share an image of their own.
+                let colors = |r: &Self, fr: &Frame| (fr.ink, fr.plates.is_some(), r.bitmap_ink_pass);
                 let own = colors(self, &Frame { ink: if bitmap { f.ink.base() } else { f.ink }, ..*f });
+                // Within a shadow's own darkened draw, the shadows of the content draw its image with
+                // that Darkness and add none: stacked shadows would double the images each time.
+                let shade = f.ink.darkness().filter(|_| inner.kept.is_some());
                 let mut recolored: Vec<(_, std::rc::Rc<Kept>)> = Vec::new();
                 self.raster_fx(ctx, f, &outer, after, false, &mut |r, c, fr| {
+                    let ink = match shade {
+                        Some(amount) if fr.ink.darkness() != shade => fr.ink.base().darkened(amount),
+                        _ => fr.ink,
+                    };
                     // Darkness shades the finished Bitmap (black and transparent), never the colors deciding its cutoff.
-                    let frame = Frame { ink: if bitmap { fr.ink.base() } else { fr.ink }, ..*fr };
+                    let frame = Frame { ink: if bitmap { ink.base() } else { ink }, ..*fr };
                     let drawn = colors(r, &frame);
                     if inner.kept.is_none() || drawn == own {
                         return r.raster_fx(c, &frame, &inner, before, false, paint);

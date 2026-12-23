@@ -250,6 +250,35 @@ fn a_darkness_shadow_leaves_the_rasterized_object_its_own_colors() {
     }
 }
 
+/// The Darkness shadow of a group darkens a member's image by its own amount, not by the amount of
+/// the shadow the member has after its Rasterize.
+#[test]
+fn a_groups_darkness_shadow_is_not_darkened_by_a_members_shadow() {
+    let opts = RenderOptions { background: None, artboards: false, ..Default::default() };
+    let shadow = |at: i32, darkness: u32| {
+        let params = serde_json::json!({"x": at, "y": at, "blur": 0, "opacity": 100, "mode": "normal", "shade": "darkness", "darkness": darkness});
+        vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params, visible: true }
+    };
+    let image = vectorcraft_doc::Effect {
+        id: "rasterize".into(),
+        params: serde_json::json!({"useDocumentResolution": false, "resolution": 72}),
+        visible: true,
+    };
+    for mode in [ColorMode::Rgb, ColorMode::Cmyk] {
+        let draw = |member: Vec<vectorcraft_doc::Effect>| {
+            let mut d = filtered(mode, &[(ART, CYAN)], &[]);
+            let layer = d.layers[0].id;
+            let group = Arc::make_mut(&mut d.children_mut(Some(layer)).unwrap()[0]);
+            group.appearance.effects.push(shadow(8, 20));
+            Arc::make_mut(&mut group.children_mut().unwrap()[0]).appearance.effects = member;
+            pixel(&d, (55, 55), &opts)
+        };
+        let (got, want) = (draw(vec![image.clone(), shadow(-4, 60)]), draw(vec![image.clone()]));
+        assert_eq!(want[3], 255, "{mode:?}: the group's shadow covers the pixel");
+        assert!(near(got, want, 2), "{mode:?}: {got:?}, expected {want:?}");
+    }
+}
+
 /// Repeating a Rasterize, a Sketch filter and a Drop Shadow in one appearance makes a bounded
 /// number of images, not one that doubles with each repeat.
 #[test]
