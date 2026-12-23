@@ -615,9 +615,10 @@ fn each_text_style(
     empty
 }
 
-/// Whether Keyboard Shortcuts records a chord: menu commands wait meanwhile.
+/// Whether Keyboard Shortcuts records a chord: menu commands wait meanwhile. A window stopped after an error does not
+/// show the dialog, which takes no chord then.
 pub(crate) fn recording_shortcut(app: &VectorcraftApp) -> bool {
-    app.shortcuts_dialog.as_ref().is_some_and(|d| d.state.is_recording())
+    !app.window_stopped() && app.shortcuts_dialog.as_ref().is_some_and(|d| d.state.is_recording())
 }
 
 /// The command input of the frame: the catalog, the states, the user's shortcuts with the hold
@@ -636,16 +637,23 @@ pub(crate) fn command_input(app: &VectorcraftApp) -> CommandInput {
     input.gate(CommandGate::new(gate_state(app), gate_open))
 }
 
-/// What the commands' gate reads: whether a file dialog is open or a shortcut is being recorded, and whether the app
-/// presents.
-fn gate_state(app: &VectorcraftApp) -> (bool, bool) {
-    (app.file_dialog_open() || recording_shortcut(app), app.ui.screen_mode == 3)
+/// What the commands' gate reads: whether a file dialog is open or a shortcut is being recorded, whether the app
+/// presents, and whether the window is stopped after an error.
+fn gate_state(app: &VectorcraftApp) -> (bool, bool, bool) {
+    (app.file_dialog_open() || recording_shortcut(app), app.ui.screen_mode == 3, app.window_stopped())
 }
 
-/// Whether `command` may run now: nothing while a file dialog is open or a shortcut is being recorded, and only
-/// Presentation Mode's own toggle while presenting.
-fn gate_open(&(blocked, presenting): &(bool, bool), command: &CommandRef) -> bool {
-    !blocked && (!presenting || command.id == "view.presentation")
+/// Whether `command` may run now: nothing while a file dialog is open or a shortcut is being recorded, only
+/// Presentation Mode's own toggle while presenting, and only what saves or closes while the window is stopped, as it
+/// shows neither the document nor what another command opens.
+fn gate_open(&(blocked, presenting, stopped): &(bool, bool, bool), command: &CommandRef) -> bool {
+    if blocked {
+        false
+    } else if stopped {
+        matches!(command.id.as_ref(), "file.save" | "file.saveAs" | "file.close" | "app.quit")
+    } else {
+        !presenting || command.id == "view.presentation"
+    }
 }
 
 /// [`gate_open`] for `command` in the app's state now.

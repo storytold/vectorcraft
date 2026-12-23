@@ -1146,6 +1146,11 @@ fn drop_lost_press(app: &mut VectorcraftApp, ui: &Ui, pass: &ToolPass) {
     if app.canvas.grab.is_none() || ToolHost::in_gesture(ui.ctx(), pass.id) || ui.input(|i| i.pointer.any_down()) {
         return;
     }
+    drop_press(app);
+}
+
+/// Drops the press the canvas gave the tool, as the tool drops a press the framework cancels.
+pub(crate) fn drop_press(app: &mut VectorcraftApp) {
     app.canvas.grab = None;
     let view = app.view_info();
     let r = app.session.drop_tool_press(view).map(|()| vec![]);

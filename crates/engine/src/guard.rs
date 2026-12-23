@@ -15,11 +15,18 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 /// and location to stderr. Callers must leave their state consistent after an `Err` (roll back, or
 /// rebuild the part `f` was working on).
 pub fn catch_panic<T>(f: impl FnOnce() -> T) -> Result<T, String> {
-    catch_unwind(AssertUnwindSafe(f)).map_err(|payload| {
-        let msg = panic_message(payload.as_ref());
-        log::error!("recovered from a panic: {msg}");
-        msg
-    })
+    catch_panic_unlogged(f).inspect_err(|msg| log_caught(msg))
+}
+
+/// [`catch_panic`] for work that runs every frame: the caller logs the message with [`log_caught`], once for each
+/// different one, as the same bug can panic again in the next frame.
+pub fn catch_panic_unlogged<T>(f: impl FnOnce() -> T) -> Result<T, String> {
+    catch_unwind(AssertUnwindSafe(f)).map_err(|payload| panic_message(payload.as_ref()))
+}
+
+/// Logs the message of a caught panic.
+pub fn log_caught(msg: &str) {
+    log::error!("recovered from a panic: {msg}");
 }
 
 /// The message of a panic payload (`panic!("…")` carries a `&str` or a `String`).

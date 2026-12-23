@@ -22,7 +22,8 @@ pub fn install(ctx: &egui::Context, app: &mut VectorcraftApp) -> Option<NativeMe
     mac::install(ctx, &mac_layout(&stated(app), &options()).bar)
 }
 
-/// Once per frame, before the UI: take what the native menu reported and run the clicks.
+/// Once per frame, before the UI: take what the native menu reported and run the clicks. While the window is stopped
+/// after an error, only the clicks the commands' gate lets through run.
 pub(crate) fn run(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let gate = gate(app, ctx);
     let Some(menu) = app.services.native_menu.as_mut() else { return };
@@ -34,6 +35,9 @@ pub(crate) fn run(app: &mut VectorcraftApp, ctx: &egui::Context) {
     }
     let time = ctx.input(|i| i.time);
     for command in clicks {
+        if app.window_stopped() && !crate::menus::model::gate_lets(app, &command) {
+            continue;
+        }
         crate::shortcuts::run_fired(app, ctx, &Fired::new(command, FireSource::Menu, FirePhase::Press, time));
     }
 }

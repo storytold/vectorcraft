@@ -24,6 +24,7 @@ use serde_json::{Value, json};
 
 use crate::VectorcraftApp;
 use crate::canvas::{BodyKind, show_document};
+use crate::caught::dock_part;
 
 mod views;
 pub(crate) use views::{
@@ -377,6 +378,17 @@ pub(crate) fn focus_main_window(app: &VectorcraftApp, ctx: &egui::Context) {
     }
 }
 
+/// The id under which the window `key` ([`views::key`]) stops when its document panics ([`dock_part`]).
+fn part_id((uid, view): (u64, u32)) -> String {
+    format!("document {uid} {view}")
+}
+
+/// [`part_id`] of the window that the canvas panel's body shows under the tabs; the canvas's own id with none.
+pub(crate) fn docked_part(app: &VectorcraftApp) -> String {
+    let shown = if current_floats(app) { tab_window(app) } else { current(app) };
+    shown.and_then(|w| key(app, w)).map_or_else(|| crate::panel_docking::CANVAS.to_owned(), part_id)
+}
+
 /// Draw the floating document windows, after the main window's canvas, then the drop catcher of the main window's
 /// pane, which waited for the current window's body. Call once per frame from the main window.
 pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
@@ -489,12 +501,13 @@ fn show_windows(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
             // The display that shows the window, the size of its body and whether its view fits it in this frame.
             let ppi = if os_windows { crate::services::screen_ppi_at(&app.services.screens, ui.ctx()) } else { None };
             found = (ppi, Some(areas[0].1.size()), unfitted.first().copied().unwrap_or(false));
-            if live {
+            let part = part_id((w.uid, w.view));
+            if live || app.caught.stopped(&part) {
                 // The canvas fills the area below the tab, as a pane's does.
                 let mut body = ui.new_child(egui::UiBuilder::new().max_rect(areas[0].1));
-                show_document(app, &mut body, win, BodyKind::Live);
+                dock_part(app, &mut body, &part, |app, ui| _ = show_document(app, ui, win, BodyKind::Live));
             } else {
-                pressed |= crate::canvas::pane(app, ui, win, areas[0].1);
+                dock_part(app, ui, &part, |app, ui| pressed |= crate::canvas::pane(app, ui, win, areas[0].1));
             }
             if ui.ctx().viewport_id() != egui::ViewportId::ROOT {
                 crate::place::window_files(app, ui);

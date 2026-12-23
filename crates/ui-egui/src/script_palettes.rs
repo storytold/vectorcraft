@@ -281,6 +281,9 @@ pub fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let s = &app.session;
     let modal = s.script_window().is_some() || s.script_dialog().is_some() || s.script_picker().is_some() || s.script_waiting();
     let waiting = s.script_palette_changes_waiting();
+    // A palette that closed because it panicked opens again once its script hid it and shows it anew.
+    app.caught.closed.retain(|id| shown.iter().any(|p| palette_id(p.id) == *id));
+    let failed = app.caught.closed.clone();
     let taken = with_host(app, |host, ctx| {
         let ids: Vec<DialogId> = shown.iter().map(|p| palette_id(p.id)).collect();
         for d in host.open_dialogs() {
@@ -296,7 +299,7 @@ pub fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
                     w.sync(p.clone(), &waiting);
                     taken.push((p.id, std::mem::take(&mut w.drafts), std::mem::take(&mut w.draft_scopes), std::mem::take(&mut w.given)));
                 }
-                None if !modal => {
+                None if !modal && !failed.contains(&palette_id(p.id)) => {
                     host.open(PaletteWindow::new(p.clone()));
                 }
                 None => {}

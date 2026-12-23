@@ -119,12 +119,34 @@ pub(crate) fn part_frame_uploads(
     out
 }
 
-/// Fails the test in which [`crate::VectorcraftApp::tick`] or [`crate::VectorcraftApp::ui`] caught the panic `msg`.
+thread_local! {
+    /// The panics the app caught in the running [`expect_caught_panics`], `None` outside one.
+    static EXPECTED: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `run`, in which the app may catch panics: what it gives, and the messages of the panics the app caught.
+pub(crate) fn expect_caught_panics<T>(run: impl FnOnce() -> T) -> (T, Vec<String>) {
+    /// Ends the expectation, also when `run` panics.
+    struct Scope;
+    impl Drop for Scope {
+        fn drop(&mut self) {
+            EXPECTED.set(None);
+        }
+    }
+    let _scope = Scope;
+    EXPECTED.set(Some(Vec::new()));
+    let out = run();
+    (out, EXPECTED.take().unwrap_or_default())
+}
+
+/// Fails the test in which [`crate::VectorcraftApp::tick`] or [`crate::VectorcraftApp::ui`] caught the panic `msg`,
+/// unless it expects one ([`expect_caught_panics`]).
 /// The app shows the panic in the status bar and goes on, so without this a test passes over it, the replay audit's
 /// report of a difference (`craft::ui::testing::audit_replays`) included.
 #[track_caller]
-pub(crate) fn fail_on_caught_panic(msg: &str) -> ! {
-    panic!("the app caught a panic: {msg}")
+pub(crate) fn note_caught_panic(msg: &str) {
+    let expected = EXPECTED.with_borrow_mut(|caught| caught.as_mut().map(|caught| caught.push(msg.to_owned())).is_some());
+    assert!(expected, "the app caught a panic: {msg}");
 }
 
 /// The app takes what the runtime gathered on `ctx` since the last frame began and runs the commands it fired, as the
