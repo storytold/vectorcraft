@@ -20372,7 +20372,10 @@ Fit) and Dynamic Text's gaps (`wordGap` and `lineGap`), which the type keeps fro
 inset, vertical alignment, first baseline) do not carry over. The frame's top is as far above the first line as area type sets that line below it (its ascent, or its em
 box top with em box leading, and the room its ruby takes), so letters that reach higher stand out of the frame. Along
 the lines, the frame holds each paragraph's indents, and it is wider than the largest ascent of its lines, since area
-type sets no line in less room.
+type sets no line in less room. When paragraphs are aligned to different sides, both commands change their indents (and
+the set tab stops of those aligned left) so that every line stays where it is, unless an indent would pass 1296 pt.
+Area type justifies lines and point type does not: a line that its paragraph's alignment justifies, such as every line
+of a Justify All paragraph, stretches to the frame's width.
 
 ```json
 {"name":"run_command","arguments":{"command":"type.convertToAreaType","params":{"ids":[42]}}}

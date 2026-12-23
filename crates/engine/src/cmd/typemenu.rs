@@ -46,7 +46,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Convert To Area Type",
             ["Type"],
             None,
-            "{ids?|id?} point type → area type in a frame around its lines, which stay where they are: the frame's top is as far above the first line as the default first baseline puts it, so letters can reach out of the frame, the frame holds the paragraphs' indents, and the text gets the default text.areaOptions but its fit, wordGap and lineGap → {ids}",
+            "{ids?|id?} point type → area type in a frame around its lines, which stay where they are: the frame's top is as far above the first line as the default first baseline puts it, so letters can reach out of the frame, the frame holds the paragraphs' indents, which change where paragraphs are aligned to different sides, a line its alignment justifies stretches to the frame, and the text gets the default text.areaOptions but its fit, wordGap and lineGap → {ids}",
             |s| has_selected_text_kind(s, |kind| matches!(kind, TextKind::Point), "select point type"),
             to_area
         ),
@@ -805,22 +805,33 @@ pub(super) fn point_to_area(t: &mut TextObject) {
     // into text space with the lines.
     let text_bounds = if lay.bounds.area() > 0.0 { lay.bounds } else { t.estimate_bounds() };
     let mut b = lay.line_xf.inverse().transform_rect_bbox(text_bounds);
-    // Across, the frame spans the lines as they are aligned, with their paragraphs' indents: each
-    // line takes its room from the point type's origin, which its alignment anchors it to.
-    let LineRoom { x0, x1, least } = line_room(t, &lay.lines);
-    if x0.is_finite() && x1.is_finite() && x0 <= x1 {
-        (b.x0, b.x1) = (x0, x1);
-    }
     // Line breaking counts the tracking after a line's last character: the slack holds the most
     // of it.
     let trailing = lay.lines.iter().map(|l| l.trailing).filter(|t| t.is_finite()).fold(0.0, f64::max);
-    let size = t.first_style().size;
-    // A little slack so the text doesn't rewrap, and more when the lines are narrower than the
-    // least room area type sets a line in.
-    let slack = (size * 0.5 + trailing).max(least - (b.x1 - b.x0));
-    let (sl, sr) = slack_sides(t.para_at(0).justify, lay.lines.first().is_some_and(|l| l.para_rtl), slack);
+    // A little slack so the text doesn't rewrap.
+    let slack = t.first_style().size * 0.5 + trailing;
+    // Across, the frame spans the lines as they are aligned, with their paragraphs' indents: each
+    // line takes its room from the point type's origin, which its alignment anchors it to.
+    let anchors = line_anchors(t, &lay.lines);
+    let (x0, x1) = line_room(t, &lay.lines, &anchors, slack);
+    if x0.is_finite() && x1.is_finite() && x0 <= x1 {
+        (b.x0, b.x1) = (x0, x1);
+        // Lines anchored at different places are not all anchored at the origin by one frame: the
+        // paragraphs' indents keep them there. Lines too wide apart for that are aligned in the
+        // frame.
+        if anchors.mixed {
+            move_indents(t, &anchors, |anchor| match anchor {
+                Anchor::Start => (-x0, 0.0),
+                Anchor::Center => (0.0, x0 + x1),
+                Anchor::End => (0.0, x1),
+            });
+        }
+    } else {
+        let (before, after) = anchors.first.sides(slack);
+        (b.x0, b.x1) = (b.x0 - before, b.x1 + after);
+    }
     let framed = |top: f64| {
-        let frame = lay.line_xf.transform_rect_bbox(Rect::new(b.x0 - sl, top, b.x1 + sr, b.y1.max(top + 1.0)));
+        let frame = lay.line_xf.transform_rect_bbox(Rect::new(b.x0, top, b.x1, b.y1.max(top + 1.0)));
         TextKind::Area { frame: shapes::rectangle(frame) }
     };
     let first = lay.lines.first();
@@ -838,46 +849,211 @@ pub(super) fn point_to_area(t: &mut TextObject) {
     refresh_bounds(t);
 }
 
-/// The room point type's lines take across a frame, in line space ([`line_room`]).
-struct LineRoom {
-    /// Where the lines' room starts and ends. Not finite when there are no lines.
-    x0: f64,
-    x1: f64,
-    /// The least width of a frame that area type sets every line in, 0 when there are no lines.
-    least: f64,
+/// Where a line's alignment sets it: at the start, the center or the end of its room in area type,
+/// and from, around or up to the origin in point type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Anchor {
+    Start,
+    Center,
+    End,
 }
 
-/// The room the `lines` of point type `t` take, each with its paragraph's indents. A line's width
-/// is the one it is aligned by, without the tracking after its last character
-/// (`LineInfo::trailing`), not its ink's, which tracking can pull past an advance.
-fn line_room(t: &TextObject, lines: &[LineInfo]) -> LineRoom {
+impl Anchor {
+    /// The anchor of a line of a paragraph aligned `justify`, right to left when `rtl`.
+    fn of(justify: Justify, rtl: bool) -> Self {
+        match justify {
+            Justify::Center | Justify::JustifyCenter => Self::Center,
+            Justify::Right | Justify::JustifyRight => Self::End,
+            Justify::Auto if rtl => Self::End,
+            _ => Self::Start,
+        }
+    }
+
+    /// How `room` is shared before and after the anchor.
+    fn sides(self, room: f64) -> (f64, f64) {
+        match self {
+            Self::Start => (0.0, room),
+            Self::Center => (room * 0.5, room * 0.5),
+            Self::End => (room, 0.0),
+        }
+    }
+}
+
+/// The anchors of a text's lines ([`line_anchors`]).
+struct Anchors {
+    /// The paragraph and the anchor of each line. The line of an empty paragraph aligned Auto, with
+    /// no direction set, has the first anchor.
+    lines: Vec<(usize, Anchor)>,
+    /// The anchor of the first other line, or of the first line when there is no other.
+    first: Anchor,
+    /// Whether lines have different anchors.
+    mixed: bool,
+}
+
+/// The anchors of the `lines` of `t`.
+fn line_anchors(t: &TextObject, lines: &[LineInfo]) -> Anchors {
     let text = t.plain_text();
-    let mut room = LineRoom { x0: f64::INFINITY, x1: f64::NEG_INFINITY, least: 0.0 };
+    // Empty paragraphs that nothing aligns to a side.
+    let unset = |(i, paragraph): (usize, &str)| {
+        let style = t.para_at(i);
+        paragraph.is_empty() && style.justify == Justify::Auto && style.direction.is_none()
+    };
+    let unset: Vec<bool> = text.split('\n').enumerate().map(unset).collect();
+    let unset = |para: usize| unset.get(para).copied().unwrap_or(true);
     // The paragraph of each line, counted on from the line before (the lines run in order).
     let (mut para, mut counted_to) = (0, 0);
-    for l in lines {
-        if let Some(between) = text.get(counted_to..l.start) {
-            para += between.matches('\n').count();
-            counted_to = l.start;
+    let mut anchored: Vec<(usize, Anchor)> = lines
+        .iter()
+        .map(|l| {
+            if let Some(between) = text.get(counted_to..l.start) {
+                para += between.matches('\n').count();
+                counted_to = l.start;
+            }
+            (para, Anchor::of(t.para_at(para).justify, l.para_rtl))
+        })
+        .collect();
+    let first = anchored.iter().find(|line| !unset(line.0)).or(anchored.first()).map_or(Anchor::Start, |line| line.1);
+    for line in &mut anchored {
+        if unset(line.0) {
+            line.1 = first;
         }
-        let style = t.para_at(para);
+    }
+    let mixed = anchored.iter().any(|line| line.1 != first);
+    Anchors { lines: anchored, first, mixed }
+}
+
+/// The start and the end of the room the `lines` of point type `t`, anchored at `anchors`, take
+/// across a frame, in line space: each line's width with its paragraph's indents and `slack`, and
+/// at least what area type sets the line in. Not finite when there are no lines. A line's width is
+/// the one it is aligned by, without the tracking after its last character (`LineInfo::trailing`),
+/// not its ink's, which tracking can pull past an advance.
+fn line_room(t: &TextObject, lines: &[LineInfo], anchors: &Anchors, slack: f64) -> (f64, f64) {
+    let text = t.plain_text();
+    let (mut x0, mut x1) = (f64::INFINITY, f64::NEG_INFINITY);
+    // The default tab interval of a right-to-left list paragraph anchored at its end.
+    let mut mirrored_end = None;
+    for (l, &(para, anchor)) in lines.iter().zip(&anchors.lines) {
+        if anchor == Anchor::End && mirrors_indents(t, para, l.para_rtl) {
+            mirrored_end = mirrored_end.or(Some(t.para_at(para).tab_interval()));
+        }
         let starts = if l.start == 0 { !t.first_para_continues } else { text.as_bytes().get(l.start - 1) == Some(&b'\n') };
-        let (left, right) = line_indents(style, l, t.vertical, starts);
+        let (left, right) = line_indents(t.para_at(para), l, t.vertical, starts);
         let indents = left + right;
-        let width = l.x1 - l.trailing - l.x0;
+        let end = l.x1 - l.trailing;
+        let width = end - l.x0;
         if !(indents + width).is_finite() {
             continue;
         }
-        let (before, after) = slack_sides(style.justify, l.para_rtl, (indents + width).max(0.0));
-        (room.x0, room.x1) = (room.x0.min(-before), room.x1.max(after));
         // Area type sets a line only where its room is more than its ascent and more than a point.
         // A twentieth more keeps the line there when the frame's coordinates are rounded.
-        let least = indents + l.ascent.max(1.0) * 1.05;
-        if least.is_finite() {
-            room.least = room.least.max(least);
+        let least = Some(indents + l.ascent.max(1.0) * 1.05).filter(|least| least.is_finite()).unwrap_or(0.0);
+        // Negative indents that take more than the line's width set it outside its room. Lines with
+        // one anchor keep the slack then; with more, the frame reaches to the end of each line.
+        let room = if anchors.mixed { indents + width + slack } else { (indents + width).max(0.0) + slack };
+        let (before, after) = anchor.sides(room.max(least).max(0.0));
+        (x0, x1) = (x0.min(-before), x1.max(after));
+        if anchors.mixed && end.is_finite() {
+            x1 = x1.max(end);
         }
     }
-    room
+    if !anchors.mixed || !(x0.is_finite() && x1.is_finite()) {
+        return (x0, x1);
+    }
+    // Negative indents can leave no line any room: area type sets no line in a frame without width.
+    x1 = x1.max(x0 + slack);
+    // The indent of a paragraph anchored at its start grows by the room before the origin: a whole
+    // number of its default tab stops, which are measured from the frame's edge. That of a
+    // right-to-left list paragraph anchored at its end, which its marker's tab is measured with,
+    // grows by the room after it in the same way.
+    let whole = |room: f64, interval: f64| Some((room / interval - 1e-6).ceil() * interval).filter(|w| w.is_finite()).map_or(room, |w| w.max(room));
+    if let Some(interval) = start_interval(t, anchors) {
+        x0 = -whole(-x0, interval);
+    }
+    if let Some(interval) = mirrored_end {
+        x1 = whole(x1, interval);
+    }
+    (x0, x1)
+}
+
+/// The default tab interval of the first paragraph of `t` anchored at its start.
+fn start_interval(t: &TextObject, anchors: &Anchors) -> Option<f64> {
+    anchors.lines.iter().find(|line| line.1 == Anchor::Start).map(|line| t.para_at(line.0).tab_interval())
+}
+
+/// Whether paragraph `para` of `t`, right to left when `rtl`, has its indents mirrored
+/// ([`line_indents`]).
+fn mirrors_indents(t: &TextObject, para: usize, rtl: bool) -> bool {
+    rtl && !t.vertical && t.para_at(para).list.is_some()
+}
+
+/// Where the origin of point type made of area type `t` goes when its lines, which have room from
+/// `x0` to `x1`, are anchored at different places: at `x0`, or further on by as much of their left
+/// indent as the paragraphs anchored at their start share, in whole default tab stops. With none
+/// of those, it is at `x1` less the right indent that the paragraphs anchored at their end share.
+/// This takes out the indents that Convert To Area Type adds.
+fn mixed_origin(t: &TextObject, anchors: &Anchors, (x0, x1): (f64, f64)) -> f64 {
+    let text = t.plain_text();
+    let paragraphs: Vec<&str> = text.split('\n').collect();
+    let shared = |anchor: Anchor| {
+        let lines = anchors.lines.iter().filter(|line| line.1 == anchor);
+        let indent = lines.map(|&(para, _)| {
+            let style = t.para_at(para);
+            let rtl = vectorcraft_text::paragraph_is_rtl(paragraphs.get(para).copied().unwrap_or_default(), style.direction);
+            match (anchor, mirrors_indents(t, para, rtl)) {
+                (Anchor::Start, true) | (Anchor::Center | Anchor::End, false) => style.right_indent,
+                (Anchor::Center | Anchor::End, true) => style.left_indent,
+                // No tab stop goes to before the origin.
+                (Anchor::Start, false) => {
+                    style.tabs.iter().map(|tab| tab.position).fold(style.left_indent + style.first_line_indent.min(0.0), f64::min)
+                }
+            }
+        });
+        indent.fold(f64::INFINITY, f64::min).clamp(0.0, (x1 - x0).max(0.0))
+    };
+    match start_interval(t, anchors) {
+        Some(interval) => x0 + Some((shared(Anchor::Start) / interval + 1e-6).floor() * interval).filter(|v| v.is_finite()).unwrap_or(0.0),
+        None => x1 - shared(Anchor::End),
+    }
+}
+
+/// Adds to the indents at the left and at the right of each paragraph of `t` what `by` gives for
+/// its anchor in `anchors`. The tab stops of a paragraph, which are measured from the frame's left
+/// edge, move with its left indent. Changes nothing and returns false when an indent would be out of
+/// the range a paragraph's indents have.
+fn move_indents(t: &mut TextObject, anchors: &Anchors, by: impl Fn(Anchor) -> (f64, f64)) -> bool {
+    const RANGE: std::ops::RangeInclusive<f64> = -vectorcraft_doc::text::MAX_PARA_DISTANCE..=vectorcraft_doc::text::MAX_PARA_DISTANCE;
+    let text = t.plain_text();
+    let mut styles = t.paragraph_styles();
+    let paragraphs: Vec<&str> = text.split('\n').collect();
+    let mut moved = None;
+    for &(para, anchor) in &anchors.lines {
+        // The lines of a paragraph are next to each other and have one anchor.
+        if moved == Some(para) {
+            continue;
+        }
+        moved = Some(para);
+        let (Some(style), Some(paragraph)) = (styles.get_mut(para), paragraphs.get(para)) else { continue };
+        let (left, right) = by(anchor);
+        if mirrors_indents(t, para, vectorcraft_text::paragraph_is_rtl(paragraph, style.direction)) {
+            (style.left_indent, style.right_indent) = (style.left_indent + right, style.right_indent + left);
+        } else {
+            (style.left_indent, style.right_indent) = (style.left_indent + left, style.right_indent + right);
+            for tab in &mut style.tabs {
+                tab.position += left;
+            }
+        }
+        for indent in [&mut style.left_indent, &mut style.right_indent] {
+            if !RANGE.contains(indent) {
+                return false;
+            }
+            // An indent added and taken out again leaves none, not a rounding error.
+            if indent.abs() < 1e-9 {
+                *indent = 0.0;
+            }
+        }
+    }
+    t.set_paragraph_styles(styles);
+    true
 }
 
 /// The indents at the left and at the right of `line`, of a paragraph styled `para` that the line
@@ -886,17 +1062,6 @@ fn line_room(t: &TextObject, lines: &[LineInfo]) -> LineRoom {
 fn line_indents(para: &ParaStyle, line: &LineInfo, vertical: bool, starts: bool) -> (f64, f64) {
     let start = para.laid_out_left_indent() + if starts { para.first_line_indent } else { 0.0 };
     if line.rtl && !vertical && para.list.is_some() { (para.right_indent, start) } else { (start, para.right_indent) }
-}
-
-/// How `slack` added to point type's lines in a frame is shared before and after them: where the
-/// alignment leaves room, so the text doesn't move or rewrap.
-fn slack_sides(justify: Justify, rtl: bool, slack: f64) -> (f64, f64) {
-    match justify {
-        Justify::Center | Justify::JustifyCenter => (slack * 0.5, slack * 0.5),
-        Justify::Right | Justify::JustifyRight => (slack, 0.0),
-        Justify::Auto if rtl => (slack, 0.0),
-        _ => (0.0, slack),
-    }
 }
 
 /// Point type `t` turned into area type with Dynamic Text's Block on, with the default Area Type
@@ -945,7 +1110,8 @@ fn point_to_block(t: &TextObject, wrap: &[vectorcraft_doc::WrapShape]) -> Option
     // Negative indents can take more than the line's width (hi below lo); the frame is then wider
     // than the line with its indents, and the same split of the difference keeps the line's
     // aligned point (its start, center or end) where it was when Block makes the line fill it.
-    let (sl, _) = slack_sides(para.justify, line.para_rtl, room - (hi - lo));
+    let anchor = Anchor::of(para.justify, line.para_rtl);
+    let (sl, _) = anchor.sides(room - (hi - lo));
     let placed = |sl: f64, depth: f64| lay.line_xf.transform_rect_bbox(Rect::new(lo - sl, top, lo - sl + room, top + depth.max(1.0)));
     let block = |frame: Rect| {
         let mut out = t.clone();
@@ -977,7 +1143,7 @@ fn point_to_block(t: &TextObject, wrap: &[vectorcraft_doc::WrapShape]) -> Option
     } else {
         0.0
     };
-    let (back, _) = slack_sides(para.justify, line.para_rtl, if counted.is_finite() { counted } else { 0.0 });
+    let (back, _) = anchor.sides(if counted.is_finite() { counted } else { 0.0 });
     let sl = sl - back;
     let frame = |depth: f64| placed(sl, depth);
     let start = frame(bottom - top);
@@ -1071,18 +1237,12 @@ fn to_point(s: &mut Session, p: &Value) -> Result<Value> {
                     }
                 }
             }
-            // The point origin sits where the alignment anchors the first line.
+            // Where the lines' room starts and ends in the frame.
             let p0 = t.para_at(0);
             let (x0, x1) = lay.lines.first().map_or((fb.x0, fb.x1), |l| {
                 let (left, right) = line_indents(p0, l, t.vertical, true);
                 (l.avail.0 - left, l.avail.1 + right)
             });
-            let ox = match p0.justify {
-                Justify::Center | Justify::JustifyCenter => (x0 + x1) * 0.5,
-                Justify::Right | Justify::JustifyRight => x1,
-                Justify::Auto if lay.lines.first().is_some_and(|l| l.para_rtl) => x1,
-                _ => x0,
-            };
             // Point type has no Dynamic Text: Block is turned off, keeping the sizes it set, so
             // converting back to area type does not turn it on again.
             t.dynamic_text = false;
@@ -1102,6 +1262,25 @@ fn to_point(s: &mut Session, p: &Value) -> Result<Value> {
             };
             let converted = t.plain_text();
             let point_lines = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).lines;
+            // The point origin sits where the alignment anchors the lines. When it anchors them at
+            // different places, the paragraphs' indents keep them where they are.
+            let anchors = line_anchors(t, &point_lines);
+            let mut ox = match anchors.first {
+                Anchor::Start => x0,
+                Anchor::Center => (x0 + x1) * 0.5,
+                Anchor::End => x1,
+            };
+            if anchors.mixed && x0.is_finite() && x1.is_finite() {
+                let origin = mixed_origin(t, &anchors, (x0, x1));
+                let moved = move_indents(t, &anchors, |anchor| match anchor {
+                    Anchor::Start => (x0 - origin, 0.0),
+                    Anchor::Center => (0.0, 2.0 * origin - x0 - x1),
+                    Anchor::End => (0.0, origin - x1),
+                });
+                if moved {
+                    ox = origin;
+                }
+            }
             // The paragraph of each line, counted on from the line before (the lines run in order).
             let (mut para, mut counted_to) = (0, 0);
             let moves: Vec<(usize, f64, f64)> = lay

@@ -1156,7 +1156,7 @@ fn caret_horizontal_filtered(layout: &TextLayout, byte: usize, right: bool, vali
 /// Does paragraph `text` run right to left: its `direction`, else (None) from its first strong
 /// character (numbers and punctuation don't count)?
 pub fn paragraph_is_rtl(text: &str, direction: Option<vectorcraft_doc::ParaDirection>) -> bool {
-    layout::is_rtl(layout::para_bidi(text, direction).as_ref())
+    layout::is_rtl(layout::para_bidi(text, direction).as_ref(), direction)
 }
 
 /// Is the character at byte `at` of paragraph `text` set right to left: its bidi level is odd, with

@@ -90,6 +90,18 @@ fn empty_and_one_character_type() {
     assert_eq!(again, 0, "{svg}");
 }
 
+/// An empty paragraph set right to left draws nothing: the type before it stays live text.
+#[test]
+fn an_empty_right_to_left_paragraph_leaves_the_type_live() {
+    let mut t = point("Hello\n");
+    let rtl = vectorcraft_doc::ParaStyle { direction: Some(vectorcraft_doc::ParaDirection::RightToLeft), ..t.para.clone() };
+    t.set_paragraph_styles(vec![t.para.clone(), rtl]);
+    let lay = vectorcraft_text::layout(FontDb::global(), &t);
+    assert!(lay.lines.last().is_some_and(|line| line.rtl), "the empty line runs right to left");
+    let (svg, _) = export_layouts_again(vec![t]);
+    assert!(svg.contains(">Hello</tspan>"), "{svg}");
+}
+
 #[test]
 fn japanese_type_with_mojikumi_is_laid_out_again() {
     for text in ["「かな」、漢字とLatin。", "雅", "、"] {

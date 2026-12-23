@@ -460,7 +460,7 @@ pub(super) fn on_path(cx: &mut Ctx<'_>, paras: &[Range<usize>], t: &TextObject, 
     for (pi, pr) in paras.iter().enumerate() {
         let text = cx.text;
         let bidi = para_bidi_with(text.get(pr.clone()).unwrap_or_default(), para.direction, &cx.char_directions(pr));
-        para_rtl.get_or_insert(is_rtl(bidi.as_ref()));
+        para_rtl.get_or_insert(is_rtl(bidi.as_ref(), para.direction));
         let mut glyphs = cx.shape_para(pr.clone(), bidi.as_ref(), t.para_at(pi));
         // Justification…, before anything measures the glyphs along the path.
         set_desired(cx, t, pi, &mut glyphs, &mut scales);
@@ -468,7 +468,7 @@ pub(super) fn on_path(cx: &mut Ctx<'_>, paras: &[Range<usize>], t: &TextObject, 
         // the paragraph continues from the frame before in its thread.
         if pi > 0 || !t.first_para_continues {
             let marker_text = markers.get(pi).and_then(Option::as_deref);
-            cx.prepend_marker(pr, t.para_at(pi), marker_text, is_rtl(bidi.as_ref()) && !cx.vertical, &mut glyphs);
+            cx.prepend_marker(pr, t.para_at(pi), marker_text, is_rtl(bidi.as_ref(), para.direction) && !cx.vertical, &mut glyphs);
         }
         shaped.push((pr.clone(), bidi.filter(|b| b.has_rtl() && !cx.vertical), glyphs));
     }

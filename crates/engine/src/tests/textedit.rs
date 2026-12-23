@@ -3306,6 +3306,110 @@ fn convert_to_area_keeps_type_narrower_than_its_ascent() {
     assert_conversions_keep_lines(&mut s, id, "a larger second line");
 }
 
+/// Paragraphs aligned differently are anchored at different places of a frame: both conversions
+/// keep them in place by their indents, however often the type goes round.
+#[test]
+fn conversions_keep_paragraphs_with_different_alignments_in_place() {
+    let mut s = session();
+    for vertical in [false, true] {
+        for order in
+            [["left", "center", "right"], ["right", "center", "left"], ["center", "right", "right"], ["justifyRight", "left", "justifyCenter"]]
+        {
+            for indent in [0, 12] {
+                let created = json!({"x": 300, "y": 300, "text": "Wave\nWaves\nSurf", "size": 20, "vertical": vertical});
+                let id = NodeId(s.execute("text.create", &created).unwrap()["id"].as_u64().unwrap());
+                for (justify, start) in order.iter().zip([0, 5, 11]) {
+                    s.execute("text.setStyle", &json!({"id": id.0, "start": start, "end": start + 4, "justify": justify})).unwrap();
+                }
+                s.execute("text.setFormat", &json!({"ids": [id.0], "leftIndent": indent})).unwrap();
+                let case = format!("vertical {vertical}, {order:?}, indent {indent}");
+                let typed = obj(&s, id).paragraph_styles();
+                assert_conversions_keep_lines(&mut s, id, &case);
+                for (now, was) in obj(&s, id).paragraph_styles().iter().zip(&typed) {
+                    let moved = (now.left_indent - was.left_indent).abs() + (now.right_indent - was.right_indent).abs();
+                    assert!(moved < 0.01, "{case}: point type has its own indents again");
+                }
+            }
+        }
+    }
+
+    // Auto aligns each paragraph by its direction. The empty one between them has none of its own.
+    let id = text(&mut s, "Wave\n\nשלום\nWaves");
+    let lines = laid(&obj(&s, id)).lines;
+    assert!(lines[0].x0.abs() < 1e-6 && lines[2].x1.abs() < 1e-6, "the paragraphs start and end at the origin");
+    assert_conversions_keep_lines(&mut s, id, "Auto, two directions");
+
+    // A right-to-left list, whose number is wider than its hanging indent, has its indents mirrored.
+    let id = text(&mut s, "Wave\nשלום");
+    let list = json!({"id": id.0, "start": 5, "end": 13, "list": "number", "leftIndent": 6, "firstLineIndent": -6});
+    s.execute("text.setFormat", &list).unwrap();
+    assert_conversions_keep_lines(&mut s, id, "a right-to-left list");
+
+    // Negative indents set both lines outside the room they take.
+    let id = text(&mut s, "Hi\nYo");
+    s.execute("text.setFormat", &json!({"ids": [id.0], "leftIndent": -100})).unwrap();
+    s.execute("text.setStyle", &json!({"id": id.0, "start": 3, "end": 5, "justify": "right"})).unwrap();
+    assert_conversions_keep_lines(&mut s, id, "negative indents");
+}
+
+/// An empty paragraph with an alignment of its own keeps its place, where text typed in it goes.
+#[test]
+fn conversions_keep_an_empty_paragraph_with_its_own_alignment_in_place() {
+    let mut s = session();
+    let id = text(&mut s, "Wave\n\nSurf");
+    s.execute("text.setStyle", &json!({"id": id.0, "start": 5, "end": 5, "justify": "center"})).unwrap();
+    let caret = |s: &Session| {
+        let t = obj(s, id);
+        let lay = laid(&t);
+        assert_eq!(lay.lines.len(), 3, "every line has room");
+        let line = &lay.lines[1];
+        t.xf * lay.physical_point(Point::new(line.x0, line.baseline))
+    };
+    let before = caret(&s);
+    for command in ["type.convertToAreaType", "type.convertToPointType"] {
+        s.execute(command, &json!({"ids": [id.0]})).unwrap();
+        let after = caret(&s);
+        assert!((after - before).hypot() < 0.01, "{command}: {before:?} → {after:?}");
+    }
+}
+
+/// Lines too wide for indents in range to keep in place are aligned in the frame: no paragraph
+/// gets an indent that the app refuses, and no line is left out.
+#[test]
+fn conversions_leave_no_indent_out_of_range() {
+    let mut s = session();
+    let id = text(&mut s, &format!("Wave\n{}", "W".repeat(200)));
+    s.execute("text.setStyle", &json!({"id": id.0, "start": 5, "end": 205, "justify": "right"})).unwrap();
+    assert!(laid(&obj(&s, id)).lines[1].x0 < -vectorcraft_doc::text::MAX_PARA_DISTANCE, "the line is wider than an indent can be");
+    for command in ["type.convertToAreaType", "type.convertToPointType"] {
+        s.execute(command, &json!({"ids": [id.0]})).unwrap();
+        let t = obj(&s, id);
+        let lay = laid(&t);
+        assert!(!lay.overflow && lay.lines.len() == 2, "{command}: every line has room");
+        assert!(t.paragraph_styles().iter().all(|p| p.left_indent == 0.0 && p.right_indent == 0.0), "{command}");
+    }
+}
+
+/// The text after a tab stays where it is too when Convert To Area Type moves the frame's edge,
+/// which tab stops are measured from, away from the paragraph: at default stops and at set ones.
+#[test]
+fn convert_to_area_keeps_tabs_in_place_beside_a_right_aligned_paragraph() {
+    let mut s = session();
+    for tabs in [json!([]), json!([{"position": 50}])] {
+        let id = text(&mut s, "a\tb\nWaves");
+        s.execute("text.setStyle", &json!({"id": id.0, "start": 4, "end": 9, "justify": "right"})).unwrap();
+        s.execute("text.setFormat", &json!({"id": id.0, "start": 0, "end": 3, "tabs": tabs})).unwrap();
+        let origins = |t: &TextObject| -> Vec<Point> { laid(t).glyphs.iter().map(|g| t.xf * g.origin).collect() };
+        let before = origins(&obj(&s, id));
+        s.execute("type.convertToAreaType", &json!({"ids": [id.0]})).unwrap();
+        let after = origins(&obj(&s, id));
+        assert_eq!(after.len(), before.len(), "{tabs}");
+        for (a, b) in after.iter().zip(&before) {
+            assert!((*a - *b).hypot() < 0.01, "{tabs}: {before:?} → {after:?}");
+        }
+    }
+}
+
 #[test]
 fn convert_area_to_point_keeps_a_deeper_list_item_in_place() {
     let mut s = session();
