@@ -35,8 +35,8 @@ use super::legacy_object::only_kept;
 use super::types::{GRAPH_OPS, GRAPH_PLAIN, GRAPH_UNENDED, Kind, MAX_NODES};
 use super::{Affine, AppearanceItem, BlendMode, Node, NodeId, NodeKind, Paint, Reader, Rect, V, obj};
 use crate::ai_graph::{
-    axis_rows, axis_stroke, band_outline, columns_per_series, default_line_style, default_strokes, draws_design, draws_lines, flat, framed_by,
-    one_stroke, pie_layout, square,
+    axis_rows, axis_stroke, band_outline, columns_per_series, default_line_style, default_strokes, drawn_line_style, draws_design, draws_lines, flat,
+    framed_by, one_stroke, pie_layout, square,
 };
 
 /// Most cells of a graph's table, its label row and column included.
@@ -830,10 +830,10 @@ struct Drawn {
     painted: bool,
 }
 
-/// Whether path `p`'s fill and stroke knock out and its stroke is as [`default_line_style`] says, as a
+/// Whether path `p`'s fill and stroke knock out and its stroke is as [`drawn_line_style`] says, as a
 /// graph draws its series' paint.
 fn plainly_painted(p: &Node) -> bool {
-    default_line_style(p) && !p.appearance.items.iter().any(|it| it.visible() && !it.paint().is_none() && it.overprint())
+    drawn_line_style(p) && !p.appearance.items.iter().any(|it| it.visible() && !it.paint().is_none() && it.overprint())
 }
 
 /// Each series' fill and stroke, read from its group (`tags`), which holds paths only, one at

@@ -327,7 +327,7 @@ pub(crate) fn axis_stroke(art: &Node, plot: Rect, series: &dyn Fn(&Node) -> bool
         }
         let (_, line) = plain_layers(n)?;
         let Some(line) = line else { continue };
-        (default_line_style(n) && !line.overprint).then_some(())?;
+        (drawn_line_style(n) && !line.overprint).then_some(())?;
         let this = (line.paint.clone(), line.width);
         (*stroke.get_or_insert_with(|| this.clone()) == this).then_some(())?;
         let (l, b) = edges_drawn(n, plot);
@@ -604,6 +604,32 @@ pub(crate) fn default_line_style(p: &Node) -> bool {
         }
         _ => true,
     })
+}
+
+/// Whether path `p`'s strokes are drawn as a graph draws them: as [`default_line_style`] says, with
+/// [`default_corners`].
+pub(crate) fn drawn_line_style(p: &Node) -> bool {
+    let corners = |item: &AppearanceItem| match item {
+        AppearanceItem::Stroke(s) if s.visible && !s.paint.is_none() => default_corners(p, s),
+        _ => true,
+    };
+    default_line_style(p) && p.appearance.items.iter().all(corners)
+}
+
+/// Whether stroke `s` cuts off the same corners of path `p` as with the miter limit of the lines a graph
+/// draws. Files give other limits to lines without a corner sharp enough for it to matter.
+fn default_corners(p: &Node, s: &StrokeLayer) -> bool {
+    let drawn = StrokeLayer { miter_limit: StrokeLayer::new(Paint::None, s.width).miter_limit, ..s.clone() };
+    let NodeKind::Path { path, .. } = &p.kind else { return true };
+    s.miter_limit == drawn.miter_limit
+        || path.subpaths.iter().all(|sp| {
+            let mut bp = kurbo::BezPath::new();
+            sp.to_bezpath_into(&mut bp);
+            let segs: Vec<PathSeg> = bp.segments().filter(|seg| !matches!(seg, PathSeg::Line(l) if l.p0 == l.p1)).collect();
+            let alike = |a: &PathSeg, b: &PathSeg| s.miter_tip(sp.closed, a, b).is_some() == drawn.miter_tip(sp.closed, a, b).is_some();
+            let closing = segs.first().zip(segs.last()).filter(|_| sp.closed && segs.len() > 1);
+            segs.iter().zip(segs.iter().skip(1)).all(|(a, b)| alike(a, b)) && closing.is_none_or(|(first, last)| alike(last, first))
+        })
 }
 
 /// The stroke a series' `lines` and `marks` ([`default_strokes`]) all have, `Some(None)` when none has

@@ -15381,6 +15381,9 @@ fn painted_axis_lines_keep_the_stroke_their_art_has() {
     }
     let g = one_live_graph(&stroked_axes("", "0.5 0 0 0 K\n2 w"));
     assert_eq!(g.label_styles.axis_rows, None);
+    // A miter limit of 4 leaves the lines' right angle as pointed as the graph's own limit does.
+    let g = one_live_graph(&stroked_axes(&format!("{paint}%_2 Gi\n%_17 0 Gx\n%_GX\n"), "0.5 0 0 0 K\n2 w\n4 M"));
+    assert!(g.label_styles.axis_rows.is_some());
 }
 
 /// A graph whose customized series or parts the model can't hold keeps its drawn art as plain objects,
@@ -15394,6 +15397,8 @@ fn customized_series_and_parts_the_model_cant_keep_stay_plain_art() {
     let axis = "%_1 Gp\n%_2 Gi\n%_17 0 Gx\n%_GX\n";
     let dashed = format!("{}[]0 d\n", series_bar(110.0).replace("k\n", "k\n0 0 0 1 K\n[4 2]0 d\n").replace("f\n", "B\n"));
     let two_dashed = |customs: &str| customized(customs, [dashed.clone(), dashed.clone()]);
+    // Their miter limit cuts off the right angles of the bars, which a graph draws pointed.
+    let two_cut = |customs: &str| two_dashed(customs).replace("[4 2]0 d", "1 M").replace("[]0 d", "10 M");
     let cases = [
         ("a scatter series in a column graph", plain_columns(&style(1, "%_9 0 0 14 0 1 0 0 6 44 Gy\n"))),
         ("a pie series in a column graph", plain_columns(&style(1, "%_8 0 0 14 0 1 0 0 6 44 Gy\n"))),
@@ -15427,7 +15432,9 @@ fn customized_series_and_parts_the_model_cant_keep_stay_plain_art() {
         ("a locked series", paint("%_1 A\n%_2 0 Gx")),
         ("an operator that isn't a style's", paint("%_0 0 m\n%_2 0 Gx")),
         ("a painted series with dashes", two_dashed("%_1 Gp\n%_1 0 Gx\n%_GX\n")),
+        ("a painted series with its corners cut off", two_cut("%_1 Gp\n%_1 0 Gx\n%_GX\n")),
         ("painted axis lines with dashes", stroked_axes(axis, "0 0 0 1 K\n[4 2]0 d")),
+        ("painted axis lines with their corner cut off", stroked_axes(axis, "0 0 0 1 K\n1 M")),
         ("painted axis lines of two weights", stroked_axes(axis, "0 0 0 1 K\n100 100 m\n95 100 L\nS\n3 w")),
     ];
     for (what, text) in cases {
@@ -15439,9 +15446,13 @@ fn customized_series_and_parts_the_model_cant_keep_stay_plain_art() {
         r.doc.walk(|n| paths += usize::from(matches!(n.kind, NodeKind::Path { .. })));
         assert_eq!(paths, drawn, "{what}: the drawn art is kept");
     }
-    // Without a customization of its paint, a dashed series leaves the graph live.
-    let r = read(stream7(&layer7("Graph", &two_dashed(""))).as_bytes()).unwrap();
-    assert_eq!((r.warnings.len(), live_graphs(&r.doc).0.len()), (0, 1), "{:?}", r.warnings);
+    // Without a customization of its paint, a dashed series or one with its corners cut off leaves the
+    // graph live, as does a painted one with a miter limit that cuts none off.
+    let uncut = two_cut("%_1 Gp\n%_1 0 Gx\n%_GX\n").replace("1 M\n", "4 M\n");
+    for (what, text) in [("dashed", two_dashed("")), ("cut off", two_cut("")), ("painted, uncut", uncut)] {
+        let r = read(stream7(&layer7("Graph", &text)).as_bytes()).unwrap();
+        assert_eq!((r.warnings.len(), live_graphs(&r.doc).0.len()), (0, 1), "{what}: {:?}", r.warnings);
+    }
 }
 
 /// A graph applies 4,096 customizations at most, those of series' styles and paints counted with the rest.

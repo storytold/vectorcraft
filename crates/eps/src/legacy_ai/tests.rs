@@ -3502,6 +3502,20 @@ fn a_series_paint_under_a_design_is_left_out_with_a_warning() {
     assert_eq!(sample::graphs(&crate::import(&out.bytes).unwrap().document).len(), 1);
 }
 
+/// The reader reads 4,096 pattern definitions: a graph whose design would be one more is written as its
+/// art, with the warning.
+#[test]
+fn a_graph_design_past_the_readers_pattern_count_is_written_as_art() {
+    let (_, doc) = crate::ai_graph::sample::kept().into_iter().find(|(what, _)| *what == "vertically scaled columns").unwrap();
+    for (defined, live) in [(crate::import::MAX_PATTERNS - 1, true), (crate::import::MAX_PATTERNS, false)] {
+        let mut w = Writer::new(&doc, Affine::FLIP_Y, &LegacyAiOptions::default());
+        w.design_definitions = (0..defined).map(|i| (format!("Design {i}"), String::new())).collect();
+        assert!(w.layer(&doc.layers[0]), "{defined}");
+        assert_eq!((w.body.contains("%_Gs"), !w.warnings.iter().any(|w| w == GRAPHS)), (live, live), "{defined}: {:?}", w.warnings);
+        assert_eq!(w.design_definitions.len(), crate::import::MAX_PATTERNS, "{defined}");
+    }
+}
+
 /// A graph inside a group is written with its records too, and opens on its own group.
 #[test]
 fn a_graph_in_a_group_is_written_with_its_records() {

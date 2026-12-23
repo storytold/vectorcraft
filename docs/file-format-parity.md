@@ -369,16 +369,17 @@ private editing data. VectorCraft:
   drawn art. A grouped column, stacked column, line, area, pie or scatter graph also keeps its table, type, axes and
   settings when every record has the shape and values the version 7 specification's appendix A gives
   ([the specification](https://13thmonkey.org/documentation/fonts/AI7FileFormat.pdf), printed pp. 109–112
-  and 146–158), its table holds at least one number, its art draws the plot's left and bottom edges, and each series'
-  group is tagged once and paints its marks with one fill and one stroke, which the graph keeps as that series'
+  and 146–158), its table holds at least one number, its art draws the plot's left and bottom edges (a pie graph's art
+  draws its wedges instead, as below), and each series' group is tagged once and paints its marks with one fill and one stroke, which the graph keeps as that series'
   paint; Graph Data then edits it. A series of a line or scatter graph may also have the strokes VectorCraft draws by
   default: a solid 1 pt line in the series' default black or RGB gray beside markers without a stroke. Any other line
   beside such markers, such as a dashed one or one converted to CMYK with the document, keeps the graph plain. A pie
   graph has no axes: its wedges must make one pie in the plot for each row with a value above 0, clockwise from the
   top, each wedge as large as its value, and no value may be negative. Each pie's center must be within 5%
   (VectorCraft's own limit) of the middle of its row's share of the plot, so pies moved after the records were written
-  stay plain. The records give no size for the pies, so pies of any size in the plot open live, and new data draws them
-  at VectorCraft's own size. The records give a pie graph's legend (beside the pies, in the wedges or none) but not its position or
+  stay plain. The records give no size for the pies. Pies in the plot open live at any size when all are one size, or
+  when a larger total never has a smaller pie and equal totals have equal pies; otherwise the graph stays plain. New data
+  draws them at VectorCraft's own size. The records give a pie graph's legend (beside the pies, in the wedges or none) but not its position or
   sort, which VectorCraft takes from the art: Even when the pies are one size, Ratio when a larger total has a larger
   pie, and the first of None, All and First whose order the wedges are in. A scatter graph's series are pairs of a y
   and an x column, and its bottom axis must have automatic values, no text and one short tick mark at each value. A column or
@@ -393,7 +394,9 @@ private editing data. VectorCraft:
   with a separate scale for each axis and those series on the right; one with every series on the right stays plain,
   and so does one whose series differ in another setting of the style. A paint style given to the series, their marks
   or their legend swatches leaves the paint the art draws, and one given to an axis' line or tick marks leaves the
-  graph the solid stroke its axis lines have. Such painted parts must have a solid stroke without dashes or none.
+  graph the solid stroke its axis lines have. Such painted parts must have a solid stroke without dashes or none, and
+  that stroke's miter limit must not cut off a corner that the graph draws pointed. A graph may set 4,096
+  customizations, VectorCraft's own limit; one with more comes in as plain art.
   Other graphs (pie graphs
   with percentages or pies on one center, graphs with a part moved, restacked, locked, given a character style or painted
   otherwise, or with a design turned in the legend, records of
@@ -406,8 +409,9 @@ private editing data. VectorCraft:
   A fill or stroke kept for a series that is drawn with a design is left out, with a warning, when no other mark of
   the series shows it. A design with other art, such as type, gradients, compound paths or transparency, or with a
   name longer than 31 bytes, leaves its graph written as art, and so does any design in the current format on a large
-  canvas or beside a pattern of the same name. A legend swatch the graph tools draw has the stroke of
-  its series' marks, so a drawn stacked column, line, area, scatter or pie graph is written with its records.
+  canvas or beside a pattern of the same name. The reader reads 4,096 pattern definitions (VectorCraft's own limit), so
+  a graph whose designs and the document's patterns, used or not, come to more is written as art too. A legend swatch the graph
+  tools draw has the stroke of its series' marks, so a drawn stacked column, line, area, scatter or pie graph is written with its records.
   Legacy `.ai` patterns in the version 7 form (a list of `@` and `&` layers, `_ &` for the tile's background)
   open as pattern swatches, with a fill's offset, scale, rotation, reflection and shear applied before its
   matrix. Legacy `.ai` linked images in

@@ -1056,11 +1056,17 @@ impl<'a> Writer<'a> {
     }
 
     /// Make the definitions ([`crate::ai_graph::definition`]) of the graph designs `names` that have none.
-    /// `None`, making none, on a large canvas, when a pattern of the document has the name of one, or
+    /// `None`, making none, on a large canvas, when a pattern of the document has the name of one, when
+    /// they and the document's patterns are more than the reader reads, or
     /// when a design can't be defined or has no room within the object limit: the reader counts the
     /// objects of a definition, and those of the design it makes of them, which has two more.
     fn define_designs(&mut self, names: &[String]) -> Option<()> {
         (names.is_empty() || self.designs_live).then_some(())?;
+        // The reader reads no pattern definition past its limit. Every pattern of the document counts, as
+        // which of them the file defines isn't known until its art and swatches are written.
+        let new = names.iter().filter(|name| !self.design_definitions.contains_key(*name)).count();
+        let defined = self.doc.patterns.len().saturating_add(self.design_definitions.len());
+        (new == 0 || defined.saturating_add(new) <= crate::import::MAX_PATTERNS).then_some(())?;
         let mut made = vec![];
         let mut objects = 0usize;
         for name in names {

@@ -511,6 +511,8 @@ impl<'a> Writer<'a> {
                 std::mem::replace(&mut self.body, body)
             })?;
             made.push((name.clone(), text));
+            // The reader reads no pattern definition past its limit.
+            (self.design_definitions.len() + made.len() <= crate::import::MAX_PATTERNS).then_some(())?;
         }
         self.design_definitions.extend(made);
         if records.paint_left_out {
