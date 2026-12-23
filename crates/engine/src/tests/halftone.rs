@@ -359,7 +359,7 @@ fn exports_ignore_white_strokes_in_the_inline_graphics_of_hidden_clipping_type()
 #[test]
 fn a_kept_clip_outline_holds_no_image_or_symbol() {
     use craft_geom::{Affine, Shape};
-    use vectorcraft_doc::{ImageObject, NodeKind};
+    use vectorcraft_doc::{Effect, ImageObject, NodeKind};
     use vectorcraft_render::effects::geometric_clip_outline;
 
     let xf = Affine::translate((20.0, 30.0));
@@ -367,11 +367,18 @@ fn a_kept_clip_outline_holds_no_image_or_symbol() {
     let image = Node::new(NodeId(1), NodeKind::Image(Box::new(image)));
     let instance = Node::new(NodeId(2), NodeKind::SymbolInstance { symbol: "Dots".into(), xf });
     let mut clip = Node::group(NodeId(3), vec![std::sync::Arc::new(image), std::sync::Arc::new(instance)]);
+    // The 3D effect draws a symbol on its front and leaves the region as it is. Transform shapes it.
+    for (id, params) in [("threeD.extrude", json!({"graphics": [{"symbol": "Dots", "face": "front"}]})), ("distort.transform", json!({}))] {
+        clip.appearance.effects.push(Effect { id: id.into(), params, visible: true });
+    }
+    clip.extras_mut().graphic_style = Some(1);
     let bounds = |n: &Node| geometric_clip_outline(n).map(|(outline, _)| outline.bounding_box());
     let before = bounds(&clip);
     assert_eq!(before, Some(craft_geom::Rect::new(20.0, 30.0, 30.0, 35.0)));
     crate::cmd::fileio::keep_clip_outline(&mut clip);
     assert_eq!(bounds(&clip), before);
+    assert_eq!(clip.appearance.effects.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["distort.transform"]);
+    assert_eq!(clip.extras().graphic_style, None);
     clip.walk(&mut |n| assert!(!matches!(n.kind, NodeKind::Image(_) | NodeKind::SymbolInstance { .. }), "{:?}", n.kind));
 }
 

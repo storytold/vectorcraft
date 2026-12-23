@@ -320,17 +320,18 @@ pub(super) fn without_unused_resources(doc: &Document, hidden: HiddenArtwork) ->
     Some(rest)
 }
 
-/// Take what clipping path `n` paints out of it: its fills and strokes, its opacity mask and its
-/// Vector Halftone, and those of its members. An image or a placed document becomes its frame. A
-/// symbol instance, which supplies no outline, becomes an empty group, and an inline graphic keeps
-/// its place in the type without its symbol. A file that leaves out a hidden clipping path still
-/// clips by its outline.
+/// Take what clipping path `n` paints out of it, and what its members paint: fills and strokes,
+/// opacity masks, the effects that do not shape the region (a 3D effect can map symbols), and the
+/// graphic style and graph settings, which name more art. An image or a placed document becomes its
+/// frame. A symbol instance, which supplies no outline, becomes an empty group, and an inline
+/// graphic keeps its place in the type without its symbol. A file that leaves out a hidden clipping
+/// path still clips by its outline.
 pub(crate) fn keep_clip_outline(n: &mut Node) {
-    use vectorcraft_render::effects::addons::halftone::HALFTONE;
+    use vectorcraft_render::effects;
 
     match &n.kind {
         NodeKind::Image(_) | NodeKind::PlacedDocument(_) => {
-            if let Some((outline, rule)) = vectorcraft_render::effects::geometric_clip_outline(n) {
+            if let Some((outline, rule)) = effects::geometric_clip_outline(n) {
                 let path = craft_geom::PathData::from_bezpath(&outline);
                 n.kind = NodeKind::Path { path, rule, live: None, clipping: false, guide: false };
                 n.drop_marks_of_other_kinds();
@@ -344,9 +345,11 @@ pub(crate) fn keep_clip_outline(n: &mut Node) {
     }
     n.appearance.items.clear();
     n.appearance.contents_index = None;
-    n.appearance.effects.retain(|e| e.id != HALFTONE);
-    if n.extras().mask.is_some() {
-        n.extras_mut().mask = None;
+    n.appearance.effects.retain(|e| effects::is_geometry(&e.id) || effects::is_pathfinder(&e.id));
+    let extras = n.extras();
+    if extras.mask.is_some() || extras.graph.is_some() || extras.graphic_style.is_some() {
+        let mut extras = n.extras_mut();
+        (extras.mask, extras.graph, extras.graphic_style) = (None, None, None);
     }
     if let NodeKind::Text(t) = &mut n.kind {
         t.type_path_paint = None;
