@@ -152,10 +152,12 @@ pub type OutlineHook<'a> = &'a dyn Fn(&Node) -> Option<Node>;
 
 /// The paths and compound paths `n` takes part in a compound shape or a Pathfinder operation as,
 /// back to front: a compound shape as its area, a blend, an envelope or an object with a warp as
-/// the art it draws, and type and symbol instances as their art through `hook`. Past
-/// [`SYMBOL_ART_MAX_NODES`](crate::SYMBOL_ART_MAX_NODES) objects of symbol art, further
-/// instances add nothing. The swatches and patterns that live-effect plug-ins painting their
-/// pieces name are looked up in `doc` ([`shape_art`]).
+/// the art it draws, and type and symbol instances as their art through `hook`. A symbol instance
+/// in a clipping path, which draws nothing and does not clip, adds nothing, and neither do
+/// further instances past [`SYMBOL_ART_MAX_NODES`](crate::SYMBOL_ART_MAX_NODES) objects of symbol
+/// art. A placed document takes part as its art, and in a clipping path as its frame. The swatches
+/// and patterns that live-effect plug-ins painting their pieces name are looked up in `doc`
+/// ([`shape_art`]).
 pub fn member_leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>) -> Vec<Node> {
     let mut out = vec![];
     leaves(doc, n, hook, &SymbolNodes::default(), &mut out);
@@ -188,7 +190,13 @@ fn leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &S
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => match compound_shape_art_in(doc, n, hook, nodes) {
             Some(art) => out.push(art),
             None => {
-                for c in children {
+                let region = |m: &Node| if matches!(m.kind, NodeKind::SymbolInstance { .. }) { None } else { hook?(m) };
+                let clipping_path = usize::from(n.clips());
+                for c in children.iter().take(clipping_path) {
+                    let framed = c.with_placed_frames(Some(&crate::clip::glyph_runs));
+                    leaves(doc, framed.as_ref().unwrap_or(c), hook.is_some().then_some(&region as OutlineHook), nodes, out);
+                }
+                for c in children.iter().skip(clipping_path) {
                     leaves(doc, c, hook, nodes, out);
                 }
             }
@@ -847,6 +855,15 @@ pub fn has_container_appearance(n: &Node) -> bool {
     is_container(n) && (has_own_paint(n) || n.appearance.effects.iter().any(|e| e.visible && !is_pathfinder(&e.id)))
 }
 
+/// [`crate::outline_object`] for a member of a compound shape or a Pathfinder operation. `None` for a
+/// symbol instance while an export bakes a clipping path, whose region instances add nothing to.
+fn member_art(doc: Option<&Document>, n: &Node) -> Option<Node> {
+    if matches!(n.kind, NodeKind::SymbolInstance { .. }) && crate::bake::baking_clipping_path() {
+        return None;
+    }
+    crate::outline_object(doc, n)
+}
+
 /// The regions a group's or layer's own fills and strokes paint, in document space, each with its
 /// fill rule: every visible member path and compound path, type as its glyph outlines and live
 /// objects evaluated; a compound shape as its area, with the symbol instances among its members
@@ -862,7 +879,7 @@ pub fn member_shapes(doc: Option<&Document>, n: &Node) -> Vec<(PathData, FillRul
         match &n.kind {
             NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => out.extend(crate::reshape::leaf_geometry(n)),
             NodeKind::Group { .. } if n.is_compound_shape() => {
-                let hook = |c: &Node| crate::outline_object(doc, c);
+                let hook = |c: &Node| member_art(doc, c);
                 match compound_shape_area(doc, n, Some(&hook)) {
                     Some(area) => out.push((area, FillRule::NonZero)),
                     None => members(doc, n, out),
@@ -1039,7 +1056,7 @@ fn prepare_container(doc: Option<&Document>, n: &Node) -> Option<PreparedContain
         guides = ch.split_off(Node::guide_run_start(ch));
     }
     if pathfinder {
-        let hook = |c: &Node| crate::outline_object(doc, c);
+        let hook = |c: &Node| member_art(doc, c);
         let result = pathfinder_children(doc, &m, Some(&hook)).unwrap_or_default();
         if let Some(ch) = m.children_mut() {
             *ch = result;

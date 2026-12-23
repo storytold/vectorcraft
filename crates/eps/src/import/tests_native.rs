@@ -4593,7 +4593,7 @@ fn empty_threaded_frames_do_not_set_the_scale_of_the_styles_they_do_not_hold() {
 /// object at scale 2, so Heading is defined at scale 1.
 #[test]
 fn paragraph_styles_count_the_type_of_live_envelopes_at_its_scale() {
-    let Some(family) = installed_family() else { return };
+    let family = installed_family();
     let scales = [1.0, 1.0, 2.0];
     let stories: Vec<Story<'_>> = (0..3).map(|i| ("FLUX\r", 0, (8170.0, 8180.0 - 20.0 * i as f64), (0.0, 0.0), 0.0)).collect();
     let mut doc = text_document(&stories).replace("(Helvetica)", &format!("({family})")).replacen(
@@ -7697,6 +7697,178 @@ fn right_aligned_point_type_that_differs_from_the_page_differs_as_type() {
     assert!(!r.warnings.iter().any(|w| w.starts_with("the art on the layers differs")), "{:?}", r.warnings);
 }
 
+/// The tests of lines the page draws as one piece set their type in the bundled Source Sans 3, at
+/// 14 points (a space 2.8 points wide, a digit 6.958, "G" 8.638, "O" 9.296), so that where the page
+/// draws each word doesn't hang on the fonts installed. [`text_document`] of `stories` in it.
+fn sans_text_document(stories: &[Story<'_>]) -> String {
+    text_document(stories).replacen("/0 (Helvetica)", "/0 (SourceSans3-Regular)", 1)
+}
+
+/// The page's colour and font for the tests of lines the page draws as one piece.
+const SANS_PAGE: &str = "0 1 0 0 setcmykcolor /SourceSans3-Regular findfont 14 scalefont setfont";
+
+/// Two text objects on one line, far apart, that the page draws as one piece of type (one string
+/// with the space between them): neither holds half of the piece, but each lies in it and is spelled
+/// by words of it, so the page's type is theirs and nothing is noted as left out.
+#[test]
+fn a_line_the_page_draws_as_one_piece_is_the_type_of_the_text_objects_along_it() {
+    // "20" starts 20 points across the art, "24" where ten spaces after it end (13.916 + 28).
+    let doc = sans_text_document(&[("20\r", 0, (8161.5, 8180.0), (0.0, 0.0), 0.0), ("24\r", 0, (8203.5, 8180.0), (0.0, 0.0), 0.0)]);
+    let art = native_with_text(&layer("Art", true, &(text_object(0) + &text_object(1))), &doc);
+    let page = format!("{SANS_PAGE} 20 61.5 moveto (20          24) show");
+    let r = import(&eps(&page, &art)).unwrap();
+    assert_eq!(names(&r.document), ["Art"], "{:?}", r.warnings);
+    let texts: Vec<String> = text_of(&r.document.layers[0]).iter().map(|t| t.plain_text()).collect();
+    assert_eq!(texts, ["20", "24"], "{:?}", r.warnings);
+    assert!(!r.warnings.iter().any(|w| crate::is_loss(w)), "{:?}", r.warnings);
+}
+
+/// Type set in All Caps along such a line is its words as it shows them: "go" in All Caps where the
+/// page draws "GO" takes it, as "GO" would.
+#[test]
+fn all_caps_type_along_a_line_the_page_draws_as_one_piece_takes_its_words_in_capitals() {
+    // "24" where ten spaces after "GO" end (17.934 + 28); "go" is set in All Caps (key 12, 2).
+    let stories = [("go\r", 0, (8161.5, 8180.0), (0.0, 0.0), 0.0), ("24\r", 0, (8207.5, 8180.0), (0.0, 0.0), 0.0)];
+    let doc = sans_text_document(&stories).replacen("/1 14.0 /53", "/1 14.0 /12 2 /53", 1);
+    let art = native_with_text(&layer("Art", true, &(text_object(0) + &text_object(1))), &doc);
+    let page = format!("{SANS_PAGE} 20 61.5 moveto (GO          24) show");
+    let r = import(&eps(&page, &art)).unwrap();
+    assert_eq!(names(&r.document), ["Art"], "{:?}", r.warnings);
+    let texts = text_of(&r.document.layers[0]);
+    assert_eq!(texts.iter().map(|t| t.plain_text()).collect::<Vec<_>>(), ["go", "24"], "{:?}", r.warnings);
+    assert!(texts[0].runs[0].style.all_caps);
+    assert!(!r.warnings.iter().any(|w| crate::is_loss(w)), "{:?}", r.warnings);
+}
+
+/// Along a line the page draws as one piece, only the type the page draws there is its type: a
+/// text object in the gap, a copy stacked on a text object that already has the whole line, a copy
+/// stacked on one of two words spelled alike, text objects in the other order, and words written another way (marks, case) take none of it. What
+/// the page doesn't draw is weighed against it as before, and the page's words that nobody has keep
+/// the loss note or send the file to its page.
+#[test]
+fn type_the_page_doesnt_draw_along_a_line_takes_none_of_the_piece() {
+    let open = |stories: &[Story<'_>], line: &str| {
+        let body: String = (0..stories.len() as u32).map(text_object).collect();
+        let art = native_with_text(&layer("Art", true, &body), &sans_text_document(stories));
+        let page = format!("{SANS_PAGE} 20 61.5 moveto ({line}) show");
+        import(&eps(&page, &art)).unwrap()
+    };
+    let at = |text: &'static str, x: f64| -> Story<'static> { (text, 0, (x, 8180.0), (0.0, 0.0), 0.0) };
+    let texts = |r: &crate::import::Imported| text_of(&r.document.layers[0]).iter().map(|t| t.plain_text()).collect::<Vec<_>>();
+    let noted = |r: &crate::import::Imported, note: &str| r.warnings.iter().any(|w| w.contains(note));
+    let (left_out, unseen) =
+        ("some of the page's type has no text object in the layers", "text objects that the file keeps but its page doesn't draw");
+    // A second "24" in the gap: the two the page draws are its type, the third is taken out.
+    let r = open(&[at("20\r", 8161.5), at("24\r", 8203.5), at("24\r", 8182.5)], "20          24");
+    assert_eq!((names(&r.document), texts(&r)), (vec!["Art".to_string()], vec!["20".to_string(), "24".to_string()]), "{:?}", r.warnings);
+    assert!(noted(&r, unseen) && !noted(&r, left_out), "{:?}", r.warnings);
+    // A "20" stacked on a text object that has the whole line: its words are taken already.
+    let r = open(&[at("20          24\r", 8161.5), at("20\r", 8161.5)], "20          24");
+    assert_eq!(texts(&r).len(), 1, "{:?}", r.warnings);
+    assert!(noted(&r, unseen), "{:?}", r.warnings);
+    // Two "20"s stacked on the first of the page's two (five spaces apart, 13.916 + 14): the second
+    // finds that place taken, and the page's other "20" has no text object.
+    let r = open(&[at("20\r", 8161.5), at("20\r", 8161.5), at("24\r", 8217.5)], "20     20     24");
+    assert!(noted(&r, left_out), "{:?}", r.warnings);
+    // "24" where the page draws "20" and the other way round.
+    let r = open(&[at("24\r", 8161.5), at("20\r", 8203.5)], "20          24");
+    assert!(noted(&r, left_out), "{:?}", r.warnings);
+    // "Go!" and "go" where the page draws "GO": the piece isn't theirs. "Go!" keeps its layers and
+    // the page's words keep the loss note; "go" is far enough from the page that the file opens as
+    // its page.
+    let r = open(&[at("Go!\r", 8161.5), at("24\r", 8207.5)], "GO          24");
+    assert!(names(&r.document) == ["Art"] && noted(&r, left_out), "{:?}", r.warnings);
+    let r = open(&[at("go\r", 8161.5), at("24\r", 8207.5)], "GO          24");
+    assert_ne!(names(&r.document), ["Art"], "{:?}", r.warnings);
+}
+
+/// Where a text object's type isn't made, the page's line goes into its slot as the page draws it:
+/// the text objects along the line don't take it too (it would be drawn twice), and are weighed
+/// against the page as before.
+#[test]
+fn a_line_given_to_a_text_object_without_made_type_isnt_also_the_text_objects_along_it() {
+    // Three text objects; the third names a story the text document doesn't have.
+    let doc = sans_text_document(&[("20\r", 0, (8161.5, 8180.0), (0.0, 0.0), 0.0), ("24\r", 0, (8203.5, 8180.0), (0.0, 0.0), 0.0)]);
+    let art = native_with_text(&layer("Art", true, &(text_object(0) + &text_object(1) + &text_object(2))), &doc);
+    let page = format!("{SANS_PAGE} 20 61.5 moveto (20          24) show");
+    let r = import(&eps(&page, &art)).unwrap();
+    assert_eq!(names(&r.document), ["Art"], "{:?}", r.warnings);
+    let texts: Vec<String> = text_of(&r.document.layers[0]).iter().map(|t| t.plain_text()).collect();
+    assert_eq!(texts, ["20          24"], "{:?}", r.warnings);
+    assert!(r.warnings.iter().any(|w| w.contains("text objects that the file keeps but its page doesn't draw")), "{:?}", r.warnings);
+}
+
+/// A line the page draws turned a quarter isn't the type of text objects set level over its words:
+/// the file opens as its page, as before.
+#[test]
+fn a_line_the_page_draws_turned_isnt_the_type_of_level_text_objects_over_its_words() {
+    // The page's line runs up from (24, 20); "20" and "24" lie level over where its two words are.
+    let doc = sans_text_document(&[("20\r", 0, (8150.5, 8219.5), (0.0, 0.0), 0.0), ("24\r", 0, (8150.5, 8159.5), (0.0, 0.0), 0.0)]);
+    let art = native_with_text(&layer("Art", true, &(text_object(0) + &text_object(1))), &doc);
+    let page = format!("{SANS_PAGE} gsave 24 20 translate 90 rotate 0 0 moveto (20          24) show grestore");
+    let r = import(&eps(&page, &art)).unwrap();
+    assert_ne!(names(&r.document), ["Art"], "{:?}", r.warnings);
+}
+
+/// A line the page draws turned 30 degrees is the type of text objects set along it at the same
+/// turn: nothing is noted as left out. "20" over "24" stacked at the start of such a line doesn't
+/// draw the line's "24" (the boxes are compared square to the line, where they don't grow along it),
+/// and the page's words keep the loss note.
+#[test]
+fn a_line_the_page_draws_slanted_is_the_type_of_the_text_objects_set_along_it() {
+    let (c, s) = (30f64.to_radians().cos(), 30f64.to_radians().sin());
+    // The stories' anchors along a level line from (8161.5, 8180) on the canvas, and the frame they
+    // share turns them 30 degrees up (the canvas runs down) round its start.
+    let (x0, y0) = (8161.5, 8180.0);
+    let around = (x0 - (c * x0 + s * y0), y0 - (c * y0 - s * x0));
+    let turned = |stories: &[Story<'_>]| sans_text_document(stories).replace("/2 << /2 [ 1 0 0 1 ", &format!("/2 << /2 [ {c} {} {s} {c} ", -s));
+    let at = |text: &'static str, along: f64| -> Story<'static> { (text, 0, (x0 + along, y0), around, 0.0) };
+    let open = |stories: &[Story<'_>], line: &str| {
+        let body: String = (0..stories.len() as u32).map(text_object).collect();
+        let art = native_with_text(&layer("Art", true, &body), &turned(stories));
+        let page = format!("{SANS_PAGE} gsave 20 61.5 translate 30 rotate 0 0 moveto ({line}) show grestore");
+        import(&eps(&page, &art)).unwrap()
+    };
+    let left_out = |r: &crate::import::Imported| r.warnings.iter().any(|w| w.contains("some of the page's type has no text object in the layers"));
+    // "24" where ten spaces after "20" end (13.916 + 28) along the line.
+    let r = open(&[at("20\r", 0.0), at("24\r", 42.0)], "20          24");
+    assert_eq!(names(&r.document), ["Art"], "{:?}", r.warnings);
+    assert_eq!(text_of(&r.document.layers[0]).iter().map(|t| t.plain_text()).collect::<Vec<_>>(), ["20", "24"], "{:?}", r.warnings);
+    assert!(!r.warnings.iter().any(|w| crate::is_loss(w)), "{:?}", r.warnings);
+    // "20" over "24" at the start of "20 24 … 28", and "28" where the page draws it (13.916 + 2.8 +
+    // 13.916 + 28 along).
+    let r = open(&[at("20\r24\r", 0.0), at("28\r", 58.632)], "20 24          28");
+    assert!(left_out(&r), "{:?}", r.warnings);
+}
+
+/// A ligature along a line the page draws as one piece is the word of a text object only where the
+/// page names the letters it draws. The page draws "fine" with its "fi" as one glyph: named `fi`, a
+/// glyph whose letters are known, it is the text object's "fine" and nothing is noted as left out;
+/// named `uniE028` (a private-use character), at the same place, it could stand for other letters,
+/// so the page's word keeps the loss note.
+#[test]
+fn a_ligature_along_a_line_is_its_text_object_s_word_only_where_its_letters_are_known() {
+    let doc = sans_text_document(&[("20\r", 0, (8161.5, 8180.0), (0.0, 0.0), 0.0), ("fine\r", 0, (8203.5, 8180.0), (0.0, 0.0), 0.0)]);
+    let art = native_with_text(&layer("Art", true, &(text_object(0) + &text_object(1))), &doc);
+    let open = |glyph: &str| {
+        // The page's font with code 127 naming the ligature glyph, under the font's own name.
+        let page = format!(
+            "0 1 0 0 setcmykcolor /SourceSans3-Regular findfont dup length dict copy \
+             dup /Encoding StandardEncoding 256 array copy dup 127 /{glyph} put put /SourceSans3-Regular exch definefont \
+             14 scalefont setfont 20 61.5 moveto (20          \\177ne) show"
+        );
+        import(&eps(&page, &art)).unwrap()
+    };
+    let left_out = |r: &crate::import::Imported| r.warnings.iter().any(|w| w.contains("some of the page's type has no text object in the layers"));
+    let r = open("fi");
+    assert_eq!(names(&r.document), ["Art"], "{:?}", r.warnings);
+    assert_eq!(text_of(&r.document.layers[0]).iter().map(|t| t.plain_text()).collect::<Vec<_>>(), ["20", "fine"], "{:?}", r.warnings);
+    assert!(!r.warnings.iter().any(|w| crate::is_loss(w)), "{:?}", r.warnings);
+    let r = open("uniE028");
+    assert_eq!(names(&r.document), ["Art"], "{:?}", r.warnings);
+    assert!(left_out(&r) && r.warnings.iter().any(|w| crate::is_loss(w)), "{:?}", r.warnings);
+}
+
 /// A ligature the page shows by a glyph its font's encoding names `uniE028` (a private-use
 /// character, without the letters it stands for) is the letters of its text object: the page's type
 /// has one, and nothing is noted as left out.
@@ -8864,16 +9036,12 @@ fn envelope_options_keep_the_source_text_hidden_under_its_outlined_appearance() 
     assert_eq!(super::tests::program_warnings(&r.warnings), [crate::import::ai::ENVELOPE_TYPE_DRAWN], "{:?}", r.warnings);
 }
 
-/// A family that is installed, for type that must draw as itself; `None` (the test is skipped)
-/// when no font is available.
-fn installed_family() -> Option<String> {
+/// A family that is installed, for type that must draw as itself: at the least Source Sans 3, which
+/// is bundled.
+fn installed_family() -> String {
     let db = vectorcraft_text::FontDb::global();
-    let plain = |f: &String| !f.is_empty() && f.chars().all(|c| c.is_ascii_alphanumeric() || c == ' ');
-    ["DejaVu Sans", "Liberation Sans", "Noto Sans", "Source Sans 3", "Arial", "Helvetica"]
-        .iter()
-        .map(|f| f.to_string())
-        .find(|f| db.has_family(f))
-        .or_else(|| db.families().into_iter().find(|f| plain(f) && db.has_family(f)))
+    let family = ["DejaVu Sans", "Liberation Sans", "Noto Sans", "Source Sans 3"].into_iter().find(|f| db.has_family(f));
+    family.expect("Source Sans 3 is bundled").to_string()
 }
 
 /// The art space of the 100 × 100 page of [`native_with_text`] has y up.
@@ -9069,7 +9237,7 @@ fn envelopes_and_type(d: &Document) -> (Vec<Vec<String>>, Vec<(String, bool)>) {
 /// type goes (#3179).
 #[test]
 fn an_envelope_of_type_that_draws_as_its_drawn_art_opens_live() {
-    let Some(family) = installed_family() else { return };
+    let family = installed_family();
     let doc = type_envelope_text(&family, None);
     let (drawn, page) = drawn_envelope(&arc_envelope(&made_envelope_type(&doc), 30.0));
     let art = native_with_text(&layer("Art", true, &format!("{}\n{}", square(10, 10), type_envelope(&arc_keys(0.3), &drawn))), &doc);
@@ -9085,7 +9253,7 @@ fn an_envelope_of_type_that_draws_as_its_drawn_art_opens_live() {
 /// live: neither draws a pixel, so they draw alike, and the type stays editable.
 #[test]
 fn an_envelope_of_unpainted_type_whose_drawn_art_paints_nothing_opens_live() {
-    let Some(family) = installed_family() else { return };
+    let family = installed_family();
     // The outlines come from the type filled; the file's type has its fill turned off (`/56 false`).
     let filled = type_envelope_text(&family, None);
     let mut doc = text_document(&[("FLUX\r", 0, (8170.0, 8180.0), (0.0, 0.0), 0.0)])
@@ -9111,7 +9279,7 @@ fn an_envelope_of_unpainted_type_whose_drawn_art_paints_nothing_opens_live() {
 /// other way) keeps its drawn art and its type, hidden, with a note.
 #[test]
 fn an_envelope_of_type_that_draws_apart_from_its_drawn_art_keeps_it() {
-    let Some(family) = installed_family() else { return };
+    let family = installed_family();
     let doc = type_envelope_text(&family, None);
     let (drawn, page) = drawn_envelope(&arc_envelope(&made_envelope_type(&doc), -30.0));
     let art = native_with_text(&layer("Art", true, &format!("{}\n{}", square(10, 10), type_envelope(&arc_keys(0.3), &drawn))), &doc);
@@ -9127,7 +9295,7 @@ fn an_envelope_of_type_that_draws_apart_from_its_drawn_art_keeps_it() {
 /// envelope and its drawn art are each drawn on their own, where white shows only on black.
 #[test]
 fn an_envelope_of_white_type_that_draws_apart_from_its_drawn_art_keeps_it() {
-    let Some(family) = installed_family() else { return };
+    let family = installed_family();
     let doc = type_envelope_text(&family, Some("/0 << /0 1 /1 [ 1.0 1.0 1.0 1.0 ] >>"));
     let text = made_envelope_type(&doc);
     assert_eq!(text_fill(&text), Some(vectorcraft_color::Color::rgb(1.0, 1.0, 1.0)));
@@ -9149,7 +9317,7 @@ fn an_envelope_of_white_type_that_draws_apart_from_its_drawn_art_keeps_it() {
 /// note, even though it would draw as that drawn art; where they do, it opens live (#3179).
 #[test]
 fn an_envelope_of_type_waits_on_the_page_of_layers_that_would_open_alone() {
-    let Some(family) = installed_family() else { return };
+    let family = installed_family();
     let stories = [("FLUX\r", 0, (8170.0, 8180.0), (0.0, 0.0), 0.0), ("Note\r", 0, (8170.0, 8220.0), (0.0, 0.0), 0.0)];
     let mut doc = text_document(&stories).replace("(Helvetica)", &format!("({family})"));
     // [`native_with_text`] writes 60 characters a line: the end of the data, `~>`, isn't split.
@@ -9193,7 +9361,7 @@ fn standalone_envelope_file(family: &str) -> Vec<u8> {
 /// recover its editing layers when the page differs.
 #[test]
 fn an_explicit_crop_box_checks_layers_that_would_open_alone() {
-    let Some(family) = installed_family() else { return };
+    let family = installed_family();
     let file = standalone_envelope_file(&family);
     let names = crate::NameEncoding::default();
     let open = |page, crop| {
@@ -9228,7 +9396,7 @@ fn an_explicit_crop_box_checks_layers_that_would_open_alone() {
 /// that route available, as it does for the default page frame.
 #[test]
 fn a_bounding_source_checks_layers_that_would_open_alone() {
-    let Some(family) = installed_family() else { return };
+    let family = installed_family();
     let file = standalone_envelope_file(&family);
     let names = crate::NameEncoding::default();
     let open = |page, source| {
@@ -9307,7 +9475,7 @@ fn layers_whose_text_document_cannot_be_read_read_it_once_with_the_page() {
 /// them reads them anew.
 #[test]
 fn an_envelope_of_type_waiting_on_the_page_reads_the_text_once() {
-    let Some(family) = installed_family() else { return };
+    let family = installed_family();
     let stories = [("FLUX\r", 0, (8170.0, 8180.0), (0.0, 0.0), 0.0), ("Note\r", 0, (8170.0, 8220.0), (0.0, 0.0), 0.0)];
     let mut doc = text_document(&stories).replace("(Helvetica)", &format!("({family})"));
     while ascii85(doc.as_bytes()).len() % 60 == 1 {
@@ -9360,7 +9528,7 @@ fn loose_type_names(d: &Document) -> Vec<Option<String>> {
 /// with the drawn art (#3179).
 #[test]
 fn an_envelope_of_type_that_draws_apart_from_the_page_does_not_open_live() {
-    let Some(family) = installed_family() else { return };
+    let family = installed_family();
     let doc = type_envelope_text(&family, None);
     let text = made_envelope_type(&doc);
     let (drawn, _) = drawn_envelope(&arc_envelope(&text, 30.0));
@@ -9379,7 +9547,7 @@ fn an_envelope_of_type_that_draws_apart_from_the_page_does_not_open_live() {
 /// alone, as it would without the envelope (#3179).
 #[test]
 fn trusted_layers_that_draw_apart_from_the_page_leave_an_envelope_of_type_its_drawn_art() {
-    let Some(family) = installed_family() else { return };
+    let family = installed_family();
     let doc = type_envelope_text(&family, None);
     let (drawn, _) = drawn_envelope(&arc_envelope(&made_envelope_type(&doc), 30.0));
     let art = native_with_text(&layer("Art", true, &format!("{}\n{}", square(10, 10), type_envelope(&arc_keys(0.3), &drawn))), &doc);
@@ -9430,7 +9598,7 @@ fn envelope_beside_a_differing_square(family: &str, page_bend: f64) -> (String, 
 /// the live envelope's (#9231).
 #[test]
 fn an_asset_holding_an_envelope_s_type_keeps_it_when_trusted_layers_leave_the_drawn_art() {
-    let Some(family) = installed_family() else { return };
+    let family = installed_family();
     let doc = type_envelope_text(&family, None);
     let text = made_envelope_type(&doc);
     let (drawn, _) = drawn_envelope(&arc_envelope(&text, 30.0));
@@ -9456,7 +9624,7 @@ fn an_asset_holding_an_envelope_s_type_keeps_it_when_trusted_layers_leave_the_dr
 /// the layers with it then draw as the page (#3179).
 #[test]
 fn layers_with_objects_that_come_in_as_the_page_art_keep_an_envelope_of_type_that_draws_as_the_page_live() {
-    let Some(family) = installed_family() else { return };
+    let family = installed_family();
     let (art, page) = envelope_beside_a_differing_square(&family, 30.0);
     let r = import(&eps(&page, &art)).unwrap();
     assert_eq!(names(&r.document), ["Art"], "{:?}", r.warnings);
@@ -9477,7 +9645,7 @@ fn layers_with_objects_that_come_in_as_the_page_art_keep_an_envelope_of_type_tha
 /// envelope against them where it is (#3179).
 #[test]
 fn trusted_layers_leave_an_envelope_of_type_the_page_draws_otherwise_its_drawn_art() {
-    let Some(family) = installed_family() else { return };
+    let family = installed_family();
     let (art, page) = envelope_beside_a_differing_square(&family, -30.0);
     let r = crate::import_trusting(&eps(&page, &art), true, true).unwrap();
     assert_eq!(names(&r.document), ["Art"], "{:?}", r.warnings);
@@ -9493,7 +9661,7 @@ fn trusted_layers_leave_an_envelope_of_type_the_page_draws_otherwise_its_drawn_a
 /// (#3179).
 #[test]
 fn trusted_layers_keep_an_envelope_of_type_live_where_other_art_differs_from_the_page() {
-    let Some(family) = installed_family() else { return };
+    let family = installed_family();
     let (art, page) = envelope_beside_a_differing_square(&family, 30.0);
     let r = crate::import_trusting(&eps(&page, &art), true, true).unwrap();
     assert_eq!(names(&r.document), ["Art"], "{:?}", r.warnings);
@@ -9510,7 +9678,7 @@ fn trusted_layers_keep_an_envelope_of_type_live_where_other_art_differs_from_the
 /// draw as the page (#3179).
 #[test]
 fn layers_that_would_open_alone_keep_an_envelope_of_type_live_where_other_art_differs_from_the_page() {
-    let Some(family) = installed_family() else { return };
+    let family = installed_family();
     let stories = [("FLUX\r", 0, (8170.0, 8180.0), (0.0, 0.0), 0.0), ("Note\r", 0, (8170.0, 8220.0), (0.0, 0.0), 0.0)];
     let mut doc = text_document(&stories).replace("(Helvetica)", &format!("({family})"));
     // [`native_with_text`] writes 60 characters a line: the end of the data, `~>`, isn't split.
@@ -9554,7 +9722,7 @@ fn add_black_square(page: &mut Document, x: f64, y: f64) {
 /// editing data all the same (#3179).
 #[test]
 fn trusted_layers_that_would_open_alone_open_alone_with_an_envelope_of_type_the_page_doesnt_hold_live() {
-    let Some(family) = installed_family() else { return };
+    let family = installed_family();
     let stories = [("FLUX\r", 0, (8170.0, 8180.0), (0.0, 0.0), 0.0), ("Note\r", 0, (8170.0, 8220.0), (0.0, 0.0), 0.0)];
     let mut doc = text_document(&stories).replace("(Helvetica)", &format!("({family})"));
     while ascii85(doc.as_bytes()).len() % 60 == 1 {
@@ -9584,7 +9752,7 @@ fn trusted_layers_that_would_open_alone_open_alone_with_an_envelope_of_type_the_
 /// as the layers are read, both times they are (#3179).
 #[test]
 fn layers_that_would_open_alone_keep_live_only_the_envelopes_of_type_the_page_doesnt_hold() {
-    let Some(family) = installed_family() else { return };
+    let family = installed_family();
     let stories = [
         ("FLUX\r", 0, (8170.0, 8180.0), (0.0, 0.0), 0.0),
         ("HILL\r", 0, (8170.0, 8200.0), (0.0, 0.0), 0.0),
@@ -9634,7 +9802,7 @@ fn layers_that_would_open_alone_keep_live_only_the_envelopes_of_type_the_page_do
 #[test]
 fn an_envelope_of_type_bound_to_a_text_variable_opens_live_with_its_type_bound() {
     use vectorcraft_testkit::ai::{XmlValue, named, variable_library_data, xml_element, xml_node};
-    let Some(family) = installed_family() else { return };
+    let family = installed_family();
     let doc = type_envelope_text(&family, None);
     let (drawn, page) = drawn_envelope(&arc_envelope(&made_envelope_type(&doc), 30.0));
     let reference = "/XMLUIDREF : (type_x5F_1) ;";
@@ -9664,7 +9832,7 @@ fn an_envelope_of_type_bound_to_a_text_variable_opens_live_with_its_type_bound()
 /// took the place of the hidden text object the asset names (#9231).
 #[test]
 fn an_asset_holding_an_envelope_s_type_holds_its_type_when_it_opens_live() {
-    let Some(family) = installed_family() else { return };
+    let family = installed_family();
     let doc = type_envelope_text(&family, None);
     let (drawn, page) = drawn_envelope(&arc_envelope(&made_envelope_type(&doc), 30.0));
     let envelope = type_envelope_with(&arc_keys(0.3), &drawn, &asset_art_id(2).replace("%_", ""));
@@ -9688,7 +9856,7 @@ fn an_asset_holding_an_envelope_s_type_holds_its_type_when_it_opens_live() {
 #[test]
 fn a_text_variable_follows_its_type_into_a_live_envelope_and_back() {
     use vectorcraft_testkit::ai::{XmlValue, named, variable_library_data, xml_element, xml_node};
-    let Some(family) = installed_family() else { return };
+    let family = installed_family();
     let stories = [
         ("FLUX\r", 0, (8170.0, 8180.0), (0.0, 0.0), 0.0),
         ("HILL\r", 0, (8170.0, 8200.0), (0.0, 0.0), 0.0),
@@ -9751,7 +9919,7 @@ fn a_text_variable_follows_its_type_into_a_live_envelope_and_back() {
 /// hidden type put back, and the other the type in the live envelope (#9231).
 #[test]
 fn an_asset_follows_its_type_into_a_live_envelope_and_back() {
-    let Some(family) = installed_family() else { return };
+    let family = installed_family();
     let stories = [
         ("FLUX\r", 0, (8170.0, 8180.0), (0.0, 0.0), 0.0),
         ("HILL\r", 0, (8170.0, 8200.0), (0.0, 0.0), 0.0),
@@ -9807,7 +9975,7 @@ fn an_asset_follows_its_type_into_a_live_envelope_and_back() {
 #[test]
 fn an_envelope_of_type_bound_to_a_visibility_variable_keeps_its_drawn_art() {
     use vectorcraft_testkit::ai::{XmlValue, named, variable_library_data, xml_element, xml_node};
-    let Some(family) = installed_family() else { return };
+    let family = installed_family();
     let doc = type_envelope_text(&family, None);
     let (drawn, page) = drawn_envelope(&arc_envelope(&made_envelope_type(&doc), 30.0));
     let reference = "/XMLUIDREF : (type_x5F_1) ;";
@@ -9842,7 +10010,7 @@ fn an_envelope_of_type_bound_to_a_visibility_variable_keeps_its_drawn_art() {
 #[test]
 fn a_styled_type_s_group_and_a_live_envelope_s_type_are_bound_apart() {
     use vectorcraft_testkit::ai::{XmlValue, named, variable_library_data, xml_element, xml_node};
-    let Some(family) = installed_family() else { return };
+    let family = installed_family();
     let stories = [("FLUX\r", 0, (8170.0, 8180.0), (0.0, 0.0), 0.0), ("Bang\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0)];
     let mut doc = text_document(&stories).replace("(Helvetica)", &format!("({family})"));
     while ascii85(doc.as_bytes()).len() % 60 == 1 {
@@ -9941,7 +10109,7 @@ fn drawn_anchors(n: &Node) -> Vec<kurbo::Point> {
 #[test]
 fn a_warp_of_type_opens_as_a_mesh_on_its_saved_grid_and_keeps_its_shape_when_its_text_changes() {
     use vectorcraft_doc::live::EnvelopeKind;
-    let Some(family) = installed_family() else { return };
+    let family = installed_family();
     let doc = type_envelope_text(&family, None);
     let mut text = made_envelope_type(&doc);
     text.visible = true;
@@ -9998,7 +10166,7 @@ fn a_warp_of_type_opens_as_a_mesh_on_its_saved_grid_and_keeps_its_shape_when_its
 #[test]
 fn type_made_a_clipping_mask_clips_its_group_in_the_layers() {
     use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions, envelope_content_bounds};
-    let Some(family) = installed_family() else { return };
+    let family = installed_family();
     let doc = type_envelope_text(&family, None);
     // The page: the type's glyphs in the yellow of the square they clip, which covers the page, and
     // drawn through a flat mesh over their box, which leaves them where they are.
@@ -10034,7 +10202,7 @@ fn type_made_a_clipping_mask_clips_its_group_in_the_layers() {
 /// inside their box, so the envelope maps from that box however the art past the type would count.
 #[test]
 fn an_envelope_whose_type_clips_its_contents_opens_live_with_the_type_clipping_them() {
-    let Some(family) = installed_family() else { return };
+    let family = installed_family();
     let doc = type_envelope_text(&family, None);
     // What it draws: the type in the yellow of the square it clips, which covers it.
     let yellow = made_envelope_type(&type_envelope_text(&family, Some("/0 << /0 2 /1 [ 1.0 0.0 0.0 1.0 0.0 ] >>")));
@@ -10079,7 +10247,7 @@ fn an_envelope_whose_type_clips_its_contents_opens_live_with_the_type_clipping_t
 #[test]
 fn a_warp_of_stroked_type_maps_from_its_bounds_with_strokes_where_its_drawn_art_does() {
     use vectorcraft_doc::live::{envelope_content_boxes, envelope_stroke_margin};
-    let Some(family) = installed_family() else { return };
+    let family = installed_family();
     // "FLUX" stroked 4 points wide in black.
     let stroked = "/53 << /99 /CAITextPaint /0 << /0 2 /1 [ 1.0 0.0 1.0 0.0 0.0 ] >> >> /54 << /99 /CAITextPaint /0 << /0 2 /1 [ 1.0 0.0 0.0 0.0 1.0 ] >> >> /57 true /63 4.0";
     let doc = type_envelope_text(&family, None).replace("/53 << /99 /CAITextPaint /0 << /0 2 /1 [ 1.0 0.0 1.0 0.0 0.0 ] >> >>", stroked);
@@ -10144,7 +10312,7 @@ fn painted_by_kurbo(content: &[std::sync::Arc<Node>]) -> kurbo::Rect {
 #[test]
 fn a_warp_of_mitred_type_maps_from_what_its_stroke_paints_where_its_drawn_art_does() {
     use vectorcraft_doc::live::{envelope_content_boxes, envelope_stroke_margin};
-    let Some(family) = installed_family() else { return };
+    let family = installed_family();
     // "FLUX" stroked 4 points wide in black, with miter joins at a limit of 10.
     let stroked = "/53 << /99 /CAITextPaint /0 << /0 2 /1 [ 1.0 0.0 1.0 0.0 0.0 ] >> >> /54 << /99 /CAITextPaint /0 << /0 2 /1 [ 1.0 0.0 0.0 0.0 1.0 ] >> >> /57 true /62 0 /63 4.0 /64 10.0";
     let doc = type_envelope_text(&family, None).replace("/53 << /99 /CAITextPaint /0 << /0 2 /1 [ 1.0 0.0 1.0 0.0 0.0 ] >> >>", stroked);
@@ -10254,7 +10422,7 @@ fn drawn_stroked_envelope(envelope: &Node) -> (String, String) {
 /// stroke that way too (#6644).
 #[test]
 fn an_envelope_of_stroked_type_whose_drawn_art_strokes_the_bent_outlines_at_the_weight_opens_live() {
-    let Some(family) = installed_family() else { return };
+    let family = installed_family();
     // "FLUX" stroked 1.5 points wide in black with round joins.
     let stroked = "/53 << /99 /CAITextPaint /0 << /0 2 /1 [ 1.0 0.0 1.0 0.0 0.0 ] >> >> /54 << /99 /CAITextPaint /0 << /0 2 /1 [ 1.0 0.0 0.0 0.0 1.0 ] >> >> /57 true /62 1 /63 1.5";
     let doc = type_envelope_text(&family, None).replace("/53 << /99 /CAITextPaint /0 << /0 2 /1 [ 1.0 0.0 1.0 0.0 0.0 ] >> >>", stroked);
@@ -10289,7 +10457,7 @@ fn an_envelope_of_stroked_type_whose_drawn_art_strokes_the_bent_outlines_at_the_
 /// type, hidden, with the note, when its own warp draws apart from that art (#3179).
 #[test]
 fn a_warp_of_type_without_a_saved_grid_keeps_its_drawn_art() {
-    let Some(family) = installed_family() else { return };
+    let family = installed_family();
     let doc = type_envelope_text(&family, None);
     let mut text = made_envelope_type(&doc);
     text.visible = true;
@@ -10328,7 +10496,7 @@ fn type_envelope_editing(keys: &str, shape: &str, drawn: &str) -> String {
 #[test]
 fn a_warp_of_type_in_edit_contents_whose_grid_stayed_behind_opens_on_its_drawn_art() {
     use vectorcraft_doc::live::EnvelopeKind;
-    let Some(family) = installed_family() else { return };
+    let family = installed_family();
     let doc = type_envelope_text(&family, None);
     let mut text = made_envelope_type(&doc);
     text.visible = true;
@@ -10375,7 +10543,7 @@ fn a_warp_of_type_in_edit_contents_whose_grid_stayed_behind_opens_on_its_drawn_a
 #[test]
 fn a_warp_of_type_tried_again_leaves_the_next_envelope_its_check() {
     use vectorcraft_doc::live::EnvelopeKind;
-    let Some(family) = installed_family() else { return };
+    let family = installed_family();
     let story = ("FLUX\r", 0, (8170.0, 8180.0), (0.0, 0.0), 0.0);
     let mut doc = text_document(&[story, story]).replace("(Helvetica)", &format!("({family})"));
     // [`native_with_text`] writes 60 characters a line: the end of the data, `~>`, isn't split.
@@ -10610,49 +10778,66 @@ fn type_whose_art_style_has_a_pattern_stroke_keeps_its_whole_appearance() {
     assert!(matches!(narrow.paint, Paint::Solid { .. }), "{narrow:?}");
 }
 
+/// Art styles with one named Rim: a fill, a stroke and, unless it is empty, `effect`.
+fn rim_style(effect: &str) -> String {
+    let basic = |name: &str, body: &str| {
+        format!("/BasicFilter :\n({name}) 0 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n{body}; /Dict ;\n /Part ,\n")
+    };
+    let compound = |name: &str, kids: &[String]| format!("/CompoundFilter :\n({name}) 0 0 /Filter ,\n1 /Visible ,\n{};\n /Part ,\n", kids.concat());
+    let fill =
+        basic("Fill Style Filter", "/FillStyle : 0 O\n0 0 0 0 1 1 1 Xa\n0 1 0 0 0 Xy\n0 J 0 j 1 w 10 M []0 d0 XR\n0 1 Xd\n/Def ;\n (FillStyle) ,\n");
+    let stroke = basic(
+        "Stroke Style Filter",
+        "2 /FillOrStroke ,\n/StrokeStyle : 0 R\n0 0 0 1 0 0 0 XA\n0 1 0 0 0 Xy\n0 J 0 j 3 w 4 M []0 d0 XR\n1 0 Xd\n/Def ;\n (StrokeStyle) ,\n",
+    );
+    let stack = compound("Stack Style Filter", &[fill, stroke, basic("Conduit Filter", "")]);
+    let chain: Vec<String> = [stack].into_iter().chain((!effect.is_empty()).then(|| basic(effect, ""))).collect();
+    format!("%AI9_BeginArtStyles\n/KnownStyle :\n(Rim) /Name ,\n/ActiveStyle :\n{}%AI9_EndArtStyles\n", compound("Chain Style Filter", &chain))
+}
+
+/// A copy of type that a look draws, of story `s` of the looks' own text document.
+fn look_copy(s: u32) -> String {
+    format!("/AI11Text :\n1 /FreeUndo ,\n0 /FrameIndex ,\n{s} /StoryIndex ,\n2 /TextAntialiasing ,\n;\n9 () XW\n")
+}
+
+/// A look of two copies of its type, one for the fill and one for the stroke.
+fn copies_look() -> String {
+    format!("u\n{}{}U\n", look_copy(1), look_copy(2))
+}
+
+/// A look of one copy of its type beside a rectangle that the style draws.
+fn drawn_look() -> String {
+    format!("u\n{}0 0 1 0 k\n54 56 m\n100 56 L\n100 80 L\n54 80 L\nf\nU\n", look_copy(1))
+}
+
+/// A layer of `body` read with `styles` and the stories Bang (0) and Side (1): each text object's
+/// words and number of appearance items, the number of paths, whether type is noted as having lost
+/// its appearance, and the notes.
+fn open_styled_type(styles: &str, body: &str) -> (Vec<(String, usize)>, usize, bool, Vec<String>) {
+    let doc = text_document(&[("Bang\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0), ("Side\r", 0, (8200.0, 8210.0), (0.0, 0.0), 0.0)]);
+    let art = native_with_text(&(styles.to_string() + &layer("Art", true, body)), &doc);
+    let (d, notes) = crate::ai_alone(&private(&art)).unwrap();
+    let (mut found, mut paths) = (vec![], 0);
+    d.walk(|n| match &n.kind {
+        NodeKind::Text(t) => found.push((t.plain_text(), n.appearance.items.len())),
+        NodeKind::Path { .. } => paths += 1,
+        _ => {}
+    });
+    let noted = notes.iter().any(|w| w == crate::import::ai::TYPE_STYLE_UNREAD);
+    (found, paths, noted, notes)
+}
+
+/// [`open_styled_type`] of Bang in the style Rim with `effect`, after its `look`.
+fn open_rim_type(effect: &str, look: &str) -> (Vec<(String, usize)>, usize, bool, Vec<String>) {
+    open_styled_type(&rim_style(effect), &format!("{look}0 0 Xd\n6 () XW\n{}1 (Rim) XW\n", on_comment_lines(&text_object(0))))
+}
+
 #[test]
 fn type_whose_art_style_is_not_read_comes_in_with_a_note() {
     // GUARDS: type whose look is only copies of itself lost that look when its art style wasn't
     // read (here for an effect the reader doesn't know), and came in plain with no note (#13218).
     // A look of one copy (the characters) beside the style's drawing keeps that drawing: no note.
-    let basic = |name: &str, body: &str| {
-        format!("/BasicFilter :\n({name}) 0 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n{body}; /Dict ;\n /Part ,\n")
-    };
-    let compound = |name: &str, kids: &[String]| format!("/CompoundFilter :\n({name}) 0 0 /Filter ,\n1 /Visible ,\n{};\n /Part ,\n", kids.concat());
-    let style = |effect: &str| {
-        let fill = basic(
-            "Fill Style Filter",
-            "/FillStyle : 0 O\n0 0 0 0 1 1 1 Xa\n0 1 0 0 0 Xy\n0 J 0 j 1 w 10 M []0 d0 XR\n0 1 Xd\n/Def ;\n (FillStyle) ,\n",
-        );
-        let stroke = basic(
-            "Stroke Style Filter",
-            "2 /FillOrStroke ,\n/StrokeStyle : 0 R\n0 0 0 1 0 0 0 XA\n0 1 0 0 0 Xy\n0 J 0 j 3 w 4 M []0 d0 XR\n1 0 Xd\n/Def ;\n (StrokeStyle) ,\n",
-        );
-        let stack = compound("Stack Style Filter", &[fill, stroke, basic("Conduit Filter", "")]);
-        let chain: Vec<String> = [stack].into_iter().chain((!effect.is_empty()).then(|| basic(effect, ""))).collect();
-        format!("%AI9_BeginArtStyles\n/KnownStyle :\n(Rim) /Name ,\n/ActiveStyle :\n{}%AI9_EndArtStyles\n", compound("Chain Style Filter", &chain))
-    };
-    let doc = text_document(&[("Bang\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0)]);
-    // The look: copies of the type, one for each fill and stroke, which the object's own type stands for.
-    let copy = |s: u32| format!("/AI11Text :\n1 /FreeUndo ,\n0 /FrameIndex ,\n{s} /StoryIndex ,\n2 /TextAntialiasing ,\n;\n9 () XW\n");
-    let copies = format!("u\n{}{}U\n", copy(1), copy(2));
-    let drawn = format!("u\n{}0 0 1 0 k\n54 56 m\n100 56 L\n100 80 L\n54 80 L\nf\nU\n", copy(1));
-    let own: String = text_object(0).lines().map(|l| format!("%_{l}\n")).collect();
-    let read = |effect: &str, look: &str| {
-        let body = format!("{look}0 0 Xd\n6 () XW\n{own}1 (Rim) XW\n");
-        let art = native_with_text(&(style(effect) + &layer("Art", true, &body)), &doc);
-        let (d, notes) = crate::ai_alone(&private(&art)).unwrap();
-        let mut found = vec![];
-        d.walk(|n| {
-            if let NodeKind::Text(t) = &n.kind {
-                found.push((t.plain_text(), n.appearance.items.len()));
-            }
-        });
-        let mut paths = 0;
-        d.walk(|n| paths += usize::from(matches!(n.kind, NodeKind::Path { .. })));
-        let noted = notes.iter().any(|w| w == crate::import::ai::TYPE_STYLE_UNREAD);
-        (found, paths, noted, notes)
-    };
+    let (read, copy, copies, drawn) = (open_rim_type, look_copy, copies_look(), drawn_look());
     // The style read: the type has its fill and stroke, and nothing is noted.
     let (found, _, noted, notes) = read("", &copies);
     assert!(matches!(found.as_slice(), [(t, n)] if t == "Bang" && *n > 0), "{found:?}");
@@ -10667,10 +10852,6 @@ fn type_whose_art_style_is_not_read_comes_in_with_a_note() {
         assert!(matches!(found.as_slice(), [(t, _)] if t == "Bang"), "{look} {found:?}");
         assert!(noted, "{look} {notes:?}");
     }
-    // One copy beside other type (a text object of its own, not a copy) is the characters: not noted.
-    let other = "/AI11Text :\n0 /FrameIndex ,\n5 /StoryIndex ,\n2 /TextAntialiasing ,\n;\n";
-    let (_, _, noted, notes) = read("Made Up Effect", &format!("u\n{}{other}U\n", copy(1)));
-    assert!(!noted, "{notes:?}");
     // The same nested copy beside the style's drawing is the characters: not noted.
     let beside = format!("u\nu\n{}U\n0 0 1 0 k\n54 56 m\n100 56 L\n100 80 L\n54 80 L\nf\nU\n", copy(1));
     let (_, paths, noted, notes) = read("Made Up Effect", &beside);
@@ -10679,6 +10860,57 @@ fn type_whose_art_style_is_not_read_comes_in_with_a_note() {
     let (kept, paths, noted, notes) = read("Made Up Effect", &drawn);
     assert!(matches!(kept.as_slice(), [(t, _)] if t == "Bang") && paths > 0, "{kept:?} {paths}");
     assert!(!noted, "{notes:?}");
+}
+
+#[test]
+fn type_that_lost_its_look_is_noted_unless_other_type_beside_the_copy_comes_in() {
+    // GUARDS: other type in the look kept the note away even when it was hidden or had no story.
+    // One copy beside other type (a text object of its own, not a copy) is the characters: not noted.
+    // Other type that doesn't show (it comes in hidden), or whose story the text document doesn't
+    // have, draws nothing beside the copy: noted.
+    for (other, texts, expected) in [
+        (text_object(1), &["Bang", "Side"][..], false),
+        (format!("1 Xw\n{}0 Xw\n", text_object(1)), &["Bang", "Side"], true),
+        (text_object(5), &["Bang"], true),
+    ] {
+        let (found, _, noted, notes) = open_rim_type("Made Up Effect", &format!("u\n{}{other}U\n", look_copy(1)));
+        let mut came_in: Vec<_> = found.iter().map(|(t, _)| t.as_str()).collect();
+        came_in.sort_unstable();
+        assert_eq!(came_in, texts, "{other} {notes:?}");
+        assert_eq!(noted, expected, "{other} {notes:?}");
+    }
+    // Warped type beside the copy that comes in as its drawn look still draws there: not noted.
+    let styles =
+        rim_style("Made Up Effect").replace("%AI9_EndArtStyles\n", "") + &warped_style(40.0, WarpOn::Object).replace("%AI9_BeginArtStyles\n", "");
+    let drawing = "0 1 1 0 1 0 0 Xa\n54 56 m\n100 56 L\n100 80 L\n54 80 L\nf";
+    let other = format!("u\n{drawing}\nU\n9 () XW\n{}1 (Warped) XW\n", on_comment_lines(&text_object(1)));
+    let body = format!("u\n{}{other}U\n0 0 Xd\n6 () XW\n{}1 (Rim) XW\n", look_copy(1), on_comment_lines(&text_object(0)));
+    let (found, paths, noted, notes) = open_styled_type(&styles, &body);
+    assert!(matches!(found.as_slice(), [(t, _)] if t == "Bang") && paths > 0, "{found:?} {paths} {notes:?}");
+    assert!(!noted, "{notes:?}");
+}
+
+#[test]
+fn type_in_a_styled_groups_contents_is_noted_when_the_contents_come_in() {
+    // GUARDS: type that lost its look got no note when it was on `%_` lines with the contents of a
+    // group whose own style (`outer`) is read, as those contents then come in.
+    let styles = pathfinder_add_style().replace("%AI9_EndArtStyles\n", "") + &rim_style("Made Up Effect").replace("%AI9_BeginArtStyles\n", "");
+    let nested = |outer: &str, look: &str| {
+        let contents = format!("0 Ae\nu\n{look}0 0 Xd\n6 () XW\n{}1 (Rim) XW\n{}\nU\n", text_object(0), square(10, 10));
+        open_styled_type(&styles, &format!("u\n{}\nU\n9 () XW\n{}1 ({outer}) XW\n", square(10, 10), on_comment_lines(&contents)))
+    };
+    let (copies, drawn) = (copies_look(), drawn_look());
+    // The group's style read, its contents come in: the type without its own style is noted.
+    let (found, _, noted, notes) = nested("Add", &copies);
+    assert!(matches!(found.as_slice(), [(t, _)] if t == "Bang"), "{found:?} {notes:?}");
+    assert!(noted, "{notes:?}");
+    // The style's drawing beside the copy stays with the type: not noted.
+    let (found, paths, noted, notes) = nested("Add", &drawn);
+    assert!(matches!(found.as_slice(), [(t, _)] if t == "Bang") && paths > 1, "{found:?} {paths} {notes:?}");
+    assert!(!noted, "{notes:?}");
+    // The group's style unread, its look stands for it and the type goes with its contents: not noted.
+    let (found, _, noted, notes) = nested("Rim", &copies);
+    assert!(found.is_empty() && !noted, "{found:?} {notes:?}");
 }
 
 /// Where [`warped_style`] puts its Warp.
@@ -11251,6 +11483,9 @@ fn type_with_an_unread_style_stays_in_a_group_with_an_unread_style() {
         let styled = format!("u\n{look}U\n{state}0 0 Xd\n6 () XW\n{own}1 (Bent) XW\n");
         let (d, notes) = open_in_unread_group("", &styled);
         assert_eq!(words_and_paths(&d), (vec!["Bang".to_string()], paths), "{styled} {notes:?}");
+        // Only the type whose look was nothing but its copy lost that look.
+        let noted = notes.iter().any(|w| w == crate::import::ai::TYPE_STYLE_UNREAD);
+        assert_eq!(noted, look == copy, "{styled} {notes:?}");
         let mut half = 0;
         d.walk(|n| half += usize::from((n.opacity - 0.5).abs() < 1e-6 && words_in(n) == ["Bang"]));
         assert_eq!(half, usize::from(!state.is_empty()), "the group of the look and the type has the transparency: {notes:?}");

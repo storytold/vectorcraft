@@ -1,6 +1,7 @@
 use super::expand::{Hooks, Outliner, Warper, map_node, reserve_placement_work};
 use super::mesh::{GradientMesh, MeshPoint, grid_len, grid_points, surface_of};
 use super::{Affine, Arc, Color, Deserialize, Node, NodeId, NodeKind, PathData, Point, Rect, Serialize, Vec2, yes};
+use crate::pattern::MaskScope;
 use craft_geom::Homography;
 
 fn is_zero(n: &u32) -> bool {
@@ -465,13 +466,22 @@ fn typed_box_in(n: &Arc<Node>, stroked: bool, to: Affine, typed: &Typed, blank_t
         NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
             // A clipping path that paints strokes over the clip edge, as in `Node::visual_bounds`.
             let clip = children.first()?;
-            content_box_in(
-                clip,
-                stroked && matches!(clip.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_)),
-                to,
-                typed,
-                blank_type_box,
-            )
+            let stroked = stroked && matches!(clip.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } | NodeKind::Text(_));
+            let measure = |n: &Arc<Node>| content_box_in(n, stroked, to, typed, blank_type_box);
+            if stroked {
+                return measure(clip);
+            }
+            if !typed.holds.contains(&(Arc::as_ptr(clip) as usize)) {
+                return moved_into(clip, to).clip_box(None);
+            }
+            // Type in the clipping path is measured by its glyphs. Only the objects that shape the
+            // region of a group count, as in `Node::clip_box`.
+            match clip.clip_sources() {
+                Some(sources) if !matches!(clip.kind, NodeKind::Group { clip: true, .. }) => {
+                    sources.into_iter().fold(None, |acc, n| craft_geom::union_opt(acc, measure(n)))
+                }
+                _ => measure(clip),
+            }
         }
         NodeKind::Layer { .. } | NodeKind::Group { .. } => {
             let layer = matches!(n.kind, NodeKind::Layer { .. });
@@ -874,8 +884,9 @@ pub(super) fn expand_envelope(
         type_outlines: false,
         prepaid: None,
         hidden: false,
+        scope: MaskScope::default(),
     };
-    members.map(|c| map_node(c, &w)).collect::<Option<Vec<_>>>().unwrap_or_default()
+    members.map(|c| map_node(c, &Warper { hidden: hooks.skips(c), ..w })).collect::<Option<Vec<_>>>().unwrap_or_default()
 }
 
 /// Geometric content measurement with the envelope's glyph and blank-type rules.

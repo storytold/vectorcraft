@@ -1302,6 +1302,23 @@ fn placing_symbols_bakes_their_art_where_each_instance_places_it() {
     assert_eq!(out.symbols[0].art.appearance.effects.len(), 1, "the symbol's art keeps its effect");
 }
 
+/// The art placed for an export of a symbol whose art's root is hidden is visible, as the canvas
+/// draws it, and the symbol keeps its own art as it is.
+#[test]
+fn placing_symbols_shows_art_whose_root_is_hidden() {
+    use craft_geom::Affine;
+    let mut d = doc_with(instance(900, "S", Affine::IDENTITY));
+    let mut art = moved_square(800);
+    art.visible = false;
+    add_symbol(&mut d, "S", art);
+    let out = bake_document_placing_symbols(&d, true, ALL).unwrap();
+    let mut hidden = 0;
+    out.node(NodeId(900)).unwrap().walk(&mut |n| hidden += usize::from(!n.visible));
+    assert!(!is_instance(&out, 900));
+    assert_eq!(hidden, 0, "every object of the placed art shows");
+    assert!(!out.symbols[0].art.visible, "the symbol's art keeps its root hidden");
+}
+
 /// An instance of a symbol whose art holds an instance of another symbol with effects draws that
 /// art with its effects too.
 #[test]
@@ -1713,6 +1730,265 @@ fn baked(n: Option<&Node>) -> bool {
     n.is_some_and(|n| !matches!(n.kind, NodeKind::SymbolInstance { .. }))
 }
 
+/// Clip group 704 whose clipping path is `region`, clipping instance 705 of the symbol "Drawn".
+fn clipping_to(region: Node) -> Node {
+    let clipped = instance(705, "Drawn", craft_geom::Affine::IDENTITY);
+    let mut group = Node::group(NodeId(704), vec![Arc::new(region), Arc::new(clipped)]);
+    group.set_clips(true);
+    group
+}
+
+/// The first clip group in object `id` of `d`.
+fn clip_group(d: &Document, id: u64) -> Node {
+    let mut found = None;
+    d.node(NodeId(id)).unwrap().walk(&mut |n| {
+        if found.is_none() && n.clips() {
+            found = Some(n.clone());
+        }
+    });
+    found.unwrap_or_else(|| panic!("object {id} holds a clip group"))
+}
+
+/// The region a clip group clips to is the same in an export as on the canvas when its clipping path
+/// is a group of a square and a symbol instance: an instance with a Transform effect of its own, one
+/// of a symbol whose art has an effect, and one in a group with a live Pathfinder. So it is with the
+/// clip group on a layer, with a Transform effect of its own and in the art of a symbol. The clipped
+/// instance becomes art each time.
+#[test]
+fn an_instance_in_a_clipping_path_adds_nothing_to_the_exported_region() {
+    use craft_geom::Affine;
+    let square = Rect::new(0.0, 0.0, 10.0, 10.0);
+    let region_box = |clip: &Node| crate::clip_outline(clip).unwrap().0.bounding_box();
+    let transform = || fx("distort.transform", json!({"moveH": 100.0}));
+    for case in ["own effect", "symbol with an effect", "Pathfinder"] {
+        let mut member = instance(701, if case == "own effect" { "Plain" } else { "Drawn" }, Affine::IDENTITY);
+        if case == "own effect" {
+            member.appearance.effects.push(transform());
+        }
+        let path = Node::path(NodeId(700), shapes::rectangle(square), Appearance::default_art());
+        let mut region = Node::group(NodeId(703), vec![Arc::new(path), Arc::new(member)]);
+        if case == "Pathfinder" {
+            region.appearance.effects.push(fx("pathfinder.add", json!({})));
+        }
+        assert!(near_rect(region_box(&region), square), "{case}: the canvas clips to the square");
+        for place in ["layer", "moved clip group", "symbol"] {
+            let mut group = clipping_to(region.clone());
+            let mut want = square;
+            if place == "moved clip group" {
+                group.appearance.effects.push(transform());
+                want = want + Vec2::new(100.0, 0.0);
+            }
+            let (mut d, id) = if place == "symbol" {
+                let mut d = doc_with(instance(900, "Holder", Affine::IDENTITY));
+                add_symbol(&mut d, "Holder", group);
+                (d, 900)
+            } else {
+                (doc_with(group), 704)
+            };
+            add_symbol(&mut d, "Drawn", moved_square(800));
+            add_symbol(&mut d, "Plain", Node::path(NodeId(801), shapes::rectangle(Rect::new(50.0, 0.0, 60.0, 90.0)), Appearance::default_art()));
+            let out = bake_document_placing_symbols(&d, true, ALL).unwrap();
+            let group = clip_group(&out, id);
+            let clip = &group.children().unwrap()[0];
+            assert!(near_rect(region_box(clip), want), "{case}, {place}: {:?}", region_box(clip));
+            // A Pathfinder leaves only its result.
+            let member = find(clip, 701);
+            assert_eq!(member.is_some(), case != "Pathfinder", "{case}, {place}");
+            assert!(!baked(member), "{case}, {place}: the instance in the clipping path stays");
+            assert!(baked(find(&group, 705)), "{case}, {place}: the clipped instance becomes art");
+        }
+    }
+}
+
+/// A placed document whose read file is a 40 by 20 pt artboard showing only a 10 by 5 pt box, with
+/// its frame's top left corner at (`x`, 0).
+fn placed_with_small_art(id: u64, x: f64) -> Node {
+    let p = vectorcraft_doc::PlacedDocument {
+        link: vectorcraft_doc::LinkInfo::new("/art/small.vectorcraft"),
+        key: "clip-frame-small-art".into(),
+        bounding: false,
+        page_box: Default::default(),
+        width: 40.0,
+        height: 20.0,
+        xf: craft_geom::Affine::translate((x, 0.0)),
+        placement: Default::default(),
+    };
+    let art = Node::path(NodeId(1), shapes::rectangle(Rect::new(10.0, 5.0, 20.0, 10.0)), Appearance::default_art());
+    let read = (Document::new(40.0, 20.0), Node::group(NodeId(0), vec![Arc::new(art)]), Rect::new(0.0, 0.0, 40.0, 20.0));
+    vectorcraft_doc::placed_document::prime(&p, Default::default(), read);
+    Node::new(NodeId(id), NodeKind::PlacedDocument(Box::new(p)))
+}
+
+/// The region a clip group clips to is the same in an export as on the canvas when its clipping path
+/// is a group of a square and a placed document: the placed document's frame counts, not its
+/// smaller art. So it is with a Transform effect of the placed document's own, with one of the
+/// group, which also holds a blend of placed documents, with a live Pathfinder, with none of these,
+/// and with a Transform effect of the clip group.
+#[test]
+fn a_placed_document_in_a_clipping_path_exports_the_region_of_its_frame() {
+    let region_box = |clip: &Node| crate::clip_outline(clip).unwrap().0.bounding_box();
+    let transform = || fx("distort.transform", json!({"moveH": 100.0}));
+    for (case, want) in [
+        ("plain", Rect::new(0.0, 0.0, 90.0, 20.0)),
+        ("own effect", Rect::new(0.0, 0.0, 190.0, 20.0)),
+        ("group effect", Rect::new(100.0, 0.0, 190.0, 20.0)),
+        ("blend in a group with an effect", Rect::new(100.0, 0.0, 290.0, 20.0)),
+        ("Pathfinder", Rect::new(0.0, 0.0, 90.0, 20.0)),
+    ] {
+        let mut member = placed_with_small_art(701, 50.0);
+        if case == "own effect" {
+            member.appearance.effects.push(transform());
+        } else if case.starts_with("blend") {
+            let children = vec![Arc::new(member), Arc::new(placed_with_small_art(702, 150.0))];
+            member = Node::new(NodeId(706), NodeKind::Blend { children, spec: Default::default() });
+        }
+        let square = Node::path(NodeId(700), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        let mut region = Node::group(NodeId(703), vec![Arc::new(member), Arc::new(square)]);
+        if case.contains("group") {
+            region.appearance.effects.push(transform());
+        } else if case == "Pathfinder" {
+            region.appearance.effects.push(fx("pathfinder.add", json!({})));
+        }
+        assert!(near_rect(region_box(&region), want), "{case}, canvas: {:?}", region_box(&region));
+        for moved in [false, true] {
+            let mut group = clipping_to(region.clone());
+            let mut want = want;
+            if moved {
+                group.appearance.effects.push(transform());
+                want = want + Vec2::new(100.0, 0.0);
+            }
+            let mut d = doc_with(group);
+            add_symbol(&mut d, "Drawn", moved_square(800));
+            let out = bake_document(&d).unwrap_or(d);
+            let art = crate::expand_live_deep(Some(&out), &clip_group(&out, 704));
+            let clip = &art.children().unwrap()[0];
+            assert!(near_rect(region_box(clip), want), "{case}, moved {moved}: {:?}", region_box(clip));
+        }
+    }
+}
+
+/// A compound shape in a clipping path cuts out the frames of the placed documents in a member whose
+/// shape mode is Subtract, alone and in a blend, on the canvas and in an export.
+#[test]
+fn a_compound_shape_that_clips_subtracts_the_frames_of_placed_documents() {
+    let region_box = |clip: &Node| crate::clip_outline(clip).unwrap().0.bounding_box();
+    for blend in [false, true] {
+        let mut member = placed_with_small_art(701, 50.0);
+        if blend {
+            let children = vec![Arc::new(member), Arc::new(placed_with_small_art(702, 150.0))];
+            member = Node::new(NodeId(706), NodeKind::Blend { children, spec: Default::default() });
+        }
+        member.extras_mut().shape_mode = vectorcraft_doc::ShapeMode::Subtract;
+        let square = Node::path(NodeId(700), shapes::rectangle(Rect::new(0.0, 0.0, 90.0, 20.0)), Appearance::default_art());
+        let mut region = Node::group(NodeId(703), vec![Arc::new(square), Arc::new(member)]);
+        region.extras_mut().compound_shape = true;
+        let want = Rect::new(0.0, 0.0, 50.0, 20.0);
+        assert!(near_rect(region_box(&region), want), "blend {blend}, canvas: {:?}", region_box(&region));
+        let out = bake_document(&doc_with(clipping_to(region))).unwrap();
+        let art = crate::expand_live_deep(Some(&out), &clip_group(&out, 704));
+        let clip = &art.children().unwrap()[0];
+        assert!(near_rect(region_box(clip), want), "blend {blend}, exported: {:?}", region_box(clip));
+    }
+}
+
+/// Area type beside a placed document in a clipping envelope with an effect clips by its glyphs in an
+/// export, as on the canvas: the paint of its frame is not part of the region.
+#[test]
+fn painted_area_type_beside_a_clipping_placed_document_clips_by_its_glyphs() {
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
+    use vectorcraft_doc::text::{CharStyle, TextKind, TextObject};
+    use vectorcraft_text::test_fonts::{HEIGHT_FAMILY, height_font};
+    vectorcraft_text::FontDb::global().add_font(height_font(true).unwrap());
+    let style = CharStyle { font_family: HEIGHT_FAMILY.into(), size: 20.0, ..Default::default() };
+    let mut area = TextObject::point(Point::new(0.0, 40.0), "II", style);
+    area.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 30.0, 300.0, 200.0)) };
+    area.type_path_paint = Some(Box::new(Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)));
+    let content = vec![Arc::new(placed_with_small_art(701, 0.0)), Arc::new(Node::new(NodeId(702), NodeKind::Text(Box::new(area))))];
+    let mut envelope = Node::new(
+        NodeId(703),
+        NodeKind::Envelope {
+            content,
+            kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 10.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+            frame: Box::new(craft_geom::Affine::IDENTITY),
+            options: EnvelopeOptions::default(),
+            fidelity: 50.0,
+            editing: false,
+        },
+    );
+    envelope.appearance.effects.push(fx("distort.transform", json!({"moveH": 100.0})));
+    let region = |clip: &Node| crate::clip_outline(clip).unwrap().0;
+    let want = region(&envelope);
+    let out = bake_document(&doc_with(clipping_to(envelope))).unwrap();
+    let art = crate::expand_live_deep(Some(&out), &clip_group(&out, 704));
+    let got = region(&art.children().unwrap()[0]);
+    let (g, w) = (got.bounding_box(), want.bounding_box());
+    assert!([(g.x0, w.x0), (g.y0, w.y0), (g.x1, w.x1), (g.y1, w.y1)].iter().all(|(a, b)| (a - b).abs() < 0.05), "exported {g:?}, canvas {w:?}");
+    assert!((got.area().abs() - want.area().abs()).abs() < 5.0, "exported {}, canvas {}", got.area(), want.area());
+}
+
+/// A Transform effect on a placed document in a repeat moves its frame in the exported region, as it
+/// moves a path of that shape, also when the repeat has a Transform effect of its own.
+#[test]
+fn the_effects_of_a_placed_document_in_a_clipping_repeat_reach_its_frame() {
+    let transform = |x: f64| fx("distort.transform", json!({"moveH": x}));
+    let region = |mut source: Node, own: bool| {
+        source.appearance.effects.push(transform(100.0));
+        let mut repeat = grid(source);
+        if own {
+            repeat.appearance.effects.push(transform(30.0));
+        }
+        let mut d = doc_with(clipping_to(Node::group(NodeId(703), vec![Arc::new(repeat)])));
+        add_symbol(&mut d, "Drawn", moved_square(810));
+        let out = bake_document(&d).unwrap();
+        let art = crate::expand_live_deep(Some(&out), &clip_group(&out, 704));
+        crate::clip_outline(&art.children().unwrap()[0]).unwrap().0.bounding_box()
+    };
+    for own in [false, true] {
+        let frame = Node::path(NodeId(701), shapes::rectangle(Rect::new(50.0, 0.0, 90.0, 20.0)), Appearance::default());
+        let (got, want) = (region(placed_with_small_art(701, 50.0), own), region(frame, own));
+        assert!(near_rect(got, want), "own effect {own}: {got:?}, a path of the frame gives {want:?}");
+    }
+}
+
+/// An instance in the opacity mask of an object in a clipping path becomes the art it draws, as an
+/// instance in any other mask does.
+#[test]
+fn placing_symbols_reaches_instances_in_the_masks_of_a_clipping_path() {
+    let member = masked_square(700, instance(702, "Drawn", craft_geom::Affine::IDENTITY), false);
+    let mut d = doc_with(clipping_to(Node::group(NodeId(703), vec![Arc::new(member)])));
+    add_symbol(&mut d, "Drawn", moved_square(800));
+    let out = bake_document_placing_symbols(&d, true, ALL).unwrap();
+    let group = clip_group(&out, 704);
+    let (still, b) = mask_art(find(&group, 700).unwrap());
+    assert!(!still && b.is_some_and(|b| near_rect(b, Rect::new(110.0, 40.0, 120.0, 50.0))), "{b:?}");
+}
+
+/// An envelope baked in a clipping path keeps an instance among its contents as it is, while the
+/// linked opacity mask that bends with them holds the instance's art, as it does anywhere else.
+#[test]
+fn an_envelope_in_a_clipping_path_bends_the_instances_in_a_linked_mask() {
+    let masked = masked_square(700, instance(702, "Plain", craft_geom::Affine::IDENTITY), false);
+    let envelope = Node::new(
+        NodeId(703),
+        NodeKind::Envelope {
+            content: vec![Arc::new(masked), Arc::new(instance(701, "Plain", craft_geom::Affine::IDENTITY))],
+            kind: Box::new(vectorcraft_doc::EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+            frame: Box::new(craft_geom::Affine::IDENTITY),
+            options: Default::default(),
+            fidelity: 50.0,
+            editing: false,
+        },
+    );
+    let mut d = Document::new(400.0, 400.0);
+    add_symbol(&mut d, "Plain", Node::path(NodeId(801), shapes::rectangle(Rect::new(2.0, 2.0, 8.0, 8.0)), Appearance::default_art()));
+    let art = with_clipping_path(true, || crate::expanded_live_group(Some(&d), &envelope));
+    let [square, member] = art.children().unwrap().as_slice() else { panic!("the square and the instance: {art:?}") };
+    assert!(matches!(member.kind, NodeKind::SymbolInstance { .. }), "{member:?}");
+    let mut instances = 0;
+    square.extras().mask.as_ref().unwrap().art.walk(&mut |n| instances += usize::from(matches!(n.kind, NodeKind::SymbolInstance { .. })));
+    assert_eq!(instances, 0, "the mask holds the instance's art");
+}
+
 /// An instance baked inside another instance's art counts the art it bakes to, the copies its
 /// symbol's effects make included: art that fits exactly takes the last of the budget, and art
 /// whose symbol fits but whose baked art does not leaves the instance as it is and still counts.
@@ -1997,7 +2273,17 @@ fn a_writer_finds_distorted_repeaters_in_the_tiles_and_masks_that_an_envelope_be
         assert!(!found(&symbols, &grid(masked.clone())), "in an opacity mask of the copies, {what}");
         assert_eq!(found(&symbols, &envelope(masked.clone(), false)), linked && !disabled, "in an opacity mask that bends, {what}");
         let unmasked = WrittenArt { masks: false, ..Default::default() };
-        assert!(!holds_distorted_repeater(&symbols, &envelope(masked, false), unmasked), "in a mask that is left out, {what}");
+        assert!(!holds_distorted_repeater(&symbols, &envelope(masked.clone(), false), unmasked), "in a mask that is left out, {what}");
+        // An envelope around a graph bends the unlinked masks of its copies of designs too.
+        for design in [false, true] {
+            masked.extras_mut().graph_design_art = design;
+            let mut graph = Node::group(NodeId(870), vec![Arc::new(masked.clone())]);
+            assert_eq!(found(&symbols, &envelope(graph.clone(), false)), linked && !disabled, "in a plain group, {what}");
+            graph.extras_mut().graph = Some(Default::default());
+            let bends = (linked || design) && !disabled;
+            assert_eq!(found(&symbols, &envelope(graph.clone(), false)), bends, "in a graph, design: {design}, {what}");
+            assert!(!found(&symbols, &grid(graph)), "in the copies of a graph, design: {design}, {what}");
+        }
     }
 }
 

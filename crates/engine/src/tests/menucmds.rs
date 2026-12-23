@@ -4451,6 +4451,41 @@ fn convert_point_area_roundtrip() {
     assert_eq!(tt.plain_text(), "Some words");
 }
 
+/// Convert To Point Type keeps each line of area type where it was when the frame had room for
+/// only some of the spaces typed at its end: point type counts them all, so the type moves by what
+/// the frame left out, or, when its lines differ, each paragraph's right indent takes it. A line
+/// with no typed spaces stays where it was too.
+#[test]
+fn area_type_whose_frame_cut_its_typed_spaces_short_converts_to_point_type_in_place() {
+    // Where each line's first glyph is, by line.
+    let starts = |s: &Session, id: NodeId| {
+        let NodeKind::Text(t) = &node(s, id).kind else { panic!("type") };
+        let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+        lay.lines.iter().map(|l| (t.xf * lay.glyphs[l.glyph_start].origin).x).collect::<Vec<_>>()
+    };
+    let spaced = format!("Zorbin{}", " ".repeat(20));
+    for words in [spaced.clone(), format!("{spaced}\nNext"), format!("Next\n{spaced}"), format!("Next\u{2028}Wave\n{spaced}")] {
+        for justify in ["center", "right"] {
+            let case = format!("{words:?} {justify}");
+            let mut s = session();
+            let t = id_of(&s.execute("text.create", &json!({"x": 0, "y": 100, "text": words, "area": {"width": 80, "height": 80}})).unwrap());
+            s.execute("text.setStyle", &json!({"ids": [t.0], "justify": justify})).unwrap();
+            let before = starts(&s, t);
+            let cut = words.split(['\n', '\u{2028}']).position(|p| p.ends_with(' ')).unwrap();
+            assert!(before[cut].abs() < 0.05, "{case}: the spaces take their line to the frame's left edge, at {}", before[cut]);
+            sel(&mut s, &[t]);
+            s.execute("type.convertToPointType", &json!({})).unwrap();
+            let NodeKind::Text(tt) = &node(&s, t).kind else { panic!("type") };
+            assert!(matches!(tt.kind, TextKind::Point), "{case}");
+            let after = starts(&s, t);
+            assert_eq!(after.len(), before.len(), "{case}");
+            for (k, (a, b)) in after.iter().zip(&before).enumerate() {
+                assert!((a - b).abs() < 1e-3, "{case}: line {k} moved from {b} to {a}");
+            }
+        }
+    }
+}
+
 #[test]
 fn type_conversion_availability_requires_its_source_kind() {
     let mut s = session();

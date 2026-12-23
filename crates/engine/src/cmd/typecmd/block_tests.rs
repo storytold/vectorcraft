@@ -604,6 +604,47 @@ fn point_type_with_gaps_indents_and_vertical_type_turns_into_block() {
     assert!(!vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).overflow);
 }
 
+/// Block keeps point type that ends in typed spaces where it was drawn: its frame holds the line
+/// without the spaces, as the room it needs is measured, also with a word gap other than 100%.
+/// Negative tracking with no spaces after it keeps the line where it is aligned, too. With another
+/// word gap the line's width changes, so its center or right end is what stays.
+#[test]
+fn point_type_that_ends_in_spaces_turns_into_block_where_it_was() {
+    // The widest line is the last one.
+    let kept = |t: &TextObject, align: &str| {
+        let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+        let l = lay.lines.last().expect("a line");
+        let (x0, x1) = ((t.xf * craft_geom::Point::new(l.x0, l.baseline)).x, (t.xf * craft_geom::Point::new(l.x1, l.baseline)).x);
+        if align == "center" { (x0 + x1) / 2.0 } else { x1 }
+    };
+    let cases = [
+        ("Zorbin    ", 0, "center", 100),
+        ("Zorbin    ", 0, "right", 100),
+        ("Zorbin  ", -100, "center", 100),
+        ("Zorbin", -100, "center", 100),
+        ("Zorbin", -100, "right", 100),
+        ("An owl    ", 0, "center", 50),
+        ("An owl    ", 0, "right", 50),
+        ("An owl    ", 0, "center", 200),
+        ("An owl    ", 0, "right", 200),
+        ("Ab\nAn owl    ", 0, "center", 200),
+        ("Ab\nAn owl    ", 0, "right", 50),
+    ];
+    for (words, tracking, align, gap) in cases {
+        let case = format!("{words:?} {align} at tracking {tracking}, word gap {gap}");
+        let mut s = session();
+        let id = point(&mut s, words, json!({}));
+        s.execute("text.setStyle", &json!({"ids": [id], "justify": align, "tracking": tracking})).unwrap();
+        let before = kept(&text(&s, id), align);
+        s.execute("type.dynamicText", &json!({"on": true, "wordGap": gap})).unwrap();
+        let t = text(&s, id);
+        assert!(t.dynamic_text && matches!(t.kind, TextKind::Area { .. }), "{case}");
+        assert_eq!(size_at(&t, words.len() - 1), 12.0, "{case}: the widest line fits at its size");
+        let after = kept(&t, align);
+        assert!((after - before).abs() < 1e-3, "{case}: the line's {align} moved from {before} to {after}");
+    }
+}
+
 #[test]
 fn point_type_with_negative_indents_wider_than_its_line_turns_into_block() {
     // Block makes the line larger; it keeps its start, center or end by its alignment.
