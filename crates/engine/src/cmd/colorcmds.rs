@@ -309,7 +309,8 @@ impl InkImages<'_> {
     }
 
     /// The copy of an opaque CMYK image whose black is too faint for 8-bit inks, which have none of
-    /// it. `None` for other images.
+    /// it. It keeps the image's CMYK profile and the resolution its file declares. `None` for other
+    /// images.
     fn without_faint_black(blob: &ImageBlob) -> Option<ImageBlob> {
         let inks = match extra_samples_tiff_inks(&blob.bytes).ok()? {
             Some((inks, alpha)) => alpha.iter().all(|&a| a == 255).then_some(inks),
@@ -320,7 +321,7 @@ impl InkImages<'_> {
         }
         // `cmyk_icc_profile` reads none from a TIFF of 32-bit samples.
         let icc = blob.cmyk_icc_profile().or_else(|| tiff_icc_profile(&blob.bytes));
-        ImageBlob::cmyk_tiff_with_icc(&inks, icc.as_deref())
+        ImageBlob::cmyk_tiff_with_icc_at(&inks, icc.as_deref(), vectorcraft_doc::ppi::resolution(&blob.bytes))
     }
 
     /// Count an image that stays as it is.

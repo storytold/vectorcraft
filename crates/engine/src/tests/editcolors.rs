@@ -968,10 +968,12 @@ fn convert_to_cmy_lists_each_warning() {
     assert_eq!(r["warning"], format!("{}. {}", objects.as_str().unwrap(), images.as_str().unwrap()));
 }
 
-/// Convert to CMY takes out black too faint for 8-bit inks from a CMYK image of 16-bit or 32-bit
-/// samples, keeping its ICC profile, and leaves one without black as it is.
+/// Convert to CMY takes the black out of a CMYK image of 16-bit or 32-bit samples, also black too
+/// faint for 8-bit inks. The image keeps its ICC profile and the resolution its file declares, and
+/// one without black stays as it is.
 #[test]
 fn convert_to_cmy_takes_faint_black_out_of_a_deep_image() {
+    use tiff::encoder::Rational;
     use tiff::encoder::colortype::{CMYK16, CMYK32, ColorType};
     fn tagged<C: ColorType>(px: &[C::Inner], icc: &[u8]) -> vectorcraft_doc::ImageBlob
     where
@@ -981,6 +983,9 @@ fn convert_to_cmy_takes_faint_black_out_of_a_deep_image() {
         let mut encoder = tiff::encoder::TiffEncoder::new(&mut file).unwrap();
         let mut image = encoder.new_image::<C>(2, 1).unwrap();
         image.encoder().write_tag(tiff::tags::Tag::IccProfile, icc).unwrap();
+        image.resolution_unit(tiff::tags::ResolutionUnit::Inch);
+        image.x_resolution(Rational { n: 300, d: 1 });
+        image.y_resolution(Rational { n: 150, d: 1 });
         image.write_data(px).unwrap();
         vectorcraft_doc::ImageBlob::new("image/tiff", file.into_inner())
     }
@@ -989,7 +994,7 @@ fn convert_to_cmy_takes_faint_black_out_of_a_deep_image() {
         let px = [25700, 0, 5140, black, 0, 0, 0, 0];
         if bits == 16 { tagged::<CMYK16>(&px, &icc) } else { tagged::<CMYK32>(&px.map(|v| u32::from(v) << 16), &icc) }
     };
-    for (black, bits, changed) in [(100, 16, 1), (0, 16, 0), (100, 32, 1), (0, 32, 0)] {
+    for (black, bits, changed) in [(100, 16, 1), (0, 16, 0), (25700, 16, 1), (100, 32, 1), (0, 32, 0), (25700, 32, 1)] {
         let blob = deep(black, bits);
         assert_eq!(blob.has_black(), Some(black > 0), "{black}, {bits} bits");
         let mut s = session();
@@ -1002,7 +1007,10 @@ fn convert_to_cmy_takes_faint_black_out_of_a_deep_image() {
         let new = &d.images[&im.key];
         assert_eq!(new.has_black(), Some(false));
         assert!(vectorcraft_doc::cmyk::tiff_icc_profile(&new.bytes).as_deref() == Some(&*icc), "{black}, {bits} bits: the profile");
-        assert_eq!(inks_of(&s, id).unwrap(), [100, 0, 20, 0, 0, 0, 0, 0]);
+        assert_eq!(vectorcraft_doc::ppi::resolution(&new.bytes), Some((300.0, 150.0)), "{black}, {bits} bits: the resolution");
+        if black <= 100 {
+            assert_eq!(inks_of(&s, id).unwrap(), [100, 0, 20, 0, 0, 0, 0, 0]);
+        }
     }
 }
 

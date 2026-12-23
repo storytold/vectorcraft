@@ -10361,14 +10361,16 @@ of a type path are converted with its type. These rules are VectorCraft's own:
 * Linked images, the pixels of colorized images, color glyphs in outlined type, the art of symbols and brushes and the
   colors in effects, such as a shadow's, stay as they are and can still print with black. A brush that colorizes its art
   with Tints and Shades mixes black into the stroke color.
-* A grayscale image with transparency that is colorized in black, or in a spot color that prints black, can't take the
-  three-ink process color. With one in the selection the command is an error that changes nothing, unless `fill: false` leaves its color out. A pattern's tile is
-  recolored whole, fills included, so such an image in the tile of a pattern stroke is an error with `fill: false` too,
-  unless `includePatterns: false` leaves the pattern out.
+* A grayscale image with transparency that is colorized in black, or in a spot color that the command changes, can't take
+  the new process color. That is a spot color that prints black, or one other than white that is not stored as CMYK,
+  such as an RGB cyan. With one in the selection the command is an error that changes nothing, unless `fill: false`
+  leaves its color out. A pattern's tile is recolored whole, fills included, so such an image in the tile of a pattern
+  stroke is an error with `fill: false` too, unless `includePatterns: false` leaves the pattern out.
 * The colors have no black in the document. A PDF export or print that converts them to another CMYK profile separates
-  them again and can add black. `preserveNumbers` keeps the inks in the exported file, except those of an image whose own
-  profile differs from the destination. When the file carries an ICC profile, the software that prints it can still
-  convert the colors and add black, so check its separations.
+  them again and can add black. With a CMYK destination, `preserveNumbers` keeps the inks in the exported file, except
+  those of an image whose own profile differs from the destination. An RGB destination converts them to RGB. When the
+  file carries an ICC profile, the software that prints it can still convert the colors and add black, so check its
+  separations.
 
 `edit.colors.toIndexed` (Edit › Edit Colors › Convert to Indexed Color…) stores each embedded image in the selection (or
 `ids`), in groups too, as an indexed-color PNG: a palette of at most 256 RGB colors, with each pixel the index of one.
