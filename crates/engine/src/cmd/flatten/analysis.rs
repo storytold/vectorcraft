@@ -1315,18 +1315,19 @@ impl LiveClipWork {
 
     /// Whether the clip group or clipping layer `holder` of `d`, or an object around it, lies outside
     /// the output, as [`Scratch::cannot_show`] measures it for the plan. A group that neither clips
-    /// nor has effects shows only what is in it, so it is not measured. In a live object, only that
-    /// object is: its copies and bent art show elsewhere than their source.
+    /// nor paints or has effects shows only what is in it, so it is not measured. What is in a live
+    /// object is not either, since its copies and bent art show elsewhere than their source, nor what
+    /// is in a group with a fill or stroke of its own, which paints around the regions in it.
     fn off_output(&mut self, d: &Document, holder: NodeId) -> bool {
         let Some(regions) = &self.regions else { return false };
         for n in d.ancestry(holder).unwrap_or_default().into_iter().filter_map(|id| d.node(id)) {
-            let live = vectorcraft_doc::live::is_live(n);
-            let off = (live || n.clips() || effects_change_reach(n))
+            let decides = vectorcraft_doc::live::is_live(n) || n.appearance.paints_members();
+            let off = (decides || n.clips() || effects_change_reach(n))
                 && *self
                     .off
                     .entry(n.id)
                     .or_insert_with(|| !OutlineOutput::new(regions, d, n.id).reaches(|| vectorcraft_render::painted_bounds(d, n)));
-            if off || live {
+            if off || decides {
                 return off;
             }
         }
@@ -1340,7 +1341,7 @@ impl LiveClipWork {
             return Err(TooManyLiveObjects);
         }
         let Some(n) = d.node(live) else { return Ok(None) };
-        let shows = d.is_visible(live) && !fully_transparent(d, holder) && !clips_nothing_shown(d, live) && !self.off_output(d, holder);
+        let shows = d.is_visible(live) && !region_unpainted(d, holder) && !clips_nothing_shown(d, live) && !self.off_output(d, holder);
         let left = if shows { &mut self.shown } else { &mut self.hidden };
         let region = live_clip_region(n, left);
         if region.is_err() {
@@ -1626,10 +1627,19 @@ pub(crate) enum Clips {
 }
 
 /// Whether type `id` of `d` is in the clipping path of a group or layer that paints nothing
-/// ([`fully_transparent`]). The opacity of what is in the clipping path does not count: it clips at
+/// ([`region_unpainted`]). The opacity of what is in the clipping path does not count: it clips at
 /// any opacity.
 pub(super) fn clips_unpainted_art(d: &Document, id: NodeId) -> bool {
-    matches!(clips_by(d, id), Clips::Part { holder, .. } if fully_transparent(d, holder))
+    matches!(clips_by(d, id), Clips::Part { holder, .. } if region_unpainted(d, holder))
+}
+
+/// Whether nothing paints the region of the clip group or clipping layer `holder` of `d` for its
+/// opacity: it is [`fully_transparent`], and so is each group or layer around it with a fill or
+/// stroke of its own. Those paint the shapes of their members whatever the members' opacity.
+fn region_unpainted(d: &Document, holder: NodeId) -> bool {
+    let around = d.ancestry(holder).unwrap_or_default();
+    let painted = |id: &NodeId| d.node(*id).is_some_and(|n| n.appearance.paints_members()) && !fully_transparent(d, *id);
+    fully_transparent(d, holder) && !around.iter().any(painted)
 }
 
 /// What object `id` of `d` clips as the clipping path of a clip group or clipping layer, or in it.
@@ -3543,6 +3553,7 @@ mod tests {
 
     #[test]
     fn outlining_the_type_of_a_refused_live_clip_evaluates_it_once() {
+        use vectorcraft_color::Paint;
         use vectorcraft_doc::live::with_generation_budget;
         use vectorcraft_doc::{CharStyle, MAX_SYMBOL_NODES, TextObject};
 
@@ -3568,11 +3579,23 @@ mod tests {
         let mut spent = LiveClipWork { shown: 1, ..Default::default() };
         assert!(outline_text_in_place(&mut d, first, &mut spent, &|_| {}).is_err(), "the edit's budget is spent");
 
+        // Art that paints nothing leaves the budget of the others. A fill of the layer around it paints
+        // its region, unless the layer is at 0% opacity too.
         let mut unpainted = d.clone();
         unpainted.node_mut(group_id).unwrap().opacity = 0.0;
-        let mut work = LiveClipWork::default();
-        assert!(outline_text_in_place(&mut unpainted, first, &mut work, &|_| {}).unwrap().is_some());
-        assert!(work.shown == MAX_SYMBOL_NODES && work.hidden < MAX_SYMBOL_NODES, "art that paints nothing leaves the budget of the others");
+        for (filled, opacity) in [(false, 1.0), (true, 1.0), (true, 0.0)] {
+            let mut d = unpainted.clone();
+            let around = d.node_mut(layer).unwrap();
+            around.opacity = opacity;
+            if filled {
+                around.appearance = vectorcraft_doc::Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+            }
+            let shows = filled && opacity > 0.0;
+            assert_eq!(clips_unpainted_art(&d, first), !shows);
+            let mut work = LiveClipWork::default();
+            assert!(outline_text_in_place(&mut d, first, &mut work, &|_| {}).unwrap().is_some());
+            assert_eq!([work.shown, work.hidden].map(|left| left < MAX_SYMBOL_NODES), [shows, !shows], "filled: {filled}, opacity {opacity}");
+        }
 
         let mut work = LiveClipWork::default();
         assert!(outline_text_in_place(&mut d, second, &mut work, &|_| {}).unwrap().is_some());
@@ -3584,6 +3607,7 @@ mod tests {
     /// on it alone, unless an effect around the group moves it onto the page.
     #[test]
     fn outlining_type_in_live_clips_off_the_page_leaves_the_limit_to_the_rest() {
+        use vectorcraft_color::Paint;
         use vectorcraft_doc::{CharStyle, MAX_SYMBOL_NODES, TextObject};
 
         let page = vec![Rect::new(0.0, 0.0, 40.0, 40.0)];
@@ -3614,23 +3638,28 @@ mod tests {
         assert!(outline_text_in_place(&mut moved, off_page, &mut work, &|_| {}).unwrap().is_some());
         assert!(work.shown < MAX_SYMBOL_NODES && work.hidden == MAX_SYMBOL_NODES, "an effect moves it onto the page");
 
-        // In a group whose shadow is off the page too, and as a key of a blend that reaches the page.
-        for blended in [false, true] {
+        // Inside a group with a shadow or a stroke, and as a key of a blend.
+        let shadow = Effect { id: "stylize.dropShadow".into(), params: serde_json::json!({}), visible: true };
+        let stroke = |width| vectorcraft_doc::Appearance::basic(Paint::None, Paint::solid(Color::BLACK), width);
+        for (what, look, shows) in [
+            ("a shadow off the page", Some(vectorcraft_doc::Appearance { effects: vec![shadow], ..Default::default() }), false),
+            ("a stroke off the page", Some(stroke(10.0)), false),
+            ("a stroke that reaches the page", Some(stroke(200.0)), true),
+            ("a blend that reaches the page", None, true),
+        ] {
             let mut d = d.clone();
             let holder = d.ancestry(off_page).unwrap()[1];
             let group = d.remove(holder).unwrap();
-            let around = if blended {
+            let around = if let Some(look) = look {
+                Node { appearance: look.into(), ..Node::group(d.alloc_id(), vec![group]) }
+            } else {
                 let key = black_square(&mut d, Rect::new(0.0, 0.0, 40.0, 40.0));
                 Node::new(d.alloc_id(), NodeKind::Blend { children: vec![group, Arc::new(key)], spec: Default::default() })
-            } else {
-                let mut around = Node::group(d.alloc_id(), vec![group]);
-                around.appearance.effects.push(Effect { id: "stylize.dropShadow".into(), params: serde_json::json!({}), visible: true });
-                around
             };
             d.insert(Some(layer), 0, around).unwrap();
             let mut work = LiveClipWork::for_output(Some(page.clone()));
             assert!(outline_text_in_place(&mut d, off_page, &mut work, &|_| {}).unwrap().is_some());
-            assert_eq!([work.shown, work.hidden].map(|left| left < MAX_SYMBOL_NODES), [blended, !blended], "in a blend: {blended}");
+            assert_eq!([work.shown, work.hidden].map(|left| left < MAX_SYMBOL_NODES), [shows, !shows], "{what}");
         }
 
         // Not enough for both.

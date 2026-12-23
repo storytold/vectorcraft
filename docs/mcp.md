@@ -11096,7 +11096,8 @@ shows or clips visible art that the command flattens. A hidden clipping path sti
 art makes the command fail too. Any other hidden one that makes too many objects stays live when the command keeps the
 object that holds it. One that clips also keeps its type then, while `textToOutlines` outlines the type in one that does
 not clip. With `strokesToOutlines` off, a visible one in the clipping path of a group or layer that the next rule leaves
-out for its 0% opacity also stays live with its type. Flattening a group leaves out the hidden art in it.
+out for its 0% opacity also stays live with its type, unless a fill or stroke of a group or layer around it paints its
+region. Flattening a group leaves out the hidden art in it.
 With `strokesToOutlines` off, compositing ignores an outline failure when the object has 0% opacity and its
 parent is not a knockout group, or when an enclosing group or layer has 0% opacity and its own parent is not
 a knockout group. Failures inside a group or layer at 0% opacity directly inside a knockout group are
