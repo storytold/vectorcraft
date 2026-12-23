@@ -1,10 +1,10 @@
 //! The `export-date` rule: two exported files that each take their dates from the clock, compared
 //! whole.
 //!
-//! `document.export` writes the time of writing, in whole seconds, into a PDF, an EPS and a legacy
-//! AI file, and `vectorcraft_pdf::export` does so for `PdfOptions` without `created`. Two such files
-//! of one document differ when a second passes between them. `assert_eq!` then fails, and
-//! `assert_ne!` passes although the art is the same.
+//! `document.export` writes the time of writing, in whole seconds, into a PDF, an EPS and an AI
+//! file, legacy or not, and `vectorcraft_pdf::export` does so for `PdfOptions` without `created`.
+//! Two such files of one document differ when a second passes between them. `assert_eq!` then fails,
+//! and `assert_ne!` passes although the art is the same.
 //!
 //! The rule reads the assertions that two values are equal or differ, outside closures. It follows
 //! each side through the locals of the test and through the functions and closures of its file, with
@@ -26,6 +26,10 @@ use super::{File, Hit, Rule, contains, enclosing_open, is_ident, matching, norm,
 
 /// How many locals and calls one value is followed through.
 const FUEL: usize = 12;
+
+/// The format of an AI file with `"aiVersion": "7"`, which is another one than the PDF-compatible
+/// `ai`.
+const LEGACY: &str = "legacy ai";
 
 /// Calls after the file that give all of it.
 const COPIES: &[&[u8]] = &[
@@ -77,7 +81,7 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
             continue;
         }
         for (end, at, a, b) in found {
-            let format = if a.format == "ai" { "legacy AI".to_owned() } else { a.format.to_uppercase() };
+            let format = if a.format == LEGACY { "legacy AI".to_owned() } else { a.format.to_uppercase() };
             let note = format!("compares two whole {format} exports, which hold the clock's date: it can {end} on the date alone");
             let mut hit = file.hit(at, Rule::ExportDate, &t.name, note);
             hit.gates = source.gates(file, t, a.path.iter().chain(&b.path));
@@ -130,9 +134,8 @@ impl Exports<'_> {
                 "document.exportEps" => Some("eps"),
                 _ => return None,
             };
-            // The command takes `PDF` and `.pdf` too.
-            let format = self.format(frame, params, from, own, fuel)?.trim().trim_start_matches('.').to_ascii_lowercase();
-            return ["pdf", "eps", "ai"].contains(&format.as_str()).then(|| Dated { format, path: vec![from] });
+            let format = self.format(frame, params, from, own, fuel)?;
+            return ["pdf", "eps", "ai", LEGACY].contains(&format.as_str()).then(|| Dated { format, path: vec![from] });
         }
         if !head.bytes().all(|c| is_ident(c) || c == b':') {
             return None;
@@ -230,18 +233,25 @@ impl Exports<'_> {
             return None;
         }
         let brace = from + m[from..to].iter().position(|&c| c == b'{')?;
-        let mut format = None;
+        let (mut format, mut legacy) = (None, false);
         for (a, b) in arguments(m, brace, matching(m, brace)?) {
             // Every key is written out, so none can be another `format`.
             let colon = a + m[a..b].iter().position(|&c| c == b':')?;
             match self.source.text[a..colon].trim_ascii() {
                 b"\"format\"" => format = Some(self.string(frame, (colon + 1, b), at, fuel)?),
                 b"\"path\"" => return None,
+                b"\"aiVersion\"" => match self.source.text[colon + 1..b].trim_ascii() {
+                    b"null" | b"\"pdf\"" => legacy = false,
+                    b"7" | b"\"7\"" => legacy = true,
+                    _ => return None,
+                },
                 key if key.starts_with(b"\"") => {}
                 _ => return None,
             }
         }
-        own.map(str::to_owned).or(format)
+        // The command takes `PDF` and `.pdf` too.
+        let format = own.map(str::to_owned).or(format)?.trim().trim_start_matches('.').to_ascii_lowercase();
+        Some(if legacy && format == "ai" { LEGACY.to_owned() } else { format })
     }
 
     /// Whether the `PdfOptions` that `span`, read at `at`, is have no `created`.
@@ -307,6 +317,15 @@ mod tests {
             let src = format!("{EXPORT}#[test]\nfn t() {{\nlet a = export(&mut s, \"pdf\");\nlet b = export(&mut s, \"pdf\");\n{body}\n}}\n");
             let note = format!("compares two whole PDF exports, which hold the clock's date: it can {end} on the date alone");
             assert_eq!(notes_at("crates/x/src/tests.rs", &src), [note], "{body}");
+        }
+        let version = |version: &str| format!("s.execute(\"document.export\", &json!({{\"format\": \"ai\", \"aiVersion\": {version}}})).unwrap()");
+        for (first, second, format) in
+            [("\"7\"", "7", Some("legacy AI")), ("null", "\"pdf\"", Some("AI")), ("\"7\"", "null", None), ("7", "old", None)]
+        {
+            let src = format!("#[test]\nfn t() {{\nassert_ne!({}, {});\n}}\n", version(first), version(second));
+            let note =
+                format.map(|format| format!("compares two whole {format} exports, which hold the clock's date: it can pass on the date alone"));
+            assert_eq!(notes_at("crates/x/src/tests.rs", &src), Vec::from_iter(note), "{first}, {second}");
         }
         for body in [
             "assert_eq!(export(&mut s, \"eps\"), export(&mut s, \"eps\"));",

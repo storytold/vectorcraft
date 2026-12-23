@@ -9,25 +9,30 @@
 //! The rule reads the functions of the test code. The part is a local that holds
 //! `renderer.render(document, width, height, translate, options)`, where the view `translate` is
 //! `Affine::translate(…) * view`, or `Affine::translate(…)` alone, and the whole is one drawn with
-//! `view` itself, or with `Affine::IDENTITY`. The rule reports an assertion that they are equal:
+//! `view` itself, or with `Affine::IDENTITY`. A `&Rendered` parameter counts as a whole too when a
+//! function of the file passes such a local for it. The rule reports an assertion that they are equal:
 //!
 //! - after `copy_from_slice` puts pixels of the part in the buffer that the assertion compares with
 //!   the pixels of the whole;
 //! - on their pixels in a loop over a range of coordinates.
 //!
 //! A comparison with a tolerance, one of two renders of the same view, one of pixels that the test
-//! names one by one, and a view that the rule cannot follow are not reported.
+//! names one by one, one of a `let mut`, which the test changes after it is drawn, and a view that
+//! the rule cannot follow are not reported.
 
 use super::document_date::{Code, Source, Span};
 use super::{File, Hit, Rule, contains, find_all, in_regions, is_ident, matching, norm, skip_ws, split_args, words};
 
-/// A local that holds a drawn view.
+/// A local or a parameter that holds a drawn view.
 struct Drawn {
     name: String,
-    /// The `let` and the end of its value.
-    at: Span,
-    /// What the view is, and what it is without the translation in front.
-    view: String,
+    /// The `let` and the end of its value, or `None` for a parameter.
+    at: Option<Span>,
+    /// The functions that pass a drawn view for a parameter.
+    callers: Vec<Span>,
+    /// What the view is, which a parameter does not tell, and what it is without the translation in
+    /// front.
+    view: Option<String>,
     from: Option<String>,
 }
 
@@ -37,15 +42,21 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
     }
     let Some(source) = Source::new(file) else { return vec![] };
     let mut hits: Vec<Hit> = vec![];
-    for &(code, _) in source.functions.values().flatten().filter(|(code, _)| in_regions(&file.regions, code.body.0)) {
-        let drawn = drawn(&source, code);
+    let functions = source.functions.iter().flat_map(|(name, codes)| codes.iter().map(move |&(code, _)| (name, code)));
+    for (function, code) in functions.filter(|(_, code)| in_regions(&file.regions, code.body.0)) {
+        let mut drawn = drawn(&source, code);
+        if drawn.iter().any(|part| part.from.is_some()) {
+            drawn.extend(given(&source, function, code));
+        }
         for part in &drawn {
             let Some(base) = &part.from else { continue };
-            for whole in drawn.iter().filter(|whole| whole.view == *base) {
+            for whole in drawn.iter().filter(|whole| whole.view.as_ref().is_none_or(|view| view == base)) {
                 let Some(at) = compared(&source, code, part, whole) else { continue };
                 let note = format!("compares `{}`, drawn from an origin of its own, exactly with `{}`", part.name, whole.name);
                 let mut hit = file.hit(at, Rule::RenderOrigin, file.test_at(at), note);
-                hit.gates.extend(file.lines.of(code.params.0)..=file.lines.of(code.body.1));
+                for &(from, to) in whole.callers.iter().chain([&(code.params.0, code.body.1)]) {
+                    hit.gates.extend(file.lines.of(from)..=file.lines.of(to));
+                }
                 if !hits.iter().any(|other| other.line == hit.line) {
                     hits.push(hit);
                 }
@@ -53,6 +64,34 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
         }
     }
     hits
+}
+
+/// The `&Rendered` parameters of the function `name` that a function of the file gives a local with
+/// a view drawn without a translation.
+fn given(source: &Source, name: &str, code: Code) -> Vec<Drawn> {
+    let m = source.m;
+    let passes = |caller: Code, index: usize| {
+        words(m, name.as_bytes(), caller.body.0, caller.body.1).into_iter().any(|at| {
+            let open = skip_ws(m, at + name.len());
+            let call = matching(m, open).filter(|_| m[open] == b'(' && !m[..at].trim_ascii_end().ends_with(b"fn"));
+            let Some((from, to)) = call.and_then(|close| split_args(m, open + 1, close).get(index).copied()) else { return false };
+            let passed = norm(&m[from..to]);
+            let Some(local) = passed.strip_prefix('&').and_then(|local| source.local(caller, local, at)) else { return false };
+            drawn(source, caller).iter().any(|whole| whole.at.is_some_and(|(bound, _)| bound == local) && whole.from.is_none())
+        })
+    };
+    let params = split_args(m, code.params.0, code.params.1).into_iter().enumerate().filter_map(|(index, (from, to))| {
+        let param = norm(&m[from..to]);
+        let (name, kind) = param.split_once(':')?;
+        let kind = kind.strip_prefix('&')?;
+        if kind != "Rendered" && !kind.ends_with("::Rendered") {
+            return None;
+        }
+        let callers = source.functions.values().flatten().map(|&(caller, _)| caller).filter(|&caller| passes(caller, index));
+        let callers: Vec<Span> = callers.map(|caller| (caller.params.0, caller.body.1)).collect();
+        (!callers.is_empty()).then(|| Drawn { name: name.to_owned(), at: None, callers, view: None, from: None })
+    });
+    params.collect()
 }
 
 /// The locals of `code` that hold a drawn view, outside its closures.
@@ -70,7 +109,7 @@ fn drawn(source: &Source, code: Code) -> Vec<Drawn> {
         let args = split_args(m, open + 1, to - 1);
         let Some(&view) = args.get(3) else { continue };
         let Some((view, from)) = view_of(source, code, view, at) else { continue };
-        out.push(Drawn { name, at: (at, to), view, from });
+        out.push(Drawn { name, at: Some((at, to)), callers: vec![], view: Some(view), from });
     }
     out
 }
@@ -117,7 +156,8 @@ fn view_of(source: &Source, code: Code, span: Span, at: usize) -> Option<(String
 /// Where `code` asserts that pixels of `part` are exactly those of `whole`.
 fn compared(source: &Source, code: Code, part: &Drawn, whole: &Drawn) -> Option<usize> {
     let m = source.m;
-    let after = part.at.1.max(whole.at.1);
+    let drawn_by = |drawn: &Drawn| drawn.at.map_or(code.body.0, |(_, end)| end);
+    let after = drawn_by(part).max(drawn_by(whole));
     // The buffer of the pixels in `span`, without the slice of it.
     let buffer = |span: Span| {
         let (from, to) = source.bare(span);
@@ -125,9 +165,12 @@ fn compared(source: &Source, code: Code, part: &Drawn, whole: &Drawn) -> Option<
         text.strip_suffix(".pixels").map_or(text.clone(), str::to_owned)
     };
     // Whether the name still means this render at `at`, not a later local with that name.
-    let means = |drawn: &Drawn, at: usize| source.local(code, &drawn.name, at) == Some(drawn.at.0);
+    let means = |drawn: &Drawn, at: usize| match drawn.at {
+        Some((bound, _)) => source.local(code, &drawn.name, at) == Some(bound),
+        None => source.parameter(code, &drawn.name, at).is_some(),
+    };
     let pixels = format!("{}.pixels", part.name);
-    let patched: Vec<(usize, String)> = words(m, b"copy_from_slice", part.at.1, code.body.1)
+    let patched: Vec<(usize, String)> = words(m, b"copy_from_slice", drawn_by(part), code.body.1)
         .into_iter()
         .filter_map(|at| {
             let open = skip_ws(m, at + "copy_from_slice".len());
@@ -228,6 +271,17 @@ mod tests {
         assert_eq!(found(&format!("#[test]\nfn t() {{\n{first}\n}}\n")).len(), 1, "a part that is copied before the whole view is drawn");
         let helper = format!("fn check(r: &mut Renderer) {{\n{DRAWN}{EACH}\n}}\n#[test]\nfn t() {{\ncheck(&mut r);\n}}\n");
         assert_eq!(found(&helper).len(), 1, "a function that a test calls");
+        for body in [EACH.to_owned(), format!("{COPY}assert!(patched == whole.pixels);")] {
+            assert_eq!(found(&given("whole: &Rendered", &body, "view")).len(), 1, "a whole view that the function is given: {body}");
+        }
+    }
+
+    /// A function that draws a part of a view and compares it with its parameter, and a test that
+    /// passes it what `view` draws.
+    fn given(param: &str, body: &str, view: &str) -> String {
+        let (_, part) = DRAWN.split_once('\n').unwrap();
+        let test = format!("#[test]\nfn t() {{\nlet all = r.render(&d, W, H, {view}, &opts);\ncheck(&mut r, &all);\n}}\n");
+        format!("fn check(r: &mut Renderer, {param}) {{\n{part}{body}\n}}\n{test}")
     }
 
     /// Renders of one view, a tolerance, flat places, and views the rule cannot follow.
@@ -259,6 +313,14 @@ mod tests {
         ] {
             assert_eq!(in_test(body), 0, "{body}");
         }
+        let assigned = DRAWN.replace("let part", "let mut part") + "part = r.render(&d, W, H, view, &opts);\n";
+        assert_eq!(found(&format!("#[test]\nfn t() {{\n{assigned}{EACH}\n}}\n")).len(), 0, "a part that is drawn again");
+        let evened = DRAWN.replace("let ", "let mut ") + "quantize(&mut whole);\nquantize(&mut part);\n";
+        assert_eq!(found(&format!("#[test]\nfn t() {{\n{evened}{EACH}\n}}\n")).len(), 0, "renders that are changed before they are compared");
+        assert_eq!(found(&given("whole: &Sampled", EACH, "view")).len(), 0, "a parameter that is no drawn view");
+        assert_eq!(found(&given("whole: &Rendered", EACH, moved)).len(), 0, "a parameter drawn from the part's origin");
+        let evened = given("whole: &Rendered", EACH, "view").replace("check(&mut r, &all)", "let all = evened(all);\ncheck(&mut r, &all)");
+        assert_eq!(found(&evened).len(), 0, "another local with the name of the whole view");
         let production = format!("fn check(r: &mut Renderer) {{\n{DRAWN}{EACH}\n}}\n");
         assert!(lint_file("crates/x/src/lib.rs", &production, &Ctx::default()).iter().all(|h| h.rule.id() != "render-origin"));
     }
@@ -270,6 +332,11 @@ mod tests {
         let hit = hits.iter().find(|h| h.rule.id() == "render-origin").unwrap();
         assert!(touches(hit, Some(&[5].into())), "the line that draws the part");
         assert!(!touches(hit, Some(&[1].into())), "another function");
+        let src = given("whole: &Rendered", EACH, "view");
+        let hits = lint_file("crates/x/src/tests.rs", &src, &Ctx::default());
+        let hit = hits.iter().find(|h| h.rule.id() == "render-origin").unwrap();
+        let passed = src.lines().position(|line| line.starts_with("let all")).unwrap() + 1;
+        assert!(touches(hit, Some(&[passed].into())), "the test that passes the whole view");
         let failed = finish(&hits, 0, 1, "main").unwrap_err();
         assert!(failed.contains("render-origin") && failed.contains("within one level"), "{failed}");
         let allowed = src.replace("assert_eq!(", "// test-lint: allow render-origin the art is flat\nassert_eq!(");

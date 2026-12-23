@@ -147,7 +147,7 @@
 //!   the process it shares with the crate's other tests ([`shared_process`]).
 //! - `document-date`: a comparison of two whole documents that `file.new` dates from the clock, which
 //!   differ when a second passes between them ([`document_date`]).
-//! - `export-date`: a comparison of two whole PDF, EPS or legacy AI exports that hold the clock's
+//! - `export-date`: a comparison of two whole PDF, EPS or AI exports that hold the clock's
 //!   date ([`export_date`]).
 //! - `font-scan`: a test that counts the app's builds without a wait for the scan of the installed
 //!   fonts, whose end adds one ([`font_scan`]).
@@ -384,7 +384,7 @@ impl Rule {
                 "call `vectorcraft_text::FontDb::global().family_list()` before the first count: it waits until the installed fonts are read"
             }
             Rule::SharedState => {
-                "start the test with `if !in_own_process(\"path::of::the_test\") { return; }`, or hold a lock that every test reading the setting takes: `cargo test` runs the tests of a binary side by side in one process"
+                "start the test with `if !in_own_process(\"path::of::the_test\") { return; }`, or hold a lock that every test reading the setting takes and restore the setting before it is released: `cargo test` runs the tests of a binary side by side in one process"
             }
             Rule::RenderOrigin => {
                 "compare within one level where a pixel differs from its neighbors, or draw both views from one origin: coordinates round differently from another origin"
