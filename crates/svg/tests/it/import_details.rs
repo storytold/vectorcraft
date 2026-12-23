@@ -1100,6 +1100,15 @@ fn html_content_left_out_is_reported() {
         (div("height:9px;background:0 0 / cover url(a.png)"), 1),
         (div("box-shadow:0 4px 8px rgba(0,0,0,.4)"), 1),
         (div("border:1px solid rgb(255 0 0)"), 1),
+        (div("border-width:2px;border-style:solid;border-color:red"), 1),
+        (div("border-top-style:dashed"), 1),
+        (div("border-style:solid;border-width:0 5px 9px;border-color:transparent transparent red"), 1),
+        // `fill` is for SVG only.
+        (foreign("", r#"<div xmlns="http://www.w3.org/1999/xhtml" style="fill:none">Label</div>"#), 1),
+        (div("position:absolute;inset:0;background:red"), 1),
+        (div("box-shadow:0 0 4px rgba(0,0,0,0), 0 4px 8px red"), 1),
+        // The box is as tall as the one in it.
+        (foreign("", r#"<div xmlns="http://www.w3.org/1999/xhtml" style="background:red"><div style="height:30px"/></div>"#), 1),
         (foreign("", r#"<progress xmlns="http://www.w3.org/1999/xhtml" value="1" max="2"/>"#), 1),
         (
             foreign(
@@ -1123,7 +1132,7 @@ fn html_content_left_out_is_reported() {
         (format!(r#"<switch>{label}<text x="20" y="50"><tspan display="none">Label</tspan></text></switch>"#), 1),
         (
             format!(
-                r#"<switch>{label}<g><rect width="0" height="10"/><rect width="9" height="9" fill="none"/><path/><image width="9" height="9"/></g></switch>"#
+                r#"<switch>{label}<g><rect width="0" height="10"/><rect width="9" height="9" fill="none"/><ellipse rx="9" ry="0"/><path d="M10 10"/><polyline points="0,0"/><image width="9" height="9"/></g></switch>"#
             ),
             1,
         ),
@@ -1153,6 +1162,11 @@ fn html_content_with_other_art_or_nothing_to_show_is_not_reported() {
         format!("<switch>{}{text}</switch>", foreign(r#"requiredFeatures="http://www.w3.org/TR/SVG11/feature#Extensibility""#, LABEL)),
         format!(r##"<defs><g id="t">{text}</g></defs><switch>{label}<g><use href="#t"/></g></switch>"##),
         format!("<switch>{text}{label}</switch>"),
+        format!("<switch>{label}<style>text {{ fill: red }}</style>{text}</switch>"),
+        format!(r#"<switch>{label}<ellipse rx="9"/></switch>"#),
+        // A paint of its own, or the one its `<use>` stands in, whatever is around the original.
+        format!(r#"<switch>{label}<text x="20" y="50" fill="none"><tspan fill="red">Label</tspan></text></switch>"#),
+        format!(r##"<defs fill="none"><g id="t"><rect width="9" height="9"/></g></defs><switch>{label}<use href="#t"/></switch>"##),
         format!("<switch>{label}<g><switch>{label}{text}</switch></g></switch>"),
         // For an application only: Illustrator's own data.
         foreign(r#"requiredExtensions="http://ns.adobe.com/AdobeIllustrator/10.0/""#, LABEL),
@@ -1161,7 +1175,9 @@ fn html_content_with_other_art_or_nothing_to_show_is_not_reported() {
         html(" \n <span> </span><!-- none --><style>p { color: red }</style>"),
         html(
             r#"<p style="background: none; border: 0">&#160;</p><p style="background: red"/><p style="height: 9px; background: 0"/>
-            <p style="border: 1px solid transparent"/><p style="border: solid 0 red"/><p style="border: 1px solid rgba(0, 0, 0, 0)"/>"#,
+            <p style="border: 1px solid transparent"/><p style="border: solid 0 red"/><p style="border: 1px red"/>
+            <p style="border-style: solid; border-width: 0"/><p style="border-style: solid; border-color: transparent"/>
+            <p style="height: 9px; box-shadow: 0 4px 8px rgba(0, 0, 0, 0)"/><p style="border: 1px solid rgba(0, 0, 0, 0)"/>"#,
         ),
         html(r#"<dialog>Label</dialog><input type="hidden"/>"#),
         // Not HTML without its namespace.

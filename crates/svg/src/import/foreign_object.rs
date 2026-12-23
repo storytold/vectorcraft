@@ -3,6 +3,10 @@
 //! something of count: not one that is hidden or empty, or that stands in a `<switch>` whose other
 //! art import draws in its place. Where that is hard to tell, it counts.
 //!
+//! This reads HTML only as far as telling an empty object from one that shows something. It
+//! doesn't lay it out: whether a box with only a background has a height is guessed from the
+//! properties that usually give it one.
+//!
 //! One in the art of a mask, a pattern or a marker isn't looked for.
 
 use std::cell::RefCell;
@@ -12,9 +16,9 @@ use std::str::FromStr;
 use craft_svg::tree::usvg::roxmltree;
 
 use super::SVG_NS;
-use super::budget::{Measure, Shows, svg_name};
+use super::budget::{Measure, Shows, is_part, svg_name};
 use super::convert::href;
-use super::css::{Styles, XNode};
+use super::css::{Styles, XNode, top_level_commas};
 use super::depth::MAX_ELEMENT_DEPTH;
 
 /// The extensions browsers have.
@@ -38,10 +42,13 @@ const REPLACED: &[&str] =
 const UNSEEN: &[&str] = &["head", "style", "script", "template", "title"];
 
 const BACKGROUNDS: &[&str] = &["background", "background-color", "background-image", "backdrop-filter", "-webkit-backdrop-filter"];
-const BORDERS: &[&str] = &["border", "border-top", "border-right", "border-bottom", "border-left"];
+/// The line styles of a border that shows.
+const LINES: [&str; 8] = ["solid", "dashed", "dotted", "double", "groove", "ridge", "inset", "outset"];
+
+const SIDES: [&str; 5] = ["", "-top", "-right", "-bottom", "-left"];
 
 /// The properties that can give an empty box a height.
-const HEIGHTS: &[&str] = &["height", "min-height", "aspect-ratio", "padding", "padding-top", "padding-bottom", "inset", "bottom", "flex"];
+const HEIGHTS: &[&str] = &["height", "min-height", "aspect-ratio", "padding", "padding-top", "padding-bottom", "flex"];
 
 #[cfg(test)]
 thread_local! {
@@ -78,31 +85,41 @@ fn is_clear(v: &str) -> bool {
     v.trim().trim_end_matches('%').parse::<f64>().is_ok_and(|o| o <= 0.0)
 }
 
-/// What a document shows of its elements. Elements are asked about with whether the ones around
-/// them, or the `<use>` that shows them, set `visibility: hidden` for them.
+/// What an element inherits from the ones around it, or from the `<use>` that shows it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Place {
+    hidden: bool,
+    /// Whether there is a fill, and a stroke.
+    fill: bool,
+    stroke: bool,
+}
+
+/// Where the root element stands.
+const ROOT: Place = Place { hidden: false, fill: true, stroke: false };
+
+/// What a document shows of its elements.
 struct Shown<'a, 'i> {
     /// What each `<use>` shows, as usvg reads it, and the style cascade.
     measure: Measure<'a, 'i>,
     /// What [`Shown::draws`] says of each element asked about, so that each is worked out once.
-    drawn: RefCell<HashMap<(roxmltree::NodeId, bool), bool>>,
+    drawn: RefCell<HashMap<(roxmltree::NodeId, Place), bool>>,
 }
 
 impl<'a, 'i> Shown<'a, 'i> {
     /// How many `<foreignObject>`s that import doesn't replace a browser shows, from `root` down.
-    /// Each element is looked at once, and once more when it is hidden in one place only, however
-    /// many `<use>`s show it.
+    /// Each element is looked at once for each [`Place`] it has, however many `<use>`s show it.
     fn foreign_objects(&self, root: XNode<'a, 'i>) -> usize {
         let mut found = HashSet::new();
         let mut seen = HashSet::new();
-        let mut todo = vec![(root, false)];
-        while let Some((n, hidden)) = todo.pop() {
-            if !seen.insert((n.id(), hidden)) || self.is_out(n) || !browser_shows(n) {
+        let mut todo = vec![(root, ROOT)];
+        while let Some((n, place)) = todo.pop() {
+            if !seen.insert((n.id(), place)) || self.is_out(n) || !browser_shows(n) {
                 continue;
             }
             visit();
-            let hidden = self.is_hidden(n, hidden);
+            let place = self.inside(n, place);
             if is_foreign(n) {
-                if self.has_content(n, hidden) {
+                if self.has_content(n, place) {
                     found.insert(n.id());
                 }
                 continue;
@@ -112,12 +129,12 @@ impl<'a, 'i> Shown<'a, 'i> {
                     let browser = readable(n).find(|c| browser_shows(*c));
                     let import = imported_child(n);
                     // Other art that import draws stands in for what the browser shows.
-                    if browser == import || !import.is_some_and(|c| self.draws(c, hidden, 0)) {
-                        todo.extend(browser.map(|c| (c, hidden)));
+                    if browser == import || !import.is_some_and(|c| self.draws(c, place, 0)) {
+                        todo.extend(browser.map(|c| (c, place)));
                     }
                 }
-                Some("use") => todo.extend(self.linked(n).map(|l| (l, hidden))),
-                Some("svg" | "g" | "a" | "symbol") => todo.extend(shown_children(n).map(|c| (c, hidden))),
+                Some("use") => todo.extend(self.linked(n).map(|l| (l, place))),
+                Some("svg" | "g" | "a" | "symbol") => todo.extend(shown_children(n).map(|c| (c, place))),
                 _ => {}
             }
         }
@@ -135,50 +152,28 @@ impl<'a, 'i> Shown<'a, 'i> {
     /// Does import draw anything of SVG element `n`, `depth` elements and references down from the
     /// first one asked about? Not past [`MAX_ELEMENT_DEPTH`]: the checks before import measure each
     /// element once, so chains of `<use>`s can be longer than what they find.
-    fn draws(&self, n: XNode<'a, 'i>, hidden: bool, depth: usize) -> bool {
+    fn draws(&self, n: XNode<'a, 'i>, place: Place, depth: usize) -> bool {
         if depth > MAX_ELEMENT_DEPTH {
             return false;
         }
-        let key = (n.id(), hidden);
+        let key = (n.id(), place);
         if let Some(&drawn) = self.drawn.borrow().get(&key) {
             return drawn;
         }
         visit();
-        let hidden = self.is_hidden(n, hidden);
+        let place = self.inside(n, place);
         let drawn = !self.is_out(n)
             && usvg_reads(n)
             && match svg_name(n) {
-                Some("svg" | "g" | "a" | "symbol") => shown_children(n).any(|c| self.draws(c, hidden, depth + 1)),
-                Some("switch") => imported_child(n).is_some_and(|c| self.draws(c, hidden, depth + 1)),
-                Some("use") => self.linked(n).is_some_and(|l| self.draws(l, hidden, depth + 1)),
-                Some("text") => self.is_painted(n) && self.has_visible_content(n, hidden),
-                Some(name) => !hidden && self.has_shape(n, name) && (name == "image" || self.is_painted(n)),
+                Some("svg" | "g" | "a" | "symbol") => shown_children(n).any(|c| self.draws(c, place, depth + 1)),
+                Some("switch") => imported_child(n).is_some_and(|c| self.draws(c, place, depth + 1)),
+                Some("use") => self.linked(n).is_some_and(|l| self.draws(l, place, depth + 1)),
+                Some("text") => self.has_visible_content(n, place),
+                Some(name) => !place.hidden && has_shape(n, name, place),
                 None => false,
             };
         self.drawn.borrow_mut().insert(key, drawn);
         drawn
-    }
-
-    /// Is SVG element `n`, named `name`, one that draws, and of any size?
-    fn has_shape(&self, n: XNode, name: &str) -> bool {
-        let positive = |a: &str| n.attribute(a).is_some_and(|v| svgtypes::Length::from_str(v).is_ok_and(|l| l.number > 0.0));
-        let some = |a: &str| n.attribute(a).is_some_and(|v| !v.trim().is_empty());
-        match name {
-            "rect" => positive("width") && positive("height"),
-            "circle" => positive("r"),
-            "ellipse" => positive("rx") || positive("ry"),
-            "path" => some("d"),
-            "polyline" | "polygon" => some("points"),
-            "line" => self.css().prop(n, "stroke").is_some_and(|v| v != "none"),
-            "image" => href(n).is_some(),
-            _ => false,
-        }
-    }
-
-    /// Has shape or type `n` a fill or a stroke?
-    fn is_painted(&self, n: XNode) -> bool {
-        let is_none = |v: &str| matches!(v, "none" | "transparent");
-        self.css().prop(n, "fill").is_none_or(|v| !is_none(&v)) || self.css().prop(n, "stroke").is_some_and(|v| !is_none(&v))
     }
 
     /// Is `n` left out of the picture with all it holds? A `<use>` shows a symbol whatever its
@@ -188,11 +183,14 @@ impl<'a, 'i> Shown<'a, 'i> {
             || self.css().own(n, "opacity").is_some_and(|o| is_clear(&o))
     }
 
-    /// Does `n` hide what it draws, in a place that does or doesn't (`around`)?
-    fn is_hidden(&self, n: XNode, around: bool) -> bool {
-        match self.css().own(n, "visibility").as_deref() {
-            None | Some("inherit") => around,
-            v => matches!(v, Some("hidden" | "collapse")),
+    /// The place inside element `n`, which stands in `around`.
+    fn inside(&self, n: XNode, around: Place) -> Place {
+        let own = |name: &str| self.css().own(n, name).filter(|v| v != "inherit");
+        let paint = |name: &str, around: bool| own(name).map_or(around, |v| !matches!(v.as_str(), "none" | "transparent"));
+        Place {
+            hidden: own("visibility").map_or(around.hidden, |v| matches!(v.as_str(), "hidden" | "collapse")),
+            fill: paint("fill", around.fill),
+            stroke: paint("stroke", around.stroke),
         }
     }
 
@@ -202,24 +200,26 @@ impl<'a, 'i> Shown<'a, 'i> {
 
     /// Does `<foreignObject>` `f` have an area (SVG 2: one with no width or height isn't shown) and
     /// anything in it that shows?
-    fn has_content(&self, f: XNode, hidden: bool) -> bool {
+    fn has_content(&self, f: XNode, place: Place) -> bool {
         // A length this can't read (`calc()`) counts as one.
         let has = |side: &str| {
             let v = self.css().own(f, side).unwrap_or_default();
             !v.is_empty() && v != "auto" && svgtypes::Length::from_str(&v).map_or(true, |l| l.number > 0.0)
         };
-        has("width") && has("height") && self.has_visible_content(f, hidden)
+        has("width") && has("height") && self.has_visible_content(f, place)
     }
 
     /// Does `n`, a `<foreignObject>` or a `<text>`, hold anything that shows: text, a picture or a
     /// control, or a box with paint?
-    fn has_visible_content(&self, n: XNode, hidden: bool) -> bool {
-        // Each with whether something around it may give an empty box a height, or hides it.
-        let mut todo: Vec<(XNode, bool, bool)> = n.children().map(|c| (c, false, hidden)).collect();
-        while let Some((n, tall, hidden)) = todo.pop() {
+    fn has_visible_content(&self, n: XNode, place: Place) -> bool {
+        // Each with whether something around it may give an empty box a height, and whether a
+        // background around it shows once something does.
+        let html = is_foreign(n);
+        let mut todo: Vec<(XNode, Place, bool, bool)> = n.children().map(|c| (c, place, false, false)).collect();
+        while let Some((n, place, tall, backed)) = todo.pop() {
             visit();
             if n.is_text() {
-                if !hidden && n.text().is_some_and(|t| !t.trim().is_empty()) {
+                if !place.hidden && (html || place.fill || place.stroke) && n.text().is_some_and(|t| !t.trim().is_empty()) {
                     return true;
                 }
                 continue;
@@ -232,15 +232,37 @@ impl<'a, 'i> Shown<'a, 'i> {
             if !n.is_element() || unknown || closed || UNSEEN.contains(&name) || n.has_attribute("hidden") || self.is_out(n) {
                 continue;
             }
-            let hidden = self.is_hidden(n, hidden);
+            let place = self.inside(n, place);
             let declared = self.css().declared(n);
-            let tall = tall || HEIGHTS.iter().filter_map(|p| declared.get(*p)).any(|v| !matches!(v.as_str(), "0" | "0px" | "auto"));
-            if (REPLACED.contains(&name) || has_paint(&declared, tall)) && !hidden {
+            let tall = tall || has_height(&declared);
+            let backed = backed || !place.hidden && has_background(&declared);
+            if backed && tall || !place.hidden && (REPLACED.contains(&name) || has_border(&declared) || has_shadow(&declared)) {
                 return true;
             }
-            todo.extend(n.children().map(|c| (c, tall, hidden)));
+            todo.extend(n.children().map(|c| (c, place, tall, backed)));
         }
         false
+    }
+}
+
+/// Does SVG element `n`, named `name` and with the paints of `place`, draw anything?
+fn has_shape(n: XNode, name: &str, place: Place) -> bool {
+    let length = |a: &str| n.attribute(a).and_then(|v| svgtypes::Length::from_str(v).ok()).map(|l| l.number).filter(|l| !l.is_sign_negative());
+    let positive = |l: Option<f64>| l.is_some_and(|l| l > 0.0);
+    let painted = place.fill || place.stroke;
+    match name {
+        "rect" => painted && positive(length("width")) && positive(length("height")),
+        "circle" => painted && positive(length("r")),
+        // One radius left out is the same as the other.
+        "ellipse" => painted && positive(length("rx").or(length("ry"))) && positive(length("ry").or(length("rx"))),
+        "path" => {
+            let segments = svgtypes::PathParser::from(n.attribute("d").unwrap_or_default()).map_while(Result::ok);
+            painted && segments.skip(1).any(|s| !matches!(s, svgtypes::PathSegment::MoveTo { .. } | svgtypes::PathSegment::ClosePath { .. }))
+        }
+        "polyline" | "polygon" => painted && svgtypes::PointsParser::from(n.attribute("points").unwrap_or_default()).nth(1).is_some(),
+        "line" => place.stroke,
+        "image" => href(n).is_some(),
+        _ => false,
     }
 }
 
@@ -255,22 +277,54 @@ fn color_in(v: &str) -> Option<svgtypes::Color> {
     svgtypes::Color::from_str(c.get(..end.unwrap_or(c.len()))?).ok()
 }
 
-/// Do the declarations of an HTML element paint its box when it holds nothing: a border, a shadow,
-/// or, when it is `tall`, a background?
-fn has_paint(declared: &HashMap<String, String>, tall: bool) -> bool {
-    let of = |props: &[&str], paints: &dyn Fn(&str) -> bool| props.iter().filter_map(|p| declared.get(*p)).any(|v| paints(v));
-    let clear = |v: &str| color_in(v).is_some_and(|c| c.alpha == 0);
-    let has_image = |v: &str| v.contains("url(") || v.contains("gradient(");
-    tall && of(BACKGROUNDS, &|v| !unset(v) && !matches!(v, "0" | "0px") && (has_image(v) || !clear(v)))
-        || of(BORDERS, &|v| {
-            !v.split(['(', ')']).step_by(2).flat_map(str::split_whitespace).any(|w| unset(w) || matches!(w, "0" | "0px" | "hidden")) && !clear(v)
+fn is_clear_color(v: &str) -> bool {
+    v.split_whitespace().any(|w| w == "transparent") || color_in(v).is_some_and(|c| c.alpha == 0)
+}
+
+/// Is `v` a length of nothing (`0`, `0px`)?
+fn is_zero(v: &str) -> bool {
+    v.trim_end_matches(|c: char| c.is_ascii_alphabetic() || c == '%').parse::<f64>().is_ok_and(|n| n == 0.0)
+}
+
+/// Do the declarations of an HTML element give its box a height?
+fn has_height(declared: &HashMap<String, String>) -> bool {
+    let set = |p: &str| declared.get(p).is_some_and(|v| v != "auto");
+    let positioned = declared.get("position").is_some_and(|v| matches!(v.as_str(), "absolute" | "fixed"));
+    positioned && (set("inset") || set("top") && set("bottom")) || HEIGHTS.iter().any(|p| set(p) && !declared.get(*p).is_some_and(|v| is_zero(v)))
+}
+
+/// Do they paint its background?
+fn has_background(declared: &HashMap<String, String>) -> bool {
+    BACKGROUNDS.iter().filter_map(|p| declared.get(*p)).any(|v| {
+        let has_image = v.contains("url(") || v.contains("gradient(");
+        !unset(v) && !is_zero(v) && (has_image || !is_clear_color(v))
+    })
+}
+
+/// Do they paint a border, by the shorthands or the longhands?
+fn has_border(declared: &HashMap<String, String>) -> bool {
+    declared.keys().any(|k| k.starts_with("border"))
+        && SIDES.iter().any(|side| {
+            let get = |what: &str| declared.get(&format!("border{side}{what}")).or_else(|| declared.get(&format!("border{what}")));
+            let has_line = |v: &String| v.split_whitespace().any(|w| LINES.contains(&w));
+            // Not the numbers in `rgb(255 0 0)`.
+            let no_width = |v: &String| v.split(['(', ')']).step_by(2).flat_map(str::split_whitespace).any(is_zero);
+            let whole = get("").filter(|v| has_line(v) && !no_width(v) && !is_clear_color(v));
+            let styled = whole.or_else(|| get("-style").filter(|v| has_line(v)));
+            let thin = get("-width").is_some_and(|v| v.split_whitespace().all(is_zero));
+            let clear = |v: &String| v.split_whitespace().all(|w| w == "transparent") || svgtypes::Color::from_str(v).is_ok_and(|c| c.alpha == 0);
+            styled.is_some() && !thin && !get("-color").is_some_and(clear)
         })
-        || of(&["box-shadow"], &|v| !unset(v))
+}
+
+/// Do they paint a shadow?
+fn has_shadow(declared: &HashMap<String, String>) -> bool {
+    declared.get("box-shadow").is_some_and(|v| top_level_commas(v).any(|s| !unset(s.trim()) && !is_clear_color(s)))
 }
 
 /// The child elements of `n` that usvg or a browser reads.
 fn readable<'a, 'i>(n: XNode<'a, 'i>) -> impl Iterator<Item = XNode<'a, 'i>> {
-    n.children().inspect(|_| visit()).filter(|c| svg_name(*c).is_some() || is_foreign(*c))
+    n.children().inspect(|_| visit()).filter(|c| is_part(c) || is_foreign(*c))
 }
 
 /// The children of container `n` that show in it: a symbol shows only through a `<use>`.
@@ -280,7 +334,7 @@ fn shown_children<'a, 'i>(n: XNode<'a, 'i>) -> impl Iterator<Item = XNode<'a, 'i
 
 /// The child of `<switch>` `s` that import draws: the first one usvg reads.
 fn imported_child<'a, 'i>(s: XNode<'a, 'i>) -> Option<XNode<'a, 'i>> {
-    readable(s).find(|c| svg_name(*c).is_some() && usvg_reads(*c))
+    readable(s).find(|c| is_part(c) && usvg_reads(*c))
 }
 
 /// Does `systemLanguage` of `n` allow English, the language usvg has and we assume of a browser?
