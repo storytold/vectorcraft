@@ -137,9 +137,12 @@ fn placed_type_in_an_installed_font_does_not_take_the_look_of_the_documents_comp
     let dir = TempDir::new("native-installed-family-placed");
     let path = dir.join("installed-family.vectorcraft");
     write_native(&path, &source);
-    let advances = |root: &Node| {
+    // Drawn in its own document's composite fonts: the font database keeps those of the session before.
+    let advances = |session: &Session, id: NodeId| {
+        let doc = document(session);
+        let _fonts = FontDb::global().lend_document_composite_fonts(&doc.composite_fonts);
         let mut found = Vec::new();
-        root.walk(&mut |node| {
+        doc.node(id).unwrap().walk(&mut |node| {
             if let NodeKind::Text(text) = &node.kind {
                 found.extend(vectorcraft_text::layout(FontDb::global(), text).glyphs.iter().map(|glyph| glyph.advance));
             }
@@ -150,7 +153,7 @@ fn placed_type_in_an_installed_font_does_not_take_the_look_of_the_documents_comp
         let mut alone = destination(&[]);
         let id = place(&mut alone, &path, linked);
         assert_eq!(placed_family(&alone, id), "Native Placed Installed", "CONTROL: nothing hides the font");
-        let in_installed = advances(document(&alone).node(id).unwrap());
+        let in_installed = advances(&alone, id);
         assert_eq!(in_installed.len(), 2, "CONTROL: both letters are laid out");
         // Opened with its font: a new composite font can't take an installed font's name.
         let mut front = Document::new(100.0, 80.0);
@@ -158,7 +161,7 @@ fn placed_type_in_an_installed_font_does_not_take_the_look_of_the_documents_comp
         let mut session = Session::new();
         session.add_document(front, None);
         let id = place(&mut session, &path, linked);
-        assert_eq!(advances(document(&session).node(id).unwrap()), in_installed, "drawn in the installed font");
+        assert_eq!(advances(&session, id), in_installed, "drawn in the installed font");
         assert_eq!(placed_family(&session, id), "NativePlacedInstalled");
         assert_eq!(document(&session).composite_fonts.as_slice(), std::slice::from_ref(&clash));
     }
@@ -423,7 +426,7 @@ fn native_composite_limit_errors_are_atomic_for_place_embed_and_async_replace() 
         let before = snapshot(&session);
         let registry = registered_fonts();
         let error = session.execute(command, &params).expect_err("REGRESSION: the prospective document exceeds its real composite-font cap");
-        assert!(error.to_string().contains("256") && error.to_string().contains("composite"), "the intended cap error: {error}");
+        assert!(error.to_string().contains("at most 256 composite fonts"), "the intended cap error: {error}");
         assert_eq!(snapshot(&session), before, "failed adoption preserves art, resources, selection, history and journal");
         assert_eq!(registered_fonts(), registry);
     }
@@ -440,7 +443,7 @@ fn native_composite_limit_errors_are_atomic_for_place_embed_and_async_replace() 
     let (view, options) = select_type_range(&mut session, b);
     let before = snapshot(&session);
     let error = session.place_read(read).expect_err("CONTROL: prepared bytes reach the same prospective-font cap");
-    assert!(error.to_string().contains("256") && error.to_string().contains("composite"));
+    assert!(error.to_string().contains("at most 256 composite fonts"), "{error}");
     assert_eq!(snapshot(&session), before, "failed completion restores the later selection and original replay journal");
     assert_eq!(session.tool_id(), "type");
     assert_eq!(session.tool_options(), options, "provisional reselection must not end the actual Type range/caret");

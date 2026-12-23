@@ -2056,7 +2056,7 @@ fn select_all_in_a_threaded_frame_selects_the_whole_story() {
     assert_eq!(r["length"], json!(story.len()));
     // The selection is highlighted in both frames.
     let v = ViewInfo::default();
-    let in_b = |o: &vectorcraft_tools::Overlay| matches!(o, vectorcraft_tools::Overlay::Highlight { quad, color: [60, 120, 255, 90] } if quad.iter().all(|p| p.x > 190.0));
+    let in_b = |o: &vectorcraft_tools::Overlay| matches!(o, vectorcraft_tools::Overlay::TextSelection { quad } if quad.iter().all(|p| p.x > 190.0));
     assert!(s.overlays(v).iter().any(in_b), "the text of the second frame is highlighted");
     // A fill reaches the text of both frames, as one undo step.
     let steps = undo_labels(&s).len();
@@ -2237,7 +2237,7 @@ fn pick_red_source(s: &mut Session, mods: Mods) {
 }
 
 fn highlights(s: &mut Session) -> usize {
-    s.overlays(ViewInfo::default()).iter().filter(|o| matches!(o, vectorcraft_tools::Overlay::Highlight { .. })).count()
+    s.overlays(ViewInfo::default()).iter().filter(|o| matches!(o, vectorcraft_tools::Overlay::TextSelection { .. })).count()
 }
 
 #[test]
@@ -2325,7 +2325,8 @@ fn an_eyedropper_pick_from_a_frame_of_the_selected_story_styles_the_other_frames
 
 /// Whether a character in the frame that `text.thread.add` places at [`THREADED_AT`] is highlighted.
 fn third_frame_highlighted(s: &mut Session) -> bool {
-    let in_frame = |o: &vectorcraft_tools::Overlay| matches!(o, vectorcraft_tools::Overlay::Highlight { quad, color: [60, 120, 255, 90] } if quad.iter().all(|p| p.x > 690.0));
+    let in_frame =
+        |o: &vectorcraft_tools::Overlay| matches!(o, vectorcraft_tools::Overlay::TextSelection { quad } if quad.iter().all(|p| p.x > 690.0));
     s.overlays(ViewInfo::default()).iter().any(in_frame)
 }
 
