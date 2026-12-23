@@ -1266,45 +1266,34 @@ impl Exporter<'_> {
         }
     }
 
-    /// The boxes the objects of `n` draw in, one for each object in plain groups and layers. Hidden
-    /// objects, guides and paths without paint have none.
-    fn drawn_boxes(&self, n: &Node) -> Vec<Rect> {
-        if matches!(n.kind, NodeKind::Layer { clip: false, .. } | NodeKind::Group { clip: false, .. }) {
-            return n.editing_children().iter().filter(|c| c.visible).flat_map(|c| self.drawn_boxes(c)).collect();
-        }
-        let unpainted = matches!(n.kind, NodeKind::Path { .. }) && !n.appearance.items.iter().any(vectorcraft_effects::paints);
-        if n.is_guide() || unpainted { vec![] } else { n.visual_bounds_with(&self.symbols).into_iter().collect() }
-    }
-
     /// Draw the instances of `def`'s tile, placed by `at`, that reach `area`. Each is drawn in the
     /// space its art is stored in, as the canvas draws it: the patterns in that art, and in the
-    /// symbol, brush and live art it draws, are placed there. Art that PDF can't hold there
-    /// ([`super::exporter::MAX_COORD`]) is left out, with a warning where it reaches `area`; a mask
-    /// it is left out of is incomplete.
+    /// symbol, brush and live art it draws, are placed there. Tiles whose placement or art PDF
+    /// can't hold ([`super::exporter::MAX_COORD`]) are drawn already placed.
     #[inline(never)]
     fn tile_instances(&mut self, s: &mut Surface, def: &vectorcraft_doc::PatternDef, at: Affine, area: Rect) {
-        let runs = super::paint::tile_art(def);
+        let runs = super::paint::tile_art(def, &self.symbols);
         let offsets = def.offsets_covering(at.inverse().transform_rect_bbox(area));
+        let place = |o, run: &super::paint::TileRun| at * def.instance_xf(o) * Affine::translate(run.origin);
+        let boxes: Vec<_> = runs.iter().map(|run| (run, run.boxes(&self.symbols).reduce(|a, b| a.union(b)).unwrap_or_default())).collect();
         let (mounted_origin, placement) = (self.mounted_origin, self.tile_placement);
-        let boxes: Vec<_> = runs.iter().map(|run| run.art.iter().flat_map(|n| self.drawn_boxes(n)).collect::<Vec<_>>()).collect();
-        for o in offsets {
-            for (run, boxes) in runs.iter().zip(&boxes) {
-                let placed = at * def.instance_xf(o) * Affine::translate(run.origin);
-                let lost = |b: Rect| !writable(s, placed, b) && placed.transform_rect_bbox(b).intersect(area).area() > 0.0;
-                if boxes.iter().copied().any(lost) {
-                    self.warn("pattern tiles with art beyond the PDF number limits are exported without it");
-                    self.image_left_out = self.image_left_out.map(|_| true);
+        if offsets.iter().all(|&o| boxes.iter().all(|&(run, b)| writable(s, place(o, run), b))) {
+            for o in offsets {
+                for run in &runs {
+                    let placed = place(o, run);
+                    let local_area = placed.inverse().transform_rect_bbox(area);
+                    (self.mounted_origin, self.tile_placement) = (run.origin, placement * placed);
+                    s.push_transform(&xf(placed));
+                    for n in &run.art {
+                        self.node(s, n, local_area, true);
+                    }
+                    s.pop();
                 }
-                if !writable(s, placed, Rect::ZERO) {
-                    continue;
-                }
-                let local_area = placed.inverse().transform_rect_bbox(area);
-                (self.mounted_origin, self.tile_placement) = (run.origin, placement * placed);
-                s.push_transform(&xf(placed));
-                for n in &run.art {
-                    self.node(s, n, local_area, true);
-                }
-                s.pop();
+            }
+        } else {
+            self.mounted_origin = craft_geom::Vec2::ZERO;
+            for n in def.instances_in(at, area) {
+                self.node(s, &n, area, true);
             }
         }
         (self.mounted_origin, self.tile_placement) = (mounted_origin, placement);

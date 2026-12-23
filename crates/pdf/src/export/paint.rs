@@ -4,7 +4,7 @@ use super::exporter::{MAX_FIELD_PX, MAX_GRADIENT_PX, MAX_PATTERN_DEPTH, blend, c
 use super::nodes::PaintOverprint;
 use super::{
     Affine, BlendMode, Color, Exporter, GradientKind, LinearGradient, Paint, RadialGradient, Rect, SepColor, SeparationColorant, SeparationSpace,
-    Shape, Size, SpreadMethod, Stop, Surface, SweepGradient, Vec2, cmyk, krilla, rgb,
+    Shape, Size, SpreadMethod, Stop, Surface, SweepGradient, SymbolBoxes, Vec2, cmyk, krilla, rgb,
 };
 
 /// Most stops a conic gradient's sweep shading holds: past this the PDF writer keeps only some
@@ -31,9 +31,22 @@ pub(super) fn writes_tiling(def: &vectorcraft_doc::PatternDef, at: Affine, depth
     depth < MAX_PATTERN_DEPTH && in_range(&[pw, ph]) && in_range(&at.as_coeffs()) && at.determinant().abs() > 1e-12
 }
 
+/// Placement `at` of a tiling pattern with period (`w`, `h`), moved by whole periods to near 0 when
+/// it is farther than [`MAX_NEAR_ART`]: the tiles stay where they are, and the numbers written for
+/// it stay small.
+fn near_placement(at: Affine, (w, h): (f64, f64)) -> Affine {
+    let moved = at.translation();
+    if moved.x.abs().max(moved.y.abs()) <= MAX_NEAR_ART {
+        return at;
+    }
+    let zero = at.inverse() * craft_geom::Point::ZERO;
+    at * Affine::translate(((zero.x / w).floor() * w, (zero.y / h).floor() * h))
+}
+
 /// The farthest from pattern space's origin that a tile's art can start and be drawn at the
-/// coordinates it is stored at: an `f32` holds them to 1/256 pt up to there.
-const MAX_NEAR_ART: f64 = 65_536.0;
+/// coordinates it is stored at. An `f32` holds them to 1/8192 pt up to there, and PDF 1.4 and older
+/// hold no number past 32,767.
+const MAX_NEAR_ART: f64 = 1024.0;
 /// The same limit along an axis as a multiple of the art's side there, for art so small that those
 /// steps show in a pattern that enlarges it: an `f32` holds the side to 1/4096 of its length.
 const MAX_NEAR_SIDES: f64 = 4096.0;
@@ -41,14 +54,18 @@ const MAX_NEAR_SIDES: f64 = 4096.0;
 /// The point of pattern space that object `n` of the art of tile `tile` is drawn about
 /// ([`tile_art`]). On each axis it is the point of `n` nearest the origin, or nearest the tile's
 /// corner where that is farther than [`MAX_NEAR_ART`]; and the origin itself where that point is no
-/// farther from it than [`MAX_NEAR_ART`] and [`MAX_NEAR_SIDES`].
-pub(super) fn tile_origin(tile: Rect, n: &vectorcraft_doc::Node) -> Vec2 {
-    let Some(b) = n.visual_bounds() else { return Vec2::ZERO };
+/// farther from it than [`MAX_NEAR_ART`] and [`MAX_NEAR_SIDES`], or only `n` moved by it reaches
+/// past the PDF number limits.
+pub(super) fn tile_origin(tile: Rect, n: &vectorcraft_doc::Node, symbols: &SymbolBoxes) -> Vec2 {
+    let Some(b) = n.visual_bounds_with(symbols) else { return Vec2::ZERO };
     let near = |corner: f64, lo: f64, hi: f64| {
-        let most = (MAX_NEAR_SIDES * (hi - lo)).min(MAX_NEAR_ART);
+        // Long art is always moved when its far end is past what PDF 1.4 holds.
+        let long = lo.abs().max(hi.abs()) > 32_767.0;
+        let most = if long { 0.0 } else { (MAX_NEAR_SIDES * (hi - lo)).min(MAX_NEAR_ART) };
         let from = if corner.abs() > MAX_NEAR_ART { corner } else { 0.0 };
         let point = from.max(lo).min(hi);
-        if point.is_finite() && point.abs() > most { point } else { 0.0 }
+        let lost = in_range(&[lo, hi]) && !in_range(&[lo - point, hi - point]);
+        if point.is_finite() && point.abs() > most && !lost { point } else { 0.0 }
     };
     Vec2::new(near(tile.x0, b.x0, b.x1), near(tile.y0, b.y0, b.y1))
 }
@@ -65,26 +82,47 @@ pub(super) struct TileRun {
 
 impl TileRun {
     /// The boxes the objects draw in, moved with them.
-    pub(super) fn boxes(&self) -> impl Iterator<Item = Rect> + '_ {
-        self.art.iter().filter_map(|n| n.visual_bounds())
+    pub(super) fn boxes(&self, symbols: &SymbolBoxes) -> impl Iterator<Item = Rect> {
+        self.art.iter().filter_map(|n| n.visual_bounds_with(symbols))
     }
 }
 
+/// Object `n` of a tile's art moved so that `origin` ([`tile_origin`]) lies at 0.
+pub(super) fn drawn_about(mut n: vectorcraft_doc::Node, origin: Vec2) -> vectorcraft_doc::Node {
+    if origin != Vec2::ZERO {
+        let scaling = vectorcraft_doc::Scaling { patterns: true, ..Default::default() };
+        vectorcraft_doc::pattern::place_art(&mut n, Affine::translate(-origin), scaling);
+    }
+    n
+}
+
 /// The art of `def`'s tile from the back to the front, each object about its [`tile_origin`].
-pub(super) fn tile_art(def: &vectorcraft_doc::PatternDef) -> Vec<TileRun> {
+pub(super) fn tile_art(def: &vectorcraft_doc::PatternDef, symbols: &SymbolBoxes) -> Vec<TileRun> {
     let mut runs: Vec<TileRun> = vec![];
-    for mut n in def.tile_art() {
-        let origin = tile_origin(def.tile, &n);
-        if origin != Vec2::ZERO {
-            let scaling = vectorcraft_doc::Scaling { patterns: true, ..Default::default() };
-            vectorcraft_doc::pattern::place_art(&mut n, Affine::translate(-origin), scaling);
-        }
+    for n in def.tile_art() {
+        let origin = tile_origin(def.tile, &n, symbols);
+        let n = drawn_about(n, origin);
         match runs.last_mut() {
             Some(run) if run.origin == origin => run.art.push(n),
             _ => runs.push(TileRun { origin, art: vec![n] }),
         }
     }
     runs
+}
+
+/// Whether tile instances of `def`, placed by `at`, may be drawn already placed because their
+/// placement or art goes past [`super::exporter::MAX_COORD`]: with a scale above 1000, or art that
+/// spans more than 100,000 pt in an object or between the points its objects are drawn about. That
+/// leaves a factor of 10 for the transforms the tiles are drawn under.
+pub(super) fn may_move_tiles(def: &vectorcraft_doc::PatternDef, at: Affine, symbols: &SymbolBoxes) -> bool {
+    let within = |values: &[f64], most: f64| values.iter().all(|v| v.abs() <= most);
+    let first = def.art.first().map_or(Vec2::ZERO, |n| tile_origin(def.tile, n, symbols));
+    let near = |n: &std::sync::Arc<vectorcraft_doc::Node>| {
+        let origin = tile_origin(def.tile, n, symbols);
+        let (b, gap) = (n.visual_bounds_with(symbols).unwrap_or_default() - origin, origin - first);
+        within(&[b.x0, b.y0, b.x1, b.y1, gap.x, gap.y], 1e5)
+    };
+    !within(&at.as_coeffs()[..4], 1e3) || !def.art.iter().all(near)
 }
 
 /// The average of the display colors of `g`'s stops, as an RGB color in the working RGB space.
@@ -553,11 +591,11 @@ impl Exporter<'_> {
         }
         let (pw, ph) = def.period();
         let cell = Rect::new(0.0, 0.0, pw, ph);
-        let (runs, offsets) = (tile_art(def), def.offsets_covering(cell));
+        let (runs, offsets) = (tile_art(def, &self.symbols), def.offsets_covering(cell));
         let mut sb = s.stream_builder();
         let mut cs = Surface::stream(sb.surface());
         let shift = |o: Vec2, run: &TileRun| def.instance_xf(o).translation() + run.origin;
-        let boxes: Vec<(&TileRun, Rect)> = runs.iter().flat_map(|run| run.boxes().map(move |b| (run, b))).collect();
+        let boxes: Vec<(&TileRun, Rect)> = runs.iter().flat_map(|run| run.boxes(&self.symbols).map(move |b| (run, b))).collect();
         let reaches_out = offsets.iter().any(|&o| {
             boxes.iter().any(|&(run, b)| {
                 let b = b + shift(o, run);
@@ -600,7 +638,7 @@ impl Exporter<'_> {
             cs.pop();
         }
         cs.finish();
-        Some(krilla::paint::Pattern { stream: sb.finish(), transform: xf(at), width: pw as f32, height: ph as f32 }.into())
+        Some(krilla::paint::Pattern { stream: sb.finish(), transform: xf(near_placement(at, (pw, ph))), width: pw as f32, height: ph as f32 }.into())
     }
 
     /// Is stop `s` paper white ([`paper`]), unlinked or linked to a swatch that isn't a spot color
@@ -1033,8 +1071,15 @@ mod tests {
         };
         let mut def = PatternDef::new("Tile", vec![square(3.0), square(1e7), square(-1e7), square(5.0)]);
         def.tile = Rect::new(0.0, 0.0, 30.0, 20.0);
-        let runs: Vec<_> = tile_art(&def).iter().map(|run| (run.origin.x, run.boxes().map(|b| b.x0).collect::<Vec<_>>())).collect();
+        let doc = vectorcraft_doc::Document::new(10.0, 10.0);
+        let symbols = &doc.symbol_boxes();
+        let run = |run: &TileRun| (run.origin.x, run.boxes(symbols).map(|b| b.x0).collect::<Vec<_>>());
+        let runs: Vec<_> = tile_art(&def, symbols).iter().map(run).collect();
         assert_eq!(runs, [(0.0, vec![3.0]), (1e7, vec![0.0]), (-1e7 + 20.0, vec![-20.0]), (0.0, vec![5.0])]);
+        // No one placement is in reach of objects that far apart.
+        assert!(may_move_tiles(&def, Affine::IDENTITY, symbols));
+        let together = PatternDef::new("Tile", vec![square(1e7), square(1e7 + 30.0)]);
+        assert!(!may_move_tiles(&together, Affine::IDENTITY, symbols));
     }
 
     /// An object too thin for the steps an `f32` has where it lies is drawn about its own edge on
@@ -1043,23 +1088,26 @@ mod tests {
     fn a_thin_object_in_a_tile_is_drawn_about_its_edge() {
         use vectorcraft_doc::{Appearance, Node, NodeId};
         for (width, height, origin) in
-            [(0.001, 0.001, (6e4, 6e4)), (0.001, 1000.0, (6e4, 0.0)), (1000.0, 0.001, (0.0, 6e4)), (20.0, 20.0, (0.0, 0.0))]
+            [(0.001, 0.001, (1e3, 1e3)), (0.001, 1000.0, (1e3, 0.0)), (1000.0, 0.001, (0.0, 1e3)), (20.0, 20.0, (0.0, 0.0))]
         {
-            let r = Rect::new(6e4, 6e4, 6e4 + width, 6e4 + height);
+            let r = Rect::new(1e3, 1e3, 1e3 + width, 1e3 + height);
             let n = Node::path(NodeId(0), craft_geom::shapes::rectangle(r), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
-            assert_eq!(tile_origin(r, &n), Vec2::from(origin), "{width} x {height} pt");
+            let doc = vectorcraft_doc::Document::new(10.0, 10.0);
+            assert_eq!(tile_origin(r, &n, &doc.symbol_boxes()), Vec2::from(origin), "{width} x {height} pt");
         }
     }
 
     /// An object that reaches from the origin to a far tile is drawn about the tile's corner, so the
-    /// part of it in the tile keeps its place.
+    /// part of it in the tile keeps its place, unless its other end would then be too far away to
+    /// write.
     #[test]
     fn an_object_from_the_origin_to_a_far_tile_is_drawn_about_the_tile() {
         use vectorcraft_doc::{Appearance, Node, NodeId};
-        let r = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 1e7 + 5.5, 20.0));
-        let n = Node::path(NodeId(0), r, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
-        for (x, origin) in [(1e7, 1e7), (50.0, 0.0)] {
-            assert_eq!(tile_origin(Rect::new(x, 0.0, x + 20.0, 20.0), &n), Vec2::new(origin, 0.0), "tile at {x}");
+        for (x0, x1, x, origin) in [(0.0, 1e7 + 5.5, 1e7, 1e7), (0.0, 1e7 + 5.5, 50.0, 0.0), (-9e8, 9e8, 8e8, 0.0), (0.0, 2e9, 2e9, 2e9)] {
+            let r = craft_geom::shapes::rectangle(Rect::new(x0, 0.0, x1, 20.0));
+            let n = Node::path(NodeId(0), r, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+            let (tile, doc) = (Rect::new(x, 0.0, x + 20.0, 20.0), vectorcraft_doc::Document::new(10.0, 10.0));
+            assert_eq!(tile_origin(tile, &n, &doc.symbol_boxes()), Vec2::new(origin, 0.0), "tile at {x}");
         }
     }
 

@@ -6,9 +6,7 @@ use std::sync::Arc;
 use craft_geom::{Affine, Point, Rect, Vec2, shapes};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::pattern::pattern_paint;
-use vectorcraft_doc::{
-    Appearance, Document, ImageBlob, ImageObject, Node, NodeId, NodeKind, OpacityMask, PatternDef, RepeatKind, RepeatSpec, Symbol,
-};
+use vectorcraft_doc::{Appearance, Document, ImageBlob, ImageObject, Node, NodeId, NodeKind, PatternDef, RepeatKind, RepeatSpec, Symbol};
 use vectorcraft_testkit::raster::{Image, render_artboard};
 
 use super::{add, roundtrip};
@@ -128,46 +126,53 @@ fn tile_art_far_from_the_origin_keeps_its_place_and_patterns() {
     }
 }
 
-/// Tile art that a PDF's numbers can't hold, by its placement or its own size, is left out, and the
-/// export says so. A red square masked by it is left out too: the mask's white backdrop would show
-/// what the art hides.
+/// Tiles whose placement or own size is past a PDF's number limits are drawn already placed, so a
+/// pattern that fits the page once placed is written.
 #[test]
-fn tile_art_past_the_number_limits_is_reported_and_leaves_no_partial_mask() {
-    let page = Rect::new(0.0, 0.0, 40.0, 40.0);
-    for (side, scale, reported) in [(0.004, 1e10, true), (4e9, 1e-8, true), (10.0, 4.0, false)] {
+fn tiles_past_the_number_limits_are_drawn_already_placed() {
+    for (side, scale) in [(0.004, 1e10), (4e9, 1e-8)] {
         let mut d = Document::new(40.0, 40.0);
         let tile = Rect::new(0.0, 0.0, side, side);
-        let mut def = PatternDef::new("Tile", vec![Arc::new(filled(tile, Paint::solid(Color::WHITE)))]);
+        let mut def = PatternDef::new("Tile", vec![Arc::new(filled(tile, Paint::solid(Color::rgb8(255, 0, 0))))]);
         def.tile = tile;
         d.patterns.push(def);
-        let mut square = filled(page, Paint::solid(Color::rgb8(255, 0, 0)));
-        let art = filled(page, Paint::Pattern { pattern: "Tile".into(), xf: Affine::scale(scale) });
-        square.extras_mut().mask = Some(Box::new(OpacityMask::new(art, false)));
-        add(&mut d, square);
-        let warnings = export_with_report(&d, &PdfOptions::default()).unwrap().warnings;
-        assert_eq!(warnings.iter().any(|w| w.contains("beyond the PDF number limits")), reported, "{side} pt at {scale}: {warnings:?}");
-        assert_eq!(red(&render_artboard(&roundtrip(&d)), 20, 20), !reported, "{side} pt at {scale}");
+        add(&mut d, filled(Rect::new(0.0, 0.0, 40.0, 40.0), Paint::Pattern { pattern: "Tile".into(), xf: Affine::scale(scale) }));
+        assert!(red(&render_artboard(&roundtrip(&d)), 20, 20), "{side} pt at {scale}");
     }
 }
 
-/// A group in a tile loses art only when an object it draws is past the number limits: a hidden or
-/// unpainted one doesn't count.
+/// PDF 1.4 files hold no fractions past 32,767: a tile that far from pattern space's origin is
+/// written near 0, with the pattern in it, so the file can be made. Farther still, the numbers of
+/// the inner pattern's placement keep it in place too.
 #[test]
-fn only_drawn_members_of_a_group_in_a_tile_are_reported_past_the_number_limits() {
-    let far = Rect::new(0.0, 0.0, 2e9, 4e8);
-    let shown = filled(far, Paint::solid(Color::WHITE));
-    let hidden = Node { visible: false, ..shown.clone() };
-    for (member, reported) in [(shown, true), (hidden, false), (filled(far, Paint::None), false)] {
+fn a_tile_far_from_the_origin_is_written_in_pdf_1_4() {
+    // The tile starts 0.5 pt into a stripe, which spans x = -0.5 to 3.5 in every 10.
+    for x in [40_000.5, 100_000_010.5] {
+        let mut d = striped(Affine::IDENTITY, |_| filled(Rect::ZERO, Paint::None));
+        let tile = Rect::new(x, 0.0, x + 20.0, 20.0);
+        let def = d.patterns.iter_mut().find(|p| p.name == "Tile").unwrap();
+        (def.tile, def.art) = (tile, vec![Arc::new(filled(tile, pattern_paint("Stripe")))]);
+        let settings = PdfSettings { compatibility: crate::Compatibility::Pdf14, ..PdfSettings::default() };
+        let report = export_with_report(&d, &PdfOptions { settings, ..PdfOptions::default() }).unwrap();
+        let image = render_artboard(&crate::import(&report.bytes).unwrap());
+        assert_eq!([1, 5, 8, 11, 15, 22].map(|px| red(&image, px, 5)), [true, false, false, true, false, true], "tile at {x}");
+    }
+}
+
+/// A symbol's art stored far from the symbol's origin, which its instance brings back into the
+/// tile, is drawn about its own place, not the instance's origin.
+#[test]
+fn a_symbol_with_far_art_in_a_tile_is_drawn_where_its_art_is() {
+    for far in [1e7, 2e9] {
         let mut d = Document::new(40.0, 40.0);
-        let tile = Rect::new(0.0, 0.0, 4e8, 4e8);
-        let group = Node::group(NodeId(0), vec![Arc::new(member), Arc::new(filled(tile, Paint::solid(Color::WHITE)))]);
-        let mut def = PatternDef::new("Tile", vec![Arc::new(group)]);
-        def.tile = tile;
+        let art = filled(Rect::new(far, 0.0, far + 20.0, 20.0), Paint::solid(Color::rgb8(255, 0, 0)));
+        d.symbols.push(Symbol { dynamic: false, name: "Art".into(), art: Arc::new(art) });
+        let instance = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Art".into(), xf: Affine::translate((-far, 0.0)) });
+        let mut def = PatternDef::new("Tile", vec![Arc::new(instance)]);
+        def.tile = Rect::new(0.0, 0.0, 20.0, 20.0);
         d.patterns.push(def);
-        // So small a scale is written as tile instances.
-        add(&mut d, filled(Rect::new(0.0, 0.0, 40.0, 40.0), Paint::Pattern { pattern: "Tile".into(), xf: Affine::scale(1e-7) }));
-        let warnings = export_with_report(&d, &PdfOptions::default()).unwrap().warnings;
-        assert_eq!(warnings.iter().any(|w| w.contains("beyond the PDF number limits")), reported, "{warnings:?}");
+        add(&mut d, filled(Rect::new(0.0, 0.0, 40.0, 40.0), pattern_paint("Tile")));
+        assert!(red(&render_artboard(&roundtrip(&d)), 10, 10), "art at {far}");
     }
 }
 
