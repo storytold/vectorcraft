@@ -334,7 +334,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Reset Symbol Instance",
             [],
             None,
-            "{ids?|id?} drop the selected dynamic symbol instances' own appearance changes and the replacements of their nested symbols (symbol.replace), so they show the symbol as it is again → {ids: the instances that had changes}",
+            "{ids?|id?} drop the selected dynamic symbol instances' own appearance changes and the replacements of their nested symbols (symbol.replace), so they show the symbol as it is again; without ids or id, refused while an object of an instance's art is selected (symbol.instance.selectPart), as a nested instance still is after symbol.replace → {ids: the instances that had changes}",
             has_selection,
             symbol_instance_reset
         ),

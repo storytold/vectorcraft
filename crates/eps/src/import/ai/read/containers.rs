@@ -989,25 +989,25 @@ impl<'a> Reader<'a> {
     }
 
     /// Make the symbols the file marks as variants of another ones, when their base symbol was read
-    /// and each replacement names a nested instance of its art that the variant draws with the new
-    /// symbol. Any other stays an ordinary symbol. `names` gives the document's name of each symbol
-    /// of the file.
+    /// and the variant's art draws each new symbol where its replacement puts it in the base symbol's
+    /// art ([`vectorcraft_doc::Document::variant_paths_hold`]). Any other stays an ordinary symbol.
+    /// `names` gives the document's name of each symbol of the file.
     fn keep_variants(&mut self, names: &HashMap<String, String>) {
-        let art = |d: &vectorcraft_doc::Document, name: &str| d.symbols.iter().find(|s| s.name == name).map(|s| s.art.clone());
-        let nested = |art: &Node, path: &[u32]| match &vectorcraft_doc::symbol_overrides::part(art, path)?.kind {
-            NodeKind::SymbolInstance { symbol, .. } => Some(symbol.clone()),
-            _ => None,
+        let shows = |art: &Node, path: &[u32], name: &str| {
+            let nested = vectorcraft_doc::symbol_overrides::part(art, path).map(|n| &n.kind);
+            matches!(nested, Some(NodeKind::SymbolInstance { symbol, .. }) if symbol == name)
         };
         for (named, mut v) in std::mem::take(&mut self.symbol_variants) {
             let Some(of) = names.get(&v.of) else { continue };
             v.of.clone_from(of);
-            let (Some(base), Some(own)) = (art(&self.doc, of), art(&self.doc, &named)) else { continue };
+            let Some(own) = self.doc.symbols.iter().find(|s| s.name == named).map(|s| &s.art) else { continue };
             let drawn = !v.swaps.is_empty()
                 && v.swaps.iter_mut().all(|swap| {
                     let Some(symbol) = names.get(&swap.symbol) else { return false };
                     swap.symbol.clone_from(symbol);
-                    nested(&base, &swap.path).is_some() && nested(&own, &swap.path).as_ref() == Some(symbol)
-                });
+                    shows(own, &swap.path, symbol)
+                })
+                && self.doc.variant_paths_hold(own, &v);
             if drawn {
                 self.doc.set_symbol_variant(&named, Some(&v));
             }

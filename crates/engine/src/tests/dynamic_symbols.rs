@@ -2036,15 +2036,13 @@ fn a_cut_instance_keeps_its_look_when_its_symbols_objects_moved() {
     assert_eq!(d.listed_symbols().count(), 4);
 }
 
-/// An unnamed instance with a replaced nested symbol is a Template Repeater's source for the area
-/// named after its dynamic symbol.
-#[test]
-fn a_changed_instance_fills_the_template_area_of_its_symbol() {
-    let mut s = session();
-    let (inst, other) = card(&mut s);
+/// A Template Repeater of [`card`]'s first instance, with Star in Dot's place there, in an area named
+/// Card.
+fn template_of_a_changed_instance(s: &mut Session) -> NodeId {
+    let (inst, other) = card(s);
     s.execute("symbol.replace", &json!({"name": "Star", "ids": [inst.0], "path": [0]})).unwrap();
     s.execute("edit.clear", &json!({"ids": [other.0]})).unwrap();
-    let (area, boundary) = (square(&mut s, 110.0), square(&mut s, 150.0));
+    let (area, boundary) = (square(s, 110.0), square(s, 150.0));
     let group = id(&s.execute("object.group", &json!({"ids": [area.0]})).unwrap());
     s.edit("Name", |d, _| {
         d.node_mut(area).ok_or(EngineError::NoNode(area))?.name = Some("Card".into());
@@ -2052,21 +2050,105 @@ fn a_changed_instance_fills_the_template_area_of_its_symbol() {
     })
     .unwrap();
     let make = json!({"ids": [boundary.0, inst.0, group.0], "boundary": boundary.0, "geometry": "template", "templateId": group.0});
-    let repeater = id(&s.execute("object.repeater.make", &make).unwrap());
-    let NodeKind::Repeat(spec) = node(&s, repeater).kind else { panic!("a Repeater") };
-    let copies = spec.transforms(Some(&s.doc().unwrap().doc)).len();
+    id(&s.execute("object.repeater.make", &make).unwrap())
+}
+
+/// How many copies Repeater `id` draws, and the source of it that draws a symbol of a name starting
+/// with "Card".
+fn copies_and_source(s: &Session, id: NodeId) -> (usize, Node) {
+    let NodeKind::Repeat(spec) = node(s, id).kind else { panic!("a Repeater") };
+    let drawn = |n: &&std::sync::Arc<Node>| matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if symbol.starts_with("Card"));
+    let source = spec.source.iter().find(drawn).unwrap();
+    (spec.transforms(Some(&s.doc().unwrap().doc)).len(), (**source).clone())
+}
+
+/// A Template Repeater pasted into its own document keeps the name its source has, so an unnamed
+/// source with a replaced nested symbol follows its dynamic symbol's name like the copied one.
+#[test]
+fn a_pasted_template_repeaters_source_keeps_its_own_name() {
+    for own in [None, Some("Card")] {
+        for (take, through_the_system) in [("edit.copy", false), ("edit.cut", false), ("edit.copy", true)] {
+            let mut s = session();
+            let repeater = template_of_a_changed_instance(&mut s);
+            s.edit("Name", |d, _| {
+                let n = d.node_mut(repeater).ok_or(EngineError::NoNode(repeater))?;
+                let NodeKind::Repeat(spec) = &mut n.kind else { panic!("a Repeater") };
+                for source in spec.source.iter_mut().filter(|n| matches!(n.kind, NodeKind::SymbolInstance { .. })) {
+                    std::sync::Arc::make_mut(source).name = own.map(str::to_string);
+                }
+                Ok(())
+            })
+            .unwrap();
+            let (copies, _) = copies_and_source(&s, repeater);
+            assert_ne!(copies, 0);
+            s.execute("select.set", &json!({"ids": [repeater.0]})).unwrap();
+            s.execute(take, &json!({})).unwrap();
+            if through_the_system {
+                s.clipboard = Clipboard::from_private(&s.clipboard.to_private()).unwrap();
+            }
+            s.execute("edit.pasteInPlace", &json!({})).unwrap();
+            let pasted = s.doc().unwrap().selection.objects[0];
+            assert_ne!(pasted, repeater);
+            let what = format!("{own:?} {take} {through_the_system}");
+            let (count, source) = copies_and_source(&s, pasted);
+            assert_eq!((count, source.name.as_deref()), (copies, own), "{what}");
+            s.execute("symbol.options", &json!({"name": "Card", "newName": "Badge"})).unwrap();
+            let NodeKind::Repeat(spec) = node(&s, pasted).kind else { panic!("a Repeater") };
+            let doc = &s.doc().unwrap().doc;
+            let name = |n: &std::sync::Arc<Node>| vectorcraft_doc::repeater_template::template_name_in(n, Some(doc)) == Some(own.unwrap_or("Badge"));
+            assert!(spec.source.iter().any(name), "{what}");
+        }
+    }
+}
+
+/// Pasted after its symbol's objects moved, the source draws an ordinary symbol and takes the dynamic
+/// symbol's name, which keeps its copies.
+#[test]
+fn a_template_source_pasted_without_its_link_is_named_after_its_symbol() {
+    let mut s = session();
+    let repeater = template_of_a_changed_instance(&mut s);
+    let (copies, _) = copies_and_source(&s, repeater);
+    s.execute("select.set", &json!({"ids": [repeater.0]})).unwrap();
+    s.execute("edit.cut", &json!({})).unwrap();
+    s.edit("Reorder", |d, _| {
+        let sym = d.symbols.iter_mut().find(|y| y.name == "Card").ok_or(EngineError::Other("no symbol".into()))?;
+        std::sync::Arc::make_mut(&mut sym.art).children_mut().unwrap().reverse();
+        Ok(())
+    })
+    .unwrap();
+    s.execute("edit.pasteInPlace", &json!({})).unwrap();
+    let pasted = s.doc().unwrap().selection.objects[0];
+    let (count, source) = copies_and_source(&s, pasted);
+    assert_eq!((count, source.name.as_deref()), (copies, Some("Card")));
+    assert!(s.doc().unwrap().doc.symbol_variants().is_empty());
+}
+
+/// An unnamed instance with a replaced nested symbol is a Template Repeater's source for the area
+/// named after its dynamic symbol.
+#[test]
+fn a_changed_instance_fills_the_template_area_of_its_symbol() {
+    let mut s = session();
+    let repeater = template_of_a_changed_instance(&mut s);
+    let (copies, _) = copies_and_source(&s, repeater);
     assert_ne!(copies, 0);
     // The copied Repeater keeps its copies in a document without the variant's link.
     let clip = Clipboard::gather(&s.doc().unwrap().doc, vec![node(&s, repeater)]);
-    assert!(clip.bounds().is_some());
-    let d = clip.to_document();
-    let mut sources = vec![];
-    d.layers[0].walk(&mut |n| {
-        if let NodeKind::Repeat(spec) = &n.kind {
-            sources.push(spec.transforms(Some(&d)).len());
-        }
-    });
-    assert_eq!(sources, [copies]);
+    let boxes = s.doc().unwrap().doc.symbol_boxes();
+    assert_eq!(clip.bounds(), node(&s, repeater).visual_bounds_with(&boxes));
+    let count = |d: &Document| {
+        let mut counts = vec![];
+        d.layers[0].walk(&mut |n| {
+            if let NodeKind::Repeat(spec) = &n.kind {
+                counts.push(spec.transforms(Some(d)).len());
+            }
+        });
+        counts
+    };
+    assert_eq!(count(&clip.to_document()), [copies]);
+    // So does the one an SVG is checked with, whose symbols leave out the unplaced dynamic symbol.
+    let written = crate::cmd::links::svg_written_art(&s.doc().unwrap().doc, false, false);
+    assert!(written.symbols.iter().all(|y| y.name != "Card"));
+    assert_eq!(count(&written.to_document()), [copies]);
 
     // So does one in the art of a copied pattern.
     let mut src = (*s.doc().unwrap().doc).clone();

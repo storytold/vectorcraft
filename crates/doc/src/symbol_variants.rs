@@ -11,6 +11,7 @@
 
 use craft_geom::Affine;
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::symbol_overrides::{part, part_mut, short_path};
@@ -40,6 +41,47 @@ pub struct SymbolVariant {
     pub of: String,
     /// The replaced nested instances, in the order of their paths.
     pub swaps: Vec<SymbolSwap>,
+}
+
+/// Name each unnamed source of the Template Repeaters in art `n` that draws a variant after its base
+/// symbol, so that it matches its area in a document without the variant's link. `base` gives the
+/// name of a variant's base symbol, and `None` for any other symbol.
+pub fn name_template_sources<'b>(n: &mut Node, base: &dyn Fn(&str) -> Option<&'b str>) {
+    if let NodeKind::Repeat(r) = &mut n.kind
+        && r.template_layout()
+    {
+        for source in &mut r.source {
+            if let Some(name) = unnamed_source_base(source, base) {
+                Arc::make_mut(source).name = Some(name.to_string());
+            }
+        }
+    }
+    if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_deref_mut()) {
+        name_template_sources_in(&mut mask.art, base);
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        name_template_sources_in(c, base);
+    }
+}
+
+/// [`name_template_sources`] of shared art, which stays shared when it holds no such source.
+pub fn name_template_sources_in<'b>(art: &mut Arc<Node>, base: &dyn Fn(&str) -> Option<&'b str>) {
+    if has_unnamed_template_source(art, base) {
+        name_template_sources(Arc::make_mut(art), base);
+    }
+}
+
+/// The base symbol's name of the variant that unnamed instance `n` draws; `None` for any other object.
+fn unnamed_source_base<'b>(n: &Node, base: &dyn Fn(&str) -> Option<&'b str>) -> Option<&'b str> {
+    let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return None };
+    base(symbol).filter(|_| n.name.as_deref().is_none_or(str::is_empty))
+}
+
+/// Does art `n` hold a Template Repeater with a source [`name_template_sources`] names?
+fn has_unnamed_template_source<'b>(n: &Node, base: &dyn Fn(&str) -> Option<&'b str>) -> bool {
+    matches!(&n.kind, NodeKind::Repeat(r) if r.template_layout() && r.source.iter().any(|s| unnamed_source_base(s, base).is_some()))
+        || n.extras().mask.as_ref().is_some_and(|m| has_unnamed_template_source(&m.art, base))
+        || n.children().into_iter().flatten().any(|c| has_unnamed_template_source(c, base))
 }
 
 impl Document {
@@ -77,12 +119,18 @@ impl Document {
     /// Do the paths of `v` still name the objects of its base symbol's art that they name in `art`,
     /// the variant's own? The objects beside each one on the path must be of the same kinds. Those
     /// that are not replaced must show the same symbols, and each replaced one must stand where its
-    /// replacement does.
+    /// replacement does. Two replacements of one object never hold.
     pub fn variant_paths_hold(&self, art: &Node, v: &SymbolVariant) -> bool {
         let Some(base) = self.symbols.iter().find(|s| s.name == v.of) else { return false };
-        let swap_at = |path: &[u32], i: usize| {
-            v.swaps.iter().find(|s| s.path.split_last().is_some_and(|(last, parents)| *last as usize == i && parents == path))
-        };
+        // The replaced objects by the path of the group they are in, as their places in it.
+        let mut swapped: HashMap<&[u32], HashSet<usize>> = HashMap::new();
+        for swap in &v.swaps {
+            match swap.path.split_last() {
+                Some((last, parents)) if !swapped.entry(parents).or_default().insert(*last as usize) => return false,
+                None if v.swaps.len() > 1 => return false,
+                _ => {}
+            }
+        }
         // Does `swap` put `copy` where `own` stands? The art itself is replaced at an empty path.
         let replaced = |own: &Node, copy: &Node, swap: &SymbolSwap| match (&own.kind, &copy.kind) {
             (NodeKind::SymbolInstance { symbol: own, xf }, NodeKind::SymbolInstance { symbol: copy, xf: placed }) => {
@@ -93,62 +141,27 @@ impl Document {
             }
             _ => false,
         };
-        let alike = |own: &Node, copy: &Node, path: &[u32], i: usize| match (&own.kind, &copy.kind) {
-            _ if swap_at(path, i).is_some() => true,
+        let alike = |own: &Node, copy: &Node| match (&own.kind, &copy.kind) {
             (NodeKind::SymbolInstance { symbol: own, .. }, NodeKind::SymbolInstance { symbol: copy, .. }) => own == copy,
             (own, copy) => std::mem::discriminant(own) == std::mem::discriminant(copy),
         };
+        // Each group on the paths is compared once, however many of its objects are replaced.
+        let mut compared: HashSet<&[u32]> = HashSet::new();
         v.swaps.iter().all(|swap| {
             let (Some(own), Some(copy)) = (part(&base.art, &swap.path), part(art, &swap.path)) else { return false };
             replaced(own, copy, swap)
                 && (0..swap.path.len()).all(|depth| {
                     let path = &swap.path[..depth];
+                    if !compared.insert(path) {
+                        return true;
+                    }
                     let children = |art| part(art, path).and_then(Node::children);
                     let (Some(own), Some(copy)) = (children(&base.art), children(art)) else { return false };
-                    own.len() == copy.len() && own.iter().zip(copy).enumerate().all(|(i, (own, copy))| alike(own, copy, path, i))
+                    let here = swapped.get(path);
+                    own.len() == copy.len()
+                        && own.iter().zip(copy).enumerate().all(|(i, (own, copy))| here.is_some_and(|at| at.contains(&i)) || alike(own, copy))
                 })
         })
-    }
-
-    /// Name each unnamed source of the Template Repeaters in art `n` that draws a variant after its
-    /// base symbol, so that it matches its area in a document without the variant's link.
-    pub fn name_template_sources(&self, n: &mut Node) {
-        if let NodeKind::Repeat(r) = &mut n.kind
-            && r.template_layout()
-        {
-            for source in &mut r.source {
-                if let Some(base) = self.unnamed_source_base(source) {
-                    Arc::make_mut(source).name = Some(base.to_string());
-                }
-            }
-        }
-        if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_deref_mut()) {
-            self.name_template_sources_in(&mut mask.art);
-        }
-        for c in n.children_mut().into_iter().flatten() {
-            self.name_template_sources_in(c);
-        }
-    }
-
-    /// [`Self::name_template_sources`] of shared art, which stays shared when it holds no such source.
-    pub fn name_template_sources_in(&self, art: &mut Arc<Node>) {
-        if self.has_unnamed_template_source(art) {
-            self.name_template_sources(Arc::make_mut(art));
-        }
-    }
-
-    /// The base symbol's name of the variant that unnamed instance `n` draws; `None` for any other object.
-    fn unnamed_source_base(&self, n: &Node) -> Option<&str> {
-        let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return None };
-        let base = self.variant_base(symbol)?;
-        n.name.as_deref().is_none_or(str::is_empty).then(|| self.symbols.iter().find(|s| s.name == base).map_or("", |s| s.name.as_str()))
-    }
-
-    /// Does art `n` hold a Template Repeater with a source [`Self::name_template_sources`] names?
-    fn has_unnamed_template_source(&self, n: &Node) -> bool {
-        matches!(&n.kind, NodeKind::Repeat(r) if r.template_layout() && r.source.iter().any(|s| self.unnamed_source_base(s).is_some()))
-            || n.extras().mask.as_ref().is_some_and(|m| self.has_unnamed_template_source(&m.art))
-            || n.children().into_iter().flatten().any(|c| self.has_unnamed_template_source(c))
     }
 
     /// The document's variants with their names, in name order (empty for most documents).
@@ -333,6 +346,21 @@ mod tests {
         }
         d.symbols[0].art = Arc::new(turned);
         assert!(!d.variant_paths_hold(&art, &v), "another Dot, elsewhere");
+    }
+
+    /// Thousands of replacements in one group are compared in one pass over it, and two of the same
+    /// object do not hold.
+    #[test]
+    fn many_replacements_in_one_group_hold_and_repeated_ones_do_not() {
+        const COUNT: u32 = 20_000;
+        let mut d = doc();
+        d.symbols[0].art = Arc::new(Node::group(NodeId(1), (0..COUNT).map(|i| instance(2 + u64::from(i), "Dot")).collect()));
+        let swaps = (0..COUNT).map(|i| SymbolSwap { path: vec![i], symbol: "Star".into(), scale: [1.0, 1.0] }).collect();
+        let mut v = SymbolVariant { of: "Card".into(), swaps };
+        let art = d.art_with_swaps(&d.symbols[0].art, &v.swaps);
+        assert!(d.variant_paths_hold(&art, &v));
+        v.swaps.push(v.swaps[0].clone());
+        assert!(!d.variant_paths_hold(&art, &v));
     }
 
     /// A symbol whose art is one instance has it replaced at an empty path, which holds while that

@@ -19225,12 +19225,17 @@ fn dynamic_symbols_and_their_instance_changes_survive_a_round_trip() {
 /// an instance of Dot and a square), and "Card variant", Card with Star in Dot's place, which its
 /// one instance draws.
 fn variant_doc(empty: bool) -> Document {
+    variant_doc_at(empty, Affine::translate((-20.0, 0.0)))
+}
+
+/// [`variant_doc`] with the instance of Dot placed by `xf`.
+fn variant_doc_at(empty: bool, xf: Affine) -> Document {
     let mut doc = Document::new(200.0, 100.0);
     for (name, r) in [("Dot", Rect::new(-10.0, -10.0, 10.0, 10.0)), ("Star", Rect::new(-5.0, -5.0, 5.0, 5.0))] {
         let art = square(&mut doc, r, LEAF);
         doc.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
     }
-    let nested = instance(&mut doc, "Dot", Affine::translate((-20.0, 0.0)));
+    let nested = instance(&mut doc, "Dot", xf);
     let beside = square(&mut doc, Rect::new(0.0, -10.0, 20.0, 10.0), LEAF);
     let mut kids = vec![nested, beside];
     if empty {
@@ -19269,6 +19274,32 @@ fn a_replaced_nested_symbol_survives_a_round_trip() {
     let again = star(&back.art_with_swaps(&art("Card"), &back.symbol_variant("Card variant").unwrap().swaps));
     assert_eq!(again, star(&art("Card variant")));
     assert_eq!(again, ("Star".to_string(), [0.5, 0.0, 0.0, 0.5, -20.0, 0.0]));
+}
+
+/// A replacement stays linked where its matrix takes more decimals than the file keeps.
+#[test]
+fn a_replacement_at_a_rounded_place_survives_a_round_trip() {
+    let doc = variant_doc_at(false, Affine::translate((-20.0 / 3.0, 1.0 / 7.0)) * Affine::rotate(0.3) * Affine::scale(1.0 / 3.0));
+    assert_eq!(doc.symbol_variants().len(), 1);
+    assert_eq!(read_back(&doc).symbol_variants(), doc.symbol_variants());
+}
+
+/// A record that would place the replacement elsewhere than the variant's art does leaves an
+/// ordinary symbol, which draws as the file does.
+#[test]
+fn a_record_that_does_not_match_the_art_leaves_an_ordinary_symbol() {
+    let mut doc = variant_doc(false);
+    let mut v = doc.symbol_variant("Card variant").unwrap();
+    v.swaps[0].scale = [1.0, 1.0];
+    doc.set_symbol_variant("Card variant", Some(&v));
+    assert!(program(&doc).contains("VectorCraftSymbolVariant"));
+    let back = read_back(&doc);
+    assert!(back.symbol_variants().is_empty());
+    let own = back.listed_symbols().find(|s| s.name == "Card variant").unwrap();
+    match &own.art.children().unwrap()[0].kind {
+        NodeKind::SymbolInstance { symbol, xf } => assert_eq!((symbol.as_str(), xf.as_coeffs()), ("Star", [0.5, 0.0, 0.0, 0.5, -20.0, 0.0])),
+        _ => panic!("an instance"),
+    }
 }
 
 /// The reader leaves empty paths out of a symbol's art, so a replacement after one would name

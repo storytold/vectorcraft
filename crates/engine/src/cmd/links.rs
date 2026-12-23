@@ -2686,7 +2686,8 @@ pub(crate) fn svg_names_hidden_image(d: &Document, base: LinkBase, link: bool, h
 /// ([`vectorcraft_doc::symbol_overrides::root_shown`]).
 pub(crate) fn svg_written_art(d: &Document, hidden: bool, tiny: bool) -> super::clipboard::Clipboard {
     let art = d.layers.iter().filter_map(|l| svg_written(d, l, hidden, tiny)).collect();
-    let mut out = super::clipboard::Clipboard::gather(d, art);
+    // Named, as the written symbols don't hold the base symbol of a variant.
+    let mut out = super::clipboard::Clipboard::gather(d, art).with_template_names().into_owned();
     let written = |n: &std::sync::Arc<Node>| {
         let empty = || Node::new(n.id, NodeKind::Group { children: vec![], clip: false });
         std::sync::Arc::new(svg_written(d, n, hidden, tiny).unwrap_or_else(empty))

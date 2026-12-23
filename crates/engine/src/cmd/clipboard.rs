@@ -16,6 +16,7 @@ mod private;
 pub(crate) mod resources;
 mod table;
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -25,6 +26,7 @@ use vectorcraft_brush::Brush;
 use vectorcraft_color::Swatch;
 use vectorcraft_doc::{
     Document, GraphDesign, GraphicStyle, ImageBlob, Node, NodeId, NodeKind, PatternDef, Selection, Symbol, TextObject, TextStyleDef, TypeFragment,
+    name_template_sources, name_template_sources_in,
 };
 
 #[cfg(feature = "craft-objects")]
@@ -452,10 +454,11 @@ impl Clipboard {
     /// Union of the objects' visual bounds, with symbol instances measured by the art of the
     /// symbols the clipboard holds.
     pub fn bounds(&self) -> Option<Rect> {
+        let clip = self.with_template_names();
         let mut d = Document::new(100.0, 100.0);
-        d.symbols = self.symbols.clone();
+        d.symbols = clip.symbols.clone();
         let symbols = d.symbol_boxes();
-        self.nodes.iter().filter_map(|n| n.visual_bounds_with(&symbols)).reduce(|a, b| a.union(b))
+        clip.nodes.iter().filter_map(|n| n.visual_bounds_with(&symbols)).reduce(|a, b| a.union(b))
     }
 
     /// The swatch name conflicts pasting into `st` raises, as (pasted, document) swatches: none
@@ -467,8 +470,32 @@ impl Clipboard {
         self.conflicts(&st.doc, &self.used(&st.doc))
     }
 
+    /// The clipboard with each unnamed Template Repeater source that draws a variant named after its
+    /// base symbol ([`name_template_sources`]), for a document without the variants' links.
+    pub(crate) fn with_template_names(&self) -> Cow<'_, Self> {
+        if self.symbol_variants.is_empty() {
+            return Cow::Borrowed(self);
+        }
+        let base = |name: &str| self.symbol_variants.get(name).map(|v| v.of.as_str());
+        let mut clip = self.clone();
+        clip.nodes.iter_mut().chain(clip.brushes.iter_mut().flat_map(|b| b.art_mut())).for_each(|n| name_template_sources(n, &base));
+        clip.symbols
+            .iter_mut()
+            .map(|s| &mut s.art)
+            .chain(clip.patterns.iter_mut().flat_map(|p| &mut p.art))
+            .chain(clip.graph_designs.iter_mut().map(|g| &mut g.art))
+            .for_each(|art| name_template_sources_in(art, &base));
+        Cow::Owned(clip)
+    }
+
     /// A standalone document holding the objects and their resources (SVG export).
     pub fn to_document(&self) -> Document {
+        self.with_template_names().linked_document()
+    }
+
+    /// [`Self::to_document`] with the objects as the clipboard holds them: the sources of their
+    /// Template Repeaters may need the links of [`Self::symbol_variants`].
+    fn linked_document(&self) -> Document {
         let mut d = Document::new(100.0, 100.0);
         d.images = self.images.clone();
         d.symbols = self.symbols.clone();
@@ -527,7 +554,7 @@ impl Clipboard {
     /// A standalone document holding the objects and only the resources the clipboard carries:
     /// not the swatches, graphic styles and brushes every new document starts with.
     fn own_document(&self) -> Document {
-        let mut d = self.to_document();
+        let mut d = self.linked_document();
         d.swatches = self.swatches.clone().into();
         d.swatch_groups = Default::default();
         d.graphic_styles = self.graphic_styles.clone().into();

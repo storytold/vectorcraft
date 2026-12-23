@@ -144,7 +144,9 @@ impl<'a> Writer<'a> {
         self.payload.page = self.clip.source_artboard.map(|r| r.size());
         let mut roots = Vec::new();
         let mut bounds: Option<Rect> = None;
-        for n in &self.clip.nodes {
+        // As [`Self::doc`] holds them: the payload keeps no links of the variants of a symbol.
+        let clip = self.clip.with_template_names();
+        for n in &clip.nodes {
             let mut n = n.clone();
             if origin != Point::ZERO {
                 n.transform(to_page, false);

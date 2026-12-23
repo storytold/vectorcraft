@@ -8416,12 +8416,15 @@ already walks Image Trace. Short agent entry points:
   counting such instances as its own. The Links panel and `links.list`, Find Font and Document Info count the links and
   the type of the symbol's art once, and a change of one reaches those instances. An instance pasted
   into another document, a symbol library whose symbols hold such an instance, and an `.ai` file opened in another app
-  show the replacement through an ordinary symbol of its own. In two cases an instance looks the same but is no longer
+  show the replacement through an ordinary symbol of its own. In three cases an instance looks the same but is no longer
   linked, so later edits of the dynamic symbol do not reach it: when an `.ai` file opened here had an empty path before
-  the replaced instance in the symbol's art, and when the last changed instance is cut, the objects of the dynamic
+  the replaced instance in the symbol's art, when such a file draws the replacement at another place or size than its
+  record of the replacement gives, and when the last changed instance is cut, the objects of the dynamic
   symbol's art change order or place, and the instance is pasted back.
-  `symbol.instance.reset {ids?}` drops the selected instances' changes and brings their nested symbols back (the
-  Properties panel's Reset). Redefining the symbol (`symbol.update`) reshapes every instance and keeps each change whose path the
+  `symbol.instance.reset {ids?|id?}` drops the selected instances' changes and brings their nested symbols back (the
+  Properties panel's Reset). Without `ids` or `id` it is refused while an object of an instance's art is selected, as a
+  nested instance selected with Direct Selection still is after `symbol.replace`: select the whole instance first, or
+  pass its id. Redefining the symbol (`symbol.update`) reshapes every instance and keeps each change whose path the
   new art still has, less a fill or stroke the object now at that path does not draw (a change left empty is dropped);
   `symbol.breakLink` bakes the changes into the expanded art; `symbol.edit` edits the symbol's own art, and each edit
   there keeps the changes the same way; making the symbol static drops them, and
