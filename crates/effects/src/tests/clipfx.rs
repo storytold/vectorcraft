@@ -1335,6 +1335,35 @@ fn type_takes_part_in_a_clipping_groups_pathfinder_effect_by_the_glyphs_it_clips
     }
 }
 
+/// An Outline Stroke effect without a width gives clipping type the region of its characters'
+/// strokes, 2 pt wide here, in print artwork as on the canvas, and the print outlines paint nothing.
+#[test]
+fn print_outlines_of_clipping_type_keep_the_stroke_that_outline_stroke_takes() {
+    let doc = Document::new(400.0, 400.0);
+    let mut even = painted_type(4, true, true);
+    even.appearance.effects.push(fx("path.outlineStroke", json!({})));
+    let mut uneven = even.clone();
+    if let NodeKind::Text(t) = &mut uneven.kind {
+        t.xf = craft_geom::Affine::scale_non_uniform(1.0, 1.5) * t.xf;
+    }
+    // On type placed unevenly the effect takes its own 1 pt, on the canvas as well.
+    for (case, text, strokes) in [("even", even, 1), ("uneven", uneven, 0)] {
+        let art = crate::clipping_type_art(&text, &doc.inline_bounds(), |_| Ok::<_, ()>(())).unwrap().unwrap();
+        let mut kept = 0;
+        art.walk(&mut |n| {
+            assert!(!n.appearance.items.iter().any(crate::paints), "{case}: {n:?}");
+            kept += n.appearance.items.iter().filter(|i| matches!(i, vectorcraft_doc::AppearanceItem::Stroke(s) if !s.paint.is_none())).count();
+        });
+        assert_eq!(kept, strokes, "{case}");
+        let runs = crate::clipping_text_runs(&text).unwrap();
+        let [art, runs] = [art, runs].map(|mut n| {
+            n.appearance.effects = text.appearance.effects.clone();
+            extent(&n)
+        });
+        assert_extent(art, runs, case);
+    }
+}
+
 /// A Pathfinder effect past its evaluation limit leaves a clipping group as it is: the group still
 /// clips by its members' overlap.
 #[test]
