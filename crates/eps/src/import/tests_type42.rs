@@ -160,6 +160,68 @@ fn named_fonts_take_the_show_operators_spacing() {
     assert!(t[0].runs.len() == 1 && t[0].runs[0].style.tracking == 0.0, "{:?}", t[0].runs);
 }
 
+/// `show`, `stringwidth` and `charpath` move by each character's own width (PLRM 3rd ed., §5.4),
+/// so type in a font the file only names is as wide as its letters shown one by one (#14328), and
+/// what follows it stays where the file puts it. Type the font has no kerning for stays automatic.
+#[test]
+fn type_in_a_named_font_is_not_kerned() {
+    let widths: Vec<f64> = "AVAToYo".chars().map(|c| 50.0 * glyph(c).1).collect();
+    let set = "/SourceSans3-Regular findfont 50 scalefont setfont 10 20 moveto";
+    let r = read(&format!("{set} (AVAToYo) show"));
+    let t = texts(&r);
+    let style = &t[0].runs[0].style;
+    assert_eq!((t[0].runs.len(), style.tracking, style.kerning), (1, 0.0, Some(0.0)));
+    let o = origins(&t[0]);
+    assert!(o.windows(2).zip(&widths).all(|(o, w)| (o[1] - o[0] - w).abs() < 0.05), "{o:?} {widths:?}");
+
+    let one_by_one = "(AVAToYo) { 1 string dup 0 4 -1 roll put";
+    let same = |whole: &str, each: &str| super::tests::check(&format!("{set} {whole} {set} {each} sub abs 0.01 lt"));
+    same("(AVAToYo) stringwidth pop", &format!("0 {one_by_one} stringwidth pop add }} forall"));
+    same("(AVAToYo) show currentpoint pop", &format!("{one_by_one} show }} forall currentpoint pop"));
+    let right = "pathbbox pop exch pop exch pop newpath";
+    same(&format!("(AVAToYo) false charpath {right}"), &format!("{one_by_one} false charpath }} forall {right}"));
+
+    let r = read(&format!("{set} (HIH) show"));
+    assert_eq!(texts(&r)[0].runs[0].style.kerning, None);
+}
+
+/// Letters the file spaces by hand stand where it puts them. Those placed as the font kerns them
+/// keep the font's kerning and take no tracking; evenly spaced ones share one tracking value.
+#[test]
+fn hand_spaced_letters_take_the_kerning_they_follow() {
+    let set = "/SourceSans3-Regular findfont 50 scalefont setfont 10 20 moveto";
+    let style = vectorcraft_doc::CharStyle { font_family: "Source Sans 3".into(), size: 50.0, ..Default::default() };
+    let laid = vectorcraft_text::layout(
+        vectorcraft_text::FontDb::global(),
+        &vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "AVAToYo", style),
+    );
+    let kerned: Vec<f64> = laid.glyphs.iter().map(|g| g.advance).collect();
+    let spaced = |moves: &[f64]| {
+        let list: String = moves.iter().map(|m| format!("{m} ")).collect();
+        let r = read(&format!("{set} (AVAToYo) [{list}] xshow"));
+        let t = texts(&r)[0].clone();
+        let o = origins(&t);
+        assert!(o.windows(2).zip(moves).all(|(o, m)| (o[1] - o[0] - m).abs() < 0.05), "{o:?} {moves:?}");
+        t
+    };
+    let t = spaced(&kerned);
+    assert_eq!((t.runs.len(), t.runs[0].style.kerning), (1, None), "{:?}", t.runs);
+    // One letter moved from where the font's kerning, then its widths, would put it.
+    let mut some = kerned.clone();
+    some[1] += 5.0;
+    assert!(spaced(&some).runs.iter().all(|r| r.style.kerning.is_none()));
+    let widths: Vec<f64> = "AVAToYo".chars().map(|c| 50.0 * glyph(c).1).collect();
+    let mut odd = widths.clone();
+    odd[3] += 5.0;
+    assert!(spaced(&odd).runs.iter().all(|r| r.style.kerning == Some(0.0)));
+
+    let r = read(&format!("{set} 6 0 (AVAToYo) ashow"));
+    let t = texts(&r);
+    assert_eq!((t[0].runs.len(), t[0].runs[0].style.kerning), (1, Some(0.0)), "{:?}", t[0].runs);
+    let o = origins(&t[0]);
+    assert!(o.windows(2).zip(&widths).all(|(o, w)| (o[1] - o[0] - w - 6.0).abs() < 0.05), "{o:?} {widths:?}");
+}
+
 /// `kshow` runs its procedure between each two characters with their codes (PLRM 3rd ed.,
 /// `kshow`): where it moves the current point, the next character follows (kept on live type as
 /// tracking), and what it draws is drawn over the type.

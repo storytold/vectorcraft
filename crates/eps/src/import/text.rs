@@ -826,12 +826,30 @@ impl Interp<'_> {
         let style = CharStyle { font_family, font_style, font_version, font_postscript, size, fill, stroke: Paint::None, ..CharStyle::default() };
         let mut t = TextObject::point(Point::ZERO, text, style);
         t.vertical = vertical;
-        let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
+        let layout = self.lay_out(&mut t)?;
         t.xf = m * Affine::scale_non_uniform(1.0 / size, -1.0 / size);
         t.cached_bounds = Some(layout.bounds);
         let adv: f64 = layout.glyphs.iter().map(|g| g.advance).sum();
         let moved = if vertical { Point::new(0.0, -adv / size) } else { Point::new(adv / size, 0.0) };
         Ok((t, layout, f1 * moved - f1 * Point::ZERO))
+    }
+
+    /// The layout of point type `t` with each character as wide as its font says: a font program's
+    /// widths, which `show` and `stringwidth` move by, never kern (PLRM 3rd ed., §5.4 "Glyph Metric
+    /// Information"). `t` takes a Kerning of 0 when its font would kern any of it, and stays
+    /// automatic otherwise, as PDF import leaves type. Down a column every character moves an em.
+    fn lay_out(&mut self, t: &mut TextObject) -> Res<TextLayout> {
+        let db = vectorcraft_text::FontDb::global();
+        let layout = vectorcraft_text::layout(db, t);
+        if t.vertical || t.runs.iter().any(|r| r.style.kerning.is_some()) || !kerned(&layout, t) {
+            return Ok(layout);
+        }
+        // Laid out twice: paid for again.
+        self.spend((t.runs.iter().map(|r| r.text.len()).sum::<usize>() as u64).saturating_mul(64).saturating_add(300))?;
+        for run in &mut t.runs {
+            run.style.kerning = Some(0.0);
+        }
+        Ok(vectorcraft_text::layout(db, t))
     }
 
     /// [`Self::set_text_in`] for characters the file places one by one: where the layout joins
@@ -844,7 +862,7 @@ impl Interp<'_> {
             for run in &mut t.runs {
                 run.style.features.push("-liga".into());
             }
-            layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
+            layout = self.lay_out(&mut t)?;
             t.cached_bounds = Some(layout.bounds);
         }
         Ok((t, layout))
@@ -967,12 +985,7 @@ impl Interp<'_> {
         let size = t.runs.first().map_or(1.0, |r| r.style.size);
         let starts: Vec<usize> = text.char_indices().map(|(b, _)| b).collect();
         // Each character's advance in the layout (text space).
-        let mut natural = vec![0.0; starts.len()];
-        for g in &layout.glyphs {
-            if let Some(n) = starts.binary_search(&g.byte).ok().and_then(|k| natural.get_mut(k)) {
-                *n += g.advance;
-            }
-        }
+        let mut natural = advances(&layout, &starts);
         if kept && let Some(widths) = widths {
             let mut k = 0;
             for (i, &(_, n)) in codes.codes.iter().enumerate() {
@@ -1055,12 +1068,26 @@ impl Interp<'_> {
                     lead += *d;
                 }
             }
-            let tracking: Vec<f64> = target
-                .iter()
-                .zip(&natural)
+            let tracking_over = |natural: &[f64]| -> Vec<f64> {
+                let has = target.iter().zip(natural);
                 // Hundredths of a thousandth of an em: no drift along a line, no noise in the panels.
-                .map(|(want, has)| (((want - has) / size * 1000.0).clamp(-1000.0, 10000.0) * 100.0).round() / 100.0)
-                .collect();
+                has.map(|(want, has)| (((want - has) / size * 1000.0).clamp(-1000.0, 10000.0) * 100.0).round() / 100.0).collect()
+            };
+            let mut tracking = tracking_over(&natural);
+            // Letters the file placed as the font kerns them keep the font's kerning, as in PDF
+            // import, when that takes less tracking than their plain widths do.
+            if !kept && !even(&tracking) && t.runs.iter().any(|r| r.style.kerning.is_some()) {
+                let mut auto = t.clone();
+                for run in &mut auto.runs {
+                    run.style.kerning = None;
+                }
+                let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &auto);
+                let over = tracking_over(&advances(&layout, &starts));
+                if even(&over) || changes(&over) <= changes(&tracking) {
+                    (t, tracking) = (auto, over);
+                    t.cached_bounds = Some(layout.bounds);
+                }
+            }
             if tracking.iter().any(|t| *t != 0.0)
                 && let Some(run) = t.runs.first().cloned()
             {
@@ -1230,6 +1257,46 @@ impl Interp<'_> {
         self.g.cur = Some(self.xf() * (at + adv));
         Ok(())
     }
+}
+
+/// Is any glyph of `layout`, type `t` laid out, wider or narrower than its font says: did the font
+/// kern it?
+fn kerned(layout: &TextLayout, t: &TextObject) -> bool {
+    let db = vectorcraft_text::FontDb::global();
+    let mut face: Option<Arc<vectorcraft_text::FontFace>> = None;
+    layout.glyphs.iter().any(|g| {
+        if face.as_ref().is_none_or(|f| f.id() != g.font_id) {
+            face = db.face_by_id(g.font_id);
+        }
+        let (Some(f), Some(run)) = (&face, t.runs.get(g.run)) else { return false };
+        let size = run.style.size;
+        (f.advance(g.gid) * size / f.units_per_em().max(1e-9) - g.advance).abs() > size * 1e-6
+    })
+}
+
+/// The advance `layout` gives each character that starts at one of the bytes `starts` (ascending).
+fn advances(layout: &TextLayout, starts: &[usize]) -> Vec<f64> {
+    let mut out = vec![0.0; starts.len()];
+    for g in &layout.glyphs {
+        if let Some(n) = starts.binary_search(&g.byte).ok().and_then(|k| out.get_mut(k)) {
+            *n += g.advance;
+        }
+    }
+    out
+}
+
+/// Do letters with `tracking` (thousandths of an em) after each stand evenly apart, give or take
+/// the rounding of the file's numbers? What follows the last moves none of them.
+fn even(tracking: &[f64]) -> bool {
+    let between = tracking.split_last().map_or(tracking, |(_, b)| b);
+    let (min, max) = between.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), t| (lo.min(*t), hi.max(*t)));
+    between.is_empty() || max - min <= 4.0
+}
+
+/// How often `tracking` changes from one letter to the next, but for what follows the last.
+fn changes(tracking: &[f64]) -> usize {
+    let between = tracking.split_last().map_or(tracking, |(_, b)| b);
+    between.windows(2).filter(|w| w[0] != w[1]).count()
 }
 
 /// How a show operator spaces its glyphs (Type 3 fonts; type in other fonts is laid out as point
