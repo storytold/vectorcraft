@@ -24179,7 +24179,8 @@ Tools:
   Canceling a Parametric Shape panel edit or Shape menu choice restores its opening value: a selected shape's edit is
   one undo step that the cancel takes back, and with no shape selected the tool keeps its opening option. With no
   shape selected, a highlighted Shape menu entry applies only once it is chosen. A double-click on the tool
-  (`tool.options {tool: "parametricShape"}`) shows the Parametric Shape panel with the keyboard focus on Shape.
+  (`tool.options {tool: "parametricShape"}`) shows the Parametric Shape panel and, with a document
+  open, puts the keyboard focus on Shape.
 - **Corner Tool** (`cornerTool`, or the UI command `addon.pathtools.cornerTool`, which also shows the Anchor Inspector
   panel with its Corners section): edits the app's Live Corners on any path, selected or not. Over an anchor where two
   sides meet at an angle the anchor shows; a click runs `addon.pathtools.cornerSet` with the tool's `radius` (pt, 10)
@@ -24190,8 +24191,9 @@ Tools:
   toggles), and a click away deselects. The panel section sets `radius` and `kind`, counts the selected corners and has
   Apply to Selected Anchors. Canceling a Radius edit or Corner menu choice restores its opening tool value;
   accepting keeps the new setting without editing the document or adding Undo. A double-click on the tool
-  (`tool.options {tool: "cornerTool"}`) shows the Anchor Inspector panel, scrolled to its Corners section, with the
-  keyboard focus on Radius and its value selected; `addon.pathtools.cornerTool` leaves the focus where it is.
+  (`tool.options {tool: "cornerTool"}`) shows the Anchor Inspector panel and, with a document open, scrolls
+  to its Corners section and puts the keyboard focus on Radius with its value selected;
+  `addon.pathtools.cornerTool` does not move the focus to Radius.
 - **Slide Anchor Along Path** (`slideAnchor`): a drag on an anchor runs `addon.pathtools.slideAnchor`, previewed while
   dragging: the anchor runs along the curve it sits on, as far as just short of its neighbours, and the two segments
   beside it are refitted. Shift snaps to where the path's tangent is at a multiple of 45° from the Constrain Angle. Ends
@@ -24207,8 +24209,9 @@ Tools:
   preferences): `diameter` (0.25 to 200 pt, 20), `tolerance` (how near two anchors count as coincident, 0 to 3 pt,
   0.002) and `together` (Keep Shared Points Together). Canceling a Diameter or Coincidence edit restores its
   opening tool value; accepting keeps the setting without editing the document or adding Undo. A double-click on the
-  tool (`tool.options {tool: "sharedEdge"}`) shows the Anchor Inspector panel, scrolled to its Shared Edges section, with
-  the keyboard focus on Diameter and its value selected; `addon.pathtools.sharedEdgeTool` leaves the focus where it is.
+  tool (`tool.options {tool: "sharedEdge"}`) shows the Anchor Inspector panel and, with a document open, scrolls
+  to its Shared Edges section and puts the keyboard focus on Diameter with its value selected;
+  `addon.pathtools.sharedEdgeTool` does not move the focus to Diameter.
 - **Tangent Circle Tool** (`tangentCircle`): draws a circle on two path segments of any unlocked paths, selected or
   not. A click picks the segment nearest the pointer within reach (see `snapTolerance` below) as the first segment;
   over a second segment the circle that would be drawn shows (in `color`) with its center cross, its radii to the two
@@ -24647,7 +24650,8 @@ switching tools. Its commands are `addon.pen.*`; in the desktop app it lives in 
 panel (`window.panel {panel: "smartPen"}`) and in the Smart Pen Tool (`smartPen`), which both shipped toolbars show in
 the Pen tool's group, after the Quick Pen (`ui.tool.list` lists it there); it has no shortcut. Each gesture and each command is
 one undo step; an edit that changes nothing makes no step. The standard Pen tool is unchanged. A double-click on the
-tool (`tool.options {tool: "smartPen"}`) shows the Smart Pen panel with the keyboard focus on Next Segment.
+tool (`tool.options {tool: "smartPen"}`) shows the Smart Pen panel and, with a document open, puts the keyboard
+focus on the chosen Next Segment.
 
 The tool (`smartPen`), option `next`: `"straight"` (default) or `"curved"`, the segment a click adds:
 

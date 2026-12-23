@@ -801,8 +801,9 @@ fn show_panel(app: &mut VectorcraftApp, params: &Value) -> Result<Value, String>
 /// [`show_panel`] for a known panel, in any screen mode.
 fn place_panel(app: &mut VectorcraftApp, panel: &str) -> Result<Value, String> {
     check_panel_reveal(app, panel)?;
-    // The last panel a pass shows is the one in view after it.
+    // The last panel a pass shows is the one in view after it, and only a tool's options ask for the focus.
     app.dock_rt.reveal = None;
+    app.addon_panels.options_focus = None;
     let was_visible = visible(app, panel);
     show_panels(app);
     let id = panel.to_owned();
@@ -1349,7 +1350,11 @@ fn shared_command_with(app: &mut VectorcraftApp, id: &str, params: &Value, extra
         // Showing it was the whole command.
         ("window.panel.activate", _) if !shown => Vec::new(),
         ("window.panel.activate", _) => vec![Action::activate(panel.clone())],
-        ("window.panel.close", _) => vec![Action::close(panel.clone())],
+        ("window.panel.close", _) => {
+            // The panel can be shown again before the pass ends, by a command that leaves the focus alone.
+            app.addon_panels.options_focus.take_if(|request| request.is_for(&panel));
+            vec![Action::close(panel.clone())]
+        }
         ("window.panel.minimize", _) => {
             vec![Action::set_minimized(panel.clone(), p.minimized.unwrap_or(!group_minimized(layout, &panel)))]
         }

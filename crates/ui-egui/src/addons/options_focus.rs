@@ -19,6 +19,13 @@ pub(crate) struct OptionsFocus {
     flyout_frame: Option<u64>,
 }
 
+impl OptionsFocus {
+    /// Whether the request waits for `panel`.
+    pub(crate) fn is_for(&self, panel: &str) -> bool {
+        self.panel == panel
+    }
+}
+
 /// Brings `panel` into view ([`panel_docking::reveal_tool_panel`]) and asks for the keyboard focus on the first option
 /// of `tool` in it. With no document open the panel has no options to focus.
 pub(crate) fn show(app: &mut VectorcraftApp, tool: &'static str, panel: &'static str) -> Result<Value, String> {

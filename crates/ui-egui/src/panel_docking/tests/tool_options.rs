@@ -194,14 +194,16 @@ fn the_menus_show_the_panel_without_taking_the_focus() {
 #[test]
 fn a_panel_shown_later_does_not_take_the_focus() {
     let radius = Some((Role::SpinButton, "Radius".to_owned()));
-    let mut h = Harness::new();
-    h.app.run("tool.options", json!({"tool": CORNER})).unwrap();
-    h.app.run("window.panel.close", json!({"panel": INSPECTOR})).unwrap();
-    h.frames(2);
-    h.app.run("window.panel", json!({"panel": INSPECTOR})).unwrap();
-    h.frames(6);
-    assert!(panel_body_shown(&h.app, INSPECTOR), "the panel shows again");
-    assert_ne!(focused(&h), radius, "closed before it was drawn");
+    for (frames, command) in [(2, "window.panel"), (0, "window.panel"), (0, "window.panel.activate")] {
+        let mut h = Harness::new();
+        h.app.run("tool.options", json!({"tool": CORNER})).unwrap();
+        h.app.run("window.panel.close", json!({"panel": INSPECTOR})).unwrap();
+        h.frames(frames);
+        h.app.run(command, json!({"panel": INSPECTOR})).unwrap();
+        h.frames(6);
+        assert!(panel_body_shown(&h.app, INSPECTOR), "the panel shows again");
+        assert_ne!(focused(&h), radius, "closed before it was drawn, then {command} after {frames} frames");
+    }
 
     let mut h = Harness::new();
     h.app.session.execute("file.close", &json!({"index": 0})).unwrap();
