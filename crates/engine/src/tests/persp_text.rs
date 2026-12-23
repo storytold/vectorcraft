@@ -110,7 +110,7 @@ fn the_type_tool_places_the_caret_and_selects_in_projected_point_type() {
         .overlays(v)
         .into_iter()
         .filter_map(|mark| match mark {
-            Overlay::Highlight { quad, .. } => Some(quad),
+            Overlay::TextSelection { quad } => Some(quad),
             _ => None,
         })
         .collect();
@@ -263,7 +263,7 @@ fn projected_point_type_skips_a_drag_and_caret_at_the_projection_horizons() {
     assert!(s.tool_ime_caret(v).is_none(), "there is no finite caret for the system text editor");
     assert!(!s.overlays(v).iter().any(|mark| matches!(mark, Overlay::TextCaret { .. })));
     s.set_tool_option("select", &json!({"start": 0, "end": end}));
-    assert!(!s.overlays(v).iter().any(|mark| matches!(mark, Overlay::Highlight { .. })));
+    assert!(!s.overlays(v).iter().any(|mark| matches!(mark, Overlay::TextSelection { .. })));
     s.tool_preedit("AB", Some(0..2), v).unwrap();
     assert!(s.tool_composing());
     let preview = node(&s, id);
