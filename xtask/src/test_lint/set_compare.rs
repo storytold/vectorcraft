@@ -11,7 +11,8 @@
 //! These are not reported:
 //!
 //! - A list whose length or count the test also asserts, and the length of a set
-//!   (`….collect::<HashSet<_>>().len()`), which is how a test counts distinct items.
+//!   (`….collect::<HashSet<_>>().len()`), which is how a test counts distinct items. The assertion
+//!   has to state the number (`got.len() % 2` does not) of the same local, unchanged in between.
 //! - Items that cannot repeat: map keys, a numbered list, a result of set operations and a local
 //!   that is a set. One such list is enough, on either side: the source does not show which operand
 //!   the code under test gave.
@@ -20,7 +21,8 @@
 //!   colors of a mesh's vertices), and the local states that the set is meant.
 
 use super::{
-    File, Hit, Rule, TestFn, is_assert_macro, is_ident, let_binding, let_pattern_end, macro_calls, matching, norm, statement_end, top_level_at,
+    File, Hit, MacroCall, Rule, TestFn, integer_literal, is_assert_macro, is_assignment, is_ident, let_binding, let_pattern_end, macro_calls,
+    matching, norm, runs_with_assertion_within, shadow_binding, skip_turbofish, skip_ws, split_args, statement_end, top_level_at, words,
 };
 
 type Span = (usize, usize);
@@ -34,19 +36,18 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
     let mut hits = vec![];
     for t in &file.tests {
         let asserts: Vec<_> = macro_calls(m, t.open, t.close).into_iter().filter(|c| is_assert_macro(&c.name)).collect();
-        // What the test asserts to be equal to something: the operands, without the message.
-        let operands = asserts.iter().flat_map(|a| {
-            let equal = a.name.ends_with("assert_eq");
-            a.args.iter().take(if equal { 2 } else { 1 }).map(move |&(from, to)| (equal, norm(&m[from..to])))
-        });
-        let checks: Vec<String> = operands.filter(|(equal, operand)| *equal || operand.contains("==")).map(|(_, operand)| operand).collect();
+        // Each assertion, from its name to the end of its arguments, with the values it states.
+        let checks: Vec<(Span, Vec<String>)> = asserts.iter().map(|a| (span(a), stated(m, a))).collect();
         for a in asserts.iter().filter(|a| a.name.ends_with("assert_eq")) {
             let [left, right, ..] = a.args[..] else { continue };
             let found = [(left, right), (right, left)].into_iter().any(|(set, other)| {
                 let Some(list) = collected_list(&norm(&m[set.0..set.1])) else { return false };
                 let Some(other) = built(m, t, other, a.at) else { return false };
                 // Either operand can be the one under test.
-                let sees = |list: &str| distinct(m, t, list, a.at) || checks.iter().any(|c| counts(c, list));
+                let sees = |list: &str| {
+                    distinct(m, t, list, a.at)
+                        || checks.iter().any(|(check, values)| counts(values, list, &|read| same_state(m, t, read, *check, span(a))))
+                };
                 !sees(&list) && !collected(&other).is_some_and(sees)
             });
             if found {
@@ -84,8 +85,17 @@ fn head(chain: &str) -> &str {
 /// Whether the items of `chain`, read at `at`, cannot repeat.
 fn distinct(m: &[u8], t: &TestFn, chain: &str, at: usize) -> bool {
     let step = DISTINCT.iter().flat_map(|step| top_level_at(chain, step).into_iter().map(|at| at + step.len())).max();
-    let set = || local(m, t, head(chain), at).is_some_and(|text| text.contains("Set<")).then(|| head(chain).len());
+    let set = || local(m, t, head(chain), at).is_some_and(|text| text.contains("Set<") || starts_as_set(&text)).then(|| head(chain).len());
     step.or_else(set).is_some_and(|from| keeps_items(&chain[from..]))
+}
+
+/// Whether the value of a `let` statement without whitespace is one call of a set's constructor
+/// (`HashSet::from([1, 2])`, `BTreeSet::new()`).
+fn starts_as_set(statement: &str) -> bool {
+    let Some((_, value)) = statement.split_once('=') else { return false };
+    let Some(&open) = top_level_at(value, "(").last() else { return false };
+    let call = &value[..open];
+    matching(value.as_bytes(), open) == Some(value.len() - 1) && !call.contains('.') && call.split("::").any(|part| part.ends_with("Set"))
 }
 
 /// Whether the iterator steps `steps` give different items for different items: they add none, and
@@ -104,23 +114,187 @@ fn keeps_items(steps: &str) -> bool {
             None => SAME.contains(&format!(".{}()", f.rsplit("::").next().unwrap_or(f)).as_str()) || f.ends_with("String::from"),
         }
     });
-    maps && [".chain(", ".flatten()", ".flat_map(", ".filter_map(", ".map_while("].iter().all(|step| top_level_at(steps, step).is_empty())
+    maps && [".chain(", ".flatten()", ".flat_map(", ".filter_map(", ".map_while(", ".scan(", ".cycle()"]
+        .iter()
+        .all(|step| top_level_at(steps, step).is_empty())
 }
 
-/// Whether the assertion operand `check` states how many items `chain` gives.
-fn counts(check: &str, chain: &str) -> bool {
-    let head = head(chain);
-    // A bound (`list.len() > 0`) states no number.
-    let states = |list: &str| {
-        check.match_indices(list).any(|(at, _)| {
-            let before = check[..at].chars().next_back();
-            !before.is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.')) && !check[at + list.len()..].starts_with(['<', '>', '!'])
-        })
+/// The assertion `a`, from its name to the end of its arguments.
+fn span(a: &MacroCall) -> Span {
+    (a.at, a.args.last().map_or(a.at, |last| last.1))
+}
+
+/// The values (without whitespace) that the assertion `a` states to be equal to something: the
+/// operands of `assert_eq!`, and the sides of each `==` that `assert!` requires. A bound
+/// (`list.len() > 0`) states no value.
+fn stated(m: &[u8], a: &MacroCall) -> Vec<String> {
+    if a.name.ends_with("assert_eq") {
+        return a.args.iter().take(2).flat_map(|&(from, to)| values(&norm(&m[from..to]))).collect();
+    }
+    let Some(&(from, to)) = a.args.first().filter(|_| a.name.ends_with("assert")) else { return vec![] };
+    required(&norm(&m[from..to]))
+}
+
+/// The values that `condition` (without whitespace) needs to be equal to something.
+fn required(condition: &str) -> Vec<String> {
+    let mut condition = condition;
+    while condition.starts_with('(') && matching(condition.as_bytes(), 0) == Some(condition.len() - 1) {
+        condition = &condition[1..condition.len() - 1];
+    }
+    // One side of an `||` can fail.
+    if !top_level_at(condition, "||").is_empty() {
+        return vec![];
+    }
+    if let Some(&and) = top_level_at(condition, "&&").iter().find(|&&at| at > 0) {
+        return [&condition[..and], &condition[and + 2..]].into_iter().flat_map(required).collect();
+    }
+    let equal = top_level_at(condition, "==").first().map(|&at| [&condition[..at], &condition[at + 2..]]);
+    equal.into_iter().flatten().flat_map(values).collect()
+}
+
+/// The values that the operand `e` (without whitespace) holds: the items of a tuple, an array or a
+/// `Some`, or `e` itself.
+fn values(e: &str) -> Vec<String> {
+    let e = e.trim_start_matches(['&', '*']);
+    let group = ["Some", "vec!"].iter().find_map(|name| e.strip_prefix(name)).unwrap_or(e);
+    let b = group.as_bytes();
+    if matches!(b.first(), Some(b'(' | b'[')) && matching(b, 0) == Some(b.len() - 1) {
+        return split_args(b, 1, b.len() - 1).into_iter().flat_map(|(from, to)| values(&group[from..to])).collect();
+    }
+    vec![e.to_owned()]
+}
+
+/// Whether the stated `value` gives the number `count` (`got.len()`): the number itself, a cast of
+/// it, or a sum, difference or product of it with integers. `got.len() % 2` does not.
+fn gives_number(value: &str, count: &str) -> bool {
+    let is_count = |part: &str| {
+        part.strip_prefix(count).is_some_and(|rest| rest.is_empty() || rest.strip_prefix("as").is_some_and(|kind| kind.bytes().all(is_ident)))
     };
+    let mut parts = vec![];
+    let mut start = 0;
+    let mut ends: Vec<usize> = ["+", "-", "*"].iter().flat_map(|op| top_level_at(value, op)).collect();
+    ends.sort_unstable();
+    for end in ends.into_iter().chain([value.len()]) {
+        parts.push(&value[start..end]);
+        start = end + 1;
+    }
+    parts.iter().filter(|part| is_count(part)).count() == 1
+        && parts.iter().all(|part| is_count(part) || integer_literal(part).is_some_and(|n| n != 0))
+}
+
+/// Whether one of the stated `values` is the number of items `chain` gives. `same` says whether an
+/// expression has the value in that assertion that it has in the comparison.
+fn counts(values: &[String], chain: &str, same: &dyn Fn(&str) -> bool) -> bool {
+    let head = head(chain);
+    let states = |count: &str, read: &str| values.iter().any(|value| gives_number(value, count)) && same(read);
     // The length of the list is the number of items only when no step leaves some out or adds some.
     let one_each =
         !["filter", "flat", "take", "skip", "chain", "zip", "step_by", "scan", "map_while"].iter().any(|step| chain.contains(&format!(".{step}")));
-    states(&format!("{chain}.count()")) || one_each && (states(&format!("{head}.len()")) || states(&format!("{head}.iter().count()")))
+    states(&format!("{chain}.count()"), chain)
+        || one_each && (states(&format!("{head}.len()"), head) || states(&format!("{head}.iter().count()"), head))
+}
+
+/// Methods that change how many items a list holds.
+const RESIZES: &[&str] = &[
+    "append",
+    "clear",
+    "dedup",
+    "dedup_by",
+    "dedup_by_key",
+    "drain",
+    "extend",
+    "extend_from_slice",
+    "insert",
+    "pop",
+    "pop_back",
+    "pop_front",
+    "push",
+    "push_back",
+    "push_front",
+    "remove",
+    "resize",
+    "retain",
+    "retain_mut",
+    "splice",
+    "split_off",
+    "swap_remove",
+    "truncate",
+];
+
+/// Whether `text` reads the same locals in the assertions `check` and `compared`, which the test
+/// does not change between them, and the test can run `check`.
+fn same_state(m: &[u8], t: &TestFn, text: &str, check: Span, compared: Span) -> bool {
+    let start = t.open + 1;
+    let body = &m[start..t.close];
+    let (first, last) = if check.0 <= compared.0 { (check, compared) } else { (compared, check) };
+    let (from, to) = (first.1 - start, last.0.max(first.1) - start);
+    places(text).into_iter().all(|place| {
+        let name = place.split('.').next().unwrap_or(place);
+        let bound = shadow_binding(body, name, last.0 - start);
+        bound == shadow_binding(body, name, first.0 - start) && !changes(body, place, bound, (from, to))
+    }) && runs_with_assertion_within(m, start, t.close, check.0, &[], true)
+}
+
+/// Whether the test can run code in `body[from..to]` that changes the list at `place` (`s.objects`)
+/// of the local bound at `bound`: it lends the list or what holds it as `&mut`, assigns to it, or calls one of [`RESIZES`].
+fn changes(body: &[u8], place: &str, bound: Option<usize>, (from, to): Span) -> bool {
+    let name = place.split('.').next().unwrap_or(place);
+    let holds = |outer: &str, inner: &str| inner.strip_prefix(outer).is_some_and(|rest| rest.is_empty() || rest.starts_with('.'));
+    words(body, name.as_bytes(), from, to).into_iter().any(|at| {
+        let before = body[..at].trim_ascii_end();
+        let (end, method) = place_end(body, at);
+        let written = norm(&body[at..end]);
+        if before.ends_with(b".") || !(holds(&written, place) || holds(place, &written)) || shadow_binding(body, name, at) != bound {
+            return false;
+        }
+        let lent = before.strip_suffix(b"mut").is_some_and(|b| b.trim_ascii_end().ends_with(b"&"));
+        // `let got = …` in an inner block makes another local.
+        let assigned = is_assignment(body, skip_ws(body, end)) && !before.ends_with(b"let") && !before.ends_with(b"mut");
+        (lent || assigned || method.is_some_and(|method| RESIZES.contains(&method.as_str())))
+            && runs_with_assertion_within(body, 0, body.len(), at, &[], true)
+    })
+}
+
+/// The locals, with the fields read of them (`s.objects`), that `text` (without whitespace) names.
+fn places(text: &str) -> Vec<&str> {
+    let b = text.as_bytes();
+    let mut found = vec![];
+    let mut at = 0;
+    while at < b.len() {
+        let end = at + b[at..].iter().take_while(|&&c| is_ident(c)).count();
+        if end == at {
+            at += 1;
+            continue;
+        }
+        let field = b[..at].ends_with(b".");
+        let end = if field { end } else { place_end(b, at).0 };
+        if !field && !b[at].is_ascii_digit() {
+            found.push(&text[at..end]);
+        }
+        at = end;
+    }
+    found
+}
+
+/// The end of the local and its fields that start at `at`, and the method called on them.
+fn place_end(b: &[u8], at: usize) -> (usize, Option<String>) {
+    let name_end = |from: usize| from + b[from..].iter().take_while(|&&c| is_ident(c)).count();
+    let mut end = name_end(at);
+    loop {
+        let dot = skip_ws(b, end);
+        if b.get(dot) != Some(&b'.') {
+            return (end, None);
+        }
+        let from = skip_ws(b, dot + 1);
+        let to = name_end(from);
+        if to == from {
+            return (end, None);
+        }
+        if b.get(skip_turbofish(b, to)) == Some(&b'(') {
+            return (end, Some(String::from_utf8_lossy(&b[from..to]).into_owned()));
+        }
+        end = to;
+    }
 }
 
 /// The iterator chain of an expression without whitespace that ends in `collect`.
@@ -220,6 +394,70 @@ mod tests {
     }
 
     #[test]
+    fn a_length_counts_when_the_assertion_states_it() {
+        let same = "assert_eq!(got.iter().collect::<HashSet<_>>(), want.iter().collect());";
+        for (check, hits) in [
+            ("assert_eq!(got.len() + 1, 3);", 0),
+            ("assert_eq!(got.len() as u64, 2);", 0),
+            ("assert_eq!((got.len(), kind), (2, 1));", 0),
+            ("assert_eq!(count(), Some(got.len()));", 0),
+            ("assert!(on && got.len() == 2);", 0),
+            ("assert!(on && (got.len() == 2));", 0),
+            ("assert!(on && (ready || got.len() == 2));", 1),
+            ("assert_eq!(got.len() % 2, 0);", 1),
+            ("assert_eq!(got.len() / 2, 1);", 1),
+            ("assert_eq!(got.len().min(2), 2);", 1),
+            ("assert_eq!(got.len() + want.len(), 4);", 1),
+            ("assert!(got.len() % 2 == 0);", 1),
+            ("assert!(on || got.len() == 2);", 1),
+            ("let later = || assert_eq!(got.len(), 2);\ndrop(later);", 1),
+        ] {
+            assert_eq!(in_test(&format!("{same}\n{check}")), hits, "{check}");
+        }
+    }
+
+    #[test]
+    fn a_length_counts_for_the_list_it_was_read_from() {
+        let same = "assert_eq!(s.got.iter().collect::<HashSet<_>>(), [A, B].iter().collect());";
+        for (between, hits) in [
+            ("", 0),
+            ("s.show();", 0),
+            ("s.other.push(3);", 0),
+            ("add(&s.got, &mut s.other);", 0),
+            ("{\n    let mut s = second();\n    s.got.push(3);\n}", 0),
+            ("let later = || s.got.push(3);\ndrop(later);", 0),
+            ("let mut now = || s.got.push(3);\nnow();", 1),
+            ("let s = second();", 1),
+            ("s = second();", 1),
+            ("s.got = second();", 1),
+            ("s.got.push(3);", 1),
+            ("s.got.extend::<Vec<_>>(more);", 1),
+            ("add(&mut s);", 1),
+            ("add(&mut s.got);", 1),
+        ] {
+            let body = format!("let mut s = first();\nassert_eq!(s.got.len(), 2);\n{between}\n{same}");
+            assert_eq!(in_test(&body), hits, "{between}");
+        }
+        assert_eq!(in_test(&format!("let mut s = first();\n{same}\ns.got.push(3);\nassert_eq!(s.got.len(), 3);")), 1, "a later length");
+        assert_eq!(in_test(&format!("let s = first();\n{same}\nfor s in all() {{\n    assert_eq!(s.got.len(), 2);\n}}")), 1, "another list");
+    }
+
+    #[test]
+    fn a_local_that_starts_as_a_set_has_no_repeats() {
+        for (value, hits) in [
+            ("HashSet::from([1, 2])", 0),
+            ("std::collections::BTreeSet::from_iter(read())", 0),
+            ("HashSet::<(u8, u8)>::new()", 0),
+            ("Vec::from([1, 2])", 1),
+            ("read(HashSet::new())", 1),
+            ("HashSet::from([1, 2]).iter().map(kind).to_vec()", 1),
+        ] {
+            let body = format!("let got = {value};\nassert_eq!(got.iter().copied().collect::<BTreeSet<_>>(), [1, 2].into());");
+            assert_eq!(in_test(&body), hits, "{value}");
+        }
+    }
+
+    #[test]
     fn a_map_can_make_different_items_equal() {
         for (chain, hits) in [
             ("map.keys()", 0),
@@ -228,6 +466,9 @@ mod tests {
             ("map.keys().map(|&k| k)", 0),
             ("map.keys().map(|k| k.kind)", 1),
             ("map.keys().chain(more.keys())", 1),
+            ("map.keys().scan((), |_, _| Some(0))", 1),
+            ("map.keys().cycle().take(4)", 1),
+            ("map.keys().rev().take(4)", 0),
             ("rows.iter().enumerate()", 0),
             ("rows.iter().enumerate().map(|(_, row)| row.name)", 1),
         ] {

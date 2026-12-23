@@ -14,9 +14,13 @@
 //!
 //! A test that opens a dialog again through the fixture (`&mut panel.app()` handed to a function, or
 //! `panel.app().run("ui.…")`) is not reported, and neither is one that does anything else with the
-//! app after it opens the dialog, such as closing it.
+//! app after it opens the dialog, such as closing it. The body of a closure counts only when the
+//! test runs the closure.
 
-use super::{File, Hit, Rule, TestFn, calls_at, is_ident, item_at, matching, norm, skip_ws, split_args, statement_start, words};
+use super::{
+    File, Hit, Rule, TestFn, calls_at, inline_module_blocks, is_ident, item_at, matching, norm, runs_with_assertion_within, skip_ws, split_args,
+    statement_end, statement_start, words,
+};
 
 /// The fixture's constructors.
 const FIXTURES: &[&str] = &["new", "showing", "measured", "recording"];
@@ -43,6 +47,7 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
             let note = format!("the dialog opened on line {line} belongs to the window the app had before the panel");
             let mut hit = file.hit(*at, Rule::DialogBeforePanel, &t.name, note);
             hit.gates.push(line);
+            hit.gates.extend(closure_uses(file, t, opened, *at));
             // The function can be what changed.
             hit.gates.extend(file.lines.of(from)..=file.lines.of(to));
             // The arguments can be what changed.
@@ -75,11 +80,14 @@ fn last_opened(file: &File, t: &TestFn, calls: &[(usize, String, bool)], app: &s
     let (at, name, _) = calls.iter().rfind(|(at, name, method)| {
         !method && *at < used && matching(m, skip_ws(m, at + name.len())).is_some_and(|close| used < close && close < to)
     })?;
-    // A call inside a closure or a block may not run.
-    if !arguments(m, at + name.len()).contains(&borrowed) || file.depths[*at] != file.depths[t.open] + 1 {
+    // A call inside a block, or inside a closure that the test does not call before `to`, may not run.
+    if !arguments(m, at + name.len()).contains(&borrowed)
+        || file.depths[*at] != file.depths[t.open] + 1
+        || !runs_with_assertion_within(m, t.open + 1, to, *at, &[], false)
+    {
         return None;
     }
-    let code = if is_open(m, *at, name) { (*at, *at) } else { opens_a_dialog(m, name)? };
+    let code = if is_open(m, *at, name) { (*at, *at) } else { opens_a_dialog(m, *at, name)? };
     Some((*at, code))
 }
 
@@ -88,32 +96,62 @@ fn is_open(m: &[u8], at: usize, name: &str) -> bool {
     name.starts_with("open") && path(m, at).split("::").any(|part| part == "dialogs")
 }
 
-/// The body of the `open…` function `name` of the file, when it runs a menu command or opens a
-/// dialog.
-fn opens_a_dialog(m: &[u8], name: &str) -> Option<(usize, usize)> {
-    if !name.starts_with("open") {
+/// The one function of the file that the call of `name` at `call` can name, as the offsets of its
+/// `fn` and its braces. A name without a path can come from any module of the file. One with `self::`
+/// or `super::` names a function of that inline module, and any other path is not followed.
+pub(super) fn called_fn(m: &[u8], call: usize, name: &str) -> Option<(usize, usize, usize)> {
+    let path = path(m, call);
+    let rest = path.strip_prefix("self::").unwrap_or(&path);
+    let up = rest.matches("super::").count();
+    if rest.len() != up * "super::".len() {
         return None;
     }
-    let mut found = words(m, b"fn", 0, m.len()).into_iter().filter_map(|f| item_at(m, f)).filter(|(n, ..)| *n == name.as_bytes());
-    let (_, _, open, close) = found.next()?;
-    if found.next().is_some() {
-        return None;
-    }
+    let mut module = inline_module_blocks(m, call);
+    module.truncate(module.len().checked_sub(up)?);
+    let mut found = words(m, b"fn", 0, m.len()).into_iter().filter_map(|f| {
+        let (n, _, open, close) = item_at(m, f)?;
+        (n == name.as_bytes() && (path.is_empty() || inline_module_blocks(m, f) == module)).then_some((f, open, close))
+    });
+    found.next().filter(|_| found.next().is_none())
+}
+
+/// The body of the `open…` function `name` of the file that the call at `call` names, when it runs
+/// a menu command or opens a dialog.
+fn opens_a_dialog(m: &[u8], call: usize, name: &str) -> Option<(usize, usize)> {
+    let (_, open, close) = called_fn(m, call, name).filter(|_| name.starts_with("open"))?;
     let opens = |at: usize, n: &str| is_open(m, at, n) || (n == "invoke" && path(m, at).ends_with("menus::"));
-    calls_at(m, open, close).iter().any(|(at, n, method)| !method && opens(*at, n)).then_some((open, close))
+    let runs = |at: usize| runs_with_assertion_within(m, open + 1, close, at, &[], true);
+    calls_at(m, open, close).iter().any(|(at, n, method)| !method && opens(*at, n) && runs(*at)).then_some((open, close))
+}
+
+/// The name that a `let` statement without whitespace binds.
+fn let_name(statement: &str) -> Option<&str> {
+    statement.strip_prefix("letmut").or_else(|| statement.strip_prefix("let"))?.split(['=', ':']).next()
+}
+
+/// The lines before `to` that name the closure whose body holds the call at `at`: one of them runs it.
+fn closure_uses(file: &File, t: &TestFn, at: usize, to: usize) -> Vec<usize> {
+    let m = &file.exec;
+    let statement = norm(&m[statement_start(m, t.open, at)..at]);
+    let name = let_name(&statement).filter(|name| !name.is_empty() && statement.contains('|'));
+    name.map_or_else(Vec::new, |name| words(m, name.as_bytes(), at, to).into_iter().map(|used| file.lines.of(used)).collect())
 }
 
 /// Whether the test, after it makes the fixture at `at`, hands the fixture's app on to be changed or
 /// runs a command of the interface (`ui.…`) on it, or keeps the fixture somewhere the rule cannot
-/// follow.
+/// follow. Code that the test cannot run, such as the body of a closure it drops, does neither.
 fn reopens(file: &File, t: &TestFn, at: usize) -> bool {
     let m = &file.exec;
     let statement = norm(&m[statement_start(m, t.open, at)..at]);
-    let Some(name) = statement.strip_prefix("letmut").or_else(|| statement.strip_prefix("let")).and_then(|s| s.split(['=', ':']).next()) else {
-        return true;
-    };
-    let rest = file.src_norm((at, t.close));
-    name.is_empty() || rest.contains(&format!("&mut{name}.app()")) || rest.contains(&format!("{name}.app().run(\"ui."))
+    let Some(name) = let_name(&statement) else { return true };
+    name.is_empty()
+        || words(m, name.as_bytes(), at, t.close).into_iter().any(|used| {
+            let lent = m[..used].trim_ascii_end().strip_suffix(b"mut").is_some_and(|before| before.trim_ascii_end().ends_with(b"&"));
+            let rest = file.src_norm((used, statement_end(m, used).min(t.close)));
+            let Some(rest) = rest.strip_prefix(name) else { return false };
+            (lent && rest.starts_with(".app()") || rest.starts_with(".app().run(\"ui."))
+                && runs_with_assertion_within(m, t.open + 1, t.close, used, &[], true)
+        })
 }
 
 #[cfg(test)]
@@ -163,6 +201,39 @@ mod tests {
     }
 
     #[test]
+    fn a_closure_opens_a_dialog_only_when_the_test_runs_it() {
+        let panel = "let mut p = Panel::new(app, dialogs);";
+        for (body, hits) in [
+            // Before the panel.
+            (format!("let later = || open_from_menu(&mut app);\ndrop(later);\n{panel}\np.click(\"Add\");"), 0),
+            (format!("let mut now = || open_from_menu(&mut app);\nnow();\n{panel}\np.click(\"Add\");"), 1),
+            // In the panel.
+            (format!("open_from_menu(&mut app);\n{panel}\nlet _ = || open_from_menu(&mut p.app());\np.click(\"Add\");"), 1),
+            (format!("open_from_menu(&mut app);\n{panel}\nlet later = || open_from_menu(&mut p.app());\ndrop(later);\np.click(\"Add\");"), 1),
+            (format!("open_from_menu(&mut app);\n{panel}\nlet later = || p.app().run(\"ui.dialog\", &q);\ndrop(later);\np.click(\"Add\");"), 1),
+            (format!("open_from_menu(&mut app);\n{panel}\nlet mut now = || open_from_menu(&mut p.app());\nnow();\np.click(\"Add\");"), 0),
+            (format!("open_from_menu(&mut app);\n{panel}\nrepeat(2, || open_from_menu(&mut p.app()));\np.click(\"Add\");"), 0),
+        ] {
+            assert_eq!(in_test(&body), hits, "{body}");
+        }
+        let test = "#[test]\nfn t() {\nlet mut app = app();\nopen_later(&mut app);\nlet mut p = Panel::new(app, dialogs);\np.click(\"Add\");\n}\n";
+        for (body, count) in [("crate::menus::invoke(app, &id, p);", 1), ("let later = || crate::menus::invoke(app, &id, p);\ndrop(later);", 0)] {
+            assert_eq!(hits(&format!("fn open_later(app: &mut App) {{\n{body}\n}}\n{test}")).len(), count, "{body}");
+        }
+    }
+
+    #[test]
+    fn a_path_to_another_file_is_not_followed() {
+        for (path, hits) in [("self::", 1), ("super::", 0), ("other::", 0)] {
+            assert_eq!(
+                in_test(&format!("{path}open_from_menu(&mut app);\nlet mut p = Panel::new(app, dialogs);\np.click(\"Add\");")),
+                hits,
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
     fn a_change_of_either_line_reports_it_and_a_reason_allows_it() {
         let src = format!(
             "{HELPER}#[test]\nfn t() {{\n    let mut app = app();\n    open_from_menu(&mut app);\n    let n = 1;\n    \
@@ -173,6 +244,10 @@ mod tests {
         assert!(touches(&found[0], Some(&[8].into())), "the line that opens it");
         assert!(touches(&found[0], Some(&[3].into())), "the menu command in the helper");
         assert!(!touches(&found[0], Some(&[9].into())), "a line between");
+        let run = hits(&src.replace("    open_from_menu(&mut app);", "    let mut now = || open_from_menu(&mut app);\n    now();"));
+        assert_eq!(run.len(), 1);
+        assert!(touches(&run[0], Some(&[9].into())), "the line that runs the closure");
+        assert!(!touches(&run[0], Some(&[10].into())), "a line after it");
         let failed = finish(&found, 0, 1, "main").unwrap_err();
         assert!(failed.contains("dialog-before-panel") && failed.contains("&mut panel.app()"), "{failed}");
         let allowed = src.replace("    let mut p", "    // test-lint: allow dialog-before-panel it draws in any window\n    let mut p");

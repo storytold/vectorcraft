@@ -16,7 +16,8 @@
 //! that `early-return` reports.
 
 use super::{
-    File, Hit, Rule, bare_return_end, calls_at, is_assert_macro, item_at, macro_calls, matching, nested, skip_guard, skip_ws, split_args, words,
+    File, Hit, Rule, bare_return_end, calls_at, is_assert_macro, macro_calls, matching, nested, panel_dialog::called_fn, skip_guard, skip_ws,
+    split_args, words,
 };
 
 type Span = (usize, usize);
@@ -89,13 +90,9 @@ fn looks_up(m: &[u8], (from, to): Span) -> bool {
 /// The one function of the file that the condition `m[from..to]` calls and that looks a font up
 /// without a message, from its `fn` to its closing brace.
 fn silent_lookup(m: &[u8], (from, to): Span) -> Option<Span> {
-    calls_at(m, from, to).into_iter().filter(|(at, _, method)| !method && !m[..*at].trim_ascii_end().ends_with(b"::")).find_map(|(_, name, _)| {
-        let mut found = words(m, b"fn", 0, m.len()).into_iter().filter_map(|f| {
-            let (n, _, open, close) = item_at(m, f)?;
-            (n == name.as_bytes()).then_some((f, open, close))
-        });
-        let (f, open, close) = found.next()?;
-        (found.next().is_none() && looks_up(m, (open, close)) && !says_why(m, (open, close))).then_some((f, close))
+    calls_at(m, from, to).into_iter().filter(|(.., method)| !method).find_map(|(at, name, _)| {
+        let (f, open, close) = called_fn(m, at, &name)?;
+        (looks_up(m, (open, close)) && !says_why(m, (open, close))).then_some((f, close))
     })
 }
 
@@ -158,6 +155,14 @@ mod tests {
         assert!(hits(&told).is_empty(), "the function prints");
         assert!(hits(test).is_empty(), "a function of another file");
         assert!(hits(&format!("mod a {{\n{HELPER}}}\n{src}")).is_empty(), "two functions of one name");
+        let with_path = |path: &str| src.replace("= installed", &format!("= {path}installed"));
+        assert_eq!(hits(&with_path("self::")).len(), 1);
+        assert!(hits(&with_path("super::")).is_empty(), "the module above is another file");
+        assert!(hits(&with_path("fonts::")).is_empty(), "another module");
+        let inline = |path: &str| format!("{HELPER}mod tests {{\n{}}}\n", test.replace("= installed", &format!("= {path}installed")));
+        assert_eq!(hits(&inline("super::")).len(), 1, "the module above is in the file");
+        assert!(hits(&inline("self::")).is_empty(), "the test's own module gets it from elsewhere");
+        assert!(hits(&inline("super::super::")).is_empty(), "two modules above is another file");
     }
 
     #[test]
