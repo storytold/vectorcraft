@@ -22,7 +22,7 @@ use super::{
 };
 
 #[cfg(test)]
-pub(crate) use paint::{CONTROL_BOXES_MEASURED, SHAPES_CUT, SLICES_MADE, STROKES_OUTLINED, anchors_moved, offset_between};
+pub(crate) use paint::{CONTROL_BOXES_MEASURED, SHAPES_CUT, SLICES_MADE, STROKES_OUTLINED, UNCACHED_DRAW_STROKES, anchors_moved, offset_between};
 
 mod images;
 pub(crate) use images::image_tint;
@@ -178,6 +178,10 @@ impl Renderer {
             twice_drawn: 0,
             knockout_passes: 0,
             clip_paints: FrameCache::new(lru::CLIP_BUDGET, 256),
+            shared_masks: Default::default(),
+            masks_drawn: 0,
+            mask_art_depth: 0,
+            masks_retried: 0,
             stroke_slices: PtrMap::default(),
             moved_slices: PtrMap::default(),
             adjusts: HashMap::new(),
@@ -202,6 +206,7 @@ impl Renderer {
             stack_work: 0,
             stack_budget: u64::MAX,
             stack_spent: 0,
+            made_stacks_only: false,
             #[cfg(test)]
             stack_member_keys: 0,
             #[cfg(test)]
@@ -412,7 +417,7 @@ impl Renderer {
             let before = self.stats;
             let work_fallbacks = crate::fx::band_work_fallbacks();
             let band_fallbacks = crate::rasterize_band_fallbacks();
-            let decode_failures = crate::paint::decode_failures();
+            let decode_failures = crate::paint::DecodeMark::now();
             let budgets = (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget, self.stack_work);
             self.ink_pan_reuse = (opts.image_mips && !opts.precise && !opts.skip_templates && !frame.exact_pans).then(PtrMap::default);
             let mut cmy: Vec<u8> = self.draw_frame(&Frame { ink: Ink::Cmy, plates: planes, ..frame }, w, h);
@@ -431,7 +436,7 @@ impl Renderer {
                 self.stats = before;
                 crate::fx::restore_band_work_fallbacks(work_fallbacks);
                 crate::fx::restore_rasterize_band_fallbacks(band_fallbacks);
-                crate::paint::restore_decode_failures(decode_failures);
+                decode_failures.restore();
                 (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget, self.stack_work) = budgets;
                 (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.band_pixels) = initial_band_work.clone();
                 self.ink_retry = true;
@@ -481,7 +486,8 @@ impl Renderer {
             self.draw_frame(&frame, w, h)
         };
         let bytes = pixels.bytes_mut();
-        if display && !bytes.is_empty() {
+        // The visibility passes draw with new renderers, which make every stack in the frame.
+        if display && !bytes.is_empty() && !self.leaves_stacks_out() {
             let reference = editor_marks.get().then(|| {
                 // Blend-neutral editor marks measure ink coverage. The display pixels
                 // retain the original paint, alpha, and stacking order.
@@ -572,6 +578,19 @@ impl Renderer {
         self.stack_spent = spent;
     }
 
+    /// Whether the frames drawn from now on use only the stacks' pixels made already. The images of
+    /// any other stack are left out, not decoded for it, and counted in
+    /// [`FrameStats::stacks_deferred`], and nothing is spent of the budget: such a frame is only
+    /// for use when that count is 0.
+    pub fn set_made_stacks_only(&mut self, only: bool) {
+        self.made_stacks_only = only;
+    }
+
+    /// Whether this frame draws only the stacks made and has left an image of another out.
+    pub(crate) fn leaves_stacks_out(&self) -> bool {
+        self.made_stacks_only && self.stats.stacks_deferred > 0
+    }
+
     /// What the last frame used of its budget ([`Self::set_stack_budget`]), with what was used
     /// before it ([`Self::set_stack_spent`]).
     pub fn stack_work(&self) -> u64 {
@@ -602,6 +621,9 @@ impl Renderer {
         }
         self.twice_drawn = 0;
         self.knockout_passes = 0;
+        self.shared_masks = Default::default();
+        self.mask_art_depth = 0;
+        self.masks_retried = 0;
         self.placed_frame = None;
         self.stack_work = self.stack_spent;
         // Swept here because the renderer of pattern tiles starts frames that `end_frame` never ends.

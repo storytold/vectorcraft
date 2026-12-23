@@ -66,37 +66,8 @@ impl LivePreview {
     /// a dialog preview ([`vectorcraft_engine::Interaction::over_dialog_preview`]), the dialog waits until typing ends.
     /// A refusal's text is written for the user, without the command's id.
     pub(crate) fn run(&mut self, app: &mut VectorcraftApp, on: bool, label: &str, cmd: &str, params: &Value) -> Option<Result<Value, String>> {
-        self.forget_if_gone(app);
-        if !on {
-            if self.previewed.take().is_some() {
-                let _ = app.session.cancel_interaction();
-            }
-            self.owner = None;
+        if !self.due(app, on, cmd, params) {
             return None;
-        }
-        if app.session.dialog_preview_suspended() {
-            return None;
-        }
-        // A command from outside the dialog took a shown preview off its interaction: it runs again.
-        let taken_off = app.session.active().and_then(|state| state.interaction.as_ref()).is_some_and(|it| {
-            (self.shown && it.preview.is_none())
-                || self.baseline_revision != it.revision
-                || self.owner.as_ref().is_some_and(|owner| owner.selection.as_ptr() != Arc::as_ptr(&it.selection))
-        });
-        let same = self.previewed.as_ref().is_some_and(|(c, p)| c == cmd && p == params);
-        if same && !taken_off {
-            return None;
-        }
-        // Another dialog's, a panel's or a tool's edit in progress gets no preview of this one. Typing
-        // in progress when the dialog opened is kept first.
-        if self.owner.is_none() && app.session.in_interaction() {
-            if let Err(e) = app.keep_typing() {
-                app.status(e);
-                return None;
-            }
-            if app.session.in_interaction() {
-                return None;
-            }
         }
         // A failure to begin (typing that can't be kept) shows, and nothing previews on the interaction still in
         // progress.
@@ -130,6 +101,54 @@ impl LivePreview {
             })
         });
         Some(answer)
+    }
+
+    /// Whether [`LivePreview::run`] with the same arguments would run the command now, after the steps it takes before
+    /// that: turning `on` off ends this preview's interaction, and typing in progress is kept as its own step.
+    pub(crate) fn due(&mut self, app: &mut VectorcraftApp, on: bool, cmd: &str, params: &Value) -> bool {
+        self.forget_if_gone(app);
+        if !on {
+            if self.previewed.take().is_some() {
+                let _ = app.session.cancel_interaction();
+            }
+            self.owner = None;
+            return false;
+        }
+        if app.session.dialog_preview_suspended() {
+            return false;
+        }
+        // A command from outside the dialog took a shown preview off its interaction: it runs again.
+        let taken_off = app.session.active().and_then(|state| state.interaction.as_ref()).is_some_and(|it| {
+            (self.shown && it.preview.is_none())
+                || self.baseline_revision != it.revision
+                || self.owner.as_ref().is_some_and(|owner| owner.selection.as_ptr() != Arc::as_ptr(&it.selection))
+        });
+        if self.ran_last(cmd, params) && !taken_off {
+            return false;
+        }
+        // Another dialog's, a panel's or a tool's edit in progress gets no preview of this one. Typing
+        // in progress when the dialog opened is kept first.
+        if self.owner.is_none() && app.session.in_interaction() {
+            if let Err(e) = app.keep_typing() {
+                app.status(e);
+                return false;
+            }
+            if app.session.in_interaction() {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Did this preview last run `cmd` with `params`?
+    fn ran_last(&self, cmd: &str, params: &Value) -> bool {
+        self.previewed.as_ref().is_some_and(|(c, p)| c == cmd && p == params)
+    }
+
+    /// After [`LivePreview::due`] found nothing to run: whether that is because `cmd` refused `params` the last time it
+    /// ran, on the same art.
+    pub(crate) fn refused(&self, app: &VectorcraftApp, cmd: &str, params: &Value) -> bool {
+        !self.shown && self.ran_last(cmd, params) && !app.session.dialog_preview_suspended()
     }
 
     /// OK: keeps the previewed `cmd` as one undo step, or, when its preview is not running, keeps typing in progress

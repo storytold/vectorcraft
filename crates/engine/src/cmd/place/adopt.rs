@@ -470,6 +470,20 @@ fn matching_name<T>(
     aliases.into_iter().find_map(|(_, definition)| same(definition).then(|| name(definition).to_string()))
 }
 
+/// Share the images that an earlier placement brought into `dst` under a free name (`photo 2`)
+/// instead of copying them again. The art that uses them can then match its earlier copy too.
+fn reuse_image_copies(dst: &Document, src: &Document, used: &[String], images: &mut Renames) {
+    for (key, entry) in images.iter_mut().filter(|(_, (_, copy))| *copy) {
+        let (Some(blob), Some(other)) = (src.images.get(key), dst.images.get_key_value(key)) else { continue };
+        let start = format!("{key} ");
+        let numbered = dst.images.range(start.clone()..).take_while(|(name, _)| name.starts_with(&start));
+        let held: Vec<_> = std::iter::once(other).chain(numbered).collect();
+        if let Some(name) = matching_name(key, key, &held, used, |(name, _)| name.as_str(), |(_, held)| *held == blob) {
+            *entry = (Some(name), false);
+        }
+    }
+}
+
 /// Compare final incoming content, not the original references or destination's resource name.
 fn reusable_name(
     key: &ResourceKey,
@@ -612,18 +626,12 @@ fn reuse_remapped_resources(
     }
 }
 
-/// Remap only incoming users before resource equality decides whether to share or copy.
+/// Remap only incoming resources before resource equality decides whether to share or copy. The
+/// placed nodes keep their families until nothing can fail anymore.
 /// Report actual family renaming for the final copied-resource reuse phase.
-fn remap_composite_families(src: &Document, nodes: &mut [Node], used: &Used, brushes: &mut [Brush], plan: &CompositeImport) -> (Document, bool) {
+fn remap_composite_families(src: &Document, used: &Used, brushes: &mut [Brush], plan: &CompositeImport) -> (Document, bool) {
     let mut staged = src.clone();
     let mut aliased = false;
-    for node in nodes.iter_mut() {
-        each_mut(node, &mut |node| {
-            node_families(node, &mut |family| {
-                aliased |= plan.rename(family);
-            });
-        });
-    }
     let symbols = staged.symbols.iter_mut().filter(|symbol| used.symbols.contains(&symbol.name)).map(|symbol| &mut symbol.art);
     let designs = staged.graph_designs.iter_mut().filter(|design| used.graph_designs.contains(&design.name)).map(|design| &mut design.art);
     for art in symbols.chain(designs) {
@@ -720,6 +728,11 @@ fn collect_resources(src: &Document, nodes: &mut [Node], composites: bool, desig
         }
     }
     (used, src_brushes, families, dimension_families)
+}
+
+/// The names of the symbols of `src` that `nodes` use, directly or through other resources.
+pub(super) fn used_symbols(src: &Document, nodes: &mut [Node]) -> BTreeSet<String> {
+    collect_resources(src, nodes, false, true).0.symbols.into_iter().collect()
 }
 
 struct RasterInks<'a> {
@@ -1079,15 +1092,10 @@ pub(crate) fn copy_added(dst: &mut Document, src: &Document, n: &mut Node) {
 pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd: &str) -> Result<()> {
     let composites = !src.composite_fonts.is_empty() || !dst.composite_fonts.is_empty();
     let (used, mut src_brushes, families, dimension_families) = collect_resources(src, nodes, composites, true);
-    // The source's type was measured without its composite fonts that fail their checks or are
-    // named like an installed font (the font database does not lend them), so they don't come in.
-    let db = vectorcraft_text::FontDb::global();
-    let fonts = src
-        .composite_fonts
-        .iter()
-        .filter(|font| families.contains(&font.name.to_lowercase()) && font.check().is_ok() && !db.has_installed_family(&font.name))
-        .cloned()
-        .collect::<Vec<_>>();
+    // The source's type was measured without its composite fonts that fail their checks (the font
+    // database does not lend them), so they don't come in.
+    let fonts =
+        src.composite_fonts.iter().filter(|font| families.contains(&font.name.to_lowercase()) && font.check().is_ok()).cloned().collect::<Vec<_>>();
     // A family the source does not define as a composite font, which the destination defines as
     // one, would draw in the destination's composite font after placement.
     let undefined_clash =
@@ -1096,13 +1104,14 @@ pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd:
     let plan = if fonts.is_empty() && !undefined_clash { None } else { Some(plan_import(fonts, families, dimension_families, dst, cmd)?) };
     let RasterInks { aliases, images: renamed_images } = placed_raster_inks(dst, src, &used, cmd)?;
     let mut images = names(&used.images, |key| src.images.get(key), |key| dst.images.get(key), |a, b| a == b, |key| dst.images.contains_key(key));
+    reuse_image_copies(dst, src, &used.images, &mut images);
     images.retain(|key, _| used.original_images.contains(key) || !renamed_images.contains_key(key.as_str()));
     let rasters = map_renamed_raster_keys(dst, src, &renamed_images, &images, cmd)?;
 
     let staged;
     let mut aliased = false;
     let src = if let Some(plan) = &plan {
-        (staged, aliased) = remap_composite_families(src, nodes, &used, &mut src_brushes, plan);
+        (staged, aliased) = remap_composite_families(src, &used, &mut src_brushes, plan);
         &staged
     } else {
         src
@@ -1214,7 +1223,7 @@ pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd:
         }
     }
 
-    if aliased || !rasters.is_empty() || symbols.values().chain(designs.values()).any(|(_, copy)| *copy) {
+    if aliased || !rasters.is_empty() || [&symbols, &patterns, &brushes, &designs].into_iter().flat_map(|map| map.values()).any(|(_, copy)| *copy) {
         reuse_remapped_resources(
             dst,
             src,
@@ -1230,7 +1239,15 @@ pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd:
         return Err(super::super::bad(cmd, format!("a document keeps at most {} graph designs", GraphDesign::MAX)));
     }
 
+    // Nothing below fails.
     if let Some(plan) = plan {
+        for n in nodes.iter_mut() {
+            each_mut(n, &mut |n| {
+                node_families(n, &mut |family| {
+                    plan.rename(family);
+                });
+            });
+        }
         dst.composite_fonts = plan.combined.into();
     }
     let mut rename = |r: Ref| rename_ref(r, [&images, &symbols, &patterns, &brushes, &swatches, &rasters, &designs]);
@@ -1929,6 +1946,61 @@ mod reference_tests {
         }
     }
 
+    /// A graph design, a symbol, a pattern or a brush whose art shows an image, and an image on its
+    /// own, come in under free names once when the document has others of those names. Placing the
+    /// file again uses them, and an image with other pixels gets a name of its own.
+    #[test]
+    fn placing_again_shares_the_images_that_came_in_under_free_names() {
+        let picture = |id: u64| {
+            let image = vectorcraft_doc::ImageObject {
+                key: "photo".into(),
+                width: 1,
+                height: 1,
+                xf: craft_geom::Affine::IDENTITY,
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            };
+            Node::new(NodeId(id), NodeKind::Image(Box::new(image)))
+        };
+        let photo = |byte: u8| ImageBlob::new("image/png", vec![byte]);
+        let with_photo = |byte: u8| {
+            let mut d = Document::new(10.0, 10.0);
+            d.images.insert("photo".into(), photo(byte));
+            d.symbols.push(Symbol { dynamic: false, name: "Leaf".into(), art: Arc::new(picture(900)) });
+            d.patterns.push(PatternDef::new("Tile", vec![Arc::new(picture(901))]));
+            let kind = BrushKind::Scatter(vectorcraft_brush::Scatter { art: picture(902), ..Default::default() });
+            vectorcraft_brush::store(&mut d, &[Brush { name: "Nib".into(), kind }]);
+            d.graph_designs.push(design("Coin", picture(903)));
+            d
+        };
+        let leaf = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "Leaf".into(), xf: craft_geom::Affine::IDENTITY });
+        let mut tiled = square(3, Color::BLACK);
+        tiled.appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Tile"));
+        let mut brushed = square(4, Color::BLACK);
+        brushed.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0).into();
+        brushed.appearance.stroke_mut().unwrap().brush = Some("Nib".into());
+        let counts = |d: &Document| {
+            let brushes = vectorcraft_brush::library(d).len();
+            [d.images.len(), d.graph_designs.len(), d.symbols.len(), d.patterns.len(), brushes]
+        };
+        // Each kind of art is placed on its own, so that no other one makes it share its copy.
+        let coin = graph("Coin", "Coin");
+        for (kind, node) in [("design", coin), ("symbol", leaf), ("pattern", tiled), ("brush", brushed), ("image", picture(5))] {
+            let mut target = with_photo(2);
+            let mut placed = vec![];
+            for _ in 0..2 {
+                let mut art = node.clone();
+                adopt(&mut target, &with_photo(1), std::slice::from_mut(&mut art), "file.place").unwrap();
+                placed.push((art, counts(&target)));
+            }
+            assert_eq!(placed[0], placed[1], "{kind}: placing again adds nothing");
+            assert_eq!(target.images.get("photo 2"), Some(&photo(1)), "{kind}");
+            adopt(&mut target, &with_photo(3), &mut [node], "file.place").unwrap();
+            assert_eq!((target.images.len(), target.images.get("photo 3")), (3, Some(&photo(3))), "{kind}: other pixels stay apart");
+        }
+    }
+
     /// A graph lets go of a design its file lacks when the document has one of that name, and
     /// keeps the name otherwise.
     #[test]
@@ -1983,6 +2055,31 @@ mod reference_tests {
         assert_ne!(first.0[0], first.0[1]);
         assert_eq!(first.1, 4);
         assert_eq!(place(), first);
+    }
+
+    /// Type in a font that the document defines as a composite font of its own gets a family of its
+    /// own when placing works, and stays as it was when the document's designs would pass the limit.
+    #[test]
+    fn a_refused_placement_keeps_the_fonts_of_the_placed_type() {
+        let mut source = Document::new(10.0, 10.0);
+        source.graph_designs.push(design("Coin", square(900, Color::WHITE)));
+        let mut text = TextObject::point(Point::ZERO, "Label", Default::default());
+        text.runs[0].style.font_family = "Adopt Mix".into();
+        let placed = [graph("Coin", "Coin"), Node::new(NodeId(3), NodeKind::Text(Box::new(text)))];
+
+        let mut target = Document::new(10.0, 10.0);
+        target.composite_fonts.push(CompositeFont::new("Adopt Mix", "Adopt Mix Part", "Regular"));
+        let art = Arc::new(square(900, Color::BLACK));
+        target.graph_designs = (1..GraphDesign::MAX).map(|i| GraphDesign { name: format!("Design {i}"), art: art.clone() }).collect();
+        let mut nodes = placed.clone();
+        adopt(&mut target.clone(), &source, &mut nodes, "file.place").unwrap();
+        let NodeKind::Text(text) = &nodes[1].kind else { panic!("type") };
+        assert_eq!(text.runs[0].style.font_family, "Adopt Mix 2");
+
+        target.graph_designs.push(GraphDesign { name: "Last".into(), art });
+        let mut nodes = placed.clone();
+        assert!(adopt(&mut target, &source, &mut nodes, "file.place").is_err());
+        assert_eq!(nodes, placed, "the refused art keeps its font family");
     }
 
     /// Placing fails and leaves the document as it was when its designs would pass the limit.

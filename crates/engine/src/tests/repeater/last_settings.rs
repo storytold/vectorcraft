@@ -19,7 +19,8 @@ fn release_then_make_keeps_the_settings_only_with_the_preference_on() {
         let (boundary, square) = shapes(&mut s);
         s.execute("object.repeater.make", &json!({})).unwrap();
         assert_eq!(info(&mut s)["spaceX"], json!(2.5), "no Repeater to start from yet, preference {on}");
-        s.execute("object.repeater.options", &json!({"spaceX": 7, "angle": 30, "shiftX": 50, "flipRowsVertical": true})).unwrap();
+        let changed = json!({"spaceX": 7, "angle": 30, "copyRotation": 15, "shiftX": 50, "flipRowsVertical": true});
+        s.execute("object.repeater.options", &changed).unwrap();
         s.execute("object.repeat.release", &json!({})).unwrap();
         select(&mut s, &[boundary, square]);
         s.execute("object.repeater.make", &json!({"content": 80})).unwrap();
@@ -27,6 +28,7 @@ fn release_then_make_keeps_the_settings_only_with_the_preference_on() {
         let carried = (i["spaceX"].clone(), i["angle"].clone(), i["shiftX"].clone(), i["flipRowsVertical"].clone());
         let expected = if on { (json!(7.0), json!(30.0), json!(50.0), json!(true)) } else { (json!(2.5), json!(0.0), json!(0.0), json!(false)) };
         assert_eq!(carried, expected, "preference {on}");
+        assert_eq!(i["copyRotation"], json!(if on { 15.0 } else { 0.0 }), "Copy Rotation carries over too, preference {on}");
         assert_eq!(i["content"], json!(80.0), "the make's own option applies over them, preference {on}");
     }
 }
@@ -545,6 +547,32 @@ fn a_make_with_a_new_matching_template_keeps_template_geometry() {
     s.execute("object.repeater.make", &json!({"ids": [boundary.0, source.0], "geometry": "template", "templateId": template.0})).unwrap();
     s.execute("object.repeater.make", &json!({"ids": [new_boundary.0, new_source.0], "templateId": new_template.0})).unwrap();
     assert_eq!(info(&mut s)["geometry"], json!("template"));
+}
+
+/// The make measures its shapes along the axes of the angle the call gives. A level line has a
+/// height only along turned axes, so it matches the template's area there and not at angle 0.
+#[test]
+fn a_make_measures_template_sources_at_the_angle_it_uses() {
+    for (last, given, geometry) in [(0, 45, "template"), (45, 0, "grid")] {
+        let mut s = session();
+        last_settings(&mut s, true);
+        let (boundary, source) = shapes(&mut s);
+        let area = rect(&mut s, 150.0, 0.0, 20.0, 20.0);
+        let new_boundary = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+        let line = id_of(&s.execute("shape.line", &json!({"x1": 10, "y1": 20, "x2": 30, "y2": 20})).unwrap());
+        s.edit("Name template fixtures", |doc, _| {
+            for id in [source, area, line] {
+                doc.node_mut(id).unwrap().name = Some("Tile".into());
+            }
+            Ok(())
+        })
+        .unwrap();
+        let template = id_of(&s.execute("object.group", &json!({"ids": [area.0]})).unwrap());
+        let params = json!({"ids": [boundary.0, source.0], "geometry": "template", "templateId": template.0, "angle": last});
+        s.execute("object.repeater.make", &params).unwrap();
+        s.execute("object.repeater.make", &json!({"ids": [new_boundary.0, line.0], "angle": given})).unwrap();
+        assert_eq!(info(&mut s)["geometry"], json!(geometry), "from angle {last} to {given}");
+    }
 }
 
 /// A preview counts once it is committed. A canceled one leaves the Repeater new ones start from

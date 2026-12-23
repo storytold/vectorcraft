@@ -139,6 +139,12 @@ pub fn has_pathfinder(n: &Node) -> bool {
             && n.appearance.effects.iter().any(|e| e.visible && is_pathfinder(&e.id)))
 }
 
+/// Does a Pathfinder operation replace the members of `n`: is it a compound shape, or a group or layer
+/// with a visible Pathfinder effect other than Trap, which only adds traps over its members?
+pub(crate) fn cuts_members(n: &Node) -> bool {
+    n.is_compound_shape() || (has_pathfinder(n) && n.appearance.effects.iter().any(|e| e.visible && op_of(&e.id).is_some()))
+}
+
 /// Converts objects that aren't paths (e.g. text) to outline art, if possible. The paths and
 /// compound paths in that art, at every depth of its groups, take part in the Pathfinder operation
 /// with the object's opacity and blend mode.
