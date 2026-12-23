@@ -309,21 +309,42 @@ fn member_outline(n: &Node, budget: &mut OverlapBudget, out: &mut PathData, ends
 /// when it clips to that ([`Node::clips_by_overlap`]), and the bounds of other art. Empty when `n`
 /// has none. In a layer with more overlaps than [`resolve_wrap`] measures, a clip group can wrap by a
 /// simpler box than the overlap given here. A group that is itself a clipping path is outlined by
-/// [`clipping_wrap_outline`].
+/// [`clipping_wrap_members`].
 pub fn wrap_outline(n: &Node) -> PathData {
     let mut pd = PathData::default();
     outline(n, &mut OverlapBudget::new(), &mut pd);
     pd
 }
 
-/// [`wrap_outline`] for `clip` as the clipping path of a clip group or clipped layer: the area where
-/// its members overlap when it is a plain group that clips to that ([`Node::clips_by_overlap`]). As
-/// with [`wrap_outline`], it can wrap by a simpler box in a layer with more overlaps than
-/// [`resolve_wrap`] measures.
-pub fn clipping_wrap_outline(clip: &Arc<Node>) -> PathData {
+/// The members of the wrap shape [`resolve_wrap`] makes of wrap object `n`, bottom first, in document
+/// coordinates: for a group, the outline of each object in it that has one ([`wrap_outline`]), at any
+/// depth, and for a clip group those of the objects in its clipping path that clip, or one member of
+/// the area where they overlap when it clips to that. Type keeps out of what any member covers, and a
+/// member's own holes stay open. Other objects make one member. The members of a group that is itself
+/// a clipping path are given by [`clipping_wrap_members`].
+pub fn wrap_members(n: &Node) -> Vec<PathData> {
+    let mut path = PathData::default();
+    let mut ends = vec![];
+    member_outline(n, &mut OverlapBudget::new(), &mut path, &mut ends);
+    let mut subpaths = path.subpaths.into_iter();
+    let mut start = 0;
+    ends.into_iter()
+        .map(|end| {
+            let member = subpaths.by_ref().take(end - start).collect();
+            start = end;
+            PathData::new(member)
+        })
+        .collect()
+}
+
+/// [`wrap_members`] for `clip` as the clipping path of a clip group or clipped layer: one member, the
+/// area where its members overlap, when it is a plain group that clips to that
+/// ([`Node::clips_by_overlap`]). As with [`wrap_outline`], it can wrap by a simpler box in a layer
+/// with more overlaps than [`resolve_wrap`] measures.
+pub fn clipping_wrap_members(clip: &Arc<Node>) -> Vec<PathData> {
     match overlapping(std::slice::from_ref(clip)) {
-        Some(clip) => OverlapBudget::new().area(clip).as_ref().clone(),
-        None => wrap_outline(clip),
+        Some(clip) => vec![OverlapBudget::new().area(clip).as_ref().clone()],
+        None => wrap_members(clip),
     }
 }
 
