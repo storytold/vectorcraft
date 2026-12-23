@@ -2073,8 +2073,10 @@ pub fn clipping_text_runs(n: &Node) -> Option<Node> {
 /// The outlines clipping type `n` clips by, projected, laid out with the room its inline symbols
 /// take in `inline_bounds`, before its own geometry effects, which the caller keeps on the result.
 /// Type with geometry effects gives a group with one unpainted path per run, as its painted
-/// outlines are grouped, so the effects reshape the region and the paint alike. Other type gives
-/// one path of its glyphs. `reserve` is charged for the outlines before they are made.
+/// outlines are grouped, so the effects reshape the region and the paint alike. When one of them is
+/// Outline Stroke, the paths have the type's strokes as hidden strokes, whose widths it takes, as in
+/// [`clipping_text_runs`]. Other type gives one path of its glyphs. `reserve` is charged for the
+/// outlines before they are made.
 pub fn clipping_type_art<E>(n: &Node, inline_bounds: &InlineBounds, reserve: impl Fn(usize) -> Result<(), E>) -> Result<Option<Node>, E> {
     let NodeKind::Text(t) = &n.kind else { return Ok(None) };
     if !crate::has_geometry(&n.appearance.effects) {
@@ -2082,10 +2084,17 @@ pub fn clipping_type_art<E>(n: &Node, inline_bounds: &InlineBounds, reserve: imp
         return Ok(crate::clip::outline_clip_glyphs(n, Some(inline_bounds)));
     }
     let mut unpainted = Node { kind: NodeKind::Text(Box::new(inline_bounds.resolve(t).into_owned())), ..n.clone() };
-    clear_clipping_text_paint(&mut unpainted);
+    // Strokes on type placed unevenly become outlines of their own, which are no part of the region.
+    let strokes = is_similarity(t.xf) && outlines_stroke(&n.appearance.effects);
+    if !strokes {
+        clear_clipping_text_paint(&mut unpainted);
+    }
     let NodeKind::Text(t) = &unpainted.kind else { return Ok(None) };
     let art = outline_text_art(None, &unpainted, t, (false, false), &InstanceRowEffects::default(), reserve, |_, _| Ok(None))?;
     Ok(art.map(|mut art| {
+        if strokes {
+            for_each_leaf(&mut art, &mut hide_strokes);
+        }
         if let Some(h) = n.projection() {
             project_leaves(&mut art, &h, None);
         }
@@ -2162,16 +2171,32 @@ fn separate_type_clip_with<E>(
     separate_clip_with(n, charge, visit)
 }
 
-/// `fill`, the fills of clipping path `clip`, with the path's stroke as a hidden stroke when an
-/// Outline Stroke effect on them takes its settings from that stroke ([`GeomContext::stroke`]).
+/// Is a visible Outline Stroke effect among `effects`?
+fn outlines_stroke(effects: &[Effect]) -> bool {
+    effects.iter().any(|e| e.visible && e.id == "path.outlineStroke")
+}
+
+/// `stroke` as a hidden stroke without effects, which paints nothing and gives an Outline Stroke
+/// effect its settings ([`GeomContext::stroke`]).
+fn hidden_stroke(stroke: &vectorcraft_doc::StrokeLayer) -> AppearanceItem {
+    AppearanceItem::Stroke(vectorcraft_doc::StrokeLayer { visible: false, effects: vec![], ..stroke.clone() })
+}
+
+/// Leave path `n` only its stroke, as a [`hidden_stroke`].
+fn hide_strokes(n: &mut Node) {
+    let stroke = n.appearance.stroke().map(hidden_stroke);
+    n.appearance.items = stroke.into_iter().collect();
+    n.appearance.contents_index = None;
+}
+
+/// `fill`, the fills of clipping path `clip`, with the path's stroke as a [`hidden_stroke`] when an
+/// Outline Stroke effect on them takes its settings from that stroke.
 fn with_outlined_stroke(clip: &Node, mut fill: Node) -> Node {
-    let outlines = |effects: &[Effect]| effects.iter().any(|e| e.visible && e.id == "path.outlineStroke");
     if matches!(fill.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
-        && (outlines(&fill.appearance.effects) || fill.appearance.items.iter().any(|i| outlines(i.effects())))
+        && (outlines_stroke(&fill.appearance.effects) || fill.appearance.items.iter().any(|i| outlines_stroke(i.effects())))
         && let Some(stroke) = clip.appearance.stroke()
     {
-        let stroke = vectorcraft_doc::StrokeLayer { visible: false, effects: vec![], ..stroke.clone() };
-        fill.appearance.items.push(AppearanceItem::Stroke(stroke));
+        fill.appearance.items.push(hidden_stroke(stroke));
     }
     fill
 }
@@ -3037,7 +3062,12 @@ fn project_placed_mask(art: &mut Node, h: &craft_geom::Homography, reserve: Opti
 /// `art`, the art of an opacity mask, with type and live objects in it outlined and evaluated
 /// ([`outlined_members`]), and as art that keeps its look ([`as_art`]) when it is type itself.
 /// With `reserve`, live art is charged while it is evaluated and outlined type when it is made.
-fn outlined_mask_art(doc: Option<&Document>, art: &Node, reserve: Option<ReserveArtwork<'_>>) -> Node {
+/// The mask is painted art, also that of an object in a clipping path an export bakes.
+pub(crate) fn outlined_mask_art(doc: Option<&Document>, art: &Node, reserve: Option<ReserveArtwork<'_>>) -> Node {
+    crate::bake::with_clipping_path(false, || outlined_painted_art(doc, art, reserve))
+}
+
+fn outlined_painted_art(doc: Option<&Document>, art: &Node, reserve: Option<ReserveArtwork<'_>>) -> Node {
     let Some(charge) = reserve else {
         return match art.kind {
             NodeKind::Text(_) => as_art(doc, art, None).unwrap_or_else(|| art.clone()),
