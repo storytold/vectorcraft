@@ -4,7 +4,7 @@ use vectorcraft_doc::cancel;
 use vectorcraft_text::with_deep_stack;
 
 use super::cid::drawn_paths;
-use super::state::Builder;
+use super::state::{Builder, touches};
 use super::{
     Affine, Arc, Artboard, AtomicBool, BlendMode, ColorMode, Colors, Context, CropTo, Document, FillRule, HashMap, HashSet, ImportOptions,
     ImportReport, InterpreterCache, InterpreterSettings, InterpreterWarning, LayerColor, MAX_NESTING, Mutex, Node, NodeKind, Ocgs, Ordering, Paint,
@@ -223,6 +223,11 @@ fn group_layer(
     }
     Some(l)
 }
+
+/// How far round the artboard of a `.ai` page its art is drawn, in points: farther than an
+/// artboard's own art reaches, and less than the ±32767 box a form with no extent of its own has,
+/// so that box covers the whole view and clips nothing.
+pub(super) const AI_VIEW: f64 = 16_384.0;
 
 /// The note on a file carrying an editor's private data (#472): its PDF part, the one read, holds
 /// only the art on its artboards (art on the pasteboard is in the private data alone).
@@ -467,6 +472,7 @@ fn read_opened(
     // round every artboard, so no page's bleed reaches into the next artboard.
     let [_, _, bleed_left, bleed_right] = doc.setup.bleed;
     let spacing = opts.artboard_gap + bleed_left + bleed_right;
+    b.shared_pages = picked.len() > 1;
     for (i, &number) in picked.iter().enumerate() {
         report_page_start(i, picked.len())?;
         let Some(page) = pages.get(number) else { continue };
@@ -480,7 +486,9 @@ fn read_opened(
             let into_trim = Affine::new([unit, 0.0, 0.0, -unit, -trim.x0 * unit, trim.y1 * unit]);
             first_trim_transform = xf * into_trim.inverse();
         }
-        b.page = ab;
+        // A PDF-compatible `.ai` (the editor's private data next to the PDF art).
+        let ai = crate::pages::has_private_data(page);
+        let view = b.place_page(ab, ai.then(|| crate::pages::boxes(page, xf)));
         // The first id of this page's art.
         let first_id = b.next;
         #[cfg(any(test, feature = "read-count"))]
@@ -493,7 +501,7 @@ fn read_opened(
         // page keeps them only when it uses such an ink and the interpreter draws as many paths
         // there as the walk counts.
         let tied = scan.inks.iter().any(|n| b.colors.tied(n));
-        if !(tied && drawn_paths(page, Context::new(xf, ab, &cache, pdf.xref(), settings.clone())) == Some(scan.paints.len())) {
+        if !(tied && drawn_paths(page, Context::new(xf, view, &cache, pdf.xref(), settings.clone())) == Some(scan.paints.len())) {
             scan.inks.clear();
         }
         if route {
@@ -502,7 +510,7 @@ fn read_opened(
             merge_order(&mut order, &mut known, &marked);
         }
         scan.bind_type3_image_glyphs(pdf.xref(), &cache, &settings);
-        let mut ctx = Context::new(xf, ab, &cache, pdf.xref(), settings.clone());
+        let mut ctx = Context::new(xf, view, &cache, pdf.xref(), settings.clone());
         b.begin_page(scan);
         let drawn = craft::pdf::interpret_page(page, &mut ctx, &mut b);
         // The page's shadings take their evaluations while it is drawn: they count even when the
@@ -514,8 +522,6 @@ fn read_opened(
             return page_read_result(Err(crate::import_scan::incomplete_content()));
         }
         let mut parts = b.end_page();
-        // A PDF-compatible `.ai` (the editor's private data next to the PDF art).
-        let ai = crate::pages::has_private_data(page);
         if ai {
             drop_page_fill(&mut parts, xf.transform_rect_bbox(crate::pages::page_box(page, CropTo::Crop)));
             b.warn(OFF_ARTBOARD_NOTE);
@@ -525,7 +531,7 @@ fn read_opened(
         // draws it shifted by its own artboard spacing), so keep it only where it belongs.
         if picked.len() > 1 {
             for (_, art) in &mut parts {
-                art.retain(|n| n.visual_bounds().is_none_or(|r| r.x0 <= ab.x1 && r.x1 >= ab.x0 && r.y0 <= ab.y1 && r.y1 >= ab.y0));
+                art.retain(|n| n.visual_bounds().is_none_or(|r| touches(r, ab)));
             }
             parts.retain(|(_, art)| !art.is_empty());
         }

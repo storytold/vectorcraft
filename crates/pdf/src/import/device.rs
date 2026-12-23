@@ -8,8 +8,13 @@ use super::state::{
 };
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BezPath, BlendMode, ClipPath, Device, FillLayer, FillRule, Glyph, GlyphDrawMode, Image, ImageBlob,
-    ImageData, Node, NodeKind, PathData, PathDrawMode, Pattern, Shape, SoftMask, clipped, extend_clip, mesh_shading, tag_key,
+    ImageData, Node, NodeKind, PathData, PathDrawMode, Pattern, Shape, SoftMask, clipped, extend_clip, is_rectangle, mesh_shading, tag_key,
 };
+
+/// Are `a` and `b` one rectangle, each side within `tol`?
+fn same_rect(a: craft_geom::Rect, b: craft_geom::Rect, tol: f64) -> bool {
+    [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].iter().all(|d| d.abs() <= tol)
+}
 
 /// Does an ordinary PDF stroke stretch differently along its axes? Hairlines have device width.
 fn nonuniform_stroke(transform: Affine, props: &craft::pdf::interpret::StrokeProps) -> bool {
@@ -50,6 +55,42 @@ fn off_page_stroke_outline(page: craft_geom::Rect, path: &BezPath, transform: Af
 }
 
 impl Builder<'_> {
+    /// The area the clips open now leave of what the interpreter draws.
+    fn clip_area(&self) -> craft_geom::Rect {
+        self.clips.last().map_or(self.view, |(area, _)| *area)
+    }
+
+    /// `sh` fills the area the clips leave of what the interpreter draws. On a `.ai` page that is
+    /// far wider than the artboard ([`Builder::place_page`]): the area `path` of an `sh`, its sides
+    /// that no clip bounds moved to the artboard's. `None` for the fill of another path, and when
+    /// nothing moves.
+    fn shading_area(&self, path: &BezPath) -> Option<BezPath> {
+        let (page, view, b) = (self.page, self.view, path.bounding_box());
+        if self.page_boxes.is_empty() || page.area() <= 0.0 || !is_rectangle(path) || !same_rect(b, self.clip_area(), 0.1) {
+            return None;
+        }
+        // One axis: the area's sides, the view's and the artboard's. In a clip wholly past the
+        // artboard, an open side is an artboard's size from the side the clip gives.
+        let sides = |at: (f64, f64), view: (f64, f64), page: (f64, f64)| {
+            let open = ((at.0 - view.0).abs() <= 1.0, (at.1 - view.1).abs() <= 1.0);
+            let size = page.1 - page.0;
+            match open {
+                (false, false) => at,
+                (true, true) => page,
+                (true, false) => (if at.1 > page.0 { page.0 } else { at.1 - size }, at.1),
+                (false, true) => (at.0, if at.0 < page.1 { page.1 } else { at.0 + size }),
+            }
+        };
+        let (x0, x1) = sides((b.x0, b.x1), (view.x0, view.x1), (page.x0, page.x1));
+        let (y0, y1) = sides((b.y0, b.y1), (view.y0, view.y1), (page.y0, page.y1));
+        let mut area = craft_geom::Rect::new(x0, y0, x1, y1);
+        // Each artboard inside one clip draws the gradient again: each takes its own part.
+        if self.shared_pages && area.intersect(page).area() > 0.0 {
+            area = area.intersect(page);
+        }
+        (area != b).then(|| area.to_path(0.1))
+    }
+
     fn warn_nested_raster(&mut self, raster: &craft::pdf::interpret::RasterImage<'_>, key: u128) {
         if let Some(warning) = self.scan.nested_image_warning(self.image_scope, key) {
             self.warn(warning);
@@ -117,6 +158,12 @@ impl<'a> Device<'a> for Builder<'_> {
             },
             craft::pdf::interpret::Paint::Color(_) => None,
         };
+        if shading.is_some()
+            && matches!(draw_mode, PathDrawMode::Fill(_))
+            && let Some(area) = self.shading_area(&bp)
+        {
+            bp = area;
+        }
         // Patch and triangle meshes are gradient meshes; a stroke's, clipped to the stroke's outline
         // (as Illustrator writes a freeform gradient on a stroke).
         if let Some(sp) = shading {
@@ -218,13 +265,26 @@ impl<'a> Device<'a> for Builder<'_> {
     }
 
     fn push_clip_path(&mut self, clip_path: &ClipPath) {
-        self.flush();
+        let path = &clip_path.path;
         // Clips that contain the whole page do nothing visible; don't create groups for them. Only
         // a polygon that really covers it counts: a diamond touching the page edges has the page
-        // as its bounding box but cuts its corners away (#1542).
-        let redundant =
-            clip_path.path.elements().len() <= 6 && self.page.area() > 0.0 && craft_geom::hit::polygon_covers_rect(&clip_path.path, self.page, 0.01);
-        let kind = if redundant { FrameKind::Skip } else { FrameKind::Clip(Box::new(self.clip_node(&clip_path.path, fill_rule(clip_path.fill)))) };
+        // as its bounding box but cuts its corners away (#1542). In a `.ai`, whose art past the
+        // artboard opens, only a clip to a box of the page does nothing: another one is kept
+        // where it cuts art (#14127).
+        let covers = path.elements().len() <= 6 && self.page.area() > 0.0 && craft_geom::hit::polygon_covers_rect(path, self.page, 0.01);
+        let to_box = covers && is_rectangle(path) && self.page_boxes.iter().any(|b| same_rect(*b, path.bounding_box(), 0.01));
+        self.clips.push((self.clip_area().intersect(path.bounding_box()), to_box));
+        if to_box {
+            return;
+        }
+        self.flush();
+        let kind = if !covers {
+            FrameKind::Clip(Box::new(self.clip_node(path, fill_rule(clip_path.fill))))
+        } else if self.page_boxes.is_empty() {
+            FrameKind::Skip
+        } else {
+            FrameKind::Covering(Box::new((path.clone(), fill_rule(clip_path.fill))))
+        };
         self.stack.push(Frame::new(kind));
     }
 
@@ -529,6 +589,9 @@ impl<'a> Device<'a> for Builder<'_> {
     }
 
     fn pop_clip_path(&mut self) {
+        if self.clips.pop().is_some_and(|(_, to_box)| to_box) {
+            return;
+        }
         self.flush();
         self.pop_frame();
     }

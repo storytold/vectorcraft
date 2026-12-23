@@ -1,12 +1,13 @@
 use super::actual_text::ActualGlyph;
 use super::cid::{CidText, FontInfo, comparable, font_chars, identify_glyph, matching_face, replacement, unify_radical};
 use super::entry::{
-    CONFLICTING_GLYPHS_NOTE, MAX_NESTED, OVERPRINT_UNREAD, OVERPRINT_ZERO_MODE, PATTERN_REUSE, RESHAPED_TEXT_NOTE, TEXT_OUTLINES, TOO_MANY_OBJECTS,
-    UNMATCHED_GLYPHS_NOTE, UNNAMED_CHARACTERS_NOTE, max_objects,
+    AI_VIEW, CONFLICTING_GLYPHS_NOTE, MAX_NESTED, OVERPRINT_UNREAD, OVERPRINT_ZERO_MODE, PATTERN_REUSE, RESHAPED_TEXT_NOTE, TEXT_OUTLINES,
+    TOO_MANY_OBJECTS, UNMATCHED_GLYPHS_NOTE, UNNAMED_CHARACTERS_NOTE, max_objects,
 };
 use super::reshaped;
 use super::state::{
-    Builder, Frame, FrameKind, GlyphRun, HeldStroke, Saved, bounds, grouped, mean_scale, paints, round3, same_stroke, stroke_layer, type_stroke,
+    Builder, Frame, FrameKind, GlyphRun, HeldStroke, Saved, bounds, grouped, mean_scale, paints, round3, same_stroke, stroke_layer, touches,
+    type_stroke,
 };
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BezPath, BfString, BlendMode, CacheKey, Color, Colors, Families, FillLayer, FillRule, FunctionBudget,
@@ -68,6 +69,10 @@ impl<'p> Builder<'p> {
             root_groups: vec![],
             blend: BlendMode::Normal,
             page: Rect::ZERO,
+            page_boxes: vec![],
+            view: Rect::ZERO,
+            clips: vec![],
+            shared_pages: false,
             glyphs: None,
             type3_run: None,
             text: None,
@@ -153,6 +158,18 @@ impl<'p> Builder<'p> {
         if !self.warnings.iter().any(|x| x == w) {
             self.warnings.push(w.to_string());
         }
+    }
+
+    /// The next page draws on `artboard`; `ai_boxes`: its boxes there when it is a page of a `.ai`.
+    /// Gives the area the interpreter is to draw. The art of a `.ai` past the artboard opens
+    /// (#646), so its area is wider: the interpreter leaves out a clip that covers all it draws,
+    /// and one just larger than the artboard still cuts that art (#14127).
+    pub(super) fn place_page(&mut self, artboard: Rect, ai_boxes: Option<[Rect; 4]>) -> Rect {
+        self.page = artboard;
+        self.clips.clear();
+        self.view = if ai_boxes.is_some() { artboard.inflate(AI_VIEW, AI_VIEW) } else { artboard };
+        self.page_boxes = ai_boxes.map(Vec::from).unwrap_or_default();
+        self.view
     }
 
     pub(super) fn begin_page(&mut self, scan: Scan<'p>) {
@@ -407,6 +424,10 @@ impl<'p> Builder<'p> {
                 grouped(f.children, f.child_groups, group).for_each(|(c, g)| self.emit(c, g));
                 None
             }
+            FrameKind::Covering(clip) => {
+                self.pop_covering(&clip.0, clip.1, f.children, f.child_groups);
+                None
+            }
             FrameKind::Clip(clip) => {
                 let noop = clip.path_data().map(|p| p.to_bezpath()).filter(is_rectangle).map(|p| p.bounding_box().inflate(0.01, 0.01));
                 if f.children.is_empty() {
@@ -491,6 +512,83 @@ impl<'p> Builder<'p> {
         if let Some(n) = node {
             self.emit(Arc::new(n), group);
         }
+    }
+
+    /// The art `children` of a clip `path` of a `.ai` page that covers the artboard, each drawn in
+    /// its group of `groups`. Art the clip doesn't cut goes on as it is. Art it cuts goes into a
+    /// clip group, objects drawn one after another in one group together: such a clip can go round
+    /// several layers, and each keeps its art.
+    fn pop_covering(&mut self, path: &BezPath, rule: FillRule, mut children: Vec<Arc<Node>>, groups: Vec<Option<usize>>) {
+        // The elements of a knockout group knock each other out, so each stays one element.
+        let frame = self.stack.iter().rev().find(|f| !matches!(f.kind, FrameKind::Covering(_) | FrameKind::Skip));
+        let apart = frame.is_some_and(|f| matches!(f.kind, FrameKind::Group { knockout: true, .. }));
+        if self.nested > 0 {
+            // A soft mask is read by its fills that cover the page, so those stay paths.
+            children.iter_mut().for_each(|n| trim_cover(n, path));
+        }
+        let mut cut: Vec<bool> = children.iter().map(|n| self.cuts(path, n)).collect();
+        // Lines of type next to each other can be one paragraph, and outlines stroked next to them
+        // their stroke, so they stay together.
+        let of_type = |n: &Arc<Node>| {
+            let items = &n.appearance.items;
+            matches!(n.kind, NodeKind::Text(_)) || (!items.is_empty() && items.iter().all(|i| matches!(i, AppearanceItem::Stroke(_))))
+        };
+        let joins = |a: usize, b: usize| groups.get(a) == groups.get(b) && [a, b].iter().all(|i| children.get(*i).is_some_and(of_type));
+        for i in 1..cut.len() {
+            cut[i] |= cut[i - 1] && joins(i - 1, i);
+        }
+        for i in (1..cut.len()).rev() {
+            cut[i - 1] |= cut[i] && joins(i - 1, i);
+        }
+        let mut art = children.into_iter().zip(groups).zip(cut).peekable();
+        while let Some(((first, group), cut)) = art.next() {
+            if !cut {
+                self.emit(first, group);
+                continue;
+            }
+            let mut run = vec![first];
+            while !apart && let Some(((n, _), _)) = art.next_if(|((_, g), cut)| *cut && *g == group) {
+                run.push(n);
+            }
+            let mut outline = path.clone();
+            if self.shared_pages && self.nested == 0 {
+                // Another artboard's art ([`Self::shared_pages`]): in the group it would stay.
+                run.retain(|n| self.reach(n).is_none_or(|b| touches(b, self.page)));
+                let Some(reach) = run.iter().filter_map(|n| self.reach(n)).reduce(|a, b| a.union(b)) else { continue };
+                // The artboards are laid out by the clip's box: round several of them, it stops
+                // where its art does.
+                if is_rectangle(path) {
+                    outline = path.bounding_box().intersect(reach).to_path(0.1);
+                }
+            }
+            // Nested clips make groups the file doesn't draw, so they count as objects too.
+            let Some(left) = self.objects_left.checked_sub(1) else {
+                self.warn(TOO_MANY_OBJECTS);
+                run.into_iter().for_each(|n| self.emit(n, group));
+                continue;
+            };
+            self.objects_left = left;
+            let clip = self.clip_node(&outline, rule);
+            let node = gradient_shape(&clip, &run).unwrap_or_else(|| {
+                let mut ch = vec![Arc::new(clip)];
+                ch.extend(run);
+                Node::new(self.id(), NodeKind::Group { children: ch, clip: true })
+            });
+            self.emit(Arc::new(node), group);
+        }
+    }
+
+    /// How far `n` paints. A line of type is measured by the glyphs the file draws, which its own
+    /// bounds only estimate.
+    fn reach(&self, n: &Node) -> Option<Rect> {
+        let ink = self.lines.get(&n.id).and_then(|l| l.ink.iter().copied().reduce(|a, b| a.union(b)));
+        ink.or_else(|| n.visual_bounds())
+    }
+
+    /// Does a clip to `path`, a polygon covering the artboard, cut some of `n`? Art without bounds
+    /// shows nothing to cut.
+    fn cuts(&self, path: &BezPath, n: &Node) -> bool {
+        self.reach(n).is_some_and(|b| !craft_geom::hit::polygon_covers_rect(path, b, 0.01))
     }
 
     /// Finish the open run of glyphs kept as outlines, once the strokes held are matched
@@ -1797,6 +1895,19 @@ fn visual_glyph_text(text: String) -> String {
     let Some((order, _)) = vectorcraft_text::logical_order(&text) else { return text };
     let chars: Vec<char> = text.chars().collect();
     order.iter().filter_map(|&i| chars.get(i)).collect()
+}
+
+/// Makes a rectangle `n` with solid fills alone that covers all of the clip `clip` the clip's own
+/// shape, which draws the same there.
+fn trim_cover(n: &mut Arc<Node>, clip: &BezPath) {
+    let filled = n.appearance.items.iter().all(|i| matches!(i, AppearanceItem::Fill(f) if matches!(f.paint, Paint::Solid { .. })));
+    let covers = n.path_data().map(|p| p.to_bezpath()).is_some_and(|p| is_rectangle(&p) && contains(p.bounding_box(), clip.bounding_box()));
+    if filled
+        && covers
+        && let Some(path) = Arc::make_mut(n).path_data_mut()
+    {
+        *path = PathData::from_bezpath(clip);
+    }
 }
 
 /// Moves the opacity that all the fills and strokes of `n`, or all the art in a clip group, share to
