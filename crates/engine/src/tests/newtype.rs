@@ -404,18 +404,24 @@ fn a_preview_that_a_canceled_scope_ends_leaves_no_settings() {
 }
 
 /// Settings chosen by a command while type is typed stay when the typing is canceled, as the journal
-/// holds them.
+/// holds them. Settings previewed in it do not.
 #[test]
 fn settings_chosen_while_typing_outlast_its_cancel() {
-    let mut s = session();
-    let id = run(&mut s, "text.create", json!({"x": 40, "y": 60, "text": "A"}))["id"].clone();
-    s.begin_interaction("Typing").unwrap();
-    s.preview("text.setText", &json!({"id": id, "text": "AB"})).unwrap();
-    run(&mut s, ID, json!({"size": 30}));
-    assert!(s.in_interaction());
-    s.cancel_interaction().unwrap();
-    assert_eq!(chosen(&mut s), json!({"size": 30.0}));
-    assert_eq!(s.journal.iter().filter(|(id, _)| id == ID).count(), 1);
+    for previewed in [false, true] {
+        let mut s = session();
+        let id = run(&mut s, "text.create", json!({"x": 40, "y": 60, "text": "A"}))["id"].clone();
+        s.begin_interaction("Typing").unwrap();
+        s.preview("text.setText", &json!({"id": id, "text": "AB"})).unwrap();
+        if previewed {
+            s.preview(ID, &json!({"size": 30})).unwrap();
+        } else {
+            run(&mut s, ID, json!({"size": 30}));
+        }
+        assert!(s.in_interaction());
+        s.cancel_interaction().unwrap();
+        assert_eq!(chosen(&mut s), if previewed { json!({}) } else { json!({"size": 30.0}) });
+        assert_eq!(s.journal.iter().filter(|(id, _)| id == ID).count(), usize::from(!previewed));
+    }
 }
 
 /// A command from outside a dialog that cancels the group also cancels the settings the dialog
