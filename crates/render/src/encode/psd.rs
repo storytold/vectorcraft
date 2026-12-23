@@ -452,7 +452,7 @@ pub(crate) const MAX_SLICE_TEXT: usize = 65_536;
 /// "Slices resource format" of the Photoshop File Formats Specification
 /// (<https://www.adobe.com/devnet-apps/photoshop/fileformatashtml/>), version 6: the bounds of all
 /// the slices, the group's name, the count, then one record per slice. `None` when no slice
-/// reaches into `region`. Each rectangle is the slice as laid out ([`Document::slice_layout`]),
+/// reaches into `region`. Each rectangle is the slice as laid out ([`super::slice_layout`]),
 /// clipped to `region` and given in the `size` canvas's pixels at `scale`, at least one pixel
 /// each way. Every slice is written as one the user made (origin 2): an object slice keeps its
 /// rectangle and options. Auto slices aren't written; a reader lays them out again. An HTML Text
@@ -462,7 +462,7 @@ pub(crate) const MAX_SLICE_TEXT: usize = 65_536;
 fn slices(doc: &Document, region: Rect, scale: f64, (w, h): (u32, u32)) -> Result<Option<Vec<u8>>, String> {
     let users: HashMap<NodeId, &SliceOptions> = doc.slices.iter().map(|s| (s.id, &s.options)).collect();
     let mut found = vec![];
-    for area in doc.slice_layout().iter().filter(|a| a.source != SliceSource::Auto) {
+    for area in super::slice_layout(doc).iter().filter(|a| a.source != SliceSource::Auto) {
         let Some(id) = area.id else { continue };
         let r = area.rect;
         if ![r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.is_finite()) {

@@ -211,9 +211,7 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     };
     let (name, artboards, slices) = {
         let st = app.session.active().ok_or("no document")?;
-        let slices: Vec<WebSlice> = st
-            .doc
-            .slice_layout()
+        let slices: Vec<WebSlice> = vectorcraft_render::encode::slice_layout(&st.doc)
             .iter()
             .map(|a| {
                 let rect = egui::Rect::from_min_max(egui::pos2(a.rect.x0 as f32, a.rect.y0 as f32), egui::pos2(a.rect.x1 as f32, a.rect.y1 as f32));
@@ -730,7 +728,7 @@ fn rename_preset(app: &mut VectorcraftApp, from: &str, to: &str) -> Result<Value
 
 /// Whether the active document has slices.
 fn has_slices(app: &VectorcraftApp) -> bool {
-    app.session.active().is_some_and(|st| !st.doc.slice_layout().is_empty())
+    app.session.active().is_some_and(|st| !st.doc.slice_ids().is_empty())
 }
 
 /// The `webExport.optimizeToFileSize` params: `options`, the desired size and, with slices, what it covers.

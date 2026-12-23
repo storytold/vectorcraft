@@ -649,11 +649,9 @@ pub fn region(doc: &Document, s: &WebSettings) -> std::result::Result<(Rect, f64
         let i = s.artboard.unwrap_or(0);
         doc.artboards.get(i).map(|a| a.rect).ok_or_else(|| format!("no artboard {i} (0-based; the document has {})", doc.artboards.len()))?
     } else {
-        let slices = if s.slices == SliceScope::None { vec![] } else { doc.slice_layout() };
-        slices
-            .iter()
-            .fold(vectorcraft_render::encode::output_bounds(doc), |acc, a| craft_geom::union_opt(acc, Some(a.rect)))
-            .ok_or("nothing to save: the document has no visible art")?
+        let art = vectorcraft_render::encode::output_bounds(doc);
+        let slices = if s.slices == SliceScope::None { vec![] } else { doc.slice_layout(|_| art) };
+        slices.iter().fold(art, |acc, a| craft_geom::union_opt(acc, Some(a.rect))).ok_or("nothing to save: the document has no visible art")?
     };
     let scale = match (s.width, s.height, s.percent) {
         (Some(w), _, _) => f64::from(w) / r.width(),
@@ -1132,7 +1130,7 @@ pub fn export_files(
     stem: &str,
 ) -> std::result::Result<(Vec<WebFile>, (u32, u32)), String> {
     let r = render(doc, s, rich_black)?;
-    let areas = doc.slice_layout();
+    let areas = vectorcraft_render::encode::slice_layout(doc);
     let cells = cells(&areas, selected, s, &r)?;
     let ext = s.format.ext();
     let html = s.output == WebOutput::Html;
@@ -1383,7 +1381,7 @@ fn shown(s: &mut Session, settings: &WebSettings, p: &Value, cmd: &str, count_im
     let st = s.doc()?;
     let doc = &st.doc;
     let (r, warnings) = render_with_warnings(|| render(doc, settings, rich)).map_err(|e| bad(cmd, e))?;
-    let areas = doc.slice_layout();
+    let areas = vectorcraft_render::encode::slice_layout(doc);
     let cells = if count_images || slice.is_some() {
         let selected = super::slices::selected_slices(doc, &st.selection);
         cells(&areas, &selected, settings, &r).map_err(|e| bad(cmd, e))?
@@ -1816,7 +1814,7 @@ fn optimize_to_file_size(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.doc()?;
     let doc = &st.doc;
     let (r, warnings) = render_with_warnings(|| render(doc, &settings, rich)).map_err(|e| bad(O, e))?;
-    let areas = doc.slice_layout();
+    let areas = vectorcraft_render::encode::slice_layout(doc);
     let selected = super::slices::selected_slices(doc, &st.selection);
     let cells = cells(&areas, &selected, &settings, &r).map_err(|e| bad(O, e))?;
     let image_cells: Vec<&Cell> =

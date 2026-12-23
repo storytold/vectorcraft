@@ -20,7 +20,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use craft_geom::Rect;
-use vectorcraft_doc::{Document, Node, NodeKind, SymbolBoxes};
+use vectorcraft_doc::{Document, Node, NodeKind, SliceArea, SymbolBoxes};
 
 use crate::{AntiAlias, RenderOptions, Rendered, Renderer, fx};
 
@@ -276,6 +276,13 @@ pub fn output_bounds(doc: &Document) -> Option<Rect> {
 pub fn output_bounds_as_held(doc: &Document) -> Option<Rect> {
     let symbols = doc.symbol_boxes();
     doc.layers.iter().fold(art_bounds_as_held(doc), |acc, l| craft_geom::union_opt(acc, fx::brush_art_bounds(&symbols, l)))
+}
+
+/// The slices of `doc` as laid out and numbered ([`Document::slice_layout`]). With Clip to Artboard
+/// off, the auto slices cover what web output draws: [`output_bounds`] of the document without its
+/// opacity-mask or symbol editing layer.
+pub fn slice_layout(doc: &Document) -> Vec<SliceArea> {
+    doc.slice_layout(|d| output_bounds(&d.without_edit_modes()))
 }
 
 /// The first artboard (else the art, [`output_bounds`]) rendered with a transparent background, its

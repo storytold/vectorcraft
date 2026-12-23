@@ -260,7 +260,9 @@ pub(crate) fn marks_of(app: &mut VectorcraftApp, view: &CanvasView) -> Marks {
         }
     }
     if slices_gate {
-        let layout = cached(&mut app.canvas.slices, key, || st.doc.slice_layout());
+        // Stroke trimming changes what the art draws, and so how far the auto slices reach.
+        let trim = vectorcraft_render::effects::stroke::trim_key();
+        let layout = cached(&mut app.canvas.slices, (key, trim), || vectorcraft_render::encode::slice_layout(&st.doc));
         // A single explicit slice needs only one membership check. For multiple slices, index the
         // selection once rather than scanning it separately for each slice (auto slices have no id).
         let selected = layout

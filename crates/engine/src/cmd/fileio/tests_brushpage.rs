@@ -1,6 +1,7 @@
 //! Exports whose page or crop is the size of their art hold the brush art of brushed strokes: EPS,
 //! PNG, PDF and SVG of the art's bounds, Export for Screens of the full document, Save for Web and
-//! Export Selection. HP-GL, DXF and DWG measure their pages by plain paths and strokes.
+//! Export Selection. So do the auto slices laid out over the art. HP-GL, DXF and DWG measure their
+//! pages by plain paths and strokes.
 
 use std::sync::Arc;
 
@@ -92,6 +93,76 @@ fn the_art_s_bounds_of_an_export_hold_its_brush_art() {
     let png = b64(&s.execute("document.export", &json!({"format": "png", "useArtboards": false})).unwrap());
     let (w, h) = png_size(&png);
     assert!((w - 20.0).abs() <= 1.0 && (h - 40.0).abs() <= 1.0, "{w} × {h}");
+}
+
+/// The box round the slices `slice.list` returns, and how many it returns.
+fn listed_slices(s: &mut Session) -> (Rect, usize) {
+    let list = s.execute("slice.list", &json!({})).unwrap()["slices"].as_array().unwrap().clone();
+    let rect = |v: &Value| {
+        let [x, y, w, h] = ["x", "y", "width", "height"].map(|k| v[k].as_f64().unwrap());
+        Rect::new(x, y, x + w, y + h)
+    };
+    (list.iter().map(rect).reduce(|a, b| a.union(b)).unwrap(), list.len())
+}
+
+/// The region Save for Web saves of the active document with Clip to Artboard off.
+fn web_region(s: &Session) -> Rect {
+    let web = crate::cmd::webexport::WebSettings { clip_to_artboard: false, ..Default::default() };
+    crate::cmd::webexport::region(&s.doc().unwrap().doc.without_edit_modes(), &web).unwrap().0
+}
+
+/// With the slices' Clip to Artboard off, the auto slices cover the brush art and effects that Save
+/// for Web draws, so the images of the slices together hold every pixel of the whole image. Art on
+/// a template layer, which is not saved, gets no slice.
+#[test]
+fn auto_slices_of_the_art_hold_its_brush_art() {
+    let (mut s, id, at) = nib_session();
+    s.execute("object.slice.create", &json!({"x": at.x + 48.0, "y": at.y + 45.0, "width": 4, "height": 10})).unwrap();
+    s.execute("object.slice.clipToArtboard", &json!({"on": false})).unwrap();
+    let (covered, count) = listed_slices(&mut s);
+    assert!(near(covered, NIB + at.to_vec2(), 0.5), "{covered:?}");
+    assert!(near(covered, web_region(&s), 1e-3), "{covered:?}");
+    assert_eq!(count, 5, "the slice, and a slice above, below, left and right of it");
+
+    let saved = s.execute("document.exportForWeb", &json!({"format": "png24", "clipToArtboard": false})).unwrap();
+    let images = saved["files"].as_array().unwrap();
+    assert_eq!(images.len(), count);
+    let area: f64 = images.iter().map(|f| png_size(&b64(f))).map(|(w, h)| w * h).sum();
+    assert_eq!(area, saved["width"].as_f64().unwrap() * saved["height"].as_f64().unwrap());
+
+    let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let shadow = Effect { id: "stylize.dropShadow".into(), params: json!({"x": 30, "y": 0, "blur": 0}), visible: true };
+    doc.node_mut(id).unwrap().appearance.effects.push(shadow);
+    let mut template = Node::layer(doc.alloc_id(), "Template", LayerColor::Preset(1));
+    let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let far = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(at.x + 200.0, at.y, at.x + 220.0, at.y + 20.0)), look);
+    if let NodeKind::Layer { template, children, .. } = &mut template.kind {
+        *template = true;
+        children.push(Arc::new(far));
+    }
+    doc.layers.push(Arc::new(template));
+    let (covered, _) = listed_slices(&mut s);
+    assert!(covered.x1 > at.x + 80.0 && covered.x1 < at.x + 199.0, "the shadow, not the template layer: {covered:?}");
+    assert!(near(covered, web_region(&s), 1e-3), "{covered:?}");
+}
+
+/// While an opacity mask is edited, the auto slices leave out the editing layer, as Save for Web does.
+#[test]
+fn auto_slices_leave_out_the_mask_editing_layer() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 300, "height": 300})).unwrap();
+    s.execute("object.slice.create", &json!({"x": 50, "y": 50, "width": 20, "height": 20})).unwrap();
+    s.execute("object.slice.clipToArtboard", &json!({"on": false})).unwrap();
+    let obj = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 200, "height": 200})).unwrap()["id"].clone();
+    let mask = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 100, "height": 200})).unwrap()["id"].clone();
+    s.execute("select.set", &json!({"ids": [obj, mask]})).unwrap();
+    s.execute("transparency.makeOpacityMask", &json!({})).unwrap();
+    s.execute("transparency.editOpacityMask", &json!({})).unwrap();
+    s.execute("shape.ellipse", &json!({"x": 250, "y": 250, "width": 40, "height": 40})).unwrap();
+    assert!(s.doc().unwrap().doc.mask_edit.is_some());
+    let (covered, _) = listed_slices(&mut s);
+    assert!(covered.x1 < 250.0, "{covered:?}");
+    assert!(near(covered, web_region(&s), 1e-3), "{covered:?}");
 }
 
 /// The width and height of the `viewBox` of an SVG file.
