@@ -641,7 +641,7 @@ const STEP_REFERENCES: &[&str] = &[
     "target", "to", "typePath", "uid", "version",
 ];
 
-/// The params of a recorded step that hold text a person writes ([`step_rows`]).
+/// The params that hold text a person writes ([`step_rows`]).
 const STEP_TEXTS: &[&str] = &["find", "message", "note", "replace", "text", "title"];
 
 /// The names of the rows of `command`'s dialog opened on `opening` (a menu item's own values), in their order, for a
@@ -699,7 +699,8 @@ fn row(command: &str, key: &str, value: &Value, setting: Setting) -> Option<Para
             }
             param
         }
-        Value::String(s) => match hex_rgb(s) {
+        // Text that reads as a color is still text.
+        Value::String(s) => match hex_rgb(s).filter(|_| !STEP_TEXTS.contains(&key)) {
             Some(rgb) => Param::new(key, label, ParamKind::color(Some(rgb))),
             None if s.contains('\n') => Param::new(key, label, ParamKind::text(s.clone())).multiline(4),
             None => Param::new(key, label, ParamKind::text(s.clone())),

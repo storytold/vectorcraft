@@ -44,7 +44,14 @@ impl Rows {
     /// The rows and tabs while the dialog holds `fields`.
     fn layout(&self, fields: &DialogFields) -> (Vec<Param>, Vec<ParamTab>) {
         match self {
-            Self::Command { id, params, setting } => (command::step_rows(id, params, *setting), Vec::new()),
+            Self::Command { id, params, setting } => {
+                // What a scale means, a percentage or a size, follows the dialog's own Relative box.
+                let mut params = params.clone();
+                if let (Some(recorded), Some(relative)) = (params.get_mut("relative"), fields.bool("relative")) {
+                    *recorded = Value::Bool(relative);
+                }
+                (command::step_rows(id, &params, *setting), Vec::new())
+            }
             Self::Effect(cx) => match vectorcraft_plugins::effect::installed(&cx.id) {
                 Some(plugin) => form::plugin_layout(plugin.manifest()),
                 None => (effect_params(cx, fields), Vec::new()),

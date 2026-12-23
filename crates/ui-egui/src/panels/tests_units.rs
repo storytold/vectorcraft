@@ -131,7 +131,8 @@ fn dialog_lengths_show_in_the_general_unit() {
 /// the Stroke unit.
 #[test]
 fn a_recorded_steps_distances_show_in_their_units() {
-    use super::actions::tests_support::{action, push_set};
+    use super::actions::tests_support::{action, push_set, set_dialog};
+    use craft::ui::patterns::form_dialogs::HostedParamDialog;
     let mut app = app_with_rect();
     general_mm(&mut app);
     app.run("prefs.set", json!({"key": "unitsStroke", "value": "inches"})).unwrap();
@@ -150,6 +151,12 @@ fn a_recorded_steps_distances_show_in_their_units() {
         window.frame();
         let shown = distances.map(|pt| window.shows_value_with(|v| reads(Some(v.to_owned()), unit, pt)));
         assert_eq!(shown, [true, second], "action {at}: {distances:?} pt in {unit:?}");
+        if at == 3 {
+            // The unit follows the dialog's own Relative box.
+            set_dialog::<HostedParamDialog>(&mut window.app(), "relative", json!(false));
+            window.frame();
+            assert!(window.shows_value_with(|v| reads(Some(v.to_owned()), mm, 53.0)), "an absolute scale is a size");
+        }
         cancel_dialog(&mut window.app());
         // The frame after the close still began with the dialog's layer shown.
         window.frame();

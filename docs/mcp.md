@@ -8804,16 +8804,18 @@ already walks Image Trace. Short agent entry points:
   change nothing. So is turning on dialogs that would give the set's action set file more than 8 MiB, counting the steps
   the recording in progress adds to the set. The dialogs are saved with the set. The dialog cells of the Actions
   panel's set, action and step rows run this
-  ([the older manual, page 658](https://web.archive.org/web/20210601162814/https://helpx.adobe.com/pdf/illustrator_reference.pdf#page=658)).
+  ([the older manual, page 658](https://web.archive.org/web/20210601162814/https://helpx.adobe.com/pdf/illustrator_reference.pdf#page=664)).
 
   A playing action waits at a step whose dialog is on, at any speed, and opens the dialog `actionStep` with the step's
   recorded values. A shape's place and size, and the distances of the steps that move, space, offset or transform
-  objects, show in the General unit, a stroke's weight in the Stroke unit, and a type size and baseline shift in the
-  Type unit; any other number shows as it was recorded. OK runs the step with the values shown, as its own undo step, and plays on; a value
-  that the step refuses, or another active document than the action's, keeps the dialog open with the reason. Cancel
-  ends the playback, and the steps already played stay. The
-  recorded step keeps its values. A param that is not in the dialog plays as it was recorded. Batch… and scripts play
-  every step with its recorded values and show no dialog. Which params get a row is VectorCraft's own rule.
+  objects, show in the General unit, a stroke's weight in the Stroke unit, and a type size, leading and baseline shift
+  in the Type unit; any other number shows as it was recorded. OK runs the step with the values shown, as its own undo
+  step, and plays on; a value that the step refuses, or another active document than the action's, keeps the dialog
+  open with the reason. Cancel ends the playback, and the steps already played stay. The recorded step keeps its
+  values. A param that is not in the dialog plays as it was recorded. Batch… and scripts play the included steps with
+  their recorded values and show no dialog. Which params get a row is VectorCraft's own rule. An action that a control
+  or MCP request plays reads and writes only inside the automation roots at every step, also at the steps that play
+  after the request, at any speed and after a stop or a dialog.
 - Actions: `ui.action.new {set, name, key?, cmd?, shift?, color?, automaticAlignTo?}` adds an action named `name` (spaces
   trimmed) after the last action of set `set` (0 is the top set), starts recording into it and returns
   `{set, action}`; Stop Playing/Recording (`ui.action.stop`) ends the recording. `key` 1 to 15 is the function key F1 to F15 that plays the

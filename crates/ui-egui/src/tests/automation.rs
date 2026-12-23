@@ -118,6 +118,55 @@ fn control_requests_stay_inside_the_roots() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// Every step of an action that a request plays stays inside the roots, also one that runs after the request: after a
+/// person's OK of a step's dialog, or in a later frame. A step whose dialog a request answers stays inside them too,
+/// when a person plays the action.
+#[test]
+fn the_steps_of_an_action_stay_inside_the_roots_after_the_request() {
+    use crate::panels::actions::{PLAY_AT, PlaybackOptions, PlaybackSpeed, tests_support};
+    let (mut app, tx, base) = confined("action-steps");
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let rectangle = json!(["shape.rectangle", {"x": 0, "y": 0, "width": 20, "height": 10}]);
+    let outside = json!(["file.place", {"path": s(base.join("outside/b.svg")), "link": false}]);
+    let one = |name: &str, steps: [&Value; 2], dialogs: &[usize]| json!({"name": name, "steps": steps, "dialog_steps": dialogs});
+    app.ui.actions = action_list(json!([{"name": "set", "actions": [
+        one("dialog", [&rectangle, &outside], &[0]),
+        one("paced", [&rectangle, &outside], &[]),
+        one("answered", [&outside, &rectangle], &[0]),
+    ]}]));
+    let play = |action: usize| json!({"set": 0, "action": action});
+    let refused = |text: &str| assert!(text.contains("outside the read root"), "{text}");
+    let objects = |app: &VectorcraftApp| app.session.active().unwrap().doc.node_count();
+
+    let r = request(&mut app, &tx, "engine.execute", json!({"command": PLAY_AT, "params": play(0)}));
+    assert_eq!(r["result"]["atDialog"], true, "{r}");
+    let before = objects(&app);
+    let top = open_dialogs(&app).pop().expect("the step's dialog").id;
+    answer_dialog(&mut app, top, &[], true);
+    refused(&app.ui.status);
+    assert_eq!(objects(&app), before + 1, "only the rectangle");
+    assert!(app.ui.action_playing.is_none());
+
+    app.ui.status.clear();
+    app.ui.action_playback = PlaybackOptions { speed: PlaybackSpeed::Step, ..Default::default() };
+    let r = request(&mut app, &tx, "engine.execute", json!({"command": PLAY_AT, "params": play(1)}));
+    assert_eq!(r["result"]["pending"], 1, "{r}");
+    tests_support::frame(&mut app, 0.0);
+    tests_support::frame(&mut app, 0.0);
+    refused(&app.ui.status);
+    assert!(app.ui.action_playing.is_none());
+
+    app.ui.action_playback = PlaybackOptions::default();
+    app.run(PLAY_AT, play(2)).unwrap();
+    let r = request(&mut app, &tx, "ui.dialog.confirm", json!({}));
+    refused(r["error"].as_str().expect("the request's OK is refused"));
+    let before = objects(&app);
+    let top = open_dialogs(&app).pop().expect("the dialog stays open").id;
+    answer_dialog(&mut app, top, &[], true);
+    assert!(objects(&app) > before + 1, "the person's OK places the file and draws the rectangle: {}", app.ui.status);
+    let _ = std::fs::remove_dir_all(base);
+}
+
 /// `app.save` (MCP's `save_file`) writes a native file with the save options it is given, without
 /// asking for them.
 #[test]

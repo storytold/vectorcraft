@@ -120,6 +120,20 @@ fn a_number_sequence_shows_its_start_step_and_end() {
 }
 
 #[test]
+fn text_that_reads_as_a_color_stays_text_in_the_steps_dialog() {
+    let (mut app, _) = app_with_three_moves();
+    app.ui.actions = ActionList::new();
+    push_set(&mut app, "Set", vec![action("A", &[("text.create", json!({"x": 1, "y": 2, "text": "#abcdef"}))])]);
+    step_dialog(&mut app, 0, true);
+    play_first(&mut app);
+    set_dialog::<HostedParamDialog>(&mut app, "text", json!("plain words"));
+    confirm_dialog::<HostedParamDialog>(&mut app).unwrap();
+    let state = app.session.active().unwrap();
+    let vectorcraft_doc::NodeKind::Text(text) = &state.doc.node(state.selection.objects[0]).unwrap().kind else { panic!("no type selected") };
+    assert_eq!(text.plain_text(), "plain words");
+}
+
+#[test]
 fn a_set_keeps_its_dialogs_in_its_file_and_in_the_preferences() {
     let (mut app, _) = app_with_three_moves();
     step_dialog(&mut app, 1, true);
