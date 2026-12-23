@@ -134,6 +134,9 @@ fn translate_outline_bounds(bounds: &mut Vec<Rect>, delta: craft_geom::Vec2, cop
 /// Why a live object past the shared budget of [`Scratch`] is not flattened.
 const TOO_MANY_LIVE_OBJECTS: &str = "Flatten Transparency: the blends, envelopes and repeats make too many objects";
 
+/// Why a symbol instance whose art is past that budget is not flattened.
+const TOO_MANY_SYMBOL_OBJECTS: &str = "Flatten Transparency: the symbol instances make too many objects";
+
 /// Why a placed file's art with more in its opacity masks than that budget is not flattened.
 const TOO_MANY_MASK_OBJECTS: &str = "Flatten Transparency: the opacity masks in a placed file make too many objects";
 
@@ -142,15 +145,18 @@ pub(super) struct Scratch {
     /// A copy of the document the art comes from (outlining allocates ids in it).
     pub(super) doc: Document,
     pub(super) brushes: Vec<vectorcraft_brush::Brush>,
-    /// The first error in outlining a stroke or evaluating a live object that reaches the output
-    /// since this field was last cleared.
+    /// The first error in outlining a stroke or expanding a live object or symbol instance that
+    /// reaches the output since this field was last cleared.
     /// Planning takes it after each root and checks it when that root contributes to a flattened group.
     pub(super) outline_error: Option<EngineError>,
-    /// A live object, or the art in a placed file's opacity mask, that can show in the output could not be expanded.
+    /// A live object, the art in a placed file's opacity mask or, outside preparation, a symbol
+    /// instance that can show in the output could not be expanded.
     pub(super) live_refused: bool,
-    /// A symbol instance whose art is past the object limit was left as it is. What its symbol draws
-    /// wasn't looked at.
+    /// A symbol instance whose art is past the object limit was left as it is, whether or not it can
+    /// show in the output. What its symbol draws wasn't looked at.
     pub(super) symbols_refused: bool,
+    /// The patterns of placed files whose tiles hold such an instance.
+    refused_tiles: BTreeSet<String>,
     /// What counts as transparency in the tiles of a placed document's patterns.
     pub(super) o: FlattenOptions,
     alpha: ImageAlpha,
@@ -220,6 +226,8 @@ impl ImageAlpha {
 #[cfg(test)]
 thread_local! {
     pub(super) static SCRATCH_CONSTRUCTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The object limit each new [`Scratch`] starts with.
+    pub(super) static OBJECT_LIMIT: std::cell::Cell<u64> = const { std::cell::Cell::new(vectorcraft_doc::MAX_SYMBOL_NODES) };
 }
 
 impl Scratch {
@@ -231,12 +239,16 @@ impl Scratch {
             outline_error: None,
             live_refused: false,
             symbols_refused: false,
+            refused_tiles: BTreeSet::new(),
             doc,
             o,
             alpha: ImageAlpha::default(),
             prepared_placements: BTreeSet::new(),
             symbols: BTreeSet::new(),
+            #[cfg(not(test))]
             symbol_nodes_left: vectorcraft_doc::MAX_SYMBOL_NODES,
+            #[cfg(test)]
+            symbol_nodes_left: OBJECT_LIMIT.get(),
             depth: 0,
             preparing: false,
             effects_follow_axes: false,
@@ -525,6 +537,46 @@ impl Scratch {
         !transparent
     }
 
+    /// Record that symbol instance `n`, or one in a pattern tile that placed document `n` paints with,
+    /// stays as it is because its art is past the object limit. Preparation only looks for
+    /// transparency, which `symbols_refused` answers.
+    fn refuse_symbol(&mut self, n: &Node, output: Option<OutlineOutput<'_>>) {
+        self.symbols_refused = true;
+        // Many instances can follow the first one past the limit, and measuring each takes time.
+        if !self.preparing && !(self.live_refused && self.outline_error.is_some()) {
+            self.live_refused |= self.report(n, output, EngineError::Other(TOO_MANY_SYMBOL_OBJECTS.into()));
+        }
+    }
+
+    /// Whether `n`, plain art of a placed file, paints with a pattern of [`Self::refused_tiles`],
+    /// itself or through the tiles of its patterns.
+    fn paints_refused_tile(&self, n: &Node) -> bool {
+        if self.refused_tiles.is_empty() {
+            return false;
+        }
+        let paints = |n: &Node, names: &BTreeSet<String>| {
+            let mut found = false;
+            vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| {
+                found |= names.iter().any(|name| vectorcraft_doc::pattern::uses_pattern(c, Some(name.as_str())));
+            });
+            found
+        };
+        let mut names = self.refused_tiles.clone();
+        loop {
+            let more: Vec<String> = self
+                .doc
+                .patterns
+                .iter()
+                .filter(|p| !names.contains(&p.name) && p.art.iter().any(|a| paints(a, &names)))
+                .map(|p| p.name.clone())
+                .collect();
+            if more.is_empty() {
+                return paints(n, &names);
+            }
+            names.extend(more);
+        }
+    }
+
     /// Where the opacity mask of `n` shows art that could not be baked before the current live
     /// object bent it, inside what `n` paints. Masks are drawn whole, so [`Self::plain_in`] does not
     /// visit their art. A path without paint and effects shows nothing through its mask.
@@ -589,9 +641,12 @@ impl Scratch {
         let made = match &n.kind {
             NodeKind::Text(_) if self.clipping => outlined_clipping_text(n),
             NodeKind::Text(_) => outlined_text_as_drawn(&self.doc, n),
-            NodeKind::SymbolInstance { .. } => {
+            NodeKind::SymbolInstance { symbol, .. } => {
                 if self.symbol_nodes_left == 0 {
-                    self.symbols_refused = true;
+                    // A missing symbol draws nothing.
+                    if self.doc.symbols.iter().any(|s| s.name == *symbol) {
+                        self.refuse_symbol(n, output);
+                    }
                     return n.clone();
                 }
                 // The canvas draws the instance in the placed file's coordinates, then places it: the
@@ -622,13 +677,16 @@ impl Scratch {
                         return n.clone();
                     }
                 }
+                let has_art = art.is_some();
                 let mut made = art.filter(|art| {
                     let count = art.count_with_masks() as u64;
                     let fits = count <= self.symbol_nodes_left;
                     self.symbol_nodes_left = self.symbol_nodes_left.saturating_sub(count);
-                    self.symbols_refused |= !fits;
                     fits
                 });
+                if has_art && made.is_none() {
+                    self.refuse_symbol(n, output);
+                }
                 if self.in_placed
                     && let Some(group) = &mut made
                 {
@@ -832,6 +890,7 @@ impl Scratch {
             let clipping = std::mem::take(&mut self.clipping);
             let outline_error = self.outline_error.take();
             let live_refused = std::mem::take(&mut self.live_refused);
+            let symbols_refused = std::mem::take(&mut self.symbols_refused);
             let clip_refused = std::mem::take(&mut self.clip_refused);
             for source in &read.doc.patterns {
                 let name = format!("{prefix}{}", source.name);
@@ -846,9 +905,13 @@ impl Scratch {
                 if let Some(pattern) = self.doc.patterns.iter_mut().find(|p| p.name == name) {
                     pattern.art = art;
                 }
+                if std::mem::take(&mut self.symbols_refused) {
+                    self.refused_tiles.insert(name);
+                }
             }
             self.outline_error = outline_error;
             self.live_refused = live_refused;
+            self.symbols_refused = symbols_refused;
             self.clip_refused = clip_refused;
             self.clipping = clipping;
             self.preserve_strokes = preserve_strokes;
@@ -873,6 +936,10 @@ impl Scratch {
             && let Some(expanded) = self.tiles_expanded(&g)
         {
             g = self.plain_in(&expanded, output);
+        }
+        // Clipping paths clip by their shapes, whatever paints them.
+        if !self.clipping && self.paints_refused_tile(&g) {
+            self.refuse_symbol(n, output);
         }
         (self.placed_xf, self.in_placed) = outer;
         self.brushes = brushes;
@@ -2760,7 +2827,7 @@ mod tests {
 
     /// A symbol instance in a placed file has a see-through square in its art. Output that looks for
     /// transparency finds it where the art fits the object limit, and counts art past the limit, which
-    /// is not looked into, as see-through.
+    /// is not looked into, as see-through. Flattening that art reports the limit on the page that shows it.
     #[test]
     fn symbol_art_past_the_object_limit_counts_as_transparency() {
         use crate::tests_links::{Folder, place, session, write};
@@ -2779,15 +2846,128 @@ mod tests {
             write(&path, &vectorcraft_format::save_file(&source));
 
             let mut s = session();
-            place(&mut s, &path);
+            let id = place(&mut s, &path);
             let d = s.doc().unwrap().doc.with_placed_art().into_owned();
-            let mut sc = Scratch::new(d.clone(), Default::default());
-            if let Some(limit) = limit {
-                sc.symbol_nodes_left = limit;
-            }
+            let limited = || {
+                let mut sc = Scratch::new(d.clone(), Default::default());
+                sc.symbol_nodes_left = limit.unwrap_or(sc.symbol_nodes_left);
+                sc
+            };
+            let mut sc = limited();
             assert_eq!(super::super::apply::layers_show_transparency(&mut sc, &d.layers), want, "{what}");
             assert_eq!(sc.symbols_refused, limit.is_some(), "{what}");
             assert!(!sc.live_refused && sc.outline_error.is_none(), "{what}");
+
+            // The placed page is centered on (200, 150), with the squares at its top left corner.
+            let n = d.node(id).unwrap();
+            for (page, shows) in [(Rect::new(100.0, 50.0, 200.0, 250.0), true), (Rect::new(200.0, 50.0, 300.0, 250.0), false)] {
+                let refused = shows && limit.is_some();
+                let mut sc = limited();
+                sc.plain_in(n, Some(OutlineOutput::new(std::slice::from_ref(&page), &d, id)));
+                assert_eq!(sc.live_refused, refused, "{what}, page {page:?}");
+                let error = sc.outline_error.take().map(|e| e.to_string());
+                assert_eq!(error.as_deref(), refused.then_some(TOO_MANY_SYMBOL_OBJECTS), "{what}, page {page:?}");
+            }
+        }
+    }
+
+    /// An instance of a symbol that is not there draws nothing, so it is not past the object limit.
+    #[test]
+    fn an_instance_of_a_missing_symbol_is_not_past_the_object_limit() {
+        let mut d = Document::new(10.0, 10.0);
+        let missing = instance(&mut d, "Missing");
+        let mut sc = Scratch::new(d, Default::default());
+        sc.symbol_nodes_left = 0;
+
+        assert!(holds_instance(&sc.plain(&missing)));
+
+        assert!(!sc.symbols_refused && !sc.live_refused && sc.outline_error.is_none());
+    }
+
+    /// A half-opaque symbol instance in a clip group draws its art far from its own origin. Past the
+    /// object limit, Flatten Transparency reports it and leaves the document as it is, with the
+    /// instance or the group around it selected.
+    #[test]
+    fn flattening_a_clipped_symbol_past_the_object_limit_fails_without_changes() {
+        use crate::tests_links::session;
+        use serde_json::json;
+        use vectorcraft_doc::Symbol;
+
+        for whole_group in [false, true] {
+            let mut s = session();
+            let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            let squares = (0..10).map(|_| Arc::new(Node { opacity: 0.5, ..black_square(d, Rect::new(300.0, 300.0, 310.0, 310.0)) })).collect();
+            let far = Node::group(d.alloc_id(), squares);
+            d.symbols.push(Symbol { name: "Far".into(), art: Arc::new(far), dynamic: false });
+            let art = instance(d, "Far");
+            let clip = black_square(d, Rect::new(290.0, 290.0, 320.0, 320.0));
+            let inside = art.id;
+            let mut group = Node::group(d.alloc_id(), vec![Arc::new(clip), Arc::new(art)]);
+            group.set_clips(true);
+            let ids = json!({"ids": [if whole_group { group.id.0 } else { inside.0 }]});
+            d.insert(Some(d.layers[0].id), 0, group).unwrap();
+            let before = s.doc().unwrap().doc.clone();
+
+            OBJECT_LIMIT.set(3);
+            let result = s.execute("object.flattenTransparency", &ids);
+            OBJECT_LIMIT.set(vectorcraft_doc::MAX_SYMBOL_NODES);
+
+            assert_eq!(result.unwrap_err().to_string(), TOO_MANY_SYMBOL_OBJECTS, "the whole group: {whole_group}");
+            assert!(Arc::ptr_eq(&before, &s.doc().unwrap().doc), "the whole group: {whole_group}");
+        }
+    }
+
+    /// A placed file has a pattern whose tile holds symbol art past the object limit. The file's opaque
+    /// art counts as see-through, and flattening it reports the limit, only when it paints with the
+    /// pattern, itself or through the tile of another one, or has an instance past the limit.
+    #[test]
+    fn symbol_art_past_the_object_limit_in_a_pattern_counts_only_where_the_pattern_shows() {
+        use crate::tests_links::{Folder, place, session, write};
+        use vectorcraft_color::Paint;
+        use vectorcraft_doc::{Appearance, PatternDef, Symbol};
+
+        let dir = Folder::new("flatten-placed-pattern-limit");
+        for (case, (what, counts)) in
+            [("a solid fill", false), ("an instance", true), ("the pattern", true), ("a pattern in a pattern", true)].into_iter().enumerate()
+        {
+            let mut source = Document::new(100.0, 100.0);
+            let rect = Rect::new(0.0, 0.0, 10.0, 10.0);
+            let squares = (0..10).map(|_| Arc::new(black_square(&mut source, rect))).collect();
+            let many = Node::group(source.alloc_id(), squares);
+            source.symbols.push(Symbol { name: "Many".into(), art: Arc::new(many), dynamic: false });
+            let tile = instance(&mut source, "Many");
+            source.patterns.push(PatternDef::new("Tile", vec![Arc::new(tile)]));
+            let filled = |source: &mut Document, pattern: &str| {
+                let look = Appearance::basic(Paint::Pattern { pattern: pattern.into(), xf: Default::default() }, Paint::None, 0.0);
+                Node { appearance: look.into(), ..black_square(source, rect) }
+            };
+            let tile = filled(&mut source, "Tile");
+            source.patterns.push(PatternDef::new("Outer", vec![Arc::new(tile)]));
+            let art = match what {
+                "an instance" => instance(&mut source, "Many"),
+                "the pattern" => filled(&mut source, "Tile"),
+                "a pattern in a pattern" => filled(&mut source, "Outer"),
+                _ => black_square(&mut source, rect),
+            };
+            source.insert(Some(source.layers[0].id), 0, art).unwrap();
+            let path = dir.file(&format!("source-{case}.vectorcraft"));
+            write(&path, &vectorcraft_format::save_file(&source));
+
+            let mut s = session();
+            let id = place(&mut s, &path);
+            let d = s.doc().unwrap().doc.with_placed_art().into_owned();
+            let mut sc = Scratch::new(d.clone(), Default::default());
+            sc.symbol_nodes_left = 3;
+            assert_eq!(super::super::apply::layers_show_transparency(&mut sc, &d.layers), counts, "{what}");
+            assert_eq!(sc.symbols_refused, counts, "{what}");
+            assert_eq!(sc.symbol_nodes_left, 0, "the tile's art is past the limit");
+
+            let mut sc = Scratch::new(d.clone(), Default::default());
+            sc.symbol_nodes_left = 3;
+            sc.plain(d.node(id).unwrap());
+            assert_eq!(sc.live_refused, counts, "{what}");
+            let error = sc.outline_error.take().map(|e| e.to_string());
+            assert_eq!(error.as_deref(), counts.then_some(TOO_MANY_SYMBOL_OBJECTS), "{what}");
         }
     }
 

@@ -11188,7 +11188,8 @@ a knockout group. Failures inside a group or layer at 0% opacity directly inside
 reported. The rule is the same when only an object inside a group is selected.
 Blends, envelopes, repeats and symbol instances share one limit on the objects they make. When a blend, envelope or
 repeat that shows does not fit in it, the command fails without changes: "Flatten Transparency: the blends, envelopes
-and repeats make too many objects". The symbol art in the opacity masks of a placed file counts too, and so do the
+and repeats make too many objects". For a symbol instance that shows, the message is "Flatten Transparency: the symbol
+instances make too many objects". The symbol art in the opacity masks of a placed file counts too, and so do the
 objects that effects such as Transform add to them. In EPS, PDF and print output that flattens transparency, only the
 masks of objects in the exported area count. Where the placed file or a group around it has an effect that does more
 than change colors or move the art, such as a Drop Shadow or a Transform with copies, and the file reaches that area,
