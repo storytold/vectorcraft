@@ -1,8 +1,8 @@
-//! Eyedropper Options (double-click the Eyedropper tool): the raster sample size and the Picks Up /
-//! Applies trees of attributes. OK runs `eyedropper.setOptions` (the options live in the
-//! preferences).
+//! Eyedropper Options (double-click the Eyedropper tool): the raster sample size, whether to skip
+//! locked layers, and the Picks Up / Applies trees of attributes. OK runs `eyedropper.setOptions`
+//! to save the preferences.
 //!
-//! Fields: `sampleSize` (1, 3 or 5), `pickUp` and `apply` (`{appearance: {transparency, fill:
+//! Fields: `sampleSize` (1, 3 or 5), `ignoreLockedLayers`, `pickUp` and `apply` (`{appearance: {transparency, fill:
 //! {color, transparency, overprint}, stroke: {color, transparency, overprint, weight, cap, join,
 //! miter, dash}}, character, paragraph}`, each leaf a bool).
 
@@ -48,11 +48,12 @@ const TREE: &[(&str, &str, u8)] = &[
     ("/paragraph", "Paragraph Style", 0),
 ];
 
-/// The rows: the sample size (its option ids are the sizes as text) and the two trees.
+/// The rows: the raster sample size, whether to skip locked layers, and the two trees.
 fn params() -> Vec<Param> {
     let sizes = SAMPLE_SIZES.iter().map(|(n, label)| (n.to_string(), Label::from(tl!(label)))).collect();
     vec![
         Param::new("sampleSize", tl!("Raster Sample Size:"), ParamKind::choice(sizes, Some("1".into()))),
+        Param::new("ignoreLockedLayers", tl!("Ignore Locked Layers"), ParamKind::bool(false)),
         Param::custom("trees", "", trees).companions(["pickUp", "apply", "__pickUpOpen", "__applyOpen"]).full_width(),
     ]
 }
@@ -307,8 +308,38 @@ mod tests {
 
         h.get_by_label("Focal Stroke, Eyedropper Applies").click();
         h.run_steps(2);
-        h.get_by_label("Dash Pattern, Focal Stroke, Eyedropper Picks Up").click();
+        let dash_name = "Dash Pattern, Focal Stroke, Eyedropper Picks Up";
+        let dash_in_view = |shapes: &[egui::epaint::ClippedShape], point: egui::Pos2| {
+            // The checkbox sits left of its label, so the label's own clip cannot hold the checkbox's point: the label must be
+            // painted whole inside its clip (so the dialog's viewport has not cut it off) on the checkbox's row.
+            crate::tests::labels::painted_shapes(shapes).into_iter().any(|(shape, transform, clip)| {
+                let egui::Shape::Text(text) = shape else { return false };
+                let bounds = transform * text.galley.rect.translate(text.pos.to_vec2());
+                text.galley.text() == "Dash Pattern"
+                    && clip.y_range().contains(point.y)
+                    && bounds.left() >= clip.left() - 1.0
+                    && bounds.right() <= clip.right() + 1.0
+                    && bounds.top() >= clip.top() - 1.0
+                    && bounds.bottom() <= clip.bottom() + 1.0
+            })
+        };
+        if !dash_in_view(&h.output().shapes, h.get_by_label(dash_name).rect().center()) {
+            h.get_by_label("Focal Stroke, Eyedropper Picks Up").hover();
+            h.event(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -96.0),
+                phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers::NONE,
+                source: egui::MouseWheelSource::Unknown,
+            });
+            h.run_steps(8);
+        }
+        let dash = h.get_by_label(dash_name);
+        assert!(dash_in_view(&h.output().shapes, dash.rect().center()), "the Picks Up dash checkbox is in the dialog viewport");
+        dash.click();
         h.run_steps(2);
+        let pickup = field_of(h.state(), KIND, "pickUp");
+        assert_eq!(pickup.pointer("/appearance/stroke/dash").and_then(Value::as_bool), Some(false));
         h.get_by_label("OK").click();
         h.run_steps(3);
         let saved = h.state().session.prefs.eyedropper;
@@ -338,8 +369,11 @@ mod tests {
         assert_eq!(state(&apply["appearance"]), None);
         set_of(&mut app, KIND, "apply", apply).unwrap();
         set_of(&mut app, KIND, "sampleSize", json!("5")).unwrap();
+        assert_eq!(field_of(&app, KIND, "ignoreLockedLayers"), json!(false));
+        set_of(&mut app, KIND, "ignoreLockedLayers", json!(true)).unwrap();
         try_confirm(&mut app, KIND).unwrap();
         let o = app.session.prefs.eyedropper;
+        assert!(o.ignore_locked_layers);
         assert_eq!(
             (o.sample_size, o.apply.appearance.stroke.dash, o.apply.appearance.fill.color, o.pick_up.appearance.stroke.dash),
             (5, false, true, true)

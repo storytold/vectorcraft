@@ -972,6 +972,7 @@ pub(crate) mod testutil {
             keyboard_increment: 1.0,
             freeform_point: None,
             raster_sample: 1,
+            eyedropper_ignore_locked_layers: false,
             preview_bounds: false,
             scale_strokes: false,
             scale_symbol_art_strokes: false,

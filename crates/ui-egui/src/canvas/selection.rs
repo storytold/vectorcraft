@@ -615,7 +615,7 @@ pub(super) fn eyedropper_hover(app: &mut VectorcraftApp, at: Point, mods: Mods, 
 
 /// What a tool's hover object depends on: the tool, the point, the keys held, the document as it is, the selection and
 /// isolation, the tool's options (an armed pick), the paint defaults and the selected gradient stop, the selection
-/// tolerance, Object Selection and Type Object Selection by Path Only, Eyedropper Options (the raster sample size),
+/// tolerance, Object Selection and Type Object Selection by Path Only, Eyedropper Options (raster sample size and whether locked layers are ignored),
 /// whether guides show and are locked, and the view's zoom and Outline mode: everything the tool's context gives a click
 /// that can change what it acts on.
 #[derive(Clone, Debug, PartialEq)]
