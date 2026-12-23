@@ -711,6 +711,23 @@ fn a_sectioned_module_s_imports_and_exports_are_checked_before_it_runs() {
     assert_eq!(p.run(INPUT.as_bytes(), b"{}").unwrap(), INPUT.as_bytes());
 }
 
+/// A tool whose initial memory is past the smaller limit of a tool's runs doesn't load, whichever
+/// way its manifest is read.
+#[test]
+fn a_tool_s_initial_memory_fits_the_limit_of_its_runs() {
+    let manifest =
+        r#"{"id":"test.tool.memory","name":"T","version":"1.0.0","abi":1,"api":8,"kind":"tool","toolGroup":"pen","permissions":["ui.tool"]}"#;
+    let most = (vectorcraft_plugins::tool::MAX_MEMORY >> 16) as u32;
+    for text in [tpl::module, tpl::sectioned] {
+        let load = |pages: u32| Plugin::load(&build(&text(manifest, tpl::ECHO, "", pages)), Limits::default());
+        assert!(load(most).is_ok());
+        let e = load(most + 1).unwrap_err().to_string();
+        assert!(e.contains("the module's initial memory"), "{e}");
+    }
+    let e = Plugin::load_checked(&build(&tpl::module(manifest, tpl::ECHO, "", most + 1)), Limits::default(), manifest.as_bytes()).unwrap_err();
+    assert!(e.to_string().contains("the module's initial memory"), "{e}");
+}
+
 /// Progress is clamped and passed on to the caller's sink as a share; the run's last report is kept.
 #[test]
 fn progress_reports_are_clamped_and_reach_the_caller() {
@@ -1336,6 +1353,43 @@ fn a_handler_and_its_start_function_share_the_event_budget() {
     assert!(plugin(0, k).run_event(event, None).0.is_ok());
     let e = plugin(k, k).run_event(event, None).0.unwrap_err().to_string();
     assert!(e.contains("instruction budget"), "{e}");
+}
+
+/// The start function, both `vc_alloc` calls and `vc_run` of a tool share one event's budget of
+/// 200,000 instructions: work that fits it in any one of them doesn't fit twice.
+#[test]
+fn a_tool_s_start_function_allocations_and_run_share_the_event_budget() {
+    let manifest =
+        r#"{"id":"test.tool.shared","name":"T","version":"1.0.0","abi":1,"api":8,"kind":"tool","toolGroup":"pen","permissions":["ui.tool"]}"#;
+    let run = |start: u32, alloc: u32, run: u32| {
+        let extra = format!(
+            r#"(func $burn (param $k i32) (block $b (loop $l
+      (br_if $b (i32.eqz (local.get $k)))
+      (local.set $k (i32.sub (local.get $k) (i32.const 1)))
+      (br $l))))
+  (func $s (call $burn (i32.const {start}))) (start $s)"#
+        );
+        let text = tpl::module(manifest, &format!("(call $burn (i32.const {run})) {}", tpl::ECHO), &extra, 1);
+        let grow = "(local.set $old (memory.grow";
+        assert_eq!(text.matches(grow).count(), 1, "`vc_alloc` grows memory once");
+        let text = text.replace(grow, &format!("(call $burn (i32.const {alloc})) {grow}"));
+        let limits = Limits { fuel_base: 200_000, fuel_per_byte: 0, ..Limits::default() };
+        Plugin::load(&build(&text), limits).unwrap().run(b"{}", b"{}")
+    };
+    let over = || Err(Error::Limit(INSTRUCTION_BUDGET.into()));
+    // The most loop turns, doubling, that fit the budget in `vc_run` alone.
+    let mut k = 1u32 << 8;
+    while run(0, 0, k * 2).is_ok() {
+        k *= 2;
+        assert!(k < 1 << 30, "a run that never runs out of its budget");
+    }
+    assert_eq!(run(0, 0, k * 2), over());
+    let done = || Ok(b"{}".to_vec());
+    assert_eq!((run(k, 0, 0), run(0, k / 2, 0), run(0, 0, k)), (done(), done(), done()), "each alone fits");
+    assert_eq!(run(k, 0, k), over(), "the start function and `vc_run`");
+    assert_eq!(run(0, k, 0), over(), "the two `vc_alloc` calls");
+    assert_eq!(run(k, k / 2, 0), over(), "the start function and `vc_alloc`");
+    assert_eq!(run(0, k / 2, k), over(), "`vc_alloc` and `vc_run`");
 }
 
 /// A heavy filter installs once the user agrees, which loading a folder doesn't ask: it is skipped
