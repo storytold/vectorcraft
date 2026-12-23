@@ -77,6 +77,33 @@ fn a_reused_pixel_raster_charges_its_symbols_again() {
     assert!(warm.pixels == cold.pixels);
 }
 
+/// Feather on a stroke that scatters symbols draws them a second time to measure what they cover.
+/// It charges them once, as a blur of the same stroke does.
+#[test]
+fn feather_on_scattered_symbols_charges_them_once() {
+    let feather = ("stylize.feather", json!({"radius": 1}));
+    let [blurred, feathered] = [blur(), feather].map(|(id, params)| {
+        let mut d = doc();
+        let art = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Square".into(), xf: Affine::IDENTITY });
+        let mut lib = vectorcraft_brush::library(&d);
+        let scatter = vectorcraft_brush::Scatter { art, ..Default::default() };
+        lib.push(vectorcraft_brush::Brush { name: "Squares".into(), kind: vectorcraft_brush::BrushKind::Scatter(scatter) });
+        vectorcraft_brush::store(&mut d, &lib);
+        let mut ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+        let st = ap.stroke_mut().unwrap();
+        st.brush = Some("Squares".into());
+        st.effects.push(Effect { id: id.into(), params, visible: true });
+        let n = Node::path(d.alloc_id(), shapes::line((20.0, 30.0).into(), (80.0, 30.0).into()), ap);
+        let layer = Some(d.layers[0].id);
+        d.insert(layer, 0, n).unwrap();
+        let mut r = Renderer::new();
+        draw(&mut r, &d, 1000, &plain());
+        r.symbol_nodes - (MAX_SYMBOL_NODES - 1000)
+    });
+    assert!(blurred > 0, "the brush draws symbols");
+    assert_eq!(feathered, blurred);
+}
+
 /// A drop shadow reused from its cache charges the symbols of its silhouette again.
 #[test]
 fn a_reused_shadow_charges_its_symbols_again() {

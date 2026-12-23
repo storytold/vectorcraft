@@ -12,7 +12,8 @@ use std::borrow::Cow;
 use vectorcraft_doc::MAX_SYMBOL_NODES;
 
 use super::Renderer;
-use super::entries::{Content, Kept, KeptBands};
+use super::entries::{Content, Kept, KeptBands, KeptMode};
+use super::pixels::DrawWork;
 use super::raster::{BandPixels, BandRecord};
 
 #[cfg(test)]
@@ -97,8 +98,8 @@ pub(super) struct ImageCharge {
     band_draw: Option<u64>,
 }
 
-/// The charges of the images that a content's draws keep, by image and opacity mode.
-type KeptCharges = [Option<ImageCharge>; 4];
+/// The charges of the images that a content's draws keep, by image and [`KeptMode`].
+type KeptCharges = [Option<ImageCharge>; 6];
 
 /// Whether draws that find the images charged as `a` and as `b` charge and show the same.
 fn same_charges(a: &KeptCharges, b: &KeptCharges) -> bool {
@@ -112,14 +113,16 @@ fn same_charges(a: &KeptCharges, b: &KeptCharges) -> bool {
 impl Content<'_> {
     /// The charges of the images its draws keep ([`Content::kept`], [`Content::split`]).
     fn kept_charges(&self) -> KeptCharges {
-        let of = |kept: Option<&Kept>, mode| kept.and_then(|k| k.charge(mode).get());
-        [of(self.kept, false), of(self.kept, true), of(self.split, false), of(self.split, true)]
+        let of = |kept: Option<&Kept>| KeptMode::ALL.map(|mode| kept.and_then(|k| k.charge(mode).get()));
+        let ([a, b, c], [d, e, f]) = (of(self.kept), of(self.split));
+        [a, b, c, d, e, f]
     }
 
     fn set_kept_charges(&self, charges: &KeptCharges) {
-        for (i, charge) in charges.iter().enumerate() {
-            if let Some(kept) = if i < 2 { self.kept } else { self.split } {
-                kept.charge(i % 2 == 1).set(*charge);
+        for (kept, charges) in [self.kept, self.split].into_iter().zip(charges.chunks(KeptMode::ALL.len())) {
+            let Some(kept) = kept else { continue };
+            for (mode, charge) in KeptMode::ALL.into_iter().zip(charges) {
+                kept.charge(mode).set(*charge);
             }
         }
     }
@@ -274,10 +277,10 @@ impl Renderer {
     /// reused raster can have charged it already: it then draws from the totals it was charged at,
     /// and charges nothing more. The placements that share `kept` each draw and charge an image
     /// that it doesn't hold.
-    pub(super) fn charge_image_once<T>(&mut self, kept: Option<&Kept>, coverage_opacity: bool, draw: impl FnOnce(&mut Self) -> T) -> T {
-        let Some(kept) = kept.filter(|k| k.image(coverage_opacity).borrow().is_none()) else { return draw(self) };
+    pub(super) fn charge_image_once<T>(&mut self, kept: Option<&Kept>, mode: KeptMode, draw: impl FnOnce(&mut Self) -> T) -> T {
+        let Some(kept) = kept.filter(|k| k.image(mode).borrow().is_none()) else { return draw(self) };
         let now = self.work_counts();
-        let charged = kept.charge(coverage_opacity).get();
+        let charged = kept.charge(mode).get();
         let start = charged.map_or(now, |c| c.start);
         self.set_work_counts(start);
         let outer = std::mem::replace(&mut self.work_asked, WorkAsked { most: start, left_out: false });
@@ -287,20 +290,20 @@ impl Renderer {
         let out = draw(self);
         let drawn = self.end_band_record(record);
         let work = self.end_work(start, outer);
-        if !kept.shared || kept.image(coverage_opacity).borrow().is_some() {
+        if !kept.shared || kept.image(mode).borrow().is_some() {
             let (pixels, band_draw) = self.share_recorded_draw(drawn, freed);
-            *kept.bands(coverage_opacity).borrow_mut() = KeptBands { pixels, draw: band_draw };
-            kept.work(coverage_opacity).set(work);
+            *kept.bands(mode).borrow_mut() = KeptBands { pixels, draw: band_draw };
+            kept.work(mode).set(work);
             let charge = match charged {
                 Some(charge) => Some(ImageCharge { band_draw, ..charge }),
                 None => (!work.is_empty() || band_draw.is_some()).then(|| ImageCharge {
                     start,
                     left_out: work.left_out,
-                    grid: kept.holds_grid(coverage_opacity),
+                    grid: kept.holds_grid(mode),
                     band_draw,
                 }),
             };
-            kept.charge(coverage_opacity).set(charge);
+            kept.charge(mode).set(charge);
         } else if let Some(freed) = freed {
             self.restore_shared_draw(freed);
         }
@@ -310,12 +313,33 @@ impl Renderer {
         out
     }
 
+    /// Draw `content` in `opts` again with `draw`, from the totals its image was charged at when it
+    /// keeps one, else from those in `before`. The two draws are charged as one, at the larger
+    /// symbol totals and with the band pixels of the first.
+    pub(super) fn charge_with_last_draw<T>(
+        &mut self,
+        content: &Content,
+        opts: &crate::RenderOptions,
+        before: &DrawWork,
+        draw: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let last = self.draw_work();
+        self.set_draw_work(before);
+        if let Some(charge) = content.kept.and_then(|k| k.charge(KeptMode::of(opts)).get()) {
+            self.set_work_counts(charge.start);
+        }
+        let out = draw(self);
+        let last = last.with_most_work(&self.draw_work());
+        self.set_draw_work(&last);
+        out
+    }
+
     /// Charge a reuse of the image `kept` holds. Its symbols are charged when the draw that made it
     /// was taken back ([`Self::undo_raster_work`]). Its band pixels are charged once in each pass and
     /// recorded in every draw that holds the image.
-    pub(super) fn charge_kept_image(&mut self, kept: &Kept, coverage_opacity: bool) {
-        let KeptBands { mut pixels, draw: band_draw } = kept.bands(coverage_opacity).borrow().clone();
-        let charge = kept.charge(coverage_opacity);
+    pub(super) fn charge_kept_image(&mut self, kept: &Kept, mode: KeptMode) {
+        let KeptBands { mut pixels, draw: band_draw } = kept.bands(mode).borrow().clone();
+        let charge = kept.charge(mode);
         if let Some(charged) = charge.get() {
             if let (Some(from), Some(to)) = (band_draw, charged.band_draw)
                 && from != to
@@ -323,9 +347,9 @@ impl Renderer {
                 pixels.renumber(from, to);
             }
         } else {
-            let work = kept.work(coverage_opacity).get();
+            let work = kept.work(mode).get();
             if !work.is_empty() || band_draw.is_some() {
-                let grid = kept.holds_grid(coverage_opacity);
+                let grid = kept.holds_grid(mode);
                 charge.set(Some(ImageCharge { start: self.work_counts(), left_out: work.left_out, grid, band_draw }));
                 self.repeat_work(&work);
             }
