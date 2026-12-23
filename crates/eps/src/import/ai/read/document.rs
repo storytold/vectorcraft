@@ -1506,6 +1506,7 @@ impl<'a> Reader<'a> {
             return Err("its large canvas scale comes after symbols that hold type".into());
         }
         self.order_symbols();
+        self.unclip_deep_linked_type();
         drop_commented_copies(&mut self.doc.layers, &self.hidden_ids);
         self.paint_slot_frames();
         super::on_path::apply(&mut self.doc, &self.on_path);

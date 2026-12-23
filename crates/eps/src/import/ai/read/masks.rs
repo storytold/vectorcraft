@@ -4,7 +4,8 @@
 //! layer, its clipping path a copy of the mask's.
 
 use super::types::{Frame, Kind, MAX_NODES};
-use super::{Arc, Node, NodeKind, Reader};
+use super::{Arc, Node, NodeId, NodeKind, Reader};
+use vectorcraft_doc::TextKind;
 
 /// The note for a file with a multi-layer mask.
 pub(crate) const PER_LAYER: &str = "a mask that covers several layers comes in as a clipping group in each layer it covers";
@@ -14,13 +15,40 @@ pub(crate) const PER_LAYER: &str = "a mask that covers several layers comes in a
 pub(super) struct MultiMask {
     /// The mask's clipping path, once `Md` has defined it.
     mask: Option<Node>,
-    /// What each copy of the mask adds to the objects read: its objects and their points.
+    /// Is the mask the group of the frames of one linked text object, its first frame last?
+    linked: bool,
+    /// What each copy of the mask adds to the objects read ([`copy_weight`]).
     weight: usize,
     /// How many frames were open when the masked objects started in the frame they go in; 0
     /// outside the layers, until a layer starts.
     depth: usize,
     /// Where the masked objects start among that frame's children.
     start: usize,
+}
+
+/// What a copy of `mask` holds: its objects and those of their opacity masks, the points of paths and of type's frames and
+/// paths, and type's characters, runs, paragraph styles and tab stops. The story of linked type is laid out again through
+/// its `areas` frames in every copy: its characters count once for each.
+fn copy_weight(mask: &Node, areas: usize) -> usize {
+    let mut weight = 0usize;
+    mask.walk(&mut |n| {
+        let own = match &n.kind {
+            NodeKind::Path { path, .. } => path.anchor_count(),
+            NodeKind::Text(t) => {
+                let points = match &t.kind {
+                    TextKind::Area { frame: path } | TextKind::OnPath { path, .. } => path.anchor_count(),
+                    TextKind::Point => 0,
+                };
+                let characters: usize = t.runs.iter().map(|r| r.text.chars().count()).sum();
+                let styles = t.paras.iter().chain([&t.para]).fold(t.runs.len(), |sum, p| sum.saturating_add(1 + p.tabs.len()));
+                points.saturating_add(characters.saturating_mul(areas)).saturating_add(styles)
+            }
+            _ => 0,
+        };
+        let masked = n.extras().mask.as_ref().map_or(0, |m| copy_weight(&m.art, 1));
+        weight = weight.saturating_add(1).saturating_add(own).saturating_add(masked);
+    });
+    weight
 }
 
 impl Reader<'_> {
@@ -50,7 +78,7 @@ impl Reader<'_> {
         }
         self.end_path_quietly();
         let start = self.frames.last().map_or(0, |f| f.children.len());
-        self.multi_mask = Some(MultiMask { mask: None, weight: 0, depth: self.frames.len(), start });
+        self.multi_mask = Some(MultiMask { mask: None, linked: false, weight: 0, depth: self.frames.len(), start });
         Ok(())
     }
 
@@ -69,13 +97,33 @@ impl Reader<'_> {
         let Some(at) = f.clips.iter().copied().filter(|i| *i >= start && *i < f.children.len()).max() else {
             return Err("a multi-layer mask needs one clipping path".into());
         };
-        let mut mask = f.children.remove(at);
-        f.clips.retain(|i| *i != at);
+        // Type in linked areas is one mask: its frames, one after another, go into it together.
+        let thread = f.children.get(at).and_then(|n| self.linked_clips.get(&n.id)).copied();
+        let same = |n: &Node| thread.is_some() && self.linked_clips.get(&n.id).copied() == thread;
+        let before = f.children.get(start..at).map_or(0, |c| c.iter().rev().take_while(|n| same(n)).count());
+        let mut frames: Vec<Node> = f.children.drain(at - before..=at).collect();
+        let taken = frames.len();
+        f.clips.retain(|i| !(at - before..=at).contains(i));
         for i in &mut f.clips {
             if *i > at {
-                *i -= 1;
+                *i -= taken;
             }
         }
+        let at = at - before;
+        let mut mask = match (frames.pop(), frames.is_empty()) {
+            (Some(n), true) => n,
+            (Some(n), false) => {
+                frames.push(n);
+                self.linked_type_group(frames)
+            }
+            (None, _) => return Err("a multi-layer mask needs one clipping path".into()),
+        };
+        // The document holds only copies of the mask, each with a thread of its own.
+        let thread = self.linked_type_in(&mask);
+        if let Some(k) = thread.and_then(|first| self.doc.text_threads.iter().rposition(|t| t.first() == Some(&first))) {
+            self.doc.text_threads.remove(k);
+        }
+        let linked = thread.is_some();
         // The mask's fill paints once, where its path is, under the objects masked after it: it stays a path of its own
         // among them, and the copies of the mask in each layer it covers have no fill.
         if let Some(fill) = self.fill_apart(&mut mask) {
@@ -90,13 +138,10 @@ impl Reader<'_> {
                 }
             }
         }
-        let mut weight = mask.count_with_masks();
-        mask.walk(&mut |n| {
-            if let NodeKind::Path { path, .. } = &n.kind {
-                weight = weight.saturating_add(path.anchor_count());
-            }
-        });
+        let areas = if linked { mask.children().map_or(1, Vec::len) } else { 1 };
+        let weight = copy_weight(&mask, areas);
         if let Some(m) = self.multi_mask.as_mut() {
+            m.linked = linked;
             m.weight = weight;
             m.mask = Some(mask);
         }
@@ -165,8 +210,10 @@ impl Reader<'_> {
         if m.depth != self.frames.len() {
             return Err("a group crosses a multi-layer mask".into());
         }
-        let Some(mut mask) = m.mask.clone() else { return Err("a multi-layer mask's operators are out of order".into()) };
-        let (start, weight) = (m.start, m.weight);
+        if m.mask.is_none() {
+            return Err("a multi-layer mask's operators are out of order".into());
+        }
+        let (start, weight, linked) = (m.start, m.weight, m.linked);
         let Some(f) = self.frames.last_mut() else { return Ok(()) };
         if start >= f.children.len() {
             return Ok(());
@@ -184,7 +231,18 @@ impl Reader<'_> {
             if self.nodes > MAX_NODES {
                 return Err(format!("it has more than {MAX_NODES} objects"));
             }
+            // The copy is made once its weight is known to fit.
+            let Some(mut mask) = self.multi_mask.as_ref().and_then(|m| m.mask.clone()) else {
+                return Err("a multi-layer mask's operators are out of order".into());
+            };
             self.reid(&mut mask);
+            if linked && let Some(frames) = mask.children() {
+                let thread: Vec<NodeId> = frames.iter().rev().map(|n| n.id).collect();
+                if let [first, ..] = thread.as_slice() {
+                    self.linked_clips.extend(thread.iter().map(|id| (*id, *first)));
+                }
+                self.doc.text_threads.push(thread);
+            }
             let children = std::iter::once(mask).chain(kids).map(Arc::new).collect();
             let group = Node::new(self.doc.alloc_id(), NodeKind::Group { children, clip: true });
             if let Some(f) = self.frames.last_mut() {

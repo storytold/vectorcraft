@@ -786,6 +786,9 @@ struct Reader<'a> {
     slot_frames: HashMap<NodeId, Option<BezPath>>,
     /// [`Structure::type_clips`].
     type_clips: HashMap<NodeId, NodeId>,
+    /// The frames of type in linked areas used as a mask, each with its thread's first frame: they
+    /// are one clipping path ([`Self::group_linked_type`]).
+    linked_clips: HashMap<NodeId, NodeId>,
     /// Groups made around one legacy text slot with its own state.
     legacy_slot_groups: HashSet<NodeId>,
     /// Groups replaced by their clipping text slots, for remapping XML ids in one pass.
@@ -1055,6 +1058,7 @@ impl<'a> Reader<'a> {
             painted_frames: HashMap::new(),
             slot_frames: HashMap::new(),
             type_clips: HashMap::new(),
+            linked_clips: HashMap::new(),
             legacy_slot_groups: HashSet::new(),
             legacy_slot_ids: HashMap::new(),
             legacy_left_out: HashSet::new(),
