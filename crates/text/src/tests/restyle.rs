@@ -6,7 +6,7 @@ use vectorcraft_doc::text::TypeStyles;
 use vectorcraft_doc::{CharStyle, GlyphChoice, ParaStyle, TextRun, TextStyleDef};
 
 use super::point;
-use crate::edit::{replace_plain, restyle_paragraphs};
+use crate::edit::{ParagraphEdit, replace_plain, replace_text, restyle_paragraphs};
 
 fn sized(size: f64) -> CharStyle {
     CharStyle { size, ..CharStyle::default() }
@@ -70,4 +70,21 @@ fn an_edit_gives_characters_the_style_of_the_paragraph_they_are_in() {
     assert_eq!(replace_plain(&mut t, 3, 4, " ", &styles), 4);
     let looks: Vec<_> = t.runs.iter().map(|r| (r.text.as_str(), r.style.size)).collect();
     assert_eq!(looks, [("one ", plain), ("t", 40.0), ("wo", plain)]);
+}
+
+/// Text left empty in another paragraph style keeps the look of that style for the type typed next,
+/// but not when the edit gave it runs with a look of their own.
+#[test]
+fn an_edit_that_empties_the_text_leaves_it_the_style_of_its_paragraph() {
+    let body = TextStyleDef { char_attrs: json!({"size": 24.0}).as_object().cloned().unwrap(), ..TextStyleDef::new("Body", Default::default()) };
+    let styles = TypeStyles::new(&[], &[body], CharStyle::default());
+    for (plain, size) in [(true, 24.0), (false, styles.base(None).size)] {
+        let mut t = point("one", styles.base(None));
+        let edit = ParagraphEdit::of(&t, 0, 3);
+        let caret = replace_text(&mut t, 0, 3, "", None);
+        t.set_paragraph_styles(vec![ParaStyle { style_name: Some("Body".into()), ..Default::default() }]);
+        edit.follow(&mut t, caret, plain, &styles);
+        assert_eq!(t.plain_text(), "");
+        assert_eq!(t.runs.iter().map(|r| r.style.size).collect::<Vec<_>>(), [size], "plain: {plain}");
+    }
 }

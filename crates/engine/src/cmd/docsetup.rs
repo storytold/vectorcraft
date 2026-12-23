@@ -145,7 +145,7 @@ fn setup(s: &mut Session, p: &Value) -> Result<Value> {
                 // On a canvas that becomes infinite, Auto Size frames reach as far as it does. One that
                 // becomes standard keeps the infinite limit, so the check below sees what ends past its own.
                 let _limit = vectorcraft_doc::canvas::CoordLimit::set(crate::coord_limit().max(d.coord_limit()));
-                restamp_scripts(d);
+                restamp_scripts(d)?;
             }
             Ok(())
         },
@@ -338,28 +338,38 @@ pub(crate) fn position_in(setup: &DocSetup, p: CharPosition) -> CharPosition {
     }
 }
 
-/// After the superscript, subscript or small caps proportions changed: every run (and character or
-/// paragraph style) using them takes the new ones.
-fn restamp_scripts(d: &mut Document) {
-    let uses = |st: &CharStyle| st.position != CharPosition::Normal || st.small_caps.is_some();
-    let mut ids = vec![];
-    d.walk(|n| {
-        if let NodeKind::Text(t) = &n.kind
-            && t.runs.iter().any(|r| uses(&r.style))
-        {
-            ids.push(n.id);
-        }
-    });
+/// After the superscript, subscript or small caps proportions changed: every run (in the art, and in
+/// symbols, graph designs, patterns and brushes), graph label style, and character or paragraph
+/// style using them takes the new ones.
+fn restamp_scripts(d: &mut Document) -> Result<()> {
     let setup = d.setup.clone();
-    for id in ids {
-        if let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind) {
-            for st in t.runs.iter_mut().map(|r| &mut r.style).filter(|st| uses(st)) {
-                st.position = position_in(&setup, st.position);
-                st.small_caps = st.small_caps.map(|_| setup.small_caps_size);
-            }
-            super::typecmd::refresh_bounds(t);
+    // Does `st` use one of them? It then has the new ones.
+    let restamp = |st: &mut CharStyle| {
+        let uses = st.position != CharPosition::Normal || st.small_caps.is_some();
+        if uses {
+            st.position = position_in(&setup, st.position);
+            st.small_caps = st.small_caps.map(|_| setup.small_caps_size);
         }
-    }
+        uses
+    };
+    super::textstyles::each_node_with_text_mut(d, &mut |n| {
+        if let NodeKind::Text(t) = &mut n.kind {
+            let mut changed = false;
+            for r in &mut t.runs {
+                changed |= restamp(&mut r.style);
+            }
+            if changed {
+                super::typecmd::refresh_bounds(t);
+            }
+        }
+        if let Some(g) = n.extras_if_any().and_then(|e| e.graph.as_deref_mut()) {
+            let l = &mut g.label_styles;
+            for st in [&mut l.values, &mut l.categories, &mut l.legend].into_iter().flatten() {
+                restamp(st);
+            }
+        }
+        Ok(())
+    })?;
     // Styles store the character attributes they set by their serialized names. The paragraph styles
     // stay shared with other copies of the document when none sets one.
     let paras: &mut [vectorcraft_doc::TextStyleDef] =
@@ -374,6 +384,7 @@ fn restamp_scripts(d: &mut Document) {
             *v = json!(setup.small_caps_size);
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]

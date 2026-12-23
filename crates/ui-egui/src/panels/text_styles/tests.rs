@@ -254,6 +254,21 @@ fn a_character_that_differs_from_its_paragraph_style_marks_an_override() {
     assert!(!overridden(&mut app, Kind::Para, "Lead"), "the selected characters follow it");
 }
 
+/// The Character Styles panel marks the Normal style on a character that differs from what its
+/// paragraph style gives, also when Normal itself sets nothing.
+#[test]
+fn a_character_that_differs_from_its_paragraph_style_marks_the_normal_character_style() {
+    let (mut app, id, _ctx) = capture_app();
+    app.run("select.set", json!({"ids": [id.0]})).unwrap();
+    app.run("paraStyle.new", json!({"name": "Lead", "attrs": {}, "charAttrs": {"size": 24}})).unwrap();
+    app.run("paraStyle.apply", json!({"name": "Lead", "id": id.0, "clearOverrides": true})).unwrap();
+    assert!(!overridden(&mut app, Kind::Char, textstyles::NORMAL_CHAR));
+    app.run("text.setRangeStyle", json!({"id": id.0, "start": 2, "end": 6, "size": 40})).unwrap();
+    assert!(overridden(&mut app, Kind::Char, textstyles::NORMAL_CHAR));
+    app.run("text.setRangeStyle", json!({"id": id.0, "start": 2, "end": 6, "size": 24, "tracking": 80})).unwrap();
+    assert!(!overridden(&mut app, Kind::Char, textstyles::NORMAL_CHAR), "neither style sets the tracking");
+}
+
 /// Type with the look its styles give together overrides none of them: Normal under a paragraph
 /// style that sets a size, and a paragraph style's font settings under a character style's font.
 #[test]

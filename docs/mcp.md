@@ -10992,7 +10992,10 @@ one. `library.addToCharacterStyles {library?, item}` adds a character style to t
 applying it, so no text needs to be selected: a document style of that name with the same attributes is reused
 (`existing: true`, no undo step), and a name taken by other attributes gets a number, as `library.use` names it; a new
 style is one undo step. With either command, a character style's color linked to a swatch that is not a global or spot
-swatch of the document keeps the color it shows without the link. `library.renameItem {library?, kind, item, name}` renames an item in place, its group keeping it
+swatch of the document keeps the color it shows without the link. A character or paragraph style is kept with the
+patterns its characters are painted with and what their art uses. Either command adds the patterns the document lacks in
+the same undo step, and a pattern whose name the document gives another one gets a number. A reused style that gets back
+a pattern the document lost is a step too. `library.renameItem {library?, kind, item, name}` renames an item in place, its group keeping it
 (a graphic keeps its id); the name is trimmed and has 1 to 256 characters, another item of its kind with that name is
 an error, renaming an item to its own name writes nothing, and a rename is not a document undo step. Rename… in the
 panel's right-click menu runs it on a graphic, gradient, pattern, character style or paragraph style. A right-click on a
@@ -22254,9 +22257,10 @@ A paragraph style can also give its paragraphs' characters attributes: `charAttr
 `paraStyle.setAttrs` and `paraStyle.edit` takes the attributes `charStyle.new` takes, with the same checks (`{size,
 language, font_family, font_style, fill, …}`), and `paraStyle.list` and `library.get` return it.
 
-- `paraStyle.new` and `paraStyle.redefine` from selected type take the character attributes of the type there, except
-  those that its character style sets. Redefining [Normal Paragraph Style] takes only those that differ from what [Normal
-  Character Style] gives new type, so a later change of that style still reaches the type; where that style sets no
+- `paraStyle.new` and `paraStyle.redefine` from selected type take the character attributes of the type there. For an
+  attribute that the type's character style sets, they take the value new type in that paragraph style has.
+  Redefining [Normal Paragraph Style] takes only those that differ from what [Normal
+  Character Style] gives new type, so a later change of that style still reaches the type. Where no style sets
   `charAlign`, new type has the `charAlign` given, else the interface's. `paraStyle.new` given `attrs` or `charAttrs`
   sets only what they hold. `paraStyle.setAttrs` and `paraStyle.edit` keep the one of the two that is left out.
 - A character's look is [Normal Character Style], then the paragraph style's `charAttrs`, then its character style, then

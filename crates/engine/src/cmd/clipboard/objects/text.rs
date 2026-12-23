@@ -12,15 +12,14 @@ use std::num::NonZeroU32;
 
 use craft_geom::{Affine, Point, Rect};
 use craft_objects::model::{self as co, Fallback, Feature, Group, NodeKind as CoKind, SubPath};
-use serde::Serialize;
-use serde::de::DeserializeOwned;
-use vectorcraft_color::Paint;
+use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::text::{
     AreaOptions, CharPosition, FirstBaseline, GlyphForm, Justify, ParaDirection, ScriptMetrics, TabAlign, TypeStyles, VerticalAlign,
 };
 use vectorcraft_doc::{CharStyle, DocSetup, Node, NodeKind, ParaStyle, TabStop, TextKind, TextObject, TextRun, TextStyleDef};
 use vectorcraft_text::{FontDb, FontMatch};
 
+use super::super::Clipboard;
 use super::read::Reader;
 use super::write::{Mode, Writer, invertible, needs, on_plane};
 use crate::cmd::textstyles::{NORMAL_CHAR, NORMAL_PARA, char_attrs as char_style_attrs, para_attrs as para_style_attrs, with_attrs};
@@ -380,11 +379,13 @@ fn font(family: &str, style: &str) -> co::Font {
     f
 }
 
-/// `def`, a style of `defs`, with every attribute resolved: its attributes over the Normal style
-/// `normal` of `defs`, over the defaults.
-fn resolved<T: Serialize + DeserializeOwned + Default>(defs: &[TextStyleDef], normal: &str, def: &TextStyleDef) -> Option<T> {
-    let base = defs.iter().find(|d| d.name == normal).and_then(|n| with_attrs(&T::default(), &n.attrs, "clipboard").ok()).unwrap_or_default();
-    with_attrs(&base, &def.attrs, "clipboard").ok()
+/// The text styles of `clip` over the Normal ones and the default fill of the document it was
+/// copied in.
+pub(super) fn type_styles(clip: &Clipboard) -> TypeStyles {
+    let over = |normal: &Option<TextStyleDef>, defs: &[TextStyleDef]| normal.iter().chain(defs).cloned().collect::<Vec<_>>();
+    let normal = &clip.normal_type;
+    let default = CharStyle { fill: Paint::solid(normal.color.unwrap_or(Color::BLACK)), ..CharStyle::default() };
+    TypeStyles::new(&over(&normal.char_style, &clip.char_styles), &over(&normal.para_style, &clip.para_styles), default)
 }
 
 /// The character style table's entry for the clipboard's style `name`, added on first use; `None`
@@ -398,7 +399,9 @@ fn char_style_id(w: &mut Writer<'_>, name: &str) -> Option<co::CharStyleId> {
     }
     let clip = w.clip;
     let def = clip.char_styles.iter().find(|d| d.name == name)?;
-    let style: CharStyle = resolved(&clip.char_styles, NORMAL_CHAR, def)?;
+    // A style whose attributes do not read is left out.
+    with_attrs(&CharStyle::default(), &def.attrs, "clipboard").ok()?;
+    let style = w.styles.layered(None, Some(name));
     // A style has no place on the page; what its paint can't carry its text's fallbacks show.
     let attrs = char_attrs(w, &style, None, false, &mut Vec::new());
     w.payload.char_styles.push(co::CharStyle::new(name, attrs));
@@ -415,11 +418,13 @@ fn para_style_id(w: &mut Writer<'_>, name: &str) -> Option<co::ParaStyleId> {
     }
     let clip = w.clip;
     let def = clip.para_styles.iter().find(|d| d.name == name)?;
-    let style: ParaStyle = resolved(&clip.para_styles, NORMAL_PARA, def)?;
-    // The payload gives a style every character attribute or none, so one that sets some carries
-    // the others as its paragraphs have them.
-    let styles = TypeStyles::new(&clip.char_styles, &clip.para_styles, CharStyle::default());
-    let char = (!styles.para_attrs(Some(name)).is_empty()).then(|| char_attrs(w, &styles.base(Some(name)), None, false, &mut Vec::new()));
+    let normal = clip.normal_type.para_style.iter().chain(&clip.para_styles).find(|d| d.name == NORMAL_PARA);
+    let base = normal.and_then(|n| with_attrs(&ParaStyle::default(), &n.attrs, "clipboard").ok()).unwrap_or_default();
+    let style: ParaStyle = with_attrs(&base, &def.attrs, "clipboard").ok()?;
+    // The payload gives a style every character attribute or none, so one that sets some, itself or
+    // through the Normal paragraph style, carries the others as its paragraphs have them.
+    let given = (!w.styles.para_attrs(Some(name)).is_empty()).then(|| w.styles.base(Some(name)));
+    let char = given.map(|st| char_attrs(w, &st, None, false, &mut Vec::new()));
     w.payload.para_styles.push(co::ParaStyle { char, ..co::ParaStyle::new(name, para_attrs(&style, "")) });
     Some(co::ParaStyleId(table_id(w.payload.para_styles.len() - 1)))
 }
