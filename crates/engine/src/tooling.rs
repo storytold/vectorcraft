@@ -1611,9 +1611,17 @@ impl Session {
     }
 
     /// The active tool's picked points of the gradient meshes in the `ids` of `params`, in order.
-    /// Empty without `ids`, and when one of the meshes has no point picked.
+    /// Empty without `ids`, and when one of the meshes has no point picked, is locked or is no
+    /// longer selected: a tool keeps the picks of a mesh that was deselected.
     fn sampled_mesh_points(&self, params: &Value) -> Vec<(NodeId, usize)> {
         let ids: Vec<_> = params.get("ids").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_u64).map(NodeId).collect();
+        let takes_color = self.active().is_some_and(|st| {
+            let editable = st.doc.editable();
+            ids.iter().all(|id| st.selection.contains(*id) && editable(*id))
+        });
+        if !takes_color {
+            return vec![];
+        }
         let picked = crate::cmd::picked_mesh_points_of(self, &ids).unwrap_or_default();
         let mut points: Vec<_> = picked.into_iter().flat_map(|(id, points)| points.into_iter().map(move |i| (id, i))).collect();
         points.sort_unstable();

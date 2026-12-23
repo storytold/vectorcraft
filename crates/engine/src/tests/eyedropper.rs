@@ -1654,6 +1654,29 @@ fn a_screen_color_for_highlighted_characters_does_not_fill_the_whole_type() {
     assert_eq!(s.screen_sample_params(&target), None);
 }
 
+/// A screen color meant for picked mesh points is dropped when their mesh was deselected or locked before it arrived,
+/// though the Eyedropper keeps the picks.
+#[test]
+fn a_screen_color_for_picked_mesh_points_needs_their_mesh_selected() {
+    let mut s = session();
+    let m = rect(&mut s, 10.0);
+    s.execute("object.mesh.create", &json!({"ids": [m.0], "rows": 1, "cols": 1})).unwrap();
+    s.execute("select.set", &json!({"ids": [m.0]})).unwrap();
+    let view = ViewInfo::default();
+    s.select_tool("eyedropper", view).unwrap();
+    s.set_tool_option("meshPoints", &json!([{"id": m.0, "index": 1}]));
+    let target = s.tool_screen_sample(view).unwrap();
+    let params = Some(json!({"stroke": false, "ids": [m.0]}));
+    assert_eq!(s.screen_sample_params(&target), params);
+    s.active_mut().unwrap().selection.set([]);
+    assert_eq!(s.tool_options()["meshPoints"], json!([{"id": m.0, "index": 1}]), "the pick stays");
+    assert_eq!(s.screen_sample_params(&target), None, "deselected");
+    s.active_mut().unwrap().selection.set([m]);
+    assert_eq!(s.screen_sample_params(&target), params);
+    std::sync::Arc::make_mut(&mut s.active_mut().unwrap().doc).node_mut(m).unwrap().locked = true;
+    assert_eq!(s.screen_sample_params(&target), None, "locked");
+}
+
 /// A screen color goes to the selection even when a tool that paints with the chosen color is active when it arrives.
 #[test]
 fn a_screen_color_goes_to_the_selection_while_the_live_paint_bucket_is_active() {

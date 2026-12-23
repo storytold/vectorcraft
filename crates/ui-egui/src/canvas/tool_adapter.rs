@@ -356,9 +356,10 @@ pub(crate) struct ScreenPress {
     /// The uid of the document the press was made in.
     doc: Option<u64>,
     tool: &'static str,
-    /// The press, which the tool gets once it is let go in the window. `None` where the screen cannot be captured:
-    /// the tool then got the press at once.
-    held: Option<PointerEvent>,
+    /// The press and the view it was made in, which the tool gets once it is let go in the window: a zoom meanwhile
+    /// can bring a widget over the point. `None` where the screen cannot be captured: the tool then got the press at
+    /// once.
+    held: Option<(PointerEvent, ViewInfo)>,
 }
 
 impl ScreenPress {
@@ -372,7 +373,7 @@ impl ScreenPress {
         {
             return None;
         }
-        let held = crate::screen_color::available(app).then_some(ev);
+        let held = crate::screen_color::available(app).then_some((ev, view));
         Some(ScreenPress { doc: app.session.active().map(|d| d.uid), tool: app.session.tool_id(), held })
     }
 
@@ -383,13 +384,13 @@ impl ScreenPress {
 
     /// The press was let go at `at`: outside the window the screen is sampled there, and inside it the tool gets the
     /// press it waited for. A press whose tool or document is no longer the active one does nothing.
-    fn let_go(self, app: &mut VectorcraftApp, ctx: &egui::Context, at: egui::Pos2, view: ViewInfo) {
+    fn let_go(self, app: &mut VectorcraftApp, ctx: &egui::Context, at: egui::Pos2) {
         if !self.is_for(app) {
             return;
         }
         if crate::screen_color::outside_window(ctx, at) {
             crate::screen_color::released_outside(app, ctx, at, self.held.is_some());
-        } else if let Some(press) = self.held {
+        } else if let Some((press, view)) = self.held {
             dispatch(app, &press, view);
         }
     }
@@ -573,7 +574,7 @@ impl CanvasTool for SessionTool<'_> {
         let covered = self.covered(pointer);
         let screen_press = self.app().canvas.screen_press.take();
         if let Some(press) = screen_press {
-            press.let_go(&mut self.app(), &self.ctx, pointer.pos, self.view);
+            press.let_go(&mut self.app(), &self.ctx, pointer.pos);
         }
         // Carried art released off the canvas goes to the target the drag session resolves in this pass, a pane drawn
         // later in the pass included: the session delivers the drop in the next pass.

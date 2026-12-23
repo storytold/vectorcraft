@@ -1,6 +1,8 @@
 //! The Eyedropper's press on the canvas, let go in the window and outside it.
 
 use egui::{Key, Modifiers, Pos2, pos2, vec2};
+use vectorcraft_tools::distort::perspective::widget::WidgetPlace;
+use vectorcraft_tools::distort::perspective::{PerspectiveGrid, Plane};
 
 use super::{app, finish, paints, srgba, undo_len};
 use crate::tests::panel_harness::Panel;
@@ -143,6 +145,42 @@ fn a_press_let_go_in_the_window_copies_the_object_under_it() {
         assert_eq!((state(&panel).0.0, state(&panel).1), ("#ff0000".to_owned(), steps + 1), "dragged {dragged}");
         assert!(!panel.app().screen_pick.busy());
     }
+}
+
+/// A view that moves while the button is down, and brings the Plane Switching Widget over the point of the press, does
+/// not turn the click into one on the widget.
+#[test]
+fn a_waiting_press_keeps_the_view_it_was_made_in() {
+    let (mut panel, red) = canvas();
+    panel.app().run("perspective.grid.preset", json!({"kind": 2})).unwrap();
+    panel.app().select_tool("eyedropper");
+    let (grid, before) = (current_grid(&panel), state(&panel));
+    panel.press_at_next_frame(red);
+    assert!(panel.app().canvas.screen_press.is_some());
+    {
+        let mut app = panel.app();
+        let pressed = app.canvas_view().unwrap().to_doc(red);
+        let face = right_face(&app);
+        app.view_mut().unwrap().center += pressed - face;
+        let moved = right_face(&app);
+        assert!(moved.distance(pressed) < 0.1, "the widget came over the press: {moved:?}, {pressed:?}");
+    }
+    panel.release();
+    assert_eq!(current_grid(&panel).plane, grid.plane);
+    assert_eq!((state(&panel).0.0, state(&panel).1), ("#ff0000".to_owned(), before.1 + 1));
+}
+
+fn current_grid(panel: &Panel) -> PerspectiveGrid {
+    PerspectiveGrid::current(&panel.app().session.doc().unwrap().doc)
+}
+
+/// The center of the Plane Switching Widget's right face in the document.
+fn right_face(app: &VectorcraftApp) -> craft_geom::Point {
+    let (doc, view) = (&app.session.doc().unwrap().doc, app.view_info());
+    let place = WidgetPlace { screen: view.screen.as_ref(), corner: app.session.prefs.perspective_widget.position };
+    let (faces, _) = PerspectiveGrid::current(doc).widget_at(doc, 1.0 / view.zoom, place);
+    let (_, [a, _, c, _]) = faces.into_iter().find(|(plane, _)| *plane == Plane::Right).unwrap();
+    a.midpoint(c)
 }
 
 /// Escape ends the press: letting go outside the window afterward does nothing.
