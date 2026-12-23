@@ -22,6 +22,8 @@ mod home;
 pub(super) mod labels;
 mod last_filter;
 mod lifecycle;
+#[cfg(not(target_arch = "wasm32"))]
+mod lossy_exports;
 mod nativemenu;
 mod nativeoptions;
 mod numfields;

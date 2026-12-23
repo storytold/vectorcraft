@@ -570,6 +570,8 @@ pub struct Package {
     links_from: String,
     /// The document's file when `doc` was taken: links are looked for by name beside it.
     links_beside: String,
+    /// The file the document was read from, when reading it left things out: never written over.
+    lossy_source: Option<String>,
     stem: String,
     name: String,
     root: Option<PathBuf>,
@@ -628,9 +630,10 @@ fn prepare(s: &mut Session, p: &Value) -> Result<Package> {
     let doc = s.doc()?.doc.clone();
     let doc = if let std::borrow::Cow::Owned(kept) = super::fileio::with_readable_settings_folder(&doc) { std::sync::Arc::new(kept) } else { doc };
     let links_from = s.doc()?.links_from.clone().unwrap_or_else(|| doc_path.clone());
+    let lossy_source = super::fileio::lossy_source(s.doc()?, &Value::Null).map(|(source, _)| source);
     let scope = crate::file_access::ScopeHandle::capture();
-    let title = s.doc()?.title();
-    Ok(Package { o, links_beside: doc_path.clone(), doc_path, links_from, stem, name, root, title, info, doc, scope, replace_check: None })
+    let (title, links_beside) = (s.doc()?.title(), doc_path.clone());
+    Ok(Package { o, doc_path, links_from, links_beside, lossy_source, stem, name, root, title, info, doc, scope, replace_check: None })
 }
 
 impl Package {
@@ -644,8 +647,9 @@ impl Package {
                 text.replacen(&was, &now, 1)
             })
         };
-        let Self { info, doc, links_from, links_beside, .. } = earlier;
-        Self { info: info.map(renamed), doc, links_from, links_beside, ..self }
+        let Self { info, doc, links_from, links_beside, lossy_source, .. } = earlier;
+        let lossy_source = self.lossy_source.or(lossy_source);
+        Self { info: info.map(renamed), doc, links_from, links_beside, lossy_source, ..self }
     }
 
     /// The package, whose [`Package::write`] writes nothing into a folder and replies
@@ -678,7 +682,8 @@ fn collect_and_write(
     write: &mut dyn FnMut(&str, &[u8]) -> Result<()>,
     destinations: &mut Option<PackageDestinations>,
 ) -> Result<Value> {
-    let Package { o, doc_path, links_from, links_beside, stem, name, root, title: _, info, doc: original, scope: _, replace_check } = package;
+    let Package { o, doc_path, links_from, links_beside, lossy_source, stem, name, root, title: _, info, doc: original, scope: _, replace_check } =
+        package;
     let mut doc = (*original).clone();
     let doc_name = format!("{stem}.{}", vectorcraft_format::EXTENSION);
     let base = LinkBase { doc: Some(&links_beside), relative: Some(&links_from), alternate: None };
@@ -723,14 +728,13 @@ fn collect_and_write(
     let mut out = json!({ "files": files, "links": links, "fonts": fonts, "missingLinks": missing, "skippedFonts": skipped, "warnings": warnings });
     match root {
         Some(root) => {
-            // Never replace the open document or a file it links to: the folder may be the document's own.
-            let sources: Vec<&str> = std::iter::once(doc_path.as_str()).chain(copied_sources.iter().map(String::as_str)).collect();
+            // Never replace the open document, the file it was read from when reading it left things
+            // out, or a file it links to: the folder may be the document's own.
+            let sources: Vec<String> = std::iter::once(doc_path).chain(lossy_source).chain(copied_sources).collect();
             let paths: Vec<String> = entries.iter().map(|(rel, _)| root.join(rel).to_string_lossy().into_owned()).collect();
-            let guard = PackageDestinations {
-                paths: paths.iter().map(PathBuf::from).collect(),
-                sources: sources.iter().map(|source| source.to_string()).collect(),
-            };
+            let guard = PackageDestinations { paths: paths.iter().map(PathBuf::from).collect(), sources };
             guard.check_remaining(0)?;
+            let check = guard.checking();
             *destinations = Some(guard);
             let replaced = replaced(replace_check.as_ref(), paths.iter().map(String::as_str));
             if !replaced.is_empty() {
@@ -741,6 +745,8 @@ fn collect_and_write(
                 if let Some(dir) = path.parent() {
                     create_dir(&dir.to_string_lossy())?;
                 }
+                // Again right before the write: the path may lead to one of those files by now.
+                check(&path)?;
                 write(&path.to_string_lossy(), bytes)?;
             }
             out["folder"] = json!(root.to_string_lossy());
@@ -763,17 +769,23 @@ pub struct PackageDestinations {
 }
 
 impl PackageDestinations {
-    /// Refuse remaining destinations resolving to the original document or a collected source.
+    /// Refuse remaining destinations resolving to the original document, the file it was read from
+    /// when reading it left things out, or a collected source, as a hard link does too.
     pub fn check_remaining(&self, completed: usize) -> Result<()> {
-        let real: Vec<PathBuf> = self.sources.iter().filter_map(|source| std::fs::canonicalize(source).ok()).collect();
-        for path in self.paths.iter().skip(completed) {
-            if let Ok(dest) = std::fs::canonicalize(path)
-                && real.contains(&dest)
-            {
+        let check = self.checking();
+        self.paths.iter().skip(completed).try_for_each(|path| check(path))
+    }
+
+    /// The check of [`PackageDestinations::check_remaining`] for one destination, to run right
+    /// before each write. The files to keep are resolved once, here.
+    pub fn checking(&self) -> impl Fn(&Path) -> Result<()> + use<> {
+        let sources = super::fileio::KnownFiles::new(self.sources.iter().map(String::as_str));
+        move |path| {
+            if sources.contains(path) {
                 return Err(bad(C, format!("`{}` would be overwritten by the package: choose a different folder or name", path.display())));
             }
+            Ok(())
         }
-        Ok(())
     }
 }
 

@@ -766,6 +766,7 @@ fn run_queued(app: &mut VectorcraftApp, at: usize, queued: Queued) {
     let was = app.background.from_queue.replace(at);
     let answering = std::mem::take(&mut app.ui.answering_control);
     let foreground = std::mem::take(&mut app.background.foreground);
+    let allowed = crate::io::save::take_allowance(app);
     let recording = app.ui.recording.take();
     app.background.unrecorded = recording.is_some();
     if front.is_some() {
@@ -787,6 +788,8 @@ fn run_queued(app: &mut VectorcraftApp, at: usize, queued: Queued) {
     app.ui.recording = recording;
     app.background.unrecorded = false;
     app.background.foreground = foreground;
+    // What it may replace without asking ends with it.
+    crate::io::save::give_allowance(app, allowed);
     app.ui.answering_control = answering;
     app.background.from_queue = was;
     // A save that compares its file first asks nothing yet.
