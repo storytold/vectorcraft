@@ -16,9 +16,9 @@ fn os_opt_out_reconciles_only_unavailable_working_models() {
     let rgb = IccProfile::from_bytes(Some("Reconciliation RGB".into()), &icc::builtin_rgb_bytes(DISPLAY_P3).unwrap()).unwrap();
     let press = GenericCmyk::new(generic::swop_like());
     let separate = |l| press.from_lab(l, Intent::RelativeColorimetric, false);
-    let cmyk_bytes =
-        icc::encode(&icc::cmyk_profile("Reconciliation CMYK", press.paper_xyz(), icc::NO_COPYRIGHT, |c| press.to_lab_rel(c), separate, separate))
-            .unwrap();
+    let cmyk_bytes = icc::encode(
+        &icc::cmyk_profile("Reconciliation CMYK", press.paper_xyz(), icc::NO_COPYRIGHT, |c| press.to_lab_rel(c), separate, separate).unwrap(),
+    );
     let cmyk = IccProfile::from_bytes(None, &cmyk_bytes).unwrap();
     let settings = ColorSettings {
         rgb: rgb.name.clone(),
@@ -69,8 +69,8 @@ fn intents_parse_and_name() {
 }
 
 #[test]
-fn srgb_via_moxcms_matches_analytic() {
-    // The built-in sRGB ICC profile through moxcms agrees with our analytic sRGB maths.
+fn srgb_via_craft_cms_matches_analytic() {
+    // The built-in sRGB ICC profile through craft-cms agrees with our analytic sRGB maths.
     let p = icc::builtin_rgb(SRGB).unwrap();
     for rgb in [[0.2, 0.5, 0.8], [1.0, 0.0, 0.0], [0.5, 0.5, 0.5]] {
         let out = p.to_srgb(&rgb, Intent::RelativeColorimetric).unwrap();

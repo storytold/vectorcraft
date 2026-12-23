@@ -1910,6 +1910,9 @@ fn theme_picker_reads_symbol_art_and_nested_patterns() {
     let (cx, cy) = ((b.x0 + b.x1) / 2.0, (b.y0 + b.y1) / 2.0);
     assert_eq!(pick_theme(&mut s, json!({"picks": [{"at": [cx, cy]}]})), ["rgb 0 255 0"], "a click on the instance");
     assert_eq!(pick_theme(&mut s, json!({"picks": [{"rect": [cx, cy, cx + 1.0, cy + 1.0]}]})), ["rgb 0 255 0"], "a marquee");
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    std::sync::Arc::make_mut(&mut doc.symbols[0].art).visible = false;
+    assert_eq!(pick_theme(&mut s, json!({"picks": [{"at": [cx, cy]}]})), ["rgb 0 255 0"], "the art shows though its root is hidden");
     select_all(&mut s);
     run(&mut s, "edit.clear", json!({}));
     // Pattern "inner" of a red square fills a square, which becomes pattern "outer".

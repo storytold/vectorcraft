@@ -1244,6 +1244,27 @@ fn flushfile_skips_the_data_of_a_filter() {
     blue("currentfile 0 (%%EndPacket) /SubFileDecode filter flushfile\n<?xml version=\"1.0\"?><x a=\"(\"/>\n%%EndPacket\n0 0 1 setrgbcolor");
 }
 
+/// The end of ASCII85 data, `~>`, may have white space between its two characters, as when a writer
+/// breaks its line there: the program goes on right after it, not after the next `~>` in the file
+/// (#13948). Anything else between them is damage, not an end.
+#[test]
+fn ascii85_data_ends_at_an_end_split_by_white_space() {
+    for gap in ["", "\n", "\r", "\r\n", " \t\x0c\n\n "] {
+        // Read for its bytes, then the art after it, up to a second block with its end on one line.
+        check(&format!(
+            "/f currentfile /ASCII85Decode filter def f 9 string readstring\n!!*-'~{gap}>\n\
+             not exch <00010203> eq and /ok exch def\n\
+             currentfile /ASCII85Decode filter flushfile\n!!*-'~>\nok"
+        ));
+        // Skipped, in a file being run.
+        check(&format!(
+            "/ok false def currentfile 0 (endstream) /SubFileDecode filter cvx exec\n\
+             currentfile /ASCII85Decode filter flushfile\n!!*-'~{gap}>\n/ok true def\nendstream\nok"
+        ));
+    }
+    check("{ (!!*-'~\nx>) /ASCII85Decode filter 9 string readstring } stopped");
+}
+
 /// Executable files are untrusted programs too: running one inside itself stops at the nesting
 /// limit, and the program's own file runs once. Type laid out in a loop (`cshow` on a long
 /// string, `stringwidth` in `loop`) counts against the operation budget like the loop itself.

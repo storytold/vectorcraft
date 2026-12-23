@@ -33,7 +33,7 @@ const OPTIONS: [(&str, &str, &str); 4] = [
     ("replace", "Replace", "Swap the selected object for the file, keeping its place and transform"),
     (
         "showImportOptions",
-        "Show Import Options",
+        tl_later!("Show Import Options"),
         "Ask for each PDF, DXF or text file's import options before placing it; off, use the options chosen last",
     ),
 ];
