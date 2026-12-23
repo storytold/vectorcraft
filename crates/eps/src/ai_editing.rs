@@ -123,7 +123,9 @@
 //!   for area type and type on a path with its frame's path (`/Art :` … `; /ConfiningPath ,`), and
 //!   the text document after the document data (`%AI11_BeginTextDocument`, see
 //!   `writer::texts`), in the form the reader's `ate.rs` reads: the characters, the fonts, sizes,
-//!   leading, tracking, baseline shift, scales, solid fills and strokes and capitals of each run,
+//!   leading, tracking, baseline shift, scales, solid and pattern fills and strokes and capitals of
+//!   each run (a pattern as black that names an art style of one paint, `/SimpleStyle :`, which
+//!   holds the pattern and its place in the document),
 //!   the alignment, indents, spacing, hyphenation and direction of each paragraph, and the frame:
 //!   point type's point and matrix, area type's frame, rows, columns, gutters and first baseline,
 //!   type on a path's path and span, vertical type, and the frames a threaded story flows through.
@@ -156,9 +158,12 @@
 //!   (`%AI9_BeginArtStyles`, each `/KnownStyle :` with its name and a filter tree: a chain of the
 //!   stack of fills and strokes with the contents among them, the effects and the blend filter), the
 //!   Graphic Styles panel's first; the panel's order follows the palette (`%AI9_BeginArtStyleList`).
-//!   A fill filter fills by the non-zero rule (`0 /Bool (UseEvenOdd)`), so a filled object that
-//!   fills by the even-odd rule is written as its drawn look. A style is written only when the
-//!   reader reads it back as the object's appearance (or the graphic style's).
+//!   A fill filter fills by its object's rule (`UseEvenOdd`), which the object's own `XR` holds
+//!   too; the panel's styles fill by the non-zero rule, so an object filled by the even-odd rule
+//!   is written with a style of its own, without its link to a graphic style. A Pathfinder effect
+//!   on a group is its operation's `Command` number with the default Pathfinder Options; with other
+//!   options, the group is written as its drawn look. A style is written only when the reader reads
+//!   it back as the object's appearance (or the graphic style's).
 //! - Brushes, as the reader reads them (`brush.rs`, `style.rs`): the Brushes panel's brushes as
 //!   plug-in objects in a non-printing block after the symbols (`%AI8_BeginPluginObject`, the
 //!   plug-in's name, the brush's name, its parameters in strings that `-` continues and `.` ends),
@@ -193,7 +198,8 @@
 //! `%AI3_TemplateBox` holds the canvas's center in art space. What the form above can't hold is written as plain filled and stroked paths, each such
 //! loss a warning: type the text document can't hold (in opacity masks, pattern tiles, symbols and
 //! art cut to a clipping object, mirrored, turned or unevenly scaled area type and type on a path, inline graphics, ruby,
-//! gradient or pattern paint, an appearance of its own) as its outlines and its inline graphics'
+//! gradient paint, pattern paint in a symbol's definition or an envelope's contents or of a pattern that
+//! can't be written as a pattern, an appearance of its own) as its outlines and its inline graphics'
 //! art, the character and paragraph attributes the text document doesn't hold, freeform gradients, gradients
 //! along or across a stroke and gradients without stops, with more than 256 stops or without extent
 //! as their average color
@@ -366,7 +372,8 @@ fn export_held_inner(
     let scale = canvas_scale(doc);
     // The objects that may keep their effects in an art style, as they are before baking (not on
     // a large canvas, whose scale the styles' strokes and effects would need; there only the styles
-    // that link type's colors to their swatches are written, which hold no lengths).
+    // of type's paints are written: swatch links, which hold no lengths, and patterns, whose
+    // matrices come from the document at the canvas's scale).
     let styled = writer::styled_objects(doc);
     let (symbol_styled, pattern_styled) = writer::styled_definitions(doc);
     let own_styles = doc.graphic_styles != Document::new(1.0, 1.0).graphic_styles;
