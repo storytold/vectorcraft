@@ -24,7 +24,7 @@ use vectorcraft_doc::repeater::{
 };
 use vectorcraft_doc::repeater_recursion::RepeaterRecursion;
 use vectorcraft_doc::repeater_shapes::RepeaterShapes;
-use vectorcraft_doc::repeater_template::{RepeaterTemplate, TemplateArea, template_name};
+use vectorcraft_doc::repeater_template::{RepeaterTemplate, TemplateArea, template_name_in};
 use vectorcraft_doc::swatches::{node_paints, override_paints};
 use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind, PatternDef, RepeatKind, RepeatSpec, Shared};
 use vectorcraft_render::effects::{appearance_graphic_symbols, graphic_symbols, has_plugin_effect, is_geometry, reshaped_clip_outline};
@@ -200,7 +200,7 @@ fn template_from_group(doc: &Document, id: NodeId, cmd: &str) -> Result<Repeater
         .iter()
         .filter(|node| node.visible && !node.is_clipping_path())
         .filter_map(|node| {
-            let (name, bounds) = (template_name(node)?, node.geometric_bounds_with(&symbols)?);
+            let (name, bounds) = (template_name_in(node, Some(doc))?, node.geometric_bounds_with(&symbols)?);
             (bounds.width() > 0.0 && bounds.height() > 0.0).then(|| TemplateArea { name: name.to_owned(), bounds })
         })
         .collect();

@@ -1415,7 +1415,12 @@ impl Clipboard {
 
     /// `nodes` and the resources of `src` that `used` names (`library`: the brush library of `src`,
     /// read when a brush was used).
-    fn with_used(src: &Document, used: &Used, library: &OnceCell<Vec<Brush>>, nodes: Vec<Node>) -> Self {
+    fn with_used(src: &Document, used: &Used, library: &OnceCell<Vec<Brush>>, mut nodes: Vec<Node>) -> Self {
+        let symbol_variants: BTreeMap<_, _> = src.symbol_variants().into_iter().filter(|(name, _)| used.has(Res::Symbol, name)).collect();
+        let mut symbols: Vec<Symbol> = src.symbols.iter().filter(|s| used.has(Res::Symbol, &s.name)).cloned().collect();
+        if !symbol_variants.is_empty() {
+            nodes.iter_mut().chain(symbols.iter_mut().map(|s| Arc::make_mut(&mut s.art))).for_each(|n| src.name_template_sources(n));
+        }
         let pick = |r: Res, list: &[TextStyleDef]| list.iter().filter(|s| used.has(r, &s.name)).cloned().collect::<Vec<_>>();
         // Read when a brush was used.
         let brushes = match (used.names.get(&Res::Brush), library.get()) {
@@ -1438,14 +1443,14 @@ impl Clipboard {
         Self {
             composite_fonts: fonts.iter().filter(|f| used.families.contains(&f.name.to_lowercase())).cloned().collect(),
             images: src.images.iter().filter(|(k, _)| used.has(Res::Image, k)).map(|(k, b)| (k.clone(), b.clone())).collect(),
-            symbols: src.symbols.iter().filter(|s| used.has(Res::Symbol, &s.name)).cloned().collect(),
+            symbols,
             symbol_options: src
                 .symbols
                 .iter()
                 .filter(|s| used.has(Res::Symbol, &s.name))
                 .map(|s| (s.name.clone(), SymbolOptions::of(src, &s.name)))
                 .collect(),
-            symbol_variants: src.symbol_variants().into_iter().filter(|(name, _)| used.has(Res::Symbol, name)).collect(),
+            symbol_variants,
             patterns: src.patterns.iter().filter(|p| used.has(Res::Pattern, &p.name)).cloned().collect(),
             swatches: src.swatches_iter().filter(|w| used.carries(w)).cloned().collect(),
             graphic_styles: src.graphic_styles.iter().filter(|g| g.id != 0 && used.styles.contains(&g.id)).cloned().collect(),
@@ -1670,8 +1675,9 @@ impl Clipboard {
                         if let Some(o) = options {
                             o.give(d, &name);
                         }
-                        // Its base symbol is this document's own, while the document still has it.
-                        let of = |v: &&vectorcraft_doc::SymbolVariant| same_doc && d.symbols.iter().any(|s| s.name == v.of);
+                        // Its base symbol is this document's own, while the document still has it with
+                        // the replaced objects in their places.
+                        let of = |v: &&vectorcraft_doc::SymbolVariant| same_doc && d.variant_paths_hold(&def.art, v);
                         if let Some(v) = self.symbol_variants.get(&def.name).filter(of) {
                             d.set_symbol_variant(&name, Some(v));
                         }

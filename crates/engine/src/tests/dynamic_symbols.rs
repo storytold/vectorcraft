@@ -2014,6 +2014,61 @@ fn a_cut_instance_with_a_replaced_nested_symbol_is_pasted_linked() {
     assert_eq!(s.doc().unwrap().doc.symbols.len(), 3);
 }
 
+/// Pasting a cut instance after its symbol's art was put in another order keeps what the instance
+/// showed, as an instance of an ordinary symbol.
+#[test]
+fn a_cut_instance_keeps_its_look_when_its_symbols_objects_moved() {
+    let mut s = session();
+    let (inst, _) = card(&mut s);
+    s.execute("symbol.replace", &json!({"name": "Star", "ids": [inst.0], "path": [0]})).unwrap();
+    s.execute("select.set", &json!({"ids": [inst.0]})).unwrap();
+    s.execute("edit.cut", &json!({})).unwrap();
+    s.edit("Reorder", |d, _| {
+        let sym = d.symbols.iter_mut().find(|y| y.name == "Card").ok_or(EngineError::Other("no symbol".into()))?;
+        std::sync::Arc::make_mut(&mut sym.art).children_mut().unwrap().reverse();
+        Ok(())
+    })
+    .unwrap();
+    s.execute("edit.pasteInPlace", &json!({})).unwrap();
+    assert_eq!((pixel(&s, 30, 30), pixel(&s, 80, 30)), (RED, BLUE));
+    let d = &s.doc().unwrap().doc;
+    assert!(d.symbol_variants().is_empty());
+    assert_eq!(d.listed_symbols().count(), 4);
+}
+
+/// An unnamed instance with a replaced nested symbol is a Template Repeater's source for the area
+/// named after its dynamic symbol.
+#[test]
+fn a_changed_instance_fills_the_template_area_of_its_symbol() {
+    let mut s = session();
+    let (inst, other) = card(&mut s);
+    s.execute("symbol.replace", &json!({"name": "Star", "ids": [inst.0], "path": [0]})).unwrap();
+    s.execute("edit.clear", &json!({"ids": [other.0]})).unwrap();
+    let (area, boundary) = (square(&mut s, 110.0), square(&mut s, 150.0));
+    let group = id(&s.execute("object.group", &json!({"ids": [area.0]})).unwrap());
+    s.edit("Name", |d, _| {
+        d.node_mut(area).ok_or(EngineError::NoNode(area))?.name = Some("Card".into());
+        Ok(())
+    })
+    .unwrap();
+    let make = json!({"ids": [boundary.0, inst.0, group.0], "boundary": boundary.0, "geometry": "template", "templateId": group.0});
+    let repeater = id(&s.execute("object.repeater.make", &make).unwrap());
+    let NodeKind::Repeat(spec) = node(&s, repeater).kind else { panic!("a Repeater") };
+    let copies = spec.transforms(Some(&s.doc().unwrap().doc)).len();
+    assert_ne!(copies, 0);
+    // The copied Repeater keeps its copies in a document without the variant's link.
+    let clip = Clipboard::gather(&s.doc().unwrap().doc, vec![node(&s, repeater)]);
+    assert!(clip.bounds().is_some());
+    let d = clip.to_document();
+    let mut sources = vec![];
+    d.layers[0].walk(&mut |n| {
+        if let NodeKind::Repeat(spec) = &n.kind {
+            sources.push(spec.transforms(Some(&d)).len());
+        }
+    });
+    assert_eq!(sources, [copies]);
+}
+
 /// A graphic on a 3D object that draws a variant follows the variant's name when a symbol of it is
 /// renamed.
 #[test]

@@ -13,7 +13,7 @@ use craft_geom::Affine;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-use crate::symbol_overrides::{part_mut, short_path};
+use crate::symbol_overrides::{part, part_mut, short_path};
 use crate::{Document, Node, NodeId, NodeKind, Symbol};
 
 /// Document unknown key: `{ variantName: {of, swaps: [{path, symbol, scale}]} }`.
@@ -43,15 +43,18 @@ pub struct SymbolVariant {
 }
 
 impl Document {
-    fn stored_variant(&self, name: &str) -> Option<&serde_json::Value> {
-        self.unknown.get(SYMBOL_VARIANTS)?.get(name)
+    /// The variant stored for symbol `name`, when it reads.
+    fn stored_variant(&self, name: &str) -> Option<SymbolVariant> {
+        SymbolVariant::deserialize(self.unknown.get(SYMBOL_VARIANTS)?.get(name)?).ok()
     }
 
-    /// The symbol that `name` is a variant of; `None` for an ordinary symbol. A stored variant whose
-    /// base symbol is missing, or is a variant itself, counts as an ordinary symbol.
+    /// The symbol that `name` is a variant of; `None` for an ordinary symbol. A stored variant that
+    /// does not read, or whose base symbol is missing or is a variant itself, counts as an ordinary
+    /// symbol.
     pub fn variant_base(&self, name: &str) -> Option<&str> {
-        let of = self.stored_variant(name)?.get("of")?.as_str()?;
-        (of != name && self.stored_variant(of).is_none() && self.symbols.iter().any(|s| s.name == of)).then_some(of)
+        let of = self.stored_variant(name)?.of;
+        let base = self.symbols.iter().find(|s| s.name == of)?;
+        (of != name && self.stored_variant(&of).is_none()).then_some(base.name.as_str())
     }
 
     /// The symbol the Symbols panel shows for symbol `name`: its base when `name` is a variant, else
@@ -68,7 +71,70 @@ impl Document {
     /// What makes symbol `name` a variant; `None` for an ordinary symbol.
     pub fn symbol_variant(&self, name: &str) -> Option<SymbolVariant> {
         self.variant_base(name)?;
-        SymbolVariant::deserialize(self.stored_variant(name)?).ok()
+        self.stored_variant(name)
+    }
+
+    /// Do the paths of `v` still name the objects of its base symbol's art that they name in `art`,
+    /// the variant's own? The objects beside each one on the path must be of the same kinds. Those
+    /// that are not replaced must show the same symbols, and each replaced one must stand where its
+    /// replacement does.
+    pub fn variant_paths_hold(&self, art: &Node, v: &SymbolVariant) -> bool {
+        let Some(base) = self.symbols.iter().find(|s| s.name == v.of) else { return false };
+        let swap_at = |path: &[u32], i: usize| {
+            v.swaps.iter().find(|s| s.path.split_last().is_some_and(|(last, parents)| *last as usize == i && parents == path))
+        };
+        let alike = |own: &Node, copy: &Node, path: &[u32], i: usize| match (&own.kind, &copy.kind) {
+            (NodeKind::SymbolInstance { symbol: own, xf }, NodeKind::SymbolInstance { symbol: copy, xf: placed }) => match swap_at(path, i) {
+                Some(swap) => {
+                    // [`Self::art_with_swaps`] leaves an instance of the new symbol as it is.
+                    let [sx, sy] = if own == copy { [1.0, 1.0] } else { swap.scale };
+                    let moved = (*xf * Affine::scale_non_uniform(sx, sy)).as_coeffs();
+                    moved.iter().zip(placed.as_coeffs()).all(|(a, b)| (a - b).abs() < 1e-6)
+                }
+                None => own == copy,
+            },
+            (own, copy) => std::mem::discriminant(own) == std::mem::discriminant(copy),
+        };
+        v.swaps.iter().all(|swap| {
+            (0..swap.path.len()).all(|depth| {
+                let path = &swap.path[..depth];
+                let children = |art| part(art, path).and_then(Node::children);
+                let (Some(own), Some(copy)) = (children(&base.art), children(art)) else { return false };
+                own.len() == copy.len() && own.iter().zip(copy).enumerate().all(|(i, (own, copy))| alike(own, copy, path, i))
+            })
+        })
+    }
+
+    /// Name each unnamed source of the Template Repeaters in art `n` that draws a variant after its
+    /// base symbol, so that it matches its area in a document without the variant's link.
+    pub fn name_template_sources(&self, n: &mut Node) {
+        fn unnamed<'a>(d: &'a Document, n: &Node) -> Option<&'a str> {
+            let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return None };
+            let base = d.variant_base(symbol)?;
+            n.name.as_deref().is_none_or(str::is_empty).then(|| d.symbols.iter().find(|s| s.name == base).map_or("", |s| s.name.as_str()))
+        }
+        fn holds(d: &Document, n: &Node) -> bool {
+            matches!(&n.kind, NodeKind::Repeat(r) if r.template_layout() && r.source.iter().any(|s| unnamed(d, s).is_some()))
+                || n.extras().mask.as_ref().is_some_and(|m| holds(d, &m.art))
+                || n.children().into_iter().flatten().any(|c| holds(d, c))
+        }
+        if let NodeKind::Repeat(r) = &mut n.kind
+            && r.template_layout()
+        {
+            for source in &mut r.source {
+                if let Some(base) = unnamed(self, source) {
+                    Arc::make_mut(source).name = Some(base.to_string());
+                }
+            }
+        }
+        if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_deref_mut())
+            && holds(self, &mask.art)
+        {
+            self.name_template_sources(Arc::make_mut(&mut mask.art));
+        }
+        for c in n.children_mut().into_iter().flatten().filter(|c| holds(self, c)) {
+            self.name_template_sources(Arc::make_mut(c));
+        }
     }
 
     /// The document's variants with their names, in name order (empty for most documents).
@@ -151,7 +217,7 @@ impl Document {
         let has = |name: &str| self.symbols.iter().any(|s| s.name == name);
         let mut out = art.clone();
         for swap in swaps {
-            let nested = crate::symbol_overrides::part(&out, &swap.path).map(|n| &n.kind);
+            let nested = part(&out, &swap.path).map(|n| &n.kind);
             let Some(NodeKind::SymbolInstance { symbol: old, xf }) = nested else { continue };
             if *old == swap.symbol || !has(&swap.symbol) {
                 continue;
@@ -221,6 +287,38 @@ mod tests {
             assert_eq!(d.variant_base("Card variant"), None, "{of}");
             assert!(d.listed_symbols().any(|s| s.name == "Card variant"), "{of}");
         }
+    }
+
+    /// A stored variant whose replacements do not read is an ordinary symbol in every lookup.
+    #[test]
+    fn a_variant_that_does_not_read_is_an_ordinary_symbol() {
+        let mut d = doc();
+        d.unknown.insert(SYMBOL_VARIANTS.into(), serde_json::json!({ "Card variant": { "of": "Card", "swaps": [{ "path": "0" }] } }));
+        assert_eq!(d.variant_base("Card variant"), None);
+        assert_eq!(d.listed_symbols().count(), 4);
+        assert_eq!(d.symbol_family("Card"), ["Card"]);
+        d.set_symbol_variant("Dot", Some(&SymbolVariant { of: "Card variant".into(), swaps: vec![] }));
+        assert_eq!(d.variant_base("Dot"), Some("Card variant"), "it can have variants of its own");
+    }
+
+    /// The paths of a variant hold while the objects around them stay, and not once an object is put
+    /// in front of the replaced one.
+    #[test]
+    fn a_variants_paths_hold_until_an_object_moves_them() {
+        let mut d = doc();
+        let v = d.symbol_variant("Card variant").unwrap();
+        let art = d.art_with_swaps(&d.symbols[0].art, &v.swaps);
+        assert!(d.variant_paths_hold(&art, &v));
+        d.symbols[0].art = Arc::new(Node::group(NodeId(1), vec![instance(3, "Star"), instance(2, "Dot")]));
+        assert!(!d.variant_paths_hold(&art, &v));
+        let two = d.art_with_swaps(&Arc::new(Node::group(NodeId(1), vec![instance(2, "Dot"), instance(3, "Star")])), &v.swaps);
+        assert!(!d.variant_paths_hold(&two, &v), "Dot stands where Star stood");
+        let mut turned = Node::group(NodeId(1), vec![instance(2, "Dot")]);
+        if let NodeKind::SymbolInstance { xf, .. } = &mut Arc::make_mut(&mut turned.children_mut().unwrap()[0]).kind {
+            *xf = Affine::translate((30.0, 0.0)) * *xf;
+        }
+        d.symbols[0].art = Arc::new(turned);
+        assert!(!d.variant_paths_hold(&art, &v), "another Dot, elsewhere");
     }
 
     /// The new symbol takes the nested instance's place at its own natural size; a path that names no

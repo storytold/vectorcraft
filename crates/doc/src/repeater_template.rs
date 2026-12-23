@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::repeater::MAX_REPEATER_CELLS;
 use crate::repeater_path::STEP_SLACK;
-use crate::{Node, NodeKind};
+use crate::{Document, Node, NodeKind};
 
 /// A named object overrides the name of its symbol definition.
 pub fn template_name(node: &Node) -> Option<&str> {
@@ -16,6 +16,13 @@ pub fn template_name(node: &Node) -> Option<&str> {
         NodeKind::SymbolInstance { symbol, .. } => Some(symbol.as_str()),
         _ => None,
     })
+}
+
+/// [`template_name`] in `doc`: an unnamed instance of a symbol's variant has the symbol's name.
+pub fn template_name_in<'a>(node: &'a Node, doc: Option<&'a Document>) -> Option<&'a str> {
+    let name = template_name(node)?;
+    let own = node.name.as_deref().is_some_and(|own| !own.is_empty());
+    Some(doc.filter(|_| !own).map_or(name, |d| d.base_symbol(name)))
 }
 
 /// The named areas from the template group, snapshotted in its own centered frame.
