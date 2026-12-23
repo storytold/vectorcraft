@@ -843,6 +843,10 @@ struct Ctx {
     /// The first strong characters of each `<text>` read so far, by the `<text>`
     /// ([`Self::first_strong_rtl`]).
     strong: RefCell<HashMap<roxmltree::NodeId, Rc<FirstStrong>>>,
+    /// The language each element read so far sets ([`Self::language`]), by the element that sets
+    /// it. The styles of a `<use>` instance share it, so each value is read once however many
+    /// elements inherit it.
+    languages: Rc<RefCell<HashMap<roxmltree::NodeId, Option<String>>>>,
     /// The path each `<textPath>` read so far follows ([`Self::text_path`]); `None` where it has
     /// no usable one. The styles of a `<use>` instance share it, so each path is found and parsed
     /// once however many `<use>` elements show its text.
@@ -865,6 +869,8 @@ struct FollowedPath {
 thread_local! {
     /// How many times [`Ctx::read_text_path`] has read a `<textPath>`'s path on this thread.
     static TEXT_PATH_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// How many times [`Ctx::language`] has read an element's language tag on this thread.
+    static LANGUAGE_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// How many times [`Ctx::element`] has walked a document's elements on this thread.
     static ID_WALKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// When set, [`Ctx::element`] walks the document for each id instead of using the map, so
@@ -883,6 +889,7 @@ impl Ctx {
             weights: RefCell::default(),
             elems: RefCell::default(),
             strong: RefCell::default(),
+            languages: Rc::default(),
             paths: Rc::default(),
             ids: Rc::default(),
         };
@@ -906,6 +913,7 @@ impl Ctx {
             weights: RefCell::default(),
             elems: RefCell::default(),
             strong: RefCell::default(),
+            languages: self.languages.clone(),
             paths: self.paths.clone(),
             ids: self.ids.clone(),
         }
@@ -1103,7 +1111,15 @@ impl Ctx {
     /// The language of element `n`'s characters: the nearest element that sets one decides, also
     /// with a value that names none.
     fn language(&self, n: XNode) -> Option<String> {
-        self.lineage(n).find_map(own_language).and_then(char_language)
+        let (setter, tag) = self.lineage(n).find_map(|a| Some((a.id(), own_language(a)?)))?;
+        if let Some(known) = self.languages.borrow().get(&setter) {
+            return known.clone();
+        }
+        #[cfg(test)]
+        LANGUAGE_READS.set(LANGUAGE_READS.get() + 1);
+        let language = char_language(tag);
+        self.languages.borrow_mut().insert(setter, language.clone());
+        language
     }
 
     /// The computed `unicode-bidi` of element `n`, in lowercase. It is not inherited: `normal`
