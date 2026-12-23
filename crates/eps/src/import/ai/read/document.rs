@@ -1504,6 +1504,7 @@ impl<'a> Reader<'a> {
         self.order_symbols();
         drop_commented_copies(&mut self.doc.layers, &self.hidden_ids);
         self.paint_slot_frames();
+        self.name_ungrouped_type();
         super::on_path::apply(&mut self.doc, &self.on_path);
         let mut held = std::collections::HashSet::new();
         fn hold(n: &Node, held: &mut std::collections::HashSet<NodeId>) {
@@ -1731,6 +1732,7 @@ impl<'a> Reader<'a> {
             page_widths: Default::default(),
             canvas_scale: self.canvas_scale,
             symbols_own_size: self.symbols_own_size,
+            template_layers_flagged: self.template_layers_flagged,
             xml_ids: self.xml_ids,
             text_looks: self.text_looks.into_iter().map(|(group, slot)| (slot, group)).collect(),
             type_left_plain: self.type_left_plain,
