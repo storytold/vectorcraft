@@ -73,12 +73,23 @@ pub struct SimilarSearch {
     /// The document as it was, and what was selected in it.
     content: Arc<Document>,
     roots: Vec<NodeId>,
+    /// The part of the selection it compares, in document space; all of it when `None`.
+    area: Option<Rect>,
+    /// The areas of the words it compares, in document space; every shape when empty.
+    words: Vec<Rect>,
 }
 
 impl SimilarSearch {
     /// The search for the selection of the active document of `s`.
     pub fn prepare(s: &Session) -> Result<Self> {
-        Ok(SimilarSearch { content: s.doc()?.doc.clone(), roots: selected_roots(s)? })
+        Self::prepare_in(s, None, vec![])
+    }
+
+    /// [`Self::prepare`] for part of the selection: the shapes whose middle lies in `area`, as
+    /// `type.retypeScan`'s `area` takes them, or the ones whose middle lies in one of `words`, the
+    /// areas of a group that command found. All the shapes for `None` and no words.
+    pub fn prepare_in(s: &Session, area: Option<Rect>, words: Vec<Rect>) -> Result<Self> {
+        Ok(SimilarSearch { content: s.doc()?.doc.clone(), roots: selected_roots(s)?, area, words })
     }
 
     /// The families like the selection that are not here, the closest first, at most `count`.
@@ -88,7 +99,14 @@ impl SimilarSearch {
 
     /// [`Self::run`] with the fonts of `db` here and the letter shapes of `table`.
     fn run_in(&self, count: usize, db: &FontDb, table: &LetterShapes) -> Result<SimilarResult> {
-        let (pieces, pieces_truncated, _) = super::retype_pieces(&self.content, &self.roots, Some(image::DEFAULT_THRESHOLD))?;
+        let (mut pieces, pieces_truncated, _) = super::retype_pieces_in(&self.content, &self.roots, Some(image::DEFAULT_THRESHOLD), self.area)?;
+        if !self.words.is_empty() {
+            pieces.retain(|pc| {
+                let middle = pc.path.bounding_box().center();
+                // The last shape of a word can lie on its area's edge.
+                self.words.iter().any(|w| w.inflate(0.01, 0.01).contains(middle))
+            });
+        }
         let (letters, letters_truncated) = letters(&pieces)?;
         let (found, shapes_truncated) = table.similar(&letters, count, &|face| !db.has_family(&face.family))?;
         let likeness = |distance: f64| (1.0 - distance / MAX_DISTANCE).clamp(0.0, 1.0);

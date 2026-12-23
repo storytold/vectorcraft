@@ -11,7 +11,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use kurbo::BezPath;
+use kurbo::{BezPath, Rect};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, NodeId};
 use vectorcraft_text::retype::{MAX_FACES, NearKey, RetypeIndex, encoded_glyphs, is_plain, shape_key};
@@ -620,6 +620,8 @@ struct ImageWork {
     content: Arc<Document>,
     roots: Vec<NodeId>,
     threshold: u8,
+    /// The only part of the document compared, for `type.retypeScan`'s `area`.
+    area: Option<Rect>,
     installed: bool,
 }
 
@@ -727,11 +729,21 @@ pub(super) fn handed(s: &mut Session) -> Option<Installed> {
 /// Take traced shapes only for the same content, selection and threshold. A later command
 /// with different params must trace for itself.
 pub(super) fn traced(s: &mut Session, roots: &[NodeId], threshold: u8) -> Option<TracedPieces> {
+    traced_in(s, roots, threshold, None)
+}
+
+/// [`traced`], for the shapes in `area` when one is given: shapes traced for another area, or for
+/// the whole selection, are not taken.
+pub(super) fn traced_in(s: &mut Session, roots: &[NodeId], threshold: u8, area: Option<Rect>) -> Option<TracedPieces> {
     let handed = s.retype_hand_off.as_mut()?;
     let doc = handed.doc;
     let found = handed.traced.take()?;
     let st = s.doc().ok()?;
-    (st.uid == doc && Arc::ptr_eq(&st.doc, &found.work.content) && roots == found.work.roots && threshold == found.work.threshold)
+    (st.uid == doc
+        && Arc::ptr_eq(&st.doc, &found.work.content)
+        && roots == found.work.roots
+        && threshold == found.work.threshold
+        && area == found.work.area)
         .then_some(found.pieces)
 }
 
@@ -751,7 +763,7 @@ fn outline_shapes(pieces: &[super::Piece]) -> Vec<Shape> {
 }
 
 impl RetypeRun {
-    /// The search `command` (`type.retype` or `type.retypeFonts`) with params `p` makes in the
+    /// The search `command` (`type.retype`, `type.retypeFonts` or `type.retypeScan`) with params `p` makes in the
     /// active document. None when no selected image needs tracing and no installed-font search
     /// is needed (`installed` is false, or no shape starts a search: [`starts`]). An error where the command fails on its params or on the selection.
     /// The faces to compare are picked when the search runs.
@@ -762,18 +774,23 @@ impl RetypeRun {
                 super::fonts::count_param(p)?;
                 ("type.retypeFonts", None, 0.0)
             }
+            "type.retypeScan" => {
+                super::scan::count_param(p)?;
+                ("type.retypeScan", None, 0.0)
+            }
             other => return Err(EngineError::Other(format!("`{other}` doesn't search the installed fonts"))),
         };
         // The keys the command refuses (an unknown one) fail here too, before any search.
         s.check_params(command, p)?;
         let threshold = if fonts.is_some() { super::image::threshold_param(command, p)? } else { 128 };
         let installed = wanted(command, p)?;
+        let area = if command == "type.retypeScan" { super::scan::area_param(p)? } else { None };
         let st = s.doc()?;
         let roots = super::selected_roots(s)?;
         let images = roots
             .iter()
             .any(|id| st.doc.node(*id).is_some_and(|n| matches!(n.kind, vectorcraft_doc::NodeKind::Image(_))))
-            .then(|| ImageWork { content: st.doc.clone(), roots: roots.clone(), threshold, installed });
+            .then(|| ImageWork { content: st.doc.clone(), roots: roots.clone(), threshold, area, installed });
         if !installed && images.is_none() {
             return Ok(None);
         }
@@ -790,6 +807,8 @@ impl RetypeRun {
             vec![]
         } else if fonts.is_some() {
             outline_shapes(&super::retype_pieces(&st.doc, &roots, None)?.0)
+        } else if area.is_some() {
+            super::retype_pieces_in(&st.doc, &roots, None, area)?.0.into_iter().map(|pc| Shape::whole(pc.path)).collect()
         } else {
             super::selected_pieces(s)?.0.into_iter().map(|pc| Shape::whole(pc.path)).collect()
         };
@@ -816,7 +835,7 @@ impl RetypeRun {
         self.search.images.as_ref().is_some_and(|work| !work.installed)
     }
 
-    /// `type.retype` or `type.retypeFonts`.
+    /// `type.retype`, `type.retypeFonts` or `type.retypeScan`.
     pub fn command(&self) -> &'static str {
         self.search.command
     }
@@ -859,7 +878,7 @@ impl RetypeSearch {
             .images
             .as_ref()
             .map(|work| -> Result<Traced> {
-                let pieces = super::retype_pieces(&work.content, &work.roots, Some(work.threshold))?;
+                let pieces = super::retype_pieces_in(&work.content, &work.roots, Some(work.threshold), work.area)?;
                 vectorcraft_doc::cancel::check()?;
                 Ok(Traced { work: work.clone(), pieces })
             })
@@ -868,7 +887,7 @@ impl RetypeSearch {
             return Ok(RetypeFound { traced, doc: self.doc, installed: Installed::default() });
         }
         let picked = self.faces.get(db);
-        let installed = if self.command == "type.retypeFonts" {
+        let installed = if self.command != "type.retype" {
             let (shapes, letters) = match &traced {
                 Some(t) => super::fonts::rank_paths(&t.pieces.0),
                 None => (self.shapes.iter().map(|s| &s.path).collect(), vec![]),

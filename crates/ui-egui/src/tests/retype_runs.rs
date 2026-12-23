@@ -197,6 +197,34 @@ fn reset_retype_panel_stops_the_panel_s_search() {
     retype_runs::wait(&mut app);
 }
 
+/// A marquee of the Retype panel's scan mode is searched off the UI thread too: its fonts replace the list once the
+/// search is done, and a word picked or Exit before that stops it.
+#[test]
+fn a_marquee_is_searched_in_the_background_and_a_pick_or_exit_stops_it() {
+    let (mut app, _) = outlined();
+    crate::menus::invoke(&mut app, "retype.find", json!({"installed": false}));
+    let picked = |app: &mut VectorcraftApp| app.run("retype.scan", json!({})).unwrap()["picked"].clone();
+    let (word, listed) = (picked(&mut app), app.run("retype.list", json!({})).unwrap());
+    let sides: Vec<f64> = word["area"].as_array().unwrap().iter().filter_map(serde_json::Value::as_f64).collect();
+    let [x0, y0, x1, y1] = sides[..] else { panic!("{word}") };
+    // The "R" alone.
+    let area = json!([x0 - 1.0, y0 - 1.0, x0 + 18.0, y1 + 1.0]);
+    let search = |app: &mut VectorcraftApp| retype_runs::start(app, "type.retypeScan", json!({"count": 96, "area": area}), true).unwrap();
+    assert_eq!(search(&mut app)["background"], json!(true));
+    assert!(app.run("retype.pick", json!({"area": [300, 150, 20, 250]})).is_err());
+    assert!(app.retype_runs.running.is_some(), "a bad area leaves the search running");
+    assert_eq!(app.run("retype.list", json!({})).unwrap(), listed, "nothing new yet");
+    app.run("retype.pick", json!({"at": [(x0 + x1) / 2.0, (y0 + y1) / 2.0]})).unwrap();
+    assert!(app.retype_runs.running.is_none(), "the pick stops the search");
+    search(&mut app);
+    retype_runs::wait(&mut app);
+    assert_eq!(picked(&mut app), json!({"group": null, "area": area}));
+    assert_eq!(app.run("retype.list", json!({})).unwrap()["shapes"], json!(1));
+    search(&mut app);
+    app.run("retype.exitScan", json!({})).unwrap();
+    assert!(app.retype_runs.running.is_none(), "Exit stops the search");
+}
+
 #[test]
 fn without_a_thread_or_with_the_installed_fonts_left_out_the_command_runs_at_once() {
     let (mut app, _) = outlined();

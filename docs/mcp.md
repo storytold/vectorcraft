@@ -21548,8 +21548,8 @@ at once.
 ```
 
 Window › Retype shows the Retype panel. Find Matching Fonts searches as `retype.find {}` does, reading the installed
-fonts in the background (see Retype installed fonts); `retype.find {}` shows the panel, ranks up to 96 fonts and lists
-the first ten, and `retype.find {installed: false}` compares the loaded fonts only. Find more font matches, at the end of the list when `more` is true, runs
+fonts in the background (see Retype installed fonts); `retype.find {}` shows the panel, ranks up to 96 fonts for the
+words with the largest border (see [Retype scan mode](#retype-scan-mode)) and lists the first ten, and `retype.find {installed: false}` compares the loaded fonts only. Find more font matches, at the end of the list when `more` is true, runs
 `retype.find {more: true}`, which adds the next five fonts that search found, whatever is selected now. Before any
 search, `retype.find {more: true}` runs a first search. With `more` false, omitted or null, `retype.find` runs a new
 search; any other value than true, false or null is an error. A search that fails is an error and leaves the list as
@@ -21559,7 +21559,8 @@ stays when the selection changes.
 
 `retype.list {}` → `{searched, fonts: [{family, style, matched}], shapes, more, truncated, size, text, similar}`. `similar`
 is described under [Similar fonts to download](#similar-fonts-to-download). `searched` is
-false until a search runs and after a reset. `truncated` is true when the last search left out shapes past the limits
+false until a search runs and after a reset. `shapes` counts the shapes the fonts were compared with: those of the words
+or the marquee picked in the [scan mode](#retype-scan-mode), or all of the selection's when no word was found. `truncated` is true when the last search left out shapes past the limits
 of `type.retype` (2,048 shapes, 16 nested groups); the panel then says that some shapes were not compared.
 `size` is `small`, `medium` or `large`, and `text` is the samples' text (empty for a generic sample). The panel menu's Small, Medium and Large items and the sample field run
 `retype.preview {size?, text?}`. `text` holds at most 100 characters; any other value of either key is an error and
@@ -21568,6 +21569,46 @@ and text; a search Find Matching Fonts started in the background stops and does 
 
 ```json
 {"name":"run_command","arguments":{"command":"type.retypeFonts","params":{"count":5}}}
+```
+
+## Retype scan mode
+
+`type.retypeScan {count?, installed?, area?}` finds where the words of the selection lie and which fonts match each. It
+compares the shapes as `type.retypeFonts` does. Shapes close together on one line, level or turned, make a word, whose font
+is the one that matches most of its shapes. Words side by side in one font share an area, and all the areas in one font
+make a group. A word is found when one of its shapes matches a letter or a digit and is not a plain shape such as a rectangle. The other
+shapes that match a glyph join the word beside them. When no such word is found, any shapes that match a glyph count. The
+reply is `{groups: [{areas: [[x0, y0, x1, y1]], shapes, fonts: [{family, style, matched}], more}], shapes, truncated,
+installed}`: the areas are in document points, the largest first, and the group with the largest area comes first.
+`fonts` ranks the fonts by the shapes of that group alone, the first `count` (1 to 96, default 10) of them. With `area`,
+`[x0, y0, x1, y1]` with x0 < x1 and y0 < y1, the reply has one group: the shapes whose middle lies in the area. The part
+of a placed image in the area is traced at the image's own resolution and with a threshold of its own, so light lettering on a dark
+ground and lettering on a plate with transparent surroundings are read too, and a letter that reaches out of the area is
+read whole. The distances that make a word and an area are VectorCraft's own. The command does not change the
+document.
+
+`retype.find` and Find Matching Fonts run it, list the fonts of the words with the largest area and open the scan mode on
+the canvas ([identify fonts](https://helpx.adobe.com/illustrator/desktop/design-with-text/fonts-and-scripts/identify-fonts-using-retype.html)).
+A dashed border shows around each area, the words in the font picked are tinted, and a marquee surrounds the area picked. A click
+on another word picks it and lists its fonts. A drag draws a marquee, whose shapes are searched by themselves. The
+search of a marquee reads the installed fonts in the background as Find Matching Fonts does. The canvas has no handles
+and no other tool meanwhile; the pointer pans and zooms the view as before.
+
+`retype.scan {}` → `{scanning, groups: [{areas, shapes, fonts}], picked: {group, area}}`, where `fonts` is how many fonts
+match the group. `picked.group` is null for a marquee, and `picked` is null when no word was found.
+`retype.pick {at: [x, y]}` does what a click does, and `retype.pick {area: [x0, y0, x1, y1], installed?}` what a drag
+does; the control channel and scripts run the search at once. `at` picks the smallest area around the point. Both or neither, a
+point outside every area, `installed` with `at`, and a pick outside the scan mode are errors that leave the list as it
+was. `retype.exitScan {}`, the panel's Exit button and Escape end the mode. The list then shows only its favorite fonts
+when it has some, until Show Favorites is turned off or a new search runs. `retype.pick` and `retype.exitScan` return what
+`retype.list` returns.
+
+The mode also ends when another document is active, when the document or its selection changes, when another tool is
+chosen and with `retype.reset`. The Hand, Zoom and Rotate View tools, and a tool whose key is held down, work without ending it; the borders show again with the next tool chosen, or when the
+key is let go.
+
+```json
+{"name":"run_command","arguments":{"command":"type.retypeScan","params":{"area":[40,60,300,120]}}}
 ```
 
 ## Similar fonts to download
@@ -21596,7 +21637,8 @@ document.
 
 These are similar fonts, not identified ones: the lettering may be in another font. This search is VectorCraft's own.
 
-After Find Matching Fonts, when no font here matches every shape, the Retype panel runs this search in the background
+When no font here matches every shape of the words or the marquee the Retype panel lists fonts for (all the shapes when
+[its scan](#retype-scan-mode) found no word), the panel runs this search for those shapes in the background
 and lists up to ten of these fonts under Similar fonts you can download, with their source, license and size. Download
 gets a font and installs it for every Craft app, with the same consent as in the Missing Fonts dialog, and Apply then
 sets it on the live text selected. The search makes no request. A download starts when the person presses Download or,
