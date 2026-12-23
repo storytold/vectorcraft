@@ -240,7 +240,7 @@
 //! several times, its copies at most 64 MB apart, mostly takes the space of its samples once.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write;
 use std::sync::Arc;
 
@@ -374,9 +374,11 @@ fn export_held_inner(
     // that link type's colors to their swatches are written, which hold no lengths).
     let mut styled = writer::styled_objects(doc);
     let (mut symbol_styled, mut pattern_styled) = writer::styled_definitions(doc);
-    if scale == 1.0 {
-        bake_styled_masks(doc, std::iter::once(&mut styled).chain(symbol_styled.values_mut()).chain(pattern_styled.values_mut()));
-    }
+    let mask_images = if scale == 1.0 {
+        bake_styled_masks(doc, std::iter::once(&mut styled).chain(symbol_styled.values_mut()).chain(pattern_styled.values_mut()))
+    } else {
+        BTreeMap::new()
+    };
     let own_styles = doc.graphic_styles != Document::new(1.0, 1.0).graphic_styles;
     let links = writer::style_links(doc);
     // Before baking, which leaves the wrap objects that may be written as they are unchanged.
@@ -384,7 +386,10 @@ fn export_held_inner(
     // The blends baking leaves as they are, which may be written live.
     let unbaked_blends = writer::unbaked_blends(doc);
     // Live geometry effects as their result, as the PDF part draws them.
-    let baked = baked(doc);
+    let mut baked = baked(doc);
+    if !mask_images.is_empty() {
+        baked.get_or_insert_with(|| doc.clone()).images.extend(mask_images);
+    }
     let doc = baked.as_ref().unwrap_or(doc);
     let reduced = (scale != 1.0).then(|| {
         let mut d = doc.clone();
@@ -799,8 +804,10 @@ fn baked_masks(doc: &Document, definitions: bool) -> Option<Document> {
 /// ([`baked_masks`]), which are otherwise as they are before baking: an object written with an art
 /// style, and each member of a group written so, has its mask where it was before the object's own
 /// effects, which can move a linked mask, and that mask draws its art's effects even when no art
-/// style holds them.
-fn bake_styled_masks<'a>(doc: &Document, styled: impl Iterator<Item = &'a mut writer::StyledMap>) {
+/// style holds them. Returns the images that color adjustments make for the masks and `doc` doesn't
+/// hold, by key: a group's Pathfinder effect removes its members' masks from the baked document,
+/// which then lacks their images.
+fn bake_styled_masks<'a>(doc: &Document, styled: impl Iterator<Item = &'a mut writer::StyledMap>) -> BTreeMap<String, vectorcraft_doc::ImageBlob> {
     /// Adds to `out` the masks of `n` and of its members, each on an empty group in the place of
     /// its object. `seen` holds the objects looked at, and `arts` the masks' art: a group's member
     /// can be in `styled` itself too, and so can a mask's art.
@@ -821,11 +828,7 @@ fn bake_styled_masks<'a>(doc: &Document, styled: impl Iterator<Item = &'a mut wr
     }
     /// `n` with each mask's art, on `n` and on its members, replaced by the baked art that `baked`
     /// has for it; `None` when nothing changes. `known` holds the answers so far.
-    fn with_art(
-        n: &Arc<Node>,
-        baked: &HashMap<*const Node, Arc<Node>>,
-        known: &mut HashMap<*const Node, Option<Arc<Node>>>,
-    ) -> Option<Arc<Node>> {
+    fn with_art(n: &Arc<Node>, baked: &HashMap<*const Node, Arc<Node>>, known: &mut HashMap<*const Node, Option<Arc<Node>>>) -> Option<Arc<Node>> {
         if let Some(new) = known.get(&Arc::as_ptr(n)) {
             return new.clone();
         }
@@ -849,7 +852,7 @@ fn bake_styled_masks<'a>(doc: &Document, styled: impl Iterator<Item = &'a mut wr
         !arts.is_empty()
     });
     // The baked art by the art it takes the place of, which `doc` and `objects` keep meanwhile.
-    let mut baked = HashMap::new();
+    let (mut baked, mut images) = (HashMap::new(), BTreeMap::new());
     // Baking tells masks' art apart by id, and the mask of an object in another's mask is in both:
     // each round takes masks that share no art, one round for each level of nesting.
     while !held.is_empty() {
@@ -874,6 +877,7 @@ fn bake_styled_masks<'a>(doc: &Document, styled: impl Iterator<Item = &'a mut wr
                     baked.insert(Arc::as_ptr(&was.art), new.art.clone());
                 }
             }
+            images.extend(new.images.into_iter().filter(|(key, _)| !doc.images.contains_key(key)));
         }
         held = later;
     }
@@ -884,6 +888,7 @@ fn bake_styled_masks<'a>(doc: &Document, styled: impl Iterator<Item = &'a mut wr
             *n = new;
         }
     }
+    images
 }
 
 /// Does [`baked_masks`] bake the art of mask `m` in this round?

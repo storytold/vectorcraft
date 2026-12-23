@@ -10787,6 +10787,26 @@ fn the_masks_in_a_styled_group_are_written_as_they_draw() {
     }
 }
 
+/// The image in the opacity mask of a member of a group with a Pathfinder effect is written with its
+/// color adjustment, though the group's drawn look has no such member.
+#[test]
+fn an_adjusted_image_in_the_mask_of_a_pathfinder_groups_member_is_written() {
+    let (got, warnings, program) = read_one(|doc| {
+        let mut art = image_node(doc, ImageBlob::png(rgb_png()), (3, 2), Affine::new([30.0, 0.0, 0.0, 40.0, 10.0, 10.0]), None);
+        art.appearance.effects = vec![fx("adjust.brightnessContrast", serde_json::json!({"brightness": 40.0}))];
+        let below = square(doc, Rect::new(10.0, 10.0, 50.0, 50.0), Color::BLACK);
+        let above = square(doc, Rect::new(30.0, 20.0, 70.0, 60.0), Color::BLACK);
+        let mut g = group(doc, vec![with_mask(below, art), above], false);
+        g.appearance.effects = vec![fx("pathfinder.add", serde_json::json!({}))];
+        g
+    });
+    assert!(matches!(got.kind, NodeKind::Group { .. }), "{program}");
+    assert_eq!(got.appearance.effects.len(), 1, "{program}");
+    assert!(!warnings.iter().any(|w| w == writer::EFFECTS || w == writer::IMAGES), "{warnings:?}");
+    let art = mask_art_in(&got).unwrap();
+    assert!(matches!(art.kind, NodeKind::Image(_)), "{art:?}");
+}
+
 /// The art of a styled object's mask has Roughen, which no art style holds, and an opacity mask of
 /// its own whose art has Roughen too: both are written with the effect applied.
 #[test]
