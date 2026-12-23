@@ -3433,6 +3433,49 @@ fn a_straight_line_in_a_nested_clip_group_is_cut_as_a_line() {
     }
 }
 
+/// Divide cuts along the part of an open line that a nested clip group shows, and not along a line that
+/// is closed, as in a plain group. A closed line stays one line in clip groups inside each other.
+#[test]
+fn a_closed_line_in_a_nested_clip_group_does_not_divide() {
+    let line = |from: f64, to: f64, closed: bool| {
+        let line = PathData::single(SubPath::polyline(&[Point::new(from, 5.0), Point::new(to, 5.0)], closed));
+        Arc::new(Node::path(NodeId(6), line, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0)))
+    };
+    for (closed, want) in [(false, 2), (true, 1)] {
+        let clipped = clip_group(11, bare_sq(4, 0.0), vec![line(-5.0, 15.0, closed)]);
+        for member in [Node::group(NodeId(11), vec![line(0.0, 10.0, closed)]), clipped] {
+            let members = vec![sq(1, 0.0, Color::BLACK), Arc::new(member)];
+            let g = with_effect(Node::group(NodeId(10), members), effect("pathfinder.divide", serde_json::json!({})));
+            let pieces = pathfinder_children(None, &g, None).unwrap();
+            assert_eq!(pieces.len(), want, "closed {closed}: {pieces:?}");
+        }
+    }
+    let inner = clip_group(11, bare_sq(4, 0.0), vec![line(-5.0, 15.0, true)]);
+    let shown = operands(&clip_group(12, bare_sq(5, 5.0), vec![Arc::new(inner)]), None);
+    assert_eq!(shown.len(), 1, "{shown:?}");
+    let parts = &shown[0].path_data().unwrap().subpaths;
+    assert_eq!(parts.len(), 1, "{parts:?}");
+    assert!(parts[0].closed && parts[0].anchors.len() == 2, "{parts:?}");
+    let b = shown[0].geometric_bounds().unwrap();
+    assert!((b.x0 - 5.0).abs() < 0.01 && (b.x1 - 10.0).abs() < 0.01, "{b:?}");
+}
+
+/// An open contour of more segments than one search for crossings takes is cut to the clip of a nested
+/// clip group, within the budget of the operation.
+#[test]
+fn a_long_open_contour_in_a_nested_clip_group_is_cut() {
+    let points: Vec<Point> = (0..=12_000).map(|i| Point::new(-5.0 + 20.0 * f64::from(i) / 12_000.0, 5.0 + f64::from(i % 2))).collect();
+    let line =
+        Node::path(NodeId(5), PathData::single(SubPath::polyline(&points, false)), Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0));
+    let clipped = clip_group(11, bare_sq(4, 0.0), vec![Arc::new(line)]);
+    let (nodes, mut out) = (SymbolNodes::default(), vec![]);
+    leaves(None, &clipped, None, &nodes, Some(&OwnPaint { lines: true, ..Default::default() }), &mut out);
+    assert!(!nodes.spent());
+    assert_eq!(out.len(), 1);
+    let b = out[0].geometric_bounds().unwrap();
+    assert!(b.x0.abs() < 0.01 && (b.x1 - 10.0).abs() < 0.01, "{b:?}");
+}
+
 /// A nested operation on a clip group of an image alone takes no part, as its clipping path is no
 /// shape without a fill. With a fill, the operation leaves that shape.
 #[test]

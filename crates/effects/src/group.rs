@@ -25,7 +25,7 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use craft_geom::{FillRule, ParamCurve, PathData, Rect, Shape, SubPath};
+use craft_geom::{FillRule, ParamCurve, PathData, Point, Rect, Shape, SubPath};
 use craft_pathops::addons::pathtools;
 use craft_pathops::{self as po, PathfinderOp};
 use serde_json::Value;
@@ -452,12 +452,12 @@ fn cut_to_clip(doc: Option<&Document>, l: &mut Node, region: &ClipRegion, nodes:
                 return;
             }
             // A closed line is cut with the segment that closes it.
-            if std::mem::take(&mut sp.closed)
-                && let Some(&start) = sp.anchors.first()
-            {
+            let closed = std::mem::take(&mut sp.closed);
+            if closed && let Some(&start) = sp.anchors.first() {
                 sp.anchors.push(start);
             }
-            match line_inside(sp, region) {
+            match line_inside(&sp, region) {
+                Some(parts) if closed => shown.extend(closed_lines(parts)),
                 Some(parts) => shown.extend(parts),
                 None => return nodes.spend(),
             }
@@ -486,10 +486,17 @@ fn fills(clip: &Node) -> bool {
 }
 
 /// The parts of the open contour `sp` inside `region`. `None` when they cross too often to tell.
-fn line_inside(sp: SubPath, region: &ClipRegion) -> Option<Vec<SubPath>> {
-    let line = PathData::single(sp);
-    let places: Vec<(usize, f64)> = pathtools::crossings_on(&line, &[&region.path])?.into_iter().map(|(_, segment, t)| (segment, t)).collect();
-    let (sp, cuts) = pathtools::insert_at(line.subpaths.first()?, &places);
+fn line_inside(sp: &SubPath, region: &ClipRegion) -> Option<Vec<SubPath>> {
+    // `crossings_on_within` takes a limited number of segments and compares each with all the others.
+    const RUN: usize = 1000;
+    let mut work = pathtools::Work::default();
+    let mut places: Vec<(usize, f64)> = vec![];
+    for start in (0..sp.segment_count()).step_by(RUN) {
+        let run = sp.anchors.iter().skip(start).take(RUN + 1).copied().collect();
+        let crossings = pathtools::crossings_on_within(&PathData::single(SubPath::new(run, false)), &[&region.path], &mut work)?;
+        places.extend(crossings.into_iter().map(|(_, segment, t)| (start + segment, t)));
+    }
+    let (sp, cuts) = pathtools::insert_at(sp, &places);
     // Every part between two crossings is inside or outside as a whole.
     let inside = |part: &SubPath| {
         let segments = part.segment_count();
@@ -501,6 +508,42 @@ fn line_inside(sp: SubPath, region: &ClipRegion) -> Option<Vec<SubPath>> {
     let turns = cuts.into_iter().filter(|&i| i > 0 && i < end).zip(parts.windows(2)).filter(|(_, w)| w[0] != w[1]).map(|(i, _)| i).collect();
     let starts_inside = *parts.first()?;
     Some(sp.cut_at(&turns).into_iter().enumerate().filter(|(i, _)| (i % 2 == 0) == starts_inside).map(|(_, part)| part).collect())
+}
+
+/// The `parts` that [`line_inside`] gives of a closed contour without area, each closed again: one whose
+/// ends meet as it is, and any other by its way back. An open part would cut the shapes that Divide
+/// takes, which the whole contour does not. A part that only goes back along another is left out.
+fn closed_lines(parts: Vec<SubPath>) -> Vec<SubPath> {
+    let meet = |a: Point, b: Point| a.distance(b) <= CLIP_PRECISION;
+    let goes_back = |part: &SubPath, other: &SubPath| {
+        part.anchors.len() == other.anchors.len()
+            && part.anchors.iter().zip(other.anchors.iter().rev()).all(|(a, b)| meet(a.p, b.p) && meet(a.h_in, b.h_out) && meet(a.h_out, b.h_in))
+    };
+    // The way back passes the parts in the opposite order.
+    let last = parts.len().saturating_sub(1);
+    let twice: Vec<bool> =
+        parts.iter().enumerate().map(|(i, part)| last - i < i && parts.get(last - i).is_some_and(|other| goes_back(part, other))).collect();
+    let close = |mut part: SubPath| {
+        let (Some(&first), Some(&end)) = (part.anchors.first(), part.anchors.last()) else { return part };
+        if part.anchors.len() > 2 && meet(first.p, end.p) {
+            part.anchors.pop();
+            if let Some(first) = part.anchors.first_mut() {
+                first.h_in = end.h_in;
+            }
+        } else {
+            let back: Vec<_> = part.anchors.iter().skip(1).rev().skip(1).map(|a| a.reversed()).collect();
+            if let Some(end) = part.anchors.last_mut() {
+                end.h_out = end.h_in;
+            }
+            if let Some(first) = part.anchors.first_mut() {
+                first.h_in = first.h_out;
+            }
+            part.anchors.extend(back);
+        }
+        part.closed = true;
+        part
+    };
+    parts.into_iter().zip(twice).filter(|(_, twice)| !twice).map(|(part, _)| close(part)).collect()
 }
 
 /// `art`, a group or layer whose paths [`leaves`] draws inside the object it is the art of
