@@ -22,6 +22,8 @@ pub(in crate::ai_editing) const COLORIZED: &str =
 pub(in crate::ai_editing) const COLORIZED_OVERPRINT: &str =
     "the overprint of images written in the process color that colorizes them is left out of the editing data for other apps";
 pub(in crate::ai_editing) const COLORIZED_LINKS: &str = "linked colorized images are written without that color in the editing data for other apps";
+pub(in crate::ai_editing) const LINKS_EMBEDDED_14: &str =
+    "linked images are written as embedded images in the editing data for other apps: version 14 files hold no preview of a linked file";
 pub(in crate::ai_editing) const LINKS_EMBEDDED: &str =
     "linked images in opacity masks, pattern tiles and symbols are written as embedded images in the editing data for other apps";
 
@@ -337,9 +339,9 @@ impl Writer<'_> {
     }
 
     /// Image object `im` of node `n`, of transparency `xy`: embedded, a raster ([`Self::raster`]); linked, a
-    /// placed file with a preview ([`Self::placed_file`]), except in a part of the data written on
-    /// `%_` lines (other than a styled object's copy on the layers, [`Self::styled_object`]) and in
-    /// a symbol's art. One whose pixels can't be read is its outline filled mid gray. Where the art is
+    /// placed file with a preview ([`Self::placed_file`]), except in version 14 data, in a part of the
+    /// data written on `%_` lines (other than a styled object's copy on the layers,
+    /// [`Self::styled_object`]) and in a symbol's art. One whose pixels can't be read is its outline filled mid gray. Where the art is
     /// cut to a clipping path, the image is in a clipping group of that path; a raster of pixels
     /// written whole already is then the part of them that the path shows ([`ai_ops::image_window`]).
     /// An embedded image colorized with a spot ink or Registration is written in that ink's
@@ -351,7 +353,7 @@ impl Writer<'_> {
         let doc = self.doc;
         let blob = doc.image_blob(im);
         let read = blob.and_then(|b| self.samples(b));
-        let placed = im.link.is_some() && (self.hidden == 0 || self.styled_copy) && !self.in_symbol;
+        let placed = im.link.is_some() && !self.v14 && (self.hidden == 0 || self.styled_copy) && !self.in_symbol;
         let colorized = match (&read, blob) {
             (Some(read), Some(blob)) => self.colorized(n, blob, read, placed),
             _ => None,
@@ -400,7 +402,7 @@ impl Writer<'_> {
             }
             other => {
                 if other.is_some() {
-                    self.warn(LINKS_EMBEDDED);
+                    self.warn(if self.v14 { LINKS_EMBEDDED_14 } else { LINKS_EMBEDDED });
                 }
                 // An image written whole already: the part its region shows, placed where it is in
                 // the image (the pieces of a warped image each show a small part of the same one).
@@ -587,7 +589,7 @@ impl Writer<'_> {
     /// as large as the file has pixels (`w` × `h`, the object's pixel grid, which `xf` places in the
     /// document), at art space's origin on the canvas (y down); the matrix takes it from there into
     /// art space. Each marked part newer releases read is in versioned content, as in the files
-    /// users sent. Version 14 data has neither: the file's name and place only.
+    /// users sent.
     fn placed_file(&mut self, link: &LinkInfo, s: &Samples, (w, h): (u32, u32), xf: Affine) {
         let (x, y) = self.canvas_origin;
         let m = matrix(self.to_art * xf * Affine::translate((-x, -y)));
@@ -599,10 +601,6 @@ impl Writer<'_> {
         let _ = writeln!(self.body, "\n{path}`");
         if !link.path.chars().any(char::is_control) {
             let _ = writeln!(self.body, "%%IncludeFile:{}", link.path);
-        }
-        if self.v14 {
-            self.line("~\n%AI5_EndPlace");
-            return;
         }
         // The section holds a folder only, the file's name comes from the path: a relative path to a
         // file of another name isn't written. On Windows and macOS, whose file names ignore letter

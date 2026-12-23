@@ -58,10 +58,9 @@ fn artboards_past_the_canvas_are_refused() {
     assert_eq!(private_data(&doc, &opts_14()).unwrap_err(), CANVAS_14);
 }
 
-/// Type, symbols, blends and linked images stay live, written without the parts newer versions
-/// added.
+/// Type, symbols and blends stay live, written without the parts newer versions added.
 #[test]
-fn type_symbols_blends_and_links_stay_live() {
+fn type_symbols_and_blends_stay_live() {
     let live = |doc: Document, is: &dyn Fn(&Node) -> bool| {
         let (program, back, _) = written(&doc);
         assert!(any(&back.layers, is), "{program}");
@@ -72,7 +71,19 @@ fn type_symbols_blends_and_links_stay_live() {
     live(typed(), &|n| matches!(n.kind, NodeKind::Text(_)));
     live(symbols_document(), &|n| matches!(n.kind, NodeKind::SymbolInstance { .. }));
     live(blend_doc(), &|n| matches!(n.kind, NodeKind::Blend { .. }));
-    live(images_doc(), &|n| matches!(&n.kind, NodeKind::Image(im) if im.link.is_some()));
+}
+
+/// A linked image is embedded, with a warning: every image comes back with its pixels and its place,
+/// and none as a link.
+#[test]
+fn linked_images_are_embedded() {
+    let doc = images_doc();
+    let (program, back, warnings) = written(&doc);
+    assert!(!program.contains("%AI5_BeginPlace") && !program.contains("%AI17_"));
+    assert_eq!(warnings, [writer::LINKS_EMBEDDED_14]);
+    let want: Vec<String> =
+        images_of(&doc).iter().map(|i| i.replace(r#"Some(("/Users/someone/Job (1)/art/pic.png", Some("art/pic.png")))"#, "None")).collect();
+    assert_eq!(images_of(&back), want);
 }
 
 /// A stroke's gradient, width profile and Art brush are newer than version 14 or have another form

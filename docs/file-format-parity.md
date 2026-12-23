@@ -282,9 +282,9 @@ private editing data. VectorCraft:
   PDF-compatible (version 14), `aiVersion: "14"`; scripts name it `Compatibility.ILLUSTRATOR14`, one of the versions the
   [scripting constants](https://ai-scripting.docsforadobe.dev/jsobjref/scripting-constants/) list, and an older version
   can lose data ([saving in a legacy version](https://helpx.adobe.com/illustrator/using/saving-artwork.html))):
-  compressed with zlib, with the artboards as crop areas, which VectorCraft's reader reads too. Artboard names are left out; strokes with a gradient
-  or a width profile are written as filled outlines, strokes with an Art brush as the brush's art, and gradient meshes
-  with see-through points as their drawn look. Artboards that don't fit together in 16,381 pt by 16,381 pt are refused.
+  compressed with zlib, with the artboards as crop areas, which VectorCraft's reader reads too. Artboard names are left
+  out and linked images are embedded; strokes with a gradient or a width profile are written as filled outlines, strokes
+  with an Art brush as the brush's art, and gradient meshes with see-through points as their drawn look. Artboards that don't fit together in 16,381 pt by 16,381 pt are refused.
 - **Writes** a legacy `.ai` of version 7 (Save As › `ai` › Version: Legacy (version 7), `aiVersion: "7"`): the
   PostScript form, from the published *Adobe Illustrator File Format Specification* version 7.0
   ([PRONOM fmt/423](https://www.nationalarchives.gov.uk/PRONOM/fmt/423)), which apps reading `.ai` open with its

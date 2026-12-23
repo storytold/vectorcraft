@@ -251,16 +251,15 @@ fn artboard_array_read(data: &[u8], names: &mut obj::Names) -> Option<ArtboardsR
 const ARTBOARD_ARRAY: &[u8] = b"%_; (ArtboardArray) ,";
 /// The key that ends the `CropAreaArray` entry, which holds the artboards of version 14 files.
 const CROP_AREA_ARRAY: &[u8] = b"%_; (CropAreaArray) ,";
-/// The bytes at the start of the editing data searched for its creator line.
-const CREATOR_WITHIN: usize = 4096;
 
 /// Where the entry of `data` that holds the artboards ends: the `ArtboardArray`'s key, else the
-/// `CropAreaArray`'s in a file whose crop areas are its artboards ([`crops_before_artboards`]).
+/// `CropAreaArray`'s in a file whose crop areas are its artboards ([`crops_before_artboards`], from
+/// the creator line in the header comments).
 fn artboards_end(data: &[u8]) -> Option<usize> {
     let end = |key: &[u8]| Some(data.windows(key.len()).rposition(|w| w == key)? + key.len());
     end(ARTBOARD_ARRAY).or_else(|| {
-        let start = data.get(..CREATOR_WITHIN).unwrap_or(data);
-        let creator = start.split(|b| matches!(b, b'\n' | b'\r')).find_map(|line| line.strip_prefix(b"%%Creator:"));
+        let mut header = data.split(|b| matches!(b, b'\n' | b'\r')).take_while(|line| !line.starts_with(b"%%EndComments"));
+        let creator = header.find_map(|line| line.strip_prefix(b"%%Creator:"));
         if creator.is_some_and(|c| crops_before_artboards(c.trim_ascii())) { None } else { end(CROP_AREA_ARRAY) }
     })
 }
@@ -2445,6 +2444,16 @@ mod tests {
         assert!(crops_before_artboards(b"Some App 13.0"));
         assert!(!crops_before_artboards(b"Some App 14.0"));
         assert!(!crops_before_artboards(b"Some App"));
+        // Read from the array alone, the creator is found after a long comment too.
+        let data = |version: &str| {
+            format!(
+                "%!PS\n%%Title: {}\n%%Creator: Some App {version}\n%%EndComments\n%_/Document :\n%_/Dictionary :\n%_/Array :\n\
+                 %_(0 0 0 0 0 1 0 100 100 0) /String ,\n%_; (CropAreaArray) ,\n%_0 /Int (CropAreaActive) ,\n%_; /Recorded ,\n%_;\n",
+                "x".repeat(10_000)
+            )
+        };
+        assert_eq!(active_artboard(data("13.0").as_bytes()), None);
+        assert_eq!(active_artboard(data("14.0").as_bytes()), Some(0));
     }
 
     /// An XML node holding `child` (when given) and nothing else: no value, no type.
