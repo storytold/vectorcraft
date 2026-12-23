@@ -889,7 +889,9 @@ fn a_pattern_that_takes_anothers_name_shows_its_own_thumbnail() {
     app.run("library.import", json!({"data": data.to_string()})).unwrap();
     let mut panel = Harness::new(app, show);
     panel.frame();
+    super::counters::READ.with(|c| c.set(0));
     assert_eq!(decoded(&mut panel), 0, "both thumbnails show");
+    assert_eq!(super::counters::READ.with(std::cell::Cell::get), 0, "a shown thumbnail is not read again in every frame");
     panel.app().run("library.removeItem", json!({"kind": "fillPattern", "item": "Dots"})).unwrap();
     panel.app().run("library.renameItem", json!({"kind": "fillPattern", "item": "Checks", "name": "Dots"})).unwrap();
     assert_eq!(decoded(&mut panel), 1, "the renamed pattern's picture is made, not the removed one's shown");

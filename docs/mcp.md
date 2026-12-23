@@ -10883,7 +10883,8 @@ painted with another pattern "Checks" comes in as "Checks 2") and paints the sel
 color the pattern's art links to keeps the item's color, as with `swatch.library.add`: when the document gives its name
 another color, it comes in under a numbered name ("Ink 2"), or as the document's numbered copy of the same color, and
 the pattern links to it. A pattern the document holds with its art linked to the document's own color of that name is
-reused. `library.get` lists them as `gradients: [{name, gradient}]` and `patterns: [{name, pattern, thumbnail}]`.
+reused only under the item's name, the pattern's name in the item, or a numbered copy of one. `library.get` lists them as
+`gradients: [{name, gradient}]` and `patterns: [{name, pattern, thumbnail}]`.
 
 Items can be put in user-named groups, which the panel shows as collapsible sections after the ungrouped items (its
 search field filters every item by name; `library.get` lists them all to filter). `library.createGroup {library?,

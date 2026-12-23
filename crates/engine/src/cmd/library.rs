@@ -182,11 +182,18 @@ pub struct Libraries {
     libs: Vec<(String, Library)>,
     /// The library the panel shows, which commands without a `library` act on.
     current: Option<String>,
+    /// See [`Self::changes`].
+    changes: u64,
 }
 
 impl Libraries {
     pub fn dir(&self) -> Option<&str> {
         self.dir.as_deref()
+    }
+
+    /// How often the libraries were read, added or changed: while it stays, so does every item.
+    pub fn changes(&self) -> u64 {
+        self.changes
     }
 
     /// Set the library folder and read its libraries (unreadable files are skipped). The folder
@@ -207,10 +214,12 @@ impl Libraries {
                 }
             }
         }
-        self.sort();
+        self.changed();
     }
 
-    fn sort(&mut self) {
+    /// Count a change, and put the libraries back in name order.
+    fn changed(&mut self) {
+        self.changes += 1;
         self.libs.sort_by(|a, b| a.1.name.to_lowercase().cmp(&b.1.name.to_lowercase()).then(a.0.cmp(&b.0)));
     }
 
@@ -248,7 +257,7 @@ impl Libraries {
             self.libs.retain(|(i, _)| i != &id);
             return Err(e);
         }
-        self.sort();
+        self.changed();
         self.current = Some(id.clone());
         Ok(id)
     }
@@ -297,7 +306,7 @@ impl Libraries {
             }
             return Err(e);
         }
-        self.sort();
+        self.changed();
         r
     }
 
@@ -306,6 +315,7 @@ impl Libraries {
             remove_file(&path)?;
         }
         self.libs.retain(|(i, _)| i != id);
+        self.changed();
         if self.current.as_deref() == Some(id) {
             self.current = None;
         }
@@ -722,7 +732,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Use Library Item",
             [],
             None,
-            "{library?, kind, item: name (graphic: id or name), center?: [x, y] (graphic; default: the first artboard's centre), to?: fill|stroke (colors, gradients, patterns; default: the kind's), defaultsOnly?: bool (colors, gradients, patterns: paint only the defaults, as with paint.setFill's; the journal records it for an item used while the Live Paint Bucket is the active tool), recorded?: the item as it was when used (recorded in the journal so a replay matches)} graphic: place a copy centred on `center`, its resources pasted along (in a document in CMYK mode its RGB colors become CMYK, as edit.paste brings them), selected, one undo step; colors and gradients: paint the selection (and the defaults) as paint.setFill/paint.setStroke, a gradient fitting each object; a spot color links to the document's spot swatch of its ink's name, added when the document has none of that colour (a name taken by another colour gets a number), one undo step; patterns: add the pattern and its swatch to the document under the item's name (a name the document gives another pattern or swatch, or that a pattern or swatch the item's art uses has, gets a number;the same pattern is reused, whatever name the document gives it, also when its art links to the document's own color of a name; a global or spot color its art links to whose name the document gives another color comes in numbered, or as the document's numbered copy of the same color, and the pattern links to it) and paint the selection (and the defaults) with it, one undo step; charStyle/paraStyle: add the style to the document (a name taken by different attributes gets a number; a character style's color linked to a swatch that isn't a global or spot swatch of the document keeps the color it shows, unlinked) and apply it to the selected text, one undo step → {kind, ids?, style?}",
+            "{library?, kind, item: name (graphic: id or name), center?: [x, y] (graphic; default: the first artboard's centre), to?: fill|stroke (colors, gradients, patterns; default: the kind's), defaultsOnly?: bool (colors, gradients, patterns: paint only the defaults, as with paint.setFill's; the journal records it for an item used while the Live Paint Bucket is the active tool), recorded?: the item as it was when used (recorded in the journal so a replay matches)} graphic: place a copy centred on `center`, its resources pasted along (in a document in CMYK mode its RGB colors become CMYK, as edit.paste brings them), selected, one undo step; colors and gradients: paint the selection (and the defaults) as paint.setFill/paint.setStroke, a gradient fitting each object; a spot color links to the document's spot swatch of its ink's name, added when the document has none of that colour (a name taken by another colour gets a number), one undo step; patterns: add the pattern and its swatch to the document under the item's name (a name the document gives another pattern or swatch, or that a pattern or swatch the item's art uses has, gets a number; the same pattern is reused, whatever name the document gives it, or, when its art links to the document's own color of a name, under the item's name, the pattern's name in the item or a numbered copy of one; a global or spot color its art links to whose name the document gives another color comes in numbered, or as the document's numbered copy of the same color, and the pattern links to it) and paint the selection (and the defaults) with it, one undo step; charStyle/paraStyle: add the style to the document (a name taken by different attributes gets a number; a character style's color linked to a swatch that isn't a global or spot swatch of the document keeps the color it shows, unlinked) and apply it to the selected text, one undo step → {kind, ids?, style?}",
             has_doc,
             use_item
         ),
@@ -1409,8 +1419,9 @@ fn use_pattern(s: &mut Session, data: &Value, stroke: bool, only: bool) -> Resul
     let mut found = super::patternlib::probe_import(&current, &doc, &name, &clip, &Default::default())?;
     // A pattern the document does not hold under its stored name is used under the name the document
     // has it by, such as one the item had before, else it comes in under the item's name. One with
-    // the item's colors goes before one linked to the document's own. A step recorded before items
-    // were named has no name.
+    // the item's colors goes before one linked to the document's own, which is the item's only
+    // under its stored name, the item's name or a numbered copy of one: under another name it is a
+    // pattern of other colors. A step recorded before items were named has no name.
     let item = data.get("name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty());
     let stored = current.pattern(&super::patternlib::imported_name(&found.2, &name)).is_some();
     if let Some(item) = item
@@ -1424,7 +1435,9 @@ fn use_pattern(s: &mut Session, data: &Value, stroke: bool, only: bool) -> Resul
                 own = Some(p.name.clone());
                 break;
             }
-            linked.get_or_insert_with(|| p.name.clone());
+            if [name.as_str(), item].iter().any(|n| super::patternlib::is_name_or_copy(&p.name, n)) {
+                linked.get_or_insert_with(|| p.name.clone());
+            }
         }
         // Of the item's document's swatches only those it brings count: it has the default ones too.
         let taken = |n: &str| n != name && (doc.pattern(n).is_some() || clip.swatches.iter().any(|w| w.name == n));

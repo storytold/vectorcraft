@@ -233,15 +233,17 @@ pub(crate) fn holds_pattern_as(d: &Document, lib: &Document, name: &str, held: &
     reuse_as(d, lib, name, held).is_some_and(|i| i.added == 0 && i.merged == 0 && i.renamed.iter().all(same_color))
 }
 
+/// Whether `n` is `name` or a numbered copy of it ("Dots 2").
+pub(crate) fn is_name_or_copy(n: &str, name: &str) -> bool {
+    n == name || n.strip_prefix(name).and_then(|r| r.strip_prefix(' ')).is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// Whether `d` has a pattern that importing pattern `name` of `lib` can reuse: one under that name
 /// or a numbered copy of it with the same tile options and as many art objects.
 pub(crate) fn has_candidate(d: &Document, lib: &Document, name: &str) -> bool {
     let Some(def) = lib.pattern(name) else { return false };
     let bare = |p: &PatternDef| PatternDef { name: String::new(), art: vec![], ..p.clone() };
-    let copy = |n: &str| {
-        n == name || n.strip_prefix(name).and_then(|r| r.strip_prefix(' ')).is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()))
-    };
-    d.patterns.iter().any(|p| copy(&p.name) && p.art.len() == def.art.len() && bare(p) == bare(def))
+    d.patterns.iter().any(|p| is_name_or_copy(&p.name, name) && p.art.len() == def.art.len() && bare(p) == bare(def))
 }
 
 /// Import `gathered`, which paints with pattern `name` of `lib`, into a copy of `d` → the swatch

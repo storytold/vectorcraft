@@ -756,21 +756,29 @@ fn a_renamed_pattern_item_uses_the_pattern_with_its_own_color_first() {
     assert_eq!((r["name"].as_str(), r["existing"].as_bool()), (Some("Spots"), Some(true)));
 }
 
-/// A pattern whose global color was changed in the document is still used by its item after the
-/// item is renamed again.
+/// A pattern whose global color was changed in the document is still used by its item, which has
+/// its name. For an item of another name it is a pattern of another color: the item comes in with
+/// its own color, whether or not the item was renamed.
 #[test]
-fn a_pattern_item_renamed_again_uses_its_pattern_with_an_edited_color() {
-    let mut s = session();
-    let lib = renamed_ink_dots(&mut s);
-    run(&mut s, "file.new", json!({"width": 300, "height": 300}));
-    run(&mut s, "library.use", json!({"library": lib, "kind": "fillPattern", "item": "Spots"}));
-    run(&mut s, "swatch.edit", json!({"name": "Ink", "color": "#ff0000"}));
-    run(&mut s, "library.renameItem", json!({"library": lib, "kind": "fillPattern", "item": "Spots", "name": "Blobs"}));
-    let r = run(&mut s, "library.use", json!({"library": lib, "kind": "fillPattern", "item": "Blobs"}));
-    assert_eq!(r["pattern"], "Spots");
-    assert_eq!(pattern_names(&s), ["Spots"]);
-    let inks = s.doc().unwrap().doc.swatches_iter().filter(|w| w.name.starts_with("Ink")).count();
-    assert_eq!(inks, 1, "no second color is added");
+fn a_pattern_with_an_edited_color_is_used_only_by_an_item_of_its_name() {
+    for name in ["Blobs", "Dots"] {
+        let mut s = session();
+        let lib = renamed_ink_dots(&mut s);
+        let inks = |s: &Session| s.doc().unwrap().doc.swatches_iter().filter(|w| w.name.starts_with("Ink")).count();
+        run(&mut s, "file.new", json!({"width": 300, "height": 300}));
+        let item = json!({"library": lib, "kind": "fillPattern", "item": "Spots"});
+        run(&mut s, "library.use", item.clone());
+        run(&mut s, "swatch.edit", json!({"name": "Ink", "color": "#ff0000"}));
+        assert_eq!(run(&mut s, "library.use", item)["pattern"], "Spots");
+        assert_eq!(pattern_names(&s), ["Spots"]);
+        assert_eq!(inks(&s), 1, "no second color is added");
+
+        run(&mut s, "library.renameItem", json!({"library": lib, "kind": "fillPattern", "item": "Spots", "name": name}));
+        let r = run(&mut s, "library.use", json!({"library": lib, "kind": "fillPattern", "item": name}));
+        assert_eq!(r["pattern"], name);
+        assert_eq!(pattern_names(&s), [name, "Spots"]);
+        assert_eq!(inks(&s), 2, "the item's color comes in too");
+    }
 }
 
 /// Two patterns with the same art and look on different spot inks are two library items.
