@@ -120,6 +120,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     ("repeatPreviewRadialMirror", "Repeat Options for a radial or mirror repeat shows a Preview checkbox. When off, their options apply on OK only."),
     (
+        "repeaterResizeChangesCount",
+        "Resizing a Grid Repeater with its bounding box, the Scale tool or the Transform panel resizes only its boundary, so its copies keep their size and more or fewer of them fit. Fixed Tile Count fits the spacing to the new boundary. Rotating, shearing or reflecting a Repeater, and resizing one with a template, still transform its copies. When off, resizing a Repeater stretches its copies.",
+    ),
+    (
         "holdToolKeys",
         "Tap a tool shortcut to choose the tool. Hold it to use the tool until release, then return to the previous tool. Timed Hold assignments in Edit › Keyboard Shortcuts take priority.",
     ),
@@ -389,6 +393,7 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ("preferSnapTargetsOverGrid", "Prefer nearby Snap to Point and Smart Guide targets. Use the grid when no target is within reach."),
     ("allowSnapping", "Enables the snapping modes selected in the View and Snapping menus."),
     ("snapToSizeReference", "Snaps a selection resize to the width or height marked in the Snapping menu."),
+    ("snapToSlices", "With Smart Guides on, snaps to the edges and centers of the slices drawn with the Slice tool while they are shown."),
     ("forceSnapToGrid", "When Snap to Grid is on, always use the nearest grid line. Turn this off to snap only within two pixels on screen."),
     (
         "snappingTolerance",
