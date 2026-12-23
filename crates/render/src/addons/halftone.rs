@@ -123,7 +123,8 @@ pub fn read(doc: &Document, nodes: Vec<Node>, ht: &Halftone, region: Rect, scale
         dot_reach: ht.dot_reach(),
         shadows: !ht.clip,
         whole: &|s| draws_whole(doc, &brushes, s),
-        brush_reach: &brush_reach,
+        brush_reach: &vectorcraft_brush::reach,
+        symbol_brush_reach: vectorcraft_brush::instance_reach,
     };
     let original = ht.clip.then(|| nodes.clone());
     let mut separated = without_white_strokes(doc, nodes, &rules);
@@ -178,11 +179,6 @@ fn tints_art(art: &Node) -> bool {
         }
     })
     .is_continue()
-}
-
-fn brush_reach(stroke: &StrokeLayer) -> f64 {
-    let appearance = Appearance { items: vec![AppearanceItem::Stroke(stroke.clone())], ..Default::default() };
-    vectorcraft_brush::reach(&Node::path(NodeId(0), PathData::default(), appearance))
 }
 
 /// How much of each pixel over `region` the area in `outline` covers, as a byte.

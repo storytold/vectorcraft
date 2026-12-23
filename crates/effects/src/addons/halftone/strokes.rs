@@ -10,7 +10,7 @@ use craft_pathops::{BoolOp, DEFAULT_PRECISION, try_boolean};
 use vectorcraft_doc::color::{BlendMode, Color, Paint};
 use vectorcraft_doc::depth::MAX_DRAWN_DEPTH;
 use vectorcraft_doc::live::{is_live, reserve_placement_work, with_placement_work};
-use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, Knockout, Node, NodeId, NodeKind, StrokeLayer, SymbolBoxes};
+use vectorcraft_doc::{Appearance, AppearanceItem, BrushReach, Document, Effect, Knockout, Node, NodeId, NodeKind, StrokeLayer, SymbolBoxes};
 
 /// How many times a node is replaced by the art it draws on the way down to its strokes.
 const DEEPEST: usize = 16;
@@ -56,8 +56,10 @@ pub struct Rules<'a> {
     pub shadows: bool,
     /// Whether a stroke draws all of itself in its paint, which some brushes do not.
     pub whole: &'a dyn Fn(&StrokeLayer) -> bool,
-    /// How far brush art can paint past the nominal stroke, in points.
-    pub brush_reach: &'a dyn Fn(&StrokeLayer) -> f64,
+    /// How far the brush art of an object's own strokes can paint past them, in points.
+    pub brush_reach: &'a dyn Fn(&SymbolBoxes, &Node) -> f64,
+    /// How far the brush art in a symbol instance can paint past it, in points.
+    pub symbol_brush_reach: BrushReach,
 }
 
 /// `nodes`, art drawn in `doc` bottom to top, with its white strokes apart. A white stroke is a
@@ -84,6 +86,7 @@ fn without_white_strokes_bounded(doc: &Document, nodes: Vec<Node>, rules: &Rules
     let walked = |seen, clip_elements_left, evaluated_left, painted| {
         let mut walk = Walk {
             doc,
+            boxes: doc.symbol_boxes(),
             rules: &rules,
             only_drawn_leaf,
             seen,
@@ -376,6 +379,8 @@ impl Clip {
 /// A walk over the art, bottom to top.
 struct Walk<'a> {
     doc: &'a Document,
+    /// The boxes that keep what the brushes measure for the whole walk.
+    boxes: SymbolBoxes<'a>,
     rules: &'a Rules<'a>,
     only_drawn_leaf: bool,
     /// The clipped parts of strokes that show through, indexed by position in `above`.
@@ -434,27 +439,23 @@ impl Walk<'_> {
         }
     }
 
-    fn brush_reach(&self, item: &AppearanceItem) -> f64 {
-        match item {
-            AppearanceItem::Stroke(s) if s.brush.is_some() => (self.rules.brush_reach)(s),
-            _ => 0.0,
-        }
+    /// How far the brush art of `n`'s own strokes, its type path's included, can paint past them.
+    fn brush_reach(&self, n: &Node) -> f64 {
+        let brushed = |item: &AppearanceItem| shows(item) && matches!(item, AppearanceItem::Stroke(s) if s.brush.is_some());
+        let own = |n: &Node| n.appearance.items.iter().any(brushed);
+        if own(n) || n.type_path_shape().is_some_and(|frame| own(&frame)) { (self.rules.brush_reach)(&self.boxes, n) } else { 0.0 }
     }
 
     fn brush_reach_within(&self, n: &Node) -> f64 {
         let mut reach = 0.0_f64;
-        n.walk(&mut |node| {
-            let frame = node.type_path_shape();
-            let items = node.appearance.items.iter().chain(frame.iter().flat_map(|shape| &shape.appearance.items));
-            reach = items.filter(|item| shows(item)).map(|item| self.brush_reach(item)).fold(reach, f64::max);
-        });
+        n.walk(&mut |node| reach = reach.max(self.brush_reach(node)));
         reach
     }
 
     fn painted_extent(&self, n: &Node) -> Option<Rect> {
         use crate::preview::{self, Measure};
 
-        let symbols = self.doc.symbol_boxes().with_brush_art();
+        let symbols = self.boxes.unmeasured().with_brush_art(self.rules.symbol_brush_reach);
         let bounds = preview::bounds_in_with(&symbols, n, Affine::IDENTITY, Measure { preview: true, glyphs: false })?;
         let reach = self.brush_reach_within(n);
         Some(bounds.inflate(reach, reach))
@@ -654,8 +655,8 @@ impl Walk<'_> {
         if self.uncut {
             return None;
         }
-        let brush_reach = self.brush_reach(&piece.item);
         let mut stroke = path_node(id, piece.path, piece.rule, Appearance { items: vec![piece.item], ..Default::default() });
+        let brush_reach = self.brush_reach(&stroke);
         let bounds = stroke.visual_bounds();
         let mut brush_bounds = bounds.map(|b| b.inflate(brush_reach, brush_reach)).filter(|b| b.is_finite());
         if let Some(b) = brush_bounds {
@@ -848,8 +849,10 @@ impl Walk<'_> {
                     return;
                 };
                 if s.brush.is_some() {
-                    let reach = self.brush_reach(&piece.item).max(outset);
-                    let bounds = craft_geom::union_opt(piece.path.bounds(), outline.bounds()).map(|b| b.inflate(reach, reach));
+                    let nominal = craft_geom::union_opt(piece.path.bounds(), outline.bounds());
+                    let brushed = path_node(NodeId(0), piece.path, piece.rule, Appearance { items: vec![piece.item], ..Default::default() });
+                    let reach = self.brush_reach(&brushed).max(outset);
+                    let bounds = nominal.map(|b| b.inflate(reach, reach));
                     self.record_paint(bounds);
                     if let Some(bounds) = bounds {
                         self.cover_area(shapes::rectangle(bounds), FillRule::NonZero, false);
