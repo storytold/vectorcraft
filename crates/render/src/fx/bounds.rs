@@ -1287,6 +1287,18 @@ pub(crate) fn with_own_raster_reach(symbols: &SymbolBoxes, n: &Node, b: Rect) ->
     b.inflate(o, o)
 }
 
+/// `b`, the [`cull_bounds`] of `art`, grown to hold the art that the brushed strokes in it draw
+/// ([`drawn_bounds`]), which can reach past the strokes' own weight: the region that raster effects
+/// around `art` are made from.
+pub(super) fn with_brush_art(symbols: &SymbolBoxes, art: &Node, b: Rect) -> Rect {
+    use std::ops::ControlFlow;
+    let brushed = art.try_walk(&mut |n| if crate::brush_fx::pad(symbols, n) > 0.0 { ControlFlow::Break(()) } else { ControlFlow::Continue(()) });
+    if brushed.is_continue() {
+        return b;
+    }
+    drawn_bounds(symbols, art).map_or(b, |drawn| b.union(drawn))
+}
+
 /// `n`'s own box, type's grown to hold its glyphs ([`glyphs_box`]), a blend's to hold its
 /// spine-placed keys and steps and a radial or mirror repeat's to hold its placed copies: what it
 /// draws when its object effects leave it as it is (Revolve builds no art from type).

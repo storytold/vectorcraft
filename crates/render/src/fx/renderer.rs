@@ -4,7 +4,7 @@ use crate::addons::halftone::{add_uncut_strokes, uncut_strokes};
 use crate::effects::stroke::{note_lobe_fallback, with_lobe_fallback};
 use crate::frame::FxArtWarnings;
 
-use super::bounds::{cull_bounds, dotted, drawn_bounds, drawn_box, effected_path_carrying, node_bezpath, rasterize_stage};
+use super::bounds::{cull_bounds, dotted, drawn_bounds, drawn_box, effected_path_carrying, node_bezpath, rasterize_stage, with_brush_art};
 use super::entries::{Content, Drawn, FX_RASTER_BUDGET, FxGeom, Inputs, Kept, Made, Reads, Shadow, ShadowEntry};
 use super::pixels::FilterReach;
 use super::predicates::{evaluates_live, is_container, rasterize_bounds, reads_outside, shifted};
@@ -734,7 +734,7 @@ impl Renderer {
         if !f.opts.outline && (opacity < 1.0 || blend != vectorcraft_doc::color::BlendMode::Normal || a.isolate) {
             let blends = self.blends_through(a);
             let editor_marks = f.editor_probe.is_some() && !f.neutral_editor_marks && crate::proof::raster_can_hold_editor_marks(f, a);
-            let bounds = if blends || editor_marks { self.frame_bounds_of(f, a) } else { None };
+            let bounds = if blends || editor_marks { self.offscreen_bounds_of(f, a) } else { None };
             let comp = crate::group::Composite { blend, editor_marks, opacity, isolated: a.isolate, blends, bounds, ..Default::default() };
             self.group(ctx, f, comp, &mut |r, c, fr| r.draw_object_fx_art(c, fr, a, cache));
         } else if f.opts.outline {
@@ -869,7 +869,8 @@ impl Renderer {
                     Some(b) => b,
                     None => rasterize_bounds(f.symbols, a, &rfx),
                 };
-                let reach = bounds.map_or(reach, |b| reach.union(b));
+                // Rasterize's bounds hold the brush art already.
+                let reach = bounds.map_or_else(|| with_brush_art(f.symbols, &art, reach), |b| reach.union(b));
                 let content = Content {
                     node: a,
                     owner: Some(a),

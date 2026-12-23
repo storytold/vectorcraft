@@ -1504,6 +1504,26 @@ fn each_copy_of_a_groups_or_layers_transform_effect_draws_its_own_shadow() {
     }
 }
 
+/// A group's drop shadow is cast by all the brush art of its members: a line with a 5 pt stroke that
+/// a 3 pt round brush draws 15 pt wide (12.5..27.5 down) has a shadow as wide 40 pt below it.
+#[test]
+fn a_groups_shadow_is_cast_by_the_whole_width_of_its_members_brush_art() {
+    let mut d = Document::new(100.0, 100.0);
+    let mut ap = Appearance::basic(Paint::None, Paint::solid(Color::rgb(1.0, 0.0, 0.0)), 5.0);
+    ap.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+    let line = Node::path(d.alloc_id(), shapes::line(Point::new(20.0, 20.0), Point::new(80.0, 20.0)), ap);
+    let mut g = Node::group(d.alloc_id(), vec![Arc::new(line)]);
+    g.appearance.effects = vec![fx("stylize.dropShadow", json!({"x": 0, "y": 40, "blur": 0, "opacity": 100, "mode": "normal", "color": "#00ff00"}))];
+    let img = render(&doc_with(d, g));
+    for y in [14, 25] {
+        assert_eq!(img.pixel(50, y), [255, 0, 0, 255], "the brush art at {y}");
+        assert_eq!(img.pixel(50, y + 40), [0, 255, 0, 255], "its shadow at {}", y + 40);
+    }
+    for y in [50, 70] {
+        assert_eq!(img.pixel(50, y), [255, 255, 255, 255], "past the shadow at {y}");
+    }
+}
+
 /// Each copy of the area that a compound shape or a Pathfinder effect makes draws the drop shadow
 /// listed before the Transform effect under itself: red squares 10..30 and 20..40 across intersect
 /// in 20..30, whose green shadow is 20 pt to its right, and the copy scaled 200 % and moved 60 pt
