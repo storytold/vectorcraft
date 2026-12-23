@@ -102,6 +102,30 @@ fn styled_in(nodes: &[Arc<Node>], own: bool) -> StyledMap {
     out
 }
 
+/// The groups of `doc`'s art with a visible Pathfinder effect, by id, whatever their members are: baking
+/// leaves the pieces its operation makes, which [`Writer::applied_style`] may give a style of the
+/// group's other effects. Compound shapes, whose area their own fills and strokes paint, and the
+/// members of containers that baking changes ([`bakes_members`]) are not among them.
+pub(in crate::ai_editing) fn applied_groups(doc: &Document) -> HashSet<NodeId> {
+    fn walk(n: &Node, out: &mut HashSet<NodeId>) {
+        if matches!(n.kind, NodeKind::Group { .. }) && !n.is_compound_shape() && vectorcraft_effects::has_pathfinder(n) {
+            out.insert(n.id);
+        }
+        if let Some(m) = n.extras().mask.as_ref() {
+            walk(&m.art, out);
+        }
+        if let NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } = &n.kind
+            && !bakes_members(n)
+        {
+            children.iter().for_each(|c| walk(c, out));
+        }
+    }
+    let mut out = HashSet::new();
+    let definitions = doc.symbols.iter().map(|s| &s.art).chain(doc.patterns.iter().flat_map(|p| p.art.iter()));
+    doc.layers.iter().chain(definitions).for_each(|n| walk(n, &mut out));
+    out
+}
+
 /// Does container `n` need baking for what it has itself, whatever its members hold?
 fn bakes_members(n: &Node) -> bool {
     let mut own = n.clone();
@@ -865,33 +889,40 @@ impl Writer<'_> {
     }
 
     /// Write `n`, as baking left it, with an art style ([`Self::styled_object`]): the style of the
-    /// object as it was before baking ([`Self::object_style`]), else of what is left of a group
-    /// whose Pathfinder effects are applied ([`Self::applied_style`]). `false`, with nothing written, when
-    /// it isn't one of the [`styled_objects`] or has neither style.
-    pub(super) fn with_style(&mut self, n: &Node) -> bool {
-        let Some(orig) = self.styled.get(&n.id).cloned() else { return false };
-        if !self.check_left(&orig) {
+    /// object as it was before baking ([`Self::object_style`]), when it is one of the
+    /// [`styled_objects`], else of what is left of a group whose Pathfinder effects are applied
+    /// ([`Self::applied_style`]). `false`, with nothing written, when it has neither style. With
+    /// `in_graph`, `n` is a graph written with its records, or in the art of one, which holds no
+    /// styled object ([`Self::graph_records`]).
+    pub(super) fn with_style(&mut self, n: &Node, in_graph: bool) -> bool {
+        if let Some(orig) = self.styled.get(&n.id).cloned() {
+            if !self.check_left(&orig) {
+                return false;
+            }
+            if let Some(name) = self.object_style(n, &orig) {
+                let look = if vectorcraft_effects::has_pathfinder(&orig) { pieces(n) } else { Cow::Borrowed(n) };
+                self.styled_object(&look, &orig, &name);
+                return true;
+            }
+        }
+        if in_graph {
             return false;
         }
-        if let Some(name) = self.object_style(n, &orig) {
-            self.styled_object(&pieces(n, &orig), &orig, &name);
-        } else if let Some((applied, name)) = self.applied_style(n, &orig) {
-            self.hidden_effects(n);
-            self.styled_object(&pieces(n, &orig), &applied, &name);
-        } else {
-            return false;
-        }
+        let Some((applied, name)) = self.applied_style(n) else { return false };
+        self.hidden_effects(n);
+        self.styled_object(&pieces(n), &applied, &name);
         true
     }
 
     /// Group `n` as baking left it, with its Pathfinder effects applied, and the style of the effects it
-    /// still has, for a group `orig` whose own style isn't written ([`Self::object_style`]). `None`
-    /// when it has no effects left, or the reader wouldn't read the group of the pieces as it is
-    /// with that style, or the group or an object in it is bound to a variable: a group with a
-    /// style is read without its bindings, and one without a style keeps them. The link to a
+    /// still has, for one of the [`applied_groups`] whose own style isn't written
+    /// ([`Self::object_style`]). `None` when it has no effects left, or the reader wouldn't read the
+    /// group of the pieces as it is with that style (a member kept beside them, hidden or under a
+    /// Trap, may be of any kind), or the group or an object in it is bound to a variable: a group
+    /// with a style is read without its bindings, and one without a style keeps them. The link to a
     /// graphic style that holds the Pathfinder effects is left out.
-    pub(super) fn applied_style(&mut self, n: &Node, orig: &Node) -> Option<(Node, String)> {
-        if !matches!(orig.kind, NodeKind::Group { clip: false, .. }) || !vectorcraft_effects::cuts_members(orig) || n.appearance.effects.is_empty() {
+    pub(super) fn applied_style(&mut self, n: &Node) -> Option<(Node, String)> {
+        if !self.applied_groups.contains(&n.id) || n.appearance.effects.is_empty() {
             return None;
         }
         let bindings = &self.doc.variables.bindings;
@@ -1094,10 +1125,10 @@ impl Writer<'_> {
     }
 }
 
-/// What the drawn look of `n`, as baking left `orig`, holds: a group whose Pathfinder effects are
-/// applied without the hidden members beside the pieces, which draw nothing.
-pub(super) fn pieces<'n>(n: &'n Node, orig: &Node) -> Cow<'n, Node> {
-    if !vectorcraft_effects::cuts_members(orig) || n.children().is_none_or(|c| c.iter().all(|m| m.visible)) {
+/// What the drawn look of `n`, a group as baking its Pathfinder effects left it, holds: `n` without
+/// the hidden members beside the pieces, which draw nothing.
+pub(super) fn pieces(n: &Node) -> Cow<'_, Node> {
+    if n.children().is_none_or(|c| c.iter().all(|m| m.visible)) {
         return Cow::Borrowed(n);
     }
     let mut look = n.clone();

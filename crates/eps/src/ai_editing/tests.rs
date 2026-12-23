@@ -10757,6 +10757,8 @@ fn the_effects_beside_an_applied_pathfinder_effect_stay_live() {
         ("pathfinder.crop", json!({}), true),
         ("pathfinder.add", json!({"precision": 1.0}), true),
         ("pathfinder.divide", json!({"precision": 1.0}), true),
+        // Written with its traps beside the members.
+        ("pathfinder.trap", json!({}), true),
     ];
     let others = [
         drop_shadow(),
@@ -10779,6 +10781,123 @@ fn the_effects_beside_an_applied_pathfinder_effect_stay_live() {
             assert!(writer::same_appearance(&n.appearance, &expected), "{what}: {:?}", n.appearance);
             assert_eq!(n.children().map(Vec::len), Some(pieces), "{what}");
         }
+    }
+}
+
+/// A group of a red square and `member`, with `effects`.
+fn with_member(doc: &mut Document, member: Node, effects: Vec<vectorcraft_doc::Effect>) -> Node {
+    let a = square(doc, Rect::new(10.0, 10.0, 50.0, 50.0), Color::rgb(1.0, 0.0, 0.0));
+    let mut g = group(doc, vec![a, member], false);
+    g.appearance = Appearance { effects, ..Appearance::default() }.into();
+    g
+}
+
+/// The point type "Ann" on the red square of [`with_member`].
+fn ann(doc: &mut Document) -> Node {
+    let label = vectorcraft_doc::TextObject::point(craft_geom::Point::new(20.0, 40.0), "Ann", style(18.0, Color::BLACK));
+    named(text_node(doc, label), "Label")
+}
+
+/// The shadow of a group whose Pathfinder effect is written applied is read back live whatever
+/// members the operation cuts: type, a square with Round Corners or a shadow of its own, a
+/// compound shape, a symbol instance, and a hidden square with Round Corners, which stays hidden
+/// beside the pieces.
+#[test]
+fn the_shadow_of_an_applied_pathfinder_group_stays_live_with_any_members() {
+    use serde_json::json;
+    fn blue(doc: &mut Document) -> Node {
+        square(doc, Rect::new(30.0, 20.0, 70.0, 60.0), Color::rgb(0.0, 0.0, 1.0))
+    }
+    fn with_effect(doc: &mut Document, effect: vectorcraft_doc::Effect) -> Node {
+        let mut n = blue(doc);
+        n.appearance.effects = vec![effect];
+        n
+    }
+    fn round(doc: &mut Document) -> Node {
+        with_effect(doc, fx("stylize.roundCorners", serde_json::json!({"radius": 5.0})))
+    }
+    type Make = fn(&mut Document) -> Node;
+    let members: [(&str, Make); 6] = [
+        ("type", ann),
+        ("round corners", round),
+        ("shadow", |doc| with_effect(doc, drop_shadow())),
+        ("compound shape", |doc| {
+            let (a, b) = (blue(doc), square(doc, Rect::new(60.0, 50.0, 90.0, 80.0), Color::rgb(0.0, 0.0, 1.0)));
+            let mut g = group(doc, vec![a, b], false);
+            g.extras_mut().compound_shape = true;
+            g.appearance = Appearance::basic(solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0).into();
+            g
+        }),
+        ("symbol instance", |doc| {
+            let art = blue(doc);
+            doc.symbols.push(Symbol { dynamic: false, name: "S".into(), art: Arc::new(art) });
+            Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::IDENTITY })
+        }),
+        ("hidden", |doc| {
+            let mut n = named(round(doc), "Unseen");
+            n.visible = false;
+            n
+        }),
+    ];
+    for (id, params) in [("pathfinder.trim", json!({"precision": 1.0})), ("pathfinder.add", json!({"precision": 1.0}))] {
+        for (kind, make) in members {
+            let what = format!("{id}, {kind}");
+            let read = |effects: Vec<vectorcraft_doc::Effect>| {
+                read_one(|doc| {
+                    let member = make(doc);
+                    with_member(doc, member, effects)
+                })
+            };
+            let (plain, _, _) = read(vec![fx(id, params.clone())]);
+            let pieces = plain.children().unwrap().len();
+            assert!(pieces > 0, "{what}");
+            let (n, warnings, p) = read(vec![fx(id, params.clone()), drop_shadow()]);
+            assert!(!warnings.iter().any(|w| w == writer::EFFECTS), "{what}: {warnings:?}");
+            assert!(!p.contains("(Adobe Pathfinder)"), "{what}: {p}");
+            let expected = Appearance { effects: vec![drop_shadow()], ..Appearance::default() };
+            assert!(writer::same_appearance(&n.appearance, &expected), "{what}: {:?}", n.appearance);
+            assert_eq!(n.children().map(Vec::len), Some(pieces), "{what}");
+            assert_eq!(hidden_named([&n], "Unseen"), usize::from(kind == "hidden"), "{what}");
+        }
+    }
+}
+
+/// The group at the root of an opacity mask's art keeps its shadow live beside its applied Pathfinder
+/// effect, with type among the members the operation cuts.
+#[test]
+fn an_applied_pathfinder_group_keeps_its_shadow_as_a_masks_art() {
+    let mut doc = Document::new(200.0, 100.0);
+    let label = ann(&mut doc);
+    let art = with_member(&mut doc, label, vec![fx("pathfinder.trim", serde_json::json!({})), drop_shadow()]);
+    let n = masked_square(&mut doc, art);
+    put(&mut doc, n);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(!out.warnings.iter().any(|w| w == writer::EFFECTS), "{:?}", out.warnings);
+    let back = read_back(&doc);
+    let art = mask_art_in(&back.layers[0]).expect("a mask");
+    let ids: Vec<&str> = art.appearance.effects.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(ids, ["stylize.dropShadow"]);
+}
+
+/// The other effects of a group whose Pathfinder effect is written applied are left out with the
+/// warning when a style can't be read back on it: with type kept beside the pieces, hidden or
+/// under a Trap, and with a Gaussian Blur.
+#[test]
+fn an_applied_pathfinder_group_a_style_cannot_hold_is_warned_about() {
+    for (id, hidden, other) in [
+        ("pathfinder.trim", true, drop_shadow()),
+        ("pathfinder.trap", false, drop_shadow()),
+        ("pathfinder.trim", false, fx("blur.gaussian", serde_json::json!({}))),
+    ] {
+        let what = format!("{id}, hidden {hidden}, {}", other.id);
+        let (n, warnings, p) = read_one(|doc| {
+            let mut label = ann(doc);
+            label.visible = !hidden;
+            with_member(doc, label, vec![fx(id, serde_json::json!({"precision": 1.0})), other.clone()])
+        });
+        assert!(warnings.iter().any(|w| w == writer::EFFECTS), "{what}: {warnings:?}");
+        assert!(!p.contains("(Anon 1) XW"), "{what}: {p}");
+        assert!(n.appearance.effects.is_empty(), "{what}: {:?}", n.appearance.effects);
     }
 }
 
@@ -10860,7 +10979,8 @@ fn a_hidden_member_without_the_effect_that_moves_the_pieces_is_warned_about() {
 }
 
 /// A live Pathfinder effect's group keeps its hidden member in its place, and the group's drawn look
-/// leaves it out. A Trap, which keeps the group's members, keeps the hidden one once.
+/// leaves it out. A Trap, which keeps the group's members, keeps the hidden one once, and so it does
+/// with a shadow, whose drawn look leaves it out too.
 #[test]
 fn a_hidden_member_is_not_in_the_drawn_look_of_a_live_pathfinder_effect() {
     let (n, _, p) = read_one(|doc| {
@@ -10873,11 +10993,18 @@ fn a_hidden_member_is_not_in_the_drawn_look_of_a_live_pathfinder_effect() {
     assert_eq!(p.matches("\n%_123 -70 m\n").count(), 1, "{p}");
     assert!(!p.contains("\n123 -70 m\n"), "{p}");
 
-    let (n, _, _) = read_one(|doc| {
-        let g = squares_with(doc, 0.0, vec![fx("pathfinder.trap", serde_json::json!({}))]);
-        with_hidden(doc, g, "Unseen", false)
-    });
-    assert_eq!(hidden_named([&n], "Unseen"), 1);
+    for shadow in [false, true] {
+        let (n, _, p) = read_one(|doc| {
+            let mut effects = vec![fx("pathfinder.trap", serde_json::json!({}))];
+            effects.extend(shadow.then(drop_shadow));
+            let g = squares_with(doc, 0.0, effects);
+            with_hidden(doc, g, "Unseen", false)
+        });
+        assert_eq!(hidden_named([&n], "Unseen"), 1, "{shadow}");
+        assert_eq!(n.appearance.effects.len(), usize::from(shadow));
+        assert_eq!(p.matches("\n%_123 -70 m\n").count(), usize::from(shadow), "{p}");
+        assert_eq!(p.matches("\n123 -70 m\n").count(), usize::from(!shadow), "{p}");
+    }
 }
 
 /// A group bound to a visibility variable, or with a hidden member bound to one, whose Pathfinder

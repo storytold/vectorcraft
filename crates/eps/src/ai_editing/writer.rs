@@ -37,7 +37,7 @@ pub(super) use brushes::BRUSHES;
 pub(super) use envelopes::ENVELOPES;
 #[cfg(test)]
 pub(super) use meshes::MESHES;
-pub(super) use styles::{LARGE_CANVAS_STYLES, style_links, styled_definitions, styled_objects};
+pub(super) use styles::{LARGE_CANVAS_STYLES, applied_groups, style_links, styled_definitions, styled_objects};
 #[cfg(test)]
 pub(super) use styles::{PANEL_EMPTY, PANEL_STYLES, REPARSE, STYLE_LINKS, WARPED_IMAGES, same_appearance};
 pub(super) use texts::wraps_held;
@@ -349,6 +349,9 @@ pub(super) struct Writer<'a> {
     /// a definition's art with its own as [`Self::styled`].
     pub(super) symbol_styled: HashMap<String, styles::StyledMap>,
     pub(super) pattern_styled: HashMap<String, styles::StyledMap>,
+    /// The groups whose pieces may be written with a style of the effects beside their Pathfinder effects
+    /// ([`styles::applied_groups`]).
+    pub(super) applied_groups: HashSet<NodeId>,
     /// The art styles written ([`styles`]).
     styles: styles::Styles,
     /// An object's drawn look is being written: no object in it is written with a style, and its
@@ -485,6 +488,7 @@ impl<'a> Writer<'a> {
             styled: HashMap::new(),
             symbol_styled: HashMap::new(),
             pattern_styled: HashMap::new(),
+            applied_groups: HashSet::new(),
             styles: styles::Styles::default(),
             in_look: false,
             drawn: 0,
@@ -865,7 +869,7 @@ impl<'a> Writer<'a> {
         if !self.in_look
             && ((self.hidden == 0 && self.nest == 0 && !self.in_symbol) || self.mask_level == Some((self.hidden, self.nest)))
             && self.clip.is_none()
-            && self.with_style(n)
+            && self.with_style(n, graph.is_some() || (self.in_graph && self.mask_level.is_none()))
         {
             return;
         }
@@ -1302,7 +1306,8 @@ impl<'a> Writer<'a> {
             && !art.locked
             && art.name.as_deref().is_none_or(str::is_empty)
             && art.extras().mask.is_none()
-            && !self.styled.contains_key(&art.id);
+            && !self.styled.contains_key(&art.id)
+            && (art.appearance.effects.is_empty() || !self.applied_groups.contains(&art.id));
         let members = match art.children() {
             Some(c) if plain && c.len() != 1 => c.as_slice(),
             _ => std::slice::from_ref(&art),

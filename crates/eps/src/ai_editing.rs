@@ -376,6 +376,7 @@ fn export_held_inner(
     // that link type's colors to their swatches are written, which hold no lengths).
     let styled = writer::styled_objects(doc);
     let (symbol_styled, pattern_styled) = writer::styled_definitions(doc);
+    let applied_groups = writer::applied_groups(doc);
     let own_styles = doc.graphic_styles != Document::new(1.0, 1.0).graphic_styles;
     let links = writer::style_links(doc);
     // Before baking, which leaves the wrap objects that may be written as they are unchanged.
@@ -430,6 +431,7 @@ fn export_held_inner(
     w.wraps_held = wraps_held;
     w.reserve_swatch_gradients();
     if scale == 1.0 {
+        w.applied_groups = applied_groups;
         w.styled = styled;
         (w.symbol_styled, w.pattern_styled) = (symbol_styled, pattern_styled);
         w.panel_styles();

@@ -457,7 +457,7 @@ impl Writer<'_> {
             (std::mem::take(&mut self.hidden), std::mem::take(&mut self.in_look), std::mem::take(&mut self.in_symbol)),
             // The layers' objects written with art styles, by id: none of them is the brush's art,
             // which may hold objects with the same ids.
-            std::mem::take(&mut self.styled),
+            (std::mem::take(&mut self.styled), std::mem::take(&mut self.applied_groups)),
         );
         (self.to_art, self.grad_space, self.canvas, self.block_end) = (to_section, to_section, to_section, usize::MAX);
         self.state(false, false);
@@ -493,7 +493,7 @@ impl Writer<'_> {
             (self.clip, self.shown),
             (self.block_start, self.block_end),
             (self.hidden, self.in_look, self.in_symbol),
-            self.styled,
+            (self.styled, self.applied_groups),
         ) = saved;
         let text = std::mem::replace(&mut self.body, body);
         if !std::mem::replace(&mut self.warnings, warnings).is_empty() {
