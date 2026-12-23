@@ -62,8 +62,8 @@ pub(crate) enum Target {
     GradientStop { document: Option<u64>, reverts: u64, stroke: bool, owner: Option<(NodeId, Option<usize>)>, defaults_only: bool, index: usize },
     /// The active point of the freeform gradient in the fill or stroke proxy.
     FreeformPoint { document: Option<u64>, reverts: u64, stroke: bool, owner: Option<(NodeId, Option<usize>)>, index: usize },
-    /// The background colour of this artboard.
-    Artboard { document: u64, reverts: u64, index: usize },
+    /// The background color of the artboard with this id, whose number can change while the picker is open.
+    Artboard { document: u64, reverts: u64, artboard: u32 },
     /// A colour row `key` of the open dialog `parent`.
     Answer { parent: DialogId, key: String },
     /// A color row of the 3D and Materials panel, for the document it opened in.
@@ -101,9 +101,11 @@ impl Target {
     /// and row it opened on (the selection changed, or a row was removed or reordered so another
     /// row sits at its index), its preview and OK would land on an unrelated gradient. The same goes
     /// for one opened on the default for new art when art comes behind the proxy, or when a text
-    /// range supplies a solid color or None while the object and row stay the same.
+    /// range supplies a solid color or None while the object and row stay the same. An artboard's
+    /// picker has nothing to color once its artboard is gone.
     fn paint_row_problem(&self, app: &VectorcraftApp) -> Option<&'static str> {
         let (stroke, owner, defaults_only) = match self {
+            Self::Artboard { artboard, .. } => return artboard_index(app, *artboard).is_none().then(|| tl!("This artboard was removed.")),
             Self::GradientStop { stroke, owner, defaults_only, .. } => (*stroke, *owner, *defaults_only),
             Self::FreeformPoint { stroke, owner, .. } => (*stroke, *owner, false),
             _ => return None,
@@ -226,10 +228,10 @@ impl Open {
                 ((self.swatch_deleted.is_none() && shown == *paint) || shown == current_paint(app, paint, self.swatch_deleted.is_some()))
                     && app.session.proxy_shows_all(stroke)
             }
-            (Unchanged::Keep(color), Target::Artboard { index, .. }) => app
+            (Unchanged::Keep(color), Target::Artboard { artboard, .. }) => app
                 .session
                 .active()
-                .and_then(|st| st.doc.artboards.get(*index))
+                .and_then(|st| st.doc.artboards.iter().find(|board| board.id == *artboard))
                 .is_some_and(|artboard| artboard.color.unwrap_or(Color::WHITE) == *color),
             (Unchanged::Keep(color), target) => {
                 let stroke = match target {
@@ -645,14 +647,14 @@ pub(super) fn open_on(app: &mut VectorcraftApp, p: &Value, paint: Option<Paint>)
             let index = v.as_u64().and_then(|i| usize::try_from(i).ok());
             let found = index.and_then(|i| {
                 let st = app.session.active()?;
-                let color = st.doc.artboards.get(i)?.color.unwrap_or(Color::WHITE);
-                Some((st.uid, st.reverts, i, color))
+                let board = st.doc.artboards.get(i)?;
+                Some((st.uid, st.reverts, board.id, board.color.unwrap_or(Color::WHITE)))
             });
             Some(found.ok_or("no such artboard")?)
         }
     };
     let (target, default_color, unchanged) = match artboard {
-        Some((document, reverts, index, c)) => (Target::Artboard { document, reverts, index }, c, Unchanged::Keep(c)),
+        Some((document, reverts, artboard, c)) => (Target::Artboard { document, reverts, artboard }, c, Unchanged::Keep(c)),
         None => proxy_target(app, stroke, paint),
     };
     let color = match p.get("color") {
@@ -674,8 +676,8 @@ pub(super) fn open_on(app: &mut VectorcraftApp, p: &Value, paint: Option<Paint>)
     let mut dialog = dialog.gamut(profiles.gamut()).working_rgb(OwnerRgb(profiles.clone()));
     let start = opened_on(&dialog, &color);
     // The host replaces a picker only for the same document and artboard.
-    if let Some((document, _, index, _)) = artboard {
-        dialog = dialog.instance((document, index));
+    if let Some((document, _, artboard, _)) = artboard {
+        dialog = dialog.instance((document, artboard));
     }
     let canvas = CanvasSample::opening(app);
     if let Some(canvas) = &canvas {
@@ -1503,10 +1505,16 @@ fn current_gradient_stops(app: &VectorcraftApp, stroke: bool, owner: Option<(Nod
     }
 }
 
-/// The command that applies colour `c` to the picker's target, and its params.
+/// Where the artboard with this id is in the active document now.
+fn artboard_index(app: &VectorcraftApp, artboard: u32) -> Option<usize> {
+    app.session.active()?.doc.artboards.iter().position(|board| board.id == artboard)
+}
+
+/// The command that applies colour `c` to the picker's target, and its params. An artboard's picker asks
+/// [`Target::paint_row_problem`] first whether the artboard is still there.
 fn paint_command(app: &VectorcraftApp, target: &Target, c: Color) -> (&'static str, Value) {
     match target {
-        Target::Artboard { index, .. } => ("artboard.setProps", json!({ "index": index, "color": color_json(&c) })),
+        Target::Artboard { artboard, .. } => ("artboard.setProps", json!({ "index": artboard_index(app, *artboard), "color": color_json(&c) })),
         Target::Stroke { .. } => ("paint.setStroke", json!({ "color": color_json(&c) })),
         Target::Fill { .. } | Target::Answer { .. } | Target::Panel { .. } | Target::Script { .. } => {
             ("paint.setFill", json!({ "color": color_json(&c) }))
@@ -1572,6 +1580,8 @@ fn preview(app: &mut VectorcraftApp, open: &mut Open, picked: &PickedColor) {
         _ => "Fill Color",
     };
     open.preview.run(app, true, label, cmd, &params);
+    // Commands from outside the picker, such as Assign Profile, run as undo steps of their own while the preview shows.
+    open.preview.keep_outside_edits(app);
 }
 
 /// The solid `paint` as the document has it now: in its swatch's current color while the document

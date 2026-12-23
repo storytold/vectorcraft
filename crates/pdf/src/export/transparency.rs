@@ -1090,8 +1090,9 @@ mod tests {
     }
 
     /// A stroke in a color glyph's art is scaled evenly into text space and stretched by the type's
-    /// transform from there. Stretched type paints it up to x = 106, where the even scale would end
-    /// it at 94. A squeezed glyph paints it up to x = 59, where the squeeze would end it at 57.
+    /// transform from there. Stretched type paints it from x = 74 to 106, where the even scale would
+    /// paint from 86 to 94. A squeezed glyph paints it from x = 51 to 59, where the squeeze would paint
+    /// from 53 to 57. Each page is 40 wide.
     #[test]
     fn a_color_glyphs_stroke_counts_where_uneven_scales_paint_it() {
         let mut line = Node::path(
@@ -1105,8 +1106,13 @@ mod tests {
         let set = crate::PdfSettings::default();
         let ex = Exporter::new(&d, &set);
         for (name, type_scale, glyph_xf, pages) in [
-            ("stretched type", Affine::scale_non_uniform(4.0, 0.25), Affine::scale(0.02), [(0.0, true), (100.0, true), (110.0, false)]),
-            ("a squeezed glyph", Affine::IDENTITY, Affine::scale_non_uniform(0.01, 0.04), [(0.0, false), (58.0, true), (60.0, false)]),
+            (
+                "stretched type",
+                Affine::scale_non_uniform(4.0, 0.25),
+                Affine::scale(0.02),
+                [(30.0, false), (40.0, true), (100.0, true), (110.0, false)],
+            ),
+            ("a squeezed glyph", Affine::IDENTITY, Affine::scale_non_uniform(0.01, 0.04), [(10.0, false), (12.0, true), (58.0, true), (60.0, false)]),
         ] {
             let mut t = TextObject::point(craft_geom::Point::ZERO, "A", vectorcraft_doc::CharStyle::default());
             t.xf = Affine::translate((50.0, 50.0)) * type_scale;
