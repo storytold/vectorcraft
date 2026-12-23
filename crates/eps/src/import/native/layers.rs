@@ -655,6 +655,11 @@ impl AiLayers {
         }
     }
 
+    /// Did the layers wait on the PDF part only for what they can open without ([`Self::open_alone`])?
+    pub fn opens_alone(&self) -> bool {
+        self.alone.is_some()
+    }
+
     /// The layers without the PDF part, and the notes on them, when they waited on it only for their
     /// envelopes of type or the pictures of their linked files ([`ai_layers_alone`]): what they open
     /// as when it can't be imported. The envelopes keep their drawn art and the images their previews.

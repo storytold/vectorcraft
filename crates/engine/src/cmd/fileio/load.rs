@@ -1021,6 +1021,38 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                 match page {
                     Ok(r) => {
                         vectorcraft_doc::cancel::check()?;
+                        let empty = draws_nothing(&r.document) && r.warnings.iter().all(|w| is_page_note(w));
+                        // Layers that only waited on a page that has nothing for them (below) open as
+                        // they would have without it, in the fonts it carries.
+                        if (r.only_text || empty)
+                            && let Ok(o) = &opened
+                            && let Some(mut read) = layers.take_if(|l| l.opens_alone()).and_then(vectorcraft_eps::AiLayers::open_alone)
+                        {
+                            let pages = o.trim_pages();
+                            if opts.embedded_fonts
+                                && vectorcraft_eps::PageFonts::wanted_by(&read.0, widths().embedded())
+                                && let Some(refitted) = refit_ai_layers(&read.0, &r.document, |fonts| {
+                                    let copy = editing_copy(o, opts)?;
+                                    vectorcraft_eps::ai_layers_alone_decoded_with_fonts(
+                                        copy,
+                                        &pages.sizes,
+                                        pages.user_unit,
+                                        opts.legacy_names,
+                                        widths(),
+                                        Some(fonts),
+                                    )
+                                    .or_else(|layers| layers.open_alone().ok_or(()))
+                                    .ok()
+                                })
+                            {
+                                read = refitted;
+                            }
+                            let (mut doc, mut warnings) = read;
+                            with_page_setup(&mut doc, &mut warnings, o, pages.bleed);
+                            vectorcraft_doc::cancel::check()?;
+                            editing_data = true;
+                            return Ok((doc, warnings));
+                        }
                         // The editor's copy, read once the import is done with the pages, unless
                         // its layers were read before it.
                         let private = layers.is_none().then(|| opened.as_ref().ok().and_then(|o| editing_copy(o, opts))).flatten();
@@ -1030,7 +1062,6 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                         // against, and the empty page would lose all of it.
                         // A page is empty only when nothing on it was skipped (an image that can't be
                         // decoded draws nothing either): its notes are at most the page's own.
-                        let empty = draws_nothing(&r.document) && r.warnings.iter().all(|w| is_page_note(w));
                         let copy_alone = || {
                             let decoded;
                             let private = match &private {

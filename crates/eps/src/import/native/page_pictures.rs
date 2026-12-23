@@ -113,10 +113,16 @@ impl<'a> PagePictures<'a> {
         Self { page, left: max_picture_pixels(), made: BTreeMap::new(), clear: BTreeMap::new() }
     }
 
-    /// Takes the pixels of the picture `key` from what may still be decoded: `false` past it.
-    fn may_decode(&mut self, key: &str) -> bool {
-        let size = self.page.images.get(key).and_then(|b| vectorcraft_doc::header_size(&b.bytes));
-        let left = size.and_then(|(w, h)| self.left.checked_sub(u64::from(w).saturating_mul(u64::from(h)).saturating_mul(4)));
+    /// Takes the pixels of the picture `key`, and of its mask `alpha`, from what may still be
+    /// decoded, as large as they decode and at least the four bytes a preview's take: `false` past it.
+    fn may_decode(&mut self, key: &str, alpha: Option<&str>) -> bool {
+        let decoded = |key: &str| {
+            let bytes = &self.page.images.get(key)?.bytes;
+            let (w, h, per_pixel) = vectorcraft_doc::decode::decoded_layout(bytes, craft_image_codecs::detect(bytes)?)?;
+            Some(u64::from(w).saturating_mul(u64::from(h)).saturating_mul(per_pixel.max(4)))
+        };
+        let size = decoded(key).and_then(|size| Some(size.saturating_add(alpha.map_or(Some(0), decoded)?)));
+        let left = size.and_then(|size| self.left.checked_sub(size));
         self.left = left.unwrap_or(self.left);
         left.is_some()
     }
@@ -124,7 +130,7 @@ impl<'a> PagePictures<'a> {
     /// The picture `key` with the image `alpha` as its alpha ([`picture_blob`]), and the key of its content.
     fn picture(&mut self, key: &'a str, alpha: Option<&'a str>) -> Option<&Made> {
         if !self.made.contains_key(&(key, alpha)) {
-            let blob = if alpha.is_none() || self.may_decode(key) { picture_blob(self.page, key, alpha) } else { None };
+            let blob = if alpha.is_none() || self.may_decode(key, alpha) { picture_blob(self.page, key, alpha) } else { None };
             let made = blob.map(|blob| {
                 let content = blob.content_key();
                 (blob, content)
@@ -143,7 +149,7 @@ impl<'a> PagePictures<'a> {
         let jpeg = |b: &ImageBlob| matches!(craft_image_codecs::detect(&b.bytes), Some(craft_image_codecs::Format::Jpeg));
         let clear = match self.page.images.get(key) {
             Some(blob) if jpeg(blob) => false,
-            Some(blob) if self.may_decode(key) => {
+            Some(blob) if self.may_decode(key, None) => {
                 let img = vectorcraft_doc::decode::decode_within(&blob.bytes, vectorcraft_doc::MAX_RASTER_ALLOC).ok().flatten();
                 img.is_none_or(|(img, _)| img.color().has_alpha() && img.into_rgba8().pixels().any(|px| px.0[3] < u8::MAX))
             }
@@ -206,6 +212,9 @@ pub(super) fn take_page_pictures(
             })
             .collect();
         let mut made = PagePictures::of(frame.page);
+        // Where the file of each picture taken is looked for beside the document: images of one key
+        // are looked for together, so one whose file is elsewhere keeps its preview and own key.
+        let mut beside: BTreeMap<String, &Option<String>> = BTreeMap::new();
         for ((n, im, group_masked), place) in layers.iter().zip(&places).filter(|((n, im, _), _)| previews(n, im)) {
             let mut here = pictures.iter().filter(|(_, _, _, c, _)| at(place, c));
             let (Some((picture, shown, page_masked, _, true)), None) = (here.next(), here.next()) else { continue };
@@ -220,6 +229,9 @@ pub(super) fn take_page_pictures(
             }
             let Some((blob, content)) = made.picture(&shown.key, alpha) else { continue };
             let key = page_picture_key(&ai::linked_content_key(content, &link.path));
+            if *beside.entry(key.clone()).or_insert(&link.relative) != &link.relative {
+                continue;
+            }
             blobs.entry(key.clone()).or_insert_with(|| blob.clone());
             found.insert(n.id, (key, (shown.width, shown.height)));
         }
@@ -272,7 +284,8 @@ fn show_pictures(node: &mut Arc<Node>, found: &BTreeMap<NodeId, Taken>, scales: 
 }
 
 /// The key of the image that is the soft mask of the page's picture `im` (object `n`), if it has
-/// one. `None` for a picture that a paint colorizes, or whose mask isn't an image over it.
+/// one. `None` for a picture that a paint colorizes, or whose mask isn't an image over it that
+/// shows whole: with an opacity mask or an opacity of its own, its pixels aren't the mask.
 fn picture_alpha<'a>(n: &'a Node, im: &ImageObject) -> Option<Option<&'a str>> {
     let extras = n.extras();
     if extras.colorize.is_some() {
@@ -280,7 +293,8 @@ fn picture_alpha<'a>(n: &'a Node, im: &ImageObject) -> Option<Option<&'a str>> {
     }
     let Some(mask) = extras.mask.as_deref() else { return Some(None) };
     let NodeKind::Image(alpha) = &mask.art.kind else { return None };
-    let over = !mask.invert && !mask.disabled && same_place(&corners(im, Affine::IDENTITY), &corners(alpha, Affine::IDENTITY));
+    let whole = mask.clip && !has_mask(&mask.art) && mask.art.opacity >= 1.0;
+    let over = whole && !mask.invert && !mask.disabled && same_place(&corners(im, Affine::IDENTITY), &corners(alpha, Affine::IDENTITY));
     over.then_some(Some(&alpha.key))
 }
 
@@ -299,15 +313,32 @@ fn picture_blob(page: &Document, key: &str, alpha: Option<&str>) -> Option<Image
     Some(ImageBlob { mime, bytes: bytes.clone(), proxy: Some(bytes), file_font: Default::default() })
 }
 
-/// The picture `bytes` as a PNG whose alpha is the grayscale image `mask`, spread over it.
+/// The share `b` of `a`, both of 255.
+fn share(a: u8, b: u8) -> u8 {
+    u8::try_from(u16::from(a) * u16::from(b) / 255).unwrap_or(u8::MAX)
+}
+
+/// The picture `bytes` as a PNG whose alpha is the image `mask`, spread over it: how light its
+/// pixels are, and how opaque. The PDF import gives a mask of shapes' alpha as white pixels whose
+/// alpha is the mask.
 fn with_alpha(bytes: &[u8], mask: &[u8]) -> Option<Vec<u8>> {
     use vectorcraft_doc::{MAX_RASTER_ALLOC, decode::decode_within, resample, source_icc::in_srgb};
     let (img, icc) = decode_within(bytes, MAX_RASTER_ALLOC).ok()??;
     let mut rgba = in_srgb(img, icc.as_deref()).into_rgba8();
     let (mask, _) = decode_within(mask, MAX_RASTER_ALLOC).ok()??;
+    let mask = if mask.color().has_alpha() {
+        let mask = mask.into_luma_alpha8();
+        let cover = |x, y| {
+            let [light, alpha] = mask.get_pixel(x, y).0;
+            image::Luma([share(light, alpha)])
+        };
+        image::DynamicImage::ImageLuma8(image::GrayImage::from_fn(mask.width(), mask.height(), cover))
+    } else {
+        mask
+    };
     let mask = if (mask.width(), mask.height()) == rgba.dimensions() { mask } else { resample::averaged(&mask, rgba.width(), rgba.height()) };
     for (px, a) in rgba.pixels_mut().zip(mask.into_luma8().pixels()) {
-        px.0[3] = u8::try_from(u16::from(px.0[3]) * u16::from(a.0[0]) / 255).unwrap_or(u8::MAX);
+        px.0[3] = share(px.0[3], a.0[0]);
     }
     let mut png = vec![];
     rgba.write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png).ok()?;

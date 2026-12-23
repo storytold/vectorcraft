@@ -162,6 +162,25 @@ fn an_ai_file_with_a_missing_link_keeps_its_bleed_and_profile_when_its_pdf_part_
     }
 }
 
+/// The same when its PDF part has only type, or nothing: the layers have a missing linked file off
+/// the artboard, and open with the bleed and the size in points the page has.
+#[test]
+fn an_ai_file_with_a_missing_link_off_a_page_of_type_keeps_its_bleed_and_size() {
+    let place = "%AI5_BeginPlace\n%%FileType: 1\n[0.1 0 0 -0.1 300 80] 0 0 600 300 4 4 0\n(/no/such/folder/photo.png)`\n\
+         %AI26_BeginPlacedObjectPreview\n2 1 8 32 17 \x7f\x10\x10\x60\x7f\x10\x10\x60\n%AI26_EndPlacedObjectPreview\n~\n%AI5_EndPlace\n";
+    let private = compressed(ai::editing_data(200.0, 100.0, &ai::layer("Photo", place)).as_bytes());
+    for content in ["BT /F1 12 Tf 10 50 Td (Only type here) Tj ET", ""] {
+        let boxes = "/UserUnit 2 /TrimBox [0 0 200 100] /BleedBox [-10 -10 210 110]";
+        let loaded = load_with("photo.ai", &ai::ai_with_entries_and_content(&private, content, boxes, ""), &LoadOptions::default()).unwrap();
+        let warnings = &loaded.warnings;
+        assert!(loaded.editing_data && warnings.iter().any(|w| w == vectorcraft_eps::LINKED_PREVIEWS), "{warnings:?}");
+        assert_eq!(names(&loaded.doc.layers), ["Photo"], "{warnings:?}");
+        assert_eq!(loaded.doc.setup.bleed, [20.0; 4], "{warnings:?}");
+        let page = loaded.doc.artboards[0].rect;
+        assert_eq!((page.width(), page.height()), (400.0, 200.0), "{warnings:?}");
+    }
+}
+
 /// The sample `.ai` with its private data `private` cut into streams of `size` bytes, each
 /// deflated on its own, and `content` more in its page's content stream dictionary.
 fn deflated_streams(private: &[u8], size: usize, content: &str) -> Vec<u8> {

@@ -1329,10 +1329,10 @@ fn use_raster_sources(
         if let Some(own) = own_source {
             link.path.clone_from(&own.path);
             link.relative.clone_from(&own.relative);
-            // A link whose file was never read takes the details of the file now read.
-            if source.unread {
-                link.hash.clone_from(&own.hash);
-                (link.size, link.modified) = (own.size, own.modified);
+            // A link whose file was never read takes the details of the read that gave its pixels.
+            if source.unread && own.path == source.link.path {
+                link.hash.clone_from(&source.link.hash);
+                (link.size, link.modified) = (source.link.size, source.link.modified);
             }
         } else if !keeps_href && (source.unread || different_path) {
             link.path.clone_from(&source.link.path);

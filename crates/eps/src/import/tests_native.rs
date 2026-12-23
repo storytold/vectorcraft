@@ -1639,10 +1639,11 @@ fn page_with_pictures(left: [u8; 3], at: &[(f64, f64)], mask: bool) -> Document 
     d
 }
 
-/// The soft mask of the pictures of `page` ([`page_with_pictures`]) lets all of them show.
-fn show_all(page: &mut Document) {
+/// The soft mask of the pictures of `page` ([`page_with_pictures`]) lets all of them show:
+/// white, `side` pixels a side.
+fn show_all(page: &mut Document, side: u32) {
     let mut white = vec![];
-    image::GrayImage::from_pixel(10, 10, image::Luma([255])).write_to(&mut std::io::Cursor::new(&mut white), image::ImageFormat::Png).unwrap();
+    image::GrayImage::from_pixel(side, side, image::Luma([255])).write_to(&mut std::io::Cursor::new(&mut white), image::ImageFormat::Png).unwrap();
     let mut alpha = None;
     page.walk(|n| {
         if let Some(NodeKind::Image(im)) = n.extras().mask.as_deref().map(|m| &m.art.kind) {
@@ -1749,7 +1750,7 @@ fn a_masked_linked_picture_takes_no_page_picture_with_a_mask() {
             .unwrap();
         page.images.insert(photo.unwrap(), vectorcraft_doc::ImageBlob::new("image/png", png));
         // The page's soft mask lets the whole picture show, as the layers' mask does.
-        show_all(&mut page);
+        show_all(&mut page, 10);
         let (d, warnings, read) = crate::layered_ai(&private(&linked_picture(mask)), page, vec![], false, false, 1.0).unwrap();
         assert!(read, "{warnings:?}");
         let mut masked = false;
@@ -1773,7 +1774,7 @@ fn a_linked_picture_takes_no_page_picture_out_of_a_masked_group() {
         let mask = Arc::make_mut(&mut art[0]).extras_mut().mask.take();
         if let Some(NodeKind::Image(im)) = mask.as_deref().map(|m| &m.art.kind) {
             let mut white = vec![];
-            image::GrayImage::from_pixel(10, 10, image::Luma([255]))
+            image::GrayImage::from_pixel(side, side, image::Luma([255]))
                 .write_to(&mut std::io::Cursor::new(&mut white), image::ImageFormat::Png)
                 .unwrap();
             page.images.insert(im.key.clone(), vectorcraft_doc::ImageBlob::new("image/png", white));
@@ -1790,6 +1791,47 @@ fn a_linked_picture_takes_no_page_picture_out_of_a_masked_group() {
     }
 }
 
+/// The soft mask of a page's picture is the lightness and the alpha of its image: white pixels
+/// whose alpha is the mask hide what they are clear over. A mask that has a mask or an opacity of
+/// its own isn't the pixels of its image alone, so the linked picture keeps its preview.
+#[test]
+fn a_page_pictures_mask_is_read_with_its_alpha() {
+    let own_mask = |page: &Document| {
+        let mut art = None;
+        page.walk(|n| art = art.take().or_else(|| n.extras().mask.as_deref().map(|m| (*m.art).clone())));
+        art.map(|art| Box::new(vectorcraft_doc::OpacityMask::new(art, true)))
+    };
+    for (nested, opacity, taken) in [(false, 1.0, true), (true, 1.0, false), (false, 0.5, false)] {
+        let mut page = page_with_pictures(LIGHT_BLUE, &[(30.0, 30.0)], true);
+        let mut white = vec![];
+        image::RgbaImage::from_fn(10, 10, |x, _| image::Rgba([255, 255, 255, if x < 5 { 0 } else { 255 }]))
+            .write_to(&mut std::io::Cursor::new(&mut white), image::ImageFormat::Png)
+            .unwrap();
+        let own = own_mask(&page).unwrap();
+        let NodeKind::Image(alpha) = &own.art.kind else { panic!("a mask that is an image") };
+        page.images.insert(alpha.key.clone(), vectorcraft_doc::ImageBlob::new("image/png", white));
+        let mut mask = own.clone();
+        let art = Arc::make_mut(&mut mask.art);
+        art.opacity = opacity;
+        if nested {
+            art.extras_mut().mask = Some(own.clone());
+        }
+        let layer = Arc::make_mut(&mut page.layers[0]);
+        Arc::make_mut(layer.children_mut().unwrap().first_mut().unwrap()).extras_mut().mask = Some(mask);
+        let (d, warnings, read) = crate::layered_ai(&private(&linked_picture("")), page, vec![], false, false, 1.0).unwrap();
+        assert!(read, "{warnings:?}");
+        assert_eq!(warnings.iter().any(|w| w == crate::LINKED_PAGE_PICTURES), taken, "{nested} {opacity}: {warnings:?}");
+        let mut sides = vec![];
+        d.visit_images(|_, im| {
+            if im.link.is_some() && im.width == 20 {
+                let px = image::load_from_memory(&d.images[&im.key].bytes).unwrap().into_rgba8();
+                sides.push([px.get_pixel(1, 10).0[3], px.get_pixel(18, 10).0[3]]);
+            }
+        });
+        assert_eq!(sides, if taken { vec![[0, 255]] } else { vec![] }, "{warnings:?}");
+    }
+}
+
 /// Two files whose places on the page show the same picture under the same mask share its pixels,
 /// which are made once; past the most pixels decoded for a page the others keep their previews.
 #[test]
@@ -1801,11 +1843,23 @@ fn page_pictures_are_made_once_and_stop_at_a_limit() {
     let (first, second) = ("-7995 8095", "-7945 8045");
     let other = one[start..end].replace("-7970 8070", second).replace("photo.png", "other.png");
     let data = private(&one.replace("-7970 8070", first).replace("%AI5_EndPlace\n", &format!("%AI5_EndPlace\n{other}")));
-    // A picture is 20 × 20 pixels of 4 bytes.
-    for (limit, taken) in [(1600, 2), (1599, 0)] {
+    // A picture is 20 × 20 pixels of 4 bytes, or of 3 samples of 2 bytes, and its mask `side` × `side`
+    // of 4.
+    for (deep, side, limit, taken) in
+        [(false, 10, 2000, 2), (false, 10, 1999, 0), (true, 10, 2800, 2), (true, 10, 2799, 0), (false, 40, 8000, 2), (false, 40, 7999, 0)]
+    {
         PICTURE_PIXELS.set(limit);
         let mut page = page_with_pictures(LIGHT_BLUE, &[(5.0, 5.0), (55.0, 55.0)], true);
-        show_all(&mut page);
+        show_all(&mut page, side);
+        if deep {
+            let mut photo = None;
+            page.visit_images(|_, im| photo = photo.take().or_else(|| (im.width == 20).then(|| im.key.clone())));
+            let mut png = vec![];
+            image::ImageBuffer::from_pixel(20, 20, image::Rgb(LIGHT_BLUE.map(|c| u16::from(c) * 257)))
+                .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+                .unwrap();
+            page.images.insert(photo.unwrap(), vectorcraft_doc::ImageBlob::new("image/png", png));
+        }
         let (d, warnings, read) = crate::layered_ai(&data, page, vec![], false, false, 1.0).unwrap();
         assert!(read, "{warnings:?}");
         let mut shown = vec![];

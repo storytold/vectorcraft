@@ -2577,6 +2577,38 @@ fn the_notes_on_missing_links_follow_what_each_still_shows() {
     }
 }
 
+/// Two placements of one stored path that are kept in different folders beside the document are
+/// each found in their own, also when the PDF part has the same picture for both.
+#[test]
+fn missing_links_with_the_same_page_picture_are_each_found_in_their_own_folder() {
+    use vectorcraft_testkit::ai;
+    let place = |folder: &str, x: u32, look: &str| {
+        format!(
+            "%AI5_BeginPlace\n%%FileType: 1\n[0.1 0 0 -0.1 {x} 80] 0 0 600 300 4 4 0\n(/no/such/folder/photo.png)`\n\
+             %%IncludeFile:/no/such/folder/photo.png\n%AI17_Begin_Content_if_version_gt:24 12\n%AI28_BeginPlacedRelativePath\n({folder}/)\n\
+             %AI28_EndPlacedRelativePath\n%AI17_Alternate_Content\n%AI17_End_Versioned_Content\n%AI26_BeginPlacedObjectPreview\n\
+             2 1 8 32 17 {look}{look}\n%AI26_EndPlacedObjectPreview\n~\n%AI5_EndPlace\n"
+        )
+    };
+    let art = place("one", 20, "\x7f\x10\x10\x60") + &place("two", 110, "\x7f\x11\x10\x60");
+    let samples = "0f".repeat(38 * 150);
+    let picture = |x: u32| format!("q 60 0 0 30 {x} 50 cm BI /W 300 /H 150 /CS /G /BPC 1 /F /AHx ID {samples}> EI Q ");
+    for there in ["one", "two"] {
+        let dir = Folder::new("imported-two-folders");
+        std::fs::create_dir_all(dir.0.join(there)).unwrap();
+        let doc_path = dir.file("poster.ai");
+        write(&doc_path, &ai::ai(ai::editing_data(200.0, 100.0, &ai::layer("Art", &art)).as_bytes(), &(picture(20) + &picture(110))));
+        write(&dir.file(&format!("{there}/photo.png")), &png(600, 300, RED));
+        let mut s = session();
+        let r = open(&mut s, &doc_path);
+        let doc = &s.doc().unwrap().doc;
+        let mut found = vec![];
+        doc.visit_images(|_, im| found.push((im.link.as_ref().and_then(|l| l.relative.clone()), !doc.images[&im.key].is_proxy())));
+        found.sort();
+        assert_eq!(found, ["one", "two"].map(|f| (Some(format!("{f}/photo.png")), f == there)), "{r}");
+    }
+}
+
 /// A placed file of a `.ai` file whose folder moved with the document is found by the folder the
 /// file keeps relative to the document's (`src/`), and its link takes the size, modification time
 /// and hash of the file found there. Not found, the link keeps no such details.
