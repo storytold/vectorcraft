@@ -1435,3 +1435,12 @@ fn white_art_in_an_overprinting_pattern_on_an_in_rip_page_knocks_out_with_discar
     let ps = text(&in_rip(&d, serde_json::json!({}), Level::Three));
     assert!(overprinted(&ps).contains(magenta) && !ps.contains("\n0 0 0 0 k\n"), "{ps}");
 }
+
+/// An image's ASCII85 data whose end, `~>`, is split over two lines is sent as its own raw bytes,
+/// and what the page draws before the next image stays (#13948).
+#[test]
+fn binary_data_keeps_the_art_after_an_end_split_over_two_lines() {
+    let image = |end: &str| format!("{ASCII_SOURCE}image\n{SOURCE_END}!!*-'{end}\n");
+    let split = to_binary(&format!("{}1 0 0 rg\n{}", image("~\n>"), image("~>")));
+    assert_eq!(split, to_binary(&format!("{}1 0 0 rg\n{}", image("~>"), image("~>"))));
+}
