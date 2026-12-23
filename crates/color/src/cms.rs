@@ -947,6 +947,12 @@ impl Cms {
     /// options. Inks already in that space stay as they are. `None` when the profile has no
     /// transform for the rendering intent.
     pub fn tagged_cmyk(&self, profile: &Arc<IccProfile>, values: [f32; 4]) -> Option<Color> {
+        self.tagged_cmyk_with_status(profile, values).map(|(color, _)| color)
+    }
+
+    /// [`Self::tagged_cmyk`], and whether the conversion went without the black-point compensation
+    /// asked for because a profile's black point can't be measured.
+    pub fn tagged_cmyk_with_status(&self, profile: &Arc<IccProfile>, values: [f32; 4]) -> Option<(Color, bool)> {
         let matches_destination = match &self.cmyk {
             CmykSpace::Icc(own) => {
                 Arc::ptr_eq(own, profile)
@@ -957,22 +963,25 @@ impl Cms {
         };
         if matches_destination {
             let [c, m, y, k] = values;
-            return Some(Color::cmyk(c, m, y, k));
+            return Some((Color::cmyk(c, m, y, k), false));
         }
         let (intent, bpc) = (self.settings.intent, self.settings.bpc);
         let inks = values.map(|v| v.clamp(0.0, 1.0));
         // A built-in press separates the profile's own Lab, so inks outside sRGB keep their color.
-        let [c, m, y, k] = match &self.cmyk {
+        let ([c, m, y, k], bpc_skipped) = match &self.cmyk {
             CmykSpace::Generic(press) => {
-                profile.to_d50_lab(&inks, intent, bpc).map(|(lab, bpc_skipped)| press.from_lab(lab, intent, bpc && !bpc_skipped))
+                profile.to_d50_lab(&inks, intent, bpc).map(|(lab, skipped)| (press.from_lab(lab, intent, bpc && !skipped), skipped))
             }
             // A profile without an inverse has no measurable black: it converts uncompensated.
-            CmykSpace::Device => builtin_rgb_cache(SRGB)
-                .and_then(|srgb| profile.to_rgb_of(&srgb, &inks, intent, bpc).or_else(|| profile.to_rgb_of(&srgb, &inks, intent, false)))
-                .map(naive_rgb_to_cmyk),
-            CmykSpace::Icc(dest) => profile.to_cmyk_of(dest, &inks, intent, bpc),
+            CmykSpace::Device => {
+                let srgb = builtin_rgb_cache(SRGB)?;
+                let uncompensated = || profile.to_rgb_of(&srgb, &inks, intent, false).map(|rgb| (rgb, bpc));
+                let made = profile.to_rgb_of_with_status(&srgb, &inks, intent, bpc).or_else(uncompensated);
+                made.map(|(rgb, skipped)| (naive_rgb_to_cmyk(rgb), skipped))
+            }
+            CmykSpace::Icc(dest) => profile.to_cmyk_of_with_status(dest, &inks, intent, bpc),
         }?;
-        Some(Color::cmyk(c, m, y, k))
+        Some((Color::cmyk(c, m, y, k), bpc_skipped))
     }
 
     /// Convert untagged sRGB values to the destination RGB space as the same values tagged sRGB

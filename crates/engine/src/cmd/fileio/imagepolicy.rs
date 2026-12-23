@@ -18,13 +18,14 @@ use std::sync::{Arc, Mutex};
 
 use image::DynamicImage;
 use vectorcraft_color::Color;
-use vectorcraft_color::cms::{self, Cms, CmykLut, ColorSettings, IccProfile, Policy};
+use vectorcraft_color::cms::{self, Cms, CmykLut, ColorSettings, IccProfile, Policy, ProfileKind};
 use vectorcraft_doc::cmyk::{jpeg_with_icc, jpeg_without_icc, untagged_cmyk_tiff, valid_icc};
 use vectorcraft_doc::{Document, ImageBlob};
 
 use super::load::{CLIP_KEYWORD, MAX_PNG_CLIP, MAX_RASTER_ALLOC, RasterImage, as_png, png_with_clip, stored};
 use crate::cancel;
 use crate::cmd::Result;
+use crate::cmd::colormgmt::CMYK_BPC_WARNING;
 
 /// The converter processes this many pixels at a time.
 const RUN: usize = 4096;
@@ -44,13 +45,22 @@ const NO_TRANSFORM: &str = "its profile can't convert with the rendering intent 
 type Remade = std::result::Result<RasterImage, &'static str>;
 
 /// The color policies in force and the color settings of the document that takes images in.
-pub(crate) struct ImagePolicies {
+pub struct ImagePolicies {
     cms: Arc<Cms>,
     rgb: Policy,
     cmyk: Policy,
-    /// The last profile large CMYK images converted from, with its table: the layers of a file
-    /// mostly share one.
-    cmyk_table: Mutex<Option<(Vec<u8>, Arc<CmykLut>)>>,
+    /// The last profile large CMYK images converted from: the layers of a file mostly share one.
+    cmyk_table: Mutex<Option<CmykTable>>,
+}
+
+/// The conversion from a CMYK profile into the document's, for large images.
+#[derive(Clone)]
+struct CmykTable {
+    /// The profile's bytes.
+    icc: Vec<u8>,
+    table: Arc<CmykLut>,
+    /// Whether it goes without the black-point compensation Color Settings ask for.
+    bpc_skipped: bool,
 }
 
 /// What the policies do with an image.
@@ -63,14 +73,14 @@ enum Plan {
     ConvertRgb(Arc<IccProfile>),
     /// From the profile, with its bytes.
     ConvertCmyk(Arc<IccProfile>, Vec<u8>),
-    /// Convert to Working Space, but the profile for these colors ("RGB", "CMYK") can't be read:
+    /// Convert to Working Space, but the profile for these colors ("RGB", "CMYK") can't be used:
     /// the reason.
     Unusable(&'static str, String),
 }
 
 impl ImagePolicies {
     /// The policies for an image document `d` takes in.
-    pub(crate) fn of(d: &Document) -> Self {
+    pub fn of(d: &Document) -> Self {
         Self::with(crate::cmd::colormgmt::doc_cms(d))
     }
 
@@ -80,9 +90,20 @@ impl ImagePolicies {
         Self { cms, rgb: working.rgb_policy, cmyk: working.cmyk_policy, cmyk_table: Mutex::default() }
     }
 
+    /// Whether every image comes in as its file has it.
+    pub(crate) fn keep_all(&self) -> bool {
+        self.rgb == Policy::PreserveEmbedded && self.cmyk == Policy::PreserveEmbedded
+    }
+
+    /// Whether [`Self::embedded`] writes the image of `blob` again. Reads only its headers and
+    /// profile.
+    pub(crate) fn rewrites(&self, blob: &ImageBlob) -> bool {
+        !matches!(self.plan(blob), Plan::Keep | Plan::Unusable(..))
+    }
+
     /// Reads only the image's headers and profile.
     fn plan(&self, blob: &ImageBlob) -> Plan {
-        if (self.rgb == Policy::PreserveEmbedded && self.cmyk == Policy::PreserveEmbedded) || blob.is_separated() {
+        if self.keep_all() || blob.is_separated() {
             return Plan::Keep;
         }
         if blob.is_cmyk() {
@@ -92,7 +113,12 @@ impl ImagePolicies {
             return Plan::Keep;
         }
         let Some(icc) = rgb_icc(&blob.bytes) else { return Plan::Keep };
-        match IccProfile::from_bytes(None, &icc) {
+        let own = if valid_icc(&icc, *b"RGB ") {
+            IccProfile::from_bytes(None, &icc).map_err(|e| e.to_string())
+        } else {
+            Err("it is damaged or isn't a profile of RGB colors".to_owned())
+        };
+        match own {
             Ok(own) => {
                 let both_srgb = || self.cms.rgb_is_srgb() && vectorcraft_doc::source_icc::source_profile(Some(&icc), true).is_none();
                 if self.cms.uses_rgb_icc(&own) || both_srgb() {
@@ -103,8 +129,9 @@ impl ImagePolicies {
                     Plan::RgbNumbers
                 }
             }
-            Err(e) if self.rgb == Policy::Convert => Plan::Unusable("RGB", e.to_string()),
-            Err(_) => Plan::RgbNumbers,
+            Err(why) if self.rgb == Policy::Convert => Plan::Unusable("RGB", why),
+            // The image shows as one without a profile does.
+            Err(_) => Plan::Keep,
         }
     }
 
@@ -112,7 +139,11 @@ impl ImagePolicies {
         if self.cmyk == Policy::PreserveEmbedded {
             return Plan::Keep;
         }
-        let Some(icc) = blob.cmyk_icc_profile() else { return Plan::Keep };
+        let Some(icc) = blob.cmyk_icc_profile() else {
+            // A profile of other colors says nothing about the inks.
+            let other = self.cmyk == Policy::Convert && blob.icc_of_cmyk_image().is_some_and(|icc| !icc.is_empty());
+            return if other { Plan::Unusable("CMYK", "it is damaged or isn't a profile of CMYK colors".to_owned()) } else { Plan::Keep };
+        };
         if self.cms.cmyk_icc_bytes().is_ok_and(|own| cms::same_cmyk_profile(&own, &icc)) {
             return Plan::Keep;
         }
@@ -126,9 +157,11 @@ impl ImagePolicies {
     }
 
     /// `img` as the policies take it into the document as an embedded image, with a note when it
-    /// keeps its own colors though they ask for a change. An image whose pixels can't be read comes
+    /// keeps its own colors though they ask for a change, or when it converts without the
+    /// black-point compensation Color Settings ask for. An image whose pixels can't be read comes
     /// back as it is. An error when the work is canceled.
     pub(crate) fn embedded(&self, img: RasterImage) -> Result<(RasterImage, Option<String>)> {
+        let mut bpc_skipped = false;
         let (space, made) = match self.plan(&img.blob) {
             Plan::Keep => return Ok((img, None)),
             Plan::Unusable(space, why) => {
@@ -138,33 +171,34 @@ impl ImagePolicies {
             Plan::RgbNumbers => ("RGB", self.with_rgb_numbers(&img)),
             Plan::CmykNumbers => ("CMYK", without_cmyk_icc(&img)),
             Plan::ConvertRgb(own) => ("RGB", self.converted_rgb(&img, &own)),
-            Plan::ConvertCmyk(own, icc) => ("CMYK", self.converted_cmyk(&img, &own, &icc)),
+            Plan::ConvertCmyk(own, icc) => ("CMYK", self.converted_cmyk(&img, &own, &icc, &mut bpc_skipped)),
         };
         // A cancel stops a conversion part way.
         cancel::check()?;
         Ok(match made {
-            Ok(made) => (RasterImage { note: img.note, ..made }, None),
+            Ok(made) => (RasterImage { note: img.note, ..made }, bpc_skipped.then(|| CMYK_BPC_WARNING.to_owned())),
             Err(why) => (img, Some(format!("Color Settings' {space} policy did not change the image: {why}"))),
         })
     }
 
-    /// The color settings the policies follow, with the policies.
-    pub(crate) fn settings(&self) -> ColorSettings {
-        ColorSettings { rgb_policy: self.rgb, cmyk_policy: self.cmyk, ..self.cms.settings().clone() }
-    }
-
-    /// Can an image come in otherwise by these policies than by `other`?
+    /// Can an image come in otherwise by these policies than by `other`? The profiles count, not
+    /// only their names: a profile file loaded again can hold another profile under the same name.
     pub(crate) fn differ_from(&self, other: &Self) -> bool {
-        let keeps = |p: &Self| p.rgb == Policy::PreserveEmbedded && p.cmyk == Policy::PreserveEmbedded;
-        !(keeps(self) && keeps(other)) && self.settings() != other.settings()
+        if self.keep_all() && other.keep_all() {
+            return false;
+        }
+        let settings = |p: &Self| ColorSettings { rgb_policy: p.rgb, cmyk_policy: p.cmyk, ..p.cms.settings().clone() };
+        let same_profile = |kind| self.cms.same_source_profile(&other.cms, kind);
+        settings(self) != settings(other) || !same_profile(ProfileKind::Rgb) || !same_profile(ProfileKind::Cmyk)
     }
 
     /// The 8-bit RGB `colors` picked from the pixels of `blob`, as [`Self::embedded`] converts those
     /// pixels. `None` when it does not change their numbers.
     pub(crate) fn picked_colors(&self, blob: &ImageBlob, colors: &[[u8; 3]]) -> Option<Vec<[u8; 3]>> {
         let Plan::ConvertRgb(own) = self.plan(blob) else { return None };
-        let color = |c: &[u8; 3]| Some(self.cms.tagged_to_rgb(&own, &c.map(|v| f32::from(v) / 255.0))?.map(|v| (v * 255.0).round() as u8));
-        colors.iter().map(color).collect()
+        let mut colors = colors.to_vec();
+        self.convert(colors.as_flattened_mut(), 3, &own, from8, to8)?;
+        Some(colors)
     }
 
     /// The note for an image that stays linked although the policies would change it embedded.
@@ -204,8 +238,7 @@ impl ImagePolicies {
     fn converted_rgb(&self, img: &RasterImage, own: &IccProfile) -> Remade {
         let tag = self.rgb_tag()?;
         let mut pixels = rgb_pixels(&img.blob)?;
-        let (to8, to16) = (|v: f32| (v * 255.0).round() as u8, |v: f32| (v * 65_535.0).round() as u16);
-        let (from8, from16) = (|v: u8| f32::from(v) / 255.0, |v: u16| f32::from(v) / 65_535.0);
+        let (from16, to16) = (|v: u16| f32::from(v) / 65_535.0, |v: f32| (v * 65_535.0).round() as u16);
         match &mut pixels {
             DynamicImage::ImageRgb8(b) => self.convert(b, 3, own, from8, to8),
             DynamicImage::ImageRgba8(b) => self.convert(b, 4, own, from8, to8),
@@ -234,32 +267,49 @@ impl ImagePolicies {
         Some(())
     }
 
-    /// `icc`: the bytes of `own`.
-    fn converted_cmyk(&self, img: &RasterImage, own: &Arc<IccProfile>, icc: &[u8]) -> Remade {
-        let exact = |inks: [f32; 4]| match self.cms.tagged_cmyk(own, inks)? {
-            Color::Cmyk { c, m, y, k, .. } => Some([c, m, y, k]),
+    /// `icc`: the bytes of `own`. `bpc_skipped` tells whether the inks converted without the
+    /// black-point compensation asked for, because a profile's black point can't be measured.
+    fn converted_cmyk(&self, img: &RasterImage, own: &Arc<IccProfile>, icc: &[u8], bpc_skipped: &mut bool) -> Remade {
+        let skipped = Cell::new(false);
+        let exact = |inks: [f32; 4]| match self.cms.tagged_cmyk_with_status(own, inks)? {
+            (Color::Cmyk { c, m, y, k, .. }, without) => {
+                skipped.set(skipped.get() || without);
+                Some([c, m, y, k])
+            }
             _ => None,
         };
         exact([0.0; 4]).ok_or(NO_TRANSFORM)?;
         let table = if u64::from(img.width) * u64::from(img.height) > EXACT_CMYK_PIXELS {
             let mut last = self.cmyk_table.lock().unwrap_or_else(|e| e.into_inner());
-            if last.as_ref().is_none_or(|(of, _)| of != icc) {
-                let table = cmyk_table(exact).ok_or(NO_TRANSFORM)?;
-                *last = Some((icc.to_vec(), Arc::new(table)));
+            if last.as_ref().is_none_or(|last| last.icc != icc) {
+                let table = Arc::new(cmyk_table(exact).ok_or(NO_TRANSFORM)?);
+                *last = Some(CmykTable { icc: icc.to_vec(), table, bpc_skipped: skipped.get() });
             }
-            last.as_ref().map(|(_, table)| table.clone())
+            last.clone()
         } else {
             None
         };
         let mut done = 0_usize;
-        untagged_tiff(img, |inks| {
+        let made = untagged_tiff(img, |inks| {
             done += 1;
             if done.is_multiple_of(RUN) {
                 cancel::check().ok()?;
             }
-            table.as_ref().map_or_else(|| exact(inks), |table| Some(table.apply(inks)))
-        })
+            table.as_ref().map_or_else(|| exact(inks), |to| Some(to.table.apply(inks)))
+        });
+        *bpc_skipped = skipped.get() || table.is_some_and(|to| to.bpc_skipped);
+        made
     }
+}
+
+/// An 8-bit sample as 0..1.
+fn from8(v: u8) -> f32 {
+    f32::from(v) / 255.0
+}
+
+/// `v` (0..1) as an 8-bit sample.
+fn to8(v: f32) -> u8 {
+    (v * 255.0).round() as u8
 }
 
 /// `exact` as a table. `None` when it has no color for some inks, and when the work is canceled.
@@ -277,15 +327,15 @@ fn cmyk_table(exact: impl Fn([f32; 4]) -> Option<[f32; 4]>) -> Option<CmykLut> {
     whole.get().then_some(table)
 }
 
-/// The RGB profile the PNG, JPEG or WebP image `bytes` embeds for its RGB samples. Reads only the
-/// file's headers.
+/// The profile the PNG, JPEG or WebP image `bytes` embeds for its RGB samples, whether it can be
+/// used or not. Reads only the file's headers.
 fn rgb_icc(bytes: &[u8]) -> Option<Vec<u8>> {
     use image::ImageDecoder as _;
     let mut decoder = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?.into_decoder().ok()?;
     if !decoder.color_type().has_color() {
         return None;
     }
-    decoder.icc_profile().ok().flatten().filter(|icc| valid_icc(icc, *b"RGB "))
+    decoder.icc_profile().ok().flatten().filter(|icc| !icc.is_empty())
 }
 
 /// The RGB pixels of `blob`, as its file stores them.

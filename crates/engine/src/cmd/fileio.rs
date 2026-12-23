@@ -46,7 +46,7 @@ pub fn freehand_input_limit() -> usize {
 }
 pub(crate) mod imagemap;
 mod imagepolicy;
-pub(crate) use imagepolicy::ImagePolicies;
+pub use imagepolicy::ImagePolicies;
 pub(crate) mod importer;
 pub mod jxlread;
 mod legacy_ai;

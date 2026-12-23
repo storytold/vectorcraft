@@ -425,8 +425,28 @@ pub(crate) fn update_reply_status(reply: &Value) -> String {
 
 /// The status bar's line `status` with the `warnings` of a command's reply after it.
 fn with_warnings(status: String, reply: &Value) -> String {
-    let warnings = reply["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(". ");
+    let warnings = joined_warnings(reply);
     if warnings.is_empty() { status } else { format!("{status}. {warnings}") }
+}
+
+/// The `warnings` of a command's reply on one line. Some end with a period of their own.
+fn joined_warnings(reply: &Value) -> String {
+    let warnings = reply["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str);
+    warnings.map(|w| w.strip_suffix('.').unwrap_or(w)).collect::<Vec<_>>().join(". ")
+}
+
+/// `links.embed` with `p` from a menu, a shortcut or a toolbar: Embed Image without the counts, with
+/// what the command warned of in the status bar.
+pub(crate) fn embed_from_menu(app: &mut VectorcraftApp, p: Value) {
+    crate::placing::embed(app, p, |app, p| match app.run("links.embed", p) {
+        Err(e) => app.status(e),
+        Ok(v) => {
+            let warnings = joined_warnings(&v);
+            if !warnings.is_empty() {
+                app.status(warnings);
+            }
+        }
+    });
 }
 
 /// The status bar's line for `n` relinked images, naming the files `missed` that weren't found.
@@ -1174,9 +1194,15 @@ fn show_row_menu(ui: &mut Ui, opener: &egui::Response, app: &VectorcraftApp, f: 
 }
 
 /// Break Link (`links.embed`) of `ids`: images keep their files' pixels, placed documents become
-/// editable copies of their art.
+/// editable copies of their art. Images Color Settings' policies change are converted first, off the
+/// UI thread ([`crate::placing::embed`]).
 pub(crate) fn break_link(app: &mut VectorcraftApp, ids: Vec<u64>) {
-    let r = app.run("links.embed", json!({ "ids": ids }));
+    crate::placing::embed(app, json!({ "ids": ids }), break_link_of);
+}
+
+/// Run `links.embed` with `p` and report it as Break Link.
+fn break_link_of(app: &mut VectorcraftApp, p: Value) {
+    let r = app.run("links.embed", p);
     let clip_groups = r.as_ref().is_ok_and(|v| embedded_clip_groups(app, v));
     report(app, r, |v| {
         let missing = v["missing"].as_array().map_or(0, Vec::len);
@@ -1209,12 +1235,18 @@ pub(crate) fn break_link(app: &mut VectorcraftApp, ids: Vec<u64>) {
 }
 
 /// Embed images and placed documents `ids` (`links.embed`). The status names them images while
-/// none is a placed document, and linked files otherwise.
+/// none is a placed document, and linked files otherwise. Images Color Settings' policies change are
+/// converted first, off the UI thread ([`crate::placing::embed`]).
 pub(crate) fn embed_images(app: &mut VectorcraftApp, ids: Vec<u64>) {
+    crate::placing::embed(app, json!({ "ids": ids }), move |app, p| embed_images_of(app, &ids, p));
+}
+
+/// Run `links.embed` with `p`, which embeds `ids`, and report it as Embed Image.
+fn embed_images_of(app: &mut VectorcraftApp, ids: &[u64], p: Value) {
     let documents = app.session.active().is_some_and(|st| {
         ids.iter().any(|id| st.doc.node(vectorcraft_doc::NodeId(*id)).is_some_and(|n| matches!(n.kind, vectorcraft_doc::NodeKind::PlacedDocument(_))))
     });
-    let r = app.run("links.embed", json!({ "ids": ids }));
+    let r = app.run("links.embed", p);
     let clip_groups = r.as_ref().is_ok_and(|v| embedded_clip_groups(app, v));
     report(app, r, |v| {
         let missing = v["missing"].as_array().map_or(0, Vec::len);

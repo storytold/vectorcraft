@@ -1061,6 +1061,17 @@ pub struct PlaceRead {
     job: PlaceJob,
     loaded: Loaded,
     slices: Slices,
+    /// The art as the file has it, when Color Settings' policies changed its pixels.
+    before: Option<BeforePolicies>,
+    /// How many of the first `loaded.warnings` the reader gave, before those of the policies.
+    reader_warnings: usize,
+}
+
+/// The images of a read file before Color Settings' policies changed them ([`PlaceRead::before`]).
+enum BeforePolicies {
+    Image(RasterImage),
+    /// The document and the objects of a PSD or PSB file's layers.
+    Layers(Box<Document>, Vec<Node>),
 }
 
 impl PlaceJob {
@@ -1085,34 +1096,76 @@ impl PlaceJob {
     /// policies ([`fileio::ImagePolicies`]).
     pub fn read(self) -> Result<PlaceRead> {
         crate::cancel::check()?;
-        let (mut loaded, slices) = load_sliced(&self.params, PLACE, self.target, true, self.bytes.as_deref().map(AsRef::as_ref), self.limit)?;
-        let linked = loaded.link.is_some() && bool_or(&self.params, "link", true);
-        match &mut loaded.art {
+        let (loaded, slices) = load_sliced(&self.params, PLACE, self.target, true, self.bytes.as_deref().map(AsRef::as_ref), self.limit)?;
+        let reader_warnings = loaded.warnings.len();
+        PlaceRead { job: self, loaded, slices, before: None, reader_warnings }.taken()
+    }
+}
+
+impl PlaceRead {
+    /// Whether the art comes into a document as `policies` take it, so that
+    /// [`Self::with_policies`] has nothing to change.
+    pub fn follows(&self, policies: &fileio::ImagePolicies) -> bool {
+        let images = match self.loaded.art {
+            Art::Image(..) => true,
+            Art::Vector { .. } => matches!(self.loaded.format.id, "psd" | "psb"),
+            _ => false,
+        };
+        !images || !self.job.policies.differ_from(policies)
+    }
+
+    /// The art as `policies` take it into a document, made from what was read of the file, on any
+    /// thread.
+    pub fn with_policies(mut self, policies: fileio::ImagePolicies) -> Result<Self> {
+        match (self.before.take(), &mut self.loaded.art) {
+            (Some(BeforePolicies::Image(was)), Art::Image(img, _)) => *img = was,
+            (Some(BeforePolicies::Layers(was, layers)), Art::Vector { src, nodes, .. }) => (*src, *nodes) = (was, layers),
+            _ => {}
+        }
+        self.loaded.warnings.truncate(self.reader_warnings);
+        self.job.policies = policies;
+        self.taken()
+    }
+
+    /// The art, still as the file has it, taken in by the job's policies and checked to be readable.
+    fn taken(mut self) -> Result<Self> {
+        let policies = &self.job.policies;
+        let linked = self.loaded.link.is_some() && bool_or(&self.job.params, "link", true);
+        match &mut self.loaded.art {
             Art::Image(img, _) => {
                 let note = if linked {
-                    self.policies.linked_note(&img.blob)
+                    policies.linked_note(&img.blob)
                 } else {
-                    let (made, note) = self.policies.embedded(img.clone())?;
-                    *img = made;
+                    let (made, note) = policies.embedded(img.clone())?;
+                    if made.key != img.key {
+                        self.before = Some(BeforePolicies::Image(std::mem::replace(img, made)));
+                    }
                     note
                 };
-                loaded.warnings.extend(note);
+                self.loaded.warnings.extend(note);
                 let unread = super::links::kept_unread(&img.blob.bytes);
                 img.blob = super::links::readable_and_kept(img.blob.clone(), unread, linked)?;
             }
             Art::Dcs(a) => a.img.blob = super::links::readable(a.img.blob.clone(), false, true)?,
-            Art::Vector { src, nodes, .. } if matches!(loaded.format.id, "psd" | "psb") => {
-                loaded.warnings.extend(layers_with_policies(&self.policies, src, nodes)?);
+            Art::Vector { src, nodes, .. } if matches!(self.loaded.format.id, "psd" | "psb") => {
+                let notes = layers_with_policies(policies, src, nodes, &mut self.before)?;
+                self.loaded.warnings.extend(notes);
             }
             _ => {}
         }
-        Ok(PlaceRead { job: self, loaded, slices })
+        Ok(self)
     }
 }
 
 /// Take the layer images of a PSD or PSB file's art, `nodes` with the pixels `src` holds, as
-/// `policies` take an embedded image → what could not be changed, each reason once.
-fn layers_with_policies(policies: &fileio::ImagePolicies, src: &mut Document, nodes: &mut [Node]) -> Result<Vec<String>> {
+/// `policies` take an embedded image → what the policies warn of, each reason once. `before` takes
+/// the art as it was when it changes.
+fn layers_with_policies(
+    policies: &fileio::ImagePolicies,
+    src: &mut Box<Document>,
+    nodes: &mut [Node],
+    before: &mut Option<BeforePolicies>,
+) -> Result<Vec<String>> {
     let (mut made, mut notes) = (BTreeMap::new(), vec![]);
     for n in nodes.iter() {
         let mut images = vec![];
@@ -1134,6 +1187,7 @@ fn layers_with_policies(policies: &fileio::ImagePolicies, src: &mut Document, no
     if made.is_empty() {
         return Ok(notes);
     }
+    *before = Some(BeforePolicies::Layers(src.clone(), nodes.to_vec()));
     for n in nodes {
         adopt::each_mut(n, &mut |n| {
             if let NodeKind::Image(im) = &mut n.kind
@@ -1256,7 +1310,12 @@ impl Session {
 
 fn place(s: &mut Session, p: &Value) -> Result<Value> {
     let read = match s.place_hand_off.take() {
-        Some(read) => read_for_policies(s, p, read)?,
+        Some(read) => {
+            // The document's profiles or Color Settings' policies may differ from those Place started
+            // with; a replay of the journal finds the ones in force now.
+            let policies = fileio::ImagePolicies::of(&s.doc()?.doc);
+            if read.follows(&policies) { read } else { read.with_policies(policies)? }
+        }
         None => prepare(s, p)?.read()?,
     };
     let image = match read.loaded.art {
@@ -1269,22 +1328,6 @@ fn place(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(PLACE, "the file is not an image"));
     }
     apply(s, read)
-}
-
-/// `read` for the color settings in force: its images are read again when the document's profiles
-/// or Color Settings' policies are others than when Place started, as a replay of the journal
-/// finds them.
-fn read_for_policies(s: &Session, p: &Value, read: PlaceRead) -> Result<PlaceRead> {
-    let images = match read.loaded.art {
-        Art::Image(..) => true,
-        Art::Vector { .. } => matches!(read.loaded.format.id, "psd" | "psb"),
-        _ => false,
-    };
-    if !images || !read.job.policies.differ_from(&fileio::ImagePolicies::of(&s.doc()?.doc)) {
-        return Ok(read);
-    }
-    let bytes = read.job.bytes;
-    PlaceJob { bytes, ..prepare(s, p)? }.read()
 }
 
 fn prepare(s: &Session, p: &Value) -> Result<PlaceJob> {
@@ -1319,7 +1362,7 @@ fn prepare(s: &Session, p: &Value) -> Result<PlaceJob> {
 
 /// Place the file `read` holds in the active document.
 fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
-    let PlaceRead { job: PlaceJob { params, old, target: read_for, limit: read_limit, bytes, .. }, mut loaded, slices: read_slices } = read;
+    let PlaceRead { job: PlaceJob { params, old, target: read_for, limit: read_limit, bytes, .. }, mut loaded, slices: read_slices, .. } = read;
     let p = &params;
     let template = bool_or(p, "template", false);
     let at = at_param(p)?;

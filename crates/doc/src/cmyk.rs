@@ -1161,9 +1161,15 @@ impl ImageBlob {
     /// other images, and for a profile that isn't one of CMYK colors. Reads only the file's
     /// headers and tags.
     pub fn cmyk_icc_profile(&self) -> Option<Vec<u8>> {
+        cmyk_icc(self.icc_of_cmyk_image())
+    }
+
+    /// The ICC profile a CMYK image carries, as [`Self::cmyk_icc_profile`] reads it, also one that
+    /// isn't of CMYK colors.
+    pub fn icc_of_cmyk_image(&self) -> Option<Vec<u8>> {
         let bytes = self.bytes.as_slice();
         if jpeg_components(bytes) == Some(4) {
-            return cmyk_icc(jpeg_icc(bytes));
+            return jpeg_icc(bytes);
         }
         let mut d = tiff_decoder(bytes)?;
         match d.colortype() {
@@ -1176,7 +1182,7 @@ impl ImageBlob {
             }
             _ => return None,
         }
-        cmyk_icc(tiff_icc(&mut d))
+        tiff_icc(&mut d)
     }
 
     /// The ink amounts around pixel (`x`, `y`) of a CMYK image, in the pixel space of an image

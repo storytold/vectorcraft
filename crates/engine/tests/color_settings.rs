@@ -2564,15 +2564,20 @@ fn a_linked_image_takes_the_policy_when_it_is_embedded() {
 }
 
 /// An image read apart from the session is placed by the document's profile and the policy in force
-/// when it is placed, not by the ones Place started with.
+/// when it is placed, not by the ones Place started with, from what was read of its file: the file
+/// is gone by then.
 #[test]
 fn a_placed_image_follows_a_profile_assigned_while_its_file_is_read() {
     let _g = settings();
+    let dir = fresh_dir("policy-while-read");
     let _reset = ColorSettingsReset { profile: None, paths: vec![] };
     let icc = cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap();
+    let path = dir.join("green.png");
+    std::fs::write(&path, green_png(&icc)).unwrap();
     let mut s = session();
     exec(&mut s, "edit.colorSettings", json!({"rgbPolicy": "convert"}));
-    let read = s.prepare_place(&json!({"name": "green.png", "dataBase64": b64(&green_png(&icc))})).unwrap().read().unwrap();
+    let read = s.prepare_place(&json!({"path": path.to_str().unwrap(), "link": false})).unwrap().read().unwrap();
+    std::fs::remove_file(&path).unwrap();
     exec(&mut s, "edit.assignProfile", json!({"rgb": cms::DISPLAY_P3}));
     s.place_read(read).unwrap();
     let (_, pixels, kept) = only_image(&s);
@@ -2581,6 +2586,180 @@ fn a_placed_image_follows_a_profile_assigned_while_its_file_is_read() {
     for px in end_pixels(&pixels) {
         assert!(near_rgb(px, in_p3), "{px:?}, not {in_p3:?}");
     }
+}
+
+/// Loading a profile file again gives the document another RGB profile under the same name: an image
+/// read or copied before that converts into the new one.
+#[test]
+fn an_image_read_or_copied_before_its_profile_is_loaded_again_converts_into_the_new_one() {
+    const NAME: &str = "Same Name";
+    let _g = settings();
+    let dir = fresh_dir("policy-profile-loaded-again");
+    let _reset = ColorSettingsReset { profile: Some(NAME), paths: vec![] };
+    let path = dir.join("same.icc");
+    let load = |s: &mut Session, builtin: &str| {
+        std::fs::write(&path, icc_profile_named(builtin, NAME).unwrap()).unwrap();
+        assert_eq!(exec(s, "color.loadProfile", json!({"path": path.to_str().unwrap()}))["name"], NAME);
+    };
+    let icc = cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap();
+    let data = b64(&green_png(&icc));
+    for paste in [false, true] {
+        let mut s = session();
+        load(&mut s, cms::DISPLAY_P3);
+        exec(&mut s, "edit.colorSettings", json!({"rgbPolicy": "convert"}));
+        exec(&mut s, "edit.assignProfile", json!({"rgb": NAME}));
+        let before = green_through(&icc, &cms::for_document(Some(NAME), None));
+        let read = if paste {
+            exec(&mut s, "clipboard.importImage", json!({"dataBase64": data}));
+            None
+        } else {
+            Some(s.prepare_place(&json!({"name": "green.png", "dataBase64": data})).unwrap().read().unwrap())
+        };
+        load(&mut s, cms::PROPHOTO_RGB);
+        let after = green_through(&icc, &cms::for_document(Some(NAME), None));
+        assert!(!near_rgb(before, after), "the profiles differ: {before:?}, {after:?}");
+        match read {
+            Some(read) => drop(s.place_read(read).unwrap()),
+            None => drop(exec(&mut s, "edit.paste", json!({}))),
+        }
+        for px in end_pixels(&only_image(&s).1) {
+            assert!(near_rgb(px, after), "paste: {paste}: {px:?}, not {after:?}");
+        }
+    }
+}
+
+/// The images [`Session::prepare_embed`] reads and converts apart from the session are embedded as
+/// `links.embed` embeds them at once, also when the document gets another profile meanwhile. With no
+/// policy to follow, the command runs at once.
+#[test]
+fn images_converted_ahead_embed_as_at_once() {
+    let _g = settings();
+    let dir = fresh_dir("policy-embed-ahead");
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let icc = cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap();
+    let path = dir.join("green.png");
+    std::fs::write(&path, green_png(&icc)).unwrap();
+    let linked = |policy: &str| {
+        let mut s = session();
+        exec(&mut s, "edit.colorSettings", json!({"rgbPolicy": policy}));
+        exec(&mut s, "file.place", json!({"path": path.to_str().unwrap()}));
+        s
+    };
+    assert!(linked("preserveEmbedded").prepare_embed(&json!({})).is_none());
+    for assigned in [None, Some(cms::DISPLAY_P3)] {
+        let assign = |s: &mut Session| {
+            if let Some(name) = assigned {
+                exec(s, "edit.assignProfile", json!({"rgb": name}));
+            }
+        };
+        let mut at_once = linked("convert");
+        assign(&mut at_once);
+        exec(&mut at_once, "links.embed", json!({}));
+
+        let mut s = linked("convert");
+        let job = s.prepare_embed(&json!({})).unwrap();
+        let ids = job.ids();
+        assert_eq!((job.name(), ids.len()), ("green.png", 1));
+        let mut read = job.read().unwrap();
+        assign(&mut s);
+        let now = || vectorcraft_engine::cmd::fileio::ImagePolicies::of(&s.doc().unwrap().doc);
+        assert_eq!(read.follows(&now()), assigned.is_none());
+        if assigned.is_some() {
+            read = read.with_policies(now()).unwrap();
+            assert!(read.follows(&now()));
+        }
+        s.hand_in_embed(Some(read));
+        assert_eq!(exec(&mut s, "links.embed", json!({"ids": ids}))["embedded"], json!(ids));
+        let (own, want) = (only_image(&s), only_image(&at_once));
+        assert!(own.0.bytes.as_slice() == want.0.bytes.as_slice(), "{assigned:?}");
+        assert!(own.2 == want.2 && own.2.is_some() == assigned.is_some(), "{assigned:?}");
+    }
+}
+
+/// An image whose profile can't be used is embedded as its file has it when the policy converts
+/// colors, and the reply says so: a damaged RGB profile, and an RGB profile in a CMYK file. Under Off
+/// it is embedded as its file has it too, also in a document with an RGB profile of its own.
+#[test]
+fn an_unusable_embedded_profile_is_reported_instead_of_converted() {
+    let _g = settings();
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let png = tagged_png(&image::RgbImage::from_pixel(4, 4, image::Rgb(GREEN)).into(), &[7; 200]);
+    let tiff = magenta_cmyk_tiff(Some(&cms::icc_bytes(cms::SRGB).unwrap()));
+    for (name, bytes, model) in [("damaged.png", &png, "RGB"), ("other.tif", &tiff, "CMYK")] {
+        for policy in ["convert", "off"] {
+            let mut s = session();
+            exec(&mut s, "edit.colorSettings", json!({"rgbPolicy": policy, "cmykPolicy": policy}));
+            exec(&mut s, "edit.assignProfile", json!({"rgb": cms::DISPLAY_P3}));
+            let r = exec(&mut s, "file.place", json!({"name": name, "dataBase64": b64(bytes)}));
+            assert_eq!(image_nodes(&s).len(), 1, "{name}, {policy}");
+            let images = &s.doc().unwrap().doc.images;
+            assert!(images.values().all(|blob| blob.bytes.as_slice() == bytes.as_slice()), "{name}, {policy}: kept as it is");
+            let warnings = r["warnings"].as_array().unwrap();
+            assert_eq!(warnings.len(), usize::from(policy == "convert"), "{name}, {policy}: {warnings:?}");
+            for warning in warnings {
+                assert!(warning.as_str().unwrap().contains(&format!("isn't a profile of {model} colors")), "{name}: {warnings:?}");
+            }
+        }
+    }
+}
+
+/// A CMYK image converts without black-point compensation when a profile's black point can't be
+/// measured, and the reply says so, in an image small enough to convert color by color and in a
+/// larger one.
+#[test]
+fn an_image_converted_without_black_point_compensation_is_reported() {
+    const DEST: &str = "Test Image CMYK Without Saturation Readback";
+    let _g = settings();
+    let _reset = ColorSettingsReset { profile: Some(DEST), paths: vec![] };
+    cms::register_icc(&cmyk_without_saturation_readback().unwrap(), Some(DEST.into())).unwrap();
+    let source = cms::icc_bytes(cms::FOGRA51_CMYK).unwrap();
+    for (bpc, side) in [(true, 16), (true, 300), (false, 16)] {
+        let mut s = session();
+        exec(&mut s, "edit.colorSettings", json!({"cmyk": DEST, "intent": "saturation", "bpc": bpc, "cmykPolicy": "convert"}));
+        let tiff = cmyk_tiff(side, [0, 255, 0, 0], Some(&source));
+        let r = exec(&mut s, "file.place", json!({"name": "magenta.tif", "dataBase64": b64(&tiff)}));
+        assert!(s.doc().unwrap().doc.images.values().all(|blob| blob.cmyk_icc_profile().is_none()), "{side}: converted");
+        let warnings = r["warnings"].as_array().unwrap();
+        assert_eq!(warnings.len(), usize::from(bpc), "{side}: {warnings:?}");
+        for warning in warnings {
+            assert!(warning.as_str().unwrap().contains("without black-point compensation"), "{side}: {warnings:?}");
+        }
+    }
+}
+
+/// The colors a color mask hides convert to the very numbers their pixels get, so a mask with
+/// tolerance 0 hides the same pixels.
+#[test]
+fn hidden_colors_convert_to_the_numbers_of_their_pixels() {
+    let _g = settings();
+    let dir = fresh_dir("mask-exact-colors");
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let icc = cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap();
+    let color = |i: u32| [i * 17, 255 - i * 13, i * 7 + 60].map(|v| v as u8);
+    let path = dir.join("bars.png");
+    // The bottom row stays visible: a mask that hides every pixel is refused.
+    let bars = image::RgbImage::from_fn(16, 17, |x, y| image::Rgb(if y < 16 { color(x) } else { [128, 128, 128] }));
+    std::fs::write(&path, tagged_png(&bars.into(), &icc)).unwrap();
+    let mut s = session();
+    exec(&mut s, "edit.colorSettings", json!({"rgbPolicy": "convert"}));
+    exec(&mut s, "file.place", json!({"path": path.to_str().unwrap()}));
+    let id = image_nodes(&s)[0].id;
+    let colors: Vec<String> = (0..16).map(color).map(|[r, g, b]| format!("#{r:02x}{g:02x}{b:02x}")).collect();
+    let mask = json!({"background": "colors", "colors": colors, "contiguous": false, "tolerance": 0, "softness": 0, "ids": [id.0]});
+    assert_eq!(exec(&mut s, "addon.image.colorMask", mask)["hidden"], 256);
+    exec(&mut s, "links.embed", json!({"ids": [id.0]}));
+    let doc = &s.doc().unwrap().doc;
+    let node = doc.node(id).unwrap();
+    let mask = vectorcraft_doc::Document::color_mask_of(node).unwrap();
+    let vectorcraft_doc::NodeKind::Image(image) = &node.kind else { panic!("an image") };
+    let pixels = |key: &str| image::load_from_memory(&doc.images[key].bytes).unwrap().to_rgba8();
+    let (stored, shown) = (pixels(&image.key), pixels(&mask.key));
+    assert_eq!(mask.colors.len(), 16);
+    assert_ne!(mask.colors[1], color(1), "converted");
+    for (x, hidden) in (0..).zip(&mask.colors) {
+        assert_eq!(&stored.get_pixel(x, 0).0[..3], hidden, "column {x}");
+    }
+    assert_eq!(shown.pixels().filter(|px| px.0[3] == 0).count(), 256, "the same pixels stay hidden");
 }
 
 /// Embed Image converts the colors a color mask hides with the pixels, so the same pixels stay

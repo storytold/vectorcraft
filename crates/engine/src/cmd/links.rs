@@ -91,7 +91,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Replace Image",
             [],
             None,
-            "{ids: [canvas image ids], dataBase64: raster file bytes} replace the images with embedded pixels, keeping their ids and fitting their new aspect ratio inside their old bounds. Distorted images keep their corners. Color Settings' policies apply to the pixels, as file.place applies them to an embedded image. One undo step → {replaced: [ids], warnings?: [a .pcraft document read only as its reduced preview; an image that kept its own colors though a policy asked for a change]}",
+            "{ids: [canvas image ids], dataBase64: raster file bytes} replace the images with embedded pixels, keeping their ids and fitting their new aspect ratio inside their old bounds. Distorted images keep their corners. Color Settings' policies apply to the pixels, as file.place applies them to an embedded image. One undo step → {replaced: [ids], warnings?: [a .pcraft document read only as its reduced preview; an image that kept its own colors though a policy asked for a change, or that converted without black-point compensation]}",
             has_doc,
             replace_embedded
         ),
@@ -118,7 +118,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Embed Image",
             [],
             None,
-            "{ids?: [image or placed document ids] (default: the selected linked ones)} break the links (the Links panel's Break Link): images keep the linked files' pixels in the document; a placed document becomes an editable copy of its art, as placing its file without link gives (its symbols, patterns, swatches and images joining the document). An image whose file can't be found and that shows the saved preview, or a placed document whose file can't be read or changed, stays linked: relink or update it first. An image placed from a DCS file can't be embedded (an error, and nothing changes). An image changed by Perspective Distort or Free Distort keeps its corners. Color Settings' policies now in force apply to the embedded pixels, as file.place applies them to an embedded image. One undo step → {embedded: [ids], missing: [ids], warnings?: [an image that kept its own colors though a policy asked for a change]}",
+            "{ids?: [image or placed document ids] (default: the selected linked ones)} break the links (the Links panel's Break Link): images keep the linked files' pixels in the document; a placed document becomes an editable copy of its art, as placing its file without link gives (its symbols, patterns, swatches and images joining the document). An image whose file can't be found and that shows the saved preview, or a placed document whose file can't be read or changed, stays linked: relink or update it first. An image placed from a DCS file can't be embedded (an error, and nothing changes). An image changed by Perspective Distort or Free Distort keeps its corners. Color Settings' policies now in force apply to the embedded pixels, as file.place applies them to an embedded image. One undo step → {embedded: [ids], missing: [ids], warnings?: [an image that kept its own colors though a policy asked for a change, or that converted without black-point compensation]}",
             has_doc,
             embed
         ),
@@ -4165,11 +4165,99 @@ fn go_to(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "id": id.0, "bounds": [b.x0, b.y0, b.x1, b.y1], "onCanvas": true }))
 }
 
-fn embed(s: &mut Session, p: &Value) -> Result<Value> {
-    const C: &str = "links.embed";
-    let st = s.doc()?;
-    let doc = with_brush_art(&st.doc);
-    let kind = |id: &NodeId| stored(&doc, *id).map(|n| &n.kind);
+const EMBED: &str = "links.embed";
+
+/// The images of a `links.embed` whose pixels it reads from a file or converts, with what reads and
+/// converts them on any thread ahead of the command ([`Session::prepare_embed`]).
+pub struct EmbedJob {
+    /// Every object the command embeds, in order.
+    ids: Vec<NodeId>,
+    name: String,
+    /// The images the document shows with their own pixels.
+    shown: Vec<RasterImage>,
+    /// The links of the images that show their preview.
+    files: Vec<Group>,
+    /// The files of the document its links are looked for from ([`LinkBase::of_files`]).
+    path: Option<String>,
+    links_from: Option<String>,
+    policies: fileio::ImagePolicies,
+}
+
+/// What an [`EmbedJob`] read, for the `links.embed` that follows ([`Session::hand_in_embed`]).
+pub struct EmbedRead {
+    policies: fileio::ImagePolicies,
+    files: ImageReads,
+    /// Each image, by its key, and as the policies take it into the document.
+    made: BTreeMap<String, (RasterImage, EmbeddedImage)>,
+}
+
+/// An image as Color Settings' policies take it into a document, with what they warn of
+/// ([`fileio::ImagePolicies::embedded`]).
+type EmbeddedImage = (RasterImage, Option<String>);
+
+impl EmbedJob {
+    /// Every object the command embeds.
+    pub fn ids(&self) -> Vec<u64> {
+        ids_json(&self.ids)
+    }
+
+    /// The name of the image it embeds ("photo.tif"), or how many there are ("3 images").
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Read the files and convert the images. A file that can't be read is left for the command to
+    /// report.
+    pub fn read(self) -> Result<EmbedRead> {
+        let mut files = ImageReads::new();
+        let mut images = self.shown;
+        let base = LinkBase::of_files(self.path.as_deref(), self.links_from.as_deref());
+        for g in &self.files {
+            crate::cancel::check()?;
+            if let (Status::Ok | Status::Modified, Some(mut f)) = probe(g, base)
+                && let Ok((_, img)) = read_image(&mut f, &g.link, &mut files)
+                && !img.blob.is_separated()
+            {
+                images.push(img);
+            }
+        }
+        EmbedRead::of(images, files, self.policies)
+    }
+}
+
+impl EmbedRead {
+    fn of(images: impl IntoIterator<Item = RasterImage>, files: ImageReads, policies: fileio::ImagePolicies) -> Result<Self> {
+        let mut made = BTreeMap::new();
+        for img in images {
+            if !made.contains_key(&img.key) {
+                let embedded = policies.embedded(img.clone())?;
+                made.insert(img.key.clone(), (img, embedded));
+            }
+        }
+        Ok(Self { policies, files, made })
+    }
+
+    /// Whether the images are as `policies` take them into a document.
+    pub fn follows(&self, policies: &fileio::ImagePolicies) -> bool {
+        !self.policies.differ_from(policies)
+    }
+
+    /// The same images as `policies` take them into a document, on any thread.
+    pub fn with_policies(self, policies: fileio::ImagePolicies) -> Result<Self> {
+        Self::of(self.made.into_values().map(|(img, _)| img), self.files, policies)
+    }
+
+    /// `img` as it was made, when it is one of the images.
+    fn made(&self, img: &RasterImage) -> Option<EmbeddedImage> {
+        self.made.get(&img.key).filter(|(own, _)| own.ppi == img.ppi && own.clip == img.clip).map(|(_, made)| made.clone())
+    }
+}
+
+/// The objects `links.embed` with `p` embeds in the document of `st`, whose art is `doc`
+/// ([`with_brush_art`]).
+fn embed_ids(st: &crate::DocState, doc: &Document, p: &Value) -> Result<Vec<NodeId>> {
+    const C: &str = EMBED;
+    let kind = |id: &NodeId| stored(doc, *id).map(|n| &n.kind);
     let linked = |id: &NodeId| match kind(id) {
         Some(NodeKind::Image(im)) => im.link.is_some(),
         Some(NodeKind::PlacedDocument(_)) => true,
@@ -4190,6 +4278,25 @@ fn embed(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(id) = ids.iter().find(|id| separated(id)) {
         return Err(bad(C, format!("object {}: {}", id.0, super::place::dcs::LINK_ONLY)));
     }
+    Ok(ids)
+}
+
+/// The image group `g` of `d` shows with its own pixels, not its preview.
+fn shown_image(d: &Document, doc: &Document, g: &Group) -> Option<RasterImage> {
+    let blob = d.images.get(&g.key)?;
+    let NodeKind::Image(im) = &stored(doc, *g.ids.first()?)?.kind else { return None };
+    let clip = fileio::image_clip(blob).map(|path| (path, FillRule::EvenOdd));
+    let ppi = fileio::ppi::resolution(&blob.bytes);
+    Some(RasterImage { key: g.key.clone(), blob: blob.clone(), width: im.width, height: im.height, ppi, clip, note: None })
+}
+
+fn embed(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = EMBED;
+    let handed = s.embed_hand_off.take();
+    let st = s.doc()?;
+    let doc = with_brush_art(&st.doc);
+    let kind = |id: &NodeId| stored(&doc, *id).map(|n| &n.kind);
+    let ids = embed_ids(st, &doc, p)?;
     // Placed documents become editable copies of their art: those whose file can be read.
     let (mut documents, mut missing) = (vec![], vec![]);
     for id in ids.iter().copied() {
@@ -4200,10 +4307,15 @@ fn embed(s: &mut Session, p: &Value) -> Result<Value> {
     let ids: Vec<NodeId> = ids.into_iter().filter(|id| matches!(kind(id), Some(NodeKind::Image(_)))).collect();
     // Images showing their preview take their file's pixels first.
     let (mut done, mut reads) = (vec![], vec![]);
-    let mut image_reads = ImageReads::new();
     // Color Settings' policies apply to the images embedded: the ones they change, by old key.
     let policies = fileio::ImagePolicies::of(&st.doc);
-    let (mut recolored, mut warnings) = (BTreeMap::new(), vec![]);
+    let mut handed = handed.filter(|read| read.follows(&policies));
+    let mut image_reads = handed.as_mut().map(|read| std::mem::take(&mut read.files)).unwrap_or_default();
+    let take_in = |img: RasterImage| match handed.as_ref().and_then(|read| read.made(&img)) {
+        Some(made) => Ok(made),
+        None => policies.embedded(img),
+    };
+    let (mut recolored, mut warnings) = (BTreeMap::new(), Vec::<String>::new());
     // The colors the color masks of those images hide, in the numbers of their new pixels.
     let mut hidden = vec![];
     let hides = |ids: &[NodeId], blob: &ImageBlob| -> Vec<(NodeId, Vec<[u8; 3]>)> {
@@ -4212,14 +4324,11 @@ fn embed(s: &mut Session, p: &Value) -> Result<Value> {
     };
     for g in groups(&st.doc, Some(&ids)) {
         if !previewing(&st.doc, &g.key) {
-            if let Some(blob) = st.doc.images.get(&g.key).filter(|_| !recolored.contains_key(&g.key))
-                && let Some(NodeKind::Image(im)) = g.ids.first().and_then(kind)
+            if !recolored.contains_key(&g.key)
+                && let Some(shown) = shown_image(&st.doc, &doc, &g)
             {
-                let clip = fileio::image_clip(blob).map(|path| (path, FillRule::EvenOdd));
-                let ppi = fileio::ppi::resolution(&blob.bytes);
-                let shown = RasterImage { key: g.key.clone(), blob: blob.clone(), width: im.width, height: im.height, ppi, clip, note: None };
-                let (made, note) = policies.embedded(shown)?;
-                warnings.extend(note);
+                let (made, note) = take_in(shown)?;
+                warnings.extend(note.filter(|note| !warnings.contains(note)));
                 recolored.insert(g.key.clone(), made);
             }
             // An image that keeps its own pixels keeps the colors its mask hides.
@@ -4239,8 +4348,8 @@ fn embed(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 Ok((link, img)) => {
                     let (own_key, own) = (img.key.clone(), img.blob.clone());
-                    let (img, note) = policies.embedded(img)?;
-                    warnings.extend(note);
+                    let (img, note) = take_in(img)?;
+                    warnings.extend(note.filter(|note| !warnings.contains(note)));
                     if img.key != own_key {
                         hidden.extend(hides(&g.ids, &own));
                     }
@@ -4673,6 +4782,56 @@ fn info_with_plates(s: &mut Session, p: &Value, scanned: Option<&BTreeSet<NodeId
 }
 
 impl Session {
+    /// What reads and converts the images `links.embed` with `p` embeds in the active document ahead
+    /// of the command, on any thread. `None` when Color Settings' policies change none of them, and
+    /// when the command would refuse `p`: it then runs at once.
+    pub fn prepare_embed(&self, p: &Value) -> Option<EmbedJob> {
+        let st = self.active()?;
+        let policies = fileio::ImagePolicies::of(&st.doc);
+        if policies.keep_all() {
+            return None;
+        }
+        let doc = with_brush_art(&st.doc);
+        let ids = embed_ids(st, &doc, p).ok()?;
+        // `names`: the names of the files, by path.
+        let (mut shown, mut files, mut names) = (BTreeMap::new(), vec![], BTreeMap::new());
+        for g in groups(&st.doc, Some(&ids)).into_iter().filter(|g| g.document.is_none()) {
+            let (path, name) = (g.link.path.clone(), g.link.name().to_owned());
+            if previewing(&st.doc, &g.key) {
+                files.push(g);
+            } else if let Some(blob) = st.doc.images.get(&g.key)
+                && (shown.contains_key(&g.key) || policies.rewrites(blob))
+                && let Some(img) = shown_image(&st.doc, &doc, &g)
+            {
+                shown.insert(g.key.clone(), img);
+            } else {
+                continue;
+            }
+            names.insert(path, name);
+        }
+        let name = match names.len() {
+            0 => return None,
+            1 => names.pop_first()?.1,
+            n => format!("{n} images"),
+        };
+        let (path, links_from) = (st.path.clone(), st.links_from.clone());
+        Some(EmbedJob { ids, name, shown: shown.into_values().collect(), files, path, links_from, policies })
+    }
+
+    /// The objects `links.embed` with `p` embeds in the active document as it is now. `None` when the
+    /// command would refuse `p`.
+    pub fn embed_targets(&self, p: &Value) -> Option<Vec<u64>> {
+        let st = self.active()?;
+        Some(ids_json(&embed_ids(st, &with_brush_art(&st.doc), p).ok()?))
+    }
+
+    /// Give the next `links.embed` the images an [`EmbedJob`] read, which it then neither reads nor
+    /// converts again while the color settings are those they were made for. `None` drops what was
+    /// given and not used.
+    pub fn hand_in_embed(&mut self, read: Option<EmbedRead>) {
+        self.embed_hand_off = read;
+    }
+
     /// Checks the stored path used by Edit Original within the caller's file access scope.
     pub fn edit_original_file_exists(&self, path: &str) -> bool {
         let Some(st) = self.active() else { return false };

@@ -35,7 +35,7 @@ pub use flavours::{
     AI, BITMAP, COPIES, DWG, DXF, EMF, EPS, FILE_HEAD, Flavour, HPGL, PASTE_ORDER, PDF, PNG, PUBLIC_ORDER, SVG, TEXT, file_flavour, is_address,
     names_a_picture,
 };
-pub use flavours::{ImageRead, ImportedImage, read_image, read_pixels};
+pub use flavours::{ImageRead, ImageWork, ImportedImage, read_image, read_pixels};
 pub use private::PRIVATE;
 pub(crate) use resources::SwatchChoices;
 pub use resources::{ArtResources, SymbolOptions, art_resources};

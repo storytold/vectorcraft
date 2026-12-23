@@ -7,12 +7,11 @@
 //! the system clipboard into the internal clipboard with the `clipboard.import*` commands. These
 //! commands only convert, so agents can drive them headless.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use craft_geom::{Affine, Point};
 use serde_json::{Value, json};
-use vectorcraft_color::cms::ColorSettings;
-use vectorcraft_doc::{Document, ImageObject, Node, NodeId, NodeKind, TextObject};
+use vectorcraft_doc::{Document, ImageBlob, ImageObject, Node, NodeId, NodeKind, TextObject};
 
 use crate::EngineError;
 
@@ -540,27 +539,76 @@ fn flavours(s: &mut Session, _: &Value) -> Result<Value> {
 /// embed a color profile.
 pub struct ImageRead(fileio::RasterImage, Option<Arc<ImportedImage>>);
 
-/// A bitmap another app copied, as its file has it, and what its image on the clipboard was made
-/// for: a paste into a document with other color settings makes the image again
-/// ([`Clipboard::with_policies_of`]).
+impl ImageRead {
+    /// The file's own image, when it was read from bytes.
+    pub fn imported(&self) -> Option<&Arc<ImportedImage>> {
+        self.1.as_ref()
+    }
+}
+
+/// A bitmap another app copied, as its file has it, and the images made of it: a paste into a
+/// document with other color settings makes the image again ([`Clipboard::with_policies_of`]).
 pub struct ImportedImage {
     image: fileio::RasterImage,
-    /// The color settings and policies the image on the clipboard follows.
-    settings: ColorSettings,
-    /// What `clipboard.importImage` warned of.
+    /// The image `clipboard.importImage` put on the clipboard.
+    read: Arc<TakenImage>,
+    /// The image made last for a paste into a document with other color settings.
+    latest: Mutex<Option<Arc<TakenImage>>>,
+}
+
+/// The image of a bitmap as Color Settings' policies take it into a document.
+struct TakenImage {
+    policies: fileio::ImagePolicies,
+    key: String,
+    blob: ImageBlob,
+    /// What the image leaves out or the policies warn of.
     warnings: Vec<String>,
+}
+
+/// What makes the image of a paste ahead of it ([`ImportedImage::work`]).
+pub type ImageWork = Box<dyn FnOnce() -> Result<()> + Send>;
+
+impl ImportedImage {
+    /// What makes the image a paste into `d` brings, to run on any thread ahead of that paste, which
+    /// then finds it made. `None` when it is made already, and when it is the file's own.
+    pub fn work(self: &Arc<Self>, d: &Document) -> Option<ImageWork> {
+        let policies = fileio::ImagePolicies::of(d);
+        if self.made(&policies).is_some() || !policies.rewrites(&self.image.blob) {
+            return None;
+        }
+        let imported = self.clone();
+        Some(Box::new(move || imported.taken(policies).map(drop)))
+    }
+
+    /// The image as `policies` take it, when it is made already.
+    fn made(&self, policies: &fileio::ImagePolicies) -> Option<Arc<TakenImage>> {
+        let latest = self.latest.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        [Some(&self.read), latest.as_ref()].into_iter().flatten().find(|t| !t.policies.differ_from(policies)).cloned()
+    }
+
+    /// The image as `policies` take it. An error when the work is canceled.
+    fn taken(&self, policies: fileio::ImagePolicies) -> Result<Arc<TakenImage>> {
+        if let Some(made) = self.made(&policies) {
+            return Ok(made);
+        }
+        let (img, note) = policies.embedded(self.image.clone())?;
+        let warnings = img.note.into_iter().chain(note).collect();
+        let taken = Arc::new(TakenImage { policies, key: img.key, blob: img.blob, warnings });
+        *self.latest.lock().unwrap_or_else(|e| e.into_inner()) = Some(taken.clone());
+        Ok(taken)
+    }
 }
 
 impl PartialEq for ImportedImage {
     /// The key names the image's bytes.
     fn eq(&self, other: &Self) -> bool {
-        (&self.image.key, &self.settings, &self.warnings) == (&other.image.key, &other.settings, &other.warnings)
+        self.image.key == other.image.key
     }
 }
 
 impl std::fmt::Debug for ImportedImage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ImportedImage").field("image", &self.image.key).field("settings", &self.settings).field("warnings", &self.warnings).finish()
+        f.debug_struct("ImportedImage").field("image", &self.image.key).finish()
     }
 }
 
@@ -573,7 +621,8 @@ pub fn read_image(bytes: &[u8]) -> Result<ImageRead> {
     let (mut img, note) = policies.embedded(image.clone())?;
     img.blob = links::readable_and_kept(img.blob, links::kept_unread(bytes), false).map_err(|e| bad("clipboard.importImage", e.to_string()))?;
     let warnings = image.note.clone().into_iter().chain(note).collect();
-    Ok(ImageRead(img, Some(Arc::new(ImportedImage { image, settings: policies.settings(), warnings }))))
+    let read = Arc::new(TakenImage { policies, key: img.key.clone(), blob: img.blob.clone(), warnings });
+    Ok(ImageRead(img, Some(Arc::new(ImportedImage { image, read, latest: Mutex::default() }))))
 }
 
 impl Clipboard {
@@ -582,19 +631,18 @@ impl Clipboard {
     /// With what the image leaves out or could not be changed to.
     pub(crate) fn with_policies_of(&self, d: &Document) -> Result<(Option<Self>, Vec<String>)> {
         let Some(imported) = &self.imported else { return Ok((None, vec![])) };
-        let policies = fileio::ImagePolicies::of(d);
-        if policies.settings() == imported.settings {
-            return Ok((None, imported.warnings.clone()));
+        let taken = imported.taken(fileio::ImagePolicies::of(d))?;
+        let warnings = taken.warnings.clone();
+        if self.images.contains_key(&taken.key) {
+            return Ok((None, warnings));
         }
-        let (img, note) = policies.embedded(imported.image.clone())?;
-        let warnings = img.note.iter().cloned().chain(note).collect();
         let mut clip = self.clone();
         for n in &mut clip.nodes {
             if let NodeKind::Image(im) = &mut n.kind {
-                im.key.clone_from(&img.key);
+                im.key.clone_from(&taken.key);
             }
         }
-        clip.images = [(img.key, img.blob)].into();
+        clip.images = [(taken.key.clone(), taken.blob.clone())].into();
         Ok((Some(clip), warnings))
     }
 }
@@ -646,7 +694,7 @@ fn import_image(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let mut clip = Clipboard { nodes: vec![Node::new(NodeId(1), NodeKind::Image(Box::new(image)))], ..Default::default() };
     clip.images.insert(img.key, img.blob);
-    let warnings = imported.as_ref().map(|i| i.warnings.clone()).unwrap_or_default();
+    let warnings = imported.as_ref().map(|i| i.read.warnings.clone()).unwrap_or_default();
     clip.imported = imported;
     let count = s.load_clipboard(clip, p)?;
     let mut out = json!({ "count": count, "width": w as f64 * sx, "height": h as f64 * sy, "pixelWidth": w, "pixelHeight": h });
