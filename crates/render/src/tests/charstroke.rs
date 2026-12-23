@@ -600,3 +600,41 @@ fn a_symbols_character_stroke_keeps_its_miter_spike_in_views_and_groups() {
     assert!(body[0] < 200, "the group draws the wedge at half strength: {body:?}");
     assert_eq!(spike, body, "the group keeps the spike");
 }
+
+/// The miter spike of a character stroke in an inline graphic of other type is drawn when only the
+/// spike is in view.
+#[test]
+fn an_inline_graphics_character_stroke_keeps_its_miter_spike_in_a_view() {
+    use vectorcraft_doc::{InlineArt, Symbol, TextRun};
+
+    let _adding = crate::tests_fontchange::adding_fonts();
+    let style = CharStyle { stroke: Paint::solid(Color::BLACK), stroke_width: 8.0, stroke_miter_limit: 10.0, ..Default::default() };
+    let wedge = vectorcraft_text::test_fonts::wedge_type(Point::new(40.0, 100.0), style).unwrap();
+    let mut d = Document::new(f64::from(SIZE), f64::from(SIZE));
+    let art = Node::new(d.alloc_id(), NodeKind::Text(Box::new(wedge)));
+    d.symbols.push(Symbol { dynamic: false, name: "Wedge".into(), art: Arc::new(art) });
+    // At its natural size the art's box, stroke weight included, starts at the type's origin, so the
+    // tip is at x 110 and the spike's point at about x 138.
+    let art = d.inline_art_bounds("Wedge").unwrap();
+    let mut t = TextObject::point(Point::new(art.x0, 100.0), "", CharStyle::default());
+    t.runs = vec![TextRun::inline(InlineArt::new("Wedge"), CharStyle { size: art.height(), ..Default::default() })];
+    assert!(d.resolve_text_inline(&mut t));
+    t.cached_bounds = Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).bounds);
+    let host = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+    let visual = host.visual_bounds_with(&d.symbol_boxes()).unwrap();
+    assert!(visual.x1 < 120.0, "the spike is outside the type's visual bounds: {visual:?}");
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, host).unwrap();
+
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let mut renderer = Renderer::new();
+    // A miter limit of 1 cuts the spike off, which leaves the art's visual bounds as they are. The
+    // renderer measures the type again when the symbol's art changes.
+    for limit in [1.0, 10.0] {
+        let NodeKind::Text(wedge) = &mut Arc::make_mut(&mut d.symbols[0].art).kind else { panic!("expected type") };
+        wedge.runs[0].style.stroke_miter_limit = limit;
+        let view = renderer.render(&d, 20, SIZE, Affine::translate((-120.0, 0.0)), &opts);
+        let spike = (0..SIZE).any(|y| dark(&view, 5, y));
+        assert_eq!(spike, limit > 1.0, "a view that holds only the spike, miter limit {limit}");
+    }
+}

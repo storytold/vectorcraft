@@ -5,23 +5,129 @@
 
 use std::sync::Arc;
 
-use craft_geom::Rect;
+use craft_geom::{Affine, Rect};
 use vectorcraft_doc::color::Paint;
+use vectorcraft_doc::image_quad::max_stretch;
 use vectorcraft_doc::symbol_overrides::changed_parts;
-use vectorcraft_doc::{BlendOrientation, Node, NodeKind, RepeatKind, SymbolBoxes, TextObject, live};
+use vectorcraft_doc::{BlendOrientation, InlineBounds, MAX_INLINE_DEPTH, Node, NodeKind, RepeatKind, SymbolBoxes, TextObject, live};
 use vectorcraft_text::FontDb;
 
 /// Measures the art type in perspective draws, for the functions here that take it.
 pub type ProjectedBounds = fn(&SymbolBoxes, &Node) -> Option<Rect>;
 
+/// [`ProjectedBounds`] by the outlines of the type.
+const OUTLINED: ProjectedBounds = |symbols, n| crate::reshape(Some(symbols.document()), n, None)?.visual_bounds_with(symbols);
+
+/// How the type in an object is measured.
+#[derive(Clone, Copy)]
+struct Measure {
+    /// Measures type in perspective.
+    projected: ProjectedBounds,
+    /// Count the full reach of character paint, as in a Repeater ([`placed_type_reach`]).
+    count_paint: bool,
+    /// Of a clip group, count only the clipping path.
+    clips: bool,
+    /// How many more inline graphics can draw inside one another ([`MAX_INLINE_DEPTH`]).
+    inlines: u32,
+}
+
+impl Measure {
+    fn new(projected: ProjectedBounds, clips: bool) -> Self {
+        Self { projected, count_paint: false, clips, inlines: MAX_INLINE_DEPTH }
+    }
+
+    /// The name [`SymbolBoxes::measured_width`] keeps the reach of type in a symbol's art under.
+    fn kind(self) -> &'static str {
+        let kinds = match (self.count_paint, self.clips) {
+            (false, false) => REACH,
+            (true, false) => PAINT_REACH,
+            (false, true) => CLIPPED_REACH,
+            (true, true) => CLIPPED_PAINT_REACH,
+        };
+        kinds[self.inlines as usize]
+    }
+
+    /// As [`Self::kind`], for the art of an inline graphic.
+    fn inline_kind(self) -> &'static str {
+        let kinds = if self.clips { CLIPPED_INLINE_REACH } else { INLINE_REACH };
+        kinds[self.inlines as usize]
+    }
+}
+
+/// The names a measure of symbol art is kept under, for each number of inline graphics that can
+/// still draw inside one another there ([`Measure::inlines`]).
+type Kinds = [&'static str; MAX_INLINE_DEPTH as usize + 1];
+const REACH: Kinds = ["reach 0", "reach 1", "reach 2", "reach 3", "reach 4"];
+const PAINT_REACH: Kinds = ["paint reach 0", "paint reach 1", "paint reach 2", "paint reach 3", "paint reach 4"];
+const CLIPPED_REACH: Kinds = ["clipped reach 0", "clipped reach 1", "clipped reach 2", "clipped reach 3", "clipped reach 4"];
+const CLIPPED_PAINT_REACH: Kinds =
+    ["clipped paint reach 0", "clipped paint reach 1", "clipped paint reach 2", "clipped paint reach 3", "clipped paint reach 4"];
+const INLINE_REACH: Kinds = ["inline reach 0", "inline reach 1", "inline reach 2", "inline reach 3", "inline reach 4"];
+const CLIPPED_INLINE_REACH: Kinds =
+    ["clipped inline reach 0", "clipped inline reach 1", "clipped inline reach 2", "clipped inline reach 3", "clipped inline reach 4"];
+
 /// The box of type `t`'s glyphs as laid out (its layout bounds, else laid out now), grown by its
 /// characters' strokes, miter spikes included, and by `outset`: on a path they stand above it and
 /// run past its ends, in an area they can hang past its frame, where its own box
-/// ([`Node::visual_bounds_with`]) doesn't.
-pub fn glyphs_box(t: &TextObject, outset: f64) -> Option<Rect> {
+/// ([`Node::visual_bounds_with`]) doesn't. The box also holds what the type in `t`'s inline graphics
+/// paints past them.
+pub fn glyphs_box(symbols: &SymbolBoxes, t: &TextObject, outset: f64) -> Option<Rect> {
+    glyphs_box_in(symbols, t, outset, Measure::new(OUTLINED, false))
+}
+
+/// [`glyphs_box`], with the type in inline graphics measured as `how` says.
+fn glyphs_box_in(symbols: &SymbolBoxes, t: &TextObject, outset: f64, how: Measure) -> Option<Rect> {
     let b = t.cached_bounds.unwrap_or_else(|| vectorcraft_text::layout(FontDb::global(), t).bounds);
     let o = outset.max(t.char_paint_reach());
-    (b.width() > 0.0 || b.height() > 0.0).then(|| t.xf.transform_rect_bbox(b).inflate(o, o))
+    let glyphs = (b.width() > 0.0 || b.height() > 0.0).then(|| t.xf.transform_rect_bbox(b).inflate(o, o));
+    reaching_inlines(symbols, &symbols.document().inline_bounds(), t, how)
+        .into_iter()
+        .fold(glyphs, |acc, i| craft_geom::union_opt(acc, Some((t.xf * i.xf).transform_rect_bbox(i.bounds.inflate(i.past, i.past)))))
+}
+
+/// An inline graphic whose symbol's art holds type that paints past the art's visual bounds. The
+/// graphic scales the strokes in its art, so the reach stretches with the art.
+struct ReachingInline {
+    /// The art's visual bounds at its natural size ([`vectorcraft_doc::Document::symbol_natural_xf`]).
+    bounds: Rect,
+    /// How far the type can paint past them, at that size.
+    past: f64,
+    /// Places the art in text space.
+    xf: Affine,
+    /// The run's font size and the graphic's scale, whose product `xf` scales the art by.
+    size: f64,
+    scale: f64,
+}
+
+/// How far type in the art of the symbol `name`, shown as one of [`Measure::inlines`] more inline
+/// graphics, can paint past the art's visual bounds at its natural size. The art draws even when an
+/// instance in it can't be placed ([`SymbolBoxes::measure_art`]).
+fn inline_past(symbols: &SymbolBoxes, name: &str, how: Measure) -> f64 {
+    let Some(inlines) = how.inlines.checked_sub(1) else { return 0.0 };
+    let inside = Measure { inlines, ..Measure::new(OUTLINED, how.clips) };
+    let measure = || {
+        let stretch = max_stretch(symbols.document().symbol_natural_xf(name));
+        symbols.symbol(name).map(|s| reach_within(symbols, &s.art, inside) * stretch)
+    };
+    symbols.measured_width(inside.inline_kind(), name, measure).unwrap_or(0.0)
+}
+
+/// The inline graphics of `t` that type in their art reaches past, their art measured by `bounds`.
+/// `t` is laid out only when it has one.
+fn reaching_inlines(symbols: &SymbolBoxes, bounds: &InlineBounds, t: &TextObject, how: Measure) -> Vec<ReachingInline> {
+    let past = |name: &str| inline_past(symbols, name, how);
+    if !t.runs.iter().filter_map(|r| r.inline.as_ref()).any(|art| past(&art.symbol) > 0.0) {
+        return vec![];
+    }
+    let t = bounds.resolve(t);
+    let layout = vectorcraft_text::layout(FontDb::global(), &t);
+    let placed = layout.inlines.iter().filter_map(|inline| {
+        let run = t.runs.get(inline.run)?;
+        let art = run.inline.as_ref()?;
+        let past = Some(past(&art.symbol)).filter(|past| *past > 0.0)?;
+        Some(ReachingInline { bounds: art.bounds?, past, xf: inline.xf, size: run.style.size, scale: art.safe_scale() })
+    });
+    placed.collect()
 }
 
 /// How far `outer` reaches past `inner` on its farthest side: 0 when either has no box, and for
@@ -32,25 +138,71 @@ fn past_box(outer: Option<Rect>, inner: Option<Rect>) -> f64 {
     if past > 1e-6 { past } else { 0.0 }
 }
 
-/// How far the glyphs of type `n` and their strokes can paint past its visual bounds, which leave
-/// out the strokes' miter spikes and the glyphs outside a type area or off a type path
-/// ([`glyphs_box`]). Type in perspective is measured by its outlines (`projected`). 0 for any other
-/// kind of object.
+/// How far the glyphs and inline graphics of type `n` and their strokes can paint past its visual
+/// bounds, which leave out the strokes' miter spikes and the glyphs outside a type area or off a type
+/// path ([`glyphs_box`]). Type in perspective is measured by its outlines (`projected`). 0 for any
+/// other kind of object.
 pub fn type_reach_past(symbols: &SymbolBoxes, n: &Node, projected: ProjectedBounds) -> f64 {
+    reach_past(symbols, n, Measure::new(projected, false))
+}
+
+/// [`type_reach_past`], measured as `how` says.
+fn reach_past(symbols: &SymbolBoxes, n: &Node, how: Measure) -> f64 {
     let NodeKind::Text(t) = &n.kind else { return 0.0 };
-    let drawn = if n.projection().is_some() { projected(symbols, n) } else { glyphs_box(t, n.appearance.outset()) };
+    let drawn = if n.projection().is_some() { (how.projected)(symbols, n) } else { glyphs_box_in(symbols, t, n.appearance.outset(), how) };
     past_box(drawn, n.visual_bounds_with(symbols))
 }
 
+/// The objects in `n` whose type counts: the source art of a Repeat, and with `clips` only the
+/// clipping path of a clip group or clipping layer.
+fn counted_children(n: &Node, clips: bool) -> &[Arc<Node>] {
+    match &n.kind {
+        NodeKind::Repeat(r) => r.repeated(),
+        NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } if clips => children.get(..1).unwrap_or_default(),
+        _ => n.children().map_or(&[][..], |c| c.as_slice()),
+    }
+}
+
+/// Visits `n` and the objects in it that count ([`counted_children`]), at any depth.
+fn walk_counted(n: &Node, clips: bool, f: &mut impl FnMut(&Node)) {
+    f(n);
+    counted_children(n, clips).iter().for_each(|c| walk_counted(c, clips, f));
+}
+
+/// Whether the object at `path` in symbol art `art` counts ([`counted_children`]).
+fn counts_at(art: &Node, path: &[u32], clips: bool) -> bool {
+    path.iter().try_fold(art, |n, &i| counted_children(n, clips).get(i as usize).map(|c| &**c)).is_some()
+}
+
 /// Bounds the character strokes of interpolated type using the largest weight, stroke shape
-/// factor, contour margin and transform stretch among the keys.
-fn blend_type_reach(n: &Node) -> f64 {
+/// factor, contour margin and transform stretch among the keys, and the type in its inline graphics
+/// using their largest reach and scale and the largest font size of any run. A step interpolates the
+/// font sizes and takes the graphic and its scale from one key. With [`Measure::clips`], of a clip
+/// group only the clipping path counts: the steps between clip groups clip as well.
+fn blend_type_reach(symbols: &SymbolBoxes, n: &Node, how: Measure) -> f64 {
     let (mut weight, mut factor, mut contour, mut stretch) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+    let (mut inline, mut size, mut scale) = (0.0_f64, 0.0_f64, 0.0_f64);
     let mut stroked = false;
-    n.walk_art(&mut |c| {
+    let bounds = symbols.document().inline_bounds();
+    walk_counted(n, how.clips, &mut |c| {
         let NodeKind::Text(t) = &c.kind else { return };
-        stretch = stretch.max(vectorcraft_doc::image_quad::max_stretch(t.xf));
+        stretch = stretch.max(max_stretch(t.xf));
+        let t = bounds.resolve(t);
+        for i in reaching_inlines(symbols, &bounds, &t, how).into_iter().filter(|i| i.size > 0.0) {
+            inline = inline.max(i.past * max_stretch(i.xf) / (i.size * i.scale));
+        }
         for r in &t.runs {
+            size = size.max(r.style.size);
+            // A graphic that the key has no room for can fit in a step. Its art is as tall as the
+            // font size times its scale.
+            if let Some(art) = &r.inline
+                && let past = inline_past(symbols, &art.symbol, how)
+                && past > 0.0
+                && let Some(b) = art.bounds.filter(|b| b.height() > 1e-9)
+            {
+                inline = inline.max(past / b.height());
+                scale = scale.max(art.safe_scale());
+            }
             stroked |= r.style.has_stroke();
             let mut stroke = r.style.stroke_layer();
             weight = weight.max(stroke.width);
@@ -62,7 +214,20 @@ fn blend_type_reach(n: &Node) -> f64 {
     });
     // The interpolated scale and shear stretch at most as much as the largest key stretch.
     // Rotation preserves that stretch, and the glyphs' square margin extends √2 times its radius.
-    if stroked { (weight * factor + contour) * stretch * std::f64::consts::SQRT_2 } else { 0.0 }
+    let characters = if stroked { weight * factor + contour } else { 0.0 };
+    characters.max(inline * size * scale) * stretch * std::f64::consts::SQRT_2
+}
+
+/// `reach`, how far type can paint past the flat box of symbol instance `n`, as the perspective of
+/// `n` draws it: how far the grown box, drawn in perspective, passes the box itself, and at least
+/// `reach`, as strokes keep their weight in perspective. `reach` for an instance that is not in
+/// perspective, and when the perspective sends a corner of either box to infinity.
+fn reach_in_perspective(symbols: &SymbolBoxes, n: &Node, reach: f64) -> f64 {
+    let Some(h) = n.projection().filter(|_| reach > 0.0) else { return reach };
+    let mut flat = n.clone();
+    flat.extras_mut().perspective = None;
+    let drawn = flat.geometric_bounds_with(symbols).and_then(|b| Some((h.map_rect_bbox(b.inflate(reach, reach))?, h.map_rect_bbox(b)?)));
+    drawn.map_or(reach, |(grown, own)| past_box(Some(grown), Some(own)).max(reach))
 }
 
 /// How far type in `n` can paint past its own geometric bounds when it, or its characters without
@@ -73,16 +238,18 @@ fn blend_type_reach(n: &Node) -> f64 {
 /// ([`vectorcraft_doc::RepeatSpec::reach_of_copies`]). A Repeater counts the full reach of character
 /// paint because its copies scale the strokes while its visual bounds keep the source margin.
 /// Copies, spine-aligned steps and instances that don't keep the axes can turn it, which takes the
-/// corners of its box up to √2 as far. The copies are laid out but not made.
+/// corners of its box up to √2 as far. The copies are laid out but not made. Every member of a clip
+/// group counts, as Outline view draws them past the clip.
 pub fn placed_type_reach(symbols: &SymbolBoxes, n: &Node, projected: ProjectedBounds) -> f64 {
-    placed_type_reach_inner(symbols, n, projected, false)
+    placed_type_reach_inner(symbols, n, Measure::new(projected, false))
 }
 
-fn placed_type_reach_inner(symbols: &SymbolBoxes, n: &Node, projected: ProjectedBounds, count_paint: bool) -> f64 {
-    let members = |nodes: &[Arc<Node>]| nodes.iter().map(|c| placed_type_reach_inner(symbols, c, projected, count_paint)).fold(0.0, f64::max);
+fn placed_type_reach_inner(symbols: &SymbolBoxes, n: &Node, how: Measure) -> f64 {
+    let Measure { projected, count_paint, clips, .. } = how;
+    let members = |nodes: &[Arc<Node>]| nodes.iter().map(|c| placed_type_reach_inner(symbols, c, how)).fold(0.0, f64::max);
     match &n.kind {
         NodeKind::Text(t) => {
-            let past = if count_paint { 0.0 } else { type_reach_past(symbols, n, projected) };
+            let past = if count_paint { 0.0 } else { reach_past(symbols, n, how) };
             if past > 0.0 {
                 // The visual bounds hold the strokes' weight, which the copies of a Repeat stretch as well.
                 past + past_box(n.visual_bounds_with(symbols), n.geometric_bounds_with(symbols))
@@ -98,18 +265,17 @@ fn placed_type_reach_inner(symbols: &SymbolBoxes, n: &Node, projected: Projected
                 if let NodeKind::Text(t) = &mut characters.kind {
                     t.type_path_paint = None;
                 }
-                placed_type_reach_inner(symbols, &characters, projected, count_paint)
+                placed_type_reach_inner(symbols, &characters, how)
             } else if count_paint {
-                let drawn = if n.projection().is_some() { projected(symbols, n) } else { glyphs_box(t, 0.0) };
+                let drawn = if n.projection().is_some() { projected(symbols, n) } else { glyphs_box_in(symbols, t, 0.0, how) };
                 past_box(drawn, n.geometric_bounds_with(symbols))
             } else {
                 0.0
             }
         }
         NodeKind::SymbolInstance { symbol, xf } => {
-            let measure = || symbols.measure_art(symbol, |art| placed_type_reach_inner(symbols, art, projected, count_paint));
-            let key = if count_paint { "type paint reach" } else { "type reach" };
-            let reach = symbols.measured_width(key, symbol, measure).unwrap_or(0.0);
+            let measure = || symbols.measure_art(symbol, |art| placed_type_reach_inner(symbols, art, how));
+            let reach = symbols.measured_width(how.kind(), symbol, measure).unwrap_or(0.0);
             let overrides = &n.extras().symbol_overrides;
             let reach = if overrides.is_empty() {
                 reach
@@ -117,43 +283,52 @@ fn placed_type_reach_inner(symbols: &SymbolBoxes, n: &Node, projected: Projected
                 // Override paths step through groups and layers only, so they cannot change type inside a live object or nested instance.
                 symbols
                     .measure_art(symbol, |art| {
-                        changed_parts(art, overrides)
+                        // A copy of a clipped object no longer shows the clip it is in.
+                        let counted = overrides.iter().filter(|o| counts_at(art, &o.path, clips));
+                        counted
+                            .flat_map(|o| changed_parts(art, std::slice::from_ref(o)))
                             .filter(|part| matches!(part.kind, NodeKind::Text(_)))
-                            .map(|part| placed_type_reach_inner(symbols, &part, projected, count_paint))
+                            .map(|part| placed_type_reach_inner(symbols, &part, how))
                             .fold(reach, f64::max)
                     })
                     .unwrap_or(0.0)
             };
             let [a, b, c, d, _, _] = xf.as_coeffs();
             let keeps_axes = (b == 0.0 && c == 0.0) || (a == 0.0 && d == 0.0);
-            reach * symbols.placed_stretch(symbol, *xf) * if keeps_axes { 1.0 } else { std::f64::consts::SQRT_2 }
+            let reach = reach * symbols.placed_stretch(symbol, *xf) * if keeps_axes { 1.0 } else { std::f64::consts::SQRT_2 };
+            reach_in_perspective(symbols, n, reach)
         }
         NodeKind::Repeat(r) => {
-            let count_paint = count_paint || matches!(&r.kind, RepeatKind::Repeater(_));
-            let reach: Vec<f64> = r.repeated().iter().map(|c| placed_type_reach_inner(symbols, c, projected, count_paint)).collect();
+            let how = Measure { count_paint: count_paint || matches!(&r.kind, RepeatKind::Repeater(_)), ..how };
+            let reach: Vec<f64> = r.repeated().iter().map(|c| placed_type_reach_inner(symbols, c, how)).collect();
             r.reach_of_copies(symbols, &reach) * std::f64::consts::SQRT_2
         }
         NodeKind::Blend { children, spec } => {
-            let reach = members(children).max(blend_type_reach(n));
+            let reach = members(children).max(blend_type_reach(symbols, n, how));
             if spec.orientation == BlendOrientation::AlignToPath { reach * std::f64::consts::SQRT_2 } else { reach }
         }
-        _ => n.children().map_or(0.0, |c| members(c)),
+        _ => members(counted_children(n, clips)),
     }
 }
 
 /// How far type in `n` can paint past the visual bounds of `n`, for an exporter that leaves out
 /// what does not reach its page: that of type itself ([`type_reach_past`]), of type in symbol art
 /// and live objects as `n` places it ([`placed_type_reach`]), and the largest of the members of
-/// other objects. Of a group or layer with a clipping path only the clipping path counts, as the
-/// clip keeps its members' type inside it.
+/// other objects. Of a group or layer with a clipping path, in symbol art and live objects too, only
+/// the clipping path counts, as the clip keeps its members' type inside it. That holds for a format
+/// without clipping too: a clip group whose clipping path is off the page shows nothing on it.
 pub fn type_reach_within(symbols: &SymbolBoxes, n: &Node) -> f64 {
-    let projected: ProjectedBounds = |symbols, n| crate::reshape(Some(symbols.document()), n, None)?.visual_bounds_with(symbols);
+    reach_within(symbols, n, Measure::new(OUTLINED, true))
+}
+
+/// [`type_reach_within`], measured as `how` says.
+fn reach_within(symbols: &SymbolBoxes, n: &Node, how: Measure) -> f64 {
+    let placed = || placed_type_reach_inner(symbols, n, how);
     let members = match &n.kind {
-        NodeKind::Text(_) => return type_reach_past(symbols, n, projected),
-        NodeKind::SymbolInstance { .. } => return placed_type_reach(symbols, n, projected),
-        _ if live::is_live(n) => return placed_type_reach(symbols, n, projected),
-        NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => children.get(..1).unwrap_or_default(),
-        _ => n.children().map_or(&[][..], |c| &c[..]),
+        NodeKind::Text(_) => return reach_past(symbols, n, how),
+        NodeKind::SymbolInstance { .. } => return placed(),
+        _ if live::is_live(n) => return placed(),
+        _ => counted_children(n, how.clips),
     };
-    members.iter().map(|c| type_reach_within(symbols, c)).fold(0.0, f64::max)
+    members.iter().map(|c| reach_within(symbols, c, how)).fold(0.0, f64::max)
 }
