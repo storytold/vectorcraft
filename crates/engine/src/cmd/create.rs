@@ -141,7 +141,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Flare",
             [],
             None,
-            "{cx, cy, diameter=100, opacity=50 (%), brightness=30 (%), growth=20 (%), fuzziness=50 (%), rays=15, longest=300 (%), rayFuzziness=100 (%), rotation=0 (deg, turns the rays clockwise), x2?, y2? (ring end, both or neither: one alone is an error; else pathLength at direction), pathLength=300, rings=10, largest=50 (%), direction=45 (deg counter-clockwise from 3 o'clock: where the rings run from the centre), seed?, ringSeed? (whole number below 2^53: deterministically places every ring along the path, including the first for small seed values, keeping their count and sizes), select?: bool = true (false keeps the prior selection)} → {id}",
+            "{cx, cy, diameter=100, opacity=50 (%), brightness=30 (%), growth=20 (%), fuzziness=50 (%), rays=15, longest=300 (%), rayFuzziness=100 (%), rotation=0 (deg, turns the rays clockwise; the bounding box turns with them only at the negative of prefs constrainAngle), x2?, y2? (ring end, both or neither: one alone is an error; else pathLength at direction), pathLength=300, rings=10, largest=50 (%), direction=45 (deg counter-clockwise from 3 o'clock: where the rings run from the centre), seed?, ringSeed? (whole number below 2^53: deterministically places every ring along the path, including the first for small seed values, keeping their count and sizes), select?: bool = true (false keeps the prior selection)} → {id}",
             has_doc,
             super::flare::flare
         ),
@@ -150,7 +150,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Flare",
             [],
             None,
-            "{ids?|id?: flares (default: the selected flares), cx?, cy? (the center, where it is drawn now), x2?, y2? (the rings' end point, where it is drawn now; else pathLength at direction from the center, both where it is drawn now, when either is given; else where it was), diameter?, opacity?, brightness?, growth?, fuzziness?, rays?, longest?, rayFuzziness?, rotation? (deg, turns the rays clockwise), pathLength?, rings?, largest?, direction? (as shape.flare: what is left out stays as it was)} draws each flare again in its place, moved, scaled, rotated, reflected or sheared as it has been since it was drawn, as one undo step (none when nothing changes); a flare whose parts were edited, or that is locked or hidden, is not one → {ids}",
+            "{ids?|id?: flares (default: the selected flares), cx?, cy? (the center, where it is drawn now), x2?, y2? (the rings' end point, where it is drawn now; else pathLength at direction from the center, both where it is drawn now, when either is given; else where it was), diameter?, opacity?, brightness?, growth?, fuzziness?, rays?, longest?, rayFuzziness?, rotation? (deg, turns the rays clockwise; the bounding box keeps its angle), pathLength?, rings?, largest?, direction? (as shape.flare: what is left out stays as it was)} draws each flare again in its place, moved, scaled, rotated, reflected or sheared as it has been since it was drawn, as one undo step (none when nothing changes); a flare whose parts were edited, or that is locked or hidden, is not one → {ids}",
             has_doc,
             super::flare::edit_flare
         ),
@@ -285,7 +285,7 @@ fn add_art_unaligned(s: &mut Session, label: &str, kind: NodeKind) -> Result<Val
 /// The bounding-box angle (counter-clockwise, as `Node::bbox_angle` and the Rotate tool keep it)
 /// of an object made with the clockwise `rotation` param: 0 exactly for none, a whole turn or a
 /// non-finite angle, so such objects are as they were.
-fn bbox_turn(rotation: f64) -> f64 {
+pub(super) fn bbox_turn(rotation: f64) -> f64 {
     if !rotation.is_finite() {
         return 0.0;
     }
@@ -293,10 +293,10 @@ fn bbox_turn(rotation: f64) -> f64 {
     if a == 0.0 { 0.0 } else { a }
 }
 
-/// A polygon's or star's `rotation` when it is the base orientation turned by General › Constrain
-/// Angle (a Shift-drawn or click-made one), so its bounding box turns with it; else 0: a polygon
-/// turned by the drag's direction keeps its box on the page's axes, as before.
-fn constrained_turn(s: &Session, rotation: f64) -> f64 {
+/// A polygon's, star's, spiral's or flare's `rotation` when it is the base orientation turned by
+/// General › Constrain Angle (a Shift-drawn or click-made one), so its bounding box turns with it;
+/// else 0: a polygon turned by the drag's direction keeps its box on the page's axes.
+pub(super) fn constrained_turn(s: &Session, rotation: f64) -> f64 {
     match craft_geom::constrain_rotation(s.prefs.constrain_angle) {
         Some(r) if rotation.is_finite() && craft_geom::normalize_deg(r - rotation).abs() < 1e-9 => rotation,
         _ => 0.0,
