@@ -18,6 +18,7 @@ mod diamond;
 mod effects_export;
 mod encoding_profile_fonts;
 mod focal;
+mod font_names;
 mod font_weights;
 mod foreign_attributes;
 mod gradients;
