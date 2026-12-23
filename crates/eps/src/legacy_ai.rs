@@ -42,7 +42,10 @@
 //!   revisable form is written: readers lay the type out again (§15.1). Fonts are named by their
 //!   PostScript names in `%%DocumentFonts` and `%%IncludeFont` (§3.1) and re-encoded to
 //!   Windows-1252 (`TE`, then `%AI3_BeginEncoding: _name name`, `TZ`, §3.3), the 8-bit encoding
-//!   strings are in.
+//!   strings are in. A run with a character outside Windows-1252 is set in the font's Japanese form,
+//!   `name-83pv-RKSJ-H` (§15.4.12), with its strings in that encoding
+//!   (<https://github.com/adobe-type-tools/cmap-resources>); a character that encoding lacks and
+//!   Windows-1252 has (é, €) is set in the font's Windows-1252 form.
 //! - Graphs (§17): a graph whose records VectorCraft's reader reads back as the same graph
 //!   (`crate::ai_graph`) as `%_Gs`, its functional records, its group with each series' group
 //!   followed by `%_2 column 0 0 Go`, and `%_GS`.
@@ -57,8 +60,9 @@
 //! radial gradients circular (the gradient matrix is relative to a canvas the specification
 //! doesn't size), transparent image pixels over white. Hidden objects go to a hidden layer of
 //! their own above their layer, are left out or show, as [`HiddenObjects`] says (in a hidden
-//! layer they stay where they are). Type that 8-bit text can't hold (characters outside
-//! Windows-1252, vertical type, ruby, inline graphics, gradient or pattern fills) is written as its
+//! layer they stay where they are). Type that text strings can't hold (characters outside
+//! Windows-1252 and the Japanese encoding, Japanese characters in a font without kana or without their glyphs,
+//! vertical type, ruby, inline graphics, gradient or pattern fills) is written as its
 //! outlines, and so is type with rotated characters (a text object has no character rotation), and
 //! all type with [`LegacyAiOptions::outline_text`]. Layer, spot color and gradient
 //! names and the title are written in Windows-1252 too, and a character outside it is written as
@@ -75,11 +79,12 @@ use craft_geom::{Affine, BezPath, FillRule, PathData, Rect, Shape, SubPath, Vec2
 use vectorcraft_color::cms::Cms;
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::{
-    AppearanceItem, AreaOptions, CharPosition, CharStyle, CompositeFont, Document, FillLayer, ImageBlob, Justify, Node, NodeKind, ParaDirection,
-    ParaStyle, PathAlign, PathEffect, StrokeLayer, TextKind, TextObject,
+    AppearanceItem, AreaOptions, CharAlign, CharPosition, CharStyle, CompositeFont, Document, FillLayer, GlyphForm, ImageBlob, Justify, LeadingModel,
+    Node, NodeKind, ParaDirection, ParaStyle, PathAlign, PathEffect, StrokeLayer, TextKind, TextObject, TextRun,
 };
 use vectorcraft_effects::stroke;
 
+use crate::import::{JAPANESE, japanese_code, with_selectors};
 use crate::{ai_ops, latin, ps};
 
 mod encoding;
@@ -103,9 +108,9 @@ const MAX_IMAGE_PIXELS: u64 = 1 << 26;
 const HEX_LINE: usize = 60;
 
 pub const SUBLAYERS: &str = "sublayers are written as groups in their top-level layer (legacy .ai files have no sublayers)";
-pub const TYPE: &str = "type a legacy .ai can't hold as text (characters outside Windows Latin-1, vertical type, ruby, inline graphics, gradient or pattern fills) is written as outlines";
+pub const TYPE: &str = "type a legacy .ai can't hold as text (characters outside Windows Latin-1 and its Japanese encoding, Japanese characters in a font without kana or without their glyphs, vertical type, ruby, inline graphics, gradient or pattern fills) is written as outlines";
 pub const ROTATED_TYPE: &str = "type with rotated characters is written as outlines, which keep the rotation, and is no longer editable text (legacy .ai text can't rotate characters)";
-pub const TYPE_ATTRIBUTES: &str = "type attributes legacy .ai files don't have (underline, strikethrough, optical kerning, small caps, superscript and subscript, Insert Aki, OpenType features, Variable Font settings, optical margin alignment, System Layout, fractional widths off, area type options, type on a path's effect, alignment and spacing, an end bracket short of the path's end, subpaths after the first in an area type frame or a type path, space after paragraphs, tabs, bulleted and numbered lists) are left out";
+pub const TYPE_ATTRIBUTES: &str = "type attributes legacy .ai files don't have (underline, strikethrough, optical kerning, small caps, superscript and subscript, Insert Aki, tsume, Character Alignment, OpenType features, alternate glyphs and East Asian glyph forms, Variable Font settings, optical margin alignment, System Layout, fractional widths off, area type options, type on a path's effect, alignment and spacing, an end bracket short of the path's end, subpaths after the first in an area type frame or a type path, space after paragraphs, tabs, bulleted and numbered lists, top-to-top leading, and in Japanese type Proportional Metrics and mojikumi, kinsoku, burasagari and repeated-character processing settings) are left out";
 pub const DYNAMIC_TEXT: &str = "Dynamic Text is written as the sizes the type is drawn at (legacy .ai files don't have it)";
 pub const HIDDEN: &str = "hidden objects are left out (hidden layers are kept, hidden)";
 pub const HIDDEN_LAYER: &str = "hidden objects are moved to a hidden layer above their own (legacy .ai files can hide only layers)";
@@ -263,7 +268,7 @@ fn export_legacy_ai_inner(doc: &Document, o: &LegacyAiOptions) -> Result<LegacyA
         ps::push_nums(&mut s, &cmyk.map(f64::from));
         let _ = writeln!(s, "{}", latin_string(name));
     }
-    for (i, (name, _)) in w.fonts.iter().enumerate() {
+    for (i, writer::Font { name, .. }) in w.fonts.iter().enumerate() {
         let _ = writeln!(s, "{} {name}", if i == 0 { "%%DocumentFonts:" } else { "%%+" });
     }
     s.push_str("%AI5_FileFormat 3\n%AI3_ColorUsage: Color\n");

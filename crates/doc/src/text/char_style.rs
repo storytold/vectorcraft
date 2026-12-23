@@ -1,5 +1,5 @@
 use super::para_style::ParaDirection;
-use super::{Appearance, AppearanceItem, Color, Dash, Deserialize, FillLayer, LineCap, LineJoin, Paint, Serialize, StrokeAlign, StrokeLayer};
+use super::{Affine, Appearance, AppearanceItem, Color, Dash, Deserialize, FillLayer, LineCap, LineJoin, Paint, Serialize, StrokeAlign, StrokeLayer};
 use crate::color::ContourGradient;
 
 /// Character attributes (the Character panel).
@@ -18,8 +18,9 @@ pub struct CharStyle {
     pub font_version: Option<String>,
     /// The PostScript name an opened file names the font by, kept when no installed face has that
     /// name and the family and style read from it are an installed font with another PostScript
-    /// name (a different font that shares the family and style names). The type is set in that
-    /// installed font, and import names the file's font as not available. None for type whose font
+    /// name (a different font that shares the family and style names), or don't give the name back
+    /// (`MissingMinchoPS` read as Missing Mincho, Regular). The type is set in that
+    /// installed font, or the fallback font, and import names the file's font as not available. None for type whose font
     /// is installed as named, and once the font is changed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub font_postscript: Option<String>,
@@ -777,6 +778,37 @@ impl Default for CharStyle {
 impl CharStyle {
     pub fn effective_leading(&self) -> f64 {
         self.leading.unwrap_or(self.size * 1.2)
+    }
+    /// Map the pattern tiles and placed gradients of the fill and stroke, which are in the type
+    /// object's own space, through `a`. A gradient fitted to the type stays fitted, and a contour
+    /// gradient's distance stays as it is. Under an uneven `a` a conic, diamond or freeform gradient
+    /// takes the nearest placement, as an object's own paints do
+    /// ([`Appearance::transform_gradients`]).
+    pub fn transform_placed_paints(&mut self, a: Affine) {
+        for paint in [&mut self.fill, &mut self.stroke] {
+            match paint {
+                Paint::Gradient(g) => g.transform(a),
+                Paint::Pattern { xf, .. } => *xf = a * *xf,
+                Paint::None | Paint::Solid { .. } => {}
+            }
+        }
+    }
+    /// Give the pattern tiles and placed gradients of the fill and stroke the exact places of
+    /// `other`'s where they are within rounding (1e-6 pt) of them, as mapping one paint through
+    /// different transforms leaves it, so that characters painted alike compare equal.
+    pub fn snap_placed_paints(&mut self, other: &CharStyle) {
+        for (paint, other) in [(&mut self.fill, &other.fill), (&mut self.stroke, &other.stroke)] {
+            match (paint, other) {
+                (Paint::Gradient(g), Paint::Gradient(o)) => crate::appearance::snap_gradient(g, o),
+                (Paint::Pattern { pattern, xf }, Paint::Pattern { pattern: name, xf: to }) if pattern == name => {
+                    let near = |i: usize, (a, b): (f64, f64)| (a - b).abs() <= if i < 4 { 1e-9 } else { 1e-6 };
+                    if xf.as_coeffs().into_iter().zip(to.as_coeffs()).enumerate().all(|(i, c)| near(i, c)) {
+                        *xf = *to;
+                    }
+                }
+                _ => {}
+            }
+        }
     }
     /// Keeps the size, leading, baseline shift and horizontal and vertical scales in range: a size
     /// or scale of 0 or less becomes the default new type takes (12 pt, 100%), a negative leading
