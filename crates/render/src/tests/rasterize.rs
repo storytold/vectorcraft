@@ -421,11 +421,10 @@ fn rasterize_takes_in_brush_art_wider_than_the_stroke() {
     assert!(pixel(&r, 100, 52)[3] > 128, "{:?}", pixel(&r, 100, 52));
 }
 
-/// A renderer that drew a group's Rasterize image measures it again when the brush of a path in it
-/// changes while the group stays the same.
+/// A renderer that drew the Rasterize image of a group or a symbol instance keeps its bounds, and
+/// measures it again when the brush of a path in it changes while the object stays the same.
 #[test]
-fn a_groups_rasterize_image_grows_with_the_brush_of_its_members() {
-    let mut d = Document::new(200.0, 100.0);
+fn a_rasterize_image_grows_with_the_brush_of_the_paths_in_it() {
     let size = |d: &mut Document, size: f64| {
         let mut lib = vectorcraft_brush::library(d);
         let Some(vectorcraft_brush::BrushKind::Calligraphic(c)) = lib.iter_mut().find(|b| b.name == "3 pt. Round").map(|b| &mut b.kind) else {
@@ -434,20 +433,29 @@ fn a_groups_rasterize_image_grows_with_the_brush_of_its_members() {
         c.size = size;
         vectorcraft_brush::store(d, &lib);
     };
-    size(&mut d, 10.0);
-    let mut ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
-    ap.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
-    let line = Node::path(d.alloc_id(), shapes::line((60.0, 50.0).into(), (140.0, 50.0).into()), ap);
-    let mut group = Node::group(d.alloc_id(), vec![Arc::new(line)]);
-    group.appearance.effects.push(Effect { id: "rasterize".into(), params: json!({}), visible: true });
-    let l = d.layers[0].id;
-    d.insert(Some(l), 0, group).unwrap();
-    let opts = RenderOptions { background: None, artboards: false, ..Default::default() };
-    let mut r = Renderer::new();
-    // 12 pt below the line: outside a 10 pt nib and inside a 40 pt one.
-    assert_eq!(pixel(&r.render(&d, 200, 100, Affine::IDENTITY, &opts), 100, 62)[3], 0);
-    size(&mut d, 40.0);
-    assert!(pixel(&r.render(&d, 200, 100, Affine::IDENTITY, &opts), 100, 62)[3] > 250);
+    for what in ["a group", "a symbol instance"] {
+        let mut d = Document::new(200.0, 100.0);
+        size(&mut d, 10.0);
+        let mut ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+        ap.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+        let line = Node::path(d.alloc_id(), shapes::line((60.0, 50.0).into(), (140.0, 50.0).into()), ap);
+        let mut object = if what == "a group" {
+            Node::group(d.alloc_id(), vec![Arc::new(line)])
+        } else {
+            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Line".into(), art: Arc::new(line) });
+            Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Line".into(), xf: Affine::IDENTITY })
+        };
+        object.appearance.effects.push(Effect { id: "rasterize".into(), params: json!({}), visible: true });
+        let l = d.layers[0].id;
+        d.insert(Some(l), 0, object).unwrap();
+        let opts = RenderOptions { background: None, artboards: false, ..Default::default() };
+        let mut r = Renderer::new();
+        // 12 pt below the line: outside a 10 pt nib and inside a 40 pt one.
+        assert_eq!(pixel(&r.render(&d, 200, 100, Affine::IDENTITY, &opts), 100, 62)[3], 0, "{what}");
+        assert_eq!(r.rasterize_bounds.len(), 1, "{what}");
+        size(&mut d, 40.0);
+        assert!(pixel(&r.render(&d, 200, 100, Affine::IDENTITY, &opts), 100, 62)[3] > 250, "{what}");
+    }
 }
 
 #[test]

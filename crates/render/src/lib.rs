@@ -84,9 +84,10 @@ type MeasuredArt = (Arc<Node>, Arc<Node>, Option<u64>, bool);
 type ThreeDArt = (std::sync::Weak<Node>, Option<((u64, u64), Option<Rect>)>);
 
 /// An object with a Rasterize effect ([`Renderer::rasterize_bounds`]), held weakly, what the bounds
-/// of its image were measured with (the inputs of its raster, the stroke trimming key and the key
-/// of what its art reads from outside it), and those bounds.
-type RasterizeBounds = (std::sync::Weak<Node>, (fx::Inputs, u64, Option<u64>), Option<Rect>);
+/// of its image were measured with (the inputs of its raster, the stroke trimming key with the placed
+/// documents' reads revision, and what its art reads from outside it, with the file reads that key is
+/// made from), and those bounds.
+type RasterizeBounds = (std::sync::Weak<Node>, (fx::Inputs, (u64, u64), Option<live::Found>), Option<Rect>);
 
 /// A node whose Rasterize image the Transform effects after it place ([`fx::rasterize_stage`]):
 /// the node, the node it draws its image from, the maps that place the image, and the frame it

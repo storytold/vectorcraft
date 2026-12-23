@@ -836,15 +836,15 @@ impl Renderer {
                     matches!(x, RasterFx::Feather { .. } | RasterFx::InnerGlow { .. }) || matches!(x, RasterFx::Rasterize(r) if r.clipping_mask)
                 });
                 let region = if clipped { self.clip_of(&art) } else { None };
-                // A symbol's art can change while the instance doesn't: no cached shadows.
-                let cache = (cache && !matches!(a.kind, NodeKind::SymbolInstance { .. })).then_some(0);
                 // A 3D effect's art is in hand: Rasterize takes its bounds, measured once while it is
                 // kept, without building it again.
                 let rasterizes = rfx.iter().any(|x| matches!(x, RasterFx::Rasterize(_)));
                 let bounds = match rasterizes.then(|| self.three_d_art_bounds(f.symbols, &art)).flatten() {
                     Some(b) => b,
-                    None => rasterizes.then(|| self.rasterize_bounds(f, a, cache.is_some())).flatten(),
+                    None => rasterizes.then(|| self.rasterize_bounds(f, a, cache)).flatten(),
                 };
+                // A symbol's art can change while the instance doesn't: no cached shadows.
+                let cache = (cache && !matches!(a.kind, NodeKind::SymbolInstance { .. })).then_some(0);
                 let reach = bounds.map_or(reach, |b| reach.union(b));
                 let content = Content {
                     node: a,
@@ -1042,29 +1042,37 @@ impl Renderer {
 
     /// The bounds of the Rasterize image of `a` ([`rasterize_bounds`]). With `cache`, they are
     /// measured once while `a` is kept and what its raster and its art read from outside it
-    /// ([`Self::raster_inputs`], [`Self::outside_key`]) stays the same.
+    /// ([`Self::raster_inputs`], [`Self::outside_found`]) stays the same and no placed file is read.
     fn rasterize_bounds(&mut self, f: &Frame, a: &Arc<Node>, cache: bool) -> Option<Rect> {
         let symbols = f.symbols;
         if !cache {
             return rasterize_bounds(symbols, a);
         }
         let key = Arc::as_ptr(a) as usize;
-        let at = (self.raster_inputs(f, a, Reads::of(a)), effects::stroke::trim_key(), self.outside_key(symbols, a));
-        if let Some((node, was, b)) = self.rasterize_bounds.get(&key)
+        let inputs = self.raster_inputs(f, a, Reads::of(a));
+        // The key of what the art reads holds the files placed in it, not those placed in them.
+        let at = (effects::stroke::trim_key(), vectorcraft_doc::placed_document::reads_revision());
+        let found = self.outside_found(symbols, a);
+        if let Some((node, (was, was_at, was_found), b)) = self.rasterize_bounds.get(&key)
             && std::ptr::eq(node.as_ptr(), Arc::as_ptr(a))
-            && *was == at
+            && (was, *was_at) == (&inputs, at)
+            && was_found.as_ref().map(|f| f.0) == found.as_ref().map(|f| f.0)
         {
             return *b;
         }
         let b = rasterize_bounds(symbols, a);
-        self.rasterize_bounds.insert(key, (Arc::downgrade(a), at, b));
+        self.rasterize_bounds.insert(key, (Arc::downgrade(a), (inputs, at, found), b));
         b
     }
 
-    /// The key of what `a`'s art reads from outside it ([`Self::live_found`]), `None` when it reads
-    /// nothing.
+    /// What `a`'s art reads from outside it ([`Self::live_found`]), `None` when it reads nothing.
+    fn outside_found(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>) -> Option<crate::live::Found> {
+        (evaluates_live(a) || reads_outside(a)).then(|| self.live_found(symbols, a))
+    }
+
+    /// The key of what `a`'s art reads from outside it ([`Self::outside_found`]).
     fn outside_key(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>) -> Option<u64> {
-        (evaluates_live(a) || reads_outside(a)).then(|| self.live_found(symbols, a).0)
+        self.outside_found(symbols, a).map(|f| f.0)
     }
 
     /// The art [`Self::fx_art`] draws for `a`, made now.
