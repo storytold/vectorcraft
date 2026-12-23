@@ -86,7 +86,7 @@ pub(crate) struct TypePaint {
     kind: Kind,
     file: Arc<FilePaints>,
     /// The size of a copy ([`copy_size`]), `None` when the style paints nothing type can take. It is
-    /// found the first time a run asks for a copy.
+    /// found the first time a run asks for a copy or a named style for [`Self::is_placed`].
     size: OnceLock<Option<usize>>,
 }
 
@@ -114,6 +114,17 @@ impl TypePaint {
         matches!(self.kind, Kind::Gradient(_) | Kind::Read(Paint::Gradient(_)))
     }
 
+    /// The size of a run's copy ([`copy_size`]), `None` when the style gives type no paint.
+    fn size(&self) -> Option<usize> {
+        *self.size.get_or_init(|| self.in_document().and_then(|p| copy_size(&p)))
+    }
+
+    /// Is it a pattern or gradient, which has a place in the document? A named character style, which
+    /// has no place of its own, can't hold one.
+    pub(crate) fn is_placed(&self) -> bool {
+        (self.is_gradient() || matches!(self.kind, Kind::Read(Paint::Pattern { .. }))) && self.size().is_some()
+    }
+
     /// Has a run of the file gone without its paint for want of room ([`MAX_TYPE_PAINT`])?
     pub(crate) fn left_out(&self) -> bool {
         self.file.left_out.load(Relaxed)
@@ -139,8 +150,7 @@ impl TypePaint {
     /// `to_text`, charged to the file's room. `None` when the style gives no paint, when it can't be
     /// placed there (a text space out of range), and past the room: the run keeps its color.
     pub(crate) fn copy(&self, to_text: Affine) -> Option<Paint> {
-        let size = (*self.size.get_or_init(|| self.in_document().and_then(|p| copy_size(&p))))?;
-        if !self.file.take(size) {
+        if !self.file.take(self.size()?) {
             return None;
         }
         let mut paint = self.in_document()?.into_owned();

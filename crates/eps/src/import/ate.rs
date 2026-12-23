@@ -1003,11 +1003,13 @@ impl Texts {
             .zip(&self.char_style_names)
             .filter_map(|(sheet, name)| {
                 let name = name.as_ref()?;
-                let c = char_style(
-                    &self.character_style(Some(sheet), MAX_SHEETS_BASED_ON),
-                    scale * own_scales.get(name).copied().unwrap_or(1.0),
-                    Affine::IDENTITY,
-                );
+                let style = self.character_style(Some(sheet), MAX_SHEETS_BASED_ON);
+                // A run places the source pattern or gradient in its own text frame.
+                // A reusable style has no source frame of its own.
+                let placed = |on: bool, paint: &Option<Arc<TypePaint>>| on && paint.as_ref().is_some_and(|p| p.is_placed());
+                let placed_fill = placed(style.fill.is_some(), &style.fill_paint);
+                let placed_stroke = placed(style.stroke.is_some(), &style.stroke_paint);
+                let c = char_style(&style, scale * own_scales.get(name).copied().unwrap_or(1.0), Affine::IDENTITY, false);
                 let values = serde_json::to_value(&c).ok()?;
                 let mut attrs = serde_json::Map::new();
                 let mut at = Some(sheet);
@@ -1017,11 +1019,7 @@ impl Texts {
                         for (keys, fields) in CHAR_STYLE_ATTRS {
                             if keys.iter().any(|key| features.get(key).is_some()) {
                                 for field in *fields {
-                                    // A run places the source pattern in its own text frame.
-                                    // A reusable style has no source frame of its own.
-                                    if matches!(*field, "fill" if matches!(c.fill, Paint::Pattern { .. }))
-                                        || matches!(*field, "stroke" if matches!(c.stroke, Paint::Pattern { .. }))
-                                    {
+                                    if (placed_fill && *field == "fill") || (placed_stroke && *field == "stroke") {
                                         continue;
                                     }
                                     let value = values
@@ -3770,6 +3768,36 @@ mod tests {
         }
         let unplaceable = Affine::new([f64::NAN, 0.0, 0.0, 1.0, 0.0, 0.0]);
         assert_eq!(char_style(&texts.style(Some(&run)), 1.0, unplaceable).fill, Paint::solid(Color::gray(1.0)));
+    }
+
+    /// A named character style leaves out a fill or stroke that is a pattern or gradient, whose place
+    /// only a run has, and asks for no copy of a gradient. It keeps a swatch's color, and a fill that
+    /// is off stays off.
+    #[test]
+    fn a_named_character_style_leaves_out_patterns_and_gradients() {
+        use vectorcraft_color::{Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop};
+        let stops = vec![GradientStop::new(0.0, Color::WHITE), GradientStop::new(1.0, Color::BLACK)];
+        let geom = GradientGeom { start: Point::ZERO, end: Point::new(40.0, 0.0), aspect: 1.0, focal: None };
+        let graded = Paint::Gradient(Box::new(GradientPaint { geom: Some(geom), ..GradientPaint::new(Gradient::new(GradientKind::Linear, stops)) }));
+        let ink = Paint::Solid { color: Color::cmyk(0.0, 1.0, 1.0, 0.0), swatch: Some("Red Ink".into()), tint: 1.0 };
+        let graded = TypePaint::of(graded, 0);
+        let paints = [("Dots", type_paint(dots_at((1.0, 2.0)))), ("Ramp", graded.clone()), ("Ink", type_paint(ink.clone()))];
+        let texts = patterned_texts().with_paints(paints.map(|(name, p)| (name.to_string(), p)).into());
+        let black = |style: &str| format!("<< /99 /CAITextPaint /0 << /0 0 /1 [ 1.0 0.0 ] >> /5 ({style}) >>");
+        let attrs = |features: &str| {
+            let char_sheets = vec![read(b"/0 (Normal)").unwrap(), read(format!("/0 (Title) /5 0 /6 << {features} >>").as_bytes()).unwrap()];
+            let char_style_names = style_names(&char_sheets, NORMAL_CHAR_STYLE);
+            let defs =
+                Texts { char_sheets, char_style_names, paints: texts.paints.clone(), ..patterned_texts() }.character_style_defs(1.0, &HashMap::new());
+            assert_eq!(defs.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["Title"]);
+            (defs[0].attrs.get("fill").cloned(), defs[0].attrs.get("stroke").cloned())
+        };
+        for name in ["Dots", "Ramp"] {
+            assert_eq!(attrs(&format!("/53 {} /57 true /54 {}", black(name), black("Ink"))), (None, Some(serde_json::json!(ink))), "{name}");
+            assert_eq!(attrs(&format!("/53 {} /57 true /54 {}", black("Ink"), black(name))), (Some(serde_json::json!(ink)), None), "{name}");
+            assert_eq!(attrs(&format!("/56 false /53 {}", black(name))).0, Some(serde_json::json!(Paint::None)), "{name}");
+        }
+        assert!(!graded.left_out(), "a style asks for no copy of a gradient");
     }
 
     /// The runs read from a file share the paint of the style they name, and the text objects made
