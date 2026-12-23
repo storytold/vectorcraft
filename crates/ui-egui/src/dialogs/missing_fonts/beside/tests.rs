@@ -445,6 +445,8 @@ fn a_revert_discards_the_pending_font_read() {
     confirm(&mut app);
     assert!(fields(&app).is_none());
 
+    // Revert is there only for a document with unsaved changes.
+    app.session.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
     app.session.execute("file.revert", &json!({})).unwrap();
     let st = app.session.active().unwrap();
     assert_eq!(st.uid, uid);
