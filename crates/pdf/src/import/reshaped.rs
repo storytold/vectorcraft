@@ -3,8 +3,10 @@
 //! conjunct as one glyph that the file may not name, a mark placed over its base. Read glyph by
 //! glyph, the characters don't always make the text that was set, and type made from them draws
 //! other glyphs in other places. A line of such type is therefore set again and compared with what
-//! the file drew; one that would look different keeps the file's glyphs as outlines. A line
-//! containing Arabic or Hebrew bypasses this visual fallback to keep its text editable.
+//! the file drew. One that would look different is put in reading order
+//! ([`crate::import_text::in_reading_order`]) and compared again, and keeps the file's glyphs as
+//! outlines if that looks different too. A line containing Arabic or Hebrew bypasses this visual
+//! fallback to keep its text editable.
 
 use kurbo::{Rect, Shape};
 use unicode_script::{Script, UnicodeScript};
