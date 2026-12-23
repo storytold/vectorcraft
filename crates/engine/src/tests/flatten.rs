@@ -1390,10 +1390,17 @@ fn check_kept_fill(grouped: bool) {
 }
 
 /// Hidden art in a clip group with nothing to clip by stays clipped away when it is shown after
-/// the layer is flattened.
+/// the layer is flattened: a clip group with an empty group for a clipping path, and one that clips
+/// to where a rectangle and a guide overlap.
 #[test]
 fn hidden_objects_of_an_empty_clip_stay_clipped() {
     let _settings = settings_lock();
+    for guide in [false, true] {
+        check_empty_clip(guide);
+    }
+}
+
+fn check_empty_clip(guide: bool) {
     let mut s = session();
     let layer = s.doc().unwrap().doc.layers[0].id.0;
     rect(&mut s, 120.0, 20.0, 60.0, 60.0, "#0000ff");
@@ -1404,7 +1411,19 @@ fn hidden_objects_of_an_empty_clip_stay_clipped() {
     s.edit("Clip by nothing", |d, _| {
         let group = d.parent_of(NodeId(clip)).unwrap();
         d.node_mut(group).unwrap().set_clips(true);
-        let mut nothing = Node::group(NodeId(clip), vec![]);
+        let mut members = vec![];
+        if guide {
+            for guide in [false, true] {
+                let mut member = d.node(NodeId(clip)).unwrap().clone();
+                member.id = d.alloc_id();
+                if let NodeKind::Path { guide: is_guide, .. } = &mut member.kind {
+                    *is_guide = guide;
+                }
+                members.push(std::sync::Arc::new(member));
+            }
+        }
+        let mut nothing = Node::group(NodeId(clip), members);
+        nothing.extras_mut().clip_intersect = guide;
         nothing.set_clipping_path(true);
         *d.node_mut(NodeId(clip)).unwrap() = nothing;
         Ok(())
@@ -1419,6 +1438,89 @@ fn hidden_objects_of_an_empty_clip_stay_clipped() {
     let sublayer = held(&s, layer)[1];
     run(&mut s, "layer.setProps", json!({"ids": [sublayer, hidden], "visible": true}));
     assert!(changed(&flat, &picture(&s)) < 0.001, "nothing shows inside an empty clipping path");
+}
+
+/// A hidden object in the group that clips a flattened layer stays, in a copy of that group in the
+/// hidden sublayer, inside the region of the group's visible object.
+#[test]
+fn hidden_objects_of_a_clipping_group_stay() {
+    let _settings = settings_lock();
+    let mut s = session();
+    let layer = s.doc().unwrap().doc.layers[0].id.0;
+    let region = rect(&mut s, 20.0, 20.0, 60.0, 60.0, "#000000");
+    let hidden = rect(&mut s, 60.0, 20.0, 60.0, 60.0, "#0000ff");
+    run(&mut s, "select.set", json!({"ids": [region, hidden]}));
+    run(&mut s, "object.group", json!({}));
+    let group = s.doc().unwrap().doc.parent_of(NodeId(region)).unwrap();
+    let art = rect(&mut s, 0.0, 0.0, 160.0, 160.0, "#ff0000");
+    s.edit("Clip by the group", |d, _| {
+        d.node_mut(NodeId(layer)).unwrap().set_clips(true);
+        d.node_mut(group).unwrap().set_clipping_path(true);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(held(&s, layer), [group.0, art], "the group is the clipping path");
+    run(&mut s, "transparency.set", json!({"ids": [layer], "opacity": 50}));
+    run(&mut s, "layer.setProps", json!({"ids": [hidden], "visible": false}));
+    let before = picture(&s);
+
+    let (ids, _, _) = flatten(&mut s, json!({"ids": [layer], "preset": "high"}));
+    assert!(exists(&s, hidden) && !exists(&s, art) && !exists(&s, region), "only the hidden object is kept");
+    let inside = held(&s, layer);
+    assert_eq!((inside.len(), inside[0]), (2, ids[0]), "the flat art and the hidden sublayer");
+    assert!(node(&s, inside[1]).clips());
+    let copy = s.doc().unwrap().doc.parent_of(NodeId(hidden)).unwrap();
+    assert_eq!(s.doc().unwrap().doc.parent_of(copy), Some(NodeId(inside[1])), "a copy of the group in the hidden sublayer");
+    assert!(!node(&s, copy.0).is_clipping_path() && !node(&s, hidden).visible);
+    let after = picture(&s);
+    assert!(changed(&before, &after) < 0.01, "the picture changed");
+
+    run(&mut s, "layer.setProps", json!({"ids": [inside[1], hidden], "visible": true}));
+    let shown = picture(&s);
+    assert_ne!(pixel(&shown, Point::new(70.0, 50.0)), pixel(&after, Point::new(70.0, 50.0)), "the object shows inside the region");
+    assert_eq!(pixel(&shown, Point::new(100.0, 50.0)), [255, 255, 255], "and not outside it");
+}
+
+/// The overprint options change the art of a layer with its own opacity that paints nothing, as
+/// they change art in other layers, and the layer keeps its opacity. A layer that holds nothing but
+/// a stroke flattens with its opacity.
+#[test]
+fn the_options_change_the_art_of_a_layer_that_paints_nothing() {
+    let _settings = settings_lock();
+    for paints in [false, true] {
+        let mut s = session();
+        let layer = s.doc().unwrap().doc.layers[0].id.0;
+        let art = rect(&mut s, 20.0, 20.0, 60.0, 60.0, "#ff0000");
+        if paints {
+            run(&mut s, "paint.setFill", json!({"none": true, "ids": [art]}));
+            run(&mut s, "paint.setStroke", json!({"color": "#0000ff", "width": 8, "ids": [art]}));
+        } else {
+            s.edit("Hide the fill", |d, _| {
+                let fill = vectorcraft_doc::FillLayer {
+                    visible: false,
+                    overprint: true,
+                    ..vectorcraft_doc::FillLayer::new(Paint::solid(Color::rgb(1.0, 0.0, 0.0)))
+                };
+                d.node_mut(NodeId(art)).unwrap().appearance.items = vec![AppearanceItem::Fill(fill)];
+                Ok(())
+            })
+            .unwrap();
+        }
+        run(&mut s, "transparency.set", json!({"ids": [layer], "opacity": 50}));
+        for preserve in [true, false] {
+            let steps = s.doc().unwrap().history.undo.len();
+            let (ids, vector, _) = flatten(&mut s, json!({"ids": [layer], "preserveOverprints": preserve, "strokesToOutlines": true}));
+            if paints {
+                assert!(vector > 0 && !exists(&s, art), "the stroke is flat art");
+                assert_eq!(node(&s, layer).opacity, 1.0);
+                break;
+            }
+            assert_eq!(ids, [art], "preserve {preserve}");
+            assert_eq!(node(&s, art).appearance.items[0].overprint(), preserve, "preserve {preserve}");
+            assert_eq!(s.doc().unwrap().history.undo.len(), steps + usize::from(!preserve), "preserve {preserve}");
+            assert_eq!(node(&s, layer).opacity, 0.5, "preserve {preserve}");
+        }
+    }
 }
 
 /// Two overlapping layers in Multiply look the same flattened, also when a selected Repeat source

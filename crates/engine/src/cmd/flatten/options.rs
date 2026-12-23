@@ -347,7 +347,7 @@ fn flatten_roots(s: &mut Session, roots: Vec<NodeId>, o: FlattenOptions) -> Resu
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
     let uncut_before = vectorcraft_render::addons::halftone::uncut_strokes();
     let place_sources = needs_selected_repeat_placement(&src, &roots, &o);
-    let planned = if place_sources { None } else { Some(plan(&src, &roots, &o, true, None)?.without_kept_layers(&src)) };
+    let planned = if place_sources { None } else { Some(plan(&src, &roots, &o, true, None)?.with_art_of_kept_layers(&src, &o)) };
     let planning_warnings = || {
         rasterfx::undecoded_warning(failed)
             .into_iter()
@@ -358,8 +358,10 @@ fn flatten_roots(s: &mut Session, roots: Vec<NodeId>, o: FlattenOptions) -> Resu
     };
     let mut warnings = if place_sources { vec![] } else { planning_warnings() };
     let options = serde_json::to_value(&o).unwrap_or_default();
-    if planned.as_ref().is_some_and(|p| p.flat.is_empty() && !p.work.iter().any(|k| k.changes)) {
-        let ids: Vec<u64> = roots.iter().filter(|id| !src.node(**id).is_some_and(Node::is_layer)).map(|i| i.0).collect();
+    if let Some(p) = planned.as_ref().filter(|p| p.flat.is_empty() && !p.work.iter().any(|k| k.changes)) {
+        let mut kept = p.kept.clone();
+        kept.sort_by_key(|id| src.index_path(*id));
+        let ids: Vec<u64> = kept.iter().map(|i| i.0).collect();
         return Ok(json!({ "ids": ids, "rasterized": 0, "vector": 0, "options": options }));
     }
     let (ids, vector, rasterized, linked) = s.edit_with_placed_backdrops("Flatten Transparency", |d, sel, placed| {
@@ -372,7 +374,7 @@ fn flatten_roots(s: &mut Session, roots: Vec<NodeId>, o: FlattenOptions) -> Resu
             // replaces artwork. Keep all placements in the same bounded expansion operation.
             let mut expansion = crate::cmd::patterncmds::RepeatExpansion::new(placed);
             let roots = place_selected_repeat_sources(d, roots, &o, &mut expansion)?;
-            let mut planned = plan_placed_sources(d, &roots, &o, true)?.without_kept_layers(d);
+            let mut planned = plan_placed_sources(d, &roots, &o, true)?.with_art_of_kept_layers(d, &o);
             warnings = planning_warnings();
             group_flattened_layers(d, &mut planned)?;
             let (ids, vector, rasterized) = apply_with_repeat_placement(d, sel, planned, &o, &mut expansion)?;

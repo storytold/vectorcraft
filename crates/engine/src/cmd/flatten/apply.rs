@@ -13,6 +13,7 @@ use super::compose::{
     Builder, CLEAR, Composer, Elem, Fill, Kind, OUTLINE_CORNERS, PlacedRamp, Px, WHITE, grown_clip, painted_outline, smooth_region,
 };
 use super::options::FlattenOptions;
+use super::report::flattenable;
 use super::underlap::{SharedEdges, alphas, image_underlap, underlap};
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BTreeSet, BlendMode, Color, ColorMode, Document, Effect, EngineError, FillLayer, FillRule, ImageBlob,
@@ -37,11 +38,21 @@ pub(super) struct Plan {
 }
 
 impl Plan {
-    /// Leaves the layers of `d` that flattening keeps out of the kept objects: they paint nothing.
-    pub(super) fn without_kept_layers(mut self, d: &Document) -> Self {
-        let layer = |id: NodeId| d.node(id).is_some_and(Node::is_layer);
-        self.kept.retain(|id| !layer(*id));
-        self.work.retain(|k| !layer(k.id));
+    /// Puts the art of each layer of `d` that flattening keeps in the place of the layer, in paint
+    /// order: such a layer paints nothing, and the outline and overprint options `o` change the
+    /// objects in it one by one.
+    pub(super) fn with_art_of_kept_layers(mut self, d: &Document, o: &FlattenOptions) -> Self {
+        let layer = |id: &NodeId| d.node(*id).filter(|n| n.is_layer());
+        let art: Vec<NodeId> = self.kept.iter().filter_map(layer).flat_map(|n| n.layer_art(true)).collect();
+        self.kept.retain(|id| layer(id).is_none());
+        self.work.retain(|k| layer(&k.id).is_none());
+        if !art.is_empty() {
+            let art = flattenable(d, art);
+            self.work.extend(art.iter().map(|id| Kept::of(d, *id, o)));
+            self.kept.extend(art);
+            self.kept.sort_by_cached_key(|id| d.index_path(*id));
+            self.work.sort_by_cached_key(|k| d.index_path(k.id));
+        }
         self
     }
 }
@@ -507,17 +518,36 @@ impl LayerBounds {
         Ok(children[0].overlaps_earlier(run, extent)? || children[1].overlaps_earlier(run, extent)?)
     }
 
-    /// The first run from `floor` on and before `run` that overlaps `extent`, or `run`.
-    fn first_overlap(&self, floor: usize, run: usize, extent: Rect) -> Result<usize> {
+    /// The first run before `run` that overlaps `extent`, or `run`.
+    fn first_overlap(&self, run: usize, extent: Rect) -> Result<usize> {
+        run_bounds_seen();
         if self.first_run >= run || self.bounds.intersect(extent).area() <= 0.0 {
             return Ok(run);
         }
-        let Some(children) = &self.children else { return Ok(if self.first_run >= floor { self.first_run } else { run }) };
+        let Some(children) = &self.children else { return Ok(self.first_run) };
         vectorcraft_doc::cancel::check()?;
-        let run = children[0].first_overlap(floor, run, extent)?;
-        children[1].first_overlap(floor, run, extent)
+        // An overlap found in the half with the earliest run leaves out the later runs of the other.
+        let [a, b] = &**children;
+        let (early, late) = if a.first_run <= b.first_run { (a, b) } else { (b, a) };
+        let run = early.first_overlap(run, extent)?;
+        late.first_overlap(run, extent)
     }
 }
+
+#[cfg(test)]
+thread_local! {
+    /// How many times [`LayerBounds::first_overlap`] has looked at bounds on this thread.
+    static RUN_BOUNDS_SEEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Note that [`LayerBounds::first_overlap`] looked at the bounds of some runs.
+#[cfg(test)]
+fn run_bounds_seen() {
+    RUN_BOUNDS_SEEN.with(|s| s.set(s.get() + 1));
+}
+
+#[cfg(not(test))]
+fn run_bounds_seen() {}
 
 /// Whether `n` paints something in a blend mode other than Normal over the art below it, its
 /// shadows and outer glows included.
@@ -587,16 +617,22 @@ fn split_placed_source_groups(
                 continue;
             }
             let mut by_state = HashMap::<_, Vec<_>>::new();
-            let mut replacements = vec![];
+            // The extents of the consecutive runs in layers of the same kind, by the first of them.
+            let mut by_stretch = HashMap::<usize, Vec<_>>::new();
+            // Each run with the kind of its layers and the first run of its stretch.
+            let mut replacements: Vec<(&[usize], Option<_>, usize)> = vec![];
             for (index, run) in compatible.chunk_by(|a, b| runs[*a].replacement == runs[*b].replacement).enumerate() {
                 vectorcraft_doc::cancel::check()?;
                 let top = roots[run[run.len() - 1]];
                 let knockout = own_layers(src, top, None).iter().fold(false, |knockout, n| n.knocks_out(knockout));
                 let state = (!knockout).then(|| layer_state(src, top));
+                let stretch = replacements.last().filter(|(_, last, _)| *last == state).map_or(index, |(.., stretch)| *stretch);
                 if let Some(state) = state {
-                    by_state.entry(state).or_default().extend(run.iter().filter_map(|&i| reaches[i].filter(finite).map(|extent| (index, extent))));
+                    let extents = run.iter().filter_map(|&i| reaches[i].filter(finite).map(|extent| (index, extent)));
+                    by_stretch.entry(stretch).or_default().extend(extents.clone());
+                    by_state.entry(state).or_default().extend(extents);
                 }
-                replacements.push((run, state));
+                replacements.push((run, state, stretch));
             }
             let mut indexes = HashMap::with_capacity(by_state.len());
             for (state, mut entries) in by_state {
@@ -606,16 +642,16 @@ fn split_placed_source_groups(
             }
             // The runs that flatten together: those from the first one that a run blends with to it.
             let mut merged: Vec<std::ops::Range<usize>> = vec![];
-            // Where the runs in layers of the same kind as the current one start.
-            let mut alike = 0;
-            for (index, (run, state)) in replacements.iter().enumerate() {
-                if replacements[alike].1 != *state {
-                    alike = index;
-                }
+            // The bounds of the current stretch, once one of its runs blends.
+            let mut bounds: Option<(usize, Option<LayerBounds>)> = None;
+            for (index, (run, _, stretch)) in replacements.iter().enumerate() {
                 let (mut first, mut start) = (index, index);
-                if let Some(bounds) = state.and_then(|state| indexes.get(&state)) {
-                    for extent in run.iter().filter(|i| blending[**i]).filter_map(|&i| reaches[i].filter(finite)) {
-                        first = bounds.first_overlap(alike, first, extent)?;
+                for extent in run.iter().filter(|i| blending[**i]).filter_map(|&i| reaches[i].filter(finite)) {
+                    if bounds.as_ref().is_none_or(|(of, _)| of != stretch) {
+                        bounds = Some((*stretch, LayerBounds::build(by_stretch.entry(*stretch).or_default())?));
+                    }
+                    if let Some((_, Some(bounds))) = &bounds {
+                        first = bounds.first_overlap(first, extent)?;
                     }
                 }
                 while let Some(last) = merged.pop_if(|last| last.end > first) {
@@ -626,7 +662,7 @@ fn split_placed_source_groups(
             for range in merged {
                 let start = range.start;
                 let state = replacements[start].1;
-                let run: Vec<usize> = replacements[range].iter().flat_map(|(run, _)| run.iter().copied()).collect();
+                let run: Vec<usize> = replacements[range].iter().flat_map(|(run, ..)| run.iter().copied()).collect();
                 let mut keep_alpha = false;
                 if let Some(bounds) = state.and_then(|state| indexes.get(&state)) {
                     for extent in run.iter().filter_map(|&i| reaches[i].filter(finite)) {
@@ -3159,27 +3195,34 @@ fn is_live_group(n: &Node) -> bool {
 }
 
 /// Take the hidden objects of `layer`, a layer or group, and of its visible sublayers and groups out
-/// of it, and their guides into `guides`. Live objects ([`is_live_group`]) keep all their parts.
-/// → a copy of the layer that holds the hidden objects alone, with an unpainted copy of the
-/// clipping path of a clipping layer or clip group; nothing without hidden objects. The fills and
-/// strokes of a layer paint the region of its clipping path, and of those of the clip groups in it,
-/// which the flat art already shows: a copy that clips has none, and the clip groups in a layer that
-/// has some, or that is in one that has some (`painted`), go in a second copy without them.
+/// of it, those of a group that is its clipping path too, and their guides into `guides`. Live
+/// objects ([`is_live_group`]) keep all their parts. → a copy of the layer that holds the hidden
+/// objects alone, with an unpainted copy of the clipping path of a clipping layer or clip group;
+/// nothing without hidden objects. The fills and strokes of a layer paint the region of its clipping
+/// path, and of those of the clip groups in it, which the flat art already shows: a copy that clips
+/// has none, and the clip groups in a layer that has some, or that is in one that has some
+/// (`painted`), go in a second copy without them.
 fn take_hidden(d: &mut Document, layer: &mut Node, painted: bool, guides: &mut Vec<Arc<Node>>) -> Vec<Node> {
     let clips = layer.clips();
     let painted = !clips && (painted || !layer.appearance.items.is_empty());
     let children = layer.children_mut().map(std::mem::take).unwrap_or_default();
+    // The clipping path with its hidden objects and guides: a guide in a group that clips to where
+    // its members overlap leaves nothing to clip by.
+    let clipping_path = children.first().filter(|_| clips).cloned();
     let (mut shown, mut hidden, mut clipped) = (vec![], vec![], vec![]);
     for (i, mut c) in children.into_iter().enumerate() {
-        if i == 0 && clips {
-            shown.push(c);
-        } else if c.is_guide() {
+        let clipping = i == 0 && clips;
+        if !clipping && c.is_guide() {
             guides.push(c);
-        } else if !c.visible {
+        } else if !clipping && !c.visible {
             hidden.push(c);
         } else {
             if c.is_layer() || (matches!(c.kind, NodeKind::Group { .. }) && !is_live_group(&c)) {
-                for copy in take_hidden(d, Arc::make_mut(&mut c), painted, guides) {
+                for mut copy in take_hidden(d, Arc::make_mut(&mut c), painted, guides) {
+                    if clipping {
+                        copy.set_clipping_path(false);
+                        copy.extras_mut().clip_intersect = false;
+                    }
                     let to = if painted && shows_clip(&copy) { &mut clipped } else { &mut hidden };
                     to.push(Arc::new(copy));
                 }
@@ -3194,7 +3237,7 @@ fn take_hidden(d: &mut Document, layer: &mut Node, painted: bool, guides: &mut V
         }
         // The layer holds nothing here.
         let mut copy = d.reid(layer);
-        if let Some(clip) = shown.first().filter(|_| clips) {
+        if let Some(clip) = &clipping_path {
             // Nothing to clip by hides the clipped art, as in the compositor.
             let (path, fill_rule) =
                 effects::clip_outline(clip).map_or((PathData::default(), FillRule::NonZero), |(path, rule)| (PathData::from_bezpath(&path), rule));
@@ -5587,6 +5630,34 @@ mod tests {
         let ids: Vec<NodeId> = ids.into_iter().map(|(_, id)| id).collect();
         doc.node_mut(ids[2]).unwrap().blend = BlendMode::Multiply;
         assert_eq!(flat(&doc, &ids), [ids[..3].to_vec(), vec![ids[3]]], "the art between them too, and no art elsewhere");
+    }
+
+    /// Overlapping blending layers that differ in Print from the one below stay apart, and those
+    /// that print alike flatten together, looking at the bounds of few runs for each of them.
+    #[test]
+    fn placed_source_flattening_looks_at_few_runs_for_each_layer() {
+        const LAYERS: usize = 64;
+        for (alike, most) in [(false, LAYERS), (true, LAYERS * 16)] {
+            let mut doc = Document::new(100.0, 100.0);
+            let mut roots = vec![];
+            for i in 0..LAYERS {
+                let layer = if i == 0 { doc.default_layer().unwrap() } else { doc.add_layer(None) };
+                let id = doc.alloc_id();
+                let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+                doc.insert(Some(layer), 0, Node::path(id, shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), look)).unwrap();
+                let NodeKind::Layer { printable, .. } = &mut doc.node_mut(layer).unwrap().kind else { panic!("a layer") };
+                *printable = alike || i % 2 == 0;
+                roots.push(id);
+            }
+            let reaches = [Some(Rect::new(0.0, 0.0, 40.0, 40.0)); LAYERS];
+            let all: Vec<usize> = (0..LAYERS).collect();
+            RUN_BOUNDS_SEEN.with(|s| s.set(0));
+            let split = split_placed_source_groups(&doc, &roots, &reaches, &[true; LAYERS], vec![all.clone()]).unwrap();
+            let seen = RUN_BOUNDS_SEEN.with(std::cell::Cell::take);
+            let groups: Vec<Vec<usize>> = split.into_iter().map(|(group, _)| group).collect();
+            assert_eq!(groups, if alike { vec![all] } else { all.into_iter().map(|i| vec![i]).collect() }, "alike: {alike}");
+            assert!(seen <= most, "alike: {alike}: looked at bounds {seen} times");
+        }
     }
 
     #[test]
