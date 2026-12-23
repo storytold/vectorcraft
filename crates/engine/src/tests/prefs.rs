@@ -2482,9 +2482,7 @@ fn missing_glyph_protection_keeps_the_variable_font_settings_of_the_font_kept() 
     let (to, c) = ("JetBrains Mono", '\u{180}');
     let db = vectorcraft_text::FontDb::global();
     db.add_font(two_axis_font().unwrap());
-    if !db.face(FROM, "Regular").is_some_and(|f| f.covers(c)) || db.face(to, "Regular").is_some_and(|f| f.covers(c)) {
-        return; // An installed font of that name covers the character.
-    }
+    assert!(db.face(FROM, "Regular").unwrap().covers(c) && !db.face(to, "Regular").unwrap().covers(c), "only the font kept has the character");
     let mut s = new_doc();
     let id = NodeId(s.execute("text.create", &json!({"x": 10, "y": 50, "text": "a\u{180}c", "font": FROM})).unwrap()["id"].as_u64().unwrap());
     s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
@@ -2507,10 +2505,9 @@ fn missing_glyph_protection_keeps_the_version_of_the_font_kept() {
     let (to, c) = ("JetBrains Mono", '\u{180}');
     let db = vectorcraft_text::FontDb::global();
     db.add_font(twin_font(false).unwrap());
-    let older = db.face_version(FROM, "Regular", Some(TWIN_VERSIONS[0]));
-    if !older.is_some_and(|f| f.version == TWIN_VERSIONS[0] && f.covers(c)) || db.face(to, "Regular").is_some_and(|f| f.covers(c)) {
-        return; // An installed font of that name covers the character.
-    }
+    let older = db.face_version(FROM, "Regular", Some(TWIN_VERSIONS[0])).unwrap();
+    assert_eq!(older.version, TWIN_VERSIONS[0]);
+    assert!(older.covers(c) && !db.face(to, "Regular").unwrap().covers(c), "only the font kept has the character");
     let mut s = new_doc();
     let id = NodeId(s.execute("text.create", &json!({"x": 10, "y": 50, "text": "a\u{180}c", "font": FROM})).unwrap()["id"].as_u64().unwrap());
     if let Some(NodeKind::Text(t)) = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).map(|n| &mut n.kind) {
@@ -2530,10 +2527,8 @@ fn missing_glyph_protection_leaves_the_font_kept_out_of_the_warning() {
     let (from, to, c) = ("No Such Font Family", "JetBrains Mono", '\u{180}');
     let db = vectorcraft_text::FontDb::global();
     // The unavailable family is drawn in the fallback font, which has the character; the new font is installed and lacks it.
-    let installed = db.resolve(to, "Regular").is_some_and(|(_, m)| m == vectorcraft_text::FontMatch::Exact);
-    if !installed || !db.face(from, "Regular").is_some_and(|f| f.covers(c)) || db.face(to, "Regular").is_some_and(|f| f.covers(c)) {
-        return; // The fonts installed here cover other characters.
-    }
+    assert!(db.resolve(to, "Regular").is_some_and(|(_, m)| m == vectorcraft_text::FontMatch::Exact), "{to} is bundled");
+    assert!(db.face(from, "Regular").unwrap().covers(c) && !db.face(to, "Regular").unwrap().covers(c), "only the font kept has the character");
     let mut s = new_doc();
     let id = NodeId(s.execute("text.create", &json!({"x": 10, "y": 50, "text": "a\u{180}c", "font": from})).unwrap()["id"].as_u64().unwrap());
     s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
@@ -2696,6 +2691,48 @@ fn highlight_substituted_fonts_preference_is_on_by_default_and_saved() {
     // Preferences saved before the key existed read it as on.
     let old: Prefs = serde_json::from_value(json!({"highlightAlternateGlyphs": true})).unwrap();
     assert!(old.highlight_substituted_fonts);
+}
+
+/// Preferences › Type › Invert Colors Under Selected Text: off by default and in preferences saved without it, listed in
+/// the Type category, saved with the other preferences, and only ever a boolean.
+#[test]
+fn invert_text_selection_preference_is_off_by_default_and_saved() {
+    let mut s = Session::new();
+    assert!(!s.prefs.invert_text_selection, "off by default");
+    let spec = crate::cmd::prefscmds::PREF_SPECS.iter().find(|p| p.key == "invertTextSelection").expect("listed");
+    assert_eq!((spec.category, spec.label), ("Type", "Invert Colors Under Selected Text"));
+    assert!(s.execute("prefs.set", &json!({"key": "invertTextSelection", "value": "yes"})).is_err());
+    assert!(!s.prefs.invert_text_selection, "a refused value changes nothing");
+    set_pref(&mut s, "invertTextSelection", json!(true));
+    let saved: Prefs = serde_json::from_value(serde_json::to_value(&s.prefs).unwrap()).unwrap();
+    assert!(saved.invert_text_selection);
+    let old: Prefs = serde_json::from_value(json!({"highlightAlternateGlyphs": true})).unwrap();
+    assert!(!old.invert_text_selection);
+}
+
+/// Turned on without a window that can invert colors, Invert Colors Under Selected Text is stored, and `prefs.set`,
+/// `prefs.list` and `prefs.import` say that it is inactive. Turned off, or with such a window, nothing warns.
+#[test]
+fn inverted_text_selection_warns_without_a_window_that_can_invert() {
+    let key = "invertTextSelection";
+    for (value, can_invert) in [(true, false), (true, true), (false, false)] {
+        let mut s = Session::new();
+        s.can_invert_text_selection = can_invert;
+        let warned = |reply: &Value| reply["warnings"].as_array().is_some_and(|w| w.iter().any(|w| w.as_str().unwrap().contains(key)));
+        let expected = value && !can_invert;
+        let set = s.execute("prefs.set", &json!({"key": key, "value": value})).unwrap();
+        assert_eq!((&set[key], warned(&set)), (&json!(value), expected), "{set}");
+        let list = s.execute("prefs.list", &json!({})).unwrap();
+        let row = list.as_array().unwrap().iter().find(|row| row["key"] == key).unwrap();
+        assert_eq!(warned(row), expected, "{row}");
+        for imported_value in [json!(value), json!(value.to_string())] {
+            s.prefs.invert_text_selection = !value;
+            let file = json!({"format": PREFS_FORMAT, "version": 1, "prefs": {key: imported_value}}).to_string();
+            let import = s.execute("prefs.import", &json!({"data": file})).unwrap();
+            assert_eq!((&import["imported"], warned(&import)), (&json!(1), expected), "{import}");
+            assert_eq!(s.prefs.invert_text_selection, value);
+        }
+    }
 }
 
 /// Preferences › Performance › Real-time Drawing and Editing (#394): off, the document isn't
