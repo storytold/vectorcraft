@@ -1018,6 +1018,11 @@ fn to_point(s: &mut Session, p: &Value) -> Result<Value> {
                         _ => t.runs[ri].text.insert(bi, '\n'),
                     }
                 }
+                // A word hyphenated there keeps its hyphen, before the break, as text.
+                if lay.hyphenated_at(b) {
+                    vectorcraft_text::edit::replace_range(&mut t.runs, b, b, "-");
+                    t.ruby_after_replace(b, b, 1);
+                }
             }
             // The point origin sits where the alignment anchors the first line.
             let p0 = t.para_at(0);

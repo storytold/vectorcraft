@@ -977,3 +977,29 @@ fn replace_missing_fonts_reaches_the_type_in_masks_and_patterns() {
     assert_eq!(other(s.execute("addon.cleanup.replaceFonts", &json!({}))), "No fonts are missing");
     assert_eq!(steps(&s), before + 1);
 }
+
+#[test]
+fn hyphenated_lines_keep_their_hyphens_as_point_type() {
+    let original = "Internationalization of typography requires extraordinary consideration";
+    for (command, params) in [
+        ("type.convertToPointType", json!({})),
+        ("addon.cleanup.breakText", json!({"by": "lines"})),
+        ("addon.cleanup.breakText", json!({"by": "words"})),
+        ("addon.cleanup.breakText", json!({"by": "paragraphs"})),
+    ] {
+        let mut s = session();
+        let id = text(&mut s, json!({"x": 40, "y": 40, "size": 16, "area": {"width": 120, "height": 400}, "text": original}));
+        s.execute("text.setFormat", &json!({"ids": [id.0], "hyphenate": true})).unwrap();
+        let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &obj(&s, id));
+        // The lines that end inside a word.
+        let hyphenated = lay.lines.iter().skip(1).filter(|l| !original[..l.start].ends_with(' ')).count();
+        assert!(hyphenated > 0, "a word is hyphenated");
+        select(&mut s, &[id]);
+        let r = s.execute(command, &params).unwrap();
+        let pieces: Vec<String> = ids(&r).iter().map(|p| obj(&s, *p).plain_text()).collect();
+        // The conversion and a paragraph broken out keep their lines in one object.
+        let joined = pieces.join("\n").replace('\u{2028}', "\n");
+        assert_eq!(joined.matches('-').count(), hyphenated, "{command} {params}: {joined:?}");
+        assert_eq!(joined.replace("-\n", "").replace('\n', " "), original, "{command} {params}");
+    }
+}
