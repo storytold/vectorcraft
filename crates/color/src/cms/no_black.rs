@@ -117,7 +117,7 @@ fn mix<const N: usize>(table: &mut Vec<Option<[f32; 3]>>, steps: usize, at: [f32
 
 #[cfg(test)]
 mod tests {
-    use super::super::{ColorSettings, DEVICE_CMYK, FOGRA51_CMYK, GENERIC_CMYK, delta_e2000, icc_bytes};
+    use super::super::{ColorSettings, DEVICE_CMYK, FOGRA51_CMYK, GENERIC_CMYK, delta_e76, delta_e2000, icc_bytes};
     use super::*;
 
     const INTENT: Intent = Intent::RelativeColorimetric;
@@ -139,13 +139,44 @@ mod tests {
     #[test]
     fn a_color_in_reach_keeps_its_look_without_black() {
         for (space, cms) in spaces() {
-            for c in [Color::cmyk(0.0, 0.0, 0.0, 0.4), Color::cmyk(0.3, 0.5, 0.2, 0.2), Color::gray(0.5), Color::rgb(0.45, 0.4, 0.35)] {
+            for c in [
+                Color::cmyk(0.0, 0.0, 0.0, 0.1),
+                Color::cmyk(0.0, 0.0, 0.0, 0.4),
+                Color::cmyk(0.0, 0.0, 0.0, 0.8),
+                Color::cmyk(0.3, 0.5, 0.2, 0.2),
+                Color::cmyk(0.2, 0.2, 0.2, 0.6),
+                Color::gray(0.5),
+                Color::rgb(0.45, 0.4, 0.35),
+            ] {
                 let out = cms.without_black(&c, INTENT);
                 assert_eq!(inks(out)[3], 0.0, "{space} {c:?}");
                 // What the separation with black prints.
                 let with_black = cms.cmyk_to_lab(cms.to_cmyk(&c, INTENT));
                 let off = delta_e2000(cms.cmyk_to_lab(inks(out)), with_black);
                 assert!(off < 2.0, "{space} {c:?}: ΔE {off}, {out:?}");
+            }
+        }
+    }
+
+    /// A dark color out of reach of three inks, also with full inks of its own, becomes the closest
+    /// mix: none of a grid of mixes prints closer to it.
+    #[test]
+    fn a_color_out_of_reach_becomes_the_closest_mix() {
+        const STEPS: usize = 11;
+        for (space, cms) in spaces() {
+            // Media-relative Lab, as the search measures a color.
+            let lab = |inks: [f32; 4]| match &cms.cmyk {
+                CmykSpace::Icc(profile) => profile.to_d50_lab(&inks, INTENT, false).unwrap().0,
+                _ => cms.cmyk_to_lab(inks),
+            };
+            let grid = (0..STEPS.pow(3)).map(|i| [i % STEPS, i / STEPS % STEPS, i / STEPS.pow(2)].map(|v| v as f32 / (STEPS - 1) as f32));
+            let mixes: Vec<_> = grid.map(|[c, m, y]| lab([c, m, y, 0.0])).collect();
+            for [c, m, y, k] in [[1.0, 0.0, 1.0, 0.6], [0.2, 0.0, 0.0, 1.0], [0.8, 0.5, 0.5, 1.0]] {
+                let target = lab([c, m, y, k]);
+                let out = inks(cms.without_black(&Color::cmyk(c, m, y, k), INTENT));
+                let best = mixes.iter().map(|mix| delta_e76(*mix, target)).fold(f32::INFINITY, f32::min);
+                let got = delta_e76(lab(out), target);
+                assert!(got < best + 0.01, "{space} {:?}: {got} off with {out:?}, a grid mix is {best} off", [c, m, y, k]);
             }
         }
     }

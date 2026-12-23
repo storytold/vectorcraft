@@ -10202,7 +10202,8 @@ with one gray channel, so a PDF writes it in gray.
 A CMYK embedded image is recolored from its inks, and it stays a CMYK image (8 bits per ink, keeping its CMYK ICC
 profile) when every new color is CMYK, as with `edit.colors.invert`, `edit.colors.saturate` and
 `edit.colors.adjustBalance` without `convert`. `edit.colors.toCMYK` stores an opaque RGB image as a CMYK image, and
-leaves a CMYK image unchanged. An RGB image with transparent pixels stays RGB.
+leaves a CMYK image unchanged. An RGB image with transparent pixels stays RGB, and so does one whose Color Mask
+hides pixels, because a CMYK image can't be masked.
 `edit.colors.toRGB`, and any other pass that gives RGB colors, stores a CMYK image as an RGB image.
 `includePatterns: false` leaves patterns out. The Blend commands also grade gradient meshes, which keep their shading.
 The `edit.colors.*` commands, including the Blend commands, and `recolor.apply`, `paint.invert`, `paint.complement`,
@@ -10219,8 +10220,8 @@ with `` `mode` must be a string ``. They change nothing and record no undo step.
 
 `edit.colors.toCMY` (Edit › Edit Colors › Convert to CMY) stores each color as a CMYK color with no black (K = 0), so
 that only the cyan, magenta and yellow plates print it. It takes the params of `edit.colors.invert`. The new color is
-the mix of the three inks closest to how the old color prints in the document's CMYK working space. These rules are
-VectorCraft's own:
+the mix of the three inks closest to how the old color prints in the document's CMYK working space. The fill and stroke
+of a type path are converted with its type. These rules are VectorCraft's own:
 
 * Black and very dark colors become the closest mix, close to 100% of each ink. In the built-in press spaces that mix is
   lighter than black ink, and in Device CMYK (uncalibrated) it shows the same. The three inks total at most 300%, the
@@ -10231,15 +10232,20 @@ VectorCraft's own:
   its spot ink also loses its link. `[Registration]` keeps printing on every plate.
 * An opaque embedded image is stored as a CMYK image with no black in any pixel. Its pixels are read from a table of
   converted colors, so a pixel can differ slightly from the same color in a fill. An image that can't be stored as CMYK,
-  such as an RGB image with transparent pixels, stays as it is, and `warning` gives the number of such images. A CMYK
-  image shown with its embedded profile is matched in that profile, not in the document's CMYK space.
-* Linked images, the pixels of colorized images, color glyphs in outlined type, the art of symbols and the colors in
-  effects, such as a shadow's, stay as they are and can still print with black.
+  such as an RGB image with transparent pixels or with pixels a Color Mask hides, stays as it is, and `warning` gives the
+  number of such images. `warningDetails` then lists each warning on its own. A CMYK image shown with its embedded
+  profile is matched in that profile, not in the document's CMYK space.
+* Linked images, the pixels of colorized images, color glyphs in outlined type, the art of symbols and brushes and the
+  colors in effects, such as a shadow's, stay as they are and can still print with black. A brush that colorizes its art
+  with Tints and Shades mixes black into the stroke color.
 * A grayscale image with transparency that is colorized in black can't take the three-ink color. With one in the
-  selection the command is an error that changes nothing, unless `fill: false` leaves its color out.
+  selection the command is an error that changes nothing, unless `fill: false` leaves its color out. A pattern's tile is
+  recolored whole, fills included, so such an image in the tile of a pattern stroke is an error with `fill: false` too,
+  unless `includePatterns: false` leaves the pattern out.
 * The colors have no black in the document. A PDF export or print that converts them to another CMYK profile separates
-  them again and can add black. `preserveNumbers` keeps the inks, except those of an image whose own profile differs from
-  the destination.
+  them again and can add black. `preserveNumbers` keeps the inks in the exported file, except those of an image whose own
+  profile differs from the destination. When the file carries an ICC profile, the software that prints it can still
+  convert the colors and add black, so check its separations.
 
 `edit.colors.toIndexed` (Edit › Edit Colors › Convert to Indexed Color…) stores each embedded image in the selection (or
 `ids`), in groups too, as an indexed-color PNG: a palette of at most 256 RGB colors, with each pixel the index of one.

@@ -51,7 +51,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Convert to CMY",
             ["Edit", "Edit Colors"],
             None,
-            "{fill?, stroke?, includeImages?, includePatterns?, ids?} (as edit.colors.invert) store each color as a CMYK color with no black (K = 0) that looks as close to it as cyan, magenta and yellow can print in the document's CMYK space (a CMYK image shown with its embedded profile: in that profile); black and very dark colors come out lighter where that space's three inks print lighter than its black. A CMYK color without black keeps its inks and its swatch link; a color that changes loses its link, that of a spot swatch included; [Registration] stays. An opaque embedded image is stored as a CMYK image; one that can't be, such as an RGB image with transparent pixels, stays as it is and is counted in the warning. Colors in effects, such as a shadow's, and linked images stay → {changed, notChanged, warning?: set when notChanged counts any object or an image stayed as it is}",
+            "{fill?, stroke?, includeImages?, includePatterns?, ids?} (as edit.colors.invert) store each color as a CMYK color with no black (K = 0) that looks as close to it as cyan, magenta and yellow can print in the document's CMYK space (a CMYK image shown with its embedded profile: in that profile); black and very dark colors come out lighter where that space's three inks print lighter than its black. A CMYK color without black keeps its inks and its swatch link; a color that changes loses its link, that of a spot swatch included; [Registration] stays. An opaque embedded image is stored as a CMYK image; one that can't be, such as an RGB image with transparent pixels or with pixels a color mask hides, stays as it is and is counted in the warning. Colors in effects, such as a shadow's, the art of brushes and symbols, and linked images stay → {changed, notChanged, warning?: set when notChanged counts any object or an image stayed as it is, warningDetails? (with images that stayed: the same warnings as separate strings)}",
             has_selection,
             to_cmy
         ),
@@ -259,11 +259,9 @@ fn to_cmy(s: &mut Session, p: &Value) -> Result<Value> {
         1 => "1 image that can't be stored as CMYK, such as one with transparent pixels, was left unchanged".to_string(),
         n => format!("{n} images that can't be stored as CMYK, such as ones with transparent pixels, were left unchanged"),
     };
-    let warning = match out.get("warning").and_then(Value::as_str) {
-        Some(objects) => format!("{objects}. {images}"),
-        None => images,
-    };
-    out["warning"] = json!(warning);
+    let warnings: Vec<String> = out.get("warning").and_then(Value::as_str).map(str::to_string).into_iter().chain([images]).collect();
+    out["warning"] = json!(warnings.join(". "));
+    out["warningDetails"] = json!(warnings);
     Ok(out)
 }
 
@@ -311,10 +309,17 @@ impl InkImages<'_> {
                 Err(_) => true,
             },
         };
-        if stays && let Some(kept) = self.kept {
-            kept.set(kept.get() + 1);
+        if stays {
+            self.keep();
         }
         new.filter(|_| !stays)
+    }
+
+    /// Count an image that stays as it is.
+    fn keep(self) {
+        if let Some(kept) = self.kept {
+            kept.set(kept.get() + 1);
+        }
     }
 }
 
@@ -370,8 +375,9 @@ pub(crate) struct Recolor<'a> {
     remake: Option<&'a Remake<'a>>,
     /// Stores embedded images only as CMYK images, mapped in place of `f`.
     ink_images: Option<InkImages<'a>>,
-    /// Image key and embedded-profile policy → the key of its recolored copy (`None`: unchanged).
-    images: HashMap<(String, bool), Option<String>>,
+    /// Image key, embedded-profile policy and whether a color mask hides pixels → the key of its
+    /// recolored copy (`None`: unchanged).
+    images: HashMap<(String, bool, bool), Option<String>>,
     /// Pattern name → the name of its recoloured copy (`None`: unchanged, or being recoloured).
     patterns: HashMap<String, Option<String>>,
     new_images: Vec<(String, ImageBlob)>,
@@ -523,10 +529,11 @@ impl<'a> Recolor<'a> {
         }
     }
 
-    /// The key of image `key` recoloured (one copy per pass), `None` when no pixel changes.
-    fn image(&mut self, d: &Document, key: &str, embedded_profile: bool) -> Option<String> {
+    /// The key of image `key` recoloured (one copy per pass), `None` when no pixel changes. An image
+    /// with pixels a color mask hides (`masked`) isn't stored as CMYK, which would show them again.
+    fn image(&mut self, d: &Document, key: &str, embedded_profile: bool, masked: bool) -> Option<String> {
         let use_embedded_profile = embedded_profile && self.remake.is_none() && !self.gray_images;
-        let cache_key = (key.to_owned(), use_embedded_profile);
+        let cache_key = (key.to_owned(), use_embedded_profile, masked);
         if let Some(done) = self.images.get(&cache_key) {
             return done.clone();
         }
@@ -535,12 +542,20 @@ impl<'a> Recolor<'a> {
         let new = if let Some(remake) = self.remake {
             remake(blob)
         } else if let Some(images) = self.ink_images {
-            images.convert(blob, use_embedded_profile)
+            if masked {
+                images.keep();
+                None
+            } else {
+                images.convert(blob, use_embedded_profile)
+            }
         } else if self.gray_images {
             // The pass makes grays, so it takes each pixel as the gray of the display color it is.
             blob.map_gray(|rgb| f(Color::from_display_rgb_in(rgb.map(|v| f32::from(v) / 255.0), Model::Gray)).to_rgba8(1.0)[0])
         } else {
-            blob.map_colors(use_embedded_profile, f)
+            blob.map_colors(use_embedded_profile, |c| match f(c) {
+                ink @ Color::Cmyk { .. } if masked => ink.in_model(Model::Rgb),
+                new => new,
+            })
         };
         let new = new.map(|blob| {
             let k = blob.content_key();
@@ -619,8 +634,12 @@ impl ColorVisitor for Visit<'_, '_> {
     fn color(&mut self, c: Color) -> Color {
         (self.pass.f)(c)
     }
-    fn image(&mut self, key: &str, embedded_profile: bool) -> Option<String> {
-        self.pass.image(self.d, key, embedded_profile)
+    fn image(&mut self, key: &str, embedded_profile: bool, masked: bool) -> Option<String> {
+        self.pass.image(self.d, key, embedded_profile, masked)
+    }
+    /// Only the pass that takes out the black reaches them.
+    fn type_paths(&self) -> bool {
+        self.pass.ink_images.is_some()
     }
     fn enters(&mut self, n: &Node) -> bool {
         !self.pass.skip.contains(&n.id)

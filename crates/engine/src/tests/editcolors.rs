@@ -952,6 +952,94 @@ fn convert_to_cmy_reports_an_image_it_can_not_store_as_cmyk() {
     assert!(r["warning"].as_str().is_some_and(|w| w.starts_with("1 image that can't be stored as CMYK")), "{r}");
 }
 
+/// The reply lists the warning about objects left out and the one about images on their own as well
+/// as joined.
+#[test]
+fn convert_to_cmy_lists_each_warning() {
+    let mut s = session();
+    image_node(&mut s);
+    let hidden = rect(&mut s, json!("#000000"));
+    s.execute("layer.setProps", &json!({"ids": [hidden.0], "visible": false})).unwrap();
+    s.execute("select.all", &json!({})).unwrap();
+    let r = s.execute("edit.colors.toCMY", &json!({})).unwrap();
+    let [objects, images] = r["warningDetails"].as_array().unwrap().as_slice() else { panic!("two warnings: {r}") };
+    assert_eq!(objects, "Recolor completed; 1 hidden object was left unchanged");
+    assert!(images.as_str().is_some_and(|w| w.starts_with("1 image that can't be stored as CMYK")), "{r}");
+    assert_eq!(r["warning"], format!("{}. {}", objects.as_str().unwrap(), images.as_str().unwrap()));
+}
+
+/// A color mask that hides pixels of an opaque image keeps hiding them: Convert to CMY leaves the
+/// image as it is and says so, and a pass that gives CMYK colors stores it as an RGB image. With a
+/// mask that hides nothing the image becomes a CMYK image.
+#[test]
+fn a_color_mask_keeps_hiding_pixels_when_colors_become_cmyk() {
+    let white = [255, 255, 255, 255];
+    let masked = |hide: &str| {
+        let mut s = session();
+        let id = image_of(&mut s, [[0, 0, 0, 255], white, [120, 110, 90, 255], white]);
+        let mask = json!({"background": "colors", "colors": hide, "contiguous": false, "tolerance": 0, "softness": 0});
+        s.execute("addon.image.colorMask", &mask).unwrap();
+        (s, id)
+    };
+    let hides = |s: &Session, id: NodeId| {
+        let d = &s.doc().unwrap().doc;
+        let n = d.node(id).unwrap();
+        let NodeKind::Image(im) = &n.kind else { panic!("an image") };
+        d.shown_image(n, im).key != im.key
+    };
+    let (mut s, id) = masked("#ffffff");
+    assert!(hides(&s, id), "the mask hides the white pixels");
+    let before = s.doc().unwrap().doc.clone();
+    let r = s.execute("edit.colors.toCMY", &json!({})).unwrap();
+    assert_eq!(r["changed"], 0, "{r}");
+    assert!(r["warning"].as_str().is_some_and(|w| w.starts_with("1 image that can't be stored as CMYK")), "{r}");
+    assert_eq!(s.doc().unwrap().doc, before);
+
+    let r = s.execute("edit.colors.adjustBalance", &json!({"mode": "cmyk", "c": 30, "convert": true})).unwrap();
+    assert_eq!(r["changed"], 1, "{r}");
+    assert_eq!(inks_of(&s, id), None, "still an RGB image");
+    assert_ne!(pixels(&s, id)[2], [120, 110, 90, 255], "recolored");
+
+    let (mut s, id) = masked("#ffffff");
+    s.execute("edit.colors.toCMYK", &json!({})).unwrap();
+    assert_eq!(inks_of(&s, id), None, "still an RGB image");
+    assert!(hides(&s, id), "the white pixels stay hidden");
+
+    for cmd in ["edit.colors.toCMY", "edit.colors.toCMYK"] {
+        let (mut s, id) = masked("#ff0000");
+        assert!(!hides(&s, id));
+        let r = s.execute(cmd, &json!({})).unwrap();
+        assert!(r.get("warning").is_none(), "{cmd}: {r}");
+        assert!(inks_of(&s, id).is_some(), "{cmd}");
+    }
+}
+
+/// Convert to CMY reaches the fill and stroke of a type path, each under its own switch.
+#[test]
+fn convert_to_cmy_reaches_the_paint_of_a_type_path() {
+    let mut s = session();
+    let area = json!({"x": 20, "y": 20, "size": 12, "area": {"width": 160, "height": 120}, "text": "Map"});
+    let id = id_of(&s.execute("text.create", &area).unwrap());
+    let black = || Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0));
+    s.edit("Type Path", |d, _| {
+        let NodeKind::Text(t) = &mut d.node_mut(id).unwrap().kind else { panic!("type") };
+        t.type_path_paint = Some(Box::new(vectorcraft_doc::Appearance::basic(black(), black(), 1.0)));
+        Ok(())
+    })
+    .unwrap();
+    let paints = |s: &Session| {
+        let NodeKind::Text(t) = &s.doc().unwrap().doc.node(id).unwrap().kind else { panic!("type") };
+        let path = t.type_path_appearance().unwrap();
+        (path.fill_paint().color().unwrap(), path.stroke().unwrap().paint.color().unwrap())
+    };
+    s.execute("edit.colors.toCMY", &json!({"ids": [id.0], "stroke": false})).unwrap();
+    let (fill, stroke) = paints(&s);
+    no_black(fill);
+    assert_eq!(Some(stroke), black().color(), "`stroke: false` leaves the stroke");
+    s.execute("edit.colors.toCMY", &json!({"ids": [id.0]})).unwrap();
+    no_black(paints(&s).1);
+}
+
 /// Invert, Saturate and Adjust Colors in CMYK mode recolor a CMYK image from its inks and keep it
 /// CMYK.
 #[test]
