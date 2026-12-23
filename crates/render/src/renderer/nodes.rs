@@ -1,3 +1,7 @@
+use std::cell::Cell;
+use std::rc::Rc;
+
+use super::members::{Members, many};
 use super::{
     Affine, Arc, BezPath, ClipEntry, ClipPaintEntry, Compose, Composite, Document, FillRule, Frame, GeomEntry, ISOLATION_DIM, Ink, MAX_GUIDE_DASHES,
     Node, NodeId, NodeKind, Rect, RenderContext, RenderOptions, Renderer, Shape, SymbolBoxes, TraceView, blend_mode, brush_fx, effects, fx, group,
@@ -28,7 +32,7 @@ type SharedRuns = Vec<(std::ops::Range<usize>, std::ops::Range<usize>)>;
 /// whether placed documents are crossed ([`vectorcraft_doc::placed_document::Crossed`]), since the
 /// art its effects make from a placed document in it is the crossed box then. Placed documents are
 /// crossed only in a mode. A node's address is aligned to 8 bytes, so no other node has that key.
-fn geom_key(a: &Node) -> usize {
+pub(super) fn geom_key(a: &Node) -> usize {
     let at = std::ptr::from_ref(a) as usize;
     match a.kind {
         NodeKind::Path { .. } | NodeKind::Compound { .. } => at,
@@ -41,7 +45,7 @@ fn geom_key(a: &Node) -> usize {
 /// depends on it, in an object or in the symbol or brush art it draws, so bounds kept in
 /// [`Renderer::geom`] and [`Renderer::wide_layers`] are used only at the resolution they were
 /// measured at. Those of another document stay beside them.
-fn raster_ppi_bits(symbols: &SymbolBoxes) -> u64 {
+pub(super) fn raster_ppi_bits(symbols: &SymbolBoxes) -> u64 {
     symbols.document().raster_ppi().to_bits()
 }
 
@@ -88,15 +92,21 @@ pub(crate) fn with_wide_layer_budget<T>(boxes: usize, run: impl FnOnce() -> T) -
     out
 }
 
-/// Whether `a` keeps its members' cull bounds ([`WideLayerBoxes`]): a layer with
-/// [`WIDE_LAYER_CHILDREN`] members, with no Image Trace source, effects of its own or Pathfinder
-/// effect, outside Outline view.
-fn keeps_member_boxes(a: &Node) -> bool {
+/// Whether `a` is a wide layer: a layer that does not clip, with [`WIDE_LAYER_CHILDREN`] members
+/// and no Image Trace source, effects of its own or Pathfinder effect. Outside Outline view the
+/// renderer keeps its members' cull bounds while they fit its budgets ([`keeps_member_boxes`],
+/// [`Renderer::keep_wide_layer_boxes`]). A wide layer keeps no [`Members`], in any view.
+pub(super) fn wide_layer(a: &Node) -> bool {
     matches!(&a.kind, NodeKind::Layer { children, clip: false, .. } if WIDE_LAYER_CHILDREN.contains(&children.len()))
-        && LayerMode::now().is_none_or(|m| !m.outline)
         && a.extras().trace.is_none()
         && !fx::has_object_fx(a)
         && !effects::has_pathfinder(a)
+}
+
+/// Whether `a` keeps its members' cull bounds ([`WideLayerBoxes`]): a wide layer ([`wide_layer`]),
+/// outside Outline view.
+fn keeps_member_boxes(a: &Node) -> bool {
+    wide_layer(a) && LayerMode::now().is_none_or(|m| !m.outline)
 }
 
 const _: () = assert!(std::mem::align_of::<Node>() >= 8, "geom_key keeps three bits below a node's address");
@@ -139,13 +149,15 @@ impl Renderer {
     /// Cached cull bounds of a node (containers union their cached children), symbol instances
     /// measured by their art box from `symbols`.
     pub(crate) fn bounds_of(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>) -> Option<Rect> {
-        self.bounds_with_patch(symbols, a, None)
+        self.bounds_with_patch(symbols, a, None, None)
     }
 
     /// `a` as it is drawn and measured in Outline view (`outline`): without its own effects, which
     /// Outline view does not draw, so it shows its original paths. Kept with `a` while `a` is drawn
-    /// ([`Renderer::outline_plain`]). `None` when `outline` is false or `a` has no effects of its own.
-    pub(crate) fn plain_in(&mut self, outline: bool, a: &Arc<Node>) -> Option<Arc<Node>> {
+    /// ([`Renderer::outline_plain`]), and with `within` while the large group or layer `a` is
+    /// measured in is drawn, as its bounds are ([`Self::bounds_with_patch`]). `None` when `outline`
+    /// is false or `a` has no effects of its own.
+    pub(crate) fn plain_in(&mut self, outline: bool, a: &Arc<Node>, within: Option<&Rc<Cell<u64>>>) -> Option<Arc<Node>> {
         if !outline || !fx::has_own_effects(a) {
             return None;
         }
@@ -155,10 +167,13 @@ impl Renderer {
             && Arc::ptr_eq(&e.0, a)
         {
             e.2 = stamp;
+            if within.is_some() {
+                e.3 = within.cloned();
+            }
             return Some(e.1.clone());
         }
         let plain = Arc::new(fx::without_own_effects(a)?);
-        self.outline_plain.insert(key, (a.clone(), plain.clone(), stamp));
+        self.outline_plain.insert(key, (a.clone(), plain.clone(), stamp, within.cloned()));
         Some(plain)
     }
 
@@ -191,18 +206,26 @@ impl Renderer {
     }
 
     pub(crate) fn frame_bounds_of(&mut self, f: &Frame, a: &Arc<Node>) -> Option<Rect> {
-        self.bounds_with_patch(f.symbols, a, f.patch.map(|_| f))
+        self.bounds_with_patch(f.symbols, a, f.patch.map(|_| f), None)
     }
 
-    fn bounds_with_patch(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>, patch: Option<&Frame<'_>>) -> Option<Rect> {
+    /// [`Self::bounds_of`], in patch frame `patch`. With `within`, `a` is measured as a member of the
+    /// large group or layer last drawn in that frame ([`Members::drawn`]).
+    pub(super) fn bounds_with_patch(
+        &mut self,
+        symbols: &SymbolBoxes,
+        a: &Arc<Node>,
+        patch: Option<&Frame<'_>>,
+        within: Option<&Rc<Cell<u64>>>,
+    ) -> Option<Rect> {
         if patch.is_some_and(Frame::patch_rejected) {
             return None;
         }
         self.stats.bounds_looked_up += 1;
         // In Outline view an object is measured without its effects, as it is drawn there.
         let outline = LayerMode::now().is_some_and(|m| m.outline);
-        if let Some(plain) = self.plain_in(outline, a) {
-            return self.bounds_with_patch(symbols, &plain, patch);
+        if let Some(plain) = self.plain_in(outline, a, within) {
+            return self.bounds_with_patch(symbols, &plain, patch, within);
         }
         // Undo may restore a layer that still has cached parent geometry. Rebuild its
         // child boxes once if this is the sole large layer and it has not been checked yet.
@@ -220,7 +243,7 @@ impl Renderer {
             && Arc::ptr_eq(&e.node, a)
             && e.raster_ppi == raster_ppi
         {
-            e.stamp = self.stamp;
+            e.mark_used(self.stamp, within);
             return e.bounds;
         }
         // The full renderer can reuse its 3D art. A cold scratch renderer may otherwise
@@ -228,25 +251,34 @@ impl Renderer {
         if patch.is_some_and(|f| needs_three_d_bounds(symbols, a) && f.reject_patch()) {
             return None;
         }
+        let mut members = None;
         let b = match &a.kind {
             NodeKind::Layer { children, clip: false, .. } | NodeKind::Group { children, clip: false } if !fx::has_object_fx(a) => {
                 let mut boxes = collect_flat.then(|| Vec::with_capacity(children.len()));
                 let mut acc: Option<Rect> = None;
                 // An Image Trace object's hidden source image shows in some of its views.
                 let source = a.extras().trace.is_some().then(|| children.first()).flatten();
+                // A large group or layer measures its members into the boxes it keeps for them
+                // ([`Members`]), and leaves none to the loop below.
+                members = many(a).map(|_| Rc::new(Members::new(self.stamp)));
+                let mut rest = children.as_slice();
+                if let Some(members) = members.as_deref() {
+                    acc = self.measure_members(symbols, children, source, members, patch)?;
+                    rest = &[];
+                }
                 // A wide layer measures only the members an edit replaced. Sublayers, and guides
                 // and templates that a view can hide, are measured each time and culled as any
                 // member is.
                 let mut wide = self.wide_layer_boxes(a, raster_ppi);
                 let dropped = self.wide_layers_dropped;
-                for (i, c) in children.iter().enumerate() {
+                for (i, c) in rest.iter().enumerate() {
                     if c.visible || source.is_some_and(|s| Arc::ptr_eq(s, c)) {
                         let known = wide.as_ref().and_then(|(w, _)| w.get(i).copied().flatten());
                         let bounds = match known {
                             Some(bounds) => bounds,
                             None => {
                                 let _mode = enter_layer(c);
-                                let bounds = self.bounds_with_patch(symbols, c, patch);
+                                let bounds = self.bounds_with_patch(symbols, c, patch, None);
                                 if let Some(entry) = wide.as_mut().and_then(|(w, _)| w.get_mut(i))
                                     && !matches!(c.kind, NodeKind::Layer { .. })
                                     && !c.is_ruler_guide()
@@ -319,7 +351,7 @@ impl Renderer {
                 let mut acc: Option<Rect> = None;
                 for c in children.iter().filter(|c| c.visible) {
                     let _mode = enter_layer(c);
-                    acc = craft_geom::union_opt(acc, self.bounds_with_patch(symbols, c, patch));
+                    acc = craft_geom::union_opt(acc, self.bounds_with_patch(symbols, c, patch, None));
                     if patch.is_some_and(Frame::patch_rejected) {
                         return None;
                     }
@@ -360,7 +392,7 @@ impl Renderer {
         if self.brush_library.is_none() && subtree_needs_three_d_bounds(symbols, a) {
             self.brush_library = Some(self.brushes.library_key_now(symbols.document(), self.stamp));
         }
-        self.geom.insert(key, GeomEntry { node: a.clone(), bounds: b, path: None, raster_ppi, stamp: self.stamp });
+        self.geom.insert(key, GeomEntry { node: a.clone(), bounds: b, path: None, raster_ppi, stamp: self.stamp, members, within: within.cloned() });
         b
     }
 
@@ -378,7 +410,8 @@ impl Renderer {
         for c in items.iter().filter(|c| c.visible) {
             let _mode = enter_layer(c);
             // Members use cached bounds; generated pieces stay outside the geometry cache.
-            let b = if members.contains(&Arc::as_ptr(c)) { self.bounds_with_patch(symbols, c, patch) } else { brush_fx::cull_bounds(symbols, c) };
+            let b =
+                if members.contains(&Arc::as_ptr(c)) { self.bounds_with_patch(symbols, c, patch, None) } else { brush_fx::cull_bounds(symbols, c) };
             acc = craft_geom::union_opt(acc, b);
             if patch.is_some_and(Frame::patch_rejected) {
                 return None;
@@ -627,8 +660,8 @@ impl Renderer {
             Some(k) => k.path.clone(),
             None => Arc::new(a.stroke_path()?),
         };
-        let bounds = self.bounds_of(symbols, a);
-        self.geom.insert(key, GeomEntry { node: a.clone(), bounds, path: Some(p.clone()), raster_ppi: raster_ppi_bits(symbols), stamp: self.stamp });
+        self.bounds_of(symbols, a);
+        self.geom.entry(key).and_modify(|e| e.path = Some(p.clone()));
         Some(p)
     }
 
@@ -662,10 +695,8 @@ impl Renderer {
         }
         match bounds {
             Some(b) => {
-                let pad = f.px * 2.0;
                 // Level of detail: leaves smaller than a quarter pixel are invisible.
-                let culled =
-                    !rects_overlap(b.inflate(pad, pad), f.visible) || (!a.is_container() && b.width() < f.px * 0.25 && b.height() < f.px * 0.25);
+                let culled = !f.in_view(b) || (!a.is_container() && b.width() < f.px * 0.25 && b.height() < f.px * 0.25);
                 self.stats.culled += culled as usize;
                 culled
             }
@@ -676,7 +707,7 @@ impl Renderer {
     pub(crate) fn draw_arc(&mut self, ctx: &mut RenderContext, f: &Frame, a: &Arc<Node>) {
         // Outline view draws an object's paths without its effects. An object left out is not copied.
         if !crate::node_checks::left_out(f.opts, f.doc, a)
-            && let Some(plain) = self.plain_in(self.outline_for(f, a), a)
+            && let Some(plain) = self.plain_in(self.outline_for(f, a), a, None)
         {
             return self.draw_arc(ctx, f, &plain);
         }
@@ -734,7 +765,7 @@ impl Renderer {
 
     /// Draw an `Arc` regardless of its visibility and bounds, applying its opacity mask.
     pub(crate) fn draw_forced_arc(&mut self, ctx: &mut RenderContext, f: &Frame, a: &Arc<Node>) {
-        if let Some(plain) = self.plain_in(self.outline_for(f, a), a) {
+        if let Some(plain) = self.plain_in(self.outline_for(f, a), a, None) {
             return self.draw_forced_arc(ctx, f, &plain);
         }
         if !self.draw_masked_arc(ctx, f, a, true) {
@@ -1044,7 +1075,9 @@ impl Renderer {
                         }
                     }
                 } else {
-                    self.draw_children(ctx, f, children, knockout);
+                    let members = self.boxed_members(f, n);
+                    let boxes = members.as_deref().map(Members::boxes).unwrap_or_default();
+                    self.draw_members(ctx, f, children, boxes, knockout);
                 }
             }
             NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } if f.opts.outline => {
@@ -1067,7 +1100,12 @@ impl Renderer {
                 }
                 // A piece of a mesh-warped image: the copy of the image it clips is not crossed.
                 let piece = n.warp_piece_image();
-                for c in children {
+                let members = self.boxed_members(f, n);
+                let boxes = members.as_deref().map(Members::boxes).unwrap_or_default();
+                for (i, c) in children.iter().enumerate() {
+                    if boxes.get(i).is_some_and(|b| !self.looks_at(f, b)) {
+                        continue;
+                    }
                     let outer = self.in_warp_piece;
                     self.in_warp_piece = piece.is_some_and(|image| std::ptr::eq(image, &**c));
                     // A clipping path only bounds what the type draws (a color glyph's clip box),
@@ -1108,11 +1146,13 @@ impl Renderer {
                     let blends = self.blends_through(n);
                     let bounds = if blends { Some(region.0.bounding_box()) } else { None };
                     let comp = Composite { clip: Some((&region.0, region.1)), blends, bounds, ..Default::default() };
+                    let members = self.boxed_members(f, n);
+                    let boxes = members.as_deref().and_then(|m| m.boxes().get(1..)).unwrap_or_default();
                     self.group(ctx, f, comp, &mut |r, c, fr| {
                         if let Some(fill) = &fill {
                             r.draw_clip_part(c, fr, fill, &mut shared);
                         }
-                        r.draw_children(c, fr, rest, knockout)
+                        r.draw_members(c, fr, rest, boxes, knockout)
                     });
                     if let Some(stroke) = &stroke {
                         self.draw_clip_part(ctx, f, stroke, &mut shared);
@@ -1403,7 +1443,7 @@ impl Renderer {
     /// same from frame to frame while the art does. When `a` is a live object,
     /// [`Self::draw_content`] draws its evaluation from the live cache ([`Self::live_root`]).
     pub(crate) fn draw_kept_node(&mut self, ctx: &mut RenderContext, f: &Frame, a: &Arc<Node>) {
-        if let Some(plain) = self.plain_in(self.outline_for(f, a), a) {
+        if let Some(plain) = self.plain_in(self.outline_for(f, a), a, None) {
             return self.draw_kept_node(ctx, f, &plain);
         }
         let live = vectorcraft_doc::live::is_drawn_live(a).then(|| a.clone());
@@ -1510,7 +1550,7 @@ impl Renderer {
         if crate::node_checks::left_out(f.opts, f.doc, c) {
             return;
         }
-        if let Some(plain) = self.plain_in(self.outline_for(f, c), c) {
+        if let Some(plain) = self.plain_in(self.outline_for(f, c), c, None) {
             return self.draw_outline_member(ctx, f, &plain);
         }
         // A layer is measured in the mode its Layer Options draw it in, as in [`Self::skipped`].
@@ -1523,9 +1563,8 @@ impl Renderer {
         }
         match bounds {
             Some(b) => {
-                let pad = f.px * 2.0;
-                if !rects_overlap(b.inflate(pad, pad), f.visible) {
-                    self.stats.culled += c.count();
+                if !f.in_view(b) {
+                    self.stats.culled += 1;
                     return;
                 }
             }
@@ -1539,6 +1578,12 @@ impl Renderer {
 
     /// The children of a group: as the elements of a knockout group when `knockout`.
     pub(super) fn draw_children(&mut self, ctx: &mut RenderContext, f: &Frame, children: &[Arc<Node>], knockout: bool) {
+        self.draw_members(ctx, f, children, &[], knockout);
+    }
+
+    /// [`Self::draw_children`], looking only at those in view by their `boxes` ([`Members`]), except
+    /// in a knockout group and around the isolated container. Without boxes, each is looked at.
+    fn draw_members(&mut self, ctx: &mut RenderContext, f: &Frame, children: &[Arc<Node>], boxes: &[Rect], knockout: bool) {
         if knockout {
             self.draw_knockout(ctx, f, children);
         } else if let Some((_, path)) = self.isolation_path(f) {
@@ -1560,8 +1605,10 @@ impl Renderer {
                 self.dimmed(ctx, f, &mut |r, c, fr| rest.iter().for_each(|n| r.draw_arc(c, fr, n)));
             }
         } else {
-            for c in children.iter().take_while(|_| !f.patch_rejected()) {
-                self.draw_arc(ctx, f, c);
+            for (i, c) in children.iter().enumerate().take_while(|_| !f.patch_rejected()) {
+                if boxes.get(i).is_none_or(|b| self.looks_at(f, b)) {
+                    self.draw_arc(ctx, f, c);
+                }
             }
         }
     }
