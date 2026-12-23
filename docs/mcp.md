@@ -4265,11 +4265,11 @@ naming the key, and leave the document and its undo history as they were: `opaci
 The blend and envelope commands refuse a string, a number or another value that is not true or false with
 `` `smooth` must be true or false ``, naming the key, and leave the document, its undo history and the options new
 blends and envelopes start with as they were: `smooth` in `object.blend.make` and `object.blend.options`;
-`independent`, `symmetric` and `link` in `object.blend.spine.moveAnchor`; `perpendicular` and `keepAngles` in `object.blend.spine.reshapeSegment`; `horizontal`
+`independent`, `symmetric`, `link` and `proportional` in `object.blend.spine.moveAnchor`; `perpendicular` and `keepAngles` in `object.blend.spine.reshapeSegment`; `horizontal`
 in `object.envelope.makeWithWarp`, `resetWithWarp` and `options`, also when an `orientation` is given; `maintainShape`
 in `object.envelope.resetWithMesh`; `antiAlias`, `distortAppearance`, `distortLinearGradients` and
-`distortPatternFills` in `object.envelope.options`; and `editing` in `object.envelope.editContents`. A null is read as
-a key left out.
+`distortPatternFills` in `object.envelope.options`; and `editing` in `object.envelope.editContents`. An explicit null
+is refused too, except in a saved step, where it reads as the key left out; omit the key instead.
 
 `object.envelope.makeWithWarp`, `resetWithWarp` and `options` refuse a `style` that is not a string with
 `` `style` must be a string `` and a name that is no warp style with `` unknown warp style `foo` ``, and an
@@ -4284,7 +4284,7 @@ These commands refuse a string, a number or another value that is not true or fa
 `clockwise` in `shape.spiral`; `closed` in `shape.arc` and `path.create`; `vertical` and `placeholder` in `text.create`
 and `text.createInPath`; `underline`, `strikethrough`, `allCaps`, `proportionalMetrics`, `tateChuYoko`, `standardVerticalRoman` and `noBreak`
 in `text.setRangeStyle` and `text.setFormat`, which also checks `hyphenate`, `hyphenateCapitalized` and
-`romanHangingPunctuation`; `effective` and `story` in `text.getRange`; `story` in `text.setRangeStyle`; `on` in `type.opticalMarginAlignment`, `type.dynamicText`, `type.systemLayout`
+`romanHangingPunctuation`; `effective` and `story` in `text.getRange`; `story` in `text.setRangeStyle`; `independent`, `symmetric` and `proportional` in `text.setPathHandle`; `on` in `type.opticalMarginAlignment`, `type.dynamicText`, `type.systemLayout`
 and `type.fractionalWidths`; `flip` in `type.dynamicTextPreset`; `remove`, `overhang` and `optionsOnly` in `type.ruby`; `expandInstances` in `symbol.delete`; `alt` in
 `symbol.spray` and `symbol.adjust`; `usePressure`, `proportional` and `affectsDensity` in `symbol.adjust`; `spot` and `global` in `swatch.new` and `swatch.edit`; `unlink` in
 `swatch.delete`; `fromArtwork`, `toGlobal` and `includeTints` in `swatch.newGroup`; `global` and `selection` in
@@ -10324,6 +10324,9 @@ profile) when every new color is CMYK, as with `edit.colors.invert`, `edit.color
 `edit.colors.adjustBalance` without `convert`. `edit.colors.toCMYK` stores an opaque RGB image as a CMYK image, and
 leaves a CMYK image unchanged. An RGB image with transparent pixels stays RGB.
 `edit.colors.toRGB`, and any other pass that gives RGB colors, stores a CMYK image as an RGB image.
+A recolored image, and one `edit.colors.toIndexed` converts, declares the resolution its original declares (a
+PNG rounds it to whole pixels per meter), so `file.place` with `replace: true` sizes the new art by that resolution, as
+it does in place of the original.
 `includePatterns: false` leaves patterns out. The Blend commands also grade gradient meshes, which keep their shading.
 The `edit.colors.*` commands, including the Blend commands, and `recolor.apply`, `paint.invert`, `paint.complement`,
 `addon.color.filter` and `addon.color.applyNearestSwatch` record no undo step when they change nothing, for example
@@ -10986,7 +10989,8 @@ applying it, so no text needs to be selected: a document style of that name with
 style is one undo step. With either command, a character style's color linked to a swatch that is not a global or spot
 swatch of the document keeps the color it shows without the link. `library.renameItem {library?, kind, item, name}` renames an item in place, its group keeping it
 (a graphic keeps its id); the name is trimmed and has 1 to 256 characters, another item of its kind with that name is
-an error, renaming an item to its own name writes nothing, and a rename is not a document undo step. A right-click on a
+an error, renaming an item to its own name writes nothing, and a rename is not a document undo step. Rename… in the
+panel's right-click menu runs it on a graphic, gradient, pattern, character style or paragraph style. A right-click on a
 character style in the panel offers Apply Character Style (with type selected), Add to Character Styles, Move to Group,
 Rename… and Delete ([help page](https://helpx.adobe.com/illustrator/desktop/design-with-text/fonts-and-scripts/add-and-use-text-and-character-styles-in-libraries.html)).
 
@@ -10997,13 +11001,15 @@ gradient (else the default one, or the gradient swatch `swatch`) without its pla
 swatch, else `Gradient`; `library.use` paints the selection's fill or stroke with it, fitted to each object.
 `library.add {kind: "fillPattern" | "strokePattern", swatch?}` adds the first selected object's fill or stroke pattern
 (else the default one, or the pattern swatch `swatch`) with the images, symbols, patterns, swatches, styles and brushes
-its art uses, and a thumbnail of one swatch's worth of it; `library.use` adds the pattern and its swatch to the document (the
-same pattern there is reused, and a name the document gives another pattern gets a number) and paints the selection's
-fill or stroke with it, as one undo step, and returns the pattern's name in the document as `pattern`. A global or spot
+its art uses, and a thumbnail of one swatch's worth of it; `library.use` adds the pattern and its swatch to the document under
+the item's name (the same pattern there is reused, whatever name the document gives it; a name the document gives another
+pattern or swatch, or that a pattern or swatch the item's art uses has, gets a number, so an item "Checks" whose tile is
+painted with another pattern "Checks" comes in as "Checks 2") and paints the selection's fill or stroke with it, as one undo step, and returns the pattern's name in the document as `pattern`. A global or spot
 color the pattern's art links to keeps the item's color, as with `swatch.library.add`: when the document gives its name
 another color, it comes in under a numbered name ("Ink 2"), or as the document's numbered copy of the same color, and
 the pattern links to it. A pattern the document holds with its art linked to the document's own color of that name is
-reused. `library.get` lists them as `gradients: [{name, gradient}]` and `patterns: [{name, pattern, thumbnail}]`.
+reused only under the item's name, the pattern's name in the item, or a numbered copy of one. `library.get` lists them as
+`gradients: [{name, gradient}]` and `patterns: [{name, pattern, thumbnail}]`.
 
 Items can be put in user-named groups, which the panel shows as collapsible sections after the ungrouped items (its
 search field filters every item by name; `library.get` lists them all to filter). `library.createGroup {library?,
@@ -12786,7 +12792,8 @@ arc, or on a path the fallbacks above apply to, makes the shape a plain path, an
 length, and the anchor keeps its kind. At an open end, where no segment leaves the anchor on the other side,
 `symmetric` has no effect and the handle moves as it would without it. Both `symmetric` and `independent` default to false, and a call with both true is
 refused with `` `independent` and `symmetric` cannot both be true ``; the document does not change and no undo step
-is recorded. Direct Selection sends `symmetric` while Cmd/Ctrl is held during a handle drag, unless that Cmd/Ctrl
+is recorded. Direct Selection sends `symmetric` (or `proportional`, below, with the `cmdDragScalesHandles` preference
+on) while Cmd/Ctrl is held during a handle drag, unless that Cmd/Ctrl
 press lent Direct Selection for the gesture while another tool, such as the Pen, was chosen and has not been let go
 since (#7842). A call that puts both handles where they already are records no undo step. `symmetric: true` with `link: true` is refused
 ("`link` and `symmetric` cannot both be true"), and so is `symmetric: true` with `link: true` in `object.blend.spine.moveAnchor`.
@@ -12798,6 +12805,18 @@ request that leaves the anchor as it is records no undo step, and `link: true` w
 ("`link` and `independent` cannot both be true"), as is an x or y of 1e9 pt or more in size with `link: true`
 ("x and y must be finite"). `object.blend.spine.moveAnchor` takes `link` with `handle` in the
 same way for a blend's spine point; without `handle` it is refused. These rules are VectorCraft's own.
+`path.setHandle` with `proportional: true` scales both of the anchor's handles by one factor, each along its own line
+(#13281): the factor that takes the chosen handle to the point of its line nearest (x, y). If left out, `which` is the
+outgoing handle. Handles 40 and 60 pt long, the first one moved to 50, become 50 and 75.
+The anchor stays where it is (or where `at` puts it) and keeps its kind; on
+a corner anchor each handle keeps its own direction. An (x, y) past the anchor retracts both handles, a retracted other
+handle stays retracted, and at an open end both handles scale too. A chosen handle with no length is refused
+("`proportional` scales a handle that has a length"), as is `proportional: true` with `independent`, `symmetric` or
+`link` true ("`independent` and `proportional` cannot both be true", naming the param), or with an invalid `which`
+("`which` must be one of in, out"), or with an x or y of 1e9 pt or more in size ("x and y must be finite"). A request that leaves both
+handles as they are records no undo step. `text.setPathHandle` takes `proportional` in the same way for type on a path,
+measured on the page, and `object.blend.spine.moveAnchor` with `handle` for a blend's spine point; without `handle` it
+is refused. These rules are VectorCraft's own.
 `path.moveHandles {handles: [{id, subpath?, anchor, which}], dx, dy, independent?}` moves several direction handles,
 on one path or several, by the same offset as one undo step. An anchor with one handle listed places it as
 `path.setHandle` does, so a smooth anchor turns its other handle in line at its own length; an anchor with both handles
@@ -12992,7 +13011,7 @@ pixels divided by the zoom, kept within the ranges. The `radius` and `tolerance`
 
 These commands refuse a string, a number or another value that is not true or false with
 `` `closed` must be true or false ``, naming the key; the document does not change and no undo step is recorded:
-`independent` in `path.close` and `path.setHandle`; `symmetric` and `link` in `path.setHandle`; `patterns` in `path.moveAnchors`; `closed`, `keepSelected`,
+`independent` in `path.close` and `path.setHandle`; `symmetric`, `link` and `proportional` in `path.setHandle`; `patterns` in `path.moveAnchors`; `closed`, `keepSelected`,
 `fill` and `dot` in `path.freehand` (and in `brush.freehand`); `closed` and the `corner` of a point in `path.curvature`; `corner`
 in `path.curvatureEdit`; `perpendicular` and `keepAngles` in `path.reshapeSegment`; and `keepSelected`, `mergeOnlySelection` and
 `merge` in `path.blob`. An explicit null is refused; omit the key to keep its default.
@@ -15115,6 +15134,13 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   handles growing without bound. A straight segment
   bends as with the preference off, and Shift (`perpendicular`) wins over the preference. The value used joins the
   command's journal entry; a saved step without `keepAngles` bends as with the preference off.
+- `cmdDragScalesHandles` (Selection & Anchor Display › Cmd/Ctrl-Drag Scales Both Handles in Proportion, off by default):
+  what a Direct Selection drag of a direction handle does while Cmd/Ctrl is held. Off, it mirrors the opposite handle
+  (`symmetric`). On, it scales both handles of the anchor by one factor (`proportional`) on a path, type on a path or a
+  selected blend's spine; the handles keep their directions, so the drag does not snap and Shift has no effect. Letting
+  Cmd/Ctrl go returns to an ordinary handle drag, and Alt still moves one handle alone. With several handles picked,
+  Cmd/Ctrl held before the press on one of them scales or mirrors that handle's pair; pressed later, during a drag that
+  moves the picked handles, it changes nothing.
 - `deleteKeepsPathsJoined` (General › Delete Removes Anchor Points and Keeps Paths Joined, off by default): the
   default of the `keepJoined` param of `edit.clear` (Delete, Backspace, Edit › Clear, and the Layers panel's Delete
   button while no row is highlighted). On, Delete removes the direct-selected anchors of a path as `path.removeAnchors` does, refitting the curve
@@ -16351,8 +16377,10 @@ which opens `ui.relinkDialog` for one image, linked or embedded, or one placed d
 `convertToSmooth`, `group`, `makeClippingMask`, `unite`, `expand`, `editClippingPath`, `releaseClippingMask`,
 `ungroup`, `isolate`, `editPath`, `releaseCompoundPath`, `createOutlines`, `convertToPointType`, `convertToAreaType`,
 `typeOnPathOptions`, `centerOnTop`, `centerOnBottom`, `dynamicText`, `offsetPath`, `simplify`, `smooth`, `duplicate`,
-`drawPencil`, `placeImage`, `fidelity` and `smoothToolOptions` (the Smooth tool's), and `resizeArtboard`,
-`duplicateArtboards`, `rearrangeArtboards` and `exportArtboards` (the Artboard tool's); the chips are `fill`, `stroke`,
+`drawPencil`, `placeImage`, `fidelity` and `smoothToolOptions` (the Smooth tool's), `constrain` and `transformMode` (the
+Free Transform tool's), `dimensionType` and `dimensionToolOptions` (the Dimension tool's), `objectsOnPathToolOptions`,
+`detachFromPath` and `expandObjectsOnPath` (the Objects on Path tool's), and `resizeArtboard`, `duplicateArtboards`,
+`rearrangeArtboards` and `exportArtboards` (the Artboard tool's); the chips are `fill`, `stroke`,
 `recolor` (Recolor Artwork), `lock` and `shapeProperties` (a basic shape's Shape Properties, in Lock's place). The bar's
 More Options menu has Bar Actions, which lists the actions and chips the bar offers for the current selection or tool,
 each checked while it is on and named without a final colon or ellipsis, and runs the command for the one clicked. An
@@ -19926,10 +19954,11 @@ undo step. Object › Transform › Scale, the Scale tool and the Transform pane
 `text.reshapePath {id, anchors: [[subpath, anchor]…], dx, dy}` does the same for the path of type on a path
 (Direct Selection dragging one of its anchors): the start and end brackets keep their fractions of the path and the
 text reflows along it.
-`text.setPathHandle {id, subpath?, anchor, which: "in"|"out", x, y, independent?, symmetric?}` moves a direction handle
+`text.setPathHandle {id, subpath?, anchor, which: "in"|"out", x, y, independent?, symmetric?, proportional?}` moves a direction handle
 of one of its anchors, as `path.setHandle` moves a path's (Direct Selection dragging a handle of the path, #3565), in
 one undo step. With `symmetric: true` the other handle goes opposite the moved one at the same length, measured on
-the page, as in `path.setHandle`; `symmetric` and `independent` cannot both be true. A call of `text.reshapeArea`,
+the page, as in `path.setHandle`; `symmetric` and `independent` cannot both be true. With `proportional: true` both
+handles scale by one factor along their own lines, as in `path.setHandle`; it cannot go with either of the two. A call of `text.reshapeArea`,
 `text.reshapePath` or `text.setPathHandle` that changes nothing (`dx` and `dy` both 0, or handles left where they
 already are) adds no undo step and keeps redo.
 
@@ -23379,9 +23408,12 @@ and those on its own appearance) don't bend, with Distort Appearance or without:
 outlines at their own weight, as `.ai` files draw type in an envelope, so a squeezed or stretched envelope keeps them
 as wide as they are, also in an envelope inside an envelope (#6644). Their geometry effects and an opacity mask on
 the type still bend, and Expand gives the bent outlines with the strokes on them, which Object › Expand or Outline
-Stroke outlines later. Type that is a clipping path clips to its bent letters and keeps its paint: its characters'
-fills paint behind the clipped art, their strokes over it, and its painted frame or path behind the letters, outside
-the clip. Expand gives type with a stroke or a painted frame there as a group of the clip group and that art.
+Stroke outlines later. Type that is a clipping path clips to its bent letters. Visible type that is not inside
+another clipping path also keeps its paint there: its characters' fills paint behind the clipped art, their strokes
+over it, and its painted frame or path behind the letters, outside the clip. Expand gives such type with a stroke or a
+painted frame as a group of the clip group and that art. Hidden clipping type, and type whose clip group is in another
+clipping path inside the envelope, supplies only a clipping region: it paints none of that, and Expand adds no
+separate art for its fills, strokes or frame.
 Before #6644, VectorCraft bent type's strokes too, so envelopes of stroked type made earlier
 now draw their strokes at their own weight. A transformed envelope keeps its warp in its own
 frame (`kind.frame` in `document.inspect`; rotating a warp envelope turns the warp with it), and move and scale keep
@@ -23642,9 +23674,15 @@ A blend's spine is the straight lines between its key centres until it is edited
 (`spine.anchors`, `keyAnchors`: the point each key sits on). `object.blend.spine.addAnchor {x, y}` adds a point where
 the spine passes nearest, `object.blend.spine.moveAnchor {anchor, x, y}` moves a point (a key on it moves along; with
 `handle: "in" | "out"` it places that handle, and with `symmetric: true` also the other handle opposite it at the
-same length, as `path.setHandle` does; `symmetric` needs `handle` and cannot go with `independent`), `object.blend.spine.convertAnchor {anchor, to: "smooth" | "corner", x?, y?}` converts a point's handles (a Smooth drag with `x, y` creates opposite handles; Corner retracts both), `object.blend.spine.reshapeSegment {segment, t, dx, dy, perpendicular?, keepAngles?}` bends a segment
+same length, as `path.setHandle` does; `symmetric` needs `handle` and cannot go with `independent`; with
+`proportional: true` and `handle` both handles scale by one factor along their own lines, as in `path.setHandle`), `object.blend.spine.convertAnchor {anchor, to: "smooth" | "corner", x?, y?}` converts a point's handles (a Smooth drag with `x, y` creates opposite handles; Corner retracts both), `object.blend.spine.reshapeSegment {segment, t, dx, dy, perpendicular?, keepAngles?}` bends a segment
 so its point at `t` moves by (dx, dy), turning a straight spine into a curve (`perpendicular` and `keepAngles` work as in `path.reshapeSegment`), and `object.blend.spine.removeAnchor
-{anchor}` deletes a point no key sits on; the first edit turns the spine into a path. Moving a key moves its end of the spine.
+{anchor}` deletes a point no key sits on; the first edit turns the spine into a path. The first edit of a spine from
+Replace Spine also gives each key a point on it. A point put inside a curved segment shortens the handles at the
+segment's ends and keeps the curve: with `proportional` the factor comes from the handle as displayed and applies to
+the shortened handles, and with `proportional` or `link` a handle already where it is displayed records no undo step.
+That edit opens a closed spine at its first point; when it is `moveAnchor` with `handle` on that point, it shapes both
+segments that meet there. Moving a key moves its end of the spine.
 When a command adds, removes or restacks keys of a blend with an edited or replaced spine, the other keys keep their
 points on the spine. A removed key leaves its point there. A key added above or below all the others goes on from the
 end of an open spine with a straight segment. When the spine runs on past the last key there, the added key gets a

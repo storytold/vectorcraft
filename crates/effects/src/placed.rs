@@ -181,9 +181,12 @@ fn masks_as_art(
         let available = nodes.left();
         let refusals = vectorcraft_doc::live::generation_refusals();
         let mut art = Node::group(NodeId(0), vec![mask.drawn_art()]);
-        crate::group::members_as_drawn(Some(doc), &mut art);
-        members_as_art(doc, &mut art, outline, nodes, &[], (0, IN_MASK));
-        masks_as_art(doc, &mut art, outline, nodes, &mut MaskOwner::any(), (depth + 1, IN_MASK));
+        // The mask is painted art, also that of an object in a clipping path an export bakes.
+        crate::bake::with_clipping_path(false, || {
+            crate::group::members_as_drawn(Some(doc), &mut art);
+            members_as_art(doc, &mut art, outline, nodes, &[], (0, IN_MASK));
+            masks_as_art(doc, &mut art, outline, nodes, &mut MaskOwner::any(), (depth + 1, IN_MASK));
+        });
         if let Some(mut art) = art.children_mut().and_then(Vec::pop) {
             if let Some(left) = owner.left.as_deref_mut() {
                 // `nodes` does not count the objects that geometry effects make, such as copies.
