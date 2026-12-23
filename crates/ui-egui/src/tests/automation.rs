@@ -1025,6 +1025,8 @@ fn ui_inspect_leaves_out_paths_outside_the_read_root() {
     app.ui.engine_prefs = json!({
         "fontsFolder": inside, "templatesFolder": outside, "recoveryFolder": outside, "scratchPrimary": "Startup",
         "scratchSecondary": "../private", "pluginsFolder": "",
+        // The record of who chose a folder, which the no-path check at the end covers.
+        "fontsFolderConfined": {"folder": outside, "real": outside},
     });
     crate::prefs_dialog::open(&mut app, None);
     // The person types the folders: their request is not confined.
