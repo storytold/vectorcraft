@@ -2682,6 +2682,93 @@ fn what_cant_be_placed_linked_is_an_error() {
     }
 }
 
+/// A document at `path` with type whose ruby is too much to lay out, in the art of its symbol (or,
+/// for `pattern`, its pattern) `Label`. It shows that art, except for `unused`; for `hidden` the
+/// type in the art is hidden.
+fn ruby_source(path: &str, holder: &str) {
+    use std::sync::Arc;
+    use vectorcraft_doc::{CharStyle, PatternDef, RubySpan, Symbol, TextObject, pattern::pattern_paint};
+
+    // More pieces of readings over four lines than a layout sets.
+    let mut text = TextObject::point(craft_geom::Point::new(10.0, 12.0), "A\nB\nC\nD", CharStyle::default());
+    text.ruby = vec![RubySpan::new(0, 7, "abcd"); 18];
+    assert!(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &text).ruby_omitted);
+
+    let mut d = Document::new(100.0, 60.0);
+    d.title = format!("placed ruby {holder}");
+    let mut label = Node::new(vectorcraft_doc::NodeId(900), NodeKind::Text(Box::new(text)));
+    label.visible = holder != "hidden";
+    let back = Node::path(vectorcraft_doc::NodeId(901), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 60.0)), look(BLUE));
+    let art = Arc::new(Node::group(vectorcraft_doc::NodeId(902), vec![Arc::new(back), Arc::new(label)]));
+    let id = d.alloc_id();
+    let shown = match holder {
+        "symbol" | "hidden" => Node::new(id, NodeKind::SymbolInstance { symbol: "Label".into(), xf: craft_geom::Affine::IDENTITY }),
+        _ => {
+            let paint = if holder == "pattern" { pattern_paint("Label") } else { Paint::solid(Color::WHITE) };
+            Node::path(id, shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 60.0)), Appearance::basic(paint, Paint::None, 0.0))
+        }
+    };
+    if holder == "pattern" {
+        d.patterns.push(PatternDef::new("Label", vec![art]));
+    } else {
+        d.symbols.push(Symbol { dynamic: false, name: "Label".into(), art });
+    }
+    d.insert(Some(d.layers[0].id), 0, shown).unwrap();
+    write(path, &vectorcraft_format::save_file(&d));
+}
+
+/// Object `id` gets an effect that the exports draw as an image.
+fn radial_blur(s: &mut Session, id: NodeId) {
+    let blur = json!({"ids": [id.0], "item": null, "effect": "blur.radial", "params": {"amount": 4, "quality": "draft"}});
+    s.execute("effect.apply", &blur).unwrap();
+    let svg = s.execute("document.serialize", &json!({"format": "svg"})).unwrap();
+    assert!(svg["text"].as_str().unwrap().contains("<image"));
+}
+
+/// SVG, PDF and EPS exports of `s` say `reported` times that ruby was left out.
+fn assert_ruby_reported(s: &mut Session, reported: usize, case: &str) {
+    for format in ["svg", "pdf", "eps"] {
+        let v = s.execute("document.export", &json!({"format": format})).unwrap();
+        let ruby = v["warnings"].as_array().unwrap().iter().filter(|w| w.as_str().unwrap().contains("Ruby readings were omitted")).count();
+        assert_eq!(ruby, reported, "{case}, {format}: {}", v["warnings"]);
+    }
+}
+
+/// Ruby that is too much to lay out, in a symbol or a pattern of a placed file, is reported once by
+/// the exports that draw it, also when an effect turns the placed document into an image. Hidden
+/// type and a symbol that the file doesn't show are not reported.
+#[test]
+fn exports_report_ruby_left_out_in_a_placed_documents_symbols_and_patterns() {
+    let dir = Folder::new("placed-symbol-ruby");
+    for (holder, reported) in [("symbol", 1), ("pattern", 1), ("hidden", 0), ("unused", 0)] {
+        let src = dir.file(&format!("{holder}.vectorcraft"));
+        ruby_source(&src, holder);
+        let mut s = session();
+        let id = place(&mut s, &src);
+        assert_ruby_reported(&mut s, reported, holder);
+        radial_blur(&mut s, id);
+        assert_ruby_reported(&mut s, reported, &format!("{holder} as an image"));
+    }
+}
+
+/// A placed file that only a scatter brush holds counts too, beside another one on the layers.
+#[test]
+fn exports_report_ruby_left_out_in_a_placed_document_in_a_brush() {
+    let dir = Folder::new("placed-brush-ruby");
+    let (label, plain) = (dir.file("label.vectorcraft"), dir.file("plain.vectorcraft"));
+    ruby_source(&label, "symbol");
+    source(&plain, 40.0, 40.0, RED, 0);
+    let mut s = session();
+    let id = place(&mut s, &label);
+    s.execute("brush.new", &json!({"type": "scatter", "name": "Labels", "ids": [id.0]})).unwrap();
+    s.execute("edit.clear", &json!({"ids": [id.0]})).unwrap();
+    let line = s.execute("shape.line", &json!({"x1": 100, "y1": 150, "x2": 300, "y2": 150})).unwrap()["id"].as_u64().unwrap();
+    s.execute("brush.apply", &json!({"name": "Labels", "ids": [line]})).unwrap();
+    radial_blur(&mut s, NodeId(line));
+    place(&mut s, &plain);
+    assert_ruby_reported(&mut s, 1, "brush");
+}
+
 #[test]
 fn a_placed_documents_resources_stay_its_own() {
     let dir = Folder::new("placed-symbols");

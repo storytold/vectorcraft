@@ -627,9 +627,18 @@ pub(super) fn export_text_warnings(d: &Document, layers: &[Arc<Node>], areas: &[
 }
 
 /// The output-area text warning walk, with `None` meaning the entire document and `Some([])`
-/// meaning a selected output with no regions.
+/// meaning a selected output with no regions. The type in the symbols and patterns that the art of
+/// placed documents draws counts for the omitted Ruby readings.
 pub(super) fn export_text_warnings_in(d: &Document, layers: &[Arc<Node>], areas: Option<&[Rect]>) -> Vec<String> {
-    let mut walk = Printed::new(d);
+    let _reads = d.nest_placed_reads();
+    // Without this, only the documents placed outside the art of the stored brushes are mounted.
+    let scoped = d.unknown.contains_key(vectorcraft_brush::DOC_KEY).then(|| {
+        let mut scoped = d.clone();
+        vectorcraft_brush::scope_placed_brushes(&mut scoped);
+        scoped
+    });
+    let mounted = scoped.as_ref().unwrap_or(d).with_placed_art();
+    let mut walk = Printed::new(&mounted);
     walk.check_ruby = true;
     let areas = areas.map(PrintAreas::Sheet);
     for layer in layers {
