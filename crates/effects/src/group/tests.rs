@@ -3576,17 +3576,25 @@ fn a_long_open_contour_in_a_nested_clip_group_is_cut() {
     assert!(b.x0.abs() < 0.01 && (b.x1 - 10.0).abs() < 0.01, "{b:?}");
 }
 
-/// An open evenodd contour that goes twice around a square fills nothing, and neither does the part of
-/// it that a nested clip group shows. A square beside it in the same path keeps its area.
+/// An open contour that fills nothing, as it goes twice around a square under the evenodd rule or goes
+/// back along itself, still fills nothing in the parts of it that a nested clip group shows. A square
+/// beside it in the same path keeps its area.
 #[test]
-fn an_evenodd_contour_drawn_twice_fills_nothing_in_a_nested_clip_group() {
-    let turn = [(-5.0, 2.0), (4.0, 2.0), (4.0, 8.0), (-5.0, 8.0)].map(|(x, y)| Point::new(x, y));
-    let twice = SubPath::polyline(&[turn, turn].concat(), false);
+fn a_contour_that_fills_nothing_fills_nothing_in_a_nested_clip_group() {
+    let open = |points: &[(f64, f64)]| SubPath { closed: false, ..contour(points) };
+    let twice = open(&[(-5.0, 2.0), (4.0, 2.0), (4.0, 8.0), (-5.0, 8.0)].repeat(2));
+    let from_inside = open(&[(4.0, 2.0), (4.0, 8.0), (-5.0, 8.0), (-5.0, 2.0)].repeat(2));
+    let back = open(&[(2.0, 2.0), (8.0, 2.0), (8.0, 15.0), (8.0, 2.0)]);
     let beside = contour(&[(6.0, 2.0), (9.0, 2.0), (9.0, 8.0), (6.0, 8.0)]);
-    for (subpaths, want) in [(vec![twice.clone()], 0.0), (vec![twice, beside], 18.0)] {
+    for (subpaths, fill_rule, want) in [
+        (vec![twice.clone()], FillRule::EvenOdd, 0.0),
+        (vec![twice, beside], FillRule::EvenOdd, 18.0),
+        (vec![from_inside], FillRule::EvenOdd, 0.0),
+        (vec![back], FillRule::NonZero, 0.0),
+    ] {
         let mut member = Node::path(NodeId(5), PathData::new(subpaths), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
         if let NodeKind::Path { rule, .. } = &mut member.kind {
-            *rule = FillRule::EvenOdd;
+            *rule = fill_rule;
         }
         let shown = operands(&clip_group(11, bare_sq(4, 0.0), vec![Arc::new(member)]), None);
         assert_eq!(shown.len(), 1, "{shown:?}");
@@ -3596,6 +3604,23 @@ fn an_evenodd_contour_drawn_twice_fills_nothing_in_a_nested_clip_group() {
         let got = po::area(&path, rule).abs();
         assert!((got - want).abs() < 0.01, "{got}, not {want}: {path:?}");
     }
+}
+
+/// The segment that closes an open member is cut to the clip of a nested clip group too, where the
+/// handles at the member's ends bend it out of the bounds of the contour.
+#[test]
+fn the_closing_segment_of_an_open_member_is_cut_to_a_nested_clip() {
+    // The closing segment reaches x = -15. The clip shows only -5 to 5 at the height of the member.
+    let mut member = SubPath::polyline(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)].map(|(x, y)| Point::new(x, y)), false);
+    member.anchors[0].h_in = Point::new(-20.0, 0.0);
+    member.anchors[3].h_out = Point::new(-20.0, 10.0);
+    let member = Node::path(NodeId(5), PathData::single(member), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    let outline = contour(&[(5.0, -20.0), (5.0, 30.0), (-30.0, 30.0), (-30.0, 12.0), (-5.0, 12.0), (-5.0, -2.0), (-30.0, -2.0), (-30.0, -20.0)]);
+    let clip = Node::path(NodeId(4), PathData::single(outline), Appearance::basic(Paint::None, Paint::None, 0.0));
+    let shown = operands(&clip_group(11, Arc::new(clip), vec![Arc::new(member)]), None);
+    assert_eq!(shown.len(), 1, "{shown:?}");
+    let b = shown[0].geometric_bounds().unwrap();
+    assert!((b.x0 + 5.0).abs() < 0.01 && (b.x1 - 5.0).abs() < 0.01, "{b:?}");
 }
 
 /// The frame of an area type that is a clipping path takes part only when it has a fill, as a stroke

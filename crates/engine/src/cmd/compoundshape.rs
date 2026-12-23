@@ -257,7 +257,8 @@ fn frontmost(d: &Document, n: &Node, hook: effects::OutlineHook, clips: &[&Arc<N
     if lv.len() > shapes(None).len() { lv.pop() } else { None }
 }
 
-/// [`top_style`] of `n` inside clip groups with the clipping paths `clips`, outermost first.
+/// [`top_style`] of `n` inside clip groups with the clipping paths `clips`, outermost first. The
+/// hidden members of a group give none.
 fn top_style_in(d: &Document, n: &Node, hook: effects::OutlineHook, clips: &[&Arc<Node>]) -> Option<Style> {
     if !clips.is_empty() && frontmost(d, n, hook, clips).is_none() {
         return None;
@@ -311,7 +312,8 @@ fn top_style_in(d: &Document, n: &Node, hook: effects::OutlineHook, clips: &[&Ar
                 path.set_clipping_path(false);
                 top_style_in(d, &path, hook, clips)
             };
-            members.iter().take(shown).rev().find_map(|c| top_style_in(d, c, hook, &inside)).or_else(filled).map(|s| s.within(n))
+            let style = members.iter().take(shown).rev().filter(|c| c.visible).find_map(|c| top_style_in(d, c, hook, &inside));
+            style.or_else(filled).map(|s| s.within(n))
         }
         NodeKind::SymbolInstance { .. } => frontmost(d, n, hook, clips).as_ref().map(style_of),
         _ => {

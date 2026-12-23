@@ -607,13 +607,19 @@ fn a_clip_group_gives_the_paint_its_clip_shows() {
 
 /// A layer in a member gives the paint of the shapes that it takes part as. A clipping layer with a Trap
 /// effect takes part whole, its filled clipping path included, and a layer whose first object is a
-/// ruler guide does not clip.
+/// ruler guide does not clip. A hidden object inside a member gives no paint.
 #[test]
 fn a_layer_that_does_not_clip_its_members_gives_the_paint_of_the_frontmost_one() {
     let (green, blue) = (Color::rgb(0.0, 1.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
     let yellow = Color::rgb(1.0, 1.0, 0.0);
-    let cases = [("Trap on two squares", true, 3, blue), ("Trap on the clipping path", true, 1, yellow), ("a ruler guide", false, 2, green)];
-    for (what, trap, count, want) in cases {
+    // (the layer, it has a Trap effect, the number of its members, the blue square is hidden, the paint)
+    let cases = [
+        ("Trap on two squares", true, 3, false, blue),
+        ("Trap on two squares, the front one hidden", true, 3, true, green),
+        ("Trap on the clipping path", true, 1, false, yellow),
+        ("a ruler guide", false, 2, false, green),
+    ];
+    for (what, trap, count, hide, want) in cases {
         let mut s = Session::new();
         run(&mut s, "file.new", json!({"width": 400, "height": 300}));
         let bar = square(&mut s, 0.0, "#ff0000");
@@ -623,6 +629,7 @@ fn a_layer_that_does_not_clip_its_members_gives_the_paint_of_the_frontmost_one()
         let group = NodeId(run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap());
         {
             let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            d.node_mut(ids[2]).unwrap().visible = !hide;
             let (layer, guide) = (d.alloc_id(), d.alloc_id());
             let mut layer = Node::layer(layer, "Clipped", vectorcraft_doc::LayerColor::Preset(1));
             let members = d.node_mut(group).unwrap().children_mut().unwrap();

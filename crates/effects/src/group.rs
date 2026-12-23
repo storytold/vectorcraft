@@ -169,8 +169,10 @@ pub type OutlineHook<'a> = &'a dyn Fn(&Node) -> Option<Node>;
 /// of a group or layer take part only inside a nested Pathfinder effect. The members of a clip group
 /// or clipping layer inside `n`, or of `n` itself, are cut to what its clipping path shows. Past
 /// [`SYMBOL_ART_MAX_NODES`](crate::SYMBOL_ART_MAX_NODES) objects of symbol art, further
-/// instances add nothing and further clipped members stay whole. The swatches and patterns that
-/// live-effect plug-ins painting their pieces name are looked up in `doc` ([`shape_art`]).
+/// instances add nothing and further clipped members stay whole, as do the members that a clipping path
+/// of more than [`PATHFINDER_MAX_SEGMENTS`] segments clips and all clipped members after them. The
+/// swatches and patterns that live-effect plug-ins painting their pieces name are looked up in `doc`
+/// ([`shape_art`]).
 pub fn member_leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>) -> Vec<Node> {
     let mut out = vec![];
     leaves(doc, n, hook, &SymbolNodes::default(), None, &mut out);
@@ -457,16 +459,20 @@ fn cut_to_clip(doc: Option<&Document>, l: &mut Node, region: &ClipRegion, nodes:
     }
     let Some((path, rule)) = geometry(l) else { return };
     let Some(bounds) = path.bounds().filter(|_| region.finite && is_finite(&path)) else { return };
-    let within = region.bounds.filter(|b| b.overlaps(bounds));
-    if region.upright && within.is_some_and(|b| b.contains_rect(bounds)) {
+    // The bounds of `l` as an operation takes it, which closes an open contour: handles at its ends can
+    // bend the closing segment out of `bounds`.
+    let closed = path.subpaths.iter().map(|sp| SubPath { closed: true, ..sp.clone() }).collect();
+    let reach = PathData::new(closed).bounds().unwrap_or(bounds);
+    let within = region.bounds.filter(|b| b.overlaps(reach));
+    if region.upright && within.is_some_and(|b| b.contains_rect(reach)) {
         return;
     }
     if within.is_some() && !nodes.charge_count(region.pass() as u64) {
         return;
     }
     // Where no segment of the region's outline is within its bounds, `l` is inside or outside as a whole.
-    let near = if within.is_some() { region.segments.iter().filter(|b| b.overlaps(bounds)).count() } else { 0 };
-    if within.is_some() && near == 0 && craft_geom::hit::fill_contains(&region.outline, region.rule, bounds.center()) {
+    let near = if within.is_some() { region.segments.iter().filter(|b| b.overlaps(reach)).count() } else { 0 };
+    if within.is_some() && near == 0 && craft_geom::hit::fill_contains(&region.outline, region.rule, reach.center()) {
         return;
     }
     let mut shown = vec![];
@@ -488,7 +494,7 @@ fn cut_to_clip(doc: Option<&Document>, l: &mut Node, region: &ClipRegion, nodes:
         let (drawn, areas): (Vec<SubPath>, Vec<SubPath>) = path.subpaths.into_iter().partition(|sp| (lines && !sp.closed) || flat(sp));
         if !areas.is_empty() {
             // The operation goes over every segment of both paths, however far from each other they are.
-            let around = region.around(bounds);
+            let around = region.around(reach);
             let segments: usize = around.subpaths.iter().map(SubPath::segment_count).sum();
             if !nodes.charge_count(segments as u64) {
                 return;
@@ -507,7 +513,9 @@ fn cut_to_clip(doc: Option<&Document>, l: &mut Node, region: &ClipRegion, nodes:
             }
             match line_inside(&sp, region, nodes, &mut work) {
                 Some(parts) if closed => shown.extend(closed_lines(parts)),
-                Some(parts) => shown.extend(parts),
+                Some(parts) if lines => shown.extend(parts),
+                // The operation fills an open part, which can enclose an area that the whole contour does not.
+                Some(parts) => shown.extend(parts.into_iter().map(|part| if flat(&part) { part } else { there_and_back(part) })),
                 None => return nodes.spend(),
             }
         }
@@ -517,7 +525,7 @@ fn cut_to_clip(doc: Option<&Document>, l: &mut Node, region: &ClipRegion, nodes:
     if paint.is_some() && !shown.bounds().is_some_and(kept) {
         l.pin_gradients();
     }
-    // Under its own rule, a line that goes over itself still encloses nothing. The areas do not overlap.
+    // Under another rule, a contour that goes over itself could fill an area. The areas do not overlap.
     l.kind = NodeKind::Path { path: shown, rule, live: None, clipping: false, guide: false };
 }
 
@@ -588,25 +596,37 @@ fn closed_lines(parts: Vec<SubPath>) -> Vec<SubPath> {
         parts.iter().enumerate().map(|(i, part)| last - i < i && parts.get(last - i).is_some_and(|other| goes_back(part, other))).collect();
     let close = |mut part: SubPath| {
         let (Some(&first), Some(&end)) = (part.anchors.first(), part.anchors.last()) else { return part };
-        if part.anchors.len() > 2 && meet(first.p, end.p) {
-            part.anchors.pop();
-            if let Some(first) = part.anchors.first_mut() {
-                first.h_in = end.h_in;
-            }
-        } else {
-            let back: Vec<_> = part.anchors.iter().skip(1).rev().skip(1).map(|a| a.reversed()).collect();
-            if let Some(end) = part.anchors.last_mut() {
-                end.h_out = end.h_in;
-            }
-            if let Some(first) = part.anchors.first_mut() {
-                first.h_in = first.h_out;
-            }
-            part.anchors.extend(back);
+        if part.anchors.len() <= 2 || !meet(first.p, end.p) {
+            part = there_and_back(part);
+        }
+        // The two ends become one anchor.
+        if let Some(end) = part.anchors.pop()
+            && let Some(first) = part.anchors.first_mut()
+        {
+            first.h_in = end.h_in;
         }
         part.closed = true;
         part
     };
     parts.into_iter().zip(twice).filter(|(_, twice)| !twice).map(|(part, _)| close(part)).collect()
+}
+
+/// The open contour `part` followed by its way back, which encloses nothing with it. It stays open and
+/// ends where it starts.
+fn there_and_back(mut part: SubPath) -> SubPath {
+    let back: Vec<_> = part.anchors.iter().rev().skip(1).map(|a| a.reversed()).collect();
+    if let Some(end) = part.anchors.last_mut() {
+        end.h_out = end.h_in;
+    }
+    part.anchors.extend(back);
+    // No handle bends the segment that closes it.
+    if let Some(first) = part.anchors.first_mut() {
+        first.h_in = first.p;
+    }
+    if let Some(end) = part.anchors.last_mut() {
+        end.h_out = end.p;
+    }
+    part
 }
 
 /// `art`, a group or layer whose paths [`leaves`] draws inside the object it is the art of
