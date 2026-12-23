@@ -1217,7 +1217,7 @@ fn can_show(n: &Node, parent_knockout: bool) -> bool {
     n.children().into_iter().flatten().enumerate().any(|(i, c)| {
         if clips && i == 0 {
             let paint = c.clip_paint();
-            paint.background.is_some() || paint.fill.is_some() || paint.stroke.is_some()
+            [paint.background, paint.fill, paint.stroke].iter().flatten().any(|part| can_show(part, knockout))
         } else {
             can_show(c, knockout)
         }
@@ -1310,13 +1310,14 @@ impl LiveClipWork {
         Self { shown: vectorcraft_doc::MAX_SYMBOL_NODES, hidden: vectorcraft_doc::MAX_SYMBOL_NODES, refused: HashSet::new(), regions }
     }
 
-    /// Whether the clip group or clipping layer `holder` of `d`, or one around it, lies outside the
-    /// output, as [`Scratch::cannot_show`] measures it for the plan.
+    /// Whether the clip group or clipping layer `holder` of `d`, or a group or layer around it, lies
+    /// outside the output, as [`Scratch::cannot_show`] measures it for the plan. A group that neither
+    /// clips nor has effects shows only what is in it, so it is not measured.
     fn off_output(&self, d: &Document, holder: NodeId) -> bool {
         self.regions.as_ref().is_some_and(|regions| {
             let around = d.ancestry(holder).unwrap_or_default();
-            let mut clips = around.into_iter().rev().filter_map(|id| d.node(id)).filter(|n| n.clips());
-            clips.any(|n| !OutlineOutput::new(regions, d, n.id).reaches(|| vectorcraft_render::painted_bounds(d, n)))
+            let mut measured = around.into_iter().rev().filter_map(|id| d.node(id)).filter(|n| n.clips() || effects_change_reach(n));
+            measured.any(|n| !OutlineOutput::new(regions, d, n.id).reaches(|| vectorcraft_render::painted_bounds(d, n)))
         })
     }
 
@@ -3601,6 +3602,16 @@ mod tests {
         assert!(outline_text_in_place(&mut moved, off_page, &mut work, &|_| {}).unwrap().is_some());
         assert!(work.shown < MAX_SYMBOL_NODES && work.hidden == MAX_SYMBOL_NODES, "an effect moves it onto the page");
 
+        let mut shadowed = d.clone();
+        let holder = shadowed.ancestry(off_page).unwrap()[1];
+        let group = shadowed.remove(holder).unwrap();
+        let mut around = Node::group(shadowed.alloc_id(), vec![group]);
+        around.appearance.effects.push(Effect { id: "stylize.dropShadow".into(), params: serde_json::json!({}), visible: true });
+        shadowed.insert(Some(layer), 0, around).unwrap();
+        let mut work = LiveClipWork::for_output(Some(page.clone()));
+        assert!(outline_text_in_place(&mut shadowed, off_page, &mut work, &|_| {}).unwrap().is_some());
+        assert!(work.shown == MAX_SYMBOL_NODES && work.hidden < MAX_SYMBOL_NODES, "its shadow is off the page too");
+
         // Not enough for both.
         let mut work = LiveClipWork { shown: 2 * one - 1, ..LiveClipWork::for_output(Some(page)) };
         for id in [off_page, on_page] {
@@ -3718,6 +3729,9 @@ mod tests {
         let hidden = Node { visible: false, ..black_square(&mut d, Rect::new(0.0, 0.0, 40.0, 40.0)) };
         let transparent = Node { visible: true, opacity: 0.0, ..hidden.clone() };
         let grouped = Node::group(d.alloc_id(), vec![Arc::new(transparent.clone())]);
+        // A hidden clipping path does not draw its fill.
+        let clipped = [&hidden, &hidden].map(|n| Arc::new(Node { id: d.alloc_id(), ..n.clone() }));
+        let nested = Node::new(d.alloc_id(), NodeKind::Group { children: clipped.to_vec(), clip: true });
         let group = d.alloc_id();
         let mut sc = Scratch::new(d, FlattenOptions { strokes_to_outlines: false, ..Default::default() });
         // A shadow has nothing to draw under hidden art.
@@ -3730,6 +3744,8 @@ mod tests {
             (&transparent, false, vec![]),
             (&grouped, true, vec![]),
             (&grouped, false, vec![]),
+            (&nested, true, vec![]),
+            (&nested, false, vec![]),
         ] {
             let clip = Node { visible, ..live.clone() };
             let mut n = Node::new(group, NodeKind::Group { children: vec![Arc::new(clip), Arc::new(art.clone())], clip: true });
