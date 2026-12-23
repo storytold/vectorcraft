@@ -187,6 +187,21 @@ fn a_group_with_knockout_off_is_a_plain_group() {
     assert_eq!(members(&s, group), [paths[0], new[0], paths[1], new[1]]);
 }
 
+/// In a group that knocks out, the offset of a path whose opacity defines its knockout shape has its
+/// knockout shape defined that way too, and the offset of another path does not.
+#[test]
+fn an_offset_keeps_the_knockout_shape_of_its_path() {
+    let mut s = session();
+    let paths = [square(&mut s, 10.0, 10.0), square(&mut s, 40.0, 10.0)];
+    change(&mut s, paths[0], |n| (n.opacity, n.knockout_shape) = (0.5, true));
+    let group = made(&mut s, "object.group", &paths);
+    change(&mut s, group, |g| g.knockout = Knockout::On);
+    let new = offset(&mut s, &[group], 2.0);
+    assert_eq!(members(&s, group), [paths[0], new[0], paths[1], new[1]]);
+    assert_eq!((node(&s, new[0]).opacity, node(&s, new[0]).knockout_shape), (0.5, true));
+    assert!(!node(&s, new[1]).knockout_shape);
+}
+
 /// A Pathfinder effect does not change what a clip group draws, so the offsets go inside it, as
 /// they do in a group that has its Pathfinder effect hidden and is see-through.
 #[test]

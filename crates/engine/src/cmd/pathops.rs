@@ -1843,8 +1843,9 @@ type OffsetResult = std::result::Result<Option<PathData>, po::PathOpsError>;
 
 /// The new object to make for one of the [`OffsetTargets`].
 enum OffsetPlan {
-    /// The offset of the next of the [`OffsetSource`]s, in this style.
-    Path(Style),
+    /// The offset of the next of the [`OffsetSource`]s, in this style and with this
+    /// [`Node::knockout_shape`].
+    Path(Style, bool),
     Group(OffsetGroup, Vec<OffsetPlan>),
 }
 
@@ -1870,7 +1871,7 @@ impl OffsetPlan {
         let NodeKind::Group { children, .. } = &n.kind else {
             let (path, rule) = node_path(n).filter(|_| offset_leaf(n))?;
             sources.push((path, rule, matches!(n.kind, NodeKind::Compound { .. })));
-            return Some(OffsetPlan::Path(Style::of(n)));
+            return Some(OffsetPlan::Path(Style::of(n), n.knockout_shape));
         };
         let whole = whole || offsets_stay_outside(n);
         let mut members = vec![];
@@ -1925,7 +1926,7 @@ impl OffsetPlan {
     /// shape is drawn with its own and not with its members'.
     fn make_opaque(&mut self) {
         match self {
-            OffsetPlan::Path(style) => (style.opacity, style.blend) = (1.0, BlendMode::Normal),
+            OffsetPlan::Path(style, _) => (style.opacity, style.blend) = (1.0, BlendMode::Normal),
             OffsetPlan::Group(group, members) => {
                 (group.opacity, group.blend, group.mask) = (1.0, BlendMode::Normal, None);
                 members.iter_mut().for_each(OffsetPlan::make_opaque);
@@ -1937,9 +1938,13 @@ impl OffsetPlan {
     /// leaves nothing of them.
     fn make(self, d: &mut Document, offsets: &mut impl Iterator<Item = Option<OffsetResult>>) -> Result<Option<Node>> {
         let (group, members) = match self {
-            OffsetPlan::Path(style) => {
+            OffsetPlan::Path(style, knockout_shape) => {
                 return match offsets.next().flatten() {
-                    Some(Ok(Some(off))) if !off.is_empty() => Ok(Some(shape_node_styled(d, off, &style))),
+                    Some(Ok(Some(off))) if !off.is_empty() => {
+                        let mut new = shape_node_styled(d, off, &style);
+                        new.knockout_shape = knockout_shape;
+                        Ok(Some(new))
+                    }
                     Some(Err(po::PathOpsError::TooComplex)) => Err(EngineError::Other("Offset Path: the path is too complex to offset".into())),
                     Some(Err(e)) => Err(EngineError::Other(format!("Offset Path: {e}"))),
                     _ => Ok(None),
