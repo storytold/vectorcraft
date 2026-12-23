@@ -195,8 +195,8 @@ pub(in crate::ai_editing) struct Styles {
     listed_names: HashSet<String>,
     /// The places in the panel of the styles still to write, in order ([`Writer::panel_styles`]).
     waiting: Option<Vec<usize>>,
-    /// The names of the styles an object may name that wait behind a style with pattern fills of the
-    /// same name, by the graphic style's id, and the ids of those an object would have named.
+    /// The names of the styles an object may name that wait ([`Writer::panel_styles`]), by the
+    /// graphic style's id, and the ids of those an object would have named.
     held: HashMap<u32, String>,
     wanted: HashSet<u32>,
     /// The names styles have, and the name of each object style by its text.
@@ -808,14 +808,16 @@ impl Writer<'_> {
     /// The Graphic Styles panel's styles that the reader reads as they are: each checked, and
     /// the others left out with a warning. Their names are taken before the art's styles are. Those
     /// with pattern fills wait for [`Self::patterned_panel_styles`], apart from those of the names in
-    /// `refused`, which are left out.
+    /// `refused`, which are left out. The list holds the first [`crate::import::MAX_LISTED`] styles in
+    /// the panel's order that can be written: where those that wait decide whether it has a place for
+    /// another style, that one waits too, unless an object is linked to it and may be written with it.
     pub(in crate::ai_editing) fn panel_styles(&mut self, refused: &HashSet<String>) {
         let doc = self.doc;
         // A new document's styles are what the reader gives a file without a style list; they are
         // still written when an object is linked to one of them, so that it keeps its link.
         let definitions = self.symbol_styled.values().chain(self.pattern_styled.values()).flat_map(HashMap::values);
-        let linked = self.styled.values().chain(definitions).any(|n| n.extras().graphic_style.is_some());
-        if !linked && doc.graphic_styles == Document::new(1.0, 1.0).graphic_styles {
+        let linked: HashSet<u32> = self.styled.values().chain(definitions).filter_map(|n| n.extras().graphic_style).collect();
+        if linked.is_empty() && doc.graphic_styles == Document::new(1.0, 1.0).graphic_styles {
             return;
         }
         for g in doc.graphic_styles.iter() {
@@ -824,10 +826,23 @@ impl Writer<'_> {
         let mut waiting: Vec<usize> = vec![];
         let mut held: HashSet<&str> = HashSet::new();
         for (place, g) in doc.graphic_styles.iter().enumerate() {
+            // The list is full.
+            if self.styles.listed.len() >= crate::import::MAX_LISTED {
+                self.warn(PANEL_STYLES);
+                break;
+            }
             let patterned = has_fill(g, |p| matches!(p, Paint::Pattern { .. }));
+            let waits = if patterned {
+                !refused.contains(&g.name) && self.patterned_style_fits(g)
+            } else {
+                self.styles.listed.len() + waiting.len() >= crate::import::MAX_LISTED
+                    && !(linked.contains(&g.id) && objects_name(g))
+                    && self.name_free(&g.name)
+                    && self.panel_style_fits(g)
+            };
             // The first style of a name that can be written is: those after a style that waits wait
             // with it.
-            if held.contains(g.name.as_str()) || (patterned && !refused.contains(&g.name) && self.patterned_style_fits(g)) {
+            if held.contains(g.name.as_str()) || waits {
                 held.insert(&g.name);
                 waiting.push(place);
                 if objects_name(g) {
@@ -851,10 +866,26 @@ impl Writer<'_> {
         let doc = self.doc;
         // None: the panel isn't written.
         let Some(waiting) = self.styles.waiting.take() else { return HashSet::new() };
+        let early = self.styles.listed.len();
         for (place, g) in waiting.into_iter().filter_map(|place| Some((place, doc.graphic_styles.get(place)?))) {
-            self.panel_style(place, g);
+            // The styles written that come before it in the panel: those written with the art, and
+            // those written here.
+            let listed = &self.styles.listed;
+            let before = listed.get(..early).map_or(0, |l| l.partition_point(|(p, _)| *p < place)) + listed.len().saturating_sub(early);
+            if before < crate::import::MAX_LISTED {
+                self.panel_style(place, g);
+            } else {
+                self.warn(PANEL_STYLES);
+            }
         }
         self.styles.listed.sort_by_key(|(place, _)| *place);
+        // Only styles objects are linked to were written without knowing that the list has a place
+        // for them.
+        if self.styles.listed.len() > crate::import::MAX_LISTED {
+            self.styles.listed.truncate(crate::import::MAX_LISTED);
+            self.warn(PANEL_STYLES);
+            self.warn(STYLE_LINKS);
+        }
         // The reader gives a file without a style list a new document's styles.
         if self.styles.listed.is_empty() {
             self.warn(PANEL_EMPTY);
@@ -863,11 +894,14 @@ impl Writer<'_> {
         wanted.iter().filter(|id| panel.contains_key(*id)).filter_map(|id| held.get(id).cloned()).collect()
     }
 
+    /// Does the reader read `name` in the style list, and has no style written it?
+    fn name_free(&self, name: &str) -> bool {
+        !self.styles.listed_names.contains(name) && name_listed(name)
+    }
+
     /// Write graphic style `g`, at `place` in the panel, or leave it out with a warning.
     fn panel_style(&mut self, place: usize, g: &GraphicStyle) {
-        // Names too long, and styles past its count, aren't in the list as the reader reads it.
-        let listed = self.styles.listed.len() < crate::import::MAX_LISTED && !self.styles.listed_names.contains(&g.name) && name_listed(&g.name);
-        let Some(text) = listed.then(|| self.panel_text(g)).flatten() else { return self.warn(PANEL_STYLES) };
+        let Some(text) = self.name_free(&g.name).then(|| self.panel_text(g)).flatten() else { return self.warn(PANEL_STYLES) };
         if objects_name(g) {
             self.styles.panel.insert(g.id, self.styles.known.len());
         }
@@ -911,8 +945,14 @@ impl Writer<'_> {
                 f.paint = Paint::solid(Color::BLACK);
             }
         }
+        self.panel_style_fits(&plain)
+    }
+
+    /// Does the reader read graphic style `g` as it is written now ([`Self::panel_text`])? Defines
+    /// nothing.
+    fn panel_style_fits(&mut self, g: &GraphicStyle) -> bool {
         let mark = self.definitions_mark();
-        let fits = self.panel_text(&plain).is_some();
+        let fits = self.panel_text(g).is_some();
         self.definitions_rollback(mark);
         fits
     }
@@ -931,11 +971,12 @@ impl Writer<'_> {
             let AppearanceItem::Fill(f) = item else { continue };
             f.paint = match &f.paint {
                 Paint::Gradient(p) => {
-                    let Some(gradient) = unplaced_gradient(&p.gradient) else { return false };
-                    // A stop's process inks beside its spot ink have no place in a definition.
-                    if gradient.stops.iter().any(|s| s.plates.is_some()) {
+                    // A stop's process inks beside its spot ink have no place in a definition, whose
+                    // stops on a curve don't hold them.
+                    if p.gradient.stops.iter().any(|s| s.plates.is_some()) {
                         return false;
                     }
+                    let Some(gradient) = unplaced_gradient(&p.gradient) else { return false };
                     Paint::Gradient(Box::new(GradientPaint { geom: p.geom, angle: p.angle, ..GradientPaint::new(gradient) }))
                 }
                 Paint::Pattern { pattern, xf } => {

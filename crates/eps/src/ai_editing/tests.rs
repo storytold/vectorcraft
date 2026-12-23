@@ -11213,6 +11213,9 @@ fn graphic_styles_with_gradients_and_patterns_the_data_cant_hold_are_left_out() 
     for stop in &mut inks.gradient.stops {
         (stop.swatch, stop.plates) = (Some("Ink".into()), Some([0.3, 0.0, 0.0, 0.0]));
     }
+    let (mut perceptual_inks, mut hue_inks) = (inks.clone(), inks.clone());
+    perceptual_inks.gradient.method = vectorcraft_color::gradient::GradientMethod::Perceptual;
+    hue_inks.gradient.method = vectorcraft_color::gradient::GradientMethod::HueClockwise;
     // The gradient on top gives a warning of its own when it is written.
     let mut perceptual = fitted_gradient(GradientKind::Linear, 0.0);
     perceptual.gradient.method = vectorcraft_color::gradient::GradientMethod::Perceptual;
@@ -11224,6 +11227,8 @@ fn graphic_styles_with_gradients_and_patterns_the_data_cant_hold_are_left_out() 
         ("a conic gradient", filled(graded(GradientKind::Conic))),
         ("a diamond gradient", filled(graded(GradientKind::Diamond))),
         ("a gradient that mixes a spot ink with process inks", filled(Paint::Gradient(Box::new(inks)))),
+        ("a Perceptual gradient of those inks", filled(Paint::Gradient(Box::new(perceptual_inks)))),
+        ("a gradient of those inks around the hue wheel", filled(Paint::Gradient(Box::new(hue_inks)))),
         ("a pattern the document doesn't have under a gradient", over_missing),
         ("a gradient stroke", Appearance::basic(black_fill(), graded(GradientKind::Linear), 2.0)),
         ("a pattern stroke", Appearance::basic(black_fill(), pattern("Dots"), 2.0)),
@@ -11403,6 +11408,46 @@ fn a_pattern_filled_graphic_style_keeps_its_place_among_styles_of_its_name() {
     let out = export_ai_editing(&doc, &opts()).unwrap();
     assert!(!out.warnings.iter().any(|w| w == writer::STYLE_LINKS), "{:?}", out.warnings);
     assert!(read_back(&doc).layers[0].children().unwrap()[0].extras().graphic_style.is_some());
+}
+
+/// The style list holds the first styles in the panel's order that can be written: a pattern-filled
+/// style keeps its place before a full list of others, and the last of those is left out, with a
+/// warning that an object linked to it loses its link. When the pattern has no room within the
+/// object limit, the last style takes the place, and the object keeps its link.
+#[test]
+fn a_full_graphic_styles_list_holds_the_first_styles_of_the_panel() {
+    let max = u32::try_from(crate::import::MAX_LISTED).unwrap();
+    let mut doc = Document::new(200.0, 100.0);
+    let grid = dots(&mut doc, "Dots");
+    doc.patterns.push(grid);
+    let filled = |paint: Paint| Appearance::basic(paint, Paint::None, 0.0);
+    let plain = |id: u32| vectorcraft_doc::GraphicStyle { id, ..vectorcraft_doc::GraphicStyle::new(format!("Style {id}"), filled(black_fill())) };
+    *doc.graphic_styles = (1..=max).map(plain).collect();
+    let mut n = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 50.0, 40.0)), filled(black_fill()));
+    n.extras_mut().graphic_style = Some(max);
+    put(&mut doc, n);
+    let room = crate::import::objects_read(&export_ai_editing(&doc, &opts()).unwrap().program).unwrap();
+    let pattern = Paint::Pattern { pattern: "Dots".into(), xf: Affine::IDENTITY };
+    doc.graphic_styles.insert(0, vectorcraft_doc::GraphicStyle::new("Dotted", filled(pattern)));
+    let mut unlinked = doc.clone();
+    Arc::make_mut(&mut unlinked.layers[0]).children_mut().unwrap().iter_mut().for_each(|n| Arc::make_mut(n).extras_mut().graphic_style = None);
+
+    let (last, before) = (format!("Style {max}"), format!("Style {}", max - 1));
+    for (what, doc, out, ends, linked) in [
+        ("linked", &doc, export_ai_editing(&doc, &opts()).unwrap(), ["Dotted", before.as_str()], false),
+        ("not linked", &unlinked, export_ai_editing(&unlinked, &opts()).unwrap(), ["Dotted", before.as_str()], false),
+        ("without room", &doc, export_within(&doc, &opts(), room).unwrap(), ["Style 1", last.as_str()], true),
+    ] {
+        let warned = |w: &str| out.warnings.iter().any(|x| x == w);
+        assert!(warned(writer::PANEL_STYLES), "{what}: {:?}", out.warnings);
+        assert_eq!(warned(writer::STYLE_LINKS), what == "linked", "{what}: {:?}", out.warnings);
+        let (back, _) = crate::ai_alone(&out.program).unwrap();
+        let names: Vec<&str> = back.graphic_styles.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!((names.len(), [names[0], names[names.len() - 1]]), (crate::import::MAX_LISTED, ends), "{what}");
+        assert_eq!(back.layers[0].children().unwrap()[0].extras().graphic_style.is_some(), linked, "{what}");
+        assert_eq!(art_looks(&back), art_looks(doc), "{what}");
+        assert_eq!(shown(&out.program).contains(&format!("({last})")), what != "not linked", "{what}");
+    }
 }
 
 /// An object linked to a graphic style with a gradient or pattern fill keeps its look; its link is
