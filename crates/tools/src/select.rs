@@ -446,12 +446,11 @@ impl MoveSnap {
     /// The moved art and how it lands on other art: by its nearest anchor or edge when it was grabbed
     /// inside and Snap Moved Objects by Nearest Point is on, and tangent when Snap Moved Objects Tangent
     /// to Paths is on ([`moves_touch`]) and the point it was grabbed by is not `held` exactly. None when
-    /// neither applies, with guide objects in the art hidden since the move began, and with Snap to
-    /// Pixel, which puts moves on whole pixels instead.
+    /// neither applies, and with Snap to Pixel, which puts moves on whole pixels instead.
     fn landing_art(&self, cx: &ToolContext, held: Held) -> Option<(&MovedArt, Landing)> {
         let landing = Landing { nearest: self.grip == Grip::Point && cx.snap_moved_nearest, tangent: moves_touch(cx) && held != Held::Exact };
         let applies = (landing.nearest || landing.tangent) && !cx.snaps_to_pixel(PixelOp::Moving);
-        self.moved.as_ref().filter(|art| applies && art.is_shown(cx)).map(|art| (art, landing))
+        self.moved.as_ref().filter(|_| applies).map(|art| (art.shown(cx), landing))
     }
 
     /// The move by `d` of the selection grabbed at `start`, put in line by the point it is held by, its

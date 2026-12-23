@@ -178,6 +178,12 @@ impl Outline {
         let reach = parts.iter().map(|p| p.bounds.width() / 2.0).fold(0.0, f64::max);
         Self { parts, reach }
     }
+
+    /// How many parts it has.
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.parts.len()
+    }
 }
 
 /// One way to move the art so that it touches a target.

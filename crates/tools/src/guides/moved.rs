@@ -39,8 +39,9 @@ pub(crate) struct MovedArt {
     outline: Outline,
     /// The box round the points and segments; None without any.
     bounds: Option<Rect>,
-    /// Whether guide objects are among the art.
-    guides: bool,
+    /// This art without its guide objects, for when the guides are hidden during the move; None when
+    /// it holds none.
+    without_guides: Option<Box<MovedArt>>,
 }
 
 impl MovedArt {
@@ -51,19 +52,26 @@ impl MovedArt {
         let doc = shown_selection(cx.doc, cx.selection);
         let selected: HashSet<NodeId> = cx.selection.objects.iter().copied().collect();
         let symbols = doc.symbol_boxes();
-        let mut art = Self::default();
-        let shown = |n: &Node| n.visible && !n.hidden_by_view(cx.hide_templates, !cx.guides_visible);
-        each_selected(&doc.layers, &selected, &shown, &mut |n| art.push(n, &symbols));
-        if tangent {
-            art.outline = Outline::of(&art.segments);
-        }
-        art.index()
+        let gather = |guides: bool| {
+            let (mut art, mut has_guides) = (Self::default(), false);
+            let shown = |n: &Node| n.visible && !n.hidden_by_view(cx.hide_templates, !guides);
+            each_selected(&doc.layers, &selected, &shown, &mut |n| {
+                has_guides |= n.is_guide();
+                art.push(n, &symbols);
+            });
+            if tangent {
+                art.outline = Outline::of(&art.segments);
+            }
+            (art.index(), has_guides)
+        };
+        let (mut art, has_guides) = gather(cx.guides_visible);
+        art.without_guides = has_guides.then(|| Box::new(gather(false).0));
+        art
     }
 
-    /// Does `cx` show all of this art? Not when it holds guide objects that were hidden since the move
-    /// began.
-    pub(crate) fn is_shown(&self, cx: &ToolContext) -> bool {
-        cx.guides_visible || !self.guides
+    /// This art as `cx` shows it: without its guide objects once the guides are hidden.
+    pub(crate) fn shown(&self, cx: &ToolContext) -> &Self {
+        self.without_guides.as_deref().filter(|_| !cx.guides_visible).unwrap_or(self)
     }
 
     /// Sort the points for searching, and measure the box round everything.
@@ -79,7 +87,6 @@ impl MovedArt {
         if n.is_container() {
             return;
         }
-        self.guides |= n.is_guide();
         let left = BUDGET.saturating_sub(self.points.len());
         if let NodeKind::Path { path, .. } = &n.kind {
             self.points.extend(path.anchors().map(|(_, _, a)| (a.p, Kind::Anchor)).filter(|(p, _)| p.is_finite()).take(left));
@@ -509,12 +516,15 @@ mod tests {
 
         let (mut s, p) = (Selection::default(), paint());
         s.add(id);
-        let shown = MovedArt::of(&cx(&d, &s, &p), false);
-        assert_eq!((shown.points.len(), shown.segments.len()), (16, 12), "the guide object too");
-        let without_guides = ToolContext { guides_visible: false, ..cx(&d, &s, &p) };
-        assert!(shown.is_shown(&cx(&d, &s, &p)) && !shown.is_shown(&without_guides), "the guide object hidden since");
-        let art = MovedArt::of(&without_guides, false);
-        assert!(art.is_shown(&without_guides));
+        let size = |art: &MovedArt| (art.points.len(), art.segments.len());
+        let (on, off) = (cx(&d, &s, &p), ToolContext { guides_visible: false, ..cx(&d, &s, &p) });
+        let shown = MovedArt::of(&on, false);
+        assert_eq!(size(shown.shown(&on)), (16, 12), "the guide object too");
+        assert_eq!(size(shown.shown(&off)), (12, 8), "the guides are hidden during the move");
+        let outlined = MovedArt::of(&on, true);
+        assert_eq!([&on, &off].map(|c| outlined.shown(c).outline.len()), [12, 8], "the outline for landing tangent follows");
+        assert_eq!(shown.outline.len(), 0);
+        let art = MovedArt::of(&off, false);
         let mut points: Vec<_> = art.points.iter().map(|(p, k)| (p.x, p.y, k.label())).collect();
         points.sort_by(|a, b| a.partial_cmp(b).unwrap());
         let (a, c) = ("anchor", "corner");
