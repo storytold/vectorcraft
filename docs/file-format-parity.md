@@ -250,8 +250,10 @@ private editing data. VectorCraft:
   Point type, area type (with its rows, columns,
   gutters and first baseline, threaded frames included) and type on a path are written as text: a text object for
   each, naming its story in the text document, with the characters, fonts, sizes, leading, tracking, baseline shift, character rotation,
-  kerning turned off (0) or optical, scales, solid fills and strokes, capitals and paragraph alignment, indents, spacing and direction; other character
-  and paragraph attributes are left out with a warning. A font of the text document's font set that is a variable font
+  kerning turned off (0) or optical, scales, solid and pattern fills and strokes, capitals and paragraph alignment, indents, spacing and direction; other character
+  and paragraph attributes are left out with a warning. A pattern fill or stroke of type is written as black in the
+  text document and names an art style of one paint, which holds the pattern and its place on the page, in the form the
+  reader above reads. A font of the text document's font set that is a variable font
   also names where in its design space the type is set (each `fvar` axis in the font's order, as 16.16 fixed: the named
   instance's setting, or the run's own Variable Font setting) and its version string, so the type doesn't open at the
   font's default instance (#6388); two settings of one font are two fonts of the set. A static font names no design space, and names its version when its PostScript name alone would give the reader another installed copy (another version, or a copy of that name in another family), so the type opens in its own copy again; two such copies are two fonts of the set. When an installed variable font has a named instance of a static font's PostScript name and the type doesn't choose the static font's version, the static font names that instance's setting and the variable font's version (#6756). VectorCraft reopens such type in the variable font, so the save reports it as losing attributes. A version longer than the reader takes (256 bytes) can't pick a copy: type in a copy its name alone doesn't give back is then reported as losing attributes. Each run's baseline direction is written in the form the reader
@@ -262,7 +264,8 @@ private editing data. VectorCraft:
   clipping object, mirrored type, turned or unevenly scaled area type and type on a path, area type in an open frame,
   type on an open path whose ends meet, area type whose wrap cannot be reconstructed from plain saved paths, compound paths or groups, type of only white space, threads of
   type on a path, threads whose frames differ in orientation, type and stories past the sizes VectorCraft's reader reads, and
-  type with inline graphics, ruby, gradient or pattern paint or an appearance or opacity mask of its own, other patterns, other clipping objects and other live
+  type with inline graphics, ruby or gradient paint or an appearance or opacity mask of its own, pattern-painted type in a
+  symbol's definition or an envelope's contents or with a pattern that isn't written as a pattern, other patterns, other clipping objects and other live
   objects (placed documents included) are written as plain filled and stroked paths, and freeform gradients, gradients along
   or across a stroke and gradients without stops, with more than 256 stops or without extent as their average
   color, each with a warning. Gradients that dither are written without dither's noise, Perceptual gradients and
