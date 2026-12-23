@@ -127,6 +127,11 @@ fn a_script_limits_the_fonts_and_the_characters_compared() {
     // A Latin A drawn as one, and 日 as a V.
     assert!(db.add_font(two_script_font().unwrap()) > 0);
     let mut s = session();
+    // Live type in both families puts them among the fonts compared first: added last, they can
+    // fall past the fonts Retype compares (`MAX_FACES`) when craft-fonts supplies many faces.
+    for (y, family) in [(200, IDEOGRAPH_OPTICAL_FAMILY), (300, TWO_SCRIPT_FAMILY)] {
+        s.execute("text.create", &json!({"x": 40, "y": y, "text": "live", "size": 30, "font": family, "style": "Regular"})).unwrap();
+    }
     let families = |s: &mut Session, params: Value| -> Vec<String> { names(&query(s, params, &db)).into_iter().map(|f| f.0).collect() };
     for (text, two_scripts_roman) in [("A", true), ("V", false)] {
         let id = outlined(&mut s, json!({"x": 40, "y": 100, "text": text, "size": 30, "font": "Source Sans 3", "style": "Regular"}));
@@ -142,15 +147,34 @@ fn a_script_limits_the_fonts_and_the_characters_compared() {
         let roman = families(&mut s, json!({"count": 96, "script": "roman"}));
         assert!(has(&roman, "Source Sans 3") && !has(&roman, IDEOGRAPH_OPTICAL_FAMILY), "{text}: {roman:?}");
         assert_eq!(has(&roman, TWO_SCRIPT_FAMILY), two_scripts_roman, "{text}: {roman:?}");
-        let mut japanese = families(&mut s, json!({"count": 96, "script": "japanese"}));
-        japanese.sort_unstable();
-        let want = if two_scripts_roman { vec![IDEOGRAPH_OPTICAL_FAMILY] } else { vec![IDEOGRAPH_OPTICAL_FAMILY, TWO_SCRIPT_FAMILY] };
-        assert_eq!(japanese, want, "{text}");
+        // The fonts craft-fonts supplies for Japanese are compared too, so each font is looked for.
+        let japanese = families(&mut s, json!({"count": 96, "script": "japanese"}));
+        assert!(has(&japanese, IDEOGRAPH_OPTICAL_FAMILY) && !has(&japanese, "Source Sans 3"), "{text}: {japanese:?}");
+        assert_eq!(has(&japanese, TWO_SCRIPT_FAMILY), !two_scripts_roman, "{text}: {japanese:?}");
     }
 }
 
+/// A search made for another script can hand in a font of that script. It is dropped, even for a
+/// shape that both scripts have: § here, which Source Sans 3 draws.
+#[test]
+fn handed_in_faces_of_another_script_are_not_listed() {
+    use vectorcraft_text::retype::Script;
+    let db = bundled();
+    let face = db.face("Source Sans 3", "Regular").unwrap();
+    assert!(Script::Roman.has('§') && Script::Japanese.has('§'));
+    let shape = db.outline(&face, face.glyph_for('§'));
+    let ranked = |script: Option<Script>| {
+        let handed = super::Installed { faces: vec![face.clone()], ..Default::default() };
+        let (ranked, found) = super::rank_fonts(db, vec![], &[&*shape], &[], script, false, Some(handed)).unwrap();
+        (ranked.iter().map(|r| r.face.id()).collect::<Vec<_>>(), found.faces.len())
+    };
+    assert_eq!(ranked(None), (vec![face.id()], 1));
+    assert_eq!(ranked(Some(Script::Roman)), (vec![face.id()], 1));
+    assert_eq!(ranked(Some(Script::Japanese)), (vec![], 0));
+}
+
 /// The families named first are one Latin family of as many styles as Retype compares faces, then a
-/// Japanese family.
+/// Japanese family. The fonts craft-fonts supplies for Japanese can follow it.
 #[test]
 fn faces_of_another_script_do_not_take_the_places_of_a_script_s() {
     use vectorcraft_text::{
@@ -171,7 +195,9 @@ fn faces_of_another_script_do_not_take_the_places_of_a_script_s() {
     let all = families(None);
     assert_eq!(all.len(), super::MAX_COUNT);
     assert!(!all.iter().any(|f| f == TWO_SCRIPT_FAMILY), "{all:?}");
-    assert_eq!(families(Some(Script::Japanese)), [TWO_SCRIPT_FAMILY]);
+    let japanese = families(Some(Script::Japanese));
+    assert_eq!(japanese.first().map(String::as_str), Some(TWO_SCRIPT_FAMILY), "{japanese:?}");
+    assert!(!japanese.iter().any(|f| f == "Retype Crowd"), "{japanese:?}");
 }
 
 #[test]
