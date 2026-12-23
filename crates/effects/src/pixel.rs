@@ -351,16 +351,19 @@ impl PixelSpace {
         if to_doc.is_finite() && to_doc.inverse().is_finite() { PixelSpace { to_doc, ..*self } } else { *self }
     }
 
-    /// [`carried`](Self::carried) for the lines of the document's raster grid: the space turns about
-    /// the point nearest the object's centre about which quarter and half turns and reflections take
-    /// the grid to itself. It lies on a line or halfway between two, and whole lines from there in x.
-    /// Of two points equally near, the one taken doesn't depend on rounding errors in the centre.
+    /// [`carried`](Self::carried) for the lines of the document's raster grid. Quarter and half turns
+    /// and reflections along the page's axes or diagonals take the lines to rows or columns of the
+    /// grid, the nearest ones to where they lie when turned about the object's centre. Of two equally
+    /// near, the one taken doesn't depend on rounding errors in the centre.
     fn carried_lines(&self, basis: Affine) -> PixelSpace {
-        let (c, line) = (self.center, self.line);
-        let nearest = |v: f64| (v - 1e-6).round();
-        let y = 0.5 * nearest(2.0 * c.y / line) * line;
-        let x = y + nearest((c.x - c.y) / line) * line;
-        PixelSpace { center: Point::new(x, y), ..*self }.carried(basis)
+        let turned = self.carried(basis);
+        if basis == Affine::IDENTITY || !basis.as_coeffs()[..4].contains(&0.0) {
+            return turned;
+        }
+        // How far from a line the turn leaves the page's origin, a corner of the grid.
+        let origin = self.center - basis.inverse() * self.center;
+        let nearest = (origin.y / self.line - 1e-6).round() * self.line;
+        PixelSpace { to_doc: Affine::translate((0.0, nearest - origin.y)) * turned.to_doc, ..turned }
     }
 }
 
@@ -949,10 +952,12 @@ fn texture_basis(p: &Value) -> Affine {
 /// rounding error of a quarter or half turn is taken out, so a row or column of pixels stays on
 /// one line of the pattern.
 fn pattern_turn(p: &Value) -> Affine {
-    let [a, b, c, d, _, _] = texture_basis(p).as_coeffs();
+    let basis = texture_basis(p);
+    // Dividing by the largest coefficient can take a small one to 0, so the sign comes first.
+    let flip = if basis.determinant() < 0.0 { -1.0 } else { 1.0 };
+    let [a, b, c, d, _, _] = basis.as_coeffs();
     let most = [b, c, d].into_iter().fold(a.abs(), |m, v| m.max(v.abs()));
     let [a, b, c, d] = [a, b, c, d].map(|v| v / most);
-    let flip = if a * d < b * c { -1.0 } else { 1.0 };
     let (x, y) = (a + flip * d, b - flip * c);
     let length = x.hypot(y);
     let [x, y] = [x / length, y / length].map(|v| if v.abs() < 1e-12 { 0.0 } else { v });

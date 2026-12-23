@@ -17232,8 +17232,9 @@ texture they draw Canvas. When a visible Transform effect later in the same appe
 the art once, these patterns follow it: the Texturizer surface, both directions of Angled Strokes
 (`brushStrokes.angledStrokes`) and Crosshatch (`brushStrokes.crosshatch`), the Mezzotint pattern
 (`pixelate.mezzotint`), the Halftone Pattern screen (`sketch.halftonePattern`), the grain and streaks of Grain
-(`texture.grain`) and the field lines of De-Interlace (`video.deinterlace`), which turn about the raster grid at the
-object's center. An uneven scale does not stretch the patterns of Mezzotint, Halftone Pattern, Grain and De-Interlace.
+(`texture.grain`) and the field lines of De-Interlace (`video.deinterlace`). De-Interlace's lines turn about the
+object's center, and a quarter or half turn or a reflection moves them to the nearest rows or columns of the raster grid.
+An uneven scale does not stretch the patterns of Mezzotint, Halftone Pattern, Grain and De-Interlace.
 Putting Transform before one of these filters applies the filter to the already transformed art using its own axes.
 These filters preserve a baked texture frame in `_textureBasis: [a, b, c, d]`. The coefficients must be finite
 and form a basis with a finite inverse. Keep this key when reapplying parameters returned by `effect.list`.

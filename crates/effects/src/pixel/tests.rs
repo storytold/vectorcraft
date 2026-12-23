@@ -1894,6 +1894,8 @@ fn an_uneven_scale_only_turns_or_reflects_a_pattern() {
     }
     // A frame with large coefficients turns too.
     assert_eq!(pattern_turn(&json!({"_textureBasis": [0, 1e150, -1e150, 0]})), Affine::new([0.0, 1.0, -1.0, 0.0, 0.0, 0.0]));
+    // A frame keeps its reflection when one coefficient is too small beside another to divide by it.
+    assert_eq!(pattern_turn(&json!({"_textureBasis": [1e200, 0, 0, -1e-200]})), Affine::new([1.0, 0.0, 0.0, -1.0, 0.0, 0.0]));
     let grain = Effect { id: "texture.grain".into(), params: json!({"grainType": "horizontal"}), visible: true };
     let stretch = Effect { id: "distort.transform".into(), params: json!({"scaleH": 400, "scaleV": 100}), visible: true };
     assert_eq!(directional_texture(&[grain.clone(), stretch], 64), directional_texture(&[grain], 64));
@@ -1917,6 +1919,71 @@ fn turned_deinterlace_lines_stay_on_the_raster_grid() {
                 assert_eq!(at(&d, w, x, y), kept, "{center:?}: ({x}, {y})");
             }
         }
+    }
+}
+
+/// The turned lines are the rows or columns of the raster grid nearest to where a turn about the
+/// object's centre takes them, wherever the centre is.
+#[test]
+fn turned_deinterlace_takes_the_field_nearest_the_turned_one() {
+    let w = 24;
+    // Pixel (x, y) lies in line `lines` - x (or - y) of the turned grid, from 0, and lines 0, 2, 4…
+    // are taken out.
+    for (basis, center, columns, lines) in [
+        // 21.25 - x and 21.5 - x (at a tie, the lower one).
+        (json!([0, 1, -1, 0]), Point::new(10.99, 10.26), true, 20),
+        (json!([0, 1, -1, 0]), Point::new(11.0, 10.5), true, 20),
+        // Half turns and reflections down the page depend on the centre's y alone.
+        (json!([-1, 0, 0, -1]), Point::new(11.0, 10.5), false, 20),
+        (json!([-1, 0, 0, -1]), Point::new(10.5, 11.0), false, 21),
+        (json!([1, 0, 0, -1]), Point::new(11.0, 10.5), false, 20),
+        // A reflection across a diagonal: x - 0.73, which is nearest to x - 1.
+        (json!([0, 1, 1, 0]), Point::new(10.99, 10.26), true, 1),
+    ] {
+        let src = image(w, w, |x, y| grey(10 * (if columns { x } else { y }) as u8));
+        let mut d = src.clone();
+        let s = PixelSpace { center, ..space(w, w) };
+        fx("video.deinterlace", json!({ "_textureBasis": basis })).apply(&mut d, w, w, &s);
+        for n in 2..w - 2 {
+            let (x, y) = if columns { (n, 12) } else { (12, n) };
+            let taken_out = (lines + n) % 2 == 0;
+            assert_eq!(at(&d, w, x, y) != at(&src, w, x, y), taken_out, "{basis} about {center:?}: line {n}");
+        }
+    }
+}
+
+/// Where a side of the picture cuts off the middle of a line, a line taken out beside it is made
+/// again from the line on its other side.
+#[test]
+fn turned_deinterlace_lines_at_the_sides_come_from_the_other_field() {
+    let w = 40;
+    let (sin, cos) = 65f64.to_radians().sin_cos();
+    let center = Point::new(20.25, 20.5);
+    // Odd lines (even `line`) are dark, even ones light.
+    let line = |x: usize, y: usize| ((y as f64 + 0.5 - center.y) * cos - (x as f64 + 0.5 - center.x) * sin + center.y).floor() as i64;
+    let mut d = image(w, w, |x, y| grey(if line(x, y).rem_euclid(2) == 0 { 40 } else { 200 }));
+    assert_eq!(at(&d, w, 21, 0), grey(40));
+    let s = PixelSpace { center, ..space(w, w) };
+    fx("video.deinterlace", json!({"_textureBasis": [cos, sin, -sin, cos]})).apply(&mut d, w, w, &s);
+    for y in 0..w {
+        for x in 0..w {
+            assert_eq!(at(&d, w, x, y), grey(200), "({x}, {y})");
+        }
+    }
+}
+
+/// Pixel rows centred on the edges of lines each lie in one line, whatever their rounding errors, so
+/// every line taken out is a copy of the one above it.
+#[test]
+fn deinterlace_rows_on_the_edges_of_lines_take_turns() {
+    let (w, h) = (3, 40);
+    let line = 72.0 / 300.0;
+    // The top of the picture, 3 points down the page, is 12.5 lines down it.
+    let s = PixelSpace { to_doc: Affine::translate((0.0, 3.0)) * Affine::scale(line), px: line, line, ..space(w, h) };
+    let mut d = image(w, h, |_, y| grey(5 * y as u8));
+    fx("video.deinterlace", json!({})).apply(&mut d, w, h, &s);
+    for y in 0..h {
+        assert_eq!(at(&d, w, 1, y), grey(5 * (y - y % 2) as u8), "row {y}");
     }
 }
 

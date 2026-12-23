@@ -19,6 +19,9 @@ pub(super) fn deinterlace(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelS
         return;
     }
     let src = px.to_vec();
+    // The line a pixel centre at `y` lies in. One on the edge of two lines lies in the lower one,
+    // whatever its rounding error.
+    let line_at = |y: f64| (y / line + 1e-6).floor();
     // The pixel holding document point `q`, and the line its centre lies in.
     let at = |q: Point| {
         let p = to_px * q;
@@ -26,20 +29,22 @@ pub(super) fn deinterlace(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelS
             return None;
         }
         let centre = space.to_doc * Point::new(p.x.floor() + 0.5, p.y.floor() + 0.5);
-        Some((*src.get(p.y as usize * w + p.x as usize)?, (centre.y / line).floor()))
+        Some((*src.get(p.y as usize * w + p.x as usize)?, line_at(centre.y)))
     };
     // What line `k` holds at `q`. On turned lines the pixel at `q` can have its centre in the next
-    // line, so the pixels at the middle of line `k` are tried after it.
+    // line, so the pixels at the middle of line `k` are tried after it. Pixels taller than a line
+    // skip lines, so the pixel at `q` stands for a line with no pixel centre in it.
+    let skips = space.px > line * (1.0 + 1e-9);
     let sample = |q: Point, k: f64| {
         let middle = (k + 0.5) * line;
         let beside = 0.5 * space.px;
         let first = at(q)?;
         let others = [0.0, -beside, beside].into_iter().filter_map(|dx| at(Point::new(q.x + dx, middle)));
-        std::iter::once(first).chain(others).find(|(_, held)| *held == k).or(Some(first)).map(|(v, _)| v)
+        std::iter::once(first).chain(others).find(|(_, held)| *held == k).or(skips.then_some(first)).map(|(v, _)| v)
     };
     for (i, out) in px.iter_mut().enumerate().take(w.saturating_mul(h)) {
         let q = space.to_doc * Point::new((i % w) as f64 + 0.5, (i / w) as f64 + 0.5);
-        let k = (q.y / line).floor();
+        let k = line_at(q.y);
         // Line k + 1: odd lines have an even k.
         if !k.is_finite() || ((k as i64).rem_euclid(2) == 1) != even {
             continue;
