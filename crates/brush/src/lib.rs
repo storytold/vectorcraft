@@ -1454,7 +1454,35 @@ pub fn drawing_pieces_with_budget(
     budget: &mut BrushSymbolBudget<'_>,
 ) -> (Vec<Node>, BlendMode) {
     let source = plate.and(stroke.plate_source.as_deref()).map(|paint| StrokeLayer { paint: paint.clone(), ..stroke.clone() });
-    stroke_pieces_at(doc, brush, path, source.as_ref().unwrap_or(stroke), plate, geometry, (budget, &mut { usize::MAX }))
+    let (origin, source_path) = geometry;
+    stroke_pieces_at(doc, brush, path, source.as_ref().unwrap_or(stroke), plate, (origin, source_path, None), (budget, &mut { usize::MAX }))
+}
+
+/// The random values that a stroke's brush art takes and the anchors it has so far, carried from one
+/// contour of its path to the next ([`contour_pieces`]).
+#[derive(Default)]
+pub struct ContourValues {
+    seed: Option<u64>,
+    rng: Option<track::Rng>,
+    anchors: usize,
+}
+
+/// [`stroke_pieces`] of `contour`, a contour of `path`, where they lie when the brush draws `path`
+/// whole: its random values come from the whole path, and the contours share its limit on anchors.
+/// Call it for each contour in order with the same `values`. The random colors of a scatter brush's
+/// copies are not those of the whole path.
+pub fn contour_pieces(
+    doc: &Document,
+    brush: &Brush,
+    path: &BezPath,
+    contour: &BezPath,
+    stroke: &StrokeLayer,
+    values: &mut ContourValues,
+) -> Vec<Node> {
+    let mut used = 0;
+    let mut budget = BrushSymbolBudget::new(&mut used, vectorcraft_doc::MAX_SYMBOL_NODES);
+    let geometry = (craft_geom::Vec2::ZERO, Some(path), Some(values));
+    stroke_pieces_at(doc, brush, contour, stroke, None, geometry, (&mut budget, &mut { usize::MAX })).0
 }
 
 /// Filled art for one brushed stroke along `bp`, in `doc`. Pieces are in document space with id
@@ -1473,7 +1501,7 @@ pub fn stroke_pieces(doc: &Document, brush: &Brush, bp: &BezPath, stroke: &Strok
 pub fn stroke_pieces_within(doc: &Document, brush: &Brush, bp: &BezPath, stroke: &StrokeLayer, left: &mut usize) -> Vec<Node> {
     let mut used = 0;
     let mut budget = BrushSymbolBudget::new(&mut used, vectorcraft_doc::MAX_SYMBOL_NODES);
-    stroke_pieces_at(doc, brush, bp, stroke, None, (craft_geom::Vec2::ZERO, None), (&mut budget, left)).0
+    stroke_pieces_at(doc, brush, bp, stroke, None, (craft_geom::Vec2::ZERO, None, None), (&mut budget, left)).0
 }
 
 /// Whether any track can draw a pattern brush's start or end tile.
@@ -1490,6 +1518,23 @@ pub fn scatter_places_copy(brush: &Brush, art_width: f64, bp: &BezPath, stroke: 
     let brush = with_stroke_settings(brush, stroke);
     let BrushKind::Scatter(s) = &brush.kind else { return true };
     warp::scatter_can_place(s, art_width, bp, stroke_weight(stroke), stroke)
+}
+
+/// The farthest that `brush` can paint past `bp` with any random values: they come from where the
+/// path lies, so the same path drawn elsewhere takes others. `art_box` measures the artwork of a
+/// scatter brush with its effects, and gives `None` for artwork that paints nothing. The stroke's
+/// own brush settings apply as in [`stroke_pieces`]. `None` for a brush without random values and
+/// when the brush draws nothing along `bp`.
+pub fn random_reach(brush: &Brush, bp: &BezPath, stroke: &StrokeLayer, art_box: impl FnOnce(&Node) -> Option<Rect>) -> Option<f64> {
+    let brush = with_stroke_settings(brush, stroke);
+    let w = stroke_weight(stroke);
+    let drawn = || !track::tracks(bp, tolerance(w)).is_empty();
+    match &brush.kind {
+        BrushKind::Calligraphic(c) => calli::random_reach(c, w).filter(|_| drawn()),
+        BrushKind::Bristle(b) => drawn().then(|| calli::bristle_reach(b, w, stroke)),
+        BrushKind::Scatter(s) => warp::random_reach(s, bp, w, stroke, art_box),
+        BrushKind::Art(_) | BrushKind::Pattern(_) => None,
+    }
 }
 
 /// The brush a stroke draws with: the stroke's own brush settings replace the brush's values,
@@ -1511,7 +1556,7 @@ fn stroke_pieces_at(
     bp: &BezPath,
     stroke: &StrokeLayer,
     plate: Option<&vectorcraft_doc::BrushPlate>,
-    (origin, source_path): (craft_geom::Vec2, Option<&BezPath>),
+    (origin, source_path, values): (craft_geom::Vec2, Option<&BezPath>, Option<&mut ContourValues>),
     (budget, room): (&mut BrushSymbolBudget<'_>, &mut usize),
 ) -> (Vec<Node>, BlendMode) {
     let brush = with_stroke_settings(brush, stroke);
@@ -1520,18 +1565,21 @@ fn stroke_pieces_at(
     let owner = stroke.brush_placement.as_deref().and_then(|key| doc.placed_brush_owner(key)).unwrap_or(doc);
     let name = brush.name.as_str();
     let seed_name = owner.unknown.get(SEED_NAMES).and_then(|names| names.get(name)).and_then(serde_json::Value::as_str).unwrap_or(name);
-    let seed_of = |salt| match source_path {
-        Some(source) => track::seed_of(source, salt, craft_geom::Vec2::ZERO),
-        None => track::seed_of(bp, salt, origin),
+    let salt = if matches!(brush.kind, BrushKind::Scatter(_)) { seed_name } else { name };
+    let mut own = ContourValues::default();
+    let ContourValues { seed, rng, anchors } = values.unwrap_or(&mut own);
+    let mut stroke_seed = || {
+        *seed.get_or_insert_with(|| match source_path {
+            Some(source) => track::seed_of(source, salt, craft_geom::Vec2::ZERO),
+            None => track::seed_of(bp, salt, origin),
+        })
     };
-    let seed = std::cell::OnceCell::new();
-    let scatter_seed = || *seed.get_or_init(|| seed_of(seed_name));
     let mut out = match &brush.kind {
-        BrushKind::Calligraphic(c) => calli::calligraphic(c, bp, w, stroke, seed_of(name)),
-        BrushKind::Bristle(b) => calli::bristle(b, bp, w, stroke, seed_of(name)),
+        BrushKind::Calligraphic(c) => calli::calligraphic(c, bp, w, stroke, stroke_seed()),
+        BrushKind::Bristle(b) => calli::bristle(b, bp, w, stroke, rng.get_or_insert_with(|| track::Rng::new(stroke_seed()))),
         BrushKind::Art(a) => warp::art(a, bp, w, stroke, origin, room),
-        BrushKind::Scatter(s) => warp::scatter(s, bp, w, stroke, scatter_seed(), room),
-        BrushKind::Pattern(p) => warp::pattern(p, bp, w, stroke, origin, room),
+        BrushKind::Scatter(s) => warp::scatter(s, bp, w, stroke, rng.get_or_insert_with(|| track::Rng::new(stroke_seed())), anchors, room),
+        BrushKind::Pattern(p) => warp::pattern(p, bp, w, stroke, origin, anchors, room),
     };
     let colorization = brush.kind.colorization();
     // Attribution follows only solid paints that colorization changes. Gradient and pattern
@@ -1572,13 +1620,13 @@ fn stroke_pieces_at(
     // One piece per copy, in the order the copies run along the path.
     if let BrushKind::Scatter(s) = &brush.kind {
         if s.hue_jitter > 0.0 {
-            colorize::jitter_hues(&mut out, s.hue_jitter, scatter_seed());
+            colorize::jitter_hues(&mut out, s.hue_jitter, stroke_seed());
         }
         if s.saturation_jitter > 0.0 {
-            colorize::jitter_saturations(&mut out, s.saturation_jitter, scatter_seed());
+            colorize::jitter_saturations(&mut out, s.saturation_jitter, stroke_seed());
         }
         if s.brightness_jitter > 0.0 {
-            colorize::jitter_brightnesses(&mut out, s.brightness_jitter, scatter_seed());
+            colorize::jitter_brightnesses(&mut out, s.brightness_jitter, stroke_seed());
         }
     }
     leave_out_brushed(doc, &mut out, &mut Known::new());

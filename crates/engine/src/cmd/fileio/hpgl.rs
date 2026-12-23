@@ -135,7 +135,7 @@ fn with_plotted<T>(doc: &Document, p: &Value, f: impl FnOnce(&Document, Vec<Rect
     let doc = &*doc.without_template_sublayers();
     let use_artboards = super::encode::use_artboards(C, p)?;
     if use_artboards == Some(false)
-        && let Some((art, q)) = super::encode::art_page(C, doc, p, |n| vectorcraft_cad::hpgl::write::plots_nothing(doc, n))?
+        && let Some((art, q)) = super::encode::art_page(C, format.id, doc, p, |n| vectorcraft_cad::hpgl::write::plots_nothing(doc, n))?
     {
         let (_, regions) = boards(&art, &q, None)?;
         return f(&art, regions);

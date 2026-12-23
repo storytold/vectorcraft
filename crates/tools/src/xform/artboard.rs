@@ -352,7 +352,8 @@ fn create_artboard(r: Rect) -> Vec<Action> {
 /// on the object to count as a click on that artboard.
 const SAME_AS_ARTBOARD_PX: f64 = 1.0;
 
-/// The object under the pointer and its finite visible bounds within the isolation scope.
+/// The object under the pointer within the isolation scope, and the finite bounds an artboard fits it
+/// to ([`ToolContext::fit_bounds`]).
 /// Read-only discovery includes locked art for targeting
 /// existing boards; fitting uses editable art only.
 fn object_art(cx: &ToolContext, p: Point, read_only: bool) -> Option<(NodeId, Rect)> {
@@ -366,7 +367,8 @@ fn object_art(cx: &ToolContext, p: Point, read_only: bool) -> Option<(NodeId, Re
         return None;
     }
     let id = hit.top_object(cx.isolation);
-    cx.doc.bounds_of(&[id], true).filter(|r| [r.x0, r.y0, r.x1, r.y1].iter().all(|n| n.is_finite())).map(|r| (id, r))
+    let bounds = cx.fit_bounds.map_or_else(|| cx.doc.bounds_of(&[id], true), |fit| fit(id));
+    bounds.filter(|r| [r.x0, r.y0, r.x1, r.y1].iter().all(|n| n.is_finite())).map(|r| (id, r))
 }
 
 /// What a plain press on art under `p` stands for.
@@ -374,10 +376,11 @@ fn object_art(cx: &ToolContext, p: Point, read_only: bool) -> Option<(NodeId, Re
 enum ArtPress {
     /// Released as a click, it fits a new artboard to these bounds.
     Fit(Rect),
-    /// An artboard already has the art's bounds (each edge within [`SAME_AS_ARTBOARD_PX`]), as an
-    /// opened PDF page's art does: the press is on that artboard (the topmost such one), which a
-    /// click selects and a drag moves (unless it is locked), instead of a second artboard on top
-    /// of it. Handles and add buttons still take the press first.
+    /// An artboard already has the bounds a click would fit, or the art's visual bounds without its
+    /// brush art and effects (each edge within [`SAME_AS_ARTBOARD_PX`]), as an opened PDF page's art
+    /// does: the press is on that artboard (the topmost such one), which a click selects and a drag
+    /// moves (unless it is locked), instead of a second artboard on top of it. Handles and add
+    /// buttons still take the press first.
     Board(usize, NodeId),
 }
 
@@ -385,17 +388,19 @@ enum ArtPress {
 /// editable-only discovery for fitting or targeting art beneath a locked object.
 fn art_press(cx: &ToolContext, p: Point) -> Option<ArtPress> {
     let same = cx.tol(SAME_AS_ARTBOARD_PX);
-    let board_for = |r: Rect| {
-        let matches = |a: Rect| [(a.x0, r.x0), (a.y0, r.y0), (a.x1, r.x1), (a.y1, r.y1)].iter().all(|(u, v)| (u - v).abs() <= same);
-        cx.doc.artboards.iter().rposition(|a| matches(a.rect))
+    let matches = |a: Rect, r: Rect| [(a.x0, r.x0), (a.y0, r.y0), (a.x1, r.x1), (a.y1, r.y1)].iter().all(|(u, v)| (u - v).abs() <= same);
+    // An artboard the art fills also matches when brush art or an effect reaches past its edges.
+    let board_for = |id: NodeId, r: Rect| {
+        let filled = cx.doc.bounds_of(&[id], true);
+        cx.doc.artboards.iter().rposition(|a| matches(a.rect, r) || filled.is_some_and(|f| matches(a.rect, f)))
     };
     if let Some((id, r)) = object_art(cx, p, true)
-        && let Some(i) = board_for(r)
+        && let Some(i) = board_for(id, r)
     {
         return Some(ArtPress::Board(i, id));
     }
     object_art(cx, p, false).and_then(|(id, r)| {
-        board_for(r).map(|i| ArtPress::Board(i, id)).or_else(|| (r.width() >= MIN_SIDE && r.height() >= MIN_SIDE).then_some(ArtPress::Fit(r)))
+        board_for(id, r).map(|i| ArtPress::Board(i, id)).or_else(|| (r.width() >= MIN_SIDE && r.height() >= MIN_SIDE).then_some(ArtPress::Fit(r)))
     })
 }
 

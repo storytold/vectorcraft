@@ -312,10 +312,15 @@ pub struct Renderer {
     /// let go when a frame ends.
     pub(crate) pass_bounds: PtrMap<usize, (Arc<Node>, Option<Rect>)>,
     /// The painted objects' bounds in a layer's evaluated Pathfinder and geometry art, by the
-    /// layer held in its document: kept for a pass over artboards, let go when a frame ends.
+    /// layer held in its document: kept for a pass over artboards, let go when a frame ends. They
+    /// hold the objects' brush art, so all go when placed files are read or let go, or the fonts or
+    /// the plug-ins change.
     pub(crate) pass_pieces: PtrMap<usize, (Arc<Node>, Arc<[Rect]>)>,
+    /// The brush art bounds of the objects measured for Fit to Artwork Bounds, by the object: kept
+    /// for a pass over artboards, with the same external-input invalidation as `pass_pieces`.
+    pub(crate) pass_brushes: encode::KeptBrushArt,
     /// Filtered retained Pathfinder result trees by source identity, kept for one measurement
-    /// pass, with the same external-input invalidation as `pass_pieces`.
+    /// pass, with the same external-input invalidation as `pass_bounds`.
     pub(crate) pass_result_art: PtrMap<usize, (Arc<Node>, Arc<Node>)>,
     /// The 3D effects' art among the art `fx_art` made, by its address, with the art (weakly: what
     /// keeps the art is `fx_arts` and `measured`) and its bounds once measured. An entry is added
@@ -510,7 +515,8 @@ mod text_geom;
 mod threads;
 
 pub use bounds::{
-    drawn_bounds, drawn_bounds_with, drawn_outline, drawn_outlines, effect_bounds, painted_bounds, painted_bounds_with, rasterize_stage,
+    drawn_bounds, drawn_bounds_with, drawn_outline, drawn_outlines, effect_bounds, output_bounds, painted_bounds, painted_bounds_with,
+    rasterize_stage,
 };
 pub use frame::FrameStats;
 use frame::{

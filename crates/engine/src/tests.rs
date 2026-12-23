@@ -182,7 +182,7 @@ mod plugins;
 mod prefs;
 mod prefs_file;
 mod prefs_roots;
-mod previewbounds;
+pub(super) mod previewbounds;
 mod print;
 mod printadvanced;
 mod printppd;

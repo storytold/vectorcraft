@@ -939,6 +939,7 @@ pub(crate) mod testutil {
             deferred_text_preview: false,
             selection: s,
             cancel_selection: None,
+            fit_bounds: None,
             zoom: 1.0,
             marquee_mode: MarqueeMode::Touching,
             isolation: None,

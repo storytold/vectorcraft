@@ -262,7 +262,7 @@ fn pages(doc: &Document, set: &Settings, saving: bool) -> Result<(Vec<Page>, boo
     let corner = |r: Rect| Point::new(r.x0, r.y1);
     let art = |art: Rect| (None, art, doc.artboards.first().map_or(corner(art), |a| corner(a.rect)));
     // The visible art's bounds; for Save with no visible art, the first artboard (true).
-    let visible = || match vectorcraft_render::encode::art_bounds(doc) {
+    let visible = || match vectorcraft_render::encode::output_bounds(doc) {
         Some(bounds) => Some((bounds, false)),
         None if saving => doc.artboards.first().map(|a| (a.rect, true)),
         None => None,
