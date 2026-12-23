@@ -140,6 +140,10 @@ pub(crate) struct Interp<'a> {
     /// The program is in the legacy Illustrator format: its group operators `u` … `U` (at the top
     /// level, whatever its prolog defines them as) are groups (see the module docs of `import`).
     pub illustrator: bool,
+    /// One of VectorCraft's own writers wrote the program. It writes `Interpolate false` for the
+    /// document's pixelated images and nothing for the others, so an image without the entry is
+    /// smoothed, as it was in the document.
+    pub own_file: bool,
     /// Procedures that are read-only: those `bind` went into inside another procedure, and those
     /// given to `readonly`, `executeonly` or `noaccess`. `bind` leaves them alone (PLRM 3rd ed.,
     /// `bind` in chapter 8), so a procedure bound when it was defined keeps the names it didn't
@@ -282,6 +286,7 @@ impl<'a> Interp<'a> {
             saved: vec![],
             out,
             illustrator: false,
+            own_file: false,
             readonly: HashSet::new(),
         }
     }

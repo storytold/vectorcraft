@@ -282,10 +282,7 @@ fn collect(doc: &Document, opts: &RenderOptions, mode: LayerMode, n: &Arc<Node>,
             clips.pop();
         }
         NodeKind::Image(im)
-            if !n.is_distorted_image()
-                && !n.colorize_overprints()
-                && !n.extras().pixelated
-                && crate::renderer::image_tint(doc, n, Ink::Display, None).is_some() =>
+            if !n.is_distorted_image() && !n.colorize_overprints() && crate::renderer::image_tint(doc, n, Ink::Display, None).is_some() =>
         {
             out.push(((im.width, im.height, im.xf.as_coeffs().map(f64::to_bits)), clips.clone(), n.clone()));
         }

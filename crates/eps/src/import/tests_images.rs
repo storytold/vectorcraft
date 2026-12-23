@@ -640,16 +640,18 @@ fn the_data_of_an_image_too_large_to_read_is_skipped() {
 fn an_image_over_the_pixel_cap_is_read_at_a_lower_resolution() {
     // 9000 × 8000 one-bit samples, every row the same: its left half ones, painted.
     let row = format!("{}{}", "ff".repeat(563), "00".repeat(562));
-    let r = read(&format!("0 0 1 setrgbcolor 90 80 scale 9000 8000 true [9000 0 0 -8000 0 8000] <{row}> imagemask"));
+    let r = read(&format!("0 0 1 setrgbcolor 13500 12000 scale 9000 8000 true [9000 0 0 -8000 0 8000] <{row}> imagemask"));
     assert!(r.warnings.iter().any(|w| w.contains("lower resolution")), "{:?}", r.warnings);
     let image = all(&r.document).into_iter().find(|n| matches!(n.kind, NodeKind::Image(_))).expect("an image");
     assert!(image.extras().colorize.is_some());
     let NodeKind::Image(im) = &image.kind else { panic!("an image") };
     assert_eq!((im.width, im.height), (4500, 4000));
-    // Its 4500 × 4000 pixels cover the 90 × 80 points the image does.
+    // Its 4500 × 4000 pixels cover the 13,500 × 12,000 points the image does.
     let corner = im.xf * kurbo::Point::new(4500.0, 4000.0);
     let origin = im.xf * kurbo::Point::ZERO;
-    assert!(((corner - origin).x.abs() - 90.0).abs() < 1e-6 && ((corner - origin).y.abs() - 80.0).abs() < 1e-6, "{:?}", im.xf);
+    assert!(((corner - origin).x.abs() - 13500.0).abs() < 1e-6 && ((corner - origin).y.abs() - 12000.0).abs() < 1e-6, "{:?}", im.xf);
+    // Its own samples are 1.5 points across, too fine for hard pixels, though those read are 3.
+    assert!(!image.extras().pixelated);
     // Left half painted (black in the grayscale image the fill color colorizes), right half not.
     assert_eq!(pixel(&r.document, 100, 2000)[0], 0);
     assert_eq!(pixel(&r.document, 4400, 2000)[0], 255);
@@ -893,4 +895,162 @@ fn a_one_bit_image_stays_an_opaque_image() {
     assert_eq!(image.extras().colorize, None);
     let px = pixels(&r, 8, 1);
     assert_eq!((px[0], px[7]), ([255, 255, 255, 255], [0, 0, 0, 255]));
+}
+
+/// Whether image `n` and its opacity mask, when it has one, are drawn with hard pixels.
+fn hard_pixels(n: &Node) -> (bool, Option<bool>) {
+    (n.extras().pixelated, n.extras().mask.as_ref().map(|m| m.art.extras().pixelated))
+}
+
+/// Without `Interpolate` (PLRM 3rd ed. §4.10: false by default) an image enlarged to coarse
+/// pixels is drawn with hard pixels, as PostScript paints it; with `Interpolate true`, or finer
+/// pixels (a photo), it is smoothed as placed images are. A coarse CMYK image's opacity mask
+/// keeps the same hard edges.
+#[test]
+fn coarse_images_without_interpolate_draw_hard_pixels() {
+    let pixelated = |program: &str| hard_pixels(&first_image(&read(program)));
+    let dict = |extra: &str, (w, h): (f64, f64)| {
+        format!(
+            "{w} {h} scale /DeviceGray setcolorspace << /ImageType 1 /Width 2 /Height 2 /BitsPerComponent 8 {extra} \
+             /Decode [0 1] /ImageMatrix [2 0 0 -2 0 2] /DataSource <00ff ff00> >> image"
+        )
+    };
+    // 2 × 2 pixels over 100 points: 50 points a pixel.
+    let large = (100.0, 100.0);
+    assert_eq!(pixelated(&dict("", large)), (true, None));
+    assert_eq!(pixelated(&dict("/Interpolate false", large)), (true, None));
+    assert_eq!(pixelated(&dict("/Interpolate true", large)), (false, None));
+    // The operand forms, which have no such entry, and an image mask, colorized or in a pattern.
+    assert_eq!(pixelated("100 100 scale 2 2 1 [2 0 0 -2 0 2] {<40c0>} image"), (true, None));
+    let stencil = "100 100 scale 2 2 true [2 0 0 -2 0 2] {<40c0>} imagemask";
+    assert_eq!(pixelated(stencil), (true, None));
+    let pattern = "<< /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 4 4] /XStep 4 /YStep 4 \
+                   /PaintProc { pop 1 0 0 setrgbcolor 0 0 2 2 rectfill } >> matrix makepattern setpattern";
+    assert_eq!(pixelated(&format!("{pattern} {stencil}")), (true, None));
+    // At exactly 2 points a pixel it is coarse; just under, or coarse one way only, it isn't.
+    assert_eq!(pixelated(&dict("", (4.0, 4.0))), (true, None));
+    // 61 samples over 122 points: 2 points each, a hair less once the matrix is inverted.
+    assert_eq!(pixelated(&format!("122 122 scale 61 61 1 [61 0 0 -61 0 61] <{}> image", "a5".repeat(8 * 61))), (true, None));
+    assert_eq!(pixelated(&dict("", (3.98, 3.98))), (false, None));
+    assert_eq!(pixelated(&dict("", (100.0, 3.98))), (false, None));
+    // The size counts as drawn, turned a quarter turn here.
+    assert_eq!(pixelated(&format!("50 50 translate 90 rotate {}", dict("", (4.0, 4.0)))), (true, None));
+    // A CMYK image with transparent pixels: its mask too.
+    let cmyk = "100 100 scale /DeviceCMYK setcolorspace << /ImageType 4 /Width 2 /Height 1 /BitsPerComponent 8 \
+                /MaskColor [0 0 0 0] /Decode [0 1 0 1 0 1 0 1] /ImageMatrix [2 0 0 -1 0 1] /DataSource <00000000 ff000000> >> image";
+    assert_eq!(pixelated(cmyk), (true, Some(true)));
+}
+
+/// An image in a tiling pattern's cell is as coarse as the pattern draws it, not as its size in
+/// the cell's own space; a pattern in the cell of another is measured through both.
+#[test]
+fn an_image_in_a_pattern_cell_is_coarse_as_the_pattern_draws_it() {
+    let marks = |program: &str| -> Vec<bool> {
+        let r = read(program);
+        let images = r.document.patterns.iter().flat_map(|p| &p.art).filter(|n| matches!(n.kind, NodeKind::Image(_)));
+        images.map(|n| n.extras().pixelated).collect()
+    };
+    // A 2 × 2 image over the whole cell, `size` units across.
+    let cell = |size: f64| {
+        format!(
+            "/P << /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 {size} {size}] /XStep {size} /YStep {size} \
+             /PaintProc {{ pop {size} {size} scale 2 2 8 [2 0 0 -2 0 2] {{<00ffff00>}} image }} >> def "
+        )
+    };
+    let paint = |k: f64| format!("P [{k} 0 0 {k} 0 0] makepattern setpattern 0 0 100 100 rectfill");
+    assert_eq!(marks(&format!("{}{}", cell(1.0), paint(20.0))), [true], "10 points a pixel, half a unit in the cell");
+    assert_eq!(marks(&format!("{}{}", cell(1000.0), paint(0.002))), [false], "1 point a pixel, 500 units in the cell");
+    // The cell of an outer pattern, itself drawn 10 times larger, painted with the inner one.
+    let outer = "/Q << /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 4 4] /XStep 4 /YStep 4 \
+                 /PaintProc { pop P [2 0 0 2 0 0] makepattern setpattern 0 0 4 4 rectfill } >> def \
+                 Q [10 0 0 10 0 0] makepattern setpattern 0 0 100 100 rectfill";
+    assert_eq!(marks(&format!("{}{outer}", cell(1.0))), [true], "10 points a pixel through both");
+}
+
+/// The image and the mask of an ImageType 3 each have their own `Interpolate`. A CMYK image's mask
+/// is always its opacity mask; an RGB image keeps its transparent pixels in itself, and has an
+/// opacity mask only when one of the two is smoothed and the other isn't.
+#[test]
+fn a_masked_image_and_its_mask_are_each_smoothed_by_their_own_interpolate() {
+    let masked = |space: &str, n: usize, image: bool, mask: bool, scale: f64| {
+        let (decode, data) = ("0 1 ".repeat(n), "c0".repeat(2 * n));
+        read(&format!(
+            "/{space} setcolorspace {scale} {scale} scale << /ImageType 3 /InterleaveType 3 \
+             /DataDict << /ImageType 1 /Width 2 /Height 1 /BitsPerComponent 8 /Decode [{decode}] /ImageMatrix [2 0 0 -1 0 1] \
+             /DataSource <{data}> /Interpolate {image} >> \
+             /MaskDict << /ImageType 1 /Width 2 /Height 1 /BitsPerComponent 1 /Decode [0 1] /ImageMatrix [2 0 0 -1 0 1] \
+             /DataSource <40> /Interpolate {mask} >> >> image"
+        ))
+    };
+    for (image, mask) in [(false, false), (false, true), (true, false), (true, true)] {
+        let cmyk = first_image(&masked("DeviceCMYK", 4, image, mask, 50.0));
+        assert_eq!(hard_pixels(&cmyk), (!image, Some(!mask)), "CMYK, image {image}, mask {mask}");
+        let r = masked("DeviceRGB", 3, image, mask, 50.0);
+        let rgb = first_image(&r);
+        let own = (image != mask).then_some(!mask);
+        assert_eq!(hard_pixels(&rgb), (!image, own), "RGB, image {image}, mask {mask}");
+        // The first pixel paints, the second is masked out: by the image itself or by its mask.
+        let alpha: Vec<u8> = pixels(&r, 2, 1).iter().map(|p| p[3]).collect();
+        match &rgb.extras().mask {
+            Some(m) => assert_eq!((alpha, gray_samples(&r, &m.art)), (vec![255, 255], vec![255, 0])),
+            None => assert_eq!(alpha, [255, 0]),
+        }
+    }
+    // Fine pixels: neither is drawn hard, so the transparent pixels stay in the image.
+    assert_eq!(hard_pixels(&first_image(&masked("DeviceRGB", 3, false, true, 1.0))), (false, None));
+}
+
+/// The mask of an ImageType 3 that is finer than its image keeps its own resolution as the image's
+/// opacity mask, over the same area. It was read at the image's, which cut the outline of a photo's
+/// silhouette into the image's pixels.
+#[test]
+fn a_mask_finer_than_its_image_keeps_its_own_resolution() {
+    // Two 50-point pixels cut out by a mask of 100 samples of 1 point: the first 30 paint.
+    let bits: Vec<u8> = (0..100).map(|i| if i < 30 { 0 } else { 255 }).collect();
+    let mask: String = bits.iter().map(|v| format!("{v:02x}")).collect();
+    for (space, data) in [("DeviceRGB", "c0".repeat(6)), ("DeviceCMYK", "c0".repeat(8))] {
+        let decode = "0 1 ".repeat(data.len() / 4);
+        let r = read(&format!(
+            "/{space} setcolorspace 100 100 scale << /ImageType 3 /InterleaveType 3 \
+             /DataDict << /ImageType 1 /Width 2 /Height 1 /BitsPerComponent 8 /Decode [{decode}] /ImageMatrix [2 0 0 -1 0 1] /DataSource <{data}> >> \
+             /MaskDict << /ImageType 1 /Width 100 /Height 1 /BitsPerComponent 8 /Decode [0 1] /ImageMatrix [100 0 0 -1 0 1] \
+             /DataSource <{mask}> >> >> image"
+        ));
+        let n = first_image(&r);
+        assert_eq!(hard_pixels(&n), (true, Some(false)), "{space}: the image's squares, the mask's fine outline");
+        let art = &n.extras().mask.as_ref().unwrap().art;
+        assert_eq!(gray_samples(&r, art), bits.iter().map(|v| 255 - v).collect::<Vec<_>>(), "{space}");
+        let (a, b) = (n.geometric_bounds().unwrap(), art.geometric_bounds().unwrap());
+        assert!((a.x0 - b.x0).abs() < 1e-6 && (a.x1 - b.x1).abs() < 1e-6 && (a.y0 - b.y0).abs() < 1e-6 && (a.y1 - b.y1).abs() < 1e-6, "{space}");
+    }
+}
+
+/// A file VectorCraft wrote (a legacy `.ai` by its prolog, an EPS by its creator) says
+/// `Interpolate false` for the images its document draws with hard pixels, so its other images
+/// stay smooth however coarse, as they were; the same program from elsewhere draws hard pixels.
+#[test]
+fn coarse_images_of_a_file_vectorcraft_wrote_stay_smooth() {
+    let pixelated = |header: &str, image: &str| {
+        let file = format!("%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 100 100\n{header}%%EndComments\n100 100 scale {image}\nshowpage\n%%EOF\n");
+        first_image(&import(file.as_bytes()).unwrap()).extras().pixelated
+    };
+    let operands = "2 2 8 [2 0 0 -2 0 2] {<00ffff00>} image";
+    let dict = |extra: &str| {
+        format!(
+            "/DeviceGray setcolorspace << /ImageType 1 /Width 2 /Height 2 /BitsPerComponent 8 /Decode [0 1] /ImageMatrix [2 0 0 -2 0 2] \
+             {extra} /DataSource <00ffff00> >> image"
+        )
+    };
+    let legacy = format!("%%DocumentSuppliedResources: procset {}\n", crate::legacy_ai::PROCSET);
+    for own in [&*legacy, "%%Creator: VectorCraft 0.25.2\n"] {
+        assert!(!pixelated(own, operands), "{own}");
+        assert!(!pixelated(own, &dict("")), "{own}");
+        assert!(pixelated(own, &dict("/Interpolate false")), "{own}");
+        // The entry marks a fine image too: half a point a pixel.
+        assert!(pixelated(own, &format!("0.01 0.01 scale {}", dict("/Interpolate false"))), "{own}");
+    }
+    for other in ["", "%%DocumentSuppliedResources: procset Another_Prolog 1.0 0\n", "%%Creator: Another App 1.0\n"] {
+        assert!(pixelated(other, operands), "{other}");
+        assert!(pixelated(other, &dict("")), "{other}");
+    }
 }

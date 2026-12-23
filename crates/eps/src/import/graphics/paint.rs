@@ -240,13 +240,18 @@ impl Interp<'_> {
             return Ok(Paint::solid(Color::gray(0.5)));
         }
         let paint = under.clone();
+        // Images in the cell are measured as this first use of the pattern draws them.
+        let around = self.out.cell;
+        self.out.cell = around * m;
         let art = self.draw_apart(Rect::new(x0, y0, x1, y1).abs(), |it| {
             if let Some(p) = paint {
                 it.g.paint = p;
             }
             it.push(Obj::Dict(d.clone()))?;
             it.call(proc)
-        })?;
+        });
+        self.out.cell = around;
+        let art = art?;
         if art.is_empty() {
             return Ok(Paint::None);
         }

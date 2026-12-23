@@ -152,6 +152,9 @@ pub(crate) struct Out {
     pub(super) tilings: HashMap<u64, Vec<Tiling>>,
     /// How deep art drawn apart (a pattern's cell, a Type 3 glyph) is nested.
     pub apart: u32,
+    /// The space art is drawn in → the document: a pattern cell's placement by its pattern (and
+    /// by those around it) while the cell is drawn, else the identity.
+    pub cell: Affine,
     /// The glyphs of fonts the file carries for families that aren't available, gathered for the
     /// fonts kept with the document (see `file_fonts`).
     pub file_glyphs: super::super::file_fonts::FileFontGlyphs,
@@ -204,6 +207,7 @@ impl Out {
             shadings: HashSet::new(),
             tilings: HashMap::new(),
             apart: 0,
+            cell: Affine::IDENTITY,
             file_glyphs: Default::default(),
         }
     }
