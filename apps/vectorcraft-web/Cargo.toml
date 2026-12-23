@@ -29,10 +29,10 @@ egui_extras = { workspace = true }
 eframe = { workspace = true, features = ["default_fonts", "wgpu", "accesskit"] }
 vectorcraft-overlay-gpu = { workspace = true }
 # The page command API (storytold/craft-libs#413): the request plumbing behind window.vectorcraft.
-craft-web-api = { git = "https://github.com/storytold/craft-libs", rev = "59c0e2aa44c611072db2be459eeb1816b2449b18", version = "0.1.0" }
+craft-web-api = { git = "https://github.com/storytold/craft-libs", rev = "a8ba3ce5f11e1067a24a4c3cf593abf52cd7b8ce", version = "0.1.0" }
 # The host messages a page that runs the app exchanges with it (storytold/craft-libs#358): files
 # in, saves out, unsaved changes; `host`.
-craft-web-host = { git = "https://github.com/storytold/craft-libs", rev = "59c0e2aa44c611072db2be459eeb1816b2449b18", version = "0.1.0" }
+craft-web-host = { git = "https://github.com/storytold/craft-libs", rev = "a8ba3ce5f11e1067a24a4c3cf593abf52cd7b8ce", version = "0.1.0" }
 
 # The browser supplies randomness for PDF encryption and scripts.
 getrandom = { version = "0.4", features = ["wasm_js"] }
