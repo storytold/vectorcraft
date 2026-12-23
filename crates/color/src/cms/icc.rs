@@ -543,6 +543,25 @@ impl IccProfile {
         Some(out.map(unit))
     }
 
+    /// [`Self::to_rgb_of`] for a run of pixels: `v` holds this profile's channels a pixel, `out`
+    /// three values a pixel. `None` when they don't hold the same number of whole pixels, `dest`
+    /// isn't RGB or no transform can be built.
+    pub fn to_rgb_pixels_of(&self, dest: &IccProfile, v: &[f32], out: &mut [f32], intent: Intent, bpc: bool) -> Option<()> {
+        let n = self.channels();
+        if !v.len().is_multiple_of(n) || out.len() != v.len() / n * 3 {
+            return None;
+        }
+        let t = self.direct_xf(dest, intent, bpc && intent != Intent::AbsoluteColorimetric)?;
+        let v: Vec<f32> = v.iter().map(|v| unit(*v)).collect();
+        t.to_linear.convert_f32(&v, n, out, 3, false).ok()?;
+        if let Some(to_dest) = &t.to_dest {
+            let linear: Vec<f32> = out.iter().map(|x| unit(if t.black > 0.0 { (x - t.black) / (1.0 - t.black) } else { *x })).collect();
+            to_dest.convert_f32(&linear, 3, out, 3, false).ok()?;
+        }
+        out.iter_mut().for_each(|x| *x = unit(*x));
+        Some(())
+    }
+
     /// Convert a device pixel to D50 Lab through the linear transform into ProPhoto RGB.
     pub(super) fn to_d50_lab(&self, v: &[f32], intent: Intent, bpc: bool) -> Option<(lab::Lab, bool)> {
         if v.len() != self.channels() {

@@ -399,9 +399,11 @@ fn is_modified(r: &Value) -> bool {
     status_is(r, "modified") || (r["preview"] == true && !status_is(r, "missing"))
 }
 
+/// The status bar shows the line `done` makes of the reply `r` with the reply's `warnings`, or the
+/// error.
 fn report(app: &mut VectorcraftApp, r: Result<Value, String>, done: impl FnOnce(&Value) -> String) {
     let msg = match r {
-        Ok(v) => done(&v),
+        Ok(v) => with_warnings(done(&v), &v),
         Err(e) => e,
     };
     app.status(msg);
@@ -418,9 +420,13 @@ pub(crate) fn updated_status(n: usize) -> String {
 }
 
 pub(crate) fn update_reply_status(reply: &Value) -> String {
-    let count = updated_status(reply["updated"].as_array().map_or(0, Vec::len));
+    with_warnings(updated_status(reply["updated"].as_array().map_or(0, Vec::len)), reply)
+}
+
+/// The status bar's line `status` with the `warnings` of a command's reply after it.
+fn with_warnings(status: String, reply: &Value) -> String {
     let warnings = reply["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(". ");
-    if warnings.is_empty() { count } else { format!("{count}. {warnings}") }
+    if warnings.is_empty() { status } else { format!("{status}. {warnings}") }
 }
 
 /// The status bar's line for `n` relinked images, naming the files `missed` that weren't found.
@@ -972,7 +978,7 @@ fn act(app: &mut VectorcraftApp, act: Act, target: Option<u64>) {
         }
         Act::Update => {
             let r = app.run("links.update", json!({ "ids": f.modified() }));
-            report(app, r, update_reply_status);
+            report(app, r, |v| updated_status(v["updated"].as_array().map_or(0, Vec::len)));
         }
         Act::Edit => crate::menus::invoke(app, "links.editOriginal", file_arg()),
         Act::Reveal => crate::menus::invoke(app, "links.reveal", file_arg()),

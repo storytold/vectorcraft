@@ -91,7 +91,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Replace Image",
             [],
             None,
-            "{ids: [canvas image ids], dataBase64: raster file bytes} replace the images with embedded pixels, keeping their ids and fitting their new aspect ratio inside their old bounds. Distorted images keep their corners. One undo step → {replaced: [ids], warnings?: [a .pcraft document read only as its reduced preview]}",
+            "{ids: [canvas image ids], dataBase64: raster file bytes} replace the images with embedded pixels, keeping their ids and fitting their new aspect ratio inside their old bounds. Distorted images keep their corners. Color Settings' policies apply to the pixels, as file.place applies them to an embedded image. One undo step → {replaced: [ids], warnings?: [a .pcraft document read only as its reduced preview; an image that kept its own colors though a policy asked for a change]}",
             has_doc,
             replace_embedded
         ),
@@ -118,7 +118,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Embed Image",
             [],
             None,
-            "{ids?: [image or placed document ids] (default: the selected linked ones)} break the links (the Links panel's Break Link): images keep the linked files' pixels in the document; a placed document becomes an editable copy of its art, as placing its file without link gives (its symbols, patterns, swatches and images joining the document). An image whose file can't be found and that shows the saved preview, or a placed document whose file can't be read or changed, stays linked: relink or update it first. An image placed from a DCS file can't be embedded (an error, and nothing changes). An image changed by Perspective Distort or Free Distort keeps its corners. One undo step → {embedded: [ids], missing: [ids]}",
+            "{ids?: [image or placed document ids] (default: the selected linked ones)} break the links (the Links panel's Break Link): images keep the linked files' pixels in the document; a placed document becomes an editable copy of its art, as placing its file without link gives (its symbols, patterns, swatches and images joining the document). An image whose file can't be found and that shows the saved preview, or a placed document whose file can't be read or changed, stays linked: relink or update it first. An image placed from a DCS file can't be embedded (an error, and nothing changes). An image changed by Perspective Distort or Free Distort keeps its corners. Color Settings' policies now in force apply to the embedded pixels, as file.place applies them to an embedded image. One undo step → {embedded: [ids], missing: [ids], warnings?: [an image that kept its own colors though a policy asked for a change]}",
             has_doc,
             embed
         ),
@@ -2402,13 +2402,13 @@ fn replace_embedded(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let data = text_param(p, "dataBase64", C)?.ok_or_else(|| bad(C, "give dataBase64"))?;
     let bytes = vectorcraft_format::base64_decode(data).ok_or_else(|| bad(C, "bad dataBase64"))?;
-    let mut img = fileio::raster_image(&bytes)?;
+    let (mut img, kept_colors) = fileio::ImagePolicies::of(doc).embedded(fileio::raster_image(&bytes)?)?;
     img.blob = readable_and_kept(img.blob, kept_unread(&bytes), false)?;
-    let note = img.note.clone();
+    let warnings: Vec<String> = img.note.clone().into_iter().chain(kept_colors).collect();
     s.edit("Replace Image", |d, _| install_with(d, &ids, None, img, Some(Preserve::Fit), None, false))?;
     let mut out = json!({ "replaced": ids_json(&ids) });
-    if let Some(note) = note {
-        out["warnings"] = json!([note]);
+    if !warnings.is_empty() {
+        out["warnings"] = json!(warnings);
     }
     Ok(out)
 }
@@ -4201,8 +4201,33 @@ fn embed(s: &mut Session, p: &Value) -> Result<Value> {
     // Images showing their preview take their file's pixels first.
     let (mut done, mut reads) = (vec![], vec![]);
     let mut image_reads = ImageReads::new();
+    // Color Settings' policies apply to the images embedded: the ones they change, by old key.
+    let policies = fileio::ImagePolicies::of(&st.doc);
+    let (mut recolored, mut warnings) = (BTreeMap::new(), vec![]);
+    // The colors the color masks of those images hide, in the numbers of their new pixels.
+    let mut hidden = vec![];
+    let hides = |ids: &[NodeId], blob: &ImageBlob| -> Vec<(NodeId, Vec<[u8; 3]>)> {
+        let mask = |id: &NodeId| stored(&doc, *id).and_then(Document::color_mask_of).filter(|m| !m.colors.is_empty());
+        ids.iter().filter_map(|id| Some((*id, policies.picked_colors(blob, &mask(id)?.colors)?))).collect()
+    };
     for g in groups(&st.doc, Some(&ids)) {
         if !previewing(&st.doc, &g.key) {
+            if let Some(blob) = st.doc.images.get(&g.key).filter(|_| !recolored.contains_key(&g.key))
+                && let Some(NodeKind::Image(im)) = g.ids.first().and_then(kind)
+            {
+                let clip = fileio::image_clip(blob).map(|path| (path, FillRule::EvenOdd));
+                let ppi = fileio::ppi::resolution(&blob.bytes);
+                let shown = RasterImage { key: g.key.clone(), blob: blob.clone(), width: im.width, height: im.height, ppi, clip, note: None };
+                let (made, note) = policies.embedded(shown)?;
+                warnings.extend(note);
+                recolored.insert(g.key.clone(), made);
+            }
+            // An image that keeps its own pixels keeps the colors its mask hides.
+            if recolored.get(&g.key).is_some_and(|made| made.key != g.key)
+                && let Some(blob) = st.doc.images.get(&g.key)
+            {
+                hidden.extend(hides(&g.ids, blob));
+            }
             done.extend(g.ids);
             continue;
         }
@@ -4212,9 +4237,15 @@ fn embed(s: &mut Session, p: &Value) -> Result<Value> {
                 Ok((_, img)) if img.blob.is_separated() => {
                     return Err(bad(C, format!("object {}: {}", g.ids.first().map_or(0, |id| id.0), super::place::dcs::LINK_ONLY)));
                 }
-                Ok(read) => {
+                Ok((link, img)) => {
+                    let (own_key, own) = (img.key.clone(), img.blob.clone());
+                    let (img, note) = policies.embedded(img)?;
+                    warnings.extend(note);
+                    if img.key != own_key {
+                        hidden.extend(hides(&g.ids, &own));
+                    }
                     done.extend(&g.ids);
-                    reads.push((g.ids, read));
+                    reads.push((g.ids, (link, img)));
                 }
                 Err(_) => missing.extend(g.ids),
             },
@@ -4231,6 +4262,21 @@ fn embed(s: &mut Session, p: &Value) -> Result<Value> {
                 for id in &done {
                     if let Some(Node { kind: NodeKind::Image(im), .. }) = d.stored_node_mut(*id) {
                         im.link = None;
+                        if let Some(img) = recolored.get(&im.key) {
+                            im.key.clone_from(&img.key);
+                        }
+                    }
+                }
+                for (id, colors) in hidden {
+                    if let Some(n) = d.stored_node_mut(id)
+                        && let Some(mask) = &mut n.extras_mut().color_mask
+                    {
+                        mask.colors = colors;
+                    }
+                }
+                for (old, img) in recolored {
+                    if old != img.key {
+                        store_image(d, &img.key, img.blob, false);
                     }
                 }
                 documents.iter().try_for_each(|id| super::place::document::expand(d, *id, C))
@@ -4238,7 +4284,11 @@ fn embed(s: &mut Session, p: &Value) -> Result<Value> {
         })?;
     }
     done.extend(documents);
-    Ok(json!({ "embedded": ids_json(&done), "missing": ids_json(&missing) }))
+    let mut out = json!({ "embedded": ids_json(&done), "missing": ids_json(&missing) });
+    if !warnings.is_empty() {
+        out["warnings"] = json!(warnings);
+    }
+    Ok(out)
 }
 
 /// The raster formats Unembed writes, by extension.

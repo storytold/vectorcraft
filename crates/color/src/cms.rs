@@ -107,7 +107,8 @@ impl Intent {
 }
 
 /// A color management policy (Edit → Color Settings): what opening a document does with a profile
-/// it is tagged with that is not the working space of its model.
+/// it is tagged with that is not the working space of its model, and what embedding an image does
+/// with a profile its file embeds that is not the document's.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Policy {
@@ -919,6 +920,27 @@ impl Cms {
             RgbSpace::Icc(profile) => Arc::clone(profile),
         };
         source.to_rgb_of(&destination, values, self.settings.intent, self.settings.bpc)
+    }
+
+    /// Convert a run of pixels tagged with `source` to the destination RGB space with its
+    /// conversion options, in one pass of the cached transforms: the profile's channels a pixel in
+    /// `values`, three values a pixel in `out`. A `source` that is the destination's own profile
+    /// converts like any other ([`Self::uses_rgb_icc`] tells). `None` when the slices don't hold
+    /// the same number of whole pixels or no transform can be built.
+    pub fn tagged_to_rgb_pixels(&self, source: &IccProfile, values: &[f32], out: &mut [f32]) -> Option<()> {
+        let destination = match &self.rgb {
+            RgbSpace::Srgb => builtin_rgb_cache(SRGB)?,
+            RgbSpace::Icc(profile) => Arc::clone(profile),
+        };
+        source.to_rgb_pixels_of(&destination, values, out, self.settings.intent, self.settings.bpc)
+    }
+
+    /// Bytes of the RGB profile this context actually uses, for tagging its output.
+    pub fn rgb_icc_bytes(&self) -> Result<Arc<[u8]>, CmsError> {
+        match &self.rgb {
+            RgbSpace::Icc(profile) if !BUILTIN_RGB.contains(&profile.name.as_str()) => profile.bytes().map(Arc::from),
+            RgbSpace::Srgb | RgbSpace::Icc(_) => icc_bytes(&self.settings.rgb),
+        }
     }
 
     /// Convert inks from a carried CMYK profile into this context's CMYK space with its conversion

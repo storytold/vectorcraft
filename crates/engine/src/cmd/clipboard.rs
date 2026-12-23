@@ -35,7 +35,7 @@ pub use flavours::{
     AI, BITMAP, COPIES, DWG, DXF, EMF, EPS, FILE_HEAD, Flavour, HPGL, PASTE_ORDER, PDF, PNG, PUBLIC_ORDER, SVG, TEXT, file_flavour, is_address,
     names_a_picture,
 };
-pub use flavours::{ImageRead, read_image, read_pixels};
+pub use flavours::{ImageRead, ImportedImage, read_image, read_pixels};
 pub use private::PRIVATE;
 pub(crate) use resources::SwatchChoices;
 pub use resources::{ArtResources, SymbolOptions, art_resources};
@@ -165,6 +165,8 @@ pub struct Clipboard {
     /// into type being edited; none for copied objects. [`Self::nodes`] then holds it as point
     /// type.
     pub type_range: Option<Arc<TypeFragment>>,
+    /// The bitmap another app copied that [`Self::nodes`] show, as `clipboard.importImage` read it.
+    pub imported: Option<Arc<ImportedImage>>,
 }
 
 /// The layer an object was copied from, as Paste Remembers Layers finds it again: the top-level
@@ -563,6 +565,7 @@ impl Clipboard {
             unformatted: self.unformatted,
             units: self.units,
             type_range: self.type_range.clone(),
+            imported: self.imported.clone(),
         }
     }
 

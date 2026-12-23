@@ -3653,7 +3653,20 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   RGB raster exports through the CMYK ICC profile the file embeds: the inks, the profile and the CMYK output stay as the
   file has them, the document is not assigned the profile, and the choice is saved with the image. An embedded
   profile that can't convert leaves the working CMYK profile in use, with a warning; Place and other policies use
-  the working CMYK profile. A CMYK TIFF with an alpha channel is stored as RGB when it is read. In a CMYK
+  the working CMYK profile. The policies also apply when a document takes in an RGB or CMYK image as an embedded one
+  (`file.place` without a link, `clipboard.importImage`, `links.replaceEmbedded` and `links.embed`) and its file embeds
+  a profile other than the document's (the profile it is assigned, else the working space). `off` and
+  `preserveNumbers` keep the image's color numbers and leave its profile out, so they show through the document's
+  profile. `convert` converts the pixels into the document's profile with the intent and black point compensation, at
+  the 8 or 16 bits, resolution, transparency and clipping path the image has. `preserveEmbedded` keeps the image as its
+  file has it. In a document whose RGB profile is not sRGB, an RGB image that a policy changed is tagged with that
+  profile. An image that can't be changed, because its profile is unusable or it is too large, is left as it is, and
+  the reply's `warnings` say so. Images without a profile, gray images and DCS plates stay as they are. The layer
+  images of a CMYK PSD or PSB file placed with `layers: true` follow the policies too. An RGB PSD or PSB file and a
+  JPEG 2000 or HEIC file are read without their profile, so the policies leave them as they are. A bitmap
+  `clipboard.importImage` loaded follows them for the document it is pasted into. A linked image keeps its file's
+  pixels: `file.place` warns when a policy would change it, and `links.embed` applies the policy in force, also to the
+  colors its color mask hides. A CMYK TIFF with an alpha channel is stored as RGB when it is read. In a CMYK
   document's normal view, with or without transparency, ink composition uses the active CMYK profile, or the
   proof profile when proofing preserves numbers, instead of the image's embedded profile.
   `edit.assignProfile` tags the document only: colors show and convert through the profiles it assigns, and the
@@ -17521,7 +17534,7 @@ was closed or reverted meanwhile, or when the object to replace was changed or d
 
 ## Links panel
 
-`links.replaceEmbedded {ids, dataBase64}` uses raster file bytes to replace existing canvas images. It embeds the new pixels and keeps the image ids. The new aspect ratio fits inside the old bounds, and a distorted image keeps its corners. The command records one undo step and returns `{replaced: [ids]}`. In the browser, Replace sends image bytes from the file picker to this command. The Control bar and Properties panel omit Replace for placed documents in the browser.
+`links.replaceEmbedded {ids, dataBase64}` uses raster file bytes to replace existing canvas images. It embeds the new pixels and keeps the image ids. The new aspect ratio fits inside the old bounds, and a distorted image keeps its corners. Color Settings' policies apply to the new pixels as they do to an image `file.place` embeds. The command records one undo step and returns `{replaced: [ids], warnings?}`. In the browser, Replace sends image bytes from the file picker to this command. The Control bar and Properties panel omit Replace for placed documents in the browser.
 
 `links.list {show?: all|missing|modified|embedded, sort?: name|kind|status|size}` lists every image in the layers, top
 first, as the Links panel does (`sort: "size"`, the panel menu's Sort by Size, puts the smallest file first by the
