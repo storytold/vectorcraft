@@ -133,6 +133,8 @@ struct ErrorLog<'a> {
     label: &'a str,
     /// The lines of the failures so far; none until [`ErrorLog::create`] makes the file.
     failures: std::cell::RefCell<Option<Vec<String>>>,
+    /// How many files or data sets have been played, failed ones included.
+    played: std::cell::Cell<usize>,
     /// The paths concealed from the client when the file was made ([`concealed_paths`]).
     concealed: std::cell::RefCell<Vec<ConcealedPath>>,
 }
@@ -140,7 +142,7 @@ struct ErrorLog<'a> {
 #[cfg(not(target_arch = "wasm32"))]
 impl<'a> ErrorLog<'a> {
     fn new(path: String, label: &'a str) -> Self {
-        Self { path, label, failures: Default::default(), concealed: Default::default() }
+        Self { path, label, failures: Default::default(), played: Default::default(), concealed: Default::default() }
     }
 
     /// Plays the batch `play`, then finishes the log ([`ErrorLog::finish`]), also when `play` panics.
@@ -171,7 +173,13 @@ impl<'a> ErrorLog<'a> {
         if step_paths(steps).iter().any(|file| same_file(path, Path::new(&super::absolute_path(file)))) {
             return Err(bad("action.batch", "`errorLogPath` names a file a step of the action uses"));
         }
+        // A file that may be written but not read could not be checked, so not finished, later. One
+        // there already is refused before it is replaced.
+        if path.is_file() {
+            std::fs::File::open(path).map_err(|e| EngineError::Other(format!("{}: {e}", self.path)))?;
+        }
         super::write_file(&self.path, self.heading().as_bytes())?;
+        self.check_unchanged()?;
         *self.failures.borrow_mut() = Some(Vec::new());
         *self.concealed.borrow_mut() = concealed_paths(s);
         Ok(())
@@ -182,23 +190,39 @@ impl<'a> ErrorLog<'a> {
         format!("Batch: {}\n", one_line(self.label))
     }
 
-    /// Whether the file no longer holds what [`ErrorLog::create`] wrote. A file that is gone does not count.
-    fn overwritten(&self) -> bool {
+    /// An error when the file does not hold what [`ErrorLog::create`] wrote, or cannot be read to tell. A
+    /// file that is gone is no error.
+    fn check_unchanged(&self) -> Result<()> {
         let heading = self.heading();
-        let Ok(meta) = std::fs::metadata(&self.path) else { return false };
-        meta.len() != heading.len() as u64 || std::fs::read(&self.path).is_ok_and(|bytes| bytes != heading.as_bytes())
+        let same = match std::fs::metadata(&self.path) {
+            Ok(meta) if meta.len() != heading.len() as u64 => Ok(false),
+            Ok(_) => std::fs::read(&self.path).map(|bytes| bytes == heading.as_bytes()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+            Err(e) => Err(e),
+        };
+        match same {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(EngineError::Other(format!("{}: the file was written while the batch ran", self.path))),
+            Err(e) => Err(EngineError::Other(format!("{}: {e}", self.path))),
+        }
     }
 
-    /// Adds the failure of `source`, a file's path or a data set's name.
+    /// Counts a file or data set that played without an error.
+    fn played(&self) {
+        self.played.set(self.played.get() + 1);
+    }
+
+    /// Counts and adds the failure of `source`, a file's path or a data set's name.
     fn add(&self, source: &str, error: &str) {
+        self.played();
         if let Some(failures) = self.failures.borrow_mut().as_mut() {
             failures.push(format!("{}: {}", one_line(source), one_line(error)));
         }
     }
 
     /// Writes the failures and the outcome `result` of the batch to the file, and gives a finished
-    /// batch's reply `errorLogPath`, or `errorLogError` when the file could not be written. The file
-    /// is left as it is when it was written while the batch ran, as by a step ([`ErrorLog::overwritten`]).
+    /// batch's reply `errorLogPath`, or `errorLogError` when the file could not be written. The error of
+    /// a batch that ended early then says so too, unless the batch was canceled. The file is left as it is when it was written while the batch ran, as by a step ([`ErrorLog::overwritten`]).
     /// Canceling the batch does not stop the write. The client may read the log, so the paths that
     /// replies conceal from it are concealed there too ([`concealed_paths`]). Does nothing when the
     /// batch stopped before [`ErrorLog::create`].
@@ -211,22 +235,23 @@ impl<'a> ErrorLog<'a> {
                 }
                 lines.push(format!("{} processed, {} failed", r["count"], r["failed"]));
             }
-            Err(e) => lines.push(format!("The batch ended early: {}", one_line(&e.to_string()))),
+            Err(e) => {
+                let failed = lines.len();
+                lines.push(format!("The batch ended early: {}", one_line(&e.to_string())));
+                lines.push(format!("{} processed, {failed} failed", self.played.get()));
+            }
         }
-        let logged = if self.overwritten() {
-            Err(EngineError::Other(format!("{}: the file was written while the batch ran", self.path)))
-        } else {
+        let logged = self.check_unchanged().and_then(|()| {
             let mut concealed = self.concealed.take();
             concealed.extend(concealed_paths(s));
             let text = format!("{}{}\n", self.heading(), conceal(&lines.join("\n"), concealed));
             cancel::scope(&cancel::CancelToken::new(), None, || super::write_file(&self.path, text.as_bytes()))
-        };
-        // A batch that ended early gives its own error, which says more than a failed log would.
-        if let Ok(r) = result {
-            match logged {
-                Ok(()) => r["errorLogPath"] = json!(self.path),
-                Err(e) => r["errorLogError"] = json!(e.to_string()),
-            }
+        });
+        match (result, logged) {
+            (Ok(r), Ok(())) => r["errorLogPath"] = json!(self.path),
+            (Ok(r), Err(e)) => r["errorLogError"] = json!(e.to_string()),
+            (Err(EngineError::Cancelled), _) | (Err(_), Ok(())) => {}
+            (Err(ended), Err(e)) => *ended = EngineError::Other(format!("{ended}; the error log was not written: {e}")),
         }
     }
 }
@@ -294,8 +319,10 @@ fn conceal(text: &str, mut paths: Vec<ConcealedPath>) -> String {
 #[cfg(not(target_arch = "wasm32"))]
 fn step_paths(steps: &[Value]) -> Vec<&str> {
     let mut paths = Vec::new();
-    // Each value still to read, with its place in the params and whether a path key holds it.
+    // Each value still to read, with its place in the params and whether a path key holds it. The
+    // members of `xrefPaths` are paths by the names of the external references.
     let mut stack: Vec<_> = steps.iter().map(|step| (step, ParamsPlace::top(None), false)).collect();
+    let mut maps = Vec::new();
     while let Some((value, place, named)) = stack.pop() {
         match value {
             Value::String(path) if named => paths.push(path.as_str()),
@@ -305,14 +332,18 @@ fn step_paths(steps: &[Value]) -> Vec<&str> {
             }
             Value::Object(fields) => {
                 let carried = ParamsPlace::carried(fields);
-                stack.extend(fields.iter().map(|(key, field)| {
+                for (key, field) in fields {
                     let (below, location) = place.member(key, carried);
-                    (field, below, location.is_some())
-                }));
+                    match field {
+                        Value::Object(files) if key == "xrefPaths" && location.is_some() => maps.push(files),
+                        _ => stack.push((field, below, location.is_some())),
+                    }
+                }
             }
             _ => {}
         }
     }
+    paths.extend(maps.into_iter().flat_map(|files| files.values()).filter_map(Value::as_str));
     paths
 }
 
@@ -649,7 +680,12 @@ fn batch_folder(s: &mut Session, cmd: &str, p: &Value, override_open: bool, run:
         let result = process_one_file(s, &run, &places, path, pick, guard, &mut written);
         picker.written.extend(written.iter().cloned());
         match result {
-            Ok(row) => processed.push(row),
+            Ok(row) => {
+                processed.push(row);
+                if let Some(log) = log {
+                    log.played();
+                }
+            }
             Err(e) if run.captured.borrow().remaining.is_none() => return Err(e),
             Err(e) => {
                 failed += 1;
@@ -737,7 +773,12 @@ fn batch_datasets(s: &mut Session, cmd: &str, run: &Run<'_>, log: Option<&ErrorL
             None => pass(),
         };
         match result {
-            Ok(row) => processed.push(row),
+            Ok(row) => {
+                processed.push(row);
+                if let Some(log) = log {
+                    log.played();
+                }
+            }
             Err(e) if run.captured.borrow().remaining.is_none() => return Err(e),
             Err(e) => {
                 failed += 1;
@@ -2266,6 +2307,13 @@ mod tests {
         let script = json!({"command": "script.run", "params": {"actions": [{"steps": [place]}]}});
         let art = json!({"command": "text.createInPath", "params": {"path": "M0 0"}});
         assert_eq!(step_paths(&[script, art]), [notes.to_string_lossy()]);
+        let drawing = json!({"command": "document.open", "params": {"path": "/x/a.dxf", "dxf": {"xrefPaths": {"Plan": "/x/plan.dxf"}}}});
+        // A file given by its bytes is named, not read.
+        let placed = json!({"command": "file.place", "params": {"files": [{"name": "notes.txt", "dataBase64": "AAAA"}]}});
+        let steps = [drawing, placed];
+        let mut paths = step_paths(&steps);
+        paths.sort_unstable();
+        assert_eq!(paths, ["/x/a.dxf", "/x/plan.dxf"]);
     }
 
     /// Canceling the batch keeps the failures before it: the log is written to its end.
@@ -2405,12 +2453,55 @@ mod tests {
     #[test]
     fn the_error_log_of_a_batch_that_ends_early_gives_the_reason() {
         let log = open_log("log-early");
+        log.played();
         log.add("a.svg", "no\r\nselection");
         let mut result = Err(bad("action.batch", "too much"));
         log.finish(&Session::new(), &mut result);
-        assert!(result.is_err());
+        let ended = "invalid parameters for `action.batch`: too much";
+        assert_eq!(result.unwrap_err().to_string(), ended);
         let text = std::fs::read_to_string(&log.path).unwrap();
-        assert_eq!(text, "Batch: Center\na.svg: no selection\nThe batch ended early: invalid parameters for `action.batch`: too much\n");
+        assert_eq!(text, format!("Batch: Center\na.svg: no selection\nThe batch ended early: {ended}\n2 processed, 1 failed\n"));
+
+        // When the log is not written either, the error says both.
+        let log = open_log("log-early");
+        std::fs::write(&log.path, "another file").unwrap();
+        let mut result = Err(bad("action.batch", "too much"));
+        log.finish(&Session::new(), &mut result);
+        let e = result.unwrap_err().to_string();
+        assert!(e.starts_with(&format!("{ended}; the error log was not written: ")) && e.contains("written while the batch ran"), "{e}");
+    }
+
+    /// A log that a step deleted is written again.
+    #[test]
+    fn a_deleted_error_log_is_written_again() {
+        let log = open_log("log-deleted");
+        std::fs::remove_file(&log.path).unwrap();
+        let mut result = Ok(json!({"count": 1, "failed": 0, "stopped": false}));
+        log.finish(&Session::new(), &mut result);
+        assert_eq!(result.unwrap()["errorLogPath"], json!(log.path));
+        assert_eq!(std::fs::read_to_string(&log.path).unwrap(), "Batch: Center\n1 processed, 0 failed\n");
+    }
+
+    /// A file that may be written but not read stops the batch before it plays, and one that took the
+    /// log's path meanwhile is kept, with the read error as the reason.
+    #[cfg(unix)]
+    #[test]
+    fn an_error_log_that_cannot_be_read_is_an_error() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let log = open_log("log-unreadable");
+        let mode = |mode| std::fs::set_permissions(&log.path, std::fs::Permissions::from_mode(mode)).unwrap();
+        std::fs::write(&log.path, "BATCH: CENTER\n").unwrap();
+        mode(0o200);
+        if std::fs::read(&log.path).is_ok() {
+            return; // The administrator reads every file.
+        }
+        let mut result = Ok(json!({"count": 1, "failed": 0, "stopped": false}));
+        log.finish(&Session::new(), &mut result);
+        let e = result.unwrap()["errorLogError"].as_str().unwrap().to_string();
+        assert!(e.starts_with(&log.path) && !e.contains("while the batch ran"), "{e}");
+        assert!(log.create(&Session::new(), &[], &[]).is_err());
+        mode(0o600);
+        assert_eq!(std::fs::read_to_string(&log.path).unwrap(), "BATCH: CENTER\n");
     }
 
     #[cfg(unix)]
