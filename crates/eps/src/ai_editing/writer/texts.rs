@@ -13,8 +13,10 @@
 //! rows, columns, gutters, first baseline) or type on a path (the path's cubic segments, where the
 //! type starts and ends on it, and its effect, alignment and spacing). Coordinates are the canvas's (y down, 16383 points a side, its
 //! center the center of `%AI3_TemplateBox`). The stories carry no composed lines: the app that
-//! opens the file lays them out.
+//! opens the file lays them out. The document's named character and paragraph styles are sheets of
+//! their own, which the runs in them name ([`char_sheets`], [`para_sheets`]).
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::sync::Arc;
@@ -30,8 +32,18 @@ use vectorcraft_doc::{
 
 use crate::{ai_ops, ps};
 
+mod char_sheets;
+mod para_sheets;
+mod sheets;
+
+use char_sheets::CharSheets;
+pub(in crate::ai_editing) use char_sheets::{CHARACTER_STYLES, in_styles};
+pub(in crate::ai_editing) use para_sheets::PARAGRAPH_STYLES;
+use para_sheets::ParaSheets;
+use sheets::{Sheets, StyleScales};
+
 /// What the text document holds of type, and what it leaves out.
-pub(in crate::ai_editing) const TYPE_ATTRIBUTES: &str = "attributes of type other than its font, size, leading, tracking, baseline shift, character rotation, kerning turned off (0) or optical, horizontal and vertical scale, solid fill, solid stroke and its weight, cap, join and miter limit, capitals, small capitals at the document's size, superscript and subscript at the document's proportions, Tate-chu-yoko, Standard Vertical Roman Alignment, Insert Aki, paragraph alignment, indents, space before and after, hyphenation on or off, right-to-left direction, Kinsoku set, Kinsoku Shori Type, Burasagari and Bunri-Kinshi, and type on a path's effect, alignment and its spacing where the path bends one way (for example underline, other kerning values, OpenType features, swatch links of its colors other than to spot colors, global process colors and Registration, character and paragraph styles, tabs, lists, optical margin alignment, area type's inset spacing, vertical alignment and flow, a minimum first baseline with the Ascent first baseline, the fill and stroke of a type path, type on a path's spacing other than above 0 at Baseline or below 0 at Ascender alignment, with an effect other than Rainbow, in vertical type, where the path is straight or bends both ways, or on a large canvas where a whole number would move it by more than a quarter of a point, and an end bracket at the very end of an open path) are left out of the editing data for other apps";
+pub(in crate::ai_editing) const TYPE_ATTRIBUTES: &str = "attributes of type other than its font, size, leading, tracking, baseline shift, character rotation, kerning turned off (0) or optical, horizontal and vertical scale, solid fill, solid stroke and its weight, cap, join and miter limit, capitals, small capitals at the document's size, superscript and subscript at the document's proportions, Tate-chu-yoko, Standard Vertical Roman Alignment, Insert Aki, paragraph alignment, indents, space before and after, hyphenation on or off, right-to-left direction, Kinsoku set, Kinsoku Shori Type, Burasagari and Bunri-Kinshi, character and paragraph styles, and type on a path's effect, alignment and its spacing where the path bends one way (for example underline, other kerning values, OpenType features, swatch links of its colors other than to spot colors, global process colors and Registration, tabs, lists, optical margin alignment, area type's inset spacing, vertical alignment and flow, a minimum first baseline with the Ascent first baseline, the fill and stroke of a type path, type on a path's spacing other than above 0 at Baseline or below 0 at Ascender alignment, with an effect other than Rainbow, in vertical type, where the path is straight or bends both ways, or on a large canvas where a whole number would move it by more than a quarter of a point, and an end bracket at the very end of an open path) are left out of the editing data for other apps";
 
 /// The version of the text document's form (`/98 << /0 n >>`), as the newest files users sent have it.
 const STREAM_VERSION: u32 = 14;
@@ -252,10 +264,12 @@ fn story_scale(t: &TextObject) -> f64 {
     1.0 / t.xf.determinant().abs().sqrt()
 }
 
+/// The reader takes a length of type this long, or longer, as 0.
+const MAX_LENGTH: f64 = 1e5;
+
 /// Are the lengths and scales of type `t`, written at `scale`, within what the reader's
 /// `Texts::style`, `Texts::para` and `AreaFrame::read` read (it reads others as their defaults)?
 fn within_reader(t: &TextObject, scale: f64) -> bool {
-    const MAX_LENGTH: f64 = 1e5;
     let length = |v: f64| (v / scale).is_finite() && (v / scale).abs() < MAX_LENGTH;
     // Scales are written as fractions to eight decimals.
     let factor = |v: f64| v.is_finite() && v / 100.0 >= 1e-7 && v / 100.0 < 100.0;
@@ -576,10 +590,44 @@ fn held_turn(v: f64) -> f64 {
     if ((turn * 1e8).round() / 1e8).abs() >= 360.0 { 0.0 } else { turn }
 }
 
+/// Paragraph attributes `p` as the text document holds them, in the paragraph style `style_name`:
+/// every other attribute at its default. `hangul`: they are for type with Hangul in it.
+fn held_para(p: &ParaStyle, hangul: bool, style_name: Option<String>) -> ParaStyle {
+    ParaStyle {
+        justify: p.justify,
+        left_indent: p.left_indent,
+        right_indent: p.right_indent,
+        first_line_indent: p.first_line_indent,
+        space_before: p.space_before,
+        space_after: p.space_after,
+        hyphenate: p.hyphenate,
+        style_name,
+        direction: p.direction.filter(|d| *d == ParaDirection::RightToLeft),
+        // The Mojikumi set new type gets (Line-end Punctuation Half Width) isn't reported: it
+        // changes no other script's lines.
+        mojikumi: if p.mojikumi == Mojikumi::LineEndHalf { p.mojikumi } else { ParaStyle::default().mojikumi },
+        kinsoku: p.kinsoku,
+        kinsoku_type: p.kinsoku_type,
+        burasagari: p.burasagari,
+        bunri_kinshi: p.bunri_kinshi,
+        // The text document has no Korean Line Break Anywhere: it reads back off, which
+        // changes only the lines of a paragraph with Hangul in it.
+        korean_line_break_anywhere: p.korean_line_break_anywhere && !hangul,
+        ..ParaStyle::default()
+    }
+}
+
 /// Has type `t` attributes the text document leaves out ([`TYPE_ATTRIBUTES`])? `fonts` holds the
-/// fonts already resolved; `scripts` are the proportions the text settings hold; `canvas_scale` is
-/// [`TextDoc::canvas_scale`].
-fn loses(t: &TextObject, fonts: &mut ResolvedFonts, links: &HashMap<LinkKey, Option<String>>, scripts: Scripts, canvas_scale: f64) -> bool {
+/// fonts already resolved; `scripts` are the proportions the text settings hold;
+/// `char_styles` and `para_styles` the styles written; `canvas_scale` is [`TextDoc::canvas_scale`].
+fn loses(
+    t: &TextObject,
+    fonts: &mut ResolvedFonts,
+    links: &HashMap<LinkKey, Option<String>>,
+    scripts: Scripts,
+    [char_styles, para_styles]: [&Sheets; 2],
+    canvas_scale: f64,
+) -> bool {
     // Is paint `p` held with its swatch link, by an art style ([`TextDoc::link`])?
     let linked = |p: &Paint| link_key(p).is_some_and(|k| matches!(links.get(&k), Some(Some(_))));
     // A run's style as the text document holds it: every other attribute at its default. A color
@@ -597,6 +645,7 @@ fn loses(t: &TextObject, fonts: &mut ResolvedFonts, links: &HashMap<LinkKey, Opt
             font_version: s.font_version.clone(),
             // A kept PostScript name is the font record's name, which the reader keeps again.
             font_postscript: s.font_postscript.clone(),
+            style_name: s.style_name.clone().filter(|name| char_styles.holds(name)),
             size: s.size,
             leading: s.leading,
             tracking: s.tracking.round(),
@@ -662,28 +711,7 @@ fn loses(t: &TextObject, fonts: &mut ResolvedFonts, links: &HashMap<LinkKey, Opt
         }
         let hangul =
             text.chars().any(|c| matches!(c, '\u{1100}'..='\u{11FF}' | '\u{3130}'..='\u{318F}' | '\u{A960}'..='\u{A97F}' | '\u{AC00}'..='\u{D7FF}' | '\u{FFA0}'..='\u{FFDC}'));
-        let held = ParaStyle {
-            justify: p.justify,
-            left_indent: p.left_indent,
-            right_indent: p.right_indent,
-            first_line_indent: p.first_line_indent,
-            space_before: p.space_before,
-            space_after: p.space_after,
-            hyphenate: p.hyphenate,
-            direction: p.direction.filter(|d| *d == ParaDirection::RightToLeft),
-            // The Mojikumi set new type gets (Line-end Punctuation Half Width) isn't reported: it
-            // changes no other script's lines.
-            mojikumi: if p.mojikumi == Mojikumi::LineEndHalf { p.mojikumi } else { ParaStyle::default().mojikumi },
-            kinsoku: p.kinsoku,
-            kinsoku_type: p.kinsoku_type,
-            burasagari: p.burasagari,
-            bunri_kinshi: p.bunri_kinshi,
-            // The text document has no Korean Line Break Anywhere: it reads back off, which
-            // changes only the lines of a paragraph with Hangul in it.
-            korean_line_break_anywhere: p.korean_line_break_anywhere && !hangul,
-            ..ParaStyle::default()
-        };
-        *p != held
+        *p != held_para(p, hangul, p.style_name.clone().filter(|name| para_styles.holds(name)))
     };
     let area = AreaOptions::default();
     let text = t.plain_text();
@@ -1038,8 +1066,12 @@ pub(in crate::ai_editing) struct TextDoc {
     /// The Superscript, Subscript and Small Caps proportions the text settings hold (keys 3 to 7),
     /// which type is read back at.
     scripts: Scripts,
+    /// The paragraph styles type is written in ([`Self::set_para_styles`]).
+    para_sheets: ParaSheets,
+    /// The character styles type is written in ([`Self::set_char_styles`]).
+    char_sheets: CharSheets,
     /// Points of the document to a point of the canvas: 10 on a large canvas, else 1.
-    pub(in crate::ai_editing) canvas_scale: f64,
+    canvas_scale: f64,
 }
 
 /// Document Setup's Superscript, Subscript and Small Caps proportions, in percent of the font size.
@@ -1068,13 +1100,42 @@ impl TextDoc {
         TextDoc { scripts: Scripts::of(setup), canvas_scale: 1.0, ..TextDoc::default() }
     }
 
+    /// Write type in the paragraph styles of `doc`, on a canvas where a point is `canvas_scale`
+    /// points of the document. Their lengths are put in the units of the canvas ([`StyleScales`]),
+    /// which the reader scales with the art's. Called before any type is written.
+    pub(in crate::ai_editing) fn set_para_styles(&mut self, doc: &Document, canvas_scale: f64) {
+        self.canvas_scale = canvas_scale;
+        let scales = StyleScales::of(doc, canvas_scale, false);
+        self.para_sheets = ParaSheets::of(&doc.para_styles, |name| scales.scale(name));
+        self.count_sheets(&self.para_sheets.resources());
+    }
+
+    /// Count style sheets into the size of the text document.
+    fn count_sheets(&mut self, sheets: &[V]) {
+        for v in sheets {
+            let mut out = vec![];
+            v.write(&mut out);
+            self.doc_bytes += out.len() + 1;
+            self.doc_values += v.count();
+        }
+    }
+
+    /// Whether the document's paragraph styles have something the text document leaves out
+    /// ([`PARAGRAPH_STYLES`]).
+    pub(in crate::ai_editing) fn loses_para_styles(&self) -> bool {
+        self.para_sheets.0.lost
+    }
+
+    /// Has the text document nothing to hold: no type, and no character or paragraph styles of the
+    /// document's own?
     pub(in crate::ai_editing) fn is_empty(&self) -> bool {
-        self.stories.is_empty()
+        self.stories.is_empty() && !self.para_sheets.any() && !self.char_sheets.any()
     }
 
     /// Has type `t` attributes the text document leaves out ([`loses`])?
     pub(in crate::ai_editing) fn loses(&mut self, t: &TextObject) -> bool {
-        loses(t, &mut self.resolved, &self.links, self.scripts, self.canvas_scale)
+        let styles = [&self.char_sheets.sheets, &self.para_sheets.0];
+        loses(t, &mut self.resolved, &self.links, self.scripts, styles, self.canvas_scale)
     }
 
     /// The colors of type whose swatch links are still to be looked at: the fills and strokes of
@@ -1114,7 +1175,7 @@ impl TextDoc {
             }
         }
         let mut out = HashSet::new();
-        self.stories.iter().for_each(|v| walk(v, &mut out));
+        self.stories.iter().chain(self.char_sheets.sheets.values()).for_each(|v| walk(v, &mut out));
         out
     }
 
@@ -1302,7 +1363,7 @@ impl TextDoc {
             }
             text.push_str(&piece);
             let features = self.char_features(&r.style, scale);
-            char_runs.push((features, n));
+            char_runs.push((self.char_sheets.run(r.style.style_name.as_deref(), features), n));
         }
         // Every paragraph ends in `\r`, the last one too; the last run takes it.
         text.push('\r');
@@ -1310,21 +1371,22 @@ impl TextDoc {
             Some(last) => last.1 += 1,
             None => {
                 let features = self.char_features(&CharStyle::default(), scale);
-                char_runs.push((features, 1));
+                char_runs.push(((features, 0), 1));
             }
         }
-        let paras: Vec<(V, usize)> =
-            text.split_inclusive('\r').enumerate().map(|(i, p)| (Self::para_features(t.para_at(i), scale), p.chars().count())).collect();
-        let run = |features: V, n: usize, para: bool| {
-            let sheet = if para {
-                dict(vec![(0, V::Str(String::new())), (5, features), (6, V::Int(0))])
-            } else {
-                dict(vec![(0, V::Str(String::new())), (5, V::Int(0)), (6, features)])
-            };
-            dict(vec![(0, dict(vec![(0, sheet)])), (1, V::Int(n as i64))])
+        // Each run and paragraph names its style's sheet and keeps what differs from it
+        // ([`CharSheets::run`], [`ParaSheets::run`]).
+        let run = |features: (u32, V), based_on: (u32, usize), n: usize| {
+            let mut sheet = vec![(0, V::Str(String::new())), features, (based_on.0, V::Int(based_on.1 as i64))];
+            sheet.sort_by_key(|(k, _)| *k);
+            dict(vec![(0, dict(vec![(0, dict(sheet))])), (1, V::Int(n as i64))])
         };
-        let para_runs: Vec<V> = paras.into_iter().map(|(f, n)| run(f, n, true)).collect();
-        let char_runs: Vec<V> = char_runs.into_iter().map(|(f, n)| run(f, n, false)).collect();
+        let para_run = |(i, p): (usize, &str)| {
+            let (features, sheet) = self.para_sheets.run(t.para_at(i), scale);
+            run((5, features), (6, sheet), p.chars().count())
+        };
+        let para_runs: Vec<V> = text.split_inclusive('\r').enumerate().map(para_run).collect();
+        let char_runs: Vec<V> = char_runs.into_iter().map(|((f, sheet), n)| run((6, f), (5, sheet), n)).collect();
         let model = dict(vec![
             (0, V::Str(text)),
             (5, dict(vec![(0, V::List(para_runs))])),
@@ -1539,7 +1601,7 @@ impl TextDoc {
                 if !whole.runs.iter().any(|r| r.text.chars().any(|c| !c.is_whitespace())) || !self.room(&whole, texts.len()) {
                     return None;
                 }
-                let lost = split_differs || texts.iter().any(|t| loses(t, &mut self.resolved, &self.links, self.scripts, self.canvas_scale));
+                let lost = split_differs || texts.iter().any(|t| self.loses(t));
                 let frames: Vec<usize> = texts.iter().map(|t| self.frame(t, canvas, scale)).collect();
                 let story = self.story(&whole, &frames, scale);
                 if !self.fits(mark) {
@@ -1607,9 +1669,16 @@ impl TextDoc {
         s
     }
 
+    /// The fonts of the font set before the hidden characters' font: those type is set in, or the
+    /// font new type starts in when there is no type, which the character attributes stories start
+    /// from ([`Self::normal_char`]) name.
+    fn font_set(&self) -> Cow<'_, [FontRecord]> {
+        if self.fonts.is_empty() { Cow::Owned(vec![font_name(&CharStyle::default())]) } else { Cow::Borrowed(&self.fonts) }
+    }
+
     fn resources(&self) -> V {
         let mut fonts: Vec<V> = self
-            .fonts
+            .font_set()
             .iter()
             .map(|f| {
                 let mut font = vec![(0, V::Str(f.name.clone())), (2, V::Int(i64::from(f.truetype)))];
@@ -1625,16 +1694,14 @@ impl TextDoc {
             })
             .collect();
         fonts.push(dict(vec![(99, V::Name("CoolTypeFont")), (0, dict(vec![(0, V::Str(HIDDEN_GLYPH_FONT.into())), (2, V::Int(0))]))]));
-        let normal_char = dict(vec![(0, V::Str("[Normal Character Style]".into())), (6, Self::normal_char())]);
-        let normal_para = dict(vec![(0, V::Str("[Normal Paragraph Style]".into())), (5, Self::normal_para())]);
         let empty = || set(vec![], false);
         dict(vec![
             (1, set(fonts, true)),
             (2, empty()),
             (3, empty()),
             (4, set(KINSOKU_SETS.iter().map(|name| dict(vec![(0, V::Str((*name).into()))])).collect(), false)),
-            (5, set(vec![normal_char], true)),
-            (6, set(vec![normal_para], true)),
+            (5, set(self.char_sheets.resources(), true)),
+            (6, set(self.para_sheets.resources(), true)),
             (8, set(self.frames.iter().map(clone_v).collect(), false)),
             (9, empty()),
         ])
@@ -1667,7 +1734,7 @@ impl TextDoc {
 
     fn objects(&self, doc: &Document) -> V {
         let s = &doc.setup;
-        let hidden = (self.fonts.len()) as i64;
+        let hidden = self.font_set().len() as i64;
         let mapping = V::List(HIDDEN_GLYPHS.iter().map(|(c, g)| dict(vec![(0, V::Str((*c).into())), (1, V::Str((*g).into()))])).collect());
         let q = &s.quotes;
         let quotes = dict(vec![

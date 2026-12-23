@@ -362,7 +362,7 @@ impl Writer<'_> {
     /// Look at the swatch links of the colors of type `texts` ([`super::texts::TextDoc::set_link`]):
     /// each is held by an art style of one paint, its color with its swatch at its tint, which key 5
     /// of a run's paint names ([`Self::type_color_style`]), or by none.
-    pub(super) fn link_type_colors(&mut self, texts: &[&vectorcraft_doc::TextObject]) {
+    pub(in crate::ai_editing) fn link_type_colors(&mut self, texts: &[&vectorcraft_doc::TextObject]) {
         for p in self.texts.unlooked_links(texts) {
             let style = self.type_color_style(p);
             self.texts.set_link(p, style);

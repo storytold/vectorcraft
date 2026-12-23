@@ -106,8 +106,8 @@ pub(crate) use ai::{
 };
 pub use ai::{LINKED_PLACEHOLDERS, LINKED_PREVIEWS, NameEncoding, STYLES_UNREAD};
 pub(crate) use ate::{
-    MAX_BYTES as MAX_TEXT_DOCUMENT, MAX_FRAMES, MAX_SEGMENTS, MAX_SPACING_NUMBER, MAX_STORY, MAX_VALUES as MAX_TEXT_VALUES, STRAIGHT_TURN,
-    record_version, spacing_share, turn_under,
+    MAX_BYTES as MAX_TEXT_DOCUMENT, MAX_FRAMES, MAX_SEGMENTS, MAX_SHEETS as MAX_TEXT_SHEETS, MAX_SPACING_NUMBER, MAX_STORY, MAX_STYLE_NAME_BYTES,
+    MAX_VALUES as MAX_TEXT_VALUES, NORMAL_CHAR_STYLE, NORMAL_PARA_STYLE, STRAIGHT_TURN, linked_own_scales, record_version, spacing_share, turn_under,
 };
 pub use file_fonts::PageFonts;
 pub use native::{

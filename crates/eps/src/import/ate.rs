@@ -308,13 +308,13 @@ fn read(bytes: &[u8]) -> Option<Val> {
 
 /// Most character styles read of a text document, and most styles a run's style is followed
 /// through to the ones they are based on.
-const MAX_SHEETS: usize = 4096;
+pub(crate) const MAX_SHEETS: usize = 4096;
 const MAX_SHEETS_BASED_ON: usize = 16;
-const MAX_STYLE_NAME_BYTES: usize = 256;
+pub(crate) const MAX_STYLE_NAME_BYTES: usize = 256;
 /// The catalog stores tabs as JSON objects, unlike the story's compact tab vectors.
 const MAX_PARA_STYLE_TABS: usize = 1 << 16;
-const NORMAL_CHAR_STYLE: &str = "[Normal Character Style]";
-const NORMAL_PARA_STYLE: &str = "[Normal Paragraph Style]";
+pub(crate) const NORMAL_CHAR_STYLE: &str = "[Normal Character Style]";
+pub(crate) const NORMAL_PARA_STYLE: &str = "[Normal Paragraph Style]";
 
 /// Most runs of manual kerning read of one story; the characters past them keep their style's
 /// kerning.
@@ -978,9 +978,9 @@ impl Texts {
         self
     }
 
-    /// The named character sheets with core formatting and inherited values.
-    /// Other attributes remain on the effective runs.
-    pub(super) fn character_style_defs(&self, scale: f64, own_scales: &HashMap<String, f64>) -> Vec<TextStyleDef> {
+    /// The named character sheets with core formatting and inherited values, at the scales
+    /// [`Self::paragraph_style_defs`] takes. Other attributes remain on the effective runs.
+    pub(super) fn character_style_defs(&self, scale: f64, own_scales: &HashMap<String, f64>, unlinked: f64) -> Vec<TextStyleDef> {
         self.char_sheets
             .iter()
             .zip(&self.char_style_names)
@@ -988,7 +988,7 @@ impl Texts {
                 let name = name.as_ref()?;
                 let c = char_style(
                     &self.character_style(Some(sheet), MAX_SHEETS_BASED_ON),
-                    scale * own_scales.get(name).copied().unwrap_or(1.0),
+                    scale * style_scale(name, own_scales, unlinked),
                     Affine::IDENTITY,
                 );
                 let values = serde_json::to_value(&c).ok()?;
@@ -1025,15 +1025,14 @@ impl Texts {
 
     /// The unique named paragraph styles, with inherited attributes flattened at the same scale
     /// used for the text's effective paragraph styles: `scale` (the document's art scale) times the
-    /// own scale `own_scales` gives the style's name ([`linked_own_scales`]), 1 for a name it
-    /// leaves out. A duplicate name is not safely applicable.
-    pub(super) fn paragraph_style_defs(&self, scale: f64, own_scales: &HashMap<String, f64>) -> Vec<TextStyleDef> {
+    /// style's own ([`style_scale`]). A duplicate name is not safely applicable.
+    pub(super) fn paragraph_style_defs(&self, scale: f64, own_scales: &HashMap<String, f64>, unlinked: f64) -> Vec<TextStyleDef> {
         self.para_sheets
             .iter()
             .zip(&self.para_style_names)
             .filter_map(|(sheet, name)| {
                 let name = name.as_ref()?;
-                let style = para_style(&self.para(Some(sheet)), scale * own_scales.get(name).copied().unwrap_or(1.0));
+                let style = para_style(&self.para(Some(sheet)), scale * style_scale(name, own_scales, unlinked));
                 Some(TextStyleDef { name: name.clone(), attrs: style.style_attrs() })
             })
             .collect()
@@ -2783,12 +2782,21 @@ fn sheet_index(value: Option<&Val>, sheets: &[Val]) -> Option<usize> {
     (n >= 0.0 && n < sheets.len() as f64 && n.fract() == 0.0).then_some(n as usize)
 }
 
+/// The own scale the text style `name` is defined at: the one `own_scales` gives it
+/// ([`linked_own_scales`]), or else `unlinked`. Where `unlinked` isn't 1, type keeps the lengths of
+/// the data and is drawn larger by its matrix; the Normal styles, which new type starts in, are at
+/// the document's size there whatever type is in them.
+fn style_scale(name: &str, own_scales: &HashMap<String, f64>, unlinked: f64) -> f64 {
+    let starts = unlinked != 1.0 && (name == NORMAL_CHAR_STYLE || name == NORMAL_PARA_STYLE);
+    own_scales.get(name).copied().filter(|_| !starts).unwrap_or(unlinked)
+}
+
 /// The own scale ([`Story::own_scale`]) each named text style is flattened at, for the text
 /// objects the document keeps, each given with the own scale it was made at. A style whose linked
 /// type shares one scale is defined at that scale so its text matches it. Where the linked type has several scales, the one the
 /// most text objects have wins; a tie goes to the scale nearest 1. A style no text object links is
-/// left out (it is defined at scale 1).
-pub(super) fn linked_own_scales<'a>(objects: impl IntoIterator<Item = (f64, &'a TextObject)>, character: bool) -> HashMap<String, f64> {
+/// left out ([`style_scale`] says what it is defined at).
+pub(crate) fn linked_own_scales<'a>(objects: impl IntoIterator<Item = (f64, &'a TextObject)>, character: bool) -> HashMap<String, f64> {
     let same = |a: f64, b: f64| (a - b).abs() <= 1e-9 * a.max(b);
     let mut tally: HashMap<&'a str, Vec<(f64, usize)>> = HashMap::new();
     for (scale, t) in objects {
@@ -3214,7 +3222,7 @@ mod tests {
         assert_eq!(style(b"/5 << >> /6 0").style_name, None);
         assert_eq!(style(b"/5 << /2 19 >>").style_name, None);
 
-        let defs = texts.paragraph_style_defs(1.0, &HashMap::new());
+        let defs = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0);
         let heading = defs.iter().find(|def| def.name == "Heading").unwrap();
         assert_eq!(heading.attrs.get("left_indent"), Some(&serde_json::json!(8.0)));
         assert_eq!(heading.attrs.get("first_line_indent"), Some(&serde_json::json!(2.0)));
@@ -3224,7 +3232,7 @@ mod tests {
 
         let mut texts = texts;
         texts.bound_named_paragraph_tabs(1);
-        let names: Vec<_> = texts.paragraph_style_defs(1.0, &HashMap::new()).into_iter().map(|def| def.name).collect();
+        let names: Vec<_> = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0).into_iter().map(|def| def.name).collect();
         assert_eq!(names, [NORMAL_PARA_STYLE, "Heading"]);
         let parent = texts.para(Some(&read(b"/5 << >> /6 2").unwrap()));
         assert!(parent.style_name.is_none());

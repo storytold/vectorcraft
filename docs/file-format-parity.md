@@ -260,7 +260,16 @@ private editing data. VectorCraft:
   point; only in horizontal Rainbow type spaced above 0 at Baseline or below 0 at Ascender alignment, where its path
   bends one way and the number is at most 1000, and on a large canvas, where one of the number is ten points, only
   where it moves the spacing no further than that quarter: other spacing is left out with a warning); other character
-  and paragraph attributes are left out with a warning. A font of the text document's font set that is a variable font
+  and paragraph attributes are left out with a warning. The document's named character and paragraph
+  styles are written as the text document's style sheets after `[Normal Character Style]` and
+  `[Normal Paragraph Style]`, each with the attributes it sets, also in a document without type; a run or paragraph
+  names its style's sheet and writes only the attributes that differ from it. A character style's font, size, scales,
+  tracking, baseline shift, solid fill and solid stroke with its weight are written, the colors with their links to
+  spot colors, global process colors and Registration. A style without a name, with the name of an earlier one, with a
+  name longer than 256 bytes or past the 4,095th, and attributes of a style that its sheet doesn't hold are left out
+  with a warning. A character style opens setting the attributes it sets, and a paragraph style opens setting every
+  attribute, Normal's for those it doesn't set. A paragraph style aligned Auto opens aligned Left, and type scaled by
+  its transform keeps the lengths its styles set as its own. A font of the text document's font set that is a variable font
   also names where in its design space the type is set (each `fvar` axis in the font's order, as 16.16 fixed: the named
   instance's setting, or the run's own Variable Font setting) and its version string, so the type doesn't open at the
   font's default instance (#6388); two settings of one font are two fonts of the set. A static font names no design space, and names its version when its PostScript name alone would give the reader another installed copy (another version, or a copy of that name in another family), so the type opens in its own copy again; two such copies are two fonts of the set. When an installed variable font has a named instance of a static font's PostScript name and the type doesn't choose the static font's version, the static font names that instance's setting and the variable font's version (#6756). VectorCraft reopens such type in the variable font, so the save reports it as losing attributes. A version longer than the reader takes (256 bytes) can't pick a copy: type in a copy its name alone doesn't give back is then reported as losing attributes. Each run's baseline direction is written in the form the reader

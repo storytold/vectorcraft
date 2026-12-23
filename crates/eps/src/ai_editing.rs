@@ -419,7 +419,10 @@ fn export_held_inner(
     w.blends_live = scale == 1.0;
     w.unbaked_blends = unbaked_blends;
     w.symbol_doc = symbol_doc;
-    w.texts.canvas_scale = scale;
+    w.texts.set_para_styles(doc, scale);
+    if w.texts.loses_para_styles() {
+        w.warnings.push(writer::PARAGRAPH_STYLES.to_string());
+    }
     w.max_objects = max_objects;
     w.wraps_held = wraps_held;
     w.reserve_swatch_gradients();
@@ -429,6 +432,11 @@ fn export_held_inner(
         w.panel_styles();
     } else if !styled.is_empty() || !symbol_styled.is_empty() || !pattern_styled.is_empty() || own_styles || links > 0 {
         w.warnings.push(writer::LARGE_CANVAS_STYLES.to_string());
+    }
+    w.link_type_colors(&[&writer::in_styles(&doc.char_styles)]);
+    w.texts.set_char_styles(doc);
+    if w.texts.loses_char_styles() {
+        w.warnings.push(writer::CHARACTER_STYLES.to_string());
     }
     w.mask_canvas_scale = scale;
     for layer in &doc.layers {

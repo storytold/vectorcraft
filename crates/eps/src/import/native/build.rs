@@ -856,8 +856,12 @@ pub(super) fn build_weighing(
         let in_symbols = symbol_made.iter().filter_map(|(story, frame, id)| Some((read.own_scale(*story, *frame)? / scale, *in_symbols.get(id)?)));
         let character_scales = crate::import::ate::linked_own_scales(kept.clone().chain(in_symbols.clone()), true);
         let own_scales = crate::import::ate::linked_own_scales(kept.chain(in_symbols), false);
-        doc.char_styles = texts.character_style_defs(scale, &character_scales).into();
-        doc.para_styles = texts.paragraph_style_defs(scale, &own_scales).into();
+        // Type drawn `unit` times as large keeps its lengths and is scaled by its matrix, so the
+        // named styles it links stay in the data's units; a style no type links and the Normal ones
+        // are at the document's size.
+        let unlinked = small.as_ref().map_or(1.0, |_| unit);
+        doc.char_styles = texts.character_style_defs(scale, &character_scales, unlinked).into();
+        doc.para_styles = texts.paragraph_style_defs(scale, &own_scales, unlinked).into();
     }
     // Once the page has had its say (an envelope may get its drawn art and hidden type back), the
     // assets follow the live envelopes left, and their type. Other steps take objects out (a blank
