@@ -7747,6 +7747,30 @@ The change shows at once and is saved with the preferences. Any other value is a
 {"name":"run_command","arguments":{"command":"prefs.set","params":{"key":"uiToolIcons","value":"current"}}}
 ```
 
+## Tool icon size
+
+Preferences › User Interface › Tool Icon Size (`prefs.set {key: "toolIconSize", value}`) enlarges the tools without UI
+Scaling. `regular` is the default, `large` draws the tool buttons at 125% and `extraLarge` at 150%, and the icons grow
+with them, rounded to whole points. The sizes are VectorCraft's own. The setting covers the Tools panel in one or two
+columns, docked or floating, torn-off tool groups and the toolbars made with New Toolbar. The icons in the tool flyouts
+and the drawing mode, screen mode and other buttons under the tools grow as well, and the Fill and Stroke wells take the
+width of the panel. Default Fill and Stroke, Swap Fill and Stroke, and a custom toolbar's command buttons that show a
+text label or a slot number keep their size. The panels and the rest of the window keep theirs. When the docked Tools
+panel is taller than the window, its tools and the buttons under them scroll.
+
+Compact Tools (`window.toolbarCompact`) is a separate choice and stays as it was set. With both, the Tools panel's cells
+grow with the icons and stay smaller than the regular cells of the same size, and an icon can be up to two points smaller
+in them.
+
+The change shows at once and is saved with the preferences. The web app keeps no preferences, so a reload returns to
+`regular`. Preferences saved without the key use `regular`. `value` can also be the English name shown in Preferences
+(`Extra Large`), whatever the interface language, and names and values match in any letter case. Any other value is an
+error and changes nothing.
+
+```json
+{"name":"run_command","arguments":{"command":"prefs.set","params":{"key":"toolIconSize","value":"large"}}}
+```
+
 ## Interface direction
 
 Preferences › User Interface › Direction (`prefs.set {key: "uiDirection", value}`) chooses which way the interface is
