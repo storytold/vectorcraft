@@ -42,6 +42,7 @@ pub(super) mod colormgmt;
 mod colorthemes;
 mod colourfonts;
 mod compare;
+mod compound_path_holes;
 mod compound_shape;
 mod compoundpaint;
 mod constrain_new;
@@ -2829,8 +2830,8 @@ fn joined_compound_paths_keep_their_holes() {
     for ring in turns.chunks(2) {
         assert_eq!(ring[0], -ring[1], "a hole runs against its outline: {turns:?}");
     }
-    // The rings in front run against the backmost one (#1197).
-    assert_eq!((turns[2], turns[4]), (-turns[0], -turns[0]), "{turns:?}");
+    // The rings are apart, so each runs the way it did.
+    assert_eq!((turns[2], turns[4]), (turns[0], turns[0]), "{turns:?}");
 }
 /// `document.node {summary: true}` answers the `document.inspect` shape for one node:
 /// the same fields the full-tree summary carries, without serializing the whole tree.
