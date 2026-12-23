@@ -130,7 +130,7 @@ fn ink_ends(text: &str, ends: impl Iterator<Item = usize>) -> Option<Vec<usize>>
 /// set in the Every-line Composer: takes the Single-line Composer when that finds more of those
 /// breaks, at least half of them, so that the lines an edit doesn't reach stay where they are.
 /// Whether it did. Its wrap objects and fonts must be settled. Type with right-to-left text or a
-/// Mojikumi set of its own is left as it is: it doesn't keep its file's lines.
+/// Mojikumi set of its own is left as it is, as vertical type is: it doesn't keep its file's lines.
 pub fn take_source_composer(db: &FontDb, t: &mut TextObject) -> bool {
     use vectorcraft_doc::{Composer, ParaDirection::RightToLeft};
     let Some(lines) = t.source_lines_in_use() else { return false };

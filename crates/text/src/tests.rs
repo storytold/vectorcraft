@@ -915,9 +915,10 @@ fn type_from_a_file_takes_the_composer_that_finds_its_lines() {
     assert!(!take_source_composer(db(), &mut t) && t.para.composer == Composer::EveryLine);
 }
 
-/// Type with right-to-left text doesn't keep its file's lines, so it keeps its composer too.
+/// Vertical type and type with right-to-left text don't keep their file's lines, so they keep their
+/// composer too.
 #[test]
-fn right_to_left_type_from_a_file_keeps_its_composer() {
+fn vertical_and_right_to_left_type_from_a_file_keep_their_composer() {
     use vectorcraft_doc::ParaDirection::RightToLeft;
     let sets: [fn(&mut TextObject); 3] = [
         |t| t.para.direction = Some(RightToLeft),
@@ -939,6 +940,10 @@ fn right_to_left_type_from_a_file_keeps_its_composer() {
         assert!(t.source_lines_in_use().is_some());
         assert!(!take_source_composer(db(), &mut t) && t.para.composer == Composer::EveryLine, "{k}");
     }
+    let mut t = from_file(200.0, vec![], vec![]);
+    t.vertical = true;
+    t.keep_source_lines(line_ends(&from_file(180.0, vec![], vec![])), vec![]);
+    assert!(!take_source_composer(db(), &mut t) && t.para.composer == Composer::EveryLine);
 }
 
 /// A source that sets a last line whose descent passes its frame's bottom: the frame grows from its

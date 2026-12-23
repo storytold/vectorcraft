@@ -234,7 +234,7 @@ pub(super) fn source_breaks(
         }
         let m = Metrics::max(sg.get(from..end)?)?;
         let (ind_l, ind_r) = line_indents(para, from == 0, false);
-        let start_credit = sg.get(from).map_or(0.0, |g| line_start_credit(para, g, false));
+        let start_credit = sg.get(from).map_or(0.0, |g| line_start_credit(para, g, false, false));
         let word = word_width(sg, from, line_end, kinsoku, para.burasagari) - start_credit;
         let Some((baseline, x0, x1, _)) = sim.place(m, ind_l, ind_r, word) else {
             placed = false;
