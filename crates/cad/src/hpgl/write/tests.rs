@@ -801,6 +801,152 @@ fn area_type_that_hangs_onto_the_region_past_the_plotter_range_warns() {
     }
 }
 
+/// An opacity mask and a blur on `n`, which a plot leaves out with a warning each.
+fn masked_and_blurred(n: &mut Node) {
+    let mask =
+        Node::path(vectorcraft_doc::NodeId(0), rect(-500.0, -500.0, 500.0, 500.0), Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0));
+    n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask, true)));
+    n.appearance.effects.push(vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: Default::default(), visible: true });
+}
+
+/// The warnings of `out` are `expected`, in any order.
+#[track_caller]
+fn assert_warnings(out: &HpglOutput, expected: &[&str], context: &str) {
+    let mut warnings: Vec<&str> = out.warnings.iter().map(String::as_str).collect();
+    let mut expected = expected.to_vec();
+    warnings.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(warnings, expected, "{context}");
+}
+
+/// The opacity mask and the blur of area type, or of a group, a symbol instance or a layer that holds
+/// it, off the artboard give their warnings when the type hangs past its frame and is plotted. There
+/// is no warning when it hangs toward no part of the artboard. When only the space left of its first
+/// character, which its line's box holds, lies on the artboard, the blur of the character next to
+/// the artboard is all that is left out.
+#[test]
+fn a_mask_and_a_blur_off_the_artboard_warn_only_when_type_under_them_is_plotted() {
+    let (right, above) = (Rect::new(210.0, 10.0, 300.0, 60.0), Rect::new(60.0, -60.0, 160.0, -10.0));
+    for holder in ["type", "group", "symbol", "layer"] {
+        let cases: [(Rect, f64, bool, &[&str]); 3] =
+            [(right, -60.0, true, &[TEXT_OUTLINES, MASKS, RASTER_FX]), (above, -60.0, false, &[]), (right, -10.5, false, &[RASTER_FX])];
+        for (frame, indent, plotted, expected) in cases {
+            let kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(frame) };
+            let mut d = type_in(if holder == "layer" { "type" } else { holder }, kind, indent);
+            let layer = Arc::make_mut(&mut d.layers[0]);
+            if holder == "layer" {
+                masked_and_blurred(layer);
+            } else {
+                masked_and_blurred(Arc::make_mut(&mut layer.children_mut().unwrap()[0]));
+            }
+            let out = plot(&d, &opts(&d));
+            assert_eq!(text(&out).contains("PD"), plotted, "{holder}, {frame:?}, indent {indent}: {}", text(&out));
+            assert_warnings(&out, expected, &format!("{holder}, {frame:?}, indent {indent}"));
+        }
+    }
+}
+
+/// The shadow of a layer whose art lies just off the artboard can fall on it, so it gives its warning
+/// though nothing is plotted. That of a layer farther off gives none. The art is measured where it
+/// lies: type where it hangs past its frame, and symbol art where a Transform effect moves it.
+#[test]
+fn a_shadow_warns_only_when_it_can_fall_on_the_artboard() {
+    let shadow = |n: &mut Node, x: f64| {
+        n.appearance.effects.push(vectorcraft_doc::Effect {
+            id: "stylize.dropShadow".into(),
+            params: serde_json::json!({ "x": x, "y": 0.0, "blur": 0.0 }),
+            visible: true,
+        });
+    };
+    let near = |x: f64| {
+        let mut d = doc_with(|d| vec![stroked(d, line((x - 20.0, 50.0), (x, 50.0)), Color::BLACK)]);
+        shadow(Arc::make_mut(&mut d.layers[0]), 10.0);
+        d
+    };
+    let hanging = |indent: f64| {
+        let frame = shapes::rectangle(Rect::new(260.0, 10.0, 350.0, 60.0));
+        let mut d = type_in("type", vectorcraft_doc::TextKind::Area { frame }, indent);
+        shadow(Arc::make_mut(&mut d.layers[0]), -20.0);
+        d
+    };
+    let moved = |by: f64| {
+        let mut art = stroked(&mut Document::new(200.0, 100.0), line((-30.0, 10.0), (-20.0, 10.0)), Color::BLACK);
+        art.appearance.effects.push(vectorcraft_doc::Effect {
+            id: "distort.transform".into(),
+            params: serde_json::json!({ "moveH": by }),
+            visible: true,
+        });
+        symbol_doc(art, |n| shadow(n, 10.0))
+    };
+    for (what, d, warned) in [
+        ("a layer near the artboard", near(-5.0), true),
+        ("a layer far off", near(-500.0), false),
+        ("type that hangs near the artboard", hanging(-50.0), true),
+        ("type in its frame", hanging(0.0), false),
+        ("symbol art moved near the artboard", moved(15.0), true),
+        ("symbol art moved less", moved(5.0), false),
+    ] {
+        let out = plot(&d, &opts(&d));
+        assert_eq!(text(&out), "IN;PU;SP0;", "{what}");
+        assert_warnings(&out, if warned { &[RASTER_FX] } else { &[] }, what);
+    }
+}
+
+/// The opacity mask and the blur of an instance off the artboard, whose symbol's art a Transform
+/// effect moves, give their warnings only when that art reaches the artboard.
+#[test]
+fn a_mask_and_a_blur_on_symbol_art_an_effect_moves_warn_only_when_it_is_plotted() {
+    for (moved, plotted) in [(40.0, true), (5.0, false)] {
+        let mut art = stroked(&mut Document::new(200.0, 100.0), line((-30.0, 10.0), (-20.0, 10.0)), Color::BLACK);
+        art.appearance.effects.push(vectorcraft_doc::Effect {
+            id: "distort.transform".into(),
+            params: serde_json::json!({ "moveH": moved }),
+            visible: true,
+        });
+        let d = symbol_doc(art, masked_and_blurred);
+        let out = plot(&d, &opts(&d));
+        assert_eq!(text(&out).contains("PD"), plotted, "moved {moved}: {}", text(&out));
+        assert_warnings(&out, if plotted { &[MASKS, RASTER_FX] } else { &[] }, &format!("moved {moved}"));
+    }
+}
+
+/// Area type past the plotter's range in a frame above the region asked for hangs left of that
+/// frame, so none of it is cut off: there is no warning, alone and in a group and a symbol.
+#[test]
+fn type_past_the_plotter_range_that_hangs_away_from_the_region_gives_no_warning() {
+    for holder in ["type", "group", "symbol"] {
+        let frame = shapes::rectangle(Rect::new(650_060.0, -60.0, 650_160.0, -10.0));
+        let d = type_in(holder, vectorcraft_doc::TextKind::Area { frame }, -60.0);
+        let out = plot(&d, &HpglOptions { region: Rect::new(0.0, 0.0, 700_000.0, 100.0), ..HpglOptions::default() });
+        assert!(out.warnings.is_empty(), "{holder}: {:?}", out.warnings);
+        assert_eq!(text(&out), "IN;PU;SP0;", "{holder}");
+    }
+}
+
+/// Symbols and live art placed only to measure the type in them past the plotter's range take nothing
+/// from the plot's limits, plot nothing and leave its other warnings as they are.
+#[test]
+fn measuring_type_past_the_plotter_range_takes_nothing_from_the_plot() {
+    for (indent, top, reaches) in [(-60.0, -60.0, false), (-60.0, 10.0, true)] {
+        // Above the region asked for, or right of it.
+        let left = if reaches { 700_010.0 } else { 650_060.0 };
+        let frame = shapes::rectangle(Rect::new(left, top, left + 100.0, top + 50.0));
+        let d = type_in("symbol", vectorcraft_doc::TextKind::Area { frame }, indent);
+        let instance = d.layers[0].children().unwrap()[0].clone();
+        let region = Rect::new(0.0, 0.0, 700_000.0, 100.0);
+        let mut walk = Walk::new(&d, Rect::new(0.0, 0.0, 590_000.0, 100.0), 0.1);
+        walk.range = Some((Rect::new(-590_000.0, -590_000.0, 590_000.0, 590_000.0), region));
+        let spent = |w: &Walk| (w.symbol_nodes, w.generated, w.clip_tests, w.look_left, w.points);
+        let before = spent(&walk);
+        walk.node(&instance, false);
+        assert_eq!(spent(&walk), before, "indent {indent}, top {top}");
+        assert!(walk.runs.is_empty() && !walk.measuring, "indent {indent}, top {top}");
+        assert!(walk.measured.0 > 0, "the symbol was placed to be measured");
+        let expected: &[&str] = if reaches { &[OUT_OF_RANGE] } else { &[] };
+        assert_eq!(walk.warnings, expected, "indent {indent}, top {top}");
+    }
+}
+
 #[test]
 fn an_empty_or_zero_length_plot_has_no_moves() {
     let empty = Document::new(200.0, 100.0);
