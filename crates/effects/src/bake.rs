@@ -155,6 +155,44 @@ thread_local! {
     /// distorted Repeaters are charged to that Repeater's allowance, or [`with_repeaters_charged`]
     /// is evaluating an object, which charges every distorted Repeater in it.
     static IN_REPEATER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// How many groups and layers [`bake_around_repeaters`] has baked without effects of their own
+    /// on this thread so far ([`group_effects_left_out`]).
+    static GROUP_EFFECTS_LOST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Whether the art that [`bake_object`] is baking shows.
+    static SHOWS: std::cell::Cell<Shows> = const { std::cell::Cell::new(Shows::Visible) };
+}
+
+/// Whether art shows, for the count of [`group_effects_left_out`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shows {
+    /// Neither the art nor an object around it is hidden.
+    Visible,
+    /// The art is in a shown blend, whose steps can show members that are hidden.
+    InBlend,
+    /// The art or an object around it is hidden.
+    Hidden,
+}
+
+/// Sets [`SHOWS`] for object `n` until it is dropped.
+struct Showing(Shows);
+
+impl Showing {
+    fn enter(n: &Node) -> Self {
+        let around = SHOWS.with(std::cell::Cell::get);
+        let now = match around {
+            Shows::Visible if !n.visible => Shows::Hidden,
+            Shows::Visible if matches!(n.kind, NodeKind::Blend { .. }) => Shows::InBlend,
+            _ => around,
+        };
+        SHOWS.with(|c| c.set(now));
+        Self(around)
+    }
+}
+
+impl Drop for Showing {
+    fn drop(&mut self) {
+        SHOWS.with(|c| c.set(self.0));
+    }
 }
 
 /// Starts [`REPEATER_LEFT`] for the outermost bake on this thread and ends it with that bake.
@@ -200,6 +238,21 @@ fn is_distorted_repeater(n: &Node) -> bool {
 pub const REPEATER_UNDISTORTED: &str = "a distorted Repeater was written without its boundary's distortion and any geometry effects or color \
      adjustments of its own; geometry and Pathfinder effects of the groups, layers and live objects around it can be missing too, and a \
      compound shape around it can be written as a group of its objects";
+
+/// Warning when baking left out the geometry and Pathfinder effects of a group or layer around a
+/// distorted Repeater ([`group_effects_left_out`]) and no writer finds that Repeater live, as when
+/// flattening has drawn it.
+pub const GROUP_EFFECTS_LEFT_OUT: &str = "geometry and Pathfinder effects of a group or layer with a fill or stroke of its own can be missing, and \
+     such a compound shape can be a group of its objects, because the distorted Repeaters in it generate too many objects";
+
+/// How many groups and layers this thread has baked so far without geometry or Pathfinder effects of
+/// their own, or as a plain group in the case of a compound shape, because the distorted Repeaters in
+/// them did not fit in what one export may generate. An export compares the count before and after
+/// it bakes ([`GROUP_EFFECTS_LEFT_OUT`]). Hidden ones are not counted, and neither is one without a
+/// fill or stroke of its own, which keeps its effects.
+pub fn group_effects_left_out() -> u64 {
+    GROUP_EFFECTS_LOST.with(std::cell::Cell::get)
+}
 
 /// The parts of evaluated art that a writer writes besides its shown objects
 /// ([`holds_distorted_repeater`]). By default it writes all but hidden objects.
@@ -532,7 +585,8 @@ fn bake_distorted_repeater(d: &mut Document, n: &Node) -> Option<Node> {
 
 /// `bake` run for a distorted Repeater, with the objects it generates, the live objects in the
 /// copies included, charged to [`REPEATER_LEFT`]. `None` when they do not fit there; the Repeater
-/// then stays as it is.
+/// then stays as it is, which fails an evaluation that requires whole effects
+/// ([`crate::try_whole_effects`]).
 fn charged_to_repeaters(bake: impl FnOnce() -> Option<Node>) -> Option<Node> {
     let _budget = RepeaterBudget::enter();
     let mut left = REPEATER_LEFT.with(std::cell::Cell::get).unwrap_or_default();
@@ -543,6 +597,9 @@ fn charged_to_repeaters(bake: impl FnOnce() -> Option<Node>) -> Option<Node> {
         (m, used)
     });
     REPEATER_LEFT.with(|c| c.set(Some(left)));
+    if baked.is_none() {
+        crate::note_incomplete_effect();
+    }
     baked.and_then(|(m, _)| m)
 }
 
@@ -794,6 +851,7 @@ fn bake_node_inner(d: &mut Document, n: &Node) -> Option<Node> {
 /// `n` with its geometry effects evaluated (`None` = unchanged); its opacity mask is left to
 /// [`bake_node`].
 fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
+    let _showing = Showing::enter(n);
     // Inside an object the export leaves out, effects are baked but no instance is placed.
     if !UNWRITTEN.with(|c| c.get()) && unwritten(n) {
         UNWRITTEN.with(|c| c.set(true));
@@ -1019,8 +1077,14 @@ fn evaluated_container(d: &Document, n: &Node) -> Result<Option<Node>, RepeaterR
 /// baked. Those Repeaters stay live. A group's or layer's own fills and strokes become art that
 /// paints its members as they are, a compound shape's members too, as when a Pathfinder effect has
 /// too much art. An object with no such paint keeps its effects, or stays a compound shape: writers
-/// write its members without them, and the canvas draws it with them.
+/// write its members without them, and the canvas draws it with them. One that loses them is counted
+/// ([`group_effects_left_out`]), and either fails an evaluation that requires whole effects
+/// ([`crate::try_whole_effects`]).
 fn bake_around_repeaters(d: &mut Document, n: &Node) -> Node {
+    crate::note_incomplete_effect();
+    if has_own_paint(n) && SHOWS.with(std::cell::Cell::get) != Shows::Hidden {
+        GROUP_EFFECTS_LOST.with(|c| c.set(c.get() + 1));
+    }
     let compound_shape = n.is_compound_shape();
     let mut m = n.clone();
     m.appearance.effects.retain(|e| !crate::is_geometry(&e.id) && !is_pathfinder(&e.id));

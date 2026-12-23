@@ -1140,6 +1140,7 @@ fn encode_all_of(doc: &Document, format: &str, p: &Value, base: LinkBase<'_>) ->
     }
     let failed = vectorcraft_render::decode_failures();
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
+    let effects_left_out = vectorcraft_render::effects::group_effects_left_out();
     let (encoded, fallback) = with_lobe_fallback(|| encode_files(doc, f, p, base));
     let mut enc = encoded?;
     // Baking, flattening and drawing stop early when cancelled and leave a truncated result.
@@ -1158,6 +1159,10 @@ fn encode_all_of(doc: &Document, format: &str, p: &Value, base: LinkBase<'_>) ->
         && !enc.warnings.iter().any(|note| note.as_str() == w)
     {
         enc.warnings.push(w.into());
+    }
+    // A native file keeps the effects: only its PDF copy, whose warnings it does not give, lacks them.
+    if !matches!(f.id, "vectorcraft" | "template") {
+        crate::cmd::rasterfx::note_group_effects(effects_left_out, &mut enc.warnings);
     }
     // Formats that draw type: missing fonts come out in the fallback font (PDF and SVG say so
     // themselves: SVG only when it outlines or embeds fonts).
