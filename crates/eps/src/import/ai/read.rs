@@ -592,8 +592,9 @@ struct Reader<'a> {
     raster: Option<Raster>,
     /// An image was dropped or replaced before it finished.
     images_incomplete: bool,
-    /// The samples of the image being read are on `%_` lines (`%_%%BeginData`): it is the copy of
-    /// a styled object there, as the other objects on those lines are.
+    /// The samples of the image being read are on `%_` lines (`%_%%BeginData`, or hex digits up to
+    /// `%_%AI5_EndRaster`): it is the copy of a styled object there, as the other objects on those
+    /// lines are.
     image_hidden: bool,
     /// The file `XG` names for the image after it (`XF`), until an image is read.
     image_link: Option<String>,
