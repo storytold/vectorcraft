@@ -173,6 +173,7 @@ fn write(
         body: String::new(),
         defs: String::new(),
         classes: Vec::new(),
+        class_text: 0,
         class_ids: HashMap::new(),
         user_class_prefixes: HashSet::new(),
         used_ids: HashSet::new(),
@@ -409,6 +410,8 @@ struct Writer<'a> {
     defs: String,
     /// Unique CSS declaration blocks, in first-use order (used for deterministic output).
     classes: Vec<String>,
+    /// The bytes in `classes`.
+    class_text: usize,
     /// 1-based class/entity number by declaration; avoids a linear scan for each style.
     class_ids: HashMap<String, usize>,
     user_class_prefixes: HashSet<String>,

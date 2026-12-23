@@ -40,6 +40,8 @@ struct WrittenSymbol {
     nodes: u64,
     /// The copies of symbol art written in the def ([`MaskLog::copies`]).
     copies: usize,
+    /// The masks written with the def ([`MaskLog`]).
+    masks: Vec<Arc<WrittenMasks>>,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -164,6 +166,8 @@ struct SymbolCopy {
     counted: usize,
     /// [`Writer::text_len`] before the copy.
     start: usize,
+    /// [`Writer::shared_len`] before the copy.
+    shared: usize,
     /// How many times the copy's text counts: once, and once for each knockout shape that will
     /// repeat it. 0 in such a shape.
     times: usize,
@@ -1973,9 +1977,15 @@ impl Writer<'_> {
         }
     }
 
-    /// How much is written to the body and the definitions, with the images made for it.
-    pub(super) fn text_len(&self) -> usize {
-        self.body.len() + self.defs.len() + self.images.made
+    /// How much is written to the body and the definitions.
+    fn text_len(&self) -> usize {
+        self.body.len() + self.defs.len()
+    }
+
+    /// The images and the style declarations (CSS classes or style entities) made for that text.
+    /// The file holds each once, however often the art is repeated.
+    pub(super) fn shared_len(&self) -> usize {
+        self.images.made + self.class_text
     }
 
     /// Starts a copy of `art`, a symbol's art that is written again for an instance. `None`, with a
@@ -2004,13 +2014,14 @@ impl Writer<'_> {
         self.masks.copies += 1;
         let times = self.masks.shapes + usize::from(self.masks.copies_again.is_none());
         self.symbol_text = self.symbol_text.saturating_add(art.count_with_masks().saturating_mul(times));
-        Some(SymbolCopy { counted: self.symbol_text, start: self.text_len(), times })
+        Some(SymbolCopy { counted: self.symbol_text, start: self.text_len(), shared: self.shared_len(), times })
     }
 
     /// Counts the text written since `copy` started. The copies in it are part of that text and
     /// count once.
     fn end_symbol_copy(&mut self, copy: SymbolCopy) {
         let written = self.text_len().saturating_sub(copy.start).saturating_mul(copy.times);
+        let written = written.saturating_add(self.shared_len().saturating_sub(copy.shared));
         self.symbol_text = self.symbol_text.max(copy.counted.saturating_add(written));
     }
 
@@ -2075,15 +2086,15 @@ impl Writer<'_> {
         }
         // A knockout shape shares its element's definitions, so they are no copies it repeats. Where
         // the element took the one written for use in a live filter, the shape's own holds the same
-        // copies.
-        let again = self.masks.copies_again.and_then(|_| def.written[1 - variant].as_ref()).map(|w| w.copies);
-        let log = || MaskLog { copies_again: again, shapes: usize::from(again.is_some()), ..MaskLog::default() };
+        // copies and uses its masks.
+        let first = self.masks.copies_again.and_then(|_| def.written[1 - variant].as_ref());
+        let again = first.map(|w| (w.copies, VecDeque::from(w.masks.clone())));
         // Nested instances multiply the appearances a symbol is defined with, as they multiply its
         // copies. The base definition is written once.
         let copy = if appearance == SymbolAppearance::Base {
             None
         } else {
-            let start = MaskLog { copies_again: again.map(|_| 1), ..log() };
+            let start = MaskLog { copies_again: again.as_ref().map(|_| 1), shapes: usize::from(again.is_some()), ..MaskLog::default() };
             let masks = std::mem::replace(&mut self.masks, start);
             let copy = self.start_symbol_copy(&sym.art);
             self.masks = masks;
@@ -2107,10 +2118,16 @@ impl Writer<'_> {
         let before = self.symbol_nodes;
         let painted = painted.or_else(modified_art);
         let enclosing_filter = std::mem::replace(&mut self.filter_context, FilterContext { active, symbol_depends_on_filter: Some(false) });
-        let masks = std::mem::replace(&mut self.masks, log());
+        let log = again.map_or_else(MaskLog::default, |(copies, masks)| MaskLog {
+            again: masks,
+            copies_again: Some(copies),
+            shapes: 1,
+            ..MaskLog::default()
+        });
+        let enclosing_masks = std::mem::replace(&mut self.masks, log);
         let base = vectorcraft_doc::symbol_overrides::root_shown(&sym.art);
         let art = self.detached(3, |w| w.node(painted.as_ref().unwrap_or(&base)));
-        let copies = std::mem::replace(&mut self.masks, masks).copies;
+        let MaskLog { written: masks, copies, .. } = std::mem::replace(&mut self.masks, enclosing_masks);
         let filter_dependent = self.filter_context.symbol_depends_on_filter == Some(true);
         self.filter_context = enclosing_filter;
         if filter_dependent {
@@ -2138,7 +2155,7 @@ impl Writer<'_> {
             self.end_symbol_copy(copy);
         }
         if let Some(def) = self.symbols.get_mut(&key) {
-            def.written[variant] = Some(WrittenSymbol { id: id.clone(), filter_dependent, nodes, copies });
+            def.written[variant] = Some(WrittenSymbol { id: id.clone(), filter_dependent, nodes, copies, masks });
         }
         Some(id)
     }
@@ -2329,7 +2346,7 @@ mod symbol_copy_tests {
     use super::*;
     use craft_geom::shapes;
     use vectorcraft_color::Color;
-    use vectorcraft_doc::{Appearance, NodeId, Symbol};
+    use vectorcraft_doc::{Appearance, Dash, NodeId, Symbol};
 
     fn square(doc: &mut Document) -> Node {
         let ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
@@ -2379,8 +2396,13 @@ mod symbol_copy_tests {
 
     /// [`export_within`] with its images written as `images` says.
     fn export_images_within(limit: usize, doc: &Document, images: crate::ImageMode) -> (crate::Output, bool) {
+        export_options_within(limit, doc, &crate::ExportOptions { images, ..Default::default() })
+    }
+
+    /// [`export_within`] with the export options `opts`.
+    fn export_options_within(limit: usize, doc: &Document, opts: &crate::ExportOptions) -> (crate::Output, bool) {
         let whole = SYMBOL_TEXT_LIMIT.replace(limit);
-        let out = crate::export_full(doc, &crate::ExportOptions { images, ..Default::default() }, None);
+        let out = crate::export_full(doc, opts, None);
         SYMBOL_TEXT_LIMIT.set(whole);
         let warned = out.warnings.iter().any(|w| w == SYMBOL_TEXT);
         (out, warned)
@@ -2413,13 +2435,19 @@ mod symbol_copy_tests {
         assert_eq!((svg.matches("<symbol ").count(), svg.matches("<use ").count()), (2, 2));
     }
 
+    /// Three levels of four instances that scale their art's strokes by different primes, so the
+    /// innermost square is drawn at 4^3 scales.
+    fn nested_scales() -> Document {
+        const SCALES: [[f64; 4]; 3] = [[2.0, 3.0, 5.0, 7.0], [11.0, 13.0, 17.0, 19.0], [23.0, 29.0, 31.0, 37.0]];
+        nested(3, |level, i, n| n.scale_art_strokes(SCALES[level - 1][i]))
+    }
+
     /// Instances that scale their art's strokes share a definition for each scale, and nested ones
-    /// multiply their scales: three levels of four different primes define the innermost square
-    /// 4^3 times. Those definitions stop at the same limit.
+    /// multiply their scales, so the innermost square is defined 4^3 times. Those definitions stop
+    /// at the same limit.
     #[test]
     fn nested_definitions_of_scaled_strokes_stop_at_the_limit() {
-        const SCALES: [[f64; 4]; 3] = [[2.0, 3.0, 5.0, 7.0], [11.0, 13.0, 17.0, 19.0], [23.0, 29.0, 31.0, 37.0]];
-        let doc = nested(3, |level, i, n| n.scale_art_strokes(SCALES[level - 1][i]));
+        let doc = nested_scales();
         let (svg, warned) = export_within(MAX_SYMBOL_TEXT, &doc);
         assert_eq!(svg.matches("<rect").count(), 64);
         assert_eq!(svg.matches("<symbol ").count(), 1 + 4 + 16 + 64);
@@ -2429,6 +2457,37 @@ mod symbol_copy_tests {
         assert!(warned);
         let (squares, symbols) = (svg.matches("<rect").count(), svg.matches("<symbol ").count());
         assert!((1..64).contains(&squares) && symbols < 85, "{squares} squares, {symbols} symbols");
+    }
+
+    /// CSS classes and style entities hold the declarations of the copies outside their elements,
+    /// and each scale of a stroke has its own. With a long dash list the declarations reach a limit
+    /// that the elements stay well under.
+    #[test]
+    fn style_declarations_of_symbol_copies_count_toward_the_limit() {
+        let mut doc = nested_scales();
+        for item in &mut Arc::make_mut(&mut doc.symbols[0].art).appearance.items {
+            if let AppearanceItem::Stroke(s) = item {
+                s.dash = Some(Dash { pattern: [1.0, 2.0].repeat(500), ..Default::default() });
+            }
+        }
+        // The length of each dash list in the file.
+        let dashes = |svg: &str| -> Vec<usize> {
+            svg.split("stroke-dasharray:").skip(1).map(|rest| rest.find([';', '"', '}']).unwrap_or(rest.len())).collect()
+        };
+        let limit = 100_000;
+        for styling in [crate::Styling::InternalCss, crate::Styling::StyleEntities] {
+            let opts = crate::ExportOptions { styling, ..Default::default() };
+            let (whole, warned) = export_options_within(MAX_SYMBOL_TEXT, &doc, &opts);
+            let lists = dashes(&whole.svg);
+            assert_eq!((lists.len(), warned), (64, false), "{styling:?}");
+            let listed: usize = lists.iter().sum();
+            assert!(listed > 2 * limit && whole.svg.len() - listed < limit / 2, "{styling:?}: {listed} of {}", whole.svg.len());
+
+            let (out, warned) = export_options_within(limit, &doc, &opts);
+            assert!(warned, "{styling:?}");
+            let kept = dashes(&out.svg).len();
+            assert!((1..64).contains(&kept) && out.svg.len() < 2 * limit, "{styling:?}: {kept} lists, {} bytes", out.svg.len());
+        }
     }
 
     /// Hidden objects write nothing, but copying them takes time: they count toward the limit. Of
@@ -2526,6 +2585,96 @@ mod symbol_copy_tests {
             doc.node_mut(id).expect("the group").knockout = vectorcraft_doc::Knockout::Off;
             let plain = enough(&doc);
             assert!(knockout * 2 > plain * 3, "grouped: {grouped}, {knockout} with knockout, {plain} without");
+        }
+    }
+
+    /// In a live SVG filter, art with a clear contour gradient has a definition of its own, so the
+    /// knockout shape of an instance there, which the filter doesn't run on, writes another. That
+    /// one holds the same copies, whose text counts, and uses the masks of the first: those of its
+    /// knockout group and its masked object aren't written again.
+    #[test]
+    fn a_definition_written_for_a_knockout_shape_holds_the_copies_of_the_first() {
+        use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+
+        let mut doc = Document::new(300.0, 200.0);
+        let art = square(&mut doc);
+        add_symbol(&mut doc, "Square", art);
+        let knockout = |doc: &mut Document, top: Node| {
+            let below = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0);
+            let below = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), below);
+            let mut group = Node::group(doc.alloc_id(), vec![Arc::new(below), Arc::new(top)]);
+            group.knockout = vectorcraft_doc::Knockout::On;
+            group
+        };
+        let clear = |at, color| GradientStop { opacity: 0.0, ..GradientStop::new(at, color) };
+        let gradient = Gradient::new(GradientKind::Contour, vec![clear(0.0, Color::BLACK), clear(1.0, Color::WHITE)]);
+        let paint = Paint::Gradient(Box::new(GradientPaint::new(gradient)));
+        let contour = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)), Appearance::basic(paint, Paint::None, 0.0));
+        let copy = |doc: &mut Document| placed(doc.alloc_id(), "Square", Affine::translate((10.0, 10.0)) * Affine::scale(2.0));
+        let top = copy(&mut doc);
+        let inner = knockout(&mut doc, top);
+        let mask = OpacityMask::new(copy(&mut doc), true);
+        let fill = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let masked = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0)), fill).with_mask(Some(Box::new(mask)));
+        let art = Node::group(doc.alloc_id(), vec![Arc::new(contour), Arc::new(inner), Arc::new(masked)]);
+        add_symbol(&mut doc, "Mark", art);
+        let mark = placed(doc.alloc_id(), "Mark", Affine::IDENTITY);
+        let mut group = knockout(&mut doc, mark);
+        let xml = r##"<filter id="f" filterUnits="objectBoundingBox" primitiveUnits="objectBoundingBox" x="0" y="0" width="1" height="1"><feFlood flood-color="#ff0000" x="0" y="0" width="1" height="1"/></filter>"##;
+        let filter = vectorcraft_doc::Effect { id: "svg.filter".into(), params: serde_json::json!({ "xml": xml }), visible: true };
+        group.appearance.effects.push(filter);
+        let id = group.id;
+        doc.insert(Some(doc.layers[0].id), usize::MAX, group).unwrap();
+        // A copy after the group, which is left out unless the limit holds all of the group's.
+        add_instance(&mut doc, "Square", Affine::translate((200.0, 100.0)) * Affine::scale(2.0));
+
+        let drawn = |svg: &str| (svg.matches("<symbol ").count(), svg.matches("stroke=\"").count());
+        let enough = |doc: &Document| (1..5_000).find(|limit| !export_within(*limit, doc).1).expect("a limit that holds every copy");
+        // The first definition writes the square in its knockout group, in that group's shape and in
+        // the mask, the second one only in its group.
+        let (svg, warned) = export_within(MAX_SYMBOL_TEXT, &doc);
+        assert_eq!((drawn(&svg), warned), ((2, 3 + 1 + 1), false), "{svg}");
+        // The square in the group reaches the limit: the mask and the copy after it lose theirs.
+        let (svg, warned) = export_within(1, &doc);
+        assert_eq!((drawn(&svg), warned), ((2, 2 + 1), true), "{svg}");
+        let filtered = enough(&doc);
+
+        // Without the filter, the element and its shape share one definition.
+        doc.node_mut(id).expect("the group").appearance.effects.clear();
+        let (svg, warned) = export_within(MAX_SYMBOL_TEXT, &doc);
+        assert_eq!((drawn(&svg), warned), ((1, 3 + 1), false), "{svg}");
+        let shared = enough(&doc);
+        assert!(filtered * 6 > shared * 7, "{filtered} with two definitions, {shared} with one");
+    }
+
+    /// A knockout shape uses the CSS class or style entity of its element, so the declarations count
+    /// once while the elements that use them count twice.
+    #[test]
+    fn style_declarations_shared_with_a_knockout_shape_count_once() {
+        let mut doc = Document::new(300.0, 200.0);
+        let mut art = square(&mut doc);
+        for item in &mut art.appearance.items {
+            if let AppearanceItem::Stroke(s) = item {
+                s.dash = Some(Dash { pattern: [1.0, 2.0].repeat(500), ..Default::default() });
+            }
+        }
+        add_symbol(&mut doc, "Mark", art);
+        let below = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0);
+        let below = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), below);
+        let top = placed(doc.alloc_id(), "Mark", Affine::translate((10.0, 10.0)) * Affine::scale(2.0));
+        let mut group = Node::group(doc.alloc_id(), vec![Arc::new(below), Arc::new(top)]);
+        group.knockout = vectorcraft_doc::Knockout::On;
+        doc.insert(Some(doc.layers[0].id), usize::MAX, group).unwrap();
+        // A copy after the group, which is left out once those of the group reach the limit.
+        add_instance(&mut doc, "Mark", Affine::translate((200.0, 100.0)) * Affine::scale(2.0));
+
+        // The dash list alone is this long.
+        let list = "1 2 ".repeat(500).len() - 1;
+        for styling in [crate::Styling::InternalCss, crate::Styling::StyleEntities] {
+            let opts = crate::ExportOptions { styling, ..Default::default() };
+            assert!(export_options_within(list, &doc, &opts).1, "{styling:?}");
+            let (out, warned) = export_options_within(list * 3 / 2, &doc, &opts);
+            assert!(!warned && out.svg.matches("stroke-dasharray:").count() == 1, "{styling:?}: {}", out.svg);
         }
     }
 

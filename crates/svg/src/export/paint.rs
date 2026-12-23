@@ -647,7 +647,7 @@ impl Writer<'_> {
     }
 
     /// The `href` of `png`, a gradient drawn as pixels for one placement. A file written next to the
-    /// SVG for it counts as text of the art ([`Self::text_len`]); a `data:` URI counts when it is
+    /// SVG for it counts as made for the art ([`Self::shared_len`]); a `data:` URI counts when it is
     /// drawn ([`Self::image_tag`]).
     fn gradient_href(&mut self, png: Vec<u8>) -> String {
         let (files, bytes) = (self.linked.len(), png.len());
