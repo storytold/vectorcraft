@@ -1161,8 +1161,10 @@ fn a_small_size_other_than_zero_is_exact() {
     sel(&mut s, &[line]);
     s.execute("stroke.set", &json!({"weight": 10, "cap": "butt"})).unwrap();
     s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": true})).unwrap();
-    s.execute("object.setBounds", &json!({"width": 5, "strokes": true, "basis": "page"})).unwrap();
-    assert!((page_bounds(&s).width() - 5.0).abs() < 1e-3, "{:?}", page_bounds(&s));
+    for width in [5.0, 0.05] {
+        s.execute("object.setBounds", &json!({"width": width, "strokes": true, "basis": "page"})).unwrap();
+        assert!((page_bounds(&s).width() - width).abs() < 1e-3, "width {width}: {:?}", page_bounds(&s));
+    }
 }
 
 /// With Use Preview Bounds and strokes that scale, a second width of 0 leaves the height alone and adds no undo step.
@@ -1191,7 +1193,12 @@ fn a_pixel_aligned_width_of_zero_can_be_sized_back() {
     let before = page_bounds(&s);
     for width in [0.0, before.width()] {
         s.execute("object.setBounds", &json!({"width": width, "reference": 0, "basis": "page"})).unwrap();
-        assert!(page_bounds(&s).width() > 0.0);
+        let (sized, depth) = (page_bounds(&s), undo_len(&s));
+        assert!(sized.width() > 0.0);
+        if width == 0.0 {
+            s.execute("object.setBounds", &json!({"width": width, "reference": 0, "basis": "page"})).unwrap();
+            assert_eq!((page_bounds(&s), undo_len(&s)), (sized, depth), "a second 0 changes nothing");
+        }
     }
     assert!(near_rect(page_bounds(&s), before), "{before:?} to {:?}", page_bounds(&s));
 }

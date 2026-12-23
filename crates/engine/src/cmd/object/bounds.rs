@@ -103,6 +103,20 @@ fn scale_floors(extent: [f64; 2], strokes: [bool; 2], linked: bool) -> [ScaleFlo
     }
 }
 
+/// `floors`, or with `strokes`, which scale, lower ones for art whose stroke adds `margins` to its sides.
+/// The stroke can supply most of a side, so a size other than 0 can need a scale that leaves little of
+/// the art inside it.
+fn floors_with_strokes(floors: [ScaleFloor; 2], margins: [f64; 2], requested: [f64; 2], strokes: bool) -> [ScaleFloor; 2] {
+    std::array::from_fn(|axis| {
+        let ScaleFloor { below, least } = floors[axis];
+        if strokes && requested[axis] != 0.0 && margins[axis] > FLAT {
+            ScaleFloor { below: below.min((COLLAPSED / margins[axis]).powi(2)), least }
+        } else {
+            floors[axis]
+        }
+    })
+}
+
 /// The sides `p` gives a new length that cannot change, as they have nothing to scale.
 fn flat_sides(p: &Value, requested: [f64; 2], current: [f64; 2], scalable: [bool; 2]) -> [bool; 2] {
     std::array::from_fn(|axis| given(p, SIDES[axis]) && !scalable[axis] && (requested[axis] - current[axis]).abs() > FLAT)
@@ -249,6 +263,16 @@ fn bounds_transform(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, anchor
         return Ok(first);
     }
     let page = page_basis(p)?;
+    // The grid keeps the edges of a side 1 pt apart, so a size of 0 leaves a side that short as it is.
+    let sides = [frame.width() - grid_offset[0], frame.height() - grid_offset[1]];
+    let linked = bool_or(p, "proportional", false);
+    let stays = |axis: usize| match p.get(SIDES[axis]).and_then(Value::as_f64) {
+        Some(size) => size == 0.0 && sides[axis] <= 1.0 + 1e-6,
+        None => !linked || sides[axis] <= 1.0 + 1e-6,
+    };
+    if aligned && !given(p, "x") && !given(p, "y") && stays(0) && stays(1) {
+        return Ok(Bounds { xf: Affine::IDENTITY, ..first });
+    }
     let snap_params = bounds_apply_params(s, p, Some(sizing));
     let snapped = |xf, required_partners| {
         if first.anchors {
@@ -832,6 +856,7 @@ fn fitted_size(
     // The scales that keep a side from collapsing, for a request of 0 or one inside fixed margins.
     let extent = std::array::from_fn(|axis| if stroke_axes[axis] { scaling_margins[axis] } else { geometric_size[axis] });
     let floors = scale_floors(extent, stroke_axes, proportional);
+    let floors = floors_with_strokes(floors, scaling_margins, requested, strokes && !proportional);
     let uniform_scale = |axis: usize| fit_uniform(requested[axis], geometric_size[axis], scaling_margins[axis], fixed_margins[axis], strokes);
     // A stroke can supply all of a line's measured width or height.
     let linked_axis = if proportional {

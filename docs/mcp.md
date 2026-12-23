@@ -22307,12 +22307,13 @@ can change by a different factor than its page width. When calling the command, 
 ```
 
 A `width` or `height` of 0 leaves art that has a length on that side 0.001 pt long there, so a later size brings the
-art back; the W and H fields then step up from it. With `proportional`, the longer side ends 0.001 pt long and the
-shorter side follows, but no shorter than 0.00001 pt. The same applies to selected anchor points and to a size
-smaller than fixed preview margins, such as those of a stroke that does not scale. A size that would leave a side
-shorter than 0.000001 pt counts as 0; any other size is exact. Art aligned to the pixel grid then snaps, which keeps
-its straight edges at least 1 pt apart. A size of 0 leaves art that is already 0.001 pt or shorter as it is, without
-an undo step. A negative size turns the art over. These lengths are VectorCraft's own.
+art back; the W and H fields then step up from it. With `proportional`, whichever side is given, the longer side ends
+0.001 pt long and the shorter side is shorter in proportion. The longer side of very thin art ends longer, where the
+shorter one is 0.00001 pt long. The same applies to selected anchor points and to a size smaller than fixed preview
+margins, such as those of a stroke that does not scale. A positive size that would leave a side shorter than
+0.000001 pt counts as 0. A size of 0 leaves art that is already this short as it is, without an undo step. Art aligned
+to the pixel grid snaps after it is sized, which keeps its straight edges at least 1 pt apart, and a size of 0 leaves
+a side of 1 pt as it is. A negative size turns the art over. These lengths are VectorCraft's own.
 
 A side with no length, such as the height of a horizontal line, has nothing to scale. A new length for it leaves the
 side as it is, and the reply has a `warning`, which the panels show in the status bar.
