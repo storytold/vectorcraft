@@ -1,6 +1,7 @@
 use super::super::brush;
 use super::art::{element_name, join_and, sane};
 use super::containers::drop_commented_copies;
+use super::legacy_object::{is_legacy_text, name_legacy_slots};
 use super::ops::appearance_from_art_style;
 use super::types::{FLIP, Kind, MAX_DEPTH, STYLES_UNREAD};
 use super::{
@@ -965,6 +966,12 @@ impl<'a> Reader<'a> {
         {
             n.extras_mut().symbol_overrides = list.into_iter().filter(|s| !s.is_empty()).collect();
         }
+        if let Some(kind) = o.nums(crate::ai_editing::OPAQUE_INK_KEY).first().copied().filter(|v| *v == 1.0 || *v == 2.0)
+            && let Some(n) = self.last_object().filter(|n| matches!(n.kind, NodeKind::Image(_)) && n.extras().colorize.is_some())
+        {
+            n.extras_mut().colorize_opaque = true;
+            n.extras_mut().colorize_clear_on_screen = kind == 2.0;
+        }
         self.constraint_art(o);
         self.asset_art(o);
         self.placed_page(o);
@@ -983,12 +990,34 @@ impl<'a> Reader<'a> {
             return;
         }
         if let Some(mask) = o.obj("AI9_Mask").or_else(|| o.obj("Mask")) {
-            if let Some(art) = &mask.art {
+            let enabled = mask.nums("Disabled").first().copied() != Some(1.0);
+            if enabled && self.legacy_mask_left_out() {
+                // It had no object to go to, and what it doesn't read matters to none.
+            } else if let Some(art) = &mask.art {
                 let on = |key: &str| mask.nums(key).first().copied() == Some(1.0);
-                let value =
+                let mut value =
                     OpacityMask { art: art.clone(), clip: on("Clipping"), invert: on("Inverted"), disabled: on("Disabled"), linked: on("Linked") };
+                if self.symbols_own_size
+                    && self.large_canvas.is_none()
+                    && self.symbol.is_none()
+                    && self.pattern.is_none()
+                    && self.canvas_scale > 1.0
+                    && !value.linked
+                    && on(crate::ai_editing::COMPACT_UNLINKED_MASK)
+                {
+                    Arc::make_mut(&mut value.art).extras_mut().compact_unlinked_mask = true;
+                }
+                // An image's alpha channel is its opacity mask already: that mask's art takes this one,
+                // so both cover the image.
+                let alpha_masked = self.last_object().map(|n| n.id).is_some_and(|id| self.alpha_masked.contains(&id));
                 if let Some(n) = self.last_object().filter(|n| !matches!(n.kind, NodeKind::Layer { .. })) {
-                    n.extras_mut().mask = Some(Box::new(value.clone()));
+                    {
+                        let mut extras = n.extras_mut();
+                        match &mut extras.mask {
+                            Some(alpha) if alpha_masked => Arc::make_mut(&mut alpha.art).extras_mut().mask = Some(Box::new(value.clone())),
+                            mask => *mask = Some(Box::new(value.clone())),
+                        }
+                    }
                     self.each_linked_frame(|n| n.extras_mut().mask = Some(Box::new(value.clone())));
                 } else if !on("Disabled") {
                     self.unreadable("opacity masks without an owning object", false);
@@ -1003,7 +1032,7 @@ impl<'a> Reader<'a> {
                         self.unreadable(what, false);
                     }
                 }
-            } else if mask.nums("Disabled").first().copied() != Some(1.0) {
+            } else if enabled {
                 self.unreadable("opacity masks without readable art", false);
             }
         }
@@ -1014,11 +1043,18 @@ impl<'a> Reader<'a> {
             n.extras_mut().wrap = Some(wrap);
             self.each_linked_frame(|n| n.extras_mut().wrap = Some(wrap));
         }
-        // The object's XML id, which the variable library's bindings name it by.
+        // The object's XML id, which the variable library's bindings name it by. One of an object that
+        // leaves the document names nothing, and stays free for another object.
         if let Some(uid) = o.obj("AI10_ArtUID").and_then(Obj::content_text).filter(|u| !u.is_empty())
             && let Some(id) = self.last_object().filter(|n| !matches!(n.kind, NodeKind::Layer { .. })).map(|n| n.id)
+            && !self.legacy_left_out.contains(&id)
         {
-            super::remember_xml_id(&mut self.xml_ids, &mut self.xml_id_bytes, uid, id);
+            if self.frames.iter().any(is_legacy_text) {
+                // The object may leave the document with the text it is in ([`Self::legacy_text`]).
+                self.legacy_xml_ids.push((uid, id));
+            } else {
+                super::remember_xml_id(&mut self.xml_ids, &mut self.xml_id_bytes, uid, id);
+            }
         }
         let name = match self.names.entry(o, "AIArtName") {
             Some(name) => name,
@@ -1373,6 +1409,7 @@ impl<'a> Reader<'a> {
             stops.push(colors.stop_spots);
             self.cmyk_colors += colors.cmyk;
             self.rgb_colors += colors.rgb;
+            self.mixed_inks |= colors.mixed_inks;
         }
         for n in stops.into_iter().flatten() {
             if brought.contains(&n.name) || brought.len() >= brush::MAX_BRUSH_ART_COLORS {
@@ -1665,6 +1702,7 @@ impl<'a> Reader<'a> {
             })
             .chain(type_colors)
             .collect();
+        name_legacy_slots(&mut self.xml_ids, &self.legacy_slot_ids);
         Ok(Structure {
             doc,
             to_doc,
@@ -1701,6 +1739,7 @@ impl<'a> Reader<'a> {
             text_looks: self.text_looks.into_iter().map(|(group, slot)| (slot, group)).collect(),
             bindings,
             bindings_skipped,
+            mixed_inks: self.mixed_inks,
             warnings,
         })
     }

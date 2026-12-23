@@ -103,7 +103,7 @@ pub const OPTIONS: &[FormatOption] = &[
         name: "embedFonts",
         ty: "boolean",
         default: "false",
-        description: "embed the fonts type uses as @font-face, subset to the characters used (whole when the font's licence forbids subsetting, left out with a warning when it forbids embedding)",
+        description: "embed the fonts type uses as @font-face, subset to the characters used (whole when the font's licence forbids subsetting, left out with a warning when it forbids embedding); type in a font only the document carries is written as outlines, with a warning, when this is false or the font can't be embedded with every glyph the type uses",
     },
     FormatOption {
         name: "variableData",
@@ -235,7 +235,8 @@ fn encode_flattening(
     let _reads = full.use_prepared_placed_reads();
     // The artboards' background colors, behind the art (the editing data keeps them as colors).
     let filled = super::export::with_artboard_fills(&full, p, boards.iter().flatten().copied())?;
-    let doc = &*filled;
+    let art = filled.without_template_sublayers();
+    let doc = &*art;
     // A chosen artboard's file holds the art over it; otherwise the file holds all of it.
     let regions: Option<Vec<craft_geom::Rect>> =
         chosen.then(|| boards.iter().flatten().filter_map(|b| doc.artboards.get(*b)).map(|a| a.rect).collect());

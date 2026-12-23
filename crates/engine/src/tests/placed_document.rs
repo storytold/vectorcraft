@@ -3236,27 +3236,87 @@ fn flattening_scales_the_symbols_in_a_placed_documents_opacity_masks() {
 #[test]
 fn editable_copies_of_a_placed_document_keep_unlinked_opacity_masks_over_their_art() {
     let dir = Folder::new("placed-expand-unlinked-mask");
-    let src = dir.file("masked.vectorcraft");
-    unlinked_mask_source(&src, "path");
-    for command in ["object.expand", "links.embed"] {
+    for kind in ["path", "symbol"] {
+        let src = dir.file(&format!("masked-{kind}.vectorcraft"));
+        unlinked_mask_source(&src, kind);
+        editable_copies_look_as_placed(&src);
         let mut s = session();
-        let id = place(&mut s, &src);
+        s.execute("file.place", &json!({"path": src, "link": false, "at": [200, 150]})).unwrap();
+        assert!(!s.doc().unwrap().doc.has_placed());
+        let after = picture(&s);
+        let (shown, masked) = (picture_at(&after, 170, 150), picture_at(&after, 230, 150));
+        assert!(near(shown, RED) && near(masked, [255; 3]), "{kind} placed without Link: {shown:?}, {masked:?}");
+    }
+}
+
+/// Expanding and embedding the 100×50 document at `src`, placed at 160%, keep the picture, which
+/// shows red at the left and white at the right. Returns the picture as placed, expanded and embedded.
+fn editable_copies_look_as_placed(src: &str) -> [Vec<u8>; 3] {
+    let [(linked, expanded), (_, embedded)] = ["object.expand", "links.embed"].map(|command| {
+        let mut s = session();
+        let id = place(&mut s, src);
         s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
         s.execute("object.scale", &json!({"sx": 160})).unwrap();
         let before = picture(&s);
         let (shown, masked) = (picture_at(&before, 160, 150), picture_at(&before, 230, 150));
-        assert!(near(shown, RED) && near(masked, [255; 3]), "{command}: {shown:?}, {masked:?}");
+        assert!(near(shown, RED) && near(masked, [255; 3]), "{src}, {command}: {shown:?}, {masked:?}");
         s.execute(command, &json!({"ids": [id.0]})).unwrap();
         assert!(!s.doc().unwrap().doc.has_placed());
-        let share = changed(&before, &picture(&s));
-        assert!(share < 0.005, "{command}: {share} of the picture changed");
+        let after = picture(&s);
+        let share = changed(&before, &after);
+        assert!(share < 0.005, "{src}, {command}: {share} of the picture changed");
+        (before, after)
+    });
+    [linked, expanded, embedded]
+}
+
+/// Expand, Embed and placing without Link draw the strokes, pattern tiles and effects in the art of
+/// a file's symbols, nested ones included, at the size and place of the art.
+#[test]
+fn editable_copies_of_a_placed_document_place_the_art_of_its_symbols() {
+    let dir = Folder::new("placed-expand-symbol-art");
+    let src = dir.file("symbols.vectorcraft");
+    let mut d = Document::new(100.0, 50.0);
+    let mut rect = |r: Rect, look: Appearance| Arc::new(Node::path(d.alloc_id(), shapes::rectangle(r), look));
+    let stripe = rect(Rect::new(0.0, 0.0, 3.0, 8.0), look(BLUE));
+    let red = Paint::solid(Color::rgb8(RED[0], RED[1], RED[2]));
+    let framed = rect(
+        Rect::new(10.0, 10.0, 60.0, 40.0),
+        Appearance::basic(Paint::Pattern { pattern: "Stripes".into(), xf: craft_geom::Affine::IDENTITY }, red, 6.0),
+    );
+    // Drawn 10 pt to the right of its path, over the part of the page at x 20 to 40.
+    let mut moved = look(RED);
+    moved.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"moveH": 10}), visible: true });
+    let moved = rect(Rect::new(10.0, 15.0, 30.0, 35.0), moved);
+    let mut stripes = vectorcraft_doc::PatternDef::new("Stripes", vec![stripe]);
+    stripes.tile = Rect::new(0.0, 0.0, 8.0, 8.0);
+    d.patterns.push(stripes);
+    let art = Node::group(d.alloc_id(), vec![framed, moved]);
+    let mut shown = art;
+    for name in ["Inner", "Outer"] {
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: name.into(), art: Arc::new(shown) });
+        shown = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: name.into(), xf: craft_geom::Affine::IDENTITY });
     }
+    d.insert(Some(d.layers[0].id), 0, shown).unwrap();
+    write(&src, &vectorcraft_format::save_file(&d));
+    let [linked, expanded, embedded] = editable_copies_look_as_placed(&src);
+    // The same placement as 160% around (200, 150), and a second one that shares its symbols.
     let mut s = session();
-    s.execute("file.place", &json!({"path": src, "link": false, "at": [200, 150]})).unwrap();
-    assert!(!s.doc().unwrap().doc.has_placed());
-    let after = picture(&s);
-    let (shown, masked) = (picture_at(&after, 170, 150), picture_at(&after, 230, 150));
-    assert!(near(shown, RED) && near(masked, [255; 3]), "placing without Link: {shown:?}, {masked:?}");
+    let p = json!({"path": src, "link": false, "rect": [120, 110, 160, 80]});
+    s.execute("file.place", &p).unwrap();
+    let unlinked = picture(&s);
+    let share = changed(&linked, &unlinked);
+    assert!(share < 0.005, "placing without Link: {share} of the picture changed");
+    // The stroke's left side covers x 131.2 to 140.8, and 133 to 139 at 6 pt. The moved rectangle
+    // covers x 152 to 184, and 146 to 178 when it moves 10 pt. The stripes between them are not red.
+    for (what, picture) in [("linked", &linked), ("expanded", &expanded), ("embedded", &embedded), ("without Link", &unlinked)] {
+        let colors = [132, 139, 148, 181].map(|x| picture_at(picture, x, 150));
+        assert_eq!(colors.map(|c| near(c, RED)), [true, true, false, true], "{what}: {colors:?}");
+    }
+    s.execute("file.place", &p).unwrap();
+    let mut names: Vec<&str> = s.doc().unwrap().doc.symbols.iter().map(|s| s.name.as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["Inner", "Outer"]);
 }
 
 /// The images, paths and placed documents of `doc`.
