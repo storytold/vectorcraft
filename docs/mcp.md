@@ -3893,7 +3893,11 @@ In the desktop app, `file.exportForScreens` and the Asset Export panel's Export 
 the folder, and `file.saveForWeb` before it replaces output files other than the file confirmed by the save panel.
 The reply is `{"pending": "replaceFiles"}`. A collision found before writing leaves every output untouched; a collision during the final writes preserves the colliding file and explains that Cancel skips only the remaining files (`replaceFiles` in
 [control-protocol.md](control-protocol.md)). The engine's `document.exportForScreens`, `assets.export`,
-`assets.export3D` and `document.exportForWeb` replace them without asking.
+`assets.export3D`, `document.exportForWeb` and `css.export` replace them without asking, but for one file: when a file
+they would write is the file the document was read from, and reading it left things out, they are refused before they
+make a folder or write anything, unless `acknowledgeLoss: true` is given. Export for Screens doesn't remember
+`acknowledgeLoss`. In the desktop app, the question about that file says what replacing it loses, and Save for Web and
+CSS export ask it for a file confirmed by the save panel too. `file.package` never writes over that file.
 Screen exports and the Asset Export panel reject outputs that resolve to the same file before writing them.
 Export for Screens remembers settings after a successful write, including a background write; cancellation and write errors keep the last successful settings.
 Replacement confirmation retains prepared artwork and collected package files. OK resumes only unwritten outputs.
@@ -17440,8 +17444,8 @@ type uses in `Fonts/` (fonts whose licence doesn't allow embedding are listed in
 `<document> Report.txt`. A placed `.vectorcraft` document is packaged with its own linked files and fonts, relinked to
 the copies (each file copied once); one that can't be read is copied as it is, and a cycle of placed documents or one
 past the nesting limit stops there, each with a line in `warnings` and the report. A `folder/name` where a packaged file
-would replace the document or one of its linked files (the document's own folder, say) is an error, and nothing is
-written. Under automation read roots, the package is refused, and nothing is written, while the document, a linked
+would replace the document, one of its linked files (the document's own folder, say) or the file the document was read
+from when reading it left things out is an error, and nothing is written. Under automation read roots, the package is refused, and nothing is written, while the document, a linked
 native document or the native document a linked PDF, `.ai` or EPS file carries links a JavaScript file outside them
 (see [Confining file access](#confining-file-access)). Every option defaults to true. An option that is not true or false, or a `folder` or `name` that is not a
 string, is an error naming the key, and nothing is written; null is the same as leaving the key out. Without `folder` (the web, or an agent that wants the bytes) the

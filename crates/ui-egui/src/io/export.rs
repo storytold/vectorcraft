@@ -4,9 +4,9 @@ use vectorcraft_engine::cmd::fileio::ScreenExport;
 use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobes, with_lobe_fallback, with_trim_inner_lobes};
 
 use super::save::{
-    ReplaceAsk, WriteContext, ask_before_losing_with, checks_replaced, export_path, is_web, notes_of, remember_active_artboard, replaced_files,
-    report_saved, report_write_error, saved_status, show_with_notes, target_path, target_path_keeping, view_file, with_path, write_encoded,
-    write_named_for, write_reporting,
+    ReplaceAsk, WriteContext, ask_before_losing_with, checks_replaced, export_path, is_web, losing_note, notes_of, remember_active_artboard,
+    replaced_files, report_saved, report_write_error, saved_status, show_with_notes, target_path, target_path_keeping, view_file, with_path,
+    write_encoded, write_named_for, write_reporting,
 };
 use super::{EngineError, Progress, Value, VectorcraftApp, Writer, background, cancel, fileio, json, progress};
 use crate::file_asks::Owner;
@@ -217,6 +217,9 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
     let progress = Progress::new();
     let (reporting, asked) = (progress.clone(), progress.clone());
     let (exists, allowed) = checks_replaced(app);
+    // The question about a file per artboard says what is lost when one is the file the document
+    // was read from.
+    let lossy = app.session.document_mut(uid).and_then(|st| fileio::lossy_source(st, &again));
     let allowed_before = allowed.clone();
     let rerun = with_path(&again, &path);
     // The question whether the export may replace files is asked under the request's scope.
@@ -300,7 +303,8 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
                     let then = Box::new(move |app: &mut VectorcraftApp| {
                         crate::dialogs::export_as::scoped(app, export_as_scope, |app| retry_export(app, "file.exportAs", rerun, made_at))
                     });
-                    crate::dialogs::confirm::ask_replace_files_then(app, uid, &files, &allowed_before, then);
+                    let note = losing_note(lossy.as_ref(), &files);
+                    crate::dialogs::confirm::ask_replace_files_noting(app, uid, &files, &allowed_before, &note, then);
                 });
             });
             return Ok(json!({"pending": crate::dialogs::confirm::REPLACE_FILES}));
@@ -727,7 +731,7 @@ pub(crate) fn export_files_then(
     then: Option<crate::dialogs::confirm::Then>,
     retry: Option<crate::dialogs::confirm::Then>,
 ) -> Result<Value, String> {
-    let asking = ReplaceAsk::new(app, "");
+    let asking = ReplaceAsk::for_params(app, "", &params);
     let (again, p) = (id.to_string(), params.clone());
     let open_location = params.get("openLocation").and_then(Value::as_bool).unwrap_or(false);
     // `assets.export3D` takes no `openLocation`.
@@ -959,7 +963,8 @@ fn write_prepared(
             if !replaced.is_empty() {
                 return Ok(json!({ "replaces": replaced }));
             }
-            if let Some(export) = prepared.export.take() {
+            if let Some(mut export) = prepared.export.take() {
+                export.allow_replacing(&allowed);
                 let reply = export
                     .write(&mut |path, bytes| prepared.files.push(path, bytes).map_err(vectorcraft_engine::EngineError::Other))
                     .map_err(|e| e.to_string())?;
@@ -1172,7 +1177,8 @@ impl JointAssets {
                             return Ok(json!({ "replaces": replaced }));
                         }
                     }
-                    if let Some(export) = batch.export.take() {
+                    if let Some(mut export) = batch.export.take() {
+                        export.allow_replacing(&allowed);
                         batch.reply = export
                             .write(&mut |p, b| batch.files.push(p, b).map_err(vectorcraft_engine::EngineError::Other))
                             .map_err(|e| e.to_string())?;

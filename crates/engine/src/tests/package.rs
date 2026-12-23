@@ -302,6 +302,27 @@ fn a_package_never_replaces_its_source_or_its_links() {
     assert!(!dir.0.join("art/poster.vectorcraft").exists() && !dir.0.join("poster Report.txt").exists());
 }
 
+/// The file the document was read from, when reading it left things out, is kept as the document's
+/// own file is.
+#[test]
+fn a_package_never_replaces_the_file_an_import_left_things_out_of() {
+    let dir = Folder::new("package-lossy-source");
+    let mut s = poster(&dir);
+    let source = dir.file("handoff/poster.vectorcraft");
+    write(&source, b"the original");
+    let package = json!({"folder": dir.0, "name": "handoff"});
+    s.doc_mut().unwrap().imported_from = Some(source.clone());
+    s.doc_mut().unwrap().import_losses = vec!["hidden layers".into()];
+    let e = s.execute("file.package", &package).unwrap_err().to_string();
+    assert!(e.contains("would be overwritten"), "{e}");
+    assert_eq!(std::fs::read(&source).unwrap(), b"the original");
+    assert_eq!(std::fs::read_dir(dir.0.join("handoff")).unwrap().count(), 1, "nothing is written beside it");
+    // Read whole, the file is replaced as any other file there.
+    s.doc_mut().unwrap().import_losses.clear();
+    run(&mut s, "file.package", package);
+    assert_ne!(std::fs::read(&source).unwrap(), b"the original");
+}
+
 #[test]
 fn a_missing_link_is_reported_not_copied() {
     let dir = Folder::new("package-missing");

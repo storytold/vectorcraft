@@ -1,0 +1,190 @@
+//! Exports whose files would replace the file the document was opened from, when opening it left
+//! things out: the question about replacing files says what is lost, and only its OK writes.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use serde_json::{Value, json};
+use vectorcraft_engine::Session;
+use vectorcraft_testkit::TempDir;
+
+use super::picks::{answer_replace, poll, scripted};
+use crate::dialogs::confirm::{open_replace_files, open_replace_note};
+use crate::io::export::stage_joint_assets;
+use crate::io::export_files;
+use crate::io::save::ReplaceAsk;
+use crate::{Services, VectorcraftApp};
+
+/// The Asset Export panel's export of picture and 3D assets at once.
+const JOINT: &str = "joint";
+
+/// An app that writes real files, on the background thread when `background`, with a document of
+/// two artboards: a star, collected as a picture asset, and an extruded box, collected as a 3D
+/// asset.
+fn app(background: bool) -> VectorcraftApp {
+    let write = |p: &str, b: &[u8]| std::fs::write(p, b).map_err(|e| e.to_string());
+    let services = Services {
+        write: Some(Box::new(write)),
+        write_new: Some(crate::testing::new_file_writer()),
+        write_shared: background.then(|| Arc::new(write) as crate::background::SharedWriteFn),
+        exists: Some(Arc::new(|p: &str| Path::new(p).exists())),
+        ..Services::default()
+    };
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services));
+    app.session.prefs.background_export = background;
+    let mut run = |id: &str, p: Value| app.run(id, p).unwrap_or_else(|e| panic!("{id}: {e}"));
+    run("file.new", json!({"width": 200, "height": 100, "artboards": 2}));
+    run("paint.setStroke", json!({"none": true}));
+    let star = run("shape.star", json!({"cx": 50, "cy": 50, "radius1": 30, "radius2": 15}))["id"].clone();
+    run("assets.add", json!({"ids": [star], "name": "Star"}));
+    let solid = run("shape.rectangle", json!({"x": 120, "y": 20, "width": 40, "height": 30}))["id"].clone();
+    run("select.set", json!({"ids": [solid]}));
+    run("effect.apply", json!({"effect": "threeD.extrude", "params": {"depth": 20}}));
+    run("layer.setProps", json!({"id": solid, "name": "Box"}));
+    run("assets.add3D", json!({"ids": [solid]}));
+    app
+}
+
+/// Runs the export `id` to its end: its files are written, or it asks.
+fn export(app: &mut VectorcraftApp, id: &str, p: &Value) {
+    let r = match id {
+        JOINT => stage_joint_assets(app, p.clone(), p.clone()).and_then(|staged| {
+            let asking = ReplaceAsk::new(app, "");
+            staged.write(app, asking)
+        }),
+        "assets.export" | "assets.export3D" => export_files(app, id, p.clone()).map(drop),
+        _ => app.run(id, p.clone()).map(drop),
+    };
+    r.unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+    crate::background::wait_all(app);
+}
+
+/// As if opening the document from `source` had left out its hidden layers.
+fn opened_with_losses(app: &mut VectorcraftApp, source: &Path) {
+    let st = app.session.doc_mut().unwrap();
+    st.imported_from = Some(source.to_string_lossy().into_owned());
+    st.import_losses = vec!["hidden layers".into()];
+}
+
+/// The files under `dir`, sorted.
+fn files_under(dir: &Path) -> Vec<PathBuf> {
+    let mut found = vec![];
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() { found.extend(files_under(&path)) } else { found.push(path) }
+    }
+    found.sort();
+    found
+}
+
+/// Whether the question about replacing files is open and names `file` alone.
+fn asks_about(app: &VectorcraftApp, file: &Path) -> bool {
+    open_replace_files(app).is_some_and(|files| files.iter().map(Path::new).eq([file]))
+}
+
+/// Whether the open question says that replacing `file` loses the hidden layers.
+fn names_the_loss(app: &VectorcraftApp, file: &Path) -> bool {
+    let note = open_replace_note(app).expect("the question is open");
+    let name = file.file_name().unwrap().to_string_lossy();
+    note.contains("hidden layers") && note.contains(&format!("“{name}”"))
+}
+
+#[test]
+fn replacing_a_file_opened_with_losses_asks_with_what_is_lost() {
+    let rows = json!([{"format": "png", "scale": "1x", "suffix": ""}]);
+    let cases = [
+        ("file.exportForScreens", json!({"formats": rows}), None),
+        ("file.exportForScreens", json!({"formats": rows, "zip": true}), None),
+        ("assets.export", json!({"formats": rows}), None),
+        ("assets.export3D", json!({}), None),
+        (JOINT, json!({}), None),
+        ("css.exportFile", json!({"scope": "all", "rasterize": true}), Some("a.css")),
+        ("file.saveForWeb", json!({"format": "png24", "output": "html"}), Some("page.html")),
+        ("file.exportAs", json!({"format": "png", "useArtboards": true}), Some("Art.png")),
+    ];
+    for background in [false, true] {
+        for (id, p, file) in &cases {
+            let case = format!("{id} {p}, in the background: {background}");
+            let dir = TempDir::new("lossy-exports-ui");
+            let out = dir.join("out");
+            std::fs::create_dir(&out).unwrap();
+            let mut p = p.clone();
+            match file {
+                Some(file) => p["path"] = json!(out.join(file).to_string_lossy()),
+                None => p["folder"] = json!(out.to_string_lossy().replace('\\', "/")),
+            }
+            let mut app = app(background);
+            export(&mut app, id, &p);
+            let files = files_under(&out);
+            let source = files.last().unwrap_or_else(|| panic!("{case}: {}", app.ui.status)).clone();
+
+            // Only `source` is there. Replacing it asks; what it asks says nothing of a loss while
+            // the document was opened from another file.
+            let there = |bytes: &[u8]| {
+                std::fs::remove_dir_all(&out).unwrap();
+                std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+                std::fs::write(&source, bytes).unwrap();
+            };
+            there(b"other art");
+            opened_with_losses(&mut app, &dir.join("elsewhere.eps"));
+            export(&mut app, id, &p);
+            assert!(asks_about(&app, &source), "{case}: {:?}", open_replace_files(&app));
+            assert!(!names_the_loss(&app, &source), "{case}");
+            answer_replace(&mut app, false);
+
+            there(b"the original");
+            opened_with_losses(&mut app, &source);
+            for proceed in [false, true] {
+                export(&mut app, id, &p);
+                assert!(asks_about(&app, &source), "{case}: {:?}", open_replace_files(&app));
+                assert!(names_the_loss(&app, &source), "{case}: {:?}", open_replace_note(&app));
+                assert_eq!(files_under(&out), [source.as_path()], "{case}: nothing is written while it asks");
+                answer_replace(&mut app, proceed);
+                crate::background::wait_all(&mut app);
+                let kept = std::fs::read(&source).unwrap() == b"the original";
+                assert_eq!(kept, !proceed, "{case}, OK: {proceed}: {}", app.ui.status);
+                assert!(open_replace_files(&app).is_none(), "{case}: asked once");
+            }
+            assert_eq!(files_under(&out), files, "{case}: OK writes every file");
+        }
+    }
+}
+
+/// The save panel asks whether to replace the picked file without saying what that loses, so the
+/// question comes after it.
+#[test]
+fn a_file_picked_in_the_save_panel_asks_with_what_is_lost() {
+    for (id, p, name) in [("css.exportFile", json!({"scope": "all"}), "a.css"), ("file.saveForWeb", json!({"format": "png24"}), "a.png")] {
+        let dir = TempDir::new("lossy-exports-picked");
+        let source = dir.join(name);
+        std::fs::write(&source, b"the original").unwrap();
+        let mut app = app(false);
+        let picker = scripted(&mut app);
+        app.services.write = Some(Box::new(|p, b| std::fs::write(p, b).map_err(|e| e.to_string())));
+        app.services.exists = Some(Arc::new(|p: &str| Path::new(p).exists()));
+        let pick = |app: &mut VectorcraftApp| {
+            if id == "file.saveForWeb" {
+                crate::dialogs::save_for_web::save(app, p.clone()).unwrap();
+            } else {
+                app.run(id, p.clone()).unwrap();
+            }
+            picker.answer_saved(&source.to_string_lossy(), None);
+            let ctx = app.ui_ctx.clone().unwrap();
+            poll(app, &ctx);
+        };
+        opened_with_losses(&mut app, &source);
+        for proceed in [false, true] {
+            pick(&mut app);
+            assert!(asks_about(&app, &source) && names_the_loss(&app, &source), "{id}: {:?}", open_replace_note(&app));
+            assert_eq!(std::fs::read(&source).unwrap(), b"the original", "{id}: nothing is written while it asks");
+            answer_replace(&mut app, proceed);
+            assert_eq!(std::fs::read(&source).unwrap() == b"the original", !proceed, "{id}, OK: {proceed}: {}", app.ui.status);
+        }
+        // The panel's answer is enough for a file that isn't the one opened.
+        opened_with_losses(&mut app, &dir.join("elsewhere.eps"));
+        std::fs::write(&source, b"other art").unwrap();
+        pick(&mut app);
+        assert!(open_replace_files(&app).is_none(), "{id}");
+        assert_ne!(std::fs::read(&source).unwrap(), b"other art", "{id}: {}", app.ui.status);
+    }
+}
