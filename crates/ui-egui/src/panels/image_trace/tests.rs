@@ -1165,6 +1165,18 @@ fn the_name_prompt_keeps_its_preset_through_a_reset_of_the_panel() {
     assert_eq!(panel.app().session.prefs.trace_presets[0].name, "Kept");
 }
 
+/// Reset to Default shows the Default preset, also when a preset was saved with its settings in the same frame.
+#[test]
+fn a_reset_of_the_panel_shows_default_after_a_preset_with_its_settings_is_saved() {
+    let mut panel = panel_over(traced_app());
+    panel.app().run("select.none", json!({})).unwrap();
+    panel.frame();
+    panel.app().session.execute("imageTrace.presets.save", &json!({ "name": "Ink", "preset": "Default" })).unwrap();
+    panel.app().ui.image_trace_panel.reset();
+    panel.frame();
+    assert_eq!(shown_preset(&panel), "Default");
+}
+
 #[test]
 fn renaming_another_saved_preset_with_the_same_settings_keeps_the_panel_preset() {
     let mut app = traced_app_with_ink(100);

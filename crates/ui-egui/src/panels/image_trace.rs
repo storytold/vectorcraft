@@ -881,13 +881,14 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let t = target(app);
     // The panel's state is taken out while the frame runs, so the rows borrow it apart from `app`.
     let mut st = std::mem::take(&mut app.ui.image_trace_panel.shown);
+    // The saved preset changes since the last frame apply to the panel's settings before the selected object's
+    // settings, which `sync_with_object` resolves against every change, are adopted.
+    follow_preset_changes(app, &mut st, &list.presets);
+    // After a reset, the Default preset stays, also when a preset saved meanwhile has its settings.
     if st.params.is_null() {
         st.preset = "Default".into();
         st.params = list.presets.first().map(|p| p.1.clone()).unwrap_or_default();
     }
-    // The saved preset changes since the last frame apply to the panel's settings before the selected object's
-    // settings, which `sync_with_object` resolves against every change, are adopted.
-    follow_preset_changes(app, &mut st, &list.presets);
     let restored = {
         let changes: Vec<&TracePresetChange> = app.session.trace_preset_changes_since(0).collect();
         sync_with_object(&mut st, &t, &list.presets, &changes)
