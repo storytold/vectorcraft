@@ -45,10 +45,12 @@ impl Rows {
     fn layout(&self, fields: &DialogFields) -> (Vec<Param>, Vec<ParamTab>) {
         match self {
             Self::Command { id, params, setting } => {
-                // What a scale means, a percentage or a size, follows the dialog's own Relative box.
+                // Whether a scale or a size is a percentage or a distance follows the dialog's own box, such as Relative.
                 let mut params = params.clone();
-                if let (Some(recorded), Some(relative)) = (params.get_mut("relative"), fields.bool("relative")) {
-                    *recorded = Value::Bool(relative);
+                for (key, value) in &mut params {
+                    if let (Value::Bool(recorded), Some(on)) = (value, fields.bool(key)) {
+                        *recorded = on;
+                    }
                 }
                 (command::step_rows(id, &params, *setting), Vec::new())
             }

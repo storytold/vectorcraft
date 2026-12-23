@@ -84,9 +84,11 @@ fn a_step_whose_params_only_name_objects_has_no_dialog() {
     let (mut app, _) = app_with_three_moves();
     let rectangle = json!({"x": 1, "y": 2, "width": 30, "height": 40, "onLayer": 12});
     app.ui.actions = ActionList::new();
-    push_set(&mut app, "Set", vec![action("A", &[("select.set", json!({"ids": [3], "group": 4})), ("shape.rectangle", rectangle)])]);
+    let link = json!({"id": 3, "side": "next", "neighbor": 12});
+    let steps = [("select.set", json!({"ids": [3], "group": 4})), ("shape.rectangle", rectangle), ("text.thread.setNeighbor", link)];
+    push_set(&mut app, "Set", vec![action("A", &steps)]);
     app.run(STEP_DIALOGS, json!({"set": 0, "dialog": true})).unwrap();
-    assert_eq!(dialogs(&app, 0), [BTreeSet::from([1])]);
+    assert_eq!(dialogs(&app, 0), [BTreeSet::from([1])], "a linked frame is no value to change either");
     app.run(INCLUDE_STEPS, json!({"set": 0, "action": 0, "step": 0, "included": false})).unwrap();
     play_first(&mut app);
     assert_eq!(shown(&app, "width"), Some(30.0));

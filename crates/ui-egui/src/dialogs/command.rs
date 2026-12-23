@@ -556,16 +556,23 @@ pub(super) fn step_rows(command: &str, params: &Map<String, Value>, setting: Set
         _ => false,
     });
     let units_of = |key: &str| step_units(command, key, params, setting).filter(|_| params.get(key).is_some_and(Value::is_number));
-    let in_units = |row: Param| match units_of(&row.key) {
-        Some(units) => row.length(units),
-        None => row,
+    let in_units = |mut row: Param| {
+        // A step records 45 for 45.0, and the person can type a fraction in its place.
+        if let ParamKind::Number { decimals, .. } = &mut row.kind {
+            *decimals = (*decimals).max(3);
+        }
+        match units_of(&row.key) {
+            Some(units) => row.length(units),
+            None => row,
+        }
     };
     rows.into_iter().map(in_units).collect()
 }
 
 /// The units of distance `key` of a recorded step of `command` with `params`, for the distances that [`lengths`] does
-/// not list: no menu item opens this dialog on them. The place and size of what a step draws, moves or spaces are in
-/// the General unit, a stroke's weight in the Stroke unit, and a type size and baseline shift in the Type unit.
+/// not list: no menu item opens this dialog on them. Each is in the unit that the command's own dialog or panel shows
+/// it in. The place and size of what a step draws, moves or spaces are in the General unit, a stroke's weight in the
+/// Stroke unit, and a type size, leading and baseline shift in the Type unit.
 fn step_units(command: &str, key: &str, params: &Map<String, Value>, setting: Setting) -> Option<LengthUnits> {
     let general: &[&str] = match command {
         "shape.rectangle" | "shape.ellipse" | "shape.rectangularGrid" | "shape.polarGrid" => &["x", "y", "width", "height", "radius"],
@@ -601,17 +608,53 @@ fn step_units(command: &str, key: &str, params: &Map<String, Value>, setting: Se
         "object.repeat.mirror" => &["offset"],
         "object.blend.make" | "object.blend.options" => &["distance"],
         "text.create" => &["x", "y", "width", "height"],
+        "graph.create" | "symbol.place" | "symbol.placeFromDocument" | "object.mesh.slidePoint" => &["x", "y"],
+        // With Resize Using Percentages, the size is a percentage of the image's.
+        "object.createObjectMosaic" if params.get("percentages").and_then(Value::as_bool) == Some(true) => &["spacingX", "spacingY"],
+        "object.createObjectMosaic" => &["width", "height", "spacingX", "spacingY"],
+        "object.repeater.make" | "object.repeater.options" => &["extentW", "extentH", "spaceX", "spaceY"],
+        "file.new" => &["width", "height", "spacing", "bleed"],
+        "document.setup" => &["bleed"],
+        "dimension.create" | "dimension.update" => &["offset"],
+        "perspective.plane.move" => &["offset", "by"],
+        "perspective.transform" => &["depth"],
+        "path.quickPenLength" => &["length"],
+        "shape.circleThroughPoints" => &["diameter", "radius"],
+        "type.dynamicText" => &["lineGap"],
+        "addon.arrange.markBounds" => &["length"],
+        "addon.cleanup.rejoin" => &["gap"],
+        "addon.color.screenMarks" => &["size", "inset"],
+        "addon.color.swatchLegend" => &["size", "gap"],
+        "addon.contour.set" => &["offset"],
+        "addon.pathtools.bridge" | "addon.pathtools.commonTangents" => &["gap", "reach"],
+        "addon.pathtools.cornerSet" | "addon.pathtools.tangentCircle" | "addon.shapes.configure" => &["radius"],
+        "addon.pathtools.divideDashes" => &["dash", "gap"],
+        "addon.pathtools.extend" => &["length"],
+        "addon.pathtools.setAnchor" => &["x", "y", "inLength", "outLength"],
+        "addon.pathtools.shape.create" | "addon.pathtools.shape.set" => &["width", "height", "radius"],
+        "addon.pen.reshape" => &["dx", "dy"],
+        "addon.shapes.rectangle" | "addon.shapes.ellipse" | "addon.shapes.box3d" => &["x", "y", "width", "height", "radius"],
+        "addon.shapes.polygon" | "addon.shapes.star" | "addon.shapes.spiral" => &["cx", "cy", "radius", "radius1", "radius2"],
+        "addon.type.fontSheet" => &["gap", "margin"],
         _ => &[],
     };
     match key {
         _ if general.contains(&key) => Some(setting.units),
         "weight" if matches!(command, "stroke.set" | "appearance.setItem" | "object.createTrimMarks") => Some(setting.stroke_units),
+        "weight" if matches!(command, "appearance.setNewArt" | "addon.color.screenMarks") => Some(setting.stroke_units),
+        "dashOffset" if matches!(command, "stroke.set" | "appearance.setItem" | "appearance.setNewArt") => Some(setting.stroke_units),
         "strokeWidth" if matches!(command, "text.setStyle" | "text.setRangeStyle") => Some(setting.stroke_units),
-        "size" | "leading" | "baselineShift"
+        "left" | "right" | "outLeft" | "outRight" if command == "stroke.widthPoint.set" => Some(setting.stroke_units),
+        "width" if command == "livePaint.strokeEdge" => Some(setting.stroke_units),
+        "lineWidth" if command == "graph.setType" => Some(setting.stroke_units),
+        "weightTolerance" if command == "magicWand.set" => Some(setting.stroke_units),
+        "hyphenationZone" if command == "text.setFormat" => Some(setting.units),
+        "size" | "leading" | "baselineShift" | "warichuGap" | "tcyUpDown" | "tcyLeftRight"
             if matches!(command, "text.create" | "text.createInPath" | "text.setStyle" | "text.setRangeStyle" | "text.setFormat") =>
         {
             Some(setting.type_units)
         }
+        "textSize" if command == "addon.color.screenMarks" => Some(setting.type_units),
         _ => None,
     }
 }
@@ -635,10 +678,65 @@ fn is_text_flow(command: &str, key: &str) -> bool {
 
 /// The params of a recorded step that say which object, item or place it acts on ([`step_rows`]).
 const STEP_REFERENCES: &[&str] = &[
-    "action", "after", "aligned", "anchor", "artboard", "asset", "at", "before", "boundary", "byte", "caret", "child", "contour", "doc", "effect",
-    "end", "from", "glyph", "graphic", "group", "guide", "id", "image", "imageId", "index", "item", "layer", "line", "member", "node", "object",
-    "onLayer", "page", "palette", "parent", "path", "revision", "row", "segment", "set", "slice", "source", "start", "step", "stop", "subpath",
-    "target", "to", "typePath", "uid", "version",
+    "action",
+    "activeArtboard",
+    "after",
+    "aligned",
+    "anchor",
+    "artboard",
+    "asset",
+    "at",
+    "before",
+    "boundary",
+    "byte",
+    "caret",
+    "child",
+    "contour",
+    "cutId",
+    "doc",
+    "effect",
+    "end",
+    "from",
+    "fromItem",
+    "glyph",
+    "graphic",
+    "group",
+    "guide",
+    "id",
+    "image",
+    "imageId",
+    "index",
+    "item",
+    "layer",
+    "line",
+    "member",
+    "neighbor",
+    "node",
+    "object",
+    "onLayer",
+    "outIndex",
+    "page",
+    "palette",
+    "parent",
+    "path",
+    "revision",
+    "row",
+    "segment",
+    "set",
+    "slice",
+    "source",
+    "sourceDocument",
+    "start",
+    "step",
+    "stop",
+    "subpath",
+    "target",
+    "templateId",
+    "to",
+    "toItem",
+    "typePath",
+    "uid",
+    "version",
 ];
 
 /// The params that hold text a person writes ([`step_rows`]).
