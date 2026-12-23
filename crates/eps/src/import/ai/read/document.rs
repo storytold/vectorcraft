@@ -1512,6 +1512,7 @@ impl<'a> Reader<'a> {
         }
         self.order_symbols();
         self.unclip_deep_linked_type();
+        self.name_legacy_assets();
         drop_commented_copies(&mut self.doc.layers, &self.hidden_ids);
         self.paint_slot_frames();
         self.name_ungrouped_type();
