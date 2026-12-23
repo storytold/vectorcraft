@@ -7123,7 +7123,7 @@ across them. Export leaves the mark out, and import reads any masks as opacity m
 - an element is outside this set, is a linked image with images exported as links, or has an opacity below 0.05%;
 - a knockout clip group has a filled clipping path;
 - an element has `knockoutShape: true` with opacity;
-- a group has a single translucent member;
+- an element is itself a group with a single translucent member;
 - a page knockout group holds layers and writes no masks, so that the layers come back as layers.
 
 A file that another app changed, or that VectorCraft exported before it wrote these marks, also keeps its masks as

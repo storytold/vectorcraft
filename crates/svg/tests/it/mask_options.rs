@@ -310,18 +310,22 @@ fn a_group_in_a_knockout_group_comes_back_as_one_element() {
 }
 
 /// A knockout group whose elements all paint as their knockout shapes is written without masks,
-/// and comes back as one. On the page, layers that aren't in masks come back as layers instead.
+/// and comes back as one, also with a single element. On the page, layers that aren't in masks
+/// come back as layers instead.
 #[test]
 fn a_knockout_group_without_masks_comes_back() {
-    let mut d = Document::new(100.0, 100.0);
-    let mut children = vec![glass(&mut d, 0.0, [255, 0, 0]), glass(&mut d, 15.0, [0, 0, 255])];
-    children[1].opacity = 1.0;
-    let group = knockout_group(&mut d, children);
-    let d = page(d, group);
-    let (svg, back) = round_trip(&d);
-    assert!(!svg.contains("<mask"), "{svg}");
-    assert_eq!(outline(&back.layers[0]), "Neutral[o On[o o]]", "{svg}");
-    assert_same_picture(&d, &back, &svg);
+    for (elements, want) in [(2, "Neutral[o On[o o]]"), (1, "Neutral[o On[o]]")] {
+        let mut d = Document::new(100.0, 100.0);
+        let mut children = vec![glass(&mut d, 0.0, [255, 0, 0]), glass(&mut d, 15.0, [0, 0, 255])];
+        children[1].opacity = 1.0;
+        children.truncate(elements);
+        let group = knockout_group(&mut d, children);
+        let d = page(d, group);
+        let (svg, back) = round_trip(&d);
+        assert!(!svg.contains("<mask"), "{svg}");
+        assert_eq!(outline(&back.layers[0]), want, "{svg}");
+        assert_same_picture(&d, &back, &svg);
+    }
 
     let mut d = Document::new(100.0, 100.0);
     d.page_knockout = true;

@@ -207,12 +207,13 @@ impl Importer {
             || self.text_slot(g).is_some()
             || self.data.contains_key(g.id())
             || self.events.contains_key(g.id())
+            || self.knocks_out(g)
         {
             return None;
         }
         // Conversion removes empty branches before testing for a single child. Only
         // reserved destinations and pending guide names can keep empty marked groups.
-        let mut children = self.members(g).into_iter().filter(|c| !self.discarded_guide_sibling(c, names));
+        let mut children = g.children().iter().filter(|c| !self.discarded_guide_sibling(c, names));
         let Some(usvg::Node::Group(child)) = children.next() else { return None };
         if children.next().is_some() {
             return None;
@@ -541,8 +542,9 @@ impl Importer {
             // An id-less wrapper around a single object (usvg adds these for opacity/transform on
             // shapes): fold its opacity, blend and effects into the object (unless the object
             // blends or masks before the effects). A text takes its own mask too. A group with
-            // `data-*` or event attributes of its own stays a group, and keeps them.
-            let own = self.data.contains_key(g.id()) || self.events.contains_key(g.id());
+            // `data-*` or event attributes of its own stays a group, and keeps them, and so does a
+            // knockout group.
+            let own = self.data.contains_key(g.id()) || self.events.contains_key(g.id()) || self.knocks_out(g);
             if (is_text || id.is_empty() && mask.is_none() && !own)
                 && children.len() == 1
                 && (g.blend_mode() == usvg::BlendMode::Normal || children[0].blend == BlendMode::Normal)
