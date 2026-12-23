@@ -153,7 +153,9 @@
 //!   mask, then `1 (style) XW`. The styles are written in a non-printing block after the symbols
 //!   (`%AI9_BeginArtStyles`, each `/KnownStyle :` with its name and a filter tree: a chain of the
 //!   stack of fills and strokes with the contents among them, the effects and the blend filter), the
-//!   Graphic Styles panel's first; the panel's order follows the palette (`%AI9_BeginArtStyleList`).
+//!   Graphic Styles panel's first, apart from those with pattern fills; the panel's order follows the
+//!   palette (`%AI9_BeginArtStyleList`). A panel style's gradient fill names its definition at the
+//!   style's angle (`2 (name) 0 0 angle 1 1 0 0 1 0 0 1 Bg`), and its pattern fill is a pattern's `p`.
 //!   A fill filter fills by the non-zero rule (`0 /Bool (UseEvenOdd)`), so a filled object that
 //!   fills by the even-odd rule is written as its drawn look. A style is written only when the
 //!   reader reads it back as the object's appearance (or the graphic style's).
@@ -430,6 +432,8 @@ fn export_held_inner(
     w.symbols();
     // The brushes, once the layers have said whether an object is written with one.
     let (brush_art, brush_objects) = w.brush_blocks();
+    // The panel's styles with pattern fills: their patterns add definitions.
+    w.patterned_panel_styles();
     // The palette first: its gradient and pattern swatches add definitions.
     let mut palette = String::new();
     w.palette(&mut palette);

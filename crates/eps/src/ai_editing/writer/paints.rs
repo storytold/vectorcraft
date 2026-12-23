@@ -123,6 +123,11 @@ impl GradientDefs {
         self.names.contains_key(name)
     }
 
+    /// The gradient of the definition named `name`.
+    pub(super) fn named(&self, name: &str) -> Option<&Gradient> {
+        self.names.get(name).and_then(|i| self.list.get(*i)).map(|d| &d.gradient)
+    }
+
     /// The place of the definition of `g`: the swatch `swatch` names when it is a gradient swatch
     /// of the same gradient, else the first definition of the same gradient that no swatch names.
     fn find(&self, g: &Gradient, swatch: Option<&str>) -> Option<usize> {
@@ -184,7 +189,7 @@ impl PatternDefs {
     }
 
     /// The name pattern `name`'s definition is written under.
-    fn written_name(&self, name: &str) -> Option<&str> {
+    pub(super) fn written_name(&self, name: &str) -> Option<&str> {
         self.find(name).and_then(|i| self.list.get(i)).map(|p| p.written.as_str())
     }
 
@@ -230,6 +235,15 @@ fn curve_as_stops(g: &Gradient) -> std::borrow::Cow<'_, Gradient> {
     Cow::Owned(if curve.is_spread() { curve } else { curve.fitted(crate::import::MAX_GRADIENT_STOPS).into_owned() })
 }
 
+/// `g` as the definition of a paint without a placement of its own (a swatch's, a graphic style's
+/// fill) holds it: one mixed by the Perceptual method or around the hue wheel as the stops on its
+/// curve ([`curve_as_stops`]), and one that repeats or reflects with its stops repeated along its
+/// vector. `None` when the data can't hold it as a gradient ([`writable_gradient`]).
+pub(super) fn unplaced_gradient(g: &Gradient) -> Option<Gradient> {
+    let held = curve_as_stops(g).unrolled_within(crate::import::MAX_GRADIENT_STOPS).into_owned();
+    writable_gradient(&held).then_some(held)
+}
+
 /// Is a gradient of `kind` written as a radial one: a radial gradient, or a diamond (the ellipse
 /// through its square's corners, [`DIAMOND`])?
 fn written_radial(kind: GradientKind) -> bool {
@@ -270,16 +284,12 @@ impl Writer<'_> {
     pub(in crate::ai_editing) fn reserve_swatch_gradients(&mut self) {
         let doc = self.doc;
         for sw in doc.swatches_iter() {
-            // As `swatch_paint` writes it: one mixed by the Perceptual method or around the hue
-            // wheel as the stops on its curve, and the stops of one that repeats or reflects
-            // repeated.
+            // As `swatch_paint` writes it.
             if let Paint::Gradient(g) = &sw.paint
-                && let stops = curve_as_stops(&g.gradient)
-                && let gradient = stops.unrolled_within(crate::import::MAX_GRADIENT_STOPS)
-                && writable_gradient(&gradient)
                 && !self.gradients.has_name(&sw.name)
+                && let Some(gradient) = unplaced_gradient(&g.gradient)
             {
-                self.gradients.push(GradientDef { name: sw.name.clone(), gradient: gradient.into_owned(), swatch: true, used: false });
+                self.gradients.push(GradientDef { name: sw.name.clone(), gradient, swatch: true, used: false });
             }
         }
     }
@@ -751,28 +761,47 @@ impl Writer<'_> {
     }
 
     /// Set the fill (or with `stroke`, the stroke) to pattern `name` placed by `xf` (the pattern's
-    /// space → the document): `(name) 0 0 1 1 0 0 0 0 0 [matrix] p` (`P` for the stroke; the name
-    /// its definition is written under), the matrix taking the pattern's space (y up, the tile's
-    /// lower left corner its origin) to the art's. A pattern that can't be defined paints mid gray.
+    /// space → the document), as [`Self::pattern_line`] writes it. A pattern that can't be painted
+    /// with paints mid gray, with a warning.
     pub(super) fn pattern_paint(&mut self, name: &str, xf: Affine, stroke: bool) {
-        let height = self.doc.pattern(name).map(|d| d.tile.height());
-        let Some(h) = height.filter(|_| self.define_pattern(name)) else {
-            self.warn(super::PATTERNS);
-            return self.plain_color(Color::gray(0.5), stroke);
-        };
+        match self.pattern_line(name, xf, stroke) {
+            Ok(line) => {
+                // Indirect pattern paint (for example in brush art) also prevents a live symbol
+                // instance: the canvas keeps its pattern phase fixed when placing that instance.
+                self.wrote_pattern = true;
+                self.body.push_str(&line);
+            }
+            Err(warning) => {
+                self.warn(warning);
+                self.plain_color(Color::gray(0.5), stroke);
+            }
+        }
+    }
+
+    /// The line that sets the fill (or with `stroke`, the stroke) to pattern `name` placed by `xf`
+    /// (the pattern's space → the document), once its definition is written:
+    /// `(name) 0 0 1 1 0 0 0 0 0 [matrix] p` (`P` for the stroke; the name its definition is written
+    /// under). The warning to give when the pattern can't be defined or placed.
+    pub(super) fn pattern_line(&mut self, name: &str, xf: Affine, stroke: bool) -> Result<String, &'static str> {
+        if !self.define_pattern(name) {
+            return Err(super::PATTERNS);
+        }
+        let m = self.pattern_matrix(name, xf).ok_or(super::PATTERN_PLACEMENT)?;
+        let written = ps::bytes(self.patterns.written_name(name).unwrap_or(name).as_bytes());
+        Ok(format!("{written} 0 0 1 1 0 0 0 0 0 {} {}\n", super::images::matrix(m), if stroke { 'P' } else { 'p' }))
+    }
+
+    /// The matrix of pattern `name` placed by `xf` ([`Self::pattern_line`]), from the pattern's space
+    /// (y up, the tile's lower left corner its origin) to the art's. `None` for a pattern the document
+    /// doesn't have, and for a matrix that is flat, or not finite, as it is written.
+    pub(super) fn pattern_matrix(&self, name: &str, xf: Affine) -> Option<Affine> {
+        let h = self.doc.pattern(name)?.tile.height();
         let m = self.to_art * xf * Affine::translate((0.0, h)) * Affine::FLIP_Y;
         let written = Affine::new(m.as_coeffs().map(|v| (v * 1e10).round() / 1e10));
         // Keep a definition's reference readable after serialization; a singular or rounded-flat
         // paint must not make the reader discard the entire symbol that contains it.
-        if !written.as_coeffs().iter().all(|v| v.is_finite()) || !written.determinant().is_finite() || written.determinant().abs() < 1e-12 {
-            self.warn(super::PATTERN_PLACEMENT);
-            return self.plain_color(Color::gray(0.5), stroke);
-        }
-        // Indirect pattern paint (for example in brush art) also prevents a live symbol
-        // instance: the canvas keeps its pattern phase fixed when placing that instance.
-        self.wrote_pattern = true;
-        let written = ps::bytes(self.patterns.written_name(name).unwrap_or(name).as_bytes());
-        let _ = writeln!(self.body, "{written} 0 0 1 1 0 0 0 0 0 {} {}", super::images::matrix(m), if stroke { 'P' } else { 'p' });
+        let det = written.determinant();
+        (written.as_coeffs().iter().all(|v| v.is_finite()) && det.is_finite() && det.abs() >= 1e-12).then_some(m)
     }
 
     /// The definitions, in the setup before the palette: the gradients the art uses (`n Bn`, then
@@ -806,35 +835,33 @@ impl Writer<'_> {
         }
     }
 
-    /// A gradient swatch's or pattern swatch's paint in the palette: `Bb`, a radial gradient's
-    /// `0 0 0 0 Bh`, `2 (name) 0 0 0 1 1 0 0 1 0 0 1 Bg`, `0 BB`; a pattern's
+    /// The instance of a gradient `g` without a placement of its own, at `angle` degrees, naming its
+    /// definition ([`unplaced_gradient`]; the swatch `swatch` names, when it holds the same
+    /// gradient): `Bb`, a radial gradient's `0 0 0 0 Bh`, `2 (name) 0 0 angle 1 1 0 0 1 0 0 1 Bg`,
+    /// `0 BB`. `None` when the data can't hold it as a gradient.
+    pub(super) fn unplaced_instance(&mut self, g: &Gradient, angle: f64, swatch: Option<&str>) -> Option<String> {
+        let held = unplaced_gradient(g)?;
+        if !g.method.is_classic() {
+            self.warn_curve(g);
+        }
+        if g.is_spread() {
+            self.warn(SPREAD);
+        }
+        let name = self.define_gradient(&held, swatch);
+        let focal = if written_radial(g.kind) { "0 0 0 0 Bh\n" } else { "" };
+        Some(format!("Bb\n{focal}2 {} 0 0 {} 1 1 0 0 1 0 0 1 Bg\n0 BB\n", ps::bytes(name.as_bytes()), super::images::precise(angle)))
+    }
+
+    /// A gradient swatch's or pattern swatch's paint in the palette: a gradient's instance
+    /// ([`Self::unplaced_instance`]) at 0 degrees; a pattern's
     /// `(name) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p`. False for other paint, and for paint that can't
     /// be written.
     pub(super) fn swatch_paint(&mut self, s: &mut String, sw: &vectorcraft_color::swatch::Swatch) -> bool {
-        // A swatch has no placement: one that repeats or reflects holds its stops repeated along
-        // its vector, and one mixed by the Perceptual method or around the hue wheel the stops on
-        // its curve.
-        let stops = match &sw.paint {
-            Paint::Gradient(g) => Some(curve_as_stops(&g.gradient)),
-            _ => None,
-        };
-        let unrolled = stops.as_deref().map(|g| g.unrolled_within(crate::import::MAX_GRADIENT_STOPS));
         match &sw.paint {
-            Paint::Gradient(g) if unrolled.as_deref().is_some_and(writable_gradient) => {
-                if !g.gradient.method.is_classic() {
-                    self.warn_curve(&g.gradient);
-                }
-                if g.gradient.is_spread() {
-                    self.warn(SPREAD);
-                }
-                let swatch = Some(sw.name.as_str());
-                let name = self.define_gradient(unrolled.as_deref().unwrap_or(&g.gradient), swatch);
-                s.push_str("Bb\n");
-                if written_radial(g.gradient.kind) {
-                    s.push_str("0 0 0 0 Bh\n");
-                }
-                let _ = writeln!(s, "2 {} 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB", ps::bytes(name.as_bytes()));
-                true
+            Paint::Gradient(g) => {
+                let instance = self.unplaced_instance(&g.gradient, 0.0, Some(&sw.name));
+                s.push_str(instance.as_deref().unwrap_or_default());
+                instance.is_some()
             }
             Paint::Pattern { pattern, xf } if self.define_pattern(pattern) => {
                 if *xf != Affine::IDENTITY {

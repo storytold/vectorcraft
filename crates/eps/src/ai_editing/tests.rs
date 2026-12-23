@@ -9653,9 +9653,8 @@ fn appearances_the_reader_wouldnt_read_are_their_drawn_look() {
     assert!(!p.contains("%AI9_BeginArtStyles") && !p.lines().any(|l| l.starts_with("1 (")), "{p}");
     let back = read_back(&doc);
     assert!(back.layers[0].children().unwrap().iter().all(|n| n.appearance.effects.is_empty()));
-    // A graphic style with a gradient: left out, the others listed.
-    let ramp = Gradient { stops: vec![GradientStop::new(0.0, Color::WHITE), GradientStop::new(1.0, Color::BLACK)], ..Gradient::default() };
-    let graded = Appearance::basic(Paint::Gradient(Box::new(GradientPaint::new(ramp))), Paint::None, 0.0);
+    // A graphic style with a gradient that has a position of its own: left out, the others listed.
+    let graded = Appearance::basic(placed_gradient(), Paint::None, 0.0);
     doc.graphic_styles.push(vectorcraft_doc::GraphicStyle::new("Graded", graded));
     let out = export_ai_editing(&doc, &opts()).unwrap();
     assert!(out.warnings.iter().any(|w| w == writer::PANEL_STYLES), "{:?}", out.warnings);
@@ -10618,9 +10617,7 @@ fn an_empty_graphic_styles_panel_warns() {
     assert!(!shown(&out.program).contains("ArtStyle"));
     assert_eq!(read_back(&doc).graphic_styles, Document::new(1.0, 1.0).graphic_styles);
     // Every style left out.
-    let stops = vec![GradientStop::new(0.0, Color::WHITE), GradientStop::new(1.0, Color::BLACK)];
-    let graded = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
-    doc.graphic_styles.push(vectorcraft_doc::GraphicStyle::new("Graded", Appearance::basic(graded, Paint::None, 0.0)));
+    doc.graphic_styles.push(vectorcraft_doc::GraphicStyle::new("Graded", Appearance::basic(placed_gradient(), Paint::None, 0.0)));
     let out = export_ai_editing(&doc, &opts()).unwrap();
     assert!(out.warnings.iter().any(|w| w == writer::PANEL_EMPTY) && out.warnings.iter().any(|w| w == writer::PANEL_STYLES), "{:?}", out.warnings);
     // A new document's styles aren't written and don't warn.
@@ -10647,6 +10644,214 @@ fn a_graphic_style_of_a_name_another_has_is_left_out() {
     assert_eq!(back.graphic_styles.len(), 1);
     assert_eq!(back.graphic_styles[0].appearance.fill().and_then(|f| f.paint.color()), Some(Color::BLACK));
     assert_eq!(back.layers[0].children().unwrap()[0].extras().graphic_style, None);
+}
+
+/// A white to black linear gradient `angle` degrees round, fitted to what it paints.
+fn fitted_gradient(kind: GradientKind, angle: f64) -> GradientPaint {
+    let stops = vec![GradientStop::new(0.0, Color::WHITE), GradientStop::new(1.0, Color::BLACK)];
+    GradientPaint { angle, ..GradientPaint::new(Gradient::new(kind, stops)) }
+}
+
+/// [`fitted_gradient`] with a position of its own.
+fn placed_gradient() -> Paint {
+    let geom = vectorcraft_color::gradient::GradientGeom { start: (0.0, 0.0).into(), end: (1.0, 0.0).into(), aspect: 1.0, focal: None };
+    gradient_paint(fitted_gradient(GradientKind::Linear, 0.0).gradient, Some(geom), None)
+}
+
+/// A pattern `name` of one square in a 10-point grid tile.
+fn dots(doc: &mut Document, name: &str) -> vectorcraft_doc::PatternDef {
+    let dot = square(doc, Rect::new(1.0, 2.0, 5.0, 4.0), Color::rgb(1.0, 0.0, 0.0));
+    vectorcraft_doc::PatternDef { tile: Rect::new(0.0, 0.0, 10.0, 10.0), ..vectorcraft_doc::PatternDef::new(name, vec![Arc::new(dot)]) }
+}
+
+/// Each graphic style of `doc`: its name, its opacity, and what its fills and strokes that paint draw
+/// on a 40 × 20 box, with their opacity and blending mode, then its effects. A gradient's link to a
+/// swatch is left out.
+fn style_looks(doc: &Document) -> Vec<String> {
+    let bounds = Rect::new(10.0, 10.0, 50.0, 30.0);
+    let look = |g: &vectorcraft_doc::GraphicStyle| {
+        let items = g.appearance.items.iter().filter(|i| !i.paint().is_none()).map(|i| {
+            let mut paint = i.paint().clone();
+            if let Paint::Gradient(p) = &mut paint {
+                p.swatch = None;
+            }
+            format!("{} {} {:?}", drawn(doc, &paint, bounds), r3(f64::from(i.opacity())), i.blend())
+        });
+        let effects: Vec<&str> = g.appearance.effects.iter().map(|e| e.id.as_str()).collect();
+        format!("{} {} {:?} {effects:?}", g.name, r3(f64::from(g.opacity)), items.collect::<Vec<_>>())
+    };
+    doc.graphic_styles.iter().map(look).collect()
+}
+
+/// Graphic styles with gradient fills come back with their gradients, each at its angle: a linear
+/// one, a radial one, one linked to a gradient swatch, and two in one style with a stroke, item
+/// transparency and an effect.
+#[test]
+fn graphic_styles_with_gradient_fills_come_back() {
+    let mut doc = Document::new(200.0, 100.0);
+    doc.swatches.push(Swatch { name: "Sunset".into(), paint: gradient_paint(sunset(), None, None), global: false, spot: false });
+    let paint = |g: GradientPaint| Paint::Gradient(Box::new(g));
+    let style = |name: &str, ap: Appearance| vectorcraft_doc::GraphicStyle::new(name, ap);
+    let mut slant = style("Slant", Appearance::basic(paint(fitted_gradient(GradientKind::Linear, 30.0)), Paint::None, 0.0));
+    slant.opacity = 0.5;
+    let round = Appearance::basic(paint(fitted_gradient(GradientKind::Radial, 0.0)), solid(Color::BLACK), 2.0);
+    let linked = Appearance::basic(gradient_paint(sunset(), None, Some("Sunset")), Paint::None, 0.0);
+    let mut top = FillLayer::new(paint(GradientPaint { angle: 90.0, ..GradientPaint::new(sunset()) }));
+    (top.opacity, top.blend) = (0.5, BlendMode::Multiply);
+    let stack = Appearance {
+        items: vec![
+            AppearanceItem::Fill(FillLayer::new(paint(fitted_gradient(GradientKind::Linear, -45.0)))),
+            AppearanceItem::Fill(top),
+            AppearanceItem::Stroke(StrokeLayer::new(solid(Color::BLACK), 3.0)),
+        ],
+        effects: vec![drop_shadow()],
+        contents_index: None,
+    };
+    *doc.graphic_styles = vec![slant, style("Round", round), style("Linked", linked), style("Stack", stack)];
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(!out.warnings.iter().any(|w| w == writer::PANEL_STYLES), "{:?}", out.warnings);
+    let p = program(&doc);
+    assert!(p.contains(") 0 0 30 1 1 0 0 1 0 0 1 Bg\n0 BB\n/Def ;"), "{p}");
+    assert!(p.contains("0 1 Xd\nBb\n2 (Sunset) 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB\n/Def ;"), "{p}");
+    assert_eq!(style_looks(&read_back(&doc)), style_looks(&doc));
+}
+
+/// Graphic styles with pattern fills come back with their patterns, placed as the styles place them,
+/// in the panel's order among the others: a pattern turned, scaled and moved, and one under a
+/// gradient and an effect. A pattern no object uses comes back too, and one with a name longer than a
+/// definition's under the name its definition has.
+#[test]
+fn graphic_styles_with_pattern_fills_come_back() {
+    let mut doc = Document::new(200.0, 100.0);
+    let long = "Dots of a pattern with quite a long name";
+    let patterns = [dots(&mut doc, "Dots"), dots(&mut doc, long)];
+    doc.patterns.extend(patterns);
+    let turned = Affine::translate((3.0, 7.0)) * Affine::rotate(30f64.to_radians()) * Affine::scale(0.5);
+    let mut over = FillLayer::new(Paint::Gradient(Box::new(fitted_gradient(GradientKind::Linear, 20.0))));
+    over.opacity = 0.25;
+    let shaded = Appearance {
+        items: vec![
+            AppearanceItem::Fill(FillLayer::new(Paint::Pattern { pattern: "Dots".into(), xf: Affine::IDENTITY })),
+            AppearanceItem::Fill(over),
+        ],
+        effects: vec![drop_shadow()],
+        contents_index: None,
+    };
+    let style = |name: &str, ap: Appearance| vectorcraft_doc::GraphicStyle::new(name, ap);
+    let plain = |name: &str| style(name, Appearance::basic(black_fill(), Paint::None, 0.0));
+    let dotted = style("Dotted", Appearance::basic(Paint::Pattern { pattern: "Dots".into(), xf: turned }, solid(Color::BLACK), 1.0));
+    *doc.graphic_styles = vec![plain("First"), dotted, plain("Middle"), style("Shaded", shaded), plain("Last")];
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(!out.warnings.iter().any(|w| w == writer::PANEL_STYLES), "{:?}", out.warnings);
+    let back = read_back(&doc);
+    assert_eq!(style_looks(&back), style_looks(&doc));
+    assert!(back.pattern("Dots").is_some_and(|p| !p.art.is_empty()));
+
+    let named = Paint::Pattern { pattern: long.into(), xf: Affine::IDENTITY };
+    *doc.graphic_styles = vec![style("Long", Appearance::basic(named, Paint::None, 0.0))];
+    let back = read_back(&doc);
+    let fill = back.graphic_style("Long").and_then(|g| g.appearance.fill()).unwrap();
+    let Paint::Pattern { pattern, .. } = &fill.paint else { panic!("{fill:?}") };
+    assert!(pattern != long && back.pattern(pattern).is_some(), "{pattern}");
+}
+
+/// Graphic styles whose gradient or pattern the editing data can't hold, or the reader wouldn't read,
+/// are left out with one warning and leave no gradient definition behind; the others are kept.
+#[test]
+fn graphic_styles_with_gradients_and_patterns_the_data_cant_hold_are_left_out() {
+    let mut doc = Document::new(200.0, 100.0);
+    let grid = dots(&mut doc, "Dots");
+    let bricks = vectorcraft_doc::PatternDef { tile_type: vectorcraft_doc::TileType::BrickByRow { offset: 0.5 }, ..dots(&mut doc, "Bricks") };
+    doc.patterns.extend([grid, bricks]);
+    let kept = vectorcraft_doc::GraphicStyle::new("Kept", Appearance::basic(black_fill(), Paint::None, 0.0));
+    *doc.graphic_styles = vec![kept.clone()];
+    let base = export_ai_editing(&doc, &opts()).unwrap();
+    let gradients = |p: &[u8]| shown(p).matches("%AI5_BeginGradient").count();
+    let pattern = |name: &str| Paint::Pattern { pattern: name.into(), xf: Affine::IDENTITY };
+    let graded = |kind| Paint::Gradient(Box::new(fitted_gradient(kind, 0.0)));
+    let filled = |paint: Paint| Appearance::basic(paint, Paint::None, 0.0);
+    let mut stack = filled(graded(GradientKind::Radial));
+    stack.items.insert(0, AppearanceItem::Fill(FillLayer::new(placed_gradient())));
+    let scribbled = Appearance { effects: vec![fx("stylize.scribble", serde_json::json!({}))], ..filled(pattern("Dots")) };
+    // The gradient on top gives a warning of its own when it is written.
+    let mut perceptual = fitted_gradient(GradientKind::Linear, 0.0);
+    perceptual.gradient.method = vectorcraft_color::gradient::GradientMethod::Perceptual;
+    let mut over_missing = filled(Paint::Gradient(Box::new(perceptual)));
+    over_missing.items.insert(0, AppearanceItem::Fill(FillLayer::new(pattern("Missing"))));
+    for (what, ap) in [
+        ("a placed gradient under a fitted one", stack),
+        ("a freeform gradient", filled(graded(GradientKind::Freeform))),
+        ("a conic gradient", filled(graded(GradientKind::Conic))),
+        ("a diamond gradient", filled(graded(GradientKind::Diamond))),
+        ("a pattern the document doesn't have under a gradient", over_missing),
+        ("a gradient stroke", Appearance::basic(black_fill(), graded(GradientKind::Linear), 2.0)),
+        ("a pattern stroke", Appearance::basic(black_fill(), pattern("Dots"), 2.0)),
+        ("a pattern whose tiles aren't a grid", filled(pattern("Bricks"))),
+        ("a pattern the document doesn't have", filled(pattern("Missing"))),
+        ("a pattern under Scribble", scribbled),
+    ] {
+        *doc.graphic_styles = vec![vectorcraft_doc::GraphicStyle::new("Left out", ap), kept.clone()];
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        let (left_out, others): (Vec<String>, Vec<String>) = out.warnings.iter().cloned().partition(|w| w == writer::PANEL_STYLES);
+        assert_eq!((left_out.len(), others), (1, base.warnings.clone()), "{what}");
+        assert_eq!(gradients(&out.program), gradients(&base.program), "{what}");
+        let names: Vec<String> = read_back(&doc).graphic_styles.iter().map(|g| g.name.clone()).collect();
+        assert_eq!(names, ["Kept"], "{what}");
+    }
+}
+
+/// Of two styles of one name, the first in the panel's order that can be written is, whether the
+/// other has a pattern fill or not.
+#[test]
+fn a_pattern_filled_graphic_style_keeps_its_place_among_styles_of_its_name() {
+    let mut doc = Document::new(200.0, 100.0);
+    let grid = dots(&mut doc, "Dots");
+    doc.patterns.push(grid);
+    let twin = |paint: Paint| vectorcraft_doc::GraphicStyle::new("Twin", Appearance::basic(paint, Paint::None, 0.0));
+    let pattern = |name: &str| Paint::Pattern { pattern: name.into(), xf: Affine::IDENTITY };
+    let written = |doc: &Document| -> Vec<bool> {
+        read_back(doc).graphic_styles.iter().map(|g| matches!(g.appearance.fill().map(|f| &f.paint), Some(Paint::Pattern { .. }))).collect()
+    };
+    for (first, second, patterned) in
+        [(pattern("Dots"), black_fill(), true), (black_fill(), pattern("Dots"), false), (pattern("Missing"), black_fill(), false)]
+    {
+        *doc.graphic_styles = vec![twin(first.clone()), twin(second)];
+        assert_eq!(written(&doc), [patterned], "{first:?}");
+    }
+    // An object linked to the second style keeps its link when the first can't be written.
+    *doc.graphic_styles = vec![twin(pattern("Missing")), vectorcraft_doc::GraphicStyle { id: 9, ..twin(black_fill()) }];
+    let mut n = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 50.0, 40.0)), Appearance::basic(black_fill(), Paint::None, 0.0));
+    n.extras_mut().graphic_style = Some(9);
+    put(&mut doc, n);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(!out.warnings.iter().any(|w| w == writer::STYLE_LINKS), "{:?}", out.warnings);
+    assert!(read_back(&doc).layers[0].children().unwrap()[0].extras().graphic_style.is_some());
+}
+
+/// An object linked to a graphic style with a gradient or pattern fill keeps its look; its link is
+/// left out with a warning, and the style is written.
+#[test]
+fn an_object_linked_to_a_graphic_style_with_a_gradient_or_a_pattern_keeps_its_look() {
+    let graded = Paint::Gradient(Box::new(fitted_gradient(GradientKind::Linear, 30.0)));
+    for paint in [graded, Paint::Pattern { pattern: "Dots".into(), xf: Affine::translate((3.0, 4.0)) }] {
+        let mut doc = Document::new(200.0, 100.0);
+        let grid = dots(&mut doc, "Dots");
+        doc.patterns.push(grid);
+        let ap = Appearance::basic(paint, Paint::None, 0.0);
+        let mut style = vectorcraft_doc::GraphicStyle::new("Filled", ap.clone());
+        style.id = 9;
+        doc.graphic_styles.push(style);
+        let mut n = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 50.0, 40.0)), ap);
+        n.extras_mut().graphic_style = Some(9);
+        put(&mut doc, n);
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(out.warnings.iter().any(|w| w == writer::STYLE_LINKS), "{:?}", out.warnings);
+        assert!(!out.warnings.iter().any(|w| w == writer::PANEL_STYLES), "{:?}", out.warnings);
+        let back = read_back(&doc);
+        assert_eq!(style_looks(&back), style_looks(&doc));
+        assert_eq!(art_looks(&back), art_looks(&doc));
+        assert_eq!(back.layers[0].children().unwrap()[0].extras().graphic_style, None);
+    }
 }
 
 /// A path or compound path with no points writes nothing, with or without a style; a group with no
