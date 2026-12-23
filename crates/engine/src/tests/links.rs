@@ -2492,6 +2492,56 @@ fn a_missing_link_of_an_imported_file_shows_the_pdf_parts_copy_until_it_is_found
     }
 }
 
+/// A linked picture that shows its PDF part's copy, whose file comes back at the path the `.ai` file
+/// keeps, is output from that file without updating links: with the file's own clipping path, size
+/// and plates (those of a DCS file, in the file or in files of their own), and its spot color among
+/// the swatches.
+#[test]
+fn a_link_that_shows_the_pdf_parts_copy_is_output_from_its_file_once_that_is_back() {
+    use crate::tests::dcs::{plate_eps, two_plates};
+    use vectorcraft_testkit::ai;
+    let main = "%!PS-Adobe-2.0 EPSF-1.2\n%%BoundingBox: 0 0 20 10\n%%CyanPlate: pic.C\n%%BlackPlate: pic.K\n%%EndComments\nshowpage\n";
+    let in_one = [("photo.eps", two_plates())];
+    let in_files = [
+        ("pic.C", plate_eps([0, 255, 255, 255]).into_bytes()),
+        ("pic.K", plate_eps([255, 255, 255, 0]).into_bytes()),
+        ("photo.eps", main.as_bytes().to_vec()),
+    ];
+    for (files, clipped, spot) in [(&in_one[..], true, true), (&in_files[..], false, false)] {
+        let dir = Folder::new("page-copy-output");
+        let at = dir.file("photo.eps").replace('\\', "/");
+        let place = format!(
+            "%AI5_BeginPlace\n%%FileType: 1\n[0.1 0 0 -0.1 20 80] 0 0 600 300 4 4 0\n({at})`\n%%IncludeFile:{at}\n\
+             %AI26_BeginPlacedObjectPreview\n2 1 8 32 17 \x7f\x10\x10\x60\x7f\x10\x10\x60\n%AI26_EndPlacedObjectPreview\n~\n%AI5_EndPlace\n"
+        );
+        let samples = "0f".repeat(38 * 150);
+        let page = format!("q 60 0 0 30 20 50 cm BI /W 300 /H 150 /CS /G /BPC 1 /F /AHx ID {samples}> EI Q");
+        let doc_path = dir.file("poster.ai");
+        write(&doc_path, &ai::ai(ai::editing_data(200.0, 100.0, &ai::layer("Art", &place)).as_bytes(), &page));
+        let mut s = session();
+        open(&mut s, &doc_path);
+        let doc = &s.doc().unwrap().doc;
+        let mut keys = vec![];
+        doc.visit_images(|_, im| keys.push(im.key.clone()));
+        let [key] = &keys[..] else { panic!("one image: {keys:?}") };
+        assert!(vectorcraft_eps::is_page_picture(key) && doc.images[key].is_proxy(), "{key}");
+
+        for (name, bytes) in files {
+            write(&dir.file(name), bytes);
+        }
+        let (full, warnings) = cmd::links::full_linked_images(doc, doc, Default::default());
+        assert!(warnings.is_empty(), "{at}: {warnings:?}");
+        assert!(!full.images[key].is_proxy() && full.images[key].separated().is_some(), "the file's plates");
+        let (mut found, mut clips) = (vec![], 0);
+        full.visit_images(|_, im| found.push((im.width, im.height, im.link.as_ref().is_some_and(|l| l.hash.is_some() && l.size.is_some()))));
+        full.walk(|n| clips += usize::from(matches!(n.kind, NodeKind::Group { clip: true, .. })));
+        assert_eq!(found, [(2, 2, true)], "the file's pixels and link details");
+        assert_eq!(clips == 1, clipped, "the file's clipping path");
+        assert_eq!(full.swatches.iter().any(|w| w.name == "PANTONE 185 C"), spot);
+        assert!(doc.images[key].is_proxy(), "the document keeps the copy until links are updated");
+    }
+}
+
 /// A file with a linked picture that shows its PDF part's copy and one that shows its own preview
 /// says so of each only while its file is missing.
 #[test]

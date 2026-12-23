@@ -31,6 +31,12 @@ fn same_place(a: &Corners, b: &Corners) -> bool {
 /// What the key of a page's picture taken for a linked image ends with.
 const PAGE_PICTURE: &str = "-page";
 
+/// The key of a linked image that shows the page's picture of its file, from the `key` its preview
+/// would have.
+pub fn page_picture_key(key: &str) -> String {
+    format!("{key}{PAGE_PICTURE}")
+}
+
 /// Is `key`, of a linked image an import just read, that of the page's picture of its file (see
 /// [`ai::LINKED_PAGE_PICTURES`]), and not of the preview the editing data keeps?
 pub fn is_page_picture(key: &str) -> bool {
@@ -118,7 +124,7 @@ pub(super) fn take_page_pictures(
             }
             let key = keys.entry((&shown.key, alpha, &link.path)).or_insert_with(|| {
                 let blob = picture_blob(frame.page, &shown.key, alpha)?;
-                let key = format!("{}{PAGE_PICTURE}", ai::linked_key(&blob, &link.path));
+                let key = page_picture_key(&ai::linked_key(&blob, &link.path));
                 blobs.insert(key.clone(), blob);
                 Some(key)
             });

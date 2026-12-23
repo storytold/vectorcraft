@@ -1580,6 +1580,7 @@ fn recover_output_image(
         && proxy_bytes.is_some_and(|preview| {
             unread_preview_key(link, preview).is_some_and(|preview_key| {
                 matches_image_key(key, &preview_key)
+                    || matches_image_key(key, &vectorcraft_eps::page_picture_key(&preview_key))
                     || (svg_link_key(key)
                         && vectorcraft_doc::links::missing_placeholder().is_some_and(|placeholder| placeholder == preview)
                         && matches_image_key(key, &format!("img-{}", &preview_key[3..])))
