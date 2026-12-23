@@ -141,7 +141,8 @@ pub(super) fn match_copies(
 }
 
 /// The shown made type along a line ([`line_type`]) near the page's objects `open`. A frame of a
-/// threaded story that holds a piece has its words counted elsewhere ([`Takes`]), so it isn't one.
+/// threaded story that holds a piece has its words counted elsewhere ([`Takes`]), so it isn't one, nor
+/// is type in a font that isn't there.
 /// None past `budget`.
 fn copies_near(content: &[Content], shown: &[Vec<Arc<Node>>], open: &[usize], shares: &ThreadedShares, budget: &mut usize) -> Option<Vec<Copy>> {
     let near: Vec<Rect> = open.iter().filter_map(|&k| extent(&shown[k])).map(|r| r.inflate(OUTLINE_REACH, OUTLINE_REACH)).collect();
@@ -153,6 +154,10 @@ fn copies_near(content: &[Content], shown: &[Vec<Arc<Node>>], open: &[usize], sh
     for (at, c) in content.iter().enumerate() {
         let Content::Made(node, Some(region), seen) = c else { continue };
         if shares.unknown.contains(&at) || (*seen && shares.known.contains_key(&at)) || near.iter().all(|r| r.intersect(*region).is_zero_area()) {
+            continue;
+        }
+        // In a font that isn't there it draws where the fallback puts it, which depends on the machine.
+        if !in_its_own_font(node) {
             continue;
         }
         let Some(line) = line_type(at, node, shares, budget) else { continue };
@@ -390,10 +395,15 @@ mod tests {
 
     /// [`left_out`], where the page also draws each of `more`.
     fn left_out_with(made: &[Type<'_>], page: &[Type<'_>], more: Vec<Node>) -> usize {
-        let mut content: Vec<Content> = (100..)
-            .zip(made)
-            .map(|(id, (s, at, paint))| {
-                let n = node(id, s, *at, *paint);
+        let made = (100..).zip(made).map(|(id, (s, at, paint))| node(id, s, *at, *paint)).collect();
+        left_out_of(made, page, more)
+    }
+
+    /// [`left_out_with`] of the text objects `made`.
+    fn left_out_of(made: Vec<Node>, page: &[Type<'_>], more: Vec<Node>) -> usize {
+        let mut content: Vec<Content> = made
+            .into_iter()
+            .map(|n| {
                 let bounds = n.visual_bounds();
                 Content::Made(Box::new(n), bounds, false)
             })
@@ -581,15 +591,37 @@ mod tests {
         assert_eq!(left_out_with(&[one, two, one, two, ("XXX", (10.0, Y), FILL)], &page, vec![on_a_path("XXX")]), 0);
     }
 
-    /// So may one in a font that isn't there, whose words would be placed by another font.
+    /// `n` in a font that is neither installed nor carried.
+    fn in_a_missing_font(mut n: Node) -> Node {
+        if let NodeKind::Text(t) = &mut n.kind {
+            t.runs[0].style.font_family = "No Such Font Family".into();
+        }
+        n
+    }
+
+    /// A text object in a font that isn't there draws where the fallback puts it on this machine: it is
+    /// no copy.
+    #[test]
+    fn a_text_object_in_a_missing_font_is_no_copy() {
+        let b = second(10.0);
+        let (one, two, line) = (("ONE", (10.0, Y), FILL), ("TWO", (b, Y), FILL), (LINE, (10.0, Y), FILL));
+        let spare = || node(200, "ONE", (10.0, Y), FILL);
+        let made = |spare| {
+            let mut made: Vec<Node> = (100..).zip([one, two, two]).map(|(id, (s, at, paint))| node(id, s, at, paint)).collect();
+            made.push(spare);
+            made
+        };
+        assert_eq!(left_out_of(made(spare()), &[one, two, line], vec![]), 0);
+        assert_eq!(left_out_of(made(in_a_missing_font(spare())), &[one, two, line], vec![]), 1);
+    }
+
+    /// A copy the page draws in a font that isn't there, whose words another font would place, may be any
+    /// of those there too.
     #[test]
     fn a_copy_drawn_in_a_missing_font_leaves_the_line_noted() {
         let b = second(10.0);
         let (one, two, line) = (("ONE", (10.0, Y), FILL), ("TWO", (b, Y), FILL), (LINE, (10.0, Y), FILL));
-        let mut missing_font = node(50, "ONE", (10.0, Y), FILL);
-        if let NodeKind::Text(t) = &mut missing_font.kind {
-            t.runs[0].style.font_family = "No Such Font Family".into();
-        }
+        let missing_font = in_a_missing_font(node(50, "ONE", (10.0, Y), FILL));
         assert!(!in_its_own_font(&missing_font));
         assert_eq!(left_out_with(&[one, two, one, two], &[one, two, line], vec![missing_font.clone()]), 1);
         assert_eq!(left_out_with(&[one, two, one, two, one], &[one, two, line], vec![missing_font]), 1, "a third copy could draw it");
