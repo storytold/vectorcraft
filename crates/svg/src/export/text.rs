@@ -35,7 +35,7 @@ impl Writer<'_> {
     /// and the map from text space to user space, which character gradients resolve against
     /// (as on the canvas).
     fn char_props(&mut self, st: &CharStyle, space: (Rect, Affine)) -> Props {
-        let decimals = self.opts.decimals;
+        let decimals = self.decimals;
         // Only presentation attributes take a bare number (in user units). Written as CSS, a
         // length needs its unit, a user unit being a `px`: a browser drops `font-size:8.6` (#3209).
         let unit = if self.styling() == Styling::PresentationAttributes { "" } else { "px" };
@@ -742,8 +742,8 @@ impl Writer<'_> {
         let moved = scale.is_none() && m.determinant() > 0.0;
         let to_user = if moved { m } else { Affine::IDENTITY };
         let tr = if moved { String::new() } else { format!(" transform=\"{}\"", super::paint::exact_matrix(m)) };
-        // Enlarged text space takes more decimals, so the path and the `dy` and `dx` off and along it
-        // are as close as at the file's precision in the document.
+        // Enlarged text space takes more decimals, so the path, the type's sizes and spacing and its
+        // `dy` and `dx` are as close as at the file's precision in the document.
         let decimals = self.decimals;
         self.decimals = decimals.saturating_add(scale.map_or(0, |s| s.extra_decimals));
         let d = self.path_d(path, to_user);

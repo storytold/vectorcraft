@@ -400,7 +400,7 @@ fn baseline_shift_on_a_curved_path_is_drawn_as_on_the_canvas() {
     }
 }
 
-/// Reflected and scaled type on a path is drawn at its size and on its side of the path, shifted
+/// Reflected, scaled and skewed type on a path is drawn at its size and on its side of the path, shifted
 /// characters too, and opens again as it was drawn. Type that is only moved or turned needs no
 /// transform.
 #[test]
@@ -414,17 +414,19 @@ fn transformed_type_on_a_path_is_drawn_as_on_the_canvas() {
         }
         d
     };
-    for (name, xf, transformed) in [
-        ("reflected", Affine::new([-1.0, 0.0, 0.0, 1.0, 300.0, 0.0]), true),
-        ("scaled", Affine::scale(0.5), true),
-        ("stretched", Affine::scale_non_uniform(0.5, 1.5), true),
-        ("moved", Affine::translate((5.0, 8.0)), false),
+    for (name, xf, written) in [
+        ("reflected", Affine::new([-1.0, 0.0, 0.0, 1.0, 300.0, 0.0]), Some("-1 0 0 1 300 0")),
+        ("scaled", Affine::scale(0.5), Some("0.5 0 0 0.5 0 0")),
+        ("stretched", Affine::scale_non_uniform(0.5, 1.5), Some("0.5 0 0 1.5 0 0")),
+        ("skewed", Affine::new([1.0, 0.0, 0.5, 1.0, 0.0, 0.0]), Some("1 0 0.5 1 0 0")),
+        ("moved", Affine::translate((5.0, 8.0)), None),
     ] {
         let d = doc(xf);
         let svg = export(&d, &ExportOptions::default());
         assert!(svg.contains("<textPath"), "{name}: {svg}");
         let tag = &svg[svg.find("<text ").unwrap()..];
-        assert_eq!(tag[..tag.find('>').unwrap()].contains(" transform="), transformed, "{name}: {svg}");
+        let matrix = tag[..tag.find('>').unwrap()].split_once(" transform=\"matrix(").and_then(|(_, m)| m.split(')').next());
+        assert_eq!(matrix, written, "{name}: {svg}");
         let (canvas, faces) = canvas_glyph_positions(&d);
         let back = vectorcraft_svg::import(&svg).unwrap();
         for (reader, drawn) in [("viewer", viewer_glyph_positions(&svg, &faces)), ("reopened", canvas_glyph_positions(&back).0)] {
@@ -439,13 +441,14 @@ fn transformed_type_on_a_path_is_drawn_as_on_the_canvas() {
 }
 
 /// Enlarged type on a path is as close to its place in a file with few decimals as other art: the
-/// path and the baseline shift, which the type's transform enlarges, take more of them.
+/// path, sizes, tracking and baseline shift, which the type's transform enlarges, take more of them.
 #[test]
 fn enlarged_type_on_a_path_keeps_its_precision() {
     let mut line = BezPath::new();
     line.move_to((1.04, 5.04));
     line.line_to((14.0, 5.04));
-    let mut d = path_doc(vec![run("H", style(1.0)), run("O", CharStyle { baseline_shift: 0.04, ..style(1.0) })], &line);
+    let tracked = CharStyle { tracking: 40.0, ..style(1.04) };
+    let mut d = path_doc(vec![run("H", tracked.clone()), run("O", CharStyle { baseline_shift: 0.04, ..tracked })], &line);
     let id = d.layers[0].children().unwrap()[0].id;
     if let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind) {
         t.xf = Affine::scale(20.0);
@@ -454,9 +457,12 @@ fn enlarged_type_on_a_path_keeps_its_precision() {
     let (canvas, faces) = canvas_glyph_positions(&d);
     let viewer = viewer_glyph_positions(&svg, &faces);
     assert_eq!((viewer.len(), canvas.len()), (2, 2), "{svg}");
-    for ((s, v, _), (_, c, _)) in viewer.iter().zip(&canvas) {
+    for ((s, v, vs), (_, c, cs)) in viewer.iter().zip(&canvas) {
         assert!((v.y - c.y).abs() < 0.11, "{s} at {v:?}, on the canvas at {c:?}: {svg}");
+        assert!((vs / cs - 1.0).abs() < 0.002, "{s} scaled by {vs}, on the canvas by {cs}: {svg}");
     }
+    // 40/1000 of 1.04 pt.
+    assert!(svg.contains("letter-spacing=\"0.042\""), "{svg}");
 }
 
 /// A run whose characters a file can't hold carries no `dy`, which a reader would not take, so the
