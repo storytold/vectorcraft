@@ -18733,7 +18733,8 @@ couldn't be decoded and is missing from the image; the files are written all the
 background. The defaults write the page described above.
 
 - HTML: `xhtml` (default false) writes XHTML 1.0 Transitional, with lowercase, quoted and closed tags and an `alt` on
-  every image, whatever the next keys say. `tagCase` and `attributeCase` are `lower` (default) or `upper`.
+  every image, whatever the next keys say. A slice's own HTML is written as given, so it has to be valid XHTML itself.
+  `tagCase` and `attributeCase` are `lower` (default) or `upper`.
   `alwaysQuote: false` quotes only the attribute values that need it, and `alwaysAlt: false` leaves `alt` off images
   without alternative text (both default to true). `indent` is `none` (default), `tab`, `spaces2`, `spaces4` or
   `spaces8`; `lineEndings` is `lf` (default), `crlf` or `cr`; `encoding` is `utf8` (default) or `latin1`, which writes

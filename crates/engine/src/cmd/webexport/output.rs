@@ -246,8 +246,9 @@ impl OutputSettings {
     /// Refuse a page in the folder `dir` (empty: the files are not written) that would name a background file the request
     /// being served may not see. A relative path is one from the page's folder.
     pub(super) fn check_reference(&self, dir: &str) -> Result<(), String> {
-        let Some(image) = self.background().filter(|b| hidden(b)) else { return Ok(()) };
-        if !dir.is_empty() && !is_url(image) && !is_whole(image) && !hidden(&format!("{dir}{image}")) {
+        let Some(image) = self.background() else { return Ok(()) };
+        let unseen = if is_url(image) || is_whole(image) { hidden(image) } else { hidden(&format!("{dir}{image}")) };
+        if !unseen {
             return Ok(());
         }
         Err(format!("outputSettings.backgroundImage `{}`: outside the read roots", fileio::shown_path(image)))
@@ -318,9 +319,11 @@ fn is_whole(path: &str) -> bool {
 }
 
 /// The path of this computer a `file:` URL names, `Some(None)` when it names none (another host, or no whole path), and
-/// `None` when `s` is not a `file:` URL.
+/// `None` when `s` is not a `file:` URL. As in a browser, the query and the fragment are no part of the path, and a
+/// backslash separates folders.
 fn file_url_path(s: &str) -> Option<Option<String>> {
     let (scheme, rest) = s.split_at_checked(5)?;
+    let rest = rest.split(['?', '#']).next().unwrap_or(rest).replace('\\', "/");
     scheme.eq_ignore_ascii_case("file:").then(|| library_path(&format!("file:{rest}")).filter(|path| !path.starts_with("//")))
 }
 

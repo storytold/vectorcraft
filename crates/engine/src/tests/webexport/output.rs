@@ -280,7 +280,16 @@ fn an_export_does_not_replace_its_background_file() {
     std::fs::write(&tile, b"GIF89a tile").unwrap();
     let whole = tile.to_string_lossy().into_owned();
     let url = format!("file:///{}", whole.replace('\\', "/").trim_start_matches('/'));
-    for (image, copy) in [(whole.as_str(), true), (whole.as_str(), false), ("tile.gif", false), (url.as_str(), false), (url.as_str(), true)] {
+    let (query, fragment) = (format!("{url}?v=1"), format!("{url}#repeat"));
+    for (image, copy) in [
+        (whole.as_str(), true),
+        (whole.as_str(), false),
+        ("tile.gif", false),
+        (url.as_str(), false),
+        (url.as_str(), true),
+        (query.as_str(), false),
+        (fragment.as_str(), false),
+    ] {
         let o = json!({"imagesFolder": "", "backgroundImage": image, "copyBackground": copy});
         let p = json!({"path": path, "output": "html", "outputSettings": o});
         let mut s = two_colours();
@@ -343,6 +352,12 @@ fn a_background_file_outside_the_read_roots_is_not_shown() {
         let p = json!({"path": page, "output": "html", "outputSettings": {"backgroundImage": image, "copyBackground": false}});
         assert_eq!(confine(roots.as_ref(), || s.execute("document.exportForWeb", &p)).is_ok(), readable, "{image}");
     }
+    // A file of that name in the working folder does not count.
+    let working = std::env::current_dir().unwrap();
+    let roots = AutomationRoots::new(&[working.as_path()], &[inside.as_path()]).unwrap();
+    let p = json!({"path": page, "output": "html", "outputSettings": {"backgroundImage": "Cargo.toml", "copyBackground": false}});
+    let e = confine(roots.as_ref(), || s.execute("document.exportForWeb", &p)).unwrap_err().to_string();
+    assert!(e.contains("outside the read roots"), "{e}");
 }
 
 /// A numeric reference does not stand for its character in a script or a style sheet.
