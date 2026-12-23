@@ -890,7 +890,8 @@ fn stroke_advanced(s: &mut Session, p: &Value) -> Result<Value> {
         }
         if let (Some(along), Some(pr)) = (flip, &st.profile) {
             let flipped = flip_profile(pr, along);
-            if flipped != *pr {
+            // A profile that reads the same flipped comes out within a rounding error of itself.
+            if !super::distortcmds::same_points(Some(&flipped), Some(pr)) {
                 st.set_width_profile(Some(flipped));
             }
         }

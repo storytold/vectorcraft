@@ -1134,6 +1134,14 @@ fn art_brush_size_source_follows_an_explicit_width_edit() {
         let options = s.execute("brush.objectOptions", &json!({"ids": [c.0]})).unwrap();
         assert_eq!(options["useWidthProfile"], follows, "a flip {way} that changes the points uses them, and another leaves the size source");
     }
+    // 1 - 0.9 is not quite 0.1, so this profile flips to within a rounding error of itself.
+    s.execute("stroke.widthProfile.set", &json!({"ids": [c.0], "points": [[0, 1, 1], [0.1, 2, 2], [0.9, 2, 2], [1, 1, 1]]})).unwrap();
+    s.execute("brush.objectOptions", &json!({"ids": [c.0], "useWidthProfile": false})).unwrap();
+    let points = profile(&s, c);
+    s.execute("stroke.setAdvanced", &json!({"ids": [c.0], "flipProfile": "along"})).unwrap();
+    let options = s.execute("brush.objectOptions", &json!({"ids": [c.0]})).unwrap();
+    assert_eq!(options["useWidthProfile"], false, "a symmetric profile flipped along leaves the size source");
+    assert_eq!(profile(&s, c), points, "and its points");
     let line = s.execute("shape.line", &json!({"x1": 0, "y1": 0, "x2": 50, "y2": 0})).unwrap()["id"].clone();
     let ids = json!([line, c.0]);
     s.execute("brush.apply", &json!({"id": line, "name": "Band"})).unwrap();
