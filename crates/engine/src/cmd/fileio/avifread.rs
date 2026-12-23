@@ -75,6 +75,8 @@ pub(super) fn quarter_turned(bytes: &[u8]) -> bool {
 
 #[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
 mod decoder {
+    use std::collections::BTreeSet;
+
     use craft_image_codecs::{ChannelLayout, Cicp, CodecError, DecodeOptions, Format, Image, Limits, SampleType};
     use vectorcraft_color::cms::{IccProfile, Intent, ProfileKind};
 
@@ -148,7 +150,9 @@ mod decoder {
         }
         let container = Container::read(bytes).ok_or(UNREADABLE)?;
         let parts = container.parts().ok_or(UNREADABLE)?;
-        if parts.images.iter().chain(parts.grids.iter().flatten()).any(|item| container.layered(*item)) {
+        // Each item once, however often a grid lists it.
+        let items: BTreeSet<_> = parts.images.iter().chain(parts.grids.iter().flatten()).collect();
+        if items.into_iter().any(|item| container.layered(*item)) {
             return Err(UNSUPPORTED.into());
         }
         // Several copies of the image are held at once: 16-bit RGBA samples, and for PQ and HLG
