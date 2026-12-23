@@ -3804,6 +3804,46 @@ fn expanded_symbol_art_keeps_the_opacity_of_its_pieces_in_a_saved_file() {
     assert_eq!(pieces(&saved), [0.5], "saved and opened again");
 }
 
+/// A Transform effect that Expand Envelope leaves live on the art of a turned placed document shows
+/// its move in the values that can be edited, with Random on and for a move over the longest one.
+#[test]
+fn expanded_placed_art_shows_the_moves_of_its_transform_effects() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Folder::new("placed-expanded-transform");
+    let (random, long) = (json!({"moveH": 80, "scaleH": 150, "random": true}), json!({"moveH": 1.0e7}));
+    for (i, params) in [random, long].into_iter().enumerate() {
+        for (angle, scale) in [(30.0_f64, 200), (90.0, 200)] {
+            let mut d = Document::new(100.0, 50.0);
+            let mut art = rect(502, 0.0, 10.0, look(RED));
+            art.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params: params.clone(), visible: true });
+            d.raise_next_id(1000);
+            let src = dir.file(&format!("move{i}.vectorcraft"));
+            write_with_effect(&src, d, art, "path");
+
+            let mut s = session();
+            let id = place(&mut s, &src);
+            s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+            s.execute("object.scale", &json!({"sx": scale})).unwrap();
+            s.execute("object.rotate", &json!({"angle": angle})).unwrap();
+            s.execute("object.envelope.makeWithMesh", &json!({"rows": 1, "cols": 1})).unwrap();
+            s.execute("object.envelope.options", &json!({"distortAppearance": false})).unwrap();
+            s.execute("object.envelope.expand", &json!({})).unwrap();
+            let doc = &s.doc().unwrap().doc;
+            assert!(!doc.has_placed());
+            let mut effects = vec![];
+            doc.walk(|n| effects.extend(n.appearance.effects.iter().map(|e| e.params.clone())));
+            let [e] = effects.as_slice() else { panic!("one effect stays: {effects:?}") };
+            for hidden in ["moveMap", "scaleSharesSwapped"] {
+                assert!(e.get(hidden).is_none(), "turned by {angle}: {e} has {hidden}");
+            }
+            let (h, v) = (e["moveH"].as_f64().unwrap().abs(), e["moveV"].as_f64().unwrap().abs());
+            let (sin, cos) = angle.to_radians().sin_cos();
+            let across = (h * sin - v * cos).abs();
+            assert!(h.max(v) > 0.0 && across < 1e-6 * h.max(v), "turned by {angle}: {e} does not move along the turned axis");
+        }
+    }
+}
+
 /// The effects on the path of type, and on that path's fill, take the scale of the placement.
 #[test]
 fn type_path_effects_follow_the_placement_in_live_art() {
