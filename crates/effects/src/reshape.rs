@@ -4966,10 +4966,10 @@ fn copy_room(art: &Node) -> Cell<usize> {
 /// moves with it) rather than spanning every copy, and its strokes and patterns can differ from the
 /// others'. The copies stop where [`crate::distort::transform_within`]'s would, before they pass
 /// `budget` with what each copy's own geometry effects make ([`effects_cost`]), and before one's
-/// strokes would scale past [`MAX_STROKE_SCALE`]. With an opacity mask they also stop before they
-/// add more nodes than `room` holds, the art of the mask counted, and `leaf` stays as it is when
-/// `room` holds no copy of it. The nodes of the copies and of the group that holds them are taken
-/// off `room` ([`copy_room`]) with a mask or without. The effects
+/// strokes would scale past [`MAX_STROKE_SCALE`]. When `leaf` or a member of it has an opacity mask,
+/// or it has more members than anchors, they also stop before they add more nodes than `room` holds,
+/// the art of masks counted, and `leaf` stays as it is when `room` holds no copy of it. The nodes of
+/// the copies of any leaf and of the group that holds them are taken off `room` ([`copy_room`]). The effects
 /// `kept` names keep their values on each copy, before its cost is counted ([`keep_listed`]). Fewer
 /// copies than asked of a path that is not empty fail an evaluation that requires whole effects
 /// ([`crate::try_whole_effects`]). Returns what the copies cost, the original included.
@@ -4984,10 +4984,11 @@ fn copy_leaf(
 ) -> Budget {
     let mut made = Budget::of(path);
     let one = leaf.count_with_masks();
-    // `budget` bounds the nodes of a leaf's own copies, but not the art of its mask.
-    let masked = leaf.extras().mask.is_some();
+    // `budget` counts anchors, so it does not bound the art of a mask on the leaf or on a member of a
+    // compound path, or members without anchors.
+    let limited = one > leaf.count() || one > path.anchor_count().saturating_add(1);
     // The first copy comes with the group that holds the copies.
-    if masked && one >= room.get() {
+    if limited && one >= room.get() {
         if !path.is_empty() {
             crate::note_incomplete_effect();
         }
@@ -5006,7 +5007,7 @@ fn copy_leaf(
         if scaling.strokes && vectorcraft_doc::Scaling::factor(xf).is_some_and(|k| !(k.is_finite() && k <= MAX_STROKE_SCALE)) {
             break;
         }
-        if masked && one > room.get() || !vectorcraft_doc::live::reserve_placement_work(|| one) {
+        if limited && one > room.get() || !vectorcraft_doc::live::reserve_placement_work(|| one) {
             break;
         }
         // A copy scaled up is drawn with more lines.
@@ -6891,10 +6892,11 @@ mod review11_marks {
     }
 
     /// The copies that a Transform effect makes of images drawn with their own effects, of images
-    /// without effects, of the images in an opacity mask and of a path whose mask holds images keep to
-    /// one total of nodes, the groups that hold the copies included, also when the effects are
-    /// stacked. The copies of a path without a mask before them take from the total too. Each node
-    /// counts once: a path's copies leave room for those of the image beside it.
+    /// without effects, of the images in an opacity mask, of a path whose mask holds images and of a
+    /// compound path with such a member or with members without anchors keep to one total of nodes,
+    /// the groups that hold the copies included, also when the effects are stacked. The copies of a
+    /// path without a mask before them take from the total too. Each node counts once: a path's
+    /// copies leave room for those of the image beside it.
     #[test]
     fn the_copies_of_drawn_images_keep_to_one_total_of_nodes() {
         let image = |id| {
@@ -6917,6 +6919,17 @@ mod review11_marks {
             path.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask, true)));
             path
         };
+        // Compound paths of 10 nodes: one whose member has a mask of 7 images, and one of a rectangle
+        // and 8 members without anchors.
+        let compound = |children: Vec<Node>| {
+            let kind = NodeKind::Compound { children: children.into_iter().map(Arc::new).collect(), rule: FillRule::NonZero };
+            let mut compound = Node::new(NodeId(11), kind);
+            compound.appearance = Appearance::default_art().into();
+            compound
+        };
+        let empty = |id| Node::path(NodeId(id), PathData::new(vec![]), Appearance::default());
+        let mut rectangle_and_empties = vec![Node::path(NodeId(12), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default())];
+        rectangle_and_empties.extend((40..48).map(empty));
         let copies = |n: usize| serde_json::json!({"moveH": 1, "copies": n});
         let scaled = serde_json::json!({"moveH": 1, "copies": 1000, "strokes": true});
         let (max, wholes, doc) = (100, HashMap::new(), None);
@@ -6938,6 +6951,8 @@ mod review11_marks {
             ("many plain", 3, copies(1), half, images(45).collect()),
             ("path with a mask", 3, copies(1000), half, vec![masked_path(8)]),
             ("path with a mask and scaled strokes", 3, scaled, half, vec![masked_path(8)]),
+            ("compound path with a mask on its member", 3, copies(1000), half, vec![compound(vec![masked_path(7)])]),
+            ("compound path of members without anchors", 3, copies(1000), half, vec![compound(rectangle_and_empties)]),
             ("path with a mask and image", 3, copies(1), both, vec![masked_path(30), image(3)]),
             ("plain path and path with a mask", 1, copies(50), beside, vec![plain(Appearance::default()), masked_path(8)]),
             ("painted path and path with a mask", 1, copies(50), beside, vec![plain(Appearance::default_art()), masked_path(8)]),
