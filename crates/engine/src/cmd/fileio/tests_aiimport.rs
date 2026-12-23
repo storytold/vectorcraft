@@ -368,6 +368,30 @@ fn an_ai_unread_group_keeps_its_layers_and_live_neighbor() {
 }
 
 #[test]
+fn an_interactive_ai_open_can_choose_editable_layers_after_a_visual_mismatch() {
+    // Two non-overlapping rectangles authored for this test, one in each part of the file.
+    let art = format!("0 0 0 1 k\n{}f\n", ai::rect(8.0, 8.0, 95.0, 92.0));
+    let data = ai::editing_data(200.0, 100.0, &ai::layer("Editable artwork", &art));
+    let mut bytes = ai::ai(&compressed(data.as_bytes()), "1 0 0 rg 105 8 87 84 re f");
+    let params = json!({});
+    let read = || super::read_for_open_asking("art.ai", &bytes, None, &params, false, false, true).unwrap();
+
+    let mut pdf = read();
+    assert!(pdf.has_editable_alternative());
+    pdf.choose_editable_layers(false).unwrap();
+    assert!(!names(&pdf.document().layers).iter().any(|name| name == "Editable artwork"));
+
+    let mut editable = read();
+    let headless = super::read_for_open("art.ai", &bytes, None, &params, false, false).unwrap();
+    assert!(!headless.has_editable_alternative());
+    assert!(!names(&headless.document().layers).iter().any(|name| name == "Editable artwork"));
+
+    bytes.fill(0);
+    editable.choose_editable_layers(true).unwrap();
+    assert!(names(&editable.document().layers).iter().any(|name| name == "Editable artwork"));
+}
+
+#[test]
 fn a_differing_object_keeps_the_layers_with_a_note() {
     let square = |cmyk: &str, x: f64| format!("{cmyk} k\n{}f\n", ai::rect(x, 40.0, x + 16.0, 56.0));
     let front = square("0 0 0 1", 90.0) + &square("0 0 1 0", 160.0);
@@ -3089,6 +3113,27 @@ fn ai_type_in_a_style_its_family_lacks_is_named_in_a_warning() {
             let loaded = load_with("style.ai", &type_in_copy_ai(name, page_width == 200.0, page_width, width), &opts).unwrap();
             assert!(loaded.editing_data, "{name}, page {page_width}: {:?}", loaded.warnings);
             let want: Vec<String> = named.iter().map(|(note, font)| format!("{note}: {font}")).collect();
+            assert_eq!(font_notes(&loaded), want, "{name}, page {page_width}, {:?}", opts.crop);
+        }
+    }
+}
+
+/// A `.ai` whose type is in an installed font without a glyph for one of its characters opens with
+/// one note that names the font, whichever way its editing data is read, and with none when the font
+/// has them all (#13858).
+#[test]
+fn ai_type_in_a_font_without_some_of_its_characters_is_named_in_a_warning() {
+    let db = vectorcraft_text::FontDb::global();
+    for (family, name, characters) in [("Glyphgap Sans", "GlyphgapSans-Regular", "Hambur"), ("Glyphfull Sans", "GlyphfullSans-Regular", "Hamburg")] {
+        assert_eq!(db.add_font(vectorcraft_text::test_fonts::limited_font(family, name, characters).unwrap()), 1);
+    }
+    let face = db.resolve("Glyphfull Sans", "Regular").unwrap().0;
+    let width = |c: char| face.advance(face.glyph_for(c)) * 1000.0 / face.units_per_em();
+    let note = format!("{}: Glyphgap Sans Regular", vectorcraft_text::LACKING_GLYPHS_NOTE);
+    for (name, want) in [("GlyphgapSans-Regular", vec![note.as_str()]), ("GlyphfullSans-Regular", vec![])] {
+        for (opts, page_width) in editing_copy_paths() {
+            let loaded = load_with("glyphs.ai", &type_in_copy_ai(name, page_width == 200.0, page_width, width), &opts).unwrap();
+            assert!(loaded.editing_data, "{name}, page {page_width}: {:?}", loaded.warnings);
             assert_eq!(font_notes(&loaded), want, "{name}, page {page_width}, {:?}", opts.crop);
         }
     }
