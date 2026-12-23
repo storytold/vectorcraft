@@ -1,7 +1,6 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
 
-use vectorcraft_doc::SymbolBoxes;
 use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobes, with_lobe_fallback, with_trim_inner_lobes};
 
 use super::apply::{Plan, needs_selected_repeat_placement, opaque, place_selected_repeat_sources, plan, plan_placed_sources, stroked};
@@ -231,13 +230,17 @@ impl FlattenReport {
     /// the counts, with a warning if an outline kept its inner lobes.
     pub fn to_json(&self, doc: &Document, h: Highlight) -> Value {
         let art = self.prepared.as_ref().unwrap_or(doc);
+        let symbols = art.symbol_boxes();
         let ids = self.objects(h);
         let live_paths = (self.prepared.is_some() && !ids.is_empty()).then(|| doc.index_paths(ids.iter().copied()));
         let rect = |r: Rect| json!({"x": r.x0, "y": r.y0, "width": r.width(), "height": r.height()});
-        let objects = ids.iter().filter_map(|id| {
-            let bounds = rect(art.node(*id)?.visual_bounds()?);
-            Some(if live_paths.as_ref().is_none_or(|paths| paths.contains_key(id)) {
-                json!({"id": id.0, "bounds": bounds})
+        // An object that holds other art too is measured without its symbol instances that draw nothing.
+        let mut drawn: Vec<_> = ids.iter().filter_map(|id| art.node_arc(*id).cloned()).collect();
+        art.empty_artless_objects(&mut drawn);
+        let objects = drawn.iter().filter_map(|n| {
+            let bounds = rect(n.visual_bounds_with(&symbols).or_else(|| art.node(n.id)?.visual_bounds_with(&symbols))?);
+            Some(if live_paths.as_ref().is_none_or(|paths| paths.contains_key(&n.id)) {
+                json!({"id": n.id.0, "bounds": bounds})
             } else {
                 json!({"bounds": bounds})
             })
@@ -335,21 +338,6 @@ fn report_with_plan(doc: &Document, make_plan: impl FnOnce() -> Result<Plan>) ->
     Ok(r)
 }
 
-/// Whether `n` holds art, hidden or not: whether it has bounds ([`Node::visual_bounds`]), with a
-/// symbol instance, which has bounds without any art, looked for in its symbol. `walked`: the
-/// symbols already looked in, which hold none when the walk comes to them again.
-fn holds_art<'a>(symbols: &SymbolBoxes<'a>, n: &'a Node, walked: &mut std::collections::HashSet<&'a str>) -> bool {
-    match &n.kind {
-        NodeKind::Layer { clip: false, .. } | NodeKind::Group { clip: false, .. } => {
-            n.editing_children().iter().any(|c| holds_art(symbols, c, walked))
-        }
-        NodeKind::SymbolInstance { symbol, .. } => {
-            walked.insert(symbol.as_str()) && symbols.symbol(symbol).is_some_and(|s| holds_art(symbols, &s.art, walked))
-        }
-        _ => n.visual_bounds().is_some(),
-    }
-}
-
 impl Session {
     /// What flattening would do with the options `p` asks for (as `flattener.preview`): the
     /// options and the report.
@@ -370,13 +358,15 @@ impl Session {
             let mut roots = document_roots(doc);
             let art = doc.without_template_layers();
             if matches!(art, Cow::Owned(_)) {
-                // A layer, group or symbol instance whose art is all in template layers has nothing
-                // left to flatten.
-                let draws = |symbols: &SymbolBoxes, id| {
-                    symbols.document().node(id).is_some_and(|n| holds_art(symbols, n, &mut std::collections::HashSet::new()))
-                };
+                // A layer, group, live object or symbol instance whose art is all in template layers
+                // has nothing left to flatten.
                 let (before, after) = (doc.symbol_boxes(), art.symbol_boxes());
-                roots.retain(|&id| art.is_visible(id) && (draws(&after, id) || !draws(&before, id)));
+                let (mut held, mut left) = (std::collections::HashMap::new(), std::collections::HashMap::new());
+                roots.retain(|&id| {
+                    art.is_visible(id)
+                        && (art.node(id).is_some_and(|n| after.holds_art(n, &mut left))
+                            || !doc.node(id).is_some_and(|n| before.holds_art(n, &mut held)))
+                });
             }
             (roots, art)
         };

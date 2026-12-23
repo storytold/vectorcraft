@@ -958,6 +958,75 @@ fn an_autocad_export_writes_a_dwg_or_a_dxf_with_its_options() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+#[test]
+fn autocad_open_applies_the_scale_mode_and_unit_mapping() {
+    let base = folder("autocad-open");
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    let input = dir.join("plan.dxf");
+    std::fs::write(
+        &input,
+        b"0\nSECTION\n2\nENTITIES\n0\nLINE\n8\nWalls\n10\n0\n20\n0\n11\n200\n21\n100\n0\nLINE\n8\nNotes\n10\n0\n20\n0\n11\n50\n21\n25\n0\nENDSEC\n0\nEOF\n",
+    )
+    .unwrap();
+    let f = format!("new File({})", quoted(&input));
+    let defaults = logged(
+        &mut s,
+        &base,
+        &format!(
+            "Folder.userData; var o = new OpenOptionsAutoCAD(); vc.log([o.typename, o.globalScaleOption, o.unitScaleRatio]); app.open({f}, undefined, o);"
+        ),
+    );
+    assert_eq!(defaults, json!([["OpenOptionsAutoCAD", "AutoCADGlobalScaleOption.FitArtboard", 1]]));
+    let board = s.doc().unwrap().doc.artboards[0].rect;
+    assert_eq!((board.width(), board.height()), (792.0, 612.0), "the default fits a landscape page");
+
+    let width = |s: &mut Session, mode: &str| {
+        logged(
+            s,
+            &base,
+            &format!(
+                "Folder.userData; var o = new OpenOptionsAutoCAD(); o.globalScaleOption = AutoCADGlobalScaleOption.{mode};\n\
+                 o.unit = AutoCADUnit.Points; o.unitScaleRatio = 2; o.globalScalePercent = 25; o.mergeLayers = true; app.open({f}, undefined, o);"
+            ),
+        );
+        let doc = &s.doc().unwrap().doc;
+        assert_eq!(doc.layers.len(), 1, "the drawing's two layers are merged");
+        doc.artboards[0].rect.width()
+    };
+    assert!((width(&mut s, "OriginalSize") - 100.0).abs() < 1e-6);
+    assert!((width(&mut s, "ScaleByValue") - 25.0).abs() < 1e-6);
+
+    // Fit ignores the ratio. Scale by Value checks the combined scale, so a raw
+    // ratio below the lower bound can still produce a supported drawing scale.
+    for options in [
+        "o.unitScaleRatio = 0;",
+        "o.globalScaleOption = AutoCADGlobalScaleOption.ScaleByValue; o.unitScaleRatio = 1e-7; o.globalScalePercent = 0.01;",
+    ] {
+        assert_eq!(
+            logged(&mut s, &base, &format!("Folder.userData; var o = new OpenOptionsAutoCAD(); {options} app.open({f}, undefined, o); vc.log(1);"),),
+            json!([1]),
+        );
+    }
+}
+
+#[test]
+fn autocad_open_rejects_wrong_input_and_unusable_scale() {
+    let base = folder("autocad-open-invalid");
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    let input = dir.join("drawing.svg");
+    std::fs::write(&input, b"<svg xmlns='http://www.w3.org/2000/svg' width='12' height='12'/>").unwrap();
+    assert!(s.documents().is_empty());
+    let f = format!("new File({})", quoted(&input));
+    let script = |options: &str| format!("Folder.userData; var o = new OpenOptionsAutoCAD(); {options} app.open({f}, undefined, o);");
+    let error = failure(&mut s, &base, &script(""));
+    assert!(error.contains("AutoCAD open options require a DXF or DWG file"), "{error}");
+    let error = failure(&mut s, &base, &script("o.globalScaleOption = AutoCADGlobalScaleOption.ScaleByValue; o.globalScalePercent = 0;"));
+    assert!(error.contains("positive range"), "{error}");
+    assert!(s.documents().is_empty(), "a rejected AutoCAD open adds no document");
+}
+
 /// `unitScaleRatio` is a percentage: 100 writes the drawing at the size an option left out gives,
 /// and 200 writes it twice as wide.
 #[test]

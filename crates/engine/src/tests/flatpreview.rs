@@ -242,3 +242,116 @@ fn a_report_on_the_document_leaves_out_instances_of_template_art() {
         assert_eq!(*counted, json!(u32::from(!template)), "template sublayer: {template}, nested: {nested}");
     }
 }
+
+/// The bounds of a transparent sublayer take in a symbol instance in it by the symbol's art, and leave
+/// out an instance whose symbol holds only a template sublayer.
+#[test]
+fn a_sublayer_is_measured_by_the_art_its_symbol_instances_draw() {
+    use std::sync::Arc;
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, LayerColor, Node, NodeKind, Symbol};
+
+    for (template, width) in [(true, 20.0), (false, 150.0)] {
+        let mut s = session();
+        s.edit("Art", |d, _| {
+            let mut square = |at: f64, size: f64| {
+                let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(at, at, at + size, at + size));
+                Arc::new(Node::path(d.alloc_id(), path, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)))
+            };
+            let (near, held) = (square(10.0, 20.0), square(0.0, 60.0));
+            let mut notes = Node::layer(d.alloc_id(), "Notes", LayerColor::Preset(1));
+            if let NodeKind::Layer { template: is_template, children, .. } = &mut notes.kind {
+                (*is_template, *children) = (template, vec![held]);
+            }
+            let mut art = Node::layer(d.alloc_id(), "Art", LayerColor::Preset(0));
+            art.children_mut().unwrap().push(Arc::new(notes));
+            d.symbols.push(Symbol { name: "Notes".into(), art: Arc::new(art), dynamic: false });
+            let xf = craft_geom::Affine::translate((100.0, 100.0));
+            let far = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Notes".into(), xf });
+            let mut sublayer = Node::layer(d.alloc_id(), "Sublayer", LayerColor::Preset(2));
+            sublayer.opacity = 0.5;
+            *sublayer.children_mut().unwrap() = vec![near, Arc::new(far)];
+            let layer = d.layers[0].id;
+            d.insert(Some(layer), 0, sublayer)?;
+            Ok(())
+        })
+        .unwrap();
+        let v = preview(&mut s, json!({"highlight": "transparentObjects"}));
+        let regions = v["regions"].as_array().unwrap();
+        assert_eq!(regions.len(), 1, "template sublayer: {template}");
+        assert_eq!(regions[0]["bounds"], json!({"x": 10.0, "y": 10.0, "width": width, "height": width}), "template sublayer: {template}");
+    }
+}
+
+/// A transparent blend, envelope, repeat or Intertwine object of symbol instances counts when the
+/// symbol has art outside its template sublayers. The boundary of a Repeater is not art it draws.
+#[test]
+fn a_report_on_the_document_leaves_out_live_objects_of_template_art() {
+    use std::sync::Arc;
+    use vectorcraft_doc::live::EnvelopeOptions;
+    use vectorcraft_doc::{
+        Appearance, BlendSpacing, BlendSpec, EnvelopeKind, LayerColor, Node, NodeKind, RepeatKind, RepeatSpec, Symbol, repeater::RepeaterGrid,
+    };
+
+    let square = |at: f64| craft_geom::shapes::rectangle(craft_geom::Rect::new(at, at, at + 60.0, at + 60.0));
+    for template in [true, false] {
+        for holder in ["blend", "envelope", "radial repeat", "repeater", "intertwine"] {
+            let mut s = session();
+            s.edit("Art", |d, _| {
+                let mut notes = Node::layer(d.alloc_id(), "Notes", LayerColor::Preset(1));
+                if let NodeKind::Layer { template: is_template, .. } = &mut notes.kind {
+                    *is_template = template;
+                }
+                let art = Node::path(d.alloc_id(), square(20.0), Appearance::default_art());
+                notes.children_mut().unwrap().push(Arc::new(art));
+                let mut art = Node::layer(d.alloc_id(), "Art", LayerColor::Preset(0));
+                art.children_mut().unwrap().push(Arc::new(notes));
+                d.symbols.push(Symbol { name: "Notes".into(), art: Arc::new(art), dynamic: false });
+                let mut children: Vec<_> = [0.0, 100.0]
+                    .map(|x| {
+                        let xf = craft_geom::Affine::translate((x, 0.0));
+                        Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Notes".into(), xf }))
+                    })
+                    .into();
+                let kind = match holder {
+                    "blend" => {
+                        let spec = BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() };
+                        NodeKind::Blend { children, spec: Box::new(spec) }
+                    }
+                    "envelope" => NodeKind::Envelope {
+                        content: children,
+                        kind: Box::new(EnvelopeKind::TopObject { path: square(20.0), corners: None }),
+                        fidelity: 50.0,
+                        editing: false,
+                        options: EnvelopeOptions::default(),
+                        frame: Box::default(),
+                    },
+                    "radial repeat" => NodeKind::Repeat(RepeatSpec {
+                        kind: RepeatKind::Radial {
+                            instances: 3,
+                            radius: 40.0,
+                            center: craft_geom::Point::new(100.0, 100.0),
+                            reverse_overlap: false,
+                            start_angle: 0.0,
+                            end_angle: 360.0,
+                        },
+                        source: children,
+                    }),
+                    "repeater" => {
+                        children.push(Arc::new(Node::path(d.alloc_id(), square(20.0), Appearance::default_art())));
+                        let grid = RepeaterGrid::for_source(craft_geom::Rect::new(0.0, 0.0, 60.0, 60.0));
+                        NodeKind::Repeat(RepeatSpec { kind: RepeatKind::Repeater(Box::new(grid)), source: children })
+                    }
+                    _ => NodeKind::Intertwine { children },
+                };
+                let shown = Node { opacity: 0.5, ..Node::new(d.alloc_id(), kind) };
+                let layer = d.layers[0].id;
+                d.insert(Some(layer), 0, shown)?;
+                Ok(())
+            })
+            .unwrap();
+            let counted = &preview(&mut s, json!({}))["counts"]["transparentObjects"];
+            assert_eq!(*counted, json!(u32::from(!template)), "template sublayer: {template}, {holder}");
+        }
+    }
+}

@@ -327,6 +327,11 @@ fn scissors_splits_at_segment() {
 }
 
 fn scissors_crossing() -> (vectorcraft_doc::Document, NodeId, Selection) {
+    scissors_crossing_at(150.0)
+}
+
+/// The rectangle of [`doc_with_rect`], selected, with a line above it that crosses its top edge at `x`.
+fn scissors_crossing_at(x: f64) -> (vectorcraft_doc::Document, NodeId, Selection) {
     let (mut d, rect) = doc_with_rect();
     let line = d.alloc_id();
     d.insert(
@@ -334,7 +339,7 @@ fn scissors_crossing() -> (vectorcraft_doc::Document, NodeId, Selection) {
         1,
         vectorcraft_doc::Node::path(
             line,
-            craft_geom::shapes::line(Point::new(145.0, 90.0), Point::new(165.0, 130.0)),
+            craft_geom::shapes::line(Point::new(x - 5.0, 90.0), Point::new(x + 15.0, 130.0)),
             vectorcraft_doc::Appearance::default_art(),
         ),
     )
@@ -602,13 +607,16 @@ fn scissors_cursor_and_press_use_current_snaps() {
     let actions = fresh.pointer(&c, &PointerEvent::new(PointerKind::Down, at.x, at.y));
     assert!(scissors_cut_at(&d, rect, &actions).distance(Point::new(200.0, 140.0)) < 1e-6);
 
-    let (crossing, _, selected) = scissors_crossing();
+    // The crossing is away from the middle of the edge, which takes the press too.
+    let (crossing, crossed, selected) = scissors_crossing_at(170.0);
     let before = cx(&crossing, &selected, &paint);
     let mut tool = AnchorTool::new("scissors");
-    tool.pointer(&before, &PointerEvent::new(PointerKind::Move, 152.0, 101.5));
+    tool.pointer(&before, &PointerEvent::new(PointerKind::Move, 172.0, 101.5));
+    let actions = AnchorTool::new("scissors").pointer(&before, &PointerEvent::new(PointerKind::Down, 172.0, 101.5));
+    assert!(scissors_cut_at(&crossing, crossed, &actions).distance(Point::new(170.0, 100.0)) < 1e-6, "CONTROL: {actions:?}");
     let after = ToolContext { revision: (0, 1), ..cx(&d, &selected, &paint) };
-    let actions = tool.pointer(&after, &PointerEvent::new(PointerKind::Down, 152.0, 101.5));
-    assert!(scissors_cut_at(&d, rect, &actions).distance(Point::new(152.0, 100.0)) < 1e-6, "{actions:?}");
+    let actions = tool.pointer(&after, &PointerEvent::new(PointerKind::Down, 172.0, 101.5));
+    assert!(scissors_cut_at(&d, rect, &actions).distance(Point::new(172.0, 100.0)) < 1e-6, "{actions:?}");
 }
 
 /// Ending the hover, release, Escape (including a dropped touch) and switching tools clear the

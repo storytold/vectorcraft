@@ -137,7 +137,8 @@ pub fn refresh(app: &mut VectorcraftApp) -> Result<Value, String> {
     let mut out = report.to_json(&st.doc, set.highlight);
     out["options"] = serde_json::to_value(&o).unwrap_or_default();
     let mut fit = st.doc.artboards.iter().map(|a| a.rect).reduce(|a, b| a.union(b)).unwrap_or(DRect::new(0.0, 0.0, 612.0, 792.0));
-    if let Some(b) = st.doc.art_bounds() {
+    // The picture draws no template layer.
+    if let Some(b) = st.doc.art_bounds_without_template_layers() {
         fit = fit.union(b);
     }
     let fit = fit.inflate(fit.width() * 0.03 + 4.0, fit.height() * 0.03 + 4.0);
@@ -555,6 +556,25 @@ mod tests {
         assert_eq!(template.len(), 2500);
         assert!(template.iter().all(|p| *p == egui::Color32::WHITE), "the template draws nothing");
         assert!(picture(false).iter().any(|p| *p != egui::Color32::WHITE), "an ordinary sublayer is drawn");
+    }
+
+    /// The preview fits the art it draws, not the template layers it leaves out.
+    #[test]
+    fn the_preview_is_fitted_without_template_layers() {
+        let fitted = |template| {
+            let mut app = VectorcraftApp::new(Session::new(), Default::default());
+            app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+            app.session
+                .edit("Art", |d, _| {
+                    *d = crate::testing::art_with_far_layers(template);
+                    Ok(())
+                })
+                .unwrap();
+            refresh(&mut app).unwrap();
+            app.flattener_preview.shot.as_ref().unwrap().fit
+        };
+        assert!(fitted(true).x1 < 110.0, "the art drawn is on the artboard");
+        assert!(fitted(false).x1 > 900.0, "ordinary layers are measured");
     }
 
     #[test]

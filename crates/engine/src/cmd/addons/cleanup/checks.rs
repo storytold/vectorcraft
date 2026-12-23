@@ -3,11 +3,13 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
-use craft_geom::{PathData, Point, Rect, SubPath};
+use craft_geom::{PathData, Point, Rect, Shape, SubPath};
 use craft_pathops::addons as po;
 use vectorcraft_color::BlendMode;
 use vectorcraft_doc::appearance::AppearanceItem;
+use vectorcraft_doc::live::is_live;
 use vectorcraft_doc::{Appearance, Document, Knockout, Node, NodeExtras, NodeId, NodeKind, Selection, SymbolBoxes};
 use vectorcraft_tools::addons::box3d::CustomShape;
 
@@ -128,9 +130,11 @@ impl Kind {
             Kind::ZeroOpacity => gone(removable && !place.in_compound && n.opacity <= 0.0),
             Kind::DuplicateObjects => gone(removable && duplicates_the_one_below(cx.d, n)),
             Kind::OffArtboard => gone(place.top && removable && off_artboards(cx, n)),
-            Kind::NeedlessGroups => needless_group(n),
-            Kind::NeedlessCompounds => needless_compound(n),
-            Kind::NeedlessClipGroups => needless_clip_group(cx, n),
+            // Without a clipping path, the first object it clips would become the clipping path, and
+            // a member on its own could clip or paint what the group around it did not.
+            Kind::NeedlessGroups if !place.clips => needless_group(n),
+            Kind::NeedlessCompounds => needless_compound(n).filter(|left| !place.clips || !left.is_empty()),
+            Kind::NeedlessClipGroups if !place.clips => needless_clip_group(cx, n),
             _ => None,
         }
     }
@@ -167,6 +171,8 @@ struct Place {
 struct Context<'a> {
     d: &'a Document,
     symbols: SymbolBoxes<'a>,
+    /// The symbols looked at so far, and whether [`holds_unmeasured_clip`] is true of each one's art.
+    unmeasured: RefCell<HashMap<String, bool>>,
 }
 
 /// The visible, unlocked objects in `scope` with where they sit, in paint order: groups, layers,
@@ -300,9 +306,87 @@ fn meets(a: Rect, b: Rect) -> bool {
 
 /// Does `n` lie wholly off every artboard (a document without artboards has none off them)?
 fn off_artboards(cx: &Context, n: &Node) -> bool {
-    let Some(b) = n.visual_bounds_with(&cx.symbols) else { return false };
     // As Delete Empty Artboards measures: a millionth of a point covers rounding at the edges.
-    !cx.d.artboards.is_empty() && !cx.d.artboards.iter().any(|a| meets(a.rect.inflate(1e-6, 1e-6), b))
+    let off = |b| !cx.d.artboards.iter().any(|a| meets(a.rect.inflate(1e-6, 1e-6), b));
+    !cx.d.artboards.is_empty()
+        && n.visual_bounds_with(&cx.symbols).is_some_and(off)
+        && drawn_box(cx, n).is_none_or(off)
+        && !holds_unmeasured_clip(cx, n)
+}
+
+/// A box around what `n` draws with its live effects, which can be away from its own box. The
+/// clip groups in its plain groups are measured by the regions they show: with the effects on their
+/// clipping paths, and by the glyphs of the type that clips.
+fn drawn_box(cx: &Context, n: &Node) -> Option<Rect> {
+    let children = match &n.kind {
+        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => children,
+        _ => return vectorcraft_render::drawn_bounds_with(&cx.symbols, n),
+    };
+    if n.clips() || has_look(n) {
+        let own = vectorcraft_render::drawn_bounds_with(&cx.symbols, n);
+        let clip = children.first().filter(|clip| n.clips() && moves_clip(clip));
+        let region = clip.and_then(|clip| vectorcraft_render::effects::clip_outline(clip));
+        let region = region.filter(|(path, _)| !path.elements().is_empty()).map(|(path, _)| path.bounding_box());
+        let paint = clip.and_then(|clip| vectorcraft_render::drawn_bounds_with(&cx.symbols, clip));
+        return craft_geom::union_opt(craft_geom::union_opt(own, region), paint);
+    }
+    shown_members(n, children).fold(None, |acc, c| craft_geom::union_opt(acc, drawn_box(cx, c)))
+}
+
+/// The `children` of `n` that draw: the visible ones after a Shaper group's source art.
+fn shown_members<'a>(n: &Node, children: &'a [Arc<Node>]) -> impl Iterator<Item = &'a Arc<Node>> {
+    children.iter().skip(usize::from(n.extras().shaper.is_some())).filter(|c| c.visible)
+}
+
+/// Does `n` have paint or effects of its own?
+fn has_look(n: &Node) -> bool {
+    !n.appearance.effects.is_empty() || !n.appearance.items.is_empty()
+}
+
+/// The boxes of the shapes `clip` clips to as a clipping path, before its live effects, when they can
+/// stand outside its own box ([`leaves_box`]).
+fn stray_boxes(clip: &Node) -> Vec<Rect> {
+    if !leaves_box(clip) {
+        return vec![];
+    }
+    let shapes = clip.clip_shapes(Some(&|text| vectorcraft_render::effects::outline_clip_glyphs(text, None)));
+    shapes.iter().filter(|(path, _)| !path.elements().is_empty()).map(|(path, _)| path.bounding_box()).collect()
+}
+
+/// Does `n` hold a clip group whose region [`drawn_box`] cannot place? That is one in a symbol, in a
+/// live object (a blend, envelope, repeat or intertwine) or in a group with paint or effects, whose
+/// clipping path has effects, type or a blend in it. A symbol that holds an instance of itself
+/// counts as one.
+fn holds_unmeasured_clip(cx: &Context, n: &Node) -> bool {
+    fn holds(cx: &Context, n: &Node, moved: bool) -> bool {
+        if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
+            if let Some(&known) = cx.unmeasured.borrow().get(symbol) {
+                return known;
+            }
+            cx.unmeasured.borrow_mut().insert(symbol.clone(), true);
+            let held = cx.symbols.symbol(symbol).is_some_and(|s| holds(cx, &s.art, true));
+            cx.unmeasured.borrow_mut().insert(symbol.clone(), held);
+            return held;
+        }
+        let Some(children) = n.children() else { return false };
+        let moved = moved || is_live(n) || has_look(n);
+        if n.clips() {
+            return moved && children.first().is_some_and(|clip| moves_clip(clip));
+        }
+        shown_members(n, children).any(|c| holds(cx, c, moved))
+    }
+    holds(cx, n, false)
+}
+
+/// Can the region `clip` clips to lie outside its own box?
+fn moves_clip(clip: &Node) -> bool {
+    vectorcraft_render::effects::clip_has_effects(clip) || leaves_box(clip)
+}
+
+/// Does `n` hold type, whose glyphs can stand outside its path or frame, or a blend, whose steps can
+/// follow a spine away from its keys?
+fn leaves_box(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Text(_) | NodeKind::Blend { .. }) || n.children().is_some_and(|c| c.iter().any(|c| leaves_box(c)))
 }
 
 /// A plain group of one member or none: its member, or nothing.
@@ -311,7 +395,8 @@ fn needless_group(n: &Node) -> Option<Vec<Node>> {
     (children.len() <= 1 && is_plain(n)).then(|| children.iter().map(|c| (**c).clone()).collect())
 }
 
-/// A compound path of one path or none: that path, painted as the compound was, or nothing.
+/// A compound path of one path or none: that path, shown and painted as the compound was, or
+/// nothing.
 fn needless_compound(n: &Node) -> Option<Vec<Node>> {
     let NodeKind::Compound { children, rule } = &n.kind else { return None };
     let mut path = match children.as_slice() {
@@ -321,6 +406,7 @@ fn needless_compound(n: &Node) -> Option<Vec<Node>> {
     };
     let NodeKind::Path { rule: r, .. } = &mut path.kind else { return None };
     *r = *rule;
+    path.visible = n.visible;
     path.appearance = n.appearance.clone();
     path.opacity = n.opacity;
     path.blend = n.blend;
@@ -343,22 +429,22 @@ fn needless_clip_group(cx: &Context, n: &Node) -> Option<Vec<Node>> {
     }
     // Deletion needs the evaluated clipping bounds. An empty evaluated region hides all art;
     // an evaluated rectangle's bounding box alone cannot prove that unwrapping preserves it.
-    use craft_geom::Shape;
     let evaluated = vectorcraft_render::effects::reshaped_clip_outline(clip);
     let clip_box = match &evaluated {
         Some(Some((bp, _))) => bp.bounding_box(),
         Some(None) => return Some(vec![]),
-        None => clip.geometric_bounds()?,
+        None if !clip.has_clip_shapes() => return Some(vec![]),
+        None => clip.clip_box(Some(&cx.symbols))?,
     };
-    let art_box = art.iter().filter_map(|a| a.visual_bounds_with(&cx.symbols)).reduce(|a, b| a.union(b));
-    match art_box {
-        None => Some(vec![]),
-        Some(b) if !meets(clip_box, b) => Some(vec![]),
-        Some(b) if evaluated.is_none() && is_rectangle(clip) && inside(b, clip_box.inflate(1e-6, 1e-6)) => {
-            Some(art.iter().map(|a| (**a).clone()).collect())
-        }
-        _ => None,
+    // Each object's own box, and that of what its live effects draw.
+    let boxes: Vec<Rect> = art.iter().flat_map(|a| [a.visual_bounds_with(&cx.symbols), drawn_box(cx, a)]).flatten().collect();
+    let clear = |region: Rect| !boxes.iter().any(|b| meets(region, *b));
+    let away = clear(clip_box) && (evaluated.is_some() || stray_boxes(clip).into_iter().all(clear));
+    let whole = !away && evaluated.is_none() && is_rectangle(clip) && boxes.iter().all(|b| inside(*b, clip_box.inflate(1e-6, 1e-6)));
+    if !(away || whole) || art.iter().any(|a| holds_unmeasured_clip(cx, a)) {
+        return None;
     }
+    Some(if whole { art.iter().map(|a| (**a).clone()).collect() } else { vec![] })
 }
 
 /// Is `n` a path drawing a square-to-the-page rectangle: four corners on its bounds, no curves?
@@ -376,7 +462,7 @@ fn restructure(d: &mut Document, scope: &mut Scope, kind: Kind) -> Result<Outcom
     for _ in 0..MAX_PASSES {
         let found: Vec<(NodeId, Vec<Node>)> = {
             let d: &Document = d;
-            let cx = Context { d, symbols: d.symbol_boxes() };
+            let cx = Context { d, symbols: d.symbol_boxes(), unmeasured: RefCell::default() };
             let all: Vec<(NodeId, Vec<Node>)> =
                 objects(d, scope).into_iter().filter_map(|(n, pl)| Some((n.id, kind.replacement(&cx, n, pl)?))).collect();
             let keep: HashSet<NodeId> = outermost(d, all.iter().map(|(id, _)| *id).collect()).into_iter().collect();
