@@ -3565,6 +3565,28 @@ fn page_item_sliced_is_refused_on_protected_objects() {
     }
 }
 
+/// Point changes that wait to be written are written before `PageItem.sliced` checks the object, so
+/// a path whose points the script just moved onto a locked artboard is refused.
+#[test]
+fn page_item_sliced_is_refused_on_a_path_just_moved_onto_a_locked_artboard() {
+    let (mut s, _, _) = doc();
+    let c = rect(&mut s, 500.0, 20.0, 30.0, 40.0);
+    s.execute("select.none", &json!({})).unwrap();
+    s.edit("Lock Artboard", |d, _| {
+        d.artboards[0].locked = true;
+        Ok(())
+    })
+    .unwrap();
+    let out = log(
+        &mut s,
+        "var p = app.activeDocument.pathItems[0], q = p.pathPoints; p.sliced = true; p.sliced = false;\
+         for (var i = 0; i < q.length; i++) q[i].anchor = [q[i].anchor[0] - 400, q[i].anchor[1]];\
+         try { p.sliced = true; vc.log('sliced'); } catch (e) { vc.log(e.message); } vc.log(p.sliced);",
+    );
+    assert_eq!(out, [json!(format!("Cannot edit PathItem {}: it is on a locked artboard", c.0)), json!(false)]);
+    assert!(!s.active().unwrap().doc.is_slice(c));
+}
+
 #[test]
 fn layer_move_and_z_order_keep_ids() {
     let (mut s, _, _) = doc();
