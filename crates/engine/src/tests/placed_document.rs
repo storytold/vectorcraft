@@ -2198,10 +2198,13 @@ fn placed_eps_files_included_300_deep_open() {
     let dir = Folder::new("placed-eps-300-deep");
     let path = dir.file("deep.eps");
     write(&path, vectorcraft_testkit::ai::nested_included_eps(300).as_bytes());
-    let mut s = session();
-    open(&mut s, &path);
-    let mut placed = 0;
-    s.doc().unwrap().doc.visit_placed(|_, _| placed += 1);
+    let placed = vectorcraft_testkit::with_stack(2 << 20, || {
+        let mut s = session();
+        open(&mut s, &path);
+        let mut placed = 0;
+        s.doc().unwrap().doc.visit_placed(|_, _| placed += 1);
+        placed
+    });
     assert_eq!(placed, 1);
 }
 
