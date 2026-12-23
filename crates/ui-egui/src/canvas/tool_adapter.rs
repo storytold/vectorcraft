@@ -11,6 +11,7 @@ use craft::ui::canvas::{
     Autoscroll, CanvasTool, Momentary, MomentaryCommands, MomentaryShift, ToolAction, ToolClaims, ToolContext, ToolHost, ToolHostResponse, ToolKey,
     ToolPass, ToolPointer, pan,
 };
+use craft::ui::primitives::PaintSlot;
 use craft_geom::Point;
 use serde_json::json;
 use vectorcraft_engine::ViewInfo;
@@ -424,6 +425,8 @@ impl CanvasTool for SessionTool<'_> {
         }
         // A tool option being typed in the Properties panel applies to the stroke this press begins.
         crate::panels::properties::commit_tool_draft(&mut app);
+        // A length being typed in the Path Length panel goes to the paths it was typed for.
+        crate::panels::path_length::commit_draft(&mut app);
         let mut ev = pointer_event(PointerKind::Down, pointer, cx);
         // Brush Options' Key Color pick samples the click whatever is held: Cmd or Ctrl lends no selection tool.
         let key_pick = crate::dialogs::brush_art_options::key_color_pick_active(&app);
@@ -691,6 +694,10 @@ impl CanvasTool for SessionTool<'_> {
                 let mut app = self.app();
                 if crate::dialogs::rearrange_artboards::refresh_placement(&mut app) {
                     crate::dialogs::rearrange_artboards::cancel_placement(&mut app);
+                    return true;
+                }
+                // And ends Compare Fonts.
+                if super::font_comparison::cancel(&mut app) {
                     return true;
                 }
                 drop(app);
@@ -1228,7 +1235,7 @@ pub(super) fn session_overlays(app: &mut VectorcraftApp, view_info: ViewInfo) ->
 
 /// The session's overlays, then the text threads and Live Paint gaps under them, shown over the picture, and the
 /// loaded place cursor's file over them.
-pub(super) fn show_overlays(app: &mut VectorcraftApp, ui: &mut Ui, space: &super::CanvasSpace, view_info: ViewInfo) {
+pub(super) fn show_overlays(app: &mut VectorcraftApp, ui: &mut Ui, space: &super::CanvasSpace, view_info: ViewInfo, text_inversion: PaintSlot) {
     let revolve = crate::dialogs::three_d::gizmo_shown(app);
     let list = session_overlays(app, view_info);
     if app.session.tool_overlays_pending() {
@@ -1250,7 +1257,7 @@ pub(super) fn show_overlays(app: &mut VectorcraftApp, ui: &mut Ui, space: &super
         }
     }
     super::value_box::announce(app, ui.ctx(), &craft::ui::runtime::env::Env::of(ui).units(), &list);
-    super::overlays::show(app, ui, space, &list, &extra);
+    super::overlays::show(app, ui, space, &list, &extra, text_inversion);
     // The loaded place cursor shows its current file and the files left beside the pointer, while the canvas has the
     // pointer and no view tool is held. A press that began on the canvas keeps `hover_doc` while it is dragged off it,
     // so the pointer must also be over the canvas.

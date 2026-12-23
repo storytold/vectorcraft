@@ -134,9 +134,7 @@ fn edit(s: &mut Session, params: &Value) -> Result<Value> {
     if proposal == original {
         return Ok(source_list(id, &original));
     }
-    if let RepeatKind::Repeater(grid) = &proposal.kind {
-        validate_template_sources(&proposal, grid, doc, EDIT)?;
-    }
+    validate_template_sources(&proposal, doc, EDIT)?;
     let staged = replacing(doc, id, &proposal);
     validate_containing(doc, &staged, &[id], EDIT)?;
     if !layouts_valid(&staged, &[id]) {
