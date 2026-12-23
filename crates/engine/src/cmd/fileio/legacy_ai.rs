@@ -291,29 +291,38 @@ fn expand_around_templates(
 /// runs of expanded art around the templates, so each template can keep its place and original
 /// clipping regions. A template whose place is gone (the art around it becomes an image or copies)
 /// goes into the innermost remaining layer or group, next to the expanded art. It goes above that
-/// art when no other art is above the template in `held`, and below it otherwise. It retains the
-/// visibility and locking of its missing containers and the clipping regions of containers that no longer clip it.
+/// art when no other art is above the template in `held`, and below it otherwise; the stroke of an
+/// expanded clipping path stays above both. It retains the visibility and locking of its missing
+/// containers, stays undrawn when one of them has no opacity, and keeps the clipping regions of
+/// containers that no longer clip it.
 fn put_back_templates(d: &mut Document, held: &Document, templates: &[NodeId]) {
     let mut places = HashSet::new();
     let mut released = HashSet::new();
     let mut releases = vec![];
     for &id in templates {
         let Some(up) = held.ancestry(id) else { continue };
-        for (i, &member) in up.iter().enumerate() {
-            if d.ancestry(member).is_some_and(|a| a == up[..=i]) {
-                places.insert(member);
-            }
-        }
-        let Some((_, around)) = up.split_last() else { continue };
         let mut outer_released = false;
-        for (i, &container) in around.iter().enumerate() {
-            if d.ancestry(container).is_some_and(|a| a == around[..=i])
-                && d.node(container).is_some_and(|n| n.clips() && n.children().is_some_and(|ch| !ch.is_empty()))
-                && (outer_released || clip_changed(d, held, container))
+        for (i, &member) in up.iter().enumerate() {
+            let Some(now) = d.ancestry(member) else { continue };
+            let Some(clips) = new_clips(d, held, &up[..=i], &now) else { continue };
+            places.insert(member);
+            for clip in clips {
+                places.insert(clip.group);
+                if clip.changed {
+                    outer_released = true;
+                    released.insert(clip.container);
+                    if released.insert(clip.group) {
+                        releases.push((d.ancestry(clip.group).map_or(0, |a| a.len()), clip.group));
+                    }
+                }
+            }
+            if member != id
+                && d.node(member).is_some_and(|n| n.clips() && n.children().is_some_and(|ch| !ch.is_empty()))
+                && (outer_released || clip_changed(d, held, member))
             {
                 outer_released = true;
-                if released.insert(container) {
-                    releases.push((i, container));
+                if released.insert(member) {
+                    releases.push((now.len(), member));
                 }
             }
         }
@@ -322,12 +331,12 @@ fn put_back_templates(d: &mut Document, held: &Document, templates: &[NodeId]) {
     for (_, container) in releases {
         separate_changed_clip(d, container, &places);
     }
-    let mut put: Vec<NodeId> = vec![];
+    let mut put: HashSet<NodeId> = HashSet::new();
     for &id in templates {
         let (Some(up), Some(template)) = (held.ancestry(id), held.node(id)) else { continue };
         let Some((_, around)) = up.split_last() else { continue };
         let mut art = template.clone();
-        if d.ancestry(id).as_ref() == Some(&up) {
+        if places.contains(&id) && d.node(id).is_some() {
             for container in around.iter().rev().filter(|id| released.contains(*id)) {
                 art = original_template_clip(d, held, *container, art);
             }
@@ -339,7 +348,7 @@ fn put_back_templates(d: &mut Document, held: &Document, templates: &[NodeId]) {
         // The emptied layer is in a copy or a new group.
         let _ = d.remove(id);
         let left = |i: &usize| {
-            d.ancestry(around[*i]).is_some_and(|a| a == around[..=*i])
+            places.contains(&around[*i])
                 && d.node(around[*i]).is_some_and(|n| matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }))
         };
         let Some(at) = (0..around.len()).rev().find(left) else { continue };
@@ -355,7 +364,14 @@ fn put_back_templates(d: &mut Document, held: &Document, templates: &[NodeId]) {
             let members = held.node(*container).and_then(Node::children).into_iter().flatten();
             members.skip_while(|c| c.id != *inside).skip(1).all(|c| c.is_template() || c.is_guide())
         });
-        let mut index = match (rest, on_top) {
+        // Expanding a clipping path that paints a stroke leaves the clipped art in one clipping group
+        // below that stroke.
+        let clipped = || {
+            let mut groups = children.iter().enumerate().filter(|(_, c)| c.clips() && !put.contains(&c.id));
+            let was_clipping = !clips && held.node(around[at]).is_some_and(Node::clips);
+            groups.next().filter(|_| was_clipping && groups.next().is_none()).map(|(i, _)| i)
+        };
+        let mut index = match (rest.or_else(clipped), on_top) {
             (Some(i), on_top) => i + usize::from(on_top),
             (None, true) => Node::guide_run_start(children),
             (None, false) => usize::from(clips),
@@ -366,16 +382,61 @@ fn put_back_templates(d: &mut Document, held: &Document, templates: &[NodeId]) {
         for (i, container) in around.iter().enumerate().rev() {
             let Some(n) = held.node(*container) else { continue };
             if i > at {
-                art.visible &= n.visible && n.opacity > 0.0;
+                art.visible &= n.visible;
                 art.locked |= n.locked;
+                // Hidden art can be written (`hiddenObjects`), art without opacity never is.
+                if n.opacity.is_nan() || n.opacity <= 0.0 {
+                    art.opacity = 0.0;
+                }
             }
             if i > at || (i == at && !clips) || released.contains(container) {
                 art = original_template_clip(d, held, *container, art);
             }
         }
-        put.push(art.id);
+        put.insert(art.id);
         let _ = d.insert(Some(around[at]), index, art);
     }
+}
+
+/// A clipping group that expanding a clipping path with a stroke or a background makes in the
+/// container of that path, for the art the path clips.
+struct NewClip {
+    group: NodeId,
+    container: NodeId,
+    /// Whether it clips to another region than its container does before the expansion.
+    changed: bool,
+}
+
+/// The new clipping groups among the containers `now` of a node of `d` that is in the containers
+/// `up` in `held`. Both lists end with the node. `None` when its containers changed in another way.
+fn new_clips(d: &Document, held: &Document, up: &[NodeId], now: &[NodeId]) -> Option<Vec<NewClip>> {
+    let mut was = up.iter().peekable();
+    let mut container = None;
+    let mut found = vec![];
+    for id in now {
+        if was.peek() == Some(&id) {
+            container = was.next();
+            continue;
+        }
+        let parent = *container?;
+        let clip = held.node(parent).filter(|n| n.clips())?.children()?.first()?;
+        let group = d.node(*id)?;
+        let plain = matches!(group.kind, NodeKind::Group { clip: true, .. })
+            && group.visible
+            && group.has_default_transparency()
+            && group.appearance.items.is_empty()
+            && group.appearance.effects.is_empty();
+        // Copies of a clip group have a clipping group each.
+        let only = d.node(parent)?.children()?.iter().filter(|c| c.clips()).count() == 1;
+        if !plain || !only {
+            return None;
+        }
+        // Compared as paths, as the new group holds its region.
+        let before = vectorcraft_render::effects::clip_region_path(clip).and_then(|c| vectorcraft_render::effects::clip_outline(&c));
+        let after = group.children()?.first().and_then(|c| vectorcraft_render::effects::clip_outline(c));
+        found.push(NewClip { group: *id, container: parent, changed: before.is_none() || before != after });
+    }
+    was.next().is_none().then_some(found)
 }
 
 /// Wraps a template in the original clipping region of `container`, if it clips.

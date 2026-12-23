@@ -1391,6 +1391,74 @@ fn a_legacy_file_keeps_template_sublayers_under_the_art_above_them() {
     }
 }
 
+/// A template sublayer stays between the art around it, under the stroke of a clipping path whose
+/// own effect expands, also when an effect of the layer moves the clip.
+#[test]
+fn a_legacy_file_keeps_template_sublayers_under_the_stroke_of_an_expanded_clip() {
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Effect, Node};
+
+    for look in LOOKS {
+        let (mut doc, layer, blue) = dressed_layer(look, Sublayer::Template);
+        let stroke = Paint::solid(Color::rgb(0.0, 0.0, 0.0));
+        let mut clip =
+            Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 70.0, 80.0)), Appearance::basic(Paint::None, stroke.clone(), 2.0));
+        clip.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 5}), visible: true });
+        let red = Node::path(
+            doc.alloc_id(),
+            shapes::rectangle(Rect::new(50.0, 30.0, 75.0, 55.0)),
+            Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0),
+        );
+        let red_id = red.id;
+        let art = doc.node_mut(layer).unwrap();
+        if let Some(effect) = art.appearance.effects.first_mut() {
+            effect.params = json!({"moveH": 5});
+        }
+        let green = art.children().unwrap()[0].id;
+        art.children_mut().unwrap().insert(0, std::sync::Arc::new(clip));
+        art.children_mut().unwrap().push(std::sync::Arc::new(red));
+        art.set_clips(true);
+        super::legacy_ai::expand_appearances(&mut doc);
+
+        let (mut order, mut strokes) = (vec![], vec![]);
+        doc.walk(|n| {
+            if n.appearance.stroke().is_some_and(|s| s.paint == stroke) {
+                strokes.push(order.len());
+            }
+            order.push(n.id);
+        });
+        let [stroke_at] = strokes.as_slice() else { panic!("{look}: one stroke: {strokes:?}") };
+        let at = |id| order.iter().position(|n| *n == id).unwrap();
+        assert!(at(green) < at(blue) && at(blue) < at(red_id) && at(red_id) < *stroke_at, "{look}: the template keeps its place");
+        assert!(doc.is_visible(blue), "{look}");
+        let template_clips = clips(&doc, blue);
+        assert_eq!(template_clips.len(), 1, "{look}");
+        assert_bounds(template_clips[0], Rect::new(5.0, 0.0, 75.0, 80.0));
+    }
+}
+
+/// A template sublayer of a group without opacity stays out of the file when an effect of the layer
+/// around the group makes an image of it, also with hidden objects written as visible.
+#[test]
+fn a_legacy_file_leaves_out_template_sublayers_of_a_group_without_opacity() {
+    use vectorcraft_doc::{Effect, Node};
+
+    for opacity in [0.0, 1.0] {
+        let (mut doc, layer, _) = dressed_layer("fill", Sublayer::Template);
+        let mut group = Node::group(doc.alloc_id(), vec![]);
+        group.opacity = opacity;
+        let art = doc.node_mut(layer).unwrap();
+        art.appearance = Default::default();
+        art.appearance.effects.push(Effect { id: "stylize.feather".into(), params: json!({"radius": 2}), visible: true });
+        let children = art.children_mut().unwrap();
+        *group.children_mut().unwrap() = vec![children.pop().unwrap()];
+        children.push(std::sync::Arc::new(group));
+        let file = super::encode::encode(&doc, "ai", &json!({"aiVersion": "7", "hiddenObjects": "visible"})).unwrap();
+        assert_eq!(file_paths(&file).0.iter().any(is_blue), opacity > 0.0, "opacity {opacity}");
+    }
+}
+
 /// Full Document in Export for Screens writes the same legacy `.ai` art as Export does for the art's
 /// bounds.
 #[test]
