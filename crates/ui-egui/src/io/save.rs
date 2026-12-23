@@ -1389,7 +1389,11 @@ pub(crate) fn export_path(
         && source.doc.artboards.get(i).is_some()
         && let Some(board) = fileio::artboard_file_names(&source.doc, &[i]).into_iter().next()
     {
-        name = format!("{}-{board}.{ext}", fileio::file_stem(&name));
+        let stem = format!("{}-{board}", fileio::file_stem(&name));
+        // The embedded web host truncates whole file names. Leave room for the extension.
+        let suffix = format!(".{ext}");
+        let stem: String = stem.chars().take(HOST_FILE_NAME_LIMIT.saturating_sub(suffix.chars().count())).collect();
+        name = format!("{stem}{suffix}");
     }
     ask_path(app, Owner::Document, path, name, folder, file_types(ext), ext.to_string(), move |g| id == "svg" && g.id == "svgz", then)
 }

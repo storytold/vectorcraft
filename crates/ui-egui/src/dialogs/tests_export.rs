@@ -423,6 +423,37 @@ fn export_as_single_artboard_suggests_the_artboard_name() {
     assert_eq!(names(&written), ["/out/Logo-Hero---Wide.png"]);
 }
 
+/// The embedded web host must receive a complete extension, even for a long artboard name.
+#[test]
+fn export_as_single_artboard_keeps_the_extension_on_long_web_names() {
+    for board in ["A".repeat(300), "界".repeat(300)] {
+        let written = Written::default();
+        let w = written.clone();
+        let services = Services {
+            host_bridge: true,
+            download: Some(Box::new(move |name, bytes| {
+                w.borrow_mut().push((name.to_string(), bytes.to_vec()));
+                Ok(())
+            })),
+            ..Default::default()
+        };
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services));
+        app.run("file.new", json!({"width": 60, "height": 40})).unwrap();
+        app.run("shape.ellipse", json!({"x": 5, "y": 4, "width": 30, "height": 20})).unwrap();
+        app.run("artboard.setProps", json!({"index": 0, "name": board})).unwrap();
+        app.run("file.exportAs", json!({"format": "png", "useArtboards": true, "range": "1"})).unwrap();
+        confirm(&mut app);
+        assert_eq!(kind(&app).as_deref(), Some("pngOptions"));
+        confirm(&mut app);
+        let written = written.borrow();
+        let [(name, bytes)] = written.as_slice() else { panic!("one PNG download") };
+        assert!(name.starts_with("Untitled-1-"), "{name}");
+        assert_eq!(crate::io::host_file_name(name).as_deref(), Some(name.as_str()), "the host must not truncate the download name");
+        assert!(name.ends_with(".png"), "{name}");
+        assert_eq!(rgba(bytes).dimensions(), (60, 40));
+    }
+}
+
 /// All on a one-artboard document uses the same suggestion, but the name remains editable.
 #[test]
 fn export_as_single_artboard_respects_an_edited_file_name() {
