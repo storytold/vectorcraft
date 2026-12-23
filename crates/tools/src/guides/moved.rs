@@ -46,6 +46,9 @@ pub(crate) struct MovedArt {
     /// the move: Lock Guides deselects those, so they stay behind, while one inside a selected group
     /// still moves with it. None when it holds none.
     without_locked: Option<Box<MovedArt>>,
+    /// The guide objects selected themselves. Lock Guides deselects them, and unlocking the guides does
+    /// not select them again.
+    own_guides: Vec<NodeId>,
 }
 
 impl MovedArt {
@@ -72,16 +75,18 @@ impl MovedArt {
         let unlocked: HashSet<NodeId> = selected.difference(&guides).copied().collect();
         art.without_guides = (!guides.is_empty()).then(|| Box::new(gather(&selected, false).0));
         art.without_locked = (unlocked.len() < selected.len()).then(|| Box::new(gather(&unlocked, true).0));
+        art.own_guides = selected.intersection(&guides).copied().collect();
         art
     }
 
     /// This art as `cx` moves and shows it: without its guide objects while the guides are hidden, and
-    /// without the ones selected themselves while the guides are locked.
+    /// without the ones selected themselves while the guides are locked or once those are deselected.
     pub(crate) fn shown(&self, cx: &ToolContext) -> &Self {
+        let deselected = || self.own_guides.iter().any(|id| !cx.selection.objects.contains(id));
         let left_out = match (cx.guides_visible, cx.guides) {
             (false, _) => &self.without_guides,
-            (true, false) => &self.without_locked,
-            (true, true) => &None,
+            (true, guides) if !guides || deselected() => &self.without_locked,
+            (true, _) => &None,
         };
         left_out.as_deref().unwrap_or(self)
     }

@@ -1676,7 +1676,7 @@ fn a_guide_hidden_during_a_move_from_inside_stops_landing() {
 }
 
 /// Snap Moved Objects by Nearest Point: Lock Guides during the drag deselects a guide object, which
-/// stays behind, so its anchor stops landing, until the guides are unlocked again. A guide object in a
+/// stays behind, so its anchor stops landing, also once the guides are unlocked again. A guide object in a
 /// selected group still moves with the group, so its anchor still lands.
 #[test]
 fn a_guide_locked_during_a_move_from_inside_stops_landing() {
@@ -1714,8 +1714,9 @@ fn a_guide_locked_during_a_move_from_inside_stops_landing() {
             let (m, label) = dragged_with(&mut t, &locked, press, by, mods);
             assert!(moved_by(m, if grouped { want } else { by }), "{m:?}: guides locked during the drag, {name}");
             assert_eq!(label.as_deref(), grouped.then_some("anchor"), "{name}");
-            let (m, _) = dragged_with(&mut t, &on, press, by, mods);
-            assert!(moved_by(m, want), "{m:?}: guides unlocked again, {name}");
+            let unlocked = ToolContext { selection: &after_lock, ..on };
+            let (m, _) = dragged_with(&mut t, &unlocked, press, by, mods);
+            assert!(moved_by(m, if grouped { want } else { by }), "{m:?}: guides unlocked again, {name}");
         }
     }
 }
