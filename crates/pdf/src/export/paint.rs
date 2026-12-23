@@ -66,18 +66,22 @@ impl Exporter<'_> {
         c
     }
 
-    /// The Separation colour space of spot swatch `name` (its CMYK equivalent is the alternate
-    /// space; a Lab spot colour also gets a Lab one, [`crate::lab_spot`], unless the Spot Colors
-    /// options use CMYK values); `None` when `name` isn't a spot colour.
+    /// The Separation color space of spot swatch `name`. Its alternate is the RGB color of an ink
+    /// with an RGB alternate ([`ColorOut::rgb_alternate`](crate::output::ColorOut::rgb_alternate)),
+    /// else its CMYK equivalent (a Lab spot color also gets a Lab one, [`crate::lab_spot`], unless
+    /// the Spot Colors options use CMYK values); `None` when `name` isn't a spot color.
     fn separation(&mut self, name: &str) -> Option<SeparationSpace> {
         let (ink, full) = self.spot_ink(name)?;
-        let alt = krilla::color::RegularColor::Cmyk(cmyk::Color::new_f32(full[0], full[1], full[2], full[3]));
+        let alt = match self.rgb_spots.iter().find(|(n, _)| *n == ink) {
+            Some(&(_, [r, g, b])) => krilla::color::RegularColor::Rgb(rgb::Color::new(r, g, b)),
+            None => krilla::color::RegularColor::Cmyk(cmyk::Color::new_f32(full[0], full[1], full[2], full[3])),
+        };
         Some(SeparationSpace::new(SeparationColorant::Custom(ink), alt))
     }
 
     /// The ink name of spot swatch `name` ([`Self::colorant_name`]) and its CMYK equivalent at
-    /// 100% (a Lab spot color is noted for [`crate::lab_spot`]); `None` when `name` isn't a spot
-    /// color.
+    /// 100% (a Lab spot color is noted for [`crate::lab_spot`], and one with an RGB alternate for
+    /// [`crate::rgb_spot`]); `None` when `name` isn't a spot color.
     pub(super) fn spot_ink(&mut self, name: &str) -> Option<(String, [f32; 4])> {
         let doc = self.doc;
         let sw = doc.swatch(name).filter(|s| s.spot)?;
@@ -87,6 +91,17 @@ impl Exporter<'_> {
             && !self.lab_spots.iter().any(|(n, _)| *n == ink)
         {
             self.lab_spots.push((ink.clone(), vectorcraft_color::cms::Lab::new(l, a, b)));
+        }
+        // An ink named as a process plate prints on it, and process art uses that name too.
+        let process = vectorcraft_color::cms::PROCESS_PLATES.contains(&ink.as_str());
+        if !process
+            && !self.rgb_spots.iter().any(|(n, _)| *n == ink)
+            && let Some(alternate) = self.out.rgb_alternate(&color, self.intent, doc.color_mode == vectorcraft_doc::ColorMode::Cmyk)
+        {
+            self.rgb_spots.push((ink.clone(), alternate.map(q)));
+            if let Some(note) = self.out.srgb_note.clone() {
+                self.warn(note);
+            }
         }
         Some((ink, self.out.cmyk(&color, self.intent)))
     }
@@ -493,11 +508,13 @@ impl Exporter<'_> {
         // Pattern art is a picture of its own: it takes no part in a knockout group around the object.
         let knockout = std::mem::take(&mut self.knockout);
         let mounted_origin = std::mem::replace(&mut self.mounted_origin, craft_geom::Vec2::ZERO);
+        let tagging = std::mem::take(&mut self.tagging);
         self.pattern_depth += 1;
         for t in &tiles {
             self.node(&mut cs, t, cell, true);
         }
         self.pattern_depth -= 1;
+        self.tagging = tagging;
         self.mounted_origin = mounted_origin;
         self.knockout = knockout;
         if clip.is_some() {
