@@ -1,0 +1,1 @@
+The 3D and Materials panel deletes a graphic added to it: Delete Graphic below the thumbnails and in a thumbnail's context menu asks first, then deletes the graphic's symbol in one undo step. Art added afterwards without a name does not take the name of a deleted graphic that a 3D object still holds.

@@ -948,6 +948,76 @@ fn art_can_be_added_as_a_graphic_before_any_3d_effect() {
     assert!(painted_text(&mut app, show).contains("Add as Single Graphic"));
 }
 
+fn symbols(app: &VectorcraftApp) -> Vec<String> {
+    app.session.active().unwrap().doc.symbols.iter().map(|symbol| symbol.name.clone()).collect()
+}
+
+/// Answers Yes to the open delete question.
+fn answer_yes(panel: &mut crate::tests::panel_harness::Panel) {
+    let ctx = panel.ctx().clone();
+    {
+        let mut app = panel.app();
+        let host = app.dialogs().expect("a window");
+        let id = host.with(|h| h.open_dialogs()).last().expect("a delete question").id;
+        host.with(|h| {
+            h.set_json_field(&ctx, id, "choice", json!(craft::ui::dialog::PromptChoice::Proceed)).unwrap();
+            h.confirm_by_id(&ctx, id)
+        });
+        crate::dialogs::host::pump(&mut app, &ctx);
+    }
+    panel.frame();
+}
+
+#[test]
+fn delete_graphic_deletes_the_selected_graphic_in_one_undo_step() {
+    let mut app = app();
+    for name in ["Logo", "Badge"] {
+        app.run("threeD.addGraphic", json!({"name": name})).unwrap();
+    }
+    let mut panel = crate::tests::panel_harness::Panel::new(app, show);
+    panel.room(egui::vec2(400.0, 2400.0));
+    panel.frame();
+    assert!(!panel.enabled("Delete Graphic"), "no graphic is selected");
+    panel.click("Logo");
+    let history = undo_len(&panel.app());
+    panel.click("Delete Graphic");
+    assert_eq!(symbols(&panel.app()), ["Logo", "Badge"], "it asks first");
+    answer_yes(&mut panel);
+    assert_eq!(symbols(&panel.app()), ["Badge"]);
+    assert_eq!(undo_len(&panel.app()), history + 1);
+    assert!(!panel.enabled("Delete Graphic"), "the selected graphic is gone");
+    panel.app().run("edit.undo", json!({})).unwrap();
+    assert_eq!(symbols(&panel.app()), ["Logo", "Badge"]);
+    // Another document's graphic of the same name is not selected.
+    panel.click("Badge");
+    assert!(panel.enabled("Delete Graphic"));
+    panel.app().run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    panel.app().run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    panel.app().run("threeD.addGraphic", json!({"name": "Badge"})).unwrap();
+    panel.frame();
+    assert!(!panel.enabled("Delete Graphic"));
+}
+
+#[test]
+fn a_right_click_deletes_a_graphic_without_mapping_it() {
+    let (mut app, _) = materials_app();
+    app.run("threeD.mapGraphic", json!({"symbol": "Graphic"})).unwrap();
+    let mapped = graphics(&app);
+    let mut panel = crate::tests::panel_harness::Panel::new(app, show);
+    panel.room(egui::vec2(400.0, 2400.0));
+    panel.frame();
+    let history = undo_len(&panel.app());
+    panel.secondary_click("Graphic");
+    panel.click_menu_item("Delete Graphic");
+    answer_yes(&mut panel);
+    assert_eq!(symbols(&panel.app()), Vec::<String>::new());
+    assert_eq!(undo_len(&panel.app()), history + 1);
+    assert_eq!(graphics(&panel.app()), mapped, "the object keeps its place for the graphic");
+    assert!(panel.enabled("Remove Graphic"));
+    panel.app().run("edit.undo", json!({})).unwrap();
+    assert_eq!(symbols(&panel.app()), ["Graphic"]);
+}
+
 #[test]
 fn three_d_graphics_accepts_artwork_only_from_its_document() {
     use crate::panel_drag::PanelDrag;

@@ -9902,8 +9902,10 @@ checked as that effect's. It is one undo step. Any other `threeDType` value, or 
 
 ## 3D graphics
 
-`threeD.addGraphic {name?, ids?|id?}` keeps the selected art as a new document symbol (default name `Graphic`, made
-unique) and leaves the art as it is: the 3D and Materials panel's Add as Single Graphic. It returns `{name}`. Several
+`threeD.addGraphic {name?, ids?|id?}` keeps the selected art as a new document symbol and leaves the art as it is: the
+3D and Materials panel's Add as Single Graphic. A given `name` is made unique among the symbols. Without one the name is
+`Graphic`, or the first `Graphic N` that no symbol has and no 3D object still names after its symbol was deleted.
+It returns `{name}`; `symbol.delete` with that name deletes the graphic, as the panel's Delete Graphic does. Several
 objects are taken as `symbol.new` takes them, in stacking order and each once. An id that names no object, a
 `name` that is not a string or is empty, or any other key, is refused.
 

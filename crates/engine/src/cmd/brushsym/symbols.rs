@@ -179,19 +179,39 @@ fn art_symbols(n: &Node, out: &mut Vec<String>) {
     });
 }
 
-/// Select All Unused (#4918): the symbols nothing places. Instances in the art (opacity masks
-/// included), graph designs, pattern tiles and the tiles that pattern editing's Cancel puts back,
-/// and the art of the document's brushes count, and so do the instances in the art of every symbol
-/// a counted instance places. A symbol placed only inside an unused symbol is unused too.
-pub(super) fn symbol_unused(s: &mut Session, _: &Value) -> Result<Value> {
-    let d = &s.doc()?.doc;
-    let mut todo = vec![];
+/// The symbols that instances and 3D graphics outside the symbols' own art name: in the art (opacity
+/// masks included), graph designs, pattern tiles and the tiles that pattern editing's Cancel puts
+/// back, the art of the document's brushes, and graphic styles.
+fn placed_symbols(d: &Document) -> Vec<String> {
+    let mut out = vec![];
     let lib = brush::library(d);
     let patterns = d.patterns.iter().chain(d.pattern_edit.iter().filter_map(|pe| pe.original.as_ref()));
     let trees = d.layers.iter().map(|l| &**l).chain(d.graph_designs.iter().map(|g| &*g.art));
-    trees.chain(patterns.flat_map(|p| p.art.iter().map(|n| &**n))).chain(lib.iter().flat_map(|b| b.art())).for_each(|n| art_symbols(n, &mut todo));
+    trees.chain(patterns.flat_map(|p| p.art.iter().map(|n| &**n))).chain(lib.iter().flat_map(|b| b.art())).for_each(|n| art_symbols(n, &mut out));
     // A graphic in a graphic style draws its symbol's art wherever the style is applied.
-    todo.extend(d.graphic_styles.iter().flat_map(|g| vectorcraft_render::effects::appearance_graphic_symbols(&g.appearance)));
+    out.extend(d.graphic_styles.iter().flat_map(|g| vectorcraft_render::effects::appearance_graphic_symbols(&g.appearance)));
+    out
+}
+
+/// `base`, or the first "`base` N" (N from 2), that no symbol has and nothing in the document names.
+/// A 3D object keeps the name of a graphic whose symbol was deleted, so a new symbol of that name
+/// would be drawn on it.
+pub(crate) fn unreferenced_symbol_name(d: &Document, base: &str) -> String {
+    let mut named = placed_symbols(d);
+    for symbol in &d.symbols {
+        art_symbols(&symbol.art, &mut named);
+        named.push(symbol.name.clone());
+    }
+    let taken: std::collections::HashSet<String> = named.into_iter().collect();
+    std::iter::once(base.to_string()).chain((2..).map(|i| format!("{base} {i}"))).find(|name| !taken.contains(name)).unwrap_or_default()
+}
+
+/// Select All Unused (#4918): the symbols nothing places. The instances [`placed_symbols`] finds
+/// count, and so do the instances in the art of every symbol a counted instance places. A symbol
+/// placed only inside an unused symbol is unused too.
+pub(super) fn symbol_unused(s: &mut Session, _: &Value) -> Result<Value> {
+    let d = &s.doc()?.doc;
+    let mut todo = placed_symbols(d);
     let mut used = std::collections::BTreeSet::new();
     while let Some(name) = todo.pop() {
         if !used.contains(&name) {
