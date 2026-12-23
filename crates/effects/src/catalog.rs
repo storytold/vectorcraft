@@ -58,6 +58,17 @@ pub fn raster_px_range(id: &str, key: &str) -> Option<std::ops::RangeInclusive<f
     documented_range(id, key, "px")
 }
 
+/// The range an effect with a texture surface draws parameter `key` within: `scaling`, a percentage of the texture's
+/// size, or `relief`, its depth. An effect takes a number outside it and draws the nearer end. `None` for other
+/// parameters, and for the `relief` of an effect without a texture (Note Paper, Patchwork).
+pub fn texture_surface_range(id: &str, key: &str) -> Option<std::ops::RangeInclusive<f64>> {
+    if !matches!(key, "scaling" | "relief") {
+        return None;
+    }
+    let textured = catalog_index().get(id)?.defaults.get("texture").is_some_and(serde_json::Value::is_string);
+    textured.then(|| any_documented_range(id, key)).flatten()
+}
+
 /// The range parameter `key` of effect `id` is documented with, after any number of unit words
 /// (`key: lo..hi`, `key: unit lo..hi`, `key: screen angle deg lo..hi`) or as the first word of its
 /// description in parentheses (`key: unit (lo..hi, default)`), and before the rest of that
