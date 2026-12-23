@@ -1539,7 +1539,8 @@ fn a_grabbed_point_where_ruler_guides_cross_wins_over_a_touch() {
         let (m, label) = circle_moved(&d, id, press, by, mods, |_| {});
         assert!(about(m, touch), "{m:?}: on one guide");
         assert_eq!(label.as_deref(), Some("tangent"));
-        d.add_ruler_guide(&vectorcraft_doc::Guide::new(false, guides.1));
+        // Locked on its own, it is not what a press on it grabs.
+        d.add_ruler_guide(&vectorcraft_doc::Guide { locked: true, ..vectorcraft_doc::Guide::new(false, guides.1) });
         let (m, label) = circle_moved(&d, id, press, by, mods, |_| {});
         assert!(moved_by(m, crossed), "{m:?}: where two cross");
         assert_ne!(label.as_deref(), Some("tangent"));
@@ -1676,8 +1677,9 @@ fn a_guide_hidden_during_a_move_from_inside_stops_landing() {
 }
 
 /// Snap Moved Objects by Nearest Point: Lock Guides during the drag deselects a guide object, which
-/// stays behind, so its anchor stops landing, also once the guides are unlocked again. A guide object in a
-/// selected group still moves with the group, so its anchor still lands.
+/// stays behind, so its anchor stops landing, until the guides are unlocked again. A guide object in a
+/// selected group still moves with the group, so its anchor still lands. An Alt copy lands by its anchor
+/// too, also while the copies are the selection.
 #[test]
 fn a_guide_locked_during_a_move_from_inside_stops_landing() {
     let (square, id) = doc_with_rect();
@@ -1714,9 +1716,31 @@ fn a_guide_locked_during_a_move_from_inside_stops_landing() {
             let (m, label) = dragged_with(&mut t, &locked, press, by, mods);
             assert!(moved_by(m, if grouped { want } else { by }), "{m:?}: guides locked during the drag, {name}");
             assert_eq!(label.as_deref(), grouped.then_some("anchor"), "{name}");
-            let unlocked = ToolContext { selection: &after_lock, ..on };
-            let (m, _) = dragged_with(&mut t, &unlocked, press, by, mods);
-            assert!(moved_by(m, if grouped { want } else { by }), "{m:?}: guides unlocked again, {name}");
+            let (m, _) = dragged_with(&mut t, &on, press, by, mods);
+            assert!(moved_by(m, want), "{m:?}: guides unlocked again, {name}");
+            // A copy's preview selects the copies, which have ids of their own.
+            let mut copied = d.clone();
+            let mut copies = Selection::default();
+            for of in [id, held] {
+                let mut copy = d.node(of).unwrap().clone();
+                copy.id = copied.alloc_id();
+                copies.add(copy.id);
+                copied.insert(Some(l), 0, copy).unwrap();
+            }
+            let previewed = cx(&copied, &copies, &p);
+            let (m, _) = dragged_with(&mut t, &previewed, press, by, Mods { alt: true, ..mods });
+            assert!(moved_by(m, want), "{m:?}: a copy, {name}");
+            // A command deletes, locks or hides just the guide, which leaves the drag.
+            for change in ["deleted", "locked", "hidden"].into_iter().filter(|_| !grouped) {
+                let mut changed = d.clone();
+                match change {
+                    "deleted" => drop(changed.remove(held).unwrap()),
+                    "locked" => changed.node_mut(held).unwrap().locked = true,
+                    _ => changed.node_mut(held).unwrap().visible = false,
+                }
+                let (m, _) = dragged_with(&mut t, &cx(&changed, &after_lock, &p), press, by, mods);
+                assert!(moved_by(m, by), "{m:?}: the guide {change} during the drag, {name}");
+            }
         }
     }
 }

@@ -1521,6 +1521,37 @@ fn snap_moved_nearest_lands_a_dragged_squares_corner_on_a_path() {
     assert!(older.snap_moved_nearest, "preferences saved without it");
 }
 
+/// Snap Moved Objects by Nearest Point: a guide object dragged with a square lands by its anchor. While
+/// Lock Guides is on during the drag it stays where it was and does not land, and once the guides are
+/// unlocked it moves and lands again.
+#[test]
+fn a_guide_unlocked_during_a_drag_moves_and_lands_again() {
+    use vectorcraft_tools::PointerKind::{Down, Drag, Up};
+    let mut s = new_doc();
+    s.execute("path.create", &json!({"anchors": [{"x": 371, "y": 259}, {"x": 600, "y": 259}], "closed": false})).unwrap();
+    let m = square(&mut s, 100.0, 100.0);
+    s.execute("path.create", &json!({"anchors": [{"x": 130, "y": 130}, {"x": 142, "y": 140}], "closed": false})).unwrap();
+    s.execute("view.guides.make", &json!({})).unwrap();
+    let guide = s.doc().unwrap().selection.objects[0];
+    s.execute("select.set", &json!({"ids": [m.0, guide.0]})).unwrap();
+    let v = ViewInfo::default();
+    s.select_tool("selection", v).unwrap();
+    // The guide's end (130, 130) is dragged to 1 pt left of and above the start of the level path.
+    gesture(&mut s, v, &[(Down, 115.0, 135.0), (Drag, 200.0, 250.0), (Drag, 355.0, 263.0)]);
+    let near = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).abs() < 1e-6 && (a.1 - b.1).abs() < 1e-6;
+    let at = |s: &Session| (top_left(s, m), top_left(s, guide));
+    let (landed, moved) = at(&s);
+    assert!(near(landed, (341.0, 229.0)) && near(moved, (371.0, 259.0)), "{landed:?}, {moved:?}");
+    s.execute("view.guides.lock", &json!({"locked": true})).unwrap();
+    gesture(&mut s, v, &[(Drag, 355.0, 263.0)]);
+    let (dragged, left) = at(&s);
+    assert!(near(dragged, (340.0, 228.0)) && near(left, (130.0, 130.0)), "locked: {dragged:?}, {left:?}");
+    s.execute("view.guides.lock", &json!({"locked": false})).unwrap();
+    gesture(&mut s, v, &[(Drag, 355.0, 263.0), (Up, 355.0, 263.0)]);
+    let (landed, moved) = at(&s);
+    assert!(near(landed, (341.0, 229.0)) && near(moved, (371.0, 259.0)), "unlocked: {landed:?}, {moved:?}");
+}
+
 /// Smart Guides › Snap Moved Objects Tangent to Paths (on by default): a circle dragged beside another
 /// one lands where they touch; with the option, Snap to Tangent or View › Smart Guides off, it lands
 /// where it is dragged. Preferences saved without the option get it on. A value that is not a boolean

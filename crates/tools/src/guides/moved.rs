@@ -11,11 +11,11 @@ use super::{Arc, HashSet, Line, Node, NodeId, NodeKind, Overlay, ParamCurve, Par
 use crate::drawn::shown_selection;
 
 /// How much work one pass over pairs of moved art and targets does at most, in comparisons of a point
-/// with a point or with a segment's bounds. A pointer move makes at most nine passes: points with
-/// points, outlines with outlines, points with segments and segments with points, for landing anywhere
-/// ([`Targets::snap_moved_art`]) and then along the axis that lining up leaves free
-/// ([`Targets::snap_moved_art_along`]), where outlines that meet along the axis take one more. One in
-/// line on both axes makes a pass of outlines with outlines where it lined up
+/// with a point or with a segment's bounds. A pointer move makes at most eleven passes: points with
+/// points, outlines with outlines and what follows the ends of their arcs, points with segments and
+/// segments with points, for landing anywhere ([`Targets::snap_moved_art`]) and then along the axis that
+/// lining up leaves free ([`Targets::snap_moved_art_along`]), where outlines that meet along the axis
+/// take one more. One in line on both axes makes the two passes of outlines where it lined up
 /// ([`Targets::moved_art_touching`]) instead of those along an axis.
 pub(super) const WORK: usize = 200_000;
 
@@ -46,8 +46,7 @@ pub(crate) struct MovedArt {
     /// the move: Lock Guides deselects those, so they stay behind, while one inside a selected group
     /// still moves with it. None when it holds none.
     without_locked: Option<Box<MovedArt>>,
-    /// The guide objects selected themselves. Lock Guides deselects them, and unlocking the guides does
-    /// not select them again.
+    /// The guide objects selected themselves.
     own_guides: Vec<NodeId>,
 }
 
@@ -80,12 +79,14 @@ impl MovedArt {
     }
 
     /// This art as `cx` moves and shows it: without its guide objects while the guides are hidden, and
-    /// without the ones selected themselves while the guides are locked or once those are deselected.
+    /// without the ones selected themselves while the guides are locked. Each preview of the move starts
+    /// from the selection the drag began with, so once the guides are unlocked those move again. One that
+    /// a command deleted, hid or locked during the move stays behind, and then none of them counts.
     pub(crate) fn shown(&self, cx: &ToolContext) -> &Self {
-        let deselected = || self.own_guides.iter().any(|id| !cx.selection.objects.contains(id));
+        let moves = |id: NodeId| cx.doc.ancestry(id).is_some_and(|a| a.iter().all(|i| cx.doc.node(*i).is_some_and(|n| n.visible && !n.locked)));
         let left_out = match (cx.guides_visible, cx.guides) {
             (false, _) => &self.without_guides,
-            (true, guides) if !guides || deselected() => &self.without_locked,
+            (true, guides) if !guides || !self.own_guides.iter().all(|id| moves(*id)) => &self.without_locked,
             (true, _) => &None,
         };
         left_out.as_deref().unwrap_or(self)
@@ -472,7 +473,7 @@ mod tests {
     use super::*;
 
     /// The most passes one pointer move makes ([`WORK`]).
-    const PASSES: usize = 9;
+    const PASSES: usize = 11;
 
     const BOTH: Landing = Landing { nearest: true, tangent: true };
 

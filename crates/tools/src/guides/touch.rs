@@ -13,7 +13,7 @@ use craft_geom::kurbo::{ParamCurveDeriv, ParamCurveExtrema};
 
 use super::moved::{Search, WORK};
 use super::targets::{straight, within};
-use super::{Line, Overlay, ParamCurve, PathSeg, Point, Rect, Targets, Vec2};
+use super::{Line, Overlay, ParamCurve, ParamCurveNearest, PathSeg, Point, Rect, Targets, Vec2};
 
 /// What comparing the bounds of a moved part with a target costs of a pass, what cutting a target
 /// segment into parts does, and what measuring a [`Track`] does ([`Search::spend`]).
@@ -41,8 +41,12 @@ const SIDE: f64 = 1e-3;
 /// two handles of an anchor may be for the path to run smoothly there, as rounded coordinates leave them.
 const APART: f64 = 1e-3;
 
-/// The least angle between two tangents (radians) of a move that touches in two places. Less apart, as on
-/// either side of an anchor where a path is bent a little, they are one place.
+/// Within how much of each other (radians) two directions are one, so that a line along one that crosses
+/// a path along the other is as good as on it: 0.001 pt off after 100 pt.
+const ROUNDING: f64 = 1e-5;
+
+/// The least angle between the tangents (radians) at two touches beside each other. Less apart, as on
+/// either side of an anchor where a path is bent a little, they are one place ([`one_place`]).
 const NOTCH: f64 = 0.05;
 
 /// The guide along a tangent reaches this many times the Snapping Tolerance to each side.
@@ -153,15 +157,52 @@ impl Part {
         c.eval(t.unwrap_or(nearest_end))
     }
 
+    /// Its two ends, each with the direction it leaves that end in.
+    fn ends(&self) -> [(Point, Vec2); 2] {
+        match self.shape {
+            Shape::Edge(l) => [(l.p0, l.p1 - l.p0), (l.p1, l.p0 - l.p1)],
+            Shape::Arc(c, [t0, t1], [a, b]) => [(c.eval(t0), a), (c.eval(t1), -b)],
+        }
+    }
+
+    /// The unit direction it leaves the end nearest `p` in, where that end is within `off` of `p` and the
+    /// direction parallel to the unit direction `u`, one way or the other. None when they are not.
+    fn away(&self, p: Point, off: f64, u: Vec2) -> Option<Vec2> {
+        let ends = self.ends();
+        let (end, away) = if ends[1].0.distance(p) < ends[0].0.distance(p) { ends[1] } else { ends[0] };
+        unit(away).filter(|v| end.distance(p) <= off && v.cross(u).abs() < APART)
+    }
+
     /// Does it leave `p`, one of its ends, along the unit direction `u` (`true`) or against it? None when
     /// `p` is not an end of it, or when it runs in another direction there.
     fn leaves(&self, p: Point, u: Vec2) -> Option<bool> {
-        let ends = match self.shape {
-            Shape::Edge(l) => [(l.p0, l.p1 - l.p0), (l.p1, l.p0 - l.p1)],
-            Shape::Arc(c, [t0, t1], [a, b]) => [(c.eval(t0), a), (c.eval(t1), -b)],
-        };
-        let away = ends.into_iter().filter(|(end, _)| end.distance(p) <= SAME).find_map(|(_, v)| unit(v).filter(|v| v.cross(u).abs() < APART));
-        away.map(|v| v.dot(u) > 0.0)
+        self.away(p, SAME, u).map(|v| v.dot(u) > 0.0)
+    }
+
+    /// Do this part and `other` meet at an anchor where the path is bent, by less than [`NOTCH`]? Not
+    /// where it runs smoothly there, nor where both leave the anchor the same way, as the sides of a
+    /// narrow wedge do.
+    fn bends_into(&self, other: &Self) -> bool {
+        let ends = other.ends();
+        self.ends().into_iter().any(|(p, v)| {
+            ends.iter().filter(|(q, _)| q.distance(p) <= SAME).any(|(_, w)| match (unit(v), unit(*w)) {
+                (Some(v), Some(w)) => v.dot(w) < 0.0 && (APART..NOTCH).contains(&v.cross(w).abs()),
+                _ => false,
+            })
+        })
+    }
+
+    /// Does the path go on past the end `p` of this arc across a straight line there along the unit
+    /// direction `u`, one this arc stops short of? So it does where the arc runs into a straight side that
+    /// is not quite along `u`. Not where one of `parts` goes on from there turned as far as `u` or past
+    /// it, as then the line has both on one side, nor where the path ends or has a sharp corner.
+    fn crosses_beyond(&self, parts: &[Self], p: Point, u: Vec2) -> bool {
+        let Some(here) = self.away(p, SAME, u) else { return false };
+        // How far each direction is from `u`, as running one way or back is the same.
+        let off = |v: Vec2| v.cross(u) * v.dot(u).signum();
+        // The piece of a curve between an anchor and the extreme right beside it may lie between them.
+        let next = parts.iter().filter_map(|part| part.away(p, SIDE, u)).filter(|v| v.dot(u).signum() != here.dot(u).signum());
+        next.map(|v| off(v) * off(here).signum()).reduce(f64::min).is_some_and(|short| short > ROUNDING)
     }
 }
 
@@ -219,10 +260,23 @@ enum Pairing {
     Straight(f64),
 }
 
+/// The end of an arc that a straight segment touches though the arc does not turn as far as the segment
+/// runs ([`Track::past_an_end`]).
+struct End {
+    /// Whether the arc is the moved one.
+    moves: bool,
+    arc: Part,
+    /// The end, where the arc was gathered.
+    at: Point,
+    /// The unit direction of the segment.
+    along: Vec2,
+}
+
 impl Track {
     /// The tracks of `moved`, carried by `by`, and `target`. None for two straight segments, or when
-    /// they run in no direction both have. A straight segment also touches the end of an arc that runs
-    /// nearly along it ([`APART`]), as its direction may lie between those of two arcs that meet there.
+    /// they run in no direction both have. A straight segment also has one with an arc that stops short of
+    /// its direction by less than [`APART`], as that may lie between those of two arcs that meet there. It
+    /// touches there unless the path [`crosses_beyond`].
     fn of(moved: Part, target: Part, by: Vec2) -> impl Iterator<Item = Self> {
         use std::f64::consts::PI;
         let straight = |p: &Part| matches!(p.shape, Shape::Edge(_));
@@ -242,6 +296,22 @@ impl Track {
             };
             Some(Self { moved, target, by, kind })
         })
+    }
+
+    /// The end of the arc that touches the straight segment, when the arc stops short of the direction the
+    /// segment runs in.
+    fn past_an_end(&self) -> Option<End> {
+        let Pairing::Straight(angle) = self.kind else { return None };
+        let moves = matches!(self.moved.shape, Shape::Arc(..));
+        let arc = if moves { self.moved } else { self.target };
+        let short = angle < arc.turn.0 - 1e-9 || angle > arc.turn.1 + 1e-9;
+        short.then(|| End { moves, arc, at: arc.at(angle), along: Vec2::from_angle(angle) })
+    }
+
+    /// The length of the shortest way of a track with a straight segment, whose ways lie along a line.
+    fn least(&self) -> f64 {
+        let ways = Line::new(self.at(0.0).way.to_point(), self.at(1.0).way.to_point());
+        ways.nearest(Point::ZERO, ZERO).distance_sq.sqrt()
     }
 
     /// The touch at `s` of the track, from 0 to 1.
@@ -308,7 +378,7 @@ impl Track {
         for _ in 0..12 {
             let (a, b) = (self.at(s), other.at(r));
             let turn = a.along.cross(b.along);
-            if turn.abs() < NOTCH {
+            if turn.abs() < APART {
                 return None;
             }
             let gap = b.way - a.way;
@@ -325,6 +395,14 @@ impl Track {
         let (a, b) = (self.at(s), other.at(r));
         ((b.way - a.way).hypot() <= ZERO).then_some([a, b])
     }
+}
+
+/// Are two touches of one move one place, as on either side of an anchor where a path is bent a little?
+/// They lie beside each other along a tangent, at most `near` apart, and the tangents are less than
+/// [`NOTCH`] apart. The two sides of a narrow wedge or gap are across from each other instead.
+fn one_place([a, b]: &[Touch; 2], near: f64) -> bool {
+    let between = b.at - a.at;
+    a.along.cross(b.along).abs() < NOTCH && between.hypot() <= near && between.cross(a.along).abs() <= between.dot(a.along).abs()
 }
 
 /// Where the segments from `a` to `b` and from `c` to `d` cross, as how far along each it is.
@@ -380,9 +458,45 @@ fn tracks(art: &Outline, near: &[(Rect, PathSeg)], by: Vec2, reach: f64, search:
     out
 }
 
+/// The parts of `art` that end within `off` of `p`, among others near it. None when the work left for
+/// looking runs out.
+fn moved_parts_at<'a>(art: &'a Outline, p: Point, off: f64, search: &mut Search) -> Option<&'a [Part]> {
+    let parts = within(&art.parts, |part| part.bounds.center().x, p.x, art.reach + off);
+    search.spend(COMPARE * parts.len()).then_some(parts)
+}
+
+/// The parts of the targets `near` that pass within `off` of `p`. None when the work left for looking
+/// runs out.
+fn target_parts_at(near: &[(Rect, PathSeg)], p: Point, off: f64, search: &mut Search) -> Option<Vec<Part>> {
+    let mut parts = vec![];
+    if !search.spend(COMPARE * near.len()) {
+        return None;
+    }
+    for (_, seg) in near.iter().filter(|(b, _)| b.inflate(off, off).contains(p)) {
+        if !search.spend(CUT) {
+            return None;
+        }
+        Part::cut(seg, &mut parts);
+    }
+    Some(parts)
+}
+
+/// Does the path of the arc of `end`, one of `art` or of a target of `near`, go on across the straight
+/// segment that touches it there ([`Part::crosses_beyond`])? True too when the work left for looking runs
+/// out.
+fn crosses_beyond(art: &Outline, near: &[(Rect, PathSeg)], end: &End, search: &mut Search) -> bool {
+    let crosses = |parts: &[Part]| end.arc.crosses_beyond(parts, end.at, end.along);
+    if end.moves {
+        moved_parts_at(art, end.at, SIDE, search).is_none_or(crosses)
+    } else {
+        target_parts_at(near, end.at, SIDE, search).is_none_or(|parts| crosses(&parts))
+    }
+}
+
 /// The shortest move of at most `reach` that follows two of `tracks` at once, each given with its
-/// parameters of the shortest way ([`Track::shortest`]).
-fn two_touches(tracks: &[(Track, Vec<f64>)], reach: f64) -> Option<[Touch; 2]> {
+/// parameters of the shortest way ([`Track::shortest`]), and touches in two places that are not one
+/// ([`one_place`], with `near`) nor on either side of a slight bend ([`Part::bends_into`]).
+fn two_touches(tracks: &[(Track, Vec<f64>)], reach: f64, near: f64) -> Option<[Touch; 2]> {
     // Where each track is in reach: a stretch of it in reach has its shortest way there or at an end.
     let ends = |shortest: &[f64]| shortest.iter().copied().chain([0.0, 1.0]).collect::<Vec<_>>();
     let mut starts: Vec<(f64, usize, f64)> = vec![];
@@ -412,10 +526,14 @@ fn two_touches(tracks: &[(Track, Vec<f64>)], reach: f64) -> Option<[Touch; 2]> {
     let mut best = None;
     for (i, (track, points)) in sampled.iter().enumerate() {
         for (other, others) in &sampled[i + 1..] {
+            if track.target.bends_into(&other.target) || track.moved.bends_into(&other.moved) {
+                continue;
+            }
             for (p, q) in points.windows(2).flat_map(|p| others.windows(2).map(move |q| (p, q))) {
                 let Some((s, r)) = crossing([p[0].1, p[1].1], [q[0].1, q[1].1]) else { continue };
                 let (s, r) = (p[0].0 + (p[1].0 - p[0].0) * s, q[0].0 + (q[1].0 - q[0].0) * r);
-                if let Some(both) = track.meet(other, s.clamp(0.0, 1.0), r.clamp(0.0, 1.0)).filter(|b| b[0].way.hypot() <= reach) {
+                let both = track.meet(other, s.clamp(0.0, 1.0), r.clamp(0.0, 1.0));
+                if let Some(both) = both.filter(|b| b[0].way.hypot() <= reach && !one_place(b, near)) {
                     best = shorter(best, both[0].way.hypot(), both);
                 }
             }
@@ -446,21 +564,8 @@ fn straightens(parts: &[Part], p: Point, u: Vec2) -> bool {
 /// left for looking runs out.
 fn goes_on_straight(art: &Outline, near: &[(Rect, PathSeg)], by: Vec2, touch: &Touch, search: &mut Search) -> bool {
     let from = touch.at - touch.way - by;
-    let moved = within(&art.parts, |p| p.bounds.center().x, from.x, art.reach + SAME);
-    if !search.spend(COMPARE * (near.len() + moved.len())) {
-        return true;
-    }
-    if straightens(moved, from, touch.along) {
-        return true;
-    }
-    let mut parts = vec![];
-    for (_, seg) in near.iter().filter(|(b, _)| b.inflate(SAME, SAME).contains(touch.at)) {
-        if !search.spend(CUT) {
-            return true;
-        }
-        Part::cut(seg, &mut parts);
-    }
-    straightens(&parts, touch.at, touch.along)
+    moved_parts_at(art, from, SAME, search).is_none_or(|parts| straightens(parts, from, touch.along))
+        || target_parts_at(near, touch.at, SAME, search).is_none_or(|parts| straightens(&parts, touch.at, touch.along))
 }
 
 impl Targets {
@@ -479,7 +584,15 @@ impl Targets {
         search: &mut Search,
     ) -> Option<(Vec2, Vec<Overlay>)> {
         let guide = GUIDE * search.tolerance();
-        let measured = tracks(art, near, d, reach, search.pass(WORK)).into_iter().map(|track| {
+        let (mut found, at_ends): (Vec<Track>, Vec<Track>) =
+            tracks(art, near, d, reach, search.pass(WORK)).into_iter().partition(|track| track.past_an_end().is_none());
+        // Nearest first, for when the work of the pass runs out.
+        let mut at_ends: Vec<(f64, Track)> = at_ends.into_iter().map(|track| (track.least(), track)).filter(|(way, _)| *way <= reach).collect();
+        at_ends.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let left = search.pass(WORK);
+        let touching = at_ends.into_iter().filter(|(_, track)| track.past_an_end().is_some_and(|end| !crosses_beyond(art, near, &end, left)));
+        found.extend(touching.map(|(_, track)| track));
+        let measured = found.into_iter().map(|track| {
             let touches = match line {
                 // Along the straight segment itself, the art touches it throughout or not at all.
                 Some(u) if matches!(track.kind, Pairing::Straight(angle) if Vec2::from_angle(angle).cross(u).abs() < APART) => vec![],
@@ -489,7 +602,7 @@ impl Targets {
             (track, touches)
         });
         let measured: Vec<(Track, Vec<f64>)> = measured.collect();
-        let touches = if let Some(both) = line.is_none().then(|| two_touches(&measured, reach)).flatten() {
+        let touches = if let Some(both) = line.is_none().then(|| two_touches(&measured, reach, search.tolerance())).flatten() {
             both.to_vec()
         } else {
             let touches = measured.iter().flat_map(|(track, at)| at.iter().map(|s| track.at(*s)));
@@ -627,14 +740,20 @@ mod tests {
         assert!((way - Vec2::new(-2.0, 0.0)).hypot() < 0.05, "{way:?}: corner to corner");
     }
 
-    /// A path bent by 0.02 radians is touched where it is nearest, not on both sides of the bend 3 pt away.
+    /// A path bent by 0.02 radians is touched where it is nearest, not on both sides of the bend 3 pt away,
+    /// also by a circle so large that it would touch them 20 pt apart, and whichever of the two moves.
     #[test]
     fn a_slight_bend_is_not_touched_on_both_sides() {
         let sides = [Line::new((-100.0, -1.0), (0.0, 0.0)), Line::new((0.0, 0.0), (100.0, -1.0))];
         let bent = sides.map(|l| (Rect::from_points(l.p0, l.p1), PathSeg::Line(l)));
-        let (found, _) = touch(&circle(3.0, -10.23, 10.0), &bent, None, 4.0);
-        let (way, places) = found.unwrap();
-        assert!(way.hypot() < 0.25 && places == 1, "{way:?} in {places} places");
+        for r in [10.0, 1000.0] {
+            // 0.2 pt above the side on the right, which runs up by 1 in 100.
+            let round = circle(3.0, -0.03 - 0.2 - r * 1.00005, r);
+            for (moved, near) in [(&round[..], &bent[..]), (&bent[..], &round[..])] {
+                let (way, places) = touch(moved, near, None, 4.0).0.unwrap();
+                assert!(way.hypot() < 0.25 && places == 1, "{way:?} in {places} places: radius {r}");
+            }
+        }
     }
 
     /// A level line touches a curve at an anchor whose handles are out of line by 0.0002 radians, so that
@@ -716,6 +835,107 @@ mod tests {
         let (way, places) = touch(&circle(3.0, 21.0, 20.0), &lines, None, 4.0).0.unwrap();
         assert!((way.y.abs() - 1.0).abs() < 1e-6, "{way:?}");
         assert_eq!(places, 1);
+    }
+
+    /// A circle in a wedge of 0.03 radians touches both of its sides, also one smaller than the Snapping
+    /// Tolerance, and a large circle over two small ones touches both, though the tangents lie 0.04 radians
+    /// apart in each.
+    #[test]
+    fn a_circle_touches_two_places_with_tangents_nearly_parallel() {
+        let half = 0.015_f64;
+        for r in [1.5, 10.0] {
+            let far = r / half.sin();
+            let end = |side: f64| (2.0 * far * half.cos(), 2.0 * far * half.sin() * side);
+            let wedge = [line((0.0, 0.0), end(-1.0)), line((0.0, 0.0), end(1.0))];
+            let (way, places) = touch(&circle(far - 2.0, 0.02, r), &wedge, None, 4.0).0.unwrap();
+            assert!((way - Vec2::new(2.0, -0.02)).hypot() < round(r) / half.sin(), "{way:?}: radius {r}");
+            assert_eq!(places, 2, "radius {r}");
+        }
+        // Centers 40 apart, and 1010 from the large circle's.
+        let two = [circle(-20.0, 0.0, 10.0), circle(20.0, 0.0, 10.0)].concat();
+        let up = (1010.0_f64.powi(2) - 20.0_f64.powi(2)).sqrt();
+        let (way, places) = touch(&circle(1.0, -up - 0.5, 1000.0), &two, None, 4.0).0.unwrap();
+        assert!((way - Vec2::new(-1.0, 0.5)).hypot() < 0.1, "{way:?}");
+        assert_eq!(places, 2);
+    }
+
+    /// A line 0.0005 radians off the side of a rounded rectangle touches the one corner that turns through
+    /// its direction, not the end of the other corner, where the side would cross it. Where the corners
+    /// stop short of the side's direction, as rounded coordinates leave them, a line along the side does
+    /// touch them. So does a line that is off the side only by rounding, and one at the open end of a curve.
+    #[test]
+    fn a_line_nearly_along_a_side_does_not_cross_it() {
+        let fixed = segments(&craft_geom::shapes::rounded_rectangle(Rect::new(0.0, 0.0, 60.0, 40.0), 10.0));
+        let tilt = 5e-4;
+        // It runs down to the right and passes 1 pt below the start of the top side, at (10, 0).
+        let sloping = [line((-40.0, 1.0 - 50.0 * tilt), (100.0, 1.0 + 90.0 * tilt))];
+        let below = 1.0 + 40.0 * tilt;
+        for (moved, near, down) in [(&sloping[..], &fixed[..], -1.0), (&fixed[..], &sloping[..], 1.0)] {
+            let (way, places) = touch(moved, near, None, 4.0).0.unwrap();
+            // Where the side ends, at (50, 0), the line is on it.
+            assert!((way.y * down - below).abs() < 1e-4 && way.x.abs() < 1e-2, "{way:?}");
+            assert_eq!(places, 1);
+        }
+        let corner = |x: f64, on: f64| {
+            let c = CubicBez::new((x - 10.0 * on, 10.0), (x - 10.0 * on, 4.5), (x - 5.5 * on, 0.0011), (x, 0.0));
+            (Rect::from_points(c.p0, c.p3), PathSeg::Cubic(c))
+        };
+        let short = [corner(10.0, 1.0), line((10.0, 0.0), (50.0, 0.0)), corner(50.0, -1.0)];
+        let level = [line((-40.0, 1.0), (100.0, 1.0))];
+        for (moved, near, down) in [(&level[..], &short[..], -1.0), (&short[..], &level[..], 1.0)] {
+            let (way, places) = touch(moved, near, None, 4.0).0.unwrap();
+            assert!((way - Vec2::new(0.0, down)).hypot() < 1e-6 && places == 1, "{way:?} in {places} places");
+        }
+        // A corner that goes on as a side or ends, with the line off its end by an angle.
+        let side = [corner(10.0, 1.0), line((10.0, 0.0), (50.0, 0.0011 / 5.5 * -40.0))];
+        for (near, off, touches) in [(&side[..], 1e-6, true), (&side[..], 1e-4, false), (&side[..1], 1e-4, true)] {
+            let slope = off - 0.0011 / 5.5;
+            let moved = [line((-40.0, 1.0 - 50.0 * slope), (100.0, 1.0 + 90.0 * slope))];
+            let found = touch(&moved, near, None, 4.0).0;
+            assert_eq!(found.is_some(), touches, "{off} radians off, {} parts: {found:?}", near.len());
+        }
+        // An open end 0.0005 pt past the extreme of its curve, whichever way the curve runs.
+        let past = CubicBez::new((0.0, 10.0), (0.0, 4.5), (4.5, -2.7e-4), (10.0, 0.0));
+        let slope = 2.7e-4 / 5.5 + 3e-4;
+        let moved = [line((-40.0, 1.0 - 50.0 * slope), (100.0, 1.0 + 90.0 * slope))];
+        for c in [past, CubicBez::new(past.p3, past.p2, past.p1, past.p0)] {
+            let found = touch(&moved, &[(Rect::new(0.0, -2.7e-4, 10.0, 10.0), PathSeg::Cubic(c))], None, 4.0).0;
+            assert!(found.is_some_and(|(way, _)| (way - Vec2::new(0.0, -1.0)).hypot() < 1e-3), "{found:?}: {c:?}");
+        }
+    }
+
+    /// Lines along dense art whose curves stop short of their direction, out of reach, leave the work for
+    /// the curve within reach.
+    #[test]
+    fn ends_out_of_reach_are_not_looked_past() {
+        let arch = |x: f64, y: f64| {
+            let c = CubicBez::new((x, y + 10.0), (x, y + 4.5), (x + 4.5, y + 0.0011), (x + 10.0, y));
+            (Rect::from_points(c.p0, c.p3), PathSeg::Cubic(c))
+        };
+        let level = [line((-50.0, 0.0), (5000.0, 0.0))];
+        let run = |count: i32| {
+            let far = (0..count).map(|i| arch(f64::from(i) * 12.0, -7.0));
+            touch(&level, &far.chain([arch(20.0, 1.0)]).collect::<Vec<_>>(), None, 4.0)
+        };
+        let ((alone, one), (among, many)) = (run(0), run(400));
+        assert!(alone.is_some_and(|(way, _)| (way - Vec2::new(0.0, 1.0)).hypot() < 1e-6), "{alone:?}");
+        assert_eq!(among, alone);
+        // Each arch costs the same: none is looked past, which takes a comparison with every other.
+        assert!(many < 401 * one, "{many}, one takes {one}");
+    }
+
+    /// Where the work runs out on the ends of curves in dense art, the nearest is still landed on.
+    #[test]
+    fn the_nearest_end_is_looked_past_first() {
+        let arch = |x: f64, y: f64| {
+            let c = CubicBez::new((x, y + 10.0), (x, y + 4.5), (x + 4.5, y + 0.0011), (x + 10.0, y));
+            (Rect::from_points(c.p0, c.p3), PathSeg::Cubic(c))
+        };
+        let level = [line((-50.0, 0.0), (7000.0, 0.0))];
+        // Each end costs a comparison with all of them, more than a pass has for 470.
+        let dense: Vec<_> = (0..470).map(|i| arch(f64::from(i) * 12.0, if i == 469 { 1.0 } else { 3.0 })).collect();
+        let (way, _) = touch(&level, &dense, None, 4.0).0.unwrap();
+        assert!((way - Vec2::new(0.0, 1.0)).hypot() < 1e-6, "{way:?}");
     }
 
     /// A curve that bends both ways, one with a handle on its anchor and one that doubles back along a
