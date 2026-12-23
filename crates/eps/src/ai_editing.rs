@@ -350,7 +350,9 @@ fn export_held_inner(
     keep_wraps: bool,
     eps_page: Option<Rect>,
 ) -> Result<AiEditingOutput, String> {
-    let doc = source;
+    // A symbol whose art only some of its instances' appearances read has a copy for those, as on the
+    // pages.
+    let doc = &*source.with_read_symbols_apart();
     let board = doc.artboards.first().ok_or("the document has no artboard")?.rect;
     if !(board.is_finite() && board.width() > 0.0 && board.height() > 0.0) {
         return Err("the document has no artboard".into());
@@ -510,7 +512,9 @@ fn splice(text: &[u8], payloads: &[Vec<u8>]) -> Vec<u8> {
 /// ([`Document::without_template_sublayers`]), as the file's pages draw them, and the template
 /// sublayers are kept as the effects show them on the canvas, with the layers and groups in them baked
 /// the same way ([`with_outer_template_sublayers`]). Those that an effect joins into one shape with the
-/// other art, and those in a blend, envelope or repeat, are left out.
+/// other art, and those in a blend, envelope or repeat, are left out. The template sublayers of symbols
+/// are put back by the places of the symbols, so `doc` has the copies of symbols that the pages show
+/// ([`Document::with_read_symbols_apart`]).
 fn baked(doc: &Document) -> Option<Document> {
     let Cow::Owned(printed) = doc.without_template_sublayers() else { return baked_whole(doc) };
     let mut full = baked_whole(doc)?;

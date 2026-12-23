@@ -2105,6 +2105,31 @@ fn a_template_sublayer_of_a_9_slice_symbol_keeps_its_art() {
     assert_eq!(held(&baked(&doc).unwrap()), [(false, square)], "the editing data");
 }
 
+/// A symbol that an effect on one instance reads and another instance does not has a copy for the first
+/// in the editing data, as on the pages, and both keep the art of their template sublayers.
+#[test]
+fn a_symbol_read_by_one_instance_has_a_copy_that_keeps_its_template_art() {
+    let mut doc = Document::new(100.0, 80.0);
+    let mut art = dressed(&mut doc, None, true);
+    art.appearance = Default::default();
+    let notes = art.children().unwrap()[1].id;
+    doc.symbols.push(Symbol { dynamic: false, name: "S".into(), art: Arc::new(art) });
+    for reads in [true, false] {
+        let mut instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::IDENTITY });
+        let params = serde_json::json!({"moveH": 5});
+        instance.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: reads });
+        doc.insert(Some(doc.layers[0].id), 0, instance).unwrap();
+    }
+    let doc = doc.with_read_symbols_apart();
+    let held = |doc: &Document| -> Vec<_> {
+        let held = |art: &Node| art.children().unwrap().iter().find(|n| n.id == notes).unwrap().children().unwrap().len();
+        doc.symbols.iter().map(|s| (s.name.clone(), held(&s.art))).collect()
+    };
+    let expected = |read: usize| vec![("S".to_owned(), 1), ("S read".to_owned(), read)];
+    assert_eq!(held(&doc.without_template_sublayers()), expected(0), "the pages");
+    assert_eq!(held(&baked(&doc).unwrap()), expected(1), "the editing data");
+}
+
 /// A template layer whose only art is a guide path of its own, or that is hidden and empty, is not an
 /// emptied one when only the template sublayer in its opacity mask, or in that of the guide path, is
 /// emptied. The export would make copies of the document for it without end.

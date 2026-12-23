@@ -1643,6 +1643,141 @@ fn template_sublayers_of_symbols_that_an_appearance_reads_are_emptied() {
     }
 }
 
+/// 9-slice guides cut the box of all of a symbol's art, which counts what the symbols in it hide and
+/// places a turned symbol by its box. The guide path of an emptied template layer keeps that box, on
+/// its own and in the source of a repeat, and the box of what the symbol draws stays the drawn one.
+#[test]
+fn an_emptied_template_layer_keeps_the_9_slice_box_of_hidden_and_turned_art() {
+    for hides in [true, false] {
+        for repeated in [false, true] {
+            let mut d = Document::new(100.0, 100.0);
+            let add = |d: &mut Document, name: &str, art: Vec<Arc<Node>>| {
+                let art = Arc::new(Node::group(d.alloc_id(), art));
+                d.symbols.push(Symbol { name: name.into(), art, dynamic: false });
+            };
+            let instance = |d: &mut Document, symbol: &str, xf: Affine| {
+                Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: symbol.into(), xf }))
+            };
+            let path = |d: &mut Document, path| Arc::new(Node::path(d.alloc_id(), path, Appearance::default()));
+            // A square with a hidden one far from it, or a triangle, which is smaller than its box turned.
+            let (inner, xf) = if hides {
+                let shown = path(&mut d, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)));
+                let mut far = path(&mut d, shapes::rectangle(Rect::new(90.0, 0.0, 100.0, 10.0)));
+                Arc::make_mut(&mut far).visible = false;
+                (vec![shown, far], Affine::IDENTITY)
+            } else {
+                (vec![path(&mut d, shapes::polygon(Point::new(5.0, 5.0), 5.0, 3, 0.0))], Affine::rotate(std::f64::consts::FRAC_PI_4))
+            };
+            add(&mut d, "Inner", inner);
+            let mut notes = Node::layer(d.alloc_id(), "Notes", LayerColor::Preset(1));
+            let id = notes.id;
+            if let NodeKind::Layer { children, template, .. } = &mut notes.kind {
+                (*children, *template) = (vec![instance(&mut d, "Inner", xf)], true);
+            }
+            let mut art = Arc::new(Node::group(d.alloc_id(), vec![Arc::new(notes)]));
+            if repeated {
+                art = Arc::new(Node::new(d.alloc_id(), NodeKind::Repeat(RepeatSpec::radial(vec![art], 3, Some(40.0)))));
+            }
+            add(&mut d, "Outer", vec![art]);
+            d.set_symbol_nine_slice("Outer", Some(SymbolNineSlice::default()));
+            let mut placed = Node::clone(&instance(&mut d, "Outer", Affine::IDENTITY));
+            placed.appearance.effects.push(Effect { id: "distort.transform".into(), params: serde_json::json!({}), visible: true });
+            let layer = d.layers[0].id;
+            d.insert(Some(layer), 0, placed).unwrap();
+
+            let out = d.without_template_sublayers().into_owned();
+            let case = format!("hidden art {hides}, repeated {repeated}");
+            assert_eq!(held_in(&out.symbols[1].art, id), Some(1), "{case}: one guide path");
+            let cut = |d: &Document| d.symbol_boxes().art_bounds("Outer");
+            assert_eq!(cut(&out), cut(&d), "{case}: the box that the guides cut");
+            if hides {
+                let drawn = |d: &Document| d.symbol_boxes().art("Outer").unwrap().geometric;
+                assert_ne!(Some(drawn(&d)), cut(&d), "{case}: the hidden square counts only between the guides");
+                assert_eq!(drawn(&out), drawn(&d), "{case}: the box of what the symbol draws");
+            }
+        }
+    }
+}
+
+/// The template art of a symbol is emptied for the instances that an appearance reads alone. Another
+/// instance that a repeat or blend places by its box is drawn where it was, and those bounds measure
+/// it there.
+#[test]
+fn a_symbol_read_by_one_instance_keeps_its_box_for_the_others() {
+    use vectorcraft_color::{Color, Paint};
+    for holder in ["repeat", "template repeater", "blend"] {
+        for in_symbol in [false, true] {
+            let mut d = Document::new(100.0, 100.0);
+            let square = |d: &mut Document, r: Rect| Arc::new(Node::path(d.alloc_id(), shapes::rectangle(r), Appearance::default()));
+            let instance = |d: &mut Document, symbol: &str, x: f64| {
+                let xf = Affine::translate((x, 0.0));
+                Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: symbol.into(), xf })
+            };
+            let (template_art, notes) = group_with_template(&mut d);
+            let art = vec![square(&mut d, Rect::new(20.0, 20.0, 30.0, 30.0)), Arc::new(template_art)];
+            let art = Arc::new(Node::group(d.alloc_id(), art));
+            d.symbols.push(Symbol { name: "Art".into(), art, dynamic: false });
+            let source = Arc::new(instance(&mut d, "Art", 0.0));
+            let kind = match holder {
+                "repeat" => NodeKind::Repeat(RepeatSpec::radial(vec![source], 3, Some(40.0))),
+                "blend" => {
+                    let children = vec![source, square(&mut d, Rect::new(60.0, 0.0, 70.0, 10.0))];
+                    NodeKind::Blend { children, spec: Box::default() }
+                }
+                _ => {
+                    let boundary = square(&mut d, Rect::new(0.0, 0.0, 60.0, 60.0));
+                    let mut repeat = RepeatSpec::repeater(vec![source], boundary);
+                    let RepeatKind::Repeater(grid) = &mut repeat.kind else { panic!("a Repeater") };
+                    grid.geometry = repeater::RepeaterGeometry::Template;
+                    grid.clipped = false;
+                    // The area is named for the symbol, since the source has no name of its own.
+                    let area = repeater_template::TemplateArea { name: "Art".into(), bounds: Rect::new(0.0, 0.0, 20.0, 20.0) };
+                    grid.template = repeater_template::RepeaterTemplate::new(vec![area]).map(Box::new);
+                    NodeKind::Repeat(repeat)
+                }
+            };
+            let mut placing = Node::new(d.alloc_id(), kind);
+            let mut first = "Art";
+            if in_symbol {
+                let art = Arc::new(Node::group(d.alloc_id(), vec![Arc::new(placing)]));
+                d.symbols.push(Symbol { name: "Holder".into(), art, dynamic: false });
+                placing = instance(&mut d, "Holder", 0.0);
+                first = "Holder";
+            }
+            let mut reading = instance(&mut d, first, 5000.0);
+            reading.appearance.set_fill(Paint::solid(Color::BLACK));
+            let (layer, placing_id, reading_id) = (d.layers[0].id, placing.id, reading.id);
+            d.insert(Some(layer), 0, reading).unwrap();
+            d.insert(Some(layer), 0, placing).unwrap();
+
+            let case = format!("{holder}, in a symbol {in_symbol}");
+            let out = d.without_template_sublayers().into_owned();
+            let boxed = |d: &Document, id| d.node(id).unwrap().geometric_bounds_with(&d.symbol_boxes());
+            assert_eq!(boxed(&out, placing_id), boxed(&d, placing_id), "{case}: the box of the object that places the symbol");
+            let transforms = |d: &Document| {
+                let mut found = vec![];
+                for root in d.layers.iter().chain(d.symbols.iter().take(2).map(|s| &s.art)) {
+                    crate::swatches::walk_with_masks(root, &mut |n| {
+                        if let NodeKind::Repeat(r) = &n.kind {
+                            found.extend(r.transforms(Some(d)));
+                        }
+                    });
+                }
+                found
+            };
+            assert_eq!(transforms(&out), transforms(&d), "{case}: where the copies go");
+            let held = |name: &str| held_in(&out.symbols.iter().find(|s| s.name == name).unwrap().art, notes);
+            assert_eq!((held("Art"), held("Art read")), (Some(1), Some(0)), "{case}: the template art of the symbol and of its copy");
+            let NodeKind::SymbolInstance { symbol, .. } = &out.node(reading_id).unwrap().kind else { panic!("an instance") };
+            assert_eq!(*symbol, format!("{first} read"), "{case}: the instance that is read");
+            assert!(matches!(out.without_template_sublayers(), std::borrow::Cow::Borrowed(_)), "{case}: nothing is left to empty");
+
+            let expected = craft_geom::union_opt(boxed(&d, placing_id), boxed(&out, reading_id));
+            assert_eq!(d.art_bounds_without_template_layers(), expected, "{case}: the bounds");
+        }
+    }
+}
+
 /// Symbol editing is never read from a file, so a layer that file data names as the editing layer
 /// loads and stays in the document, and saving does not write the value again.
 #[test]

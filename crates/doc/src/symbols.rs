@@ -1080,6 +1080,11 @@ impl<'a> SymbolBoxes<'a> {
         self.charge_geometric_work(placement_work(group, self.measures_exact_geometry(), true, self.exact_geometry))
     }
 
+    /// Whether [`Self::measuring_frames`] runs.
+    pub(crate) fn measures_frames(&self) -> bool {
+        self.frames.get()
+    }
+
     pub(crate) fn measures_exact_geometry(&self) -> bool {
         self.exact_geometry && !self.quick.get()
     }
