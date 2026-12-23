@@ -1157,6 +1157,13 @@ pub(crate) fn drop_press(app: &mut VectorcraftApp) {
     apply_requests(app, r);
 }
 
+/// Ends what the tool started between presses, such as the picks of a dimension, as Escape does.
+pub(crate) fn end_picks(app: &mut VectorcraftApp) {
+    let view = app.view_info();
+    let r = app.session.tool_key(EngineKey::Escape, Mods::default(), view);
+    apply_requests(app, r);
+}
+
 /// The optional Space-and-move gesture. Pressed buttons still belong to the tool host.
 fn pan_with_space(app: &VectorcraftApp, ui: &Ui, pass: &ToolPass, response: &mut ToolHostResponse) {
     let id = pass.id.with("space-pan-anchor");

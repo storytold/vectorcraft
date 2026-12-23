@@ -899,30 +899,40 @@ impl VectorcraftApp {
                 // The current window's body is in its floating window, drawn after this pane: the pane's drop catcher
                 // waits for it ([`crate::doc_windows::show`]).
                 app.canvas.panes.drops = floats.then(Vec::new);
-                // A document that keeps panicking stops alone: the tabs still lead to the others.
-                let part = crate::doc_windows::docked_part(app);
-                crate::caught::dock_part(app, ui, &part, |app, ui| app.canvas_body(ui, floats));
+                // What stops here leaves the tabs, which still lead to the other documents.
+                crate::caught::dock_part(app, ui, crate::doc_windows::BODY_PART, |app, ui| app.canvas_body(ui, floats));
             });
     }
 
     /// The canvas panel's body under the document tabs. `floats` is whether the current document is in a floating
-    /// window.
+    /// window. A document that keeps panicking stops alone, and the other tiled panes go on.
     fn canvas_body(&mut self, ui: &mut egui::Ui, floats: bool) {
         // Tiled panes and a floating document do not draw through `canvas::show`.
         canvas::end_released_trace_hold(self, ui.ctx());
-        if !canvas::tiled_area(self, ui) {
+        let tiled = canvas::tiled_area(self, ui);
+        let part = crate::doc_windows::docked_part(self);
+        if tiled {
+            crate::caught::over_part(self, ui, &part, |app, ui| app.canvas_bars(ui, floats));
+            return;
+        }
+        crate::caught::dock_part(self, ui, &part, |app, ui| {
             if floats {
                 let rect = ui.available_rect_before_wrap();
-                if let Some(w) = crate::doc_windows::tab_window(self)
-                    && canvas::pane(self, ui, w, rect)
+                if let Some(w) = crate::doc_windows::tab_window(app)
+                    && canvas::pane(app, ui, w, rect)
                 {
-                    crate::doc_windows::show_window(self, w);
+                    crate::doc_windows::show_window(app, w);
                 }
             } else {
-                canvas::show(self, ui);
+                canvas::show(app, ui);
             }
-        }
-        // Over the canvas inside the rulers, so the rulers and scroll bars stay uncovered.
+            app.canvas_bars(ui, floats);
+        });
+    }
+
+    /// The bars over the current document's canvas, inside the rulers, so the rulers and scroll bars stay uncovered.
+    /// `floats` is as in [`Self::canvas_body`].
+    fn canvas_bars(&mut self, ui: &mut egui::Ui, floats: bool) {
         if !self.ui.presenting()
             && !floats
             && !menus::home_showing(self)

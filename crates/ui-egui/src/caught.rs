@@ -1,12 +1,14 @@
 //! What the app does after a panic it caught while it drew the window, so one bug does not take the window away.
 //!
 //! [`VectorcraftApp::guarded_pass`] draws a pass. When it panics, the open popups close, the keyboard focus and the
-//! gestures of the widgets end, and the window is laid out again, in the same frame where egui allows another pass. When
-//! the next pass panics too, the part that failed stops: the dialog that was drawing closes as with Cancel, a dock panel
-//! or the canvas shows the error in its place, and for anything else the window shows only the error. Each has a Try
-//! Again button. The dialogs over the window still show, so a close asks about unsaved documents.
+//! gestures of the widgets end, and the window is laid out again, in the same frame where egui allows another pass, else
+//! in the next frame, which it asks for at once. When the next pass panics too, the part that failed stops: the dialog
+//! that was drawing closes as with Cancel, a dock panel or a document's canvas or tiled pane shows the error in its
+//! place, and for anything else the window shows only the error. Each has a Try Again button. The dialogs over the
+//! window still show, so a close asks about unsaved documents.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{BuildHasher as _, BuildHasherDefault, DefaultHasher};
 
 use craft::behavior::{CancelReason, IconId};
 use craft::theme::variant::Tone;
@@ -22,19 +24,16 @@ use craft::ui::shell::AppShell;
 use egui::{Context, Ui};
 use vectorcraft_engine::guard;
 
-use crate::{VectorcraftApp, canvas, chrome, dialogs, file_access, i18n, io, menus};
+use crate::{VectorcraftApp, canvas, chrome, dialogs, doc_windows, file_access, i18n, io, menus, script_palettes};
 
 /// The passes in a row that may panic before the window stops, however many dialogs closed for it.
 const MOST_FAILED: u32 = 4;
 
-/// The different messages kept to log each one once.
-const MOST_LOGGED: usize = 64;
-
 /// The panics caught while the window drew, and the parts that stopped for them.
 #[derive(Default)]
 pub(crate) struct Caught {
-    /// The messages in the log.
-    logged: BTreeSet<String>,
+    /// The hashes of the messages in the log, each of which is there once.
+    logged: BTreeSet<u64>,
     /// How many passes panicked with no whole frame between them.
     failed: u32,
     /// The frame of the last of them.
@@ -43,17 +42,26 @@ pub(crate) struct Caught {
     drawing: Option<String>,
     /// The parts of the dock that stopped, by panel id, each with the error it shows.
     parts: BTreeMap<String, String>,
-    /// The dialogs closed because they panicked, while the session still shows them: a script's palette stays closed
-    /// until the script shows it anew ([`crate::script_palettes::show`]).
-    pub(crate) closed: Vec<DialogId>,
+    /// The scripts' palettes closed because they panicked, by palette id, each with how many times its script had shown
+    /// it then: it stays closed until the script shows it anew ([`crate::script_palettes::show`]).
+    pub(crate) closed: BTreeMap<u64, u64>,
     /// The error the window shows in place of everything in it, while the whole window is stopped.
     window: Option<String>,
+    /// What panics in each pass, and the document window it does so for ([`Self::fail`]).
+    #[cfg(test)]
+    pub(crate) failing: Option<(&'static str, crate::doc_windows::Win)>,
 }
 
 impl Caught {
     /// Whether the body of the dock's part `id` shows its error.
     pub(crate) fn stopped(&self, id: &str) -> bool {
         self.parts.contains_key(id)
+    }
+
+    /// Panics when a test asked `what` to for the document window `win`.
+    #[cfg(test)]
+    pub(crate) fn fail(&self, what: &'static str, win: crate::doc_windows::Win) {
+        assert!(self.failing != Some((what, win)), "the document failed");
     }
 }
 
@@ -97,11 +105,7 @@ impl VectorcraftApp {
     pub(crate) fn caught_panic(&mut self, msg: &str) {
         self.session.set_replaying(false);
         self.status(error_text(msg));
-        if !self.caught.logged.contains(msg) {
-            if self.caught.logged.len() >= MOST_LOGGED {
-                self.caught.logged.clear();
-            }
-            self.caught.logged.insert(msg.to_owned());
+        if self.caught.logged.insert(BuildHasherDefault::<DefaultHasher>::default().hash_one(msg)) {
             guard::log_caught(msg);
         }
         #[cfg(test)]
@@ -139,23 +143,30 @@ impl VectorcraftApp {
             return;
         }
         let error = error_text(msg);
-        self.drop_canvas_press();
         match drawing.filter(|id| !self.caught.stopped(id)) {
             Some(id) => {
                 self.caught.parts.insert(id, error);
             }
             None => self.caught.window = Some(error),
         }
+        self.end_canvas_work();
         self.caught.failed = 0;
     }
 
     /// Closes the dialog that was drawing when the pass panicked, as its Cancel does: whether there was one.
     fn cancel_failing_dialog(&mut self, ctx: &Context) -> bool {
-        let Some((id, dialogs)) = overlay::running_dialog(ctx).zip(self.dialogs()) else { return false };
+        overlay::running_dialog(ctx).is_some_and(|id| self.close_failed_dialog(ctx, id))
+    }
+
+    /// Closes the open dialog `id`, which panicked, as its Cancel does: whether it was open. A script's palette stays
+    /// closed until its script shows it anew.
+    pub(crate) fn close_failed_dialog(&mut self, ctx: &Context, id: DialogId) -> bool {
+        let Some(dialogs) = self.dialogs() else { return false };
+        let palette = dialogs.with(|host| script_palettes::drawn(host, id));
         // A dialog's own cancel can panic as well.
         let closed = guard::catch_panic(|| dialogs.with(|host| host.cancel_by_id(ctx, id))) == Ok(true);
-        if closed && !self.caught.closed.contains(&id) {
-            self.caught.closed.push(id);
+        if closed {
+            self.caught.closed.extend(palette);
         }
         closed
     }
@@ -168,12 +179,19 @@ impl VectorcraftApp {
         }
     }
 
-    /// Ends the press the tool has: the canvas may not draw again, and a save waits for the drag of its document.
-    fn drop_canvas_press(&mut self) {
-        if self.canvas.grab.is_none() {
-            return;
-        }
-        if let Err(msg) = guard::catch_panic_unlogged(|| canvas::drop_press(self)) {
+    /// Ends the press the tool has, and what it started between presses when the current document's canvas stopped: the
+    /// canvas may not draw again, a save waits for what the tool has open in its document, and the shortcuts wait for a
+    /// busy tool.
+    fn end_canvas_work(&mut self) {
+        let ended = guard::catch_panic_unlogged(|| {
+            if self.canvas.grab.is_some() {
+                canvas::drop_press(self);
+            }
+            if canvas::busy_tool(self) && doc_windows::current_stopped(self) {
+                canvas::end_picks(self);
+            }
+        });
+        if let Err(msg) = ended {
             self.caught_panic(&msg);
         }
     }
@@ -217,6 +235,16 @@ pub(crate) fn dock_part(app: &mut VectorcraftApp, ui: &mut Ui, id: &str, draw: i
         }
         None => draw(app, ui),
     }
+    app.caught.drawing = outer;
+}
+
+/// More of the part `id`, over its body ([`dock_part`]): what `draw` shows, or nothing while the part is stopped.
+pub(crate) fn over_part(app: &mut VectorcraftApp, ui: &mut Ui, id: &str, draw: impl FnOnce(&mut VectorcraftApp, &mut Ui)) {
+    if app.caught.stopped(id) {
+        return;
+    }
+    let outer = app.caught.drawing.replace(id.to_owned());
+    draw(app, ui);
     app.caught.drawing = outer;
 }
 

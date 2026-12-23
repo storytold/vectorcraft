@@ -22,8 +22,14 @@ use presentation::{escape_resets_rotation, rotation_escape, take_rotation_escape
 
 /// Runs one command the key stage fired. A tool key chooses its tool (and starts or ends a hold), `Select All`
 /// with the Artboard tool selects artboards, Paste, Select All, Copy and Cut act on an open value box, and every other
-/// command runs as its menu item does.
+/// command runs as its menu item does. While the window is stopped after an error, only the commands their gate lets
+/// through run.
 pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &Fired) {
+    // A command waits for the next frame, and the window may have stopped since it was fired. A release still ends the
+    // hold of its key.
+    if app.window_stopped() && fired.phase != FirePhase::Release && !crate::menus::model::gate_lets(app, &fired.command) {
+        return;
+    }
     // Paste while a drawing tool's on-canvas value box has the keys types in its value instead of pasting objects
     // ([`crate::canvas::value_box::paste_command`]); Select All, Copy and Cut act on its value instead of on the
     // document ([`crate::canvas::value_box::edit_command`]).

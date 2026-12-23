@@ -383,10 +383,35 @@ fn part_id((uid, view): (u64, u32)) -> String {
     format!("document {uid} {view}")
 }
 
-/// [`part_id`] of the window that the canvas panel's body shows under the tabs; the canvas's own id with none.
+/// The id under which the canvas panel's body, all that is under the document tabs, stops when what panics in it is no
+/// one document's.
+pub(crate) const BODY_PART: &str = "documents";
+
+/// [`part_id`] of window `w`; [`BODY_PART`] when its document has gone.
+pub(crate) fn window_part(app: &VectorcraftApp, w: Win) -> String {
+    key(app, w).map_or_else(|| BODY_PART.to_owned(), part_id)
+}
+
+/// Whether nothing draws the current document's canvas because it stopped, or what holds it did.
+pub(crate) fn current_stopped(app: &VectorcraftApp) -> bool {
+    let stopped = |id: &str| app.caught.stopped(id);
+    app.window_stopped()
+        || stopped(crate::panel_docking::CANVAS)
+        || stopped(BODY_PART)
+        || current(app).is_some_and(|w| stopped(&window_part(app, w)))
+}
+
+/// [`window_part`] of the window that the canvas panel's body shows under the tabs. The Home screen and the empty window
+/// have an id of their own, so neither stops a document or hides behind one that stopped.
 pub(crate) fn docked_part(app: &VectorcraftApp) -> String {
-    let shown = if current_floats(app) { tab_window(app) } else { current(app) };
-    shown.and_then(|w| key(app, w)).map_or_else(|| crate::panel_docking::CANVAS.to_owned(), part_id)
+    let shown = if crate::menus::home_showing(app) {
+        None
+    } else if current_floats(app) {
+        tab_window(app)
+    } else {
+        current(app)
+    };
+    shown.map_or_else(|| "home".to_owned(), |w| window_part(app, w))
 }
 
 /// Draw the floating document windows, after the main window's canvas, then the drop catcher of the main window's

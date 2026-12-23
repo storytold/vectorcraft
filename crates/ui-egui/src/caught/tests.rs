@@ -10,6 +10,7 @@ use craft::ui::display::Text;
 use craft::ui::docking::GroupAt;
 use craft::ui::popover::Popover;
 use craft::ui::runtime::access::Role;
+use craft::ui::runtime::commands::{FirePhase, FireSource, Fired};
 use craft::ui::shell::embed::CloseDecision;
 use craft::ui::testing::Fixture;
 use craft::ui::text::TextField;
@@ -218,6 +219,44 @@ fn a_dialog_that_keeps_panicking_closes() {
     assert_eq!(window.app.borrow().caught.window, None, "the window goes on");
 }
 
+/// Each different message is logged once, however many others are logged between two of its panics.
+#[test]
+fn a_message_is_logged_once_after_many_others() {
+    let mut app = VectorcraftApp::new(Session::new(), Services::default());
+    let messages: Vec<String> = (0..200).map(|n| format!("error {n}")).collect();
+    expect_caught_panics(|| messages.iter().for_each(|msg| app.caught_panic(msg)));
+    assert_eq!(app.caught.logged.len(), messages.len(), "no message is forgotten");
+    expect_caught_panics(|| app.caught_panic(&messages[0]));
+    assert_eq!(app.caught.logged.len(), messages.len(), "the first message is known");
+}
+
+/// A dimension placed between clicks ends when its document stops: it holds up neither a save nor the shortcuts.
+#[test]
+fn a_document_that_stops_ends_what_its_tool_started_between_clicks() {
+    let fails = Rc::new(Cell::new(false));
+    let failing = Rc::clone(&fails);
+    let mut window = Window::new(move |app, ui| {
+        let part = crate::doc_windows::docked_part(app);
+        dock_part(app, ui, &part, |_, _| assert!(!failing.get(), "the document failed"));
+    });
+    {
+        let mut app = window.app.borrow_mut();
+        app.select_tool("dimension");
+        let view = app.view_info();
+        for (x, y) in [(400.0, 400.0), (450.0, 420.0)] {
+            dispatch(&mut app, &PointerEvent::new(PointerKind::Down, x, y), view);
+            dispatch(&mut app, &PointerEvent::new(PointerKind::Up, x, y), view);
+        }
+        dispatch(&mut app, &PointerEvent::new(PointerKind::Move, 420.0, 300.0), view);
+        assert!(app.canvas.grab.is_none() && app.session.in_interaction(), "the dimension follows the pointer with no press");
+    }
+    fails.set(true);
+    assert_eq!(window.caught_in(4), ["the document failed", "the document failed"], "the document runs twice");
+    let app = window.app.borrow();
+    assert!(!app.session.in_interaction(), "no preview holds up a save");
+    assert!(!crate::canvas::busy_tool(&app), "no pick holds up the shortcuts");
+}
+
 /// While everything in the window panics, it shows the error, and closing it asks about the unsaved document.
 #[test]
 fn a_window_that_keeps_panicking_shows_the_error_and_asks_before_it_closes() {
@@ -249,6 +288,10 @@ fn a_window_that_keeps_panicking_shows_the_error_and_asks_before_it_closes() {
         let lets = |command| gate_lets(&app, &CommandRef::new(command));
         assert!(lets("file.save") && lets("file.close") && lets("app.quit"), "the document can be saved and closed");
         assert!(!lets("edit.clear") && !lets("edit.undo"), "no command edits the document while it does not show");
+        // A click of the frame before, which runs as this frame begins.
+        let clear = Fired::new(CommandRef::new("edit.clear"), FireSource::Menu, FirePhase::Press, 0.0);
+        crate::shortcuts::run_fired(&mut app, window.fixture.ctx(), &clear);
+        assert_eq!(app.session.active().map(|doc| doc.selection.objects.len()), Some(1), "a Clear fired before the stop does not run");
         app.status("The disk is full");
     }
     assert_eq!(window.caught_in(1), Vec::<String>::new());
