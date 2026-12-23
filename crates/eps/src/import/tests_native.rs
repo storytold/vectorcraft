@@ -1718,12 +1718,16 @@ fn a_missing_linked_picture_keeps_its_preview_without_one_picture_of_its_own_on_
 /// its header alone says so, and nothing of it is decoded.
 #[test]
 fn a_missing_linked_picture_takes_no_page_picture_in_inks() {
-    // The headers of a 20 × 20 JPEG of three or four components, without pixels.
+    // The headers of a 20 × 20 JPEG of three or four components, its scan's too, without pixels.
     let jpeg = |parts: u8| {
         let mut bytes = vec![0xFF, 0xD8, 0xFF, 0xC0, 0, 8 + 3 * parts, 8, 0, 20, 0, 20, parts];
         bytes.extend((1..=parts).flat_map(|id| [id, 0x11, 0]));
-        bytes.extend([0xFF, 0xD9]);
-        vectorcraft_doc::ImageBlob::new("image/jpeg", bytes)
+        bytes.extend([0xFF, 0xDA, 0, 6 + 2 * parts, parts]);
+        bytes.extend((1..=parts).flat_map(|id| [id, 0]));
+        bytes.extend([0, 63, 0, 0xFF, 0xD9]);
+        let blob = vectorcraft_doc::ImageBlob::new("image/jpeg", bytes);
+        assert!(blob.is_cmyk() == (parts == 4) && blob.cmyk().is_none());
+        blob
     };
     for (parts, taken) in [(3, true), (4, false)] {
         let mut page = page_with_pictures(LIGHT_BLUE, &[(30.0, 30.0)], false);

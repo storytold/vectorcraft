@@ -2223,7 +2223,7 @@ fn ai_area_type_fits_its_original_frame_in_the_embedded_font() {
     let frame = format!("<< /0 << /0 [ 0 0 ] /1 << /0 [ {segments} ] >> /2 << /0 1 >> >> >>");
     let private = typed_document_in_frame("Zyxwvu-Serif", &frame);
     // The same with a missing linked file off the artboard, whose layers wait on the PDF part.
-    let place = "%AI5_BeginPlace\n%%FileType: 1\n[0.1 0 0 -0.1 -509.15 904.15] 8091.5 8241.5 8691.5 8541.5 4 4 0\n(/no/such/folder/photo.png)`\n\
+    let place = "%AI5_BeginPlace\n%%FileType: 1\n[0.1 0 0 -0.1 -514.15 904.15] 8141.5 8241.5 8741.5 8541.5 4 4 0\n(/no/such/folder/photo.png)`\n\
          %AI26_BeginPlacedObjectPreview\n2 1 8 32 17 \x7f\x10\x10\x60\x7f\x10\x10\x60\n%AI26_EndPlacedObjectPreview\n~\n%AI5_EndPlace\n";
     let layers = "%AI5_NumLayers: 1\n";
     let linked = private.replace(layers, &format!("{layers}{}", ai::layer("Photo", place)));
