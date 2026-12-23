@@ -424,32 +424,53 @@ fn art_brush_points_stay_within_the_room_left_for_them() {
     assert!(room.union(bounds(&out)) == room, "the art is within {room:?}: {:?}", bounds(&out));
 }
 
-/// A linked opacity mask bends with the art, so its edges count toward the limit past which corners
-/// are joined straight, on the art itself and on an object inside it.
+/// An opacity mask that bends with the art counts toward the limit past which corners are joined
+/// straight: a linked one, on the art itself or on an object in it, and the unlinked one of a
+/// design's copy in a graph. An unlinked mask elsewhere stays put, and an object in a mask's art that
+/// moves as one isn't cut at the corners, so neither counts.
 #[test]
-fn art_brush_counts_a_masks_edges_at_the_corners() {
+fn art_brush_counts_the_edges_of_masks_that_bend_at_the_corners() {
+    use std::sync::Arc;
+
     // 600 right-angled steps of 4 pt under art 2 pt tall: a point is √2 from its corner.
     let mut bp = BezPath::new();
     bp.move_to((0.0, 0.0));
     for i in 1..=600 {
         bp.line_to((f64::from((i + 1) / 2) * 4.0, f64::from(i / 2) * 4.0));
     }
-    let masked = |edges: usize, inside: bool| {
+    let masked = |case: &str, edges: usize| {
         let across = (0..edges).map(|i| Point::new(if i % 4 == 1 || i % 4 == 2 { 10.0 } else { 0.0 }, (i / 2) as f64 / edges as f64));
         let path = craft_geom::PathData::new(vec![craft_geom::SubPath::polyline(&across.collect::<Vec<_>>(), true)]);
-        let mask = Node::path(NodeId(0), path, Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0));
+        let mut mask = Node::path(NodeId(0), path, Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0));
+        if case == "repeat in the mask" {
+            mask = Node::new(NodeId(0), NodeKind::Repeat(vectorcraft_doc::RepeatSpec::mirror(vec![Arc::new(mask)], 90.0, 0.0)));
+        }
         let mut art = rect_art(10.0, 2.0);
-        art.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask, true)));
-        if inside { Node::group(NodeId(0), vec![std::sync::Arc::new(art)]) } else { art }
+        let mut mask = vectorcraft_doc::OpacityMask::new(mask, true);
+        mask.linked = !case.contains("unlinked");
+        art.extras_mut().mask = Some(Box::new(mask));
+        art.extras_mut().graph_design_art = case.contains("design");
+        if case == "linked" {
+            return art;
+        }
+        let mut group = Node::group(NodeId(0), vec![Arc::new(art)]);
+        group.extras_mut().graph = case.contains("graph").then(Default::default);
+        group
     };
-    for inside in [false, true] {
+    for (case, counts) in [
+        ("linked", true),
+        ("linked, inside", true),
+        ("unlinked, in a graph's copy of a design", true),
+        ("unlinked, in a design's copy on its own", false),
+        ("repeat in the mask", false),
+    ] {
         let points = |edges: usize| {
-            let out = stroke_pieces(&Document::new(1.0, 1.0), &art_brush(masked(edges, inside), ArtScale::Stretch), &bp, &stroke(1.0));
+            let out = stroke_pieces(&Document::new(1.0, 1.0), &art_brush(masked(case, edges), ArtScale::Stretch), &bp, &stroke(1.0));
             // The first corner is at (4, 0) and turns down the page, so its point is up and right.
             reaches(&points_of(&out), (5.0, -1.0), 1e-3)
         };
-        assert!(points(4), "inside: {inside}; a mask with few edges leaves the art its points");
-        assert!(!points(800), "inside: {inside}; with too many edges the corners are joined straight");
+        assert!(points(4), "{case}: a mask with few edges leaves the art its points");
+        assert_eq!(points(800), !counts, "{case}: too many edges join the corners straight when they count");
     }
 }
 
@@ -3561,6 +3582,79 @@ fn an_ordinary_stroke_is_unaffected_by_the_budget() {
     let out = stroke_pieces(&Document::new(1.0, 1.0), &brush, &sq, &stroke(1.0));
     assert_eq!(out.len(), 40, "ten tiles on each of the four sides, as before the budget");
     assert!(anchors(&out) < 2_000_000);
+}
+
+/// The pieces made for a caller with a limit come off it, and none is made once it is used up.
+#[test]
+fn pieces_stop_at_the_callers_limit() {
+    let doc = Document::new(1.0, 1.0);
+    let mut path = BezPath::new();
+    for i in 0..8 {
+        path.extend(line(0.0, 50.0 * f64::from(i), 40.0, 50.0 * f64::from(i)));
+    }
+    let art = || rect_art(10.0, 4.0);
+    for kind in [
+        BrushKind::Pattern(PatternBrush { side: art(), ..Default::default() }),
+        BrushKind::Scatter(Scatter { art: art(), ..Default::default() }),
+        BrushKind::Art(ArtBrush { art: art(), ..Default::default() }),
+    ] {
+        let brush = Brush { name: "b".into(), kind };
+        let within = |mut left: usize| {
+            let pieces = brush.art_along(&doc, Some(&path), &stroke(1.0), &mut left).unwrap();
+            (pieces, left)
+        };
+        let (all, left) = within(1_000_000);
+        assert_eq!(all, stroke_pieces(&doc, &brush, &path, &stroke(1.0)), "{:?}: a limit that is not reached cuts nothing", brush.kind);
+        let each = (1_000_000 - left) / all.len();
+        assert!(all.len() >= 8 && each > 1, "{} pieces of {each} objects and anchors", all.len());
+        for (limit, count) in [(0, 0), (1, 1), (3 * each - 1, 3), (3 * each, 3)] {
+            let (pieces, left) = within(limit);
+            assert_eq!((pieces.len(), left), (count, 0), "{:?}: a limit of {limit}, {each} a piece", brush.kind);
+        }
+    }
+}
+
+/// Pieces sized by the stroke's width profile come off the caller's limit too, with the outlines
+/// that replace the strokes of their art.
+#[test]
+fn pieces_sized_by_a_width_profile_stop_at_the_callers_limit() {
+    let doc = Document::new(1.0, 1.0);
+    let mut path = BezPath::new();
+    for i in 0..8 {
+        path.extend(line(0.0, 50.0 * f64::from(i), 40.0, 50.0 * f64::from(i)));
+    }
+    let mut profiled = stroke(1.0);
+    profiled.set_width_profile(Some(vectorcraft_doc::WidthProfile { points: vec![(0.0, 0.5, 0.5), (1.0, 2.0, 2.0)] }));
+    let mut stroked = rect_art(10.0, 4.0);
+    stroked.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 1.0).into();
+    // The objects and anchors in a piece.
+    let cost = |piece: &Node| {
+        let mut total = 0;
+        piece.walk(&mut |n| total += 1 + n.path_data().map_or(0, |p| p.subpaths.iter().map(|s| s.anchors.len()).sum::<usize>()));
+        total
+    };
+    for (art, outlined) in [(rect_art(10.0, 4.0), false), (stroked, true)] {
+        for kind in [
+            BrushKind::Pattern(PatternBrush { side: art.clone(), ..Default::default() }),
+            BrushKind::Art(ArtBrush { art: art.clone(), ..Default::default() }),
+        ] {
+            let brush = Brush { name: "b".into(), kind };
+            let within = |mut left: usize| {
+                let pieces = brush.art_along(&doc, Some(&path), &profiled, &mut left).unwrap();
+                (pieces, left)
+            };
+            let (all, left) = within(1_000_000);
+            assert_eq!(all, stroke_pieces(&doc, &brush, &path, &profiled), "{:?}: a limit that is not reached cuts nothing", brush.kind);
+            assert_ne!(all, stroke_pieces(&doc, &brush, &path, &stroke(1.0)), "{:?}: the profile sizes the pieces", brush.kind);
+            assert_eq!(all.iter().all(|n| n.children().is_some()), outlined, "{:?}: outlined strokes make groups", brush.kind);
+            assert_eq!(1_000_000 - left, all.iter().map(cost).sum::<usize>(), "{:?}: every piece is counted", brush.kind);
+            let three: usize = all.iter().take(3).map(cost).sum();
+            for (limit, count) in [(0, 0), (1, 1), (three - 1, 3), (three, 3)] {
+                let (pieces, left) = within(limit);
+                assert_eq!((pieces.len(), left), (count, 0), "{:?}: a limit of {limit}, {three} for three pieces", brush.kind);
+            }
+        }
+    }
 }
 
 /// A straight-sided art brush on a smooth curve draws smooth edges: they do not turn at the smooth

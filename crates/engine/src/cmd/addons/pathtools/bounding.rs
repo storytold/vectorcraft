@@ -40,7 +40,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             "Add Bounding Circle",
             ["Object", "Plug-ins", "Path Precision Tools"],
             None,
-            "{each?: bool (default false: one circle around the whole selection; true: one around each selected object), offset?: pt (0 or more; default 0: added to the radius)} draw the smallest live circle that holds the outlines of the selected objects (paths and compound paths by their curves, clip groups and sublayers that clip their contents by their clipping paths, other sublayers by their shown objects, images by their corners, type and other objects by the corners of their bounding box; strokes and effects left out; a path of a compound path selected on its own counts as an object), with the radius 0.01 pt larger so it holds the curves themselves, with the current paint, on top of the current layer or of the isolated group, as other new art; the circles are selected; one undo step. An object at a single point gets no circle unless `offset` is more than 0, nor does an object with no outline (an empty group); with `each` the result's `skipped` counts them. It is an error when no circle is left (\"the shape would have no size\" when a circle with no size was left out, else \"nothing to enclose\") and when an edge of a circle's bounding box would exceed the document's coordinate limit (4,000,000 pt on a standard canvas, 1,000,000,000 pt on an infinite canvas) along either axis (\"the shape would reach past the edge of the canvas\"). The menu item Add Bounding Circle… opens a dialog with Offset and One per Object (`each`) and a Preview → {id: the first circle, ids, skipped?}",
+            "{each?: bool (default false: one circle around the whole selection; true: one around each selected object), offset?: pt (0 or more; default 0: added to the radius)} draw the smallest live circle that holds the outlines of the selected objects (paths and compound paths by their curves, clip groups and sublayers that clip their contents by the objects in their clipping paths that clip, or by the corners of the bounding box of the overlap when a clipping path clips to where its members overlap, other sublayers by their shown objects, images by their corners, type and other objects by the corners of their bounding box; strokes and effects left out; a path of a compound path selected on its own counts as an object), with the radius 0.01 pt larger so it holds the curves themselves, with the current paint, on top of the current layer or of the isolated group, as other new art; the circles are selected; one undo step. An object at a single point gets no circle unless `offset` is more than 0, nor does an object with no outline (an empty group); with `each` the result's `skipped` counts them. It is an error when no circle is left (\"the shape would have no size\" when a circle with no size was left out, else \"nothing to enclose\") and when an edge of a circle's bounding box would exceed the document's coordinate limit (4,000,000 pt on a standard canvas, 1,000,000,000 pt on an infinite canvas) along either axis (\"the shape would reach past the edge of the canvas\"). The menu item Add Bounding Circle… opens a dialog with Offset and One per Object (`each`) and a Preview → {id: the first circle, ids, skipped?}",
             whole_objects,
             bounding_circle
         ),
@@ -188,11 +188,13 @@ fn shape_around(d: &Document, symbols: &SymbolBoxes, ids: &[NodeId], kind: Kind,
 }
 
 /// Adds to `out` points on the outline of `n`, as its geometric bounds measure it: the points of
-/// its paths ([`curve_points`]); the clipping path of a clip group or of a sublayer that clips its
-/// contents; the shown contents of a sublayer (a layer that an opened file put inside a group); the
-/// corners of an image; and the corners of the geometric bounding box of anything else. A group or
-/// layer `depth` levels below the selected object that is nested deeper than a document holds
-/// ([`vectorcraft_doc::MAX_DEPTH`]) counts by the corners of its geometric bounding box.
+/// its paths ([`curve_points`]); the objects in the clipping path of a clip group, or of a sublayer
+/// that clips its contents, that clip ([`Node::clip_objects`]); the shown contents of a sublayer (a
+/// layer that an opened file put inside a group); the corners of an image; and the corners of the
+/// geometric bounding box of anything else, a clip group that clips by the overlap of its clipping
+/// path's members included. A group or layer `depth` levels below the selected object that is nested
+/// deeper than a document holds ([`vectorcraft_doc::MAX_DEPTH`]) counts by the corners of its
+/// geometric bounding box.
 fn outline_points(n: &Node, symbols: &SymbolBoxes, out: &mut Gathered, depth: usize) {
     let nests = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::Compound { .. });
     if nests && depth >= vectorcraft_doc::MAX_DEPTH {
@@ -215,8 +217,13 @@ fn outline_points(n: &Node, symbols: &SymbolBoxes, out: &mut Gathered, depth: us
             }
         }
         NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
-            if let Some(c) = children.first() {
+            if children.first().is_some_and(|c| c.clips_by_overlap()) {
+                out.points.extend(n.geometric_bounds_with(symbols).map(corners).into_iter().flatten());
+                return;
+            }
+            for c in children.first().into_iter().flat_map(|c| c.clip_objects()) {
                 outline_points(c, symbols, out, depth + 1);
+                out.compact();
             }
         }
         NodeKind::Layer { .. } | NodeKind::Group { .. } | NodeKind::Compound { .. } => {

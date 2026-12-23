@@ -318,8 +318,11 @@ impl Node {
                     let placed = clip.in_measuring_frame(a, frame);
                     return placed.clip_box(Some(symbols));
                 }
-                let stroked = matches!(clip.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_)) || clip.extras().clip_pieces;
-                clip.bounds_after_transform(symbols, a, visual && stroked, frame)
+                if visual && clip.strokes_past_clip() {
+                    clip.bounds_after_transform(symbols, a, true, frame)
+                } else {
+                    clip.clip_shapes_box(&|n| n.bounds_after_transform(symbols, a, false, frame))
+                }
             }
             _ if selection && a == Affine::IDENTITY => {
                 if visual {

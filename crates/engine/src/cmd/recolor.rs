@@ -447,8 +447,10 @@ impl<'a> Theme<'a> {
                     // it has them, else by the instance's transform. All the instances read share
                     // one limit on the objects they place, counted as the renderer counts them: an
                     // instance whose art would pass it shows nothing and is left out.
+                    // The art shows whatever its root's visibility.
+                    let shown = vectorcraft_doc::symbol_overrides::root_shown(&s.art);
                     let dynamic = (!n.extras().symbol_overrides.is_empty()).then(|| vectorcraft_doc::symbol_overrides::dynamic_art(&s.art, n));
-                    let (d, art) = (self.d, dynamic.as_ref().unwrap_or(&s.art));
+                    let (d, art) = (self.d, dynamic.as_ref().unwrap_or(&shown));
                     let placed = match d.symbol_slice_map(symbol, *xf) {
                         Some(m) => vectorcraft_doc::charge_symbol_art(&mut self.symbol_nodes, m.most_placed(art, d), || {
                             let placed = d.place_symbol_art(symbol, art, *xf);

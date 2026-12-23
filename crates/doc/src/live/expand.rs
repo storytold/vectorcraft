@@ -6,6 +6,7 @@ use super::warp::map_nonlinear;
 use super::{
     Affine, Appearance, AppearanceItem, Arc, Color, FillLayer, ImageObject, Node, NodeId, NodeKind, Paint, PathData, Point, Rect, SubPath, Vec2,
 };
+use crate::pattern::MaskScope;
 
 /// Optional hook that converts nodes the pure evaluation can't map (text) to outlines.
 pub type Outliner<'a> = Option<&'a dyn Fn(&Node) -> Option<Node>>;
@@ -35,6 +36,8 @@ pub struct Hooks<'a> {
     pub outline: Outliner<'a>,
     /// Outline the node at its drawing depth when evaluating print artwork.
     pub outline_at_depth: Option<DepthOutliner<'a>>,
+    /// The art being evaluated supplies clipping geometry, where symbol instances add nothing.
+    pub clipping: bool,
     /// Distort Appearance: a path's strokes and geometry effects baked into filled art (`None`
     /// when it has none to bake).
     pub appearance: Outliner<'a>,
@@ -43,10 +46,21 @@ pub struct Hooks<'a> {
     /// the bent outlines at their own weight (#6644). `None` when a piece has nothing to bake, and
     /// without this hook nothing in type's outlines is baked.
     pub type_appearance: Outliner<'a>,
-    /// Bake appearance only for visible envelope output.
+    /// Distort Appearance for a clipping path: bake geometry effects into the shape it clips to,
+    /// whether or not it paints, and keep its fills and strokes.
+    pub clip_appearance: Outliner<'a>,
+    /// Expand artwork and bake appearance only for visible envelope output.
     pub visible_appearance_only: bool,
+    /// The art being evaluated is in a hidden object that [`Self::visible_appearance_only`] still
+    /// evaluates for its geometry, such as a hidden clipping path: nothing in it paints.
+    #[doc(hidden)]
+    pub geometry_only: bool,
     /// Distort Pattern Fills: the tiles a pattern fill lays (see [`PatternTiles`]).
     pub pattern: Option<PatternTiles<'a>>,
+    /// In a clipping path, the `appearance` and `pattern` hooks of painted art, which the linked
+    /// opacity masks in it bend with.
+    #[doc(hidden)]
+    pub painted_hooks: Option<(Outliner<'a>, Option<PatternTiles<'a>>)>,
     /// The document whose symbols' art counts toward the instance budget of a Repeat of their
     /// instances ([`crate::RepeatSpec::expand`]).
     pub symbols: Option<&'a crate::Document>,
@@ -68,11 +82,35 @@ impl Hooks<'_> {
     }
 
     fn with_clipping(self, clipping: impl FnOnce(bool) -> bool) -> Self {
-        Self { outline_at_depth: self.outline_at_depth.map(|o| DepthOutliner { clipping: clipping(o.clipping), ..o }), ..self }
+        let clipping = clipping(self.clipping);
+        Self { outline_at_depth: self.outline_at_depth.map(|o| DepthOutliner { clipping, ..o }), clipping, ..self }
     }
 
+    /// The hooks for a member of a container. A clipping path (`is_clip`) and everything in it
+    /// supply a region, so strokes stay strokes and pattern fills stay paint there.
     fn member(self, is_clip: bool) -> Self {
-        self.child().with_clipping(|clipping| clipping || is_clip)
+        let hooks = self.child().with_clipping(|clipping| clipping || is_clip);
+        if is_clip {
+            Self {
+                painted_hooks: hooks.painted_hooks.or(Some((hooks.appearance, hooks.pattern))),
+                appearance: hooks.clip_appearance,
+                pattern: None,
+                ..hooks
+            }
+        } else {
+            hooks
+        }
+    }
+
+    /// The hooks for the art of a linked opacity mask, which is painted art also in a clipping path.
+    fn mask_art(self) -> Self {
+        let hooks = self.child().with_clipping(|_| false);
+        if let Some((appearance, pattern)) = hooks.painted_hooks { Self { appearance, pattern, painted_hooks: None, ..hooks } } else { hooks }
+    }
+
+    /// Is `n` left unevaluated because it does not draw ([`Self::visible_appearance_only`])?
+    pub(super) fn skips(&self, n: &Node) -> bool {
+        self.visible_appearance_only && (!n.visible || n.is_template())
     }
 
     fn outline_node(self, n: &Node) -> Option<Node> {
@@ -124,8 +162,10 @@ pub(super) struct Warper<'a> {
     pub(super) type_outlines: bool,
     /// Reservations made by the expansion or hook whose result the envelope is mapping.
     pub(super) prepaid: Option<&'a Cell<usize>>,
-    /// The print transfer retains hidden source geometry without generating its artwork.
+    /// Retain hidden source geometry without generating its artwork.
     pub(super) hidden: bool,
+    /// Which opacity masks bend with the art they mask.
+    pub(super) scope: MaskScope,
 }
 
 impl Warper<'_> {
@@ -166,16 +206,21 @@ impl Warper<'_> {
     }
 }
 
-/// `to` (art standing in for `from`: its outlines, its art) with `from`'s name, transparency,
-/// opacity mask and effects.
+/// `to` (art standing in for `from`: its outlines, its art) with `from`'s name, visibility,
+/// transparency, opacity mask, mark of a graph's copy of a design and effects.
 fn carry_look(from: &Node, mut to: Node) -> Node {
     to.name = from.name.clone();
+    to.visible = from.visible;
     to.opacity = from.opacity;
     to.blend = from.blend;
     to.isolate = from.isolate;
     to.knockout = from.knockout;
     to.knockout_shape = from.knockout_shape;
     to.extras_mut().mask = from.extras().mask.clone();
+    to.extras_mut().design_mask_link = from.extras().design_mask_link;
+    if from.extras().graph_design_art {
+        to.extras_mut().graph_design_art = true;
+    }
     to.appearance.effects = from.appearance.effects.clone();
     to
 }
@@ -184,13 +229,25 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
     if PlacementBudget::refused() || !w.hooks.reserve.is_none_or(|reserve| reserve(0)) {
         return None;
     }
+    // The art generated from `n` below bends in the scope of `n`.
+    let w = &Warper { scope: w.scope.at(n), ..*w };
     if w.hidden {
         return map_plain_node(n, w);
     }
-    // Live generators use their source appearance before their output reaches this check.
+    // A hidden contour retains its effects, and a hidden clipping path still bakes its geometry effects.
     let hidden;
-    let w = if w.hooks.visible_appearance_only && (!n.visible || n.is_template()) {
-        hidden = Warper { hooks: Hooks { appearance: None, type_appearance: None, visible_appearance_only: false, ..w.hooks }, ..*w };
+    let w = if w.hooks.skips(n) {
+        hidden = Warper {
+            hooks: Hooks {
+                appearance: w.hooks.appearance.filter(|_| w.hooks.clipping),
+                type_appearance: None,
+                painted_hooks: None,
+                visible_appearance_only: false,
+                geometry_only: true,
+                ..w.hooks
+            },
+            ..*w
+        };
         &hidden
     } else {
         w
@@ -236,7 +293,7 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
                 return d.map_generated(&expanded_group_hooks(n, w.hooks), before);
             }
         }
-        NodeKind::Text(_) | NodeKind::SymbolInstance { .. } => {
+        NodeKind::Text(_) | NodeKind::SymbolInstance { .. } if !w.hooks.clipping || matches!(n.kind, NodeKind::Text(_)) => {
             if let Some(d) = deeper
                 && let Some(o) = w.hooks.outline_node(n)
             {
@@ -251,6 +308,7 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
     map_plain_node(n, w)
 }
 
+/// `n` itself through the warp of `w`, whose scope is that of `n`'s own mask and children.
 fn map_plain_node(n: &Node, w: &Warper) -> Option<Node> {
     // A warped vector node takes work even if another member later refuses the expansion.
     // Images reserve their mesh pieces separately.
@@ -265,8 +323,8 @@ fn map_plain_node(n: &Node, w: &Warper) -> Option<Node> {
         } else {
             0
         };
-        let unlinked = n.extras().mask.as_ref().filter(|m| !m.linked).map_or(0, |m| m.art.count_with_masks());
-        if !reserve(usize::from(!n.is_ruler_guide()) + members + unlinked) {
+        let kept = n.extras().mask.as_ref().filter(|m| !w.scope.moves(m)).map_or(0, |m| m.art.count_with_masks());
+        if !reserve(usize::from(!n.is_ruler_guide()) + members + kept) {
             return None;
         }
     }
@@ -277,10 +335,14 @@ fn map_plain_node(n: &Node, w: &Warper) -> Option<Node> {
     {
         out.appearance.warp_linear_gradients(b, &|p| affine_near(w.f, p, w.eps));
     }
-    // A linked opacity mask bends with the object it masks; an unlinked one stays where it is.
-    if let Some(m) = out.extras_if_any().and_then(|e| e.mask.as_mut()).filter(|m| m.linked) {
-        let hooks = w.hooks.child().with_clipping(|_| false);
-        m.art = Arc::new(map_node(&m.art, &Warper { hooks, ..*w })?);
+    // A linked opacity mask, and any mask of a design's copy in a graph, bends with the object it
+    // masks; another unlinked one stays where it is.
+    if let Some(m) = out.extras_if_any().and_then(|e| e.mask.as_mut()).filter(|m| w.scope.moves(m)) {
+        let hooks = w.hooks.mask_art();
+        // A disabled mask, and the mask of an object that paints nothing, keeps its art, which does
+        // not show, without generating more of it.
+        let hidden = w.hidden || hooks.geometry_only || (m.disabled && hooks.visible_appearance_only);
+        m.art = Arc::new(map_node(&m.art, &Warper { hidden, hooks, scope: w.scope.mask_art(), ..*w })?);
     }
     match &mut out.kind {
         NodeKind::Path { path, live, .. } => {
@@ -295,10 +357,18 @@ fn map_plain_node(n: &Node, w: &Warper) -> Option<Node> {
             // mask, mapped above, bends as other art does.
             let typed = Warper { hooks: Hooks { appearance: w.hooks.type_appearance, ..w.hooks }, ..*w };
             let w = if w.type_outlines && n.extras().type_outlines { &typed } else { w };
+            // The contours of a compound clipping path stay paths: baking the compound path applied
+            // their effects, and those on their own fills and strokes do not reshape the region.
+            let contours = Warper { hooks: Hooks { appearance: None, ..w.hooks }, ..*w };
+            let w = if w.hooks.clipping && matches!(n.kind, NodeKind::Compound { .. }) { &contours } else { w };
             let geometry_children = geometry_children(n);
             let clips = n.clips();
+            // In a clipping path, a clip group gives only its first member's region.
+            let visible_only = w.hooks.visible_appearance_only || w.hooks.geometry_only;
+            let region_only = visible_only && w.hooks.clipping && matches!(n.kind, NodeKind::Group { clip: true, .. });
             for (index, c) in children.iter_mut().enumerate() {
-                let hidden = w.hidden || (w.hooks.reserve.is_some() && index >= geometry_children && !c.visible);
+                let hidden =
+                    w.hidden || (index >= geometry_children && (region_only || w.hooks.skips(c) || (w.hooks.reserve.is_some() && !c.visible)));
                 let hooks = w.hooks.member(index == 0 && clips);
                 *c = Arc::new(map_node(c, &Warper { hidden, hooks, ..*w })?);
             }
@@ -801,7 +871,9 @@ fn expanded_group_from(n: &Node, expand: impl FnOnce() -> Vec<Node>) -> Node {
 }
 
 /// `n` evaluated into a group of `expanded`, with `n`'s id, name, visibility, lock, transparency
-/// and opacity mask. Its effects and other extras are left to the caller. A Repeater that expands
+/// and opacity mask, marked as a graph's copy of a design
+/// ([`crate::NodeExtras::graph_design_art`]) when `n` is one. Its effects and other extras are left
+/// to the caller. A Repeater that expands
 /// to one group ([`crate::RepeatSpec`]'s clip or distortion group) becomes that group, which keeps
 /// the boundary's distortion effects it carries.
 pub fn expanded_group_with_children(n: &Node, mut expanded: Vec<Node>) -> Node {
@@ -826,6 +898,10 @@ pub fn expanded_group_with_children(n: &Node, mut expanded: Vec<Node>) -> Node {
     }
     g.knockout_shape = n.knockout_shape;
     g.extras_mut().mask = n.extras().mask.clone();
+    g.extras_mut().design_mask_link = n.extras().design_mask_link;
+    if n.extras().graph_design_art {
+        g.extras_mut().graph_design_art = true;
+    }
     g
 }
 
@@ -848,7 +924,7 @@ pub fn expand_deep_mounted_hooks(n: &Node, hooks: Hooks) -> Node {
 }
 
 fn expand_deep_drawing(n: &Node, hooks: Hooks, keep_mounted: bool) -> Node {
-    if hooks.visible_appearance_only && (!n.visible || n.is_template()) {
+    if hooks.skips(n) {
         return n.clone();
     }
     let _generating = Generating::enter();
@@ -1346,6 +1422,61 @@ mod tests {
         let ordinary = expand_live(&envelope);
         let actual = expand_live_hooks(&envelope, Hooks { reserve: Some(&|_| true), ..Default::default() });
         assert_eq!(actual, ordinary[1..]);
+    }
+
+    /// An envelope bends the unlinked opacity mask of a graph's copy of a design with the copy, also
+    /// when the copy is type that is outlined first, and the bent art is still that copy. The mask
+    /// of the same art outside a graph stays.
+    #[test]
+    fn envelopes_bend_the_unlinked_masks_of_graph_designs() {
+        let square = |id| Node::path(NodeId(id), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        let outline = |n: &Node| matches!(n.kind, NodeKind::Text(_)).then(|| square(n.id.0));
+        let text = Node::new(NodeId(1), NodeKind::Text(Box::new(crate::TextObject::point(Point::ZERO, "a", crate::CharStyle::default()))));
+        for copy in [square(1), text] {
+            for in_graph in [true, false] {
+                let mut copy = copy.clone();
+                let mut mask = crate::OpacityMask::new(square(2), true);
+                mask.linked = false;
+                copy.extras_mut().mask = Some(Box::new(mask));
+                copy.extras_mut().graph_design_art = true;
+                let mut graph = Node::group(NodeId(3), vec![Arc::new(copy)]);
+                graph.extras_mut().graph = in_graph.then(Default::default);
+                let envelope = Node::new(
+                    NodeId(5),
+                    NodeKind::Envelope {
+                        content: vec![Arc::new(graph)],
+                        kind: Box::new(crate::EnvelopeKind::Warp {
+                            style: "arc".into(),
+                            bend: 35.0,
+                            h: 0.0,
+                            v: 0.0,
+                            horizontal: true,
+                            version: crate::live::WARP_NET,
+                        }),
+                        fidelity: 100.0,
+                        options: EnvelopeOptions::NEW,
+                        frame: Box::new(Affine::IDENTITY),
+                        editing: false,
+                    },
+                );
+                let art = Node::group(
+                    NodeId(6),
+                    expand_live_hooks(&envelope, Hooks { outline: Some(&outline), ..Default::default() }).into_iter().map(Arc::new).collect(),
+                );
+                let mut seen = 0;
+                art.walk(&mut |n| {
+                    let Some(mask) = n.extras().mask.as_deref() else { return };
+                    seen += 1;
+                    assert!(n.extras().graph_design_art, "the bent art is still the copy");
+                    assert!(!mask.linked);
+                    let still = square(2);
+                    assert!(n.path_data() != still.path_data(), "the copy is bent");
+                    let want = if in_graph { n.path_data() } else { still.path_data() };
+                    assert!(mask.art.path_data() == want, "in a graph: {in_graph}");
+                });
+                assert_eq!(seen, 1);
+            }
+        }
     }
 
     #[test]
