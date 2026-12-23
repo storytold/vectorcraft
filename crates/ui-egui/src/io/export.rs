@@ -1120,6 +1120,8 @@ pub(crate) struct JointAssets {
     folder: String,
     written: usize,
     snapshot: WriteSnapshot,
+    /// The assets removed while it waited for its turn in the queue, which are written too.
+    removed: Vec<u64>,
 }
 
 impl JointAssets {
@@ -1145,13 +1147,9 @@ impl JointAssets {
         // Before picture encoding, removed assets still invalidate the joint request.
         // An encoded batch owns its remaining output even if an asset is later removed.
         if self.export.is_some() {
-            let state = app.session.active().ok_or("no document")?;
-            for request in [&self.meshes, &self.pictures] {
-                for id in request["assets"].as_array().into_iter().flatten().filter_map(Value::as_u64) {
-                    if state.doc.asset(id).is_none() {
-                        return Err(crate::i18n::fmt(tl!("no such asset {id}"), &[("id", &id.to_string())]));
-                    }
-                }
+            app.session.active().ok_or("no document")?;
+            if let Some(id) = self.missing(app).into_iter().find(|id| !self.removed.contains(id)) {
+                return Err(crate::i18n::fmt(tl!("no such asset {id}"), &[("id", &id.to_string())]));
             }
         }
         let steps = WrittenStep::together(app, [("assets.export3D", self.meshes.clone()), ("assets.export", self.pictures.clone())], self.snapshot)?;
@@ -1242,6 +1240,19 @@ impl JointAssets {
         Ok(())
     }
 
+    /// The assets the request names that the document in front no longer has.
+    fn missing(&self, app: &VectorcraftApp) -> Vec<u64> {
+        let gone = |id: &u64| app.session.active().is_none_or(|state| state.doc.asset(*id).is_none());
+        let named = [&self.meshes, &self.pictures].into_iter().flat_map(|request| request["assets"].as_array().into_iter().flatten());
+        named.filter_map(Value::as_u64).filter(gone).collect()
+    }
+
+    /// Its turn in the queue came ([`background::queue`]): what was removed while it waited is still written.
+    pub(crate) fn after_waiting(mut self, app: &VectorcraftApp) -> Self {
+        self.removed = self.missing(app);
+        self
+    }
+
     pub(crate) fn ask(self, app: &mut VectorcraftApp, asking: ReplaceAsk, files: Vec<String>) -> Result<(), String> {
         let note = committed_note(self.written);
         asking.ask_noting(
@@ -1295,6 +1306,7 @@ pub(crate) fn stage_joint_assets(app: &mut VectorcraftApp, mut meshes: Value, pi
         folder,
         written: 0,
         snapshot: WriteSnapshot::capture(app),
+        removed: Vec::new(),
     })
 }
 

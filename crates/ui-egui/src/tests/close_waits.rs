@@ -278,6 +278,101 @@ fn a_window_without_graphics_closes_after_the_files_or_when_asked_again() {
     }
 }
 
+/// Such a close keeps a recovery copy of what was edited while it waited.
+#[test]
+fn a_window_without_graphics_keeps_copies_of_later_edits() {
+    let gate = Gate::default();
+    let (mut app, _) = app(gate.clone());
+    let store = recovery(&mut app);
+    start_save(&mut app, A);
+    assert!(app.graphics_lost("test"));
+    app.close_without_questions();
+    rect(&mut app);
+    release(&mut app, &gate);
+    assert!(matches!(app.close_decision(), CloseDecision::Close));
+    let st = app.session.active().unwrap();
+    let copy = st.recovery.as_ref().expect("the later edit has a copy");
+    assert!(st.is_dirty() && st.same_content(&copy.doc));
+    assert_eq!(copies(&store), 1);
+}
+
+/// A recovery store whose documents wait for the gate. Listing it opens the gate, so a test whose own thread uses the
+/// store while a document waits fails instead of hanging.
+struct HeldStore {
+    memory: MemoryStore,
+    gate: Gate,
+    entered: std::sync::mpsc::SyncSender<()>,
+    /// The store was listed after a document started to wait.
+    listed: std::sync::atomic::AtomicBool,
+    waiting: std::sync::atomic::AtomicBool,
+}
+
+impl RecoveryStore for HeldStore {
+    fn list(&self) -> Result<Vec<String>, String> {
+        use std::sync::atomic::Ordering::SeqCst;
+        if self.waiting.load(SeqCst) {
+            self.listed.store(true, SeqCst);
+            self.gate.open();
+        }
+        self.memory.list()
+    }
+    fn read(&self, name: &str) -> Result<Vec<u8>, String> {
+        self.memory.read(name)
+    }
+    fn write(&self, name: &str, bytes: &[u8]) -> Result<(), String> {
+        if name.ends_with(".vectorcraft") {
+            self.waiting.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = self.entered.try_send(());
+            self.gate.wait();
+            self.waiting.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+        self.memory.write(name, bytes)
+    }
+    fn remove(&self, name: &str) -> Result<(), String> {
+        self.memory.remove(name)
+    }
+    fn location(&self) -> String {
+        self.memory.location()
+    }
+    fn lock(&self, area: &str) -> Result<vectorcraft_engine::cmd::recovery::Lock, String> {
+        self.memory.lock(area)
+    }
+}
+
+/// A recovery copy that does not end holds neither the second close of a window without graphics nor Quit Without
+/// Waiting, which asks about the document that has no copy.
+#[test]
+fn a_stuck_recovery_copy_does_not_hold_the_app() {
+    for quit in [false, true] {
+        let gate = Gate::default();
+        let mut app = app(Gate::default()).0;
+        let (entered, stores) = std::sync::mpsc::sync_channel(1);
+        let store = Arc::new(HeldStore { memory: MemoryStore::default(), gate: gate.clone(), entered, listed: false.into(), waiting: false.into() });
+        app.session.recovery.set_store(store.clone());
+        // A frame does not look for copies left behind, which lists the store.
+        crate::recovery::set_checked(&mut app, true);
+        app.now_override = Some(0.0);
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        rect(&mut app);
+        crate::recovery::tick(&mut app, 0.0);
+        assert_eq!(crate::recovery::tick(&mut app, 1e6), 1);
+        stores.recv().unwrap();
+        if quit {
+            app.run("app.quit", json!({})).unwrap();
+            age(&mut app);
+            frame(&mut app);
+            press(&mut app, PromptChoice::Alternate);
+            assert!(asks_to_save(&app) && !app.quits());
+        } else {
+            app.close_without_questions();
+            app.close_without_questions();
+            assert!(matches!(app.close_decision(), CloseDecision::Close));
+        }
+        assert!(!store.listed.load(std::sync::atomic::Ordering::SeqCst), "quit: {quit}");
+        gate.open();
+    }
+}
+
 /// A control client's close answers after the file is written, as it did.
 #[test]
 fn a_control_clients_quit_replies_once_the_file_is_written() {
@@ -495,6 +590,98 @@ fn a_copy_holds_the_document_as_it_was() {
     assert_eq!(vectorcraft_format::load(&files.lock().unwrap()[0].1).unwrap().node_count(), nodes);
 }
 
+/// So does a copy asked for while an earlier save of the document waits in the queue.
+#[test]
+fn a_copy_behind_a_queued_save_holds_the_document_as_it_was() {
+    const C: &str = "/docs/c.vectorcraft";
+    let (mut app, held, files, _) = modified();
+    app.run("file.save", json!({})).unwrap();
+    app.run("file.save", json!({"path": B})).unwrap();
+    let asked = app.session.active().unwrap().doc.node_count();
+    app.run("file.saveCopy", json!({"path": C})).unwrap();
+    rect(&mut app);
+    held.open();
+    background::wait_all(&mut app);
+    let at = written(&files).iter().position(|path| path == C).expect("the copy was written");
+    assert_eq!(nodes(&files)[at], asked);
+}
+
+/// A copy asked for while the document's save in place waits in the queue follows that save and is not taken for it.
+#[test]
+fn a_copy_leaves_a_queued_save_in_place_its_result() {
+    let (mut app, held, files, _) = modified();
+    app.run("file.save", json!({"path": B})).unwrap();
+    rect(&mut app);
+    app.run("file.save", json!({})).unwrap();
+    app.run("file.saveCopy", json!({"path": "/docs/c.vectorcraft"})).unwrap();
+    held.open();
+    // The save in place compares its file on a thread before it writes.
+    while written(&files).len() < 4 {
+        background::wait_all(&mut app);
+        frame(&mut app);
+    }
+    background::wait_all(&mut app);
+    assert_eq!(written(&files), [A, B, B, "/docs/c.vectorcraft"]);
+    assert!(!app.session.active().unwrap().is_dirty(), "the save in place reports its own result: {}", app.ui.status);
+    app.run("file.save", json!({})).unwrap();
+}
+
+/// A copy replaces the file that an export asked for before it writes, whichever waits in the queue.
+#[test]
+fn a_copy_follows_the_export_queued_before_it() {
+    let (mut app, held, files, _) = modified();
+    app.run("file.save", json!({})).unwrap();
+    let write = |app: &mut VectorcraftApp| {
+        app.services.write_shared.as_ref().unwrap()("/docs/c.vectorcraft", b"export").unwrap();
+        Ok(Value::Null)
+    };
+    background::queue(&mut app, background::Waits::All, background::Kind::Export, "Exporting".into(), write).unwrap();
+    let r = app.run("file.saveCopy", json!({"path": "/docs/c.vectorcraft"})).unwrap();
+    assert_eq!((&r["queued"], &r["path"]), (&json!(true), &json!("/docs/c.vectorcraft")));
+    held.open();
+    background::wait_all(&mut app);
+    let files = files.lock().unwrap();
+    let copies: Vec<bool> = files.iter().filter(|(path, _)| path == "/docs/c.vectorcraft").map(|(_, bytes)| bytes == b"export").collect();
+    assert_eq!(copies, [true, false], "the export, then the copy");
+}
+
+/// Work that queued work puts back in the queue keeps its turn before the work asked for later.
+#[test]
+fn work_queued_again_keeps_its_turn() {
+    let gate = Gate::default();
+    let mut app = app(gate.clone()).0;
+    start_save(&mut app, A);
+    let order = std::rc::Rc::new(std::cell::RefCell::new(vec![]));
+    let note = |name: &'static str| {
+        let order = order.clone();
+        move |_: &mut VectorcraftApp| {
+            order.borrow_mut().push(name);
+            Ok(Value::Null)
+        }
+    };
+    let (waits, kind) = (background::Waits::Document, background::Kind::Export);
+    let first = note("first");
+    let again = move |app: &mut VectorcraftApp| background::queue(app, waits, kind, "Again".into(), first);
+    background::queue(&mut app, waits, kind, "First".into(), again).unwrap();
+    background::queue(&mut app, waits, kind, "Second".into(), note("second")).unwrap();
+    gate.open();
+    background::wait_all(&mut app);
+    assert_eq!(*order.borrow(), ["first", "second"]);
+}
+
+/// Quit chosen while a close waits for its save offers Quit Without Waiting.
+#[test]
+fn a_quit_during_a_waiting_close_shows_its_own_choices() {
+    let (mut app, held, _) = answered_save("file.close");
+    let _store = recovery(&mut app);
+    app.run("app.quit", json!({})).unwrap();
+    age(&mut app);
+    frame(&mut app);
+    press(&mut app, PromptChoice::Alternate);
+    assert!(app.quits(), "the app quits while the file is still held");
+    release(&mut app, &held);
+}
+
 /// Queued work that a dialog holds keeps its turn: a control client's save or export comes after it.
 #[test]
 fn a_control_client_does_not_overtake_held_work() {
@@ -655,6 +842,29 @@ fn a_second_save_follows_the_first() {
     assert_eq!(nodes[1], nodes[0] + 1, "the second file holds the later rectangle");
     let st = app.session.active().unwrap();
     assert!(!st.is_dirty() && st.path.as_deref() == Some(B));
+}
+
+/// A save asked for after Cancel Save, while the canceled one is still held by its file, waits in the queue: the window
+/// draws on, the document stays with its changes, and the queued save is listed.
+#[test]
+fn a_save_after_a_canceled_one_that_does_not_end_waits_in_the_queue() {
+    let (mut app, held, files, uid) = modified();
+    app.run("file.saveCopy", json!({"path": "/docs/c.vectorcraft"})).unwrap();
+    assert_eq!(app.run("file.cancelSave", json!({})).unwrap()["cancelled"], 1);
+    let r = at_once(&mut app, &held, |app| {
+        let r = app.run("file.saveAs", json!({"path": B})).unwrap();
+        frame(app);
+        frame(app);
+        r
+    });
+    assert_eq!(r, json!({"background": true, "queued": true}));
+    assert_eq!(app.background.queued_labels().collect::<Vec<_>>(), ["Saving b.vectorcraft"]);
+    assert_eq!(uids(&app), [uid]);
+    assert!(app.session.active().unwrap().is_dirty());
+    held.open();
+    background::wait_all(&mut app);
+    assert_eq!(written(&files).last().map(String::as_str), Some(B));
+    assert!(!app.session.active().unwrap().is_dirty(), "{}", app.ui.status);
 }
 
 /// Save pressed again and again while the document's file is written saves it once more, with the last edit.

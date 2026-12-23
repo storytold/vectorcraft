@@ -462,6 +462,68 @@ fn a_canceled_save_before_packaging_writes_no_package() {
     assert!(app.session.active().unwrap().is_dirty(), "the save was canceled");
 }
 
+/// Cancel Export drops a package that waits for the document's save, and the save goes on.
+#[test]
+fn cancel_export_drops_a_package_that_waits_for_its_save() {
+    for background_export in [true, false] {
+        let dir = Folder::new("canceled-package");
+        let gate = Gate::default();
+        let (mut app, files) = saved_with_worker(&dir, &gate);
+        app.session.execute("prefs.set", &json!({"values": {"backgroundExport": background_export}})).unwrap();
+        let out = dir.path("out");
+        app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+        package_dialog(&mut app, &out);
+        assert_eq!(reply(&mut app).unwrap()["background"], true);
+        assert!(app.background.running(background::Kind::Export), "Cancel Export is available");
+        app.run("file.cancelExport", json!({})).unwrap();
+        gate.open();
+        background::wait_all(&mut app);
+        assert_eq!(written(&files), [dir.path("card.vectorcraft")], "Background Export {background_export}");
+        assert!(!std::path::Path::new(&out).join("card Folder").exists(), "Background Export {background_export}");
+        assert!(!app.session.active().unwrap().is_dirty(), "the save was written");
+    }
+}
+
+/// A package of a modified document that waits for an earlier save holds the document as it was at OK.
+#[test]
+fn a_package_behind_an_earlier_save_holds_the_document_as_it_was() {
+    let dir = Folder::new("behind-save");
+    let gate = Gate::default();
+    let (mut app, _) = saved_with_worker(&dir, &gate);
+    let out = dir.path("out");
+    let rect = json!({"x": 0, "y": 0, "width": 10, "height": 10});
+    app.run("shape.rectangle", rect.clone()).unwrap();
+    app.run("file.save", json!({})).unwrap();
+    app.run("shape.rectangle", rect.clone()).unwrap();
+    package_dialog(&mut app, &out);
+    assert_eq!(reply(&mut app).unwrap()["queued"], true);
+    let nodes = app.session.active().unwrap().doc.node_count();
+    app.run("shape.rectangle", rect).unwrap();
+    gate.open();
+    background::wait_all(&mut app);
+    let packaged = std::path::Path::new(&out).join("card Folder/card.vectorcraft");
+    assert_eq!(vectorcraft_format::load(&std::fs::read(packaged).unwrap()).unwrap().node_count(), nodes, "{}", app.ui.status);
+}
+
+/// A package asked for while a Save As is written is named by the file the document then has.
+#[test]
+fn a_package_behind_a_save_as_takes_the_new_file_name() {
+    let dir = Folder::new("behind-save-as");
+    let gate = Gate::default();
+    let (mut app, _) = saved_with_worker(&dir, &gate);
+    let out = dir.path("out");
+    app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+    app.run("file.saveAs", json!({"path": dir.path("second.vectorcraft")})).unwrap();
+    package_dialog(&mut app, &out);
+    assert_eq!(reply(&mut app).unwrap()["queued"], true);
+    gate.open();
+    background::wait_all(&mut app);
+    let root = std::path::Path::new(&out).join("card Folder");
+    assert!(root.join("second.vectorcraft").is_file() && !root.join("card.vectorcraft").exists(), "{}", app.ui.status);
+    let report = std::fs::read_to_string(root.join("second Report.txt")).unwrap();
+    assert!(report.contains("Name: second.vectorcraft") && !report.contains("card.vectorcraft"), "{report}");
+}
+
 /// A package that an automation request confined to its roots asks for, started once the
 /// document's background save is written, is still confined to those roots, though the save's
 /// result arrives outside the request.

@@ -2230,7 +2230,7 @@ fn write_queued(
 ) -> Result<Value, String> {
     let r = write_plan(app, plan, again, retry, automatic);
     #[cfg(not(target_arch = "wasm32"))]
-    if writes(app, uid) {
+    if writes(app, uid) && !app.background.has_flow(uid) {
         return settle(app, uid, r);
     }
     #[cfg(target_arch = "wasm32")]
@@ -2248,7 +2248,8 @@ fn writes(app: &VectorcraftApp, uid: u64) -> bool {
 /// the document's own or asks about it.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn flow_asks(app: &VectorcraftApp, uid: u64) -> bool {
-    app.saves.flows.get(&uid).is_some_and(|flow| flow.is_busy() && flow.running_write().is_none())
+    // A comparison whose answer is not taken yet writes nothing either.
+    app.saves.checks.contains_key(&uid) || app.saves.flows.get(&uid).is_some_and(|flow| flow.is_busy() && flow.running_write().is_none())
 }
 
 /// Write a planned save through the services and report it in the status bar.
@@ -2277,22 +2278,25 @@ fn write_plan(
         return Err(NO_FILE_TO_SAVE.into());
     }
     // Saves of one document finish in order: this one starts once the document's jobs are done. A copy
-    // written in the background follows them there, from the document as it is now.
-    let copies = !plan.retargets()
-        && app.session.prefs.background_save
-        && app.ui.recording.is_none()
-        && !background::answers_client(app)
-        && !app.background.queued_for(uid);
+    // written in the background follows them there, or the saves and exports in the queue, from the
+    // document as it is now.
+    let copies = !plan.retargets() && app.session.prefs.background_save && app.ui.recording.is_none() && !background::answers_client(app);
     if !copies && background::queues(app, Waits::Document) {
         let label = format!("Saving {}", plan.path.as_deref().map_or_else(|| plan.name.clone(), fileio::file_name));
-        return background::queue(app, Waits::Document, background::Kind::Save, label, move |app| {
-            write_queued(app, uid, plan, again, retry, automatic)
-        });
+        #[cfg(not(target_arch = "wasm32"))]
+        let flow = writes(app, uid) && !app.background.has_flow(uid);
+        let reply =
+            background::queue(app, Waits::Document, background::Kind::Save, label, move |app| write_queued(app, uid, plan, again, retry, automatic))?;
+        #[cfg(not(target_arch = "wasm32"))]
+        if flow {
+            app.background.queued_flow();
+        }
+        return Ok(reply);
     }
     let occupied = (automatic && app.services.host_bridge).then(|| other_host_names(app, Some(uid)).collect::<HashSet<_>>());
     // The flow's write this save runs, if any: its result is reported by the write's id.
     #[cfg(not(target_arch = "wasm32"))]
-    let write_id = app.saves.flows.get(&uid).and_then(SaveFlow::running_write).filter(|_| !app.background.runs_flow(uid));
+    let write_id = app.saves.flows.get(&uid).and_then(SaveFlow::running_write).filter(|_| !app.background.has_flow(uid));
     #[cfg(not(target_arch = "wasm32"))]
     let flow = write_id.is_some();
     #[cfg(target_arch = "wasm32")]
@@ -2446,7 +2450,9 @@ fn write_plan(
     let failed = target.clone().unwrap_or_default();
     // The status line before the save starts: on the worker, the save sets one line ("<label>…")
     // right after this; written right away, it sets none before `then` runs.
-    let (sets, started_line) = (app.ui.status_sets, format!("{label}…"));
+    // A copy that waits in the queue notes it when it starts.
+    let (sets, started_line) = (std::rc::Rc::new(std::cell::Cell::new(app.ui.status_sets)), format!("{label}…"));
+    let starting_sets = sets.clone();
     // The read-only fallback's picker takes over the save: its end is the save's end.
     let handed = std::rc::Rc::new(std::cell::Cell::new(false));
     let handing = handed.clone();
@@ -2472,7 +2478,7 @@ fn write_plan(
         if r.get("cancelled").and_then(Value::as_bool) == Some(true) {
             // A line set since Cancel Save (another command's, another job's) stays.
             let owned = cancel_line_shown(app);
-            if owned || background::status_unchanged(app, sets, &started_line) {
+            if owned || background::status_unchanged(app, sets.get(), &started_line) {
                 app.status(SAVE_CANCELED);
             }
             if owned {
@@ -2504,7 +2510,7 @@ fn write_plan(
         // that came once the file was being replaced said it was canceled: the file is saved, which
         // replaces that line while it is still shown, and only then.
         let owned = asked.cancelled() && cancel_line_shown(app);
-        if owned || background::status_unchanged(app, sets, &started_line) {
+        if owned || background::status_unchanged(app, sets.get(), &started_line) {
             report_saved(app, &path, &r);
         }
         if owned {
@@ -2527,10 +2533,32 @@ fn write_plan(
         out
     };
     let source = app.session.active().filter(|st| retargets && st.uid == uid).map(|st| st.doc.clone());
-    let mut r = background::run_saving(app, enabled, label, uid, progress, work, then)?;
-    if r["background"] == true {
-        app.background.note_save(source, flow);
-    }
+    let queued_label = label.clone();
+    let start = move |app: &mut VectorcraftApp| {
+        starting_sets.set(app.ui.status_sets);
+        let r = background::run_saving(app, enabled, label, uid, progress, work, then)?;
+        if r["background"] == true {
+            app.background.note_save(source, flow);
+        }
+        Ok(r)
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let behind = copies && app.background.queued_for(uid);
+    #[cfg(target_arch = "wasm32")]
+    let behind = false;
+    let mut r = if behind {
+        let r = background::queue(app, Waits::Document, background::Kind::Save, queued_label, start)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            app.background.queued_copy();
+            if flow {
+                app.background.queued_flow();
+            }
+        }
+        r
+    } else {
+        start(app)?
+    };
     if let Some(path) = target.filter(|_| r.get("path").is_none()) {
         r["path"] = json!(path);
     }

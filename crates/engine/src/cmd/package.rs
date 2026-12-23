@@ -571,6 +571,8 @@ pub struct Package {
     stem: String,
     name: String,
     root: Option<PathBuf>,
+    /// The document's name in `info`.
+    title: String,
     info: Option<String>,
     doc: std::sync::Arc<Document>,
     /// The read roots in force where the package was prepared: [`Package::write`] collects under
@@ -625,10 +627,24 @@ fn prepare(s: &mut Session, p: &Value) -> Result<Package> {
     let doc = if let std::borrow::Cow::Owned(kept) = super::fileio::with_readable_settings_folder(&doc) { std::sync::Arc::new(kept) } else { doc };
     let links_from = s.doc()?.links_from.clone().unwrap_or_else(|| doc_path.clone());
     let scope = crate::file_access::ScopeHandle::capture();
-    Ok(Package { o, doc_path, links_from, stem, name, root, info, doc, scope, replace_check: None })
+    let title = s.doc()?.title();
+    Ok(Package { o, doc_path, links_from, stem, name, root, title, info, doc, scope, replace_check: None })
 }
 
 impl Package {
+    /// The package with the artwork, and the report's Document Info text, of the one prepared `earlier`.
+    /// Its names and paths stay, as a save that ended in between left them, and the text names the document as it is
+    /// named now.
+    pub fn holding(self, earlier: Self) -> Self {
+        let renamed = |text: String| {
+            ["Document Info: ", "\nName: "].iter().fold(text, |text, label| {
+                let (was, now) = (format!("{label}{}\n", earlier.title), format!("{label}{}\n", self.title));
+                text.replacen(&was, &now, 1)
+            })
+        };
+        Self { info: earlier.info.map(renamed), doc: earlier.doc, ..self }
+    }
+
     /// The package, whose [`Package::write`] writes nothing into a folder and replies
     /// `{replaces: [path…]}` when `check` holds for files it would write there.
     pub fn asking(self, check: Option<ReplaceCheck>) -> Self {
@@ -659,7 +675,7 @@ fn collect_and_write(
     write: &mut dyn FnMut(&str, &[u8]) -> Result<()>,
     destinations: &mut Option<PackageDestinations>,
 ) -> Result<Value> {
-    let Package { o, doc_path, links_from, stem, name, root, info, doc: original, scope: _, replace_check } = package;
+    let Package { o, doc_path, links_from, stem, name, root, title: _, info, doc: original, scope: _, replace_check } = package;
     let mut doc = (*original).clone();
     let doc_name = format!("{stem}.{}", vectorcraft_format::EXTENSION);
     let base = LinkBase { doc: Some(&doc_path), relative: Some(&links_from), alternate: None };

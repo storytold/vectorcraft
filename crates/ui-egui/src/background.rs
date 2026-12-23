@@ -264,9 +264,13 @@ struct Queued {
     doc: u64,
     /// Open the file it saves in the system viewer ([`crate::io::save::view_written`]).
     view: bool,
-    /// Tells a repeated request apart from another one ([`queue_once`]); empty for work that is never the same.
+    /// Tells a repeated request apart from another one ([`queue_once`]); empty for work that is never the same and
+    /// does not wait for a save that compares its file.
     #[cfg(not(target_arch = "wasm32"))]
     key: String,
+    /// It runs the write of its document's save flow ([`Background::has_flow`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    flow: bool,
     /// The file-access scope of the request.
     scope: ScopeHandle,
     /// A control client asked for it.
@@ -281,8 +285,9 @@ struct Queued {
 pub struct Background {
     /// The saves and exports that wait for jobs in progress, in the order they were asked for.
     queue: Vec<Queued>,
-    /// A queued save or export is starting: it does not wait for those behind it in the queue.
-    from_queue: bool,
+    /// The place in the queue of the save or export that is starting: it does not wait for those behind
+    /// it, and what it queues itself takes this place.
+    from_queue: Option<usize>,
     /// The queued work that is starting was asked for before the action that records now: the files it
     /// writes are not steps of it.
     pub(crate) unrecorded: bool,
@@ -320,13 +325,6 @@ impl Background {
         self.busy_with(uid) || self.jobs.iter().any(|j| j.owner == Some(uid))
     }
 
-    /// Notes that the last job started writes files of document `uid`.
-    pub(crate) fn owned_by(&mut self, uid: u64) {
-        if let Some(job) = self.jobs.last_mut() {
-            job.owner = Some(uid);
-        }
-    }
-
     /// Is a job reading document `uid` still running?
     pub(crate) fn running_for(&self, uid: u64) -> bool {
         self.jobs.iter().any(|j| j.doc == Some(uid))
@@ -348,8 +346,38 @@ impl Background {
     }
 
     /// Is a save or an export of document `uid` queued before one asked for now?
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn queued_for(&self, uid: u64) -> bool {
-        !self.from_queue && self.queue.iter().any(|q| q.doc == uid)
+        self.from_queue.is_none() && self.queue.iter().any(|q| q.doc == uid)
+    }
+
+    /// Is the write of document `uid`'s save flow running or queued?
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn has_flow(&self, uid: u64) -> bool {
+        self.runs_flow(uid) || self.queue.iter().any(|q| q.doc == uid && q.flow)
+    }
+
+    /// Notes that the save just queued runs the write of its document's save flow.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn queued_flow(&mut self) {
+        if let Some(queued) = self.just_queued() {
+            queued.flow = true;
+        }
+    }
+
+    /// Notes that the copy just queued also waits while a save before it compares its file or asks about it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn queued_copy(&mut self) {
+        if let Some(queued) = self.just_queued() {
+            queued.key = "copy".into();
+        }
+    }
+
+    /// The save or export [`queue_for`] put in the queue last.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn just_queued(&mut self) -> Option<&mut Queued> {
+        let next = self.from_queue.unwrap_or(self.queue.len());
+        self.queue.get_mut(next.checked_sub(1)?)
     }
 
     /// Is `st` being saved to its own file as it is now, with no edits since the save started?
@@ -580,16 +608,16 @@ pub(crate) fn queues(app: &mut VectorcraftApp, waits: Waits) -> bool {
     let Some(doc) = app.session.active().map(|st| st.uid) else { return false };
     let bg = &app.background;
     let busy = match waits {
-        Waits::Document if bg.from_queue => bg.running_for(doc),
+        Waits::Document if bg.from_queue.is_some() => bg.running_for(doc),
         Waits::Document => bg.busy_with(doc),
-        Waits::All => !bg.jobs.is_empty() || (!bg.from_queue && !bg.queue.is_empty()),
+        Waits::All => !bg.jobs.is_empty() || (bg.from_queue.is_none() && !bg.queue.is_empty()),
     };
     // The file of a recorded step is written before the command returns, as `write_plan` does without earlier jobs.
     if busy && (answers_client(app) || app.ui.recording.is_some()) {
         wait_all_behind(app);
         // Queued work that a dialog or a drag holds keeps its turn.
         let bg = &app.background;
-        return !bg.from_queue
+        return bg.from_queue.is_none()
             && match waits {
                 Waits::Document => bg.busy_with(doc),
                 Waits::All => !bg.queue.is_empty(),
@@ -637,14 +665,15 @@ pub(crate) fn queue_once(
     may_queue(app)?;
     if !app.background.queue.iter().any(|q| q.doc == doc && q.key == key) {
         queue_for(app, doc, waits, kind, label, start);
-        if let Some(added) = app.background.queue.last_mut() {
+        if let Some(added) = app.background.just_queued() {
             added.key = key;
         }
     }
     Ok(queued_reply())
 }
 
-/// [`queue`] for document `doc`, which need not be in front.
+/// [`queue`] for document `doc`, which need not be in front. Work queued by queued work that is starting
+/// comes before the work that was queued behind it.
 pub(crate) fn queue_for(
     app: &mut VectorcraftApp,
     doc: u64,
@@ -656,7 +685,7 @@ pub(crate) fn queue_for(
     let allowance = crate::io::save::take_allowance(app);
     let scope = ScopeHandle::capture();
     let automated = app.automation_asked();
-    app.background.queue.push(Queued {
+    let queued = Queued {
         waits,
         kind,
         label,
@@ -664,11 +693,19 @@ pub(crate) fn queue_for(
         view: false,
         #[cfg(not(target_arch = "wasm32"))]
         key: String::new(),
+        #[cfg(not(target_arch = "wasm32"))]
+        flow: false,
         scope,
         automated,
         allowance,
         start: Box::new(start),
-    });
+    };
+    let bg = &mut app.background;
+    let at = bg.from_queue.unwrap_or(bg.queue.len()).min(bg.queue.len());
+    bg.queue.insert(at, queued);
+    if bg.from_queue.is_some() {
+        bg.from_queue = Some(at + 1);
+    }
     if let Some(ctx) = &app.ui_ctx {
         ctx.request_repaint();
     }
@@ -685,7 +722,7 @@ fn start_queued(app: &mut VectorcraftApp) -> bool {
     let mut started = false;
     while let Some(i) = (0..app.background.queue.len()).find(|i| ready(app, *i)) {
         let queued = app.background.queue.remove(i);
-        run_queued(app, queued);
+        run_queued(app, i, queued);
         started = true;
     }
     started
@@ -699,16 +736,16 @@ fn ready(app: &VectorcraftApp, i: usize) -> bool {
         Waits::All => !bg.jobs.is_empty() || !before.is_empty(),
         Waits::Document => bg.running_for(queued.doc) || before.iter().any(|q| q.doc == queued.doc),
     };
-    // A save that starts a flow follows the one that still compares its file or asks about it.
+    // A save that starts a flow, or a copy, follows the save that still compares its file or asks about it.
     #[cfg(not(target_arch = "wasm32"))]
     let busy = busy || (!queued.key.is_empty() && crate::io::save::flow_asks(app, queued.doc));
     !busy && !crate::io::save::held(app, queued.doc)
 }
 
-/// Run queued work with its document in front. The document that was in front comes back unless the
-/// work asks a question first. The work was asked for before the request being answered and the action
-/// that records now, so neither takes it for its own.
-fn run_queued(app: &mut VectorcraftApp, queued: Queued) {
+/// Run queued work, taken from place `at` of the queue, with its document in front. The document that was
+/// in front comes back unless the work asks a question first. The work was asked for before the request
+/// being answered and the action that records now, so neither takes it for its own.
+fn run_queued(app: &mut VectorcraftApp, at: usize, queued: Queued) {
     let Queued { doc, scope, automated, allowance, start, view, .. } = queued;
     let position = |app: &VectorcraftApp, uid: u64| app.session.documents().iter().position(|d| d.uid == uid);
     let Some(index) = position(app, doc) else {
@@ -716,7 +753,7 @@ fn run_queued(app: &mut VectorcraftApp, queued: Queued) {
         return;
     };
     let front = app.session.active().map(|d| d.uid).filter(|front| *front != doc);
-    let was = std::mem::replace(&mut app.background.from_queue, true);
+    let was = app.background.from_queue.replace(at);
     let answering = std::mem::take(&mut app.ui.answering_control);
     let foreground = std::mem::take(&mut app.background.foreground);
     let recording = app.ui.recording.take();

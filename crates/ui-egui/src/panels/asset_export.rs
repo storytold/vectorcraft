@@ -363,17 +363,20 @@ pub(super) fn write_assets(app: &mut VectorcraftApp, meshes: Option<Value>, pict
         let asking = io::ReplaceAsk::new(app, "");
         let staged = io::export::stage_joint_assets(app, m.clone(), p.clone())?;
         staged.validate_destinations()?;
-        let write = move |app: &mut VectorcraftApp| {
+        let write = move |app: &mut VectorcraftApp, staged: io::export::JointAssets| {
             let files = staged.replaced(&asking);
             if files.is_empty() { staged.write(app, asking) } else { staged.ask(app, asking, files) }
         };
         // The files of the exports and saves started before are there by then.
         if background::queues(app, Waits::All) {
             let label = format!("Exporting {}", vectorcraft_engine::cmd::fileio::file_name(p["folder"].as_str().unwrap_or_default()));
-            let start = move |app: &mut VectorcraftApp| write(app).map(|()| Value::Null);
+            let start = move |app: &mut VectorcraftApp| {
+                let staged = staged.after_waiting(app);
+                write(app, staged).map(|()| Value::Null)
+            };
             return background::queue(app, Waits::All, background::Kind::Export, label, start).map(drop);
         }
-        return write(app);
+        return write(app, staged);
     }
     write_both(app, meshes, pictures, &[])
 }

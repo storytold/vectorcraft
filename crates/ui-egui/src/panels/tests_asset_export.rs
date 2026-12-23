@@ -1723,9 +1723,18 @@ fn joint_exports_follow_a_save_being_written() {
     assert!(!waited.get(), "the interface waited for the save");
     let written = || ["Box.usda", "Flat.png"].map(|name| dir.join(name).is_file());
     assert_eq!((written(), app.background.queued_labels().count()), ([false; 2], 1));
+    // The files hold what the assets were at the request, also when one is removed since.
+    app.run("assets.remove", json!({"ids": [picture]})).unwrap();
+    let older = b"older".to_vec();
+    std::fs::write(dir.join("Flat.png"), &older).unwrap();
+    app.services.exists = Some(std::sync::Arc::new(|path| std::path::Path::new(path).exists()));
     gate.open();
     crate::background::wait_all(&mut app);
+    assert!(crate::dialogs::confirm::open_replace_files(&app).is_some(), "{}", app.ui.status);
+    crate::tests::picks::answer_replace(&mut app, true);
+    crate::background::wait_all(&mut app);
     assert_eq!(written(), [true; 2], "{}", app.ui.status);
+    assert_ne!(std::fs::read(dir.join("Flat.png")).unwrap(), older);
 }
 
 /// A CMYK Gray asset, kept unchanged while its rendering inputs vary.

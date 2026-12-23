@@ -32,6 +32,9 @@ const SAVING: &str = "saving";
 /// The key of the prompt shown while a close or Quit waits for files still being written.
 const WAITS: &str = "closeWaits";
 
+/// How long the recovery copies made before the app closes wait for one being written in the background.
+const COPY_WAIT: std::time::Duration = std::time::Duration::from_millis(if cfg!(test) { 100 } else { 2000 });
+
 /// The prompt of a close that waits: Continue in Background hides it and the close still follows,
 /// Quit Without Waiting quits now, and Cancel gives up the close.
 pub(crate) struct WaitPrompt(pub(crate) StandardPrompt);
@@ -205,12 +208,14 @@ pub(crate) fn quit_waits(app: &mut VectorcraftApp) -> bool {
 }
 
 /// What the prompt is about now: a close whose Save answer is being written, else Close All or
-/// Quit, else the first document that waits to close.
+/// Quit, else the first document that waits to close. A Quit asked for during that close shows its
+/// own choices.
 fn subject(app: &VectorcraftApp) -> Option<Subject> {
-    if let Some(closing) = &app.closing {
-        return closing.saving.map(|uid| (closing.then, Some(uid)));
-    }
     let waiting = &app.close_waits;
+    if let Some(closing) = &app.closing {
+        let then = waiting.all.filter(|then| *then == Then::Quit).unwrap_or(closing.then);
+        return closing.saving.map(|uid| (then, Some(uid)));
+    }
     waiting.all.map(|then| (then, None)).or_else(|| waiting.docs.first().map(|uid| (Then::Close, Some(*uid))))
 }
 
@@ -376,9 +381,20 @@ fn quit_unseen(app: &mut VectorcraftApp) {
     if !any_dirty(app) && app.background.idle() {
         // Nothing unsaved is left: no recovery copies either.
         vectorcraft_engine::cmd::recovery::forget_all(&mut app.session);
+    } else {
+        copy_changes(app);
     }
     app.close_waits.quit_now = true;
     app.ui.status = "quit".into();
+}
+
+/// Writes recovery copies of the changes made since the last ones, before the app closes without a
+/// question about them. A copy still being written in the background may never end: they wait for it
+/// for [`COPY_WAIT`] at most.
+fn copy_changes(app: &mut VectorcraftApp) {
+    if let Err(e) = vectorcraft_engine::cmd::recovery::save_within(&mut app.session, COPY_WAIT) {
+        log::warn!("vectorcraft: no recovery copies before quitting: {e}");
+    }
 }
 
 /// The drawing or its SVG Source editor has edits that still need saving.
@@ -425,10 +441,8 @@ fn close_all_then(app: &mut VectorcraftApp, then: Then) -> Result<Value, String>
     }
     finish_tool_edit(app);
     // The save that is not waited for may never end.
-    if then == Then::QuitNow
-        && let Err(e) = app.session.execute("file.recovery.save", &json!({}))
-    {
-        log::warn!("vectorcraft: no recovery copies before quitting without waiting: {e}");
+    if then == Then::QuitNow {
+        copy_changes(app);
     }
     if let Some(i) = app.session.documents().iter().position(|d| must_ask(app, d, then)) {
         return ask(app, i, then);
