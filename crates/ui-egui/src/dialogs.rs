@@ -18,6 +18,7 @@ pub mod brush_delete;
 pub mod brush_options;
 pub mod brush_replace_art;
 pub mod bullets_numbering;
+mod centerline_preview;
 pub mod char_style_options;
 pub mod check_spelling;
 pub mod circle_options;
@@ -27,6 +28,7 @@ pub mod color_group_options;
 pub mod color_guide_options;
 pub(crate) mod color_picker;
 pub(crate) mod command;
+pub(crate) mod compare_fonts;
 pub mod composite_fonts;
 pub mod confirm;
 pub mod corners;
@@ -236,6 +238,8 @@ mod tests_plugin_fields;
 mod tests_plugin_generate;
 #[cfg(test)]
 mod tests_plugin_import;
+#[cfg(test)]
+mod tests_plugin_tool;
 #[cfg(test)]
 mod tests_raster_formats;
 #[cfg(test)]

@@ -13,6 +13,7 @@ mod composite;
 mod file_fonts;
 mod fragment;
 mod kinsoku_set;
+mod mojikumi_set;
 mod object;
 mod para_style;
 mod runs;
@@ -36,6 +37,7 @@ pub use file_fonts::{FILE_FONT_MIME, FileFont, FileFontFace, FileFonts, MAX_FILE
 pub use fragment::TypeFragment;
 pub(crate) use kinsoku_set::read_sets as read_kinsoku_sets;
 pub use kinsoku_set::{KINSOKU_BUILT_IN, KINSOKU_CATEGORY_MAX, KINSOKU_NAME_MAX, KINSOKU_SEQUENCE, KINSOKU_SETS_MAX, KinsokuSet};
+pub use mojikumi_set::{MojikumiClass, MojikumiSet, MojikumiSpacing};
 pub use para_style::{
     Burasagari, Composer, FirstBaseline, HyphenationOptions, JustificationOptions, Justify, Kashida, Kinsoku, KinsokuShoriType, LeadingModel,
     Mojikumi, ParaDirection, ParaStyle, SingleWordJustify,

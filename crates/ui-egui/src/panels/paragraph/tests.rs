@@ -464,6 +464,20 @@ fn kinsoku_set_shows_a_custom_set_by_name() {
     assert!(!bunri_kinshi_item(&app).0);
 }
 
+/// The Mojikumi Set menu shows a paragraph's custom set as the document's entry only when the two
+/// are the same: not for another document's set of the same name.
+#[test]
+fn mojikumi_menu_shows_no_entry_for_another_set_of_the_same_name() {
+    let (mut app, id) = editing_text("A1");
+    app.run("type.mojikumiSets.set", json!({"sets": [{"name": "Editorial", "base": "none"}]})).unwrap();
+    app.run("text.setFormat", json!({"id": id, "mojikumi": "Editorial"})).unwrap();
+    app.session.set_tool_option("selectAll", &json!(true));
+    let own = app.session.active().unwrap().doc.mojikumi_sets.clone();
+    assert_eq!(current_mojikumi_entry(&app, &own), Some(mojikumi_sets().len()));
+    let other = [vectorcraft_doc::MojikumiSet::new("Editorial".into(), Mojikumi::LineEndHalf)];
+    assert_eq!(current_mojikumi_entry(&app, &other), None);
+}
+
 /// The Mojikumi Set menu lists None, the four other predefined sets and Line-end Punctuation Half
 /// Width, each under its own label in English and in Japanese. Each entry sets the selected
 /// paragraphs' set in one undo step and is shown as the current set; paragraphs with different
