@@ -1285,15 +1285,21 @@ impl<'a> Reader<'a> {
     /// file names it.
     fn paints_with(&self, name: &str) -> bool {
         use crate::import::ai::palette::Cell;
-        use crate::import::ai::style::StyleItem;
         let swatch = |e: &crate::import::ai::palette::Entry| matches!(&e.cell, Cell::Pattern(p) if p == name);
-        let item = |i: &StyleItem| match i {
-            StyleItem::Pattern { name: p, .. } | StyleItem::Stroke { pattern: Some((p, ..)), .. } => p == name,
-            _ => false,
-        };
         self.painted_patterns.contains(name)
             || self.palette.swatches.iter().chain(self.palette.groups.iter().flat_map(|(_, s)| s)).any(swatch)
-            || self.styles.values().any(|st| st.items.iter().chain(&st.simple_pattern).chain(st.one_paint.iter().flatten().flatten()).any(item))
+            || self.style_patterns().any(|p| p == name)
+    }
+
+    /// The patterns the file's art styles paint with, by their names in the file.
+    pub(super) fn style_patterns(&self) -> impl Iterator<Item = &String> {
+        use crate::import::ai::style::StyleItem;
+        self.styles.values().flat_map(|st| st.items.iter().chain(&st.simple_pattern).chain(st.one_paint.iter().flatten().flatten())).filter_map(|i| {
+            match i {
+                StyleItem::Pattern { name, .. } | StyleItem::Stroke { pattern: Some((name, ..)), .. } => Some(name),
+                _ => None,
+            }
+        })
     }
 
     /// The swatches of the file's named colors and patterns, added to `doc`'s, and the new name of

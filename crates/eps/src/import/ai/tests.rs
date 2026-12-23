@@ -15323,6 +15323,39 @@ fn the_copies_of_a_files_graphs_have_one_limit() {
     assert_eq!(art(&s.doc).last().map(|n| n.extras().graph.is_some()), Some(true));
 }
 
+/// Graphs that name one design and stay plain art take its objects once from the file's limit: made for
+/// each of these graphs, the design would be 5,700,000 objects, past the 4,000,000 a file may hold.
+#[test]
+fn graphs_that_stay_plain_make_their_design_once() {
+    let square = rect_path(0.0, 0.0, 20.0, 20.0);
+    let squares = format!("{square}f\n").repeat(1_900);
+    let setup = format!("%AI3_BeginPattern: (Bars)\n(Bars) 0 0 20 20\n0 A\n0 Xw\n{RED}{squares}E\n%AI3_EndPattern\n");
+    let graph = designed_columns("%_(Bars) 6 16 0 GD\n%_1 2 Gx\n%_GX\n");
+    // Its axes are drawn off the plot's edges.
+    let plain = graph.replace("100 200 m\n100 100 L\n300 100 L\n", "100 200 m\n120 120 L\n300 120 L\n");
+    assert_ne!(plain, graph);
+    let s = pattern_read7(&setup, &layer7("Graph", &format!("{}{graph}", plain.repeat(3_000))));
+    assert_eq!(art(&s.doc).len(), 3_001);
+    assert_eq!(live_graphs(&s.doc).0.len(), 1);
+    assert_eq!(s.doc.graph_designs.len(), 1);
+    assert!(s.doc.graph_designs[0].art.count() > 1_900);
+}
+
+/// A pattern that an art style paints with stays a pattern beside the design a graph makes of it, when a
+/// later section of art styles leaves the style out too: art read before that section may have the style.
+#[test]
+fn a_pattern_of_a_replaced_art_style_stays_beside_the_design() {
+    let graph = layer7("Graph", &designed_columns("%_(Bars) 6 16 0 GD\n%_1 2 Gx\n%_GX\n"));
+    let bars = pattern7("Bars", DESIGN_LAYERS);
+    let style = tiled_style("Bars", "0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0]");
+    let replaced = format!("{style}%AI9_BeginArtStyles\n%AI9_EndArtStyles\n");
+    for (what, styles, patterns) in [("no style", "", vec![]), ("a style", &*style, vec!["Bars"]), ("a replaced style", &*replaced, vec!["Bars"])] {
+        let s = pattern_read7(&format!("{styles}{bars}"), &graph);
+        assert_eq!(s.doc.graph_designs.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["Bars"], "{what}");
+        assert_eq!(s.doc.patterns.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), patterns, "{what}");
+    }
+}
+
 /// The art of an opacity mask counts among the objects a copy of a design draws, in the limit for one
 /// graph and in the file's: without it, a design of one masked object would count as one.
 #[test]

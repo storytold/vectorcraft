@@ -847,6 +847,9 @@ struct Reader<'a> {
     /// The art and the tile (y down) of each pattern read, by its name in the file, not cut to the
     /// tile: a graph names its designs so.
     design_art: HashMap<String, (Vec<Arc<Node>>, Rect)>,
+    /// The design art made of those a graph has named, with how many objects it holds; `None` for a
+    /// pattern that makes none.
+    built_designs: HashMap<String, Option<(Arc<Node>, usize)>>,
     /// The graph designs made from patterns, by the pattern's name in the file: the name each has in
     /// the document, and how many objects its art holds, the art of its opacity masks included.
     graph_designs: HashMap<String, (String, usize)>,
@@ -1093,6 +1096,7 @@ impl<'a> Reader<'a> {
             pattern_tiles: HashMap::new(),
             v7_patterns: HashSet::new(),
             design_art: HashMap::new(),
+            built_designs: HashMap::new(),
             graph_designs: HashMap::new(),
             design_copies: crate::ai_graph::Copies::default(),
             painted_patterns: HashSet::new(),

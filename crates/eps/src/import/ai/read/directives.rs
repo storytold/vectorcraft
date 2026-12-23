@@ -141,6 +141,9 @@ impl<'a> Reader<'a> {
             // GUARDS: a definition's art takes the file's art styles and hands them back, so a
             // section inside it would replace the file's own.
             if self.subreader_depth == 0 {
+                // Art read so far may paint with the patterns of the styles this section replaces.
+                let painted: Vec<String> = self.style_patterns().cloned().collect();
+                self.painted_patterns.extend(painted);
                 self.styles = crate::import::ai::style::art_styles_in(section, &mut self.names);
                 self.read_arrowheads();
             }
@@ -551,6 +554,7 @@ impl<'a> Reader<'a> {
         // A graph after this one that names it as its design takes the design this one defines.
         self.graph_designs.remove(&head.name);
         self.design_art.remove(&head.name);
+        self.built_designs.remove(&head.name);
         let tile = head.tile.filter(|t| whole && sane(*t) && t.width() > 0.0 && t.height() > 0.0);
         let Some((tile, frame)) = tile.zip(sub.frames.pop()).filter(|(_, frame)| !frame.children.is_empty()) else {
             // A later definition owns the name even when its artwork cannot be kept.

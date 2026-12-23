@@ -885,7 +885,7 @@ impl<'a> Reader<'a> {
                 Some(design) => design,
                 None => {
                     (self.doc.graph_designs.len() + made.len() < GraphDesign::MAX).then_some(())?;
-                    let (art, tile) = self.design_art.get(&file_name).cloned()?;
+                    let (art, objects) = self.built_design(&file_name)?;
                     let base = GraphDesign::clean_name(&file_name)?;
                     let taken: HashSet<&str> = self.doc.graph_designs.iter().chain(made.iter().map(|(_, d, _)| d)).map(|d| d.name.as_str()).collect();
                     let mut shown = base.clone();
@@ -895,8 +895,6 @@ impl<'a> Reader<'a> {
                         shown = base.chars().take(GraphDesign::MAX_NAME - suffix.len()).collect::<String>().trim_end().to_string() + &suffix;
                         number += 1;
                     }
-                    let art = Arc::new(self.design_from(&art, tile)?);
-                    let objects = art.count_with_masks();
                     made.push((file_name, GraphDesign { name: shown.clone(), art }, objects));
                     (shown, objects)
                 }
@@ -918,6 +916,22 @@ impl<'a> Reader<'a> {
         spec.series_markers.truncate(spec.series_markers.iter().rposition(Option::is_some).map_or(0, |i| i + 1));
         let objects: HashMap<&str, usize> = used.values().map(|(shown, objects)| (shown.as_str(), *objects)).collect();
         self.design_copies.take(spec, |name| objects.get(name).copied().unwrap_or(0)).then_some(made)
+    }
+
+    /// The graph design art of the pattern the file names `name` and how many objects it holds, the art of
+    /// its opacity masks included ([`Self::design_from`]): made once, whether or not the graphs that name
+    /// it stay live, since each making counts towards the file's objects. `None` when it makes none.
+    fn built_design(&mut self, name: &str) -> Option<(Arc<Node>, usize)> {
+        if let Some(built) = self.built_designs.get(name) {
+            return built.clone();
+        }
+        let (art, tile) = self.design_art.get(name).cloned()?;
+        let built = self.design_from(&art, tile).map(|art| {
+            let objects = art.count_with_masks();
+            (Arc::new(art), objects)
+        });
+        self.built_designs.insert(name.to_string(), built.clone());
+        built
     }
 
     /// Graph design art made from a pattern definition's art `art` and its tile `tile` (y down), which is
