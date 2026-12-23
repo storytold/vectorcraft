@@ -617,6 +617,25 @@ fn text_once_round_a_closed_path_keeps_its_text_path_with_an_end_bracket() {
     assert!(!stopped.contains("<textPath"), "{stopped}");
 }
 
+/// Type that overflows an end bracket once round a closed path is outlined: a reader would cut a
+/// `<textPath>` by its glyphs' middles, and align the whole text.
+#[test]
+fn text_overflowing_an_end_bracket_once_round_a_closed_path_is_outlined() {
+    use vectorcraft_doc::Justify;
+    for justify in [Justify::Left, Justify::Center, Justify::Right] {
+        let mut d = Document::new(200.0, 200.0);
+        let mut t = TextObject::point(Point::ZERO, &"Round and ".repeat(40), CharStyle { size: 14.0, ..CharStyle::default() });
+        t.para.justify = justify;
+        t.kind = TextKind::OnPath { path: shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 180.0)), start: 0.25, end: Some(0.25) };
+        let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
+        assert!(lay.overflow && !lay.glyphs.is_empty(), "{justify:?}");
+        let id = d.alloc_id();
+        let svg = export(&doc_with(vec![Node::new(id, NodeKind::Text(Box::new(t)))]), &ExportOptions::default());
+        assert!(!svg.contains("<textPath"), "{justify:?}: {svg}");
+        assert!(svg.contains("<path"), "{justify:?}: {svg}");
+    }
+}
+
 /// Type on a path with Skew, 3D Ribbon, Stair Step or Gravity, whose glyphs a `<textPath>` would
 /// turn with the path as Rainbow does, keeps its look as outlines, with spacing or without it;
 /// Rainbow stays a `<textPath>`.
