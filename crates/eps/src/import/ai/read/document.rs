@@ -6,7 +6,7 @@ use super::ops::appearance_from_art_style;
 use super::types::{FLIP, Kind, MAX_DEPTH, STYLES_UNREAD};
 use super::{
     Affine, Arc, Artboard, CANVAS_CENTRE, ColorMode, Document, Global, HashMap, Node, NodeId, NodeKind, Obj, OpacityMask, Paint, Point, Reader, Rect,
-    Structure, Swatch, Unit, V, obj,
+    Structure, Swatch, Tok, Unit, V, obj,
 };
 use crate::import::ai::NameEncoding;
 use vectorcraft_doc::{DataSet, DataValue, GraphicStyle, Guide, ImageBlob, PatternDef, Symbol, TextWrap, Variable, VariableKind, Variables};
@@ -172,6 +172,34 @@ fn raster_settings(r: &Obj, doc: &mut Document) {
     };
     if let Some((model, background)) = model {
         (s.color_model, s.background) = (model, background);
+    }
+}
+
+/// Finds the resolution [`raster_settings`] reads (`dpi.` of the `AI Auto Rasterize` dictionary) in
+/// the tokens of the editing data, for the art styles: they come before the `/Document`.
+#[derive(Default)]
+pub(super) struct RasterPpi {
+    /// The number just read (NaN after another number), then whether `/Int` followed it.
+    number: Option<(f64, bool)>,
+    /// The `dpi.` of the dictionary being read.
+    entry: Option<f64>,
+    /// The last resolution found.
+    pub found: Option<f64>,
+}
+
+impl RasterPpi {
+    pub fn token(&mut self, tok: &Tok<'_>) {
+        let number = self.number.take();
+        match tok {
+            Tok::Num(v) => self.number = Some((if number.is_some() { f64::NAN } else { *v }, false)),
+            Tok::Name(b"Int") => self.number = number.filter(|n| !n.1).map(|n| (n.0, true)),
+            Tok::Name(b"Dictionary") => self.entry = None,
+            Tok::Str(key) if key == b"dpi." => {
+                self.entry = number.filter(|(v, int)| *int && v.fract() == 0.0 && (1.0..=2400.0).contains(v)).map(|n| n.0);
+            }
+            Tok::Str(key) if key == b"AI Auto Rasterize" => self.found = self.entry.take().or(self.found),
+            _ => {}
+        }
     }
 }
 

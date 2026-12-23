@@ -1535,9 +1535,19 @@ pub(super) fn show_members(n: &mut Node) {
 /// What [`placed_paints`] keys a pattern's name with, apart from the gradients' names.
 const PATTERN_KEY: &str = "\u{1}pattern ";
 
+/// Is drawn look `look` an image, or a group (at depth `depth`) of nothing but images?
+fn only_images(look: &Node, depth: usize) -> bool {
+    match &look.kind {
+        NodeKind::Image(_) => true,
+        NodeKind::Group { children, .. } if depth < MAX_DEPTH => !children.is_empty() && children.iter().all(|c| only_images(c, depth + 1)),
+        _ => false,
+    }
+}
+
 /// `object`'s appearance with style `st`, its drawn look `look`: `None` when the style isn't one
 /// this reads, asks a group for fills or strokes, has Pathfinder effects on anything but a group
-/// with no fills or strokes, or moves the outline of an object it isn't read on ([`moves_with`]).
+/// with no fills or strokes, moves the outline of an object it isn't read on ([`moves_with`]), or
+/// paints an object other than type with a gradient of its own that an image look can't place.
 fn styled(object: &Node, look: &Node, st: &crate::import::ai::style::ArtStyle, paints: &StylePaints) -> Option<Appearance> {
     use crate::import::ai::style::StyleItem;
     // A text object's slot (an empty group standing for it) takes the style as the type will.
@@ -1561,7 +1571,7 @@ fn styled(object: &Node, look: &Node, st: &crate::import::ai::style::ArtStyle, p
     // A style with one gradient fill: the object's own gradient, placed as the object's fill is.
     let gradients = st.items.iter().filter(|i| matches!(i, StyleItem::Gradient { .. })).count();
     let own_gradient = object.appearance.fill().filter(|f| matches!(f.paint, Paint::Gradient(_)));
-    let blurred = st.effects.iter().any(|e| e.id == "blur.gaussian");
+    let rasterized = st.effects.iter().any(|e| e.visible && e.id == "blur.gaussian") || only_images(look, 0);
     // A style's gradients are written in a space of the object's bounds that isn't documented; its
     // drawn look has each where the app placed it.
     let (mut placed, mut moved) = (HashMap::new(), HashSet::new());
@@ -1605,10 +1615,11 @@ fn styled(object: &Node, look: &Node, st: &crate::import::ai::style::ArtStyle, p
                     (_, 1, Some(own)) if !slot && !stacked => own.paint.clone(),
                     (Some(p), ..) => p.clone(),
                     (None, 1, Some(own)) => own.paint.clone(),
-                    // A blurred object's drawn look is an image, which places no gradient: fitted to
-                    // the object instead, the style's gradient would paint elsewhere than the file
-                    // has it (its own placement isn't documented), so other objects than type keep it.
-                    _ if !slot && blurred => return None,
+                    // The drawn look of an object a blur (or another effect, such as Feather) turned
+                    // into an image places no gradient: fitted to the object instead, the style's
+                    // gradient would paint elsewhere than the file has it (its own placement isn't
+                    // documented), so other objects than type keep that look.
+                    _ if !slot && rasterized => return None,
                     _ => {
                         let gradient = name.as_ref().and_then(|n| paints.gradients.get(n))?;
                         let mut g = vectorcraft_color::gradient::GradientPaint::new(gradient.clone());

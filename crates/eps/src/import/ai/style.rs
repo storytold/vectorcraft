@@ -192,7 +192,8 @@ pub(super) struct ArtStyle {
     /// no transparency or effects of their own, and only Drop Shadow, Inner Glow, Outer Glow,
     /// Feather, Round Corners, Scribble, Convert to Shape, the Path effects (Offset Path, Outline Object, Outline Stroke),
     /// Bas Relief read from its settings block, Gaussian Blur (but an object other than type whose
-    /// style paints a gradient that isn't its own keeps its drawn look: `read::ops`' `styled`) and
+    /// style paints a gradient that isn't its own keeps its drawn look: `read::ops`' `styled`; and only
+    /// where the blur draws in the file's order: [`style`]) and
     /// some Distort & Transform effects ([`any_object_takes`]) on the object
     /// (and Pathfinder effects when it has no fills or strokes): what any object is read with. Type takes the other plain styles too (its drawn look
     /// can't be retyped), paths and compound paths [`Self::stacked`] ones; other objects keep their drawn look, which is the app's own rendering.
@@ -496,16 +497,28 @@ thread_local! {
     pub(crate) static ART_STYLE_PARSES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// [`art_styles_in`], names read in the default encoding.
+/// The raster effects resolution of a file that doesn't say, in pixels per inch: the one
+/// `Document::new` starts with.
+pub(super) const DEFAULT_PPI: f64 = 72.0;
+
+/// The Gaussian Blur radius, in points, for each unit of a saved `blur` in a file whose raster
+/// effects resolution is `ppi`: the file has the blur's standard deviation in pixels at that
+/// resolution, and the effect's radius is two standard deviations.
+fn blur_radius_per_unit(ppi: f64) -> f64 {
+    2.0 * 72.0 / ppi
+}
+
+/// [`art_styles_in`], names read in the default encoding and [`DEFAULT_PPI`] the resolution.
 pub(super) fn art_styles(data: &[u8]) -> HashMap<String, ArtStyle> {
     #[cfg(test)]
     ART_STYLE_PARSES.set(ART_STYLE_PARSES.get() + 1);
-    art_styles_in(data, &mut Names::default())
+    art_styles_in(data, &mut Names::default(), DEFAULT_PPI)
 }
 
 /// The styles of the section `data` (between its markers), by name: the names of the styles and of
-/// the colours, gradients and patterns they paint with read by `names`.
-pub(super) fn art_styles_in(data: &[u8], names: &mut Names) -> HashMap<String, ArtStyle> {
+/// the colours, gradients and patterns they paint with read by `names`, and the blurs' radii at the
+/// raster effects resolution `ppi`.
+pub(super) fn art_styles_in(data: &[u8], names: &mut Names, ppi: f64) -> HashMap<String, ArtStyle> {
     let mut styles = HashMap::new();
     let mut name: Option<String> = None;
     let mut filters: Vec<Filter> = vec![];
@@ -521,6 +534,9 @@ pub(super) fn art_styles_in(data: &[u8], names: &mut Names) -> HashMap<String, A
     let mut one_paint: Option<OnePaint> = None;
     let mut finish = |name: Option<String>, filters: &mut Vec<Filter>, simple: SimplePaint, one_paint: Option<OnePaint>| {
         if let Some(name) = name {
+            for blur in filters.iter_mut().filter(|f| f.name == GAUSSIAN).filter_map(|f| f.params.get_mut("blur")) {
+                *blur *= blur_radius_per_unit(ppi);
+            }
             // Only a style that is one paint holds a pattern or a swatch colour for type: one with
             // filters as well paints with more than that.
             let SimplePaint { pattern, color, stroke_painted } = if filters.is_empty() { simple } else { SimplePaint::default() };
@@ -1471,7 +1487,6 @@ fn effect(f: &Filter, under: Under) -> Option<Effect> {
         let (id, params) = stylized?;
         return Some(Effect { id: id.into(), params, visible: f.visible });
     }
-    let param = |k: &str| f.params.get(k).copied().filter(|v| v.is_finite());
     let (id, params) = match f.name.as_str() {
         // Effect › Warp: `DeformStyle` numbers the styles from 1 as the dialog lists them, `Rotate`
         // is Vertical, and the bend and distortions are fractions.
@@ -1503,7 +1518,14 @@ fn effect(f: &Filter, under: Under) -> Option<Effect> {
         // A positive angle turns clockwise in both.
         TWIST => ("distort.twist", json!({"angle": real(f, "angle", 0.0, -3600.0..=3600.0)?})),
         ZIG_ZAG => ("distort.zigZag", zig_zag(f)?),
-        GAUSSIAN => ("blur.gaussian", json!({"radius": param("blur").unwrap_or(5.0).clamp(0.0, 1000.0)})),
+        // `blur` is in points here (`blur_radius_per_unit`). `PrevDres` repeats the document's
+        // resolution, and `style` checks the document scale, `PrevDocScale`. Another setting, or a
+        // radius that is missing, out of range or of another kind, keeps the drawn look.
+        GAUSSIAN => {
+            let known = f.arrays.is_empty() && f.kinds.keys().all(|k| matches!(k.as_str(), "blur" | "PrevDocScale" | "PrevDres"));
+            known.then_some(())?;
+            ("blur.gaussian", json!({"radius": Settings(f).real("blur", 0.0..=1000.0)?}))
+        }
         BAS_RELIEF => (
             "sketch.basRelief",
             match &f.data {
@@ -2048,7 +2070,19 @@ fn style(filters: &[Filter]) -> ArtStyle {
     st.plain = b.plain;
     let bas_relief = bas_relief_read(filters);
     let count = |stroke: bool| st.items.iter().filter(|i| matches!(i, StyleItem::Stroke { .. }) == stroke).count();
+    // VectorCraft reshapes an object before it blurs it, casts its shadows and glows from the
+    // unblurred object and feathers to its unblurred outline. A blur listed before an effect that
+    // reshapes or a Feather, or with a shadow or glow, would draw otherwise than the file has it.
+    let shown = || st.effects.iter().filter(|e| e.visible);
+    let blur_in_order = shown().skip_while(|e| e.id != "blur.gaussian").enumerate().all(|(n, e)| {
+        let casts = |e: &Effect| matches!(e.id.as_str(), "stylize.dropShadow" | "stylize.innerGlow" | "stylize.outerGlow");
+        (n > 0 || !shown().any(casts)) && !vectorcraft_effects::is_geometry(&e.id) && e.id != "stylize.feather"
+    });
+    // What a blur's pixels measure in a document at another scale than 1 isn't known.
+    let blur_unscaled = filters.iter().filter(|f| f.name == GAUSSIAN).all(|f| f.params.get("PrevDocScale").is_none_or(|v| *v == 1.0));
+    let blur_as_drawn = blur_in_order && blur_unscaled;
     let simple = st.plain
+        && blur_as_drawn
         && count(true) <= 1
         && count(false) <= 1
         && st.items.iter().all(|i| matches!(i, StyleItem::Fill(_) | StyleItem::Stroke { pattern: None, .. } | StyleItem::Gradient { .. }))
@@ -2064,6 +2098,7 @@ fn style(filters: &[Filter]) -> ArtStyle {
     (st.simple, st.uneven) = (simple && !st.centered, simple && st.centered);
     st.stacked = !st.uneven
         && st.plain
+        && blur_as_drawn
         && !st.pathfinder
         && !st.moves_outline()
         && st.items.iter().all(|i| {

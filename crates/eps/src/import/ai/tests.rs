@@ -9654,11 +9654,33 @@ fn a_group_with_a_listed_style_is_linked() {
     assert_eq!(a[0].extras().graphic_style, Some(1));
 }
 
-/// The filter of a Gaussian Blur of `radius`.
+/// The filter of a Gaussian Blur of `radius` points in a file of 72 pixels per inch.
 fn gaussian_blur(radius: f64) -> String {
     format!(
-        "/BasicFilter :\n(Adobe PSL Gaussian Blur) 1 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n{radius} /Real (blur) ,\n; /Dict ;\n /Part ,\n"
+        "/BasicFilter :\n(Adobe PSL Gaussian Blur) 1 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n{} /Real (blur) ,\n; /Dict ;\n /Part ,\n",
+        radius / 2.0
     )
+}
+
+#[test]
+fn a_gaussian_blur_is_scaled_from_the_files_raster_effects_resolution() {
+    // GUARDS: the saved pixels came in as points, so a blur in a 300 ppi file was too wide.
+    let style = fill_style_with("Soft", "0 0 0 0 0 0 1 Xa\n", &gaussian_blur(4.0));
+    let styles = styles_and_list(&[style], &["Soft"]);
+    let square = layer(&styled_square("Soft"));
+    for (ppi, radius) in [(72, 4.0), (300, 0.96), (36, 8.0), (5000, 4.0)] {
+        let settings = raster_settings(&format!("%_{ppi} /Int (dpi.) ,\n%_0 /Bool (mask) ,\n"));
+        // The settings follow the styles in the files; the other order reads the same.
+        for text in [format!("{styles}{settings}{square}"), format!("{settings}{styles}{square}")] {
+            let doc = read_ok(&text).doc;
+            let a = art(&doc);
+            for appearance in [&*a[0].appearance, &doc.graphic_styles[0].appearance] {
+                let [blur] = appearance.effects.as_slice() else { panic!("{ppi}: {appearance:?}") };
+                let read = blur.params["radius"].as_f64().unwrap();
+                assert!((read - radius).abs() < 1e-9, "{ppi}: {read}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -9711,6 +9733,55 @@ fn objects_with_a_gaussian_blur_come_in_as_themselves_unless_a_style_gradient_ne
     assert!(slot_of(slot.name.as_deref()).is_some() && !drawn, "the type, not its look: {slot:#?}");
     assert!(matches!(fill(&slot), Paint::Gradient(g) if g.geom.is_none() && g.angle == 30.0), "{slot:#?}");
     assert_eq!(effects(&slot), [("blur.gaussian".to_string(), Some(4.0))]);
+}
+
+#[test]
+fn a_blur_with_a_radius_that_isnt_read_keeps_the_drawn_look() {
+    // GUARDS: a missing radius came in as 5 pt and one past 1000 pt as 1000, live, in place of the look.
+    for (radius, live) in [("2 /Real (blur) ,\n", true), ("", false), ("1000 /Real (blur) ,\n", false), ("-1 /Real (blur) ,\n", false)] {
+        let style = fill_style_with("Soft", "0 0 0 0 0 0 1 Xa\n", &gaussian_blur(4.0).replace("2 /Real (blur) ,\n", radius));
+        let r = read_ok(&format!("{}{}", styles_and_list(&[style], &[]), layer(&styled_square("Soft"))));
+        let a = art(&r.doc);
+        assert_eq!(a.len(), 1, "{radius}: {a:#?}");
+        assert_eq!(matches!(a[0].kind, NodeKind::Path { .. }), live, "{radius}: {a:#?}");
+        assert_eq!(a[0].appearance.effects.len(), usize::from(live), "{radius}: {a:#?}");
+        assert_eq!(r.warnings.iter().any(|w| w.contains("drawn look")), !live, "{radius}: {:?}", r.warnings);
+    }
+}
+
+#[test]
+fn a_style_gradient_is_fitted_only_where_the_drawn_look_isnt_an_image() {
+    // GUARDS: a feathered object, drawn as an image too, took the style's gradient fitted to its bounds.
+    let defs =
+        "%AI5_BeginGradient: (G)\n(G) 0 2 Bd\n[\n<00FF>\n0\n%_0 0 0 0 1 0 0 2 1 6 50 0 Bs\n%_0 0 0 0 0 0 1 2 1 6 50 100 Bs\nBD\n%AI5_EndGradient\n";
+    let feather =
+        "/BasicFilter :\n(Adobe Fuzzy Mask) 1 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n3 /Real (Radius) ,\n; /Dict ;\n /Part ,\n";
+    let hidden_blur = gaussian_blur(4.0).replace("1 /Visible", "0 /Visible");
+    let rect = rect_path(0.0, 0.0, 10.0, 10.0);
+    let hidden_rect = rect.replace('\n', "\n%_");
+    let raster = raster7("", "[ 10 0 0 10 0 10 ]", (1, 1), "XI", "%FF0000\n") + "N\n";
+    let paths = format!("{RED}{rect}f\n");
+    for (extra, look, live) in [
+        (feather, &raster, false),
+        (feather, &paths, true),
+        // A blur that is off draws nothing: its look is paths, as without it.
+        (hidden_blur.as_str(), &paths, true),
+    ] {
+        let style = fill_style_with("Faded", "Bb\n2 (G) 0 0 30 1 1 0 0 1 0 0 1 Bg\n0 BB\n", extra);
+        let object = format!("0 Ae\nu\n{look}U\n%_{hidden_rect}f\n1 (Faded) XW\n");
+        let r = read_ok(&format!("{}{defs}{}", styles_and_list(&[style], &[]), layer(&object)));
+        let a = art(&r.doc);
+        assert_eq!(a.len(), 1, "{extra}: {a:#?}");
+        assert_eq!(matches!(a[0].kind, NodeKind::Path { .. }), live, "{extra}: {a:#?}");
+        assert_eq!(r.warnings.iter().any(|w| w.contains("drawn look")), !live, "{extra}: {:?}", r.warnings);
+        if live {
+            assert!(matches!(fill(&a[0]), Paint::Gradient(g) if g.geom.is_none() && g.angle == 30.0), "{extra}: {a:#?}");
+        } else {
+            let mut images = 0;
+            a[0].walk(&mut |n| images += usize::from(matches!(n.kind, NodeKind::Image(_))));
+            assert_eq!(images, 1, "the look's image stays: {a:#?}");
+        }
+    }
 }
 
 #[test]
