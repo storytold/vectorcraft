@@ -4124,6 +4124,69 @@ fn reach_holds_automatic_corners_at_a_sharp_turn() {
     }
 }
 
+/// `b` with a side tile 210 pt long that repeats every 10 pt: it runs 100 pt past both ends of its
+/// frame.
+fn past_its_frame(mut b: Brush) -> Brush {
+    let BrushKind::Pattern(p) = &mut b.kind else { panic!("pattern brush") };
+    (p.side, p.side_frame) = (rect_art(210.0, 10.0), Some(Rect::new(100.0, -5.0, 110.0, 5.0)));
+    b
+}
+
+/// Art past the frame of a tile, and the strokes past the ends of an art brush's art, keep their
+/// length along the path where the art bends or a profile varies its width, however small the brush
+/// is drawn. The room holds them.
+#[test]
+fn reach_holds_what_small_art_paints_past_its_frame() {
+    let straight = line(0.0, 0.0, 200.0, 0.0);
+    // Level at both ends.
+    let mut curve = BezPath::new();
+    curve.move_to((0.0, 0.0));
+    curve.curve_to((50.0, 0.0), (150.0, 40.0), (200.0, 40.0));
+    let tiles = past_its_frame(scaled_pattern(PatternFit::Stretch, false, 10.0, None, None));
+    // A 60 pt stroke, 30 pt past each end of the art.
+    let stroked = |scale| {
+        let mut art = rect_art(10.0, 4.0);
+        art.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 60.0).into();
+        art.appearance.stroke_mut().unwrap().join = vectorcraft_doc::LineJoin::Round;
+        let mut b = art_brush(art, scale);
+        let BrushKind::Art(a) = &mut b.kind else { panic!("art brush") };
+        a.width = 1.0;
+        b
+    };
+    let cases = [
+        ("tiles on a curve", tiles.clone(), &curve, false),
+        ("tiles with a width profile", tiles, &straight, true),
+        ("stroked art", stroked(ArtScale::Stretch), &straight, true),
+        ("stroked art in proportion", stroked(ArtScale::Proportional), &straight, true),
+    ];
+    for (what, brush, bp, profiled) in cases {
+        let (d, mut n) = reach_scene(brush, bp);
+        if profiled {
+            let profile = vectorcraft_doc::WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 0.5, 0.5)] };
+            n.appearance.stroke_mut().unwrap().set_width_profile(Some(profile));
+        }
+        let (painted, room) = (painted_past(&d, &n), reach(&d.symbol_boxes(), &n));
+        assert!(painted > 24.0, "{what}: the art is {painted} pt past the path");
+        assert!(room >= painted, "{what}: {room} pt of room, {painted} pt painted");
+        assert!(room < 1000.0, "{what}: {room} pt of room");
+    }
+}
+
+/// An automatic corner stretches what its side tile draws past its frame with the tile, most of all
+/// in a centered one, where that runs far past the ends of short arms.
+#[test]
+fn reach_holds_automatic_corners_of_a_tile_larger_than_its_frame() {
+    // The diagonal of this turn is 49.5 pt ahead of the corner, just inside the 50 pt arms.
+    let mut bp = line(0.0, 0.0, 50.0, 0.0);
+    bp.line_to((1.0, 10.0));
+    for source in AUTO {
+        let (d, n) = reach_scene(past_its_frame(auto_corner_brush(Some(source), Some(source))), &bp);
+        let (painted, room) = (painted_past(&d, &n), reach(&d.symbol_boxes(), &n));
+        assert!(source != CornerSource::AutoCentered || painted > 1900.0, "{source:?}: the art is {painted} pt past the path");
+        assert!(room >= painted, "{source:?}: {room} pt of room, {painted} pt painted");
+    }
+}
+
 /// Art and tiles that follow the stroke's width profile are given the room of its widest point, and
 /// corner tiles the room of the shift that a profile wider on one side gives them.
 #[test]

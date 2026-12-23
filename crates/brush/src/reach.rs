@@ -304,12 +304,23 @@ fn scatter_radius(s: &Scatter, tile: Tile) -> f64 {
 fn art_room(a: &ArtBrush, tile: Tile, w: f64, n: &Node) -> Room {
     let tile = if matches!(a.direction, Direction::TopToBottom | Direction::BottomToTop) { tile.turned() } else { tile };
     let (light, heavy) = a.width_range();
-    let across = (tile.across + tile.overhang()) * w * light.max(heavy) / 100.0;
+    let k = w * light.max(heavy) / 100.0;
     match a.scale {
         // The art widens as much as it stretches along the path.
-        ArtScale::Proportional => Room { length: across * path_length(n) / tile.width.max(1e-9), ..Default::default() },
-        ArtScale::Stretch | ArtScale::BetweenGuides { .. } => Room { fixed: across, ..Default::default() },
+        ArtScale::Proportional => Room {
+            fixed: past_frame(tile, 0.0),
+            length: (tile.across + tile.overhang()) * k * path_length(n) / tile.width.max(1e-9),
+            ..Default::default()
+        },
+        ArtScale::Stretch | ArtScale::BetweenGuides { .. } => Room { fixed: tile.across * k + past_frame(tile, k), ..Default::default() },
     }
+}
+
+/// How far along the path `tile` paints past the end of its frame when the art in the frame is
+/// scaled by up to `scale`. Where the art bends or its width varies, a point of the art outside the
+/// frame is as far from the end of the frame on the path as it is in the art, at any scale.
+fn past_frame(tile: Tile, scale: f64) -> f64 {
+    tile.overhang() * scale.max(1.0)
 }
 
 /// The room for pattern brush `p` at stroke weight `w` along the path of `n`. `profiled`: a width
@@ -321,14 +332,18 @@ fn pattern_room(p: &PatternBrush, m: &Measured, side: Tile, (w, profiled): (f64,
     let mut room = Room::default();
     // A tile bends along the path, and what it draws past its frame follows it. One tile fitted to
     // a run is stretched by up to 1.5 and half the spacing; tiles that keep their length pass the
-    // ends of a run too short for them.
+    // ends of a run too short for them. A tile that bends, or whose width varies, keeps what it
+    // draws past its frame at full length ([`past_frame`]).
     for tile in [Some(side), m.start, m.end].into_iter().flatten() {
         let past = if p.fit == PatternFit::Stretch { 0.0 } else { tile.width * k * 0.5f64.max((1.0 + spacing) / 4.0) };
-        room.fixed = room.fixed.max(tile.across * k + tile.overhang() * k * (1.5 + spacing / 2.0) + past);
+        room.fixed = room.fixed.max(tile.across * k + past_frame(tile, k * (1.5 + spacing / 2.0)) + past);
     }
-    // Past the most tiles a run takes, tiles stretch to fill it.
+    // Past the most tiles a run takes, tiles stretch to fill it, those at the largest scale more
+    // than the others.
     if side.overhang() > 0.0 {
-        room.length = side.overhang() * path_length(n) / (20_000.0 * side.width.max(1e-9));
+        let (light, heavy) = (light.max(1.0), heavy.max(1.0));
+        let uneven = light.max(heavy) / light.min(heavy);
+        room.length = side.overhang() * uneven * path_length(n) / (20_000.0 * side.width.max(1e-9));
     }
     let corners = [m.outer_corner, m.inner_corner].into_iter().flatten();
     if let Some(radius) = corners.map(Tile::radius).reduce(f64::max) {
@@ -343,10 +358,12 @@ fn pattern_room(p: &PatternBrush, m: &Measured, side: Tile, (w, profiled): (f64,
         }
     }
     // An automatic corner runs the side tile to the diagonal of the corner, farther the sharper
-    // the turn.
+    // the turn. With `ahead` the farthest the diagonal is from the corner, the tile is stretched to
+    // `2 * ahead`, and a centered one again by up to 2 on the side where the diagonal is ahead: what
+    // it draws past its frame is then `4 * ahead / width` times as long.
     if [p.outer_source, p.inner_source].into_iter().flatten().any(|source| source != CornerSource::None) {
         room.fixed = room.fixed.max(side.across * k + side.width * k / 2.0 + side.overhang() * k);
-        let miter = side.across * k * (2.0 + 3.0 * side.overhang() / side.width.max(1e-9));
+        let miter = side.across * k * (2.0 + 4.0 * side.overhang() / side.width.max(1e-9));
         room.corner = room.corner.max(miter * sharpest_corner(n));
         room.corner_most = room.corner_most.max(miter * SHARPEST);
     }
