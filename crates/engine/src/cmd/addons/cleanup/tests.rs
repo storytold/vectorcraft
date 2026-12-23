@@ -464,6 +464,9 @@ fn art_shown_by_a_live_clipping_path_an_effect_moves_is_kept() {
     use vectorcraft_doc::RepeatSpec;
     use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions, WARP_NET};
 
+    /// Makes a live object of its contents.
+    type Live = fn(Vec<std::sync::Arc<Node>>) -> NodeKind;
+
     fn envelope(content: Vec<std::sync::Arc<Node>>) -> NodeKind {
         let flat = EnvelopeKind::Warp { style: "arc".into(), bend: 0.0, h: 0.0, v: 0.0, horizontal: true, version: WARP_NET };
         let options = EnvelopeOptions::default();
@@ -474,7 +477,7 @@ fn art_shown_by_a_live_clipping_path_an_effect_moves_is_kept() {
     }
     /// An unpainted 20 pt square at (`x`, 0) moved right by `by` with a Transform effect, in a live
     /// object that clips a 10 pt square at (10, 5) → the clip group.
-    fn clipped(s: &mut Session, live: fn(Vec<std::sync::Arc<Node>>) -> NodeKind, x: f64, by: f64) -> NodeId {
+    fn clipped(s: &mut Session, live: Live, x: f64, by: f64) -> NodeId {
         let mask = rect(s, x, 0.0, 20.0, 20.0);
         change(s, mask, |n| *n.appearance = Appearance::default());
         if by != 0.0 {
@@ -485,7 +488,7 @@ fn art_shown_by_a_live_clipping_path_an_effect_moves_is_kept() {
         wrap_all(s, &[mask, art], |children| NodeKind::Group { children, clip: true })
     }
 
-    let kinds: [(&str, fn(Vec<std::sync::Arc<Node>>) -> NodeKind); 2] = [("envelope", envelope), ("repeat", repeat)];
+    let kinds: [(&str, Live); 2] = [("envelope", envelope), ("repeat", repeat)];
     for (name, live) in kinds {
         for (by, off) in [(0.0, 1), (-590.0, 0), (400.0, 1)] {
             let mut s = session();
