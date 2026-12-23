@@ -189,6 +189,7 @@ impl VectorcraftApp {
                 hover_outline: Default::default(),
                 grab: None,
                 carry_target: None,
+                carry_cursor: None,
                 last_drag: None,
                 escaped_press: false,
                 press_selection: None,
