@@ -198,9 +198,8 @@ fn is_empty_operand(l: &Node) -> bool {
 /// [`member_leaves`], with the symbol art given so far counted in `nodes`, and an
 /// [`empty_operand`] for each object whose Pathfinder operation or geometry effects leave nothing
 /// while the symbol art budget permits the check. With `paint`, the operands of a Pathfinder effect:
-/// the fills and strokes of the groups and layers take part too ([`add_own_paint`]), and `paint`
-/// counts the segments of the shapes reshaped for them.
-fn leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes, paint: Option<&Cell<usize>>, out: &mut Vec<Node>) {
+/// the fills and strokes of the groups and layers take part too ([`add_own_paint`]).
+fn leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes, paint: Option<&OwnPaint>, out: &mut Vec<Node>) {
     if !n.visible {
         return;
     }
@@ -216,6 +215,9 @@ fn leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &S
             && ((!drawn.is_empty() && has_visible_geometry(doc, n, hook, nodes, false)) || holds_operation(doc, n, hook, nodes))
         {
             out.truncate(first);
+            if let Some(paint) = paint {
+                paint.order.set(paint.take_order(first));
+            }
             out.push(empty_operand(n));
         }
         // Every path of a live object's, type's or symbol instance's art, every piece of a path
@@ -240,11 +242,16 @@ fn leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &S
                 for c in children {
                     leaves(doc, c, hook, nodes, paint, out);
                 }
-                if let Some(segments) = paint
+                if let Some(paint) = paint
                     && has_own_paint(n)
                 {
-                    let members = out.split_off(first);
-                    out.extend(add_own_paint(doc, n, members, nodes, segments));
+                    let mut order = paint.take_order(out.len());
+                    let members = order.split_off(first).into_iter().zip(out.split_off(first)).collect();
+                    for (at, l) in add_own_paint(doc, n, members, nodes, &paint.segments) {
+                        order.push(at);
+                        out.push(l);
+                    }
+                    paint.order.set(order);
                 }
             }
         },
@@ -283,6 +290,29 @@ fn reshapes(items: &[AppearanceItem]) -> bool {
     items.iter().any(|i| i.effects().iter().any(|e| e.visible && crate::is_geometry(&e.id)))
 }
 
+/// What [`leaves`] keeps while it gives the paths of one member of an operation the own fills and
+/// strokes of the groups they are in.
+#[derive(Default)]
+struct OwnPaint {
+    /// The segments of the shapes that [`add_own_paint`] reshapes.
+    segments: Cell<usize>,
+    /// For each leaf up to the last group that [`add_own_paint`] stacked, its place in the order of
+    /// the objects, whatever paints them: larger is further to the front, and 0 is a path that
+    /// `add_own_paint` added.
+    order: Cell<Vec<usize>>,
+}
+
+impl OwnPaint {
+    /// The places of `len` leaves in the order of the objects ([`Self::order`]). Those past the last
+    /// stacked group are in that order themselves.
+    fn take_order(&self, len: usize) -> Vec<usize> {
+        let mut order = self.order.take();
+        order.truncate(len);
+        order.extend(order.len() + 1..=len);
+        order
+    }
+}
+
 /// One of the shapes that the own fills and strokes of a group paint, for [`add_own_paint`]: how many
 /// times the group has it, and the indices of the leaves that are this shape.
 struct OwnShape {
@@ -297,17 +327,30 @@ struct OwnShape {
 /// with them ([`member_shapes`]): the members' own paths, before the members' geometry and
 /// Pathfinder effects. A leaf that is one of those shapes takes them, below and above its own paint
 /// as the contents slot says ([`add_paint`]). A shape that no leaf is, because an effect gives the
-/// member another shape, takes part as a path of its own with them, and so does every shape when they
-/// have geometry effects themselves. Leaves without paint come first, so that they hide nothing, and a
-/// fill above the contents comes over the leaves it is not on. `segments` counts the segments of the
-/// leaves that the effects of their own fills and strokes reshape here, up to
-/// [`PATHFINDER_MAX_SEGMENTS`], and `nodes` the objects of the compound shapes that they paint.
-fn add_own_paint(doc: Option<&Document>, n: &Node, members: Vec<Node>, nodes: &SymbolNodes, segments: &Cell<usize>) -> Vec<Node> {
-    // The places in the stack, back to front.
-    const UNPAINTED: u8 = 0;
-    const BELOW: u8 = 1;
-    const CONTENTS: u8 = 2;
-    const ABOVE: u8 = 3;
+/// member another shape, takes part as a path of its own with a fill of `n`, and so does every shape
+/// when a fill of `n`, or a stroke on the same side of the contents, has geometry effects itself.
+/// The strokes of `n` are only on leaves and with its fills: without either they add no area, which
+/// would hide the fill of an object behind it.
+///
+/// The operation shows one style where shapes overlap, that of the front one, so the shapes are
+/// stacked by what they show: those that nothing paints are at the back, then those that only strokes
+/// paint, then those with a fill. The strokes and the fills are each in the order of the canvas:
+/// those of `n` below the contents, the leaves' own, and those of `n` above the contents.
+///
+/// Each shape comes with its place in the order of the objects ([`OwnPaint::order`]). `segments`
+/// counts the segments of the leaves that the effects of their own fills and strokes reshape here, up
+/// to [`PATHFINDER_MAX_SEGMENTS`], and `nodes` the objects of the compound shapes that they paint.
+fn add_own_paint(doc: Option<&Document>, n: &Node, members: Vec<(usize, Node)>, nodes: &SymbolNodes, segments: &Cell<usize>) -> Vec<(usize, Node)> {
+    /// A shape and its place in the stack: whether it has a fill, and where its top fill comes from,
+    /// or its top stroke without one. `None` when nothing paints it.
+    struct Stacked {
+        place: Option<(bool, u8)>,
+        order: usize,
+        shape: Node,
+    }
+    const BELOW: u8 = 0;
+    const CONTENTS: u8 = 1;
+    const ABOVE: u8 = 2;
     // Equal paths have equal keys: the number of anchors, and the first and last one.
     fn key(p: &PathData) -> (usize, [u64; 4]) {
         let first = p.subpaths.first().and_then(|sp| sp.anchors.first()).map_or((0.0, 0.0), |a| (a.p.x, a.p.y));
@@ -342,8 +385,8 @@ fn add_own_paint(doc: Option<&Document>, n: &Node, members: Vec<Node>, nodes: &S
         let (path, rule) = geometry(l)?;
         by_key.get(&key(&path))?.iter().copied().find(|&i| shapes[i].rule == rule && shapes[i].path == path)
     };
-    let mut stack: Vec<(u8, Node)> = Vec::with_capacity(members.len());
-    for mut l in members {
+    let mut stack: Vec<Stacked> = Vec::with_capacity(members.len());
+    for (order, mut l) in members {
         let mut shape = shape_of(&shapes, &l);
         // The effects that its own fills and strokes share reshape it, and not the group's paint.
         if shape.is_some() && reshapes(&l.appearance.items) {
@@ -355,38 +398,45 @@ fn add_own_paint(doc: Option<&Document>, n: &Node, members: Vec<Node>, nodes: &S
         if let Some(i) = shape {
             shapes[i].leaves.push(stack.len());
         }
-        stack.push((if l.appearance.items.iter().any(paints) { CONTENTS } else { UNPAINTED }, l));
+        let place = l.appearance.items.iter().any(paints).then(|| (top_painting_fill(&l.appearance).is_some(), CONTENTS));
+        stack.push(Stacked { place, order, shape: l });
     }
-    let above_place = if above.iter().any(AppearanceItem::is_fill) { ABOVE } else { CONTENTS };
     // Items with geometry effects draw another shape than the leaf, which they must not hold back
     // ([`shaped_by_paint`]).
     let (below_apart, above_apart) = (reshapes(&below), reshapes(&above));
+    // The strokes of a side without a fill go with the fill of the other side on an added path.
+    let fills = |items: &[AppearanceItem]| items.iter().any(AppearanceItem::is_fill);
+    let both: Option<Vec<AppearanceItem>> =
+        (!below_apart && !above_apart && fills(&below) != fills(&above)).then(|| below.iter().chain(&above).cloned().collect());
     for s in shapes {
-        for (items, apart, front) in [(&below, below_apart, false), (&above, above_apart, true)] {
+        for (items, apart, side) in [(&below, below_apart, BELOW), (&above, above_apart, ABOVE)] {
             if items.is_empty() {
                 continue;
             }
+            let place = Some((fills(items), side));
             // With more leaves of the shape than the group has, the items below the contents go on the
             // backmost ones and those above them on the frontmost ones.
             let taken = if apart { 0 } else { s.times.min(s.leaves.len()) };
-            for &i in s.leaves.iter().skip(if front { s.leaves.len() - taken } else { 0 }).take(taken) {
-                let (place, l) = &mut stack[i];
-                if front {
-                    *place = above_place;
-                    add_paint(l, &[], items);
+            for &i in s.leaves.iter().skip(if side == ABOVE { s.leaves.len() - taken } else { 0 }).take(taken) {
+                let l = &mut stack[i];
+                l.place = l.place.max(place);
+                if side == ABOVE {
+                    add_paint(&mut l.shape, &[], items);
                 } else {
-                    *place = (*place).max(BELOW);
-                    add_paint(l, items, &[]);
+                    add_paint(&mut l.shape, items, &[]);
                 }
             }
+            if !fills(items) {
+                continue;
+            }
             for _ in taken..s.times {
-                let ap = Appearance { items: items.clone(), ..Default::default() };
-                stack.push((if front { ABOVE } else { BELOW }, shape_node(n.id, s.path.clone(), s.rule, ap)));
+                let ap = Appearance { items: both.as_ref().unwrap_or(items).clone(), ..Default::default() };
+                stack.push(Stacked { place, order: 0, shape: shape_node(n.id, s.path.clone(), s.rule, ap) });
             }
         }
     }
-    stack.sort_by_key(|(place, _)| *place);
-    stack.into_iter().map(|(_, l)| l).collect()
+    stack.sort_by_key(|s| s.place);
+    stack.into_iter().map(|s| (s.order, s.shape)).collect()
 }
 
 /// The art `hook` gives for `n`, marked as that of a symbol instance when `n` is one
@@ -971,7 +1021,7 @@ fn styled(src: &Node, path: PathData, outline: bool) -> Node {
     if outline {
         // The edges take the paint, opacity, blend mode and overprint of the top fill that paints,
         // or of the top stroke that paints when no fill does.
-        let layer = top_painting_fill(&src.appearance).or_else(|| src.appearance.items.iter().rev().find(|i| paints(i)));
+        let layer = shown_item(&src.appearance);
         let mut stroke = StrokeLayer::new(layer.map_or(Paint::None, |i| i.paint().clone()), 1.0);
         if let Some(i) = layer {
             (stroke.opacity, stroke.blend, stroke.overprint) = (i.opacity(), i.blend(), i.overprint());
@@ -1150,9 +1200,9 @@ fn pathfinder_pieces(
         if e.id == crate::trap::TRAP {
             let (mut lv, own) = (vec![], SymbolNodes::default());
             let nodes = shared.unwrap_or(&own);
-            let reshaped = Cell::new(0);
+            let paint = OwnPaint::default();
             for c in &stack {
-                leaves(doc, c, hook, nodes, Some(&reshaped), &mut lv);
+                leaves(doc, c, hook, nodes, Some(&paint), &mut lv);
             }
             let lv = shaped_leaves(doc, lv, &mut 0);
             if nodes.spent() || !within_budget(&lv) {
@@ -1179,20 +1229,33 @@ fn pathfinder_pieces(
             matches!(op, PathfinderOp::Unite | PathfinderOp::MinusFront | PathfinderOp::Intersect | PathfinderOp::Exclude | PathfinderOp::MinusBack);
         let own = SymbolNodes::default();
         let nodes = shared.unwrap_or(&own);
-        let (mut segments, reshaped) = (0, Cell::new(0));
-        let all: Vec<Vec<Node>> = stack
-            .iter()
-            .map(|c| {
-                let mut lv = vec![];
-                leaves(doc, c, hook, nodes, Some(&reshaped), &mut lv);
-                shaped_leaves(doc, lv, &mut segments)
-            })
-            .collect();
+        let (mut segments, paint) = (0, OwnPaint::default());
+        // The leaves of each member, and their places in the order of the objects.
+        let (mut all, mut orders): (Vec<Vec<Node>>, Vec<Vec<usize>>) = (vec![], vec![]);
+        for c in &stack {
+            let mut lv = vec![];
+            leaves(doc, c, hook, nodes, Some(&paint), &mut lv);
+            orders.push(paint.take_order(lv.len()));
+            all.push(shaped_leaves(doc, lv, &mut segments));
+        }
         if nodes.spent() || !within_budget(all.iter().flatten()) {
             return past_budget(all.into_iter().flatten().collect(), members);
         }
         if several && members.is_none() {
             members = Some(all.iter().flatten().cloned().collect());
+        }
+        // Crop cuts to the frontmost object that has a shape, whatever paints it. The paths that
+        // [`add_own_paint`] adds are no objects.
+        if op == PathfinderOp::Crop {
+            let front_of = |(lv, order): (&Vec<Node>, &Vec<usize>)| -> Option<usize> {
+                let objects = lv.iter().zip(order).enumerate().filter(|(_, (l, at))| **at > 0 && !has_no_points(l));
+                objects.max_by_key(|(_, (_, at))| **at).map(|(i, _)| i)
+            };
+            let front = all.iter().zip(&orders).enumerate().rev().find_map(|(k, member)| Some((k, front_of(member)?)));
+            if let Some((k, i)) = front {
+                let l = all[k].remove(i);
+                all.push(vec![l]);
+            }
         }
         // (style source, shape) per stack entry; keys index `sources`.
         let mut sources: Vec<Node> = vec![];
@@ -1342,8 +1405,17 @@ fn soft_mix_styled(path: PathData, covering: &[usize], shapes: &[po::Shape], sou
     if let Some(src) = top {
         n.opacity = src.opacity;
         n.blend = src.blend;
+        // The face has a new fill, so the transparency of the fill it stands for goes on the face.
+        if let Some(i) = shown_item(&src.appearance) {
+            drawn_in(&mut n, i.opacity(), i.blend());
+        }
     }
     n
+}
+
+/// The top fill of `a` that paints, or its top stroke that paints when no fill does.
+fn shown_item(a: &Appearance) -> Option<&AppearanceItem> {
+    top_painting_fill(a).or_else(|| a.items.iter().rev().find(|i| paints(i)))
 }
 
 fn is_container(n: &Node) -> bool {

@@ -259,6 +259,7 @@ fn members_cut(n: &Node) -> Option<Node> {
         ch.remove(0);
     }
     clear_paint_beside_glyphs(&mut m);
+    clear_group_paint(&mut m);
     let shapes = crate::pathfinder_children(None, &m, Some(&glyph_runs))?;
     // An operation past its budget gives the members themselves back.
     let members = m.children_mut()?;
@@ -318,6 +319,28 @@ fn clear_paint_beside_glyphs(n: &mut Node) {
         for c in ch.iter_mut().filter(|c| has_paint_beside_glyphs(c)) {
             clear_paint_beside_glyphs(std::sync::Arc::make_mut(c));
         }
+    }
+}
+
+/// Clear the own fills and strokes of the groups and layers in `n`, at every depth: an operation gives
+/// them shapes beside what the members draw, which are no part of the region it clips to. Those of
+/// `n` itself and of compound shapes stay. Members without such a group stay shared.
+fn clear_group_paint(n: &mut Node) {
+    fn painted(n: &Node) -> bool {
+        !n.is_compound_shape() && crate::group::has_own_paint(n)
+    }
+    fn has_painted(n: &Node) -> bool {
+        painted(n) || n.children().is_some_and(|ch| ch.iter().any(|c| has_painted(c)))
+    }
+
+    let Some(ch) = n.children_mut().filter(|ch| ch.iter().any(|c| has_painted(c))) else { return };
+    for c in ch.iter_mut().filter(|c| has_painted(c)) {
+        let c = std::sync::Arc::make_mut(c);
+        if painted(c) {
+            c.appearance.items.clear();
+            c.appearance.contents_index = None;
+        }
+        clear_group_paint(c);
     }
 }
 
