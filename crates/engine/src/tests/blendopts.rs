@@ -1288,3 +1288,54 @@ fn adding_keys_keeps_the_blends_rings_option_unless_overridden() {
     let extended = id_of(&s.execute("object.blend.make", &json!({})).unwrap());
     assert!(!spec(&s, extended).1.rings, "the blend keeps rings off with the default on");
 }
+
+/// `strokeEdges` is off for a new blend, set per blend by `object.blend.options` as one undo step
+/// (and none when it does not change), refused unless it is a boolean, reported by
+/// `object.blend.info`, kept in the native file, and with nothing selected it is what new blends
+/// start with.
+#[test]
+fn stroke_edges_is_a_blend_option_new_blends_start_without() {
+    let mut s = session();
+    let g = make(&mut s, 0.0, json!({}));
+    assert!(!spec(&s, g).1.stroke_edges, "off by default");
+    sel(&mut s, &[g]);
+    assert_eq!(s.execute("object.blend.info", &json!({})).unwrap()["strokeEdges"], json!(false));
+    let depth = s.doc().unwrap().history.undo.len();
+    assert!(s.execute("object.blend.options", &json!({"strokeEdges": "yes"})).is_err());
+    assert!(!spec(&s, g).1.stroke_edges);
+    s.execute("object.blend.options", &json!({"strokeEdges": true})).unwrap();
+    assert!(spec(&s, g).1.stroke_edges && !spec(&s, g).1.rings);
+    assert_eq!(s.doc().unwrap().history.undo.len(), depth + 1, "one undo step");
+    s.execute("object.blend.options", &json!({"strokeEdges": true})).unwrap();
+    s.execute("object.blend.options", &json!({"rings": false})).unwrap();
+    assert!(spec(&s, g).1.stroke_edges, "a call without it leaves it on");
+    assert_eq!(s.doc().unwrap().history.undo.len(), depth + 1, "no undo step when nothing changes");
+    assert_eq!(s.execute("object.blend.info", &json!({})).unwrap()["strokeEdges"], json!(true));
+    let d = &s.doc().unwrap().doc;
+    let back = vectorcraft_format::load(&vectorcraft_format::save(d, false)).unwrap();
+    assert_eq!(&back.layers, &d.layers);
+    let old: BlendSpec = serde_json::from_value(json!({"spacing": {"steps": 4}, "orientation": "alignToPage"})).unwrap();
+    assert!(!old.stroke_edges && serde_json::to_value(&old).unwrap().get("strokeEdges").is_none());
+    s.execute("select.none", &json!({})).unwrap();
+    assert!(s.execute("object.blend.options", &json!({"strokeEdges": 1})).is_err());
+    s.execute("object.blend.options", &json!({"strokeEdges": true})).unwrap();
+    assert_eq!(s.execute("object.blend.info", &json!({})).unwrap()["strokeEdges"], json!(true));
+    let made = make(&mut s, 100.0, json!({}));
+    assert!(spec(&s, made).1.stroke_edges, "a new blend takes the setting");
+    let off = make(&mut s, 200.0, json!({"strokeEdges": false}));
+    assert!(!spec(&s, off).1.stroke_edges, "an explicit value wins");
+}
+
+#[test]
+fn adding_keys_keeps_the_blends_stroke_edges_option_unless_overridden() {
+    let mut s = session();
+    let on = make(&mut s, 0.0, json!({"strokeEdges": true}));
+    let key = rect(&mut s, 200.0, 0.0, 10.0);
+    sel(&mut s, &[on, key]);
+    let extended = id_of(&s.execute("object.blend.make", &json!({})).unwrap());
+    assert!(spec(&s, extended).1.stroke_edges, "the blend keeps it on with the default off");
+    let key = rect(&mut s, 300.0, 0.0, 10.0);
+    sel(&mut s, &[extended, key]);
+    let off = id_of(&s.execute("object.blend.make", &json!({"strokeEdges": false})).unwrap());
+    assert!(!spec(&s, off).1.stroke_edges, "an explicit value turns it off");
+}
