@@ -339,10 +339,15 @@ impl Renderer {
             if path.elements().is_empty() {
                 continue;
             }
-            let translucent_fill = run.style.fill_opacity < 1.0 && !run.style.fill.is_none();
+            let fill_opacity = if f.opts.coverage_opacity {
+                vectorcraft_doc::coverage::composite(run.style.fill_opacity, BlendMode::Normal).0
+            } else {
+                run.style.fill_opacity
+            };
+            let translucent_fill = fill_opacity < 1.0 && !run.style.fill.is_none();
             if translucent_fill {
                 ctx.set_transform(Affine::IDENTITY);
-                ctx.push_layer(None, None, Some(run.style.fill_opacity), None, None);
+                ctx.push_layer(None, None, Some(fill_opacity), None, None);
             }
             ctx.set_transform(xf);
             ctx.set_fill_rule(peniko::Fill::NonZero);

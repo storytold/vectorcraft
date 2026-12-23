@@ -2463,13 +2463,15 @@ fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
         }
     };
     let kept_para = picked.text.as_ref().filter(|_| attrs.paragraph).map(|(_, para)| para);
-    // Only a pick that applies character attributes or the paints, overprint and stroke options characters take changes
+    // Only a pick that applies character attributes or the paints, transparency, overprint and stroke options changes
     // what a kind keeps for its characters.
     let (f, k) = (attrs.appearance.fill, attrs.appearance.stroke);
     let to_characters = (attrs.character && picked.text.is_some())
         || f.color
+        || f.transparency
         || f.overprint
         || k.color
+        || k.transparency
         || k.overprint
         || k.weight
         || k.cap

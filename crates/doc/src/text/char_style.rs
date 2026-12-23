@@ -877,7 +877,12 @@ impl CharStyle {
     }
     /// The character fill as a fill layer, overprinting as the characters do.
     pub fn fill_layer(&self) -> FillLayer {
-        FillLayer { opacity: self.fill_opacity, source_inks: self.fill_source_inks.clone(), overprint: self.overprint_fill, ..FillLayer::new(self.fill.clone()) }
+        FillLayer {
+            opacity: self.fill_opacity,
+            source_inks: self.fill_source_inks.clone(),
+            overprint: self.overprint_fill,
+            ..FillLayer::new(self.fill.clone())
+        }
     }
     /// The characters' paint as an object appearance (their outlines'): the fill, plus the
     /// stroke when it draws one, overprinting as the characters do.

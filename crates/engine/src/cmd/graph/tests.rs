@@ -9561,6 +9561,28 @@ fn the_eyedropper_keeps_only_what_it_applied_for_a_labels_kind() {
     assert!(looks.iter().any(|(t, size, fill)| t == "0" && *size == 14.0 && fill == "#000000"), "{looks:?}");
 }
 
+/// A pick of fill opacity alone is retained after a graph label is regenerated.
+#[test]
+fn a_character_fill_opacity_pick_is_kept_for_a_labels_kind() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = graph(&mut s, "column");
+    let src = NodeId(s.execute("shape.rectangle", &json!({"x": 600, "y": 600, "width": 30, "height": 40})).unwrap()["id"].as_u64().unwrap());
+    s.execute("appearance.setItem", &json!({"ids": [src.0], "index": top_row(&s, src, true), "opacity": 30})).unwrap();
+    let v = text_id(&s, id, "Axes", "4");
+    let opacity_only = json!({
+        "character": false, "paragraph": false,
+        "appearance": {"transparency": false, "fill": {"color": false, "transparency": true, "overprint": false}, "stroke": false}
+    });
+    s.execute("appearance.copyFrom", &json!({"source": src.0, "ids": [v.0], "apply": opacity_only})).unwrap();
+    let NodeKind::Text(t) = &label_node(&s, id, "Axes", "4").kind else { panic!("not type") };
+    assert_eq!(t.runs[0].style.fill_opacity, 0.3);
+    label_looks(&mut s, id);
+    let NodeKind::Text(t) = &label_node(&s, id, "Axes", "0").kind else { panic!("not type") };
+    assert_eq!(t.runs[0].style.fill_opacity, 0.3);
+    assert_eq!(t.runs[0].style.fill.color().map(|c| c.to_hex()).as_deref(), Some("#000000"));
+}
+
 /// Paint given to all of a label's text highlighted with the Type tool is kept for its kind, as for the whole label.
 #[test]
 fn paint_on_a_labels_highlighted_text_is_kept_for_its_kind() {

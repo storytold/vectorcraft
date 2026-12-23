@@ -1175,7 +1175,7 @@ fn unused(s: &mut Session, kind: Kind) -> Result<Value> {
 /// `paraStyle.new` takes, or whose name is empty, which are skipped. → (the styles, the names in
 /// `src` of those skipped)
 fn loadable(src: &Document, kind: Kind) -> (Vec<TextStyleDef>, Vec<String>) {
-    const RANGED: [&str; 34] = [
+    const RANGED: &[&str] = &[
         "size",
         "h_scale",
         "v_scale",

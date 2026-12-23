@@ -632,7 +632,9 @@ fn character_paint_transparency_counts_only_active_paints() {
     assert!(!text(CharStyle { fill: Paint::None, fill_opacity: 0.3, ..Default::default() }).shows_transparency());
     assert!(!text(CharStyle { stroke_opacity: 0.4, stroke_width: 2.0, ..Default::default() }).shows_transparency());
     assert!(!text(CharStyle { stroke_opacity: 0.4, stroke: Paint::solid(Color::BLACK), ..Default::default() }).shows_transparency());
-    assert!(text(CharStyle { stroke_opacity: 0.4, stroke: Paint::solid(Color::BLACK), stroke_width: 2.0, ..Default::default() }).shows_transparency());
+    assert!(
+        text(CharStyle { stroke_opacity: 0.4, stroke: Paint::solid(Color::BLACK), stroke_width: 2.0, ..Default::default() }).shows_transparency()
+    );
 }
 
 #[test]

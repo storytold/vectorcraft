@@ -65,3 +65,27 @@ fn unplaced_run_stroke_gradients_fit_the_stroke_inflated_box() {
     assert_eq!(render_view(&pinned(&doc, id, stroke_paint_bounds(lb, 8.0)), 300, 100), unplaced);
     assert_ne!(render_view(&pinned(&doc, id, lb), 300, 100), unplaced);
 }
+
+/// Coverage rendering keeps the shape of faint character paint without making invisible paint visible.
+#[test]
+fn coverage_keeps_positive_character_fill_opacity_at_full_strength() {
+    use craft_geom::Affine;
+    use vectorcraft_render::{RenderOptions, Renderer};
+    let mut s = session_with(150.0, 100.0);
+    exec(&mut s, "text.create", json!({"x": 10, "y": 80, "text": "HH", "size": 60}));
+    let id = s.doc().unwrap().selection.objects[0];
+    let mut doc: Document = (*s.doc().unwrap().doc).clone();
+    let render = |doc: &Document, coverage_opacity| {
+        let opts = RenderOptions { coverage_opacity, background: None, ..Default::default() };
+        Image::from_rendered(&Renderer::new().render(doc, 150, 100, Affine::IDENTITY, &opts))
+    };
+    let opaque = render(&doc, true);
+    assert!(opaque.count(|p| p[3] == 255) > 0);
+    text_mut(&mut doc, id).runs[0].style.fill_opacity = 0.3;
+    let faint = render(&doc, false);
+    assert!(faint.count(|p| p[3] > 0) > 0);
+    assert_eq!(faint.count(|p| p[3] == 255), 0);
+    assert_eq!(render(&doc, true), opaque);
+    text_mut(&mut doc, id).runs[0].style.fill_opacity = 0.0;
+    assert_eq!(render(&doc, true).count(|p| p[3] > 0), 0);
+}

@@ -111,7 +111,8 @@ impl Exporter<'_> {
                 // The outlines left to fill as paths: all of them, or those real text leaves.
                 let outlines = match plain.as_deref().filter(|_| !fill.is_none() && !ex.area_paint(fill, true)) {
                     Some(text) => {
-                        let (mut left, unwritten) = ex.glyph_text(s, &layout, &glyphs, i, text, fill, run.style.fill_opacity, None, true, Some(false));
+                        let (mut left, unwritten) =
+                            ex.glyph_text(s, &layout, &glyphs, i, text, fill, run.style.fill_opacity, None, true, Some(false));
                         images = Some(unwritten);
                         left.extend(run_bars.iter());
                         Cow::Owned(left)
