@@ -849,6 +849,7 @@ impl Reader<'_> {
         let unread_fill = fill && self.pending_unread_fill && fill_paint.is_none();
         let unread_stroke = stroke && self.pending_unread_stroke && stroke_paint.is_none();
         let unread = unread_fill || unread_stroke;
+        self.gs.used_by_art();
         let gs = self.gs.clone();
         let mut items = vec![];
         if fill && !unread_fill {
@@ -883,6 +884,7 @@ impl Reader<'_> {
             && (p.paint.is_some() || p.unread_paint)
             && !p.stroked
         {
+            self.gs.used_by_art();
             p.stroked = true;
             if close_path && let Some((path, _)) = p.path.as_mut() {
                 close(path);
@@ -1204,6 +1206,7 @@ impl Reader<'_> {
             t.add_direction(b.vertical, 1);
         }
         t.add_direction(st.vertical, decoded.chars().count());
+        self.gs.used_by_art();
         let gs = &self.gs;
         let mut style = st.style.clone();
         style.tate_chu_yoko |= st.kumi_recorded && !st.vertical;
