@@ -176,6 +176,10 @@ fn put_off(app: &mut VectorcraftApp, subject: Subject) -> Option<Value> {
         }
         if let Some(uid) = answered {
             finish_save(app, uid);
+            // The close before it asks about a document again (edited since), or about the next one.
+            if app.closing.as_ref().is_some_and(|closing| closing.saving.is_none()) {
+                return Some(json!({ "pending": KIND }));
+            }
         }
         if !writing(app, subject) {
             return None;
@@ -604,10 +608,14 @@ fn ask_again(app: &mut VectorcraftApp, uid: u64, closing: &Closing) {
 /// is asked about again; given up (its Save As cancelled) the document stays open and the operation
 /// stops.
 fn finish_save(app: &mut VectorcraftApp, uid: u64) {
+    if app.background.writes_for(uid) || interrupted(app) {
+        return;
+    }
+    finish_tool_edit(app);
     let doc = app.session.documents().iter().find(|d| d.uid == uid);
     let unsaved = doc.filter(|d| has_unsaved_changes(app, d));
     let asking = app.dialogs().is_some_and(|d| d.with(|h| !h.open_dialogs().is_empty()));
-    if app.background.writes_for(uid) || interrupted(app) || (unsaved.is_some() && (asking || io::save::checking(app, uid))) {
+    if unsaved.is_some() && (asking || io::save::checking(app, uid)) {
         return;
     }
     let edited = unsaved.is_some() && !app.ui.svg_source_editor.dirty_for(uid);

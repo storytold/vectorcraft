@@ -245,6 +245,22 @@ fn a_prepared_package_writes_what_file_package_writes() {
     assert!(e.contains("can't name a folder"), "{e}");
 }
 
+/// The artwork prepared before a Save As into another folder keeps the link found by name beside its file then.
+#[test]
+fn a_package_holding_earlier_artwork_finds_its_links_where_they_were() {
+    let dir = Folder::new("package-holding");
+    let mut s = poster(&dir);
+    std::fs::rename(dir.file("art/blue.png"), dir.file("blue.png")).unwrap();
+    let earlier = s.prepare_package(&json!({})).unwrap();
+    std::fs::create_dir_all(dir.0.join("other")).unwrap();
+    save(&mut s, &dir.file("other/flyer.vectorcraft"));
+    let now = s.prepare_package(&json!({})).unwrap();
+    let (r, _) = write_prepared(now.holding(earlier));
+    assert_eq!((r["links"].as_u64(), r["missingLinks"].clone()), (Some(2), json!([])), "{r}");
+    let zip = unzip(&vectorcraft_format::base64_decode(r["dataBase64"].as_str().unwrap()).unwrap());
+    assert_eq!(zip["flyer Folder/Links/blue.png"], png(300, 300, BLUE));
+}
+
 #[test]
 fn a_prepared_package_holds_the_document_as_it_was() {
     let dir = Folder::new("package-snapshot");

@@ -568,6 +568,8 @@ pub struct Package {
     doc_path: String,
     /// The file the document's links' stored relative paths are taken from.
     links_from: String,
+    /// The document's file when `doc` was taken: links are looked for by name beside it.
+    links_beside: String,
     stem: String,
     name: String,
     root: Option<PathBuf>,
@@ -628,13 +630,13 @@ fn prepare(s: &mut Session, p: &Value) -> Result<Package> {
     let links_from = s.doc()?.links_from.clone().unwrap_or_else(|| doc_path.clone());
     let scope = crate::file_access::ScopeHandle::capture();
     let title = s.doc()?.title();
-    Ok(Package { o, doc_path, links_from, stem, name, root, title, info, doc, scope, replace_check: None })
+    Ok(Package { o, links_beside: doc_path.clone(), doc_path, links_from, stem, name, root, title, info, doc, scope, replace_check: None })
 }
 
 impl Package {
-    /// The package with the artwork, and the report's Document Info text, of the one prepared `earlier`.
-    /// Its names and paths stay, as a save that ended in between left them, and the text names the document as it is
-    /// named now.
+    /// The package with the artwork, the places its links are looked for in and the report's Document Info
+    /// text of the one prepared `earlier`. Its names and folders stay, as a save that ended in between left
+    /// them, and the text names the document as it is named now.
     pub fn holding(self, earlier: Self) -> Self {
         let renamed = |text: String| {
             ["Document Info: ", "\nName: "].iter().fold(text, |text, label| {
@@ -642,7 +644,8 @@ impl Package {
                 text.replacen(&was, &now, 1)
             })
         };
-        Self { info: earlier.info.map(renamed), doc: earlier.doc, ..self }
+        let Self { info, doc, links_from, links_beside, .. } = earlier;
+        Self { info: info.map(renamed), doc, links_from, links_beside, ..self }
     }
 
     /// The package, whose [`Package::write`] writes nothing into a folder and replies
@@ -675,13 +678,13 @@ fn collect_and_write(
     write: &mut dyn FnMut(&str, &[u8]) -> Result<()>,
     destinations: &mut Option<PackageDestinations>,
 ) -> Result<Value> {
-    let Package { o, doc_path, links_from, stem, name, root, title: _, info, doc: original, scope: _, replace_check } = package;
+    let Package { o, doc_path, links_from, links_beside, stem, name, root, title: _, info, doc: original, scope: _, replace_check } = package;
     let mut doc = (*original).clone();
     let doc_name = format!("{stem}.{}", vectorcraft_format::EXTENSION);
-    let base = LinkBase { doc: Some(&doc_path), relative: Some(&links_from), alternate: None };
+    let base = LinkBase { doc: Some(&links_beside), relative: Some(&links_from), alternate: None };
     // After a save in another folder, links found away from their paths take the paths where they
     // were found, as a copy of the document has them.
-    let found = (links_from != doc_path).then(|| {
+    let found = (links_from != doc_path || links_beside != doc_path).then(|| {
         super::links::with_found_paths(&mut doc, base);
         doc.clone()
     });

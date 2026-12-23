@@ -779,16 +779,15 @@ fn run_queued(app: &mut VectorcraftApp, at: usize, queued: Queued) {
     app.background.foreground = foreground;
     app.ui.answering_control = answering;
     app.background.from_queue = was;
-    let r = r.unwrap_or_else(|e| std::panic::resume_unwind(e));
     // A save that compares its file first asks nothing yet.
-    let asks = r.as_ref().is_ok_and(|r| r.get("pending").is_some_and(|p| p != "checkingFile"));
+    let asks = matches!(&r, Ok(Ok(r)) if r.get("pending").is_some_and(|p| p != "checkingFile"));
     if !asks
         && app.session.active().is_some_and(|d| d.uid == doc)
         && let Some(index) = front.and_then(|front| position(app, front))
     {
         app.session.set_active(index);
     }
-    if let Err(e) = r
+    if let Err(e) = r.unwrap_or_else(|e| std::panic::resume_unwind(e))
         && e != "cancelled"
     {
         app.status(e);

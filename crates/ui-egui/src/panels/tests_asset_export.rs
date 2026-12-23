@@ -1717,6 +1717,7 @@ fn joint_exports_follow_a_save_being_written() {
     let [mesh, picture] = ["Box", "Flat"].map(|name| list.iter().find(|a| a["name"] == name).unwrap()["id"].clone());
     assert_eq!(app.run("file.save", json!({"path": "/docs/joint.vectorcraft"})).unwrap()["background"], true);
     let waited = gate.open_on_wait();
+    app.services.exists = Some(std::sync::Arc::new(|path| std::path::Path::new(path).exists()));
     let meshes = json!({"folder": folder, "assets": [mesh]});
     let pictures = json!({"folder": folder, "assets": [picture]});
     super::asset_export::write_assets(&mut app, Some(meshes), Some(pictures)).unwrap();
@@ -1724,10 +1725,9 @@ fn joint_exports_follow_a_save_being_written() {
     let written = || ["Box.usda", "Flat.png"].map(|name| dir.join(name).is_file());
     assert_eq!((written(), app.background.queued_labels().count()), ([false; 2], 1));
     // The files hold what the assets were at the request, also when one is removed since.
-    app.run("assets.remove", json!({"ids": [picture]})).unwrap();
+    app.run("assets.remove", json!({"assets": [picture]})).unwrap();
     let older = b"older".to_vec();
     std::fs::write(dir.join("Flat.png"), &older).unwrap();
-    app.services.exists = Some(std::sync::Arc::new(|path| std::path::Path::new(path).exists()));
     gate.open();
     crate::background::wait_all(&mut app);
     assert!(crate::dialogs::confirm::open_replace_files(&app).is_some(), "{}", app.ui.status);

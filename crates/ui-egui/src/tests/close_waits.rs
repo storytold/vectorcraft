@@ -540,6 +540,51 @@ fn a_save_answer_asks_again_about_a_later_edit() {
     }
 }
 
+/// A control client's close that finds that question replies that it is open, and the question's answer counts.
+#[test]
+fn a_control_close_leaves_the_question_about_a_later_edit_open() {
+    let (mut app, held, _) = answered_save("file.close");
+    rect(&mut app);
+    held.open();
+    app.ui.answering_control = true;
+    let r = app.run("file.close", json!({})).unwrap();
+    app.ui.answering_control = false;
+    assert_eq!(r, json!({"pending": crate::unsaved::KIND}));
+    frame(&mut app);
+    assert!(asks_to_save(&app));
+    answer(&mut app, CloseAnswer::DontSave);
+    frame(&mut app);
+    assert!(uids(&app).is_empty(), "{}", app.ui.status);
+}
+
+/// So does an edit that a Shape Builder merge still being computed makes.
+#[test]
+fn a_save_answer_asks_again_about_a_merge_still_computed() {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+    let (mut app, held, _, saving) = modified();
+    // Enough segments for the merge to run on another thread.
+    for k in 0..40 {
+        app.run("shape.rectangle", json!({"x": 10 * k, "y": 100, "width": 20, "height": 20})).unwrap();
+    }
+    app.run("select.all", json!({})).unwrap();
+    app.select_tool("shapeBuilder");
+    app.run("file.close", json!({})).unwrap();
+    answer(&mut app, CloseAnswer::Save);
+    assert!(app.background.busy_with(saving), "the file is being written: {}", app.ui.status);
+    let view = app.view_info();
+    app.session.pointer(&PointerEvent::new(PointerKind::Move, 15.0, 110.0), view).unwrap();
+    app.session.tool_poll(view, true).unwrap();
+    app.session.pointer(&PointerEvent::new(PointerKind::Down, 15.0, 110.0), view).unwrap();
+    app.session.pointer(&PointerEvent::new(PointerKind::Up, 15.0, 110.0), view).unwrap();
+    assert!(app.session.tool_editing(), "the click starts a merge on another thread");
+    held.open();
+    background::wait_until(&mut app, |_| false);
+    let ctx = app.ui_ctx.clone().unwrap();
+    crate::unsaved::pump(&mut app, &ctx);
+    assert_eq!(uids(&app), [saving]);
+    assert!(asks_to_save(&app), "{}", app.ui.status);
+}
+
 /// A document does not close under a dialog opened while the file of its Save answer is written.
 #[test]
 fn a_save_answer_waits_for_an_open_dialog() {
@@ -787,7 +832,7 @@ fn a_finished_quit_stands_when_the_status_changes() {
     assert!(app.quits());
 }
 
-/// A panic while queued work starts leaves the recording and the queue's order as they were.
+/// A panic while queued work starts leaves the recording and the document in front as they were.
 #[test]
 fn queued_work_that_panics_keeps_the_recording() {
     let gate = Gate::default();
@@ -795,11 +840,14 @@ fn queued_work_that_panics_keeps_the_recording() {
     start_save(&mut app, A);
     let start = |_: &mut VectorcraftApp| panic!("the queued work failed");
     background::queue(&mut app, background::Waits::All, background::Kind::Export, "Exporting".into(), start).unwrap();
+    app.run("file.new", json!({"width": 50, "height": 50})).unwrap();
+    let front = app.session.active().unwrap().uid;
     app.ui.recording = Some((0, "Take".into(), app.session.journal.len()));
     gate.open();
     background::wait_until(&mut app, |_| false);
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| background::poll(&mut app)));
     assert!(r.is_err() && app.ui.recording.is_some() && !app.background.unrecorded);
+    assert_eq!(app.session.active().unwrap().uid, front, "the document in front stays in front");
 }
 
 /// View PDF after Saving opens the file once it is written, also when its save waited for an earlier one.

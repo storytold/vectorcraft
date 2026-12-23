@@ -489,7 +489,7 @@ fn cancel_export_drops_a_package_that_waits_for_its_save() {
 fn a_package_behind_an_earlier_save_holds_the_document_as_it_was() {
     let dir = Folder::new("behind-save");
     let gate = Gate::default();
-    let (mut app, _) = saved_with_worker(&dir, &gate);
+    let (mut app, files) = saved_with_worker(&dir, &gate);
     let out = dir.path("out");
     let rect = json!({"x": 0, "y": 0, "width": 10, "height": 10});
     app.run("shape.rectangle", rect.clone()).unwrap();
@@ -501,8 +501,16 @@ fn a_package_behind_an_earlier_save_holds_the_document_as_it_was() {
     app.run("shape.rectangle", rect).unwrap();
     gate.open();
     background::wait_all(&mut app);
-    let packaged = std::path::Path::new(&out).join("card Folder/card.vectorcraft");
-    assert_eq!(vectorcraft_format::load(&std::fs::read(packaged).unwrap()).unwrap().node_count(), nodes, "{}", app.ui.status);
+    let packaged = &packaged_files(&files, &out)["card.vectorcraft"];
+    assert_eq!(vectorcraft_format::load(packaged).unwrap().node_count(), nodes, "{}", app.ui.status);
+}
+
+/// The recorded files of the package `card Folder` in `out`, by name.
+fn packaged_files(files: &Files, out: &str) -> std::collections::BTreeMap<String, Vec<u8>> {
+    let root = std::path::Path::new(out).join("card Folder");
+    let files = files.lock().unwrap();
+    let inside = |path: &str| std::path::Path::new(path).strip_prefix(&root).ok().map(|name| name.to_string_lossy().replace('\\', "/"));
+    files.iter().filter_map(|(path, bytes)| Some((inside(path)?, bytes.clone()))).collect()
 }
 
 /// A package asked for while a Save As is written is named by the file the document then has.
@@ -510,7 +518,7 @@ fn a_package_behind_an_earlier_save_holds_the_document_as_it_was() {
 fn a_package_behind_a_save_as_takes_the_new_file_name() {
     let dir = Folder::new("behind-save-as");
     let gate = Gate::default();
-    let (mut app, _) = saved_with_worker(&dir, &gate);
+    let (mut app, files) = saved_with_worker(&dir, &gate);
     let out = dir.path("out");
     app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
     app.run("file.saveAs", json!({"path": dir.path("second.vectorcraft")})).unwrap();
@@ -518,9 +526,9 @@ fn a_package_behind_a_save_as_takes_the_new_file_name() {
     assert_eq!(reply(&mut app).unwrap()["queued"], true);
     gate.open();
     background::wait_all(&mut app);
-    let root = std::path::Path::new(&out).join("card Folder");
-    assert!(root.join("second.vectorcraft").is_file() && !root.join("card.vectorcraft").exists(), "{}", app.ui.status);
-    let report = std::fs::read_to_string(root.join("second Report.txt")).unwrap();
+    let package = packaged_files(&files, &out);
+    assert!(package.contains_key("second.vectorcraft") && !package.contains_key("card.vectorcraft"), "{}", app.ui.status);
+    let report = String::from_utf8(package["second Report.txt"].clone()).unwrap();
     assert!(report.contains("Name: second.vectorcraft") && !report.contains("card.vectorcraft"), "{report}");
 }
 
