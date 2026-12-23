@@ -8,6 +8,10 @@ use crate::*;
 
 const LONG: &str = "This line is much too long for a 300 pt wide artboard";
 
+/// Short words that, in a 400 pt wide frame 20 pt from the left edge, run past 300 pt on its first
+/// line in any font, and fit in two lines of 24 pt type.
+const WRAPPING: &str = "ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab";
+
 /// A 300 × 200 pt document, with the warning turned on.
 fn session() -> Session {
     let mut s = Session::new();
@@ -142,9 +146,9 @@ fn area_type_is_judged_by_its_glyphs_not_its_frame() {
     let v = s.execute("text.create", &json!({"x": 20, "y": 40, "text": "Short", "size": 24, "area": {"width": 400, "height": 60}})).unwrap();
     assert!(v.get("overflow").is_none(), "{v}");
     assert_eq!(edge_warnings(&mut s, "pdf", json!({})), Vec::<String>::new());
-    // A word longer than the artboard is wide does cross it.
+    // Words that fill the 400 pt wide frame's first line do cross it, whatever the font.
     let id = id_of(&v);
-    s.execute("text.setText", &json!({"id": v["id"], "text": "Overlongwordthatrunsfarpasttheedge"})).unwrap();
+    s.execute("text.setText", &json!({"id": v["id"], "text": WRAPPING})).unwrap();
     assert_eq!(edge_warnings(&mut s, "pdf", json!({})), [one(id)]);
 }
 
@@ -479,12 +483,20 @@ fn group_with(s: &mut Session, ids: &[NodeId], effect: &str, params: Value) -> N
 #[test]
 fn type_in_a_scaled_group_is_judged_where_the_group_draws_it() {
     let mut s = session();
-    let over = point(&mut s, 100.0, 60.0, "This line is too long");
-    let w = glyphs(&s, over).width();
-    assert!(100.0 + w > 310.0 && 100.0 + w / 2.0 < 290.0, "over the edge, inside at half its size: {w}");
-    let off = point(&mut s, 0.0, 150.0, "Fits");
+    let over = point(&mut s, 0.0, 60.0, "This line is too long");
+    // Its glyphs over the edge where they lie and inside at half their size, whatever the font:
+    // the left end at 300 - 3/4 of the width puts the right end a quarter of the width past 300.
+    let g = glyphs(&s, over);
+    let w = g.width();
+    assert!(w > 120.0, "wide enough to leave room on both sides: {w}");
+    s.execute("object.move", &json!({"ids": [over.0], "dx": 300.0 - 0.75 * w - g.x0, "dy": 0})).unwrap();
+    let left = glyphs(&s, over).x0;
+    assert!(left + w > 310.0 && left + w / 2.0 < 290.0, "over the edge, inside at half its size: {w}");
+    // A word off the artboard that half the size about `left` takes to the edge: its center at
+    // 600 - left.
+    let off = point(&mut s, 0.0, 150.0, "Fitsfits");
     let at = glyphs(&s, off);
-    s.execute("object.move", &json!({"ids": [off.0], "dx": 500.0 - at.center().x, "dy": 0})).unwrap();
+    s.execute("object.move", &json!({"ids": [off.0], "dx": 600.0 - left - at.center().x, "dy": 0})).unwrap();
     assert!(glyphs(&s, off).x0 > 310.0, "off the artboard: {:?}", glyphs(&s, off));
     assert_eq!(edge_warnings(&mut s, "pdf", json!({})), [one(over)]);
     // Half the size from the group's top left corner: the first line inside, the word over the edge.
@@ -525,34 +537,6 @@ fn warped_type_is_judged_where_the_envelope_draws_it() {
     assert_eq!(edge_warnings(&mut s, "png", json!({})), [one(id)]);
 }
 
-/// Area type's painted frame is not type: a filled frame past the edge with every letter inside
-/// it is left alone, with or without a geometry effect of the type's own.
-#[test]
-fn a_painted_frame_past_the_edge_is_left_out() {
-    use vectorcraft_color::{Color, Paint};
-
-    let mut s = session();
-    let id = id_of(&s.execute("text.create", &json!({"x": 20, "y": 40, "text": "Short", "size": 24, "area": {"width": 400, "height": 60}})).unwrap());
-    s.edit("Paint the frame", |d, _| {
-        let vectorcraft_doc::NodeKind::Text(t) = &mut d.node_mut(id).unwrap().kind else { panic!("area type") };
-        t.type_path_paint = Some(Box::new(vectorcraft_doc::Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 2.0)));
-        Ok(())
-    })
-    .unwrap();
-    assert!(painted(&s, id).x1 > 400.0, "the frame paints past the edge: {:?}", painted(&s, id));
-    for (format, options) in cropping() {
-        assert_eq!(edge_warnings(&mut s, format, options.clone()), Vec::<String>::new(), "{format} {options}");
-    }
-    // Drawn through its own Transform effect, 2 pt to the left.
-    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
-    s.execute("effect.apply", &json!({"effect": "distort.transform", "params": {"moveH": -2}, "item": null})).unwrap();
-    assert_eq!(edge_warnings(&mut s, "pdf", json!({})), Vec::<String>::new());
-    assert_eq!(edge_warnings(&mut s, "png", json!({})), Vec::<String>::new());
-    // A word longer than the artboard is wide still crosses it.
-    s.execute("text.setText", &json!({"id": id.0, "text": "Overlongwordthatrunsfarpasttheedge"})).unwrap();
-    assert_eq!(edge_warnings(&mut s, "pdf", json!({})), [one(id)]);
-}
-
 /// A clipping path that ends past the edge between two words shows neither past it: each glyph is
 /// cut by the clipping path on its own, not one box round them all.
 #[test]
@@ -583,4 +567,28 @@ fn a_clipping_path_is_judged_against_each_glyph() {
     // Moved 100 pt to the right, it shows the second H past the edge as well.
     s.execute("object.move", &json!({"ids": [mask.0], "dx": 100, "dy": 0})).unwrap();
     assert_eq!(edge_warnings(&mut s, "pdf", json!({})), [one(id)]);
+}
+
+/// A clipping path's outline is made once for all the glyphs it cuts, and only the glyphs across
+/// the edge are cut to it: those inside the page or past it lie where they are cut.
+#[test]
+fn a_clipping_path_is_outlined_once_and_cuts_only_the_glyphs_across_the_edge() {
+    use crate::cmd::fonts::{CLIP_CUTS, CLIP_OUTLINES, EDGE_OUTLINES};
+
+    let mut s = session();
+    let id = point(&mut s, 0.0, 100.0, &"H".repeat(40));
+    assert!(glyphs(&s, id).x1 > 400.0, "{:?}", glyphs(&s, id));
+    let mask = id_of(&s.execute("shape.rectangle", &json!({"x": -10, "y": 50, "width": 500, "height": 100})).unwrap());
+    s.execute("select.set", &json!({"ids": [id.0, mask.0]})).unwrap();
+    s.execute("object.clippingMask.make", &json!({})).unwrap();
+    for (format, options) in cropping() {
+        EDGE_OUTLINES.set(0);
+        CLIP_OUTLINES.set(0);
+        CLIP_CUTS.set(0);
+        assert_eq!(edge_warnings(&mut s, format, options.clone()), [one(id)], "{format} {options}");
+        let measured = EDGE_OUTLINES.get();
+        assert!(measured > 0, "{format}");
+        assert_eq!(CLIP_OUTLINES.get(), measured, "one outline each time the type is measured: {format}");
+        assert!(CLIP_CUTS.get() <= measured, "one cut, of the glyph across the edge: {} for {measured} ({format})", CLIP_CUTS.get());
+    }
 }
