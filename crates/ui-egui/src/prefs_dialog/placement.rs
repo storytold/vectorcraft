@@ -66,6 +66,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "scaleSymbolArtStrokes",
                     "trimInnerStrokeLobes",
                     "transformAgainFollowsHistory",
+                    "wireframesTraceStrokesAsLines",
                     "doubleClickToIsolate",
                     "ungroupKeepsClippingMasks",
                     "openEyedropperOptions",

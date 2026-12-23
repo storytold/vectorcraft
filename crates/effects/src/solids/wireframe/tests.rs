@@ -636,9 +636,9 @@ fn wireframe_sampling_exclusions_preserve_rotate_build_failures() {
     let mut g = Node::group(NodeId(1), vec![member(2, square(100.0, 100.0, 50.0)), member(3, square(300.0, 100.0, 50.0))]);
     let fx = crate::new_effect(crate::solids::ROTATE, &json!({"render": {"mode": "wireframe"}})).unwrap();
     let profiles = |g: &Node| members(g, "Rotate").unwrap();
-    assert!(!facet_paths(&fx, &profiles(&g)).unwrap().is_empty());
+    assert!(!facet_paths(&fx, &profiles(&g), WireStrokes::Outlined).unwrap().is_empty());
     Arc::make_mut(&mut g.children_mut().unwrap()[0]).extras_mut().exclude_effect_paint = true;
-    assert!(!facet_paths(&fx, &profiles(&g)).unwrap().is_empty(), "valid excluded profiles leave surviving edges");
+    assert!(!facet_paths(&fx, &profiles(&g), WireStrokes::Outlined).unwrap().is_empty(), "valid excluded profiles leave surviving edges");
     let anchors = (0..65_537)
         .map(|i| {
             let angle = i as f64 * std::f64::consts::TAU / 65_537.0;
@@ -648,7 +648,140 @@ fn wireframe_sampling_exclusions_preserve_rotate_build_failures() {
     let mut oversized = member(2, PathData::single(craft_geom::SubPath::new(anchors, true)));
     Arc::make_mut(&mut oversized).extras_mut().exclude_effect_paint = true;
     g.children_mut().unwrap()[0] = oversized;
-    assert!(facet_paths(&fx, &profiles(&g)).is_err(), "excluded over-limit profiles must still reject the build");
+    assert!(facet_paths(&fx, &profiles(&g), WireStrokes::Outlined).is_err(), "excluded over-limit profiles must still reject the build");
     Arc::make_mut(&mut g.children_mut().unwrap()[0]).extras_mut().exclude_effect_paint = false;
-    assert!(facet_paths(&fx, &profiles(&g)).is_err(), "the visible profile rejects the same build");
+    assert!(facet_paths(&fx, &profiles(&g), WireStrokes::Outlined).is_err(), "the visible profile rejects the same build");
+}
+
+fn black() -> Paint {
+    Paint::solid(Color::BLACK)
+}
+
+/// `path` with a 10 pt stroke, with `fill` under it, and effect `id` with `params`.
+fn stroked(id: &str, path: PathData, fill: Paint, params: &Value) -> Node {
+    let mut n = Node::path(NodeId(1), path, Appearance::basic(fill, black(), 10.0));
+    n.appearance.effects.push(crate::new_effect(id, params).unwrap());
+    n
+}
+
+fn single(n: &Node) -> Vec<PathData> {
+    three_d_wireframe_with(None, n, WireStrokes::SingleLines).unwrap()
+}
+
+/// The three corners of an open path that turns once.
+fn elbow() -> PathData {
+    PathData::single(SubPath::polyline(&[Point::new(100.0, 100.0), Point::new(200.0, 100.0), Point::new(200.0, 200.0)], false))
+}
+
+/// Are `a` and `b` one closed path each, with corners in the same places?
+fn same_loop(a: &[PathData], b: &[PathData]) -> bool {
+    let corners = |w: &[PathData]| -> Vec<Point> { w.iter().flat_map(|p| &p.subpaths).flat_map(|sp| &sp.anchors).map(|a| a.p).collect() };
+    let one = |w: &[PathData]| w.len() == 1 && w[0].subpaths.len() == 1 && w[0].subpaths[0].closed;
+    let (p, q) = (corners(a), corners(b));
+    one(a) && one(b) && p.len() == q.len() && p.iter().all(|p| q.iter().any(|q| p.distance(*q) < 0.01))
+}
+
+/// #14001: a stroke is outlined to a band before Rotate turns it, so its wireframe is the band's two
+/// sides; as a single line it is the path itself, where a fill of the same path has its edges.
+#[test]
+fn a_stroked_plane_gives_its_path_once_with_single_lines() {
+    for id in [ROTATE, CLASSIC_ROTATE] {
+        for perspective in [0.0, 90.0] {
+            let params = json!({"rotationX": 20.0, "rotationY": 30.0, "rotationZ": 5.0, "perspectiveAngle": perspective});
+            let fill = three_d_wireframe_in(None, &solid_square(id, params.clone())).unwrap();
+            for paint in [Paint::None, black()] {
+                let n = stroked(id, square(100.0, 100.0, 100.0), paint, &params);
+                assert!(three_d_wireframe_in(None, &n).unwrap().len() >= 2, "{id}: outlined, both sides of the stroke");
+                let wire = single(&n);
+                assert!(same_loop(&wire, &fill), "{id} at {perspective}: {wire:?} instead of {fill:?}");
+            }
+        }
+    }
+}
+
+/// An open path stays open where nothing closes it, and its fill closes it with a straight edge.
+#[test]
+fn an_open_stroked_plane_gives_one_line_that_a_fill_closes() {
+    let params = json!({"rotationX": 20.0, "rotationY": 30.0});
+    let shape = |fill| {
+        let wire = single(&stroked(ROTATE, elbow(), fill, &params));
+        (wire.len(), wire[0].subpaths[0].closed, segments(&wire).len())
+    };
+    assert_eq!(shape(Paint::None), (1, false, 2));
+    assert_eq!(shape(black()), (1, true, 3));
+}
+
+/// A stroke of no width paints no band, so the fill's plane gives the edges.
+#[test]
+fn a_hairless_stroke_leaves_the_fill_s_edges() {
+    let mut n = stroked(ROTATE, square(100.0, 100.0, 100.0), black(), &json!({}));
+    let Some(AppearanceItem::Stroke(s)) = n.appearance.items.last_mut() else { panic!("a stroke") };
+    s.width = 0.0;
+    assert!(same_loop(&single(&n), &three_d_wireframe_in(None, &solid_square(ROTATE, json!({}))).unwrap()));
+}
+
+/// The solids of a stroked box: with single lines the box itself, whose three faces have nine edges,
+/// however many strokes it has.
+#[test]
+fn a_stroked_box_gives_the_nine_edges_of_the_box_with_single_lines() {
+    for id in [super::super::EXTRUDE, super::super::CLASSIC_EXTRUDE] {
+        for paint in [Paint::None, black()] {
+            let mut n = stroked(id, square(100.0, 100.0, 100.0), paint, &json!({}));
+            assert!(segments(&three_d_wireframe_in(None, &n).unwrap()).len() > 9, "{id}: outlined");
+            assert_eq!(segments(&single(&n)).len(), 9, "{id}");
+            n.appearance.items.push(AppearanceItem::Stroke(StrokeLayer::new(black(), 4.0)));
+            assert_eq!(segments(&single(&n)).len(), 9, "{id}: two strokes");
+        }
+    }
+}
+
+/// A shape with a subpath that bounds no area has no solid of its own inside it: its strokes keep
+/// their bands, and the wireframe is the one drawn.
+#[test]
+fn a_solid_of_a_path_without_an_area_keeps_the_stroke_s_band() {
+    let line = PathData::single(SubPath::polyline(&[Point::new(100.0, 100.0), Point::new(200.0, 150.0)], true));
+    for path in [elbow(), line] {
+        for id in [super::super::EXTRUDE, super::super::INFLATE] {
+            let n = stroked(id, path.clone(), Paint::None, &json!({}));
+            assert_eq!(single(&n), three_d_wireframe_in(None, &n).unwrap(), "{id}");
+        }
+    }
+}
+
+/// An inner contour that runs the same way as the outer one is a stroke of its own.
+#[test]
+fn nested_contours_of_one_direction_both_give_edges_with_single_lines() {
+    let mut path = square(100.0, 100.0, 100.0);
+    path.subpaths.extend(square(130.0, 130.0, 40.0).subpaths);
+    let flat = json!({"rotationX": 0.0, "rotationY": 0.0, "rotationZ": 0.0});
+    for id in [super::super::EXTRUDE, ROTATE] {
+        let wire = single(&stroked(id, path.clone(), Paint::None, &flat));
+        let at = |x: f64| wire.iter().flat_map(|p| &p.subpaths).flat_map(|sp| &sp.anchors).any(|a| (a.p.x - x).abs() < 0.01);
+        assert!([100.0, 130.0, 170.0, 200.0].into_iter().all(at), "{id}: {wire:?}");
+    }
+}
+
+/// The members of a group and a stroke's own 3D effect follow the choice too, and so do the scopes
+/// that keep a member out of the art.
+#[test]
+fn single_lines_reach_group_members_and_a_stroke_s_own_effect() {
+    let plain = |key, x| Arc::new(Node::path(NodeId(key), square(x, 100.0, 50.0), Appearance::basic(Paint::None, black(), 10.0)));
+    let mut g = Node::group(NodeId(1), vec![plain(2, 100.0), plain(3, 300.0)]);
+    g.appearance.effects.push(crate::new_effect(ROTATE, &json!({})).unwrap());
+    assert_eq!((three_d_wireframe_in(None, &g).unwrap().len(), single(&g).len()), (4, 2));
+    Arc::make_mut(&mut g.children_mut().unwrap()[0]).extras_mut().exclude_effect_paint = true;
+    assert_eq!(single(&g).len(), 1, "the excluded member gives no line");
+
+    let mut n = Node::path(NodeId(1), square(100.0, 100.0, 100.0), Appearance::basic(Paint::None, black(), 10.0));
+    let Some(AppearanceItem::Stroke(s)) = n.appearance.items.last_mut() else { panic!("a stroke") };
+    s.effects.push(crate::new_effect(ROTATE, &json!({})).unwrap());
+    assert_eq!((three_d_wireframe_in(None, &n).unwrap().len(), single(&n).len()), (2, 1));
+}
+
+/// Render Settings › Wireframe draws the outlined strokes, as Expand as Wireframes gives them by
+/// default.
+#[test]
+fn wireframe_mode_draws_both_sides_of_a_stroke() {
+    let n = stroked(ROTATE, square(100.0, 100.0, 100.0), Paint::None, &json!({"render": {"mode": "wireframe"}}));
+    assert_eq!(face_paths(&drawn(&n)).len(), 2);
 }

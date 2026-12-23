@@ -4,16 +4,16 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
-use craft_geom::{Anchor, CubicBez, PathData, Point, SubPath};
+use craft_geom::{Anchor, CubicBez, FillRule, PathData, Point, SubPath};
 use serde_json::Value;
 use vectorcraft_doc::color::{Color, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, FillLayer, LineJoin, Node, NodeId, RasterColorModel, StrokeLayer};
-use vectorcraft_three_d::Facet;
+use vectorcraft_three_d::{Facet, plane_lines};
 
 use super::{
-    CLASSIC_EXTRUDE, CLASSIC_ROTATE, EXTRUDE, INFLATE, Profile, ROTATE, built_solids, facets, geometry, has_solid, is_container, is_plane,
-    is_three_d, label_of, members, object_face_limit, object_profile, region, reshape_members, resolve, resolve_for, solid, solid_paint_sources,
-    solid_parts, union_bounds,
+    CLASSIC_EXTRUDE, CLASSIC_ROTATE, EXTRUDE, INFLATE, MAX_SEAM, Part, Profile, ROTATE, built_solids, facets, geometry, has_solid, is_container,
+    is_plane, is_three_d, label_of, members, object_face_limit, object_profile, region, reshape_members, resolve, resolve_for, solid,
+    solid_paint_sources, solid_parts, union_bounds, view_options,
 };
 use crate::{GeomContext, is_geometry};
 
@@ -166,7 +166,7 @@ pub(crate) fn wire_art(id: NodeId, faces: &[PathData]) -> Option<Arc<Node>> {
 /// faces it builds ([`wire_art`]). `None` when a solid can't be built or past the edge limit, when
 /// the canvas draws the source art.
 pub(crate) fn wire_surfaces(id: NodeId, fx: &Effect, shapes: &[Profile]) -> Option<Vec<Arc<Node>>> {
-    let faces: Vec<PathData> = facet_paths(fx, shapes).ok()?.into_iter().map(|f| f.path).collect();
+    let faces: Vec<PathData> = facet_paths(fx, shapes, WireStrokes::Outlined).ok()?.into_iter().map(|f| f.path).collect();
     Some(vec![wire_art(id, &faces)?])
 }
 
@@ -176,6 +176,27 @@ const GRID: f64 = 1.0 / 1024.0;
 
 const NO_EFFECT: &str = "the object has no 3D effect (Extrude & Bevel, Revolve, Inflate or Rotate)";
 
+/// What a wireframe takes from an object's strokes ([`three_d_wireframe_with`]). Revolve sweeps the
+/// path itself whatever its strokes are, so its wireframe is the same either way.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WireStrokes {
+    /// The edges of the band each stroke is outlined to before the 3D effect, as the effect draws
+    /// it: a stroked outline gives both sides of its stroke.
+    #[default]
+    Outlined,
+    /// The path each stroke follows, once, whatever the stroke's weight, alignment, dashes, width
+    /// profile or brush: Rotate and Rotate (Classic) turn the path itself, and the other effects
+    /// build the solid of the area inside it. A shape with a subpath that bounds no area (an open
+    /// or a straight one) keeps its strokes' bands in those solids. The object turns about the
+    /// center it is drawn about, its strokes' bands included.
+    SingleLines,
+}
+
+/// [`three_d_wireframe_with`] with the strokes outlined, as the effect draws them.
+pub fn three_d_wireframe_in(doc: Option<&Document>, n: &Node) -> Result<Vec<PathData>, String> {
+    three_d_wireframe_with(doc, n, WireStrokes::Outlined)
+}
+
 /// The wireframe of `n`'s 3D effect (Extrude & Bevel, Revolve, Inflate, Rotate or one of their 3D
 /// (Classic) forms), in document coordinates: the edges of every face the effect draws for the object as
 /// it is turned and projected, each edge once. Edges that meet end to end are joined into one path;
@@ -183,8 +204,8 @@ const NO_EFFECT: &str = "the object has no 3D effect (Extrude & Bevel, Revolve, 
 /// effects after the object's 3D effect reshape the wireframe as they reshape the drawn art. On a
 /// group or layer, the edges of the solids of all its members. An error when `n` has no visible 3D
 /// effect, when its solids can't be built, when the canvas draws the source art in their place, when
-/// they draw no face, or past [`MAX_WIRE_EDGES`] edges.
-pub fn three_d_wireframe_in(doc: Option<&Document>, n: &Node) -> Result<Vec<PathData>, String> {
+/// they draw no face, or past [`MAX_WIRE_EDGES`] edges. `strokes` tells what the strokes give.
+pub fn three_d_wireframe_with(doc: Option<&Document>, n: &Node, strokes: WireStrokes) -> Result<Vec<PathData>, String> {
     if !crate::has_revolve(n) && !has_solid(n) {
         return Err(NO_EFFECT.into());
     }
@@ -199,14 +220,14 @@ pub fn three_d_wireframe_in(doc: Option<&Document>, n: &Node) -> Result<Vec<Path
         if crate::has_revolve(n) {
             crate::revolve::revolve_face_paths(doc, &*resolve_for(doc, n, label, false)?)?;
         } else {
-            solid_face_paths(doc, &*resolve(doc, n, label)?)?;
+            solid_face_paths(doc, &*resolve(doc, n, label)?, WireStrokes::Outlined)?;
         }
         return Err(format!("{label} draws the source art for this object instead of its 3D surface"));
     }
     // Revolve's art is cut for Revolve whatever other 3D effect the object carries, as the canvas
     // cuts it ([`crate::revolve_art_in`]).
     let n = &*if revolve { resolve_for(doc, n, label, false)? } else { resolve(doc, n, label)? };
-    let (faces, shadow) = if revolve { crate::revolve::revolve_face_paths(doc, n)? } else { solid_face_paths(doc, n)? };
+    let (faces, shadow) = if revolve { crate::revolve::revolve_face_paths(doc, n)? } else { solid_face_paths(doc, n, strokes)? };
     let faces: Vec<PathData> = after_geometry(doc, n, faces, shadow, revolve).into_iter().map(|f| f.path).collect();
     let wire = edges(&faces)?;
     if wire.is_empty() {
@@ -289,13 +310,14 @@ pub(crate) type FacesAndShadow = (Vec<WireFace>, Vec<Arc<Node>>);
 /// on the object, its solids; with it on fills and strokes, the solid of each; on a group or layer,
 /// the solids of its members, about one shared axis. With the effect on the object, group or layer,
 /// also the shadow drawn behind them. The swatches and patterns named by a live-effect plug-in after
-/// a fill's or stroke's 3D effect are looked up in `doc`.
-fn solid_face_paths(doc: Option<&Document>, n: &Node) -> Result<FacesAndShadow, String> {
+/// a fill's or stroke's 3D effect are looked up in `doc`. `strokes` tells what the strokes give
+/// ([`facet_paths`]).
+fn solid_face_paths(doc: Option<&Document>, n: &Node, strokes: WireStrokes) -> Result<FacesAndShadow, String> {
     if is_container(n) {
         let (index, fx) = solid(&n.appearance.effects).ok_or("a 3D effect on a group's fill or stroke draws nothing")?;
         let mut shapes = members(n, label_of(&fx.id))?;
         reshape_members(n, n.appearance.effects.get(..index).unwrap_or_default(), &mut shapes);
-        return Ok((facet_paths(fx, &shapes)?, super::shadow_for(n.id, fx, &shapes)?));
+        return Ok((facet_paths(fx, &shapes, strokes)?, super::shadow_for(n.id, fx, &shapes)?));
     }
     let label = n.appearance.effects.iter().find(|e| e.visible && is_three_d(&e.id)).map_or("This effect", |e| label_of(&e.id));
     let (path, rule) = object_profile(n, label)?;
@@ -304,14 +326,14 @@ fn solid_face_paths(doc: Option<&Document>, n: &Node) -> Result<FacesAndShadow, 
     if let Some((index, fx)) = solid(&n.appearance.effects) {
         let path = geometry(&path, n.appearance.effects.get(..index).unwrap_or_default(), &ctx);
         let shapes = [Profile { path, rule, items: paints, opacity: 1.0, scopes: vec![] }];
-        return Ok((facet_paths(fx, &shapes)?, super::shadow_for(n.id, fx, &shapes)?));
+        return Ok((facet_paths(fx, &shapes, strokes)?, super::shadow_for(n.id, fx, &shapes)?));
     }
     let path = geometry(&path, &n.appearance.effects, &ctx);
     let mut out = vec![];
     for (source, item) in sources.into_iter().zip(&paints) {
         if let Some((index, fx)) = solid(item.effects()) {
             let p = geometry(&path, item.effects().get(..index).unwrap_or_default(), &ctx.item(source.unwrap_or(item)));
-            let faces = facet_paths(fx, &[Profile { path: p, rule, items: vec![item.clone()], opacity: 1.0, scopes: vec![] }])?;
+            let faces = facet_paths(fx, &[Profile { path: p, rule, items: vec![item.clone()], opacity: 1.0, scopes: vec![] }], strokes)?;
             out.extend(reshaped(faces, item.effects().get(index + 1..).unwrap_or_default(), &GeomContext { doc, ..ctx }));
         }
     }
@@ -324,7 +346,12 @@ fn solid_face_paths(doc: Option<&Document>, n: &Node) -> Result<FacesAndShadow, 
 /// as it is left out of the drawn art; past the limits of the object's solids together, the result
 /// is an error, as the canvas draws the source art. Each facet carries the width of the stroke the
 /// canvas draws around it.
-pub(crate) fn facet_paths(fx: &Effect, shapes: &[Profile]) -> Result<Vec<WireFace>, String> {
+///
+/// With `strokes` as [`WireStrokes::SingleLines`], Rotate gives a stroked shape's own path in place
+/// of its fills and strokes (an open subpath closed when the shape has a fill, as the fill closes
+/// it), and the others build the strokes' solids from the area inside the path ([`trace_strokes`]).
+pub(crate) fn facet_paths(fx: &Effect, shapes: &[Profile], strokes: WireStrokes) -> Result<Vec<WireFace>, String> {
+    let single = strokes == WireStrokes::SingleLines;
     let label = label_of(&fx.id);
     let b = union_bounds(shapes).ok_or_else(|| format!("{label} requires a shape with at least two anchors"))?;
     let mut p = crate::merged_params(&fx.id, &fx.params);
@@ -338,6 +365,14 @@ pub(crate) fn facet_paths(fx: &Effect, shapes: &[Profile]) -> Result<Vec<WireFac
     if is_plane(&fx.id) {
         for s in shapes {
             let excluded = s.scopes.iter().any(|s| s.exclude_effect_paint);
+            if single && s.items.iter().any(is_band) {
+                let filled = s.items.iter().any(|i| matches!(i, AppearanceItem::Fill(_)));
+                let path = plane_lines(&s.path, filled, b, view_options(&p))?;
+                if !excluded {
+                    out.push(WireFace { path, stroke: MAX_SEAM });
+                }
+                continue;
+            }
             for item in &s.items {
                 let (area, rule) = region(&s.path, s.rule, item);
                 let built = facets(ROTATE, &area, rule, b, &p)?;
@@ -348,7 +383,11 @@ pub(crate) fn facet_paths(fx: &Effect, shapes: &[Profile]) -> Result<Vec<WireFac
         }
         return Ok(out);
     }
-    let (parts, bounds) = solid_parts(shapes, b);
+    // The bounds stay those of the drawn solids, bands included: they place the center it turns about.
+    let (mut parts, bounds) = solid_parts(shapes, b);
+    if single {
+        trace_strokes(shapes, &mut parts);
+    }
     // The solids the art draws, each past the limits of the object's solids together as it is.
     for (part, f) in parts.iter().zip(built_solids(&fx.id, &p, &parts, bounds, object_face_limit())) {
         let f = f?;
@@ -357,6 +396,36 @@ pub(crate) fn facet_paths(fx: &Effect, shapes: &[Profile]) -> Result<Vec<WireFac
         }
     }
     Ok(out)
+}
+
+/// Is `item` a stroke that [`region`] outlines to a band?
+fn is_band(item: &AppearanceItem) -> bool {
+    matches!(item, AppearanceItem::Stroke(s) if s.width > 0.0 && s.width.is_finite())
+}
+
+/// Give the strokes in `parts` (the solids of `shapes`) the area inside their shape's path in place
+/// of their band, where every subpath bounds one, and keep one stroke for each such shape: its other
+/// strokes follow the same path. The even-odd rule makes every subpath an edge of that area, one
+/// inside another that runs the same way too.
+fn trace_strokes(shapes: &[Profile], parts: &mut Vec<Part<'_>>) {
+    let mut traced = HashSet::new();
+    parts.retain_mut(|(item, _, area, rule, _, member)| {
+        let Some(shape) = shapes.get(*member).filter(|s| is_band(item) && bounds_areas(&s.path)) else { return true };
+        (*area, *rule) = (shape.path.clone(), FillRule::EvenOdd);
+        traced.insert(*member)
+    });
+}
+
+/// Does every subpath of `path` bound an area: is each closed, with its anchors and handles not all
+/// on one line?
+fn bounds_areas(path: &PathData) -> bool {
+    path.subpaths.iter().all(|sp| {
+        let points = || sp.anchors.iter().flat_map(|a| [a.p, a.h_in, a.h_out]);
+        let Some(a) = points().next() else { return false };
+        let Some(b) = points().max_by(|p, q| a.distance(*p).total_cmp(&a.distance(*q))) else { return false };
+        let length = a.distance(b);
+        sp.closed && length > 1e-9 && points().any(|p| ((b - a).cross(p - a) / length).abs() > 1e-9)
+    })
 }
 
 /// A point on the [`GRID`].

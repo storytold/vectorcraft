@@ -82,6 +82,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "transformAgainFollowsHistory",
         "Undo and Redo also bring back the transformation Transform Again repeats, so it repeats the one the undo history now ends on. When off, Transform Again repeats the last transformation made.",
     ),
+    (
+        "wireframesTraceStrokesAsLines",
+        "Expand as Wireframes gives one path along each stroke of a 3D object. When off, it gives both sides of the stroke, as the 3D effect draws them.",
+    ),
     ("zoomWithMouseWheel", "The mouse wheel zooms the canvas instead of scrolling it."),
     ("ctrlWheelScrollsSideways", "The mouse wheel with Cmd/Ctrl held scrolls the canvas sideways."),
     (
