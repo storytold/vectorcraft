@@ -256,7 +256,7 @@ fn t_values_go_round_a_closed_path() {
     let both = format!("{FRAME} vc.log([t.startTValue, t.endTValue]);");
     assert_eq!(numbers(&mut s, &both), [0.0, 4.0]);
     // The path's end is its start.
-    no_step(&mut s, &format!("{FRAME} t.startTValue = 4; t.endTValue = 0; t.endTValue = 4;"));
+    no_step(&mut s, &format!("{FRAME} t.startTValue = 4;"));
     // With no end bracket the type goes all the way round to its start.
     one_step(&mut s, &format!("{FRAME} t.startTValue = 1;"));
     assert_eq!(numbers(&mut s, &both), [1.0, 1.0]);
@@ -268,13 +268,50 @@ fn t_values_go_round_a_closed_path() {
     one_step(&mut s, &format!("{FRAME} t.endTValue = 0.5;"));
     let read = numbers(&mut s, &both);
     assert!(near(read[0], 1.0) && near(read[1], 0.5), "{read:?}");
+    // An end at the start is a full turn.
     one_step(&mut s, &format!("{FRAME} t.endTValue = 1;"));
-    assert_eq!(places(&s, id).1, None);
+    assert_eq!(numbers(&mut s, &both), [1.0, 1.0]);
     // A start kept at the path's end is the path's start.
-    s.execute("type.pathOptions", &json!({"ids": [id.0], "start": 1})).unwrap();
+    s.execute("type.pathOptions", &json!({"ids": [id.0], "start": 1, "end": null})).unwrap();
     assert_eq!(places(&s, id), (1.0, None));
     assert_eq!(numbers(&mut s, &both), [0.0, 4.0]);
-    no_step(&mut s, &format!("{FRAME} t.startTValue = 0; t.startTValue = 4; t.endTValue = 0; t.endTValue = 4;"));
+    no_step(&mut s, &format!("{FRAME} t.startTValue = 0; t.startTValue = 4;"));
+}
+
+/// The end a script gives type on a closed path stays when the start moves, in either order.
+#[test]
+fn a_given_end_on_a_closed_path_stays_when_the_start_moves() {
+    for source in ["t.endTValue = 4; t.startTValue = 1;", "t.startTValue = 1; t.endTValue = 4;"] {
+        let mut s = new_doc();
+        let id = path_type(&mut s, true);
+        one_step(&mut s, &format!("{FRAME} {source}"));
+        assert_eq!(places(&s, id).1, Some(1.0), "{source}");
+        assert_eq!(numbers(&mut s, &format!("{FRAME} vc.log([t.startTValue, t.endTValue]);")), [1.0, 4.0], "{source}");
+        no_step(&mut s, &format!("{FRAME} t.endTValue = 4; t.endTValue = 0; t.startTValue = 1;"));
+    }
+}
+
+/// An end read from the type, or given at its start, is exactly at the start, so the type still
+/// goes all the way round a small circle.
+#[test]
+fn an_end_at_the_start_inside_a_curve_is_a_full_turn() {
+    let mut s = new_doc();
+    let circle = json!({"anchors": [
+        {"x": 110, "y": 100, "in": [110, 94.48], "out": [110, 105.52]},
+        {"x": 100, "y": 110, "in": [105.52, 110], "out": [94.48, 110]},
+        {"x": 90, "y": 100, "in": [90, 105.52], "out": [90, 94.48]},
+        {"x": 100, "y": 90, "in": [94.48, 90], "out": [105.52, 90]}], "closed": true});
+    let id = on_path(&mut s, &circle);
+    for source in ["t.endTValue = t.endTValue;", "t.endTValue = 1.5; t.endTValue = t.startTValue;"] {
+        for start in [0.07, 0.16, 0.31, 0.44, 0.58, 0.69, 0.83, 0.97] {
+            s.execute("type.pathOptions", &json!({"ids": [id.0], "start": start, "end": null})).unwrap();
+            run(&mut s, &format!("{FRAME} {source}")).unwrap();
+            let (from, end) = places(&s, id);
+            assert!(end.is_some_and(|end| (end - from).abs() < 1e-12), "{source} {start}: {from} {end:?}");
+            let (from, to) = type_of(&s, id).kind.path_span().unwrap();
+            assert!(near(to - from, 1.0), "{source} {start}: {from} {to}");
+        }
+    }
 }
 
 #[test]
@@ -301,9 +338,15 @@ fn path_text_takes_its_start_and_end() {
     let read = numbers(&mut s, &format!("{make}, 0.5, 1.5); vc.log([t.startTValue, t.endTValue]);"));
     assert!(near(read[0], 0.5) && near(read[1], 1.5), "{read:?}");
     assert_eq!(undo_steps(&s), before + 1);
-    // An end of 0 or none is the end of the path.
+    // An end of 0 or none is the end of an open path.
     for (rest, want) in [("0, 0);", [0.0, 2.0]), ("1);", [1.0, 2.0]), ("undefined, 1);", [0.0, 1.0])] {
         s.execute("path.create", &path).unwrap();
+        assert_eq!(numbers(&mut s, &format!("{make}, {rest} vc.log([t.startTValue, t.endTValue]);")), want, "{rest}");
+    }
+    // On a closed path that is a full turn from the start, and a given end is kept.
+    let closed = json!({"anchors": [{"x": 50, "y": 50}, {"x": 150, "y": 50}, {"x": 150, "y": 250}, {"x": 50, "y": 250}], "closed": true});
+    for (rest, want) in [("1, 0);", [1.0, 1.0]), ("1);", [1.0, 1.0]), ("1, 4);", [1.0, 4.0])] {
+        s.execute("path.create", &closed).unwrap();
         assert_eq!(numbers(&mut s, &format!("{make}, {rest} vc.log([t.startTValue, t.endTValue]);")), want, "{rest}");
     }
     // The type a layer's collection makes takes them too.

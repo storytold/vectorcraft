@@ -345,8 +345,10 @@ impl Writer<'_> {
                 return self.text_outlines(n, t, lay);
             }
             // `<textPath>` has a start offset only: an end bracket, Align to Path and Spacing
-            // keep their look as outlines.
-            if end.is_some() || t.path_align != vectorcraft_doc::PathAlign::Baseline || t.path_spacing != 0.0 {
+            // keep their look as outlines. An end bracket that takes the type once round a closed
+            // path draws it as type with no end bracket.
+            let once_round = path.is_closed() && t.kind.path_span().is_some_and(|(from, to)| to - from >= 1.0 - 1e-9);
+            if (end.is_some() && !once_round) || t.path_align != vectorcraft_doc::PathAlign::Baseline || t.path_spacing != 0.0 {
                 self.warn("type on a path with an end bracket, Align to Path or Spacing is outlined to keep its look");
                 return self.text_outlines(n, t, lay);
             }

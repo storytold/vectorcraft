@@ -597,6 +597,26 @@ fn text_on_path_options_svg_cannot_express_are_outlined() {
     }
 }
 
+/// An end bracket at the start of type on a closed path takes it once round, as no end bracket
+/// does, so it is written as the same `<textPath>`; one that stops it sooner is outlined.
+#[test]
+fn text_once_round_a_closed_path_keeps_its_text_path_with_an_end_bracket() {
+    let svg = |start: f64, end: Option<f64>| {
+        let mut d = Document::new(200.0, 200.0);
+        let mut t = TextObject::point(Point::ZERO, "Round", CharStyle { size: 14.0, ..CharStyle::default() });
+        t.kind = TextKind::OnPath { path: shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 180.0)), start, end };
+        let id = d.alloc_id();
+        export(&doc_with(vec![Node::new(id, NodeKind::Text(Box::new(t)))]), &ExportOptions::default())
+    };
+    for (start, end) in [(0.0, 1.0), (0.0, 0.0), (0.25, 0.25)] {
+        let plain = svg(start, None);
+        assert!(plain.contains("<textPath"), "{start}: {plain}");
+        assert_eq!(svg(start, Some(end)), plain, "{start} {end}");
+    }
+    let stopped = svg(0.25, Some(0.75));
+    assert!(!stopped.contains("<textPath"), "{stopped}");
+}
+
 /// Type on a path with Skew, 3D Ribbon, Stair Step or Gravity, whose glyphs a `<textPath>` would
 /// turn with the path as Rainbow does, keeps its look as outlines, with spacing or without it;
 /// Rainbow stays a `<textPath>`.

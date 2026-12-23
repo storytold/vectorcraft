@@ -5701,7 +5701,8 @@ through `$`:
   with `text.create`; `areaText(path, orientation?)` and `pathText(path, startTValue?, endTValue?, orientation?)` turn
   a `PathItem` into area type or type on a path with `text.createInPath`, the orientation being a `TextOrientation`
   value; `startTValue` and `endTValue` set where the type starts and ends, as the members of the same names do (an
-  `endTValue` of 0 or none is the end of the path; one that is not on the path throws and leaves the path as it was),
+  `endTValue` of 0 or none is the end of an open path and once round a closed one; a value that is not on the path
+  throws and leaves the path as it was),
   and `baseFrame` and `postFix` thread the new frame as the threaded-type paragraph below describes. A `Layer` and a
   `GroupItem` have `textFrames` with the same members. VectorCraft's own rules for
   them: they list the type objects directly in the layer or group, topmost first, and their `add()`, `pointText`,
@@ -5717,14 +5718,16 @@ through `$`:
   `AREATEXT` or `PATHTEXT`), `contents`, `orientation`, `textRange`, `characters`, `words`, `paragraphs`,
   `createOutline()` (Type › Create Outlines, giving the group of outlines, or `null` when the type has nothing to
   outline and the command removes it), `convertPointObjectToAreaObject()` and
-  `convertAreaObjectToPointObject()`. Its layout reads and sets too, a value the frame already has running no command:
+  `convertAreaObjectToPointObject()`. Its layout reads and sets too, a value the frame already has running no command
+  (except an `endTValue` that adds a bracket):
   - `rowCount`, `columnCount` (whole numbers from 1 to 100), `rowGutter` and `columnGutter` (0 to 10000 pt) are the
     rows, columns and gutters of area type, set with `text.areaOptions`; setting one gutter leaves the other as it is.
   - `startTValue` and `endTValue` are where type on a path starts and ends, set with `type.pathOptions`. The value counts
     the path's segments from 0, the one that closes a closed path last: its whole part is the segment and its fraction
     the curve's own parameter in that segment, so 1.5 is halfway through the second segment's parameter range, and the
     number of segments is the end of the path. A value below 0 or past that number throws. `endTValue` of type with no
-    end bracket reads the number of segments on an open path and the start's place on a closed one. Type that starts
+    end bracket reads the number of segments on an open path and the start's place on a closed one, where it moves with
+    the start; setting `endTValue` on a closed path always gives it a bracket, which stays. Type that starts
     before an open path's start reads 0, and setting `startTValue` to 0 brings it to the path's start.
   - `anchor` is `[x, y]`, where point type's first baseline starts, in script coordinates; setting it moves the type
     with `object.move`. Type in perspective gives the place it is drawn at.

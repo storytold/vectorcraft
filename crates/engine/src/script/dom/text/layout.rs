@@ -18,14 +18,17 @@
 //! - `endTValue` of type with no end bracket reads the number of segments on an open path and the
 //!   start's place on a closed one. Type that starts before an open path's start reads 0 for
 //!   `startTValue`, and setting 0 brings it to the path's start.
-//! - In `pathText`, an `endTValue` of 0 or none leaves the end at the end of the path.
+//! - An `endTValue` set on a closed path is an end bracket, also where the type ends already, so it
+//!   stays when `startTValue` changes. With no bracket the end moves with the start.
+//! - In `pathText`, an `endTValue` of 0 or none gives the type no end bracket: it ends at the end of
+//!   an open path and goes once round a closed one.
 //! - `anchor` is where point type's first baseline starts, before rotation or scaling moves the
 //!   letters around it; setting it moves the type. Type in perspective gives the place it is drawn
 //!   at, and its `matrix` throws, since no `Matrix` holds a projection.
 //! - `matrix` is read-only and maps the type's own space to script coordinates. The Y axis of that
 //!   space runs the way `app.coordinateSystem`'s does, so upright type has the identity's `a` to
 //!   `d` in both coordinate systems.
-//! - A value the frame already has runs no command.
+//! - A value the frame already has runs no command, except an `endTValue` that adds a bracket.
 
 use craft_geom::kurbo::ParamCurveArclen;
 use craft_geom::path::measured_arclen;
@@ -290,9 +293,15 @@ fn set_start_t(h: &Host, a: &[Data]) -> Answer {
     let t = number(arg(a, 1), "startTValue")?;
     let segments = Segments::of(h, &b.path)?;
     let mut to = segments.fraction_at(t, "startTValue")?;
-    // The end of a closed path is its start.
-    if b.path.is_closed() && same(to, 1.0) {
-        to = 0.0;
+    if b.path.is_closed() {
+        // A start read from the end bracket is exactly there, as in `set_end_t`.
+        if b.end.is_some() && same(t, segments.t_at(b.shown_end)) {
+            to = b.shown_end;
+        }
+        // The end of a closed path is its start.
+        if same(to, 1.0) {
+            to = 0.0;
+        }
     }
     if same(to, b.start) || (b.start >= 0.0 && same(t, segments.t_at(b.start))) {
         return Ok(Data::Undefined);
@@ -307,16 +316,24 @@ fn set_end_t(h: &Host, a: &[Data]) -> Answer {
     let segments = Segments::of(h, &b.path)?;
     let to = segments.fraction_at(t, "endTValue")?;
     let round = |x: f64| same(x.rem_euclid(1.0), 0.0) || same(x.rem_euclid(1.0), 1.0);
-    let unchanged = same(to, b.shown_end) || same(t, segments.t_at(b.shown_end)) || (b.path.is_closed() && round(to - b.shown_end));
-    if unchanged {
+    let closed = b.path.is_closed();
+    let shown = same(to, b.shown_end) || same(t, segments.t_at(b.shown_end)) || (closed && round(to - b.shown_end));
+    // With no bracket, the end of type on a closed path moves with its start. An end that is given
+    // stays, so it is a bracket even where the end is already.
+    if shown && (!closed || b.end.is_some()) {
         return Ok(Data::Undefined);
     }
-    // No bracket is the end of an open path, and a full turn from the start of a closed one.
-    let whole_path = if b.path.is_closed() { round(to - b.start) } else { same(to, 1.0) };
-    if whole_path && b.end.is_none() {
-        return Ok(Data::Undefined);
-    }
-    let end = (!whole_path).then_some(to);
+    // A T value read from the type gives back the exact place it was read from: an end that is
+    // less than a rounding past the start would leave the type no room.
+    let to = if shown {
+        b.shown_end
+    } else if closed && same(t, segments.t_at(b.start)) {
+        b.start
+    } else {
+        to
+    };
+    // No bracket is the end of an open path.
+    let end = (closed || !same(to, 1.0)).then_some(to);
     edit_text(h, item, "type.pathOptions", &json!({"ids": [item.id.0], "end": end}))?;
     Ok(Data::Undefined)
 }
