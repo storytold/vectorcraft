@@ -101,8 +101,21 @@ const KEPT: &str = r#"{"justify": "Left", "left_indent": 0.0, "space_before": 7.
     "mojikumi": "lineEndHalf", "list": {"bullet": "dash"}, "hyphenation": {"words_longer_than": 5, "after_first": 3, "before_last": 3,
     "hyphen_limit": 0, "zone": 0.0, "capitalized": true}}"#;
 
-/// OK in Paragraph Style Options, which shows paragraph attributes, keeps the character attributes
-/// the style gives.
+/// The character attributes paragraph style `name` gives its paragraphs' characters.
+fn chars(app: &VectorcraftApp, name: &str) -> Value {
+    let doc = &app.session.doc().unwrap().doc;
+    doc.para_styles.iter().find(|d| d.name == name).map(|d| Value::Object(d.char_attrs.clone())).unwrap_or_default()
+}
+
+/// The sizes of type object `id` in order, neighbors of one size as one.
+fn sizes(app: &VectorcraftApp, id: u64) -> Vec<f64> {
+    let NodeKind::Text(t) = &app.session.doc().unwrap().doc.node(NodeId(id)).unwrap().kind else { panic!("not text") };
+    let mut sizes: Vec<f64> = t.runs.iter().map(|r| r.style.size).collect();
+    sizes.dedup();
+    sizes
+}
+
+/// OK with only a paragraph field changed keeps the character attributes the style gives.
 #[test]
 fn an_edit_keeps_the_styles_character_attributes() {
     let mut app = app();
@@ -111,8 +124,178 @@ fn an_edit_keeps_the_styles_character_attributes() {
     set(&app, "left_indent", json!("12 pt"));
     assert!(ok(&mut app));
     assert_eq!(def(&app, "Body")["left_indent"], json!(12.0));
-    let chars = app.session.doc().unwrap().doc.para_styles[0].char_attrs.clone();
-    assert_eq!(Value::Object(chars), json!({"size": 24.0}));
+    assert_eq!(chars(&app, "Body"), json!({"size": 24.0}));
+}
+
+/// The character formatting tabs show the character attributes the style gives, blank or unset where it
+/// gives none. A filled field sets its attribute, a cleared one takes it out of the style, and the
+/// paragraph attributes and the other character attributes stay.
+#[test]
+fn character_fields_set_and_clear_the_styles_character_attributes() {
+    let mut app = app();
+    let given = json!({"size": 24.0, "tracking": 50.0, "h_scale": 90.0, "language": "de", "features": ["dlig"]});
+    app.run("paraStyle.new", json!({"name": "Body", "attrs": {"left_indent": 6.0}, "charAttrs": given})).unwrap();
+    let undo = app.session.doc().unwrap().history.undo.len();
+    open(&mut app, "Body");
+    let d = fields(&app);
+    assert_eq!((&d["size"], &d["h_scale"], &d["language"], &d["ot_dlig"]), (&json!("24.0"), &json!("90.0"), &json!("German"), &json!(true)));
+    assert_eq!((&d["leading"], &d["v_scale"]), (&json!(""), &json!("")), "a number the style leaves out is blank");
+    assert!(d["underline"].is_null() && d["fill"].is_null() && d["ot_frac"].is_null());
+    assert_eq!(d["left_indent"], json!("6 pt"));
+    set(&app, "size", json!("30"));
+    set(&app, "tracking", json!(""));
+    set(&app, "underline", json!(true));
+    set(&app, "language", json!(""));
+    set(&app, "v_scale", json!("80%"));
+    set(&app, "fill", json!({"type": "none"}));
+    set(&app, "ot_frac", json!(true));
+    assert!(ok(&mut app));
+    assert_eq!(
+        chars(&app, "Body"),
+        json!({"size": 30.0, "underline": true, "h_scale": 90.0, "v_scale": 80.0, "fill": {"type": "none"}, "features": ["dlig", "frac"]})
+    );
+    assert_eq!(Value::Object(def(&app, "Body")), json!({"left_indent": 6.0}));
+    assert_eq!(app.session.doc().unwrap().history.undo.len(), undo + 1);
+}
+
+/// Preview shows a character attribute on the type set in the style, and Cancel puts the document and
+/// its history back. OK sets it in one undo step, a size set on the characters stays, and Undo restores
+/// both. A cleared size gives the type its size without the style.
+#[test]
+fn character_fields_preview_cancel_and_update_the_type_in_one_undo_step() {
+    let mut app = app();
+    let id = app.run("text.create", json!({"x": 10, "y": 40, "text": "One\nTwo"})).unwrap()["id"].as_u64().unwrap();
+    let plain = sizes(&app, id);
+    app.run("paraStyle.new", json!({"name": "Body", "attrs": {}, "charAttrs": {"size": 24.0}})).unwrap();
+    app.run("paraStyle.apply", json!({"name": "Body", "id": id})).unwrap();
+    app.run("text.setRangeStyle", json!({"id": id, "start": 4, "end": 7, "size": 40})).unwrap();
+    let before = app.session.doc().unwrap().doc.clone();
+    let undo = app.session.doc().unwrap().history.undo.len();
+    assert_eq!(sizes(&app, id), [24.0, 40.0]);
+    open(&mut app, "Body");
+    set(&app, "size", json!("30"));
+    pump(&mut app);
+    assert_eq!(sizes(&app, id), [30.0, 40.0], "Preview shows the change");
+    cancel(&mut app);
+    assert_eq!(app.session.doc().unwrap().doc, before);
+    assert_eq!(app.session.doc().unwrap().history.undo.len(), undo);
+
+    open(&mut app, "Body");
+    set(&app, "size", json!("30"));
+    pump(&mut app);
+    assert!(ok(&mut app));
+    assert_eq!(sizes(&app, id), [30.0, 40.0]);
+    assert_eq!(app.session.doc().unwrap().history.undo.len(), undo + 1);
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(app.session.doc().unwrap().doc, before);
+
+    open(&mut app, "Body");
+    set(&app, "size", json!(""));
+    assert!(ok(&mut app));
+    assert_eq!(chars(&app, "Body"), json!({}));
+    assert_eq!(sizes(&app, id), [plain[0], 40.0]);
+}
+
+/// Reset Panel on a character formatting tab clears that tab alone, and on Basic Paragraph Formats it
+/// leaves the character attributes.
+#[test]
+fn reset_panel_clears_only_the_shown_character_tab() {
+    let mut app = app();
+    let attrs = json!({"justify": "Center", "left_indent": 6.0});
+    let given = json!({"size": 24.0, "tracking": 50.0, "h_scale": 90.0, "language": "de", "stroke_width": 2.0, "overprint_fill": true,
+        "features": ["dlig"]});
+    for (at, (section, cleared)) in [
+        ("charBasic", &["size", "tracking"][..]),
+        ("charAdvanced", &["h_scale", "language"]),
+        ("charColor", &["stroke_width", "overprint_fill"]),
+        ("opentype", &["features"]),
+        ("basic", &[]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let name = format!("Body{at}");
+        app.run("paraStyle.new", json!({"name": name, "attrs": attrs, "charAttrs": given})).unwrap();
+        let (stored, mut want) = (def(&app, &name), chars(&app, &name));
+        open(&mut app, &name);
+        set(&app, "tab", json!(section));
+        reset_shown(&app);
+        assert!(ok(&mut app));
+        for key in cleared {
+            assert!(want.as_object_mut().unwrap().remove(*key).is_some(), "{section}: the style gives {key}");
+        }
+        assert_eq!(chars(&app, &name), want, "{section}");
+        assert_eq!(def(&app, &name), if section == "basic" { Map::new() } else { stored }, "{section}");
+    }
+}
+
+/// A character value out of range or not a number keeps the dialog open and the style as it was.
+#[test]
+fn invalid_character_values_keep_the_dialog_open() {
+    let mut app = app();
+    app.run("paraStyle.new", json!({"name": "Body", "attrs": {}, "charAttrs": {"size": 24.0}})).unwrap();
+    for (key, value) in [("size", "0"), ("leading", "5001"), ("h_scale", "0"), ("baseline_shift", "wide"), ("stroke_width", "-1")] {
+        open(&mut app, "Body");
+        set(&app, key, json!(value));
+        assert!(!ok(&mut app), "{key} = {value}");
+        assert!(is_open(&app), "{key} = {value}");
+        cancel(&mut app);
+        assert_eq!(chars(&app, "Body"), json!({"size": 24.0}), "{key} = {value}");
+    }
+}
+
+/// Each field of the dialog has a row of its own: no paragraph field shares a character field's key.
+#[test]
+fn no_two_rows_edit_the_same_field() {
+    let app = app();
+    let opening = Opening::new("Body", StyleAttrs::default(), &app.session.doc().unwrap().doc, Unit::Points, false);
+    let mut keys: Vec<String> = tabs(&opening.fields("Body"), &opening)
+        .iter()
+        .flat_map(|tab| &tab.rows)
+        .filter_map(|row| if let PropertyRow::Field(param) = row { Some(param.key.clone()) } else { None })
+        .collect();
+    for key in ["name", "size", "left_indent", "language", "fill", "ot_sets"] {
+        assert!(keys.iter().any(|k| k == key), "{key} has a row");
+    }
+    keys.sort();
+    for pair in keys.windows(2) {
+        assert_ne!(pair[0], pair[1]);
+    }
+}
+
+/// The section list shows the character formatting tabs, each with its fields, and a paint chosen in
+/// Character Color is the style's fill.
+#[test]
+fn the_section_list_opens_the_character_formatting_tabs() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+
+    let mut app = app();
+    app.run("paraStyle.new", json!({"name": "Body", "attrs": {}})).unwrap();
+    let mut panel = Panel::new(app, dialogs);
+    panel.room(egui::vec2(1280.0, 1100.0));
+    open(&mut panel.app(), "Body");
+    panel.frame();
+    panel.frame();
+    for (title, id, row) in [
+        ("Basic Character Formats", "charBasic", "Tracking"),
+        ("Advanced Character Formats", "charAdvanced", "Tsume (%)"),
+        ("OpenType Features", "opentype", "ss01"),
+        ("Character Color", "charColor", "Fill Tint"),
+    ] {
+        panel.click(title);
+        panel.frame();
+        assert_eq!(fields(&panel.app())["tab"], json!(id));
+        assert!(panel.shows(row), "{title} shows {row}");
+    }
+    panel.click_role("Fill", Role::COMBO_BOX);
+    panel.key(Key::ArrowDown, Modifiers::NONE);
+    panel.key(Key::Enter, Modifiers::NONE);
+    panel.frame();
+    let fill = fields(&panel.app())["fill"].clone();
+    assert!(fill.is_object(), "a paint is chosen: {fill}");
+    assert!(ok(&mut panel.app()));
+    assert_eq!(chars(&panel.app(), "Body")["fill"], fill);
 }
 
 /// Paragraph Style Options opens on a style's attributes: an attribute the style sets, a default

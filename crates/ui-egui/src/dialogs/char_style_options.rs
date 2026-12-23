@@ -27,8 +27,16 @@ use super::preview::LivePreview;
 use crate::VectorcraftApp;
 
 pub const KIND: &str = "charStyleOptions";
-/// The section ids, in the order the tabs show them.
-pub(crate) const SECTIONS: [&str; 5] = ["general", "basic", "advanced", "color", "opentype"];
+/// The tab ids of the four character formatting tabs ([`character_tabs`]) in one dialog.
+#[derive(Clone, Copy)]
+pub(crate) struct TabIds {
+    pub(crate) basic: &'static str,
+    pub(crate) advanced: &'static str,
+    pub(crate) color: &'static str,
+    pub(crate) opentype: &'static str,
+}
+/// The tab ids of Character Style Options and New Character Style.
+const TAB_IDS: TabIds = TabIds { basic: "basic", advanced: "advanced", color: "color", opentype: "opentype" };
 const BASIC: &[&str] = &[
     "font_family",
     "font_style",
@@ -119,7 +127,7 @@ const OT_FIELDS: &[&str] = &[
     "ot_sets",
 ];
 
-/// What a character style dialog opened with.
+/// What a character style dialog, or the character formatting tabs of a paragraph style dialog, opened with.
 pub(crate) struct Opening {
     /// The style's name when the dialog opened; empty for a new style.
     pub(crate) style: String,
@@ -133,6 +141,8 @@ pub(crate) struct Opening {
     subscript: [f64; 2],
     /// The swatches Character Color offers ([`swatch_choices`]).
     swatches: Value,
+    /// The ids of the dialog's character formatting tabs.
+    ids: TabIds,
 }
 
 impl Opening {
@@ -145,7 +155,15 @@ impl Opening {
             superscript: [setup.superscript.size, setup.superscript.position],
             subscript: [setup.subscript.size, setup.subscript.position],
             swatches,
+            ids: TAB_IDS,
         }
+    }
+
+    /// This opening with `ids` as the ids of its character formatting tabs, for a dialog whose other tabs have some
+    /// of the character style dialogs' ids.
+    pub(crate) fn tab_ids(mut self, ids: TabIds) -> Opening {
+        self.ids = ids;
+        self
     }
 
     /// The dialog's values at opening, for a style called `name`.
@@ -293,7 +311,7 @@ pub(crate) fn tri_state(key: impl Into<String>, label: impl Into<Label>) -> Para
 
 /// The General tab's rows: the style's name and what it sets, or nothing of that while `attrs` is refused. The name
 /// row is disabled when `fixed_name` (a Normal style, which keeps its name).
-pub(crate) fn general_rows(attrs: Result<Map<String, Value>, String>, fixed_name: bool) -> Vec<PropertyRow> {
+pub(crate) fn general_rows(attrs: Result<impl IntoIterator<Item = (String, Value)>, String>, fixed_name: bool) -> Vec<PropertyRow> {
     let name = text("name", tl!("Style Name:"));
     let mut rows = vec![PropertyRow::field(if fixed_name { name.disabled() } else { name })];
     rows.extend(attrs.into_iter().flatten().map(|(key, value)| PropertyRow::value(Label::Empty, super::form::attribute_line(&key, &value))));
@@ -313,6 +331,8 @@ pub(crate) fn fields_from_attrs(attrs: &Map<String, Value>) -> Map<String, Value
         let value = attrs.get(key).cloned().unwrap_or(Value::Null);
         let shown = if SWITCHES.contains(&key) {
             value
+        } else if key == "kerning" && value.is_null() && attrs.get("opticalKerning") == Some(&Value::Bool(true)) {
+            json!("Optical")
         } else if value.is_null() {
             if attrs.contains_key(key) && ["leading", "kerning"].contains(&key) { json!("Auto") } else { json!("") }
         } else {
@@ -479,6 +499,7 @@ fn optional_number(d: &Values, key: &str) -> Result<Option<Value>, String> {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
         Some(Value::String(s)) if s.trim().eq_ignore_ascii_case("auto") && ["leading", "kerning"].contains(&key) => Ok(Some(Value::Null)),
+        Some(Value::String(s)) if s.trim().eq_ignore_ascii_case("optical") && key == "kerning" => Ok(Some(Value::Null)),
         Some(v) => {
             let n = v
                 .as_f64()
@@ -534,7 +555,8 @@ pub(crate) fn edited_attrs(fields: &DialogFields, opening: &Opening) -> Result<M
     let d = Values::new(fields);
     let original = &opening.attrs;
     let original_fields = canonical_map(fields_from_attrs(original));
-    let reset = d.reset("basic");
+    let ids = opening.ids;
+    let reset = d.reset(ids.basic);
     let mut attrs = original.clone();
     for key in BASIC {
         attrs.remove(*key);
@@ -557,6 +579,19 @@ pub(crate) fn edited_attrs(fields: &DialogFields, opening: &Opening) -> Result<M
         }
         if let Some(v) = optional_number(&d, key)? {
             attrs.insert((*key).into(), v);
+        }
+    }
+    // As in the Character panel, Optical turns optical kerning on, Auto turns it off, that of a Normal style included,
+    // and a number keeps it. Cleared Kerning leaves both unset.
+    if reset || d.get("kerning") != original_fields.get("kerning") {
+        match attrs.get("kerning") {
+            Some(Value::Null) => {
+                attrs.insert("opticalKerning".into(), json!(d.str("kerning").trim().eq_ignore_ascii_case("optical")));
+            }
+            Some(_) if !reset => {}
+            _ => {
+                attrs.remove("opticalKerning");
+            }
         }
     }
     for key in SWITCHES {
@@ -609,22 +644,23 @@ pub(crate) fn edited_attrs(fields: &DialogFields, opening: &Opening) -> Result<M
             }
         }
     }
-    advanced_attrs(&d, original, &original_fields, &mut attrs)?;
-    color_attrs(&d, original, &original_fields, &mut attrs)?;
-    opentype_attrs(&d, original, &original_fields, &mut attrs);
+    advanced_attrs(&d, d.reset(ids.advanced), original, &original_fields, &mut attrs)?;
+    color_attrs(&d, d.reset(ids.color), original, &original_fields, &mut attrs)?;
+    opentype_attrs(&d, d.reset(ids.opentype), original, &original_fields, &mut attrs);
     Ok(attrs)
 }
 
 /// Write the Character Color fields of `d` into `attrs`: an unset paint, weight or checkbox
 /// leaves its attribute unset, and a field still as it opened keeps the original value, a
-/// gradient or pattern paint included.
+/// gradient or pattern paint included. With `reset` (Reset Panel cleared the tab) no field counts
+/// as still as it opened.
 fn color_attrs(
     d: &Values,
+    reset: bool,
     original: &Map<String, Value>,
     original_fields: &Map<String, Value>,
     attrs: &mut Map<String, Value>,
 ) -> Result<(), String> {
-    let reset = d.reset("color");
     for key in COLOR {
         attrs.remove(*key);
     }
@@ -650,8 +686,16 @@ fn color_attrs(
         if let Some(value) = original.get("stroke_width") {
             attrs.insert("stroke_width".into(), value.clone());
         }
-    } else if let Some(v) = optional_number(d, "stroke_width")? {
-        attrs.insert("stroke_width".into(), v);
+    } else {
+        // Weight is inactive while Stroke is None: an invalid value left in it keeps the style's weight.
+        let inactive = d.get("stroke").and_then(|paint| paint.get("type")).and_then(Value::as_str) == Some("none");
+        let weight = match optional_number(d, "stroke_width") {
+            Err(_) if inactive => original.get("stroke_width").filter(|_| !reset).cloned(),
+            weight => weight?,
+        };
+        if let Some(v) = weight {
+            attrs.insert("stroke_width".into(), v);
+        }
     }
     for key in ["overprint_fill", "overprint_stroke"] {
         let value = if unchanged(key) { original.get(key).cloned() } else { d.get(key).filter(|v| v.is_boolean()).cloned() };
@@ -677,9 +721,9 @@ fn figure_tags(value: &str) -> &'static [&'static str] {
 /// Write the OpenType Features fields of `d` into `attrs`. When every field is still as it
 /// opened, the original `features` list stays as it is. Otherwise each changed control replaces
 /// the tags it sets in the original list, which keeps every other tag, and an unset control
-/// removes them; a list left empty leaves `features` unset.
-fn opentype_attrs(d: &Values, original: &Map<String, Value>, original_fields: &Map<String, Value>, attrs: &mut Map<String, Value>) {
-    let reset = d.reset("opentype");
+/// removes them; a list left empty leaves `features` unset. With `reset` (Reset Panel cleared the
+/// tab) no field counts as still as it opened and the original list is dropped.
+fn opentype_attrs(d: &Values, reset: bool, original: &Map<String, Value>, original_fields: &Map<String, Value>, attrs: &mut Map<String, Value>) {
     attrs.remove("features");
     let unchanged = |key: &str| !reset && d.get(key) == original_fields.get(key);
     if OT_FIELDS.iter().all(|key| unchanged(key)) {
@@ -736,14 +780,15 @@ fn opentype_attrs(d: &Values, original: &Map<String, Value>, original_fields: &M
 
 /// Write the Advanced Character Formats fields of `d` into `attrs`: a filled field sets its
 /// attribute, an empty one leaves it unset, and a field still as it opened keeps the original
-/// value, an explicit default or a language tag not in the list included.
+/// value, an explicit default or a language tag not in the list included. With `reset` (Reset Panel
+/// cleared the tab) no field counts as still as it opened.
 fn advanced_attrs(
     d: &Values,
+    reset: bool,
     original: &Map<String, Value>,
     original_fields: &Map<String, Value>,
     attrs: &mut Map<String, Value>,
 ) -> Result<(), String> {
-    let reset = d.reset("advanced");
     for key in ADVANCED {
         attrs.remove(*key);
     }
@@ -1020,22 +1065,26 @@ fn opentype_rows() -> Vec<PropertyRow> {
     rows
 }
 
+/// The character formatting tabs over `opening`, each with a Reset Panel: Basic Character Formats, Advanced Character
+/// Formats, Character Color and OpenType Features.
+pub(crate) fn character_tabs(opening: &Opening) -> [PropertiesTab; 4] {
+    let ids = opening.ids;
+    let tab = |id: &'static str, title: &'static str, rows: Vec<PropertyRow>| PropertiesTab::new(title, rows).key(id).resettable();
+    [
+        tab(ids.basic, tl!("Basic Character Formats"), basic_rows()),
+        tab(ids.advanced, tl!("Advanced Character Formats"), advanced_rows()),
+        tab(ids.color, tl!("Character Color"), color_rows(opening)),
+        tab(ids.opentype, tl!("OpenType Features"), opentype_rows()),
+    ]
+}
+
 /// The five tabs of Character Style Options and New Character Style over the dialog's current values. Every tab
 /// but General has a Reset Panel.
 pub(crate) fn tabs(fields: &DialogFields, opening: &Opening) -> Vec<PropertiesTab> {
-    let titles =
-        [tl!("General"), tl!("Basic Character Formats"), tl!("Advanced Character Formats"), tl!("Character Color"), tl!("OpenType Features")];
     let general = general_rows(edited_attrs(fields, opening), opening.style == NORMAL_CHAR);
-    let bodies = [general, basic_rows(), advanced_rows(), color_rows(opening), opentype_rows()];
-    SECTIONS
-        .into_iter()
-        .zip(titles)
-        .zip(bodies)
-        .map(|((id, title), rows)| {
-            let tab = PropertiesTab::new(title, rows).key(id);
-            if id == "general" { tab } else { tab.resettable() }
-        })
-        .collect()
+    let mut tabs = vec![PropertiesTab::new(tl!("General"), general).key("general")];
+    tabs.extend(character_tabs(opening));
+    tabs
 }
 
 /// The dialog of style `name` over `opening`, which `title` heads, kept open by a held OK.

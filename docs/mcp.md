@@ -22290,8 +22290,10 @@ dialog exposes `name`, `font_family`, `font_style`, `size`, `leading`, `kerning`
 `position`, `underline`, `strikethrough`, `charAlign`, `h_scale`, `v_scale`, `baseline_shift`, `tcyUpDown`,
 `tcyLeftRight`, `rotation`, `akiLeft`, `akiRight`, `tsume`, `diacriticHorizontal`, `diacriticVertical`, `language`, `fill`, `fill_tint`, `stroke`, `stroke_tint`, `stroke_width`, `overprint_fill`, `overprint_stroke`,
 `ot_figure`, `ot_position`, `ot_liga`, `ot_calt`, `ot_dlig`, `ot_swsh`, `ot_salt`, `ot_titl`, `ot_ordn`, `ot_frac`,
-`ot_sets`, `section` (`general`, `basic`, `advanced`, `color` or `opentype`), and `preview`. An empty field leaves its
-attribute unset. `leading` and `kerning` also accept `Auto` to store an explicit automatic value. A number field
+`ot_sets`, `tab` (the section shown: `general`, `basic`, `advanced`, `color` or `opentype`), and `preview`. An empty field leaves its
+attribute unset. `leading` and `kerning` also accept `Auto` to store an explicit automatic value. `kerning`
+accepts `Optical` too: `Auto` stores `opticalKerning` off, `Optical` stores it on, a number keeps it, and clearing the
+field unsets both. An invalid `stroke_width` left in the inactive Weight row while Stroke is None does not block OK. A number field
 given as text takes the arithmetic of the app's number fields (`"6x2"`, `"10+4"`) and a decimal comma; `size`, `leading`,
 `baseline_shift`, `tcyUpDown`, `tcyLeftRight` and `stroke_width` also read a unit (`"1 in"`), a final `%` is read only
 in `h_scale`, `v_scale`, `tsume`, `fill_tint` and `stroke_tint`, and a final `°` only in `rotation`.
@@ -22332,24 +22334,30 @@ The New Character Style dialog accepts the same character fields and starts with
 captured attributes. Without selected text, it starts with the character defaults for the interface language
 (including `charAlign: "emBoxCenter"` in Japanese); changing a Basic field keeps other seeded attributes.
 The New Paragraph Style dialog has the sections of Paragraph Style Options, filled in from the selected
-paragraph's attributes, or without selected text from the paragraph defaults for the interface language, and OK
-sends the attributes of its sections as `attrs`. Reset Panel in Basic Character
-Formats removes those fields from the definition, Reset Panel in Advanced Character Formats removes its seven, Reset
-Panel in Character Color removes its five attributes and Reset Panel in OpenType Features removes `features`.
+paragraph's attributes and the character attributes of its text, or without selected text from the paragraph defaults
+for the interface language, and OK sends the paragraph attributes as `attrs` and the character attributes as
+`charAttrs`. Reset Panel in Basic Character Formats removes those fields from the definition, Reset Panel in Advanced
+Character Formats removes that section's attributes, Reset Panel in Character Color removes its five attributes and
+Reset Panel in OpenType Features removes `features`.
 `ui.charStyleOptions.resetPanel {}` performs that reset for the section selected in either character-style
 dialog; it is disabled on General.
 
 `ui.paraStyleOptions {name}` opens Paragraph Style Options for an existing named style, [Normal Paragraph Style]
 included, with Style Name disabled for it as for [Normal Character Style] (double-clicking a row of
 the Paragraph Styles panel, or Paragraph Style Options… in its menu, does the same). OK runs
-`paraStyle.edit {name, to, attrs}`, which takes the same arguments as `charStyle.edit` and replaces the style's
-name and attributes in one undo step; the paragraphs that use the style keep their local overrides. OK with no field
+`paraStyle.edit {name, to, attrs, charAttrs}`, which replaces the style's name, paragraph attributes and character
+attributes in one undo step; `charAttrs` is left out when no character attribute changed. The paragraphs that use the
+style keep their local overrides, and so do their characters. OK with no field
 changed records no undo step, and Preview updates the paragraphs while the dialog is open (Cancel restores them).
 The dialog previews and saves changes only in the document where it opened. If another edit is active in
 that document, preview pauses and OK reports an error until that edit ends. Cancel rolls back only the dialog's own preview.
-The `paraStyleOptions` dialog exposes `name`, `section` (`general`, `basic`, `tabs`, `composition`, `hyphenation`,
-`justification` or `eastAsian`) and `preview`, and these fields:
+The `paraStyleOptions` dialog exposes `name`, `tab` (the section shown: `general`, `charBasic`, `charAdvanced`,
+`basic`, `tabs`, `composition`, `hyphenation`, `justification`, `eastAsian`, `charColor` or `opentype`) and `preview`,
+and these fields:
 
+- Basic Character Formats (`charBasic`), Advanced Character Formats (`charAdvanced`), Character Color (`charColor`) and
+  OpenType Features (`opentype`): the fields, values and limits of the same sections of `charStyleOptions`, `language`
+  included. They hold the style's `charAttrs`.
 - Basic Paragraph Formats: `justify` (`Auto`, `Left`, `Center`, `Right`, `JustifyLeft`, `JustifyCenter`,
   `JustifyRight` or `JustifyAll`), and `left_indent`, `right_indent`, `first_line_indent`, `space_before` and
   `space_after`, typed in the General unit of Preferences or with a unit of their own.
@@ -22374,7 +22382,7 @@ The `paraStyleOptions` dialog exposes `name`, `section` (`general`, `basic`, `ta
 
 A field left as it was keeps the attribute as the style has it, and an empty field leaves its attribute unset; an
 empty Hyphenation or Justification field takes its default while another field of that section is set. Attributes
-the dialog does not show, such as character attributes, stay as they are.
+the dialog does not show stay as they are.
 `paraStyle.new`, `paraStyle.setAttrs` and `paraStyle.edit` reject a changed indent, space before or space after outside
 -1296 to 1296 pt, Words Longer Than outside 1 to 25, After First or Before Last outside 1 to 15, Hyphen Limit outside
 0 to 25, Hyphenation Zone outside 0 to 1296 pt, Word Spacing outside 0 to 1000%, Letter Spacing outside -100 to 500%,
@@ -22387,6 +22395,7 @@ Reset Panel removes the section's attributes from the definition: Basic Paragrap
 five distances, Tabs removes `tabs`, Composition removes `composer` and `roman_hanging`, Hyphenation removes `hyphenate` and
 `hyphenation`,
 Justification removes `justification`, and East Asian Composition Settings removes `korean_line_break_anywhere`.
+The character sections remove what they remove in Character Style Options.
 `ui.paraStyleOptions.resetPanel {}` performs that reset for the section
 selected in Paragraph Style Options or New Paragraph Style; it is disabled on General.
 
