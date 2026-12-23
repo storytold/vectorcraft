@@ -222,6 +222,11 @@ impl Brushes {
         have.len() == wanted.len() && have.into_iter().zip(wanted).all(|(kept, name)| self.matches_name(kept, name))
     }
 
+    /// Does the document have every brush the strokes of its pattern tile `art` name?
+    pub(super) fn has_tile(&self, art: &[Arc<Node>]) -> bool {
+        tile_brushes(art).into_iter().all(|name| self.ours.iter().any(|b| b.name == name))
+    }
+
     /// Restore the brushes the strokes of the document's pattern tile `art` use that the document
     /// doesn't have, under those names, from the library.
     pub(super) fn restore_tile(&mut self, art: &[Arc<Node>]) {
@@ -337,18 +342,27 @@ impl Brushes {
     }
 }
 
-/// The names of the brushes the strokes in pattern tile `art` use, in [`art_brushes`] order.
+/// The names of the brushes the strokes in pattern tile `art` name, in [`art_brushes`] order,
+/// Shaper looks that are never drawn included.
 fn tile_brushes(art: &[Arc<Node>]) -> Vec<&str> {
     let mut names = vec![];
     for n in art {
-        art_brushes(n, &mut |b| names.push(b));
+        art_brushes(n, true, &mut |b| names.push(b));
     }
     names
 }
 
-/// The first brush a tile references that the library does not include.
+/// The first brush a tile draws with that the library does not include.
 pub(super) fn missing_tile_brush<'a>(art: &'a [Arc<Node>], held: &[&str]) -> Option<&'a str> {
-    tile_brushes(art).into_iter().find(|name| !held.contains(name))
+    let mut missing = None;
+    for n in art {
+        art_brushes(n, false, &mut |b| {
+            if missing.is_none() && !held.contains(&b) {
+                missing = Some(b);
+            }
+        });
+    }
+    missing
 }
 
 /// Pattern tile `art` with its brush names blanked for artwork comparison.

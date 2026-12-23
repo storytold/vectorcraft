@@ -111,7 +111,7 @@ impl GraphicStyle {
         self.brushes().for_each(&mut add);
         for p in self.patterns().filter_map(|name| patterns.iter().find(|p| p.name == name)) {
             for art in &p.art {
-                art_brushes(art, &mut add);
+                art_brushes(art, false, &mut add);
             }
         }
         out
@@ -119,14 +119,16 @@ impl GraphicStyle {
 }
 
 /// Call `f` with the name of the brush of each stroke in `n` and its subtree, including type
-/// paths, opacity masks and retained Shaper looks, as [`GraphicStyle::brushes`] counts a style's strokes.
-pub fn art_brushes<'a>(n: &'a Node, f: &mut dyn FnMut(&'a str)) {
+/// paths, opacity masks and Shaper looks, as [`GraphicStyle::brushes`] counts a style's strokes.
+/// Only the Shaper looks that edges can show count ([`crate::shaper::ShaperSpec::edge_looks`]),
+/// unless `undrawn` adds the others: a face draws no stroke.
+pub fn art_brushes<'a>(n: &'a Node, undrawn: bool, f: &mut dyn FnMut(&'a str)) {
     walk_with_masks(n, &mut |m| {
         let type_path = match &m.kind {
             NodeKind::Text(t) => t.type_path_paint.as_deref(),
             _ => None,
         };
-        let recipes = m.extras().shaper.iter().flat_map(|spec| spec.looks());
+        let recipes = m.extras().shaper.iter().flat_map(|spec| if undrawn { spec.looks().collect::<Vec<_>>() } else { spec.edge_looks() });
         for it in std::iter::once(&*m.appearance).chain(type_path).chain(recipes).flat_map(|a| &a.items) {
             if let AppearanceItem::Stroke(s) = it
                 && s.brush_placement.is_none()

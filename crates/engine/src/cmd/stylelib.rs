@@ -5,6 +5,7 @@
 //! `graphicStyle.addFromLibrary` copies styles into the document; `graphicStyle.saveLibrary`
 //! writes the document's.
 
+use std::cell::LazyCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -177,17 +178,21 @@ fn tile_art_for_comparison(art: &[Arc<Node>]) -> Vec<Arc<Node>> {
 /// Compare the options and the artwork a library adds after the artwork is detached from its drawing,
 /// with the brushes its strokes use compared by [`Brushes::match_tile_names`]. Search for matching
 /// artwork with its original IDs first, then compare normalized artwork if no exact match exists.
+/// A tile whose brush is missing matches only when no tile that has its brushes does, as reusing it
+/// restores the brush for every stroke that names it.
 fn matching_pattern<'a>(d: &'a Document, def: &PatternDef, brushes: &Brushes) -> Option<&'a PatternDef> {
     let wanted = tile_options(def);
     let wanted_key = tile_key(&def.art);
-    let mut candidates = d
+    let wanted_art = LazyCell::new(|| tile_art_for_comparison(&wanted_key));
+    let (whole, lacking): (Vec<&PatternDef>, Vec<&PatternDef>) = d
         .patterns
         .iter()
         .filter(|p| p.art.len() == def.art.len() && tile_options(p) == wanted)
-        .filter(|p| brushes.match_tile_names(&p.art, &def.art));
-    candidates.clone().find(|p| tile_key(&p.art) == wanted_key).or_else(|| {
-        let wanted_art = tile_art_for_comparison(&wanted_key);
-        candidates.find(|p| tile_art_for_comparison(&tile_key(&p.art)) == wanted_art)
+        .filter(|p| brushes.match_tile_names(&p.art, &def.art))
+        .partition(|p| brushes.has_tile(&p.art));
+    [whole, lacking].into_iter().find_map(|tiles| {
+        let exact = tiles.iter().find(|p| tile_key(&p.art) == wanted_key);
+        exact.or_else(|| tiles.iter().find(|p| tile_art_for_comparison(&tile_key(&p.art)) == *wanted_art)).copied()
     })
 }
 

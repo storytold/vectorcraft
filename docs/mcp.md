@@ -10704,7 +10704,8 @@ their source swatches. Without `path` it returns `{data}`, and `user: true` save
 (category `user`, User Defined). A style whose pattern tile holds an object other than a path, compound path or group (an
 image or placed document, for example) causes the library save to stop before writing. So does one whose tile uses a
 swatch, another pattern, a symbol or image in a 3D effect, a brush the document doesn't have or a brush of a placed
-file, in the tile's Shaper edits too. Save the drawing to keep the tile's artwork, or save a selection of styles that use other tiles.
+file, in the tile's Shaper edits too. A missing brush that only a Shaper look that is never drawn names (a face's, or an edge's
+that a later edit replaced or erased) doesn't stop it. Save the drawing to keep the tile's artwork, or save a selection of styles that use other tiles.
 So does a style whose brush art holds an object other than a path, compound path or group (an image, type or a
 gradient mesh, for example), or uses a symbol or image in a 3D effect, a pattern or another brush. A document loaded as a library leaves
 such a brush out, and adding its style gives the missing brush warning when the document has no brush of that name.

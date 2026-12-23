@@ -719,6 +719,63 @@ fn a_direct_stroke_shares_the_brush_restored_for_a_later_styles_tile() {
     assert!(brush(&target, "Nib 2").is_none());
 }
 
+/// Of two matching tiles, the one that has its brush is used, so nothing is restored for the strokes
+/// that name the other's missing brush.
+#[test]
+fn a_matching_tile_that_has_its_brush_is_used_before_one_that_lacks_it() {
+    let mut source = session();
+    nib(&mut source, "Nib", 28.0);
+    tiled_style(&mut source, "Hatched", "Hatch", "Nib");
+    let data = saved(&mut source, &["Hatched"]);
+
+    let mut target = session();
+    tiled_style(&mut target, "Lacking", "Hatch", "Nib");
+    nib(&mut target, "Nib 2", 28.0);
+    tiled_style(&mut target, "Whole", "Hatch 2", "Nib 2");
+    let library = loaded(&mut target, &data);
+    let added = run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library}));
+    assert_eq!(added["added"], json!(["Hatched"]));
+    assert_eq!(tile_brush(&target, "Hatched"), ("Hatch 2".to_string(), Some("Nib 2".to_string())));
+    assert!(brush(&target, "Nib").is_none());
+}
+
+/// A brush named only by a Shaper look that is never drawn (a face's, or an edge's that a later edit
+/// replaced or erased) doesn't stop the save or give the missing brush warning.
+#[test]
+fn a_tiles_undrawn_shaper_strokes_need_no_brush() {
+    let mut source = session();
+    nib(&mut source, "Nib", 28.0);
+    tiled_style(&mut source, "Hatched", "Hatch", "Nib");
+    source
+        .edit("Shaper", |d, _| {
+            let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
+            stroke.brush = Some("Absent Nib".into());
+            let look = Some(Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Default::default() });
+            let face = FaceEdit {
+                selector: FaceSelector { sources: vec![0], anchor: Point::ZERO },
+                erase: false,
+                erase_edges: false,
+                paint_source: None,
+                merge: None,
+                paint: look.clone(),
+            };
+            let replaced = EdgeEdit { source: 0, sides: [vec![], vec![]], anchor: Point::ZERO, erase: false, paint: look.clone() };
+            let last = EdgeEdit { paint: Some(Appearance::default()), ..replaced.clone() };
+            let erased = EdgeEdit { source: 1, erase: true, paint: look, ..replaced.clone() };
+            let tile = Arc::make_mut(&mut d.pattern_mut("Hatch").unwrap().art[0]);
+            tile.extras_mut().shaper = Some(Box::new(ShaperSpec { faces: vec![face], edges: vec![replaced, last, erased] }));
+            Ok(())
+        })
+        .unwrap();
+    let data = saved(&mut source, &["Hatched"]);
+
+    let mut target = session();
+    let library = loaded(&mut target, &data);
+    assert_eq!(library_brushes(&target, &library), ["Nib"]);
+    let added = run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library}));
+    assert_eq!((&added["added"], added.get("warning")), (&json!(["Hatched"]), None));
+}
+
 /// A tile that names a brush the library doesn't hold reuses the document's brush by name.
 #[test]
 fn a_tile_brush_without_a_library_definition_matches_by_name() {
