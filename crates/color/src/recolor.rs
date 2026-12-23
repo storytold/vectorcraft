@@ -1012,10 +1012,10 @@ mod tests {
         assert_eq!((m.map(mid), m.tint(mid)), (mid, Some(1.0)), "the key color is not shaded");
         assert!(m.map(light).to_lab().l > 60.0, "the lighter color still becomes a tint: {:?}", m.map(light));
         // A color close to the key color stays close to it, however far off the average is.
-        let row = [20.0, 20.2, 80.0].map(|l| Color::lab(l, 0.0, 0.0));
-        let m = RowMap::new(Method::TintsShades, &row, row[1]);
-        assert_eq!(m.key(), row[1]);
-        for c in row {
+        let grays = [20.0, 20.2, 80.0].map(|l| Color::lab(l, 0.0, 0.0));
+        let m = RowMap::new(Method::TintsShades, &grays, grays[1]);
+        assert_eq!(m.key(), grays[1]);
+        for c in grays {
             assert!((m.map(c).to_lab().l - c.to_lab().l).abs() < 0.05, "{c:?} keeps its lightness: {:?}", m.map(c));
         }
         // With another new color, the average is measured from again.

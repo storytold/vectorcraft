@@ -10435,8 +10435,10 @@ saturation by 1 + saturation/100; brightness moves HSB brightness that share of 
 or to black (below 0); temperature adds 0.2 × temperature/100 to red and subtracts it from blue; luminosity moves Lab
 lightness that share of the way to 100 or to 0 and keeps Lab a and b, so the hue stays. Each color keeps its own
 model, and a changed color is no longer linked to its swatch. The colors a `group` is rewritten with take the same
-change. With `model: "document"`, the rows' and the group's new colors are converted before they take the change. With `limitTo`, each row's new color takes the change before it snaps to the library, so the art still takes
-the library's colors. Colors that no row holds, such as preserved White and Black, and excluded rows stay as they are.
+change. With `limitTo`, each row's new color takes the change before it snaps to the library, so the art still takes
+the library's colors. Without `limitTo`, `model: "document"` converts the rows' and the group's new colors before the
+change. With it, the group's colors are converted after they snap, and art that takes the library's swatch keeps that swatch's own
+model. Colors that no row holds, such as preserved White and Black, and excluded rows stay as they are.
 
 ```json
 {"name":"run_command","arguments":{"command":"recolor.apply","params":{"map":{"#ff0000":"#ff0000","#0000ff":"#0000ff"},"globalAdjust":{"saturation":-40,"temperature":25}}}}
