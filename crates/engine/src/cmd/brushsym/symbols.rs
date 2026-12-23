@@ -133,20 +133,9 @@ fn rename_natural_size(d: &mut Document, from: &str, to: &str) {
 }
 
 /// Normalise art for a symbol definition: returns (art, natural size, centre in the document).
-pub(crate) fn normalize(art: Node) -> Result<(Node, (f64, f64), Point)> {
-    normalize_to(art, |w, h| (w, h))
-}
-
-/// [`normalize`] with one scale across and down: the natural size is a square around the art. A
-/// turned Repeat can't keep its layout under an uneven scale.
-pub(crate) fn normalize_evenly(art: Node) -> Result<(Node, (f64, f64), Point)> {
-    normalize_to(art, |w, h| (w.max(h), w.max(h)))
-}
-
-/// [`normalize`] with the natural size that `size` gives for the width and height of the art.
-fn normalize_to(mut art: Node, size: impl FnOnce(f64, f64) -> (f64, f64)) -> Result<(Node, (f64, f64), Point)> {
+pub(crate) fn normalize(mut art: Node) -> Result<(Node, (f64, f64), Point)> {
     let b = art.geometric_bounds().ok_or_else(|| EngineError::Other("the art has no bounds".into()))?;
-    let (w, h) = size(b.width().max(1.0), b.height().max(1.0));
+    let (w, h) = (b.width().max(1.0), b.height().max(1.0));
     let c = b.center();
     let n = Affine::scale_non_uniform(2.0 * HALF / w, 2.0 * HALF / h) * Affine::translate(-c.to_vec2());
     art.transform(n, false);

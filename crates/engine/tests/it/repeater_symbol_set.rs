@@ -235,6 +235,35 @@ fn sampled_colors_carry_over() {
     }
 }
 
+/// The color of an instance would replace the colors that an inner Repeater samples, so a Repeater that samples colors
+/// too is refused, without an undo step. One of the two alone keeps its colors.
+#[test]
+fn sampled_colors_in_sampled_colors_are_refused() {
+    for (inner_samples, outer_samples) in [(true, true), (true, false), (false, true)] {
+        let colorizer = |samples: bool| if samples { "backdropContent" } else { "none" };
+        let mut s = session();
+        let inner = inner_repeater(&mut s, (60.0, 20.0), (4.0, 4.0), &json!({"clipped": false}));
+        let boundary = node(&s, inner).children().unwrap().last().unwrap().id;
+        s.execute("paint.setFill", &json!({"ids": [boundary.0], "color": "#ff0000"})).unwrap();
+        s.execute("object.repeater.options", &json!({"ids": [inner.0], "colorizer": colorizer(inner_samples)})).unwrap();
+        let outer = repeater_of(&mut s, &[inner], (100.0, 100.0));
+        let boundary = node(&s, outer).children().unwrap().last().unwrap().id;
+        s.execute("paint.setFill", &json!({"ids": [boundary.0], "color": "#00ff00"})).unwrap();
+        s.execute("object.repeater.options", &json!({"ids": [outer.0], "colorizer": colorizer(outer_samples)})).unwrap();
+        s.execute("select.set", &json!({"ids": [outer.0]})).unwrap();
+        let drawn = pixels(&s);
+        let steps = undo_steps(&s);
+        if inner_samples && outer_samples {
+            let error = s.execute(CONVERT, &json!({})).unwrap_err().to_string();
+            assert!(error.contains("samples colors"), "{error}");
+            assert_eq!(undo_steps(&s), steps);
+        } else {
+            convert(&mut s);
+        }
+        assert!(draw_alike(&pixels(&s), &drawn), "inner {inner_samples}, outer {outer_samples}");
+    }
+}
+
 /// A symbol instance that has a stain of its own keeps it, and draws the sampled color over it.
 #[test]
 fn a_stained_source_keeps_its_stain_under_the_sampled_color() {
@@ -304,20 +333,150 @@ fn unlinked_masks_go_with_the_copies() {
     assert!(draw_alike(&pixels(&s), &drawn));
 }
 
-/// A shape that is a turned Repeater, wider than it is high, keeps its layout in its symbol.
-#[test]
-fn a_turned_repeater_keeps_its_layout_in_its_symbol() {
-    let mut s = session();
-    let boundary = rect(&mut s, 0.0, 0.0, 60.0, 20.0);
-    let shape = rect(&mut s, 0.0, 0.0, 4.0, 4.0);
+/// The centers of the paths that `n` draws, in paint order, with live art as the art it draws and symbol instances as
+/// the art of their symbols.
+fn drawn_centers(s: &Session, n: &Node) -> Vec<Point> {
+    fn add(s: &Session, n: &Node, to_page: Affine, centers: &mut Vec<Point>) {
+        match &n.kind {
+            NodeKind::Path { .. } => centers.push(to_page * n.geometric_bounds().unwrap().center()),
+            NodeKind::SymbolInstance { symbol, xf } => {
+                let symbols = &s.doc().unwrap().doc.symbols;
+                let art = &symbols.iter().find(|made| made.name == *symbol).unwrap().art;
+                add(s, &vectorcraft_doc::live::expand_deep(art, None), to_page * *xf, centers);
+            }
+            _ => n.children().into_iter().flatten().for_each(|child| add(s, child, to_page, centers)),
+        }
+    }
+    let mut centers = vec![];
+    add(s, &vectorcraft_doc::live::expand_deep(n, None), Affine::IDENTITY, &mut centers);
+    centers
+}
+
+/// A black rectangle of `shape` in a Repeater with a boundary of `size`, and `options`.
+fn inner_repeater(s: &mut Session, size: (f64, f64), shape: (f64, f64), options: &Value) -> NodeId {
+    let boundary = rect(s, 0.0, 0.0, size.0, size.1);
+    let shape = rect(s, 0.0, 0.0, shape.0, shape.1);
     s.execute("paint.setFill", &json!({"ids": [shape.0], "color": "#000000"})).unwrap();
-    let params = json!({"ids": [boundary.0, shape.0], "boundary": boundary.0, "angle": 45});
-    let inner = id_of(&s.execute("object.repeater.make", &params).unwrap());
-    let around = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
-    s.execute("object.repeater.make", &json!({"ids": [inner.0, around.0], "boundary": around.0})).unwrap();
-    let drawn = pixels(&s);
-    convert(&mut s);
-    assert!(draw_alike(&pixels(&s), &drawn));
+    let mut params = options.clone();
+    params["ids"] = json!([boundary.0, shape.0]);
+    params["boundary"] = json!(boundary.0);
+    id_of(&s.execute("object.repeater.make", &params).unwrap())
+}
+
+/// A Repeater of `shapes` in a boundary of `size`, drawn whole and selected.
+fn repeater_of(s: &mut Session, shapes: &[NodeId], size: (f64, f64)) -> NodeId {
+    let around = rect(s, 0.0, 0.0, size.0, size.1);
+    let ids: Vec<u64> = shapes.iter().map(|id| id.0).chain([around.0]).collect();
+    id_of(&s.execute("object.repeater.make", &json!({"ids": ids, "boundary": around.0, "clipped": false})).unwrap())
+}
+
+/// A shape that is a Repeater, wider than it is high, draws its copies in its symbol where they were: a turned grid, a
+/// round layout, and waves with a gap that a scale to the size of a symbol's art would make shorter than a gap may be.
+#[test]
+fn a_repeater_in_a_shape_keeps_its_layout_in_its_symbol() {
+    let waves = json!({"geometry": "waves", "clipped": false, "pathOptions": {"fixedSegmentGap": true, "gap": 0.15}});
+    for (size, shape, options) in [
+        ((60.0, 20.0), (4.0, 4.0), json!({"angle": 45})),
+        ((60.0, 20.0), (4.0, 4.0), json!({"geometry": "concentric", "clipped": false, "radialOptions": {"gap": 6}})),
+        ((4000.0, 20.0), (40.0, 4.0), waves),
+    ] {
+        let mut s = session();
+        let inner = inner_repeater(&mut s, size, shape, &options);
+        let outer = repeater_of(&mut s, &[inner], size);
+        let expected = drawn_centers(&s, node(&s, outer));
+        assert!(expected.len() > 5, "{options}: {} copies", expected.len());
+        let set = convert(&mut s);
+        let centers = drawn_centers(&s, node(&s, set));
+        assert_eq!(centers.len(), expected.len(), "{options}");
+        for (at, expected) in centers.iter().zip(&expected) {
+            assert!(at.distance(*expected) < 1e-6, "{options}: {at:?} is not at {expected:?}");
+        }
+    }
+}
+
+/// The symbol of a shape that is a Repeater has the size of the art, so its registration point is on the art.
+#[test]
+fn a_symbol_of_a_repeater_is_placed_by_its_registration_point() {
+    let mut s = session();
+    let inner = inner_repeater(&mut s, (60.0, 20.0), (4.0, 4.0), &json!({"angle": 45, "clipped": false}));
+    repeater_of(&mut s, &[inner], (100.0, 100.0));
+    let made = s.execute(CONVERT, &json!({})).unwrap();
+    let name = &made["symbols"][0];
+    s.execute("symbol.options", &json!({"name": name, "registration": 0})).unwrap();
+    let placed = id_of(&s.execute("symbol.place", &json!({"name": name, "x": 30, "y": 40})).unwrap());
+    let bounds = node(&s, placed).geometric_bounds_with(&s.doc().unwrap().doc.symbol_boxes()).unwrap();
+    assert!(bounds.width() > bounds.height(), "{bounds:?} is wider than it is high");
+    assert!(Point::new(bounds.x0, bounds.y0).distance(Point::new(30.0, 40.0)) < 1e-6, "{bounds:?} starts at the registration point");
+}
+
+/// A Repeater in the opacity mask of a shape, and one that is a key of a blend, draw in the symbol as they did.
+#[test]
+fn repeaters_in_masks_and_blends_draw_as_before() {
+    for masked in [false, true] {
+        let mut s = session();
+        let inner = inner_repeater(&mut s, (60.0, 20.0), (4.0, 4.0), &json!({"angle": 45}));
+        let other = rect(&mut s, 0.0, 30.0, 60.0, 20.0);
+        s.execute("paint.setFill", &json!({"ids": [other.0], "color": "#000000"})).unwrap();
+        let shape = if masked {
+            s.edit("Mask", |d, _| {
+                let mut art = d.node(inner).unwrap().clone();
+                d.remove(inner)?;
+                art.transform(Affine::translate((0.0, 30.0)), false);
+                d.node_mut(other).unwrap().extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, false)));
+                Ok(())
+            })
+            .unwrap();
+            other
+        } else {
+            id_of(&s.execute("object.blend.make", &json!({"ids": [inner.0, other.0], "steps": 2})).unwrap())
+        };
+        repeater_of(&mut s, &[shape], (100.0, 100.0));
+        let drawn = pixels(&s);
+        convert(&mut s);
+        assert!(draw_alike(&pixels(&s), &drawn), "masked {masked}");
+    }
+}
+
+/// A ring of circles, whose box is larger while it is a Repeat than the box of its copies, draws in the symbol as it did
+/// in an envelope, which maps from the box, and in a group with a gradient of its own, which fits the box.
+#[test]
+fn turned_repeats_in_envelopes_and_painted_groups_draw_as_before() {
+    for painted in [false, true] {
+        let mut s = session();
+        let circle = id_of(&s.execute("shape.ellipse", &json!({"x": 42, "y": 12, "width": 16, "height": 16})).unwrap());
+        s.execute("paint.setFill", &json!({"ids": [circle.0], "color": "#000000"})).unwrap();
+        let ring = id_of(&s.execute("object.repeat.radial", &json!({"ids": [circle.0], "instances": 5, "radius": 25})).unwrap());
+        s.execute("select.set", &json!({"ids": [ring.0]})).unwrap();
+        let shape = if painted {
+            let group = id_of(&s.execute("object.group", &json!({})).unwrap());
+            let gradient = json!({"kind": "linear", "angle": 0, "dither": false, "stops": [
+                {"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}
+            ]});
+            s.execute("appearance.addFill", &json!({"ids": [group.0], "target": "object"})).unwrap();
+            s.execute("appearance.setItem", &json!({"ids": [group.0], "target": "object", "index": 0, "gradient": gradient})).unwrap();
+            group
+        } else {
+            id_of(&s.execute("object.envelope.makeWithWarp", &json!({"ids": [ring.0], "style": "arc", "bend": 50})).unwrap())
+        };
+        repeater_of(&mut s, &[shape], (100.0, 100.0));
+        let drawn = pixels(&s);
+        convert(&mut s);
+        assert!(draw_alike(&pixels(&s), &drawn), "painted {painted}");
+        let art = &s.doc().unwrap().doc.symbols.last().unwrap().art;
+        assert!(matches!(art.kind, NodeKind::Group { .. }), "the symbol holds the copies in a group");
+    }
+}
+
+/// A shape that is a Repeater without copies draws nothing, so it makes no symbol.
+#[test]
+fn a_repeater_without_copies_in_a_shape_is_left_out() {
+    let mut s = session();
+    let inner = inner_repeater(&mut s, (60.0, 20.0), (4.0, 4.0), &json!({}));
+    s.execute("object.repeater.options", &json!({"geometry": "concentric", "radialOptions": {"innerRadius": 75}})).unwrap();
+    let tile = rect(&mut s, 0.0, 0.0, 10.0, 8.0);
+    repeater_of(&mut s, &[inner, tile], (100.0, 100.0));
+    let made = s.execute(CONVERT, &json!({})).unwrap();
+    assert_eq!(made["symbols"].as_array().unwrap().len(), 1);
 }
 
 /// Shapes without a name become symbols numbered past the names that symbols have.

@@ -1910,7 +1910,7 @@ impl RepeatSpec {
     /// The art the instances can draw: [`Self::repeated`], without a Template's sources that share
     /// no name with an area. Of several sources with one name a Template draws the first that
     /// measures an area, which only a measurement tells, so all of them count.
-    fn drawn_art(&self) -> Cow<'_, [Arc<Node>]> {
+    pub fn drawn_art(&self) -> Cow<'_, [Arc<Node>]> {
         match &self.kind {
             RepeatKind::Repeater(grid) if grid.geometry == RepeaterGeometry::Template => {
                 let areas = grid.template.as_deref().map_or(&[][..], |template| template.areas());
@@ -1923,7 +1923,7 @@ impl RepeatSpec {
 
     /// Whether every copy takes one color, sampled from the Repeater's backdrop, in place of each
     /// visible paint.
-    fn samples_colors(&self) -> bool {
+    pub fn samples_colors(&self) -> bool {
         use crate::repeater::BackdropMode;
         matches!(&self.kind, RepeatKind::Repeater(g) if g.backdrop.colorizer == BackdropMode::BackdropContent
             || (g.geometry == RepeaterGeometry::Recursion && g.recursion_options.sample_colors))

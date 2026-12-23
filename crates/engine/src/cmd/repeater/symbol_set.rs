@@ -6,10 +6,9 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
-use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{AppearanceItem, Document, FillLayer, Node, NodeId, NodeKind, SymbolRegistration};
 
-use super::super::brushsym::{DEFAULT_SPRAY_DENSITY, SYMBOL_SET, normalize, normalize_evenly, place_xf, record_set_density, store_symbol};
+use super::super::brushsym::{DEFAULT_SPRAY_DENSITY, SYMBOL_SET, normalize, place_xf, record_set_density, store_symbol};
 use super::super::pathops::Beside;
 use super::super::patterncmds::{RepeatExpansion, editable_repeats, has_repeat, is_repeater, selected_repeats};
 use super::super::threads;
@@ -27,7 +26,7 @@ pub(super) fn specs() -> [CommandSpec; 1] {
         "Convert to Symbol Set",
         ["Object", "Repeat"],
         None,
-        "{ids?: Repeaters (default: the selected ones)} replace each Repeater by a symbol set, a group named Symbol Set that holds one symbol instance per copy of each shape, where the copy was, for the symbolism tools to change. A shape that is not a symbol instance becomes a new symbol of the document, named after the shape, with a number when a symbol has that name; a symbol instance keeps its symbol, and a shape without bounds is left out. The boundary stays as a hidden object directly behind the set, or behind the outermost object the set is in. In a Template Repeater, the set of a named Repeater is in a group with that name. With Clipped Content on, the Repeater becomes a clip group that holds the boundary, unpainted, and the set. One undo step; a Repeater that draws no copies or that clips other art, or a call that places more objects than one Expand Repeat may place, is an error → {ids: the sets, selected; symbols: names of the new symbols}",
+        "{ids?: Repeaters (default: the selected ones)} replace each Repeater by a symbol set, a group named Symbol Set that holds one symbol instance per copy of each shape, where the copy was, for the symbolism tools to change. A shape that is not a symbol instance becomes a new symbol of the document, named after the shape, with a number when a symbol has that name; a symbol instance keeps its symbol, and a shape without bounds is left out. A Repeat in a shape becomes its copies in the symbol, a blend with a Repeat in it becomes its steps, and an envelope with one becomes the art it draws. The boundary stays as a hidden object directly behind the set, or behind the outermost object the set is in. In a Template Repeater, the set of a named Repeater is in a group with that name. With Clipped Content on, the Repeater becomes a clip group that holds the boundary, unpainted, and the set. One undo step; a Repeater that draws no copies, that clips other art or that samples colors and has another that samples colors in its shapes, or a call that places more objects than one Expand Repeat may place, is an error → {ids: the sets, selected; symbols: names of the new symbols}",
         has_repeater,
         convert
     )]
@@ -82,6 +81,12 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
 fn symbol_set(d: &mut Document, id: NodeId, work: &mut RepeatExpansion, symbols: &mut SymbolNames) -> Result<(NodeId, Node, Option<Node>)> {
     let spec = read(d, id, CONVERT)?;
     let repeater = d.node(id).cloned().ok_or(EngineError::NoNode(id))?;
+    // The copies of an inner Repeater keep the colors it samples, but an instance colors all its art.
+    if spec.samples_colors() && spec.drawn_art().iter().any(|source| holds_sampling(source)) {
+        return Err(EngineError::Other(format!(
+            "{LABEL}: a Repeater that samples colors can't be converted with one that samples colors in its shapes"
+        )));
+    }
     let mut drawn = vec![];
     for source in spec.repeated() {
         drawn.push(symbol_source(d, source, work, symbols)?);
@@ -135,26 +140,25 @@ fn outermost(d: &Document, id: NodeId) -> NodeId {
 
 /// What each copy of `source` draws in the set: a symbol instance as it is, and other art as an
 /// instance, where the art is, of a new symbol of it. Art without bounds draws nothing, so it gives
-/// an empty group, which the set leaves out.
+/// an empty group, which the set leaves out. The Repeats in the art become their copies, because the
+/// uneven scale of a symbol's art would change the layout of a live Repeat.
 fn symbol_source(d: &mut Document, source: &Arc<Node>, work: &mut RepeatExpansion, symbols: &mut SymbolNames) -> Result<Arc<Node>> {
     if is_instance(source) {
         return Ok(source.clone());
     }
     let mut art = (**source).clone();
+    threads::keep_shown_text(d, &mut art);
+    work.expand_nested(d, &mut art, LABEL)?;
     if art.geometric_bounds().is_none() {
         return Ok(Arc::new(Node::group(NodeId(0), vec![])));
     }
-    threads::keep_shown_text(d, &mut art);
     link_masks(&mut art);
     // The instance is hidden or locked in place of the art, which other instances draw too.
     let (visible, locked) = (std::mem::replace(&mut art.visible, true), std::mem::replace(&mut art.locked, false));
-    let (art, size, center) = if holds_repeat(&art) { normalize_evenly(art)? } else { normalize(art)? };
+    let (art, size, center) = normalize(art)?;
     let base = source.name.as_deref().map(str::trim).filter(|name| !name.is_empty()).unwrap_or("New Symbol");
     let name = symbols.unique(base);
     store_symbol(d, &art, &name, size);
-    if let Some(stored) = d.symbols.last() {
-        work.mark_samples(&stored.art);
-    }
     let xf = place_xf(center, size, SymbolRegistration::CENTER);
     let mut instance = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: name.clone(), xf });
     (instance.visible, instance.locked) = (visible, locked);
@@ -191,10 +195,11 @@ impl SymbolNames {
     }
 }
 
-/// Whether `n` is or holds a Repeat, the art of opacity masks included.
-fn holds_repeat(n: &Node) -> bool {
+/// Whether `n` is or holds a Repeater whose copies take sampled colors. Opacity masks don't count: a
+/// sampled color leaves them as they are.
+fn holds_sampling(n: &Node) -> bool {
     let mut found = false;
-    walk_with_masks(n, &mut |n| found |= matches!(n.kind, NodeKind::Repeat(_)));
+    n.walk(&mut |n| found |= matches!(&n.kind, NodeKind::Repeat(spec) if spec.samples_colors()));
     found
 }
 

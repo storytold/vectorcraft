@@ -11221,10 +11221,13 @@ Object › Repeat › Convert to Symbol Set (`object.repeater.toSymbolSet`, also
 panel) replaces each selected Repeater, or each one in `ids`, by a symbol set that the symbolism tools can change: a group
 named Symbol Set with one symbol instance per copy of each shape, where Expand puts the copy. These rules are
 VectorCraft's own. Each shape becomes a new symbol of the document with the shape's name, or New Symbol for an unnamed
-shape, with a number after a name that a symbol has already (Tile 2); a shape that is a symbol instance keeps its symbol, and one without bounds, such as an empty group, is left out. The
-shapes themselves are then only in their symbols. A hidden or locked shape gives hidden or locked instances. The boundary,
-which a Repeater does not draw, stays as a hidden object directly behind the set, or behind the outermost object the set
-is in (a group, a blend, another Repeat). In a Template Repeater, which places its shapes by name, the set of a named
+shape, with a number after a name that a symbol has already (Tile 2); a shape that is a symbol instance keeps its symbol, and one without bounds, such as an empty group, is left out. A
+Repeat in a shape, a Repeater included, becomes its copies in the symbol, a blend with a Repeat in it becomes its steps,
+and an envelope with one becomes the art it draws; these are no longer live. The steps and that art are made from the
+shape's own colors, before a sampled color goes on the instance. As after Expand, a Transform effect with
+Random on then varies each copy of the Repeat. The shapes themselves are then only in their symbols. A hidden or locked
+shape gives hidden or locked instances. The boundary, which a Repeater does not draw, stays as a hidden object directly
+behind the set, or behind the outermost object the set is in (a group, a blend, another Repeat). In a Template Repeater, which places its shapes by name, the set of a named
 Repeater is in a group with that name. With Clipped Content on, the Repeater becomes a clip group that holds the
 boundary, unpainted, and the set.
 The effects of a Distorted Repeater stay live on the set, or on that clip group. A color sampled from the boundary becomes
@@ -11233,8 +11236,10 @@ does not color in full (gradients, patterns, images, brushes) or that has a stai
 which stains do not change. In a knockout group, each instance knocks out as one object.
 Undo brings the Repeater back in one step. The command returns `ids`, the sets, which are then selected, and `symbols`,
 the names of the new symbols. A target that is not a Repeater, that is locked or hidden, that contains another target,
-that draws no copies, or that is in a clipping path is refused. So is a call that places more objects than one Expand may
-place: the limit counts the instances and the group around each copy, over all the targets together.
+that draws no copies, or that is in a clipping path is refused. So is one that samples colors and holds another Repeater
+that samples colors in its shapes, because the color of an instance would replace the colors of the inner copies. So is a
+call that places more objects than one Expand may place: the limit counts the instances, the group around each copy and
+the copies of the Repeats in the shapes, over all the targets together.
 With the Selection tool and the edges and bounding box shown, a single editable Repeater selected whole shows spacing and
 shift handles in the `grid` geometry with Fixed Tile Count off. With Shift held, a drag of the spacing handle, between
 the center cell and its neighbor down and across, adds the same distance to `spaceX` and `spaceY`. The distance is twice
