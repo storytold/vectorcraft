@@ -1165,15 +1165,11 @@ impl<'a> Printed<'a> {
                 let offset = print_move(n);
                 // A hidden clipping path still clips, with its type's glyph outlines.
                 let hidden_clip = children.first().filter(|c| *clip && !c.visible && self.hidden != HiddenArtwork::Included);
-                if *clip
-                    && hidden_clip.is_none()
-                    && let Some(c) = children.first()
-                {
-                    self.template_clip_fonts(c);
-                }
                 if moved && (own_paint || offset.is_none()) {
-                    if let Some(c) = hidden_clip {
-                        self.clip_fonts(c);
+                    match (hidden_clip, children.first()) {
+                        (Some(c), _) => self.clip_fonts(c),
+                        (None, Some(c)) if *clip => self.template_clip_fonts(c, false, None),
+                        _ => {}
                     }
                     self.children(children, None);
                     return;
@@ -1187,7 +1183,10 @@ impl<'a> Printed<'a> {
                 if *clip && let Some((mask, rest)) = children.split_first() {
                     match hidden_clip {
                         Some(c) => self.clip_fonts(c),
-                        None => self.node(mask, areas),
+                        None => {
+                            self.template_clip_fonts(mask, false, areas);
+                            self.node(mask, areas);
+                        }
                     }
                     self.children(rest, areas);
                 } else {
@@ -1400,15 +1399,26 @@ impl<'a> Printed<'a> {
     }
 
     /// Adds the fonts of the type on the template layers in the visible clipping path `n`, which the
-    /// walk of the clipping path leaves out: they shape the region as its other members do. A clip
-    /// group in it adds those of its own clipping path.
-    fn template_clip_fonts(&mut self, n: &Node) {
-        if n.is_template() {
-            self.clip_fonts(n);
-        } else if let NodeKind::Group { children, clip: false } | NodeKind::Layer { children, .. } = &n.kind {
-            for c in children.iter().skip(usize::from(n.extras().shaper.is_some())).filter(|c| c.visible) {
-                self.template_clip_fonts(c);
+    /// walk of the clipping path leaves out: it shapes the region as the other members do. Only the
+    /// objects that meet one of `areas` count, as in [`Printed::node`]. `template`: a template layer
+    /// holds `n`. A clip group outside those layers adds the fonts of its own clipping path.
+    fn template_clip_fonts(&mut self, n: &Node, template: bool, areas: Option<&PrintAreas<'_>>) {
+        let template = template || n.is_template();
+        // The effects of a group or layer can move its members.
+        let areas = areas.filter(|_| !vectorcraft_render::effects::has_container_appearance(n));
+        match &n.kind {
+            NodeKind::Group { children, clip: true } => {
+                if let Some(c) = children.first().filter(|_| template) {
+                    self.template_clip_fonts(c, true, areas);
+                }
             }
+            NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
+                for c in children.iter().skip(usize::from(n.extras().shaper.is_some())).filter(|c| c.visible) {
+                    self.template_clip_fonts(c, template, areas);
+                }
+            }
+            _ if template && areas.is_none_or(|a| self.meets(n, a)) => self.clip_fonts(n),
+            _ => {}
         }
     }
 
@@ -2205,6 +2215,34 @@ mod tests {
             let families: Vec<String> = walk.fonts.into_iter().map(|(family, ..)| family).collect();
             let expected: &[&str] = if in_template { &["Region Font"] } else { &["Mask Font", "Region Font"] };
             assert_eq!(families, expected, "on a template layer: {in_template}");
+        }
+    }
+
+    /// Type of a clipping path counts only where the page shows it, on a template layer too.
+    #[test]
+    fn type_of_a_clipping_path_off_the_page_is_not_drawn() {
+        let page = [Rect::new(0.0, 0.0, 100.0, 80.0)];
+        for in_template in [true, false] {
+            for (x, drawn) in [(40.0, true), (400.0, false)] {
+                let mut doc = Document::new(100.0, 80.0);
+                let style = CharStyle { font_family: "Region Font".into(), ..Default::default() };
+                let text = TextObject::point(craft_geom::Point::new(x, 40.0), "x", style);
+                let text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
+                let mut layer = Node::layer(doc.alloc_id(), "Type", vectorcraft_doc::LayerColor::Preset(0));
+                if let NodeKind::Layer { children, template, .. } = &mut layer.kind {
+                    children.push(Arc::new(text));
+                    *template = in_template;
+                }
+                // The square keeps the region on the page.
+                let square = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+                let square = Node::path(doc.alloc_id(), square, Default::default());
+                let clip = Node::group(doc.alloc_id(), vec![Arc::new(square), Arc::new(layer)]);
+                let set = Node::new(doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip)], clip: true });
+
+                let mut walk = Printed::new(&doc);
+                walk.children(&[Arc::new(set)], Some(&PrintAreas::Sheet(&page)));
+                assert_eq!(!walk.fonts.is_empty(), drawn, "on a template layer: {in_template}, type at x {x}");
+            }
         }
     }
 
