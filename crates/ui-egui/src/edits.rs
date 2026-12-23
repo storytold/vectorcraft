@@ -264,6 +264,7 @@ pub(crate) fn settle_other_preview(app: &mut VectorcraftApp, id: Option<&Gesture
         if let Some(open) = app.edit_scopes.remove(&other) {
             app.settled_previews.insert(other);
             app.session.end_undo_scope(open.scope, false);
+            crate::panels::keep_settled_corner_radius(app, other);
         }
     }
 }
@@ -514,6 +515,7 @@ pub(crate) fn end_removed(app: &mut VectorcraftApp, removed: &[GestureId]) {
         app.settled_previews.remove(id);
         if let Some(open) = app.edit_scopes.remove(id) {
             app.session.end_undo_scope(open.scope, false);
+            crate::panels::keep_settled_corner_radius(app, *id);
         }
     }
     crate::panels::gradient::end_removed_location_scrub(app, removed);

@@ -226,6 +226,144 @@ fn properties_panel_single_rectangle_corner_kind_applies_only_when_chosen() {
     check_corner_kind_menu(crate::panels::properties::transform_section, false, "Top Right Corner", [false, true, false, false]);
 }
 
+/// With Corner Tool Uses Last Corner Radius on and the Corner Tool active, a radius or kind set on a
+/// live rectangle, linked or per corner, on a live polygon or in the Corners pop-up becomes the
+/// tool's. An edit canceled with Escape does not.
+#[test]
+fn the_corner_tool_takes_over_the_corner_values_set_in_the_panels() {
+    use craft::ui::contract::Role;
+    use craft_geom::shapes::CornerKind;
+    use egui::{Key, Modifiers};
+    let options = |p: &Panel| p.app().session.tool_options_of("cornerTool");
+    let radius = |p: &Panel| options(p)["radius"].as_f64().unwrap();
+    let pick_kind = |p: &mut Panel, menu: &str| {
+        p.click_role(menu, Role::COMBO_BOX);
+        p.key(Key::ArrowDown, Modifiers::NONE);
+        p.key(Key::Enter, Modifiers::NONE);
+    };
+    let mut app = new_app();
+    app.run("shape.rectangle", json!({"x": 50, "y": 50, "width": 120, "height": 80, "radius": 5})).unwrap();
+    set_pref(&mut app, "singleCornerRadius", true);
+    set_pref(&mut app, "cornerToolUsesLastRadius", true);
+    app.select_tool("cornerTool");
+    let mut p = panel(app);
+    p.type_into("Corner Radius", "12");
+    assert_eq!(radius(&p), 12.0, "the linked field");
+    p.click_role("Corner Radius", Role::SPIN_BUTTON);
+    p.key(Key::A, Modifiers::COMMAND);
+    p.type_text("30");
+    p.key(Key::Escape, Modifiers::NONE);
+    p.frame();
+    assert_eq!(radius(&p), 12.0, "a canceled edit");
+    pick_kind(&mut p, "Corner");
+    assert_eq!(options(&p)["kind"], json!(CornerKind::ALL[1]), "the linked menu");
+
+    set_pref(&mut p.app(), "singleCornerRadius", false);
+    p.frame();
+    p.type_into("Top Left", "7");
+    assert_eq!(radius(&p), 7.0, "one corner's field");
+
+    p.app().run("tool.setOption", json!({"tool": "cornerTool", "key": "kind", "value": CornerKind::ALL[0]})).unwrap();
+    p.app().run("shape.polygon", json!({"cx": 250, "cy": 150, "radius": 60, "sides": 5})).unwrap();
+    p.frame();
+    p.type_into("Corner Radius", "9");
+    pick_kind(&mut p, "Corner");
+    assert_eq!((radius(&p), options(&p)["kind"].clone()), (9.0, json!(CornerKind::ALL[1])), "a polygon's rows");
+
+    let mut app = new_app();
+    app.run("shape.rectangle", json!({"x": 50, "y": 50, "width": 120, "height": 80})).unwrap();
+    set_pref(&mut app, "cornerToolUsesLastRadius", true);
+    app.select_tool("cornerTool");
+    let mut p = Panel::new(app, crate::panels::corners_link);
+    p.click("Corners");
+    p.click("Chamfer");
+    p.type_into("Radius", "11");
+    assert_eq!((radius(&p), options(&p)["kind"].clone()), (11.0, json!(CornerKind::Chamfer)), "the pop-up");
+}
+
+/// A radius typed and not yet entered stays on the corners when another field's step settles it, so
+/// the Corner Tool takes it over then; the typed field's own end later does not bring it back.
+#[test]
+fn the_corner_tool_takes_over_a_radius_another_edit_settles() {
+    use craft::behavior::{EditEvent, GestureId, Mixed};
+    let mut app = new_app();
+    app.run("shape.rectangle", json!({"x": 50, "y": 50, "width": 120, "height": 80})).unwrap();
+    set_pref(&mut app, "cornerToolUsesLastRadius", true);
+    app.select_tool("cornerTool");
+    let radius = |app: &VectorcraftApp| app.session.tool_options_of("cornerTool")["radius"].as_f64().unwrap();
+    let own = radius(&app);
+    let picked = crate::panels::picked_corners(&app).unwrap();
+    let typed = GestureId::new(1);
+    let send = |app: &mut VectorcraftApp, event: EditEvent<Option<f64>>| {
+        crate::panels::apply_corner_radius(app, &event, |app, r| crate::panels::set_picked_corners(app, &picked, json!({"radius": r})));
+    };
+    send(&mut app, EditEvent::begin(typed, Mixed::Same(Some(0.0)), "Radius".into(), None));
+    send(&mut app, EditEvent::update(typed, Some(24.0)));
+    assert_eq!(radius(&app), own, "still typing");
+    crate::edits::settle_other_preview(&mut app, None);
+    assert_eq!(radius(&app), 24.0, "settled");
+    send(&mut app, EditEvent::set(Mixed::Same(Some(24.0)), Some(7.0), "Radius".into(), None));
+    send(&mut app, EditEvent::commit(typed, Mixed::Same(Some(0.0)), Some(24.0)));
+    assert_eq!(radius(&app), 7.0, "the later edit is the last one");
+
+    let typing = |app: &mut VectorcraftApp, id: u64, r: f64| {
+        send(app, EditEvent::begin(GestureId::new(id), Mixed::Same(Some(0.0)), "Radius".into(), None));
+        send(app, EditEvent::update(GestureId::new(id), Some(r)));
+    };
+    typing(&mut app, 2, 13.0);
+    crate::edits::end_removed(&mut app, &[GestureId::new(2)]);
+    assert_eq!(radius(&app), 13.0, "the field went away");
+
+    typing(&mut app, 3, 21.0);
+    app.session.active_mut().unwrap().history_restores += 1;
+    send(&mut app, EditEvent::cancel(GestureId::new(3), CancelReason::HostChanged, None));
+    assert_eq!(radius(&app), 13.0, "an older state came back under the edit");
+}
+
+/// A press on the canvas comes before the commit of the field it takes the focus from: the press
+/// already uses the typed radius, and a cut corner's radius that it loads outlasts the commit.
+#[test]
+fn a_canvas_press_comes_after_the_radius_still_being_typed() {
+    use craft::behavior::{EditEvent, GestureId, Mixed};
+    use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
+    let radius = |app: &VectorcraftApp| app.session.tool_options_of("cornerTool")["radius"].as_f64().unwrap();
+    // The square's top-left corner is cut to 8 first; the typed radius goes to its other corners.
+    for (press, cmd, expected) in [("the cut corner", false, 8.0), ("empty canvas with Cmd held", true, 24.0)] {
+        let mut app = new_app();
+        app.run("shape.rectangle", json!({"x": 50, "y": 50, "width": 120, "height": 80})).unwrap();
+        app.run("object.setLiveShape", json!({"corners": [0], "radius": 8})).unwrap();
+        set_pref(&mut app, "cornerToolUsesLastRadius", true);
+        app.select_tool("cornerTool");
+        let typed = GestureId::new(1);
+        let send = |app: &mut VectorcraftApp, event: EditEvent<Option<f64>>| {
+            crate::panels::apply_corner_radius(app, &event, |app, r| app.run("object.setLiveShape", json!({"corners": [2], "radius": r})).is_ok());
+        };
+        send(&mut app, EditEvent::begin(typed, Mixed::Same(Some(0.0)), "Radius".into(), None));
+        send(&mut app, EditEvent::update(typed, Some(24.0)));
+        let (x, y) = if cmd { (400.0, 400.0) } else { (58.0, 58.0) };
+        let mut down = PointerEvent::new(PointerKind::Down, x, y);
+        down.mods = Mods { cmd, ..Mods::default() };
+        crate::canvas::dispatch(&mut app, &down, Default::default());
+        send(&mut app, EditEvent::commit(typed, Mixed::Same(Some(0.0)), Some(24.0)));
+        assert_eq!(radius(&app), expected, "{press}");
+
+        // An edit that ends canceled after the press gives the tool its radius back.
+        let typed = GestureId::new(2);
+        send(&mut app, EditEvent::begin(typed, Mixed::Same(Some(24.0)), "Radius".into(), None));
+        send(&mut app, EditEvent::update(typed, Some(31.0)));
+        crate::panels::keep_open_corner_radius(&mut app);
+        assert_eq!(radius(&app), if cmd { expected } else { 31.0 }, "a lent tool is active after {press}");
+        send(&mut app, EditEvent::cancel(typed, CancelReason::Blur, None));
+        assert_eq!(radius(&app), expected, "canceled after {press}");
+        let typed = GestureId::new(3);
+        send(&mut app, EditEvent::begin(typed, Mixed::Same(Some(24.0)), "Radius".into(), None));
+        send(&mut app, EditEvent::update(typed, Some(33.0)));
+        send(&mut app, EditEvent::update(typed, None));
+        crate::panels::keep_open_corner_radius(&mut app);
+        assert_eq!(radius(&app), expected, "a field cleared before the press, after {press}");
+    }
+}
+
 /// The four corner labels of an unlinked Corner Radius, in the Transform panel and in the
 /// Properties panel, start at one edge of their column whatever their widths, and the radius
 /// fields after them line up.

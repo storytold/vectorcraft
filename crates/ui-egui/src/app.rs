@@ -313,6 +313,7 @@ impl VectorcraftApp {
             held: Default::default(),
             document_setup_source: None,
             edit_scopes: Default::default(),
+            corner_radius_edit: None,
             edit_previews: Default::default(),
             text_preview: false,
             settled_previews: Default::default(),

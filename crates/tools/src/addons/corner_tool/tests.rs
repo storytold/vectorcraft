@@ -143,6 +143,40 @@ fn a_cut_corners_marker_selects_loads_resizes_and_removes() {
     assert!(t.pointer(&cx, &ev(PointerKind::DoubleClick, 300.0, 300.0)).is_empty(), "a sharp corner has nothing to remove");
 }
 
+/// Only with [`ToolContext::corner_tool_last_radius`] on does a finished drag change what the next
+/// click cuts with. A canceled drag, one back to the anchor and one that removes the corner do not.
+#[test]
+fn a_drag_leaves_its_radius_in_the_tool_when_the_context_asks_for_it() {
+    let (d, _) = doc_with_square();
+    let (cut, _) = doc_with_corner();
+    let (sel, p) = (Selection::default(), paint());
+    let on = ToolContext { corner_tool_last_radius: true, ..cx(&d, &sel, &p) };
+    let drag = |t: &mut CornerTool, cx: &ToolContext, from: (f64, f64), to: (f64, f64)| {
+        t.pointer(cx, &ev(PointerKind::Down, from.0, from.1));
+        t.pointer(cx, &ev(PointerKind::Drag, 260.0, 140.0));
+        t.pointer(cx, &ev(PointerKind::Up, to.0, to.1))
+    };
+    let radius = |t: &CornerTool| t.options()["radius"].as_f64().unwrap();
+    let mut t = CornerTool::default();
+    drag(&mut t, &cx(&d, &sel, &p), (300.0, 100.0), (275.0, 125.0));
+    assert_eq!(radius(&t), RADIUS, "off: the tool keeps its radius");
+    let last = drag(&mut t, &on, (300.0, 100.0), (275.0, 125.0));
+    let left = radius(&t);
+    assert_eq!(left, radius_of(last.first()), "on: the radius the drag ended with");
+    assert_ne!(left, RADIUS);
+    assert_eq!(drag(&mut t, &on, (300.0, 100.0), (300.0, 100.0)), vec![Action::Cancel]);
+    assert_eq!(radius(&t), left, "a drag back to the anchor");
+    t.pointer(&on, &ev(PointerKind::Down, 300.0, 100.0));
+    t.pointer(&on, &ev(PointerKind::Drag, 260.0, 140.0));
+    t.key(&on, ToolKey::Escape, Mods::default());
+    assert_eq!(radius(&t), left, "a canceled drag");
+    // Dragged away: the radius the press loaded stays, not 0.
+    let on = ToolContext { corner_tool_last_radius: true, ..cx(&cut, &sel, &p) };
+    let gone = drag(&mut t, &on, (280.0, 120.0), (310.0, 90.0));
+    assert!(matches!(gone.as_slice(), [Action::Preview(c, _), Action::Commit] if c == REMOVE), "{gone:?}");
+    assert!(radius(&t) > 0.0, "a corner dragged away");
+}
+
 #[test]
 fn an_alt_marquee_cuts_every_corner_inside_and_a_plain_one_selects() {
     let (d, id) = doc_with_corner();

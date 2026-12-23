@@ -5,6 +5,7 @@
 //! a click selects the corner and loads its radius and kind into the tool, a drag resizes it (to 0
 //! it goes), a double-click removes it. A corner can't grow past what fits. Alt-marquee cuts
 //! corners on every anchor inside; a plain marquee selects them, and a click away deselects.
+//! With [`ToolContext::corner_tool_last_radius`] on, a finished drag leaves its radius in the tool.
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -303,6 +304,10 @@ impl Tool for CornerTool {
                         // Back where it started: nothing to keep.
                         if spot.drawn <= 0.0 && radius <= 0.0 {
                             return vec![Action::Cancel];
+                        }
+                        // A corner dragged away leaves no radius to cut the next one with.
+                        if cx.corner_tool_last_radius && radius > 0.0 {
+                            self.radius = radius;
                         }
                     }
                     out.push(Action::Commit);

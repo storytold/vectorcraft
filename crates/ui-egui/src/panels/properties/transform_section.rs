@@ -14,7 +14,6 @@ use craft::ui::pickers::Select;
 use craft::ui::popover::Popover;
 use craft::ui::text::NumberField;
 use egui::Ui;
-use serde_json::json;
 use vectorcraft_doc::{LiveCorners, LiveShape, NodeKind};
 
 use crate::VectorcraftApp;
@@ -149,7 +148,7 @@ pub(super) fn corner_rows(app: &mut VectorcraftApp, ui: &mut Ui) {
         .show(ui, |ui, _| Select::new(tl!("Corner"), Bind::given(kind), &entries).sizing(Sizing::Content).show(ui).events.committed().copied())
         .inner;
     if let Some(Some(kind)) = chosen {
-        panels::set_picked_corners(app, &picked, json!({"kind": kind}));
+        panels::set_picked_kind(app, &picked, kind);
     }
     let lengths = crate::canvas::general_lengths(app);
     let target = panels::corner_target(app, &picked.corners);
