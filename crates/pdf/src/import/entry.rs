@@ -477,6 +477,7 @@ fn read_opened(
     let [_, _, bleed_left, bleed_right] = doc.setup.bleed;
     let spacing = opts.artboard_gap + bleed_left + bleed_right;
     b.shared_pages = picked.len() > 1;
+    b.fits_art = opts.crop == CropTo::Bounding;
     for (i, &number) in picked.iter().enumerate() {
         report_page_start(i, picked.len())?;
         let Some(page) = pages.get(number) else { continue };
@@ -505,7 +506,7 @@ fn read_opened(
         // page keeps them only when it uses such an ink and the interpreter draws as many paths
         // there as the walk counts.
         let tied = scan.inks.iter().any(|n| b.colors.tied(n));
-        let placed = ai && b.shared_pages && !scan.shadings.is_empty();
+        let placed = ai && !scan.shadings.is_empty();
         let counted = (tied || placed) && drawn_paths(page, Context::new(xf, view, &cache, pdf.xref(), settings.clone())) == Some(scan.paints.len());
         scan.shadings_placed = counted;
         if !(tied && counted) {

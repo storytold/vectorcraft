@@ -449,6 +449,9 @@ pub(crate) struct Scan<'p> {
     /// Each marked-content sequence: its tag ([`tag_key`]) and the group (index into
     /// [`Ocgs::list`]) it marks.
     pub tags: Vec<(u64, Option<usize>)>,
+    /// The groups of [`Self::tags`] on hidden layers, in a file read with them off: none of their
+    /// art is drawn.
+    pub undrawn: HashSet<usize>,
     /// Content was incomplete or a scan limit was reached. No document may be returned from
     /// this scan, since its routing no longer describes every object the interpreter draws.
     pub cut: bool,
@@ -1302,6 +1305,9 @@ impl<'p> Walker<'_, 'p> {
         // checked where art is drawn, so a tag that draws nothing does not block the reopen.
         let layer_on = self.ocgs.layer_visible(group);
         self.reopen_route(dict, id, Some(layer_on));
+        if !self.all_on && !layer_on {
+            self.out.undrawn.extend(group);
+        }
         group
     }
 

@@ -952,8 +952,8 @@ fn an_ai_file_keeps_a_clip_larger_than_its_artboard() {
     }
 }
 
-/// The clip a `.ai` page states for itself, to any of its boxes, isn't art: what reaches past it
-/// opens unclipped, and what it splits in the file stays one object.
+/// The clip a `.ai` page states for itself, to any of its boxes, isn't art, also when it is rounded
+/// up: what reaches past it opens unclipped, and what it splits in the file stays one object.
 #[test]
 fn an_ai_pages_clip_to_one_of_its_boxes_makes_no_clip_group() {
     let content = |clip: &str| format!("q {clip} re W n 1 0 0 rg 20 20 150 30 re f Q q {clip} re W n 0 0 1 RG 20 20 150 30 re S Q");
@@ -961,7 +961,7 @@ fn an_ai_pages_clip_to_one_of_its_boxes_makes_no_clip_group() {
         let page = PdfPage { bleed: Some([10.0, 10.0, 90.0, 90.0]), trim: Some([15.0, 15.0, 85.0, 85.0]), ..ai_page(&content(clip)) };
         open_trimmed(&[page], &[], "")
     };
-    for clip in ["0 0 100 100", "10 10 80 80", "15 15 70 70"] {
+    for clip in ["0 0 100 100", "10 10 80 80", "15 15 70 70", "0 0 100.7 100.7"] {
         let d = open(clip);
         assert_eq!(document_clips(&d), [], "{clip}");
         let art = d.layers[0].children().unwrap();
@@ -1039,7 +1039,7 @@ fn a_clip_round_two_artboards_of_an_ai_file_brings_each_object_in_once() {
 #[test]
 fn a_gradient_filled_shape_past_an_ai_files_artboard_keeps_its_size() {
     let resources = "/Pattern << /P0 << /PatternType 2 /Shading << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 100 0] \
-         /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >> >> >>";
+         /Extend [true true] /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >> >> >>";
     // On its own, and in a clip of its own size.
     for content in ["/Pattern cs /P0 scn 20 20 110 30 re f", "q -5 -5 110 110 re W n /Pattern cs /P0 scn -5 -5 110 110 re f Q"] {
         let page = PdfPage { resources: resources.into(), ..ai_page(content) };
@@ -1121,6 +1121,47 @@ fn type_reaching_past_a_larger_clip_of_an_ai_file_is_clipped() {
         }
     });
     assert!(["Up", &long, "Down"].iter().all(|line| kept.contains(line)), "{kept}");
+
+    // Also in a group with other art.
+    let group = stream(
+        "/Type /XObject /Subtype /Form /BBox [-500 -500 500 500] /Group << /S /Transparency >>",
+        &format!("0 0 5 5 re f BT /F1 10 Tf 0 50 Td ({long}) Tj ET"),
+    );
+    let form = first_extra(1);
+    let page = PdfPage {
+        resources: format!("{resources} /ExtGState << /H << /ca 0.5 >> >> /XObject << /X0 {form} 0 R >>"),
+        ..ai_page("q -5 -5 150 110 re W n /H gs /X0 Do Q")
+    };
+    let grouped = document_clips(&open_trimmed(&[page], &[&group], ""));
+    assert_eq!(grouped, [((150.0, 110.0), 1)]);
+}
+
+/// Artboards on the bounds of the art stop where the art in a larger clip does.
+#[test]
+fn an_artboard_on_the_art_of_an_ai_file_is_no_larger_than_what_its_clip_shows() {
+    let artboard = |content: &str| {
+        let options = ImportOptions { crop: CropTo::Bounding, ..Default::default() };
+        let d = import_with_report(&pdf_with_catalog(&[ai_page(content)], &[], "", None), &options).unwrap().document;
+        d.artboards[0].rect
+    };
+    let cut = artboard("q -5 -5 5000 5000 re W n 1 0 0 rg -40 -40 180 180 re f Q");
+    assert_eq!((cut.width().round(), cut.height().round()), (145.0, 145.0));
+    let hidden = artboard("q -5 -5 110 110 re W n 1 0 0 rg 500 20 50 30 re f Q 20 20 30 30 re f");
+    assert!(hidden.width() < 100.0, "art wholly past the clip: {hidden:?}");
+}
+
+/// A group the file draws opens whole on one of several artboards, also the art in it that a larger
+/// clip cuts past the artboard.
+#[test]
+fn a_group_of_an_ai_file_keeps_what_a_larger_clip_cuts_past_its_artboard() {
+    let form =
+        stream("/Type /XObject /Subtype /Form /BBox [-50 -50 150 150] /Group << /S /Transparency >>", "1 0 0 rg 20 20 60 30 re f 110 20 60 30 re f");
+    let resources = format!("/ExtGState << /H << /ca 0.5 >> >> /XObject << /X0 {} 0 R >>", first_extra(2));
+    let page = PdfPage { resources, ..ai_page("/H gs /X0 Do") };
+    let d = open_trimmed(&[page, ai_page("")], &[&form], "");
+    let mut drawn = 0;
+    d.walk(|n| drawn += usize::from(matches!(n.kind, NodeKind::Path { clipping: false, .. })));
+    assert_eq!(drawn, 2);
 }
 
 /// The clip groups made for a larger clip count against the import's objects.
@@ -1158,6 +1199,39 @@ fn a_larger_clip_of_an_ai_file_keeps_art_on_its_layers() {
     assert_eq!((clip_groups(layer("Page 1")), colors(layer("Page 1"))), (vec![], vec![Color::rgb(0.0, 1.0, 0.0)]));
 }
 
+/// The first layer tagged in a larger clip is the first of the clip group round it too, also when
+/// that tag draws nothing: art outside the layers stays with it, not on a hidden layer tagged later.
+#[test]
+fn a_layer_tagged_first_in_a_larger_clip_of_an_ai_file_takes_the_group_round_it() {
+    let (objs, catalog, ids) = groups(1, "/OFF [{B}]");
+    let page = PdfPage {
+        resources: page(ids).resources,
+        ..ai_page(
+            "/OC /MC1 BDC 0 0 1 rg 50 50 30 30 re f EMC \
+             q -20 0 60 100 re W n q -5 -5 110 110 re W n /OC /MC0 BDC EMC 1 0 0 rg 10 10 80 30 re f Q /OC /MC1 BDC EMC Q",
+        )
+    };
+    let d = open_trimmed(&[page], &[&objs[0], &objs[1]], &catalog);
+    let layer = |name: &str| d.layers.iter().find(|l| l.name.as_deref() == Some(name)).unwrap();
+    assert!(!layer("Hidden").visible);
+    assert_eq!((clip_groups(layer("Hidden")), colors(layer("Hidden"))), (vec![], vec![Color::rgb(0.0, 0.0, 1.0)]));
+    assert_eq!(clip_groups(layer("Shapes")), [((60.0, 100.0), 1)]);
+}
+
+/// Art outside the layers in a clip that a hidden layer is tagged in first stays visible, when the
+/// file is read with that layer off: directly in the clip, and in a larger clip inside it.
+#[test]
+fn art_clipped_after_a_layer_left_off_in_an_ai_file_stays_visible() {
+    let (objs, catalog, ids) = groups(1, "/OFF [{B}]");
+    let art = "/OC /MC1 BDC 0 0 1 rg 50 50 30 30 re f EMC 1 0 0 rg 10 10 80 30 re f";
+    for content in [art.to_string(), format!("q -5 -5 110 110 re W n {art} Q")] {
+        let page = PdfPage { resources: page(ids).resources, ..ai_page(&format!("q -20 0 60 100 re W n {content} Q")) };
+        let d = open_trimmed(&[page], &[&objs[0], &objs[1]], &catalog);
+        let shown: Vec<_> = d.layers.iter().filter(|l| l.visible).flat_map(|l| clip_groups(l)).collect();
+        assert_eq!(shown, [((60.0, 100.0), 1)], "{content}");
+    }
+}
+
 /// A gradient drawn with `sh` in a `.ai` fills the clip it is drawn in, past the artboard too, and
 /// the artboard when it has none.
 #[test]
@@ -1179,6 +1253,7 @@ fn an_ai_files_sh_gradient_fills_its_clip_or_the_artboard() {
     let cases = [
         ("-5 -5 110 110 re W n", (110.0, 110.0)),
         ("60 20 80 30 re W n", (80.0, 30.0)),
+        ("6000 20 1000 30 re W n", (1000.0, 30.0)),
         // Past the artboard, and open on the far side.
         ("200 -20000 40000 40000 re W n", (100.0, 100.0)),
         ("", (100.0, 100.0)),
@@ -1188,6 +1263,22 @@ fn an_ai_files_sh_gradient_fills_its_clip_or_the_artboard() {
         assert_eq!(document_clips(&d), [], "{clip}");
         let b = d.art_bounds().unwrap();
         assert_eq!((b.width().round(), b.height().round()), size, "{clip}");
+    }
+
+    // Drawn in a form alone, it fills the form's box, also when it stops at its ends. A box with no
+    // extent of its own leaves it the artboard, also scaled down.
+    let short = resources.replace("/Extend [true true]", "");
+    for (bbox, draw, size) in [("-5 -5 105 105", "/X0 Do", 110.0), ("-32767 -32767 32767 32767", "0.4 0 0 0.4 0 0 cm /X0 Do", 100.0)] {
+        let form = stream(&format!("/Type /XObject /Subtype /Form /BBox [{bbox}]"), "/S0 sh");
+        let page = PdfPage { resources: format!("{short} /XObject << /X0 {} 0 R >>", first_extra(1)), ..ai_page(draw) };
+        let mut sizes = vec![];
+        open_trimmed(&[page], &[&form], "").walk(|n| {
+            if matches!(n.kind, NodeKind::Path { clipping: false, .. }) {
+                let b = n.geometric_bounds().unwrap();
+                sizes.push((b.width().round(), b.height().round()));
+            }
+        });
+        assert_eq!(sizes, [(size, size)], "{bbox}");
     }
 
     // Two artboards inside one clip each draw the gradient again: each takes its own part.

@@ -73,6 +73,7 @@ impl<'p> Builder<'p> {
             view: Rect::ZERO,
             clips: vec![],
             shared_pages: false,
+            fits_art: false,
             glyphs: None,
             type3_run: None,
             text: None,
@@ -286,6 +287,17 @@ impl<'p> Builder<'p> {
         self.marked.last().and_then(|(_, current)| *current)
     }
 
+    /// The open clip or form goes to the layer of `group`, the first optional content group in it
+    /// whose art is drawn: on a layer that is off, the art drawn in it would be hidden.
+    pub(super) fn claim_frame(&mut self, group: Option<usize>) {
+        let group = group.filter(|g| !self.scan.undrawn.contains(g));
+        if self.stack.len() > 1
+            && let Some(f) = self.stack.last_mut()
+        {
+            f.group = f.group.or(group);
+        }
+    }
+
     /// Add `n` to the open frame; `group`: the optional content group it was drawn in, if it
     /// knows one (else the current one).
     fn emit(&mut self, n: Arc<Node>, group: Option<usize>) {
@@ -425,6 +437,8 @@ impl<'p> Builder<'p> {
                 None
             }
             FrameKind::Covering(clip) => {
+                // As if its tags were in the frame round it, which the reopen check follows.
+                self.claim_frame(group);
                 self.pop_covering(&clip.0, clip.1, f.children, f.child_groups);
                 None
             }
@@ -522,6 +536,7 @@ impl<'p> Builder<'p> {
         // The elements of a knockout group knock each other out, so each stays one element.
         let frame = self.stack.iter().rev().find(|f| !matches!(f.kind, FrameKind::Covering(_) | FrameKind::Skip));
         let apart = frame.is_some_and(|f| matches!(f.kind, FrameKind::Group { knockout: true, .. }));
+        let on_page = self.nested == 0 && frame.is_some_and(|f| matches!(f.kind, FrameKind::Root));
         if self.nested > 0 {
             // A soft mask is read by its fills that cover the page, so those stay paths.
             children.iter_mut().for_each(|n| trim_cover(n, path));
@@ -551,15 +566,26 @@ impl<'p> Builder<'p> {
                 run.push(n);
             }
             let mut outline = path.clone();
-            if self.shared_pages && self.nested == 0 {
-                // Another artboard's art ([`Self::shared_pages`]): in the group it would stay.
+            if self.shared_pages && on_page {
+                // Another artboard's art ([`Self::shared_pages`]): in the clip group it would stay.
+                // A group the file draws stays whole.
                 run.retain(|n| self.reach(n).is_none_or(|b| touches(b, self.page)));
-                let Some(reach) = run.iter().filter_map(|n| self.reach(n)).reduce(|a, b| a.union(b)) else { continue };
-                // The artboards are laid out by the clip's box: round several of them, it stops
-                // where its art does.
-                if is_rectangle(path) {
-                    outline = path.bounding_box().intersect(reach).to_path(0.1);
+                if run.is_empty() {
+                    continue;
                 }
+            }
+            // The artboards are laid out by the clip's box, or take it as their own: it stops
+            // where its art does. Type can be laid out wider than the glyphs the file draws.
+            if (self.shared_pages || self.fits_art)
+                && self.nested == 0
+                && is_rectangle(path)
+                && let Some(art) = run.iter().flat_map(|n| [self.reach(n), n.visual_bounds()]).flatten().reduce(|a, b| a.union(b))
+            {
+                // Round art wholly past the clip, an empty box on the clip's edge.
+                let (clip, at) = (path.bounding_box(), |v: f64, low: f64, high: f64| v.max(low).min(high));
+                let (x0, x1) = (at(art.x0, clip.x0, clip.x1), at(art.x1, clip.x0, clip.x1));
+                let (y0, y1) = (at(art.y0, clip.y0, clip.y1), at(art.y1, clip.y0, clip.y1));
+                outline = Rect::new(x0, y0, x1, y1).to_path(0.1);
             }
             // Nested clips make groups the file doesn't draw, so they count as objects too.
             let Some(left) = self.objects_left.checked_sub(1) else {
@@ -579,8 +605,11 @@ impl<'p> Builder<'p> {
     }
 
     /// How far `n` paints. A line of type is measured by the glyphs the file draws, which its own
-    /// bounds only estimate, and by how far its strokes reach round them.
+    /// bounds only estimate, and by how far its strokes reach round them, also in a group.
     fn reach(&self, n: &Node) -> Option<Rect> {
+        if let NodeKind::Group { children, clip: false } = &n.kind {
+            return children.iter().filter_map(|c| self.reach(c)).reduce(|a, b| a.union(b));
+        }
         let shown = n.visual_bounds();
         let Some(ink) = self.lines.get(&n.id).and_then(|l| l.ink.iter().copied().reduce(|a, b| a.union(b))) else { return shown };
         let (dx, dy) = shown.zip(n.geometric_bounds()).map_or((0.0, 0.0), |(v, g)| (g.x0 - v.x0, g.y0 - v.y0));

@@ -121,6 +121,8 @@ pub(super) struct Builder<'p> {
     /// Several pages are read. Each page of a file with several artboards also draws the art of
     /// its neighbors.
     pub(super) shared_pages: bool,
+    /// The artboards take the bounds of their art ([`super::CropTo::Bounding`]), a clip's box included.
+    pub(super) fits_art: bool,
     pub(super) glyphs: Option<GlyphRun>,
     pub(super) type3_run: Option<Type3Run>,
     pub(super) text: Option<TextLine>,

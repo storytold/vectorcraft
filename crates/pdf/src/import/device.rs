@@ -11,6 +11,14 @@ use super::{
     ImageData, Node, NodeKind, PathData, PathDrawMode, Pattern, Shape, SoftMask, clipped, extend_clip, is_rectangle, mesh_shading, tag_key,
 };
 
+/// How far a side of a clip to a page box can be from the box, in points: a file can round the two
+/// differently.
+const BOX_ROUNDING: f64 = 1.0;
+
+/// How far past the artboard a clip's side bounds an `sh`, in points. A form with no extent of its
+/// own has a ±32767 box, which stays far larger than the artboard when the form is scaled down.
+const SHADING_REACH: f64 = 4096.0;
+
 /// Are `a` and `b` one rectangle, each side within `tol`?
 fn same_rect(a: craft_geom::Rect, b: craft_geom::Rect, tol: f64) -> bool {
     [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].iter().all(|d| d.abs() <= tol)
@@ -62,23 +70,32 @@ impl Builder<'_> {
         if self.scan.shadings_placed {
             return self.scan.shadings.binary_search(&i).is_ok();
         }
-        let clip = self.clips.last().map_or(self.view, |(area, _)| *area);
-        !self.scan.shadings.is_empty() && same_rect(area, clip, 0.1)
+        !self.scan.shadings.is_empty() && [self.view, self.clipped_view()].iter().any(|fill| same_rect(area, *fill, 0.1))
+    }
+
+    /// The area the clips open now, the boxes of forms among them, leave of what the interpreter
+    /// draws.
+    fn clipped_view(&self) -> craft_geom::Rect {
+        self.clips.last().map_or(self.view, |(area, _)| *area)
     }
 
     /// `sh` fills the area the clips leave of what the interpreter draws. On a `.ai` page that is
     /// far wider than the artboard ([`Builder::place_page`]): the area `path` of an `sh`, its sides
-    /// that no clip bounds moved to the artboard's. `drawn` is its place in the page's walk. `None`
-    /// for the fill of another path, and when nothing moves.
+    /// that no clip bounds within [`SHADING_REACH`] moved to the artboard's. `drawn` is its place in
+    /// the page's walk. `None` for the fill of another path, and when nothing moves.
     fn shading_area(&self, path: &BezPath, drawn: Option<Walked>) -> Option<BezPath> {
-        let (page, view, b) = (self.page, self.view, path.bounding_box());
+        let (page, b) = (self.page, path.bounding_box());
         if self.page_boxes.is_empty() || page.area() <= 0.0 || !is_rectangle(path) || !self.fills_by_sh(b, drawn) {
             return None;
         }
-        // One axis: the area's sides, the view's and the artboard's. In a clip wholly past the
-        // artboard, an open side is an artboard's size from the side the clip gives.
-        let sides = |at: (f64, f64), view: (f64, f64), page: (f64, f64)| {
-            let open = ((at.0 - view.0).abs() <= 1.0, (at.1 - view.1).abs() <= 1.0);
+        // The interpreter's area doesn't stop at the box of the form that draws the `sh`.
+        let boxed = b.intersect(self.clipped_view());
+        let left = if drawn.is_some() && boxed.area() > 0.0 { boxed } else { b };
+        // One axis: the area's sides and the artboard's. In a clip wholly past the artboard, an
+        // open side is an artboard's size from the side the clip gives.
+        let sides = |at: (f64, f64), page: (f64, f64)| {
+            let wide = at.1 - at.0 > SHADING_REACH;
+            let open = (wide && at.0 < page.0 - SHADING_REACH, wide && at.1 > page.1 + SHADING_REACH);
             let size = page.1 - page.0;
             match open {
                 (false, false) => at,
@@ -87,8 +104,8 @@ impl Builder<'_> {
                 (false, true) => (at.0, if at.0 < page.1 { page.1 } else { at.0 + size }),
             }
         };
-        let (x0, x1) = sides((b.x0, b.x1), (view.x0, view.x1), (page.x0, page.x1));
-        let (y0, y1) = sides((b.y0, b.y1), (view.y0, view.y1), (page.y0, page.y1));
+        let (x0, x1) = sides((left.x0, left.x1), (page.x0, page.x1));
+        let (y0, y1) = sides((left.y0, left.y1), (page.y0, page.y1));
         let mut area = craft_geom::Rect::new(x0, y0, x1, y1);
         // Each artboard inside one clip draws the `sh` again: each takes its own part.
         if self.shared_pages && drawn.is_some() && area.intersect(page).area() > 0.0 {
@@ -278,9 +295,8 @@ impl<'a> Device<'a> for Builder<'_> {
         // artboard opens, only a clip to a box of the page does nothing: another one is kept
         // where it cuts art (#14127).
         let covers = path.elements().len() <= 6 && self.page.area() > 0.0 && craft_geom::hit::polygon_covers_rect(path, self.page, 0.01);
-        let to_box = covers && is_rectangle(path) && self.page_boxes.iter().any(|b| same_rect(*b, path.bounding_box(), 0.01));
-        let around = self.clips.last().map_or(self.view, |(area, _)| *area);
-        self.clips.push((around.intersect(path.bounding_box()), to_box));
+        let to_box = covers && is_rectangle(path) && self.page_boxes.iter().any(|b| same_rect(*b, path.bounding_box(), BOX_ROUNDING));
+        self.clips.push((self.clipped_view().intersect(path.bounding_box()), to_box));
         if to_box {
             return;
         }
@@ -646,12 +662,7 @@ impl<'a> Device<'a> for Builder<'_> {
         if group.is_some() {
             self.flush();
         }
-        if let Some(g) = group
-            && self.stack.len() > 1
-            && let Some(f) = self.stack.last_mut()
-        {
-            f.group.get_or_insert(g);
-        }
+        self.claim_frame(group);
         let current = group.or_else(|| self.current_group());
         self.marked.push((group, current));
     }
