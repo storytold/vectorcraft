@@ -377,17 +377,14 @@ fn the_profile_and_the_size_limit() {
     assert!(err.contains(&MAX_SIDE.to_string()), "{err}");
 }
 
-/// `doc` as a PSD whose layers hold at most `limit` bytes of channel data.
-fn export_within(doc: &Document, o: &RasterExportOptions, limit: u64) -> Result<Vec<u8>, String> {
-    psd::export_within(&mut Renderer::new(), doc, doc.artboards[0].rect, o, limit).map(|(file, _)| file)
-}
-
 /// The limit is given, so the test needs no picture of 4 GB.
 #[test]
 fn layers_past_the_limit_are_an_error_when_they_are_added() {
     let doc = doc();
     let o = opts(PsdOptions { max_editability: true, ..PsdOptions::default() });
-    let within = |o: &RasterExportOptions, limit: u64| export_within(&doc, o, limit);
+    let within = |o: &RasterExportOptions, limit: u64| {
+        psd::export_within(&mut Renderer::new(), &doc, doc.artboards[0].rect, o, limit).map(|(file, _)| file)
+    };
     let records = parse(&export(&doc, &o)).records;
     let held: u64 = records.iter().map(|r| r.data as u64).sum();
     assert!(records.len() > 1, "the document has several layers");
@@ -915,19 +912,25 @@ fn a_background_color_does_not_blend_with_the_art() {
 }
 
 /// The layers a blend mode splits off, and the group over the background, count toward the limit.
+/// Past it no layer is split, and the file is still written when whole layers fit.
 #[test]
-fn layers_split_for_blend_modes_count_toward_the_limit() {
+fn layers_split_for_blend_modes_past_the_limit_stay_whole() {
     let doc = shaded(|b| {
         let n = grey(b, "Shade");
         b.add(multiply(n));
     });
     let o = RasterExportOptions { background: Some([0, 128, 255]), ..opts(PsdOptions::default()) };
-    let file = export(&doc, &o);
-    let records = parse(&file).records;
-    assert_eq!(records.last().map(|r| r.name.as_str()), Some("Artwork"));
-    let held: u64 = records.iter().map(|r| r.data as u64).sum();
-    assert_eq!(export_within(&doc, &o, held), Ok(file), "what fits is written as before");
-    let e = export_within(&doc, &o, held - 1).err().unwrap_or_default();
+    let within = |limit: u64| psd::export_within(&mut Renderer::new(), &doc, doc.artboards[0].rect, &o, limit);
+    let held = |file: &[u8]| -> u64 { parse(file).records.iter().map(|r| r.data as u64).sum() };
+    let split = export(&doc, &o);
+    assert_eq!(rows(&split).last(), Some(&("Artwork".to_string(), *b"norm", Some(1))));
+    assert_eq!(within(held(&split)), Ok((split.clone(), vec![])), "what fits is written as before");
+    let (whole, lost) = within(held(&split) - 1).unwrap();
+    let names: Vec<String> = rows(&whole).into_iter().map(|r| r.0).collect();
+    assert_eq!(names, ["Background", "Layer 1", "Shading"]);
+    assert_eq!(lost.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["Shading"]);
+    // Whole layers that don't fit are an error.
+    let e = within(held(&whole) - 1).err().unwrap_or_default();
     assert!(e.contains("4 GB"), "{e}");
 }
 
@@ -1232,6 +1235,30 @@ fn preserved_type_in_a_layer_with_a_blend_mode_is_a_type_layer() {
     assert_eq!((group.blend, group.divider), (*b"scrn", Some(1)));
     let (file, lost) = export_lost(&build(false), o());
     assert_eq!((parse(&file).records.len(), lost), (2, vec!["Shading".to_string()]));
+}
+
+/// A split layer whose type passes the limit before its first blending object stays whole too.
+#[test]
+fn preserved_type_past_the_limit_below_blending_art_is_drawn_in_its_layer() {
+    let doc = shaded(|b| {
+        for y in [20.0, 35.0, 50.0] {
+            let t = type_node(b, (5.0, y), "Covered type", |_| {});
+            b.add(t);
+        }
+        // Drawn whole, the layer holds the cover instead of the type under it.
+        b.rect(Rect::new(0.0, 0.0, 100.0, 60.0), Color::rgb8(255, 255, 255), |_| {});
+        let n = grey(b, "Shade");
+        b.add(multiply(n));
+    });
+    let o = opts(PsdOptions { preserve_text: true, ..PsdOptions::default() });
+    let within = |limit: u64| psd::export_within(&mut Renderer::new(), &doc, doc.artboards[0].rect, &o, limit).unwrap().0;
+    let held = |records: &[Rec]| -> u64 { records.iter().map(|r| r.data as u64).sum() };
+    let split = parse(&export(&doc, &o)).records;
+    let whole = within(held(&split) - 1);
+    let limit = held(&parse(&whole).records);
+    let last_type = split.iter().rposition(|r| r.type_tool.is_some()).unwrap();
+    assert!(held(&split[..=last_type]) > limit, "the type alone passes the limit");
+    assert_eq!(rows(&within(limit)).into_iter().map(|r| r.0).collect::<Vec<_>>(), ["Layer 1", "Shading"]);
 }
 
 /// Past [`MAX_APART`] blending objects a layer stays whole, so the file can still be written.

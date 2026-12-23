@@ -466,19 +466,22 @@ pub(crate) fn export_within(
             budget: layer_bytes,
             below: vec![],
             apart: 0,
+            most_apart: MAX_APART,
+            split: false,
             symbols,
             placed: RefCell::default(),
             lost: vec![],
         };
-        if let Some(bg) = opts.background {
-            parts.background(bg)?;
+        let mut written = parts.add_all(doc, opts.background);
+        if written.is_err() && parts.split {
+            // Split layers can hold more than whole ones do: written again without splitting any.
+            parts.records.clear();
+            parts.below.clear();
+            parts.lost.clear();
+            (parts.budget, parts.apart, parts.most_apart) = (layer_bytes, 0, 0);
+            written = parts.add_all(doc, opts.background);
         }
-        for l in &doc.layers {
-            parts.add(l)?;
-        }
-        if opts.background.is_some() {
-            parts.keep_background_apart()?;
-        }
+        written?;
         (records, lost) = (parts.records, parts.lost);
     }
     // Without layers an alpha plane would be read as an extra channel: the colours, on white, stay.
@@ -659,6 +662,10 @@ struct Parts<'a> {
     /// How many objects are written apart from the art around them because they, or objects in them,
     /// blend with the art below.
     apart: usize,
+    /// How many there may be ([`MAX_APART`], or none when the split layers pass the `budget`).
+    most_apart: usize,
+    /// A layer or group with blending objects is written in parts that `most_apart` can keep together.
+    split: bool,
     /// The symbols whose instances blend with the art below ([`blending_symbols`]).
     symbols: HashSet<String>,
     /// The type laid out for its inline graphics.
@@ -703,6 +710,20 @@ impl Parts<'_> {
             self.below.push(Rect::new(left, top, right, bottom));
         }
         self.records.push(record);
+        Ok(())
+    }
+
+    /// Every layer of `doc`, over the `background` colour when there is one.
+    fn add_all(&mut self, doc: &Document, background: Option<[u8; 3]>) -> Result<(), String> {
+        if let Some(bg) = background {
+            self.background(bg)?;
+        }
+        for l in &doc.layers {
+            self.add(l)?;
+        }
+        if background.is_some() {
+            self.keep_background_apart()?;
+        }
         Ok(())
     }
 
@@ -767,10 +788,11 @@ impl Parts<'_> {
         let blending = members(n, self.blending(), &|_| false).count;
         // On a page that is a knockout group, art blends only with what its layer holds: that layer
         // stays whole.
-        let fits = self.apart + blending <= MAX_APART && (blending == 0 || !self.base.page_knockout);
+        let fits = self.apart + blending <= self.most_apart && (blending == 0 || !self.base.page_knockout);
         // A layer with a blend mode of its own blends as a whole either way, so its type stays type.
         let typed = self.o.preserve_text && holds_type(n, self.blending(), hidden_layers);
         let split = per_object || fits && (typed || inner.over && !inner.lost);
+        self.split |= split && !per_object && blending > 0;
         // A group in normal blending that isn't isolated lets its layers blend with what is below it.
         let pass = n.blend == BlendMode::Normal && !n.isolate;
         if inner.over && !(split && pass) {
