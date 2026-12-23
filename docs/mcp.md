@@ -16983,9 +16983,6 @@ only visible raster effect still on that object, and makes an image of at most 6
 32,768 pixels per side. For a group or layer, a Transform that makes copies can move earlier raster effects onto
 those copies. For example, a Drop Shadow before the copying Transform becomes part of each copy's appearance,
 so a Rasterize after the Transform can be the group's only remaining raster effect and use its own options.
-When only Transform effects follow a path's or compound path's own Rasterize and they make copies without
-Random, Expand Appearance makes a group with the image in each copy's place, copies of copies included. The
-original and its copies take up to 1,001 places in all. Past that, Rasterize makes one image of all the copies.
 With transparent Bitmap, this path applies the cutoff to the pixels going into the image and applies the target
 object's own opacity to the finished image. A fully covered pixel from a black rectangle with the effect and
 40% object opacity becomes opaque black in the image and is drawn at 40% opacity. If the effect is on a group
@@ -16994,6 +16991,12 @@ where the rectangle is the only art. When Rasterize is on a fill or stroke, anot
 on the same object, or its own grid exceeds the size limits, Expand Appearance renders the appearance and
 finishes the resulting image with Document Raster Effects Settings. A coarser grid can retain partial alpha in
 dark pixels before the document's color model and background are applied.
+When only Transform effects follow a path's or compound path's own Rasterize and they make copies without
+Random, each copy carries the image, copies of copies included, for up to 1,001 places in all with the original.
+Past that, or where the path is drawn through other art (for example, with a 3D effect or Vector Halftone),
+Rasterize makes one image of all the copies. Where each copy carries the image, Expand Appearance makes a group
+with the image in each place if Rasterize is the object's only visible raster effect and the image is within the
+size limits above.
 On a path with Drop Shadow, a copying Transform, and then Rasterize, PDF and SVG export bake the geometry before
 making the raster image. If baking moves the shadow onto each copy, Rasterize can use its own options when it is
 the only visible raster effect left on the parent and its grid fits within 64 million pixels and 32,768 pixels
