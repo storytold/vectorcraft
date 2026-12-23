@@ -867,6 +867,12 @@ fn docx_hidden_and_deleted_paragraph_marks_and_line_ends_in_the_xml_keep_lists_i
     let body = format!("<w:p><w:pPr>{deleted}</w:pPr>{}</w:p><w:tbl><w:tr>{row}</w:tr></w:tbl><w:p>{}</w:p>", word_run("Intro"), word_run("end"));
     let (t, _) = placed_lists(&body, "", "");
     assert_eq!(t.plain_text(), "Intro\na\t\tc\nend", "a deleted mark doesn't join a paragraph to a table or a cell to another");
+
+    // A numbered cell without text has its number whether or not its paragraph's mark is hidden.
+    let rows: String =
+        ["", deleted, hidden, ""].iter().map(|rest| format!("<w:tr><w:tc>{}</w:tc>{}</w:tr>", list_para(1, 0, rest, ""), cell("", "x"))).collect();
+    let (t, _) = placed_lists(&format!("<w:tbl>{rows}</w:tbl>"), "", &list_definition(1, &lvl(0, "decimal", "%1.", "")));
+    assert_eq!(t.plain_text(), "1.\tx\n2.\tx\n3.\tx\n4.\tx");
 }
 
 #[test]
@@ -915,6 +921,23 @@ fn docx_text_after_a_wide_right_aligned_marker_starts_at_the_left_indent() {
     for word in ["listed", "below", "typed", "under"] {
         let x = word_starts(&t, word);
         assert!((x - 108.0).abs() < 1e-6, "{word} starts at {x}");
+    }
+}
+
+#[test]
+fn docx_right_aligned_marker_without_a_hanging_indent_ends_where_the_first_line_starts() {
+    let level = |index: usize, text: &str, first: i32| {
+        let rest = format!(r#"<w:lvlJc w:val="right"/><w:pPr><w:ind w:left="720" w:firstLine="{first}"/></w:pPr>"#);
+        lvl(index, "decimal", text, &rest)
+    };
+    // A list and a marker placed as text, at the left indent of 36 pt and half an inch after it.
+    let levels = [level(0, "%1.", 0), level(1, "%2)", 0), level(2, "%3.", 720), level(3, "%4)", 720)].concat();
+    let body: String = ["one", "two", "three", "four"].iter().enumerate().map(|(i, word)| list_para(1, i, "", &word_run(word))).collect();
+    let (t, _) = placed_lists(&body, "", &list_definition(1, &levels));
+    assert_eq!(t.plain_text(), "one\n1)\ttwo\nthree\n1)\tfour");
+    for (word, stop) in [("one", 72.0), ("two", 72.0), ("three", 108.0), ("four", 108.0)] {
+        let x = word_starts(&t, word);
+        assert!((x - stop).abs() < 1e-6, "{word} starts at {x}");
     }
 }
 

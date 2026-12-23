@@ -286,16 +286,18 @@ impl Story {
 /// subscripts and small caps in the proportions of `setup` (Document Setup).
 pub(super) fn area_text(mut story: Story, frame: Rect, setup: &vectorcraft_doc::DocSetup) -> vectorcraft_doc::TextObject {
     let mut t = vectorcraft_doc::TextObject::point(Point::ORIGIN, "", vectorcraft_doc::CharStyle::default());
-    // Each right-aligned marker ends where the first line starts in the file, with at least a
-    // quarter of an em before the text and [`LIST_HANGING_INDENT`] in all, so that its tab always
-    // goes to the start indent.
+    // Each right-aligned marker ends where the first line starts in the file. Before the start
+    // indent it has at least a quarter of an em before the text and [`LIST_HANGING_INDENT`] in all,
+    // so that its tab always goes to that indent; at the start indent or after it, the marker ends
+    // a hair further on, so that rounding never sets its tab to a stop where the marker ends.
     let (indexes, mut markers): (Vec<usize>, Vec<_>) = story.right_markers.into_iter().unzip();
     in_setup(&mut markers, setup);
     let widths = marker_widths(&markers, setup.system_layout, MAX_MEASURED);
     for ((i, marker), width) in indexes.into_iter().zip(&markers).zip(widths) {
         if let Some(para) = story.paras.get_mut(i) {
-            let gap = (-para.first_line_indent).max(marker.style.size / 4.0);
-            para.first_line_indent = -(width + gap).max(LIST_HANGING_INDENT);
+            let first = para.first_line_indent;
+            para.first_line_indent =
+                if first < 0.0 { -(width + (-first).max(marker.style.size / 4.0)).max(LIST_HANGING_INDENT) } else { first - width + 0.001 };
         }
     }
     if !story.runs.is_empty() {
@@ -384,7 +386,7 @@ mod tests {
         let first_line_indent = |small_caps_size: f64| {
             let small_caps = vectorcraft_doc::CharStyle { small_caps: Some(70.0), ..vectorcraft_doc::CharStyle::default() };
             let mut story = Story::plain("text".into());
-            story.paras = vec![vectorcraft_doc::ParaStyle::default()];
+            story.paras = vec![vectorcraft_doc::ParaStyle { first_line_indent: -9.0, ..vectorcraft_doc::ParaStyle::default() }];
             story.right_markers = vec![(0, marker("lxxxviii.", small_caps))];
             let setup = vectorcraft_doc::DocSetup { small_caps_size, ..vectorcraft_doc::DocSetup::default() };
             area_text(story, Rect::new(0.0, 0.0, 200.0, 200.0), &setup).paragraph_styles()[0].first_line_indent

@@ -650,10 +650,14 @@ impl Reader {
                 self.flush();
                 self.tables += 1;
                 self.block(cell, depth + 1);
-                self.tables -= 1;
                 // The cell's last paragraph goes on in the next cell, after a tab, whether or not
                 // its mark is hidden.
                 let joined = self.joined.take();
+                if joined.is_some() {
+                    self.flush();
+                    self.marker(true);
+                }
+                self.tables -= 1;
                 let end = self.pending.take().or(joined);
                 if self.cell_tab
                     && let Some((_, mark)) = end
@@ -1055,7 +1059,7 @@ impl Reader {
                 // The layout adds the indent of the paragraph's list level to its left indent.
                 let left = left - p.list.map_or(0.0, |l| 20.0 * l.level_indent());
                 // No tab stop is before the frame's edge, where a negative start indent is.
-                let marker_stop = (p.marker_tab && (p.first < 0.0 || p.right_marker)).then(|| TabStop {
+                let marker_stop = (p.marker_tab && p.first < 0.0).then(|| TabStop {
                     position: points(left.max(0.0)),
                     align: TabAlign::Left,
                     leader: String::new(),
