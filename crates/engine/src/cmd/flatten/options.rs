@@ -69,6 +69,10 @@ pub struct FlattenOptions {
     /// process). Not a preset option.
     #[serde(skip)]
     pub converted_spots: BTreeSet<String>,
+    /// The clip groups that hold the art of clipping layers for this flattening. What flattens with
+    /// one stays in its layer, as with a clipping layer. Not a preset option.
+    #[serde(skip)]
+    pub clip_layer_groups: Vec<NodeId>,
 }
 
 impl Default for FlattenOptions {
@@ -120,6 +124,7 @@ impl FlattenOptions {
             overprinting_colorize: HashMap::new(),
             converts_process: false,
             converted_spots: BTreeSet::new(),
+            clip_layer_groups: vec![],
         }
     }
 
@@ -334,11 +339,15 @@ pub(super) fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Plan and apply the flattening using the current trimming setting.
-fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targets, o: FlattenOptions) -> Result<Value> {
+fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targets, mut o: FlattenOptions) -> Result<Value> {
     let mut src = s.doc()?.doc.clone();
     let clip_layers = see_through_clip_layers(&src, &clip_layers, &o)?;
-    let roots =
-        if clip_layers.is_empty() { named.clone() } else { group_clip_layers(std::sync::Arc::make_mut(&mut src), named.clone(), &clip_layers).0 };
+    let mut roots = named.clone();
+    if !clip_layers.is_empty() {
+        let groups;
+        (roots, groups) = group_clip_layers(std::sync::Arc::make_mut(&mut src), roots, &clip_layers);
+        o.clip_layer_groups = groups.into_iter().map(|(group, _)| group).collect();
+    }
     if roots.is_empty() {
         return Err(EngineError::Other("Flatten Transparency: select objects to flatten".into()));
     }

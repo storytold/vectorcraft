@@ -345,7 +345,8 @@ fn report_targets(doc: &Document, targets: Targets, o: &FlattenOptions) -> Resul
     }
     let mut prepared = doc.clone();
     let (roots, clip_groups) = group_clip_layers(&mut prepared, targets.roots, &layers);
-    let mut r = report(&prepared, &roots, o)?;
+    let o = FlattenOptions { clip_layer_groups: clip_groups.iter().map(|(group, _)| *group).collect(), ..o.clone() };
+    let mut r = report(&prepared, &roots, &o)?;
     r.prepared.get_or_insert(prepared);
     r.clip_groups = clip_groups;
     Ok(r)

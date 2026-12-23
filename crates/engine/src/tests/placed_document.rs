@@ -5763,6 +5763,49 @@ fn previewing_the_document_counts_a_clipping_layer_with_sublayers() {
     }
 }
 
+/// Art in a layer below a clipping layer that does not print, or that has opacity, stays in its own
+/// layer when both flatten with the paint of the clipping path.
+#[test]
+fn flattening_a_clipping_layer_leaves_the_art_below_in_its_layer() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    for prints in [true, false] {
+        let mut s = session();
+        let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let red = Paint::solid(Color::rgb8(RED[0], RED[1], RED[2]));
+        let mut clip = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(100.0, 100.0, 300.0, 200.0)), Appearance::basic(Paint::None, red, 20.0));
+        clip.appearance.stroke_mut().unwrap().opacity = 0.5;
+        clip.set_clipping_path(true);
+        let page = Rect::new(0.0, 0.0, 400.0, 300.0);
+        let art = Node::path(d.alloc_id(), shapes::rectangle(page), look(RED));
+        let below = Node::path(d.alloc_id(), shapes::rectangle(page), look(BLUE));
+        let mut upper = Node::layer(d.alloc_id(), "Upper", vectorcraft_doc::LayerColor::Preset(1));
+        *upper.children_mut().unwrap() = vec![Arc::new(clip), Arc::new(art)];
+        upper.set_clips(true);
+        let NodeKind::Layer { printable, .. } = &mut upper.kind else { panic!("layer fixture") };
+        *printable = prints;
+        if prints {
+            upper.opacity = 0.5;
+        }
+        let (below_id, upper_id) = (below.id, upper.id);
+        let l = Arc::make_mut(&mut d.layers[0]);
+        let lower = l.id;
+        *l.children_mut().unwrap() = vec![Arc::new(below)];
+        d.layers.push(Arc::new(upper));
+        let before = picture(&s);
+
+        s.execute("object.flattenTransparency", &json!({"ids": [lower.0, upper_id.0]})).unwrap();
+        let d = &s.doc().unwrap().doc;
+        assert!(!d.node(upper_id).unwrap().clips(), "prints {prints}: the clipping layer was flattened");
+        assert_eq!(d.parent_of(below_id), Some(lower), "prints {prints}: the art below keeps its layer");
+        if prints {
+            let after = picture(&s);
+            for (x, y) in [(200, 95), (200, 150), (20, 20)] {
+                assert!(near(picture_at(&before, x, y), picture_at(&after, x, y)), "at {x}, {y}");
+            }
+        }
+    }
+}
+
 /// Hidden sublayers, template and non-printing ones too, do not keep a clipping layer from being
 /// flattened with the paint of its clipping path. They stay hidden, clipped and whole, with their
 /// own settings.

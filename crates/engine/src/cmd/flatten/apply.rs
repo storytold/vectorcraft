@@ -306,7 +306,7 @@ fn plan_keeping(
         };
         // A group that stays inside the clip groups and clipping layers of its topmost object
         // replaces only the objects inside them, over the others, which are flattened on their own.
-        let (g, under) = match inside_and_under(src, roots, &g) {
+        let (g, under) = match inside_and_under(src, roots, &g).or_else(|| in_layer_and_under(src, roots, &g, &o.clip_layer_groups)) {
             Some((inside, under)) => {
                 queue.push((under.clone(), keep_layer_alpha));
                 (inside, under)
@@ -966,6 +966,20 @@ fn inside_and_under(src: &Document, roots: &[NodeId], g: &[usize]) -> Option<(Ve
     }
     let (inside, under): (Vec<usize>, Vec<usize>) = g.iter().partition(|&&i| inside(roots[i]));
     (!under.is_empty()).then_some((inside, under))
+}
+
+/// For group `g` (indices of `roots` of `src`, in paint order) whose topmost object is one of
+/// `groups`, the clip groups that hold the art of clipping layers: the objects from the topmost one
+/// down that can be drawn in its layer, and those under them. The latter start at the first object
+/// in a layer that prints, shows or is a template where that layer differs, or outside a layer or
+/// group around the topmost object with opacity, a blend mode or isolation. `None` when there is no
+/// such object.
+fn in_layer_and_under(src: &Document, roots: &[NodeId], g: &[usize], groups: &[NodeId]) -> Option<(Vec<usize>, Vec<usize>)> {
+    let top = g.last().map(|&i| roots[i]).filter(|top| groups.contains(top))?;
+    let state = layer_state(src, top);
+    let apart = |id: NodeId| layer_state(src, id) != state || own_layers(src, top, Some(id)).iter().any(|a| !draws_as_is(a));
+    let (under, inside) = g.split_at(g.iter().rposition(|&i| apart(roots[i]))? + 1);
+    Some((inside.to_vec(), under.to_vec()))
 }
 
 /// The regions and the image area replacing one group of overlapping objects (`plain`: the art as
