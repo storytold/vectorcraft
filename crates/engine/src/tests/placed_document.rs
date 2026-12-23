@@ -5561,12 +5561,15 @@ fn see_through_brushes_enveloped_in_a_pattern_tile_are_flattened() {
 }
 
 /// See-through brush art counts in the copies of a Repeat, but not on the boundary of a Repeater or
-/// in its pattern fill, which are not painted.
+/// in its pattern fill, which are not painted. The opacity of a boundary that does not clip the
+/// copies does not count either.
 #[test]
 fn placed_detection_counts_the_brushes_that_a_repeat_paints() {
     let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
     let dir = Folder::new("flatten-repeated-brush");
-    for (repeater, pale_copies, pale_boundary) in [(false, true, false), (false, false, false), (true, true, false), (true, false, true)] {
+    let cases =
+        [(false, true, false, false), (false, false, false, false), (true, true, false, true), (true, false, true, true), (true, false, true, false)];
+    for (repeater, pale_copies, pale_boundary, clipped) in cases {
         let src = dir.file(&format!("stroke-{repeater}-{pale_copies}.vectorcraft"));
         pale_brush_source(&src, if pale_copies { 0.5 } else { 1.0 }, false);
         let mut s = session();
@@ -5581,7 +5584,13 @@ fn placed_detection_counts_the_brushes_that_a_repeat_paints() {
             d.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(tile)]));
             let fill = vectorcraft_doc::FillLayer::new(Paint::Pattern { pattern: "Tile".into(), xf: Default::default() });
             boundary.appearance.items.push(vectorcraft_doc::AppearanceItem::Fill(fill));
-            vectorcraft_doc::RepeatSpec::repeater(vec![copied], Arc::new(boundary))
+            if !clipped {
+                boundary.opacity = 0.5;
+            }
+            let mut spec = vectorcraft_doc::RepeatSpec::repeater(vec![copied], Arc::new(boundary));
+            let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("repeater fixture") };
+            grid.clipped = clipped;
+            spec
         } else {
             vectorcraft_doc::RepeatSpec::grid(vec![copied], 2.0, 2.0)
         };
@@ -5589,7 +5598,7 @@ fn placed_detection_counts_the_brushes_that_a_repeat_paints() {
         let repeat = Node::new(d.alloc_id(), NodeKind::Repeat(spec));
         d.insert(Some(d.layers[0].id), 0, repeat).unwrap();
         let shows = cmd::flatten::placed_art_shows_transparency(d, &Default::default());
-        assert_eq!(shows, pale_copies, "repeater {repeater}, see-through boundary {pale_boundary}");
+        assert_eq!(shows, pale_copies, "repeater {repeater}, see-through boundary {pale_boundary}, clipped {clipped}");
     }
 }
 
@@ -6493,6 +6502,41 @@ fn previewing_the_document_counts_a_clipping_layer_with_sublayers() {
         assert_eq!(named["counts"]["transparentObjects"], u64::from(!is_template), "template {is_template}: {named}");
         s.execute("object.flattenTransparency", &json!({"ids": [layer.0]})).unwrap();
         assert_eq!(s.doc().unwrap().doc.node(layer).unwrap().clips(), is_template, "template {is_template}");
+    }
+}
+
+/// A visible sublayer with opacity in a clipping layer becomes part of the flat art, which looks as
+/// before under the see-through stroke of the clipping path and next to it.
+#[test]
+fn flattening_a_clipping_layer_flattens_the_opacity_of_its_sublayers() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = session();
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let black = Paint::solid(Color::BLACK);
+    let mut clip = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(100.0, 100.0, 300.0, 200.0)), Appearance::basic(Paint::None, black, 20.0));
+    clip.appearance.stroke_mut().unwrap().opacity = 0.5;
+    clip.set_clipping_path(true);
+    let page = shapes::rectangle(Rect::new(0.0, 0.0, 400.0, 300.0));
+    let art = Node::path(d.alloc_id(), page.clone(), look(RED));
+    let over = Node::path(d.alloc_id(), page, look(BLUE));
+    let mut pale = Node::layer(d.alloc_id(), "Pale", vectorcraft_doc::LayerColor::Preset(1));
+    *pale.children_mut().unwrap() = vec![Arc::new(over)];
+    pale.opacity = 0.5;
+    let pale_id = pale.id;
+    let l = Arc::make_mut(&mut d.layers[0]);
+    let layer = l.id;
+    *l.children_mut().unwrap() = vec![Arc::new(clip), Arc::new(art), Arc::new(pale)];
+    l.set_clips(true);
+    let before = picture(&s);
+
+    s.execute("object.flattenTransparency", &json!({"ids": [layer.0]})).unwrap();
+    let d = &s.doc().unwrap().doc;
+    assert!(d.node(pale_id).is_none(), "the sublayer became flat art");
+    assert!(!d.layers.iter().any(|l| l.shows_transparency()), "no transparency is left");
+    let after = picture(&s);
+    for (x, y) in [(20, 20), (200, 95), (200, 105), (200, 150)] {
+        let (was, is) = (picture_at(&before, x, y), picture_at(&after, x, y));
+        assert!(near(was, is), "{was:?} became {is:?} at {x}, {y}");
     }
 }
 

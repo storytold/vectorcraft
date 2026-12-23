@@ -3089,7 +3089,7 @@ fn normalize_layer_transparency(d: &mut Document, o: &FlattenOptions) -> bool {
     changed
 }
 
-fn clear_transparency(n: &mut Node) {
+pub(super) fn clear_transparency(n: &mut Node) {
     n.opacity = 1.0;
     n.blend = BlendMode::Normal;
     n.isolate = false;

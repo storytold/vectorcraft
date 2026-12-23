@@ -11145,7 +11145,8 @@ layer as its own layers draw it (over nothing with `preserveAlpha`), and the art
 A layer among the targets stands for the objects in it and in its sublayers. The clipping path of a clipping layer stays
 as it is, except when it paints a fill, stroke or type frame with transparency and it and all visible art in the
 layer are targets (the layer's id, or all of its objects). The layer then flattens as a clip group does and stops being
-a clipping layer. Art below it stays out of the layer, and is flattened on its own, when it is in a layer that prints,
+a clipping layer. Its visible sublayers become part of the flat art, with their opacity, blend modes and opacity
+masks. Art below it stays out of the layer, and is flattened on its own, when it is in a layer that prints,
 shows or is a template where this one differs, or when one of the two layers or a layer around one of them has
 opacity, a blend mode, isolation, an opacity mask or effects. When art of another layer on top is flattened with them,
 the art below stays out only when its layer prints, shows or is a template where that one differs. The art of the

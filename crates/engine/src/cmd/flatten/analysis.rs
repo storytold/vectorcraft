@@ -1,6 +1,6 @@
 use vectorcraft_doc::placed_document::PlacedSwatchLinks;
 
-use super::apply::expand_transparent_tile_images;
+use super::apply::{clear_transparency, expand_transparent_tile_images};
 use super::options::FlattenOptions;
 use super::{
     Affine, Arc, BTreeSet, Color, Document, Effect, EngineError, ImageBlob, Knockout, Node, NodeId, NodeKind, PlacedDocument, Rect, effects,
@@ -719,6 +719,8 @@ impl Scratch {
         let preserve_strokes = previous || (self.preparing && !self.inspecting && vectorcraft_doc::live::is_drawn_live(&m));
         // A Repeater does not paint its boundary, its last source node.
         let boundary = matches!(&m.kind, NodeKind::Repeat(r) if r.boundary().is_some());
+        // Its opacity, mask and effects draw nothing either, unless it clips or distorts the copies.
+        let undrawn_boundary = matches!(&m.kind, NodeKind::Repeat(r) if !r.expands_to_one_group());
         let clips = m.clips();
         let clipping = self.clipping;
         if !matches!(m.kind, NodeKind::Compound { .. })
@@ -736,7 +738,11 @@ impl Scratch {
                     }
                     if self.inspecting && boundary && i + 1 == ch.len() {
                         let mut unpainted = (**c).clone();
-                        unpainted.appearance.items.clear();
+                        if undrawn_boundary {
+                            clear_transparency(&mut unpainted);
+                        } else {
+                            unpainted.appearance.items.clear();
+                        }
                         return Arc::new(unpainted);
                     }
                     if !parent_knockout {
