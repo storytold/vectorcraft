@@ -1521,14 +1521,17 @@ fn each_copy_carries_the_shadow_when_the_groups_own_fill_or_stroke_has_a_geometr
 /// copies too.
 #[test]
 fn a_groups_own_fill_takes_its_geometry_effects_in_each_copy_that_carries_a_shadow() {
-    let ellipse = || fx("convertToShape.ellipse", json!({"extraW": 0, "extraH": 0}));
+    let ellipse = || fx("convertToShape.ellipse", json!({"extraW": 20, "extraH": 20}));
+    let turned = 25.0 * (std::f64::consts::SQRT_2 - 1.0);
     let offset = || fx("path.offsetPath", json!({"offset": 10}));
     let double = |strokes: bool| transform(json!({"scaleH": 200, "scaleV": 200, "moveH": 100, "copies": 1, "strokes": strokes}));
     let by = |key: &str, copies: usize| transform(json!({key: 100, "copies": copies}));
     let square_at = |x: f64, y: f64, more: f64| Rect::new(x - more, y - more, x + 50.0 + more, y + 50.0 + more);
     let cases = [
-        ("ellipse", ellipse(), vec![by("moveH", 1)], vec![square_at(100.0, 0.0, 0.0), square_at(0.0, 0.0, 0.0)]),
-        ("turn", transform(json!({"rotate": 90})), vec![by("moveH", 1)], vec![square_at(100.0, 0.0, 0.0), square_at(0.0, 0.0, 0.0)]),
+        // 20 pt wider and taller than the copy.
+        ("ellipse", ellipse(), vec![by("moveH", 1)], vec![square_at(100.0, 0.0, 10.0), square_at(0.0, 0.0, 10.0)]),
+        // Each square stands on a corner, about its own center.
+        ("turn", transform(json!({"rotate": 45})), vec![by("moveH", 1)], vec![square_at(100.0, 0.0, turned), square_at(0.0, 0.0, turned)]),
         // The copy is 75..175 across and -25..75 down.
         ("offset", offset(), vec![double(false)], vec![Rect::new(65.0, -35.0, 185.0, 85.0), square_at(0.0, 0.0, 10.0)]),
         ("scaled offset", offset(), vec![double(true)], vec![Rect::new(55.0, -45.0, 195.0, 95.0), square_at(0.0, 0.0, 10.0)]),
