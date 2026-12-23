@@ -104,34 +104,44 @@ impl Sheets {
 /// Points of the document to a unit of the canvas for the lengths of its text styles. On a large
 /// canvas a style is at the document's size, unlike its art. A document read beside the PDF part of
 /// a large canvas file has type in the canvas's units, drawn larger by its matrix, and the named
-/// styles that type is in are in those units too.
+/// styles that type is in are in those units too. Such type has the canvas's scale in its matrix and
+/// type made at the document's size has none, so type scaled by neither (scaled by its matrix since)
+/// doesn't say which of the two its styles are.
 pub(super) struct StyleScales {
     canvas: f64,
+    /// The name of the Normal style of these styles.
+    normal: &'static str,
     /// The scale of each style that type of the document is in.
     linked: HashMap<String, f64>,
 }
 
 impl StyleScales {
     /// The scales of the character styles of `doc`, or else its paragraph styles, on a canvas of
-    /// `canvas` points of the document a unit; its art is in units of the canvas already.
+    /// `canvas` points of the document a unit; its art is in units of the canvas already. A style
+    /// only type at another scale is in is in the canvas's units where other type of the document is,
+    /// which only a document read in them has, and else at the document's size.
     pub(super) fn of(doc: &Document, canvas: f64, character: bool) -> Self {
-        let mut texts = vec![];
+        let (mut texts, mut unsure) = (vec![], vec![]);
         if canvas != 1.0 {
             doc.walk(|n| {
                 if let NodeKind::Text(t) = &n.kind {
                     let scale = story_scale(t);
-                    let own = scale.ln().abs() < (scale / canvas).ln().abs();
-                    texts.push((if own { 1.0 } else { canvas }, &**t));
+                    match [1.0, canvas].into_iter().find(|s| (scale / s - 1.0).abs() < 1e-6) {
+                        Some(s) => texts.push((s, &**t)),
+                        None => unsure.push(&**t),
+                    }
                 }
             });
         }
-        Self { canvas, linked: linked_own_scales(texts, character) }
+        let opened = if texts.iter().any(|(s, _)| *s == 1.0) { 1.0 } else { canvas };
+        let mut linked = linked_own_scales(unsure.into_iter().map(|t| (opened, t)), character);
+        linked.extend(linked_own_scales(texts, character));
+        Self { canvas, normal: if character { NORMAL_CHAR_STYLE } else { NORMAL_PARA_STYLE }, linked }
     }
 
     /// The scale of the style named `name`.
     pub(super) fn scale(&self, name: &str) -> f64 {
-        let named = name != NORMAL_CHAR_STYLE && name != NORMAL_PARA_STYLE;
-        self.linked.get(name).copied().filter(|_| named).unwrap_or(self.canvas)
+        self.linked.get(name).copied().filter(|_| name != self.normal).unwrap_or(self.canvas)
     }
 }
 

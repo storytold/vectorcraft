@@ -988,7 +988,7 @@ impl Texts {
                 let name = name.as_ref()?;
                 let c = char_style(
                     &self.character_style(Some(sheet), MAX_SHEETS_BASED_ON),
-                    scale * style_scale(name, own_scales, unlinked),
+                    scale * style_scale(name, NORMAL_CHAR_STYLE, own_scales, unlinked),
                     Affine::IDENTITY,
                 );
                 let values = serde_json::to_value(&c).ok()?;
@@ -1032,7 +1032,7 @@ impl Texts {
             .zip(&self.para_style_names)
             .filter_map(|(sheet, name)| {
                 let name = name.as_ref()?;
-                let style = para_style(&self.para(Some(sheet)), scale * style_scale(name, own_scales, unlinked));
+                let style = para_style(&self.para(Some(sheet)), scale * style_scale(name, NORMAL_PARA_STYLE, own_scales, unlinked));
                 Some(TextStyleDef { name: name.clone(), attrs: style.style_attrs() })
             })
             .collect()
@@ -2784,10 +2784,10 @@ fn sheet_index(value: Option<&Val>, sheets: &[Val]) -> Option<usize> {
 
 /// The own scale the text style `name` is defined at: the one `own_scales` gives it
 /// ([`linked_own_scales`]), or else `unlinked`. Where `unlinked` isn't 1, type keeps the lengths of
-/// the data and is drawn larger by its matrix; the Normal styles, which new type starts in, are at
-/// the document's size there whatever type is in them.
-fn style_scale(name: &str, own_scales: &HashMap<String, f64>, unlinked: f64) -> f64 {
-    let starts = unlinked != 1.0 && (name == NORMAL_CHAR_STYLE || name == NORMAL_PARA_STYLE);
+/// the data and is drawn larger by its matrix; the Normal style `normal` of the catalog `name` is in,
+/// which new type starts in, is at the document's size there whatever type is in it.
+fn style_scale(name: &str, normal: &str, own_scales: &HashMap<String, f64>, unlinked: f64) -> f64 {
+    let starts = unlinked != 1.0 && name == normal;
     own_scales.get(name).copied().filter(|_| !starts).unwrap_or(unlinked)
 }
 
@@ -2832,6 +2832,19 @@ mod tests {
     fn normal_character_style_uses_the_scale_of_implicitly_linked_text() {
         let text = TextObject::point(Point::ZERO, "Body", CharStyle { size: 20.0, ..CharStyle::default() });
         assert_eq!(linked_own_scales([(2.0, &text)], true).get(NORMAL_CHAR_STYLE), Some(&2.0));
+    }
+
+    /// Where type keeps the lengths of the data, only the Normal style of a style's own catalog is at
+    /// the document's size whatever type is in it: a style that has the other catalog's Normal name is
+    /// at the scale of the type in it, as any other is.
+    #[test]
+    fn a_style_with_the_other_catalogs_normal_name_takes_its_types_scale() {
+        for (normal, other) in [(NORMAL_CHAR_STYLE, NORMAL_PARA_STYLE), (NORMAL_PARA_STYLE, NORMAL_CHAR_STYLE)] {
+            let linked = HashMap::from([(normal.to_string(), 1.0), (other.to_string(), 1.0)]);
+            assert_eq!(style_scale(normal, normal, &linked, 10.0), 10.0);
+            assert_eq!(style_scale(other, normal, &linked, 10.0), 1.0);
+            assert_eq!(style_scale(other, normal, &HashMap::new(), 10.0), 10.0);
+        }
     }
 
     /// The records of a text document's font list that name one font share the widths the file's

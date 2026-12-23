@@ -7720,7 +7720,8 @@ fn paragraph_styles_of_a_large_canvas_match_their_type() {
     let (p, _) = private_data(&doc, &opts()).unwrap();
     let (beside, notes, layers) = crate::layered_ai(&p.data, page, vec![], false, true, 1.389).unwrap();
     assert!(layers, "{notes:?}");
-    for read in [beside, read_back(&doc)] {
+    let (on_page, _) = crate::ai_alone_on_page(&p.data, (20_000.0, 10_000.0), 1.389, crate::NameEncoding::default()).unwrap();
+    for read in [beside, on_page, read_back(&doc)] {
         assert_eq!(r3(paragraph_style_attr(&read, "Body", "left_indent").as_f64().unwrap()), r3(40.0));
     }
 }
@@ -7944,6 +7945,60 @@ fn styles_of_type_in_a_large_canvas_units_keep_their_size() {
     assert_eq!(r3(paragraph_style_attr(&back, "Body", "left_indent").as_f64().unwrap()), r3(40.0));
 }
 
+/// On a large canvas, a style whose only type is scaled by its matrix, up or down, keeps its size:
+/// it is at the document's size, or, where the other type of the document is in the canvas's units
+/// ([`styles_of_type_in_a_large_canvas_units_keep_their_size`]), in those units too.
+#[test]
+fn styles_of_scaled_type_on_a_large_canvas_keep_their_size() {
+    use serde_json::json;
+    use vectorcraft_doc::{CharStyle, ParaStyle, TextObject};
+    let scaled = |scale: f64, more: &[f64]| {
+        let run = CharStyle { style_name: Some("Small".into()), size: 18.0, ..CharStyle::default() };
+        let mut doc = in_character_styles((20_000.0, 10_000.0), &[("Small", json!({"size": 18.0}))], vec![run]);
+        doc.para_styles = in_paragraph_styles((20_000.0, 10_000.0), &[("Body", json!({"left_indent": 40.0}))], &[]).para_styles;
+        let id = doc.layers[0].children().unwrap().iter().find(|n| matches!(n.kind, NodeKind::Text(_))).unwrap().id;
+        if let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) {
+            t.xf = Affine::scale(scale);
+            t.set_paragraph_styles(vec![ParaStyle { style_name: Some("Body".into()), left_indent: 40.0, ..ParaStyle::default() }]);
+        }
+        for scale in more {
+            let mut t = TextObject::point(craft_geom::Point::new(20.0, 80.0), "Other", style(12.0, Color::BLACK));
+            t.xf = Affine::scale(*scale);
+            let n = text_node(&mut doc, t);
+            put(&mut doc, n);
+        }
+        let back = read_back(&doc);
+        (character_style_number(&back, "Small", "size"), r3(paragraph_style_attr(&back, "Body", "left_indent").as_f64().unwrap()))
+    };
+    for scale in [0.25, 4.0, 8.0] {
+        assert_eq!(scaled(scale, &[]), (r3(18.0), r3(40.0)), "{scale}");
+        assert_eq!(scaled(scale, &[1.0, 1.0]), (r3(18.0), r3(40.0)), "{scale} beside type at the document's size");
+        // Read alone, everything is at the document's size. Type made since doesn't change the units.
+        assert_eq!(scaled(scale, &[10.0, 1.0, 1.0]), (r3(180.0), r3(400.0)), "{scale} beside type in the canvas's units");
+    }
+}
+
+/// Type painted with a pattern in a character style that has the pattern too keeps its pattern in
+/// place and its style. The style comes back without the pattern, which the save reports: a style has
+/// no place in the document for it.
+#[test]
+fn patterned_type_in_a_patterned_character_style_keeps_its_pattern_and_style() {
+    use serde_json::json;
+    let dots = patterned("Dots", Affine::translate((3.0, 7.0)));
+    let mut doc = named_patterns(&["Dots"], vec![]);
+    let attrs = json!({"fill": dots, "stroke": dots, "tracking": 5.0});
+    doc.char_styles = vec![vectorcraft_doc::TextStyleDef { name: "Body".into(), attrs: attrs.as_object().unwrap().clone() }].into();
+    let run =
+        vectorcraft_doc::CharStyle { style_name: Some("Body".into()), fill: dots.clone(), stroke: dots, tracking: 5.0, ..style(24.0, Color::BLACK) };
+    let n = text_node(&mut doc, vectorcraft_doc::TextObject::point(craft_geom::Point::new(20.0, 80.0), "Dots", run));
+    put(&mut doc, n);
+    assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, [writer::CHARACTER_STYLES]);
+    let back = read_back(&doc);
+    assert_same_patterns(&back, &doc);
+    assert_eq!(first_type(&back).runs[0].style.style_name.as_deref(), Some("Body"));
+    assert_eq!(character_style_attributes(&back, "Body"), ["tracking"]);
+}
+
 /// The color of a character style linked to a spot color keeps its swatch and tint, though no type
 /// uses the style; a link to a swatch that is neither spot nor global is reported.
 #[test]
@@ -7989,7 +8044,9 @@ fn character_styles_come_back_without_type() {
     let (p, _) = private_data(&large, &opts()).unwrap();
     let (beside, notes, layers) = crate::layered_ai(&p.data, page, vec![], false, true, 1.389).unwrap();
     assert!(layers, "{notes:?}");
-    for read in [beside, read_back(&large)] {
+    // And where the PDF part can't be read, on the size of its page.
+    let (on_page, _) = crate::ai_alone_on_page(&p.data, (20_000.0, 10_000.0), 1.389, crate::NameEncoding::default()).unwrap();
+    for read in [beside, on_page, read_back(&large)] {
         assert_eq!(character_style_number(&read, NORMAL_CHARACTER, "size"), r3(30.0));
         assert_eq!(character_style_number(&read, "Body", "baseline_shift"), r3(40.0));
     }
