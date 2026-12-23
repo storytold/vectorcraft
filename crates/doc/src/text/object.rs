@@ -1,6 +1,7 @@
 use super::area::{AreaOptions, PathAlign, PathEffect};
 use super::char_style::CharStyle;
 use super::file_fonts::{FileFont, MAX_FILE_FONTS, text_hash};
+use super::fragment::round_drawn_length;
 use super::para_style::{JustificationOptions, ParaStyle};
 use super::runs::{RubySpan, TextKind, TextRun, TypeAntiAlias, move_anchors, reverse_from_end};
 use super::tabs_lists::{ListCounts, ParaList};
@@ -60,8 +61,9 @@ impl TextObject {
         Some(style)
     }
 
-    /// Bakes the object's scale ([`style_scale`]) into character attributes and removes that
-    /// scale from `xf`, so panels show document-point sizes without a separate transform factor.
+    /// Bakes the object's scale ([`style_scale`]) into character attributes, the lengths of its
+    /// paragraphs and its area or path options, and removes that scale from `xf`, so panels show
+    /// document-point sizes without a separate transform factor.
     /// Returns `false` when there is nothing to bake (identity scale or an unrepresentable
     /// transform or contour distance). Pattern tiles, placed gradients and strokes on characters
     /// keep the size they are drawn at.
@@ -69,6 +71,7 @@ impl TextObject {
     /// Type on a path bakes only the uniform part of the scale (the vertical one) and keeps any
     /// stretch in `xf`: its brackets and glyphs sit at fractions of the path's length, which a
     /// non-uniform scale of the path would move, and a uniform one keeps.
+    /// Area type with an inset does too: its one inset can't be two.
     pub fn scale_text_attributes(&mut self) -> bool {
         matches!(self.try_scale_text_attributes(), Ok(true))
     }
@@ -97,6 +100,10 @@ impl TextObject {
             return Ok(false);
         }
         if matches!(self.kind, TextKind::OnPath { .. }) {
+            scale.horizontal = 1.0;
+            sx = sy;
+        }
+        if matches!(self.kind, TextKind::Area { .. }) && self.area.inset > 0.0 {
             scale.horizontal = 1.0;
             sx = sy;
         }
@@ -137,6 +144,28 @@ impl TextObject {
         }
         for (run, style) in self.runs.iter_mut().zip(baked) {
             run.style = style;
+            if let Some(inline) = &mut run.inline {
+                inline.baseline_shift = round_drawn_length(inline.baseline_shift * scale.points);
+            }
+        }
+        let across = scale.points * scale.horizontal;
+        let (along, between) = if self.vertical { (scale.points, across) } else { (across, scale.points) };
+        // Implicit tab stops move only where a tab goes to one: other type keeps the standard grid,
+        // as new type of its size has it.
+        let tabs = self.runs.iter().any(|run| run.text.contains('\t'));
+        for para in self.para_styles_mut() {
+            let interval = para.default_tab_interval;
+            para.scale_lengths(along, between);
+            if interval.is_none() && !tabs && para.list.is_none() {
+                para.default_tab_interval = None;
+            }
+            para.keep_spacing_in_range();
+        }
+        self.normalize_paras();
+        match self.kind {
+            TextKind::Area { .. } => self.area.scale_lengths(along, between),
+            TextKind::OnPath { .. } => self.path_spacing = round_drawn_length(self.path_spacing * scale.points),
+            TextKind::Point => {}
         }
         self.xf *= Affine::scale_non_uniform(1.0 / sx, 1.0 / sy);
         match &mut self.kind {
