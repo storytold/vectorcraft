@@ -101,7 +101,7 @@ use vectorcraft_doc::{Appearance, Document, ImageObject, LAYER_COLORS, LayerColo
 use super::load::{RasterImage, as_png, stored};
 use super::psdcomps::{LayerComp, layer_settings};
 use super::psdread::{Header, Mode, Reader, byte, cmyk_profile, header, layer_channel, layer_info, long_key, row_bytes, sample, to_rgb};
-use super::psdvector::{Frame, Gray, MAX_COMBINED, VectorMask, soften};
+use super::psdvector::{Frame, Gray, MAX_COMBINED, VectorMask, readable, soften};
 use crate::cmd::Session;
 use crate::cmd::place::text::mac_roman;
 
@@ -669,30 +669,34 @@ impl<'a> Record<'a> {
         let Some(data) = self.vector_data else { return };
         let MaskExtras { rendered, user, density, feather } = self.mask_extras;
         let rendered = rendered && self.mask.is_some() && self.channel(-2).is_some();
+        // The user mask, when it can be told from the combined one: its place and its pixels are
+        // both stored, or neither is.
         let own = match user {
-            _ if !rendered => self.mask,
-            Some(_) if self.channel(-3).is_none() => {
-                self.combined = true;
-                return;
-            }
-            user => user.filter(|m| !m.hides_nothing()),
+            _ if !rendered => Some(self.mask),
+            Some(m) if m.hides_nothing() => Some(None),
+            Some(m) if self.channel(-3).is_some() => Some(Some(m)),
+            None if self.channel(-3).is_none() => Some(None),
+            _ => None,
         };
-        if matches!(self.content, Content::Solid(_) | Content::Fill) && !self.stores_nothing() {
+        let in_pixels = matches!(self.content, Content::Solid(_) | Content::Fill) && !self.stores_nothing();
+        if let (Some(own), true) = (own, in_pixels) {
             self.mask = own;
             return;
         }
-        match VectorMask::read(data, Frame { shift: self.vector_shift, ..frame }, density, allowance) {
-            Ok(vector) => {
-                self.mask = own;
-                self.vector = vector;
-            }
-            Err(()) if rendered => {
-                self.combined = true;
-                if let Some(m) = &mut self.mask {
-                    m.feather |= feather;
-                }
-            }
-            Err(()) => self.unread_vector = true,
+        let read = match own {
+            Some(own) => VectorMask::read(data, Frame { shift: self.vector_shift, ..frame }, density, allowance).map(|vector| (own, vector)),
+            None => Err(()),
+        };
+        if let Ok((own, vector)) = read {
+            self.mask = own;
+            self.vector = vector;
+            return;
+        }
+        // The combined mask stands for both, unless the user mask's switch turns it off.
+        self.combined = rendered;
+        self.unread_vector = !in_pixels && !self.mask.is_some_and(|m| rendered && !m.disabled);
+        if let Some(m) = self.mask.as_mut().filter(|_| rendered) {
+            m.feather |= feather;
         }
     }
 
@@ -3390,12 +3394,12 @@ pub(super) fn import_comp(
     }
     let ppi = super::ppi::resolution(bytes).filter(|(x, y)| x.is_finite() && y.is_finite() && *x > 0.0 && *y > 0.0);
     let (sx, sy) = crate::cmd::place::pt_per_px(ppi);
-    let (unread_settings, placed_layer_comps) = comp.map_or((0, 0), |comp| with_comp(&mut records, comp, (sx, sy)));
     let frame = Frame {
         size: (f64::from(h.width), f64::from(h.height)),
         shift: (0.0, 0.0),
         limit: (crate::MAX_COORD / sx.abs(), crate::MAX_COORD / sy.abs()),
     };
+    let (unread_settings, placed_layer_comps) = comp.map_or((0, 0), |comp| with_comp(&mut records, comp, (sx, sy), frame));
     let items = tree(&records)?;
     // The layers that show take from the allowance before the hidden ones.
     let order = shown_first(&items, &|i| records.get(i).is_some_and(|r| r.hidden));
@@ -3491,11 +3495,11 @@ pub(crate) fn import_active(bytes: &[u8], hidden: bool, comp: Option<&LayerComp>
 }
 
 /// Applies the visibility, position and appearance settings recorded for `comp`. A layer's
-/// offset moves its pixels and mask. A group's offset moves only its mask. Each child uses its
+/// offset moves its pixels and masks. A group's offset moves only its masks. Each child uses its
 /// own offset, if recorded. Returns the number of records kept as stored because their settings
 /// can't be read or their moves exceed the coordinate range, and the number of placed layers
 /// with an internal comp selection.
-fn with_comp(records: &mut [Record<'_>], comp: &LayerComp, scale: (f64, f64)) -> (usize, usize) {
+fn with_comp(records: &mut [Record<'_>], comp: &LayerComp, scale: (f64, f64), frame: Frame) -> (usize, usize) {
     let mut unread = 0;
     let mut placed_layer_comps = 0;
     for rec in records {
@@ -3510,7 +3514,7 @@ fn with_comp(records: &mut [Record<'_>], comp: &LayerComp, scale: (f64, f64)) ->
         };
         placed_layer_comps += usize::from(s.placed_layer_comp);
         if let Some((dx, dy)) = s.offset
-            && move_comp_layer(rec, dx, dy, scale).is_none()
+            && move_comp_layer(rec, dx, dy, scale, frame).is_none()
         {
             unread += 1;
             continue;
@@ -3537,8 +3541,9 @@ fn with_comp(records: &mut [Record<'_>], comp: &LayerComp, scale: (f64, f64)) ->
 }
 
 /// Moves the layer and its masks if every moved edge fits in an `i32` and is within
-/// the document coordinate limit after converting pixels to points.
-fn move_comp_layer(rec: &mut Record<'_>, dx: i64, dy: i64, (sx, sy): (f64, f64)) -> Option<()> {
+/// the document coordinate limit after converting pixels to points, and so is every point of a
+/// vector mask that was within it on the canvas of `frame`.
+fn move_comp_layer(rec: &mut Record<'_>, dx: i64, dy: i64, (sx, sy): (f64, f64), frame: Frame) -> Option<()> {
     let edge = |value: i32, offset, scale: f64| {
         let px = i32::try_from(i64::from(value).checked_add(offset)?).ok()?;
         ((f64::from(px) * scale).abs() <= crate::MAX_COORD).then_some(px)
@@ -3548,6 +3553,13 @@ fn move_comp_layer(rec: &mut Record<'_>, dx: i64, dy: i64, (sx, sy): (f64, f64))
     };
     let bounds = if matches!(rec.divider, 1 | 2) { rec.bounds } else { moved(rec.bounds)? };
     // Nothing moves unless everything can.
+    let shift = (dx as f64, dy as f64);
+    if let Some(data) = rec.vector_data
+        && readable(data, frame)
+        && !readable(data, Frame { shift, ..frame })
+    {
+        return None;
+    }
     let user = match rec.mask_extras.user {
         Some(m) => Some(MaskInfo { bounds: moved(m.bounds)?, ..m }),
         None => None,
@@ -3556,7 +3568,7 @@ fn move_comp_layer(rec: &mut Record<'_>, dx: i64, dy: i64, (sx, sy): (f64, f64))
         mask.bounds = moved(mask.bounds)?;
     }
     rec.mask_extras.user = user;
-    rec.vector_shift = (dx as f64, dy as f64);
+    rec.vector_shift = shift;
     rec.bounds = bounds;
     Some(())
 }

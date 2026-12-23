@@ -3624,6 +3624,11 @@ fn a_layer_mask_and_a_vector_mask_combine_once() {
         ("density last", masked(8 | 16, vec![0; 8 * 16], [user(), vec![1, 100]].concat(), Some(half.clone()), &top), softer),
         ("density first", masked(8 | 16, vec![0; 8 * 16], [vec![1, 100], user()].concat(), Some(half.clone()), &top), softer),
         ("unreadable path", masked(8, half.clone(), user(), Some(vec![0; 8 * 16]), &top[..20]), [Some(true), Some(false), Some(true), Some(false)]),
+        (
+            "user mask without a place",
+            masked(8 | 16, half.clone(), vec![0; 8], Some(vec![0; 8 * 16]), &top),
+            [Some(true), Some(false), Some(true), Some(false)],
+        ),
         ("no user mask pixels", masked(8, half.clone(), user(), None, &top), [Some(true), Some(false), Some(true), Some(false)]),
     ];
     for (what, l, want) in cases {
@@ -3792,6 +3797,38 @@ fn a_layer_comp_moves_the_vector_mask() {
     let l = &s.doc().unwrap().doc.layers[0];
     let m = l.extras().mask.as_deref().unwrap();
     assert_eq!((image_of(&s, l).0, path_of(&m.art).0), ((3.0, 2.0), [3.0, 2.0, 7.0, 6.0]));
+    // A move that would take the path past the coordinate limit leaves the shape where it is.
+    let far = D::Obj(vec![("Hrzn", D::Unit(b"#Pxl", crate::MAX_COORD - 3.0)), ("Vrtc", D::Long(0))]);
+    let shape = with_comps(solid_shape("Shape", 0, &[square(1, 0.0, 0.0, 0.25, 0.25)]), vec![comp_setting(&[1], vec![("Ofst", far)])]);
+    let f = file_in(16, 16, &[shape], 8, (false, false), 3, &comps_resource(&[(1, "Move", "", 2)]));
+    let (s, r) = open(&f, json!({"layerComp": 1}));
+    assert_eq!(r["warnings"], json!(["1 layer's settings for the layer comp can't be read: it came in as the file stores it"]));
+    assert_eq!(path_of(&s.doc().unwrap().doc.layers[0].children().unwrap()[0]).0, [0.0, 0.0, 4.0, 4.0]);
+}
+
+/// A solid shape placed with its file's layers is one path of its color, like an opened one.
+#[test]
+fn a_placed_solid_shape_is_a_path() {
+    let f = file(16, 16, &[solid_shape("Shape", 0, &[square(1, 0.25, 0.25, 0.75, 0.5)])], 8, false, false);
+    let (s, r) = place(&f, json!({"layers": true}));
+    let g = placed(&s, &r.unwrap());
+    let shape = &g.children().unwrap()[0];
+    let ([left, top, right, bottom], color) = path_of(shape);
+    assert_eq!((name(shape), right - left, bottom - top), ("Shape", 8.0, 4.0));
+    assert_eq!(color, vectorcraft_color::Color::from_display_rgb([1.0, 0.0, 0.0]));
+}
+
+/// A vector mask that can't be read isn't applied when the mask the file draws from it is switched
+/// off with the layer mask: the warnings say so, and a solid shape isn't drawn over the canvas.
+#[test]
+fn an_unreadable_vector_mask_beside_a_disabled_layer_mask_is_said() {
+    let unreadable = [square(7, 0.0, 0.0, 0.5, 0.5)];
+    let mut pixels = layer("Pixels", [0, 0, 4, 4], [1, 2, 3, 255]);
+    pixels.blocks.push((*b"vmsk", vector_mask(0, false, &unreadable)));
+    let off = |l: L| L { mask: Some(([0, 0, 2, 2], 0, 2 | 8, vec![255; 4])), ..l };
+    let (s, r) = open(&file(4, 4, &[off(pixels), off(solid_shape("Shape", 0, &unreadable))], 8, false, false), json!({}));
+    assert_eq!(s.doc().unwrap().doc.layers.iter().map(|l| name(l)).collect::<Vec<_>>(), ["Pixels"]);
+    assert!(r["warnings"].to_string().contains("the vector masks of 2 layers weren't applied"), "{r}");
 }
 
 #[test]

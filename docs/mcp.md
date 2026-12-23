@@ -19424,7 +19424,7 @@ offer the conversion and the hidden layers only for a file that is opened or emb
 flat image. The rest are VectorCraft's own rules:
 
 - The layers are read as `document.open` reads them (below) and placed as one group named after the file. A layer
-  becomes an image and a layer group becomes a group, each with the layer's name, visibility, opacity, blend mode
+  becomes an image (a solid color shape that stores no pixels, a path) and a layer group becomes a group, each with the layer's name, visibility, opacity, blend mode
   and opacity mask. A Pass Through group is not isolated; a group in any other mode is.
 - The group takes the place the merged image would take: `at` centers the file's canvas and `rect` fits it. When
   layers reach past the canvas, hidden layers included, the group is a clip group whose clipping path is the canvas.

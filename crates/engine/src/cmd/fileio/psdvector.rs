@@ -67,17 +67,25 @@ struct Component {
     outline: BezPath,
 }
 
+/// The version, flags and path records of block data `data`.
+fn block(data: &[u8]) -> Result<VectorMaskBlock, ()> {
+    let block = VectorMaskBlock::from_bytes(data).map_err(|_| ())?;
+    // Padding may follow the last whole record, but not the start of another one.
+    let left_over = data.len().saturating_sub(HEADER) % RECORD_LEN;
+    if block.version == VERSION && left_over < 4 { Ok(block) } else { Err(()) }
+}
+
+/// Can the subpaths of block data `data` be read, with every point within the limit of `frame`?
+pub(super) fn readable(data: &[u8], frame: Frame) -> bool {
+    block(data).and_then(|b| components(&b.path.records, frame)).is_ok()
+}
+
 impl VectorMask {
     /// The vector mask of block data `data`: `None` when it hides nothing, an error when it can't be
     /// read. `density` is its density (255 when the file gives none). The knots of subpaths that need
     /// combining are taken from `allowance`.
     pub(super) fn read(data: &[u8], frame: Frame, density: u8, allowance: &mut usize) -> Result<Option<Self>, ()> {
-        let block = VectorMaskBlock::from_bytes(data).map_err(|_| ())?;
-        // Padding may follow the last whole record, but not the start of another one.
-        let left_over = data.len().saturating_sub(HEADER) % RECORD_LEN;
-        if block.version != VERSION || left_over >= 4 {
-            return Err(());
-        }
+        let block = block(data)?;
         let has = |flag: u32| block.flags & flag != 0;
         let (path, rule, mut outside) = combined(components(&block.path.records, frame)?, block.path.initial_fill(), allowance)?;
         if has(VectorMaskBlock::FLAG_INVERT) {
