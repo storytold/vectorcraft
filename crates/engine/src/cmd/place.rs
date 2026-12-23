@@ -1385,6 +1385,15 @@ fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
         symbols::fit(src, nodes, m, PLACE)?;
     }
     let (id, size, slice_ids) = s.edit("Place", |d, sel| {
+        // The replaced object goes first, so the names that it gives for missing graph designs are free.
+        let replaced = match old {
+            Some(old) => {
+                let (par, idx, _) = d.position(old).ok_or(EngineError::NoNode(old))?;
+                d.remove(old)?;
+                Some((par, idx))
+            }
+            None => None,
+        };
         let mut node = placed(build(d, loaded, link)?, m);
         if let Some((old_image, (_, q, _))) = distorted {
             node = with_corners(node, q).ok_or_else(|| super::xform::distorted_image_error(PLACE, old_image))?;
@@ -1396,12 +1405,8 @@ fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
             node.geometric_bounds_with(&symbols)
         }
         .unwrap_or_default();
-        let (into, index) = match old {
-            Some(old) => {
-                let (par, idx, _) = d.position(old).ok_or(EngineError::NoNode(old))?;
-                d.remove(old)?;
-                (par, idx)
-            }
+        let (into, index) = match replaced {
+            Some(at) => at,
             None if template => (Some(template_layer(d, below, &name)?), usize::MAX),
             None => (parent, usize::MAX),
         };
