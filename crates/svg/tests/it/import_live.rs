@@ -8,7 +8,7 @@ use std::sync::Arc;
 use craft_geom::{Point, Rect, shapes};
 use serde_json::json;
 use vectorcraft_color::{BlendMode, Color, Paint};
-use vectorcraft_doc::{Appearance, Document, Effect, Node, NodeKind};
+use vectorcraft_doc::{Appearance, Document, Effect, Node, NodeKind, Shared};
 use vectorcraft_effects::RasterFx;
 use vectorcraft_svg::{ExportOptions, export, import, import_with_report};
 use vectorcraft_testkit::raster::{Image, assert_similar, render_artboard};
@@ -479,6 +479,31 @@ fn masks_that_only_make_their_art_white_run_no_filter() {
         assert_eq!(art(&d).iter().filter(|n| n.extras().mask.is_some()).count(), 20, "{mask}");
         assert_eq!(filters_in_masks(&d), 0, "{mask}");
         assert_similar(&render_artboard(&d), &resvg_render(&svg(&body), 200, 120), 6.0, 0.003);
+    }
+}
+
+/// The subpaths of a compound path share one appearance, with a gradient's stops in it, once they
+/// are made white for a mask: one with cairo's filter, and an alpha mask.
+#[test]
+fn white_subpaths_in_a_mask_share_their_appearance() {
+    let defs = r##"<linearGradient id="g"><stop stop-color="#f00"/><stop offset="1" stop-color="#00f" stop-opacity="0"/></linearGradient>"##;
+    let path = r##"<path d="M0 0H30V30H0ZM50 0H80V30H50ZM100 0H130V30H100Z" fill="url(#g)"/>"##;
+    let alpha = format!(r##"<mask id="m" mask-type="alpha">{path}</mask><rect width="200" height="120" mask="url(#m)"/>"##);
+    for masks in [cairo_masks(WHITE, path), alpha] {
+        let (d, _) = open(&format!("{defs}{masks}"));
+        let all = art(&d);
+        let mask = all.iter().find_map(|n| n.extras().mask.as_ref()).expect("a mask");
+        let mut compounds = 0;
+        mask.art.walk(&mut |n| {
+            if let NodeKind::Compound { children, .. } = &n.kind {
+                compounds += 1;
+                let sharing = children.iter().filter(|c| Shared::ptr_eq(&c.appearance, &n.appearance)).count();
+                assert_eq!((children.len(), sharing), (3, 3), "{masks}");
+                let Paint::Gradient(g) = n.appearance.items[0].paint() else { panic!("{:?}", n.appearance) };
+                assert_eq!(g.gradient.stops.iter().map(|s| s.color.clone()).collect::<Vec<_>>(), [Color::WHITE; 2], "{g:?}");
+            }
+        });
+        assert_eq!(compounds, 1, "{masks}");
     }
 }
 

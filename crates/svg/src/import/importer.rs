@@ -538,7 +538,10 @@ impl Importer {
                 if mask.is_some() {
                     c.extras_mut().mask = mask;
                 }
-                c.appearance.effects.extend(effects);
+                // Even adding nothing would end the sharing of a compound path's appearance.
+                if !effects.is_empty() {
+                    c.appearance.effects.extend(effects);
+                }
                 return Some(c);
             }
             let mut n = self.named(id, NodeKind::Group { children, clip: false })?;
