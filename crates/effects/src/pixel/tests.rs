@@ -1298,8 +1298,9 @@ fn mezzotint_turns_channels_fully_on_or_off() {
         assert!(px.iter().all(|p| p[..3].iter().all(|c| *c == 0 || *c == p[3])), "{kind}: pure colours");
         let on = px.iter().filter(|p| p[3] > 0 && p[0] > 0).count() as f64 / (48.0 * 48.0);
         assert!((0.25..0.75).contains(&on), "{kind}: {on}");
-        assert!(px.iter().all(|p| p[0] == p[1] && p[1] == p[2]), "{kind}: grey turns black and white only");
-        assert!(d.iter().zip(&grey_square).skip(3).step_by(4).all(|(a, b)| a == b), "{kind}: coverage stays");
+        assert_eq!(share(&d, |p| p[0] == p[1] && p[1] == p[2]), 1.0, "{kind}: grey turns black and white only");
+        let alphas = |d: &[u8]| d.iter().skip(3).step_by(4).copied().collect::<Vec<u8>>();
+        assert!(alphas(&d) == alphas(&grey_square), "{kind}: coverage stays");
         assert!(!seen.contains(&d), "{kind}: a pattern of its own");
         seen.push(d);
     }
@@ -1322,7 +1323,7 @@ fn pointillize_paints_dots_on_a_white_canvas() {
     // Dots stop at the object's outline.
     let alphas = |d: &[u8]| d.iter().skip(3).step_by(4).copied().collect::<Vec<u8>>();
     assert!(alphas(&d) == alphas(&src));
-    assert!(d.as_chunks::<4>().0.iter().all(|p| p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3]));
+    assert_eq!(share(&d, |p| p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3]), 1.0);
 }
 
 /// The patterns lie in document space around the object's centre: the same at twice the
