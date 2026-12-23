@@ -3666,6 +3666,21 @@ fn a_whole_path_held_by_its_edge_lands_on_another_path() {
     }
 }
 
+/// A dragged anchor lines up with a user slice's edge with Snap to Slices on.
+#[test]
+fn a_dragged_anchor_snaps_to_slices_with_snap_to_slices_on() {
+    let (mut d, _, b) = two_squares();
+    let id = d.alloc_id();
+    d.slices.push(vectorcraft_doc::Slice { id, rect: Rect::new(260.0, 20.0, 290.0, 60.0), options: Default::default() });
+    let (p, one) = (paint(), anchors_of(b, &[(0, 0)]));
+    for (on, dx) in [(false, -7.0), (true, -10.0)] {
+        let c = ToolContext { snap_to_slices: on, ..cx(&d, &one, &p) };
+        // B's top-left corner, taken to x = 293.
+        let (v, _) = drag(&mut DirectSelectionTool::new(false), &c, (300.0, 300.0), (293.0, 340.0), Mods::default());
+        assert_eq!(v, json!({"dx": dx, "dy": 40.0}));
+    }
+}
+
 /// A dragged anchor lands on another path's anchor or segment, lines up with the other anchors
 /// of its own path, and with several selected the one pressed on snaps, the others following.
 #[test]
