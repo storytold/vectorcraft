@@ -402,11 +402,13 @@ fn a_label_that_needs_its_heading_is_shown_with_it() {
     assert!(shown.starts_with(&words.join(" ")) && words[1] != "Ask When Opening", "{shown}");
 }
 
-/// The fields of Scale, Shear and Offset Path are named by their dialogs' keys.
+/// The fields of Scale, Shear and Offset Path are named by their dialogs' keys. Effect › Path › Offset Path has a
+/// Miter Limit too, so both results name their window with its menu path.
 #[test]
 fn the_dialogs_that_name_fields_by_key_list_them() {
     let built = built_for(&listing());
-    assert_eq!(label(&built, "object.path.offsetPath#Miter Limit"), "Miter Limit, in Offset Path");
+    assert_eq!(label(&built, "object.path.offsetPath#Miter Limit"), "Miter Limit, in Object › Path › Offset Path");
+    assert_eq!(label(&built, "effect:path.offsetPath#Miter Limit"), "Miter Limit, in Effect › Path › Offset Path");
     assert_eq!(label(&built, "object.scale#Horizontal %"), "Horizontal %, in Scale");
     assert_eq!(label(&built, "object.shear#Axis"), "Axis, in Shear");
 }

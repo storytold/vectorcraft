@@ -406,10 +406,21 @@ pub fn encode(img: &Rendered, ppi: f64, o: &PsdOptions) -> Result<Vec<u8>, Strin
 /// paints, its opacity and blend mode in the layer's record. The user and object slices that reach
 /// into `region` are written with or without layers ([`slices`]).
 pub(crate) fn export(r: &mut Renderer, doc: &Document, region: Rect, opts: &RasterExportOptions) -> Result<Vec<u8>, String> {
+    export_within(r, doc, region, opts, MAX_LAYER_BYTES)
+}
+
+/// The most channel data the layers of one file hold together: the layer section's length is 32-bit.
+const MAX_LAYER_BYTES: u64 = u32::MAX as u64;
+
+/// [`export`] whose layers hold at most `layer_bytes` of channel data together
+/// ([`MAX_LAYER_BYTES`]): an error as soon as the layers drawn so far hold more, before the rest are
+/// drawn and all of them copied into the file.
+pub(crate) fn export_within(r: &mut Renderer, doc: &Document, region: Rect, opts: &RasterExportOptions, layer_bytes: u64) -> Result<Vec<u8>, String> {
     let o = &opts.psd;
     let scale = opts.scale();
     let (width, height) = crate::region_pixels(region, scale);
     check_size(width, height)?;
+    crate::options::check_raster_size(width, height, crate::options::PSD_PEAK_BYTES)?;
     let slices = slices(doc, region, scale, (width, height))?;
     let ro = opts.render_options(RasterFormat::Psd);
     let (mut merged, mut alpha) = {
@@ -422,12 +433,13 @@ pub(crate) fn export(r: &mut Renderer, doc: &Document, region: Rect, opts: &Rast
     if o.layers {
         let mut base = doc.clone();
         base.layers.clear();
-        let mut parts = Parts { r, base, region, scale, width, height, ro: RenderOptions { background: None, ..ro }, o, records: vec![] };
+        let mut parts =
+            Parts { r, base, region, scale, width, height, ro: RenderOptions { background: None, ..ro }, o, records: vec![], budget: layer_bytes };
         if let Some(bg) = opts.background {
-            parts.background(bg);
+            parts.background(bg)?;
         }
         for l in &doc.layers {
-            parts.add(l);
+            parts.add(l)?;
         }
         records = parts.records;
     }
@@ -601,6 +613,8 @@ struct Parts<'a> {
     ro: RenderOptions,
     o: &'a PsdOptions,
     records: Vec<Record>,
+    /// Bytes of channel data the records may still take.
+    budget: u64,
 }
 
 impl Parts<'_> {
@@ -608,48 +622,56 @@ impl Parts<'_> {
         self.o.color_model.channels()
     }
 
+    /// Keeps `record`, or an error when its channel data is more than the `budget` has left.
+    fn push(&mut self, record: Record) -> Result<(), String> {
+        let bytes: u64 = record.channels.iter().map(|(_, data)| data.len() as u64).sum();
+        self.budget = self.budget.checked_sub(bytes).ok_or_else(too_large)?;
+        self.records.push(record);
+        Ok(())
+    }
+
     /// The export's background colour as the bottom layer.
-    fn background(&mut self, rgb: [u8; 3]) {
+    fn background(&mut self, rgb: [u8; 3]) -> Result<(), String> {
         let px = [rgb[0], rgb[1], rgb[2], 255];
         let inks = (self.o.color_model == ColorModel::Cmyk).then(|| jpeg::separated(&Rendered { width: 1, height: 1, pixels: px.to_vec() }));
         let values: Vec<u8> = planes(self.o.color_model, &px, inks.as_deref(), false, true).iter().map(|p| p.first().copied().unwrap_or(0)).collect();
-        self.records.push(Record::solid("Background".into(), &values, self.width, self.height));
+        self.push(Record::solid("Background".into(), &values, self.width, self.height))
     }
 
     /// Node `n` (a top-level layer, or with Maximum Editability anything in one) and its parts.
-    fn add(&mut self, n: &Node) {
+    fn add(&mut self, n: &Node) -> Result<(), String> {
         let (hidden, opacity) = (!n.visible, opacity_byte(n.opacity));
         match written(n, self.o) {
-            Written::Nothing => {}
+            Written::Nothing => Ok(()),
             Written::Type(t) => {
                 let record = self.draw(n);
                 let [top, left, bottom, right] = record.rect.map(f64::from);
                 let origin = Point::new(self.region.x0, self.region.y0);
                 let aa = if self.ro.anti_alias == AntiAlias::None { TypeAntiAlias::None } else { t.anti_alias };
                 let type_tool = Some(psd_type::type_block(t, origin, self.scale, Rect::new(left, top, right, bottom), aa));
-                self.records.push(Record { blend: blend_key(n.blend), opacity, hidden, type_tool, ..record });
+                self.push(Record { blend: blend_key(n.blend), opacity, hidden, type_tool, ..record })
             }
             Written::Group(parts) => {
-                self.records.push(Record { divider: Some(END_GROUP), ..Record::empty(GROUP_END.into(), self.colors()) });
+                self.push(Record { divider: Some(END_GROUP), ..Record::empty(GROUP_END.into(), self.colors()) })?;
                 for part in parts {
                     match part {
-                        GroupPart::Child(c) => self.add(c),
+                        GroupPart::Child(c) => self.add(c)?,
                         // Nothing when the stretch paints nothing.
                         GroupPart::Stretch(part) => {
                             let record = self.draw(&part);
                             if record.rect != [0; 4] {
-                                self.records.push(record);
+                                self.push(record)?;
                             }
                         }
                     }
                 }
                 // A group in normal blending lets its layers blend with what is below it.
                 let blend = if n.blend == BlendMode::Normal && !n.isolate { *b"pass" } else { blend_key(n.blend) };
-                self.records.push(Record { divider: Some(OPEN_GROUP), blend, opacity, hidden, ..Record::empty(n.display_name(), self.colors()) });
+                self.push(Record { divider: Some(OPEN_GROUP), blend, opacity, hidden, ..Record::empty(n.display_name(), self.colors()) })
             }
             Written::Pixels => {
                 let record = self.draw(n);
-                self.records.push(Record { blend: blend_key(n.blend), opacity, hidden, ..record });
+                self.push(Record { blend: blend_key(n.blend), opacity, hidden, ..record })
             }
         }
     }
