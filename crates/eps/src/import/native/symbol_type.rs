@@ -10,7 +10,7 @@ use std::ops::Range;
 use kurbo::BezPath;
 use vectorcraft_doc::TextObject;
 
-use super::build::SlotFonts;
+use super::build::{SlotFonts, frames_join_slots, place_frame_paint};
 use super::plan::{Made, StoryReads, blank_frame, make_slots};
 use super::slots::{Content, Filled, MAX_PAIRS, MAX_TEXT, OUTLINE_REACH, SlotInfo, collect_slots, drawn_box, extent, fill_slots, private_use, words};
 use super::{Affine, Arc, Document, Node, NodeId, NodeKind, PathData, Rect, ai};
@@ -212,12 +212,10 @@ fn node_spelling(n: &Node, out: &mut Spelling, depth: usize) {
     }
 }
 
-/// The text objects in the art of `doc`'s symbols, by their ids, with their nodes.
-pub(super) fn symbol_text_objects(doc: &Document) -> HashMap<NodeId, (&Node, &TextObject)> {
-    fn add<'a>(n: &'a Node, depth: usize, out: &mut HashMap<NodeId, (&'a Node, &'a TextObject)>) {
-        if let NodeKind::Text(t) = &n.kind {
-            out.insert(n.id, (n, &**t));
-        }
+/// The objects in the art of `doc`'s symbols, by their ids.
+pub(super) fn symbol_objects(doc: &Document) -> HashMap<NodeId, &Node> {
+    fn add<'a>(n: &'a Node, depth: usize, out: &mut HashMap<NodeId, &'a Node>) {
+        out.insert(n.id, n);
         if depth < MAX_GROUP_DEPTH {
             n.children().into_iter().flatten().for_each(|c| add(c, depth + 1, out));
         }
@@ -231,7 +229,7 @@ pub(super) fn symbol_text_objects(doc: &Document) -> HashMap<NodeId, (&Node, &Te
 /// its story in the symbol's space, an empty frame for a blank story in an area frame or on a path,
 /// and nothing for a blank story of point type. `frames` has the text objects' own frames, in the
 /// symbol's space as the file writes them, and `bind` sets type in the fonts the file's PDF part
-/// carries for it. With whether each slot shows in the symbol. Each slot's story size
+/// carries for it. The slots come with what they take. Each slot's story size
 /// ([`StoryReads::size`]) and frame's path elements count against `budget` before any story is
 /// decoded and any frame path or type is made. An error when the text document doesn't make one of
 /// the stories, when a story flows through more than one frame, or when the slots would take more
@@ -244,7 +242,7 @@ fn symbol_content(
     budget: &mut usize,
     bind: &mut dyn FnMut(&mut TextObject) -> bool,
     notes: &mut Vec<String>,
-) -> Result<(Vec<Content>, Vec<bool>), &'static str> {
+) -> Result<(Vec<Content>, Vec<SlotInfo>), &'static str> {
     let mut infos: Vec<SlotInfo> = vec![];
     collect_slots(std::slice::from_ref(art), true, &mut infos);
     if infos.iter().any(|i| i.look.is_some() || i.story.is_none() || i.frame > 0) {
@@ -276,21 +274,21 @@ fn symbol_content(
             None => return Err(SYMBOL_TYPE_UNREAD),
         }
     }
-    Ok((content, infos.iter().map(|i| i.shown).collect()))
+    Ok((content, infos))
 }
 
-/// The regions of the type in `content` (a symbol's, [`symbol_content`], with whether each slot is
-/// `shown`) in the symbol's space: where each story lies, and where its type draws as it is laid out
-/// here ([`drawn_box`]), which its scale, tracking or baseline shift can put outside of that.
-fn type_regions(content: &[Content], shown: &[bool]) -> Vec<Region> {
-    let region = |(content, visible): (&Content, &bool)| {
+/// The regions of the type in `content` (a symbol's, [`symbol_content`], with its slots `infos`) in
+/// the symbol's space: where each story lies, and where its type draws as it is laid out here
+/// ([`drawn_box`]), which its scale, tracking or baseline shift can put outside of that.
+fn type_regions(content: &[Content], infos: &[SlotInfo]) -> Vec<Region> {
+    let region = |(content, info): (&Content, &SlotInfo)| {
         let Content::Made(node, Some(story), _) = content else { return None };
         let mut spelling = Spelling::default();
         node_spelling(node, &mut spelling, 0);
         let drawn = drawn_box(node).filter(|b| b.is_finite() && !b.is_zero_area());
-        Some(Region { rect: drawn.map_or(*story, |b| story.union(b)), visible: *visible, spelling: Arc::new(spelling) })
+        Some(Region { rect: drawn.map_or(*story, |b| story.union(b)), visible: info.shown, spelling: Arc::new(spelling) })
     };
-    content.iter().zip(shown).filter_map(region).collect()
+    content.iter().zip(infos).filter_map(region).collect()
 }
 
 /// Gives the total story sizes and frame path elements the symbols' slots take, as
@@ -326,11 +324,16 @@ fn fill_symbol_type(
     for i in 0..doc.symbols.len() {
         let Some(art) = doc.symbols.get(i).map(|s| s.art.clone()).filter(|a| holds_slot(a, 0)) else { continue };
         let Some(template) = template else { return Err(SYMBOL_TYPE_UNREAD.into()) };
-        let (content, shown) = symbol_content(&art, read, frames, template, &mut budget, &mut |t| fonts.bind(t, &mut doc.images), notes)?;
-        let boxes = if place { type_regions(&content, &shown) } else { vec![] };
-        let mut nodes = vec![art];
+        let (mut content, infos) = symbol_content(&art, read, frames, template, &mut budget, &mut |t| fonts.bind(t, &mut doc.images), notes)?;
+        let boxes = if place { type_regions(&content, &infos) } else { vec![] };
+        // The art takes the layers' place while its text objects' frames are painted. A symbol
+        // whose type clips its group is left out when it is read.
+        let layers = std::mem::replace(&mut doc.layers, vec![art]);
+        let framed = place_frame_paint(doc, &infos, &mut content, &HashMap::new(), notes);
+        let mut nodes = std::mem::replace(&mut doc.layers, layers);
         let mut empty = 0;
         fill_slots(doc, &mut nodes, &mut content.into_iter(), names, &mut empty, &mut made, &mut vec![], &mut filled)?;
+        frames_join_slots(framed, &mut filled);
         // The symbol's art was its one text object, of a blank story of point type: nothing is left of it.
         let art = match nodes.pop() {
             Some(one) if nodes.is_empty() => one,

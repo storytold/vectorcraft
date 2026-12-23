@@ -11190,6 +11190,40 @@ fn a_symbol_whose_styled_type_has_copies_in_its_look_is_kept() {
 }
 
 #[test]
+fn a_painted_text_frame_in_a_symbol_keeps_its_paint() {
+    // GUARDS: a symbol came in with the type of a text object whose frame is painted, but without the
+    // frame's paint and with no note, alone and beside styled type whose look has copies of it.
+    let styled = format!("{}0 0 Xd\n6 () XW\n{}1 (Rim) XW\n", copies_look(), on_comment_lines(&text_object(0)));
+    // The second frame is too short for its type, which gets a taller one: the paint is on a path beside it.
+    for (at, paths) in [([10.0, 20.0, 50.0, 40.0], 0), ([10.0, 20.0, 50.0, 23.0], 1)] {
+        for (beside, texts) in [("", 1), (styled.as_str(), 2)] {
+            let body = framed_object(1, 0, at, RED_FILL, "f") + beside;
+            let (art, notes) = tag_art(&symbol_text_document(false), &rim_style(""), &body);
+            let art = art.unwrap_or_else(|| panic!("{at:?}: the symbol was left out: {notes:?}"));
+            let (mut words, mut frames, mut paths_found) = (vec![], vec![], 0);
+            art.walk(&mut |n| match &n.kind {
+                NodeKind::Text(t) => {
+                    words.push(t.plain_text());
+                    frames.extend(n.type_path_shape());
+                }
+                NodeKind::Path { .. } => {
+                    paths_found += 1;
+                    frames.push(n.clone());
+                }
+                _ => {}
+            });
+            assert_eq!((words.len(), paths_found), (texts, paths), "{at:?}: {words:?} {notes:?}");
+            let [frame] = frames.as_slice() else { panic!("{at:?}: one painted frame: {frames:?} {notes:?}") };
+            // The symbol's space has y down, as the file writes its art.
+            let bounds = frame.geometric_bounds().unwrap();
+            let off = [bounds.x0, bounds.y0, bounds.x1, bounds.y1].iter().zip(at).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+            assert!(off < 0.01, "{at:?}: {bounds:?}");
+            assert_eq!(frame.appearance.fill_paint().color(), Some(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0)), "{at:?}");
+        }
+    }
+}
+
+#[test]
 fn type_in_a_symbol_that_lost_its_look_is_not_noted_beside_other_type_that_comes_in() {
     // GUARDS: which type is beside the copy is known by the ids of the symbol's art in the
     // document, not by those it was read with. Hidden or fully transparent type draws nothing beside it.

@@ -8,8 +8,8 @@ use super::slots::{
     TYPE_LEFT_OUT, collect_slots, extent, few, fill_slots, letters, see_through, text_objects, words,
 };
 use super::symbol_type::{
-    InstanceType, SYMBOL_TYPE_SHARED_PAGE, SymbolType, shows_instance_type, symbol_text_objects, symbol_type_made, symbols_hold_type,
-    take_symbol_type, without_instance_type,
+    InstanceType, SYMBOL_TYPE_SHARED_PAGE, SymbolType, shows_instance_type, symbol_objects, symbol_type_made, symbols_hold_type, take_symbol_type,
+    without_instance_type,
 };
 use super::{
     Affine, Arc, BTreeSet, Document, Node, NodeId, NodeKind, PathData, Rect, Scaling, Story, Structure, Texts, Unit, VariableKind, Vec2, ai,
@@ -852,8 +852,11 @@ pub(super) fn build_weighing(
         });
         // The symbols' type is made without the art's scale, which the styles are defined at.
         let scale = crate::import::ate::art_scale(to_doc);
-        let in_symbols = symbol_text_objects(&doc);
-        let in_symbols = symbol_made.iter().filter_map(|(story, frame, id)| Some((read.own_scale(*story, *frame)? / scale, in_symbols.get(id)?.1)));
+        let in_symbols = symbol_objects(&doc);
+        let in_symbols = symbol_made.iter().filter_map(|(story, frame, id)| {
+            let NodeKind::Text(t) = &in_symbols.get(id)?.kind else { return None };
+            Some((read.own_scale(*story, *frame)? / scale, &**t))
+        });
         let character_scales = crate::import::ate::linked_own_scales(kept.clone().chain(in_symbols.clone()), true);
         let own_scales = crate::import::ate::linked_own_scales(kept.chain(in_symbols), false);
         doc.char_styles = texts.character_style_defs(scale, &character_scales).into();
@@ -884,9 +887,10 @@ fn plain_type_note(
     if left.is_empty() {
         return None;
     }
-    let in_symbols = symbol_text_objects(doc);
+    let in_symbols = symbol_objects(doc);
     let filled = |slot: &NodeId| layers.get(slot).or_else(|| symbols.get(slot));
-    let type_of = |id: &NodeId| in_symbols.get(id).map(|(n, _)| *n).or_else(|| doc.node(*id).filter(|n| matches!(n.kind, NodeKind::Text(_))));
+    let object = |id: &NodeId| in_symbols.get(id).copied().or_else(|| doc.node(*id));
+    let type_of = |id: &NodeId| object(id).filter(|n| matches!(n.kind, NodeKind::Text(_)));
     let types = |f: &Filled| -> Vec<&Node> { f.text.iter().filter_map(|id| type_of(id).or_else(|| retyped.get(id).and_then(type_of))).collect() };
     let came_in = |slot: &NodeId| filled(slot).is_some_and(|f| !types(f).is_empty());
     // Anything left of the type beside a copy draws there, as other art in the look does: warped type
@@ -895,7 +899,7 @@ fn plain_type_note(
     // unless all their paints are hidden or fully transparent.
     let drawn = |slot: &NodeId| {
         filled(slot).is_some_and(|f| {
-            let objects = f.objects.iter().filter_map(|id| doc.node(*id));
+            let objects = f.objects.iter().filter_map(object);
             objects.chain(types(f)).map(paint_shows).max().is_some_and(|shows| shows != Some(false))
         })
     };
@@ -2845,13 +2849,13 @@ const DEEP_FRAME_UNPAINTED: &str = "the fill and the stroke of a text frame nest
 
 /// Where [`place_frame_paint`] put a frame it made a path of: in a group that takes the slot's place,
 /// or beside what takes it, where the depth limit merges that group away.
-enum PlacedFrame {
+pub(super) enum PlacedFrame {
     Group(NodeId),
     Beside(NodeId),
 }
 
 /// What each slot became (`filled`) holds its frame too.
-fn frames_join_slots(framed: Vec<(NodeId, PlacedFrame)>, filled: &mut std::collections::HashMap<NodeId, Filled>) {
+pub(super) fn frames_join_slots(framed: Vec<(NodeId, PlacedFrame)>, filled: &mut std::collections::HashMap<NodeId, Filled>) {
     for (slot, placed) in framed {
         let objects = &mut filled.entry(slot).or_default().objects;
         match placed {
@@ -2884,7 +2888,7 @@ fn parts_grouped(slot: &Node, parts: &[Arc<Node>]) -> bool {
 /// masks of their own, the frame is one of them, masked as they are. Where a group round them would take
 /// them past the depth limit, it is one of them with no group, or its paint is left out where they
 /// would be grouped for the slot's sake. The frames, by their slot.
-fn place_frame_paint(
+pub(super) fn place_frame_paint(
     doc: &mut Document,
     infos: &[SlotInfo],
     content: &mut [Content],
@@ -4950,7 +4954,7 @@ mod candidate_tests {
             ("characters that show", one_fill(true, 0.0), Paint::solid(Color::BLACK), false),
             ("no paint at all", Appearance::default(), Paint::None, false),
         ] {
-            for grouped in [true, false] {
+            for (grouped, in_symbol) in [(true, false), (false, false), (true, true), (false, true)] {
                 let mut doc = Document::new(100.0, 100.0);
                 let [plain, side, path, group] = [(); 4].map(|()| doc.alloc_id());
                 let frame = Node::path(path, craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), frame.clone());
@@ -4964,14 +4968,20 @@ mod candidate_tests {
                     layer.extend(framed);
                     vec![path, side]
                 };
+                if in_symbol {
+                    let art = Arc::new(Node::group(NodeId(1000), std::mem::take(layer)));
+                    doc.symbols.push(Symbol { name: "Tag".into(), art, dynamic: false });
+                }
                 let (plain_slot, side_slot) = (NodeId(1001), NodeId(1002));
                 let filled = std::collections::HashMap::from([
                     (plain_slot, Filled { text: vec![plain], objects: vec![plain] }),
                     (side_slot, Filled { text: vec![side], objects }),
                 ]);
                 let left = [ai::TypeLeftPlain { slot: plain_slot, beside: vec![side_slot] }];
-                let note = plain_type_note(&doc, &left, [&filled, &Default::default()], &Default::default());
-                assert_eq!(note.is_some(), noted, "{what}, grouped: {grouped}");
+                let none = std::collections::HashMap::new();
+                let filled = if in_symbol { [&none, &filled] } else { [&filled, &none] };
+                let note = plain_type_note(&doc, &left, filled, &Default::default());
+                assert_eq!(note.is_some(), noted, "{what}, grouped: {grouped}, in a symbol: {in_symbol}");
             }
         }
     }
