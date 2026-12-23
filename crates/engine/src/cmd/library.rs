@@ -1745,7 +1745,7 @@ fn to_library(s: &mut Session, p: &Value, cmd: &str, leave: bool) -> Result<Valu
     if leave {
         let left = match unflushed {
             // A power cut could still lose the items in `to`: they don't leave the other library.
-            Some(error) => Err(error.into()),
+            Some(error) => Err(EngineError::Other(format!("the items were not moved: {error}")).into()),
             None => s.libraries.change_noting(&from, |lib| {
                 lib.remove_items(&refs);
                 Ok(())

@@ -11037,7 +11037,7 @@ leaves that file damaged: the error names the copies of the new content and, unl
 file as it was, the session keeps the library as it was, and its next change writes the file whole again. A move whose
 first library's file is damaged this way leaves the items in both libraries. A library file that is written whole but
 whose folder can't be flushed counts as saved, except that a move doesn't take the items out of their library before the
-file of `to` is flushed. Like the other library edits, they are not document undo steps. `library.removeItem` and `library.moveItem` take several items too, as `items: [{kind, item}]` in place of `kind`
+file of `to` is flushed: when its folder can't be, the error says that the items were not moved. Like the other library edits, they are not document undo steps. `library.removeItem` and `library.moveItem` take several items too, as `items: [{kind, item}]` in place of `kind`
 and `item`; with `before` or `after` those are of one kind and land next to each other in the order given. In the
 panel, Shift-click and Ctrl/Cmd-click select several items without using them, and a right-click on one of them offers
 Copy To and Move To (submenus of the other libraries), Move to Group and Delete for the whole selection; the first two

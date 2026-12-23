@@ -533,6 +533,7 @@ pub(crate) fn write_file(path: &str, bytes: &[u8]) -> Result<()> {
 
 /// What a write that failed left at its path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) enum Left {
     /// The file as it was, or none where there was none.
     Unchanged,

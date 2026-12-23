@@ -1820,6 +1820,10 @@ fn a_move_or_copy_keeps_the_items_in_a_file_however_a_save_fails() {
             for left in writes.iter().flatten().filter(|left| **left == Left::Damaged) {
                 assert!(e.to_string().contains(&format!("the write left {left:?}")), "{case}: {e}");
             }
+            // The flush error alone says that the file was written.
+            if writes.first() == Some(&unflushed) {
+                assert!(e.to_string().contains("the items were not moved"), "{case}: {e}");
+            }
         }
         let mut t = session();
         t.libraries.set_dir(Some(folder));
