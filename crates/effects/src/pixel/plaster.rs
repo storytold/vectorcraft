@@ -181,8 +181,8 @@ fn whole_means(src: &[f32], out: &mut [f32], len: usize, r: usize) {
 /// Light a surface `high` over the pixels (0..1 each, as high as white where there is no art) from
 /// the top of the page as strongly as `gain` says, and give each pixel the value it shows in its
 /// own hue. Alpha stays. `point` is how long a point of the light's reach is: less than 1 for a
-/// pattern scaled below the smallest the dialog offers. The light changes a tone as much as
-/// [`takes`] says.
+/// pattern scaled below the smallest the dialog offers. The surface and the light change a tone as
+/// much as [`takes`] says; its neighbours are lit by the whole surface.
 fn light_from_above(px: &mut [[u8; 4]], space: &PixelSpace, place: &Place, value: &[f32], high: &[f32], (gain, point): (f64, f64)) {
     let (w, h) = (place.w, place.h);
     let (across, step) = (ACROSS * point, STEP * point);
@@ -208,7 +208,8 @@ fn light_from_above(px: &mut [[u8; 4]], space: &PixelSpace, place: &Place, value
         }
         let (x, y) = (x as i64, y as i64);
         let slope = at(x + dx, y + dy) - at(x - dx, y - dy);
-        let shown = (f64::from(*own) + gain * slope * takes(space, f64::from(*v))).clamp(0.0, 1.0) as f32;
+        let tone = f64::from(*v);
+        let shown = (tone + (f64::from(*own) - tone + gain * slope) * takes(space, tone)).clamp(0.0, 1.0) as f32;
         // Near black a colour has no hue to speak of: the light added to it is white.
         let added = (shown - v).max(0.0) * (1.0 - v / 0.12).max(0.0);
         let c = straight(*p).map(|c| if *v > 0.0 { c / v * (shown - added) + added } else { shown });
@@ -285,13 +286,13 @@ pub(super) fn craquelure(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSp
             if px.get(i).is_none_or(|p| p[3] == 0) {
                 return 1.0;
             }
-            let m = f64::from(*v) + relief * f64::from(m - v) * takes(space, f64::from(*v));
+            let m = f64::from(*v) + relief * f64::from(m - v);
             let q = place.at(i % w, i / w);
             let detail = f64::from(near.get(i).copied().unwrap_or(0.0) - far.get(i).copied().unwrap_or(0.0));
             let shift = (CRACK_FOLLOW * detail).clamp(-CRACK_SHIFT, CRACK_SHIFT);
             let (x, y) = (q.x + shift, q.y + shift);
             let crack = cracks_along(SALT_CRACKS, x, y, step, place.px).max(cracks_along(SALT_CRACKS + 100, y, x, step, place.px));
-            (m + (top * m.powf(power) - m) * crack * takes(space, m)) as f32
+            (m + (top * m.powf(power) - m) * crack) as f32
         })
         .collect();
     light_from_above(px, space, &place, &value, &high, (relief, 1.0));
@@ -305,17 +306,21 @@ fn tile_point(tile: f64, grout: f64) -> f64 {
 
 /// How much of the pixel at `b` across and `a` along the grout lines of pattern `salt` is grout:
 /// lines `grout` wide between tiles `tile` wide, eaten into the tiles unevenly on both sides. A
-/// pixel that spans several lines takes the mean of as many parts of it, up to 8.
+/// pixel that spans several lines takes the mean at as many places in it, up to 8, of the share over
+/// the whole distance from line to line.
 pub(super) fn grout_along(salt: u64, a: f64, b: f64, tile: f64, grout: f64, px: f64) -> f64 {
-    let parts = (px / (tile + grout)).ceil().clamp(1.0, 8.0);
-    let part = px / parts;
-    let from = 0.5 * (part - px);
-    let covers = (0..parts as u32).map(|k| from + f64::from(k) * part).map(|t| grout_part(salt, a + t, b + t, tile, grout, part));
-    covers.sum::<f64>() / parts
+    let pitch = tile + grout;
+    if px <= pitch {
+        return grout_near(salt, a, b, tile, grout, px);
+    }
+    let places = (px / pitch).ceil().min(8.0);
+    let apart = px / places;
+    let covers = (0..places as u32).map(|k| (f64::from(k) + 0.5) * apart - 0.5 * px).map(|t| grout_near(salt, a + t, b + t, tile, grout, pitch));
+    covers.sum::<f64>() / places
 }
 
-/// [`grout_along`] for a pixel, or a part of one, that spans about one line at most.
-fn grout_part(salt: u64, a: f64, b: f64, tile: f64, grout: f64, px: f64) -> f64 {
+/// [`grout_along`] for a pixel that spans one line at most.
+fn grout_near(salt: u64, a: f64, b: f64, tile: f64, grout: f64, px: f64) -> f64 {
     let pitch = tile + grout;
     let Some(j0) = cell(b / pitch + 0.5) else { return 0.0 };
     // The raggedness leaves a fifth of thin grout at least, so its lines don't break off.
@@ -333,10 +338,8 @@ fn grout_part(salt: u64, a: f64, b: f64, tile: f64, grout: f64, px: f64) -> f64 
             0.45 * grout + bite * drift(salt + side, a / (0.42 * pitch), j).max(0.0) + rag * (drift(salt + 2 + side, a / ragged, j).round() - 0.8);
         if grout < px || 2.0 * edge < px {
             // Lines thinner than a pixel, here or everywhere, shade every pixel they cross, by their
-            // share of it. A pixel that spans several lines holds as large a share of grout as one
-            // pitch does.
-            let across = px.min(pitch);
-            let within = |edge: f64| ((edge - off.abs()) / across + 0.5).clamp(0.0, 1.0);
+            // share of it.
+            let within = |edge: f64| ((edge - off.abs()) / px + 0.5).clamp(0.0, 1.0);
             cover += within(edge) - within(-edge);
         } else {
             cover = cover.max(hard(edge - off.abs(), px));
@@ -367,7 +370,7 @@ pub(super) fn mosaic_tiles(px: &mut [[u8; 4]], w: usize, h: usize, space: &Pixel
             let down = grout_along(SALT_TILES + 100, q.y, q.x, tile, grout, place.px);
             let sunk = along + down - along * down;
             let v = f64::from(*v);
-            (v + (top * v.powf(1.45) - v) * sunk * takes(space, v)) as f32
+            (v + (top * v.powf(1.45) - v) * sunk) as f32
         })
         .collect();
     light_from_above(px, space, &place, &value, &high, (1.0, tile_point(tile, grout)));
@@ -468,7 +471,7 @@ pub(super) fn patchwork(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpa
         }
         let colour = brightened(mean.map(|v| v.min(1.0)));
         let height = height(colour);
-        Patch { colour, height: height + PATCH_UNEVEN * takes(space, height) * (rand(SALT_PATCH, i, j, 0) - 0.5) }
+        Patch { colour, height: height + PATCH_UNEVEN * (rand(SALT_PATCH, i, j, 0) - 0.5) }
     };
     // Every row of pixels crosses the same squares as the one above it: they are kept.
     let mut made = HashMap::new();

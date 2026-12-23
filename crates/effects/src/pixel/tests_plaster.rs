@@ -296,6 +296,33 @@ fn relief_adds_no_black_ink_beside_black_ink() {
     }
 }
 
+/// A light tint of black ink takes a part of the relief's shade, in proportion to its ink.
+#[test]
+fn light_tints_of_black_ink_take_a_part_of_the_shade() {
+    let tint = 230u8;
+    for id in ["texture.craquelure", "texture.mosaicTiles"] {
+        let darker = |channels| {
+            let mut d = image(|_, _| grey(tint));
+            fx(id, json!({})).apply(&mut d, W, W, &PixelSpace { channels, ..space() });
+            d.as_chunks::<4>().0.iter().map(|p| f64::from(tint.saturating_sub(p[0]))).sum::<f64>()
+        };
+        // 4 times its ink: 39% of the shade.
+        let part = darker(Channels::KPlane) / darker(Channels::Rgb);
+        assert!((0.33..0.45).contains(&part), "{id}: {part}");
+    }
+}
+
+/// A white line in black ink, which stays white, doesn't light the ink beside it: Craquelure's
+/// surface is as high there as around it.
+#[test]
+fn craquelure_keeps_thin_lines_in_black_ink_thin() {
+    let mut d = image(|_, y| grey(if y == 40 { 255 } else { 0 }));
+    let p = json!({"crackSpacing": 100, "crackBrightness": 10});
+    fx("texture.craquelure", p).apply(&mut d, W, W, &PixelSpace { channels: Channels::KPlane, ..space() });
+    let (line, beside) = (row(&d, 40), row(&d, 39).max(row(&d, 41)));
+    assert!(line == 255.0 && beside < 20.0, "{line} on the line, {beside} beside it");
+}
+
 #[test]
 fn craquelure_fills_in_specks_and_thin_lines() {
     let src = image(|x, y| if y == 40 || (x, y) == (20, 60) { grey(0) } else { grey(255) });
@@ -451,17 +478,18 @@ fn mosaic_grout_keeps_its_share_zoomed_out() {
 /// Pixels that span several grout lines hold nearly the same share of grout: they average the lines.
 #[test]
 fn mosaic_grout_is_even_where_pixels_span_several_lines() {
-    let (tile, grout) = (12.0, 3.0);
     // How far the pixels' shares lie from their mean, as a share of it.
-    let uneven = |lines: f64| {
+    let uneven = |(tile, grout): (f64, f64), lines: f64| {
         let px = lines * (tile + grout);
         let shares: Vec<f64> =
             (0..400).map(|k| plaster::grout_along(88, 7.0 + px * f64::from(k % 20), px * f64::from(k / 20), tile, grout, px)).collect();
         let mean = shares.iter().sum::<f64>() / shares.len() as f64;
         shares.iter().map(|s| (s - mean).abs()).sum::<f64>() / shares.len() as f64 / mean
     };
-    let (one, several) = (uneven(1.0), uneven(6.5));
-    assert!(several < 0.6 * one, "{several} over several lines, {one} over one");
+    for (sizes, lines, most) in [((12.0, 3.0), 1.5, 0.35), ((12.0, 3.0), 6.5, 0.2), ((2.0, 15.0), 1.5, 0.1)] {
+        let uneven = uneven(sizes, lines);
+        assert!(uneven < most, "{sizes:?} at {lines} lines a pixel: {uneven}");
+    }
 }
 
 /// Thin grout is ragged too, but its lines run on without a gap, drawn finer than a pixel or not.
