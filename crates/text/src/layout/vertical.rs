@@ -120,24 +120,35 @@ fn place_tcy_block(g: &mut [SGlyph], em: f64, (up, right): (f64, f64), whole: bo
 
 /// Half an em of `g`'s size when it is full-width Japanese punctuation of kind `kind` (its
 /// advance an em, give or take a tenth), the space that mojikumi can take off. Not inside a
-/// tate-chu-yoko or warichu block, which is set as one piece.
-pub(super) fn punct_half(g: &SGlyph, kind: Punct) -> Option<f64> {
+/// tate-chu-yoko or warichu block, which is set as one piece. In `vertical` type the em is the one
+/// the glyph's length down the column is measured in ([`em_along`]).
+pub(super) fn punct_half(g: &SGlyph, kind: Punct, vertical: bool) -> Option<f64> {
     // A glyph Proportional Metrics re-spaced has no empty half left to take off (#966).
     if punct(g.ch)? != kind || g.tcy.is_some() || g.wari.is_some() || g.proportional {
         return None;
     }
     let em = g.face.units_per_em();
-    ((g.face.advance(g.gid) - em).abs() <= em * 0.1).then_some(em * 0.5 * g.sx)
+    ((g.face.advance(g.gid) - em).abs() <= em * 0.1).then(|| 0.5 * em_along(g, vertical))
 }
 
 /// A quarter em of `g`'s size when it is a full-width Japanese middle dot (・, its advance an em,
-/// give or take a tenth): the space on each side of the dot that a Mojikumi set can take off.
-pub(super) fn dot_quarter(g: &SGlyph) -> Option<f64> {
+/// give or take a tenth): the space on each side of the dot that a Mojikumi set can take off, in
+/// the em [`punct_half`] takes in `vertical` type.
+pub(super) fn dot_quarter(g: &SGlyph, vertical: bool) -> Option<f64> {
     if g.ch != '・' || g.tcy.is_some() || g.proportional {
         return None;
     }
     let em = g.face.units_per_em();
-    ((g.face.advance(g.gid) - em).abs() <= em * 0.1).then_some(em * 0.25 * g.sx)
+    ((g.face.advance(g.gid) - em).abs() <= em * 0.1).then(|| 0.25 * em_along(g, vertical))
+}
+
+/// `g`'s em along the line, which Mojikumi's half widths and a push-in measure in: at its
+/// Horizontal Scale, or at its Vertical Scale when it stands upright in `vertical` type, where that
+/// scale sets its length down the column ([`upright_cell`]). A tate-chu-yoko glyph is set across
+/// the column.
+pub(super) fn em_along(g: &SGlyph, vertical: bool) -> f64 {
+    let down_the_column = vertical && g.tcy.is_none() && stands_upright(g);
+    g.face.units_per_em() * if down_the_column { g.sy } else { g.sx }
 }
 
 /// What a paragraph's Mojikumi set does to its characters. The five predefined sets other than
@@ -188,17 +199,17 @@ impl MojikumiRules {
 /// YakumonoHankaku: every full-width opening bracket loses the half-em space before it, every
 /// closing bracket, comma and full stop the half-em space after it, and every middle dot a quarter
 /// em on each side. Returns which glyphs lost the space after them (a line ending in one takes
-/// nothing more off).
-pub(super) fn halve_punctuation(sg: &mut [SGlyph]) -> Vec<bool> {
+/// nothing more off). `vertical`: the type is vertical ([`punct_half`]).
+pub(super) fn halve_punctuation(sg: &mut [SGlyph], vertical: bool) -> Vec<bool> {
     let mut lost_after = vec![false; sg.len()];
     for (g, lost) in sg.iter_mut().zip(lost_after.iter_mut()) {
-        if let Some(h) = punct_half(g, Punct::Closing) {
+        if let Some(h) = punct_half(g, Punct::Closing, vertical) {
             g.adv -= h;
             *lost = true;
-        } else if let Some(h) = punct_half(g, Punct::Opening) {
+        } else if let Some(h) = punct_half(g, Punct::Opening, vertical) {
             g.adv -= h;
             g.lead += h;
-        } else if let Some(q) = dot_quarter(g) {
+        } else if let Some(q) = dot_quarter(g, vertical) {
             g.adv -= 2.0 * q;
             g.lead += q;
             *lost = true;
@@ -210,8 +221,8 @@ pub(super) fn halve_punctuation(sg: &mut [SGlyph]) -> Vec<bool> {
 /// Mojikumi (JLREQ 3.1.4): consecutive punctuation shares one half-em space. A closing bracket,
 /// comma or full stop followed by punctuation loses the space after it; an opening bracket after
 /// another loses the space before it. Returns which glyphs lost the space after them (a line
-/// ending in one takes nothing more off).
-pub(super) fn compress_punctuation(sg: &mut [SGlyph]) -> Vec<bool> {
+/// ending in one takes nothing more off). `vertical`: the type is vertical ([`punct_half`]).
+pub(super) fn compress_punctuation(sg: &mut [SGlyph], vertical: bool) -> Vec<bool> {
     let mut lost_after = vec![false; sg.len()];
     for j in 1..sg.len() {
         let (before, after) = sg.split_at_mut(j);
@@ -219,13 +230,13 @@ pub(super) fn compress_punctuation(sg: &mut [SGlyph]) -> Vec<bool> {
         if punct(b.ch).is_none() {
             continue;
         }
-        if let Some(h) = punct_half(a, Punct::Closing) {
+        if let Some(h) = punct_half(a, Punct::Closing, vertical) {
             a.adv -= h;
             if let Some(l) = lost_after.get_mut(j - 1) {
                 *l = true;
             }
         } else if punct(a.ch) == Some(Punct::Opening)
-            && let Some(h) = punct_half(b, Punct::Opening)
+            && let Some(h) = punct_half(b, Punct::Opening, vertical)
         {
             b.adv -= h;
             b.lead += h;
@@ -319,12 +330,10 @@ pub(super) fn align_shift(g: &SGlyph, a: vectorcraft_doc::CharAlign, line_em: f6
 }
 
 /// The length an upright glyph takes down the column before tracking and justification: its
-/// vertical advance (the font's vertical metrics), else its advance, at least one em.
+/// vertical advance (the font's vertical metrics), else its advance, at least one em
+/// ([`upright_extent`]), at its Vertical Scale, which draws the glyph's height down the column.
 pub(super) fn upright_cell(g: &SGlyph) -> f64 {
-    match g.face.vertical_glyph(g.gid) {
-        Some((advance, _)) => advance * g.sy,
-        None => (g.face.advance(g.gid) * g.sx).max(g.face.units_per_em() * g.sx),
-    }
+    upright_extent(g).0 * g.sy
 }
 
 /// An upright glyph's cell in font units, as [`upright_cell`] and [`upright_centre`] place it before
@@ -343,11 +352,22 @@ pub(super) fn upright_extent(g: &SGlyph) -> (f64, f64) {
 
 /// Height above the baseline (line space) of the centre of an upright glyph's `cell`, the point it
 /// turns about: from the font's vertical metrics, the cell hanging from the glyph's vertical origin;
-/// else the centre of the ideographic em box ([`EM_CENTER`] of the size `em`).
-pub(super) fn upright_centre(g: &SGlyph, cell: f64, em: f64) -> f64 {
+/// else the centre of the ideographic em box ([`EM_CENTER`] of the glyph's em at its Vertical Scale).
+pub(super) fn upright_centre(g: &SGlyph, cell: f64) -> f64 {
     match g.face.vertical_glyph(g.gid) {
         Some((_, origin)) => origin * g.sy - cell * 0.5,
-        None => EM_CENTER * em,
+        None => EM_CENTER * g.face.units_per_em() * g.sy,
+    }
+}
+
+/// How far down (line space) an upright glyph of a character of size `em` moves once it has turned
+/// about its [`upright_centre`], so that the column's centre line runs through it: without vertical
+/// metrics that line is [`EM_CENTER`] of `em` above the baseline at any Vertical Scale. Nothing for
+/// a glyph with vertical metrics.
+pub(super) fn upright_across(g: &SGlyph, em: f64) -> f64 {
+    match g.face.vertical_glyph(g.gid) {
+        Some(_) => 0.0,
+        None => EM_CENTER * (g.face.units_per_em() * g.sy - em),
     }
 }
 
