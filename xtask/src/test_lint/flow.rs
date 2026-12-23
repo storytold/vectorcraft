@@ -1,9 +1,10 @@
 //! Where a value in a test comes from: the `let` or the parameter behind a name, and the functions
 //! and closures of a file with their calls.
 
+use super::shared_process::{Scope, type_head};
 use super::{
-    angle_end, arm_binding, block_close, calls_at, closure_binding, closure_body_end, closure_param_patterns, closure_params_end, for_binding,
-    is_assignment, is_ident, item_at, let_binding, let_pattern_end, matching, skip_ws, split_args, statement_end, words,
+    File, angle_end, arm_binding, block_close, calls_at, closure_binding, closure_body_end, closure_param_patterns, closure_params_end, for_binding,
+    is_assignment, is_ident, item_at, let_binding, let_pattern_end, matching, skip_turbofish, skip_ws, split_args, statement_end, words,
 };
 
 pub(super) type Span = (usize, usize);
@@ -24,8 +25,8 @@ pub(super) struct Callable {
     pub(super) span: Span,
     /// The body.
     pub(super) body: Span,
-    /// The code that can call it by its name.
-    scope: Span,
+    /// The code that can call a closure by its name. `None` for a function: see [`called`].
+    scope: Option<Span>,
 }
 
 /// Where the value of a name comes from.
@@ -57,7 +58,7 @@ pub(super) fn callables(m: &[u8]) -> Vec<Callable> {
             params: names(list + 1, matching(m, list)?),
             span: (at, close),
             body: (open, close),
-            scope: (0, m.len()),
+            scope: None,
         })
     });
     let closures = words(m, b"let", 0, m.len()).into_iter().filter_map(|at| {
@@ -65,7 +66,7 @@ pub(super) fn callables(m: &[u8]) -> Vec<Callable> {
         let pipe = if m[from..].starts_with(b"move") { skip_ws(m, from + "move".len()) } else { from };
         let list = closure_params_end(m, pipe, to).filter(|_| m.get(pipe) == Some(&b'|'))?;
         let close = closure_body_end(m, pipe, to)?;
-        Some(Callable { name, params: names(pipe + 1, list), span: (at, close), body: (list, close), scope: (to, block_close(m, at)) })
+        Some(Callable { name, params: names(pipe + 1, list), span: (at, close), body: (list, close), scope: Some((to, block_close(m, at))) })
     });
     functions.chain(closures).collect()
 }
@@ -88,21 +89,74 @@ pub(super) fn holder(all: &[Callable], at: usize) -> Option<usize> {
     (0..all.len()).filter(|&i| all[i].body.0 <= at && at <= all[i].body.1).max_by_key(|&i| all[i].body.0)
 }
 
-/// The arguments of each call of `callee` by its name, with the offset of the name.
-pub(super) fn calls_of(m: &[u8], callee: &Callable) -> Vec<(usize, Vec<Span>)> {
-    calls_at(m, callee.scope.0, callee.scope.1)
+/// The index in `all` of what the call of `name` at `at` runs: the closure of that name in scope, or
+/// the function. When the file has several functions of the name, its modules and imports lead to the
+/// one, and a call that they do not lead to one is left out. Two that a `cfg` tells apart are both given.
+pub(super) fn called(file: &File, all: &[Callable], name: &str, at: usize) -> Vec<usize> {
+    let m = &file.m;
+    let start = path_start(m, at);
+    let named: Vec<usize> = (0..all.len()).filter(|&i| all[i].name == name).collect();
+    let seen = |i: &usize| all[*i].scope.is_some_and(|(from, to)| start == at && from <= at && at < to);
+    if let Some(nearest) = named.iter().copied().filter(seen).max_by_key(|&i| all[i].scope) {
+        return vec![nearest];
+    }
+    let functions: Vec<usize> = named.into_iter().filter(|&i| all[i].scope.is_none()).collect();
+    if functions.len() < 2 {
+        return functions;
+    }
+    let scope = Scope::of_functions(file, name);
+    let path = format!("{}{name}", String::from_utf8_lossy(&m[start..at]));
+    let led = scope.leads_to(file, &path, at);
+    let found: Vec<usize> =
+        functions.iter().copied().filter(|&i| led.as_ref().is_some_and(|led| scope.declared(file, name, all[i].span.0) == *led)).collect();
+    if !found.is_empty() {
+        return found;
+    }
+    // `Kit::put(…)`, or `Self::put(…)` in an `impl` or the `trait` of the type.
+    let kind = match path.rsplit("::").nth(1) {
+        Some("Self") => all.iter().filter(|c| c.span.0 < at && at < c.span.1).find_map(|c| type_head(m, c.span.0)).map(|head| type_name(m, head)),
+        kind => kind.map(str::to_owned),
+    };
+    let Some(kind) = kind.filter(|kind| !kind.is_empty()) else { return vec![] };
+    let of_type = |i: &usize| type_head(m, all[*i].span.0).is_some_and(|(from, open)| !words(m, kind.as_bytes(), from, open).is_empty());
+    let found: Vec<usize> = functions.into_iter().filter(of_type).collect();
+    // Two of one type name, each in a module of its own, are not told apart.
+    if found.len() == 1 { found } else { vec![] }
+}
+
+/// The `Kit` of the head `impl<T> Case for a::Kit<T>`, `impl a::Kit` or `trait Kit`.
+fn type_name(m: &[u8], (from, open): Span) -> String {
+    let end = |word: &[u8]| words(m, word, from, open).last().map(|&at| at + word.len());
+    let after = end(b"for").or_else(|| end(b"impl")).or_else(|| end(b"trait")).map_or(open, |at| skip_ws(m, at));
+    let start = if m[after] == b'<' { skip_ws(m, angle_end(m, after)) } else { after };
+    let path = m[start.min(open)..open].split(|&c| !is_ident(c) && c != b':').next().unwrap_or_default();
+    String::from_utf8_lossy(path.rsplit(|&c| c == b':').next().unwrap_or_default()).into_owned()
+}
+
+/// Where the path that ends with the name at `at` starts: `a::b::name`.
+pub(super) fn path_start(m: &[u8], at: usize) -> usize {
+    at - m[..at].iter().rev().take_while(|&&c| is_ident(c) || c == b':').count()
+}
+
+/// The arguments of each call of the function or closure `callee` of `all`, with the offset of the name.
+pub(super) fn calls_of(file: &File, all: &[Callable], callee: usize) -> Vec<(usize, Vec<Span>)> {
+    let (m, own) = (&file.m, &all[callee].name);
+    let (from, to) = all[callee].scope.unwrap_or((0, m.len()));
+    calls_at(m, from, to)
         .into_iter()
-        .filter(|(at, name, method)| !method && *name == callee.name && !m[..*at].trim_ascii_end().ends_with(b"fn"))
+        .filter(|(at, name, method)| {
+            !method && name == own && !m[..*at].trim_ascii_end().ends_with(b"fn") && called(file, all, own, *at).contains(&callee)
+        })
         .map(|(at, _, _)| (at, arguments(m, at)))
         .collect()
 }
 
-/// The arguments of the call whose name starts at `at`.
+/// The arguments of the call whose name starts at `at`, after its generic arguments.
 pub(super) fn arguments(m: &[u8], at: usize) -> Vec<Span> {
-    let open = (at..m.len()).find(|&i| !is_ident(m[i]) && !m[i].is_ascii_whitespace());
-    open.filter(|&open| m[open] == b'(')
-        .and_then(|open| Some((open, matching(m, open)?)))
-        .map_or(vec![], |(open, close)| split_args(m, open + 1, close))
+    let name = m[at..].iter().take_while(|&&c| is_ident(c) || c >= 0x80).count();
+    let open = skip_turbofish(m, skip_ws(m, at + name));
+    let close = matching(m, open).filter(|_| m[open] == b'(');
+    close.map_or(vec![], |close| split_args(m, open + 1, close))
 }
 
 /// Where the value of `name` at `pos` comes from. `None` for a name that a loop, a `match` arm, a
@@ -165,8 +219,8 @@ pub(super) fn locals(m: &[u8], (from, to): Span) -> Vec<(usize, String)> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::mask;
-    use super::{Source, callables, calls_of, holder, locals, source};
+    use super::super::{File, mask};
+    use super::{Source, arguments, callables, calls_of, holder, locals, source};
 
     const SRC: &str = "fn helper(first: u8, key: &str) {\n    use_it(key);\n}\n\
          fn test() {\n    let own = \"a\";\n    let make = move |key: &str| place(key);\n    make(own);\n    \
@@ -186,8 +240,38 @@ mod tests {
         assert_eq!(source(&m, &all, "last", at("helper(2, ")), None, "it gets another value");
         assert_eq!(holder(&all, at("place(")), Some(2));
         assert_eq!(holder(&all, at("helper(1, ")), Some(1));
-        let calls: Vec<_> = calls_of(&m, &all[0]).into_iter().map(|(_, args)| args.len()).collect();
+        let calls: Vec<_> = calls_of(&File::new("src/tests.rs", SRC), &all, 0).into_iter().map(|(_, args)| args.len()).collect();
         assert_eq!(calls, [2, 2]);
+    }
+
+    /// Four functions `seed`, one of them in an `impl`, and a closure of that name.
+    #[test]
+    fn a_call_runs_the_function_that_its_module_and_imports_lead_to() {
+        let src = "fn seed() {}\nmod a {\n    pub fn seed() {}\n    fn t() {\n        seed();\n        super::seed();\n    }\n}\n\
+             mod b {\n    use super::*;\n    fn t() {\n        seed();\n        a::seed();\n    }\n}\n\
+             mod c {\n    use super::a::seed;\n    fn t() {\n        seed();\n    }\n}\n\
+             mod d {\n    use crate::far::seed;\n    fn t() {\n        seed();\n    }\n}\n\
+             impl Kit {\n    fn seed() {}\n    fn t() {\n        seed();\n    }\n}\n\
+             fn t() {\n    fn seed() {}\n    seed();\n    {\n        let seed = |n: u8| n;\n        seed(1);\n    }\n    \
+             b::seed();\n    list::<u8>().seed();\n    Kit::seed();\n    Case::seed();\n}\n\
+             impl<T: Copy> Case for self::Kit<T> {\n    fn u() {\n        Self::seed();\n    }\n}\n\
+             impl Case {\n    fn u() {\n        Self::seed();\n    }\n}\nmod e {\n    use super::Kit;\n    fn t() {\n        Kit::seed();\n    }\n}\n";
+        let file = File::new("src/tests.rs", src);
+        let all = callables(&file.m);
+        let calls = |i: usize| calls_of(&file, &all, i).into_iter().map(|(at, _)| file.lines.of(at)).collect::<Vec<_>>();
+        let of = |line: usize| all.iter().position(|c| c.name == "seed" && file.lines.of(c.span.0) == line).unwrap();
+        assert_eq!(calls(of(1)), [6, 12, 31, 41], "the one of the file");
+        assert_eq!(calls(of(3)), [5, 13, 19], "the one of `a`");
+        assert_eq!(calls(of(29)), [43, 48, 59], "the one of the `impl` needs the name of its type");
+        assert_eq!(calls(of(35)), [36], "the one in the function");
+        assert_eq!(calls(of(38)), [39], "the closure");
+    }
+
+    #[test]
+    fn a_call_with_generic_arguments_keeps_its_arguments() {
+        let m = b"file::<u8>(1, two) file :: < Vec<(u8, u8)> > (1) file::other(1) file!(1)";
+        let given = |at: usize| arguments(m, at).len();
+        assert_eq!([given(0), given(19), given(49), given(64)], [2, 1, 0, 0]);
     }
 
     #[test]

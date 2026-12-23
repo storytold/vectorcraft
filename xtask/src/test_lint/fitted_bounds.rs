@@ -76,7 +76,9 @@ fn exact(m: &[u8], all: &[Callable], span: Span) -> bool {
             let Some(open) = m[rest..to].iter().position(|&c| c == b'(').map(|p| rest + p) else { return false };
             norm(&m[rest..open]) == "::new"
                 && matching(m, open).is_some_and(|close| {
-                    m[open + 1..close].iter().any(u8::is_ascii_digit) && !m[open + 1..close].iter().any(|c| c.is_ascii_alphabetic())
+                    // A number starts with a digit: `30.0`, `3e1`, `30.0f64`. A name does not.
+                    let mut parts = m[open + 1..close].split(|&c| !is_ident(c)).filter(|part| !part.is_empty()).peekable();
+                    parts.peek().is_some() && parts.all(|part| part[0].is_ascii_digit())
                 })
         })
     };
@@ -207,6 +209,7 @@ mod tests {
             "assert!(image.geometric_bounds() == Some(Rect::new(30.0, 0.0, 40.0, 10.0)));",
             "let b = image.geometric_bounds().unwrap();\nassert_eq!(b, Rect::new(30.0, 0.0, 40.0, 10.0));",
             "for n in [1] {\nassert_eq!(image.children().unwrap()[n].geometric_bounds(), Some(Rect::new(30.0, 0.0, 40.0, 10.0)));\n}",
+            "assert_eq!(image.geometric_bounds(), Some(Rect::new(3e1, -1.5e-9, 40.0f64, 1_0.0_f64)));",
         ] {
             assert_eq!(in_test(&format!("{PROJECTED}{compare}")), 1, "{compare}");
         }
@@ -225,6 +228,7 @@ mod tests {
             "assert_ne!(image.geometric_bounds(), Some(Rect::new(0.0, 0.0, 10.0, 10.0)));",
             "assert_eq!(square.geometric_bounds(), Some(Rect::new(0.0, 0.0, 10.0, 10.0)));",
             "assert!(image.geometric_bounds().is_some());",
+            "assert_eq!(image.geometric_bounds(), Some(Rect::new(30.0, 0.0, e1, 10.0)));",
         ] {
             assert_eq!(in_test(&format!("{PROJECTED}{compare}")), 0, "{compare}");
         }

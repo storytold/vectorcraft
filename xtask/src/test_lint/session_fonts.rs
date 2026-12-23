@@ -14,7 +14,7 @@
 
 use std::collections::BTreeSet;
 
-use super::flow::{Callable, Source, Span, arguments, callables, calls_of, holder, locals, source};
+use super::flow::{Callable, Source, Span, arguments, callables, called, calls_of, holder, locals, source};
 use super::{File, Hit, Rule, TestFn, calls_at, contains, norm, statement_start};
 
 /// Ways to name composite fonts.
@@ -28,8 +28,10 @@ const STEPS: usize = 8;
 
 pub(super) fn hits(file: &File) -> Vec<Hit> {
     let m = &file.m;
-    let names = |span: Span, names: &[&[u8]]| names.iter().any(|name| contains(&file.src[span.0..span.1], name));
-    if !names((0, m.len()), COMPOSITE) || !contains(m, b"FontDb::global") {
+    // The name of a command (`type.compositeFonts`) is in a string.
+    let composite = |(from, to): Span| COMPOSITE.iter().any(|name| contains(&file.src[from..to], name));
+    let lends = |(from, to): Span| LENDS.iter().any(|name| contains(&m[from..to], name));
+    if !composite((0, m.len())) || !contains(m, b"FontDb::global") {
         return vec![];
     }
     let all = callables(m);
@@ -44,7 +46,7 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
     let mut hits = vec![];
     for t in &file.tests {
         let body = (t.open, t.close);
-        if !names(body, COMPOSITE) || names(body, LENDS) {
+        if !composite(body) || lends(body) {
             continue;
         }
         // What the test lays out, by the place that names it.
@@ -52,18 +54,18 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
         // The functions that lay out for the test: one that loses its loan is a change of the test.
         let mut through = vec![];
         for &at in &layouts {
-            let Some(own) = holder(&all, at).map(|i| &all[i]) else { continue };
-            if own.body == body {
+            let Some(own) = holder(&all, at) else { continue };
+            if all[own].body == body {
                 laid_out.push((at, arguments(m, at)));
-            } else if !names(own.span, LENDS) {
-                laid_out.extend(calls_of(m, own).into_iter().filter(|(call, _)| t.open < *call && *call < t.close));
-                through.push(own.span);
+            } else if !lends(all[own].span) {
+                laid_out.extend(calls_of(file, &all, own).into_iter().filter(|(call, _)| t.open < *call && *call < t.close));
+                through.push(all[own].span);
             }
         }
         laid_out.sort_unstable();
         let mut sessions = BTreeSet::new();
         let second = laid_out.into_iter().find(|(_, given)| {
-            sessions.extend(given.iter().filter_map(|&span| session(m, &all, t, span, 0)));
+            sessions.extend(given.iter().filter_map(|&span| session(file, &all, t, span, 0)));
             sessions.len() > 1
         });
         if let Some((at, _)) = second {
@@ -80,10 +82,11 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
 }
 
 /// Where the session that the expression reads is made: the value of the `let` it goes back to.
-fn session(m: &[u8], all: &[Callable], t: &TestFn, span: Span, steps: usize) -> Option<usize> {
+fn session(file: &File, all: &[Callable], t: &TestFn, span: Span, steps: usize) -> Option<usize> {
     if steps > STEPS {
         return None;
     }
+    let m = &file.m;
     locals(m, span).into_iter().find_map(|(at, name)| {
         let Some(Source::Let(value)) = source(m, all, &name, at) else { return None };
         if value.0 < t.open {
@@ -91,13 +94,13 @@ fn session(m: &[u8], all: &[Callable], t: &TestFn, span: Span, steps: usize) -> 
         }
         let made = calls_at(m, value.0, value.1).first().is_some_and(|(call, name, method)| {
             // `Session::new()`, or a function of the file that gives a session.
-            let gives = all.iter().find(|c| c.name == *name).is_some_and(|c| {
-                let head = norm(&m[statement_start(m, 0, c.span.0)..c.body.0]);
-                head.ends_with("->Session") && c.span.0 != value.0
+            let gives = called(file, all, name, *call).into_iter().any(|i| {
+                let c = &all[i];
+                norm(&m[statement_start(m, 0, c.span.0)..c.body.0]).ends_with("->Session") && c.span.0 != value.0
             });
             !method && (gives || name == "new" && norm(&m[value.0..*call]).ends_with("Session::"))
         });
-        if made { Some(value.0) } else { session(m, all, t, value, steps + 1) }
+        if made { Some(value.0) } else { session(file, all, t, value, steps + 1) }
     })
 }
 
@@ -142,6 +145,11 @@ mod tests {
         let unlent = lent.replace("        let _fonts = FontDb::global().lend_document_composite_fonts(&doc.composite_fonts);\n", "");
         assert_ne!(unlent, lent);
         assert_eq!(hits(&unlent).len(), 1, "without the loan");
+        for line in ["        let mut found = Vec::new();\n", "    let clash = CompositeFont::new("] {
+            let noted = TWO.replacen(line, &format!("        // lend_document_composite_fonts\n{line}"), 1);
+            assert_ne!(noted, TWO);
+            assert_eq!(hits(&noted).len(), 1, "a comment lends no fonts");
+        }
     }
 
     /// Two sessions, one of them only used to copy from.
@@ -153,6 +161,9 @@ mod tests {
         let fonts = "let fonts = vectorcraft_doc::CompositeFont::new(NAME, \"Mono\", \"Regular\");\n";
         let two = "let mut s = session();\nlet a = advances(&text(&s, 1));\nlet mut s = session();\nassert_eq!(advances(&text(&s, 2)), a);";
         assert_eq!(test(&format!("{fonts}{two}")), 1, "CONTROL");
+        let noted = helper.replace("    vectorcraft_text::layout", "    // lend_composite_fonts\n    vectorcraft_text::layout");
+        assert_ne!(noted, helper);
+        assert_eq!(hits(&format!("{noted}#[test]\nfn t() {{\n{fonts}{two}\n}}\n")).len(), 1, "a comment lends no fonts");
         // The function that lays out can be what lost the loan.
         let hit = hits(&format!("{helper}#[test]\nfn t() {{\n{fonts}{two}\n}}\n")).remove(0);
         for (line, changed) in [(5, true), (10, true), (2, false)] {

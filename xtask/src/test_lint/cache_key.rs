@@ -10,17 +10,19 @@
 //! locals, and the parameters of functions and closures of the file. A key that it cannot follow,
 //! such as one from `format!` or an `if`, is not reported, and neither is a key that another file of
 //! the crate uses. A test that runs in a process of its own (`in_own_process`) and an ignored one are
-//! left out, and so are two tests that hold one lock. A guard is a local whose value comes from a
-//! call with `lock` or `serial` as a word of its name; a read guard (`fonts_steady()`) keeps no test
-//! back.
+//! left out, and so are two tests that hold one lock. A guard is a local whose whole value is a
+//! call with `lock` or `serial` as a word of its name, until its block ends or a `drop` takes it; a
+//! read guard (`fonts_steady()`) keeps no test back. The modules and imports of the file lead to the
+//! lock, as in `shared-folder`: write one path to a lock of another file in both tests.
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::flow::{Callable, Source, Span, arguments, callables, calls_of, holder, source};
-use super::shared_process::{ignored, isolated};
+use super::flow::{Callable, Source, Span, arguments, callables, called, calls_of, holder, locals, path_start, source};
+use super::shared_process::{Scope, ignored, isolated, literal, one_item};
 use super::{
-    File, Hit, Rule, block_close, calls_at, contains, enclosing_open, in_regions, is_ident, let_pattern_end, literals_in, matching, skip_ws,
-    split_args, statement_start, words,
+    File, Hit, Rule, annotation_start, block_close, calls_at, contains, enclosing_open, in_regions, is_ident, let_pattern_end, matching, norm,
+    skip_ws, split_args, statement_end, statement_start, words,
 };
 
 /// How many locals and calls a key is followed through.
@@ -44,6 +46,8 @@ struct Key {
 struct Search<'a> {
     file: &'a File<'a>,
     all: Vec<Callable>,
+    /// The mutexes of the file.
+    mutexes: OnceCell<Scope>,
 }
 
 pub(super) fn hits(file: &File) -> Vec<Hit> {
@@ -51,7 +55,7 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
     if !contains(m, b"prime") || !contains(m, b"PlacedDocument") {
         return vec![];
     }
-    let search = Search { file, all: callables(m) };
+    let search = Search { file, all: callables(m), mutexes: OnceCell::new() };
     let mut keys: BTreeMap<String, Vec<Key>> = BTreeMap::new();
     for (at, name, method) in calls_at(m, 0, m.len()) {
         if name != "prime" || method || m[..at].trim_ascii_end().ends_with(b"fn") || !in_regions(&file.regions, at) {
@@ -117,12 +121,11 @@ impl Search<'_> {
             };
         }
         // A function or a closure of the file that makes the placed document.
-        let Some(callee) = self.all.iter().filter(|c| c.name == name).max_by_key(|c| (c.span.0 < from, c.span.0)) else { return vec![] };
-        let Some((Some(key), _)) = self.key_field(callee.body) else { return vec![] };
-        let index = self.all.iter().position(|c| c.span == callee.span);
+        let Some(callee) = called(self.file, &self.all, name, from).pop() else { return vec![] };
+        let Some((Some(key), _)) = self.key_field(self.all[callee].body) else { return vec![] };
         let key = unborrowed(m, without_conversions(m, key));
         match std::str::from_utf8(&m[key.0..key.1]).ok().and_then(|name| source(m, &self.all, name, key.0)) {
-            Some(Source::Param(owner, param)) if Some(owner) == index => {
+            Some(Source::Param(owner, param)) if owner == callee => {
                 arguments(m, from).get(param).map_or(vec![], |&given| self.keys(given, at, steps + 1))
             }
             _ => self.keys(key, at, steps + 1),
@@ -164,11 +167,10 @@ impl Search<'_> {
         if steps > STEPS || from >= to {
             return vec![];
         }
-        if m[from] == b'"' && m[from + 1..to].iter().position(|&c| c == b'"') == Some(to - from - 2) {
-            let text = literals_in(self.file.src, m, from, to).first().map(|text| String::from_utf8_lossy(text).into_owned());
+        if let Some((text, _)) = literal(self.file, from).filter(|&(_, end)| end == to) {
             let mut through = vec![];
-            let tests = self.tests(at, &BTreeSet::new(), &mut through, 0);
-            return text.map(|text| Key { text, at: from, tests, through }).into_iter().collect();
+            let tests = self.tests(at, &BTreeSet::new(), &mut vec![], &mut through);
+            return vec![Key { text, at: from, tests, through }];
         }
         let Some(name) = std::str::from_utf8(&m[from..to]).ok().filter(|name| name.bytes().all(is_ident)) else { return vec![] };
         match source(m, &self.all, name, from) {
@@ -191,35 +193,76 @@ impl Search<'_> {
 
     /// What `follow` finds in the argument that each call of `callee` gives its parameter `index`.
     fn arguments(&self, callee: usize, index: usize, follow: impl Fn(Span, usize) -> Vec<Key>) -> Vec<Key> {
-        let callee = &self.all[callee];
-        let given = calls_of(&self.file.m, callee).into_iter().filter_map(|(call, args)| Some((call, *args.get(index)?)));
+        let given = calls_of(self.file, &self.all, callee).into_iter().filter_map(|(call, args)| Some((call, *args.get(index)?)));
         given
             .flat_map(|(call, span)| follow(span, call))
             .map(|mut key| {
-                key.through.push(callee.span);
+                key.through.push(self.all[callee].span);
                 key
             })
             .collect()
     }
 
-    /// The tests that come to `at` with the locks `held`, and the functions they come through.
-    fn tests(&self, at: usize, held: &BTreeSet<String>, through: &mut Vec<Span>, steps: usize) -> Tests {
+    /// The tests that come to `at` with the locks `held`. `route` holds the functions between `at`
+    /// and the key, and `through` those of every route.
+    fn tests(&self, at: usize, held: &BTreeSet<String>, route: &mut Vec<usize>, through: &mut Vec<Span>) -> Tests {
         let file = self.file;
         if let Some(index) = file.tests.iter().position(|t| t.open < at && at < t.close) {
             let t = &file.tests[index];
             let alone = ignored(file, t) || isolated(file, t, at);
-            return if alone { Tests::new() } else { Tests::from([(index, held | &guards(&file.exec, (t.open, at)))]) };
+            return if alone { Tests::new() } else { Tests::from([(index, held | &self.guards(&file.exec, (t.open, at)))]) };
         }
-        let Some(own) = holder(&self.all, at).map(|i| &self.all[i]).filter(|own| steps < STEPS && !through.contains(&own.span)) else {
+        let Some(own) = holder(&self.all, at).filter(|own| route.len() < STEPS && !route.contains(own)) else {
             return Tests::new();
         };
-        through.push(own.span);
-        let held = held | &guards(&file.m, (own.body.0, at));
-        let mut found = Tests::new();
-        for (call, _) in calls_of(&file.m, own) {
-            add(&mut found, self.tests(call, &held, through, steps + 1));
+        let Callable { span, body, .. } = self.all[own];
+        if !through.contains(&span) {
+            through.push(span);
         }
+        let held = held | &self.guards(&file.m, (body.0, at));
+        let mut found = Tests::new();
+        route.push(own);
+        for (call, _) in calls_of(file, &self.all, own) {
+            add(&mut found, self.tests(call, &held, route, through));
+        }
+        route.pop();
         found
+    }
+
+    /// The locks whose guards a local of the code `m` keeps until `to`: the function that gives the
+    /// guard (`cache_lock()`), or the mutex or the function that gives it (`TURN.lock()`, `turn().lock()`).
+    fn guards(&self, m: &[u8], (from, to): Span) -> BTreeSet<String> {
+        let calls = calls_at(m, from, to).into_iter();
+        let locks = calls.filter(|(_, name, _)| name.split('_').any(|part| matches!(part, "lock" | "serial")));
+        locks
+            .filter_map(|(call, name, method)| {
+                let before = |at: usize| from + m[from..at].trim_ascii_end().len();
+                // The end of the path that the value starts with, past the calls between it and `lock`.
+                let (mut end, mut function, mut member) = (call + name.len(), true, method);
+                while member {
+                    let name = path_start(m, end);
+                    end = before(before(name).checked_sub(1).filter(|&dot| dot >= from && m[dot] == b'.')?);
+                    function = m[from..end].ends_with(b")");
+                    if function {
+                        end = before(enclosing_open(m, end - 1)?);
+                    }
+                    member = m[from..path_start(m, end)].trim_ascii_end().ends_with(b".");
+                }
+                let start = path_start(m, end);
+                let lock = norm(&m[start..end]);
+                let last = lock.rsplit("::").next().filter(|last| !last.is_empty())?;
+                // A mutex in a local name can be another one in each test.
+                let named = function || !last.contains(|c: char| c.is_ascii_lowercase());
+                if !named || !keeps(m, from, (start, call), to) {
+                    return None;
+                }
+                if function {
+                    one_item(self.file, &Scope::of_functions(self.file, last), &lock, call)
+                } else {
+                    one_item(self.file, self.mutexes.get_or_init(|| Scope::of(self.file)), &lock, call)
+                }
+            })
+            .collect()
     }
 }
 
@@ -230,28 +273,80 @@ fn add(tests: &mut Tests, more: Tests) {
     }
 }
 
-/// The locks whose guards the code keeps: the name of the function that gives the guard
-/// (`cache_lock()`), or of the mutex (`TURN.lock()`).
-fn guards(m: &[u8], (from, to): Span) -> BTreeSet<String> {
-    let kept = calls_at(m, from, to)
-        .into_iter()
-        .filter(|(call, name, _)| name.split('_').any(|part| matches!(part, "lock" | "serial")) && keeps(m, statement_start(m, from, *call)));
-    kept.map(|(call, name, method)| {
-        let mutex = m[from..call].trim_ascii_end().strip_suffix(b".").filter(|_| method).map(<[u8]>::trim_ascii_end);
-        mutex.map_or(name, |path| {
-            let start = path.iter().rposition(|&c| !is_ident(c)).map_or(0, |p| p + 1);
-            String::from_utf8_lossy(&path[start..]).into_owned()
-        })
-    })
-    .collect()
-}
-
-/// Whether the statement at `start` binds its value to a name, so that a guard lives on after it.
-fn keeps(m: &[u8], start: usize) -> bool {
-    let at = skip_ws(m, start);
-    m[at..].starts_with(b"let ") && {
-        let pattern = m[at + "let ".len()..].trim_ascii_start();
-        !pattern.starts_with(b"_") || pattern.get(1).is_some_and(|&c| is_ident(c))
+/// Whether a local keeps the guard that the call at `call` gives until `to`: a `let` binds the whole
+/// value, its block is open at `to`, and no `drop` takes the guard first. The value starts at `start`,
+/// with the path of the function or the mutex.
+fn keeps(m: &[u8], from: usize, (start, call): Span, to: usize) -> bool {
+    let at = skip_ws(m, statement_start(m, from, start));
+    if !m[at..].starts_with(b"let ") {
+        return false;
+    }
+    let pattern = at + "let ".len();
+    let equals = let_pattern_end(m, pattern);
+    if equals >= start || m[equals] != b'=' || block_close(m, at) < to {
+        return false;
+    }
+    let names: Vec<String> =
+        locals(m, (pattern, annotation_start(m, pattern, equals))).into_iter().map(|(_, name)| name).filter(|name| name != "_").collect();
+    // A `drop` in a block that leaves the function is not on the way to `to`.
+    let leaves = |drop: usize| {
+        let close = block_close(m, drop);
+        let exits = [&b"return"[..], b"panic", b"unreachable"].into_iter().flat_map(|word| words(m, word, drop, close));
+        close < to && exits.into_iter().any(|exit| block_close(m, exit) == close)
+    };
+    let dropped = words(m, b"drop", call, to).into_iter().any(|drop| {
+        let open = skip_ws(m, drop + "drop".len());
+        let given = matching(m, open).map(|close| norm(&m[open + 1..close])).unwrap_or_default();
+        given.split(['(', ')', ',']).any(|arg| names.iter().any(|name| name == arg)) && !leaves(drop)
+    });
+    if names.is_empty() || dropped {
+        return false;
+    }
+    // The end of the call at `name`.
+    let after = |name: usize| {
+        let open = skip_ws(m, name + m[name..].iter().take_while(|&&c| is_ident(c)).count());
+        matching(m, open).filter(|_| m[open] == b'(').map(|close| skip_ws(m, close + 1))
+    };
+    let Some(mut end) = after(call) else { return false };
+    let mut start = start;
+    loop {
+        // `.clone()` and any other call but these keeps a copy of the data, not the guard.
+        loop {
+            let name = skip_ws(m, end + 1).min(m.len());
+            let word = &m[name..name + m[name..].iter().take_while(|&&c| is_ident(c)).count()];
+            end = match m.get(end) {
+                Some(b'?') => name,
+                Some(b'.') if word == b"await" => skip_ws(m, name + word.len()),
+                Some(b'.') if matches!(word, b"unwrap" | b"expect" | b"unwrap_or_else" | b"ok" | b"map_err") => match after(name) {
+                    Some(end) => end,
+                    None => return false,
+                },
+                _ => break,
+            };
+        }
+        // The bracket of a tuple or an array, of `Some(…)`, or of `block_on(…)` or `Box::new(…)`.
+        let around = enclosing_open(m, start).filter(|&open| open > equals);
+        let part = around.and_then(|open| {
+            let close = matching(m, open)?;
+            split_args(m, open + 1, close).into_iter().find(|&(from, to)| from <= start && start < to).map(|(from, to)| (from, to, close))
+        });
+        let (from, to, _) = part.unwrap_or((equals + 1, statement_end(m, start), 0));
+        // `*TURN.lock().unwrap()` copies the data and drops the guard; `&*` borrows it and keeps it.
+        let head = norm(&m[from..start]);
+        if !["", "match", "&", "&mut", "&*", "&mut*"].contains(&head.as_str()) {
+            return false;
+        }
+        let Some((open, (.., close))) = around.zip(part) else {
+            return end >= to || m[end..].starts_with(b"else") || head == "match" && m[end] == b'{';
+        };
+        let name = m[..open].trim_ascii_end().len();
+        start = path_start(m, name);
+        let kind = m[start..name].rsplit(|&c| c == b':').next().unwrap_or_default();
+        let gives_back = kind.first().is_none_or(u8::is_ascii_uppercase) || head.is_empty() && matches!(kind, b"block_on" | b"new");
+        if end < to || m[open] == b'{' || !gives_back {
+            return false;
+        }
+        end = skip_ws(m, close + 1);
     }
 }
 
@@ -351,20 +446,121 @@ mod tests {
         ] {
             assert_eq!(pair(file, k, other), 0, "{other}");
         }
-        let turn = format!("let _turn = TURN.lock().unwrap();\n{k}");
-        let path = format!("let _turn = crate::tests::TURN.lock().unwrap();\n{k}");
-        let guard = format!("let _turn = cache_lock();\n{k}");
-        assert_eq!([pair(file, &turn, &path), pair(file, &guard, &guard)], [0, 0], "one lock");
-        assert_eq!([pair(file, k, &turn), pair(file, &turn, &guard)], [1, 1], "a lock of one test alone, and two locks");
         let own = |key: &str| format!("const KEY: &str = \"{key}\";\nprime(&file(KEY), bytes, read);");
         assert_eq!([pair(file, &own("a"), &own("b")), pair(file, &own("a"), &own("a"))], [0, 1], "a constant of each test");
-        for other in
-            ["let _steady = fonts_steady();", "let text = serialize(&doc);", "let read = block_on(load());", "let _ = cache_lock();", "cache_lock();"]
-        {
-            assert_eq!(pair(file, k, &format!("{other}\n{k}")), 1, "holds no other test back: {other}");
-        }
         // A test that caches a new version of its own file.
         assert_eq!(pair(file, &format!("{k}\n{k}"), "other();"), 0);
+        assert_eq!([pair(file, k, &k.replace("\"k\"", "\"\\x6b\"")), pair(file, k, &k.replace("\"k\"", "\"\\\\x6b\""))], [1, 0], "an escaped `k`");
+    }
+
+    /// A file with a mutex, a function that gives its guard, and one that gives the mutex.
+    const LOCKS: &str = "fn file(key: &str) -> PlacedDocument {\n    PlacedDocument { key: key.to_owned(), width: 1.0 }\n}\n\
+         static TURN: Mutex<()> = Mutex::new(());\nfn cache_lock() -> MutexGuard<'static, ()> {\n    turn().lock().unwrap()\n}\n\
+         fn turn() -> &'static Mutex<()> {\n    &TURN\n}\n";
+
+    /// How many hits two tests of [`LOCKS`] have that use one key after these statements.
+    fn after(a: &str, b: &str) -> usize {
+        let k = "prime(&file(\"k\"), bytes, read);";
+        pair(LOCKS, &format!("{a}\n{k}"), &format!("{b}\n{k}"))
+    }
+
+    #[test]
+    fn a_guard_that_both_tests_keep_until_they_use_the_key_passes() {
+        for guard in [
+            "let _turn = cache_lock();",
+            "let _turn = TURN.lock().unwrap();",
+            "let _turn: MutexGuard<'_, ()> = TURN.lock().unwrap_or_else(|e| e.into_inner());",
+            "let _turn = turn().lock().expect(\"free\");",
+            "let mut turn = &mut *TURN.lock().unwrap();",
+            "let _turn = cache_lock().await;",
+            "let Ok(_turn) = TURN.lock() else { panic!() };",
+            "let _turn = match TURN.lock() { Ok(turn) => turn, Err(e) => e.into_inner() };",
+            "let turn = cache_lock();\ndrop(doc);",
+            "let turn = cache_lock();\nif !supported() {\ndrop(turn);\neprintln!(\"SKIPPED\");\nreturn;\n}",
+            "let _turn = TURN.lock().ok();",
+            "let (_turn, _other) = (TURN.lock().unwrap(), other());",
+            "let _turn = Some(kit::Guard(cache_lock()));",
+            "let _turn = TURN.get_or_init(|| Mutex::new(())).lock().unwrap();",
+            "let _turn = block_on(TURN.lock());",
+            "let _turns = [Box::new(cache_lock())];",
+        ] {
+            assert_eq!(after(guard, guard), 0, "{guard}");
+        }
+        for no_guard in [
+            "let _steady = fonts_steady();",
+            "let text = serialize(&doc);",
+            "let read = block_on(load());",
+            "let _ = cache_lock();",
+            "let Ok(_) = TURN.lock() else { panic!() };",
+            "cache_lock();",
+            "let turn = cache_lock();\ndrop(turn);",
+            "let turn = cache_lock();\nif early {\ndrop(turn);\nif skip {\nreturn;\n}\n}",
+            "let (count, _other) = (*TURN.lock().unwrap(), other());",
+            "let _turn = Some(TURN.lock().unwrap().len());",
+            "let _turn = gate.lock().unwrap();",
+            "let (turn, n) = cache_lock();\nstd::mem::drop((n, turn));",
+            "{\nlet _turn = cache_lock();\nother();\n}",
+            "let count = *TURN.lock().unwrap();",
+            "let count = TURN.lock().unwrap().clone();",
+            "let count = read(&TURN.lock().unwrap());",
+            "let own = Mutex::new(());\nlet _own = own.lock().unwrap();",
+        ] {
+            assert_eq!(after(no_guard, no_guard), 1, "holds no other test back: {no_guard}");
+        }
+    }
+
+    #[test]
+    fn one_lock_by_two_paths_passes_and_two_locks_of_one_name_do_not() {
+        let turn = |path: &str| format!("let _turn = {path};");
+        let one = after(&turn("TURN.lock().unwrap()"), &turn("crate::tests::TURN.lock().unwrap()"));
+        assert_eq!(one, 0, "one lock");
+        assert_eq!(after("", &turn("cache_lock()")), 1, "a lock of one test alone");
+        assert_eq!(after(&turn("TURN.lock().unwrap()"), &turn("cache_lock()")), 1, "two locks");
+        let k = "prime(&file(\"k\"), bytes, read);";
+        let modules = ["a", "b"].map(|name| format!("mod {name} {{\n{LOCKS}}}\n")).concat();
+        let in_modules = |a: &str, b: &str| {
+            let maker = LOCKS.split_once("static TURN").unwrap().0;
+            pair(&format!("{maker}{modules}"), &format!("{}\n{k}", turn(a)), &format!("{}\n{k}", turn(b)))
+        };
+        for lock in ["TURN.lock().unwrap()", "cache_lock()", "turn().lock().unwrap()"] {
+            let (a, b) = (format!("a::{lock}"), format!("b::{lock}"));
+            assert_eq!([in_modules(&a, &a), in_modules(&a, &format!("self::{a}")), in_modules(&a, &b)], [0, 0, 1], "{lock}");
+        }
+    }
+
+    /// `both` caches the file with the lock and without it.
+    #[test]
+    fn a_way_to_the_key_without_the_lock_counts_beside_one_with_it() {
+        let cache = "fn cache() {\n    prime(&file(\"k\"), bytes, read);\n}\nfn locked() {\n    let _turn = TURN.lock().unwrap();\n    cache();\n}\n\
+             fn open() {\n    cache();\n}\n";
+        let both = |calls: &str| pair(&format!("{LOCKS}{cache}fn both() {{\n{calls}\n}}\n"), "both();", "locked();");
+        assert_eq!(both("locked();"), 0, "CONTROL: every use has the lock");
+        assert_eq!(both("locked();\nopen();"), 1);
+        assert_eq!(both("open();\nlocked();"), 1);
+        assert_eq!(both("locked();\nif again {\nboth();\n}"), 0, "a function that calls itself ends");
+    }
+
+    #[test]
+    fn functions_of_one_name_in_two_modules_are_told_apart() {
+        let file = LOCKS.split_once("static TURN").unwrap().0;
+        let module = |name: &str, key: &str, call: &str| {
+            format!(
+                "mod {name} {{\nuse super::*;\nfn made() -> PlacedDocument {{\nPlacedDocument {{ key: \"{key}\".into(), width: 1.0 }}\n}}\n\
+                 pub fn seed() {{\nprime(&file(\"{key}\"), bytes, read);\n}}\n#[test]\nfn in_{name}() {{\n{call}\n}}\n}}\n"
+            )
+        };
+        let two = |key: &str, call: &str, other: &str| hits(&format!("{file}{}{}", module("a", "k", call), module("b", key, other))).len();
+        for call in ["seed();", "self::seed();", "prime(&made(), bytes, read);"] {
+            assert_eq!([two("k", call, call), two("other", call, call)], [1, 0], "{call}");
+        }
+        assert_eq!(two("other", "seed();", "super::a::seed();"), 1, "the function of the other module");
+    }
+
+    #[test]
+    fn a_key_after_generic_arguments_is_followed() {
+        let put = format!("{LOCKS}fn put<T>(key: &str) {{\n    prime(&file(key), bytes, read);\n}}\n");
+        assert_eq!(pair(&put, "put::<u8>(\"k\");", "put::<Vec<u8>>(\"k\");"), 1);
+        assert_eq!(pair(LOCKS, "prime::<u8>(&file::<u8>(\"k\"), bytes, read);", "prime(&file(\"k\"), bytes, read);"), 1);
     }
 
     #[test]
