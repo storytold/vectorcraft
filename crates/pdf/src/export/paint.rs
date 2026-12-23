@@ -81,6 +81,21 @@ pub(super) fn tile_art(def: &vectorcraft_doc::PatternDef) -> Vec<TileRun> {
     runs
 }
 
+/// Whether tile instances of `def`, placed by `at`, may be drawn already placed because their
+/// placement or art goes past [`super::exporter::MAX_COORD`]: with a scale above 1000, or art that
+/// spans more than 100,000 pt in an object or between the points its objects are drawn about. That
+/// leaves a factor of 10 for the transforms the tiles are drawn under.
+pub(super) fn may_move_tiles(def: &vectorcraft_doc::PatternDef, at: Affine) -> bool {
+    let within = |values: &[f64], most: f64| values.iter().all(|v| v.abs() <= most);
+    let first = def.art.first().map_or(Vec2::ZERO, |n| tile_origin(n));
+    let near = |n: &std::sync::Arc<vectorcraft_doc::Node>| {
+        let origin = tile_origin(n);
+        let (b, gap) = (n.visual_bounds().unwrap_or_default() - origin, origin - first);
+        within(&[b.x0, b.y0, b.x1, b.y1, gap.x, gap.y], 1e5)
+    };
+    !within(&at.as_coeffs()[..4], 1e3) || !def.art.iter().all(near)
+}
+
 /// The average of the display colors of `g`'s stops, as an RGB color in the working RGB space.
 fn average_color(g: &vectorcraft_color::Gradient) -> Color {
     let n = g.stops.len().max(1) as f32;
@@ -1028,6 +1043,10 @@ mod tests {
         let def = PatternDef::new("Tile", vec![square(3.0), square(1e7), square(-1e7), square(5.0)]);
         let runs: Vec<_> = tile_art(&def).iter().map(|run| (run.origin.x, run.boxes().map(|b| b.x0).collect::<Vec<_>>())).collect();
         assert_eq!(runs, [(0.0, vec![3.0]), (1e7, vec![0.0]), (-1e7 + 20.0, vec![-20.0]), (0.0, vec![5.0])]);
+        // No one placement is in reach of objects that far apart.
+        assert!(may_move_tiles(&def, Affine::IDENTITY));
+        let together = PatternDef::new("Tile", vec![square(1e7), square(1e7 + 30.0)]);
+        assert!(!may_move_tiles(&together, Affine::IDENTITY));
     }
 
     /// Under a working RGB space other than sRGB, the color that stands in for a gradient shows as
