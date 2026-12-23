@@ -256,8 +256,15 @@ fn rewrite(content: &[u8], parts: &[Part], tag: Option<&HashSet<u32>>) -> Option
     let mut out = Vec::with_capacity(content.len() + parts.len() * 32);
     let mut ids = vec![];
     let (mut from, mut painted) = (0, false);
+    // A sequence starts on a line of its own, whatever the operator before it ends with.
+    let start_line = |out: &mut Vec<u8>| {
+        if out.last().is_some_and(|b| !is_white(*b)) {
+            out.push(b'\n');
+        }
+    };
     let other = |out: &mut Vec<u8>, bytes: &[u8], painted: bool| {
         if painted && tag.is_some() {
+            start_line(out);
             out.extend_from_slice(b"/Artifact BMC\n");
             out.extend_from_slice(bytes);
             out.extend_from_slice(b"\nEMC\n");
@@ -280,6 +287,7 @@ fn rewrite(content: &[u8], parts: &[Part], tag: Option<&HashSet<u32>>) -> Option
             Kind::Text { index, body: (start, end), painted } => {
                 let body = content.get(start..end)?;
                 if painted && tag.is_some() {
+                    start_line(&mut out);
                     out.extend_from_slice(format!("/P <</MCID {}>> BDC\n", ids.len()).as_bytes());
                     out.extend_from_slice(body);
                     out.extend_from_slice(b"\nEMC\n");
