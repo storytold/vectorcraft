@@ -31,6 +31,7 @@ pub(crate) mod contour_bar;
 mod cursor;
 mod drops;
 mod fill;
+pub(crate) mod font_comparison;
 mod grid;
 mod guides;
 mod hide_grid;
@@ -47,6 +48,7 @@ pub(crate) mod rulers;
 pub(crate) mod selection;
 mod selection_widgets;
 pub(crate) mod task_bar;
+mod text_highlight;
 mod tool_adapter;
 pub(crate) mod value_box;
 mod widgets;
@@ -64,6 +66,7 @@ pub(crate) use raster::{TEST_STACK_BUDGET, assert_handed_over, clear_handed_over
 pub(crate) use rulers::{general_lengths, stroke_lengths};
 pub use selection::HoverObjectKey;
 pub(crate) use task_bar::{TASK_BAR_ACTIONS, TASK_BAR_CHIPS, has_colors, is_task_bar_action, read_hidden_task_bar_actions};
+pub use text_highlight::InvertTriangles;
 pub(crate) use tool_adapter::{RotateViewCanvasTool, busy_tool, canvas_has_keys, in_gesture, pose_on_page, tool_enter, view_tool_held};
 pub use tool_adapter::{apply_requests, dispatch, mods};
 
@@ -556,6 +559,8 @@ fn show_body(
         find_shown_tool(app, ui.ctx(), space);
     }
     marks::show(app, ui, space, win, kind);
+    // Invert the artwork and page marks before painting the canvas controls.
+    let text_inversion = PaintSlot::reserve(&ui.painter().with_clip_rect(space.view.rect));
     if !presenting {
         crate::panels::tabs::stop_guide(app, ui, space);
         crate::dialogs::simplify_slider::show(app, ui, &space.view);
@@ -577,14 +582,17 @@ fn show_body(
         selection_widgets::show(app, ui, space, win, kind);
         out.edited = compass(app, ui, space).or_else(|| scroll_bars(app, ui, space, win));
         let mut task_bar_visible = false;
-        if app.ui.screen_mode < 3 {
+        if !app.ui.presenting() {
             let strip = crate::dialogs::simplify_slider::showing(app) || crate::dialogs::smooth_slider::showing(app);
             // The bars give way to a drag, not to a click.
             let dragging = in_gesture(app, ui.ctx()) && ui.input(|i| i.pointer.is_decidedly_dragging());
-            let task_bar = (app.ui.task_bar && !revolve_editing(app) && !strip && !dragging).then(|| task_bar::task_bar(app, ui, space)).flatten();
+            let comparing = font_comparison::active(app);
+            let task_bar = app.ui.task_bar && !revolve_editing(app) && !strip && !comparing && !dragging;
+            let task_bar = task_bar.then(|| task_bar::task_bar(app, ui, space)).flatten();
             task_bar_visible = task_bar.is_some();
             PaintSlot::reserve(ui.painter()).extend(ui.ctx(), bar_shapes);
             contour_bar::contour_bar(app, ui, space);
+            font_comparison::show(app, ui, space);
             // After the task bar, which the row of character alternates keeps clear of.
             alternates_bar::alternates_bar(app, ui, space, task_bar);
             crate::free_transform::show(app, ui, space);
@@ -619,7 +627,7 @@ fn show_body(
         if let Some(BodyTool { pass, advanced }) = tool {
             let (reply, overlays_at) = advanced.unwrap_or_else(|| tool_adapter::run(app, ui, pass));
             if let Some(view_info) = overlays_at {
-                tool_adapter::show_overlays(app, ui, space, view_info);
+                tool_adapter::show_overlays(app, ui, space, view_info, text_inversion);
                 hide_grid::show(app, ui, space, win, view_info);
             }
             out.reply = Some(reply);
@@ -768,5 +776,7 @@ pub(crate) fn document_bounds(all: Option<Rect>) -> Rect {
 mod tests;
 #[cfg(test)]
 mod tests_edge_scroll;
+#[cfg(test)]
+mod tests_path_ends;
 #[cfg(test)]
 mod tests_ui_scaling;
