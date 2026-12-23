@@ -150,6 +150,71 @@ fn replacing_a_file_opened_with_losses_asks_with_what_is_lost() {
     }
 }
 
+/// OK of a question about another file doesn't allow the loss: when the path has come to lead to
+/// the source file by then, the export asks again and says what is lost.
+#[test]
+fn a_file_that_became_the_source_while_asked_about_asks_again() {
+    let cases = [
+        ("file.exportForScreens", json!({"formats": [{"format": "svg"}]}), None),
+        (JOINT, json!({}), None),
+        ("css.exportFile", json!({"scope": "all", "rasterize": true}), Some("a.css")),
+        ("file.exportAs", json!({"format": "png", "useArtboards": true}), Some("Art.png")),
+    ];
+    for (id, mut p, file) in cases {
+        let dir = TempDir::new("lossy-exports-late");
+        let out = dir.join("out");
+        std::fs::create_dir(&out).unwrap();
+        match file {
+            Some(file) => p["path"] = json!(out.join(file).to_string_lossy()),
+            None => p["folder"] = json!(out.to_string_lossy().replace('\\', "/")),
+        }
+        let mut app = app(false);
+        export(&mut app, id, &p);
+        let there = files_under(&out).pop().unwrap_or_else(|| panic!("{id}: {}", app.ui.status));
+        let source = dir.join("source.eps");
+        std::fs::write(&source, b"the original").unwrap();
+        opened_with_losses(&mut app, &source);
+        export(&mut app, id, &p);
+        assert!(!names_the_loss(&app, &there), "{id}");
+        std::fs::remove_file(&there).unwrap();
+        std::fs::hard_link(&source, &there).unwrap();
+        answer_replace(&mut app, true);
+        assert!(names_the_loss(&app, &there), "{id}: {:?}", open_replace_note(&app));
+        assert_eq!(std::fs::read(&there).unwrap(), b"the original", "{id}");
+        answer_replace(&mut app, true);
+        assert!(open_replace_files(&app).is_none(), "{id}: {:?}", open_replace_files(&app));
+        assert_ne!(std::fs::read(&there).unwrap(), b"the original", "{id}: {}", app.ui.status);
+    }
+}
+
+/// A host that can't say which files are there asks about the source file.
+#[test]
+fn a_host_without_a_file_check_asks_about_the_source() {
+    for (id, p) in [
+        ("css.exportFile", json!({"path": "a.css", "scope": "all"})),
+        ("file.exportAs", json!({"path": "Art.png", "format": "png", "useArtboards": true})),
+    ] {
+        let dir = TempDir::new("lossy-exports-unchecked");
+        let mut p = p;
+        p["path"] = json!(dir.join(p["path"].as_str().unwrap()).to_string_lossy());
+        let mut app = app(false);
+        export(&mut app, id, &p);
+        let source = files_under(&dir).pop().unwrap_or_else(|| panic!("{id}: {}", app.ui.status));
+        std::fs::write(&source, b"the original").unwrap();
+        app.services.exists = None;
+        opened_with_losses(&mut app, &source);
+        // The other files were written by the export before.
+        for other in files_under(&dir).iter().filter(|f| **f != source) {
+            std::fs::remove_file(other).unwrap();
+        }
+        export(&mut app, id, &p);
+        assert!(asks_about(&app, &source) && names_the_loss(&app, &source), "{id}: {:?}", open_replace_note(&app));
+        assert_eq!(std::fs::read(&source).unwrap(), b"the original", "{id}");
+        answer_replace(&mut app, true);
+        assert_ne!(std::fs::read(&source).unwrap(), b"the original", "{id}: {}", app.ui.status);
+    }
+}
+
 /// The save panel asks whether to replace the picked file without saying what that loses, so the
 /// question comes after it.
 #[test]

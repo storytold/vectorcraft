@@ -746,13 +746,11 @@ pub struct PackageDestinations {
 
 impl PackageDestinations {
     /// Refuse remaining destinations resolving to the original document, the file it was read from
-    /// when reading it left things out, or a collected source.
+    /// when reading it left things out, or a collected source, as a hard link does too.
     pub fn check_remaining(&self, completed: usize) -> Result<()> {
-        let real: Vec<PathBuf> = self.sources.iter().filter_map(|source| std::fs::canonicalize(source).ok()).collect();
-        for path in self.paths.iter().skip(completed) {
-            if let Ok(dest) = std::fs::canonicalize(path)
-                && real.contains(&dest)
-            {
+        for path in self.paths.iter().skip(completed).filter(|path| path.exists()) {
+            let dest = path.to_string_lossy();
+            if self.sources.iter().any(|source| super::fileio::same_file(source, &dest)) {
                 return Err(bad(C, format!("`{}` would be overwritten by the package: choose a different folder or name", path.display())));
             }
         }

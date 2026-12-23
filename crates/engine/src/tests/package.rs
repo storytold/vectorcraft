@@ -317,6 +317,13 @@ fn a_package_never_replaces_the_file_an_import_left_things_out_of() {
     assert!(e.contains("would be overwritten"), "{e}");
     assert_eq!(std::fs::read(&source).unwrap(), b"the original");
     assert_eq!(std::fs::read_dir(dir.0.join("handoff")).unwrap().count(), 1, "nothing is written beside it");
+    // Another name of the same file is kept too.
+    let original = dir.file("original.vectorcraft");
+    std::fs::hard_link(&source, &original).unwrap();
+    s.doc_mut().unwrap().imported_from = Some(original.clone());
+    let e = s.execute("file.package", &package).unwrap_err().to_string();
+    assert!(e.contains("would be overwritten"), "{e}");
+    assert_eq!(std::fs::read(&original).unwrap(), b"the original");
     // Read whole, the file is replaced as any other file there.
     s.doc_mut().unwrap().import_losses.clear();
     run(&mut s, "file.package", package);
