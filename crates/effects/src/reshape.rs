@@ -1941,7 +1941,12 @@ fn outline_art_with(
     if reserve.is_some_and(|charge| !charge(0)) {
         return None;
     }
-    outline_nested_text(paint_doc, &mut art, false);
+    {
+        // The raster effects of type in a live object follow the object's own Transform effects as well.
+        let live = vectorcraft_doc::live::is_live(n) && !matches!(n.kind, NodeKind::SymbolInstance { .. });
+        let _later = live.then(|| later_effects_of(n));
+        outline_nested_text(paint_doc, &mut art, false);
+    }
     if matches!(&n.kind, NodeKind::Repeat(r) if r.distorted())
         && let Some(shaped) = crate::group::evaluate_container(paint_doc, &art)
     {
@@ -3381,6 +3386,29 @@ pub(crate) fn geometry_effects(n: &Node) -> Vec<&Effect> {
 /// is listed by its index in `owner`, the effect list `fx` was taken from ([`reshape_leaves_apart`]).
 pub(crate) fn reshape_leaves(art: &mut Node, fx: &[&Effect], owner: &[Effect], doc: Option<&Document>) {
     reshape_leaves_apart(art, fx, owner, Budget::EFFECTS, (false, false), doc);
+}
+
+/// [`reshape_leaves`] of `art`, plain paths that stand for `drawn`: each effect takes its reference
+/// box from `drawn`, which the effects before it reshaped the same way, on a budget of its own, or
+/// from `art` once those left nothing of `drawn`.
+pub(crate) fn reshape_leaves_as(art: &mut Node, mut drawn: Node, fx: &[&Effect], owner: &[Effect], doc: Option<&Document>) {
+    let copy_whole = copies_whole(art);
+    let mut used = art_cost(art);
+    let max = Budget::EFFECTS.at_least(used);
+    let wholes = HashMap::new();
+    let strict = crate::requires_whole_effects();
+    for (i, e) in fx.iter().enumerate() {
+        let Some(bounds) = WarpedImages::new().bounds(&drawn).or_else(|| WarpedImages::new().bounds(art)) else { break };
+        let params = merged_params(&e.id, &e.params);
+        let effect = owner.iter().position(|x| std::ptr::eq(x, *e));
+        let step = Step { e, params: &params, bounds, seed: art.id.0, effect, apart: false, rows: false, doc, wholes: &wholes, held: false, strict };
+        if !step.run(art, max, &mut used, copy_whole, None, false, 0).complete() && strict {
+            crate::note_incomplete_effect();
+        }
+        if i + 1 < fx.len() {
+            reshape_leaves(&mut drawn, &[e], owner, doc);
+        }
+    }
 }
 
 /// [`reshape_leaves`], and how gradients that paint the art as a whole (a group's own fills and

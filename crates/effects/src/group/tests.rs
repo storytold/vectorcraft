@@ -1135,6 +1135,39 @@ fn a_live_members_light_is_rounded_for_the_nested_objects_around_it() {
     assert_eq!(light(in_repeat(lit(blend_of_squares()))), plain, "in a repeat");
 }
 
+/// The light direction of type in a repeat is rounded once for its own rotation and the repeat's, as
+/// that of type in a plain group in the repeat's place is.
+#[test]
+fn the_light_of_type_in_a_live_member_is_rounded_for_the_members_transform() {
+    if skip_without_craft_fonts() {
+        return;
+    }
+    let turned = || effect("distort.transform", serde_json::json!({"rotate": 30}));
+    let text = || {
+        let style = CharStyle { size: 24.0, fill: Paint::solid(Color::BLACK), ..Default::default() };
+        let text = Node::new(NodeId(3), NodeKind::Text(Box::new(TextObject::point(Point::new(20.0, 60.0), "Type", style))));
+        let lit = effect("artistic.roughPastels", serde_json::json!({"lightDirection": "top"}));
+        Arc::new(with_effect(with_effect(text, lit), turned()))
+    };
+    let mut grid = vectorcraft_doc::RepeatSpec::grid(vec![text()], 0.0, 0.0);
+    if let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut grid.kind {
+        (*rows, *cols) = (1, 1);
+    }
+    let light = |n: Node| {
+        let g = with_effect(Node::group(NodeId(10), vec![Arc::new(with_effect(n, turned()))]), offset_10());
+        let mut found = vec![];
+        evaluate_container(None, &g).unwrap().walk(&mut |n| {
+            for e in n.appearance.effects.iter().filter(|e| e.id == "artistic.roughPastels") {
+                found.push(e.params["lightDirection"].clone());
+            }
+        });
+        found
+    };
+    let plain = light(Node::group(NodeId(20), vec![text()]));
+    assert_eq!(plain.len(), 1, "{plain:?}");
+    assert_eq!(light(Node::new(NodeId(20), NodeKind::Repeat(grid))), plain);
+}
+
 /// A 3D effect on a live object other than a blend draws nothing on its own, so the art of that
 /// object in a group has only its geometry effects applied.
 #[test]

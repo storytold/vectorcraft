@@ -91,14 +91,9 @@ fn linear_chip_mesh(gp: &GradientPaint, rect: Rect) -> Option<Mesh> {
             false
         }
     });
-    // Each span between two stops at different offsets, with its midpoint. The sampler clamps the
-    // midpoint even for stored values outside the editor's range.
-    let spans: Vec<_> = g
-        .stops
-        .windows(2)
-        .filter(|w| w[0].offset < w[1].offset)
-        .map(|w| (w[0].offset, w[0].offset + (w[1].offset - w[0].offset) * w[0].midpoint.clamp(0.01, 0.99), w[1].offset))
-        .collect();
+    // Each span between two stops at different offsets, with the offset its midpoint is drawn at.
+    let spans: Vec<_> =
+        g.stops.windows(2).filter(|w| w[0].offset < w[1].offset).map(|w| (w[0].offset, w[0].half_mix_offset(&w[1]), w[1].offset)).collect();
     cuts.extend(spans.iter().map(|&(_, middle, _)| middle));
     cuts.retain(|t| (0.0..=1.0).contains(t));
     cuts.sort_by(f32::total_cmp);
