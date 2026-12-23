@@ -3386,6 +3386,28 @@ fn layout_and_ink_reuses_the_glyph_measurement_and_includes_bars() {
     assert_eq!(layout_and_ink(db(), &spaces).1, None);
 }
 
+/// The ink is boxed by line in area type and by neighboring letters on a path, and the boxes cover
+/// what `ink_bounds` measures.
+#[test]
+fn ink_boxes_follow_the_lines_and_the_path() {
+    let union = |boxes: &[Rect]| boxes.iter().copied().reduce(|a, b| a.union(b));
+    let laid = layout(db(), &area("H\n\nHH HH", style(20.0), Rect::new(0.0, 0.0, 300.0, 200.0), Justify::Left));
+    let boxes = laid.ink_boxes();
+    let [short, long] = boxes[..] else { panic!("one box for each line with letters: {boxes:?}") };
+    assert!(short.x1 < long.x1 && short.y1 < long.y0, "{boxes:?}");
+    assert_eq!(union(&boxes), laid.ink_bounds());
+
+    let circle = PathData::from_bezpath(&kurbo::Circle::new((0.0, 0.0), 100.0).to_path(0.1));
+    for (text, count) in [("H", 1), ("HHHHHHHH", 7), ("  ", 0)] {
+        let mut t = point(text, style(20.0));
+        t.kind = TextKind::OnPath { path: circle.clone(), start: 0.0, end: None };
+        let laid = layout(db(), &t);
+        let boxes = laid.ink_boxes();
+        assert_eq!(boxes.len(), count, "{text:?}");
+        assert_eq!(union(&boxes), laid.ink_bounds(), "{text:?}");
+    }
+}
+
 #[test]
 fn layout_and_ink_returns_the_ink_of_the_fitted_layout() {
     let mut t = area(&LOREM.repeat(4), style(30.0), Rect::new(0.0, 0.0, 150.0, 200.0), Justify::Left);

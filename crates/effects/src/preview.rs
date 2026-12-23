@@ -283,6 +283,28 @@ pub fn laid_out_ink(layout: &vectorcraft_text::TextLayout, t: &vectorcraft_doc::
         .fold(layout.ink_bounds(), |acc, (_, bar)| union_opt(acc, Some(bar.bounding_box())))
 }
 
+/// What [`laid_out_ink`] measures for type `t` as smaller boxes with blank canvas between them
+/// ([`vectorcraft_text::TextLayout::ink_boxes`], and one for each bar), for clicks and marquees on
+/// the letters outside its frame or off its path. The boxes of the last type asked for on this
+/// thread are kept: the pointer asks for the same type at each move over its letters.
+pub fn letter_boxes(t: &vectorcraft_doc::TextObject) -> Vec<Rect> {
+    thread_local! {
+        static LAST: RefCell<Option<(u64, vectorcraft_doc::TextObject, Vec<Rect>)>> = const { RefCell::new(None) };
+    }
+    let inputs = vectorcraft_text::layout_inputs();
+    let kept = LAST.with_borrow(|last| last.as_ref().filter(|(i, text, _)| *i == inputs && text == t).map(|(_, _, boxes)| boxes.clone()));
+    if let Some(boxes) = kept {
+        return boxes;
+    }
+    let db = vectorcraft_text::FontDb::global();
+    let layout = vectorcraft_text::shared_layout(t).unwrap_or_else(|| Arc::new(vectorcraft_text::layout(db, t)));
+    let mut boxes = layout.ink_boxes();
+    boxes.extend(vectorcraft_text::decorations(&layout, db, t).into_iter().map(|(_, bar)| bar.bounding_box()));
+    // Laying the type out can load a font, which changes the inputs.
+    LAST.set(Some((vectorcraft_text::layout_inputs(), t.clone(), boxes.clone())));
+    boxes
+}
+
 /// The visual bounds of `n` as drawn after geometry effects, 3D projection and stroke trimming.
 /// When the art needs no evaluation, use [`Node::visual_bounds_with`].
 pub fn visual_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {

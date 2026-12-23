@@ -353,6 +353,21 @@ pub(crate) fn presized_bezpath<'a>(paths: impl Iterator<Item = &'a PathData> + C
     bp
 }
 
+/// How far the letters of the area type and type on a path in `n`, at any depth, can stand from
+/// their frames and paths ([`crate::TextObject::letters_past_bounds`]). Type in perspective is left
+/// out, as [`Node::reach_bounds`] measures it by its frame or path.
+fn letters_past_bounds(n: &Node) -> f64 {
+    let mut past = 0.0f64;
+    n.walk_art(&mut |c| {
+        if let NodeKind::Text(t) = &c.kind
+            && c.projection().is_none()
+        {
+            past = past.max(t.letters_past_bounds());
+        }
+    });
+    past
+}
+
 impl Node {
     /// A quick box round everything the object can paint, for culling clicks: paths and compound
     /// paths grow their geometric bounds by the farthest their strokes can reach from any path
@@ -364,7 +379,9 @@ impl Node {
     /// own strokes. Symbol instances are measured as in [`Node::visual_bounds`], taking in the
     /// shapes their art paints with the geometry effects of their own fill or stroke
     /// ([`crate::hit::set_image_paint`]). A blend's box takes in where its spine can put its keys
-    /// and steps.
+    /// and steps. The box of area type or type on a path takes in the letters that stand out of the
+    /// frame or away from the path ([`crate::TextObject::letters_box`]), and so do those of a blend
+    /// and a Repeat of such type.
     pub fn reach_bounds(&self) -> Option<Rect> {
         self.reach(None)
     }
@@ -405,7 +422,24 @@ impl Node {
             NodeKind::Image(_) => self.with_own_paint(self.geometric(symbols), symbols),
             // Keys and steps placed on a spine, turned to it with Align to Path, can reach past the
             // keys and the spine.
-            NodeKind::Blend { children, spec } => craft_geom::union_opt(self.visual(symbols), crate::blend::rail_reach(children, spec, symbols)),
+            NodeKind::Blend { children, spec } => {
+                let o = children.iter().map(|c| letters_past_bounds(c)).fold(0.0, f64::max);
+                craft_geom::union_opt(self.visual(symbols), crate::blend::rail_reach(children, spec, symbols)).map(|b| b.inflate(o, o))
+            }
+            // The copies are measured by the frames and paths of the type in them. A Repeater can
+            // scale its copies, their letters with them.
+            NodeKind::Repeat(r) => {
+                let past: Vec<f64> = r.repeated().iter().map(|n| letters_past_bounds(n)).collect();
+                let most = past.iter().copied().fold(0.0, f64::max);
+                let o = match symbols {
+                    Some(s) => r.reach_of_copies(s, &past),
+                    None if most > 0.0 && matches!(r.kind, crate::RepeatKind::Repeater(_)) => {
+                        r.transforms(None).into_iter().map(|t| most * crate::image_quad::max_stretch(t)).fold(most, f64::max)
+                    }
+                    None => most,
+                };
+                self.visual(symbols).map(|b| b.inflate(o, o))
+            }
             // The live geometry effects of a clipping path can move or grow the region it clips to
             // past its plain shape ([`crate::hit::set_clip_region`]).
             NodeKind::Layer { children, clip: true, .. } | NodeKind::Group { children, clip: true } => {
@@ -436,6 +470,12 @@ impl Node {
                 };
                 let o = self.appearance.outset();
                 self.with_own_paint(craft_geom::union_opt(self.visual(symbols), self.projected(Some(placed)).map(|b| b.inflate(o, o))), symbols)
+            }
+            // The letters can stand out of area type's frame or away from the path of type on a
+            // path. Type in perspective is measured by its projected frame or path alone.
+            NodeKind::Text(t) if self.projection().is_none() => {
+                let o = self.appearance.outset().max(t.char_paint_reach());
+                craft_geom::union_opt(self.visual(symbols), t.letters_box().map(|b| t.xf.transform_rect_bbox(b).inflate(o, o)))
             }
             _ => self.visual(symbols),
         }

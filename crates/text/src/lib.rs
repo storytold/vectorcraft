@@ -502,6 +502,23 @@ impl Default for TextLayout {
     }
 }
 
+/// The box of glyph `g`'s outline in text space. `None` for a glyph without one.
+fn outline_ink(g: &PositionedGlyph) -> Option<Rect> {
+    (!g.outline.elements().is_empty()).then(|| {
+        #[cfg(any(test, feature = "test-fonts"))]
+        test_fonts::count_ink_outline();
+        g.outline.bounding_box()
+    })
+}
+
+/// The boxes in text space of what glyph `g` draws: its outline, its image and its color art, those
+/// it has.
+fn glyph_ink(g: &PositionedGlyph) -> impl Iterator<Item = Rect> {
+    let image = g.placed_image().map(|(image, xf)| xf.transform_rect_bbox(image.rect()));
+    let colour = g.colour.as_ref().and_then(|c| c.geometric_bounds()).map(|b| g.xf.transform_rect_bbox(b));
+    [outline_ink(g), image, colour].into_iter().flatten()
+}
+
 impl TextLayout {
     /// The list marker that glyph `i` of [`Self::glyphs`] belongs to, if any.
     pub fn marker_of(&self, i: usize) -> Option<&ListMarker> {
@@ -549,24 +566,44 @@ impl TextLayout {
         self.for_each_ink(|_, ink| bounds = Some(bounds.map_or(ink, |bounds| bounds.union(ink))));
         bounds
     }
-    fn for_each_ink(&self, mut add: impl FnMut(usize, Rect)) {
-        let outlined = |g: &PositionedGlyph| {
-            (!g.outline.elements().is_empty()).then(|| {
-                #[cfg(any(test, feature = "test-fonts"))]
-                test_fonts::count_ink_outline();
-                g.outline.bounding_box()
-            })
-        };
+    /// The ink that [`Self::ink_bounds`] measures as smaller boxes in text space, between which the
+    /// canvas is blank: one for the glyphs of each line, or on a path one for each two glyphs that
+    /// follow each other (for a lone glyph, its own), and one for each ruby glyph and inline
+    /// graphic. What a click on letters outside a type area or off a type path tests.
+    pub fn ink_boxes(&self) -> Vec<Rect> {
+        let mut out: Vec<Rect> = vec![];
+        // The line and the box of the last glyph with ink, and whether that box is in `out` alone.
+        let mut last: Option<(usize, Rect, bool)> = None;
         for g in &self.glyphs {
-            let image = g.placed_image().map(|(image, xf)| xf.transform_rect_bbox(image.rect()));
-            let colour = g.colour.as_ref().and_then(|c| c.geometric_bounds()).map(|b| g.xf.transform_rect_bbox(b));
-            for ink in [outlined(g), image, colour].into_iter().flatten() {
+            let Some(ink) = glyph_ink(g).reduce(|a, b| a.union(b)) else { continue };
+            last = Some(match (last, out.last_mut()) {
+                (Some((line, before, alone)), Some(open)) if line == g.line => {
+                    if alone || !self.on_path {
+                        *open = open.union(ink);
+                    } else {
+                        out.push(before.union(ink));
+                    }
+                    (g.line, ink, false)
+                }
+                _ => {
+                    out.push(ink);
+                    (g.line, ink, true)
+                }
+            });
+        }
+        out.extend(self.ruby.iter().filter_map(outline_ink));
+        out.extend(self.inlines.iter().map(|i| i.bounds));
+        out
+    }
+    fn for_each_ink(&self, mut add: impl FnMut(usize, Rect)) {
+        for g in &self.glyphs {
+            for ink in glyph_ink(g) {
                 add(g.run, ink);
             }
         }
         // Ruby is covered by its line's ascent, but its ink can overhang sideways past the line.
         for g in &self.ruby {
-            if let Some(ink) = outlined(g) {
+            if let Some(ink) = outline_ink(g) {
                 add(g.run, ink);
             }
         }

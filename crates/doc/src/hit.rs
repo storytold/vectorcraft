@@ -167,6 +167,20 @@ pub fn set_text_outline(f: TextOutline) {
     let _ = TEXT_OUTLINE.set(f);
 }
 
+/// The boxes of the letters of area type or type on a path, in its text space, between which the
+/// canvas is blank. Type is laid out above this crate, so the engine registers one with
+/// [`set_letter_boxes`].
+pub type LetterBoxes = fn(&crate::TextObject) -> Vec<Rect>;
+
+static LETTER_BOXES: OnceLock<LetterBoxes> = OnceLock::new();
+
+/// Register how the letters of type are boxed, for clicks and marquees on those that stand out of
+/// the frame of area type or away from the path of type on a path (the first registration stays).
+pub fn set_letter_boxes(f: LetterBoxes) {
+    // Already set: the same engine, registered by another session.
+    let _ = LETTER_BOXES.set(f);
+}
+
 /// Adds the geometry and raster effects of a symbol instance's active fill and stroke to the fills
 /// and strokes that paint in the art it is given, the instance's art in the symbol's coordinates,
 /// as the canvas adds them to the art it draws. Every object keeps its place in the art, so the
@@ -3357,7 +3371,8 @@ fn hit_leaf_at(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Op
 }
 
 /// What a click at `p` hits of `n`, type or a placed document: the painted path of area type or type
-/// on a path, then its bounds. Type is hit only where its characters and inline graphics paint while
+/// on a path, then its bounds, then the letters that stand out of the frame or away from the path
+/// ([`on_letters`]). Type is hit only where its characters and inline graphics paint while
 /// [`LiveArtOnly`] is on.
 fn hit_type_or_placed_document(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Option<HitKind> {
     if !opt.outline
@@ -3373,22 +3388,27 @@ fn hit_type_or_placed_document(n: &Node, p: Point, opt: HitOptions, symbols: &Sy
         return hit_outlined_type(n, p, opt, symbols, true);
     }
     if !n.geometric_bounds_with(symbols).is_some_and(|b| b.inflate(opt.tol, opt.tol).contains(p)) {
-        // In a symbol's art, the character strokes can paint beyond the text's box.
+        let NodeKind::Text(t) = &n.kind else { return None };
+        // In a symbol's art, the characters and their strokes can paint beyond the text's box.
         // Test the painted glyph paths there rather than accepting the whole reach box.
-        if ArtOnly::on()
-            && !opt.outline
-            && !opt.fill_only
-            && n.projection().is_none()
-            && let NodeKind::Text(t) = &n.kind
-            && t.char_stroke_reach() > 0.0
-        {
-            return hit_outlined_type(n, p, opt, symbols, false);
+        if ArtOnly::on() {
+            let outlined =
+                !opt.outline && !opt.fill_only && n.projection().is_none() && (t.char_stroke_reach() > 0.0 || on_letters(n, t, p, opt.tol));
+            return if outlined { hit_outlined_type(n, p, opt, symbols, false) } else { None };
         }
-        return None;
+        return on_letters(n, t, p, opt.tol).then_some(HitKind::Bounds);
     }
     match &n.kind {
         NodeKind::Text(t) if matches!(t.kind, crate::TextKind::Point) => within_point_type(n, t, p, opt.tol).then_some(HitKind::Bounds),
-        NodeKind::Text(t) if !opt.area_type_interior => in_area_type_art(n, t, p, opt.tol).unwrap_or(true).then_some(HitKind::Bounds),
+        NodeKind::Text(t) if !opt.area_type_interior => {
+            if in_area_type_art(n, t, p, opt.tol).unwrap_or(true) {
+                return Some(HitKind::Bounds);
+            }
+            // In a symbol's art, the ink past the laid-out lines is hit where it paints, as above.
+            (ArtOnly::on() && !opt.outline && !opt.fill_only && on_letters(n, t, p, opt.tol))
+                .then(|| hit_outlined_type(n, p, opt, symbols, false))
+                .flatten()
+        }
         _ => Some(HitKind::Bounds),
     }
 }
@@ -3603,7 +3623,6 @@ fn within_point_type(n: &Node, t: &crate::TextObject, p: Point, tol: f64) -> boo
 /// rest of the frame is empty and takes no clicks (#7274). `None` when that is not known: other
 /// type, type in perspective, or area type not laid out yet, which are hit within their bounds.
 fn in_area_type_art(n: &Node, t: &crate::TextObject, p: Point, tol: f64) -> Option<bool> {
-    use craft_geom::kurbo::Shape;
     let crate::TextKind::Area { frame } = &t.kind else { return None };
     if n.projection().is_some() {
         return None;
@@ -3616,10 +3635,63 @@ fn in_area_type_art(n: &Node, t: &crate::TextObject, p: Point, tol: f64) -> Opti
     if lines.width() <= 0.0 && lines.height() <= 0.0 {
         return Some(false);
     }
-    let mut lines = lines.to_path(0.1);
-    lines.apply_affine(t.xf);
-    let reach = tol + t.char_stroke_outset();
-    Some(fill_contains(&lines, FillRule::NonZero, p) || stroke_contains(&lines, 0.0, reach, p))
+    Some(in_type_box(t, lines, p, tol) || !ArtOnly::on() && on_letters(n, t, p, tol))
+}
+
+/// The boxes of the letters of area type or type on a path `t` ([`set_letter_boxes`]), or without
+/// the hook the one box around them all ([`crate::TextObject::letters_box`]).
+fn letter_boxes(t: &crate::TextObject) -> Vec<Rect> {
+    LETTER_BOXES.get().map_or_else(|| t.letters_box().into_iter().collect(), |boxes| boxes(t))
+}
+
+/// Is `p` on the letters of area type or type on a path `t` (in `n`), which can stand out of the
+/// frame or away from the path: inside one of their boxes ([`letter_boxes`]), with the characters'
+/// strokes, or within `tol` of it? Never for point type, whose bounds hold its letters, or for type
+/// in perspective, which is hit within its bounds.
+fn on_letters(n: &Node, t: &crate::TextObject, p: Point, tol: f64) -> bool {
+    n.projection().is_none()
+        && t.letters_box().is_some_and(|b| in_type_box(t, b, p, tol))
+        && letter_boxes(t).into_iter().any(|b| in_type_box(t, b, p, tol))
+}
+
+/// Is `p` inside `b`, a box in the text space of `t`, where the document places it, or within `tol`
+/// and the characters' strokes of its edge?
+fn in_type_box(t: &crate::TextObject, b: Rect, p: Point, tol: f64) -> bool {
+    use craft_geom::kurbo::Shape;
+    let mut placed = b.to_path(0.1);
+    placed.apply_affine(t.xf);
+    fill_contains(&placed, FillRule::NonZero, p) || stroke_contains(&placed, 0.0, tol + t.char_stroke_outset(), p)
+}
+
+/// Does `probe` touch the letters of area type or type on a path `t` (in `n`), which can stand out
+/// of the frame or away from the path, where [`on_letters`] finds them?
+fn letters_touch(n: &Node, t: &crate::TextObject, probe: &Probe) -> bool {
+    let o = t.char_stroke_outset();
+    n.projection().is_none()
+        && t.letters_box().is_some_and(|b| probe.meets_box(t.xf.transform_rect_bbox(b).inflate(o, o)))
+        && letter_boxes(t).into_iter().any(|b| type_box_touches(t, b, probe))
+}
+
+/// Type `n` as its painted glyph paths ([`set_text_outline`]), without its inline graphics. They
+/// take their objects from the [`ArtWalk`] limit.
+fn painted_letters(n: &Node, symbols: &SymbolBoxes) -> Option<Node> {
+    TEXT_OUTLINE.get()?(symbols, n, &|count| ArtWalk::take(count as u64), &|_, _| None)
+}
+
+/// Does `probe` touch `b`, a box in the text space of `t`, where the document places it, with the
+/// characters' strokes?
+fn type_box_touches(t: &crate::TextObject, b: Rect, probe: &Probe) -> bool {
+    use craft_geom::kurbo::Shape;
+    let mut placed = b.to_path(0.1);
+    placed.apply_affine(t.xf);
+    let reach = t.char_stroke_outset();
+    if reach <= 0.0 {
+        return shape_touches(&placed, Some(FillRule::NonZero), StrokeTest::None, probe);
+    }
+    let mut st = StrokeLayer::new(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), 2.0 * reach);
+    st.join = crate::LineJoin::Round;
+    st.cap = crate::LineCap::Round;
+    shape_touches(&placed, Some(FillRule::NonZero), StrokeTest::Layer(&st, FillRule::NonZero), probe)
 }
 
 /// Hit anywhere in an evaluated subtree (groups recurse; leaves use [`hit_leaf`]). In symbol art
@@ -4433,7 +4505,8 @@ pub fn compound_part_at(n: &Node, p: Point, tol: f64) -> Option<NodeId> {
 /// by their art ([`Node::geometric_bounds_with`]), and outside that box, except in outline, they are
 /// touched where the live geometry effects of a clipping path in their art show it, or where the
 /// geometry effects of their active fill or stroke reshape the art. Images are also touched, except
-/// in outline, where their own fills and strokes paint outside their box. The art of a clip group or of a layer with a
+/// in outline, where their own fills and strokes paint outside their box, and area type and type on
+/// a path where their letters stand out of it. The art of a clip group or of a layer with a
 /// clipping mask counts only when the marquee meets the region its clipping path clips to, and then
 /// only within that region's bounds. In isolation mode the clipping mask of the isolated container,
 /// or of the parent of the single object isolated, does not limit the marquee, as it does not limit
@@ -4795,24 +4868,31 @@ fn painted_path_touches(shape: &Node, symbols: &SymbolBoxes, probe: &Probe, igno
     if fill.is_none() && ap.painted_strokes().next().is_none() {
         return false;
     }
-    let stroke = StrokeTest::Appearance(ap, rule);
+    shape_touches(&bp, fill, StrokeTest::Appearance(ap, rule), probe)
+}
+
+/// Does `probe` touch the outline `bp`, its inside by the rule `fill`, or `stroke` along it?
+fn shape_touches(bp: &BezPath, fill: Option<FillRule>, stroke: StrokeTest<'_>, probe: &Probe) -> bool {
     match probe {
-        Probe::Path { segs, bounds } => path_touches_bezpath(&bp, fill, stroke, segs, *bounds),
+        Probe::Path { segs, bounds } => path_touches_bezpath(bp, fill, stroke, segs, *bounds),
         Probe::ClippedRect { rect, parts, .. } => {
-            constrained_segments(&bp, *rect, parts).is_some_and(|p| painted_path_touches(shape, symbols, &p, ignore_fills))
-                || probe.clipped_boundary().is_some_and(|p| painted_path_touches(shape, symbols, p, ignore_fills))
+            constrained_segments(bp, *rect, parts).is_some_and(|p| shape_touches(bp, fill, stroke, &p))
+                || probe.clipped_boundary().is_some_and(|p| shape_touches(bp, fill, stroke, p))
         }
         Probe::Rect(r) => {
             let corners = [r.origin(), Point::new(r.x1, r.y0), Point::new(r.x1, r.y1), Point::new(r.x0, r.y1), r.origin()];
             let segs: Vec<_> = corners.windows(2).map(|w| (w[0], w[1])).collect();
-            bp.segments().any(|seg| r.contains(seg.start())) || path_touches_bezpath(&bp, fill, stroke, &segs, *r)
+            bp.segments().any(|seg| r.contains(seg.start())) || path_touches_bezpath(bp, fill, stroke, &segs, *r)
         }
     }
 }
 
 /// Does a path probe touch text object `t` (in `n`), following [`hit_leaf`] (`type_path_only`
-/// picks baselines/frame/type-path; otherwise area type skips the empty part of its frame)?
-fn path_touches_text(n: &Node, t: &crate::TextObject, s: &SymbolBoxes, segs: &[(Point, Point)], bounds: Rect, rules: Rules) -> bool {
+/// picks baselines/frame/type-path; otherwise area type skips the empty part of its frame)? The
+/// letters that stand out of a frame or away from a path are tested by [`letters_touch`].
+fn path_touches_text(n: &Node, t: &crate::TextObject, s: &SymbolBoxes, probe: &Probe, rules: Rules) -> bool {
+    let Probe::Path { segs, bounds } = probe else { return false };
+    let bounds = *bounds;
     if !n.geometric_bounds_with(s).is_some_and(|b| segs_meet_box(segs, bounds, b)) {
         return false;
     }
@@ -4848,16 +4928,7 @@ fn path_touches_text(n: &Node, t: &crate::TextObject, s: &SymbolBoxes, segs: &[(
         if lines.width() <= 0.0 && lines.height() <= 0.0 {
             return false;
         }
-        let mut lines_bp = lines.to_path(0.1);
-        lines_bp.apply_affine(t.xf);
-        let reach = t.char_stroke_outset();
-        if reach > 0.0 {
-            let mut st = StrokeLayer::new(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), 2.0 * reach);
-            st.join = crate::LineJoin::Round;
-            st.cap = crate::LineCap::Round;
-            return path_touches_bezpath(&lines_bp, Some(FillRule::NonZero), StrokeTest::Layer(&st, FillRule::NonZero), segs, bounds);
-        }
-        return path_touches_bezpath(&lines_bp, Some(FillRule::NonZero), StrokeTest::None, segs, bounds);
+        return type_box_touches(t, lines, probe);
     }
     true
 }
@@ -5383,7 +5454,9 @@ fn marquee_with(doc: &Document, probe: Probe, scope: Option<NodeId>, leaves: boo
     /// ([`shaper_hides`]). An Intertwine group is touched by its members, and a repeat is touched
     /// by the copies it draws, as clicks hit them. Objects of every other kind except paths,
     /// compound paths, layers and groups are touched by their box, and an image or a symbol
-    /// instance also where its fills and strokes paint outside it ([`painted_touches`]). A clipping
+    /// instance also where its fills and strokes paint outside it ([`painted_touches`]). Type is
+    /// also touched on the letters that stand out of its box ([`letters_touch`]), except with Type
+    /// Object Selection by Path Only. A clipping
     /// path is touched by its own geometry under outer masks alone, and on the edge of its region
     /// ([`clip_edge_touches`]).
     fn touches(n: &Node, s: &SymbolBoxes, probe: &Probe, scope: Option<NodeId>, rules: Rules, outline: bool) -> bool {
@@ -5544,8 +5617,16 @@ fn marquee_with(doc: &Document, probe: Probe, scope: Option<NodeId>, leaves: boo
                 !outline && !rules.type_path_only && type_path_touches(n, s, probe, rules.ignore_fills)
                     || match probe {
                         Probe::Rect(_) | Probe::ClippedRect { .. } => box_touches(n, s, probe),
-                        Probe::Path { segs, bounds } => path_touches_text(n, t, s, segs, *bounds, rules),
+                        Probe::Path { .. } => path_touches_text(n, t, s, probe, rules),
                     }
+                    || !rules.type_path_only
+                        && letters_touch(n, t, probe)
+                        // In a symbol's art outside the instance's box, where the letters paint, as
+                        // clicks hit them there.
+                        && (!ArtOnly::on()
+                            || !outline
+                                && painted_letters(n, s)
+                                    .is_some_and(|art| touches(&art, s, probe, None, Rules { painted_rects: true, ..rules }, false)))
             }
             NodeKind::Mesh(m) => match probe {
                 Probe::Path { segs, bounds } => {

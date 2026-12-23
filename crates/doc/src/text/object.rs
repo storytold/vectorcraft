@@ -450,6 +450,25 @@ impl TextObject {
         let (bounds, ink) = self.cached_ink?;
         (self.cached_bounds == Some(bounds)).then_some(ink)
     }
+    /// The box in text space of the letters of area type or type on a path, which can stand out of
+    /// the frame or away from the path that [`Self::bounds`] measures: their ink ([`Self::ink`]),
+    /// or the laid-out lines ([`Self::cached_bounds`]) when the ink was not measured with them.
+    /// `None` for point type, whose bounds hold its letters, for type not laid out yet, and when
+    /// nothing draws.
+    pub fn letters_box(&self) -> Option<Rect> {
+        if matches!(self.kind, TextKind::Point) {
+            return None;
+        }
+        self.ink().unwrap_or(self.cached_bounds).filter(|b| b.width() > 0.0 || b.height() > 0.0)
+    }
+    /// How far, in document space, the letters of area type or type on a path can stand from the
+    /// box of the frame or path ([`Self::letters_box`], [`Self::bounds`]), in any direction. 0 when
+    /// they stay in it.
+    pub fn letters_past_bounds(&self) -> f64 {
+        let (Some(letters), Some(b)) = (self.letters_box(), self.bounds()) else { return 0.0 };
+        let l = self.xf.transform_rect_bbox(letters);
+        Vec2::new((b.x0 - l.x0).max(l.x1 - b.x1).max(0.0), (b.y0 - l.y0).max(l.y1 - b.y1).max(0.0)).hypot()
+    }
     /// Does it hold text that draws, as far as its ink was measured ([`Self::ink`])? Not empty type,
     /// type of blanks alone, or type none of whose lines fit its frame.
     fn draws_characters(&self) -> bool {
