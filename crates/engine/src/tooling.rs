@@ -8,7 +8,7 @@ use vectorcraft_tools::distort::perspective::widget::{WidgetOptions, WidgetPlace
 use vectorcraft_tools::draw2::FEEDBACK;
 use vectorcraft_tools::meshedit::MeshPointSelection;
 use vectorcraft_tools::shape::MAX_CORNER_RADIUS;
-use vectorcraft_tools::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey, settings};
+use vectorcraft_tools::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey, plugin_tool, settings};
 
 use crate::interaction::MeshPickSnapshot;
 use crate::session::TextAffinity;
@@ -818,6 +818,7 @@ impl Session {
             } else {
                 None
             },
+            snap_to_slices: self.prefs.snap_to_slices && !self.menu.slices_hidden,
             guides: view.guides && !self.menu.guides_locked,
             guides_visible: view.guides,
             hide_templates: view.hide_templates,
@@ -1233,6 +1234,26 @@ impl Session {
         self.press_point = None;
         if let Err(e) = self.drop_tool_press(self.last_view) {
             log::warn!("dropping the gesture after a history step: {e}");
+        }
+    }
+
+    /// Is a gesture with a plug-in's tool in progress, seen from outside the tool's own actions and
+    /// previews? What it draws is kept only by its release.
+    pub(crate) fn plugin_tool_gesture(&self) -> bool {
+        !self.in_tool_actions && !self.previewing && self.tool.busy() && vectorcraft_tools::plugin_tool::plugin_id(self.tool.id()).is_some()
+    }
+
+    /// Has the history moved, or another document become active, since the last event of the
+    /// [`Self::plugin_tool_gesture`] in progress? The gesture then ends with nothing.
+    pub(crate) fn plugin_tool_gesture_outdated(&self) -> bool {
+        self.plugin_tool_gesture() && self.tool_step.is_some_and(|seen| Some(seen) != self.history_step())
+    }
+
+    /// Take back the [`Self::plugin_tool_gesture`] in progress and its preview; the rest of the drag
+    /// and its release do nothing.
+    pub(crate) fn drop_plugin_tool_gesture(&mut self) {
+        if let Err(e) = self.drop_tool_press(self.last_view) {
+            log::warn!("dropping the gesture of a plug-in's tool: {e}");
         }
     }
 
@@ -2793,6 +2814,7 @@ impl Session {
                                 log::warn!("preview {cmd}: {e}");
                                 failure = Some(e);
                                 self.cancel_interaction()?;
+                                self.tell_plugin_tool_refused(&cmd);
                                 continue;
                             }
                         }
@@ -2940,7 +2962,8 @@ impl Session {
     }
 
     /// Applies the tool's preview of `cmd` with `p`. Its warning goes to `ui` once; a failed preview
-    /// is logged and returned to the caller while the interaction stays open.
+    /// is logged and returned to the caller while the interaction stays open, except a plug-in tool's,
+    /// which ends its gesture.
     fn run_preview(&mut self, cmd: &str, p: &Value, ui: &mut Vec<UiRequest>) -> Result<()> {
         self.clear_deferred_overlay_cache();
         match self.preview(cmd, p) {
@@ -2954,8 +2977,23 @@ impl Session {
             }
             Err(e) => {
                 log::warn!("preview {cmd}: {e}");
+                // The gesture of a plug-in's tool ends when what the plug-in returned can't be applied.
+                if cmd == plugin_tool::COMMAND {
+                    if let Err(e) = self.cancel_interaction() {
+                        log::warn!("cancel {cmd}: {e}");
+                    }
+                    self.tell_plugin_tool_refused(cmd);
+                }
                 Err(e)
             }
+        }
+    }
+
+    /// When `cmd`, which failed, applies what a plug-in's tool returned, tells the tool, which drops
+    /// its gesture ([`plugin_tool::REFUSED`]). The caller shows why it failed.
+    fn tell_plugin_tool_refused(&mut self, cmd: &str) {
+        if cmd == plugin_tool::COMMAND {
+            self.with_tool_cx(self.last_view, |t, cx| t.notify(cx, plugin_tool::REFUSED));
         }
     }
 

@@ -740,6 +740,188 @@ fn non_uniform_scale_turns_a_circle_into_an_ellipse() {
     assert!(close(v.end, Point::new(0.0, -10.0)) && (v.aspect - 2.0).abs() < 1e-9, "{v:?}");
 }
 
+/// A radial far thinner across its vector than along it, or far wider, keeps both of its radii. A
+/// transform onto a line leaves none across.
+#[test]
+fn thin_radials_keep_both_radii_when_scaled() {
+    for aspect in [1e-9, 1e9] {
+        for (turn, sx, sy) in [(0.0, 2.0, 2.0), (0.0, 0.72, 0.72), (0.4, 2.0, 2.0), (0.0, 3.0, 0.5)] {
+            let before = GradientGeom { start: Point::new(2.0, -8.0), end: Point::new(30.0, -8.0), aspect, focal: None };
+            let mut g = before;
+            let a = Affine::rotate(turn) * Affine::scale_non_uniform(sx, sy);
+            g.transform(a, GradientKind::Radial);
+            assert!(close(g.start, a * before.start) && close(g.end, a * before.end), "{aspect} at {turn}, {sx} x {sy}: {g:?}");
+            assert!((g.aspect / (aspect * sy / sx) - 1.0).abs() < 1e-9, "{aspect} at {turn}, {sx} x {sy}: {g:?}");
+        }
+    }
+    let mut g = linear((0.0, 0.0), (20.0, 10.1));
+    g.transform(Affine::new([1.0, 3.0, 2.0, 6.0, 0.0, 0.0]), GradientKind::Radial);
+    assert_eq!(g.aspect, 0.0, "{g:?}");
+}
+
+#[test]
+fn a_very_narrow_radial_keeps_its_aspect() {
+    let narrow = GradientGeom { start: Point::ZERO, end: Point::new(100.0, 0.0), aspect: 1e-10, focal: None };
+    for a in [Affine::translate((10.0, -5.0)), Affine::scale(2.5), Affine::rotate(0.7), Affine::FLIP_X] {
+        let mut g = narrow;
+        g.transform(a, GradientKind::Radial);
+        assert!((g.aspect / 1e-10 - 1.0).abs() < 1e-9, "{a:?}: {g:?}");
+        assert!(close(g.start, a * narrow.start) && close(g.end, a * narrow.end), "{a:?}: {g:?}");
+    }
+    // A nearly flat map with the determinant -2^-54, whose product 1 - 2^-54 rounds to 1. The mapped
+    // radii multiply to 5000 * 2^-54, and their squares add up to 25000.
+    let e = 2f64.powi(-27);
+    let mut g = GradientGeom { aspect: 0.5, ..narrow };
+    g.transform(Affine::new([1.0 + e, 1.0, 1.0, 1.0 - e, 0.0, 0.0]), GradientKind::Radial);
+    assert!((g.aspect / (2f64.powi(-54) / 5.0) - 1.0).abs() < 1e-6, "{g:?}");
+    // An ellipse with no height stays flat.
+    let mut flat = GradientGeom { aspect: 0.0, ..narrow };
+    flat.transform(Affine::scale(2.0), GradientKind::Radial);
+    assert_eq!((flat.end, flat.aspect), (Point::new(200.0, 0.0), 0.0));
+}
+
+/// The determinant of the scale is 1e-340, which an `f64` rounds to 0. The mapped radii are 1 and 0.5.
+#[test]
+fn a_radial_scaled_from_a_huge_length_keeps_its_aspect() {
+    let mut g = GradientGeom { start: Point::ZERO, end: Point::new(1e170, 0.0), aspect: 0.5, focal: None };
+    g.transform(Affine::scale(1e-170), GradientKind::Radial);
+    assert!(close(g.end, Point::new(1.0, 0.0)) && (g.aspect - 0.5).abs() < 1e-9, "{g:?}");
+    assert!((g.param_at(GradientKind::Radial, Point::new(0.0, 0.25)) - 0.5).abs() < 1e-9, "{g:?}");
+    // Scales whose coefficients times the length are past the largest `f64`, or whose coefficients
+    // are too far apart for one `f64` to hold their ratio. Both mapped radii are ordinary numbers.
+    for (length, sx, sy, want) in [(1e160, 1e150, 2e-160, 5e9), (1e150, 1e180, 1e-150, 1e30)] {
+        let mut g = GradientGeom { start: Point::ZERO, end: Point::new(0.0, length), aspect: 1e-300, focal: None };
+        g.transform(Affine::scale_non_uniform(sx, sy), GradientKind::Radial);
+        assert!(close(g.end, Point::new(0.0, length * sy)) && (g.aspect / want - 1.0).abs() < 1e-9, "{g:?}");
+    }
+}
+
+/// A vector whose squared length, or whose length itself, is past the largest `f64`, and an aspect
+/// near the smallest one.
+#[test]
+fn a_radial_near_the_limits_of_a_number_keeps_its_aspect() {
+    let same = |got: f64, want: f64| (got / want - 1.0).abs() < 1e-9;
+    let mut diagonal = GradientGeom { start: Point::ZERO, end: Point::new(1.3e308, 1.3e308), aspect: 0.5, focal: None };
+    diagonal.transform(Affine::scale(1e-308), GradientKind::Radial);
+    assert!(close(diagonal.end, Point::new(1.3, 1.3)) && same(diagonal.aspect, 0.5), "{diagonal:?}");
+    for length in [1e50, 1e78, 1e100, 1e300] {
+        let mut g = GradientGeom { start: Point::ZERO, end: Point::new(length, 0.0), aspect: 0.5, focal: None };
+        g.transform(Affine::IDENTITY, GradientKind::Radial);
+        assert!(same(g.end.x, length) && same(g.aspect, 0.5), "{length}: {g:?}");
+    }
+    let mut thin = GradientGeom { start: Point::ZERO, end: Point::new(1e-8, 0.0), aspect: 1e-310, focal: None };
+    thin.transform(Affine::IDENTITY, GradientKind::Radial);
+    assert!(same(thin.end.x, 1e-8) && same(thin.aspect, 1e-310), "{thin:?}");
+    // The mapped radii are 1 and 1e-10.
+    thin.transform(Affine::scale_non_uniform(1e8, 1e308), GradientKind::Radial);
+    assert!(close(thin.end, Point::new(1.0, 0.0)) && same(thin.aspect, 1e-10), "{thin:?}");
+}
+
+/// An extent across the vector that is past the largest `f64`, while the vector and the aspect are not.
+#[test]
+fn an_extent_past_the_largest_number_keeps_the_placement() {
+    let same = |got: f64, want: f64| (got / want - 1.0).abs() < 1e-9;
+    for (aspect, a, end, want) in [
+        (1e10, Affine::IDENTITY, 1e300, 1e10),
+        (1e10, Affine::scale(1e-10), 1e290, 1e10),
+        (1e300, Affine::scale_non_uniform(1.0, 1e-299), 1e300, 10.0),
+    ] {
+        let mut g = GradientGeom { start: Point::ZERO, end: Point::new(1e300, 0.0), aspect, focal: None };
+        g.transform(a, GradientKind::Radial);
+        assert!(same(g.end.x, end) && (g.end.y / end).abs() < 1e-9 && same(g.aspect, want), "{aspect} by {a:?}: {g:?}");
+    }
+    // A flat ellipse's axis across the vector is 0 long, however large the scale along it.
+    let mut flat = GradientGeom { start: Point::ZERO, end: Point::new(1e270, 0.0), aspect: 0.0, focal: None };
+    flat.transform(Affine::scale_non_uniform(1e-270, 1e270), GradientKind::Radial);
+    assert!(close(flat.end, Point::new(1.0, 0.0)) && flat.aspect == 0.0, "{flat:?}");
+    // A linear gradient's isolines are mapped the same way, and this scale leaves its vector as it is.
+    let mut g = GradientGeom { start: Point::ZERO, end: Point::new(1e300, 0.0), aspect: 1.0, focal: None };
+    g.transform(Affine::scale_non_uniform(1.0, 1e10), GradientKind::Linear);
+    assert!(same(g.end.x, 1e300) && g.end.y == 0.0, "{g:?}");
+}
+
+/// The other kinds keep a vector whose squared length is past the largest `f64` too.
+#[test]
+fn huge_vectors_keep_their_placement_in_every_kind() {
+    for kind in [GradientKind::Linear, GradientKind::Conic, GradientKind::Diamond] {
+        let mut g = GradientGeom { start: Point::ZERO, end: Point::new(1e160, 0.0), aspect: 0.5, focal: None };
+        g.transform(Affine::IDENTITY, kind);
+        assert!((g.end.x / 1e160 - 1.0).abs() < 1e-9 && g.end.y == 0.0, "{kind:?}: {g:?}");
+        assert_eq!(g.aspect, 0.5, "{kind:?}: {g:?}");
+    }
+    // A shear so strong that the extent across the vector leans 1e308 along it, by a mirrored map.
+    for (kind, want) in [(GradientKind::Conic, -2.0), (GradientKind::Diamond, 2.0)] {
+        let mut g = GradientGeom { start: Point::ZERO, end: Point::new(1.0, 0.0), aspect: 1.0, focal: None };
+        g.transform(Affine::new([0.25, 0.0, 1e308, -0.5, 0.0, 0.0]), kind);
+        assert_eq!((g.end, g.aspect), (Point::new(0.25, 0.0), want), "{kind:?}");
+    }
+    // The determinant of this mirror is -1e-340, which an `f64` rounds to 0.
+    let mut flat = GradientGeom { start: Point::ZERO, end: Point::new(1e170, 0.0), aspect: 0.0, focal: None };
+    flat.transform(Affine::scale_non_uniform(-1e-170, 1e-170), GradientKind::Conic);
+    assert!(flat.is_mirrored() && close(flat.end, Point::new(-1.0, 0.0)), "{flat:?}");
+}
+
+/// A map whose products are past the largest `f64` and cancel, so that every mapped point is an ordinary one.
+#[test]
+fn products_past_the_largest_number_that_cancel_keep_the_placement() {
+    let map = Affine::new([1e200, 1e-200, -1e200, 1e-200, 0.0, 0.0]);
+    let (start, end) = (Point::new(1e200, 1e200), Point::new(2e200, 2e200));
+    for kind in [GradientKind::Linear, GradientKind::Radial, GradientKind::Conic, GradientKind::Diamond] {
+        let mut g = GradientGeom { start, end, aspect: 1e-250, focal: Some(end) };
+        g.transform(map, kind);
+        assert!(close(g.start, Point::new(0.0, 2.0)) && close(g.end, Point::new(0.0, 4.0)), "{kind:?}: {g:?}");
+        assert!(g.focal.is_some_and(|f| close(f, Point::new(0.0, 4.0))), "{kind:?}: {g:?}");
+        // The extent across the vector is mapped to 2e150, by a determinant of 2.
+        let want = if kind == GradientKind::Linear { 1e-250 } else { 1e150 };
+        assert!((g.aspect / want - 1.0).abs() < 1e-9, "{kind:?}: {g:?}");
+    }
+    // Coordinates too far apart for one power of two to hold both keep each their own.
+    let (start, end) = (Point::new(1e200, 1e-200), Point::new(2e200, 1e-200));
+    for kind in [GradientKind::Linear, GradientKind::Radial, GradientKind::Conic, GradientKind::Diamond] {
+        let mut g = GradientGeom { start, end, aspect: 1.0, focal: None };
+        g.transform(Affine::IDENTITY, kind);
+        assert_eq!(g.start, start, "{kind:?}: {g:?}");
+    }
+}
+
+/// An aspect that one factor of the map alone would take past the largest or below the smallest `f64`.
+#[test]
+fn an_aspect_near_the_limits_of_a_number_is_scaled_once() {
+    // The mapped aspect is 0.96 times the smallest `f64`, which rounds to that number.
+    let smallest = f64::from_bits(1);
+    for kind in [GradientKind::Radial, GradientKind::Conic, GradientKind::Diamond] {
+        let mut g = GradientGeom { start: Point::ZERO, end: Point::new(1.0, 1.0), aspect: smallest, focal: None };
+        g.transform(Affine::scale_non_uniform(2.0, 1.5), kind);
+        assert!(close(g.end, Point::new(2.0, 1.5)) && g.aspect == smallest, "{kind:?}: {g:?}");
+    }
+    // A flat map that shortens the vector 2^52 times. The extent across the mapped vector is 0.
+    let short = 2f64.powi(-26);
+    for kind in [GradientKind::Conic, GradientKind::Diamond] {
+        let mut g = GradientGeom { start: Point::ZERO, end: Point::new(1e8, -1e8 + short), aspect: 1e280, focal: None };
+        g.transform(Affine::new([1.0, 1.0, 1.0, 1.0, 0.0, 0.0]), kind);
+        assert_eq!((g.end, g.aspect), (Point::new(short, short), 0.0), "{kind:?}");
+    }
+}
+
+#[test]
+fn a_radial_squashed_to_a_sliver_keeps_its_levels_and_scales_back() {
+    let circle = GradientGeom { start: Point::ZERO, end: Point::new(100.0, 0.0), aspect: 1.0, focal: None };
+    let level = |g: &GradientGeom, p: Point| g.param_at(GradientKind::Radial, p);
+    // Across the vector the aspect gets small. Along it the vector gets short and the aspect large.
+    for (sx, sy) in [(1.0, 1e-9), (1e-9, 1.0)] {
+        let (squash, back) = (Affine::scale_non_uniform(sx, sy), Affine::scale_non_uniform(1.0 / sx, 1.0 / sy));
+        let mut sliver = circle;
+        sliver.transform(squash, GradientKind::Radial);
+        let mut restored = sliver;
+        restored.transform(back, GradientKind::Radial);
+        for p in [Point::new(50.0, 30.0), Point::new(0.0, -80.0), Point::new(-20.0, 10.0)] {
+            let (want, thin, round) = (level(&circle, p), level(&sliver, squash * p), level(&restored, p));
+            assert!((thin - want).abs() < 1e-5, "{sx} x {sy} at {p:?}: {want} vs {thin} in {sliver:?}");
+            assert!((round - want).abs() < 1e-5, "{sx} x {sy} at {p:?}: {want} vs {round} in {restored:?}");
+        }
+    }
+}
+
 #[test]
 fn samples_follow_shear_and_rotation() {
     let shear = Affine::new([1.0, 0.3, 0.7, 1.2, 15.0, -4.0]) * Affine::rotate(0.4);

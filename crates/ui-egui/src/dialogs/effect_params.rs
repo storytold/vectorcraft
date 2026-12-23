@@ -114,6 +114,59 @@ pub(crate) fn effect_params(cx: &EffectCx, fields: &DialogFields) -> Vec<Param> 
     }
 }
 
+/// Search labels from the rows [`effect_params`] builds from each effect's default values, outside any document.
+pub(crate) struct RowNames(EffectCx);
+
+impl RowNames {
+    pub(crate) fn new(app: &VectorcraftApp) -> RowNames {
+        RowNames(EffectCx {
+            id: String::new(),
+            lengths: general_lengths(app),
+            cmyk: false,
+            editing: false,
+            aspect: 1.0,
+            swatches: Vec::new(),
+            profiles: OwnerProfiles::default(),
+        })
+    }
+
+    /// The labels of effect `id`'s dialog in English and in `lang`, including those inside a row that holds several
+    /// settings and those of rows shown only for some values, which the dialog may open on.
+    /// A row without a label has an empty one. [`super::three_d::setting_names`] supplies the labels of 3D effects. SVG filters and effects with no default
+    /// values return an empty list here.
+    pub(crate) fn of(&mut self, lang: crate::i18n::Lang, id: &str) -> Vec<(String, String)> {
+        if vectorcraft_effects::is_three_d(id) || id == vectorcraft_effects::SVG_FILTER {
+            return Vec::new();
+        }
+        let Some(Value::Object(defaults)) = vectorcraft_effects::default_params(id) else { return Vec::new() };
+        self.0.id = id.to_string();
+        let plugin = vectorcraft_plugins::effect::installed(id).is_some();
+        let fields = form::fields_of(&effect_params(&self.0, &DialogFields::new()), &defaults);
+        let labels = |lang| -> Vec<String> {
+            crate::i18n::in_language(lang, || {
+                let mut labels = Vec::new();
+                for row in effect_params(&self.0, &fields) {
+                    // A row with no label is kept, so the two languages' lists pair up.
+                    if !row.shown || matches!(row.kind, ParamKind::Section) {
+                        continue;
+                    }
+                    // A plug-in's parameter may have the key of one of the app's own rows.
+                    let custom = !plugin && matches!(row.kind, ParamKind::Custom(_));
+                    if custom && row.key == effect_adjust::SLIDERS_ROW {
+                        labels.extend(effect_adjust::slider_labels(id).map(str::to_owned));
+                    } else if custom && let Some(inside) = effect_rows::labels_inside(&row.key) {
+                        labels.extend(inside);
+                    } else {
+                        labels.push(row.label.as_str().to_string());
+                    }
+                }
+                labels
+            })
+        };
+        labels(crate::i18n::Lang::EN).into_iter().zip(labels(lang)).collect()
+    }
+}
+
 /// One row per default of a built-in effect without a builder: the JSON type of the default decides
 /// the kind, labels use the UI language, and the rows follow the effect's parameter documentation.
 pub(super) fn generic(cx: &EffectCx, fields: &DialogFields) -> Vec<Param> {
