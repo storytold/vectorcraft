@@ -31,7 +31,7 @@ use vectorcraft_doc::{
 use crate::{ai_ops, ps};
 
 /// What the text document holds of type, and what it leaves out.
-pub(in crate::ai_editing) const TYPE_ATTRIBUTES: &str = "attributes of type other than its font, size, leading, tracking, baseline shift, character rotation, kerning turned off (0) or optical, horizontal and vertical scale, solid fill, solid stroke and its weight, cap, join and miter limit, capitals, small capitals at the document's size, superscript and subscript at the document's proportions, Tate-chu-yoko, Standard Vertical Roman Alignment, Insert Aki, paragraph alignment, indents, space before and after, hyphenation on or off, right-to-left direction, Kinsoku set, Kinsoku Shori Type, Burasagari and Bunri-Kinshi, and type on a path's effect, alignment and its spacing where the path bends one way (for example underline, other kerning values, OpenType features, swatch links of its colors other than to spot colors, global process colors and Registration, character and paragraph styles, tabs, lists, optical margin alignment, area type's inset spacing, vertical alignment and flow, a minimum first baseline with the Ascent first baseline, the fill and stroke of a type path, type on a path's spacing other than above 0 at Baseline or below 0 at Ascender alignment, with an effect other than Rainbow, in vertical type or where the path is straight or bends both ways, and an end bracket at the very end of an open path) are left out of the editing data for other apps";
+pub(in crate::ai_editing) const TYPE_ATTRIBUTES: &str = "attributes of type other than its font, size, leading, tracking, baseline shift, character rotation, kerning turned off (0) or optical, horizontal and vertical scale, solid fill, solid stroke and its weight, cap, join and miter limit, capitals, small capitals at the document's size, superscript and subscript at the document's proportions, Tate-chu-yoko, Standard Vertical Roman Alignment, Insert Aki, paragraph alignment, indents, space before and after, hyphenation on or off, right-to-left direction, Kinsoku set, Kinsoku Shori Type, Burasagari and Bunri-Kinshi, and type on a path's effect, alignment and its spacing where the path bends one way (for example underline, other kerning values, OpenType features, swatch links of its colors other than to spot colors, global process colors and Registration, character and paragraph styles, tabs, lists, optical margin alignment, area type's inset spacing, vertical alignment and flow, a minimum first baseline with the Ascent first baseline, the fill and stroke of a type path, type on a path's spacing other than above 0 at Baseline or below 0 at Ascender alignment, with an effect other than Rainbow, in vertical type, where the path is straight or bends both ways, or on a large canvas where a whole number would move it by more than a quarter of a point, and an end bracket at the very end of an open path) are left out of the editing data for other apps";
 
 /// The version of the text document's form (`/98 << /0 n >>`), as the newest files users sent have it.
 const STREAM_VERSION: u32 = 14;
@@ -458,17 +458,22 @@ fn end_read_as_none(t: &TextObject) -> bool {
 
 /// The number that spaces type on a path `t` as it is spaced (its `path_spacing`), at `scale`
 /// (document points to a unit of the text document), as the reader's `Story::space_on_path` reads
-/// it: a whole number, as files keep it, so the spacing may move by up to a quarter of a point. 0
+/// it: a whole number, as files keep it, so the spacing may move by up to a quarter of a point of the
+/// document, which has `canvas_scale` points to one of the canvas ([`TextDoc::canvas_scale`]). 0
 /// for no spacing. `None` where the text document can't be known to hold the spacing: other than in
 /// the horizontal Rainbow type files show the number for, above 0 aligned by the baseline and below
-/// 0 aligned by the ascender; where the number would round to 0 or pass the largest the reader takes;
+/// 0 aligned by the ascender; where the number would round to 0, move the spacing further (on a large
+/// canvas) or pass the largest the reader takes;
 /// and where the path is straight or bends both ways between the brackets, as the
 /// number would space each bend by another share of it ([`crate::import::spacing_share`]).
-fn spacing_number(t: &TextObject, scale: f64) -> Option<i64> {
+fn spacing_number(t: &TextObject, scale: f64, canvas_scale: f64) -> Option<i64> {
+    /// The furthest a whole number may move the spacing, in document points: the most rounding moves
+    /// it off a large canvas, where it opens the glyphs up.
+    const MAX_MOVE: f64 = 0.25;
     let spacing = t.path_spacing / scale;
     // Below what makes a whole number (an imported file's spacing is measured to a few hundredths),
     // and what the layout takes as none.
-    if !spacing.is_finite() || (spacing / crate::import::spacing_share(true)).abs() < 0.5 {
+    if !spacing.is_finite() || (spacing * canvas_scale / crate::import::spacing_share(true)).abs() < 0.5 {
         return Some(0);
     }
     let shown = match t.path_align {
@@ -485,7 +490,11 @@ fn spacing_number(t: &TextObject, scale: f64) -> Option<i64> {
         return None;
     }
     let closes = turn * spacing > 0.0;
-    let number = (spacing / crate::import::spacing_share(closes)).round();
+    let share = crate::import::spacing_share(closes);
+    let number = (spacing / share).round();
+    if (number * share - spacing).abs() * canvas_scale > MAX_MOVE + 1e-9 {
+        return None;
+    }
     (1.0..=crate::import::MAX_SPACING_NUMBER).contains(&number.abs()).then_some(number as i64)
 }
 
@@ -519,11 +528,11 @@ fn bends_both_ways(path: &PathData, (from, to): (f64, f64)) -> bool {
     f64::min(away, towards) > f64::max(away, towards) / 20.0
 }
 
-/// The Type on a Path Options of `t` (key 11 of its frame) at `scale`, as the reader's
+/// The Type on a Path Options of `t` (key 11 of its frame) at `scale` and `canvas_scale`, as the reader's
 /// `PathFrame::read` reads them, each default left out: the effect (key 1), Align to Path (key 2)
 /// and the spacing number ([`spacing_number`], keys 4 and 18). `None` when every option is at its
 /// default. Flip needs no key: flipped type keeps its path running the other way.
-fn path_options(t: &TextObject, scale: f64) -> Option<V> {
+fn path_options(t: &TextObject, scale: f64, canvas_scale: f64) -> Option<V> {
     let effect = match t.path_effect {
         PathEffect::Rainbow => None,
         PathEffect::Skew => Some(1),
@@ -538,7 +547,7 @@ fn path_options(t: &TextObject, scale: f64) -> Option<V> {
         PathAlign::Baseline => None,
     };
     let mut d: Vec<(u32, V)> = [(1, effect), (2, align)].into_iter().filter_map(|(k, code)| Some((k, V::Int(code?)))).collect();
-    if let Some(number) = spacing_number(t, scale).filter(|n| *n != 0) {
+    if let Some(number) = spacing_number(t, scale, canvas_scale).filter(|n| *n != 0) {
         d.extend([(4, V::Int(number)), (18, V::Real(number as f64))]);
     }
     if d.is_empty() {
@@ -568,8 +577,9 @@ fn held_turn(v: f64) -> f64 {
 }
 
 /// Has type `t` attributes the text document leaves out ([`TYPE_ATTRIBUTES`])? `fonts` holds the
-/// fonts already resolved; `scripts` are the proportions the text settings hold.
-fn loses(t: &TextObject, fonts: &mut ResolvedFonts, links: &HashMap<LinkKey, Option<String>>, scripts: Scripts) -> bool {
+/// fonts already resolved; `scripts` are the proportions the text settings hold; `canvas_scale` is
+/// [`TextDoc::canvas_scale`].
+fn loses(t: &TextObject, fonts: &mut ResolvedFonts, links: &HashMap<LinkKey, Option<String>>, scripts: Scripts, canvas_scale: f64) -> bool {
     // Is paint `p` held with its swatch link, by an art style ([`TextDoc::link`])?
     let linked = |p: &Paint| link_key(p).is_some_and(|k| matches!(links.get(&k), Some(Some(_))));
     // A run's style as the text document holds it: every other attribute at its default. A color
@@ -691,7 +701,7 @@ fn loses(t: &TextObject, fonts: &mut ResolvedFonts, links: &HashMap<LinkKey, Opt
                 // The text document holds the Ascent first baseline by leaving it out, without a minimum.
                 || (t.area.first_baseline == FirstBaseline::Ascent && t.area.first_baseline_min != 0.0)))
         || (matches!(t.kind, TextKind::OnPath { .. })
-            && (spacing_number(t, story_scale(t)).is_none()
+            && (spacing_number(t, story_scale(t), canvas_scale).is_none()
                 || end_read_as_none(t)
                 // The writer writes type that starts before its open path starting at the
                 // path's start.
@@ -1028,6 +1038,8 @@ pub(in crate::ai_editing) struct TextDoc {
     /// The Superscript, Subscript and Small Caps proportions the text settings hold (keys 3 to 7),
     /// which type is read back at.
     scripts: Scripts,
+    /// Points of the document to a point of the canvas: 10 on a large canvas, else 1.
+    pub(in crate::ai_editing) canvas_scale: f64,
 }
 
 /// Document Setup's Superscript, Subscript and Small Caps proportions, in percent of the font size.
@@ -1051,9 +1063,9 @@ impl Default for Scripts {
 }
 
 impl TextDoc {
-    /// The text document of a document whose Document Setup is `setup`.
+    /// The text document of a document whose Document Setup is `setup`, on a canvas of its own size.
     pub(in crate::ai_editing) fn for_setup(setup: &DocSetup) -> Self {
-        TextDoc { scripts: Scripts::of(setup), ..TextDoc::default() }
+        TextDoc { scripts: Scripts::of(setup), canvas_scale: 1.0, ..TextDoc::default() }
     }
 
     pub(in crate::ai_editing) fn is_empty(&self) -> bool {
@@ -1062,7 +1074,7 @@ impl TextDoc {
 
     /// Has type `t` attributes the text document leaves out ([`loses`])?
     pub(in crate::ai_editing) fn loses(&mut self, t: &TextObject) -> bool {
-        loses(t, &mut self.resolved, &self.links, self.scripts)
+        loses(t, &mut self.resolved, &self.links, self.scripts, self.canvas_scale)
     }
 
     /// The colors of type whose swatch links are still to be looked at: the fills and strokes of
@@ -1397,7 +1409,7 @@ impl TextDoc {
                     place_on(&doc_segs, end)
                 };
                 data.push((6, reals(&[s, e])));
-                data.extend(path_options(t, scale).map(|o| (11, o)));
+                data.extend(path_options(t, scale, self.canvas_scale).map(|o| (11, o)));
             }
         }
         f.push((2, dict(data)));
@@ -1527,7 +1539,7 @@ impl TextDoc {
                 if !whole.runs.iter().any(|r| r.text.chars().any(|c| !c.is_whitespace())) || !self.room(&whole, texts.len()) {
                     return None;
                 }
-                let lost = split_differs || texts.iter().any(|t| loses(t, &mut self.resolved, &self.links, self.scripts));
+                let lost = split_differs || texts.iter().any(|t| loses(t, &mut self.resolved, &self.links, self.scripts, self.canvas_scale));
                 let frames: Vec<usize> = texts.iter().map(|t| self.frame(t, canvas, scale)).collect();
                 let story = self.story(&whole, &frames, scale);
                 if !self.fits(mark) {

@@ -6946,6 +6946,34 @@ fn type_on_a_path_options_come_back() {
     });
     assert_eq!((warnings, back.path_spacing), (vec![writer::TYPE_ATTRIBUTES.to_string()], 0.0));
 
+    // On a large canvas a whole number is ten times as coarse: spacing it holds comes back, and
+    // spacing it would move by more than a quarter of a point, or drop, is left out and reported.
+    let large = |spacing: f64, flip: bool| {
+        let mut doc = Document::new(20_000.0, 10_000.0);
+        let layer = doc.layers[0].id;
+        let mut t = TextObject::point(Point::ZERO, "Round", style(500.0, Color::BLACK));
+        let mut path = arc();
+        path.transform(Affine::scale(50.0));
+        (t.kind, t.path_spacing, t.xf) = (TextKind::OnPath { path, start: 0.0, end: None }, spacing, Affine::IDENTITY);
+        assert!(!flip || t.flip_on_path());
+        let n = text_node(&mut doc, t);
+        doc.insert(Some(layer), usize::MAX, n).unwrap();
+        let warnings = export_ai_editing(&doc, &opts()).unwrap().warnings;
+        let back = read_back(&doc);
+        let NodeKind::Text(b) = &back.layers[0].children().unwrap()[0].kind else { panic!("type") };
+        // The reader scales the document back in the type's matrix.
+        (spacing, flip, warnings == [writer::TYPE_ATTRIBUTES], r3(b.path_spacing * b.xf.as_coeffs()[0]))
+    };
+    let mut seen = vec![];
+    let mut expected = vec![];
+    for (spacing, comes_back) in [(50.0, "50.000"), (7.0, "0.000"), (0.9, "0.000")] {
+        for flip in [false, true] {
+            seen.push(large(spacing, flip));
+            expected.push((spacing, flip, comes_back == "0.000", comes_back.to_string()));
+        }
+    }
+    assert_eq!(seen, expected);
+
     // Without options, and with the few hundredths of a point an imported file's fit leaves, the
     // frame has no key for them.
     let (_, plain, _, _) = saved(arc(), &|_| ());

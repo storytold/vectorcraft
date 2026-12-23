@@ -249,7 +249,8 @@ private editing data. VectorCraft:
   kerning turned off (0) or optical, scales, solid fills and strokes, capitals and paragraph alignment, indents, spacing and direction, and
   type on a path with its effect, Align to Path and spacing (as a whole number, so it may move by up to a quarter of a
   point; only in horizontal Rainbow type spaced above 0 at Baseline or below 0 at Ascender alignment, where its path
-  bends one way and the number is at most 1000: other spacing is left out with a warning); other character
+  bends one way and the number is at most 1000, and on a large canvas, where one of the number is ten points, only
+  where it moves the spacing no further than that quarter: other spacing is left out with a warning); other character
   and paragraph attributes are left out with a warning. A font of the text document's font set that is a variable font
   also names where in its design space the type is set (each `fvar` axis in the font's order, as 16.16 fixed: the named
   instance's setting, or the run's own Variable Font setting) and its version string, so the type doesn't open at the
