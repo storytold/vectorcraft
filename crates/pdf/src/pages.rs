@@ -300,6 +300,19 @@ impl Opened {
         streamed_private_data(&self.pdf, read).ok().flatten()
     }
 
+    /// Can the editing-data reader count bytes it consumes as bytes stored in the PDF?
+    /// A filter on even one stream can expand a short input before the reader sees it.
+    pub fn illustrator_data_is_unfiltered(&self) -> bool {
+        let Some((private, key)) = private_streams(&self.pdf) else { return false };
+        for n in 1..=MAX_PRIVATE_STREAMS {
+            let Some(stream) = private.get::<Stream<'_>>(format!("{key}{n}").as_bytes()) else { return n > 1 };
+            if !matches!(stream_form(&stream), Ok(false)) {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Does the first page carry an editor's copy of the art, as [`has_illustrator_data`] says?
     pub fn has_illustrator_data(&self) -> bool {
         has_private_data_keys(&self.pdf)

@@ -103,9 +103,9 @@ fn data_limit(memory: Option<u64>) -> u64 {
     memory.map_or(MIN_DATA, |m| (m / 8).clamp(MIN_DATA, MAX_DATA))
 }
 
-/// A 32-artboard file with embedded images expands to 5.36 GiB (#5595). Only extend the
+/// A 32-artboard file with embedded images expands to 5.36 GiB. Only extend the
 /// ordinary allowance on large machines, at most to a fifth of memory and never past 6 GiB.
-/// The decoder also requires compressed input in proportion to the additional output.
+/// At each growth boundary, check the output so far against the input consumed.
 fn large_stream_limit(memory: Option<u64>) -> u64 {
     match memory {
         Some(m) if cfg!(target_pointer_width = "64") && m > 16 << 30 => (m / 5).min(6 << 30),
@@ -197,23 +197,30 @@ const PRIVATE_MARKERS: [(&[u8], Codec); 2] = [(b"%AI24_ZStandard_Data", Codec::Z
 /// The editing data of a `.ai` file: its `AIPrivateData` streams joined (`raw`), decompressed, as
 /// [`decode_private_from`] reads them.
 pub fn decode_private(raw: &[u8]) -> Result<Vec<u8>, String> {
-    decode_private_from(raw)
+    decode_private_from(raw, false)
 }
 
 /// The editing data of a `.ai` file, read from its `AIPrivateData` streams one after the other
 /// (`raw`) and decompressed as it is read: the streams are never joined in memory. The compressed
 /// data follows the first [`PRIVATE_MARKERS`] marker, which may follow header comments that aren't
 /// compressed; without a marker the streams are the data itself. The data decompresses to at most
-/// [`max_data`] bytes ([`large_stream_limit`] for large Zstandard streams), and at most
+/// [`max_data`] bytes unless reading layers from unfiltered streams, and at most
 /// [`max_encoded`] bytes are read from `raw`.
-pub fn decode_private_from(raw: impl std::io::Read) -> Result<Vec<u8>, String> {
-    decode_private_within(raw, max_encoded())
+pub fn decode_private_from(raw: impl std::io::Read, unfiltered_layers: bool) -> Result<Vec<u8>, String> {
+    decode_private_within(raw, max_encoded(), unfiltered_layers)
 }
 
 /// [`decode_private_from`], reading at most `most` bytes of `raw`.
-fn decode_private_within(raw: impl std::io::Read, most: u64) -> Result<Vec<u8>, String> {
+fn decode_private_within(raw: impl std::io::Read, most: u64, unfiltered_layers: bool) -> Result<Vec<u8>, String> {
+    #[cfg(any(test, feature = "work-count"))]
+    crate::AI_DECODES.set(crate::ai_decodes().saturating_add(1));
+    let ordinary = max_data();
+    let ceiling = if unfiltered_layers { large_stream_limit(vectorcraft_render::installed_memory()) } else { ordinary };
+    #[cfg(any(test, feature = "work-count"))]
+    let (ordinary, ceiling) =
+        crate::AI_LIMITS.get().map_or((ordinary, ceiling), |(small, large)| (small, if unfiltered_layers { large } else { small }));
     let mut counted = Counted { inner: raw.take(most + 1), read: 0 };
-    let data = private_from(&mut counted);
+    let data = private_from(&mut counted, ordinary, ceiling);
     if counted.read > most {
         return Err(too_large());
     }
@@ -229,7 +236,7 @@ fn max_encoded() -> u64 {
 }
 
 /// [`decode_private_from`] of `raw`, with no limit on what it reads of `raw`.
-fn private_from(raw: impl std::io::Read) -> Result<Vec<u8>, String> {
+fn private_from(raw: impl std::io::Read, ordinary: u64, ceiling: u64) -> Result<Vec<u8>, String> {
     use std::io::BufRead as _;
     let longest = PRIVATE_MARKERS.iter().map(|(m, _)| m.len()).max().unwrap_or(0);
     let mut src = std::io::BufReader::with_capacity(64 << 10, raw);
@@ -245,17 +252,16 @@ fn private_from(raw: impl std::io::Read) -> Result<Vec<u8>, String> {
         let tail = data.get(from..).unwrap_or_default();
         let marker = PRIVATE_MARKERS.iter().filter_map(|&(m, codec)| Some((from + find(tail, m)?, m.len(), codec))).min_by_key(|&(at, ..)| at);
         if let Some((at, len, codec)) = marker {
-            if at as u64 > max_data() {
-                return Err(too_large());
+            if at as u64 > ordinary {
+                return Err(too_large_at(ordinary));
             }
             let body = data.split_off(at + len);
             data.truncate(at);
             let input = std::io::Cursor::new(body).chain(src);
-            let limit = large_stream_limit(vectorcraft_render::installed_memory());
-            return codec.decode_with_room(input, data, max_data(), limit);
+            return codec.decode_with_room(input, data, ordinary, ceiling);
         }
-        if data.len() as u64 > max_data() {
-            return Err(too_large());
+        if data.len() as u64 > ordinary {
+            return Err(too_large_at(ordinary));
         }
     }
 }
@@ -345,9 +351,9 @@ impl Codec {
                         // Count only compressed bytes consumed, excluding the reader's lookahead.
                         let input = d.get_ref();
                         let consumed = input.get_ref().read.saturating_sub(input.buffer().len() as u64);
-                        // Grow geometrically, at most to 16 times the input already consumed.
+                        // Compare the output at this boundary, not the space for the next read.
                         let next = ceiling.min(max.saturating_add(max / 2));
-                        if next <= max || next > consumed.saturating_mul(16) {
+                        if next <= max || max > consumed.saturating_mul(16) {
                             return Err(too_large_at(max));
                         }
                         let extra = usize::try_from(next - max).map_err(|_| too_large())?;

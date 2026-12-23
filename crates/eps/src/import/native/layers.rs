@@ -591,6 +591,17 @@ struct PdfTrim {
 }
 
 impl AiLayers {
+    /// Decode the editing copy for layer import. Only unfiltered streams count the
+    /// stored bytes needed to justify growing past the ordinary limit.
+    pub fn read_data(opened: &vectorcraft_pdf::Opened) -> Option<Result<Vec<u8>, String>> {
+        opened.read_illustrator_data(|private| ai::decode_private_from(private, opened.illustrator_data_is_unfiltered()))
+    }
+
+    /// Borrow the editing copy already read when trying the layers alone.
+    pub fn data(&self) -> &Result<Vec<u8>, String> {
+        &self.data
+    }
+
     /// The editing copy `private` (as [`layered_ai`] takes it), decoded.
     pub fn decode(private: &[u8]) -> Self {
         Self::decoded(ai::decode_private(private))
@@ -651,7 +662,7 @@ impl AiLayers {
 /// other (`private`), decoded as it is read: the streams aren't joined first, so they are under the
 /// limits of the decoded data alone.
 pub fn decode_ai_private(private: impl std::io::Read) -> Result<Vec<u8>, String> {
-    ai::decode_private_from(private)
+    ai::decode_private_from(private, false)
 }
 
 /// The id of the artboard of `doc` that the editing copy `private` (as [`layered_ai`] takes it)
