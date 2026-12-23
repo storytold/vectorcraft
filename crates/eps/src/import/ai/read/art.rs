@@ -22,6 +22,11 @@ use vectorcraft_pdf::is_postscript;
 /// importer reads of one PDF, so that a PDF whose art it cuts short isn't kept.
 const MAX_SYMBOL_PDF_OBJECTS: usize = vectorcraft_doc::node::MAX_READ_NODES / 4;
 
+/// The objects that each placed PDF in a symbol counts as at the least, a 64th of
+/// [`MAX_SYMBOL_PDF_OBJECTS`]. A page can take long to draw and leave no art, so this is what bounds
+/// how many PDFs one import reads.
+pub(super) const MIN_SYMBOL_PDF_OBJECTS: usize = MAX_SYMBOL_PDF_OBJECTS / 64;
+
 /// The most bytes that the images of the placed PDFs in the symbols of one import take.
 const MAX_SYMBOL_PDF_BYTES: usize = 256 << 20;
 
@@ -54,20 +59,23 @@ impl SymbolPdfs {
         Self { objects: 0, bytes: 0, images: BTreeSet::new() }
     }
 
-    /// Can another PDF be read? None is after one that took more than was left.
+    /// Is there room left? There is none after a PDF whose art took more than was left.
     pub(super) fn has_room(&self) -> bool {
         self.objects > 0
     }
 
-    /// Takes a sixteenth of the objects for a PDF whose read failed, as it may have drawn that many
-    /// before it did.
-    pub(super) fn failed(&mut self) {
-        self.objects = self.objects.saturating_sub(MAX_SYMBOL_PDF_OBJECTS / 16);
+    /// Takes the least that a placed PDF counts as. Returns whether there was room to read it.
+    /// Called before each read, so that a PDF counts however its read ends.
+    pub(super) fn start(&mut self) -> bool {
+        let left = self.objects.checked_sub(MIN_SYMBOL_PDF_OBJECTS);
+        self.objects = left.unwrap_or(0);
+        left.is_some()
     }
 
-    /// Takes the art of `pdf`, read from a placed PDF, for a symbol. Returns whether the symbol can
-    /// keep it: it holds no type, no pattern and no spot ink, and there was room for it. Art that
-    /// isn't kept is taken off what is left too, as reading it took as long.
+    /// Takes what the art of `pdf`, read from a placed PDF, has past the least that [`Self::start`]
+    /// took for it. Returns whether a symbol can keep the art: it holds no type, no pattern and no
+    /// spot ink, and there was room for it. Art that isn't kept is taken off what is left too, as
+    /// reading it took as long, and art there was no room for leaves none.
     pub(super) fn takes(&mut self, pdf: &Document) -> bool {
         let (mut objects, mut plain) = (0usize, !pdf.swatches.iter().any(|s| s.spot) && !gradients_mix_inks(pdf));
         for n in pdf.layers.iter().filter_map(|l| l.children()).flatten() {
@@ -82,6 +90,7 @@ impl SymbolPdfs {
         }
         let new = pdf.images.iter().filter(|(key, _)| self.images.insert((*key).clone()));
         let bytes = new.fold(0usize, |sum, (_, b)| sum.saturating_add(b.bytes.len()));
+        let objects = objects.saturating_sub(MIN_SYMBOL_PDF_OBJECTS);
         let (Some(objects), Some(bytes)) = (self.objects.checked_sub(objects), self.bytes.checked_sub(bytes)) else {
             *self = Self::none();
             return false;
@@ -284,10 +293,10 @@ impl<'a> Reader<'a> {
     /// group. Without data, or with a PDF that can't be read, nothing is drawn.
     ///
     /// In a symbol's art `/RTransform` is taken as an image's matrix is ([`Self::image_space`]).
-    /// The symbol is left out when its PDF can't be read whole or placed, draws nothing or past its
-    /// page, holds type (the import matches the page's type with a symbol's text slots only), a
-    /// pattern or a spot ink (the document doesn't get the PDF's patterns and swatches), or is more
-    /// than [`SymbolPdfs`] has room for.
+    /// The symbol is left out when its PDF can't be read whole or placed, has more than one page,
+    /// draws nothing or past its page, holds type (the import matches the page's type with a
+    /// symbol's text slots only), a pattern or a spot ink (the document doesn't get the PDF's
+    /// patterns and swatches), or is more than [`SymbolPdfs`] has room for.
     pub(super) fn foreign_art(&mut self, o: &Obj) -> Result<(), String> {
         let Some(text) = self.foreign_data.take() else { return Ok(()) };
         let in_symbol = self.symbol.is_some();
@@ -322,14 +331,29 @@ impl<'a> Reader<'a> {
             return Ok(());
         }
         let opts = vectorcraft_pdf::ImportOptions { layers: false, ..Default::default() };
-        let read = match cancel::quiet(|| vectorcraft_pdf::import_with_report(&pdf, &opts)) {
-            Ok(r) => r,
+        if in_symbol && !self.symbol_pdfs.start() {
+            self.left_out_of_symbol();
+            return Ok(());
+        }
+        cancel::check().map_err(|e| e.to_string())?;
+        let read = cancel::quiet(|| {
+            let opened = vectorcraft_pdf::open_pdf(&pdf, None)?;
+            // What a PDF in a symbol counts as is for one page: many pages can share one content.
+            if in_symbol && opened.page_count() != 1 {
+                return Ok(None);
+            }
+            vectorcraft_pdf::import_opened(&pdf, &opened, &opts).map(Some)
+        });
+        // Opening the PDF doesn't check for a cancel.
+        cancel::check().map_err(|e| e.to_string())?;
+        let read = match read {
+            Ok(Some(r)) => r,
+            Ok(None) => {
+                self.left_out_of_symbol();
+                return Ok(());
+            }
             Err(e @ vectorcraft_pdf::PdfError::Cancelled) => return Err(e.to_string()),
             Err(e) => {
-                // One that needs a password, or has no pages, drew nothing.
-                if in_symbol && matches!(e, vectorcraft_pdf::PdfError::Parse(_)) {
-                    self.symbol_pdfs.failed();
-                }
                 self.foreign_left_out(&format!("{NON_NATIVE_ART_UNREAD} ({e})"));
                 return Ok(());
             }
@@ -1713,6 +1737,29 @@ mod tests {
         assert!(mixes(gradient("Berry"), None), "an object's gradient");
         assert!(mixes(black(), Some(gradient("Berry"))), "a mask's gradient");
         assert!(!mixes(gradient("Harbor"), Some(gradient("Harbor"))), "one ink");
+    }
+
+    /// A placed PDF in a symbol counts as the least when it holds that many objects or fewer, and as
+    /// its objects when it holds more.
+    #[test]
+    fn a_placed_pdf_counts_its_objects_past_the_least() {
+        let pdf = |objects: usize| {
+            let path = Arc::new(Node::path(NodeId(101), PathData::default(), Appearance::basic(Paint::None, Paint::None, 1.0)));
+            let mut layer = Node::layer(NodeId(100), "Art", vectorcraft_doc::LayerColor::Preset(0));
+            *layer.children_mut().unwrap() = vec![path; objects];
+            let mut doc = Document::new(10.0, 10.0);
+            doc.layers.clear();
+            doc.layers.push(Arc::new(layer));
+            doc
+        };
+        for (objects, kept) in [(1, true), (MIN_SYMBOL_PDF_OBJECTS, true), (MIN_SYMBOL_PDF_OBJECTS + 1, false)] {
+            let mut pdfs = SymbolPdfs { objects: 2 * MIN_SYMBOL_PDF_OBJECTS, ..SymbolPdfs::default() };
+            assert!(pdfs.start() && pdfs.takes(&pdf(1)), "{objects}");
+            assert_eq!(pdfs.objects, MIN_SYMBOL_PDF_OBJECTS, "{objects}");
+            assert!(pdfs.start(), "{objects}");
+            assert_eq!(pdfs.takes(&pdf(objects)), kept, "{objects}");
+            assert!(!pdfs.start(), "{objects}");
+        }
     }
 
     /// Check results keep their warnings and failures, respect depth, and expire with the outer check.

@@ -8046,12 +8046,14 @@ fn an_embedded_pdf_reports_no_pages_and_an_already_canceled_editing_read_stops()
     use crate::import::native::layers::PDF_PART_RECOVERIES;
 
     let page = PdfPage::new(10.0, 10.0, "0 0 1 rg 1 2 4 3 re f");
-    let pdf = pdf(&[page.clone(), page], None);
-    let foreign = format!(
-        "/ForeignObject :\n1 /Version ,\n2 0 0 2 100 50  /RTransform ,\n10 20  /Origin ,\n1 2 5 8  /Bounds ,\n/Data ,\n{};\n",
-        ascii85_comment_lines(&pdf)
-    );
-    let data = stream(&layer(&foreign));
+    let foreign = |password: Option<&str>| {
+        let pdf = pdf(&[page.clone(), page.clone()], password);
+        let data = ascii85_comment_lines(&pdf);
+        stream(&layer(&format!(
+            "/ForeignObject :\n1 /Version ,\n2 0 0 2 100 50  /RTransform ,\n10 20  /Origin ,\n1 2 5 8  /Bounds ,\n/Data ,\n{data};\n"
+        )))
+    };
+    let (data, locked) = (foreign(None), foreign(Some("pw")));
     let token = CancelToken::new();
     let reports = Rc::new(Cell::new(0));
     let sink: ProgressSink = {
@@ -8066,9 +8068,15 @@ fn an_embedded_pdf_reports_no_pages_and_an_already_canceled_editing_read_stops()
     assert!(art(&structure.doc).iter().any(|n| n.name.as_deref() == Some(read::NON_NATIVE_ART)));
     assert_eq!(reports.get(), 0);
 
+    let unread = cancel::scope(&token, None, || read(locked.as_bytes())).unwrap();
+    assert!(unread.warnings.iter().any(|w| w.contains("password")), "{:?}", unread.warnings);
+
+    // A PDF that doesn't open stops the read too.
     token.cancel();
-    let cancelled = cancel::scope(&token, None, || read(data.as_bytes()));
-    assert!(matches!(cancelled, Err(e) if e == cancel::Cancelled.to_string()));
+    for data in [&data, &locked] {
+        let cancelled = cancel::scope(&token, None, || read(data.as_bytes()));
+        assert!(matches!(cancelled, Err(e) if e == cancel::Cancelled.to_string()));
+    }
 
     let layers = crate::AiLayers::decoded(Ok(data.into_bytes()));
     let recoveries = PDF_PART_RECOVERIES.with(Cell::get);
@@ -8306,8 +8314,8 @@ fn non_native_art_on_a_layer_keeps_its_turn_and_transparency() {
 /// A symbol with a placed PDF that isn't read whole isn't kept, and its instance has the box of the
 /// rest of its art: a PDF with type, whose place in the instances the page's type isn't matched with;
 /// one with a pattern or a spot ink, which the document doesn't have; one with an image that isn't
-/// read; one with art past its page, whose box isn't known; one that draws nothing; and any PDF
-/// without the template box that gives the canvas's place.
+/// read; one with a second page, even an empty one; one with art past its page, whose box isn't
+/// known; one that draws nothing; and any PDF without the template box that gives the canvas's place.
 #[test]
 fn a_symbol_whose_placed_pdf_isnt_read_whole_isnt_kept() {
     use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf, pdf_with};
@@ -8349,6 +8357,7 @@ fn a_symbol_whose_placed_pdf_isnt_read_whole_isnt_kept() {
         ("a pattern", &tiled, template),
         ("a spot ink", &spot, template),
         ("an image that isn't read", &unread, template),
+        ("a second page", &pdf(&[page("", square), page("", "")], None), template),
         ("art past the page", &tiny_pdf(10.0, "1 0 0 rg 1 2 14 6 re f"), template),
         ("nothing drawn", &tiny_pdf(10.0, "q Q"), template),
         ("no template box", &tiny_pdf(10.0, square), ""),

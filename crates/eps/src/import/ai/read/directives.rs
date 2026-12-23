@@ -1414,10 +1414,11 @@ mod tests {
     /// with a PDF after it, while a symbol without one still is.
     #[test]
     fn placed_pdfs_in_symbol_definitions_share_the_imports_limits() {
+        use crate::import::ai::read::art::{MIN_SYMBOL_PDF_OBJECTS, SymbolPdfs};
         use crate::import::ai::tests::{placed_pdf, tiny_pdf};
         let squares = "0 0 1 rg 1 2 4 3 re f 1 0 0 rg 1 5 4 3 re f";
         let image = "q 4 0 0 6 1 2 cm BI /W 2 /H 1 /BPC 8 /CS /RGB /F /AHx ID FF000000FF00> EI Q";
-        for (content, objects, bytes) in [(squares, 3, usize::MAX), (image, usize::MAX, 1)] {
+        for (content, objects, bytes) in [(squares, MIN_SYMBOL_PDF_OBJECTS, usize::MAX), (image, usize::MAX, 1)] {
             let section = |name: &str| symbol_section(name, &placed_pdf(&tiny_pdf(10.0, content), -8104.0, 8257.0));
             let mut reader = Reader::new(b"");
             reader.template = Some([100.5, 50.5, 100.5, 50.5]);
@@ -1429,8 +1430,8 @@ mod tests {
             assert_eq!(reader.doc.symbols.len(), 2, "{content}");
             assert_eq!(reader.symbol_pdfs.bytes, left, "{content}");
 
-            // Room for the two squares once, and for less than the image.
-            reader.symbol_pdfs = crate::import::ai::read::art::SymbolPdfs::default();
+            // Room for one PDF of squares, and for less than the image.
+            reader.symbol_pdfs = SymbolPdfs::default();
             reader.symbol_pdfs.objects = objects;
             reader.symbol_pdfs.bytes = bytes;
             for name in ["One", "Two", "Three"] {
@@ -1442,13 +1443,61 @@ mod tests {
             assert_eq!(names[2..], *kept);
             assert!(!reader.symbol_pdfs.has_room());
         }
-        // Sixteen PDFs whose read fails take all of it.
-        let mut pdfs = crate::import::ai::read::art::SymbolPdfs::default();
-        for failed in 0..16 {
-            assert!(pdfs.has_room(), "{failed}");
-            pdfs.failed();
+    }
+
+    /// An import reads 64 placed PDFs in symbols at most, also when they draw nothing: a PDF that
+    /// draws is kept as the 64th and left out as the 65th.
+    #[test]
+    fn placed_pdfs_that_draw_nothing_count_towards_the_imports_limit() {
+        use crate::import::ai::tests::{placed_pdf, tiny_pdf};
+        let section = |name: &str, content: &str| symbol_section(name, &placed_pdf(&tiny_pdf(10.0, content), -8104.0, 8257.0));
+        let square = "1 0 0 rg 1 2 4 6 re f";
+        let mut reader = Reader::new(b"");
+        reader.template = Some([100.5, 50.5, 100.5, 50.5]);
+        // An empty page, and one whose art its clip hides.
+        for i in 0..63 {
+            let content = if i % 2 == 0 { "q Q" } else { "q 8 8 1 1 re W n 1 0 0 rg 1 2 4 3 re f Q" };
+            reader.define_symbol(section(&format!("Nothing {i}"), content).as_bytes());
+            assert!(reader.symbol_pdfs.has_room(), "{i}");
         }
-        assert!(!pdfs.has_room());
+        reader.define_symbol(section("Last", square).as_bytes());
+        assert!(!reader.symbol_pdfs.has_room());
+        reader.define_symbol(section("Past", square).as_bytes());
+        let kept = |name: &str| reader.doc.symbols.iter().any(|s| s.name == name);
+        assert!(kept("Last"));
+        assert!(!kept("Past"));
+    }
+
+    /// A placed PDF in a symbol counts as at least the smallest share of the limit when its read
+    /// fails, before its page is drawn or after, and when it has pages past the one that counts.
+    #[test]
+    fn placed_pdfs_that_fail_to_read_count_towards_the_imports_limit() {
+        use crate::import::ai::read::art::MIN_SYMBOL_PDF_OBJECTS;
+        use crate::import::ai::tests::{placed_pdf, tiny_pdf};
+        use vectorcraft_pdf::PdfError;
+        use vectorcraft_testkit::pdf::{PdfPage, pdf};
+        let square = "1 0 0 rg 1 2 4 6 re f";
+        // Text only, over an editor's private data: the notice of a file saved without its art.
+        let notice = PdfPage {
+            resources: "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>".into(),
+            entries: "/PieceInfo << /Editor << /Private << /AIPrivateData1 7 /NumBlock 1 >> >> >>".into(),
+            ..PdfPage::new(10.0, 10.0, "BT /F1 3 Tf 1 3 Td (Hi) Tj ET")
+        };
+        let page = || PdfPage::new(10.0, 10.0, square);
+        let (cut, notice, locked) = (tiny_pdf(10.0, "0 0 1 rg 1 2 4 3 re f (unfinished"), pdf(&[notice], None), pdf(&[page()], Some("pw")));
+        let error = |pdf: &[u8]| vectorcraft_pdf::import_with_report(pdf, &vectorcraft_pdf::ImportOptions::default()).err();
+        assert!(matches!(error(&cut), Some(PdfError::Parse(_))));
+        assert_eq!(error(&notice), Some(PdfError::PlaceholderOnly));
+        assert_eq!(error(&locked), Some(PdfError::NeedsPassword));
+
+        let mut reader = Reader::new(b"");
+        reader.template = Some([100.5, 50.5, 100.5, 50.5]);
+        for (name, pdf) in [("Cut", cut), ("Notice", notice), ("Locked", locked), ("Pages", pdf(&[page(), page()], None))] {
+            let left = reader.symbol_pdfs.objects;
+            reader.define_symbol(symbol_section(name, &placed_pdf(&pdf, -8104.0, 8257.0)).as_bytes());
+            assert_eq!(left - reader.symbol_pdfs.objects, MIN_SYMBOL_PDF_OBJECTS, "{name}");
+        }
+        assert!(reader.doc.symbols.is_empty());
     }
 
     /// Blends in patterns' and brushes' art spend from the same budget.

@@ -3196,9 +3196,10 @@ area type and type on a path), and what can't be is left out with a warning. Non
 PDF, which Illustrator shows but doesn't edit and keeps as a PDF inside the editing data) is drawn by the PDF importer,
 as a group named "Non-native art" fitted to the object's box, turned, slanted or mirrored as the object is placed; one
 whose PDF can't be read is left out with a warning. A symbol that holds such content is kept with its instances live
-unless the PDF can't be read whole or placed, draws nothing or past its page, holds type, a pattern or a spot ink, or
-takes more than an import's limit for symbols (a million objects and 256 MB of images in all, and a PDF that can't be
-read counts as a sixteenth of the objects): its instances then come in as the page draws them.
+unless the PDF can't be read whole or placed, has more than one page, draws nothing or past its page, holds type, a
+pattern or a spot ink, or takes more than an import's limit for symbols (a million objects and 256 MB of images in all,
+where each PDF, also one that draws nothing or can't be read, counts as at least a 64th of the objects, so that an
+import reads 64 at most): its instances then come in as the page draws them.
 Without editing data it says it can't be opened. `pages` that name every page of a file saved without PDF compatibility
 also open it from its editing data. `file.place` reads it from its editing data too and places the art of the layers
 that show on artboard `page`, clipped to that artboard unless `crop` is `bounding`. This also works for VectorCraft's
