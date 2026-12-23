@@ -765,7 +765,7 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "pixelate.pointillize",
             "Pointillize…",
             PIXELATE,
-            "{cellSize: pt 3..300 (5)} redraws the object as closely packed, randomly placed dots cellSize across on a white canvas, each in the object's colour there with every channel a little off at random; the object keeps its outline",
+            "{cellSize: pt 3..300 (5)} redraws the object as closely packed, randomly placed dots about 0.9 cellSize across on a white canvas, each in the object's colour there with every channel a little off at random; the object keeps its outline",
             json!({"cellSize": 5.0}),
         ),
         r(
@@ -786,7 +786,7 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "texture.mosaicTiles",
             "Mosaic Tiles…",
             TEXTURE,
-            "{tileSize: pt 2..100 (12), groutWidth: pt 1..15 (3; the space between tiles), lightenGrout: 0..10 (9; how light the grout is)} lays the object in rough-edged square tiles with sunken grout in darker tones of its colours between them, in relief lit from the top of the page",
+            "{tileSize: pt 2..100 (12), groutWidth: pt 1..15 (3; the space between tiles; scaling an object can take it to 0.1..60), lightenGrout: 0..10 (9; how light the grout is)} lays the object in rough-edged square tiles with sunken grout in darker tones of its colours between them, in relief lit from the top of the page",
             json!({"tileSize": 12.0, "groutWidth": 3.0, "lightenGrout": 9.0}),
         ),
         r(

@@ -1422,10 +1422,15 @@ fn texture_params_take_defaults_and_stay_in_range() {
     assert_eq!(fx("texture.mosaicTiles", json!({})), PixelFx::MosaicTiles { tile: 12.0, grout: 3.0, lighten: 9.0 });
     assert_eq!(
         fx("texture.mosaicTiles", json!({"tileSize": 0, "groutWidth": 99, "lightenGrout": 11})),
-        PixelFx::MosaicTiles { tile: 2.0, grout: 15.0, lighten: 10.0 }
+        PixelFx::MosaicTiles { tile: 2.0, grout: 60.0, lighten: 10.0 }
     );
+    // Scaled objects draw grout and squares past the sizes the dialogs offer.
+    for grout in [0.5, 30.0] {
+        assert_eq!(fx("texture.mosaicTiles", json!({"groutWidth": grout})), PixelFx::MosaicTiles { tile: 12.0, grout, lighten: 9.0 });
+    }
     assert_eq!(fx("texture.patchwork", json!({})), PixelFx::Patchwork { square: 4.0, relief: 8.0 });
-    assert_eq!(fx("texture.patchwork", json!({"squareSize": -1, "relief": 26})), PixelFx::Patchwork { square: 0.0, relief: 25.0 });
+    assert_eq!(fx("texture.patchwork", json!({"squareSize": -1, "relief": 26})), PixelFx::Patchwork { square: -1.0, relief: 25.0 });
+    assert_eq!(fx("texture.patchwork", json!({"squareSize": -9})), PixelFx::Patchwork { square: -4.5, relief: 8.0 });
     assert_eq!(fx("texture.stainedGlass", json!({})), PixelFx::StainedGlass { cell: 10.0, border: 4.0, light: 3.0 });
     assert_eq!(
         fx("texture.stainedGlass", json!({"cellSize": 1, "borderThickness": 21, "lightIntensity": "1e999"})),

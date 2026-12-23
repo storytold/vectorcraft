@@ -591,7 +591,8 @@ pub(crate) fn parse(id: &str, p: &Value) -> Option<PixelFx> {
         },
         "texture.mosaicTiles" => PixelFx::MosaicTiles {
             tile: num(p, "tileSize", 12.0).clamp(2.0, 100.0),
-            grout: num(p, "groutWidth", 3.0).clamp(1.0, 15.0),
+            // The dialog offers 1 to 15; scaling an object goes past them.
+            grout: num(p, "groutWidth", 3.0).clamp(0.1, 60.0),
             lighten: num(p, "lightenGrout", 9.0).clamp(0.0, 10.0),
         },
         "texture.patchwork" => {
