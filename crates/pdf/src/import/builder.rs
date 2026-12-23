@@ -1445,7 +1445,7 @@ impl<'p> Builder<'p> {
         &mut self,
         t3: &craft::pdf::interpret::font::Type3Glyph<'_>,
         m: Affine,
-        scale: f64,
+        ctm: Affine,
         paint: Option<&craft::pdf::interpret::Paint<'_>>,
         stroke: Option<&StrokeProps>,
         overprint: bool,
@@ -1491,7 +1491,7 @@ impl<'p> Builder<'p> {
             }
             None => (None, 1.0),
         };
-        let stroke = stroke.zip(paint.clone()).map(|(p, paint)| type_stroke(paint, p, scale));
+        let stroke = stroke.zip(paint.clone()).map(|(p, paint)| type_stroke(paint, p, ctm));
         let look = Look {
             font: font_key,
             family: info.family,
@@ -1532,12 +1532,12 @@ impl<'p> Builder<'p> {
     /// Glyph `o` as type: added to the line being gathered (or starting one). `false`: it keeps
     /// its outline (no Unicode text, mirrored, not type mode, or in a span whose ActualText is
     /// empty). No `paint`: invisible text,
-    /// type with neither fill nor stroke.
+    /// type with neither fill nor stroke. It is placed by `m`, its `stroke` by `ctm` alone.
     pub(super) fn type_glyph(
         &mut self,
         o: &craft::pdf::interpret::font::OutlineGlyph,
         m: Affine,
-        scale: f64,
+        ctm: Affine,
         paint: Option<&craft::pdf::interpret::Paint<'_>>,
         stroke: Option<&StrokeProps>,
         overprint: bool,
@@ -1545,6 +1545,7 @@ impl<'p> Builder<'p> {
         if self.text_as != TextAs::Text || self.nested > 0 || self.actual.textless() {
             return false;
         }
+        let scale = mean_scale(ctm);
         let authored = self.actual.active();
         let key = o.font_cache_key();
         let glyph = o.glyph_id().to_u32();
@@ -1639,7 +1640,7 @@ impl<'p> Builder<'p> {
         };
         // What the glyph is drawn with as an outline, should its line be kept so.
         let drawn = paint.clone().map(|p| (p, stroke.cloned()));
-        let stroke = stroke.zip(paint.clone()).map(|(p, paint)| type_stroke(paint, p, scale));
+        let stroke = stroke.zip(paint.clone()).map(|(p, paint)| type_stroke(paint, p, ctm));
         let look = Look {
             font: key,
             family: info.family,

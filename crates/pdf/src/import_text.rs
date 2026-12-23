@@ -97,6 +97,9 @@ pub(crate) struct TypeStroke {
     pub miter_limit: f64,
     /// `None`: a solid stroke.
     pub dash: Option<Dash>,
+    /// The file's pen is a circle in the document: the matrix its line width is under (the CTM,
+    /// without the text matrix) neither shears it nor stretches it one way.
+    pub round_pen: bool,
 }
 
 /// What a run of type is drawn with: its font (cache key, family and style), size, horizontal
@@ -394,6 +397,10 @@ pub(crate) struct LineFacts {
     /// Set in a font the file carries for a family that isn't available: what its spacing is
     /// measured from, to measure it again once that font is kept ([`keep_file_fonts`]).
     pub respace: Option<Box<Spacing>>,
+    /// Slanted type stroked with a pen that isn't round ([`TypeStroke::round_pen`]), as a sheared
+    /// CTM slants both: only its characters' stroke, which leans with them, draws it. An object's
+    /// own stroke has a round pen.
+    pub leaning_pen: bool,
 }
 
 /// The most a glyph on a curve turns from the one before it (about 20°).
@@ -1056,6 +1063,11 @@ impl TextLine {
                 *shift -= base;
             }
         }
+        // Type on a path and vertical type don't lean (below).
+        facts.leaning_pen = path.is_none()
+            && self.upright.is_none()
+            && self.at.slant.abs() > 1e-3
+            && self.runs.iter().any(|(look, ..)| look.stroke.as_ref().is_some_and(|s| !s.round_pen));
         let mut runs = self.runs.into_iter().map(|(look, shift, text)| {
             let style = CharStyle { baseline_shift: round(shift), ..look.style() };
             TextRun { text, style, inline: None }

@@ -361,11 +361,21 @@ fn dash_in_range(dash: Dash) -> Option<Dash> {
     in_range(&offset).then_some(Dash { pattern, offset, ..dash })
 }
 
-/// The stroke `p` draws type with in `paint` at `scale`: width, cap, join, miter limit and dashes
-/// as [`stroke_layer`] takes them (#7741).
-pub(super) fn type_stroke(paint: Paint, p: &StrokeProps, scale: f64) -> TypeStroke {
-    let st = stroke_layer(paint, 1.0, p, scale);
-    TypeStroke { paint: st.paint, width: st.width, cap: st.cap, join: st.join, miter_limit: st.miter_limit, dash: st.dash }
+/// Does `a` draw a circle as a circle, its axes within a fifth of a percent of each other?
+fn keeps_circles(a: Affine) -> bool {
+    let [a, b, c, d, ..] = a.as_coeffs();
+    // The sum and the difference of the ellipse's axes, in either order.
+    let (p, q) = ((a + d).hypot(b - c), (a - d).hypot(b + c));
+    p.min(q) <= p.max(q) * 1e-3
+}
+
+/// The stroke `p` draws type with in `paint` under `ctm` (user space to the document): width, cap,
+/// join, miter limit and dashes as [`stroke_layer`] takes them (#7741). A hairline has device
+/// width, the same in every direction.
+pub(super) fn type_stroke(paint: Paint, p: &StrokeProps, ctm: Affine) -> TypeStroke {
+    let st = stroke_layer(paint, 1.0, p, mean_scale(ctm));
+    let round_pen = p.line_width == 0.0 || keeps_circles(ctm);
+    TypeStroke { paint: st.paint, width: st.width, cap: st.cap, join: st.join, miter_limit: st.miter_limit, dash: st.dash, round_pen }
 }
 
 /// The most entries of a dash array kept (an even count keeps it a pattern of dashes and gaps).

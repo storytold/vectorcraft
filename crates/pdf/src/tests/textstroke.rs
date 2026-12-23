@@ -554,7 +554,7 @@ fn a_translucent_stroke_joins_its_fill_past_type_clear_of_it_only() {
 }
 
 /// One object with a fill and a stroke at opacities of their own is drawn as the filled type and
-/// the stroked type over it are.
+/// the stroked type over it are, when the type stands upright.
 #[test]
 fn a_joined_translucent_fill_and_stroke_draw_as_the_two_did() {
     use vectorcraft_testkit::raster::{assert_similar, render_artboard};
@@ -576,6 +576,45 @@ fn a_joined_translucent_fill_and_stroke_draw_as_the_two_did() {
         assert!(two.ink() > 100, "{fill}, {stroke}: the type is drawn");
         assert_similar(&two, &one, 4.0, 0.0);
     }
+}
+
+/// Slanted type filled and stroked at half opacity is one object where the file's pen is round:
+/// only the text matrix slants it, or the stroke is a hairline. A CTM that shears the pen, or
+/// stretches it under slanted type, keeps the filled and the stroked type apart. Type that stands
+/// upright is one object under either CTM.
+#[test]
+fn slanted_translucent_type_is_one_object_where_the_files_pen_is_round() {
+    const HALF: f32 = 128.0 / 255.0;
+    let one = vec![own_paint("A", HALF, HALF)];
+    let two = vec![("A".to_string(), HALF, (true, false), vec![]), ("A".to_string(), HALF, (false, true), vec![])];
+    for (ctm, text_matrix, width, want) in [
+        ("1 0 0 1 0 0", "1 0 0.3 1 10 20", 2, &one),
+        ("0 1 -1 0 60 0", "1 0 0.3 1 10 20", 2, &one),
+        ("1 0 0.3 1 0 0", "1 0 0 1 10 20", 2, &two),
+        ("2 0 0 1 0 0", "1 0 0.3 1 10 20", 2, &two),
+        ("1 0 0.3 1 0 0", "1 0 0 1 10 20", 0, &one),
+        ("1 0 0.3 1 0 0", "1 0 -0.3 1 10 20", 2, &one),
+        ("2 0 0 1 0 0", "1 0 0 1 10 20", 2, &one),
+    ] {
+        let content = format!("{ctm} cm /G gs 1 0 0 rg 0 0 1 RG {width} w BT /F1 20 Tf 2 Tr {text_matrix} Tm (A) Tj 0 Tr ET");
+        let d = import(&crate::tests::reader_compat::text_pdf_with("/ca 0.5 /CA 0.5", &content)).unwrap();
+        assert_eq!(type_looks(&d), *want, "{content}");
+    }
+}
+
+/// Type slanted by its text matrix, joined into one object, is drawn as its glyphs' outlines are:
+/// the pen doesn't lean with the glyphs.
+#[test]
+fn a_joined_stroke_on_slanted_type_draws_as_on_its_outlines() {
+    use vectorcraft_testkit::raster::{assert_similar, render_artboard};
+    let content = "/G gs 1 0 0 rg 0 0 1 RG 4 w BT /F1 40 Tf 2 Tr 1 0 0.6 1 10 10 Tm (A) Tj 0 Tr ET";
+    let bytes = crate::tests::reader_compat::text_pdf_with("/ca 0.5 /CA 0.5", content);
+    let read = |text_as| import_with_report(&bytes, &ImportOptions { text_as, ..Default::default() }).unwrap().document;
+    let (typed, outlined) = (read(TextAs::Text), read(TextAs::Outlines));
+    assert_eq!((type_looks(&typed).len(), type_looks(&outlined).len()), (1, 0));
+    let (typed, outlined) = (render_artboard(&typed), render_artboard(&outlined));
+    assert!(outlined.ink() > 100, "the type is drawn");
+    assert_similar(&typed, &outlined, 4.0, 0.005);
 }
 
 /// A stroke goes only over a glyph filled with the same text: "AB" filled, its "A" stroked, then

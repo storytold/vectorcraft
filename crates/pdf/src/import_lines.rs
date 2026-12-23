@@ -185,10 +185,12 @@ fn with_own_fill(n: &Node) -> Option<Node> {
 }
 
 /// Type `below`, filled in solid colors, and `above`, the same type drawn with `stroke` alone, as
-/// one object that looks as they do one over the other: its stroke has the opacity of `above`, over
-/// its characters' fill, or over a fill of its own with the opacity of `below` where that is less
-/// than full ([`with_own_fill`]). `None` when they aren't such a pair, both are opaque, or no one
-/// object looks as they do.
+/// one object that looks as the file draws them one over the other: its stroke has the opacity of
+/// `above`, over its characters' fill, or over a fill of its own with the opacity of `below` where
+/// that is less than full ([`with_own_fill`]). The object's stroke has a round pen, also on slanted
+/// type, whose characters' stroke leans with them: a pen that leans in the file is for the caller
+/// to leave out ([`LineFacts::leaning_pen`]). `None` when they aren't such a pair, both are opaque,
+/// or no one object looks as they do.
 fn filled_and_stroked(below: &Node, above: &Node, stroke: &StrokeLayer) -> Option<Node> {
     if below.opacity >= OPAQUE && above.opacity >= OPAQUE {
         return None;
@@ -227,7 +229,8 @@ fn painted_area(n: &Node, lines: &HashMap<NodeId, LineFacts>) -> Option<Rect> {
 
 /// Type filled and the same type stroked over it among `nodes`, at least one of them see-through,
 /// become one object ([`filled_and_stroked`]) where the filled one was. Type drawn between them
-/// has to be clear of the stroked one, which would otherwise go below it.
+/// has to be clear of the stroked one, which would otherwise go below it. Type stroked with a pen
+/// that leans as it does stays apart ([`LineFacts::leaning_pen`]).
 fn join_fills_and_strokes(nodes: &mut Vec<Arc<Node>>, lines: &HashMap<NodeId, LineFacts>) {
     if !nodes.iter().any(|n| n.opacity < OPAQUE && lines.contains_key(&n.id)) {
         return;
@@ -236,7 +239,7 @@ fn join_fills_and_strokes(nodes: &mut Vec<Arc<Node>>, lines: &HashMap<NodeId, Li
     let mut kept: Vec<(Arc<Node>, Option<Rect>)> = Vec::with_capacity(nodes.len());
     for n in nodes.drain(..) {
         let area = painted_area(&n, lines);
-        let stroke = if lines.contains_key(&n.id) { stroked_only(&n) } else { None };
+        let stroke = if lines.get(&n.id).is_some_and(|f| !f.leaning_pen) { stroked_only(&n) } else { None };
         let mut joined = None;
         if let Some(stroke) = &stroke {
             for (i, (below, under)) in kept.iter().enumerate().rev().take(MAX_LINES_BETWEEN + 1) {
