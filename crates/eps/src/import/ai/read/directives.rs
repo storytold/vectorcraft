@@ -995,9 +995,11 @@ impl<'a> Reader<'a> {
     }
 
     /// Take back from `sub` what [`Self::lend_budgets`] lent it, less what it spent, with whether it
-    /// left out a paint that waited for the color mode.
+    /// left out a paint that waited for the color mode and which blacks it set.
     fn take_back_budgets(&mut self, sub: &mut Reader<'_>) {
         self.unset_black_dropped |= sub.unset_black_dropped;
+        self.cmyk_black_set |= sub.cmyk_black_set;
+        self.rgb_black_set |= sub.rgb_black_set;
         self.blend_budget = sub.blend_budget;
         self.envelope_checks = sub.envelope_checks;
         self.envelope_spent = std::mem::take(&mut sub.envelope_spent);

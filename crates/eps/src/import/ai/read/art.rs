@@ -31,6 +31,11 @@ std::thread_local! {
     static EPS_CHECKS: std::cell::RefCell<EpsChecks> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// How many included EPS files are being read inside one another on this thread.
+pub(super) fn included_depth() -> usize {
+    READING_EPS.with(std::cell::Cell::get)
+}
+
 /// An included EPS file being read by [`readable_eps`] ([`READING_EPS`]): the count goes down when
 /// this goes.
 struct ReadingEps;

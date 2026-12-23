@@ -292,8 +292,8 @@ pub struct Structure {
     /// ink (their stops are unlinked), or a placed file that shows only its preview, which may lack
     /// mixed inks. Only the notes of the file's own page report them.
     pub mixed_inks: bool,
-    /// Some paint waited for the black of the color mode until everything was read
-    /// ([`with_known_black`]).
+    /// Some paint waited for the black of the color mode until everything was read, and the data sets
+    /// that black too ([`with_known_black`]).
     pub unset_black: bool,
     pub warnings: Vec<String>,
 }
@@ -358,11 +358,13 @@ fn read_with(data: &[u8], large_canvas: bool, page_art: bool, names: NameEncodin
 /// What `read` reads, given the color mode to take for a header that doesn't give one. Without
 /// either, the mode is known only once all the colors are read, and the reader has by then compared
 /// paints that wait for its black with those the data sets (the marks of a graph's series, the
-/// strokes of clipping paths, runs of legacy type). Data with such paints is read again in the mode
-/// found, so that they compare as they end up.
+/// strokes of clipping paths, runs of legacy type). Data with such paints that also sets that black
+/// is read again in the mode found, so that they compare as they end up. An EPS file included in
+/// another included one is read once, so that files inside one another don't double the readings at
+/// each level.
 fn with_known_black(read: impl Fn(Option<ColorMode>) -> Result<Box<Structure>, String>) -> Result<Box<Structure>, String> {
     let structure = read(None)?;
-    if !structure.unset_black {
+    if !structure.unset_black || art::included_depth() > 1 {
         return Ok(structure);
     }
     let mode = structure.doc.color_mode;
@@ -779,6 +781,10 @@ struct Reader<'a> {
     /// A paint that waited for the black of the color mode ([`types::UNSET_BLACK`]) was left out of
     /// the art read because it differed from another ([`Self::clip_union`]).
     unset_black_dropped: bool,
+    /// The data sets a fill or stroke to the black of a CMYK document ([`types::default_black`]).
+    cmyk_black_set: bool,
+    /// The data sets a fill or stroke to the black of an RGB document.
+    rgb_black_set: bool,
     /// The art styles (`%AI9_BeginArtStyles`), by name.
     styles: HashMap<String, super::style::ArtStyle>,
     /// The style list (`%AI9_BeginArtStyleList`): the Graphic Styles panel's names, in its order.
@@ -1101,6 +1107,8 @@ impl<'a> Reader<'a> {
             mesh: None,
             mixed_inks: false,
             unset_black_dropped: false,
+            cmyk_black_set: false,
+            rgb_black_set: false,
             cmyk_cache: HashMap::new(),
             done: false,
             obj_hidden: false,

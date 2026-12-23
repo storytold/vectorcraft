@@ -1766,6 +1766,7 @@ impl<'a> Reader<'a> {
         }
         // Before the styles, which objects are linked to by the colors they end up with.
         let black = default_black(doc.color_mode);
+        let black_set = if doc.color_mode == ColorMode::Cmyk { self.cmyk_black_set } else { self.rgb_black_set };
         let mut unset = doc.map_paints(&mut |p| settle_black(p, black));
         for n in self.art_apart(brushes.as_mut().map(|(lib, _)| lib)) {
             unset += vectorcraft_doc::swatches::map_node_paints(n, &mut |p| settle_black(p, black));
@@ -1880,7 +1881,7 @@ impl<'a> Reader<'a> {
             bindings,
             bindings_skipped,
             mixed_inks: self.mixed_inks,
-            unset_black: unset > 0 || self.unset_black_dropped,
+            unset_black: black_set && (unset > 0 || self.unset_black_dropped),
             warnings,
         })
     }
