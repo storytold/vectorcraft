@@ -526,7 +526,8 @@ pub fn export_art_bounds(doc: &Document, format: &str) -> Option<Rect> {
 /// The bounds of the visible art of `doc` with the objects that `left_out` picks hidden
 /// ([`hidden_nodes`]) and the ones in the art of the symbols that instances show taken out
 /// ([`without_nodes`]: symbol art is measured with its hidden objects). An instance of a symbol
-/// whose art is all picked or hidden inside its root is hidden too. The drawn instances of a dynamic symbol that
+/// whose art is all picked or hidden inside its root is hidden too, and so is a repeat of only such
+/// objects ([`all_left_out`]). The drawn instances of a dynamic symbol that
 /// make the same appearance changes to its art are measured on a copy of the symbol of their own,
 /// in which each object is judged with those changes ([`as_drawn`]); the objects taken out of
 /// a dynamic symbol's art leave empty groups in their places, by which instances find the objects
@@ -610,8 +611,14 @@ fn bounds_without(doc: &Document, left_out: &dyn Fn(&Node) -> bool) -> Option<Re
     }) {
         empty.insert(&s.name);
     }
+    // An instance of one of them, or a repeat of only what `left_out` leaves nothing of, is picked too.
     let left_out = &|n: &Node| {
-        left_out(n) || matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if empty.contains(symbol.as_str()) && !has_effects(src, &brushes, n))
+        left_out(n)
+            || match &n.kind {
+                NodeKind::SymbolInstance { symbol, .. } => empty.contains(symbol.as_str()) && !has_effects(src, &brushes, n),
+                NodeKind::Repeat(_) => all_left_out(src, &brushes, n, left_out, &empty, None, &mut Vec::new()),
+                _ => false,
+            }
     };
     // The instances whose art goes through 9-slice guides, at any depth, are measured as their art
     // placed by those guides without the objects `left_out` picks, and without a clip group that
@@ -966,11 +973,13 @@ fn with_children(n: &Node, change: &mut dyn FnMut(&Arc<Node>) -> Option<Arc<Node
 }
 
 /// Whether `n` is hidden, picked by `left_out`, an instance of one of the `empty` symbols, or a
-/// layer or a group holding only such objects (its clipping path among them when it clips). A
-/// Shaper group, or a layer, group or instance whose own effect or fill or stroke draws with its
-/// members ([`has_effects`]), is none of these unless it is hidden or picked. In the art of a dynamic
-/// symbol (`changed`, the changes an instance makes to it; `n` is at place `at`), each object is judged
-/// with those changes ([`as_drawn`]).
+/// layer or a group holding only such objects (its clipping path among them when it clips), or a
+/// repeat whose copies, in the colors they sample, are only such objects. A Shaper group, a Repeater
+/// distorted by its boundary's effects, or a layer, group, repeat or instance whose own effect or
+/// fill or stroke draws with its members ([`has_effects`]), is none of these unless it is hidden or
+/// picked. In the art of a dynamic symbol (`changed`, the changes an instance makes to it; `n` is at
+/// place `at`), each object is judged with those changes ([`as_drawn`]); none of them names an object
+/// in a repeat.
 fn all_left_out(
     doc: &Document,
     brushes: &vectorcraft_brush::BrushLookup,
@@ -993,6 +1002,10 @@ fn all_left_out(
                     out
                 }),
                 NodeKind::SymbolInstance { symbol, .. } => empty.contains(symbol.as_str()),
+                NodeKind::Repeat(spec) => {
+                    !spec.distorted()
+                        && spec.repeated_as_painted().iter().all(|c| all_left_out(doc, brushes, c, left_out, empty, None, &mut Vec::new()))
+                }
                 _ => false,
             }
 }
@@ -1075,9 +1088,12 @@ fn has_painting_rows(n: &Node) -> bool {
 }
 
 /// Whether `n` has a visible effect, or a fill or stroke of its own that paints or whose plug-in
-/// does, which the objects it holds can take part in.
+/// does, which the objects it holds can take part in. The fill of a symbol instance only stains the
+/// solid colors of its art and its stroke draws nothing, so neither paints on its own.
 fn has_effects(doc: &Document, brushes: &vectorcraft_brush::BrushLookup, n: &Node) -> bool {
-    n.appearance.effects.iter().any(|e| e.visible) || has_painting_rows(n) || vectorcraft_cad::hpgl::write::paints(doc, brushes, n)
+    n.appearance.effects.iter().any(|e| e.visible)
+        || has_painting_rows(n)
+        || !matches!(n.kind, NodeKind::SymbolInstance { .. }) && vectorcraft_cad::hpgl::write::paints(doc, brushes, n)
 }
 
 /// `n` without the objects that `left_out` picks in it, when it is a layer or a group, and in the
