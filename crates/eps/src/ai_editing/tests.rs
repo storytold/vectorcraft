@@ -10440,11 +10440,12 @@ fn a_pathfinder_effect_is_live_only_with_options_the_reader_reads() {
     }
 }
 
-/// A group with Divide or Outline that has a member drawn by its stroke alone, in a nested group too, is
-/// written as its drawn look. With the member filled as well, with the member hidden, or with another
-/// operation, the effect stays live.
+/// A group with Divide or Outline that has a member drawn by its stroke alone, or with Trim, Merge or
+/// Crop that has a member with a stroke, filled or not, is written as its drawn look; members in
+/// nested groups count. With the member hidden, with a filled member under Divide or Outline, or
+/// with another operation, the effect stays live.
 #[test]
-fn divide_or_outline_with_a_member_drawn_by_its_stroke_alone_is_written_as_its_drawn_look() {
+fn a_pathfinder_effect_that_may_lose_a_members_stroke_is_written_as_its_drawn_look() {
     for (id, filled, nested, hidden, live) in [
         ("pathfinder.divide", false, false, false, false),
         ("pathfinder.divide", false, true, false, false),
@@ -10456,7 +10457,16 @@ fn divide_or_outline_with_a_member_drawn_by_its_stroke_alone_is_written_as_its_d
         ("pathfinder.outline", true, false, false, true),
         ("pathfinder.outline", false, false, true, true),
         ("pathfinder.outline", false, true, true, true),
+        ("pathfinder.trim", false, false, false, false),
+        ("pathfinder.trim", true, false, false, false),
+        ("pathfinder.trim", true, true, false, false),
+        ("pathfinder.trim", true, false, true, true),
+        ("pathfinder.merge", true, false, false, false),
+        ("pathfinder.merge", true, false, true, true),
+        ("pathfinder.crop", true, false, false, false),
+        ("pathfinder.crop", true, false, true, true),
         ("pathfinder.intersect", false, false, false, true),
+        ("pathfinder.intersect", true, false, false, true),
     ] {
         let what = format!("{id}, filled {filled}, nested {nested}, hidden {hidden}");
         let (n, _, p) = read_one(|doc| {
@@ -10481,15 +10491,19 @@ fn divide_or_outline_with_a_member_drawn_by_its_stroke_alone_is_written_as_its_d
     }
 }
 
-/// Outline leaves edges with a stroke and no fill, so a group of filled squares with a Divide or an
-/// Outline after it is written as its drawn look. With Outline last or hidden, or with an operation
-/// that keeps unfilled art after it, the effects stay live.
+/// Outline leaves edges with a stroke and no fill, so a group of filled squares with a Divide, an
+/// Outline, a Trim, a Merge or a Crop after it is written as its drawn look. With Outline last or
+/// hidden, or with an operation that keeps unfilled art after it, the effects stay live.
 #[test]
-fn divide_or_outline_after_an_outline_is_written_as_its_drawn_look() {
+fn a_pathfinder_effect_that_may_lose_the_edges_of_an_outline_is_written_as_its_drawn_look() {
     for (first, shown, second, live) in [
         ("pathfinder.outline", true, "pathfinder.divide", false),
         ("pathfinder.outline", true, "pathfinder.outline", false),
+        ("pathfinder.outline", true, "pathfinder.trim", false),
+        ("pathfinder.outline", true, "pathfinder.merge", false),
+        ("pathfinder.outline", true, "pathfinder.crop", false),
         ("pathfinder.outline", false, "pathfinder.divide", true),
+        ("pathfinder.outline", false, "pathfinder.trim", true),
         ("pathfinder.outline", true, "pathfinder.add", true),
         ("pathfinder.divide", true, "pathfinder.outline", true),
     ] {

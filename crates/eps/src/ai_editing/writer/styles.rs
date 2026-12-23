@@ -1096,22 +1096,27 @@ fn panel_reads(g: &GraphicStyle, text: &str, parsed: &mut Parsed) -> bool {
         && same_appearance(&read.appearance, &g.appearance)
 }
 
-/// Is `n`, or a shown object in it, drawn by its strokes alone: a stroke that paints and no fill that
-/// does? A hidden member takes no part in a Pathfinder effect.
-fn holds_stroked_art(n: &Node) -> bool {
+/// Does `n`, or a shown object in it, have a stroke that paints, and with `alone` no fill that does?
+/// A hidden member takes no part in a Pathfinder effect.
+fn holds_stroked_art(n: &Node, alone: bool) -> bool {
     if let NodeKind::Group { children, .. } = &n.kind {
-        return children.iter().any(|c| c.visible && holds_stroked_art(c));
+        return children.iter().any(|c| c.visible && holds_stroked_art(c, alone));
     }
     let paints = |fill: bool| n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Fill(_)) == fill && vectorcraft_effects::paints(i));
-    paints(false) && !paints(true)
+    paints(false) && !(alone && paints(true))
 }
 
-/// Does a visible Divide or Outline on group `n` take in art drawn by its strokes alone: a member
-/// ([`holds_stroked_art`]), or the edges that an Outline before it leaves?
-fn cuts_stroked_art(n: &Node) -> bool {
+/// Does a visible Pathfinder effect on group `n` take in strokes ([`holds_stroked_art`]) that an app
+/// may leave out when it draws the effect again: Divide or Outline art drawn by its strokes alone,
+/// or Trim, Merge or Crop any stroke? The edges that an Outline before one of them leaves are
+/// drawn by their strokes alone.
+fn may_lose_strokes(n: &Node) -> bool {
     let cuts = |e: &Effect| matches!(e.id.as_str(), "pathfinder.divide" | "pathfinder.outline");
+    let drops = |e: &Effect| matches!(e.id.as_str(), "pathfinder.trim" | "pathfinder.merge" | "pathfinder.crop");
     let visible = || n.appearance.effects.iter().filter(|e| e.visible);
-    visible().skip_while(|e| e.id != "pathfinder.outline").skip(1).any(cuts) || (visible().any(cuts) && holds_stroked_art(n))
+    visible().skip_while(|e| e.id != "pathfinder.outline").skip(1).any(|e| cuts(e) || drops(e))
+        || (visible().any(cuts) && holds_stroked_art(n, true))
+        || (visible().any(drops) && holds_stroked_art(n, false))
 }
 
 /// Does the reader read object `n` written with style text `text` as it is: a path or compound
@@ -1120,9 +1125,10 @@ fn cuts_stroked_art(n: &Node) -> bool {
 /// ([`crate::import::parsed_moves_with`]), or an image ([`warped_image`]) with a style of one Warp?
 /// The reader takes such an image's Warp where it draws as its drawn look. A path or compound path
 /// keeps its own fill rule, which the reader takes from the object and not from the style. A group
-/// with Divide or Outline gives them no art drawn by its strokes alone ([`cuts_stroked_art`]): the
-/// filter's `ExtractUnpainted` is on, as the reader reads it, and an app that draws the effect again
-/// may leave out the pieces of art with no fill. `parsed` holds the texts already parsed.
+/// gives its Pathfinder effects no strokes that an app may leave out when it draws them again
+/// ([`may_lose_strokes`]): Trim, Merge and Crop remove strokes, and Divide and Outline can leave out
+/// the pieces of art with no fill, as the filter's `ExtractUnpainted` is on, the value the reader
+/// reads. `parsed` holds the texts already parsed.
 fn object_reads(n: &Node, text: &str, parsed: &mut Parsed) -> bool {
     let Some(st) = parsed.get(text) else { return false };
     let own = n.appearance.fill().map(|f| &f.paint).filter(|p| matches!(p, Paint::Gradient(_)));
@@ -1133,7 +1139,7 @@ fn object_reads(n: &Node, text: &str, parsed: &mut Parsed) -> bool {
         || (!image && !(read.simple || read.stacked && solid_paint_stack(n)))
         || (group && !read.appearance.items.is_empty())
         || (!group && read.pathfinder)
-        || (group && cuts_stroked_art(n))
+        || (group && may_lose_strokes(n))
         || !crate::import::parsed_moves_with(st, n)
     {
         return false;
