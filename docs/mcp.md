@@ -22046,8 +22046,8 @@ instead lists those of the glyph the shaper makes for the character in its word 
 for each the feature value that draws it there, and on a double-click runs one `text.setRangeStyle` on exactly that
 character (on all of a ligature's characters for a [ligature](#ligatures-and-contextual-forms)): for a glyph
 that one of the alternate features (`salt`, `aalt`, `swsh`, `ss01`–`ss20`) draws, `featureChanges` turns the others off
-and sets the value (`["-ss01", "salt=2"]`), but a ligature turns them off only when it is not drawn with them on, and
-`glyphAlternate: null` takes away a glyph choice that would otherwise keep drawing
+and sets the value (`["-ss01", "salt=2"]`), but for a ligature that is not drawn yet it turns them off only when
+the ligature is not drawn with them on, and `glyphAlternate: null` takes away a glyph choice that would otherwise keep drawing
 its own glyph (`text.setRangeStyle` takes it; any other value is refused). It is one undo step.
 
 ```json
