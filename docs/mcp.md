@@ -17305,7 +17305,8 @@ opaque with a warning, and objects, fills and strokes at 0% opacity are left out
 inside an image written in R13 or later are kept with `rasterFormat: "png"` and written over white with `"jpeg"`, and give
 no warning. A gradient whose every stop (every point, for a freeform gradient that has points) is at 0% opacity is left
 out in every version, except on a stroke whose brush has art of its own, which draws under it: `preserve: "appearance"`
-writes the art, and `"editability"` writes a line in the average color of the stops. A stroke without a paint is left out in
+writes the art, and `"editability"` writes a line in the average color of the stops, or with `alterPaths` a filled
+outline in that color when a line can't draw the stroke, as when it is too wide. A stroke without a paint is left out in
 every version, with its brush art. A text entity takes the color of the character fill, or that of the
 character stroke when the fill paints nothing and the stroke has a weight; type with neither is left out. In R13 and later, an image that can't be decoded is left out with
 no linked file, and `warnings` carries "an image couldn't be decoded and is missing from the picture" once for all such
@@ -18046,11 +18047,14 @@ mode, clipping, shadows or blurs. The art of a brush draws under such a gradient
 a paint is left out in the same way, with its brush art. An SVG filter or a Rasterize with a white background, which
 paint without art, still give a warning.
 
-The warning that raster effects are left out is given when the art they apply to draws something. It is left out when
-that art is hidden, has no paint, is at 0% opacity in a format that leaves such art out, has only gradients whose every
-stop or freeform point is at 0% opacity, or is a stroke on a path too short for the first copy of its brush. The steps of a blend
+The warning that raster effects are left out is given when an effect is left out of the file and the art it applies to
+draws something. EMF, WMF and PICT export write the effects of such art as images, a drop shadow for example, and an
+effect written as an image gives no warning. There is no warning either when the art is hidden, has no paint, is at 0%
+opacity in a format that leaves such art out, has only gradients whose every stop or freeform point is at 0% opacity, or
+is a stroke on a path too short for the first copy of its brush. A stroke with such a gradient counts when its brush
+draws art of its own, so its blur is warned about. The steps of a blend
 count, also between hidden objects. Art off the page counts too, as its shadow can reach the page.
-One export looks at up to 100,000 objects for this, with the objects and anchor points of the brush copies it makes to see whether a stroke draws (VectorCraft's own limit), and art
+One export looks at up to 100,000 objects for this, with the objects and anchor points of the brush copies it makes to see whether a stroke draws and of the art they are copies of (VectorCraft's own limit), and art
 past them counts as drawing. PICT, CMX and DXF export follow the same rule. EPS and HP-GL export follow it for the
 effects of a fill or stroke, and give the warning for the effects of any visible object, group or layer above 0%
 opacity on the page.

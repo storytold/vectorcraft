@@ -5,14 +5,15 @@ use std::sync::Arc;
 use craft_geom::BezPath;
 use vectorcraft_doc::color::Paint;
 use vectorcraft_doc::coverage::gradient_has_positive_opacity;
-use vectorcraft_doc::{AppearanceItem, BlendSpec, Document, Node, NodeKind, StrokeLayer, blend};
+use vectorcraft_doc::{AppearanceItem, BlendOrientation, BlendSpec, Document, Node, NodeKind, StrokeLayer, blend};
 
 use crate::stroke::without_lobe_fallback;
 
 /// How deep symbols and pattern tiles are followed into one another, as deep as exporters write them.
 const MAX_NEST: u32 = 8;
 /// The objects that [`art_draws`] and [`crate::raster_effects_draw`] may look at in one export, with
-/// the objects and anchors of the brush pieces made for them. Art past them counts as drawing.
+/// the objects and anchors of the brush pieces made for them and of the art those are made of. Art
+/// past them counts as drawing.
 pub const MAX_LOOKED_AT: usize = 100_000;
 
 /// The art of a stroke's brush: the pieces it draws along a path, or without a path the art they are
@@ -57,8 +58,9 @@ struct Drawn<'a> {
     nest: u32,
     /// Objects left to look at.
     left: &'a mut usize,
-    /// Inside a pattern's tile or a live object, which draws its art in other places and sizes. A
-    /// brush can place copies on the path moved or enlarged that it doesn't place on the path here.
+    /// Inside a pattern's tile or a live object, which draws its art in other places and sizes (a
+    /// blend without a spine draws its keys in place). A brush can place copies on the path moved
+    /// or enlarged that it doesn't place on the path here.
     in_copies: bool,
     /// Inside the art of a brush, whose own brushed strokes are left to its pieces.
     in_brush: bool,
@@ -74,6 +76,21 @@ impl<'a> Drawn<'a> {
         let left = self.left.checked_sub(count);
         *self.left = left.unwrap_or(0);
         left.is_some()
+    }
+
+    /// Take the objects and anchors of `art`, masks included, off what is left to look at, up to
+    /// where nothing is left; `false` when nothing is.
+    fn take_art(&mut self, art: &[Node]) -> bool {
+        let mut stack: Vec<&Node> = art.iter().collect();
+        while let Some(n) = stack.pop() {
+            let anchors: usize = n.path_data().map_or(0, |p| p.subpaths.iter().map(|s| s.anchors.len()).sum());
+            if !self.take(1 + anchors) {
+                return false;
+            }
+            stack.extend(n.children().into_iter().flatten().map(Arc::as_ref));
+            stack.extend(n.extras().mask.as_ref().map(|m| m.art.as_ref()));
+        }
+        *self.left > 0
     }
 
     fn node(&mut self, n: &Node, force: bool) -> bool {
@@ -131,11 +148,21 @@ impl<'a> Drawn<'a> {
                 self.in_copies = outer;
                 draws
             }
+            NodeKind::Blend { children, spec } => {
+                // The keys are drawn where they are, unless the blend places them along a spine.
+                let placed = spec.orientation == BlendOrientation::AlignToPath || (spec.spine.is_some() && !spec.no_spine);
+                let outer = self.in_copies;
+                self.in_copies = outer || placed;
+                let keys_draw = children.iter().any(|c| self.node(c, false));
+                self.in_copies = true;
+                let draws = keys_draw || self.steps_draw(children, spec);
+                self.in_copies = outer;
+                draws
+            }
             // What live objects are made of, not their art, which can be much more.
-            NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Mesh(_) | NodeKind::PlacedDocument(_) | NodeKind::Intertwine { .. } => {
+            NodeKind::Envelope { .. } | NodeKind::Mesh(_) | NodeKind::PlacedDocument(_) | NodeKind::Intertwine { .. } => {
                 let outer = std::mem::replace(&mut self.in_copies, true);
-                let draws = n.children().is_none_or(|children| children.iter().any(|c| self.node(c, false)))
-                    || matches!(&n.kind, NodeKind::Blend { children, spec } if self.steps_draw(children, spec));
+                let draws = n.children().is_none_or(|children| children.iter().any(|c| self.node(c, false)));
                 self.in_copies = outer;
                 draws
             }
@@ -229,9 +256,10 @@ impl<'a> Drawn<'a> {
     }
 
     /// Does the brush of `st`, a stroke of `n`, draw any of its art `art`? The pieces are made only
-    /// when the art they are made of draws, and count as drawing when there are more than may be
-    /// looked at. On type the brush counts as placing it, and so it does inside a tile or a live
-    /// object: the pieces on the path moved or enlarged can be others than those on the path here.
+    /// when the art they are made of draws, and count as drawing when they or that art are more than
+    /// may be looked at. On type the brush counts as placing it, and so it does inside a tile or a
+    /// live object ([`Self::in_copies`]): the pieces on the path moved or enlarged can be others than
+    /// those on the path here.
     fn brush_draws(&mut self, n: &Node, st: &StrokeLayer, art: &[Node]) -> bool {
         self.in_brush = true;
         let draws = art.iter().any(|a| self.node(a, true));
@@ -240,6 +268,10 @@ impl<'a> Drawn<'a> {
             return false;
         }
         if self.in_copies || *self.left == 0 {
+            return true;
+        }
+        // Placing the pieces measures all of the art, however little of it was looked at above.
+        if !self.take_art(art) {
             return true;
         }
         let Some(pieces) = item_path(n).and_then(|path| (self.brush_art)(Some(&path), st, self.left)) else { return true };

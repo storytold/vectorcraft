@@ -201,6 +201,62 @@ fn a_brushed_stroke_draws_when_its_placed_path_fits_a_copy() {
     assert_eq!((draws, along_paths), (false, 0), "clear brush art");
 }
 
+/// The brushed keys of a blend without a spine are drawn where they are, so a brush that places
+/// nothing on them doesn't draw. The blend's steps, and keys that it places along a spine, count as
+/// drawing.
+#[test]
+fn a_brushed_blend_key_draws_when_its_path_fits_a_copy() {
+    let mut brushed = square(1, vec![]);
+    *brushed.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    brushed.appearance.stroke_mut().unwrap().brush = Some("Brush".into());
+    let mut moved = brushed.clone();
+    moved.transform(Affine::translate((60.0, 0.0)), true);
+    let d = Document::new(200.0, 200.0);
+    let (far, page, path) = (BlendSpacing::Distance(1000.0), BlendOrientation::AlignToPage, BlendOrientation::AlignToPath);
+    let spine = PathData::single(SubPath::polyline(&[Point::new(25.0, 25.0), Point::new(85.0, 25.0)], false));
+    for (what, spacing, orientation, spine, no_spine, expected) in [
+        ("no steps", far, page, None, false, false),
+        ("one step", BlendSpacing::Steps(1), page, None, false, true),
+        ("turned along the path", far, path, None, false, true),
+        ("a spine of its own", far, page, Some(spine.clone()), false, true),
+        ("a spine it was made without", far, page, Some(spine), true, false),
+    ] {
+        let spec = Box::new(BlendSpec { spacing, orientation, spine, no_spine, ..Default::default() });
+        let keys = vec![Arc::new(brushed.clone()), Arc::new(moved.clone())];
+        let n = Node::new(NodeId(2), NodeKind::Blend { children: keys, spec });
+        // The brush has art, and places none of it on the keys' paths.
+        let draws =
+            art_draws(&d, &n, false, &mut { MAX_LOOKED_AT }, &mut |path, _, _| Some(if path.is_some() { vec![] } else { vec![square(3, vec![])] }));
+        assert_eq!(draws, expected, "{what}");
+    }
+}
+
+/// Placing a brush's pieces measures all of its art, so the art comes off what may be looked at
+/// first: a brush whose art holds more objects or anchors than are left counts as drawing, and its
+/// pieces aren't asked for.
+#[test]
+fn a_brushs_whole_art_comes_off_what_is_left_to_look_at() {
+    let d = Document::new(100.0, 100.0);
+    let mut brushed = square(1, vec![]);
+    *brushed.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    brushed.appearance.stroke_mut().unwrap().brush = Some("Brush".into());
+    // The first member draws, so the rest of the group isn't looked at.
+    let members = (0..200).map(|i| Arc::new(square(10 + i, vec![]))).collect();
+    let mut masked = square(4, vec![]);
+    masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(path_node(5, wavy(200), vec![]), true)));
+    let arts = [("200 objects", Node::group(NodeId(2), members)), ("200 anchors", path_node(3, wavy(200), vec![])), ("a mask's anchors", masked)];
+    for (what, art) in arts {
+        for (limit, expected) in [(100, (true, 0)), (MAX_LOOKED_AT, (false, 1))] {
+            let mut along_paths = 0;
+            let draws = art_draws(&d, &brushed, false, &mut { limit }, &mut |path, _, _| {
+                along_paths += usize::from(path.is_some());
+                Some(if path.is_some() { vec![] } else { vec![art.clone()] })
+            });
+            assert_eq!((draws, along_paths), expected, "{what}, {limit} to look at");
+        }
+    }
+}
+
 /// The steps of a blend draw where its keys don't: between hidden keys, and between a painted key at
 /// 0% opacity and an unpainted one at 100%. They draw nothing between clear keys. Steps past what may
 /// be looked at count as drawing.
