@@ -80,7 +80,7 @@ fn selection_tool_with_selection(app: &VectorcraftApp) -> bool {
 
 /// The basic shape tools whose Contextual Task Bar shows Edit Path, Fill, Stroke and the selected
 /// shape's properties. The Line Segment tool is not one of them.
-const SHAPE_TOOLS: [&str; 5] = ["rectangle", "roundedRectangle", "ellipse", "polygon", "star"];
+const SHAPE_TOOLS: [&str; 8] = ["rectangle", "roundedRectangle", "ellipse", "polygon", "star", "heart", "arrow", "gear"];
 
 /// Whether a basic shape tool is in use with one closed path selected whole, as each of those tools
 /// leaves the shape it draws.
@@ -285,7 +285,7 @@ fn offer(app: &VectorcraftApp, images_memo: &mut Memo, smooth_memo: &mut Memo) -
         && first.as_ref().is_some_and(|f| {
             f.name.as_deref() == Some("Image Trace") && f.children().is_some_and(|c| c.first().is_some_and(|i| matches!(i.kind, NodeKind::Image(_))))
         });
-    // A basic shape (a live rectangle, rounded rectangle, ellipse, polygon or star) selected whole with the
+    // A basic shape (a live rectangle, rounded rectangle, ellipse, polygon, star, heart, arrow or gear) selected whole with the
     // Selection tool or a basic shape tool: its properties take the place of Lock, as the help page
     // describes (<https://helpx.adobe.com/illustrator/desktop/get-started/learn-the-basics/contextual-task-bar-overview.html>).
     use vectorcraft_doc::LiveShape;
@@ -295,7 +295,7 @@ fn offer(app: &VectorcraftApp, images_memo: &mut Memo, smooth_memo: &mut Memo) -
                 && st.selection.anchors.is_empty()
                 && (app.session.tool_id() == "selection" || shaping)
                 && matches!(&f.kind, NodeKind::Path { live: Some(l), .. }
-                    if matches!(**l, LiveShape::Rectangle { .. } | LiveShape::Ellipse { .. } | LiveShape::Polygon { .. } | LiveShape::Star { .. }))
+                    if matches!(**l, LiveShape::Rectangle { .. } | LiveShape::Ellipse { .. } | LiveShape::Polygon { .. } | LiveShape::Star { .. } | LiveShape::Figure { .. }))
         })
         .cloned()
         .map(std::sync::Arc::new);
