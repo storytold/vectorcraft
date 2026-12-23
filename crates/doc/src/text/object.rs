@@ -664,6 +664,23 @@ impl TextObject {
                 true
             })
     }
+    /// Scale both direction handles of anchor `ai` of subpath `si` of type on a path's path by one
+    /// factor, the one that takes the out (`out`) or in handle to the point of its line nearest
+    /// `pos` in document space ([`crate::handles::handle_factor`]). False, changing nothing, as
+    /// [`Self::set_path_handle`], and for a handle with no length.
+    pub fn scale_path_handles(&mut self, (si, ai): (usize, usize), out: bool, pos: Point) -> bool {
+        let xf = self.xf;
+        matches!(self.kind, TextKind::OnPath { .. })
+            && self.reshape_local(|path, _| {
+                let Some(a) = path.anchor_mut(si, ai) else { return false };
+                // The factor is the page's. Scaling along a line is the same in text space, so the
+                // stored handles take it as they are and the stored anchor keeps its exact place.
+                let factor = crate::handles::handle_factor(a.transform(xf), out, pos);
+                let Some(scaled) = factor.and_then(|f| crate::handles::scaled_by(*a, f)) else { return false };
+                *a = scaled;
+                true
+            })
+    }
     /// Replace type on a path's path with `path`, given in document space; the brackets keep their
     /// fractions of the path. False, changing nothing, for other type, a degenerate `xf` or a path
     /// that would not be finite.
