@@ -543,6 +543,52 @@ fn text_added_after_a_break_that_ends_a_frame_goes_into_the_next_frame() {
     assert_eq!((plain(&s, a), plain(&s, b)), ("one ".into(), "two".into()));
 }
 
+/// New text after a break that ends the story's text goes past a full locked frame into the empty
+/// one that follows, in the type of the text before it. A locked frame with room for it, or one it
+/// would flow into, does not take it.
+#[test]
+fn text_added_after_a_break_that_ends_the_story_goes_past_a_full_locked_frame() {
+    let add = "st.insertionPoints[st.length].characters.add('x').contents";
+    let (mut s, a, b) = threaded("one\n");
+    s.execute("text.setRangeStyle", &json!({"id": a.0, "size": 10})).unwrap();
+    assert_eq!((plain(&s, a), plain(&s, b)), ("one\n".into(), String::new()));
+    let out = log(&mut s, &format!("{HELPERS} var st = f.story; st.textFrames[0].locked = true; vc.log({add});"));
+    assert_eq!(out, [json!("x")]);
+    assert_eq!((plain(&s, a), plain(&s, b)), ("one\n".into(), "x".into()));
+    match &s.active().unwrap().doc.node(b).unwrap().kind {
+        NodeKind::Text(t) => assert_eq!(t.runs.iter().map(|r| r.style.size).collect::<Vec<_>>(), [10.0]),
+        _ => panic!("not text"),
+    }
+
+    let (mut s, a, b) = threaded("one\n");
+    let out = log(&mut s, &format!("{HELPERS} var st = f.story; st.textFrames[1].locked = true; vc.log({add});"));
+    assert_eq!(out, [json!("x")]);
+    assert_eq!(plain(&s, a) + &plain(&s, b), "one\nx");
+
+    // The height of the first frame, and the frames of three that are locked.
+    for (height, locked) in [(200.0, "[0]"), (18.0, "[0, 1]")] {
+        let mut s = new_doc();
+        let ids = [("one\n", 10.0, height), ("", 150.0, 200.0), ("", 300.0, 200.0)].map(|(text, x, height)| area(&mut s, x, 28.0, height, text));
+        s.execute("select.set", &json!({"ids": ids.map(|id| id.0)})).unwrap();
+        s.execute("text.thread.create", &json!({})).unwrap();
+        let lock = format!("{locked}.forEach(function (i) {{ st.textFrames[i].locked = true; }});");
+        let out = log(&mut s, &format!("{HELPERS} var st = f.story; {lock} vc.log(thrown(function () {{ {add}; }}));"));
+        assert!(out[0].as_str().is_some_and(|m| m.contains("Cannot edit TextFrame")), "{height} {locked}: {out:?}");
+        assert_eq!(ids.map(|id| plain(&s, id)), ["one\n", "", ""], "{height} {locked}");
+    }
+
+    // The new paragraph is measured in the style of the empty frame, which it takes, and not with
+    // the space before the locked frame's own empty last paragraph.
+    let mut s = new_doc();
+    let ids = [("one\n", 10.0), ("", 150.0)].map(|(text, x)| area(&mut s, x, 28.0, 40.0, text));
+    s.execute("text.setFormat", &json!({"ids": [ids[0].0], "start": 4, "end": 4, "spaceBefore": 100})).unwrap();
+    s.execute("object.lock", &json!({"ids": [ids[0].0]})).unwrap();
+    thread_as_they_are(&mut s, &ids);
+    let out = log(&mut s, &format!("{HELPERS} var st = f.story; vc.log(thrown(function () {{ {add}; }}));"));
+    assert!(out[0].as_str().is_some_and(|m| m.contains("Cannot edit TextFrame")), "{out:?}");
+    assert_eq!(ids.map(|id| plain(&s, id)), ["one\n", ""]);
+}
+
 /// A paragraph added before one that starts a frame takes the type of the text before it, and the
 /// number a list starts at stays with its paragraph, as within one frame.
 #[test]
@@ -643,6 +689,10 @@ fn a_story_edit_that_reaches_a_protected_frame_is_refused() {
     let (mut s, a, _) = threaded("one two six\nten");
     run(&mut s, &format!("{HELPERS} var st = f.story; st.textFrames[1].locked = true; st.words[0].contents = 'who';")).unwrap();
     assert_eq!(plain(&s, a), "who ");
+    // The story flows through the locked frame again, as after typing in the first one.
+    let (mut s, a, b) = threaded("one two six\nten");
+    run(&mut s, &format!("{HELPERS} var st = f.story; st.textFrames[1].locked = true; st.words[0].contents = 'who ten';")).unwrap();
+    assert_eq!((plain(&s, a), plain(&s, b)), ("who ".into(), "ten two six\nten".into()));
 }
 
 /// Puts `ids` in one story as an opened file does, with the text each frame has.

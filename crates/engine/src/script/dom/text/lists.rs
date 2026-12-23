@@ -40,7 +40,7 @@ use crate::{DocState, Document, NodeId};
 
 /// What laying out one byte of text counts toward the data a run passes: laying text out takes
 /// longer than copying it.
-const LAYOUT_CHARGE: u64 = 64;
+pub(super) const LAYOUT_CHARGE: u64 = 64;
 
 /// The items of a collection of text, looked up by their number.
 pub(super) enum List<'a> {
@@ -226,6 +226,7 @@ impl LineState {
     }
 
     /// Keeps `kept`; when the lines would then hold more than [`index_budget`], the others go.
+    /// `kept` stays even when it alone holds more, so that a loop over its lines lays it out once.
     fn keep(&mut self, key: (u64, u64, bool), kept: Kept) {
         self.take(key);
         self.bytes += kept.table_bytes();
