@@ -851,28 +851,33 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     // Hotkeys play their entry or group while the panel is open and no text field takes
     // the keys. Require unmodified function keys and stop at the first match so
     // shortcuts like Shift+F9 / Cmd+F9 never fire a hotkey and duplicates never double-run.
-    if !ui.ctx().egui_wants_keyboard_input()
-        && let Some(active) = app.session.active().filter(|st| (st.uid, st.reverts) == doc_key)
-    {
-        'hotkeys: for node in &active.action_studio.nodes {
-            let keyed: Vec<(u64, &Option<String>)> = match node {
-                LiveNode::Entry(e) => vec![(e.id, &e.hotkey)],
-                LiveNode::Group(g) => std::iter::once((g.id, &g.hotkey)).chain(g.children.iter().map(|e| (e.id, &e.hotkey))).collect(),
-            };
-            for (id, hotkey) in keyed {
-                if let Some(hotkey) = hotkey
-                    && let Some(key) = fkey(hotkey)
-                    && ui.ctx().input(|i| {
-                        i.modifiers.is_none()
-                            && i.events.iter().any(|e| {
-                                matches!(e, egui::Event::Key { key: k, pressed: true, repeat: false, modifiers, .. } if *k == key && modifiers.is_none())
-                            })
-                    })
-                {
-                    acts.push(Act::Play(id));
-                    break 'hotkeys;
+    if !ui.ctx().egui_wants_keyboard_input() {
+        let matched = app.session.active().filter(|st| (st.uid, st.reverts) == doc_key).and_then(|active| {
+            for node in &active.action_studio.nodes {
+                let keyed: Vec<(u64, &Option<String>)> = match node {
+                    LiveNode::Entry(e) => vec![(e.id, &e.hotkey)],
+                    LiveNode::Group(g) => std::iter::once((g.id, &g.hotkey)).chain(g.children.iter().map(|e| (e.id, &e.hotkey))).collect(),
+                };
+                for (id, hotkey) in keyed {
+                    if let Some(hotkey) = hotkey
+                        && let Some(key) = fkey(hotkey)
+                        && ui.ctx().input(|i| {
+                            i.modifiers.is_none()
+                                && i.events.iter().any(|e| {
+                                    matches!(e, egui::Event::Key { key: k, pressed: true, repeat: false, modifiers, .. } if *k == key && modifiers.is_none())
+                                })
+                        })
+                    {
+                        return Some((id, hotkey.clone()));
+                    }
                 }
             }
+            None
+        });
+        if let Some((id, hotkey)) = matched
+            && hotkey_conflict(app, &hotkey).is_none()
+        {
+            acts.push(Act::Play(id));
         }
     }
     match footer_pick {
@@ -1916,6 +1921,28 @@ mod tests {
     }
 
     #[test]
+    fn hotkey_does_not_play_when_key_is_taken_by_an_action() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        run(&mut app, "file.new", json!({ "width": 200, "height": 200 }));
+        run(&mut app, "actionStudio.setRecording", json!({ "paused": false }));
+        run(&mut app, "shape.rectangle", json!({ "x": 20, "y": 20, "width": 60, "height": 60 }));
+        let entry = entry_ids(&app, "shape.rectangle")[0];
+        run(&mut app, "actionStudio.setHotkey", json!({ "id": entry, "hotkey": "F9" }));
+        // An action later claims F9: pressing F9 in the panel must not play the entry.
+        crate::panels::actions::tests_support::push_set(&mut app, "Test", Vec::new());
+        let mut action = craft::automation::actions::Action::new("Hold F9".into(), Vec::new());
+        action.set = Some("Test".into());
+        crate::panels::actions::model::set_function_key(&mut action, Some(crate::panels::actions::FunctionKey { key: 9, cmd: false, shift: false }));
+        app.ui.actions.push(action).unwrap();
+        let mut panel = Panel::new(app, show);
+        let key = |pressed| egui::Event::Key { key: egui::Key::F9, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+        panel.frame_with(vec![key(true), key(false)]);
+        let mut app = panel.app();
+        run(&mut app, "select.all", json!({}));
+        assert_eq!(app.session.active().unwrap().selection.len(), 1, "F9 taken by an Action must not play the entry");
+    }
+
+    #[test]
     fn effect_gear_button_keeps_selection_and_blocks_locked_entries() {
         let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
         run(&mut app, "file.new", json!({ "width": 200, "height": 200 }));
@@ -1935,13 +1962,18 @@ mod tests {
             assert_eq!(entries(&app), before, "opening Effect Settings is not recorded");
             assert!(app.effect_dialogs.effect.is_some(), "clicking the gear opens the effect settings dialog");
         }
-        // Fully locked effect entries refuse Effect Settings.
+        // Fully locked effect entries disable the gear and clicking it opens no dialog.
         {
             let mut app = panel.app();
             app.effect_dialogs.effect = None;
             run(&mut app, "actionStudio.setLock", json!({ "id": fx_id, "lock": "full" }));
-            assert!(entry_is_full_locked(&app.session.active().unwrap().action_studio, fx_id));
         }
+        panel.frame();
+        assert!(!panel.enabled("Effect Settings…"), "gear is disabled on a fully locked entry");
+        let gear_pos = panel.rect("Effect Settings…").center();
+        panel.click_at(gear_pos);
+        panel.frame();
+        assert!(panel.app().effect_dialogs.effect.is_none(), "clicking the disabled gear opens no dialog");
     }
 
     #[test]
