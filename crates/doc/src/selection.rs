@@ -211,6 +211,37 @@ impl Selection {
             self.key_anchor = None;
         }
     }
+    /// [`Self::set`] after an edit made document `before` into `after`, keeping the direct-selected
+    /// anchors and segments of each of `ids` that was selected before and is a path whose anchors
+    /// still have their numbers ([`keeps_numbers`]). In place of a compound path that was not
+    /// selected itself, its members with such picks stay selected. Any other object is selected
+    /// whole.
+    pub fn set_keeping_picks(&mut self, ids: impl IntoIterator<Item = NodeId>, before: &Document, after: &Document) {
+        let mut anchors = std::mem::take(&mut self.anchors);
+        let mut segments = std::mem::take(&mut self.segments);
+        let was: HashSet<NodeId> = self.objects.iter().copied().collect();
+        let keeps = |id: NodeId| {
+            let path = |doc: &Document| doc.node(id).and_then(|n| n.path_data()).cloned();
+            was.contains(&id) && path(before).zip(path(after)).is_some_and(|(b, a)| keeps_numbers(&b, &a))
+        };
+        anchors.retain(|id, _| keeps(*id));
+        segments.retain(|id, _| anchors.contains_key(id));
+        let mut objects = Vec::new();
+        for id in ids {
+            let members: Vec<NodeId> = match after.node(id).map(|n| &n.kind) {
+                Some(NodeKind::Compound { children, .. }) if !was.contains(&id) => {
+                    children.iter().map(|c| c.id).filter(|c| anchors.contains_key(c)).collect()
+                }
+                _ => Vec::new(),
+            };
+            if members.is_empty() { objects.push(id) } else { objects.extend(members) }
+        }
+        self.set(objects);
+        let selected: HashSet<NodeId> = self.objects.iter().copied().collect();
+        anchors.retain(|id, _| selected.contains(id));
+        segments.retain(|id, _| anchors.contains_key(id));
+        (self.anchors, self.segments) = (anchors, segments);
+    }
     /// Clear path `id`'s direct-selected anchors and segments and any key anchor on it after an
     /// edit renumbered its anchors. If the path was selected, it stays selected whole.
     pub fn select_path_whole(&mut self, id: NodeId) {
@@ -775,6 +806,22 @@ impl Selection {
     pub fn in_paint_order(&self, doc: &Document) -> Vec<NodeId> {
         doc.paint_order(self.objects.iter().copied())
     }
+}
+
+/// Do the anchors of path `before` have the same numbers in `after`: as many subpaths, each as open
+/// or closed and with as many anchors, and none with the same points in another order, as reversing
+/// a path or moving its start point leaves them?
+fn keeps_numbers(before: &PathData, after: &PathData) -> bool {
+    let points = |s: &craft_geom::SubPath| -> Vec<(f64, f64)> { s.anchors.iter().map(|a| (a.p.x, a.p.y)).collect() };
+    let sorted = |mut points: Vec<(f64, f64)>| {
+        points.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        points
+    };
+    before.subpaths.len() == after.subpaths.len()
+        && before.subpaths.iter().zip(&after.subpaths).all(|(b, a)| {
+            let (was, is) = (points(b), points(a));
+            b.closed == a.closed && was.len() == is.len() && (was == is || sorted(was) != sorted(is))
+        })
 }
 
 #[cfg(test)]

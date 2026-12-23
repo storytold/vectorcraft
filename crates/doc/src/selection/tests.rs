@@ -18,6 +18,44 @@ fn renumber_anchors_checks_direction_for_each_subpath() {
     assert_eq!(selection.anchors[&id], BTreeSet::from([(0, 0), (0, 1), (1, 0), (1, 3)]), "two mapped anchors do not establish reversal");
 }
 
+/// After an edit, a path with the same subpaths and anchor counts keeps its picks. One with an
+/// anchor more, one opened, one reversed, one that was not selected and one left out do not.
+#[test]
+fn picks_are_kept_where_their_numbers_still_fit() {
+    let mut before = Document::new(100.0, 100.0);
+    let layer = before.default_layer();
+    let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+    let ids: Vec<NodeId> = (0..6)
+        .map(|i| {
+            let id = before.alloc_id();
+            before.insert(layer, i, Node::path(id, square.clone(), crate::Appearance::default())).unwrap()
+        })
+        .collect();
+    let [moved, longer, opened, reversed, unselected, left_out] = ids[..] else { panic!("six paths") };
+    let mut after = before.clone();
+    let mut edit = |id: NodeId, change: &dyn Fn(&mut PathData)| match &mut after.node_mut(id).unwrap().kind {
+        NodeKind::Path { path, .. } => change(path),
+        other => panic!("not a path: {other:?}"),
+    };
+    edit(moved, &|p| p.subpaths[0].anchors[1].p.x += 5.0);
+    edit(longer, &|p| {
+        let last = p.subpaths[0].anchors[3];
+        p.subpaths[0].anchors.push(last);
+    });
+    edit(opened, &|p| p.subpaths[0].closed = false);
+    edit(reversed, &|p| p.subpaths[0].anchors.reverse());
+    let mut s = Selection::default();
+    s.set([moved, longer, opened, reversed, left_out]);
+    for &id in &ids {
+        s.anchors.insert(id, BTreeSet::from([(0, 1), (0, 2)]));
+        s.segments.insert(id, BTreeSet::from([(0, 1)]));
+    }
+    s.set_keeping_picks([moved, longer, opened, reversed, unselected], &before, &after);
+    assert_eq!(s.objects, [moved, longer, opened, reversed, unselected]);
+    assert_eq!(s.anchors, BTreeMap::from([(moved, BTreeSet::from([(0, 1), (0, 2)]))]));
+    assert_eq!(s.segments, BTreeMap::from([(moved, BTreeSet::from([(0, 1)]))]));
+}
+
 #[test]
 fn basic_ops() {
     let mut s = Selection::default();

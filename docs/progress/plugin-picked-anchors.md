@@ -1,0 +1,1 @@
+Filters, panels and tools receive the anchor points and segments picked with Direct Selection. Each path and compound path in their input lists them in `selected`, numbered as in its `path`; an object selected whole has no `selected`. A panel that asks for selection events is also sent one when other anchors or segments are picked. The keys and their form are VectorCraft's own.

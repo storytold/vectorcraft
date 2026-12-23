@@ -400,9 +400,9 @@ own.
   with the document the dialog was opened from in front again; when that document closed or was reverted meanwhile,
   nothing is sent.
 - **Selection.** A panel whose manifest asks for them (`"panelEvents": ["selection"]`) is also sent `{"type":
-  "selection"}` when the selection changed since its last event: another document came to the front, or other objects
-  were selected (not edits to them). It is sent while the panel shows, once a drag or typing ends, and at most every
-  quarter of a second. Its answer runs no commands: one with commands is refused, as they could change the selection
+  "selection"}` when the selection changed since its last event: another document came to the front, or other objects, or
+  other anchors or segments of them, were selected (not edits to them). It is sent while the panel shows, once a drag or
+  typing ends, and at most every quarter of a second. Its answer runs no commands: one with commands is refused, as they could change the selection
   again.
 - **Document.** A panel that explicitly asks for `"panelEvents": ["document"]` is sent `{"type": "document"}`
   when the active document's settled persistent content changes, another document becomes active, or there is
@@ -519,8 +519,8 @@ tool's options and `"_context": {"mode": "tool"}`; `input` is:
 - `state`: what the tool returned as `state` last, `null` at first. The host keeps it for one document while the tool is
   chosen and its plug-in isn't replaced; it is not saved.
 - `objects`: with `doc.read`, the paths and compound paths whose bounds are within 8 times `tolerance` of the press or
-  the pointer, bottom first, as a [filter](#input) gets them and as they were at the press. Hidden and locked objects,
-  guides, clipping paths, objects on a locked artboard and, in isolation mode, objects outside the isolated one are left
+  the pointer, bottom first, as a [filter](#input) gets them and as they were at the press, with the anchors and
+  segments picked then in `selected`. Hidden and locked objects, guides, clipping paths, objects on a locked artboard and, in isolation mode, objects outside the isolated one are left
   out. `objectsOmitted` is true when some did not fit the limits below; the topmost ones are kept, and the tool can't
   change the others. Without `doc.read` both keys are left out.
 
@@ -1443,6 +1443,24 @@ An **importer** gets the bytes of the file being opened, as they are (not JSON),
 - `effects` (filters): the object's own effects in order, as its effect records: `id` (as `effect.list` lists it, or
   `plugin.<id>` for a live-effect plug-in), `params` and `visible`. Its fills' and strokes' own effects aren't listed.
 - `bounds`: `[x0, y0, x1, y1]`, the geometric bounds (read only).
+- `selected` (filters, panels and tools): what is picked on the object with Direct Selection, as
+  `{"anchors": [[subpath, anchor], …], "segments": [[subpath, segment], …]}`. Both lists are always there and may be
+  empty. The numbers count from 0 in the object's `path`: `[0, 2]` in `anchors` is `path.subpaths[0].anchors[2]`, and
+  `[0, 2]` in `segments` is the segment from that anchor to the next one (in a closed subpath, the last segment goes back
+  to anchor 0). An anchor at either end of a picked segment is not listed in `anchors`. An object without `selected` has
+  no picked anchors or segments: it is selected whole, or was given to the plug-in in another way, such as `ids` or an
+  input scope. `selected` is read only, and an output may leave it out or return it. Hosts from before `selected` never
+  give it. When the objects, or the pixels and text of the ones among them, fit the input limit only without the
+  picks, no object has `selected`, and the input has `"selectedOmitted": true` next to `objects`.
+
+  After a filter's run or a tool's gesture, the anchors and segments picked on a returned path stay picked while the
+  path has as many subpaths as before, each still open or closed and with as many anchors, so the next run or gesture
+  is given them again. A path with other anchors, or with the same points in another order (a reversed path), is
+  selected whole. The picked members of a compound path stay selected in the same way.
+
+  Picking an anchor on a compound path's member selects the member, which a filter is not given on its own. When a
+  filter is given the compound path, through `ids` or an input scope for example, its `selected` lists the picks on its
+  members.
 
 ### Reading type, images and symbols
 
@@ -1506,8 +1524,8 @@ object was left out`. The field is named with control and bidirectional characte
 characters. New objects listed after one of them go just above it.
 
 Every object in the input counts toward the half of the memory cap that the input and the parameters share, in paint
-order, with its id, bounds, transform and name. Type whose runs and paragraphs don't fit what is left comes with
-`truncated: true`, and an image whose pixels don't fit comes with `pixelsOmitted: true`. When the other fields of one
+order, with its id, bounds, transform, name and picked anchors and segments. Type whose runs and
+paragraphs don't fit what is left comes with `truncated: true`, and an image whose pixels don't fit comes with `pixelsOmitted: true`. When the other fields of one
 of these objects don't fit what is left, the run fails before the plug-in starts, naming the object and the bytes it
 needs: `plug-in exceeded its memory budget (object 17 needs 4200 bytes of input, 1000 left)`. A path or compound path
 that doesn't fit fails it with `plug-in exceeded its memory budget (the selection is too large to hand over)` before
