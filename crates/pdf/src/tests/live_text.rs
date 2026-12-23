@@ -390,7 +390,8 @@ fn text_in_a_font_without_some_of_its_characters_is_named_in_a_warning() {
         let font = vectorcraft_text::test_fonts::limited_font(family, name, characters).unwrap();
         assert_eq!(vectorcraft_text::FontDb::global().add_font(font), 1);
         let font = format!("<< /Type /Font /Subtype /Type1 /BaseFont /{name} >>");
-        let bytes = super::actual_text::custom_pdf("(Hamburg) Tj 0 -40 Td (Hamburg) Tj", font.as_bytes(), "", &[]);
+        // 20 pt lines 100 pt apart: up to 40 pt (two ems) apart they become one type object.
+        let bytes = super::actual_text::custom_pdf("(Hamburg) Tj 0 -100 Td (Hamburg) Tj", font.as_bytes(), "", &[]);
         let r = import_with_report(&bytes, &ImportOptions::default()).unwrap();
         let t = texts(&r.document);
         assert_eq!(t.iter().map(TextObject::plain_text).collect::<Vec<_>>(), ["Hamburg", "Hamburg"], "{name}");
