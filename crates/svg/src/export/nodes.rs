@@ -23,7 +23,8 @@ thread_local! {
 pub(super) struct SymbolDef {
     reuse: Reuse,
     nested_strokes: NestedStrokes,
-    /// The art can hold the pieces of a mesh-warped image ([`holds_warp_pieces`]).
+    /// The art can hold the pieces of a mesh-warped image ([`holds_warp_pieces`]) and the file
+    /// writes them wider ([`Writer::page_pieces`]).
     warp_pieces: bool,
     /// The regular definition and, when needed, one that retains clear bounds for live filters.
     written: [Option<WrittenSymbol>; 2],
@@ -92,8 +93,9 @@ pub(crate) struct Reuse {
 }
 
 /// Can `art`, with the symbols and patterns it shows, hold the pieces of a mesh-warped image? They
-/// overlap by a set distance on the page, so a def of such art stands for art drawn there at the
-/// size it was written for. `find` finds a symbol of `doc` by name.
+/// overlap by a set distance along the page's axes, so a def of such art stands only for placements
+/// with the size and the axes it was written for ([`keeps_page_axes`]). `find` finds a symbol of
+/// `doc` by name.
 pub(super) fn holds_warp_pieces<'d>(doc: &'d Document, find: &dyn Fn(&str) -> Option<&'d vectorcraft_doc::Symbol>, art: Vec<&'d Node>) -> bool {
     let bends = |e: &vectorcraft_doc::Effect| e.visible && (e.id.starts_with("warp.") || e.id.starts_with("distort."));
     let (mut stack, mut symbols, mut patterns) = (art, HashSet::new(), HashSet::new());
@@ -445,6 +447,14 @@ pub(super) fn preserves_stroke_width(xf: Affine) -> bool {
     const EPS: f64 = 1e-9;
     let [a, b, c, d, _, _] = xf.as_coeffs();
     (a * a + b * b - 1.0).abs() < EPS && (c * c + d * d - 1.0).abs() < EPS && (a * c + b * d).abs() < EPS
+}
+
+/// Whether the transform's linear part is a quarter turn, a reflection along an axis or a
+/// combination of them: distances along the page's axes stay the same.
+pub(super) fn keeps_page_axes(xf: Affine) -> bool {
+    const EPS: f64 = 1e-9;
+    let [a, b, c, d, _, _] = xf.as_coeffs();
+    preserves_stroke_width(xf) && ((b.abs() < EPS && c.abs() < EPS) || (a.abs() < EPS && d.abs() < EPS))
 }
 
 /// Whether the transform scales all directions equally, including under reflection.
@@ -1943,11 +1953,11 @@ impl Writer<'_> {
             let art = painted.as_ref().unwrap_or(&sym.art);
             let reuse = Reuse::of(self.doc, &find, art);
             let nested_strokes = if trim { nested_strokes(self.doc, &find, art) } else { NestedStrokes::default() };
-            let warp_pieces = holds_warp_pieces(self.doc, &find, vec![art]);
+            let warp_pieces = !self.opts.editor_markers && holds_warp_pieces(self.doc, &find, vec![art]);
             self.symbols.insert(key.clone(), SymbolDef { reuse, nested_strokes, warp_pieces, written: [None, None] });
         }
         let def = self.symbols.get(&key)?;
-        if !def.reuse.allows(xf) || (def.warp_pieces && !preserves_stroke_width(self.outer_xf * xf)) {
+        if !def.reuse.allows(xf) || (def.warp_pieces && !keeps_page_axes(self.outer_xf * xf)) {
             return None;
         }
         if trim {

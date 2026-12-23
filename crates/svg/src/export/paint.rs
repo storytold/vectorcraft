@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use super::nodes::{MASK, UNDECODED, doc_path, holds_warp_pieces, preserves_stroke_width};
+use super::nodes::{MASK, UNDECODED, doc_path, holds_warp_pieces, keeps_page_axes, preserves_stroke_width};
 use super::output::sanitize_id;
 use super::{
     Affine, BezPath, BlendMode, Color, FillLayer, FillRule, GradientKind, GradientPaint, HashMap, ImageBlob, ImageMode, ImageTag, LineCap, LineJoin,
@@ -304,10 +304,10 @@ impl Writer<'_> {
         let def = doc.pattern(name)?;
         let m = self.xf * xf;
         let mut key = format!("{name}|{}|{:?}", self.decimals, m.as_coeffs());
-        // The pieces of a bent image are written for their size on the page, which the transforms
-        // around this user space change too. Past the limit, such tiles share the def.
+        // The pieces of a bent image are written for their size and turn on the page, which the
+        // transforms around this user space change too. Past the limit, such tiles share the def.
         const MAX_PLACED_PATTERNS: u32 = 256;
-        let placed = !preserves_stroke_width(self.outer_xf) && {
+        let placed = !self.opts.editor_markers && !keeps_page_axes(self.outer_xf) && {
             let lookup = &self.symbol_lookup;
             let pieces = || holds_warp_pieces(doc, &|name: &str| lookup.symbol(name), def.art.iter().map(|a| &**a).collect());
             *self.warp_patterns.entry(name.to_string()).or_insert_with(pieces)
@@ -317,6 +317,8 @@ impl Writer<'_> {
             let own = format!("{key}|{:?}", [a, b, c, d]);
             if self.placed_patterns < MAX_PLACED_PATTERNS || self.patterns.contains_key(&own) {
                 key = own;
+            } else {
+                self.warn("some pattern tiles that hold bent images share one tile at another size or turn, so faint lines can show in them");
             }
         }
         if let Some(id) = self.patterns.get(&key) {
