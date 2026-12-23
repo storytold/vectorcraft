@@ -773,6 +773,9 @@ struct Relink {
     /// The families the pasted art names → the composite fonts of the document they are, or free
     /// names ([`Clipboard::import_composite_fonts`]).
     fonts: CompositeImport,
+    /// The families (lowercased) that the document defines as composite fonts otherwise than the
+    /// clipboard does: type set in one is measured again ([`Clipboard::redefined_families`]).
+    redefined: BTreeSet<String>,
     /// Leave graphic style links as they are ([`Clipboard::show_merged_colors`]).
     keep_styles: bool,
 }
@@ -954,9 +957,11 @@ impl Relink {
                         self.name(Res::Symbol, &mut inline.symbol);
                     }
                 }
-                // Lines break anew when a paragraph's set takes other characters or Hard, and when
-                // a family takes another name, which can set the type in another font.
-                let mut relaid = reset;
+                // Lines break anew when a paragraph's set takes other characters or Hard, when a
+                // family takes another name, which can set the type in another font, and when the
+                // document's composite font of the family's name is another one.
+                let mut relaid =
+                    reset || (!self.redefined.is_empty() && t.runs.iter().any(|r| self.redefined.contains(&r.style.font_family.to_lowercase())));
                 for pa in t.para_styles_mut() {
                     if let Some(s) = &mut pa.style_name {
                         self.name(Res::ParaStyle, s);
@@ -1558,6 +1563,7 @@ impl Clipboard {
         }
         if same_doc_images {
             self.restore_composite_fonts(d, used, same_doc, &mut out)?;
+            out.relink.redefined = self.redefined_families(d, used);
         } else {
             self.import_composite_fonts(d, used, false, &mut out)?;
         }
@@ -1753,6 +1759,7 @@ impl Clipboard {
             && out.relink.colors.is_empty()
             && out.relink.kinsoku.is_empty()
             && out.relink.fonts.is_empty()
+            && out.relink.redefined.is_empty()
             && used.styles.is_empty());
         out.warnings.extend(vectorcraft_text::FontDb::global().bind_document_file_fonts(d));
         Ok(out)
@@ -1805,6 +1812,16 @@ impl Clipboard {
         let lacking = |families: &BTreeSet<String>| families.iter().filter(|f| !held(&d.composite_fonts, f)).cloned().collect();
         let wanted = Used { families: lacking(&used.families), dimension_families: lacking(&used.dimension_families), ..Used::default() };
         self.import_composite_fonts(d, &wanted, true, out)
+    }
+
+    /// The families of `used` (lowercased) that `d`, the document the objects were copied from, now
+    /// defines as composite fonts otherwise than it did then, or defines only now. The copied
+    /// type's saved measurements are not those of `d`'s font.
+    fn redefined_families(&self, d: &Document, used: &Used) -> BTreeSet<String> {
+        let redefined = |family: &&String| {
+            CompositeFont::named(&d.composite_fonts, family).is_some_and(|now| CompositeFont::named(&self.composite_fonts, family) != Some(now))
+        };
+        used.families.iter().filter(redefined).cloned().collect()
     }
 
     /// The clipboard without the text styles, graphic styles, symbols, patterns and brushes that
