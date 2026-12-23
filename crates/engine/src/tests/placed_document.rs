@@ -3130,12 +3130,15 @@ fn an_effect_on_a_placed_document_keeps_the_scale_of_its_symbols_strokes() {
 fn live_art_of_a_placed_document_takes_its_scale() {
     use vectorcraft_render::effects;
 
-    /// The stroke widths and the horizontal shadow offsets in `n`, the art of its symbols included.
+    /// The widths of the painted strokes and the horizontal shadow offsets in `n`, the art of its
+    /// symbols included. The page's rectangle, which clips the file's art, paints no stroke.
     fn measure(doc: &Document, n: &Node, out: &mut (Vec<f64>, Vec<f64>)) {
         out.1.extend(n.appearance.effects.iter().filter(|e| e.id == "stylize.dropShadow").filter_map(|e| e.params["x"].as_f64()));
         match &n.kind {
             NodeKind::SymbolInstance { .. } => measure(doc, &effects::outline_object(Some(doc), n).unwrap(), out),
-            NodeKind::Path { .. } | NodeKind::Compound { .. } => out.0.extend(n.appearance.stroke().map(|s| s.width)),
+            NodeKind::Path { .. } | NodeKind::Compound { .. } => {
+                out.0.extend(n.appearance.stroke().filter(|s| !s.paint.is_none()).map(|s| s.width));
+            }
             _ => n.children().into_iter().flatten().for_each(|c| measure(doc, c, out)),
         }
     }
@@ -3484,6 +3487,43 @@ fn symbols_given_as_their_art_in_live_art_combine_as_their_instances_do() {
         }
         assert!(shadows.len() == 1 && (shadows[0] - 8.0).abs() < 1e-6, "{faded}: {shadows:?}");
     }
+}
+
+/// Expand Envelope stores the art given in place of a symbol instance. Under a Pathfinder effect
+/// its pieces keep the instance's opacity after the document is saved and opened again.
+#[test]
+fn expanded_symbol_art_keeps_the_opacity_of_its_pieces_in_a_saved_file() {
+    use vectorcraft_render::effects;
+
+    fn pieces(doc: &Document) -> Vec<f32> {
+        let mut out = vec![];
+        doc.walk(|n| out.extend(effects::pathfinder_children(None, n, None).into_iter().flatten().map(|c| c.opacity)));
+        out
+    }
+
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Folder::new("placed-expanded-symbol-art");
+    let mut d = Document::new(100.0, 50.0);
+    let mut instance = shaded_instance(&mut d);
+    instance.opacity = 0.5;
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(instance)]);
+    group.appearance.effects.push(vectorcraft_doc::Effect { id: "pathfinder.add".into(), params: json!({}), visible: true });
+    let src = dir.file("pathfinder.vectorcraft");
+    write_with_effect(&src, d, group, "path");
+
+    let mut s = session();
+    let id = place(&mut s, &src);
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("object.scale", &json!({"sx": 160})).unwrap();
+    s.execute("object.envelope.makeWithMesh", &json!({"rows": 1, "cols": 1})).unwrap();
+    // The Pathfinder effect stays on the bent art.
+    s.execute("object.envelope.options", &json!({"distortAppearance": false})).unwrap();
+    s.execute("object.envelope.expand", &json!({})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    assert!(!doc.has_placed());
+    assert_eq!(pieces(doc), [0.5], "expanded");
+    let saved = vectorcraft_format::load(&vectorcraft_format::save_file(doc)).unwrap();
+    assert_eq!(pieces(&saved), [0.5], "saved and opened again");
 }
 
 /// The effects on the path of type, and on that path's fill, take the scale of the placement.
