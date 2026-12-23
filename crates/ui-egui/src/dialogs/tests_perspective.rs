@@ -5,7 +5,7 @@ use craft::ui::dialog::{DialogHost, HeldOk, dialog_id};
 use egui::{Event, Key, Modifiers, PointerButton};
 use serde_json::{Value, json};
 use vectorcraft_engine::Session;
-use vectorcraft_tools::distort::perspective::PerspectiveGrid;
+use vectorcraft_tools::distort::perspective::{GridDefinition, PerspectiveGrid};
 
 use super::perspective_grid::GridDialog;
 use crate::VectorcraftApp;
@@ -1295,6 +1295,23 @@ fn the_presets_manager_creates_edits_and_deletes_presets() {
     assert!(app.session.prefs.perspective_presets.is_empty());
     assert_eq!(field(&app, "selected"), json!("[3P-Low View]"));
     assert!(app.run("ui.perspectiveUserPreset3.1", json!({})).is_err());
+}
+
+/// The presets manager's `selected` takes a saved preset's name in any case, accented letters
+/// included. Of two names that differ only in case, each selects its own preset.
+#[test]
+fn the_presets_manager_selects_accented_names_in_any_case() {
+    let mut app = app();
+    app.run("perspective.presets.save", json!({"name": "Étage"})).unwrap();
+    app.run("ui.perspectivePresetsDialog", json!({})).unwrap();
+    frame(&mut app);
+    set(&mut app, "selected", json!("étage")).unwrap();
+    assert_eq!(field(&app, "selected"), json!("Étage"));
+    let other = GridDefinition { name: "étage".into(), ..app.session.prefs.perspective_presets[0].clone() };
+    app.session.prefs.perspective_presets.push(other);
+    frame(&mut app);
+    set(&mut app, "selected", json!("étage")).unwrap();
+    assert_eq!(field(&app, "selected"), json!("étage"));
 }
 
 /// The Save Grid as Preset and preset editor requests in docs/control-protocol.md that the test sends.

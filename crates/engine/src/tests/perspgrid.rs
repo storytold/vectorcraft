@@ -298,6 +298,55 @@ fn presets_import_prefers_the_exact_name() {
     }
 }
 
+/// Preset names match in any case with letters outside ASCII too: in an import's `names`, for a name
+/// that is taken, and for saving and deleting. Of two saved presets whose names differ only in
+/// case, each name finds its own.
+#[test]
+fn preset_names_match_accented_letters_in_any_case() {
+    let mut s = session();
+    let names = |s: &Session| s.prefs.perspective_presets.iter().map(|p| p.name.clone()).collect::<Vec<_>>();
+    let text = json!({"format": "vcperspective", "presets": [{"name": "Rue"}, {"name": "[Étage]"}, {"name": "ÉTAGE"}]}).to_string();
+    let r = run(&mut s, "perspective.presets.import", json!({"data": text, "names": ["étage", "[étage]"]}));
+    assert_eq!(r["imported"], json!(["ÉTAGE", "Étage 2"]));
+    // Without the brackets, when no name matches with them.
+    let text = json!({"format": "vcperspective", "presets": [{"name": "[Été]"}]}).to_string();
+    assert_eq!(run(&mut s, "perspective.presets.import", json!({"data": text, "names": ["été"]}))["imported"], json!(["Été"]));
+    let r = run(&mut s, "perspective.presets.save", json!({"name": "étage", "gridline": 7}));
+    assert_eq!((&r["name"], &r["created"]), (&json!("ÉTAGE"), &json!(false)));
+    assert!(s.execute("perspective.presets.save", &json!({"name": "été", "newName": "étage"})).is_err());
+    assert_eq!(run(&mut s, "perspective.presets.delete", json!({"name": "ÉTAGE 2"}))["deleted"], json!("Étage 2"));
+    assert_eq!(names(&s), ["ÉTAGE", "Été"]);
+    // Preferences may hold both spellings.
+    s.prefs.perspective_presets[1].name = "étage".into();
+    assert_eq!(s.perspective_preset("étage").unwrap().name, "étage");
+    let r = run(&mut s, "perspective.presets.save", json!({"name": "étage", "newName": "étage", "gridline": 9}));
+    assert_eq!(r["name"], json!("étage"));
+    assert_eq!(run(&mut s, "perspective.presets.delete", json!({"name": "étage"}))["deleted"], json!("étage"));
+    assert_eq!(names(&s), ["ÉTAGE"]);
+    // A final sigma is a sigma.
+    run(&mut s, "perspective.presets.save", json!({"name": "Δρόμος"}));
+    assert_eq!(run(&mut s, "perspective.presets.delete", json!({"name": "ΔΡΌΜΟΣ"}))["deleted"], json!("Δρόμος"));
+}
+
+/// An import with `replace` replaces the saved preset that has a name exactly, else the one that has
+/// it in any case, so importing a file again adds nothing.
+#[test]
+fn presets_import_replaces_the_exact_name_first() {
+    let presets = json!([{"name": "Étage", "gridline": 10}, {"name": "étage", "gridline": 20}]);
+    let p = json!({"data": json!({"format": "vcperspective", "presets": presets}).to_string(), "replace": true});
+    let saved = |s: &Session| s.prefs.perspective_presets.iter().map(|p| (p.name.clone(), p.gridline)).collect::<Vec<_>>();
+    let mut s = session();
+    for _ in 0..2 {
+        assert_eq!(run(&mut s, "perspective.presets.import", p.clone())["imported"], json!(["Étage", "Étage"]));
+        assert_eq!(saved(&s), [("Étage".into(), 20.0)]);
+    }
+    // Preferences that hold both spellings.
+    let lower = GridDefinition { name: "étage".into(), ..s.prefs.perspective_presets[0].clone() };
+    s.prefs.perspective_presets.insert(0, lower);
+    assert_eq!(run(&mut s, "perspective.presets.import", p)["imported"], json!(["Étage", "étage"]));
+    assert_eq!(saved(&s), [("étage".into(), 20.0), ("Étage".into(), 10.0)]);
+}
+
 /// An export writes only files an import takes: a preset's name is at most 4,000 bytes, with the
 /// number a taken name gets, and a file has at most 1,000 presets.
 #[test]

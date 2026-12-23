@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, NodeId};
 use vectorcraft_tools::distort::perspective::Plane;
-use vectorcraft_tools::distort::perspective::define::{BUILTINS, LETTER, first_artboard, is_builtin};
+use vectorcraft_tools::distort::perspective::define::{BUILTINS, LETTER, first_artboard, folded_name, is_builtin, place_of_name};
 use vectorcraft_tools::distort::perspective::infer::{HIT_PX, InferSource};
 use vectorcraft_tools::distort::perspective::widget::{WidgetCorner, WidgetHit, WidgetPlace};
 use vectorcraft_tools::distort::perspective::{GridDefinition, MAX_DEPTH, PerspectiveGrid};
@@ -211,9 +211,9 @@ impl Session {
         (1..).map(|i| format!("Perspective Preset {i}")).find(|n| !self.persp_preset_taken(n, None)).unwrap_or_default()
     }
 
-    /// The index of the saved preset `name` (any case).
+    /// The index of the saved preset `name`: an exact match first, then one in any case.
     fn persp_saved_index(&self, name: &str) -> Option<usize> {
-        self.prefs.perspective_presets.iter().position(|q| q.name.eq_ignore_ascii_case(name.trim()))
+        place_of_name(self.prefs.perspective_presets.iter().map(|q| q.name.as_str()), name.trim())
     }
 
     /// Whether `name` is a built-in view's or a saved preset's other than the one at `except`.
@@ -447,6 +447,42 @@ fn free_name(base: &str, next: &mut HashMap<String, usize>, taken: impl Fn(&str)
     unique_name_from(cut, next, |n| n == cut || taken(n))
 }
 
+/// The places of preset names, for looking up many: the first place of each name as it is and in any case.
+#[derive(Default)]
+struct NamePlaces {
+    exact: HashMap<String, usize>,
+    folded: HashMap<String, usize>,
+}
+
+impl NamePlaces {
+    fn new<'a>(names: impl Iterator<Item = &'a str>) -> Self {
+        let mut places = Self::default();
+        for (at, name) in names.enumerate() {
+            places.add(name, at);
+        }
+        places
+    }
+
+    fn add(&mut self, name: &str, at: usize) {
+        self.exact.entry(name.to_string()).or_insert(at);
+        self.folded.entry(folded_name(name)).or_insert(at);
+    }
+
+    /// The first place of `name`: an exact match first, then one in any case.
+    fn find(&self, name: &str) -> Option<usize> {
+        self.exact.get(name).copied().or_else(|| self.find_any_case(name))
+    }
+
+    fn find_any_case(&self, name: &str) -> Option<usize> {
+        self.folded.get(&folded_name(name)).copied()
+    }
+
+    /// Whether a new saved preset can't have `name`: a built-in view or one of these has it in any case.
+    fn taken(&self, name: &str) -> bool {
+        is_builtin(name) || self.find_any_case(name).is_some()
+    }
+}
+
 /// The presets of a file, `presets`, that `names` name, each once. A name finds the first preset
 /// that has it exactly, else the first that has it in any case, else the first that has it without
 /// a built-in view's brackets.
@@ -454,10 +490,9 @@ fn chosen(presets: &[GridDefinition], names: &[&str], cmd: &str) -> Result<Vec<G
     if names.is_empty() {
         return Err(bad(cmd, "`names` is empty"));
     }
-    let find = |n: &str| {
-        let at = |same: &dyn Fn(&str) -> bool| presets.iter().position(|q| same(q.name.trim()));
-        at(&|q| q == n).or_else(|| at(&|q| q.eq_ignore_ascii_case(n))).or_else(|| at(&|q| import_name(q).eq_ignore_ascii_case(import_name(n))))
-    };
+    let written = NamePlaces::new(presets.iter().map(|q| q.name.trim()));
+    let bare = NamePlaces::new(presets.iter().map(|q| import_name(&q.name)));
+    let find = |n: &str| written.find(n).or_else(|| bare.find_any_case(import_name(n)));
     let mut at = vec![];
     for n in names {
         let i = find(n.trim()).filter(|_| !n.trim().is_empty());
@@ -477,9 +512,11 @@ pub(crate) fn merge_run_presets(start: &[GridDefinition], run: &[GridDefinition]
         *current = run.to_vec();
         return;
     };
+    let mut places = NamePlaces::new(current.iter().map(|q| q.name.as_str()));
     let mut next = HashMap::new();
     for preset in added {
-        let name = free_name(&preset.name, &mut next, |n| is_builtin(n) || current.iter().any(|q| q.name.eq_ignore_ascii_case(n)));
+        let name = free_name(&preset.name, &mut next, |n| places.taken(n));
+        places.add(&name, current.len());
         current.push(GridDefinition { name, ..preset.clone() });
     }
 }
@@ -517,22 +554,23 @@ fn presets_import(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(names) = names {
         presets = chosen(&presets, &names, C)?;
     }
+    let saved = &mut s.prefs.perspective_presets;
+    let mut places = NamePlaces::new(saved.iter().map(|q| q.name.as_str()));
     let mut imported = vec![];
     let mut next = HashMap::new();
     for mut preset in presets {
         let base = import_name(&preset.name).to_string();
-        match s.persp_saved_index(&base).filter(|_| replace) {
-            Some(i) => {
-                if let Some(slot) = s.prefs.perspective_presets.get_mut(i) {
-                    preset.name = slot.name.clone();
-                    imported.push(preset.name.clone());
-                    *slot = preset;
-                }
+        match places.find(&base).filter(|_| replace).and_then(|i| saved.get_mut(i)) {
+            Some(slot) => {
+                preset.name = slot.name.clone();
+                imported.push(preset.name.clone());
+                *slot = preset;
             }
             None => {
-                preset.name = free_name(&base, &mut next, |n| s.persp_preset_taken(n, None));
+                preset.name = free_name(&base, &mut next, |n| places.taken(n));
+                places.add(&preset.name, saved.len());
                 imported.push(preset.name.clone());
-                s.prefs.perspective_presets.push(preset);
+                saved.push(preset);
             }
         }
     }

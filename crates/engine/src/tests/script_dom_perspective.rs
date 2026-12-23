@@ -433,16 +433,18 @@ fn importing_one_preset_leaves_the_others_in_the_file() {
         {"name": "Tower", "kind": 3, "gridline": 30},
         {"name": "tower", "kind": 3, "gridline": 31},
         {"name": "[1P-Low View]", "kind": 1, "gridline": 40},
+        {"name": "Étage", "kind": 2, "gridline": 50},
     ]);
     preset_file(&base, "grids.vcperspective", &presets);
     let source = "var d = app.activeDocument, f = new File('grids.vcperspective');\
                   d.importPerspectiveGridPreset(f, 'TOWER');\
                   d.importPerspectiveGridPreset(f, '1p-low view');\
                   d.importPerspectiveGridPreset(f, '[1P-Low View]');\
+                  d.importPerspectiveGridPreset(f, 'étage');\
                   vc.log(d.selectPerspectivePreset(PerspectiveGridType.ThreePointPerspectiveGridType, 'Tower'));";
     let r = run_file(&mut s, &base, source).unwrap();
     assert_eq!(r["log"], json!([true]));
-    assert_eq!(saved(&s), [("Tower", 30.0), ("1P-Low View", 40.0), ("1P-Low View 2", 40.0)]);
+    assert_eq!(saved(&s), [("Tower", 30.0), ("1P-Low View", 40.0), ("1P-Low View 2", 40.0), ("Étage", 50.0)]);
     let _ = std::fs::remove_dir_all(&base);
 }
 
@@ -566,16 +568,16 @@ fn a_run_adds_its_presets_to_the_ones_saved_meanwhile() {
     let base = folder("meanwhile");
     let mut s = doc();
     save(&mut s, "Gone", 12.0);
-    preset_file(&base, "grids.vcperspective", &json!([{"name": "Street", "gridline": 20}, {"name": "Tower", "gridline": 30}]));
+    preset_file(&base, "grids.vcperspective", &json!([{"name": "Étage", "gridline": 20}, {"name": "Tower", "gridline": 30}]));
     s.script_frames = true;
     let source = "app.activeDocument.importPerspectiveGridPreset(new File('grids.vcperspective')); for (var i = 0; i < 2000000; i++) {}";
     assert_eq!(run_file(&mut s, &base, source).unwrap()["running"], true);
     assert!(s.script_pump().is_none());
     let mut theirs = s.prefs.perspective_presets.remove(0);
-    theirs.name = "street".into();
+    theirs.name = "étage".into();
     s.prefs.perspective_presets.push(theirs);
     let r = (0..10_000).find_map(|_| s.script_pump()).expect("the run ends");
     r.unwrap();
-    assert_eq!(saved(&s), [("street", 12.0), ("Street 2", 20.0), ("Tower", 30.0)]);
+    assert_eq!(saved(&s), [("étage", 12.0), ("Étage 2", 20.0), ("Tower", 30.0)]);
     let _ = std::fs::remove_dir_all(&base);
 }

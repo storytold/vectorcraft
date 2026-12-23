@@ -22993,8 +22993,11 @@ active plane differs, it sets them without an undo step, as `perspective.grid.sh
 `perspective.presets.import {path? | data? | dataBase64?, names?, replace?}` manage them. An import adds the presets of
 the file that `names` lists, or all of them without `names`. A name takes the preset that matches it exactly, else the
 one that matches in any case, else the one that matches without a built-in view's brackets, and the first of several. A
-name the file does not have is an error, and nothing is added. A presets file holds at most 1,000 presets and 8 MB, and
-a preset name at most 4,000 bytes; saving, exporting and importing more is an error. Saved presets are kept with the
+name the file does not have is an error, and nothing is added. With `replace`, an imported preset takes the place of the
+saved one of the same name: an exact match first, then one in any case. The last of several presets of that name in the
+file stays. A presets file holds at most 1,000 presets and 8 MB, and exporting or importing more is an error.
+`perspective.presets.save` has no such limit: with more than 1,000 saved presets, export some of them with `names`. A
+preset name of more than 4,000 bytes is an error when saving, exporting and importing. Saved presets are kept with the
 preferences, and a grid whose fields are a preset's is named after it (`name`).
 
 ```json
