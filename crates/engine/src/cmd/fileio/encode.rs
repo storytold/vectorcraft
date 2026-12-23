@@ -496,14 +496,15 @@ pub(super) fn use_artboards(cmd: &str, p: &Value) -> Result<Option<bool>> {
 /// with one artboard, the bounds of its visible art, and `p` without the artboard choice. `None`
 /// when `useArtboards` is absent, null or true. The objects that `left_out` picks (layers or
 /// objects the format leaves out, see [`hidden_nodes`]) are not measured, and a document with no
-/// other visible art is refused. A format that draws no template sublayers passes `doc` without them
+/// other visible art is refused. `objects` says whether `left_out` can pick more than layers. A
+/// format that draws no template sublayers passes `doc` without them
 /// ([`Document::without_template_sublayers`]).
-pub(super) fn art_page(cmd: &str, doc: &Document, p: &Value, left_out: impl Fn(&Node) -> bool) -> Result<Option<(Document, Value)>> {
+pub(super) fn art_page(cmd: &str, doc: &Document, p: &Value, objects: bool, left_out: impl Fn(&Node) -> bool) -> Result<Option<(Document, Value)>> {
     if use_artboards(cmd, p)? != Some(false) {
         return Ok(None);
     }
     let doc = &*doc.without_edit_modes();
-    let bounds = bounds_without(doc, &left_out).ok_or_else(|| bad(cmd, "nothing to export: the document has no visible art"))?;
+    let bounds = bounds_without(doc, objects, &left_out).ok_or_else(|| bad(cmd, "nothing to export: the document has no visible art"))?;
     let mut q = super::export::without_artboards(p);
     if let Some(o) = q.as_object_mut() {
         o.remove("useArtboards");
@@ -520,7 +521,8 @@ pub fn export_art_bounds(doc: &Document, format: &str) -> Option<Rect> {
     let doc = &*doc.without_edit_modes();
     let doc = &*doc.without_template_sublayers();
     let brushes = vectorcraft_brush::BrushLookup::default();
-    bounds_without(doc, &|n| format == "hpgl" && vectorcraft_cad::hpgl::write::plots_nothing(doc, &brushes, n))
+    let plot = format == "hpgl";
+    bounds_without(doc, plot, &|n| plot && vectorcraft_cad::hpgl::write::plots_nothing(doc, &brushes, n))
 }
 
 /// The bounds of the visible art of `doc` with the objects that `left_out` picks hidden
@@ -535,12 +537,13 @@ pub fn export_art_bounds(doc: &Document, format: &str) -> Option<Rect> {
 /// ([`placed_instances`]), with the objects `left_out` picks hidden after placing: the guides cut
 /// the box of the whole art. Where an instance stays one, the art of a symbol with 9-slice guides,
 /// and of the symbols whose instances are in that art at any depth ([`sliced_art`]), is measured
-/// whole. An instance whose own effect uses its art, or whose art a compound shape or an effect
-/// around it is made from, is measured on a copy of its symbol ([`with_used_symbols`]) with only
-/// picked layers taken out, subject to the same container and 9-slice rules.
-fn bounds_without(doc: &Document, left_out: &dyn Fn(&Node) -> bool) -> Option<Rect> {
+/// whole. With `objects`, `left_out` can pick more than layers: an instance whose own effect uses
+/// its art, or whose art a compound shape or an effect around it is made from, is then measured on
+/// a copy of its symbol ([`with_used_symbols`]) with only picked layers taken out, and stays an
+/// instance when its symbol has 9-slice guides.
+fn bounds_without(doc: &Document, objects: bool, left_out: &dyn Fn(&Node) -> bool) -> Option<Rect> {
     let brushes = vectorcraft_brush::BrushLookup::default();
-    let (with_used, used) = with_used_symbols(doc, &brushes).unzip();
+    let (with_used, used) = objects.then(|| with_used_symbols(doc, &brushes)).flatten().unzip();
     let (doc, used) = (with_used.as_ref().unwrap_or(doc), used.unwrap_or_default());
     let separator = free_separator(doc);
     let is_used = |name: &str| used.contains(name) || name.rsplit_once(separator.as_str()).is_some_and(|(base, _)| used.contains(base));
@@ -630,12 +633,14 @@ fn bounds_without(doc: &Document, left_out: &dyn Fn(&Node) -> bool) -> Option<Re
         let from = layers.as_deref().unwrap_or(&src.layers);
         Some(from.iter().map(|l| placed_instances(src, &brushes, l, &placing, picked, &mut budget, 0).unwrap_or_else(|| l.clone())).collect())
     };
+    // An effect around an instance of an `empty` symbol can keep the instance shown.
     let picked_layer = |n: &Node| matches!(n.kind, NodeKind::Layer { .. }) && left_out(n);
     let symbols: Vec<(usize, Arc<Node>)> = entries
         .iter()
         .filter_map(|(i, c)| {
-            let s = src.symbols.get(*i).filter(|s| !empty.contains(s.name.as_str()) && !whole.contains(s.name.as_str()))?;
-            let picked: &dyn Fn(&Node) -> bool = if is_used(&s.name) { &picked_layer } else { left_out };
+            let s = src.symbols.get(*i).filter(|s| !whole.contains(s.name.as_str()))?;
+            let layers_only = is_used(&s.name) || empty.contains(s.name.as_str());
+            let picked: &dyn Fn(&Node) -> bool = if layers_only { &picked_layer } else { left_out };
             without_nodes(src, &brushes, &s.art, picked, *c, &mut Vec::new()).map(|art| (*i, art))
         })
         .collect();
@@ -1511,9 +1516,10 @@ fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Re
         return Ok(enc);
     }
     let brushes = vectorcraft_brush::BrushLookup::default();
-    let left_out = |n: &Node| f.id == "hpgl" && vectorcraft_cad::hpgl::write::plots_nothing(doc, &brushes, n);
+    let plot = f.id == "hpgl";
+    let left_out = |n: &Node| plot && vectorcraft_cad::hpgl::write::plots_nothing(doc, &brushes, n);
     if use_artboards == Some(false)
-        && let Some((art, q)) = art_page(C, doc, p, left_out)?
+        && let Some((art, q)) = art_page(C, doc, p, plot, left_out)?
     {
         return encode_files(&art, f, &q, base);
     }
