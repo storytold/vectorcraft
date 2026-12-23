@@ -549,6 +549,32 @@ fn a_make_with_a_new_matching_template_keeps_template_geometry() {
     assert_eq!(info(&mut s)["geometry"], json!("template"));
 }
 
+/// The make measures its shapes along the axes of the angle the call gives. A level line has a
+/// height only along turned axes, so it matches the template's area there and not at angle 0.
+#[test]
+fn a_make_measures_template_sources_at_the_angle_it_uses() {
+    for (last, given, geometry) in [(0, 45, "template"), (45, 0, "grid")] {
+        let mut s = session();
+        last_settings(&mut s, true);
+        let (boundary, source) = shapes(&mut s);
+        let area = rect(&mut s, 150.0, 0.0, 20.0, 20.0);
+        let new_boundary = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+        let line = id_of(&s.execute("shape.line", &json!({"x1": 10, "y1": 20, "x2": 30, "y2": 20})).unwrap());
+        s.edit("Name template fixtures", |doc, _| {
+            for id in [source, area, line] {
+                doc.node_mut(id).unwrap().name = Some("Tile".into());
+            }
+            Ok(())
+        })
+        .unwrap();
+        let template = id_of(&s.execute("object.group", &json!({"ids": [area.0]})).unwrap());
+        let params = json!({"ids": [boundary.0, source.0], "geometry": "template", "templateId": template.0, "angle": last});
+        s.execute("object.repeater.make", &params).unwrap();
+        s.execute("object.repeater.make", &json!({"ids": [new_boundary.0, line.0], "angle": given})).unwrap();
+        assert_eq!(info(&mut s)["geometry"], json!(geometry), "from angle {last} to {given}");
+    }
+}
+
 /// A preview counts once it is committed. A canceled one leaves the Repeater new ones start from
 /// as it was.
 #[test]

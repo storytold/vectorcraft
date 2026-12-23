@@ -578,20 +578,43 @@ fn transparency_is_written_opaque_with_a_warning() {
     assert!(out.warnings.iter().any(|w| w.contains("written opaque")), "{:?}", out.warnings);
 }
 
-/// A fill's raster effect is left out with a warning, and a hidden fill's, which draws nothing,
-/// without one.
+/// A fill's raster effect is left out with a warning, and that of a hidden fill or one at 0%
+/// opacity, which draw nothing, without one.
 #[test]
-fn a_hidden_fills_raster_effect_gives_no_warning() {
-    for visible in [true, false] {
+fn a_hidden_or_clear_fills_raster_effect_gives_no_warning() {
+    for (visible, opacity) in [(true, 1.0), (false, 1.0), (true, 0.0)] {
         let d = doc_with(|d| {
             let mut n = red_rect(d);
             let fill = n.appearance.fill_mut().unwrap();
             fill.effects.push(vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: Default::default(), visible: true });
             fill.visible = visible;
+            fill.opacity = opacity;
             vec![n]
         });
         let out = export(&d, &opts(&d), None, None).unwrap();
-        assert_eq!(out.warnings.iter().any(|w| w.contains("raster effects")), visible, "{:?}", out.warnings);
+        let warned = out.warnings.iter().any(|w| w.contains("raster effects"));
+        assert_eq!(warned, visible && opacity > 0.0, "visible {visible}, opacity {opacity}: {:?}", out.warnings);
+    }
+}
+
+/// The art of a brush draws under a gradient with only clear stops, so the blur of its stroke is
+/// reported. A stroke with no brush, or with one that draws with the stroke's paint, is clear, and
+/// so is one on a path too short for the brush's first copy.
+#[test]
+fn the_blur_of_brush_art_under_a_clear_gradient_gives_a_warning() {
+    let clear = |offset| GradientStop { opacity: 0.0, ..GradientStop::new(offset, Color::BLACK) };
+    let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, vec![clear(0.0), clear(1.0)]))));
+    for (brush, side, art) in [(Some("Leaves"), 60.0, true), (Some("Leaves"), 1.0, false), (Some("3 pt. Round"), 60.0, false), (None, 60.0, false)] {
+        let d = doc_with(|d| {
+            let square = shapes::rectangle(Rect::new(50.0, 60.0, 50.0 + side, 60.0 + side));
+            let mut n = path(d, square, Paint::solid(Color::BLACK), paint.clone(), 1.0);
+            let stroke = n.appearance.stroke_mut().unwrap();
+            stroke.brush = brush.map(Into::into);
+            stroke.effects.push(vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: Default::default(), visible: true });
+            vec![n]
+        });
+        let out = export(&d, &opts(&d), None, None).unwrap();
+        assert_eq!(out.warnings.iter().any(|w| w.contains("raster effects")), art, "{brush:?}, side {side}: {:?}", out.warnings);
     }
 }
 

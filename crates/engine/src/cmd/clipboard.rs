@@ -356,6 +356,7 @@ impl Clipboard {
         t.runs = fragment.runs.clone();
         t.ruby = fragment.ruby.clone();
         t.set_paragraph_styles(fragment.paras.clone());
+        t.keep_type_values_in_range();
         let mut clip = Self::gather(doc, vec![Node::new(NodeId(1), NodeKind::Text(Box::new(t)))]);
         clip.source_doc = Some(uid);
         clip.source_profiles = Some(super::colormgmt::effective_profiles(doc));
