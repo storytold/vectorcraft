@@ -20,7 +20,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             "Add as Single Graphic",
             [],
             None,
-            "{name?: string (made unique among the symbols; default Graphic, or the first Graphic N that no symbol has and no 3D object still names), ids?|id?} keep the selection's art (several objects in their stacking order, whatever the order ids list them in; an id that names no object is an error) as a new document symbol, listed among the 3D and Materials panel's Graphics; the selection stays as it is → {name}",
+            "{name?: string (made unique among the symbols; default Graphic, or the first Graphic N that no symbol has and no 3D object or instance in the document, symbols' art included, still names), ids?|id?} keep the selection's art (several objects in their stacking order, whatever the order ids list them in; an id that names no object is an error) as a new document symbol, listed among the 3D and Materials panel's Graphics; the selection stays as it is → {name}",
             has_selection,
             add_graphic
         ),
