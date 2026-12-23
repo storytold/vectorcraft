@@ -6,9 +6,10 @@ use super::{
 };
 use crate::DocState;
 use crate::cmd::oncanvas::{holding, is_drawn, measured_doc, stored_transform_in};
+use crate::cmd::shaper::Released;
 use crate::session::EditValidation;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use vectorcraft_doc::AngledGuides;
 use vectorcraft_doc::hit::{HeldKeys, drawn_transforms};
 use vectorcraft_doc::pattern::{MaskScope, characters_use_pattern, transform_character_patterns};
@@ -146,23 +147,220 @@ pub(super) fn scaling_options(s: &Session, p: &Value) -> Scaling {
     }
 }
 
-/// Transform Patterns: do the pattern fills and strokes of `ids` transform with them (`patterns`
-/// param, else General › Transform Pattern Tiles)? Noted in the journal when they or the art of
-/// their linked opacity masks use a pattern, so a replay moves their tiles alike whatever the preference is then.
-pub(crate) fn transform_patterns(s: &mut Session, p: &Value, ids: &[NodeId]) -> Result<bool> {
-    let paths = s.doc()?.doc.index_paths(ids.iter().copied());
-    transform_patterns_at(s, p, ids, &paths)
+/// Does a stretch resize only the boundary of a Grid Repeater, so that its copies keep their size
+/// and more or fewer fit ([`Scaling::repeater_extent`])? The `repeaterExtent` param, else General ›
+/// Repeat › Resize Repeater Grids by Changing the Copy Count for fresh commands; false on replay.
+/// Also false when the command leaves the objects where they are ([`transforms_objects`]), which
+/// resizes no boundary. The object transform commands and Transform Each read it; the artboard
+/// and arrange commands that scale art scale Repeaters whole.
+pub(crate) fn repeater_extent(s: &Session, p: &Value) -> bool {
+    repeater_extent_option(p, s.prefs.repeater_resize_changes_count && !s.replaying())
 }
 
-/// [`transform_patterns`] with `paths`, the places of `ids` in the document's tree, found already.
-fn transform_patterns_at(s: &mut Session, p: &Value, ids: &[NodeId], paths: &std::collections::HashMap<NodeId, Vec<usize>>) -> Result<bool> {
+/// The `repeaterExtent` param of `p`, else `default`; false when the command leaves the objects
+/// where they are ([`transforms_objects`]).
+pub(crate) fn repeater_extent_option(p: &Value, default: bool) -> bool {
+    transforms_objects(p) && bool_or(p, "repeaterExtent", default)
+}
+
+/// Holds the document and targets for checking the transformed layout after refresh.
+#[derive(Default)]
+pub(crate) struct RepeaterExtentCheck(std::cell::Cell<Option<(Document, ExtentTargets)>>);
+
+struct ExtentTargets {
+    objects: Vec<NodeId>,
+    compound_masks: Vec<NodeId>,
+}
+
+impl RepeaterExtentCheck {
+    pub(crate) fn record(&self, before: Document, ids: Vec<NodeId>) {
+        // Snapping a compound after transforming one of its paths can resize the compound's own mask.
+        let mut compound_masks: Vec<_> = ids
+            .iter()
+            .filter_map(|id| before.parent_of(*id))
+            .filter(|id| {
+                before
+                    .node(*id)
+                    .is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. }) && n.extras().pixel_aligned && linked_mask_art(n).is_some())
+            })
+            .collect();
+        compound_masks.sort_unstable();
+        compound_masks.dedup();
+        self.0.set(Some((before, ExtentTargets { objects: ids, compound_masks })));
+    }
+
+    pub(crate) fn validate(&self, stage: crate::session::EditValidation<'_>, label: &str) -> Result<()> {
+        if let crate::session::EditValidation::BeforeCommit { doc, .. } = stage
+            && let Some((before, ids)) = self.0.take()
+        {
+            check_repeater_extent(doc, &before, &ids, label)?;
+        }
+        Ok(())
+    }
+}
+
+/// Reject a newly invalid layout in a Repeater that resizes by its boundary alone, or in a Repeater around it.
+/// Check the targets, their descendants, linked opacity masks and ancestors. The earlier document includes
+/// any copies made before the transform. Repeaters in the source art of another Repeat, and in a graph,
+/// scale whole.
+fn check_repeater_extent(after: &Document, before: &Document, ids: &ExtentTargets, label: &str) -> Result<()> {
+    // Each Repeater is matched with the one at the same place in the walk of `before`: a transform
+    // keeps the tree, and ids inside mask art can repeat across copies.
+    let mut earlier = None;
+    for (place, (id, spec)) in extent_repeaters(after, ids).enumerate() {
+        if spec.repeater_fit_valid_with_doc(after) {
+            continue;
+        }
+        let earlier = earlier.get_or_insert_with(|| extent_repeaters(before, ids).collect::<Vec<_>>());
+        if earlier.get(place).filter(|(was, _)| *was == id).is_none_or(|(_, spec)| spec.repeater_fit_valid_with_doc(before)) {
+            return Err(bad(label, "the resized Repeater boundary has no usable area or its layout exceeds the work limit"));
+        }
+    }
+    check_containing_repeaters(after, before, &ids.objects, label)
+}
+
+/// Reject a resize by the boundary alone that leaves a Repeater around the resized one without a
+/// usable layout: with no copies left to draw, the resized Repeater gives it no source to place.
+fn check_containing_repeaters(after: &Document, before: &Document, ids: &[NodeId], label: &str) -> Result<()> {
+    let resized: Vec<_> = ids.iter().copied().filter(|id| after.node(*id).is_some_and(holds_extent_repeater)).collect();
+    crate::cmd::repeater::validate_containing(before, after, &resized, label)?;
+    let mut seen: HashSet<_> = resized.iter().copied().collect();
+    for id in resized.iter().flat_map(|id| after.ancestry(*id).unwrap_or_default()) {
+        if seen.insert(id)
+            && let Some(NodeKind::Repeat(spec)) = after.node(id).map(|n| &n.kind)
+            && !spec.repeater_fit_valid_with_doc(after)
+            && let Some(NodeKind::Repeat(was)) = before.node(id).map(|n| &n.kind)
+            && was.repeater_fit_valid_with_doc(before)
+        {
+            return Err(bad(label, "the Repeater around the resized one would have no source to repeat or its layout would exceed the work limit"));
+        }
+    }
+    Ok(())
+}
+
+/// Whether `node` is or holds a Repeater that resizes by its boundary alone. Mask art does not count:
+/// it adds nothing to the source of a Repeater around `node`. A graph scales its art whole.
+fn holds_extent_repeater(node: &Node) -> bool {
+    match &node.kind {
+        _ if node.extras().graph.is_some() => false,
+        NodeKind::Repeat(spec) => spec.is_extent_grid(),
+        _ => node.children().into_iter().flatten().any(|child| holds_extent_repeater(child)),
+    }
+}
+
+/// Walk the Grid Repeaters in the targets and their linked masks, including the masks of
+/// pixel-aligned compounds that hold a target. Skip the source art of each Repeat, and graphs.
+fn extent_repeaters<'a>(doc: &'a Document, targets: &ExtentTargets) -> impl Iterator<Item = (NodeId, &'a vectorcraft_doc::RepeatSpec)> {
+    let objects = targets.objects.iter().filter_map(|id| doc.node(*id));
+    let masks = targets.compound_masks.iter().filter_map(|id| linked_mask_art(doc.node(*id)?));
+    walk_extent_repeaters(objects.chain(masks).collect())
+}
+
+fn linked_mask_art(node: &Node) -> Option<&Node> {
+    node.extras().mask.as_deref().filter(|mask| mask.linked).map(|mask| mask.art.as_ref())
+}
+
+/// Walk the Repeaters that resize by their boundary alone in a single root and its linked masks.
+pub(super) fn extent_repeaters_in(root: &Node) -> impl Iterator<Item = (NodeId, &vectorcraft_doc::RepeatSpec)> {
+    walk_extent_repeaters(vec![root])
+}
+
+/// Rebuild the saved boundary outlines of the Repeaters [`extent_repeaters_in`] finds in the trial
+/// `root`, so that a fit measures and checks the outlines a committed edit ends with.
+pub(super) fn rebuild_extent_outlines(root: &mut Node) {
+    let saved =
+        |spec: &vectorcraft_doc::RepeatSpec| matches!(&spec.kind, vectorcraft_doc::RepeatKind::Repeater(grid) if grid.boundary_distortion.is_some());
+    if !extent_repeaters_in(root).any(|(_, spec)| saved(spec)) {
+        return;
+    }
+    if let Some(mask) = root.extras_if_any().and_then(|extras| extras.mask.as_mut())
+        && mask.linked
+    {
+        rebuild_extent_outlines(Arc::make_mut(&mut mask.art));
+    }
+    if let NodeKind::Repeat(spec) = &mut root.kind {
+        if spec.is_extent_grid() {
+            crate::cmd::repeater::rebuild_boundary_outline(spec);
+        }
+        return;
+    }
+    for child in root.children_mut().into_iter().flatten() {
+        rebuild_extent_outlines(Arc::make_mut(child));
+    }
+}
+
+fn walk_extent_repeaters(mut pending: Vec<&Node>) -> impl Iterator<Item = (NodeId, &vectorcraft_doc::RepeatSpec)> {
+    std::iter::from_fn(move || {
+        while let Some(node) = pending.pop() {
+            // A graph scales its art and masks whole.
+            if node.extras().graph.is_some() {
+                continue;
+            }
+            if let Some(art) = linked_mask_art(node) {
+                pending.push(art);
+            }
+            match &node.kind {
+                NodeKind::Repeat(spec) if spec.is_extent_grid() => return Some((node.id, spec)),
+                NodeKind::Repeat(_) => {}
+                _ => pending.extend(node.children().into_iter().flatten().map(Arc::as_ref)),
+            }
+        }
+        None
+    })
+}
+
+/// What [`apply_transform`] scales besides geometry for `xf`, without noting it in the journal: a
+/// fitting trial measures the art with these. A transform that scales (by its mean scale) takes
+/// [`scaling_options`], and one that [`can_resize_repeater_extent`] takes `repeaterExtent`
+/// ([`repeater_extent`]).
+pub(super) fn trial_scaling(s: &Session, p: &Value, xf: Affine) -> Scaling {
+    let mut sc = if Scaling::factor(xf).is_some() { scaling_options(s, p) } else { Scaling::default() };
+    sc.repeater_extent = can_resize_repeater_extent(xf) && repeater_extent(s, p);
+    sc
+}
+
+/// Can `xf` resize a Grid Repeater's boundary alone: does it do more than move, and is it a stretch
+/// ([`vectorcraft_doc::pattern::is_stretch`])? A turn, a reflection or a shear is not, so
+/// `object.rotate`, `object.reflect` and `object.shear` never note `repeaterExtent`, and Transform
+/// Each checks the layouts of only the objects whose own matrix is one.
+pub(crate) fn can_resize_repeater_extent(xf: Affine) -> bool {
+    !is_translation(xf) && vectorcraft_doc::pattern::is_stretch(xf)
+}
+
+/// Transform Patterns: do the pattern fills and strokes of `ids` transform with them (`patterns`
+/// param, else General › Transform Pattern Tiles)? Noted in the journal when they or the art of their
+/// linked opacity masks use a pattern, or hold generated art ([`has_pattern_tiles_at`]), so a replay
+/// moves their tiles alike whatever the preference is then.
+pub(crate) fn transform_patterns(s: &mut Session, p: &Value, ids: &[NodeId]) -> Result<bool> {
+    let paths = s.doc()?.doc.index_paths(ids.iter().copied());
+    transform_patterns_at(s, p, &paths)
+}
+
+/// [`transform_patterns`] with `paths`, the places of the objects in the document's tree, found already.
+fn transform_patterns_at(s: &mut Session, p: &Value, paths: &HashMap<NodeId, Vec<usize>>) -> Result<bool> {
     let on = bool_or(p, "patterns", s.prefs.transform_pattern_tiles);
     let d = &s.doc()?.doc;
-    let uses = ids.iter().filter_map(|id| paths.get(id)).filter_map(|p| d.node_at(p)).any(vectorcraft_doc::pattern::uses_pattern_with_linked_masks);
-    if uses {
+    // Type flattened to a line keeps its tiles in place but still uses their pattern.
+    let uses = || paths.values().filter_map(|p| d.node_at(p)).any(vectorcraft_doc::pattern::uses_pattern_with_linked_masks);
+    if has_pattern_tiles_at(d, paths) || uses() {
         s.note_journal("patterns", json!(on));
     }
     Ok(on)
+}
+
+/// The objects of `ids` in which Transform Patterns has something to move
+/// ([`vectorcraft_doc::pattern::keeps_pattern_transform`]).
+pub(crate) fn with_pattern_tiles(d: &Document, ids: &[NodeId]) -> Vec<NodeId> {
+    let paths = d.index_paths(ids.iter().copied());
+    let holds = |id: &NodeId| paths.get(id).and_then(|p| d.node_at(p)).is_some_and(vectorcraft_doc::pattern::keeps_pattern_transform);
+    ids.iter().copied().filter(holds).collect()
+}
+
+/// Whether Transform Patterns has something to move in the objects at `paths`: the tiles of a
+/// pattern, those in the art of their linked opacity masks included, or generated art, which keeps
+/// the transform for the tiles of the art it draws next.
+fn has_pattern_tiles_at(d: &Document, paths: &HashMap<NodeId, Vec<usize>>) -> bool {
+    paths.values().filter_map(|p| d.node_at(p)).any(vectorcraft_doc::pattern::keeps_pattern_transform)
 }
 
 /// Transform Objects (`objects` param, on unless it is false): off, a transform leaves the art
@@ -174,8 +372,8 @@ pub(crate) fn transforms_objects(p: &Value) -> bool {
 /// The on/off params of the transform commands that [`apply_transform`], [`scaling`],
 /// [`transform_patterns`], [`transforms_objects`] and [`is_drawn`] read. The transform commands in
 /// this file check them with [`check_switches`] before they change anything.
-pub(super) const TRANSFORM_SWITCHES: [&str; 10] =
-    ["copy", "strokes", "symbolArtStrokes", "corners", "patterns", "objects", "typeAreas", "guideBox", "guideLines", "drawn"];
+pub(super) const TRANSFORM_SWITCHES: [&str; 11] =
+    ["copy", "strokes", "symbolArtStrokes", "corners", "patterns", "objects", "typeAreas", "guideBox", "guideLines", "repeaterExtent", "drawn"];
 
 /// `xf` on `n` with Transform Objects (`objects`, see [`transforms_objects`]) on or off. The objects
 /// in `n` that are aligned to the pixel grid snap to it again ([`super::pixelgrid::keep_pixel_aligned`]).
@@ -267,9 +465,13 @@ pub(crate) fn transform_node_in_frame(n: &mut Node, stored: Affine, canvas: Affi
     if !objects || frame == Affine::IDENTITY {
         return transform_node(n, stored, sc, objects);
     }
-    n.transform(stored, Scaling { patterns: false, ..sc });
-    if sc.patterns {
-        vectorcraft_doc::pattern::transform_patterns_only(n, canvas);
+    if sc.repeater_extent && sc.patterns {
+        n.transform(stored, Scaling { pattern_frame: Some(frame), ..sc });
+    } else {
+        n.transform(stored, Scaling { patterns: false, ..sc });
+        if sc.patterns {
+            vectorcraft_doc::pattern::transform_patterns_only(n, canvas);
+        }
     }
     super::pixelgrid::keep_pixel_aligned_drawn(n, sc, frame)
 }
@@ -398,9 +600,13 @@ fn apply_transform_moving_guides(
     let mut sc = if Scaling::factor(xf).is_some() { scaling(s, p) } else { Scaling::default() };
     // The places of `ids`, found in one walk for Transform Patterns and for the edit below.
     let paths = s.doc()?.doc.index_paths(ids.iter().copied());
-    sc.patterns = transform_patterns_at(s, p, &ids, &paths)?;
+    sc.patterns = transform_patterns_at(s, p, &paths)?;
     let c = xf.as_coeffs();
     let is_translation = is_translation(xf);
+    sc.repeater_extent = can_resize_repeater_extent(xf) && repeater_extent(s, p);
+    if sc.repeater_extent {
+        s.note_journal("repeaterExtent", json!(true));
+    }
     let delta = guides.unwrap_or(Vec2::new(c[4], c[5]));
     // The selected ruler guides transform with the selection: a move moves them, and any other
     // transform maps the line each one stands for ([`Document::transform_ruler_guides`]).
@@ -417,6 +623,10 @@ fn apply_transform_moving_guides(
     // A transform of ids that name no object, or an identity transform without a copy, moves
     // nothing: the document and its undo history stay as they are, and Transform Again repeats it.
     // With a copy, the reply lists the copies, and there are none.
+    // With Transform Objects off and no copy, one that has no pattern tiles to move changes nothing
+    // either, and Transform Again keeps the transform before it, as after a preview that changed
+    // nothing.
+    let no_tiles = !objects && !copy && !(sc.patterns && has_pattern_tiles_at(&s.doc()?.doc, &paths));
     // An edit normally preserves the tree positions already found here. Settling an active
     // typing session can change the document before the edit closure runs, so look up again then.
     let reindex = copy || (!s.previewing && crate::cmd::typing_in_progress(s));
@@ -437,7 +647,7 @@ fn apply_transform_moving_guides(
             snapped = aligned;
         }
         ids
-    } else if none || (!copy && xf == Affine::IDENTITY) {
+    } else if none || no_tiles || (!copy && xf == Affine::IDENTITY) {
         edited = false;
         let targets = if copy { vec![] } else { ids };
         if let Some(check) = check {
@@ -466,6 +676,7 @@ fn apply_transform_moving_guides(
         let mesh_effect = crate::cmd::globaledit::MeshEffect::Transform(&transform_mesh);
         let outer_suppression = s.suppress_step_subject;
         s.suppress_step_subject |= !objects;
+        let extent_check = RepeaterExtentCheck::default();
         // The transformed objects or their copies, for `check`.
         let made: RefCell<Vec<NodeId>> = RefCell::default();
         let edit = |d: &mut Document, sel: &mut vectorcraft_doc::Selection| {
@@ -492,12 +703,15 @@ fn apply_transform_moving_guides(
                 }
                 None => ids.clone(),
             };
+            // The layout check compares the refreshed document with the document before the transform, including copies.
+            let before_extent = (objects && sc.repeater_extent).then(|| Document::clone(d));
             // Pattern editing with Move Tile with Art: the tile art's bounds before a move.
             let moves_only = c[0] == 1.0 && c[1] == 0.0 && c[2] == 0.0 && c[3] == 1.0;
             let tile_art = if objects && !copy && moves_only { crate::cmd::patterncmds::tile_art_bounds(d) } else { None };
             // Transforms don't move nodes in the tree, so reuse the paths found for the no-copy
             // case; copies and a settled typing session need paths from the edited document.
             let paths = if reindex { d.index_paths(targets.iter().copied()) } else { paths };
+            let mut extent_targets = Vec::new();
             let turned_copies = copy && !(frames.is_empty() && copied_keys.is_empty());
             let copies: Vec<(NodeId, NodeId)> = if turned_copies { originals.iter().copied().zip(targets.iter().copied()).collect() } else { vec![] };
             let copied_from: HashMap<NodeId, NodeId> = copies.iter().map(|(from, to)| (*to, *from)).collect();
@@ -508,6 +722,9 @@ fn apply_transform_moving_guides(
                 let by = stored_transform_in(frame, xf);
                 if !(objects && areas && resize_type_area(n, by, sc.patterns.then_some(xf))) {
                     snapped |= transform_node_in_frame(n, by, xf, frame, sc, objects);
+                    if before_extent.is_some() {
+                        extent_targets.push(*id);
+                    }
                 }
             }
             if !objects && sc.patterns {
@@ -542,12 +759,17 @@ fn apply_transform_moving_guides(
             if check.is_some() {
                 made.borrow_mut().clone_from(&targets);
             }
+            if let Some(before) = before_extent {
+                extent_check.record(before, extent_targets);
+            }
             Ok(targets)
         };
         let keeping = if drawn && objects { ids.clone() } else { vec![] };
-        let validate = |phase: EditValidation<'_>| match (check, phase) {
-            (Some(check), EditValidation::BeforeCommit { doc, .. }) => check(doc, &made.borrow()),
-            _ => Ok(()),
+        let validate = |phase: EditValidation<'_>| {
+            if let (Some(check), EditValidation::BeforeCommit { doc, .. }) = (check, &phase) {
+                check(doc, &made.borrow())?;
+            }
+            extent_check.validate(phase, label)
         };
         let edited = holding(s, keeping, |s| s.edit_reporting_snap_validated(label, mesh_effect, edit, validate));
         s.suppress_step_subject = outer_suppression;
@@ -564,8 +786,12 @@ fn apply_transform_moving_guides(
         s.note_journal("guideLines", json!(guide_lines));
     }
     let st = s.doc_mut()?;
-    if st.interaction.is_none() {
+    if st.interaction.is_none() && !no_tiles {
         let mut options = json!({ "copy": copy, "typeAreas": areas, "patterns": sc.patterns, "objects": objects });
+        // Transform Again reads a missing repeaterExtent as false.
+        if sc.repeater_extent {
+            options["repeaterExtent"] = json!(true);
+        }
         // Only non-translations need the guide options for Transform Again.
         if !is_translation {
             options["guideBox"] = json!(turn_box);
@@ -742,20 +968,28 @@ pub(crate) fn transform_with_snap_warning(s: &mut Session, p: &Value, warn_on_sn
     if grouped {
         s.begin_named_undo_group(None);
     }
-    let r = apply_transform_moving_guides(s, "Transform", ids, m, p, anchors, Placing { below, warn_on_snap, ..Placing::default() });
+    let mut r = apply_transform_moving_guides(s, "Transform", ids, m, p, anchors, Placing { below, warn_on_snap, ..Placing::default() });
     let released = match &r {
         Ok(_) if !moved.is_empty() => crate::cmd::shaper::release_outside(s, &moved),
-        _ => Ok(false),
+        _ => Ok(Released::None),
     };
     if grouped && let Some(st) = s.active_mut() {
         st.undo_group = None;
-        if matches!(released, Ok(true))
+        if matches!(released, Ok(Released::Taken))
             && let Some(e) = st.history.undo.last_mut()
         {
             e.label = "Remove from Shaper Group".into();
         }
     }
-    released?;
+    if let Released::Refused(e) = released?
+        && let Ok(reply) = &mut r
+    {
+        let kept = format!("The shape stays in its Shaper Group: {e}");
+        reply["warning"] = match reply["warning"].as_str() {
+            Some(warning) => json!(format!("{warning} {kept}")),
+            None => json!(kept),
+        };
+    }
     r
 }
 
@@ -822,23 +1056,6 @@ pub(super) fn nudge(s: &mut Session, p: &Value) -> Result<Value> {
         return crate::cmd::docmenu::guide_move(s, &json!({ "dx": gx, "dy": gy, "copy": copy }));
     }
     let ids = selected_roots_to_transform(s)?;
-    if !objects && !bool_or(p, "copy", false) {
-        // Pattern-only nudges of art without a pattern change nothing, including undo history.
-        if !bool_or(p, "patterns", s.prefs.transform_pattern_tiles) {
-            return ok();
-        }
-        let st = s.doc()?;
-        let paths = st.doc.index_paths(ids.iter().copied());
-        // The tiles of a linked opacity mask's art move with the art it masks.
-        let uses_patterns = ids
-            .iter()
-            .filter_map(|id| paths.get(id))
-            .filter_map(|path| st.doc.node_at(path))
-            .any(vectorcraft_doc::pattern::uses_pattern_with_linked_masks);
-        if !uses_patterns {
-            return ok();
-        }
-    }
     apply_transform_moving_guides(
         s,
         "Move",
@@ -1011,6 +1228,7 @@ pub(super) fn transform_again(s: &mut Session, p: &Value) -> Result<Value> {
     let legacy_guide_box = s.replaying() && p.get("guideBox").is_none_or(Value::is_null);
     let legacy_guide_lines = s.replaying() && p.get("guideLines").is_none_or(Value::is_null);
     let legacy_art_strokes = s.replaying() && p.get("symbolArtStrokes").is_none_or(Value::is_null);
+    let legacy_extent = s.replaying() && p.get("repeaterExtent").is_none_or(Value::is_null);
     let merge = |mut options: Value| {
         if let (Some(o), Some(given)) = (options.as_object_mut(), p.as_object()) {
             o.extend(given.iter().filter(|(_, v)| v.is_boolean()).map(|(k, v)| (k.clone(), v.clone())));
@@ -1026,6 +1244,13 @@ pub(super) fn transform_again(s: &mut Session, p: &Value) -> Result<Value> {
         // One without symbolArtStrokes keeps the stroke weights in symbols' art.
         if legacy_art_strokes {
             options["symbolArtStrokes"] = json!(false);
+        }
+        // A transform kept without repeaterExtent scaled Grid Repeaters whole, and its repeat does
+        // too; so does a saved repeat without it, which ran with the choice off.
+        if legacy_extent {
+            options["repeaterExtent"] = json!(false);
+        } else if let Some(o) = options.as_object_mut() {
+            o.entry("repeaterExtent").or_insert(json!(false));
         }
         options
     };

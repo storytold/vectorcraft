@@ -31,25 +31,15 @@ pub struct PaintDefaults {
     /// the option on again, new art takes only its basic fill and stroke.
     pub inherited: bool,
     /// The patterns taken out of these paints while the document in front lacks them
-    /// ([`PaintDefaults::settle_patterns`]); every value equals every other.
+    /// ([`PaintDefaults::settle_patterns`]), and whether the fill and stroke are untouched defaults
+    /// ([`PaintDefaults::follow_color_mode`]); every value equals every other.
     pub patterns: super::KeptPatterns,
 }
 
 impl Default for PaintDefaults {
-    /// White fill, 1 pt black stroke, nothing else.
+    /// White fill, 1 pt black stroke, nothing else, in RGB ([`PaintDefaults::for_mode`]).
     fn default() -> Self {
-        Self {
-            fill: Paint::solid(vectorcraft_color::Color::WHITE),
-            stroke: Paint::solid(vectorcraft_color::Color::BLACK),
-            stroke_width: 1.0,
-            appearance: None,
-            opacity: 1.0,
-            blend: Default::default(),
-            style: None,
-            style_doc: None,
-            inherited: false,
-            patterns: Default::default(),
-        }
+        Self::for_mode(vectorcraft_doc::ColorMode::Rgb)
     }
 }
 
@@ -242,6 +232,9 @@ pub struct ToolContext<'a> {
     pub smart_guides: bool,
     /// A marked width and height used by selection resize snapping.
     pub snap_size_reference: Option<[f64; 2]>,
+    /// Smart Guides › Snap to Slices while the slices are shown (View → Show Slices): with Smart
+    /// Guides on, the edges and centers of the user slices are snap targets too.
+    pub snap_to_slices: bool,
     /// View → Show Guides with Lock Guides off: the selection tools pick and drag ruler guides.
     pub guides: bool,
     /// Whether guide paths are drawn, including locked guides.
@@ -432,7 +425,7 @@ pub struct ToolContext<'a> {
     /// Smart Guides → Alignment Guides: the lines along the edges and centres the art lines up
     /// with show. Off, the art still snaps into line.
     pub alignment_guides: bool,
-    /// Smart Guides → Anchor/Path Labels: the "anchor", "center", "path"… labels show.
+    /// Smart Guides → Anchor/Path Labels: the "anchor", "center", "midpoint", "path"… labels show.
     pub anchor_path_labels: bool,
     /// Smart Guides → Measurement Labels: the size and offset readouts while drawing and moving.
     pub measurement_labels: bool,
@@ -462,6 +455,10 @@ pub struct ToolContext<'a> {
     /// Smart Guides → Snap to Last Location: a selection moved by dragging goes back to where the
     /// move began while it is within Snapping Tolerance of it ([`guides::Targets::snap_back`]).
     pub snap_to_last_location: bool,
+    /// Smart Guides → Snap Moved Objects by Nearest Point: a selection dragged from inside its art
+    /// lands its nearest anchor or edge on the other art's paths
+    /// ([`guides::Targets::snap_moved_art`]).
+    pub snap_moved_nearest: bool,
     /// Smart Guides → Snapping Scope: the art whose anchors, edges, centres, gaps and glyphs give
     /// snap targets ([`Self::snap_art`]); the whole document by default.
     pub snap_scope: guides::SnapScope,

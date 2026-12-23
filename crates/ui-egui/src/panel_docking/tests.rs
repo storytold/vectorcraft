@@ -805,6 +805,53 @@ fn window_menu_panels_without_a_place_open_in_their_icon_group_or_float() {
     assert!(h.tab("openType").is_some());
 }
 
+/// A tool rail with no place to go back to docks in a column of its own at the start edge, one step wide: a strip that
+/// was never open, one closed beside a toolbar that is gone since, whichever way it is shown again, one that floats and
+/// was never docked, and one in a window with no other docked panel.
+#[test]
+fn a_tool_rail_without_a_place_docks_in_a_column_of_its_own() {
+    let mut h = Harness::new();
+    let strip = crate::toolbar::strip_id(&crate::toolbar::Owner::Tools, "rectangle");
+    let alone = |h: &Harness| {
+        let layout = h.layout();
+        let (slot, column) = column_of(&layout, &strip).expect("the strip is open");
+        assert_eq!(column.panels().collect::<Vec<_>>(), [&strip]);
+        assert_eq!((slot.map(|(edge, _)| edge), column.steps), (Some(DockEdge::Start), Some(1)));
+    };
+    h.app.run("window.panel.dock", json!({"panel": strip})).unwrap();
+    alone(&h);
+    for dock in [true, false] {
+        h.app.run("window.panel.close", json!({"panel": strip})).unwrap();
+        let ws = &h.app.ui.dock_workspace;
+        let mut hidden = ws.hidden().to_vec();
+        let (_, place) = hidden.iter_mut().find(|(panel, _)| *panel == strip).expect("the strip's place is recorded");
+        place.anchor = Some("toolbar:99".into());
+        let next = Workspace::from_parts(ws.layout().clone(), hidden, ws.floated().to_vec());
+        Arc::make_mut(&mut h.app.ui.dock_workspace).replace(next);
+        if dock {
+            h.app.run("window.panel.dock", json!({"panel": strip})).unwrap();
+        } else {
+            reveal_panel(&mut h.app, &strip).unwrap();
+        }
+        alone(&h);
+    }
+    for group in [false, true] {
+        let mut h = Harness::new();
+        h.app.run("window.floatTools", json!({"tool": "rectangle", "floating": true})).unwrap();
+        assert!(floating_window(&h.layout(), &strip).is_some());
+        h.app.run("window.panel.dock", json!({"panel": strip, "group": group})).unwrap();
+        alone(&h);
+    }
+    let mut h = Harness::new();
+    let layout = h.layout();
+    for panel in layout.panels().into_iter().filter(|panel| *panel != CANVAS) {
+        h.app.run("window.panel.close", json!({"panel": panel})).unwrap();
+    }
+    assert_eq!(h.layout().panels(), [CANVAS]);
+    h.app.run("window.panel.dock", json!({"panel": strip})).unwrap();
+    alone(&h);
+}
+
 /// The rect and the clip rect of the first text painted in the last frame that `matches`.
 fn painted_text(h: &Harness, matches: impl Fn(&str) -> bool) -> Option<(Rect, Rect)> {
     crate::tests_labels::painted_shapes(&h.shapes).into_iter().find_map(|(shape, transform, clip)| match shape {
@@ -1921,6 +1968,28 @@ fn window_menu_floats_open_tall_enough_for_their_content() {
             .map(|(node, r)| (node.role(), node.label().map(str::to_owned), *r))
             .collect();
         assert!(outside.is_empty(), "{panel}: controls outside its body {body:?}: {outside:?}");
+    }
+}
+
+/// Export 3D Object opens Asset Export large enough to show its export settings, down to the 3D format, above the
+/// Export button, and no larger than a small laptop's window.
+#[test]
+fn export_3d_object_opens_asset_export_with_its_settings_in_view() {
+    let mut h = Harness::new();
+    h.screen = Rect::from_min_max(Pos2::ZERO, pos2(1366.0, 768.0));
+    h.app.run("shape.rectangle", json!({"x": 20, "y": 20, "width": 80, "height": 80})).unwrap();
+    h.app.run("effect.apply", json!({"effect": "threeD.extrude", "item": null, "params": {}})).unwrap();
+    h.frames(3);
+    crate::panels::three_d::export_3d_object(&mut h.app).unwrap();
+    h.frames(3);
+    let window = floating_window(&h.layout(), "assetExport").expect("the panel floats").rect;
+    assert!(h.screen.contains_rect(window), "the panel opens at {window:?}, inside {:?}", h.screen);
+    let export = h.nodes.iter().find(|(_, node)| node.label() == Some("Export")).and_then(|(_, node)| node.bounds()).expect("Export is drawn");
+    // What is painted, against its clip: the accessibility bounds are clipped to the scroll area, so a cut off row passes.
+    for label in ["+ Add Scale", "3D Format:"] {
+        let (text, clip) = painted_text(&h, |text| text == label).unwrap_or_else(|| panic!("{label} is painted"));
+        assert!(clip.expand(0.5).contains_rect(text), "{label} at {text:?} is cut off at {clip:?}");
+        assert!(text.bottom() <= export.y0 as f32 + 0.5, "{label} at {text:?} is above Export at {export:?}");
     }
 }
 

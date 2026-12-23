@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, Point, Rect, Vec2, normalize_deg, union_opt};
 
+use crate::pattern::MaskScope;
 use crate::{Document, Node, NodeId, NodeKind, SymbolBoxes};
 
 /// Angles closer than this (degrees) are the same.
@@ -114,23 +115,32 @@ pub fn placed_turn(angle: f64, xf: Affine) -> f64 {
     if turn.is_finite() && turn.abs() > EPS_DEG { turn } else { 0.0 }
 }
 
+impl MaskScope {
+    /// [`Node::turn_boxes`] of `n`, taken from this scope: the boxes that [`MaskScope::transform`]
+    /// turns.
+    pub fn turn_boxes(self, n: &mut Node, by: f64) {
+        let scope = self.at(n);
+        if !n.is_layer() {
+            let a = normalize_deg(n.bbox_angle + by);
+            n.bbox_angle = if a.abs() <= EPS_DEG { 0.0 } else { a };
+        }
+        for c in n.children_mut().into_iter().flatten() {
+            scope.turn_boxes(Arc::make_mut(c), by);
+        }
+        if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut())
+            && scope.moves(m)
+        {
+            scope.mask_art().turn_boxes(Arc::make_mut(&mut m.art), by);
+        }
+    }
+}
+
 impl Node {
     /// Turns the box of this object, and of every object that turns with it ([`Node::transform`]:
-    /// its children and the art of a linked opacity mask), by `by` degrees counter-clockwise.
-    /// Layers have no box.
+    /// its children and the art of the opacity masks that move with it, [`MaskScope`]), by `by`
+    /// degrees counter-clockwise. Layers have no box.
     pub fn turn_boxes(&mut self, by: f64) {
-        if !self.is_layer() {
-            let a = normalize_deg(self.bbox_angle + by);
-            self.bbox_angle = if a.abs() <= EPS_DEG { 0.0 } else { a };
-        }
-        for c in self.children_mut().into_iter().flatten() {
-            Arc::make_mut(c).turn_boxes(by);
-        }
-        if let Some(m) = self.extras_if_any().and_then(|e| e.mask.as_mut())
-            && m.linked
-        {
-            Arc::make_mut(&mut m.art).turn_boxes(by);
-        }
+        MaskScope::default().turn_boxes(self, by);
     }
 
     /// This object's center point (Attributes panel › Show Center), symbol instances measured by
@@ -318,8 +328,11 @@ impl Node {
                     let placed = clip.in_measuring_frame(a, frame);
                     return placed.clip_box(Some(symbols));
                 }
-                let stroked = matches!(clip.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_)) || clip.extras().clip_pieces;
-                clip.bounds_after_transform(symbols, a, visual && stroked, frame)
+                if visual && clip.strokes_past_clip() {
+                    clip.bounds_after_transform(symbols, a, true, frame)
+                } else {
+                    clip.clip_shapes_box(&|n| n.bounds_after_transform(symbols, a, false, frame))
+                }
             }
             _ if selection && a == Affine::IDENTITY => {
                 if visual {
@@ -591,6 +604,43 @@ mod tests {
         assert!(close(g.bbox_angle, -170.0), "wraps to (-180, 180]");
         assert!(close(g.children().unwrap()[0].bbox_angle, 20.0));
         assert!(close(g.extras().mask.as_ref().unwrap().art.bbox_angle, 20.0));
+    }
+
+    #[test]
+    fn turn_boxes_turns_the_unlinked_masks_of_design_copies_in_a_graph() {
+        let mut d = Document::new(500.0, 500.0);
+        let mut path = || Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        let unlinked = |art: Node| {
+            let mut mask = crate::OpacityMask::new(art, true);
+            mask.linked = false;
+            Some(Box::new(mask))
+        };
+        // The mask of `n` and the mask inside its art.
+        let mask_angles = |n: &Node| {
+            let art = &n.extras().mask.as_ref().unwrap().art;
+            (art.bbox_angle, art.extras().mask.as_ref().unwrap().art.bbox_angle)
+        };
+        let (mut held, mut copy) = (path(), path());
+        held.extras_mut().mask = unlinked(path());
+        copy.extras_mut().mask = unlinked(held);
+        let plain = copy.clone();
+        copy.extras_mut().graph_design_art = true;
+        for (n, turned) in [(&copy, 20.0), (&plain, 0.0)] {
+            let mut graph = Node::group(NodeId(900), vec![Arc::new(n.clone())]);
+            graph.extras_mut().graph = Some(Box::default());
+            graph.turn_boxes(20.0);
+            let member = &graph.children().unwrap()[0];
+            assert!(close(graph.bbox_angle, 20.0) && close(member.bbox_angle, 20.0));
+            assert_eq!(mask_angles(member), (turned, turned), "in a graph");
+
+            let mut child = n.clone();
+            MaskScope::GRAPH.turn_boxes(&mut child, 20.0);
+            assert_eq!((child.bbox_angle, mask_angles(&child)), (20.0, (turned, turned)), "a graph's child");
+
+            let mut alone = n.clone();
+            alone.turn_boxes(20.0);
+            assert_eq!((alone.bbox_angle, mask_angles(&alone)), (20.0, (0.0, 0.0)), "on its own");
+        }
     }
 
     #[test]

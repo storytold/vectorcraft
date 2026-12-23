@@ -1157,7 +1157,8 @@ fn opaque_tints_in_separations_match_source_tinted_fills() {
     for swatch in [None, Some("Ink"), Some("Black"), Some(vectorcraft_color::swatch::REGISTRATION)] {
         let mut d = doc(ImageBlob::new("image/tiff", gray_pixel_tiff(128)), None);
         d.swatches.push(vectorcraft_color::Swatch { name: "Ink".into(), paint: Paint::solid(color), global: true, spot: true });
-        d.swatches.push(vectorcraft_color::Swatch { name: "Black".into(), paint: Paint::solid(Color::gray(1.0)), global: true, spot: true });
+        // First in the list: a link finds the first swatch of its name, and a new document has a "Black".
+        d.swatches.insert(0, vectorcraft_color::Swatch { name: "Black".into(), paint: Paint::solid(Color::gray(1.0)), global: true, spot: true });
         let id = d.layers[0].children().unwrap()[1].id;
         let paint = Paint::Solid { color, swatch: swatch.map(str::to_string), tint: 0.7 };
         d.node_mut(id).unwrap().extras_mut().colorize = Some(Box::new(paint));
@@ -1624,6 +1625,270 @@ fn solo_plate_visibility_keeps_unrelated_artwork_blends() {
     }
 }
 
+/// White art in a Multiply object leaves the guides under it visible when the object holds guides
+/// of its own, also when both are in another blended group.
+#[test]
+fn solo_plate_visibility_reaches_guides_under_a_blended_group_with_guides() {
+    use vectorcraft_color::BlendMode::Multiply;
+    // How the white art and its guides are held: a group, a group in a blended group that holds the
+    // guide below too, and a group with an effect. The objects cover less than half of the page, so
+    // the offscreen pixels of the nested groups fit the frame's budget.
+    for case in ["group", "nested", "effect"] {
+        let mut doc = Document::new_with_mode(40.0, 40.0, vectorcraft_doc::ColorMode::Cmyk);
+        let layer = Some(doc.layers[0].id);
+        let shape = |id, rect, paint| Node::path(id, shapes::rectangle(rect), Appearance::basic(paint, Paint::None, 0.0));
+        let guide = |id, rect| {
+            let mut guide = shape(id, rect, Paint::None);
+            if let NodeKind::Path { guide, .. } = &mut guide.kind {
+                *guide = true;
+            }
+            Arc::new(guide)
+        };
+        let blended = |id, children| {
+            let mut group = Node::group(id, children);
+            group.blend = Multiply;
+            group
+        };
+        let art = shape(doc.alloc_id(), Rect::new(0.0, 0.0, 40.0, 40.0), Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)));
+        doc.insert(layer, 0, art).unwrap();
+        let below = guide(doc.alloc_id(), Rect::new(3.5, 4.5, 17.5, 15.5));
+        let below = blended(doc.alloc_id(), vec![below]);
+        // The second white shape covers the right part of the object's own guide.
+        let children = vec![
+            Arc::new(shape(doc.alloc_id(), Rect::new(10.0, 0.0, 17.0, 10.0), Paint::solid(Color::WHITE))),
+            guide(doc.alloc_id(), Rect::new(21.5, 4.5, 37.5, 15.5)),
+            Arc::new(shape(doc.alloc_id(), Rect::new(29.0, 0.0, 36.0, 10.0), Paint::solid(Color::WHITE))),
+        ];
+        let mut cover = blended(doc.alloc_id(), children);
+        if case == "effect" {
+            let effect = vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: serde_json::json!({"radius": 0.1}), visible: true };
+            cover.appearance.effects.push(effect);
+        }
+        if case == "nested" {
+            let both = blended(doc.alloc_id(), vec![Arc::new(below), Arc::new(cover)]);
+            doc.insert(layer, 1, both).unwrap();
+        } else {
+            doc.insert(layer, 1, below).unwrap();
+            doc.insert(layer, 2, cover).unwrap();
+        }
+        let opts = RenderOptions { artboards: true, color_single_plate: true, guide: ([0; 3], false), ..separations(&["Cyan"]) };
+        let preview = Renderer::new().render(&doc, 40, 40, Affine::IDENTITY, &opts);
+        for (x, name) in [(7, "bare"), (13, "covered in Multiply")] {
+            let [r, g, b, _] = preview.pixel(x, 4);
+            assert!(r.max(g).max(b) < 30, "{case}: the {name} guide below stays black: {r}, {g}, {b}");
+        }
+        let [r, g, b, _] = preview.pixel(25, 4);
+        assert!(r.max(g).max(b) < 50, "{case}: the object's own guide stays black: {r}, {g}, {b}");
+        for x in [7, 13, 25, 32] {
+            let [r, g, b, _] = preview.pixel(x, 8);
+            assert!(g > r + 20 && b > r + 20, "{case}: the artwork at {x} shows Cyan: {r}, {g}, {b}");
+        }
+        assert_eq!(preview.pixel(32, 4), preview.pixel(32, 8), "{case}: art over a guide in the object covers it");
+    }
+}
+
+/// White art in a Multiply group with a guide leaves the guide of a group below it as visible as
+/// where no art lies over it, when both groups cover most of the view inside a third group: a
+/// blended, translucent or masked one.
+#[test]
+fn solo_plate_visibility_reaches_guides_under_large_nested_blended_groups() {
+    use vectorcraft_color::BlendMode as Blend;
+    let page = Rect::new(0.0, 0.0, 40.0, 40.0);
+    for (name, blend, opacity, masked) in [
+        ("Multiply", Blend::Multiply, 1.0, false),
+        ("Multiply at 50%", Blend::Multiply, 0.5, false),
+        ("Normal at 50%", Blend::Normal, 0.5, false),
+        ("masked", Blend::Normal, 1.0, true),
+    ] {
+        let mut doc = Document::new_with_mode(40.0, 40.0, vectorcraft_doc::ColorMode::Cmyk);
+        let layer = Some(doc.layers[0].id);
+        let shape = |id, rect, paint| Node::path(id, shapes::rectangle(rect), Appearance::basic(paint, Paint::None, 0.0));
+        let guide = |id, rect| {
+            let mut guide = shape(id, rect, Paint::None);
+            if let NodeKind::Path { guide, .. } = &mut guide.kind {
+                *guide = true;
+            }
+            Arc::new(guide)
+        };
+        let multiplied = |id, children| {
+            let mut group = Node::group(id, children);
+            group.blend = Blend::Multiply;
+            Arc::new(group)
+        };
+        let ink = shape(doc.alloc_id(), page, Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)));
+        doc.insert(layer, 0, ink).unwrap();
+        // The guides lie on half coordinates, so their lines cover whole pixels.
+        let below = guide(doc.alloc_id(), Rect::new(3.5, 4.5, 36.5, 35.5));
+        let below = multiplied(doc.alloc_id(), vec![below]);
+        let white = Arc::new(shape(doc.alloc_id(), Rect::new(8.0, 0.0, 40.0, 40.0), Paint::solid(Color::WHITE)));
+        let own = guide(doc.alloc_id(), Rect::new(12.5, 10.5, 30.5, 28.5));
+        let above = multiplied(doc.alloc_id(), vec![white, own]);
+        let mut both = Node::group(doc.alloc_id(), vec![below, above]);
+        (both.blend, both.opacity) = (blend, opacity);
+        if masked {
+            let art = shape(doc.alloc_id(), page, Paint::solid(Color::WHITE));
+            both.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
+        }
+        doc.insert(layer, 1, both).unwrap();
+        let opts = RenderOptions { artboards: true, color_single_plate: true, guide: ([0; 3], false), ..separations(&["Cyan"]) };
+        let preview = Renderer::new().render(&doc, 40, 40, Affine::IDENTITY, &opts);
+        let apart = |a: [u8; 4], b: [u8; 4]| a.iter().zip(b).map(|(a, b)| a.abs_diff(b)).max().unwrap();
+        let (bare, ink) = (preview.pixel(5, 4), preview.pixel(1, 20));
+        assert!(apart(bare, ink) > 30, "{name}: the bare guide {bare:?} differs from the ink {ink:?}");
+        for (x, y, what) in [(20, 4, "the guide below under white art"), (20, 10, "the guide of the group above")] {
+            let shown = preview.pixel(x, y);
+            assert!(apart(shown, bare) <= 4, "{name}: {what} is {shown:?}, the bare guide {bare:?}");
+        }
+        let art = preview.pixel(20, 20);
+        assert!(apart(art, ink) <= 4, "{name}: the white art is {art:?}, the ink beside it {ink:?}");
+    }
+}
+
+/// Ink in a Multiply group covers a guide below it wholly, also where a guide of the group covers
+/// half of each pixel over that ink.
+#[test]
+fn solo_plate_visibility_keeps_guides_under_ink_in_a_blended_group_hidden() {
+    let mut doc = Document::new_with_mode(40.0, 20.0, vectorcraft_doc::ColorMode::Cmyk);
+    let layer = Some(doc.layers[0].id);
+    // The guides lie on whole coordinates, so their lines cover half of the pixels at each side.
+    let guide = |id| {
+        let mut guide = Node::path(id, shapes::rectangle(Rect::new(12.0, 5.0, 28.0, 15.0)), Appearance::default());
+        if let NodeKind::Path { guide, .. } = &mut guide.kind {
+            *guide = true;
+        }
+        Arc::new(guide)
+    };
+    let mut below = Node::group(doc.alloc_id(), vec![guide(doc.alloc_id())]);
+    below.blend = vectorcraft_color::BlendMode::Multiply;
+    let id = below.id;
+    doc.insert(layer, 0, below).unwrap();
+    let cyan = Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0));
+    let ink = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(8.0, 0.0, 32.0, 20.0)), Appearance::basic(cyan, Paint::None, 0.0));
+    let mut group = Node::group(doc.alloc_id(), vec![Arc::new(ink), guide(doc.alloc_id())]);
+    group.blend = vectorcraft_color::BlendMode::Multiply;
+    doc.insert(layer, 1, group).unwrap();
+    let opts = RenderOptions { artboards: true, color_single_plate: true, guide: ([0; 3], false), ..separations(&["Cyan"]) };
+    let draw = |opts: &RenderOptions| Renderer::new().render(&doc, 40, 20, Affine::IDENTITY, opts);
+    let shown = draw(&opts);
+    let line = shown.pixel(20, 4);
+    let ink = shown.pixel(20, 10);
+    assert!(line[2] < ink[2] && line[2] > 0, "the group's guide covers part of the pixel: {line:?} over {ink:?}");
+    let without = draw(&RenderOptions { hidden: [id].into_iter().collect(), ..opts });
+    assert_eq!(shown.pixels, without.pixels, "the covered guide changes nothing");
+}
+
+/// A guide of a blended group under translucent art of that group covers the guide below it wholly,
+/// so the art over both keeps the tint it has over one: in a Multiply group, also when the art blends
+/// with its backdrop, and in a Difference group, whose white art inverts the guide below.
+#[test]
+fn solo_plate_visibility_keeps_guides_under_a_guide_and_translucent_ink_hidden() {
+    use vectorcraft_color::BlendMode as Blend;
+    let mut doc = Document::new_with_mode(40.0, 20.0, vectorcraft_doc::ColorMode::Cmyk);
+    let layer = Some(doc.layers[0].id);
+    // The guides lie on half coordinates, so their lines cover whole pixels.
+    let guide = |id| {
+        let mut guide = Node::path(id, shapes::rectangle(Rect::new(12.5, 4.5, 28.5, 15.5)), Appearance::default());
+        if let NodeKind::Path { guide, .. } = &mut guide.kind {
+            *guide = true;
+        }
+        Arc::new(guide)
+    };
+    let mut below = Node::group(doc.alloc_id(), vec![guide(doc.alloc_id())]);
+    below.blend = Blend::Multiply;
+    let below_id = below.id;
+    doc.insert(layer, 0, below).unwrap();
+    let cyan = Color::cmyk(1.0, 0.0, 0.0, 0.0);
+    let (art_id, group_id, guide_id) = (doc.alloc_id(), doc.alloc_id(), doc.alloc_id());
+    // The canvas shows the same gray over one gray guide as over both in the Difference group.
+    for (group_blend, art_blend, color, gray) in [
+        (Blend::Multiply, Blend::Normal, cyan, 0),
+        (Blend::Multiply, Blend::Multiply, cyan, 0),
+        (Blend::Difference, Blend::Normal, Color::WHITE, 128),
+    ] {
+        let appearance = Appearance::basic(Paint::solid(color), Paint::None, 0.0);
+        let mut art = Node::path(art_id, shapes::rectangle(Rect::new(8.0, 0.0, 32.0, 20.0)), appearance);
+        (art.blend, art.opacity) = (art_blend, 0.5);
+        let mut group = Node::group(group_id, vec![guide(guide_id), Arc::new(art)]);
+        group.blend = group_blend;
+        let mut doc = doc.clone();
+        doc.insert(layer, 1, group).unwrap();
+        let opts = RenderOptions { artboards: true, color_single_plate: true, guide: ([gray; 3], false), ..separations(&["Cyan"]) };
+        let draw = |opts: &RenderOptions| Renderer::new().render(&doc, 40, 20, Affine::IDENTITY, opts).pixel(20, 4);
+        let shown = draw(&opts);
+        let without = draw(&RenderOptions { hidden: [below_id].into_iter().collect(), ..opts });
+        let name = format!("{art_blend:?} art in a {group_blend:?} group");
+        assert!(without[2] > without[0] + 40, "{name} is tinted over the group's guide: {without:?}");
+        let apart = shown.iter().zip(without).map(|(a, b)| a.abs_diff(b)).max().unwrap();
+        assert!(apart <= 4, "{name} is {shown:?} over both guides, {without:?} over one");
+    }
+}
+
+#[test]
+fn solo_plate_visibility_preserves_outline_under_white_guide_in_a_blended_group() {
+    let mut doc = Document::new_with_mode(40.0, 20.0, vectorcraft_doc::ColorMode::Cmyk);
+    let layer = Some(doc.layers[0].id);
+    let cyan = Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0));
+    let art = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 20.0)), Appearance::basic(cyan.clone(), Paint::None, 0.0));
+    doc.insert(layer, 0, art).unwrap();
+    let outline = |doc: &mut Document, rect| {
+        let mut outline = Node::layer(doc.alloc_id(), "Outline", vectorcraft_doc::LayerColor::Preset(1));
+        let rectangle = Node::path(doc.alloc_id(), shapes::rectangle(rect), Appearance::default());
+        if let NodeKind::Layer { preview, children, .. } = &mut outline.kind {
+            *preview = false;
+            children.push(Arc::new(rectangle));
+        }
+        Arc::new(outline)
+    };
+    let below_outline = outline(&mut doc, Rect::new(5.5, 4.5, 23.5, 15.5));
+    let mut below = Node::group(doc.alloc_id(), vec![below_outline]);
+    below.blend = vectorcraft_color::BlendMode::Multiply;
+    doc.insert(layer, 1, below).unwrap();
+    let ink = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(8.0, 0.0, 40.0, 20.0)), Appearance::basic(cyan, Paint::None, 0.0));
+    let mut guide = Node::path(doc.alloc_id(), shapes::line((12.5, 1.5).into(), (12.5, 18.5).into()), Appearance::default());
+    if let NodeKind::Path { guide, .. } = &mut guide.kind {
+        *guide = true;
+    }
+    let above_outline = outline(&mut doc, Rect::new(28.5, 4.5, 36.5, 15.5));
+    let mut above = Node::group(doc.alloc_id(), vec![Arc::new(ink), Arc::new(guide), above_outline]);
+    above.blend = vectorcraft_color::BlendMode::Multiply;
+    doc.insert(layer, 2, above).unwrap();
+    let opts = RenderOptions { artboards: true, color_single_plate: true, guide: ([255; 3], false), ..separations(&["Cyan"]) };
+    let preview = Renderer::new().render(&doc, 40, 20, Affine::IDENTITY, &opts);
+    let [r, g, b, _] = preview.pixel(12, 4);
+    assert!(r.max(g).max(b) < 30, "the outline remains black where the white guide crosses it: {r}, {g}, {b}");
+}
+
+#[test]
+fn solo_plate_visibility_preserves_coincident_guides_in_a_translucent_blended_group() {
+    let mut doc = Document::new_with_mode(40.0, 20.0, vectorcraft_doc::ColorMode::Cmyk);
+    let layer = Some(doc.layers[0].id);
+    let cyan = Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0));
+    let ink = |id| Node::path(id, shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 20.0)), Appearance::basic(cyan.clone(), Paint::None, 0.0));
+    let art = ink(doc.alloc_id());
+    doc.insert(layer, 0, art).unwrap();
+    // The guides lie on half coordinates, so their lines cover whole pixels.
+    let guide = |id| {
+        let mut guide = Node::path(id, shapes::rectangle(Rect::new(12.5, 4.5, 28.5, 15.5)), Appearance::default());
+        if let NodeKind::Path { guide, .. } = &mut guide.kind {
+            *guide = true;
+        }
+        Arc::new(guide)
+    };
+    let mut below = Node::group(doc.alloc_id(), vec![guide(doc.alloc_id())]);
+    below.blend = vectorcraft_color::BlendMode::Multiply;
+    doc.insert(layer, 1, below).unwrap();
+    let mut above = Node::group(doc.alloc_id(), vec![Arc::new(ink(doc.alloc_id())), guide(doc.alloc_id())]);
+    above.blend = vectorcraft_color::BlendMode::Multiply;
+    above.opacity = 0.5;
+    doc.insert(layer, 2, above).unwrap();
+    let opts = RenderOptions { artboards: true, color_single_plate: true, guide: ([0; 3], false), ..separations(&["Cyan"]) };
+    let preview = Renderer::new().render(&doc, 40, 20, Affine::IDENTITY, &opts);
+    let [r, g, b, _] = preview.pixel(20, 4);
+    assert!(r.max(g).max(b) < 30, "the coincident guides stay black: {r}, {g}, {b}");
+    let [r, g, b, _] = preview.pixel(20, 10);
+    assert!(g > r + 20 && b > r + 20, "the artwork inside the guide shows Cyan: {r}, {g}, {b}");
+}
+
 #[test]
 fn solo_plate_pattern_tiles_replay_nested_blended_marks() {
     for filtered in [false, true] {
@@ -1813,6 +2078,183 @@ fn solo_plate_marks_in_a_types_blended_pattern_keep_their_color() {
     }
 }
 
+/// White art in the tiles of a marked pattern leaves a guide of another blended object under it
+/// visible when the fill or stroke painted with the pattern multiplies or overprints, also in a
+/// blended group.
+#[test]
+fn solo_plate_visibility_reaches_guides_under_a_marked_pattern_with_white_art() {
+    use vectorcraft_doc::pattern::pattern_paint;
+    use vectorcraft_doc::text::{CharStyle, TextObject};
+    let page = marked_pattern_with_white_art();
+    let multiply = vectorcraft_color::BlendMode::Multiply;
+    let marked = || pattern_paint("Marked");
+    let filled = |opacity| {
+        let mut appearance = Appearance::basic(marked(), Paint::None, 0.0);
+        let layer = appearance.fill_mut().unwrap();
+        (layer.opacity, layer.blend) = (opacity, multiply);
+        Node::path(NodeId::default(), shapes::rectangle(Rect::new(20.0, 40.0, 80.0, 80.0)), appearance)
+    };
+    let mut stroked = Appearance::basic(Paint::None, marked(), 40.0);
+    stroked.stroke_mut().unwrap().blend = multiply;
+    let stroked = Node::path(NodeId::default(), shapes::line((20.0, 60.0).into(), (80.0, 60.0).into()), stroked);
+    let mut reshaped = filled(1.0);
+    let effect = vectorcraft_doc::Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 0}), visible: true };
+    reshaped.appearance.effects.push(effect);
+    let typed = |style| {
+        let text = TextObject::point(craft_geom::Point::new(10.0, 85.0), "H", style);
+        Node::new(NodeId::default(), NodeKind::Text(Box::new(text)))
+    };
+    let characters = CharStyle { size: 100.0, fill: Paint::None, stroke: Paint::None, ..Default::default() };
+    let character_fill = CharStyle { fill: marked(), overprint_fill: true, ..characters.clone() };
+    let character_stroke = CharStyle { stroke: marked(), stroke_width: 8.0, overprint_stroke: true, ..characters.clone() };
+    let mut type_fill = typed(characters);
+    let own = vectorcraft_doc::FillLayer { blend: multiply, ..vectorcraft_doc::FillLayer::new(marked()) };
+    type_fill.appearance.items.push(vectorcraft_doc::AppearanceItem::Fill(own));
+    // The object, and whether one blended group holds it and the object with the guide.
+    let objects = [
+        ("fill", filled(1.0), false),
+        ("translucent fill", filled(0.5), false),
+        ("stroke", stroked, false),
+        ("fill with an effect", reshaped, false),
+        ("character fill", typed(character_fill), false),
+        ("character stroke", typed(character_stroke), false),
+        ("type's own fill", type_fill, false),
+        ("fill in a blended group", filled(1.0), true),
+    ];
+    for (name, mut object, grouped) in objects {
+        let mut doc = page.clone();
+        let layer = Some(doc.layers[0].id);
+        let below = multiplied_guide(&mut doc);
+        let mut alone = doc.clone();
+        alone.insert(layer, 1, below.clone()).unwrap();
+        object.id = doc.alloc_id();
+        if grouped {
+            let mut both = Node::group(doc.alloc_id(), vec![Arc::new(below), Arc::new(object)]);
+            both.blend = multiply;
+            doc.insert(layer, 1, both).unwrap();
+        } else {
+            doc.insert(layer, 1, below).unwrap();
+            doc.insert(layer, 2, object).unwrap();
+        }
+        let (alone, shown) = (marked_cyan_plate(&alone), marked_cyan_plate(&doc));
+        for x in 0..100 {
+            let dark = |p: [u8; 4]| p[0].max(p[1]).max(p[2]) < 30;
+            assert!(dark(alone.pixel(x, 55)), "the guide is black without the object");
+            assert!(dark(shown.pixel(x, 55)), "{name}: the guide stays black at {x}: {:?}", shown.pixel(x, 55));
+        }
+        assert_ne!(alone.pixels, shown.pixels, "{name}: the pattern's own marks show");
+        let [r, g, b, _] = shown.pixel(2, 2);
+        assert!(g > r + 20 && b > r + 20, "{name}: the ink beside the object still shows Cyan: {r}, {g}, {b}");
+    }
+}
+
+/// A blended stroke with a marked pattern is drawn several times in each visibility drawing, which
+/// outline it once and keep the outline.
+#[test]
+fn solo_plate_visibility_outlines_a_marked_pattern_stroke_once_per_drawing() {
+    use crate::renderer::{STROKES_OUTLINED, UNCACHED_DRAW_STROKES};
+    let mut doc = marked_pattern_with_white_art();
+    let layer = Some(doc.layers[0].id);
+    let below = multiplied_guide(&mut doc);
+    doc.insert(layer, 1, below).unwrap();
+    let mut stroked = Appearance::basic(Paint::None, vectorcraft_doc::pattern::pattern_paint("Marked"), 40.0);
+    let stroke = stroked.stroke_mut().unwrap();
+    (stroke.opacity, stroke.blend) = (0.5, vectorcraft_color::BlendMode::Multiply);
+    let line = shapes::line((20.0, 60.0).into(), (80.0, 60.0).into());
+    let stroked = Node::path(doc.alloc_id(), line, stroked);
+    doc.insert(layer, 2, stroked).unwrap();
+    let made = || (STROKES_OUTLINED.with(std::cell::Cell::get), UNCACHED_DRAW_STROKES.with(std::cell::Cell::get));
+    let before = made();
+    marked_cyan_plate(&doc);
+    let after = made();
+    assert_eq!(after.1 - before.1, 0, "every drawing of the stroke uses a kept outline");
+    assert_eq!(after.0 - before.0, 3, "the plate and each of the two visibility drawings outline the stroke once");
+}
+
+/// A marked pattern and the guide below it share the coverage of the fill's antialiased edge.
+#[test]
+fn solo_plate_visibility_reaches_guides_at_marked_pattern_edges() {
+    use vectorcraft_doc::pattern::pattern_paint;
+    let mut doc = cyan_page_with_marked_pattern((100.0, 100.0), (10, 10));
+    let layer = Some(doc.layers[0].id);
+    let tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+    let square = |id, rect, paint| Node::path(id, shapes::rectangle(rect), Appearance::basic(paint, Paint::None, 0.0));
+    let ink = square(doc.alloc_id(), tile, Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)));
+    let mark = square(doc.alloc_id(), tile, pattern_paint("Missing"));
+    doc.patterns[0].art = vec![Arc::new(ink), Arc::new(mark)];
+    let below = multiplied_guide(&mut doc);
+    doc.insert(layer, 1, below).unwrap();
+    let multiply = vectorcraft_color::BlendMode::Multiply;
+    for grouped in [false, true] {
+        let mut doc = doc.clone();
+        let mut fill = square(doc.alloc_id(), Rect::new(20.5, 40.0, 80.0, 80.0), pattern_paint("Marked"));
+        if grouped {
+            let mut sibling = square(doc.alloc_id(), Rect::new(85.0, 40.0, 95.0, 80.0), Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)));
+            sibling.blend = multiply;
+            let mut group = Node::group(doc.alloc_id(), vec![Arc::new(fill), Arc::new(sibling)]);
+            group.blend = multiply;
+            group.isolate = false;
+            assert!(group.blends_through());
+            doc.insert(layer, 2, group).unwrap();
+        } else {
+            fill.appearance.fill_mut().unwrap().blend = multiply;
+            doc.insert(layer, 2, fill).unwrap();
+        }
+        let [r, g, b, _] = marked_cyan_plate(&doc).pixel(20, 55);
+        assert!(r.max(g).max(b) < 30, "grouped={grouped}: the marks and guide cover the edge pixel: {r}, {g}, {b}");
+    }
+}
+
+/// In a Multiply group, a Multiply fill with a marked pattern keeps the group's ink under its
+/// white art, so that ink still covers a guide below the group.
+#[test]
+fn solo_plate_visibility_keeps_guides_under_ink_below_a_marked_pattern_hidden() {
+    let mut doc = marked_pattern_with_white_art();
+    let layer = Some(doc.layers[0].id);
+    let below = multiplied_guide(&mut doc);
+    let id = below.id;
+    doc.insert(layer, 1, below).unwrap();
+    let square = |id, rect, paint| Node::path(id, shapes::rectangle(rect), Appearance::basic(paint, Paint::None, 0.0));
+    let ink = square(doc.alloc_id(), Rect::new(0.0, 0.0, 100.0, 100.0), Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)));
+    let mut fill = square(doc.alloc_id(), Rect::new(20.0, 40.0, 80.0, 80.0), vectorcraft_doc::pattern::pattern_paint("Marked"));
+    fill.appearance.fill_mut().unwrap().blend = vectorcraft_color::BlendMode::Multiply;
+    let mut group = Node::group(doc.alloc_id(), vec![Arc::new(ink), Arc::new(fill)]);
+    group.blend = vectorcraft_color::BlendMode::Multiply;
+    doc.insert(layer, 2, group).unwrap();
+    let shown = marked_cyan_plate(&doc);
+    assert_ne!(shown.pixel(22, 55), shown.pixel(2, 55), "the pattern's marks show over the ink");
+    let mut without = doc.clone();
+    without.remove(id).unwrap();
+    assert_eq!(shown.pixels, marked_cyan_plate(&without).pixels, "the covered guide changes nothing");
+}
+
+/// [`cyan_page_with_marked_pattern`] with white art under the mark in the whole tile.
+fn marked_pattern_with_white_art() -> Document {
+    let mut doc = cyan_page_with_marked_pattern((100.0, 100.0), (10, 10));
+    let tile = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+    let white = Node::path(doc.alloc_id(), tile, Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0));
+    doc.patterns[0].art.insert(0, Arc::new(white));
+    doc
+}
+
+/// A Multiply group of a horizontal guide that covers the pixels of row 55 of a 100 pt wide page.
+fn multiplied_guide(doc: &mut Document) -> Node {
+    let mut guide = Node::path(doc.alloc_id(), shapes::line((0.0, 55.5).into(), (100.0, 55.5).into()), Appearance::default());
+    if let NodeKind::Path { guide, .. } = &mut guide.kind {
+        *guide = true;
+    }
+    let mut group = Node::group(doc.alloc_id(), vec![Arc::new(guide)]);
+    group.blend = vectorcraft_color::BlendMode::Multiply;
+    group
+}
+
+/// The cyan plate of a 100 pt page in its ink color, with black guides and image marks.
+fn marked_cyan_plate(doc: &Document) -> crate::Rendered {
+    let guide = ([0; 3], false);
+    let opts = RenderOptions { artboards: true, color_single_plate: true, mark_undecoded_images: true, guide, ..separations(&["Cyan"]) };
+    Renderer::new().render(doc, 100, 100, Affine::IDENTITY, &opts)
+}
+
 fn assert_unavailable_pattern_color(cyclic: bool) {
     use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
     let mut doc = Document::new(40.0, 20.0);
@@ -1940,6 +2382,80 @@ fn solo_plate_filtered_brush_guides_keep_cache_passes_apart() {
         renderer.render(&doc, 80, 40, Affine::IDENTITY, &opts).pixels.as_chunks::<4>().0.iter().all(|p| p == &[255; 4]),
         "an unavailable brush falls back without inventing Cyan"
     );
+}
+
+/// A dynamic symbol instance paints an object of its symbol with a pattern, or paints a brushed
+/// stroke, that draws marks: in the raster of an effect around the instance they keep their color.
+#[test]
+fn solo_plate_marks_in_the_paints_of_a_dynamic_instance_keep_their_color() {
+    use vectorcraft_brush::{Brush, BrushKind, Colorization, Scatter};
+    use vectorcraft_doc::pattern::pattern_paint;
+    use vectorcraft_doc::text::{CharStyle, TextObject};
+    use vectorcraft_doc::{Effect, Symbol, SymbolOverride};
+    let white = Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 0.0));
+    let fill = |name: &str| SymbolOverride { fill: Some(pattern_paint(name)), ..Default::default() };
+    let stroke = |paint: Paint| SymbolOverride { stroke: Some(paint), ..Default::default() };
+    let cases = [
+        ("fill with a missing pattern", fill("Missing")),
+        ("fill of the whole art", fill("Missing")),
+        ("fill with a marked pattern", fill("Marked")),
+        ("stroke", stroke(pattern_paint("Missing"))),
+        ("character fill", fill("Missing")),
+        ("character stroke", stroke(pattern_paint("Missing"))),
+        ("brushed stroke", stroke(Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)))),
+    ];
+    for (case, change) in cases {
+        let mut doc = cyan_page_with_marked_pattern((80.0, 40.0), (20, 20));
+        // Only the marks can leave anything on the Cyan plate.
+        Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap().clear();
+        let part = if case.starts_with("character") {
+            let style = CharStyle { size: 40.0, fill: white.clone(), ..Default::default() };
+            Node::new(doc.alloc_id(), NodeKind::Text(Box::new(TextObject::point(craft_geom::Point::new(10.0, 34.0), "H", style))))
+        } else if case == "brushed stroke" {
+            let mut art = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(-5.0, -5.0, 5.0, 5.0)), Appearance::default());
+            if let NodeKind::Path { guide, .. } = &mut art.kind {
+                *guide = true;
+            }
+            let kind = BrushKind::Scatter(Scatter { art, colorization: Colorization::None, ..Default::default() });
+            vectorcraft_brush::store(&mut doc, &[Brush { name: "Guides".into(), kind }]);
+            let mut appearance = Appearance::basic(Paint::None, Paint::None, 1.0);
+            appearance.stroke_mut().unwrap().brush = Some("Guides".into());
+            Node::path(doc.alloc_id(), shapes::line((15.0, 20.0).into(), (65.0, 20.0).into()), appearance)
+        } else {
+            let rect = shapes::rectangle(Rect::new(10.0, 10.0, 70.0, 30.0));
+            Node::path(doc.alloc_id(), rect, Appearance::basic(white.clone(), Paint::None, 8.0))
+        };
+        let (art, path) = if case == "fill of the whole art" {
+            (part, vec![])
+        } else {
+            let rect = shapes::rectangle(Rect::new(0.0, 0.0, 80.0, 40.0));
+            let card = Node::path(doc.alloc_id(), rect, Appearance::basic(white.clone(), Paint::None, 0.0));
+            (Node::group(doc.alloc_id(), vec![Arc::new(card), Arc::new(part)]), vec![1])
+        };
+        doc.symbols.push(Symbol { dynamic: true, name: "Card".into(), art: Arc::new(art) });
+        let mut instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Card".into(), xf: Affine::IDENTITY });
+        instance.extras_mut().symbol_overrides.push(SymbolOverride { path, ..change });
+        let mut group = Node::group(doc.alloc_id(), vec![Arc::new(instance)]);
+        group.appearance.effects.push(Effect { id: "blur.gaussian".into(), params: serde_json::json!({"radius": 0.1}), visible: true });
+        doc.insert(Some(doc.layers[0].id), 0, group).unwrap();
+        let opts = RenderOptions {
+            artboards: true,
+            color_single_plate: true,
+            mark_undecoded_images: true,
+            guide: ([0; 3], false),
+            ..separations(&["Cyan"])
+        };
+        let mut renderer = Renderer::new();
+        for frame in ["first", "cached"] {
+            let shown = renderer.render(&doc, 80, 40, Affine::IDENTITY, &opts);
+            let pixels = shown.pixels.as_chunks::<4>().0;
+            assert!(pixels.iter().any(|p| p[0] < 220), "{case}: the marks show in the {frame} frame");
+            for &[r, g, b, _] in pixels {
+                let tint = r.max(g).max(b) - r.min(g).min(b);
+                assert!(tint <= 4, "{case}: the marks take no ink color in the {frame} frame: {r}, {g}, {b}");
+            }
+        }
+    }
 }
 
 #[test]

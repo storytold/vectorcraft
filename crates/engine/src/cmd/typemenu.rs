@@ -43,7 +43,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Convert To Area Type",
             ["Type"],
             None,
-            "{ids?|id?} point type → area type framed by its current layout bounds → {ids}",
+            "{ids?|id?} point type → area type in a frame around its lines, which stay where they are: the frame's top is as far above the first line as the default first baseline puts it, so letters can reach out of the frame, and the text gets the default text.areaOptions but its fit, wordGap and lineGap → {ids}",
             |s| has_selected_text_kind(s, |kind| matches!(kind, TextKind::Point), "select point type"),
             to_area
         ),
@@ -786,8 +786,16 @@ fn to_area(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Point type `t` turned into area type in a frame around its lines, with a little slack where its
-/// alignment leaves room, so the text stays where it is and does not rewrap.
+/// alignment leaves room, so the text stays where it is and does not rewrap. The frame's top is
+/// where area type measures the first line from, so letters taller than that reach out of it. The
+/// Area Type Options are the defaults but for how the frame and its text fit each other and Dynamic
+/// Text's gaps.
 pub(super) fn point_to_area(t: &mut TextObject) {
+    // Options point type kept from a frame it had before (columns, inset, alignment, first
+    // baseline) do not carry over to the new frame, where they would move the lines or leave some
+    // out. Auto Size and Shrink Text to Fit move no line that fits, and stay.
+    let vectorcraft_doc::AreaOptions { fit, word_gap, line_gap, .. } = t.area;
+    t.area = vectorcraft_doc::AreaOptions { fit, word_gap, line_gap, ..Default::default() };
     let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
     // The frame is worked out in line space, where the lines are; vertical type turns it
     // into text space with the lines.
@@ -804,11 +812,24 @@ pub(super) fn point_to_area(t: &mut TextObject) {
     let trailing = lay.lines.iter().map(|l| l.trailing).filter(|t| t.is_finite()).fold(0.0, f64::max);
     let size = t.first_style().size;
     // A little slack on the right so the text doesn't rewrap.
-    let top = lay.lines.first().map(|l| l.baseline - l.ascent).unwrap_or(b.y0).min(b.y0);
     let slack = size * 0.5 + trailing;
     let (sl, sr) = slack_sides(t.para_at(0).justify, lay.lines.first().is_some_and(|l| l.rtl), slack);
-    let frame = lay.line_xf.transform_rect_bbox(Rect::new(b.x0 - sl, top, b.x1 + sr, b.y1.max(top + 1.0)));
-    t.kind = TextKind::Area { frame: shapes::rectangle(frame) };
+    let framed = |top: f64| {
+        let frame = lay.line_xf.transform_rect_bbox(Rect::new(b.x0 - sl, top, b.x1 + sr, b.y1.max(top + 1.0)));
+        TextKind::Area { frame: shapes::rectangle(frame) }
+    };
+    let first = lay.lines.first();
+    let top = first.map_or(b.y0, |l| l.baseline - l.first_baseline);
+    t.kind = framed(top);
+    // Area type moves its first line on to make room for its ruby, which point type does not: the
+    // frame's top moves back by as much.
+    if let Some(first) = first.filter(|_| !t.ruby.is_empty()) {
+        let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &TextObject { wrap: vec![], ..t.clone() });
+        let moved = laid.lines.first().map(|l| (lay.line_xf.inverse() * laid.line_xf * craft_geom::Point::new(l.x0, l.baseline)).y - first.baseline);
+        if let Some(moved) = moved.filter(|m| m.is_finite()) {
+            t.kind = framed(top - moved);
+        }
+    }
     refresh_bounds(t);
 }
 
@@ -855,7 +876,15 @@ fn point_to_block(t: &TextObject, wrap: &[vectorcraft_doc::WrapShape]) -> Option
     // A horizontal right-to-left list paragraph has its indents mirrored, as the layout sets them.
     let mirror = line.rtl && !t.vertical && para.list.is_some();
     let (left, right) = if mirror { (para.right_indent, start_indent) } else { (start_indent, para.right_indent) };
-    let (lo, hi) = (line.x0 - left, line.x1 - line.trailing + right);
+    // Spaces typed at the line's end, with no tab among them, count in its alignment (a negative
+    // `trailing`). They are left out, as `needed_room` leaves them out of the room: the frame is
+    // placed by the line as it is drawn. Any other line is placed as it is aligned, by its signed
+    // `trailing` (negative tracking after its last character).
+    let plain = t.plain_text();
+    let ending = plain.get(line.start..line.end).unwrap_or_default().trim_end_matches(['\n', '\u{2028}']);
+    let blanks = &ending[ending.trim_end_matches(|c: char| matches!(c, ' ' | '\t' | '\u{3000}' | '\u{2002}'..='\u{200B}')).len()..];
+    let typed = !blanks.is_empty() && !blanks.contains('\t') && line.trailing < 0.0;
+    let (lo, hi) = (line.x0 - left, line.x1 - if typed { 0.0 } else { line.trailing } + right);
     let top = lay.lines.iter().map(|l| l.baseline - l.ascent).fold(first.baseline - first.ascent, f64::min);
     let bottom = lay.lines.iter().map(|l| l.baseline + l.descent).fold(top, f64::max);
     if ![lo, hi, top, bottom, room].iter().all(|v| v.is_finite()) {
@@ -865,17 +894,22 @@ fn point_to_block(t: &TextObject, wrap: &[vectorcraft_doc::WrapShape]) -> Option
     // than the line with its indents, and the same split of the difference keeps the line's
     // aligned point (its start, center or end) where it was when Block makes the line fill it.
     let (sl, _) = slack_sides(para.justify, line.rtl, room - (hi - lo));
-    let frame = |depth: f64| lay.line_xf.transform_rect_bbox(Rect::new(lo - sl, top, lo - sl + room, top + depth.max(1.0)));
-    let start = frame(bottom - top);
-    let mut out = t.clone();
-    out.kind = TextKind::Area { frame: shapes::rectangle(start) };
-    out.dynamic_text = true;
-    refresh_bounds(&mut out);
+    let placed = |sl: f64, depth: f64| lay.line_xf.transform_rect_bbox(Rect::new(lo - sl, top, lo - sl + room, top + depth.max(1.0)));
+    let block = |frame: Rect| {
+        let mut out = t.clone();
+        out.kind = TextKind::Area { frame: shapes::rectangle(frame) };
+        out.dynamic_text = true;
+        refresh_bounds(&mut out);
+        out
+    };
+    // Area type counts those spaces as far as the frame has room, with Block's word gap, which
+    // moves a centred or right-aligned line back by its share of them: the frame moves on by as
+    // much. The share counted is read from the line as Block sets it in a frame deep enough for
+    // every line.
     // The lines fitted in one cell from the frame's top deep enough for all of them (every line at
     // the largest size Block sets), around any wrap shapes, give the depth the frame takes.
-    let mut probe = out.clone();
     let points = t.style_scale().map_or(1.0, |s| s.points).max(1e-12);
-    let deep = (bottom - top) + (lay.lines.len() as f64 + 1.0) * 3.0 * (1296.0 + out.area.line_gap.abs()) / points;
+    let deep = (bottom - top) + (lay.lines.len() as f64 + 1.0) * 3.0 * (1296.0 + t.area.line_gap.abs()) / points;
     // Wrap shapes push lines on past them (an inverted one holds them inside it), so the cell also
     // reaches as far again as the farthest one reaches past the frame's top.
     let inv = lay.line_xf.inverse();
@@ -885,6 +919,18 @@ fn point_to_block(t: &TextObject, wrap: &[vectorcraft_doc::WrapShape]) -> Option
             .filter_map(|w| w.path.bounds().map(|r| inv.transform_rect_bbox(r)).map(|r| (r.y1 - top).max(0.0) + 2.0 * w.wrap.offset.abs()))
             .filter(|d| d.is_finite())
             .fold(0.0, f64::max);
+    let counted = if typed {
+        let laid = vectorcraft_text::layout(db, &block(placed(sl, deep)));
+        laid.lines.iter().find(|l| l.start == widest).map_or(0.0, |l| (-l.trailing).max(0.0))
+    } else {
+        0.0
+    };
+    let (back, _) = slack_sides(para.justify, line.rtl, if counted.is_finite() { counted } else { 0.0 });
+    let sl = sl - back;
+    let frame = |depth: f64| placed(sl, depth);
+    let start = frame(bottom - top);
+    let mut out = block(start);
+    let mut probe = out.clone();
     probe.kind = TextKind::Area { frame: shapes::rectangle(frame(deep)) };
     if !wrap.is_empty() {
         refresh_bounds(&mut probe);
@@ -989,6 +1035,60 @@ fn to_point(s: &mut Session, p: &Value) -> Result<Value> {
             // converting back to area type does not turn it on again.
             t.dynamic_text = false;
             t.kind = TextKind::Point;
+            // Area type counts the spaces typed at a line's end only as far as its frame has room,
+            // point type counts all of them. Each line moves back by its paragraph's alignment share
+            // of what the frame left out: the type moves when every line moves alike, otherwise
+            // each such paragraph's right indent takes it, so a line with no typed spaces stays
+            // where it was. After the conversion every line starts a paragraph or follows a forced
+            // line break, so the lines of both layouts match one for one. A paragraph whose lines
+            // differ (a forced line break after clipped spaces) keeps its indent, so its line with
+            // clipped spaces still moves by its share of them.
+            let share = |j: Justify| match j {
+                Justify::Center | Justify::JustifyCenter => 0.5,
+                Justify::Right | Justify::JustifyRight => 1.0,
+                _ => 0.0,
+            };
+            let converted = t.plain_text();
+            let point_lines = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).lines;
+            // The paragraph of each line, counted on from the line before (the lines run in order).
+            let (mut para, mut counted_to) = (0, 0);
+            let moves: Vec<(usize, f64, f64)> = lay
+                .lines
+                .iter()
+                .zip(&point_lines)
+                .map(|(area, point)| {
+                    if let Some(between) = converted.get(counted_to..point.start) {
+                        para += between.matches('\n').count();
+                        counted_to = point.start;
+                    }
+                    let left_out = if area.trailing < 0.0 || point.trailing < 0.0 { area.trailing - point.trailing } else { 0.0 };
+                    let left_out = if left_out.is_finite() { left_out } else { 0.0 };
+                    (para, left_out, share(t.para_at(para).justify) * left_out)
+                })
+                .collect();
+            let first = moves.first().map_or(0.0, |m| m.2);
+            let alike = moves.iter().all(|m| (m.2 - first).abs() < 1e-9);
+            let ox = if alike { ox + first } else { ox };
+            if !alike {
+                let mut styles = t.paragraph_styles();
+                // A paragraph's lines are next to each other: each run of them, with its first
+                // line's difference and whether the others agree with it.
+                let mut runs: Vec<(usize, f64, f64, bool)> = Vec::new();
+                for &(para, left_out, moved) in &moves {
+                    match runs.last_mut() {
+                        Some(run) if run.0 == para => run.3 &= (left_out - run.1).abs() < 1e-9,
+                        _ => runs.push((para, left_out, moved, true)),
+                    }
+                }
+                for (para, left_out, moved, agree) in runs {
+                    // A paragraph whose lines (forced line breaks) differ keeps its indent: one
+                    // indent can't hold them all, and the lines without clipped spaces stay put.
+                    if let Some(style) = styles.get_mut(para).filter(|_| moved != 0.0 && agree) {
+                        style.right_indent -= left_out;
+                    }
+                }
+                t.set_paragraph_styles(styles);
+            }
             // The origin is in the area type's line space; point type's line space puts its own
             // origin there (vertical point type turns its lines about a different point).
             let point_xf = if lay.vertical { vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).line_xf } else { Affine::IDENTITY };

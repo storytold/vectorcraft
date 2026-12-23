@@ -24,7 +24,8 @@ use craft::ui::layout_components::Row;
 use craft::ui::pickers::{Anchor9, ReferencePointLook, Select};
 use craft::ui::rails::{LastUsed, RailDensity, RailFooter, RailTool, SlotId, ToolRail, ToolSlot};
 use craft::ui::runtime::commands::{self, CommandRef};
-use craft::ui::runtime::env::{Env, with_env};
+use craft::ui::runtime::env::{Env, with_env, with_values};
+use craft::ui::style::StyleCx;
 use craft::ui::text::NumberField;
 use craft_geom::Point;
 use egui::{Pos2, Ui, Vec2};
@@ -238,20 +239,37 @@ pub(crate) fn tip(ctx: &egui::Context, t: &ToolInfo) -> String {
 /// Slots of the current layout, as Edit Toolbar left it: (category label for the first slot of a
 /// category, tool ids).
 pub(crate) fn slots(app: &VectorcraftApp) -> Vec<(Option<&'static str>, Vec<&'static str>)> {
-    if let Some(edited) = crate::edit_toolbar::edited_slots(app) {
-        edited
-    } else if app.ui.toolbar_advanced {
+    crate::edit_toolbar::edited_slots(app).unwrap_or_else(|| shipped_slots(app.ui.toolbar_advanced))
+}
+
+/// The slots of the Basic toolbar, or of the Advanced one, nobody edited: the tools of the installed
+/// plug-ins end the slot of the tool whose group they join, and a toolbar without that tool has them
+/// in its All Tools drawer only.
+pub(crate) fn shipped_slots(advanced: bool) -> Vec<(Option<&'static str>, Vec<&'static str>)> {
+    let mut slots: Vec<(Option<&'static str>, Vec<&'static str>)> = if advanced {
         TOOL_GROUPS.iter().map(|g| (None, g.iter().map(|t| t.id).collect())).collect()
     } else {
         BASIC.iter().flat_map(|(cat, ss)| ss.iter().enumerate().map(move |(i, s)| (if i == 0 { Some(*cat) } else { None }, s.to_vec()))).collect()
+    };
+    for (group, tool) in vectorcraft_tools::plugin_tool::joining() {
+        if let Some((_, slot)) = slots.iter_mut().find(|(_, s)| s.contains(&group)) {
+            slot.push(tool);
+        }
     }
+    slots
 }
 
 /// The slot a group of tools is in the rail's last-used memory: the index of its first tool in the
 /// catalog, which stays put while the user edits the toolbar. The Circle tool's group counts as
 /// coming right after the Ellipse tool, where its tools were before they had a group of their own,
-/// so that saved slots keep their tools. `None` for an id that names no tool.
+/// so that saved slots keep their tools. A slot a plug-in's tool leads has an id made from the tool's
+/// id, past the catalog's, installed or not. `None` for an id that names no tool.
 pub(crate) fn saved_slot_id(first: &str) -> Option<SlotId> {
+    if vectorcraft_tools::plugin_tool::plugin_id(first).is_some() {
+        // FNV-1a, written out because the ids are saved and so must not change with the toolchain.
+        let hash = first.bytes().fold(0x811c_9dc5_u32, |h, b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193));
+        return Some((hash | 1 << 31).min(SlotId::MAX - 1));
+    }
     static IDS: std::sync::OnceLock<std::collections::HashMap<&'static str, SlotId>> = std::sync::OnceLock::new();
     let ids = IDS.get_or_init(|| {
         let circles = vectorcraft_tools::catalog::group_of(vectorcraft_tools::circle::ID).map_or(&[][..], |g| vectorcraft_tools::TOOL_GROUPS[g]);
@@ -333,7 +351,9 @@ fn groups_of(app: &VectorcraftApp, owner: &Owner) -> Vec<Vec<&'static str>> {
     match owner {
         Owner::Tools => slots(app).into_iter().map(|(_, s)| s).collect(),
         Owner::Toolbar(id) => bar_of(&app.ui, *id)
-            .map(|bar| bar.slots.iter().map(|s| s.iter().filter_map(|id| tool_info(id).map(|t| t.id)).collect()).collect())
+            .map(|bar| bar.slots.iter().map(|s| s.iter().filter_map(|id| tool_info(id).map(|t| t.id)).collect::<Vec<_>>()))
+            // A slot that held only the tool of a plug-in that isn't installed now has none to show.
+            .map(|slots| slots.filter(|s| !s.is_empty()).collect())
             .unwrap_or_default(),
         Owner::Strip(parent, _) => groups_of(app, parent),
     }
@@ -355,25 +375,43 @@ pub(crate) fn dock_grid(app: &VectorcraftApp, owner: &Owner) -> DockGrid {
     DockGrid::rail(cells).density(rail_density(app, owner))
 }
 
-/// How tightly the rail of `owner` packs its buttons: the Tools panel's packs them tight under Window › Toolbars ›
-/// Compact.
+/// How tightly the rail of `owner` packs its buttons and how large they are. The Tools panel's packs them tight under
+/// Window › Toolbars › Compact. User Interface › Tool Icon Size enlarges the buttons of every rail, a compact one's too,
+/// which stays the tighter one at each size.
 fn rail_density(app: &VectorcraftApp, owner: &Owner) -> RailDensity {
-    if matches!(owner, Owner::Tools) && app.ui.toolbar_compact { RailDensity::Dense } else { RailDensity::Regular }
+    let density = if matches!(owner, Owner::Tools) && app.ui.toolbar_compact { RailDensity::Dense } else { RailDensity::Regular };
+    density.scaled(match app.session.prefs.tool_icon_size.as_str() {
+        "large" => 125,
+        "extraLarge" => 150,
+        _ => 100,
+    })
 }
 
-/// The side of a tool button's glyph in `ui`'s scope: two points under `size.icon.lg` (18 in the compact set, 20 in the
-/// comfortable set), whole pixels at 1x, 1.5x and 2x.
-fn rail_glyph(ui: &Ui) -> u8 {
-    let lg = Env::of(ui).tokens.tokens().size.icon.lg;
-    (lg - 2.0).round().clamp(1.0, f32::from(u8::MAX)) as u8
+/// The side of a glyph that is `glyph` at the regular size, at `density`'s size on a button `button` on a side: a whole
+/// number of points, with the same whole margin on every side of it.
+fn sized_glyph(glyph: f32, density: RailDensity, button: f32) -> u8 {
+    let side = |points: f32| points.round().clamp(1.0, f32::from(u8::MAX)) as u8;
+    if density.percent() == 100 {
+        return side(glyph);
+    }
+    let scaled = glyph * f32::from(density.percent()) / 100.0;
+    side(button - 2.0 * ((button - scaled) / 2.0).floor())
 }
 
-/// Runs `body`, a rail's tools, with its icon buttons drawing [`rail_glyph`] glyphs. The side goes through a ribbon
-/// place's small icon side (`RibbonLook::small`), the one glyph side an icon button reads per scope, so `size.icon.lg`
-/// stays the side of the icon column's glyphs and the base side of the Fill and Stroke wells, which grow from it in a
-/// rail of two or more columns.
-fn with_rail_glyph<R>(ui: &mut Ui, body: impl FnOnce(&mut Ui) -> R) -> R {
-    let glyph = rail_glyph(ui);
+/// The side of a tool button's glyph in `ui`'s scope on a rail at `density`: two points under `size.icon.lg` (18 in the
+/// compact set, 20 in the comfortable set) at the regular size, whole pixels at 1x, 1.5x and 2x. A larger size takes a
+/// whole number of points ([`sized_glyph`]), whole pixels at 1x and 2x.
+fn rail_glyph(ui: &Ui, density: RailDensity) -> u8 {
+    let env = Env::of(ui);
+    sized_glyph(env.tokens.size.icon.lg - 2.0, density, density.button(&env.tokens))
+}
+
+/// Runs `body`, the tools of a rail at `density`, with its icon buttons drawing [`rail_glyph`] glyphs. The side goes
+/// through a ribbon place's small icon side (`RibbonLook::small`), the one glyph side an icon button reads per scope, so
+/// `size.icon.lg` stays the side of the icon column's glyphs and the base side of the Fill and Stroke wells, which grow
+/// from it in a rail of two or more columns or with enlarged tools.
+fn with_rail_glyph<R>(ui: &mut Ui, density: RailDensity, body: impl FnOnce(&mut Ui) -> R) -> R {
+    let glyph = rail_glyph(ui, density);
     with_env(
         ui,
         |env| {
@@ -391,6 +429,31 @@ fn with_standard_place<R>(ui: &mut Ui, body: impl FnOnce(&mut Ui) -> R) -> R {
         |env| {
             env.values.set(ControlPlace::Standard);
             env.values.set(RibbonLook::default());
+        },
+        body,
+    )
+}
+
+/// Runs `body`, icon buttons among the controls under a rail's tools, with the buttons and their glyphs as much larger
+/// as the rail's tools are ([`rail_density`]). At the regular size they keep the standard look. The buttons show in `ui`
+/// itself at every size: the id of a child `Ui` would depend on whether the memoized controls above it ran or replayed
+/// in the pass, so a replayed rail would not match a fresh run.
+pub(crate) fn with_rail_size<R>(ui: &mut Ui, body: impl FnOnce(&mut Ui) -> R) -> R {
+    let env = Env::of(ui);
+    let density = env.get::<RailDensity>();
+    if density.percent() == 100 {
+        return body(ui);
+    }
+    let regular = StyleCx::of_env(ui.ctx(), &env).control().height;
+    let height = (regular * f32::from(density.percent()) / 100.0).round();
+    // A rail's footer draws its glyphs at the rail's own side, `size.icon.lg`.
+    let glyph = sized_glyph(env.tokens.size.icon.lg, density, height);
+    let row = height.clamp(1.0, f32::from(u8::MAX)) as u8;
+    with_values(
+        ui,
+        |values| {
+            values.set(ControlPlace::Ribbon);
+            values.set(RibbonLook::new(0, glyph).row(row));
         },
         body,
     )
@@ -724,7 +787,7 @@ fn show_rail(app: &mut VectorcraftApp, ui: &mut Ui, owner: Owner, at: GroupAt, m
     };
     let rect = match at {
         GroupAt::Measure(width) => {
-            let height = with_rail_glyph(ui, |ui| rail.measure_rail(ui, width, footer)).y;
+            let height = with_rail_glyph(ui, density, |ui| rail.measure_rail(ui, width, footer)).y;
             // The dock lays a group out at least a tab strip and its least body tall, while a strip's window is as tall
             // as the measured rail: a strip of one row measures that tall too, so its window holds the whole group.
             let sizes = DockSizes::of_scope(ui);
@@ -732,7 +795,7 @@ fn show_rail(app: &mut VectorcraftApp, ui: &mut Ui, owner: Owner, at: GroupAt, m
         }
         GroupAt::Show(rect) => rect,
     };
-    let mut out = with_rail_glyph(ui, |ui| rail.show_rail(ui, footer));
+    let mut out = with_rail_glyph(ui, density, |ui| rail.show_rail(ui, footer));
     if measuring {
         return rect.height();
     }
@@ -916,9 +979,17 @@ pub fn open_options(app: &mut VectorcraftApp, tool: &str) -> Result<serde_json::
         }
         vectorcraft_tools::addons::parametric_shape::ID => crate::panel_docking::reveal_panel(app, crate::addons::pathtools::shape::ID),
         vectorcraft_tools::addons::smart_pen::ID => crate::panel_docking::reveal_panel(app, crate::addons::pen::ID),
+        // A plug-in's tool: the parameters its manifest declares.
+        _ if plugin_options(tool) => crate::dialogs::plugin::open_tool(app, tool),
         _ if vectorcraft_tools::tool_info(tool).is_none() => Err(format!("unknown tool `{tool}`")),
         _ => Err(no_options(tool)),
     }
+}
+
+/// Whether `tool` is an installed plug-in's tool that declares parameters.
+fn plugin_options(tool: &str) -> bool {
+    let id = vectorcraft_tools::plugin_tool::plugin_id(tool);
+    id.and_then(|id| vectorcraft_plugins::tool::named(id).ok()).is_some_and(|p| !p.manifest().params.is_empty())
 }
 
 /// The error [`open_options`] gives for a tool without options.
@@ -939,15 +1010,16 @@ pub(crate) fn double_click_options(app: &mut VectorcraftApp, tool: &str) {
 /// Whether [`open_options`] opens a dialog of `tool`'s own options that needs no selection: the Liquify, freehand,
 /// Symbolism, Line Segment, Arc and grid tools' Tool Options, and those of the Circle, Curvature Circle, Three-Point
 /// Arc, Flare, Eyedropper, Blend, Perspective Grid, Dimension, Select by Path, Live Paint, Shape Builder, Fill Area and
-/// Objects on Path tools and of the add-on tools that have them. The tools whose options are a panel, a view command,
-/// an Object › Transform dialog or a dialog of the selection are left out, as is the Artboard tool, whose Artboard
-/// Options button is in the Properties panel's own Artboards section.
+/// Objects on Path tools, of the add-on tools that have them and of the plug-ins' tools that declare parameters. The
+/// tools whose options are a panel, a view command, an Object › Transform dialog or a dialog of the selection are left
+/// out, as is the Artboard tool, whose Artboard Options button is in the Properties panel's own Artboards section.
 pub fn has_options_dialog(tool: &str) -> bool {
     vectorcraft_tools::settings::LIQUIFY.contains(&tool)
         || vectorcraft_tools::settings::SYMBOLISM.contains(&tool)
         || crate::dialogs::freehand::TOOLS.contains(&tool)
         || crate::dialogs::shapes::OPTION_TOOLS.contains(&tool)
         || crate::addons::pathtools::has_options(tool)
+        || plugin_options(tool)
         || [
             vectorcraft_tools::circle::ID,
             vectorcraft_tools::curvature_circle::ID,
@@ -1191,7 +1263,8 @@ fn quad_bounds(quad: &[Point; 4]) -> craft_geom::Rect {
 
 /// The Fill/Stroke proxy, Color/Gradient/None, the drawing modes and screen mode under the rail's
 /// tools: in two columns the proxy's wells grow to the rail's width and the three drawing modes
-/// show, in one only the current mode, which cycles them. A row the rail is too narrow for goes on in the next line. The All Tools drawer's Show
+/// show, in one only the current mode, which cycles them. With enlarged tools the wells grow to the rail's width in one
+/// column too, and the buttons grow as the tools do. A row the rail is too narrow for goes on in the next line. The All Tools drawer's Show
 /// section hides any of them. The rail draws the rule that parts them from the tools, and they scroll with the tools
 /// in a short rail. With no document open the paint chips and the drawing mode buttons are dimmed, and an error a
 /// click gets goes to the status line.
@@ -1202,7 +1275,8 @@ fn bottom_controls(app: &mut VectorcraftApp, ui: &mut Ui, footer: RailFooter) {
     // none of it, such as the frames of a pointer move over the canvas, do not lay the controls out again. A part the
     // rail scrolled out of view still runs or replays, as the tool buttons do, so its accessibility nodes stay.
     if show.fill_stroke {
-        crate::panels::proxy_replayed(app, ui, "rail-proxy", footer.columns > 1);
+        let enlarged = rail_density(app, &Owner::Tools).percent() > 100;
+        crate::panels::proxy_replayed(app, ui, "rail-proxy", footer.columns > 1 || enlarged);
     }
     // Color (the last solid colour), Gradient (the last gradient) and None, as commands, in small chips.
     if show.coloring {
@@ -1218,7 +1292,7 @@ fn bottom_controls(app: &mut VectorcraftApp, ui: &mut Ui, footer: RailFooter) {
     }
     let mut run = Vec::new();
     let modes = DrawModes::of(app, footer.columns > 1, &mut run);
-    let _ = MemoView::new("rail-draw-modes", modes, show_draw_modes).shown_out_of_view().show(ui);
+    let _ = with_rail_size(ui, |ui| MemoView::new("rail-draw-modes", modes, show_draw_modes).shown_out_of_view().show(ui));
     if let Some((cmd, params)) = run.pop() {
         crate::panels::run_or_report(app, cmd, params);
     }
@@ -1427,7 +1501,7 @@ fn search_and_edit_buttons(app: &VectorcraftApp, ui: &mut Ui, footer: RailFooter
                 .response,
         );
     };
-    Row::new().gap(Gap::Tight).id_salt("tools-footer-actions").show(ui, buttons);
+    with_rail_size(ui, |ui| Row::new().gap(Gap::Tight).id_salt("tools-footer-actions").show(ui, buttons));
     edit
 }
 

@@ -9,7 +9,9 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, BezPath, CubicBez, ParamCurve, PathData, PathEl, Point, Rect, SubPath, Vec2};
 use kurbo::ParamCurveNearest;
-use vectorcraft_doc::{Appearance, AppearanceItem, FillLayer, Node, NodeId, NodeKind, StrokeLayer};
+use vectorcraft_doc::overprint::reshapes_only;
+use vectorcraft_doc::pattern::MaskScope;
+use vectorcraft_doc::{Appearance, AppearanceItem, ArrowAlign, Effect, FillLayer, LineCap, Node, NodeId, NodeKind, StrokeLayer, WidthProfile};
 
 use crate::track::{Rng, Track, normal, tracks, tracks_at};
 use crate::{ArtBrush, ArtScale, CornerSource, Direction, PatternBrush, PatternFit, PenAt, Scatter, Variation, tolerance};
@@ -46,7 +48,21 @@ struct Warp<'a> {
     width_scale: f64,
     breaks: &'a [f64],
     source_origin: Vec2,
+    /// Which opacity masks bend with the art they mask.
+    scope: MaskScope,
+    /// The bounds of the object an opacity mask is on, for the mask's art, whose objects that can't
+    /// bend are kept ([`keeps_kind`]). `None` outside masks.
+    masks: Option<Rect>,
+    /// The bounds that the owners of the art's masks had before their strokes were outlined, when
+    /// they were ([`outline_profile_art`]).
+    owners: Option<&'a MaskOwners>,
+    /// The width factor at a point of the art, for the strokes that follow it along their path
+    /// ([`tapers`]).
+    taper: Option<&'a dyn Fn(Point) -> f64>,
 }
+
+/// The bounds of the object that an opacity mask is on, by where the art of the mask is.
+type MaskOwners = std::collections::HashMap<*const Node, Rect>;
 
 /// Bend every path under `n` through `f`. Each art segment comes out as cubics that follow it
 /// through the bend to within [`fit_tol`] of `doc_tol`, the flattening tolerance in document
@@ -54,15 +70,34 @@ struct Warp<'a> {
 /// chords would take, the path is flattened with `flat_tol` (art space) and subdivided so no chord
 /// is longer than `max_du` along x, as it always was. Both routes also split the art where it
 /// crosses each of `breaks` (art x, in order), so a turn of the map there is not stepped over.
-/// Stroke widths scale by `width_scale`. Text, images and symbol instances can't bend and are
-/// dropped. The art of a linked opacity mask bends with the object it masks.
+/// Stroke widths scale by `width_scale`, and the strokes that taper take a width profile from
+/// `taper` ([`taper_rows`]). Text, images and symbol instances can't bend and are
+/// dropped. The art of a linked opacity mask, and of any mask of a design's copy in a graph
+/// ([`MaskScope`]), bends with the object it masks. An image, type or other object in it that can't
+/// bend moves, turns and scales as the bend does at its center ([`affine_at`]), as without it the
+/// mask would hide the art. A symbol instance does so at the center of the masked object, since its
+/// own bounds need the document. The strokes such an object holds scale by `width_scale` too
+/// ([`scale_held_strokes`]).
 fn warp_node(n: &Node, f: &dyn Fn(Point) -> Point, warp: Warp<'_>) -> Option<Node> {
+    if let Some(masked) = warp.masks
+        && keeps_kind(n)
+    {
+        let a = affine_at(f, placed_box(n).unwrap_or(masked), warp.width_scale)?;
+        let mut out = prepared(n, warp.width_scale, warp.scope, true)?;
+        warp.scope.transform(&mut out, a, false);
+        return Some(out);
+    }
+    let taper = warp.taper.filter(|_| !redraws(&n.appearance.effects));
+    let warp = Warp { scope: warp.scope.at(n), taper, ..warp };
     let mut out = n.clone();
     out.appearance.scale_strokes(warp.width_scale);
     // Non-affine warps leave positioned gradients in source space. Move them into the
     // writer's coordinates. Affine placement already moves its gradients with the geometry.
     if warp.source_origin != Vec2::ZERO {
         out.appearance.transform_gradients(Affine::translate(-warp.source_origin));
+    }
+    if let Some(taper) = taper {
+        taper_rows(n, &mut out.appearance, f, taper, warp);
     }
     match &mut out.kind {
         NodeKind::Path { path, live, .. } => {
@@ -81,18 +116,76 @@ fn warp_node(n: &Node, f: &dyn Fn(Point) -> Point, warp: Warp<'_>) -> Option<Nod
         }
         _ => return None,
     }
-    map_mask(&mut out, |art| warp_node(art, f, warp));
+    map_mask(&mut out, warp.scope, |art, scope| {
+        let source = warp.owners.zip(n.extras().mask.as_deref()).and_then(|(owners, m)| owners.get(&Arc::as_ptr(&m.art)).copied());
+        let masks = Some(source.or_else(|| n.geometric_bounds()).unwrap_or_default());
+        warp_node(art, f, Warp { scope, masks, ..warp })
+    });
     Some(out)
 }
 
-/// Replace the art of `n`'s linked opacity mask, if it has one, with what `map` makes of it. Where
-/// `map` draws nothing, the mask's art becomes an empty group.
-fn map_mask(n: &mut Node, map: impl FnOnce(&Node) -> Option<Node>) {
+/// Is `n`, in the art of an opacity mask, an object that can't bend and is moved as one: anything
+/// but a path, compound path, group, layer or guide?
+fn keeps_kind(n: &Node) -> bool {
+    !matches!(
+        n.kind,
+        NodeKind::Path { .. } | NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::Compound { .. } | NodeKind::RulerGuide { .. }
+    )
+}
+
+/// The bounds of `n`. `None` for a symbol instance, whose bounds need the document: in the art of an
+/// opacity mask it goes with the masked object.
+fn placed_box(n: &Node) -> Option<Rect> {
+    if matches!(n.kind, NodeKind::SymbolInstance { .. }) { None } else { n.geometric_bounds() }
+}
+
+/// Scale by `k` the strokes of `n`, an object that is moved as one ([`keeps_kind`]), and of
+/// everything it holds: the art of an envelope, blend, Repeat or Intertwine object, the path of type
+/// on a path, the art a symbol instance draws, and the art of the opacity masks that move with
+/// `n`. Nothing is bent or left out. The transform that places `n` leaves these strokes alone.
+/// `outer` is the scope around `n`.
+fn scale_held_strokes(n: &mut Node, k: f64, outer: MaskScope) {
+    let scope = outer.at(n);
+    n.appearance.scale_strokes(k);
+    n.scale_art_strokes(k);
+    if let NodeKind::Text(t) = &mut n.kind
+        && let Some(path) = t.type_path_paint.as_deref_mut()
+    {
+        path.scale_strokes(k);
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        scale_held_strokes(Arc::make_mut(c), k, scope);
+    }
+    if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut()).filter(|m| scope.moves(m)) {
+        scale_held_strokes(Arc::make_mut(&mut m.art), k, scope.mask_art());
+    }
+}
+
+/// The affine map that moves, turns and scales box `b` as `f` does at its center, from points a
+/// sixteenth of the box to each side of it. Where `f` flattens the box there, as on the inside of a
+/// tight bend, the map moves the box and scales it by `scale`. `None` when `f` can't place the center.
+fn affine_at(f: &dyn Fn(Point) -> Point, b: Rect, scale: f64) -> Option<Affine> {
+    let c = b.center();
+    let (dx, dy) = (Vec2::new(b.width() / 16.0, 0.0), Vec2::new(0.0, b.height() / 16.0));
+    let u = (f(c + dx) - f(c - dx)) / (2.0 * dx.x);
+    let v = (f(c + dy) - f(c - dy)) / (2.0 * dy.y);
+    let mut turn = Affine::new([u.x, u.y, v.x, v.y, 0.0, 0.0]);
+    if !turn.is_finite() || turn.determinant().abs() <= 1e-3 * scale * scale {
+        turn = Affine::scale(scale);
+    }
+    let a = Affine::translate(f(c).to_vec2()) * turn * Affine::translate(-c.to_vec2());
+    a.is_finite().then_some(a)
+}
+
+/// Replace the art of `n`'s opacity mask, if it has one that follows `n` in `scope`, with what
+/// `map` makes of it in the scope of that art. Where `map` draws nothing, the mask's art becomes an
+/// empty group.
+fn map_mask(n: &mut Node, scope: MaskScope, map: impl FnOnce(&Node, MaskScope) -> Option<Node>) {
     if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut())
-        && m.linked
+        && scope.moves(m)
     {
         let id = m.art.id;
-        m.art = Arc::new(map(&m.art).unwrap_or_else(|| Node::group(id, vec![])));
+        m.art = Arc::new(map(&m.art, scope.mask_art()).unwrap_or_else(|| Node::group(id, vec![])));
     }
 }
 
@@ -484,19 +577,26 @@ fn affine_fit(f: &dyn Fn(Point) -> Point, b: Rect, tol: f64) -> Option<Affine> {
 /// curves survive.
 ///
 /// Everything else matches [`warp_node`] deliberately, so curves are the only difference between
-/// the two routes: the same node kinds are kept and the rest dropped, `live` is cleared on every
+/// the two routes: the same node kinds are kept (images, type and the like only in the art of
+/// opacity masks, where they take the transform) and the rest dropped, `live` is cleared on every
 /// path, an empty path or a group left with no children is dropped, and strokes are scaled by
-/// `width_scale` at every level rather than by the transform's own factor, the art of linked
-/// opacity masks included.
+/// `width_scale` at every level rather than by the transform's own factor, the art of the opacity
+/// masks that move with the art included.
 fn affine_node(n: &Node, a: Affine, width_scale: f64) -> Option<Node> {
-    let mut out = prepared(n, width_scale)?;
+    let mut out = prepared(n, width_scale, MaskScope::default(), false)?;
     out.transform(a, false);
     Some(out)
 }
 
 /// The part of [`affine_node`] that mirrors [`warp_node`]'s walk, before the single transform.
-fn prepared(n: &Node, width_scale: f64) -> Option<Node> {
+/// `outer` is the scope around `n`, and `in_mask` tells that `n` is in the art of a mask.
+fn prepared(n: &Node, width_scale: f64, outer: MaskScope, in_mask: bool) -> Option<Node> {
     let mut out = n.clone();
+    if in_mask && keeps_kind(n) {
+        scale_held_strokes(&mut out, width_scale, outer);
+        return Some(out);
+    }
+    let scope = outer.at(n);
     out.appearance.scale_strokes(width_scale);
     match &mut out.kind {
         NodeKind::Path { path, live, .. } => {
@@ -506,7 +606,7 @@ fn prepared(n: &Node, width_scale: f64) -> Option<Node> {
             }
         }
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } | NodeKind::Compound { children, .. } => {
-            let kids: Vec<Arc<Node>> = children.iter().filter_map(|c| prepared(c, width_scale)).map(Arc::new).collect();
+            let kids: Vec<Arc<Node>> = children.iter().filter_map(|c| prepared(c, width_scale, scope, in_mask)).map(Arc::new).collect();
             if kids.is_empty() {
                 return None;
             }
@@ -514,7 +614,7 @@ fn prepared(n: &Node, width_scale: f64) -> Option<Node> {
         }
         _ => return None,
     }
-    map_mask(&mut out, |art| prepared(art, width_scale));
+    map_mask(&mut out, scope, |art, scope| prepared(art, width_scale, scope, true));
     Some(out)
 }
 
@@ -549,6 +649,10 @@ fn bend(t: &Track, art: &Node, b: Rect, along: AlongMap, cross: f64) -> Option<N
             width_scale: cross.abs(),
             breaks: &[],
             source_origin: t.source_origin,
+            scope: MaskScope::default(),
+            masks: None,
+            owners: None,
+            taper: None,
         },
     )
 }
@@ -576,20 +680,20 @@ impl WidthVariation<'_> {
     }
 }
 
-/// Sample authored knots explicitly, including both limits of steps and the closed profile seam.
-fn profile_marks(stroke: &StrokeLayer, t: &Track, profile: &vectorcraft_doc::WidthProfile) -> Vec<f64> {
-    let l = t.len();
+/// Sample authored knots explicitly, including both limits of steps and the closed profile seam, on
+/// a subpath `l` long.
+fn profile_marks(stroke: &StrokeLayer, (l, closed): (f64, bool), profile: &WidthProfile) -> Vec<f64> {
     let mut marks = Vec::new();
     let mut add = |p: f64| {
         let s = p * l;
         marks.push(s);
-        if t.closed {
+        if closed {
             marks.extend([s - l, s + l]);
         }
     };
     let mut points = profile.points.iter().peekable();
     while let Some(&(p, _, _)) = points.next() {
-        let at = stroke.path_t(p, t.closed);
+        let at = stroke.path_t(p, closed);
         if points.peek().is_some_and(|next| (next.0 - p).abs() <= 1e-7) {
             add(at - 1e-6);
             add(at + 1e-6);
@@ -597,7 +701,7 @@ fn profile_marks(stroke: &StrokeLayer, t: &Track, profile: &vectorcraft_doc::Wid
             add(at);
         }
     }
-    if t.closed {
+    if closed {
         let seam = stroke.profile_start_norm();
         add(seam - 1e-6);
         add(seam + 1e-6);
@@ -607,19 +711,222 @@ fn profile_marks(stroke: &StrokeLayer, t: &Track, profile: &vectorcraft_doc::Wid
     marks
 }
 
-fn active_profile(stroke: &StrokeLayer) -> Option<&vectorcraft_doc::WidthProfile> {
+fn active_profile(stroke: &StrokeLayer) -> Option<&WidthProfile> {
     stroke.profile.as_ref().filter(|_| stroke.brush_uses_width_profile)
 }
 
-fn profile_sides(stroke: &StrokeLayer, t: &Track, profile: &vectorcraft_doc::WidthProfile, s: f64) -> (f64, f64) {
-    let fraction = s / t.len();
-    let at = if t.closed { fraction.rem_euclid(1.0) } else { fraction.clamp(0.0, 1.0) };
-    if t.closed && (at - stroke.profile_start_norm()).abs() <= 1e-12 {
+/// The width factors of `profile` at the share `fraction` of a subpath's length.
+fn profile_sides(stroke: &StrokeLayer, closed: bool, profile: &WidthProfile, fraction: f64) -> (f64, f64) {
+    let at = if closed { fraction.rem_euclid(1.0) } else { fraction.clamp(0.0, 1.0) };
+    if closed && (at - stroke.profile_start_norm()).abs() <= 1e-12 {
         let (before, after) = profile.seam_limits();
         if fraction > 0.0 && at <= 1e-12 { before } else { after }
     } else {
-        profile.at(stroke.profile_t(at, t.closed))
+        profile.at(stroke.profile_t(at, closed))
     }
+}
+
+/// How far the profile of a stroke that tapers may be from the width it follows, as a share of its
+/// widest.
+const TAPER_TOL: f64 = 0.01;
+/// How far inside its ends a piece of the art reads the width there, as a share of the track's
+/// length. A width that steps right at an end is then the one on the piece's own side.
+const TAPER_INSET: f64 = 1e-6;
+/// Even steps along a stroke with a width profile of its own at which that profile is read.
+const TAPER_STEPS: usize = 32;
+/// Rounds of points added to the profile of a stroke that tapers.
+const TAPER_ROUNDS: u32 = 16;
+
+/// The subpath of `n` that its strokes can follow the brush stroke's width along. A path with several
+/// has none, since each of them reads a stroke's width profile from its own start.
+fn taper_path(n: &Node) -> Option<&SubPath> {
+    match &n.kind {
+        NodeKind::Path { path, .. } => match path.subpaths.as_slice() {
+            [one] => Some(one),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Can `row`, a stroke that is not outlined, taper along [`taper_path`]? One with a brush takes its
+/// size from that brush, and one with an effect that redraws its path would taper round the new one.
+/// Neither does one whose line ends where its arrowheads put it by its width: with
+/// [`ArrowAlign::Tip`], or with a cap that reaches past its end.
+fn tapers(row: &StrokeLayer) -> bool {
+    let plain_ends = (row.start_arrow.is_none() && row.end_arrow.is_none()) || (row.arrow_align == ArrowAlign::Extend && row.cap == LineCap::Butt);
+    row.visible && row.width.is_finite() && row.width > 0.0 && !row.paint.is_none() && row.brush.is_none() && plain_ends && !redraws(&row.effects)
+}
+
+/// Does a visible effect of `effects` replace the path it is on with another, as Offset Path and the
+/// Pathfinder effects do? Distortions and warps move the path's own points. What a plug-in draws is
+/// not known here.
+fn redraws(effects: &[Effect]) -> bool {
+    let has = |id: &str, prefixes: &[&str]| prefixes.iter().any(|p| id.starts_with(p));
+    effects
+        .iter()
+        .filter(|e| e.visible)
+        .any(|e| has(&e.id, &["pathfinder.", "plugin."]) || (reshapes_only(&e.id) && !has(&e.id, &["distort.", "warp."])))
+}
+
+/// Scale by `k` the strokes in `out`, but with `taper` not those that [`tapers`] holds for.
+fn scale_rows(out: &mut Appearance, k: f64, taper: bool) {
+    for item in &mut out.items {
+        if let AppearanceItem::Stroke(st) = item
+            && !(taper && tapers(st))
+        {
+            st.width *= k;
+            if let Some(dash) = &mut st.dash {
+                dash.scale(k);
+            }
+        }
+    }
+}
+
+/// Give the strokes in `out`, the appearance of `n`, that taper a width profile that follows `taper`
+/// where `f` puts their path, times the profile they have. The arrowheads follow the width at their
+/// ends.
+fn taper_rows(n: &Node, out: &mut Appearance, f: &dyn Fn(Point) -> Point, taper: &dyn Fn(Point) -> f64, warp: Warp<'_>) {
+    let Some(path) = taper_path(n) else { return };
+    let mut rows: Vec<&mut StrokeLayer> = out
+        .items
+        .iter_mut()
+        .filter_map(|item| match item {
+            AppearanceItem::Stroke(st) if tapers(st) => Some(st),
+            _ => None,
+        })
+        .collect();
+    if rows.is_empty() {
+        return;
+    }
+    let Some(line) = TaperLine::new(path, f, taper, warp) else { return };
+    for st in &mut rows {
+        line.widen(st, taper);
+    }
+}
+
+/// One subpath of the art as a stroke that tapers reads it: points along it, closed back to the
+/// start, each with its share of the subpath's length where the bend puts it and the width factor
+/// there.
+struct TaperLine {
+    points: Vec<TaperPoint>,
+    closed: bool,
+}
+
+#[derive(Clone, Copy)]
+struct TaperPoint {
+    p: Point,
+    placed: f64,
+    factor: f64,
+}
+
+impl TaperLine {
+    /// `None` where [`warp_path`] would leave the subpath out.
+    fn new(sp: &SubPath, f: &dyn Fn(Point) -> Point, taper: &dyn Fn(Point) -> f64, warp: Warp<'_>) -> Option<Self> {
+        let mut art = densified(sp, warp.flat_tol, warp.max_du, warp.breaks)?;
+        if sp.closed {
+            art.push(*art.first()?);
+        }
+        let mut points: Vec<TaperPoint> = vec![];
+        let mut last: Option<Point> = None;
+        let mut placed = 0.0;
+        for p in art {
+            let (q, factor) = (f(p), taper(p));
+            if !(q.is_finite() && factor.is_finite()) {
+                continue;
+            }
+            placed += last.map_or(0.0, |before| q.distance(before));
+            last = Some(q);
+            points.push(TaperPoint { p, placed, factor: factor.max(0.0) });
+        }
+        if points.len() < 2 {
+            return None;
+        }
+        // A subpath of no length is a dot, drawn at the width where it starts.
+        for point in &mut points {
+            point.placed = if placed > 1e-12 { point.placed / placed } else { 0.0 };
+        }
+        Some(Self { points, closed: sp.closed })
+    }
+
+    /// The point at the share `placed` of the subpath's length where the bend puts it.
+    fn at(&self, placed: f64, taper: &dyn Fn(Point) -> f64) -> Option<TaperPoint> {
+        let i = self.points.partition_point(|q| q.placed < placed);
+        let (a, b) = (self.points.get(i.checked_sub(1)?)?, self.points.get(i)?);
+        let p = a.p.lerp(b.p, (placed - a.placed) / (b.placed - a.placed));
+        let factor = taper(p).max(0.0);
+        factor.is_finite().then_some(TaperPoint { p, placed, factor })
+    }
+
+    /// Make `st` as wide as `taper` along this subpath. A width profile that `st` has is read along
+    /// the bent path, as it is on a stroke that does not taper.
+    fn widen(&self, st: &mut StrokeLayer, taper: &dyn Fn(Point) -> f64) {
+        let (Some(first), Some(last)) = (self.points.first(), self.points.last()) else { return };
+        let widest = self.points.iter().map(|q| q.factor).fold(0.0, f64::max);
+        let mut points = self.points.clone();
+        if let Some(own) = &st.profile {
+            let even = (1..TAPER_STEPS).map(|i| i as f64 / TAPER_STEPS as f64);
+            let marks = profile_marks(st, (1.0, self.closed), own).into_iter().chain(even).filter(|u| *u > 0.0 && *u < 1.0);
+            points.extend(marks.filter_map(|u| self.at(u, taper)));
+            points.sort_by(|a, b| a.placed.total_cmp(&b.placed));
+        }
+        // Each point with the factors of the stroke's own profile there.
+        let points: Vec<(TaperPoint, (f64, f64))> =
+            points.into_iter().map(|q| (q, st.profile.as_ref().map_or((1.0, 1.0), |own| profile_sides(st, self.closed, own, q.placed)))).collect();
+        // The dashes scale by the mean width over the area painted, so stretches that paint little or
+        // nothing hardly count. Between two points the taper and the own width run straight.
+        let (mut area, mut square) = (0.0, 0.0);
+        for w in points.windows(2) {
+            let [(q0, own0), (q1, own1)] = w else { continue };
+            let (run, a, b) = (q1.placed - q0.placed, q0.factor, q1.factor);
+            let (u, v) = ((own0.0 + own0.1).max(0.0) / 2.0, (own1.0 + own1.1).max(0.0) / 2.0);
+            area += run * (a * (2.0 * u + v) + b * (u + 2.0 * v)) / 6.0;
+            square += run * (u * (3.0 * a * a + 2.0 * a * b + b * b) + v * (a * a + 2.0 * a * b + 3.0 * b * b)) / 12.0;
+        }
+        if let Some(dash) = &mut st.dash {
+            dash.scale(if area > 0.0 { square / area } else { widest });
+        }
+        // The profile is a share of the widest width, as what paints the stroke takes its box from
+        // the stroke's own width.
+        st.width *= widest;
+        if self.points.iter().all(|q| (q.factor - first.factor).abs() <= 1e-9 * widest) {
+            return;
+        }
+        let samples: Vec<(f64, f64, f64)> =
+            points.iter().map(|(q, (left, right))| (q.placed, left * q.factor / widest, right * q.factor / widest)).collect();
+        st.profile = Some(profile_through(&samples));
+        st.profile_start = 0.0;
+        st.arrow_scale = (st.arrow_scale.0 * first.factor / widest, st.arrow_scale.1 * last.factor / widest);
+    }
+}
+
+/// A width profile through `samples` (position, left, right, in order), with as few of them as keep
+/// its curve within [`TAPER_TOL`] of the others, at most [`MAX_WIDTH_BREAKS`].
+fn profile_through(samples: &[(f64, f64, f64)]) -> WidthProfile {
+    let tol = TAPER_TOL * samples.iter().map(|&(_, left, right)| left.max(right)).fold(0.0, f64::max);
+    let mut keep = vec![0, samples.len().saturating_sub(1)];
+    keep.dedup();
+    let through = |keep: &[usize]| WidthProfile { points: keep.iter().filter_map(|&i| samples.get(i)).copied().collect() };
+    for _ in 0..TAPER_ROUNDS {
+        let profile = through(&keep);
+        let off = |i: usize| {
+            samples.get(i).map_or(0.0, |&(t, left, right)| {
+                let (l, r) = profile.at(t);
+                (left - l).abs().max((right - r).abs())
+            })
+        };
+        // The sample farthest from the curve in each span between the kept ones.
+        let farthest = |w: &[usize]| (w[0] + 1..w[1]).map(|i| (off(i), i)).max_by(|a, b| a.0.total_cmp(&b.0));
+        let mut add: Vec<(f64, usize)> = keep.windows(2).filter_map(farthest).filter(|&(d, _)| d > tol).collect();
+        add.sort_by(|a, b| b.0.total_cmp(&a.0));
+        add.truncate(MAX_WIDTH_BREAKS.saturating_sub(keep.len()));
+        if add.is_empty() {
+            break;
+        }
+        keep.extend(add.into_iter().map(|(_, i)| i));
+        keep.sort_unstable();
+    }
+    through(&keep)
 }
 
 /// The cross-track extent used by explicit profiles. Flat artwork takes its span from
@@ -658,29 +965,54 @@ fn needs_stroke_line(row: &StrokeLayer) -> bool {
 }
 
 /// Prepare supported source stroke rows before warping. Keep the source node's compositing
-/// properties on the wrapper; the children paint in the original appearance order.
-fn outline_profile_art(node: &Node, fallback: &dyn Fn(&Node) -> f64, cache: &ProfileOutlines) -> Node {
+/// properties on the wrapper; the children paint in the original appearance order. Other strokes,
+/// those of clipping paths among them, which keep their shape, taper as [`taper_rows`] has it, and
+/// those that can't scale by `fallback` at the box of their object. The bounds of `node` and of what
+/// it holds, where they have masks that move, are added to `owners`: the outlines change them.
+/// `outer` and `masked` are the scope and the masked object's bounds, as in [`widen_strokes`].
+fn outline_profile_art(
+    node: &Node,
+    fallback: &dyn Fn(Rect) -> f64,
+    cache: &ProfileOutlines,
+    owners: &mut MaskOwners,
+    outer: MaskScope,
+    masked: Option<Rect>,
+) -> Node {
+    let widened = || widen_strokes(node, fallback, outer, masked, true);
     // Splitting an appearance into child paths can change object effects and knockout coverage.
     if !node.appearance.effects.is_empty() || node.knockout != vectorcraft_doc::Knockout::Neutral || node.knockout_shape {
-        return widen_strokes(node, fallback);
+        return widened();
     }
+    let scope = outer.at(node);
+    let factor = || placed_box(node).or(masked).map_or(1.0, fallback);
     let mut out = node.clone();
-    let outline_mask = |out: &mut Node| map_mask(out, |art| Some(outline_profile_art(art, fallback, cache)));
+    let outline_mask = |out: &mut Node, owners: &mut MaskOwners| {
+        if !out.extras().mask.as_deref().is_some_and(|m| scope.moves(m)) {
+            return;
+        }
+        let bounds = node.geometric_bounds().unwrap_or_default();
+        map_mask(out, scope, |art, scope| Some(outline_profile_art(art, fallback, cache, owners, scope, Some(bounds))));
+        if let Some(m) = out.extras().mask.as_deref().filter(|m| scope.moves(m)) {
+            owners.insert(Arc::as_ptr(&m.art), bounds);
+        }
+    };
     if let NodeKind::Group { children, clip } | NodeKind::Layer { children, clip, .. } = &mut out.kind {
         let clipped = *clip;
         for child in children.iter_mut() {
-            if !clipped || !child.is_clipping_path() {
-                *child = Arc::new(outline_profile_art(child, fallback, cache));
-            }
+            *child = Arc::new(if clipped && child.is_clipping_path() {
+                widen_strokes(child, fallback, scope, masked, true)
+            } else {
+                outline_profile_art(child, fallback, cache, owners, scope, masked)
+            });
         }
-        out.appearance.scale_strokes(fallback(node));
-        outline_mask(&mut out);
+        out.appearance.scale_strokes(factor());
+        outline_mask(&mut out, owners);
         return out;
     }
 
     let rule = match &node.kind {
         NodeKind::Path { rule, clipping: false, .. } | NodeKind::Compound { rule, .. } => *rule,
-        _ => return widen_strokes(node, fallback),
+        _ => return widened(),
     };
     let can_outline = |row: &StrokeLayer| {
         row.visible
@@ -697,9 +1029,9 @@ fn outline_profile_art(node: &Node, fallback: &dyn Fn(&Node) -> f64, cache: &Pro
         || node.appearance.painted_strokes().any(|st| !can_outline(st))
         || node.appearance.items.iter().any(|item| !item.effects().is_empty())
     {
-        return widen_strokes(node, fallback);
+        return widened();
     }
-    let Some(path) = node.stroke_path().map(|p| PathData::from_bezpath(&p)) else { return widen_strokes(node, fallback) };
+    let Some(path) = node.stroke_path().map(|p| PathData::from_bezpath(&p)) else { return widened() };
     let mut children = Vec::new();
     for (index, item) in out.appearance.items.iter().enumerate() {
         let outlined = if let AppearanceItem::Stroke(st) = item
@@ -731,12 +1063,13 @@ fn outline_profile_art(node: &Node, fallback: &dyn Fn(&Node) -> f64, cache: &Pro
             };
             Node::path(NodeId(0), region, Appearance { items: vec![AppearanceItem::Fill(fill)], ..Appearance::default() })
         } else {
-            let mut appearance = Appearance { items: vec![item.clone()], ..Appearance::default() };
-            appearance.scale_strokes(fallback(node));
+            let appearance = Appearance { items: vec![item.clone()], ..Appearance::default() };
             let mut n = Node::path(NodeId(0), path.clone(), appearance);
             if let NodeKind::Path { rule: r, .. } = &mut n.kind {
                 *r = rule;
             }
+            let taper = taper_path(&n).is_some();
+            scale_rows(&mut n.appearance, factor(), taper);
             n
         };
         children.push(Arc::new(child));
@@ -744,7 +1077,7 @@ fn outline_profile_art(node: &Node, fallback: &dyn Fn(&Node) -> f64, cache: &Pro
     out.appearance.items.clear();
     out.appearance.contents_index = None;
     out.kind = NodeKind::Group { children, clip: false };
-    outline_mask(&mut out);
+    outline_mask(&mut out, owners);
     out
 }
 
@@ -776,8 +1109,24 @@ fn bend_widened(t: &Track, art: &Node, b: Rect, along: AlongMap, cross: f64, wid
     {
         return affine_node(art, transform, cross.abs() * width.mean(span.0));
     }
-    let factor = |n: &Node| n.geometric_bounds().map_or(1.0, |r| width.mean(along.at(r.center().x - x0)));
-    let art = if let Some(cache) = width.outlines { outline_profile_art(art, &factor, cache) } else { widen_strokes(art, &factor) };
+    let factor = |r: Rect| width.mean(along.at(r.center().x - x0));
+    let scope = MaskScope::default();
+    let mut owners = MaskOwners::default();
+    let art = match width.outlines {
+        Some(cache) => outline_profile_art(art, &factor, cache, &mut owners, scope, None),
+        None => widen_strokes(art, &factor, scope, None, false),
+    };
+    let inset = (TAPER_INSET * t.len()).min((span.1 - span.0) / 2.0);
+    let taper = |p: Point| {
+        let s = along.at(p.x - x0);
+        width.mean(if (s - span.0).abs() < inset {
+            span.0 + inset
+        } else if (s - span.1).abs() < inset {
+            span.1 - inset
+        } else {
+            s
+        })
+    };
     let scale = along.max_scale().max(cross.abs()).max(1e-6);
     let flat_tol = tolerance(b.height().max(b.width()) * scale) / scale;
     let marks = if width.profile {
@@ -800,6 +1149,10 @@ fn bend_widened(t: &Track, art: &Node, b: Rect, along: AlongMap, cross: f64, wid
             width_scale: cross.abs(),
             breaks: &breaks,
             source_origin: t.source_origin,
+            scope,
+            masks: None,
+            owners: Some(&owners),
+            taper: width.outlines.is_some().then_some(&taper),
         },
     )
 }
@@ -843,15 +1196,28 @@ fn pen_breaks(marks: &[f64], (s0, s1): (f64, f64), widen: &dyn Fn(f64) -> f64, t
     pts.iter().zip(keep).filter(|&(_, k)| k).map(|(p, _)| p.0).collect()
 }
 
-/// `n` with the strokes of it and of everything inside it scaled by `factor` of the object they
-/// belong to.
-fn widen_strokes(n: &Node, factor: &dyn Fn(&Node) -> f64) -> Node {
+/// `n` with the strokes of it and of everything inside it scaled by `factor` at the box of the
+/// object they belong to. An object that can't bend ([`keeps_kind`]) takes one factor for all it
+/// holds, at the box [`warp_node`] moves it by ([`placed_box`]). `outer` is the scope around `n`,
+/// and `masked` the bounds of the object an opacity mask is on, for the mask's art. With `taper`,
+/// the strokes that [`warp_node`] gives a width profile keep their width here ([`tapers`]).
+fn widen_strokes(n: &Node, factor: &dyn Fn(Rect) -> f64, outer: MaskScope, masked: Option<Rect>, taper: bool) -> Node {
+    let k = placed_box(n).or(masked).map_or(1.0, factor);
     let mut out = n.clone();
-    out.appearance.scale_strokes(factor(n));
-    if let NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } | NodeKind::Compound { children, .. } = &mut out.kind {
-        *children = children.iter().map(|c| Arc::new(widen_strokes(c, factor))).collect();
+    if keeps_kind(n) {
+        scale_held_strokes(&mut out, k, outer);
+        return out;
     }
-    map_mask(&mut out, |art| Some(widen_strokes(art, factor)));
+    let scope = outer.at(n);
+    let taper = taper && !redraws(&n.appearance.effects);
+    scale_rows(&mut out.appearance, k, taper && taper_path(n).is_some());
+    if let NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } | NodeKind::Compound { children, .. } = &mut out.kind {
+        *children = children.iter().map(|c| Arc::new(widen_strokes(c, factor, scope, masked, taper))).collect();
+    }
+    map_mask(&mut out, scope, |art, scope| {
+        let masked = Some(n.geometric_bounds().unwrap_or_default());
+        Some(widen_strokes(art, factor, scope, masked, taper))
+    });
     out
 }
 
@@ -904,8 +1270,8 @@ fn art_on_run(t: &Track, (s0, s1): (f64, f64), a: &ArtBrush, (art, b): (&Node, R
 
 /// An art brush's art along `bp`. With a width that follows the pen (its pressure, tilt, bearing
 /// or rotation), the art is as wide as what `stroke` recorded at each point gives (half way
-/// without a recording).
-pub(crate) fn art(a: &ArtBrush, bp: &BezPath, weight: f64, stroke: &StrokeLayer, origin: Vec2) -> Vec<Node> {
+/// without a recording). The copies come off `room` ([`charge`]).
+pub(crate) fn art(a: &ArtBrush, bp: &BezPath, weight: f64, stroke: &StrokeLayer, origin: Vec2, room: &mut usize) -> Vec<Node> {
     let Some((art, b)) = oriented(&a.art, a.direction, a.flip_along, a.flip_across) else { return vec![] };
     let profile = active_profile(stroke);
     let outlines = profile.filter(|p| !p.is_even()).map(|_| ProfileOutlines::default());
@@ -920,7 +1286,7 @@ pub(crate) fn art(a: &ArtBrush, bp: &BezPath, weight: f64, stroke: &StrokeLayer,
         }
         let sides = |s: f64| {
             if let Some(p) = profile {
-                return profile_sides(stroke, &t, p, s);
+                return profile_sides(stroke, t.closed, p, s / l);
             }
             if light == heavy || width <= 0.0 {
                 return (1.0, 1.0);
@@ -932,7 +1298,7 @@ pub(crate) fn art(a: &ArtBrush, bp: &BezPath, weight: f64, stroke: &StrokeLayer,
             (factor, factor)
         };
         let marks = match (profile, a.width_mode) {
-            (Some(p), _) => profile_marks(stroke, &t, p),
+            (Some(p), _) => profile_marks(stroke, (l, t.closed), p),
             (None, Some(m)) if light != heavy && width > 0.0 => pen_marks(stroke, m, l),
             _ => vec![],
         };
@@ -947,7 +1313,11 @@ pub(crate) fn art(a: &ArtBrush, bp: &BezPath, weight: f64, stroke: &StrokeLayer,
         };
         let runs = if a.overlap { art_runs(&t) } else { vec![(0.0, l)] };
         for run in runs {
+            if *room == 0 {
+                return out;
+            }
             if let Some(n) = art_on_run(&t, run, a, (&art, b), cross, &variation) {
+                charge(room, &n, || anchors_of(&n));
                 out.push(n);
             }
         }
@@ -1000,13 +1370,14 @@ pub(crate) fn scatter_can_place(sc: &Scatter, art_width: f64, bp: &BezPath, weig
     tracks(bp, TRACK_TOL).iter().any(|t| step / 2.0 <= t.len() + 1e-9)
 }
 
-pub(crate) fn scatter(sc: &Scatter, bp: &BezPath, weight: f64, stroke: &StrokeLayer, seed: u64) -> Vec<Node> {
+/// A scatter brush's copies along `bp`, taken off `room` ([`charge`]).
+pub(crate) fn scatter(sc: &Scatter, bp: &BezPath, weight: f64, stroke: &StrokeLayer, seed: u64, room: &mut usize) -> Vec<Node> {
     let Some(b) = sc.art.geometric_bounds() else { return vec![] };
     let aw = spacing_width(&sc.art, b);
     let ah = b.height().max(1e-3);
     let mut rng = Rng::new(seed);
     let [size_mode, spacing_mode, scatter_mode, rotation_mode] = sc.modes();
-    let mut out = Budget::default();
+    let mut out = Budget::new(room);
     for t in tracks(bp, TRACK_TOL) {
         if out.full() {
             break;
@@ -1077,30 +1448,44 @@ fn anchors_of(n: &Node) -> usize {
     total
 }
 
-/// Brush output collected under [`MAX_ANCHORS`].
+/// Take the objects of piece `n` and their `anchors` off `room`, what the caller still wants made
+/// (`usize::MAX`: all of it).
+fn charge(room: &mut usize, n: &Node, anchors: impl FnOnce() -> usize) {
+    if *room != usize::MAX {
+        *room = room.saturating_sub(n.count_with_masks().saturating_add(anchors()));
+    }
+}
+
+/// Brush output collected under [`MAX_ANCHORS`] and the caller's `room` ([`charge`]).
 ///
 /// A piece is taken whole or not at all, so the art a brush places is never half-drawn; the
 /// total is therefore the budget plus at most one piece.
-#[derive(Default)]
-struct Budget {
+struct Budget<'a> {
     out: Vec<Node>,
     anchors: usize,
+    room: &'a mut usize,
 }
 
-impl Budget {
+impl<'a> Budget<'a> {
+    fn new(room: &'a mut usize) -> Self {
+        Self { out: vec![], anchors: 0, room }
+    }
+
     /// Take a piece if there is room. `None` (art that could not be placed) costs nothing.
     fn take(&mut self, n: Option<Node>) {
         let Some(n) = n else { return };
         if self.full() {
             return;
         }
-        self.anchors = self.anchors.saturating_add(anchors_of(&n));
+        let anchors = anchors_of(&n);
+        charge(self.room, &n, || anchors);
+        self.anchors = self.anchors.saturating_add(anchors);
         self.out.push(n);
     }
 
     /// Whether the budget is spent, so the caller can stop walking the path.
     fn full(&self) -> bool {
-        self.anchors >= MAX_ANCHORS
+        self.anchors >= MAX_ANCHORS || *self.room == 0
     }
 }
 
@@ -1328,7 +1713,7 @@ fn recount(tiles: &mut Vec<(f64, f64)>, avail: f64, add_space: bool, natural: &d
 /// to fill the run, Add Space keeps the lengths and shares out what is left between the tiles
 /// (around a lone tile), and Approximate keeps both and centers the tiles on the run.
 fn varied_side_tiles(
-    out: &mut Budget,
+    out: &mut Budget<'_>,
     t: &Track,
     pb: &PatternBrush,
     side: &(Node, Rect),
@@ -1434,7 +1819,9 @@ fn auto_corner(
     let diag = move |d: Vec2, y: f64| -y * normal(d).dot(bt) / d.dot(bt);
     // `u` along `d` from the corner and `y` across, moved from the straight line onto the path as
     // `u` goes from `from` to `far` (signed: negative before the corner; `from` is the corner or
-    // a point between it and `far`).
+    // a point between it and `far`), and the width factor there, read on the corner's side of `u`.
+    let inset = TAPER_INSET * t.len();
+    let mean_at = |u: f64| width.map_or(1.0, |w| w.mean(sc + u - u.signum() * inset.min(u.abs())));
     let on_path = move |d: Vec2, u: f64, y: f64, from: f64, far: f64| {
         let span = far - from;
         let w = if span.abs() > 1e-9 { ((u - from) / span).clamp(0.0, 1.0) } else { 0.0 };
@@ -1442,7 +1829,8 @@ fn auto_corner(
         let on_track = cross_at(sc + u, y);
         let across = at_corner + (on_track - at_corner) * w;
         let straight = p + d * u + normal(d) * across;
-        if w > 0.0 { straight.lerp(t.map(sc + u, across), w) } else { straight }
+        let placed = if w > 0.0 { straight.lerp(t.map(sc + u, across), w) } else { straight };
+        (placed, mean + (mean_at(u) - mean) * w)
     };
     // The most the diagonal is ahead of the corner, along either direction, within the band. Each
     // source stretches the side tile along to `len` where the band is too tall for the tile to
@@ -1474,12 +1862,14 @@ fn auto_corner(
     }
     let s = if tw > 1e-9 { len / tw } else { 1.0 };
     let max_du = MAX_SEG / (2.0 * k * s.max(1.0));
-    let outlined = width.and_then(|w| w.outlines).map(|cache| outline_profile_art(art, &|_| mean, cache));
+    let scope = MaskScope::default();
+    let mut owners = MaskOwners::default();
+    let outlined = width.and_then(|w| w.outlines).map(|cache| outline_profile_art(art, &|_| mean, cache, &mut owners, scope, None));
     let corner_art = outlined.as_ref().unwrap_or(art);
     let stroke_scale = if outlined.is_some() { k } else { k * mean };
     // The diagonal moves each transverse slice by a different amount. Track the width breaks
     // at the source centerline and both edges, and let adaptive fitting follow the rest.
-    let warp = |f: &dyn Fn(Point) -> Point, track_span: (f64, f64), split: Option<f64>| {
+    let warp = |f: &dyn Fn(Point) -> (Point, f64), track_span: (f64, f64), split: Option<f64>| {
         let mut breaks = Vec::new();
         if let Some(width) = width.filter(|w| w.profile) {
             let (from, to) = track_span;
@@ -1512,10 +1902,22 @@ fn auto_corner(
             breaks.sort_by(f64::total_cmp);
             breaks.dedup();
         }
+        let taper = |q: Point| f(q).1;
         warp_node(
             corner_art,
-            f,
-            Warp { flat_tol, max_du, doc_tol: flat_tol * k, width_scale: stroke_scale, breaks: &breaks, source_origin: t.source_origin },
+            &|q| f(q).0,
+            Warp {
+                flat_tol,
+                max_du,
+                doc_tol: flat_tol * k,
+                width_scale: stroke_scale,
+                breaks: &breaks,
+                source_origin: t.source_origin,
+                scope,
+                masks: None,
+                owners: Some(&owners),
+                taper: outlined.is_some().then_some(&taper),
+            },
         )
     };
     // Art point → (distance along from the left edge, stretched to `len`, and offset across).
@@ -1563,18 +1965,20 @@ fn auto_corner(
             // Auto-Sliced masks each tile by the part of the outline of the box round its art
             // (strokes included), placed as the tile is, on its own side of the diagonal. A tile
             // squeezed along keeps its stroke width, so the box's margins at its ends grow by as
-            // much as the tile is squeezed.
+            // much as the tile is squeezed. A stroke that tapers is as wide at the far end as the path
+            // is there, so the margin at that end grows with it.
             let vb = art.visual_bounds().unwrap_or(*b);
             let grow = 1.0 / s.min(1.0);
-            let (x0, x1) = (b.x0 - (b.x0 - vb.x0).max(0.0) * grow, b.x1 + (vb.x1 - b.x1).max(0.0) * grow);
-            let corners = [(x0, vb.y0), (x1, vb.y0), (x1, vb.y1), (x0, vb.y1), (x0, vb.y0)].map(|(x, y)| Point::new(x, y));
-            let outline = |f: &dyn Fn(Point) -> Point| -> Vec<Point> {
+            let wider = |u: f64| if mean > 1e-9 { (mean_at(u) / mean).max(1.0) } else { 1.0 };
+            let outline = |f: &dyn Fn(Point) -> (Point, f64), (first, last): (f64, f64)| -> Vec<Point> {
+                let (x0, x1) = (b.x0 - (b.x0 - vb.x0).max(0.0) * grow * first, b.x1 + (vb.x1 - b.x1).max(0.0) * grow * last);
+                let corners = [(x0, vb.y0), (x1, vb.y0), (x1, vb.y1), (x0, vb.y1), (x0, vb.y0)].map(|(x, y)| Point::new(x, y));
                 let steps = (0..MASK_STEPS).map(|j| j as f64 / MASK_STEPS as f64);
-                corners.windows(2).flat_map(|w| steps.clone().map(move |s| w[0].lerp(w[1], s))).map(f).collect()
+                corners.windows(2).flat_map(|w| steps.clone().map(move |s| w[0].lerp(w[1], s))).map(|q| f(q).0).collect()
             };
-            let pieces =
-                first.and_then(|n| masked(n, &outline(&before), p, bt)).into_iter().chain(second.and_then(|n| masked(n, &outline(&after), p, -bt)));
-            (pieces.collect(), far)
+            let first = first.and_then(|n| masked(n, &outline(&before, (wider(-far), 1.0)), p, bt));
+            let second = second.and_then(|n| masked(n, &outline(&after, (1.0, wider(far))), p, -bt));
+            (first.into_iter().chain(second).collect(), far)
         }
     }
 }
@@ -1603,7 +2007,7 @@ fn masked(n: Node, quad: &[Point], p: Point, towards: Vec2) -> Option<Node> {
 
 /// Place a start or end tile whose length is sized at its midpoint, returning how much path it uses.
 fn place_end_tile(
-    out: &mut Budget,
+    out: &mut Budget<'_>,
     art: &(Node, Rect),
     (start, end): (f64, f64),
     is_start: bool,
@@ -1694,8 +2098,8 @@ fn pattern_runs(corners: &[(usize, f64)], length: f64, closed: bool) -> Vec<Patt
 /// A pattern brush's tiles along `bp`. With a scale that follows the pen (its pressure, tilt,
 /// bearing, rotation or wheel), the tiles are as tall as what `stroke` recorded at each point gives
 /// (half way without a recording), each tile and the gap after it as long as the scale at its
-/// middle, and each corner tile at the scale at its corner.
-pub(crate) fn pattern(pb: &PatternBrush, bp: &BezPath, weight: f64, stroke: &StrokeLayer, origin: Vec2) -> Vec<Node> {
+/// middle, and each corner tile at the scale at its corner. The tiles come off `room` ([`charge`]).
+pub(crate) fn pattern(pb: &PatternBrush, bp: &BezPath, weight: f64, stroke: &StrokeLayer, origin: Vec2, room: &mut usize) -> Vec<Node> {
     // The corner artwork arms point along the tile axes, as left by its flips.
     let arms = Vec2::new(if pb.flip_along { -1.0 } else { 1.0 }, if pb.flip_across { -1.0 } else { 1.0 });
     let arm_angle = arms.y.atan2(arms.x);
@@ -1715,7 +2119,7 @@ pub(crate) fn pattern(pb: &PatternBrush, bp: &BezPath, weight: f64, stroke: &Str
     // Each kind of corner takes its own art, else its source, else the other kind's art.
     let outer_tile = outer.as_ref().map(Corner::Art).or(pb.outer_source.map(Corner::Source));
     let inner_tile = inner.as_ref().map(Corner::Art).or(pb.inner_source.map(Corner::Source));
-    let mut out = Budget::default();
+    let mut out = Budget::new(room);
     for t in tracks_at(bp, TRACK_TOL, origin) {
         if out.full() {
             break;
@@ -1735,8 +2139,8 @@ pub(crate) fn pattern(pb: &PatternBrush, bp: &BezPath, weight: f64, stroke: &Str
             scale_at(pb.scale_mode.and_then(|m| PenAt::of(stroke, at / l).control(m)).unwrap_or(0.5))
         };
         let marks = pb.scale_mode.filter(|_| varies).map(|m| pen_marks(stroke, m, l));
-        let profile_marks = profile.map(|p| profile_marks(stroke, &t, p));
-        let sides = |s| profile.map_or((1.0, 1.0), |p| profile_sides(stroke, &t, p, s));
+        let profile_marks = profile.map(|p| profile_marks(stroke, (l, t.closed), p));
+        let sides = |s: f64| profile.map_or((1.0, 1.0), |p| profile_sides(stroke, t.closed, p, s / l));
         let profile_width = profile_marks.as_ref().map(|marks| WidthVariation {
             sides: &sides,
             outlines: outlines.as_ref(),
@@ -1847,11 +2251,13 @@ pub(crate) fn pattern(pb: &PatternBrush, bp: &BezPath, weight: f64, stroke: &Str
             if let (true, true, Some(st)) = (ends.0, ends.1, &start) {
                 a += place_end_tile(&mut out, st, (a, b), true, &ks, marks.as_deref(), |tile_art, from, to| tile(tile_art, from, to, k));
             }
-            if let (true, true, Some(en)) = (ends.0, ends.2, &end) {
+            if let (true, true, Some(en)) = (ends.0, ends.2, &end)
+                && !out.full()
+            {
                 b -= place_end_tile(&mut out, en, (a, b), false, &ks, marks.as_deref(), |tile_art, from, to| tile(tile_art, from, to, k));
             }
             let avail = b - a;
-            if avail <= 1e-6 {
+            if avail <= 1e-6 || out.full() {
                 continue;
             }
             if let Some(marks) = &marks {
@@ -2095,7 +2501,18 @@ mod tests {
             let out = warp_node(
                 &tile,
                 &counted,
-                Warp { flat_tol: 0.25, max_du: 1.5, doc_tol: 0.25, width_scale: 1.0, breaks: &[], source_origin: Vec2::ZERO },
+                Warp {
+                    flat_tol: 0.25,
+                    max_du: 1.5,
+                    doc_tol: 0.25,
+                    width_scale: 1.0,
+                    breaks: &[],
+                    source_origin: Vec2::ZERO,
+                    scope: MaskScope::default(),
+                    masks: None,
+                    owners: None,
+                    taper: None,
+                },
             );
             assert!(calls.get() <= allowed, "map {i} was called {} times, {allowed} allowed", calls.get());
             match (i, &out) {
@@ -2104,6 +2521,13 @@ mod tests {
                 (_, None) => panic!("map {i} places most points, so something is drawn"),
             }
         }
+    }
+
+    /// A width that varies as `sides` along the path, from a width profile when `outlines` is given
+    /// and from the pen otherwise.
+    fn pen<'a>(sides: &'a dyn Fn(f64) -> (f64, f64), outlines: Option<&'a ProfileOutlines>) -> WidthVariation<'a> {
+        let profile = outlines.is_some();
+        WidthVariation { sides, outlines, marks: &[], seam_marks: [None; 4], profile, constant: false, extensions: [None; 2] }
     }
 
     /// A linked opacity mask on brush art bends and widens with the art, on a bent run and on a
@@ -2167,6 +2591,28 @@ mod tests {
             assert_eq!(mask.art.kind, out.kind, "{name} run, widened: the mask's art bends with the art");
             assert_eq!(mask.art.appearance, out.appearance, "{name} run, widened: the mask's strokes narrow with the art's");
 
+            // In a graph, a copy of a design takes its unlinked masks along; outside one it does not.
+            for in_graph in [true, false] {
+                let mut copy = masked(false);
+                copy.extras_mut().graph_design_art = true;
+                let mut graph = Node::group(NodeId(2), vec![Arc::new(copy)]);
+                graph.extras_mut().graph = in_graph.then(Default::default);
+                let outlines = ProfileOutlines::default();
+                let widened = |outlines| bend_widened(t, &graph, b, along, 2.0, &pen(&|_| (0.5, 0.5), outlines));
+                for (how, out) in [("bent", bend(t, &graph, b, along, 2.0)), ("widened", widened(None)), ("profiled", widened(Some(&outlines)))] {
+                    let out = out.expect("the graph is drawn");
+                    let copy = &out.children().expect("a group")[0];
+                    let mask = copy.extras().mask.as_ref().expect("the mask is kept");
+                    let what = format!("{name} run, {how}, in a graph: {in_graph}");
+                    assert!(!mask.linked, "{what}: the mask stays unlinked");
+                    if in_graph {
+                        assert_eq!((&mask.art.kind, &mask.art.appearance), (&copy.kind, &copy.appearance), "{what}: the mask follows the copy");
+                    } else {
+                        assert_eq!(*mask.art, stroked(1), "{what}: the mask stays");
+                    }
+                }
+            }
+
             let group = Node::new(NodeId(2), NodeKind::Group { children: vec![Arc::new(masked(true))], clip: false });
             for art in [masked(true), group] {
                 let outlines = ProfileOutlines::default();
@@ -2186,5 +2632,227 @@ mod tests {
             }
         }
         assert_eq!(anchors_of(&masked(true)), 8, "the anchor budget counts the mask's art");
+    }
+
+    /// An image in a mask's art stays drawn where the bend folds at its center, and a symbol
+    /// instance there, whose bounds need the document, is placed by the object that the mask is on.
+    #[test]
+    fn a_masks_image_survives_a_fold_and_its_symbol_goes_with_the_masked_object() {
+        let b = Rect::new(0.0, -20.0, 40.0, 20.0);
+        let placed = |art: Node, f: &dyn Fn(Point) -> Point| {
+            let mut n = Node::path(NodeId(1), craft_geom::shapes::rectangle(b), Appearance::default());
+            n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
+            let warp = Warp {
+                flat_tol: 0.25,
+                max_du: 1.5,
+                doc_tol: 0.25,
+                width_scale: 2.0,
+                breaks: &[],
+                source_origin: Vec2::ZERO,
+                scope: MaskScope::default(),
+                masks: None,
+                owners: None,
+                taper: None,
+            };
+            let out = warp_node(&n, f, warp).expect("the art is drawn");
+            (*out.extras().mask.as_deref().expect("the mask is kept").art).clone()
+        };
+        let image = vectorcraft_doc::ImageObject {
+            key: "k".into(),
+            width: 40,
+            height: 40,
+            xf: Affine::translate((0.0, -20.0)),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let out = placed(Node::new(NodeId(2), NodeKind::Image(Box::new(image))), &|p| Point::new(100.0 + (p.x - 20.0).abs(), p.y));
+        let want = Rect::new(60.0, -40.0, 140.0, 40.0);
+        assert_eq!(out.geometric_bounds(), Some(want), "the image is moved to the fold and scaled as strokes are");
+
+        let xf = Affine::translate((-500.0, 0.0));
+        let symbol = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "s".into(), xf });
+        let out = placed(symbol, &|p| if p.x < 0.0 { Point::new(p.x, p.y + 1000.0) } else { Point::new(p.x + 7.0, p.y) });
+        let NodeKind::SymbolInstance { xf: got, .. } = out.kind else { panic!("the mask keeps its symbol instance") };
+        let origin = got * Point::ORIGIN;
+        assert!(origin.distance(Point::new(-493.0, 0.0)) < 1e-9, "the instance moves as the masked object does, got {origin:?}");
+    }
+
+    /// The strokes of what an envelope, blend, Repeat or Intertwine object in a mask's art holds, of
+    /// a type path and of a symbol's art scale as the art's own strokes do, on a straight, a bent and
+    /// a widened run, by a pen or a width profile, which outlines the art's own stroke. An unlinked
+    /// mask in an envelope there keeps its strokes.
+    #[test]
+    fn strokes_held_in_the_art_of_a_mask_scale_as_the_arts_do() {
+        use vectorcraft_doc::{EnvelopeKind, OpacityMask, RepeatKind, RepeatSpec, TextObject};
+        let b = Rect::new(0.0, -20.0, 40.0, 20.0);
+        let ink = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
+        let stroke = || Appearance::basic(vectorcraft_color::Paint::None, ink.clone(), 2.0);
+        let stroked = |id: u64| Node::path(NodeId(id), craft_geom::shapes::rectangle(b), stroke());
+        let masked = |n: Node, art: Node, linked: bool| {
+            let mut mask = OpacityMask::new(art, true);
+            mask.linked = linked;
+            n.with_mask(Some(Box::new(mask)))
+        };
+        let held = |linked: bool| vec![Arc::new(masked(stroked(3), stroked(4), linked))];
+        let envelope = |linked: bool| NodeKind::Envelope {
+            content: held(linked),
+            kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 0.0, h: 0.0, v: 0.0, horizontal: true, version: 0 }),
+            fidelity: 50.0,
+            editing: false,
+            options: Default::default(),
+            frame: Default::default(),
+        };
+        let radial =
+            RepeatKind::Radial { instances: 2, radius: 5.0, center: Point::ORIGIN, reverse_overlap: false, start_angle: 0.0, end_angle: 360.0 };
+        let mut text = TextObject::point(b.center(), "a", Default::default());
+        text.type_path_paint = Some(Box::new(stroke()));
+        // How many strokes of each scale, and how many after them keep their width.
+        let kinds = [
+            ("envelope", envelope(true), 2, 0),
+            ("envelope with an unlinked mask", envelope(false), 1, 1),
+            ("blend", NodeKind::Blend { children: held(true), spec: Default::default() }, 2, 0),
+            ("repeat", NodeKind::Repeat(RepeatSpec { kind: radial, source: held(true) }), 2, 0),
+            ("intertwine", NodeKind::Intertwine { children: held(true) }, 2, 0),
+            ("type path", NodeKind::Text(Box::new(text)), 1, 0),
+            ("symbol", NodeKind::SymbolInstance { symbol: "s".into(), xf: Affine::translate((-500.0, 0.0)) }, 1, 0),
+        ];
+        let round = craft_geom::shapes::ellipse(Rect::new(0.0, 0.0, 400.0, 400.0)).to_bezpath();
+        let mut line = BezPath::new();
+        line.move_to((0.0, 0.0));
+        line.line_to((320.0, 0.0));
+        let along = AlongMap::linear(b.width(), 100.0, 140.0);
+        // The instance's own box is before the start of the run, where the pen would be lighter.
+        let widen = |s: f64| if s < 0.0 { (0.25, 0.25) } else { (0.75, 0.75) };
+        for (name, t) in [("bent", tracks(&round, 0.05).remove(0)), ("straight", tracks(&line, 0.01).remove(0))] {
+            for (what, kind, scaled, kept) in &kinds {
+                let art = masked(stroked(1), Node::new(NodeId(2), kind.clone()), true);
+                let outlines = ProfileOutlines::default();
+                let widened = |outlines| bend_widened(&t, &art, b, along, 2.0, &pen(&widen, outlines));
+                let runs = [
+                    ("placed", Some(2.0), 2.0, bend(&t, &art, b, along, 2.0)),
+                    ("widened", Some(1.5), 1.5, widened(None)),
+                    ("profiled", None, 1.5, widened(Some(&outlines))),
+                ];
+                for (how, own, k, out) in runs {
+                    let out = out.expect("the art is drawn");
+                    let width = |a: &Appearance| a.stroke().map(|s| s.width / 2.0);
+                    assert_eq!(width(&out.appearance), own, "{what}, {name} run, {how}: the art's own stroke");
+                    let mut factors = vec![];
+                    vectorcraft_doc::swatches::walk_with_masks(&out.extras().mask.as_deref().expect("the mask is kept").art, &mut |n| {
+                        factors.extend(width(&n.appearance));
+                        match &n.kind {
+                            NodeKind::Text(t) => factors.extend(t.type_path_paint.as_deref().and_then(width)),
+                            NodeKind::SymbolInstance { .. } => factors.push(n.art_stroke_scale()),
+                            _ => {}
+                        }
+                    });
+                    let want = [vec![k; *scaled], vec![1.0; *kept]].concat();
+                    assert_eq!(factors, want, "{what}, {name} run, {how}: the strokes it holds");
+                }
+            }
+        }
+    }
+
+    /// An even width profile outlines the art's strokes, which moves the center of art with uneven
+    /// ones. A symbol instance in its mask still goes where an even pen puts it, and a clipping path
+    /// and its mask take the widths that the pen gives them.
+    #[test]
+    fn a_width_profile_places_the_art_of_masks_as_the_pen_does() {
+        let ink = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
+        let path = |id: u64, r: Rect, width: f64| {
+            let look = Appearance::basic(vectorcraft_color::Paint::None, ink.clone(), width);
+            Node::path(NodeId(id), craft_geom::shapes::rectangle(r), look)
+        };
+        let b = Rect::new(0.0, -20.0, 40.0, 20.0);
+        let left = path(1, Rect::new(0.0, -20.0, 10.0, 20.0), 2.0);
+        let right = path(2, Rect::new(30.0, -20.0, 40.0, 20.0), 20.0);
+        let symbol = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "s".into(), xf: Affine::IDENTITY });
+        let mask = |art: Node| Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
+        let uneven = Node::group(NodeId(4), vec![Arc::new(left), Arc::new(right.clone())]).with_mask(mask(symbol));
+        let mut clip = path(5, b, 4.0).with_mask(mask(path(6, b, 6.0)));
+        clip.set_clipping_path(true);
+        let clipped = Node::new(NodeId(7), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(right)], clip: true });
+
+        let round = craft_geom::shapes::ellipse(Rect::new(0.0, 0.0, 400.0, 400.0)).to_bezpath();
+        let t = tracks(&round, 0.05).remove(0);
+        let along = AlongMap::linear(b.width(), 100.0, 140.0);
+        let outlines = ProfileOutlines::default();
+        let widened = |art: &Node, outlines| bend_widened(&t, art, b, along, 2.0, &pen(&|_| (0.5, 0.5), outlines)).expect("the art is drawn");
+        let placed = |n: Node| match n.extras().mask.as_deref().expect("the mask is kept").art.kind {
+            NodeKind::SymbolInstance { xf, .. } => xf,
+            _ => panic!("the mask keeps its symbol instance"),
+        };
+        let profiled = widened(&uneven, Some(&outlines));
+        let outlined: Vec<bool> = profiled.children().expect("a group").iter().map(|c| c.children().is_some()).collect();
+        assert_eq!(outlined, [true, true], "the profile outlines the strokes");
+        assert_eq!(placed(profiled), placed(widened(&uneven, None)), "the instance goes with the art as it was");
+        let clip = |n: Node| n.children().expect("a group")[0].clone();
+        assert_eq!(clip(widened(&clipped, Some(&outlines))), clip(widened(&clipped, None)), "the clipping path and its mask");
+    }
+
+    /// An image in a mask's art can't bend. On a straight run it takes the art's transform, and on a
+    /// bent or widened one it is placed as the run runs at its center, a linked mask's and a design
+    /// copy's in a graph alike. An image in the art itself is still left out.
+    #[test]
+    fn an_image_in_the_art_of_a_mask_is_placed_with_the_art() {
+        let b = Rect::new(0.0, -20.0, 40.0, 20.0);
+        let image = |id: u64| {
+            let im = vectorcraft_doc::ImageObject {
+                key: "k".into(),
+                width: 40,
+                height: 40,
+                xf: Affine::translate((0.0, -20.0)),
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            };
+            Node::new(NodeId(id), NodeKind::Image(Box::new(im)))
+        };
+        let art = |linked: bool, grouped: bool| {
+            let mut n = Node::path(NodeId(1), craft_geom::shapes::rectangle(b), Appearance::default());
+            let mask = if grouped { Node::group(NodeId(3), vec![Arc::new(image(2))]) } else { image(2) };
+            let mut mask = vectorcraft_doc::OpacityMask::new(mask, true);
+            mask.linked = linked;
+            n.extras_mut().mask = Some(Box::new(mask));
+            n.extras_mut().graph_design_art = !linked;
+            let mut graph = Node::group(NodeId(4), vec![Arc::new(n), Arc::new(image(5))]);
+            graph.extras_mut().graph = (!linked).then(Default::default);
+            graph
+        };
+        let round = craft_geom::shapes::ellipse(Rect::new(0.0, 0.0, 400.0, 400.0)).to_bezpath();
+        let mut line = BezPath::new();
+        line.move_to((0.0, 0.0));
+        line.line_to((320.0, 0.0));
+        let along = AlongMap::linear(b.width(), 100.0, 140.0);
+        for (name, t) in [("bent", tracks(&round, 0.05).remove(0)), ("straight", tracks(&line, 0.01).remove(0))] {
+            for (linked, grouped) in [(true, false), (true, true), (false, false), (false, true)] {
+                let art = art(linked, grouped);
+                let outlines = ProfileOutlines::default();
+                let widened = |outlines| bend_widened(&t, &art, b, along, 2.0, &pen(&|_| (0.5, 0.5), outlines));
+                let runs =
+                    [("placed", 2.0, bend(&t, &art, b, along, 2.0)), ("widened", 1.0, widened(None)), ("profiled", 1.0, widened(Some(&outlines)))];
+                for (how, across, out) in runs {
+                    let what = format!("{name} run, {how}, linked: {linked}, grouped: {grouped}");
+                    let out = out.expect("the art is drawn");
+                    let [n] = out.children().expect("a group").as_slice() else { panic!("{what}: an image in the art is left out") };
+                    let mask = n.extras().mask.as_deref().expect("the mask is kept");
+                    let mut placed = vec![];
+                    vectorcraft_doc::swatches::walk_with_masks(&mask.art, &mut |n| {
+                        if let NodeKind::Image(im) = &n.kind {
+                            placed.push(im.xf);
+                        }
+                    });
+                    let [xf] = placed.as_slice() else { panic!("{what}: the mask keeps its image, got {}", placed.len()) };
+                    let center = *xf * Point::new(20.0, 20.0);
+                    let want = t.map(120.0, 0.0);
+                    assert!(center.distance(want) < 1e-6, "{what}: the image is centered on the run at {want:?}, got {center:?}");
+                    let (ahead, side) = (*xf * Point::new(40.0, 20.0) - center, *xf * Point::new(20.0, 40.0) - center);
+                    assert!((ahead.hypot() - 20.0).abs() < 0.1, "{what}: as long as the run it covers, got {}", ahead.hypot());
+                    assert!((side.hypot() - 20.0 * across).abs() < 0.1, "{what}: scaled across, got {}", side.hypot());
+                    assert!(ahead.normalize().dot(t.map(121.0, 0.0) - t.map(119.0, 0.0)) > 1.99, "{what}: turned as the run is");
+                }
+            }
+        }
     }
 }
