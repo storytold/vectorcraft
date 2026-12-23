@@ -123,7 +123,9 @@
 //!   for area type and type on a path with its frame's path (`/Art :` … `; /ConfiningPath ,`), and
 //!   the text document after the document data (`%AI11_BeginTextDocument`, see
 //!   `writer::texts`), in the form the reader's `ate.rs` reads: the characters, the fonts, sizes,
-//!   leading, tracking, baseline shift, scales, solid fills and strokes and capitals of each run,
+//!   leading, tracking, baseline shift, scales, solid and pattern fills and strokes and capitals of
+//!   each run (a pattern as black that names an art style of one paint, `/SimpleStyle :`, which
+//!   holds the pattern and its place in the document),
 //!   the alignment, indents, spacing, hyphenation and direction of each paragraph, and the frame:
 //!   point type's point and matrix, area type's frame, rows, columns, gutters and first baseline,
 //!   type on a path's path and span, vertical type, and the frames a threaded story flows through.
@@ -198,8 +200,10 @@
 //! `%AI3_TemplateBox` holds the canvas's center in art space. What the form above can't hold is written as plain filled and stroked paths, each such
 //! loss a warning: type the text document can't hold (in opacity masks, pattern tiles, symbols and
 //! art cut to a clipping object, mirrored, turned or unevenly scaled area type and type on a path, inline graphics, ruby,
-//! gradient or pattern paint, an appearance of its own that no art style holds or
-//! that is on type in perspective, a thread, a graph, an envelope or a symbol or on a large canvas) as its outlines and its inline graphics' art, the character and paragraph attributes the text document doesn't hold, freeform gradients, gradients
+//! gradient paint, pattern paint in a symbol's definition or an envelope's contents or of a pattern that
+//! can't be written as a pattern, an appearance of its own that no art style holds or
+//! that is on type in perspective, a thread, a graph, an envelope or a symbol or on a large canvas) as its outlines and its inline graphics'
+//! art, the character and paragraph attributes the text document doesn't hold, freeform gradients, gradients
 //! along or across a stroke and gradients without stops, with more than 256 stops or without extent
 //! as their average color
 //! (gradients that dither are written without dither's noise, Perceptual gradients and gradients
@@ -371,7 +375,8 @@ fn export_held_inner(
     let scale = canvas_scale(doc);
     // The objects that may keep their effects in an art style, as they are before baking (not on
     // a large canvas, whose scale the styles' strokes and effects would need; there only the styles
-    // that link type's colors to their swatches are written, which hold no lengths).
+    // of type's paints are written: swatch links, which hold no lengths, and patterns, whose
+    // matrices come from the document at the canvas's scale).
     let mut styled = writer::styled_objects(doc);
     let (mut symbol_styled, mut pattern_styled) = writer::styled_definitions(doc);
     let mask_images = if scale == 1.0 {
