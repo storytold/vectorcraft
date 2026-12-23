@@ -762,11 +762,12 @@ fn encode_carrying_at(
     // other artboards): the band warning covers the art they write.
     // The pages write the objects within 1 pt of their area.
     let shown: Vec<_> = regions.iter().map(|r| r.inflate(1.0, 1.0)).collect();
+    let hidden = if set.create_layers { super::export::HiddenArtwork::PdfLayers } else { super::export::HiddenArtwork::Omitted };
     let (written, band) = super::export::with_band_warning_over(
         &art,
         &art,
         &shown,
-        if set.create_layers { super::export::HiddenArtwork::PdfLayers } else { super::export::HiddenArtwork::Omitted },
+        hidden,
         || write_pages(cmd, &art, &opts, p, &regions),
         |written| written.as_ref().ok().and_then(|(_, options, ..)| options.as_ref().map(|o| o.line_art_ppi.min(o.gradient_ppi))),
         |art| {
@@ -822,7 +823,7 @@ fn encode_carrying_at(
     let uncut = if uncut_in_copy {
         super::super::rasterfx::uncut_strokes_warning(uncut_before)
     } else {
-        super::export::uncut_strokes_warning_over(&art, &regions, set.create_layers, uncut_before)
+        super::export::uncut_strokes_warning_over(&art, &regions, hidden, uncut_before)
     };
     if let Some(w) = uncut {
         super::encode::add_note(&mut notes, Note::loss(w));

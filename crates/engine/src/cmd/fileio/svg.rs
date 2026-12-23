@@ -220,6 +220,7 @@ fn encode_flattening(
     base: LinkBase<'_>,
     flatten: impl Fn(&Document, bool) -> Option<Document>,
 ) -> Result<Encoded, String> {
+    let uncut_before = vectorcraft_render::addons::halftone::uncut_strokes();
     let (opts, boards, chosen) = plan(doc, p)?;
     // Preserve editing embeds the native document (once, shared by every file).
     let native = opts.preserve_editing.then(|| native_attachment(doc));
@@ -292,7 +293,8 @@ fn encode_flattening(
         let written_band = super::export::band_fallback_over(doc, regions, regions, hidden, Some(doc), |artwork| flatten(artwork).0);
         enc.warnings.extend(band.filter(|_| written_band).map(str::to_owned));
     }
-    let doc = flat.as_ref().unwrap_or(doc);
+    let source = doc;
+    let doc = flat.as_ref().unwrap_or(source);
     // One renderer measures the art over every artboard: each 3D solid is built once.
     let mut renderer = vectorcraft_render::Renderer::new();
     let observe = |source: &Document, key: &str, image: vectorcraft_svg::ImageSource<'_>| match image {
@@ -339,7 +341,27 @@ fn encode_flattening(
             enc.warnings.push(warning);
         }
     }
+    // SVG Tiny 1.2 has no masks, but an image that preparation made can hold the art of one.
+    let checked = if flat.is_some() { ExportOptions { profile: vectorcraft_svg::Profile::Svg11, ..opts } } else { opts };
+    let uncut = written_strokes_warning(source, regions.as_deref().unwrap_or_default(), &checked, uncut_before);
+    enc.warnings.extend(uncut.map(str::to_owned));
     Ok(enc)
+}
+
+/// The warning for white strokes left in halftone dots since the count was `before`, in the art of
+/// `doc` over `regions` that an SVG with options `opts` writes ([`warning_art`]). Preparing the
+/// effects makes the dots of the whole document: other artboards, hidden objects and unused symbols
+/// too. An empty region list means the whole document.
+fn written_strokes_warning(doc: &Document, regions: &[craft_geom::Rect], opts: &ExportOptions, before: u64) -> Option<&'static str> {
+    use vectorcraft_render::effects::stroke::without_lobe_fallback;
+
+    crate::cmd::rasterfx::uncut_strokes_warning(before)?;
+    // Placed files are drawn again to look at their art, which reports nothing of its own.
+    let artwork = without_lobe_fallback(|| {
+        vectorcraft_render::without_rasterize_band_fallbacks(|| warning_art(&super::export::raster_art_over_any(doc, regions), &[], opts))
+    });
+    // The hidden objects still in that art are the ones the file keeps.
+    super::export::uncut_strokes_warning_over(&artwork, &[], super::export::HiddenArtwork::Included, before)
 }
 
 #[cfg(test)]
