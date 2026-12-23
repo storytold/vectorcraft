@@ -5428,7 +5428,7 @@ through `$`:
   `printAsBitmap`, `bitmapResolution` (`advanced.bitmapResolution`: 0 for the document's raster effects resolution,
   or 1 to 9600 ppi; `print` throws for a value between 0 and 1) and `file` of the job; `colorProfileMode`
   (`SOURCEPROFILE` and `CUSTOMPROFILE`), `intent` and `name` (an RGB or CMYK profile) of color management;
-  `colorSeparationMode` (`COMPOSITE` and `HOSTBASEDSEPARATION`), `convertSpotColors` and `overPrintBlack`; `emulsion`, `fitToPage`, `horizontalScale` and
+  `colorSeparationMode` (`COMPOSITE`, `HOSTBASEDSEPARATION` and `INRIPSEPARATION`), `convertSpotColors` and `overPrintBlack`; `emulsion`, `fitToPage`, `horizontalScale` and
   `verticalScale` (1 to 1000), `orientation`, `position` and `tiling`; `overprint` of the flattener; `colorBars`,
   `pageInfoMarks`, `registrationMarks`, `trimMarks`, `pageMarksType` and `trimMarksWeight`; `name`, `width`,
   `height` and `transverse` of the paper; and `negativePrinting` and `postScriptLevel` (`PSLEVEL2` and `PSLEVEL3`).
@@ -5486,7 +5486,7 @@ through `$`:
   the base settings; otherwise `print` throws before writing. An assigned name that is empty or only spaces, or holds `/`, `\` or
   a control character (also at either end), throws too, and each checked name is sent without the spaces around it.
   `PPDName` takes only `""`. A listed option that is not mapped, or a value that is not mapped such as
-  `PrintingBounds.ARTWORKBOUNDS`, `INRIPSEPARATION`, `PSLEVEL1` or a scale above 1000 with `fitToPage` not true,
+  `PrintingBounds.ARTWORKBOUNDS`, `PSLEVEL1` or a scale above 1000 with `fitToPage` not true,
   throws an error that says it is not available yet. Paper `width` and `height` take 0 (not assigned) or 3 to
   14,400 pt. Each value is checked when it is assigned: a wrong type, a number that is not finite or is
   out of range, a string longer than 4,096 bytes, an option object of the wrong class or from an earlier run, and a
@@ -17929,10 +17929,23 @@ documents every field:
   error. A keyword with a space, `/`, `:`, `=` or `"` is refused. The app's `file.print` also takes
   `printerOptions` beside `settings`, over the settings' own, for one job. The Print dialog lists the chosen printer's
   options in its Printer Options section and lists them again when the printer changes.
-- `output: {mode: composite|separations, emulsion: up|down, image: positive|negative, spotsToProcess, overprintBlack,
-  inks: [{name, print, frequency, angle, convertToProcess}]}`: separations print one page per ink in the gray of its
-  coverage (images too; overprinting fills, strokes and characters don't knock out), Registration on every plate;
-  emulsion down mirrors the page and a negative inverts it.
+- `output: {mode: composite|separations|inRipSeparations, emulsion: up|down, image: positive|negative, spotsToProcess,
+  overprintBlack, inks: [{name, print, frequency, angle, convertToProcess}]}`: separations print one page per ink in
+  the gray of its coverage (images too; overprinting fills, strokes and characters don't knock out), Registration on
+  every plate; emulsion down mirrors the page and a negative inverts it.
+- `output.mode: "inRipSeparations"` leaves the plates to the output device, as Mode's In-RIP Separations does in
+  [Print color separations](https://helpx.adobe.com/illustrator/desktop/save-and-export/export-files-to-different-formats/print-color-separations.html),
+  and needs a PostScript device or file. Each sheet is one composite page in CMYK and the spot inks that print as spot
+  inks, with the CMYK amounts that `separations` puts on its plates. The page asks the device for separations, names
+  the spot inks and lists the inks to make plates of (`Separations`, `ProcessColorModel`, `SeparationColorNames` and
+  `SeparationOrder` in the
+  [PostScript Language Reference](https://web.archive.org/web/20161222092741/http://www.adobe.com/products/postscript/pdfs/PLRM.pdf),
+  section 6.2.5), and sets each ink's `frequency` and `angle` in one halftone dictionary (section 7.4.6). Overprints are
+  always kept, so an overprinting process color is painted only in the inks it uses. The rest is VectorCraft's own rule.
+  A device ignores the entries that it doesn't know; at Level 2 that includes the list of plates, so a note says that
+  inks set not to print separate too. PDF output has no such request: it prints the composite page, with a note. A
+  freeform or contour gradient set to overprint knocks out the process inks below it, and the spot plates of a placed
+  DCS file print in process colors, each with a warning. `print.preview` and `file.print` count one page a sheet.
 - `output.inks[].convertToProcess` (default false) prints one spot ink as process inks: it gets no plate of its own,
   and its color prints on the Cyan, Magenta, Yellow and Black plates, while other spot inks keep their plates. The
   Print dialog's Document Ink Options list shows an icon before each spot ink's name, and a click on it switches that
@@ -17953,7 +17966,8 @@ documents every field:
   instance prints it in, its own fill and stroke changes and its fill's stain included. An instance that print leaves
   unplaced, because placing its art would take the printed art past 16,000,000 objects or draw it deeper than 128
   levels, is judged by its symbol's own art instead. Only the printed copy is marked: the document and its own overprint settings do not change. Composite
-  output ignores the option, and the Print dialog's Overprint Black checkbox is disabled unless Mode is Separations.
+  output ignores the option, and the Print dialog's Overprint Black checkbox is disabled unless Mode is Separations or
+  In-RIP Separations.
 - `graphics: {autoFlatness, flatness, fonts, postscript: "3"|"2", dataFormat: ascii|binary}` (the last two are the
   language level and image data of a PostScript file) and `color: {intent, preserveNumbers}` (the intent colors
   separate with; without preserveNumbers CMYK colors are separated again).
@@ -18002,7 +18016,7 @@ Binary output uses a `SubFileDecode` filter of the exact length inside `%%BeginD
 `%%EndData` and reports when reused Level 2 images stay in ASCII85. The header says `%%DocumentData: Binary`
 when the file contains binary blocks. The file follows the DSC: `%%Pages` is the page count (copies included),
 each `%%Page` sets its paper size, separations name their ink (`%%PlateColor`) and set its halftone screen
-(`frequency`, `angle`, a round dot), a fixed flatness is written
+(`frequency`, `angle`, a round dot), In-RIP Separations ask the output device for theirs, a fixed flatness is written
 (`setflat`), negatives invert the transfer, and the marks print in Registration. PostScript has no transparency: it
 is flattened first with `flattenerPreset` (`medium` by default; `high`, `low` or a saved one), with a warning.
 
@@ -19362,7 +19376,7 @@ past the 32-bit range, and a file larger than the CMX import reads, are refused 
 
 `print.setup {settings?}` keeps print settings with the document (one undo step; without `settings` it answers the
 current ones): the copies, artboards, paper, orientation, placement, scaling and tiling, copies per sheet, marks and
-bleed, composite or separations output, graphics and colour management options of File › Print. The paper it keeps
+bleed, composite, separations or In-RIP Separations output, graphics and colour management options of File › Print. The paper it keeps
 (`media`, `width`, `height`) is also kept in the preferences: File › Print opens on it for a document with no print
 settings of its own, such as a new document or an opened PDF or SVG. `print.preview
 {settings?, format?}` lays the job out without printing. It reports `pages` and one copy's `sheets`, each with its page size,

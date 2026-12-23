@@ -115,6 +115,63 @@ fn separation_cms(doc: &Document, set: &PrintSettings) -> Arc<Cms> {
     }
 }
 
+/// Run `write` with the color settings that separations of `doc` convert with ([`separation_cms`],
+/// at the job's rendering intent) as the active ones: a writer that draws a page for
+/// [`OutputMode::InRip`] converts the colors of images and brushes with them.
+pub fn in_separation_spaces<T>(doc: &Document, set: &PrintSettings, write: impl FnOnce() -> T) -> T {
+    let own = separation_cms(doc, set);
+    let settings = cms::ColorSettings { intent: set.color.intent, ..own.settings().clone() };
+    let own = if settings == *own.settings() { own } else { Cms::new(&settings).map_or(own, Arc::new) };
+    cms::with_active(own, write)
+}
+
+/// `doc` with the spot swatches that `set` converts to process ([`converted_spots`]) as process
+/// swatches, so they have no ink of their own.
+pub(super) fn without_converted_spots(doc: &Document, set: &PrintSettings) -> Document {
+    let converted = converted_spots(doc, set);
+    let mut d = doc.clone();
+    for s in d.swatches_iter_mut().filter(|s| converted.contains(&s.name)) {
+        s.spot = false;
+    }
+    d
+}
+
+/// The composite page of [`OutputMode::InRip`]: `doc` in CMYK, every color separated as a plate of
+/// [`OutputMode::Separations`] separates it. The spot inks that print as spot inks and Registration
+/// keep their swatch links. An amount of cyan, magenta or yellow up to half a percent beside a 100%
+/// black is left out, as an overprinting black's is on a PostScript plate ([`Separator::no_ink`]).
+/// The document's `brush_plate` converts the art of brushes, which is made while drawing from the
+/// strokes' own paints ([`keep_brush_paints`]).
+pub(super) fn in_rip_document(doc: &Document, set: &PrintSettings) -> Document {
+    let colors = Separator::new(doc, set, true).colors;
+    let mut d = without_converted_spots(doc, set);
+    d.color_mode = ColorMode::Cmyk;
+    // Opacity masks keep their source colors: the symbols and patterns they use get copies.
+    let mask_brushes = MaskBrushes::new(doc);
+    let mut masks = MaskArt::new(doc, &mask_brushes);
+    let symbols = d.symbols.iter_mut().map(|s| &mut s.art);
+    for n in d.layers.iter_mut().chain(symbols).chain(d.patterns.iter_mut().flat_map(|p| p.art.iter_mut())) {
+        keep_mask_pixels(n, &mut masks);
+        let n = Arc::make_mut(n);
+        keep_brush_paints(n, false);
+        colors.composite(doc, n);
+    }
+    masks.finish(&mut d, BTreeMap::new());
+    let swatches = swatch_document(doc);
+    let discard_white = DiscardWhite::of(&d);
+    d.brush_plate = Some(vectorcraft_doc::BrushPlate::postscript(move |piece| colors.composite(&swatches, piece), discard_white, BTreeMap::new()));
+    d
+}
+
+/// A document of no art with the swatches of `doc`, which color conversions look up.
+fn swatch_document(doc: &Document) -> Document {
+    let mut d = Document::new(1.0, 1.0);
+    d.swatches.clone_from(&doc.swatches);
+    d.swatch_groups.clone_from(&doc.swatch_groups);
+    d.spot_use_lab = doc.spot_use_lab;
+    d
+}
+
 /// The color conversion shared by stored artwork and brush pieces generated while drawing.
 struct PlateColors {
     cms: Arc<Cms>,
@@ -165,6 +222,34 @@ impl PlateColors {
     fn node(&self, doc: &Document, plate: &str, n: &mut Node) {
         visit_node_colors(n, &mut |c, swatch, tint, plates| {
             *c = Color::Gray { k: self.stop_ink(doc, plate, c, swatch.as_deref().map(|s| (s, *tint)), *plates) };
+            *swatch = None;
+            *tint = 1.0;
+            *plates = None;
+        });
+    }
+
+    /// Recolor the artwork to the CMYK amounts its colors separate into, except the colors that
+    /// print a spot ink of `doc` or Registration ([`in_rip_document`]).
+    fn composite(&self, doc: &Document, n: &mut Node) {
+        visit_node_colors(n, &mut |c, swatch, tint, plates| {
+            if swatch.as_deref() == Some(REGISTRATION) {
+                // Art that is written without its link prints the tint on the process plates.
+                let ink = if tint.is_finite() { tint.clamp(0.0, 1.0) } else { 0.0 };
+                *c = Color::cmyk(ink, ink, ink, ink);
+                return;
+            }
+            if swatch.as_deref().is_some_and(|name| !self.converts(name) && doc.swatch(name).is_some_and(|s| s.spot && s.paint.color().is_some())) {
+                return;
+            }
+            let link = swatch.as_deref().map(|s| (s, *tint));
+            let mut inks = cms::PROCESS_PLATES.map(|plate| self.stop_ink(doc, plate, c, link, *plates));
+            if plates.is_none() && is_black_ink(c, 1.0, false) {
+                for ink in inks.iter_mut().take(3).filter(|ink| **ink <= 0.005) {
+                    *ink = 0.0;
+                }
+            }
+            let [cyan, m, y, k] = inks;
+            *c = Color::cmyk(cyan, m, y, k);
             *swatch = None;
             *tint = 1.0;
             *plates = None;
@@ -246,16 +331,7 @@ impl<'a> Separator<'a> {
 
     fn brush_plate(&self, plate: &str, discard_white: DiscardWhite, symbols: BTreeMap<String, Arc<Node>>) -> vectorcraft_doc::BrushPlate {
         let colors = self.colors.clone();
-        let swatches = self
-            .brush_swatches
-            .get_or_init(|| {
-                let mut doc = Document::new(1.0, 1.0);
-                doc.swatches.clone_from(&self.doc.swatches);
-                doc.swatch_groups.clone_from(&self.doc.swatch_groups);
-                doc.spot_use_lab = self.doc.spot_use_lab;
-                Arc::new(doc)
-            })
-            .clone();
+        let swatches = self.brush_swatches.get_or_init(|| Arc::new(swatch_document(self.doc))).clone();
         let plate = plate.to_owned();
         if self.postscript {
             let policy = discard_white.clone();

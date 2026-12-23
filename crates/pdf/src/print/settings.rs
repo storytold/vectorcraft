@@ -288,7 +288,22 @@ choice! {
     OutputMode {
         Composite = "composite", "Composite";
         Separations = "separations", "Separations";
+        /// One composite page that PostScript output asks the output device to separate.
+        InRip = "inRipSeparations", "In-RIP Separations";
     } default Composite
+}
+
+impl OutputMode {
+    /// Whether the job separates into inks, on pages of its own or in the output device: the ink
+    /// list, Convert All Spot Colors to Process and Overprint Black apply.
+    pub fn separates(self) -> bool {
+        self != Self::Composite
+    }
+
+    /// The ids of the modes that separate ([`Self::separates`]).
+    pub fn separating_ids() -> impl Iterator<Item = &'static str> {
+        Self::ALL.iter().filter(|m| m.separates()).map(|m| m.id())
+    }
 }
 
 choice! {
@@ -478,8 +493,9 @@ pub struct PrintOutput {
     pub image: PrintImage,
     /// Separate spot colours into process inks: no spot plates.
     pub spots_to_process: bool,
-    /// Separations: solid 100% black fills and strokes overprint, the characters' too, in the
-    /// printed copy only ([`super::printed_document`]). Composite output leaves it unused.
+    /// Separations ([`OutputMode::separates`]): solid 100% black fills and strokes overprint, the
+    /// characters' too, in the printed copy only ([`super::printed_document`]). Composite output
+    /// leaves it unused.
     pub overprint_black: bool,
     /// Per-ink options, by ink name; inks not listed print with their defaults.
     pub inks: Vec<InkSettings>,

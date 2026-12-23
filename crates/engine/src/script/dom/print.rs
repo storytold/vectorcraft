@@ -302,7 +302,7 @@ const SEPARATION: Class = Class {
     fields: &[
         f(
             "colorSeparationMode",
-            choice("PrintColorSeparationMode", PRINT_COLOR_SEPARATION_MODE, &["COMPOSITE", "HOSTBASEDSEPARATION"]),
+            choice("PrintColorSeparationMode", PRINT_COLOR_SEPARATION_MODE, PRINT_COLOR_SEPARATION_MODE),
             Start::Member("COMPOSITE"),
         ),
         f("convertSpotColors", Kind::Bool, Start::Bool(false)),
@@ -746,7 +746,12 @@ fn map_separation(h: &Host, slot: usize, job: &mut Job) {
     for (k, v) in assigned(h, slot) {
         match k {
             "colorSeparationMode" => {
-                g.insert("mode".into(), json!(if member_of(&v) == "HOSTBASEDSEPARATION" { "separations" } else { "composite" }));
+                let mode = match member_of(&v) {
+                    "HOSTBASEDSEPARATION" => "separations",
+                    "INRIPSEPARATION" => "inRipSeparations",
+                    _ => "composite",
+                };
+                g.insert("mode".into(), json!(mode));
             }
             "convertSpotColors" => {
                 g.insert("spotsToProcess".into(), json!(flag(&v)));
