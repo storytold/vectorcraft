@@ -350,8 +350,11 @@ private editing data. VectorCraft:
   is read with the `H` or `V` CMap.
   Its area type with several linked areas opens as threaded frames, one for each area with its own matrix,
   and the story flows through them.
-  Its writing direction (`TV`) opens as vertical type. VectorCraft keeps one direction for each text object, the
-  one in force at its first character, with a warning when a later character has another. Vertical point type
+  Its writing direction (`TV`) opens as vertical type. VectorCraft keeps one direction for each text object:
+  type that mixes both opens vertical, with each horizontal block of up to eight half-width characters (a full-width
+  character counts as two) as a Tate-chu-yoko run. A longer block, a paragraph of horizontal type alone, and the
+  blocks of a text object that would take the file past 65,536 are not marked: the text object then opens in the
+  direction of its first visible character, with a warning. These limits are VectorCraft's own. Vertical point type
   starts at the origin of `Tp`'s matrix on the column's center line, which is VectorCraft's own placement. Its Kumi
   blocks (`Ty`, and `TY` in horizontal type) open as Tate-chu-yoko runs, which is VectorCraft's own mapping. A `TY`
   block in vertical type opens unmarked, and two blocks with nothing between them open as one block. Its upright

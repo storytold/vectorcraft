@@ -64,8 +64,14 @@ const LINKED_AREAS_LEFT_OUT: &str = "linked type areas past VectorCraft's limits
 /// The warning when type set in a mask rendering mode can't be a clipping path: type in linked
 /// areas (several frames), in wraparound text or in a compound path doesn't clip.
 const MASK_NOT_CLIPPED: &str = "type used as a mask in linked areas, wraparound text or a compound path doesn't clip";
-/// The warning when `TV` changes after a text object's first character: the object keeps the
-/// direction of that character.
+/// Longest horizontal block, in half-width characters, that a text object with vertical characters
+/// opens as Tate-chu-yoko ([`settle_direction`]): the layout squeezes a block into one em of the
+/// column, which suits numbers, dates and short words. VectorCraft's own limit.
+const MAX_HORIZONTAL_BLOCK: usize = 8;
+/// Most horizontal blocks opened as Tate-chu-yoko in one file: each one is a run of its own.
+const MAX_HORIZONTAL_BLOCKS: usize = 1 << 16;
+/// The warning when `TV` changes inside a text object and a horizontal block of it doesn't open as
+/// Tate-chu-yoko: the object keeps the direction of its first character.
 const DIRECTION_CHANGE_LEFT_OUT: &str = "type that changes writing direction inside a text object opens in the direction of its first character";
 /// The warning when a visible text object is read while a line breaking value (`TG`) is set.
 const LINE_BREAKING_LEFT_OUT: &str = "the Line Breaking setting of legacy type was left out";
@@ -143,10 +149,8 @@ pub(super) struct LegacyText {
     /// Characters were set in a mask rendering mode (`Tr` 4 to 7): the text object is a clipping
     /// path (§5.7).
     clips: bool,
-    /// `TV` at its first character: VectorCraft keeps one writing direction for each text object.
-    vertical: bool,
-    /// A later character was set in the other direction.
-    direction_changed: bool,
+    /// `TV` (true: vertical) at each character of `runs`, by how many in a row have the same.
+    directions: Vec<(bool, usize)>,
     /// A manual kerning value (`Tk`, `TK`) read at the start of a line, in 1/1000 em: the space
     /// before the next character, which starts the line.
     kern_before: Option<f64>,
@@ -171,6 +175,178 @@ impl LegacyText {
         }
         let style = within_tabs(para, &mut self.tab_stops, &mut self.tabs_left_out);
         self.paras.push(ParaRun { style, count: 1, tabs_version });
+    }
+
+    /// The next `count` characters added to `runs` were set with `TV` `vertical`.
+    fn add_direction(&mut self, vertical: bool, count: usize) {
+        match self.directions.last_mut() {
+            _ if count == 0 => {}
+            Some((last, n)) if *last == vertical => *n += count,
+            _ => self.directions.push((vertical, count)),
+        }
+    }
+}
+
+/// A horizontal block of a text object ([`settle_direction`]).
+struct HorizontalBlock {
+    /// Its characters, by their place in the text object: it starts and ends with one that shows.
+    chars: std::ops::Range<usize>,
+    /// Its length in half-width characters.
+    width: usize,
+    /// All of it is marked as a Kumi block already.
+    kumi: bool,
+    /// Its paragraph has a vertical character that shows.
+    in_column: bool,
+}
+
+impl HorizontalBlock {
+    /// Can the block be set across the column?
+    fn fits(&self) -> bool {
+        self.in_column && (self.kumi || self.width <= MAX_HORIZONTAL_BLOCK)
+    }
+}
+
+/// Is `c` a character that shows? Not a space, a control or format character, or a soft hyphen.
+fn shows(c: char) -> bool {
+    let format = matches!(c, SOFT_HYPHEN | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}');
+    !(c.is_whitespace() || c.is_control() || format)
+}
+
+/// How many half-width characters `c` is as wide as: 2 for a full-width East Asian character, 0 for
+/// a variation selector.
+fn half_widths(c: char) -> usize {
+    if predefined_cmap::variation_selector(c) {
+        return 0;
+    }
+    let full = matches!(u32::from(c),
+        0x1100..=0x11FF | 0x2E80..=0xD7FF | 0xF900..=0xFAFF | 0xFE30..=0xFE6F | 0xFF01..=0xFF60 | 0xFFE0..=0xFFE6 | 0x20000..=0x3FFFF);
+    if full { 2 } else { 1 }
+}
+
+/// The one writing direction (true: vertical) that a text object with the characters `runs`, set in
+/// the directions `directions` ([`LegacyText::directions`]), opens in, and whether a change of
+/// direction inside it is left out. `changed` counts the horizontal blocks marked or unmarked in the
+/// file.
+///
+/// Type set all in one direction keeps it. With both directions the type opens vertical and its
+/// horizontal characters are marked Tate-chu-yoko: §15.3.4 gives a Kumi block of vertical type and
+/// type set with `0 TV` the same orientation. A horizontal block ends at a vertical character, a
+/// tab or a paragraph's end, and the spaces around it stay in the column. A Kumi block it touches
+/// is part of it, since the layout sets the two as one block, and one across a space is not.
+///
+/// A block longer than [`MAX_HORIZONTAL_BLOCK`], a block in a paragraph with no vertical character
+/// (a line of horizontal type) and the blocks past [`MAX_HORIZONTAL_BLOCKS`] aren't marked, and the
+/// type then keeps the direction of its first character that shows. When that is vertical, a line
+/// of horizontal type marked as a Kumi block loses its mark. Characters that don't show ([`shows`])
+/// don't change the direction.
+fn settle_direction(runs: &mut Vec<TextRun>, directions: &[(bool, usize)], changed: &mut usize) -> (bool, bool) {
+    let first = directions.first().is_some_and(|(vertical, _)| *vertical);
+    if directions.len() < 2 {
+        return (first, false);
+    }
+    let Directions { first_shown, any_vertical, mut blocks } = horizontal_blocks(runs, directions);
+    let first_shown = first_shown.unwrap_or(first);
+    if !any_vertical {
+        return (first_shown, false);
+    }
+    let mut left_out = !blocks.iter().all(HorizontalBlock::fits);
+    // The blocks whose mark changes.
+    blocks.retain(|b| b.fits() != b.kumi);
+    if blocks.len() > MAX_HORIZONTAL_BLOCKS.saturating_sub(*changed) {
+        left_out = true;
+        blocks.clear();
+    }
+    if left_out && !first_shown {
+        return (false, true);
+    }
+    *changed += blocks.len();
+    if !blocks.is_empty() {
+        mark_kumi(runs, &blocks);
+    }
+    (true, left_out)
+}
+
+/// The writing directions of a text object's characters that show.
+struct Directions {
+    /// The first one's (true: vertical).
+    first_shown: Option<bool>,
+    /// One of them is vertical.
+    any_vertical: bool,
+    /// The horizontal blocks, in order, and the Kumi blocks of vertical type.
+    blocks: Vec<HorizontalBlock>,
+}
+
+/// The directions `directions` of the characters `runs`, as [`settle_direction`] reads them.
+fn horizontal_blocks(runs: &[TextRun], directions: &[(bool, usize)]) -> Directions {
+    let mut out = Directions { first_shown: None, any_vertical: false, blocks: vec![] };
+    let blocks = &mut out.blocks;
+    // Whether the last block goes on, where it starts in half-width characters, whether its last
+    // character is in a Kumi block, and whether spaces outside of one follow that character.
+    let mut open = false;
+    let (mut start, mut width) = (0, 0);
+    let (mut after_kumi, mut gap) = (false, false);
+    // The first block of the paragraph, and whether a vertical character shows in it.
+    let (mut para, mut in_column) = (0, false);
+    let each_direction = directions.iter().flat_map(|&(vertical, n)| std::iter::repeat_n(vertical, n));
+    let each_char = runs.iter().flat_map(|r| r.text.chars().map(|c| (c, r.style.tate_chu_yoko)));
+    // A break after the last character ends its paragraph.
+    let chars = each_char.zip(each_direction).chain(std::iter::once((('\n', false), false)));
+    for (i, ((c, kumi), vertical)) in chars.enumerate() {
+        width += half_widths(c);
+        if shows(c) {
+            out.first_shown.get_or_insert(vertical);
+            in_column |= vertical;
+        }
+        if (vertical && !kumi) || matches!(c, '\n' | '\t') {
+            open = false;
+        } else if !shows(c) {
+            gap |= !kumi;
+        } else {
+            open &= !(gap && (kumi || after_kumi));
+            match blocks.last_mut().filter(|_| open) {
+                Some(b) => {
+                    b.chars.end = i + 1;
+                    b.width = width - start;
+                    b.kumi &= kumi;
+                }
+                None => {
+                    start = width - half_widths(c);
+                    blocks.push(HorizontalBlock { chars: i..i + 1, width: width - start, kumi, in_column: false });
+                }
+            }
+            (open, after_kumi, gap) = (true, kumi, false);
+        }
+        if c == '\n' {
+            for b in blocks.iter_mut().skip(para) {
+                b.in_column = in_column;
+            }
+            out.any_vertical |= in_column;
+            (para, in_column) = (blocks.len(), false);
+        }
+    }
+    out
+}
+
+/// Mark the characters of `blocks`, which are in order, Tate-chu-yoko in `runs`, and unmark those
+/// of the Kumi blocks among them.
+fn mark_kumi(runs: &mut Vec<TextRun>, blocks: &[HorizontalBlock]) {
+    let mut blocks = blocks.iter().peekable();
+    let mut at = 0;
+    for run in std::mem::take(runs) {
+        let mut rest = run.text.as_str();
+        while !rest.is_empty() {
+            while blocks.next_if(|b| b.chars.end <= at).is_some() {}
+            // The characters up to where a block starts or ends.
+            let next = blocks.peek().copied();
+            let inside = next.filter(|b| b.chars.start <= at);
+            let to = inside.map(|b| b.chars.end).or(next.map(|b| b.chars.start));
+            let cut = to.and_then(|to| rest.char_indices().nth(to - at)).map_or(rest.len(), |(byte, _)| byte);
+            let (piece, after) = rest.split_at(cut);
+            at += piece.chars().count();
+            let tate_chu_yoko = inside.map_or(run.style.tate_chu_yoko, |b| !b.kumi);
+            push_run(runs, piece.to_string(), CharStyle { tate_chu_yoko, ..run.style.clone() });
+            rest = after;
+        }
     }
 }
 
@@ -287,6 +463,8 @@ pub(super) struct TypeState {
     /// Between `Xb` and `XB`: the tab stops of the tab definition read so far.
     tabs: Option<Vec<TabStop>>,
     chars: usize,
+    /// How many horizontal blocks were marked Tate-chu-yoko or unmarked ([`settle_direction`]).
+    horizontal_blocks: usize,
 }
 
 impl Default for TypeState {
@@ -309,6 +487,7 @@ impl Default for TypeState {
             cmaps: vec![],
             tabs: None,
             chars: 0,
+            horizontal_blocks: 0,
         }
     }
 }
@@ -908,13 +1087,13 @@ impl Reader<'_> {
         // A break read before these characters keeps the direction and paragraph attributes it was
         // read with, and is the story's first character when nothing came before it.
         let brk = t.pending_break.take();
-        if t.runs.is_empty() {
-            t.vertical = brk.as_ref().map_or(st.vertical, |b| b.vertical);
+        if let Some(b) = &brk {
+            t.add_direction(b.vertical, 1);
         }
-        t.direction_changed |= st.vertical != t.vertical || brk.as_ref().is_some_and(|b| b.vertical != t.vertical);
+        t.add_direction(st.vertical, decoded.chars().count());
         let gs = &self.gs;
         let mut style = st.style.clone();
-        style.tate_chu_yoko |= st.kumi_recorded && !t.vertical;
+        style.tate_chu_yoko |= st.kumi_recorded && !st.vertical;
         // Characters in modes 4 to 7 make the whole text object the mask, not each run (§5.7); 7
         // paints nothing, nor does 3 (invisible).
         t.clips |= (4..=7).contains(&st.render);
@@ -1002,7 +1181,8 @@ impl Reader<'_> {
         if t.kind == 1 && (t.past_limit || all_areas > placed.len()) {
             self.warn(LINKED_AREAS_LEFT_OUT);
         }
-        if t.direction_changed {
+        let (vertical, direction_left_out) = settle_direction(&mut t.runs, &t.directions, &mut self.type_state.horizontal_blocks);
+        if direction_left_out {
             self.warn(DIRECTION_CHANGE_LEFT_OUT);
         }
         // A copy on `%_` lines is not the type the document shows.
@@ -1029,7 +1209,7 @@ impl Reader<'_> {
             // Point type has no type path to paint.
             obj.type_path_paint = paint.filter(|_| !matches!(kind, TextKind::Point)).map(Box::new);
             obj.kind = kind;
-            obj.vertical = t.vertical;
+            obj.vertical = vertical;
             obj.xf = to_doc * m * FLIP;
             match story.take() {
                 Some((runs, paras)) => {

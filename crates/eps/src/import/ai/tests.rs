@@ -6160,18 +6160,10 @@ fn legacy_type_keeps_its_writing_direction() {
     assert!(bounds.height() > bounds.width(), "{bounds:?}");
     assert!(bounds.x0 < 10.0 && bounds.x1 > 10.0, "{bounds:?}");
     assert!((bounds.y0 - 50.0).abs() < 1.0 && bounds.y1 > 60.0, "{bounds:?}");
-    // A text object keeps the direction in force at its first character, with a warning when a later
-    // character has another; the mode lasts into the next text object.
+    // A direction that changes inside a text object lasts into the next one.
     let changed = point_type("1 TV", "First").replace("TO\n", "0 TV\n(Second) Tx\nTO\n");
-    let r = legacy_read(&format!("{changed}{}", point_type("", "Next")));
-    let changed = art_texts(&r.doc);
-    assert!(changed[0].vertical);
-    assert_eq!(changed[0].plain_text(), "FirstSecond");
-    assert!(!changed[1].vertical);
-    assert_eq!(r.warnings, [DIRECTION_CHANGE_LEFT_OUT]);
-    // A direction that changes and changes back also warns.
-    let back = point_type("", "a").replace("TO\n", "1 TV\n(b) Tx\n0 TV\n(c) Tx\nTO\n");
-    assert_eq!(legacy_read(&back).warnings, [DIRECTION_CHANGE_LEFT_OUT]);
+    let texts = legacy_texts(&format!("{changed}{}", point_type("", "Next")));
+    assert_eq!((texts.len(), texts[0].vertical, texts[1].vertical), (2, true, false));
     // A `TV` that no character follows does not warn, and an object with no characters opens no
     // type, while its `TV` lasts into the next object.
     let trailing = point_type("", "a").replace("TO\n", "1 TV\nTO\n");
@@ -6184,16 +6176,127 @@ fn legacy_type_keeps_its_writing_direction() {
     let after = point_type("", "Hi").replace("TO\n", "1 TV\nTO\n");
     let after = legacy_texts(&format!("{after}{}", point_type("", "Next")));
     assert_eq!((after[0].vertical, after[1].vertical), (false, true));
-    // An overflow break (`(\r) TX`) keeps the direction in force where it was read: at the start of
-    // the story it sets the object's direction, and later it warns when that differs.
-    let leading = legacy_read(&point_type("1 TV\n(\\r) TX\n0 TV", "Body"));
-    let leading = (art_texts(&leading.doc), leading.warnings);
-    assert_eq!((leading.0[0].vertical, leading.0[0].plain_text().as_str()), (true, "\nBody"));
-    assert_eq!(leading.1, [DIRECTION_CHANGE_LEFT_OUT]);
-    let inside = legacy_read(&point_type("", "a").replace("TO\n", "1 TV\n(\\r) TX\n0 TV\n(b) Tx\nTO\n"));
-    let inside = (art_texts(&inside.doc), inside.warnings);
-    assert_eq!((inside.0[0].vertical, inside.0[0].plain_text().as_str()), (false, "a\nb"));
-    assert_eq!(inside.1, [DIRECTION_CHANGE_LEFT_OUT]);
+    // The type opens in the direction of the characters that show: a paragraph break or a space set
+    // in the other direction changes nothing, wherever it is.
+    let inside = point_type("", "a").replace("TO\n", "1 TV\n(\\r) TX\n( ) Tx\n0 TV\n(b) Tx\nTO\n");
+    for (art, text) in [(point_type("1 TV\n(\\r) TX\n0 TV", "Body"), "\nBody"), (inside, "a\n b")] {
+        let r = legacy_read(&art);
+        let texts = art_texts(&r.doc);
+        assert_eq!((texts[0].vertical, texts[0].plain_text().as_str()), (false, text), "{art}");
+        assert_eq!(texts[0].runs.iter().filter(|r| r.style.tate_chu_yoko).count(), 0, "{art}");
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    }
+    // So does a control character.
+    let (control, _) = mixed_directions("(Body) Tx\n1 TV", "\\003", false);
+    assert!(!control.vertical);
+    // Type with no character that shows opens in the direction of its first one.
+    let spaces = legacy_texts(&point_type("1 TV\n( ) Tx\n0 TV", " "));
+    assert_eq!((spaces.len(), spaces[0].vertical), (1, true));
+}
+
+/// The text object of [`point_type`] with `attrs` and `text`, and its runs' characters, each with
+/// whether it is marked Tate-chu-yoko. `warns`: reading it gives [`DIRECTION_CHANGE_LEFT_OUT`]
+/// and no other warning; else it gives none.
+fn mixed_directions(attrs: &str, text: &str, warns: bool) -> (vectorcraft_doc::TextObject, Vec<(String, bool)>) {
+    let r = legacy_read(&point_type(attrs, text));
+    let expected: &[&str] = if warns { &[DIRECTION_CHANGE_LEFT_OUT] } else { &[] };
+    assert_eq!(r.warnings, expected, "{attrs}");
+    let mut texts = art_texts(&r.doc);
+    assert_eq!(texts.len(), 1, "{attrs}");
+    let t = texts.remove(0);
+    let runs = t.runs.iter().map(|r| (r.text.clone(), r.style.tate_chu_yoko)).collect();
+    (t, runs)
+}
+
+/// A text object whose writing direction (`TV`, §15.3.4) changes opens vertical, with its short
+/// horizontal blocks set across the column as a Kumi block (`Ty`) is.
+#[test]
+fn legacy_type_with_both_writing_directions_opens_vertical_with_horizontal_blocks() {
+    let run = |text: &str, kumi: bool| (text.to_string(), kumi);
+    // The block is laid out as the same characters in a Kumi block are.
+    let (mixed, runs) = mixed_directions("1 TV\n(A) Tx\n0 TV\n(1998) Tx\n1 TV", "B", false);
+    assert!(mixed.vertical);
+    assert_eq!(runs, [run("A", false), run("1998", true), run("B", false)]);
+    let (kumi, _) = mixed_directions("1 TV\n(A) Tx\n1 Ty\n(1998) Tx\n0 Ty", "B", false);
+    assert_eq!(legacy_origins(&mixed), legacy_origins(&kumi));
+    // Horizontal type first: the object is vertical all the same.
+    let (first, runs) = mixed_directions("0 TV\n(12) Tx\n1 TV\n(A\\r) Tx\n0 TV\n(34) Tx\n1 TV", "B", false);
+    assert!(first.vertical);
+    assert_eq!(runs, [run("12", true), run("A\n", false), run("34", true), run("B", false)]);
+    // The spaces around a block and the break that ends its paragraph stay in the column, and the
+    // spaces inside it are part of it. A multibyte character counts once.
+    let (_, runs) = mixed_directions("1 TV\n(A) Tx\n0 TV\n( No. \\351 \\r ) Tx\n1 TV", "B", false);
+    assert_eq!(runs, [run("A ", false), run("No. \u{e9}", true), run(" \n B", false)]);
+    // The characters of a block keep their own styles, and linked areas and type on a path open
+    // the same way.
+    let area = |x: f64| format!("1 0 0 1 {x} 0 0 Tp\n{}n\nTP\n", rect_path(x, 0.0, x + 50.0, 40.0));
+    let story = "0 Tr\n1 TV\n(A) Tx\n0 TV\n/_Helvetica 12 Tf\n(1) Tx\n/_Helvetica 9 Tf\n(2) Tx\n1 TV\nTO\n";
+    let on_path = "2 To\n1 0 0 1 0 0 0 Tp\n10 10 m\n110 10 L\nN\nTP\n";
+    let texts = legacy_texts(&format!("1 To\n{}{}{story}{on_path}{story}", area(0.0), area(60.0)));
+    assert_eq!(texts.iter().map(|t| t.vertical).collect::<Vec<_>>(), [true, true, true]);
+    // One frame of the linked areas holds their story.
+    let stories: Vec<_> = texts.iter().filter(|t| t.plain_text() == "A12").collect();
+    assert_eq!(stories.len(), 2);
+    for t in stories {
+        let runs: Vec<_> = t.runs.iter().map(|r| (r.text.as_str(), r.style.size, r.style.tate_chu_yoko)).collect();
+        assert_eq!(runs.get(1..), Some(&[("1", 12.0, true), ("2", 9.0, true)][..]), "{runs:?}");
+    }
+}
+
+/// A horizontal block longer than eight half-width characters, a paragraph of horizontal type alone
+/// and more blocks than the reader marks in a file stay unmarked: the text object opens in the
+/// direction of its first character, with a warning.
+#[test]
+fn legacy_type_keeps_its_first_direction_when_a_horizontal_block_does_not_fit() {
+    let run = |text: &str, kumi: bool| (text.to_string(), kumi);
+    let (eight, runs) = mixed_directions("1 TV\n(A) Tx\n0 TV", "12/31/98", false);
+    assert!(eight.vertical);
+    assert_eq!(runs, [run("A", false), run("12/31/98", true)]);
+    // The short blocks of vertical type are marked all the same.
+    let (nine, runs) = mixed_directions("1 TV\n(A) Tx\n0 TV\n(12) Tx\n1 TV\n(B) Tx\n0 TV", "nine char", true);
+    assert!(nine.vertical);
+    assert_eq!(runs, [run("A", false), run("12", true), run("Bnine char", false)]);
+    let (nine, runs) = mixed_directions("0 TV\n(nine char) Tx\n1 TV\n(A) Tx\n0 TV", "12", true);
+    assert!(!nine.vertical);
+    assert_eq!(runs, [run("nine charA12", false)]);
+    // A full-width character counts as two, and a variation selector (which this font's code for
+    // U+9375 is read with) counts as none.
+    let cjk = "1 TV\n(A) Tx\n0 TV\n/_HeiseiMin-W3-83pv-RKSJ-H 12 Tf";
+    for (code, count, kumi) in [("\\202\\240", 4, true), ("\\202\\240", 5, false), ("\\214\\256", 4, true)] {
+        let (_, runs) = mixed_directions(cjk, &code.repeat(count), !kumi);
+        assert_eq!(runs.iter().map(|(_, k)| *k).collect::<Vec<_>>(), [false, kumi], "{code} {count}");
+    }
+    // Lines of horizontal type, marked as a Kumi block or not.
+    for (begin, kumi) in [("0 TV", false), ("0 TV\n1 Ty", true), ("0 TV\n1 TY", true)] {
+        let (lines, runs) = mixed_directions(&format!("{begin}\n(Name\\rPhone) Tx\n0 Ty\n0 TY\n(\\r) Tx\n1 TV"), "A", true);
+        assert!(!lines.vertical, "{begin}");
+        let expected = if kumi { vec![run("Name\nPhone", true), run("\nA", false)] } else { vec![run("Name\nPhone\nA", false)] };
+        assert_eq!(runs, expected, "{begin}");
+        // After vertical type the line isn't set across the column.
+        let (after, runs) = mixed_directions(&format!("1 TV\n(A\\r) Tx\n{begin}"), "Phone", true);
+        assert!(after.vertical, "{begin}");
+        assert_eq!(runs, [run("A\nPhone", false)], "{begin}");
+    }
+    let (_, runs) = mixed_directions("1 TV\n(A) Tx\n0 TV", &"1\\t".repeat((1 << 16) + 1), true);
+    assert_eq!(runs.len(), 1);
+}
+
+/// A horizontal block that touches a Kumi block is one block with it, as the layout sets them, and
+/// one across a space is not. A Kumi block of horizontal type (`TY`) is a block of any length.
+#[test]
+fn legacy_horizontal_blocks_join_the_kumi_blocks_they_touch() {
+    let run = |text: &str, kumi: bool| (text.to_string(), kumi);
+    let (_, runs) = mixed_directions("1 TV\n1 Ty\n(1234) Tx\n0 Ty\n0 TV\n(5678) Tx\n1 TV", "B", false);
+    assert_eq!(runs, [run("12345678", true), run("B", false)]);
+    let (_, runs) = mixed_directions("1 TV\n1 Ty\n(1234) Tx\n0 Ty\n0 TV\n(56789) Tx\n1 TV", "B", true);
+    assert_eq!(runs, [run("1234", true), run("56789B", false)]);
+    let (_, runs) = mixed_directions("1 TV\n1 Ty\n(1234) Tx\n0 Ty\n0 TV\n( 56789) Tx\n1 TV", "B", false);
+    assert_eq!(runs, [run("1234", true), run(" ", false), run("56789", true), run("B", false)]);
+    let (_, runs) = mixed_directions("0 TV\n(7 ) Tx\n1 TV\n1 Ty\n(12345678) Tx\n0 Ty", "B", false);
+    assert_eq!(runs, [run("7", true), run(" ", false), run("12345678", true), run("B", false)]);
+    let (recorded, runs) = mixed_directions("1 TV\n(A) Tx\n0 TV\n1 TY\n(eleven char) Tx\n0 TY\n1 TV", "B", false);
+    assert!(recorded.vertical);
+    assert_eq!(runs, [run("A", false), run("eleven char", true), run("B", false)]);
 }
 
 /// An overflow break (`(\r) TX`) that type follows ends a paragraph as `(\r) Tx` does: an empty
