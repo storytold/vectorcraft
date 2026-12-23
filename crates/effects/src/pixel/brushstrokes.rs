@@ -17,7 +17,7 @@ use craft_geom::{Point, Vec2};
 
 use super::edges::sobel;
 use super::pixelate::{Place, cell, rand, value_noise};
-use super::strokegrid::{Grid, brightest, byte, toned};
+use super::strokegrid::{AROUND, Grid, brightest, byte, toned};
 use super::texture::{Tones, luma, premultiply, smooth_noise, straight};
 use super::{PixelSpace, blur_plane, gaussian, pick, to16};
 
@@ -295,8 +295,6 @@ pub(super) fn edges(px: &[[u8; 4]], w: usize, h: usize, place: &Place, sigma: f6
 
 /// The cells two away from a cell: a stroke two cells wide stands out against them.
 const BEYOND: [(isize, isize); 4] = [(0, -2), (-2, 0), (2, 0), (0, 2)];
-/// The cells beside a cell and at its corners.
-const AROUND: [(isize, isize); 8] = [(-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)];
 
 /// `a` with the share `t` (0..1) of `b`.
 fn blend(a: u8, b: u8, t: f32) -> u8 {
@@ -323,14 +321,16 @@ pub(super) fn accented_edges(px: &mut [[u8; 4]], w: usize, h: usize, space: &Pix
     let Some(place) = Place::new(space, w, h) else { return };
     let Some(mut grid) = Grid::new(px, w, h, &place) else { return };
     grid.rgb = grid.median(&grid.rgb, grid.window(smoothness.clamp(1.0, 15.0)));
-    let near = grid.extremes(&grid.tones(), grid.window(width.clamp(1.0, 14.0) + 1.0));
+    // Where cells are too wide for the bands, bands of two cells are drawn fainter.
+    let band = width.clamp(1.0, 14.0) + 1.0;
+    let near = grid.extremes(&grid.tones(), grid.window(band).max(2));
+    let faint = (0.5 * grid.cells(band)).min(1.0);
     // Dark lines cover the picture sooner than light ones, so they take less.
     let from = brightness.clamp(0.0, 50.0) - 25.0;
-    let gain = (if from > 0.0 { 0.25 } else { 0.12 } * from) as f32;
+    let gain = (if from > 0.0 { 0.25 } else { 0.12 } * from * faint) as f32;
     for (c, (low, high)) in grid.rgb.iter_mut().zip(near) {
         let d = f32::from(high.saturating_sub(low));
-        // The colors of partly covered cells are rounded by up to 1 either way.
-        if d > 2.0 {
+        if d > 0.0 {
             *c = toned(*c, f32::from(brightest(*c)) + gain * d);
         }
     }
@@ -353,7 +353,7 @@ pub(super) fn angled_strokes(
     // The blend is half the tones wide, so the ends of the range leave one direction only.
     let split = -0.25 + 1.5 * (balance / 100.0).clamp(0.0, 1.0);
     let strokes = grid.averaged(&two_way(&grid, [right, left], len, split), &[(1, 0)]);
-    grid.rgb = grid.sharpened(&strokes, &BEYOND, 0.5 * sharpness.clamp(0.0, 10.0));
+    grid.rgb = grid.sharpened(&strokes, &BEYOND, 0.5 * sharpness.clamp(0.0, 10.0) * f64::from(grid.fine()));
     grid.paint(px);
 }
 
@@ -372,7 +372,7 @@ pub(super) fn crosshatch(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSp
         // the picture stays in its place.
         let side = if pass % 2 == 0 { 1 } else { -1 };
         let wide = grid.averaged(&both, &[(side, 0), (0, side), (side, side)]);
-        grid.rgb = grid.sharpened(&wide, &BEYOND, 0.7 * sharpness.clamp(0.0, 20.0));
+        grid.rgb = grid.sharpened(&wide, &BEYOND, 0.7 * sharpness.clamp(0.0, 20.0) * f64::from(grid.fine()));
     }
     grid.paint(px);
 }
@@ -414,10 +414,11 @@ pub(super) fn ink_outlines(px: &mut [[u8; 4]], w: usize, h: usize, space: &Pixel
     for (c, d) in grid.rgb.iter_mut().zip(&drawn) {
         *c = std::array::from_fn(|k| blend(c[k], d[k], 0.75));
     }
-    grid.rgb = grid.sharpened(&grid.rgb, &AROUND, 1.5);
+    let fine = grid.fine();
+    grid.rgb = grid.sharpened(&grid.rgb, &AROUND, 1.5 * f64::from(fine));
     let [near, far] = [3, 5].map(|n| grid.extremes(&clean, n));
     // How strongly a difference in tone is drawn as an edge.
-    let edge = |d: u8| ((f32::from(d) - 40.0) / 50.0).clamp(0.0, 1.0);
+    let edge = |d: u8| ((f32::from(d) - 40.0) / 50.0).clamp(0.0, 1.0) * fine;
     for (i, c) in grid.rgb.iter_mut().enumerate() {
         let own = clean[i][0];
         let line = edge(near[i].1.saturating_sub(own));

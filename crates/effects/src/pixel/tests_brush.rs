@@ -90,11 +90,31 @@ fn an_antialiased_disc_of_one_color_keeps_it() {
         let a = (16.0 - r + 0.5).clamp(0.0, 1.0);
         [99.0, 123.0, 133.0, 255.0].map(|v| (v * a).round() as u8)
     });
-    for id in ["accentedEdges", "darkStrokes", "inkOutlines", "sumiE"] {
-        let d = run(id, json!({"smoothness": 1, "edgeBrightness": 50}), &src, w);
-        for (i, (a, b)) in d.iter().zip(&src).enumerate().filter(|(_, (_, b))| b[3] == 255) {
-            assert_eq!(a, b, "{id} at {i}");
+    let most = json!({"smoothness": 1, "edgeBrightness": 50, "sharpness": 20, "strength": 3, "sprayRadius": 25, "contrast": 30});
+    for id in ALL {
+        for p in [json!({}), most.clone()] {
+            let d = run(id, p.clone(), &src, w);
+            for (i, (a, b)) in d.iter().zip(&src).enumerate().filter(|(_, (_, b))| b[3] == 255) {
+                assert_eq!(a, b, "{id} {p} at {i}");
+            }
         }
+    }
+}
+
+/// Where a pixel is four points wide, as in a view zoomed out, lines a cell wide are drawn
+/// fainter, so they change the picture about as much as at full size.
+#[test]
+fn lines_are_fainter_where_pixels_are_wide() {
+    let square = |n: usize| image(n, n, |x, y| gray(if (n / 3..2 * n / 3).contains(&x) && (n / 3..2 * n / 3).contains(&y) { 60 } else { 210 }));
+    for id in ["accentedEdges", "inkOutlines"] {
+        let change = |n: usize| {
+            let (src, px) = (square(n), 96.0 / n as f64);
+            let space = PixelSpace { px, to_doc: Affine::scale(px), center: Point::new(48.0, 48.0), ..space(96, 96) };
+            let d = run_in(id, json!({"darkIntensity": 0, "lightIntensity": 0}), &src, n, &space);
+            d.iter().zip(&src).map(|(a, b)| f64::from(a[0].abs_diff(b[0]))).sum::<f64>() / src.len() as f64
+        };
+        let (full, small) = (change(96), change(24));
+        assert!(small > 0.5 * full && small < 2.0 * full, "{id}: {full} at full size, {small} at a quarter");
     }
 }
 

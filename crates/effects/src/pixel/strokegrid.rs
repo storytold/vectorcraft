@@ -1,7 +1,8 @@
 //! The grid of 1-point cells the Brush Strokes filters paint on ([`Grid`]).
 //!
 //! The filters work on neighboring cells instead of neighboring pixels, so their strokes and
-//! lines are as thick at any resolution. A cell holds the object's straight color averaged by
+//! lines are as thick at any resolution of 72 ppi or more. Below that a cell is a pixel, and the
+//! lines are drawn fainter instead ([`Grid::fine`]). A cell holds the object's straight color averaged by
 //! coverage. Cells without paint take no part in anything: no filter mixes in what lies beyond the
 //! object or beyond the raster, and the object keeps its coverage.
 
@@ -13,8 +14,11 @@ use super::pixelate::Place;
 /// too coarse to use.
 const LEAST_COVER: u64 = 8;
 
-/// An object is of a single tone when its firm cells differ by no more than this.
+/// An object is of a single tone when its cells differ by no more than this.
 const PLAIN_SPREAD: u8 = 3;
+
+/// The cells beside a cell and at its corners.
+pub(super) const AROUND: [(isize, isize); 8] = [(-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)];
 
 /// The lightest tone of the dark half of the tones.
 const MIDDLE: usize = 127;
@@ -37,9 +41,6 @@ pub(super) struct Grid<'a> {
     pub(super) rgb: Vec<[u8; 3]>,
     /// Whether each cell holds paint.
     solid: Vec<bool>,
-    /// Whether each cell is covered at least half as much as the most covered one. The color of a
-    /// cell with less paint, as along an antialiased outline, is too coarse to compare.
-    firm: Vec<bool>,
     /// Whether the object was of a single tone to start with.
     plain: bool,
 }
@@ -74,15 +75,46 @@ impl<'a> Grid<'a> {
             }
         }
         let solid = sums.iter().map(|s| s[3] > 0 && s[3] >= LEAST_COVER * s[4]).collect();
-        let rgb: Vec<[u8; 3]> =
-            sums.iter().map(|s| [s[0], s[1], s[2]].map(|v| (v * 255 + s[3] / 2).checked_div(s[3]).unwrap_or(0).min(255) as u8)).collect();
-        let cover = |s: &[u64; 5]| s[3].checked_div(s[4]).unwrap_or(0);
-        let most = sums.iter().map(cover).max().unwrap_or(0);
-        let firm: Vec<bool> = sums.iter().map(|s| most > 0 && 2 * cover(s) >= most).collect();
-        let tones = rgb.iter().zip(&firm).filter(|(_, firm)| **firm).map(|(c, _)| brightest(*c));
-        let (least, most) = tones.fold((255, 0), |(a, b): (u8, u8), v| (a.min(v), b.max(v)));
-        let plain = most.saturating_sub(least) <= PLAIN_SPREAD;
-        Some(Self { place, w: gw, h: gh, step, phase, anchor, rgb, solid, firm, plain })
+        let rgb = sums.iter().map(|s| [s[0], s[1], s[2]].map(|v| (v * 255 + s[3] / 2).checked_div(s[3]).unwrap_or(0).min(255) as u8)).collect();
+        let cover: Vec<u8> = sums.iter().map(|s| s[3].checked_div(s[4]).unwrap_or(0).min(255) as u8).collect();
+        let mut grid = Self { place, w: gw, h: gh, step, phase, anchor, rgb, solid, plain: false };
+        // Twice, for the cells two in from the paint's edge.
+        for _ in 0..2 {
+            grid.settle(&cover);
+        }
+        let (mut least, mut most) = (255, 0);
+        grid.each(|_, _, i| {
+            let v = brightest(grid.rgb[i]);
+            (least, most) = (v.min(least), v.max(most));
+        });
+        grid.plain = most.saturating_sub(least) <= PLAIN_SPREAD;
+        Some(grid)
+    }
+
+    /// Give each partly covered cell the color of its most covered neighbor when the two differ by
+    /// no more than the rounding of a color stored at that coverage. Along an antialiased outline
+    /// that rounding would show as edges and detail the object doesn't have.
+    fn settle(&mut self, cover: &[u8]) {
+        let mut out = self.rgb.clone();
+        self.each(|x, y, i| {
+            let own = cover[i];
+            if own == 255 {
+                return;
+            }
+            let near = AROUND.iter().filter_map(|(dx, dy)| self.holds(x + dx, y + dy)).filter(|j| cover[*j] > own).max_by_key(|j| cover[*j]);
+            let coarse = 255 / own.max(1) + 1;
+            if let Some(j) = near.filter(|j| self.rgb[i].iter().zip(&self.rgb[*j]).all(|(a, b)| a.abs_diff(*b) <= coarse)) {
+                out[i] = self.rgb[j];
+            }
+        });
+        self.rgb = out;
+    }
+
+    /// How strongly to draw what is a cell or two wide (0..1): less where a pixel, and so a cell,
+    /// is wider than a point, as in a view zoomed out.
+    pub(super) fn fine(&self) -> f32 {
+        let k = (1.0 / self.cell()) as f32;
+        if k.is_finite() { k.clamp(0.0, 1.0) } else { 1.0 }
     }
 
     /// A cell's side in document units.
@@ -202,10 +234,10 @@ impl<'a> Grid<'a> {
         out
     }
 
-    /// Each cell's least and greatest value among the firm cells of `src` in the `size` ×
+    /// Each cell's least and greatest value among the painted cells of `src` in the `size` ×
     /// `size` square about it; (255, 0) where there are none.
     pub(super) fn extremes(&self, src: &[[u8; 1]], size: usize) -> Vec<(u8, u8)> {
-        let start: Vec<(u8, u8)> = src.iter().zip(&self.firm).map(|(v, s)| if *s { (v[0], v[0]) } else { (255, 0) }).collect();
+        let start: Vec<(u8, u8)> = src.iter().zip(&self.solid).map(|(v, s)| if *s { (v[0], v[0]) } else { (255, 0) }).collect();
         if size <= 1 || start.len() != self.solid.len() {
             return start;
         }
