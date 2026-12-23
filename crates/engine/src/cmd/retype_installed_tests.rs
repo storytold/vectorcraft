@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use kurbo::{Affine, BezPath, Shape};
 use serde_json::json;
 use vectorcraft_text::FontDb;
-use vectorcraft_text::retype::shape_key;
+use vectorcraft_text::retype::{Script, shape_key};
 
 use super::{Limits, search, search_within};
 use crate::Session;
@@ -463,7 +463,7 @@ fn an_installed_face_whose_glyphs_match_is_found_and_loaded() {
     assert_eq!(super::found(&db).first().map(|f| f.id()), Some(face.id()));
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 600, "height": 400})).unwrap();
-    let candidates = super::super::candidate_faces(&db, &s.doc().unwrap().doc, &[]);
+    let candidates = super::super::candidate_faces(&db, &s.doc().unwrap().doc, &[], None);
     assert_eq!(candidates.first().map(|f| f.id()), Some(face.id()));
     // Only this database's faces.
     assert!(super::found(&FontDb::with_font_dirs(vec![])).is_empty());
@@ -508,9 +508,9 @@ fn a_loaded_face_of_the_same_names_counts_only_for_the_shapes_it_matches() {
     assert_ne!(loaded.id(), read.id(), "the face loaded first is kept");
     let fit = |ix: &super::super::RetypeIndex, k: usize| !ix.matches(refs[k]).is_empty();
     let index = || super::super::RetypeIndex::build_unloaded(&db, read.clone(), &keys);
-    let (fits, _) = super::still_fit(&db, &read, &loaded, index(), &keys, &[], vec![0, 1], &fit);
+    let (fits, _) = super::still_fit(&db, &read, &loaded, index(), &keys, &[], None, vec![0, 1], &fit);
     assert!(fits.is_empty(), "Inter's R and x are not these");
-    let (fits, _) = super::still_fit(&db, &read, &read, index(), &keys, &[], vec![0, 1], &fit);
+    let (fits, _) = super::still_fit(&db, &read, &read, index(), &keys, &[], None, vec![0, 1], &fit);
     assert_eq!(fits, [0, 1]);
 }
 
@@ -599,7 +599,7 @@ fn faces_past_the_limits_are_skipped_and_counted() {
     let refs: Vec<&BezPath> = shapes.iter().collect();
     let len = files.iter().map(|f| std::fs::metadata(f).unwrap().len()).max().unwrap();
     // Files longer than the limit for one file.
-    let open = Limits { file: u64::MAX, read: u64::MAX, glyphs: usize::MAX, faces: usize::MAX };
+    let open = Limits { file: u64::MAX, read: u64::MAX, glyphs: usize::MAX, faces: usize::MAX, script: None };
     let all = |_: &vectorcraft_text::FontFace| true;
     let small = search_within(&db, &refs, true, Limits { file: len / 2, ..open }, &all).unwrap();
     assert_eq!((small.read, small.skipped, small.faces.len()), (0, 2, 0));
@@ -637,7 +637,7 @@ fn a_file_that_grows_past_the_limits_after_the_listing_is_skipped_and_its_bytes_
     });
     // Bytes for both files as listed: the grown file's reading takes one more than the limit for
     // one file, which leaves too little for the second.
-    let limits = Limits { file: second, read: first + second, glyphs: usize::MAX, faces: usize::MAX };
+    let limits = Limits { file: second, read: first + second, glyphs: usize::MAX, faces: usize::MAX, script: None };
     let token = vectorcraft_doc::cancel::CancelToken::new();
     let all = |_: &vectorcraft_text::FontFace| true;
     let found = vectorcraft_doc::cancel::scope(&token, Some(sink), || search_within(&db, &refs, true, limits, &all)).unwrap();
@@ -654,7 +654,7 @@ fn the_glyph_budget_counts_the_glyphs_drawn() {
     let drawn = vectorcraft_text::retype::encoded_glyphs(&face);
     assert!(drawn < mapped, "{drawn} of {mapped}");
     // A budget below the face's characters and at the glyphs drawn: the face is compared.
-    let open = Limits { file: u64::MAX, read: u64::MAX, glyphs: drawn, faces: usize::MAX };
+    let open = Limits { file: u64::MAX, read: u64::MAX, glyphs: drawn, faces: usize::MAX, script: None };
     let found = search_within(&db, &refs, true, open, &|_| true).unwrap();
     assert_eq!((found.read, found.skipped, found.faces.len()), (1, 0, 1));
 }
@@ -673,6 +673,7 @@ fn a_run_away_from_the_list_hands_in_the_loaded_faces_that_match_with_the_instal
         shapes: whole(glyphs(&db, "Rx")),
         faces: super::Faces::Given(loaded.clone()),
         tolerance: 0.0,
+        script: None,
     };
     let found = search.run_in(&db).unwrap();
     let families: Vec<&str> = found.installed.faces.iter().map(|f| f.family.as_str()).collect();
@@ -687,7 +688,7 @@ fn faces_a_list_turns_down_are_loaded_and_take_no_place() {
     let shapes = glyphs(&db, "k");
     let refs: Vec<&BezPath> = shapes.iter().collect();
     // Two places, and the first face found is turned down: the next two are listed.
-    let found = super::search_listed(&db, &refs, 2, &|f| f.family != "Retype Copy R").unwrap();
+    let found = super::search_listed(&db, &refs, 2, None, &|f| f.family != "Retype Copy R").unwrap();
     let mut families: Vec<&str> = found.faces.iter().map(|f| f.family.as_str()).collect();
     families.sort_unstable();
     assert_eq!(families, ["Retype Copy S", "Retype Copy T"]);
@@ -696,6 +697,38 @@ fn faces_a_list_turns_down_are_loaded_and_take_no_place() {
     // Only the faces listed are compared ahead of the other loaded faces later.
     let ahead: Vec<String> = super::found(&db).iter().map(|f| f.family.clone()).collect();
     assert!(ahead.iter().any(|f| f == "Retype Copy S") && !ahead.iter().any(|f| f == "Retype Copy R"), "{ahead:?}");
+}
+
+#[test]
+fn a_script_limits_the_installed_fonts_read_and_the_characters_compared() {
+    use vectorcraft_text::test_fonts::{TWO_SCRIPT_FAMILY, two_script_font};
+    // Each case reads fonts of its own: a Latin one, and one made for Japanese with a Latin A drawn
+    // as one and 日 drawn as a V.
+    let run = |tag: &str, script: Option<Script>, text: &str| {
+        let latin = format!("Retype Script {tag}");
+        let (_, files) = installed(&format!("script-{tag}"), &[&latin]);
+        let dir = files[0].parent().unwrap().to_path_buf();
+        std::fs::write(dir.join("two-script.ttf"), two_script_font().unwrap()).unwrap();
+        let db = FontDb::with_font_dirs(vec![dir]);
+        let shapes = glyphs(&db, text);
+        let refs: Vec<&BezPath> = shapes.iter().collect();
+        let found = super::search_listed(&db, &refs, 96, script, &|_| true).unwrap();
+        let mut families: Vec<String> = found.faces.iter().map(|f| f.family.clone()).collect();
+        families.sort_unstable();
+        (families, found.read, found.skipped, latin)
+    };
+    let (families, read, skipped, latin) = run("all", None, "V");
+    assert_eq!((families, read, skipped), (vec![latin, TWO_SCRIPT_FAMILY.to_string()], 2, 0));
+    // The Latin font is not read for Japanese, and is not counted as skipped.
+    let (families, read, skipped, _) = run("japanese", Some(Script::Japanese), "V");
+    assert_eq!((families, read, skipped), (vec![TWO_SCRIPT_FAMILY.to_string()], 1, 0));
+    let (families, read, skipped, _) = run("japanese-a", Some(Script::Japanese), "A");
+    assert_eq!((families, read, skipped), (vec![], 1, 0), "its A is a Latin letter");
+    // Both have Latin letters; the V of the Japanese one is not one of them.
+    let (families, read, skipped, latin) = run("roman", Some(Script::Roman), "V");
+    assert_eq!((families, read, skipped), (vec![latin], 2, 0));
+    let (families, read, skipped, latin) = run("roman-a", Some(Script::Roman), "A");
+    assert_eq!((families, read, skipped), (vec![latin, TWO_SCRIPT_FAMILY.to_string()], 2, 0));
 }
 
 #[test]
@@ -1168,7 +1201,7 @@ fn files_past_the_glyph_budget_are_skipped_without_being_read() {
     // The second file holds no font after the listing: had it been read, it would give no face
     // to skip.
     std::fs::write(&files[1], vec![0u8; len(&files[1]) as usize]).unwrap();
-    let limits = Limits { file: u64::MAX, read: u64::MAX, glyphs: drawn, faces: usize::MAX };
+    let limits = Limits { file: u64::MAX, read: u64::MAX, glyphs: drawn, faces: usize::MAX, script: None };
     let found = search_within(&db, &refs, true, limits, &|_| true).unwrap();
     assert_eq!((found.read, found.skipped, found.faces.len()), (1, 1, 1));
 }
@@ -1187,6 +1220,7 @@ fn a_run_away_from_the_command_hands_in_the_loaded_faces_past_the_ones_compared_
         shapes: whole(shapes.clone()),
         faces: super::Faces::Given(faces),
         tolerance: 0.0,
+        script: None,
     };
     let found = search.run_in(&db).unwrap();
     assert!(found.installed.faces.iter().any(|f| f.family == "Retype Run Rest 0"), "the loaded copy is handed in");
@@ -1196,10 +1230,16 @@ fn a_run_away_from_the_command_hands_in_the_loaded_faces_past_the_ones_compared_
     // A face compared first that matches is handed in too, as loading others may move it past
     // the faces the command compares first.
     let copy: Vec<_> = db.loaded_faces().into_iter().filter(|f| f.family == "Retype Run Rest 0").collect();
-    let found =
-        super::RetypeSearch { images: None, command: "type.retype", doc: 1, shapes: whole(shapes), faces: super::Faces::Given(copy), tolerance: 0.0 }
-            .run_in(&db)
-            .unwrap();
+    let search = super::RetypeSearch {
+        images: None,
+        command: "type.retype",
+        doc: 1,
+        shapes: whole(shapes),
+        faces: super::Faces::Given(copy),
+        tolerance: 0.0,
+        script: None,
+    };
+    let found = search.run_in(&db).unwrap();
     assert_eq!(found.installed.faces.first().map(|f| f.family.as_str()), Some("Retype Run Rest 0"));
 }
 
@@ -1215,14 +1255,17 @@ fn a_full_list_counts_skipped_installed_faces_only_when_a_shape_would_start_a_se
     // A hyphen is plain: it fills the list and would start no search, so nothing is skipped.
     let hyphen = glyphs(&db, "-");
     let refs: Vec<&BezPath> = hyphen.iter().collect();
-    let (ranked, found) = super::super::fonts::rank_fonts(&db, faces.clone(), &refs, &[], true, None).unwrap();
+    let (ranked, found) = super::super::fonts::rank_fonts(&db, faces.clone(), &refs, &[], None, true, None).unwrap();
     assert_eq!(ranked.len(), super::super::fonts::MAX_COUNT);
     assert_eq!((found.read, found.skipped), (0, 0));
     // A shape that is not plain would: the installed face counts as skipped.
     let shapes = glyphs(&db, "-q");
     let refs: Vec<&BezPath> = shapes.iter().collect();
-    let (_, found) = super::super::fonts::rank_fonts(&db, faces, &refs, &[], true, None).unwrap();
+    let (_, found) = super::super::fonts::rank_fonts(&db, faces, &refs, &[], None, true, None).unwrap();
     assert_eq!((found.read, found.skipped), (0, 1));
+    // The installed font is not made for Japanese, so a search of that script skips none.
+    assert_eq!(super::unloaded(&db, Some(Script::Roman)).unwrap().len(), 1);
+    assert_eq!(super::unloaded(&db, Some(Script::Japanese)).unwrap().len(), 0);
     assert!(unloaded(&db, "Retype Copy Full"));
 }
 

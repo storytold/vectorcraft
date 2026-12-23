@@ -1934,7 +1934,7 @@ fn lines_in_family(s: &Session, g: u64, family: Option<&str>) -> Vec<super::Line
     let db = vectorcraft_text::FontDb::global();
     let wanted = pieces.iter().filter_map(|pc| vectorcraft_text::retype::shape_key(&pc.path)).collect();
     let fonts: Vec<String> = family.into_iter().map(str::to_string).collect();
-    let index = super::RetypeIndex::build(db, super::candidate_faces(db, d, &fonts), &wanted);
+    let index = super::RetypeIndex::build(db, super::candidate_faces(db, d, &fonts, None), &wanted);
     // Every match, as Retype reads them: the first MAX_CANDIDATES can all be faces drawn alike.
     let first = index.all_matches(&pieces[0].path);
     let face = match family {
