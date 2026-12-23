@@ -302,6 +302,15 @@ fn supported_versions_open_to_the_same_drawing() {
 }
 
 #[test]
+fn a_file_whose_layer_list_is_not_found_opens_with_a_warning() {
+    for version in [9u8, 10] {
+        let doc = read(&synth::without_layer_list(version), Limits::default()).unwrap_or_else(|e| panic!("v{version}: {e}"));
+        assert!(doc.layers.is_empty(), "v{version}");
+        assert_eq!(doc.warnings, ["no layers were found, so no art was read (1)"], "v{version}");
+    }
+}
+
+#[test]
 fn old_freehand_versions_are_refused() {
     let tail = "VectorCraft opens FreeHand 8 to MX (11); open it in a newer FreeHand and save, or export it as EPS, PDF or AI";
     for (magic, n) in

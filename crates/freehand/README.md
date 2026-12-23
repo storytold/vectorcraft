@@ -44,6 +44,7 @@ perspective, extrusion, shadows, glows and other filters are not applied. Guides
 Glyph positions stored for text on a path (`PathTextLineInfo`) are skipped in versions 9 to 11.
 The record is 46 bytes in the FreeHand 9 and MX files that were checked. Version 10 is
 read with the same size, but no FreeHand 10 file with such a record was available to check.
+A file whose layers cannot be found opens with empty pages and a warning.
 Records that no layer reaches (unused swatches, a symbol master that is never instanced) are
 not drawn. Sizes that the description does not fix refuse the file instead of guessing.
 
@@ -107,8 +108,8 @@ is not.
 ## Provenance and clean-room
 
 FreeHand has no file-format specification we can use. The initial reader was built from a
-written description of the format. Later FreeHand 9 and MX compatibility adjustments were checked
-by inspecting existing files locally. All fixtures checked into this repository are synthetic.
+written description of the format. Later FreeHand 9, 10 and MX compatibility adjustments were
+checked by inspecting existing files locally. All fixtures checked into this repository are synthetic.
 
 * **No FreeHand or Adobe software.** FreeHand and Adobe applications were never downloaded,
   installed, run, scripted or disassembled to develop the reader. The checked-in tests use
@@ -118,8 +119,9 @@ by inspecting existing files locally. All fixtures checked into this repository 
   LibreOffice/DLP, <https://git.libreoffice.org/libfreehand> at
   `85ac573dae4dd4569dc4ad2e12b3a4b80fb4a5c2`) and re-described in our own words before this Rust
   was written. No code was translated or copied.
-* **Checked locally, not committed.** The reader was checked against a FreeHand 9 file and a
-  collection of MX files their owners supplied for local testing. Those files are not in this repository.
+* **Checked locally, not committed.** The reader was checked against FreeHand 9 files, one
+  FreeHand 10 file and a collection of MX files their owners supplied for local testing. Those
+  files are not in this repository.
 
 ## Validation
 

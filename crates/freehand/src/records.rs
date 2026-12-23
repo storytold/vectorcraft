@@ -675,8 +675,9 @@ fn block(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
         }
         ids.get(5).copied().unwrap_or(0)
     } else if x.version == 10 {
-        let _ = x.c.u16()?;
-        let mut ids = [0u32; 21];
+        // The sixth id is the layer list, as in the other versions, and the seventh is the current
+        // layer. The first slot is an id too, so it can hold the escaped form.
+        let mut ids = [0u32; 22];
         for slot in &mut ids {
             *slot = x.c.id()?;
         }
@@ -1524,6 +1525,22 @@ mod tests {
             let mut ctx = Ctx { c: &mut cursor, version, limits: &Limits::default(), nodes: 0, items: 0 };
             assert!(matches!(read_one(&mut ctx, "PathTextLineInfo"), Ok(Rec::None)), "v{version}");
             assert!(matches!(read_one(&mut ctx, "AttributeHolder"), Ok(Rec::Holder { parent: 0, value: 7 })), "v{version}");
+        }
+    }
+
+    #[test]
+    fn a_version_10_block_with_an_escaped_first_id_keeps_the_layer_list() {
+        for first in [&[0, 7][..], &[0xff, 0xff, 0xf0, 0x00]] {
+            let mut bytes = first.to_vec();
+            for id in 2..=22u16 {
+                bytes.extend_from_slice(&id.to_be_bytes());
+            }
+            bytes.extend_from_slice(&[0; 5]);
+            bytes.extend_from_slice(&[0, 0, 0, 7]);
+            let mut cursor = Cur::new(&bytes);
+            let mut ctx = Ctx { c: &mut cursor, version: 10, limits: &Limits::default(), nodes: 0, items: 0 };
+            assert!(matches!(read_one(&mut ctx, "Block"), Ok(Rec::Block { layers: 6 })), "{first:?}");
+            assert!(matches!(read_one(&mut ctx, "AttributeHolder"), Ok(Rec::Holder { parent: 0, value: 7 })), "{first:?}");
         }
     }
 
