@@ -777,8 +777,8 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 - **Implemented:** limiting snapping to the active artboard or to the isolated group (#10310).
 - **Missing:** floating-panel parity is unverified
   (the Control bar's Snapping quick access and View › Snapping submenu are done, see [ui-parity.md](ui-parity.md)). The Smart Guides snapping tolerance and 30.0's Snap to
-  Tangent and Snap to Perpendicular are done. Not yet checked: snapping to the endpoints, midpoints and centers of
-  rotated objects and the reworked Snap to Pixel feedback. Artboard colors in exports and print are done (#4991).
+  Tangent and Snap to Perpendicular are done, and so is snapping to the endpoints, midpoints and centers of rotated
+  objects. Not yet checked: the reworked Snap to Pixel feedback. Artboard colors in exports and print are done (#4991).
 - **Done:** The Artboard tool's canvas context menu includes Cut, Copy, Paste, Undo, Redo, New Artboard, Duplicate Artboards,
   Rename, Delete Artboards, Delete Empty Artboards, Select All Artboards, Lock and Unlock Artboards, Rearrange,
   Fit to Artwork Bounds, Switch Orientation, Artboard Options and Export, with selection and document state controlling
@@ -1023,9 +1023,9 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 ## G17 Ecosystem: third-party plug-ins
 
 - **Missing:** Illustrator's ecosystem is a C++ plug-in SDK and a large commercial plug-in market. VectorCraft
-  has sandboxed WebAssembly plug-ins for object filters, live effects, file formats it writes or reads and panels
-  ([plugins.md](plugins.md)) and MCP; missing are tool plug-ins, a drawing surface a panel paints itself, a plug-in
-  directory and any third-party plug-ins (#710).
+  has sandboxed WebAssembly plug-ins for object filters, live effects, file formats it writes or reads, panels and
+  tools ([plugins.md](plugins.md)) and MCP; missing are a drawing surface a panel paints itself, a plug-in directory
+  and any third-party plug-ins (#710).
 - **Done:** API 7 object filters can declare active-layer or document input. Last Filter uses the current selection.
 - **Done:** panel plug-ins (`"kind": "panel"`). A plug-in has a panel of its own, `plugin:<id>`, that Window ›
   Plug-ins shows and hides as the Window menu does the other panels; it floats, docks and tabs. The plug-in declares

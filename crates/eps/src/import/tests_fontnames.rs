@@ -69,19 +69,18 @@ fn a_missing_font_keeps_the_hyphenated_part_of_its_family() {
     assert_eq!(crate::family_style("Black-Ops-One"), ("Black Ops One".to_string(), "Regular".to_string()));
     // Shown type and the `.ai` text readers name the font the same way. With 28 Days Later
     // installed, the family comes in its installed spelling and the PostScript name is kept as
-    // well, so only the family, ignoring case, and the style are compared; the made-up names are
-    // installed nowhere.
+    // well, so only the family, ignoring case, and the style are compared. The made-up names are
+    // installed nowhere and are kept, since their family and style don't give the hyphens back.
     let (family, style, _, _) = crate::import::text::document_font_kept("28-Days-Later-Regular", None, None);
     assert!(family.eq_ignore_ascii_case("28 Days Later"), "{family}");
     assert_eq!(style, "Regular");
-    assert_eq!(
-        crate::import::text::document_font_kept("Zqx-Hyphen-Fixture-Regular", None, None),
-        ("Zqx Hyphen Fixture".to_string(), "Regular".to_string(), None, None)
-    );
-    assert_eq!(
-        crate::import::text::document_font_kept("Zqx-Hyphen-Fixture", None, None),
-        ("Zqx Hyphen Fixture".to_string(), "Regular".to_string(), None, None)
-    );
+    for name in ["Zqx-Hyphen-Fixture-Regular", "Zqx-Hyphen-Fixture"] {
+        assert_eq!(
+            crate::import::text::document_font_kept(name, None, None),
+            ("Zqx Hyphen Fixture".to_string(), "Regular".to_string(), None, Some(name.to_string())),
+            "{name}"
+        );
+    }
 }
 
 /// A face of that exact PostScript name gives its own family and style, however the name splits
